@@ -436,7 +436,10 @@ class List4UpsamplingMixin:
                 tree = self.tree
                 upsampled, reason = build_list4_upsampled_sources(
                     lists=to_host(lists),
-                    sources=tree.sources,
+                    sources=(
+                        tree.sources if gather_coordinates is not None
+                        else np.stack([to_host(axis) for axis in tree.sources])
+                    ),
                     gather_coordinates=gather_coordinates,
                     box_centers=to_host(tree.box_centers),
                     box_levels=to_host(tree.box_levels),
