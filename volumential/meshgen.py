@@ -440,7 +440,8 @@ def _square_bbox_for_treebuilder(bbox) -> np.ndarray:
 
 
 def build_geometry_info(
-    ctx, queue, dim: int, q_order: int, mesh, bbox=None, a=None, b=None
+    ctx, queue, dim: int, q_order: int, mesh, bbox=None, a=None, b=None, *,
+    target_extent_factor=0.,
 ):
     """Build tree, traversal and other geo info for FMM computation,
     given the box mesh over/encompassing the domain.
@@ -484,7 +485,8 @@ def build_geometry_info(
 
     actx = PyOpenCLArrayContext(queue)
 
-    tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_points_org)
+    tree = build_particle_tree_from_box_tree(
+        actx, mesh.boxtree, q_points_org, target_extent_factor=target_extent_factor)
 
     from boxtree.traversal import FMMTraversalBuilder
 

@@ -695,6 +695,32 @@ def _build_source_only_wrangler(traversal, wrangler, queue):
 # {{{ volume FMM driver
 
 
+def _get_extent_close_lists(traversal, extent_aware):
+    """Boxtree indexes both close-list CSR arrays by traversal.target_boxes."""
+    lists = []
+    for size in ("smaller", "bigger"):
+        starts = getattr(traversal, f"from_sep_close_{size}_starts", None)
+        if starts is None:
+            continue
+        if not extent_aware:
+            raise ValueError(
+                "traversal has extent-based close interactions; "
+                "pass extent_aware=True to evaluate them directly")
+        lists.append((size, starts, getattr(traversal, f"from_sep_close_{size}_lists")))
+    return lists
+
+
+def _apply_extent_close_lists(traversal, close_lists, wrangler, src_weights,
+                              potentials, recorder):
+    for size, starts, lists in close_lists:
+        with _fmm_phase(f"close_p2p_{size}"):
+            correction, future = wrangler.eval_direct_p2p(
+                traversal.target_boxes, starts, lists, src_weights)
+        potentials = _add_obj_arrays(potentials, correction)
+        recorder.add(f"close_p2p_{size}", future)
+    return potentials
+
+
 def drive_volume_fmm(
     traversal,
     expansion_wrangler,
@@ -704,6 +730,8 @@ def drive_volume_fmm(
     timing_data=None,
     reorder_sources=True,
     reorder_potentials=True,
+    *,
+    extent_aware=False,
     **kwargs,
 ):
     """
@@ -731,6 +759,9 @@ def drive_volume_fmm(
         are reordered into tree order before conducting FMM).
     :arg reorder_potentials: Whether potentials should be in user order (if True,
         potentials are reordered into user order before return).
+
+    :arg extent_aware: Apply the separated close lists of an extent-aware
+        boxtree traversal with quadrature-weighted direct particle sums.
 
     Returns the potentials computed by *expansion_wrangler*.
 
@@ -826,6 +857,7 @@ def drive_volume_fmm(
         if isinstance(src_func[0], cl.array.Array):
             src_func = obj_array_1d([sf.get(queue) for sf in src_func])
 
+    close_lists = [] if list1_only else _get_extent_close_lists(traversal, extent_aware)
     tree = getattr(traversal, "tree", None)
     coincident_tree_guard_cache = getattr(
         wrangler, "_coincident_tree_guard_cache", None
@@ -853,6 +885,11 @@ def drive_volume_fmm(
             "solving on source modes and interpolating to requested targets"
         )
 
+        if close_lists:
+            raise ValueError(
+                "source-only rebuilding would discard the extent-aware traversal; "
+                "supply a table-compatible target layout and auto_interpolate_targets=False"
+            )
         source_traversal, source_wrangler = _build_source_only_wrangler(
             traversal, wrangler, queue
         )
@@ -995,8 +1032,7 @@ def drive_volume_fmm(
             potentials = obj_array_1d(list(p2p_outputs))
         _debug_nan_status("global_p2p", potentials)
 
-        assert traversal.from_sep_close_smaller_starts is None
-        assert traversal.from_sep_close_bigger_starts is None
+        # The global particle sum already includes every close-list pair.
 
         result = potentials
         if reorder_potentials:
@@ -1142,17 +1178,6 @@ def drive_volume_fmm(
 
     # these potentials are called beta in [1]
 
-    # volume fmm does not work with list 3 close currently
-    # but list 3 should be empty with our use cases
-    assert traversal.from_sep_close_smaller_starts is None
-    # if traversal.from_sep_close_smaller_starts is not None:
-    #    logger.debug("evaluate separated close smaller interactions directly "
-    #                 "('list 3 close')")
-
-    #    potentials = potentials + wrangler.eval_direct(
-    #        traversal.target_boxes, traversal.from_sep_close_smaller_starts,
-    #        traversal.from_sep_close_smaller_lists, src_weights)
-
     # }}}
 
     # {{{ Form locals for separated bigger source boxes ("list 4")
@@ -1173,16 +1198,8 @@ def drive_volume_fmm(
 
     local_exps = local_exps + local_result
 
-    # volume fmm does not work with list 4 currently
-    assert traversal.from_sep_close_bigger_starts is None
-    # if traversal.from_sep_close_bigger_starts is not None:
-    #    logger.debug("evaluate separated close bigger interactions directly "
-    #                 "('list 4 close')")
-
-    #    potentials = potentials + wrangler.eval_direct(
-    #        traversal.target_or_target_parent_boxes,
-    #        traversal.from_sep_close_bigger_starts,
-    #        traversal.from_sep_close_bigger_lists, src_weights)
+    potentials = _apply_extent_close_lists(
+        traversal, close_lists, wrangler, src_weights, potentials, recorder)
 
     # }}}
 

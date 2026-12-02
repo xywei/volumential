@@ -1273,7 +1273,7 @@ def _rebuild_tob_from_geometry(tob):
     )
 
 
-def build_particle_tree_from_box_tree(actx, box_tree, q_points_host):
+def build_particle_tree_from_box_tree(actx, box_tree, q_points_host, *, target_extent_factor=0.):
     """Convert a :class:`BoxTree` and its quadrature nodes into a particle tree.
 
     The returned :class:`boxtree.Tree` places every leaf box's quadrature nodes
@@ -1284,7 +1284,11 @@ def build_particle_tree_from_box_tree(actx, box_tree, q_points_host):
     :arg box_tree: The :class:`BoxTree` to convert.
     :arg q_points_host: Quadrature nodes on the host, shape ``(nnodes, dim)``,
         laid out leaf box by leaf box in ``box_tree`` leaf order.
+    :arg target_extent_factor: Target radius as a fraction of the local leaf width;
+        zero gives the original point-target traversal.
     """
+    if not np.isfinite(target_extent_factor) or target_extent_factor < 0:
+        raise ValueError("target_extent_factor must be finite and nonnegative")
     tob = box_tree._tree
     dim = tob.dimensions
     n_q_points = q_points_host.shape[0] // len(tob.leaf_boxes)
@@ -1400,6 +1404,31 @@ def build_particle_tree_from_box_tree(actx, box_tree, q_points_host):
         ]
     )
 
+    target_radii = None
+    target_min = target_max = zeros_bbox
+    if target_extent_factor:
+        radii = np.empty(len(reordered_points), dtype=box_tree.coord_dtype)
+        lower = np.zeros((dim, aligned_nboxes), dtype=box_tree.coord_dtype)
+        upper = np.zeros_like(lower)
+        # Level-ordered IDs put the children after their parents.
+        for box in reversed(range(tob.nboxes)):
+            old = box_order_old[box]
+            children = box_child_ids[:, box]
+            children = children[children != 0]
+            if len(children):
+                lower[:, box] = np.min(lower[:, children], axis=1)
+                upper[:, box] = np.max(upper[:, children], axis=1)
+            else:
+                first = box_target_starts[old]
+                stop = first + box_target_counts_nonchild[old]
+                radius = target_extent_factor * box_tree.root_extent * 2.**(-int(tob.box_levels[old]))
+                radii[first:stop] = radius
+                lower[:, box] = np.min(reordered_points[first:stop], axis=0) - radius
+                upper[:, box] = np.max(reordered_points[first:stop], axis=0) + radius
+        target_radii = actx.from_numpy(radii)
+        target_min = actx.from_numpy(lower)
+        target_max = actx.from_numpy(upper)
+
     tree = Tree(
         root_extent=box_tree.root_extent,
         box_centers=actx.from_numpy(box_centers),
@@ -1414,15 +1443,15 @@ def build_particle_tree_from_box_tree(actx, box_tree, q_points_host):
         box_level_dtype=box_level_dtype,
         coord_dtype=np.dtype(box_tree.coord_dtype),
         sources_have_extent=False,
-        targets_have_extent=False,
-        extent_norm=None,
-        stick_out_factor=0,
+        targets_have_extent=bool(target_extent_factor),
+        extent_norm="linf" if target_extent_factor else None,
+        stick_out_factor=2*target_extent_factor,
         sources_are_targets=True,
         particle_id_dtype=np.dtype(tob.box_id_dtype),
         sources=sources,
         source_radii=None,
         targets=sources,
-        target_radii=None,
+        target_radii=target_radii,
         bounding_box=(
             np.asarray(box_tree.root_vertex, dtype=box_tree.coord_dtype),
             np.asarray(
@@ -1446,8 +1475,8 @@ def build_particle_tree_from_box_tree(actx, box_tree, q_points_host):
         box_target_counts_cumul=actx.from_numpy(box_target_counts_cumul[box_order_old]),
         box_source_bounding_box_min=zeros_bbox,
         box_source_bounding_box_max=zeros_bbox,
-        box_target_bounding_box_min=zeros_bbox,
-        box_target_bounding_box_max=zeros_bbox,
+        box_target_bounding_box_min=target_min,
+        box_target_bounding_box_max=target_max,
         _is_pruned=tob._is_pruned,
     )
 
