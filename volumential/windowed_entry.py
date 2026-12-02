@@ -64,7 +64,8 @@ def separable_windowed_channel_entries(
     the cardinal functions still belong to the original interpolation box.
 
     This entry-level experiment supports q <= 6 and narrow windows
-    (theta >= 4) in the source box and its immediate neighbors. Increase the
+    (theta >= 4) in the source box and all touching boxes of a 2:1 tree.
+    These targets lie within [-2*extent, 3*extent] in every coordinate. Increase the
     quadrature order to check numerical convergence on a particular geometry.
     """
     dim, q = _require_dim_q_order(dim, q_order)
@@ -74,7 +75,7 @@ def separable_windowed_channel_entries(
     if not (np.isfinite(h) and h > 0 and np.isfinite(theta) and theta >= 4):
         raise ValueError("require a finite positive extent and window_theta >= 4")
     x = np.asarray(target, dtype=float) / h
-    if x.shape != (dim,) or not np.all((x >= -1) & (x <= 2)) or q > 6:
+    if x.shape != (dim,) or not np.all((x >= -2) & (x <= 3)) or q > 6:
         raise ValueError("require q <= 6 and a target in the immediate neighborhood")
     bounds = (
         np.tile([0.0, 1.0], (dim, 1))
