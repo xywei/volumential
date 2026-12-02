@@ -109,3 +109,19 @@ def test_biharmonic_alias_and_invalid_inputs(tmp_path):
         op.kelvin_displacement(3, 0, 1, lame_lambda=-2)
     with pytest.raises(ValueError):
         op.sum_of_gaussians(2, [1., 2.], [.5])
+
+
+def test_gaussian_table_center_entry(tmp_path):
+    from math import erf, sqrt
+    from _opencl_test_utils import create_table_build_queue_or_skip
+    from volumential.table_manager import NearFieldInteractionTableManager
+
+    queue = create_table_build_queue_or_skip()
+    kernel = op.radial_basis(2, "gaussian", epsilon=0.8)
+    with NearFieldInteractionTableManager(str(tmp_path / "tables.sqlite"), 1) as mgr:
+        table, _ = mgr.get_table(dim=2, kernel_type=repr(kernel), q_order=1,
+                                 sumpy_knl=kernel, queue=queue)
+        case = table.case_indices[table.case_encode([0, 0])]
+        entry = table.get_entry_index(0, 0, case)
+        expected = (sqrt(pi) * erf(0.4) / 0.8)**2
+        assert table.get_entry_data(entry) == pytest.approx(expected, rel=1.e-11)
