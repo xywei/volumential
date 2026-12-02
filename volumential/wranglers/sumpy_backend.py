@@ -1331,8 +1331,15 @@ class FPNDSumpyExpansionWrangler(
         The sources are upsampled first unless ``list4_upsampling`` is 1 (see
         the constructor).
         """
+        def gather_coordinates(sources, indices):
+            gather = cl.array.to_device(self.queue, indices.reshape(-1))
+            return np.stack([
+                axis.with_queue(self.queue)[gather].get().reshape(indices.shape)
+                for axis in sources
+            ])
+
         upsampled = self._get_list4_upsampled_sources(
-            lists, lambda ary: ary.get(self.queue)
+            lists, lambda ary: ary.get(self.queue), gather_coordinates
         )
         if upsampled is None:
             local_exps = SumpyExpansionWrangler.form_locals(
@@ -1351,7 +1358,8 @@ class FPNDSumpyExpansionWrangler(
             queue = self.queue
             device = (
                 upsampled,
-                cl.array.to_device(queue, upsampled.gather.reshape(-1)),
+                cl.array.to_device(queue, upsampled.gather),
+                cl.array.to_device(queue, upsampled.matrix),
                 {
                     "sources": obj_array_1d(
                         [
@@ -1368,15 +1376,10 @@ class FPNDSumpyExpansionWrangler(
                 },
             )
             self._list4_upsampled_device = device
-        _, gather, source_kwargs = device
+        _, gather, matrix, source_kwargs = device
 
         upsampled_weights = [
-            cl.array.to_device(
-                self.queue,
-                upsampled.upsample_gathered(
-                    weights.with_queue(self.queue)[gather].get(self.queue)
-                ),
-            )
+            upsampled.upsample_device(self._actx, weights, gather, matrix)
             for weights in src_weights
         ]
         if isinstance(src_weights, np.ndarray):
