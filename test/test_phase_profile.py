@@ -431,6 +431,24 @@ def test_nearfield_pairs_default_to_the_box_fmm_convention():
     assert oc.nearfield_point_pairs_from_counts(**case) == 32 + 32 + 16
 
 
+def test_nonuniform_nearfield_distribution_includes_empty_rows():
+    from types import SimpleNamespace
+
+    traversal = SimpleNamespace(
+        target_boxes=np.array([1, 2, 3]),
+        neighbor_source_boxes_starts=np.array([0, 2, 2, 3], dtype=np.int32),
+        neighbor_source_boxes_lists=np.array([1, 3, 1], dtype=np.int32),
+        tree=SimpleNamespace(box_target_counts_nonchild=np.array([0, 2, 3, 8])),
+    )
+    # Work per box is 2*(2+8), 0, 8*2.
+    stats = oc.nearfield_work_distribution(None, traversal)
+    assert stats == {
+        "target_boxes": 3, "neighbor_box_entries": 3, "neighbor_csr_bytes": 28,
+        "point_pairs": 36, "max_pairs_per_target_box": 20,
+        "p95_pairs_per_target_box": pytest.approx(19.6),
+    }
+
+
 def test_nearfield_pairs_scale_with_an_explicit_smooth_source_set():
     case = _nearfield_case()
     base = oc.nearfield_point_pairs_from_counts(**case)

@@ -114,3 +114,51 @@ The scheduled/manual ``CI Full`` workflow runs these tests on the PoCL CPU of a
 GitHub-hosted runner. Locally they run on the fp64 device ``PYOPENCL_CTX``
 selects, CPU or GPU (see :doc:`../development/testing`); see
 :doc:`validation_matrix` for the broader validation partitioning.
+
+Source-direction quadrature at List 4 transitions
+-------------------------------------------------
+
+A wrangler with per-source arguments, including a directional derivative,
+uses the original source quadrature for List 4. On a graded tree the large
+source leaf can be just half its own width from the target leaf. For example,
+the following errors were measured for the two-dimensional Laplace kernel
+differentiated in the constant source direction (1, 0).
+
+The mesh and two-Gaussian density are those of
+`the graded-tree test <https://github.com/xywei/volumential/blob/81cb870/test/test_volume_fmm.py>`_.
+It has 535 leaves at levels 4 through 6. For each pair of leaves, divide
+their maximum-coordinate gap by the source width. The first band contains
+486 far pairs with a positive normalized gap below 1 (List 4); the second
+contains 9,599 pairs with a gap from 1 inclusive to 2 exclusive. For each
+target node, sum the signed quadrature errors from all pairs in its band,
+then take the maximum absolute error over all target nodes.
+
+.. list-table:: Maximum absolute source-quadrature error
+   :header-rows: 1
+
+   * - Nodes per axis
+     - List 4, current rule
+     - Other band, current rule
+     - List 4, finer rule
+   * - 4
+     - 9.23e-4
+     - 2.05e-5
+     - 1.49e-5
+   * - 6
+     - 2.34e-5
+     - 6.72e-8
+     - 6.53e-8
+   * - 8
+     - 5.58e-7
+     - 1.93e-10
+     - 2.80e-10
+
+The integrand is the tensor interpolant of the nodal density times
+:math:`(x_1-y_1)/(2\\pi |x-y|^2)`, where :math:`y` is the source.
+The reference integrates it on four subintervals per axis using
+:math:`q+8` Gauss nodes on each subinterval. The finer-rule column samples
+the same interpolant at :math:`\\lceil 1.5q\\rceil` nodes per axis on the
+whole source box. At order 8, point quadrature on List 4 makes about
+2,900 times the error of the other band. These figures isolate source
+quadrature from FMM truncation and apply to a constant direction; a varying
+direction also needs a rule for reconstructing its nodal components.
