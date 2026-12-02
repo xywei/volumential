@@ -164,3 +164,23 @@ integral uses the error function and an integration-by-parts recurrence for
 polynomial moments. The Gauss rule in `s` splits at scales obtained from the
 target's distances to each integration face. The returned node count and
 `quadrature_order` support checking convergence at a particular target.
+
+For a small cost comparison, compute the six normalized channels and every
+order-three source mode for one target in a box of side two, with window
+parameter 16. Time three calls to each evaluator after constructing the
+Duffy context, discarding the first and averaging the other two. The Duffy
+rule uses regular order 24 and radial order 61. Times below are single-thread
+CPU wall seconds for this particular Python implementation.
+
+| Dimension | Distance to nearest face | Heat nodes | Separable seconds | Duffy seconds | Max change on doubling heat order |
+|---|---:|---:|---:|---:|---:|
+| 2 | 1 | 16 | .00170 | .0384 | 7.7e-17 |
+| 2 | .2254 | 48 | .00170 | .0399 | 1.5e-15 |
+| 3 | 1 | 16 | .00214 | 12.56 | 1.5e-16 |
+| 3 | .2254 | 48 | .00216 | 11.83 | 4.5e-15 |
+
+The two targets are the center and the Gauss node nearest a corner. These
+timings include mode and channel evaluation. They exclude table generation,
+certification, cache I/O and List-1 application. At the near-corner 2D node
+the lower-order Duffy result differed by up to 1.95e-7, so that timing run
+alone cannot establish high-accuracy agreement at the corner.
