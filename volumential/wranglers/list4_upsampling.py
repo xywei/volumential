@@ -221,6 +221,17 @@ class List4UpsampledSources:
         """
         return self.upsample_gathered(np.asarray(strengths)[self.gather])
 
+    def upsample_device(self, actx, strengths, gather, matrix):
+        """Interpolate tree-order strengths using device copies of the layout.
+
+        Gather and contract on the input queue. Only geometry and the reference
+        rule are shared between solves; strengths are read anew on each call.
+        """
+        coarse = strengths.with_queue(actx.queue)[gather.reshape(-1)]
+        return actx.einsum(
+            "fc,bc->bf", matrix, coarse.reshape(self.gather.shape)
+        ).reshape(-1)
+
     def upsample_gathered(self, coarse: np.ndarray) -> np.ndarray:
         """Upsampled strengths from the strengths at :attr:`gather` only.
 
@@ -244,12 +255,16 @@ def build_list4_upsampled_sources(
     box_source_counts_nonchild,
     q_order,
     fine_q_order,
+    gather_coordinates=None,
 ):
     """Place the upsampled nodes of the List 4 source boxes in *lists*.
 
-    Every argument is a host array: *lists* is the traversal's
+    By default the inputs are host arrays: *lists* is the traversal's
     ``from_sep_bigger_lists`` and the others are the tree's arrays of the same
     names (*sources* with shape ``(dim, nsources)``).
+
+    With device coordinates, *gather_coordinates* copies the coordinates
+    selected by the two-dimensional tree index array to the host.
 
     Each source box must hold ``q_order**dim`` sources at the tensor-product
     Gauss nodes of the box, in any order, as the box mesh places them.
@@ -258,13 +273,13 @@ def build_list4_upsampled_sources(
         ``None``, or ``None`` and why the layout does not allow upsampling.
     """
     lists = np.asarray(lists)
-    sources = np.asarray(sources)
     box_centers = np.asarray(box_centers)
     box_levels = np.asarray(box_levels)
     starts = np.asarray(box_source_starts)
     counts = np.asarray(box_source_counts_nonchild)
 
-    dim = int(sources.shape[0])
+    dim = len(sources)
+    coord_dtype = sources[0].dtype
     q_order = int(q_order)
     fine_q_order = int(fine_q_order)
     n_q_points = q_order**dim
@@ -284,7 +299,7 @@ def build_list4_upsampled_sources(
             source_boxes=source_boxes,
             gather=np.zeros((0, n_q_points), dtype=np.int64),
             matrix=matrix,
-            sources=np.zeros((dim, 0), dtype=sources.dtype),
+            sources=np.zeros((dim, 0), dtype=coord_dtype),
             box_source_starts=new_starts,
             box_source_counts_nonchild=new_counts,
         ), None
@@ -301,7 +316,11 @@ def build_list4_upsampled_sources(
     half_sizes = 0.5 * float(root_extent) / 2.0 ** box_levels[source_boxes]
 
     # Reference coordinates of every node, shape (dim, nbox, n_q_points).
-    ref = (sources[:, gather] - centers[:, :, None]) / half_sizes[None, :, None]
+    if gather_coordinates is None:
+        coordinates = np.stack([axis[gather] for axis in sources])
+    else:
+        coordinates = gather_coordinates(sources, gather)
+    ref = (coordinates - centers[:, :, None]) / half_sizes[None, :, None]
     gauss_nodes, _ = _gauss_legendre(q_order)
     nearest = np.searchsorted(0.5 * (gauss_nodes[1:] + gauss_nodes[:-1]), ref)
     mismatch = float(np.max(np.abs(ref - gauss_nodes[nearest])))
@@ -332,7 +351,7 @@ def build_list4_upsampled_sources(
         source_boxes=source_boxes,
         gather=gather,
         matrix=matrix,
-        sources=np.ascontiguousarray(fine_sources.astype(sources.dtype)),
+        sources=np.ascontiguousarray(fine_sources.astype(coord_dtype)),
         box_source_starts=new_starts,
         box_source_counts_nonchild=new_counts,
     ), None
@@ -390,7 +409,7 @@ class List4UpsamplingMixin:
             )
         return None
 
-    def _get_list4_upsampled_sources(self, lists, to_host):
+    def _get_list4_upsampled_sources(self, lists, to_host, gather_coordinates=None):
         """The upsampled List 4 sources for *lists*, or ``None``.
 
         ``None`` means point quadrature: the upsampling is off, the wrangler
@@ -415,10 +434,10 @@ class List4UpsamplingMixin:
                 _, upsampled, reason = cache
             else:
                 tree = self.tree
-                dim = int(tree.dimensions)
                 upsampled, reason = build_list4_upsampled_sources(
                     lists=to_host(lists),
-                    sources=np.array([to_host(tree.sources[i]) for i in range(dim)]),
+                    sources=tree.sources,
+                    gather_coordinates=gather_coordinates,
                     box_centers=to_host(tree.box_centers),
                     box_levels=to_host(tree.box_levels),
                     root_extent=tree.root_extent,

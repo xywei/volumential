@@ -283,6 +283,37 @@ def test_upsampled_sources_follow_the_nodes_in_any_order(dim):
     )
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_shuffled_strengths_stay_on_device(dtype, monkeypatch):
+    from sumpy.array_context import PyOpenCLArrayContext
+
+    queue = cl.CommandQueue(create_fp64_context_or_skip())
+    actx = PyOpenCLArrayContext(queue)
+    rng = np.random.default_rng(29)
+    upsampled, reason = build_list4_upsampled_sources(
+        lists=np.array([2, 1, 2]), q_order=3, fine_q_order=5,
+        **_two_box_layout(rng, 2, 3),
+    )
+    assert reason is None
+    n = int(upsampled.gather.max()) + 1
+    weights = rng.normal(size=n)
+    if np.issubdtype(dtype, np.complexfloating):
+        weights = weights + 1j * rng.normal(size=n)
+    weights = weights.astype(dtype)
+    values, gather, matrix = [
+        cl.array.to_device(queue, ary) for ary in
+        (weights, upsampled.gather, upsampled.matrix)
+    ]
+    def reject_copy(*args, **kwargs):
+        pytest.fail("the solve copied strengths to the host")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cl.array.Array, "get", reject_copy)
+        result = upsampled.upsample_device(actx, values, gather, matrix)
+    assert result.dtype == np.result_type(dtype, np.float64)
+    np.testing.assert_allclose(result.get(), upsampled.upsample(weights), atol=2e-13)
+
+
 @pytest.mark.parametrize("dim", [2, 3])
 def test_upsampled_sources_refuse_a_foreign_layout(dim):
     rng = np.random.default_rng(5)
