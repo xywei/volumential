@@ -28,9 +28,26 @@ absolute errors divided by the peak reference magnitude in the validation set.
 Splitting at the interfaces improved the best maximum error by factors of
 43 and 31 respectively. Even the constant-density case missed $10^{-6}$
 in both dimensions. These figures describe one density. Additional source
-modes would require additional fits. Local refinement near edges and corners
-is a candidate for the next experiment before higher source modes or
-oscillatory kernels are considered.
+modes would require additional fits. To test hierarchical refinement, start with eight nodes per axis on the same
+face-split grid. Bisect every axis when the maximum error at the tensor grid
+of seven Chebyshev extrema per axis exceeds $10^{-6}$ of the reference peak.
+Score on the original independent validation set. The analytic corner sum
+also agreed with direct adaptive volume integration within $3 \times 10^{-16}$
+at an exterior target in each dimension.
+
+| Dimension | Extra refinement levels | Leaves | Coefficients | Maximum error | Mean error |
+|---|---:|---:|---:|---:|---:|
+| 2 | 1 | 36 | 2304 | 4.92e-5 | 1.39e-6 |
+| 2 | 2 | 84 | 5376 | 1.23e-5 | 1.48e-7 |
+| 3 | 1 | 216 | 110592 | 1.33e-4 | 3.19e-6 |
+| 3 | 2 | 664 | 339968 | 2.46e-5 | 4.11e-7 |
+
+In all four fits the maximum occurred in the near-interface subset. At the
+largest budgets the single constant mode still misses the target and costs
+more coefficients than the order-four 2D and order-three 3D ORBIT payloads
+for all modes listed below. Stop this tensor refinement path for the tested
+budgets. A basis adapted to the edge singularity would need an independent
+feasibility result before considering derivative or oscillatory potentials.
 
 ## Factoring individual interaction blocks
 
@@ -42,6 +59,8 @@ check, use full-pivot adaptive cross approximation (ACA), stopping at the
 same relative residual. Count $2q^d r$ scalar values for rank $r$, including
 singular values absorbed in a factor. Allow a dense fallback per block.
 Counts omit maps, indices and padding and therefore favor factorization.
+The {download}`per-case rank measurements <near-field-ranks.csv>` contain all
+196 combinations, including the achieved SVD residual at each tolerance.
 
 | Kernel | Dimension, order | Blocks | Median SVD / ACA rank at $10^{-6}$ | Dense or factored values at $10^{-4}$ | At $10^{-6}$ | Existing ORBIT values |
 |---|---|---:|---:|---:|---:|---:|
