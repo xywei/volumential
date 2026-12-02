@@ -57,3 +57,29 @@ def test_driver_adds_both_close_lists_by_target_box_with_quadrature_weights():
     result = drive_volume_fmm(*args, **options, extent_aware=True)
     reference = (1 / abs(wrangler.target_x[:, None] - wrangler.source_x)) @ weights
     np.testing.assert_allclose(result, reference)
+
+
+def test_mesh_extent_preserves_target_layout_and_builds_both_close_lists():
+    from _opencl_test_utils import create_table_build_queue_or_skip
+    from volumential import meshgen as mg
+
+    queue = create_table_build_queue_or_skip()
+    mesh = mg.MeshGen2D(2, 3, -0.5, 0.5, queue=queue)
+    for _ in range(2):
+        centers = mesh.get_cell_centers()
+        mesh.update_mesh(-np.linalg.norm(centers + 0.45, axis=1), 0.25, 0.0)
+    bbox = np.array([[-0.5, 0.5]]*2)
+    _, _, points, _ = mg.build_geometry_info(queue.context, queue, 2, 2, mesh, bbox=bbox)
+    _, _, tree, traversal = mg.build_geometry_info(
+        queue.context, queue, 2, 2, mesh, bbox=bbox, target_extent_factor=0.6)
+    assert tree.sources_are_targets and tree.targets_have_extent
+    assert len(traversal.from_sep_close_smaller_lists) > 0
+    assert len(traversal.from_sep_close_bigger_lists) > 0
+    radii = tree.target_radii.get(queue)
+    source_order = points.user_source_ids.get(queue)
+    np.testing.assert_array_equal(tree.user_source_ids.get(queue), source_order)
+    coords = np.array([x.get(queue) for x in tree.targets])
+    np.testing.assert_allclose(tree.box_target_bounding_box_min.get(queue)[:, 0],
+                               np.min(coords-radii, axis=1))
+    np.testing.assert_allclose(tree.box_target_bounding_box_max.get(queue)[:, 0],
+                               np.max(coords+radii, axis=1))

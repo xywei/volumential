@@ -292,3 +292,10 @@ The target boxes still need a table-compatible layout for list 1. On a split
 Sumpy tree, source-only rebuilding discards the supplied extents, so explicitly
 set `auto_interpolate_targets=False` when using its close lists.
 Singular self and adjacent-box regularization belong to the list 1 table.
+
+For a Volumential box mesh, set `target_extent_factor` when calling
+`meshgen.build_geometry_info`. Each quadrature target receives a radius equal
+to the factor times its own leaf width. The tree retains its source/target
+ordering and the builder combines the true target bounds bottom-up. Pass
+the returned traversal to `drive_volume_fmm(..., extent_aware=True)`.
+The default factor is zero.
