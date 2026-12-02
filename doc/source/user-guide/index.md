@@ -11,6 +11,7 @@ choosing-a-wrangler
 nearfield_symmetry
 table-build-routing
 derivative_support
+free-space-components
 helmholtz_split
 m1_kernels
 validation_matrix

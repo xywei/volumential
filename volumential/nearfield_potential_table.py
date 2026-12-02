@@ -711,6 +711,15 @@ def _kernel_symmetry_meta(kernel):
 
     cls_name = kernel.__class__.__name__
 
+    from volumential.free_space_kernels import _Component
+
+    if isinstance(kernel, _Component):
+        axes = kernel.tensor_axes
+        return (
+            lambda signs, perm: all(perm[i] == i for i in axes),
+            lambda signs, perm: int(np.prod([signs[i] for i in axes])),
+        )
+
     if cls_name == "AxisTargetDerivative" and hasattr(kernel, "inner_kernel"):
         axis = int(kernel.axis)
         inner_constraint, inner_sign = _kernel_symmetry_meta(kernel.inner_kernel)

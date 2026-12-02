@@ -1056,6 +1056,7 @@ class NearFieldInteractionTableManager:
                         "Laplace-Dy",
                         "Laplace-Dz",
                         "Constant",
+                        "Biharmonic",
                         "Yukawa",
                         "Yukawa-Dx",
                         "Yukawa-Dy",
@@ -1077,6 +1078,7 @@ class NearFieldInteractionTableManager:
         self.table_extra_kwargs = kwargs
 
         self.supported_kernels = [
+            "Biharmonic",
             "Laplace",
             "Laplace-Dx",
             "Laplace-Dy",
@@ -2300,6 +2302,11 @@ class NearFieldInteractionTableManager:
             from sumpy.kernel import LaplaceKernel
 
             return LaplaceKernel(dim)
+
+        if kernel_type == "Biharmonic":
+            from sumpy.kernel import BiharmonicKernel
+
+            return BiharmonicKernel(dim)
 
         if kernel_type == "Laplace-Dx":
             from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
