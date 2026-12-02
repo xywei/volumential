@@ -277,3 +277,18 @@ and the code-generation cache is hit, so the FMM dominates. Any timing claim
 therefore has to separate first-call from warm seconds and say which device
 class it ran on — {doc}`../benchmarks/index` is the rest of what it has to
 record.
+
+### Extent-aware close interactions
+
+With a boxtree traversal built using finite source or target radii,
+pass `extent_aware=True` to `drive_volume_fmm` to evaluate separated close
+interactions in lists 3 and 4 using direct, quadrature-weighted particle sums.
+Choose radii when constructing the tree, in the same units as the coordinates.
+Increasing the radius can move interactions from expansions to direct summation,
+increasing direct work. Compare against an independent reference as the mesh,
+expansion order and radius vary.
+
+The target boxes still need a table-compatible layout for list 1. On a split
+Sumpy tree, source-only rebuilding discards the supplied extents, so explicitly
+set `auto_interpolate_targets=False` when using its close lists.
+Singular self and adjacent-box regularization belong to the list 1 table.
