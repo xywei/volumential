@@ -323,3 +323,11 @@ isolates the FMM expansion error. Integrating every source square by an
 independent face formula measures the total error against the exact
 cell-constant operator. A smaller expansion error
 can leave midpoint quadrature as the dominant error.
+
+An initial separated-probe comparison held the density to zero near every
+selected target. At the sole qualifying probe on the 16-cell mesh, the
+relative point-sum error changed from 8.50e-4 to 1.97e-16. At the three
+qualifying probes on the 49-cell mesh, both traversals gave 5.58e-3.
+The exact cell-reference errors were 1.87e-2 and 1.79e-2 on the coarse mesh
+and 3.54e-3 for both traversals on the finer mesh. Close lists can be
+nonempty while making no numerical difference at a particular probe.

@@ -54,7 +54,7 @@ def test_fractional_fmm_graded_refinement(record_property):
         assert baseline["cells"] == extent["cells"] > 0
         assert extent["list3_close"] > 0 and extent["list4_close"] > 0
         assert extent["relative_l2_direct"] < baseline["relative_l2_direct"]
-        assert extent["relative_l2_cell"] < 0.1
+        assert extent["relative_l2_cell"] < 0.05
     assert series[1][1]["cells"] > series[0][1]["cells"]
 
 
