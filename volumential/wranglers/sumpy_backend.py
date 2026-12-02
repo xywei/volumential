@@ -293,6 +293,7 @@ class FPNDSumpyExpansionWrangler(
         translation_classes_data=None,
         preprocessed_mpole_dtype=None,
         list4_upsampling=None,
+        list4_precompute=False,
     ):
         """
         near_field_table can either one of three things:
@@ -352,6 +353,11 @@ class FPNDSumpyExpansionWrangler(
         P2L often costs a tenth of the near-field time or more; pass 1.5 to
         turn it on there. Kernels that take per-source arguments, such as a
         directional source derivative, always get point quadrature.
+
+        For repeated solves on a fixed tree, ``list4_precompute=True`` builds
+        a coarse-strength-to-local matrix per geometry and level using sumpy.
+        This experimental path takes binary64 3-D Laplace sources and an
+        explicit upsampling factor. Its first solve pays the matrix build cost.
         """
 
         queue = _resolve_queue(queue, traversal, tree_indep)
@@ -445,6 +451,21 @@ class FPNDSumpyExpansionWrangler(
         self.potential_kind = potential_kind
         self._init_list4_upsampling(list4_upsampling, self.tree.dimensions)
         self._list4_upsampled_device = None
+        self._list4_geometry_cache = None
+        self.list4_precompute = list4_precompute
+        if list4_precompute:
+            from sumpy.kernel import LaplaceKernel
+
+            kernels = self.tree_indep.expansion_source_kernels
+            if (self.tree.dimensions != 3 or self.dtype != np.float64
+                    or self.list4_upsampled_q_order <= self.quad_order
+                    or kernels is None or len(kernels) != 1
+                    or type(kernels[0]) is not LaplaceKernel
+                    or self.source_extra_kwargs):
+                raise ValueError(
+                    "list4_precompute needs an upsampled scalar binary64 3D "
+                    "Laplace source"
+                )
 
         # TODO: make all parameters table-specific (allow using inhomogeneous tables)
         kname = repr(self.tree_indep.target_kernels[0])
@@ -1352,6 +1373,28 @@ class FPNDSumpyExpansionWrangler(
                 src_weights,
             )
             return local_exps, SumpyTimingFuture(self.queue, [])
+
+        if self.list4_precompute:
+            from volumential.wranglers.list4_geometry import (
+                apply_geometry_groups,
+                build_geometry_groups,
+            )
+
+            # Bind the cache to the caller's traversal arrays and retain them.
+            arrays = (upsampled, target_or_target_parent_boxes, starts, lists,
+                      level_start_target_or_target_parent_box_nrs)
+            cache = self._list4_geometry_cache
+            if cache is None or any(
+                a is not b for a, b in zip(arrays, cache[0], strict=True)
+            ):
+                groups = build_geometry_groups(
+                    self, upsampled, target_or_target_parent_boxes, starts, lists,
+                    level_starts=self._actx.to_numpy(level_start_target_or_target_parent_box_nrs),
+                )
+                self._list4_geometry_cache = arrays, groups
+            weights, = src_weights
+            result = apply_geometry_groups(self, self._list4_geometry_cache[1], weights)
+            return result, SumpyTimingFuture(self.queue, [])
 
         device = self._list4_upsampled_device
         if device is None or device[0] is not upsampled:

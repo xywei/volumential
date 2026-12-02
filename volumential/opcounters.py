@@ -69,6 +69,7 @@ __all__ = [
     "grouped_duffy_singular_nodes",
     "nearfield_point_pairs",
     "nearfield_point_pairs_from_counts",
+    "nearfield_work_distribution",
     "reduced_entry_count",
     "regular_node_count",
     "scalar_duffy_singular_nodes",
@@ -377,21 +378,51 @@ def nearfield_point_pairs_from_counts(
     set — the online split remainder does exactly that when it evaluates on
     an interpolated smooth quadrature instead of the base nodes.
     """
+    return int(_nearfield_pairs_per_box(
+        target_boxes, neighbor_source_boxes_starts, neighbor_source_boxes_lists,
+        box_target_counts_nonchild, box_source_counts_nonchild,
+    ).sum())
+
+
+def _nearfield_pairs_per_box(target_boxes, starts, lists, target_counts, source_counts):
     target_boxes = np.asarray(target_boxes, dtype=np.int64)
-    starts = np.asarray(neighbor_source_boxes_starts, dtype=np.int64)
-    lists = np.asarray(neighbor_source_boxes_lists, dtype=np.int64)
-    target_counts = np.asarray(box_target_counts_nonchild, dtype=np.int64)
-    if box_source_counts_nonchild is None:
+    starts = np.asarray(starts, dtype=np.int64)
+    lists = np.asarray(lists, dtype=np.int64)
+    target_counts = np.asarray(target_counts, dtype=np.int64)
+    if source_counts is None:
         source_counts = target_counts
     else:
-        source_counts = np.asarray(box_source_counts_nonchild, dtype=np.int64)
+        source_counts = np.asarray(source_counts, dtype=np.int64)
 
-    if target_boxes.size == 0:
-        return 0
     per_box_sources = _csr_group_sums(
         source_counts[lists] if lists.size else lists, starts
     )
-    return int(np.sum(target_counts[target_boxes] * per_box_sources))
+    return target_counts[target_boxes] * per_box_sources
+
+
+def nearfield_work_distribution(queue, traversal) -> dict:
+    """Describe List 1 interaction work and CSR payload for a box-FMM pass.
+
+    Pair counts use the base quadrature points as both sources and targets.
+    Percentiles are over target boxes, including those with empty lists.
+    CSR bytes count only the neighbor offsets and source box IDs in their
+    stored dtype. Reading device arrays synchronizes and transfers them.
+    """
+    starts = _host(traversal.neighbor_source_boxes_starts, queue)
+    lists = _host(traversal.neighbor_source_boxes_lists, queue)
+    pairs = _nearfield_pairs_per_box(
+        _host(traversal.target_boxes, queue), starts, lists,
+        _host(traversal.tree.box_target_counts_nonchild, queue), None,
+    )
+    return {
+        "target_boxes": int(pairs.size),
+        "neighbor_box_entries": int(lists.size),
+        "neighbor_csr_bytes": int(starts.nbytes + lists.nbytes),
+        "point_pairs": int(pairs.sum()),
+        "max_pairs_per_target_box": int(pairs.max(initial=0)),
+        "p95_pairs_per_target_box": (
+            float(np.percentile(pairs, 95)) if pairs.size else None),
+    }
 
 
 def nearfield_point_pairs(queue, traversal) -> int:
@@ -691,7 +722,9 @@ def fmm_stage_operation_counts_from_traversal(
     if bigger_starts is None:
         bigger_starts = np.zeros(1, dtype=np.int64)
         bigger_lists = np.zeros(0, dtype=np.int64)
-    elif bigger_lists.size and hasattr(wrangler, "_get_list4_upsampled_sources"):
+    elif (bigger_lists.size and hasattr(wrangler, "_get_list4_upsampled_sources")
+            and not getattr(wrangler, "list4_precompute", False)):
+        # A precomputed coarse-to-local map reads the original tree nodes.
         upsampled = wrangler._get_list4_upsampled_sources(
             traversal.from_sep_bigger_lists, lambda ary: _host(ary, queue)
         )
