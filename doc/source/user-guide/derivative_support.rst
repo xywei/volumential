@@ -114,3 +114,10 @@ The scheduled/manual ``CI Full`` workflow runs these tests on the PoCL CPU of a
 GitHub-hosted runner. Locally they run on the fp64 device ``PYOPENCL_CTX``
 selects, CPU or GPU (see :doc:`../development/testing`); see
 :doc:`validation_matrix` for the broader validation partitioning.
+
+The table manager accepts the Cartesian target-gradient suffixes
+``-Dx``, ``-Dy`` and ``-Dz`` for Laplace and Yukawa kernels. The
+component axis must exist in the requested dimension. The fixed-coefficient
+Cahn–Hilliard kernel and its Laplacian are two-dimensional and provide
+``-Dx`` and ``-Dy``. These aliases select the near-field operator. Consult
+the backend rows above when pairing the table with a far-field wrangler.

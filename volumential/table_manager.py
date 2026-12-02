@@ -1059,6 +1059,7 @@ class NearFieldInteractionTableManager:
                         "Yukawa",
                         "Yukawa-Dx",
                         "Yukawa-Dy",
+                        "Yukawa-Dz",
                         "Cahn-Hilliard",
                         "Cahn-Hilliard-Laplacian",
                         "Cahn-Hilliard-Dx",
@@ -1085,6 +1086,7 @@ class NearFieldInteractionTableManager:
             "Yukawa",
             "Yukawa-Dx",
             "Yukawa-Dy",
+            "Yukawa-Dz",
             "Cahn-Hilliard",
             "Cahn-Hilliard-Laplacian",
             "Cahn-Hilliard-Dx",
@@ -2299,21 +2301,16 @@ class NearFieldInteractionTableManager:
 
             return LaplaceKernel(dim)
 
-        if kernel_type == "Laplace-Dx":
-            from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
+        base_name, _, suffix = kernel_type.rpartition("-")
+        if base_name in ("Laplace", "Yukawa", "Cahn-Hilliard",
+                         "Cahn-Hilliard-Laplacian") and suffix in ("Dx", "Dy", "Dz"):
+            from sumpy.kernel import AxisTargetDerivative
 
-            return AxisTargetDerivative(0, LaplaceKernel(dim))
-
-        if kernel_type == "Laplace-Dy":
-            from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
-
-            return AxisTargetDerivative(1, LaplaceKernel(dim))
-
-        if kernel_type == "Laplace-Dz":
-            from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
-
-            assert dim >= 3
-            return AxisTargetDerivative(2, LaplaceKernel(dim))
+            axis = ("Dx", "Dy", "Dz").index(suffix)
+            if axis >= dim:
+                raise ValueError(f"{kernel_type} requires dimension at least {axis+1}")
+            return AxisTargetDerivative(
+                axis, self.get_sumpy_kernel(dim, base_name, **kwargs))
 
         elif kernel_type == "Constant":
             return ConstantKernel(dim)
@@ -2323,19 +2320,7 @@ class NearFieldInteractionTableManager:
 
             return YukawaKernel(dim)
 
-        elif kernel_type == "Yukawa-Dx":
-            from sumpy.kernel import AxisTargetDerivative, YukawaKernel
-
-            return AxisTargetDerivative(0, YukawaKernel(dim))
-
-        elif kernel_type == "Yukawa-Dy":
-            from sumpy.kernel import AxisTargetDerivative, YukawaKernel
-
-            return AxisTargetDerivative(1, YukawaKernel(dim))
-
         elif kernel_type.startswith("Cahn-Hilliard"):
-            from sumpy.kernel import AxisTargetDerivative
-
             coeffs = _extract_cahn_hilliard_coefficients(ch_kwargs, "get_sumpy_kernel")
             if coeffs is None:
                 try:
@@ -2357,22 +2342,6 @@ class NearFieldInteractionTableManager:
                 from sumpy.kernel import LaplacianTargetDerivative
 
                 return LaplacianTargetDerivative(base_knl)
-
-            if kernel_type == "Cahn-Hilliard-Dx":
-                return AxisTargetDerivative(0, base_knl)
-
-            if kernel_type == "Cahn-Hilliard-Laplacian-Dx":
-                from sumpy.kernel import LaplacianTargetDerivative
-
-                return AxisTargetDerivative(0, LaplacianTargetDerivative(base_knl))
-
-            if kernel_type == "Cahn-Hilliard-Laplacian-Dy":
-                from sumpy.kernel import LaplacianTargetDerivative
-
-                return AxisTargetDerivative(1, LaplacianTargetDerivative(base_knl))
-
-            if kernel_type == "Cahn-Hilliard-Dy":
-                return AxisTargetDerivative(1, base_knl)
 
             raise NotImplementedError("Kernel type not supported.")
 
