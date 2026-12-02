@@ -135,3 +135,32 @@ payload checksum the load path verifies.
   quoting — certificate status, condition numbers and per-parameter
   assembly, registration and load seconds all sit on top of it:
   {doc}`../benchmarks/index`.
+
+## Inspecting individual entries
+
+`volumential.windowed_entry.separable_windowed_channel_entries` computes all
+source cardinal modes and all requested normalized channels for one target.
+Use it to cross-check Duffy entries in two or three dimensions. For instance:
+
+```python
+from volumential.windowed_entry import separable_windowed_channel_entries
+
+values, nodes = separable_windowed_channel_entries(
+    (0.5, 0.5), dim=2, q_order=3, source_box_extent=1.0,
+    window_theta=16, p_star=6,
+)
+```
+
+`values[m, i, j]` integrates the cardinal mode indexed by `(i, j)` against
+`chi_m / t_w**m`, including the volume measure. The same integral over an
+axis-aligned part of the source box accepts `source_bounds` in physical
+coordinates. The interpolation nodes still span the original box, so disjoint
+subbox integrals can be summed directly. The public routine is an entry-level
+experiment for narrow windows and orders through six.
+
+The substitution `u = t_w s²` reduces each channel to an integral over
+`0 <= s <= 1`. Its spatial Gaussian separates by coordinate. Each coordinate
+integral uses the error function and an integration-by-parts recurrence for
+polynomial moments. The Gauss rule in `s` splits at scales obtained from the
+target's distances to each integration face. The returned node count and
+`quadrature_order` support checking convergence at a particular target.
