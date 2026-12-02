@@ -40,3 +40,42 @@ def test_legacy_inverse_request_and_invalid_order():
 
     with pytest.raises(ValueError, match="strictly inside"):
         FractionalLaplacianExterior(.5).on_box([[0., .4]], 1.)
+
+
+def test_list1_adds_expected_exterior_to_constant_density():
+    """Isolate the exterior term with zero interior entries for a constant field."""
+    from _opencl_test_utils import create_table_build_queue_or_skip
+    from pyopencl.array import to_device, zeros
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.list1 import NearFieldFromCSR
+
+    queue = create_table_build_queue_or_skip()
+    evaluator = NearFieldFromCSR(
+        LaplaceKernel(2),
+        dict(n_tables=1, n_q_points=1, n_cases=1, n_table_entries=1),
+        potential_kind=2)
+    exterior = FractionalLaplacianExterior(0.5).on_box([[0.5, 0.5]], 1)
+
+    def device(data, dtype=np.int32):
+        return to_device(queue, np.array(data, dtype=dtype))
+
+    zero = device([0])
+    one = device([1])
+    coefficient = 3.25
+    result, _ = evaluator(
+        queue, result=zeros(queue, 1, np.float64),
+        box_centers=device([[0.5], [0.5]], np.float64), box_levels=device([0], np.uint8),
+        box_source_counts_nonchild=one, box_target_counts_nonchild=one,
+        box_source_starts=zero, box_target_starts=zero, case_indices=zero,
+        encoding_base=np.int32(1), encoding_shift=np.int32(0), mode_nmlz_combined=device([[0.]], np.float64),
+        exterior_mode_nmlz_combined=device([exterior], np.float64),
+        mode_qpoint_map=device([[0]]), mode_case_map=device([[0]]),
+        mode_case_scale=device([[1.]], np.float64), table_entry_ids=zero,
+        table_entry_scales=device([1.], np.float64), root_extent=np.float64(1), table_root_extent=np.float64(1),
+        table_starting_level=0, neighbor_source_boxes_starts=device([0, 1]),
+        neighbor_source_boxes_lists=zero, mode_coefs=device([coefficient], np.float64),
+        table_data_combined=device([[0.]], np.float64), target_boxes=zero,
+        source_mode_ids=zero, target_point_ids=zero)
+    # The normalized exterior integral at the square center, s=1/2, is 4 sqrt(2)/pi.
+    assert result.get()[0] == pytest.approx(coefficient * 4*np.sqrt(2)/pi, rel=1e-12)
