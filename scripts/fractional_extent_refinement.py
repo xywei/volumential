@@ -18,41 +18,42 @@ from volumential.fractional import fractional_cell_constant_table
 from volumential.volume_fmm import drive_volume_fmm
 
 
-def _off_box_references(probes, sources, areas, density):
-    """Return direct midpoint sums and exact square integrals for s=1/2."""
-    half_width = np.sqrt(areas)/2
-    point, cell = [], []
-    for x in probes:
-        d = x - sources
+def _references(coords, areas, density, tree, traversal, queue):
+    """Return near-exact/far-midpoint and exact cell references for every target."""
+    permutation = tree.user_source_ids.get(queue)
+    starts = tree.box_source_starts.get(queue)
+    counts = tree.box_source_counts_nonchild.get(queue)
+    csr_starts = traversal.neighbor_source_boxes_starts.get(queue)
+    src_boxes = traversal.neighbor_source_boxes_lists.get(queue)
+    width = np.sqrt(areas)
+    # Exact target-cell exterior for the unit square at s=1/2, scaled by h^-1.
+    point = density * (4*np.sqrt(2)/np.pi) / width
+    cell = point.copy()
+    active_ids = np.flatnonzero(density)
+    # There is exactly one quadrature point in each source/target leaf.
+    for row, target_box in enumerate(traversal.target_boxes.get(queue)):
+        assert counts[target_box] == 1
+        target = permutation[starts[target_box]]
+        ids = active_ids[active_ids != target]
+        d = coords[target] - coords[ids]
+        half_width = width[ids]/2
         r2 = np.sum(d*d, axis=1)
-        point.append(-(areas*density) @ r2**(-1.5)/(2*np.pi))
-        # Divergence theorem: a signed face at normal distance t contributes
-        # the jump of z/[t sqrt(t²+z²)] over its tangential interval.
-        flux = np.zeros_like(areas)
+        midpoint = -areas[ids]*r2**(-1.5)/(2*np.pi)
+        # Divergence theorem over a source square. A signed face at normal
+        # distance t contributes the tangential jump of z/[t sqrt(t²+z²)].
+        flux = np.zeros(len(ids))
         for axis in (0, 1):
             a, b = -half_width-d[:, 1-axis], half_width-d[:, 1-axis]
             for t in (half_width+d[:, axis], half_width-d[:, axis]):
                 nonzero = t != 0
                 flux[nonzero] += ((b[nonzero]/np.hypot(t[nonzero], b[nonzero])
                                    - a[nonzero]/np.hypot(t[nonzero], a[nonzero]))/t[nonzero])
-        cell.append(density @ flux/(2*np.pi))
-    return np.asarray(point), np.asarray(cell)
-
-
-def _off_box_probes(tree, traversal, probe, density, queue):
-    """Keep targets only when all List 1 sources have zero density."""
-    permutation = tree.user_source_ids.get(queue)
-    starts = tree.box_source_starts.get(queue)
-    counts = tree.box_source_counts_nonchild.get(queue)
-    neighbor_starts = traversal.neighbor_source_boxes_starts.get(queue)
-    neighbors = traversal.neighbor_source_boxes_lists.get(queue)
-    for row, box in enumerate(traversal.target_boxes.get(queue)):
-        source_boxes = neighbors[neighbor_starts[row]:neighbor_starts[row+1]]
-        if any(np.any(density[permutation[starts[b]:starts[b]+counts[b]]]) for b in source_boxes):
-            probe[permutation[starts[box]:starts[box]+counts[box]]] = False
-    if not np.any(probe):
-        raise ValueError("no probes with separated source support")
-    return probe
+        exact = flux/(2*np.pi)
+        neighbor_boxes = src_boxes[csr_starts[row]:csr_starts[row+1]]
+        near = np.isin(ids, permutation[starts[neighbor_boxes]])
+        point[target] += np.where(near, exact, midpoint) @ density[ids]
+        cell[target] += exact @ density[ids]
+    return point, cell
 
 
 def run_level(queue, level, factors=(0., 0.6), fmm_order=2):
@@ -79,12 +80,10 @@ def run_level(queue, level, factors=(0., 0.6), fmm_order=2):
         rho = np.where(coords[:, 0]<-.2, np.exp(-8*np.sum((coords+.32)**2, axis=1)), 0.)
         dev = cla.to_device(queue, rho)
         (out,) = drive_volume_fmm(trav, wrangler, weights*dev, dev, extent_aware=bool(factor))
-        probes = _off_box_probes(tree, trav, (coords[:, 0]>.15) & (coords[:, 1]<.15), rho, queue)
-        sources = rho != 0
-        direct, cell = _off_box_references(coords[probes], coords[sources], weights.get(queue)[sources], rho[sources])
-        actual = out.get()[probes]
+        direct, cell = _references(coords, weights.get(queue), rho, tree, trav, queue)
+        actual = out.get()
         samples.append(dict(
-            level=level, cells=int(tree.ntargets), probes=int(np.sum(probes)), target_extent_factor=factor,
+            level=level, cells=int(tree.ntargets), target_extent_factor=factor,
             list3_close=int(len(trav.from_sep_close_smaller_lists)) if factor else 0,
             list4_close=int(len(trav.from_sep_close_bigger_lists)) if factor else 0,
             relative_l2_direct=float(np.linalg.norm(actual-direct)/np.linalg.norm(direct)),

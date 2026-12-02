@@ -280,7 +280,7 @@ record.
 
 ### Extent-aware close interactions
 
-With a boxtree traversal built using finite source or target radii,
+With a boxtree traversal built using finite target radii,
 pass `extent_aware=True` to `drive_volume_fmm` to evaluate separated close
 interactions in lists 3 and 4 using direct, quadrature-weighted particle sums.
 Choose radii when constructing the tree, in the same units as the coordinates.
@@ -316,8 +316,10 @@ and uncompressed Sumpy volume-Taylor expansions for the table's
 `integral_knl`. The working example in
 `scripts/fractional_extent_refinement.py` builds the graded mesh, sets the
 target radius, and evaluates the same density with and without close-list
-corrections. It reports two errors at probes with separated source support.
-The point-sum reference isolates the FMM expansion error. An independent
-face integral over each square measures the total error against the exact
-integral of the represented cell-constant density. A smaller expansion error
+corrections. It reports two errors across all leaf centers, including targets with nonzero
+density. Both references include the analytic positive diagonal. Summing
+point strengths outside List 1 and integrating neighbor squares exactly
+isolates the FMM expansion error. Integrating every source square by an
+independent face formula measures the total error against the exact
+cell-constant operator. A smaller expansion error
 can leave midpoint quadrature as the dominant error.

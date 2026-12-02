@@ -51,8 +51,48 @@ def test_fractional_fmm_graded_refinement(record_property):
     series = [benchmark["run_level"](queue, level) for level in (2, 3)]
     record_property("fractional_extent_series", json.dumps(series))
     for baseline, extent in series:
-        assert baseline["probes"] == extent["probes"] > 0
+        assert baseline["cells"] == extent["cells"] > 0
         assert extent["list3_close"] > 0 and extent["list4_close"] > 0
         assert extent["relative_l2_direct"] < baseline["relative_l2_direct"]
-        assert extent["relative_l2_cell"] < 0.05
+        assert extent["relative_l2_cell"] < 0.1
     assert series[1][1]["cells"] > series[0][1]["cells"]
+
+
+def test_device_payload_tracks_changed_fractional_exterior():
+    from collections import OrderedDict
+    from _opencl_test_utils import create_table_build_queue_or_skip
+    from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
+
+    queue = create_table_build_queue_or_skip()
+    table = fractional_cell_constant_table(2, .5, 1.)
+    cache = NearFieldPayloadCacheMixin()
+    cache.potential_kind = 2
+    cache._nearfield_device_payload_cache = OrderedDict()
+    cache._nearfield_device_payload_cache_max = 3
+    args = ("unchanged table entries", queue, table, [table], np.dtype(np.float64))
+    original = cache._get_cached_nearfield_payload(*args)
+    old_values = original["exterior_mode_nmlz_dev"].get(queue)
+    assert cache._get_cached_nearfield_payload(*args) is original
+    table.kernel_exterior_normalizers *= 2
+    updated = cache._get_cached_nearfield_payload(*args)
+    np.testing.assert_allclose(updated["exterior_mode_nmlz_dev"].get(queue), 2*old_values)
+    table.kernel_exterior_normalizers[:] = np.nan
+    with pytest.raises(ValueError, match="positive exterior normalizer"):
+        cache._get_cached_nearfield_payload(*args)
+
+
+@pytest.mark.parametrize("point_sum", [True, False])
+def test_fractional_evaluation_rejects_missing_diagonal_or_target_density(point_sum):
+    from types import SimpleNamespace
+    from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
+    from volumential.volume_fmm import drive_volume_fmm
+
+    class Wrangler(ExpansionWranglerInterface):
+        dtype = np.float64
+        potential_kind = 2
+
+    tree = SimpleNamespace(nsources=1, ntargets=2, sources_are_targets=False)
+    message = "omits the fractional self" if point_sum else "target density on source nodes"
+    with pytest.raises(ValueError, match=message):
+        drive_volume_fmm(SimpleNamespace(tree=tree), Wrangler(), np.ones(1), np.ones(1),
+                         direct_evaluation=point_sum, auto_interpolate_targets=False)

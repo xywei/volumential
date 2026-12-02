@@ -54,12 +54,8 @@ class NearFieldPayloadCacheMixin:
         near_field_tables,
         eval_dtype,
     ):
-        payload = self._nearfield_device_payload_cache.get(cache_key)
-        if payload is not None:
-            self._nearfield_device_payload_cache.move_to_end(cache_key)
-            return payload
-
         if getattr(self, "potential_kind", 1) == 2:
+            exterior_signature = []
             for table in near_field_tables:
                 values = np.asarray(table.kernel_exterior_normalizers)
                 if (values.shape != (table.n_q_points,) or not np.all(np.isfinite(values))
@@ -68,6 +64,14 @@ class NearFieldPayloadCacheMixin:
                         "fractional evaluation requires a positive exterior normalizer "
                         "at every target; call build_kernel_exterior_normalizer_table"
                     )
+
+                exterior_signature.append((values.dtype.str, values.tobytes()))
+            cache_key = (cache_key, tuple(exterior_signature))
+
+        payload = self._nearfield_device_payload_cache.get(cache_key)
+        if payload is not None:
+            self._nearfield_device_payload_cache.move_to_end(cache_key)
+            return payload
 
         distinct_numbers = set()
         for vec in table0.interaction_case_vecs:
