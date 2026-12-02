@@ -72,3 +72,23 @@ def test_cuts_and_nonself_targets(target):
         for bounds in product(((0.0, 0.3), (0.3, 1.0)), repeat=len(target))
     ]
     np.testing.assert_allclose(sum(partials), fine, atol=1.0e-13, rtol=0)
+
+
+@pytest.mark.parametrize("target", [(-1.4, 0.25), (0.15, 0.3, 2.4)])
+def test_coarser_neighbor_matches_smooth_volume_quadrature(target):
+    dim = len(target)
+    values, _ = separable_windowed_channel_entries(
+        target, dim=dim, q_order=3, p_star=6, source_box_extent=1.0, window_theta=4
+    )
+    # With the target more than a box width away, ordinary tensor Gauss
+    # integration gives a smooth independent reference for constant density.
+    nodes, weights = np.polynomial.legendre.leggauss(24)
+    coords = np.stack(
+        np.meshgrid(*([(1 + nodes) / 2] * dim), indexing="ij"), axis=-1
+    )
+    weights_nd = np.prod(np.meshgrid(*([weights / 2] * dim), indexing="ij"), axis=0)
+    radius = np.linalg.norm(coords - target, axis=-1)
+    for channel, result in enumerate(values):
+        profile = rta._normalized_windowed_channel_profile(dim, channel, 1 / 16)
+        expected = np.sum(weights_nd * profile(radius))
+        np.testing.assert_allclose(result.sum(), expected, rtol=1e-10, atol=1e-17)

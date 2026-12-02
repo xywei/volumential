@@ -184,3 +184,35 @@ timings include mode and channel evaluation. They exclude table generation,
 certification, cache I/O and List-1 application. At the near-corner 2D node
 the lower-order Duffy result differed by up to 1.95e-7, so that timing run
 alone cannot establish high-accuracy agreement at the corner.
+
+### Covering a complete 2:1 interaction list
+
+A touching target box can be twice the source width. Its farthest face is
+two source widths from the source boundary, so the per-coordinate target
+range is $[-2h,3h]$ for a source interval $[0,h]$. Restricting targets to
+$[-h,2h]$ would omit 20 of the 112 symmetry-reduced target groups in 2D at
+order four and 43 of the 266 groups in 3D at order three.
+
+For a unit source box, window parameter 16 and six normalized channels,
+group the library's canonical entry IDs by case and target, evaluate once
+per group and retain the requested source modes. The table below reports
+wall seconds on a single CPU thread with no device kernel. Each row starts
+from a fresh process after imports. Preparation includes canonicalization
+and grouping. Peak RSS is the process high-water mark including imports.
+The retained arrays use binary64.
+
+| Dimension and order | Canonical entries per channel | Array bytes | Prepare (s) | Evaluate (s) | Peak RSS (MiB) | Maximum change on doubling heat order |
+|---|---:|---:|---:|---:|---:|---:|
+| 2D, 4 | 1084 | 52032 | .131 | .236 | 130 | 1.4e-16 |
+| 3D, 3 | 2510 | 120480 | .191 | .566 | 130 | 1.2e-15 |
+
+These timings cover the normalized windowed prefix only. The existing
+production path also builds the smooth remainder, recombines channels,
+certifies the result and registers the table.
+
+For every 2D canonical entry in all six channels, the independent Duffy
+build at regular/radial orders 80/181 took 12.6 seconds and differed by up
+to 2.2e-10. At 160/251 it took 27.8 seconds and differed by at most
+4.6e-16. The 3D complete-family error column measures internal convergence.
+The separate regression tests compare representative 3D entries with Duffy
+and smooth coarser-box integrals with tensor Gauss quadrature.
