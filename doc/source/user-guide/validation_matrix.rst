@@ -71,7 +71,9 @@ Current Capability Matrix
      - Real scalar, derivative signs, symmetry-reduced payloads
      - Smoke/regression tests cover table construction, cache schema,
        orbit reconstruction, source/target derivative signs, and direct
-       per-level versus rescaled table comparisons.
+       per-level versus rescaled table comparisons. In 2D the graded-tree
+       volume FMM checks two quadrature orders against an exact potential,
+       and the far field against a direct point sum on the same nodes.
      - Broader nonuniform stress and memory-scaling tests remain performance
        work rather than correctness coverage.
    * - Helmholtz split reuse
@@ -91,13 +93,15 @@ Current Capability Matrix
        source derivative behavior at fixed representative parameters.
      - Same backend/mixed-combination policy audit as Helmholtz; broader
        parameter ladders remain benchmark coverage.
-   * - Cahn-Hilliard and other legacy kernels
-     - As implemented by existing specialized tests
-     - Focused compatibility and cache/schema checks
-     - Real scalar paths where currently exposed
-     - Existing regression tests preserve table-manager and legacy cache
-       behavior.
-     - Not yet represented in a unified numerical validation matrix.
+   * - Cahn-Hilliard
+     - 2D
+     - Pointwise radial evaluation and same-box volume potential
+     - Real scalar
+     - The regression suite compares radial representations near the origin.
+       The optional long-run case uses adaptive singular quadrature and checks
+       the fourth-order PDE residual for a constant source.
+     - The same-box check requires ``--longrun``. Neither case establishes
+       convergence of a full volume FMM solve.
    * - Matrix/vector PDE kernel families
      - Planned
      - Planned vector/tensor modes
