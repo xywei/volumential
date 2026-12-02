@@ -119,3 +119,12 @@ not retried until it passes.
   test tiers.
 - {doc}`../user-guide/table-build-routing` — build routing, and why it belongs
   in the record.
+
+```{toctree}
+:hidden:
+
+near-field-feasibility
+```
+
+{doc}`near-field-feasibility` compares interpolation and matrix factorization
+costs for near-field tables.
