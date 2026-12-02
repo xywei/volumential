@@ -59,6 +59,16 @@ class NearFieldPayloadCacheMixin:
             self._nearfield_device_payload_cache.move_to_end(cache_key)
             return payload
 
+        if getattr(self, "potential_kind", 1) == 2:
+            for table in near_field_tables:
+                values = np.asarray(table.kernel_exterior_normalizers)
+                if (values.shape != (table.n_q_points,) or not np.all(np.isfinite(values))
+                        or np.any(values.imag != 0) or np.any(values.real <= 0)):
+                    raise ValueError(
+                        "fractional evaluation requires a positive exterior normalizer "
+                        "at every target; call build_kernel_exterior_normalizer_table"
+                    )
+
         distinct_numbers = set()
         for vec in table0.interaction_case_vecs:
             for cvc in vec:

@@ -1480,6 +1480,8 @@ class NearFieldInteractionTableManager:
         return self.root_extent * (2 ** (-source_box_level))
 
     def _reject_removed_compute_method_kwarg(self, kwargs, where):
+        if kwargs.get("inverse_droste"):
+            raise ValueError(f"inverse_droste is unsupported by the Duffy builder ({where})")
         if "compute_method" in kwargs:
             raise TypeError(
                 "compute_method has been removed; DuffyRadial is used for all "
