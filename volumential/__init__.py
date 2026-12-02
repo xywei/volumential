@@ -1,3 +1,21 @@
+"""Volumential computes 2D and 3D volume potentials using the fast multipole
+method.
+
+This module is the package entry point.  It owns
+
+- the re-exported top-level names listed in ``__all__``
+  (:class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`,
+  :class:`~volumential.table_manager.NearFieldInteractionTableManager` and
+  :func:`~volumential.singular_integral_2d.box_quad`),
+- the package version string :data:`volumential_version`,
+- the persistent :data:`code_cache` used by generated :mod:`loopy` kernels, and
+- the process-wide optimization and caching switches
+  (:data:`OPT_ENABLED`, :data:`CACHING_ENABLED`, :func:`set_optimization_enabled`,
+  :func:`set_caching_enabled` and :class:`CacheMode`).
+
+Everything else lives in the submodules; see the documentation's module map.
+"""
+
 __copyright__ = "Copyright (C) 2017 - 2018 Xiaoyu Wei"
 
 __license__ = """
@@ -20,25 +38,36 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 import os
+from types import TracebackType
 
 from pytools.persistent_dict import WriteOncePersistentDict
 
-from volumential.nearfield_potential_table import (  # noqa: F401
-    NearFieldInteractionTable,
-)
+from volumential.nearfield_potential_table import NearFieldInteractionTable
 from volumential.singular_integral_2d import box_quad
-from volumential.table_manager import NearFieldInteractionTableManager  # noqa: F401
+from volumential.table_manager import NearFieldInteractionTableManager
 from volumential.version import VERSION_TEXT
 
 
+#: The package version as a string, i.e.
+#: :data:`volumential.version.VERSION_TEXT`.
 volumential_version = VERSION_TEXT
 
-__all__ = ["volumential_version", "box_quad", "nearfield_potential_table"]
+__all__ = [
+    "CACHING_ENABLED",
+    "OPT_ENABLED",
+    "CacheMode",
+    "NearFieldInteractionTable",
+    "NearFieldInteractionTableManager",
+    "box_quad",
+    "code_cache",
+    "nearfield_potential_table",
+    "set_caching_enabled",
+    "set_optimization_enabled",
+    "volumential_version",
+]
 
-__doc__ = """
-:mod:`volumential` can compute 2/3D volume potentials using FMM.
-"""
-
+#: Persistent cache for the generated :mod:`loopy` kernels, keyed by the
+#: package version and the kernel revision.
 code_cache = WriteOncePersistentDict(
     "volumential-code-cache-v0-" + VERSION_TEXT,
     safe_sync=False,
@@ -46,12 +75,15 @@ code_cache = WriteOncePersistentDict(
 
 # {{{ optimization control
 
+#: Whether generated :mod:`loopy` kernels are optimized.  Set from the
+#: ``VOLUMENTIAL_NO_OPT`` environment variable at import time; change it
+#: through :func:`set_optimization_enabled`.
 OPT_ENABLED = True
 
 OPT_ENABLED = "VOLUMENTIAL_NO_OPT" not in os.environ
 
 
-def set_optimization_enabled(flag):
+def set_optimization_enabled(flag: bool) -> None:
     """Set whether the :mod:`loopy` kernels should be optimized."""
     global OPT_ENABLED
     OPT_ENABLED = flag
@@ -62,6 +94,10 @@ def set_optimization_enabled(flag):
 # {{{ cache control
 
 
+#: Whether :mod:`loopy` may use its disk caches.  Set from the
+#: ``VOLUMENTIAL_NO_CACHE`` and ``CG_NO_CACHE`` environment variables at
+#: import time; change it through :func:`set_caching_enabled` or the
+#: :class:`CacheMode` context manager.
 CACHING_ENABLED = True
 
 CACHING_ENABLED = (
@@ -69,7 +105,7 @@ CACHING_ENABLED = (
 )
 
 
-def set_caching_enabled(flag):
+def set_caching_enabled(flag: bool) -> None:
     """Set whether :mod:`loopy` is allowed to use disk caching for its various
     code generation stages.
     """
@@ -82,15 +118,20 @@ class CacheMode:
     disk caches.
     """
 
-    def __init__(self, new_flag):
+    def __init__(self, new_flag: bool) -> None:
         self.new_flag = new_flag
 
-    def __enter__(self):
+    def __enter__(self) -> None:
         global CACHING_ENABLED
         self.previous_mode = CACHING_ENABLED
         CACHING_ENABLED = self.new_flag
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         global CACHING_ENABLED
         CACHING_ENABLED = self.previous_mode
         del self.previous_mode

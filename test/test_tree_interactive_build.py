@@ -1,8 +1,14 @@
+"""Tests for interactive box-tree construction: refinement/coarsening flag
+handling and remapping, topology rebuilds from geometry, unreachable-box
+pruning and level restriction.
+"""
+
+import contextlib
+
 import numpy as np
 import pytest
 
 import pyopencl as cl
-
 from boxtree import (
     make_tree_of_boxes_root,
     refine_and_coarsen_tree_of_boxes,
@@ -12,11 +18,10 @@ from boxtree import (
 from volumential.tree_interactive_build import (
     BoxTree,
     QuadratureOnBoxTree,
-    _are_adjacent,
-    _box_paths_from_topology,
-    _compute_box_flags,
     _box_keys_from_geometry,
+    _box_paths_from_topology,
     _coarsen_tree_of_boxes_compat,
+    _compute_box_flags,
     _enforce_level_restriction,
     _prune_unreachable_boxes,
     _rebuild_tob_from_geometry,
@@ -138,6 +143,142 @@ def test_box_tree_refine_and_quadrature(ctx_factory):
     assert q_weights.size > 0
     assert len(cell_centers) == 2
     assert cell_measures.size == tree.n_active_boxes
+
+
+def test_box_tree_refinement_stays_local(ctx_factory):
+    """Refining one leaf must not refine the rest of its level.
+
+    The balancer once also required every colleague of a non-leaf box to be
+    non-leaf. That rule propagates from colleague to colleague across the whole
+    level, so refining any leaf made the tree uniform one level deeper.
+    """
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+
+    tree = BoxTree()
+    tree.generate_uniform_boxtree(
+        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=3
+    )
+    assert tree.n_active_boxes == 16
+
+    refine_flags = np.zeros(tree.nboxes, dtype=bool)
+    refine_flags[int(tree.active_boxes.get()[0])] = True
+    tree.refine_and_coarsen(
+        refine_flags, np.zeros_like(refine_flags), error_on_ignored_flags=False
+    )
+
+    # The refined leaf becomes four leaves one level deeper; its neighbours
+    # are one level coarser than those, which the 2:1 condition allows.
+    leaf_levels = tree.box_levels.get()[tree.active_boxes.get()]
+    assert np.bincount(leaf_levels, minlength=4).tolist() == [0, 0, 15, 4]
+
+
+def test_box_tree_refines_leaves_of_two_levels_in_one_call(ctx_factory):
+    """One refine call on leaves of two levels puts every child in place.
+
+    Before upstream commit 13c9db9, boxtree's
+    ``refine_and_coarsen_tree_of_boxes`` gave the new children the wrong
+    parent whenever one call refined more than one leaf (it tiled the list of
+    refined boxes where it should have repeated it), and it did not remap
+    parent and child ids after sorting the boxes by level. A child took its
+    level from that wrong parent. While the refined leaves share a level, only
+    the parent ids are wrong, and ``BoxTree`` rebuilds them from the geometry;
+    leaves of different levels give some children the wrong level and center.
+    The balancer keeps trees graded rather than uniform, so adaptive
+    refinement makes such calls all the time.
+
+    The call below splits a level-2 and a level-4 leaf. With one level-2 and
+    one level-3 leaf, the tree that ``BoxTree`` rebuilds after every call
+    happens to come out right; here it does not, and a stale boxtree leaves six
+    leaves missing and nine that should not exist, without an error.
+    """
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+
+    root_min = np.array([-1.0, -1.0])
+    root_extent = 2.0
+    tree = BoxTree()
+    tree.generate_uniform_boxtree(
+        queue, root_vertex=root_min, root_extent=root_extent, nlevels=3
+    )
+
+    def refine_leaves_at(points):
+        leaves = tree.active_boxes.get()
+        levels = tree.box_levels.get()[leaves]
+        centers = tree.box_centers.get()[:, leaves]
+        half_sides = 0.5 * root_extent / 2.0**levels
+        refine_flags = np.zeros(tree.nboxes, dtype=bool)
+        for point in points:
+            offsets = np.abs(centers - np.asarray(point)[:, None])
+            (ileaf,) = np.flatnonzero(np.all(offsets < half_sides, axis=0))
+            refine_flags[leaves[ileaf]] = True
+        tree.refine_and_coarsen(
+            refine_flags, np.zeros_like(refine_flags), error_on_ignored_flags=True
+        )
+
+    # 4 x 4 leaves of level 2; split the one in the lower left corner, then
+    # its level-3 child in the corner. Each call refines leaves of one level.
+    corner = (-0.95, -0.95)
+    refine_leaves_at([corner])
+    refine_leaves_at([corner])
+    # One call: the level-2 leaf in the upper right corner and the level-4
+    # leaf in the lower left corner. Neither split breaks the 2:1 condition,
+    # so the balancer adds nothing.
+    refine_leaves_at([(0.9, 0.9), corner])
+
+    tob = tree._tree
+    levels = np.asarray(tob.box_levels, dtype=np.int64)
+    centers = np.asarray(tob.box_centers)
+    parents = np.asarray(tob.box_parent_ids, dtype=np.int64)
+    children = np.asarray(tob.box_child_ids, dtype=np.int64)
+    sizes = root_extent / 2.0**levels
+
+    # Every box but the root is one level deeper than its parent, sits in one
+    # quadrant of it, and is listed among its children.
+    (root,) = np.flatnonzero(parents < 0)
+    assert levels[root] == 0
+    for ibox in range(tob.nboxes):
+        if ibox == root:
+            continue
+        parent = parents[ibox]
+        assert levels[ibox] == levels[parent] + 1, ibox
+        assert np.allclose(
+            np.abs(centers[:, ibox] - centers[:, parent]), sizes[parent] / 4
+        ), ibox
+        assert ibox in children[:, parent], ibox
+
+    # The leaves are the ones the three calls should have made, and the tree
+    # holds nothing but them and their ancestors.
+    def grid_keys(boxes):
+        return {
+            (
+                int(levels[ibox]),
+                *np.floor((centers[:, ibox] - root_min) / sizes[ibox])
+                .astype(int)
+                .tolist(),
+            )
+            for ibox in boxes
+        }
+
+    def split(key):
+        level, i, j = key
+        return {(level + 1, 2 * i + a, 2 * j + b) for a in (0, 1) for b in (0, 1)}
+
+    expected_leaves = (
+        ({(2, i, j) for i in range(4) for j in range(4)} - {(2, 0, 0), (2, 3, 3)})
+        | (split((2, 0, 0)) - {(3, 0, 0)})
+        | (split((3, 0, 0)) - {(4, 0, 0)})
+        | split((2, 3, 3))
+        | split((4, 0, 0))
+    )
+    leaves = np.flatnonzero(np.all(children == 0, axis=0))
+    assert grid_keys(leaves) == expected_leaves
+    assert grid_keys(tree.active_boxes.get()) == expected_leaves
+    assert tob.nboxes == 1 + 4 + 16 + 4 * 4
+
+    # The device views agree with the tree they were made from.
+    assert np.array_equal(tree.box_levels.get(), levels)
+    assert np.allclose(tree.box_centers.get(), centers)
 
 
 def test_box_tree_coarsen_leaf_flags_reduce_uniform_tree(ctx_factory):
@@ -375,20 +516,16 @@ def test_box_tree_mixed_refine_coarsen_remaps_coarsen_flags(ctx_factory):
     expected_with_remap = canonicalize_tob(expected_with_remap)
     expected_with_remap_keys = _box_keys_from_tob(expected_with_remap)
 
-    expected_without_remap_keys = None
+    # Exercise the un-remapped ("naive") flag path as well.  It is allowed to
+    # fail outright, and its result is deliberately not compared against: the
+    # assertion below is only about the remapped expectation.
     naive_coarsen_flags = _resize_bool_flags(coarsen_flags, refined_tob.nboxes)
-    try:
-        expected_without_remap = _coarsen_tree_of_boxes_compat(
+    with contextlib.suppress(ValueError, RuntimeError):
+        _coarsen_tree_of_boxes_compat(
             refined_tob,
             naive_coarsen_flags,
             error_on_ignored_flags=True,
         )
-    except (ValueError, RuntimeError):
-        expected_without_remap = None
-
-    if expected_without_remap is not None:
-        expected_without_remap = canonicalize_tob(expected_without_remap)
-        expected_without_remap_keys = _box_keys_from_tob(expected_without_remap)
 
     tree._tree = old_tob
 
@@ -556,8 +693,8 @@ def test_rebuild_tob_from_geometry_ignores_nonroot_center_collisions():
     rebuilt_levels = np.asarray(rebuilt.box_levels, dtype=np.int32)
     for parent_id in range(rebuilt.nboxes):
         parent_level = int(rebuilt_levels[parent_id])
-        for child_id in np.asarray(rebuilt.box_child_ids)[:, parent_id]:
-            child_id = int(child_id)
+        for raw_child_id in np.asarray(rebuilt.box_child_ids)[:, parent_id]:
+            child_id = int(raw_child_id)
             if child_id != 0:
                 assert int(rebuilt_levels[child_id]) == parent_level + 1
 
@@ -602,7 +739,7 @@ def test_rebuild_tob_from_geometry_rejects_cyclic_child_links():
 
     with pytest.raises(
         ValueError,
-        match="(cyclic or repeated (?:child|parent) links|multiple parent paths)",
+        match=r"(cyclic or repeated (?:child|parent) links|multiple parent paths)",
     ):
         _rebuild_tob_from_geometry(cyclic_tob)
 
@@ -640,6 +777,10 @@ def test_enforce_level_restriction_balances_adjacent_leaf_levels():
         assert np.all(np.abs(neighbor_levels - level_i) <= 1)
 
     assert int(np.max(levels)) <= initial_max_level
+    # Balancing grades the tree away from the refined corner; it does not
+    # refine the whole domain to the corner's level.
+    assert np.unique(leaf_levels).size > 1
+    assert leaf_ids.size < 4**initial_max_level
 
 
 def test_enforce_level_restriction_nboxes_guard_is_fail_fast(monkeypatch):

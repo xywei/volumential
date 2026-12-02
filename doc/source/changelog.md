@@ -1,0 +1,265 @@
+# Changelog
+
+Volumential's first release is `2026.1`, and it carries everything merged
+before it, so this list is organized by merged pull request, by month, under
+the release that carries it. Each entry links to the pull request, which
+carries the review discussion and the full diff. See {doc}`development/releases`
+for how a release is made.
+
+## 2026.1
+
+### October 2026
+
+Tables and numerics
+: [#204](https://github.com/xywei/volumential/pull/204) — form the local
+  expansions of List 4 pairs from upsampled sources. On a 2:1 tree such a
+  source box is twice the size of the target box and only half its own size
+  away from it, where point quadrature at its nodes is much less accurate than
+  for the other far pairs. Its density is now interpolated to a Gauss rule with
+  `ceil(1.5 * q_order)` nodes per axis, and P2L runs from those nodes; both
+  wranglers take `list4_upsampling`, and `1` restores point quadrature. **What
+  changes for existing callers:** in 1-D and 2-D the upsampling is on by
+  default, so results on graded trees change; uniform trees have no List 4 and
+  do not. On the graded-tree test the max error at `q_order` 8 falls by 21%,
+  and on trees with more grading by up to a factor of 166, for 1.7 to 4% of
+  the near-field time. In 3-D it added 1.5 to 45% and is opt-in
+  (`list4_upsampling=1.5`) ({ref}`graded-tree-list4`,
+  [#178](https://github.com/xywei/volumential/issues/178)).
+: [#203](https://github.com/xywei/volumential/pull/203) — rebuild the 2D
+  tables that a cache got from the scalar builder before #200 for a kernel that
+  can be complex valued. Such a table holds the real part of the right table:
+  real entries in a real table, which a complex manager also reads, or an
+  imaginary part of zero in a complex one. It loaded as if nothing were wrong.
+  Every DuffyRadial build now records `table.builder_revision` with its
+  routing, and the cache stores it with the payload. **What happens to an
+  existing cache:** a 2D DuffyRadial table that records no revision, whose
+  routing is not `batched`, whose entries are real or complex with every
+  imaginary part exactly zero, and whose kernel can be complex valued is a
+  cache miss: the first `get_table` rebuilds it, logs a `WARNING` naming it,
+  and stores the rebuilt table with the revision. That takes in some tables
+  that were right, such as 2D Yukawa tables, whose imaginary part is zero in
+  fact; they are rebuilt once. A real manager cannot rebuild a 2D Helmholtz
+  table, since the scalar builder now refuses one, so its `get_table` raises a
+  `RuntimeError` where it used to serve the real part; a complex manager
+  rebuilds it as a complex table. A manager opened read-only cannot rebuild, so
+  `get_table` raises a `RuntimeError` for any such table instead of serving it.
+  Everything else in the cache — tables of real-valued kernels such as Laplace,
+  3D tables, batched builds, tables with a nonzero imaginary part, registered
+  external tables — loads as before, and the cache schema version does not
+  change ({doc}`user-guide/table-build-routing`,
+  [#201](https://github.com/xywei/volumential/issues/201)).
+
+Infrastructure
+: [#212](https://github.com/xywei/volumential/pull/212) — pin the Git
+  dependencies in `pyproject.toml`, release through Git tags, and set the
+  version to `2026.1`, the first release. PyPI rejects any distribution whose
+  metadata has a direct reference, and Volumential's `inducer` dependencies
+  are only usable from Git
+  ([#211](https://github.com/xywei/volumential/issues/211)), so a release is a
+  tag `v<version>`, installed with
+  `pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1"`,
+  and a tag now makes a GitHub Release with the sdist and wheel rather than a
+  PyPI upload. The dependencies that came from Git are direct references
+  pinned to the commits `uv.lock` had, so pip installs them too, and the
+  `[tool.uv.sources]` table is gone. The `fmmlib` extra pins `pyfmmlib` the
+  same way, to the commit of its `v2026.1` tag, so it builds `pyfmmlib` from
+  source and needs a Fortran compiler with OpenMP; without one, leave the
+  extra out and install `pyfmmlib` `2026.1` or later from PyPI's wheels or
+  conda-forge. `pyopencl` asks for `2026.1.4` or later, which conda-forge does
+  not have yet, so it comes from PyPI's wheel, whose ICD loader has to be
+  pointed at a conda environment's PoCL with `OCL_ICD_VENDORS`; the
+  development recipes now export it. **What changes for an existing
+  environment:** the other pins are the commits the lock had; a sync moves
+  `pyfmmlib` from the locked commit of upstream `main` to the `v2026.1`
+  commit, the same code plus a version bump, and `pyopencl` from `2026.1.2`
+  to `2026.1.4`. CI installed the heads of upstream `main`, whatever the lock
+  said; it now tests the pins, and a weekly job in `CI Full` tests the heads,
+  `pyfmmlib`'s included. `scripts/bump_git_pins.py` moves the pins
+  ({doc}`getting-started/installation`, {doc}`development/releases`).
+
+### September 2026
+
+Documentation
+: [#152](https://github.com/xywei/volumential/pull/152) — build, link-check
+  and preview the site on every pull request against `main` through a
+  `Documentation` CI job,
+  add the GitHub Pages deployment workflow, and retire the GitLab documentation
+  job ({doc}`development/ci`).
+: [#149](https://github.com/xywei/volumential/pull/149) — content hygiene: a
+  gallery page for the example scripts, the notebooks rendered without
+  execution, a sitemap and OpenGraph metadata, docstrings on six modules, API-page
+  coverage reported by `sphinx.ext.coverage`, and docstring coverage
+  ratcheted by `interrogate`.
+: [#148](https://github.com/xywei/volumential/pull/148) — information
+  architecture: the Diátaxis layout of this site, redirects for the old page
+  URLs, and `README.md` reduced to a landing page (reviewed as
+  [#147](https://github.com/xywei/volumential/pull/147), re-landed on `main`
+  as #148).
+: [#146](https://github.com/xywei/volumential/pull/146) — rebuild the
+  documentation toolchain: `pydata-sphinx-theme`, MyST Markdown,
+  `sphinx-copybutton`, `sphinx-design`, a recursive `autosummary` API tree, and
+  a `nitpicky` build with warnings as errors and a link check.
+: [#144](https://github.com/xywei/volumential/pull/144) — acknowledge
+  AI-assisted development and automated review
+  ({doc}`development/ai-assisted-development`).
+
+Evidence and benchmarks
+: [#163](https://github.com/xywei/volumential/pull/163) — move the benchmark
+  drivers, the two split-order convergence sweeps and their driver-only tests
+  out to the manuscript repository, which pins the Volumential revision it
+  measured; `7c75ed1` is the last revision that carries them in this tree. The
+  `Examples (Smoke)` CI job no longer runs their smoke modes, and
+  {doc}`benchmarks/index` is now contributor guidance on what a measurement
+  must record rather than a per-driver reference.
+: [#143](https://github.com/xywei/volumential/pull/143) — Paper 1 evidence
+  library, drivers, table-builder fixes and modernization.
+: [#134](https://github.com/xywei/volumential/pull/134) — per-phase operation
+  and time shares of end-to-end solves.
+: [#133](https://github.com/xywei/volumential/pull/133) — Helmholtz and
+  windowed-assembled rows for the 3D composition benchmark.
+: [#132](https://github.com/xywei/volumential/pull/132) — 3D split-parameter
+  sweep with a resolved FMM-order rule.
+
+Tables and numerics
+: [#200](https://github.com/xywei/volumential/pull/200) — keep complex values
+  on the 2D scalar DuffyRadial path. Its radial rule called `float()` on every
+  integrand value, so a 2D Helmholtz table built by the scalar builder, with no
+  queue or after a failed batched build, held the real part of the right table
+  and an imaginary part of zero; a complex table also kept its points in its
+  complex dtype. The rule now keeps complex values, as the 3D rule did, and the
+  scalar builder casts its entries to the table dtype once, through the check
+  the batched builder uses: a real table drops an imaginary part only when it
+  is within `256 eps` of the real scale, as it is for 2D Yukawa, whose zero
+  imaginary part cost 17,640 `ComplexWarning`s per run of
+  `test_table_manager.py`. A cached complex 2D table with a scalar routing is
+  worth rebuilding ({doc}`user-guide/table-build-routing`,
+  [#180](https://github.com/xywei/volumential/issues/180)).
+: [#185](https://github.com/xywei/volumential/pull/185) — the far-field
+  direct-sum test from #179 now checks List 1 against the geometry; before, a
+  far box filed in List 1 instead of List 3 or 4 dropped out of both the FMM
+  and the direct sum, and the test passed.
+: [#179](https://github.com/xywei/volumential/pull/179) — pin what #175
+  relies on. One test compares the far field with a direct sum on a tree whose
+  non-leaf boxes have leaf colleagues; another splits leaves of two levels in
+  one `BoxTree.refine_and_coarsen` call, which a `boxtree` older than upstream
+  13c9db9 gets wrong without an error; and `test_volume_fmm_laplace` tightens
+  from 5e-2 to 1e-3. The user guide now states what the 2:1 balancer allows in
+  List 4 and what it costs in accuracy ({ref}`graded-tree-list4`,
+  [#178](https://github.com/xywei/volumential/issues/178)).
+: [#175](https://github.com/xywei/volumential/pull/175) — keep box-tree
+  refinement local. `BoxTree.refine_and_coarsen`, and with it
+  `update_mesh`, used to refine every leaf of a level whenever it refined one,
+  so a refined mesh was always uniform; now it refines the marked leaves and
+  keeps adjacent leaves within one level of each other, so refined meshes are
+  adaptive and node counts and errors change for existing callers. A regression
+  test checks the volume FMM against the exact solution on a graded tree, and
+  `examples/laplace2d_adaptive.py` with its gallery card shows an adaptive
+  volume calculation next to the uniform one ({doc}`examples/gallery`). The
+  gallery manifest now also records the commit of each recorded package
+  installed from Git ({doc}`development/gallery-assets`).
+: [#139](https://github.com/xywei/volumential/pull/139) — emit `cos`/`sin`
+  instead of `cdouble_exp` in the fused Duffy program, about a tenfold speedup
+  on complex kernels ({doc}`user-guide/table-build-routing`).
+: [#137](https://github.com/xywei/volumential/pull/137) — make the
+  batched-to-scalar Duffy fallback loud and recorded, with a strict mode that
+  also refuses cached tables of unverifiable provenance.
+: [#131](https://github.com/xywei/volumential/pull/131) — windowed RKE table
+  assembly: certified assembly of fixed-parameter tables from a
+  parameter-independent windowed channel family
+  ({doc}`design-notes/windowed-channels`).
+
+Infrastructure
+: [#200](https://github.com/xywei/volumential/pull/200) — run the
+  pull-request suite on four `pytest-xdist` workers. `Testing (Linux)` set
+  `CISUPPORT_PARALLEL_PYTEST=yes`, a value `ci-support` does not know, so the
+  suite had always run in one process; with `xdist` the suite took 215 to
+  288 s, where it took 475 and 559 s serially on the two pushes to `main`
+  before it.
+  The end-of-session cleanup of table caches now runs on the controller only,
+  and the completeness tests build their tables under `tmp_path`
+  ({doc}`development/testing`,
+  [#194](https://github.com/xywei/volumential/issues/194)).
+: [#196](https://github.com/xywei/volumential/pull/196) — keep the
+  pull-request suite inside its timeout. The pytest step of `Testing (Linux)`
+  runs under a 900 s timeout and took up to 772 s of it. The two 3D cases of
+  `test_assembled_matches_direct_batched`, 190 to 231 s of that, now run in the
+  full-accuracy tier of `CI Full`, which grows to 81 tests; their direct
+  reference is built on the device `PYOPENCL_CTX` selects, like the rest of
+  the tier ([#186](https://github.com/xywei/volumential/issues/186)).
+: [#195](https://github.com/xywei/volumential/pull/195) — give the two 3D
+  split-versus-nonsplit full-accuracy tests a margin. What they measured was
+  the error of the rule that integrates the smooth split remainder at the
+  base quadrature order: 9.7e-7 for the Helmholtz potential, against a 1e-6
+  tolerance. They now integrate the remainder at order 6, where the largest
+  difference is 2.0e-10, and assert 1e-8. The one-off Yukawa failure of
+  [#190](https://github.com/xywei/volumential/issues/190) is still open.
+: [#193](https://github.com/xywei/volumential/pull/193) — let `PYOPENCL_CTX`
+  pick the device everywhere it had a rule of its own. The eleven manufactured
+  checks of `test_duffy_batched_manufactured.py` skipped on anything but a GPU,
+  so they ran in no CI job; they now take the `PYOPENCL_CTX` device like the
+  other tests that build their own context, and at seconds on a CPU they run in
+  the default suite. `test_fmmlib_batched_stages.py` no longer always takes
+  PoCL, and `helmholtz2d.py` and `helmholtz3d.py` no longer ignore the
+  variable. All three Helmholtz examples stop when it selects several devices
+  ({doc}`getting-started/device-selection`).
+: [#192](https://github.com/xywei/volumential/pull/192) — run all of the
+  full-accuracy tier. `CI Full` named two files, so the five `full_accuracy`
+  cases of `test_windowed_rke.py` ran in no CI job; it now selects the marker
+  over the whole `test` directory, 79 tests. The OpenCL queue of that module
+  now comes from the same `PYOPENCL_CTX` helper as the rest of the tier. The
+  tests of that helper now fail, rather than skip, when it finds no device
+  where it should: a helper that lost its fp64 CPU fallback used to leave
+  them green.
+: [#189](https://github.com/xywei/volumential/pull/189) — run the
+  full-accuracy tier. Its 32 tests built their context on the first fp64 GPU
+  whatever `PYOPENCL_CTX` said, so on the GPU-less runner of `CI Full` all of
+  them skipped and the job stayed green. The tests that build their own
+  context, and the shared near-field table builds, now run on the device
+  `PYOPENCL_CTX` selects, CPU or GPU; without it the fp64 ones take an fp64
+  GPU and fall back to an fp64 CPU. The 42 fp64 volume FMM regressions that
+  the same helper gated join the tier, because the pull-request suite cannot
+  afford them on a CPU. `CI Full` runs all 74 on the PoCL CPU, fails if any
+  of them skips, and runs the two 3D split-versus-nonsplit tests at the
+  reduced size that `VOLUMENTIAL_FULL_ACCURACY_REDUCED=1` selects
+  ({doc}`development/testing`). What the first runs turned up is in
+  [#190](https://github.com/xywei/volumential/issues/190).
+: [#181](https://github.com/xywei/volumential/pull/181) — lift the macOS
+  skips. Six test modules skipped themselves on macOS unless
+  `VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS=1` was set. The aborts they avoided
+  were the PoCL 3.1 kernel-link failure that
+  [#177](https://github.com/xywei/volumential/pull/177) fixed, so the skips and
+  the variable are gone, and the macOS job in `CI Full` runs the same tests as
+  `Testing (Linux)`. The pytest configuration now lives only in
+  `pyproject.toml`, because pytest ignored it there while `pytest.ini` existed
+  ({doc}`development/testing`).
+: [#157](https://github.com/xywei/volumential/pull/157) — three CI and
+  backend-portability fixes ([#151](https://github.com/xywei/volumential/issues/151)):
+  `set -euo pipefail` in the `Examples (Smoke)` job, which could only fail on
+  its last command and so reported a broken `helmholtz2d.py` green for weeks;
+  a branch-free `r**power * log(r + 1e-300)` in the Helmholtz split kernels, so
+  that no relational reaches sumpy's CSE and the split works on the symengine
+  backend as well as on sympy; and a source build of `pyfmmlib` in
+  `Testing (Linux)`, which puts the eight batched-P2M tests of
+  `test_fmmlib_batched_stages.py` under CI for the first time
+  ({doc}`development/ci`).
+: [#150](https://github.com/xywei/volumential/pull/150) — follow upstream
+  `sumpy` `main`: its sympy-to-pymbolic mapper became sympy-only and its FFT-app
+  helper keyword-only, so the batched Duffy builders now fold symbol-free
+  scaling constants to literals and inherit sumpy's cached FFT-plan hook;
+  `sumpy` and `loopy` relocked.
+: [#141](https://github.com/xywei/volumential/pull/141) — restore CI on `main`
+  (Python 3.12 test environments, `loopy` bounds check).
+: [#140](https://github.com/xywei/volumential/pull/140) — modernize the
+  codebase: six reviewed packages, the `volumential.wranglers` split, and
+  `ruff.toml` as the single lint configuration.
+: [#135](https://github.com/xywei/volumential/pull/135) — track upstream
+  `boxtree` and `pyfmmlib` `main`, so the `fmmlib` extra resolves through
+  `uv.lock` rather than to a release that lacks OpenMP and the batched
+  wrappers ({doc}`getting-started/installation`).
+
+### Earlier
+
+Before September 2026 the project's history lives in the pull requests and
+commits themselves; `git log` is the reference. The pieces of it that still
+shape the current design are described in {doc}`design-notes/index` and in the
+user guide rather than reconstructed here.

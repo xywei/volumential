@@ -20,21 +20,33 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
+import cmath
 import logging
 import numbers
+import os
 import time
+import warnings
 from dataclasses import dataclass
 from functools import partial
 
 import numpy as np
-from scipy.interpolate import BarycentricInterpolator as Interpolator
 
 import loopy as lp
+import pymbolic.primitives as prim
 import pyopencl as cl
+from pymbolic.mapper import CSECachingMapperMixin, IdentityMapper
 from pytools import memoize_method
 
 import volumential.list1_gallery as gallery
 import volumential.singular_integral_2d as squad
+from volumential.lagrange import (
+    barycentric_lagrange_weights,
+    evaluate_lagrange_basis_1d,
+)
+from volumential.orbit_arithmetic import (
+    build_arithmetic_case_metadata,
+    enumerate_scalar_arithmetic_representatives,
+)
 
 
 logger = logging.getLogger("NearFieldInteractionTable")
@@ -42,7 +54,648 @@ logger = logging.getLogger("NearFieldInteractionTable")
 
 _TABLE_BUILD_METHOD = "DuffyRadial"
 _DUFFY_PROGRESS_STAGES = 3
+_ARITHMETIC_INVARIANT_CACHE = {}
 _ORBIT_CANONICAL_CACHE = {}
+
+#: Environment variable that turns the batched-to-scalar DuffyRadial fallback
+#: into a hard error.  Campaign runs set it so that a table which quietly
+#: dropped to the (orders-of-magnitude slower, differently converged) scalar
+#: per-entry builder cannot be mistaken for a batched build.  It is an
+#: environment switch rather than a :class:`DuffyBuildConfig` field on purpose:
+#: the build config is hashed into the table-cache fingerprint, so adding a
+#: field there would invalidate every cached table and would make an
+#: operational strictness policy part of the numerical cache key.
+DUFFY_NO_FALLBACK_ENV_VAR = "VOLUMENTIAL_DUFFY_NO_FALLBACK"
+
+#: Recognized values of ``table.build_routing``.
+DUFFY_BUILD_ROUTINGS = (
+    "batched",
+    "scalar",
+    "scalar-adaptive",
+    "scalar-fallback",
+)
+
+#: Revision of the DuffyRadial builders.  Every build records it on the table
+#: as ``table.builder_revision``, next to the routing, and the cache stores it
+#: with the payload, so a cached table says which builder fixes it predates.
+#: Bump it whenever a fix changes the values a builder produces, add the fix
+#: to this list, and have the table manager's loader read the cached tables
+#: the fix affects, and that record an older revision or none, as cache
+#: misses:
+#:
+#: 1. The 2D scalar rule keeps complex values
+#:    (`#180 <https://github.com/xywei/volumential/issues/180>`__). Before,
+#:    it cast every integrand value to ``float``, so a complex 2D table built
+#:    by the scalar builder held only the real part.
+#:
+#: A payload cached before revisions were recorded has none.
+DUFFY_BUILDER_REVISION = 1
+
+
+def _duffy_fallback_is_disabled():
+    """Whether :data:`DUFFY_NO_FALLBACK_ENV_VAR` forbids the scalar fallback."""
+    value = os.environ.get(DUFFY_NO_FALLBACK_ENV_VAR)
+    if value is None:
+        return False
+    return value.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+# {{{ sumpy symbolic -> pymbolic
+
+def _sumpy_symbolic_to_pymbolic(expr):
+    """Convert *expr* from sumpy's active symbolic backend to :mod:`pymbolic`.
+
+    ``sumpy.symbolic.SympyToPymbolicMapper`` used to follow whichever backend
+    :mod:`sumpy` had selected: with symengine installed it derived from
+    :mod:`pymbolic`'s ``SymEngineToPymbolicMapper``, so the one name covered
+    both worlds.  `inducer/sumpy@d543b743
+    <https://github.com/inducer/sumpy/commit/d543b743>`__ split the two apart
+    and bound ``SympyToPymbolicMapper`` to :mod:`sympy` alone; handing it a
+    symengine tree now raises ``NotImplementedError`` on the ``Pi`` and
+    ``Complex`` nodes that every kernel scaling constant is made of.
+    ``sumpy.symbolic.to_pymbolic`` is the backend-aware replacement, so use it
+    when it exists and keep the old mapper for sumpy versions predating it.
+    """
+    import sumpy.symbolic as sumpy_sym
+
+    to_pymbolic = getattr(sumpy_sym, "to_pymbolic", None)
+    if to_pymbolic is not None:
+        return to_pymbolic(expr)
+
+    return sumpy_sym.SympyToPymbolicMapper()(expr)
+
+
+def _symbolic_constant_as_number(expr):
+    """*expr* as a Python number if it is symbol-free, otherwise *None*.
+
+    A :class:`float` is returned when the imaginary part vanishes and a
+    :class:`complex` otherwise, matching what the mappers produce for the
+    same expression.  Everything that still mentions a symbol -- the
+    ``mu``/``nu`` of the elasticity kernels, say -- is left for the mapper.
+    """
+    free_symbols = getattr(expr, "free_symbols", None)
+    if free_symbols is None or free_symbols:
+        return None
+
+    try:
+        value = complex(expr)
+    except (ArithmeticError, AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+
+    if not cmath.isfinite(value):
+        return None
+
+    if value.imag == 0.0:
+        return value.real
+
+    return value
+
+
+def kernel_global_scaling_const_to_pymbolic(kernel):
+    r"""*kernel*'s global scaling constant as a :mod:`pymbolic` expression.
+
+    For every kernel Volumential tabulates the constant is a pure number --
+    :math:`-1/(2\pi)`, :math:`1/(4\pi)`, :math:`i/4` -- so it is folded to a
+    literal here.  That keeps the generated ``knl_scaling`` assignment a
+    constant regardless of how the upstream mappers happen to shape the
+    expression tree, which is what
+    ``NearFieldInteractionTable._rewrite_complex_exponentials`` needs in
+    order to see (and split) an imaginary constant instead of an opaque node.
+    Kernels whose scaling still carries a symbol go through the backend-aware
+    mapper unchanged.
+    """
+    expr = kernel.get_global_scaling_const()
+
+    value = _symbolic_constant_as_number(expr)
+    if value is not None:
+        return value
+
+    return _sumpy_symbolic_to_pymbolic(expr)
+
+# }}}
+
+
+# {{{ complex exponential -> real exp/cos/sin rewrite
+
+def _is_numeric_constant(value):
+    return isinstance(value, (int, float, complex, np.number)) and not isinstance(
+        value, (bool, np.bool_)
+    )
+
+
+def _is_structural_zero(expr):
+    return _is_numeric_constant(expr) and expr == 0
+
+
+def _is_structural_one(expr):
+    return _is_numeric_constant(expr) and expr == 1
+
+
+def _mul(left, right):
+    """``left * right`` with structural 0/1 folding and product flattening."""
+    if _is_structural_zero(left) or _is_structural_zero(right):
+        return 0
+    if _is_structural_one(left):
+        return right
+    if _is_structural_one(right):
+        return left
+    if _is_numeric_constant(left) and _is_numeric_constant(right):
+        return left * right
+
+    def _factors(expr):
+        return expr.children if isinstance(expr, prim.Product) else (expr,)
+
+    return prim.Product((*_factors(left), *_factors(right)))
+
+
+def _add(left, right):
+    """``left + right`` with structural 0 folding and sum flattening."""
+    if _is_structural_zero(left):
+        return right
+    if _is_structural_zero(right):
+        return left
+    if _is_numeric_constant(left) and _is_numeric_constant(right):
+        return left + right
+
+    def _terms(expr):
+        return expr.children if isinstance(expr, prim.Sum) else (expr,)
+
+    return prim.Sum((*_terms(left), *_terms(right)))
+
+
+def _div(numerator, denominator):
+    """``numerator / denominator`` with structural 1 folding."""
+    if _is_structural_zero(numerator):
+        return 0
+    if _is_structural_one(denominator):
+        return numerator
+    if _is_numeric_constant(numerator) and _is_numeric_constant(denominator):
+        return numerator / denominator
+    return prim.Quotient(numerator, denominator)
+
+
+def _has_variable(expr, _cache=None) -> bool:
+    """Whether *expr* mentions any variable at all.
+
+    Memoized by node identity for the same reason as
+    :func:`_is_known_real`: the split's named pairs make the DAG compact
+    but leave a naive walk exponential.
+    """
+    if _cache is None:
+        _cache = {}
+    key = id(expr)
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    result = _has_variable_uncached(expr, _cache)
+    _cache[key] = result
+    return result
+
+
+def _has_variable_uncached(expr, _cache) -> bool:
+    if isinstance(expr, prim.Variable):
+        return True
+    if isinstance(expr, prim.CommonSubexpression):
+        return _has_variable(expr.child, _cache)
+    if isinstance(expr, prim.Subscript):
+        return True
+    if isinstance(expr, prim.Sum | prim.Product):
+        return any(_has_variable(child, _cache) for child in expr.children)
+    if isinstance(expr, prim.Quotient | prim.FloorDiv | prim.Remainder):
+        return _has_variable(expr.numerator, _cache) or _has_variable(
+            expr.denominator, _cache
+        )
+    if isinstance(expr, prim.Power):
+        return _has_variable(expr.base, _cache) or _has_variable(
+            expr.exponent, _cache
+        )
+    if isinstance(expr, prim.Call):
+        return any(_has_variable(param, _cache) for param in expr.parameters)
+    return False
+
+
+def _named_subexpression(expr):
+    """*expr* behind a CSE, unless it is already a leaf or one."""
+    if _is_numeric_constant(expr) or isinstance(
+        expr, prim.Variable | prim.CommonSubexpression
+    ):
+        return expr
+    return prim.CommonSubexpression(expr)
+
+
+def _split_complex_expression(expr):
+    """Split ``expr`` into ``(re, im)`` such that ``expr == re + 1j*im``.
+
+    The split walks sums, products and numeric constants and stops at every
+    other node, attributing it wholly to ``re``.  That makes the identity
+    ``expr == re + 1j*im`` exact by construction for *any* input, real or
+    complex: nothing here assumes that a symbol is real-valued, and a complex
+    quantity hidden inside an opaque node simply stays inside ``re``.  ``im``
+    is the structural integer ``0`` exactly when no complex numeric constant
+    was reachable through sums and products, which is the case for every
+    real-valued kernel (Laplace, Yukawa).
+    """
+    if _is_numeric_constant(expr):
+        value = complex(expr)
+        if value.imag == 0:
+            return expr, 0
+        return value.real, value.imag
+
+    if isinstance(expr, prim.Sum):
+        re_total, im_total = 0, 0
+        for child in expr.children:
+            child_re, child_im = _split_complex_expression(child)
+            re_total = _add(re_total, child_re)
+            im_total = _add(im_total, child_im)
+        return re_total, im_total
+
+    if isinstance(expr, prim.Quotient):
+        # (a + ib)/c = a/c + i b/c for a *real* c.  Worth walking because
+        # sumpy's symbolic-to-pymbolic mapper emits a "/1" wrapper around
+        # every product -- exp(1j*k) arrives
+        # as exp((1j*k)/1) -- which would otherwise make the whole
+        # exponent opaque and leave the cdouble_exp in place.  A complex
+        # denominator is left alone: dividing through it would reintroduce
+        # exactly the cancellation this module exists to avoid.
+        den_re, den_im = _split_complex_expression(expr.denominator)
+        if _is_structural_zero(den_im):
+            num_re, num_im = _split_complex_expression(expr.numerator)
+            return _div(num_re, den_re), _div(num_im, den_re)
+        return expr, 0
+
+    if isinstance(expr, prim.Product):
+        re_total, im_total = 1, 0
+        for child in expr.children:
+            child_re, child_im = _split_complex_expression(child)
+            # (a + ib)(c + id) = (ac - bd) + i(ad + bc)
+            new_re = _add(
+                _mul(re_total, child_re), _mul(-1, _mul(im_total, child_im))
+            )
+            new_im = _add(
+                _mul(re_total, child_im), _mul(im_total, child_re)
+            )
+            re_total, im_total = new_re, new_im
+            # Once *both* accumulated components are nonzero -- which needs
+            # at least two complex-carrying factors -- each subsequent
+            # factor embeds both of them into both of its outputs, so the
+            # DAG doubles per factor and everything downstream (the
+            # realness proof, code generation) walks it as a tree.  Naming
+            # them holds that to one node per factor.  Nothing happens in
+            # the ordinary case, where one side stays a structural zero
+            # until the last factor.
+            if not (
+                _is_structural_zero(re_total)
+                or _is_structural_zero(im_total)
+            ):
+                re_total = _named_subexpression(re_total)
+                im_total = _named_subexpression(im_total)
+        return re_total, im_total
+
+    return expr, 0
+
+
+#: Functions whose result is real whenever every argument is real.  These
+#: are the C/OpenCL elementary functions loopy emits for a float64 argument;
+#: a function *not* listed here -- ``hankel1`` and the other complex special
+#: functions above all -- makes :func:`_is_known_real` answer *False*, which
+#: is the conservative answer.  A negative argument to ``sqrt`` or ``log``
+#: gives NaN in float64 rather than a complex value, so it stays real here.
+_REAL_VALUED_FUNCTIONS = frozenset({
+    "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
+    "cbrt", "ceil", "copysign", "cos", "cosh", "erf", "erfc", "exp",
+    "expm1", "fabs", "floor", "fmax", "fmin", "fmod", "hypot", "log",
+    "log10", "log1p", "log2", "max", "min", "pow", "remainder", "rint",
+    "round", "rsqrt", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+})
+
+
+def _is_known_real(expr, unproven_names=frozenset(), _cache=None):
+    """Whether *expr* can be *proved* real-valued, node by node.
+
+    The guard on the Euler rewrite has to be positive rather than a
+    blocklist.  :func:`_split_complex_expression` attributes every node it
+    does not walk into -- a :class:`~pymbolic.primitives.CommonSubexpression`
+    among them, and the fused Duffy expressions are post-CSE -- wholly to
+    the real part, so an exponent such as ``exp(1j*CSE((3 + 40j)*r))`` has
+    no complex-typed *dependency* yet still yields a complex phase.  Asking
+    "does this touch a complex argument?" would pass it; asking "is every
+    node here provably real?" does not.
+
+    *unproven_names* are the kernel argument names that are not provably
+    real (see :func:`_kernel_arg_names_not_known_real`).  Unrecognized node
+    types answer *False*: a rewrite declined costs the ``cdouble_exp``
+    speedup, a rewrite wrongly allowed costs every digit of the result.
+    """
+    if _cache is None:
+        _cache = {}
+    # Memoized by node identity: _split_complex_expression names each
+    # accumulated real/imaginary pair behind a CommonSubexpression, and the
+    # next factor references *both* members of the previous pair, so the
+    # DAG is compact while a naive walk of it is still exponential.  The
+    # cache lives for one top-level call, which is exactly as long as the
+    # nodes it keys on.
+    key = id(expr)
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+
+    result = _is_known_real_uncached(expr, unproven_names, _cache)
+    _cache[key] = result
+    return result
+
+
+def _is_known_real_uncached(expr, unproven_names, _cache):
+    if _is_numeric_constant(expr):
+        # The *type*, not the value.  A complex-typed constant promotes the
+        # whole operation, so exp(1j*sqrt(x + complex128(0j))) becomes a
+        # cdouble_sqrt whose result can be imaginary even though the
+        # constant's own imaginary part is zero.  A float32 constant
+        # narrows it instead, putting the phase in a float CSE and picking
+        # the single-precision cos/sin, where cdouble_exp had worked in
+        # double.  Python's int and float, and numpy's integers, are fine.
+        if isinstance(expr, complex | np.complexfloating):
+            return False
+        if isinstance(expr, np.floating) and expr.dtype.itemsize < 8:
+            return False
+        return complex(expr).imag == 0
+
+    if isinstance(expr, prim.CommonSubexpression):
+        return _is_known_real(expr.child, unproven_names, _cache)
+
+    if isinstance(expr, prim.Variable):
+        # SpatialConstant and friends subclass Variable
+        return expr.name not in unproven_names
+
+    if isinstance(expr, prim.Subscript):
+        return _is_known_real(expr.aggregate, unproven_names) and all(
+            _is_known_real(index, unproven_names, _cache)
+            for index in (
+                expr.index
+                if isinstance(expr.index, tuple)
+                else (expr.index,)
+            )
+        )
+
+    if isinstance(expr, prim.Sum | prim.Product):
+        return all(
+            _is_known_real(child, unproven_names, _cache)
+            for child in expr.children
+        )
+
+    if isinstance(expr, prim.Quotient | prim.FloorDiv | prim.Remainder):
+        return _is_known_real(
+            expr.numerator, unproven_names, _cache
+        ) and _is_known_real(expr.denominator, unproven_names, _cache)
+
+    if isinstance(expr, prim.Power):
+        return _is_known_real(
+            expr.base, unproven_names, _cache
+        ) and _is_known_real(expr.exponent, unproven_names, _cache)
+
+    if isinstance(expr, prim.Call):
+        function = expr.function
+        if not (
+            isinstance(function, prim.Variable)
+            and function.name in _REAL_VALUED_FUNCTIONS
+        ):
+            return False
+        return all(
+            _is_known_real(parameter, unproven_names, _cache)
+            for parameter in expr.parameters
+        )
+
+    return False
+
+
+def _loopy_arg_names_not_known_real(loopy_args) -> frozenset:
+    """The same dtype rule, for loopy arguments given outside the kernel."""
+    names = set()
+    for loopy_arg in loopy_args or ():
+        name = getattr(loopy_arg, "name", None)
+        if not name:
+            continue
+        dtype = getattr(loopy_arg, "dtype", None)
+        dtype = getattr(dtype, "numpy_dtype", dtype)
+        try:
+            proven = bool(
+                dtype is not None
+                and np.issubdtype(dtype, np.floating)
+                and np.dtype(dtype).itemsize >= 8
+            )
+        except TypeError:
+            proven = False
+        if not proven:
+            names.add(name)
+    return frozenset(names)
+
+
+def _kernel_arg_names_not_known_real(kernel):
+    """Names of *kernel*'s arguments that are not a proven ``float64``.
+
+    The rewrite replaces one ``cdouble_exp``, which promotes its whole
+    argument to double, with bare real ``exp``/``cos``/``sin`` calls whose
+    precision loopy infers from the expression.  This module cannot
+    reproduce that inference -- an integer argument alone narrows the
+    result of a floating builtin, and even a plain ``3.0`` beside an
+    integer comes out ``3.0f`` -- so it does not try.  An argument is
+    proven only when its declared dtype is a real floating type at least
+    as wide as a ``double``; everything else, including
+    ``complex128`` (``HelmholtzKernel(dim, allow_evanescent=True)``),
+    ``float32``, every integer dtype, and the ``<auto/runtime>`` loopy
+    leaves on a bare ``lp.ValueArg("k")``, is unproven and declines the
+    rewrite for any exponent that touches it.
+
+    No sumpy kernel this table builds has such an argument -- Helmholtz's
+    ``k`` and Yukawa's ``lam`` are both ``float64`` -- so the rule costs
+    the optimization nothing in practice and buys a guarantee instead of a
+    model.
+    """
+    names = set()
+    for name, dtype in _kernel_arg_dtypes(kernel).items():
+        try:
+            proven = bool(
+                dtype is not None
+                and np.issubdtype(dtype, np.floating)
+                and np.dtype(dtype).itemsize >= 8
+            )
+        except TypeError:
+            proven = False
+        if not proven:
+            names.add(name)
+    return frozenset(names)
+
+
+def _kernel_arg_dtypes(kernel):
+    """``name -> declared numpy dtype`` for *kernel*'s runtime arguments."""
+    if kernel is None:
+        return {}
+
+    get_args = getattr(kernel, "get_args", None)
+    if get_args is None:
+        return {}
+
+    dtypes = {}
+    for kernel_arg in get_args():
+        loopy_arg = getattr(kernel_arg, "loopy_arg", None)
+        name = getattr(loopy_arg, "name", None)
+        if not name:
+            continue
+        dtype = getattr(loopy_arg, "dtype", None)
+        dtypes[name] = getattr(dtype, "numpy_dtype", dtype)
+    return dtypes
+
+
+class ComplexExponentialRewriter(CSECachingMapperMixin, IdentityMapper):
+    r"""Rewrite ``exp(re + 1j*im)`` as ``exp(re) * (cos(im) + 1j*sin(im))``.
+
+    pyopencl's ``pyopencl-complex.h`` implements ``cdouble_exp`` (and the
+    complex trigonometric functions) with the OpenCL ``sincos(x, &cosx)``
+    out-parameter builtin.  On the PoCL 7.0 / LLVM 19.1.7 CPU driver that
+    builtin costs roughly 200 ns per call against roughly 1.6 ns for a
+    separate ``sin(x)`` plus ``cos(x)`` -- a ~130x pathology, measured in
+    isolation and not reproduced on a second CPU OpenCL runtime on the same
+    processor.  Because the Duffy table quadrature evaluates the kernel at
+    every node, that single builtin made the 3D Helmholtz direct-table build
+    about ten times slower than the otherwise identical real-valued Yukawa
+    build at the same quadrature orders, and accounted for essentially the
+    whole gap.
+
+    Splitting the exponential keeps complex-valued kernels on real
+    ``exp``/``cos``/``sin`` calls, which the driver compiles normally.  The
+    rewrite is ``exp(a + b) = exp(a) exp(b)`` composed with Euler's formula,
+    both of which hold for complex ``a`` and ``b``, applied to an exact
+    structural split of the exponent (see
+    ``_split_complex_expression``), so it is valid for genuinely complex
+    exponents too -- the damped complex-frequency form ``exp((-a + 1j b) r)``
+    included -- and not only for the purely imaginary ``exp(1j k r)`` of the
+    Helmholtz kernel.  Exponents with no complex constant (Yukawa, Laplace)
+    are left untouched and keep their plain real ``exp``.
+
+    The rewrite is *value*-exact but not *conditioning*-exact once the phase
+    itself may be complex.  For :math:`z = x + \mathrm{i}y`, both
+    :math:`\cos z` and :math:`\sin z` grow like :math:`e^{|y|}/2` while
+    :math:`e^{\mathrm{i}z}` decays like :math:`e^{-y}`, so Euler's formula
+    turns a decaying exponential into a cancelling difference of two large
+    terms: severe relative error for moderate :math:`|y|` and overflow to
+    infinity or NaN beyond that.  A complex exponent is not hypothetical --
+    ``HelmholtzKernel(dim, allow_evanescent=True)`` declares its wave number
+    ``k`` as ``complex128`` -- so a phase that is not *provably* real keeps
+    its ``cdouble_exp``, which evaluates the decaying result directly and
+    stably.  The test is ``_is_known_real``, a positive node-by-node
+    proof rather than a search for complex dependencies: the fused Duffy
+    expressions are post-CSE, and
+    ``_split_complex_expression`` hands an opaque
+    :class:`~pymbolic.primitives.CommonSubexpression` to the real part
+    wholesale, so a phase can be complex without naming a complex argument
+    anywhere the split can see.  *unproven_arg_names* names the kernel
+    arguments that are not provably real; see
+    ``_kernel_arg_names_not_known_real``.
+
+    Mixes in the common-subexpression cache so a shared CSE node in the
+    post-CSE expression DAG is visited once rather than once per reference.
+    :class:`~pymbolic.mapper.CSECachingMapperMixin` has to come *first* in
+    the bases: both it and :class:`~pymbolic.mapper.IdentityMapper` define
+    ``map_common_subexpression``, so with the other order the MRO picks the
+    uncached one and the cache -- and therefore
+    :meth:`map_common_subexpression_uncached` -- is never reached.
+    """
+
+    def __init__(self, unproven_arg_names=frozenset()):
+        super().__init__()
+        self.unproven_arg_names = frozenset(unproven_arg_names)
+
+    def _is_double_precision_real(self, expr):
+        """Whether *expr* is safe to hand to a real double-precision call.
+
+        Every leaf must be a real double: a real-typed constant at least
+        as wide as a ``double``, or a variable the kernel has not left
+        unproven (see :func:`_kernel_arg_names_not_known_real`, which
+        treats a complex, narrow, integer or undeclared argument dtype as
+        unproven).
+
+        An expression of *only* constants is refused whatever their
+        Python types, because nothing in it fixes the emitted precision:
+        loopy writes the constant real half of ``exp(-200 + 1j*k)`` as
+        ``exp((float) (-200.0f))``, which underflows, where the
+        ``cdouble_exp`` it replaces kept the finite ``exp(-200)``.  A
+        variable that this module has proven a ``float64`` is what makes
+        the surrounding arithmetic a double.
+        """
+        if not _is_known_real(expr, self.unproven_arg_names):
+            return False
+        return _has_variable(expr)
+
+    def map_common_subexpression_uncached(self, expr, /, *args, **kwargs):
+        """Rewrite the body of a common subexpression that is not yet cached.
+
+        :class:`~pymbolic.mapper.CSECachingMapperMixin` calls this once per
+        distinct :class:`~pymbolic.primitives.CommonSubexpression` node and
+        caches the result; descending with
+        :class:`~pymbolic.mapper.IdentityMapper` is what makes the rewrite
+        reach inside the node instead of stopping at it.
+        """
+        return IdentityMapper.map_common_subexpression(
+            self, expr, *args, **kwargs
+        )
+
+    def map_call(self, expr, /, *args, **kwargs):
+        """Split an ``exp`` of a complex argument into real ``exp``/``cos``/``sin``.
+
+        Any other call, an ``exp`` whose imaginary part is structurally zero,
+        and an ``exp`` whose halves are not provably double-precision real are
+        all returned unchanged; see the class docstring for why, and
+        ``_is_double_precision_real`` for the last of those tests.
+        """
+        expr = super().map_call(expr, *args, **kwargs)
+
+        if not isinstance(expr, prim.Call):
+            return expr
+        if not (
+            isinstance(expr.function, prim.Variable)
+            and expr.function.name == "exp"
+            and len(expr.parameters) == 1
+        ):
+            return expr
+
+        (argument,) = expr.parameters
+        real_part, imag_part = _split_complex_expression(argument)
+        if _is_structural_zero(imag_part):
+            # a real exponent: leave the plain real exp() alone
+            return expr
+
+        # Both halves of the split become bare real calls -- cos/sin for
+        # the phase, exp for the magnitude -- so both must clear the same
+        # bar, and one predicate applies it to each.  A phase that is not
+        # provably real is the dangerous case (an evanescent Helmholtz wave
+        # number: cos and sin both blow up like exp(|imag|) and then
+        # cancel), and one that is not provably a double is the quiet one
+        # (a narrow or integer operand picks a lower-precision C overload
+        # where cdouble_exp had promoted the whole exponent).
+        if not self._is_double_precision_real(imag_part):
+            return expr
+        if not (
+            _is_structural_zero(real_part)
+            or self._is_double_precision_real(real_part)
+        ):
+            return expr
+
+        # the phase is used by both cos and sin, so name it once
+        phase = prim.CommonSubexpression(imag_part)
+        euler = prim.Sum((
+            prim.Call(prim.Variable("cos"), (phase,)),
+            prim.Product((
+                np.complex128(1j),
+                prim.Call(prim.Variable("sin"), (phase,)),
+            )),
+        ))
+
+        if _is_structural_zero(real_part):
+            return euler
+
+        magnitude = prim.Call(prim.Variable("exp"), (real_part,))
+        return prim.Product((magnitude, euler))
+
+# }}}
 
 
 def _kernel_symmetry_meta(kernel):
@@ -188,6 +841,15 @@ def _kernel_uses_target_minus_source_displacement(kernel):
 
 @dataclass(frozen=True)
 class DuffyBuildConfig:
+    """Quadrature settings for one Duffy near-field table build.
+
+    The single object that carries a build's accuracy knobs from the caller to
+    :meth:`NearFieldInteractionTable.build_table_via_duffy_radial`: the radial
+    rule and its order, the regular (angular/tensor) order, the mpmath working
+    precision, and the optional auto-tuning of the two orders.  It is frozen,
+    so it can be recorded verbatim in a table's provenance.
+    """
+
     radial_rule: str = "tanh-sinh-fast"
     regular_quad_order: object = 20
     radial_quad_order: object = 61
@@ -196,6 +858,37 @@ class DuffyBuildConfig:
     auto_tune_samples: int = 5
     auto_tune_floor_factor: float = 8.0
     auto_tune_candidates: object = None
+
+
+@dataclass(frozen=True)
+class SymmetryReductionDiagnostics:
+    """What a table's symmetry reduction bought, and what it cost.
+
+    Reported by
+    :meth:`NearFieldInteractionTable.get_symmetry_reduction_diagnostics`: the
+    entry counts before and after reduction and their ratio, the orbit-size
+    histogram and sign bookkeeping behind it, the payload sizes of the three
+    representations, and the error of reconstructing the full table from the
+    representatives.
+
+    The two error fields are ``None`` unless there is finite reference data to
+    reconstruct against.  A table that has not been reduced yet supplies its
+    own :attr:`~NearFieldInteractionTable.data` for that, so the usual dense
+    call fills them in; an already reduced table has no full array to compare
+    with, and there the caller has to pass ``reference_data``.
+    """
+
+    full_entry_count: int
+    representative_count: int
+    compression_ratio: float
+    orbit_size_histogram: tuple
+    sign_metadata_count: int
+    negative_scale_count: int
+    unreduced_payload_bytes: int
+    reconstructed_payload_bytes: int
+    metadata_payload_bytes: int
+    max_reconstruction_error: object = None
+    l2_reconstruction_error: object = None
 
 
 def _self_tp(vec, tpd=2):
@@ -224,6 +917,7 @@ def _orthonormal(n, i):
 
 
 def constant_one(x, y=None, z=None):
+    """The constant function one, broadcast to the shape of *x*."""
     return np.ones(np.array(x).shape)
 
 
@@ -235,6 +929,12 @@ def _is_auto_quad_order(value):
 
 
 def get_laplace(dim):
+    r"""The free-space Laplace kernel as a plain callable of its components.
+
+    2D only: :math:`-\log r / (2\pi)`, evaluated from the Cartesian
+    components of the displacement so that it can be handed to the table
+    builder as an ordinary Python function.
+    """
     if dim != 2:
         raise NotImplementedError(
             "Kernel function Laplace" + str(dim) + "D not implemented."
@@ -248,6 +948,42 @@ def get_laplace(dim):
 
 
 def get_cahn_hilliard(dim, b=0, c=0, approx_at_origin=False):
+    r"""The 2D Cahn-Hilliard kernel as a plain callable of its components.
+
+    With :math:`\lambda_1^2` and :math:`\lambda_2^2` the two roots of
+    :math:`\lambda^2 - b\lambda + c`, the returned function evaluates
+
+    .. math::
+
+        -\frac{1}{2\pi(\lambda_1^2 - \lambda_2^2)}
+        \bigl( K_0(\lambda_1 r) - K_0(\lambda_2 r) \bigr),
+
+    the same expression that
+    :class:`volumential.table_manager.CahnHilliardKernel` carries
+    symbolically.  With *approx_at_origin*, each :math:`K_0` is replaced by a
+    small-argument series with the leading logarithmic term removed
+    analytically.
+
+    Distinct positive roots only, and all three inequalities are strict:
+
+    .. math::
+
+        b > 0, \qquad c > 0, \qquad b^2 > 4c.
+
+    The first two make both roots of :math:`\lambda^2 - b\lambda + c`
+    positive (they are its sum and its product) and the third makes them
+    distinct, which is what the three steps here need: the real
+    ``numpy.sqrt`` of each root, a nonzero :math:`\lambda_1^2 -
+    \lambda_2^2` in the prefactor, and a nonzero denominator in the
+    stabilized quadratic formula.  Each boundary case breaks a different one
+    -- :math:`b^2 = 4c` collapses the prefactor, :math:`c = 0` reaches a
+    :math:`0/0`, a negative root reaches :math:`\sqrt{\text{negative}}` --
+    and all of them produce a callable that returns ``nan`` rather than
+    raising, so check the coefficients before tabulating with it.
+    :class:`volumential.table_manager.CahnHilliardKernel` is not restricted
+    this way: it takes the complex square root and rejects coincident roots
+    outright.
+    """
     if dim != 2:
         raise NotImplementedError(
             "Kernel function Laplace" + str(dim) + "D not implemented."
@@ -279,7 +1015,10 @@ def get_cahn_hilliard(dim, b=0, c=0, approx_at_origin=False):
         root21 = quadratic_formula_2(1, -b, c)
         root22 = citardauq_formula_2(1, -b, c)
         if np.abs(f(root21)) < np.abs(f(root22)):
-            lam1 = np.sqrt(root21)
+            # This branch wrote ``lam1`` until 2026-09, which clobbered the
+            # first root and left ``lam2`` unbound: every coefficient pair
+            # that took it raised ``UnboundLocalError`` two statements later.
+            lam2 = np.sqrt(root21)
         else:
             lam2 = np.sqrt(root22)
 
@@ -322,10 +1061,28 @@ def get_cahn_hilliard(dim, b=0, c=0, approx_at_origin=False):
 
 
 def get_cahn_hilliard_laplacian(dim, b=0, c=0):
+    """Not implemented; always raises :exc:`NotImplementedError`."""
     raise NotImplementedError("Cahn-Hilliard-Laplacian kernel function not implemented")
 
 
 # }}} End kernel function getters
+
+
+def _real_points(points, dtype):
+    """*points*, positions, as a real array of *dtype*.
+
+    Positions are real whatever the value dtype of a table.  A complex table
+    used to keep precomputed quadrature points in its own complex dtype, so a
+    cache it wrote may hold them as complex: that is accepted when the
+    imaginary part is exactly zero, which makes dropping it exact, and refused
+    otherwise.
+    """
+    points = np.asarray(points)
+    if np.iscomplexobj(points):
+        if np.any(points.imag):
+            raise ValueError("quadrature points must be real")
+        points = points.real
+    return np.asarray(points, dtype=dtype)
 
 
 def _is_sumpy_kernel_like(sknl):
@@ -348,13 +1105,24 @@ def _sumpy_kernel_dim(sknl, fallback_dim=None):
 
 
 def sumpy_kernel_to_lambda(sknl, fallback_dim=None, parameter_values=None):
+    """Turn a :mod:`sumpy` kernel into a plain callable of its components.
+
+    The table builders evaluate the kernel at quadrature nodes as an ordinary
+    Python function, so the kernel's symbolic expression -- source and target
+    post-processing applied, multiplied by its global scaling constant -- is
+    lambdified, with the Hankel and modified-Bessel calls routed to
+    :mod:`scipy.special`.  *parameter_values* substitutes the kernel's free
+    symbols, such as a wave number, before lambdification; *fallback_dim*
+    supplies the dimension for a kernel object that carries neither ``dim``
+    nor ``ambient_dim``.
+    """
     if not _is_sumpy_kernel_like(sknl):
         raise TypeError(
             "sumpy_kernel_to_lambda requires a sumpy-like kernel object with "
             "get_expression and get_global_scaling_const methods"
         )
 
-    from sympy import Symbol, lambdify, symbols
+    from sympy import Matrix, Symbol, lambdify, symbols
 
     import scipy.special as sp
 
@@ -369,11 +1137,12 @@ def sumpy_kernel_to_lambda(sknl, fallback_dim=None, parameter_values=None):
     var_names = " ".join([var_name_prefix + str(i) for i in range(dim)])
     arg_names = symbols(var_names)
     args = [Symbol(var_name_prefix + str(i)) for i in range(dim)]
+    arg_vec = Matrix(args)
 
     expr = (
         sknl.postprocess_at_target(
-            sknl.postprocess_at_source(sknl.get_expression(args), args),
-            args,
+            sknl.postprocess_at_source(sknl.get_expression(args), arg_vec),
+            arg_vec,
         )
         * sknl.get_global_scaling_const()
     )
@@ -529,7 +1298,8 @@ class NearFieldInteractionTable:
         precomputed_q_points = kwargs.pop("precomputed_q_points", None)
 
         if precomputed_q_points is not None:
-            q_points = np.asarray(precomputed_q_points, dtype=self.dtype)
+            # positions: real, whatever the value dtype
+            q_points = _real_points(precomputed_q_points, self._get_geom_dtype())
             expected_shape = (self.n_q_points, self.dim)
             if q_points.shape != expected_shape:
                 raise ValueError(
@@ -570,8 +1340,8 @@ class NearFieldInteractionTable:
         else:
             raise NotImplementedError
 
-        self.data = np.empty(self.n_pairs * self.n_cases, dtype=self.dtype)
-        self.data.fill(np.nan)
+        self.reduced_entry_ids = None
+        self._data = None
 
         if self.dim == 2:
             total_evals = self.n_q_points + _DUFFY_PROGRESS_STAGES
@@ -590,7 +1360,38 @@ class NearFieldInteractionTable:
         self.last_duffy_build_timings = None
         self.table_data_is_symmetry_reduced = False
 
+        # Which DuffyRadial builder actually produced this table's data (one
+        # of DUFFY_BUILD_ROUTINGS), when the batched builder failed and the
+        # scalar builder took over, why, and the DUFFY_BUILDER_REVISION of
+        # the builder.  All three are persisted with the table payload so a
+        # cached table remembers how it was built.
+        self.build_routing = None
+        self.build_fallback_reason = None
+        self.builder_revision = None
+
     # }}} End constructor
+
+    @property
+    def data(self):
+        """The table entries, allocated full of NaN on first access.
+
+        Assigning to it drops the orbit representative ids and marks the table
+        as no longer symmetry-reduced, so the value is taken as the *full*
+        entry array from then on.  The setter only coerces the dtype; giving it
+        anything but a one-dimensional array of ``_full_entry_count()`` values
+        is a caller error that later entry lookups will discover, not something
+        it rejects.
+        """
+        if self._data is None:
+            self._data = np.empty(self._full_entry_count(), dtype=self.dtype)
+            self._data.fill(np.nan)
+        return self._data
+
+    @data.setter
+    def data(self, value):
+        self._data = np.asarray(value, dtype=self.dtype)
+        self.reduced_entry_ids = None
+        self.table_data_is_symmetry_reduced = False
 
     def _get_geom_dtype(self):
         value_dtype = np.dtype(self.dtype)
@@ -614,7 +1415,20 @@ class NearFieldInteractionTable:
     # {{{ encode to table index
 
     def get_entry_index(self, source_mode_index, target_point_index, case_id):
+        """Full table entry id of one (source mode, target, case) interaction.
 
+        On a symmetry-reduced table this is the id of the entry's orbit
+        representative, so an interaction and its images under the kernel's
+        symmetries resolve to one id.  :meth:`decode_index` inverts the
+        unreduced form of the same encoding.
+
+        The id addresses the *full* entry space, which is an index into
+        :attr:`data` only while the table is stored densely.  Compact reduced
+        storage (:meth:`set_reduced_table_data`) keeps the values in a shorter
+        array addressed through ``reduced_entry_ids``, so read a value with
+        :meth:`get_entry_data` or :meth:`get_entry_data_for_full_indices`
+        rather than by indexing :attr:`data` with what this returns.
+        """
         assert source_mode_index >= 0 and source_mode_index < self.n_q_points
         assert target_point_index >= 0 and target_point_index < self.n_q_points
         pair_id = source_mode_index * self.n_q_points + target_point_index
@@ -652,6 +1466,11 @@ class NearFieldInteractionTable:
     # {{{ basis modes in the template box
 
     def unwrap_mode_index(self, mode_index):
+        """Split a flat basis-mode index into one index per axis.
+
+        The flattening is row-major over ``quad_order`` nodes per axis and has
+        to agree with the mesh generator's node ordering.
+        """
         # NOTE: these two lines should be changed
         # in accordance with the mesh generator
         # to get correct xi (1d grid)
@@ -668,10 +1487,11 @@ class NearFieldInteractionTable:
         return idx
 
     def get_template_mode(self, mode_index):
+        """The *mode_index*-th basis mode of the template box, as a callable.
+
+        Template modes are defined on an l_infty circle.
+        """
         assert mode_index >= 0 and mode_index < self.n_q_points
-        """
-        template modes are defined on an l_infty circle.
-        """
         idx = self.unwrap_mode_index(mode_index)
 
         if self.quad_order == 1:
@@ -693,12 +1513,7 @@ class NearFieldInteractionTable:
         )
         assert len(xi) == self.quad_order
 
-        yi = []
-        for d in range(self.dim):
-            yi.append(np.zeros(self.quad_order, dtype=self.dtype))
-            yi[d][idx[d]] = 1
-
-        axis_interp = [Interpolator(xi, yi[d]) for d in range(self.dim)]
+        bary_w = barycentric_lagrange_weights(xi)
 
         def mode(*coords):
             assert len(coords) == self.dim
@@ -706,11 +1521,7 @@ class NearFieldInteractionTable:
             is_scalar = all(np.asarray(coord).ndim == 0 for coord in coords)
             fvals = np.ones(coords0.shape, dtype=self.dtype)
             for d, coord in zip(range(self.dim), coords):
-                val = axis_interp[d](np.array(coord))
-                if is_scalar:
-                    val = np.asarray(val)
-                    if val.size == 1:
-                        val = val.item()
+                val = evaluate_lagrange_basis_1d(xi, idx[d], coord, weights=bary_w)
                 fvals = np.multiply(fvals, val)
             if is_scalar and fvals.size == 1:
                 return fvals.item()
@@ -742,12 +1553,7 @@ class NearFieldInteractionTable:
         xi = np.array([p[self.dim - 1] for p in self.q_points[: self.quad_order]])
         assert len(xi) == self.quad_order
 
-        yi = []
-        for d in range(self.dim):
-            yi.append(np.zeros(self.quad_order, dtype=self.dtype))
-            yi[d][idx[d]] = 1
-
-        axis_interp = [Interpolator(xi, yi[d]) for d in range(self.dim)]
+        bary_w = barycentric_lagrange_weights(xi)
 
         def _to_source_box_coords(coord):
             coord = np.asarray(coord)
@@ -764,11 +1570,12 @@ class NearFieldInteractionTable:
             is_scalar = all(np.asarray(coord).ndim == 0 for coord in coords)
             fvals = np.ones(coords0.shape, dtype=self.dtype)
             for d, coord in zip(range(self.dim), coords):
-                val = axis_interp[d](_to_source_box_coords(coord))
-                if is_scalar:
-                    val = np.asarray(val)
-                    if val.size == 1:
-                        val = val.item()
+                val = evaluate_lagrange_basis_1d(
+                    xi,
+                    idx[d],
+                    _to_source_box_coords(coord),
+                    weights=bary_w,
+                )
                 fvals = np.multiply(fvals, val)
             if is_scalar and fvals.size == 1:
                 return fvals.item()
@@ -905,8 +1712,14 @@ class NearFieldInteractionTable:
             * self.source_box_extent
         )
 
+        # A position, so in the geometry dtype: in a complex table's dtype the
+        # target, and every quadrature node mapped around it, came out
+        # complex, and each was cast back to real behind a ComplexWarning.
         new_cntr = (
-            np.ones(self.dim, dtype=self.dtype) * 0.5 * self.source_box_extent + vec
+            np.ones(self.dim, dtype=self._get_geom_dtype())
+            * 0.5
+            * self.source_box_extent
+            + vec
         )
 
         if int(max(abs(np.array(self.interaction_case_vecs[case_index])))) == 0:
@@ -953,22 +1766,124 @@ class NearFieldInteractionTable:
 
     def get_entry_data(self, entry_id):
         """Return the requested entry value from full or orbit-reduced storage."""
-        value = self.data[entry_id]
-        if np.isfinite(value):
-            return value
+        if not self.table_data_is_symmetry_reduced:
+            if self._data is None:
+                raise RuntimeError("table data has not been built")
+            return self._data[entry_id]
 
         orbit_info = self._get_orbit_canonical_info()
         canonical_entry_ids = orbit_info["canonical_entry_ids"]
         canonical_scales = orbit_info["canonical_scales"]
         canonical_entry_id = int(canonical_entry_ids[entry_id])
-        canonical_value = self.data[canonical_entry_id]
-
-        if not np.isfinite(canonical_value):
-            raise RuntimeError(
-                "missing canonical table entry data for orbit-reduced table"
-            )
+        canonical_value = self.get_entry_data_for_full_indices([canonical_entry_id])[0]
 
         return self.dtype(canonical_scales[entry_id]) * canonical_value
+
+    def _full_entry_count(self):
+        return int(self.n_cases * self.n_pairs)
+
+    def _uses_dense_entry_indexing(self):
+        return self._data is not None and int(len(self._data)) == self._full_entry_count()
+
+    def get_reduced_entry_ids(self):
+        """Return full entry IDs stored by the current reduced representation."""
+
+        if not self.table_data_is_symmetry_reduced:
+            if self._data is None:
+                return np.empty(0, dtype=np.int64)
+            return np.arange(len(self._data), dtype=np.int64)
+
+        if self.reduced_entry_ids is not None:
+            return np.asarray(self.reduced_entry_ids, dtype=np.int64)
+
+        if self._uses_dense_entry_indexing():
+            return np.flatnonzero(np.isfinite(self._data)).astype(np.int64)
+
+        raise RuntimeError("compact reduced table is missing reduced_entry_ids")
+
+    def get_reduced_table_data(self):
+        """Return ``(full_entry_ids, values)`` for stored table entries."""
+
+        if not self.table_data_is_symmetry_reduced:
+            if self._data is None:
+                return (
+                    np.empty(0, dtype=np.int64),
+                    np.empty(0, dtype=self.dtype),
+                )
+            data = np.asarray(self._data)
+            return np.arange(len(data), dtype=np.int64), data
+
+        entry_ids = self.get_reduced_entry_ids()
+        if not self._uses_dense_entry_indexing():
+            return entry_ids, np.asarray(self._data)
+        return entry_ids, np.asarray(self._data)[entry_ids]
+
+    def set_reduced_table_data(self, entry_ids, values):
+        """Store reduced table values compactly by full entry ID."""
+
+        entry_ids = np.asarray(entry_ids, dtype=np.int64)
+        values = np.asarray(values, dtype=self.dtype)
+        if entry_ids.ndim != 1 or values.ndim != 1:
+            raise ValueError("entry_ids and values must be one-dimensional")
+        if entry_ids.shape != values.shape:
+            raise ValueError(
+                "entry_ids and values must have the same shape for reduced storage"
+            )
+        if entry_ids.size and not np.all(entry_ids[:-1] <= entry_ids[1:]):
+            order = np.argsort(entry_ids, kind="stable")
+            entry_ids = entry_ids[order]
+            values = values[order]
+        if entry_ids.size:
+            if entry_ids[0] < 0 or entry_ids[-1] >= self._full_entry_count():
+                raise ValueError("entry_ids must be valid full table entry IDs")
+            if np.any(entry_ids[:-1] == entry_ids[1:]):
+                raise ValueError("entry_ids must be unique")
+        entry_ids = np.ascontiguousarray(entry_ids, dtype=np.int64)
+        values = np.ascontiguousarray(values, dtype=self.dtype)
+        self.reduced_entry_ids = entry_ids
+        self._data = values
+        self.table_data_is_symmetry_reduced = True
+
+    def get_entry_data_for_full_indices(self, entry_ids):
+        """Return stored values addressed by full table entry IDs."""
+
+        entry_ids = np.asarray(entry_ids, dtype=np.int64)
+        if not self.table_data_is_symmetry_reduced:
+            if self._data is None:
+                raise RuntimeError("table data has not been built")
+            return np.asarray(self._data)[entry_ids]
+
+        if self._uses_dense_entry_indexing():
+            values = np.asarray(self._data)[entry_ids]
+            if not np.all(np.isfinite(values)):
+                raise RuntimeError(
+                    "missing canonical table entry data for orbit-reduced table"
+                )
+            return values
+
+        stored_entry_ids = self.get_reduced_entry_ids()
+        positions = np.searchsorted(stored_entry_ids, entry_ids)
+        if np.any(positions >= len(stored_entry_ids)) or not np.array_equal(
+            stored_entry_ids[positions], entry_ids
+        ):
+            raise RuntimeError(
+                "missing canonical table entry data for compact orbit-reduced table"
+            )
+        return np.asarray(self._data)[positions]
+
+    def has_entry_data_for_full_indices(self, entry_ids):
+        """Return whether all full entry IDs have stored finite values."""
+
+        entry_ids = np.asarray(entry_ids, dtype=np.int64)
+        if not self.table_data_is_symmetry_reduced:
+            if self._data is None:
+                return False
+            return bool(np.all(np.isfinite(np.asarray(self._data)[entry_ids])))
+        try:
+            values = self.get_entry_data_for_full_indices(entry_ids)
+        except RuntimeError:
+            return False
+        return bool(np.all(np.isfinite(values)))
 
     def compute_table_entry_duffy_radial(
         self,
@@ -1056,15 +1971,172 @@ class NearFieldInteractionTable:
             [p[self.dim - 1] for p in self.q_points[: self.quad_order]],
             dtype=geom_dtype,
         )
-        bw = np.ones(self.quad_order, dtype=geom_dtype)
-        for i in range(self.quad_order):
-            for j in range(self.quad_order):
-                if i != j:
-                    bw[i] /= xi[i] - xi[j]
-        return xi, bw.astype(geom_dtype)
+        return xi, barycentric_lagrange_weights(xi).astype(geom_dtype)
+
+    def _orbit_cache_key(self):
+        return (
+            int(self.dim),
+            int(self.quad_order),
+            tuple(tuple(int(c) for c in vec) for vec in self.interaction_case_vecs),
+            repr(self.integral_knl),
+            None
+            if self.symmetry_source_direction is None
+            else tuple(
+                np.asarray(self.symmetry_source_direction, dtype=float).tolist()
+            ),
+        )
+
+    def _get_scalar_arithmetic_invariant_entry_info(self):
+        if self.dim not in (2, 3):
+            return None
+        if _kernel_requires_identity_online_symmetry_maps(self.integral_knl):
+            return None
+
+        cache_key = ("scalar-arithmetic", self._orbit_cache_key())
+        cached = self._orbit_info_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        cached = _ARITHMETIC_INVARIANT_CACHE.get(cache_key)
+        if cached is not None:
+            self._orbit_info_cache[cache_key] = cached
+            return cached
+
+        metadata = build_arithmetic_case_metadata(self)
+        if metadata is None:
+            return None
+
+        entry_ids = enumerate_scalar_arithmetic_representatives(self, metadata)
+        n_q_points_i64 = np.int64(self.n_q_points)
+        n_pairs_i64 = np.int64(self.n_pairs)
+
+        source_mode_indices = (
+            (entry_ids % n_pairs_i64) // n_q_points_i64
+        ).astype(np.int32)
+        target_point_indices = (entry_ids % n_q_points_i64).astype(np.int32)
+        case_indices = (entry_ids // n_pairs_i64).astype(np.int32)
+        mode_axes = np.ascontiguousarray(
+            self._get_all_mode_axes()[source_mode_indices], dtype=np.int32
+        )
+
+        metadata_payload = {
+            key: value
+            for key, value in metadata.items()
+            if key not in {"case_value_offsets_i64"}
+        }
+        result = {
+            "kind": "scalar-arithmetic-orbit",
+            "entry_ids": np.ascontiguousarray(entry_ids, dtype=np.int64),
+            "case_indices": case_indices,
+            "target_point_indices": target_point_indices,
+            "source_mode_indices": source_mode_indices,
+            "mode_axes": mode_axes,
+            "arithmetic_metadata": metadata_payload,
+        }
+        _ARITHMETIC_INVARIANT_CACHE[cache_key] = result
+        self._orbit_info_cache[cache_key] = result
+        return result
 
     def _get_invariant_entry_info(self):
+        fast_info = self._get_scalar_arithmetic_invariant_entry_info()
+        if fast_info is not None:
+            return fast_info
         return self._get_orbit_canonical_info()
+
+    def reconstruct_full_table_from_symmetry(self, canonical_data=None):
+        """Reconstruct full table data from orbit-canonical representatives."""
+        orbit_info = self._get_orbit_canonical_info()
+        entry_ids = np.asarray(orbit_info["entry_ids"], dtype=np.int64)
+        canonical_entry_ids = np.asarray(orbit_info["canonical_entry_ids"], dtype=np.int64)
+        canonical_scales = np.asarray(orbit_info["canonical_scales"], dtype=self.dtype)
+
+        if canonical_data is None:
+            representative_values = self.get_entry_data_for_full_indices(entry_ids)
+        else:
+            canonical_data = np.asarray(canonical_data, dtype=self.dtype)
+            if canonical_data.shape[0] == self._full_entry_count():
+                representative_values = canonical_data[entry_ids]
+            elif canonical_data.shape[0] == len(entry_ids):
+                representative_values = canonical_data
+            else:
+                raise ValueError(
+                    "canonical_data must be indexed by full table entry ids or "
+                    "by orbit representatives; "
+                    f"expected length {self._full_entry_count()} or "
+                    f"{len(entry_ids)}, got {canonical_data.shape[0]}"
+                )
+
+        representative_positions = np.searchsorted(entry_ids, canonical_entry_ids)
+        if np.any(representative_positions >= len(entry_ids)) or not np.array_equal(
+            entry_ids[representative_positions], canonical_entry_ids
+        ):
+            raise RuntimeError("orbit canonical IDs are not present in representatives")
+        return canonical_scales * representative_values[representative_positions]
+
+    def get_symmetry_reduction_diagnostics(self, reference_data=None):
+        """Return paper-facing symmetry-reduction counts and reconstruction errors."""
+        orbit_info = self._get_orbit_canonical_info()
+        entry_ids = np.asarray(orbit_info["entry_ids"], dtype=np.int64)
+        canonical_entry_ids = np.asarray(orbit_info["canonical_entry_ids"], dtype=np.int64)
+        canonical_scales = np.asarray(orbit_info["canonical_scales"], dtype=self.dtype)
+        canonical_scale_signs = np.real(canonical_scales).astype(np.float64)
+
+        full_entry_count = int(len(canonical_entry_ids))
+        representative_count = int(len(entry_ids))
+        unique_ids, orbit_sizes = np.unique(canonical_entry_ids, return_counts=True)
+        del unique_ids
+        size_values, size_counts = np.unique(orbit_sizes, return_counts=True)
+        orbit_size_histogram = tuple(
+            (int(size), int(count))
+            for size, count in zip(size_values.tolist(), size_counts.tolist())
+        )
+
+        scale_differs = ~np.isclose(canonical_scale_signs, 1.0)
+        sign_metadata_count = int(np.count_nonzero(scale_differs))
+        negative_scale_count = int(np.count_nonzero(canonical_scale_signs < 0))
+
+        unreduced_payload_bytes = int(full_entry_count * np.dtype(self.dtype).itemsize)
+        reconstructed_payload_bytes = int(
+            representative_count * np.dtype(self.dtype).itemsize
+        )
+        metadata_payload_bytes = int(canonical_entry_ids.nbytes + canonical_scales.nbytes)
+
+        max_reconstruction_error = None
+        l2_reconstruction_error = None
+        if reference_data is None:
+            if self.table_data_is_symmetry_reduced:
+                reference_data = None
+            else:
+                reference_data = self.data
+        if reference_data is not None:
+            reference_data = np.asarray(reference_data, dtype=self.dtype)
+            if reference_data.shape[0] != full_entry_count:
+                raise ValueError(
+                    "reference_data must be indexed by full table entry ids; "
+                    f"expected length {full_entry_count}, got {reference_data.shape[0]}"
+                )
+
+        if reference_data is not None and np.all(
+            np.isfinite(reference_data[canonical_entry_ids])
+        ) and np.all(np.isfinite(reference_data)):
+            reconstructed = self.reconstruct_full_table_from_symmetry(reference_data)
+            errors = np.abs(reconstructed - reference_data)
+            max_reconstruction_error = float(np.max(errors))
+            l2_reconstruction_error = float(np.linalg.norm(errors))
+
+        return SymmetryReductionDiagnostics(
+            full_entry_count=full_entry_count,
+            representative_count=representative_count,
+            compression_ratio=float(full_entry_count / representative_count),
+            orbit_size_histogram=orbit_size_histogram,
+            sign_metadata_count=sign_metadata_count,
+            negative_scale_count=negative_scale_count,
+            unreduced_payload_bytes=unreduced_payload_bytes,
+            reconstructed_payload_bytes=reconstructed_payload_bytes,
+            metadata_payload_bytes=metadata_payload_bytes,
+            max_reconstruction_error=max_reconstruction_error,
+            l2_reconstruction_error=l2_reconstruction_error,
+        )
 
     @memoize_method
     def _get_case_target_points(self):
@@ -1209,8 +2281,12 @@ class NearFieldInteractionTable:
         direction_key = self._symmetry_source_direction_key(symmetry_source_direction)
         return self._get_online_symmetry_maps_cached(direction_key)
 
+    def _get_orbit_reconstruction_maps(self, symmetry_source_direction=None):
+        direction_key = self._symmetry_source_direction_key(symmetry_source_direction)
+        return self._get_orbit_reconstruction_maps_cached(direction_key)
+
     @memoize_method
-    def _get_online_symmetry_maps_cached(self, symmetry_source_direction_key):
+    def _get_orbit_reconstruction_maps_cached(self, symmetry_source_direction_key):
         runtime_source_direction = None
         if symmetry_source_direction_key is not None:
             runtime_source_direction = np.asarray(
@@ -1223,10 +2299,6 @@ class NearFieldInteractionTable:
                     "symmetry_source_direction has incompatible shape "
                     f"{runtime_source_direction.shape}; expected {expected_shape}"
                 )
-
-        mode_qpoint_map = np.empty((self.n_q_points, self.n_q_points), dtype=np.int32)
-        mode_case_map = np.empty((self.n_q_points, self.n_cases), dtype=np.int32)
-        mode_case_scale = np.empty((self.n_q_points, self.n_cases), dtype=np.int8)
 
         all_mode_axes = self._get_all_mode_axes()
         case_vecs = np.asarray(self.interaction_case_vecs, dtype=np.int32)
@@ -1241,7 +2313,11 @@ class NearFieldInteractionTable:
         )
         kernel_constraint, kernel_sign_eval = _kernel_symmetry_meta(kernel)
 
-        transforms = []
+        mode_maps = []
+        case_maps = []
+        transform_signs = []
+        transform_signatures = []
+
         for sign_tuple in product([-1, 1], repeat=self.dim):
             sgn = np.asarray(sign_tuple, dtype=np.int32)
             neg_axes = sgn < 0
@@ -1251,159 +2327,6 @@ class NearFieldInteractionTable:
                     continue
 
                 perm = np.asarray(perm_tuple, dtype=np.int32)
-
-                mapped_axes = all_mode_axes
-                if np.any(neg_axes):
-                    mapped_axes = mapped_axes.copy()
-                    mapped_axes[:, neg_axes] = (
-                        self.quad_order - 1 - mapped_axes[:, neg_axes]
-                    )
-                mapped_axes = mapped_axes[:, perm]
-                transform_mode_map = np.ravel_multi_index(
-                    mapped_axes.T,
-                    multi_shape,
-                ).astype(np.int32)
-
-                mapped_case_vecs = case_vecs * sgn
-                mapped_case_vecs = mapped_case_vecs[:, perm]
-                encoded = np.array(
-                    [
-                        self.case_encode(case_vec.tolist())
-                        for case_vec in mapped_case_vecs
-                    ],
-                    dtype=np.int64,
-                )
-                transform_case_map = self.case_indices[encoded].astype(np.int32)
-
-                transform_sign = int(kernel_sign_eval(sign_tuple, perm_tuple))
-                if transform_sign not in {-1, 1}:
-                    raise RuntimeError(
-                        "kernel symmetry transform sign must be +/-1, got "
-                        f"{transform_sign}"
-                    )
-
-                transforms.append(
-                    (
-                        transform_mode_map,
-                        transform_case_map,
-                        np.int8(transform_sign),
-                        tuple(int(val) for val in sign_tuple),
-                        tuple(int(val) for val in perm_tuple),
-                    )
-                )
-
-        if not transforms:
-            identity_mode = np.arange(self.n_q_points, dtype=np.int32)
-            identity_case = np.arange(self.n_cases, dtype=np.int32)
-            transforms = [
-                (
-                    identity_mode,
-                    identity_case,
-                    np.int8(1),
-                    (1,) * self.dim,
-                    tuple(range(self.dim)),
-                )
-            ]
-
-        for source_mode_index in range(self.n_q_points):
-            best_score = None
-            best_mode_map = None
-            best_case_map = None
-            best_sign = np.int8(1)
-
-            for (
-                transform_mode_map,
-                transform_case_map,
-                transform_sign,
-                sign_tuple,
-                perm_tuple,
-            ) in transforms:
-                mapped_source_mode = int(transform_mode_map[source_mode_index])
-                score = (
-                    mapped_source_mode,
-                    0 if int(transform_sign) > 0 else 1,
-                    perm_tuple,
-                    tuple(0 if val > 0 else 1 for val in sign_tuple),
-                )
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_mode_map = transform_mode_map
-                    best_case_map = transform_case_map
-                    best_sign = transform_sign
-
-            if best_mode_map is None or best_case_map is None:
-                raise RuntimeError("failed to select online symmetry transform")
-
-            mode_qpoint_map[source_mode_index, :] = best_mode_map
-            mode_case_map[source_mode_index, :] = best_case_map
-            mode_case_scale[source_mode_index, :] = best_sign
-
-        return {
-            "mode_qpoint_map": mode_qpoint_map,
-            "mode_case_map": mode_case_map,
-            "mode_case_scale": mode_case_scale,
-        }
-
-    def _get_orbit_canonical_info(self):
-        """Canonicalize (source_mode, target_mode, case) under full group action."""
-
-        cache_key = (
-            int(self.dim),
-            int(self.quad_order),
-            tuple(tuple(int(c) for c in vec) for vec in self.interaction_case_vecs),
-            repr(self.integral_knl),
-            None
-            if self.symmetry_source_direction is None
-            else tuple(
-                np.asarray(self.symmetry_source_direction, dtype=float).tolist()
-            ),
-        )
-        cached = self._orbit_info_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        cached = _ORBIT_CANONICAL_CACHE.get(cache_key)
-        if cached is not None:
-            self._orbit_info_cache[cache_key] = cached
-            return cached
-
-        all_mode_axes = self._get_all_mode_axes()
-        case_vecs = np.asarray(self.interaction_case_vecs, dtype=np.int32)
-
-        n_entries = self.n_cases * self.n_pairs
-        n_q_points_i64 = np.int64(self.n_q_points)
-        n_pairs_i64 = np.int64(self.n_pairs)
-
-        parent = np.arange(n_entries, dtype=np.int64)
-        rank = np.zeros(n_entries, dtype=np.int8)
-        rel = np.ones(n_entries, dtype=np.int8)
-
-        from itertools import permutations, product
-
-        multi_shape = (self.quad_order,) * self.dim
-        perms = list(permutations(range(self.dim)))
-        signs = list(product([-1, 1], repeat=self.dim))
-
-        mode_maps = []
-        case_maps = []
-        transform_signs = []
-        kernel = self.integral_knl
-        self._attach_directional_symmetry_metadata(
-            kernel,
-            self.symmetry_source_direction,
-        )
-
-        kernel_constraint, kernel_sign_eval = _kernel_symmetry_meta(kernel)
-
-        for sign_tuple in signs:
-            sgn = np.asarray(sign_tuple, dtype=np.int32)
-            neg_axes = sgn < 0
-
-            for perm_tuple in perms:
-                perm = np.asarray(perm_tuple, dtype=np.int32)
-
-                if not kernel_constraint(sign_tuple, perm_tuple):
-                    continue
 
                 mapped_axes = all_mode_axes
                 if np.any(neg_axes):
@@ -1426,7 +2349,116 @@ class NearFieldInteractionTable:
                     dtype=np.int64,
                 )
                 case_maps.append(self.case_indices[encoded].astype(np.int32))
-                transform_signs.append(int(kernel_sign_eval(sign_tuple, perm_tuple)))
+
+                transform_sign = int(kernel_sign_eval(sign_tuple, perm_tuple))
+                if transform_sign not in {-1, 1}:
+                    raise RuntimeError(
+                        "kernel symmetry transform sign must be +/-1, got "
+                        f"{transform_sign}"
+                    )
+                transform_signs.append(transform_sign)
+                transform_signatures.append(
+                    (
+                        tuple(int(val) for val in sign_tuple),
+                        tuple(int(val) for val in perm_tuple),
+                    )
+                )
+
+        if not mode_maps:
+            mode_maps = [np.arange(self.n_q_points, dtype=np.int32)]
+            case_maps = [np.arange(self.n_cases, dtype=np.int32)]
+            transform_signs = [1]
+            transform_signatures = [((1,) * self.dim, tuple(range(self.dim)))]
+
+        return {
+            "transform_qpoint_map": np.ascontiguousarray(
+                np.vstack(mode_maps), dtype=np.int32
+            ),
+            "transform_case_map": np.ascontiguousarray(
+                np.vstack(case_maps), dtype=np.int32
+            ),
+            "transform_signs": np.asarray(transform_signs, dtype=np.int8),
+            "transform_signatures": tuple(transform_signatures),
+        }
+
+    @memoize_method
+    def _get_online_symmetry_maps_cached(self, symmetry_source_direction_key):
+        mode_qpoint_map = np.empty((self.n_q_points, self.n_q_points), dtype=np.int32)
+        mode_case_map = np.empty((self.n_q_points, self.n_cases), dtype=np.int32)
+        mode_case_scale = np.empty((self.n_q_points, self.n_cases), dtype=np.int8)
+
+        reconstruction_maps = self._get_orbit_reconstruction_maps_cached(
+            symmetry_source_direction_key
+        )
+        transform_qpoint_map = reconstruction_maps["transform_qpoint_map"]
+        transform_case_map = reconstruction_maps["transform_case_map"]
+        transform_signs = reconstruction_maps["transform_signs"]
+        transform_signatures = reconstruction_maps["transform_signatures"]
+
+        for source_mode_index in range(self.n_q_points):
+            best_score = None
+            best_mode_map = None
+            best_case_map = None
+            best_sign = np.int8(1)
+
+            for itransform in range(len(transform_signs)):
+                transform_mode_map = transform_qpoint_map[itransform]
+                transform_case_map_i = transform_case_map[itransform]
+                transform_sign = np.int8(transform_signs[itransform])
+                sign_tuple, perm_tuple = transform_signatures[itransform]
+                mapped_source_mode = int(transform_mode_map[source_mode_index])
+                score = (
+                    mapped_source_mode,
+                    0 if int(transform_sign) > 0 else 1,
+                    perm_tuple,
+                    tuple(0 if val > 0 else 1 for val in sign_tuple),
+                )
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_mode_map = transform_mode_map
+                    best_case_map = transform_case_map_i
+                    best_sign = transform_sign
+
+            if best_mode_map is None or best_case_map is None:
+                raise RuntimeError("failed to select online symmetry transform")
+
+            mode_qpoint_map[source_mode_index, :] = best_mode_map
+            mode_case_map[source_mode_index, :] = best_case_map
+            mode_case_scale[source_mode_index, :] = best_sign
+
+        return {
+            "mode_qpoint_map": mode_qpoint_map,
+            "mode_case_map": mode_case_map,
+            "mode_case_scale": mode_case_scale,
+        }
+
+    def _get_orbit_canonical_info(self):
+        """Canonicalize (source_mode, target_mode, case) under full group action."""
+
+        cache_key = self._orbit_cache_key()
+        cached = self._orbit_info_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        cached = _ORBIT_CANONICAL_CACHE.get(cache_key)
+        if cached is not None:
+            self._orbit_info_cache[cache_key] = cached
+            return cached
+
+        all_mode_axes = self._get_all_mode_axes()
+
+        n_entries = self.n_cases * self.n_pairs
+        n_q_points_i64 = np.int64(self.n_q_points)
+        n_pairs_i64 = np.int64(self.n_pairs)
+
+        parent = np.arange(n_entries, dtype=np.int64)
+        rank = np.zeros(n_entries, dtype=np.int8)
+        rel = np.ones(n_entries, dtype=np.int8)
+
+        reconstruction_maps = self._get_orbit_reconstruction_maps()
+        mode_maps = reconstruction_maps["transform_qpoint_map"]
+        case_maps = reconstruction_maps["transform_case_map"]
+        transform_signs = reconstruction_maps["transform_signs"]
 
         for mode_map, case_map, transform_sign in zip(
             mode_maps, case_maps, transform_signs
@@ -1535,17 +2567,37 @@ class NearFieldInteractionTable:
                 if child is not None:
                     stack.append(child)
 
+    def _record_build_routing(self, routing, reason=None):
+        """Record which DuffyRadial builder produced this table's data.
+
+        ``routing`` is one of :data:`DUFFY_BUILD_ROUTINGS`; ``reason`` is the
+        ``"<ExceptionType>: <message>"`` that forced a ``scalar-fallback`` and
+        is ``None`` for every other routing.  The builder's
+        :data:`DUFFY_BUILDER_REVISION` is recorded with it.
+        """
+        routing = str(routing)
+        if routing not in DUFFY_BUILD_ROUTINGS:
+            raise ValueError(
+                f"unknown DuffyRadial build routing {routing!r}; expected one "
+                "of " + ", ".join(DUFFY_BUILD_ROUTINGS)
+            )
+        self.build_routing = routing
+        self.build_fallback_reason = None if reason is None else str(reason)
+        self.builder_revision = DUFFY_BUILDER_REVISION
+
     def _supports_batched_duffy_builder(self):
         if self.integral_knl is None:
             return False
 
-        kernel = self.integral_knl
-
-        # Yukawa was historically routed to scalar Duffy builds. Batched Yukawa
-        # is now supported for 3D and should be preferred for production runtime.
-        if kernel.__class__.__name__ == "YukawaKernel":
-            return self.dim == 3
-
+        # The batched builder is preferred for every supported kernel.  The
+        # historical 2D Yukawa gate (scalar-only routing) was removed after a
+        # matched-order comparison against a converged scalar reference:
+        # batched K0 quadrature at 80/320 agrees with the scalar 80/320
+        # reference to 4.3e-12 (the scalar rule's own floor) and is already
+        # converged there (identical at 128/480), while at default orders the
+        # batched rule is roughly six orders more accurate than the scalar
+        # rule at the same orders.  Environments where batched compilation
+        # fails still fall back to the scalar builder at the call site.
         return True
 
     def _scalar_duffy_fallback_is_safe(self):
@@ -1597,12 +2649,40 @@ class NearFieldInteractionTable:
                 component_names.append(f"{dir_vec_name}{iaxis}")
         return tuple(component_names)
 
+    def _complex_exponential_rewriter(self, extra_arg_types=()):
+        """This table's :class:`ComplexExponentialRewriter`, kernel-aware.
+
+        *extra_arg_types* are loopy arguments a caller supplies alongside
+        the kernel's own -- ``build_kernel_exterior_normalizer_table``
+        takes them as ``extra_kernel_kwarg_types``.  They are not in
+        ``integral_knl.get_args()``, so without them a ``complex128``
+        parameter supplied that way would look like a proven ``float64``
+        to the guard.
+        """
+        unproven = set(_kernel_arg_names_not_known_real(self.integral_knl))
+        unproven |= _loopy_arg_names_not_known_real(extra_arg_types)
+        return ComplexExponentialRewriter(frozenset(unproven))
+
+    def _rewrite_complex_exponentials(self, expr, extra_arg_types=()):
+        """Apply the guarded rewrite to a single expression."""
+        return self._complex_exponential_rewriter(extra_arg_types)(expr)
+
     def _get_fused_duffy_expr_maps(self):
+        # Runs last, after sumpy's own rewriters and the kernel's code
+        # transformer, so it sees the final complex constants: it turns
+        # cdouble_exp into real exp/cos/sin (see ComplexExponentialRewriter
+        # for the PoCL sincos pathology this avoids).  Exponents that reach a
+        # complex-valued kernel argument are left as cdouble_exp.
+        complex_exp_rewriter = self._complex_exponential_rewriter()
+
         if self.integral_knl is None:
-            return []
+            return [complex_exp_rewriter]
 
         if not self._has_directional_source_wrapper():
-            return [self.integral_knl.get_code_transformer()]
+            return [
+                self.integral_knl.get_code_transformer(),
+                complex_exp_rewriter,
+            ]
 
         base_kernel = self.integral_knl
         get_base_kernel = getattr(self.integral_knl, "get_base_kernel", None)
@@ -1614,9 +2694,9 @@ class NearFieldInteractionTable:
 
         get_transform = getattr(base_kernel, "get_code_transformer", None)
         if callable(get_transform):
-            return [get_transform()]
+            return [get_transform(), complex_exp_rewriter]
 
-        return []
+        return [complex_exp_rewriter]
 
     def _prepare_loopy_kernel_for_integral_kernel(self, loopy_knl):
         """Apply kernel-specific loopy callable registrations if needed."""
@@ -1792,7 +2872,7 @@ class NearFieldInteractionTable:
     def _get_fused_invariant_duffy_table_tunit(self):
         from sumpy.assignment_collection import SymbolicAssignmentCollection
         from sumpy.codegen import to_loopy_insns
-        from sumpy.symbolic import SympyToPymbolicMapper, make_sym_vector
+        from sumpy.symbolic import make_sym_vector
 
         geom_dtype = self._get_geom_dtype()
         batched_value_dtype = self._get_batched_accumulation_dtype()
@@ -1826,11 +2906,17 @@ class NearFieldInteractionTable:
                     predicates=frozenset(predicates) | frozenset(["active"]),
                 )
             )
-        sympy_conv = SympyToPymbolicMapper()
         scaling_assignment = lp.Assignment(
             id=None,
             assignee="knl_scaling",
-            expression=sympy_conv(self.integral_knl.get_global_scaling_const()),
+            # The same rewrite as the quadrature instructions: this
+            # assignment is built outside to_loopy_insns, so the expression
+            # maps do not reach it, and it runs inside both ientry and
+            # inode -- one untouched cdouble_exp here is one per quadrature
+            # node, which is the whole cost this PR removes.
+            expression=self._rewrite_complex_exponentials(
+                kernel_global_scaling_const_to_pymbolic(self.integral_knl)
+            ),
             temp_var_type=lp.Optional(),
             within_inames=frozenset(["ientry", "inode"]),
         )
@@ -2197,12 +3283,27 @@ class NearFieldInteractionTable:
         if hasattr(result, "get"):
             result = result.get()
 
-        result_arr = np.asarray(result)
+        return self._entry_values_in_table_dtype(
+            result, "Batched DuffyRadial kernel"
+        )
+
+    def _entry_values_in_table_dtype(self, values, producer):
+        """*values* as a contiguous array of this table's dtype.
+
+        A kernel can be evaluated in complex arithmetic and still be real:
+        2D Yukawa goes through a Hankel function of imaginary argument, and
+        its values come out complex with a zero imaginary part.  A real table
+        drops that part only when it is negligible against the real part,
+        here at most ``256 eps`` of the largest real magnitude (and of 1), and
+        refuses otherwise, naming *producer*: a genuinely complex kernel
+        built into a real table is a caller's error, not a rounding residue.
+        """
+        values = np.asarray(values)
         table_dtype = np.dtype(self.dtype)
-        if np.issubdtype(table_dtype, np.floating) and np.iscomplexobj(result_arr):
-            if result_arr.size:
-                imag_max = float(np.max(np.abs(np.imag(result_arr))))
-                real_scale = max(1.0, float(np.max(np.abs(np.real(result_arr)))))
+        if np.issubdtype(table_dtype, np.floating) and np.iscomplexobj(values):
+            if values.size:
+                imag_max = float(np.max(np.abs(np.imag(values))))
+                real_scale = max(1.0, float(np.max(np.abs(np.real(values)))))
             else:
                 imag_max = 0.0
                 real_scale = 1.0
@@ -2210,14 +3311,14 @@ class NearFieldInteractionTable:
             imag_tol = 256.0 * np.finfo(np.float64).eps * real_scale
             if imag_max > imag_tol:
                 raise RuntimeError(
-                    "Batched DuffyRadial kernel produced non-negligible "
+                    f"{producer} produced non-negligible "
                     f"imaginary component for real table dtype (max imag "
                     f"{imag_max:.3e}, tol {imag_tol:.3e})"
                 )
 
-            result_arr = np.real(result_arr)
+            values = np.real(values)
 
-        return np.ascontiguousarray(result_arr, dtype=self.dtype)
+        return np.ascontiguousarray(values, dtype=self.dtype)
 
     def _auto_tune_duffy_radial_orders(
         self,
@@ -2407,6 +3508,7 @@ class NearFieldInteractionTable:
         n_entries = len(invariant_entry_ids)
 
         if n_entries == 0:
+            self._record_build_routing("batched")
             self.is_built = True
             self._progress_step(_DUFFY_PROGRESS_STAGES)
             t_total_end = time.perf_counter()
@@ -2435,8 +3537,7 @@ class NearFieldInteractionTable:
         self._progress_step()
 
         t_scatter_start = time.perf_counter()
-        for ientry, entry_id in enumerate(invariant_entry_ids):
-            self.data[entry_id] = table_host[ientry]
+        self.set_reduced_table_data(invariant_entry_ids, table_host)
         t_scatter_end = time.perf_counter()
         self._progress_step()
 
@@ -2447,7 +3548,13 @@ class NearFieldInteractionTable:
         t_symmetry_fill_end = t_symmetry_fill_start
         self._progress_step()
 
-        self.table_data_is_symmetry_reduced = bool(np.any(np.isnan(self.data)))
+        # Recorded here, on completion, and not only by the routing
+        # dispatcher: this method is public and callers use it directly, so
+        # a table it finished would otherwise report "unknown" and lose the
+        # provenance from its serialized payload.  The dispatcher still
+        # records it up front so a fallback can overwrite it with
+        # "scalar-fallback" after a failed attempt.
+        self._record_build_routing("batched")
         self.is_built = True
 
         t_total_end = time.perf_counter()
@@ -2668,15 +3775,23 @@ class NearFieldInteractionTable:
             self._progress_step()
 
             t_quadrature_start = time.perf_counter()
-            for entry_id in invariant_entry_ids:
-                _, entry_val = self.compute_table_entry_duffy_radial(
+            # Collected first and cast once: an entry is complex whenever the
+            # kernel is evaluated in complex arithmetic, and assigning it into
+            # a real array would drop the imaginary part unchecked, behind a
+            # ComplexWarning.
+            entry_values = [
+                self.compute_table_entry_duffy_radial(
                     entry_id,
                     radial_rule=radial_rule,
                     deg_theta=deg_theta,
                     radial_quad_order=radial_quad_order,
                     mp_dps=mp_dps,
-                )
-                self.data[entry_id] = entry_val
+                )[1]
+                for entry_id in invariant_entry_ids
+            ]
+            table_values = self._entry_values_in_table_dtype(
+                entry_values, "Scalar DuffyRadial quadrature"
+            )
             t_quadrature_end = time.perf_counter()
             self._progress_step()
 
@@ -2687,7 +3802,7 @@ class NearFieldInteractionTable:
             t_symmetry_fill_end = t_symmetry_fill_start
             self._progress_step()
 
-            self.table_data_is_symmetry_reduced = bool(np.isnan(self.data).any())
+            self.set_reduced_table_data(invariant_entry_ids, table_values)
             self.is_built = True
 
             t_total_end = time.perf_counter()
@@ -2839,6 +3954,7 @@ class NearFieldInteractionTable:
                 mp_dps=build_config.mp_dps,
                 kernel_kwargs=kernel_kwargs,
             )
+            self._record_build_routing("scalar-adaptive")
             if self.last_duffy_build_timings is not None:
                 self.last_duffy_build_timings["normalizer_s"] = normalizer_s
                 self.last_duffy_build_timings["total_with_normalizer_s"] = (
@@ -2860,7 +3976,13 @@ class NearFieldInteractionTable:
                 "tanh-sinh-fast radial rules"
             )
 
-        use_batched_builder = self._supports_batched_duffy_builder()
+        # Prefer the batched builder whenever an OpenCL queue or context is
+        # available; without either, fall through to the scalar builder
+        # rather than raising (the manager and table APIs still default the
+        # queue to None).
+        use_batched_builder = self._supports_batched_duffy_builder() and (
+            queue is not None or cl_ctx is not None
+        )
 
         if use_batched_builder:
             if queue is None:
@@ -2885,6 +4007,11 @@ class NearFieldInteractionTable:
                 kernel_name,
                 device_name,
             )
+            # Not recorded here: the public batched builder records
+            # "batched" on its own completion.  A pre-call record would
+            # survive a failure that refuses the fallback, leaving a
+            # rebuilt-but-unchanged table claiming a batched provenance
+            # for data an earlier build produced.
             try:
                 return_value = self.build_table_via_duffy_radial_batched(
                     queue,
@@ -2895,6 +4022,7 @@ class NearFieldInteractionTable:
                     kernel_kwargs=kernel_kwargs,
                 )
             except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
                 if not self._scalar_duffy_fallback_is_safe():
                     raise RuntimeError(
                         "Batched DuffyRadial build failed for wrapped kernel "
@@ -2902,11 +4030,34 @@ class NearFieldInteractionTable:
                         "is disabled because it may drop wrapper postprocessing"
                     ) from exc
 
+                if _duffy_fallback_is_disabled():
+                    raise RuntimeError(
+                        "Batched DuffyRadial build failed for "
+                        f"{self.integral_knl.__class__.__name__} (dim={self.dim}) "
+                        f"and the scalar fallback is refused because "
+                        f"{DUFFY_NO_FALLBACK_ENV_VAR} is set: {reason}"
+                    ) from exc
+
+                # A fallback silently changes the cost class (per-entry
+                # interpreted quadrature instead of one batched kernel) and
+                # the converged accuracy at fixed orders, so it is reported
+                # three ways: the log, a RuntimeWarning that survives a run
+                # without logging configured, and recorded state on the table
+                # that is persisted with the cached payload.
                 logger.warning(
                     "Batched DuffyRadial build failed for %s (%s); falling back "
                     "to scalar builder",
                     self.integral_knl.__class__.__name__,
                     type(exc).__name__,
+                    exc_info=exc,
+                )
+                warnings.warn(
+                    "Batched DuffyRadial table build failed for "
+                    f"{self.integral_knl.__class__.__name__} (dim={self.dim}); "
+                    f"falling back to the scalar per-entry builder: {reason}. "
+                    f"Set {DUFFY_NO_FALLBACK_ENV_VAR}=1 to make this an error.",
+                    RuntimeWarning,
+                    stacklevel=2,
                 )
                 logger.info(
                     "[duffy:builder] mode=scalar-fallback dim=%d kernel=%s",
@@ -2920,6 +4071,9 @@ class NearFieldInteractionTable:
                     build_config.mp_dps,
                     kernel_kwargs=kernel_kwargs,
                 )
+                # after the builder returned, so a fallback that itself
+                # failed does not leave its routing on the table
+                self._record_build_routing("scalar-fallback", reason=reason)
         else:
             if not self._scalar_duffy_fallback_is_safe():
                 raise RuntimeError(
@@ -2941,12 +4095,18 @@ class NearFieldInteractionTable:
                 build_config.mp_dps,
                 kernel_kwargs=kernel_kwargs,
             )
+            self._record_build_routing("scalar")
         if self.last_duffy_build_timings is not None:
             self.last_duffy_build_timings["normalizer_s"] = normalizer_s
             self.last_duffy_build_timings["total_with_normalizer_s"] = (
                 self.last_duffy_build_timings["total_s"] + normalizer_s
             )
-        _log_duffy_finish("batched" if use_batched_builder else "scalar")
+        # Report the routing that actually ran, not the routing that was
+        # attempted: a scalar fallback must not be logged as "batched".
+        _log_duffy_finish(
+            self.build_routing
+            or ("batched" if use_batched_builder else "scalar")
+        )
         if self.pb is not None:
             self.pb.finished()
         return return_value
@@ -2956,6 +4116,14 @@ class NearFieldInteractionTable:
     # {{{ build table (driver)
 
     def build_table(self, cl_ctx=None, queue=None, build_config=None, **kwargs):
+        """Fill in this table, by way of the Duffy radial builder.
+
+        The entry point the table manager calls.  Which Duffy path actually
+        runs -- and, when the batched one gives way to the scalar one, why --
+        is decided a level down in :meth:`build_table_via_duffy_radial` and
+        recorded on the table as ``build_routing`` and
+        ``build_fallback_reason``.
+        """
         logger.info("[duffy] build_table invoked")
         self.build_table_via_duffy_radial(
             queue=queue,
@@ -3155,7 +4323,14 @@ class NearFieldInteractionTable:
 
         from sumpy.assignment_collection import SymbolicAssignmentCollection
         from sumpy.codegen import to_loopy_insns
-        from sumpy.symbolic import SympyToPymbolicMapper, make_sym_vector
+        from sumpy.symbolic import make_sym_vector
+
+        # Read before the expression maps are built: the rewrite guard
+        # needs these argument dtypes, and they are not in
+        # integral_knl.get_args().
+        extra_kernel_kwarg_types = ()
+        if "extra_kernel_kwarg_types" in kwargs:
+            extra_kernel_kwarg_types = kwargs["extra_kernel_kwarg_types"]
 
         dvec = make_sym_vector("dist", self.dim)
         sac = SymbolicAssignmentCollection()
@@ -3172,7 +4347,13 @@ class NearFieldInteractionTable:
         knl_insns = to_loopy_insns(
             sac.assignments.items(),
             vector_names={"dist"},
-            pymbolic_expr_maps=[self.integral_knl.get_code_transformer()],
+            pymbolic_expr_maps=[
+                self.integral_knl.get_code_transformer(),
+                # same cdouble_exp avoidance as the fused Duffy kernel; the
+                # caller's extra loopy arguments join the guard, since they
+                # are not in integral_knl.get_args()
+                self._complex_exponential_rewriter(extra_kernel_kwarg_types),
+            ],
             retain_names=[result_name],
             complex_dtype=np.complex128,
         )
@@ -3182,18 +4363,16 @@ class NearFieldInteractionTable:
             for insn in knl_insns
         ]
 
-        sympy_conv = SympyToPymbolicMapper()
-
         scaling_assignment = lp.Assignment(
             id=None,
             assignee="knl_scaling",
-            expression=sympy_conv(self.integral_knl.get_global_scaling_const()),
+            # same guarded rewrite as the quadrature instructions above
+            expression=self._rewrite_complex_exponentials(
+                kernel_global_scaling_const_to_pymbolic(self.integral_knl),
+                extra_kernel_kwarg_types,
+            ),
             temp_var_type=lp.Optional(),
         )
-
-        extra_kernel_kwarg_types = ()
-        if "extra_kernel_kwarg_types" in kwargs:
-            extra_kernel_kwarg_types = kwargs["extra_kernel_kwarg_types"]
 
         use_target_minus_source = _kernel_uses_target_minus_source_displacement(
             self.integral_knl

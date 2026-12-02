@@ -1,16 +1,17 @@
-import os
-import sys
+"""Accuracy and smoke tests for the harmonic, biharmonic and constant
+function extensions built on top of pytential QBX layer potentials.
+"""
 
 import numpy as np
 import pytest
+from arraycontext import flatten, unflatten
 
 import pyopencl as cl
-from arraycontext import flatten, unflatten
-from meshmode.dof_array import DOFArray
 from meshmode.discretization import Discretization
 from meshmode.discretization.poly_element import (
     InterpolatoryQuadratureSimplexGroupFactory,
 )
+from meshmode.dof_array import DOFArray
 from pytential.array_context import PyOpenCLArrayContext
 from pytential.target import PointsTarget
 
@@ -22,10 +23,9 @@ from volumential.function_extension import (
 
 
 def _skip_unstable_backend(ctx):
+    """Skip on the Intel OpenCL CPU backend, which crashes on QBX paths."""
     platform_names = {dev.platform.name for dev in ctx.devices}
     if any(name == "Intel(R) OpenCL" for name in platform_names):
-        import pytest
-
         pytest.skip("QBX function-extension tests are unstable on Intel(R) OpenCL")
 
 
@@ -111,17 +111,6 @@ def test_constant_extension_geometry_collection(ctx_factory):
 
 
 def test_harmonic_extension_geometry_collection_smoke(ctx_factory):
-    if (
-        sys.platform == "darwin"
-        and os.environ.get("VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS") != "1"
-    ):
-        import pytest
-
-        pytest.skip(
-            "harmonic extension test is unstable on macOS OpenCL CI "
-            "(set VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS=1 to run)"
-        )
-
     ctx = ctx_factory()
     _skip_unstable_backend(ctx)
     queue = cl.CommandQueue(ctx)
@@ -157,17 +146,6 @@ def test_harmonic_extension_geometry_collection_smoke(ctx_factory):
 
 
 def test_harmonic_extension_to_volume_mesh_points_smoke(ctx_factory):
-    if (
-        sys.platform == "darwin"
-        and os.environ.get("VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS") != "1"
-    ):
-        import pytest
-
-        pytest.skip(
-            "harmonic extension test is unstable on macOS OpenCL CI "
-            "(set VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS=1 to run)"
-        )
-
     ctx = ctx_factory()
     _skip_unstable_backend(ctx)
     queue = cl.CommandQueue(ctx)
@@ -205,17 +183,6 @@ def test_harmonic_extension_to_volume_mesh_points_smoke(ctx_factory):
 
 
 def test_harmonic_extension_interior_linear_accuracy(ctx_factory):
-    if (
-        sys.platform == "darwin"
-        and os.environ.get("VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS") != "1"
-    ):
-        import pytest
-
-        pytest.skip(
-            "harmonic extension test is unstable on macOS OpenCL CI "
-            "(set VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS=1 to run)"
-        )
-
     ctx = ctx_factory()
     _skip_unstable_backend(ctx)
     queue = cl.CommandQueue(ctx)
@@ -252,17 +219,6 @@ def test_harmonic_extension_interior_linear_accuracy(ctx_factory):
 
 
 def test_biharmonic_extension_linear_accuracy(ctx_factory):
-    if (
-        sys.platform == "darwin"
-        and os.environ.get("VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS") != "1"
-    ):
-        import pytest
-
-        pytest.skip(
-            "biharmonic extension test is unstable on macOS OpenCL CI "
-            "(set VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS=1 to run)"
-        )
-
     ctx = ctx_factory()
     _skip_unstable_backend(ctx)
     queue = cl.CommandQueue(ctx)
@@ -333,15 +289,6 @@ def test_biharmonic_extension_linear_accuracy(ctx_factory):
 
 
 def test_biharmonic_extension_cubic_accuracy(ctx_factory):
-    if (
-        sys.platform == "darwin"
-        and os.environ.get("VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS") != "1"
-    ):
-        pytest.skip(
-            "biharmonic extension test is unstable on macOS OpenCL CI "
-            "(set VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS=1 to run)"
-        )
-
     ctx = ctx_factory()
     _skip_unstable_backend(ctx)
     queue = cl.CommandQueue(ctx)

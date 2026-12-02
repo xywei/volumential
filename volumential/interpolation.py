@@ -24,6 +24,7 @@ import itertools
 import logging
 import math
 from functools import lru_cache
+from warnings import warn
 
 import numpy as np
 
@@ -32,12 +33,35 @@ import pyopencl as cl
 from arraycontext import flatten
 from boxtree.array_context import PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext
 from boxtree.tools import DeviceDataRecord
-from meshmode.array_context import PyOpenCLArrayContext as MeshmodePyOpenCLArrayContext
+from meshmode.array_context import (
+    PyOpenCLArrayContext as MeshmodePyOpenCLArrayContext,
+)
 from meshmode.dof_array import DOFArray
 from pytools import ProcessLogger, memoize_method
 from pytools.obj_array import new_1d as obj_array_1d
 
+
 logger = logging.getLogger(__name__)
+
+
+def _as_meshmode_actx(actx):
+    """Return *actx* as a :mod:`meshmode` array context.
+
+    A bare :class:`pyopencl.CommandQueue` is accepted (with a warning) for
+    backwards compatibility; anything else is rejected.
+    """
+    if isinstance(actx, MeshmodePyOpenCLArrayContext):
+        return actx
+
+    if isinstance(actx, cl.CommandQueue):
+        warn(
+            "Command queue passed to the interpolator. "
+            "Supply an array context to enable proper caching.",
+            stacklevel=3,
+        )
+        return MeshmodePyOpenCLArrayContext(actx)
+
+    raise ValueError
 
 
 def _get_boxtree_actx(context):
@@ -414,11 +438,7 @@ def _map_to_simplex_barycentric(points, simplex_vertices):
     return np.ascontiguousarray(np.vstack([bary0, bary_rest]))
 
 
-__doc__ = r"""
-.. currentmodule:: volumential
-
-From :mod:`meshmode`
--------------------------
+__doc__ = r"""Interpolation between box meshes and :mod:`meshmode` discretizations.
 
 Interpolation from functions given by DoF vectors of :mod:`meshmode`.
 The underlying mesh on the :mod:`meshmode` side must be discretizing the
@@ -429,16 +449,6 @@ element types: each element is bounded inside the smallest :math:`l^\infty`
 ball that is centered at the element's center and covers all its vertices.
 This property might be broken, for example, by high order elements that
 warp the element boundary too much.
-
-.. autoclass:: ElementsToSourcesLookup
-
-.. autoclass:: LeavesToNodesLookup
-
-.. autofunction:: interpolate_from_meshmode
-
-To :mod:`meshmode`
----------------------------
-
 """
 
 
@@ -474,9 +484,7 @@ class ElementsToSourcesLookup(DeviceDataRecord):
 
     .. attribute:: sources_in_element_lists
 
-        Indices into :attr:`tree.sources`.
-
-    .. automethod:: get
+        Indices into ``tree.sources``.
     """
 
 
@@ -484,7 +492,7 @@ class LeavesToNodesLookup(DeviceDataRecord):
     """
     .. attribute:: trav
 
-        The :class:`boxtree.FMMTraversalInfo` instance representing the
+        The :class:`boxtree.traversal.FMMTraversalInfo` instance representing the
         box mesh with metadata needed for interpolation. It contains a
         reference to the underlying tree as `trav.tree`.
 
@@ -509,7 +517,7 @@ class LeavesToNodesLookup(DeviceDataRecord):
 
     .. attribute:: nodes_in_leaf_lists
 
-        Indices into :attr:`discr.nodes()`.
+        Indices into ``discr.nodes()``.
 
         .. note:: Unlike :class:`ElementsToSourcesLookup`, lists are not disjoint
             in the leaves-to-nodes lookup. :mod:`volumential` automatically computes
@@ -524,8 +532,6 @@ class LeavesToNodesLookup(DeviceDataRecord):
 
         Precomputed target-major lookup lists from the underlying area query,
         aligned with flattened discretization nodes.
-
-    .. automethod:: get
     """
 
 
@@ -536,7 +542,7 @@ class LeavesToNodesLookup(DeviceDataRecord):
 
 
 class ElementsToSourcesLookupBuilder:
-    """Given a :mod:`meshmod` mesh and a :mod:`boxtree.Tree`, both discretizing
+    """Given a :mod:`meshmode` mesh and a :class:`boxtree.Tree`, both discretizing
     the same bounding box, this class helps to build a look-up table from
     element to source nodes that are positioned inside the element.
     """
@@ -724,7 +730,16 @@ class ElementsToSourcesLookupBuilder:
             ],
             [
                 lp.ValueArg("nelements, dim, nboxes, nsources", np.int32),
-                lp.GlobalArg("mesh_vertex_indices", np.int32, "nelements, dim+1"),
+                # The vertex count per simplex is a compile-time constant
+                # here -- the instruction text above already indexes
+                # ``mesh_vertex_indices[iel, 0 .. self.dim]`` literally -- so
+                # spell it as one.  Written as ``dim+1`` against the runtime
+                # ``dim`` value argument, loopy's bounds check cannot prove
+                # ``0 <= 0 <= dim`` for an unconstrained ``dim`` and rejects
+                # every access with a LoopyIndexError.
+                lp.GlobalArg(
+                    "mesh_vertex_indices", np.int32, f"nelements, {self.dim + 1}"
+                ),
                 lp.GlobalArg("box_source_starts", np.int32, "nboxes"),
                 lp.GlobalArg("box_source_counts_cumul", np.int32, "nboxes"),
                 lp.GlobalArg("leaves_near_ball_lists", np.int32, None),
@@ -742,17 +757,7 @@ class ElementsToSourcesLookupBuilder:
 
     def compute_short_lists(self, actx, wait_for=None):
         """balls --> overlapping leaves"""
-        if not isinstance(actx, MeshmodePyOpenCLArrayContext):
-            if isinstance(actx, cl.CommandQueue):
-                from warnings import warn
-
-                warn(
-                    "Command queue passed to the interpolator. "
-                    "Supply an array context to enable proper caching."
-                )
-                actx = MeshmodePyOpenCLArrayContext(actx)
-            else:
-                raise ValueError
+        actx = _as_meshmode_actx(actx)
 
         mesh = self.discr.mesh
         if len(mesh.groups) > 1:
@@ -788,17 +793,7 @@ class ElementsToSourcesLookupBuilder:
         """
         :arg queue: a :class:`pyopencl.CommandQueue`
         """
-        if not isinstance(actx, MeshmodePyOpenCLArrayContext):
-            if isinstance(actx, cl.CommandQueue):
-                from warnings import warn
-
-                warn(
-                    "Command queue passed to the interpolator. "
-                    "Supply an array context to enable proper caching."
-                )
-                actx = MeshmodePyOpenCLArrayContext(actx)
-            else:
-                raise ValueError
+        actx = _as_meshmode_actx(actx)
 
         slk_plog = ProcessLogger(logger, "element-to-source lookup: run area query")
 
@@ -891,14 +886,14 @@ class ElementsToSourcesLookupBuilder:
 
 
 class LeavesToNodesLookupBuilder:
-    """Given a :mod:`meshmod` mesh and a :mod:`boxtree.Tree`, both discretizing
+    """Given a :mod:`meshmode` mesh and a :class:`boxtree.Tree`, both discretizing
     the same bounding box, this class helps to build a look-up table from
     leaf boxes to mesh nodes that are positioned inside the box.
     """
 
     def __init__(self, context, trav, discr):
         """
-        :arg trav: a :class:`boxtree.FMMTraversalInfo`
+        :arg trav: a :class:`boxtree.traversal.FMMTraversalInfo`
         :arg discr: a :class: `meshmode.discretization.Discretization`
 
         Boxes and elements can be non-aligned as long as the domains
@@ -923,17 +918,7 @@ class LeavesToNodesLookupBuilder:
         :tol: nodes close enough to the boundary will be treated as
             lying on the boundary, whose interpolated values are averaged.
         """
-        if not isinstance(actx, MeshmodePyOpenCLArrayContext):
-            if isinstance(actx, cl.CommandQueue):
-                from warnings import warn
-
-                warn(
-                    "Command queue passed to the interpolator. "
-                    "Supply an array context to enable proper caching."
-                )
-                actx = MeshmodePyOpenCLArrayContext(actx)
-            else:
-                raise ValueError
+        actx = _as_meshmode_actx(actx)
 
         nodes = flatten(actx.thaw(self.discr.nodes()), actx, leaf_class=DOFArray)
         nodes = obj_array_1d([coord.with_queue(actx.queue) for coord in nodes])
@@ -1010,7 +995,7 @@ def compute_affine_transform(source_simplex, target_simplex):
     that maps ``source_simplex`` to ``target_simplex``.
 
     :param source_simplex: a dim-by-(dim+1) :mod:`numpy` array
-    :param target_simplex: a dim-by-(dim+1) :mod:`numpy: array
+    :param target_simplex: a dim-by-(dim+1) :mod:`numpy` array
     """
     assert source_simplex.shape == target_simplex.shape
     dim = source_simplex.shape[0]
@@ -1060,6 +1045,168 @@ def invert_affine_transform(mat_a, disp_b):
 # {{{ from meshmode interpolation
 
 
+def _from_meshmode_source_barycentric_coords(
+    actx,
+    *,
+    dim,
+    coord_dtype,
+    mesh,
+    megroup,
+    tree,
+    nelements,
+    nsources,
+    n_source_slots,
+    source_element_indices_dev,
+    sources_in_element_lists_dev,
+):
+    """Map every source node to barycentric coordinates in its element.
+
+    :returns: an object array of ``dim + 1`` device arrays, one per
+        barycentric coordinate, indexed by source slot.
+    """
+    mesh_vertices_dev = obj_array_1d(
+        [
+            cl.array.to_device(
+                actx.queue,
+                np.ascontiguousarray(mesh.vertices[iaxis], dtype=coord_dtype),
+            )
+            for iaxis in range(dim)
+        ]
+    )
+    barycentric_dev = obj_array_1d(
+        [
+            cl.array.empty(actx.queue, n_source_slots, dtype=coord_dtype)
+            for _ in range(dim + 1)
+        ]
+    )
+
+    if n_source_slots == 0:
+        return barycentric_dev
+
+    map_knl = _build_from_meshmode_map_to_template_kernel(dim, coord_dtype.str)
+    map_executor = map_knl.executor(actx.queue.context)
+
+    map_kwargs = {
+        "source_element_indices": source_element_indices_dev,
+        "sources_in_element_lists": sources_in_element_lists_dev,
+        "mesh_vertex_indices": np.ascontiguousarray(
+            megroup.vertex_indices, dtype=np.int32
+        ),
+        "n_source_slots": np.int32(n_source_slots),
+        "nelements": np.int32(nelements),
+        "nsources": np.int32(nsources),
+        "n_mesh_vertices": np.int32(mesh.vertices.shape[1]),
+    }
+
+    for iaxis in range(dim):
+        map_kwargs[f"mesh_vertices_{iaxis}"] = mesh_vertices_dev[iaxis]
+        map_kwargs[f"source_points_{iaxis}"] = tree.sources[iaxis]
+
+    for iaxis in range(dim + 1):
+        map_kwargs[f"barycentric_{iaxis}"] = barycentric_dev[iaxis]
+
+    evt, map_res = map_executor(actx.queue, **map_kwargs)
+    barycentric_dev = obj_array_1d(
+        [map_res[f"barycentric_{iaxis}"] for iaxis in range(dim + 1)]
+    )
+    for iaxis in range(dim + 1):
+        barycentric_dev[iaxis].add_event(evt)
+
+    return barycentric_dev
+
+
+def _from_meshmode_resampling_matrix(
+    actx,
+    *,
+    dim,
+    degree,
+    coord_dtype,
+    value_dtype,
+    degroup,
+    template_simplex,
+    barycentric_dev,
+    n_source_slots,
+    nunit_dofs,
+):
+    """Tabulate the element-to-source-slot resampling matrix.
+
+    The element's nodal basis is expressed in the Bernstein basis of the
+    template simplex (whose values at the barycentric coordinates the
+    :mod:`loopy` kernel evaluates), so one row of the result resamples an
+    element's DoFs onto one source node.
+
+    :returns: a device array of shape ``(n_source_slots, nunit_dofs)``.
+    """
+    rsplm = cl.array.empty(
+        actx.queue, (n_source_slots, nunit_dofs), dtype=value_dtype
+    )
+    if n_source_slots == 0:
+        return rsplm
+
+    bernstein_indices = _get_from_meshmode_simplex_bernstein_indices(dim, degree)
+    if len(bernstein_indices) != nunit_dofs:
+        raise ValueError(
+            "unexpected simplex polynomial space size: "
+            f"got {len(bernstein_indices)}, expected {nunit_dofs}"
+        )
+
+    unit_nodes = np.ascontiguousarray(degroup.unit_nodes, dtype=coord_dtype)
+    unit_barycentric = _map_to_simplex_barycentric(unit_nodes, template_simplex)
+
+    bernstein_coeffs_real = _get_from_meshmode_simplex_bernstein_coefficients(
+        bernstein_indices, np.float64
+    )
+    bernstein_basis_old = np.ones(
+        (len(bernstein_indices), nunit_dofs), dtype=np.float64
+    )
+    for iaxis in range(dim + 1):
+        bernstein_basis_old *= (
+            unit_barycentric[iaxis][None, :] ** bernstein_indices[:, iaxis][:, None]
+        )
+    bernstein_basis_old *= bernstein_coeffs_real[:, None]
+
+    basis_old_inverse = np.ascontiguousarray(
+        np.linalg.inv(bernstein_basis_old.T), dtype=value_dtype
+    )
+    bernstein_coeffs = np.ascontiguousarray(bernstein_coeffs_real, dtype=value_dtype)
+
+    bernstein_alpha_dev = obj_array_1d(
+        [
+            cl.array.to_device(
+                actx.queue,
+                np.ascontiguousarray(bernstein_indices[:, iaxis], dtype=np.int32),
+            )
+            for iaxis in range(dim + 1)
+        ]
+    )
+    bernstein_coeffs_dev = cl.array.to_device(actx.queue, bernstein_coeffs)
+    basis_old_inverse_dev = cl.array.to_device(actx.queue, basis_old_inverse)
+
+    basis_knl = _build_from_meshmode_basis_tabulation_kernel(
+        dim, coord_dtype.str, value_dtype.str
+    )
+    basis_executor = basis_knl.executor(actx.queue.context)
+
+    basis_kwargs = {
+        "bernstein_coeffs": bernstein_coeffs_dev,
+        "basis_old_inverse": basis_old_inverse_dev,
+        "rsplm": rsplm,
+        "n_source_slots": np.int32(n_source_slots),
+        "n_basis": np.int32(len(bernstein_indices)),
+        "nunit_dofs": np.int32(nunit_dofs),
+    }
+
+    for iaxis in range(dim + 1):
+        basis_kwargs[f"barycentric_{iaxis}"] = barycentric_dev[iaxis]
+        basis_kwargs[f"bernstein_alpha_{iaxis}"] = bernstein_alpha_dev[iaxis]
+
+    evt, basis_res = basis_executor(actx.queue, **basis_kwargs)
+    rsplm = basis_res["rsplm"]
+    rsplm.add_event(evt)
+
+    return rsplm
+
+
 def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="tree"):
     """Interpolate a DoF vector from :mod:`meshmode`.
 
@@ -1077,17 +1224,7 @@ def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="
     if not isinstance(dof_vec, cl.array.Array):
         raise TypeError("non-array passed to interpolator")
 
-    if not isinstance(actx, MeshmodePyOpenCLArrayContext):
-        if isinstance(actx, cl.CommandQueue):
-            from warnings import warn
-
-            warn(
-                "Command queue passed to the interpolator. "
-                "Supply an array context to enable proper caching."
-            )
-            actx = MeshmodePyOpenCLArrayContext(actx)
-        else:
-            raise ValueError
+    actx = _as_meshmode_actx(actx)
 
     assert len(elements_to_sources_lookup.discr.groups) == 1
     assert len(elements_to_sources_lookup.discr.mesh.groups) == 1
@@ -1130,118 +1267,34 @@ def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="
         actx.queue, sources_in_element_lists
     )
 
-    mesh_vertices_dev = obj_array_1d(
-        [
-            cl.array.to_device(
-                actx.queue,
-                np.ascontiguousarray(mesh.vertices[iaxis], dtype=coord_dtype),
-            )
-            for iaxis in range(dim)
-        ]
-    )
     n_source_slots = len(sources_in_element_lists)
-    barycentric_dev = obj_array_1d(
-        [
-            cl.array.empty(actx.queue, n_source_slots, dtype=coord_dtype)
-            for _ in range(dim + 1)
-        ]
+
+    barycentric_dev = _from_meshmode_source_barycentric_coords(
+        actx,
+        dim=dim,
+        coord_dtype=coord_dtype,
+        mesh=mesh,
+        megroup=megroup,
+        tree=tree,
+        nelements=degroup.nelements,
+        nsources=nsources,
+        n_source_slots=n_source_slots,
+        source_element_indices_dev=source_element_indices_dev,
+        sources_in_element_lists_dev=sources_in_element_lists_dev,
     )
 
-    if n_source_slots > 0:
-        map_knl = _build_from_meshmode_map_to_template_kernel(dim, coord_dtype.str)
-        map_executor = map_knl.executor(actx.queue.context)
-
-        map_kwargs = {
-            "source_element_indices": source_element_indices_dev,
-            "sources_in_element_lists": sources_in_element_lists_dev,
-            "mesh_vertex_indices": np.ascontiguousarray(
-                megroup.vertex_indices, dtype=np.int32
-            ),
-            "n_source_slots": np.int32(n_source_slots),
-            "nelements": np.int32(degroup.nelements),
-            "nsources": np.int32(nsources),
-            "n_mesh_vertices": np.int32(mesh.vertices.shape[1]),
-        }
-
-        for iaxis in range(dim):
-            map_kwargs[f"mesh_vertices_{iaxis}"] = mesh_vertices_dev[iaxis]
-            map_kwargs[f"source_points_{iaxis}"] = tree.sources[iaxis]
-
-        for iaxis in range(dim + 1):
-            map_kwargs[f"barycentric_{iaxis}"] = barycentric_dev[iaxis]
-
-        evt, map_res = map_executor(actx.queue, **map_kwargs)
-        barycentric_dev = obj_array_1d(
-            [map_res[f"barycentric_{iaxis}"] for iaxis in range(dim + 1)]
-        )
-        for iaxis in range(dim + 1):
-            barycentric_dev[iaxis].add_event(evt)
-
-    degree = int(degroup.order)
-    rsplm = cl.array.empty(actx.queue, (n_source_slots, nunit_dofs), dtype=value_dtype)
-    if n_source_slots > 0:
-        bernstein_indices = _get_from_meshmode_simplex_bernstein_indices(dim, degree)
-        if len(bernstein_indices) != nunit_dofs:
-            raise ValueError(
-                "unexpected simplex polynomial space size: "
-                f"got {len(bernstein_indices)}, expected {nunit_dofs}"
-            )
-
-        unit_nodes = np.ascontiguousarray(degroup.unit_nodes, dtype=coord_dtype)
-        unit_barycentric = _map_to_simplex_barycentric(unit_nodes, template_simplex)
-
-        bernstein_coeffs_real = _get_from_meshmode_simplex_bernstein_coefficients(
-            bernstein_indices, np.float64
-        )
-        bernstein_basis_old = np.ones(
-            (len(bernstein_indices), nunit_dofs), dtype=np.float64
-        )
-        for iaxis in range(dim + 1):
-            bernstein_basis_old *= (
-                unit_barycentric[iaxis][None, :] ** bernstein_indices[:, iaxis][:, None]
-            )
-        bernstein_basis_old *= bernstein_coeffs_real[:, None]
-
-        basis_old_inverse = np.ascontiguousarray(
-            np.linalg.inv(bernstein_basis_old.T), dtype=value_dtype
-        )
-        bernstein_coeffs = np.ascontiguousarray(
-            bernstein_coeffs_real, dtype=value_dtype
-        )
-
-        bernstein_alpha_dev = obj_array_1d(
-            [
-                cl.array.to_device(
-                    actx.queue,
-                    np.ascontiguousarray(bernstein_indices[:, iaxis], dtype=np.int32),
-                )
-                for iaxis in range(dim + 1)
-            ]
-        )
-        bernstein_coeffs_dev = cl.array.to_device(actx.queue, bernstein_coeffs)
-        basis_old_inverse_dev = cl.array.to_device(actx.queue, basis_old_inverse)
-
-        basis_knl = _build_from_meshmode_basis_tabulation_kernel(
-            dim, coord_dtype.str, value_dtype.str
-        )
-        basis_executor = basis_knl.executor(actx.queue.context)
-
-        basis_kwargs = {
-            "bernstein_coeffs": bernstein_coeffs_dev,
-            "basis_old_inverse": basis_old_inverse_dev,
-            "rsplm": rsplm,
-            "n_source_slots": np.int32(n_source_slots),
-            "n_basis": np.int32(len(bernstein_indices)),
-            "nunit_dofs": np.int32(nunit_dofs),
-        }
-
-        for iaxis in range(dim + 1):
-            basis_kwargs[f"barycentric_{iaxis}"] = barycentric_dev[iaxis]
-            basis_kwargs[f"bernstein_alpha_{iaxis}"] = bernstein_alpha_dev[iaxis]
-
-        evt, basis_res = basis_executor(actx.queue, **basis_kwargs)
-        rsplm = basis_res["rsplm"]
-        rsplm.add_event(evt)
+    rsplm = _from_meshmode_resampling_matrix(
+        actx,
+        dim=dim,
+        degree=int(degroup.order),
+        coord_dtype=coord_dtype,
+        value_dtype=value_dtype,
+        degroup=degroup,
+        template_simplex=template_simplex,
+        barycentric_dev=barycentric_dev,
+        n_source_slots=n_source_slots,
+        nunit_dofs=nunit_dofs,
+    )
 
     from arraycontext.impl.pyopencl.taggable_cl_array import to_tagged_cl_array
 
@@ -1279,7 +1332,7 @@ def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="
     if len(sym_shape) == 0:
         source_vec = source_vec[0]
     else:
-        source_vec = source_vec.reshape(sym_shape + (nsources,))
+        source_vec = source_vec.reshape((*sym_shape, nsources))
 
     if order == "tree":
         pass  # no need to do anything
@@ -1293,7 +1346,7 @@ def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="
             )
             for ivec in range(nvecs):
                 source_vec_user[ivec] = source_vec_flat[ivec][tree.sorted_target_ids]
-            source_vec = source_vec_user.reshape(sym_shape + (nsources,))
+            source_vec = source_vec_user.reshape((*sym_shape, nsources))
     else:
         raise ValueError(f"order must be 'tree' or 'user' (got {order}).")
 
@@ -1313,7 +1366,7 @@ def interpolate_to_meshmode(actx, potential, leaves_to_nodes_lookup, order="tree
     :arg leaves_to_nodes_lookup: a :class:`LeavesToNodesLookup`.
     :arg order: order of the input potential, either "tree" or "user".
 
-    :returns: a :class:`pyopencl.Array` of shape (nnodes, 1) containing the
+    :returns: a :class:`pyopencl.array.Array` of shape (nnodes, 1) containing the
         interpolated data.
     """
     if order == "tree":
@@ -1323,17 +1376,7 @@ def interpolate_to_meshmode(actx, potential, leaves_to_nodes_lookup, order="tree
     else:
         raise ValueError(f"order must be 'tree' or 'user' (got {order}).")
 
-    if not isinstance(actx, MeshmodePyOpenCLArrayContext):
-        if isinstance(actx, cl.CommandQueue):
-            from warnings import warn
-
-            warn(
-                "Command queue passed to the interpolator. "
-                "Supply an array context to enable proper caching."
-            )
-            actx = MeshmodePyOpenCLArrayContext(actx)
-        else:
-            raise ValueError
+    actx = _as_meshmode_actx(actx)
 
     target_points = flatten(
         actx.thaw(leaves_to_nodes_lookup.discr.nodes()),

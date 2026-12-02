@@ -1,3 +1,21 @@
+"""Tests for the volume FMM driver.
+
+This module covers the queue-free guards and helpers in
+:mod:`volumential.volume_fmm` and :mod:`volumential.expansion_wrangler_fpnd`
+(source-field normalization, interpolation-target coverage, coincident
+source/target detection, list-1 scaling policy), and the end-to-end 2D/3D
+Laplace, Helmholtz and Yukawa runs -- including the Helmholtz/Laplace
+split path, whose results are compared against the corresponding
+non-split runs.
+
+The runs that need an fp64 device build their context with
+``create_fp64_context_or_skip`` instead of taking ``ctx_factory``.  Apart from
+a few cheap guard checks they are marked ``full_accuracy`` and only run under
+``pytest --full-accuracy``: the convergence and PDE-residual regressions and
+the split-versus-nonsplit checks together take tens of minutes on a CPU
+device, which the pull-request suite cannot afford.
+"""
+
 __copyright__ = "Copyright (C) 2017 - 2018 Xiaoyu Wei"
 
 __license__ = """
@@ -25,24 +43,21 @@ import os
 import sys
 from functools import partial
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import numpy as np
 import pytest
 
-if (
-    sys.platform == "darwin"
-    and os.environ.get("VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS") != "1"
-):
-    pytest.skip(
-        "volume FMM tests are unstable on macOS OpenCL CI "
-        "(set VOLUMENTIAL_RUN_UNSTABLE_DARWIN_TESTS=1 to run)",
-        allow_module_level=True,
-    )
-
 import pyopencl as cl
-import pyopencl.array  # noqa: F401
+import pyopencl.array
 
 import volumential.meshgen as mg
+
+
+try:
+    from _opencl_test_utils import create_fp64_context_or_skip
+except ImportError:
+    from test._opencl_test_utils import create_fp64_context_or_skip
 
 
 logger = logging.getLogger(__name__)
@@ -92,6 +107,56 @@ def test_interpolation_target_coverage_reports_missing_targets():
         )
 
 
+def test_volume_fmm_loopy_interpolation_uses_shared_barycentric_weights():
+    from volumential import lagrange
+    from volumential.volume_fmm import compute_barycentric_lagrange_params
+
+    q_order = 16
+    nodes, weights = compute_barycentric_lagrange_params(q_order)
+
+    np.testing.assert_allclose(
+        weights,
+        lagrange.barycentric_lagrange_weights(nodes),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    values = lagrange.evaluate_lagrange_basis_1d(nodes, 7, nodes, weights=weights)
+    expected = np.zeros(q_order)
+    expected[7] = 1.0
+    np.testing.assert_array_equal(values, expected)
+
+
+def test_barycentric_interp_matrix_is_exact_at_source_nodes():
+    from volumential.expansion_wrangler_fpnd import _barycentric_interp_matrix
+
+    source_nodes = np.polynomial.legendre.leggauss(16)[0]
+    source_nodes = 0.5 * (source_nodes + 1.0)
+
+    interp = _barycentric_interp_matrix(source_nodes, source_nodes)
+
+    np.testing.assert_allclose(interp, np.eye(source_nodes.size), rtol=0.0, atol=0.0)
+
+
+def test_barycentric_interp_matrix_matches_shared_near_node_behavior():
+    from volumential import lagrange
+    from volumential.expansion_wrangler_fpnd import _barycentric_interp_matrix
+
+    source_nodes = np.polynomial.legendre.leggauss(16)[0]
+    source_nodes = 0.5 * (source_nodes + 1.0)
+    target_node = np.nextafter(source_nodes[7], source_nodes[8])
+
+    interp = _barycentric_interp_matrix(source_nodes, np.array([target_node]))
+    expected = np.array(
+        [
+            lagrange.evaluate_lagrange_basis_1d(source_nodes, i, target_node)
+            for i in range(source_nodes.size)
+        ]
+    )
+
+    np.testing.assert_allclose(interp[0], expected, rtol=1.0e-14, atol=1.0e-14)
+
+
 def test_list1_gallery_includes_mixed_source_levels():
     from volumential.list1_gallery import generate_interactions
 
@@ -103,7 +168,9 @@ def test_list1_gallery_includes_mixed_source_levels():
 
 
 def test_validate_table_box_particle_layout_accepts_q_order_layout():
-    from volumential.expansion_wrangler_fpnd import _validate_table_box_particle_layout
+    from volumential.expansion_wrangler_fpnd import (
+        _validate_table_box_particle_layout,
+    )
 
     tree = SimpleNamespace(
         box_target_counts_nonchild=_FakeDeviceArray(np.array([16, 0, 16, 16]))
@@ -119,7 +186,9 @@ def test_validate_table_box_particle_layout_accepts_q_order_layout():
 
 
 def test_validate_table_box_particle_layout_rejects_non_q_order_layout():
-    from volumential.expansion_wrangler_fpnd import _validate_table_box_particle_layout
+    from volumential.expansion_wrangler_fpnd import (
+        _validate_table_box_particle_layout,
+    )
 
     tree = SimpleNamespace(
         box_target_counts_nonchild=_FakeDeviceArray(np.array([16, 24, 16, 31]))
@@ -249,6 +318,108 @@ def test_autobuild_split_source_levels_uses_base_table_levels():
     assert inferred_levels == [-1]
 
 
+def test_helmholtz_split_table_beta_mode_eagerly_requires_power_tables():
+    from volumential.expansion_wrangler_fpnd import FPNDExpansionWrangler
+
+    wrangler = FPNDExpansionWrangler.__new__(FPNDExpansionWrangler)
+    wrangler.helmholtz_split_order = 3
+
+    wrangler._helmholtz_split_auto_config = {}
+    assert wrangler._helmholtz_split_required_term_keys(2) == [
+        ("power_log", 2),
+        ("power_log", 4),
+    ]
+
+    wrangler._helmholtz_split_auto_config = {
+        "power_log_single_table_beta_mode": "table",
+    }
+    wrangler.helmholtz_split_term_tables = {
+        ("power_log", 2): [object()],
+        ("power_log", 4): [object()],
+    }
+    assert wrangler._helmholtz_split_required_term_keys(2) == [
+        ("power_log", 2),
+        ("power_log", 4),
+        ("power", 2),
+        ("power", 4),
+    ]
+
+    wrangler.helmholtz_split_term_tables = {
+        ("power_log", 2): [object(), object()],
+        ("power_log", 4): [object(), object()],
+    }
+    assert wrangler._helmholtz_split_required_term_keys(2) == [
+        ("power_log", 2),
+        ("power_log", 4),
+    ]
+
+
+def test_helmholtz_split_cache_accounting_separates_parameter_count():
+    from volumential.expansion_wrangler_fpnd import FPNDExpansionWrangler
+
+    def table(data, reduced=False):
+        return SimpleNamespace(
+            data=np.asarray(data, dtype=np.float64),
+            table_data_is_symmetry_reduced=reduced,
+        )
+
+    wrangler = FPNDExpansionWrangler.__new__(FPNDExpansionWrangler)
+    wrangler.helmholtz_split = True
+    wrangler.helmholtz_split_order = 3
+    wrangler.near_field_table = {
+        "LaplaceKernel(2)": [
+            table([1.0, 2.0, 3.0]),
+            table([4.0, np.nan, 6.0], reduced=True),
+        ],
+    }
+    wrangler.helmholtz_split_term_tables = {
+        ("power_log", 2): [table([7.0, 8.0])],
+        ("power_log", 4): [table([9.0, np.nan, 11.0], reduced=True)],
+    }
+
+    one_parameter = wrangler.get_helmholtz_split_cache_accounting(parameter_count=1)
+    three_parameters = wrangler.get_helmholtz_split_cache_accounting(
+        parameter_count=[2.0, 4.0, 8.0]
+    )
+
+    assert one_parameter.split_enabled
+    assert one_parameter.split_order == 3
+    assert one_parameter.base_table_count == 2
+    assert one_parameter.split_term_table_count == 2
+    assert one_parameter.basis_table_count == 4
+    assert one_parameter.split_term_keys == (("power_log", 2), ("power_log", 4))
+    assert one_parameter.uses_online_coefficients
+    assert one_parameter.uses_online_remainder
+    assert one_parameter.base_table_payload_bytes == 5 * np.dtype(np.float64).itemsize
+    assert one_parameter.split_term_table_payload_bytes == (
+        4 * np.dtype(np.float64).itemsize
+    )
+    assert one_parameter.total_table_payload_bytes == (
+        one_parameter.base_table_payload_bytes
+        + one_parameter.split_term_table_payload_bytes
+    )
+
+    assert three_parameters.parameter_count == 3
+    assert three_parameters.basis_table_count == one_parameter.basis_table_count
+    assert (
+        three_parameters.total_table_payload_bytes
+        == one_parameter.total_table_payload_bytes
+    )
+
+
+def test_helmholtz_split_cache_accounting_rejects_empty_parameter_sweep():
+    from volumential.expansion_wrangler_fpnd import FPNDExpansionWrangler
+
+    wrangler = FPNDExpansionWrangler.__new__(FPNDExpansionWrangler)
+    wrangler.helmholtz_split = True
+    wrangler.helmholtz_split_order = 1
+    wrangler.near_field_table = {}
+    wrangler.helmholtz_split_term_tables = {}
+
+    with pytest.raises(ValueError, match="parameter_count must be >= 1"):
+        wrangler.get_helmholtz_split_cache_accounting(parameter_count=0)
+
+
 def test_rebuild_tob_from_geometry_restores_unit_level_edges():
     from boxtree import make_tree_of_boxes_root, refine_and_coarsen_tree_of_boxes
 
@@ -289,8 +460,8 @@ def test_rebuild_tob_from_geometry_restores_unit_level_edges():
     bad_edges_before = 0
     for parent in range(tob.nboxes):
         plevel = int(levels[parent])
-        for child in tob.box_child_ids[:, parent]:
-            child = int(child)
+        for raw_child in tob.box_child_ids[:, parent]:
+            child = int(raw_child)
             if child != 0 and int(levels[child]) != plevel + 1:
                 bad_edges_before += 1
 
@@ -302,8 +473,8 @@ def test_rebuild_tob_from_geometry_restores_unit_level_edges():
     bad_edges_after = 0
     for parent in range(repaired.nboxes):
         plevel = int(repaired_levels[parent])
-        for child in repaired.box_child_ids[:, parent]:
-            child = int(child)
+        for raw_child in repaired.box_child_ids[:, parent]:
+            child = int(raw_child)
             if child != 0 and int(repaired_levels[child]) != plevel + 1:
                 bad_edges_after += 1
 
@@ -428,7 +599,7 @@ def test_ensure_interpolation_target_coverage_accepts_empty_array():
 def test_ensure_interpolation_target_coverage_accepts_empty_device_like_array(
     monkeypatch,
 ):
-    import volumential.volume_fmm as volume_fmm
+    from volumential import volume_fmm
 
     class _EmptyDeviceLike:
         size = 0
@@ -500,7 +671,7 @@ def test_compute_interpolation_lookup_tol_handles_missing_tree_nlevels():
 
 
 def test_build_box_mode_to_source_ids_raises_on_unmatched_nodes(monkeypatch):
-    import volumential.volume_fmm as volume_fmm
+    from volumential import volume_fmm
 
     monkeypatch.setattr(volume_fmm.cl.array, "to_device", lambda queue, ary: ary)
 
@@ -534,7 +705,7 @@ def test_build_box_mode_to_source_ids_raises_on_unmatched_nodes(monkeypatch):
 
 
 def test_build_box_mode_to_source_ids_accepts_float32_roundoff(monkeypatch):
-    import volumential.volume_fmm as volume_fmm
+    from volumential import volume_fmm
 
     monkeypatch.setattr(volume_fmm.cl.array, "to_device", lambda queue, ary: ary)
 
@@ -574,7 +745,7 @@ def test_build_box_mode_to_source_ids_accepts_float32_roundoff(monkeypatch):
 
 
 def test_build_source_only_wrangler_preserves_self_extra_kwargs(monkeypatch):
-    import volumential.volume_fmm as volume_fmm
+    from volumential import volume_fmm
 
     class _DummyBoxtreeActx:
         def __init__(self, queue):
@@ -641,7 +812,7 @@ def test_build_source_only_wrangler_preserves_self_extra_kwargs(monkeypatch):
 
 
 def test_build_source_only_wrangler_rebuilds_target_to_source_mapping(monkeypatch):
-    import volumential.volume_fmm as volume_fmm
+    from volumential import volume_fmm
 
     class _DummyBoxtreeActx:
         def __init__(self, queue):
@@ -701,130 +872,122 @@ def test_build_source_only_wrangler_rebuilds_target_to_source_mapping(monkeypatc
     np.testing.assert_array_equal(rebuilt, np.arange(3, dtype=np.int32))
 
 
-def test_looks_like_coincident_source_target_setup_matches_user_ids():
-    import volumential.volume_fmm as volume_fmm
-
-    tree = SimpleNamespace(
-        sources_are_targets=False,
-        nsources=4,
-        ntargets=4,
-        dimensions=2,
-        user_source_ids=_FakeDeviceArray(np.array([2, 0, 3, 1], dtype=np.int32)),
-        user_target_ids=_FakeDeviceArray(np.array([2, 0, 3, 1], dtype=np.int32)),
-        sources=np.empty(2, dtype=object),
-        targets=np.empty(2, dtype=object),
-    )
-    tree.sources[0] = _FakeDeviceArray(
-        np.array([0.2, -0.5, 0.8, 0.1], dtype=np.float64)
-    )
-    tree.sources[1] = _FakeDeviceArray(
-        np.array([1.5, -0.2, 0.3, 1.2], dtype=np.float64)
-    )
-    tree.targets[0] = _FakeDeviceArray(
-        np.array([0.2, -0.5, 0.8, 0.1], dtype=np.float64)
-    )
-    tree.targets[1] = _FakeDeviceArray(
-        np.array([1.5, -0.2, 0.3, 1.2], dtype=np.float64)
-    )
-
-    assert volume_fmm._looks_like_coincident_source_target_setup(tree, queue=None)
+_COINCIDENT_SOURCE_COORDS_2D = (
+    [0.2, -0.5, 0.8, 0.1],
+    [1.5, -0.2, 0.3, 1.2],
+)
+_PERTURBED_TARGET_COORDS_2D = (
+    [0.2, -0.5, 0.8, 0.1],
+    [1.5, -0.2, 0.3, 1.25],
+)
+_COINCIDENT_SOURCE_COORDS_2D_N3 = (
+    [0.1, 0.2, 0.3],
+    [-0.4, 0.5, 0.6],
+)
 
 
-def test_looks_like_coincident_source_target_setup_rejects_equal_ids_mismatched_coords():
-    import volumential.volume_fmm as volume_fmm
+def _make_coincidence_probe_tree(
+    user_source_ids, user_target_ids, source_coords, target_coords
+):
+    """Build the minimal fake tree accepted by the coincidence heuristic.
 
-    tree = SimpleNamespace(
-        sources_are_targets=False,
-        nsources=4,
-        ntargets=4,
-        dimensions=2,
-        user_source_ids=_FakeDeviceArray(np.array([2, 0, 3, 1], dtype=np.int32)),
-        user_target_ids=_FakeDeviceArray(np.array([2, 0, 3, 1], dtype=np.int32)),
-        sources=np.empty(2, dtype=object),
-        targets=np.empty(2, dtype=object),
-    )
-    tree.sources[0] = _FakeDeviceArray(
-        np.array([0.2, -0.5, 0.8, 0.1], dtype=np.float64)
-    )
-    tree.sources[1] = _FakeDeviceArray(
-        np.array([1.5, -0.2, 0.3, 1.2], dtype=np.float64)
-    )
-    tree.targets[0] = _FakeDeviceArray(
-        np.array([0.2, -0.5, 0.8, 0.1], dtype=np.float64)
-    )
-    tree.targets[1] = _FakeDeviceArray(
-        np.array([1.5, -0.2, 0.3, 1.25], dtype=np.float64)
+    Passing `source_coords=None` omits the coordinate attributes entirely, so
+    that the heuristic has to bail out on the user-id comparison alone.
+    """
+    fields = {
+        "sources_are_targets": False,
+        "nsources": len(user_source_ids),
+        "ntargets": len(user_source_ids),
+        "user_source_ids": _FakeDeviceArray(
+            np.array(user_source_ids, dtype=np.int32)
+        ),
+        "user_target_ids": (
+            None
+            if user_target_ids is None
+            else _FakeDeviceArray(np.array(user_target_ids, dtype=np.int32))
+        ),
+    }
+    if source_coords is None:
+        return SimpleNamespace(**fields)
+
+    dim = len(source_coords)
+    sources = np.empty(dim, dtype=object)
+    targets = np.empty(dim, dtype=object)
+    for axis in range(dim):
+        sources[axis] = _FakeDeviceArray(
+            np.array(source_coords[axis], dtype=np.float64)
+        )
+        targets[axis] = _FakeDeviceArray(
+            np.array(target_coords[axis], dtype=np.float64)
+        )
+    return SimpleNamespace(
+        dimensions=dim, sources=sources, targets=targets, **fields
     )
 
-    assert not volume_fmm._looks_like_coincident_source_target_setup(tree, queue=None)
 
+@pytest.mark.parametrize(
+    (
+        "user_source_ids",
+        "user_target_ids",
+        "source_coords",
+        "target_coords",
+        "expected",
+    ),
+    [
+        (
+            [2, 0, 3, 1],
+            [2, 0, 3, 1],
+            _COINCIDENT_SOURCE_COORDS_2D,
+            _COINCIDENT_SOURCE_COORDS_2D,
+            True,
+        ),
+        (
+            [2, 0, 3, 1],
+            [2, 0, 3, 1],
+            _COINCIDENT_SOURCE_COORDS_2D,
+            _PERTURBED_TARGET_COORDS_2D,
+            False,
+        ),
+        ([0, 1, 2, 3], [3, 2, 1, 0], None, None, False),
+        (
+            [2, 0, 3, 1],
+            [14, 12, 15, 13],
+            _COINCIDENT_SOURCE_COORDS_2D,
+            _COINCIDENT_SOURCE_COORDS_2D,
+            True,
+        ),
+        (
+            [0, 1, 2],
+            None,
+            _COINCIDENT_SOURCE_COORDS_2D_N3,
+            _COINCIDENT_SOURCE_COORDS_2D_N3,
+            True,
+        ),
+    ],
+    ids=[
+        "matches_user_ids",
+        "rejects_equal_ids_mismatched_coords",
+        "rejects_mismatched_user_ids",
+        "matches_offset_target_ids",
+        "matches_without_user_target_ids",
+    ],
+)
+def test_looks_like_coincident_source_target_setup(
+    user_source_ids, user_target_ids, source_coords, target_coords, expected
+):
+    from volumential import volume_fmm
 
-def test_looks_like_coincident_source_target_setup_rejects_mismatched_user_ids():
-    import volumential.volume_fmm as volume_fmm
-
-    tree = SimpleNamespace(
-        sources_are_targets=False,
-        nsources=4,
-        ntargets=4,
-        user_source_ids=_FakeDeviceArray(np.array([0, 1, 2, 3], dtype=np.int32)),
-        user_target_ids=_FakeDeviceArray(np.array([3, 2, 1, 0], dtype=np.int32)),
+    tree = _make_coincidence_probe_tree(
+        user_source_ids, user_target_ids, source_coords, target_coords
     )
 
-    assert not volume_fmm._looks_like_coincident_source_target_setup(tree, queue=None)
+    result = volume_fmm._looks_like_coincident_source_target_setup(tree, queue=None)
 
-
-def test_looks_like_coincident_source_target_setup_matches_offset_target_ids():
-    import volumential.volume_fmm as volume_fmm
-
-    tree = SimpleNamespace(
-        sources_are_targets=False,
-        nsources=4,
-        ntargets=4,
-        dimensions=2,
-        user_source_ids=_FakeDeviceArray(np.array([2, 0, 3, 1], dtype=np.int32)),
-        user_target_ids=_FakeDeviceArray(np.array([14, 12, 15, 13], dtype=np.int32)),
-        sources=np.empty(2, dtype=object),
-        targets=np.empty(2, dtype=object),
-    )
-    tree.sources[0] = _FakeDeviceArray(
-        np.array([0.2, -0.5, 0.8, 0.1], dtype=np.float64)
-    )
-    tree.sources[1] = _FakeDeviceArray(
-        np.array([1.5, -0.2, 0.3, 1.2], dtype=np.float64)
-    )
-    tree.targets[0] = _FakeDeviceArray(
-        np.array([0.2, -0.5, 0.8, 0.1], dtype=np.float64)
-    )
-    tree.targets[1] = _FakeDeviceArray(
-        np.array([1.5, -0.2, 0.3, 1.2], dtype=np.float64)
-    )
-
-    assert volume_fmm._looks_like_coincident_source_target_setup(tree, queue=None)
-
-
-def test_looks_like_coincident_source_target_setup_matches_without_user_target_ids():
-    import volumential.volume_fmm as volume_fmm
-
-    tree = SimpleNamespace(
-        sources_are_targets=False,
-        nsources=3,
-        ntargets=3,
-        dimensions=2,
-        user_source_ids=_FakeDeviceArray(np.array([0, 1, 2], dtype=np.int32)),
-        user_target_ids=None,
-        sources=np.empty(2, dtype=object),
-        targets=np.empty(2, dtype=object),
-    )
-    tree.sources[0] = _FakeDeviceArray(np.array([0.1, 0.2, 0.3], dtype=np.float64))
-    tree.sources[1] = _FakeDeviceArray(np.array([-0.4, 0.5, 0.6], dtype=np.float64))
-    tree.targets[0] = _FakeDeviceArray(np.array([0.1, 0.2, 0.3], dtype=np.float64))
-    tree.targets[1] = _FakeDeviceArray(np.array([-0.4, 0.5, 0.6], dtype=np.float64))
-
-    assert volume_fmm._looks_like_coincident_source_target_setup(tree, queue=None)
+    assert bool(result) is expected
 
 
 def test_maybe_guard_coincident_source_target_tree_warns_once(caplog, monkeypatch):
-    import volumential.volume_fmm as volume_fmm
+    from volumential import volume_fmm
 
     monkeypatch.delenv("VOLUMENTIAL_STRICT_SOURCE_TARGET_TREE", raising=False)
     monkeypatch.setattr(volume_fmm, "_COINCIDENT_TREE_WARNING_EMITTED", False)
@@ -855,7 +1018,7 @@ def test_maybe_guard_coincident_source_target_tree_warns_once(caplog, monkeypatc
 
 
 def test_maybe_guard_coincident_source_target_tree_strict_mode(monkeypatch):
-    import volumential.volume_fmm as volume_fmm
+    from volumential import volume_fmm
 
     monkeypatch.setenv("VOLUMENTIAL_STRICT_SOURCE_TARGET_TREE", "1")
     monkeypatch.setattr(volume_fmm, "_COINCIDENT_TREE_WARNING_EMITTED", False)
@@ -929,85 +1092,53 @@ def test_treebuilder_targets_none_sets_sources_are_targets(ctx_factory):
     assert not bool(tree_split.sources_are_targets)
 
 
-def _create_non_intel_opencl_context_or_skip():
-    try:
-        platforms = cl.get_platforms()
-    except cl.LogicError as exc:
-        pytest.skip(f"OpenCL platforms unavailable: {exc}")
-
-    gpu_candidates = []
-    for platform in platforms:
-        if platform.name == "Intel(R) OpenCL":
-            continue
-        for device in platform.get_devices():
-            if not (device.type & cl.device_type.GPU):
-                continue
-
-            extensions = getattr(device, "extensions", "")
-            has_khr_fp64 = "cl_khr_fp64" in extensions.split()
-            has_double_config = bool(getattr(device, "double_fp_config", 0))
-            if not (has_khr_fp64 or has_double_config):
-                continue
-
-            gpu_candidates.append(device)
-
-    devices = gpu_candidates
-    if not devices:
-        pytest.skip(
-            "No non-Intel GPU OpenCL device with fp64 support available for "
-            "convergence regression"
-        )
-
-    return cl.Context(devices=[devices[0]])
+#: Radial rule and root extent shared by every near-field table built here.
+_DUFFY_RADIAL_RULE = "tanh-sinh-fast"
+_TABLE_ROOT_EXTENT = 2.0
 
 
-def _get_laplace_3d_table(queue, table_path, q_order):
+def _duffy_quad_orders_2d(q_order):
+    """Return (regular, radial) Duffy quadrature orders for a 2D table."""
+    return max(8, 4 * q_order), max(21, 10 * q_order)
+
+
+def _duffy_quad_orders_3d(q_order, *, low_order_max=2):
+    """Return (regular, radial) Duffy quadrature orders for a 3D table."""
+    if q_order <= low_order_max:
+        return 6, 21
+    return 8, 31
+
+
+def _get_cached_near_field_tables(
+    queue,
+    table_path,
+    dim,
+    kernel_type,
+    q_order,
+    *,
+    regular_quad_order,
+    radial_quad_order,
+    root_extent=_TABLE_ROOT_EXTENT,
+    manager_dtype=None,
+    source_box_level=None,
+    max_source_box_level=None,
+    **kernel_kwargs,
+):
+    """Build or load near-field tables through the table-manager cache.
+
+    Returns a single table, or -- when `max_source_box_level` is given -- the
+    list of per-level tables for levels ``0 .. max_source_box_level``.
+    """
     from volumential.nearfield_potential_table import DuffyBuildConfig
     from volumential.table_manager import NearFieldInteractionTableManager
 
-    if q_order <= 2:
-        regular_quad_order = 6
-        radial_quad_order = 21
-    else:
-        regular_quad_order = 8
-        radial_quad_order = 31
+    manager_kwargs = {"root_extent": root_extent, "queue": queue}
+    if manager_dtype is not None:
+        manager_kwargs["dtype"] = manager_dtype
 
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
+    with NearFieldInteractionTableManager(str(table_path), **manager_kwargs) as tm:
         build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        table, _ = tm.get_table(
-            3,
-            "Laplace",
-            q_order,
-            force_recompute=False,
-            queue=queue,
-            build_config=build_config,
-        )
-
-    return table
-
-
-def _get_laplace_3d_dx_table(queue, table_path, q_order, *, source_box_level=None):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    if q_order <= 2:
-        regular_quad_order = 6
-        radial_quad_order = 21
-    else:
-        regular_quad_order = 8
-        radial_quad_order = 31
-
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
+            radial_rule=_DUFFY_RADIAL_RULE,
             regular_quad_order=regular_quad_order,
             radial_quad_order=radial_quad_order,
         )
@@ -1015,18 +1146,99 @@ def _get_laplace_3d_dx_table(queue, table_path, q_order, *, source_box_level=Non
             "force_recompute": False,
             "queue": queue,
             "build_config": build_config,
+            **kernel_kwargs,
         }
-        if source_box_level is not None:
-            get_table_kwargs["source_box_level"] = int(source_box_level)
 
-        table, _ = tm.get_table(
-            3,
-            "Laplace-Dx",
-            q_order,
-            **get_table_kwargs,
-        )
+        if max_source_box_level is None:
+            if source_box_level is not None:
+                get_table_kwargs["source_box_level"] = int(source_box_level)
+            table, _ = tm.get_table(dim, kernel_type, q_order, **get_table_kwargs)
+            return table
+
+        tables = []
+        for level in range(max_source_box_level + 1):
+            table, _ = tm.get_table(
+                dim,
+                kernel_type,
+                q_order,
+                source_box_level=level,
+                **get_table_kwargs,
+            )
+            tables.append(table)
+
+    return tables
+
+
+def _build_rigid_output_table(
+    queue,
+    dim,
+    q_order,
+    out_kernel,
+    kernel_kwargs,
+    *,
+    source_box_level,
+    kernel_type,
+    dtype,
+    regular_quad_order,
+    radial_quad_order,
+):
+    """Build a "rigid" near-field table directly, bypassing the cache."""
+    import volumential.nearfield_potential_table as npt
+
+    source_box_level = int(source_box_level)
+
+    table = npt.NearFieldInteractionTable(
+        quad_order=q_order,
+        dim=dim,
+        build_method="DuffyRadial",
+        kernel_func=npt.sumpy_kernel_to_lambda(
+            out_kernel,
+            parameter_values=kernel_kwargs,
+        ),
+        kernel_type=kernel_type,
+        sumpy_kernel=out_kernel,
+        source_box_extent=_TABLE_ROOT_EXTENT * (2 ** (-source_box_level)),
+        dtype=dtype,
+        progress_bar=False,
+    )
+    table.source_box_level = source_box_level
+    table.table_root_extent = _TABLE_ROOT_EXTENT
+    table.build_table_via_duffy_radial(
+        queue=queue,
+        radial_rule=_DUFFY_RADIAL_RULE,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        **kernel_kwargs,
+    )
 
     return table
+
+
+def _get_laplace_3d_table(queue, table_path, q_order):
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        3,
+        "Laplace",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+    )
+
+
+def _get_laplace_3d_dx_table(queue, table_path, q_order, *, source_box_level=None):
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        3,
+        "Laplace-Dx",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        source_box_level=source_box_level,
+    )
 
 
 def _get_laplace_3d_axis_source_derivative_table(
@@ -1039,77 +1251,32 @@ def _get_laplace_3d_axis_source_derivative_table(
 ):
     from sumpy.kernel import AxisSourceDerivative, LaplaceKernel
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    if q_order <= 2:
-        regular_quad_order = 6
-        radial_quad_order = 21
-    else:
-        regular_quad_order = 8
-        radial_quad_order = 31
-
-    sumpy_knl = AxisSourceDerivative(int(axis), LaplaceKernel(3))
-    kernel_type = f"Laplace-S{int(axis)}"
-
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        get_table_kwargs = {
-            "force_recompute": False,
-            "queue": queue,
-            "build_config": build_config,
-            "sumpy_knl": sumpy_knl,
-        }
-        if source_box_level is not None:
-            get_table_kwargs["source_box_level"] = int(source_box_level)
-
-        table, _ = tm.get_table(
-            3,
-            kernel_type,
-            q_order,
-            **get_table_kwargs,
-        )
-
-    return table
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        3,
+        f"Laplace-S{int(axis)}",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        source_box_level=source_box_level,
+        sumpy_knl=AxisSourceDerivative(int(axis), LaplaceKernel(3)),
+    )
 
 
 def _get_laplace_2d_table(queue, table_path, q_order, *, source_box_level=None):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    regular_quad_order = max(8, 4 * q_order)
-    radial_quad_order = max(21, 10 * q_order)
-
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        get_table_kwargs = {
-            "force_recompute": False,
-            "queue": queue,
-            "build_config": build_config,
-        }
-        if source_box_level is not None:
-            get_table_kwargs["source_box_level"] = int(source_box_level)
-
-        table, _ = tm.get_table(
-            2,
-            "Laplace",
-            q_order,
-            **get_table_kwargs,
-        )
-
-    return table
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        2,
+        "Laplace",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        source_box_level=source_box_level,
+    )
 
 
 def _get_laplace_2d_dx_table(
@@ -1120,51 +1287,18 @@ def _get_laplace_2d_dx_table(
     source_box_level=None,
     max_source_box_level=None,
 ):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    regular_quad_order = max(8, 4 * q_order)
-    radial_quad_order = max(21, 10 * q_order)
-
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        if max_source_box_level is None:
-            get_table_kwargs = {
-                "force_recompute": False,
-                "queue": queue,
-                "build_config": build_config,
-            }
-            if source_box_level is not None:
-                get_table_kwargs["source_box_level"] = int(source_box_level)
-
-            table, _ = tm.get_table(
-                2,
-                "Laplace-Dx",
-                q_order,
-                **get_table_kwargs,
-            )
-            return table
-
-        tables = []
-        for source_box_level in range(max_source_box_level + 1):
-            table, _ = tm.get_table(
-                2,
-                "Laplace-Dx",
-                q_order,
-                source_box_level=source_box_level,
-                force_recompute=False,
-                queue=queue,
-                build_config=build_config,
-            )
-            tables.append(table)
-
-    return tables
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        2,
+        "Laplace-Dx",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        source_box_level=source_box_level,
+        max_source_box_level=max_source_box_level,
+    )
 
 
 def _get_yukawa_2d_dx_table(
@@ -1176,53 +1310,19 @@ def _get_yukawa_2d_dx_table(
     source_box_level=None,
     max_source_box_level=None,
 ):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    regular_quad_order = max(8, 4 * q_order)
-    radial_quad_order = max(21, 10 * q_order)
-
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        if max_source_box_level is None:
-            get_table_kwargs = {
-                "force_recompute": False,
-                "queue": queue,
-                "build_config": build_config,
-                "lam": lam,
-            }
-            if source_box_level is not None:
-                get_table_kwargs["source_box_level"] = int(source_box_level)
-
-            table, _ = tm.get_table(
-                2,
-                "Yukawa-Dx",
-                q_order,
-                **get_table_kwargs,
-            )
-            return table
-
-        tables = []
-        for source_box_level in range(max_source_box_level + 1):
-            table, _ = tm.get_table(
-                2,
-                "Yukawa-Dx",
-                q_order,
-                source_box_level=source_box_level,
-                force_recompute=False,
-                queue=queue,
-                build_config=build_config,
-                lam=lam,
-            )
-            tables.append(table)
-
-    return tables
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        2,
+        "Yukawa-Dx",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        source_box_level=source_box_level,
+        max_source_box_level=max_source_box_level,
+        lam=lam,
+    )
 
 
 def _get_laplace_2d_axis_source_derivative_table(
@@ -1236,56 +1336,19 @@ def _get_laplace_2d_axis_source_derivative_table(
 ):
     from sumpy.kernel import AxisSourceDerivative, LaplaceKernel
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    regular_quad_order = max(8, 4 * q_order)
-    radial_quad_order = max(21, 10 * q_order)
-
-    sumpy_knl = AxisSourceDerivative(int(axis), LaplaceKernel(2))
-    kernel_type = f"Laplace-S{int(axis)}"
-
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        if max_source_box_level is None:
-            get_table_kwargs = {
-                "force_recompute": False,
-                "queue": queue,
-                "build_config": build_config,
-                "sumpy_knl": sumpy_knl,
-            }
-            if source_box_level is not None:
-                get_table_kwargs["source_box_level"] = int(source_box_level)
-
-            table, _ = tm.get_table(
-                2,
-                kernel_type,
-                q_order,
-                **get_table_kwargs,
-            )
-            return table
-
-        tables = []
-        for source_box_level in range(max_source_box_level + 1):
-            table, _ = tm.get_table(
-                2,
-                kernel_type,
-                q_order,
-                source_box_level=source_box_level,
-                force_recompute=False,
-                queue=queue,
-                build_config=build_config,
-                sumpy_knl=sumpy_knl,
-            )
-            tables.append(table)
-
-    return tables
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        2,
+        f"Laplace-S{int(axis)}",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        source_box_level=source_box_level,
+        max_source_box_level=max_source_box_level,
+        sumpy_knl=AxisSourceDerivative(int(axis), LaplaceKernel(2)),
+    )
 
 
 def _get_yukawa_2d_axis_source_derivative_table(
@@ -1300,91 +1363,35 @@ def _get_yukawa_2d_axis_source_derivative_table(
 ):
     from sumpy.kernel import AxisSourceDerivative, YukawaKernel
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    regular_quad_order = max(8, 4 * q_order)
-    radial_quad_order = max(21, 10 * q_order)
-
-    sumpy_knl = AxisSourceDerivative(int(axis), YukawaKernel(2))
-    kernel_type = f"Yukawa-S{int(axis)}"
-
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        if max_source_box_level is None:
-            get_table_kwargs = {
-                "force_recompute": False,
-                "queue": queue,
-                "build_config": build_config,
-                "sumpy_knl": sumpy_knl,
-                "lam": lam,
-            }
-            if source_box_level is not None:
-                get_table_kwargs["source_box_level"] = int(source_box_level)
-
-            table, _ = tm.get_table(
-                2,
-                kernel_type,
-                q_order,
-                **get_table_kwargs,
-            )
-            return table
-
-        tables = []
-        for source_box_level in range(max_source_box_level + 1):
-            table, _ = tm.get_table(
-                2,
-                kernel_type,
-                q_order,
-                source_box_level=source_box_level,
-                force_recompute=False,
-                queue=queue,
-                build_config=build_config,
-                sumpy_knl=sumpy_knl,
-                lam=lam,
-            )
-            tables.append(table)
-
-    return tables
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        2,
+        f"Yukawa-S{int(axis)}",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
+        source_box_level=source_box_level,
+        max_source_box_level=max_source_box_level,
+        sumpy_knl=AxisSourceDerivative(int(axis), YukawaKernel(2)),
+        lam=lam,
+    )
 
 
 def _get_yukawa_2d_tables(queue, table_path, q_order, lam, *, max_source_box_level):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    regular_quad_order = max(8, 4 * q_order)
-    radial_quad_order = max(21, 10 * q_order)
-
-    build_config = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast",
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        2,
+        "Yukawa",
+        q_order,
         regular_quad_order=regular_quad_order,
         radial_quad_order=radial_quad_order,
+        max_source_box_level=max_source_box_level,
+        lam=lam,
     )
-
-    tables = []
-    with NearFieldInteractionTableManager(
-        str(table_path), root_extent=2.0, queue=queue
-    ) as tm:
-        for source_box_level in range(max_source_box_level + 1):
-            table, _ = tm.get_table(
-                2,
-                "Yukawa",
-                q_order,
-                source_box_level=source_box_level,
-                force_recompute=False,
-                queue=queue,
-                build_config=build_config,
-                lam=lam,
-            )
-            tables.append(table)
-
-    return tables
 
 
 def _build_helmholtz_2d_output_table(
@@ -1398,9 +1405,6 @@ def _build_helmholtz_2d_output_table(
 ):
     from sumpy.kernel import HelmholtzKernel
 
-    import volumential.nearfield_potential_table as npt
-
-    source_box_level = int(source_box_level)
     if out_kernel is None:
         out_kernel = HelmholtzKernel(2)
 
@@ -1410,31 +1414,19 @@ def _build_helmholtz_2d_output_table(
         _build_directional_parameter_values(out_kernel, source_direction)
     )
 
-    table = npt.NearFieldInteractionTable(
-        quad_order=q_order,
-        dim=2,
-        build_method="DuffyRadial",
-        kernel_func=npt.sumpy_kernel_to_lambda(
-            out_kernel,
-            parameter_values=kernel_kwargs,
-        ),
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _build_rigid_output_table(
+        queue,
+        2,
+        q_order,
+        out_kernel,
+        kernel_kwargs,
+        source_box_level=source_box_level,
         kernel_type="helmholtz-rigid",
-        sumpy_kernel=out_kernel,
-        source_box_extent=2.0 * (2 ** (-source_box_level)),
         dtype=np.complex128,
-        progress_bar=False,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
     )
-    table.source_box_level = source_box_level
-    table.table_root_extent = 2.0
-    table.build_table_via_duffy_radial(
-        queue=queue,
-        radial_rule="tanh-sinh-fast",
-        regular_quad_order=max(8, 4 * q_order),
-        radial_quad_order=max(21, 10 * q_order),
-        **kernel_kwargs,
-    )
-
-    return table
 
 
 def _build_yukawa_2d_output_table(
@@ -1448,9 +1440,6 @@ def _build_yukawa_2d_output_table(
 ):
     from sumpy.kernel import YukawaKernel
 
-    import volumential.nearfield_potential_table as npt
-
-    source_box_level = int(source_box_level)
     if out_kernel is None:
         out_kernel = YukawaKernel(2)
 
@@ -1460,31 +1449,19 @@ def _build_yukawa_2d_output_table(
         _build_directional_parameter_values(out_kernel, source_direction)
     )
 
-    table = npt.NearFieldInteractionTable(
-        quad_order=q_order,
-        dim=2,
-        build_method="DuffyRadial",
-        kernel_func=npt.sumpy_kernel_to_lambda(
-            out_kernel,
-            parameter_values=kernel_kwargs,
-        ),
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
+    return _build_rigid_output_table(
+        queue,
+        2,
+        q_order,
+        out_kernel,
+        kernel_kwargs,
+        source_box_level=source_box_level,
         kernel_type="yukawa-rigid",
-        sumpy_kernel=out_kernel,
-        source_box_extent=2.0 * (2 ** (-source_box_level)),
         dtype=np.float64,
-        progress_bar=False,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
     )
-    table.source_box_level = source_box_level
-    table.table_root_extent = 2.0
-    table.build_table_via_duffy_radial(
-        queue=queue,
-        radial_rule="tanh-sinh-fast",
-        regular_quad_order=max(8, 4 * q_order),
-        radial_quad_order=max(21, 10 * q_order),
-        **kernel_kwargs,
-    )
-
-    return table
 
 
 def _build_laplace_output_table(
@@ -1498,9 +1475,6 @@ def _build_laplace_output_table(
 ):
     from sumpy.kernel import LaplaceKernel
 
-    import volumential.nearfield_potential_table as npt
-
-    source_box_level = int(source_box_level)
     if out_kernel is None:
         out_kernel = LaplaceKernel(dim)
 
@@ -1508,45 +1482,26 @@ def _build_laplace_output_table(
     value_dtype = np.complex128 if out_kernel.is_complex_valued else np.float64
 
     if dim == 2:
-        regular_quad_order = max(8, 4 * q_order)
-        radial_quad_order = max(21, 10 * q_order)
+        regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
     elif dim == 3:
-        if q_order <= 2:
-            regular_quad_order = 6
-            radial_quad_order = 21
-        else:
-            regular_quad_order = 8
-            radial_quad_order = 31
+        regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(q_order)
     else:
         raise NotImplementedError(
             f"laplace table helper only supports 2D/3D, got {dim}"
         )
 
-    table = npt.NearFieldInteractionTable(
-        quad_order=q_order,
-        dim=dim,
-        build_method="DuffyRadial",
-        kernel_func=npt.sumpy_kernel_to_lambda(
-            out_kernel,
-            parameter_values=kernel_kwargs,
-        ),
+    return _build_rigid_output_table(
+        queue,
+        dim,
+        q_order,
+        out_kernel,
+        kernel_kwargs,
+        source_box_level=source_box_level,
         kernel_type="laplace-rigid",
-        sumpy_kernel=out_kernel,
-        source_box_extent=2.0 * (2 ** (-source_box_level)),
         dtype=value_dtype,
-        progress_bar=False,
-    )
-    table.source_box_level = source_box_level
-    table.table_root_extent = 2.0
-    table.build_table_via_duffy_radial(
-        queue=queue,
-        radial_rule="tanh-sinh-fast",
         regular_quad_order=regular_quad_order,
         radial_quad_order=radial_quad_order,
-        **kernel_kwargs,
     )
-
-    return table
 
 
 def _build_helmholtz_2d_derivative_table(
@@ -1592,10 +1547,11 @@ def _make_radial_power_kernel(dim, power):
 
 
 def _make_radial_power_log_kernel(dim, power):
-    from pymbolic import var
-    from pymbolic.primitives import Comparison, If, make_sym_vector
+    from pymbolic.primitives import make_sym_vector
     from sumpy.kernel import ExpressionKernel
     from sumpy.symbolic import pymbolic_real_norm_2
+
+    from volumential.wranglers.kernels import _r_power_log_r
 
     class _FixedRadialPowerLogKernel(ExpressionKernel):
         init_arg_names = ("power",)
@@ -1606,11 +1562,9 @@ def _make_radial_power_log_kernel(dim, power):
             if self.power <= 0:
                 raise ValueError("power must be positive for r**power * log(r)")
             r = pymbolic_real_norm_2(make_sym_vector("d", dim))
-            expr = If(
-                Comparison(r, "<=", np.float64(1.0e-300)),
-                np.float64(0.0),
-                (r**self.power) * var("log")(r),
-            )
+            # Branch-free, like volumential's own r**power*log(r) kernels: a
+            # relational here would break sumpy's CSE under symengine.
+            expr = _r_power_log_r(r, self.power)
             super().__init__(dim, expression=expr, global_scaling_const=1)
 
         @property
@@ -1639,20 +1593,14 @@ def _get_helmholtz_split_term_tables(
         return {}
 
     if dim == 2:
-        regular_quad_order = max(8, 4 * q_order)
-        radial_quad_order = max(21, 10 * q_order)
+        regular_quad_order, radial_quad_order = _duffy_quad_orders_2d(q_order)
     elif dim == 3:
-        if q_order <= 2:
-            regular_quad_order = 6
-            radial_quad_order = 21
-        else:
-            regular_quad_order = 8
-            radial_quad_order = 31
+        regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(q_order)
     else:
         raise NotImplementedError("split term tables currently support 2D/3D")
 
     build_config = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast",
+        radial_rule=_DUFFY_RADIAL_RULE,
         regular_quad_order=regular_quad_order,
         radial_quad_order=radial_quad_order,
     )
@@ -1667,7 +1615,7 @@ def _get_helmholtz_split_term_tables(
     term_tables = {}
     with NearFieldInteractionTableManager(
         str(table_path),
-        root_extent=2.0,
+        root_extent=_TABLE_ROOT_EXTENT,
         queue=queue,
     ) as tm:
         for term_kind, power in term_specs:
@@ -1917,7 +1865,7 @@ def _build_directional_parameter_values(out_kernel, source_direction):
         }
     else:
         direction_vec = np.asarray(source_direction, dtype=np.float64)
-        direction_by_name = {name: direction_vec for name in dir_names}
+        direction_by_name = dict.fromkeys(dir_names, direction_vec)
 
     dim = int(out_kernel.dim)
     for dir_name in dir_names:
@@ -1948,45 +1896,23 @@ def _build_helmholtz_3d_output_table(
     out_kernel=None,
     source_direction=None,
 ):
-    import volumential.nearfield_potential_table as npt
-
-    if q_order <= 2:
-        regular_quad_order = 6
-        radial_quad_order = 21
-    else:
-        regular_quad_order = 8
-        radial_quad_order = 31
-
-    source_box_level = int(source_box_level)
     base_knl = _make_fixed_helmholtz_3d_kernel(wave_number)
     output_knl = _apply_axis_derivative_wrappers_to_kernel(out_kernel, base_knl)
     kernel_kwargs = _build_directional_parameter_values(output_knl, source_direction)
 
-    table = npt.NearFieldInteractionTable(
-        quad_order=q_order,
-        dim=3,
-        build_method="DuffyRadial",
-        kernel_func=npt.sumpy_kernel_to_lambda(
-            output_knl,
-            parameter_values=kernel_kwargs,
-        ),
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(q_order)
+    return _build_rigid_output_table(
+        queue,
+        3,
+        q_order,
+        output_knl,
+        kernel_kwargs,
+        source_box_level=source_box_level,
         kernel_type="helmholtz-rigid",
-        sumpy_kernel=output_knl,
-        source_box_extent=2.0 * (2 ** (-source_box_level)),
         dtype=np.complex128,
-        progress_bar=False,
-    )
-    table.source_box_level = source_box_level
-    table.table_root_extent = 2.0
-    table.build_table_via_duffy_radial(
-        queue=queue,
-        radial_rule="tanh-sinh-fast",
         regular_quad_order=regular_quad_order,
         radial_quad_order=radial_quad_order,
-        **kernel_kwargs,
     )
-
-    return table
 
 
 def _build_yukawa_3d_output_table(
@@ -2000,16 +1926,6 @@ def _build_yukawa_3d_output_table(
 ):
     from sumpy.kernel import YukawaKernel
 
-    import volumential.nearfield_potential_table as npt
-
-    if q_order <= 2:
-        regular_quad_order = 6
-        radial_quad_order = 21
-    else:
-        regular_quad_order = 8
-        radial_quad_order = 31
-
-    source_box_level = int(source_box_level)
     base_knl = YukawaKernel(3)
     output_knl = _apply_axis_derivative_wrappers_to_kernel(out_kernel, base_knl)
     base_output_knl = output_knl.get_base_kernel()
@@ -2018,31 +1934,19 @@ def _build_yukawa_3d_output_table(
         _build_directional_parameter_values(output_knl, source_direction)
     )
 
-    table = npt.NearFieldInteractionTable(
-        quad_order=q_order,
-        dim=3,
-        build_method="DuffyRadial",
-        kernel_func=npt.sumpy_kernel_to_lambda(
-            output_knl,
-            parameter_values=kernel_kwargs,
-        ),
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(q_order)
+    return _build_rigid_output_table(
+        queue,
+        3,
+        q_order,
+        output_knl,
+        kernel_kwargs,
+        source_box_level=source_box_level,
         kernel_type="yukawa-rigid",
-        sumpy_kernel=output_knl,
-        source_box_extent=2.0 * (2 ** (-source_box_level)),
         dtype=np.float64,
-        progress_bar=False,
-    )
-    table.source_box_level = source_box_level
-    table.table_root_extent = 2.0
-    table.build_table_via_duffy_radial(
-        queue=queue,
-        radial_rule="tanh-sinh-fast",
         regular_quad_order=regular_quad_order,
         radial_quad_order=radial_quad_order,
-        **kernel_kwargs,
     )
-
-    return table
 
 
 def _helmholtz_complex_source_profile_2d(x, y):
@@ -2065,43 +1969,24 @@ def _get_helmholtz_3d_tables(
     *,
     max_source_box_level,
 ):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
-
-    if q_order <= 1:
-        regular_quad_order = 6
-        radial_quad_order = 21
-    else:
-        regular_quad_order = 8
-        radial_quad_order = 31
-
-    with NearFieldInteractionTableManager(
-        str(table_path),
+    # NOTE: unlike the other 3D helpers this one switches to the high quadrature
+    # orders already at q_order == 2.
+    regular_quad_order, radial_quad_order = _duffy_quad_orders_3d(
+        q_order, low_order_max=1
+    )
+    return _get_cached_near_field_tables(
+        queue,
+        table_path,
+        3,
+        f"Helmholtz(k={wave_number:.6g})",
+        q_order,
+        regular_quad_order=regular_quad_order,
+        radial_quad_order=radial_quad_order,
         root_extent=1.0,
-        dtype=np.complex128,
-        queue=queue,
-    ) as tm:
-        kernel_tag = f"Helmholtz(k={wave_number:.6g})"
-        build_config = DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-        )
-        tables = []
-        for source_box_level in range(max_source_box_level + 1):
-            table, _ = tm.get_table(
-                3,
-                kernel_tag,
-                q_order,
-                source_box_level=source_box_level,
-                force_recompute=False,
-                queue=queue,
-                build_config=build_config,
-                sumpy_knl=_make_fixed_helmholtz_3d_kernel(wave_number),
-            )
-            tables.append(table)
-
-    return tables
+        manager_dtype=np.complex128,
+        max_source_box_level=max_source_box_level,
+        sumpy_knl=_make_fixed_helmholtz_3d_kernel(wave_number),
+    )
 
 
 def _make_patch_targets(queue, *coords):
@@ -2137,6 +2022,28 @@ def _compute_helmholtz_patch_rel_residual(
         -patch.laplace(u_patch) - (wave_number * wave_number) * u_patch - rho_patch
     )
     return float(np.linalg.norm(residual) / np.linalg.norm(rho_patch))
+
+
+def _assert_split_potentials_track_reference(
+    queue, split, direct, *, rel_tol, mismatch_label
+):
+    """Assert that a split-kernel run reproduces its reference run.
+
+    `split` and `direct` are the result dicts returned by the ``_run_*_case``
+    helpers; `mismatch_label` is the leading half of the assertion message.
+    """
+    split_pot = split["potentials"].get(queue)
+    direct_pot = direct["potentials"].get(queue)
+    assert np.all(np.isfinite(split_pot))
+    assert np.all(np.isfinite(direct_pot))
+
+    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
+        1.0,
+        np.linalg.norm(direct_pot),
+    )
+    assert rel_diff < rel_tol, (
+        f"{mismatch_label} (rel_diff={rel_diff:.3e})"
+    )
 
 
 def _run_3d_helmholtz_pde_case(
@@ -2992,7 +2899,7 @@ def _run_3d_gaussian_case(
 
 
 def test_volume_fmm_strict_guard_rejects_split_tree_source_nodes(tmp_path, monkeypatch):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 2
@@ -3016,6 +2923,7 @@ def test_volume_fmm_strict_guard_rejects_split_tree_source_nodes(tmp_path, monke
         )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_split_tree_auto_interpolation_matches_manual_backends(tmp_path):
     from boxtree.area_query import AreaQueryBuilder
     from boxtree.array_context import PyOpenCLArrayContext
@@ -3027,7 +2935,7 @@ def test_volume_fmm_split_tree_auto_interpolation_matches_manual_backends(tmp_pa
         interpolate_volume_potential,
     )
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 2
@@ -3133,8 +3041,9 @@ def test_volume_fmm_split_tree_auto_interpolation_matches_manual_backends(tmp_pa
     assert np.allclose(auto_host, interp_default_host, rtol=1.0e-11, atol=1.0e-11)
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_gaussian_convergence_regression(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 3
@@ -3184,6 +3093,7 @@ def test_volume_fmm_3d_gaussian_convergence_regression(tmp_path):
     )
 
 
+@pytest.mark.full_accuracy
 @pytest.mark.parametrize(
     ("q_order", "max_rel_pde_residual"),
     [
@@ -3196,7 +3106,7 @@ def test_volume_fmm_3d_helmholtz_pde_residual_is_bounded(
     q_order,
     max_rel_pde_residual,
 ):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     wave_number = 6.0
@@ -3227,8 +3137,9 @@ def test_volume_fmm_3d_helmholtz_pde_residual_is_bounded(
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_q_order_improves_pde_residual(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     wave_number = 6.0
@@ -3274,13 +3185,14 @@ def test_volume_fmm_3d_helmholtz_q_order_improves_pde_residual(tmp_path):
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_calculus_patch_residual_regression(tmp_path):
     from pytools.obj_array import new_1d as obj_array_1d
     from sumpy.point_calculus import CalculusPatch
 
     from volumential.volume_fmm import interpolate_volume_potential
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 3
@@ -3373,8 +3285,9 @@ def test_volume_fmm_3d_helmholtz_calculus_patch_residual_regression(tmp_path):
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_multilevel_matches_active_single_level(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 2
@@ -3424,7 +3337,7 @@ def test_volume_fmm_3d_helmholtz_multilevel_matches_active_single_level(tmp_path
 
 
 def test_volume_fmm_3d_helmholtz_single_table_level_mismatch_raises(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 2
@@ -3472,8 +3385,71 @@ def test_list1_helmholtz_infer_scaling_rejected():
         )
 
 
+def test_list1_scaling_policy_documents_per_level_tables_for_helmholtz():
+    from sumpy.kernel import HelmholtzKernel
+
+    from volumential.list1 import NearFieldFromCSR
+
+    near_field = NearFieldFromCSR(
+        HelmholtzKernel(3),
+        {
+            "n_tables": 3,
+            "n_q_points": 1,
+            "n_cases": 1,
+            "n_table_entries": 1,
+        },
+        potential_kind=1,
+    )
+
+    policy = near_field.get_kernel_scaling_policy()
+    assert policy.mode == "per_level_tables"
+    assert not policy.infer_kernel_scaling
+    assert not policy.single_table_scaling_supported
+    assert policy.reference_table_level is None
+    assert policy.scaling_code == "1.0"
+    assert policy.displacement_code == "0.0"
+    assert "sbox_level" in policy.table_level_code
+    assert policy.scaling_code == near_field.codegen_compute_scaling()
+    assert policy.displacement_code == near_field.codegen_compute_displacement()
+    assert policy.table_level_code == near_field.codegen_get_table_level()
+
+
+def test_list1_scaling_policy_documents_fixed_single_table_for_helmholtz():
+    from sumpy.kernel import HelmholtzKernel
+
+    from volumential.list1 import NearFieldFromCSR
+
+    near_field = NearFieldFromCSR(
+        HelmholtzKernel(3),
+        {
+            "n_tables": 1,
+            "n_q_points": 1,
+            "n_cases": 1,
+            "n_table_entries": 1,
+        },
+        potential_kind=1,
+    )
+
+    policy = near_field.get_kernel_scaling_policy()
+    assert policy.mode == "fixed_single_table"
+    assert not policy.infer_kernel_scaling
+    assert not policy.single_table_scaling_supported
+    assert policy.reference_table_level == 0
+    assert policy.scaling_code == "1.0"
+    assert policy.displacement_code == "0.0"
+    assert policy.table_level_code == "0.0"
+    assert "runtime checks reject mixed source levels" in policy.notes
+    assert policy.scaling_code == near_field.codegen_compute_scaling()
+    assert policy.displacement_code == near_field.codegen_compute_displacement()
+    assert policy.table_level_code == near_field.codegen_get_table_level()
+
+
 def test_list1_laplace_derivative_infer_scaling_is_first_order():
-    from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, LaplaceKernel
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        LaplaceKernel,
+    )
 
     from volumential.list1 import NearFieldFromCSR
 
@@ -3493,8 +3469,72 @@ def test_list1_laplace_derivative_infer_scaling_is_first_order():
         assert scaling == "sbox_extent/table_root_extent"
 
 
+def test_list1_laplace_scaling_policy_documents_canonical_table():
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.list1 import NearFieldFromCSR
+
+    near_field = NearFieldFromCSR(
+        LaplaceKernel(2),
+        {
+            "n_tables": 1,
+            "n_q_points": 1,
+            "n_cases": 1,
+            "n_table_entries": 1,
+        },
+        potential_kind=1,
+    )
+
+    policy = near_field.get_kernel_scaling_policy()
+    assert policy.mode == "canonical_single_table"
+    assert policy.infer_kernel_scaling
+    assert policy.single_table_scaling_supported
+    assert policy.reference_table_level == 0
+    assert "sbox_extent" in policy.scaling_code
+    assert "log(sbox_extent / table_root_extent)" in policy.displacement_code
+    assert policy.table_level_code == "0.0"
+    assert policy.scaling_code == near_field.codegen_compute_scaling()
+    assert policy.displacement_code == near_field.codegen_compute_displacement()
+    assert policy.table_level_code == near_field.codegen_get_table_level()
+
+
+def test_list1_custom_scaling_policy_documents_user_code():
+    from sumpy.kernel import HelmholtzKernel
+
+    from volumential.list1 import NearFieldFromCSR
+
+    near_field = NearFieldFromCSR(
+        HelmholtzKernel(3),
+        {
+            "n_tables": 1,
+            "n_q_points": 1,
+            "n_cases": 1,
+            "n_table_entries": 1,
+        },
+        potential_kind=1,
+        kernel_scaling_code="2 * BOX_extent",
+        kernel_displacement_code="BOX_level",
+    )
+
+    policy = near_field.get_kernel_scaling_policy()
+    assert policy.mode == "custom_single_table"
+    assert not policy.infer_kernel_scaling
+    assert policy.single_table_scaling_supported
+    assert policy.reference_table_level == 0
+    assert policy.scaling_code == "2 * sbox_extent"
+    assert policy.displacement_code == "sbox_level"
+    assert policy.table_level_code == "0.0"
+    assert policy.scaling_code == near_field.codegen_compute_scaling()
+    assert policy.displacement_code == near_field.codegen_compute_displacement()
+    assert policy.table_level_code == near_field.codegen_get_table_level()
+
+
 def test_list1_laplace_2d_derivative_infer_scaling_has_no_log_displacement():
-    from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, LaplaceKernel
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        LaplaceKernel,
+    )
 
     from volumential.list1 import NearFieldFromCSR
 
@@ -3515,7 +3555,11 @@ def test_list1_laplace_2d_derivative_infer_scaling_has_no_log_displacement():
 
 
 def test_source_kernel_derivation_preserves_source_derivatives():
-    from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, LaplaceKernel
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        LaplaceKernel,
+    )
 
     from volumential.expansion_wrangler_fpnd import (
         _derive_source_kernels_from_target_kernels,
@@ -3535,10 +3579,126 @@ def test_source_kernel_derivation_preserves_source_derivatives():
     )
     assert source_knl_no_source_deriv == base_knl
 
+    source_knls = _derive_source_kernels_from_target_kernels(
+        [
+            AxisTargetDerivative(2, base_knl),
+            AxisTargetDerivative(1, AxisSourceDerivative(0, base_knl)),
+        ],
+        require_single=False,
+    )
+    assert len(source_knls) == 2
+    assert source_knls[0] == base_knl
+    assert isinstance(source_knls[1], AxisSourceDerivative)
+    assert source_knls[1].axis == 0
+    assert source_knls[1].inner_kernel == base_knl
 
+    with pytest.raises(ValueError, match="share a single source-side kernel"):
+        _derive_source_kernels_from_target_kernels(
+            [base_knl, AxisSourceDerivative(1, base_knl)]
+        )
+
+
+def test_list1_generated_orbit_sign_correction_codegen_uses_distinct_inames():
+    import loopy as lp
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.list1 import NearFieldFromCSR
+
+    near_field = NearFieldFromCSR(
+        LaplaceKernel(2),
+        {
+            "n_tables": 1,
+            "n_q_points": 1,
+            "n_cases": 1,
+            "n_table_entries": 1,
+            "reconstruction_kind": "generated-orbit",
+            "n_reconstruction_transforms": 1,
+            "n_reconstruction_lookup_entries": 1,
+            "n_reconstruction_lookup_probes": 1,
+            "n_reconstruction_sign_lookup_entries": 1,
+            "n_reconstruction_sign_lookup_probes": 1,
+        },
+        potential_kind=1,
+    )
+
+    knl = lp.add_dtypes(
+        near_field.get_optimized_kernel(),
+        {
+            "target_boxes": np.int32,
+            "box_target_starts": np.int32,
+            "neighbor_source_boxes_starts": np.int32,
+            "source_boxes": np.int32,
+            "box_levels": np.int32,
+            "case_indices": np.int32,
+            "box_source_starts": np.int32,
+            "source_coefs": np.float64,
+            "result": np.float64,
+            "root_extent": np.float64,
+            "encoding_shift": np.float64,
+            "box_centers": np.float64,
+        },
+    )
+
+    lp.generate_code_v2(knl)
+
+
+def test_helmholtz_split_policy_rejects_mixed_source_target_derivative_chain():
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        DirectionalSourceDerivative,
+        HelmholtzKernel,
+    )
+
+    from volumential.expansion_wrangler_fpnd import FPNDExpansionWrangler
+
+    base_knl = HelmholtzKernel(2)
+    for out_knl in (
+        AxisTargetDerivative(0, AxisSourceDerivative(1, base_knl)),
+        AxisTargetDerivative(0, DirectionalSourceDerivative(base_knl, "dir_vec")),
+    ):
+        wrangler = FPNDExpansionWrangler.__new__(FPNDExpansionWrangler)
+        wrangler.tree_indep = SimpleNamespace(target_kernels=[out_knl])
+
+        supported, reason = wrangler._split_target_kernel_support_status()
+
+        assert not supported
+        assert "mixed source/target derivative wrapper chains" in reason
+
+
+def test_helmholtz_split_policy_accepts_single_source_or_target_derivative_chain():
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        DirectionalSourceDerivative,
+        HelmholtzKernel,
+    )
+
+    from volumential.expansion_wrangler_fpnd import FPNDExpansionWrangler
+
+    base_knl = HelmholtzKernel(2)
+
+    for out_knl in (
+        AxisTargetDerivative(0, base_knl),
+        AxisSourceDerivative(1, base_knl),
+        DirectionalSourceDerivative(base_knl, "dir_vec"),
+    ):
+        wrangler = FPNDExpansionWrangler.__new__(FPNDExpansionWrangler)
+        wrangler.tree_indep = SimpleNamespace(target_kernels=[out_knl])
+
+        supported, reason = wrangler._split_target_kernel_support_status()
+
+        assert supported, reason
+
+
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_laplace_source_target_derivative_antisymmetry(tmp_path):
     from sumpy.expansion import DefaultExpansionFactory
-    from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, LaplaceKernel
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        LaplaceKernel,
+    )
 
     from volumential.expansion_wrangler_fpnd import (
         FPNDExpansionWrangler,
@@ -3546,7 +3706,7 @@ def test_volume_fmm_3d_laplace_source_target_derivative_antisymmetry(tmp_path):
     )
     from volumential.volume_fmm import drive_volume_fmm
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 2
@@ -3670,6 +3830,7 @@ def test_volume_fmm_3d_laplace_source_target_derivative_antisymmetry(tmp_path):
     assert rel_far_antisym < 1.0e-5
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
     tmp_path,
 ):
@@ -3682,7 +3843,7 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
     )
     from volumential.volume_fmm import drive_volume_fmm
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 2
@@ -3782,6 +3943,7 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
     assert rel_odd_symmetry < 1.0e-10
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_laplace_target_derivative_matches_scalar_fd_sign(tmp_path):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
@@ -3793,7 +3955,7 @@ def test_volume_fmm_3d_laplace_target_derivative_matches_scalar_fd_sign(tmp_path
     )
     from volumential.volume_fmm import drive_volume_fmm, interpolate_volume_potential
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 2
@@ -3916,6 +4078,7 @@ def test_volume_fmm_3d_laplace_target_derivative_matches_scalar_fd_sign(tmp_path
     assert rel_match < 0.5 * rel_opposite
 
 
+@pytest.mark.full_accuracy
 @pytest.mark.parametrize(
     ("q_order", "max_rel_pde_residual"),
     [
@@ -3928,7 +4091,7 @@ def test_volume_fmm_3d_helmholtz_laplace_split_pde_residual_is_bounded(
     q_order,
     max_rel_pde_residual,
 ):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     wave_number = 6.0
@@ -3956,8 +4119,9 @@ def test_volume_fmm_3d_helmholtz_laplace_split_pde_residual_is_bounded(
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_laplace_split_q_order_improves_pde_residual(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     wave_number = 6.0
@@ -4000,6 +4164,7 @@ def test_volume_fmm_3d_helmholtz_laplace_split_q_order_improves_pde_residual(tmp
     )
 
 
+@pytest.mark.full_accuracy
 @pytest.mark.parametrize(
     ("q_order", "max_rel_pde_residual"),
     [
@@ -4012,7 +4177,7 @@ def test_volume_fmm_2d_helmholtz_laplace_split_pde_residual_is_bounded(
     q_order,
     max_rel_pde_residual,
 ):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     wave_number = 8.0
@@ -4040,8 +4205,9 @@ def test_volume_fmm_2d_helmholtz_laplace_split_pde_residual_is_bounded(
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_laplace_split_q_order_improves_pde_residual(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     wave_number = 8.0
@@ -4084,8 +4250,9 @@ def test_volume_fmm_2d_helmholtz_laplace_split_q_order_improves_pde_residual(tmp
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_order2_runs(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -4121,8 +4288,9 @@ def test_volume_fmm_2d_helmholtz_split_order2_runs(tmp_path):
     assert result["rel_pde_residual"] < 1.0
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_yukawa_split_order2_runs(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -4164,8 +4332,9 @@ def test_volume_fmm_2d_yukawa_split_order2_runs(tmp_path):
     assert split_half_lam["n_points"] > 0
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_yukawa_split_scalar_tracks_nonsplit(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4207,23 +4376,18 @@ def test_volume_fmm_2d_yukawa_split_scalar_tracks_nonsplit(tmp_path):
         helmholtz_split=False,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-4, (
-        "2D Yukawa scalar split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-4,
+        mismatch_label="2D Yukawa scalar split/nonsplit mismatch is too large",
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_scalar_tracks_nonsplit(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4268,25 +4432,20 @@ def test_volume_fmm_2d_helmholtz_split_scalar_tracks_nonsplit(tmp_path):
         return_state=True,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-4, (
-        "2D Helmholtz scalar split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-4,
+        mismatch_label="2D Helmholtz scalar split/nonsplit mismatch is too large",
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_yukawa_split_axis_target_derivative_tracks_nonsplit(tmp_path):
     from sumpy.kernel import AxisTargetDerivative, YukawaKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4332,25 +4491,23 @@ def test_volume_fmm_2d_yukawa_split_axis_target_derivative_tracks_nonsplit(tmp_p
         out_kernel=out_knl,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-2, (
-        "2D Yukawa target-derivative split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-2,
+        mismatch_label=(
+            "2D Yukawa target-derivative split/nonsplit mismatch is too "
+            "large"
+        ),
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_yukawa_split_axis_source_derivative_tracks_nonsplit(tmp_path):
     from sumpy.kernel import AxisSourceDerivative, YukawaKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4399,27 +4556,25 @@ def test_volume_fmm_2d_yukawa_split_axis_source_derivative_tracks_nonsplit(tmp_p
         out_kernel=out_knl,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-2, (
-        "2D Yukawa source-derivative split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-2,
+        mismatch_label=(
+            "2D Yukawa source-derivative split/nonsplit mismatch is too "
+            "large"
+        ),
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_axis_target_derivative_tracks_nonsplit(
     tmp_path,
 ):
     from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4469,27 +4624,25 @@ def test_volume_fmm_2d_helmholtz_split_axis_target_derivative_tracks_nonsplit(
         return_state=True,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-2, (
-        "2D Helmholtz target-derivative split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-2,
+        mismatch_label=(
+            "2D Helmholtz target-derivative split/nonsplit mismatch is too "
+            "large"
+        ),
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_axis_source_derivative_tracks_nonsplit(
     tmp_path,
 ):
     from sumpy.kernel import AxisSourceDerivative, HelmholtzKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4541,27 +4694,25 @@ def test_volume_fmm_2d_helmholtz_split_axis_source_derivative_tracks_nonsplit(
         return_state=True,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-2, (
-        "2D Helmholtz source-derivative split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-2,
+        mismatch_label=(
+            "2D Helmholtz source-derivative split/nonsplit mismatch is too "
+            "large"
+        ),
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_split_axis_target_derivative_tracks_nonsplit(
     tmp_path,
 ):
     from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 3
@@ -4611,27 +4762,25 @@ def test_volume_fmm_3d_helmholtz_split_axis_target_derivative_tracks_nonsplit(
         return_state=True,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-2, (
-        "3D Helmholtz target-derivative split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-2,
+        mismatch_label=(
+            "3D Helmholtz target-derivative split/nonsplit mismatch is too "
+            "large"
+        ),
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_split_axis_source_derivative_tracks_nonsplit(
     tmp_path,
 ):
     from sumpy.kernel import AxisSourceDerivative, HelmholtzKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 3
@@ -4683,33 +4832,35 @@ def test_volume_fmm_3d_helmholtz_split_axis_source_derivative_tracks_nonsplit(
         return_state=True,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 1.0e-2, (
-        "3D Helmholtz source-derivative split/nonsplit mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=1.0e-2,
+        mismatch_label=(
+            "3D Helmholtz source-derivative split/nonsplit mismatch is too "
+            "large"
+        ),
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_directional_source_derivative_tracks_direct(
     tmp_path,
 ):
-    from sumpy.kernel import DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel
+    from sumpy.kernel import (
+        DirectionalSourceDerivative,
+        HelmholtzKernel,
+        LaplaceKernel,
+    )
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
     wave_number = 8.0
     nlevels = 3
-    source_direction = np.array([1.0, 0.0], dtype=np.float64)
+    source_direction = np.array([1.0, 0.5], dtype=np.float64)
     split_table = _build_laplace_output_table(
         queue,
         2,
@@ -4751,25 +4902,23 @@ def test_volume_fmm_2d_helmholtz_split_directional_source_derivative_tracks_dire
         return_state=True,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 2.0e-2, (
-        "2D Helmholtz directional-source split/direct mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=2.0e-2,
+        mismatch_label=(
+            "2D Helmholtz directional-source split/direct mismatch is too "
+            "large"
+        ),
     )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_supports_multiple_output_kernels(tmp_path):
     from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4858,8 +5007,9 @@ def test_volume_fmm_2d_helmholtz_split_supports_multiple_output_kernels(tmp_path
     assert split["wrangler"].helmholtz_split
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_accepts_infer_kernel_scaling(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4907,8 +5057,9 @@ def test_volume_fmm_2d_helmholtz_split_accepts_infer_kernel_scaling(tmp_path):
     assert not inferred["wrangler"].list1_extra_kwargs["infer_kernel_scaling"]
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_default_auto_enabled(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -4964,7 +5115,7 @@ def test_volume_fmm_2d_split_full_accuracy_combination_sweep(tmp_path, base_kind
         YukawaKernel,
     )
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -5132,7 +5283,7 @@ def test_volume_fmm_2d_split_full_accuracy_combination_sweep(tmp_path, base_kind
 def test_volume_fmm_2d_yukawa_split_full_accuracy_tracks_nonsplit_outputs(tmp_path):
     from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, YukawaKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -5275,9 +5426,13 @@ def test_volume_fmm_2d_yukawa_split_full_accuracy_tracks_nonsplit_outputs(tmp_pa
 
 @pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_full_accuracy_tracks_nonsplit_outputs(tmp_path):
-    from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, HelmholtzKernel
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        HelmholtzKernel,
+    )
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -5432,9 +5587,13 @@ def test_volume_fmm_2d_helmholtz_split_full_accuracy_tracks_nonsplit_outputs(tmp
 def test_volume_fmm_2d_helmholtz_split_directional_source_full_accuracy_tracks_nonsplit(
     tmp_path,
 ):
-    from sumpy.kernel import DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel
+    from sumpy.kernel import (
+        DirectionalSourceDerivative,
+        HelmholtzKernel,
+        LaplaceKernel,
+    )
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -5507,7 +5666,7 @@ def test_volume_fmm_2d_yukawa_split_directional_source_full_accuracy_tracks_nons
 ):
     from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel, YukawaKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -5572,316 +5731,274 @@ def test_volume_fmm_2d_yukawa_split_directional_source_full_accuracy_tracks_nons
     )
 
 
+#: Set to ``1`` to run the two 3D split-versus-nonsplit full-accuracy tests
+#: below at the reduced size of :func:`_split_3d_full_accuracy_size`.
+FULL_ACCURACY_REDUCED_ENV = "VOLUMENTIAL_FULL_ACCURACY_REDUCED"
+
+
+class _Split3DFullAccuracySize(NamedTuple):
+    fmm_order: int
+    source_derivative: bool
+
+
+def _split_3d_full_accuracy_size():
+    """Return the multipole order and the outputs of the 3D split sweeps.
+
+    At full size, the default, the two tests below run at multipole order 24
+    and compare the potential, its target x-derivative and its source
+    x-derivative. With ``VOLUMENTIAL_FULL_ACCURACY_REDUCED=1`` they run at
+    order 16 and leave the source derivative out. ``CI Full`` sets it: at full
+    size the two took 57 of the 90 minutes the tier needed on its CPU runner.
+
+    Neither change loosens the comparison. The two runs of a pair share their
+    far field, so the difference between them agrees to four digits at orders
+    16 and 24. The source x-derivative of these kernels is the negated target
+    x-derivative, and the source pair has reproduced the target pair's
+    difference to four digits through its own table and code path. The
+    quadrature order, the split order, the smooth quadrature order and the
+    tolerance are the same at both sizes.
+    """
+    if os.environ.get(FULL_ACCURACY_REDUCED_ENV) == "1":
+        return _Split3DFullAccuracySize(fmm_order=16, source_derivative=False)
+    return _Split3DFullAccuracySize(fmm_order=24, source_derivative=True)
+
+
+#: Quadrature order of the smooth split remainder in the two 3D split tests.
+#:
+#: Both runs of a pair integrate the same near field. The non-split run reads
+#: it from a table of the full kernel. The split run reads the singular terms
+#: from tables and integrates the smooth series remainder with a tensor Gauss
+#: rule of this order, which defaults to the base quadrature order, 4. That
+#: rule is not exact for the remainder, and until the order is well above 4
+#: its error is nearly all of the difference between the two runs. At
+#: multipole order 8 on a PoCL CPU, the largest difference over the three
+#: pairs of both kernels was:
+#:
+#: ============  =========
+#: smooth order  rel. diff
+#: ============  =========
+#: 4 (default)   9.7e-7
+#: 5             7.3e-9
+#: 6             2.0e-10
+#: 8             2.5e-11
+#: ============  =========
+#:
+#: At the default the Helmholtz potential pair sat 3% below the old 1e-6
+#: tolerance. Raising the split order does not help: at the default smooth
+#: order, split orders 5 and 6 left the Yukawa potential pair at 2.0e-6 and
+#: 3.2e-6.
+_SPLIT_3D_SMOOTH_QUAD_ORDER = 6
+
+#: Tolerance of the 3D split tests: 50 times the largest difference measured
+#: at :data:`_SPLIT_3D_SMOOTH_QUAD_ORDER`, and 100 times tighter than the 1e-6
+#: the tests used at the default smooth order.
+_SPLIT_3D_REL_TOL = 1.0e-8
+
+
+def _split_3d_rel_diff(queue, split_out, direct_out):
+    """Return the pair's difference, and the norms of both potentials.
+
+    The norms go into the failure message: they tell which run of the pair
+    went wrong, which the difference alone does not.
+    """
+    split_pot = split_out["potentials"].get(queue)
+    direct_pot = direct_out["potentials"].get(queue)
+    split_norm = np.linalg.norm(split_pot)
+    direct_norm = np.linalg.norm(direct_pot)
+    rel = np.linalg.norm(split_pot - direct_pot) / max(1.0, direct_norm)
+    return rel, split_norm, direct_norm
+
+
 @pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_split_full_accuracy_tracks_nonsplit_outputs(tmp_path):
-    from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, HelmholtzKernel
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        HelmholtzKernel,
+    )
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
     wave_number = 8.0
     nlevels = 3
     split_order = 4
-    fmm_order = 24
+    fmm_order, source_derivative = _split_3d_full_accuracy_size()
     axis = 0
 
-    split_scalar_table = _get_laplace_3d_table(
-        queue,
-        tmp_path / "nft-helmholtz3d-fullacc-split-scalar-laplace-q4.sqlite",
-        q_order,
-    )
-    split_target_table = _get_laplace_3d_dx_table(
-        queue,
-        tmp_path / "nft-helmholtz3d-fullacc-split-dx-laplace-q4.sqlite",
-        q_order,
-        source_box_level=nlevels,
-    )
-    split_source_table = _get_laplace_3d_axis_source_derivative_table(
-        queue,
-        tmp_path / "nft-helmholtz3d-fullacc-split-sx-laplace-q4.sqlite",
-        q_order,
-        axis,
-        source_box_level=nlevels,
-    )
-
-    target_knl = AxisTargetDerivative(axis, HelmholtzKernel(3))
-    source_knl = AxisSourceDerivative(axis, HelmholtzKernel(3))
-
-    direct_scalar_table = _build_helmholtz_3d_output_table(
-        queue,
-        q_order,
-        wave_number,
-        source_box_level=nlevels,
-    )
-    direct_target_table = _build_helmholtz_3d_output_table(
-        queue,
-        q_order,
-        wave_number,
-        source_box_level=nlevels,
-        out_kernel=target_knl,
-    )
-    direct_source_table = _build_helmholtz_3d_output_table(
-        queue,
-        q_order,
-        wave_number,
-        source_box_level=nlevels,
-        out_kernel=source_knl,
-    )
-
-    split_scalar = _run_3d_helmholtz_pde_case(
-        ctx,
-        queue,
-        split_scalar_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        wave_number=wave_number,
-        helmholtz_split=True,
-        helmholtz_split_order=split_order,
-        compute_pde_residual=False,
-        return_state=True,
-    )
-    direct_scalar = _run_3d_helmholtz_pde_case(
-        ctx,
-        queue,
-        direct_scalar_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        wave_number=wave_number,
-        helmholtz_split=False,
-        compute_pde_residual=False,
-        return_state=True,
-    )
-
-    split_target = _run_3d_helmholtz_pde_case(
-        ctx,
-        queue,
-        split_target_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        wave_number=wave_number,
-        helmholtz_split=True,
-        helmholtz_split_order=split_order,
-        out_kernel=target_knl,
-        compute_pde_residual=False,
-        return_state=True,
-    )
-    direct_target = _run_3d_helmholtz_pde_case(
-        ctx,
-        queue,
-        direct_target_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        wave_number=wave_number,
-        helmholtz_split=False,
-        out_kernel=target_knl,
-        compute_pde_residual=False,
-        return_state=True,
-    )
-
-    split_source = _run_3d_helmholtz_pde_case(
-        ctx,
-        queue,
-        split_source_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        wave_number=wave_number,
-        helmholtz_split=True,
-        helmholtz_split_order=split_order,
-        out_kernel=source_knl,
-        compute_pde_residual=False,
-        return_state=True,
-    )
-    direct_source = _run_3d_helmholtz_pde_case(
-        ctx,
-        queue,
-        direct_source_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        wave_number=wave_number,
-        helmholtz_split=False,
-        out_kernel=source_knl,
-        compute_pde_residual=False,
-        return_state=True,
-    )
-
-    def rel_diff(split_out, direct_out):
-        split_pot = split_out["potentials"].get(queue)
-        direct_pot = direct_out["potentials"].get(queue)
-        return np.linalg.norm(split_pot - direct_pot) / max(
-            1.0, np.linalg.norm(direct_pot)
+    def run(table, *, split, out_kernel=None):
+        split_kwargs = (
+            {
+                "helmholtz_split_order": split_order,
+                "helmholtz_split_smooth_quad_order": _SPLIT_3D_SMOOTH_QUAD_ORDER,
+            }
+            if split
+            else {}
+        )
+        return _run_3d_helmholtz_pde_case(
+            ctx,
+            queue,
+            table,
+            q_order=q_order,
+            nlevels=nlevels,
+            fmm_order=fmm_order,
+            wave_number=wave_number,
+            helmholtz_split=split,
+            out_kernel=out_kernel,
+            compute_pde_residual=False,
+            return_state=True,
+            **split_kwargs,
         )
 
-    scalar_rel = rel_diff(split_scalar, direct_scalar)
-    target_rel = rel_diff(split_target, direct_target)
-    source_rel = rel_diff(split_source, direct_source)
+    def direct_table(out_kernel=None):
+        return _build_helmholtz_3d_output_table(
+            queue,
+            q_order,
+            wave_number,
+            source_box_level=nlevels,
+            out_kernel=out_kernel,
+        )
 
-    assert scalar_rel < 1.0e-6, f"Helmholtz 3D split scalar rel_diff={scalar_rel:.3e}"
-    assert target_rel < 1.0e-6, f"Helmholtz 3D split target rel_diff={target_rel:.3e}"
-    assert source_rel < 1.0e-6, f"Helmholtz 3D split source rel_diff={source_rel:.3e}"
+    def check(label, split_table, out_kernel=None):
+        rel, split_norm, direct_norm = _split_3d_rel_diff(
+            queue,
+            run(split_table, split=True, out_kernel=out_kernel),
+            run(direct_table(out_kernel), split=False, out_kernel=out_kernel),
+        )
+        assert rel < _SPLIT_3D_REL_TOL, (
+            f"Helmholtz 3D split {label} rel_diff={rel:.3e} (fmm_order={fmm_order}, "
+            f"|split|={split_norm:.4e}, |nonsplit|={direct_norm:.4e})"
+        )
+
+    check(
+        "scalar",
+        _get_laplace_3d_table(
+            queue,
+            tmp_path / "nft-helmholtz3d-fullacc-split-scalar-laplace-q4.sqlite",
+            q_order,
+        ),
+    )
+    check(
+        "target",
+        _get_laplace_3d_dx_table(
+            queue,
+            tmp_path / "nft-helmholtz3d-fullacc-split-dx-laplace-q4.sqlite",
+            q_order,
+            source_box_level=nlevels,
+        ),
+        AxisTargetDerivative(axis, HelmholtzKernel(3)),
+    )
+    if source_derivative:
+        check(
+            "source",
+            _get_laplace_3d_axis_source_derivative_table(
+                queue,
+                tmp_path / "nft-helmholtz3d-fullacc-split-sx-laplace-q4.sqlite",
+                q_order,
+                axis,
+                source_box_level=nlevels,
+            ),
+            AxisSourceDerivative(axis, HelmholtzKernel(3)),
+        )
 
 
 @pytest.mark.full_accuracy
 def test_volume_fmm_3d_yukawa_split_full_accuracy_tracks_nonsplit_outputs(tmp_path):
     from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, YukawaKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
     lam = 8.0
     nlevels = 3
     split_order = 4
-    fmm_order = 24
+    fmm_order, source_derivative = _split_3d_full_accuracy_size()
     axis = 0
 
-    split_scalar_table = _get_laplace_3d_table(
-        queue,
-        tmp_path / "nft-yukawa3d-fullacc-split-scalar-laplace-q4.sqlite",
-        q_order,
-    )
-    split_target_table = _get_laplace_3d_dx_table(
-        queue,
-        tmp_path / "nft-yukawa3d-fullacc-split-dx-laplace-q4.sqlite",
-        q_order,
-        source_box_level=nlevels,
-    )
-    split_source_table = _get_laplace_3d_axis_source_derivative_table(
-        queue,
-        tmp_path / "nft-yukawa3d-fullacc-split-sx-laplace-q4.sqlite",
-        q_order,
-        axis,
-        source_box_level=nlevels,
-    )
-
-    target_knl = AxisTargetDerivative(axis, YukawaKernel(3))
-    source_knl = AxisSourceDerivative(axis, YukawaKernel(3))
-
-    direct_scalar_table = _build_yukawa_3d_output_table(
-        queue,
-        q_order,
-        lam,
-        source_box_level=nlevels,
-    )
-    direct_target_table = _build_yukawa_3d_output_table(
-        queue,
-        q_order,
-        lam,
-        source_box_level=nlevels,
-        out_kernel=target_knl,
-    )
-    direct_source_table = _build_yukawa_3d_output_table(
-        queue,
-        q_order,
-        lam,
-        source_box_level=nlevels,
-        out_kernel=source_knl,
-    )
-
-    split_scalar = _run_3d_yukawa_split_case(
-        ctx,
-        queue,
-        split_scalar_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        lam=lam,
-        helmholtz_split=True,
-        helmholtz_split_order=split_order,
-        return_state=True,
-    )
-    direct_scalar = _run_3d_yukawa_split_case(
-        ctx,
-        queue,
-        direct_scalar_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        lam=lam,
-        helmholtz_split=False,
-        return_state=True,
-    )
-
-    split_target = _run_3d_yukawa_split_case(
-        ctx,
-        queue,
-        split_target_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        lam=lam,
-        helmholtz_split=True,
-        helmholtz_split_order=split_order,
-        out_kernel=target_knl,
-        return_state=True,
-    )
-    direct_target = _run_3d_yukawa_split_case(
-        ctx,
-        queue,
-        direct_target_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        lam=lam,
-        helmholtz_split=False,
-        out_kernel=target_knl,
-        return_state=True,
-    )
-
-    split_source = _run_3d_yukawa_split_case(
-        ctx,
-        queue,
-        split_source_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        lam=lam,
-        helmholtz_split=True,
-        helmholtz_split_order=split_order,
-        out_kernel=source_knl,
-        return_state=True,
-    )
-    direct_source = _run_3d_yukawa_split_case(
-        ctx,
-        queue,
-        direct_source_table,
-        q_order=q_order,
-        nlevels=nlevels,
-        fmm_order=fmm_order,
-        lam=lam,
-        helmholtz_split=False,
-        out_kernel=source_knl,
-        return_state=True,
-    )
-
-    def rel_diff(split_out, direct_out):
-        split_pot = split_out["potentials"].get(queue)
-        direct_pot = direct_out["potentials"].get(queue)
-        return np.linalg.norm(split_pot - direct_pot) / max(
-            1.0, np.linalg.norm(direct_pot)
+    def run(table, *, split, out_kernel=None):
+        split_kwargs = (
+            {
+                "helmholtz_split_order": split_order,
+                "helmholtz_split_smooth_quad_order": _SPLIT_3D_SMOOTH_QUAD_ORDER,
+            }
+            if split
+            else {}
+        )
+        return _run_3d_yukawa_split_case(
+            ctx,
+            queue,
+            table,
+            q_order=q_order,
+            nlevels=nlevels,
+            fmm_order=fmm_order,
+            lam=lam,
+            helmholtz_split=split,
+            out_kernel=out_kernel,
+            return_state=True,
+            **split_kwargs,
         )
 
-    scalar_rel = rel_diff(split_scalar, direct_scalar)
-    target_rel = rel_diff(split_target, direct_target)
-    source_rel = rel_diff(split_source, direct_source)
+    def direct_table(out_kernel=None):
+        return _build_yukawa_3d_output_table(
+            queue,
+            q_order,
+            lam,
+            source_box_level=nlevels,
+            out_kernel=out_kernel,
+        )
 
-    assert scalar_rel < 1.0e-6, f"Yukawa 3D split scalar rel_diff={scalar_rel:.3e}"
-    assert target_rel < 1.0e-6, f"Yukawa 3D split target rel_diff={target_rel:.3e}"
-    assert source_rel < 1.0e-6, f"Yukawa 3D split source rel_diff={source_rel:.3e}"
+    def check(label, split_table, out_kernel=None):
+        rel, split_norm, direct_norm = _split_3d_rel_diff(
+            queue,
+            run(split_table, split=True, out_kernel=out_kernel),
+            run(direct_table(out_kernel), split=False, out_kernel=out_kernel),
+        )
+        assert rel < _SPLIT_3D_REL_TOL, (
+            f"Yukawa 3D split {label} rel_diff={rel:.3e} (fmm_order={fmm_order}, "
+            f"|split|={split_norm:.4e}, |nonsplit|={direct_norm:.4e})"
+        )
+
+    check(
+        "scalar",
+        _get_laplace_3d_table(
+            queue,
+            tmp_path / "nft-yukawa3d-fullacc-split-scalar-laplace-q4.sqlite",
+            q_order,
+        ),
+    )
+    check(
+        "target",
+        _get_laplace_3d_dx_table(
+            queue,
+            tmp_path / "nft-yukawa3d-fullacc-split-dx-laplace-q4.sqlite",
+            q_order,
+            source_box_level=nlevels,
+        ),
+        AxisTargetDerivative(axis, YukawaKernel(3)),
+    )
+    if source_derivative:
+        check(
+            "source",
+            _get_laplace_3d_axis_source_derivative_table(
+                queue,
+                tmp_path / "nft-yukawa3d-fullacc-split-sx-laplace-q4.sqlite",
+                q_order,
+                axis,
+                source_box_level=nlevels,
+            ),
+            AxisSourceDerivative(axis, YukawaKernel(3)),
+        )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_yukawa_split_directional_source_derivative_tracks_direct(
     tmp_path,
 ):
     from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel, YukawaKernel
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 4
@@ -5927,23 +6044,20 @@ def test_volume_fmm_2d_yukawa_split_directional_source_derivative_tracks_direct(
         return_state=True,
     )
 
-    split_pot = split["potentials"].get(queue)
-    direct_pot = direct["potentials"].get(queue)
-    assert np.all(np.isfinite(split_pot))
-    assert np.all(np.isfinite(direct_pot))
-
-    rel_diff = np.linalg.norm(split_pot - direct_pot) / max(
-        1.0,
-        np.linalg.norm(direct_pot),
-    )
-    assert rel_diff < 2.0e-2, (
-        "2D Yukawa directional-source split/direct mismatch is too large "
-        f"(rel_diff={rel_diff:.3e})"
+    _assert_split_potentials_track_reference(
+        queue,
+        split,
+        direct,
+        rel_tol=2.0e-2,
+        mismatch_label=(
+            "2D Yukawa directional-source split/direct mismatch is too "
+            "large"
+        ),
     )
 
 
 def test_volume_fmm_2d_yukawa_complex_lambda_rejected():
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -5963,8 +6077,9 @@ def test_volume_fmm_2d_yukawa_complex_lambda_rejected():
         )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_yukawa_split_auto_high_rho_runs(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -5991,8 +6106,9 @@ def test_volume_fmm_2d_yukawa_split_auto_high_rho_runs(tmp_path):
     assert np.all(np.isfinite(pot))
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_yukawa_split_auto_smooth_quad_policy(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -6040,8 +6156,9 @@ def test_volume_fmm_2d_yukawa_split_auto_smooth_quad_policy(tmp_path):
         assert hard_wrangler.helmholtz_split_smooth_quad_order > hard_base_smooth
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_auto_real_smooth_quad_policy(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -6122,8 +6239,9 @@ def test_select_split_order_from_rho_default_boundaries():
     assert order == 2
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_order1_remainder_matches_legacy(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -6171,8 +6289,9 @@ def test_volume_fmm_2d_helmholtz_split_order1_remainder_matches_legacy(tmp_path)
     assert rel_diff < 1.0e-11
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_order1_overlap_allowed_for_remainder(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -6221,10 +6340,11 @@ def test_volume_fmm_2d_helmholtz_split_order1_overlap_allowed_for_remainder(tmp_
         )
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_power_log_single_table_matches_multilevel(
     tmp_path,
 ):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -6291,15 +6411,36 @@ def test_volume_fmm_2d_helmholtz_split_power_log_single_table_matches_multilevel
     assert rel_diff < 5.0e-11
 
 
-def test_volume_fmm_2d_helmholtz_split_order2_auto_builds_term_tables(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+@pytest.mark.full_accuracy
+@pytest.mark.parametrize(
+    ("split_order", "q_order", "cache_name", "max_rel_pde_residual"),
+    [
+        pytest.param(
+            2,
+            5,
+            "nft-laplace2d-split-order2-missing-terms-q5.sqlite",
+            1.0,
+            id="order2",
+        ),
+        pytest.param(
+            4,
+            4,
+            "nft-laplace2d-split-order4-auto-q4.sqlite",
+            2.0,
+            id="order4",
+        ),
+    ],
+)
+def test_volume_fmm_2d_helmholtz_split_auto_builds_term_tables(
+    tmp_path, split_order, q_order, cache_name, max_rel_pde_residual
+):
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
-    q_order = 5
     wave_number = 8.0
     table = _get_laplace_2d_table(
         queue,
-        tmp_path / "nft-laplace2d-split-order2-missing-terms-q5.sqlite",
+        tmp_path / cache_name,
         q_order,
     )
 
@@ -6312,15 +6453,15 @@ def test_volume_fmm_2d_helmholtz_split_order2_auto_builds_term_tables(tmp_path):
         fmm_order=16,
         wave_number=wave_number,
         helmholtz_split=True,
-        helmholtz_split_order=2,
+        helmholtz_split_order=split_order,
     )
 
     assert np.isfinite(result["rel_pde_residual"])
-    assert result["rel_pde_residual"] < 1.0
+    assert result["rel_pde_residual"] < max_rel_pde_residual
 
 
 def test_volume_fmm_2d_helmholtz_split_rejects_term_tables_from_other_cache(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -6357,36 +6498,9 @@ def test_volume_fmm_2d_helmholtz_split_rejects_term_tables_from_other_cache(tmp_
         )
 
 
-def test_volume_fmm_2d_helmholtz_split_order4_auto_builds_term_tables(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
-    queue = cl.CommandQueue(ctx)
-
-    q_order = 4
-    wave_number = 8.0
-    table = _get_laplace_2d_table(
-        queue,
-        tmp_path / "nft-laplace2d-split-order4-auto-q4.sqlite",
-        q_order,
-    )
-
-    result = _run_2d_helmholtz_pde_case(
-        ctx,
-        queue,
-        table,
-        q_order=q_order,
-        nlevels=3,
-        fmm_order=16,
-        wave_number=wave_number,
-        helmholtz_split=True,
-        helmholtz_split_order=4,
-    )
-
-    assert np.isfinite(result["rel_pde_residual"])
-    assert result["rel_pde_residual"] < 2.0
-
-
+@pytest.mark.full_accuracy
 def test_volume_fmm_2d_helmholtz_split_order3_smooth_equals_q_runs(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 5
@@ -6414,8 +6528,9 @@ def test_volume_fmm_2d_helmholtz_split_order3_smooth_equals_q_runs(tmp_path):
     assert result["rel_pde_residual"] < 1.0
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_helmholtz_split_order3_runs(tmp_path):
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 3
@@ -6451,12 +6566,13 @@ def test_volume_fmm_3d_helmholtz_split_order3_runs(tmp_path):
     assert result["rel_pde_residual"] < 2.0
 
 
+@pytest.mark.full_accuracy
 def test_volume_fmm_3d_calculus_patch_residual_regression(tmp_path):
     from sumpy.point_calculus import CalculusPatch
 
     from volumential.volume_fmm import interpolate_volume_potential
 
-    ctx = _create_non_intel_opencl_context_or_skip()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
 
     q_order = 3
@@ -6663,6 +6779,25 @@ def test_volume_fmm_list1_multi_source_superposition():
         result = result[0]
 
     assert np.allclose(result, np.array([66.0]))
+
+
+def test_volume_fmm_rejects_mismatched_source_field_counts():
+    from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
+    from volumential.volume_fmm import drive_volume_fmm
+
+    class _MockWrangler(ExpansionWranglerInterface):
+        dtype = np.float64
+
+    traversal = SimpleNamespace(
+        tree=SimpleNamespace(nsources=3, ntargets=3),
+    )
+    src0 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    src1 = np.array([10.0, 20.0, 30.0], dtype=np.float64)
+    src_weights = np.empty(2, dtype=object)
+    src_weights[:] = [src0, src1]
+
+    with pytest.raises(ValueError, match="same field count"):
+        drive_volume_fmm(traversal, _MockWrangler(), src_weights, src0)
 
 
 def test_volume_fmm_reorders_src_func_with_source_permutation():
@@ -7040,8 +7175,8 @@ def test_volume_fmm_rejects_allow_list1_p2p_fallback_option():
 
 
 def test_volume_fmm_rejects_multi_source_full_sumpy_path(monkeypatch):
+    from volumential import volume_fmm
     from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
-    import volumential.volume_fmm as volume_fmm
 
     class _MockSumpyWrangler(ExpansionWranglerInterface):
         dtype = np.float64
@@ -7071,16 +7206,18 @@ def test_volume_fmm_rejects_multi_source_full_sumpy_path(monkeypatch):
         )
 
 
-def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch):
+@pytest.mark.parametrize("noutputs", [1, 2])
+def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch, noutputs):
+    from volumential import volume_fmm
     from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
-    import volumential.volume_fmm as volume_fmm
 
     class _DummyP2P:
-        def __init__(self, *args, **kwargs):
-            pass
+        def __init__(self, target_kernels, *args, **kwargs):
+            self.nresults = len(target_kernels)
 
         def __call__(self, setup_actx, targets, sources, strengths, **kwargs):
-            return (np.array([4.0, 5.0, 6.0, 7.0], dtype=np.float64),)
+            base = np.array([4.0, 5.0, 6.0, 7.0], dtype=np.float64)
+            return tuple(base + i for i in range(self.nresults))
 
     class _MockFMMLibWrangler(ExpansionWranglerInterface):
         dtype = np.float64
@@ -7089,7 +7226,7 @@ def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch):
             queue = object()
             self.queue = queue
             self.tree_indep = SimpleNamespace(
-                target_kernels=(object(),),
+                target_kernels=tuple(object() for _ in range(noutputs)),
                 exclude_self=False,
                 _setup_actx=SimpleNamespace(queue=queue),
             )
@@ -7223,7 +7360,13 @@ def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch):
         reorder_potentials=False,
     )
 
-    assert np.allclose(result, np.array([4.0, 5.0, 6.0, 7.0], dtype=np.float64))
+    expected = np.array([4.0, 5.0, 6.0, 7.0], dtype=np.float64)
+    if noutputs == 1:
+        assert np.allclose(result, expected)
+    else:
+        assert len(result) == 2
+        assert np.allclose(result[0], expected)
+        assert np.allclose(result[1], expected + 1.0)
 
 
 # {{{ make sure context getter works
@@ -7324,8 +7467,7 @@ def test_meshgen_boxtree_gmsh_export_rejects_mixed_levels(ctx_factory, tmp_path)
             bottom_fraction_of_cells=0.0,
         )
 
-    if len(np.unique(mesh._leaf_levels())) == 1:
-        pytest.skip("could not create mixed-level mesh on this backend")
+    assert len(np.unique(mesh._leaf_levels())) > 1
 
     mesh_file = tmp_path / "box_grid_adaptive.msh"
     with pytest.raises(NotImplementedError, match="uniform-level box meshes"):
@@ -7382,12 +7524,16 @@ def laplace_problem(ctx_factory, tmp_path_factory):
         crtr = np.array(
             [
                 np.abs(source_field(c) * m)
-                for (c, m) in zip(mesh.get_cell_centers(), mesh.get_cell_measures())
+                for (c, m) in zip(
+                    mesh.get_cell_centers(),
+                    mesh.get_cell_measures(),
+                    strict=True,
+                )
             ]
         )
         mesh.update_mesh(crtr, rratio_top, rratio_bot)
         if iloop > n_refinement_loops:
-            print("Max number of refinement loops reached.")
+            logger.warning("Max number of refinement loops reached.")
             break
 
     q_points = mesh.get_q_points()
@@ -7425,6 +7571,7 @@ def laplace_problem(ctx_factory, tmp_path_factory):
 
     # tune max_particles_in_box to reconstruct the mesh
     from boxtree.array_context import PyOpenCLArrayContext
+
     from volumential.tree_interactive_build import build_particle_tree_from_box_tree
 
     actx = PyOpenCLArrayContext(queue)
@@ -7534,7 +7681,405 @@ def test_volume_fmm_laplace(laplace_problem):
         print("max abs exact", np.nanmax(np.abs(exact_host)))
     max_err = np.nanmax(np.abs(exact_host - fmm_host))
     assert np.isfinite(max_err)
-    assert float(max_err) < 5e-2
+    # About 1.1e-4 on a CPU device. The uniform 32 x 32 tree that the balancer
+    # made of this refinement while it also required every colleague of a
+    # non-leaf box to be non-leaf gives 2.7e-3.
+    assert float(max_err) < 1e-3
+
+
+@pytest.mark.skipif(
+    mg.provider != "meshgen_boxtree",
+    reason="Adaptive mesh module is not available",
+)
+@pytest.mark.parametrize(
+    ("q_order", "fmm_order", "max_error_bound", "rel_l2_error_bound"),
+    [
+        # About 3.0e-7 and 1.1e-7 on a CPU device.
+        (6, 15, 3e-6, 1e-6),
+        # About 2.28e-9 and 6.1e-10 on a CPU device. With point quadrature for
+        # the List 4 sources (list4_upsampling=1) the max error is 2.90e-9:
+        # those pairs are 21% of it.
+        (8, 25, 2.5e-9, 1e-9),
+    ],
+)
+def test_volume_fmm_laplace_graded_tree_matches_exact_solution(
+    ctx_factory, tmp_path, *, q_order, fmm_order, max_error_bound,
+    rel_l2_error_bound,
+):
+    """The volume FMM keeps its accuracy on a graded tree.
+
+    A uniform tree has empty lists 3 and 4 and only equal-size boxes in list 1,
+    so it cannot catch a mistake in the interactions between boxes of
+    different sizes. This tree is refined around a narrow Gaussian that sits
+    on the flank of a broad one, so leaves of three levels meet where the
+    source is large, and the potential is compared with the exact solution.
+    On a CPU device, leaving out the list 3, the list 4 or the cross-level
+    list 1 interactions raises the relative L2 error from about 1e-7 to above
+    0.1. At ``q_order`` 8 the bound also needs the List 4 sources upsampled
+    (:mod:`volumential.wranglers.list4_upsampling`).
+    """
+    from sumpy.expansion import DefaultExpansionFactory
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.expansion_wrangler_fpnd import (
+        FPNDExpansionWrangler,
+        FPNDTreeIndependentDataForWrangler,
+    )
+    from volumential.volume_fmm import drive_volume_fmm
+
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+
+    dim = 2
+    lower, upper = -0.5, 0.5
+    # (amplitude, alpha, center) of the Gaussian terms of the exact solution
+    # u; outside the box both are below exp(-30).
+    gaussians = (
+        (1.0, 160.0, np.array([-0.05, -0.03])),
+        (0.5, 1600.0, np.array([0.1, 0.07])),
+    )
+
+    def exact_solution(x):
+        return sum(
+            amplitude * np.exp(-alpha * np.sum((x - center[:, None]) ** 2, axis=0))
+            for amplitude, alpha, center in gaussians
+        )
+
+    def source_density(x):
+        # f = -Laplacian(u)
+        density = np.zeros(x.shape[1])
+        for amplitude, alpha, center in gaussians:
+            r2 = np.sum((x - center[:, None]) ** 2, axis=0)
+            bump = amplitude * np.exp(-alpha * r2)
+            density -= (4 * alpha**2 * r2 - 4 * alpha) * bump
+        return density
+
+    # 16 x 16 leaves, then two passes that refine every leaf closer than 0.12
+    # to the center of the narrow Gaussian; keeping the tree 2:1 balanced
+    # grades the transition.
+    narrow_center = gaussians[1][2]
+    mesh = mg.MeshGen2D(q_order, 5, lower, upper, queue=queue)
+    for _ in range(2):
+        half_sides = 0.5 * np.sqrt(mesh.get_cell_measures())
+        gaps = np.maximum(
+            np.abs(mesh.get_cell_centers() - narrow_center) - half_sides[:, None], 0
+        )
+        refine_flags = np.zeros(mesh.boxtree.nboxes, dtype=bool)
+        marked = np.hypot(gaps[:, 0], gaps[:, 1]) < 0.12
+        refine_flags[mesh.boxtree.active_boxes.get()[marked]] = True
+        mesh.boxtree.refine_and_coarsen(
+            refine_flags=refine_flags,
+            coarsen_flags=np.zeros_like(refine_flags),
+        )
+    assert set(np.unique(mesh._leaf_levels()).tolist()) == {4, 5, 6}
+
+    nodes = np.ascontiguousarray(mesh.get_q_points().T)
+    _, q_weights, tree, trav = mg.build_geometry_info(
+        ctx,
+        queue,
+        dim,
+        q_order,
+        mesh,
+        bbox=np.array([[lower, upper]] * dim),
+    )
+
+    def to_host(ary):
+        return ary.get(queue) if isinstance(ary, cl.array.Array) else np.asarray(ary)
+
+    # The traversal must exercise what a uniform tree cannot.
+    box_levels = to_host(tree.box_levels)
+    list1_starts = to_host(trav.neighbor_source_boxes_starts)
+    list1_sources = to_host(trav.neighbor_source_boxes_lists)
+    list1_target_levels = np.repeat(
+        box_levels[to_host(trav.target_boxes)], np.diff(list1_starts)
+    )
+    assert np.any(box_levels[list1_sources] != list1_target_levels)
+    assert sum(len(to_host(lev.lists)) for lev in trav.from_sep_smaller_by_level) > 0
+    assert len(to_host(trav.from_sep_bigger_lists)) > 0
+
+    knl = LaplaceKernel(dim)
+    expn_factory = DefaultExpansionFactory()
+    tree_indep = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(expn_factory.get_multipole_expansion_class(knl), knl),
+        partial(expn_factory.get_local_expansion_class(knl), knl),
+        [knl],
+        exclude_self=True,
+    )
+    wrangler = FPNDExpansionWrangler(
+        tree_indep=tree_indep,
+        queue=queue,
+        traversal=trav,
+        near_field_table=_get_laplace_2d_table(
+            queue, tmp_path / f"nft-laplace2d-graded-q{q_order}.sqlite", q_order
+        ),
+        dtype=np.float64,
+        fmm_level_to_order=lambda kernel, kernel_args, tree, lev: fmm_order,
+        quad_order=q_order,
+        self_extra_kwargs={
+            "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
+        },
+    )
+
+    source_vals = cl.array.to_device(queue, source_density(nodes))
+    (pot,) = drive_volume_fmm(trav, wrangler, source_vals * q_weights, source_vals)
+
+    reference = exact_solution(nodes)
+    weights = q_weights.get(queue)
+    error = pot.get(queue) - reference
+    max_error = float(np.max(np.abs(error)))
+    rel_l2_error = float(
+        np.sqrt(np.sum(weights * error**2) / np.sum(weights * reference**2))
+    )
+    assert max_error < max_error_bound, (
+        f"max error {max_error:.3e} on a graded tree"
+    )
+    assert rel_l2_error < rel_l2_error_bound, (
+        f"relative L2 error {rel_l2_error:.3e} on a graded tree"
+    )
+
+
+@pytest.mark.skipif(
+    mg.provider != "meshgen_boxtree",
+    reason="Adaptive mesh module is not available",
+)
+def test_volume_fmm_far_field_matches_direct_sum_with_leaf_colleagues(
+    ctx_factory, tmp_path
+):
+    """Lists 2, 3 and 4 are complete when non-leaf boxes have leaf colleagues.
+
+    The balancer enforces only the 2:1 condition between adjacent leaves, so a
+    box can be split while a colleague of the same size stays a leaf. The
+    children of the split box that do not touch that colleague see it through
+    List 4, and it sees them through List 3; a uniform tree has neither list.
+    Everything but List 1 is compared here with a direct sum, over the same
+    quadrature nodes and weights, of every source outside the target box's
+    List 1. List 1 is first checked against the geometry, since a far box
+    filed there instead of in List 3 or 4 would drop out of both sides. The
+    charges are random, so no interaction is negligible: dropping or doubling
+    a single List 2, 3 or 4 entry of the traversal raises the error by many
+    orders of magnitude. The direct sum is a point sum, so the List 4 sources
+    are not upsampled for it (``list4_upsampling=1``). The default, upsampled
+    far field is then checked to differ from it only in its List 4 part; that
+    part itself is checked in ``test_list4_upsampling.py``.
+    """
+    from sumpy.expansion import DefaultExpansionFactory
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.expansion_wrangler_fpnd import (
+        FPNDExpansionWrangler,
+        FPNDTreeIndependentDataForWrangler,
+    )
+    from volumential.volume_fmm import drive_volume_fmm
+
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+
+    dim = 2
+    q_order = 4
+    fmm_order = 20
+    lower, upper = -0.5, 0.5
+
+    # 8 x 8 leaves, then split the leaf that holds `point` twice; keeping the
+    # tree 2:1 balanced splits some of its neighbours as well, and their
+    # colleagues further out stay leaves.
+    point = np.array([0.1, 0.07])
+    mesh = mg.MeshGen2D(q_order, 4, lower, upper, queue=queue)
+    for _ in range(2):
+        half_sides = 0.5 * np.sqrt(mesh.get_cell_measures())
+        offsets = np.abs(mesh.get_cell_centers() - point)
+        (ileaf,) = np.flatnonzero(np.all(offsets < half_sides[:, None], axis=1))
+        refine_flags = np.zeros(mesh.boxtree.nboxes, dtype=bool)
+        refine_flags[mesh.boxtree.active_boxes.get()[ileaf]] = True
+        mesh.boxtree.refine_and_coarsen(
+            refine_flags=refine_flags,
+            coarsen_flags=np.zeros_like(refine_flags),
+        )
+
+    nodes = np.ascontiguousarray(mesh.get_q_points().T)
+    _, q_weights, tree, trav = mg.build_geometry_info(
+        ctx,
+        queue,
+        dim,
+        q_order,
+        mesh,
+        bbox=np.array([[lower, upper]] * dim),
+    )
+
+    def to_host(ary):
+        return ary.get(queue) if isinstance(ary, cl.array.Array) else np.asarray(ary)
+
+    # The tree must have what this test is about.
+    is_leaf = np.all(to_host(tree.box_child_ids)[:, : tree.nboxes] == 0, axis=0)
+    colleague_starts = to_host(trav.same_level_non_well_sep_boxes_starts)
+    colleague_lists = to_host(trav.same_level_non_well_sep_boxes_lists)
+    assert any(
+        not is_leaf[ibox]
+        and np.any(
+            is_leaf[colleague_lists[colleague_starts[ibox] : colleague_starts[ibox + 1]]]
+        )
+        for ibox in range(tree.nboxes)
+    )
+    assert sum(len(to_host(lev.lists)) for lev in trav.from_sep_smaller_by_level) > 0
+    assert len(to_host(trav.from_sep_bigger_lists)) > 0
+
+    # Leaf box of each node, in the user order of `nodes`.
+    user_source_ids = to_host(tree.user_source_ids)
+    box_source_starts = to_host(tree.box_source_starts)
+    box_source_counts = to_host(tree.box_source_counts_nonchild)
+    node_box = np.full(nodes.shape[1], -1)
+    for ibox in np.flatnonzero(is_leaf):
+        start = box_source_starts[ibox]
+        node_box[user_source_ids[start : start + box_source_counts[ibox]]] = ibox
+    assert np.all(node_box >= 0)
+
+    charges = np.random.default_rng(seed=17).uniform(0.5, 1.5, nodes.shape[1])
+    weighted_charges = charges * q_weights.get(queue)
+
+    # List 1 of a target box must hold the box itself and exactly the leaves
+    # that touch it, each once.
+    leaves = np.flatnonzero(is_leaf)
+    box_centers = to_host(tree.box_centers)
+    box_sizes = tree.root_extent / 2.0 ** to_host(tree.box_levels)
+    smallest_size = box_sizes[leaves].min()
+
+    target_boxes = to_host(trav.target_boxes)
+    list1_starts = to_host(trav.neighbor_source_boxes_starts)
+    list1_lists = to_host(trav.neighbor_source_boxes_lists)
+    far_direct = np.full(nodes.shape[1], np.nan)
+    for itarget_box, target_box in enumerate(target_boxes):
+        gaps = np.max(
+            np.abs(box_centers[:, leaves] - box_centers[:, target_box, None])
+            - (box_sizes[leaves] + box_sizes[target_box]) / 2,
+            axis=0,
+        )
+        near_boxes = leaves[gaps < smallest_size / 2]
+        start, end = list1_starts[itarget_box : itarget_box + 2]
+        assert np.array_equal(np.sort(list1_lists[start:end]), near_boxes), (
+            f"List 1 of box {target_box} is not the box and the leaves that touch it"
+        )
+        targets = node_box == target_box
+        sources = ~np.isin(node_box, near_boxes)
+        dist = np.sqrt(
+            np.sum(
+                (nodes[:, targets, None] - nodes[:, None, sources]) ** 2, axis=0
+            )
+        )
+        green = -np.log(dist) / (2 * np.pi)
+        far_direct[targets] = green @ weighted_charges[sources]
+    assert np.all(np.isfinite(far_direct))
+
+    knl = LaplaceKernel(dim)
+    expn_factory = DefaultExpansionFactory()
+    tree_indep = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(expn_factory.get_multipole_expansion_class(knl), knl),
+        partial(expn_factory.get_local_expansion_class(knl), knl),
+        [knl],
+        exclude_self=True,
+    )
+    wrangler = FPNDExpansionWrangler(
+        tree_indep=tree_indep,
+        queue=queue,
+        traversal=trav,
+        near_field_table=_get_laplace_2d_table(
+            queue, tmp_path / "nft-laplace2d-q4.sqlite", q_order
+        ),
+        dtype=np.float64,
+        fmm_level_to_order=lambda kernel, kernel_args, tree, lev: fmm_order,
+        quad_order=q_order,
+        self_extra_kwargs={
+            "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
+        },
+        list4_upsampling=1,
+    )
+
+    (far_fmm,) = drive_volume_fmm(
+        trav,
+        wrangler,
+        cl.array.to_device(queue, weighted_charges),
+        cl.array.to_device(queue, charges),
+        exclude_list1=True,
+    )
+
+    rel_error = float(
+        np.max(np.abs(far_fmm.get(queue) - far_direct)) / np.max(np.abs(far_direct))
+    )
+    # About 1.3e-12 on a CPU device, which is rounding level: FMM order 25 gives
+    # the same. Dropping or doubling one List 2, 3 or 4 entry gives 9e-3 to
+    # 6e-2.
+    assert rel_error < 1e-9, f"far field off by {rel_error:.3e} from a direct sum"
+
+    # By default the List 4 sources are upsampled. That must change the List 4
+    # pairs and nothing else: the far field moves by exactly the change in its
+    # List 4 part, and not at all at the nodes no List 4 source reaches.
+    from pytools.obj_array import new_1d as obj_array_1d
+
+    upsampled_wrangler = FPNDExpansionWrangler(
+        tree_indep=tree_indep,
+        queue=queue,
+        traversal=trav,
+        near_field_table=wrangler.near_field_table,
+        dtype=np.float64,
+        fmm_level_to_order=lambda kernel, kernel_args, tree, lev: fmm_order,
+        quad_order=q_order,
+        self_extra_kwargs={
+            "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
+        },
+    )
+    assert upsampled_wrangler.list4_upsampling > 1
+    (far_upsampled,) = drive_volume_fmm(
+        trav,
+        upsampled_wrangler,
+        cl.array.to_device(queue, weighted_charges),
+        cl.array.to_device(queue, charges),
+        exclude_list1=True,
+    )
+
+    def list4_part(wrangler):
+        weights = obj_array_1d(
+            [wrangler.reorder_sources(cl.array.to_device(queue, weighted_charges))]
+        )
+        local_exps, _ = wrangler.form_locals(
+            trav.level_start_target_or_target_parent_box_nrs,
+            trav.target_or_target_parent_boxes,
+            trav.from_sep_bigger_starts,
+            trav.from_sep_bigger_lists,
+            weights,
+        )
+        local_exps, _ = wrangler.refine_locals(
+            trav.level_start_target_or_target_parent_box_nrs,
+            trav.target_or_target_parent_boxes,
+            local_exps,
+        )
+        potentials, _ = wrangler.eval_locals(
+            trav.level_start_target_box_nrs, trav.target_boxes, local_exps
+        )
+        (potential,) = wrangler.finalize_potentials(
+            wrangler.reorder_potentials(potentials)
+        )
+        return potential.get(queue)
+
+    list4_point = list4_part(wrangler)
+    list4_change = list4_part(upsampled_wrangler) - list4_point
+    change = far_upsampled.get(queue) - far_fmm.get(queue)
+    scale = np.max(np.abs(far_direct))
+    mismatch = np.max(np.abs(change - list4_change)) / scale
+    logger.info(
+        "upsampling List 4 moved its part of the far field by %.2e and the far "
+        "field by that to %.2e, relative to its max",
+        np.max(np.abs(list4_change)) / scale,
+        mismatch,
+    )
+    # On a CPU device the List 4 part changes by 1.3e-6 of the far field's max,
+    # and the far field by that to 2e-15.
+    assert np.max(np.abs(list4_change)) > 1e-8 * scale
+    assert mismatch < 1e-13, (
+        f"upsampling List 4 changed the rest of the far field by {mismatch:.3e}"
+    )
+    unreached = list4_point == 0
+    assert np.any(unreached)
+    assert np.all(change[unreached] == 0)
 
 
 @pytest.mark.skipif(

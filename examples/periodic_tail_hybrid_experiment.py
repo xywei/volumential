@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import time
-from functools import lru_cache, partial
+from functools import cache, partial
 from itertools import product
 
 import numpy as np
+
 import pyopencl as cl
 import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
@@ -153,9 +155,7 @@ def _parse_args() -> argparse.Namespace:
         "--pde-reference-kmax",
         type=int,
         default=0,
-        help=(
-            "spectral truncation for PDE far reference; if <=0, uses --kmax"
-        ),
+        help=("spectral truncation for PDE far reference; if <=0, uses --kmax"),
     )
     parser.add_argument(
         "--pde-reference-method",
@@ -275,7 +275,10 @@ def _parse_args() -> argparse.Namespace:
         "--periodicity-check",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="measure periodic jumps in value and first derivatives across cell faces",
+        help=(
+            "measure periodic jumps in value and"
+            " first derivatives across cell faces"
+        ),
     )
     parser.add_argument(
         "--periodicity-samples",
@@ -323,6 +326,8 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _create_non_intel_context() -> cl.Context:
+    if os.environ.get("PYOPENCL_CTX"):
+        return cl.create_some_context(interactive=False)
     platforms = cl.get_platforms()
     for platform in platforms:
         if platform.name == "Intel(R) OpenCL":
@@ -371,9 +376,7 @@ def _spectral_periodic_laplace_reference(
         raise ValueError("spectral-source-block-size must be >= 0")
 
     use_compensated_path = (
-        bool(compensated)
-        or source_block_size > 0
-        or bool(accum_extended_precision)
+        bool(compensated) or source_block_size > 0 or bool(accum_extended_precision)
     )
 
     def iter_mode_chunks():
@@ -429,8 +432,12 @@ def _spectral_periodic_laplace_reference(
                 str_blk = np.asarray(strengths[start:stop], dtype=work_dtype)
 
                 phase_src = src_blk @ kvec.T
-                contrib_real = np.asarray(np.cos(phase_src).T @ str_blk, dtype=work_dtype)
-                contrib_imag = np.asarray((-np.sin(phase_src)).T @ str_blk, dtype=work_dtype)
+                contrib_real = np.asarray(
+                    np.cos(phase_src).T @ str_blk, dtype=work_dtype
+                )
+                contrib_imag = np.asarray(
+                    (-np.sin(phase_src)).T @ str_blk, dtype=work_dtype
+                )
                 rho_real, rho_real_comp = _kahan_add_array(
                     rho_real,
                     rho_real_comp,
@@ -450,7 +457,9 @@ def _spectral_periodic_laplace_reference(
         sin_tgt = np.asarray(np.sin(phase_tgt), dtype=work_dtype)
         chunk_real = cos_tgt @ w_real - sin_tgt @ w_imag
         chunk_real = np.asarray(chunk_real, dtype=work_dtype)
-        acc_real, acc_real_comp = _kahan_add_array(acc_real, acc_real_comp, chunk_real)
+        acc_real, acc_real_comp = _kahan_add_array(
+            acc_real, acc_real_comp, chunk_real
+        )
 
     return np.asarray(acc_real / work_dtype(volume), dtype=np.float64)
 
@@ -585,7 +594,9 @@ def _evaluate_smooth_source_raw(
     )
 
     for kx, ky, phase, amp in random_terms:
-        field += float(amp) * np.cos(2.0 * np.pi * (int(kx) * x + int(ky) * y) + float(phase))
+        field += float(amp) * np.cos(
+            2.0 * np.pi * (int(kx) * x + int(ky) * y) + float(phase)
+        )
 
     return np.asarray(field, dtype=np.float64)
 
@@ -602,11 +613,15 @@ def _build_smooth_neutral_source_from_terms(
 
     if weighted_mean is None:
         if weights is None:
-            raise ValueError("weights are required when weighted_mean is not provided")
+            raise ValueError(
+                "weights are required when weighted_mean is not provided"
+            )
         weights = np.asarray(weights, dtype=np.float64)
         weighted_mean = float(np.dot(field, weights) / np.sum(weights))
 
-    return np.asarray(field - float(weighted_mean), dtype=np.float64), float(weighted_mean)
+    return np.asarray(field - float(weighted_mean), dtype=np.float64), float(
+        weighted_mean
+    )
 
 
 def _build_smooth_neutral_source(
@@ -891,7 +906,11 @@ def _estimate_low_order_regularized_sum(
     for eta in etas:
         cutoff_r = max(
             int(near_radius) + 8,
-            int(np.ceil(np.sqrt(float(tail_exp) / (float(eta) * float(cell_size) ** 2)))),
+            int(
+                np.ceil(
+                    np.sqrt(float(tail_exp) / (float(eta) * float(cell_size) ** 2))
+                )
+            ),
         )
         cutoff_r2 = int(np.ceil(1.15 * cutoff_r))
         sval_r = _sum_derivative_eta_square(
@@ -978,7 +997,9 @@ def _estimate_high_order_hard_sum(
         q = p + 2
         estimate = (2.0**q * rich24 - rich12) / (2.0**q - 1.0)
 
-        if prev_estimate is not None and abs(estimate - prev_estimate) <= float(self_tol):
+        if prev_estimate is not None and abs(estimate - prev_estimate) <= float(
+            self_tol
+        ):
             break
 
         if 4 * r >= int(max_r):
@@ -992,20 +1013,22 @@ def _estimate_high_order_hard_sum(
         "p": int(p),
         "final_r": int(r),
         "final_4r": int(4 * r),
-        "n_evals": int(len(eval_cache)),
-        "self_delta": float(0.0 if prev_estimate is None else abs(estimate - prev_estimate)),
+        "n_evals": len(eval_cache),
+        "self_delta": float(
+            0.0 if prev_estimate is None else abs(estimate - prev_estimate)
+        ),
         "elapsed_s": float(time.perf_counter() - t_start),
     }
     return float(estimate), info
 
 
-@lru_cache(maxsize=None)
+@cache
 def _sigma_power(n: int, power: int) -> int:
     n = int(n)
     power = int(power)
 
     total = 0
-    root = int(math.isqrt(n))
+    root = math.isqrt(n)
     for divisor in range(1, root + 1):
         if n % divisor != 0:
             continue
@@ -1131,7 +1154,9 @@ def build_periodic_tail_coefficients_2d(
     high_order_selftol: float,
     high_order_method: str = "eisenstein",
     high_order_mp_dps: int = 80,
-) -> tuple[dict[tuple[tuple[int, int], tuple[int, int]], float], dict[tuple[int, int], dict]]:
+) -> tuple[
+    dict[tuple[tuple[int, int], tuple[int, int]], float], dict[tuple[int, int], dict]
+]:
     max_order = int(max_order)
     near_radius = int(near_radius)
     cell_size = float(cell_size)
@@ -1158,25 +1183,24 @@ def build_periodic_tail_coefficients_2d(
                 tail_exp=tail_exp,
                 eta_fit_points=eta_fit_points,
             )
+        elif high_order_method == "hard_richardson":
+            estimate, info = _estimate_high_order_hard_sum(
+                nu=nu,
+                near_radius=near_radius,
+                cell_size=cell_size,
+                start_r=high_order_start_r,
+                max_r=high_order_max_r,
+                self_tol=high_order_selftol,
+            )
+        elif high_order_method == "eisenstein":
+            estimate, info = _estimate_high_order_eisenstein_sum(
+                nu=nu,
+                near_radius=near_radius,
+                cell_size=cell_size,
+                mp_dps=high_order_mp_dps,
+            )
         else:
-            if high_order_method == "hard_richardson":
-                estimate, info = _estimate_high_order_hard_sum(
-                    nu=nu,
-                    near_radius=near_radius,
-                    cell_size=cell_size,
-                    start_r=high_order_start_r,
-                    max_r=high_order_max_r,
-                    self_tol=high_order_selftol,
-                )
-            elif high_order_method == "eisenstein":
-                estimate, info = _estimate_high_order_eisenstein_sum(
-                    nu=nu,
-                    near_radius=near_radius,
-                    cell_size=cell_size,
-                    mp_dps=high_order_mp_dps,
-                )
-            else:
-                raise ValueError(f"unknown high-order method: {high_order_method}")
+            raise ValueError(f"unknown high-order method: {high_order_method}")
 
         derivative_sums[nu] = float(estimate)
         diagnostics[nu] = info
@@ -1192,7 +1216,9 @@ def build_periodic_tail_coefficients_2d(
 
             nu = (int(alpha[0] + beta[0]), int(alpha[1] + beta[1]))
             coeffs[(beta, alpha)] = float(
-                ((-1) ** asum) * derivative_sums[nu] / (_factorial_multi(alpha) * bfac)
+                ((-1) ** asum)
+                * derivative_sums[nu]
+                / (_factorial_multi(alpha) * bfac)
             )
 
     return coeffs, diagnostics
@@ -1360,7 +1386,9 @@ def _build_probe_points(cell_size: float, grid_size: int) -> np.ndarray:
     x = (np.arange(grid_size, dtype=np.float64) + 0.5) / grid_size * float(cell_size)
     y = (np.arange(grid_size, dtype=np.float64) + 0.5) / grid_size * float(cell_size)
     xx, yy = np.meshgrid(x, y, indexing="xy")
-    return np.ascontiguousarray(np.stack([xx.ravel(), yy.ravel()], axis=1), dtype=np.float64)
+    return np.ascontiguousarray(
+        np.stack([xx.ravel(), yy.ravel()], axis=1), dtype=np.float64
+    )
 
 
 def _laplace_kernel_2d(
@@ -1476,8 +1504,8 @@ def _fit_inverse_even_power_limit(
 
     npts = int(np.asarray(values[0]).size)
     stacked = np.empty((len(values), npts), dtype=np.float64)
-    for i, vec in enumerate(values):
-        vec = np.asarray(vec, dtype=np.float64)
+    for i, value in enumerate(values):
+        vec = np.asarray(value, dtype=np.float64)
         if vec.size != npts:
             raise ValueError("all extrapolation vectors must have the same length")
         stacked[i, :] = vec.reshape(-1)
@@ -1539,7 +1567,9 @@ def _evaluate_hybrid_fmm_on_points(
             src_points=source_points,
             strengths=source_strengths_host,
             tgt_points=points,
-            cell_size=np.asarray([float(cell_size), float(cell_size)], dtype=np.float64),
+            cell_size=np.asarray(
+                [float(cell_size), float(cell_size)], dtype=np.float64
+            ),
             min_radius=1,
             max_radius=int(near_radius),
             source_block_size=int(direct_sum_source_block_size),
@@ -1558,7 +1588,9 @@ def _evaluate_hybrid_fmm_on_points(
         use_extended_precision=bool(tail_eval_extended_precision),
     )
 
-    return np.asarray(pot_central_host + pot_near_host + pot_tail_host, dtype=np.float64)
+    return np.asarray(
+        pot_central_host + pot_near_host + pot_tail_host, dtype=np.float64
+    )
 
 
 def _evaluate_hybrid_direct_on_points(
@@ -1593,7 +1625,9 @@ def _evaluate_hybrid_direct_on_points(
             src_points=source_points,
             strengths=source_strengths_host,
             tgt_points=points,
-            cell_size=np.asarray([float(cell_size), float(cell_size)], dtype=np.float64),
+            cell_size=np.asarray(
+                [float(cell_size), float(cell_size)], dtype=np.float64
+            ),
             min_radius=1,
             max_radius=int(near_radius),
             source_block_size=int(direct_sum_source_block_size),
@@ -1612,7 +1646,9 @@ def _evaluate_hybrid_direct_on_points(
         use_extended_precision=bool(tail_eval_extended_precision),
     )
 
-    return np.asarray(pot_central_host + pot_near_host + pot_tail_host, dtype=np.float64)
+    return np.asarray(
+        pot_central_host + pot_near_host + pot_tail_host, dtype=np.float64
+    )
 
 
 def _periodicity_pair_metrics(lhs: np.ndarray, rhs: np.ndarray) -> dict[str, float]:
@@ -1650,8 +1686,8 @@ def _fd_gradient_2d(
     vals = np.asarray(evaluate_potential(stacked), dtype=np.float64)
     npts = points.shape[0]
 
-    ux = (vals[0:npts] - vals[npts:2 * npts]) / (2.0 * h)
-    uy = (vals[2 * npts:3 * npts] - vals[3 * npts:4 * npts]) / (2.0 * h)
+    ux = (vals[0:npts] - vals[npts : 2 * npts]) / (2.0 * h)
+    uy = (vals[2 * npts : 3 * npts] - vals[3 * npts : 4 * npts]) / (2.0 * h)
     return np.asarray(ux, dtype=np.float64), np.asarray(uy, dtype=np.float64)
 
 
@@ -1681,9 +1717,7 @@ def _run_periodicity_jump_check_2d(
         fd_h = 0.49 * eps
 
     samples = (
-        (np.arange(n_samples, dtype=np.float64) + 0.5)
-        / float(n_samples)
-        * cell_size
+        (np.arange(n_samples, dtype=np.float64) + 0.5) / float(n_samples) * cell_size
     )
 
     left = np.column_stack([np.full(n_samples, eps, dtype=np.float64), samples])
@@ -1695,14 +1729,18 @@ def _run_periodicity_jump_check_2d(
         top = bottom.copy()
         top[:, 1] += cell_size
     else:
-        right = np.column_stack([
-            np.full(n_samples, cell_size - eps, dtype=np.float64),
-            samples,
-        ])
-        top = np.column_stack([
-            samples,
-            np.full(n_samples, cell_size - eps, dtype=np.float64),
-        ])
+        right = np.column_stack(
+            [
+                np.full(n_samples, cell_size - eps, dtype=np.float64),
+                samples,
+            ]
+        )
+        top = np.column_stack(
+            [
+                samples,
+                np.full(n_samples, cell_size - eps, dtype=np.float64),
+            ]
+        )
 
     face_points = np.ascontiguousarray(
         np.vstack([left, right, bottom, top]),
@@ -1710,9 +1748,9 @@ def _run_periodicity_jump_check_2d(
     )
     face_values = np.asarray(evaluate_potential(face_points), dtype=np.float64)
     u_left = face_values[0:n_samples]
-    u_right = face_values[n_samples:2 * n_samples]
-    u_bottom = face_values[2 * n_samples:3 * n_samples]
-    u_top = face_values[3 * n_samples:4 * n_samples]
+    u_right = face_values[n_samples : 2 * n_samples]
+    u_bottom = face_values[2 * n_samples : 3 * n_samples]
+    u_top = face_values[3 * n_samples : 4 * n_samples]
 
     val_x = _periodicity_pair_metrics(u_left, u_right)
     val_y = _periodicity_pair_metrics(u_bottom, u_top)
@@ -1777,10 +1815,12 @@ def _run_calculuspatch_pde_residual_check_2d(
         order=int(patch_order),
     )
     patch_points = np.ascontiguousarray(
-        np.column_stack([
-            np.asarray(patch.x, dtype=np.float64),
-            np.asarray(patch.y, dtype=np.float64),
-        ]),
+        np.column_stack(
+            [
+                np.asarray(patch.x, dtype=np.float64),
+                np.asarray(patch.y, dtype=np.float64),
+            ]
+        ),
         dtype=np.float64,
     )
 
@@ -1795,7 +1835,8 @@ def _run_calculuspatch_pde_residual_check_2d(
     )
     if margin <= 0.0:
         raise ValueError(
-            "calculus patch leaves the periodic cell; reduce --patch-h or move --patch-center"
+            "calculus patch leaves the periodic cell;"
+            " reduce --patch-h or move --patch-center"
         )
 
     u_patch = evaluate_potential(patch_points)
@@ -1876,16 +1917,22 @@ def main() -> None:
     q_weights_host = np.asarray(q_weights.get(queue), dtype=np.float64)
 
     source_random_terms = _sample_smooth_source_terms(rng)
-    source_values_host, source_weighted_mean = _build_smooth_neutral_source_from_terms(
-        source_points,
-        q_weights_host,
-        source_random_terms,
+    source_values_host, source_weighted_mean = (
+        _build_smooth_neutral_source_from_terms(
+            source_points,
+            q_weights_host,
+            source_random_terms,
+        )
     )
     source_values_dev = cl.array.to_device(queue, source_values_host)
     source_strengths_dev = source_values_dev * q_weights
-    source_strengths_host = np.asarray(source_values_host * q_weights_host, dtype=np.float64)
+    source_strengths_host = np.asarray(
+        source_values_host * q_weights_host, dtype=np.float64
+    )
 
-    probe_points = _build_probe_points(cell_size=float(tree.root_extent), grid_size=int(args.probe_grid_size))
+    probe_points = _build_probe_points(
+        cell_size=float(tree.root_extent), grid_size=int(args.probe_grid_size)
+    )
     probe_points_dev = _host_points_to_obj_array(probe_points, queue)
 
     cell_size = float(tree.root_extent)
@@ -2010,7 +2057,9 @@ def main() -> None:
         r_base = int(args.direct_far_cutoff_r)
         r_second = int(args.direct_far_second_cutoff_r)
         if r_second > 0 and r_second <= r_base:
-            raise ValueError("direct-far-second-cutoff-r must be > direct-far-cutoff-r")
+            raise ValueError(
+                "direct-far-second-cutoff-r must be > direct-far-cutoff-r"
+            )
 
         rmax = int(args.direct_far_max_cutoff_r)
         if rmax <= 0:
@@ -2063,7 +2112,9 @@ def main() -> None:
                         src_points=source_points,
                         strengths=source_strengths_host,
                         tgt_points=probe_points,
-                        cell_size=np.asarray([cell_size, cell_size], dtype=np.float64),
+                        cell_size=np.asarray(
+                            [cell_size, cell_size], dtype=np.float64
+                        ),
                         min_radius=min_radius,
                         max_radius=key,
                         source_block_size=direct_sum_source_block_size,
@@ -2109,7 +2160,10 @@ def main() -> None:
 
             if adaptive_selftol <= 0:
                 break
-            if np.isfinite(direct_far_ref_rel) and direct_far_ref_rel <= adaptive_selftol:
+            if (
+                np.isfinite(direct_far_ref_rel)
+                and direct_far_ref_rel <= adaptive_selftol
+            ):
                 break
             if radii[-1] >= rmax:
                 break
@@ -2126,12 +2180,18 @@ def main() -> None:
         tail_ref_l2 = float(np.linalg.norm(far_ref))
         tail_direct_linf = float(np.max(np.abs(pot_tail_probe_host - far_ref)))
 
-        hybrid_fmm_local = pot_central_fmm_probe_host + pot_near_probe_host + pot_tail_probe_host
+        hybrid_fmm_local = (
+            pot_central_fmm_probe_host + pot_near_probe_host + pot_tail_probe_host
+        )
         direct_full_ref = pot_central_fmm_probe_host + pot_near_probe_host + far_ref
         hybrid_direct_rel = _relative_l2_error(hybrid_fmm_local, direct_full_ref)
-        hybrid_direct_linf = float(np.max(np.abs(hybrid_fmm_local - direct_full_ref)))
+        hybrid_direct_linf = float(
+            np.max(np.abs(hybrid_fmm_local - direct_full_ref))
+        )
 
-    pot_hybrid_fmm = pot_central_fmm_probe_host + pot_near_probe_host + pot_tail_probe_host
+    pot_hybrid_fmm = (
+        pot_central_fmm_probe_host + pot_near_probe_host + pot_tail_probe_host
+    )
 
     dipole_linear_corr, source_dipole = _dipole_linear_correction_2d(
         source_points=source_points,
@@ -2219,7 +2279,9 @@ def main() -> None:
         else:
             pde_full_model = pde_full_ref
 
-        pde_far_ref = pde_full_model - pot_central_fmm_probe_host - pot_near_probe_host
+        pde_far_ref = (
+            pde_full_model - pot_central_fmm_probe_host - pot_near_probe_host
+        )
         tail_pde_rel = _relative_l2_error(pot_tail_probe_host, pde_far_ref)
         tail_pde_linf = float(np.max(np.abs(pot_tail_probe_host - pde_far_ref)))
         tail_pde_l2 = float(np.linalg.norm(pot_tail_probe_host - pde_far_ref))
@@ -2247,7 +2309,9 @@ def main() -> None:
             pde_far_zm2 = pde_far_ref - np.mean(pde_far_ref)
             far_ref_zm = far_ref - np.mean(far_ref)
             pde_direct_far_rel_zeromean = _relative_l2_error(pde_far_zm2, far_ref_zm)
-            pde_direct_far_linf_zeromean = float(np.max(np.abs(pde_far_zm2 - far_ref_zm)))
+            pde_direct_far_linf_zeromean = float(
+                np.max(np.abs(pde_far_zm2 - far_ref_zm))
+            )
 
             aff_pde_direct = _affine_corrected_error_2d(
                 values=pde_far_ref,
@@ -2394,7 +2458,8 @@ def main() -> None:
         if periodicity_evaluator_mode == "fmm" and translated_pairs:
             raise ValueError(
                 "--periodicity-evaluator=fmm cannot evaluate translated points; "
-                "use --periodicity-evaluator=direct or --no-periodicity-translated-pairs"
+                "use --periodicity-evaluator=direct"
+                " or --no-periodicity-translated-pairs"
             )
 
         t_periodicity_start = time.perf_counter()
@@ -2419,10 +2484,7 @@ def main() -> None:
     )
     print("noncentral_images=direct_near_shell + tail (shifted-image P2P disabled)")
     print(f"spectral_chunk_size={int(args.spectral_chunk_size)}")
-    print(
-        "tail_eval_extended_precision="
-        f"{bool(args.tail_eval_extended_precision)}"
-    )
+    print(f"tail_eval_extended_precision={bool(args.tail_eval_extended_precision)}")
     print(
         "direct_image_sum="
         f"block_size={direct_sum_source_block_size} "
@@ -2448,8 +2510,8 @@ def main() -> None:
         f"samples={int(args.periodicity_samples)} "
         f"eps={float(args.periodicity_eps):.3e} "
         f"fd_h={float(args.periodicity_fd_h):.3e} "
-        f"evaluator={str(args.periodicity_evaluator)} "
-        f"gauge={str(args.periodicity_gauge)} "
+        f"evaluator={args.periodicity_evaluator!s} "
+        f"gauge={args.periodicity_gauge!s} "
         f"translated_pairs={bool(args.periodicity_translated_pairs)}"
     )
     if bool(args.pde_far_reference):
@@ -2497,7 +2559,10 @@ def main() -> None:
         f"  hybrid(fmm-central + near + tail): rel_l2={err_fmm_rel:.3e} "
         f"linf={err_fmm_linf:.3e}"
     )
-    print("dipole-corrected (no reference fitting) error vs spectral periodic reference:")
+    print(
+        "dipole-corrected (no reference"
+        " fitting) error vs spectral periodic reference:"
+    )
     print(
         "  hybrid(fmm-central + near + tail): "
         f"rel_l2={err_fmm_dipole_rel:.3e} "
@@ -2548,18 +2613,21 @@ def main() -> None:
         )
         print(
             "tail-stage machine-precision gate: "
-            f"tol={tail_stage_tol:.1e} status={'PASS' if tail_stage_pass else 'FAIL'}"
+            f"tol={tail_stage_tol:.1e}"
+            f" status={'PASS' if tail_stage_pass else 'FAIL'}"
         )
     if tail_pde_rel is not None:
-        print("tail-only accuracy vs PDE-based non-central reference (periodic minus central+near):")
+        print(
+            "tail-only accuracy vs PDE-based"
+            " non-central reference (periodic minus central+near):"
+        )
         print(
             f"  rel_l2={tail_pde_rel:.3e} linf={tail_pde_linf:.3e} "
             f"abs_l2={tail_pde_l2:.3e} ref_l2={tail_pde_ref_l2:.3e}"
         )
         print("tail-only vs PDE far after zero-mean gauge alignment:")
         print(
-            f"  rel_l2={tail_pde_rel_zeromean:.3e} "
-            f"linf={tail_pde_linf_zeromean:.3e}"
+            f"  rel_l2={tail_pde_rel_zeromean:.3e} linf={tail_pde_linf_zeromean:.3e}"
         )
         print("tail-only vs PDE far after affine-fit gauge alignment:")
         print(
@@ -2571,7 +2639,9 @@ def main() -> None:
         )
         if pde_direct_far_rel is not None:
             print("PDE-based far reference vs direct far-image extrapolation:")
-            print(f"  rel_l2={pde_direct_far_rel:.3e} linf={pde_direct_far_linf:.3e}")
+            print(
+                f"  rel_l2={pde_direct_far_rel:.3e} linf={pde_direct_far_linf:.3e}"
+            )
             print("PDE far vs direct far after zero-mean gauge alignment:")
             print(
                 f"  rel_l2={pde_direct_far_rel_zeromean:.3e} "
@@ -2659,7 +2729,10 @@ def main() -> None:
         method = info.get("method", "n/a")
         elapsed = float(info.get("elapsed_s", 0.0))
         if method == "eta_regularized":
-            extra = f"fit_points={info.get('fit_points')} max_tail_chk={info.get('max_tail_check'):.3e}"
+            extra = (
+                f"fit_points={info.get('fit_points')}"
+                f" max_tail_chk={info.get('max_tail_check'):.3e}"
+            )
         elif method == "hard_richardson":
             extra = (
                 f"p={info.get('p')} final_r={info.get('final_r')} "

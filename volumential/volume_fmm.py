@@ -20,9 +20,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
-__doc__ = """
-.. autofunction:: drive_volume_fmm
-.. autofunction:: interpolate_volume_potential
+__doc__ = r"""Drive the volume FMM and interpolate its output.
+
+:func:`drive_volume_fmm` evaluates the volume potential over the internal box
+mesh; :func:`interpolate_volume_potential` carries those values to an
+arbitrary set of target points.  The interpolation is :math:`O(N \log N)`,
+but it is almost always indistinguishable from :math:`O(N)` in practice, since
+the geometry lookup takes a very small fraction of the total runtime.
 """
 
 import logging
@@ -44,13 +48,27 @@ except ImportError:
     except ImportError:
 
         class TimingRecorder:
+            """Stand-in for boxtree's recorder, when boxtree has none.
+
+            Reached only if neither ``boxtree.timing`` nor ``boxtree.fmm``
+            exports a ``TimingRecorder``.  It collects the per-stage timing
+            futures the volume FMM hands it and resolves them on demand,
+            which is all this module asks of the real one.
+            """
+
             def __init__(self):
                 self._futures = []
 
             def add(self, stage, future):
+                """Record *future* as the timing result of stage *stage*."""
                 self._futures.append((stage, future))
 
             def summarize(self):
+                """Resolve the recorded futures into a ``stage -> result`` map.
+
+                A stage whose future is ``None`` is left out, and one that is
+                already a value rather than a callable is taken as it stands.
+                """
                 summary = {}
                 for stage, future in self._futures:
                     if future is None:
@@ -67,6 +85,8 @@ from volumential.expansion_wrangler_fpnd import (
     FPNDSumpyExpansionWrangler,
 )
 from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
+from volumential.lagrange import barycentric_lagrange_weights
+from volumential.phase_profile import phase as _fmm_phase
 
 
 logger = logging.getLogger(__name__)
@@ -652,6 +672,7 @@ def _build_source_only_wrangler(traversal, wrangler, queue):
         "helmholtz_split_smooth_quad_order",
         "helmholtz_split_term_tables",
         "helmholtz_split_order1_legacy_subtraction",
+        "list4_upsampling",
     ):
         attr_value = getattr(wrangler, attr_name, None)
         if attr_value is None:
@@ -711,6 +732,14 @@ def drive_volume_fmm(
         potentials are reordered into user order before return).
 
     Returns the potentials computed by *expansion_wrangler*.
+
+    Each stage below runs inside a :func:`volumential.phase_profile.phase`
+    block, so a caller that activates a
+    :class:`volumential.phase_profile.PhaseProfile` gets per-phase wall
+    seconds for the solve.  The blocks are inert (one truthiness check)
+    when no profile is active, and a profiled solve synchronizes the
+    command queue at every phase boundary, so profiled totals must not be
+    quoted as unprofiled solve times.
     """
     wrangler = expansion_wrangler
     assert issubclass(type(wrangler), ExpansionWranglerInterface)
@@ -738,7 +767,9 @@ def drive_volume_fmm(
         field_name="src_func",
     )
 
-    assert (ns := len(src_weights)) == len(src_func)
+    ns = len(src_weights)
+    if ns != len(src_func):
+        raise ValueError("src_weights and src_func must have the same field count")
 
     list1_only = bool(kwargs.get("list1_only", False))
     auto_interpolate_targets = bool(kwargs.pop("auto_interpolate_targets", True))
@@ -780,7 +811,14 @@ def drive_volume_fmm(
         if queue is None:
             raise TypeError("unable to infer command queue for FMMLib wrangler")
 
-        traversal = traversal.get(queue)
+        if hasattr(traversal, "get"):
+            traversal = traversal.get(queue)
+        else:
+            from boxtree.array_context import (
+                PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
+            )
+
+            traversal = BoxtreePyOpenCLArrayContext(queue).to_numpy(traversal)
 
         if isinstance(src_weights[0], cl.array.Array):
             src_weights = obj_array_1d([sw.get(queue) for sw in src_weights])
@@ -865,9 +903,12 @@ def drive_volume_fmm(
     # {{{ Construct local multipoles
 
     logger.debug("construct local multipoles")
-    mpole_exps, timing_future = wrangler.form_multipoles(
-        traversal.level_start_source_box_nrs, traversal.source_boxes, src_weights
-    )
+    with _fmm_phase("far_form_multipoles"):
+        mpole_exps, timing_future = wrangler.form_multipoles(
+            traversal.level_start_source_box_nrs,
+            traversal.source_boxes,
+            src_weights,
+        )
     recorder.add("form_multipoles", timing_future)
 
     # }}}
@@ -875,11 +916,12 @@ def drive_volume_fmm(
     # {{{ Propagate multipoles upward
 
     logger.debug("propagate multipoles upward")
-    mpole_exps, timing_future = wrangler.coarsen_multipoles(
-        traversal.level_start_source_parent_box_nrs,
-        traversal.source_parent_boxes,
-        mpole_exps,
-    )
+    with _fmm_phase("far_coarsen_multipoles"):
+        mpole_exps, timing_future = wrangler.coarsen_multipoles(
+            traversal.level_start_source_parent_box_nrs,
+            traversal.source_parent_boxes,
+            mpole_exps,
+        )
     recorder.add("coarsen_multipoles", timing_future)
 
     # mpole_exps is called Phi in [1]
@@ -906,7 +948,9 @@ def drive_volume_fmm(
         p2p = P2P(
             wrangler.tree_indep.target_kernels,
             wrangler.tree_indep.exclude_self,
-            value_dtypes=[wrangler.dtype],
+            value_dtypes=(
+                [wrangler.dtype] * len(wrangler.tree_indep.target_kernels)
+            ),
         )
 
         p2p_extra_kwargs = {}
@@ -932,7 +976,7 @@ def drive_volume_fmm(
         if wrangler.tree_indep.exclude_self:
             p2p_kwargs["target_to_source"] = target_to_source
 
-        (ref_pot,) = p2p(
+        p2p_outputs = p2p(
             wrangler.tree_indep._setup_actx,
             traversal.tree.targets,
             traversal.tree.sources,
@@ -940,10 +984,14 @@ def drive_volume_fmm(
             **p2p_kwargs,
         )
 
-        if isinstance(wrangler, FPNDSumpyExpansionWrangler):
-            potentials = obj_array_1d([ref_pot])
+        if len(p2p_outputs) == 1:
+            (ref_pot,) = p2p_outputs
+            if isinstance(wrangler, FPNDSumpyExpansionWrangler):
+                potentials = obj_array_1d([ref_pot])
+            else:
+                potentials = ref_pot
         else:
-            potentials = ref_pot
+            potentials = obj_array_1d(list(p2p_outputs))
         _debug_nan_status("global_p2p", potentials)
 
         assert traversal.from_sep_close_smaller_starts is None
@@ -971,12 +1019,13 @@ def drive_volume_fmm(
     direct_timing_futures = []
     potentials = None
     for idx_s, field in enumerate(src_func):
-        field_potentials, timing_future = wrangler.eval_direct(
-            traversal.target_boxes,
-            traversal.neighbor_source_boxes_starts,
-            traversal.neighbor_source_boxes_lists,
-            field,
-        )
+        with _fmm_phase("nearfield_table_apply"):
+            field_potentials, timing_future = wrangler.eval_direct(
+                traversal.target_boxes,
+                traversal.neighbor_source_boxes_starts,
+                traversal.neighbor_source_boxes_lists,
+                field,
+            )
 
         if _contains_nonfinite(field_potentials):
             raise RuntimeError(
@@ -991,15 +1040,16 @@ def drive_volume_fmm(
             and getattr(wrangler, "helmholtz_split")
             and hasattr(wrangler, "eval_direct_helmholtz_split_correction")
         ):
-            correction, correction_timing_future = (
-                wrangler.eval_direct_helmholtz_split_correction(
-                    traversal.target_boxes,
-                    traversal.neighbor_source_boxes_starts,
-                    traversal.neighbor_source_boxes_lists,
-                    src_weights[idx_s],
-                    src_func=field,
+            with _fmm_phase("split_correction"):
+                correction, correction_timing_future = (
+                    wrangler.eval_direct_helmholtz_split_correction(
+                        traversal.target_boxes,
+                        traversal.neighbor_source_boxes_starts,
+                        traversal.neighbor_source_boxes_lists,
+                        src_weights[idx_s],
+                        src_func=field,
+                    )
                 )
-            )
             if correction_timing_future is not None:
                 direct_timing_futures.append(correction_timing_future)
             correction = _coerce_obj_array_like(correction, field_potentials, queue)
@@ -1055,13 +1105,14 @@ def drive_volume_fmm(
     # {{{ Translate separated siblings' ("list 2") mpoles to local
 
     logger.debug("translate separated siblings' ('list 2') mpoles to local")
-    local_exps, timing_future = wrangler.multipole_to_local(
-        traversal.level_start_target_or_target_parent_box_nrs,
-        traversal.target_or_target_parent_boxes,
-        traversal.from_sep_siblings_starts,
-        traversal.from_sep_siblings_lists,
-        mpole_exps,
-    )
+    with _fmm_phase("far_multipole_to_local"):
+        local_exps, timing_future = wrangler.multipole_to_local(
+            traversal.level_start_target_or_target_parent_box_nrs,
+            traversal.target_or_target_parent_boxes,
+            traversal.from_sep_siblings_starts,
+            traversal.from_sep_siblings_lists,
+            mpole_exps,
+        )
     _debug_nan_status("local_exps_after_m2l", local_exps[0])
     recorder.add("multipole_to_local", timing_future)
 
@@ -1076,11 +1127,12 @@ def drive_volume_fmm(
     # (the point of aiming this stage at particles is specifically to keep its
     # contribution *out* of the downward-propagating local expansions)
 
-    mpole_result, timing_future = wrangler.eval_multipoles(
-        traversal.target_boxes_sep_smaller_by_source_level,
-        traversal.from_sep_smaller_by_level,
-        mpole_exps,
-    )
+    with _fmm_phase("far_eval_multipoles"):
+        mpole_result, timing_future = wrangler.eval_multipoles(
+            traversal.target_boxes_sep_smaller_by_source_level,
+            traversal.from_sep_smaller_by_level,
+            mpole_exps,
+        )
     _debug_nan_status("mpole_result", mpole_result[0])
     recorder.add("eval_multipoles", timing_future)
 
@@ -1106,13 +1158,14 @@ def drive_volume_fmm(
 
     logger.debug("form locals for separated bigger source boxes ('list 4 far')")
 
-    local_result, timing_future = wrangler.form_locals(
-        traversal.level_start_target_or_target_parent_box_nrs,
-        traversal.target_or_target_parent_boxes,
-        traversal.from_sep_bigger_starts,
-        traversal.from_sep_bigger_lists,
-        src_weights,
-    )
+    with _fmm_phase("far_form_locals"):
+        local_result, timing_future = wrangler.form_locals(
+            traversal.level_start_target_or_target_parent_box_nrs,
+            traversal.target_or_target_parent_boxes,
+            traversal.from_sep_bigger_starts,
+            traversal.from_sep_bigger_lists,
+            src_weights,
+        )
     _debug_nan_status("local_result", local_result[0])
 
     recorder.add("form_locals", timing_future)
@@ -1137,11 +1190,12 @@ def drive_volume_fmm(
     logger.debug("propagate local_exps downward")
     # import numpy.linalg as la
 
-    local_exps, timing_future = wrangler.refine_locals(
-        traversal.level_start_target_or_target_parent_box_nrs,
-        traversal.target_or_target_parent_boxes,
-        local_exps,
-    )
+    with _fmm_phase("far_refine_locals"):
+        local_exps, timing_future = wrangler.refine_locals(
+            traversal.level_start_target_or_target_parent_box_nrs,
+            traversal.target_or_target_parent_boxes,
+            local_exps,
+        )
     _debug_nan_status("local_exps_after_refine", local_exps[0])
 
     recorder.add("refine_locals", timing_future)
@@ -1152,9 +1206,12 @@ def drive_volume_fmm(
 
     logger.debug("evaluate locals")
 
-    local_result, timing_future = wrangler.eval_locals(
-        traversal.level_start_target_box_nrs, traversal.target_boxes, local_exps
-    )
+    with _fmm_phase("far_eval_locals"):
+        local_result, timing_future = wrangler.eval_locals(
+            traversal.level_start_target_box_nrs,
+            traversal.target_boxes,
+            local_exps,
+        )
     _debug_nan_status("local_eval", local_result[0])
 
     recorder.add("eval_locals", timing_future)
@@ -1189,26 +1246,24 @@ def drive_volume_fmm(
 
 
 def compute_barycentric_lagrange_params(q_order):
+    """1D interpolation nodes and barycentric weights for a box of *q_order*.
 
+    The nodes are the *q_order* Gauss-Legendre points mapped from
+    :math:`[-1, 1]` to the box-local :math:`[0, 1]`, which is where the volume
+    FMM places quadrature nodes inside a leaf; the weights are the barycentric
+    Lagrange weights of those nodes.  A single node needs no weight, so
+    ``q_order == 1`` returns a trivial one.
+    """
     # 1d quad points and weights
     q_points_1d, q_weights_1d = np.polynomial.legendre.leggauss(q_order)
     q_points_1d = (q_points_1d + 1) * 0.5
     q_weights_1d *= 0.5
 
+    q_points_1d = np.asarray(q_points_1d, dtype=np.float64)
     if q_order == 1:
-        return (
-            np.asarray(q_points_1d, dtype=np.float64),
-            np.ones(1, dtype=np.float64),
-        )
+        return q_points_1d, np.ones(1, dtype=np.float64)
 
-    # interpolation weights for barycentric Lagrange interpolation
-    from scipy.interpolate import BarycentricInterpolator as Interpolator
-
-    interp = Interpolator(xi=q_points_1d, yi=None)
-    interp_weights = interp.wi
-    interp_points = interp.xi
-
-    return (interp_points, interp_weights)
+    return q_points_1d, barycentric_lagrange_weights(q_points_1d)
 
 
 def _infer_tree_local_interp_points_1d(tree, traversal, q_order, queue):
@@ -1522,11 +1577,8 @@ def interpolate_volume_potential(
         blpoints = np.asarray(interp_points_1d, dtype=np.float64)
         blweights = np.ones(1, dtype=np.float64)
     else:
-        from scipy.interpolate import BarycentricInterpolator as Interpolator
-
-        interp = Interpolator(xi=interp_points_1d, yi=None)
-        blpoints = interp.xi
-        blweights = interp.wi
+        blpoints = np.asarray(interp_points_1d, dtype=np.float64)
+        blweights = barycentric_lagrange_weights(blpoints)
     blpoints = cl.array.to_device(queue, blpoints)
     blweights = cl.array.to_device(queue, blweights)
     use_mode_to_source_ids = bool(kwargs.pop("use_mode_to_source_ids", False))
