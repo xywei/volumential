@@ -1,0 +1,111 @@
+"""Independent identities for the scalar kernel blocks available to Duffy and Sumpy."""
+
+from itertools import product
+from math import pi
+
+import numpy as np
+import pytest
+
+from volumential import free_space_kernels as op
+from volumential.nearfield_potential_table import (
+    _kernel_symmetry_meta,
+    sumpy_kernel_to_lambda,
+)
+
+
+def evaluate(kernel, d):
+    return sumpy_kernel_to_lambda(kernel)(*d)
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("family", ["stokes", "elasticity"])
+def test_stress_is_the_constitutive_derivative(dim, family):
+    """Check target traction and force index against differentiated displacement."""
+    lam, mu = 1.3, 0.9
+    args = {"mu": mu}
+    if family == "elasticity":
+        args["lame_lambda"] = lam
+    velocity = op.kelvin_displacement if family == "elasticity" else op.stokes_velocity
+    x = np.array([0.42, -0.76, 1.12][:dim])
+    eps = 2e-5
+    for k in range(dim):
+        grad = np.zeros((dim, dim))
+        for i in range(dim):
+            value = sumpy_kernel_to_lambda(velocity(dim, i, k, **args))
+            for j, delta in enumerate(eps*np.eye(dim)):
+                grad[i, j] = (value(*(x+delta)) - value(*(x-delta))) / (2*eps)
+        if family == "elasticity":
+            hydro = lam*np.trace(grad)
+        else:
+            assert abs(np.trace(grad)) < 1.e-9
+            hydro = -evaluate(op.stokes_pressure(dim, k), x)
+        stress = hydro*np.eye(dim) + mu*(grad+grad.T)
+        for i, j in product(range(dim), repeat=2):
+            kernel = (op.kelvin_stress(dim, i, j, k, **args)
+                      if family == "elasticity" else op.stokes_stress(dim, i, j, k))
+            assert evaluate(kernel, x) == pytest.approx(stress[i, j], abs=2.e-9)
+
+
+def test_biot_savart_reference_for_random_current_elements():
+    rng = np.random.default_rng(81490)
+    d = rng.normal(size=(3, 19))
+    currents = rng.normal(size=d.shape)
+    actual = np.array([
+        sum(np.sum(evaluate(op.biot_savart(i, j), d)*currents[j]) for j in range(3))
+        for i in range(3)
+    ])
+    reference = np.sum(np.cross(currents.T, d.T).T / np.linalg.norm(d, axis=0)**3,
+                       axis=1)/(4*pi)
+    np.testing.assert_allclose(actual, reference, atol=1.e-14)
+
+
+def test_maxwell_curl_matches_curl_of_vector_potential():
+    x = np.array([.41, -.72, 1.03])
+    k = 1.2+0.3j
+    eps = 1.e-5
+    for i, j in product(range(3), repeat=2):
+        axis1, axis2 = (i+1) % 3, (i+2) % 3
+        curl = 0.j
+        for a, b, sign in [(axis1, axis2, 1), (axis2, axis1, -1)]:
+            value = sumpy_kernel_to_lambda(op.maxwell_vector_potential(b, j, wave_number=k))
+            delta = eps*np.eye(3)[a]
+            curl += sign*(value(*(x+delta)) - value(*(x-delta))) / (2*eps)
+        np.testing.assert_allclose(evaluate(op.maxwell_curl(i, j, wave_number=k), x),
+                                   curl, atol=1.e-10)
+
+
+def test_radial_bases_and_gaussian_mixture():
+    d = np.array([[0., 0.65, -0.23], [0., -.42, 1.72]])
+    t = 0.7*np.linalg.norm(d, axis=0)
+    tps = np.zeros_like(t)
+    tps[1:] = t[1:]**2*np.log(t[1:])
+    for name, ref in [("gaussian",np.exp(-t**2)), ("multiquadric",np.sqrt(1+t*t)),
+                      ("inverse-multiquadric",1/np.sqrt(1+t*t)), ("thin-plate-spline",tps)]:
+        np.testing.assert_allclose(evaluate(op.radial_basis(2, name, epsilon=0.7),d),ref)
+    r2 = np.sum(d*d, axis=0)
+    kernel = op.sum_of_gaussians(2, [1.3, -0.4], [2., .5])
+    np.testing.assert_allclose(evaluate(kernel, d), 1.3*np.exp(-2*r2)-.4*np.exp(-.5*r2))
+
+
+def test_symmetry_of_fixed_component_rejects_axis_exchange():
+    kernel = op.stokes_velocity(3, 0, 1)
+    allowed, sign = _kernel_symmetry_meta(kernel)
+    assert not allowed((1, 1, 1), (2, 1, 0))
+    x = np.array([.4, .6, .8])
+    for reflection in product((-1, 1), repeat=3):
+        assert allowed(reflection, (0, 1, 2))
+        assert evaluate(kernel, x*reflection) == pytest.approx(
+            sign(reflection, (0, 1, 2))*evaluate(kernel,x))
+
+
+def test_biharmonic_alias_and_invalid_inputs(tmp_path):
+    from volumential.table_manager import NearFieldInteractionTableManager
+    with NearFieldInteractionTableManager(str(tmp_path/"tables.sqlite"), 1) as mgr:
+        assert mgr.get_kernel_function(3,"Biharmonic")(.0,.0,2.) == pytest.approx(-2/(8*pi))
+        assert mgr.get_kernel_function(2,"Biharmonic")(2.,0.) == pytest.approx(4*np.log(2)/(8*pi))
+    with pytest.raises(ValueError, match="indices"):
+        op.stokes_velocity(2, -1, 0)
+    with pytest.raises(ValueError, match="bulk modulus"):
+        op.kelvin_displacement(3, 0, 1, lame_lambda=-2)
+    with pytest.raises(ValueError):
+        op.sum_of_gaussians(2, [1., 2.], [.5])
