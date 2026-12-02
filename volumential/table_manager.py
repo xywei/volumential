@@ -50,6 +50,7 @@ from volumential.nearfield_potential_table import (
     NearFieldInteractionTable,
     _duffy_fallback_is_disabled,
     _real_points,
+    _require_integrable_duffy_kernel,
 )
 
 
@@ -2154,6 +2155,8 @@ class NearFieldInteractionTableManager:
         t_kwargs_load_start = time.perf_counter()
         loaded_kwargs = self._load_record_kwargs(table_request)
 
+        if stored_build_method != EXTERNAL_TABLE_BUILD_METHOD:
+            _require_integrable_duffy_kernel(kernel_bundle.sumpy_kernel)
         if (stored_build_method != EXTERNAL_TABLE_BUILD_METHOD
                 and _uses_screened_derivative_table(kernel_bundle.sumpy_kernel)
                 and loaded_kwargs.get("screened_derivative_version") != 1):

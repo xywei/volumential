@@ -66,3 +66,17 @@ def test_screened_derivative_cache_rebuilds_pre_fix_tables(tmp_path):
         mgr.datafile.commit()
         _, rebuilt = mgr.get_table(*args, **options)
         assert rebuilt
+
+
+@pytest.mark.parametrize("kernel_name", ["LaplaceKernel", "HelmholtzKernel", "YukawaKernel"])
+def test_mixed_singular_self_requires_regularized_input(kernel_name):
+    import numpy as np
+    import sumpy.kernel as sk
+    from volumential.nearfield_potential_table import NearFieldInteractionTable
+
+    base = getattr(sk, kernel_name)(2)
+    op = sk.AxisTargetDerivative(0, sk.AxisSourceDerivative(1, base))
+    table = NearFieldInteractionTable(
+        1, dim=2, sumpy_kernel=op, precomputed_q_points=np.array([[.5, .5]]))
+    with pytest.raises(ValueError, match="distributional finite-part"):
+        table.build_table()

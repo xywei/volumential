@@ -48,8 +48,9 @@ Current Support Matrix
      - Laplace 2D/3D
      - Supported for axis derivatives.
      - Supported for axis derivatives and fixed directional source derivatives.
-     - Supported when the represented derivative kernel can be constructed and
-       the symmetry action has sign/component metadata.
+     - Mixed source/target Laplace derivatives require a regularized external
+       table for their hypersingular self entries. Ordinary Duffy quadrature
+       rejects these entries.
      - Regression tests cover orbit reconstruction, sign metadata, mixed
        full/reduced-table guards, and derivative payload reconstruction.
    * - Near-field table generation
@@ -187,8 +188,35 @@ With a Laplace or Helmholtz kernel, the FMMLIB wrangler returns the requested
 scalar or target-gradient components in the order of the output kernels.
 A single derivative returns one array. A directional source derivative
 with a target gradient evaluates the dipole field gradient. A regression
-checks the complete 2D Laplace far-field solve for charges, dipoles and mixed
-dipole gradients against independent sums on separated source and target
-regions, including a noncanonical three-component output ordering. For
+checks 2D and 3D Laplace and Helmholtz far-field solves against independent
+charge, dipole and dipole-gradient sums on separated source and target regions.
+The Helmholtz cases use distinct source/target coordinates. The tests include
+a noncanonical three-component output ordering. For
 overlapping source and target support, the singular mixed-derivative
 self interaction additionally requires an appropriate list-1 prescription.
+
+.. list-table:: Backend and kernel boundaries
+   :header-rows: 1
+
+   * - Backend
+     - Kernels
+     - Source and target derivative contract
+   * - FMMLIB
+     - 2D/3D Laplace and Helmholtz
+     - An outer axis target derivative selects a gradient component; an inner
+       directional source derivative supplies the dipole. Use a unit
+       direction for an axis source derivative.
+   * - Sumpy split
+     - Helmholtz and Yukawa
+     - Individual axis target and axis/directional source derivatives are
+       supported on the tested split paths. Mixed split wrapper chains are
+       explicitly rejected.
+   * - Duffy tables
+     - Laplace, Helmholtz and Yukawa
+     - First source or target derivatives are locally integrable. A mixed
+       derivative has a hypersingular self entry. Supply its finite-part
+       convention through a registered external table.
+   * - Duffy tables
+     - Fixed-coefficient 2D Cahn–Hilliard
+     - The named kernel, its Laplacian and their axis target gradients are
+       available. FMMLIB has no Cahn–Hilliard far-field implementation.
