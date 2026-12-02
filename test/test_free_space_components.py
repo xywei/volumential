@@ -202,3 +202,22 @@ def test_stokes_random_point_cloud_direct_sum():
         expected = -np.sum(forces/r + d*projection/r**3, axis=1)/(8*pi*mu)
         np.testing.assert_allclose(velocity, expected, atol=1e-14)
         assert pressure == pytest.approx(-np.sum(projection/r**3)/(4*pi), abs=1e-14)
+
+
+def test_stokes_off_diagonal_table_and_reflected_sign(tmp_path):
+    from _opencl_test_utils import create_table_build_queue_or_skip
+    from volumential.table_manager import NearFieldInteractionTableManager
+
+    queue = create_table_build_queue_or_skip()
+    mu = 1.4
+    kernel = op.stokes_velocity(2, 0, 1, mu=mu)
+    with NearFieldInteractionTableManager(str(tmp_path/"tensor.sqlite"), 1) as mgr:
+        table, _ = mgr.get_table(2, repr(kernel), 1, sumpy_knl=kernel, queue=queue)
+        nodes, weights = np.polynomial.legendre.leggauss(24)
+        x, y = np.meshgrid((1+nodes)/2, (1+nodes)/2)
+        for vector in ([4, 4], [-4, 4]):
+            case = table.case_indices[table.case_encode(vector)]
+            target = table.find_target_point(0, case)
+            dx, dy = target[0]-x, target[1]-y
+            expected = -np.sum(np.outer(weights, weights)*dx*dy/(dx*dx+dy*dy))/(16*pi*mu)
+            assert table.get_entry_data(case * table.n_pairs) == pytest.approx(expected, rel=1e-11)

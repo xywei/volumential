@@ -51,3 +51,36 @@ from its boundary values and derivatives. Elastic reciprocity recovers an
 affine displacement from independently prescribed displacement and traction.
 Additional physical references are the axial field of a circular current
 loop and velocity and pressure from a random cloud of 3D point forces.
+
+## Direct-sum and Gaussian-mixture measurements
+
+Run `python scripts/benchmark_free_space_components.py` to reproduce the
+two point-kernel studies. The following run used Python 3.13, NumPy 2.5.1
+and one host CPU thread, with arrays in double precision. Each warm time is
+the median of three repeats after the first evaluation. These measurements
+cover only the point kernels; volume-FMM setup, traversal and table timings
+are separate quantities.
+
+The Stokes study evaluates all three velocity components and pressure for
+N sources and N targets. The independent reference uses vector dot products.
+Construction of the twelve scalar callables took 1.48 s.
+
+| N | First (ms) | Warm (ms) | Velocity relative L2 | Pressure relative L2 |
+|---:|---:|---:|---:|---:|
+| 64 | 3.67 | 3.40 | 3.29e-15 | 2.34e-16 |
+| 128 | 10.81 | 9.75 | 3.24e-15 | 1.33e-16 |
+| 256 | 35.13 | 34.72 | 3.28e-15 | 2.99e-16 |
+| 512 | 133.96 | 135.64 | 3.28e-15 | 4.79e-16 |
+
+For the Gaussian study, write 1/r as the integral of
+$(2/\sqrt{\pi})\exp(-r^2 t^2)$ over positive t. Truncate at t=12, approximate
+the integral with Gauss–Legendre nodes, and evaluate the resulting mixture at
+8,192 geometrically spaced radii from 0.5 to 2. These errors
+apply to this interval and quadrature rule.
+
+| Terms | Construct callable (ms) | First (ms) | Warm (ms) | Max relative error |
+|---:|---:|---:|---:|---:|
+| 4 | 80.57 | 0.54 | 0.51 | 7.07e-1 |
+| 8 | 75.16 | 1.04 | 1.04 | 1.00e-1 |
+| 16 | 149.88 | 2.13 | 2.08 | 7.49e-4 |
+| 32 | 305.24 | 4.11 | 4.07 | 5.33e-9 |

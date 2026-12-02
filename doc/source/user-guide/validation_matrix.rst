@@ -99,7 +99,7 @@ Current Capability Matrix
      - Real
      - Direct expression checks and a Gaussian table entry compared to the exact
        integral over the unit square.
-     - Full volume-FMM convergence and timing as mixture size increases remain open.
+     - The pointwise mixture accuracy–runtime study varies 4–32 terms; full volume-FMM convergence remains open.
    * - Periodic or hybrid boundary paths
      - Planned or experimental
      - Periodic-tail and hybrid validation workflows
