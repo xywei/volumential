@@ -513,13 +513,7 @@ def _check_list4_far_field(dim, q_order, bounds, *, far_field, make_wrangler,
     assert plain_error > 30 * upsampled_error
 
 
-@pytest.mark.parametrize(("dim", "q_order", "fmm_order", "bounds"), LIST4_CASES)
-def test_list4_far_field_integrates_the_interpolant(
-    ctx_factory, dim, q_order, fmm_order, bounds
-):
-    """By default the List 4 far field is the exact integral of each source
-    box's interpolant, up to the upsampled rule's error; with
-    ``list4_upsampling=1`` it is the point sum over the box's nodes."""
+def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
@@ -528,7 +522,6 @@ def test_list4_far_field_integrates_the_interpolant(
         FPNDTreeIndependentDataForWrangler,
     )
 
-    ctx = ctx_factory()
     queue = cl.CommandQueue(ctx)
     q_points, q_weights, tree, trav = _split_twice_geometry(ctx, queue, dim, q_order)
     assert len(trav.from_sep_bigger_lists) > 0
@@ -555,6 +548,20 @@ def test_list4_far_field_integrates_the_interpolant(
             **kwargs,
         )
 
+    return queue, q_points, q_weights, tree, trav, make_wrangler
+
+
+@pytest.mark.parametrize(("dim", "q_order", "fmm_order", "bounds"), LIST4_CASES)
+def test_list4_far_field_integrates_the_interpolant(
+    ctx_factory, dim, q_order, fmm_order, bounds
+):
+    """By default the List 4 far field is the exact integral of each source
+    box's interpolant, up to the upsampled rule's error; with
+    ``list4_upsampling=1`` it is the point sum over the box's nodes."""
+    queue, q_points, q_weights, tree, trav, make_wrangler = _sumpy_list4_setup(
+        ctx_factory(), dim, q_order, fmm_order
+    )
+
     user_nodes = np.array([q_points[i].get(queue) for i in range(dim)])
     user_weights = _density(user_nodes) * q_weights.get(queue)
     weights = make_wrangler().reorder_sources(
@@ -571,6 +578,30 @@ def test_list4_far_field_integrates_the_interpolant(
 
     _check_list4_far_field(dim, q_order, bounds, far_field=far_field,
                            make_wrangler=make_wrangler, exact=exact, point=point)
+
+
+def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory):
+    queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(
+        ctx_factory(), 3, 2, 2
+    )
+    direct = make_wrangler(list4_upsampling=1.5)
+    cached = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
+    rng = np.random.default_rng(387)
+    previous = None
+    for _ in range(2):
+        strength = cl.array.to_device(queue, rng.normal(size=tree.nsources))
+        weights = obj_array_1d([strength])
+        args = (trav.level_start_target_or_target_parent_box_nrs,
+                trav.target_or_target_parent_boxes, trav.from_sep_bigger_starts,
+                trav.from_sep_bigger_lists, weights)
+        expected, _ = direct.form_locals(*args)
+        actual, _ = cached.form_locals(*args)
+        np.testing.assert_allclose(
+            actual.get(), expected.get(), rtol=2e-12, atol=2e-12
+        )
+        if previous is not None:
+            assert previous is cached._list4_geometry_cache
+        previous = cached._list4_geometry_cache
 
 
 @pytest.mark.parametrize(("dim", "q_order", "fmm_order", "bounds"), LIST4_CASES)
