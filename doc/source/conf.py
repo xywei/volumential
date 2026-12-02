@@ -208,7 +208,12 @@ intersphinx_mapping = {
     "pytential": ("https://documen.tician.de/pytential", None),
     "python": ("https://docs.python.org/3", None),
     "pytools": ("https://documen.tician.de/pytools", None),
-    "scipy": ("https://docs.scipy.org/doc/scipy", None),
+    # The official SciPy inventory is occasionally unreachable from CI.
+    # Refresh the checked-in objects.inv from this release URL when bumping.
+    "scipy": (
+        "https://docs.scipy.org/doc/scipy-1.17.0",
+        "../inventories/scipy-1.17.0.inv",
+    ),
     "sumpy": ("https://documen.tician.de/sumpy", None),
 }
 
