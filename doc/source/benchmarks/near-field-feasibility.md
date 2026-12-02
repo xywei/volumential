@@ -23,6 +23,8 @@ absolute errors divided by the peak reference magnitude in the validation set.
 | 3 | 5 | 3375 | .0398 | .00466 | .00466 |
 | 3 | 8 | 13824 | .0166 | .000537 | .000537 |
 
+![Maximum normalized errors decrease as the number of coefficients increases. All six piecewise cases exceed the accuracy target.](shell-fit-errors.png)
+
 Splitting at the interfaces improved the best maximum error by factors of
 43 and 31 respectively. Even the constant-density case missed $10^{-6}$
 in both dimensions. These figures describe one density. Additional source
@@ -59,4 +61,4 @@ describe the discretized matrices at those quadrature orders.
 At these orders an independent low-rank block representation costs more
 than the existing ORBIT scalar payload, even before indexing. The experiment
 provides no memory-based reason to build a List-1 backend for these cases.
-Higher orders and shared bases across blocks remain separate questions.
+For a square block with side $N=q^d$, applying factors requires approximately $4Nr$ real floating-point operations per column, compared with $2N^2$ for a real dense matrix-vector product. The same rank threshold $r<N/2$ controls both scalar storage and this arithmetic comparison. A fused implementation would also need to account for intermediate traffic and launch overhead. Higher orders and shared bases across blocks remain separate questions.
