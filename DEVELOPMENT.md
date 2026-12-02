@@ -454,6 +454,26 @@ not, and the pins above are direct references because `pytential` has no
 installable release there and `sumpy`, `boxtree`, `meshmode` and
 `arraycontext` only years-old ones (#211).
 
+To check whether the upstream releases can now resolve, run this preflight
+from a clean environment with uv configured for public PyPI only:
+
+```bash
+set -o pipefail
+uv run --script scripts/pypi_candidate_requirements.py --extra test --extra fmmlib |
+    uv pip compile --no-config --default-index https://pypi.org/simple --refresh \
+        --python-version 3.12 - -o /tmp/volumential-pypi-candidate.txt
+```
+
+The helper substitutes registry names for the direct Git pins in the core
+and selected extras. The resolver then applies the actual transitive
+constraints, independently of the development lock. A missing package such
+as `pytential` stops the command. After a successful resolution, install the
+candidate requirements into a fresh environment with the OpenCL runtime,
+install this checkout there with `uv pip install --no-deps .`, and run the
+Linux test suite. This separates availability on PyPI from API compatibility.
+The GitHub release workflow continues to use the tested Git pins until a
+registry-only distribution passes these checks.
+
 To release:
 
 1. Choose the version: a calendar version like the `inducer` packages use,
