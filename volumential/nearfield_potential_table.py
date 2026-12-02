@@ -167,6 +167,8 @@ def kernel_global_scaling_const_to_pymbolic(kernel):
     expr = kernel.get_global_scaling_const()
 
     value = _symbolic_constant_as_number(expr)
+    if isinstance(value, complex):
+        return np.complex128(value)  # Loopy requires a sized complex literal.
     if value is not None:
         return value
 
@@ -1126,11 +1128,11 @@ def sumpy_kernel_to_lambda(sknl, fallback_dim=None, parameter_values=None):
 
     import scipy.special as sp
 
-    def _hankel1(order, arg, *unused):
-        return sp.hankel1(order, arg)
+    def _hankel1(order, arg, nderivs=0):
+        return sp.h1vp(order, arg, n=nderivs)
 
-    def _besselk(order, arg, *unused):
-        return sp.kv(order, arg)
+    def _besselk(order, arg, nderivs=0):
+        return sp.kvp(order, arg, n=nderivs)
 
     dim = _sumpy_kernel_dim(sknl, fallback_dim=fallback_dim)
     var_name_prefix = "x"

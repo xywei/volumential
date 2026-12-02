@@ -121,3 +121,10 @@ component axis must exist in the requested dimension. The fixed-coefficient
 Cahn–Hilliard kernel and its Laplacian are two-dimensional and provide
 ``-Dx`` and ``-Dy``. These aliases select the near-field operator. Consult
 the backend rows above when pairing the table with a far-field wrangler.
+
+For fixed Cahn–Hilliard coefficients, the 2D Laplacian and its gradient
+are also available with the locked Sumpy release. Tests compare the
+pointwise expressions against modified Bessel functions and an off-box
+OpenCL table entry against independent tensor quadrature. Existing local
+2D screened derivative tables without the corrected derivative version
+are recomputed on the next table-manager lookup.
