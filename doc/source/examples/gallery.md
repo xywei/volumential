@@ -45,9 +45,10 @@ python doc/tools/render_gallery.py laplace2d \
     --pyopencl-ctx portable:0 --full
 ```
 
-+++
+:::{card-footer}
 {doc}`../getting-started/first-volume-potential` builds this run step by
 step, with the tree the FMM used.
+:::
 :::::
 
 :::::{card} Adaptive refinement: nodes where the source needs them
@@ -105,8 +106,9 @@ python doc/tools/render_gallery.py laplace2d-adaptive \
     --pyopencl-ctx portable:0 --full
 ```
 
-+++
+:::{card-footer}
 The example and its refinement rule: {ref}`laplace2d-adaptive-example`.
+:::
 :::::
 
 :::::{card} Poisson 3-D: where the error lives
@@ -154,10 +156,11 @@ python doc/tools/render_gallery.py poisson3d \
     --pyopencl-ctx portable:0 --full
 ```
 
-+++
+:::{card-footer}
 The example: {ref}`poisson3d-example`. Its notebook,
 {doc}`notebooks/poisson3d_volumential`, adds an interactive isosurface view
 when Plotly is installed.
+:::
 :::::
 
 :::::{card} Helmholtz 2-D: branched flow
@@ -204,8 +207,9 @@ python doc/tools/render_gallery.py branched-flow \
     --pyopencl-ctx portable:0 --full
 ```
 
-+++
+:::{card-footer}
 Run command, smoke mode and cost warning: {ref}`branched-flow-example`.
+:::
 :::::
 
 :::::{card} Near field and far field (schematic)
@@ -239,8 +243,9 @@ The diagram is drawn by hand and edited directly in
 
 ::::
 
-+++
+:::{card-footer}
 {doc}`../user-guide/near-field-anatomy`
+:::
 :::::
 
 :::::{card} Poisson 2-D: a starfish domain with AMR
@@ -255,8 +260,9 @@ Run the notebook to see them. For an adaptive tree and what it buys over a
 uniform one, see the adaptive refinement card above, a smaller problem: a
 source in the square, with no boundary to fit.
 
-+++
+:::{card-footer}
 {doc}`notebooks/poisson2d_pytential_volumential`
+:::
 :::::
 
 ## Which example should I copy?
