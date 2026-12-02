@@ -1389,7 +1389,7 @@ class FPNDSumpyExpansionWrangler(
             ):
                 groups = build_geometry_groups(
                     self, upsampled, target_or_target_parent_boxes, starts, lists,
-                    self._actx.to_numpy(level_start_target_or_target_parent_box_nrs),
+                    level_starts=self._actx.to_numpy(level_start_target_or_target_parent_box_nrs),
                 )
                 self._list4_geometry_cache = arrays, groups
             weights, = src_weights
