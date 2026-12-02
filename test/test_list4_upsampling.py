@@ -595,7 +595,11 @@ def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory):
                 trav.target_or_target_parent_boxes, trav.from_sep_bigger_starts,
                 trav.from_sep_bigger_lists, weights)
         expected, _ = direct.form_locals(*args)
-        actual, _ = cached.form_locals(*args)
+        # Exercise a noncontiguous caller-owned strength vector with an offset.
+        padded = np.zeros(2 * tree.nsources)
+        padded[1::2] = strength.get()
+        view = cl.array.to_device(queue, padded)[1::2]
+        actual, _ = cached.form_locals(*args[:-1], obj_array_1d([view]))
         np.testing.assert_allclose(
             actual.get(), expected.get(), rtol=2e-12, atol=2e-12
         )

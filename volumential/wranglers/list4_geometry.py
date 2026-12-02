@@ -29,7 +29,7 @@ def _apply_program(context):
         """
         #pragma OPENCL EXTENSION cl_khr_fp64 : enable
         __kernel void apply(__global double *out, __global const double *weights,
-                long weight_offset, __global const long *gather,
+                long weight_offset, long weight_stride, __global const long *gather,
                 __global const long *offsets, __global const long *starts,
                 __global const long *matrix_ids, __global const long *source_rows,
                 __global const double *matrices, long ncoeff, long ncoarse)
@@ -41,7 +41,7 @@ def _apply_program(context):
                 long m = (matrix_ids[pair] * ncoeff + k) * ncoarse;
                 long g = source_rows[pair] * ncoarse;
                 for (long c = 0; c < ncoarse; ++c)
-                    sum += matrices[m+c] * weights[weight_offset+gather[g+c]];
+                    sum += matrices[m+c] * weights[weight_offset + weight_stride*gather[g+c]];
             }
             out[offsets[row]+k] = sum;
         }
@@ -169,6 +169,7 @@ def apply_geometry_groups(wrangler, groups, strengths):
             result.data,
             weights.base_data,
             np.int64(weights.offset // weights.dtype.itemsize),
+            np.int64(weights.strides[0] // weights.dtype.itemsize),
             *(a.data for a in arrays),
             np.int64(ncoeff),
             np.int64(ncoarse),
