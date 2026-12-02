@@ -86,12 +86,20 @@ Current Capability Matrix
      - Existing regression tests preserve table-manager and legacy cache
        behavior.
      - Not yet represented in a unified numerical validation matrix.
-   * - Matrix/vector PDE kernel families
-     - Planned
-     - Planned vector/tensor modes
-     - Planned matrix-valued outputs
-     - Tracked by kernel roadmap issues.
-     - Not part of the current M1 validation closure.
+   * - Stokes and Kelvin components, Biot–Savart, and Maxwell blocks
+     - 2D/3D Stokes and plane-strain/3D Kelvin; 3D Biot–Savart and Maxwell
+     - Scalar Cartesian components, including Stokes/Kelvin stress and Maxwell curl
+     - Real static kernels and complex outgoing Maxwell potentials
+     - Constitutive finite differences, direct cross products and vector-potential
+       curl comparisons in ``test_free_space_components.py``.
+     - Full volume-FMM convergence and backend timings remain open.
+   * - Radial basis functions and signed Gaussian mixtures
+     - 2D, 3D
+     - Scalar kernels with fixed shape and mixture parameters
+     - Real
+     - Direct expression checks and a Gaussian table entry compared to the exact
+       integral over the unit square.
+     - Full volume-FMM convergence and timing as mixture size increases remain open.
    * - Periodic or hybrid boundary paths
      - Planned or experimental
      - Periodic-tail and hybrid validation workflows
