@@ -1,10 +1,9 @@
 Periodic Tail Hybrid Experiment (2D)
 ====================================
 
-This page documents the periodic Laplace hybrid workflow implemented in:
-
-- ``examples/periodic_tail_hybrid_experiment.py``
-- ``examples/periodic_tail_hybrid_sweep.py``
+Use ``examples/periodic_tail_hybrid_experiment.py`` to evaluate the periodic
+2D Laplace potential of a neutral source and compare the solution with a
+spectral reference.
 
 Problem Setup
 -------------
@@ -236,14 +235,6 @@ Optional compensated/block accumulation controls:
 
 These are for sensitivity studies and can increase runtime substantially.
 
-Current Practical Accuracy Floor
---------------------------------
-
-In current float64 runs, increasing ``nlevels`` improves gauge-aligned errors
-strongly at first, then levels off near a few :math:`10^{-12}` for the tested
-setup. This is acceptable for current validation goals and serves as a
-reasonable stopping point before broader cleanup and 3D extension work.
-
 Single-Run Experiment
 ---------------------
 
@@ -260,17 +251,3 @@ Useful diagnostics:
 - spectral-reference error (raw / dipole-corrected / affine-corrected),
 - PDE residual check on a calculus patch,
 - periodicity jumps on translated face pairs.
-
-Sweep Script
-------------
-
-For parameter/seed sweeps:
-
-.. code-block:: bash
-
-   uv run python -m examples.periodic_tail_hybrid_sweep \
-     --q-order 5 --nlevels 6 --fmm-order 20 --kmax 64 \
-     --seeds 3,7,11,17,23 --near-radii 1,2 --max-orders 12,16,20
-
-The sweep reports mean/std/max statistics and tracks best settings by
-dipole-corrected relative L2 error.
