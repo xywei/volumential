@@ -280,7 +280,7 @@ record.
 
 ### Extent-aware close interactions
 
-With a boxtree traversal built using finite source or target radii,
+With a boxtree traversal built using finite target radii,
 pass `extent_aware=True` to `drive_volume_fmm` to evaluate separated close
 interactions in lists 3 and 4 using direct, quadrature-weighted particle sums.
 Choose radii when constructing the tree, in the same units as the coordinates.
@@ -299,3 +299,35 @@ to the factor times its own leaf width. The tree retains its source/target
 ordering and the builder combines the true target bounds bottom-up. Pass
 the returned traversal to `drive_volume_fmm(..., extent_aware=True)`.
 The default factor is zero.
+
+### Fractional Laplacian with one cell-center value per leaf
+
+`volumential.fractional.fractional_cell_constant_table(dim, s, width)`
+constructs the complete piecewise-constant table for the integral fractional
+Laplacian with zero exterior data, for 0 < s < 1. At a leaf center, the
+difference in density vanishes throughout its own cell. For every other
+source cell the table integrates the negative kernel by tensor Gauss
+quadrature. The positive diagonal coefficient is the integral of the
+normalized kernel outside the *target leaf*. This gives a finite collocation
+rule even at a discontinuity between neighboring constant cells.
+
+Supply one table per active level, `quad_order=1`, `potential_kind=2`,
+and uncompressed Sumpy volume-Taylor expansions for the table's
+`integral_knl`. The working example in
+`scripts/fractional_extent_refinement.py` builds the graded mesh, sets the
+target radius, and evaluates the same density with and without close-list
+corrections. It reports two errors across all leaf centers, including targets with nonzero
+density. Both references include the analytic positive diagonal. Summing
+point strengths outside List 1 and integrating neighbor squares exactly
+isolates the FMM expansion error. Integrating every source square by an
+independent face formula measures the total error against the exact
+cell-constant operator. A smaller expansion error
+can leave midpoint quadrature as the dominant error.
+
+An initial separated-probe comparison held the density to zero near every
+selected target. At the sole qualifying probe on the 16-cell mesh, the
+relative point-sum error changed from 8.50e-4 to 1.97e-16. At the three
+qualifying probes on the 49-cell mesh, both traversals gave 5.58e-3.
+The exact cell-reference errors were 1.87e-2 and 1.79e-2 on the coarse mesh
+and 3.54e-3 for both traversals on the finer mesh. Close lists can be
+nonempty while making no numerical difference at a particular probe.

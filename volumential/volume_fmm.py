@@ -803,6 +803,11 @@ def drive_volume_fmm(
     if ns != len(src_func):
         raise ValueError("src_weights and src_func must have the same field count")
 
+    inverse_potential = getattr(wrangler, "potential_kind", 1) == 2
+    if inverse_potential and direct_evaluation:
+        raise ValueError(
+            "global point summation omits the fractional self and exterior terms; "
+            "use the table-based fractional evaluation")
     list1_only = bool(kwargs.get("list1_only", False))
     auto_interpolate_targets = bool(kwargs.pop("auto_interpolate_targets", True))
 
@@ -931,6 +936,11 @@ def drive_volume_fmm(
 
         logger.debug("finalize interpolated potentials")
         return wrangler.finalize_potentials(result)
+
+    if inverse_potential and tree is not None and not tree.sources_are_targets:
+        raise ValueError(
+            "fractional list 1 requires the target density on source nodes; "
+            "use a source-node tree or Sumpy's automatic target interpolation")
 
     if reorder_sources:
         logger.debug("reorder source weights")

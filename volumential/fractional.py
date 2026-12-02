@@ -6,6 +6,14 @@ from math import atan2, cos, expm1, gamma, isfinite, log1p, pi
 
 import numpy as np
 from scipy.integrate import quad
+from sumpy.kernel import ExpressionKernel
+
+
+class _FractionalOffDiagonalKernel(ExpressionKernel):
+    @property
+    def is_complex_valued(self):
+        return False
+
 
 
 @dataclass(frozen=True)
@@ -67,3 +75,46 @@ class FractionalLaplacianExterior:
                                 )[0]
             result.append(constant * total)
         return np.asarray(result)
+
+
+def fractional_cell_constant_table(dim, s, source_box_extent, *, integration_order=24):
+    """Build the integral fractional-Laplacian table for cell-center constants.
+
+    In the target cell the integrand u(x)-u(y) is identically zero.
+    For each other source cell integrate the negative off-diagonal kernel;
+    the positive term proportional to u(x) comes from its target-cell exterior.
+    """
+    from pymbolic.primitives import make_sym_vector
+    from volumential.nearfield_potential_table import NearFieldInteractionTable
+    from volumential.table_manager import EXTERNAL_TABLE_BUILD_METHOD
+
+    config = FractionalLaplacianExterior(s)
+    if dim not in (1, 2, 3):
+        raise ValueError("fractional cell tables require dimension 1, 2, or 3")
+    if not np.isfinite(source_box_extent) or source_box_extent <= 0:
+        raise ValueError("source box extent must be positive and finite")
+    if not isinstance(integration_order, int) or integration_order < 2:
+        raise ValueError("integration_order must be an integer of at least 2")
+    constant = 4**s * s * gamma(dim/2+s) / (pi**(dim/2)*gamma(1-s))
+    d = make_sym_vector("d", dim)
+    power = -(dim+2*s)/2
+    kernel = _FractionalOffDiagonalKernel(dim, sum(x*x for x in d)**power, -constant)
+    center = np.full((1, dim), source_box_extent/2.)
+    table = NearFieldInteractionTable(
+        1, dim=dim, sumpy_kernel=kernel, source_box_extent=source_box_extent,
+        precomputed_q_points=center, progress_bar=False)
+    nodes, weights = np.polynomial.legendre.leggauss(integration_order)
+    coords = np.stack(np.meshgrid(*[(nodes+1)/2]*dim, indexing="ij"), axis=-1).reshape(-1, dim)
+    quad_weights = np.prod(np.meshgrid(*[weights/2]*dim, indexing="ij"), axis=0).ravel()
+    data = np.zeros(table.n_cases)
+    for case, vec in enumerate(table.interaction_case_vecs):
+        if any(vec):
+            target = .5 + np.asarray(vec)/4.
+            distance2 = np.sum((target - coords)**2, axis=1)
+            data[case] = -constant * source_box_extent**(-2*s) * (quad_weights @ distance2**power)
+    table.data = data
+    table.mode_normalizers[:] = source_box_extent**dim
+    table.build_kernel_exterior_normalizer_table(config=config)
+    table.build_method = EXTERNAL_TABLE_BUILD_METHOD
+    table.is_built = True
+    return table
