@@ -1077,6 +1077,7 @@ class NearFieldInteractionTableManager:
                         "Laplace-Dy",
                         "Laplace-Dz",
                         "Constant",
+                        "Biharmonic",
                         "Yukawa",
                         "Yukawa-Dx",
                         "Yukawa-Dy",
@@ -1099,6 +1100,7 @@ class NearFieldInteractionTableManager:
         self.table_extra_kwargs = kwargs
 
         self.supported_kernels = [
+            "Biharmonic",
             "Laplace",
             "Laplace-Dx",
             "Laplace-Dy",
@@ -1503,6 +1505,8 @@ class NearFieldInteractionTableManager:
         return self.root_extent * (2 ** (-source_box_level))
 
     def _reject_removed_compute_method_kwarg(self, kwargs, where):
+        if kwargs.get("inverse_droste"):
+            raise ValueError(f"inverse_droste is unsupported by the Duffy builder ({where})")
         if "compute_method" in kwargs:
             raise TypeError(
                 "compute_method has been removed; DuffyRadial is used for all "
@@ -2326,6 +2330,11 @@ class NearFieldInteractionTableManager:
             from sumpy.kernel import LaplaceKernel
 
             return LaplaceKernel(dim)
+
+        if kernel_type == "Biharmonic":
+            from sumpy.kernel import BiharmonicKernel
+
+            return BiharmonicKernel(dim)
 
         base_name, _, suffix = kernel_type.rpartition("-")
         if base_name in ("Laplace", "Yukawa", "Cahn-Hilliard",

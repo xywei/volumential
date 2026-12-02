@@ -248,3 +248,23 @@ evaluated inside both quadrature loops, and the split walks the `/1` wrapper
 At 3D, `q = 3`, source box level 2: the Helmholtz per-(entry × node) cost drops
 from about 74 ns to about 8 ns, matching the real-valued Yukawa kernel, with
 table entries agreeing to `3e-16` relative.
+
+### Fractional-Laplacian exterior correction
+
+For the integral fractional Laplacian with Fourier symbol `|xi|^(2s)`,
+`0 < s < 1`, the zero-extension term multiplies the target value by the
+integral of the normalized kernel over the complement of the source box.
+Given a separately regularized interior table, fill its exterior array before
+registering it in the cache or passing it to an inverse-potential wrangler:
+
+```python
+from volumential.fractional import FractionalLaplacianExterior
+
+table.build_kernel_exterior_normalizer_table(config=FractionalLaplacianExterior(0.5))
+```
+
+The routine supports interior targets in 1D, 2D and 3D and includes the box
+extent in its normalization. The standard weakly singular Duffy builder
+does not construct the hypersingular interior finite part. A request using
+`inverse_droste=True` fails explicitly. Inverse evaluation with
+`potential_kind=2` checks the exterior data before upload.

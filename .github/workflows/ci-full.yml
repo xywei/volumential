@@ -225,6 +225,19 @@ jobs:
               raise SystemExit(f"{skipped} full-accuracy tests were skipped")
           PYEOF
 
+      - name: Report executed cases
+        if: always()
+        run: python3 scripts/validation_report.py full-accuracy.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full-accuracy results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-accuracy-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            full-accuracy.xml
+            validation-cases.csv
+
   # Every other job installs the commits pyproject.toml pins the Git
   # dependencies to.  This one first moves the pins to the heads of the
   # inducer repositories, with the script a maintainer bumps them with --
@@ -316,7 +329,7 @@ jobs:
           export PY_EXE=python
           export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
           export PYTHONFAULTHANDLER=1
-          export PYTEST_FLAGS="-vv -o faulthandler_timeout=300"
+          export PYTEST_FLAGS="--junitxml=$GITHUB_WORKSPACE/pytest.xml -vv -o faulthandler_timeout=300"
           export CISUPPORT_PARALLEL_PYTEST=xdist
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
@@ -336,6 +349,10 @@ jobs:
 
           exit "$test_status"
 
+      - name: Report executed cases
+        if: always()
+        run: python3 scripts/validation_report.py pytest.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
+
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -345,6 +362,7 @@ jobs:
             dependency-heads.txt
             linux-pytest.log
             pytest.xml
+            validation-cases.csv
           if-no-files-found: warn
 
   examples:

@@ -27,7 +27,6 @@ import os
 import time
 import warnings
 from dataclasses import dataclass
-from functools import partial
 
 import numpy as np
 
@@ -714,6 +713,15 @@ def _kernel_symmetry_meta(kernel):
 
     cls_name = kernel.__class__.__name__
 
+    from volumential.free_space_kernels import _Component
+
+    if isinstance(kernel, _Component):
+        axes = kernel.tensor_axes
+        return (
+            lambda signs, perm: all(perm[i] == i for i in axes),
+            lambda signs, perm: int(np.prod([signs[i] for i in axes])),
+        )
+
     if cls_name == "AxisTargetDerivative" and hasattr(kernel, "inner_kernel"):
         axis = int(kernel.axis)
         inner_constraint, inner_sign = _kernel_symmetry_meta(kernel.inner_kernel)
@@ -1216,6 +1224,8 @@ class NearFieldInteractionTable:
 
         The source box is [0, source_box_extent]^dim
         """
+        if kwargs.get("inverse_droste"):
+            raise ValueError("inverse_droste is unsupported; supply a regularized interior table and call build_kernel_exterior_normalizer_table")
         self.quad_order = quad_order
         self.dim = dim
         self.dtype = dtype
@@ -4126,6 +4136,8 @@ class NearFieldInteractionTable:
         recorded on the table as ``build_routing`` and
         ``build_fallback_reason``.
         """
+        if kwargs.get("inverse_droste"):
+            raise ValueError("inverse_droste is unsupported by the Duffy builder")
         logger.info("[duffy] build_table invoked")
         self.build_table_via_duffy_radial(
             queue=queue,
@@ -4139,374 +4151,28 @@ class NearFieldInteractionTable:
     # {{{ build kernel exterior normalizer table
 
     def build_kernel_exterior_normalizer_table(
-        self,
-        cl_ctx,
-        queue,
-        pool=None,
-        ncpus=None,
-        mesh_order=5,
-        quad_order=10,
-        mesh_size=0.03,
-        remove_tmp_files=True,
-        **kwargs,
+        self, cl_ctx=None, queue=None, *, config=None, **kwargs
     ):
-        r"""Build the kernel exterior normalizer table for fractional Laplacians.
+        """Populate the exterior correction at this table's quadrature nodes.
 
-        An exterior normalizer for kernel :math:`G(r)` and target
-        :math:`x` is defined as
-
-        .. math::
-
-            \int_{B^c} G(\lVert x - y \rVert) dy
-
-        where :math:`B` is the source box :math:`[0, source_box_extent]^dim`.
+        Pass a :class:`volumential.fractional.FractionalLaplacianExterior`.
+        An existing fractional kernel carrying its order in ``s`` is also
+        accepted. The calculation runs on the host in dimensions 1, 2 and 3.
         """
-        logger.warning("this method is currently under construction.")
+        from volumential.fractional import FractionalLaplacianExterior
 
-        if ncpus is None:
-            import multiprocessing
-
-            ncpus = multiprocessing.cpu_count()
-
-        if pool is None:
-            from multiprocessing import Pool
-
-            pool = Pool(ncpus)
-
-        def fl_scaling(k, s):
-            # scaling constant
-            from scipy.special import gamma
-
-            return (2 ** (2 * s) * s * gamma(s + k / 2)) / (
-                np.pi ** (k / 2) * gamma(1 - s)
-            )
-
-        # Directly compute and return in 1D
-        if self.dim == 1:
-            s = self.integral_knl.s
-
-            targets = np.array(self.q_points).reshape(-1)
-            r1 = targets
-            r2 = self.source_box_extent - targets
-            self.kernel_exterior_normalizers = (
-                1
-                / (2 * s)
-                * (1 / r1 ** (2 * s) + 1 / r2 ** (2 * s))
-                * fl_scaling(k=self.dim, s=s)
-            )
-            return
-
-        # {{{ gmsh processing
-        import gmsh
-
-        from meshmode.array_context import PyOpenCLArrayContext
-        from meshmode.discretization import Discretization
-        from meshmode.discretization.poly_element import (
-            PolynomialWarpAndBlend2DRestrictingGroupFactory,
-            PolynomialWarpAndBlend3DRestrictingGroupFactory,
+        order = getattr(self.integral_knl, "s", None)
+        if config is None:
+            if order is None:
+                raise ValueError("provide FractionalLaplacianExterior(s) as config")
+            config = FractionalLaplacianExterior(order)
+        if not isinstance(config, FractionalLaplacianExterior):
+            raise TypeError("config must be a FractionalLaplacianExterior")
+        if order is not None and config.s != order:
+            raise ValueError("fractional order differs from the table kernel")
+        self.kernel_exterior_normalizers[:] = config.on_box(
+            self.q_points, self.source_box_extent
         )
-        from meshmode.dof_array import flatten, thaw
-        from meshmode.mesh.io import read_gmsh
-
-        gmsh.initialize()
-        gmsh.option.setNumber("General.Terminal", 1)
-
-        # meshmode does not support other versions
-        gmsh.option.setNumber("Mesh.MshFileVersion", 2)
-        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", mesh_size)
-
-        gmsh.option.setNumber("Mesh.ElementOrder", mesh_order)
-        if mesh_order > 1:
-            gmsh.option.setNumber("Mesh.CharacteristicLengthFromCurvature", 1)
-
-        # radius of source box
-        hs = self.source_box_extent / 2
-        # radius of bounding sphere
-        r = hs * np.sqrt(self.dim)
-        logger.debug(f"r_inner = {hs:f}, r_outer = {r:f}")
-
-        if self.dim == 2:
-            tag_box = gmsh.model.occ.addRectangle(
-                x=0, y=0, z=0, dx=2 * hs, dy=2 * hs, tag=-1
-            )
-        elif self.dim == 3:
-            tag_box = gmsh.model.occ.addBox(
-                x=0, y=0, z=0, dx=2 * hs, dy=2 * hs, dz=2 * hs, tag=-1
-            )
-        else:
-            raise NotImplementedError()
-
-        if self.dim == 2:
-            tag_ball = gmsh.model.occ.addDisk(xc=hs, yc=hs, zc=0, rx=r, ry=r, tag=-1)
-        elif self.dim == 3:
-            tag_sphere = gmsh.model.occ.addSphere(xc=hs, yc=hs, zc=hs, radius=r, tag=-1)
-            tag_ball = gmsh.model.occ.addVolume([tag_sphere], tag=-1)
-        else:
-            raise NotImplementedError()
-
-        dimtags_ints, dimtags_map_ints = gmsh.model.occ.cut(
-            objectDimTags=[(self.dim, tag_ball)],
-            toolDimTags=[(self.dim, tag_box)],
-            tag=-1,
-            removeObject=True,
-            removeTool=True,
-        )
-        gmsh.model.occ.synchronize()
-        gmsh.model.mesh.generate(self.dim)
-
-        from os.path import join
-        from tempfile import mkdtemp
-
-        temp_dir = mkdtemp(prefix="tmp_volumential_nft")
-        msh_filename = join(temp_dir, "chinese_lucky_coin.msh")
-        gmsh.write(msh_filename)
-        gmsh.finalize()
-
-        mesh = read_gmsh(msh_filename)
-        if remove_tmp_files:
-            import shutil
-
-            shutil.rmtree(temp_dir)
-
-        # }}} End gmsh processing
-
-        arr_ctx = PyOpenCLArrayContext(queue)
-        if self.dim == 2:
-            group_factory = PolynomialWarpAndBlend2DRestrictingGroupFactory(
-                order=quad_order
-            )
-        elif self.dim == 3:
-            group_factory = PolynomialWarpAndBlend3DRestrictingGroupFactory(
-                order=quad_order
-            )
-        else:
-            raise NotImplementedError(f"unsupported dimension: {self.dim}")
-
-        discr = Discretization(arr_ctx, mesh, group_factory)
-
-        from pytential import bind, sym
-
-        # {{{ optional checks
-
-        if 1:
-            if self.dim == 2:
-                arerr = np.abs(
-                    (np.pi * r**2 - (2 * hs) ** 2)
-                    - bind(discr, sym.integral(self.dim, self.dim, 1))(queue)
-                ) / (np.pi * r**2 - (2 * hs) ** 2)
-                if arerr > 1e-12:
-                    log_to = logger.warning
-                else:
-                    log_to = logger.debug
-                log_to(
-                    "the numerical error when computing the measure of a "
-                    "unit ball is %e" % arerr
-                )
-
-            elif self.dim == 3:
-                arerr = np.abs(
-                    (4 / 3 * np.pi * r**3 - (2 * hs) ** 3)
-                    - bind(discr, sym.integral(self.dim, self.dim, 1))(queue)
-                ) / (4 / 3 * np.pi * r**3 - (2 * hs) ** 3)
-                if arerr > 1e-12:
-                    log_to = logger.warning
-                else:
-                    log_to = logger.debug
-                logger.warning(
-                    "The numerical error when computing the measure of a "
-                    "unit ball is %e" % arerr
-                )
-
-        # }}} End optional checks
-
-        # {{{ kernel evaluation
-
-        # TODO: take advantage of symmetry if this is too slow
-
-        from sumpy.assignment_collection import SymbolicAssignmentCollection
-        from sumpy.codegen import to_loopy_insns
-        from sumpy.symbolic import make_sym_vector
-
-        # Read before the expression maps are built: the rewrite guard
-        # needs these argument dtypes, and they are not in
-        # integral_knl.get_args().
-        extra_kernel_kwarg_types = ()
-        if "extra_kernel_kwarg_types" in kwargs:
-            extra_kernel_kwarg_types = kwargs["extra_kernel_kwarg_types"]
-
-        dvec = make_sym_vector("dist", self.dim)
-        sac = SymbolicAssignmentCollection()
-        result_name = sac.assign_unique(
-            "knl_val",
-            self.integral_knl.postprocess_at_target(
-                self.integral_knl.postprocess_at_source(
-                    self.integral_knl.get_expression(dvec), dvec
-                ),
-                dvec,
-            ),
-        )
-        sac.run_global_cse()
-        knl_insns = to_loopy_insns(
-            sac.assignments.items(),
-            vector_names={"dist"},
-            pymbolic_expr_maps=[
-                self.integral_knl.get_code_transformer(),
-                # same cdouble_exp avoidance as the fused Duffy kernel; the
-                # caller's extra loopy arguments join the guard, since they
-                # are not in integral_knl.get_args()
-                self._complex_exponential_rewriter(extra_kernel_kwarg_types),
-            ],
-            retain_names=[result_name],
-            complex_dtype=np.complex128,
-        )
-
-        eval_kernel_insns = [
-            insn.copy(within_inames=insn.within_inames | frozenset(["iqpt"]))
-            for insn in knl_insns
-        ]
-
-        scaling_assignment = lp.Assignment(
-            id=None,
-            assignee="knl_scaling",
-            # same guarded rewrite as the quadrature instructions above
-            expression=self._rewrite_complex_exponentials(
-                kernel_global_scaling_const_to_pymbolic(self.integral_knl),
-                extra_kernel_kwarg_types,
-            ),
-            temp_var_type=lp.Optional(),
-        )
-
-        use_target_minus_source = _kernel_uses_target_minus_source_displacement(
-            self.integral_knl
-        )
-        if use_target_minus_source:
-            dist_assignment = """
-                        <> dist[iaxis] = (target_point[iaxis]
-                            - quad_points[iaxis, iqpt])
-            """
-        else:
-            dist_assignment = """
-                        <> dist[iaxis] = (quad_points[iaxis, iqpt]
-                            - target_point[iaxis])
-            """
-
-        lpknl = lp.make_kernel(
-            "{ [iqpt, iaxis]: 0<=iqpt<n_q_points and 0<=iaxis<dim }",
-            [
-                f"""
-                for iqpt
-                    for iaxis
-{dist_assignment}
-                    end
-                end
-                """
-            ]
-            + eval_kernel_insns
-            + [scaling_assignment]
-            + [
-                """
-                for iqpt
-                    result[iqpt] = knl_val * knl_scaling
-                end
-                """
-            ],
-            [
-                lp.ValueArg("dim, n_q_points", np.int32),
-                lp.GlobalArg("quad_points", np.float64, "dim, n_q_points"),
-                lp.GlobalArg("target_point", np.float64, "dim"),
-            ]
-            + list(extra_kernel_kwarg_types)
-            + [
-                "...",
-            ],
-            name="eval_kernel_lucky_coin",
-            lang_version=(2018, 2),
-        )
-
-        lpknl = lp.fix_parameters(lpknl, dim=self.dim)
-        lpknl = self._prepare_loopy_kernel_for_integral_kernel(lpknl)
-        lpknl = lp.set_options(lpknl, write_cl=False)
-        lpknl = lp.set_options(lpknl, return_dict=True)
-        lpknl_exec = lpknl.executor(queue.context)
-
-        # }}} End kernel evaluation
-
-        node_coords = flatten(thaw(arr_ctx, discr.nodes()))
-        nodes = cl.array.to_device(queue, np.vstack([crd.get() for crd in node_coords]))
-
-        int_vals = []
-
-        for target in self.q_points:
-            evt, res = lpknl_exec(queue, quad_points=nodes, target_point=target)
-            knl_vals = res["result"]
-
-            integ = bind(discr, sym.integral(self.dim, self.dim, sym.var("integrand")))(
-                queue, integrand=knl_vals
-            )
-            queue.finish()
-            int_vals.append(integ)
-
-        int_vals_coins = np.array(int_vals)
-
-        int_vals_inf = np.zeros(self.n_q_points)
-
-        # {{{ integrate over the exterior of the ball
-
-        if self.dim == 2:
-
-            def rho_0(theta, target, radius):
-                rho_x = np.linalg.norm(target, ord=2)
-                return -1 * rho_x * np.cos(theta) + np.sqrt(
-                    radius**2 - rho_x**2 * (np.sin(theta) ** 2)
-                )
-
-            def ext_inf_integrand(theta, s, target, radius):
-                _rho_0 = rho_0(theta, target=target, radius=radius)
-                return _rho_0 ** (-2 * s)
-
-            def compute_ext_inf_integral(target, s, radius):
-                # target: target point
-                # s: fractional order
-                # radius: radius of the circle
-                import scipy.integrate as sint
-
-                val, _ = sint.quadrature(
-                    partial(ext_inf_integrand, s=s, target=target, radius=radius),
-                    a=0,
-                    b=2 * np.pi,
-                )
-                return val * (1 / (2 * s)) * fl_scaling(k=self.dim, s=s)
-
-            if 1:
-                # optional test
-                target = [0, 0]
-                s = 0.5
-                radius = 1
-                scaling = fl_scaling(k=self.dim, s=s)
-                val = compute_ext_inf_integral(target, s, radius)
-                test_err = np.abs(
-                    val - radius ** (-2 * s) * 2 * np.pi * (1 / (2 * s)) * scaling
-                ) / (radius ** (-2 * s) * 2 * np.pi * (1 / (2 * s)) * scaling)
-                if test_err > 1e-12:
-                    logger.warning("Error evaluating at origin = %f" % test_err)
-
-            for tid, target in enumerate(self.q_points):
-                # The formula assumes that the source box is centered at origin
-                int_vals_inf[tid] = compute_ext_inf_integral(
-                    target=target - hs, s=self.integral_knl.s, radius=r
-                )
-
-        elif self.dim == 3:
-            # FIXME
-            raise NotImplementedError("3D not yet implemented.")
-
-        else:
-            raise NotImplementedError("Unsupported dimension")
-
-        # }}} End integrate over the exterior of the ball
-
-        self.kernel_exterior_normalizers = int_vals_coins + int_vals_inf
-        return
 
     # }}} End kernel exterior normalizer table
 

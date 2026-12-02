@@ -124,3 +124,19 @@ Continue with:
 This page is deliberately conceptual. Those pages remain the source of truth for
 the exact interaction-case encoding, adaptive traversal details and cache
 payload.
+
+### Reusing List 4 maps on a fixed 3-D tree
+
+For repeated binary64 Laplace solves with the sumpy backend, pass
+`list4_upsampling=1.5, list4_precompute=True` to the wrangler to try the
+geometry-matrix implementation. The first call uses sumpy's P2L operator to
+evaluate unit sources on the finer rule, then composes those coefficients
+with the quadrature interpolation matrix. It builds one matrix for each
+target level, source level, and center displacement. Later calls on the
+same traversal apply the matrices to the current source strengths.
+
+Each cached geometry requires roughly eight bytes times the number of local
+coefficients times the number of coarse nodes, plus the gather and target
+indices. Include the first-call setup time when measuring single solves
+and record warm times separately for repeated solves. The default in 3-D
+is point quadrature pending the timing comparison in issue #205.
