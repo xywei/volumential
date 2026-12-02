@@ -119,3 +119,15 @@ not retried until it passes.
   test tiers.
 - {doc}`../user-guide/table-build-routing` — build routing, and why it belongs
   in the record.
+
+## Nonuniform near-field work
+
+Call `volumential.opcounters.nearfield_work_distribution(queue, traversal)`
+outside the timed solve. For each target box it weights its target count by
+the base quadrature source counts across its List 1 neighbors. The returned
+total, maximum and 95th percentile distinguish an uneven distribution from a
+uniform case with the same total interaction count. Divide the total pair
+count by the corresponding base List 1 phase seconds to report pairs per
+second. Smooth remainder passes using a different quadrature need their own
+source counts. The reported CSR bytes cover the stored neighbor offsets and
+box IDs only. Record peak resident/device memory separately.
