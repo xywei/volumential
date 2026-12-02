@@ -41,6 +41,18 @@ Test Tiers
      - Timing, cache, and parameter-sweep evidence. What such a run has to
        record is :doc:`../benchmarks/index`.
 
+Observed Case Results
+---------------------
+
+The Linux pull-request, dependency-head, and full-accuracy jobs publish a
+per-suite count of passes, failures, errors, and skips in their job summaries.
+Their diagnostics artifacts include the raw JUnit XML and
+``validation-cases.csv``. Each CSV row preserves the pytest suite, test name
+including its parameter ID, outcome, and elapsed seconds. Filter by test and
+parameter to see which configurations actually ran on that revision. A skipped
+case has no measured accuracy result. A configuration absent from the report
+was outside that run's collected cases.
+
 Current Capability Matrix
 -------------------------
 
