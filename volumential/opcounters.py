@@ -722,7 +722,9 @@ def fmm_stage_operation_counts_from_traversal(
     if bigger_starts is None:
         bigger_starts = np.zeros(1, dtype=np.int64)
         bigger_lists = np.zeros(0, dtype=np.int64)
-    elif bigger_lists.size and hasattr(wrangler, "_get_list4_upsampled_sources"):
+    elif (bigger_lists.size and hasattr(wrangler, "_get_list4_upsampled_sources")
+            and not getattr(wrangler, "list4_precompute", False)):
+        # A precomputed coarse-to-local map reads the original tree nodes.
         upsampled = wrangler._get_list4_upsampled_sources(
             traversal.from_sep_bigger_lists, lambda ary: _host(ary, queue)
         )
