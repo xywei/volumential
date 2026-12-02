@@ -299,3 +299,25 @@ to the factor times its own leaf width. The tree retains its source/target
 ordering and the builder combines the true target bounds bottom-up. Pass
 the returned traversal to `drive_volume_fmm(..., extent_aware=True)`.
 The default factor is zero.
+
+### Fractional Laplacian with one cell-center value per leaf
+
+`volumential.fractional.fractional_cell_constant_table(dim, s, width)`
+constructs the complete piecewise-constant table for the integral fractional
+Laplacian with zero exterior data, for 0 < s < 1. At a leaf center, the
+difference in density vanishes throughout its own cell. For every other
+source cell the table integrates the negative kernel by tensor Gauss
+quadrature. The positive diagonal coefficient is the integral of the
+normalized kernel outside the *target leaf*. This gives a finite collocation
+rule even at a discontinuity between neighboring constant cells.
+
+Supply one table per active level, `quad_order=1`, `potential_kind=2`,
+and uncompressed Sumpy volume-Taylor expansions for the table's
+`integral_knl`. The working example in
+`scripts/fractional_extent_refinement.py` builds the graded mesh, sets the
+target radius, and evaluates the same density with and without close-list
+corrections. It reports two errors at probes with separated source support.
+The point-sum reference isolates the FMM expansion error. An independent
+face integral over each square measures the total error against the exact
+integral of the represented cell-constant density. A smaller expansion error
+can leave midpoint quadrature as the dominant error.
