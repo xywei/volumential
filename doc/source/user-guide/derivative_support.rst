@@ -179,3 +179,16 @@ whole source box. At order 8, point quadrature on List 4 makes about
 2,900 times the error of the other band. These figures isolate source
 quadrature from FMM truncation and apply to a constant direction; a varying
 direction also needs a rule for reconstructing its nodal components.
+
+FMMLIB derivative outputs
+-------------------------
+
+With a Laplace or Helmholtz kernel, the FMMLIB wrangler returns the requested
+scalar or target-gradient components in the order of the output kernels.
+A single derivative returns one array. A directional source derivative
+with a target gradient evaluates the dipole field gradient. A regression
+checks the complete 2D Laplace far-field solve for charges, dipoles and mixed
+dipole gradients against independent sums on separated source and target
+regions, including a noncanonical three-component output ordering. For
+overlapping source and target support, the singular mixed-derivative
+self interaction additionally requires an appropriate list-1 prescription.
