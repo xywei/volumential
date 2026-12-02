@@ -44,3 +44,10 @@ displacement or velocity, the Maxwell curl against a differentiated vector
 potential, and Biot–Savart against direct cross products. End-to-end FMM
 convergence, near-field table convergence and timings require separate
 measurements for each kernel and backend.
+
+Two manufactured boundary solutions check the 2D operators independently.
+On the unit disk, the biharmonic Green identity recovers a cubic polynomial
+from its boundary values and derivatives. Elastic reciprocity recovers an
+affine displacement from independently prescribed displacement and traction.
+Additional physical references are the axial field of a circular current
+loop and velocity and pressure from a random cloud of 3D point forces.

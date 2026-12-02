@@ -125,3 +125,80 @@ def test_gaussian_table_center_entry(tmp_path):
         entry = table.get_entry_index(0, 0, case)
         expected = (sqrt(pi) * erf(0.4) / 0.8)**2
         assert table.get_entry_data(entry) == pytest.approx(expected, rel=1.e-11)
+
+
+def test_manufactured_kelvin_displacement_from_boundary_displacement_and_traction():
+    """Recover an affine homogeneous Navier solution by Betti's identity."""
+    angle = 2*pi*np.arange(80)/80
+    normals = np.stack([np.cos(angle), np.sin(angle)])
+    gradient = np.array([[2., 1.], [3., -4.]])
+    offset = np.array([0.31, -0.2])
+    lam, mu = 1.3, 0.9
+    stress = lam*np.trace(gradient)*np.eye(2) + mu*(gradient+gradient.T)
+    displacement = offset[:, None] + gradient @ normals
+    traction = stress @ normals
+    x = np.array([0.23, -0.16])
+    d = normals - x[:, None]
+    material = dict(lame_lambda=lam, mu=mu)
+    field = np.zeros(2)
+    for i, j in product(range(2), repeat=2):
+        integrand = -evaluate(op.kelvin_displacement(2, j, i, **material), d)*traction[j]
+        for k in range(2):
+            integrand += (evaluate(op.kelvin_stress(2, j, k, i, **material), d)
+                          * normals[k]*displacement[j])
+        field[i] += 2*pi*np.mean(integrand)
+    np.testing.assert_allclose(field, offset + gradient@x, atol=1e-12)
+
+
+def test_manufactured_biharmonic_polynomial_from_boundary_data(tmp_path):
+    """Recover u=x²+y³ from the disk boundary by biharmonic Green identity."""
+    from sumpy.kernel import AxisTargetDerivative
+    from volumential.table_manager import NearFieldInteractionTableManager
+
+    with NearFieldInteractionTableManager(str(tmp_path/"biharmonic.sqlite"), 1) as mgr:
+        kernel = mgr.get_sumpy_kernel(2, "Biharmonic")
+    angle = 2*pi*np.arange(80)/80
+    normal = np.stack([np.cos(angle), np.sin(angle)])
+    x, y = normal
+    target = np.array([0.23, -0.16])
+    d = normal - target[:, None]
+    lap_terms = [AxisTargetDerivative(i, AxisTargetDerivative(i, kernel)) for i in range(2)]
+
+    def normal_derivative(base):
+        return sum(normal[i]*evaluate(AxisTargetDerivative(i, base), d) for i in range(2))
+
+    integrand = ((x*x + y**3)*sum(normal_derivative(term) for term in lap_terms)
+                 - (2*x*x + 3*y**3)*sum(evaluate(term, d) for term in lap_terms)
+                 + (2+6*y)*normal_derivative(kernel)
+                 - 6*y*evaluate(kernel, d))
+    assert 2*pi*np.mean(integrand) == pytest.approx(target[0]**2 + target[1]**3, abs=1e-12)
+
+
+def test_biot_savart_on_axis_of_circular_current():
+    radius, height = 1.3, 0.47
+    angle = 2*pi*np.arange(32)/32
+    source = radius*np.stack([np.cos(angle), np.sin(angle), np.zeros(32)])
+    current = radius*(2*pi/32)*np.stack([-np.sin(angle), np.cos(angle), np.zeros(32)])
+    d = np.array([0., 0., height])[:, None] - source
+    field = [sum(np.sum(evaluate(op.biot_savart(i, j), d)*current[j])
+                 for j in range(3)) for i in range(3)]
+    expected_z = radius**2/(2*(radius**2+height**2)**1.5)
+    np.testing.assert_allclose(field, [0, 0, expected_z], atol=1e-14)
+
+
+def test_stokes_random_point_cloud_direct_sum():
+    rng = np.random.default_rng(8184)
+    sources = rng.normal(size=(3, 17))
+    targets = rng.normal(size=(3, 5))
+    forces = rng.normal(size=sources.shape)
+    mu = 1.2
+    for target in targets.T:
+        d = target[:, None] - sources
+        r = np.linalg.norm(d, axis=0)
+        projection = np.sum(d*forces, axis=0)
+        velocity = [sum(np.sum(evaluate(op.stokes_velocity(3, i, j, mu=mu), d)*forces[j])
+                        for j in range(3)) for i in range(3)]
+        pressure = sum(np.sum(evaluate(op.stokes_pressure(3, j), d)*forces[j]) for j in range(3))
+        expected = -np.sum(forces/r + d*projection/r**3, axis=1)/(8*pi*mu)
+        np.testing.assert_allclose(velocity, expected, atol=1e-14)
+        assert pressure == pytest.approx(-np.sum(projection/r**3)/(4*pi), abs=1e-14)
