@@ -61,7 +61,7 @@ doc = [
   "sphinx",
   "sphinx-autobuild",
   "sphinx-copybutton",
-  "sphinx-design",
+  "sphinx-design>=0.8",
   "sphinx-sitemap",
   "sphinxext-opengraph",
 ]
