@@ -492,7 +492,19 @@ class FPNDFMMLibExpansionWrangler(
 
     def output_zeros(self) -> FMMArray:
         """Zeroed potential storage for every target."""
-        return FMMLibExpansionWrangler.output_zeros(self)
+        components = [np.zeros(self.tree.ntargets, self.tree_indep.dtype)
+                      for _ in self.outputs]
+        return components[0] if len(components) == 1 else obj_array_1d(components)
+
+    def add_potgrad_onto_output(self, output, output_slice, pot, grad):
+        """Select requested scalar/gradient components in target-kernel order."""
+        component_arrays = [output] if len(self.outputs) == 1 else output
+        for axes, values in zip(self.outputs, component_arrays, strict=True):
+            # An empty source row in FMMLib's direct loop supplies scalar zero.
+            if axes:
+                values[output_slice] += grad[axes[0]] if np.ndim(grad) else grad
+            else:
+                values[output_slice] += pot
 
     def reorder_sources(self, source_array: FMMArray) -> FMMArray:
         """Return *source_array*, given in user order, in tree source order."""

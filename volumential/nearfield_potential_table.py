@@ -166,6 +166,8 @@ def kernel_global_scaling_const_to_pymbolic(kernel):
     expr = kernel.get_global_scaling_const()
 
     value = _symbolic_constant_as_number(expr)
+    if isinstance(value, complex):
+        return np.complex128(value)  # Loopy requires a sized complex literal.
     if value is not None:
         return value
 
@@ -829,6 +831,23 @@ def _kernel_requires_identity_online_symmetry_maps(kernel):
     return False
 
 
+def _require_integrable_duffy_kernel(kernel):
+    """Reject hypersingular mixed self entries before ordinary Duffy quadrature."""
+    from sumpy.kernel import HelmholtzKernel, LaplaceKernel, YukawaKernel
+
+    wrappers = set()
+    while hasattr(kernel, "inner_kernel"):
+        wrappers.add(type(kernel).__name__)
+        kernel = kernel.inner_kernel
+    if (isinstance(kernel, (LaplaceKernel, HelmholtzKernel, YukawaKernel))
+            and wrappers.intersection({"AxisSourceDerivative", "DirectionalSourceDerivative"})
+            and wrappers.intersection({"AxisTargetDerivative", "DirectionalTargetDerivative"})):
+        raise ValueError(
+            "mixed source/target derivatives require a distributional finite-part "
+            "self entry; register an externally regularized table with register_external_table"
+        )
+
+
 def _kernel_uses_target_minus_source_displacement(kernel):
     """Return whether kernel evaluation should use (target - source).
 
@@ -1134,11 +1153,11 @@ def sumpy_kernel_to_lambda(sknl, fallback_dim=None, parameter_values=None):
 
     import scipy.special as sp
 
-    def _hankel1(order, arg, *unused):
-        return sp.hankel1(order, arg)
+    def _hankel1(order, arg, nderivs=0):
+        return sp.h1vp(order, arg, n=nderivs)
 
-    def _besselk(order, arg, *unused):
-        return sp.kv(order, arg)
+    def _besselk(order, arg, nderivs=0):
+        return sp.kvp(order, arg, n=nderivs)
 
     dim = _sumpy_kernel_dim(sknl, fallback_dim=fallback_dim)
     var_name_prefix = "x"
@@ -3495,6 +3514,7 @@ class NearFieldInteractionTable:
         mp_dps=50,
         kernel_kwargs=None,
     ):
+        _require_integrable_duffy_kernel(self.integral_knl)
         t_total_start = time.perf_counter()
 
         if self.dim not in (1, 2, 3):
@@ -3843,6 +3863,7 @@ class NearFieldInteractionTable:
         auto_tune_candidates=None,
         **kwargs,
     ):
+        _require_integrable_duffy_kernel(self.integral_knl)
         if build_config is None:
             build_config = self._make_duffy_build_config(
                 radial_rule=radial_rule,

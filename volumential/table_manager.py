@@ -50,6 +50,7 @@ from volumential.nearfield_potential_table import (
     NearFieldInteractionTable,
     _duffy_fallback_is_disabled,
     _real_points,
+    _require_integrable_duffy_kernel,
 )
 
 
@@ -902,6 +903,7 @@ class CahnHilliardKernel(ExpressionKernel):
     """
 
     init_arg_names = ("dim", "b", "c")
+    _apply_laplacian = False
 
     def __init__(self, dim: int | None = None, b: complex = 0j, c: complex = 0j):
         if dim != 2:
@@ -917,9 +919,11 @@ class CahnHilliardKernel(ExpressionKernel):
         denom = lam1**2 - lam2**2
 
         r = pymbolic_real_norm_2(make_sym_vector("d", dim))
-        expr = var("hankel_1")(0, var("I") * lam1 * r) - var("hankel_1")(
-            0, var("I") * lam2 * r
-        )
+        term1 = var("hankel_1")(0, var("I") * lam1 * r)
+        term2 = var("hankel_1")(0, var("I") * lam2 * r)
+        # Each modified Helmholtz Green function has the same delta term;
+        # they cancel in the difference when taking the Laplacian.
+        expr = lam1**2 * term1 - lam2**2 * term2 if self._apply_laplacian else term1 - term2
         scaling_for_k0 = var("pi") / 2 * var("I")
         scaling = -scaling_for_k0 / (2 * var("pi") * denom)
 
@@ -949,6 +953,24 @@ class CahnHilliardKernel(ExpressionKernel):
         return f"CahnHilliardKnl{self.dim}D(b={self.b}, c={self.c})"
 
     mapper_method = "map_expression_kernel"
+
+
+class _CahnHilliardLaplacianKernel(CahnHilliardKernel):
+    """Free-space Laplacian of the factorized 2D Green function."""
+
+    _apply_laplacian = True
+
+    def __repr__(self):
+        return f"CahnHilliardLaplacianKnl{self.dim}D(b={self.b}, c={self.c})"
+
+
+def _uses_screened_derivative_table(kernel):
+    """These 2D tables may contain scalar Hankel derivatives from old builders."""
+    from sumpy.kernel import HelmholtzKernel, YukawaKernel
+
+    if getattr(kernel, "dim", None) != 2 or not hasattr(kernel, "inner_kernel"):
+        return False
+    return isinstance(kernel.get_base_kernel(), (HelmholtzKernel, YukawaKernel, CahnHilliardKernel))
 
 
 # }}} End cahn-hilliard sumpy kernels
@@ -1060,6 +1082,7 @@ class NearFieldInteractionTableManager:
                         "Yukawa",
                         "Yukawa-Dx",
                         "Yukawa-Dy",
+                        "Yukawa-Dz",
                         "Cahn-Hilliard",
                         "Cahn-Hilliard-Laplacian",
                         "Cahn-Hilliard-Dx",
@@ -1087,6 +1110,7 @@ class NearFieldInteractionTableManager:
             "Yukawa",
             "Yukawa-Dx",
             "Yukawa-Dy",
+            "Yukawa-Dz",
             "Cahn-Hilliard",
             "Cahn-Hilliard-Laplacian",
             "Cahn-Hilliard-Dx",
@@ -2131,6 +2155,13 @@ class NearFieldInteractionTableManager:
         t_kwargs_load_start = time.perf_counter()
         loaded_kwargs = self._load_record_kwargs(table_request)
 
+        if stored_build_method != EXTERNAL_TABLE_BUILD_METHOD:
+            _require_integrable_duffy_kernel(kernel_bundle.sumpy_kernel)
+        if (stored_build_method != EXTERNAL_TABLE_BUILD_METHOD
+                and _uses_screened_derivative_table(kernel_bundle.sumpy_kernel)
+                and loaded_kwargs.get("screened_derivative_version") != 1):
+            raise KeyError("cached 2D screened derivative predates corrected Hankel evaluation")
+
         stored_payload_checksum = loaded_kwargs.get("external_payload_checksum")
         if (
             stored_payload_checksum is None
@@ -2308,21 +2339,16 @@ class NearFieldInteractionTableManager:
 
             return BiharmonicKernel(dim)
 
-        if kernel_type == "Laplace-Dx":
-            from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
+        base_name, _, suffix = kernel_type.rpartition("-")
+        if base_name in ("Laplace", "Yukawa", "Cahn-Hilliard",
+                         "Cahn-Hilliard-Laplacian") and suffix in ("Dx", "Dy", "Dz"):
+            from sumpy.kernel import AxisTargetDerivative
 
-            return AxisTargetDerivative(0, LaplaceKernel(dim))
-
-        if kernel_type == "Laplace-Dy":
-            from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
-
-            return AxisTargetDerivative(1, LaplaceKernel(dim))
-
-        if kernel_type == "Laplace-Dz":
-            from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
-
-            assert dim >= 3
-            return AxisTargetDerivative(2, LaplaceKernel(dim))
+            axis = ("Dx", "Dy", "Dz").index(suffix)
+            if axis >= dim:
+                raise ValueError(f"{kernel_type} requires dimension at least {axis+1}")
+            return AxisTargetDerivative(
+                axis, self.get_sumpy_kernel(dim, base_name, **kwargs))
 
         elif kernel_type == "Constant":
             return ConstantKernel(dim)
@@ -2332,19 +2358,7 @@ class NearFieldInteractionTableManager:
 
             return YukawaKernel(dim)
 
-        elif kernel_type == "Yukawa-Dx":
-            from sumpy.kernel import AxisTargetDerivative, YukawaKernel
-
-            return AxisTargetDerivative(0, YukawaKernel(dim))
-
-        elif kernel_type == "Yukawa-Dy":
-            from sumpy.kernel import AxisTargetDerivative, YukawaKernel
-
-            return AxisTargetDerivative(1, YukawaKernel(dim))
-
         elif kernel_type.startswith("Cahn-Hilliard"):
-            from sumpy.kernel import AxisTargetDerivative
-
             coeffs = _extract_cahn_hilliard_coefficients(ch_kwargs, "get_sumpy_kernel")
             if coeffs is None:
                 try:
@@ -2357,6 +2371,8 @@ class NearFieldInteractionTableManager:
                         "FactorizedBiharmonicKernel is unavailable in sumpy"
                     ) from exc
             else:
+                if kernel_type == "Cahn-Hilliard-Laplacian":
+                    return _CahnHilliardLaplacianKernel(dim, b=coeffs[0], c=coeffs[1])
                 base_knl = CahnHilliardKernel(dim, b=coeffs[0], c=coeffs[1])
 
             if kernel_type == "Cahn-Hilliard":
@@ -2366,22 +2382,6 @@ class NearFieldInteractionTableManager:
                 from sumpy.kernel import LaplacianTargetDerivative
 
                 return LaplacianTargetDerivative(base_knl)
-
-            if kernel_type == "Cahn-Hilliard-Dx":
-                return AxisTargetDerivative(0, base_knl)
-
-            if kernel_type == "Cahn-Hilliard-Laplacian-Dx":
-                from sumpy.kernel import LaplacianTargetDerivative
-
-                return AxisTargetDerivative(0, LaplacianTargetDerivative(base_knl))
-
-            if kernel_type == "Cahn-Hilliard-Laplacian-Dy":
-                from sumpy.kernel import LaplacianTargetDerivative
-
-                return AxisTargetDerivative(1, LaplacianTargetDerivative(base_knl))
-
-            if kernel_type == "Cahn-Hilliard-Dy":
-                return AxisTargetDerivative(1, base_knl)
 
             raise NotImplementedError("Kernel type not supported.")
 
@@ -2572,10 +2572,10 @@ class NearFieldInteractionTableManager:
             record_values,
         )
 
-        self._store_record_kwargs(
-            table_request,
-            self._kwargs_for_cache_storage(kwargs),
-        )
+        cache_kwargs = self._kwargs_for_cache_storage(kwargs)
+        if _uses_screened_derivative_table(kernel_bundle.sumpy_kernel):
+            cache_kwargs["screened_derivative_version"] = 1
+        self._store_record_kwargs(table_request, cache_kwargs)
 
         self.datafile.commit()
         t_db_write_end = time.perf_counter()

@@ -48,8 +48,9 @@ Current Support Matrix
      - Laplace 2D/3D
      - Supported for axis derivatives.
      - Supported for axis derivatives and fixed directional source derivatives.
-     - Supported when the represented derivative kernel can be constructed and
-       the symmetry action has sign/component metadata.
+     - Mixed source/target Laplace derivatives require a regularized external
+       table for their hypersingular self entries. Ordinary Duffy quadrature
+       rejects these entries.
      - Regression tests cover orbit reconstruction, sign metadata, mixed
        full/reduced-table guards, and derivative payload reconstruction.
    * - Near-field table generation
@@ -115,6 +116,23 @@ GitHub-hosted runner. Locally they run on the fp64 device ``PYOPENCL_CTX``
 selects, CPU or GPU (see :doc:`../development/testing`); see
 :doc:`validation_matrix` for the broader validation partitioning.
 
+Named Cartesian targets
+-----------------------
+
+The table manager accepts the Cartesian target-gradient suffixes
+``-Dx``, ``-Dy`` and ``-Dz`` for Laplace and Yukawa kernels. The
+component axis must exist in the requested dimension. The fixed-coefficient
+Cahn–Hilliard kernel and its Laplacian are two-dimensional and provide
+``-Dx`` and ``-Dy``. These aliases select the near-field operator. Consult
+the backend rows above when pairing the table with a far-field wrangler.
+
+For fixed Cahn–Hilliard coefficients, the 2D Laplacian and its gradient
+are also available with the locked Sumpy release. Tests compare the
+pointwise expressions against modified Bessel functions and an off-box
+OpenCL table entry against independent tensor quadrature. Existing local
+2D screened derivative tables without the corrected derivative version
+are recomputed on the next table-manager lookup.
+
 Source-direction quadrature at List 4 transitions
 -------------------------------------------------
 
@@ -162,3 +180,43 @@ whole source box. At order 8, point quadrature on List 4 makes about
 2,900 times the error of the other band. These figures isolate source
 quadrature from FMM truncation and apply to a constant direction; a varying
 direction also needs a rule for reconstructing its nodal components.
+
+FMMLIB derivative outputs
+-------------------------
+
+With a Laplace or Helmholtz kernel, the FMMLIB wrangler returns the requested
+scalar or target-gradient components in the order of the output kernels.
+A single derivative returns one array. A directional source derivative
+with a target gradient evaluates the dipole field gradient. A regression
+checks 2D and 3D Laplace and Helmholtz far-field solves against independent
+charge, dipole and dipole-gradient sums on separated source and target regions.
+The Helmholtz cases use distinct source/target coordinates. The tests include
+a noncanonical three-component output ordering. For
+overlapping source and target support, the singular mixed-derivative
+self interaction additionally requires an appropriate list-1 prescription.
+
+.. list-table:: Backend and kernel boundaries
+   :header-rows: 1
+
+   * - Backend
+     - Kernels
+     - Source and target derivative contract
+   * - FMMLIB
+     - 2D/3D Laplace and Helmholtz
+     - An outer axis target derivative selects a gradient component; an inner
+       directional source derivative supplies the dipole. Use a unit
+       direction for an axis source derivative.
+   * - Sumpy split
+     - Helmholtz and Yukawa
+     - Individual axis target and axis/directional source derivatives are
+       supported on the tested split paths. Mixed split wrapper chains are
+       explicitly rejected.
+   * - Duffy tables
+     - Laplace, Helmholtz and Yukawa
+     - First source or target derivatives are locally integrable. A mixed
+       derivative has a hypersingular self entry. Supply its finite-part
+       convention through a registered external table.
+   * - Duffy tables
+     - Fixed-coefficient 2D Cahn–Hilliard
+     - The named kernel, its Laplacian and their axis target gradients are
+       available. FMMLIB has no Cahn–Hilliard far-field implementation.
