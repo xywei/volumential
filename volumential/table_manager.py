@@ -924,10 +924,11 @@ class CahnHilliardKernel(ExpressionKernel):
         # Each modified Helmholtz Green function has the same delta term;
         # they cancel in the difference when taking the Laplacian.
         expr = lam1**2 * term1 - lam2**2 * term2 if self._apply_laplacian else term1 - term2
-        scaling_for_k0 = var("pi") / 2 * var("I")
-        scaling = -scaling_for_k0 / (2 * var("pi") * denom)
-
-        super().__init__(dim, expression=expr, global_scaling_const=scaling)
+        # Sumpy emits the global scaling as a standalone Loopy temporary.
+        # A purely imaginary Python constant there has no inferable precision.
+        # Fold the Hankel prefactor into the typed expression instead.
+        expr = (-var("I") / (4*denom)) * expr
+        super().__init__(dim, expression=expr, global_scaling_const=1)
 
         object.__setattr__(self, "b", b)
         object.__setattr__(self, "c", c)

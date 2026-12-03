@@ -100,22 +100,23 @@ Current Capability Matrix
      - The regression suite compares radial representations near the origin.
        The optional long-run case uses adaptive singular quadrature and checks
        the fourth-order PDE residual for a constant source.
-     - The same-box check requires ``--longrun``. Neither case establishes
-       convergence of a full volume FMM solve.
+     - The same-box check requires ``--longrun``. The component-volume suite also checks
+       native Sumpy refinement against the factored Green function.
    * - Stokes and Kelvin components, Biot–Savart, and Maxwell blocks
      - 2D/3D Stokes and plane-strain/3D Kelvin; 3D Biot–Savart and Maxwell
      - Scalar Cartesian components, including Stokes/Kelvin stress and Maxwell curl
      - Real static kernels and complex outgoing Maxwell potentials
      - Constitutive finite differences, direct cross products and vector-potential
        curl comparisons in ``test_free_space_components.py``.
-     - Full volume-FMM convergence and backend timings remain open.
+     - Native Sumpy volume convergence is checked by component in both supported
+       dimensions. The performance suite covers particle Stokes timings.
    * - Radial basis functions and signed Gaussian mixtures
      - 2D, 3D
      - Scalar kernels with fixed shape and mixture parameters
      - Real
      - Direct expression checks and a Gaussian table entry compared to the exact
        integral over the unit square.
-     - The pointwise mixture accuracy–runtime study varies 4–32 terms; full volume-FMM convergence remains open.
+     - The pointwise mixture accuracy–runtime study varies 4–32 terms; the volume suite checks mesh convergence.
    * - Periodic or hybrid boundary paths
      - Planned or experimental
      - Periodic-tail and hybrid validation workflows
@@ -126,7 +127,7 @@ Current Capability Matrix
 Reference, refinement and symmetry by mode
 ------------------------------------------
 
-The default Linux suite runs ``test_component_validation_matrix.py`` for 16
+The default Linux suite runs ``test_component_validation_matrix.py`` for 31
 free-space family/dimension combinations. Each case evaluates a scalar
 Cartesian component at particle displacements, checks inversion parity, and
 checks two successive refinements of a midpoint source-box integral against
@@ -140,7 +141,7 @@ source quadrature. End-to-end FMM evidence is listed separately below.
    * - Family and dimensions
      - Particle and component references
      - Integrated source and full solver
-     - Remaining check
+     - Component-volume coverage and limits
    * - Laplace (2D, 3D), Helmholtz (2D, 3D), Yukawa (2D, 3D)
      - Scalar closed forms, inversion, separated-box refinement
      - Volume tests in ``test_volume_fmm.py`` cover graded Laplace in 2D,
@@ -152,31 +153,33 @@ source quadrature. End-to-end FMM evidence is listed separately below.
        Kelvin stress from constitutive derivatives
      - Two reflected 2D table entries per family against independent box
        quadrature, plus manufactured 2D boundary fields
-     - Volume solver refinement in both dimensions, and 3D table references
+     - The native volume suite checks both dimensions and adjacent-cell integrals.
    * - Stokes (2D, 3D)
      - Off-diagonal velocity in both dimensions; 3D random-force velocity
        and pressure; constitutive stress in both dimensions
      - Reflected 2D off-diagonal volume entries against box quadrature
-     - Vector volume solver and pressure/stress refinement
+     - The native volume suite checks velocity, pressure and stress components.
    * - Biot–Savart and Maxwell (3D)
      - Direct cross product, loop-axis field, signed Biot–Savart component;
        complex Maxwell potential and curl from differentiated vector potential
      - Separated-box refinement for one nonzero component in each family
-     - Volume FMM for coupled outputs and near-singular targets
+     - Native volume refinement covers signed Biot–Savart components and both
+       complex Maxwell outputs; coupled-system conditioning is a separate study.
    * - Radial basis and Gaussian mixtures (2D, 3D)
      - Gaussian inversion and refinement in both dimensions; 2D direct
        multiquadric, inverse multiquadric, thin-plate and signed mixture
      - Gaussian volume table against analytic 2D square integral
-     - Other basis families in 3D, and full volume FMM convergence
+     - All four bases and the signed mixture have native 2D and 3D volume checks.
    * - Cahn–Hilliard (2D)
      - Near-origin radial representations at 50 radii
      - Optional same-box PDE residual in ``test_cahn_hilliard.py``
-     - Full volume solve with mesh refinement
+     - Native full volume solve with mesh refinement and a Bessel reference.
    * - Fractional Laplacian (1D, 2D, 3D)
      - Face quadrature and homogeneous cell scaling; signed off-cell weights
      - ``test_fractional_cell_constant.py`` checks direct and finite-cell
        references for the extent-aware graded 2D volume path
-     - 3D graded volume refinement and higher source interpolation orders
+     - Uniform 2D and 3D cell-constant solves have independent exterior references.
+       The graded physical error is tracked separately in issue 39.
 
 To run the new point, refinement and near-field checks locally, use
 ``pytest -q test/test_component_validation_matrix.py``. CI publishes one row
@@ -202,7 +205,7 @@ path.
 Native volume component convergence
 -----------------------------------
 
-The free-space component tests drive the Sumpy volume solver on two uniform
+The free-space component tests drive the Sumpy volume solver on successively refined uniform
 meshes with the same physical source cube and an affine density. A target in
 the touching diagonal box checks the actual near-field table against an
 independent tensor Gauss integral. Exterior targets sample the far field.
@@ -210,7 +213,8 @@ The tests record relative L2 errors at both mesh sizes and require a decrease.
 They cover biharmonic, Kelvin displacement and stress, Stokes velocity,
 pressure and stress, Biot–Savart, the Maxwell single layer and curl, four
 radial bases and a signed Gaussian mixture in their supported dimensions.
-The electromagnetic rows use a complex wave number. These component-wise
+The electromagnetic rows use a complex wave number. The suite also integrates
+the fixed-coefficient Cahn–Hilliard and cell-constant fractional kernels. These component-wise
 tests complement the coupled-vector manufactured and identity tests.
 
 Changes to the component matrix run a sharded accuracy check on pull
