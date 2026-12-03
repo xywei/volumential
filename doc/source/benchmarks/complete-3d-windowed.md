@@ -40,7 +40,10 @@ The separable family uses window parameter 16, six normalized channels
 and 16 heat nodes per graded panel. The production smooth quadrature
 uses 28 points per coordinate. At the edge of the declared parameter
 range the refinement to 40 points improved absolute agreement by two
-orders of magnitude. Every production-order table passed the channel
+orders of magnitude. If the acceptance criterion is scaled by the peak
+reference magnitude, smooth order 28 reaches $1.02\times10^{-11}$ in
+the worst case. Setting `smooth_quad_order=40` reduced that metric
+below $6.71\times10^{-14}$ across all six tables. Every production-order table passed the channel
 magnitude and conditioning checks. The largest condition number was
 1.79. These checks cover the algebraic assembly; the independent
 integrations test its numerical entry error.

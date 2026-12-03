@@ -131,6 +131,7 @@ not retried until it passes.
 
 near-field-feasibility
 particle-scaling
+native-volume
 complete-2d-windowed
 complete-3d-windowed
 ```
@@ -158,3 +159,6 @@ registration and a verified reload for order-four Yukawa and Helmholtz tables.
 
 {doc}`complete-3d-windowed` gives the 3D comparison with direct-volume
 references and native batched Duffy tables at matched accuracy.
+
+{doc}`native-volume` measures uniform and graded native Laplace volume solves,
+including memory and accuracy as quadrature, expansion order, and target radius vary.

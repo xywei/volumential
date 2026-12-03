@@ -361,6 +361,12 @@ class FPNDFMMLibExpansionWrangler(
         else:
             raise RuntimeError("Table type unrecognized.")
 
+        from volumential.mixed_laplace import validate_screened_mixed_tables
+        if "traversal" not in kwargs:
+            raise TypeError("FMMLib wrangler requires traversal")
+        validate_screened_mixed_tables(self.near_field_table, kernel_extra_kwargs, tree,
+                                       kwargs["traversal"], queue, source_extra_kwargs)
+
         # TODO: make all parameters table-specific (allow using inhomogeneous tables)
         kname = repr(self.tree_indep.target_kernels[0])
         self.root_table_source_box_extent = self.near_field_table[kname][
@@ -476,9 +482,6 @@ class FPNDFMMLibExpansionWrangler(
                     tree,
                     level,
                 )
-
-        if "traversal" not in kwargs:
-            raise TypeError("FMMLib wrangler requires traversal")
 
         from boxtree.array_context import (
             PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,

@@ -467,6 +467,25 @@ class FPNDSumpyExpansionWrangler(
                     "Laplace source"
                 )
 
+        self.screened_mixed_split = False
+        if helmholtz_split is not False:
+            order_one = (helmholtz_split_order == 1 and not helmholtz_split_term_tables
+                         and helmholtz_split_smooth_quad_order is None and not helmholtz_split_auto_config
+                         and not helmholtz_split_order1_legacy_subtraction)
+            mixed_tables = self._mixed_screened_split_tables(source_extra_kwargs, kernel_extra_kwargs, order_one)
+            if mixed_tables is not None:
+                self.near_field_table = mixed_tables
+                self.n_tables = {name: len(tables) for name, tables in mixed_tables.items()}
+                self.screened_mixed_split = True
+                # The complete physical mixed tables already include the remainder.
+                helmholtz_split = False
+                list1_extra_kwargs = dict(list1_extra_kwargs or {}, infer_kernel_scaling=False,
+                                          kernel_scaling_code="1.0", kernel_displacement_code="0.0")
+
+        from volumential.mixed_laplace import validate_screened_mixed_tables
+        validate_screened_mixed_tables(self.near_field_table, kernel_extra_kwargs, self.tree,
+                                       traversal, queue, source_extra_kwargs)
+
         # TODO: make all parameters table-specific (allow using inhomogeneous tables)
         kname = repr(self.tree_indep.target_kernels[0])
         self.root_table_source_box_extent = self.near_field_table[kname][

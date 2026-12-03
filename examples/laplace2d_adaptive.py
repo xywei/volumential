@@ -174,7 +174,7 @@ def build_adaptive_mesh(queue, q_order, max_leaves, source_eval):
 
 
 def solve(ctx, queue, mesh, *, q_order, m_order, nftable, tree_indep,
-          source_eval, solution_eval, measure_fmm=False):
+          source_eval, solution_eval, measure_fmm=False, target_extent_factor=0.):
     """Evaluate the volume potential on the quadrature nodes of *mesh*."""
     from volumential.expansion_wrangler_fpnd import FPNDExpansionWrangler
     from volumential.volume_fmm import drive_volume_fmm
@@ -187,6 +187,7 @@ def solve(ctx, queue, mesh, *, q_order, m_order, nftable, tree_indep,
     _, q_weights, tree, trav = mg.build_geometry_info(
         ctx, queue, DIM, q_order, mesh,
         bbox=np.array([[LOWER, UPPER]] * DIM, dtype=np.float64),
+        target_extent_factor=target_extent_factor,
     )
     wrangler = FPNDExpansionWrangler(
         tree_indep=tree_indep,
@@ -205,7 +206,8 @@ def solve(ctx, queue, mesh, *, q_order, m_order, nftable, tree_indep,
         queue.finish()
         fmm_start = perf_counter()
     (pot,) = drive_volume_fmm(
-        trav, wrangler, source_vals * q_weights, source_vals
+        trav, wrangler, source_vals * q_weights, source_vals,
+        extent_aware=bool(target_extent_factor),
     )
 
     if measure_fmm:
@@ -218,7 +220,10 @@ def solve(ctx, queue, mesh, *, q_order, m_order, nftable, tree_indep,
     leaf_sides = mesh.get_cell_measures() ** (1 / DIM)
     leaf_levels = np.rint(np.log2((UPPER - LOWER) / leaf_sides)).astype(int)
     return {
-        **({"fmm_seconds": fmm_seconds} if measure_fmm else {}),
+        **({"fmm_seconds": fmm_seconds,
+            "close_box_entries": sum(len(values) for values in
+                (trav.from_sep_close_smaller_lists, trav.from_sep_close_bigger_lists)
+                if values is not None)} if measure_fmm else {}),
         "nodes": nodes,
         "source": source_vals.get(),
         "approx": approx,

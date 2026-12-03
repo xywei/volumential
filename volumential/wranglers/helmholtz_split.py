@@ -78,6 +78,47 @@ logger = logging.getLogger(__name__)
 class HelmholtzSplitCorrectionMixin:
     """Near-field Helmholtz split correction, mixed into the sumpy wrangler."""
 
+    def _mixed_screened_split_tables(self, source_extra_kwargs, parameters, order_one):
+        """Assemble the logarithmic mixed remainder at each active physical box size."""
+        from sumpy.kernel import (
+            AxisSourceDerivative, AxisTargetDerivative, DirectionalSourceDerivative,
+            HelmholtzKernel, LaplaceKernel, YukawaKernel,
+        )
+        from volumential.mixed_laplace import build_mixed_screened_table
+        from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
+
+        outputs = self.tree_indep.target_kernels
+        if not all(isinstance(k, AxisTargetDerivative) and k.dim == 2
+                   and isinstance(k.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
+                   and isinstance(k.inner_kernel.inner_kernel, (HelmholtzKernel, YukawaKernel))
+                   and getattr(self.near_field_table[repr(k)][0], "integral_knl", None)
+                   == k.replace_base_kernel(LaplaceKernel(2))
+                   for k in outputs):
+            return None
+        if not order_one:
+            raise ValueError("regularized 2D mixed split tables use the order-one Laplace decomposition")
+
+        source_boxes = self.traversal.source_boxes.get(self.queue)
+        levels = self.tree.box_levels.get(self.queue)[source_boxes]
+        tables = {}
+        for k in outputs:
+            base = k.get_base_kernel()
+            name = base.helmholtz_k_name if isinstance(base, HelmholtzKernel) else base.yukawa_lambda_name
+            source = k.inner_kernel
+            if isinstance(source, AxisSourceDerivative):
+                kwargs = {"source_axis": source.axis}
+            else:
+                direction = _extract_symmetry_source_direction(k, source_extra_kwargs, self.queue)
+                if direction is None:
+                    raise ValueError(f"mixed split table requires the fixed source direction {source.dir_vec_name!r}")
+                kwargs = {"source_direction": direction, "direction_name": source.dir_vec_name}
+            tables[repr(k)] = [
+                build_mixed_screened_table(self.queue, base, k.axis, self.quad_order,
+                                          float(self.tree.root_extent)*0.5**level, parameters[name],
+                                          split=True, laplace_mixed=self.near_field_table[repr(k)][0], **kwargs)
+                for level in range(int(levels.min()), int(levels.max())+1)]
+        return tables
+
     def get_helmholtz_split_cache_accounting(
         self,
         parameter_count: int = 1,

@@ -1,10 +1,10 @@
-"""Distributional mixed source/target derivatives of the two-dimensional Laplace kernel."""
+"""Distributional mixed source/target derivatives of two-dimensional Laplace and screened kernels."""
 
 from math import pi
 from numbers import Integral
 
 import numpy as np
-from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, DirectionalSourceDerivative, LaplaceKernel
+from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
 from volumential.lagrange import barycentric_lagrange_weights, evaluate_lagrange_basis_1d
 from volumential.nearfield_potential_table import NearFieldInteractionTable
@@ -20,14 +20,14 @@ def _differentiation(nodes, weights):
     return matrix
 
 
-def _boundary(nodes, bary, extent, targets, target_axis, direction, order):
+def _boundary(nodes, bary, extent, targets, target_axis, direction, order, radial_factor, dtype):
     """Integrate (n.v) l_source times the first target derivative on the four edges."""
     points, weights = np.polynomial.legendre.leggauss(order)
     coords = extent*(points+1)/2
     weights = extent*weights/2
     q = len(nodes)
     tangential = np.array([evaluate_lagrange_basis_1d(nodes, i, coords, bary) for i in range(q)])
-    result = np.zeros((len(targets), q*q))
+    result = np.zeros((len(targets), q*q), dtype=dtype)
     for axis, component in enumerate(direction):
         if component == 0:
             continue
@@ -40,7 +40,7 @@ def _boundary(nodes, bary, extent, targets, target_axis, direction, order):
             for lo in range(0, len(targets), 256):
                 sl = slice(lo, lo+256)
                 d = targets[sl, None, :] - edge
-                grad = -d[:, :, target_axis]/(2*pi*np.sum(d*d, axis=2))
+                grad = d[:, :, target_axis]*radial_factor(np.linalg.norm(d, axis=2))
                 result[sl] += (normal*component*grad*weights) @ basis.reshape(q*q, order).T
     return result
 
@@ -54,13 +54,124 @@ def mixed_laplace_table(gradient_table, source_axis=None, *, source_direction=No
     coefficient is +δ_ij/2. Integration by parts includes this coefficient
     automatically, together with the zero-extension boundary term.
     """
+    first = gradient_table.integral_knl
+    if not isinstance(first, AxisTargetDerivative) or not isinstance(first.inner_kernel, LaplaceKernel):
+        raise ValueError("a built 2D first target-derivative Laplace table is required")
+    return _mixed_table(gradient_table, source_axis, source_direction, direction_name, boundary_tolerance,
+                        lambda r: -1/(2*pi*r*r))
+
+
+def build_mixed_screened_table(queue, kernel, target_axis, q, extent, parameter, *, source_axis=None,
+                               source_direction=None, direction_name="direction", split=False,
+                               boundary_tolerance=2e-13, build_config=None, laplace_mixed=None):
+    """Build a physical-size 2D mixed table for a positive real wavenumber or screening rate.
+
+    With split=True, integrate the screened-minus-Laplace remainder by parts
+    and add the regularized Laplace channel. Only that channel carries contact.
+    """
+    from scipy.special import hankel1, k1
+    from volumential.nearfield_potential_table import DuffyBuildConfig
+
+    if kernel.dim != 2 or not isinstance(kernel, (HelmholtzKernel, YukawaKernel)):
+        raise ValueError("expected a 2D Helmholtz or Yukawa kernel")
+    if not np.isscalar(parameter) or not np.isrealobj(parameter) or not np.isfinite(parameter) or parameter <= 0:
+        raise ValueError("parameter must be finite, real and positive")
+    if not isinstance(target_axis, Integral) or target_axis not in (0, 1):
+        raise ValueError("target_axis must be 0 or 1")
+    if not np.isfinite(extent) or extent <= 0:
+        raise ValueError("extent must be finite and positive")
+    helmholtz = isinstance(kernel, HelmholtzKernel)
+    dtype = np.complex128 if helmholtz else np.float64
+    name = kernel.helmholtz_k_name if helmholtz else kernel.yukawa_lambda_name
+    if build_config is None:
+        build_config = DuffyBuildConfig(regular_quad_order=max(24, 2*q), radial_quad_order=max(49, 4*q+1))
+
+    def first_table(base, table_dtype, parameters):
+        table = NearFieldInteractionTable(q, dim=2, dtype=table_dtype, source_box_extent=extent,
+                                          sumpy_kernel=AxisTargetDerivative(target_axis, base),
+                                          derive_kernel_func=False, progress_bar=False)
+        table.build_table(queue=queue, build_config=build_config, **parameters)
+        return table
+
+    first = first_table(kernel, dtype, {name: parameter})
+    args = (source_axis, source_direction, direction_name, boundary_tolerance)
+    if helmholtz:
+        def screened_factor(r):
+            return -0.25j*parameter*hankel1(1, parameter*r)/r
+    else:
+        def screened_factor(r):
+            return -parameter*k1(parameter*r)/(2*pi*r)
+
+    if laplace_mixed is not None and not split:
+        raise ValueError("supplying a Laplace mixed table requires split=True")
+    if split:
+        laplace = first_table(LaplaceKernel(2), np.float64, {})
+        if laplace_mixed is None:
+            singular = mixed_laplace_table(laplace, source_axis, source_direction=source_direction,
+                                           direction_name=direction_name, boundary_tolerance=boundary_tolerance)
+        else:
+            source = (AxisSourceDerivative(source_axis, LaplaceKernel(2)) if source_axis is not None
+                      else DirectionalSourceDerivative(LaplaceKernel(2), direction_name))
+            if (not laplace_mixed.is_built or laplace_mixed.quad_order != q
+                    or laplace_mixed.integral_knl != AxisTargetDerivative(target_axis, source)
+                    or not np.allclose(laplace_mixed.q_points/laplace_mixed.source_box_extent,
+                                       laplace.q_points/extent)):
+                raise ValueError("expected a matching regularized Laplace mixed table on the same reference grid")
+            if source_direction is not None and (laplace_mixed.symmetry_source_direction is None
+                    or not np.allclose(laplace_mixed.symmetry_source_direction, source_direction)):
+                raise ValueError("Laplace mixed table must use the same fixed source direction")
+            singular = laplace_mixed
+        table = _mixed_table(first, *args, lambda r: screened_factor(r)+1/(2*pi*r*r),
+                             subtract_gradient=laplace)
+        # The reduced index sets can differ for Helmholtz and Laplace kernels.
+        laplace_data = (singular.reconstruct_full_table_from_symmetry()
+                        if singular.table_data_is_symmetry_reduced else singular.data)
+        table.set_reduced_table_data(table.reduced_entry_ids, table.data + laplace_data[table.reduced_entry_ids])
+    else:
+        table = _mixed_table(first, *args, screened_factor)
+    # The table depends on this parameter and physical box width.
+    setattr(table, name, parameter)
+    return table
+
+
+def validate_screened_mixed_tables(tables_by_name, parameters, tree, traversal, queue, source_kwargs):
+    """Check physical level coverage and the direction of regularized screened inputs."""
+    from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
+
+    extents = None
+    for tables in tables_by_name.values():
+        first = getattr(tables[0], "integral_knl", None)
+        if (not isinstance(first, AxisTargetDerivative) or first.dim != 2
+                or not isinstance(first.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
+                or not isinstance(first.inner_kernel.inner_kernel, (HelmholtzKernel, YukawaKernel))):
+            continue
+        base = first.get_base_kernel()
+        name = base.helmholtz_k_name if isinstance(base, HelmholtzKernel) else base.yukawa_lambda_name
+        parameter = parameters[name]
+        if extents is None:
+            source_boxes = traversal.source_boxes.get(queue)
+            levels = np.unique(tree.box_levels.get(queue)[source_boxes]).astype(int)
+            extents = tree.root_extent*0.5**levels
+        widths = [t.source_box_extent for t in tables]
+        if any(not np.any(np.isclose(widths, extent, rtol=1e-12, atol=0)) for extent in extents):
+            raise ValueError("screened mixed tables must cover every physical source box width")
+        direction = _extract_symmetry_source_direction(first, source_kwargs, queue)
+        for table in tables:
+            if hasattr(table, name) and getattr(table, name) != parameter:
+                raise ValueError(f"screened mixed table parameter {name} differs from the FMM parameter")
+            if isinstance(first.inner_kernel, DirectionalSourceDerivative) and (
+                    direction is None or table.symmetry_source_direction is None
+                    or not np.allclose(table.symmetry_source_direction, direction)):
+                raise ValueError("screened mixed table must use the same fixed source direction as the FMM")
+
+
+def _mixed_table(gradient_table, source_axis, source_direction, direction_name, boundary_tolerance,
+                 radial_factor, subtract_gradient=None):
     from volumential.table_manager import EXTERNAL_TABLE_BUILD_METHOD
 
     first = gradient_table.integral_knl
-    if (not gradient_table.is_built or gradient_table.dim != 2
-            or not isinstance(first, AxisTargetDerivative)
-            or not isinstance(first.inner_kernel, LaplaceKernel)):
-        raise ValueError("a built 2D first target-derivative Laplace table is required")
+    if not gradient_table.is_built or gradient_table.dim != 2:
+        raise ValueError("a built 2D first target-derivative table is required")
     if (source_axis is None) == (source_direction is None):
         raise ValueError("supply exactly one source_axis or source_direction")
     if not np.isfinite(boundary_tolerance) or boundary_tolerance <= 0:
@@ -94,18 +205,22 @@ def mixed_laplace_table(gradient_table, source_axis=None, *, source_direction=No
     targets = np.array([table.find_target_point(t, c) for c in range(table.n_cases)
                         for t in range(table.n_q_points)])
     order = max(12, 2*q)
-    previous = _boundary(nodes, bary, extent, targets, first.axis, direction, order)
+    previous = _boundary(nodes, bary, extent, targets, first.axis, direction, order, radial_factor, table.dtype)
     for _ in range(8):
         order *= 2
-        boundary = _boundary(nodes, bary, extent, targets, first.axis, direction, order)
+        boundary = _boundary(nodes, bary, extent, targets, first.axis, direction, order, radial_factor, table.dtype)
         if np.max(abs(boundary-previous)) <= boundary_tolerance*(1+np.max(abs(boundary))):
             break
         previous = boundary
     else:
-        raise ValueError("mixed Laplace edge integration failed to converge")
+        raise ValueError("mixed derivative edge integration failed to converge")
 
     first_data = (gradient_table.reconstruct_full_table_from_symmetry()
                   if gradient_table.table_data_is_symmetry_reduced else gradient_table.data)
+    if subtract_gradient is not None:
+        sub_data = (subtract_gradient.reconstruct_full_table_from_symmetry()
+                    if subtract_gradient.table_data_is_symmetry_reduced else subtract_gradient.data)
+        first_data = first_data-sub_data
     gradient = first_data.reshape(table.n_cases, q*q, q*q)
     full = (boundary.reshape(gradient.shape).transpose(0, 2, 1)
             - directional.T @ gradient).ravel()
