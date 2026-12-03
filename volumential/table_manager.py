@@ -2547,38 +2547,10 @@ class NearFieldInteractionTableManager:
         )
 
         t_db_write_start = time.perf_counter()
-        self.datafile.execute(
-            """
-            INSERT INTO nearfield_cache (
-                dim, kernel_type, q_order, source_box_level,
-                n_q_points, quad_order, n_pairs,
-                source_box_extent, source_box_level_stored,
-                case_encoding_base, case_encoding_shift,
-                build_method, kernel_type_cached, payload
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-            )
-            ON CONFLICT(dim, kernel_type, q_order, source_box_level) DO UPDATE SET
-                n_q_points=excluded.n_q_points,
-                quad_order=excluded.quad_order,
-                n_pairs=excluded.n_pairs,
-                source_box_extent=excluded.source_box_extent,
-                source_box_level_stored=excluded.source_box_level_stored,
-                case_encoding_base=excluded.case_encoding_base,
-                case_encoding_shift=excluded.case_encoding_shift,
-                build_method=excluded.build_method,
-                kernel_type_cached=excluded.kernel_type_cached,
-                payload=excluded.payload
-            """,
-            record_values,
-        )
-
         cache_kwargs = self._kwargs_for_cache_storage(kwargs)
         if _uses_screened_derivative_table(kernel_bundle.sumpy_kernel):
             cache_kwargs["screened_derivative_version"] = 1
-        self._store_record_kwargs(table_request, cache_kwargs)
-
-        self.datafile.commit()
+        self._write_cache_entry(table_request, record_values, cache_kwargs)
         t_db_write_end = time.perf_counter()
 
         self.last_compute_timings = {
@@ -2814,28 +2786,7 @@ assemble_windowed_parameterized_table`) under the standard
             )
         )
 
-        # The record and its kwargs are one entry: a payload committed
-        # without its checksum rows destroys whatever valid entry the slot
-        # held and reloads as corruption, and __exit__ commits
-        # unconditionally, so a failure between the two writes would be
-        # committed on the way out.  SAVEPOINT scopes both, and the
-        # rollback restores the previous entry intact.
-        self.datafile.execute("SAVEPOINT volumential_register_external")
-        try:
-            self._write_external_record(record_values)
-            self._store_record_kwargs(table_request, cache_kwargs)
-        except BaseException:
-            self.datafile.execute(
-                "ROLLBACK TO SAVEPOINT volumential_register_external"
-            )
-            self.datafile.execute(
-                "RELEASE SAVEPOINT volumential_register_external"
-            )
-            raise
-        self.datafile.execute(
-            "RELEASE SAVEPOINT volumential_register_external"
-        )
-        self.datafile.commit()
+        self._write_cache_entry(table_request, record_values, cache_kwargs)
 
         self.last_register_timings = {
             "total_s": time.perf_counter() - t_register_start,
@@ -2844,9 +2795,27 @@ assemble_windowed_parameterized_table`) under the standard
 
         return table_request
 
-    def _write_external_record(self, record_values):
-        """The record upsert alone; the caller scopes it together with the
-        kwargs write so the pair is atomic."""
+    def _write_cache_entry(self, table_request, record_values, cache_kwargs):
+        """Publish the table payload and its build parameters together."""
+        # Keep earlier work on this connection intact if the write fails.
+        # On success, commit before returning as both public writers promise.
+        conn = self.datafile
+        had_transaction = conn.in_transaction
+        conn.execute("SAVEPOINT table_cache_entry")
+        try:
+            self._upsert_record(record_values)
+            self._store_record_kwargs(table_request, cache_kwargs)
+            conn.commit()
+        except BaseException:
+            if had_transaction and conn.in_transaction:
+                conn.execute("ROLLBACK TO table_cache_entry")
+                conn.execute("RELEASE table_cache_entry")
+            else:
+                # SQLite may already have rolled back on an I/O error.
+                conn.rollback()
+            raise
+
+    def _upsert_record(self, record_values):
         self.datafile.execute(
             """
             INSERT INTO nearfield_cache (
