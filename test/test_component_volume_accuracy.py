@@ -150,7 +150,7 @@ def test_volume_refinement(tmp_path, family, dim, record_property):
                 level,
                 fractional=family == "fractional",
             )
-            for level in ((2, 3, 4) if dim == 2 else (2, 3))
+            for level in ((2, 3, 4) if dim == 2 or family == "fractional" else (2, 3))
         ]
     for level, error in enumerate(errors, start=2):
         record_property(f"relative_l2_level_{level}", float(error))
