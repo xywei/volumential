@@ -220,3 +220,88 @@ self interaction additionally requires an appropriate list-1 prescription.
      - Fixed-coefficient 2D Cahn–Hilliard
      - The named kernel, its Laplacian and their axis target gradients are
        available. FMMLIB has no Cahn–Hilliard far-field implementation.
+
+Regularized mixed 2D Laplace volume table
+-----------------------------------------
+
+With :math:`G(d)=-\log|d|/(2\pi)`, source differentiation carries the
+opposite sign to target differentiation. The distribution
+:math:`\partial_{x_i}\partial_{y_j}G` has contact term
+:math:`+\delta_{ij}\delta(x-y)/2`. For a source cardinal polynomial
+:math:`L` on a square :math:`B`, integrate the source derivative by parts:
+
+.. math::
+
+   \int_B L\,\partial_{y_j}\partial_{x_i}G
+   = \int_{\partial B} n_j L\,\partial_{x_i}G\,ds
+      - \int_B (\partial_j L)\,\partial_{x_i}G\,dy.
+
+Here :math:`n` is the outward unit normal. The right side includes the contact
+term with the stated sign. No additional point mass is added. The first
+term integrates the four edges to tolerance. The second uses a built
+first target-derivative Duffy table and the exact nodal differentiation
+matrix of the cardinal basis. In particular, at the center of a constant
+square the diagonal components are each 1/2 and the mixed cross component
+is zero. The sum of the two diagonal components is the identity on the
+self cell and zero on all disjoint cells.
+
+.. code-block:: python
+
+   from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
+   from volumential.mixed_laplace import mixed_laplace_table
+
+   dx = AxisTargetDerivative(0, LaplaceKernel(2))
+   first, _ = manager.get_table(2, repr(dx), 3, sumpy_knl=dx, queue=queue)
+   xy = mixed_laplace_table(first, source_axis=1)
+   manager.register_external_table(2, repr(xy.integral_knl), 3, xy,
+                                   sumpy_knl=xy.integral_knl)
+
+Pass ``source_direction=(vx, vy)`` instead of ``source_axis`` for a fixed
+direction. Use the same direction for every source in the FMM and record it
+as ``symmetry_source_direction`` when registering/loading that table. The
+2D mixed Laplace volume entries scale as the zeroth power of box width. The
+complete example ``scripts/mixed_laplace_refinement.py`` reuses one table
+per output component across levels with unit scaling and zero displacement.
+
+The Helmholtz and Yukawa fundamental solutions share the leading logarithm
+in 2D, so the same local contact sign applies with their usual positive
+fundamental-solution normalization. Their regular remainders, parameters and
+level-dependent scaling still enter the boundary and volume integrals. The
+Laplace table above is only for Laplace; a screened implementation needs
+its own kernel-specific quadrature and overlapping-support validation.
+
+Run the manufactured field with either ``--backend fmmlib`` or
+``--backend sumpy``. Both backends use exactly the same near-field tables.
+The Sumpy setup declares a single source dipole shared by the two target
+gradient outputs. On the 36-target smoke mesh, both backends recovered the
+manufactured field with relative L2 error 0.145.
+
+For screened follow-up, the exact trace supplies a second independent check.
+With ``I`` the same-cell nodal identity and ``V`` the scalar volume table,
+the trace of the two mixed diagonal tables must be ``I + k² V`` for outgoing
+Helmholtz and ``I - λ² V`` for Yukawa. A Laplace-split implementation adds
+the contact exactly once; the mixed Hessian of the screened remainder has a
+locally integrable logarithmic singularity. Test the assembled operator on a
+compact smooth function u by setting the density to its Helmholtz or Yukawa
+operator and comparing the output with the negative mixed Hessian of u.
+
+For the manufactured u(x,y) = p(x)p(y), with p(x) = (1−4x²)⁴ on the
+unit square and zero extension, the FMMLIB solve at expansion order 14
+gave the following errors against the analytic negative mixed Hessian.
+Each cell used three Gauss nodes per axis.
+
+.. list-table:: Overlapping-support manufactured volume field
+   :header-rows: 1
+
+   * - Targets
+     - Relative L2
+     - Maximum absolute
+   * - 36
+     - 1.450e-1
+     - 3.013
+   * - 144
+     - 1.632e-2
+     - 0.3383
+   * - 576
+     - 1.438e-3
+     - 0.03163

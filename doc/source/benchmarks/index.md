@@ -131,6 +131,7 @@ not retried until it passes.
 
 near-field-feasibility
 particle-scaling
+complete-2d-windowed
 ```
 
 {doc}`near-field-feasibility` compares interpolation and matrix factorization
@@ -150,3 +151,6 @@ box IDs only. Record peak resident/device memory separately.
 
 {doc}`particle-scaling` compares direct Laplace and Stokes kernel evaluation
 with a particle FMM on uniform and concentrated point clouds.
+
+{doc}`complete-2d-windowed` compares windowed and direct Duffy builds through
+registration and a verified reload for order-four Yukawa and Helmholtz tables.

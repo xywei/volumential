@@ -331,3 +331,39 @@ qualifying probes on the 49-cell mesh, both traversals gave 5.58e-3.
 The exact cell-reference errors were 1.87e-2 and 1.79e-2 on the coarse mesh
 and 3.54e-3 for both traversals on the finer mesh. Close lists can be
 nonempty while making no numerical difference at a particular probe.
+
+#### Varying the fractional close-cell quadrature
+
+The same script accepts `--close-orders 1 2 4 8`. For each graded mesh, it
+performs one FMM solve at radius 0.6 leaf widths and expansion order 2.
+It replaces only the contributions of the actual close List 3/4 pairs by
+tensor Gauss integration of their constant source density. This experiment
+holds the multipoles, traversal, density and target points fixed. The
+direct reference uses the same close-cell rule; the physical reference
+integrates every square analytically. Errors below cover all target nodes.
+
+| Cells | Radius | Close order per axis | Relative L2 against matching direct rule | Relative L2 against exact cells |
+|---:|---:|---:|---:|---:|
+| 16 | 0 | 1 | 0.001036 | 0.003507 |
+| 16 | 0.6 | 1 | 0.00001774 | 0.004114 |
+| 16 | 0.6 | 2 | 0.00001775 | 0.003352 |
+| 16 | 0.6 | 4 | 0.00001775 | 0.00327402 |
+| 16 | 0.6 | 8 | 0.00001775 | 0.00327384 |
+| 49 | 0 | 1 | 0.005245 | 0.017378 |
+| 49 | 0.6 | 1 | 0.0004945 | 0.020155 |
+| 49 | 0.6 | 2 | 0.0004955 | 0.017278 |
+| 49 | 0.6 | 4 | 0.0004956 | 0.0170342 |
+| 49 | 0.6 | 8 | 0.0004956 | 0.0170334 |
+| 181 | 0 | 1 | 0.011029 | 0.049555 |
+| 181 | 0.6 | 1 | 0.003005 | 0.055427 |
+| 181 | 0.6 | 2 | 0.003016 | 0.049430 |
+| 181 | 0.6 | 4 | 0.003017 | 0.0490255 |
+| 181 | 0.6 | 8 | 0.003017 | 0.0490244 |
+
+The three meshes have respectively 21/28, 50/60 and 114/114 close entries in
+Lists 3/4 with extents enabled. Refining only the close rule gives a small
+physical improvement over the radius-zero baseline on every mesh. The total
+error still grows across this refinement series. The report separately records
+the norms of the FMM expansion error, the close-cell quadrature error, and
+the remaining far-cell midpoint error, all normalized by the same exact-cell
+field norm. These are norms of signed vector contributions and need not add.

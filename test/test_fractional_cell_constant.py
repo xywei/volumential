@@ -96,3 +96,47 @@ def test_fractional_evaluation_rejects_missing_diagonal_or_target_density(point_
     with pytest.raises(ValueError, match=message):
         drive_volume_fmm(SimpleNamespace(tree=tree), Wrangler(), np.ones(1), np.ones(1),
                          direct_evaluation=point_sum, auto_interpolate_targets=False)
+
+
+def test_close_quadrature_refinement_study(record_property):
+    """Compare fixed-traversal rules on all targets, keeping absolute FMM error fixed."""
+    import json
+    import runpy
+    from pathlib import Path
+    from _opencl_test_utils import create_table_build_queue_or_skip
+
+    queue = create_table_build_queue_or_skip()
+    study = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts"
+                               / "fractional_extent_refinement.py"))
+    series = [study["run_level"](queue, level, close_orders=(1, 2, 4, 8))
+              for level in (2, 3, 4)]
+    record_property("fractional_close_quadrature", json.dumps(series))
+    for baseline, *fixed in series:
+        np.testing.assert_allclose([r["absolute_l2_expansion"] for r in fixed],
+                                   fixed[0]["absolute_l2_expansion"], rtol=1e-10, atol=1e-13)
+        assert all(np.isfinite(r["relative_l2_cell"]) for r in [baseline, *fixed])
+        assert all(r["list3_close"] and r["list4_close"] for r in fixed)
+
+
+def test_close_quadrature_changes_only_listed_source_target_pairs():
+    import runpy
+    from pathlib import Path
+    from scipy.integrate import dblquad
+
+    study = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts"
+                               / "fractional_extent_refinement.py"))
+    centers = np.array([[0.2, -0.1], [1.1, 0.65], [-0.65, 0.8]])
+    areas = np.array([0.25, 0.4**2, 0.3**2])
+    density = np.array([1.7, -0.8, 0.4])
+    pairs = np.array([[0, 0, 1], [2, 1, 0]])
+    expected = np.zeros(3)
+    for target, source in pairs.T:
+        dx, dy = centers[target] - centers[source]
+        h = np.sqrt(areas[source])/2
+        def integrand(y, x):
+            return ((dx-x)**2 + (dy-y)**2)**(-1.5)
+        exact = dblquad(integrand, -h, h, -h, h)[0]
+        midpoint = areas[source]*(dx*dx+dy*dy)**(-1.5)
+        expected[target] -= density[source]*(exact-midpoint)/(2*np.pi)
+    actual = study["_close_correction"](centers, areas, density, pairs, 8)
+    np.testing.assert_allclose(actual, expected, atol=2e-14)
