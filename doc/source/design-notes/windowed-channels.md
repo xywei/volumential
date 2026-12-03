@@ -217,7 +217,7 @@ to 2.2e-10. At 160/251 it took 27.8 seconds and differed by at most
 The separate regression tests compare representative 3D entries with Duffy
 and smooth coarser-box integrals with tensor Gauss quadrature.
 
-### Selecting the 2D separable family for a complete table
+### Selecting the separable family for a complete table
 
 Pass `channel_builder="separable"` to either complete windowed assembler.
 For example, this builds an order-four outgoing Helmholtz table with its
@@ -242,7 +242,8 @@ cache directory. An incomplete or corrupt family rebuilds the missing
 channels using their actual channel indices. Real-parameter and damped
 assemblies reuse a valid family across parameters.
 
-The measured order-four 2D configurations and accuracy limits are in
-{doc}`../benchmarks/complete-2d-windowed`. The entry evaluator supports
+The measured configurations and accuracy limits are in
+{doc}`../benchmarks/complete-2d-windowed` for order-four 2D tables and
+{doc}`../benchmarks/complete-3d-windowed` for order-three 3D tables. The entry evaluator supports
 orders through six and window parameter at least four. Duffy angular and
 radial order arguments apply to the Duffy builder.
