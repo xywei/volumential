@@ -124,6 +124,7 @@ not retried until it passes.
 :hidden:
 
 near-field-feasibility
+particle-scaling
 ```
 
 {doc}`near-field-feasibility` compares interpolation and matrix factorization
@@ -140,3 +141,6 @@ count by the corresponding base List 1 phase seconds to report pairs per
 second. Smooth remainder passes using a different quadrature need their own
 source counts. The reported CSR bytes cover the stored neighbor offsets and
 box IDs only. Record peak resident/device memory separately.
+
+{doc}`particle-scaling` compares direct Laplace and Stokes kernel evaluation
+with a particle FMM on uniform and concentrated point clouds.
