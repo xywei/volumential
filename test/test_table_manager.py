@@ -27,6 +27,7 @@ THE SOFTWARE.
 
 import logging
 import os
+import sqlite3
 import subprocess
 from shutil import copyfile
 
@@ -152,6 +153,80 @@ def test_get_table_derivative_builds(
     assert table.is_built
     values = np.array([table.get_entry_data(i) for i in range(len(table.data))])
     assert np.all(np.isfinite(values))
+
+
+@pytest.mark.parametrize("rebuild", [False, True], ids=["first-build", "rebuild"])
+def test_native_cache_write_is_atomic_and_retryable(tmp_path, rebuild):
+    cache = str(tmp_path / "atomic.sqlite")
+    request = TableRequest.from_args(2, "Yukawa", 1, 0)
+    with NFTable(cache, progress_bar=False) as manager:
+        if rebuild:
+            original, _ = manager.get_table(2, "Yukawa", 1, lam=1.)
+            old_payload = manager._load_record(request)["payload"]
+            old_kwargs = manager._load_record_kwargs(request)
+            # The failed entry should not roll back unrelated pending work.
+            manager._store_meta_value("test_pending", "earlier")
+
+        # Fail during an actual kwargs INSERT, after the payload upsert and
+        # after the previous kwargs have been deleted.
+        manager.datafile.execute("""
+            CREATE TEMP TRIGGER reject_lam BEFORE INSERT ON nearfield_cache_kwargs
+            WHEN NEW.key='lam' BEGIN SELECT RAISE(ABORT, 'injected write failure'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="injected write failure"):
+            manager.get_table(2, "Yukawa", 1, lam=2., force_recompute=rebuild)
+
+        if rebuild:
+            assert manager._load_record(request)["payload"] == old_payload
+            assert manager._load_record_kwargs(request) == old_kwargs
+            assert manager._get_meta_value("test_pending") == "earlier"
+        else:
+            assert not manager._record_exists(request)
+            assert not manager._load_record_kwargs(request)
+
+    # Reopen after the manager's normal commit-on-exit. A partial first build
+    # must still miss, and a failed replacement must still load its old data.
+    with NFTable(cache, read_only=True) as reader:
+        if rebuild:
+            restored = reader.load_saved_table(2, "Yukawa", 1, lam=1.)
+            np.testing.assert_array_equal(restored.data, original.data)
+        else:
+            with pytest.raises(RuntimeError, match="cache miss"):
+                reader.get_table(2, "Yukawa", 1, lam=2.)
+
+    with NFTable(cache, progress_bar=False) as writer:
+        recovered, built = writer.get_table(2, "Yukawa", 1, lam=2., force_recompute=rebuild)
+        assert built
+        with NFTable(cache, read_only=True) as reader:
+            loaded, built = reader.get_table(2, "Yukawa", 1, lam=2.)
+            assert not built
+            np.testing.assert_array_equal(loaded.data, recovered.data)
+
+
+def test_failed_native_commit_can_retry_on_same_connection(tmp_path):
+    cache = str(tmp_path / "commit.sqlite")
+    request = TableRequest.from_args(2, "Laplace", 1, 0)
+
+    def deny_commit(action, argument, *_):
+        if action == sqlite3.SQLITE_TRANSACTION and argument == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with NFTable(cache, progress_bar=False) as manager:
+        manager.datafile.set_authorizer(deny_commit)
+        try:
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                manager.get_table(2, "Laplace", 1)
+        finally:
+            manager.datafile.set_authorizer(None)
+        assert not manager.datafile.in_transaction
+        assert not manager._record_exists(request)
+
+        _, built = manager.get_table(2, "Laplace", 1)
+        assert built
+        with NFTable(cache, read_only=True) as reader:
+            _, built = reader.get_table(2, "Laplace", 1)
+            assert not built
 
 
 def test_load_saved_yukawa_table_rejects_lambda_mismatch(ctx_factory, tmp_path):
