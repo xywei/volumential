@@ -68,3 +68,29 @@ def test_screened_overlapping_manufactured_volume(record_property, backend, equa
     errors = [row["relative_l2"] for row in results]
     assert errors[2] < errors[1] < errors[0]
     assert errors[2] < .01
+
+
+def test_screened_input_guards():
+    from types import SimpleNamespace
+    from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative
+    from volumential.mixed_laplace import validate_screened_mixed_tables
+
+    base = YukawaKernel(2)
+    kernel = AxisTargetDerivative(0, DirectionalSourceDerivative(base, "direction"))
+    table = SimpleNamespace(integral_knl=kernel, source_box_extent=.5,
+                            symmetry_source_direction=[1., 0.])
+    setattr(table, base.yukawa_lambda_name, 1.3)
+    # Two source boxes at level one; no OpenCL runtime is needed for these checks.
+    tree = SimpleNamespace(root_extent=1., box_levels=SimpleNamespace(get=lambda _: np.array([0, 1, 1])))
+    traversal = SimpleNamespace(source_boxes=SimpleNamespace(get=lambda _: np.array([1, 2])))
+    def check(parameter=1.3, direction=(1., 0.)):
+        validate_screened_mixed_tables({repr(kernel): [table]}, {base.yukawa_lambda_name: parameter},
+                                       tree, traversal, None, {"direction": direction})
+    check()
+    with pytest.raises(ValueError, match="parameter"):
+        check(parameter=2.1)
+    with pytest.raises(ValueError, match="direction"):
+        check(direction=(0., 1.))
+    table.source_box_extent = 1.
+    with pytest.raises(ValueError, match="physical source box width"):
+        check()

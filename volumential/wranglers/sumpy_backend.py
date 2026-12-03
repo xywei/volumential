@@ -469,12 +469,11 @@ class FPNDSumpyExpansionWrangler(
 
         self.screened_mixed_split = False
         if helmholtz_split is not False:
-            mixed_tables = self._mixed_screened_split_tables(source_extra_kwargs, kernel_extra_kwargs)
+            order_one = (helmholtz_split_order == 1 and not helmholtz_split_term_tables
+                         and helmholtz_split_smooth_quad_order is None and not helmholtz_split_auto_config
+                         and not helmholtz_split_order1_legacy_subtraction)
+            mixed_tables = self._mixed_screened_split_tables(source_extra_kwargs, kernel_extra_kwargs, order_one)
             if mixed_tables is not None:
-                if (helmholtz_split_order != 1 or helmholtz_split_term_tables
-                        or helmholtz_split_smooth_quad_order is not None or helmholtz_split_auto_config
-                        or helmholtz_split_order1_legacy_subtraction):
-                    raise ValueError("regularized 2D mixed split tables use the order-one Laplace decomposition")
                 self.near_field_table = mixed_tables
                 self.n_tables = {name: len(tables) for name, tables in mixed_tables.items()}
                 self.screened_mixed_split = True
@@ -484,7 +483,8 @@ class FPNDSumpyExpansionWrangler(
                                           kernel_scaling_code="1.0", kernel_displacement_code="0.0")
 
         from volumential.mixed_laplace import validate_screened_mixed_tables
-        validate_screened_mixed_tables(self.near_field_table, kernel_extra_kwargs, self.tree, traversal, queue, source_extra_kwargs)
+        validate_screened_mixed_tables(self.near_field_table, kernel_extra_kwargs, self.tree,
+                                       traversal, queue, source_extra_kwargs)
 
         # TODO: make all parameters table-specific (allow using inhomogeneous tables)
         kname = repr(self.tree_indep.target_kernels[0])

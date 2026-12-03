@@ -78,7 +78,7 @@ logger = logging.getLogger(__name__)
 class HelmholtzSplitCorrectionMixin:
     """Near-field Helmholtz split correction, mixed into the sumpy wrangler."""
 
-    def _mixed_screened_split_tables(self, source_extra_kwargs, parameters):
+    def _mixed_screened_split_tables(self, source_extra_kwargs, parameters, order_one):
         """Assemble the logarithmic mixed remainder at each active physical box size."""
         from sumpy.kernel import (
             AxisSourceDerivative, AxisTargetDerivative, DirectionalSourceDerivative,
@@ -91,9 +91,12 @@ class HelmholtzSplitCorrectionMixin:
         if not all(isinstance(k, AxisTargetDerivative) and k.dim == 2
                    and isinstance(k.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
                    and isinstance(k.inner_kernel.inner_kernel, (HelmholtzKernel, YukawaKernel))
-                   and self.near_field_table[repr(k)][0].integral_knl == k.replace_base_kernel(LaplaceKernel(2))
+                   and getattr(self.near_field_table[repr(k)][0], "integral_knl", None)
+                   == k.replace_base_kernel(LaplaceKernel(2))
                    for k in outputs):
             return None
+        if not order_one:
+            raise ValueError("regularized 2D mixed split tables use the order-one Laplace decomposition")
 
         source_boxes = self.traversal.source_boxes.get(self.queue)
         levels = self.tree.box_levels.get(self.queue)[source_boxes]
