@@ -338,11 +338,12 @@ def test_upsampled_sources_refuse_a_foreign_layout(dim):
 # {{{ the List 4 far field
 
 
-def _split_twice_geometry(ctx, queue, dim, q_order):
+def _split_twice_geometry(ctx, queue, dim, q_order, domain=(-0.5, 0.5)):
     """A uniform tree with one leaf split twice, as in the #175 checks."""
-    point = np.array([0.1, 0.07, 0.04][:dim])
+    lo, hi = domain
+    point = (lo+hi)/2 + (hi-lo)*np.array([0.1, 0.07, 0.04][:dim])
     mesh_cls = {2: mg.MeshGen2D, 3: mg.MeshGen3D}[dim]
-    mesh = mesh_cls(q_order, 4 if dim == 2 else 3, -0.5, 0.5, queue=queue)
+    mesh = mesh_cls(q_order, 4 if dim == 2 else 3, lo, hi, queue=queue)
     for _ in range(2):
         half_sides = 0.5 * mesh.get_cell_measures() ** (1 / dim)
         offsets = np.abs(mesh.get_cell_centers() - point)
@@ -354,7 +355,7 @@ def _split_twice_geometry(ctx, queue, dim, q_order):
             coarsen_flags=np.zeros_like(refine_flags),
         )
     q_points, q_weights, tree, trav = mg.build_geometry_info(
-        ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim)
+        ctx, queue, dim, q_order, mesh, bbox=np.array([domain] * dim)
     )
     return q_points, q_weights, tree, trav
 
@@ -513,7 +514,7 @@ def _check_list4_far_field(dim, q_order, bounds, *, far_field, make_wrangler,
     assert plain_error > 30 * upsampled_error
 
 
-def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
+def _sumpy_list4_setup(ctx, dim, q_order, fmm_order, domain=(-0.5, 0.5)):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
@@ -523,7 +524,7 @@ def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
     )
 
     queue = cl.CommandQueue(ctx)
-    q_points, q_weights, tree, trav = _split_twice_geometry(ctx, queue, dim, q_order)
+    q_points, q_weights, tree, trav = _split_twice_geometry(ctx, queue, dim, q_order, domain)
     assert len(trav.from_sep_bigger_lists) > 0
 
     knl = LaplaceKernel(dim)
@@ -583,7 +584,7 @@ def test_list4_far_field_integrates_the_interpolant(
 @pytest.mark.parametrize("order", [2, 15])
 def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory, order):
     queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(
-        ctx_factory(), 3, 2, order
+        ctx_factory(), 3, 2, order, domain=(.31, 3.06)
     )
     direct = make_wrangler(list4_upsampling=1.5)
     cached = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
