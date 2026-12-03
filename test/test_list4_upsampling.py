@@ -580,9 +580,10 @@ def test_list4_far_field_integrates_the_interpolant(
                            make_wrangler=make_wrangler, exact=exact, point=point)
 
 
-def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory):
+@pytest.mark.parametrize("order", [2, 15])
+def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory, order):
     queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(
-        ctx_factory(), 3, 2, 2
+        ctx_factory(), 3, 2, order
     )
     direct = make_wrangler(list4_upsampling=1.5)
     cached = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
