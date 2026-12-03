@@ -1715,8 +1715,10 @@ def _windowed_channel_cache_file(
     root_extent: float,
     window_theta: float,
     m: int,
-    chan_regular_order: int,
-    chan_radial_order: int,
+    chan_regular_order: int | None,
+    chan_radial_order: int | None,
+    *,
+    heat_order: int | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Cache file and its full identifying key for one windowed channel."""
     dim, q_order = _require_dim_q_order(dim, q_order)
@@ -1724,12 +1726,23 @@ def _windowed_channel_cache_file(
         "source_box_level", source_box_level, minimum=0
     )
     m = _require_integer("m", m, minimum=0)
-    chan_regular_order = _require_integer(
-        "chan_regular_order", chan_regular_order
-    )
-    chan_radial_order = _require_integer(
-        "chan_radial_order", chan_radial_order
-    )
+    if heat_order is None:
+        # Keep the pre-existing Duffy digest and its on-disk cache entries.
+        quadrature = (
+            ("chan_regular_order", _require_integer(
+                "chan_regular_order", chan_regular_order
+            )),
+            ("chan_radial_order", _require_integer(
+                "chan_radial_order", chan_radial_order
+            )),
+            ("radial_rule", "tanh-sinh-fast"),
+        )
+    else:
+        quadrature = (
+            ("channel_builder", "separable"),
+            ("heat_rule", "face-graded-gauss-v1"),
+            ("heat_order", heat_order),
+        )
     key = (
         ("cache_schema", _WINDOWED_CHANNEL_CACHE_SCHEMA),
         ("normalization", _WINDOWED_CHANNEL_NORMALIZATION),
@@ -1739,9 +1752,7 @@ def _windowed_channel_cache_file(
         ("root_extent", repr(float(root_extent))),
         ("window_theta", repr(float(window_theta))),
         ("m", m),
-        ("chan_regular_order", chan_regular_order),
-        ("chan_radial_order", chan_radial_order),
-        ("radial_rule", "tanh-sinh-fast"),
+        *quadrature,
     )
     digest = hashlib.sha1(repr(key).encode()).hexdigest()[:16]
     directory = Path(str(cache_path) + ".windowed")
@@ -1928,6 +1939,24 @@ def get_windowed_channel_table(
         chan_radial_order,
     )
 
+    def build_entries(channel_table, channel):
+        return _duffy_channel_entry_values(
+            channel_table,
+            _normalized_windowed_channel_profile(dim, channel, window_scale),
+            chan_regular_order,
+            chan_radial_order,
+        )
+
+    return _cached_windowed_channel(
+        table, m, window_scale, cache_file, key,
+        force_recompute=force_recompute, build_entries=build_entries,
+    )
+
+
+def _cached_windowed_channel(
+    table, m, window_scale, cache_file, key, *, force_recompute, build_entries,
+):
+    """Load a checked channel or atomically publish its new entries."""
     expected_entry_ids = np.asarray(
         table._get_invariant_entry_info()["entry_ids"], dtype=np.int64
     )
@@ -1942,12 +1971,7 @@ def get_windowed_channel_table(
             table._windowed_cache_disposition = "hit"
             return table
 
-    entry_ids, entry_values = _duffy_channel_entry_values(
-        table,
-        _normalized_windowed_channel_profile(dim, m, window_scale),
-        chan_regular_order,
-        chan_radial_order,
-    )
+    entry_ids, entry_values = build_entries(table, m)
     opcounters.add(
         opcounters.TABLE_ENTRIES, "windowed_channel", int(entry_values.size)
     )
@@ -2101,6 +2125,54 @@ def _resolve_smooth_quad_order(
     return smooth_quad_order
 
 
+def _separable_windowed_channels(
+    cache_path, dim, q_order, *, source_box_level, root_extent, window_theta,
+    p_star, force_recompute,
+):
+    """Build the normalized family jointly on the first missing channel."""
+    from volumential.windowed_entry import separable_windowed_channel_entries
+
+    heat_order = 16
+    box_extent = root_extent * 0.5**source_box_level
+    window_scale = (box_extent / window_theta)**2
+    family = None
+
+    def build_entries(table, m):
+        nonlocal family
+        if family is None:
+            ids, groups = _reduced_entry_groups(table)
+            modes = np.asarray(table._get_all_mode_axes())
+            data = np.empty((p_star, len(ids)))
+            for (case, target), members in groups.items():
+                entries, _ = separable_windowed_channel_entries(
+                    table.find_target_point(target, case),
+                    dim=dim, q_order=q_order, source_box_extent=box_extent,
+                    window_theta=window_theta, p_star=p_star,
+                    quadrature_order=heat_order,
+                )
+                positions, source_modes = np.asarray(members).T
+                data[:, positions] = entries[
+                    (slice(None), *modes[source_modes].T)
+                ]
+            family = ids, data
+        return family[0], family[1][m]
+
+    channels = []
+    for m in range(p_star):
+        table = _windowed_channel_skeleton(
+            dim, q_order, source_box_level, root_extent, window_theta, m
+        )
+        path, key = _windowed_channel_cache_file(
+            cache_path, dim, q_order, source_box_level, root_extent,
+            window_theta, m, None, None, heat_order=heat_order,
+        )
+        channels.append(_cached_windowed_channel(
+            table, m, window_scale, path, key,
+            force_recompute=force_recompute, build_entries=build_entries,
+        ))
+    return channels
+
+
 def _recombine_windowed_channels(
     channels: list[NearFieldInteractionTable],
     entry_ids: np.ndarray,
@@ -2160,6 +2232,7 @@ def _assemble_windowed_for_zeta(
     chan_regular_order: int | None = None,
     chan_radial_order: int | None = None,
     force_channel_recompute: bool = False,
+    channel_builder: str = "duffy",
     result_dtype: Any = np.complex128,
 ) -> _AssemblyResult:
     """Windowed assembly at an explicit squared-frequency parameter ``zeta``
@@ -2184,9 +2257,23 @@ def _assemble_windowed_for_zeta(
         raise ValueError("zeta must be finite")
     if zeta == 0.0:
         raise ValueError("zeta must be nonzero")
-    chan_regular_order, chan_radial_order = _resolve_channel_orders(
-        dim, chan_regular_order, chan_radial_order
-    )
+    if channel_builder == "duffy":
+        chan_regular_order, chan_radial_order = _resolve_channel_orders(
+            dim, chan_regular_order, chan_radial_order
+        )
+        quadrature = {"regular": chan_regular_order, "radial": chan_radial_order}
+    elif channel_builder == "separable":
+        if dim != 2 or q_order > 6 or window_theta < 4:
+            raise ValueError(
+                "separable channels require dim=2, q_order<=6 and window_theta>=4"
+            )
+        if chan_regular_order is not None or chan_radial_order is not None:
+            raise ValueError(
+                "Duffy quadrature orders do not apply to separable channels"
+            )
+        quadrature = {"heat": 16}
+    else:
+        raise ValueError("channel_builder must be 'duffy' or 'separable'")
 
     box_extent = float(root_extent) * 0.5**source_box_level
     _require_o1_box_extent(box_extent)
@@ -2210,21 +2297,28 @@ def _assemble_windowed_for_zeta(
         smooth_quad_order, q_order, theta_abs, window_theta
     )
 
-    channels = [
-        get_windowed_channel_table(
-            cache_path,
-            dim,
-            q_order,
-            m,
-            source_box_level=source_box_level,
-            root_extent=root_extent,
-            window_theta=window_theta,
-            chan_regular_order=chan_regular_order,
-            chan_radial_order=chan_radial_order,
+    if channel_builder == "separable":
+        channels = _separable_windowed_channels(
+            cache_path, dim, q_order, source_box_level=source_box_level,
+            root_extent=root_extent, window_theta=window_theta, p_star=p_star,
             force_recompute=force_channel_recompute,
         )
-        for m in range(p_star)
-    ]
+    else:
+        channels = [
+            get_windowed_channel_table(
+                cache_path,
+                dim,
+                q_order,
+                m,
+                source_box_level=source_box_level,
+                root_extent=root_extent,
+                window_theta=window_theta,
+                chan_regular_order=chan_regular_order,
+                chan_radial_order=chan_radial_order,
+                force_recompute=force_channel_recompute,
+            )
+            for m in range(p_star)
+        ]
     base = channels[0]
     entry_ids = np.asarray(base.get_reduced_entry_ids(), dtype=np.int64)
 
@@ -2308,10 +2402,8 @@ def _assemble_windowed_for_zeta(
         # zero is structural, not an estimate.
         "truncation_tail_bound": 0.0,
         "assembled_max_abs_imag": max_imag,
-        "channel_quadrature_orders": {
-            "regular": int(chan_regular_order),
-            "radial": int(chan_radial_order),
-        },
+        "channel_builder": channel_builder,
+        "channel_quadrature_orders": quadrature,
     }
     return result, certificate
 
@@ -2385,6 +2477,7 @@ def assemble_windowed_parameterized_table(
     chan_regular_order: int | None = None,
     chan_radial_order: int | None = None,
     force_channel_recompute: bool = False,
+    channel_builder: str = "duffy",
 ) -> _AssemblyResult:
     """Assemble a fixed-parameter near-field table from windowed channels.
 
@@ -2399,6 +2492,9 @@ def assemble_windowed_parameterized_table(
         ceil(1.25 window_theta) + 8)`` — a Nyquist-style term for the kernel
         oscillation plus a declaration-scaled term for the windowed-channel
         transition features (width ``b/Theta``) inside the remainder.
+    :arg channel_builder: ``"duffy"`` (default) or ``"separable"`` for joint
+        face-graded heat quadrature in 2D. Separable channels use their own
+        cache identity and report their heat order in the certificate.
     :arg chan_regular_order: angular (2D) / tail (3D) Gauss order of the
         one-time singular channel quadrature; ``None`` selects the tested
         per-dimension default (48 in 2D — the high-aspect Duffy triangles of
@@ -2449,6 +2545,7 @@ NearFieldInteractionTable`
         chan_regular_order=chan_regular_order,
         chan_radial_order=chan_radial_order,
         force_channel_recompute=force_channel_recompute,
+        channel_builder=channel_builder,
         result_dtype=result_dtype,
     )
     certificate["kernel_type"] = kernel_type
@@ -2524,6 +2621,7 @@ def assemble_windowed_damped_table(
     chan_regular_order: int | None = None,
     chan_radial_order: int | None = None,
     force_channel_recompute: bool = False,
+    channel_builder: str = "duffy",
 ) -> _AssemblyResult:
     """Assemble a fixed-parameter table at a damped complex frequency.
 
@@ -2537,7 +2635,8 @@ def assemble_windowed_damped_table(
     ``kernel_type="Yukawa"`` and the negative ray (``zeta < 0``) the
     outgoing Helmholtz assembly, both through the identical channel family
     (the channels are real and depend only on the declaration ``Theta``).
-    ``zeta = 0`` is rejected.
+    ``zeta = 0`` is rejected. The optional ``channel_builder`` selects the
+    same channel family and cache as the real-parameter entry point.
 
     :returns: ``(table, certificate)`` with a complex128 table; the
         certificate additionally records ``zeta_phase_fraction``
@@ -2559,6 +2658,7 @@ def assemble_windowed_damped_table(
         chan_regular_order=chan_regular_order,
         chan_radial_order=chan_radial_order,
         force_channel_recompute=force_channel_recompute,
+        channel_builder=channel_builder,
         result_dtype=np.complex128,
     )
     certificate["kernel_type"] = "Damped"
