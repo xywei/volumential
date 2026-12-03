@@ -22,7 +22,7 @@ from volumential.nearfield_potential_table import DuffyBuildConfig
 from volumential.table_manager import NearFieldInteractionTableManager
 
 
-def run(geometry, level, cache, device_class):
+def run(geometry, level, cache, device_class, q=4, order=12):
     if platform.system() != "Linux":
         raise ValueError("peak RSS units in this benchmark require Linux")
     from sumpy.tools import _get_fft_backend
@@ -35,7 +35,7 @@ def run(geometry, level, cache, device_class):
         raise ValueError(f"PYOPENCL_CTX must select a double-precision {device_class}")
     ctx = cl.Context([device])
     queue = cl.CommandQueue(ctx)
-    q, order, alpha = 4, 12, 120.
+    alpha = 120.
 
     def solution(_, x):
         return np.exp(-alpha*np.sum(x*x, axis=0))
@@ -46,7 +46,7 @@ def run(geometry, level, cache, device_class):
     with NearFieldInteractionTableManager(str(cache), root_extent=2, queue=queue) as manager:
         table, _ = manager.get_table(
             2, "Laplace", q, queue=queue, build_config=DuffyBuildConfig(
-                radial_rule="tanh-sinh-fast", regular_quad_order=16, radial_quad_order=40))
+                radial_rule="tanh-sinh-fast", regular_quad_order=4*q, radial_quad_order=10*q))
     kernel = LaplaceKernel(2)
     factory = DefaultExpansionFactory()
     tree_indep = FPNDTreeIndependentDataForWrangler(
@@ -89,5 +89,10 @@ if __name__ == "__main__":
     parser.add_argument("--level", type=int, choices=range(3, 9), required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--device-class", choices=["cpu", "gpu"], default="cpu")
+    parser.add_argument("--q-order", type=int, choices=range(3, 9), default=4,
+                        help="source quadrature nodes per axis and near-field table order")
+    parser.add_argument("--fmm-order", type=int, choices=range(4, 25), default=12,
+                        help="multipole/local expansion order")
     args = parser.parse_args()
-    print(json.dumps(run(args.geometry, args.level, args.cache, args.device_class)))
+    print(json.dumps(run(args.geometry, args.level, args.cache, args.device_class,
+                         args.q_order, args.fmm_order)))
