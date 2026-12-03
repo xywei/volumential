@@ -6875,7 +6875,7 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         def __init__(self):
             self._source_map = np.array([2, 0, 1], dtype=np.int32)
             self._target_map = np.array([3, 1, 4, 0, 2], dtype=np.int32)
-            self.reordered_src_weights = None
+            self.reordered_sources = []
             self.reordered_src_func = None
 
         def multipole_expansion_zeros(self):
@@ -6890,7 +6890,9 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         def reorder_sources(self, source_array):
             src = np.asarray(source_array)
             assert src.shape[0] == self._source_map.shape[0]
-            return src[self._source_map]
+            reordered = src[self._source_map]
+            self.reordered_sources.append(reordered)
+            return reordered
 
         def reorder_targets(self, target_array):
             tgt = np.asarray(target_array)
@@ -6906,8 +6908,7 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         def form_multipoles(
             self, level_start_source_box_nrs, source_boxes, src_weights
         ):
-            self.reordered_src_weights = np.asarray(src_weights[0]).copy()
-            return None, None
+            raise AssertionError("unexpected multipole formation")
 
         def coarsen_multipoles(
             self, level_start_source_parent_box_nrs, source_parent_boxes, mpoles
@@ -6991,7 +6992,7 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         list1_only=True,
     )
 
-    assert np.allclose(wrangler.reordered_src_weights, np.array([4.0, 1.0, 2.0]))
+    assert np.allclose(wrangler.reordered_sources[0], np.array([4.0, 1.0, 2.0]))
     assert np.allclose(wrangler.reordered_src_func, np.array([40.0, 10.0, 20.0]))
     assert np.allclose(result, np.array([70.0]))
 
