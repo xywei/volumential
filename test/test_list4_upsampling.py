@@ -582,12 +582,19 @@ def test_list4_far_field_integrates_the_interpolant(
 
 
 @pytest.mark.parametrize("order", [2, 15])
-def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory, order):
+def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory, order, monkeypatch):
     queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(
         ctx_factory(), 3, 2, order, domain=(.31, 3.06)
     )
     direct = make_wrangler(list4_upsampling=1.5)
     cached = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
+    from volumential.wranglers import list4_geometry
+    calls = []
+    original = list4_geometry._unit_columns
+    def count_columns(wrangler, level, nodes, center, **kwargs):
+        calls.append(nodes.shape[1])
+        return original(wrangler, level, nodes, center, **kwargs)
+    monkeypatch.setattr(list4_geometry, "_unit_columns", count_columns)
     rng = np.random.default_rng(387)
     previous = None
     for _ in range(2):
@@ -608,6 +615,15 @@ def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory, order):
         if previous is not None:
             assert previous is cached._list4_geometry_cache
         previous = cached._list4_geometry_cache
+        assert sum(calls) == 19*3**3  # 19 canonical maps, 27 fine nodes each
+
+    # A second wrangler shares the context and traversal but starts with an
+    # empty matrix bank. Compiled OpenCL programs can still be reused.
+    before = list(calls)
+    fresh = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
+    fresh.form_locals(*args)
+    assert calls == before + before
+
 
 
 @pytest.mark.parametrize(("dim", "q_order", "fmm_order", "bounds"), LIST4_CASES)

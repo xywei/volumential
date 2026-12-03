@@ -167,7 +167,7 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
             # sort over every pair. Fall back to full keys for a broader stencil.
             quarter = np.rint(4*abs(delta)).astype(int)
             if (np.all(widths == widths[0]) and np.all(quarter >= 1) and np.all(quarter <= 5)
-                    and np.all(quarter % 2 == 1) and np.array_equal(quarter, 4*abs(delta))):
+                    and np.all(quarter % 2 == 1) and np.allclose(quarter, 4*abs(delta), atol=32*np.finfo(float).eps, rtol=0)):
                 codes = (quarter//2) @ np.array([9, 3, 1])
                 present, matrix_ids = np.unique(codes, return_inverse=True)
                 canon_xyz = (2*np.array(np.unravel_index(present, (3, 3, 3))).T+1)/4
@@ -191,7 +191,6 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
                     canonical.update(zip(chunk, mats, strict=True))
             bank = np.stack([canonical[key]/h for key, h in zip(canonical_keys, canon_widths, strict=True)])
             matrix_ids = 8*matrix_ids + mask
-
 
         # Consecutive equal targets form one output row.
         row_starts = np.r_[0, np.flatnonzero(target[1:] != target[:-1]) + 1]
