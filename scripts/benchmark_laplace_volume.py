@@ -1,4 +1,4 @@
-"""Measure one native 2D Laplace volume FMM in a fresh Linux PoCL process."""
+"""Measure one native 2D Laplace volume FMM in a fresh Linux OpenCL process."""
 
 import argparse
 import json
@@ -20,14 +20,13 @@ from volumential.nearfield_potential_table import DuffyBuildConfig
 from volumential.table_manager import NearFieldInteractionTableManager
 
 
-def run(geometry, level, cache):
+def run(geometry, level, cache, device_class):
     example = runpy.run_path(str(Path(__file__).resolve().parents[1]
                                  / "examples" / "laplace2d_adaptive.py"))
     device, = cl.create_some_context(interactive=False).devices
-    if "pocl" not in device.platform.name.lower() and "portable" not in device.platform.name.lower():
-        raise ValueError("select a PoCL CPU with PYOPENCL_CTX")
-    if not device.type & cl.device_type.CPU or not device.double_fp_config:
-        raise ValueError("the selected device must be a double-precision CPU")
+    required_type = {"cpu": cl.device_type.CPU, "gpu": cl.device_type.GPU}[device_class]
+    if not device.type & required_type or not device.double_fp_config:
+        raise ValueError(f"PYOPENCL_CTX must select a double-precision {device_class}")
     ctx = cl.Context([device])
     queue = cl.CommandQueue(ctx)
     q, order, alpha = 4, 12, 120.
@@ -70,7 +69,7 @@ def run(geometry, level, cache):
                 targets_per_second=n/warm,
                 peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
                 relative_l2=result["rel_l2_error"], tolerance=.01,
-                driver=device.driver_version, platform=device.platform.version,
+                device_class=device_class, driver=device.driver_version, platform=device.platform.version,
                 pocl_threads=os.environ.get("POCL_MAX_PTHREAD_COUNT"))
 
 
@@ -79,5 +78,6 @@ if __name__ == "__main__":
     parser.add_argument("--geometry", choices=["uniform", "graded"], required=True)
     parser.add_argument("--level", type=int, choices=range(3, 9), required=True)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--device-class", choices=["cpu", "gpu"], default="cpu")
     args = parser.parse_args()
-    print(json.dumps(run(args.geometry, args.level, args.cache)))
+    print(json.dumps(run(args.geometry, args.level, args.cache, args.device_class)))
