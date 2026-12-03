@@ -1270,17 +1270,7 @@ class FPNDSumpyExpansionWrangler(
             **reconstruction_kwargs,
         )
 
-        # print(near_field.get_kernel())
-        # import pudb; pu.db
-
         assert res is out_pot
-
-        # sorted_target_ids=self.tree.user_source_ids,
-        # user_source_ids=self.tree.user_source_ids)
-
-        # FIXME: lazy evaluation sometimes returns incorrect results
-        res.finish()
-
         return out_pot, evt
 
     def eval_direct(
@@ -1312,9 +1302,6 @@ class FPNDSumpyExpansionWrangler(
                 list1_extra_kwargs=kernel_list1_extra_kwargs,
             )
             events.append(evt)
-
-        for out_pot in pot:
-            out_pot.finish()
 
         return (pot, SumpyTimingFuture(self.queue, events))
 

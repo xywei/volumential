@@ -24,12 +24,17 @@ __doc__ = """Timing-future adapter for the boxtree FMM driver.
 """
 
 
+import math
+
+import pyopencl as cl
+
+
 class SumpyTimingFuture:
     """The timing handle boxtree's FMM driver expects from a wrangler stage.
 
-    Calling it waits on the stage's OpenCL events.  The elapsed time itself is
-    not collected -- the wranglers do their profiling elsewhere -- so the call
-    reports ``0.0``.
+    Calling it waits for every recorded event and returns the sum of device
+    command durations in seconds. A stage with no events or a queue without
+    profiling returns NaN (duration unavailable).
     """
 
     def __init__(self, queue, events) -> None:
@@ -39,6 +44,19 @@ class SumpyTimingFuture:
     def __call__(self) -> float:
         for evt in self.events:
             evt.wait()
-        return 0.0
+        if not self.events or not (
+            self.queue.properties & cl.command_queue_properties.PROFILING_ENABLE
+        ):
+            return math.nan
+
+        try:
+            elapsed_ns = sum(
+                evt.profile.end - evt.profile.start for evt in self.events
+            )
+        except cl.Error as exc:
+            if exc.code != cl.status_code.PROFILING_INFO_NOT_AVAILABLE:
+                raise
+            return math.nan
+        return elapsed_ns * 1.0e-9
 
 # vim: filetype=pyopencl:foldmethod=marker

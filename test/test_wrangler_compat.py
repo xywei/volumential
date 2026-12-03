@@ -319,3 +319,107 @@ if __name__ == "__main__":
         pytest.main([__file__, "-v"])
 
 # vim: filetype=pyopencl:foldmethod=marker
+
+
+def test_sumpy_event_timing():
+    from math import isnan
+    from types import SimpleNamespace
+
+    import pyopencl as cl
+
+    from volumential.wranglers.timing import SumpyTimingFuture
+
+    waited = []
+    events = [
+        SimpleNamespace(
+            wait=lambda: waited.append(True),
+            profile=SimpleNamespace(start=start, end=end),
+        )
+        for start, end in [(100, 1100), (700, 1700)]
+    ]
+    queue = SimpleNamespace(properties=cl.command_queue_properties.PROFILING_ENABLE)
+    assert SumpyTimingFuture(queue, events)() == pytest.approx(2e-6)
+    assert len(waited) == 2
+    assert isnan(SumpyTimingFuture(queue, [])())
+
+    queue.properties = 0
+    assert isnan(SumpyTimingFuture(queue, events)())
+    assert len(waited) == 4
+
+
+def test_list1_chains_events_without_finishing_queue(monkeypatch):
+    from types import SimpleNamespace
+
+    import pyopencl.array as cla
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.list1 import NearFieldFromCSR
+
+    class DeviceArray:
+        def __init__(self, event):
+            self.events = [event]
+
+        def __len__(self):
+            return 1
+
+        def add_event(self, event):
+            self.events.append(event)
+
+    monkeypatch.setattr(cla, "Array", DeviceArray)
+    evaluator = NearFieldFromCSR(
+        LaplaceKernel(2), {"n_tables": 2, "n_table_entries": 1, "n_q_points": 1}
+    )
+    input_ready, output_ready, reconstruction_ready, external, completed = (
+        object() for _ in range(5)
+    )
+    result = DeviceArray(output_ready)
+    queue = SimpleNamespace(context=object())
+
+    def execute(q, *, wait_for, **kwargs):
+        assert q is queue
+        assert kwargs["result"] is result
+        assert set(wait_for) == {
+            input_ready, output_ready, reconstruction_ready, external,
+        }
+        return completed, {"result": result}
+
+    compiled = SimpleNamespace(
+        default_entrypoint=SimpleNamespace(arg_dict={}),
+        executor=lambda context: execute,
+    )
+    monkeypatch.setattr(evaluator, "get_cached_optimized_kernel", lambda: compiled)
+    arrays = dict.fromkeys(
+        [
+            "box_centers",
+            "box_levels",
+            "box_source_counts_nonchild",
+            "box_source_starts",
+            "box_target_counts_nonchild",
+            "box_target_starts",
+            "case_indices",
+            "mode_nmlz_combined",
+            "exterior_mode_nmlz_combined",
+            "mode_qpoint_map",
+            "mode_case_map",
+            "mode_case_scale",
+            "table_entry_ids",
+            "table_entry_scales",
+            "neighbor_source_boxes_starts",
+            "neighbor_source_boxes_lists",
+            "mode_coefs",
+            "table_data_combined",
+            "target_boxes",
+            "source_mode_ids",
+            "target_point_ids",
+        ],
+        DeviceArray(input_ready),
+    )
+    arrays["mode_qpoint_map"] = DeviceArray(reconstruction_ready)
+    output, event = evaluator(
+        queue, result=result, wait_for=[external],
+        root_extent=1, table_root_extent=1,
+        table_starting_level=0, encoding_base=1, encoding_shift=0, **arrays,
+    )
+    assert output is result
+    assert event is completed
+    assert result.events == [output_ready, completed]

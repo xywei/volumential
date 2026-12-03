@@ -3844,7 +3844,7 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
     from volumential.volume_fmm import drive_volume_fmm
 
     ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = cl.CommandQueue(ctx, properties=cl.command_queue_properties.PROFILING_ENABLE)
 
     q_order = 2
     nlevels = 3
@@ -3906,6 +3906,7 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
         self_extra_kwargs=self_extra_kwargs,
     )
 
+    timing = {}
     (target_dx_list1_only,) = drive_volume_fmm(
         traversal,
         wrangler,
@@ -3913,7 +3914,9 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
         source_vals,
         direct_evaluation=False,
         list1_only=True,
+        timing_data=timing,
     )
+    assert timing["eval_direct"] > 0
     target_dx_host = target_dx_list1_only.get(queue)
 
     assert np.linalg.norm(target_dx_host) > 1.0e-12
@@ -6766,14 +6769,17 @@ def test_volume_fmm_list1_multi_source_superposition():
     src_func = np.empty(2, dtype=object)
     src_func[:] = [src0, src1]
 
+    timing = {}
     result = drive_volume_fmm(
         traversal,
         _MockWrangler(),
         src_weights,
         src_func,
         list1_only=True,
+        timing_data=timing,
     )
 
+    assert np.isnan(timing["eval_direct"])
     if isinstance(result, np.ndarray) and result.dtype == object:
         assert len(result) == 1
         result = result[0]
