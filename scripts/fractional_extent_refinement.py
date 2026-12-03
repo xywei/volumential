@@ -18,6 +18,19 @@ from volumential.fractional import fractional_cell_constant_table
 from volumential.volume_fmm import drive_volume_fmm
 
 
+def _cell_kernel_integrals(d, half_width):
+    # Divergence theorem over a source square. A signed face at normal
+    # distance t contributes the tangential jump of z/[t sqrt(t²+z²)].
+    flux = np.zeros(len(d))
+    for axis in (0, 1):
+        a, b = -half_width-d[:, 1-axis], half_width-d[:, 1-axis]
+        for t in (half_width+d[:, axis], half_width-d[:, axis]):
+            nonzero = t != 0
+            flux[nonzero] += ((b[nonzero]/np.hypot(t[nonzero], b[nonzero])
+                                   - a[nonzero]/np.hypot(t[nonzero], a[nonzero]))/t[nonzero])
+    return flux/(2*np.pi)
+
+
 def _references(coords, areas, density, tree, traversal, queue):
     """Return near-exact/far-midpoint and exact cell references for every target."""
     permutation = tree.user_source_ids.get(queue)
@@ -39,16 +52,7 @@ def _references(coords, areas, density, tree, traversal, queue):
         half_width = width[ids]/2
         r2 = np.sum(d*d, axis=1)
         midpoint = -areas[ids]*r2**(-1.5)/(2*np.pi)
-        # Divergence theorem over a source square. A signed face at normal
-        # distance t contributes the tangential jump of z/[t sqrt(t²+z²)].
-        flux = np.zeros(len(ids))
-        for axis in (0, 1):
-            a, b = -half_width-d[:, 1-axis], half_width-d[:, 1-axis]
-            for t in (half_width+d[:, axis], half_width-d[:, axis]):
-                nonzero = t != 0
-                flux[nonzero] += ((b[nonzero]/np.hypot(t[nonzero], b[nonzero])
-                                   - a[nonzero]/np.hypot(t[nonzero], a[nonzero]))/t[nonzero])
-        exact = flux/(2*np.pi)
+        exact = _cell_kernel_integrals(d, half_width)
         neighbor_boxes = src_boxes[csr_starts[row]:csr_starts[row+1]]
         near = np.isin(ids, permutation[starts[neighbor_boxes]])
         point[target] += np.where(near, exact, midpoint) @ density[ids]
@@ -116,6 +120,16 @@ def run_level(queue, level, factors=(0., 0.6), fmm_order=2, close_orders=(1,)):
         direct, cell = _references(coords, weights.get(queue), rho, tree, trav, queue)
         actual = out.get()
         pairs = _close_particle_pairs(tree, trav, queue) if factor else None
+        exact_close_change = 0.
+        if pairs is not None:
+            targets, sources = pairs
+            areas = weights.get(queue)
+            delta = coords[targets]-coords[sources]
+            exact_pairs = _cell_kernel_integrals(delta, np.sqrt(areas[sources])/2)
+            midpoint_pairs = -areas[sources]*np.sum(delta**2, axis=1)**(-1.5)/(2*np.pi)
+            exact_close_change = np.bincount(
+                targets, (exact_pairs-midpoint_pairs)*rho[sources], minlength=len(coords))
+        physical_norm = np.linalg.norm(cell)
         for order in close_orders if factor else (1,):
             correction = (0. if order == 1 or pairs is None else
                           _close_correction(coords, weights.get(queue), rho, pairs, order))
@@ -127,6 +141,9 @@ def run_level(queue, level, factors=(0., 0.6), fmm_order=2, close_orders=(1,)):
                 list3_close=int(len(trav.from_sep_close_smaller_lists)) if factor else 0,
                 list4_close=int(len(trav.from_sep_close_bigger_lists)) if factor else 0,
                 relative_l2_direct=float(np.linalg.norm(updated-discrete)/np.linalg.norm(discrete)),
+                relative_l2_expansion_vs_cell=float(np.linalg.norm(updated-discrete)/physical_norm),
+                relative_l2_close_quadrature=float(np.linalg.norm(correction-exact_close_change)/physical_norm),
+                relative_l2_far_quadrature=float(np.linalg.norm(direct+exact_close_change-cell)/physical_norm),
                 absolute_l2_expansion=float(np.linalg.norm(updated-discrete)),
                 relative_l2_cell=float(np.linalg.norm(updated-cell)/np.linalg.norm(cell))))
     return samples

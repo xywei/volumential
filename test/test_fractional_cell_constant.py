@@ -116,3 +116,27 @@ def test_close_quadrature_refinement_study(record_property):
                                    fixed[0]["absolute_l2_expansion"], rtol=1e-10, atol=1e-13)
         assert all(np.isfinite(r["relative_l2_cell"]) for r in [baseline, *fixed])
         assert all(r["list3_close"] and r["list4_close"] for r in fixed)
+
+
+def test_close_quadrature_changes_only_listed_source_target_pairs():
+    import runpy
+    from pathlib import Path
+    from scipy.integrate import dblquad
+
+    study = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts"
+                               / "fractional_extent_refinement.py"))
+    centers = np.array([[0.2, -0.1], [1.1, 0.65], [-0.65, 0.8]])
+    areas = np.array([0.25, 0.4**2, 0.3**2])
+    density = np.array([1.7, -0.8, 0.4])
+    pairs = np.array([[0, 0, 1], [2, 1, 0]])
+    expected = np.zeros(3)
+    for target, source in pairs.T:
+        dx, dy = centers[target] - centers[source]
+        h = np.sqrt(areas[source])/2
+        def integrand(y, x):
+            return ((dx-x)**2 + (dy-y)**2)**(-1.5)
+        exact = dblquad(integrand, -h, h, -h, h)[0]
+        midpoint = areas[source]*(dx*dx+dy*dy)**(-1.5)
+        expected[target] -= density[source]*(exact-midpoint)/(2*np.pi)
+    actual = study["_close_correction"](centers, areas, density, pairs, 8)
+    np.testing.assert_allclose(actual, expected, atol=2e-14)
