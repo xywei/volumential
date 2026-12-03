@@ -60,7 +60,7 @@ def _unit_columns(wrangler, level, nodes, center):
     order = wrangler.level_orders[level]
     ncoeff = len(wrangler.tree_indep.local_expansion(order))
     ids = upload(np.arange(n, dtype=np.int32))
-    target = np.broadcast_to(center[:, None], nodes.shape)
+    target = center
     cols = wrangler.tree_indep.p2l(order)(
         wrangler._actx,
         target_boxes=ids,
@@ -93,52 +93,57 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
         return cla.to_device(q, np.ascontiguousarray(x, dtype=np.int64))
 
     for level, (lo, hi) in enumerate(pairwise(level_starts)):
-        grouped = {}
-        for row in range(lo, hi):
-            target = target_ids[row]
-            for source in sources[starts_host[row] : starts_host[row + 1]]:
-                if layout.box_source_counts_nonchild[source] == 0:
-                    continue
-                key = (levels[source], *(centers[:, target] - centers[:, source]))
-                grouped.setdefault(key, []).append((target, source))
+        source = sources[starts_host[lo] : starts_host[hi]]
+        if not source.size:
+            continue
+        target = np.repeat(target_ids[lo:hi], np.diff(starts_host[lo : hi + 1]))
+        valid = layout.box_source_counts_nonchild[source] != 0
+        source, target = source[valid], target[valid]
+        if not source.size:
+            continue
 
-        matrices = []
-        rows = {}
-        for matrix_id, pairs in enumerate(grouped.values()):
-            target, source = pairs[0]
-            start = layout.box_source_starts[source]
-            nfine = layout.matrix.shape[0]
-            cols = _unit_columns(
-                wrangler,
-                level,
-                layout.sources[:, start : start + nfine],
-                centers[:, target],
+        # Preserve the CSR pair order and identify representative translations.
+        keys = np.column_stack(
+            (levels[source], (centers[:, target] - centers[:, source]).T)
+        )
+        _, first, matrix_ids = np.unique(
+            keys, axis=0, return_index=True, return_inverse=True
+        )
+        nfine, ncoarse = layout.matrix.shape
+        starts_fine = layout.box_source_starts[source[first]]
+        order = wrangler.level_orders[level]
+        ncoeff = len(wrangler.tree_indep.local_expansion(order))
+        bank = np.empty((len(first), ncoeff, ncoarse))
+        # Bound the synthetic P2L output to 8 MiB per batch.
+        batch = max(1, (8 * 1024**2) // (8 * ncoeff * nfine))
+        for begin in range(0, len(first), batch):
+            end = min(begin + batch, len(first))
+            fine = starts_fine[begin:end, None] + np.arange(nfine)
+            nodes = layout.sources[:, fine.ravel()]
+            tgt = np.repeat(centers[:, target[first[begin:end]]], nfine, axis=1)
+            coeffs = _unit_columns(wrangler, level, nodes, tgt)
+            coeffs = coeffs.reshape(end - begin, nfine, ncoeff)
+            bank[begin:end] = coeffs.transpose(0, 2, 1) @ layout.matrix
+
+        # Consecutive equal targets form one output row.
+        row_starts = np.r_[0, np.flatnonzero(target[1:] != target[:-1]) + 1]
+        cells = (
+            offsets[level]
+            + (
+                target[row_starts].astype(np.int64)
+                - wrangler.tree_level_start_box_nrs[level]
             )
-            # (fine, coefficients).T @ (fine, coarse).
-            matrix = np.ascontiguousarray(cols.T @ layout.matrix)
-            matrices.append(matrix)
-            for target, source in pairs:
-                rows.setdefault(target, []).append((matrix_id, source))
-        if rows:
-            counts = [len(pairs) for pairs in rows.values()]
-            ids, boxes = np.array(
-                [pair for pairs in rows.values() for pair in pairs]
-            ).T
-            bank = np.stack(matrices)
-            base = wrangler.tree_level_start_box_nrs[level]
-            cells = (
-                offsets[level]
-                + (np.array(list(rows), np.int64) - base) * bank.shape[1]
+            * ncoeff
+        )
+        plans.append(
+            _LevelPlan(
+                upload(cells),
+                upload(np.r_[row_starts, len(target)]),
+                upload(matrix_ids),
+                upload(np.searchsorted(layout.source_boxes, source)),
+                cla.to_device(q, bank),
             )
-            plans.append(
-                _LevelPlan(
-                    upload(cells),
-                    upload(np.cumsum([0, *counts])),
-                    upload(ids),
-                    upload(np.searchsorted(layout.source_boxes, boxes)),
-                    cla.to_device(q, bank),
-                )
-            )
+        )
     return upload(layout.gather), plans
 
 
