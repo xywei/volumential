@@ -123,6 +123,65 @@ Current Capability Matrix
      - Tracked separately from free-space validation.
      - Free-space and periodic rows are not yet a single complete matrix.
 
+Reference, refinement and symmetry by mode
+-----------------------------------------
+
+The default Linux suite runs ``test_component_validation_matrix.py`` for 16
+free-space family/dimension combinations. Each case evaluates a scalar
+Cartesian component at particle displacements, checks inversion parity, and
+checks two successive refinements of a midpoint source-box integral against
+independent 12-point-per-axis Gaussian quadrature and a closed-form kernel.
+The target is outside the source box. These cases isolate the kernel and
+source quadrature. End-to-end FMM evidence is listed separately below.
+
+.. list-table:: Free-space modes and remaining numerical coverage
+   :header-rows: 1
+
+   * - Family and dimensions
+     - Particle and component references
+     - Integrated source and full solver
+     - Remaining check
+   * - Laplace (2D, 3D), Helmholtz (2D, 3D), Yukawa (2D, 3D)
+     - Scalar closed forms, inversion, separated-box refinement
+     - Volume tests in ``test_volume_fmm.py`` cover graded Laplace in 2D,
+       Gaussian refinement and PDE residual in 3D, and split Helmholtz/Yukawa
+       against nonsplit or higher-order references
+     - Broader wave number and screening ladders, and graded 3D derivatives
+   * - Biharmonic (2D, 3D), Kelvin (2D plane strain, 3D)
+     - Biharmonic scalar and Kelvin off-diagonal displacement in both dimensions;
+       Kelvin stress from constitutive derivatives
+     - Two reflected 2D table entries per family against independent box
+       quadrature, plus manufactured 2D boundary fields
+     - Volume solver refinement in both dimensions, and 3D table references
+   * - Stokes (2D, 3D)
+     - Off-diagonal velocity in both dimensions; 3D random-force velocity
+       and pressure; constitutive stress in both dimensions
+     - Reflected 2D off-diagonal volume entries against box quadrature
+     - Vector volume solver and pressure/stress refinement
+   * - Biot–Savart and Maxwell (3D)
+     - Direct cross product, loop-axis field, signed Biot–Savart component;
+       complex Maxwell potential and curl from differentiated vector potential
+     - Separated-box refinement for one nonzero component in each family
+     - Volume FMM for coupled outputs and near-singular targets
+   * - Radial basis and Gaussian mixtures (2D, 3D)
+     - Gaussian inversion and refinement in both dimensions; 2D direct
+       multiquadric, inverse multiquadric, thin-plate and signed mixture
+     - Gaussian volume table against analytic 2D square integral
+     - Other basis families in 3D, and full volume FMM convergence
+   * - Cahn–Hilliard (2D)
+     - Near-origin radial representations at 50 radii
+     - Optional same-box PDE residual in ``test_cahn_hilliard.py``
+     - Full volume solve with mesh refinement
+   * - Fractional Laplacian (1D, 2D, 3D)
+     - Face quadrature and homogeneous cell scaling; signed off-cell weights
+     - ``test_fractional_cell_constant.py`` checks direct and finite-cell
+       references for the extent-aware graded 2D volume path
+     - 3D graded volume refinement and higher source interpolation orders
+
+To run the new point, refinement and near-field checks locally, use
+``pytest -q test/test_component_validation_matrix.py``. CI publishes one row
+per parameter ID in the validation CSV, including skipped device cases.
+
 CI Partitioning
 ---------------
 
