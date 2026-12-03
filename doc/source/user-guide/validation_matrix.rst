@@ -124,7 +124,7 @@ Current Capability Matrix
      - Free-space and periodic rows are not yet a single complete matrix.
 
 Reference, refinement and symmetry by mode
------------------------------------------
+------------------------------------------
 
 The default Linux suite runs ``test_component_validation_matrix.py`` for 16
 free-space family/dimension combinations. Each case evaluates a scalar
