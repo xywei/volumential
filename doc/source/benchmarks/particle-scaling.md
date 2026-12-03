@@ -65,7 +65,10 @@ manufactured potential `exp(-120 |x|²)` and its negative Laplacian on
 the unit square centered at zero. The geometric ladder sets the uniform
 tree level or the same leaf budget for adaptive refinement. A full solve
 is checked at all quadrature nodes with the volume-weighted relative L2 norm.
-The acceptance tolerance is 0.01.
+The acceptance tolerance is 0.01. A level-4 smoke run found weighted errors
+of 0.00264 on 1,024 uniform nodes and 0.000992 on 640 graded nodes spanning
+leaf levels 2–4. These are correctness checks. The multi-size native timing
+and RSS campaign requires a controlled fp64 device run.
 
 Run one case per fresh Linux process with an explicitly selected fp64 device.
 For example, in an environment with a PoCL CPU:
