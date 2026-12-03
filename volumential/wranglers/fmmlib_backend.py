@@ -125,6 +125,53 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
             ifgrad=ifgrad,
         )
 
+    def get_routine(self, name: str, suffix: str = ""):
+        routine = super().get_routine(name, suffix)
+        if (self.eqn_letter, self.dim, name, suffix) not in (
+                ("h", 3, "%ddformmp_dp", ""), ("h", 3, "%ddformmp_dp", "_imany")):
+            return routine
+
+        def form_dipole_multipoles(*, nterms, **kwargs):
+            # At a box center, jfuns3d in pyfmmlib 2026.1 initializes j_0
+            # through j_p, but h3dformmp0_dp also reads j_(p+1) when
+            # forming degree p. Request one extra degree so the recurrence
+            # gets defined Bessel values for every coefficient we retain.
+            ier, coefficients = routine(nterms=nterms + 1, **kwargs)
+            return ier, coefficients[:-1, 1:-1, ...]
+
+        return form_dipole_multipoles
+
+    def get_expn_eval_routine(self, expn_kind: str):
+        evaluate = super().get_expn_eval_routine(expn_kind)
+        if (self.eqn_letter, self.dim, expn_kind, self.ifgrad) != ("h", 3, "ta", True):
+            return evaluate
+
+        def evaluate_local(*, center, expn, ztarg, zk, rscale):
+            at_center = np.all(ztarg == center[:, None], axis=0)
+            kwargs = {"center": center, "expn": expn, "zk": zk, "rscale": rscale}
+            if not np.any(at_center):
+                return evaluate(ztarg=ztarg, **kwargs)
+
+            # The native L2P gradient uses the same uninitialized j_(p+1)
+            # at zero. At the origin the potential depends only on Y_0^0,
+            # and its gradient only on the three degree-one solid harmonics.
+            p = expn.shape[0] - 1
+            potential = np.full(ztarg.shape[1], expn[0, p], dtype=complex)
+            gradient = np.zeros(ztarg.shape, dtype=complex)
+            if p:
+                minus, axial, plus = expn[1, p-1:p+2]
+                factor = zk/(np.sqrt(6)*rscale)
+                gradient[:, at_center] = factor * np.array([
+                    -(minus + plus), 1j*(minus - plus), np.sqrt(2)*axial
+                ])[:, None]
+            off_center = ~at_center
+            if np.any(off_center):
+                potential[off_center], gradient[:, off_center] = evaluate(
+                    ztarg=ztarg[:, off_center], **kwargs)
+            return potential, gradient
+
+        return evaluate_local
+
     def get_wrangler(
         self,
         queue,
