@@ -180,7 +180,8 @@ source quadrature. End-to-end FMM evidence is listed separately below.
 
 To run the new point, refinement and near-field checks locally, use
 ``pytest -q test/test_component_validation_matrix.py``. CI publishes one row
-per parameter ID in the validation CSV, including skipped device cases.
+per parameter ID in the validation CSV. The Linux pull-request job requires
+every case in this module to pass on its provisioned PoCL worker.
 
 CI Partitioning
 ---------------
