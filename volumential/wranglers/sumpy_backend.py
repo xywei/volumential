@@ -387,27 +387,11 @@ class FPNDSumpyExpansionWrangler(
 
         self.queue = queue
 
-        if "target_to_source" in self.self_extra_kwargs and isinstance(
-            self.self_extra_kwargs["target_to_source"], np.ndarray
-        ):
-            user_target_to_source = self.self_extra_kwargs["target_to_source"]
-            sorted_target_ids = self.tree.sorted_target_ids.get(queue)
-            if hasattr(self.tree, "sorted_source_ids"):
-                sorted_source_ids = self.tree.sorted_source_ids.get(queue)
-            else:
-                sorted_source_ids = sorted_target_ids
-            inverse_sorted_source_ids = np.empty_like(sorted_source_ids)
-            inverse_sorted_source_ids[sorted_source_ids] = np.arange(
-                len(sorted_source_ids), dtype=sorted_source_ids.dtype
-            )
-            target_to_source_sorted = inverse_sorted_source_ids[
-                user_target_to_source[sorted_target_ids]
-            ]
-
+        if "target_to_source" in self.self_extra_kwargs:
+            from volumential.wranglers.device_arrays import tree_order_self_map
             self.self_extra_kwargs = dict(self.self_extra_kwargs)
-            self.self_extra_kwargs["target_to_source"] = cl.array.to_device(
-                self.queue, target_to_source_sorted
-            )
+            self.self_extra_kwargs["target_to_source"] = tree_order_self_map(
+                self.tree, self.self_extra_kwargs["target_to_source"], queue)
 
         self.near_field_table = {}
         # list of tables for a single out kernel

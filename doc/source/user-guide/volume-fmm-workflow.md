@@ -185,14 +185,15 @@ quiet error.
 
 `direct_evaluation=True` replaces the whole evaluation with a global
 point-to-point sum over the quadrature nodes (`sumpy`'s `P2P`), and returns
-before the List 1 stage runs — it does **not** use the near-field tables. Two limits, and neither is checked for you. It is **sumpy-only**: the branch
-reaches `wrangler.tree_indep._setup_actx`, which only the sumpy backend sets,
-so an FMMLib wrangler raises `AttributeError` there after having already
-formed multipoles. And it wants a **coincident source/target tree**: the
-branch passes `target_to_source = arange(tree.ntargets)` unconditionally, so
-with distinct target arrays and `exclude_self=True` target `i` drops source
-`i` even though the two are unrelated points, and it bypasses the automatic
-interpolation below as well. On a graded tree in 2-D the far field forms the
+before the List 1 stage runs — it does **not** use the near-field tables. Use the Sumpy backend for this reference. On a shared source/target
+tree, `exclude_self=True` omits the particle itself. Separately supplied
+target populations include every source unless `self_extra_kwargs` supplies
+`target_to_source`. Each entry identifies the source excluded for that
+target, with `-1` retaining every source. Pass a NumPy integer vector in
+user order, or a device integer vector in tree order. This also supports
+permuted and partially overlapping populations with different counts.
+The direct sum uses the supplied target positions without interpolation.
+On a graded tree in 2-D the far field forms the
 List 4 locals from upsampled sources by default
 ({ref}`graded-tree-list4`), so there it matches this point sum to the FMM's
 accuracy only with `list4_upsampling=1` on the wrangler. It is
