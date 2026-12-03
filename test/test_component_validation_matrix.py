@@ -98,5 +98,6 @@ def test_separated_table_entry_matches_independent_box_integral(tmp_path, family
             target = np.asarray(table.find_target_point(0, case))[:, None]
             d = target-source_nodes
             expected = np.dot(weights/4, reference(d, np.linalg.norm(d, axis=0)))
-            entry = table.get_entry_index(0, 0, case)
+            # Keep the physical case id so get_entry_data applies its reflection sign.
+            entry = case * table.n_pairs
             assert table.get_entry_data(entry) == pytest.approx(expected, rel=1.e-9)
