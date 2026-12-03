@@ -6659,6 +6659,27 @@ def test_volume_fmm_3d_calculus_patch_residual_regression(tmp_path):
     )
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_nonfinite_device_check_reads_only_scalar(dtype, monkeypatch):
+    from volumential.volume_fmm import _contains_nonfinite
+
+    queue = cl.CommandQueue(create_fp64_context_or_skip())
+    get = cl.array.Array.get
+
+    def scalar_get(array, *args, **kwargs):
+        assert array.size == 1
+        return get(array, *args, **kwargs)
+
+    monkeypatch.setattr(cl.array.Array, "get", scalar_get)
+    data = np.ones(257, dtype=dtype)
+    for invalid in [None, np.inf, -np.inf, np.nan]:
+        if invalid is not None:
+            data[-1] = complex(1, invalid) if data.dtype.kind == "c" else invalid
+        device = cl.array.to_device(queue, data)
+        assert _contains_nonfinite(device[1:]) == (invalid is not None)
+    assert not _contains_nonfinite(device[:0])
+
+
 def test_volume_fmm_list1_multi_source_superposition():
     from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
     from volumential.volume_fmm import drive_volume_fmm
@@ -6687,12 +6708,12 @@ def test_volume_fmm_list1_multi_source_superposition():
         def form_multipoles(
             self, level_start_source_box_nrs, source_boxes, src_weights
         ):
-            return None, None
+            raise AssertionError("unexpected multipole formation")
 
         def coarsen_multipoles(
             self, level_start_source_parent_box_nrs, source_parent_boxes, mpoles
         ):
-            return mpoles, None
+            raise AssertionError("unexpected multipole propagation")
 
         def eval_direct(
             self,
@@ -6772,6 +6793,7 @@ def test_volume_fmm_list1_multi_source_superposition():
         src_weights,
         src_func,
         list1_only=True,
+        exclude_list1=True,
     )
 
     if isinstance(result, np.ndarray) and result.dtype == object:
@@ -6779,6 +6801,43 @@ def test_volume_fmm_list1_multi_source_superposition():
         result = result[0]
 
     assert np.allclose(result, np.array([66.0]))
+
+
+@pytest.mark.parametrize("exclude_list1", [False, True])
+def test_volume_fmm_full_and_far_stage_order(exclude_list1, monkeypatch):
+    from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
+    from volumential.volume_fmm import drive_volume_fmm
+
+    class Traversal:
+        tree = SimpleNamespace(nsources=1, ntargets=1, sources_are_targets=True)
+
+        def __getattr__(self, name):
+            return None
+
+    wrangler = ExpansionWranglerInterface()
+    wrangler.dtype = np.float64
+    calls = []
+
+    def stage(name, value):
+        def evaluate(*args):
+            calls.append(name)
+            return np.array([value]), None
+        return evaluate
+
+    far = ["multipole_to_local", "eval_multipoles", "form_locals",
+           "refine_locals", "eval_locals"]
+    upward = ["form_multipoles", "coarsen_multipoles"]
+    for name in upward + far:
+        monkeypatch.setattr(wrangler, name, stage(name, 1.0))
+    monkeypatch.setattr(wrangler, "eval_direct", stage("eval_direct", 3.0))
+    monkeypatch.setattr(wrangler, "output_zeros", lambda: np.zeros(1))
+    monkeypatch.setattr(wrangler, "finalize_potentials", lambda value: value)
+    result = drive_volume_fmm(
+        Traversal(), wrangler, np.ones(1), np.ones(1),
+        reorder_sources=False, reorder_potentials=False, exclude_list1=exclude_list1,
+    )
+    assert calls == upward + ([] if exclude_list1 else ["eval_direct"]) + far
+    np.testing.assert_allclose(result, [2.0 if exclude_list1 else 5.0])
 
 
 def test_volume_fmm_rejects_mismatched_source_field_counts():
@@ -6810,7 +6869,7 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         def __init__(self):
             self._source_map = np.array([2, 0, 1], dtype=np.int32)
             self._target_map = np.array([3, 1, 4, 0, 2], dtype=np.int32)
-            self.reordered_src_weights = None
+            self.reordered_sources = []
             self.reordered_src_func = None
 
         def multipole_expansion_zeros(self):
@@ -6825,7 +6884,9 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         def reorder_sources(self, source_array):
             src = np.asarray(source_array)
             assert src.shape[0] == self._source_map.shape[0]
-            return src[self._source_map]
+            reordered = src[self._source_map]
+            self.reordered_sources.append(reordered)
+            return reordered
 
         def reorder_targets(self, target_array):
             tgt = np.asarray(target_array)
@@ -6841,8 +6902,7 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         def form_multipoles(
             self, level_start_source_box_nrs, source_boxes, src_weights
         ):
-            self.reordered_src_weights = np.asarray(src_weights[0]).copy()
-            return None, None
+            raise AssertionError("unexpected multipole formation")
 
         def coarsen_multipoles(
             self, level_start_source_parent_box_nrs, source_parent_boxes, mpoles
@@ -6926,7 +6986,7 @@ def test_volume_fmm_reorders_src_func_with_source_permutation():
         list1_only=True,
     )
 
-    assert np.allclose(wrangler.reordered_src_weights, np.array([4.0, 1.0, 2.0]))
+    assert np.allclose(wrangler.reordered_sources[0], np.array([4.0, 1.0, 2.0]))
     assert np.allclose(wrangler.reordered_src_func, np.array([40.0, 10.0, 20.0]))
     assert np.allclose(result, np.array([70.0]))
 
