@@ -275,3 +275,12 @@ Run the manufactured field with either ``--backend fmmlib`` or
 The Sumpy setup declares a single source dipole shared by the two target
 gradient outputs. On the 36-target smoke mesh, both backends recovered the
 manufactured field with relative L2 error 0.145.
+
+For screened follow-up, the exact trace supplies a second independent check.
+With ``I`` the same-cell nodal identity and ``V`` the scalar volume table,
+the trace of the two mixed diagonal tables must be ``I + k² V`` for outgoing
+Helmholtz and ``I - λ² V`` for Yukawa. A Laplace-split implementation adds
+the contact exactly once; the mixed Hessian of the screened remainder has a
+locally integrable logarithmic singularity. Test the assembled operator on a
+compact smooth function u by setting the density to its Helmholtz or Yukawa
+operator and comparing the output with the negative mixed Hessian of u.
