@@ -28,9 +28,14 @@ def _volume_error(queue, manager, dim, kernel, closed, level, *, fractional):
         ctx, queue, dim, degree, mesh, bbox=np.tile([-0.5, 0.5], (dim, 1))
     )
     coords = np.array([axis.get(queue) for axis in points])
-    # Fix the physical source region for every mesh; the density is constant
-    # per cell, so List 1 integrates it without density interpolation error.
-    field = np.all(coords < -0.25, axis=0).astype(np.float64)
+
+    # An affine physical density prevents the harmonic mean-value
+    # cancellation of a constant cube at its midpoint. The numerical
+    # density is piecewise constant and is refined on the same fixed cube.
+    def density_at(points):
+        return 1 + 4 * (points[0] + 0.375) + 2 * (points[1] + 0.375)
+
+    field = np.where(np.all(coords < -0.25, axis=0), density_at(coords), 0.0)
     probes = np.all(coords > 0, axis=0)
     assert np.count_nonzero(field) == (2 ** (level - 2)) ** dim
     if fractional:
@@ -86,11 +91,13 @@ def _volume_error(queue, manager, dim, kernel, closed, level, *, fractional):
         np.testing.assert_allclose(
             result[adjacent], near_reference, rtol=1e-5, atol=1e-12
         )
+    reference_weights = ref_weights * density_at(sources)
     exact = []
     for target in coords[:, probes].T:
         d = target[:, None] - sources
         exact.append(
-            (0.125**dim) * np.dot(ref_weights, closed(d, np.linalg.norm(d, axis=0)))
+            (0.125**dim)
+            * np.dot(reference_weights, closed(d, np.linalg.norm(d, axis=0)))
         )
     exact = np.asarray(exact)
     return np.linalg.norm(result[probes] - exact) / np.linalg.norm(exact)

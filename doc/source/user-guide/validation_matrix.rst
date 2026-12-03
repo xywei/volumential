@@ -203,7 +203,7 @@ Native volume component convergence
 -----------------------------------
 
 The free-space component tests drive the Sumpy volume solver on two uniform
-meshes with the same physical source cube and constant density. A target in
+meshes with the same physical source cube and an affine density. A target in
 the touching diagonal box checks the actual near-field table against an
 independent tensor Gauss integral. Exterior targets sample the far field.
 The tests record relative L2 errors at both mesh sizes and require a decrease.
