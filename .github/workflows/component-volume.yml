@@ -1,0 +1,76 @@
+name: Component volume accuracy
+on:
+  pull_request:
+    paths:
+      - 'volumential/free_space_kernels.py'
+      - 'test/test_component_validation_matrix.py'
+      - 'test/test_component_volume_accuracy.py'
+      - '.github/workflows/component-volume.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: component-volume-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  volume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [mechanics, radial, electromagnetic]
+        dim: [2, 3]
+        exclude:
+          - group: electromagnetic
+            dim: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          environment-file: .test-conda-env-py3.yml
+          environment-name: testing
+          cache-downloads: true
+          generate-run-shell: true
+      - name: Run native volume accuracy cases
+        shell: micromamba-shell {0}
+        env:
+          FAMILY_GROUP: ${{ matrix.group }}
+          DIM: ${{ matrix.dim }}
+          PYOPENCL_CTX: 'portable:0'
+          OPENBLAS_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
+          python -m pip install uv
+          uv pip install --system -e '.[test]'
+          case "$FAMILY_GROUP" in
+            mechanics) families="biharmonic kelvin kelvin-stress stokes stokes-pressure stokes-stress" ;;
+            radial) families="radial multiquadric inverse-multiquadric thin-plate-spline signed-gaussians" ;;
+            electromagnetic) families="biot-savart maxwell maxwell-curl" ;;
+          esac
+          if [[ "$FAMILY_GROUP" == mechanics ]]; then
+            families="$families fractional"
+            if [[ "$DIM" == 2 ]]; then families="$families cahn-hilliard"; fi
+          fi
+          cases=()
+          for family in $families; do
+            cases+=("test/test_component_volume_accuracy.py::test_volume_refinement[$family-$DIM]")
+          done
+          pytest -v --full-accuracy --junitxml=volume.xml "${cases[@]}"
+      - name: Report every executed case
+        if: always() && hashFiles('volume.xml') != ''
+        shell: micromamba-shell {0}
+        run: |
+          python scripts/validation_report.py volume.xml volume.csv "$GITHUB_STEP_SUMMARY" --require-suite test.test_component_volume_accuracy
+      - name: Save per-mesh error measurements
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: component-volume-${{ matrix.group }}-${{ matrix.dim }}d
+          path: |
+            volume.xml
+            volume.csv
