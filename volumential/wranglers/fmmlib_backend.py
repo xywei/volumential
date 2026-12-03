@@ -141,6 +141,37 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
 
         return form_dipole_multipoles
 
+    def get_expn_eval_routine(self, expn_kind: str):
+        evaluate = super().get_expn_eval_routine(expn_kind)
+        if (self.eqn_letter, self.dim, expn_kind, self.ifgrad) != ("h", 3, "ta", True):
+            return evaluate
+
+        def evaluate_local(*, center, expn, ztarg, zk, rscale):
+            at_center = np.all(ztarg == center[:, None], axis=0)
+            kwargs = {"center": center, "expn": expn, "zk": zk, "rscale": rscale}
+            if not np.any(at_center):
+                return evaluate(ztarg=ztarg, **kwargs)
+
+            # The native L2P gradient uses the same uninitialized j_(p+1)
+            # at zero. At the origin the potential depends only on Y_0^0,
+            # and its gradient only on the three degree-one solid harmonics.
+            p = expn.shape[0] - 1
+            potential = np.full(ztarg.shape[1], expn[0, p], dtype=complex)
+            gradient = np.zeros(ztarg.shape, dtype=complex)
+            if p:
+                minus, axial, plus = expn[1, p-1:p+2]
+                factor = zk/(np.sqrt(6)*rscale)
+                gradient[:, at_center] = factor * np.array([
+                    -(minus + plus), 1j*(minus - plus), np.sqrt(2)*axial
+                ])[:, None]
+            off_center = ~at_center
+            if np.any(off_center):
+                potential[off_center], gradient[:, off_center] = evaluate(
+                    ztarg=ztarg[:, off_center], **kwargs)
+            return potential, gradient
+
+        return evaluate_local
+
     def get_wrangler(
         self,
         queue,
