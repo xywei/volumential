@@ -70,8 +70,9 @@ Current Support Matrix
        derivative request.
      - Supported for axis and directional source derivative wrappers in the
        maintained split paths.
-     - Mixed source/target wrapper chains are not documented as supported in
-       the end-to-end FMM path unless a dedicated test covers that exact chain.
+     - In 2D the regularized mixed tables below cover overlapping Laplace,
+       outgoing Helmholtz and Yukawa volume data. FMMLIB accepts Laplace
+       and Helmholtz, and Sumpy accepts all three.
      - Regression and full-accuracy tests cover representative scalar,
        target-derivative, source-derivative, and split directional paths.
    * - Table-manager named-kernel API
@@ -263,12 +264,38 @@ as ``symmetry_source_direction`` when registering/loading that table. The
 complete example ``scripts/mixed_laplace_refinement.py`` reuses one table
 per output component across levels with unit scaling and zero displacement.
 
-The Helmholtz and Yukawa fundamental solutions share the leading logarithm
-in 2D, so the same local contact sign applies with their usual positive
-fundamental-solution normalization. Their regular remainders, parameters and
-level-dependent scaling still enter the boundary and volume integrals. The
-Laplace table above is only for Laplace; a screened implementation needs
-its own kernel-specific quadrature and overlapping-support validation.
+Screened mixed tables
+---------------------
+
+For the 2D outgoing Helmholtz kernel and the decaying Yukawa kernel, build
+one mixed table for each Cartesian target axis, physical source box width
+and positive real wavenumber or screening parameter. A fixed source
+direction may have any finite magnitude. The boundary integral uses the
+physical first derivative of the corresponding Hankel or modified Bessel
+function. Each screened table already contains its box-size dependence.
+Pass unit scaling and zero displacement when applying it.
+
+.. code-block:: python
+
+   from sumpy.kernel import YukawaKernel
+   from volumential.mixed_laplace import build_mixed_screened_table
+
+   xy = build_mixed_screened_table(queue, YukawaKernel(2), 0, q=3,
+                                   extent=0.125, parameter=1.3, source_axis=1)
+
+With ``split=True`` the builder integrates the screened-minus-Laplace first
+derivative in the volume and on the boundary, and adds the regularized
+mixed Laplace table. The remainder contributes no point mass. For the
+Sumpy wrangler, pass mixed Laplace tables keyed by the corresponding
+screened outputs and ``helmholtz_split=True``. The wrangler assembles the
+order-one remainder at each active physical source level during setup and
+reuses it across applications. The runtime direction must match the table
+direction. Higher split orders and online pointwise subtraction of the
+mixed Hessian are unsupported. FMMLIB accepts preassembled Helmholtz tables.
+Yukawa requires Sumpy.
+
+Run ``scripts/mixed_laplace_refinement.py --equation yukawa --backend sumpy
+--split`` to exercise this path on the compact manufactured volume field.
 
 Run the manufactured field with either ``--backend fmmlib`` or
 ``--backend sumpy``. Both backends use exactly the same near-field tables.
@@ -276,14 +303,14 @@ The Sumpy setup declares a single source dipole shared by the two target
 gradient outputs. On the 36-target smoke mesh, both backends recovered the
 manufactured field with relative L2 error 0.145.
 
-For screened follow-up, the exact trace supplies a second independent check.
+The exact screened trace supplies a second independent check.
 With ``I`` the same-cell nodal identity and ``V`` the scalar volume table,
 the trace of the two mixed diagonal tables must be ``I + k² V`` for outgoing
 Helmholtz and ``I - λ² V`` for Yukawa. A Laplace-split implementation adds
 the contact exactly once; the mixed Hessian of the screened remainder has a
-locally integrable logarithmic singularity. Test the assembled operator on a
-compact smooth function u by setting the density to its Helmholtz or Yukawa
-operator and comparing the output with the negative mixed Hessian of u.
+locally integrable logarithmic singularity. Tests integrate the scalar Green function independently for every box interaction
+and compare the assembled operator on a compact smooth function u with its
+negative mixed Hessian, using density given by its Helmholtz or Yukawa operator.
 
 For the manufactured u(x,y) = p(x)p(y), with p(x) = (1−4x²)⁴ on the
 unit square and zero extension, the FMMLIB solve at expansion order 14

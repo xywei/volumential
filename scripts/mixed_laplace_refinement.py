@@ -10,38 +10,47 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
 from numpy.polynomial import Polynomial
-from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
+from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
 from volumential import meshgen
 from volumential.expansion_wrangler_fpnd import (
     FPNDFMMLibExpansionWrangler, FPNDFMMLibTreeIndependentDataForWrangler,
     FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler,
 )
-from volumential.mixed_laplace import mixed_laplace_table
+from volumential.mixed_laplace import build_mixed_screened_table, mixed_laplace_table
 from volumential.nearfield_potential_table import DuffyBuildConfig
 from volumential.table_manager import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 
 
-def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib"):
+def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib", equation="laplace", parameter=1.3, split=False):
     direction = np.array([0.6, -0.8])
     p = Polynomial([1., 0., -4.])**4
     dp, ddp = p.deriv(), p.deriv(2)
+    base = {"laplace": LaplaceKernel, "helmholtz": HelmholtzKernel, "yukawa": YukawaKernel}[equation](2)
+    if equation == "yukawa" and backend == "fmmlib":
+        raise ValueError("Yukawa requires the Sumpy backend")
+    kernel_kwargs = {}
+    if equation == "helmholtz":
+        kernel_kwargs[base.helmholtz_k_name] = parameter
+    if equation == "yukawa":
+        kernel_kwargs[base.yukawa_lambda_name] = parameter
     tables = []
-    with TemporaryDirectory() as tmp, NearFieldInteractionTableManager(
-            str(Path(tmp)/"table.sqlite"), 1.) as manager:
-        for axis in (0, 1):
-            first = AxisTargetDerivative(axis, LaplaceKernel(2))
-            gradient, _ = manager.get_table(
-                2, repr(first), q, sumpy_knl=first, queue=queue,
-                build_config=DuffyBuildConfig(regular_quad_order=32, radial_quad_order=61))
-            tables.append(mixed_laplace_table(gradient, source_direction=direction))
-    out_kernels = [tbl.integral_knl for tbl in tables]
+    online_split = split and backend == "sumpy" and equation != "laplace"
+    if equation == "laplace" or online_split:
+        with TemporaryDirectory() as tmp, NearFieldInteractionTableManager(
+                str(Path(tmp)/"table.sqlite"), 1.) as manager:
+            for axis in (0, 1):
+                first = AxisTargetDerivative(axis, LaplaceKernel(2))
+                gradient, _ = manager.get_table(
+                    2, repr(first), q, sumpy_knl=first, queue=queue,
+                    build_config=DuffyBuildConfig(regular_quad_order=32, radial_quad_order=61))
+                tables.append(mixed_laplace_table(gradient, source_direction=direction))
+    out_kernels = [AxisTargetDerivative(axis, DirectionalSourceDerivative(base, "direction")) for axis in (0, 1)]
     if backend == "fmmlib":
         operators = FPNDFMMLibTreeIndependentDataForWrangler(queue.context, None, None, out_kernels)
     elif backend == "sumpy":
         from sumpy.expansion import DefaultExpansionFactory
-        base = LaplaceKernel(2)
         factory = DefaultExpansionFactory()
         operators = FPNDSumpyTreeIndependentDataForWrangler(
             queue.context, partial(factory.get_multipole_expansion_class(base), base),
@@ -56,9 +65,20 @@ def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib"):
             queue.context, queue, 2, q, mesh, bbox=np.array([[-.5,.5]]*2))
         x, y = [v.get(queue) for v in points]
         rho = -(ddp(x)*p(y)+p(x)*ddp(y))
+        if equation != "laplace":
+            leaf_levels = np.unique(tree.box_levels.get(queue)[traversal.target_boxes.get(queue)])
+            if len(leaf_levels) != 1:
+                raise ValueError("the refinement experiment requires a uniform mesh")
+            extent = float(tree.root_extent)*0.5**int(leaf_levels[0])
+            if not online_split:
+                tables = [build_mixed_screened_table(queue, base, axis, q, extent, parameter,
+                                                 source_direction=direction, split=split) for axis in (0, 1)]
+            sign = -1 if equation == "helmholtz" else 1
+            rho += sign*parameter**2*p(x)*p(y)
         from pytools.obj_array import new_1d
-        kwargs = dict(near_field_table={repr(tbl.integral_knl): [tbl] for tbl in tables},
-                      dtype=np.float64, fmm_level_to_order=lambda *args: 14, quad_order=q,
+        kwargs = dict(near_field_table={repr(kernel): [tbl] for kernel, tbl in zip(out_kernels, tables, strict=True)},
+                      dtype=np.complex128 if equation == "helmholtz" else np.float64, kernel_extra_kwargs=kernel_kwargs,
+                      fmm_level_to_order=lambda *args: 14, quad_order=q,
                       traversal=traversal, list4_upsampling=1,
                       source_extra_kwargs={"direction": new_1d([cla.to_device(queue, np.full_like(x, v))
                                                                for v in direction])},
@@ -69,8 +89,9 @@ def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib"):
             actual = np.asarray(list(result))
         else:
             wrangler = FPNDSumpyExpansionWrangler(
-                operators, queue, self_extra_kwargs={"target_to_source": np.arange(len(x), dtype=np.int32)},
+                operators, queue, helmholtz_split=online_split, self_extra_kwargs={"target_to_source": np.arange(len(x), dtype=np.int32)},
                 **kwargs)
+            assert wrangler.screened_mixed_split == online_split
             values = cla.to_device(queue, rho)
             result = drive_volume_fmm(traversal, wrangler, values*weights, values)
             actual = np.asarray([out.get(queue) for out in result])
@@ -87,6 +108,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--levels", type=int, nargs="+", default=[2, 3, 4])
     parser.add_argument("--backend", choices=["fmmlib", "sumpy"], default="fmmlib")
+    parser.add_argument("--equation", choices=["laplace", "helmholtz", "yukawa"], default="laplace")
+    parser.add_argument("--parameter", type=float, default=1.3)
+    parser.add_argument("--split", action="store_true")
     args = parser.parse_args()
     queue = cl.CommandQueue(cl.create_some_context(interactive=False))
-    print(json.dumps(run(queue, args.levels, backend=args.backend), indent=2))
+    print(json.dumps(run(queue, args.levels, backend=args.backend, equation=args.equation,
+                         parameter=args.parameter, split=args.split), indent=2))
