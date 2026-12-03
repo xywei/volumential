@@ -145,8 +145,8 @@ had a lower warm P2L time than point quadrature on both the CPU and GPU
 tested. On the CPU, nine of ten first calls exceeded the target of 10%
 added near-field time. The one exception was the largest tree at quadrature
 order 6 (6.5%). After batching the matrix construction, recovering the setup
-cost took an estimated 16 to 50 solves
-on the same tree on this CPU. On the tested GPU the range was 1 to 9 solves.
+cost took an estimated 16 to 50 solves on the same tree on this CPU.
+Before batching, the measured GPU range was 1 to 9 solves.
 The finer rule can also be selected directly when accuracy requires it.
 
 For a new workload, time the first cached application on a fresh tree, a
