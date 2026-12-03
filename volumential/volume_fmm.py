@@ -38,6 +38,7 @@ import numpy as np
 
 import pyopencl as cl
 import pyopencl.array  # noqa: F401
+from pyopencl.tools import context_dependent_memoize
 from pytools.obj_array import new_1d as obj_array_1d
 
 try:
@@ -339,12 +340,31 @@ def _debug_sample_values(label, ary, count=8):
     logger.warning("%s sample=%s", label, arr[:count])
 
 
+@context_dependent_memoize
+def _nonfinite_reduction(context, dtype):
+    from pyopencl.reduction import ReductionKernel
+    from pyopencl.tools import VectorArg
+
+    predicate = "!isfinite(values[i])"
+    if dtype.kind == "c":
+        predicate = "(!isfinite(values[i].real) || !isfinite(values[i].imag))"
+    return ReductionKernel(
+        context, np.int32, neutral="0", reduce_expr="a | b",
+        map_expr=predicate, arguments=[VectorArg(dtype, "values", with_offset=True)],
+    )
+
+
 def _contains_nonfinite(values):
-    values_oa = _as_obj_array(values)
-    for entry in values_oa:
-        arr = entry if isinstance(entry, np.ndarray) else entry.get()
-        if np.isnan(arr).any() or np.isinf(arr).any():
-            return True
+    for entry in _as_obj_array(values):
+        if isinstance(entry, cl.array.Array):
+            if entry.size and entry.dtype.kind in "fc":
+                reduce = _nonfinite_reduction(entry.context, entry.dtype)
+                if reduce(entry).get().item():
+                    return True
+        else:
+            arr = entry.get() if hasattr(entry, "get") else entry
+            if not np.all(np.isfinite(arr)):
+                return True
     return False
 
 
@@ -950,27 +970,28 @@ def drive_volume_fmm(
 
     # {{{ Construct local multipoles
 
-    logger.debug("construct local multipoles")
-    with _fmm_phase("far_form_multipoles"):
-        mpole_exps, timing_future = wrangler.form_multipoles(
-            traversal.level_start_source_box_nrs,
-            traversal.source_boxes,
-            src_weights,
-        )
-    recorder.add("form_multipoles", timing_future)
+    if not direct_evaluation and not list1_only:
+        logger.debug("construct local multipoles")
+        with _fmm_phase("far_form_multipoles"):
+            mpole_exps, timing_future = wrangler.form_multipoles(
+                traversal.level_start_source_box_nrs,
+                traversal.source_boxes,
+                src_weights,
+            )
+        recorder.add("form_multipoles", timing_future)
 
-    # }}}
+        # }}}
 
-    # {{{ Propagate multipoles upward
+        # {{{ Propagate multipoles upward
 
-    logger.debug("propagate multipoles upward")
-    with _fmm_phase("far_coarsen_multipoles"):
-        mpole_exps, timing_future = wrangler.coarsen_multipoles(
-            traversal.level_start_source_parent_box_nrs,
-            traversal.source_parent_boxes,
-            mpole_exps,
-        )
-    recorder.add("coarsen_multipoles", timing_future)
+        logger.debug("propagate multipoles upward")
+        with _fmm_phase("far_coarsen_multipoles"):
+            mpole_exps, timing_future = wrangler.coarsen_multipoles(
+                traversal.level_start_source_parent_box_nrs,
+                traversal.source_parent_boxes,
+                mpole_exps,
+            )
+        recorder.add("coarsen_multipoles", timing_future)
 
     # mpole_exps is called Phi in [1]
 
@@ -1063,64 +1084,67 @@ def drive_volume_fmm(
     logger.debug("direct evaluation from neighbor source boxes ('list 1')")
     # look up in the prebuilt table
     # this step also constructs the output array
-    direct_timing_futures = []
-    potentials = None
-    for idx_s, field in enumerate(src_func):
-        with _fmm_phase("nearfield_table_apply"):
-            field_potentials, timing_future = wrangler.eval_direct(
-                traversal.target_boxes,
-                traversal.neighbor_source_boxes_starts,
-                traversal.neighbor_source_boxes_lists,
-                field,
-            )
-
-        if _contains_nonfinite(field_potentials):
-            raise RuntimeError(
-                "table-based list1 evaluation produced non-finite values for "
-                f"field {idx_s}; check near-field table data integrity"
-            )
-
-        direct_timing_futures.append(timing_future)
-
-        if (
-            hasattr(wrangler, "helmholtz_split")
-            and getattr(wrangler, "helmholtz_split")
-            and hasattr(wrangler, "eval_direct_helmholtz_split_correction")
-        ):
-            with _fmm_phase("split_correction"):
-                correction, correction_timing_future = (
-                    wrangler.eval_direct_helmholtz_split_correction(
-                        traversal.target_boxes,
-                        traversal.neighbor_source_boxes_starts,
-                        traversal.neighbor_source_boxes_lists,
-                        src_weights[idx_s],
-                        src_func=field,
-                    )
+    if kwargs.get("exclude_list1") and not list1_only:
+        potentials = wrangler.output_zeros()
+    else:
+        direct_timing_futures = []
+        potentials = None
+        for idx_s, field in enumerate(src_func):
+            with _fmm_phase("nearfield_table_apply"):
+                field_potentials, timing_future = wrangler.eval_direct(
+                    traversal.target_boxes,
+                    traversal.neighbor_source_boxes_starts,
+                    traversal.neighbor_source_boxes_lists,
+                    field,
                 )
-            if correction_timing_future is not None:
-                direct_timing_futures.append(correction_timing_future)
-            correction = _coerce_obj_array_like(correction, field_potentials, queue)
-            if _contains_nonfinite(correction):
-                raise RuntimeError(
-                    "Helmholtz split list1 correction produced non-finite values "
-                    f"for field {idx_s}"
-                )
-            field_potentials = _add_obj_arrays(field_potentials, correction)
+
             if _contains_nonfinite(field_potentials):
                 raise RuntimeError(
-                    "combined list1 potential produced non-finite values after "
-                    f"Helmholtz split correction for field {idx_s}"
+                    "table-based list1 evaluation produced non-finite values for "
+                    f"field {idx_s}; check near-field table data integrity"
                 )
 
-        if potentials is None:
-            potentials = field_potentials
-        else:
-            potentials = _add_obj_arrays(potentials, field_potentials)
+            direct_timing_futures.append(timing_future)
 
-    assert potentials is not None
-    timing_future = _CombinedTimingFuture(direct_timing_futures)
-    recorder.add("eval_direct", timing_future)
-    _debug_nan_status("fmm_l1_potentials", _as_obj_array(potentials)[0])
+            if (
+                hasattr(wrangler, "helmholtz_split")
+                and getattr(wrangler, "helmholtz_split")
+                and hasattr(wrangler, "eval_direct_helmholtz_split_correction")
+            ):
+                with _fmm_phase("split_correction"):
+                    correction, correction_timing_future = (
+                        wrangler.eval_direct_helmholtz_split_correction(
+                            traversal.target_boxes,
+                            traversal.neighbor_source_boxes_starts,
+                            traversal.neighbor_source_boxes_lists,
+                            src_weights[idx_s],
+                            src_func=field,
+                        )
+                    )
+                if correction_timing_future is not None:
+                    direct_timing_futures.append(correction_timing_future)
+                correction = _coerce_obj_array_like(correction, field_potentials, queue)
+                if _contains_nonfinite(correction):
+                    raise RuntimeError(
+                        "Helmholtz split list1 correction produced non-finite values "
+                        f"for field {idx_s}"
+                    )
+                field_potentials = _add_obj_arrays(field_potentials, correction)
+                if _contains_nonfinite(field_potentials):
+                    raise RuntimeError(
+                        "combined list1 potential produced non-finite values after "
+                        f"Helmholtz split correction for field {idx_s}"
+                    )
+
+            if potentials is None:
+                potentials = field_potentials
+            else:
+                potentials = _add_obj_arrays(potentials, field_potentials)
+
+        assert potentials is not None
+        timing_future = _CombinedTimingFuture(direct_timing_futures)
+        recorder.add("eval_direct", timing_future)
+        _debug_nan_status("fmm_l1_potentials", _as_obj_array(potentials)[0])
 
     # Return list 1 only, for debugging
     # 'list1_only' takes precedence over 'exclude_list1'
@@ -1138,12 +1162,6 @@ def drive_volume_fmm(
         logger.warning("only list 1 results are returned")
 
         return result
-
-    # Do not include list 1
-    if "exclude_list1" in kwargs and kwargs["exclude_list1"]:
-        logger.info("Using zeros for list 1")
-        logger.warning("list 1 interactions are not included")
-        potentials = wrangler.output_zeros()
 
     # these potentials are called alpha in [1]
 
