@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import platform
+from importlib.util import find_spec
 import os
 import resource
 import runpy
@@ -21,6 +23,10 @@ from volumential.table_manager import NearFieldInteractionTableManager
 
 
 def run(geometry, level, cache, device_class):
+    if platform.system() != "Linux":
+        raise ValueError("peak RSS units in this benchmark require Linux")
+    from sumpy.tools import _get_fft_backend
+
     example = runpy.run_path(str(Path(__file__).resolve().parents[1]
                                  / "examples" / "laplace2d_adaptive.py"))
     device, = cl.create_some_context(interactive=False).devices
@@ -59,6 +65,7 @@ def run(geometry, level, cache, device_class):
             tree_indep=tree_indep, source_eval=density, solution_eval=solution,
             measure_fmm=True)
         times.append(result["fmm_seconds"])
+    peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
     warm = median(times[1:])
     n = result["nodes"].shape[1]
     if not np.isfinite(result["rel_l2_error"]) or result["rel_l2_error"] > 0.01:
@@ -67,9 +74,12 @@ def run(geometry, level, cache, device_class):
                 nodes=n, leaves=result["n_leaves"], leaf_levels=result["leaf_levels"],
                 mesh_setup_s=setup_s, first_fmm_s=times[0], warm_fmm_s=warm,
                 targets_per_second=n/warm,
-                peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
+                peak_rss_mib=peak_mib,
                 relative_l2=result["rel_l2_error"], tolerance=.01,
-                device_class=device_class, driver=device.driver_version, platform=device.platform.version,
+                device_class=device_class, device=device.name,
+                driver=device.driver_version, platform=device.platform.version,
+                fft_backend=_get_fft_backend(queue).name, pyvkfft=find_spec("pyvkfft") is not None,
+                omp_threads=os.environ.get("OMP_NUM_THREADS"),
                 pocl_threads=os.environ.get("POCL_MAX_PTHREAD_COUNT"))
 
 
