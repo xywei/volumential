@@ -8203,3 +8203,20 @@ if __name__ == "__main__":
 
 
 # vim: filetype=pyopencl:foldmethod=marker
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_sumpy_timing_reports_opencl_command_duration(ctx_factory, profiled):
+    from volumential.wranglers.timing import SumpyTimingFuture
+
+    ctx = ctx_factory()
+    flags = cl.command_queue_properties.PROFILING_ENABLE if profiled else 0
+    queue = cl.CommandQueue(ctx, properties=flags)
+    buffer = cl.Buffer(ctx, cl.mem_flags.READ_WRITE, size=4096)
+    event = cl.enqueue_fill_buffer(queue, buffer, np.uint32(42), 0, 4096)
+    seconds = SumpyTimingFuture(queue, [event])()
+    if profiled:
+        assert seconds == pytest.approx((event.profile.end - event.profile.start)*1e-9)
+    else:
+        assert np.isnan(seconds)
+    assert event.command_execution_status == cl.command_execution_status.COMPLETE
