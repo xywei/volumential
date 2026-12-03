@@ -96,3 +96,23 @@ def test_fractional_evaluation_rejects_missing_diagonal_or_target_density(point_
     with pytest.raises(ValueError, match=message):
         drive_volume_fmm(SimpleNamespace(tree=tree), Wrangler(), np.ones(1), np.ones(1),
                          direct_evaluation=point_sum, auto_interpolate_targets=False)
+
+
+def test_close_quadrature_refinement_study(record_property):
+    """Compare fixed-traversal rules on all targets, keeping absolute FMM error fixed."""
+    import json
+    import runpy
+    from pathlib import Path
+    from _opencl_test_utils import create_table_build_queue_or_skip
+
+    queue = create_table_build_queue_or_skip()
+    study = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts"
+                               / "fractional_extent_refinement.py"))
+    series = [study["run_level"](queue, level, close_orders=(1, 2, 4, 8))
+              for level in (2, 3, 4)]
+    record_property("fractional_close_quadrature", json.dumps(series))
+    for baseline, *fixed in series:
+        np.testing.assert_allclose([r["absolute_l2_expansion"] for r in fixed],
+                                   fixed[0]["absolute_l2_expansion"], rtol=1e-10, atol=1e-13)
+        assert all(np.isfinite(r["relative_l2_cell"]) for r in [baseline, *fixed])
+        assert all(r["list3_close"] and r["list4_close"] for r in fixed)
