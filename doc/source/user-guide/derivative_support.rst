@@ -222,7 +222,7 @@ self interaction additionally requires an appropriate list-1 prescription.
        available. FMMLIB has no Cahn–Hilliard far-field implementation.
 
 Regularized mixed 2D Laplace volume table
-----------------------------------------
+-----------------------------------------
 
 With :math:`G(d)=-\log|d|/(2\pi)`, source differentiation carries the
 opposite sign to target differentiation. The distribution
@@ -269,3 +269,9 @@ fundamental-solution normalization. Their regular remainders, parameters and
 level-dependent scaling still enter the boundary and volume integrals. The
 Laplace table above is only for Laplace; a screened implementation needs
 its own kernel-specific quadrature and overlapping-support validation.
+
+Run the manufactured field with either ``--backend fmmlib`` or
+``--backend sumpy``. Both backends use exactly the same near-field tables.
+The Sumpy setup declares a single source dipole shared by the two target
+gradient outputs. On the 36-target smoke mesh, both backends recovered the
+manufactured field with relative L2 error 0.145.

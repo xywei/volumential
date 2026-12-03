@@ -43,14 +43,16 @@ def test_contact_trace_and_reciprocity(tmp_path, q):
         np.testing.assert_allclose(cached.data, mixed.data)
 
 
-def test_mixed_overlapping_volume_refinement(record_property):
+@pytest.mark.parametrize("backend", ["fmmlib", "sumpy"])
+def test_mixed_overlapping_volume_refinement(record_property, backend):
     import json
     import runpy
     from pathlib import Path
     from _opencl_test_utils import create_table_build_queue_or_skip
-    pytest.importorskip("pyfmmlib")
+    if backend == "fmmlib":
+        pytest.importorskip("pyfmmlib")
     script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "mixed_laplace_refinement.py"))
-    results = script["run"](create_table_build_queue_or_skip())
-    record_property("mixed_overlapping_volume", json.dumps(results))
+    results = script["run"](create_table_build_queue_or_skip(), backend=backend)
+    record_property("mixed_overlapping_volume_" + backend, json.dumps(results))
     errors = [row["relative_l2"] for row in results]
     assert errors[2] < errors[1] < errors[0]

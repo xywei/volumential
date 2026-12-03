@@ -1,6 +1,7 @@
 """Distributional mixed source/target derivatives of the two-dimensional Laplace kernel."""
 
 from math import pi
+from numbers import Integral
 
 import numpy as np
 from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, DirectionalSourceDerivative, LaplaceKernel
@@ -70,18 +71,22 @@ def mixed_laplace_table(gradient_table, source_axis=None, *, source_direction=No
             raise ValueError("source_direction must contain two finite components")
         source = DirectionalSourceDerivative(first.inner_kernel, direction_name)
     else:
-        if source_axis not in (0, 1):
+        if not isinstance(source_axis, Integral) or source_axis not in (0, 1):
             raise ValueError("source_axis must be 0 or 1 in 2D")
         direction = np.eye(2)[source_axis]
         source = AxisSourceDerivative(source_axis, first.inner_kernel)
 
     q = gradient_table.quad_order
     extent = gradient_table.source_box_extent
-    table = NearFieldInteractionTable(q, dim=2, source_box_extent=extent,
+    table = NearFieldInteractionTable(q, dim=2, dtype=gradient_table.dtype, source_box_extent=extent,
                                      sumpy_kernel=AxisTargetDerivative(first.axis, source),
                                      derive_kernel_func=False, precomputed_q_points=gradient_table.q_points,
                                      symmetry_source_direction=source_direction, progress_bar=False)
     nodes = gradient_table.q_points.reshape(q, q, 2)[:, 0, 0]
+    expected = np.stack(np.meshgrid(nodes, nodes, indexing="ij"), axis=-1).reshape(-1, 2)
+    if (not np.allclose(gradient_table.q_points, expected, rtol=0, atol=8*np.finfo(nodes.dtype).eps*extent)
+            or not np.all((nodes > 0) & (nodes < extent))):
+        raise ValueError("expected an interior tensor grid in Cartesian order")
     bary = barycentric_lagrange_weights(nodes)
     derivative = _differentiation(nodes, bary)
     directional = (direction[0]*np.kron(derivative, np.eye(q))
