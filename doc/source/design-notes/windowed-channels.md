@@ -216,3 +216,33 @@ to 2.2e-10. At 160/251 it took 27.8 seconds and differed by at most
 4.6e-16. The 3D complete-family error column measures internal convergence.
 The separate regression tests compare representative 3D entries with Duffy
 and smooth coarser-box integrals with tensor Gauss quadrature.
+
+### Selecting the 2D separable family for a complete table
+
+Pass `channel_builder="separable"` to either complete windowed assembler.
+For example, this builds an order-four outgoing Helmholtz table with its
+smooth remainder and returns the conditioning certificate.
+
+```python
+from volumential.rke_table_assembly import assemble_windowed_parameterized_table
+
+table, certificate = assemble_windowed_parameterized_table(
+    "nearfield.sqlite", 2, "Helmholtz", 4, 8.0,
+    root_extent=1.0, window_theta=16, p_star=6,
+    channel_builder="separable",
+)
+assert certificate["channel_quadrature_orders"] == {"heat": 16}
+```
+
+The default is `channel_builder="duffy"`. The separable family evaluates
+sixteen heat nodes per graded panel, calculates the requested channels
+together, and applies the same channel bounds and assembly checks. Its
+cache key includes the heat rule and order. Both builders can share a
+cache directory. An incomplete or corrupt family rebuilds the missing
+channels using their actual channel indices. Real-parameter and damped
+assemblies reuse a valid family across parameters.
+
+The measured order-four 2D configurations and accuracy limits are in
+{doc}`../benchmarks/complete-2d-windowed`. The entry evaluator supports
+orders through six and window parameter at least four. Duffy angular and
+radial order arguments apply to the Duffy builder.
