@@ -198,3 +198,20 @@ request that adds tests. A feature should not be marked as fully covered unless
 there is at least one CI-friendly regression test and, for high-order numerical
 claims, either a ``full_accuracy`` test or a documented benchmark/provenance
 path.
+
+Native volume component convergence
+-----------------------------------
+
+The free-space component tests drive the Sumpy volume solver on two uniform
+meshes with the same physical source cube and constant density. A target in
+the touching diagonal box checks the actual near-field table against an
+independent tensor Gauss integral. Exterior targets sample the far field.
+The tests record relative L2 errors at both mesh sizes and require a decrease.
+They cover biharmonic, Kelvin displacement and stress, Stokes velocity,
+pressure and stress, Biot–Savart, the Maxwell single layer and curl, four
+radial bases and a signed Gaussian mixture in their supported dimensions.
+The electromagnetic rows use a complex wave number. These component-wise
+tests complement the coupled-vector manufactured and identity tests.
+
+Changes to the component matrix run a sharded accuracy check on pull
+requests. The scheduled full-accuracy suite also collects these cases.

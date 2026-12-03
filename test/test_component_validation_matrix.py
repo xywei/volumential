@@ -37,6 +37,31 @@ def kernel_and_reference(family, dim):
             lambda x, r: -x[0]*x[1]/((6 if dim == 2 else 12)*pi*r**dim)), 1
     if family == "radial":
         return op.radial_basis(dim, "gaussian"), lambda x, r: np.exp(-r*r), 1
+    if family == "stokes-pressure":
+        return op.stokes_pressure(dim, 0), (
+            lambda x, r: -x[0]/((2 if dim == 2 else 4)*pi*r**dim)), -1
+    if family == "stokes-stress":
+        constant = 1/pi if dim == 2 else 3/(4*pi)
+        return op.stokes_stress(dim, 0, 0, 1), (
+            lambda x, r: constant*x[0]**2*x[1]/r**(dim+2)), -1
+    if family == "kelvin-stress":
+        constant = 1/((4 if dim == 2 else 8)*pi*.75)
+        return op.kelvin_stress(dim, 0, 0, 1), (
+            lambda x, r: constant*(-.5*x[1]/r**dim + dim*x[0]**2*x[1]/r**(dim+2))), -1
+    if family == "signed-gaussians":
+        return op.sum_of_gaussians(dim, [1., -.25], [.5, 2.]), (
+            lambda x, r: np.exp(-.5*r*r) - .25*np.exp(-2*r*r)), 1
+    if family in ("multiquadric", "inverse-multiquadric", "thin-plate-spline"):
+        formulas = {
+            "multiquadric": lambda x, r: np.sqrt(1+r*r),
+            "inverse-multiquadric": lambda x, r: 1/np.sqrt(1+r*r),
+            "thin-plate-spline": lambda x, r: r*r*np.log(r),
+        }
+        return op.radial_basis(dim, family), formulas[family], 1
+    if family == "maxwell-curl":
+        ik = .8j-.1
+        return op.maxwell_curl(0, 1, wave_number=.8+.1j), (
+            lambda x, r: np.exp(ik*r)*(1-ik*r)*x[2]/(4*pi*r**3)), -1
     if family == "biot-savart":
         return op.biot_savart(0, 1), lambda x, r: x[2]/(4*pi*r**3), -1
     if family == "maxwell":
@@ -54,6 +79,10 @@ def cube_rule(nodes, weights, dim):
 
 CASES = [(family, dim) for dim in (2, 3)
          for family in ("laplace", "biharmonic", "helmholtz", "yukawa", "stokes", "kelvin", "radial")]
+CASES += [(f, d) for d in (2, 3) for f in (
+    "stokes-pressure", "stokes-stress", "kelvin-stress", "signed-gaussians",
+    "multiquadric", "inverse-multiquadric", "thin-plate-spline")]
+CASES += [("maxwell-curl", 3)]
 CASES += [("biot-savart", 3), ("maxwell", 3)]
 
 
