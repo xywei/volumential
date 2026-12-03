@@ -76,7 +76,7 @@ def build_mixed_screened_table(queue, kernel, target_axis, q, extent, parameter,
         raise ValueError("expected a 2D Helmholtz or Yukawa kernel")
     if not np.isscalar(parameter) or not np.isrealobj(parameter) or not np.isfinite(parameter) or parameter <= 0:
         raise ValueError("parameter must be finite, real and positive")
-    if target_axis not in (0, 1):
+    if not isinstance(target_axis, Integral) or target_axis not in (0, 1):
         raise ValueError("target_axis must be 0 or 1")
     if not np.isfinite(extent) or extent <= 0:
         raise ValueError("extent must be finite and positive")
@@ -129,7 +129,40 @@ def build_mixed_screened_table(queue, kernel, target_axis, q, extent, parameter,
         table.set_reduced_table_data(table.reduced_entry_ids, table.data + laplace_data[table.reduced_entry_ids])
     else:
         table = _mixed_table(first, *args, screened_factor)
+    # The table depends on this parameter and physical box width.
+    setattr(table, name, parameter)
     return table
+
+
+def validate_screened_mixed_tables(tables_by_name, parameters, tree, traversal, queue, source_kwargs):
+    """Check physical level coverage and the direction of regularized screened inputs."""
+    from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
+
+    extents = None
+    for tables in tables_by_name.values():
+        first = getattr(tables[0], "integral_knl", None)
+        if (not isinstance(first, AxisTargetDerivative) or first.dim != 2
+                or not isinstance(first.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
+                or not isinstance(first.inner_kernel.inner_kernel, (HelmholtzKernel, YukawaKernel))):
+            continue
+        base = first.get_base_kernel()
+        name = base.helmholtz_k_name if isinstance(base, HelmholtzKernel) else base.yukawa_lambda_name
+        parameter = parameters[name]
+        if extents is None:
+            source_boxes = traversal.source_boxes.get(queue)
+            levels = np.unique(tree.box_levels.get(queue)[source_boxes]).astype(int)
+            extents = tree.root_extent*0.5**levels
+        widths = [t.source_box_extent for t in tables]
+        if any(not np.any(np.isclose(widths, extent, rtol=1e-12, atol=0)) for extent in extents):
+            raise ValueError("screened mixed tables must cover every physical source box width")
+        direction = _extract_symmetry_source_direction(first, source_kwargs, queue)
+        for table in tables:
+            if hasattr(table, name) and getattr(table, name) != parameter:
+                raise ValueError(f"screened mixed table parameter {name} differs from the FMM parameter")
+            if isinstance(first.inner_kernel, DirectionalSourceDerivative) and (
+                    direction is None or table.symmetry_source_direction is None
+                    or not np.allclose(table.symmetry_source_direction, direction)):
+                raise ValueError("screened mixed table must use the same fixed source direction as the FMM")
 
 
 def _mixed_table(gradient_table, source_axis, source_direction, direction_name, boundary_tolerance,

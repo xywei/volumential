@@ -53,6 +53,7 @@ def test_screened_trace_contact_and_split(helmholtz, extent, parameter):
 
 @pytest.mark.parametrize(("backend", "equation", "split"), [
     ("fmmlib", "helmholtz", False),
+    ("sumpy", "helmholtz", False),
     ("sumpy", "helmholtz", True),
     ("sumpy", "yukawa", False),
     ("sumpy", "yukawa", True),

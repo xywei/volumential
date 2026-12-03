@@ -76,8 +76,9 @@ def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib", equation="laplace", para
             sign = -1 if equation == "helmholtz" else 1
             rho += sign*parameter**2*p(x)*p(y)
         from pytools.obj_array import new_1d
+        value_dtype = np.float64 if equation == "laplace" else np.complex128
         kwargs = dict(near_field_table={repr(kernel): [tbl] for kernel, tbl in zip(out_kernels, tables, strict=True)},
-                      dtype=np.complex128 if equation == "helmholtz" else np.float64, kernel_extra_kwargs=kernel_kwargs,
+                      dtype=value_dtype, kernel_extra_kwargs=kernel_kwargs,
                       fmm_level_to_order=lambda *args: 14, quad_order=q,
                       traversal=traversal, list4_upsampling=1,
                       source_extra_kwargs={"direction": new_1d([cla.to_device(queue, np.full_like(x, v))
@@ -92,7 +93,7 @@ def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib", equation="laplace", para
                 operators, queue, helmholtz_split=online_split, self_extra_kwargs={"target_to_source": np.arange(len(x), dtype=np.int32)},
                 **kwargs)
             assert wrangler.screened_mixed_split == online_split
-            values = cla.to_device(queue, rho)
+            values = cla.to_device(queue, rho.astype(value_dtype))
             result = drive_volume_fmm(traversal, wrangler, values*weights, values)
             actual = np.asarray([out.get(queue) for out in result])
         # G * (-Laplace u) = u for this compactly supported C^3 function.
