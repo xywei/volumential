@@ -169,3 +169,33 @@ def test_complete_channel_builder_rejects_incompatible_options(tmp_path, options
         rta.assemble_windowed_parameterized_table(
             tmp_path / "channels", 2, "Yukawa", 4, 1, **options
         )
+
+
+def test_complete_3d_separable_table_against_independent_volume_integrals(tmp_path):
+    table, cert = rta.assemble_windowed_parameterized_table(
+        tmp_path / "channels",
+        3,
+        "Helmholtz",
+        3,
+        8.0,
+        root_extent=1.0,
+        channel_builder="separable",
+    )
+    assert cert["channel_quadrature_orders"] == {"heat": 16}
+    assert len(table.get_reduced_entry_ids()) == 2510
+    # Direct full-kernel integration on face pyramids and Gauss subboxes,
+    # one case in each coarser / same-size / finer / self contact class.
+    values = table.get_entry_data_for_full_indices(
+        np.array([377, 12041, 22004, 50665])
+    )
+    np.testing.assert_allclose(
+        values,
+        [
+            -0.00286163658213359 - 0.002770746028863601j,
+            -0.0032840890139662184 + 0.003213805584275269j,
+            -0.00837276480252724 + 0.014449010383233249j,
+            -0.005097126300433106 + 0.03656293227232106j,
+        ],
+        atol=1e-12,
+        rtol=0,
+    )

@@ -2263,9 +2263,9 @@ def _assemble_windowed_for_zeta(
         )
         quadrature = {"regular": chan_regular_order, "radial": chan_radial_order}
     elif channel_builder == "separable":
-        if dim != 2 or q_order > 6 or window_theta < 4:
+        if q_order > 6 or window_theta < 4:
             raise ValueError(
-                "separable channels require dim=2, q_order<=6 and window_theta>=4"
+                "separable channels require q_order<=6 and window_theta>=4"
             )
         if chan_regular_order is not None or chan_radial_order is not None:
             raise ValueError(
@@ -2493,7 +2493,7 @@ def assemble_windowed_parameterized_table(
         oscillation plus a declaration-scaled term for the windowed-channel
         transition features (width ``b/Theta``) inside the remainder.
     :arg channel_builder: ``"duffy"`` (default) or ``"separable"`` for joint
-        face-graded heat quadrature in 2D. Separable channels use their own
+        face-graded heat quadrature in 2D or 3D. Separable channels use their own
         cache identity and report their heat order in the certificate.
     :arg chan_regular_order: angular (2D) / tail (3D) Gauss order of the
         one-time singular channel quadrature; ``None`` selects the tested
