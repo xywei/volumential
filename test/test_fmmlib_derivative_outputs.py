@@ -93,3 +93,34 @@ def test_fmmlib_far_derivatives_match_separated_dipole_and_charge_cloud(dim, equ
     for computed, operator in zip(actual_components, operators, strict=True):
         reference = operator@weights[src]
         np.testing.assert_allclose(computed[tgt], reference, rtol=1e-6, atol=1e-8)
+
+
+def test_centered_helmholtz_dipole_coefficients(monkeypatch):
+    """A centered axial dipole has just its degree-one, order-zero mode."""
+    fmmlib = pytest.importorskip("pyfmmlib")
+    from sumpy.kernel import DirectionalSourceDerivative, HelmholtzKernel
+
+    from volumential.wranglers.fmmlib_backend import FPNDFMMLibTreeIndependentDataForWrangler
+
+    kernel = DirectionalSourceDerivative(HelmholtzKernel(3), "direction")
+    tree_indep = FPNDFMMLibTreeIndependentDataForWrangler(None, None, None, [kernel])
+    native = fmmlib.h3dformmp_dp
+
+    def form_with_undefined_last_degree(**kwargs):
+        ier, coefficients = native(**kwargs)
+        # Model the undefined j_(p+1) in the pinned library deterministically.
+        coefficients[-1, :] = np.nan
+        return ier, coefficients
+
+    monkeypatch.setattr(fmmlib, "h3dformmp_dp", form_with_undefined_last_degree)
+    form = tree_indep.get_routine("%ddformmp_dp")
+    k, scale = 1.3, 0.125
+    for degree in (0, 1, 3, 16):
+        ier, actual = form(zk=k, rscale=scale, source=np.zeros((3, 1)),
+                           center=np.zeros(3), dipstr=np.ones(1),
+                           dipvec=np.array([[0.], [0.], [1.]]), nterms=degree)
+        assert ier == 0
+        expected = np.zeros((degree + 1, 2*degree + 1), dtype=complex)
+        if degree:
+            expected[1, degree] = 1j*k**2/(np.sqrt(3)*scale)
+        np.testing.assert_allclose(actual, expected, atol=1e-14)

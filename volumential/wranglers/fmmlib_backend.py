@@ -125,6 +125,22 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
             ifgrad=ifgrad,
         )
 
+    def get_routine(self, name: str, suffix: str = ""):
+        routine = super().get_routine(name, suffix)
+        if (self.eqn_letter, self.dim, name, suffix) not in (
+                ("h", 3, "%ddformmp_dp", ""), ("h", 3, "%ddformmp_dp", "_imany")):
+            return routine
+
+        def form_dipole_multipoles(*, nterms, **kwargs):
+            # At a box center, jfuns3d in pyfmmlib 2026.1 initializes j_0
+            # through j_p, but h3dformmp0_dp also reads j_(p+1) when
+            # forming degree p. Request one extra degree so the recurrence
+            # gets defined Bessel values for every coefficient we retain.
+            ier, coefficients = routine(nterms=nterms + 1, **kwargs)
+            return ier, coefficients[:-1, 1:-1, ...]
+
+        return form_dipole_multipoles
+
     def get_wrangler(
         self,
         queue,
