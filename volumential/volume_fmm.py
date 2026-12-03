@@ -983,19 +983,17 @@ def drive_volume_fmm(
                 "direct_evaluation=True with multiple source fields is not supported"
             )
 
-        print("Warning: NOT USING FMM (forcing global p2p)")
-        if len(src_weights) != len(src_func):
-            print(
-                "Using P2P with different src/tgt discretizations can be "
-                "unstable when targets are close to the sources while not "
-                "be exactly the same"
-            )
-
         from sumpy import P2P
 
+        from volumential.wranglers.device_arrays import direct_self_map
+
+        target_to_source = None
+        if wrangler.tree_indep.exclude_self:
+            target_to_source = direct_self_map(
+                traversal.tree, wrangler.self_extra_kwargs, wrangler.tree_indep._setup_actx.queue)
         p2p = P2P(
             wrangler.tree_indep.target_kernels,
-            wrangler.tree_indep.exclude_self,
+            target_to_source is not None,
             value_dtypes=(
                 [wrangler.dtype] * len(wrangler.tree_indep.target_kernels)
             ),
@@ -1010,18 +1008,9 @@ def drive_volume_fmm(
         if kernel_extra_kwargs is not None:
             p2p_extra_kwargs.update(kernel_extra_kwargs)
 
-        p2p_queue = wrangler.tree_indep._setup_actx.queue
-
-        if queue is None:
-            raise TypeError("unable to infer command queue for direct evaluation")
-
         (sw,) = src_weights
-        target_to_source = cl.array.to_device(
-            p2p_queue,
-            np.arange(traversal.tree.ntargets, dtype=np.int32),
-        )
         p2p_kwargs = dict(p2p_extra_kwargs)
-        if wrangler.tree_indep.exclude_self:
+        if target_to_source is not None:
             p2p_kwargs["target_to_source"] = target_to_source
 
         p2p_outputs = p2p(

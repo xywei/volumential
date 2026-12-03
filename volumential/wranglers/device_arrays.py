@@ -54,6 +54,42 @@ def inverse_id_map(queue, mapped_ids) -> "np.ndarray | cl.array.Array":
     return inv_ids
 
 
+def tree_order_self_map(tree, mapping, queue):
+    """Convert user target -> user source IDs to the tree ordering used by P2P.
+
+    A device array already uses tree ordering. A value of -1 includes every
+    source for that target.
+    """
+    on_device = isinstance(mapping, cl.array.Array)
+    values = mapping.get(queue) if on_device else np.asarray(mapping)
+    if values.shape != (tree.ntargets,) or values.dtype.kind not in "iu":
+        raise ValueError("target_to_source must be an integer vector with one entry per target")
+    if np.any(values < -1) or np.any(values >= tree.nsources):
+        raise ValueError("target_to_source entries must be -1 or a valid source index")
+    if on_device:
+        return mapping
+
+    user_to_tree_source = inverse_id_map(queue, tree.user_source_ids.get(queue))
+    sorted_targets = tree.sorted_target_ids.get(queue)
+    result = np.full(tree.ntargets, -1, dtype=tree.user_source_ids.dtype)
+    matched = values != -1
+    result[sorted_targets[matched]] = user_to_tree_source[values[matched]]
+    return cl.array.to_device(queue, result)
+
+
+def direct_self_map(tree, self_kwargs, queue):
+    """Return tree-order exclusions, or None when all sources contribute."""
+    mapping = self_kwargs.get("target_to_source")
+    if mapping is not None:
+        return mapping
+    if tree.sources_are_targets:
+        return cl.array.arange(queue, tree.ntargets, dtype=tree.user_source_ids.dtype)
+
+    # Separate populations have independent identities even if the same
+    # coordinates appear in both. Only an explicit map identifies self pairs.
+    return None
+
+
 def _queue_from_array_like(ary) -> "cl.CommandQueue | None":
     """Command queue carried by *ary*, looking inside object arrays."""
     if isinstance(ary, cl.array.Array):
