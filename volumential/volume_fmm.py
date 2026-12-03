@@ -299,14 +299,13 @@ def _coerce_obj_array_like(values, like, queue):
 
 class _CombinedTimingFuture:
     def __init__(self, futures):
-        self.futures = [future for future in futures if future is not None]
+        self.futures = list(futures)
 
     def __call__(self):
         total = 0.0
         for future in self.futures:
-            value = future()
-            if isinstance(value, (int, float)):
-                total += float(value)
+            value = future() if future is not None else None
+            total += float(value) if isinstance(value, (int, float)) else np.nan
         return total
 
 
@@ -1145,6 +1144,9 @@ def drive_volume_fmm(
 
         logger.debug("finalize potentials")
         result = wrangler.finalize_potentials(result)
+
+        if timing_data is not None:
+            timing_data.update(recorder.summarize())
 
         logger.info("fmm complete with list 1 only")
         logger.info("fmm complete")

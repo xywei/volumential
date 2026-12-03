@@ -3844,7 +3844,7 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
     from volumential.volume_fmm import drive_volume_fmm
 
     ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = cl.CommandQueue(ctx, properties=cl.command_queue_properties.PROFILING_ENABLE)
 
     q_order = 2
     nlevels = 3
@@ -3906,6 +3906,7 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
         self_extra_kwargs=self_extra_kwargs,
     )
 
+    timing = {}
     (target_dx_list1_only,) = drive_volume_fmm(
         traversal,
         wrangler,
@@ -3913,7 +3914,9 @@ def test_volume_fmm_3d_laplace_target_derivative_list1_preserves_odd_x_symmetry(
         source_vals,
         direct_evaluation=False,
         list1_only=True,
+        timing_data=timing,
     )
+    assert timing["eval_direct"] > 0
     target_dx_host = target_dx_list1_only.get(queue)
 
     assert np.linalg.norm(target_dx_host) > 1.0e-12
@@ -6787,6 +6790,7 @@ def test_volume_fmm_list1_multi_source_superposition():
     src_func = np.empty(2, dtype=object)
     src_func[:] = [src0, src1]
 
+    timing = {}
     result = drive_volume_fmm(
         traversal,
         _MockWrangler(),
@@ -6794,8 +6798,10 @@ def test_volume_fmm_list1_multi_source_superposition():
         src_func,
         list1_only=True,
         exclude_list1=True,
+        timing_data=timing,
     )
 
+    assert np.isnan(timing["eval_direct"])
     if isinstance(result, np.ndarray) and result.dtype == object:
         assert len(result) == 1
         result = result[0]
@@ -8257,3 +8263,20 @@ if __name__ == "__main__":
 
 
 # vim: filetype=pyopencl:foldmethod=marker
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_sumpy_timing_reports_opencl_command_duration(ctx_factory, profiled):
+    from volumential.wranglers.timing import SumpyTimingFuture
+
+    ctx = ctx_factory()
+    flags = cl.command_queue_properties.PROFILING_ENABLE if profiled else 0
+    queue = cl.CommandQueue(ctx, properties=flags)
+    buffer = cl.Buffer(ctx, cl.mem_flags.READ_WRITE, size=4096)
+    event = cl.enqueue_fill_buffer(queue, buffer, np.uint32(42), 0, 4096)
+    seconds = SumpyTimingFuture(queue, [event])()
+    if profiled:
+        assert seconds == pytest.approx((event.profile.end - event.profile.start)*1e-9)
+    else:
+        assert np.isnan(seconds)
+    assert event.command_execution_status == cl.command_execution_status.COMPLETE

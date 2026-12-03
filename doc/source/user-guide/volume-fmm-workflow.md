@@ -205,7 +205,12 @@ against a rescaled canonical level-0 table, and both against a manufactured
 solution.
 
 `timing_data={}` collects the per-stage times `drive_volume_fmm` records
-through its `TimingRecorder`. The per-phase *shares* are a separate API: build
+through its `TimingRecorder`, including when `list1_only=True`. For the Sumpy
+table-based List 1 stage, use an OpenCL command queue with
+`cl.command_queue_properties.PROFILING_ENABLE` to obtain the sum of device
+kernel durations in seconds. Concurrent commands contribute their individual
+durations. A floating-point NaN marks unavailable timing, including stages
+without recorded events and queues with profiling disabled. The per-phase *shares* are a separate API: build
 a
 {class}`volumential.phase_profile.PhaseProfile`, activate it around the solve
 with {func}`volumential.phase_profile.profiling`, and call its `shares()`

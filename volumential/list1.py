@@ -1282,6 +1282,11 @@ class NearFieldFromCSR(NearFieldEvalBase):
         knl = self.get_cached_optimized_kernel()
         entry_knl = knl.default_entrypoint
 
+        wait_for = list(kwargs.pop("wait_for", ()))
+        for value in kwargs.values():
+            if isinstance(value, cl.array.Array):
+                wait_for.extend(value.events)
+
         result = kwargs.pop("result")
         box_centers = kwargs.pop("box_centers")
         box_levels = kwargs.pop("box_levels")
@@ -1452,6 +1457,7 @@ class NearFieldFromCSR(NearFieldEvalBase):
 
         evt, res = knl_exec(
             queue,
+            wait_for=list(dict.fromkeys(wait_for)),
             result=result,
             # db_table_lev=np.zeros(out_pot.shape),
             # db_case_id=np.zeros(out_pot.shape),
@@ -1492,15 +1498,15 @@ class NearFieldFromCSR(NearFieldEvalBase):
             **extra_knl_args_from_init,
         )
 
-        res["result"].add_event(evt)
+        if evt not in res["result"].events:
+            res["result"].add_event(evt)
         if isinstance(result, cl.array.Array):
             assert result is res["result"]
         else:
             assert isinstance(result, np.ndarray)
             result = res["result"].get(queue)
 
-        queue.finish()
-        logger.info("list1 evaluation finished")
+        logger.debug("list1 evaluation enqueued")
 
         # check for data integrity
         # if not (np.max(np.abs(out_pot.get()))) < 100:
