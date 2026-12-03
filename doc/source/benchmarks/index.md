@@ -1,13 +1,19 @@
 # Benchmarks and reproducibility
 
-Volumential no longer ships benchmark drivers. The measurements that back
+Volumential keeps its publication benchmark suite in the manuscript repository. The measurements that back
 publications are run from the manuscript repository, which pins the Volumential
 revision it measured, so a promoted number names a commit of this library
-rather than somebody's working tree. The drivers' history up to their removal
+rather than somebody's working tree. The publication drivers' history up to their removal
 stays here: `7c75ed1` is the last revision of `main` that carries them in the
 tree, and they are reachable from it unchanged.
 
-What remains on this page is the part the rest of this site links here for:
+Small probes shipped with the library reproduce individual regression cases,
+such as the particle comparison and native Laplace example in
+{doc}`particle-scaling`. They use public kernel and solver entry points and
+report raw per-case results. Publication campaign orchestration, parameter
+selection and archival remain in the manuscript repository.
+
+This page records
 **what a measurement of this library has to record to be worth quoting**,
 wherever it is run from. It is guidance for contributors, not a description of
 any particular program.
@@ -124,6 +130,7 @@ not retried until it passes.
 :hidden:
 
 near-field-feasibility
+particle-scaling
 complete-2d-windowed
 ```
 
@@ -141,6 +148,9 @@ count by the corresponding base List 1 phase seconds to report pairs per
 second. Smooth remainder passes using a different quadrature need their own
 source counts. The reported CSR bytes cover the stored neighbor offsets and
 box IDs only. Record peak resident/device memory separately.
+
+{doc}`particle-scaling` compares direct Laplace and Stokes kernel evaluation
+with a particle FMM on uniform and concentrated point clouds.
 
 {doc}`complete-2d-windowed` compares windowed and direct Duffy builds through
 registration and a verified reload for order-four Yukawa and Helmholtz tables.
