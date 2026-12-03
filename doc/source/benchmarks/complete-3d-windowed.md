@@ -66,18 +66,33 @@ table. The result preserves the same storage layout: 2,510 float64 or
 complex128 entries before metadata, or 20,080 bytes for Yukawa and 40,160
 bytes for outgoing Helmholtz.
 
-Five of the six direct parameter cases have passed the entry-error
-gate at the screened orders. The high-frequency native Helmholtz row is
-under refinement.
+All six native cases and all six windowed cases passed the same absolute
+entry-error gate. The native row uses the fastest observed passing
+quadrature among the screened settings. These orders are empirical
+settings for the measured cases.
 
-| Kernel | Parameter × width | Native orders (angular/radial) | Native build and commit (s) | New prefix (s) | Reused prefix (s) |
-|---|---:|---:|---:|---:|---:|
-| Yukawa | 1 | 24/61 | 46.03 | 3.10 | 2.94 |
-| Yukawa | 8 | 24/61 | 45.25 | 3.04 | 2.89 |
-| Yukawa | 16 | 24/61 | 45.46 | 3.07 | 2.98 |
-| Helmholtz | 1 | 24/61 | 51.05 | 3.23 | 3.08 |
-| Helmholtz | 8 | 32/81 | 110.52 | 3.27 | 3.14 |
-| Helmholtz | 16 | Pending | Pending | 3.28 | 3.12 |
+| Kernel | Parameter × width | Native orders (angular/radial) | Native build and commit (s) | New prefix (s) | Reused prefix (s) | Native / new prefix |
+|---|---:|---:|---:|---:|---:|---:|
+| Yukawa | 1 | 24/61 | 46.03 | 3.10 | 2.94 | 14.8× |
+| Yukawa | 8 | 24/61 | 45.25 | 3.04 | 2.89 | 14.9× |
+| Yukawa | 16 | 24/61 | 45.46 | 3.07 | 2.98 | 14.8× |
+| Helmholtz | 1 | 24/61 | 51.05 | 3.23 | 3.08 | 15.8× |
+| Helmholtz | 8 | 32/81 | 110.52 | 3.27 | 3.14 | 33.8× |
+| Helmholtz | 16 | 48/121 | 317.87 | 3.28 | 3.12 | 96.8× |
+
+New-prefix builds were **14.8×–96.8× faster** in this CPU comparison.
+Peak process RSS was **126–130 MiB** for the windowed measurements and
+**385–1401 MiB** for the passing native Duffy builds. RSS includes
+the OpenCL runtime for the native route. The smooth remainder dominated
+the windowed total; reusing the prefix saved much less in 3D than in the
+2D study.
+
+**Decision.** Adopt the explicit separable channel option for order-three
+3D scalar Yukawa and outgoing Helmholtz in the tested window. The same
+option is already available for 2D. Duffy remains the default for all
+callers. Automatic routing would require evidence for the relevant
+parameter ranges and accelerator hardware. The measurements here cover
+CPU construction and persistence; FMM table application was outside the study.
 
 Both computational paths used the same Zen 5 EPYC CPU class, with one
 thread per process. The native CPU OpenCL device resolved to PoCL 7.2
