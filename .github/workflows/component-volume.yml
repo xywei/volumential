@@ -61,6 +61,10 @@ jobs:
             cases+=("test/test_component_volume_accuracy.py::test_volume_refinement[$family-$DIM]")
           done
           pytest -v --full-accuracy --junitxml=volume.xml "${cases[@]}"
+      - name: Report every executed case
+        if: always() && hashFiles('volume.xml') != ''
+        shell: micromamba-shell {0}
+        run: |
           python scripts/validation_report.py volume.xml volume.csv "$GITHUB_STEP_SUMMARY" --require-suite test.test_component_volume_accuracy
       - name: Save per-mesh error measurements
         if: always()
