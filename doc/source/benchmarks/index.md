@@ -131,6 +131,7 @@ not retried until it passes.
 
 near-field-feasibility
 particle-scaling
+native-volume
 complete-2d-windowed
 ```
 
@@ -154,3 +155,6 @@ with a particle FMM on uniform and concentrated point clouds.
 
 {doc}`complete-2d-windowed` compares windowed and direct Duffy builds through
 registration and a verified reload for order-four Yukawa and Helmholtz tables.
+
+{doc}`native-volume` measures uniform and graded native Laplace volume solves,
+including memory and accuracy as quadrature, expansion order, and target radius vary.
