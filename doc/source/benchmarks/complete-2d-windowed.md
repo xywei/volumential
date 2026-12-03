@@ -89,13 +89,16 @@ conditioning checks passed. The largest reported condition number was
 2.40. A second control used the existing Duffy-built channel family at
 orders 160/251 with the same smooth rule and recombination.
 
-The calculation used Volumential revision
-`1e3631d4c866e5908e035f4121fb77cbae2f1fe0` and its frozen
-`uv.lock`. The comparative timings used an AMD Zen 5 EPYC CPU with FMA,
+Both datasets used Volumential revision
+`1e3631d4c866e5908e035f4121fb77cbae2f1fe0` with the source tree on the Python import path. The comparative timings
+used its frozen `uv.lock` on an AMD Zen 5 EPYC CPU with FMA,
 PoCL 7.2, LLVM 22.1.8 and one CPU worker. OpenMP and OpenBLAS were also
 capped at one thread. The runtime resolved the PoCL CPU device.
 Python was 3.13.12, NumPy 2.4.3, SciPy 1.17.1 and PyOpenCL 2026.1.4.
 The runs used no GPU memory and pyvkfft was absent.
+The independent reference controls ran on one Intel Ivy Bridge Xeon
+worker without FMA, using Python 3.13.18, the numerical packages pinned
+at `81cb870`, and the same NumPy and SciPy versions.
 
 Use the following sequence to reproduce the comparison.
 
