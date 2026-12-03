@@ -308,7 +308,9 @@ jobs:
 
       - name: Report executed cases
         if: always()
-        run: python3 scripts/validation_report.py pytest.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
+        run: >-
+          python3 scripts/validation_report.py pytest.xml validation-cases.csv
+          "$GITHUB_STEP_SUMMARY" --require-suite test.test_component_validation_matrix
 
       - name: Upload Linux diagnostics
         if: always()

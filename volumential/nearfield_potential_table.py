@@ -1448,7 +1448,10 @@ class NearFieldInteractionTable:
 
         On a symmetry-reduced table this is the id of the entry's orbit
         representative, so an interaction and its images under the kernel's
-        symmetries resolve to one id.  :meth:`decode_index` inverts the
+        symmetries resolve to one id. To read the physical interaction with
+        its reflection sign, pass the unreduced
+        ``case_id * n_pairs + source_mode_index * n_q_points + target_point_index``
+        to :meth:`get_entry_data`.  :meth:`decode_index` inverts the
         unreduced form of the same encoding.
 
         The id addresses the *full* entry space, which is an index into
