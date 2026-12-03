@@ -284,3 +284,24 @@ the contact exactly once; the mixed Hessian of the screened remainder has a
 locally integrable logarithmic singularity. Test the assembled operator on a
 compact smooth function u by setting the density to its Helmholtz or Yukawa
 operator and comparing the output with the negative mixed Hessian of u.
+
+For the manufactured u(x,y) = p(x)p(y), with p(x) = (1−4x²)⁴ on the
+unit square and zero extension, the FMMLIB solve at expansion order 14
+gave the following errors against the analytic negative mixed Hessian.
+Each cell used three Gauss nodes per axis.
+
+.. list-table:: Overlapping-support manufactured volume field
+   :header-rows: 1
+
+   * - Targets
+     - Relative L2
+     - Maximum absolute
+   * - 36
+     - 1.450e-1
+     - 3.013
+   * - 144
+     - 1.632e-2
+     - 0.3383
+   * - 576
+     - 1.438e-3
+     - 0.03163
