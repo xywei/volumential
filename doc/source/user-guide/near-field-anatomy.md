@@ -138,5 +138,19 @@ same traversal apply the matrices to the current source strengths.
 Each cached geometry requires roughly eight bytes times the number of local
 coefficients times the number of coarse nodes, plus the gather and target
 indices. Include the first-call setup time when measuring single solves
-and record warm times separately for repeated solves. The default in 3-D
-is point quadrature pending the timing comparison in issue #205.
+and record warm times separately for repeated solves. The 3-D default is point quadrature.
+
+On the ten graded trees measured at FMM order 15, the cached finer rule
+had a lower warm P2L time than point quadrature on both the CPU and GPU
+tested. On the CPU, nine of ten first calls exceeded the target of 10%
+added near-field time. The one exception was the largest tree at quadrature
+order 6 (9.6%). Recovering the setup cost took an estimated 32 to 153 solves
+on the same tree on this CPU. On the tested GPU the range was 1 to 9 solves.
+The finer rule can also be selected directly when accuracy requires it.
+
+For a new workload, time the first cached application on a fresh tree, a
+warm cached application, and warm point quadrature. After $N$ solves the
+estimated cached time is $t_{\mathrm{first}}+(N-1)t_{\mathrm{warm}}$,
+compared with $N t_{\mathrm{point}}$. Rebuilding the traversal starts a new
+amortization period. See the [CPU and GPU measurements](https://github.com/xywei/volumential/issues/205)
+for timings by tree and quadrature order.
