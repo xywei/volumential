@@ -47,11 +47,12 @@ def _volume_error(queue, manager, dim, kernel, closed, level, *, fractional):
             source_box_level=level,
             queue=queue,
         )
+    base_kernel = kernel.get_base_kernel()
     factory = DefaultExpansionFactory()
     tree_indep = FPNDTreeIndependentDataForWrangler(
         ctx,
-        partial(factory.get_multipole_expansion_class(kernel), kernel),
-        partial(factory.get_local_expansion_class(kernel), kernel),
+        partial(factory.get_multipole_expansion_class(base_kernel), base_kernel),
+        partial(factory.get_local_expansion_class(base_kernel), base_kernel),
         [kernel],
         exclude_self=True,
     )
@@ -132,7 +133,7 @@ def test_volume_refinement(tmp_path, family, dim, record_property):
     with NearFieldInteractionTableManager(
         str(tmp_path / "tables.sqlite"), root_extent=1, dtype=dtype, queue=queue
     ) as manager:
-        coarse, fine = [
+        errors = [
             _volume_error(
                 queue,
                 manager,
@@ -142,10 +143,12 @@ def test_volume_refinement(tmp_path, family, dim, record_property):
                 level,
                 fractional=family == "fractional",
             )
-            for level in (2, 3)
+            for level in ((2, 3, 4) if dim == 2 else (2, 3))
         ]
-    record_property("relative_l2_coarse", float(coarse))
-    record_property("relative_l2_fine", float(fine))
-    assert np.isfinite([coarse, fine]).all()
-    assert fine < coarse, (coarse, fine)
-    assert fine < 0.02, (coarse, fine)
+    for level, error in enumerate(errors, start=2):
+        record_property(f"relative_l2_level_{level}", float(error))
+    assert np.isfinite(errors).all()
+    assert all(
+        fine < coarse for coarse, fine in zip(errors, errors[1:], strict=False)
+    ), errors
+    assert errors[-1] < 0.02, errors
