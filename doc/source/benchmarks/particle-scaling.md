@@ -87,3 +87,15 @@ and the reference check. The first invocation and the median of three
 subsequent solves are reported separately. Native peak RSS covers the process
 through the final error calculation, including setup and host-side OpenCL
 allocations. GPU device memory requires a separate measurement.
+
+For the earlier native **3D** uniform and 2:1-graded convergence experiment,
+the [archived driver](https://github.com/xywei/volumential/blob/1ef565c66516bebd51578d1228897cefdc7843d1/benchmarks/graded_tree_convergence.py)
+also measures solve seconds and volume-weighted error against an analytic
+Gaussian potential. Its recorded configuration used Boxtree revision
+`f278ab8232bafbb8b2d8399e47fd826fb18bbee9`. On that Volumential revision run:
+
+```sh
+python benchmarks/graded_tree_convergence.py --mode full --backend pocl-cpu \
+  --uniform-nlevels 3,4,5,6 --base-nlevels 3 --adapt-steps 0,1,2,3,4,5,6,7,8 \
+  --adapt-fraction 0.3 --source-alpha 200.0 --source-center 0.11,0.07,-0.05
+```
