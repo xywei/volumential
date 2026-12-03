@@ -48,6 +48,10 @@ jobs:
             radial) families="radial multiquadric inverse-multiquadric thin-plate-spline signed-gaussians" ;;
             electromagnetic) families="biot-savart maxwell maxwell-curl" ;;
           esac
+          if [[ "$FAMILY_GROUP" == mechanics ]]; then
+            families="$families fractional"
+            if [[ "$DIM" == 2 ]]; then families="$families cahn-hilliard"; fi
+          fi
           cases=()
           for family in $families; do
             cases+=("test/test_component_volume_accuracy.py::test_volume_refinement[$family-$DIM]")

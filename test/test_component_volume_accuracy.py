@@ -18,7 +18,7 @@ from volumential.table_manager import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 
 
-def _volume_error(queue, manager, dim, kernel, closed, level):
+def _volume_error(queue, manager, dim, kernel, closed, level, *, fractional):
     """Drive the volume solver and integrate the active octant independently."""
     degree = 1
     mesh_class = mg.MeshGen2D if dim == 2 else mg.MeshGen3D
@@ -33,14 +33,20 @@ def _volume_error(queue, manager, dim, kernel, closed, level):
     field = np.all(coords < -0.25, axis=0).astype(np.float64)
     probes = np.all(coords > 0, axis=0)
     assert np.count_nonzero(field) == (2 ** (level - 2)) ** dim
-    table, _ = manager.get_table(
-        dim,
-        repr(kernel),
-        degree,
-        sumpy_knl=kernel,
-        source_box_level=level,
-        queue=queue,
-    )
+    if fractional:
+        from volumential.fractional import fractional_cell_constant_table
+
+        table = fractional_cell_constant_table(dim, 0.5, tree.root_extent / 2**level)
+        kernel = table.integral_knl
+    else:
+        table, _ = manager.get_table(
+            dim,
+            repr(kernel),
+            degree,
+            sumpy_knl=kernel,
+            source_box_level=level,
+            queue=queue,
+        )
     factory = DefaultExpansionFactory()
     tree_indep = FPNDTreeIndependentDataForWrangler(
         ctx,
@@ -58,6 +64,7 @@ def _volume_error(queue, manager, dim, kernel, closed, level):
         dtype=dtype,
         fmm_level_to_order=lambda *args: 3,
         quad_order=degree,
+        potential_kind=2 if fractional else 1,
         self_extra_kwargs={
             "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
         },
@@ -91,18 +98,50 @@ def _volume_error(queue, manager, dim, kernel, closed, level):
 @pytest.mark.full_accuracy
 @pytest.mark.parametrize(
     ("family", "dim"),
-    [(f, d) for f, d in CASES if f not in ("laplace", "helmholtz", "yukawa")],
+    [(f, d) for f, d in CASES if f not in ("laplace", "helmholtz", "yukawa")]
+    + [("fractional", 2), ("fractional", 3), ("cahn-hilliard", 2)],
     ids=lambda value: str(value),
 )
 def test_volume_refinement(tmp_path, family, dim, record_property):
     queue = create_table_build_queue_or_skip()
-    kernel, closed, _ = kernel_and_reference(family, dim)
-    dtype = np.complex128 if kernel.is_complex_valued else np.float64
+    if family == "fractional":
+        # The target density vanishes at every comparison point. For s=1/2
+        # this leaves the ordinary off-diagonal physical cell integral.
+        from math import gamma, pi
+
+        kernel = None
+        constant = -gamma((dim + 1) / 2) / pi ** ((dim + 1) / 2)
+
+        def closed(displacement, radius):
+            return constant / radius ** (dim + 1)
+    elif family == "cahn-hilliard":
+        from scipy.special import k0
+        from volumential.table_manager import CahnHilliardKernel
+
+        kernel = CahnHilliardKernel(2, 5.0, 4.0)
+
+        def closed(displacement, radius):
+            return (k0(radius) - k0(2 * radius)) / (6 * np.pi)
+    else:
+        kernel, closed, _ = kernel_and_reference(family, dim)
+    dtype = (
+        np.complex128
+        if kernel is not None and kernel.is_complex_valued
+        else np.float64
+    )
     with NearFieldInteractionTableManager(
         str(tmp_path / "tables.sqlite"), root_extent=1, dtype=dtype, queue=queue
     ) as manager:
         coarse, fine = [
-            _volume_error(queue, manager, dim, kernel, closed, level)
+            _volume_error(
+                queue,
+                manager,
+                dim,
+                kernel,
+                closed,
+                level,
+                fractional=family == "fractional",
+            )
             for level in (2, 3)
         ]
     record_property("relative_l2_coarse", float(coarse))
