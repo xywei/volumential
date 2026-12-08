@@ -36,7 +36,7 @@ import re
 import sqlite3
 import time
 import zipfile
-from dataclasses import dataclass, is_dataclass
+from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 from io import BytesIO
 from urllib.parse import quote
 
@@ -490,20 +490,26 @@ def _cached_radial_rule(loaded_kwargs):
     The manager stores a build's :class:`DuffyBuildConfig` as JSON among the
     cache kwargs, and a build without one used the default rule.  A row
     written while the manager still took the Duffy knobs one by one holds
-    the rule as a ``radial_rule`` kwarg of its own.  *None* when the stored
-    build config cannot be read.
+    the rule as a ``radial_rule`` kwarg of its own.  The manager writes the
+    same JSON under two keys, so when one copy cannot be read the other is
+    tried.  *None* when the row stores a build config and neither copy can
+    be read.
     """
-    for key in ("build_config_json", "build_config_fingerprint"):
-        text = loaded_kwargs.get(key)
-        if text is None:
-            continue
+    stored = [
+        loaded_kwargs[key]
+        for key in ("build_config_json", "build_config_fingerprint")
+        if loaded_kwargs.get(key) is not None
+    ]
+    for text in stored:
         try:
             decoded = json.loads(text)
         except (TypeError, ValueError):
-            return None
+            continue
         if not isinstance(decoded, dict):
-            return None
+            continue
         return str(decoded.get("radial_rule", DuffyBuildConfig.radial_rule))
+    if stored:
+        return None
 
     legacy_rule = loaded_kwargs.get("radial_rule")
     if legacy_rule is not None:
@@ -1501,6 +1507,31 @@ class NearFieldInteractionTableManager:
             ),
         ).fetchone()
 
+    def _load_record_with_kwargs(self, table_request):
+        """The cache record of *table_request* and its kwargs, both from one
+        committed version of the row.
+
+        A writer replaces the record and its kwargs in one transaction
+        (:meth:`_write_cache_entry`), but two separate reads could still fall
+        on either side of its commit and pair an old payload with new kwargs.
+        So both are read in one read transaction, unless this connection
+        already has one open, whose reads see one version already.
+        """
+        conn = self.datafile
+        if conn.in_transaction:
+            record = self._load_record(table_request)
+            loaded_kwargs = self._load_record_kwargs(table_request)
+            return record, loaded_kwargs
+
+        conn.execute("BEGIN")
+        try:
+            record = self._load_record(table_request)
+            loaded_kwargs = self._load_record_kwargs(table_request)
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        return record, loaded_kwargs
+
     def _load_record_kwargs(self, table_request):
         rows = self.datafile.execute(
             "SELECT key, value_type, value_text FROM nearfield_cache_kwargs "
@@ -1669,21 +1700,56 @@ class NearFieldInteractionTableManager:
 
         return DuffyBuildConfig(**decoded)
 
+    def _cached_build_config(self, loaded_kwargs):
+        """The :class:`DuffyBuildConfig` a cached row was built with, or
+        *None* when the row records none that can be read.
+
+        The manager writes the build config as JSON under two keys, so when
+        one copy cannot be read the other is tried.  A row written while the
+        manager still took the Duffy knobs one by one stores them as kwargs
+        of their own (``radial_rule``, ``radial_quad_order``, ...); they make
+        up its build config.  Such a row may hold ``deg_theta``, the old name
+        of the regular order; as in the builder of that time, a ``deg_theta``
+        that is not *None* is the ``regular_quad_order``, even when the row
+        also stores one.
+        """
+        stored = [
+            loaded_kwargs[key]
+            for key in ("build_config_json", "build_config_fingerprint")
+            if loaded_kwargs.get(key) is not None
+        ]
+        for build_config_json in stored:
+            try:
+                return self._deserialize_build_config(build_config_json)
+            except Exception:
+                continue
+        if stored:
+            logger.warning("Ignoring malformed cached build_config_json")
+            return None
+
+        legacy_knobs = {
+            field.name: loaded_kwargs[field.name]
+            for field in dataclass_fields(DuffyBuildConfig)
+            if loaded_kwargs.get(field.name) is not None
+        }
+        if loaded_kwargs.get("deg_theta") is not None:
+            legacy_knobs["regular_quad_order"] = loaded_kwargs["deg_theta"]
+        if not legacy_knobs:
+            return None
+        try:
+            return DuffyBuildConfig(**legacy_knobs)
+        except Exception:
+            logger.warning("Ignoring malformed cached Duffy build kwargs")
+            return None
+
     def _kwargs_with_cached_build_config(self, table_request, kwargs):
         if "build_config" in kwargs:
             return kwargs
 
-        loaded_kwargs = self._load_record_kwargs(table_request)
-        build_config_json = loaded_kwargs.get("build_config_json")
-        if build_config_json is None:
-            build_config_json = loaded_kwargs.get("build_config_fingerprint")
-        if build_config_json is None:
-            return kwargs
-
-        try:
-            cached_build_config = self._deserialize_build_config(build_config_json)
-        except Exception:
-            logger.warning("Ignoring malformed cached build_config_json")
+        cached_build_config = self._cached_build_config(
+            self._load_record_kwargs(table_request)
+        )
+        if cached_build_config is None:
             return kwargs
 
         updated_kwargs = dict(kwargs)
@@ -2080,7 +2146,9 @@ class NearFieldInteractionTableManager:
     def _load_saved_table_for_request(self, table_request, **kwargs):
         t_load_start = time.perf_counter()
 
-        record = self._load_record(table_request)
+        # the payload and the kwargs that decide whether it is stale have to
+        # come from one version of the row
+        record, loaded_kwargs = self._load_record_with_kwargs(table_request)
         t_record_fetch_end = time.perf_counter()
         if record is None:
             raise KeyError("missing table record")
@@ -2243,7 +2311,6 @@ class NearFieldInteractionTableManager:
         table.source_box_extent = record["source_box_extent"]
 
         t_kwargs_load_start = time.perf_counter()
-        loaded_kwargs = self._load_record_kwargs(table_request)
 
         if stored_build_method != EXTERNAL_TABLE_BUILD_METHOD:
             _require_integrable_duffy_kernel(kernel_bundle.sumpy_kernel)

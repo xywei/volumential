@@ -157,8 +157,16 @@ its nodes and weights instead: the {mod}`mpmath` tanh-sinh rule of level
 `mp_dps` digits. The nodes next to 0, where the radial integrand is singular,
 are mapped to `[0, 1]` in {mod}`mpmath`, so they keep their relative accuracy
 in double precision. The rule of level `m` has about `2**(m + 3)` nodes, so
-levels above 16, orders from 85 up, raise a `ValueError`; use
-`"tanh-sinh-fast"` there.
+for levels above 16, orders from 85 up, the node set raises a `ValueError`;
+use `"tanh-sinh-fast"` there. A build with a queue tries the batched builder
+first, which raises it, and falls back to the scalar builder with a
+`RuntimeWarning`. In 1D and 3D the scalar builder uses the node set too, so
+the `ValueError` reaches the caller, after that warning when a queue is given.
+In 2D the scalar builder integrates with `mpmath.quadts`, so a 2D build with a
+queue ends with the routing `scalar-fallback`, and one without a queue never
+uses the node set. With `VOLUMENTIAL_DUFFY_NO_FALLBACK=1` a build with a queue
+does not fall back: in any dimension it raises a `RuntimeError` whose cause is
+the `ValueError`.
 
 Before builder revision 2 that node set held only the nodes its level adds to
 the level below, and its weights left out the step, so they summed to
@@ -177,6 +185,14 @@ when all of these hold:
 A manager opened read-only cannot rebuild, so `get_table` raises a
 `RuntimeError` there, as for the complex case above. Tables built with the
 default `"tanh-sinh-fast"` rule, or with `"adaptive"`, load as before.
+
+A request without a `build_config` rebuilds such a table with the build config
+cached with it, so it keeps its rule and orders. A table cached at an order
+from 85 up is then not replaced wherever the order limit above reaches the
+caller: the rebuild raises, the old row stays, and every later `get_table`
+raises again. Pass an explicit `DuffyBuildConfig` with an order below 85, or
+with `radial_rule="tanh-sinh-fast"`, to replace it. A table whose cached
+order is supported is rebuilt with no change to the request.
 
 ## Complex exponentials in the generated quadrature kernel
 

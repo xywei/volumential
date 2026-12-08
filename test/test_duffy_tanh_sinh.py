@@ -256,6 +256,65 @@ def test_mpmath_tanh_sinh_refuses_a_level_it_cannot_hold():
     with pytest.raises(ValueError, match="level 17"):
         squad._duffy_radial_nodes_weights("tanh-sinh", max_order + 1, 50)
 
+    # the node estimate of a level above 1020 is no float
+    with pytest.raises(ValueError, match=r"about 2\*\*1024 nodes"):
+        squad._duffy_radial_nodes_weights("tanh-sinh", 5105, 50)
+
+
+def test_mpmath_tanh_sinh_builds_the_highest_level(monkeypatch):
+    """Order 84 is level 16, the highest one built.  The rule is stubbed:
+    the real one has about half a million nodes."""
+    calls = []
+
+    def unit_rule(level, mp_dps):
+        calls.append((level, mp_dps))
+        return np.array([0.5]), np.array([1.0])
+
+    monkeypatch.setattr(squad, "_mpmath_tanh_sinh_unit_rule", unit_rule)
+
+    max_order = 5 * squad._MPMATH_TANH_SINH_MAX_LEVEL + 4
+    assert max_order == 84
+    nodes, weights = squad._duffy_radial_nodes_weights("tanh-sinh", max_order, 50)
+    assert calls == [(squad._MPMATH_TANH_SINH_MAX_LEVEL, 50)]
+    assert nodes.tolist() == [0.5]
+    assert weights.tolist() == [1.0]
+
+
+def test_mpmath_tanh_sinh_rule_ignores_the_global_precision(monkeypatch):
+    """The rule is cached under its precision, so it must not be computed at
+    the precision another thread sets on ``mpmath.mp`` meanwhile."""
+    import mpmath
+
+    unit_rule = squad._mpmath_tanh_sinh_unit_rule
+    calc_nodes = mpmath.calculus.quadrature.TanhSinh.calc_nodes
+    global_dps = mpmath.mp.dps
+
+    def calc_nodes_while_another_thread_sets_dps(self, *args, **kwargs):
+        mpmath.mp.dps = 5
+        return calc_nodes(self, *args, **kwargs)
+
+    try:
+        # the rule leaves the global precision alone
+        unit_rule.cache_clear()
+        mpmath.mp.dps = 15
+        right = unit_rule(4, 50)
+        assert mpmath.mp.dps == 15
+
+        unit_rule.cache_clear()
+        monkeypatch.setattr(
+            mpmath.calculus.quadrature.TanhSinh,
+            "calc_nodes",
+            calc_nodes_while_another_thread_sets_dps,
+        )
+        raced = unit_rule(4, 50)
+    finally:
+        monkeypatch.undo()
+        mpmath.mp.dps = global_dps
+        unit_rule.cache_clear()
+
+    np.testing.assert_array_equal(raced[0], right[0])
+    np.testing.assert_array_equal(raced[1], right[1])
+
 
 @pytest.mark.parametrize("radial_quad_order", [20, 61])
 @pytest.mark.parametrize(
@@ -501,6 +560,17 @@ _PRE_FIX_TANH_SINH_BUILD = {
         ({"kwargs": {"radial_rule": "tanh-sinh-fast"}}, False),
         # a build config that cannot be read says nothing
         ({"kwargs": {"build_config_json": "{not json"}}, False),
+        ({"kwargs": {"build_config_json": "{not json",
+                     "build_config_fingerprint": "[]"}}, False),
+        # unless its other copy can
+        ({"kwargs": {"build_config_json": "{not json",
+                     "build_config_fingerprint": _build_config_json(
+                         radial_rule="tanh-sinh")}}, True),
+        ({"kwargs": {"build_config_json": "[]",
+                     "build_config_fingerprint": _build_config_json(
+                         radial_rule="tanh-sinh")}}, True),
+        ({"kwargs": {"build_config_json": "{not json",
+                     "build_config_fingerprint": _build_config_json()}}, False),
     ],
 )
 def test_which_cached_tables_predate_the_tanh_sinh_fix(change, stale):
@@ -529,6 +599,74 @@ def test_which_cached_tables_predate_the_tanh_sinh_fix(change, stale):
         assert "discarding the cached data" in reason
     else:
         assert reason is None
+
+
+@pytest.mark.parametrize(
+    ("loaded_kwargs", "expected"),
+    [
+        # what the manager writes
+        ({"build_config_json": _build_config_json(radial_rule="tanh-sinh"),
+          "build_config_fingerprint": _build_config_json(
+              radial_rule="tanh-sinh")},
+         {"radial_rule": "tanh-sinh"}),
+        # one copy unreadable: the other one
+        ({"build_config_json": "{not json",
+          "build_config_fingerprint": _build_config_json(
+              radial_rule="tanh-sinh", radial_quad_order=40)},
+         {"radial_rule": "tanh-sinh", "radial_quad_order": 40}),
+        ({"build_config_json": '{"no_such_knob": 1}',
+          "build_config_fingerprint": _build_config_json(
+              radial_rule="tanh-sinh")},
+         {"radial_rule": "tanh-sinh"}),
+        # neither copy readable: no build config
+        ({"build_config_json": "{not json",
+          "build_config_fingerprint": "[]"},
+         None),
+        # a row from when the manager took the Duffy knobs one by one
+        ({"radial_rule": "tanh-sinh"}, {"radial_rule": "tanh-sinh"}),
+        ({"radial_rule": "tanh-sinh", "radial_quad_order": 40, "lam": 1.0},
+         {"radial_rule": "tanh-sinh", "radial_quad_order": 40}),
+        # deg_theta, the old name of the regular order, wins as it did
+        ({"radial_rule": "tanh-sinh", "deg_theta": 30},
+         {"radial_rule": "tanh-sinh", "regular_quad_order": 30}),
+        ({"radial_rule": "tanh-sinh", "regular_quad_order": 25,
+          "deg_theta": 30},
+         {"radial_rule": "tanh-sinh", "regular_quad_order": 30}),
+        ({"radial_rule": "tanh-sinh", "regular_quad_order": 25,
+          "deg_theta": None},
+         {"radial_rule": "tanh-sinh", "regular_quad_order": 25}),
+        # no build config at all
+        ({}, None),
+        ({"lam": 1.0}, None),
+    ],
+)
+def test_a_rebuild_keeps_the_cached_build_config(
+        tmp_path, monkeypatch, loaded_kwargs, expected):
+    import volumential.nearfield_potential_table as npt
+    from volumential.table_manager import (
+        NearFieldInteractionTableManager,
+        TableRequest,
+    )
+
+    with NearFieldInteractionTableManager(
+        str(tmp_path / "nft.sqlite"), progress_bar=False
+    ) as table_manager:
+        monkeypatch.setattr(
+            table_manager,
+            "_load_record_kwargs",
+            lambda table_request: dict(loaded_kwargs),
+        )
+        recompute_kwargs = table_manager._kwargs_with_cached_build_config(
+            TableRequest.from_args(2, "Laplace", 1, 0), {"lam": 1.0}
+        )
+
+    if expected is None:
+        assert recompute_kwargs == {"lam": 1.0}
+    else:
+        assert recompute_kwargs == {
+            "lam": 1.0,
+            "build_config": npt.DuffyBuildConfig(**expected),
+        }
 
 # }}}
 

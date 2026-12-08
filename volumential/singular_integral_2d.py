@@ -915,21 +915,23 @@ def _mpmath_tanh_sinh_unit_rule(level, mp_dps):
     ``"tanh-sinh-fast"``.  Next to 1, steps of a fine level can round to the
     same double; they stay apart, each with its own weight.
 
+    The rule is computed in a context of its own, a clone of
+    :data:`mpmath.mp` at ``mp_dps`` digits, so a thread that changes the
+    precision of :data:`mpmath.mp` meanwhile cannot change the rule that is
+    cached under ``mp_dps``.
+
     :returns: ``(nodes, weights)`` in ``t`` order, both read-only.
     """
-    old_dps = mpmath.mp.dps
-    mpmath.mp.dps = mp_dps
-    try:
-        ts = mpmath.calculus.quadrature.TanhSinh(mpmath.mp)
-        prec = int(np.log(10) / np.log(2) * mpmath.mp.dps)
-        rho_nodes = []
-        dx_dt = []
-        for lvl in range(1, level + 1):
-            for x, w in ts.calc_nodes(degree=lvl, prec=prec):
-                rho_nodes.append(float((1 + x) / 2))
-                dx_dt.append(float(w))
-    finally:
-        mpmath.mp.dps = old_dps
+    ctx = mpmath.mp.clone()
+    ctx.dps = mp_dps
+    ts = mpmath.calculus.quadrature.TanhSinh(ctx)
+    prec = int(np.log(10) / np.log(2) * ctx.dps)
+    rho_nodes = []
+    dx_dt = []
+    for lvl in range(1, level + 1):
+        for x, w in ts.calc_nodes(degree=lvl, prec=prec):
+            rho_nodes.append(float((1 + x) / 2))
+            dx_dt.append(float(w))
 
     rho_nodes = np.array(rho_nodes, dtype=np.float64)
     # h / 2: the step of the level, and the half of [-1, 1] -> [0, 1]; a
@@ -958,7 +960,8 @@ def _duffy_radial_nodes_weights(radial_rule, radial_quad_order, mp_dps):
     ``max(3, radial_quad_order // 5)``, whose step is ``2**-level``, at
     ``mp_dps`` digits (see :func:`_mpmath_tanh_sinh_unit_rule`); levels above
     :data:`_MPMATH_TANH_SINH_MAX_LEVEL` raise :exc:`ValueError`.  The weights
-    of either rule sum to 1.
+    of either rule approximate the integral of 1 over ``[0, 1]``: they sum to
+    1 only to the accuracy of the rule at the given order and precision.
 
     :returns: ``(nodes, weights)``, both 1D :class:`numpy.ndarray`.
     """
@@ -983,7 +986,7 @@ def _duffy_radial_nodes_weights(radial_rule, radial_quad_order, mp_dps):
             raise ValueError(
                 f"radial_quad_order {radial_quad_order} asks for level {level} "
                 "of the mpmath tanh-sinh rule (level max(3, order // 5)), "
-                f"which has about {2 ** (level + 3):.1e} nodes; the highest "
+                f"which has about 2**{level + 3} nodes; the highest "
                 f"level built is {_MPMATH_TANH_SINH_MAX_LEVEL} (orders below "
                 f"{5 * (_MPMATH_TANH_SINH_MAX_LEVEL + 1)}). Use "
                 "radial_rule='tanh-sinh-fast' for higher orders."

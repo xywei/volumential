@@ -155,6 +155,49 @@ def test_get_table_derivative_builds(
     assert np.all(np.isfinite(values))
 
 
+def test_cache_load_reads_record_and_kwargs_from_one_row_version(
+        tmp_path, monkeypatch):
+    """A writer that commits between the read of the record and the read of
+    its kwargs must not pair the old payload with the new kwargs."""
+    from contextlib import closing
+
+    cache = str(tmp_path / "consistent.sqlite")
+    request = TableRequest.from_args(2, "Yukawa", 1, 0)
+    with NFTable(cache, progress_bar=False) as manager:
+        manager.get_table(2, "Yukawa", 1, lam=1.)
+        manager.datafile.commit()
+
+        load_record = manager._load_record
+
+        def load_record_then_replace_the_row(table_request):
+            record = load_record(table_request)
+            with closing(sqlite3.connect(cache)) as other, other:
+                other.execute(
+                    "UPDATE nearfield_cache_kwargs SET value_text=? "
+                    "WHERE key='lam' AND dim=? AND kernel_type=? "
+                    "AND q_order=? AND source_box_level=?",
+                    (
+                        repr(2.),
+                        table_request.dim,
+                        table_request.kernel_type,
+                        table_request.q_order,
+                        table_request.source_box_level,
+                    ),
+                )
+            return record
+
+        monkeypatch.setattr(
+            manager, "_load_record", load_record_then_replace_the_row
+        )
+        table = manager.load_saved_table(2, "Yukawa", 1, lam=1.)
+        monkeypatch.undo()
+
+        assert table.lam == 1.
+        assert not manager.datafile.in_transaction
+        # the write landed, and the next read sees it
+        assert manager._load_record_kwargs(request)["lam"] == 2.
+
+
 @pytest.mark.parametrize("rebuild", [False, True], ids=["first-build", "rebuild"])
 def test_native_cache_write_is_atomic_and_retryable(tmp_path, rebuild):
     cache = str(tmp_path / "atomic.sqlite")
