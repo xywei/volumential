@@ -8,6 +8,29 @@ for how a release is made.
 
 ## 2026.1
 
+### December 2026
+
+Tables and numerics
+: [#TBD](https://github.com/xywei/volumential/pull/TBD) — weight the
+  `"tanh-sinh"` radial node set by its step. With `radial_rule="tanh-sinh"`,
+  the batched DuffyRadial builder, and the scalar builder in 1-D and 3-D, took
+  their radial nodes from one level of {mod}`mpmath`'s tanh-sinh rule, with
+  weights that left out the step. The weights summed to 2048 at the default
+  `radial_quad_order` of 61 instead of 1, so the tables were wrong. The node
+  set is now the whole rule of level `max(3, radial_quad_order // 5)`, and its
+  weights sum to 1. **Who is affected:** only callers who pass
+  `DuffyBuildConfig(radial_rule="tanh-sinh")` and build with a queue, in any
+  dimension, or without one in 1-D or 3-D. The default `"tanh-sinh-fast"`,
+  `"adaptive"`, and the 2-D scalar builder, which integrates `"tanh-sinh"`
+  with `mpmath.quadts`, are unchanged. **What happens to an existing cache:**
+  `DUFFY_BUILDER_REVISION` is now 2. A cached table built with
+  `"tanh-sinh"` that records no revision, or one below 2, is a cache miss
+  unless it is a 2-D scalar build: the first `get_table` rebuilds it and logs
+  a `WARNING` naming it. Everything else in the cache loads as before.
+  Orders from 85 up, levels above 16 with a million nodes or more, now raise
+  a `ValueError` that points to `"tanh-sinh-fast"`; order 141 would have asked
+  for about two billion ({doc}`user-guide/table-build-routing`).
+
 ### October 2026
 
 Tables and numerics

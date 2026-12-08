@@ -44,7 +44,8 @@ never a batched attempt looks exactly like a fast one in a default log.
   `DUFFY_BUILDER_REVISION` of the builder that ran, which dates the build
   against the builder fixes that changed its values. A payload cached before
   revisions were recorded loads with `None`; see "Complex kernels on the
-  scalar path" below for what the loader does with that.
+  scalar path" and "The `tanh-sinh` radial node set" below for what the
+  loader does with that.
 - `volumential.opcounters.direct_build_routing` is what measurement code
   reads to emit the routing as a `direct_build_routing` CSV column, which is
   why it belongs in the record of any table-timing run
@@ -143,6 +144,39 @@ A manager opened read-only cannot rebuild at all, so `get_table` raises a
 the `KeyError` of any other cache miss. Tables of real-valued kernels such as
 Laplace, 3D tables, batched builds and tables with any nonzero imaginary part
 load as before.
+
+## The `tanh-sinh` radial node set
+
+`DuffyBuildConfig(radial_rule=...)` takes two tanh-sinh rules. The default,
+`"tanh-sinh-fast"`, is computed in double precision: `2 n + 1` steps of
+`1 / sqrt(n)` in `t`, with `n = radial_quad_order`. `"tanh-sinh"` comes from
+{mod}`mpmath`. The 2D scalar builder integrates it with `mpmath.quadts`; the
+batched builder in every dimension, and the scalar builder in 1D and 3D, take
+its nodes and weights instead: the {mod}`mpmath` tanh-sinh rule of level
+`max(3, radial_quad_order // 5)`, whose step in `t` is `2**-level`, at
+`mp_dps` digits. The nodes next to 0, where the radial integrand is singular,
+are mapped to `[0, 1]` in {mod}`mpmath`, so they keep their relative accuracy
+in double precision. The rule of level `m` has about `2**(m + 3)` nodes, so
+levels above 16, orders from 85 up, raise a `ValueError`; use
+`"tanh-sinh-fast"` there.
+
+Before builder revision 2 that node set held only the nodes its level adds to
+the level below, and its weights left out the step, so they summed to
+`2**(level - 1)` (2048 at the default order 61) instead of 1. Every table built
+from it was wrong. Such a table can still sit in a cache, and the manager reads
+it as a cache miss, so `get_table` rebuilds it and logs a `WARNING` naming it,
+when all of these hold:
+
+- it is a DuffyRadial table (not a registered `ExternalAssembly`);
+- its build config names `radial_rule="tanh-sinh"`;
+- it records no `builder_revision`, or one older than 2; and
+- it is not a 2D table whose routing is `scalar`, `scalar-adaptive` or
+  `scalar-fallback`, the builds that integrate with `mpmath.quadts`; a 2D
+  table whose routing is `unknown` cannot be shown to be one.
+
+A manager opened read-only cannot rebuild, so `get_table` raises a
+`RuntimeError` there, as for the complex case above. Tables built with the
+default `"tanh-sinh-fast"` rule, or with `"adaptive"`, load as before.
 
 ## Complex exponentials in the generated quadrature kernel
 

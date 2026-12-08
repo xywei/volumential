@@ -47,6 +47,7 @@ from sumpy.kernel import ExpressionKernel
 import volumential as vm
 from volumential.nearfield_potential_table import (
     DUFFY_NO_FALLBACK_ENV_VAR,
+    DuffyBuildConfig,
     NearFieldInteractionTable,
     _duffy_fallback_is_disabled,
     _real_points,
@@ -269,7 +270,8 @@ def _serialize_table_payload(table):
     if build_fallback_reason is not None:
         payload["build_fallback_reason"] = np.array([str(build_fallback_reason)])
     # The revision of the builder, so the loader can tell which builder
-    # fixes a cached table predates (_stale_complex_2d_scalar_build).
+    # fixes a cached table predates (_stale_complex_2d_scalar_build,
+    # _stale_tanh_sinh_node_set_build).
     # Absent from payloads written before it was recorded.
     builder_revision = getattr(table, "builder_revision", None)
     if builder_revision is not None:
@@ -470,6 +472,93 @@ def _stale_complex_2d_scalar_build(
         f"{_COMPLEX_2D_SCALAR_FIX_REVISION} or later, so it predates the fix "
         "that keeps complex values on the 2D scalar DuffyRadial path; "
         "discarding the cached data"
+    )
+
+
+#: The first :data:`~volumential.nearfield_potential_table.DUFFY_BUILDER_REVISION`
+#: whose ``"tanh-sinh"`` node set is the whole rule of its level.
+_TANH_SINH_NODE_SET_FIX_REVISION = 2
+
+#: Builder routings that never used the radial node set in 2D: the 2D scalar
+#: rule integrates ``"tanh-sinh"`` with ``mpmath.quadts``.
+_SCALAR_ROUTINGS = frozenset({"scalar", "scalar-adaptive", "scalar-fallback"})
+
+
+def _cached_radial_rule(loaded_kwargs):
+    """The radial rule a cached DuffyRadial table was built with.
+
+    The manager stores a build's :class:`DuffyBuildConfig` as JSON among the
+    cache kwargs, and a build without one used the default rule.  A row
+    written while the manager still took the Duffy knobs one by one holds
+    the rule as a ``radial_rule`` kwarg of its own.  *None* when the stored
+    build config cannot be read.
+    """
+    for key in ("build_config_json", "build_config_fingerprint"):
+        text = loaded_kwargs.get(key)
+        if text is None:
+            continue
+        try:
+            decoded = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(decoded, dict):
+            return None
+        return str(decoded.get("radial_rule", DuffyBuildConfig.radial_rule))
+
+    legacy_rule = loaded_kwargs.get("radial_rule")
+    if legacy_rule is not None:
+        return str(legacy_rule)
+    return DuffyBuildConfig.radial_rule
+
+
+def _stale_tanh_sinh_node_set_build(
+        table, table_request, build_method, loaded_kwargs):
+    """Why a cached table was built from the ``"tanh-sinh"`` node set before
+    builder revision 2 fixed it, or *None* when it was not.
+
+    Before revision 2 the node set of the ``"tanh-sinh"`` radial rule held
+    only the nodes its level adds to the level below, with weights that left
+    out the step, so they summed to ``2**(level - 1)`` instead of 1 and every
+    entry built from them is wrong.  The batched builder takes its radial
+    nodes from that node set in every dimension, and so does the scalar
+    builder in 1D and 3D; the 2D scalar builder integrates ``"tanh-sinh"``
+    with ``mpmath.quadts`` and was right.  The loader reads a cached table
+    as a cache miss, which ``get_table`` rebuilds, when all of these hold:
+
+    - it is a DuffyRadial table: an external assembly never went through
+      the rule;
+    - its build config names the ``"tanh-sinh"`` radial rule;
+    - it records no builder revision, or one older than the fix;
+    - it is not a 2D table whose routing is a scalar one (``scalar``,
+      ``scalar-adaptive`` or ``scalar-fallback``); a 2D table whose routing
+      is ``unknown`` or unrecognized cannot be shown to be one.
+
+    Every other table, ``"tanh-sinh-fast"`` ones above all, loads as before.
+    """
+    if build_method == EXTERNAL_TABLE_BUILD_METHOD:
+        return None
+
+    if _cached_radial_rule(loaded_kwargs) != "tanh-sinh":
+        return None
+
+    revision = getattr(table, "builder_revision", None)
+    if revision is not None and revision >= _TANH_SINH_NODE_SET_FIX_REVISION:
+        return None
+
+    from volumential import opcounters
+
+    routing = opcounters.direct_build_routing(table)
+    if table_request.dim == 2 and routing in _SCALAR_ROUTINGS:
+        return None
+
+    return (
+        f"cached near-field table [{_request_identity(table_request)}] may "
+        "hold entries built from the old node set of the 'tanh-sinh' radial "
+        "rule, whose weights left out the step: its build config names that "
+        f"rule, its routing is {routing!r} in dimension {table_request.dim}, "
+        "and it records no builder revision of "
+        f"{_TANH_SINH_NODE_SET_FIX_REVISION} or later; discarding the cached "
+        "data"
     )
 
 
@@ -2247,6 +2336,10 @@ class NearFieldInteractionTableManager:
             table, table_request, stored_build_method, payload,
             kernel_bundle.sumpy_kernel,
         )
+        if stale is None:
+            stale = _stale_tanh_sinh_node_set_build(
+                table, table_request, stored_build_method, loaded_kwargs,
+            )
         if stale is not None:
             logger.warning("%s", stale)
             raise KeyError(stale)

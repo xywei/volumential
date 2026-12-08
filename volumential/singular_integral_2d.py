@@ -20,6 +20,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
+import functools
 import logging
 from itertools import permutations, product
 from numbers import Number
@@ -879,8 +880,85 @@ def _duffy_regular_nodes_weights(dim_minus_one, deg_regular):
     return nodes, weights
 
 
+#: Highest level of the :mod:`mpmath` tanh-sinh rule that
+#: :func:`_duffy_radial_nodes_weights` builds for ``radial_rule="tanh-sinh"``.
+#: The rule of level ``m`` has about ``2**(m + 3)`` nodes (at ``mp_dps=50``),
+#: so level 16, from ``radial_quad_order`` 80 to 84, has about half a million,
+#: and the level-28 rule that order 141 would ask for could not be held in
+#: memory.
+_MPMATH_TANH_SINH_MAX_LEVEL = 16
+
+
+def _mpmath_tanh_sinh_level(radial_quad_order):
+    """Level of the :mod:`mpmath` tanh-sinh rule for *radial_quad_order*."""
+    return max(3, int(radial_quad_order) // 5)
+
+
+@functools.lru_cache(maxsize=16)
+def _mpmath_tanh_sinh_unit_rule(level, mp_dps):
+    """The :mod:`mpmath` tanh-sinh rule of *level* on ``[0, 1]``.
+
+    ``TanhSinh.calc_nodes(m)`` returns only the nodes that level ``m`` adds:
+    level 1 the steps ``t = j / 2`` for every integer ``j``, zero included,
+    and each later level ``m`` the odd multiples of ``2**-m``, each as a pair
+    ``(x, w)`` for ``x`` and ``-x``, where ``x = tanh(pi/2 sinh t)`` and ``w``
+    is ``dx/dt`` without the step.  ``TanhSinh.sum_next`` adds the levels up
+    and multiplies the sum by the step ``h = 2**-m`` of the last one.  So the
+    rule of level ``m`` on ``[-1, 1]`` is the union of levels 1 to ``m``, all
+    of them weighted by ``h``: the trapezoidal rule in ``t`` with step ``h``,
+    cut where ``x`` is within ``2**-(prec + 10)`` of an end.
+
+    The nodes are mapped to ``[0, 1]`` in :mod:`mpmath`, so the ones next to
+    0, where the radial integrand of the Duffy transform is singular, keep
+    their relative accuracy in double precision.  Nodes that round to 0 or 1
+    are dropped, as :func:`_duffy_radial_nodes_weights` does for
+    ``"tanh-sinh-fast"``.  Next to 1, steps of a fine level can round to the
+    same double; they stay apart, each with its own weight.
+
+    :returns: ``(nodes, weights)`` in ``t`` order, both read-only.
+    """
+    old_dps = mpmath.mp.dps
+    mpmath.mp.dps = mp_dps
+    try:
+        ts = mpmath.calculus.quadrature.TanhSinh(mpmath.mp)
+        prec = int(np.log(10) / np.log(2) * mpmath.mp.dps)
+        rho_nodes = []
+        dx_dt = []
+        for lvl in range(1, level + 1):
+            for x, w in ts.calc_nodes(degree=lvl, prec=prec):
+                rho_nodes.append(float((1 + x) / 2))
+                dx_dt.append(float(w))
+    finally:
+        mpmath.mp.dps = old_dps
+
+    rho_nodes = np.array(rho_nodes, dtype=np.float64)
+    # h / 2: the step of the level, and the half of [-1, 1] -> [0, 1]; a
+    # power of two, so the scaling is exact
+    rho_weights = np.ldexp(np.array(dx_dt, dtype=np.float64), -(level + 1))
+
+    # In t order: rho rises with t, and where nodes next to 1 round to the
+    # same double, the weight falls with t.
+    order = np.lexsort((-rho_weights, rho_nodes))
+    rho_nodes = rho_nodes[order]
+    rho_weights = rho_weights[order]
+    mask = (rho_nodes > 0.0) & (rho_nodes < 1.0) & (rho_weights > 0.0)
+    rho_nodes = rho_nodes[mask]
+    rho_weights = rho_weights[mask]
+    rho_nodes.flags.writeable = False
+    rho_weights.flags.writeable = False
+    return rho_nodes, rho_weights
+
+
 def _duffy_radial_nodes_weights(radial_rule, radial_quad_order, mp_dps):
     """Radial (tanh-sinh) rule on ``[0, 1]`` for the Duffy transform.
+
+    ``"tanh-sinh-fast"`` is the double-precision tanh-sinh rule with
+    ``2 n + 1`` steps of ``1 / sqrt(n)`` in ``t``, ``n = radial_quad_order``.
+    ``"tanh-sinh"`` is the :mod:`mpmath` tanh-sinh rule of level
+    ``max(3, radial_quad_order // 5)``, whose step is ``2**-level``, at
+    ``mp_dps`` digits (see :func:`_mpmath_tanh_sinh_unit_rule`); levels above
+    :data:`_MPMATH_TANH_SINH_MAX_LEVEL` raise :exc:`ValueError`.  The weights
+    of either rule sum to 1.
 
     :returns: ``(nodes, weights)``, both 1D :class:`numpy.ndarray`.
     """
@@ -900,19 +978,18 @@ def _duffy_radial_nodes_weights(radial_rule, radial_quad_order, mp_dps):
         mask = (rho_nodes > 0.0) & (rho_nodes < 1.0) & np.isfinite(rho_weights)
         return rho_nodes[mask], rho_weights[mask]
     elif radial_rule == "tanh-sinh":
-        old_dps = mpmath.mp.dps
-        mpmath.mp.dps = mp_dps
-        try:
-            ts = mpmath.calculus.quadrature.TanhSinh(mpmath.mp)
-            prec = int(np.log(10) / np.log(2) * mpmath.mp.dps)
-            nodes = ts.calc_nodes(degree=max(3, int(radial_quad_order // 5)), prec=prec)
-            rho_nodes = np.array([float(p[0]) for p in nodes], dtype=np.float64)
-            rho_weights = np.array([float(p[1]) for p in nodes], dtype=np.float64)
-        finally:
-            mpmath.mp.dps = old_dps
-        rho_nodes = 0.5 * (rho_nodes + 1.0)
-        rho_weights = 0.5 * rho_weights
-        return rho_nodes, rho_weights
+        level = _mpmath_tanh_sinh_level(radial_quad_order)
+        if level > _MPMATH_TANH_SINH_MAX_LEVEL:
+            raise ValueError(
+                f"radial_quad_order {radial_quad_order} asks for level {level} "
+                "of the mpmath tanh-sinh rule (level max(3, order // 5)), "
+                f"which has about {2 ** (level + 3):.1e} nodes; the highest "
+                f"level built is {_MPMATH_TANH_SINH_MAX_LEVEL} (orders below "
+                f"{5 * (_MPMATH_TANH_SINH_MAX_LEVEL + 1)}). Use "
+                "radial_rule='tanh-sinh-fast' for higher orders."
+            )
+        rho_nodes, rho_weights = _mpmath_tanh_sinh_unit_rule(level, int(mp_dps))
+        return rho_nodes.copy(), rho_weights.copy()
     else:
         raise ValueError(f"unsupported radial_rule node set: {radial_rule}")
 
