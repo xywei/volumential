@@ -157,7 +157,8 @@ on the same hardware, while a current GPU runs the sumpy path in seconds.
 Both share the near-field machinery: table marshalling
 (`volumential.wranglers.table_data`), orbit reconstruction
 (`volumential.wranglers.arithmetic_orbits`,
-`volumential.wranglers.orbit_generated`), and the on-device List 1 evaluators
+`volumential.wranglers.orbit_generated`), one List 1 dispatch
+(`volumential.wranglers.list1_dispatch`), and the on-device List 1 evaluators
 in {mod}`volumential.list1` (`NearFieldFromCSR` reads table data through the
 CSR interaction lists the traversal produced).
 

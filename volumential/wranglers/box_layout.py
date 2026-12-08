@@ -95,14 +95,22 @@ def _validate_table_box_particle_layout(
     )
 
 
-def _array_layout_cache_token(ary) -> tuple:
-    """Cheap identity token for an index array, stable across re-wrapping."""
+def _array_layout_cache_token(ary, queue=None) -> tuple:
+    """Cheap identity token for an array's memory layout.
+
+    For a :class:`pyopencl.array.Array` the token names the buffer, offset,
+    size and dtype, so it is stable across re-wrapping the same memory; when
+    *queue* is given its identity is part of the token as well.  Any other
+    object is identified by ``id``.
+    """
     if isinstance(ary, cl.array.Array):
         base_data = getattr(ary, "base_data", None)
         int_ptr = getattr(base_data, "int_ptr", None)
         if int_ptr is not None:
+            queue_token = () if queue is None else (id(queue),)
             return (
                 "cl",
+                *queue_token,
                 int(int_ptr),
                 int(getattr(ary, "offset", 0)),
                 int(ary.size),

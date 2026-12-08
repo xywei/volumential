@@ -81,6 +81,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 
 from volumential import opcounters
+from volumential.lagrange import (
+    barycentric_lagrange_weights,
+    evaluate_lagrange_basis_1d,
+)
 
 if TYPE_CHECKING:
     from volumential.nearfield_potential_table import NearFieldInteractionTable
@@ -452,16 +456,7 @@ def _basis_l1_norms(table: NearFieldInteractionTable) -> np.ndarray:
         np.concatenate(([0.0], np.sort(axis_nodes), [extent]))
     )
     gl_nodes, gl_weights = np.polynomial.legendre.leggauss(q)
-
-    def lagrange_values(i, x):
-        num = np.ones_like(x)
-        den = 1.0
-        for j in range(q):
-            if j == i:
-                continue
-            num *= x - axis_nodes[j]
-            den *= axis_nodes[i] - axis_nodes[j]
-        return num / den
+    bary_weights = barycentric_lagrange_weights(axis_nodes)
 
     one_d_l1 = np.zeros(q, dtype=np.float64)
     for left, right in pairwise(breakpoints):
@@ -470,7 +465,8 @@ def _basis_l1_norms(table: NearFieldInteractionTable) -> np.ndarray:
         x = 0.5 * (right - left) * (gl_nodes + 1.0) + left
         w = 0.5 * (right - left) * gl_weights
         for i in range(q):
-            one_d_l1[i] += abs(float(np.sum(w * lagrange_values(i, x))))
+            values = evaluate_lagrange_basis_1d(axis_nodes, i, x, bary_weights)
+            one_d_l1[i] += abs(float(np.sum(w * values)))
     norms = np.empty(q**dim, dtype=np.float64)
     for flat, multi in enumerate(product(range(q), repeat=dim)):
         acc = 1.0

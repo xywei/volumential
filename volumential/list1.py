@@ -42,6 +42,7 @@ import loopy
 import pyopencl as cl
 
 from volumential.tools import KernelCacheWrapper
+from volumential.wranglers.box_layout import _array_layout_cache_token
 
 
 logger = logging.getLogger(__name__)
@@ -63,23 +64,6 @@ class KernelScalingPolicy:
     displacement_code: str
     table_level_code: str
     notes: str
-
-
-def _array_layout_cache_token(ary, queue) -> tuple:
-    """Return a cheap identity token for an array's device memory layout."""
-    if isinstance(ary, cl.array.Array):
-        base_data = getattr(ary, "base_data", None)
-        int_ptr = getattr(base_data, "int_ptr", None)
-        if int_ptr is not None:
-            return (
-                "cl",
-                id(queue),
-                int(int_ptr),
-                int(getattr(ary, "offset", 0)),
-                int(ary.size),
-                ary.dtype.str,
-            )
-    return ("py", id(ary))
 
 
 # {{{ near field eval base class

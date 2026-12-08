@@ -1,8 +1,9 @@
 # ORBIT canonicalization
 
-*Implemented in {mod}`volumential.list1_symmetry`,
-{mod}`volumential.orbit_arithmetic` and
-`volumential.wranglers.arithmetic_orbits`. The storage format and the runtime
+*Implemented in {mod}`volumential.list1_symmetry` and
+{mod}`volumential.orbit_arithmetic`, which holds the only host copy of the
+arithmetic index maps; `volumential.wranglers.arithmetic_orbits` builds the
+List 1 reconstruction metadata from them. The storage format and the runtime
 reconstruction modes are documented in {doc}`../user-guide/nearfield_symmetry`;
 this page is about why the scheme has the shape it has.*
 
