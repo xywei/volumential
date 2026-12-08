@@ -8,6 +8,33 @@ for how a release is made.
 
 ## 2026.1
 
+### December 2026
+
+Performance
+: [#TBD](https://github.com/xywei/volumential/pull/TBD) — reuse generated
+  kernels across calls instead of rebuilding them on every call. Both
+  wranglers built a new List 1 evaluator per call, which threw away its
+  memoized kernel, its single-table level check and its compiled program. A
+  wrangler now keeps its List 1 evaluators, keyed by everything they are built
+  from (target kernel, table shapes, `potential_kind`, `list1_extra_kwargs`),
+  and each evaluator keeps one executor per OpenCL context. The box-to-point
+  interpolation kernel of `interpolate_volume_potential` is built once per
+  dimension, order and argument dtypes, with one executor per context. The
+  fused Duffy table program no longer fixes the entry count, so it compiles
+  once per node count rather than once per entry count. On a 2013 Xeon-class
+  CPU, PoCL 7.0 with 4 compute units, against `e4cf98c`: in a 2D Laplace solve
+  at `q_order` 4 (1024 nodes, 64 leaves), List 1 on calls 2 to 5 of one
+  wrangler went from 0.06 to 0.14 s, with a program build each, to 0.004 s
+  with none, and the whole call from 0.28 to 0.37 s to 0.22 to 0.24 s; a
+  second `interpolate_volume_potential` call on 2000 targets went from 0.75 s
+  to 0.51 s (most of the rest is the area query, built per call); a second
+  fused Duffy evaluation with a new entry count went from 0.9 s to 0.1 s.
+  **What changes for existing callers:** no values change. Potentials,
+  interpolated values and table entries were bitwise identical in those runs,
+  and the new tests check the Duffy values bitwise against the program with
+  the entry count fixed. A wrangler holds at most 64 evaluators, the least
+  recently used going first; keep the wrangler between solves to benefit.
+
 ### October 2026
 
 Tables and numerics

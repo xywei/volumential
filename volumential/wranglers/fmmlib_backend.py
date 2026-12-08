@@ -66,6 +66,7 @@ from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
 from volumential.wranglers.kernel_symmetry import (
     _extract_symmetry_source_direction,
 )
+from volumential.wranglers.list1_evaluators import get_list1_evaluator
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
 from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
 from volumential.wranglers.table_data import _table_data_fingerprint
@@ -454,6 +455,7 @@ class FPNDFMMLibExpansionWrangler(
         self._table_layout_validation_cache = set()
         self._nearfield_device_payload_cache = OrderedDict()
         self._nearfield_device_payload_cache_max = 16
+        self._list1_evaluators = OrderedDict()
 
         # }}} End table setup
 
@@ -737,13 +739,12 @@ class FPNDFMMLibExpansionWrangler(
         )
         reconstruction_kind = table_data_shapes.get("reconstruction_kind", "dense")
 
-        from volumential.list1 import NearFieldFromCSR
-
-        near_field = NearFieldFromCSR(
+        near_field = get_list1_evaluator(
+            self,
             out_kernel,
             table_data_shapes,
             potential_kind=self.potential_kind,
-            **self.list1_extra_kwargs,
+            extra_kwargs=self.list1_extra_kwargs,
         )
 
         table_data_combined = payload["table_data_dev"]

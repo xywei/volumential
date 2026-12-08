@@ -66,6 +66,7 @@ from volumential.wranglers.kernel_symmetry import (
     _extract_symmetry_source_direction,
     _target_kernels_include_source_derivatives,
 )
+from volumential.wranglers.list1_evaluators import get_list1_evaluator
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
 from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
 from volumential.wranglers.split_terms import (
@@ -950,6 +951,7 @@ class FPNDSumpyExpansionWrangler(
         self._table_layout_validation_cache = set()
         self._nearfield_device_payload_cache = OrderedDict()
         self._nearfield_device_payload_cache_max = 16
+        self._list1_evaluators = OrderedDict()
 
     # }}} End constructor
 
@@ -1134,13 +1136,12 @@ class FPNDSumpyExpansionWrangler(
         assert table_data_shapes["n_q_points"] == len(table0.mode_normalizers)
         reconstruction_kind = table_data_shapes.get("reconstruction_kind", "dense")
 
-        from volumential.list1 import NearFieldFromCSR
-
-        near_field = NearFieldFromCSR(
+        near_field = get_list1_evaluator(
+            self,
             out_kernel,
             table_data_shapes,
             potential_kind=self.potential_kind,
-            **list1_extra_kwargs,
+            extra_kwargs=list1_extra_kwargs,
         )
 
         table_data_combined = payload["table_data_dev"]

@@ -210,6 +210,19 @@ class NearFieldEvalBase(KernelCacheWrapper):
             )
 
         self._single_table_level_check_cache_key = None
+        self._executors = {}
+
+    def _get_executor(self, knl, context):
+        """Return the executor of *knl* for *context*, kept across calls.
+
+        loopy's executor holds the compiled program, so making a new one per
+        call generates and builds the program again.
+        """
+        cached = self._executors.get(context)
+        if cached is None or cached[0] is not knl:
+            cached = (knl, knl.executor(context))
+            self._executors[context] = cached
+        return cached[1]
 
     def get_cache_key(self) -> tuple:
         """Return the loopy kernel cache key for this evaluator."""
@@ -1453,7 +1466,7 @@ class NearFieldFromCSR(NearFieldEvalBase):
             warn_tol=self.extra_kwargs.get("case_encoding_warn_tol"),
         )
 
-        knl_exec = knl.executor(queue.context)
+        knl_exec = self._get_executor(knl, queue.context)
 
         evt, res = knl_exec(
             queue,
