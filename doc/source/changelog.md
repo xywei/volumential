@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Infrastructure
-: [#TBD](https://github.com/xywei/volumential/pull/TBD) — key the kernel
+: [#257](https://github.com/xywei/volumential/pull/257) — key the kernel
   cache on the code that generates the kernels, and make Volumential's cache
   switches work. `KERNEL_VERSION` now carries a hash of the content of the
   kernel-defining modules instead of the Git revision. A commit that touches
