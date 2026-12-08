@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Performance
-: [#TBD](https://github.com/xywei/volumential/pull/TBD) — reuse generated
+: [#258](https://github.com/xywei/volumential/pull/258) — reuse generated
   kernels across calls instead of rebuilding them on every call. Both
   wranglers built a new List 1 evaluator per call, which threw away its
   memoized kernel, its single-table level check and its compiled program. A
