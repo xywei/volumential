@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: [#TBD](https://github.com/xywei/volumential/pull/TBD) — weight the
+: [#260](https://github.com/xywei/volumential/pull/260) — weight the
   `"tanh-sinh"` radial node set by its step. With `radial_rule="tanh-sinh"`,
   the batched DuffyRadial builder, and the scalar builder in 1-D and 3-D, took
   their radial nodes from one level of {mod}`mpmath`'s tanh-sinh rule, with
