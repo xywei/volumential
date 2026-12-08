@@ -9,11 +9,13 @@
   module, so the two have to be changed together; the release workflow stops
   if they differ from each other or from the tag.
 - `KERNEL_VERSION`, the revision token mixed into the cache keys of generated
-  kernels so that cached {mod}`loopy` binaries are not reused across source
-  changes. It is `(VERSION, <git revision>, 0)` — derived, not hand-maintained,
-  with a deterministic fingerprint as the fallback for artifacts installed
-  outside a Git checkout. It is not the package version and does not track
-  releases.
+  kernels so that cached {mod}`loopy` kernels are not reused across changes to
+  the code that generates them. It is `(VERSION, <fingerprint>, 0)`, where the
+  fingerprint is a hash of the content of the kernel-defining modules
+  (`nogit-<hex>`). It is derived, not hand-maintained, and it is the same in a
+  Git checkout and in an installed artifact. A commit that touches none of
+  those modules keeps the kernel cache; an uncommitted edit to one of them
+  invalidates it. It is not the package version and does not track releases.
 - `LOOPY_LANG_VERSION`, the loopy language version the generated kernels
   declare.
 

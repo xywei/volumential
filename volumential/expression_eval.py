@@ -44,7 +44,11 @@ from pymbolic.primitives import (
     Variable as VariableType,
 )
 
-from volumential.kernel_cache import KernelCacheWrapper
+from volumential.kernel_cache import (
+    KernelCacheWrapper,
+    _host_cpu_count,
+    _split_over_host_cpus,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -327,17 +331,7 @@ class ScalarFieldExpressionEvaluation(KernelCacheWrapper):
 
     def get_optimized_kernel(self, ncpus=None, **kwargs):
         """Return the evaluation kernel parallelized over target points."""
-        knl = self.get_kernel(**kwargs)
-        if ncpus is None:
-            import multiprocessing
-
-            # NOTE: this detects the number of logical cores, which
-            # may result in suboptimal performance.
-            ncpus = multiprocessing.cpu_count()
-        knl = lp.split_iname(
-            knl, split_iname="itgt", inner_length=ncpus, inner_tag="g.0"
-        )
-        return knl
+        return _split_over_host_cpus(self.get_kernel(**kwargs), ncpus, iname="itgt")
 
     def __call__(self, queue, target_points, **kwargs):
         """
@@ -364,7 +358,7 @@ class ScalarFieldExpressionEvaluation(KernelCacheWrapper):
         if "extra_kernel_kwargs" in kwargs:
             extra_kernel_kwargs = kwargs["extra_kernel_kwargs"]
 
-        knl = self.get_cached_optimized_kernel()
+        knl = self.get_cached_optimized_kernel(ncpus=_host_cpu_count())
 
         if self.preamble_generators is not None:
             knl = lp.register_preamble_generators(knl, self.preamble_generators)
