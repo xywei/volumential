@@ -944,8 +944,8 @@ def _mpmath_tanh_sinh_unit_rule(level, mp_dps):
     mask = (rho_nodes > 0.0) & (rho_nodes < 1.0) & (rho_weights > 0.0)
     rho_nodes = rho_nodes[mask]
     rho_weights = rho_weights[mask]
-    rho_nodes.flags.writeable = False
-    rho_weights.flags.writeable = False
+    rho_nodes.setflags(write=False)
+    rho_weights.setflags(write=False)
     return rho_nodes, rho_weights
 
 
