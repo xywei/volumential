@@ -1270,11 +1270,14 @@ def test_default_channel_orders(channel_cache):
     assert _resolve_channel_orders(3, None, None) == (20, 61)
     assert _resolve_channel_orders(2, 20, 45) == (20, 45)
 
-    # the all-defaults public path resolves to the same channel family the
-    # parity tests certify (same cache key), hence identical entries
+    # the Duffy builder with default orders resolves to the same channel
+    # family the parity tests certify (same cache key), hence identical
+    # entries; the builder is explicit because the default "auto" selects
+    # the separable family for this declaration
     common = {
         "source_box_level": 3,
         "window_theta": WINDOW_THETA,
+        "channel_builder": "duffy",
     }
     default_table, default_certificate = (
         assemble_windowed_parameterized_table(

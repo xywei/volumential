@@ -8,6 +8,36 @@ for how a release is made.
 
 ## 2026.1
 
+### December 2026
+
+Tables and numerics
+: [#TBD](https://github.com/xywei/volumential/pull/TBD) — build the
+  windowed channel family with the separable builder by default wherever it
+  applies. `assemble_windowed_parameterized_table` and
+  `assemble_windowed_damped_table` now default to `channel_builder="auto"`,
+  which selects `"separable"` for `q_order <= 6` and `window_theta >= 4` when
+  neither `chan_regular_order` nor `chan_radial_order` is given, and
+  `"duffy"` otherwise, with no switch to set. The certificate records the
+  builder that ran in `channel_builder` and the requested value in the new
+  `channel_builder_requested`. On a 3D order-three outgoing Helmholtz table on
+  one CPU thread, the complete assembly with an empty channel cache took
+  3.0 s instead of 209 s. **What changes for existing callers:** a call that
+  passes neither `channel_builder` nor a Duffy order, at order six or below
+  and window parameter four or above (the default is 16), now builds the
+  separable family. It is stored in new cache files beside the Duffy ones
+  and built once per declaration; Duffy cache files stay valid and are used
+  whenever the Duffy builder is selected. Table entries move by the Duffy
+  channel quadrature error at the default Duffy orders. On that 3D table
+  they move by 1.1e-9 of the peak entry, and the separable table agrees with
+  a Duffy build at 36/141 to 2.4e-14 of the peak. On 2D outgoing Helmholtz tables
+  at parameter times width 8 they move by 2.0e-8 (order three) and 1.1e-6
+  (order four) of the peak entry, and the separable table agrees with a
+  Duffy build at 160/251 to 3.5e-15 of the peak. A call that passes
+  `channel_builder="duffy"` or `"separable"`, or a Duffy order, or uses an
+  order above six or a window parameter below four, builds the same table
+  as before. `get_windowed_channel_table` is unchanged
+  ({ref}`default-channel-builder`, {doc}`design-notes/windowed-channels`).
+
 ### October 2026
 
 Tables and numerics
