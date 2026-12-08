@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: [#TBD](https://github.com/xywei/volumential/pull/TBD) — build the
+: [#256](https://github.com/xywei/volumential/pull/256) — build the
   windowed channel family with the separable builder by default wherever it
   applies. `assemble_windowed_parameterized_table` and
   `assemble_windowed_damped_table` now default to `channel_builder="auto"`,
