@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Diagnostics
-: [#TBD](https://github.com/xywei/volumential/pull/TBD) — report the
+: [#259](https://github.com/xywei/volumential/pull/259) — report the
   far-field stage times of the Sumpy wrangler. With
   `drive_volume_fmm(..., timing_data=...)`, `form_multipoles`,
   `coarsen_multipoles`, `multipole_to_local`, `eval_multipoles`,
