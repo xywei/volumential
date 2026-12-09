@@ -67,7 +67,8 @@ __all__ = [
 ]
 
 #: Persistent cache for the generated :mod:`loopy` kernels, keyed by the
-#: package version and the kernel revision.
+#: package version and the kernel revision.  Used when both
+#: :data:`CACHING_ENABLED` and sumpy's ``CACHING_ENABLED`` are on.
 code_cache = WriteOncePersistentDict(
     "volumential-code-cache-v0-" + VERSION_TEXT,
     safe_sync=False,
@@ -77,7 +78,8 @@ code_cache = WriteOncePersistentDict(
 
 #: Whether generated :mod:`loopy` kernels are optimized.  Set from the
 #: ``VOLUMENTIAL_NO_OPT`` environment variable at import time; change it
-#: through :func:`set_optimization_enabled`.
+#: through :func:`set_optimization_enabled`.  Kernels are optimized only when
+#: sumpy's ``OPT_ENABLED`` is on too.
 OPT_ENABLED = True
 
 OPT_ENABLED = "VOLUMENTIAL_NO_OPT" not in os.environ
@@ -94,10 +96,11 @@ def set_optimization_enabled(flag: bool) -> None:
 # {{{ cache control
 
 
-#: Whether :mod:`loopy` may use its disk caches.  Set from the
-#: ``VOLUMENTIAL_NO_CACHE`` and ``CG_NO_CACHE`` environment variables at
-#: import time; change it through :func:`set_caching_enabled` or the
-#: :class:`CacheMode` context manager.
+#: Whether generated :mod:`loopy` kernels may be read from and stored in
+#: :data:`code_cache`.  Set from the ``VOLUMENTIAL_NO_CACHE`` and
+#: ``CG_NO_CACHE`` environment variables at import time; change it through
+#: :func:`set_caching_enabled` or the :class:`CacheMode` context manager.  The
+#: cache is used only when sumpy's ``CACHING_ENABLED`` is on too.
 CACHING_ENABLED = True
 
 CACHING_ENABLED = (
@@ -106,9 +109,7 @@ CACHING_ENABLED = (
 
 
 def set_caching_enabled(flag: bool) -> None:
-    """Set whether :mod:`loopy` is allowed to use disk caching for its various
-    code generation stages.
-    """
+    """Set whether generated :mod:`loopy` kernels may use :data:`code_cache`."""
     global CACHING_ENABLED
     CACHING_ENABLED = flag
 

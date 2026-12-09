@@ -347,6 +347,71 @@ def test_sumpy_event_timing():
     assert len(waited) == 4
 
 
+def test_sumpy_marker_timing():
+    from math import isnan
+    from types import SimpleNamespace
+
+    import pyopencl as cl
+
+    from volumential.wranglers.timing import SumpyTimingFuture
+
+    waited = []
+
+    def command(name, start, end):
+        return SimpleNamespace(
+            wait=lambda: waited.append(name),
+            profile=SimpleNamespace(start=start, end=end),
+        )
+
+    start = command("start", 1000, 1010)
+    end = command("end", 5990, 6000)
+    event = command("event", 2000, 2500)
+    queue = SimpleNamespace(properties=cl.command_queue_properties.PROFILING_ENABLE)
+
+    # The span runs from the start marker's start to the end marker's end;
+    # events inside it are waited for but not added again.
+    future = SumpyTimingFuture(queue, [event], markers=(start, end))
+    assert future() == pytest.approx(5e-6)
+    assert waited == ["event", "start", "end"]
+    markers_only = SumpyTimingFuture(queue, [], markers=(start, end))
+    assert markers_only() == pytest.approx(5e-6)
+
+    queue.properties = 0
+    waited.clear()
+    assert isnan(SumpyTimingFuture(queue, [], markers=(start, end))())
+    assert waited == ["start", "end"]
+
+    with pytest.raises(ValueError):
+        SumpyTimingFuture(queue, [], markers=(start,))
+
+
+def test_sumpy_marker_timing_without_profiling_info():
+    from math import isnan
+    from types import SimpleNamespace
+
+    import pyopencl as cl
+
+    from volumential.wranglers.timing import SumpyTimingFuture
+
+    class NotAvailable(cl.Error):
+        code = cl.status_code.PROFILING_INFO_NOT_AVAILABLE
+
+        def __init__(self):
+            Exception.__init__(self, "profiling info not available")
+
+    class Unprofiled:
+        def wait(self):
+            pass
+
+        @property
+        def profile(self):
+            raise NotAvailable
+
+    queue = SimpleNamespace(properties=cl.command_queue_properties.PROFILING_ENABLE)
+    future = SumpyTimingFuture(queue, [], markers=(Unprofiled(), Unprofiled()))
+    assert isnan(future())
+
+
 def test_list1_chains_events_without_finishing_queue(monkeypatch):
     from types import SimpleNamespace
 

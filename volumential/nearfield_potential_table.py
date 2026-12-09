@@ -34,6 +34,7 @@ import loopy as lp
 import pymbolic.primitives as prim
 import pyopencl as cl
 from pymbolic.mapper import CSECachingMapperMixin, IdentityMapper
+from pyopencl.tools import context_dependent_memoize
 from pytools import memoize_method
 
 import volumential.list1_gallery as gallery
@@ -86,9 +87,18 @@ DUFFY_BUILD_ROUTINGS = (
 #:    (`#180 <https://github.com/xywei/volumential/issues/180>`__). Before,
 #:    it cast every integrand value to ``float``, so a complex 2D table built
 #:    by the scalar builder held only the real part.
+#: 2. The node set of the ``"tanh-sinh"`` radial rule is the whole
+#:    :mod:`mpmath` tanh-sinh rule of its level, weighted by its step.
+#:    Before, it was only the nodes that level adds to the one below, with
+#:    weights that left out the step, so they summed to ``2**(level - 1)``
+#:    (2048 at the default ``radial_quad_order`` of 61) instead of 1.  Every
+#:    table built from that node set was wrong: a batched build in any
+#:    dimension, and a scalar build in 1D or 3D.  The 2D scalar builder
+#:    integrates ``"tanh-sinh"`` with ``mpmath.quadts`` and was right, and
+#:    the default ``"tanh-sinh-fast"`` rule was never affected.
 #:
 #: A payload cached before revisions were recorded has none.
-DUFFY_BUILDER_REVISION = 1
+DUFFY_BUILDER_REVISION = 2
 
 
 def _duffy_fallback_is_disabled():
@@ -1200,6 +1210,26 @@ def sumpy_kernel_to_lambda(sknl, fallback_dim=None, parameter_values=None):
         return lmd(*coord[:dim])
 
     return func
+
+
+@context_dependent_memoize
+def _memoized_fused_duffy_table_executor(context, program):
+    return program.executor(context)
+
+
+def _get_fused_duffy_table_executor(context, program):
+    """Return the executor of a fused Duffy table *program* for *context*.
+
+    The program is memoized per table and node count, and the executor holds
+    its compiled code, so later builds with the same program, whatever their
+    entry count, compile nothing. A program that cannot be hashed gets a new
+    executor, as before.
+    """
+    try:
+        hash(program)
+    except TypeError:
+        return program.executor(context)
+    return _memoized_fused_duffy_table_executor(context, program)
 
 
 # {{{ table data structure
@@ -3088,13 +3118,26 @@ class NearFieldInteractionTable:
         return tunit
 
     def _get_fused_invariant_duffy_table_program(self, queue, n_entries, n_nodes):
-        knl = lp.fix_parameters(
+        """Return the fused Duffy table program for *n_nodes* nodes per entry.
+
+        ``q_order`` and *n_nodes* are fixed in the program; the entry count is
+        not. It stays a kernel argument, read from the array shapes at each
+        launch, so one compiled program serves every entry count of a table
+        (sample subsets, the full build). *queue* and *n_entries* do not
+        select the program.
+        """
+        del queue, n_entries
+        return self._get_fused_invariant_duffy_table_program_for_nodes(
+            int(n_nodes)
+        )
+
+    @memoize_method
+    def _get_fused_invariant_duffy_table_program_for_nodes(self, n_nodes):
+        return lp.fix_parameters(
             self._get_fused_invariant_duffy_table_tunit(),
-            n_entries=n_entries,
             n_nodes=n_nodes,
             q_order=self.quad_order,
         )
-        return knl
 
     @memoize_method
     def _get_duffy_radial_node_data(
@@ -3248,7 +3291,7 @@ class NearFieldInteractionTable:
         queue_is_cl = isinstance(queue, cl.CommandQueue)
         if hasattr(prg, "executor"):
             if queue_is_cl:
-                prg_exec = prg.executor(queue.context)
+                prg_exec = _get_fused_duffy_table_executor(queue.context, prg)
             else:
                 prg_exec = prg.executor()
         else:

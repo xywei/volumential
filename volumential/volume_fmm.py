@@ -33,6 +33,7 @@ import logging
 import os
 import inspect
 from dataclasses import replace
+from functools import lru_cache
 
 import numpy as np
 
@@ -1637,7 +1638,91 @@ def interpolate_volume_potential(
             queue, len(tree.sources[0]), dtype=np.int32
         )
 
-    # {{{ loopy kernel for interpolation
+    # loopy does not directly support object arrays
+    if dim == 1:
+        target_coords_knl_kwargs = {"target_coords_x": target_points[0]}
+    elif dim == 2:
+        target_coords_knl_kwargs = {
+            "target_coords_x": target_points[0],
+            "target_coords_y": target_points[1],
+        }
+    elif dim == 3:
+        target_coords_knl_kwargs = {
+            "target_coords_x": target_points[0],
+            "target_coords_y": target_points[1],
+            "target_coords_z": target_points[2],
+        }
+    else:
+        raise NotImplementedError
+
+    if potential_in_tree_order:
+        user_mode_ids = cl.array.arange(
+            queue, len(tree.user_source_ids), dtype=tree.user_source_ids.dtype
+        )
+    else:
+        # fetching from user_source_ids converts potential to tree order
+        user_mode_ids = tree.user_source_ids
+
+    lpknl_exec = _get_volume_interpolation_executor(
+        queue.context,
+        int(dim),
+        int(q_order),
+        np.dtype(potential.dtype),
+        np.dtype(target_points[0].dtype),
+        np.dtype(pout.dtype),
+    )
+
+    kernel_kwargs = {
+        "box_centers": tree.box_centers,
+        "box_levels": tree.box_levels,
+        "barycentric_lagrange_weights": blweights,
+        "barycentric_lagrange_points": blpoints,
+        "box_target_starts": tree.box_target_starts,
+        "box_target_counts_cumul": tree.box_target_counts_cumul,
+        "potential": potential,
+        "user_mode_ids": user_mode_ids,
+        "mode_to_source_ids": mode_to_source_ids,
+        "leaves_near_ball_starts": leaves_near_ball_starts,
+        "leaves_near_ball_lists": leaves_near_ball_lists,
+        "n_box_modes_expected": int(q_order**dim),
+        "n_points": n_points,
+        "root_extent": tree.root_extent,
+        **target_coords_knl_kwargs,
+    }
+
+    evt, res_dict = lpknl_exec(
+        queue,
+        p_out=pout,
+        multiplicity=multiplicity,
+        **kernel_kwargs,
+    )
+
+    assert pout is res_dict["p_out"]
+    assert multiplicity is res_dict["multiplicity"]
+    pout.add_event(evt)
+    multiplicity.add_event(evt)
+
+    _ensure_interpolation_target_coverage(multiplicity, queue)
+
+    return pout / multiplicity
+
+
+# {{{ box-to-point interpolation kernel
+
+@lru_cache(maxsize=64)
+def _get_volume_interpolation_kernel(
+    dim, q_order, potential_dtype, coord_dtype, output_dtype
+):
+    """Return the transformed box-to-point interpolation kernel.
+
+    Built once per key and shared by every call of
+    :func:`interpolate_volume_potential`. The argument dtypes are part of the
+    key, so each dtype combination has its own entry and, through
+    :func:`_get_volume_interpolation_executor`, its own executor. The kernel
+    itself leaves the argument dtypes to loopy's type inference, as it always
+    has, so they do not change the generated code.
+    """
+    del potential_dtype, coord_dtype, output_dtype
 
     if dim == 1:
         code_target_coords_assignment = """target_coords_x[target_point_id]"""
@@ -1796,72 +1881,27 @@ def interpolate_volume_potential(
         ],
         lang_version=(2018, 2),
     )
-    # }}} End loopy kernel for interpolation
-
-    # loopy does not directly support object arrays
-    if dim == 1:
-        target_coords_knl_kwargs = {"target_coords_x": target_points[0]}
-    elif dim == 2:
-        target_coords_knl_kwargs = {
-            "target_coords_x": target_points[0],
-            "target_coords_y": target_points[1],
-        }
-    elif dim == 3:
-        target_coords_knl_kwargs = {
-            "target_coords_x": target_points[0],
-            "target_coords_y": target_points[1],
-            "target_coords_z": target_points[2],
-        }
-    else:
-        raise NotImplementedError
-
-    if potential_in_tree_order:
-        user_mode_ids = cl.array.arange(
-            queue, len(tree.user_source_ids), dtype=tree.user_source_ids.dtype
-        )
-    else:
-        # fetching from user_source_ids converts potential to tree order
-        user_mode_ids = tree.user_source_ids
 
     lpknl = loopy.set_options(lpknl, return_dict=True)
     lpknl = loopy.fix_parameters(lpknl, dim=int(dim), q_order=int(q_order))
     lpknl = loopy.tag_inames(lpknl, {"target_point_id": "g.0"})
     lpknl = loopy.remove_unused_inames(lpknl)
-    lpknl_exec = lpknl.executor(queue.context)
+    return lpknl
 
-    kernel_kwargs = {
-        "box_centers": tree.box_centers,
-        "box_levels": tree.box_levels,
-        "barycentric_lagrange_weights": blweights,
-        "barycentric_lagrange_points": blpoints,
-        "box_target_starts": tree.box_target_starts,
-        "box_target_counts_cumul": tree.box_target_counts_cumul,
-        "potential": potential,
-        "user_mode_ids": user_mode_ids,
-        "mode_to_source_ids": mode_to_source_ids,
-        "leaves_near_ball_starts": leaves_near_ball_starts,
-        "leaves_near_ball_lists": leaves_near_ball_lists,
-        "n_box_modes_expected": int(q_order**dim),
-        "n_points": n_points,
-        "root_extent": tree.root_extent,
-        **target_coords_knl_kwargs,
-    }
 
-    evt, res_dict = lpknl_exec(
-        queue,
-        p_out=pout,
-        multiplicity=multiplicity,
-        **kernel_kwargs,
-    )
+@context_dependent_memoize
+def _get_volume_interpolation_executor(
+    context, dim, q_order, potential_dtype, coord_dtype, output_dtype
+):
+    """Return the executor of the interpolation kernel for *context*.
 
-    assert pout is res_dict["p_out"]
-    assert multiplicity is res_dict["multiplicity"]
-    pout.add_event(evt)
-    multiplicity.add_event(evt)
+    One executor per context and key, so its compiled program is reused.
+    """
+    return _get_volume_interpolation_kernel(
+        dim, q_order, potential_dtype, coord_dtype, output_dtype
+    ).executor(context)
 
-    _ensure_interpolation_target_coverage(multiplicity, queue)
-
-    return pout / multiplicity
+# }}} End box-to-point interpolation kernel
 
 
 # }}} End free form interpolation of potentials

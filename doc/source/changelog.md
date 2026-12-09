@@ -37,6 +37,94 @@ Tables and numerics
   order above six or a window parameter below four, builds the same table
   as before. `get_windowed_channel_table` is unchanged
   ({ref}`default-channel-builder`, {doc}`design-notes/windowed-channels`).
+: [#260](https://github.com/xywei/volumential/pull/260) — weight the
+  `"tanh-sinh"` radial node set by its step. With `radial_rule="tanh-sinh"`,
+  the batched DuffyRadial builder, and the scalar builder in 1-D and 3-D, took
+  their radial nodes from one level of {mod}`mpmath`'s tanh-sinh rule, with
+  weights that left out the step. The weights summed to 2048 at the default
+  `radial_quad_order` of 61 instead of 1, so the tables were wrong. The node
+  set is now the whole rule of level `max(3, radial_quad_order // 5)`, and its
+  weights sum to 1 to the accuracy of the rule. **Who is affected:** only
+  callers who pass `DuffyBuildConfig(radial_rule="tanh-sinh")` and build with
+  a queue, in any dimension, or without one in 1-D or 3-D. The default
+  `"tanh-sinh-fast"`, `"adaptive"`, and the 2-D scalar builder, which
+  integrates `"tanh-sinh"` with `mpmath.quadts`, are unchanged.
+  **What happens to an existing cache:** `DUFFY_BUILDER_REVISION` is now 2. A
+  cached table built with `"tanh-sinh"` that records no revision, or one below
+  2, is a cache miss unless it is a 2-D scalar build: the first `get_table`
+  rebuilds it and logs a `WARNING` naming it. Everything else in the cache
+  loads as before. Orders from 85 up, levels above 16 with a million nodes or
+  more, now raise a `ValueError` that points to `"tanh-sinh-fast"`; order 141
+  would have asked for about two billion. A 2-D build with a queue falls back
+  to the scalar builder there instead, with a `RuntimeWarning`. The rebuild of
+  a stale table uses its cached build config, so a cached table at such an
+  order is not replaced where that error reaches the caller: each `get_table`
+  raises it again. Pass an explicit `DuffyBuildConfig` with a supported order,
+  or with `"tanh-sinh-fast"`, to replace it
+  ({doc}`user-guide/table-build-routing`).
+
+Performance
+: [#258](https://github.com/xywei/volumential/pull/258) — reuse generated
+  kernels across calls instead of rebuilding them on every call. Both
+  wranglers built a new List 1 evaluator per call, which threw away its
+  memoized kernel, its single-table level check and its compiled program. A
+  wrangler now keeps its List 1 evaluators, keyed by everything they are built
+  from (target kernel, table shapes, `potential_kind`, `list1_extra_kwargs`),
+  and each evaluator keeps one executor per OpenCL context. The box-to-point
+  interpolation kernel of `interpolate_volume_potential` is built once per
+  dimension, order and argument dtypes, with one executor per context. The
+  fused Duffy table program no longer fixes the entry count, so it compiles
+  once per node count rather than once per entry count. On a 2013 Xeon-class
+  CPU, PoCL 7.0 with 4 compute units, against `e4cf98c`: in a 2D Laplace solve
+  at `q_order` 4 (1024 nodes, 64 leaves), List 1 on calls 2 to 5 of one
+  wrangler went from 0.06 to 0.14 s, with a program build each, to 0.004 s
+  with none, and the whole call from 0.28 to 0.37 s to 0.22 to 0.24 s; a
+  second `interpolate_volume_potential` call on 2000 targets went from 0.75 s
+  to 0.51 s (most of the rest is the area query, built per call); a second
+  fused Duffy evaluation with a new entry count went from 0.9 s to 0.1 s.
+  **What changes for existing callers:** no values change. Potentials,
+  interpolated values and table entries were bitwise identical in those runs,
+  and the new tests check the Duffy values bitwise against the program with
+  the entry count fixed. A wrangler holds at most 64 evaluators, the least
+  recently used going first; keep the wrangler between solves to benefit.
+
+Diagnostics
+: [#259](https://github.com/xywei/volumential/pull/259) — report the
+  far-field stage times of the Sumpy wrangler. With
+  `drive_volume_fmm(..., timing_data=...)`, `form_multipoles`,
+  `coarsen_multipoles`, `multipole_to_local`, `eval_multipoles`,
+  `form_locals`, `refine_locals`, `eval_locals` and the `close_p2p_*` stages
+  reported NaN, since they recorded no OpenCL events. Each of them now
+  enqueues a marker on the wrangler's queue before and after its work, and
+  `SumpyTimingFuture` takes the pair as `markers=(start, end)` and returns the
+  span between them in seconds. **What changes for existing callers:** on a
+  queue with `PROFILING_ENABLE` these stages report finite seconds. The span
+  includes the time the device waits on the host inside a stage, such as code
+  generation on a first call. Without profiling they still report NaN.
+  Collecting `timing_data` now waits for the far-field stages to finish. The
+  List 1 stage and the FMMLib wrangler are unchanged
+  ({doc}`user-guide/volume-fmm-workflow`).
+
+Infrastructure
+: [#257](https://github.com/xywei/volumential/pull/257) — key the kernel
+  cache on the code that generates the kernels, and make Volumential's cache
+  switches work. `KERNEL_VERSION` now carries a hash of the content of the
+  kernel-defining modules instead of the Git revision. A commit that touches
+  none of them keeps the cached kernels, and an uncommitted edit to one of
+  them no longer reuses stale ones. `KernelCacheWrapper` now reads
+  `volumential.CACHING_ENABLED` and `volumential.OPT_ENABLED`, which were
+  documented but never read: the cache is used only when both Volumential's
+  and sumpy's caching switches are on, kernels are optimized only when both
+  optimization switches are on, and the kernels are stored in
+  `volumential.code_cache` instead of sumpy's. The expression evaluator and
+  the box operators split their loops by the host's core count, and that
+  count is now part of their cache key, so a cache shared between hosts no
+  longer serves a kernel split for another host. **What changes for existing
+  callers:** the first run after the upgrade generates each kernel once into
+  the new cache. `VOLUMENTIAL_NO_CACHE`, `VOLUMENTIAL_NO_OPT`,
+  `set_caching_enabled`, `set_optimization_enabled` and `CacheMode` now take
+  effect; `SUMPY_NO_CACHE` and `SUMPY_NO_OPT` work as before. Computed values
+  do not change.
 
 ### October 2026
 
