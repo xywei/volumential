@@ -37,7 +37,11 @@ import loopy as lp
 import pyopencl as cl
 import pyopencl.array
 
-from volumential.kernel_cache import KernelCacheWrapper
+from volumential.kernel_cache import (
+    KernelCacheWrapper,
+    _host_cpu_count,
+    _split_over_host_cpus,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -59,16 +63,9 @@ def _box_filter_multiplier(queue, filtering, n_box_nodes: int):
     raise RuntimeError(f"Invalid filtering argument: {filtering!s}")
 
 
-def _split_over_boxes(knl, ncpus=None):
-    """Tag the box iname ``bid`` for parallel execution over *ncpus* groups."""
-    if ncpus is None:
-        import multiprocessing
-
-        ncpus = multiprocessing.cpu_count()
-
-    return lp.split_iname(
-        knl, split_iname="bid", inner_length=ncpus, inner_tag="g.0"
-    )
+# The old name of the shared split helper, whose default iname is the box
+# loop ``bid`` used here.
+_split_over_boxes = _split_over_host_cpus
 
 
 # {{{ box-specific maps
@@ -245,7 +242,7 @@ class DiscreteLegendreTransform(BoxSpecificMap):
             queue, filtering, self.degree**self.dim
         )
 
-        knl = self.get_cached_optimized_kernel()
+        knl = self.get_cached_optimized_kernel(ncpus=_host_cpu_count())
         knl_exec = knl.executor(queue.context)
 
         _evt, res = knl_exec(
@@ -373,7 +370,7 @@ class BoxSum(BoxSpecificReduction):
             queue, filtering, self.degree**self.dim
         )
 
-        knl = self.get_cached_optimized_kernel()
+        knl = self.get_cached_optimized_kernel(ncpus=_host_cpu_count())
         knl_exec = knl.executor(queue.context)
         n_boxes = traversal.target_boxes.shape[0]
 
