@@ -110,6 +110,7 @@ def test_separable_full_tables_and_partial_channel_cache(tmp_path, monkeypatch):
         cache, 2, "Helmholtz", 4, 8, **kw
     )
     assert cert["channel_builder"] == "separable"
+    assert cert["channel_builder_requested"] == "separable"
     assert cert["channel_quadrature_orders"] == {"heat": 16}
     np.testing.assert_allclose(
         full.get_entry_data_for_full_indices(np.array([0, 42, 500, 4191])),
@@ -150,9 +151,11 @@ def test_separable_full_tables_and_partial_channel_cache(tmp_path, monkeypatch):
 
     # Same cache path and physical geometry, different quadrature and records.
     _, duffy = rta.assemble_windowed_parameterized_table(
-        cache, 2, "Yukawa", 4, 1, p_star=1, root_extent=1.0
+        cache, 2, "Yukawa", 4, 1, p_star=1, root_extent=1.0,
+        channel_builder="duffy",
     )
     assert duffy["channel_builder"] == "duffy"
+    assert duffy["channel_builder_requested"] == "duffy"
     assert duffy["channel_quadrature_orders"] == {"regular": 48, "radial": 61}
     assert len(list(tmp_path.glob("*.windowed/*.npz"))) == 7
 
@@ -162,13 +165,127 @@ def test_separable_full_tables_and_partial_channel_cache(tmp_path, monkeypatch):
     [
         {"channel_builder": "other"},
         {"channel_builder": "separable", "chan_radial_order": 61},
+        {"channel_builder": "separable", "window_theta": 2.0},
     ],
 )
 def test_complete_channel_builder_rejects_incompatible_options(tmp_path, options):
-    with pytest.raises(ValueError, match="channel_builder|Duffy quadrature"):
+    with pytest.raises(
+        ValueError, match=r"channel_builder|Duffy quadrature|separable channels"
+    ):
         rta.assemble_windowed_parameterized_table(
             tmp_path / "channels", 2, "Yukawa", 4, 1, **options
         )
+    assert not (tmp_path / "channels.windowed").exists()
+
+
+def test_explicit_separable_still_refuses_high_order(tmp_path):
+    for assemble, args in (
+        (rta.assemble_windowed_parameterized_table, (2, "Yukawa", 7, 1.0)),
+        (rta.assemble_windowed_damped_table, (2, 7, 1.0)),
+    ):
+        with pytest.raises(ValueError, match="separable channels require"):
+            assemble(tmp_path / "channels", *args, channel_builder="separable")
+    assert not (tmp_path / "channels.windowed").exists()
+
+
+@pytest.mark.parametrize(
+    ("builder", "q_order", "window_theta", "orders", "expected"),
+    [
+        ("auto", 4, 16.0, (None, None), "separable"),
+        ("auto", 1, 16.0, (None, None), "separable"),
+        ("auto", 6, 4.0, (None, None), "separable"),
+        ("auto", 7, 16.0, (None, None), "duffy"),
+        ("auto", 4, 3.999, (None, None), "duffy"),
+        ("auto", 4, 2.0, (None, None), "duffy"),
+        ("auto", 4, 16.0, (48, 61), "duffy"),
+        ("auto", 4, 16.0, (48, None), "duffy"),
+        ("auto", 4, 16.0, (None, 61), "duffy"),
+        ("duffy", 4, 16.0, (None, None), "duffy"),
+        ("separable", 4, 16.0, (None, None), "separable"),
+        # an explicit builder is passed through; the assembler refuses it
+        ("separable", 7, 16.0, (None, None), "separable"),
+    ],
+)
+def test_resolve_channel_builder(builder, q_order, window_theta, orders, expected):
+    assert rta._resolve_channel_builder(
+        builder, q_order, window_theta, *orders
+    ) == expected
+
+
+def test_resolve_channel_builder_rejects_unknown_names():
+    for builder in ("other", "Auto", None):
+        with pytest.raises(ValueError, match="'auto', 'duffy' or 'separable'"):
+            rta._resolve_channel_builder(builder, 4, 16.0, None, None)
+
+
+@pytest.fixture(scope="module")
+def auto_channel_cache(tmp_path_factory):
+    # One cache for the whole module: the parameterized and damped entry
+    # points share every channel family (zeta = 1 is the Yukawa ray).
+    return tmp_path_factory.mktemp("auto-builder") / "channels.sqlite"
+
+
+def _assemble_2d_yukawa_ray(entry_point, cache, q_order, **options):
+    common = dict(root_extent=1.0, p_star=1, **options)
+    if entry_point == "parameterized":
+        return rta.assemble_windowed_parameterized_table(
+            cache, 2, "Yukawa", q_order, 1.0, **common
+        )
+    return rta.assemble_windowed_damped_table(cache, 2, q_order, 1.0, **common)
+
+
+@pytest.mark.parametrize("entry_point", ["parameterized", "damped"])
+@pytest.mark.parametrize(
+    ("q_order", "options", "builder", "quadrature"),
+    [
+        (4, {}, "separable", {"heat": 16}),
+        (7, {}, "duffy", {"regular": 48, "radial": 61}),
+        (4, {"window_theta": 2.0}, "duffy", {"regular": 48, "radial": 61}),
+        (
+            4,
+            {"chan_regular_order": 6, "chan_radial_order": 15},
+            "duffy",
+            {"regular": 6, "radial": 15},
+        ),
+    ],
+)
+def test_auto_channel_builder_is_the_default(
+    auto_channel_cache, entry_point, q_order, options, builder, quadrature
+):
+    _, cert = _assemble_2d_yukawa_ray(
+        entry_point, auto_channel_cache, q_order, **options
+    )
+    assert cert["channel_builder"] == builder
+    assert cert["channel_builder_requested"] == "auto"
+    assert cert["channel_quadrature_orders"] == quadrature
+
+
+@pytest.mark.parametrize("entry_point", ["parameterized", "damped"])
+@pytest.mark.parametrize(
+    ("options", "builder"),
+    [
+        ({}, "separable"),
+        ({"chan_regular_order": 6, "chan_radial_order": 15}, "duffy"),
+    ],
+)
+def test_auto_channel_builder_matches_the_explicit_builder(
+    auto_channel_cache, entry_point, options, builder
+):
+    auto, cert = _assemble_2d_yukawa_ray(
+        entry_point, auto_channel_cache, 4, **options
+    )
+    explicit, explicit_cert = _assemble_2d_yukawa_ray(
+        entry_point, auto_channel_cache, 4, channel_builder=builder, **options
+    )
+    assert explicit_cert["channel_builder"] == builder
+    assert explicit_cert["channel_builder_requested"] == builder
+    assert cert["channel_quadrature_orders"] == (
+        explicit_cert["channel_quadrature_orders"]
+    )
+    auto_ids, auto_values = auto.get_reduced_table_data()
+    ids, values = explicit.get_reduced_table_data()
+    np.testing.assert_array_equal(auto_ids, ids)
+    np.testing.assert_array_equal(auto_values, values)
 
 
 def test_complete_3d_separable_table_against_independent_volume_integrals(tmp_path):
