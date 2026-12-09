@@ -154,6 +154,67 @@ def test_leading_order_filtering_rejects_unsupported_dimension():
 
 # }}} End leading order filtering
 
+# {{{ deprecated box operators
+
+
+@pytest.mark.parametrize("cls_name", ["DiscreteLegendreTransform", "BoxSum"])
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_box_operator_construction_warns(cls_name, dim):
+    cls = getattr(tools, cls_name)
+    with pytest.warns(DeprecationWarning, match=f"{cls_name} is deprecated"):
+        operator = cls(dim, 3)
+    assert operator.dim == dim
+    assert operator.degree == 3
+    # The generated kernel is unchanged by the deprecation.
+    assert operator.get_cache_key() == (cls_name, f"{dim}D", "degree=3")
+
+
+def test_inverse_legendre_transform_warns_then_refuses():
+    with pytest.warns(
+        DeprecationWarning, match="InverseDiscreteLegendreTransform is deprecated"
+    ), pytest.raises(NotImplementedError, match="never implemented"):
+        tools.InverseDiscreteLegendreTransform(2, 3)
+
+
+@pytest.mark.parametrize("base_name", ["BoxSpecificMap", "BoxSpecificReduction"])
+def test_deprecated_base_warns_on_construction(base_name):
+    base = getattr(tools, base_name)
+    with pytest.warns(DeprecationWarning, match=f"{base_name} is deprecated"), \
+            pytest.raises(RuntimeError, match="should not be constructed"):
+        base()
+
+
+@pytest.mark.parametrize(
+    ("base_name", "warned_name"),
+    [
+        ("BoxSpecificMap", "BoxSpecificMap"),
+        ("BoxSpecificReduction", "BoxSpecificReduction"),
+        ("DiscreteLegendreTransform", "DiscreteLegendreTransform"),
+    ],
+)
+def test_subclassing_a_deprecated_operator_warns(base_name, warned_name):
+    base = getattr(tools, base_name)
+    with pytest.warns(DeprecationWarning, match=f"{warned_name} is deprecated"):
+        type("UserOperator", (base,), {"__module__": __name__})
+
+
+def test_deprecated_operators_import_without_warning():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        from volumential.box_operators import (  # noqa: F401
+            BoxSpecificMap,
+            BoxSpecificReduction,
+            BoxSum,
+            DiscreteLegendreTransform,
+            InverseDiscreteLegendreTransform,
+        )
+        from volumential.tools import BoxSum as ToolsBoxSum  # noqa: F401
+
+
+# }}} End deprecated box operators
+
 # {{{ scalar field expression evaluation (host-side parts)
 
 

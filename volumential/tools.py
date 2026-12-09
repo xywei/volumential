@@ -39,6 +39,9 @@ import ...`` keeps working:
   :class:`~volumential.box_operators.BoxSum` and
   :func:`~volumential.box_operators.generate_leading_order_filtering` --
   :mod:`volumential.box_operators`
+
+The box operator classes are deprecated and removed after 2027.1; see
+:mod:`volumential.box_operators`.
 """
 
 import logging

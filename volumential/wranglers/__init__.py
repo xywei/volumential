@@ -35,8 +35,9 @@ Two backends provide the far field:
   :mod:`pyfmmlib` via :mod:`boxtree.pyfmmlib_integration`, restricted to 2D/3D
   Laplace and Helmholtz but considerably faster.
 
-The remaining modules are the pieces both backends share: near-field table
-marshalling (:mod:`~volumential.wranglers.table_data`), the symmetry-orbit
+The remaining modules are the pieces both backends share: the table-driven
+List 1 dispatch (:mod:`~volumential.wranglers.list1_dispatch`), near-field
+table marshalling (:mod:`~volumential.wranglers.table_data`), the symmetry-orbit
 reconstruction used to keep reduced tables small
 (:mod:`~volumential.wranglers.arithmetic_orbits`,
 :mod:`~volumential.wranglers.orbit_generated`), the upsampled List 4 sources of

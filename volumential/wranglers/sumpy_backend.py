@@ -52,28 +52,19 @@ from volumential.expansion_wrangler_interface import (
     TreeIndependentDataForWranglerInterface,
 )
 from volumential.nearfield_potential_table import NearFieldInteractionTable
-from volumential.wranglers.arithmetic_orbits import (
-    _ARITHMETIC_RECONSTRUCTION_KINDS,
-)
-from volumential.wranglers.box_layout import (
-    _compute_box_local_ids,
-    _validate_table_box_particle_layout_cached,
-)
 from volumential.wranglers.device_arrays import _resolve_queue, inverse_id_map
 from volumential.wranglers.helmholtz_split import HelmholtzSplitCorrectionMixin
 from volumential.wranglers.kernel_symmetry import (
     _derive_source_kernels_from_target_kernels,
-    _extract_symmetry_source_direction,
     _target_kernels_include_source_derivatives,
 )
-from volumential.wranglers.list1_evaluators import get_list1_evaluator
+from volumential.wranglers.list1_dispatch import apply_list1_tables
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
 from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
 from volumential.wranglers.split_terms import (
     _format_helmholtz_split_term_key,
     _normalize_helmholtz_split_term_key,
 )
-from volumential.wranglers.table_data import _table_data_fingerprint
 from volumential.wranglers.timing import SumpyTimingFuture
 
 
@@ -1075,8 +1066,6 @@ class FPNDSumpyExpansionWrangler(
         # NOTE: mode_coefs are similar to source_weights BUT
         # do not include quadrature weights (purely function
         # expansiona coefficients)
-        queue = self.queue
-
         kname = out_kernel.__repr__()
 
         if near_field_tables is None:
@@ -1085,193 +1074,25 @@ class FPNDSumpyExpansionWrangler(
         if list1_extra_kwargs is None:
             list1_extra_kwargs = self.list1_extra_kwargs
 
-        n_tables_local = len(near_field_tables)
-        table0 = near_field_tables[0]
-        table_root_extent = table0.source_box_extent
+        table_root_extent = near_field_tables[0].source_box_extent
         table_starting_level = int(
             np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
         )
 
-        use_multilevel_tables = n_tables_local > 1
-
-        if use_multilevel_tables:
-            # this checks that the boxes at the coarsest level
-            # and allows for some round-off error
-            min_lev = np.min(self.tree.box_levels.get(queue)[target_boxes.get(queue)])
-            largest_cell_extent = self.tree.root_extent * 0.5**min_lev
-            if not table0.source_box_extent >= (largest_cell_extent - 1e-15):
-                raise RuntimeError(
-                    "Insufficient list of tables: the "
-                    "coarsest level mesh cells at level "
-                    + str(min_lev)
-                    + " are not covered."
-                )
-
-        symmetry_source_direction = _extract_symmetry_source_direction(
-            out_kernel,
-            self.source_extra_kwargs,
-            queue,
-        )
-        for table in near_field_tables:
-            table.symmetry_source_direction = symmetry_source_direction
-
-        configured_dtype = np.dtype(self.dtype)
-        if out_kernel.is_complex_valued:
-            if configured_dtype.kind == "c":
-                eval_dtype = configured_dtype
-            else:
-                eval_dtype = (
-                    np.complex64 if configured_dtype == np.float32 else np.complex128
-                )
-        elif configured_dtype.kind == "f":
-            eval_dtype = configured_dtype
-        else:
-            eval_dtype = (
-                np.float32 if configured_dtype == np.complex64 else np.float64
-            )
-
-        cache_key = (
-            kname,
-            tuple(int(np.asarray(tbl.data).ctypes.data) for tbl in near_field_tables),
-            tuple(int(np.asarray(tbl.data).size) for tbl in near_field_tables),
-            tuple(_table_data_fingerprint(tbl.data) for tbl in near_field_tables),
-            np.dtype(eval_dtype).str,
-            None
-            if symmetry_source_direction is None
-            else tuple(np.asarray(symmetry_source_direction, dtype=float).tolist()),
-        )
-        payload = self._get_cached_nearfield_payload(
-            cache_key,
-            queue,
-            table0,
-            near_field_tables,
-            eval_dtype,
-        )
-
-        base = payload["base"]
-        shift = payload["shift"]
-        case_indices_dev = payload["case_indices_dev"]
-        table_data_shapes = payload["table_data_shapes"]
-        assert table_data_shapes["n_q_points"] == len(table0.mode_normalizers)
-        reconstruction_kind = table_data_shapes.get("reconstruction_kind", "dense")
-
-        near_field = get_list1_evaluator(
+        res, evt = apply_list1_tables(
             self,
-            out_kernel,
-            table_data_shapes,
-            potential_kind=self.potential_kind,
-            extra_kwargs=list1_extra_kwargs,
-        )
-
-        table_data_combined = payload["table_data_dev"]
-        mode_nmlz_combined = payload["mode_nmlz_dev"]
-        exterior_mode_nmlz_combined = payload["exterior_mode_nmlz_dev"]
-        if reconstruction_kind in _ARITHMETIC_RECONSTRUCTION_KINDS:
-            reconstruction_kwargs = {
-                "arithmetic_case_orbit_ranks": payload[
-                    "arithmetic_case_orbit_ranks_dev"
-                ],
-                "arithmetic_case_axis_perm": payload[
-                    "arithmetic_case_axis_perm_dev"
-                ],
-                "arithmetic_case_axis_sign": payload[
-                    "arithmetic_case_axis_sign_dev"
-                ],
-                "arithmetic_case_axis_group": payload[
-                    "arithmetic_case_axis_group_dev"
-                ],
-                "arithmetic_case_value_offsets": payload[
-                    "arithmetic_case_value_offsets_dev"
-                ],
-                "arithmetic_axis_sign_power": payload[
-                    "arithmetic_axis_sign_power_dev"
-                ],
-                "arithmetic_axis_direction_signs": payload[
-                    "arithmetic_axis_direction_signs_dev"
-                ],
-                "arithmetic_direction_sign_axis": payload[
-                    "arithmetic_direction_sign_axis"
-                ],
-            }
-        elif reconstruction_kind == "generated-orbit":
-            reconstruction_kwargs = {
-                "reconstruction_qpoint_map": payload[
-                    "reconstruction_qpoint_map_dev"
-                ],
-                "reconstruction_case_map": payload["reconstruction_case_map_dev"],
-                "reconstruction_signs": payload["reconstruction_signs_dev"],
-                "reconstruction_lookup_keys": payload[
-                    "reconstruction_lookup_keys_dev"
-                ],
-                "reconstruction_lookup_values": payload[
-                    "reconstruction_lookup_values_dev"
-                ],
-                "reconstruction_sign_lookup_keys": payload[
-                    "reconstruction_sign_lookup_keys_dev"
-                ],
-                "reconstruction_sign_lookup_values": payload[
-                    "reconstruction_sign_lookup_values_dev"
-                ],
-            }
-        else:
-            reconstruction_kwargs = {
-                "mode_qpoint_map": payload["mode_qpoint_map_dev"],
-                "mode_case_map": payload["mode_case_map_dev"],
-                "mode_case_scale": payload["mode_case_scale_dev"],
-                "table_entry_ids": payload["table_entry_ids_dev"],
-                "table_entry_scales": payload["table_entry_scales_dev"],
-            }
-        particle_local_ids = _compute_box_local_ids(queue, self.tree, table0.n_q_points)
-
-        _validate_table_box_particle_layout_cached(
-            queue,
-            self.tree,
-            target_boxes,
-            neighbor_source_boxes_lists,
-            table0.n_q_points,
-            self._table_layout_validation_cache,
-        )
-
-        aligned_nboxes = self.tree.box_centers.shape[1]
-        source_counts_nonchild = np.zeros(aligned_nboxes, dtype=np.int32)
-        target_counts_nonchild = np.zeros(aligned_nboxes, dtype=np.int32)
-        source_counts_nonchild[: len(self.tree.box_target_counts_nonchild)] = (
-            self.tree.box_target_counts_nonchild.get(queue)
-        )
-        target_counts_nonchild[: len(self.tree.box_target_counts_nonchild)] = (
-            self.tree.box_target_counts_nonchild.get(queue)
-        )
-        source_counts_nonchild = cl.array.to_device(queue, source_counts_nonchild)
-        target_counts_nonchild = cl.array.to_device(queue, target_counts_nonchild)
-
-        # NOTE: box_sources for this evaluation should be "box_targets".
-        # This is due to the special features of how box-FMM works.
-
-        res, evt = near_field(
-            queue,
-            result=out_pot,
-            box_centers=self.tree.box_centers,
-            box_levels=self.tree.box_levels,
-            box_source_counts_nonchild=source_counts_nonchild,
-            box_source_starts=self.tree.box_target_starts,
-            box_target_counts_nonchild=target_counts_nonchild,
-            box_target_starts=self.tree.box_target_starts,
-            case_indices=case_indices_dev,
-            encoding_base=base,
-            encoding_shift=shift,
-            mode_nmlz_combined=mode_nmlz_combined,
-            exterior_mode_nmlz_combined=exterior_mode_nmlz_combined,
-            neighbor_source_boxes_starts=neighbor_source_boxes_starts,
-            root_extent=self.tree.root_extent,
-            neighbor_source_boxes_lists=neighbor_source_boxes_lists,
-            mode_coefs=mode_coefs,
-            source_mode_ids=particle_local_ids,
-            table_data_combined=table_data_combined,
-            target_boxes=target_boxes,
-            target_point_ids=particle_local_ids,
+            queue=self.queue,
+            tree=self.tree,
+            out_pot=out_pot,
+            out_kernel=out_kernel,
+            near_field_tables=near_field_tables,
+            list1_extra_kwargs=list1_extra_kwargs,
             table_root_extent=table_root_extent,
             table_starting_level=table_starting_level,
-            **reconstruction_kwargs,
+            target_boxes=target_boxes,
+            neighbor_source_boxes_starts=neighbor_source_boxes_starts,
+            neighbor_source_boxes_lists=neighbor_source_boxes_lists,
+            mode_coefs=mode_coefs,
         )
 
         assert res is out_pot

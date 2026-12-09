@@ -151,7 +151,7 @@ line-ending = "lf"
 "volumential/volume_fmm.py" = [
     "B009", "C408", "E501", "I001", "PLW0603", "RUF019", "RUF100", "SIM108",
 ]
-"volumential/wranglers/arithmetic_orbits.py" = ["E501", "PLW2901", "SIM108"]
+"volumential/wranglers/arithmetic_orbits.py" = ["E501"]
 "volumential/wranglers/box_layout.py" = ["E501"]
 "volumential/wranglers/fmmlib_backend.py" = ["E501", "SIM102", "SIM108", "UP031"]
 "volumential/wranglers/helmholtz_split.py" = ["E501", "SIM105"]

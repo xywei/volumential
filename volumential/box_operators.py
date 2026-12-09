@@ -26,9 +26,15 @@ A box-specific operator acts on the quadrature nodes of one leaf box at a time,
 independently of every other box.  This module owns those operators and the
 filter vectors they take; all of its public names are re-exported by
 :mod:`volumential.tools` for backwards compatibility.
+
+The operator classes are deprecated: nothing in Volumential uses them, and
+they will be removed after Volumential 2027.1.  Constructing one, or
+subclassing one of the two base classes, emits a :class:`DeprecationWarning`.
+:func:`generate_leading_order_filtering` is not deprecated.
 """
 
 import logging
+import warnings
 from typing import Any
 
 import numpy as np
@@ -45,6 +51,35 @@ from volumential.kernel_cache import (
 
 
 logger = logging.getLogger(__name__)
+
+#: The release after which the deprecated box operators are removed.
+_REMOVED_AFTER = "2027.1"
+
+
+def _warn_deprecated(name: str, stacklevel: int = 3) -> None:
+    """Warn that the box operator *name* is deprecated.
+
+    The default *stacklevel* points at the caller of the method that calls
+    this helper.
+    """
+    warnings.warn(
+        f"volumential.box_operators.{name} is deprecated: nothing in "
+        f"Volumential uses it, and it will be removed after Volumential "
+        f"{_REMOVED_AFTER}.",
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _warn_if_subclassed_outside(cls) -> None:
+    """Warn when *cls* is defined outside this module on a deprecated operator.
+
+    The warning names the nearest base defined in this module. The
+    *stacklevel* points at the class statement that defines *cls*.
+    """
+    if cls.__module__ != __name__:
+        base = next(base for base in cls.__mro__[1:] if base.__module__ == __name__)
+        _warn_deprecated(base.__name__, stacklevel=4)
 
 
 def _box_filter_multiplier(queue, filtering, n_box_nodes: int):
@@ -76,7 +111,19 @@ class BoxSpecificMap(KernelCacheWrapper):
     Box-specific transform that maps between datum defined on quadrature
     nodes. Being box-specific means that the transform for each box is
     independent from the rest of the boxes.
+
+    .. deprecated:: 2026.1
+        Nothing in Volumential uses the box-specific maps; this base class is
+        removed after 2027.1.
     """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        _warn_if_subclassed_outside(cls)
+
+    def __init__(self) -> None:
+        _warn_deprecated(type(self).__name__)
+        super().__init__()
 
 
 # {{{ discrete Legendre transform
@@ -88,6 +135,10 @@ class DiscreteLegendreTransform(BoxSpecificMap):
     for all cells (leaf boxes of a boxtree Tree object).
     It is assumed that the traversal is built over a tree where the
     sources and targets coincide.
+
+    .. deprecated:: 2026.1
+        Nothing in Volumential uses this transform, and no test runs it; it is
+        removed after 2027.1.
     """
 
     def __init__(self, dim, degree):
@@ -95,6 +146,7 @@ class DiscreteLegendreTransform(BoxSpecificMap):
         :arg dim
         :arg degree Number of nodes in each axis direction.
         """
+        _warn_deprecated("DiscreteLegendreTransform")
         assert dim > 0
         self.dim = dim
         assert degree > 0
@@ -274,7 +326,17 @@ class InverseDiscreteLegendreTransform(BoxSpecificMap):
     """
     Box-specific transform that maps box-local modal coefficients
     to nodal values. Inverse of :class:`DiscreteLegendreTransform`.
+
+    .. deprecated:: 2026.1
+        This transform was never implemented. Constructing it warns, then
+        raises :class:`NotImplementedError`; the name is removed after 2027.1.
     """
+
+    def __init__(self, *args, **kwargs):
+        _warn_deprecated("InverseDiscreteLegendreTransform")
+        raise NotImplementedError(
+            "InverseDiscreteLegendreTransform was never implemented"
+        )
 
 
 # }}} End inverse discrete Legendre transform
@@ -290,7 +352,19 @@ class BoxSpecificReduction(KernelCacheWrapper):
     on the quadrature nodes to a scalar.
     Being box-specific means that the reductions for each box is
     independent from the rest of the boxes.
+
+    .. deprecated:: 2026.1
+        Nothing in Volumential uses the box-specific reductions; this base
+        class is removed after 2027.1.
     """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        _warn_if_subclassed_outside(cls)
+
+    def __init__(self) -> None:
+        _warn_deprecated(type(self).__name__)
+        super().__init__()
 
 
 # {{{ sum
@@ -299,6 +373,10 @@ class BoxSpecificReduction(KernelCacheWrapper):
 class BoxSum(BoxSpecificReduction):
     """
     Adds up nodal values within each box.
+
+    .. deprecated:: 2026.1
+        Nothing in Volumential uses this reduction, and no test runs it; it is
+        removed after 2027.1.
     """
 
     def __init__(self, dim, degree):
@@ -306,6 +384,7 @@ class BoxSum(BoxSpecificReduction):
         :arg dim
         :arg degree Number of nodes in each axis direction.
         """
+        _warn_deprecated("BoxSum")
         assert dim > 0
         self.dim = dim
         assert degree > 0

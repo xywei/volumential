@@ -95,7 +95,14 @@ Support modules
 modules: the :mod:`loopy` kernel cache wrapper
 (:mod:`volumential.kernel_cache`), scalar-field expression evaluation
 (:mod:`volumential.expression_eval`) and the box-specific operators
-(:mod:`volumential.box_operators`).  :mod:`volumential.lagrange` holds the
+(:mod:`volumential.box_operators`).  The box-specific operator classes
+(:class:`~volumential.box_operators.DiscreteLegendreTransform`,
+:class:`~volumential.box_operators.InverseDiscreteLegendreTransform`,
+:class:`~volumential.box_operators.BoxSum` and their bases) are deprecated:
+nothing in Volumential uses them, constructing one emits a
+:class:`DeprecationWarning`, and they are removed after 2027.1.
+:func:`~volumential.box_operators.generate_leading_order_filtering` stays.
+:mod:`volumential.lagrange` holds the
 barycentric Lagrange weights, and :mod:`volumential.opcounters` the explicit
 operation counters and the build-routing readout that timing runs report.
 

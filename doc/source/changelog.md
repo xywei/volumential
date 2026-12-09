@@ -126,6 +126,46 @@ Infrastructure
   effect; `SUMPY_NO_CACHE` and `SUMPY_NO_OPT` work as before. Computed values
   do not change.
 
+Maintenance
+: [#262](https://github.com/xywei/volumential/pull/262) — remove duplicated
+  host code. `volumential.wranglers.arithmetic_orbits` imports its eight
+  index-arithmetic helpers from {mod}`volumential.orbit_arithmetic` instead of
+  keeping a second copy of them. A new test runs the removed copies against
+  the library over every entry of small 2D and 3D tables. The two wranglers'
+  `eval_direct_single_out_kernel` methods share one List 1 body,
+  `volumential.wranglers.list1_dispatch.apply_list1_tables`; each keeps its
+  signature and its own steps before and after it, and the shared body uses
+  the List 1 evaluators the wrangler keeps. `volumential.list1` uses
+  the array-layout cache token of `volumential.wranglers.box_layout` instead
+  of its own copy; the token includes the queue only when one is passed. The
+  List 4 upsampling rule and the basis L1 norms of the RKE table assembly
+  evaluate Lagrange polynomials through the barycentric helpers of
+  `volumential.wranglers.barycentric` and {mod}`volumential.lagrange`
+  instead of their own product formula.
+  **What changes for existing callers:** every name stays importable from
+  where it was. The List 4 upsampling matrix and the RKE basis norms change
+  in the last digits only: they agree with the former product formula to
+  1e-13 relative for orders 1 to 8. Nothing else changes value.
+
+Deprecations
+: [#262](https://github.com/xywei/volumential/pull/262) — deprecate the
+  box-specific operator classes of {mod}`volumential.box_operators`:
+  `DiscreteLegendreTransform`, `BoxSum`, the empty
+  `InverseDiscreteLegendreTransform` and their bases `BoxSpecificMap` and
+  `BoxSpecificReduction`. Nothing in Volumential uses them, and no test ran
+  `DiscreteLegendreTransform` or `BoxSum`. They are removed after 2027.1.
+  **What changes for existing callers:** the names stay importable from
+  `volumential.box_operators` and `volumential.tools`, and importing them is
+  silent. Constructing one, or subclassing one, emits a `DeprecationWarning`.
+  `DiscreteLegendreTransform` and `BoxSum` are otherwise unchanged.
+  `InverseDiscreteLegendreTransform` was never implemented. Constructing it
+  now warns and raises `NotImplementedError`, a subclass of `RuntimeError`.
+  A call without arguments raised `RuntimeError` before, so a handler for it
+  still catches the error. A call with arguments, such as
+  `InverseDiscreteLegendreTransform(2, 3)`, raised `TypeError` at argument
+  binding before; a `TypeError` handler no longer catches it.
+  `generate_leading_order_filtering` is not deprecated.
+
 ### October 2026
 
 Tables and numerics
