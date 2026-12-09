@@ -158,9 +158,12 @@ Deprecations
   `volumential.box_operators` and `volumential.tools`, and importing them is
   silent. Constructing one, or subclassing one, emits a `DeprecationWarning`.
   `DiscreteLegendreTransform` and `BoxSum` are otherwise unchanged.
-  `InverseDiscreteLegendreTransform` was never implemented: constructing it
-  raised `RuntimeError` and now raises `NotImplementedError`, a subclass of
-  it, so existing handlers still catch it.
+  `InverseDiscreteLegendreTransform` was never implemented. Constructing it
+  now warns and raises `NotImplementedError`, a subclass of `RuntimeError`.
+  A call without arguments raised `RuntimeError` before, so a handler for it
+  still catches the error. A call with arguments, such as
+  `InverseDiscreteLegendreTransform(2, 3)`, raised `TypeError` at argument
+  binding before; a `TypeError` handler no longer catches it.
   `generate_leading_order_filtering` is not deprecated.
 
 ### October 2026
