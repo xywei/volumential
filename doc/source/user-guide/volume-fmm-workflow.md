@@ -293,6 +293,14 @@ therefore has to separate first-call from warm seconds and say which device
 class it ran on — {doc}`../benchmarks/index` is the rest of what it has to
 record.
 
+For repeated solves, keep the wrangler. It holds its List 1 evaluators, and
+with them the generated kernel and the compiled program, so a second
+`drive_volume_fmm` call on the same wrangler generates and compiles nothing for
+List 1; a new wrangler starts over. The box-to-point interpolation kernel of
+`interpolate_volume_potential` is shared by every call in the process, and a
+table build compiles its Duffy program once per node count, whatever the
+number of entries it evaluates.
+
 ### Extent-aware close interactions
 
 With a boxtree traversal built using finite target radii,
