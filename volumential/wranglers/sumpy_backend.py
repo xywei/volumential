@@ -993,6 +993,23 @@ class FPNDSumpyExpansionWrangler(
 
     # }}} End data vector utilities
 
+    # {{{ stage timing
+
+    def _start_stage_timing(self):
+        """Enqueue the marker that opens a far-field stage's timing span.
+
+        The marker goes on :attr:`queue`, the queue of the array context the
+        sumpy stages run on (see ``_for_queue``).
+        """
+        return cl.enqueue_marker(self.queue)
+
+    def _stage_timing(self, start_marker) -> SumpyTimingFuture:
+        """Close the span opened by *start_marker* and return its future."""
+        end_marker = cl.enqueue_marker(self.queue)
+        return SumpyTimingFuture(self.queue, [], markers=(start_marker, end_marker))
+
+    # }}} End stage timing
+
     # {{{ formation & coarsening of multipoles
 
     def form_multipoles(
@@ -1002,10 +1019,11 @@ class FPNDSumpyExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """P2M: form multipole expansions in *source_boxes*."""
+        timing_start = self._start_stage_timing()
         mpoles = SumpyExpansionWrangler.form_multipoles(
             self, self._actx, level_start_source_box_nrs, source_boxes, src_weights
         )
-        return mpoles, SumpyTimingFuture(self.queue, [])
+        return mpoles, self._stage_timing(timing_start)
 
     def coarsen_multipoles(
         self,
@@ -1014,6 +1032,7 @@ class FPNDSumpyExpansionWrangler(
         mpoles: FMMArray,
     ) -> StageResult:
         """M2M: accumulate child multipole expansions into their parents."""
+        timing_start = self._start_stage_timing()
         mpoles = SumpyExpansionWrangler.coarsen_multipoles(
             self,
             self._actx,
@@ -1021,7 +1040,7 @@ class FPNDSumpyExpansionWrangler(
             source_parent_boxes,
             mpoles,
         )
-        return mpoles, SumpyTimingFuture(self.queue, [])
+        return mpoles, self._stage_timing(timing_start)
 
     # }}} End formation & coarsening of multipoles
 
@@ -1124,6 +1143,7 @@ class FPNDSumpyExpansionWrangler(
         mpole_exps: FMMArray,
     ) -> StageResult:
         """M2L: translate list-2 multipole expansions into local expansions."""
+        timing_start = self._start_stage_timing()
         local_exps = SumpyExpansionWrangler.multipole_to_local(
             self,
             self._actx,
@@ -1133,7 +1153,7 @@ class FPNDSumpyExpansionWrangler(
             src_box_lists,
             mpole_exps,
         )
-        return local_exps, SumpyTimingFuture(self.queue, [])
+        return local_exps, self._stage_timing(timing_start)
 
     def eval_multipoles(
         self,
@@ -1142,6 +1162,7 @@ class FPNDSumpyExpansionWrangler(
         mpole_exps: FMMArray,
     ) -> StageResult:
         """M2P: evaluate list-3 multipole expansions at the targets."""
+        timing_start = self._start_stage_timing()
         pot = SumpyExpansionWrangler.eval_multipoles(
             self,
             self._actx,
@@ -1149,7 +1170,7 @@ class FPNDSumpyExpansionWrangler(
             source_boxes_by_level,
             mpole_exps,
         )
-        return pot, SumpyTimingFuture(self.queue, [])
+        return pot, self._stage_timing(timing_start)
 
     def form_locals(
         self,
@@ -1162,8 +1183,10 @@ class FPNDSumpyExpansionWrangler(
         """P2L: form local expansions from the list-4 sources.
 
         The sources are upsampled first unless ``list4_upsampling`` is 1 (see
-        the constructor).
+        the constructor). The stage's timing span covers the upsampling too.
         """
+        timing_start = self._start_stage_timing()
+
         def gather_coordinates(sources, indices):
             gather = cl.array.to_device(self.queue, indices.reshape(-1))
             return np.stack([
@@ -1184,7 +1207,7 @@ class FPNDSumpyExpansionWrangler(
                 lists,
                 src_weights,
             )
-            return local_exps, SumpyTimingFuture(self.queue, [])
+            return local_exps, self._stage_timing(timing_start)
 
         if self.list4_precompute:
             from volumential.wranglers.list4_geometry import (
@@ -1206,7 +1229,7 @@ class FPNDSumpyExpansionWrangler(
                 self._list4_geometry_cache = arrays, groups
             weights, = src_weights
             result = apply_geometry_groups(self, self._list4_geometry_cache[1], weights)
-            return result, SumpyTimingFuture(self.queue, [])
+            return result, self._stage_timing(timing_start)
 
         device = self._list4_upsampled_device
         if device is None or device[0] is not upsampled:
@@ -1272,7 +1295,7 @@ class FPNDSumpyExpansionWrangler(
             )
             assert result is target_local_exps_view
 
-        return local_exps, SumpyTimingFuture(self.queue, [])
+        return local_exps, self._stage_timing(timing_start)
 
     def refine_locals(
         self,
@@ -1281,6 +1304,7 @@ class FPNDSumpyExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2L: push each parent's local expansion down to its children."""
+        timing_start = self._start_stage_timing()
         local_exps = SumpyExpansionWrangler.refine_locals(
             self,
             self._actx,
@@ -1288,7 +1312,7 @@ class FPNDSumpyExpansionWrangler(
             target_or_target_parent_boxes,
             local_exps,
         )
-        return local_exps, SumpyTimingFuture(self.queue, [])
+        return local_exps, self._stage_timing(timing_start)
 
     def eval_locals(
         self,
@@ -1297,10 +1321,11 @@ class FPNDSumpyExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2P: evaluate local expansions at the targets."""
+        timing_start = self._start_stage_timing()
         pot = SumpyExpansionWrangler.eval_locals(
             self, self._actx, level_start_target_box_nrs, target_boxes, local_exps
         )
-        return pot, SumpyTimingFuture(self.queue, [])
+        return pot, self._stage_timing(timing_start)
 
     # }}} End downward pass of fmm
 
@@ -1314,6 +1339,7 @@ class FPNDSumpyExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """Near-field stage done as a plain P2P, bypassing the tables."""
+        timing_start = self._start_stage_timing()
         pot = self.output_zeros(self._actx)
 
         kwargs = dict(self.extra_kwargs)
@@ -1343,7 +1369,7 @@ class FPNDSumpyExpansionWrangler(
         for pot_i, pot_res_i in zip(pot, pot_res, strict=True):
             assert pot_i is pot_res_i
 
-        return pot, SumpyTimingFuture(self.queue, [])
+        return pot, self._stage_timing(timing_start)
 
     # }}} End direct evaluation of p2p interactions
 

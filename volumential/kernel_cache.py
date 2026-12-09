@@ -36,6 +36,37 @@ from pytools import memoize_method
 logger = logging.getLogger(__name__)
 
 
+def _host_cpu_count() -> int:
+    """Return the number of logical cores of this host.
+
+    Kernels split over host cores take this number as ``ncpus``. Callers
+    resolve it before asking for a kernel and pass it on, so that it is part
+    of the kernel's cache key.
+    """
+    import multiprocessing
+
+    # NOTE: this counts logical cores, which may give suboptimal performance.
+    return multiprocessing.cpu_count()
+
+
+def _split_over_host_cpus(knl, ncpus=None, iname="bid"):
+    """Split *iname* of *knl* into chunks of *ncpus* iterations.
+
+    The inner loop of each chunk is tagged ``g.0``. *ncpus* defaults to
+    ``_host_cpu_count()``; pass it explicitly when the kernel is cached, so
+    the cache key records it. The default *iname* ``"bid"`` is the box loop
+    of the box-specific operators.
+    """
+    import loopy as lp
+
+    if ncpus is None:
+        ncpus = _host_cpu_count()
+
+    return lp.split_iname(
+        knl, split_iname=iname, inner_length=ncpus, inner_tag="g.0"
+    )
+
+
 class KernelCacheWrapper:
     """Mix-in providing a disk-cached :mod:`loopy` kernel.
 
@@ -64,11 +95,29 @@ class KernelCacheWrapper:
 
     @memoize_method
     def get_cached_optimized_kernel(self, **kwargs):
-        """Return the kernel for *kwargs*, using the on-disk code cache."""
-        from sumpy import CACHING_ENABLED, OPT_ENABLED, code_cache
+        """Return the kernel for *kwargs*, using the on-disk code cache.
+
+        *kwargs* are passed to :meth:`get_optimized_kernel` and are part of
+        the cache key. The disk cache is used only when both
+        :data:`volumential.CACHING_ENABLED` and sumpy's ``CACHING_ENABLED``
+        are on, and the kernel is optimized only when both
+        :data:`volumential.OPT_ENABLED` and sumpy's ``OPT_ENABLED`` are on;
+        otherwise :meth:`get_kernel` is used. Kernels are stored in
+        :data:`volumential.code_cache`. The switches are read when an object
+        first builds the kernel for *kwargs*; it keeps that kernel in memory
+        for later calls.
+        """
+        # Imported here: the package imports modules that import this one.
+        import sumpy
+
+        import volumential
+
+        caching_enabled = bool(volumential.CACHING_ENABLED and sumpy.CACHING_ENABLED)
+        opt_enabled = bool(volumential.OPT_ENABLED and sumpy.OPT_ENABLED)
+        code_cache = volumential.code_cache
 
         cache_key = None
-        if CACHING_ENABLED:
+        if caching_enabled:
             import loopy.version
             from sumpy.version import KERNEL_VERSION as SUMPY_KERNEL_VERSION
 
@@ -80,7 +129,7 @@ class KernelCacheWrapper:
                 + (loopy.version.DATA_MODEL_VERSION,)
                 + (SUMPY_KERNEL_VERSION,)
                 + (KERNEL_VERSION,)
-                + (OPT_ENABLED,)
+                + (opt_enabled,)
             )
 
             try:
@@ -95,12 +144,12 @@ class KernelCacheWrapper:
         from pytools import MinRecursionLimit
 
         with MinRecursionLimit(3000):
-            if OPT_ENABLED:
+            if opt_enabled:
                 knl = self.get_optimized_kernel(**kwargs)
             else:
                 knl = self.get_kernel()
 
-        if CACHING_ENABLED:
+        if caching_enabled:
             code_cache.store_if_not_present(cache_key, knl)
 
         return knl

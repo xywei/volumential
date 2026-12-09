@@ -35,12 +35,14 @@ from pathlib import Path
 
 
 def _fallback_kernel_revision() -> str:
-    """Return a deterministic fingerprint for cache invalidation.
+    """Return a fingerprint of the modules that define generated kernels.
 
-    Built artifacts installed outside of a git checkout do not carry a runtime
-    revision from :func:`pytools.find_module_git_revision`. When that happens,
-    derive a revision-like token from a stable subset of source files so cached
-    kernels do not silently reuse stale binaries across upgrades.
+    This is the revision in :data:`KERNEL_VERSION`. It hashes the content of
+    the kernel-defining modules, so it moves exactly when one of them
+    changes: a commit that touches none of them keeps the cached kernels, and
+    an uncommitted edit to one of them invalidates them. The name and the
+    ``nogit-`` prefix are historical; the token used to be only the fallback
+    for installs outside a Git checkout.
     """
     source_root = Path(__file__).resolve().parent
     fingerprint = blake2b(digest_size=12)
@@ -80,6 +82,12 @@ def _fallback_kernel_revision() -> str:
 
 
 def _resolve_git_revision() -> str | None:
+    """Return the Git revision of the source tree.
+
+    Outside a Git checkout, return ``_fallback_kernel_revision()`` instead.
+    Kept for diagnostics only: :data:`KERNEL_VERSION` does not use it, since a
+    commit that touches no kernel code must not invalidate the kernel cache.
+    """
     if os.environ.get("AKPYTHON_EXEC_FROM_WITHIN_WITHIN_SETUP_PY") is not None:
         # We're just being exec'd by setup.py. We can't import anything.
         return None
@@ -95,6 +103,7 @@ def _resolve_git_revision() -> str | None:
     return _fallback_kernel_revision()
 
 
+# The source revision, for diagnostics; not part of KERNEL_VERSION.
 _git_rev = _resolve_git_revision()
 
 # }}}
@@ -117,8 +126,11 @@ VERSION_STATUS = ""
 VERSION_TEXT = ".".join(str(i) for i in VERSION) + VERSION_STATUS
 
 #: Revision token mixed into generated-kernel cache keys, so that cached
-#: :mod:`loopy` binaries are not reused across source changes.
-KERNEL_VERSION = (VERSION, _git_rev, 0)
+#: :mod:`loopy` kernels are not reused across changes to the code that
+#: generates them. Its middle entry is a fingerprint of the content of the
+#: kernel-defining modules (``nogit-<hex>``), not the Git revision, so a
+#: commit that touches none of those modules keeps the cache.
+KERNEL_VERSION = (VERSION, _fallback_kernel_revision(), 0)
 
 #: The :mod:`loopy` language version the generated kernels are written in.
 LOOPY_LANG_VERSION = (2018, 2)

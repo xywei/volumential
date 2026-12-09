@@ -162,6 +162,12 @@ _CHANNEL_REGULAR_ORDER_2D = 48
 _CHANNEL_REGULAR_ORDER_3D = 20
 _CHANNEL_RADIAL_ORDER = 61
 
+# Limits of the separable channel builder (those of
+# :func:`volumential.windowed_entry.separable_windowed_channel_entries`):
+# ``channel_builder="auto"`` uses it inside them and Duffy outside.
+_SEPARABLE_MAX_Q_ORDER = 6
+_SEPARABLE_MIN_WINDOW_THETA = 4.0
+
 
 def _require_integer(
     name: str, value: Any, *, minimum: int | None = None
@@ -2200,6 +2206,38 @@ def _recombine_windowed_channels(
     return values, per_channel_peak
 
 
+def _resolve_channel_builder(
+    channel_builder: str,
+    q_order: int,
+    window_theta: float,
+    chan_regular_order: int | None,
+    chan_radial_order: int | None,
+) -> str:
+    """Resolve a requested channel builder to ``"duffy"`` or ``"separable"``.
+
+    ``"auto"`` selects ``"separable"`` when ``q_order <= 6``,
+    ``window_theta >= 4`` and no Duffy quadrature order is given, and
+    ``"duffy"`` otherwise, so a declaration the separable builder does not
+    support uses the Duffy builder without a switch. ``"duffy"`` and
+    ``"separable"`` are returned unchanged; the assembler still refuses an
+    explicit ``"separable"`` outside its limits.
+    """
+    if channel_builder == "auto":
+        if (
+            q_order <= _SEPARABLE_MAX_Q_ORDER
+            and window_theta >= _SEPARABLE_MIN_WINDOW_THETA
+            and chan_regular_order is None
+            and chan_radial_order is None
+        ):
+            return "separable"
+        return "duffy"
+    if channel_builder in ("duffy", "separable"):
+        return channel_builder
+    raise ValueError(
+        "channel_builder must be 'auto', 'duffy' or 'separable'"
+    )
+
+
 def _windowed_coefficient_bound(
     zeta: complex, window_scale: float, p_star: int
 ) -> float:
@@ -2228,7 +2266,7 @@ def _assemble_windowed_for_zeta(
     chan_regular_order: int | None = None,
     chan_radial_order: int | None = None,
     force_channel_recompute: bool = False,
-    channel_builder: str = "duffy",
+    channel_builder: str = "auto",
     result_dtype: Any = np.complex128,
 ) -> _AssemblyResult:
     """Windowed assembly at an explicit squared-frequency parameter ``zeta``
@@ -2253,13 +2291,24 @@ def _assemble_windowed_for_zeta(
         raise ValueError("zeta must be finite")
     if zeta == 0.0:
         raise ValueError("zeta must be nonzero")
+    channel_builder_requested = channel_builder
+    channel_builder = _resolve_channel_builder(
+        channel_builder,
+        q_order,
+        window_theta,
+        chan_regular_order,
+        chan_radial_order,
+    )
     if channel_builder == "duffy":
         chan_regular_order, chan_radial_order = _resolve_channel_orders(
             dim, chan_regular_order, chan_radial_order
         )
         quadrature = {"regular": chan_regular_order, "radial": chan_radial_order}
-    elif channel_builder == "separable":
-        if q_order > 6 or window_theta < 4:
+    else:
+        if (
+            q_order > _SEPARABLE_MAX_Q_ORDER
+            or window_theta < _SEPARABLE_MIN_WINDOW_THETA
+        ):
             raise ValueError(
                 "separable channels require q_order<=6 and window_theta>=4"
             )
@@ -2268,8 +2317,6 @@ def _assemble_windowed_for_zeta(
                 "Duffy quadrature orders do not apply to separable channels"
             )
         quadrature = {"heat": 16}
-    else:
-        raise ValueError("channel_builder must be 'duffy' or 'separable'")
 
     box_extent = float(root_extent) * 0.5**source_box_level
     _require_o1_box_extent(box_extent)
@@ -2399,6 +2446,7 @@ def _assemble_windowed_for_zeta(
         "truncation_tail_bound": 0.0,
         "assembled_max_abs_imag": max_imag,
         "channel_builder": channel_builder,
+        "channel_builder_requested": channel_builder_requested,
         "channel_quadrature_orders": quadrature,
     }
     return result, certificate
@@ -2473,7 +2521,7 @@ def assemble_windowed_parameterized_table(
     chan_regular_order: int | None = None,
     chan_radial_order: int | None = None,
     force_channel_recompute: bool = False,
-    channel_builder: str = "duffy",
+    channel_builder: str = "auto",
 ) -> _AssemblyResult:
     """Assemble a fixed-parameter near-field table from windowed channels.
 
@@ -2488,15 +2536,24 @@ def assemble_windowed_parameterized_table(
         ceil(1.25 window_theta) + 8)`` — a Nyquist-style term for the kernel
         oscillation plus a declaration-scaled term for the windowed-channel
         transition features (width ``b/Theta``) inside the remainder.
-    :arg channel_builder: ``"duffy"`` (default) or ``"separable"`` for joint
-        face-graded heat quadrature in 2D or 3D. Separable channels use their own
-        cache identity and report their heat order in the certificate.
+    :arg channel_builder: ``"auto"`` (default), ``"separable"`` or
+        ``"duffy"``. ``"separable"`` builds the channel family jointly by
+        face-graded heat quadrature in 2D or 3D and supports ``q_order <= 6``
+        and ``window_theta >= 4``; ``"duffy"`` builds each channel by Duffy
+        quadrature at ``chan_regular_order`` / ``chan_radial_order``.
+        ``"auto"`` selects ``"separable"`` inside its limits when neither
+        Duffy order is given, and ``"duffy"`` otherwise. The two builders
+        use separate cache identities. The certificate records the builder
+        used in ``channel_builder``, the requested value in
+        ``channel_builder_requested``, and the quadrature orders in
+        ``channel_quadrature_orders``.
     :arg chan_regular_order: angular (2D) / tail (3D) Gauss order of the
-        one-time singular channel quadrature; ``None`` selects the tested
-        per-dimension default (48 in 2D — the high-aspect Duffy triangles of
-        edge-adjacent 2D interpolation nodes converge slowly in this order —
-        and 20 in 3D).  ``chan_radial_order`` (radial tanh-sinh order)
-        defaults to 61 in both dimensions.
+        one-time singular Duffy channel quadrature; ``None`` selects the
+        tested per-dimension default (48 in 2D — the high-aspect Duffy
+        triangles of edge-adjacent 2D interpolation nodes converge slowly in
+        this order — and 20 in 3D).  ``chan_radial_order`` (radial tanh-sinh
+        order) defaults to 61 in both dimensions.  Giving either order makes
+        ``"auto"`` select the Duffy builder.
     :returns: ``(table, certificate)`` with ``table`` a
         :class:`~volumential.nearfield_potential_table.\
 NearFieldInteractionTable`
@@ -2617,7 +2674,7 @@ def assemble_windowed_damped_table(
     chan_regular_order: int | None = None,
     chan_radial_order: int | None = None,
     force_channel_recompute: bool = False,
-    channel_builder: str = "duffy",
+    channel_builder: str = "auto",
 ) -> _AssemblyResult:
     """Assemble a fixed-parameter table at a damped complex frequency.
 
@@ -2631,8 +2688,9 @@ def assemble_windowed_damped_table(
     ``kernel_type="Yukawa"`` and the negative ray (``zeta < 0``) the
     outgoing Helmholtz assembly, both through the identical channel family
     (the channels are real and depend only on the declaration ``Theta``).
-    ``zeta = 0`` is rejected. The optional ``channel_builder`` selects the
-    same channel family and cache as the real-parameter entry point.
+    ``zeta = 0`` is rejected. ``channel_builder`` (default ``"auto"``)
+    resolves exactly as in :func:`assemble_windowed_parameterized_table`
+    and selects the same channel family and cache.
 
     :returns: ``(table, certificate)`` with a complex128 table; the
         certificate additionally records ``zeta_phase_fraction``
