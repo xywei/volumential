@@ -86,9 +86,18 @@ DUFFY_BUILD_ROUTINGS = (
 #:    (`#180 <https://github.com/xywei/volumential/issues/180>`__). Before,
 #:    it cast every integrand value to ``float``, so a complex 2D table built
 #:    by the scalar builder held only the real part.
+#: 2. The node set of the ``"tanh-sinh"`` radial rule is the whole
+#:    :mod:`mpmath` tanh-sinh rule of its level, weighted by its step.
+#:    Before, it was only the nodes that level adds to the one below, with
+#:    weights that left out the step, so they summed to ``2**(level - 1)``
+#:    (2048 at the default ``radial_quad_order`` of 61) instead of 1.  Every
+#:    table built from that node set was wrong: a batched build in any
+#:    dimension, and a scalar build in 1D or 3D.  The 2D scalar builder
+#:    integrates ``"tanh-sinh"`` with ``mpmath.quadts`` and was right, and
+#:    the default ``"tanh-sinh-fast"`` rule was never affected.
 #:
 #: A payload cached before revisions were recorded has none.
-DUFFY_BUILDER_REVISION = 1
+DUFFY_BUILDER_REVISION = 2
 
 
 def _duffy_fallback_is_disabled():
