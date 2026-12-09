@@ -8280,3 +8280,153 @@ def test_sumpy_timing_reports_opencl_command_duration(ctx_factory, profiled):
     else:
         assert np.isnan(seconds)
     assert event.command_execution_status == cl.command_execution_status.COMPLETE
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_sumpy_timing_reports_marker_span(ctx_factory, profiled):
+    from volumential.wranglers.timing import SumpyTimingFuture
+
+    ctx = ctx_factory()
+    flags = cl.command_queue_properties.PROFILING_ENABLE if profiled else 0
+    queue = cl.CommandQueue(ctx, properties=flags)
+    nbytes = 1 << 20
+    buffer = cl.Buffer(ctx, cl.mem_flags.READ_WRITE, size=nbytes)
+    start = cl.enqueue_marker(queue)
+    fills = [
+        cl.enqueue_fill_buffer(queue, buffer, np.uint32(value), 0, nbytes)
+        for value in range(3)
+    ]
+    end = cl.enqueue_marker(queue)
+    seconds = SumpyTimingFuture(queue, [], markers=(start, end))()
+    assert end.command_execution_status == cl.command_execution_status.COMPLETE
+    if not profiled:
+        assert np.isnan(seconds)
+        return
+
+    assert seconds == pytest.approx((end.profile.end - start.profile.start)*1e-9)
+    # On an in-order queue the commands between the markers run inside the span.
+    for fill in fills:
+        assert start.profile.start <= fill.profile.start
+        assert fill.profile.end <= end.profile.end
+    assert seconds >= 1e-9*sum(fill.profile.end - fill.profile.start for fill in fills)
+
+
+@pytest.mark.skipif(
+    mg.provider != "meshgen_boxtree",
+    reason="Adaptive mesh module is not available",
+)
+@pytest.mark.parametrize("profiled", [False, True])
+def test_volume_fmm_far_field_stage_timing(ctx_factory, tmp_path, profiled):
+    """Every far-field stage of the Sumpy wrangler reports its time.
+
+    The tree is graded, so lists 3 and 4 are not empty and ``eval_multipoles``
+    and ``form_locals`` do work. With profiling each stage gives a finite,
+    non-negative span; the spans lie one after another on the queue, so they
+    add up to no more than the wall time of the solve. Without profiling every
+    stage reports NaN.
+    """
+    import time
+
+    from sumpy.expansion import DefaultExpansionFactory
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.expansion_wrangler_fpnd import (
+        FPNDExpansionWrangler,
+        FPNDTreeIndependentDataForWrangler,
+    )
+    from volumential.volume_fmm import drive_volume_fmm
+
+    ctx = ctx_factory()
+    flags = cl.command_queue_properties.PROFILING_ENABLE if profiled else 0
+    queue = cl.CommandQueue(ctx, properties=flags)
+
+    dim = 2
+    q_order = 2
+    lower, upper = -0.5, 0.5
+
+    # 8 x 8 leaves, then one pass that refines every leaf closer than 0.1 to
+    # a point; keeping the tree 2:1 balanced grades the transition.
+    center = np.array([0.1, 0.07])
+    mesh = mg.MeshGen2D(q_order, 4, lower, upper, queue=queue)
+    half_sides = 0.5 * np.sqrt(mesh.get_cell_measures())
+    gaps = np.maximum(
+        np.abs(mesh.get_cell_centers() - center) - half_sides[:, None], 0
+    )
+    refine_flags = np.zeros(mesh.boxtree.nboxes, dtype=bool)
+    refine_flags[mesh.boxtree.active_boxes.get()[np.hypot(*gaps.T) < 0.1]] = True
+    mesh.boxtree.refine_and_coarsen(
+        refine_flags=refine_flags,
+        coarsen_flags=np.zeros_like(refine_flags),
+    )
+    assert len(np.unique(mesh._leaf_levels())) > 1
+
+    nodes = np.ascontiguousarray(mesh.get_q_points().T)
+    _, q_weights, tree, trav = mg.build_geometry_info(
+        ctx,
+        queue,
+        dim,
+        q_order,
+        mesh,
+        bbox=np.array([[lower, upper]] * dim),
+    )
+
+    def to_host(ary):
+        return ary.get(queue) if isinstance(ary, cl.array.Array) else np.asarray(ary)
+
+    assert sum(len(to_host(lev.lists)) for lev in trav.from_sep_smaller_by_level) > 0
+    assert len(to_host(trav.from_sep_bigger_lists)) > 0
+
+    knl = LaplaceKernel(dim)
+    expn_factory = DefaultExpansionFactory()
+    tree_indep = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(expn_factory.get_multipole_expansion_class(knl), knl),
+        partial(expn_factory.get_local_expansion_class(knl), knl),
+        [knl],
+        exclude_self=True,
+    )
+    wrangler = FPNDExpansionWrangler(
+        tree_indep=tree_indep,
+        queue=queue,
+        traversal=trav,
+        near_field_table=_get_laplace_2d_table(
+            queue, tmp_path / "nft-laplace2d-timing.sqlite", q_order
+        ),
+        dtype=np.float64,
+        fmm_level_to_order=lambda kernel, kernel_args, tree, lev: 4,
+        quad_order=q_order,
+        self_extra_kwargs={
+            "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
+        },
+    )
+
+    source_vals = cl.array.to_device(
+        queue, np.exp(-40.0 * np.sum((nodes - center[:, None]) ** 2, axis=0))
+    )
+    timing = {}
+    wall_start = time.perf_counter()
+    (pot,) = drive_volume_fmm(
+        trav, wrangler, source_vals * q_weights, source_vals, timing_data=timing
+    )
+    wall = time.perf_counter() - wall_start
+    assert np.all(np.isfinite(pot.get(queue)))
+
+    far_stages = [
+        "form_multipoles",
+        "coarsen_multipoles",
+        "multipole_to_local",
+        "eval_multipoles",
+        "form_locals",
+        "refine_locals",
+        "eval_locals",
+    ]
+    for stage in [*far_stages, "eval_direct"]:
+        seconds = timing[stage]
+        if profiled:
+            assert np.isfinite(seconds), stage
+            assert seconds >= 0, stage
+        else:
+            assert np.isnan(seconds), stage
+
+    if profiled:
+        assert sum(timing[stage] for stage in far_stages) <= wall

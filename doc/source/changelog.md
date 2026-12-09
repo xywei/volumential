@@ -37,6 +37,23 @@ Tables and numerics
   or with `"tanh-sinh-fast"`, to replace it
   ({doc}`user-guide/table-build-routing`).
 
+Diagnostics
+: [#259](https://github.com/xywei/volumential/pull/259) — report the
+  far-field stage times of the Sumpy wrangler. With
+  `drive_volume_fmm(..., timing_data=...)`, `form_multipoles`,
+  `coarsen_multipoles`, `multipole_to_local`, `eval_multipoles`,
+  `form_locals`, `refine_locals`, `eval_locals` and the `close_p2p_*` stages
+  reported NaN, since they recorded no OpenCL events. Each of them now
+  enqueues a marker on the wrangler's queue before and after its work, and
+  `SumpyTimingFuture` takes the pair as `markers=(start, end)` and returns the
+  span between them in seconds. **What changes for existing callers:** on a
+  queue with `PROFILING_ENABLE` these stages report finite seconds. The span
+  includes the time the device waits on the host inside a stage, such as code
+  generation on a first call. Without profiling they still report NaN.
+  Collecting `timing_data` now waits for the far-field stages to finish. The
+  List 1 stage and the FMMLib wrangler are unchanged
+  ({doc}`user-guide/volume-fmm-workflow`).
+
 ### October 2026
 
 Tables and numerics
