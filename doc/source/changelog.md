@@ -36,7 +36,7 @@ Performance
   recently used going first; keep the wrangler between solves to benefit.
 
 Maintenance
-: [#TBD](https://github.com/xywei/volumential/pull/TBD) — remove duplicated
+: [#262](https://github.com/xywei/volumential/pull/262) — remove duplicated
   host code. `volumential.wranglers.arithmetic_orbits` imports its eight
   index-arithmetic helpers from {mod}`volumential.orbit_arithmetic` instead of
   keeping a second copy of them. A new test runs the removed copies against
@@ -57,7 +57,7 @@ Maintenance
   1e-13 relative for orders 1 to 8. Nothing else changes value.
 
 Deprecations
-: [#TBD](https://github.com/xywei/volumential/pull/TBD) — deprecate the
+: [#262](https://github.com/xywei/volumential/pull/262) — deprecate the
   box-specific operator classes of {mod}`volumential.box_operators`:
   `DiscreteLegendreTransform`, `BoxSum`, the empty
   `InverseDiscreteLegendreTransform` and their bases `BoxSpecificMap` and
