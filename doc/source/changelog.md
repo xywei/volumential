@@ -54,6 +54,27 @@ Diagnostics
   List 1 stage and the FMMLib wrangler are unchanged
   ({doc}`user-guide/volume-fmm-workflow`).
 
+Infrastructure
+: [#257](https://github.com/xywei/volumential/pull/257) — key the kernel
+  cache on the code that generates the kernels, and make Volumential's cache
+  switches work. `KERNEL_VERSION` now carries a hash of the content of the
+  kernel-defining modules instead of the Git revision. A commit that touches
+  none of them keeps the cached kernels, and an uncommitted edit to one of
+  them no longer reuses stale ones. `KernelCacheWrapper` now reads
+  `volumential.CACHING_ENABLED` and `volumential.OPT_ENABLED`, which were
+  documented but never read: the cache is used only when both Volumential's
+  and sumpy's caching switches are on, kernels are optimized only when both
+  optimization switches are on, and the kernels are stored in
+  `volumential.code_cache` instead of sumpy's. The expression evaluator and
+  the box operators split their loops by the host's core count, and that
+  count is now part of their cache key, so a cache shared between hosts no
+  longer serves a kernel split for another host. **What changes for existing
+  callers:** the first run after the upgrade generates each kernel once into
+  the new cache. `VOLUMENTIAL_NO_CACHE`, `VOLUMENTIAL_NO_OPT`,
+  `set_caching_enabled`, `set_optimization_enabled` and `CacheMode` now take
+  effect; `SUMPY_NO_CACHE` and `SUMPY_NO_OPT` work as before. Computed values
+  do not change.
+
 ### October 2026
 
 Tables and numerics
