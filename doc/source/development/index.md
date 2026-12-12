@@ -66,11 +66,10 @@ environment with the OpenCL stack (`pyopencl`, `loopy`) installed.
 # uninstall pytest and the rest of the test extra.
 uv sync --extra test --extra doc
 
-# The build CI Full runs: -W makes every warning an error, and --keep-going
-# reports all of them instead of stopping at the first.  No warning class is
-# suppressed in conf.py, so a malformed docstring fails the build like a bad
-# cross-reference does.
-sphinx-build -W --keep-going -b html doc/source doc/build/html
+# The build CI runs on every pull request: -W makes every warning an error,
+# --keep-going reports all of them instead of stopping at the first, and -n
+# enforces nitpicky cross-reference checking.
+sphinx-build -W --keep-going -n -b html doc/source doc/build/html
 
 # External links.
 sphinx-build -b linkcheck doc/source doc/build/linkcheck
@@ -115,9 +114,8 @@ is a build warning — which, under `-W`, is a build failure.
 `sphinx.ext.autosummary` writes one page per module there from the templates in
 `doc/source/_templates/autosummary/`, so a new module needs no edit and the
 tree is not committed. `doc/source/api/index.rst` above it *is* committed and
-hand-written: it holds the autosummary seed, the module map and the note about
-the unsupported `volumential.qbfem` package, so a change to how the API is
-introduced goes there.
+hand-written: it holds the autosummary seed and the pipeline-grouped module map,
+so a change to how the API is introduced goes there.
 
 The build is `nitpicky`, which means an unresolvable cross-reference in a
 docstring fails it. When the name belongs to a dependency, add an intersphinx
@@ -203,7 +201,7 @@ percentage and its verdict.
 The configuration is `[tool.interrogate]` in `pyproject.toml`, and it decides
 two things. What counts as public is what the API reference means by it: not a
 name with an underscore-prefixed component, not `__init__` (documented by its
-class), not a nested helper, and nothing under `qbfem`. Modules do count, so a
+class), and not a nested helper. Modules do count, so a
 module that opens with `__copyright__` instead of a docstring is a gap like any
 other. And `fail-under` is the percentage the tree measures today rather than a
 target, so a new undocumented public object fails the check. Raise the number
@@ -255,12 +253,12 @@ of these:
 | --- | --- | --- |
 | Getting started | A reader who has not run the code yet | installing, a first potential |
 | Examples | What each program under `examples/` does and costs | the gallery |
-| User guide | Understanding a mechanism you are using | the Helmholtz split |
+| User guide | Understanding a mechanism you are using | windowed RKE tables |
 | Design notes | Why a mechanism has its shape; no derivations | windowed channels |
 | Benchmarks | What a measurement has to record to be worth quoting | first call versus warm |
 | API reference | `api/generated/` is generated — edit the docstring; `api/index.rst` is the hand-written overview | the module map |
 | Development | The project, not the library | this page |
 
 When you add a kernel, a mode or a derivative path, update
-{doc}`../user-guide/validation_matrix` in the same pull request that adds the
+{doc}`../user-guide/supported-kernels` in the same pull request that adds the
 tests.

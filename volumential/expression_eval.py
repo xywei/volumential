@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Pointwise evaluation of symbolic scalar fields on the device.
+"""Pointwise evaluation of symbolic scalar fields on the device.
 
 This module owns :class:`ScalarFieldExpressionEvaluation` together with the
 :mod:`pymbolic`/:mod:`loopy` plumbing that turns ``math.foo(x)`` lookups from a

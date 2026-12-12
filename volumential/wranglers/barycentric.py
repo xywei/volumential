@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Barycentric interpolation matrices and Gauss-Legendre nodes.
+"""Barycentric interpolation matrices and Gauss-Legendre nodes.
 
-These build the one-dimensional operators that the Helmholtz-split
-smooth-correction quadrature uses to resample box values onto a finer
-tensor-product rule.
+These build the one-dimensional operators used to resample box values onto a
+finer tensor-product quadrature rule (for example in List 4 upsampling).
 """
 
 import numpy as np

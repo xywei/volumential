@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """The sumpy-based fpnd expansion wrangler.
+"""The sumpy-based fpnd expansion wrangler.
 
 ``fpnd`` = far field by Particle approximation, Near field Directly from
 precomputed interaction tables.  This module owns the sumpy flavour of that

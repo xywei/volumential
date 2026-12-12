@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Upsampled P2L for List 4 sources.
+"""Upsampled P2L for List 4 sources.
 
 On a 2:1 balanced tree a List 4 source box is a leaf colleague of the target
 box's parent. It is twice the size of the target box and only half its own

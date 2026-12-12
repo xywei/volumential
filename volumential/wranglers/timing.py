@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Timing-future adapter for the boxtree FMM driver.
+"""Timing-future adapter for the boxtree FMM driver.
 """
 
 

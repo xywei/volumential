@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" role="img" aria-labelledby="title desc">
+  <title id="title">Interaction lists on a 2:1 balanced adaptive tree (schematic)</title>
+  <desc id="desc">Schematic. A 2:1 balanced adaptive quadtree around a fine target box showing List 1 touching neighbors (table lookup), List 2 well-separated same-level boxes (M2L), List 3 finer non-adjacent boxes (direct or multipole), and List 4 coarser non-adjacent boxes (upsampled from coarse source nodes via separable 1D Lagrange interpolation before entering local expansions).</desc>
+  <rect width="980" height="560" rx="24" fill="#ffffff"/>
+  <text x="44" y="52" font-family="system-ui, sans-serif" font-size="28" font-weight="700" fill="#172033">Interaction lists on a 2:1 balanced tree</text>
+  <text x="44" y="84" font-family="system-ui, sans-serif" font-size="18" fill="#556070">Schematic: adaptive refinement adds Lists 3 and 4 alongside uniform Lists 1 and 2.</text>
+
+  <!-- Adaptive 2:1 grid on left (400x400, origin at 44,116) -->
+  <g transform="translate(44 116)">
+    <!-- Background: List 2 (well-separated same-level, slate) -->
+    <rect x="0" y="0" width="400" height="400" fill="#edf1f5"/>
+
+    <!-- Top-left quadrant (200x200): coarse List 4 box -->
+    <rect x="0" y="0" width="200" height="200" fill="#eaf8f1"/>
+
+    <!-- Bottom-left quadrant (200x200): split into four 100x100 boxes -->
+    <!-- (0,200) and (0,300): List 2; (100,200): List 1 touching target; (100,300): List 1 touching target -->
+    <rect x="100" y="200" width="100" height="100" fill="#fff1cc"/>
+    <rect x="100" y="300" width="100" height="100" fill="#fff1cc"/>
+
+    <!-- Top-right quadrant (200x200): split into four 100x100 boxes -->
+    <!-- (200,100) and (300,100): List 1 touching target -->
+    <rect x="200" y="100" width="100" height="100" fill="#fff1cc"/>
+    <rect x="300" y="100" width="100" height="100" fill="#fff1cc"/>
+    <!-- (300,0): List 3 refined into four 50x50 boxes (finer, non-adjacent) -->
+    <rect x="300" y="0" width="100" height="100" fill="#eef4ff"/>
+
+    <!-- Bottom-right quadrant (200x200): split into four 100x100 boxes -->
+    <!-- Target box at (200,200) 100x100 -->
+    <rect x="200" y="200" width="100" height="100" fill="#5a67d8"/>
+    <!-- Remaining three 100x100 neighbors in bottom-right: List 1 -->
+    <rect x="300" y="200" width="100" height="100" fill="#fff1cc"/>
+    <rect x="200" y="300" width="100" height="100" fill="#fff1cc"/>
+    <rect x="300" y="300" width="100" height="100" fill="#fff1cc"/>
+
+    <!-- Grid lines -->
+    <g fill="none" stroke="#b8c2ce" stroke-width="2">
+      <!-- Outer & root split -->
+      <rect x="1" y="1" width="398" height="398"/>
+      <path d="M200 0v400M0 200h400"/>
+      <!-- Bottom-left, top-right, bottom-right subdivisions (100x100) -->
+      <path d="M100 200v200M0 300h400M300 0v400M200 100h200"/>
+      <!-- List 3 subdivision inside (300,0)-(400,100) (50x50) -->
+      <path d="M350 0v100M300 50h100" stroke="#8ba8e8"/>
+    </g>
+
+    <!-- Highlight target box -->
+    <rect x="203" y="203" width="94" height="94" fill="none" stroke="#e3b547" stroke-width="5"/>
+
+    <!-- Labels inside boxes -->
+    <g font-family="system-ui, sans-serif" text-anchor="middle">
+      <text x="100" y="96" font-size="18" font-weight="700" fill="#216b48">List 4</text>
+      <text x="100" y="119" font-size="14" fill="#3e765e">coarser box</text>
+      <text x="250" y="56" font-size="16" font-weight="700" fill="#465260">List 2</text>
+      <text x="350" y="33" font-size="14" font-weight="700" fill="#27457f">L3</text>
+      <text x="350" y="83" font-size="14" font-weight="700" fill="#27457f">L3</text>
+      <text x="50" y="256" font-size="16" font-weight="700" fill="#465260">List 2</text>
+      <text x="50" y="356" font-size="16" font-weight="700" fill="#465260">List 2</text>
+      <text x="150" y="256" font-size="15" font-weight="700" fill="#7a5407">L1</text>
+      <text x="250" y="156" font-size="15" font-weight="700" fill="#7a5407">L1</text>
+      <text x="350" y="256" font-size="15" font-weight="700" fill="#7a5407">L1</text>
+      <text x="250" y="356" font-size="15" font-weight="700" fill="#7a5407">L1</text>
+      <text x="250" y="246" font-size="17" font-weight="700" fill="#ffffff">target</text>
+      <text x="250" y="267" font-size="14" fill="#eef0ff">leaf</text>
+    </g>
+
+    <!-- Connector from List 4 box to upsampling callout -->
+    <path d="M188 140 C220 140 245 140 434 388" fill="none" stroke="#43a072" stroke-width="3" stroke-dasharray="7 5" opacity="0.7"/>
+  </g>
+
+  <!-- Right side: Legend cards + List 4 upsampling zoom -->
+  <g transform="translate(480 116)" font-family="system-ui, sans-serif">
+    <!-- List 1 -->
+    <rect x="0" y="0" width="456" height="62" rx="12" fill="#fff7df" stroke="#e3b547" stroke-width="2"/>
+    <text x="18" y="26" font-size="17" font-weight="700" fill="#7a5407">List 1 (self + touching leaves)</text>
+    <text x="18" y="48" font-size="15" fill="#7a650e">Near-field table lookup (same, 2x coarser, or 2x finer).</text>
+
+    <!-- List 2 -->
+    <rect x="0" y="76" width="456" height="62" rx="12" fill="#f1f4f7" stroke="#b5bec8" stroke-width="2"/>
+    <text x="18" y="102" font-size="17" font-weight="700" fill="#35404b">List 2 (well-separated, same level)</text>
+    <text x="18" y="124" font-size="15" fill="#556070">Standard multipole-to-local (M2L) far-field translation.</text>
+
+    <!-- List 3 -->
+    <rect x="0" y="152" width="456" height="62" rx="12" fill="#eef4ff" stroke="#8ba8e8" stroke-width="2"/>
+    <text x="18" y="178" font-size="17" font-weight="700" fill="#27457f">List 3 (finer, non-adjacent descendants)</text>
+    <text x="18" y="200" font-size="15" fill="#52698f">Multipole-to-target (M2P) from refined neighbors.</text>
+
+    <!-- List 4 + upsampling zoom -->
+    <rect x="0" y="228" width="456" height="172" rx="14" fill="#eaf8f1" stroke="#72bd96" stroke-width="2"/>
+    <text x="18" y="256" font-size="17" font-weight="700" fill="#216b48">List 4 (coarser, non-adjacent) + upsampling</text>
+    <text x="18" y="280" font-size="15" fill="#3e765e">Coarse sources are close relative to their own size, so</text>
+    <text x="18" y="300" font-size="15" fill="#3e765e">1D separable Lagrange interpolation upsamples them first:</text>
+
+    <!-- Mini flow inside List 4 card -->
+    <rect x="18" y="318" width="124" height="64" rx="10" fill="#ffffff" stroke="#72bd96" stroke-width="1.5"/>
+    <text x="80" y="344" text-anchor="middle" font-size="14" font-weight="700" fill="#216b48">Coarse leaf</text>
+    <text x="80" y="366" text-anchor="middle" font-size="13" fill="#3e765e">q^d nodes</text>
+
+    <path d="M142 350h26" fill="none" stroke="#3e765e" stroke-width="3"/>
+    <polygon points="178,350 166,343 166,357" fill="#3e765e"/>
+
+    <rect x="178" y="318" width="142" height="64" rx="10" fill="#ffffff" stroke="#72bd96" stroke-width="1.5"/>
+    <text x="249" y="344" text-anchor="middle" font-size="14" font-weight="700" fill="#216b48">1D upsample</text>
+    <text x="249" y="366" text-anchor="middle" font-size="13" fill="#3e765e">q_f = ceil(1.5 q)</text>
+
+    <path d="M320 350h26" fill="none" stroke="#3e765e" stroke-width="3"/>
+    <polygon points="356,350 344,343 344,357" fill="#3e765e"/>
+
+    <rect x="356" y="318" width="84" height="64" rx="10" fill="#ffffff" stroke="#72bd96" stroke-width="1.5"/>
+    <text x="398" y="344" text-anchor="middle" font-size="14" font-weight="700" fill="#216b48">P2L</text>
+    <text x="398" y="366" text-anchor="middle" font-size="13" fill="#3e765e">target</text>
+  </g>
+</svg>

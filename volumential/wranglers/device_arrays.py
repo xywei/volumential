@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Device-array plumbing shared by both wrangler backends.
+"""Device-array plumbing shared by both wrangler backends.
 
 Command-queue discovery, index-permutation inversion and box level scaling.
 """

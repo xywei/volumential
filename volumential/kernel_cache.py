@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Disk-cached :mod:`loopy` kernel generation.
+"""Disk-cached :mod:`loopy` kernel generation.
 
 This module owns :class:`KernelCacheWrapper`, the mix-in that every
 :mod:`volumential` operator with a generated :mod:`loopy` kernel inherits from.
@@ -34,7 +34,7 @@ def _split_over_host_cpus(knl, ncpus=None, iname="bid"):
     The inner loop of each chunk is tagged ``g.0``. *ncpus* defaults to
     ``_host_cpu_count()``; pass it explicitly when the kernel is cached, so
     the cache key records it. The default *iname* ``"bid"`` is the box loop
-    of the box-specific operators.
+    of box-indexed kernels.
     """
     import loopy as lp
 

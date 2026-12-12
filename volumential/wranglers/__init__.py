@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Expansion wranglers implementing the ``fpnd`` strategy.
+"""Expansion wranglers implementing the ``fpnd`` strategy.
 
 ``fpnd`` means: the **f**\\ ar field is handled by a **p**\\ article
 approximation (a plain FMM over the quadrature nodes), while the **n**\\ ear

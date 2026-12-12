@@ -2,7 +2,7 @@
 
 The suite is deliberately tiered: a pull request should not wait on numerics
 that take hours, and an expensive accuracy check should not be silently skipped
-just because it is expensive. {doc}`../user-guide/validation_matrix` records
+just because it is expensive. {doc}`../user-guide/supported-kernels` records
 what each tier currently covers; this page is how to run them.
 
 ## Tiers
@@ -44,8 +44,8 @@ markers in `pytest_configure` so they work regardless of which configuration
 file pytest picks up.
 
 `full_accuracy`
-: High-cost derivative and direct-reference accuracy tests, and the volume FMM
-  convergence, PDE-residual and split-versus-nonsplit regressions. **Skipped
+: High-cost derivative, Duffy, and direct-reference accuracy tests, and the
+  high-order 3D volume FMM convergence and PDE-residual regressions. **Skipped
   unless `--full-accuracy` is passed**, so a plain `pytest` run neither pays
   for them nor pretends to have run them.
 
@@ -156,6 +156,6 @@ The other maintained examples — `laplace3d.py`, `poisson3d.py` and
 no `pull_request` trigger. Nothing gates them on a pull request, so run the one
 you touched yourself.
 
-Those three smoke examples are now the whole of the `Examples (Smoke)` job. It
+Those four smoke examples are now the whole of the `Examples (Smoke)` job. It
 used to run five benchmark drivers' smoke modes beside them; the drivers left
 the tree, and the job's benchmark lines left with them.

@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" role="img" aria-labelledby="title desc">
+  <title id="title">Choosing a near-field table builder and FMM wrangler (schematic)</title>
+  <desc id="desc">Two-lane decision schematic. Top lane chooses the near-field table builder: scale-invariant kernels use target-grouped active-orthant Duffy quadrature cached in SQLite v5.0; scale-dependent Helmholtz or Yukawa kernels use fast separable windowed RKE with unit-box caching. Bottom lane chooses the far-field wrangler: Sumpy for general kernels, derivatives, and GPUs, or FMMLib for standard CPU Laplace and Helmholtz, both feeding CPU tiled canonical-orbit GEMM or GPU CSR List 1 evaluation.</desc>
+  <rect width="1120" height="560" rx="24" fill="#ffffff"/>
+  <text x="44" y="50" font-family="system-ui, sans-serif" font-size="28" font-weight="700" fill="#172033">Choosing a table builder and FMM wrangler</text>
+  <text x="44" y="82" font-family="system-ui, sans-serif" font-size="18" fill="#556070">Schematic: near-field table assembly and far-field wrangler selection are independent choices.</text>
+
+  <!-- LANE 1: Near-field table builder -->
+  <rect x="36" y="106" width="1048" height="202" rx="18" fill="#fafbfc" stroke="#dde3ea" stroke-width="1.5"/>
+  <text x="56" y="136" font-family="system-ui, sans-serif" font-size="17" font-weight="700" fill="#35404b">1. Near-field table builder</text>
+
+  <g font-family="system-ui, sans-serif" text-anchor="middle">
+    <!-- Start node -->
+    <rect x="56" y="176" width="196" height="86" rx="14" fill="#f3f1ff" stroke="#a399df" stroke-width="2"/>
+    <text x="154" y="212" font-size="17" font-weight="700" fill="#4c438c">Kernel type?</text>
+    <text x="154" y="238" font-size="15" fill="#625a90">scale-invariant vs. k</text>
+
+    <!-- Upper branch: Duffy -->
+    <rect x="318" y="142" width="336" height="72" rx="14" fill="#fff7df" stroke="#e3b547" stroke-width="2"/>
+    <text x="486" y="172" font-size="16" font-weight="700" fill="#7a5407">Target-grouped active-orthant Duffy</text>
+    <text x="486" y="196" font-size="14" fill="#7a650e">Laplace, Biharmonic, Fractional (all tree levels)</text>
+
+    <rect x="716" y="142" width="344" height="72" rx="14" fill="#eaf8f1" stroke="#72bd96" stroke-width="2"/>
+    <text x="888" y="172" font-size="16" font-weight="700" fill="#216b48">SQLite v5.0 compact cache</text>
+    <text x="888" y="196" font-size="14" fill="#3e765e">One table scaled to every level &amp; density</text>
+
+    <!-- Lower branch: Windowed RKE -->
+    <rect x="318" y="224" width="336" height="72" rx="14" fill="#eef4ff" stroke="#8ba8e8" stroke-width="2"/>
+    <text x="486" y="254" font-size="16" font-weight="700" fill="#27457f">Fast separable windowed RKE</text>
+    <text x="486" y="278" font-size="14" fill="#52698f">Helmholtz, Yukawa, damped (k * h per level)</text>
+
+    <rect x="716" y="224" width="344" height="72" rx="14" fill="#eaf8f1" stroke="#72bd96" stroke-width="2"/>
+    <text x="888" y="254" font-size="16" font-weight="700" fill="#216b48">Unit-box [0,1]^d .windowed/ cache</text>
+    <text x="888" y="278" font-size="14" fill="#3e765e">Certified Chebyshev/Olver assembly per level</text>
+  </g>
+
+  <g fill="none" stroke="#7b8794" stroke-width="3.5">
+    <path d="M252 208 C284 208 284 178 306 178"/>
+    <path d="M252 230 C284 230 284 260 306 260"/>
+    <path d="M654 178h50"/>
+    <path d="M654 260h50"/>
+  </g>
+  <g fill="#7b8794">
+    <polygon points="318,178 304,170 304,186"/>
+    <polygon points="318,260 304,252 304,268"/>
+    <polygon points="716,178 702,170 702,186"/>
+    <polygon points="716,260 702,252 702,268"/>
+  </g>
+
+  <!-- LANE 2: Far-field wrangler + List 1 evaluator -->
+  <rect x="36" y="328" width="1048" height="206" rx="18" fill="#fafbfc" stroke="#dde3ea" stroke-width="1.5"/>
+  <text x="56" y="358" font-family="system-ui, sans-serif" font-size="17" font-weight="700" fill="#35404b">2. Far-field wrangler &amp; List 1 runtime evaluator</text>
+
+  <g font-family="system-ui, sans-serif" text-anchor="middle">
+    <!-- Start node -->
+    <rect x="56" y="398" width="196" height="86" rx="14" fill="#f3f1ff" stroke="#a399df" stroke-width="2"/>
+    <text x="154" y="434" font-size="17" font-weight="700" fill="#4c438c">Target platform?</text>
+    <text x="154" y="460" font-size="15" fill="#625a90">kernels, grads, GPU</text>
+
+    <!-- Upper branch: Sumpy -->
+    <rect x="318" y="366" width="336" height="72" rx="14" fill="#eef4ff" stroke="#8ba8e8" stroke-width="2"/>
+    <text x="486" y="396" font-size="16" font-weight="700" fill="#27457f">SumpyExpansionWrangler</text>
+    <text x="486" y="420" font-size="14" fill="#52698f">Any kernel/deriv, GPU + CPU GEMM P2M</text>
+
+    <!-- Lower branch: FMMLib -->
+    <rect x="318" y="448" width="336" height="72" rx="14" fill="#f1f4f7" stroke="#b5bec8" stroke-width="2"/>
+    <text x="486" y="478" font-size="16" font-weight="700" fill="#35404b">FMMLibExpansionWrangler</text>
+    <text x="486" y="502" font-size="14" fill="#556070">Fast CPU Fortran FMM (2D/3D Laplace &amp; Helmholtz)</text>
+
+    <!-- Convergence to List 1 -->
+    <rect x="716" y="384" width="344" height="118" rx="14" fill="#fff7df" stroke="#e3b547" stroke-width="2"/>
+    <text x="888" y="416" font-size="16" font-weight="700" fill="#7a5407">List 1 evaluator (list1_backend="auto")</text>
+    <text x="888" y="444" font-size="14" fill="#7a650e">CPU: Tiled canonical-orbit BLAS GEMM (list1_gemm)</text>
+    <text x="888" y="468" font-size="14" fill="#7a650e">GPU: Arithmetic-orbit OpenCL CSR kernel (list1)</text>
+    <text x="888" y="490" font-size="13" fill="#9a6b08">Shared across both wranglers</text>
+  </g>
+
+  <g fill="none" stroke="#7b8794" stroke-width="3.5">
+    <path d="M252 430 C284 430 284 402 306 402"/>
+    <path d="M252 452 C284 452 284 484 306 484"/>
+    <path d="M654 402 C684 402 684 428 704 428"/>
+    <path d="M654 484 C684 484 684 458 704 458"/>
+  </g>
+  <g fill="#7b8794">
+    <polygon points="318,402 304,394 304,410"/>
+    <polygon points="318,484 304,476 304,492"/>
+    <polygon points="716,428 702,420 702,436"/>
+    <polygon points="716,458 702,450 702,466"/>
+  </g>
+</svg>

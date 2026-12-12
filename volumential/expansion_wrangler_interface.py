@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """The stage-by-stage contract every volumential wrangler implements.
+"""The stage-by-stage contract every volumential wrangler implements.
 
 An *expansion wrangler* is the object the FMM driver in
 :mod:`volumential.volume_fmm` calls once per tree stage: form multipoles,

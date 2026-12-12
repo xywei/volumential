@@ -1,8 +1,8 @@
 """Helmholtz 2D volume potential convergence study.
 
-This example uses a Laplace near-field table plus online Helmholtz-Laplace
-smooth correction for list1 interactions, and reports a manufactured-source
-PDE residual ``(-Delta - k^2)u - rho`` on an interior calculus patch.
+This example evaluates the 2D outgoing Helmholtz volume potential using
+windowed RKE near-field tables and reports a manufactured-source PDE residual
+``(-Delta - k^2)u - rho`` on an interior calculus patch.
 
 Set ``VOLUMENTIAL_EXAMPLE_SMOKE=1`` for a lighter run.
 

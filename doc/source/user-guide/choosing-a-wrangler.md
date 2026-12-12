@@ -12,15 +12,24 @@ wrong is an order of magnitude rather than a few percent.
 
 ## The short version
 
+```{figure} ../gallery/wrangler-and-table-decision.svg
+:alt: Two-lane decision flowchart. Top lane picks target-grouped Duffy with SQLite v5.0 for scale-invariant kernels versus fast separable windowed RKE with unit-box caching for Helmholtz and Yukawa. Bottom lane picks Sumpy or FMMLib for the far field, both feeding CPU tiled GEMM or GPU OpenCL CSR List 1 evaluation.
+:width: 100%
+
+Schematic, not computed output: near-field table assembly, far-field wrangler
+choice, and List 1 runtime backend selection.
+```
+
 **Before reading the table: FMMLib requires a tree whose sources and targets
 coincide**, whatever the kernel or dimension. `_compute_box_local_ids` raises
 `ValueError` in the List 1 stage otherwise, and only a sumpy wrangler gets
 `drive_volume_fmm`'s automatic source-only solve and interpolation onto a
 distinct target array. Every "FMMLib" cell below therefore reads "sumpy" for
-a distinct-target traversal; see the caveats. **Both backends expect
-Helmholtz-backed near-field tables** (assembled via
-{func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table` or
-Duffy quadrature) for Helmholtz problems.
+a distinct-target traversal; see the caveats. **Both backends consume
+identical near-field tables** — including parameterized Helmholtz and Yukawa
+tables assembled via
+{func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
+(see {doc}`windowed-rke-tables`).
 
 | kernel and dimension | CPU OpenCL device | fp64 GPU |
 | --- | --- | --- |
@@ -33,7 +42,16 @@ Duffy quadrature) for Helmholtz problems.
 List 1 applies whatever near-field table it is given, unchanged; for
 parameterized kernels (Helmholtz and Yukawa), assemble per-level tables with
 {func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
-(see {doc}`helmholtz_split` and {doc}`table-build-routing`).
+(see {doc}`windowed-rke-tables` and {doc}`table-build-routing`).
+
+On CPU devices, both wranglers default (`list1_backend="auto"`) to the tiled
+canonical-orbit BLAS Level-3 GEMM List 1 evaluator
+({mod}`volumential.wranglers.list1_gemm`), which groups interactions by
+canonical orbit and runs up to an order of magnitude faster than OpenCL CSR on
+CPU. The `sumpy` wrangler also accelerates CPU P2M via batched BLAS GEMM
+({mod}`volumential.wranglers.sumpy_gemm_farfield`). On GPUs, `list1_backend="auto"`
+selects the OpenCL CSR evaluator (`NearFieldFromCSR` in
+{mod}`volumential.list1`) so data stays resident on device.
 
 The GPU column is sumpy everywhere for one reason: `pyfmmlib` is host
 Fortran, so choosing FMMLib on a GPU host moves the **far field** back onto
@@ -196,8 +214,10 @@ CPU classes never belong in one table whatever produced them.
 
 ## Caveats before switching a 3D Helmholtz run to FMMLib
 
-- **No near-field Helmholtz split.** The FMMLib wrangler has no
-  Helmholtz tables assembled via {doc}`helmholtz_split` work on both backends.
+- **Identical windowed RKE tables on both backends.** Preassembled windowed
+  Helmholtz tables from {doc}`windowed-rke-tables` work identically on both
+  `FPNDSumpyExpansionWrangler` and `FPNDFMMLibExpansionWrangler`, so switching
+  wranglers requires no table rebuild.
 - **The backends do not agree to roundoff.** Rotation M2L and volume-Taylor
   M2L agree to about 6.2e-8 relative on the solve above — both give
   1.0760894e-4 against the manufactured solution — which is far above the
@@ -234,13 +254,12 @@ CPU classes never belong in one table whatever produced them.
    the real workload is a single solve in a fresh environment — then the
    process total is the number that matters, and it can favour FMMLib, whose
    far field has no code-generation step. Only *can*: FMMLib is unavailable
-   for Yukawa and for split-mode runs at all, and where it is available its
-   host far field can cost more than the code generation it avoids — on a
-   GPU, or at a Laplace or lower-order case where that compilation is small.
-   Compare the cold totals for your own case; the measured win above is the
-   high-order 3D Helmholtz CPU one. Otherwise never quote a process total
-   without saying so — {doc}`../benchmarks/index` is why, and how to report
-   the two calls apart.
+   for Yukawa and custom kernels, and where it is available its host far field
+   can cost more than the code generation it avoids — on a GPU, or at a Laplace
+   or lower-order case where that compilation is small. Compare the cold totals
+   for your own case; the measured win above is the high-order 3D Helmholtz CPU
+   one. Otherwise never quote a process total without saying so —
+   {doc}`../benchmarks/index` is why, and how to report the two calls apart.
 2. Name the device class explicitly — an fp64 CPU on PoCL, an fp64 GPU on
    CUDA — or pin `PYOPENCL_CTX` where the code calls `cl.create_some_context`
    (see {doc}`../getting-started/device-selection`). An `auto` rule prefers

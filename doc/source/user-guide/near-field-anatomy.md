@@ -65,6 +65,14 @@ level. That keeps List 1 inside the cases the table stores, neighbours of
 half, equal and twice the size of the target box, and the far field needs
 nothing more ({mod}`volumential.tree_interactive_build`).
 
+```{figure} ../gallery/graded-tree-lists.svg
+:alt: Schematic of a 2:1 balanced adaptive quadtree around a fine target leaf showing List 1 touching neighbors, List 2 well-separated same-level boxes, List 3 finer non-adjacent descendants, and List 4 coarser non-adjacent boxes with 1D separable Lagrange upsampling.
+:width: 100%
+
+Schematic, not computed output: interaction lists on a 2:1 balanced adaptive
+tree and why List 4 sources use 1D separable upsampling before P2L.
+```
+
 It does let one kind of far-field pair come closer than the others. A box can
 be split while a neighbour of the same size stays a leaf, and that leaf then
 reaches the children of the split box that do not touch it through List 4. It
@@ -106,6 +114,35 @@ The first tree is the one of the graded-tree test; there the List 4 pairs were
 the choice of the rule and its cost are in
 [#204](https://github.com/xywei/volumential/pull/204).
 
+### List 4 upsampling and reuse on a fixed 3-D tree
+
+Upsampling uses 1D sum-factorized contractions along each axis
+({mod}`volumential.wranglers.list4_upsampling`, $O(d q_f q^d)$ work on host BLAS
+or on-device `actx.einsum` without host round-trips).
+
+For repeated binary64 Laplace solves with the sumpy backend, pass
+`list4_upsampling=1.5, list4_precompute=True` to the wrangler to enable the
+precomputed geometry-matrix path ({mod}`volumential.wranglers.list4_geometry`).
+The first call uses sumpy's P2L operator to evaluate unit sources on the finer
+rule, then composes those coefficients with the quadrature interpolation
+matrix — one matrix per target level, source level, and center displacement.
+Later calls on the same traversal apply the cached matrices directly to the
+current source strengths.
+
+Each cached geometry requires roughly eight bytes times the number of local
+coefficients times the number of coarse nodes, plus the gather and target
+indices. Include the first-call setup time when measuring single solves and
+record warm times separately for repeated solves. The 3-D default is point
+quadrature.
+
+On the ten graded trees measured at FMM order 15, the cached finer rule had a
+lower warm P2L time than point quadrature on both the CPU and GPU tested.
+After batching the matrix construction, recovering the setup cost took an
+estimated 16 to 50 solves on the same tree on CPU (1 to 9 solves on GPU).
+Rebuilding the traversal starts a new amortization period. See the
+[CPU and GPU measurements](https://github.com/xywei/volumential/issues/205)
+for timings by tree and quadrature order.
+
 ## Where symmetry enters
 
 The tabulated neighborhood contains many interactions that are equivalent under
@@ -124,34 +161,3 @@ Continue with:
 This page is deliberately conceptual. Those pages remain the source of truth for
 the exact interaction-case encoding, adaptive traversal details and cache
 payload.
-
-### Reusing List 4 maps on a fixed 3-D tree
-
-For repeated binary64 Laplace solves with the sumpy backend, pass
-`list4_upsampling=1.5, list4_precompute=True` to the wrangler to try the
-geometry-matrix implementation. The first call uses sumpy's P2L operator to
-evaluate unit sources on the finer rule, then composes those coefficients
-with the quadrature interpolation matrix. It builds one matrix for each
-target level, source level, and center displacement. Later calls on the
-same traversal apply the matrices to the current source strengths.
-
-Each cached geometry requires roughly eight bytes times the number of local
-coefficients times the number of coarse nodes, plus the gather and target
-indices. Include the first-call setup time when measuring single solves
-and record warm times separately for repeated solves. The 3-D default is point quadrature.
-
-On the ten graded trees measured at FMM order 15, the cached finer rule
-had a lower warm P2L time than point quadrature on both the CPU and GPU
-tested. On the CPU, nine of ten first calls exceeded the target of 10%
-added near-field time. The one exception was the largest tree at quadrature
-order 6 (6.5%). After batching the matrix construction, recovering the setup
-cost took an estimated 16 to 50 solves on the same tree on this CPU.
-Before batching, the measured GPU range was 1 to 9 solves.
-The finer rule can also be selected directly when accuracy requires it.
-
-For a new workload, time the first cached application on a fresh tree, a
-warm cached application, and warm point quadrature. After $N$ solves the
-estimated cached time is $t_{\mathrm{first}}+(N-1)t_{\mathrm{warm}}$,
-compared with $N t_{\mathrm{point}}$. Rebuilding the traversal starts a new
-amortization period. See the [CPU and GPU measurements](https://github.com/xywei/volumential/issues/205)
-for timings by tree and quadrature order.

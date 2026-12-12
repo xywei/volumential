@@ -1,6 +1,7 @@
 # User guide
 
-How the volume FMM is put together, and what each part of it costs you.
+How the volume FMM is put together, what each part costs, and how to pick the
+right table builder and wrangler.
 
 ```{toctree}
 :maxdepth: 1
@@ -8,33 +9,31 @@ How the volume FMM is put together, and what each part of it costs you.
 volume-fmm-workflow
 near-field-anatomy
 choosing-a-wrangler
+windowed-rke-tables
 nearfield_symmetry
 table-build-routing
 derivative_support
+fractional-laplacian
 free-space-components
-helmholtz_split
-m1_kernels
-validation_matrix
+supported-kernels
 ```
 
-{doc}`volume-fmm-workflow` is the one to read first: it walks the pipeline from
-a box mesh to a potential and says which module owns each stage.
-{doc}`near-field-anatomy` is the visual bridge for a newcomer: one target box,
-the table-driven neighborhood, and the far-field FMM path. The remaining
-pages go deep on the parts that are not obvious from the source —
-{doc}`nearfield_symmetry` on why the stored table is far smaller than the
-number of interactions it serves and what the SQLite cache actually holds;
-{doc}`table-build-routing` on how a table build is routed, how the loud
-fallback to the slow scalar builder announces itself, and how to refuse a table
-whose provenance cannot be verified;
-{doc}`derivative_support` on the derivative wrappers and their sign
-bookkeeping; {doc}`helmholtz_split` on the near-field split that makes one
-table family serve a range of wave numbers.
+Start with {doc}`volume-fmm-workflow` for the full pipeline from box mesh to
+potential and the modules behind each stage, or {doc}`near-field-anatomy` for a
+visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
 
-{doc}`choosing-a-wrangler` is the one to read before quoting a far-field
-timing: which of the two wranglers to prefer for which kernel, dimension and
-device class, with the measurements behind the advice. It changes no default.
-
-{doc}`m1_kernels` and {doc}`validation_matrix` record what is supported and
-what is actually tested, so a gap shows up as a gap rather than as an absent
-test name.
+- {doc}`choosing-a-wrangler` compares the `sumpy` and `pyfmmlib` far-field
+  backends alongside the CPU tiled GEMM and GPU CSR List 1 evaluators.
+- {doc}`windowed-rke-tables` shows how to assemble certified Helmholtz, Yukawa,
+  and damped near-field tables via separable windowed RKE channels.
+- {doc}`nearfield_symmetry` explains hyperoctahedral orbit reduction, compact
+  SQLite v5.0 storage, and how `list1_gemm` and GPU CSR consume canonical
+  tables.
+- {doc}`table-build-routing` covers target-grouped Duffy quadrature routing,
+  strict provenance checks, and `DuffyBuildConfig` rules.
+- {doc}`derivative_support` documents target, source, and regularized mixed
+  derivative tables and wrangler support.
+- {doc}`fractional-laplacian` covers the cell-constant fractional Laplacian
+  tables and exterior zero-extension normalizer.
+- {doc}`supported-kernels` consolidates the supported kernel matrix and CI
+  validation tiers in one place.

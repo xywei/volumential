@@ -156,7 +156,7 @@ napoleon_numpy_docstring = True
 
 # ``sphinx-build -q -W --keep-going -b coverage`` answers one question: does
 # every module, function, class and method of the package reach a page of this
-# site?  The ``Documentation`` job of ``.github/workflows/ci-full.yml`` runs it
+# site?  The ``Documentation`` job of ``.github/workflows/ci.yml`` runs it
 # and uploads ``doc/build/coverage/``, so anything that never reaches a page
 # becomes visible instead of staying silent.
 #
@@ -238,6 +238,7 @@ html_baseurl = "https://xywei.github.io/volumential/"
 
 html_theme_options = {
     "github_url": "https://github.com/xywei/volumential",
+    "header_links_before_dropdown": 6,
     "navbar_align": "left",
     "navbar_start": ["navbar-logo", "version-switcher"],
     "show_toc_level": 2,
@@ -412,10 +413,13 @@ def _disable_edit_button_on_generated_pages(
 _LEGACY_REDIRECTS = {
     # Moved under a section.
     "derivative_support.html": "user-guide/derivative_support.html",
-    "helmholtz_split.html": "user-guide/helmholtz_split.html",
-    "m1_kernels.html": "user-guide/m1_kernels.html",
+    "helmholtz_split.html": "user-guide/windowed-rke-tables.html",
+    "user-guide/helmholtz_split.html": "user-guide/windowed-rke-tables.html",
+    "m1_kernels.html": "user-guide/supported-kernels.html",
+    "user-guide/m1_kernels.html": "user-guide/supported-kernels.html",
     "nearfield_symmetry.html": "user-guide/nearfield_symmetry.html",
-    "validation_matrix.html": "user-guide/validation_matrix.html",
+    "validation_matrix.html": "user-guide/supported-kernels.html",
+    "user-guide/validation_matrix.html": "user-guide/supported-kernels.html",
     # Superseded; sent to the page that took over the content.
     "api/modules.html": "api/index.html",
     "development.html": "development/index.html",

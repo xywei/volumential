@@ -1,0 +1,39 @@
+# Supported kernels and validation matrix
+
+This page consolidates the supported free-space kernels, near-field table
+builders, far-field wranglers, and CI validation tiers so capability boundaries
+are visible in one place.
+
+## Kernel capability matrix
+
+| Kernel family | Dimensions | Outputs | Near-field table builder | Far-field wrangler(s) | Automated tests |
+| --- | --- | --- | --- | --- | --- |
+| **Laplace** | 2D, 3D (1D Duffy) | Potential, target/source grad, regularized mixed 2D | Target-grouped Duffy (`SQLite v5.0`); {mod}`volumential.mixed_laplace` | `sumpy`, `pyfmmlib` | `test_volume_fmm.py`, `test_fmm_invariants.py`, `test_component_validation_matrix.py`, `test_mixed_laplace.py` |
+| **Helmholtz** (real & complex $k$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE (`assemble_windowed_parameterized_table` / `assemble_windowed_damped_table`) or Duffy | `sumpy`, `pyfmmlib` | `test_volume_fmm.py`, `test_fmm_invariants.py`, `test_windowed_damped.py`, `test_rke_table_assembly.py` |
+| **Yukawa** (Modified Helmholtz, $\lambda > 0$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE or Duffy | `sumpy` | `test_volume_fmm.py`, `test_windowed_damped.py`, `test_component_validation_matrix.py` |
+| **Biharmonic** | 2D, 3D | Scalar potential | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
+| **Stokes & Kelvin** | 2D, 3D | Velocity/displacement, pressure, stress components | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
+| **Biot–Savart & Maxwell** | 3D | Signed vector components, complex potential & curl | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
+| **Cahn–Hilliard** | 2D | Potential, Laplacian, target gradients | Duffy / adaptive | `sumpy` | `test_cahn_hilliard.py`, `test_component_validation_matrix.py` |
+| **RBFs & Gaussian mixtures** | 2D, 3D | Gaussian, MQ, IMQ, TPS, signed mixtures | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
+| **Fractional Laplacian** $(-\Delta)^s$ | 1D, 2D, 3D | Cell-constant collocation + exterior normalizer | {mod}`volumential.fractional` | `sumpy` | `test_fractional_cell_constant.py`, `test_component_validation_matrix.py` |
+
+See {doc}`derivative_support` for source/target/mixed derivative wrapper rules,
+{doc}`windowed-rke-tables` for parameterized Helmholtz/Yukawa assembly, and
+{doc}`free-space-components` for Cartesian component definitions.
+
+## Test tiers and CI partitioning
+
+| Tier | Command | Where it runs | What it enforces |
+| --- | --- | --- | --- |
+| **Default PR suite** | `pytest` | Pull-request CI and `main` pushes | Schema & cache contracts, symmetry & orbit invariants, $O(h^q)$ convergence, graded-tree reciprocity/linearity, Sumpy==FMMLib equivalence, List 1 GEMM/CSR parity, 31-case component validation matrix (`test_component_validation_matrix.py`, 0 skips allowed), and smoke examples. |
+| **Full-accuracy suite** | `pytest -m full_accuracy --full-accuracy` | Scheduled/manual `CI Full` on PoCL CPU; locally on any fp64 device | High-order 2D/3D Duffy accuracy, 3D Laplace/Helmholtz/Yukawa manufactured convergence, and PDE residual checks (fails if any marked test is skipped). |
+| **Long-run suite** | `pytest --longrun` | Developer / dedicated compute runs | Large quadrature and high-order table generation tests beyond PR budgets. |
+| **Measured evidence** | External benchmark drivers pinned to a commit | Dedicated hosts (never PR CI) | Timing, memory, and parameter sweeps following {doc}`../benchmarks/index`. |
+
+The Linux CI jobs publish per-suite pass/fail/skip counts plus raw JUnit XML
+and `validation-cases.csv` artifacts. Every pull request requires every case in
+`test/test_component_validation_matrix.py` to pass without skips.
+
+When adding a new kernel or derivative mode, update this matrix in the same
+pull request that adds tests.

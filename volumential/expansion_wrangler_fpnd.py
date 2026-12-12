@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Compatibility shim for the fpnd expansion wranglers.
+"""Compatibility shim for the fpnd expansion wranglers.
 
 The implementation now lives in :mod:`volumential.wranglers`, one module per
 concern.  This module keeps the historical import path working: every name that

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Introspection of :mod:`sumpy` kernels for near-field table symmetry.
+"""Introspection of :mod:`sumpy` kernels for near-field table symmetry.
 
 Figures out how target kernels wrap their base kernel, which source kernels
 they imply, and what constant source direction (if any) a directional source

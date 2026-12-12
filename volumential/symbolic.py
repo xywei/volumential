@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Symbolic (:mod:`pymbolic`) building blocks for analytic fields.
+"""Symbolic (:mod:`pymbolic`) building blocks for analytic fields.
 
 This module owns
 

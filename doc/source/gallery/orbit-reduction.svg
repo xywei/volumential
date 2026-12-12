@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 450" role="img" aria-labelledby="title desc">
+  <title id="title">Symmetry orbit reduction from precomputation to runtime (schematic)</title>
+  <desc id="desc">Three-stage schematic. Raw near-field neighbor cases in 2D (D4) or 3D (Oh) are canonicalized into minimal symmetry orbits and stored in SQLite v5.0 compact tables. At runtime, CPU execution packs orbits into dense BLAS Level-3 GEMM blocks (list1_gemm) while GPU execution evaluates compressed interactions directly via OpenCL CSR arithmetic lookup (list1).</desc>
+  <rect width="1080" height="450" rx="24" fill="#ffffff"/>
+  <text x="44" y="50" font-family="system-ui, sans-serif" font-size="28" font-weight="700" fill="#172033">From symmetry orbits to fast List 1 evaluation</text>
+  <text x="44" y="82" font-family="system-ui, sans-serif" font-size="18" fill="#556070">Schematic: hyperoctahedral symmetry shrinks precomputation, storage, and memory bandwidth.</text>
+
+  <g font-family="system-ui, sans-serif" text-anchor="middle">
+    <!-- Stage 1: Raw interactions -->
+    <rect x="44" y="138" width="268" height="214" rx="18" fill="#f1f4f7" stroke="#b5bec8" stroke-width="2"/>
+    <text x="178" y="176" font-size="19" font-weight="700" fill="#35404b">1. Raw List 1 cases</text>
+    <text x="178" y="206" font-size="16" fill="#556070">All neighbor offsets</text>
+    <rect x="68" y="224" width="220" height="50" rx="10" fill="#ffffff" stroke="#c7ced8" stroke-width="1.5"/>
+    <text x="178" y="246" font-size="15" font-weight="700" fill="#35404b">2D: 21 cases (D4, |G|=8)</text>
+    <text x="178" y="266" font-size="14" fill="#556070">same + 2x coarse/fine</text>
+    <rect x="68" y="284" width="220" height="50" rx="10" fill="#ffffff" stroke="#c7ced8" stroke-width="1.5"/>
+    <text x="178" y="306" font-size="15" font-weight="700" fill="#35404b">3D: 207 cases (Oh, |G|=48)</text>
+    <text x="178" y="326" font-size="14" fill="#556070">27 same-level -&gt; 4 orbits</text>
+
+    <!-- Stage 2: Canonical orbits + SQLite v5.0 -->
+    <rect x="372" y="138" width="290" height="214" rx="18" fill="#f3f1ff" stroke="#a399df" stroke-width="2"/>
+    <text x="517" y="176" font-size="19" font-weight="700" fill="#4c438c">2. Canonical orbits</text>
+    <text x="517" y="206" font-size="16" fill="#625a90">orbit_arithmetic + SQLite v5.0</text>
+    <rect x="396" y="224" width="242" height="50" rx="10" fill="#ffffff" stroke="#b9b1e8" stroke-width="1.5"/>
+    <text x="517" y="246" font-size="15" font-weight="700" fill="#4c438c">Vectorized group action</text>
+    <text x="517" y="266" font-size="14" fill="#625a90">canonical (case, target) reps</text>
+    <rect x="396" y="284" width="242" height="50" rx="10" fill="#ffffff" stroke="#b9b1e8" stroke-width="1.5"/>
+    <text x="517" y="306" font-size="15" font-weight="700" fill="#4c438c">Compact .npz / WAL cache</text>
+    <text x="517" y="326" font-size="14" fill="#625a90">up to 8x (2D) / 48x (3D) smaller</text>
+
+    <!-- Stage 3A: CPU GEMM -->
+    <rect x="728" y="118" width="308" height="114" rx="18" fill="#fff7df" stroke="#e3b547" stroke-width="2"/>
+    <text x="882" y="152" font-size="18" font-weight="700" fill="#7a5407">3a. CPU tiled GEMM (default)</text>
+    <text x="882" y="180" font-size="15" fill="#7a650e">list1_gemm groups interactions by</text>
+    <text x="882" y="202" font-size="15" fill="#7a650e">case -&gt; BLAS Level-3 MatMul</text>
+
+    <!-- Stage 3B: GPU CSR -->
+    <rect x="728" y="256" width="308" height="114" rx="18" fill="#eef4ff" stroke="#8ba8e8" stroke-width="2"/>
+    <text x="882" y="290" font-size="18" font-weight="700" fill="#27457f">3b. GPU OpenCL CSR</text>
+    <text x="882" y="318" font-size="15" fill="#52698f">list1 maps (case, target, source)</text>
+    <text x="882" y="340" font-size="15" fill="#52698f">on the fly via symmetry codes</text>
+  </g>
+
+  <!-- Arrows -->
+  <g fill="none" stroke="#7b8794" stroke-width="4">
+    <path d="M312 245h48"/>
+    <path d="M662 245 C694 245 694 175 715 175"/>
+    <path d="M662 245 C694 245 694 313 715 313"/>
+  </g>
+  <g fill="#7b8794">
+    <polygon points="372,245 358,236 358,254"/>
+    <polygon points="728,175 714,166 714,184"/>
+    <polygon points="728,313 714,304 714,322"/>
+  </g>
+
+  <!-- Footer ribbon -->
+  <rect x="80" y="394" width="920" height="38" rx="19" fill="#f8fafc"/>
+  <text x="540" y="419" text-anchor="middle" font-family="system-ui, sans-serif" font-size="17" fill="#556070">Signed kernel symmetries (gradients, derivatives) preserve exact parity factors in every orbit.</text>
+</svg>

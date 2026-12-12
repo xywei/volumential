@@ -31,9 +31,9 @@ full picture):
   an unpinned version — the error-level smoke subset, not the `ruff.toml` rule
   set. The pinned full check above is a local check; it can fail on baseline
   diagnostics that pull-request CI never looks at.
-- The documentation build runs in `CI Full`, which has **no** `pull_request`
-  trigger. A documentation change that breaks the `-W` build is not caught
-  until it is on `main`.
+- The documentation build (`sphinx-build -W --keep-going -n`, `coverage`,
+  `interrogate`, and `linkcheck`) runs in `CI` on every pull request targeting
+  `main`.
 - On a **stacked** pull request — one whose base is another branch — `CI` does
   not run at all: its `pull_request` trigger is restricted to base `main`. A
   stacked change gets no lint, type, test or example job until the stack
@@ -43,7 +43,7 @@ full picture):
 
 - **Tests.** A behaviour change without a test that fails before it is not
   reviewable. For a new kernel, mode or derivative path, also update
-  {doc}`../user-guide/validation_matrix` in the same pull request — a feature
+  {doc}`../user-guide/supported-kernels` in the same pull request — a feature
   is not "covered" until there is at least one CI-friendly regression test, and
   for high-order numerical claims either a `full_accuracy` test or a documented
   benchmark and provenance path.
