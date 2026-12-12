@@ -92,7 +92,7 @@ def test_cache_invalidation_on_config_param_and_schema_mismatch(ctx_factory, tmp
         )
         assert rec4 is True
 
-    # Corrupt schema_version to an older version -> manager resets cleanly
+    # Corrupt schema_version to an older version -> manager preserves file and refuses
     conn = sqlite3.connect(str(db))
     conn.execute(
         "UPDATE nearfield_cache_meta SET value_text='4.0' WHERE key='schema_version'"
@@ -100,9 +100,30 @@ def test_cache_invalidation_on_config_param_and_schema_mismatch(ctx_factory, tmp
     conn.commit()
     conn.close()
 
-    with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
-        assert mgr.cache_schema_version == TABLE_CACHE_SCHEMA_VERSION
-        assert not mgr._record_exists(TableRequest.from_args(2, "Yukawa", 2, 0))
+    with pytest.raises(RuntimeError, match="schema"):
+        NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False)
+    # Existing rows were preserved intact
+    conn = sqlite3.connect(str(db))
+    assert conn.execute("SELECT COUNT(*) FROM nearfield_cache").fetchone()[0] == 1
+    conn.close()
+
+    # Cahn-Hilliard coefficient mismatch must trigger a cache miss
+    db_ch = tmp_path / "ch.sqlite"
+    with NearFieldInteractionTableManager(
+        str(db_ch), root_extent=1.0, dtype=np.complex128, progress_bar=False
+    ) as mgr:
+        _, ch_rec1 = mgr.get_table(
+            2, "Cahn-Hilliard", q_order=1, queue=queue, b=3.5, c=2.0, build_config=_fast_cfg()
+        )
+        assert ch_rec1 is True
+        _, ch_rec2 = mgr.get_table(
+            2, "Cahn-Hilliard", q_order=1, queue=queue, b=3.5, c=2.0, build_config=_fast_cfg()
+        )
+        assert ch_rec2 is False
+        _, ch_rec3 = mgr.get_table(
+            2, "Cahn-Hilliard", q_order=1, queue=queue, b=4.0, c=2.0, build_config=_fast_cfg()
+        )
+        assert ch_rec3 is True
 
 
 def test_read_only_and_root_extent_guards(ctx_factory, tmp_path):
@@ -186,8 +207,41 @@ def test_external_table_registration_checksum_and_tamper_detection(ctx_factory, 
                 sumpy_knl=HelmholtzKernel(2), k=2.0,
             )
 
-    # Tamper with stored provenance kwarg -> checksum verification must reject
+    # Reject truncated interaction gallery on registration
+    with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
+        trunc = NearFieldInteractionTable(
+            dim=2, quad_order=2, dtype=np.float64,
+            sumpy_kernel=YukawaKernel(2), derive_kernel_func=False,
+            source_box_extent=0.5, progress_bar=False,
+        )
+        trunc.build_table(queue=queue, build_config=_fast_cfg(), lam=2.0)
+        trunc.interaction_case_vecs = trunc.interaction_case_vecs[:2]
+        with pytest.raises(ValueError, match="interaction_case_vecs"):
+            mgr.register_external_table(2, "Yukawa", 2, trunc, source_box_level=1, lam=2.0)
+
+    # Tamper with stored numerical array data (leaving metadata & checksum untouched)
+    import io
+
     conn = sqlite3.connect(str(db))
+    raw_blob = conn.execute("SELECT payload FROM nearfield_cache").fetchone()[0]
+    with np.load(io.BytesIO(raw_blob), allow_pickle=False) as zf:
+        arrays = {k: zf[k].copy() for k in zf.files}
+    arrays["reduced_data"][0] += 1.0
+    buf = io.BytesIO()
+    np.savez(buf, **arrays)
+    conn.execute("UPDATE nearfield_cache SET payload=?", (buf.getvalue(),))
+    conn.commit()
+    conn.close()
+
+    with NearFieldInteractionTableManager(
+        str(db), root_extent=1.0, read_only=True, progress_bar=False
+    ) as ro_mgr:
+        with pytest.raises(KeyError, match="checksum"):
+            ro_mgr.load_saved_table(2, "Yukawa", 2, source_box_level=1, lam=2.0)
+
+    # Restore original payload and tamper with stored provenance kwarg -> also rejected
+    conn = sqlite3.connect(str(db))
+    conn.execute("UPDATE nearfield_cache SET payload=?", (raw_blob,))
     conn.execute(
         "UPDATE nearfield_cache_kwargs SET value_text='tampered' WHERE key='provenance_method'"
     )
@@ -250,6 +304,10 @@ def test_kernel_lookup_and_helpers(tmp_path):
     assert _external_payload_checksum({"a": np.array([1.0])}) == _external_payload_checksum(
         {"a": np.array([1.0])}
     )
+    req = TableRequest.from_args(2, "Laplace", 2, 0)
+    assert req.kernel.dim == 2
+    with pytest.raises(ValueError, match="dim must be positive"):
+        TableRequest.from_args(0, "Constant", 1)
 
 
 def test_removed_legacy_kwargs_fail_loudly(tmp_path):

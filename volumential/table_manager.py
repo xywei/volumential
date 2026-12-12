@@ -84,7 +84,10 @@ class KernelSpec:
     @classmethod
     def from_args(cls, dim, kernel_type):
         """Normalize raw *dim* and *kernel_type* arguments."""
-        return cls(dim=int(dim), kernel_type=str(kernel_type))
+        dim_int = int(dim)
+        if dim_int <= 0:
+            raise ValueError(f"dim must be positive, got {dim_int}")
+        return cls(dim=dim_int, kernel_type=str(kernel_type))
 
 
 @dataclass(frozen=True)
@@ -110,30 +113,35 @@ class TableDiscretization:
 
 @dataclass(frozen=True)
 class TableRequest:
-    """Composite cache key ``(kernel_spec, discretization)`` for a table slot."""
+    """Composite cache key ``(kernel, discretization)`` for a table slot."""
 
-    kernel_spec: KernelSpec
+    kernel: KernelSpec
     discretization: TableDiscretization
 
     @classmethod
     def from_args(cls, dim, kernel_type, q_order, source_box_level=0):
         """Build a :class:`TableRequest` from scalar slot arguments."""
         return cls(
-            kernel_spec=KernelSpec.from_args(dim=dim, kernel_type=kernel_type),
+            kernel=KernelSpec.from_args(dim=dim, kernel_type=kernel_type),
             discretization=TableDiscretization.from_args(
                 q_order=q_order, source_box_level=source_box_level
             ),
         )
 
     @property
+    def kernel_spec(self):
+        """Alias for :attr:`kernel`."""
+        return self.kernel
+
+    @property
     def dim(self):
         """Spatial dimension."""
-        return self.kernel_spec.dim
+        return self.kernel.dim
 
     @property
     def kernel_type(self):
         """Kernel cache identifier."""
-        return self.kernel_spec.kernel_type
+        return self.kernel.kernel_type
 
     @property
     def q_order(self):
@@ -507,12 +515,13 @@ class _CahnHilliardLaplacianKernel(CahnHilliardKernel):
 
 
 def _uses_screened_derivative_table(sumpy_knl):
-    if sumpy_knl is None or getattr(sumpy_knl, "dim", None) != 2:
+    """Return True for 2D derivative tables of Helmholtz/Yukawa/Cahn-Hilliard kernels."""
+    from sumpy.kernel import HelmholtzKernel, YukawaKernel
+
+    if sumpy_knl is None or getattr(sumpy_knl, "dim", None) != 2 or not hasattr(sumpy_knl, "inner_kernel"):
         return False
-    base = sumpy_knl.get_base_kernel() if hasattr(sumpy_knl, "get_base_kernel") else sumpy_knl
-    return base is not sumpy_knl and (
-        hasattr(base, "helmholtz_k_name") or hasattr(base, "yukawa_lambda_name")
-    )
+    base = sumpy_knl.get_base_kernel()
+    return isinstance(base, (HelmholtzKernel, YukawaKernel, CahnHilliardKernel))
 
 
 # }}}
@@ -628,39 +637,89 @@ class NearFieldInteractionTableManager:
             """
         )
 
+    def _table_exists(self, table_name):
+        row = self.datafile.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
     def _init_schema(self):
-        self._create_tables()
-        stored_version = self._get_meta_value("schema_version")
-        columns = {
-            row["name"]
-            for row in self.datafile.execute("PRAGMA table_info(nearfield_cache)")
-        }
-        schema_ok = (
-            "payload" in columns
-            and stored_version in (None, TABLE_CACHE_SCHEMA_VERSION)
-        )
-        if not schema_ok:
-            if self._read_only:
+        if self._read_only:
+            if not self._table_exists("nearfield_cache") or not self._table_exists(
+                "nearfield_cache_meta"
+            ):
+                raise RuntimeError(
+                    f"Table cache {self.filename} is missing required schema tables."
+                )
+            columns = {
+                row["name"]
+                for row in self.datafile.execute("PRAGMA table_info(nearfield_cache)")
+            }
+            stored_version = self._get_meta_value("schema_version")
+            if "payload" not in columns or stored_version != TABLE_CACHE_SCHEMA_VERSION:
                 raise RuntimeError(
                     f"Table cache {self.filename} has incompatible schema "
                     f"{stored_version!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r})."
                 )
-            logger.warning(
-                "Resetting incompatible table cache %s (schema %r -> %r).",
-                self.filename,
-                stored_version,
-                TABLE_CACHE_SCHEMA_VERSION,
-            )
-            self.datafile.execute("DROP TABLE IF EXISTS nearfield_cache_kwargs")
-            self.datafile.execute("DROP TABLE IF EXISTS nearfield_cache")
-            self.datafile.execute("DROP TABLE IF EXISTS nearfield_cache_meta")
-            self._create_tables()
-            stored_version = None
+            self.cache_schema_version = stored_version
+            return
 
-        if stored_version is None and not self._read_only:
-            self._store_meta_value("schema_version", TABLE_CACHE_SCHEMA_VERSION)
-        self.cache_schema_version = stored_version or TABLE_CACHE_SCHEMA_VERSION
-        self.datafile.commit()
+        # Run version inspection and schema creation atomically under a write lock
+        # so concurrent initializers cannot race and legacy/populated databases are
+        # never silently dropped.
+        self.datafile.execute("BEGIN IMMEDIATE")
+        try:
+            has_cache = self._table_exists("nearfield_cache")
+            has_meta = self._table_exists("nearfield_cache_meta")
+            if not has_cache and not has_meta:
+                self._create_tables()
+                self._store_meta_value("schema_version", TABLE_CACHE_SCHEMA_VERSION)
+                self.cache_schema_version = TABLE_CACHE_SCHEMA_VERSION
+                self.datafile.commit()
+                return
+
+            columns = (
+                {
+                    row["name"]
+                    for row in self.datafile.execute("PRAGMA table_info(nearfield_cache)")
+                }
+                if has_cache
+                else set()
+            )
+            stored_version = (
+                self._get_meta_value("schema_version") if has_meta else None
+            )
+            row_count = (
+                self.datafile.execute(
+                    "SELECT COUNT(*) FROM nearfield_cache"
+                ).fetchone()[0]
+                if has_cache
+                else 0
+            )
+            if "payload" in columns and stored_version == TABLE_CACHE_SCHEMA_VERSION:
+                self._create_tables()
+                self.cache_schema_version = stored_version
+                self.datafile.commit()
+                return
+            if "payload" in columns and stored_version is None and row_count == 0:
+                self._create_tables()
+                self._store_meta_value("schema_version", TABLE_CACHE_SCHEMA_VERSION)
+                self.cache_schema_version = TABLE_CACHE_SCHEMA_VERSION
+                self.datafile.commit()
+                return
+
+            self.datafile.rollback()
+            raise RuntimeError(
+                f"Table cache {self.filename} has incompatible or missing schema "
+                f"version {stored_version!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r}). "
+                "Existing cache contents were preserved; remove the legacy file or "
+                "open a fresh cache path."
+            )
+        except Exception:
+            if self.datafile.in_transaction:
+                self.datafile.rollback()
+            raise
 
     def _get_meta_value(self, key):
         row = self.datafile.execute(
@@ -1231,9 +1290,13 @@ class NearFieldInteractionTableManager:
 
             table.mode_normalizers[:] = payload["mode_normalizers"]
             table.kernel_exterior_normalizers[:] = payload["kernel_exterior_normalizers"]
-            table.interaction_case_vecs = [
-                list(vec) for vec in np.asarray(payload["interaction_case_vecs"])
-            ]
+            gallery_arr = np.asarray(payload["interaction_case_vecs"])
+            if gallery_arr.shape != (table.n_cases, table.dim):
+                raise KeyError(
+                    f"cached interaction_case_vecs shape {gallery_arr.shape} "
+                    f"does not match expected {(table.n_cases, table.dim)}"
+                )
+            table.interaction_case_vecs = [list(vec) for vec in gallery_arr]
             table.case_indices[:] = payload["case_indices"]
             table.symmetry_source_direction = (
                 np.asarray(payload["symmetry_source_direction"], dtype=np.float64)
@@ -1322,6 +1385,23 @@ class NearFieldInteractionTableManager:
             if loaded_val is None or not self._kernel_parameter_values_match(loaded_val, pvalue):
                 raise KeyError(f"cached kernel parameter {pname!r} mismatch")
 
+        base_knl = (
+            kernel_bundle.sumpy_kernel.get_base_kernel()
+            if kernel_bundle.sumpy_kernel is not None
+            and hasattr(kernel_bundle.sumpy_kernel, "get_base_kernel")
+            else kernel_bundle.sumpy_kernel
+        )
+        if isinstance(base_knl, CahnHilliardKernel):
+            for ch_key in ("b", "c", "approx_at_origin"):
+                req_present = ch_key in kwargs and kwargs[ch_key] is not None
+                loaded_present = ch_key in loaded_kwargs and loaded_kwargs[ch_key] is not None
+                if req_present != loaded_present:
+                    raise KeyError(f"cached Cahn-Hilliard coefficient {ch_key!r} mismatch")
+                if req_present and not self._kernel_parameter_values_match(
+                    loaded_kwargs[ch_key], kwargs[ch_key]
+                ):
+                    raise KeyError(f"cached Cahn-Hilliard coefficient {ch_key!r} mismatch")
+
         for k, v in loaded_kwargs.items():
             if k not in _PAYLOAD_OWNED_ATTRIBUTES:
                 setattr(table, k, v)
@@ -1372,9 +1452,9 @@ class NearFieldInteractionTableManager:
         t_build_end = time.perf_counter()
         assert table.is_built
 
-        t_ser_start = time.perf_counter()
+        t_serialize_start = time.perf_counter()
         payload_blob = _serialize_table_payload(table)
-        t_ser_end = time.perf_counter()
+        t_serialize_end = time.perf_counter()
 
         base, shift = self._case_encoding_params(table)
         record_values = (
@@ -1393,7 +1473,7 @@ class NearFieldInteractionTableManager:
 
         self.last_compute_timings = {
             "table_build_s": t_build_end - t_build_start,
-            "payload_serialize_s": t_ser_end - t_ser_start,
+            "payload_serialize_s": t_serialize_end - t_serialize_start,
             "db_write_commit_s": t_write_end - t_write_start,
             "total_s": t_write_end - t_build_start,
             "payload_bytes": len(payload_blob),
@@ -1441,6 +1521,12 @@ class NearFieldInteractionTableManager:
         expected_nq = req.q_order**req.dim
         if int(table.n_q_points) != expected_nq or int(table.n_pairs) != expected_nq**2:
             raise ValueError("table mode/pair counts do not match request")
+        gallery_arr = np.asarray(table.interaction_case_vecs)
+        if gallery_arr.shape != (int(table.n_cases), req.dim):
+            raise ValueError(
+                f"table interaction_case_vecs shape {gallery_arr.shape} "
+                f"does not match expected {(int(table.n_cases), req.dim)}"
+            )
 
         kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
         self._extract_kernel_parameter_values(kernel_bundle.sumpy_kernel, kwargs)

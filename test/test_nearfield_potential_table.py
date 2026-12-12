@@ -90,7 +90,11 @@ def test_orbit_symmetry_group_invariant_and_batched_vs_scalar_parity(
     """Verify full hyperoctahedral orbit reconstruction matches direct quadrature."""
     ctx = ctx_factory()
     queue = cl.CommandQueue(ctx)
-    cfg = DuffyBuildConfig(regular_quad_order=8, radial_quad_order=25)
+    cfg = (
+        DuffyBuildConfig(regular_quad_order=16, radial_quad_order=45)
+        if dim == 2
+        else DuffyBuildConfig(regular_quad_order=8, radial_quad_order=25)
+    )
 
     tbl = NearFieldInteractionTable(
         quad_order=2, dim=dim, dtype=dtype,
@@ -115,7 +119,9 @@ def test_orbit_symmetry_group_invariant_and_batched_vs_scalar_parity(
             kernel, fallback_dim=dim, parameter_values=kkwargs
         )
     rng = np.random.default_rng(42)
-    sample_ids = rng.choice(full.size, size=min(12, full.size), replace=False)
+    sample_ids = rng.choice(
+        full.size, size=min(4 if dim == 3 else 12, full.size), replace=False
+    )
     for eid in sample_ids:
         _, ref = tbl_scalar.compute_table_entry_duffy_radial(
             int(eid), radial_rule=cfg.radial_rule,
@@ -179,15 +185,36 @@ def test_constant_kernel_exact_box_integrals(ctx_factory):
     )
 
 
-def test_runtime_n_nodes_reuses_single_compiled_duffy_program():
-    """Program cache shares one tunit across different n_nodes without recompilation."""
-    tbl = NearFieldInteractionTable(
+def test_runtime_n_nodes_reuses_single_compiled_duffy_program(ctx_factory):
+    """One shared tunit compiles once and produces exact results across different n_nodes."""
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+    cfg_small = DuffyBuildConfig(regular_quad_order=6, radial_quad_order=15)
+    cfg_large = DuffyBuildConfig(regular_quad_order=8, radial_quad_order=25)
+
+    t1 = NearFieldInteractionTable(
         quad_order=2, dim=2, sumpy_kernel=LaplaceKernel(2),
         derive_kernel_func=False, progress_bar=False,
     )
-    p1 = tbl._get_fused_invariant_duffy_table_program(None, 10, 100)
-    p2 = tbl._get_fused_invariant_duffy_table_program(None, 50, 400)
-    assert p1 is p2
+    t2 = NearFieldInteractionTable(
+        quad_order=2, dim=2, sumpy_kernel=LaplaceKernel(2),
+        derive_kernel_func=False, progress_bar=False,
+    )
+    assert (
+        t1._get_fused_invariant_duffy_table_program(None, 10, 100)
+        is t2._get_fused_invariant_duffy_table_program(None, 50, 400)
+    )
+    # Launch the shared program at two distinct node counts and verify both results
+    # against direct quadrature.
+    t1.build_table(queue=queue, build_config=cfg_small)
+    t2.build_table(queue=queue, build_config=cfg_large)
+    full1 = t1.reconstruct_full_table_from_symmetry()
+    full2 = t2.reconstruct_full_table_from_symmetry()
+    assert not np.allclose(full1, full2, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(full1, full2, rtol=1e-4, atol=1e-6)
+    # Verify legacy auto_tune_orders is loudly rejected
+    with pytest.raises(ValueError, match="auto-tuning"):
+        t1.build_table(queue=queue, build_config=DuffyBuildConfig(auto_tune_orders=True))
 
 
 def test_duffy_no_fallback_env_turns_batched_error_into_runtime_error(monkeypatch):

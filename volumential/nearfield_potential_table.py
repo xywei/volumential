@@ -2628,12 +2628,17 @@ class NearFieldInteractionTable:
         )
 
     def _resolve_duffy_build_config(self, build_config, queue, kernel_kwargs=None):
+        if build_config.auto_tune_orders or build_config.auto_tune_candidates is not None:
+            raise ValueError(
+                "DuffyBuildConfig auto-tuning (auto_tune_orders / auto_tune_candidates) "
+                "has been removed; pass explicit regular_quad_order and radial_quad_order "
+                "(or 'auto' for dimension-based defaults)."
+            )
         regular_quad_order = build_config.regular_quad_order
         radial_quad_order = build_config.radial_quad_order
 
         auto_requested = (
-            build_config.auto_tune_orders
-            or _is_auto_quad_order(regular_quad_order)
+            _is_auto_quad_order(regular_quad_order)
             or _is_auto_quad_order(radial_quad_order)
         )
         if auto_requested:
@@ -2641,27 +2646,22 @@ class NearFieldInteractionTable:
             default_rad = 41 if self.dim == 1 else 61
             regular_quad_order = (
                 default_reg
-                if (build_config.auto_tune_orders or _is_auto_quad_order(regular_quad_order))
+                if _is_auto_quad_order(regular_quad_order)
                 else int(regular_quad_order)
             )
             radial_quad_order = (
                 default_rad
-                if (build_config.auto_tune_orders or _is_auto_quad_order(radial_quad_order))
+                if _is_auto_quad_order(radial_quad_order)
                 else int(radial_quad_order)
             )
-            self.last_duffy_order_selection = {
-                "auto_tuned": False,
-                "selected_regular_quad_order": regular_quad_order,
-                "selected_radial_quad_order": radial_quad_order,
-            }
         else:
             regular_quad_order = int(regular_quad_order)
             radial_quad_order = int(radial_quad_order)
-            self.last_duffy_order_selection = {
-                "auto_tuned": False,
-                "selected_regular_quad_order": regular_quad_order,
-                "selected_radial_quad_order": radial_quad_order,
-            }
+        self.last_duffy_order_selection = {
+            "auto_tuned": False,
+            "selected_regular_quad_order": regular_quad_order,
+            "selected_radial_quad_order": radial_quad_order,
+        }
 
         return DuffyBuildConfig(
             radial_rule=build_config.radial_rule,
