@@ -118,24 +118,39 @@ def _build_graded_tree(queue, dim: int, q_order: int, base_levels: int = 3):
     return pts.T, wts, trav
 
 
+def _compact_bump_and_laplacian(pts):
+    """Exact C^3 compactly supported bump u(x) = prod_j (1 - 4 x_j^2)^4 on [-0.5, 0.5]^d."""
+    dim = pts.shape[0]
+    t2 = pts * pts
+    w = np.maximum(1.0 - 4.0 * t2, 0.0)
+    p = w**4
+    p_dd = 32.0 * (w**2) * (28.0 * t2 - 1.0)
+    u = np.prod(p, axis=0)
+    lap = np.zeros_like(u)
+    for j in range(dim):
+        prod_other = np.ones_like(u)
+        for i in range(dim):
+            if i != j:
+                prod_other = prod_other * p[i]
+        lap = lap + p_dd[j] * prod_other
+    return u, lap
+
+
 @pytest.mark.parametrize(
-    ("dim", "q_order", "coarse_l", "fine_l", "alpha"),
+    ("dim", "q_order", "coarse_l", "fine_l"),
     [
-        (2, 2, 3, 4, 40.0),
-        (2, 4, 3, 4, 40.0),
-        (3, 2, 2, 3, 18.0),
+        (2, 2, 3, 4),
+        (2, 4, 3, 4),
+        (3, 2, 2, 3),
     ],
 )
-def test_laplace_order_of_convergence(fp64_queue, shared_table_cache, dim, q_order, coarse_l, fine_l, alpha):
-    """Verify O(h^q) convergence on a smooth compactly supported Gaussian exact solution."""
-    # u(r) = exp(-alpha * r^2) => -Delta u = 2*alpha*(dim - 2*alpha*r^2) * exp(-alpha*r^2)
+def test_laplace_order_of_convergence(fp64_queue, shared_table_cache, dim, q_order, coarse_l, fine_l):
+    """Verify O(h^q) convergence on an exact compactly supported bump (zero exterior bias)."""
     def exact_u(pts):
-        r2 = np.sum(pts**2, axis=0)
-        return np.exp(-alpha * r2)
+        return _compact_bump_and_laplacian(pts)[0]
 
     def rhs_rho(pts):
-        r2 = np.sum(pts**2, axis=0)
-        return 2.0 * alpha * (dim - 2.0 * alpha * r2) * np.exp(-alpha * r2)
+        return -_compact_bump_and_laplacian(pts)[1]
 
     tbl = shared_table_cache(dim, "Laplace", q_order, queue=fp64_queue)
     knl = LaplaceKernel(dim)
@@ -152,17 +167,14 @@ def test_laplace_order_of_convergence(fp64_queue, shared_table_cache, dim, q_ord
 
 def test_helmholtz_2d_order_of_convergence(fp64_queue, tmp_path):
     """Verify O(h^q) convergence for 2D Helmholtz using fast windowed RKE tables."""
-    alpha = 40.0
     k_val = 4.0
 
     def exact_u(pts):
-        r2 = np.sum(pts**2, axis=0)
-        return np.exp(-alpha * r2).astype(np.complex128)
+        return _compact_bump_and_laplacian(pts)[0].astype(np.complex128)
 
     def rhs_rho(pts):
-        r2 = np.sum(pts**2, axis=0)
-        lap_u = (4.0 * alpha**2 * r2 - 4.0 * alpha) * np.exp(-alpha * r2)
-        return (-(lap_u + k_val**2 * np.exp(-alpha * r2))).astype(np.complex128)
+        u, lap = _compact_bump_and_laplacian(pts)
+        return (-(lap + k_val**2 * u)).astype(np.complex128)
 
     q_order = 3
     knl = HelmholtzKernel(2)

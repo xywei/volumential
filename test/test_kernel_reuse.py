@@ -189,9 +189,13 @@ def test_fused_duffy_program_reuse_and_hashability():
 
 
 @pytest.mark.parametrize(("kernel_name", "quad_order", "kernel_kwargs"), [("laplace", 3, None), ("helmholtz", 2, {"k": 1.5})])
-def test_fused_duffy_values_independent_of_entry_count(fp64_queue, kernel_name, quad_order, kernel_kwargs, monkeypatch):
+def test_fused_duffy_values_independent_of_entry_count(kernel_name, quad_order, kernel_kwargs, monkeypatch):
     import loopy as lp
 
+    from test._opencl_test_utils import create_fp64_context_or_skip
+
+    # Use an isolated context/queue so prior tests cannot pre-populate the executor cache.
+    queue = cl.CommandQueue(create_fp64_context_or_skip())
     tbl = _duffy_table_2d(kernel_name, quad_order)
     info = tbl._get_invariant_entry_info()
     n_total = len(info["entry_ids"])
@@ -199,7 +203,7 @@ def test_fused_duffy_values_independent_of_entry_count(fp64_queue, kernel_name, 
 
     def _vals(n):
         return tbl._batched_duffy_values_for_local_indices(
-            fp64_queue, info, np.arange(n, dtype=np.int64), "tanh-sinh-fast", 8, 21, 50, kernel_kwargs=kernel_kwargs
+            queue, info, np.arange(n, dtype=np.int64), "tanh-sinh-fast", 8, 21, 50, kernel_kwargs=kernel_kwargs
         )
 
     executors = []

@@ -175,9 +175,12 @@ def shared_table_cache(tmp_path_factory):
     and an in-process dictionary so identical tables are built at most once
     across the entire test session.
     """
+    import os
+
     import numpy as np
 
-    root_tmp_dir = tmp_path_factory.getbasetemp().parent
+    basetemp = tmp_path_factory.getbasetemp()
+    root_tmp_dir = basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
     mem_cache = {}
     default_queue = None
 
