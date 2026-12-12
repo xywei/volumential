@@ -257,17 +257,53 @@ def box_quad_duffy_radial(
     radial_quad_order=61,
     mp_dps=50,
 ):
-    """2D wrapper around :func:`box_quad_duffy_radial_nd` on ``[a, b] x [c, d]``."""
-    return box_quad_duffy_radial_nd(
-        func,
-        ((a, b), (c, d)),
-        singular_point,
-        args=args,
-        radial_rule=radial_rule,
-        deg_regular=deg_theta,
-        radial_quad_order=radial_quad_order,
-        mp_dps=mp_dps,
+    """2D polar-triangle Duffy quadrature on ``[a, b] x [c, d]`` around *singular_point*."""
+    sx = min(max(float(singular_point[0]), a), b)
+    sy = min(max(float(singular_point[1]), c), d)
+    if radial_rule == "adaptive":
+        return box_quad_duffy_radial_nd(
+            func, ((a, b), (c, d)), (sx, sy), args=args,
+            radial_rule=radial_rule, deg_regular=deg_theta,
+            radial_quad_order=radial_quad_order, mp_dps=mp_dps,
+        )
+
+    th_nodes, th_weights = sps.roots_legendre(deg_theta)
+    theta = 0.25 * np.pi * (th_nodes + 1.0)
+    w_theta = 0.25 * np.pi * th_weights
+    cos_sq = np.cos(theta) ** 2
+    sin_sq = np.sin(theta) ** 2
+    rho_nodes, rho_weights = _duffy_radial_nodes_weights(
+        radial_rule, radial_quad_order, mp_dps
     )
+    corners = ((a, c), (b, c), (b, d), (a, d))
+    scale_area = max(1.0, (b - a) * (d - c))
+    total = 0.0
+    for idx in range(4):
+        e1x = corners[idx][0] - sx
+        e1y = corners[idx][1] - sy
+        e2x = corners[(idx + 1) % 4][0] - sx
+        e2y = corners[(idx + 1) % 4][1] - sy
+        det = e1x * e2y - e1y * e2x
+        if abs(det) < 1.0e-14 * scale_area:
+            continue
+        for it, wt in enumerate(w_theta):
+            cs = cos_sq[it]
+            ss = sin_sq[it]
+            s2t = np.sin(2.0 * theta[it])
+            vals = []
+            for rho in rho_nodes:
+                u = cs * rho
+                v = ss * rho
+                x = sx + e1x * u + e2x * v
+                y = sy + e1y * u + e2y * v
+                val = _to_scalar(func(x, y, *args)) * (det * s2t * rho)
+                if not np.isfinite(val):
+                    val = 0.0 if rho < 1.0e-14 else (_ for _ in ()).throw(
+                        FloatingPointError((rho, x, y, val))
+                    )
+                vals.append(val)
+            total += wt * np.dot(rho_weights, vals)
+    return total, 0.0
 
 
 def box_quad(
