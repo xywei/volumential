@@ -193,7 +193,7 @@ def compute_harmonic_extension(
 # {{{ Goursat kernels
 
 
-class _GoursatKernel(ExpressionKernel):
+class GoursatKernel(ExpressionKernel):
     """Base class for 2D complex Goursat kernels used in biharmonic extension."""
 
     init_arg_names = ("dim",)
@@ -219,7 +219,7 @@ class _GoursatKernel(ExpressionKernel):
         return f"{self._repr_prefix}{self.dim}D"
 
 
-class ComplexLogKernel(_GoursatKernel):
+class ComplexLogKernel(GoursatKernel):
     """The Goursat kernel :math:`\\log |z| / (4 \\pi)`."""
 
     has_efficient_scale_adjustment = True
@@ -240,7 +240,7 @@ class ComplexLogKernel(_GoursatKernel):
         return expr
 
 
-class ComplexLinearLogKernel(_GoursatKernel):
+class ComplexLinearLogKernel(GoursatKernel):
     """The Goursat kernel :math:`-\\bar{z} \\log |z| / (4 \\pi)`."""
 
     _repr_prefix = "CplxLinLogKnl"
@@ -250,7 +250,7 @@ class ComplexLinearLogKernel(_GoursatKernel):
         return conj_z * var("log")(r), -1 / (4 * var("pi"))
 
 
-class ComplexLinearKernel(_GoursatKernel):
+class ComplexLinearKernel(GoursatKernel):
     """The Goursat kernel :math:`-z / (8 \\pi)`."""
 
     has_efficient_scale_adjustment = True
@@ -267,7 +267,7 @@ class ComplexLinearKernel(_GoursatKernel):
         return rscale * expr
 
 
-class ComplexFractionalKernel(_GoursatKernel):
+class ComplexFractionalKernel(GoursatKernel):
     """The Goursat kernel :math:`-i \\bar{z} / (4 \\pi z)`."""
 
     _repr_prefix = "CplxFracKnl"
