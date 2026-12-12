@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Device-resident near-field table payload cache.
+"""Device-resident near-field table payload cache.
 
 Both wrangler backends upload the same combined table arrays to the device
 and keep a small LRU of them keyed by table identity; this mixin owns that

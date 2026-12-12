@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Stable Lagrange basis evaluation helpers.
+"""Stable Lagrange basis evaluation helpers.
 
 This module owns the barycentric (first-kind) formulation of tensor-product
 Lagrange interpolation used by the near-field tables and the volume FMM

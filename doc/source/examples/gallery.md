@@ -273,7 +273,7 @@ source in the square, with no boundary to fit.
 - **A 3-D manufactured solve with spatial error diagnostics:** `poisson3d.py`.
 - **Volume and boundary integral machinery together, on a curved domain:** the
   2-D Poisson notebook.
-- **Helmholtz with the Laplace-table smooth correction:** `helmholtz2d.py` or
+- **Helmholtz with windowed RKE near-field tables:** `helmholtz2d.py` or
   `helmholtz3d.py`, which are convergence studies in the quadrature order.
 - **A large scattering application:** `branched_flow_helmholtz2d.py`.
 

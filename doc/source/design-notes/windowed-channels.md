@@ -15,55 +15,32 @@ device kernel is worst at.
 
 ## Channel assembly
 
-The reduced-kernel-expansion (RKE) idea is to assemble the fixed-parameter
-table as a linear combination of *parameter-independent* channel tables:
+The reduced-kernel-expansion (RKE) idea is to assemble a fixed-parameter
+near-field table as a linear combination of *parameter-independent* channel
+tables plus a smooth remainder. Earlier prototypes expanded Helmholtz and
+Yukawa in polynomial small-argument series ($r^{2n}\log r$, $r^{2n}$ in 2D;
+$r^{n-1}$ in 3D), which grow polynomially and lose conditioning as
+$\theta = |\text{parameter}| \cdot b$ increases.
 
-- 2D: $T(k) = T[\text{Laplace}] + c_0(k)\,T[\text{const}]
-  + \sum_n \bigl( a_n(k)\, T[r^{2n}\log r] + b_n(k)\, T[r^{2n}] \bigr)$
-- 3D: $T(k) = T[\text{Laplace}] + \sum_n c_n(k)\, T[r^{n-1}]$
+{mod}`volumential.rke_table_assembly` therefore uses **Gaussian-windowed
+singular channels** directly: each channel captures the kernel's singular germ
+near $r = 0$, decays rapidly beyond $r \sim b / \Theta$, and is computed once
+on the unit reference box $[0, 1]^d$ by batched 1D separable quadrature
+({mod}`volumential.windowed_entry`) for any `q_order >= 1` and
+`window_theta > 0`.
 
-with the exact small-argument series coefficients — the same series that
-defines the private `_HelmholtzSplitSeriesRemainderKernel` of
-{mod}`volumential.wranglers`. Yukawa uses the principal-branch substitution
-$k = i\lambda$, under which the assembled table is real.
-
-Every channel integrand is elementary (powers and `log`), so the channel family
-needs no special-function quadrature anywhere and is eligible for the batched
-device Duffy path — which is where the build-cost advantage comes from. It is
-eligibility, not a guarantee: `_get_channel_tables` forwards the caller's
-`build_config` to the table manager unchanged, so an adaptive configuration or
-a failed batched build records `scalar-adaptive` or `scalar-fallback` here like
-anywhere else (see {doc}`../user-guide/table-build-routing`), and a cost
-comparison should check the recorded routing rather than assume it. The channel family is parameter independent, so once it is
-built and cached, a further parameter costs only coefficient evaluation and a
-linear combination over the symmetry-reduced entries.
-
-The truncation order is chosen from the requested tolerance by an explicit
-majorant of the omitted series tail on the near-field separation region. The
-assembler returns `(table, certificate)`, where the **certificate** is a
-provenance dictionary recording that bound together with the numerically
-computed $L^1$ norms of the source basis functions — which is what converts a
-kernel-space bound into a table-entry bound.
-
-There is no status field on it: an assembly that cannot meet the bound does not
-return a refused certificate, it *raises* — `RKETruncationError` or
-`RKEConditioningError` for the classical assembler, `RKEWindowCoverageError` or
-`RKEWindowConditioningError` for the windowed one. A caller branches on the
-exception, not on a field.
+The assembler returns `(table, certificate)`, where the **certificate** records
+the channel peaks, remainder peak, recombination condition number, and
+quadrature orders. An assembly that cannot meet the coverage or conditioning
+bounds does not return a refused certificate — it *raises*
+`RKEWindowCoverageError` or `RKEWindowConditioningError`. A caller branches on
+the exception, not on a status field.
 
 The `ok` / `refused` / `failed` taxonomy that appears in measurement CSVs is a
 *caller-level* classification layered on top of that: the caller invokes the
 assembler, records `refused` when it raises one of the certified refusals
 above, and `failed` when it raises anything else. A refusal is a measurement,
 not an error, which is exactly why the row is kept rather than dropped.
-
-## Why the classical channels are not enough
-
-The classical channels $r^{2m}\log r$ and $r^{m-1}$ grow polynomially, so their
-coefficients and their table entries scale in opposite directions as the
-retained order rises. Past a modest $\theta = |{\rm parameter}| \cdot b$ (with
-$b$ the source-box extent) the linear combination is a cancelling sum of large
-terms and the certificate refuses before the accuracy target is met.
 
 ## The windowed channels
 
@@ -105,11 +82,16 @@ $2 + 2n$ in 2D for $n$ retained terms, because each 2D term contributes both an
 $r^{2n}$ and an $r^{2n}\log r$ channel. The remainder is evaluated online
 rather than tabulated, so it adds none.
 
-The channel family depends on the declaration $\Theta$ only, never on the swept
-parameter, so one cached family serves every $\theta = |{\rm parameter}|\cdot b$
-up to $\Theta$. The lower half plane is used for the branch of the square root,
-so the assembler's selected root is the outgoing branch at every sampled phase
-of a damped complex frequency, continuous with the $-ik$ endpoint.
+The channel family depends on `(dim, q_order, window_theta, p_star, heat_order)`
+only — never on the swept parameter or tree level — and is always computed and
+cached on the unit reference box $[0, 1]^d$ under `<cache_stem>.windowed/`.
+Physical entries at any `source_box_level` and `root_extent` scale exactly by
+$b^2$. In 3D, the smooth remainder radial profile is evaluated through a 1D
+Chebyshev Clenshaw surrogate combined with bidirectional upward/downward
+exponential-integral recurrences, reducing 3D `q=4` assembly from hundreds of
+seconds to a few seconds. The lower half plane is used for the branch of the
+square root, so the assembler's selected root is the outgoing branch at every
+sampled phase of a damped complex frequency, continuous with the $-ik$ endpoint.
 
 ## How an assembled table reaches the evaluator
 
@@ -128,9 +110,9 @@ payload checksum the load path verifies.
 
 ## Where to look
 
-- Mechanism and certificates: {mod}`volumential.rke_table_assembly`.
-- Online split that motivates the channel structure:
-  the windowed RKE assembly workflow in {doc}`../user-guide/helmholtz_split`.
+- Mechanism and certificates: {mod}`volumential.rke_table_assembly` and
+  {mod}`volumential.windowed_entry`.
+- Practical assembly workflow: {doc}`../user-guide/windowed-rke-tables`.
 - What a measurement of the assembly costs has to record before it is worth
   quoting — certificate status, condition numbers and per-parameter
   assembly, registration and load seconds all sit on top of it:
@@ -217,15 +199,11 @@ to 2.2e-10. At 160/251 it took 27.8 seconds and differed by at most
 The separate regression tests compare representative 3D entries with Duffy
 and smooth coarser-box integrals with tensor Gauss quadrature.
 
-### Choosing the channel builder for a complete table
+### Assembling a complete table
 
-Both complete windowed assemblers take `channel_builder`. The default,
-`"auto"`, uses the separable family wherever that builder applies: order
-at most six, window parameter at least four, and neither Duffy order
-given. Everywhere else it uses the Duffy builder, so a declaration the
-separable builder does not cover needs no switch. For example, this
-builds an order-four outgoing Helmholtz table with its smooth remainder
-and returns the conditioning certificate.
+Both complete windowed assemblers (`assemble_windowed_parameterized_table` and
+`assemble_windowed_damped_table`) use the fast separable channel builder across
+all `q_order >= 1` and `window_theta > 0` and return `(table, certificate)`:
 
 ```python
 from volumential.rke_table_assembly import assemble_windowed_parameterized_table
@@ -235,31 +213,16 @@ table, certificate = assemble_windowed_parameterized_table(
     root_extent=1.0, window_theta=16, p_star=6,
 )
 assert certificate["channel_builder"] == "separable"
-assert certificate["channel_builder_requested"] == "auto"
 assert certificate["channel_quadrature_orders"] == {"heat": 16}
+assert certificate["truncation_tail_bound"] == 0.0
 ```
 
-The certificate records the builder that ran in `channel_builder` and
-the requested value in `channel_builder_requested`. Pass
-`channel_builder="duffy"` to use the Duffy builder at its default
-orders. Passing `chan_regular_order` or `chan_radial_order` also selects
-it under `"auto"`, at the given orders. Pass
-`channel_builder="separable"` to require the separable family; outside
-its limits the assembler then raises instead of using Duffy. Until
-December 2026 the default was `"duffy"`.
-
-The separable family evaluates sixteen heat nodes per graded panel,
-calculates the requested channels together, and applies the same
-channel bounds and assembly checks. Its cache key includes the heat
-rule and order. Both builders can share a cache directory, and a Duffy
-family already in a cache stays valid and is used whenever the Duffy
-builder is selected. An incomplete or corrupt family rebuilds the
-missing channels using their actual channel indices. Real-parameter and
-damped assemblies reuse a valid family across parameters.
+The separable family evaluates `heat_order` nodes per graded panel (default 16),
+calculates all `p_star` channels jointly on the unit box $[0, 1]^d$, and caches
+them in `<cache_stem>.windowed/` (format v2). Real-parameter and damped
+assemblies reuse the same unit-box family across all tree levels and covered
+parameters; pass `force_channel_recompute=True` to rebuild the cached family.
 
 The measured configurations and accuracy limits are in
 {doc}`../benchmarks/complete-2d-windowed` for order-four 2D tables and
-{doc}`../benchmarks/complete-3d-windowed` for order-three 3D tables,
-which also has the measurement behind the default. The entry evaluator
-supports orders through six and window parameter at least four. Duffy
-angular and radial order arguments apply to the Duffy builder.
+{doc}`../benchmarks/complete-3d-windowed` for order-three 3D tables.

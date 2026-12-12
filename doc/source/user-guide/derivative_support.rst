@@ -24,8 +24,8 @@ Wrapper Types
    * - ``AxisSourceDerivative``
      - Cartesian derivative with respect to the source coordinate.
      - Axis index.
-     - Supported by the split-wrapper machinery where the backend accepts
-       source-derivative kernels.
+     - Supported by Duffy near-field tables and wranglers whose backend
+       accepts source-derivative kernels.
    * - ``DirectionalSourceDerivative``
      - Source derivative projected onto a user-provided direction vector.
      - Direction argument name and runtime vector.
@@ -54,27 +54,25 @@ Current Support Matrix
      - Regression tests cover orbit reconstruction, sign metadata, mixed
        full/reduced-table guards, and derivative payload reconstruction.
    * - Near-field table generation
-     - Helmholtz/Yukawa split basis
-     - Supported through wrapped split kernels where split metadata records the
-       derivative order.
-     - Supported for source wrappers accepted by the split wrapper chain;
-       directional source paths require runtime direction data.
-     - Supported only for wrapper combinations accepted by the split table
-       builder; unsupported full/reduced or base-table combinations fail
-       explicitly.
-     - Full-accuracy tests cover split/non-split tracking and selected
-       directional source derivative paths.
+     - Helmholtz/Yukawa (windowed RKE & Duffy)
+     - Supported via Duffy tables and regularized mixed 2D screened tables
+       (:mod:`volumential.mixed_laplace`).
+     - Supported for axis and fixed directional source derivatives via Duffy
+       tables; directional source paths require ``symmetry_source_direction``.
+     - Supported in 2D via :func:`volumential.mixed_laplace.build_mixed_screened_table`.
+     - Regression and full-accuracy tests cover derivative orbit signs and
+       mixed screened tables.
    * - Volume FMM wrangler
      - Laplace/Helmholtz/Yukawa free-space paths
      - Supported through target kernel wrappers where the backend accepts the
        derivative request.
-     - Supported for axis and directional source derivative wrappers in the
-       maintained split paths.
+     - Supported for axis and directional source derivative wrappers in
+       :mod:`sumpy` and dipole wrappers in :mod:`pyfmmlib`.
      - In 2D the regularized mixed tables below cover overlapping Laplace,
        outgoing Helmholtz and Yukawa volume data. FMMLIB accepts Laplace
        and Helmholtz, and Sumpy accepts all three.
-     - Regression and full-accuracy tests cover representative scalar,
-       target-derivative, source-derivative, and split directional paths.
+     - Regression and full-accuracy tests cover scalar, target-derivative,
+       source-derivative, and mixed-derivative paths.
    * - Table-manager named-kernel API
      - Laplace and selected Yukawa aliases
      - Supported for documented named derivative aliases.
@@ -91,8 +89,8 @@ starts. In particular:
 
 - missing Helmholtz/Yukawa parameters must raise ``TypeError`` or ``KeyError``
   with the missing parameter name;
-- unsupported split/base-table combinations must raise ``RuntimeError`` rather
-  than mixing incompatible reduced and full tables;
+- incompatible reduced and full table combinations must raise ``RuntimeError``
+  explicitly;
 - nested mixed source/target derivative wrappers should be treated as
   unsupported unless the specific table/FMM path has an explicit regression
   test and scaling rule;
@@ -115,7 +113,7 @@ for routine execution. Higher-cost checks are marker-gated:
 The scheduled/manual ``CI Full`` workflow runs these tests on the PoCL CPU of a
 GitHub-hosted runner. Locally they run on the fp64 device ``PYOPENCL_CTX``
 selects, CPU or GPU (see :doc:`../development/testing`); see
-:doc:`validation_matrix` for the broader validation partitioning.
+:doc:`supported-kernels` for the broader validation partitioning.
 
 Named Cartesian targets
 -----------------------
@@ -207,11 +205,10 @@ self interaction additionally requires an appropriate list-1 prescription.
      - An outer axis target derivative selects a gradient component; an inner
        directional source derivative supplies the dipole. Use a unit
        direction for an axis source derivative.
-   * - Sumpy split
-     - Helmholtz and Yukawa
-     - Individual axis target and axis/directional source derivatives are
-       supported on the tested split paths. Mixed split wrapper chains are
-       explicitly rejected.
+   * - Sumpy
+     - Laplace, Helmholtz, and Yukawa
+     - Supports axis target, axis source, and directional source derivatives,
+       plus 2D regularized mixed tables from :mod:`volumential.mixed_laplace`.
    * - Duffy tables
      - Laplace, Helmholtz and Yukawa
      - First source or target derivatives are locally integrable. A mixed

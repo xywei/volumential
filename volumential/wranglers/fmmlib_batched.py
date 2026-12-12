@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Batched far-field stages for the pyfmmlib backend.
+"""Batched far-field stages for the pyfmmlib backend.
 
 Two optional accelerations of the per-box pyfmmlib calls: a batched P2M via
 the ``*formmp_imany`` routines, and a GEMM-based L2P that reuses one dense

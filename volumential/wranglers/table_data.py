@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Marshalling of near-field interaction tables into device-ready arrays.
+"""Marshalling of near-field interaction tables into device-ready arrays.
 
 Flattens a per-level list of tables into combined value/normalizer arrays
 plus the reconstruction metadata that the near-field OpenCL kernels need.

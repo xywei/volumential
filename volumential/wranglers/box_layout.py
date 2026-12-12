@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """Validation of the box/particle layout that table lookups assume.
+"""Validation of the box/particle layout that table lookups assume.
 
 Table-based near-field evaluation only makes sense when every active box
 carries exactly one box-local quadrature rule; these helpers check that and

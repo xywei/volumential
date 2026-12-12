@@ -124,19 +124,20 @@ from volumential.rke_table_assembly import assemble_windowed_parameterized_table
 
 table, certificate = assemble_windowed_parameterized_table(
     "nearfield.sqlite", 3, "Helmholtz", 3, 8.0,
-    root_extent=1.0, channel_builder="separable",
+    root_extent=1.0,
 )
 assert len(table.get_reduced_entry_ids()) == 2510
+assert certificate["channel_builder"] == "separable"
 assert certificate["channel_quadrature_orders"] == {"heat": 16}
 ```
 
 (default-channel-builder)=
-## The default channel builder
+## Historical comparison: separable vs. Duffy channel builders
 
-The complete windowed assemblers take `channel_builder="auto"` by default.
-It uses the separable family for orders up to six and window parameter four
-or more when no Duffy order is given, and the Duffy builder otherwise
-({doc}`../design-notes/windowed-channels`). The row that decided the default
+Earlier revisions offered both a Duffy channel builder and a separable channel
+builder (`channel_builder="auto"`). The library now always uses the fast
+separable channel builder across all orders and window parameters
+({doc}`../design-notes/windowed-channels`). The row that decided the switch
 is a 3D order-three outgoing Helmholtz table at wave number 32 on a source box
 of width 1/16 (root extent 2, source level 5), so parameter times width is 2,
 with window parameter 16 and six channels. It has 2,510 canonical entries, and

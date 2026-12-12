@@ -15,8 +15,7 @@ import numpy as np
 
 
 #: Most evaluators one wrangler keeps; the least recently used one goes first.
-#: A solve needs one per output kernel, and one per split term with the
-#: Helmholtz near-field split.
+#: A solve needs one per output kernel and distinct launch configuration.
 LIST1_EVALUATOR_CACHE_MAX = 64
 
 

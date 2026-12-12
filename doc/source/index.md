@@ -97,8 +97,8 @@ every maintained program and notebook; the gallery above is the visual map.
 :link-type: doc
 
 The volume-FMM workflow end to end: meshes and trees, near-field tables and
-their symmetry reduction, the Helmholtz split, derivatives, and what is
-validated.
+their symmetry reduction, windowed RKE tables, CPU GEMM paths, derivatives,
+and supported kernels.
 :::
 
 :::{grid-item-card} {octicon}`light-bulb` Design notes
@@ -154,9 +154,9 @@ release and versioning.
 getting-started/index
 examples/index
 user-guide/index
+api/index
 design-notes/index
 Benchmarks <benchmarks/index>
-api/index
 development/index
 changelog
 ```

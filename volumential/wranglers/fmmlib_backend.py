@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-__doc__ = """The pyfmmlib-based fpnd expansion wrangler.
+"""The pyfmmlib-based fpnd expansion wrangler.
 
 Same fpnd strategy as :mod:`volumential.wranglers.sumpy_backend`, but the
 far field runs through :mod:`boxtree.pyfmmlib_integration`.  Restricted to
@@ -98,6 +98,7 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
         )
 
     def get_routine(self, name: str, suffix: str = ""):
+        """Return a pyfmmlib routine, wrapping 3D Helmholtz dipole P2M for box-center safety."""
         routine = super().get_routine(name, suffix)
         if (self.eqn_letter, self.dim, name, suffix) not in (
                 ("h", 3, "%ddformmp_dp", ""), ("h", 3, "%ddformmp_dp", "_imany")):
@@ -114,6 +115,7 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
         return form_dipole_multipoles
 
     def get_expn_eval_routine(self, expn_kind: str):
+        """Return a pyfmmlib expansion evaluator, guarding 3D Helmholtz L2P gradients at box centers."""
         evaluate = super().get_expn_eval_routine(expn_kind)
         if (self.eqn_letter, self.dim, expn_kind, self.ifgrad) != ("h", 3, "ta", True):
             return evaluate

@@ -146,10 +146,7 @@ def kernel_global_scaling_const_to_pymbolic(kernel):
     For every kernel Volumential tabulates the constant is a pure number --
     :math:`-1/(2\pi)`, :math:`1/(4\pi)`, :math:`i/4` -- so it is folded to a
     literal here.  That keeps the generated ``knl_scaling`` assignment a
-    constant regardless of how the upstream mappers happen to shape the
-    expression tree, which is what
-    ``NearFieldInteractionTable._rewrite_complex_exponentials`` needs in
-    order to see (and split) an imaginary constant instead of an opaque node.
+    constant regardless of how the upstream mappers shape the expression tree.
     Kernels whose scaling still carries a symbol go through the backend-aware
     mapper unchanged.
     """
@@ -713,6 +710,7 @@ class NearFieldInteractionTable:
 
     @data.setter
     def data(self, value):
+        """Replace table entries with a dense array, disabling reduced storage."""
         self._data = np.asarray(value, dtype=self.dtype)
         self.reduced_entry_ids = None
         self.table_data_is_symmetry_reduced = False
@@ -2166,6 +2164,7 @@ class NearFieldInteractionTable:
         mp_dps=50,
         kernel_kwargs=None,
     ):
+        """Populate this table via the target-grouped batched OpenCL Duffy-radial kernel."""
         _require_integrable_duffy_kernel(self.integral_knl)
         t_total_start = time.perf_counter()
 

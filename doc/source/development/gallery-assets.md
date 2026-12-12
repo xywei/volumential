@@ -8,9 +8,10 @@ committed under `doc/source/gallery/`.
 
 That directory holds two kinds of file. The computed figures and their
 `manifest.json` are written by the renderer, one subdirectory per target. The
-schematics (`near-far-anatomy.svg`, `volume-fmm-workflow.svg`) are drawn by
-hand and edited in place; nothing generates them, and every page that shows
-one says it is a schematic.
+schematics (`near-far-anatomy.svg`, `volume-fmm-workflow.svg`,
+`graded-tree-lists.svg`, `wrangler-and-table-decision.svg`,
+`orbit-reduction.svg`) are drawn by hand and edited in place; nothing generates
+them, and every page that shows one says it is a schematic.
 
 ## Regenerating
 

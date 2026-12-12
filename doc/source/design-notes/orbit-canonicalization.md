@@ -2,10 +2,19 @@
 
 *Implemented in {mod}`volumential.list1_symmetry` and
 {mod}`volumential.orbit_arithmetic`, which holds the only host copy of the
-arithmetic index maps; `volumential.wranglers.arithmetic_orbits` builds the
+arithmetic index maps; {mod}`volumential.wranglers.arithmetic_orbits` builds the
 List 1 reconstruction metadata from them. The storage format and the runtime
-reconstruction modes are documented in {doc}`../user-guide/nearfield_symmetry`;
-this page is about why the scheme has the shape it has.*
+consumers (CPU tiled GEMM and GPU CSR) are documented in
+{doc}`../user-guide/nearfield_symmetry`; this page is about why the scheme has
+the shape it has.*
+
+```{figure} ../gallery/orbit-reduction.svg
+:alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to CPU tiled BLAS GEMM (list1_gemm) and GPU OpenCL CSR (list1) runtime consumers.
+:width: 100%
+
+Schematic, not computed output: how canonical orbits flow into both CPU tiled
+GEMM and GPU OpenCL CSR List 1 evaluators.
+```
 
 ## The redundancy
 
@@ -80,8 +89,15 @@ Two separate wins, often conflated:
 - **Build time.** The expensive singular quadrature runs once per orbit rather
   than once per entry, which is where most of the table build time is saved.
 
-The on-device arithmetic addressing adds a third, smaller win: it removes a
-large read-only buffer from the List 1 kernel's working set.
+The runtime consumers turn that same orbit structure into two fast evaluation
+paths:
+
+- **CPU (`list1_gemm`)**: unpacks each canonical case once into a dense
+  $q^d \times q^d$ matrix and batches all box pairs sharing a case into BLAS
+  Level-3 GEMM calls ({mod}`volumential.wranglers.list1_gemm`).
+- **GPU (`list1`)**: computes canonical addresses on the fly in OpenCL CSR
+  kernels using only the compact per-case descriptors, keeping the working set
+  tiny on device ({mod}`volumential.list1`).
 
 ## Where to look
 

@@ -172,13 +172,10 @@ VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run --with matplotlib \
 
 ### `helmholtz2d.py`
 
-A q-order convergence study for the 2D Helmholtz volume potential. It is the
-smallest complete demonstration of the routing described in
-{doc}`../user-guide/table-build-routing`: rather than tabulating the Helmholtz
-kernel, it reads a *Laplace* near-field table and adds an online
-Helmholtz-minus-Laplace smooth correction for the list-1 interactions. What it
-reports is a manufactured-source PDE residual $(-\Delta - k^2)u - \rho$ on an
-interior calculus patch, not an error against a closed-form potential.
+A q-order convergence study for the 2D Helmholtz volume potential using
+preassembled windowed RKE near-field tables ({doc}`../user-guide/windowed-rke-tables`).
+What it reports is a manufactured-source PDE residual $(-\Delta - k^2)u - \rho$
+on an interior calculus patch, not an error against a closed-form potential.
 
 ```bash
 VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run python examples/helmholtz2d.py
