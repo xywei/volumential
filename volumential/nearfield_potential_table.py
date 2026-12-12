@@ -190,29 +190,15 @@ def _kernel_symmetry_meta(kernel):
             lambda signs, perm: int(np.prod([signs[i] for i in axes])),
         )
 
-    if cls_name == "AxisTargetDerivative" and hasattr(kernel, "inner_kernel"):
+    if cls_name in {"AxisTargetDerivative", "AxisSourceDerivative"} and hasattr(
+        kernel, "inner_kernel"
+    ):
         axis = int(kernel.axis)
         inner_constraint, inner_sign = _kernel_symmetry_meta(kernel.inner_kernel)
-
-        def constraint(sign_tuple, perm_tuple):
-            return perm_tuple[axis] == axis and inner_constraint(sign_tuple, perm_tuple)
-
-        def sign_eval(sign_tuple, perm_tuple):
-            return int(sign_tuple[axis]) * int(inner_sign(sign_tuple, perm_tuple))
-
-        return constraint, sign_eval
-
-    if cls_name == "AxisSourceDerivative" and hasattr(kernel, "inner_kernel"):
-        axis = int(kernel.axis)
-        inner_constraint, inner_sign = _kernel_symmetry_meta(kernel.inner_kernel)
-
-        def constraint(sign_tuple, perm_tuple):
-            return perm_tuple[axis] == axis and inner_constraint(sign_tuple, perm_tuple)
-
-        def sign_eval(sign_tuple, perm_tuple):
-            return int(sign_tuple[axis]) * int(inner_sign(sign_tuple, perm_tuple))
-
-        return constraint, sign_eval
+        return (
+            lambda s, p: p[axis] == axis and inner_constraint(s, p),
+            lambda s, p: int(s[axis]) * int(inner_sign(s, p)),
+        )
 
     if cls_name == "DirectionalSourceDerivative":
         source_direction = getattr(kernel, "_volumential_source_direction", None)
@@ -625,29 +611,14 @@ class NearFieldInteractionTable:
                     "explicitly, or set derive_kernel_func=False."
                 )
 
-        if dim == 1:
-            self.kernel_func = kernel_func
-            self.kernel_type = kernel_type
-            self.integral_knl = sumpy_kernel
-
-        elif dim == 2:
-            # Constant kernel can be used for fun/testing
-            if kernel_func is None and sumpy_kernel is None:
-                kernel_func = constant_one
-                kernel_type = "const"
-
-            # Kernel function differs from OpenCL's kernels
-            self.kernel_func = kernel_func
-            self.kernel_type = kernel_type
-            self.integral_knl = sumpy_kernel
-
-        elif dim == 3:
-            self.kernel_func = kernel_func
-            self.kernel_type = kernel_type
-            self.integral_knl = sumpy_kernel
-
-        else:
+        if dim not in (1, 2, 3):
             raise NotImplementedError
+        if dim == 2 and kernel_func is None and sumpy_kernel is None:
+            kernel_func = constant_one
+            kernel_type = "const"
+        self.kernel_func = kernel_func
+        self.kernel_type = kernel_type
+        self.integral_knl = sumpy_kernel
 
         # number of quad points per box
         # equals to the number of modes per box
@@ -842,102 +813,52 @@ class NearFieldInteractionTable:
             ]
         return idx
 
+    def _build_mode_callable(self, mode_index, *, template):
+        assert 0 <= mode_index < self.n_q_points
+        idx = self.unwrap_mode_index(mode_index)
+        dim = self.dim
+        dtype = self.dtype
+
+        if self.quad_order == 1:
+            def mode(*coords):
+                assert len(coords) == dim
+                bcoords = np.broadcast_arrays(*(np.asarray(c) for c in coords))
+                fvals = np.ones(bcoords[0].shape, dtype=dtype)
+                return fvals.item() if all(c.ndim == 0 for c in bcoords) and fvals.size == 1 else fvals
+            return mode
+
+        xi = np.array([p[dim - 1] for p in self.q_points[: self.quad_order]])
+        if template:
+            xi = xi / self.source_box_extent
+        bary_w = barycentric_lagrange_weights(xi)
+        extent = self.source_box_extent
+
+        def _remap(coord):
+            c = np.asarray(coord)
+            return c if template else np.where((c < 0) | (c > extent), 0.5 * (c + extent), c)
+
+        def mode(*coords):
+            assert len(coords) == dim
+            is_scalar = all(np.asarray(c).ndim == 0 for c in coords)
+            fvals = np.ones(_remap(coords[0]).shape, dtype=dtype)
+            for d, coord in enumerate(coords):
+                fvals = np.multiply(
+                    fvals, evaluate_lagrange_basis_1d(xi, idx[d], _remap(coord), weights=bary_w)
+                )
+            return fvals.item() if is_scalar and fvals.size == 1 else fvals
+
+        return mode
+
     def get_template_mode(self, mode_index):
         """The *mode_index*-th basis mode of the template box, as a callable.
 
         Template modes are defined on an l_infty circle.
         """
-        assert mode_index >= 0 and mode_index < self.n_q_points
-        idx = self.unwrap_mode_index(mode_index)
-
-        if self.quad_order == 1:
-
-            def mode(*coords):
-                assert len(coords) == self.dim
-                bcoords = np.broadcast_arrays(*(np.asarray(coord) for coord in coords))
-                is_scalar = all(coord.ndim == 0 for coord in bcoords)
-                fvals = np.ones(bcoords[0].shape, dtype=self.dtype)
-                if is_scalar and fvals.size == 1:
-                    return fvals.item()
-                return fvals
-
-            return mode
-
-        xi = (
-            np.array([p[self.dim - 1] for p in self.q_points[: self.quad_order]])
-            / self.source_box_extent
-        )
-        assert len(xi) == self.quad_order
-
-        bary_w = barycentric_lagrange_weights(xi)
-
-        def mode(*coords):
-            assert len(coords) == self.dim
-            coords0 = np.asarray(coords[0])
-            is_scalar = all(np.asarray(coord).ndim == 0 for coord in coords)
-            fvals = np.ones(coords0.shape, dtype=self.dtype)
-            for d, coord in zip(range(self.dim), coords):
-                val = evaluate_lagrange_basis_1d(xi, idx[d], coord, weights=bary_w)
-                fvals = np.multiply(fvals, val)
-            if is_scalar and fvals.size == 1:
-                return fvals.item()
-            return fvals
-
-        return mode
+        return self._build_mode_callable(mode_index, template=True)
 
     def get_mode(self, mode_index):
-        """
-        normal modes are defined on the source box
-        """
-        assert mode_index >= 0 and mode_index < self.n_q_points
-
-        idx = self.unwrap_mode_index(mode_index)
-
-        if self.quad_order == 1:
-
-            def mode(*coords):
-                assert len(coords) == self.dim
-                bcoords = np.broadcast_arrays(*(np.asarray(coord) for coord in coords))
-                is_scalar = all(coord.ndim == 0 for coord in bcoords)
-                fvals = np.ones(bcoords[0].shape, dtype=self.dtype)
-                if is_scalar and fvals.size == 1:
-                    return fvals.item()
-                return fvals
-
-            return mode
-
-        xi = np.array([p[self.dim - 1] for p in self.q_points[: self.quad_order]])
-        assert len(xi) == self.quad_order
-
-        bary_w = barycentric_lagrange_weights(xi)
-
-        def _to_source_box_coords(coord):
-            coord = np.asarray(coord)
-            remapped = 0.5 * (coord + self.source_box_extent)
-            return np.where(
-                np.logical_or(coord < 0, coord > self.source_box_extent),
-                remapped,
-                coord,
-            )
-
-        def mode(*coords):
-            assert len(coords) == self.dim
-            coords0 = _to_source_box_coords(coords[0])
-            is_scalar = all(np.asarray(coord).ndim == 0 for coord in coords)
-            fvals = np.ones(coords0.shape, dtype=self.dtype)
-            for d, coord in zip(range(self.dim), coords):
-                val = evaluate_lagrange_basis_1d(
-                    xi,
-                    idx[d],
-                    _to_source_box_coords(coord),
-                    weights=bary_w,
-                )
-                fvals = np.multiply(fvals, val)
-            if is_scalar and fvals.size == 1:
-                return fvals.item()
-            return fvals
-
-        return mode
+        """Return the *mode_index*-th basis mode defined on the source box."""
+        return self._build_mode_callable(mode_index, template=False)
 
     # }}} End basis modes in the template box
 
@@ -1868,153 +1789,98 @@ class NearFieldInteractionTable:
         return prepare(loopy_knl)
 
     def _extract_integral_kernel_runtime_kwargs(self, kwargs):
-        if self.integral_knl is None:
-            return {}
-
-        get_args = getattr(self.integral_knl, "get_args", None)
+        get_args = getattr(self.integral_knl, "get_args", None) if self.integral_knl is not None else None
         if get_args is None:
             return {}
 
         kernel_kwargs = {}
         required_names = []
         for kernel_arg in get_args():
-            loopy_arg = getattr(kernel_arg, "loopy_arg", None)
-            name = getattr(loopy_arg, "name", None)
+            name = getattr(getattr(kernel_arg, "loopy_arg", None), "name", None)
             if not name:
                 continue
-
             required_names.append(name)
-
             if name in kwargs:
                 value = kwargs[name]
-                if value is None:
+                if not isinstance(value, numbers.Number) or not np.isfinite(value):
                     raise TypeError(
-                        "Invalid kernel parameter value for DuffyRadial table "
-                        f"build: {name}=None"
+                        f"Invalid kernel parameter value for DuffyRadial table build: "
+                        f"{name}={value!r} (expected finite numeric scalar)"
                     )
-                if not isinstance(value, numbers.Number):
-                    raise TypeError(
-                        "Invalid kernel parameter value for DuffyRadial table "
-                        f"build: {name}={value!r} (expected numeric scalar)"
-                    )
-                if not np.isfinite(value):
-                    raise TypeError(
-                        "Invalid kernel parameter value for DuffyRadial table "
-                        f"build: {name}={value!r} (expected finite numeric scalar)"
-                    )
-
                 kernel_kwargs[name] = value
 
-        def _coerce_real_direction_component(name, value):
-            if value is None:
-                raise TypeError(
-                    "Invalid directional source parameter value for DuffyRadial "
-                    f"table build: {name}=None"
-                )
-
+        def _coerce_real_scalar(name, value):
             if isinstance(value, np.ndarray):
-                flat = np.asarray(value).ravel()
+                flat = value.ravel()
                 if flat.size != 1:
                     raise TypeError(
-                        "Invalid directional source parameter value for DuffyRadial "
+                        f"Invalid directional source parameter value for DuffyRadial "
                         f"table build: {name} has {flat.size} entries (expected scalar)"
                     )
                 value = flat[0]
-
             if not isinstance(value, numbers.Number):
                 raise TypeError(
-                    "Invalid directional source parameter value for DuffyRadial "
+                    f"Invalid directional source parameter value for DuffyRadial "
                     f"table build: {name}={value!r} (expected numeric scalar)"
                 )
-
-            value_c = np.complex128(value)
-            if not np.isfinite(value_c):
+            vc = np.complex128(value)
+            if not np.isfinite(vc) or not np.isclose(np.imag(vc), 0.0):
                 raise TypeError(
-                    "Invalid directional source parameter value for DuffyRadial "
-                    f"table build: {name}={value!r} (expected finite scalar)"
+                    f"Invalid directional source parameter value for DuffyRadial "
+                    f"table build: {name}={value!r} (expected finite real scalar)"
                 )
-
-            if not np.isclose(np.imag(value_c), 0.0):
-                raise TypeError(
-                    "Invalid directional source parameter value for DuffyRadial "
-                    f"table build: {name}={value!r} (expected real scalar)"
-                )
-
-            return float(np.real(value_c))
+            return float(np.real(vc))
 
         for dir_vec_name in self._directional_source_names():
-            component_names = [f"{dir_vec_name}{iaxis}" for iaxis in range(self.dim)]
-            has_vector = dir_vec_name in kwargs
-            has_components = [name in kwargs for name in component_names]
+            comp_names = [f"{dir_vec_name}{iaxis}" for iaxis in range(self.dim)]
+            has_vec = dir_vec_name in kwargs
+            has_comps = [n in kwargs for n in comp_names]
 
-            if has_vector and any(has_components):
+            if has_vec and any(has_comps):
                 raise TypeError(
-                    "Directional source parameters for DuffyRadial table build "
-                    f"are ambiguous for {dir_vec_name!r}; provide either {dir_vec_name!r} "
+                    f"Directional source parameters for DuffyRadial table build are "
+                    f"ambiguous for {dir_vec_name!r}; provide either {dir_vec_name!r} "
                     "or component-wise entries, not both"
                 )
-
-            if has_vector:
+            if has_vec:
                 raw_vec = np.asarray(kwargs[dir_vec_name])
                 if np.iscomplexobj(raw_vec):
                     imag = np.imag(np.asarray(raw_vec, dtype=np.complex128)).ravel()
                     if imag.size and not np.all(np.isclose(imag, 0.0)):
                         raise TypeError(
-                            "Invalid directional source parameter value for DuffyRadial "
+                            f"Invalid directional source parameter value for DuffyRadial "
                             f"table build: {dir_vec_name!r} must be real"
                         )
                     raw_vec = np.real(raw_vec)
-
                 vec = np.asarray(raw_vec, dtype=np.float64).ravel()
                 if vec.size != self.dim:
                     raise ValueError(
-                        "Invalid directional source parameter value for DuffyRadial "
-                        f"table build: {dir_vec_name!r} must have length {self.dim}, "
-                        f"got {vec.size}"
+                        f"Invalid directional source parameter value for DuffyRadial "
+                        f"table build: {dir_vec_name!r} must have length {self.dim}, got {vec.size}"
                     )
                 if not np.all(np.isfinite(vec)):
                     raise TypeError(
-                        "Invalid directional source parameter value for DuffyRadial "
+                        f"Invalid directional source parameter value for DuffyRadial "
                         f"table build: {dir_vec_name!r} must contain finite values"
                     )
-                for iaxis, comp_name in enumerate(component_names):
-                    kernel_kwargs[comp_name] = float(vec[iaxis])
-                continue
-
-            if all(has_components):
-                for comp_name in component_names:
-                    kernel_kwargs[comp_name] = _coerce_real_direction_component(
-                        comp_name,
-                        kwargs[comp_name],
-                    )
-                continue
-
-            if any(has_components):
-                missing_components = [
-                    name
-                    for has_name, name in zip(has_components, component_names)
-                    if not has_name
-                ]
-                missing_list = ", ".join(missing_components)
+                for iaxis, cname in enumerate(comp_names):
+                    kernel_kwargs[cname] = float(vec[iaxis])
+            elif all(has_comps):
+                for cname in comp_names:
+                    kernel_kwargs[cname] = _coerce_real_scalar(cname, kwargs[cname])
+            else:
+                missing_c = [n for ok, n in zip(has_comps, comp_names) if not ok]
                 raise ValueError(
                     "Missing directional source parameter value(s) for DuffyRadial "
-                    f"table build: {missing_list}"
+                    f"table build: {', '.join(missing_c)}"
                 )
 
-            missing_list = ", ".join(component_names)
-            raise ValueError(
-                "Missing directional source parameter value(s) for DuffyRadial "
-                f"table build: {missing_list}"
-            )
-
-        missing = [name for name in required_names if name not in kernel_kwargs]
+        missing = sorted(n for n in required_names if n not in kernel_kwargs)
         if missing:
-            missing_list = ", ".join(sorted(missing))
             raise ValueError(
                 "Missing required kernel parameter value(s) for DuffyRadial "
-                f"table build: {missing_list}"
+                f"table build: {', '.join(missing)}"
             )
-
         return kernel_kwargs
 
     @memoize_method
@@ -2345,77 +2211,38 @@ class NearFieldInteractionTable:
 
         queue_is_cl = isinstance(queue, cl.CommandQueue)
         if hasattr(prg, "executor"):
-            if queue_is_cl:
-                prg_exec = _get_fused_duffy_table_executor(queue.context, prg)
-            else:
-                prg_exec = prg.executor()
+            prg_exec = (
+                _get_fused_duffy_table_executor(queue.context, prg)
+                if queue_is_cl
+                else prg.executor()
+            )
         else:
             prg_exec = prg
 
         if queue_is_cl:
             import pyopencl.array as cla
-
-            target_points_arg = cla.to_device(
-                queue, np.ascontiguousarray(target_points, dtype=geom_dtype)
-            )
-            decomposition_targets_arg = cla.to_device(
-                queue, np.ascontiguousarray(decomposition_targets, dtype=geom_dtype)
-            )
-            node_u_arg = cla.to_device(
-                queue, np.ascontiguousarray(node_data["node_u"], dtype=geom_dtype)
-            )
-            node_sign_arg = cla.to_device(
-                queue, np.ascontiguousarray(node_data["node_sign"], dtype=geom_dtype)
-            )
-            node_jac_base_arg = cla.to_device(
-                queue,
-                np.ascontiguousarray(node_data["node_jac_base"], dtype=geom_dtype),
-            )
-            xi_arg = cla.to_device(queue, np.ascontiguousarray(xi, dtype=geom_dtype))
-            bw_arg = cla.to_device(queue, np.ascontiguousarray(bw, dtype=geom_dtype))
-            mode_i_arg = cla.to_device(queue, mode_i)
+            wrap = lambda a, dt=geom_dtype: cla.to_device(queue, np.ascontiguousarray(a, dtype=dt))
         else:
-            target_points_arg = np.ascontiguousarray(target_points, dtype=geom_dtype)
-            decomposition_targets_arg = np.ascontiguousarray(
-                decomposition_targets, dtype=geom_dtype
-            )
-            node_u_arg = np.ascontiguousarray(node_data["node_u"], dtype=geom_dtype)
-            node_sign_arg = np.ascontiguousarray(
-                node_data["node_sign"], dtype=geom_dtype
-            )
-            node_jac_base_arg = np.ascontiguousarray(
-                node_data["node_jac_base"], dtype=geom_dtype
-            )
-            xi_arg = np.ascontiguousarray(xi, dtype=geom_dtype)
-            bw_arg = np.ascontiguousarray(bw, dtype=geom_dtype)
-            mode_i_arg = mode_i
+            wrap = lambda a, dt=geom_dtype: np.ascontiguousarray(a, dtype=dt)
 
         common_kwargs = dict(
             source_box_extent=geom_dtype(self.source_box_extent),
-            target_points=target_points_arg,
-            decomposition_targets=decomposition_targets_arg,
-            node_u=node_u_arg,
-            node_sign=node_sign_arg,
-            node_jac_base=node_jac_base_arg,
-            interp_nodes=xi_arg,
-            bary_w=bw_arg,
-            mode_i=mode_i_arg,
+            target_points=wrap(target_points),
+            decomposition_targets=wrap(decomposition_targets),
+            node_u=wrap(node_data["node_u"]),
+            node_sign=wrap(node_data["node_sign"]),
+            node_jac_base=wrap(node_data["node_jac_base"]),
+            interp_nodes=wrap(xi),
+            bary_w=wrap(bw),
+            mode_i=wrap(mode_i, np.int32),
+            **(kernel_kwargs or {}),
         )
-        if kernel_kwargs:
-            common_kwargs.update(kernel_kwargs)
 
-        if queue_is_cl:
-            _, res = prg_exec(queue, **common_kwargs)
-        else:
-            _, res = prg_exec(**common_kwargs)
-
+        _, res = prg_exec(queue, **common_kwargs) if queue_is_cl else prg_exec(**common_kwargs)
         result = res["result"]
         if hasattr(result, "get"):
             result = result.get()
-
-        return self._entry_values_in_table_dtype(
-            result, "Batched DuffyRadial kernel"
-        )
+        return self._entry_values_in_table_dtype(result, "Batched DuffyRadial kernel")
 
     def _entry_values_in_table_dtype(self, values, producer):
         """*values* as a contiguous array of this table's dtype.
@@ -2764,277 +2591,125 @@ class NearFieldInteractionTable:
         _require_integrable_duffy_kernel(self.integral_knl)
         if build_config is None:
             build_config = self._make_duffy_build_config(
-                radial_rule=radial_rule,
-                regular_quad_order=regular_quad_order,
-                radial_quad_order=radial_quad_order,
-                mp_dps=mp_dps,
-                auto_tune_orders=auto_tune_orders,
-                auto_tune_samples=auto_tune_samples,
-                auto_tune_floor_factor=auto_tune_floor_factor,
-                auto_tune_candidates=auto_tune_candidates,
-                kwargs=kwargs,
+                radial_rule, regular_quad_order, radial_quad_order, mp_dps,
+                auto_tune_orders, auto_tune_samples, auto_tune_floor_factor,
+                auto_tune_candidates, kwargs,
             )
         else:
             if not isinstance(build_config, DuffyBuildConfig):
                 raise TypeError("build_config must be a DuffyBuildConfig")
             if kwargs:
                 build_config = self._make_duffy_build_config(
-                    radial_rule=build_config.radial_rule,
-                    regular_quad_order=build_config.regular_quad_order,
-                    radial_quad_order=build_config.radial_quad_order,
-                    mp_dps=build_config.mp_dps,
-                    auto_tune_orders=build_config.auto_tune_orders,
-                    auto_tune_samples=build_config.auto_tune_samples,
-                    auto_tune_floor_factor=build_config.auto_tune_floor_factor,
-                    auto_tune_candidates=build_config.auto_tune_candidates,
-                    kwargs=kwargs,
+                    build_config.radial_rule, build_config.regular_quad_order,
+                    build_config.radial_quad_order, build_config.mp_dps,
+                    build_config.auto_tune_orders, build_config.auto_tune_samples,
+                    build_config.auto_tune_floor_factor, build_config.auto_tune_candidates,
+                    kwargs,
                 )
 
-        if (
-            queue is not None
-            and cl_ctx is not None
-            and hasattr(queue, "context")
-            and queue.context != cl_ctx
-        ):
+        if queue is not None and cl_ctx is not None and getattr(queue, "context", cl_ctx) != cl_ctx:
             raise ValueError("queue context does not match cl_ctx")
-
-        if (
-            queue is None
-            and cl_ctx is not None
-            and self._supports_batched_duffy_builder()
-        ):
+        if queue is None and cl_ctx is not None and self._supports_batched_duffy_builder():
             queue = cl.CommandQueue(cl_ctx)
 
         kernel_kwargs = self._extract_integral_kernel_runtime_kwargs(kwargs)
-        build_config = self._resolve_duffy_build_config(
-            build_config,
-            queue=queue,
-            kernel_kwargs=kernel_kwargs,
-        )
-
-        kernel_name = (
-            self.integral_knl.__class__.__name__
-            if self.integral_knl is not None
-            else "<no-sumpy-kernel>"
-        )
-        source_level = getattr(self, "source_box_level", "n/a")
+        build_config = self._resolve_duffy_build_config(build_config, queue=queue, kernel_kwargs=kernel_kwargs)
+        kernel_name = self.integral_knl.__class__.__name__ if self.integral_knl is not None else "<no-sumpy-kernel>"
         logger.info(
-            "[duffy:start] dim=%d q=%d kernel=%s level=%s extent=%.6g "
-            "dtype=%s rule=%s regular_q=%s radial_q=%s",
-            self.dim,
-            self.quad_order,
-            kernel_name,
-            source_level,
-            float(self.source_box_extent),
-            np.dtype(self.dtype).name,
-            build_config.radial_rule,
-            build_config.regular_quad_order,
-            build_config.radial_quad_order,
+            "[duffy:start] dim=%d q=%d kernel=%s level=%s extent=%.6g dtype=%s rule=%s regular_q=%s radial_q=%s",
+            self.dim, self.quad_order, kernel_name, getattr(self, "source_box_level", "n/a"),
+            float(self.source_box_extent), np.dtype(self.dtype).name,
+            build_config.radial_rule, build_config.regular_quad_order, build_config.radial_quad_order,
         )
-
-        def _log_duffy_finish(builder_mode):
-            timings = self.last_duffy_build_timings or {}
-            logger.info(
-                "[duffy:done] mode=%s dim=%d kernel=%s entries=%s total=%.3fs "
-                "quad=%.3fs invariant=%.3fs scatter=%.3fs normalizer=%.3fs",
-                builder_mode,
-                self.dim,
-                kernel_name,
-                timings.get("n_entries", "n/a"),
-                float(
-                    timings.get("total_with_normalizer_s", timings.get("total_s", 0.0))
-                ),
-                float(timings.get("quadrature_s", 0.0)),
-                float(timings.get("invariant_info_s", 0.0)),
-                float(timings.get("scatter_s", 0.0)),
-                float(timings.get("normalizer_s", 0.0)),
-            )
 
         if self.pb is not None:
             self.pb.draw()
 
         normalizer_s = 0.0
-        if self.dim == 2:
-            t_normalizer_start = time.perf_counter()
+        self.has_normalizers = self.dim == 2
+        if self.has_normalizers:
+            t0 = time.perf_counter()
             self.build_normalizer_table(pb=self.pb)
-            normalizer_s = time.perf_counter() - t_normalizer_start
-            self.has_normalizers = True
-        else:
-            self.has_normalizers = False
+            normalizer_s = time.perf_counter() - t0
 
-        if build_config.radial_rule == "adaptive":
+        def _run_scalar(mode_label, err_prefix, reason=None):
             if not self._scalar_duffy_fallback_is_safe():
                 raise RuntimeError(
-                    "Adaptive DuffyRadial scalar build is not supported for "
-                    f"wrapped kernel {self.integral_knl.__class__.__name__}; "
-                    "use a fixed tanh-sinh radial rule so the batched path can "
-                    "preserve wrapper postprocessing"
+                    f"{err_prefix} for wrapped kernel {kernel_name}; use a batched-capable "
+                    "configuration to preserve wrapper postprocessing"
                 )
-
-            logger.info(
-                "[duffy:builder] mode=scalar-adaptive dim=%d kernel=%s",
-                self.dim,
-                kernel_name,
-            )
-            return_value = self._build_table_via_duffy_radial_scalar(
-                radial_rule=build_config.radial_rule,
-                deg_theta=int(build_config.regular_quad_order),
-                radial_quad_order=int(build_config.radial_quad_order),
-                mp_dps=build_config.mp_dps,
-                kernel_kwargs=kernel_kwargs,
-            )
-            self._record_build_routing("scalar-adaptive")
-            if self.last_duffy_build_timings is not None:
-                self.last_duffy_build_timings["normalizer_s"] = normalizer_s
-                self.last_duffy_build_timings["total_with_normalizer_s"] = (
-                    self.last_duffy_build_timings["total_s"] + normalizer_s
-                )
-            _log_duffy_finish("scalar-adaptive")
-            if self.pb is not None:
-                self.pb.finished()
-            return return_value
-
-        if self.integral_knl is None:
-            raise ValueError(
-                "DuffyRadial loopy builder requires sumpy_kernel (integral_knl)"
-            )
-
-        if build_config.radial_rule not in {"tanh-sinh-fast", "tanh-sinh"}:
-            raise ValueError(
-                "DuffyRadial loopy builder supports only tanh-sinh and "
-                "tanh-sinh-fast radial rules"
-            )
-
-        # Prefer the batched builder whenever an OpenCL queue or context is
-        # available; without either, fall through to the scalar builder
-        # rather than raising (the manager and table APIs still default the
-        # queue to None).
-        use_batched_builder = self._supports_batched_duffy_builder() and (
-            queue is not None or cl_ctx is not None
-        )
-
-        if use_batched_builder:
-            if queue is None:
-                if cl_ctx is not None:
-                    queue = cl.CommandQueue(cl_ctx)
-                else:
-                    raise ValueError(
-                        "queue (or cl_ctx) is required for batched DuffyRadial "
-                        "table builds"
-                    )
-            elif (
-                cl_ctx is not None
-                and hasattr(queue, "context")
-                and queue.context != cl_ctx
-            ):
-                raise ValueError("queue context does not match cl_ctx")
-
-            device_name = getattr(getattr(queue, "device", None), "name", "unknown")
-            logger.info(
-                "[duffy:builder] mode=batched dim=%d kernel=%s device=%s",
-                self.dim,
-                kernel_name,
-                device_name,
-            )
-            # Not recorded here: the public batched builder records
-            # "batched" on its own completion.  A pre-call record would
-            # survive a failure that refuses the fallback, leaving a
-            # rebuilt-but-unchanged table claiming a batched provenance
-            # for data an earlier build produced.
-            try:
-                return_value = self.build_table_via_duffy_radial_batched(
-                    queue,
-                    radial_rule=build_config.radial_rule,
-                    deg_theta=int(build_config.regular_quad_order),
-                    radial_quad_order=int(build_config.radial_quad_order),
-                    mp_dps=build_config.mp_dps,
-                    kernel_kwargs=kernel_kwargs,
-                )
-            except Exception as exc:
-                reason = f"{type(exc).__name__}: {exc}"
-                if not self._scalar_duffy_fallback_is_safe():
-                    raise RuntimeError(
-                        "Batched DuffyRadial build failed for wrapped kernel "
-                        f"{self.integral_knl.__class__.__name__}; scalar fallback "
-                        "is disabled because it may drop wrapper postprocessing"
-                    ) from exc
-
-                if _duffy_fallback_is_disabled():
-                    raise RuntimeError(
-                        "Batched DuffyRadial build failed for "
-                        f"{self.integral_knl.__class__.__name__} (dim={self.dim}) "
-                        f"and the scalar fallback is refused because "
-                        f"{DUFFY_NO_FALLBACK_ENV_VAR} is set: {reason}"
-                    ) from exc
-
-                # A fallback silently changes the cost class (per-entry
-                # interpreted quadrature instead of one batched kernel) and
-                # the converged accuracy at fixed orders, so it is reported
-                # three ways: the log, a RuntimeWarning that survives a run
-                # without logging configured, and recorded state on the table
-                # that is persisted with the cached payload.
-                logger.warning(
-                    "Batched DuffyRadial build failed for %s (%s); falling back "
-                    "to scalar builder",
-                    self.integral_knl.__class__.__name__,
-                    type(exc).__name__,
-                    exc_info=exc,
-                )
-                warnings.warn(
-                    "Batched DuffyRadial table build failed for "
-                    f"{self.integral_knl.__class__.__name__} (dim={self.dim}); "
-                    f"falling back to the scalar per-entry builder: {reason}. "
-                    f"Set {DUFFY_NO_FALLBACK_ENV_VAR}=1 to make this an error.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                logger.info(
-                    "[duffy:builder] mode=scalar-fallback dim=%d kernel=%s",
-                    self.dim,
-                    kernel_name,
-                )
-                return_value = self._build_table_via_duffy_radial_scalar(
-                    build_config.radial_rule,
-                    int(build_config.regular_quad_order),
-                    int(build_config.radial_quad_order),
-                    build_config.mp_dps,
-                    kernel_kwargs=kernel_kwargs,
-                )
-                # after the builder returned, so a fallback that itself
-                # failed does not leave its routing on the table
-                self._record_build_routing("scalar-fallback", reason=reason)
-        else:
-            if not self._scalar_duffy_fallback_is_safe():
-                raise RuntimeError(
-                    "Scalar DuffyRadial build is not supported for wrapped "
-                    f"kernel {self.integral_knl.__class__.__name__}; use a "
-                    "batched-capable configuration to preserve wrapper "
-                    "postprocessing"
-                )
-
-            logger.info(
-                "[duffy:builder] mode=scalar dim=%d kernel=%s",
-                self.dim,
-                kernel_name,
-            )
-            return_value = self._build_table_via_duffy_radial_scalar(
+            logger.info("[duffy:builder] mode=%s dim=%d kernel=%s", mode_label, self.dim, kernel_name)
+            ret = self._build_table_via_duffy_radial_scalar(
                 build_config.radial_rule,
                 int(build_config.regular_quad_order),
                 int(build_config.radial_quad_order),
                 build_config.mp_dps,
                 kernel_kwargs=kernel_kwargs,
             )
-            self._record_build_routing("scalar")
+            self._record_build_routing(mode_label, reason=reason)
+            return ret
+
+        use_batched = False
+        if build_config.radial_rule == "adaptive":
+            return_value = _run_scalar("scalar-adaptive", "Adaptive DuffyRadial scalar build is not supported")
+        else:
+            if self.integral_knl is None:
+                raise ValueError("DuffyRadial loopy builder requires sumpy_kernel (integral_knl)")
+            if build_config.radial_rule not in {"tanh-sinh-fast", "tanh-sinh"}:
+                raise ValueError("DuffyRadial loopy builder supports only tanh-sinh and tanh-sinh-fast radial rules")
+
+            use_batched = self._supports_batched_duffy_builder() and queue is not None
+            if use_batched:
+                device_name = getattr(getattr(queue, "device", None), "name", "unknown")
+                logger.info("[duffy:builder] mode=batched dim=%d kernel=%s device=%s", self.dim, kernel_name, device_name)
+                try:
+                    return_value = self.build_table_via_duffy_radial_batched(
+                        queue,
+                        radial_rule=build_config.radial_rule,
+                        deg_theta=int(build_config.regular_quad_order),
+                        radial_quad_order=int(build_config.radial_quad_order),
+                        mp_dps=build_config.mp_dps,
+                        kernel_kwargs=kernel_kwargs,
+                    )
+                except Exception as exc:
+                    reason = f"{type(exc).__name__}: {exc}"
+                    if not self._scalar_duffy_fallback_is_safe():
+                        raise RuntimeError(
+                            f"Batched DuffyRadial build failed for wrapped kernel {kernel_name}; "
+                            "scalar fallback is disabled because it may drop wrapper postprocessing"
+                        ) from exc
+                    if _duffy_fallback_is_disabled():
+                        raise RuntimeError(
+                            f"Batched DuffyRadial build failed for {kernel_name} (dim={self.dim}) "
+                            f"and the scalar fallback is refused because {DUFFY_NO_FALLBACK_ENV_VAR} is set: {reason}"
+                        ) from exc
+                    logger.warning(
+                        "Batched DuffyRadial build failed for %s (%s); falling back to scalar builder",
+                        kernel_name, type(exc).__name__, exc_info=exc,
+                    )
+                    warnings.warn(
+                        f"Batched DuffyRadial table build failed for {kernel_name} (dim={self.dim}); "
+                        f"falling back to the scalar per-entry builder: {reason}. "
+                        f"Set {DUFFY_NO_FALLBACK_ENV_VAR}=1 to make this an error.",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                    return_value = _run_scalar("scalar-fallback", "Scalar fallback", reason=reason)
+            else:
+                return_value = _run_scalar("scalar", "Scalar DuffyRadial build is not supported")
+
         if self.last_duffy_build_timings is not None:
             self.last_duffy_build_timings["normalizer_s"] = normalizer_s
             self.last_duffy_build_timings["total_with_normalizer_s"] = (
                 self.last_duffy_build_timings["total_s"] + normalizer_s
             )
-        # Report the routing that actually ran, not the routing that was
-        # attempted: a scalar fallback must not be logged as "batched".
-        _log_duffy_finish(
-            self.build_routing
-            or ("batched" if use_batched_builder else "scalar")
+        timings = self.last_duffy_build_timings or {}
+        logger.info(
+            "[duffy:done] mode=%s dim=%d kernel=%s entries=%s total=%.3fs quad=%.3fs invariant=%.3fs scatter=%.3fs normalizer=%.3fs",
+            self.build_routing or ("batched" if use_batched else "scalar"),
+            self.dim, kernel_name, timings.get("n_entries", "n/a"),
+            float(timings.get("total_with_normalizer_s", timings.get("total_s", 0.0))),
+            float(timings.get("quadrature_s", 0.0)), float(timings.get("invariant_info_s", 0.0)),
+            float(timings.get("scatter_s", 0.0)), float(timings.get("normalizer_s", 0.0)),
         )
         if self.pb is not None:
             self.pb.finished()

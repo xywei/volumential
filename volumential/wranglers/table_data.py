@@ -9,10 +9,123 @@ import hashlib
 
 import numpy as np
 
+from volumential.nearfield_potential_table import NearFieldInteractionTable
 from volumential.wranglers.arithmetic_orbits import (
     _build_fast_scalar_arithmetic_orbit_reconstruction,
     _build_scalar_arithmetic_orbit_reconstruction,
 )
+
+
+def normalize_near_field_tables(target_kernels, near_field_table):
+    """Normalize *near_field_table* into ``({repr(knl): [tables]}, n_tables)``."""
+    if isinstance(near_field_table, list):
+        assert len(target_kernels) == 1
+        return {repr(target_kernels[0]): near_field_table}, len(near_field_table)
+
+    if isinstance(near_field_table, NearFieldInteractionTable):
+        assert len(target_kernels) == 1
+        return {repr(target_kernels[0]): [near_field_table]}, 1
+
+    if isinstance(near_field_table, dict):
+        n_tables = {}
+        for out_knl in target_kernels:
+            kname = repr(out_knl)
+            if kname not in near_field_table:
+                raise RuntimeError(f"Missing nearfield table for {kname}.")
+            if isinstance(near_field_table[kname], NearFieldInteractionTable):
+                near_field_table[kname] = [near_field_table[kname]]
+            else:
+                assert isinstance(near_field_table[kname], list)
+            n_tables[kname] = len(near_field_table[kname])
+        return near_field_table, n_tables
+
+    raise RuntimeError("Table type unrecognized.")
+
+
+def validate_near_field_tables(
+    target_kernels, near_field_table, n_tables, quad_order, tree
+) -> tuple[float, int]:
+    """Validate built near-field tables against *tree* and return ``(root_extent, start_level)``."""
+    kname0 = repr(target_kernels[0])
+    root_extent = near_field_table[kname0][0].source_box_extent
+    starting_level = int(np.round(np.log(tree.root_extent / root_extent) / np.log(2)))
+    is_multi_level_scalar = not isinstance(n_tables, dict) and n_tables > 1
+
+    for out_knl in target_kernels:
+        kname = repr(out_knl)
+        tables = near_field_table[kname]
+        for lev, table in enumerate(tables):
+            assert table.quad_order == quad_order
+            if not table.is_built:
+                raise RuntimeError(
+                    "Near field interaction table needs to be built prior to being used"
+                )
+            table_root_extent = table.source_box_extent * 2**lev
+            assert abs(root_extent - table_root_extent) < 1e-15
+            if is_multi_level_scalar and not (
+                abs(
+                    int(tree.root_extent / table_root_extent) * table_root_extent
+                    - tree.root_extent
+                )
+                < 1e-15
+            ):
+                raise RuntimeError(
+                    "Incompatible list of tables: the source_box_extent of the root "
+                    "table must divide the bounding box's extent by an integer."
+                )
+
+        if is_multi_level_scalar and not tree.nlevels <= len(tables) + starting_level:
+            raise RuntimeError(
+                "Insufficient list of tables: the finest level mesh cells at level "
+                f"{tree.nlevels} are not covered."
+            )
+
+    return root_extent, starting_level
+
+
+def _has_entries(table, entry_ids) -> bool:
+    if hasattr(table, "has_entry_data_for_full_indices"):
+        return bool(table.has_entry_data_for_full_indices(entry_ids))
+    return bool(np.all(np.isfinite(table.data[entry_ids])))
+
+
+def _pack_level_tables(
+    table_levels, layout_entry_ids, layout_entry_scales, table_value_dtype
+):
+    """Verify availability across levels and stack table values + normalizers."""
+    used_mask = layout_entry_ids >= 0
+    used_ids = layout_entry_ids[used_mask]
+    used_scales = layout_entry_scales[used_mask]
+    if len(used_ids) == 0:
+        raise RuntimeError("near-field reconstruction layout contains no entries")
+    if not _has_entries(table_levels[0], used_ids):
+        raise RuntimeError("near-field reconstruction layout references missing data")
+    for table in table_levels[1:]:
+        if not _has_entries(table, used_ids):
+            raise RuntimeError(
+                "near-field levels disagree on reconstruction layout availability"
+            )
+
+    table0 = table_levels[0]
+    n_lev = len(table_levels)
+    table_data = np.zeros((n_lev, len(layout_entry_ids)), dtype=table_value_dtype)
+    mode_nmlz = np.zeros(
+        (n_lev, len(table0.mode_normalizers)), dtype=table0.mode_normalizers.dtype
+    )
+    ext_nmlz = np.zeros(
+        (n_lev, len(table0.kernel_exterior_normalizers)),
+        dtype=table0.kernel_exterior_normalizers.dtype,
+    )
+    for lev, table in enumerate(table_levels):
+        vals = (
+            table.get_entry_data_for_full_indices(used_ids)
+            if hasattr(table, "get_entry_data_for_full_indices")
+            else table.data[used_ids]
+        )
+        table_data[lev, used_mask] = vals * used_scales
+        mode_nmlz[lev, :] = table.mode_normalizers
+        ext_nmlz[lev, :] = table.kernel_exterior_normalizers
+    return table_data, mode_nmlz, ext_nmlz
 
 
 def _table_data_fingerprint(arr, sample_bytes=4096) -> tuple:
@@ -80,43 +193,11 @@ def _prepare_table_data_and_entry_map(table_levels):
             layout_entry_scales = np.asarray(
                 fast_reconstruction_info["layout_entry_scales"], dtype=table_value_dtype
             )
-            if len(layout_entry_ids) == 0:
-                raise RuntimeError(
-                    "near-field reconstruction layout contains no entries"
+            table_data_combined, mode_nmlz_combined, exterior_mode_nmlz_combined = (
+                _pack_level_tables(
+                    table_levels, layout_entry_ids, layout_entry_scales, table_value_dtype
                 )
-
-            if not table0.has_entry_data_for_full_indices(layout_entry_ids):
-                raise RuntimeError(
-                    "near-field reconstruction layout references missing data"
-                )
-            for table in table_levels[1:]:
-                if not table.has_entry_data_for_full_indices(layout_entry_ids):
-                    raise RuntimeError(
-                        "near-field levels disagree on reconstruction layout "
-                        "availability"
-                    )
-
-            table_data_combined = np.zeros(
-                (len(table_levels), len(layout_entry_ids)),
-                dtype=table_value_dtype,
             )
-            mode_nmlz_combined = np.zeros(
-                (len(table_levels), len(table0.mode_normalizers)),
-                dtype=table0.mode_normalizers.dtype,
-            )
-            exterior_mode_nmlz_combined = np.zeros(
-                (len(table_levels), len(table0.kernel_exterior_normalizers)),
-                dtype=table0.kernel_exterior_normalizers.dtype,
-            )
-
-            for lev, table in enumerate(table_levels):
-                layout_values = table.get_entry_data_for_full_indices(layout_entry_ids)
-                table_data_combined[lev, :] = layout_values * layout_entry_scales
-                mode_nmlz_combined[lev, :] = table.mode_normalizers
-                exterior_mode_nmlz_combined[lev, :] = (
-                    table.kernel_exterior_normalizers
-                )
-
             return (
                 table_data_combined,
                 mode_nmlz_combined,
@@ -126,11 +207,12 @@ def _prepare_table_data_and_entry_map(table_levels):
                 fast_reconstruction_info,
             )
 
-    if reduced_flags[0]:
         table_entry_scales = np.ones(n_full_entries, dtype=table_value_dtype)
-        orbit_info = None
-        if hasattr(table0, "_get_orbit_canonical_info"):
-            orbit_info = table0._get_orbit_canonical_info()
+        orbit_info = (
+            table0._get_orbit_canonical_info()
+            if hasattr(table0, "_get_orbit_canonical_info")
+            else None
+        )
 
         if orbit_info is not None and "canonical_entry_ids" in orbit_info:
             canonical_entry_ids = np.asarray(
@@ -139,30 +221,12 @@ def _prepare_table_data_and_entry_map(table_levels):
             kept_entry_ids = np.asarray(orbit_info["entry_ids"], dtype=np.int64)
             if len(kept_entry_ids) == 0:
                 raise RuntimeError("near-field table contains no canonical entries")
-
-            if hasattr(table0, "has_entry_data_for_full_indices"):
-                has_kept_entries = table0.has_entry_data_for_full_indices(
-                    kept_entry_ids
-                )
-            else:
-                finite_mask = np.isfinite(table0.data)
-                has_kept_entries = bool(np.all(finite_mask[kept_entry_ids]))
-            if not has_kept_entries:
+            if not _has_entries(table0, kept_entry_ids):
                 raise RuntimeError(
                     "near-field table is missing finite values for canonical entries"
                 )
-
             for table in table_levels[1:]:
-                if hasattr(table, "has_entry_data_for_full_indices"):
-                    level_has_kept_entries = table.has_entry_data_for_full_indices(
-                        kept_entry_ids
-                    )
-                else:
-                    level_finite_mask = np.isfinite(table.data)
-                    level_has_kept_entries = bool(
-                        np.all(level_finite_mask[kept_entry_ids])
-                    )
-                if not level_has_kept_entries:
+                if not _has_entries(table, kept_entry_ids):
                     raise RuntimeError(
                         "near-field levels disagree on canonical entry availability"
                     )
@@ -176,19 +240,20 @@ def _prepare_table_data_and_entry_map(table_levels):
                 )
         else:
             if hasattr(table0, "get_reduced_table_data"):
-                kept_entry_ids, _ = table0.get_reduced_table_data()
-                kept_entry_ids = np.asarray(kept_entry_ids, dtype=np.int64)
+                kept_entry_ids = np.asarray(
+                    table0.get_reduced_table_data()[0], dtype=np.int64
+                )
                 finite_mask = None
             else:
                 finite_mask = np.isfinite(table0.data)
                 kept_entry_ids = np.flatnonzero(finite_mask).astype(np.int64)
             for table in table_levels[1:]:
                 if hasattr(table, "get_reduced_table_data"):
-                    level_entry_ids, _ = table.get_reduced_table_data()
-                    level_matches = np.array_equal(level_entry_ids, kept_entry_ids)
+                    level_matches = np.array_equal(
+                        table.get_reduced_table_data()[0], kept_entry_ids
+                    )
                 else:
-                    level_finite_mask = np.isfinite(table.data)
-                    level_matches = np.array_equal(level_finite_mask, finite_mask)
+                    level_matches = np.array_equal(np.isfinite(table.data), finite_mask)
                 if not level_matches:
                     raise RuntimeError(
                         "near-field levels disagree on symmetry-reduced entry ids"
@@ -206,14 +271,11 @@ def _prepare_table_data_and_entry_map(table_levels):
             if not np.all(np.isfinite(table.data)):
                 raise RuntimeError("full near-field table contains non-finite entries")
         kept_entry_ids = np.arange(n_full_entries, dtype=np.int64)
-        table_entry_ids = np.full(n_full_entries, -1, dtype=np.int32)
-        table_entry_ids[kept_entry_ids] = np.arange(len(kept_entry_ids), dtype=np.int32)
+        table_entry_ids = np.arange(n_full_entries, dtype=np.int32)
         table_entry_scales = np.ones(n_full_entries, dtype=table_value_dtype)
 
     reconstruction_info = _build_scalar_arithmetic_orbit_reconstruction(
-        table0,
-        table_entry_ids,
-        table_entry_scales,
+        table0, table_entry_ids, table_entry_scales
     )
     if reconstruction_info is None:
         reconstruction_info = {
@@ -221,66 +283,23 @@ def _prepare_table_data_and_entry_map(table_levels):
             "metadata_bytes": int(table_entry_ids.nbytes + table_entry_scales.nbytes),
         }
 
-    layout_entry_ids = reconstruction_info.get("layout_entry_ids", kept_entry_ids)
-    layout_entry_ids = np.asarray(layout_entry_ids, dtype=np.int64)
+    layout_entry_ids = np.asarray(
+        reconstruction_info.get("layout_entry_ids", kept_entry_ids), dtype=np.int64
+    )
     layout_entry_scales = reconstruction_info.get("layout_entry_scales")
-    if layout_entry_scales is None:
-        layout_entry_scales = np.ones(len(layout_entry_ids), dtype=table_value_dtype)
-    else:
-        layout_entry_scales = np.asarray(layout_entry_scales, dtype=table_value_dtype)
+    layout_entry_scales = (
+        np.ones(len(layout_entry_ids), dtype=table_value_dtype)
+        if layout_entry_scales is None
+        else np.asarray(layout_entry_scales, dtype=table_value_dtype)
+    )
     if layout_entry_scales.shape != layout_entry_ids.shape:
         raise RuntimeError("reconstruction layout entry scales have incompatible shape")
 
-    used_layout_mask = layout_entry_ids >= 0
-    used_layout_entry_ids = layout_entry_ids[used_layout_mask]
-    used_layout_scales = layout_entry_scales[used_layout_mask]
-    if len(used_layout_entry_ids) == 0:
-        raise RuntimeError("near-field reconstruction layout contains no entries")
-    if hasattr(table0, "has_entry_data_for_full_indices"):
-        layout_entries_available = table0.has_entry_data_for_full_indices(
-            used_layout_entry_ids
+    table_data_combined, mode_nmlz_combined, exterior_mode_nmlz_combined = (
+        _pack_level_tables(
+            table_levels, layout_entry_ids, layout_entry_scales, table_value_dtype
         )
-    else:
-        layout_entries_available = bool(
-            np.all(np.isfinite(table0.data[used_layout_entry_ids]))
-        )
-    if not layout_entries_available:
-        raise RuntimeError("near-field reconstruction layout references missing data")
-    for table in table_levels[1:]:
-        if hasattr(table, "has_entry_data_for_full_indices"):
-            level_layout_entries_available = table.has_entry_data_for_full_indices(
-                used_layout_entry_ids
-            )
-        else:
-            level_layout_entries_available = bool(
-                np.all(np.isfinite(table.data[used_layout_entry_ids]))
-            )
-        if not level_layout_entries_available:
-            raise RuntimeError(
-                "near-field levels disagree on reconstruction layout availability"
-            )
-
-    table_data_combined = np.zeros(
-        (len(table_levels), len(layout_entry_ids)),
-        dtype=table_value_dtype,
     )
-    mode_nmlz_combined = np.zeros(
-        (len(table_levels), len(table0.mode_normalizers)),
-        dtype=table0.mode_normalizers.dtype,
-    )
-    exterior_mode_nmlz_combined = np.zeros(
-        (len(table_levels), len(table0.kernel_exterior_normalizers)),
-        dtype=table0.kernel_exterior_normalizers.dtype,
-    )
-
-    for lev, table in enumerate(table_levels):
-        if hasattr(table, "get_entry_data_for_full_indices"):
-            layout_values = table.get_entry_data_for_full_indices(used_layout_entry_ids)
-        else:
-            layout_values = table.data[used_layout_entry_ids]
-        table_data_combined[lev, used_layout_mask] = layout_values * used_layout_scales
-        mode_nmlz_combined[lev, :] = table.mode_normalizers
-        exterior_mode_nmlz_combined[lev, :] = table.kernel_exterior_normalizers
 
     return (
         table_data_combined,

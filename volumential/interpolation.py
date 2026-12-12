@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
+"""Interpolation between box meshes and :mod:`meshmode` discretizations."""
+
 import itertools
 import logging
 import math
 from functools import lru_cache
 from warnings import warn
 
-import numpy as np
-
 import loopy as lp
+import numpy as np
 import pyopencl as cl
 from arraycontext import flatten
 from boxtree.array_context import PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext
@@ -16,22 +17,16 @@ from meshmode.array_context import (
     PyOpenCLArrayContext as MeshmodePyOpenCLArrayContext,
 )
 from meshmode.dof_array import DOFArray
+from pyopencl.tools import context_dependent_memoize
 from pytools import ProcessLogger, memoize_method
 from pytools.obj_array import new_1d as obj_array_1d
-
 
 logger = logging.getLogger(__name__)
 
 
 def _as_meshmode_actx(actx):
-    """Return *actx* as a :mod:`meshmode` array context.
-
-    A bare :class:`pyopencl.CommandQueue` is accepted (with a warning) for
-    backwards compatibility; anything else is rejected.
-    """
     if isinstance(actx, MeshmodePyOpenCLArrayContext):
         return actx
-
     if isinstance(actx, cl.CommandQueue):
         warn(
             "Command queue passed to the interpolator. "
@@ -39,50 +34,39 @@ def _as_meshmode_actx(actx):
             stacklevel=3,
         )
         return MeshmodePyOpenCLArrayContext(actx)
-
     raise ValueError
 
 
 def _get_boxtree_actx(context):
     if isinstance(context, cl.CommandQueue):
         return BoxtreePyOpenCLArrayContext(context)
-
     if isinstance(context, cl.Context):
         return BoxtreePyOpenCLArrayContext(cl.CommandQueue(context))
-
     if isinstance(context, BoxtreePyOpenCLArrayContext):
         return context
-
     if hasattr(context, "queue"):
         return BoxtreePyOpenCLArrayContext(context.queue)
-
     raise TypeError(f"unsupported context type: {type(context).__name__}")
 
 
 def _compute_leaves_to_nodes_lookup_tol(tree, tol):
     coord_dtype = np.dtype(tree.coord_dtype)
     root_scale = max(1.0, float(abs(tree.root_extent)))
-    relative_tol = 64.0 * np.finfo(coord_dtype).eps * root_scale
-
+    rel_tol = 64.0 * np.finfo(coord_dtype).eps * root_scale
     nlevels = max(1, int(getattr(tree, "nlevels", 1)))
-    finest_level_extent = float(abs(tree.root_extent)) / (1 << (nlevels - 1))
-    leaf_cap = 0.25 * finest_level_extent
+    leaf_cap = 0.25 * float(abs(tree.root_extent)) / (1 << (nlevels - 1))
     if leaf_cap > 0:
-        relative_tol = min(relative_tol, leaf_cap)
-
-    return max(float(tol), relative_tol)
+        rel_tol = min(rel_tol, leaf_cap)
+    return max(float(tol), rel_tol)
 
 
 def _count_missing_nodes_from_leaf_starts(leaf_starts, queue):
     if hasattr(leaf_starts, "with_queue"):
         leaf_starts = leaf_starts.with_queue(queue)
-
     if len(leaf_starts) <= 1:
         return 0
-
-    hit_counts = leaf_starts[1:] - leaf_starts[:-1]
-    missing_flags = (hit_counts == 0).astype(np.int32)
-    return int(cl.array.sum(missing_flags).get(queue))
+    missing = ((leaf_starts[1:] - leaf_starts[:-1]) == 0).astype(np.int32)
+    return int(cl.array.sum(missing).get(queue))
 
 
 def _make_constant_array(queue, template, value):
@@ -94,21 +78,14 @@ def _make_constant_array(queue, template, value):
 @lru_cache(maxsize=16)
 def _build_from_meshmode_resampling_kernel(dtype_descr):
     dtype = np.dtype(dtype_descr)
-
-    loopy_knl = lp.make_kernel(
-        [
-            "{ [ isym, islot, idof ] : "
-            "0 <= isym < nvecs and "
-            "0 <= islot < n_source_slots and "
-            "0 <= idof < nunit_dofs }",
-        ],
+    knl = lp.make_kernel(
+        ["{ [ isym, islot, idof ] : 0 <= isym < nvecs and 0 <= islot < n_source_slots and 0 <= idof < nunit_dofs }"],
         """
-            for isym, islot
-                <> source_id = sources_in_element_lists[islot]
-                <> iel = source_element_indices[islot]
-                source_vec[isym, source_id] = sum(idof,
-                    rsplm[islot, idof] * dof_by_el[isym, iel, idof])
-            end
+        for isym, islot
+            <> source_id = sources_in_element_lists[islot]
+            <> iel = source_element_indices[islot]
+            source_vec[isym, source_id] = sum(idof, rsplm[islot, idof] * dof_by_el[isym, iel, idof]) {id=write_res}
+        end
         """,
         [
             lp.GlobalArg("rsplm", dtype, "n_source_slots, nunit_dofs"),
@@ -116,257 +93,136 @@ def _build_from_meshmode_resampling_kernel(dtype_descr):
             lp.GlobalArg("source_element_indices", np.int32, "n_source_slots"),
             lp.GlobalArg("sources_in_element_lists", np.int32, "n_source_slots"),
             lp.GlobalArg("source_vec", dtype, "nvecs, nsources"),
-            lp.ValueArg("nvecs", np.int32),
-            lp.ValueArg("nelements", np.int32),
-            lp.ValueArg("n_source_slots", np.int32),
-            lp.ValueArg("nunit_dofs", np.int32),
-            lp.ValueArg("nsources", np.int32),
+            lp.ValueArg("nvecs, nelements, n_source_slots, nunit_dofs, nsources", np.int32),
         ],
         name="apply_from_meshmode_resampling",
+        silenced_warnings=["write_race(write_res)"],
         lang_version=(2018, 2),
     )
+    knl = lp.split_iname(knl, "islot", 128, outer_tag="g.0", inner_tag="l.0")
+    return lp.set_options(knl, return_dict=True)
 
-    loopy_knl = lp.set_options(loopy_knl, return_dict=True)
-    return loopy_knl
+
+@context_dependent_memoize
+def _get_from_meshmode_resampling_executor(context, dtype_descr):
+    return _build_from_meshmode_resampling_kernel(dtype_descr).executor(context)
 
 
 @lru_cache(maxsize=16)
 def _build_from_meshmode_map_to_template_kernel(dim, coord_dtype_descr):
     coord_dtype = np.dtype(coord_dtype_descr)
-
     if dim == 2:
-        instructions = """
-            for islot
-                <> source_id = sources_in_element_lists[islot]
-                <> iel = source_element_indices[islot]
-
-                <> Ax = mesh_vertices_0[mesh_vertex_indices[iel, 0]]
-                <> Ay = mesh_vertices_1[mesh_vertex_indices[iel, 0]]
-                <> Bx = mesh_vertices_0[mesh_vertex_indices[iel, 1]]
-                <> By = mesh_vertices_1[mesh_vertex_indices[iel, 1]]
-                <> Cx = mesh_vertices_0[mesh_vertex_indices[iel, 2]]
-                <> Cy = mesh_vertices_1[mesh_vertex_indices[iel, 2]]
-
-                <> Px = source_points_0[source_id]
-                <> Py = source_points_1[source_id]
-
-                <> detM = (Bx - Ax) * (Cy - Ay) - (Cx - Ax) * (By - Ay)
-                <> lam1 = ((Px - Ax) * (Cy - Ay) - (Cx - Ax) * (Py - Ay)) / detM
-                <> lam2 = ((Bx - Ax) * (Py - Ay) - (Px - Ax) * (By - Ay)) / detM
-                <> lam0 = 1 - lam1 - lam2
-
-                barycentric_0[islot] = lam0
-                barycentric_1[islot] = lam1
-                barycentric_2[islot] = lam2
-            end
+        body = """
+        <> Ax = mesh_vertices_0[mesh_vertex_indices[iel, 0]]
+        <> Ay = mesh_vertices_1[mesh_vertex_indices[iel, 0]]
+        <> Bx = mesh_vertices_0[mesh_vertex_indices[iel, 1]]
+        <> By = mesh_vertices_1[mesh_vertex_indices[iel, 1]]
+        <> Cx = mesh_vertices_0[mesh_vertex_indices[iel, 2]]
+        <> Cy = mesh_vertices_1[mesh_vertex_indices[iel, 2]]
+        <> Px = source_points_0[source_id]
+        <> Py = source_points_1[source_id]
+        <> detM = (Bx - Ax) * (Cy - Ay) - (Cx - Ax) * (By - Ay)
+        <> lam1 = ((Px - Ax) * (Cy - Ay) - (Cx - Ax) * (Py - Ay)) / detM
+        <> lam2 = ((Bx - Ax) * (Py - Ay) - (Px - Ax) * (By - Ay)) / detM
+        barycentric_0[islot] = 1 - lam1 - lam2
+        barycentric_1[islot] = lam1
+        barycentric_2[islot] = lam2
         """
-
-        args = [
-            lp.GlobalArg("source_element_indices", np.int32, "n_source_slots"),
-            lp.GlobalArg("sources_in_element_lists", np.int32, "n_source_slots"),
-            lp.GlobalArg("mesh_vertex_indices", np.int32, "nelements, dim+1"),
-            lp.GlobalArg("mesh_vertices_0", coord_dtype, "n_mesh_vertices"),
-            lp.GlobalArg("mesh_vertices_1", coord_dtype, "n_mesh_vertices"),
-            lp.GlobalArg("source_points_0", coord_dtype, "nsources"),
-            lp.GlobalArg("source_points_1", coord_dtype, "nsources"),
-            lp.GlobalArg("barycentric_0", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_1", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_2", coord_dtype, "n_source_slots"),
-            lp.ValueArg("n_source_slots", np.int32),
-            lp.ValueArg("nelements", np.int32),
-            lp.ValueArg("nsources", np.int32),
-            lp.ValueArg("n_mesh_vertices", np.int32),
-            lp.ValueArg("dim", np.int32),
-        ]
-
     elif dim == 3:
-        instructions = """
-            for islot
-                <> source_id = sources_in_element_lists[islot]
-                <> iel = source_element_indices[islot]
-
-                <> Ax = mesh_vertices_0[mesh_vertex_indices[iel, 0]]
-                <> Ay = mesh_vertices_1[mesh_vertex_indices[iel, 0]]
-                <> Az = mesh_vertices_2[mesh_vertex_indices[iel, 0]]
-                <> Bx = mesh_vertices_0[mesh_vertex_indices[iel, 1]]
-                <> By = mesh_vertices_1[mesh_vertex_indices[iel, 1]]
-                <> Bz = mesh_vertices_2[mesh_vertex_indices[iel, 1]]
-                <> Cx = mesh_vertices_0[mesh_vertex_indices[iel, 2]]
-                <> Cy = mesh_vertices_1[mesh_vertex_indices[iel, 2]]
-                <> Cz = mesh_vertices_2[mesh_vertex_indices[iel, 2]]
-                <> Dx = mesh_vertices_0[mesh_vertex_indices[iel, 3]]
-                <> Dy = mesh_vertices_1[mesh_vertex_indices[iel, 3]]
-                <> Dz = mesh_vertices_2[mesh_vertex_indices[iel, 3]]
-
-                <> Px = source_points_0[source_id]
-                <> Py = source_points_1[source_id]
-                <> Pz = source_points_2[source_id]
-
-                <> v0x = Bx - Ax
-                <> v0y = By - Ay
-                <> v0z = Bz - Az
-                <> v1x = Cx - Ax
-                <> v1y = Cy - Ay
-                <> v1z = Cz - Az
-                <> v2x = Dx - Ax
-                <> v2y = Dy - Ay
-                <> v2z = Dz - Az
-
-                <> vpx = Px - Ax
-                <> vpy = Py - Ay
-                <> vpz = Pz - Az
-
-                <> detM = (
-                    v0x * (v1y * v2z - v1z * v2y)
-                    - v1x * (v0y * v2z - v0z * v2y)
-                    + v2x * (v0y * v1z - v0z * v1y)
-                )
-
-                <> lam1 = (
-                    vpx * (v1y * v2z - v1z * v2y)
-                    - v1x * (vpy * v2z - vpz * v2y)
-                    + v2x * (vpy * v1z - vpz * v1y)
-                ) / detM
-
-                <> lam2 = (
-                    v0x * (vpy * v2z - vpz * v2y)
-                    - vpx * (v0y * v2z - v0z * v2y)
-                    + v2x * (v0y * vpz - v0z * vpy)
-                ) / detM
-
-                <> lam3 = (
-                    v0x * (v1y * vpz - v1z * vpy)
-                    - v1x * (v0y * vpz - v0z * vpy)
-                    + vpx * (v0y * v1z - v0z * v1y)
-                ) / detM
-
-                <> lam0 = 1 - lam1 - lam2 - lam3
-
-                barycentric_0[islot] = lam0
-                barycentric_1[islot] = lam1
-                barycentric_2[islot] = lam2
-                barycentric_3[islot] = lam3
-            end
+        body = """
+        <> Ax = mesh_vertices_0[mesh_vertex_indices[iel, 0]]
+        <> Ay = mesh_vertices_1[mesh_vertex_indices[iel, 0]]
+        <> Az = mesh_vertices_2[mesh_vertex_indices[iel, 0]]
+        <> v0x = mesh_vertices_0[mesh_vertex_indices[iel, 1]] - Ax
+        <> v0y = mesh_vertices_1[mesh_vertex_indices[iel, 1]] - Ay
+        <> v0z = mesh_vertices_2[mesh_vertex_indices[iel, 1]] - Az
+        <> v1x = mesh_vertices_0[mesh_vertex_indices[iel, 2]] - Ax
+        <> v1y = mesh_vertices_1[mesh_vertex_indices[iel, 2]] - Ay
+        <> v1z = mesh_vertices_2[mesh_vertex_indices[iel, 2]] - Az
+        <> v2x = mesh_vertices_0[mesh_vertex_indices[iel, 3]] - Ax
+        <> v2y = mesh_vertices_1[mesh_vertex_indices[iel, 3]] - Ay
+        <> v2z = mesh_vertices_2[mesh_vertex_indices[iel, 3]] - Az
+        <> vpx = source_points_0[source_id] - Ax
+        <> vpy = source_points_1[source_id] - Ay
+        <> vpz = source_points_2[source_id] - Az
+        <> detM = v0x * (v1y * v2z - v1z * v2y) - v1x * (v0y * v2z - v0z * v2y) + v2x * (v0y * v1z - v0z * v1y)
+        <> lam1 = (vpx * (v1y * v2z - v1z * v2y) - v1x * (vpy * v2z - vpz * v2y) + v2x * (vpy * v1z - vpz * v1y)) / detM
+        <> lam2 = (v0x * (vpy * v2z - vpz * v2y) - vpx * (v0y * v2z - v0z * v2y) + v2x * (v0y * vpz - v0z * vpy)) / detM
+        <> lam3 = (v0x * (v1y * vpz - v1z * vpy) - v1x * (v0y * vpz - v0z * vpy) + vpx * (v0y * v1z - v0z * v1y)) / detM
+        barycentric_0[islot] = 1 - lam1 - lam2 - lam3
+        barycentric_1[islot] = lam1
+        barycentric_2[islot] = lam2
+        barycentric_3[islot] = lam3
         """
-
-        args = [
-            lp.GlobalArg("source_element_indices", np.int32, "n_source_slots"),
-            lp.GlobalArg("sources_in_element_lists", np.int32, "n_source_slots"),
-            lp.GlobalArg("mesh_vertex_indices", np.int32, "nelements, dim+1"),
-            lp.GlobalArg("mesh_vertices_0", coord_dtype, "n_mesh_vertices"),
-            lp.GlobalArg("mesh_vertices_1", coord_dtype, "n_mesh_vertices"),
-            lp.GlobalArg("mesh_vertices_2", coord_dtype, "n_mesh_vertices"),
-            lp.GlobalArg("source_points_0", coord_dtype, "nsources"),
-            lp.GlobalArg("source_points_1", coord_dtype, "nsources"),
-            lp.GlobalArg("source_points_2", coord_dtype, "nsources"),
-            lp.GlobalArg("barycentric_0", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_1", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_2", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_3", coord_dtype, "n_source_slots"),
-            lp.ValueArg("n_source_slots", np.int32),
-            lp.ValueArg("nelements", np.int32),
-            lp.ValueArg("nsources", np.int32),
-            lp.ValueArg("n_mesh_vertices", np.int32),
-            lp.ValueArg("dim", np.int32),
-        ]
-
     else:
         raise NotImplementedError
 
-    loopy_knl = lp.make_kernel(
+    args = [
+        lp.GlobalArg("source_element_indices", np.int32, "n_source_slots"),
+        lp.GlobalArg("sources_in_element_lists", np.int32, "n_source_slots"),
+        lp.GlobalArg("mesh_vertex_indices", np.int32, f"nelements, {dim + 1}"),
+        *[lp.GlobalArg(f"mesh_vertices_{i}", coord_dtype, "n_mesh_vertices") for i in range(dim)],
+        *[lp.GlobalArg(f"source_points_{i}", coord_dtype, "nsources") for i in range(dim)],
+        *[lp.GlobalArg(f"barycentric_{i}", coord_dtype, "n_source_slots") for i in range(dim + 1)],
+        lp.ValueArg("n_source_slots, nelements, nsources, n_mesh_vertices", np.int32),
+    ]
+    knl = lp.make_kernel(
         ["{ [ islot ] : 0 <= islot < n_source_slots }"],
-        instructions,
+        f"for islot\n <> source_id = sources_in_element_lists[islot]\n <> iel = source_element_indices[islot]\n{body}\nend",
         args,
         name="map_sources_to_template_simplex",
         lang_version=(2018, 2),
     )
-    loopy_knl = lp.set_options(loopy_knl, return_dict=True)
-    loopy_knl = lp.fix_parameters(loopy_knl, dim=int(dim))
-    return loopy_knl
+    knl = lp.split_iname(knl, "islot", 128, outer_tag="g.0", inner_tag="l.0")
+    return lp.set_options(knl, return_dict=True)
+
+
+@context_dependent_memoize
+def _get_from_meshmode_map_executor(context, dim, coord_dtype_descr):
+    return _build_from_meshmode_map_to_template_kernel(dim, coord_dtype_descr).executor(context)
 
 
 @lru_cache(maxsize=16)
-def _build_from_meshmode_basis_tabulation_kernel(
-    dim, coord_dtype_descr, value_dtype_descr
-):
-    coord_dtype = np.dtype(coord_dtype_descr)
-    value_dtype = np.dtype(value_dtype_descr)
-
-    if dim == 2:
-        basis_val_expr = (
-            "bernstein_coeffs[ibasis]"
-            " * (barycentric_0[islot] ** bernstein_alpha_0[ibasis])"
-            " * (barycentric_1[islot] ** bernstein_alpha_1[ibasis])"
-            " * (barycentric_2[islot] ** bernstein_alpha_2[ibasis])"
-        )
-        args = [
-            lp.GlobalArg("barycentric_0", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_1", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_2", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("bernstein_alpha_0", np.int32, "n_basis"),
-            lp.GlobalArg("bernstein_alpha_1", np.int32, "n_basis"),
-            lp.GlobalArg("bernstein_alpha_2", np.int32, "n_basis"),
-            lp.GlobalArg("bernstein_coeffs", value_dtype, "n_basis"),
-            lp.GlobalArg("basis_old_inverse", value_dtype, "n_basis, nunit_dofs"),
-            lp.GlobalArg("rsplm", value_dtype, "n_source_slots, nunit_dofs"),
-            lp.ValueArg("n_source_slots", np.int32),
-            lp.ValueArg("n_basis", np.int32),
-            lp.ValueArg("nunit_dofs", np.int32),
-        ]
-    elif dim == 3:
-        basis_val_expr = (
-            "bernstein_coeffs[ibasis]"
-            " * (barycentric_0[islot] ** bernstein_alpha_0[ibasis])"
-            " * (barycentric_1[islot] ** bernstein_alpha_1[ibasis])"
-            " * (barycentric_2[islot] ** bernstein_alpha_2[ibasis])"
-            " * (barycentric_3[islot] ** bernstein_alpha_3[ibasis])"
-        )
-        args = [
-            lp.GlobalArg("barycentric_0", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_1", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_2", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("barycentric_3", coord_dtype, "n_source_slots"),
-            lp.GlobalArg("bernstein_alpha_0", np.int32, "n_basis"),
-            lp.GlobalArg("bernstein_alpha_1", np.int32, "n_basis"),
-            lp.GlobalArg("bernstein_alpha_2", np.int32, "n_basis"),
-            lp.GlobalArg("bernstein_alpha_3", np.int32, "n_basis"),
-            lp.GlobalArg("bernstein_coeffs", value_dtype, "n_basis"),
-            lp.GlobalArg("basis_old_inverse", value_dtype, "n_basis, nunit_dofs"),
-            lp.GlobalArg("rsplm", value_dtype, "n_source_slots, nunit_dofs"),
-            lp.ValueArg("n_source_slots", np.int32),
-            lp.ValueArg("n_basis", np.int32),
-            lp.ValueArg("nunit_dofs", np.int32),
-        ]
-    else:
+def _build_from_meshmode_basis_tabulation_kernel(dim, coord_dtype_descr, value_dtype_descr):
+    if dim not in (2, 3):
         raise NotImplementedError
-
-    loopy_knl = lp.make_kernel(
-        [
-            "{ [ islot, idof, ibasis ] : "
-            "0 <= islot < n_source_slots and "
-            "0 <= idof < nunit_dofs and "
-            "0 <= ibasis < n_basis }",
-        ],
+    coord_dtype, value_dtype = np.dtype(coord_dtype_descr), np.dtype(value_dtype_descr)
+    powers = " * ".join(
+        f"(barycentric_{i}[islot] ** bernstein_alpha_{i}[ibasis])" for i in range(dim + 1)
+    )
+    args = [
+        *[lp.GlobalArg(f"barycentric_{i}", coord_dtype, "n_source_slots") for i in range(dim + 1)],
+        *[lp.GlobalArg(f"bernstein_alpha_{i}", np.int32, "n_basis") for i in range(dim + 1)],
+        lp.GlobalArg("bernstein_coeffs", value_dtype, "n_basis"),
+        lp.GlobalArg("basis_old_inverse", value_dtype, "n_basis, nunit_dofs"),
+        lp.GlobalArg("rsplm", value_dtype, "n_source_slots, nunit_dofs"),
+        lp.ValueArg("n_source_slots, n_basis, nunit_dofs", np.int32),
+    ]
+    knl = lp.make_kernel(
+        ["{ [ islot, idof, ibasis ] : 0 <= islot < n_source_slots and 0 <= idof < nunit_dofs and 0 <= ibasis < n_basis }"],
         f"""
-            for islot, idof
-                rsplm[islot, idof] = sum(ibasis,
-                    basis_old_inverse[ibasis, idof] * ({basis_val_expr}))
-            end
+        for islot, idof
+            rsplm[islot, idof] = sum(ibasis, basis_old_inverse[ibasis, idof] * (bernstein_coeffs[ibasis] * {powers}))
+        end
         """,
         args,
         name="tabulate_from_meshmode_resampling",
         lang_version=(2018, 2),
     )
+    knl = lp.split_iname(knl, "islot", 128, outer_tag="g.0", inner_tag="l.0")
+    return lp.set_options(knl, return_dict=True)
 
-    loopy_knl = lp.set_options(loopy_knl, return_dict=True)
-    return loopy_knl
+
+@context_dependent_memoize
+def _get_from_meshmode_basis_executor(context, dim, coord_dtype_descr, value_dtype_descr):
+    return _build_from_meshmode_basis_tabulation_kernel(
+        dim, coord_dtype_descr, value_dtype_descr
+    ).executor(context)
 
 
 @lru_cache(maxsize=16)
 def _get_from_meshmode_simplex_bernstein_indices(dim, degree):
-    dim = int(dim)
-    degree = int(degree)
-
+    dim, degree = int(dim), int(degree)
     if dim == 2:
         indices = [
             (a0, a1, degree - a0 - a1)
@@ -382,158 +238,39 @@ def _get_from_meshmode_simplex_bernstein_indices(dim, degree):
         ]
     else:
         raise NotImplementedError
-
     return np.asarray(indices, dtype=np.int32)
 
 
 def _get_from_meshmode_simplex_bernstein_coefficients(bernstein_indices, dtype):
     if len(bernstein_indices) == 0:
         return np.empty(0, dtype=dtype)
-
-    degree = int(np.sum(bernstein_indices[0]))
-    degree_factorial = math.factorial(degree)
-
-    coeffs = []
-    for alpha in bernstein_indices:
-        denom = 1
-        for exponent in alpha:
-            denom *= math.factorial(int(exponent))
-        coeffs.append(degree_factorial / denom)
-
-    return np.asarray(coeffs, dtype=dtype)
+    deg_fact = math.factorial(int(np.sum(bernstein_indices[0])))
+    return np.asarray(
+        [deg_fact / math.prod(math.factorial(int(e)) for e in alpha) for alpha in bernstein_indices],
+        dtype=dtype,
+    )
 
 
 def _map_to_simplex_barycentric(points, simplex_vertices):
-    points = np.asarray(points)
-    simplex_vertices = np.asarray(simplex_vertices)
-
+    points, simplex_vertices = np.asarray(points), np.asarray(simplex_vertices)
     dim = simplex_vertices.shape[0]
-    v0 = simplex_vertices[:, 0]
-    edge_mat = simplex_vertices[:, 1:] - v0.reshape(dim, 1)
-    rhs = points - v0.reshape(dim, 1)
-
-    bary_rest = np.linalg.solve(edge_mat, rhs)
-    bary0 = 1 - np.sum(bary_rest, axis=0, keepdims=True)
-    return np.ascontiguousarray(np.vstack([bary0, bary_rest]))
-
-
-__doc__ = r"""Interpolation between box meshes and :mod:`meshmode` discretizations.
-
-Interpolation from functions given by DoF vectors of :mod:`meshmode`.
-The underlying mesh on the :mod:`meshmode` side must be discretizing the
-same bounding box.
-
-The intersection testing assumes a boundedness property for the supported
-element types: each element is bounded inside the smallest :math:`l^\infty`
-ball that is centered at the element's center and covers all its vertices.
-This property might be broken, for example, by high order elements that
-warp the element boundary too much.
-"""
-
-
-# {{{ output
+    v0 = simplex_vertices[:, 0:1]
+    bary_rest = np.linalg.solve(simplex_vertices[:, 1:] - v0, points - v0)
+    return np.ascontiguousarray(np.vstack([1.0 - np.sum(bary_rest, axis=0, keepdims=True), bary_rest]))
 
 
 class ElementsToSourcesLookup(DeviceDataRecord):
-    """
-    .. attribute:: tree
-
-        The :class:`boxtree.Tree` instance representing the box mesh.
-
-    .. attribute:: discr
-
-        The :class:`meshmode.discretization.Discretization` instance
-        representing the external mesh and DoF distribution.
-
-    .. attribute:: sources_in_element_starts
-
-        Indices into :attr:`sources_in_element_lists`.
-
-        .. code-block:: python
-
-            sources_in_element_lists[
-                sources_in_element_starts[global_iel]
-                :sources_in_element_starts[global_iel] + 1
-                ]
-
-        contains the list of source nodes residing in the given element.
-
-        .. note:: ``global_iel`` is the global element id in `meshmode`.
-            ``global_iel = mesh.groups[igrp].element_nr_base + iel``.
-
-    .. attribute:: sources_in_element_lists
-
-        Indices into ``tree.sources``.
-    """
+    """CSR lookup mapping :mod:`meshmode` simplex elements to :mod:`boxtree` source indices."""
 
 
 class LeavesToNodesLookup(DeviceDataRecord):
-    """
-    .. attribute:: trav
-
-        The :class:`boxtree.traversal.FMMTraversalInfo` instance representing the
-        box mesh with metadata needed for interpolation. It contains a
-        reference to the underlying tree as `trav.tree`.
-
-    .. attribute:: discr
-
-        The :class:`meshmode.discretization.Discretization` instance
-        representing the external mesh and DoF distribution.
-
-    .. attribute:: nodes_in_leaf_starts
-
-        Indices into :attr:`nodes_in_leaf_lists`.
-
-        .. code-block:: python
-
-            nodes_in_leaf_lists[
-                nodes_in_leaf_starts[box_id]:nodes_in_leaf_starts[box_id] + 1]
-
-        contains the list of discretization nodes residing in the given leaf box.
-
-        .. note:: Only leaf boxes have non-empty entries in this table.
-            Nonetheless, this list is indexed by the global box index.
-
-    .. attribute:: nodes_in_leaf_lists
-
-        Indices into ``discr.nodes()``.
-
-        .. note:: Unlike :class:`ElementsToSourcesLookup`, lists are not disjoint
-            in the leaves-to-nodes lookup. :mod:`volumential` automatically computes
-            the average contribution from overlapping boxes.
-
-    .. attribute:: leaves_near_ball_starts
-
-        Precomputed target-major lookup starts from the underlying area query,
-        aligned with flattened discretization nodes.
-
-    .. attribute:: leaves_near_ball_lists
-
-        Precomputed target-major lookup lists from the underlying area query,
-        aligned with flattened discretization nodes.
-    """
-
-
-# }}} End output
-
-
-# {{{ elements-to-sources lookup builder
+    """CSR lookup mapping :mod:`boxtree` leaf boxes to :mod:`meshmode` discretization nodes."""
 
 
 class ElementsToSourcesLookupBuilder:
-    """Given a :mod:`meshmode` mesh and a :class:`boxtree.Tree`, both discretizing
-    the same bounding box, this class helps to build a look-up table from
-    element to source nodes that are positioned inside the element.
-    """
+    """Build an :class:`ElementsToSourcesLookup` between a simplex mesh and a box tree."""
 
     def __init__(self, context, tree, discr):
-        """
-        :arg tree: a :class:`boxtree.Tree`
-        :arg discr: a :class: `meshmode.discretization.Discretization`
-
-        Boxes and elements can be non-aligned as long as the domains
-        (bounding boxes) are the same.
-        """
         assert tree.dimensions == discr.dim
         self.dim = discr.dim
         self.context = context
@@ -541,140 +278,65 @@ class ElementsToSourcesLookupBuilder:
         self.tree = tree
         self.discr = discr
 
+        from boxtree.area_query import AreaQueryBuilder
         from pyopencl.algorithm import KeyValueSorter
 
         self.key_value_sorter = KeyValueSorter(context)
-
-        from boxtree.area_query import AreaQueryBuilder
-
         self.area_query_builder = AreaQueryBuilder(self.boxtree_actx)
-
-    # {{{ kernel generation
 
     @memoize_method
     def codegen_get_dimension_specific_snippets(self):
-        """Dimension-dependent code loopy instructions."""
-        import sympy as sp
-
-        axis_names = ["x", "y", "z"]
-        axis_names = axis_names[: self.dim]
-
-        # tolerance
+        """Generate 2D or 3D point-in-simplex determinant snippets."""
         tol = -1e-12
-
-        def make_sympy_vec(comp_names):
-            comps = []
-            for cn in comp_names:
-                comps.append(sp.var(cn))
-            return sp.Matrix(comps)
-
-        def get_simplex_measure(vtx_names):
-            mat0 = sp.ones(self.dim + 1)
-            for iv, v in enumerate(vtx_names):
-                vtx = sp.Matrix([sp.var(f"{v}{comp}") for comp in axis_names])
-                mat0[iv, :-1] = vtx.T
-            return str(mat0.det())
-
+        vnames = ("A", "B", "C", "D")[: self.dim + 1]
+        axes = ("x", "y", "z")[: self.dim]
+        code_get_simplex = "\n".join(
+            f"<> {v}{ax} = mesh_vertices_{i}[mesh_vertex_indices[iel, {iv}]]"
+            for iv, v in enumerate(vnames)
+            for i, ax in enumerate(axes)
+        )
+        code_get_point = "\n".join(
+            f"<> P{ax} = source_points_{i}[source_id]" for i, ax in enumerate(axes)
+        )
         if self.dim == 2:
-            # {{{ 2d
-
-            code_get_simplex = """
-                <> Ax = mesh_vertices_0[mesh_vertex_indices[iel, 0]]
-                <> Ay = mesh_vertices_1[mesh_vertex_indices[iel, 0]]
-                <> Bx = mesh_vertices_0[mesh_vertex_indices[iel, 1]]
-                <> By = mesh_vertices_1[mesh_vertex_indices[iel, 1]]
-                <> Cx = mesh_vertices_0[mesh_vertex_indices[iel, 2]]
-                <> Cy = mesh_vertices_1[mesh_vertex_indices[iel, 2]]
-                """
-            code_get_point = """
-                <> Px = source_points_0[source_id]
-                <> Py = source_points_1[source_id]
-                """
-            # simplex measures
-            code_s0 = get_simplex_measure(["P", "B", "C"])
-            code_s1 = get_simplex_measure(["A", "P", "C"])
-            code_s2 = get_simplex_measure(["A", "B", "P"])
-            code_compute_simplex_measures = f"""
-                <> s0 = {code_s0}
-                <> s1 = {code_s1}
-                <> s2 = {code_s2}
-                """
-            code_measures_have_common_sign = " and ".join(
-                [
-                    f"s{c1} * s{c2} >= {tol}"
-                    for c1, c2 in itertools.combinations(["0", "1"], 2)
-                ]
+            def det2(u, v, w):
+                return f"({v}x - {u}x)*({w}y - {u}y) - ({w}x - {u}x)*({v}y - {u}y)"
+            code_measures = (
+                f"<> s0 = {det2('P', 'B', 'C')}\n"
+                f"<> s1 = {det2('A', 'P', 'C')}\n"
+                f"<> s2 = {det2('A', 'B', 'P')}"
             )
-
-            # }}} End 2d
-
+            pairs = itertools.combinations(("0", "1", "2"), 2)
         elif self.dim == 3:
-            # {{{ 3d
-
-            code_get_simplex = """
-                <> Ax = mesh_vertices_0[mesh_vertex_indices[iel, 0]]
-                <> Ay = mesh_vertices_1[mesh_vertex_indices[iel, 0]]
-                <> Az = mesh_vertices_2[mesh_vertex_indices[iel, 0]]
-                <> Bx = mesh_vertices_0[mesh_vertex_indices[iel, 1]]
-                <> By = mesh_vertices_1[mesh_vertex_indices[iel, 1]]
-                <> Bz = mesh_vertices_2[mesh_vertex_indices[iel, 1]]
-                <> Cx = mesh_vertices_0[mesh_vertex_indices[iel, 2]]
-                <> Cy = mesh_vertices_1[mesh_vertex_indices[iel, 2]]
-                <> Cz = mesh_vertices_2[mesh_vertex_indices[iel, 2]]
-                <> Dx = mesh_vertices_0[mesh_vertex_indices[iel, 3]]
-                <> Dy = mesh_vertices_1[mesh_vertex_indices[iel, 3]]
-                <> Dz = mesh_vertices_2[mesh_vertex_indices[iel, 3]]
-                """
-            code_get_point = """
-                <> Px = source_points_0[source_id]
-                <> Py = source_points_1[source_id]
-                <> Pz = source_points_2[source_id]
-                """
-            # simplex measures
-            code_s0 = get_simplex_measure(["P", "B", "C", "D"])
-            code_s1 = get_simplex_measure(["A", "P", "C", "D"])
-            code_s2 = get_simplex_measure(["A", "B", "P", "D"])
-            code_s3 = get_simplex_measure(["A", "B", "C", "P"])
-            code_compute_simplex_measures = f"""
-                <> s0 = {code_s0}
-                <> s1 = {code_s1}
-                <> s2 = {code_s2}
-                <> s3 = {code_s3}
-                """
-            code_measures_have_common_sign = " and ".join(
-                [
-                    f"s{c1} * s{c2} >= {tol}"
-                    for c1, c2 in itertools.combinations(["0", "1", "2"], 2)
-                ]
+            def det3(u, v, w, z):
+                return (
+                    f"({v}x-{u}x)*(({w}y-{u}y)*({z}z-{u}z)-({w}z-{u}z)*({z}y-{u}y))"
+                    f"-({w}x-{u}x)*(({v}y-{u}y)*({z}z-{u}z)-({v}z-{u}z)*({z}y-{u}y))"
+                    f"+({z}x-{u}x)*(({v}y-{u}y)*({w}z-{u}z)-({v}z-{u}z)*({w}y-{u}y))"
+                )
+            code_measures = (
+                f"<> s0 = {det3('P', 'B', 'C', 'D')}\n"
+                f"<> s1 = {det3('A', 'P', 'C', 'D')}\n"
+                f"<> s2 = {det3('A', 'B', 'P', 'D')}\n"
+                f"<> s3 = {det3('A', 'B', 'C', 'P')}"
             )
-
-            # }}} End 3d
-
+            pairs = itertools.combinations(("0", "1", "2", "3"), 2)
         else:
-            raise NotImplementedError()
-
+            raise NotImplementedError
         return {
             "code_get_simplex": code_get_simplex,
             "code_get_point": code_get_point,
-            "code_compute_simplex_measures": code_compute_simplex_measures,
-            "code_measures_have_common_sign": code_measures_have_common_sign,
+            "code_compute_simplex_measures": code_measures,
+            "code_measures_have_common_sign": " and ".join(
+                f"s{a} * s{b} >= {tol}" for a, b in pairs
+            ),
         }
 
     @memoize_method
     def get_simplex_lookup_kernel(self):
-        """Returns a loopy kernel that computes a potential vector
-        representing the (q_point --> element_id) relationship.
-        When a source q_point lies on the element boundary, it will be
-        assigned an element depending on code scheduling. This ensures
-        that the resulting lookup lists are disjoint.
-
-        The kernel assumes that the mesh uses one single group of simplex elements.
-        Also, the test only works for affine elements.
-        """
-        logger.debug("start building elements-to-sources lookup kernel")
-
+        """Build the parallel Loopy kernel assigning each source point to its simplex."""
         snippets = self.codegen_get_dimension_specific_snippets()
-        loopy_knl = lp.make_kernel(
+        knl = lp.make_kernel(
             [
                 "{ [ iel ]: 0 <= iel < nelements }",
                 "{ [ ineighbor ]: nearby_leaves_beg <= ineighbor < nearby_leaves_end }",
@@ -682,131 +344,69 @@ class ElementsToSourcesLookupBuilder:
             ],
             [
                 """
-            for iel
-                <> nearby_leaves_beg = leaves_near_ball_starts[iel]
-                <> nearby_leaves_end = leaves_near_ball_starts[iel + 1]
-
-                {code_get_simplex}
-
-                for ineighbor
-                    <> ileaf = leaves_near_ball_lists[ineighbor]
-                    <> box_source_beg = box_source_starts[ileaf]
-                    <> n_box_sources = box_source_counts_cumul[ileaf]
-
-                    for isrc
-                        <> source_id = box_source_beg + isrc
-
-                        {code_get_point}
-                        {code_compute_simplex_measures}
-
-                        result[source_id] = (
-                            iel if {code_measures_have_common_sign} else result[source_id]
-                        )  {{atomic}}
+                for iel
+                    <> nearby_leaves_beg = leaves_near_ball_starts[iel]
+                    <> nearby_leaves_end = leaves_near_ball_starts[iel + 1]
+                    {code_get_simplex}
+                    for ineighbor
+                        <> ileaf = leaves_near_ball_lists[ineighbor]
+                        <> box_source_beg = box_source_starts[ileaf]
+                        <> n_box_sources = box_source_counts_cumul[ileaf]
+                        for isrc
+                            <> source_id = box_source_beg + isrc
+                            {code_get_point}
+                            {code_compute_simplex_measures}
+                            if {code_measures_have_common_sign}
+                                result[source_id] = iel {{id=write_elem}}
+                            end
+                        end
                     end
                 end
-            end
-            """.format(**snippets)
+                """.format(**snippets)
             ],
             [
                 lp.ValueArg("nelements, dim, nboxes, nsources", np.int32),
-                # The vertex count per simplex is a compile-time constant
-                # here -- the instruction text above already indexes
-                # ``mesh_vertex_indices[iel, 0 .. self.dim]`` literally -- so
-                # spell it as one.  Written as ``dim+1`` against the runtime
-                # ``dim`` value argument, loopy's bounds check cannot prove
-                # ``0 <= 0 <= dim`` for an unconstrained ``dim`` and rejects
-                # every access with a LoopyIndexError.
-                lp.GlobalArg(
-                    "mesh_vertex_indices", np.int32, f"nelements, {self.dim + 1}"
-                ),
+                lp.GlobalArg("mesh_vertex_indices", np.int32, f"nelements, {self.dim + 1}"),
                 lp.GlobalArg("box_source_starts", np.int32, "nboxes"),
                 lp.GlobalArg("box_source_counts_cumul", np.int32, "nboxes"),
                 lp.GlobalArg("leaves_near_ball_lists", np.int32, None),
-                lp.GlobalArg("result", np.int32, "nsources", for_atomic=True),
+                lp.GlobalArg("result", np.int32, "nsources"),
                 "...",
             ],
             name="build_sources_in_simplex_lookup",
+            silenced_warnings=["write_race(write_elem)"],
             lang_version=(2018, 2),
         )
+        return lp.split_iname(knl, "iel", 64, outer_tag="g.0", inner_tag="l.0")
 
-        logger.debug("done building elements-to-sources lookup kernel")
-        return loopy_knl
-
-    # }}} End kernel generation
+    @memoize_method
+    def _get_simplex_lookup_executor(self, context):
+        return self.get_simplex_lookup_kernel().executor(context)
 
     def compute_short_lists(self, actx, wait_for=None):
-        """balls --> overlapping leaves"""
+        """Find candidate overlapping boxtree leaves for each simplex bounding ball."""
         actx = _as_meshmode_actx(actx)
-
-        mesh = self.discr.mesh
-        if len(mesh.groups) > 1:
+        if len(self.discr.mesh.groups) > 1:
             raise NotImplementedError("Mixed elements not supported")
-        melgrp = mesh.groups[0]
-        ball_centers_host = (
-            np.max(melgrp.nodes, axis=2) + np.min(melgrp.nodes, axis=2)
-        ) / 2
-        ball_radii_host = (
-            np.max(np.max(melgrp.nodes, axis=2) - np.min(melgrp.nodes, axis=2), axis=0)
-            / 2
+        nodes = self.discr.mesh.groups[0].nodes
+        lo, hi = np.min(nodes, axis=2), np.max(nodes, axis=2)
+        centers = obj_array_1d([cl.array.to_device(actx.queue, 0.5 * (hi[i] + lo[i])) for i in range(self.dim)])
+        radii = cl.array.to_device(actx.queue, 0.5 * np.max(hi - lo, axis=0))
+        return self.area_query_builder(
+            self.boxtree_actx, self.tree, centers, radii, peer_lists=None, wait_for=wait_for
         )
-
-        ball_centers = obj_array_1d(
-            [
-                cl.array.to_device(actx.queue, center_coord_comp)
-                for center_coord_comp in ball_centers_host
-            ]
-        )
-        ball_radii = cl.array.to_device(actx.queue, ball_radii_host)
-
-        area_query_result, evt = self.area_query_builder(
-            self.boxtree_actx,
-            self.tree,
-            ball_centers,
-            ball_radii,
-            peer_lists=None,
-            wait_for=wait_for,
-        )
-        return area_query_result, evt
 
     def __call__(self, actx, balls_to_leaves_lookup=None, wait_for=None):
-        """
-        :arg queue: a :class:`pyopencl.CommandQueue`
-        """
+        """Build the :class:`ElementsToSourcesLookup` on *actx*."""
         actx = _as_meshmode_actx(actx)
-
-        slk_plog = ProcessLogger(logger, "element-to-source lookup: run area query")
-
+        plog = ProcessLogger(logger, "element-to-source lookup: run area query")
         if balls_to_leaves_lookup is None:
-            balls_to_leaves_lookup, evt = self.compute_short_lists(
-                actx, wait_for=wait_for
-            )
+            balls_to_leaves_lookup, evt = self.compute_short_lists(actx, wait_for=wait_for)
             wait_for = [evt]
 
-        # -----------------------------------------------------------------
-        # Refine the area query using point-in-simplex test
-
-        logger.debug("element-to-source lookup: refine starts")
-
-        element_lookup_kernel = self.get_simplex_lookup_kernel()
-        element_lookup_executor = element_lookup_kernel.executor(actx.queue.context)
-
-        vertices_dev = obj_array_1d(
-            [
-                cl.array.to_device(actx.queue, verts)
-                for verts in self.discr.mesh.vertices
-            ]
-        )
-
-        mesh_vertices_kwargs = {
-            f"mesh_vertices_{iaxis}": vertices_dev[iaxis] for iaxis in range(self.dim)
-        }
-
-        source_points_kwargs = {
-            f"source_points_{iaxis}": self.tree.sources[iaxis]
-            for iaxis in range(self.dim)
-        }
-
-        evt, res = element_lookup_executor(
+        exec_knl = self._get_simplex_lookup_executor(actx.queue.context)
+        verts_dev = [cl.array.to_device(actx.queue, v) for v in self.discr.mesh.vertices]
+        evt, (source_to_element,) = exec_knl(
             actx.queue,
             dim=self.dim,
             nboxes=self.tree.nboxes,
@@ -819,535 +419,231 @@ class ElementsToSourcesLookupBuilder:
             leaves_near_ball_starts=balls_to_leaves_lookup.leaves_near_ball_starts,
             leaves_near_ball_lists=balls_to_leaves_lookup.leaves_near_ball_lists,
             wait_for=wait_for,
-            **mesh_vertices_kwargs,
-            **source_points_kwargs,
+            **{f"mesh_vertices_{i}": verts_dev[i] for i in range(self.dim)},
+            **{f"source_points_{i}": self.tree.sources[i] for i in range(self.dim)},
         )
 
-        (source_to_element_lookup,) = res
-
-        wait_for = [evt]
-
-        # elements = source_to_element_lookup.get()
-        # for idx in [362,  365,  874,  877, 1386, 1389, 1898, 1901])
-
-        # -----------------------------------------------------------------
-        # Invert the source-to-element lookup by a key-value sort
-
-        logger.debug("element-to-source lookup: key-value sort")
-
-        sources_in_element_starts, sources_in_element_lists, evt = (
-            self.key_value_sorter(
-                actx.queue,
-                keys=source_to_element_lookup,
-                values=cl.array.arange(
-                    actx.queue, self.tree.nsources, dtype=self.tree.box_id_dtype
-                ),
-                nkeys=self.discr.mesh.nelements,
-                starts_dtype=self.tree.box_id_dtype,
-                wait_for=wait_for,
-            )
+        starts, lists, evt = self.key_value_sorter(
+            actx.queue,
+            keys=source_to_element,
+            values=cl.array.arange(actx.queue, self.tree.nsources, dtype=self.tree.box_id_dtype),
+            nkeys=self.discr.mesh.nelements,
+            starts_dtype=self.tree.box_id_dtype,
+            wait_for=[evt],
         )
-
-        slk_plog.done()
-
-        return ElementsToSourcesLookup(
-            tree=self.tree,
-            discr=self.discr,
-            sources_in_element_starts=sources_in_element_starts,
-            sources_in_element_lists=sources_in_element_lists,
-        ), evt
-
-
-# }}} End elements-to-sources lookup builder
-
-
-# {{{ leaves-to-nodes lookup builder
+        plog.done()
+        return (
+            ElementsToSourcesLookup(
+                tree=self.tree, discr=self.discr,
+                sources_in_element_starts=starts, sources_in_element_lists=lists,
+            ),
+            evt,
+        )
 
 
 class LeavesToNodesLookupBuilder:
-    """Given a :mod:`meshmode` mesh and a :class:`boxtree.Tree`, both discretizing
-    the same bounding box, this class helps to build a look-up table from
-    leaf boxes to mesh nodes that are positioned inside the box.
-    """
+    """Build a :class:`LeavesToNodesLookup` from boxtree leaves to meshmode nodes."""
 
     def __init__(self, context, trav, discr):
-        """
-        :arg trav: a :class:`boxtree.traversal.FMMTraversalInfo`
-        :arg discr: a :class: `meshmode.discretization.Discretization`
-
-        Boxes and elements can be non-aligned as long as the domains
-        (bounding boxes) are the same.
-        """
         assert trav.tree.dimensions == discr.dim
         self.dim = discr.dim
         self.context = context
         self.boxtree_actx = _get_boxtree_actx(context)
         self.trav = trav
         self.discr = discr
-
         from boxtree.area_query import LeavesToBallsLookupBuilder
 
-        self.leaves_to_balls_lookup_builder = LeavesToBallsLookupBuilder(
-            self.boxtree_actx
-        )
+        self.leaves_to_balls_lookup_builder = LeavesToBallsLookupBuilder(self.boxtree_actx)
 
     def __call__(self, actx, tol=1e-12, wait_for=None):
-        """
-        :arg queue: a :class:`pyopencl.CommandQueue`
-        :tol: nodes close enough to the boundary will be treated as
-            lying on the boundary, whose interpolated values are averaged.
-        """
+        """Build the :class:`LeavesToNodesLookup` on *actx*."""
         actx = _as_meshmode_actx(actx)
-
-        nodes = flatten(actx.thaw(self.discr.nodes()), actx, leaf_class=DOFArray)
-        nodes = obj_array_1d([coord.with_queue(actx.queue) for coord in nodes])
+        nodes = obj_array_1d(
+            [c.with_queue(actx.queue) for c in flatten(actx.thaw(self.discr.nodes()), actx, leaf_class=DOFArray)]
+        )
         lookup_tol = _compute_leaves_to_nodes_lookup_tol(self.trav.tree, tol)
         radii = _make_constant_array(actx.queue, nodes[0], lookup_tol)
-
-        area_query, _ = self.leaves_to_balls_lookup_builder.area_query_builder(
-            self.boxtree_actx,
-            self.trav.tree,
-            nodes,
-            radii,
-            wait_for=wait_for,
+        aq, _ = self.leaves_to_balls_lookup_builder.area_query_builder(
+            self.boxtree_actx, self.trav.tree, nodes, radii, wait_for=wait_for
         )
-
-        missing_count = _count_missing_nodes_from_leaf_starts(
-            area_query.leaves_near_ball_starts,
-            actx.queue,
-        )
-        if missing_count:
+        missing = _count_missing_nodes_from_leaf_starts(aq.leaves_near_ball_starts, actx.queue)
+        if missing:
             raise RuntimeError(
-                "leaves-to-nodes lookup failed to cover all nodes; "
-                f"missing {missing_count} nodes. "
-                "Ensure the tree bounding box encloses all discretization nodes "
+                f"leaves-to-nodes lookup failed to cover all nodes; missing {missing} nodes "
                 f"(lookup_tol={lookup_tol:.3e})."
             )
 
-        nkeys = self.trav.tree.nboxes
-        nballs_p_1 = len(area_query.leaves_near_ball_starts)
-
-        starts_expander_knl = (
-            self.leaves_to_balls_lookup_builder.get_starts_expander_kernel(
-                self.trav.tree.box_id_dtype
-            )
+        expander = self.leaves_to_balls_lookup_builder.get_starts_expander_kernel(
+            self.trav.tree.box_id_dtype
         )
-        expanded_starts = self.boxtree_actx.np.zeros(
-            len(area_query.leaves_near_ball_lists),
-            self.trav.tree.box_id_dtype,
+        expanded = self.boxtree_actx.np.zeros(
+            len(aq.leaves_near_ball_lists), self.trav.tree.box_id_dtype
         )
-        evt = starts_expander_knl(
-            expanded_starts,
-            area_query.leaves_near_ball_starts,
-            nballs_p_1,
+        evt = expander(expanded, aq.leaves_near_ball_starts, len(aq.leaves_near_ball_starts))
+        starts, lists, evt = self.leaves_to_balls_lookup_builder.key_value_sorter(
+            self.boxtree_actx.queue, aq.leaves_near_ball_lists, expanded,
+            self.trav.tree.nboxes, starts_dtype=self.trav.tree.box_id_dtype, wait_for=[evt],
         )
-
-        nodes_in_leaf_starts, nodes_in_leaf_lists, evt = (
-            self.leaves_to_balls_lookup_builder.key_value_sorter(
-                self.boxtree_actx.queue,
-                area_query.leaves_near_ball_lists,
-                expanded_starts,
-                nkeys,
-                starts_dtype=self.trav.tree.box_id_dtype,
-                wait_for=[evt],
-            )
+        return (
+            LeavesToNodesLookup(
+                trav=self.trav, discr=self.discr,
+                nodes_in_leaf_starts=starts, nodes_in_leaf_lists=lists,
+                leaves_near_ball_starts=aq.leaves_near_ball_starts,
+                leaves_near_ball_lists=aq.leaves_near_ball_lists,
+            ),
+            evt,
         )
-
-        return LeavesToNodesLookup(
-            trav=self.trav,
-            discr=self.discr,
-            nodes_in_leaf_starts=nodes_in_leaf_starts,
-            nodes_in_leaf_lists=nodes_in_leaf_lists,
-            leaves_near_ball_starts=area_query.leaves_near_ball_starts,
-            leaves_near_ball_lists=area_query.leaves_near_ball_lists,
-        ), evt
-
-
-# }}} End leaves-to-nodes lookup builder
-
-
-# {{{ transform helper
-
-
-def compute_affine_transform(source_simplex, target_simplex):
-    """Computes A and b for the affine transform :math:`y = A x + b`
-    that maps ``source_simplex`` to ``target_simplex``.
-
-    :param source_simplex: a dim-by-(dim+1) :mod:`numpy` array
-    :param target_simplex: a dim-by-(dim+1) :mod:`numpy` array
-    """
-    assert source_simplex.shape == target_simplex.shape
-    dim = source_simplex.shape[0]
-
-    if dim == 2:
-        assert source_simplex.shape == (2, 3)
-        mat = np.zeros([6, 6])
-        mat[:3, :2] = source_simplex.T
-        mat[-3:, 2:4] = source_simplex.T
-        mat[:3, -2] = 1
-        mat[-3:, -1] = 1
-        rhs = target_simplex.reshape(-1)
-        solu = np.linalg.solve(mat, rhs)
-        return solu[:4].reshape(2, 2), solu[-2:]
-
-    elif dim == 3:
-        assert source_simplex.shape == (3, 4)
-        mat = np.zeros([12, 12])
-        mat[:4, :3] = source_simplex.T
-        mat[4:8, 3:6] = source_simplex.T
-        mat[-4:, 6:9] = source_simplex.T
-        mat[:4, -3] = 1
-        mat[4:8, -2] = 1
-        mat[-4:, -1] = 1
-        rhs = target_simplex.reshape(-1)
-        solu = np.linalg.solve(mat, rhs)
-        return solu[:9].reshape(3, 3), solu[-3:]
-
-    else:
-        raise NotImplementedError()
-
-
-def invert_affine_transform(mat_a, disp_b):
-    """Inverts an affine transform given by :math:`y = A x + b`.
-
-    :param mat_A: a dim*(dim+1)-by-dim*(dim+1) :mod:`numpy` array
-    :param disp_b: a dim*(dim+1) :mod:`numpy` array
-    """
-    iva = np.linalg.inv(mat_a)
-    ivb = -iva @ disp_b
-    return iva, ivb
-
-
-# }}} End transform helper
-
-
-# {{{ from meshmode interpolation
 
 
 def _from_meshmode_source_barycentric_coords(
-    actx,
-    *,
-    dim,
-    coord_dtype,
-    mesh,
-    megroup,
-    tree,
-    nelements,
-    nsources,
-    n_source_slots,
-    source_element_indices_dev,
-    sources_in_element_lists_dev,
+    actx, *, dim, coord_dtype, mesh, megroup, tree, nelements, nsources,
+    n_source_slots, source_element_indices_dev, sources_in_element_lists_dev,
 ):
-    """Map every source node to barycentric coordinates in its element.
-
-    :returns: an object array of ``dim + 1`` device arrays, one per
-        barycentric coordinate, indexed by source slot.
-    """
-    mesh_vertices_dev = obj_array_1d(
-        [
-            cl.array.to_device(
-                actx.queue,
-                np.ascontiguousarray(mesh.vertices[iaxis], dtype=coord_dtype),
-            )
-            for iaxis in range(dim)
-        ]
-    )
-    barycentric_dev = obj_array_1d(
-        [
-            cl.array.empty(actx.queue, n_source_slots, dtype=coord_dtype)
-            for _ in range(dim + 1)
-        ]
-    )
-
+    bary_dev = obj_array_1d([cl.array.empty(actx.queue, n_source_slots, dtype=coord_dtype) for _ in range(dim + 1)])
     if n_source_slots == 0:
-        return barycentric_dev
-
-    map_knl = _build_from_meshmode_map_to_template_kernel(dim, coord_dtype.str)
-    map_executor = map_knl.executor(actx.queue.context)
-
-    map_kwargs = {
-        "source_element_indices": source_element_indices_dev,
-        "sources_in_element_lists": sources_in_element_lists_dev,
-        "mesh_vertex_indices": np.ascontiguousarray(
-            megroup.vertex_indices, dtype=np.int32
-        ),
-        "n_source_slots": np.int32(n_source_slots),
-        "nelements": np.int32(nelements),
-        "nsources": np.int32(nsources),
-        "n_mesh_vertices": np.int32(mesh.vertices.shape[1]),
-    }
-
-    for iaxis in range(dim):
-        map_kwargs[f"mesh_vertices_{iaxis}"] = mesh_vertices_dev[iaxis]
-        map_kwargs[f"source_points_{iaxis}"] = tree.sources[iaxis]
-
-    for iaxis in range(dim + 1):
-        map_kwargs[f"barycentric_{iaxis}"] = barycentric_dev[iaxis]
-
-    evt, map_res = map_executor(actx.queue, **map_kwargs)
-    barycentric_dev = obj_array_1d(
-        [map_res[f"barycentric_{iaxis}"] for iaxis in range(dim + 1)]
+        return bary_dev
+    verts_dev = [
+        cl.array.to_device(actx.queue, np.ascontiguousarray(mesh.vertices[i], dtype=coord_dtype))
+        for i in range(dim)
+    ]
+    map_exec = _get_from_meshmode_map_executor(actx.queue.context, dim, coord_dtype.str)
+    evt, res = map_exec(
+        actx.queue,
+        source_element_indices=source_element_indices_dev,
+        sources_in_element_lists=sources_in_element_lists_dev,
+        mesh_vertex_indices=np.ascontiguousarray(megroup.vertex_indices, dtype=np.int32),
+        n_source_slots=np.int32(n_source_slots),
+        nelements=np.int32(nelements),
+        nsources=np.int32(nsources),
+        n_mesh_vertices=np.int32(mesh.vertices.shape[1]),
+        **{f"mesh_vertices_{i}": verts_dev[i] for i in range(dim)},
+        **{f"source_points_{i}": tree.sources[i] for i in range(dim)},
+        **{f"barycentric_{i}": bary_dev[i] for i in range(dim + 1)},
     )
-    for iaxis in range(dim + 1):
-        barycentric_dev[iaxis].add_event(evt)
-
-    return barycentric_dev
+    out = obj_array_1d([res[f"barycentric_{i}"] for i in range(dim + 1)])
+    for i in range(dim + 1):
+        out[i].add_event(evt)
+    return out
 
 
 def _from_meshmode_resampling_matrix(
-    actx,
-    *,
-    dim,
-    degree,
-    coord_dtype,
-    value_dtype,
-    degroup,
-    template_simplex,
-    barycentric_dev,
-    n_source_slots,
-    nunit_dofs,
+    actx, *, dim, degree, coord_dtype, value_dtype, degroup, template_simplex,
+    barycentric_dev, n_source_slots, nunit_dofs,
 ):
-    """Tabulate the element-to-source-slot resampling matrix.
-
-    The element's nodal basis is expressed in the Bernstein basis of the
-    template simplex (whose values at the barycentric coordinates the
-    :mod:`loopy` kernel evaluates), so one row of the result resamples an
-    element's DoFs onto one source node.
-
-    :returns: a device array of shape ``(n_source_slots, nunit_dofs)``.
-    """
-    rsplm = cl.array.empty(
-        actx.queue, (n_source_slots, nunit_dofs), dtype=value_dtype
-    )
+    rsplm = cl.array.empty(actx.queue, (n_source_slots, nunit_dofs), dtype=value_dtype)
     if n_source_slots == 0:
         return rsplm
 
-    bernstein_indices = _get_from_meshmode_simplex_bernstein_indices(dim, degree)
-    if len(bernstein_indices) != nunit_dofs:
-        raise ValueError(
-            "unexpected simplex polynomial space size: "
-            f"got {len(bernstein_indices)}, expected {nunit_dofs}"
-        )
-
-    unit_nodes = np.ascontiguousarray(degroup.unit_nodes, dtype=coord_dtype)
-    unit_barycentric = _map_to_simplex_barycentric(unit_nodes, template_simplex)
-
-    bernstein_coeffs_real = _get_from_meshmode_simplex_bernstein_coefficients(
-        bernstein_indices, np.float64
+    b_idx = _get_from_meshmode_simplex_bernstein_indices(dim, degree)
+    if len(b_idx) != nunit_dofs:
+        raise ValueError(f"unexpected simplex polynomial space size: got {len(b_idx)}, expected {nunit_dofs}")
+    unit_bary = _map_to_simplex_barycentric(
+        np.ascontiguousarray(degroup.unit_nodes, dtype=coord_dtype), template_simplex
     )
-    bernstein_basis_old = np.ones(
-        (len(bernstein_indices), nunit_dofs), dtype=np.float64
+    b_coeffs_real = _get_from_meshmode_simplex_bernstein_coefficients(b_idx, np.float64)
+    basis_old = b_coeffs_real[:, None] * np.prod(
+        [unit_bary[i][None, :] ** b_idx[:, i][:, None] for i in range(dim + 1)], axis=0
     )
-    for iaxis in range(dim + 1):
-        bernstein_basis_old *= (
-            unit_barycentric[iaxis][None, :] ** bernstein_indices[:, iaxis][:, None]
-        )
-    bernstein_basis_old *= bernstein_coeffs_real[:, None]
+    basis_inv_dev = cl.array.to_device(actx.queue, np.ascontiguousarray(np.linalg.inv(basis_old.T), dtype=value_dtype))
+    b_coeffs_dev = cl.array.to_device(actx.queue, np.ascontiguousarray(b_coeffs_real, dtype=value_dtype))
+    alpha_dev = [
+        cl.array.to_device(actx.queue, np.ascontiguousarray(b_idx[:, i], dtype=np.int32))
+        for i in range(dim + 1)
+    ]
 
-    basis_old_inverse = np.ascontiguousarray(
-        np.linalg.inv(bernstein_basis_old.T), dtype=value_dtype
+    exec_knl = _get_from_meshmode_basis_executor(actx.queue.context, dim, coord_dtype.str, value_dtype.str)
+    evt, res = exec_knl(
+        actx.queue,
+        bernstein_coeffs=b_coeffs_dev,
+        basis_old_inverse=basis_inv_dev,
+        rsplm=rsplm,
+        n_source_slots=np.int32(n_source_slots),
+        n_basis=np.int32(len(b_idx)),
+        nunit_dofs=np.int32(nunit_dofs),
+        **{f"barycentric_{i}": barycentric_dev[i] for i in range(dim + 1)},
+        **{f"bernstein_alpha_{i}": alpha_dev[i] for i in range(dim + 1)},
     )
-    bernstein_coeffs = np.ascontiguousarray(bernstein_coeffs_real, dtype=value_dtype)
-
-    bernstein_alpha_dev = obj_array_1d(
-        [
-            cl.array.to_device(
-                actx.queue,
-                np.ascontiguousarray(bernstein_indices[:, iaxis], dtype=np.int32),
-            )
-            for iaxis in range(dim + 1)
-        ]
-    )
-    bernstein_coeffs_dev = cl.array.to_device(actx.queue, bernstein_coeffs)
-    basis_old_inverse_dev = cl.array.to_device(actx.queue, basis_old_inverse)
-
-    basis_knl = _build_from_meshmode_basis_tabulation_kernel(
-        dim, coord_dtype.str, value_dtype.str
-    )
-    basis_executor = basis_knl.executor(actx.queue.context)
-
-    basis_kwargs = {
-        "bernstein_coeffs": bernstein_coeffs_dev,
-        "basis_old_inverse": basis_old_inverse_dev,
-        "rsplm": rsplm,
-        "n_source_slots": np.int32(n_source_slots),
-        "n_basis": np.int32(len(bernstein_indices)),
-        "nunit_dofs": np.int32(nunit_dofs),
-    }
-
-    for iaxis in range(dim + 1):
-        basis_kwargs[f"barycentric_{iaxis}"] = barycentric_dev[iaxis]
-        basis_kwargs[f"bernstein_alpha_{iaxis}"] = bernstein_alpha_dev[iaxis]
-
-    evt, basis_res = basis_executor(actx.queue, **basis_kwargs)
-    rsplm = basis_res["rsplm"]
+    rsplm = res["rsplm"]
     rsplm.add_event(evt)
-
     return rsplm
 
 
 def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="tree"):
-    """Interpolate a DoF vector from :mod:`meshmode`.
-
-    :arg dof_vec: a DoF vector representing a field in :mod:`meshmode`
-        of shape ``(..., nnodes)``.
-    :arg elements_to_sources_lookup: a :class:`ElementsToSourcesLookup`.
-    :arg order: order of the output potential, either "tree" or "user".
-
-    .. note:: This function currently supports meshes with just one element
-        group. Also, the element group must be simplex-based.
-
-    .. note:: Affine inverse mapping, basis tabulation, and local matrix-vector
-        application are carried out by :mod:`loopy` kernels.
-    """
+    """Interpolate a DoF vector from :mod:`meshmode` onto boxtree source nodes."""
     if not isinstance(dof_vec, cl.array.Array):
         raise TypeError("non-array passed to interpolator")
-
     actx = _as_meshmode_actx(actx)
-
     assert len(elements_to_sources_lookup.discr.groups) == 1
     assert len(elements_to_sources_lookup.discr.mesh.groups) == 1
     degroup = elements_to_sources_lookup.discr.groups[0]
     megroup = elements_to_sources_lookup.discr.mesh.groups[0]
-
     if not degroup.is_affine:
-        raise ValueError(
-            "interpolation requires global-to-local map, "
-            "which is only available for affinely mapped elements"
-        )
+        raise ValueError("interpolation requires affinely mapped elements")
 
     mesh = elements_to_sources_lookup.discr.mesh
     dim = elements_to_sources_lookup.discr.dim
-    template_simplex = np.ascontiguousarray(mesh.groups[0].vertex_unit_coordinates().T)
-
-    sources_in_element_starts = (
-        elements_to_sources_lookup.sources_in_element_starts.get(actx.queue)
+    template_simplex = np.ascontiguousarray(megroup.vertex_unit_coordinates().T)
+    starts = elements_to_sources_lookup.sources_in_element_starts.get(actx.queue)
+    lists = np.ascontiguousarray(
+        elements_to_sources_lookup.sources_in_element_lists.get(actx.queue), dtype=np.int32
     )
-    sources_in_element_lists = np.ascontiguousarray(
-        elements_to_sources_lookup.sources_in_element_lists.get(actx.queue),
-        dtype=np.int32,
-    )
-
     tree = elements_to_sources_lookup.tree
-    nsources = int(tree.nsources)
-
-    nunit_dofs = int(degroup.unit_nodes.shape[1])
+    nsources, nunit_dofs = int(tree.nsources), int(degroup.unit_nodes.shape[1])
     value_dtype = np.dtype(np.result_type(dof_vec.dtype, np.float64))
     coord_dtype = np.dtype(tree.coord_dtype)
 
-    source_element_indices = np.repeat(
-        np.arange(degroup.nelements, dtype=np.int32),
-        np.diff(sources_in_element_starts),
+    src_el_idx = np.repeat(np.arange(degroup.nelements, dtype=np.int32), np.diff(starts))
+    src_el_dev = cl.array.to_device(actx.queue, src_el_idx)
+    lists_dev = cl.array.to_device(actx.queue, lists)
+    n_slots = len(lists)
+
+    bary_dev = _from_meshmode_source_barycentric_coords(
+        actx, dim=dim, coord_dtype=coord_dtype, mesh=mesh, megroup=megroup, tree=tree,
+        nelements=degroup.nelements, nsources=nsources, n_source_slots=n_slots,
+        source_element_indices_dev=src_el_dev, sources_in_element_lists_dev=lists_dev,
     )
-    assert len(source_element_indices) == len(sources_in_element_lists)
-
-    source_element_indices_dev = cl.array.to_device(actx.queue, source_element_indices)
-    sources_in_element_lists_dev = cl.array.to_device(
-        actx.queue, sources_in_element_lists
-    )
-
-    n_source_slots = len(sources_in_element_lists)
-
-    barycentric_dev = _from_meshmode_source_barycentric_coords(
-        actx,
-        dim=dim,
-        coord_dtype=coord_dtype,
-        mesh=mesh,
-        megroup=megroup,
-        tree=tree,
-        nelements=degroup.nelements,
-        nsources=nsources,
-        n_source_slots=n_source_slots,
-        source_element_indices_dev=source_element_indices_dev,
-        sources_in_element_lists_dev=sources_in_element_lists_dev,
-    )
-
     rsplm = _from_meshmode_resampling_matrix(
-        actx,
-        dim=dim,
-        degree=int(degroup.order),
-        coord_dtype=coord_dtype,
-        value_dtype=value_dtype,
-        degroup=degroup,
-        template_simplex=template_simplex,
-        barycentric_dev=barycentric_dev,
-        n_source_slots=n_source_slots,
-        nunit_dofs=nunit_dofs,
+        actx, dim=dim, degree=int(degroup.order), coord_dtype=coord_dtype, value_dtype=value_dtype,
+        degroup=degroup, template_simplex=template_simplex, barycentric_dev=bary_dev,
+        n_source_slots=n_slots, nunit_dofs=nunit_dofs,
     )
 
     from arraycontext.impl.pyopencl.taggable_cl_array import to_tagged_cl_array
 
-    dof_vec_work = dof_vec
-    if np.dtype(dof_vec.dtype) != value_dtype:
-        dof_vec_work = dof_vec.astype(value_dtype)
-
-    dof_vec_flat = to_tagged_cl_array(dof_vec_work)
-    sym_shape = dof_vec_flat.shape[:-1]
-    nvecs = 1 if len(sym_shape) == 0 else int(np.prod(sym_shape, dtype=np.int64))
-    dof_by_el = dof_vec_flat.reshape((nvecs, degroup.nelements, nunit_dofs))
-
+    work = dof_vec.astype(value_dtype) if np.dtype(dof_vec.dtype) != value_dtype else dof_vec
+    flat = to_tagged_cl_array(work)
+    sym_shape = flat.shape[:-1]
+    nvecs = 1 if not sym_shape else int(np.prod(sym_shape, dtype=np.int64))
+    dof_by_el = flat.reshape((nvecs, degroup.nelements, nunit_dofs))
     source_vec = cl.array.zeros(actx.queue, (nvecs, nsources), dtype=value_dtype)
 
-    if n_source_slots > 0:
-        apply_knl = _build_from_meshmode_resampling_kernel(value_dtype.str)
-        apply_executor = apply_knl.executor(actx.queue.context)
-
-        evt, apply_res = apply_executor(
-            actx.queue,
-            rsplm=rsplm,
-            dof_by_el=dof_by_el,
-            source_element_indices=source_element_indices_dev,
-            sources_in_element_lists=sources_in_element_lists_dev,
-            source_vec=source_vec,
-            nvecs=np.int32(nvecs),
-            nelements=np.int32(degroup.nelements),
-            n_source_slots=np.int32(n_source_slots),
-            nunit_dofs=np.int32(nunit_dofs),
-            nsources=np.int32(nsources),
+    if n_slots > 0:
+        apply_exec = _get_from_meshmode_resampling_executor(actx.queue.context, value_dtype.str)
+        evt, res = apply_exec(
+            actx.queue, rsplm=rsplm, dof_by_el=dof_by_el,
+            source_element_indices=src_el_dev, sources_in_element_lists=lists_dev,
+            source_vec=source_vec, nvecs=np.int32(nvecs), nelements=np.int32(degroup.nelements),
+            n_source_slots=np.int32(n_slots), nunit_dofs=np.int32(nunit_dofs), nsources=np.int32(nsources),
         )
-        source_vec = apply_res["source_vec"]
+        source_vec = res["source_vec"]
         source_vec.add_event(evt)
 
-    if len(sym_shape) == 0:
-        source_vec = source_vec[0]
-    else:
-        source_vec = source_vec.reshape((*sym_shape, nsources))
-
+    source_vec = source_vec[0] if not sym_shape else source_vec.reshape((*sym_shape, nsources))
     if order == "tree":
-        pass  # no need to do anything
-    elif order == "user":
-        if len(sym_shape) == 0:
-            source_vec = source_vec[tree.sorted_target_ids]
-        else:
-            source_vec_flat = source_vec.reshape((nvecs, nsources))
-            source_vec_user = cl.array.empty(
-                actx.queue, (nvecs, nsources), dtype=value_dtype
-            )
-            for ivec in range(nvecs):
-                source_vec_user[ivec] = source_vec_flat[ivec][tree.sorted_target_ids]
-            source_vec = source_vec_user.reshape((*sym_shape, nsources))
-    else:
-        raise ValueError(f"order must be 'tree' or 'user' (got {order}).")
-
-    return source_vec
-
-
-# }}} End from meshmode interpolation
-
-
-# {{{ to meshmode interpolation
+        return source_vec
+    if order == "user":
+        if not sym_shape:
+            return source_vec[tree.sorted_target_ids]
+        flat_out = source_vec.reshape((nvecs, nsources))
+        user_out = cl.array.empty(actx.queue, (nvecs, nsources), dtype=value_dtype)
+        for iv in range(nvecs):
+            user_out[iv] = flat_out[iv][tree.sorted_target_ids]
+        return user_out.reshape((*sym_shape, nsources))
+    raise ValueError(f"order must be 'tree' or 'user' (got {order}).")
 
 
 def interpolate_to_meshmode(actx, potential, leaves_to_nodes_lookup, order="tree"):
-    """
-    :arg potential: a DoF vector representing a field in :mod:`volumential`,
-        in tree order.
-    :arg leaves_to_nodes_lookup: a :class:`LeavesToNodesLookup`.
-    :arg order: order of the input potential, either "tree" or "user".
-
-    :returns: a :class:`pyopencl.array.Array` of shape (nnodes, 1) containing the
-        interpolated data.
-    """
+    """Interpolate a box-mesh volume potential onto :mod:`meshmode` discretization nodes."""
     if order == "tree":
         potential_in_tree_order = True
     elif order == "user":
@@ -1356,54 +652,25 @@ def interpolate_to_meshmode(actx, potential, leaves_to_nodes_lookup, order="tree
         raise ValueError(f"order must be 'tree' or 'user' (got {order}).")
 
     actx = _as_meshmode_actx(actx)
-
-    target_points = flatten(
-        actx.thaw(leaves_to_nodes_lookup.discr.nodes()),
-        actx,
-        leaf_class=DOFArray,
-    )
-
-    traversal = leaves_to_nodes_lookup.trav
-    tree = leaves_to_nodes_lookup.trav.tree
-
+    target_points = flatten(actx.thaw(leaves_to_nodes_lookup.discr.nodes()), actx, leaf_class=DOFArray)
+    trav = leaves_to_nodes_lookup.trav
+    tree = trav.tree
     dim = tree.dimensions
+    pts_per_box = tree.ntargets // trav.ntarget_boxes
+    q_order = int(pts_per_box ** (1 / dim) + 0.25)
+    assert pts_per_box * trav.ntarget_boxes == tree.ntargets and q_order**dim == pts_per_box
 
     from volumential.volume_fmm import interpolate_volume_potential
 
-    # infer q_order from tree
-    pts_per_box = tree.ntargets // traversal.ntarget_boxes
-    assert pts_per_box * traversal.ntarget_boxes == tree.ntargets
+    extra = {}
+    starts = getattr(leaves_to_nodes_lookup, "leaves_near_ball_starts", None)
+    lists = getattr(leaves_to_nodes_lookup, "leaves_near_ball_lists", None)
+    if starts is not None and lists is not None:
+        extra["leaves_near_ball_starts"] = starts
+        extra["leaves_near_ball_lists"] = lists
 
-    # allow for +/- 0.25 floating point error
-    q_order = int(pts_per_box ** (1 / dim) + 0.25)
-    assert q_order**dim == pts_per_box
-
-    interp_kwargs = {}
-    leaves_near_ball_starts = getattr(
-        leaves_to_nodes_lookup, "leaves_near_ball_starts", None
+    return interpolate_volume_potential(
+        target_points=target_points, traversal=trav, wrangler=None, potential=potential,
+        potential_in_tree_order=potential_in_tree_order, dim=dim, tree=tree,
+        queue=actx.queue, q_order=q_order, dtype=potential.dtype, **extra,
     )
-    leaves_near_ball_lists = getattr(
-        leaves_to_nodes_lookup, "leaves_near_ball_lists", None
-    )
-    if leaves_near_ball_starts is not None and leaves_near_ball_lists is not None:
-        interp_kwargs["leaves_near_ball_starts"] = leaves_near_ball_starts
-        interp_kwargs["leaves_near_ball_lists"] = leaves_near_ball_lists
-
-    interp_p = interpolate_volume_potential(
-        target_points=target_points,
-        traversal=traversal,
-        wrangler=None,
-        potential=potential,
-        potential_in_tree_order=potential_in_tree_order,
-        dim=dim,
-        tree=tree,
-        queue=actx.queue,
-        q_order=q_order,
-        dtype=potential.dtype,
-        **interp_kwargs,
-    )
-
-    return interp_p
-
-
-# }}} End to meshmode interpolation
