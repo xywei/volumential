@@ -497,32 +497,6 @@ def _evaluate_arithmetic_orbit_entry(
     return int(entry_id), int(entry_sign)
 
 
-def _evaluate_scalar_arithmetic_entry(
-    case_id,
-    source_mode_id,
-    target_point_id,
-    *,
-    case_orbit_ranks,
-    case_axis_perm,
-    case_axis_sign,
-    case_axis_group,
-    q_order,
-    dim,
-):
-    entry_id, _ = _evaluate_arithmetic_orbit_entry(
-        case_id,
-        source_mode_id,
-        target_point_id,
-        case_orbit_ranks=case_orbit_ranks,
-        case_axis_perm=case_axis_perm,
-        case_axis_sign=case_axis_sign,
-        case_axis_group=case_axis_group,
-        q_order=q_order,
-        dim=dim,
-    )
-    return entry_id
-
-
 def _rank_multiset(values: Sequence[int], alphabet_size: int) -> int:
     """Rank a sorted multiset of symbols in colex order over the alphabet."""
     values = [int(value) for value in values]

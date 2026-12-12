@@ -32,12 +32,15 @@ from volumential.expansion_wrangler_interface import (
     StageResult,
     TreeIndependentDataForWranglerInterface,
 )
-from volumential.nearfield_potential_table import NearFieldInteractionTable
 from volumential.wranglers.device_arrays import inverse_id_map
 from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
 from volumential.wranglers.list1_dispatch import apply_list1_tables
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
 from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
+from volumential.wranglers.table_data import (
+    normalize_near_field_tables,
+    validate_near_field_tables,
+)
 from volumential.wranglers.timing import SumpyTimingFuture
 
 
@@ -292,133 +295,32 @@ class FPNDFMMLibExpansionWrangler(
         # {{{ table setup
         # TODO put this part into the inteferce class
 
-        self.near_field_table = {}
-        # list of tables for a single out kernel
-        if isinstance(near_field_table, list):
-            assert len(self.tree_indep.target_kernels) == 1
-            self.near_field_table[self.tree_indep.target_kernels[0].__repr__()] = (
-                near_field_table
-            )
-            self.n_tables = len(near_field_table)
-
-        # single table
-        elif isinstance(near_field_table, NearFieldInteractionTable):
-            assert len(self.tree_indep.target_kernels) == 1
-            self.near_field_table[self.tree_indep.target_kernels[0].__repr__()] = [
-                near_field_table
-            ]
-            self.n_tables = 1
-
-        # dictionary of lists of tables
-        elif isinstance(near_field_table, dict):
-            self.n_tables = {}
-            for out_knl in self.tree_indep.target_kernels:
-                if repr(out_knl) not in near_field_table:
-                    raise RuntimeError(
-                        "Missing nearfield table for %s." % repr(out_knl)
-                    )
-                if isinstance(
-                    near_field_table[repr(out_knl)], NearFieldInteractionTable
-                ):
-                    near_field_table[repr(out_knl)] = [near_field_table[repr(out_knl)]]
-                else:
-                    assert isinstance(near_field_table[repr(out_knl)], list)
-
-                self.n_tables[repr(out_knl)] = len(near_field_table[repr(out_knl)])
-
-            self.near_field_table = near_field_table
-        else:
-            raise RuntimeError("Table type unrecognized.")
+        self.near_field_table, self.n_tables = normalize_near_field_tables(
+            self.tree_indep.target_kernels, near_field_table
+        )
 
         from volumential.mixed_laplace import validate_screened_mixed_tables
         if "traversal" not in kwargs:
             raise TypeError("FMMLib wrangler requires traversal")
-        validate_screened_mixed_tables(self.near_field_table, kernel_extra_kwargs, tree,
-                                       kwargs["traversal"], queue, source_extra_kwargs)
+        validate_screened_mixed_tables(
+            self.near_field_table, kernel_extra_kwargs, tree,
+            kwargs["traversal"], queue, source_extra_kwargs,
+        )
 
-        # TODO: make all parameters table-specific (allow using inhomogeneous tables)
-        kname = repr(self.tree_indep.target_kernels[0])
-        self.root_table_source_box_extent = self.near_field_table[kname][
-            0
-        ].source_box_extent
-        table_starting_level = int(
-            np.round(
-                np.log(tree.root_extent / self.root_table_source_box_extent)
-                / np.log(2)
+        self.root_table_source_box_extent, self.table_starting_level = (
+            validate_near_field_tables(
+                self.tree_indep.target_kernels,
+                self.near_field_table,
+                self.n_tables,
+                self.quad_order,
+                tree,
             )
         )
-        self.table_starting_level = table_starting_level
-        for kid in range(len(self.tree_indep.target_kernels)):
-            kname = self.tree_indep.target_kernels[kid].__repr__()
-            for lev, table in zip(
-                range(len(self.near_field_table[kname])),
-                self.near_field_table[kname],
-                strict=True,
-            ):
-                assert table.quad_order == self.quad_order
 
-                if not table.is_built:
-                    raise RuntimeError(
-                        "Near field interaction table needs to be built "
-                        "prior to being used"
-                    )
-
-                table_root_extent = table.source_box_extent * 2**lev
-                assert (
-                    abs(self.root_table_source_box_extent - table_root_extent) < 1e-15
-                )
-
-                # If the kernel cannot be scaled,
-                # - tree_root_extent must be integral times of table_root_extent
-                # - n_tables must be sufficient
-                if not isinstance(self.n_tables, dict) and self.n_tables > 1:
-                    if (
-                        not abs(
-                            int(tree.root_extent / table_root_extent)
-                            * table_root_extent
-                            - tree.root_extent
-                        )
-                        < 1e-15
-                    ):
-                        raise RuntimeError(
-                            "Incompatible list of tables: the "
-                            "source_box_extent of the root table must "
-                            "divide the bounding box's extent by an integer."
-                        )
-
-            if not isinstance(self.n_tables, dict) and self.n_tables > 1:
-                # this checks that the boxes at the highest level are covered
-                if (
-                    not tree.nlevels
-                    <= len(self.near_field_table[kname]) + table_starting_level
-                ):
-                    raise RuntimeError(
-                        "Insufficient list of tables: the "
-                        "finest level mesh cells at level "
-                        + str(tree.nlevels)
-                        + " are not covered."
-                    )
-
-                # the check that the boxes at the coarsest level are covered is
-                # deferred until trav.target_boxes is passed when invoking
-                # eval_direct
-
-        if source_extra_kwargs is None:
-            source_extra_kwargs = {}
-
-        if kernel_extra_kwargs is None:
-            kernel_extra_kwargs = {}
-
-        if self_extra_kwargs is None:
-            self_extra_kwargs = {}
-
-        if list1_extra_kwargs is None:
-            list1_extra_kwargs = {}
-
-        self.source_extra_kwargs = source_extra_kwargs
-        self.kernel_extra_kwargs = kernel_extra_kwargs
-        self.self_extra_kwargs = self_extra_kwargs
-        self.list1_extra_kwargs = list1_extra_kwargs
+        self.source_extra_kwargs = source_extra_kwargs or {}
+        self.kernel_extra_kwargs = kernel_extra_kwargs or {}
+        self.self_extra_kwargs = self_extra_kwargs or {}
+        self.list1_extra_kwargs = list1_extra_kwargs or {}
         self._init_list4_upsampling(list4_upsampling, tree.dimensions)
         self._table_layout_validation_cache = set()
         self._nearfield_device_payload_cache = OrderedDict()
