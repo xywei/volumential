@@ -120,7 +120,6 @@ line-ending = "lf"
 "test/test_interpolation.py" = ["E501"]
 "test/test_nearfield_potential_table.py" = ["E501"]
 "test/test_table_manager.py" = ["E501"]
-"test/test_table_manager_sqlite_migration.py" = ["E501"]
 "test/test_tree_interactive_build.py" = ["E501"]
 "test/test_volume_fmm.py" = ["E501"]
 "test/test_windowed_rke.py" = ["I001"]

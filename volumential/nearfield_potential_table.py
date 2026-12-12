@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+"""Near-field interaction table construction and hyperoctahedral orbit symmetry."""
+
 import cmath
 import logging
 import numbers
@@ -10,9 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 import loopy as lp
-import pymbolic.primitives as prim
 import pyopencl as cl
-from pymbolic.mapper import CSECachingMapperMixin, IdentityMapper
 from pyopencl.tools import context_dependent_memoize
 from pytools import memoize_method
 
@@ -35,6 +35,7 @@ _TABLE_BUILD_METHOD = "DuffyRadial"
 _DUFFY_PROGRESS_STAGES = 3
 _ARITHMETIC_INVARIANT_CACHE = {}
 _ORBIT_CANONICAL_CACHE = {}
+_FUSED_DUFFY_TUNIT_CACHE = {}
 
 #: Environment variable that turns the batched-to-scalar DuffyRadial fallback
 #: into a hard error.  Campaign runs set it so that a table which quietly
@@ -164,528 +165,6 @@ def kernel_global_scaling_const_to_pymbolic(kernel):
 
 # }}}
 
-
-# {{{ complex exponential -> real exp/cos/sin rewrite
-
-def _is_numeric_constant(value):
-    return isinstance(value, (int, float, complex, np.number)) and not isinstance(
-        value, (bool, np.bool_)
-    )
-
-
-def _is_structural_zero(expr):
-    return _is_numeric_constant(expr) and expr == 0
-
-
-def _is_structural_one(expr):
-    return _is_numeric_constant(expr) and expr == 1
-
-
-def _mul(left, right):
-    """``left * right`` with structural 0/1 folding and product flattening."""
-    if _is_structural_zero(left) or _is_structural_zero(right):
-        return 0
-    if _is_structural_one(left):
-        return right
-    if _is_structural_one(right):
-        return left
-    if _is_numeric_constant(left) and _is_numeric_constant(right):
-        return left * right
-
-    def _factors(expr):
-        return expr.children if isinstance(expr, prim.Product) else (expr,)
-
-    return prim.Product((*_factors(left), *_factors(right)))
-
-
-def _add(left, right):
-    """``left + right`` with structural 0 folding and sum flattening."""
-    if _is_structural_zero(left):
-        return right
-    if _is_structural_zero(right):
-        return left
-    if _is_numeric_constant(left) and _is_numeric_constant(right):
-        return left + right
-
-    def _terms(expr):
-        return expr.children if isinstance(expr, prim.Sum) else (expr,)
-
-    return prim.Sum((*_terms(left), *_terms(right)))
-
-
-def _div(numerator, denominator):
-    """``numerator / denominator`` with structural 1 folding."""
-    if _is_structural_zero(numerator):
-        return 0
-    if _is_structural_one(denominator):
-        return numerator
-    if _is_numeric_constant(numerator) and _is_numeric_constant(denominator):
-        return numerator / denominator
-    return prim.Quotient(numerator, denominator)
-
-
-def _has_variable(expr, _cache=None) -> bool:
-    """Whether *expr* mentions any variable at all.
-
-    Memoized by node identity for the same reason as
-    :func:`_is_known_real`: the split's named pairs make the DAG compact
-    but leave a naive walk exponential.
-    """
-    if _cache is None:
-        _cache = {}
-    key = id(expr)
-    cached = _cache.get(key)
-    if cached is not None:
-        return cached
-    result = _has_variable_uncached(expr, _cache)
-    _cache[key] = result
-    return result
-
-
-def _has_variable_uncached(expr, _cache) -> bool:
-    if isinstance(expr, prim.Variable):
-        return True
-    if isinstance(expr, prim.CommonSubexpression):
-        return _has_variable(expr.child, _cache)
-    if isinstance(expr, prim.Subscript):
-        return True
-    if isinstance(expr, prim.Sum | prim.Product):
-        return any(_has_variable(child, _cache) for child in expr.children)
-    if isinstance(expr, prim.Quotient | prim.FloorDiv | prim.Remainder):
-        return _has_variable(expr.numerator, _cache) or _has_variable(
-            expr.denominator, _cache
-        )
-    if isinstance(expr, prim.Power):
-        return _has_variable(expr.base, _cache) or _has_variable(
-            expr.exponent, _cache
-        )
-    if isinstance(expr, prim.Call):
-        return any(_has_variable(param, _cache) for param in expr.parameters)
-    return False
-
-
-def _named_subexpression(expr):
-    """*expr* behind a CSE, unless it is already a leaf or one."""
-    if _is_numeric_constant(expr) or isinstance(
-        expr, prim.Variable | prim.CommonSubexpression
-    ):
-        return expr
-    return prim.CommonSubexpression(expr)
-
-
-def _split_complex_expression(expr):
-    """Split ``expr`` into ``(re, im)`` such that ``expr == re + 1j*im``.
-
-    The split walks sums, products and numeric constants and stops at every
-    other node, attributing it wholly to ``re``.  That makes the identity
-    ``expr == re + 1j*im`` exact by construction for *any* input, real or
-    complex: nothing here assumes that a symbol is real-valued, and a complex
-    quantity hidden inside an opaque node simply stays inside ``re``.  ``im``
-    is the structural integer ``0`` exactly when no complex numeric constant
-    was reachable through sums and products, which is the case for every
-    real-valued kernel (Laplace, Yukawa).
-    """
-    if _is_numeric_constant(expr):
-        value = complex(expr)
-        if value.imag == 0:
-            return expr, 0
-        return value.real, value.imag
-
-    if isinstance(expr, prim.Sum):
-        re_total, im_total = 0, 0
-        for child in expr.children:
-            child_re, child_im = _split_complex_expression(child)
-            re_total = _add(re_total, child_re)
-            im_total = _add(im_total, child_im)
-        return re_total, im_total
-
-    if isinstance(expr, prim.Quotient):
-        # (a + ib)/c = a/c + i b/c for a *real* c.  Worth walking because
-        # sumpy's symbolic-to-pymbolic mapper emits a "/1" wrapper around
-        # every product -- exp(1j*k) arrives
-        # as exp((1j*k)/1) -- which would otherwise make the whole
-        # exponent opaque and leave the cdouble_exp in place.  A complex
-        # denominator is left alone: dividing through it would reintroduce
-        # exactly the cancellation this module exists to avoid.
-        den_re, den_im = _split_complex_expression(expr.denominator)
-        if _is_structural_zero(den_im):
-            num_re, num_im = _split_complex_expression(expr.numerator)
-            return _div(num_re, den_re), _div(num_im, den_re)
-        return expr, 0
-
-    if isinstance(expr, prim.Product):
-        re_total, im_total = 1, 0
-        for child in expr.children:
-            child_re, child_im = _split_complex_expression(child)
-            # (a + ib)(c + id) = (ac - bd) + i(ad + bc)
-            new_re = _add(
-                _mul(re_total, child_re), _mul(-1, _mul(im_total, child_im))
-            )
-            new_im = _add(
-                _mul(re_total, child_im), _mul(im_total, child_re)
-            )
-            re_total, im_total = new_re, new_im
-            # Once *both* accumulated components are nonzero -- which needs
-            # at least two complex-carrying factors -- each subsequent
-            # factor embeds both of them into both of its outputs, so the
-            # DAG doubles per factor and everything downstream (the
-            # realness proof, code generation) walks it as a tree.  Naming
-            # them holds that to one node per factor.  Nothing happens in
-            # the ordinary case, where one side stays a structural zero
-            # until the last factor.
-            if not (
-                _is_structural_zero(re_total)
-                or _is_structural_zero(im_total)
-            ):
-                re_total = _named_subexpression(re_total)
-                im_total = _named_subexpression(im_total)
-        return re_total, im_total
-
-    return expr, 0
-
-
-#: Functions whose result is real whenever every argument is real.  These
-#: are the C/OpenCL elementary functions loopy emits for a float64 argument;
-#: a function *not* listed here -- ``hankel1`` and the other complex special
-#: functions above all -- makes :func:`_is_known_real` answer *False*, which
-#: is the conservative answer.  A negative argument to ``sqrt`` or ``log``
-#: gives NaN in float64 rather than a complex value, so it stays real here.
-_REAL_VALUED_FUNCTIONS = frozenset({
-    "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
-    "cbrt", "ceil", "copysign", "cos", "cosh", "erf", "erfc", "exp",
-    "expm1", "fabs", "floor", "fmax", "fmin", "fmod", "hypot", "log",
-    "log10", "log1p", "log2", "max", "min", "pow", "remainder", "rint",
-    "round", "rsqrt", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
-})
-
-
-def _is_known_real(expr, unproven_names=frozenset(), _cache=None):
-    """Whether *expr* can be *proved* real-valued, node by node.
-
-    The guard on the Euler rewrite has to be positive rather than a
-    blocklist.  :func:`_split_complex_expression` attributes every node it
-    does not walk into -- a :class:`~pymbolic.primitives.CommonSubexpression`
-    among them, and the fused Duffy expressions are post-CSE -- wholly to
-    the real part, so an exponent such as ``exp(1j*CSE((3 + 40j)*r))`` has
-    no complex-typed *dependency* yet still yields a complex phase.  Asking
-    "does this touch a complex argument?" would pass it; asking "is every
-    node here provably real?" does not.
-
-    *unproven_names* are the kernel argument names that are not provably
-    real (see :func:`_kernel_arg_names_not_known_real`).  Unrecognized node
-    types answer *False*: a rewrite declined costs the ``cdouble_exp``
-    speedup, a rewrite wrongly allowed costs every digit of the result.
-    """
-    if _cache is None:
-        _cache = {}
-    # Memoized by node identity: _split_complex_expression names each
-    # accumulated real/imaginary pair behind a CommonSubexpression, and the
-    # next factor references *both* members of the previous pair, so the
-    # DAG is compact while a naive walk of it is still exponential.  The
-    # cache lives for one top-level call, which is exactly as long as the
-    # nodes it keys on.
-    key = id(expr)
-    cached = _cache.get(key)
-    if cached is not None:
-        return cached
-
-    result = _is_known_real_uncached(expr, unproven_names, _cache)
-    _cache[key] = result
-    return result
-
-
-def _is_known_real_uncached(expr, unproven_names, _cache):
-    if _is_numeric_constant(expr):
-        # The *type*, not the value.  A complex-typed constant promotes the
-        # whole operation, so exp(1j*sqrt(x + complex128(0j))) becomes a
-        # cdouble_sqrt whose result can be imaginary even though the
-        # constant's own imaginary part is zero.  A float32 constant
-        # narrows it instead, putting the phase in a float CSE and picking
-        # the single-precision cos/sin, where cdouble_exp had worked in
-        # double.  Python's int and float, and numpy's integers, are fine.
-        if isinstance(expr, complex | np.complexfloating):
-            return False
-        if isinstance(expr, np.floating) and expr.dtype.itemsize < 8:
-            return False
-        return complex(expr).imag == 0
-
-    if isinstance(expr, prim.CommonSubexpression):
-        return _is_known_real(expr.child, unproven_names, _cache)
-
-    if isinstance(expr, prim.Variable):
-        # SpatialConstant and friends subclass Variable
-        return expr.name not in unproven_names
-
-    if isinstance(expr, prim.Subscript):
-        return _is_known_real(expr.aggregate, unproven_names) and all(
-            _is_known_real(index, unproven_names, _cache)
-            for index in (
-                expr.index
-                if isinstance(expr.index, tuple)
-                else (expr.index,)
-            )
-        )
-
-    if isinstance(expr, prim.Sum | prim.Product):
-        return all(
-            _is_known_real(child, unproven_names, _cache)
-            for child in expr.children
-        )
-
-    if isinstance(expr, prim.Quotient | prim.FloorDiv | prim.Remainder):
-        return _is_known_real(
-            expr.numerator, unproven_names, _cache
-        ) and _is_known_real(expr.denominator, unproven_names, _cache)
-
-    if isinstance(expr, prim.Power):
-        return _is_known_real(
-            expr.base, unproven_names, _cache
-        ) and _is_known_real(expr.exponent, unproven_names, _cache)
-
-    if isinstance(expr, prim.Call):
-        function = expr.function
-        if not (
-            isinstance(function, prim.Variable)
-            and function.name in _REAL_VALUED_FUNCTIONS
-        ):
-            return False
-        return all(
-            _is_known_real(parameter, unproven_names, _cache)
-            for parameter in expr.parameters
-        )
-
-    return False
-
-
-def _loopy_arg_names_not_known_real(loopy_args) -> frozenset:
-    """The same dtype rule, for loopy arguments given outside the kernel."""
-    names = set()
-    for loopy_arg in loopy_args or ():
-        name = getattr(loopy_arg, "name", None)
-        if not name:
-            continue
-        dtype = getattr(loopy_arg, "dtype", None)
-        dtype = getattr(dtype, "numpy_dtype", dtype)
-        try:
-            proven = bool(
-                dtype is not None
-                and np.issubdtype(dtype, np.floating)
-                and np.dtype(dtype).itemsize >= 8
-            )
-        except TypeError:
-            proven = False
-        if not proven:
-            names.add(name)
-    return frozenset(names)
-
-
-def _kernel_arg_names_not_known_real(kernel):
-    """Names of *kernel*'s arguments that are not a proven ``float64``.
-
-    The rewrite replaces one ``cdouble_exp``, which promotes its whole
-    argument to double, with bare real ``exp``/``cos``/``sin`` calls whose
-    precision loopy infers from the expression.  This module cannot
-    reproduce that inference -- an integer argument alone narrows the
-    result of a floating builtin, and even a plain ``3.0`` beside an
-    integer comes out ``3.0f`` -- so it does not try.  An argument is
-    proven only when its declared dtype is a real floating type at least
-    as wide as a ``double``; everything else, including
-    ``complex128`` (``HelmholtzKernel(dim, allow_evanescent=True)``),
-    ``float32``, every integer dtype, and the ``<auto/runtime>`` loopy
-    leaves on a bare ``lp.ValueArg("k")``, is unproven and declines the
-    rewrite for any exponent that touches it.
-
-    No sumpy kernel this table builds has such an argument -- Helmholtz's
-    ``k`` and Yukawa's ``lam`` are both ``float64`` -- so the rule costs
-    the optimization nothing in practice and buys a guarantee instead of a
-    model.
-    """
-    names = set()
-    for name, dtype in _kernel_arg_dtypes(kernel).items():
-        try:
-            proven = bool(
-                dtype is not None
-                and np.issubdtype(dtype, np.floating)
-                and np.dtype(dtype).itemsize >= 8
-            )
-        except TypeError:
-            proven = False
-        if not proven:
-            names.add(name)
-    return frozenset(names)
-
-
-def _kernel_arg_dtypes(kernel):
-    """``name -> declared numpy dtype`` for *kernel*'s runtime arguments."""
-    if kernel is None:
-        return {}
-
-    get_args = getattr(kernel, "get_args", None)
-    if get_args is None:
-        return {}
-
-    dtypes = {}
-    for kernel_arg in get_args():
-        loopy_arg = getattr(kernel_arg, "loopy_arg", None)
-        name = getattr(loopy_arg, "name", None)
-        if not name:
-            continue
-        dtype = getattr(loopy_arg, "dtype", None)
-        dtypes[name] = getattr(dtype, "numpy_dtype", dtype)
-    return dtypes
-
-
-class ComplexExponentialRewriter(CSECachingMapperMixin, IdentityMapper):
-    r"""Rewrite ``exp(re + 1j*im)`` as ``exp(re) * (cos(im) + 1j*sin(im))``.
-
-    pyopencl's ``pyopencl-complex.h`` implements ``cdouble_exp`` (and the
-    complex trigonometric functions) with the OpenCL ``sincos(x, &cosx)``
-    out-parameter builtin.  On the PoCL 7.0 / LLVM 19.1.7 CPU driver that
-    builtin costs roughly 200 ns per call against roughly 1.6 ns for a
-    separate ``sin(x)`` plus ``cos(x)`` -- a ~130x pathology, measured in
-    isolation and not reproduced on a second CPU OpenCL runtime on the same
-    processor.  Because the Duffy table quadrature evaluates the kernel at
-    every node, that single builtin made the 3D Helmholtz direct-table build
-    about ten times slower than the otherwise identical real-valued Yukawa
-    build at the same quadrature orders, and accounted for essentially the
-    whole gap.
-
-    Splitting the exponential keeps complex-valued kernels on real
-    ``exp``/``cos``/``sin`` calls, which the driver compiles normally.  The
-    rewrite is ``exp(a + b) = exp(a) exp(b)`` composed with Euler's formula,
-    both of which hold for complex ``a`` and ``b``, applied to an exact
-    structural split of the exponent (see
-    ``_split_complex_expression``), so it is valid for genuinely complex
-    exponents too -- the damped complex-frequency form ``exp((-a + 1j b) r)``
-    included -- and not only for the purely imaginary ``exp(1j k r)`` of the
-    Helmholtz kernel.  Exponents with no complex constant (Yukawa, Laplace)
-    are left untouched and keep their plain real ``exp``.
-
-    The rewrite is *value*-exact but not *conditioning*-exact once the phase
-    itself may be complex.  For :math:`z = x + \mathrm{i}y`, both
-    :math:`\cos z` and :math:`\sin z` grow like :math:`e^{|y|}/2` while
-    :math:`e^{\mathrm{i}z}` decays like :math:`e^{-y}`, so Euler's formula
-    turns a decaying exponential into a cancelling difference of two large
-    terms: severe relative error for moderate :math:`|y|` and overflow to
-    infinity or NaN beyond that.  A complex exponent is not hypothetical --
-    ``HelmholtzKernel(dim, allow_evanescent=True)`` declares its wave number
-    ``k`` as ``complex128`` -- so a phase that is not *provably* real keeps
-    its ``cdouble_exp``, which evaluates the decaying result directly and
-    stably.  The test is ``_is_known_real``, a positive node-by-node
-    proof rather than a search for complex dependencies: the fused Duffy
-    expressions are post-CSE, and
-    ``_split_complex_expression`` hands an opaque
-    :class:`~pymbolic.primitives.CommonSubexpression` to the real part
-    wholesale, so a phase can be complex without naming a complex argument
-    anywhere the split can see.  *unproven_arg_names* names the kernel
-    arguments that are not provably real; see
-    ``_kernel_arg_names_not_known_real``.
-
-    Mixes in the common-subexpression cache so a shared CSE node in the
-    post-CSE expression DAG is visited once rather than once per reference.
-    :class:`~pymbolic.mapper.CSECachingMapperMixin` has to come *first* in
-    the bases: both it and :class:`~pymbolic.mapper.IdentityMapper` define
-    ``map_common_subexpression``, so with the other order the MRO picks the
-    uncached one and the cache -- and therefore
-    :meth:`map_common_subexpression_uncached` -- is never reached.
-    """
-
-    def __init__(self, unproven_arg_names=frozenset()):
-        super().__init__()
-        self.unproven_arg_names = frozenset(unproven_arg_names)
-
-    def _is_double_precision_real(self, expr):
-        """Whether *expr* is safe to hand to a real double-precision call.
-
-        Every leaf must be a real double: a real-typed constant at least
-        as wide as a ``double``, or a variable the kernel has not left
-        unproven (see :func:`_kernel_arg_names_not_known_real`, which
-        treats a complex, narrow, integer or undeclared argument dtype as
-        unproven).
-
-        An expression of *only* constants is refused whatever their
-        Python types, because nothing in it fixes the emitted precision:
-        loopy writes the constant real half of ``exp(-200 + 1j*k)`` as
-        ``exp((float) (-200.0f))``, which underflows, where the
-        ``cdouble_exp`` it replaces kept the finite ``exp(-200)``.  A
-        variable that this module has proven a ``float64`` is what makes
-        the surrounding arithmetic a double.
-        """
-        if not _is_known_real(expr, self.unproven_arg_names):
-            return False
-        return _has_variable(expr)
-
-    def map_common_subexpression_uncached(self, expr, /, *args, **kwargs):
-        """Rewrite the body of a common subexpression that is not yet cached.
-
-        :class:`~pymbolic.mapper.CSECachingMapperMixin` calls this once per
-        distinct :class:`~pymbolic.primitives.CommonSubexpression` node and
-        caches the result; descending with
-        :class:`~pymbolic.mapper.IdentityMapper` is what makes the rewrite
-        reach inside the node instead of stopping at it.
-        """
-        return IdentityMapper.map_common_subexpression(
-            self, expr, *args, **kwargs
-        )
-
-    def map_call(self, expr, /, *args, **kwargs):
-        """Split an ``exp`` of a complex argument into real ``exp``/``cos``/``sin``.
-
-        Any other call, an ``exp`` whose imaginary part is structurally zero,
-        and an ``exp`` whose halves are not provably double-precision real are
-        all returned unchanged; see the class docstring for why, and
-        ``_is_double_precision_real`` for the last of those tests.
-        """
-        expr = super().map_call(expr, *args, **kwargs)
-
-        if not isinstance(expr, prim.Call):
-            return expr
-        if not (
-            isinstance(expr.function, prim.Variable)
-            and expr.function.name == "exp"
-            and len(expr.parameters) == 1
-        ):
-            return expr
-
-        (argument,) = expr.parameters
-        real_part, imag_part = _split_complex_expression(argument)
-        if _is_structural_zero(imag_part):
-            # a real exponent: leave the plain real exp() alone
-            return expr
-
-        # Both halves of the split become bare real calls -- cos/sin for
-        # the phase, exp for the magnitude -- so both must clear the same
-        # bar, and one predicate applies it to each.  A phase that is not
-        # provably real is the dangerous case (an evanescent Helmholtz wave
-        # number: cos and sin both blow up like exp(|imag|) and then
-        # cancel), and one that is not provably a double is the quiet one
-        # (a narrow or integer operand picks a lower-precision C overload
-        # where cdouble_exp had promoted the whole exponent).
-        if not self._is_double_precision_real(imag_part):
-            return expr
-        if not (
-            _is_structural_zero(real_part)
-            or self._is_double_precision_real(real_part)
-        ):
-            return expr
-
-        # the phase is used by both cos and sin, so name it once
-        phase = prim.CommonSubexpression(imag_part)
-        euler = prim.Sum((
-            prim.Call(prim.Variable("cos"), (phase,)),
-            prim.Product((
-                np.complex128(1j),
-                prim.Call(prim.Variable("sin"), (phase,)),
-            )),
-        ))
-
-        if _is_structural_zero(real_part):
-            return euler
-
-        magnitude = prim.Call(prim.Variable("exp"), (real_part,))
-        return prim.Product((magnitude, euler))
-
-# }}}
 
 
 def _kernel_symmetry_meta(kernel):
@@ -1204,33 +683,12 @@ class NearFieldInteractionTable:
             self.q_points = q_points
 
         elif method == "gauss-legendre":
-            # quad points in [-1,1]
-            import volumential.meshgen as mg
-
-            if "queue" in kwargs:
-                queue = kwargs["queue"]
-            else:
-                queue = None
-
-            q_points, _, _ = mg.make_uniform_cubic_grid(
-                degree=quad_order, level=1, dim=self.dim, queue=queue
+            nodes_1d, _ = np.polynomial.legendre.leggauss(self.quad_order)
+            pts_1d = 0.5 * self.source_box_extent * (nodes_1d + 1.0)
+            grids = np.meshgrid(*([pts_1d] * self.dim), indexing="ij")
+            self.q_points = np.stack([g.ravel() for g in grids], axis=-1).astype(
+                self._get_geom_dtype(), copy=False
             )
-
-            # map to source box
-            mapped_q_points = np.array(
-                [
-                    0.5 * self.source_box_extent * (qp + np.ones(self.dim))
-                    for qp in q_points
-                ]
-            )
-            # sort in dictionary order, preserve only the leading
-            # digits to prevent floating point errors from polluting
-            # the ordering.
-            q_points_ordering = sorted(
-                range(len(mapped_q_points)),
-                key=lambda i: list(np.floor(mapped_q_points[i] * 10000)),
-            )
-            self.q_points = mapped_q_points[q_points_ordering]
 
         else:
             raise NotImplementedError
@@ -2228,31 +1686,16 @@ class NearFieldInteractionTable:
             canonical_entry_ids[entry_id] = root
             weights_to_root[entry_id] = np.int8(w)
 
-        roots = np.unique(canonical_entry_ids)
-        invariant_entry_ids = np.empty(len(roots), dtype=np.int64)
-        rep_weights = np.empty(len(roots), dtype=np.int8)
-        root_to_rep = {}
-        root_to_rep_weight = {}
-        for iroot, root in enumerate(roots):
-            member_ids = np.flatnonzero(canonical_entry_ids == root)
-            rep = int(np.min(member_ids))
-            invariant_entry_ids[iroot] = rep
-            rep_w = int(weights_to_root[rep])
-            rep_weights[iroot] = np.int8(rep_w)
-            root_to_rep[int(root)] = rep
-            root_to_rep_weight[int(root)] = rep_w
-
-        canonical_scales = np.empty(n_entries, dtype=self.dtype)
-        for entry_id in range(n_entries):
-            root = int(canonical_entry_ids[entry_id])
-            rep = root_to_rep[root]
-            rep_w = root_to_rep_weight[root]
-            canonical_entry_ids[entry_id] = rep
-            canonical_scales[entry_id] = self.dtype(
-                int(weights_to_root[entry_id]) / int(rep_w)
-            )
-
-        invariant_entry_ids = np.unique(canonical_entry_ids)
+        _, first_idx, inv = np.unique(
+            canonical_entry_ids, return_index=True, return_inverse=True
+        )
+        rep_per_root = first_idx.astype(np.int64)
+        rep_w_per_root = weights_to_root[rep_per_root]
+        canonical_entry_ids = rep_per_root[inv]
+        canonical_scales = (
+            weights_to_root.astype(np.int16) * rep_w_per_root[inv].astype(np.int16)
+        ).astype(self.dtype)
+        invariant_entry_ids = np.sort(rep_per_root)
 
         source_mode_indices = (
             (invariant_entry_ids % n_pairs_i64) // n_q_points_i64
@@ -2386,40 +1829,12 @@ class NearFieldInteractionTable:
                 component_names.append(f"{dir_vec_name}{iaxis}")
         return tuple(component_names)
 
-    def _complex_exponential_rewriter(self, extra_arg_types=()):
-        """This table's :class:`ComplexExponentialRewriter`, kernel-aware.
-
-        *extra_arg_types* are loopy arguments a caller supplies alongside
-        the kernel's own -- ``build_kernel_exterior_normalizer_table``
-        takes them as ``extra_kernel_kwarg_types``.  They are not in
-        ``integral_knl.get_args()``, so without them a ``complex128``
-        parameter supplied that way would look like a proven ``float64``
-        to the guard.
-        """
-        unproven = set(_kernel_arg_names_not_known_real(self.integral_knl))
-        unproven |= _loopy_arg_names_not_known_real(extra_arg_types)
-        return ComplexExponentialRewriter(frozenset(unproven))
-
-    def _rewrite_complex_exponentials(self, expr, extra_arg_types=()):
-        """Apply the guarded rewrite to a single expression."""
-        return self._complex_exponential_rewriter(extra_arg_types)(expr)
-
     def _get_fused_duffy_expr_maps(self):
-        # Runs last, after sumpy's own rewriters and the kernel's code
-        # transformer, so it sees the final complex constants: it turns
-        # cdouble_exp into real exp/cos/sin (see ComplexExponentialRewriter
-        # for the PoCL sincos pathology this avoids).  Exponents that reach a
-        # complex-valued kernel argument are left as cdouble_exp.
-        complex_exp_rewriter = self._complex_exponential_rewriter()
-
         if self.integral_knl is None:
-            return [complex_exp_rewriter]
+            return []
 
         if not self._has_directional_source_wrapper():
-            return [
-                self.integral_knl.get_code_transformer(),
-                complex_exp_rewriter,
-            ]
+            return [self.integral_knl.get_code_transformer()]
 
         base_kernel = self.integral_knl
         get_base_kernel = getattr(self.integral_knl, "get_base_kernel", None)
@@ -2430,10 +1845,7 @@ class NearFieldInteractionTable:
                 base_kernel = self.integral_knl
 
         get_transform = getattr(base_kernel, "get_code_transformer", None)
-        if callable(get_transform):
-            return [get_transform(), complex_exp_rewriter]
-
-        return [complex_exp_rewriter]
+        return [get_transform()] if callable(get_transform) else []
 
     def _prepare_loopy_kernel_for_integral_kernel(self, loopy_knl):
         """Apply kernel-specific loopy callable registrations if needed."""
@@ -2646,14 +2058,7 @@ class NearFieldInteractionTable:
         scaling_assignment = lp.Assignment(
             id=None,
             assignee="knl_scaling",
-            # The same rewrite as the quadrature instructions: this
-            # assignment is built outside to_loopy_insns, so the expression
-            # maps do not reach it, and it runs inside both ientry and
-            # inode -- one untouched cdouble_exp here is one per quadrature
-            # node, which is the whole cost this PR removes.
-            expression=self._rewrite_complex_exponentials(
-                kernel_global_scaling_const_to_pymbolic(self.integral_knl)
-            ),
+            expression=kernel_global_scaling_const_to_pymbolic(self.integral_knl),
             temp_var_type=lp.Optional(),
             within_inames=frozenset(["ientry", "inode"]),
         )
@@ -2793,26 +2198,29 @@ class NearFieldInteractionTable:
         return tunit
 
     def _get_fused_invariant_duffy_table_program(self, queue, n_entries, n_nodes):
-        """Return the fused Duffy table program for *n_nodes* nodes per entry.
-
-        ``q_order`` and *n_nodes* are fixed in the program; the entry count is
-        not. It stays a kernel argument, read from the array shapes at each
-        launch, so one compiled program serves every entry count of a table
-        (sample subsets, the full build). *queue* and *n_entries* do not
-        select the program.
-        """
-        del queue, n_entries
-        return self._get_fused_invariant_duffy_table_program_for_nodes(
-            int(n_nodes)
-        )
+        """Return the fused Duffy table program with ``q_order`` fixed and
+        ``n_entries`` / ``n_nodes`` passed at runtime."""
+        del queue, n_entries, n_nodes
+        return self._get_fused_invariant_duffy_table_program_cached()
 
     @memoize_method
-    def _get_fused_invariant_duffy_table_program_for_nodes(self, n_nodes):
-        return lp.fix_parameters(
+    def _get_fused_invariant_duffy_table_program_cached(self):
+        cache_key = (
+            self.dim,
+            self.quad_order,
+            repr(self.integral_knl),
+            np.dtype(self._get_geom_dtype()).str,
+            np.dtype(self._get_batched_accumulation_dtype()).str,
+        )
+        cached = _FUSED_DUFFY_TUNIT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        prg = lp.fix_parameters(
             self._get_fused_invariant_duffy_table_tunit(),
-            n_nodes=n_nodes,
             q_order=self.quad_order,
         )
+        _FUSED_DUFFY_TUNIT_CACHE[cache_key] = prg
+        return prg
 
     @memoize_method
     def _get_duffy_radial_node_data(
@@ -2825,13 +2233,14 @@ class NearFieldInteractionTable:
         from itertools import permutations, product
 
         geom_dtype = self._get_geom_dtype()
+        dim = self.dim
 
-        if self.dim == 1:
+        if dim == 1:
             regular_nodes = np.zeros((1, 0), dtype=geom_dtype)
             regular_weights = np.ones(1, dtype=geom_dtype)
         else:
             regular_nodes, regular_weights = squad._duffy_regular_nodes_weights(
-                self.dim - 1, regular_quad_order
+                dim - 1, regular_quad_order
             )
             regular_nodes = np.asarray(regular_nodes, dtype=geom_dtype)
             regular_weights = np.asarray(regular_weights, dtype=geom_dtype)
@@ -2842,47 +2251,45 @@ class NearFieldInteractionTable:
         rho_nodes = np.asarray(rho_nodes, dtype=geom_dtype)
         rho_weights = np.asarray(rho_weights, dtype=geom_dtype)
 
-        sign_vectors = list(product([-1.0, 1.0], repeat=self.dim))
-        axis_permutations = list(permutations(range(self.dim)))
+        sign_vectors = np.asarray(list(product((-1.0, 1.0), repeat=dim)), dtype=geom_dtype)
+        axis_perms = list(permutations(range(dim)))
+        n_reg = len(regular_weights)
+        n_rho = len(rho_weights)
+        n_cone = n_reg * n_rho
 
-        n_nodes = (
-            len(sign_vectors)
-            * len(axis_permutations)
-            * len(regular_weights)
-            * len(rho_weights)
+        # Build cumulative products u_ordered[k, ireg, irho] = rho * prod_{j<k} tail_j
+        u_ordered = np.empty((dim, n_reg, n_rho), dtype=geom_dtype)
+        u_ordered[0] = rho_nodes[None, :]
+        for k in range(1, dim):
+            u_ordered[k] = u_ordered[k - 1] * regular_nodes[:, k - 1 : k]
+        u_ordered = u_ordered.reshape(dim, n_cone)
+
+        jac_cone = (rho_nodes[None, :] ** (dim - 1)) * (
+            regular_weights[:, None] * rho_weights[None, :]
         )
+        for k in range(1, dim - 1):
+            jac_cone = jac_cone * (regular_nodes[:, k - 1 : k] ** (dim - 1 - k))
+        jac_cone = jac_cone.reshape(n_cone)
 
-        node_u = np.empty((self.dim, n_nodes), dtype=geom_dtype)
-        node_sign = np.empty((self.dim, n_nodes), dtype=geom_dtype)
-        node_jac_base = np.empty(n_nodes, dtype=geom_dtype)
+        n_perms = len(axis_perms)
+        n_signs = len(sign_vectors)
+        n_nodes = n_signs * n_perms * n_cone
 
-        inode = 0
-        for signs in sign_vectors:
-            sign_arr = np.asarray(signs, dtype=geom_dtype)
-            for perm in axis_permutations:
-                for ireg, w_tail in enumerate(regular_weights):
-                    tail_rs = regular_nodes[ireg] if self.dim > 1 else np.array([])
-                    for rho, w_rho in zip(rho_nodes, rho_weights):
-                        rs = np.empty(self.dim, dtype=geom_dtype)
-                        rs[0] = rho
-                        if self.dim > 1:
-                            rs[1:] = tail_rs
+        u_all_perms = np.empty((dim, n_perms, n_cone), dtype=geom_dtype)
+        for iperm, perm in enumerate(axis_perms):
+            for k, axis in enumerate(perm):
+                u_all_perms[axis, iperm] = u_ordered[k]
+        u_per_sign = u_all_perms.reshape(dim, n_perms * n_cone)
 
-                        u = np.empty(self.dim, dtype=geom_dtype)
-                        cumulative = 1.0
-                        for i, axis in enumerate(perm):
-                            cumulative *= rs[i]
-                            u[axis] = cumulative
-
-                        jac_base = 1.0
-                        for i in range(self.dim - 1):
-                            jac_base *= rs[i] ** (self.dim - 1 - i)
-                        jac_base = jac_base * w_tail * w_rho
-
-                        node_u[:, inode] = u
-                        node_sign[:, inode] = sign_arr
-                        node_jac_base[inode] = jac_base
-                        inode += 1
+        node_u = np.ascontiguousarray(
+            np.tile(u_per_sign, (1, n_signs)), dtype=geom_dtype
+        )
+        node_sign = np.ascontiguousarray(
+            np.repeat(sign_vectors.T, n_perms * n_cone, axis=1), dtype=geom_dtype
+        )
+        node_jac_base = np.ascontiguousarray(
+            np.tile(jac_cone, n_signs * n_perms), dtype=geom_dtype
+        )
 
         return {
             "n_nodes": n_nodes,
@@ -2890,33 +2297,6 @@ class NearFieldInteractionTable:
             "node_sign": node_sign,
             "node_jac_base": node_jac_base,
         }
-
-    def _default_duffy_order_candidates(self):
-        if self.dim == 1:
-            return [(2, 11), (2, 21), (2, 31), (2, 41)]
-        if self.dim in (2, 3):
-            return [(4, 11), (4, 21), (6, 21), (6, 31), (8, 31), (10, 41), (12, 61)]
-        raise NotImplementedError(
-            "Duffy order auto-tuning currently supports dimensions 1-3"
-        )
-
-    def _duffy_autotune_sample_entry_ids(self, sample_count):
-        invariant_entry_ids = np.asarray(
-            self._get_invariant_entry_info()["entry_ids"], dtype=np.int64
-        )
-        if invariant_entry_ids.size == 0:
-            return []
-
-        sample_count = max(1, int(sample_count))
-        if sample_count >= invariant_entry_ids.size:
-            idx = np.arange(invariant_entry_ids.size, dtype=np.int64)
-        else:
-            idx = np.linspace(
-                0, invariant_entry_ids.size - 1, num=sample_count, dtype=np.int64
-            )
-            idx = np.unique(idx)
-
-        return [int(invariant_entry_ids[i]) for i in idx]
 
     def _batched_duffy_values_for_local_indices(
         self,
@@ -3070,161 +2450,6 @@ class NearFieldInteractionTable:
 
         return np.ascontiguousarray(values, dtype=self.dtype)
 
-    def _auto_tune_duffy_radial_orders(
-        self,
-        radial_rule,
-        mp_dps,
-        queue=None,
-        sample_count=5,
-        candidates=None,
-        floor_factor=8.0,
-        kernel_kwargs=None,
-    ):
-        if radial_rule == "adaptive":
-            raise ValueError(
-                "Duffy order auto-tuning is only available for fixed radial rules"
-            )
-
-        if candidates is None:
-            candidates = self._default_duffy_order_candidates()
-        candidates = [tuple(int(x) for x in pair) for pair in candidates]
-        if not candidates:
-            raise ValueError("Duffy order auto-tuning candidate list cannot be empty")
-
-        sample_entry_ids = self._duffy_autotune_sample_entry_ids(sample_count)
-        if not sample_entry_ids:
-            selected_regular, selected_radial = candidates[0]
-            info = {
-                "auto_tuned": True,
-                "selected_regular_quad_order": selected_regular,
-                "selected_radial_quad_order": selected_radial,
-                "sample_entry_ids": [],
-                "candidates": candidates,
-                "relative_errors_vs_best": [0.0 for _ in candidates],
-                "floor_estimate": 0.0,
-                "acceptance_threshold": 0.0,
-            }
-            self.last_duffy_order_selection = info
-            return selected_regular, selected_radial, info
-
-        use_batched_eval = (
-            isinstance(queue, cl.CommandQueue)
-            and self.dim in (1, 2, 3)
-            and self.integral_knl is not None
-            and radial_rule in {"tanh-sinh-fast", "tanh-sinh"}
-            and self._supports_batched_duffy_builder()
-        )
-
-        invariant_info = None
-        sample_local_indices = None
-        if use_batched_eval:
-            invariant_info = self._get_invariant_entry_info()
-            entry_to_local_index = {
-                int(entry_id): i
-                for i, entry_id in enumerate(invariant_info["entry_ids"])
-            }
-            sample_local_indices = np.asarray(
-                [entry_to_local_index[entry_id] for entry_id in sample_entry_ids],
-                dtype=np.int64,
-            )
-
-        candidate_values = []
-        reset_kernel_func = (
-            not use_batched_eval
-            and bool(kernel_kwargs)
-            and self.integral_knl is not None
-        )
-        previous_kernel_func = self.kernel_func
-        if reset_kernel_func:
-            self.kernel_func = sumpy_kernel_to_lambda(
-                self.integral_knl,
-                fallback_dim=self.dim,
-                parameter_values=kernel_kwargs,
-            )
-
-        try:
-            for regular_quad_order, radial_quad_order in candidates:
-                if use_batched_eval:
-                    values = self._batched_duffy_values_for_local_indices(
-                        queue,
-                        invariant_info,
-                        sample_local_indices,
-                        radial_rule,
-                        regular_quad_order,
-                        radial_quad_order,
-                        mp_dps,
-                        kernel_kwargs=kernel_kwargs,
-                    )
-                else:
-                    values = []
-                    for entry_id in sample_entry_ids:
-                        _, value = self.compute_table_entry_duffy_radial(
-                            entry_id,
-                            radial_rule=radial_rule,
-                            deg_theta=regular_quad_order,
-                            radial_quad_order=radial_quad_order,
-                            mp_dps=mp_dps,
-                        )
-                        values.append(value)
-                    values = np.asarray(values)
-
-                if np.iscomplexobj(values):
-                    values = values.astype(np.complex128)
-                else:
-                    values = values.astype(np.float64)
-                candidate_values.append(values)
-        finally:
-            if reset_kernel_func:
-                self.kernel_func = previous_kernel_func
-
-        reference_values = candidate_values[-1]
-        rel_errors = []
-        for values in candidate_values:
-            denom = np.maximum(1.0, np.abs(reference_values))
-            rel_errors.append(float(np.max(np.abs(values - reference_values) / denom)))
-
-        floor_estimate = 0.0
-        if len(rel_errors) > 2:
-            tail_errors = np.asarray(
-                rel_errors[max(0, len(rel_errors) - 4) : -1],
-                dtype=np.float64,
-            )
-            positive_tail_errors = tail_errors[tail_errors > 0]
-            if positive_tail_errors.size >= 2:
-                floor_estimate = float(np.min(positive_tail_errors))
-
-        min_floor = 128.0 * np.finfo(np.float64).eps
-        floor_estimate = max(floor_estimate, min_floor)
-        acceptance_threshold = float(floor_factor) * floor_estimate
-
-        selected_index = len(candidates) - 1
-        for i, err in enumerate(rel_errors):
-            if err <= acceptance_threshold:
-                selected_index = i
-                break
-
-        selected_regular, selected_radial = candidates[selected_index]
-        info = {
-            "auto_tuned": True,
-            "selected_regular_quad_order": selected_regular,
-            "selected_radial_quad_order": selected_radial,
-            "sample_entry_ids": sample_entry_ids,
-            "candidates": candidates,
-            "relative_errors_vs_best": rel_errors,
-            "floor_estimate": floor_estimate,
-            "acceptance_threshold": acceptance_threshold,
-        }
-        self.last_duffy_order_selection = info
-        logger.info(
-            "Auto-tuned Duffy orders (dim=%d): regular=%d radial=%d "
-            "threshold=%.3e floor=%.3e",
-            self.dim,
-            selected_regular,
-            selected_radial,
-            acceptance_threshold,
-            floor_estimate,
-        )
-        return selected_regular, selected_radial, info
 
     def build_table_via_duffy_radial_batched(
         self,
@@ -3403,41 +2628,40 @@ class NearFieldInteractionTable:
         )
 
     def _resolve_duffy_build_config(self, build_config, queue, kernel_kwargs=None):
+        if build_config.auto_tune_orders or build_config.auto_tune_candidates is not None:
+            raise ValueError(
+                "DuffyBuildConfig auto-tuning (auto_tune_orders / auto_tune_candidates) "
+                "has been removed; pass explicit regular_quad_order and radial_quad_order "
+                "(or 'auto' for dimension-based defaults)."
+            )
         regular_quad_order = build_config.regular_quad_order
         radial_quad_order = build_config.radial_quad_order
 
         auto_requested = (
-            build_config.auto_tune_orders
-            or _is_auto_quad_order(regular_quad_order)
+            _is_auto_quad_order(regular_quad_order)
             or _is_auto_quad_order(radial_quad_order)
         )
         if auto_requested:
-            tuned_regular, tuned_radial, _ = self._auto_tune_duffy_radial_orders(
-                radial_rule=build_config.radial_rule,
-                mp_dps=build_config.mp_dps,
-                queue=queue,
-                sample_count=build_config.auto_tune_samples,
-                candidates=build_config.auto_tune_candidates,
-                floor_factor=build_config.auto_tune_floor_factor,
-                kernel_kwargs=kernel_kwargs,
+            default_reg = 2 if self.dim == 1 else (16 if self.dim == 3 else 20)
+            default_rad = 41 if self.dim == 1 else 61
+            regular_quad_order = (
+                default_reg
+                if _is_auto_quad_order(regular_quad_order)
+                else int(regular_quad_order)
             )
-            if build_config.auto_tune_orders or _is_auto_quad_order(regular_quad_order):
-                regular_quad_order = tuned_regular
-            else:
-                regular_quad_order = int(regular_quad_order)
-
-            if build_config.auto_tune_orders or _is_auto_quad_order(radial_quad_order):
-                radial_quad_order = tuned_radial
-            else:
-                radial_quad_order = int(radial_quad_order)
+            radial_quad_order = (
+                default_rad
+                if _is_auto_quad_order(radial_quad_order)
+                else int(radial_quad_order)
+            )
         else:
             regular_quad_order = int(regular_quad_order)
             radial_quad_order = int(radial_quad_order)
-            self.last_duffy_order_selection = {
-                "auto_tuned": False,
-                "selected_regular_quad_order": regular_quad_order,
-                "selected_radial_quad_order": radial_quad_order,
-            }
+        self.last_duffy_order_selection = {
+            "auto_tuned": False,
+            "selected_regular_quad_order": regular_quad_order,
+            "selected_radial_quad_order": radial_quad_order,
+        }
 
         return DuffyBuildConfig(
             radial_rule=build_config.radial_rule,

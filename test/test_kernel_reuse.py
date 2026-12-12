@@ -378,12 +378,12 @@ def test_fused_duffy_program_keeps_the_entry_count_a_kernel_argument():
 
     program = table._get_fused_invariant_duffy_table_program(None, 7, 13)
     arg_names = set(program.default_entrypoint.arg_dict)
-    assert "n_entries" in arg_names
-    assert not {"n_nodes", "q_order", "dim"} & arg_names
+    assert {"n_entries", "n_nodes"} <= arg_names
+    assert not {"q_order", "dim"} & arg_names
 
-    # One program for every entry count; a new one only for a new node count.
+    # One program serves every entry count and every node count.
     assert table._get_fused_invariant_duffy_table_program(None, 11, 13) is program
-    assert table._get_fused_invariant_duffy_table_program(None, 7, 17) is not program
+    assert table._get_fused_invariant_duffy_table_program(None, 7, 17) is program
 
 
 @pytest.mark.parametrize("kernel_name", ["laplace", "helmholtz"])
