@@ -281,262 +281,101 @@ def test_box_tree_refines_leaves_of_two_levels_in_one_call(ctx_factory):
     assert np.allclose(tree.box_centers.get(), centers)
 
 
-def test_box_tree_coarsen_leaf_flags_reduce_uniform_tree(ctx_factory):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
-
+def _make_2d_tree(queue, nlevels=2):
     tree = BoxTree()
-    tree.generate_uniform_boxtree(
-        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
-    )
+    tree.generate_uniform_boxtree(queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=nlevels)
+    return tree
 
+
+def test_box_tree_coarsen_and_flag_validation(ctx_factory):
+    queue = cl.CommandQueue(ctx_factory())
+
+    # 1) Valid leaf coarsening collapses 4 leaves back to root
+    tree = _make_2d_tree(queue, 2)
     assert tree.n_active_boxes == 4
+    coarsen = np.zeros(tree.nboxes, dtype=bool)
+    coarsen[int(tree.active_boxes.get()[0])] = True
+    tree.refine_and_coarsen(np.zeros(tree.nboxes, dtype=bool), coarsen, error_on_ignored_flags=True)
+    assert tree.n_active_boxes == 1 and np.all(tree.box_levels.get() == 0)
 
-    refine_flags = np.zeros(tree.nboxes, dtype=bool)
-    coarsen_flags = np.zeros(tree.nboxes, dtype=bool)
-    coarsen_flags[int(tree.active_boxes.get()[0])] = True
-
-    tree.refine_and_coarsen(
-        refine_flags,
-        coarsen_flags,
-        error_on_ignored_flags=True,
-    )
-
-    assert tree.n_active_boxes == 1
-    assert np.all(tree.box_levels.get() == 0)
-
-
-def test_box_tree_coarsen_rejects_nonleaf_flags(ctx_factory):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
-
-    tree = BoxTree()
-    tree.generate_uniform_boxtree(
-        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
-    )
-
-    refine_flags = np.zeros(tree.nboxes, dtype=bool)
-    coarsen_flags = np.zeros(tree.nboxes, dtype=bool)
-    coarsen_flags[0] = True
-
+    # 2) Coarsening non-leaf fails
+    tree = _make_2d_tree(queue, 2)
+    c_bad = np.zeros(tree.nboxes, dtype=bool)
+    c_bad[0] = True
     with pytest.raises(ValueError, match="attempting to coarsen non-leaf"):
-        tree.refine_and_coarsen(
-            refine_flags,
-            coarsen_flags,
-            error_on_ignored_flags=True,
-        )
+        tree.refine_and_coarsen(np.zeros(tree.nboxes, dtype=bool), c_bad, error_on_ignored_flags=True)
 
-
-def test_box_tree_refine_and_coarsen_resizes_short_flags(ctx_factory):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
-
-    tree = BoxTree()
-    tree.generate_uniform_boxtree(
-        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
-    )
-
-    refine_flags = np.zeros(0, dtype=bool)
-    coarsen_flags = np.zeros(1, dtype=bool)
-
-    tree.refine_and_coarsen(
-        refine_flags,
-        coarsen_flags,
-        error_on_ignored_flags=True,
-    )
-
+    # 3) Short flags resize cleanly; oversized flags raise
+    tree.refine_and_coarsen(np.zeros(0, dtype=bool), np.zeros(1, dtype=bool), error_on_ignored_flags=True)
     assert tree.n_active_boxes == 4
-
-
-def test_box_tree_refine_and_coarsen_rejects_oversized_flags(ctx_factory):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
-
-    tree = BoxTree()
-    tree.generate_uniform_boxtree(
-        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
-    )
-
-    refine_flags = np.zeros(tree.nboxes + 1, dtype=bool)
-    coarsen_flags = np.zeros(tree.nboxes, dtype=bool)
-
-    with pytest.raises(
-        ValueError,
-        match="flag arrays longer than the current number of boxes must be remapped",
-    ):
-        tree.refine_and_coarsen(
-            refine_flags,
-            coarsen_flags,
-            error_on_ignored_flags=True,
-        )
+    with pytest.raises(ValueError, match="flag arrays longer than the current number of boxes must be remapped"):
+        tree.refine_and_coarsen(np.zeros(tree.nboxes + 1, dtype=bool), np.zeros(tree.nboxes, dtype=bool), error_on_ignored_flags=True)
 
 
 def test_box_tree_mixed_refine_coarsen_remaps_coarsen_flags(ctx_factory):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
-
-    tree = BoxTree()
-    tree.generate_uniform_boxtree(
-        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=3
-    )
-
+    queue = cl.CommandQueue(ctx_factory())
+    tree = _make_2d_tree(queue, 3)
     rng = np.random.default_rng(7)
-    old_tob = tree._tree
-    scenario = None
+    old_tob, scenario = tree._tree, None
 
     for _ in range(30):
         leaves = np.where(np.all(old_tob.box_child_ids == 0, axis=0))[0]
         if leaves.size == 0:
             break
-
-        warm_pick = rng.choice(leaves, size=min(2, leaves.size), replace=False)
-        warm_refine = np.zeros(old_tob.nboxes, dtype=bool)
-        warm_refine[warm_pick] = True
-        old_tob = refine_and_coarsen_tree_of_boxes(
-            old_tob,
-            refine_flags=warm_refine,
-            coarsen_flags=None,
-            error_on_ignored_flags=True,
-        )
-
+        warm = np.zeros(old_tob.nboxes, dtype=bool)
+        warm[rng.choice(leaves, size=min(2, leaves.size), replace=False)] = True
+        old_tob = refine_and_coarsen_tree_of_boxes(old_tob, refine_flags=warm, coarsen_flags=None, error_on_ignored_flags=True)
         old_leaf = np.where(np.all(old_tob.box_child_ids == 0, axis=0))[0]
-        old_parents = np.asarray(old_tob.box_parent_ids, dtype=np.int64)
+        parents = np.asarray(old_tob.box_parent_ids, dtype=np.int64)
         old_keys = _box_keys_from_tob(old_tob)
-
-        coarsen_candidates = []
-        for coarsen_leaf in old_leaf:
-            parent_id = int(old_parents[int(coarsen_leaf)])
-            if parent_id < 0:
-                continue
-
-            siblings = np.asarray(old_tob.box_child_ids)[:, parent_id]
-            if np.any(siblings == 0):
-                continue
-            if not np.all(np.all(old_tob.box_child_ids[:, siblings] == 0, axis=0)):
-                continue
-
-            coarsen_candidates.append(int(coarsen_leaf))
-
-        if not coarsen_candidates:
+        cands = [
+            int(lf) for lf in old_leaf
+            if parents[lf] >= 0
+            and not np.any(old_tob.box_child_ids[:, parents[lf]] == 0)
+            and np.all(old_tob.box_child_ids[:, old_tob.box_child_ids[:, parents[lf]]] == 0)
+        ]
+        if not cands:
             continue
-
         for _ in range(80):
-            coarsen_leaf = int(rng.choice(coarsen_candidates))
-            refine_leaf = int(rng.choice(old_leaf))
-            if refine_leaf == coarsen_leaf:
+            clf, rlf = int(rng.choice(cands)), int(rng.choice(old_leaf))
+            if rlf == clf:
                 continue
-
-            refine_flags = np.zeros(old_tob.nboxes, dtype=bool)
-            refine_flags[refine_leaf] = True
-
-            refined_tob = refine_and_coarsen_tree_of_boxes(
-                old_tob,
-                refine_flags=refine_flags,
-                coarsen_flags=None,
-                error_on_ignored_flags=True,
-            )
-
-            refined_keys = _box_keys_from_tob(refined_tob)
-            mapped_id = {key: idx for idx, key in enumerate(refined_keys)}.get(
-                old_keys[coarsen_leaf]
-            )
-            if mapped_id is None or mapped_id == coarsen_leaf:
+            rflags = np.zeros(old_tob.nboxes, dtype=bool)
+            rflags[rlf] = True
+            ref_tob = refine_and_coarsen_tree_of_boxes(old_tob, refine_flags=rflags, coarsen_flags=None, error_on_ignored_flags=True)
+            ref_keys = _box_keys_from_tob(ref_tob)
+            mapped = {k: i for i, k in enumerate(ref_keys)}.get(old_keys[clf])
+            if mapped is None or mapped == clf:
                 continue
-
-            parent_key = (
-                old_keys[coarsen_leaf][0] - 1,
-                tuple(v // 2 for v in old_keys[coarsen_leaf][1]),
-            )
-
-            wrong_parent_key = None
-            if coarsen_leaf < refined_tob.nboxes:
-                wrong_key = refined_keys[coarsen_leaf]
-                wrong_parent_key = (
-                    wrong_key[0] - 1,
-                    tuple(v // 2 for v in wrong_key[1]),
-                )
-
-            if wrong_parent_key == parent_key:
+            pkey = (old_keys[clf][0] - 1, tuple(v // 2 for v in old_keys[clf][1]))
+            if clf < ref_tob.nboxes and (ref_keys[clf][0] - 1, tuple(v // 2 for v in ref_keys[clf][1])) == pkey:
                 continue
-
-            candidate_coarsen_flags = np.zeros(old_tob.nboxes, dtype=bool)
-            candidate_coarsen_flags[coarsen_leaf] = True
-            remapped_candidate_flags = _remap_bool_flags_by_box_key(
-                candidate_coarsen_flags,
-                old_tob,
-                refined_tob,
-            )
+            cflags = np.zeros(old_tob.nboxes, dtype=bool)
+            cflags[clf] = True
             try:
-                _coarsen_tree_of_boxes_compat(
-                    refined_tob,
-                    remapped_candidate_flags,
-                    error_on_ignored_flags=True,
-                )
+                _coarsen_tree_of_boxes_compat(ref_tob, _remap_bool_flags_by_box_key(cflags, old_tob, ref_tob), error_on_ignored_flags=True)
             except (RuntimeError, ValueError):
                 continue
-
-            scenario = (old_tob, refine_flags, coarsen_leaf)
+            scenario = (old_tob, rflags, clf)
             break
-
         if scenario is not None:
             break
 
-    assert scenario is not None, (
-        "failed to find a scenario where coarsen flags require remapping; "
-        "try a different seed or increase iteration limits"
-    )
-
+    assert scenario is not None
     old_tob, refine_flags, coarsen_leaf = scenario
     coarsen_flags = np.zeros(old_tob.nboxes, dtype=bool)
     coarsen_flags[coarsen_leaf] = True
-
-    def canonicalize_tob(tob):
-        tob = _rebuild_tob_from_geometry(tob)
-        tob = _enforce_level_restriction(tob)
-        tob = _rebuild_tob_from_geometry(tob)
-        tob = _prune_unreachable_boxes(tob)
-        return tob
-
-    refined_tob = refine_and_coarsen_tree_of_boxes(
-        old_tob,
-        refine_flags=refine_flags,
-        coarsen_flags=None,
-        error_on_ignored_flags=True,
+    refined_tob = refine_and_coarsen_tree_of_boxes(old_tob, refine_flags=refine_flags, coarsen_flags=None, error_on_ignored_flags=True)
+    expected = _coarsen_tree_of_boxes_compat(
+        refined_tob, _remap_bool_flags_by_box_key(coarsen_flags, old_tob, refined_tob), error_on_ignored_flags=True
     )
-    remapped_coarsen_flags = _remap_bool_flags_by_box_key(
-        coarsen_flags,
-        old_tob,
-        refined_tob,
-    )
-    expected_with_remap = _coarsen_tree_of_boxes_compat(
-        refined_tob,
-        remapped_coarsen_flags,
-        error_on_ignored_flags=True,
-    )
-    expected_with_remap = canonicalize_tob(expected_with_remap)
-    expected_with_remap_keys = _box_keys_from_tob(expected_with_remap)
-
-    # Exercise the un-remapped ("naive") flag path as well.  It is allowed to
-    # fail outright, and its result is deliberately not compared against: the
-    # assertion below is only about the remapped expectation.
-    naive_coarsen_flags = _resize_bool_flags(coarsen_flags, refined_tob.nboxes)
+    expected = _prune_unreachable_boxes(_rebuild_tob_from_geometry(_enforce_level_restriction(_rebuild_tob_from_geometry(expected))))
     with contextlib.suppress(ValueError, RuntimeError):
-        _coarsen_tree_of_boxes_compat(
-            refined_tob,
-            naive_coarsen_flags,
-            error_on_ignored_flags=True,
-        )
+        _coarsen_tree_of_boxes_compat(refined_tob, _resize_bool_flags(coarsen_flags, refined_tob.nboxes), error_on_ignored_flags=True)
 
     tree._tree = old_tob
-
-    tree.refine_and_coarsen(
-        refine_flags,
-        coarsen_flags,
-        error_on_ignored_flags=True,
-    )
-
-    actual_keys = _box_keys_from_tob(tree._tree)
-    assert actual_keys == expected_with_remap_keys
+    tree.refine_and_coarsen(refine_flags, coarsen_flags, error_on_ignored_flags=True)
+    assert _box_keys_from_tob(tree._tree) == _box_keys_from_tob(expected)
 
 
 def test_remap_coarsen_flags_uses_topology_not_geometry():

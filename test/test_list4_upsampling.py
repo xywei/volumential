@@ -530,121 +530,63 @@ def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
     return queue, q_points, q_weights, tree, trav, make_wrangler
 
 
+@pytest.mark.parametrize("backend", ["sumpy", "fmmlib"])
 @pytest.mark.parametrize(("dim", "q_order", "fmm_order", "bounds"), LIST4_CASES)
-def test_list4_far_field_integrates_the_interpolant(
-    ctx_factory, dim, q_order, fmm_order, bounds
-):
-    """By default the List 4 far field is the exact integral of each source
-    box's interpolant, up to the upsampled rule's error; with
-    ``list4_upsampling=1`` it is the point sum over the box's nodes."""
-    queue, q_points, q_weights, tree, trav, make_wrangler = _sumpy_list4_setup(
-        ctx_factory(), dim, q_order, fmm_order
-    )
+def test_list4_far_field_integrates_the_interpolant(fp64_queue, backend, dim, q_order, fmm_order, bounds):
+    """Default List 4 integrates each source box's interpolant; list4_upsampling=1 gives the point sum."""
+    ctx, queue = fp64_queue.context, fp64_queue
+    if backend == "sumpy":
+        _, q_points, q_weights, tree, trav, make_wrangler = _sumpy_list4_setup(ctx, dim, q_order, fmm_order)
+        user_weights = _density(np.array([q_points[i].get(queue) for i in range(dim)])) * q_weights.get(queue)
+        weights = make_wrangler().reorder_sources(cl.array.to_device(queue, user_weights))
+        weights_host = weights.get(queue)
+        far_field = lambda wr: _list4_far_field(wr, trav, obj_array_1d([weights])).get(queue)  # noqa: E731
+    else:
+        pytest.importorskip("pyfmmlib")
+        from sumpy.kernel import LaplaceKernel
 
-    user_nodes = np.array([q_points[i].get(queue) for i in range(dim)])
-    user_weights = _density(user_nodes) * q_weights.get(queue)
-    weights = make_wrangler().reorder_sources(
-        cl.array.to_device(queue, user_weights)
-    )
+        from volumential.expansion_wrangler_fpnd import (
+            FPNDFMMLibExpansionWrangler,
+            FPNDFMMLibTreeIndependentDataForWrangler,
+        )
+
+        q_points, q_weights, tree, trav = _split_twice_geometry(ctx, queue, dim, q_order)
+        ti = FPNDFMMLibTreeIndependentDataForWrangler(ctx, None, None, [LaplaceKernel(dim)], exclude_self=True)
+        make_wrangler = lambda **kw: FPNDFMMLibExpansionWrangler(  # noqa: E731
+            ti, queue, tree, [_fake_table(q_order)], np.complex128,
+            lambda k, ka, t, lev: fmm_order, q_order, traversal=trav, **kw,
+        )
+        wr0 = make_wrangler()
+        weights_host = wr0.reorder_sources(_density(np.array([q_points[i].get(queue) for i in range(dim)])) * q_weights.get(queue))
+        scale = wr0.get_scale_factor()
+        far_field = lambda wr: np.real(scale * _list4_far_field(wr, wr.traversal, [weights_host]))  # noqa: E731
+
     tree_nodes = np.array([tree.sources[i].get(queue) for i in range(dim)])
-    exact, point = _list4_reference(
-        queue, tree, trav, q_order=q_order, density=_density(tree_nodes),
-        weights=weights.get(queue),
-    )
-
-    def far_field(wrangler):
-        return _list4_far_field(wrangler, trav, obj_array_1d([weights])).get(queue)
-
-    _check_list4_far_field(dim, q_order, bounds, far_field=far_field,
-                           make_wrangler=make_wrangler, exact=exact, point=point)
+    exact, point = _list4_reference(queue, tree, trav, q_order=q_order, density=_density(tree_nodes), weights=weights_host)
+    _check_list4_far_field(dim, q_order, bounds, far_field=far_field, make_wrangler=make_wrangler, exact=exact, point=point)
 
 
-def test_geometry_maps_reuse_the_rule_with_new_strengths(ctx_factory):
-    queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(
-        ctx_factory(), 3, 2, 2
-    )
+def test_geometry_maps_reuse_the_rule_with_new_strengths(fp64_queue):
+    queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(fp64_queue.context, 3, 2, 2)
     direct = make_wrangler(list4_upsampling=1.5)
     cached = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
     rng = np.random.default_rng(387)
     previous = None
     for _ in range(2):
         strength = cl.array.to_device(queue, rng.normal(size=tree.nsources))
-        weights = obj_array_1d([strength])
-        args = (trav.level_start_target_or_target_parent_box_nrs,
-                trav.target_or_target_parent_boxes, trav.from_sep_bigger_starts,
-                trav.from_sep_bigger_lists, weights)
-        expected, _ = direct.form_locals(*args)
-        # Exercise a noncontiguous caller-owned strength vector with an offset.
+        args = (trav.level_start_target_or_target_parent_box_nrs, trav.target_or_target_parent_boxes,
+                trav.from_sep_bigger_starts, trav.from_sep_bigger_lists)
+        expected, _ = direct.form_locals(*args, obj_array_1d([strength]))
         padded = np.zeros(2 * tree.nsources)
         padded[1::2] = strength.get()
-        view = cl.array.to_device(queue, padded)[1::2]
-        actual, _ = cached.form_locals(*args[:-1], obj_array_1d([view]))
-        np.testing.assert_allclose(
-            actual.get(), expected.get(), rtol=2e-12, atol=2e-12
-        )
+        actual, _ = cached.form_locals(*args, obj_array_1d([cl.array.to_device(queue, padded)[1::2]]))
+        np.testing.assert_allclose(actual.get(), expected.get(), rtol=2e-12, atol=2e-12)
         if previous is not None:
             assert previous is cached._list4_geometry_cache
         previous = cached._list4_geometry_cache
 
 
-@pytest.mark.parametrize(("dim", "q_order", "fmm_order", "bounds"), LIST4_CASES)
-def test_list4_far_field_integrates_the_interpolant_fmmlib(
-    dim, q_order, fmm_order, bounds
-):
-    """The same with the FMMLib wrangler."""
-    pytest.importorskip("pyfmmlib")
-    from sumpy.kernel import LaplaceKernel
-
-    from volumential.expansion_wrangler_fpnd import (
-        FPNDFMMLibExpansionWrangler,
-        FPNDFMMLibTreeIndependentDataForWrangler,
-    )
-
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
-    q_points, q_weights, tree, trav = _split_twice_geometry(ctx, queue, dim, q_order)
-
-    knl = LaplaceKernel(dim)
-    tree_indep = FPNDFMMLibTreeIndependentDataForWrangler(
-        ctx, None, None, [knl], exclude_self=True
-    )
-
-    def make_wrangler(**kwargs):
-        return FPNDFMMLibExpansionWrangler(
-            tree_indep,
-            queue,
-            tree,
-            [_fake_table(q_order)],
-            np.complex128,
-            lambda kernel, kernel_args, tree_, lev: fmm_order,
-            q_order,
-            traversal=trav,
-            **kwargs,
-        )
-
-    user_nodes = np.array([q_points[i].get(queue) for i in range(dim)])
-    user_weights = _density(user_nodes) * q_weights.get(queue)
-    wrangler = make_wrangler()
-    weights = wrangler.reorder_sources(user_weights)
-    tree_nodes = np.array([tree.sources[i].get(queue) for i in range(dim)])
-    exact, point = _list4_reference(
-        queue, tree, trav, q_order=q_order, density=_density(tree_nodes),
-        weights=weights,
-    )
-    scale_factor = wrangler.get_scale_factor()
-
-    def far_field(wrangler):
-        return np.real(
-            scale_factor * _list4_far_field(wrangler, wrangler.traversal, [weights])
-        )
-
-    _check_list4_far_field(dim, q_order, bounds, far_field=far_field,
-                           make_wrangler=make_wrangler, exact=exact, point=point)
-
-
-def test_uniform_tree_takes_the_point_quadrature_path(ctx_factory):
-    """A uniform tree has no List 4, so the default upsampling places no
-    sources and P2L is exactly what point quadrature gives."""
+def test_uniform_tree_takes_the_point_quadrature_path(fp64_queue):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
@@ -653,64 +595,29 @@ def test_uniform_tree_takes_the_point_quadrature_path(ctx_factory):
         FPNDTreeIndependentDataForWrangler,
     )
 
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
-    dim, q_order = 2, 4
+    ctx, queue, dim, q_order = fp64_queue.context, fp64_queue, 2, 4
     mesh = mg.MeshGen2D(q_order, 4, -0.5, 0.5, queue=queue)
-    _, _, tree, trav = mg.build_geometry_info(
-        ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim)
-    )
+    _, _, tree, trav = mg.build_geometry_info(ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim))
     assert trav.from_sep_bigger_lists.size == 0
-
     knl = LaplaceKernel(dim)
-    expn_factory = DefaultExpansionFactory()
-    tree_indep = FPNDTreeIndependentDataForWrangler(
-        ctx,
-        partial(expn_factory.get_multipole_expansion_class(knl), knl),
-        partial(expn_factory.get_local_expansion_class(knl), knl),
-        [knl],
-        exclude_self=True,
+    efac = DefaultExpansionFactory()
+    ti = FPNDTreeIndependentDataForWrangler(
+        ctx, partial(efac.get_multipole_expansion_class(knl), knl),
+        partial(efac.get_local_expansion_class(knl), knl), [knl], exclude_self=True,
     )
-
-    def make_wrangler(**kwargs):
-        return FPNDExpansionWrangler(
-            tree_indep=tree_indep,
-            queue=queue,
-            traversal=trav,
-            near_field_table=[_fake_table(q_order)],
-            dtype=np.float64,
-            fmm_level_to_order=lambda kernel, kernel_args, tree, lev: 10,
-            quad_order=q_order,
-            **kwargs,
-        )
-
-    wrangler = make_wrangler()
-    assert wrangler.list4_upsampling == LIST4_UPSAMPLING
-    assert (
-        wrangler._get_list4_upsampled_sources(
-            trav.from_sep_bigger_lists, lambda ary: ary.get(queue)
-        )
-        is None
+    make_wr = lambda **kw: FPNDExpansionWrangler(  # noqa: E731
+        tree_indep=ti, queue=queue, traversal=trav, near_field_table=[_fake_table(q_order)],
+        dtype=np.float64, fmm_level_to_order=lambda k, ka, t, lev: 10, quad_order=q_order, **kw,
     )
-
-    rng = np.random.default_rng(13)
-    weights = obj_array_1d(
-        [cl.array.to_device(queue, rng.standard_normal(tree.nsources))]
-    )
-
-    def locals_of(wrangler):
-        local_exps, _ = wrangler.form_locals(
-            trav.level_start_target_or_target_parent_box_nrs,
-            trav.target_or_target_parent_boxes,
-            trav.from_sep_bigger_starts,
-            trav.from_sep_bigger_lists,
-            weights,
-        )
-        return local_exps.get(queue)
-
-    assert np.array_equal(
-        locals_of(wrangler), locals_of(make_wrangler(list4_upsampling=1))
-    )
+    wr = make_wr()
+    assert wr.list4_upsampling == LIST4_UPSAMPLING
+    assert wr._get_list4_upsampled_sources(trav.from_sep_bigger_lists, lambda ary: ary.get(queue)) is None
+    weights = obj_array_1d([cl.array.to_device(queue, np.random.default_rng(13).standard_normal(tree.nsources))])
+    locals_of = lambda w: w.form_locals(  # noqa: E731
+        trav.level_start_target_or_target_parent_box_nrs, trav.target_or_target_parent_boxes,
+        trav.from_sep_bigger_starts, trav.from_sep_bigger_lists, weights,
+    )[0].get(queue)
+    assert np.array_equal(locals_of(wr), locals_of(make_wr(list4_upsampling=1)))
 
 
 # }}}
