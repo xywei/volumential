@@ -22,7 +22,12 @@ _MPMATH_TANH_SINH_MAX_LEVEL = 16
 def _to_scalar(val):
     arr = np.asarray(val)
     if arr.size == 1:
-        return arr.item()
+        item = arr.item()
+        if isinstance(item, (complex, np.complexfloating)):
+            return complex(item)
+        if not isinstance(item, (float, int, np.floating, np.integer)):
+            return float(item)
+        return item
     return arr
 
 
@@ -209,30 +214,26 @@ def box_quad_duffy_radial_nd(
                 for tail_rs, w_tail in zip(
                     regular_nodes, regular_weights, strict=True
                 ):
-                    def _integrand(rho, tail_rs=tail_rs, ev=eval_at_r):
-                        return ev(rho, tail_rs)
+                    seen_complex = False
 
-                    val_re, _ = spint.quad(
-                        lambda rho: float(np.real(_integrand(rho))),
+                    def _integrand(rho, tail_rs=tail_rs, ev=eval_at_r):
+                        nonlocal seen_complex
+                        v = ev(rho, tail_rs)
+                        if isinstance(v, (complex, np.complexfloating)):
+                            seen_complex = True
+                        return v
+
+                    radial_val, _ = spint.quad(
+                        _integrand,
                         0.0,
                         1.0,
                         epsabs=1.0e-12,
                         epsrel=1.0e-12,
                         limit=80,
+                        complex_func=True,
                     )
-                    sample = _integrand(0.5)
-                    if np.iscomplexobj(sample):
-                        val_im, _ = spint.quad(
-                            lambda rho: float(np.imag(_integrand(rho))),
-                            0.0,
-                            1.0,
-                            epsabs=1.0e-12,
-                            epsrel=1.0e-12,
-                            limit=80,
-                        )
-                        radial_val = val_re + 1j * val_im
-                    else:
-                        radial_val = val_re
+                    if not seen_complex and radial_val.imag == 0.0:
+                        radial_val = float(radial_val.real)
                     total += w_tail * radial_val
             else:
                 for tail_rs, w_tail in zip(
@@ -258,6 +259,8 @@ def box_quad_duffy_radial(
     mp_dps=50,
 ):
     """2D polar-triangle Duffy quadrature on ``[a, b] x [c, d]`` around *singular_point*."""
+    if a > b or c > d:
+        raise ValueError(f"box bounds must satisfy a <= b and c <= d, got ({a}, {b}, {c}, {d})")
     sx = min(max(float(singular_point[0]), a), b)
     sy = min(max(float(singular_point[1]), c), d)
     if radial_rule == "adaptive":
@@ -328,6 +331,8 @@ def box_quad(
 
     :returns: ``(value, error_estimate)``.
     """
+    if a > b or c > d:
+        raise ValueError(f"box bounds must satisfy a <= b and c <= d, got ({a}, {b}, {c}, {d})")
     return box_quad_duffy_radial_nd(
         func,
         ((a, b), (c, d)),
