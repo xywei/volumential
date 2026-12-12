@@ -118,24 +118,27 @@ def _lagrange_basis_values(nodes, points):
 
 
 @lru_cache(maxsize=32)
-def _list4_upsampling_rule(q_order: int, fine_q_order: int, dim: int):
+def _list4_upsampling_1d(q_order: int, fine_q_order: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(fine_nodes_1d, matrix_1d)`` of shape ``(fine_q_order,)`` and ``(fine_q_order, q_order)``."""
     coarse_nodes, coarse_weights = _gauss_legendre(q_order)
     fine_nodes, fine_weights = _gauss_legendre(fine_q_order)
     basis = _lagrange_basis_values(coarse_nodes, fine_nodes)
+    mat_1d = np.ascontiguousarray(
+        fine_weights[:, None] * basis / coarse_weights[None, :],
+        dtype=np.float64,
+    )
+    fine_nodes.setflags(write=False)
+    mat_1d.setflags(write=False)
+    return fine_nodes, mat_1d
 
-    # Tensor indices in the order the box mesh lays out its nodes: numpy's
-    # ``meshgrid(..., indexing="ij")``, the first axis varying slowest.
+
+@lru_cache(maxsize=32)
+def _list4_upsampling_rule(q_order: int, fine_q_order: int, dim: int):
+    fine_nodes, mat_1d = _list4_upsampling_1d(q_order, fine_q_order)
     fine_index = np.array(list(product(range(fine_q_order), repeat=dim)))
-    coarse_index = np.array(list(product(range(q_order), repeat=dim)))
-
-    matrix = np.ones((len(fine_index), len(coarse_index)))
-    for axis in range(dim):
-        matrix *= (
-            fine_weights[fine_index[:, axis], None]
-            * basis[fine_index[:, axis][:, None], coarse_index[None, :, axis]]
-            / coarse_weights[None, coarse_index[:, axis]]
-        )
-
+    matrix = mat_1d
+    for _ in range(dim - 1):
+        matrix = np.kron(matrix, mat_1d)
     ref_nodes = np.ascontiguousarray(fine_nodes[fine_index].T)
     matrix.setflags(write=False)
     ref_nodes.setflags(write=False)
@@ -183,11 +186,40 @@ class List4UpsampledSources:
     #: Per box, how many finer nodes it has (zero for the boxes that are not
     #: List 4 sources).
     box_source_counts_nonchild: np.ndarray
+    #: 1D separable upsampling operator ``(fine_q_order, q_order)`` when known.
+    matrix_1d: np.ndarray | None = None
 
     @property
     def nsources(self) -> int:
         """Number of upsampled sources."""
         return int(self.sources.shape[1])
+
+    def _upsample_separable_host(self, coarse: np.ndarray) -> np.ndarray:
+        """Apply the tensor-product upsampling operator via O(d * q_f * q^d) 1D BLAS contractions."""
+        nbox = self.gather.shape[0]
+        if nbox == 0:
+            dtype = np.result_type(coarse.dtype, self.matrix.dtype)
+            return np.empty(0, dtype=dtype)
+        dim = self.sources.shape[0]
+        if self.matrix_1d is None or dim not in (1, 2, 3):
+            dtype = np.result_type(coarse.dtype, self.matrix.dtype)
+            mat = self.matrix.astype(dtype, copy=False)
+            return np.ascontiguousarray((coarse @ mat.T).reshape(-1))
+        f_q, c_q = self.matrix_1d.shape
+        dtype = np.result_type(coarse.dtype, self.matrix_1d.dtype)
+        u1 = np.ascontiguousarray(self.matrix_1d, dtype=dtype)
+        u1_t = np.ascontiguousarray(u1.T)
+        arr = np.ascontiguousarray(coarse, dtype=dtype)
+        if dim == 1:
+            return np.ascontiguousarray((arr @ u1_t).reshape(-1))
+        if dim == 2:
+            t1 = (arr.reshape(nbox * c_q, c_q) @ u1_t).reshape(nbox, c_q, f_q)
+            return np.ascontiguousarray(np.matmul(u1, t1).reshape(-1))
+        # dim == 3: 3-step sum-factorized BLAS contraction
+        t1 = (arr.reshape(nbox * c_q * c_q, c_q) @ u1_t).reshape(nbox, c_q, c_q, f_q)
+        t2 = np.matmul(u1, t1.reshape(nbox * c_q, c_q, f_q)).reshape(nbox, c_q, f_q, f_q)
+        out = np.matmul(u1, t2.reshape(nbox, c_q, f_q * f_q))
+        return np.ascontiguousarray(out.reshape(-1))
 
     def upsample(self, strengths: np.ndarray) -> np.ndarray:
         """Upsampled strengths, in the order of :attr:`sources`.
@@ -198,12 +230,28 @@ class List4UpsampledSources:
         return self.upsample_gathered(np.asarray(strengths)[self.gather])
 
     def upsample_device(self, actx, strengths, gather, matrix):
-        """Interpolate tree-order strengths using device copies of the layout.
+        """Interpolate tree-order strengths on device using 1D sum-factorized contractions.
 
-        Gather and contract on the input queue. Only geometry and the reference
-        rule are shared between solves; strengths are read anew on each call.
+        Uses sequential 1D tensor contractions via :attr:`matrix_1d` when
+        available (O(d * q_fine * q^d) FLOPs instead of O(q_fine^d * q^d)) while
+        keeping *strengths* entirely on device.
         """
         coarse = strengths.with_queue(actx.queue)[gather.reshape(-1)]
+        nbox = self.gather.shape[0]
+        dim = self.sources.shape[0]
+        if self.matrix_1d is not None and nbox > 0 and dim in (1, 2, 3):
+            import pyopencl.array as cla
+
+            c_q = self.matrix_1d.shape[1]
+            u1_dev = cla.to_device(actx.queue, np.ascontiguousarray(self.matrix_1d))
+            if dim == 1:
+                return actx.einsum("fi,bi->bf", u1_dev, coarse.reshape(nbox, c_q)).reshape(-1)
+            if dim == 2:
+                t1 = actx.einsum("gj,bij->big", u1_dev, coarse.reshape(nbox, c_q, c_q))
+                return actx.einsum("fi,big->bfg", u1_dev, t1).reshape(-1)
+            t1 = actx.einsum("hk,bijk->bijh", u1_dev, coarse.reshape(nbox, c_q, c_q, c_q))
+            t2 = actx.einsum("gj,bijh->bigh", u1_dev, t1)
+            return actx.einsum("fi,bigh->bfgh", u1_dev, t2).reshape(-1)
         return actx.einsum(
             "fc,bc->bf", matrix, coarse.reshape(self.gather.shape)
         ).reshape(-1)
@@ -215,9 +263,7 @@ class List4UpsampledSources:
             :attr:`gather` lists, in its order (flat or of its shape).
         """
         coarse = np.asarray(coarse).reshape(self.gather.shape)
-        dtype = np.result_type(coarse.dtype, self.matrix.dtype)
-        matrix = self.matrix.astype(dtype, copy=False)
-        return np.ascontiguousarray((coarse @ matrix.T).reshape(-1))
+        return self._upsample_separable_host(coarse)
 
 
 def build_list4_upsampled_sources(
@@ -260,6 +306,7 @@ def build_list4_upsampled_sources(
     fine_q_order = int(fine_q_order)
     n_q_points = q_order**dim
     ref_nodes, matrix = list4_upsampling_matrix(q_order, fine_q_order, dim)
+    _, mat_1d = _list4_upsampling_1d(q_order, fine_q_order)
     n_fine = int(ref_nodes.shape[1])
 
     source_boxes = np.unique(lists.astype(np.int64))
@@ -278,6 +325,7 @@ def build_list4_upsampled_sources(
             sources=np.zeros((dim, 0), dtype=coord_dtype),
             box_source_starts=new_starts,
             box_source_counts_nonchild=new_counts,
+            matrix_1d=mat_1d,
         ), None
 
     bad_counts = np.unique(counts[source_boxes][counts[source_boxes] != n_q_points])
@@ -330,6 +378,7 @@ def build_list4_upsampled_sources(
         sources=np.ascontiguousarray(fine_sources.astype(coord_dtype)),
         box_source_starts=new_starts,
         box_source_counts_nonchild=new_counts,
+        matrix_1d=mat_1d,
     ), None
 
 
