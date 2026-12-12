@@ -320,12 +320,8 @@ class FPNDFMMLibExpansionWrangler(
         self.source_extra_kwargs = source_extra_kwargs or {}
         self.kernel_extra_kwargs = kernel_extra_kwargs or {}
         self.self_extra_kwargs = self_extra_kwargs or {}
-        self.list1_extra_kwargs = list1_extra_kwargs or {}
         self._init_list4_upsampling(list4_upsampling, tree.dimensions)
-        self._table_layout_validation_cache = set()
-        self._nearfield_device_payload_cache = OrderedDict()
-        self._nearfield_device_payload_cache_max = 16
-        self._list1_evaluators = OrderedDict()
+        self._init_nearfield_caches(list1_extra_kwargs)
 
         # }}} End table setup
 
@@ -385,20 +381,11 @@ class FPNDFMMLibExpansionWrangler(
 
     def get_scale_factor(self) -> float:
         """Factor that brings pyfmmlib's kernel normalization to sumpy's."""
-        eqn_letter = self.tree_indep.eqn_letter
-        if eqn_letter == "l" and self.dim == 2:
-            scale_factor = -1 / (2 * np.pi)
-        elif eqn_letter == "h" and self.dim == 2:
-            scale_factor = 1
-        elif eqn_letter in ["l", "h"] and self.dim == 3:
-            scale_factor = 1 / (4 * np.pi)
-        else:
-            raise NotImplementedError(
-                "scale factor for pyfmmlib %s for %d dimensions"
-                % (eqn_letter, self.dim)
-            )
-
-        return scale_factor
+        factors = {("l", 2): -1 / (2 * np.pi), ("h", 2): 1.0, ("l", 3): 1 / (4 * np.pi), ("h", 3): 1 / (4 * np.pi)}
+        key = (self.tree_indep.eqn_letter, self.dim)
+        if key not in factors:
+            raise NotImplementedError(f"scale factor for pyfmmlib {key[0]} for {key[1]} dimensions")
+        return factors[key]
 
     # }}} End scale factor for fmmlib
 
@@ -487,14 +474,12 @@ class FPNDFMMLibExpansionWrangler(
         mpoles: FMMArray,
     ) -> StageResult:
         """M2M: accumulate child multipole expansions into their parents."""
-        result = FMMLibExpansionWrangler.coarsen_multipoles(
-            self,
-            self._fmmlib_actx,
-            level_start_source_parent_box_nrs,
-            source_parent_boxes,
-            mpoles,
+        return (
+            FMMLibExpansionWrangler.coarsen_multipoles(
+                self, self._fmmlib_actx, level_start_source_parent_box_nrs, source_parent_boxes, mpoles
+            ),
+            None,
         )
-        return result, None
 
     # }}} End formation & coarsening of multipoles
 
@@ -615,16 +600,12 @@ class FPNDFMMLibExpansionWrangler(
         mpole_exps: FMMArray,
     ) -> StageResult:
         """M2L: translate list-2 multipole expansions into local expansions."""
-        result = FMMLibExpansionWrangler.multipole_to_local(
-            self,
-            self._fmmlib_actx,
-            level_start_target_box_nrs,
-            target_boxes,
-            src_box_starts,
-            src_box_lists,
-            mpole_exps,
+        return (
+            FMMLibExpansionWrangler.multipole_to_local(
+                self, self._fmmlib_actx, level_start_target_box_nrs, target_boxes, src_box_starts, src_box_lists, mpole_exps
+            ),
+            None,
         )
-        return result, None
 
     def eval_multipoles(
         self,
@@ -633,14 +614,12 @@ class FPNDFMMLibExpansionWrangler(
         mpole_exps: FMMArray,
     ) -> StageResult:
         """M2P: evaluate list-3 multipole expansions at the targets."""
-        result = FMMLibExpansionWrangler.eval_multipoles(
-            self,
-            self._fmmlib_actx,
-            target_boxes_by_source_level,
-            source_boxes_by_level,
-            mpole_exps,
+        return (
+            FMMLibExpansionWrangler.eval_multipoles(
+                self, self._fmmlib_actx, target_boxes_by_source_level, source_boxes_by_level, mpole_exps
+            ),
+            None,
         )
-        return result, None
 
     def form_locals(
         self,
@@ -725,14 +704,12 @@ class FPNDFMMLibExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2L: push each parent's local expansion down to its children."""
-        result = FMMLibExpansionWrangler.refine_locals(
-            self,
-            self._fmmlib_actx,
-            level_start_target_or_target_parent_box_nrs,
-            target_or_target_parent_boxes,
-            local_exps,
+        return (
+            FMMLibExpansionWrangler.refine_locals(
+                self, self._fmmlib_actx, level_start_target_or_target_parent_box_nrs, target_or_target_parent_boxes, local_exps
+            ),
+            None,
         )
-        return result, None
 
     def eval_locals(
         self,
@@ -742,22 +719,12 @@ class FPNDFMMLibExpansionWrangler(
     ) -> StageResult:
         """L2P, through the batched GEMM path when the level layout allows it."""
         if self._gemm_l2p_supported():
-            result = self._eval_locals_gemm(
-                level_start_target_box_nrs, target_boxes, local_exps
-            )
+            result = self._eval_locals_gemm(level_start_target_box_nrs, target_boxes, local_exps)
         else:
             result = FMMLibExpansionWrangler.eval_locals(
-                self,
-                self._fmmlib_actx,
-                level_start_target_box_nrs,
-                target_boxes,
-                local_exps,
+                self, self._fmmlib_actx, level_start_target_box_nrs, target_boxes, local_exps
             )
         return result, None
-
-    # }}} End downward pass of fmm
-
-    # {{{ direct evaluation of p2p (discrete) interactions
 
     def eval_direct_p2p(
         self,
@@ -767,15 +734,12 @@ class FPNDFMMLibExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """Near-field stage done as pyfmmlib's plain P2P, bypassing the tables."""
-        result = FMMLibExpansionWrangler.eval_direct(
-            self,
-            self._fmmlib_actx,
-            target_boxes,
-            source_box_starts,
-            source_box_lists,
-            src_weights,
+        return (
+            FMMLibExpansionWrangler.eval_direct(
+                self, self._fmmlib_actx, target_boxes, source_box_starts, source_box_lists, src_weights
+            ),
+            None,
         )
-        return result, None
 
     # }}} End direct evaluation of p2p interactions
 

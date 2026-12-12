@@ -178,8 +178,7 @@ def _sqlite_uri(filename, mode):
     return f"file:{quoted}?mode={mode}"
 
 
-def _serialize_table_payload(table):
-    buf = io.BytesIO()
+def _build_table_payload_dict(table):
     arrays = {
         "q_points": np.asarray(table.q_points),
         "mode_normalizers": np.asarray(table.mode_normalizers),
@@ -204,16 +203,18 @@ def _serialize_table_payload(table):
     else:
         arrays["data"] = np.asarray(table.data)
 
-    if getattr(table, "build_routing", None) is not None:
-        arrays["build_routing"] = np.array([str(table.build_routing)])
-    if getattr(table, "build_fallback_reason", None) is not None:
-        arrays["build_fallback_reason"] = np.array([str(table.build_fallback_reason)])
+    for attr in ("build_routing", "build_fallback_reason"):
+        val = getattr(table, attr, None)
+        if val is not None:
+            arrays[attr] = np.array([str(val)])
     if getattr(table, "builder_revision", None) is not None:
-        arrays["builder_revision"] = np.array(
-            [int(table.builder_revision)], dtype=np.int64
-        )
+        arrays["builder_revision"] = np.array([int(table.builder_revision)], dtype=np.int64)
+    return arrays
 
-    np.savez(buf, **arrays)
+
+def _serialize_table_payload(table, *, _payload=None):
+    buf = io.BytesIO()
+    np.savez(buf, **(_build_table_payload_dict(table) if _payload is None else _payload))
     return buf.getvalue()
 
 
@@ -644,75 +645,55 @@ class NearFieldInteractionTableManager:
         ).fetchone()
         return row is not None
 
+    def _inspect_schema(self):
+        has_cache = self._table_exists("nearfield_cache")
+        has_meta = self._table_exists("nearfield_cache_meta")
+        cols = (
+            {row["name"] for row in self.datafile.execute("PRAGMA table_info(nearfield_cache)")}
+            if has_cache
+            else set()
+        )
+        ver = self._get_meta_value("schema_version") if has_meta else None
+        return has_cache, has_meta, cols, ver
+
     def _init_schema(self):
         if self._read_only:
-            if not self._table_exists("nearfield_cache") or not self._table_exists(
-                "nearfield_cache_meta"
-            ):
-                raise RuntimeError(
-                    f"Table cache {self.filename} is missing required schema tables."
-                )
-            columns = {
-                row["name"]
-                for row in self.datafile.execute("PRAGMA table_info(nearfield_cache)")
-            }
-            stored_version = self._get_meta_value("schema_version")
-            if "payload" not in columns or stored_version != TABLE_CACHE_SCHEMA_VERSION:
+            has_cache, has_meta, cols, ver = self._inspect_schema()
+            if not has_cache or not has_meta:
+                raise RuntimeError(f"Table cache {self.filename} is missing required schema tables.")
+            if "payload" not in cols or ver != TABLE_CACHE_SCHEMA_VERSION:
                 raise RuntimeError(
                     f"Table cache {self.filename} has incompatible schema "
-                    f"{stored_version!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r})."
+                    f"{ver!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r})."
                 )
-            self.cache_schema_version = stored_version
+            self.cache_schema_version = ver
             return
 
-        # Run version inspection and schema creation atomically under a write lock
-        # so concurrent initializers cannot race and legacy/populated databases are
-        # never silently dropped.
         self.datafile.execute("BEGIN IMMEDIATE")
         try:
-            has_cache = self._table_exists("nearfield_cache")
-            has_meta = self._table_exists("nearfield_cache_meta")
+            has_cache, has_meta, cols, ver = self._inspect_schema()
             if not has_cache and not has_meta:
                 self._create_tables()
                 self._store_meta_value("schema_version", TABLE_CACHE_SCHEMA_VERSION)
                 self.cache_schema_version = TABLE_CACHE_SCHEMA_VERSION
                 self.datafile.commit()
                 return
-
-            columns = (
-                {
-                    row["name"]
-                    for row in self.datafile.execute("PRAGMA table_info(nearfield_cache)")
-                }
-                if has_cache
-                else set()
-            )
-            stored_version = (
-                self._get_meta_value("schema_version") if has_meta else None
-            )
             row_count = (
-                self.datafile.execute(
-                    "SELECT COUNT(*) FROM nearfield_cache"
-                ).fetchone()[0]
+                self.datafile.execute("SELECT COUNT(*) FROM nearfield_cache").fetchone()[0]
                 if has_cache
                 else 0
             )
-            if "payload" in columns and stored_version == TABLE_CACHE_SCHEMA_VERSION:
+            if "payload" in cols and (ver == TABLE_CACHE_SCHEMA_VERSION or (ver is None and row_count == 0)):
                 self._create_tables()
-                self.cache_schema_version = stored_version
-                self.datafile.commit()
-                return
-            if "payload" in columns and stored_version is None and row_count == 0:
-                self._create_tables()
-                self._store_meta_value("schema_version", TABLE_CACHE_SCHEMA_VERSION)
+                if ver is None:
+                    self._store_meta_value("schema_version", TABLE_CACHE_SCHEMA_VERSION)
                 self.cache_schema_version = TABLE_CACHE_SCHEMA_VERSION
                 self.datafile.commit()
                 return
-
             self.datafile.rollback()
             raise RuntimeError(
                 f"Table cache {self.filename} has incompatible or missing schema "
-                f"version {stored_version!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r}). "
+                f"version {ver!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r}). "
                 "Existing cache contents were preserved; remove the legacy file or "
                 "open a fresh cache path."
             )
@@ -1145,36 +1126,28 @@ class NearFieldInteractionTableManager:
         req = self._coerce_table_request(table_request)
         is_recomputed = False
 
-        if not self._record_exists(req):
-            if self._read_only:
-                raise RuntimeError(f"Table cache miss in read-only mode for {req}.")
-            is_recomputed = True
-            table = self._compute_and_update_table_for_request(
-                req, queue=queue, **request_kwargs
-            )
-        elif force_recompute:
-            if self._read_only:
-                raise RuntimeError("force_recompute is not supported in read-only mode")
-            is_recomputed = True
-            recompute_kwargs = self._kwargs_with_cached_build_config(req, request_kwargs)
-            table = self._compute_and_update_table_for_request(
-                req, queue=queue, **recompute_kwargs
-            )
-        else:
+        record_exists = self._record_exists(req)
+        if record_exists and not force_recompute:
             try:
                 table = self._load_saved_table_for_request(req, **request_kwargs)
             except KeyError as exc:
                 if self._read_only:
-                    raise RuntimeError(
-                        "Cached table data is unavailable in read-only mode."
-                    ) from exc
+                    raise RuntimeError("Cached table data is unavailable in read-only mode.") from exc
                 is_recomputed = True
-                recompute_kwargs = self._kwargs_with_cached_build_config(
-                    req, request_kwargs
-                )
                 table = self._compute_and_update_table_for_request(
-                    req, queue=queue, **recompute_kwargs
+                    req, queue=queue, **self._kwargs_with_cached_build_config(req, request_kwargs)
                 )
+        else:
+            if self._read_only:
+                msg = (
+                    "force_recompute is not supported in read-only mode"
+                    if record_exists
+                    else f"Table cache miss in read-only mode for {req}."
+                )
+                raise RuntimeError(msg)
+            is_recomputed = True
+            kw = self._kwargs_with_cached_build_config(req, request_kwargs) if record_exists else request_kwargs
+            table = self._compute_and_update_table_for_request(req, queue=queue, **kw)
 
         self.last_get_table_timings = {
             "total_s": time.perf_counter() - t0,
@@ -1278,7 +1251,6 @@ class NearFieldInteractionTableManager:
             assert abs(table.source_box_extent - record["source_box_extent"]) < 1e-15
             assert req.source_box_level == record["source_box_level_stored"]
 
-            table.q_points[:] = _real_points(payload["q_points"], table.q_points.dtype)
             if "data" in payload:
                 table.data[:] = payload["data"]
             elif "reduced_entry_ids" in payload and "reduced_data" in payload:
@@ -1532,8 +1504,7 @@ class NearFieldInteractionTableManager:
         self._extract_kernel_parameter_values(kernel_bundle.sumpy_kernel, kwargs)
 
         t0 = time.perf_counter()
-        payload_blob = _serialize_table_payload(table)
-        payload = _deserialize_table_payload(payload_blob)
+        payload = _build_table_payload_dict(table)
         unsafe = _unsafe_payload_dtype(payload, self.dtype)
         if unsafe is not None:
             raise ValueError(
@@ -1547,6 +1518,7 @@ class NearFieldInteractionTableManager:
             arr = np.asarray(payload[name])
             if arr.dtype.kind in "fc" and not np.all(np.isfinite(arr)):
                 raise ValueError(f"cannot register a table with non-finite values in '{name}'")
+        payload_blob = _serialize_table_payload(table, _payload=payload)
 
         base, shift = self._case_encoding_params(table)
         record_values = (

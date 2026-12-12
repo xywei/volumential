@@ -15,6 +15,7 @@ entry id of every compact orbit representative.
 """
 
 import itertools
+from itertools import permutations, product
 import math
 from collections.abc import Sequence
 from typing import Any
@@ -48,9 +49,9 @@ def _case_arithmetic_axis_descriptors(
 ):
     case_vec = [int(val) for val in case_vec]
     dim = len(case_vec)
-    axis_group_specs = (tuple(range(dim)),) if axis_groups is None else axis_groups
     axis_group_specs = tuple(
-        tuple(int(axis) for axis in group) for group in axis_group_specs
+        tuple(int(axis) for axis in group)
+        for group in ((tuple(range(dim)),) if axis_groups is None else axis_groups)
     )
     direction_signs = (
         np.zeros(dim, dtype=np.int8)
@@ -63,111 +64,65 @@ def _case_arithmetic_axis_descriptors(
     axis_group_ids = np.empty(dim, dtype=np.uint8)
     next_runtime_group = 0
 
-    def sign_to_negative(value):
-        value = int(value)
-        if value > 0:
-            return -1
-        if value < 0:
-            return 1
-        return 0
-
-    active_group_specs = []
-    inactive_group_specs = []
+    active_group_specs, inactive_group_specs = [], []
     for group in axis_group_specs:
         out_axes = tuple(sorted(group))
-        active_direction_axes = [
-            axis for axis in out_axes if direction_signs[axis] != 0
-        ]
-        if active_direction_axes:
-            if len(active_direction_axes) != len(out_axes):
+        n_active = sum(direction_signs[ax] != 0 for ax in out_axes)
+        if n_active:
+            if n_active != len(out_axes):
                 raise ValueError("directional arithmetic groups cannot mix active axes")
             active_group_specs.append(out_axes)
         else:
             inactive_group_specs.append(out_axes)
 
     if active_group_specs:
-        from itertools import permutations, product
+        sorted_active = tuple(sorted(ax for g in active_group_specs for ax in g))
+        perm_opts = [tuple(permutations(g)) for g in active_group_specs]
 
-        sorted_active_axes = tuple(
-            sorted(axis for group in active_group_specs for axis in group)
+        def _candidate(line_sign, permuted_groups):
+            perm_map, sign_map = {}, {}
+            for out_axes, perm_axes in zip(active_group_specs, permuted_groups, strict=True):
+                for oa, ia in zip(out_axes, perm_axes, strict=True):
+                    perm_map[oa] = ia
+                    sign_map[oa] = line_sign * int(direction_signs[oa]) * int(direction_signs[ia])
+            key = (
+                tuple(case_vec[perm_map[ax]] * sign_map[ax] for ax in sorted_active),
+                tuple(perm_map[ax] for ax in sorted_active),
+            )
+            return key, perm_map, sign_map
+
+        _, best_perm, best_sign = min(
+            (_candidate(ls, pg) for ls in (-1, 1) for pg in product(*perm_opts)),
+            key=lambda cand: cand[0],
         )
-        permutation_options = [
-            tuple(permutations(group)) for group in active_group_specs
-        ]
-        best_key = None
-        best_axis_perm = None
-        best_axis_sign = None
-
-        for line_sign in (-1, 1):
-            for permuted_groups in product(*permutation_options):
-                candidate_axis_perm = {}
-                candidate_axis_sign = {}
-                for out_axes, permuted_axes in zip(
-                    active_group_specs,
-                    permuted_groups,
-                    strict=True,
-                ):
-                    for out_axis, in_axis in zip(out_axes, permuted_axes, strict=True):
-                        sign = (
-                            int(line_sign)
-                            * int(direction_signs[out_axis])
-                            * int(direction_signs[in_axis])
-                        )
-                        candidate_axis_perm[out_axis] = int(in_axis)
-                        candidate_axis_sign[out_axis] = int(sign)
-
-                key = (
-                    tuple(
-                        int(case_vec[candidate_axis_perm[axis]])
-                        * int(candidate_axis_sign[axis])
-                        for axis in sorted_active_axes
-                    ),
-                    tuple(candidate_axis_perm[axis] for axis in sorted_active_axes),
-                )
-                if best_key is None or key < best_key:
-                    best_key = key
-                    best_axis_perm = candidate_axis_perm
-                    best_axis_sign = candidate_axis_sign
-
-        for out_axis in sorted_active_axes:
-            axis_perm[out_axis] = best_axis_perm[out_axis]
-            axis_signs[out_axis] = best_axis_sign[out_axis]
-            # Avoid over-canonicalizing directional stabilizers: source/target
-            # flips in active directional groups are tied by one line sign.
-            axis_group_ids[out_axis] = next_runtime_group
+        for oa in sorted_active:
+            axis_perm[oa] = best_perm[oa]
+            axis_signs[oa] = best_sign[oa]
+            axis_group_ids[oa] = next_runtime_group
             next_runtime_group += 1
 
     for out_axes in inactive_group_specs:
-        free_order = sorted(
-            out_axes,
-            key=lambda iaxis: (-abs(case_vec[iaxis]), iaxis),
-        )
-
+        free_order = sorted(out_axes, key=lambda ax: (-abs(case_vec[ax]), ax))
         last_abs = None
-        current_runtime_group = next_runtime_group - 1
-        for out_axis, in_axis in zip(out_axes, free_order, strict=True):
-            value = int(case_vec[in_axis])
-            abs_value = abs(value)
-            if last_abs != abs_value:
-                current_runtime_group += 1
-                last_abs = abs_value
-            axis_perm[out_axis] = in_axis
-            axis_signs[out_axis] = sign_to_negative(value)
-            axis_group_ids[out_axis] = current_runtime_group
-
-        next_runtime_group = current_runtime_group + 1
+        cur_group = next_runtime_group - 1
+        for oa, ia in zip(out_axes, free_order, strict=True):
+            val = case_vec[ia]
+            if last_abs != abs(val):
+                cur_group += 1
+                last_abs = abs(val)
+            axis_perm[oa] = ia
+            axis_signs[oa] = -int(np.sign(val))
+            axis_group_ids[oa] = cur_group
+        next_runtime_group = cur_group + 1
 
     return axis_perm, axis_signs, axis_group_ids
 
 
 def _canonical_case_from_axis_descriptors(case_vec, axis_perm, axis_sign):
-    canonical = []
-    for in_axis, raw_sign in zip(axis_perm, axis_sign, strict=True):
-        value = int(case_vec[int(in_axis)])
-        sign = int(raw_sign)
-        canonical.append(0 if sign == 0 else value * sign)
-
-    return canonical
+    return [
+        0 if int(s) == 0 else int(case_vec[int(ia)]) * int(s)
+        for ia, s in zip(axis_perm, axis_sign, strict=True)
+    ]
 
 
 def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
@@ -186,176 +141,103 @@ def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
         cls_name = kernel.__class__.__name__
         if cls_name in {"AxisTargetDerivative", "AxisSourceDerivative"}:
             axis = int(kernel.axis)
-            if axis < 0 or axis >= dim:
+            if not (0 <= axis < dim):
                 return None
             fixed_axes.add(axis)
             axis_sign_power[axis] ^= np.uint8(1)
-            kernel = kernel.inner_kernel
-            continue
-
-        if cls_name == "DirectionalSourceDerivative":
-            source_direction = getattr(kernel, "_volumential_source_direction", None)
-            if source_direction is None:
+        elif cls_name == "DirectionalSourceDerivative":
+            src_dir = getattr(kernel, "_volumential_source_direction", None)
+            if src_dir is None:
                 return None
-            source_direction = np.asarray(source_direction, dtype=np.float64).ravel()
-            if source_direction.shape != (dim,):
+            src_dir = np.asarray(src_dir, dtype=np.float64).ravel()
+            if src_dir.shape != (dim,):
                 return None
             direction_sign_power ^= np.uint8(1)
             if has_directional_source:
-                if not np.allclose(source_direction, direction_vector):
+                if not np.allclose(src_dir, direction_vector):
                     return None
-                kernel = kernel.inner_kernel
-                continue
+            else:
+                active_axes = tuple(
+                    int(ax)
+                    for ax in np.flatnonzero(np.abs(src_dir) > 100 * np.finfo(np.float64).eps)
+                )
+                if not active_axes:
+                    return None
+                direction_signs[list(active_axes)] = np.sign(src_dir[list(active_axes)]).astype(np.int8)
+                abs_groups = []
+                for ax in active_axes:
+                    aval = abs(float(src_dir[ax]))
+                    for gid, gabs in enumerate(abs_groups):
+                        if np.isclose(aval, gabs):
+                            direction_abs_group[ax] = gid
+                            break
+                    else:
+                        direction_abs_group[ax] = len(abs_groups)
+                        abs_groups.append(aval)
+                direction_sign_axis = active_axes[0]
+                direction_vector = src_dir.copy()
+                has_directional_source = True
+        elif not hasattr(kernel, "inner_kernel"):
+            break
+        kernel = getattr(kernel, "inner_kernel", None)
 
-            axis_candidates = np.flatnonzero(
-                np.abs(source_direction) > 100 * np.finfo(np.float64).eps
-            )
-            if len(axis_candidates) == 0:
-                return None
-
-            active_axes = tuple(sorted(int(axis) for axis in axis_candidates))
-            active_axis_list = list(active_axes)
-            direction_signs[active_axis_list] = np.sign(
-                source_direction[active_axis_list]
-            ).astype(np.int8)
-            active_abs_groups = []
-            for axis in active_axes:
-                abs_value = abs(float(source_direction[axis]))
-                for group_id, (group_abs, group_axes) in enumerate(active_abs_groups):
-                    if np.isclose(abs_value, group_abs):
-                        group_axes.append(axis)
-                        direction_abs_group[axis] = group_id
-                        break
-                else:
-                    direction_abs_group[axis] = len(active_abs_groups)
-                    active_abs_groups.append((abs_value, [axis]))
-            direction_sign_axis = int(active_axes[0])
-            direction_vector = source_direction.copy()
-            has_directional_source = True
-            kernel = kernel.inner_kernel
-            continue
-
-        if hasattr(kernel, "inner_kernel"):
-            kernel = kernel.inner_kernel
-            continue
-
-        break
-
-    from itertools import permutations, product
-
-    if not has_directional_source:
-        free_axes = tuple(axis for axis in range(dim) if axis not in fixed_axes)
-        axis_groups = tuple((axis,) for axis in sorted(fixed_axes))
-        if free_axes:
-            axis_groups += (free_axes,)
-    else:
-        axis_groups = []
-        for group_id in sorted(
-            int(group_id)
-            for group_id in np.unique(direction_abs_group)
-            if group_id >= 0
-        ):
-            group_axes = tuple(
-                axis
-                for axis in range(dim)
-                if int(direction_abs_group[axis]) == group_id
-            )
-            fixed_group_axes = tuple(axis for axis in group_axes if axis in fixed_axes)
-            free_group_axes = tuple(
-                axis for axis in group_axes if axis not in fixed_axes
-            )
-            axis_groups.extend((axis,) for axis in fixed_group_axes)
-            if free_group_axes:
-                axis_groups.append(free_group_axes)
-
-        inactive_fixed_axes = tuple(
-            axis
-            for axis in sorted(fixed_axes)
-            if int(direction_abs_group[axis]) < 0
-        )
-        inactive_free_axes = tuple(
-            axis
-            for axis in range(dim)
-            if int(direction_abs_group[axis]) < 0 and axis not in fixed_axes
-        )
-        axis_groups.extend((axis,) for axis in inactive_fixed_axes)
-        if inactive_free_axes:
-            axis_groups.append(inactive_free_axes)
-        axis_groups = tuple(axis_groups)
+    # Partition axes by direction_abs_group (active >= 0 first, then inactive -1)
+    unique_gids = [int(g) for g in sorted(np.unique(direction_abs_group)) if g >= 0] + [-1]
+    axis_groups_list = []
+    for gid in unique_gids:
+        g_axes = [ax for ax in range(dim) if int(direction_abs_group[ax]) == gid]
+        axis_groups_list.extend((ax,) for ax in g_axes if ax in fixed_axes)
+        free = tuple(ax for ax in g_axes if ax not in fixed_axes)
+        if free:
+            axis_groups_list.append(free)
+    axis_groups = tuple(axis_groups_list)
 
     expected = set()
-    for sign_tuple in product([-1, 1], repeat=dim):
+    for sign_tuple in product((-1, 1), repeat=dim):
         for perm_tuple in permutations(range(dim)):
+            if any(perm_tuple[ax] != ax for ax in fixed_axes):
+                continue
             line_sign = 1
-            if not has_directional_source:
-                if any(int(perm_tuple[axis]) != axis for axis in fixed_axes):
-                    continue
-            else:
+            if has_directional_source:
                 line_sign = None
                 valid = True
-                if any(int(perm_tuple[axis]) != axis for axis in fixed_axes):
-                    continue
-                for out_axis in range(dim):
-                    in_axis = int(perm_tuple[out_axis])
-                    out_dir = int(direction_signs[out_axis])
-                    in_dir = int(direction_signs[in_axis])
-                    if out_dir == 0 or in_dir == 0:
-                        if out_dir != in_dir:
+                for oa, ia in enumerate(perm_tuple):
+                    od, id_ = int(direction_signs[oa]), int(direction_signs[ia])
+                    if od == 0 or id_ == 0:
+                        if od != id_:
                             valid = False
                             break
                         continue
-                    if int(direction_abs_group[out_axis]) != int(
-                        direction_abs_group[in_axis]
-                    ):
+                    if int(direction_abs_group[oa]) != int(direction_abs_group[ia]):
                         valid = False
                         break
-
-                    candidate = int(sign_tuple[in_axis]) * out_dir * in_dir
+                    cand = sign_tuple[ia] * od * id_
                     if line_sign is None:
-                        line_sign = candidate
-                    elif candidate != line_sign:
+                        line_sign = cand
+                    elif cand != line_sign:
                         valid = False
                         break
-
                 if not valid or line_sign is None:
                     continue
 
-            transform_sign = 1
-            for axis in range(dim):
-                if int(axis_sign_power[axis]):
-                    transform_sign *= int(sign_tuple[axis])
-            if int(direction_sign_power):
-                transform_sign *= int(line_sign)
-
-            expected.add(
-                (
-                    tuple(int(val) for val in sign_tuple),
-                    tuple(int(val) for val in perm_tuple),
-                    int(transform_sign),
-                )
-            )
+            t_sign = line_sign if direction_sign_power else 1
+            for ax in range(dim):
+                if axis_sign_power[ax]:
+                    t_sign *= sign_tuple[ax]
+            expected.add((sign_tuple, perm_tuple, int(t_sign)))
 
     signatures = reconstruction_maps.get("transform_signatures")
     if signatures is None:
         return None
-
     actual = {
-        (
-            tuple(int(val) for val in sign_tuple),
-            tuple(int(val) for val in perm_tuple),
-            int(transform_sign),
-        )
-        for (sign_tuple, perm_tuple), transform_sign in zip(
+        (tuple(int(v) for v in st), tuple(int(v) for v in pt), int(ts))
+        for (st, pt), ts in zip(
             signatures,
             np.asarray(reconstruction_maps["transform_signs"], dtype=np.int8),
             strict=True,
         )
     }
-
-    if actual != expected:
-        return None
-
-    if len(actual) != len(signatures):
+    if actual != expected or len(actual) != len(signatures):
         return None
 
     return {
@@ -612,26 +494,17 @@ def _entry_has_odd_reconstruction_stabilizer(
     target_point_id,
     reconstruction_maps,
 ):
-    transform_case_map = np.asarray(reconstruction_maps["transform_case_map"])
-    transform_qpoint_map = np.asarray(reconstruction_maps["transform_qpoint_map"])
-    transform_signs = np.asarray(reconstruction_maps["transform_signs"])
-
-    for transform_id, transform_sign in enumerate(transform_signs):
-        if int(transform_sign) >= 0:
-            continue
-        if int(transform_case_map[transform_id, case_id]) != int(case_id):
-            continue
-        if int(transform_qpoint_map[transform_id, source_mode_id]) != int(
-            source_mode_id
-        ):
-            continue
-        if int(transform_qpoint_map[transform_id, target_point_id]) != int(
-            target_point_id
-        ):
-            continue
-        return True
-
-    return False
+    tcm = np.asarray(reconstruction_maps["transform_case_map"])
+    tqm = np.asarray(reconstruction_maps["transform_qpoint_map"])
+    ts = np.asarray(reconstruction_maps["transform_signs"])
+    return bool(
+        np.any(
+            (ts < 0)
+            & (tcm[:, int(case_id)] == int(case_id))
+            & (tqm[:, int(source_mode_id)] == int(source_mode_id))
+            & (tqm[:, int(target_point_id)] == int(target_point_id))
+        )
+    )
 
 
 def build_arithmetic_case_metadata(

@@ -335,19 +335,7 @@ def _scaling_power_and_log_flag(evaluator) -> tuple[int, bool] | None:
             return 0, False
         return None
     if mode == "canonical_single_table":
-        if (
-            evaluator._is_axis_target_derivative_of_laplace(2)
-            or evaluator._is_axis_target_derivative_of_laplace(3)
-            or evaluator._is_axis_source_derivative_of_laplace(2)
-            or evaluator._is_axis_source_derivative_of_laplace(3)
-        ):
-            return 1, False
-        if evaluator._is_laplace_kernel(2):
-            return 2, True
-        if evaluator._is_laplace_kernel(3) or evaluator._is_constant_kernel(2):
-            return 2, False
-        if evaluator._is_constant_kernel(3):
-            return 3, False
+        return evaluator._inferred_scaling_spec()
     return None
 
 

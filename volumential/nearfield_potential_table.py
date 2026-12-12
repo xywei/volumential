@@ -7,7 +7,7 @@ import numbers
 import os
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 
 import numpy as np
 
@@ -793,25 +793,8 @@ class NearFieldInteractionTable:
     # {{{ basis modes in the template box
 
     def unwrap_mode_index(self, mode_index):
-        """Split a flat basis-mode index into one index per axis.
-
-        The flattening is row-major over ``quad_order`` nodes per axis and has
-        to agree with the mesh generator's node ordering.
-        """
-        # NOTE: these two lines should be changed
-        # in accordance with the mesh generator
-        # to get correct xi (1d grid)
-        if self.dim == 1:
-            idx = [mode_index]
-        elif self.dim == 2:
-            idx = [mode_index // self.quad_order, mode_index % self.quad_order]
-        elif self.dim == 3:
-            idx = [
-                mode_index // (self.quad_order**2),
-                mode_index % (self.quad_order**2) // self.quad_order,
-                mode_index % (self.quad_order**2) % self.quad_order,
-            ]
-        return idx
+        """Split a flat row-major basis-mode index into one index per axis."""
+        return self._get_all_mode_axes()[int(mode_index)].tolist()
 
     def _build_mode_callable(self, mode_index, *, template):
         assert 0 <= mode_index < self.n_q_points
@@ -865,41 +848,9 @@ class NearFieldInteractionTable:
     # {{{ build table via transform
 
     def find_target_point(self, target_point_index, case_index):
-        """Apply proper transforms to find the target point's coordinate.
-
-        Only translations and scalings are allowed in this step, avoiding the
-        indices of quad points to be messed up.
-        """
-        assert target_point_index >= 0 and target_point_index < self.n_q_points
-
-        # rescale to source box with size 1x1
-        vec = (
-            np.array(self.interaction_case_vecs[case_index])
-            / 4.0
-            * self.source_box_extent
-        )
-
-        # A position, so in the geometry dtype: in a complex table's dtype the
-        # target, and every quadrature node mapped around it, came out
-        # complex, and each was cast back to real behind a ComplexWarning.
-        new_cntr = (
-            np.ones(self.dim, dtype=self._get_geom_dtype())
-            * 0.5
-            * self.source_box_extent
-            + vec
-        )
-
-        if int(max(abs(np.array(self.interaction_case_vecs[case_index])))) == 0:
-            new_size = 1
-        else:
-            new_size = (
-                max([abs(cvc) - 2 for cvc in self.interaction_case_vecs[case_index]])
-                / 2
-            )
-
-        # print(vec, new_cntr, new_size)
-
-        return new_cntr + new_size * (self.q_points[target_point_index] - self.center)
+        """Return the target point coordinates in the source-box frame."""
+        assert 0 <= target_point_index < self.n_q_points
+        return self._get_case_target_points()[:, int(case_index), int(target_point_index)].copy()
 
     def get_entry_data(self, entry_id):
         """Return the requested entry value from full or orbit-reduced storage."""
@@ -1030,6 +981,7 @@ class NearFieldInteractionTable:
         radial_quad_order=61,
         mp_dps=50,
     ):
+        """Compute one near-field table entry via scalar Duffy-radial quadrature."""
         if self.kernel_func is None:
             if self.integral_knl is None:
                 raise ValueError(
@@ -1044,62 +996,34 @@ class NearFieldInteractionTable:
                 ) from exc
 
         kernel_func = self.kernel_func
-
         entry_info = self.decode_index(entry_id)
         source_mode = self.get_mode(entry_info["source_mode_index"])
         target_point = self.find_target_point(
             target_point_index=entry_info["target_point_index"],
             case_index=entry_info["case_index"],
         )
-        use_target_minus_source = _kernel_uses_target_minus_source_displacement(
-            self.integral_knl
-        )
+        t_minus_s = _kernel_uses_target_minus_source_displacement(self.integral_knl)
 
-        def integrand(x, y):
-            if use_target_minus_source:
-                shifted0 = target_point[0] - x
-                shifted1 = target_point[1] - y
-            else:
-                shifted0 = x - target_point[0]
-                shifted1 = y - target_point[1]
-            return source_mode(x, y) * kernel_func(shifted0, shifted1)
+        def integrand(*coords):
+            shifted = (
+                [target_point[i] - coords[i] for i in range(self.dim)]
+                if t_minus_s
+                else [coords[i] - target_point[i] for i in range(self.dim)]
+            )
+            return source_mode(*coords) * kernel_func(*shifted)
 
         if self.dim == 2:
-            integral, error = squad.box_quad_duffy_radial(
-                func=integrand,
-                a=0,
-                b=self.source_box_extent,
-                c=0,
-                d=self.source_box_extent,
-                singular_point=target_point,
-                args=(),
-                radial_rule=radial_rule,
-                deg_theta=deg_theta,
-                radial_quad_order=radial_quad_order,
-                mp_dps=mp_dps,
+            integral, _ = squad.box_quad_duffy_radial(
+                func=integrand, a=0, b=self.source_box_extent, c=0, d=self.source_box_extent,
+                singular_point=target_point, args=(), radial_rule=radial_rule,
+                deg_theta=deg_theta, radial_quad_order=radial_quad_order, mp_dps=mp_dps,
             )
         else:
-
-            def integrand_nd(*coords):
-                source_val = source_mode(*coords)
-                if use_target_minus_source:
-                    shifted = [target_point[i] - coords[i] for i in range(self.dim)]
-                else:
-                    shifted = [coords[i] - target_point[i] for i in range(self.dim)]
-                return source_val * kernel_func(*shifted)
-
-            bounds = [(0.0, self.source_box_extent) for _ in range(self.dim)]
-            integral, error = squad.box_quad_duffy_radial_nd(
-                func=integrand_nd,
-                bounds=bounds,
-                singular_point=target_point,
-                args=(),
-                radial_rule=radial_rule,
-                deg_regular=deg_theta,
-                radial_quad_order=radial_quad_order,
-                mp_dps=mp_dps,
+            integral, _ = squad.box_quad_duffy_radial_nd(
+                func=integrand, bounds=[(0.0, self.source_box_extent)] * self.dim,
+                singular_point=target_point, args=(), radial_rule=radial_rule,
+                deg_regular=deg_theta, radial_quad_order=radial_quad_order, mp_dps=mp_dps,
             )
-
         return (entry_id, integral)
 
     def _get_barycentric_data(self):
@@ -1447,48 +1371,26 @@ class NearFieldInteractionTable:
 
     @memoize_method
     def _get_online_symmetry_maps_cached(self, symmetry_source_direction_key):
+        rmaps = self._get_orbit_reconstruction_maps_cached(symmetry_source_direction_key)
+        t_qmap = rmaps["transform_qpoint_map"]
+        t_cmap = rmaps["transform_case_map"]
+        t_signs = rmaps["transform_signs"]
+        t_sigs = rmaps["transform_signatures"]
+        if len(t_signs) == 0:
+            raise RuntimeError("failed to select online symmetry transform")
+
         mode_qpoint_map = np.empty((self.n_q_points, self.n_q_points), dtype=np.int32)
         mode_case_map = np.empty((self.n_q_points, self.n_cases), dtype=np.int32)
         mode_case_scale = np.empty((self.n_q_points, self.n_cases), dtype=np.int8)
-
-        reconstruction_maps = self._get_orbit_reconstruction_maps_cached(
-            symmetry_source_direction_key
-        )
-        transform_qpoint_map = reconstruction_maps["transform_qpoint_map"]
-        transform_case_map = reconstruction_maps["transform_case_map"]
-        transform_signs = reconstruction_maps["transform_signs"]
-        transform_signatures = reconstruction_maps["transform_signatures"]
-
-        for source_mode_index in range(self.n_q_points):
-            best_score = None
-            best_mode_map = None
-            best_case_map = None
-            best_sign = np.int8(1)
-
-            for itransform in range(len(transform_signs)):
-                transform_mode_map = transform_qpoint_map[itransform]
-                transform_case_map_i = transform_case_map[itransform]
-                transform_sign = np.int8(transform_signs[itransform])
-                sign_tuple, perm_tuple = transform_signatures[itransform]
-                mapped_source_mode = int(transform_mode_map[source_mode_index])
-                score = (
-                    mapped_source_mode,
-                    0 if int(transform_sign) > 0 else 1,
-                    perm_tuple,
-                    tuple(0 if val > 0 else 1 for val in sign_tuple),
-                )
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_mode_map = transform_mode_map
-                    best_case_map = transform_case_map_i
-                    best_sign = transform_sign
-
-            if best_mode_map is None or best_case_map is None:
-                raise RuntimeError("failed to select online symmetry transform")
-
-            mode_qpoint_map[source_mode_index, :] = best_mode_map
-            mode_case_map[source_mode_index, :] = best_case_map
-            mode_case_scale[source_mode_index, :] = best_sign
+        sig_tiebreakers = [
+            (0 if int(t_signs[i]) > 0 else 1, t_sigs[i][1], tuple(0 if v > 0 else 1 for v in t_sigs[i][0]))
+            for i in range(len(t_signs))
+        ]
+        for sm in range(self.n_q_points):
+            best = min(range(len(t_signs)), key=lambda i: (int(t_qmap[i, sm]), sig_tiebreakers[i]))
+            mode_qpoint_map[sm, :] = t_qmap[best]
+            mode_case_map[sm, :] = t_cmap[best]
+            mode_case_scale[sm, :] = np.int8(t_signs[best])
 
         return {
             "mode_qpoint_map": mode_qpoint_map,
@@ -1609,19 +1511,7 @@ class NearFieldInteractionTable:
         self.builder_revision = DUFFY_BUILDER_REVISION
 
     def _supports_batched_duffy_builder(self):
-        if self.integral_knl is None:
-            return False
-
-        # The batched builder is preferred for every supported kernel.  The
-        # historical 2D Yukawa gate (scalar-only routing) was removed after a
-        # matched-order comparison against a converged scalar reference:
-        # batched K0 quadrature at 80/320 agrees with the scalar 80/320
-        # reference to 4.3e-12 (the scalar rule's own floor) and is already
-        # converged there (identical at 128/480), while at default orders the
-        # batched rule is roughly six orders more accurate than the scalar
-        # rule at the same orders.  Environments where batched compilation
-        # fails still fall back to the scalar builder at the call site.
-        return True
+        return self.integral_knl is not None
 
     def _scalar_duffy_fallback_is_safe(self):
         if self.integral_knl is None:
@@ -1672,43 +1562,27 @@ class NearFieldInteractionTable:
                 component_names.append(f"{dir_vec_name}{iaxis}")
         return tuple(component_names)
 
+    def _effective_loopy_kernel(self):
+        knl = self.integral_knl
+        if knl is not None and self._has_directional_source_wrapper():
+            get_base = getattr(knl, "get_base_kernel", None)
+            if callable(get_base):
+                try:
+                    return get_base()
+                except Exception:
+                    return knl
+        return knl
+
     def _get_fused_duffy_expr_maps(self):
-        if self.integral_knl is None:
-            return []
-
-        if not self._has_directional_source_wrapper():
-            return [self.integral_knl.get_code_transformer()]
-
-        base_kernel = self.integral_knl
-        get_base_kernel = getattr(self.integral_knl, "get_base_kernel", None)
-        if callable(get_base_kernel):
-            try:
-                base_kernel = get_base_kernel()
-            except Exception:
-                base_kernel = self.integral_knl
-
-        get_transform = getattr(base_kernel, "get_code_transformer", None)
-        return [get_transform()] if callable(get_transform) else []
+        knl = self._effective_loopy_kernel()
+        get_tf = getattr(knl, "get_code_transformer", None) if knl is not None else None
+        return [get_tf()] if callable(get_tf) else []
 
     def _prepare_loopy_kernel_for_integral_kernel(self, loopy_knl):
         """Apply kernel-specific loopy callable registrations if needed."""
-        if self.integral_knl is None:
-            return loopy_knl
-
-        prepare_kernel = self.integral_knl
-        if self._has_directional_source_wrapper():
-            get_base_kernel = getattr(self.integral_knl, "get_base_kernel", None)
-            if callable(get_base_kernel):
-                try:
-                    prepare_kernel = get_base_kernel()
-                except Exception:
-                    prepare_kernel = self.integral_knl
-
-        prepare = getattr(prepare_kernel, "prepare_loopy_kernel", None)
-        if prepare is None:
-            return loopy_knl
-
-        return prepare(loopy_knl)
+        knl = self._effective_loopy_kernel()
+        prepare = getattr(knl, "prepare_loopy_kernel", None) if knl is not None else None
+        return loopy_knl if prepare is None else prepare(loopy_knl)
 
     def _extract_integral_kernel_runtime_kwargs(self, kwargs):
         get_args = getattr(self.integral_knl, "get_args", None) if self.integral_knl is not None else None
@@ -2349,19 +2223,7 @@ class NearFieldInteractionTable:
         t_scatter_end = time.perf_counter()
         self._progress_step()
 
-        # Keep table data symmetry-reduced to minimize cache/storage size.
-        # Call progress step for the legacy "symmetry fill" stage even though
-        # propagation is intentionally disabled.
-        t_symmetry_fill_start = time.perf_counter()
-        t_symmetry_fill_end = t_symmetry_fill_start
         self._progress_step()
-
-        # Recorded here, on completion, and not only by the routing
-        # dispatcher: this method is public and callers use it directly, so
-        # a table it finished would otherwise report "unknown" and lose the
-        # provenance from its serialized payload.  The dispatcher still
-        # records it up front so a fallback can overwrite it with
-        # "scalar-fallback" after a failed attempt.
         self._record_build_routing("batched")
         self.is_built = True
 
@@ -2370,58 +2232,27 @@ class NearFieldInteractionTable:
             "invariant_info_s": t_invariant_end - t_invariant_start,
             "quadrature_s": t_quadrature_end - t_quadrature_start,
             "scatter_s": t_scatter_end - t_scatter_start,
-            "symmetry_fill_s": t_symmetry_fill_end - t_symmetry_fill_start,
+            "symmetry_fill_s": 0.0,
             "total_s": t_total_end - t_total_start,
             "n_entries": int(n_entries),
         }
 
-    def _build_normalizer_table_fast_gauss_legendre(self, pb=None):
-        if self.dim != 2:
-            return False
-
-        ref_nodes, ref_weights = np.polynomial.legendre.leggauss(self.quad_order)
-        expected_nodes = 0.5 * self.source_box_extent * (ref_nodes + 1.0)
-
-        axis_nodes = np.array(
-            [p[self.dim - 1] for p in self.q_points[: self.quad_order]],
-            dtype=np.float64,
-        )
-        node_tol = 1024 * np.finfo(np.float64).eps * max(1.0, self.source_box_extent)
-        if not np.allclose(axis_nodes, expected_nodes, atol=node_tol, rtol=0.0):
-            return False
-
-        axis_weights = (0.5 * self.source_box_extent * ref_weights).astype(self.dtype)
-        self.mode_normalizers[:] = np.multiply.outer(
-            axis_weights, axis_weights
-        ).reshape(-1)
-
-        if pb is not None:
-            pb.progress(self.n_q_points)
-
-        return True
-
     def build_normalizer_table(self, pool=None, pb=None):
         """Build mode integrals on ``[0, source_box_extent]**2`` for 2D log-scaled kernels."""
         assert self.dim == 2
-
-        if self._build_normalizer_table_fast_gauss_legendre(pb=pb):
-            return
-
         ref_nodes, ref_weights = np.polynomial.legendre.leggauss(self.quad_order)
         pts = 0.5 * self.source_box_extent * (ref_nodes + 1.0)
         wts = 0.5 * self.source_box_extent * ref_weights
-        xi = np.asarray(
-            [p[self.dim - 1] for p in self.q_points[: self.quad_order]],
-            dtype=np.float64,
-        )
-        bary_w = barycentric_lagrange_weights(xi)
-        w1d = np.array(
-            [
-                np.dot(wts, evaluate_lagrange_basis_1d(xi, k, pts, weights=bary_w))
-                for k in range(self.quad_order)
-            ],
-            dtype=self.dtype,
-        )
+        xi = np.asarray([p[1] for p in self.q_points[: self.quad_order]], dtype=np.float64)
+        node_tol = 1024 * np.finfo(np.float64).eps * max(1.0, self.source_box_extent)
+        if np.allclose(xi, pts, atol=node_tol, rtol=0.0):
+            w1d = wts.astype(self.dtype)
+        else:
+            bary_w = barycentric_lagrange_weights(xi)
+            w1d = np.array(
+                [np.dot(wts, evaluate_lagrange_basis_1d(xi, k, pts, weights=bary_w)) for k in range(self.quad_order)],
+                dtype=self.dtype,
+            )
         self.mode_normalizers[:] = np.multiply.outer(w1d, w1d).reshape(-1)
         if pb is not None:
             pb.progress(self.n_q_points)
@@ -2430,35 +2261,6 @@ class NearFieldInteractionTable:
         if self.pb is not None and nsteps > 0:
             self.pb.progress(nsteps)
 
-    def _make_duffy_build_config(
-        self,
-        radial_rule,
-        regular_quad_order,
-        radial_quad_order,
-        mp_dps,
-        auto_tune_orders,
-        auto_tune_samples,
-        auto_tune_floor_factor,
-        auto_tune_candidates,
-        kwargs,
-    ):
-        legacy_kwargs = dict(kwargs)
-        if "deg_theta" in legacy_kwargs:
-            legacy_deg_theta = legacy_kwargs.pop("deg_theta")
-            if legacy_deg_theta is not None:
-                regular_quad_order = legacy_deg_theta
-
-        return DuffyBuildConfig(
-            radial_rule=radial_rule,
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-            mp_dps=mp_dps,
-            auto_tune_orders=auto_tune_orders,
-            auto_tune_samples=auto_tune_samples,
-            auto_tune_floor_factor=auto_tune_floor_factor,
-            auto_tune_candidates=auto_tune_candidates,
-        )
-
     def _resolve_duffy_build_config(self, build_config, queue, kernel_kwargs=None):
         if build_config.auto_tune_orders or build_config.auto_tune_candidates is not None:
             raise ValueError(
@@ -2466,45 +2268,16 @@ class NearFieldInteractionTable:
                 "has been removed; pass explicit regular_quad_order and radial_quad_order "
                 "(or 'auto' for dimension-based defaults)."
             )
-        regular_quad_order = build_config.regular_quad_order
-        radial_quad_order = build_config.radial_quad_order
-
-        auto_requested = (
-            _is_auto_quad_order(regular_quad_order)
-            or _is_auto_quad_order(radial_quad_order)
-        )
-        if auto_requested:
-            default_reg = 2 if self.dim == 1 else (16 if self.dim == 3 else 20)
-            default_rad = 41 if self.dim == 1 else 61
-            regular_quad_order = (
-                default_reg
-                if _is_auto_quad_order(regular_quad_order)
-                else int(regular_quad_order)
-            )
-            radial_quad_order = (
-                default_rad
-                if _is_auto_quad_order(radial_quad_order)
-                else int(radial_quad_order)
-            )
-        else:
-            regular_quad_order = int(regular_quad_order)
-            radial_quad_order = int(radial_quad_order)
+        default_reg = 2 if self.dim == 1 else (16 if self.dim == 3 else 20)
+        default_rad = 41 if self.dim == 1 else 61
+        reg = default_reg if _is_auto_quad_order(build_config.regular_quad_order) else int(build_config.regular_quad_order)
+        rad = default_rad if _is_auto_quad_order(build_config.radial_quad_order) else int(build_config.radial_quad_order)
         self.last_duffy_order_selection = {
             "auto_tuned": False,
-            "selected_regular_quad_order": regular_quad_order,
-            "selected_radial_quad_order": radial_quad_order,
+            "selected_regular_quad_order": reg,
+            "selected_radial_quad_order": rad,
         }
-
-        return DuffyBuildConfig(
-            radial_rule=build_config.radial_rule,
-            regular_quad_order=regular_quad_order,
-            radial_quad_order=radial_quad_order,
-            mp_dps=build_config.mp_dps,
-            auto_tune_orders=build_config.auto_tune_orders,
-            auto_tune_samples=build_config.auto_tune_samples,
-            auto_tune_floor_factor=build_config.auto_tune_floor_factor,
-            auto_tune_candidates=build_config.auto_tune_candidates,
-        )
+        return dataclass_replace(build_config, regular_quad_order=reg, radial_quad_order=rad)
 
     def _build_table_via_duffy_radial_scalar(
         self,
@@ -2593,24 +2366,25 @@ class NearFieldInteractionTable:
         auto_tune_candidates=None,
         **kwargs,
     ):
+        """Populate this table via batched or scalar Duffy-radial quadrature."""
         _require_integrable_duffy_kernel(self.integral_knl)
+        legacy_deg_theta = kwargs.get("deg_theta")
         if build_config is None:
-            build_config = self._make_duffy_build_config(
-                radial_rule, regular_quad_order, radial_quad_order, mp_dps,
-                auto_tune_orders, auto_tune_samples, auto_tune_floor_factor,
-                auto_tune_candidates, kwargs,
+            build_config = DuffyBuildConfig(
+                radial_rule=radial_rule,
+                regular_quad_order=legacy_deg_theta if legacy_deg_theta is not None else regular_quad_order,
+                radial_quad_order=radial_quad_order,
+                mp_dps=mp_dps,
+                auto_tune_orders=auto_tune_orders,
+                auto_tune_samples=auto_tune_samples,
+                auto_tune_floor_factor=auto_tune_floor_factor,
+                auto_tune_candidates=auto_tune_candidates,
             )
         else:
             if not isinstance(build_config, DuffyBuildConfig):
                 raise TypeError("build_config must be a DuffyBuildConfig")
-            if kwargs:
-                build_config = self._make_duffy_build_config(
-                    build_config.radial_rule, build_config.regular_quad_order,
-                    build_config.radial_quad_order, build_config.mp_dps,
-                    build_config.auto_tune_orders, build_config.auto_tune_samples,
-                    build_config.auto_tune_floor_factor, build_config.auto_tune_candidates,
-                    kwargs,
-                )
+            if legacy_deg_theta is not None:
+                build_config = dataclass_replace(build_config, regular_quad_order=legacy_deg_theta)
 
         if queue is not None and cl_ctx is not None and getattr(queue, "context", cl_ctx) != cl_ctx:
             raise ValueError("queue context does not match cl_ctx")
