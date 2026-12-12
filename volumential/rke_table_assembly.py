@@ -173,24 +173,28 @@ def _normalized_windowed_profiles_all(
     import scipy.special as sps
 
     r_arr = np.asarray(r, dtype=np.float64)
-    x = np.maximum((r_arr * r_arr) / (4.0 * window_scale), 1.0e-300)
-    out = np.empty((p_star, *r_arr.shape), dtype=np.float64)
+    orig_shape = r_arr.shape
+    r_flat = r_arr.ravel()
+    x = np.maximum((r_flat * r_flat) / (4.0 * window_scale), 1.0e-300)
+    out = np.empty((p_star, r_flat.size), dtype=np.float64)
 
     if dim == 2:
         for m in range(p_star):
             out[m] = 0.5 * sps.expn(m + 1, x)
-        return out
+        return out.reshape((p_star, *orig_shape))
 
     # 3D: z_0 = sqrt(pi) * erfc(sqrt(x)) / sqrt(x)
     # Small x <= 1: upward recurrence z_m = (exp(-x) - x * z_{m-1}) / (m - 0.5)
-    # Large x > 1: CF at m = p_star - 1, then exact downward recurrence
-    #              z_{m-1} = (exp(-x) - (m - 0.5) * z_m) / x
+    # Large x > 1: bidirectional Olver/Miller stability from crossover
+    #   m_star = clip(floor(x - 0.5), 1, p_star - 1): evaluate CF at m_star,
+    #   step downward for m < m_star ((m-0.5)/x <= 1) and upward for m > m_star
+    #   (x/(m+0.5) < 1) so every recurrence step is strictly contractive.
     scale = (window_scale**-0.5) / (2.0 * np.sqrt(np.pi))
     sqrt_x = np.sqrt(x)
     z0 = np.sqrt(np.pi) * sps.erfc(sqrt_x) / sqrt_x
     out[0] = scale * z0
     if p_star == 1:
-        return out
+        return out.reshape((p_star, *orig_shape))
 
     large = x > 1.0
     small = ~large
@@ -200,16 +204,27 @@ def _normalized_windowed_profiles_all(
         cur = z0[small]
         for m in range(1, p_star):
             cur = (ex_s - xs * cur) / (m - 0.5)
-            out[m][small] = scale * cur
+            out[m, small] = scale * cur
     if np.any(large):
-        xl = x[large]
+        large_idx = np.flatnonzero(large)
+        xl = x[large_idx]
         ex_l = np.exp(-xl)
-        cur = _generalized_exponential_integral_cf(p_star - 0.5, xl)
-        out[p_star - 1][large] = scale * cur
-        for m in range(p_star - 1, 1, -1):
-            cur = (ex_l - (m - 0.5) * cur) / xl
-            out[m - 1][large] = scale * cur
-    return out
+        m_stars = np.clip(np.floor(xl - 0.5).astype(np.int64), 1, p_star - 1)
+        for ms in np.unique(m_stars):
+            sub = m_stars == ms
+            sub_idx = large_idx[sub]
+            xm, exm = xl[sub], ex_l[sub]
+            cur0 = _generalized_exponential_integral_cf(float(ms) + 0.5, xm)
+            out[ms, sub_idx] = scale * cur0
+            cur = cur0
+            for m in range(int(ms), 1, -1):
+                cur = (exm - (m - 0.5) * cur) / xm
+                out[m - 1, sub_idx] = scale * cur
+            cur = cur0
+            for m in range(int(ms), p_star - 1):
+                cur = (exm - xm * cur) / (m + 0.5)
+                out[m + 1, sub_idx] = scale * cur
+    return out.reshape((p_star, *orig_shape))
 
 
 def windowed_channel_profile(
@@ -482,15 +497,17 @@ def _build_radial_ppoly(
     r_max: float,
     r_cut: float,
     *,
-    deg: int = 10,
+    deg: int = 12,
     tol: float = 1.0e-14,
-):
-    """Build a Cython-accelerated adaptive piecewise polynomial for 1D radial *fn*."""
-    from scipy.interpolate import PPoly
+) -> _RadialProfile:
+    """Build an adaptive piecewise Chebyshev interpolant of 1D radial *fn*.
 
+    Evaluates directly in the Chebyshev basis via Clenshaw's recurrence (no
+    monomial Vandermonde conversion), so the Chebyshev tail check certifies the
+    actual evaluated polynomial to *tol*.
+    """
     k = np.arange(deg + 1)
-    u_nodes = 0.5 * (1.0 + np.cos(np.pi * k / deg))
-    v_inv = np.linalg.inv(np.vander(u_nodes, N=deg + 1, increasing=False))
+    t_nodes = np.cos(np.pi * k / deg)
     c_mat = np.cos(np.outer(k, k) * np.pi / deg)
     w_dct = np.full(deg + 1, 2.0 / deg)
     w_dct[0] = 1.0 / deg
@@ -508,35 +525,52 @@ def _build_radial_ppoly(
         edges = list(np.linspace(r_lo, r_hi, 13))
     work = [(edges[i], edges[i + 1]) for i in range(len(edges) - 1)]
     done: list[tuple[float, float, np.ndarray]] = []
-    for _ in range(8):
+    for _ in range(10):
         if not work:
             break
         pa_arr = np.array([p[0] for p in work], dtype=np.float64)
         pb_arr = np.array([p[1] for p in work], dtype=np.float64)
-        pts = pa_arr[:, None] + (pb_arr - pa_arr)[:, None] * u_nodes[None, :]
+        pts = 0.5 * (pa_arr + pb_arr)[:, None] + 0.5 * (pb_arr - pa_arr)[:, None] * t_nodes[None, :]
         vals = np.asarray(fn(pts.ravel())).reshape(len(work), deg + 1)
         cheb_c = vals @ t_mat.T
         next_work = []
         for idx, (pa, pb) in enumerate(work):
             c = cheb_c[idx]
             scale = max(float(np.max(np.abs(c))), 1.0e-30)
-            if float(np.max(np.abs(c[-2:]))) > tol * scale and (pb - pa) > 1.0e-4:
+            if float(np.max(np.abs(c[-2:]))) > tol * scale and (pb - pa) > 1.0e-6:
                 mid = 0.5 * (pa + pb)
                 next_work.append((pa, mid))
                 next_work.append((mid, pb))
             else:
-                done.append((pa, pb, vals[idx]))
+                done.append((pa, pb, c))
         work = next_work
     for pa, pb in work:
-        done.append((pa, pb, np.asarray(fn(pa + (pb - pa) * u_nodes))))
+        pts = 0.5 * (pa + pb) + 0.5 * (pb - pa) * t_nodes
+        done.append((pa, pb, np.asarray(fn(pts)) @ t_mat.T))
     done.sort(key=lambda item: item[0])
     ea = np.array([d[0] for d in done], dtype=np.float64)
     eb = np.array([d[1] for d in done], dtype=np.float64)
-    h = eb - ea
-    vals_all = np.stack([d[2] for d in done], axis=0)
-    c_u = vals_all @ v_inv.T
-    powers = h[:, None] ** np.arange(deg, -1, -1)[None, :]
-    return PPoly((c_u / powers).T, np.concatenate([ea, [eb[-1]]]))
+    mid2 = ea + eb
+    inv_h = 1.0 / (eb - ea)
+    coeffs = np.ascontiguousarray(np.stack([d[2] for d in done], axis=0))
+    n_panels = len(done)
+
+    def _eval(r):
+        r_arr = np.asarray(r, dtype=np.float64)
+        r_flat = r_arr.ravel()
+        idx = np.clip(np.searchsorted(ea, r_flat, side="right") - 1, 0, n_panels - 1)
+        u = (2.0 * r_flat - mid2[idx]) * inv_h[idx]
+        two_u = 2.0 * u
+        b1 = np.zeros(r_flat.size, dtype=coeffs.dtype)
+        b2 = np.zeros(r_flat.size, dtype=coeffs.dtype)
+        for j in range(deg, 0, -1):
+            b0 = two_u * b1 - b2 + coeffs[idx, j]
+            b2 = b1
+            b1 = b0
+        res = u * b1 - b2 + coeffs[idx, 0]
+        return res.reshape(r_arr.shape)
+
+    return _eval
 
 
 def _smooth_remainder_entry_values(
@@ -708,6 +742,8 @@ def _finalize_assembled_table(
         precomputed_q_points=base.q_points * scale,
         progress_bar=False,
     )
+    tbl.kernel_type = None
+    tbl.kernel_func = None
     tbl.source_box_level = int(source_box_level)
     tbl.set_reduced_table_data(entry_ids, np.asarray(values, dtype=result_dtype))
     tbl.build_routing = None
@@ -717,23 +753,24 @@ def _finalize_assembled_table(
     return tbl
 
 
-def _real_parameter_kernel(
-    dim: int, kernel_type: str, parameter: float
+def _real_parameter_unit_kernel(
+    dim: int, kernel_type: str, theta: float
 ) -> tuple[complex, Any, _RadialProfile]:
+    """Return ``(zeta_unit, result_dtype, unit_kernel_radial)`` on ``[0, 1]^d``."""
     import scipy.special as sps
 
     if kernel_type == "Yukawa":
-        zeta = complex(parameter * parameter)
+        zeta_unit = complex(theta * theta)
         result_dtype = np.float64
         if dim == 2:
-            return zeta, result_dtype, lambda r: sps.k0(parameter * np.asarray(r)) / (2.0 * np.pi)
-        return zeta, result_dtype, lambda r: np.exp(-parameter * np.asarray(r)) / (4.0 * np.pi * np.asarray(r))
+            return zeta_unit, result_dtype, lambda r: sps.k0(theta * np.asarray(r)) / (2.0 * np.pi)
+        return zeta_unit, result_dtype, lambda r: np.exp(-theta * np.asarray(r)) / (4.0 * np.pi * np.asarray(r))
     if kernel_type == "Helmholtz":
-        zeta = complex(-(parameter * parameter))
+        zeta_unit = complex(-(theta * theta))
         result_dtype = np.complex128
         if dim == 2:
-            return zeta, result_dtype, lambda r: 0.25j * sps.hankel1(0, parameter * np.asarray(r))
-        return zeta, result_dtype, lambda r: np.exp(1j * parameter * np.asarray(r)) / (4.0 * np.pi * np.asarray(r))
+            return zeta_unit, result_dtype, lambda r: 0.25j * sps.hankel1(0, theta * np.asarray(r))
+        return zeta_unit, result_dtype, lambda r: np.exp(1j * theta * np.asarray(r)) / (4.0 * np.pi * np.asarray(r))
     raise NotImplementedError("windowed RKE assembly supports Helmholtz and Yukawa")
 
 
@@ -751,13 +788,14 @@ def damped_kernel_radial(dim: int, zeta: complex) -> _RadialProfile:
     return lambda r: np.exp(-decay * np.asarray(r)) / (4.0 * np.pi * np.asarray(r))
 
 
-def _assemble_windowed_for_zeta(
-    cache_path: str | Path,
+def _assemble_windowed_unit(
+    cache_path: str | pathlib.Path,
     dim: int,
     q_order: int,
-    zeta: complex,
-    kernel_radial: _RadialProfile,
+    zeta_unit: complex,
+    unit_kernel_radial: _RadialProfile,
     *,
+    physical_zeta: complex | None = None,
     source_box_level: int = 0,
     root_extent: float = 2.0,
     window_theta: float = 16.0,
@@ -767,7 +805,7 @@ def _assemble_windowed_for_zeta(
     force_channel_recompute: bool = False,
     heat_order: int = 16,
     result_dtype: Any = np.complex128,
-) -> _AssemblyResult:
+) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     dim, q_order = _require_dim_q_order(dim, q_order)
     source_box_level = _require_integer("source_box_level", source_box_level, minimum=0)
     p_star = _require_integer("p_star", p_star, minimum=1)
@@ -775,15 +813,15 @@ def _assemble_windowed_for_zeta(
         smooth_quad_order = _require_integer("smooth_quad_order", smooth_quad_order, minimum=1)
     window_theta = _require_finite_positive("window_theta", window_theta)
     max_condition = _require_finite_positive("max_condition", max_condition)
-    zeta = complex(zeta)
-    if not (np.isfinite(zeta.real) and np.isfinite(zeta.imag)) or zeta == 0.0:
+    zeta_unit = complex(zeta_unit)
+    if not (np.isfinite(zeta_unit.real) and np.isfinite(zeta_unit.imag)) or zeta_unit == 0.0:
         raise ValueError("zeta must be finite and nonzero")
 
     box_extent = _require_finite_positive(
         "box_extent", float(root_extent) * 0.5**source_box_level
     )
     window_scale = (box_extent / window_theta) ** 2
-    theta_abs = float(np.sqrt(abs(zeta)) * box_extent)
+    theta_abs = float(np.sqrt(abs(zeta_unit)))
     if theta_abs > window_theta * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
         raise RKEWindowCoverageError(
             f"local parameter |zeta|**0.5 * b = {theta_abs:g} exceeds window_theta = {window_theta:g}"
@@ -801,12 +839,7 @@ def _assemble_windowed_for_zeta(
         window_theta=window_theta, p_star=p_star, heat_order=heat_order,
         force_recompute=force_channel_recompute,
     )
-    zeta_unit = zeta * (box_extent * box_extent)
     window_scale_unit = 1.0 / (window_theta * window_theta)
-    dim_scale = box_extent ** (dim - 2)
-
-    def unit_kernel_radial(r_hat):
-        return dim_scale * np.asarray(kernel_radial(box_extent * np.asarray(r_hat)))
 
     prefactor = 1.0 / (2.0 * np.pi) if dim == 2 else 1.0 / (4.0 * np.pi)
     coefficients = _windowed_coefficients(zeta_unit * window_scale_unit, p_star)
@@ -862,12 +895,15 @@ def _assemble_windowed_for_zeta(
         source_box_extent=box_extent,
         source_box_level=source_box_level,
     )
+    diag_zeta = physical_zeta if physical_zeta is not None else (
+        zeta_unit / area_scale if area_scale > 0.0 else complex("nan")
+    )
     cert = {
         "kernel_type": None,
         "parameter": None,
-        "zeta": repr(zeta),
-        "zeta_real": float(zeta.real),
-        "zeta_imag": float(zeta.imag),
+        "zeta": repr(diag_zeta),
+        "zeta_real": float(diag_zeta.real),
+        "zeta_imag": float(diag_zeta.imag),
         "theta": theta_abs,
         "dim": dim,
         "q_order": q_order,
@@ -914,17 +950,25 @@ def assemble_windowed_parameterized_table(
     source_box_level = _require_integer("source_box_level", source_box_level, minimum=0)
     window_theta = _require_finite_positive("window_theta", window_theta)
     parameter = _require_finite_positive("parameter", parameter)
-    box_extent = float(root_extent) * 0.5**source_box_level
+    box_extent = _require_finite_positive(
+        "box_extent", float(root_extent) * 0.5**source_box_level
+    )
     theta = parameter * box_extent
     if theta > window_theta * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
         raise RKEWindowCoverageError(
             f"local parameter theta = {theta:g} exceeds window_theta = {window_theta:g}"
         )
-    zeta, result_dtype, kernel_radial = _real_parameter_kernel(
-        dim, kernel_type, parameter
+    zeta_unit, result_dtype, unit_kernel_radial = _real_parameter_unit_kernel(
+        dim, kernel_type, theta
     )
-    table, cert = _assemble_windowed_for_zeta(
-        cache_path, dim, q_order, zeta, kernel_radial,
+    try:
+        param_sq = parameter * parameter
+        phys_zeta = complex(param_sq if kernel_type == "Yukawa" else -param_sq)
+    except OverflowError:
+        phys_zeta = complex(float("inf") if kernel_type == "Yukawa" else float("-inf"))
+    table, cert = _assemble_windowed_unit(
+        cache_path, dim, q_order, zeta_unit, unit_kernel_radial,
+        physical_zeta=phys_zeta,
         source_box_level=source_box_level, root_extent=root_extent,
         window_theta=window_theta, p_star=p_star,
         smooth_quad_order=smooth_quad_order, max_condition=max_condition,
@@ -953,9 +997,19 @@ def assemble_windowed_damped_table(
     heat_order: int = 16,
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     """Assemble a certified fixed-parameter table at a complex squared frequency ``zeta``."""
-    kernel_radial = damped_kernel_radial(dim, zeta)
-    table, cert = _assemble_windowed_for_zeta(
-        cache_path, dim, q_order, complex(zeta), kernel_radial,
+    dim = _require_dimension(dim)
+    source_box_level = _require_integer("source_box_level", source_box_level, minimum=0)
+    zeta_c = complex(zeta)
+    if not (np.isfinite(zeta_c.real) and np.isfinite(zeta_c.imag)) or zeta_c == 0.0:
+        raise ValueError("zeta must be finite and nonzero")
+    box_extent = _require_finite_positive(
+        "box_extent", float(root_extent) * 0.5**source_box_level
+    )
+    zeta_unit = zeta_c * (box_extent * box_extent)
+    unit_kernel_radial = damped_kernel_radial(dim, zeta_unit)
+    table, cert = _assemble_windowed_unit(
+        cache_path, dim, q_order, zeta_unit, unit_kernel_radial,
+        physical_zeta=zeta_c,
         source_box_level=source_box_level, root_extent=root_extent,
         window_theta=window_theta, p_star=p_star,
         smooth_quad_order=smooth_quad_order, max_condition=max_condition,

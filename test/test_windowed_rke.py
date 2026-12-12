@@ -104,14 +104,20 @@ def test_separable_channels_match_duffy_for_arbitrary_q_and_theta(q_order, windo
         (3, "Yukawa", 0.8, 3),
     ],
 )
-def test_windowed_assembly_accuracy_and_level_scaling(tmp_path, dim, kernel_type, param, q_order):
+def test_windowed_assembly_accuracy_and_level_scaling(
+    tmp_path, monkeypatch, dim, kernel_type, param, q_order
+):
     """Assembled 2D/3D tables match independent quadrature and scale across arbitrary levels."""
+    import volumential.windowed_entry as we_mod
+
     cache = tmp_path / "rke.sqlite"
     tbl, cert = assemble_windowed_parameterized_table(
         cache, dim, kernel_type, q_order, param,
         source_box_level=2, root_extent=1.0,
     )
     assert tbl.is_built
+    assert tbl.kernel_type is None
+    assert tbl.kernel_func is None
     assert abs(tbl.source_box_extent - 0.25) < 1e-15
     assert cert["channel_builder"] == "separable"
 
@@ -135,7 +141,49 @@ def test_windowed_assembly_accuracy_and_level_scaling(tmp_path, dim, kernel_type
     ])
     np.testing.assert_allclose(got_modes, ref_modes, rtol=1e-12, atol=1e-13)
 
-    # Exact box-scaling invariant: T(b/2, 2*param) == (1/4) * T(b, param)
+    # Independent singular self-entry check in 3D via vectorized Duffy radial quadrature
+    if dim == 3 and kernel_type == "Helmholtz":
+        from itertools import permutations, product
+
+        import volumential.singular_integral_2d as squad
+
+        self_case = tbl.case_indices[tbl.case_encode([0, 0, 0])]
+        src_mode = tbl.get_mode(1)
+        tgt = tbl.find_target_point(0, self_case)
+        reg_u, reg_w = squad._duffy_regular_nodes_weights(2, 20)
+        rho, rho_w = squad._duffy_radial_nodes_weights("tanh-sinh-fast", 61, 50)
+        u0 = np.broadcast_to(rho[None, :], (len(reg_w), len(rho))).ravel()
+        u1 = (rho[None, :] * reg_u[:, 0:1]).ravel()
+        u2 = (rho[None, :] * reg_u[:, 0:1] * reg_u[:, 1:2]).ravel()
+        jac = (
+            (rho[None, :] ** 2) * reg_u[:, 0:1] * reg_w[:, None] * rho_w[None, :]
+        ).ravel()
+        u_ord = (u0, u1, u2)
+        h = tbl.source_box_extent
+        duffy_ref = 0.0j
+        for signs in product((-1.0, 1.0), repeat=3):
+            lens = [tgt[ax] if signs[ax] < 0 else h - tgt[ax] for ax in range(3)]
+            if any(length <= 0.0 for length in lens):
+                continue
+            vol_jac = jac * (lens[0] * lens[1] * lens[2])
+            for perm in permutations(range(3)):
+                coords = [None, None, None]
+                for k_ax, ax in enumerate(perm):
+                    coords[ax] = tgt[ax] + signs[ax] * lens[ax] * u_ord[k_ax]
+                r = np.sqrt(
+                    (coords[0] - tgt[0]) ** 2
+                    + (coords[1] - tgt[1]) ** 2
+                    + (coords[2] - tgt[2]) ** 2
+                )
+                duffy_ref += np.sum(src_mode(*coords) * krad(r) * vol_jac)
+        got_self = tbl.get_entry_data(self_case * tbl.n_pairs + 1 * tbl.n_q_points + 0)
+        np.testing.assert_allclose(got_self, duffy_ref, rtol=1e-11, atol=1e-13)
+
+    # Exact box-scaling invariant AND verify level 3 reuses cached unit-box channels
+    def _forbid_rebuild(*args, **kwargs):
+        raise AssertionError("expected unit-box channel cache hit on level 3")
+
+    monkeypatch.setattr(we_mod, "separable_windowed_channel_family_batch", _forbid_rebuild)
     tbl_half, _ = assemble_windowed_parameterized_table(
         cache, dim, kernel_type, q_order, 2.0 * param,
         source_box_level=3, root_extent=1.0,
@@ -182,7 +230,7 @@ def test_channel_cache_corruption_recovery_and_manager_registration(tmp_path):
     ch = get_windowed_channel_table(cache, 2, 3, m=0)
     assert ch.is_built
 
-    # Corrupt cached npz payload and verify transparent rebuild
+    # Corrupt cached npz payload and verify transparent rebuild replaces file on disk
     npz_files = list((tmp_path / "reg.sqlite.windowed").glob("*.npz"))
     assert len(npz_files) == 1
     npz_files[0].write_bytes(b"corrupted")
@@ -190,6 +238,13 @@ def test_channel_cache_corruption_recovery_and_manager_registration(tmp_path):
     np.testing.assert_allclose(
         ch2.get_reduced_table_data()[1], ch.get_reduced_table_data()[1], rtol=0.0, atol=0.0
     )
+    with np.load(npz_files[0], allow_pickle=False) as recovered:
+        np.testing.assert_allclose(
+            recovered["channel_data"][0],
+            ch.get_entry_data_for_full_indices(recovered["entry_ids"]),
+            rtol=0.0,
+            atol=0.0,
+        )
 
     # Register assembled Helmholtz table in NearFieldInteractionTableManager
     from sumpy.kernel import HelmholtzKernel
@@ -215,20 +270,24 @@ def test_channel_cache_corruption_recovery_and_manager_registration(tmp_path):
         )
 
 
-def test_windowed_rke_end_to_end_2d_helmholtz_fmm(ctx_factory, tmp_path):
+def test_windowed_rke_end_to_end_2d_helmholtz_fmm(tmp_path):
     """Windowed RKE table plugs directly into FPNDExpansionWrangler and satisfies Helmholtz PDE."""
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import HelmholtzKernel
     from sumpy.point_calculus import CalculusPatch
 
     import volumential.meshgen as mg
+    try:
+        from _opencl_test_utils import create_fp64_context_or_skip
+    except ImportError:
+        from test._opencl_test_utils import create_fp64_context_or_skip
     from volumential.volume_fmm import drive_volume_fmm, interpolate_volume_potential
     from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
 
-    ctx = ctx_factory()
+    ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
     q_order, nlevels, k = 5, 3, 3.0
 
@@ -273,3 +332,70 @@ def test_windowed_rke_end_to_end_2d_helmholtz_fmm(ctx_factory, tmp_path):
     residual = -patch.laplace(u_patch) - (k**2) * u_patch - rhs
     rel_res = np.linalg.norm(residual) / np.linalg.norm(rhs)
     assert rel_res < 1e-2
+
+
+def test_windowed_rke_edge_cases_and_guards(tmp_path):
+    """Edge cases: Lagrange weight validation, scalar 3D profiles, high p_star,
+    extreme parameter/extent scaling, narrow windows, exact target deduplication,
+    and rejection of Laplace proxy tables on Helmholtz wranglers."""
+    from volumential.lagrange import evaluate_lagrange_basis_1d_all
+    from volumential.rke_table_assembly import (
+        _generalized_exponential_integral_cf,
+        _normalized_windowed_profiles_all,
+        windowed_channel_profile,
+    )
+
+    with pytest.raises(ValueError, match="weights"):
+        evaluate_lagrange_basis_1d_all([0.0, 1.0], 0.5, weights=[1.0])
+
+    # Scalar 3D radial profile & high p_star stability at x = 1.01
+    val_scalar = windowed_channel_profile(3, 1, 1.0)(1.0)
+    assert np.isfinite(val_scalar) and isinstance(val_scalar, float)
+    r_test = np.sqrt(4.0 * 1.01)
+    psi = _normalized_windowed_profiles_all(3, 25, r_test, 1.0)
+    ref_m1 = (1.0 / (2.0 * np.sqrt(np.pi))) * _generalized_exponential_integral_cf(1.5, np.array([1.01]))[0]
+    np.testing.assert_allclose(psi[1], ref_m1, rtol=1e-13)
+
+    # Extreme physical parameter/extent whose unit product parameter * b = 1 is well-posed
+    tbl_ext, _ = assemble_windowed_parameterized_table(
+        tmp_path / "ext.sqlite", 2, "Yukawa", 2, 1.0e155, root_extent=1.0e-155,
+    )
+    assert tbl_ext.is_built and tbl_ext.kernel_type is None
+
+    # Narrow Gaussian window at q=7 stays accurate in relative coordinates
+    ch_narrow, _ = separable_windowed_channel_entries(
+        (0.5, 0.5), dim=2, q_order=7, source_box_extent=1.0, window_theta=1.0e20, p_star=1,
+    )
+    np.testing.assert_allclose(np.sum(ch_narrow[0]), 2.0 * np.pi * 1.0e-40, rtol=1e-10)
+
+    # Overflow guard for huge h / theta
+    with pytest.raises(ValueError, match="window scale"):
+        separable_windowed_channel_entries(
+            (0.5, 0.5), dim=2, q_order=3, source_box_extent=1.0, window_theta=1.0e-160, p_star=1,
+        )
+
+    # Distinct nearby targets are not merged in public batch API
+    batch = separable_windowed_channel_family_batch(
+        np.array([[0.0, 0.5], [4.0e-14, 0.5]]),
+        dim=2, q_order=3, source_box_extent=1.0, window_theta=1.0e14, p_star=1,
+    )
+    assert np.sum(batch[1, 0]) > 1.5 * np.sum(batch[0, 0])
+
+    # Legacy Laplace proxy table rejected for scalar Helmholtz wrangler
+    from sumpy.kernel import HelmholtzKernel, LaplaceKernel
+    from volumential.mixed_laplace import assemble_mixed_screened_tables_for_wrangler
+    from volumential.nearfield_potential_table import NearFieldInteractionTable
+
+    lap_tbl = NearFieldInteractionTable(
+        2, dim=2, sumpy_kernel=LaplaceKernel(2), derive_kernel_func=False, progress_bar=False
+    )
+    lap_tbl.kernel_type = "log"
+    hknl = HelmholtzKernel(2)
+
+    class _FakeWrangler:
+        class tree_indep:
+            target_kernels = [hknl]
+        near_field_table = {repr(hknl): [lap_tbl]}
+
+    with pytest.raises(ValueError, match="Laplace proxy"):
+        assemble_mixed_screened_tables_for_wrangler(_FakeWrangler(), {}, {"k": 2.0})

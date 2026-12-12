@@ -108,13 +108,15 @@ def evaluate_lagrange_basis_1d_all(
     """
     nodes_arr = np.asarray(nodes, dtype=np.float64)
     q = nodes_arr.size
+    if weights is None:
+        w = barycentric_lagrange_weights(nodes_arr) if q > 1 else np.ones(1, dtype=np.float64)
+    else:
+        w = np.asarray(weights, dtype=np.float64)
+        if w.shape != nodes_arr.shape:
+            raise ValueError("weights must have the same shape as nodes")
     if q == 1:
         x_arr = np.asarray(x, dtype=np.float64)
         return np.ones((1, *x_arr.shape), dtype=np.float64)
-    if weights is None:
-        w = barycentric_lagrange_weights(nodes_arr)
-    else:
-        w = np.asarray(weights, dtype=np.float64)
 
     x_arr = np.asarray(x, dtype=np.float64)
     flat_diffs = (x_arr[..., np.newaxis] - nodes_arr).reshape(-1, q)

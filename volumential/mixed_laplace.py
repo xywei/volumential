@@ -245,7 +245,7 @@ def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, p
     from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
 
     outputs = wrangler.tree_indep.target_kernels
-    if not all(
+    is_mixed_screened = all(
         isinstance(k, AxisTargetDerivative)
         and k.dim == 2
         and isinstance(k.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
@@ -253,7 +253,31 @@ def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, p
         and getattr(wrangler.near_field_table[repr(k)][0], "integral_knl", None)
         == k.replace_base_kernel(LaplaceKernel(2))
         for k in outputs
-    ):
+    )
+    if not is_mixed_screened:
+        # Reject legacy Laplace proxy tables supplied for Helmholtz/Yukawa solves
+        # when no mixed-derivative conversion runs, so callers cannot silently
+        # evaluate Laplace near-field entries for a screened solve.
+        for k in outputs:
+            base = k.get_base_kernel() if hasattr(k, "get_base_kernel") else k
+            if not isinstance(base, (HelmholtzKernel, YukawaKernel)):
+                continue
+            for tbl in wrangler.near_field_table.get(repr(k), ()):
+                tbl_knl = getattr(tbl, "integral_knl", None)
+                tbl_base = (
+                    tbl_knl.get_base_kernel()
+                    if tbl_knl is not None and hasattr(tbl_knl, "get_base_kernel")
+                    else tbl_knl
+                )
+                if isinstance(tbl_base, LaplaceKernel) or getattr(tbl, "kernel_type", None) in (
+                    "log",
+                    "inv_power",
+                ):
+                    raise ValueError(
+                        f"Laplace proxy near-field table cannot be used for {base!r}; "
+                        "supply physical per-level screened tables (for example via "
+                        "volumential.rke_table_assembly.assemble_windowed_parameterized_table)."
+                    )
         return None
 
     source_boxes = wrangler.traversal.source_boxes.get(wrangler.queue)

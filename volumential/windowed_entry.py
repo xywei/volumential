@@ -76,16 +76,18 @@ def _gaussian_cardinals_quadrature(nodes, bary_w, target, v, bounds):
     """Unconditionally stable clipped 1D Gauss-Legendre integration for any q >= 1.
 
     Integrates ``L_i(y) * exp(-((y - target) / (2v))**2) / v`` over
-    ``[bounds[0], bounds[1]]`` by clipping to ``[target - 13v, target + 13v]``
-    (outside which the Gaussian is < 5e-19) and splitting at *target* if
-    *target* lies inside the clipped interval.
+    ``[bounds[0], bounds[1]]`` in target-relative coordinates
+    ``delta = y - target`` clipped to ``[-13v, +13v]`` (outside which the
+    Gaussian is < 5e-19), splitting at ``delta = 0`` if *target* lies inside
+    the interval. Working in relative coordinates preserves full precision even
+    when ``v << |target|`` (e.g. ``window_theta = 1e20``).
     """
     q = len(nodes)
     lo_b, hi_b = float(bounds[0]), float(bounds[1])
     cut = 13.0 * v
-    lo = np.maximum(lo_b, target - cut)
-    hi = np.minimum(hi_b, target + cut)
-    active = hi > lo
+    d_lo = np.maximum(lo_b - target, -cut)
+    d_hi = np.minimum(hi_b - target, cut)
+    active = d_hi > d_lo
     out = np.zeros((q, v.size), dtype=np.float64)
     if not np.any(active):
         return out
@@ -95,32 +97,33 @@ def _gaussian_cardinals_quadrature(nodes, bary_w, target, v, bounds):
     n_gl = max(28, q + 22)
     gl_x, gl_w = _gl_rule(n_gl)
 
-    def _integrate_panel(p_lo, p_hi, v_sub):
-        half = 0.5 * (p_hi - p_lo)
-        mid = 0.5 * (p_hi + p_lo)
-        # y shape: (n_sub, n_gl)
-        y = mid[:, None] + half[:, None] * gl_x[None, :]
-        z = (y - target) / (2.0 * v_sub[:, None])
+    def _integrate_panel(p_dlo, p_dhi, v_sub):
+        half = 0.5 * (p_dhi - p_dlo)
+        mid = 0.5 * (p_dhi + p_dlo)
+        # delta = y - target, shape: (n_sub, n_gl)
+        delta = mid[:, None] + half[:, None] * gl_x[None, :]
+        z = delta / (2.0 * v_sub[:, None])
         gauss_w = (np.exp(-z * z) / v_sub[:, None]) * (half[:, None] * gl_w[None, :])
-        # L shape: (q, n_sub, n_gl)
+        # Only shift back to source coordinates when evaluating the smooth basis
+        y = target + delta
         basis = evaluate_lagrange_basis_1d_all(nodes, y, weights=bary_w)
         return np.einsum("qsg,sg->qs", basis, gauss_w)
 
     idx = np.flatnonzero(active)
-    lo_a, hi_a, v_a = lo[idx], hi[idx], v[idx]
+    lo_a, hi_a, v_a = d_lo[idx], d_hi[idx], v[idx]
     if lo_b < target < hi_b:
-        # Split at target for maximum resolution on both sides
-        left_mask = target > lo_a
-        right_mask = hi_a > target
+        # Split at delta = 0 for maximum resolution on both sides
+        left_mask = lo_a < 0.0
+        right_mask = hi_a > 0.0
         if np.any(left_mask):
             li = idx[left_mask]
             out[:, li] += _integrate_panel(
-                lo_a[left_mask], np.minimum(hi_a[left_mask], target), v_a[left_mask]
+                lo_a[left_mask], np.minimum(hi_a[left_mask], 0.0), v_a[left_mask]
             )
         if np.any(right_mask):
             ri = idx[right_mask]
             out[:, ri] += _integrate_panel(
-                np.maximum(lo_a[right_mask], target), hi_a[right_mask], v_a[right_mask]
+                np.maximum(lo_a[right_mask], 0.0), hi_a[right_mask], v_a[right_mask]
             )
     else:
         out[:, idx] = _integrate_panel(lo_a, hi_a, v_a)
@@ -181,6 +184,11 @@ def separable_windowed_channel_entries(
     h, theta = float(source_box_extent), float(window_theta)
     if not (np.isfinite(h) and h > 0.0 and np.isfinite(theta) and theta > 0.0):
         raise ValueError("require finite positive source_box_extent and window_theta")
+    ratio = h / theta
+    if not np.isfinite(ratio) or ratio > 1.0e150:
+        raise ValueError(
+            "source_box_extent / window_theta is too large to represent window scale t_w"
+        )
     x = np.asarray(target, dtype=float) / h
     if x.shape != (dim,) or not np.all(np.isfinite(x)):
         raise ValueError(f"target must be a finite length-{dim} coordinate")
@@ -238,6 +246,11 @@ def separable_windowed_channel_family_batch(
     h, theta = float(source_box_extent), float(window_theta)
     if not (np.isfinite(h) and h > 0.0 and np.isfinite(theta) and theta > 0.0):
         raise ValueError("require finite positive source_box_extent and window_theta")
+    ratio = h / theta
+    if not np.isfinite(ratio) or ratio > 1.0e150:
+        raise ValueError(
+            "source_box_extent / window_theta is too large to represent window scale t_w"
+        )
 
     pts = np.asarray(targets, dtype=np.float64) / h
     if pts.ndim != 2 or pts.shape[1] != dim:
@@ -246,11 +259,8 @@ def separable_windowed_channel_family_batch(
     if n_targets == 0:
         return np.empty((0, p, *([q] * dim)), dtype=np.float64)
 
-    # Deduplicate 1D target coordinates (round to 1e-13 to merge ulp noise)
-    flat_x = pts.ravel()
-    rounded = np.round(flat_x, 13)
-    _, first_idx, inv = np.unique(rounded, return_index=True, return_inverse=True)
-    uniq_x = flat_x[first_idx]
+    # Deduplicate exact 1D target coordinates so distinct nearby targets are never merged
+    uniq_x, inv = np.unique(pts.ravel(), return_inverse=True)
     axis_idx = inv.reshape(n_targets, dim)
 
     # Build shared heat s-grid covering the transition scales of all unique 1D coords
