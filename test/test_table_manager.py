@@ -1,28 +1,7 @@
+# SPDX-License-Identifier: MIT
 """Tests for the near-field table manager: cache lookup and rebuild, kernel
 parameter validation, and agreement of cached table entries with direct
 adaptive quadrature.
-"""
-
-__copyright__ = "Copyright (C) 2017 - 2018 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 """
 
 import logging
@@ -317,7 +296,7 @@ def test_build_routing_survives_the_cache_round_trip(ctx_factory, tmp_path):
     """A cached table remembers whether it was a batched build or a scalar
     fallback, so a warm run can still be told apart from a cold one."""
     import volumential.nearfield_potential_table as npt
-    import volumential.opcounters as opcounters
+    from volumential.table_manager import _direct_build_routing
 
     cl_ctx = ctx_factory()
     queue = cl.CommandQueue(cl_ctx)
@@ -360,7 +339,7 @@ def test_build_routing_survives_the_cache_round_trip(ctx_factory, tmp_path):
     assert loaded.build_fallback_reason == (
         "RuntimeError: synthetic batched build failure"
     )
-    assert opcounters.direct_build_routing(loaded) == "scalar-fallback"
+    assert _direct_build_routing(loaded) == "scalar-fallback"
     assert np.allclose(np.asarray(loaded.data), np.asarray(built.data),
                        equal_nan=True)
 
@@ -368,7 +347,7 @@ def test_build_routing_survives_the_cache_round_trip(ctx_factory, tmp_path):
 def test_batched_build_routing_survives_the_cache_round_trip(
     ctx_factory, tmp_path
 ):
-    import volumential.opcounters as opcounters
+    from volumential.table_manager import _direct_build_routing
 
     cl_ctx = ctx_factory()
     queue = cl.CommandQueue(cl_ctx)
@@ -385,7 +364,7 @@ def test_batched_build_routing_survives_the_cache_round_trip(
 
     assert loaded.build_routing == "batched"
     assert loaded.build_fallback_reason is None
-    assert opcounters.direct_build_routing(loaded) == "batched"
+    assert _direct_build_routing(loaded) == "batched"
     assert built.builder_revision is not None
     assert loaded.builder_revision == built.builder_revision
 
@@ -485,13 +464,13 @@ def test_strict_mode_refuses_a_cached_table_with_no_recorded_routing(
         )
     monkeypatch.undo()
 
-    import volumential.opcounters as opcounters
+    from volumential.table_manager import _direct_build_routing
 
     with NFTable(str(cache_file), progress_bar=False) as table_manager:
         loaded, _ = table_manager.get_table(
             2, "Laplace", q_order=1, queue=queue
         )
-    assert opcounters.direct_build_routing(loaded) == "unknown"
+    assert _direct_build_routing(loaded) == "unknown"
 
     monkeypatch.setenv(DUFFY_NO_FALLBACK_ENV_VAR, "1")
     with NFTable(str(cache_file), progress_bar=False) as table_manager:
@@ -613,7 +592,7 @@ def test_public_batched_builder_records_its_own_routing(monkeypatch):
     import numpy as _np
 
     import volumential.nearfield_potential_table as npt
-    import volumential.opcounters as opcounters
+    from volumential.table_manager import _direct_build_routing
     from sumpy.kernel import LaplaceKernel
 
     table = npt.NearFieldInteractionTable(
@@ -637,7 +616,7 @@ def test_public_batched_builder_records_its_own_routing(monkeypatch):
     assert table.build_routing == "batched"
     assert table.build_fallback_reason is None
     assert table.builder_revision == npt.DUFFY_BUILDER_REVISION
-    assert opcounters.direct_build_routing(table) == "batched"
+    assert _direct_build_routing(table) == "batched"
 
 
 def test_a_cache_kwarg_cannot_overwrite_the_recorded_routing(

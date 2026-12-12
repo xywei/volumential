@@ -2,9 +2,7 @@ API Reference
 =============
 
 Every supported module of :mod:`volumential` has a generated page below, built
-from its docstring and its members.  (The one exception is
-``volumential.qbfem``, a 2019 finite-element experiment that nothing in the
-tree imports and that is not part of the supported API.)  Start from the
+from its docstring and its members.  Start from the
 package page for the full module tree, or use the map further down to find the
 module that owns a given piece of the volume FMM.
 
@@ -69,8 +67,7 @@ Expansions and the volume FMM
 volume FMM drives; :mod:`volumential.wranglers` implements it with a
 :mod:`sumpy` and a :mod:`pyfmmlib` far-field backend, and
 :mod:`volumential.expansion_wrangler_fpnd` re-exports that package unchanged.
-:mod:`volumential.volume_fmm` drives the whole evaluation, and
-:mod:`volumential.phase_profile` times its phases.
+:mod:`volumential.volume_fmm` drives the whole evaluation.
 
 The volume potential is obtained over the internal box mesh; to get values on
 another mesh, :mod:`volumential.interpolation` interpolates between box mesh
@@ -91,20 +88,10 @@ drivers build densities from.
 Support modules
 ^^^^^^^^^^^^^^^
 
-:mod:`volumential.tools` re-exports, unchanged, what now lives in focused
-modules: the :mod:`loopy` kernel cache wrapper
-(:mod:`volumential.kernel_cache`), scalar-field expression evaluation
-(:mod:`volumential.expression_eval`) and the box-specific operators
-(:mod:`volumential.box_operators`).  The box-specific operator classes
-(:class:`~volumential.box_operators.DiscreteLegendreTransform`,
-:class:`~volumential.box_operators.InverseDiscreteLegendreTransform`,
-:class:`~volumential.box_operators.BoxSum` and their bases) are deprecated:
-nothing in Volumential uses them, constructing one emits a
-:class:`DeprecationWarning`, and they are removed after 2027.1.
-:func:`~volumential.box_operators.generate_leading_order_filtering` stays.
-:mod:`volumential.lagrange` holds the
-barycentric Lagrange weights, and :mod:`volumential.opcounters` the explicit
-operation counters and the build-routing readout that timing runs report.
+:mod:`volumential.tools` provides host-side helpers and re-exports the
+:mod:`loopy` kernel cache wrapper (:mod:`volumential.kernel_cache`) and
+scalar-field expression evaluation (:mod:`volumential.expression_eval`).
+:mod:`volumential.lagrange` holds the barycentric Lagrange weights.
 
 Indices
 -------

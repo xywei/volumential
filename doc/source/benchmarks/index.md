@@ -76,9 +76,7 @@ generation is not.
 Keep the recorders apart too. Per-stage FMM times from `drive_volume_fmm`'s
 `timing_data`, cold build and warm load from
 `NearFieldInteractionTableManager.last_get_table_timings`, and a
-`time.perf_counter()` around a whole phase or solve measure different things,
-and the shares from {class}`volumential.phase_profile.PhaseProfile` are
-different again — that path synchronizes the OpenCL queue at phase boundaries.
+`time.perf_counter()` around a whole phase or solve measure different things.
 Never put two of them in one column.
 
 ## Three rules

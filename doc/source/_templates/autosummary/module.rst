@@ -9,10 +9,7 @@
 .. autosummary::
    :toctree:
    :recursive:
-{# ``qbfem`` is a 2019 finite-element experiment that nothing in the tree
-   imports and that the README calls out as unsupported, so it stays out of
-   the API reference. #}
-{% for item in modules if item.split(".")[-1] != "qbfem" %}
+{% for item in modules %}
    {{ item }}
 {%- endfor %}
 {%- endif %}

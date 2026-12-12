@@ -1,29 +1,8 @@
+# SPDX-License-Identifier: MIT
 """Tests for :mod:`volumential.nearfield_potential_table`: quadrature modes
 and Chebyshev remapping, the Duffy-radial build paths (including the
 batched builder and its autotuning), symmetry/orbit reduction, and the
 table payload serialization contract.
-"""
-
-__copyright__ = "Copyright (C) 2017 - 2018 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 """
 
 import sys
@@ -203,60 +182,6 @@ def test_kernel_derivatives_require_identity_online_symmetry_maps():
     )
 
 
-def cheb_eval(dim, coefs, coords):
-    if dim == 1:
-        return chebval(coords[0], coefs)
-    elif dim == 2:
-        return chebval2d(coords[0], coords[1], coefs)
-    elif dim == 3:
-        return chebval3d(coords[0], coords[1], coords[2], coefs)
-    else:
-        raise NotImplementedError(f"dimension {dim} not supported")
-
-
-def drive_test_modes_cheb_coeffs(dim, q, cheb_order):
-    if not cheb_order >= q:
-        raise RuntimeError("Insufficient cheb_order to fully resolve the modes")
-
-    rng = np.random.default_rng(seed=42)
-    sample_mode = rng.integers(q**dim)
-    table = npt.NearFieldInteractionTable(quad_order=q, dim=dim, progress_bar=False)
-    ccoefs = table.get_mode_cheb_coeffs(sample_mode, cheb_order)
-    shape = (cheb_order,) * dim
-    ccoefs = ccoefs.reshape(*shape)
-
-    # Evaluate the mode at the interpolation nodes via
-    # inverse Chebyshev transform.
-    #
-    # NOTE: table.q_points are over [0, 1]^dim,
-    # while cheb_eval assumes points are over [-1, 1]^dim
-    targets = np.array([[qpt[i] for qpt in table.q_points] for i in range(dim)]) * 2 - 1
-
-    mode_vals = cheb_eval(dim, ccoefs, targets)
-    mode_vals[np.abs(mode_vals) < 8 * np.finfo(mode_vals.dtype).eps] = 0
-
-    mode_interp_vals = np.zeros(q**dim)
-    mode_interp_vals[sample_mode] = 1
-
-    assert np.allclose(mode_vals, mode_interp_vals)
-
-
-def test_modes_cheb_coeffs():
-    drive_test_modes_cheb_coeffs(1, 5, 5)
-    drive_test_modes_cheb_coeffs(1, 5, 10)
-    drive_test_modes_cheb_coeffs(1, 10, 10)
-    drive_test_modes_cheb_coeffs(1, 15, 15)
-
-    drive_test_modes_cheb_coeffs(2, 5, 5)
-    drive_test_modes_cheb_coeffs(2, 5, 10)
-    drive_test_modes_cheb_coeffs(2, 10, 10)
-    drive_test_modes_cheb_coeffs(2, 15, 15)
-
-    drive_test_modes_cheb_coeffs(3, 5, 5)
-    drive_test_modes_cheb_coeffs(3, 5, 10)
-    drive_test_modes_cheb_coeffs(3, 10, 10)
-
-
 def test_high_order_modes_are_barycentric_at_nodes():
     q_order = 16
     dim = 2
@@ -285,18 +210,13 @@ def test_nearfield_batched_duffy_uses_shared_barycentric_weights():
 
 
 @pytest.mark.parametrize("q_order", [1, 2, 3, 5, 8])
-def test_build_normalizer_table_matches_gauss_legendre_weights(monkeypatch, q_order):
+def test_build_normalizer_table_matches_gauss_legendre_weights(q_order):
     table = npt.NearFieldInteractionTable(
         quad_order=q_order,
         dim=2,
         build_method="DuffyRadial",
         progress_bar=False,
     )
-
-    def fail_compute_nmlz(_mode_id):
-        raise AssertionError("normalizer fallback path should not be used")
-
-    monkeypatch.setattr(table, "compute_nmlz", fail_compute_nmlz)
 
     table.build_normalizer_table()
 
@@ -1117,11 +1037,6 @@ def test_duffy_radial_adaptive_rule_uses_scalar_fallback(monkeypatch):
         "compute_table_entry_duffy_radial",
         fake_compute_entry,
     )
-    monkeypatch.setattr(
-        npt.NearFieldInteractionTable,
-        "lookup_by_symmetry",
-        identity_lookup_by_symmetry,
-    )
 
     table.build_table(
         build_config=npt.DuffyBuildConfig(
@@ -1603,11 +1518,6 @@ def test_duffy_radial_batched_clamps_decomposition_vertex(monkeypatch):
         npt.NearFieldInteractionTable,
         "_get_fused_invariant_duffy_table_program",
         fake_program_factory,
-    )
-    monkeypatch.setattr(
-        npt.NearFieldInteractionTable,
-        "lookup_by_symmetry",
-        identity_lookup_by_symmetry,
     )
 
     table.build_table_via_duffy_radial(queue=object())

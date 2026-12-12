@@ -220,13 +220,7 @@ waits on the host inside the stage, such as code generation on the first call
 in a process, so a stage's time from a cold process is not its kernel time.
 A floating-point NaN marks unavailable timing: a queue with profiling
 disabled, or a stage that records neither events nor markers. The FMMLib
-wrangler records no far-field stage times. The per-phase *shares* are a
-separate API: build a
-{class}`volumential.phase_profile.PhaseProfile`, activate it around the solve
-with {func}`volumential.phase_profile.profiling`, and call its `shares()`
-method. That path synchronizes the OpenCL queue at phase boundaries, so its
-numbers have different semantics from the `timing_data` stage times and the two
-are not interchangeable.
+wrangler records no far-field stage times.
 
 ### 6. Get the values where you want them
 

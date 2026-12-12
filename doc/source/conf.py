@@ -177,9 +177,6 @@ napoleon_numpy_docstring = True
 # page, and a module on a page but not in the package, are both warnings.
 coverage_modules = ["volumential"]
 coverage_ignore_modules = [
-    # A 2019 finite-element experiment that nothing in the tree imports; the
-    # autosummary template leaves it out of the API reference too.
-    r"volumential\.qbfem(\..*)?$",
     # Any module with an underscore-prefixed component.  Recursive autosummary
     # omits those, so without this a private implementation module would be a
     # missing-module warning here -- and, under ``-W``, a failed job -- for

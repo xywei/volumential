@@ -149,7 +149,7 @@ Maintenance
 
 Deprecations
 : [#262](https://github.com/xywei/volumential/pull/262) — deprecate the
-  box-specific operator classes of {mod}`volumential.box_operators`:
+  box-specific operator classes of `volumential.box_operators`:
   `DiscreteLegendreTransform`, `BoxSum`, the empty
   `InverseDiscreteLegendreTransform` and their bases `BoxSpecificMap` and
   `BoxSpecificReduction`. Nothing in Volumential uses them, and no test ran

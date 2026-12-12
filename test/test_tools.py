@@ -1,25 +1,4 @@
-__copyright__ = "Copyright (C) 2026 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-"""
-
+# SPDX-License-Identifier: MIT
 __doc__ = """Host-side tests for :mod:`volumential.tools`.
 
 Covers the backwards-compatible re-export surface left behind by the split of
@@ -35,7 +14,7 @@ import pytest
 
 import pymbolic as pmbl
 
-from volumential import box_operators, expression_eval, kernel_cache, tools
+from volumential import expression_eval, kernel_cache, tools
 from volumential.tools import (
     ScalarFieldExpressionEvaluation,
     clean_file,
@@ -52,12 +31,6 @@ from volumential.tools import (
     [
         ("KernelCacheWrapper", kernel_cache),
         ("ScalarFieldExpressionEvaluation", expression_eval),
-        ("BoxSpecificMap", box_operators),
-        ("DiscreteLegendreTransform", box_operators),
-        ("InverseDiscreteLegendreTransform", box_operators),
-        ("BoxSpecificReduction", box_operators),
-        ("BoxSum", box_operators),
-        ("generate_leading_order_filtering", box_operators),
     ],
 )
 def test_tools_reexports_moved_names(name, module):
@@ -153,67 +126,6 @@ def test_leading_order_filtering_rejects_unsupported_dimension():
 
 
 # }}} End leading order filtering
-
-# {{{ deprecated box operators
-
-
-@pytest.mark.parametrize("cls_name", ["DiscreteLegendreTransform", "BoxSum"])
-@pytest.mark.parametrize("dim", [1, 2, 3])
-def test_box_operator_construction_warns(cls_name, dim):
-    cls = getattr(tools, cls_name)
-    with pytest.warns(DeprecationWarning, match=f"{cls_name} is deprecated"):
-        operator = cls(dim, 3)
-    assert operator.dim == dim
-    assert operator.degree == 3
-    # The generated kernel is unchanged by the deprecation.
-    assert operator.get_cache_key() == (cls_name, f"{dim}D", "degree=3")
-
-
-def test_inverse_legendre_transform_warns_then_refuses():
-    with pytest.warns(
-        DeprecationWarning, match="InverseDiscreteLegendreTransform is deprecated"
-    ), pytest.raises(NotImplementedError, match="never implemented"):
-        tools.InverseDiscreteLegendreTransform(2, 3)
-
-
-@pytest.mark.parametrize("base_name", ["BoxSpecificMap", "BoxSpecificReduction"])
-def test_deprecated_base_warns_on_construction(base_name):
-    base = getattr(tools, base_name)
-    with pytest.warns(DeprecationWarning, match=f"{base_name} is deprecated"), \
-            pytest.raises(RuntimeError, match="should not be constructed"):
-        base()
-
-
-@pytest.mark.parametrize(
-    ("base_name", "warned_name"),
-    [
-        ("BoxSpecificMap", "BoxSpecificMap"),
-        ("BoxSpecificReduction", "BoxSpecificReduction"),
-        ("DiscreteLegendreTransform", "DiscreteLegendreTransform"),
-    ],
-)
-def test_subclassing_a_deprecated_operator_warns(base_name, warned_name):
-    base = getattr(tools, base_name)
-    with pytest.warns(DeprecationWarning, match=f"{warned_name} is deprecated"):
-        type("UserOperator", (base,), {"__module__": __name__})
-
-
-def test_deprecated_operators_import_without_warning():
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        from volumential.box_operators import (  # noqa: F401
-            BoxSpecificMap,
-            BoxSpecificReduction,
-            BoxSum,
-            DiscreteLegendreTransform,
-            InverseDiscreteLegendreTransform,
-        )
-        from volumential.tools import BoxSum as ToolsBoxSum  # noqa: F401
-
-
-# }}} End deprecated box operators
 
 # {{{ scalar field expression evaluation (host-side parts)
 

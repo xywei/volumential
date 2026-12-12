@@ -80,7 +80,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
-from volumential import opcounters
 from volumential.lagrange import (
     barycentric_lagrange_weights,
     evaluate_lagrange_basis_1d,
@@ -433,7 +432,7 @@ def _clear_inherited_build_routing(table) -> None:
     describes an RKE assembly, so clear the routing, its fallback reason and
     the ``builder_revision`` recorded with them to *None*; the serializer
     then omits all three keys and
-    :func:`volumential.opcounters.direct_build_routing` reports ``unknown``,
+    the direct-build routing check reports ``unknown``,
     which is the honest answer for data no DuffyRadial builder produced.
     """
     for attr in ("build_routing", "build_fallback_reason", "builder_revision"):
@@ -910,8 +909,6 @@ def _windowed_channel_profile_impl(
         def profile(r):
             r_arr = np.asarray(r, dtype=np.float64)
             x = np.maximum(r_arr * r_arr / (4.0 * t_w), 1.0e-300)
-            opcounters.add(opcounters.PROFILE_NODES, "psi_m", x.size)
-            opcounters.add(opcounters.SPECIAL_EVALS, "expn", x.size)
             value = sps.expn(m + 1, x)
             value = scale * value
             if np.isscalar(r) or r_arr.ndim == 0:
@@ -927,20 +924,11 @@ def _windowed_channel_profile_impl(
         def profile(r):
             r_arr = np.asarray(r, dtype=np.float64)
             x = np.maximum(r_arr * r_arr / (4.0 * t_w), 1.0e-300)
-            opcounters.add(opcounters.PROFILE_NODES, "psi_m", x.size)
             if m == 0:
-                opcounters.add(opcounters.SPECIAL_EVALS, "erfc", x.size)
                 sqrt_x = np.sqrt(x)
                 value = np.sqrt(np.pi) * sps.erfc(sqrt_x) / sqrt_x
             else:
                 large_x = x > 1.0
-                opcounters.add(opcounters.SPECIAL_EVALS, "erfc", x.size)
-                opcounters.add(opcounters.SPECIAL_EVALS, "exp", x.size)
-                opcounters.add(
-                    opcounters.SPECIAL_EVALS,
-                    "expn_cf",
-                    int(np.count_nonzero(large_x)),
-                )
                 recurrence_x = np.where(large_x, 0.0, x)
                 sqrt_x = np.sqrt(np.maximum(recurrence_x, 1.0e-300))
                 value = np.sqrt(np.pi) * sps.erfc(sqrt_x) / sqrt_x
@@ -1411,9 +1399,6 @@ def _duffy_channel_entry_values_2d(
             xx = target[0] + dx
             yy = target[1] + dy
             radius = np.hypot(dx, dy)
-            opcounters.add(
-                opcounters.SINGULAR_NODES, "duffy_radial", radius.size
-            )
             common = (
                 _channel_profile_values(radial_profile, radius)
                 * (det * duffy_factor)
@@ -1498,9 +1483,6 @@ def _duffy_channel_entry_values_3d(
                 ]
                 radius = np.sqrt(
                     sum(offsets[axis] ** 2 for axis in range(dim))
-                )
-                opcounters.add(
-                    opcounters.SINGULAR_NODES, "duffy_radial", radius.size
                 )
                 common = (
                     _channel_profile_values(radial_profile, radius)
@@ -1974,9 +1956,6 @@ def _cached_windowed_channel(
             return table
 
     entry_ids, entry_values = build_entries(table, m)
-    opcounters.add(
-        opcounters.TABLE_ENTRIES, "windowed_channel", int(entry_values.size)
-    )
     # ``entry_ids`` comes from the same memoized invariant-entry info on the
     # same table object as ``expected_entry_ids``, so an equality check here
     # could never fire; the meaningful validation is the load-path one above
@@ -2072,7 +2051,6 @@ def _smooth_remainder_entry_values(
         radius = np.sqrt(
             sum((grids[axis] - target[axis]) ** 2 for axis in range(dim))
         )
-        opcounters.add(opcounters.SMOOTH_NODES, "tensor_gauss", radius.size)
         weighted_remainder = (
             np.asarray(remainder_radial(radius)) * weight_tensor
         )
@@ -2381,14 +2359,6 @@ def _assemble_windowed_for_zeta(
     # Recombination cost: the remainder entry seeds the accumulator and each
     # of the p_star channels contributes one complex fused multiply-add per
     # entry; the coefficients come from a p_star-step recurrence.
-    opcounters.add(
-        opcounters.RECOMBINATION_FLOPS,
-        "channel_fma",
-        p_star * int(entry_ids.size),
-    )
-    opcounters.add(
-        opcounters.RECOMBINATION_FLOPS, "coefficient_recurrence", p_star
-    )
 
     remainder_peak = (
         float(np.max(np.abs(remainder_values)))
@@ -2467,16 +2437,12 @@ def _real_parameter_kernel(
 
             def kernel_radial(r):
                 r = np.asarray(r)
-                opcounters.add(opcounters.KERNEL_EVALS, "k0", r.size)
-                opcounters.add(opcounters.SPECIAL_EVALS, "k0", r.size)
                 return sps.k0(parameter * r) / (2.0 * np.pi)
 
         else:
 
             def kernel_radial(r):
                 r = np.asarray(r)
-                opcounters.add(opcounters.KERNEL_EVALS, "exp", r.size)
-                opcounters.add(opcounters.SPECIAL_EVALS, "exp", r.size)
                 return np.exp(-parameter * r) / (4.0 * np.pi * r)
 
     elif kernel_type == "Helmholtz":
@@ -2486,16 +2452,12 @@ def _real_parameter_kernel(
 
             def kernel_radial(r):
                 r = np.asarray(r)
-                opcounters.add(opcounters.KERNEL_EVALS, "hankel1", r.size)
-                opcounters.add(opcounters.SPECIAL_EVALS, "hankel1", r.size)
                 return 0.25j * sps.hankel1(0, parameter * r)
 
         else:
 
             def kernel_radial(r):
                 r = np.asarray(r)
-                opcounters.add(opcounters.KERNEL_EVALS, "exp", r.size)
-                opcounters.add(opcounters.SPECIAL_EVALS, "exp", r.size)
                 return np.exp(1j * parameter * r) / (4.0 * np.pi * r)
 
     else:
@@ -2642,8 +2604,6 @@ def damped_kernel_radial(dim: int, zeta: complex) -> _RadialProfile:
 
         def kernel_radial(r):
             r = np.asarray(r)
-            opcounters.add(opcounters.KERNEL_EVALS, "kv0_complex", r.size)
-            opcounters.add(opcounters.SPECIAL_EVALS, "kv0_complex", r.size)
             return sps.kv(
                 0, decay * np.asarray(r, dtype=np.complex128)
             ) / (2.0 * np.pi)
@@ -2652,8 +2612,6 @@ def damped_kernel_radial(dim: int, zeta: complex) -> _RadialProfile:
 
         def kernel_radial(r):
             r = np.asarray(r)
-            opcounters.add(opcounters.KERNEL_EVALS, "exp_complex", r.size)
-            opcounters.add(opcounters.SPECIAL_EVALS, "exp_complex", r.size)
             return np.exp(-decay * r) / (4.0 * np.pi * r)
 
     return kernel_radial
