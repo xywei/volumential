@@ -1245,7 +1245,7 @@ class NearFieldInteractionTableManager:
                 sumpy_kernel=kernel_bundle.sumpy_kernel,
                 derive_kernel_func=False,
                 source_box_extent=self._source_box_extent_for_level(req.source_box_level),
-                precomputed_q_points=payload.get("q_points"),
+                precomputed_q_points=payload["q_points"],
                 **extra,
             )
             assert abs(table.source_box_extent - record["source_box_extent"]) < 1e-15

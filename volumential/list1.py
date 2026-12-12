@@ -917,6 +917,11 @@ class NearFieldFromCSR(NearFieldEvalBase):
 
         for field in fields(self.integral_kernel):
             if field.name in entry_knl.arg_dict:
+                if field.name in knl_args:
+                    raise TypeError(
+                        f"integral kernel field {field.name!r} collides with a "
+                        "list 1 argument"
+                    )
                 val = getattr(self.integral_kernel, field.name)
                 if isinstance(val, int):
                     val = np.int32(val)

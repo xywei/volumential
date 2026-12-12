@@ -170,8 +170,8 @@ def compute_harmonic_extension(
         actx, sigma=sigma
     ).real
 
-    def eval_ext_f(eval_discr):
-        eval_places = places.merge({"targets_eval": eval_discr})
+    def eval_ext_f(target_discr):
+        eval_places = places.merge({"targets_eval": target_discr})
         return bind(eval_places, representation_sym, auto_where=("qbx_target_assoc", "targets_eval"))(
             actx, sigma=sigma
         ).real
