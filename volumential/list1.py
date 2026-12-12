@@ -86,21 +86,6 @@ class NearFieldEvalBase(KernelCacheWrapper):
         self.n_table_entries = table_data_shapes["n_table_entries"]
         self.n_cases = table_data_shapes.get("n_cases", 0)
         self.reconstruction_kind = table_data_shapes.get("reconstruction_kind", "dense")
-        self.n_reconstruction_transforms = table_data_shapes.get(
-            "n_reconstruction_transforms", 0
-        )
-        self.n_reconstruction_lookup_entries = table_data_shapes.get(
-            "n_reconstruction_lookup_entries", 0
-        )
-        self.n_reconstruction_lookup_probes = table_data_shapes.get(
-            "n_reconstruction_lookup_probes", 0
-        )
-        self.n_reconstruction_sign_lookup_entries = table_data_shapes.get(
-            "n_reconstruction_sign_lookup_entries", 0
-        )
-        self.n_reconstruction_sign_lookup_probes = table_data_shapes.get(
-            "n_reconstruction_sign_lookup_probes", 0
-        )
         self.n_arithmetic_case_orbits = table_data_shapes.get(
             "n_arithmetic_case_orbits", 0
         )
@@ -257,82 +242,44 @@ class NearFieldFromCSR(NearFieldEvalBase):
         )
 
     def _inferred_scaling_code(self) -> str:
-        if self._is_axis_target_derivative_of_laplace(2):
-            logger.info("scaling for Grad(LapKnl2D)")
+        if (
+            self._is_axis_target_derivative_of_laplace(2)
+            or self._is_axis_target_derivative_of_laplace(3)
+            or self._is_axis_source_derivative_of_laplace(2)
+            or self._is_axis_source_derivative_of_laplace(3)
+        ):
             return "BOX_extent / table_root_extent"
-
-        if self._is_axis_target_derivative_of_laplace(3):
-            logger.info("scaling for Grad(LapKnl3D)")
-            return "BOX_extent / table_root_extent"
-
-        if self._is_axis_source_derivative_of_laplace(2):
-            logger.info("scaling for SourceGrad(LapKnl2D)")
-            return "BOX_extent / table_root_extent"
-
-        if self._is_axis_source_derivative_of_laplace(3):
-            logger.info("scaling for SourceGrad(LapKnl3D)")
-            return "BOX_extent / table_root_extent"
-
-        if self._is_laplace_kernel(2):
-            logger.info("scaling for LapKnl2D")
-            return "BOX_extent * BOX_extent / \
-                    (table_root_extent * table_root_extent)"
-
-        if self._is_constant_kernel(2):
-            logger.info("scaling for CstKnl2D")
-            return "BOX_extent * BOX_extent / \
-                    (table_root_extent * table_root_extent)"
-
-        if self._is_laplace_kernel(3):
-            logger.info("scaling for Lapknl3D")
-            return "BOX_extent * BOX_extent / \
-                    (table_root_extent * table_root_extent)"
-
+        if (
+            self._is_laplace_kernel(2)
+            or self._is_laplace_kernel(3)
+            or self._is_constant_kernel(2)
+        ):
+            return "BOX_extent * BOX_extent / (table_root_extent * table_root_extent)"
         if self._is_constant_kernel(3):
-            logger.info("scaling for CstKnl3D")
-            return "BOX_extent * BOX_extent * BOX_extent / \
-                    (table_root_extent * table_root_extent * table_root_extent)"
-
+            return (
+                "BOX_extent * BOX_extent * BOX_extent / "
+                "(table_root_extent * table_root_extent * table_root_extent)"
+            )
         raise RuntimeError(f"no inferred scaling rule for {self.integral_kernel!r}")
 
     def _inferred_displacement_code(self) -> str:
-        if self._is_axis_target_derivative_of_laplace(2):
-            logger.info("no displacement for Grad(LapKnl2D)")
+        if (
+            self._is_axis_target_derivative_of_laplace(2)
+            or self._is_axis_target_derivative_of_laplace(3)
+            or self._is_axis_source_derivative_of_laplace(2)
+            or self._is_axis_source_derivative_of_laplace(3)
+            or self._is_constant_kernel(2)
+            or self._is_laplace_kernel(3)
+            or self._is_constant_kernel(3)
+        ):
             return "0.0"
-
-        if self._is_axis_target_derivative_of_laplace(3):
-            logger.info("no displacement for Grad(LapKnl3D)")
-            return "0.0"
-
-        if self._is_axis_source_derivative_of_laplace(2):
-            logger.info("no displacement for SourceGrad(LapKnl2D)")
-            return "0.0"
-
-        if self._is_axis_source_derivative_of_laplace(3):
-            logger.info("no displacement for SourceGrad(LapKnl3D)")
-            return "0.0"
-
         if self._is_laplace_kernel(2):
-            logger.info("displacement for laplace 2D")
-            s = "-0.5 / PI * scaling * \
-                    log(BOX_extent / table_root_extent) * \
-                    mode_nmlz[table_lev, sid]"
             import math
 
-            return s.replace("PI", str(math.pi))
-
-        if self._is_constant_kernel(2):
-            logger.info("no displacement for CstKnl2D")
-            return "0.0"
-
-        if self._is_laplace_kernel(3):
-            logger.info("no displacement for LapKnl3D")
-            return "0.0"
-
-        if self._is_constant_kernel(3):
-            logger.info("no displacement for CstKnl3D")
-            return "0.0"
-
+            return (
+                f"-0.5 / {math.pi!r} * scaling * "
+                "log(BOX_extent / table_root_extent) * mode_nmlz[table_lev, sid]"
+            )
         raise RuntimeError(f"no inferred displacement rule for {self.integral_kernel!r}")
 
     def _inferred_table_level_code(self) -> str:
@@ -454,55 +401,75 @@ class NearFieldFromCSR(NearFieldEvalBase):
     ):
         if warn_tol is None:
             return
-
-        box_centers_h = self._to_host_array(queue, box_centers)
-        box_levels_h = self._to_host_array(queue, box_levels)
         target_boxes_h = self._to_host_array(queue, target_boxes)
-        starts_h = self._to_host_array(queue, neighbor_source_boxes_starts)
-        lists_h = self._to_host_array(queue, neighbor_source_boxes_lists)
-
         if len(target_boxes_h) == 0:
             return
+        starts_h = self._to_host_array(queue, neighbor_source_boxes_starts)
+        lists_h = self._to_host_array(queue, neighbor_source_boxes_lists)
+        if len(lists_h) == 0:
+            return
+        box_centers_h = self._to_host_array(queue, box_centers)
+        box_levels_h = self._to_host_array(queue, box_levels)
 
-        root_extent = float(root_extent)
-        encoding_shift = float(encoding_shift)
-
-        max_drift = 0.0
-        worst_pair = None
-        worst_dim = None
-        worst_raw = None
-
-        for i_tbox, raw_target_box_id in enumerate(target_boxes_h):
-            target_box_id = int(raw_target_box_id)
-            for i_sbox in range(int(starts_h[i_tbox]), int(starts_h[i_tbox + 1])):
-                source_box_id = int(lists_h[i_sbox])
-                source_box_level = int(box_levels_h[source_box_id])
-                source_box_extent = root_extent * (0.5**source_box_level)
-
-                for d in range(self.dim):
-                    raw_component = (
-                        box_centers_h[d, target_box_id]
-                        - box_centers_h[d, source_box_id]
-                    ) / source_box_extent * 4.0 + encoding_shift
-                    drift = abs(raw_component - np.rint(raw_component))
-
-                    if drift > max_drift:
-                        max_drift = float(drift)
-                        worst_pair = (target_box_id, source_box_id)
-                        worst_dim = d
-                        worst_raw = float(raw_component)
-
-        if max_drift > warn_tol and worst_pair is not None:
+        pair_t = np.repeat(target_boxes_h, np.diff(starts_h))
+        pair_s = lists_h
+        s_ext = float(root_extent) * (0.5 ** box_levels_h[pair_s].astype(np.float64))
+        raw = (
+            (box_centers_h[: self.dim, pair_t] - box_centers_h[: self.dim, pair_s])
+            / s_ext[None, :]
+            * 4.0
+            + float(encoding_shift)
+        )
+        drift = np.abs(raw - np.rint(raw))
+        flat_idx = int(np.argmax(drift))
+        max_drift = float(drift.ravel()[flat_idx])
+        if max_drift > warn_tol:
+            worst_dim, pair_idx = divmod(flat_idx, raw.shape[1])
             logger.warning(
                 "List1 case encoding drift %.3e exceeds %.3e for "
                 "target box %d, source box %d, dim %d (raw %.17g)",
                 max_drift,
                 warn_tol,
-                worst_pair[0],
-                worst_pair[1],
-                worst_dim,
-                worst_raw,
+                int(pair_t[pair_idx]),
+                int(pair_s[pair_idx]),
+                int(worst_dim),
+                float(raw[worst_dim, pair_idx]),
             )
+
+    def _check_single_table_source_levels(
+        self, queue, neighbor_source_boxes_lists, box_levels, table_starting_level
+    ):
+        if not (
+            self.n_tables == 1
+            and not self.extra_kwargs.get("infer_kernel_scaling", False)
+            and "kernel_scaling_code" not in self.extra_kwargs
+        ):
+            return
+        cache_key = (
+            _array_layout_cache_token(neighbor_source_boxes_lists, queue),
+            _array_layout_cache_token(box_levels, queue),
+            int(table_starting_level),
+        )
+        if cache_key == self._single_table_level_check_cache_key:
+            return
+        source_boxes_h = self._to_host_array(queue, neighbor_source_boxes_lists)
+        if source_boxes_h.size:
+            box_levels_h = self._to_host_array(queue, box_levels)
+            source_levels = box_levels_h[source_boxes_h]
+            min_lev, max_lev = int(np.min(source_levels)), int(np.max(source_levels))
+            if min_lev != max_lev:
+                raise RuntimeError(
+                    "Single near-field table without scaling cannot be used "
+                    f"with source boxes on multiple levels ({min_lev}..{max_lev}); "
+                    "build per-level tables or provide explicit scaling rules."
+                )
+            if min_lev != int(table_starting_level):
+                raise RuntimeError(
+                    f"Single near-field table level mismatch: source level {min_lev} "
+                    f"but table_starting_level is {int(table_starting_level)}. Build "
+                    "the table at the active source level or provide scaling rules."
+                )
+        self._single_table_level_check_cache_key = cache_key
 
     def codegen_vec_id(self) -> str:
         """Generate the code that encodes a case vector into a single id."""
@@ -1092,21 +1059,12 @@ class NearFieldFromCSR(NearFieldEvalBase):
         """Return the loopy kernel cache key for this evaluator."""
         return (
             type(self).__name__,
-            "kernel-v14",
+            "kernel-v15",
             self.name,
             self.kname,
             "complex_kernel=" + str(self.integral_kernel.is_complex_valued),
             f"potential_kind={self.potential_kind:d}",
             "reconstruction_kind=" + self.reconstruction_kind,
-            f"n_reconstruction_transforms={self.n_reconstruction_transforms:d}",
-            "n_reconstruction_lookup_entries="
-            f"{self.n_reconstruction_lookup_entries:d}",
-            "n_reconstruction_lookup_probes="
-            f"{self.n_reconstruction_lookup_probes:d}",
-            "n_reconstruction_sign_lookup_entries="
-            f"{self.n_reconstruction_sign_lookup_entries:d}",
-            "n_reconstruction_sign_lookup_probes="
-            f"{self.n_reconstruction_sign_lookup_probes:d}",
             f"n_arithmetic_case_orbits={self.n_arithmetic_case_orbits:d}",
             f"list1_target_batch_size={self._target_batch_size():d}",
             "infer_scaling=" + str(self.extra_kwargs["infer_kernel_scaling"]),
@@ -1216,50 +1174,9 @@ class NearFieldFromCSR(NearFieldEvalBase):
         source_mode_ids = kwargs.pop("source_mode_ids")
         target_point_ids = kwargs.pop("target_point_ids")
 
-        if (
-            self.n_tables == 1
-            and not self.extra_kwargs.get("infer_kernel_scaling", False)
-            and "kernel_scaling_code" not in self.extra_kwargs
-        ):
-            level_check_cache_key = (
-                _array_layout_cache_token(neighbor_source_boxes_lists, queue),
-                _array_layout_cache_token(box_levels, queue),
-                int(table_starting_level),
-            )
-
-            if level_check_cache_key != self._single_table_level_check_cache_key:
-                if hasattr(neighbor_source_boxes_lists, "get"):
-                    source_boxes_h = neighbor_source_boxes_lists.get(queue)
-                else:
-                    source_boxes_h = np.asarray(neighbor_source_boxes_lists)
-
-                if source_boxes_h.size:
-                    if hasattr(box_levels, "get"):
-                        box_levels_h = box_levels.get(queue)
-                    else:
-                        box_levels_h = np.asarray(box_levels)
-
-                    source_levels = box_levels_h[source_boxes_h]
-                    min_source_level = int(np.min(source_levels))
-                    max_source_level = int(np.max(source_levels))
-
-                    if min_source_level != max_source_level:
-                        raise RuntimeError(
-                            "Single near-field table without scaling cannot be used "
-                            "with source boxes on multiple levels "
-                            f"({min_source_level}..{max_source_level}); build per-level "
-                            "tables or provide explicit scaling rules."
-                        )
-
-                    if min_source_level != int(table_starting_level):
-                        raise RuntimeError(
-                            "Single near-field table level mismatch: source level "
-                            f"{min_source_level} but table_starting_level is "
-                            f"{int(table_starting_level)}. Build the table at the active "
-                            "source level or provide scaling rules."
-                        )
-
-                self._single_table_level_check_cache_key = level_check_cache_key
+        self._check_single_table_source_levels(
+            queue, neighbor_source_boxes_lists, box_levels, table_starting_level
+        )
 
         integral_kernel_init_kargs = {
             field.name: getattr(self.integral_kernel, field.name)

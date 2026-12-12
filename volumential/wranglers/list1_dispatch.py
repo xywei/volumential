@@ -224,6 +224,99 @@ def apply_list1_tables(
         counts_nonchild_dev = cl.array.to_device(queue, counts_host)
         list1_buf_cache[counts_key] = counts_nonchild_dev
 
+    # Grouped canonical-orbit BLAS GEMM path (default on CPU devices, or when
+    # explicitly requested via list1_extra_kwargs={"list1_backend": "gemm"}).
+    list1_backend = (list1_extra_kwargs or {}).get("list1_backend", "auto")
+    if list1_backend not in ("auto", "gemm", "csr"):
+        raise ValueError(
+            f"unknown list1_backend={list1_backend!r}; expected 'auto', 'gemm', or 'csr'"
+        )
+    device = getattr(queue, "device", None)
+    device_is_cpu = bool(device is not None and (device.type & cl.device_type.CPU))
+    use_gemm = (list1_backend == "gemm") or (list1_backend == "auto" and device_is_cpu)
+
+    get_orbit_mats = payload.get("get_grouped_orbit_matrices") if use_gemm else None
+    if get_orbit_mats is not None:
+        from volumential.wranglers.list1_gemm import (
+            _scaling_power_and_log_flag,
+            build_list1_gemm_plan,
+            execute_list1_gemm,
+        )
+
+        scaling_info = _scaling_power_and_log_flag(near_field)
+        if scaling_info is not None:
+            scaling_power, has_log_disp = scaling_info
+            policy = near_field.get_kernel_scaling_policy("sbox")
+            near_field._check_single_table_source_levels(
+                queue, neighbor_source_boxes_lists, tree.box_levels, table_starting_level
+            )
+            near_field._warn_case_encoding_drift(
+                queue=queue,
+                box_centers=tree.box_centers,
+                box_levels=tree.box_levels,
+                root_extent=tree.root_extent,
+                target_boxes=target_boxes,
+                neighbor_source_boxes_starts=neighbor_source_boxes_starts,
+                neighbor_source_boxes_lists=neighbor_source_boxes_lists,
+                encoding_shift=payload["shift"],
+                warn_tol=near_field.extra_kwargs.get("case_encoding_warn_tol"),
+            )
+            orbit_data = get_orbit_mats()
+            plan_key = (
+                "gemm_plan",
+                id(orbit_data),
+                _array_layout_cache_token(target_boxes, queue),
+                _array_layout_cache_token(neighbor_source_boxes_starts, queue),
+                _array_layout_cache_token(neighbor_source_boxes_lists, queue),
+                _array_layout_cache_token(tree.box_target_starts, queue),
+                float(table_root_extent),
+                int(table_starting_level),
+                float(near_field.extra_kwargs["case_encoding_bias"]),
+                scaling_power,
+                has_log_disp,
+                policy.mode == "per_level_tables",
+                int(wrangler.potential_kind),
+            )
+            if plan_key in list1_buf_cache:
+                plan = list1_buf_cache[plan_key]
+            else:
+                plan = build_list1_gemm_plan(
+                    orbit_data=orbit_data,
+                    box_centers=tree.box_centers.get(queue),
+                    box_levels=tree.box_levels.get(queue),
+                    box_target_starts=tree.box_target_starts.get(queue),
+                    box_target_counts=counts_nonchild_dev.get(queue),
+                    particle_local_ids=particle_local_ids.get(queue),
+                    target_boxes=target_boxes.get(queue),
+                    neighbor_source_boxes_starts=neighbor_source_boxes_starts.get(queue),
+                    neighbor_source_boxes_lists=neighbor_source_boxes_lists.get(queue),
+                    root_extent=float(tree.root_extent),
+                    table_root_extent=float(table_root_extent),
+                    table_starting_level=int(table_starting_level),
+                    case_encoding_bias=float(near_field.extra_kwargs["case_encoding_bias"]),
+                    scaling_power=scaling_power,
+                    has_log_disp=has_log_disp,
+                    per_level_tables=(policy.mode == "per_level_tables"),
+                    potential_kind=int(wrangler.potential_kind),
+                )
+                list1_buf_cache[plan_key] = plan
+
+            if plan is not None:
+                mode_coefs_h = (
+                    mode_coefs.get(queue)
+                    if isinstance(mode_coefs, cl.array.Array)
+                    else np.asarray(mode_coefs)
+                )
+                if isinstance(out_pot, cl.array.Array):
+                    out_h = out_pot.get(queue)
+                    execute_list1_gemm(orbit_data, plan, mode_coefs_h, out_h)
+                    evt = cl.enqueue_copy(queue, out_pot.data, np.ascontiguousarray(out_h))
+                    if evt not in out_pot.events:
+                        out_pot.add_event(evt)
+                    return out_pot, evt
+                execute_list1_gemm(orbit_data, plan, mode_coefs_h, out_pot)
+                return out_pot, cl.enqueue_marker(queue)
+
     # NOTE: box_sources for this evaluation should be "box_targets".
     # This is due to the special features of how box-FMM works.
 

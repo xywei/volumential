@@ -252,6 +252,7 @@ def _count_list1_kernel_fetches(monkeypatch):
 def test_eval_direct_builds_the_list1_evaluator_once(backend, tmp_path, monkeypatch):
     queue = create_table_build_queue_or_skip()
     wrangler, trav, mode_coefs = _laplace_2d_list1_setup(queue, tmp_path, backend)
+    wrangler.list1_extra_kwargs = {"list1_backend": "csr"}
     fetched = _count_list1_kernel_fetches(monkeypatch)
 
     first = _list1_potential(wrangler, trav, mode_coefs, queue)
@@ -270,20 +271,21 @@ def test_eval_direct_builds_the_list1_evaluator_once(backend, tmp_path, monkeypa
 def test_changed_list1_extra_kwargs_build_a_new_evaluator(tmp_path, monkeypatch):
     queue = create_table_build_queue_or_skip()
     wrangler, trav, mode_coefs = _laplace_2d_list1_setup(queue, tmp_path, "sumpy")
+    wrangler.list1_extra_kwargs = {"list1_backend": "csr"}
     fetched = _count_list1_kernel_fetches(monkeypatch)
 
     default = _list1_potential(wrangler, trav, mode_coefs, queue)
     assert len(fetched) == 1
 
     # A launch-only input: the kernel is the same, the evaluator is not.
-    wrangler.list1_extra_kwargs = {"case_encoding_warn_tol": 0.25}
+    wrangler.list1_extra_kwargs = {"list1_backend": "csr", "case_encoding_warn_tol": 0.25}
     with_tol = _list1_potential(wrangler, trav, mode_coefs, queue)
     assert len(fetched) == 2
     assert fetched[1] is not fetched[0]
     assert fetched[1].extra_kwargs["case_encoding_warn_tol"] == 0.25
 
     # Back to the defaults: the first evaluator is used again.
-    wrangler.list1_extra_kwargs = {}
+    wrangler.list1_extra_kwargs = {"list1_backend": "csr"}
     again = _list1_potential(wrangler, trav, mode_coefs, queue)
     assert len(fetched) == 2
     assert len(wrangler._list1_evaluators) == 2
