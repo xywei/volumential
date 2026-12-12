@@ -31,6 +31,7 @@ from volumential.tree_interactive_build import (
     build_particle_tree_from_box_tree,
 )
 from volumential.wranglers import (
+    FPNDFMMLibExpansionWrangler,
     FPNDFMMLibTreeIndependentDataForWrangler,
     FPNDSumpyTreeIndependentDataForWrangler,
 )
@@ -340,10 +341,15 @@ def test_cross_backend_sumpy_equals_fmmlib_on_graded_tree(fp64_queue, shared_tab
     ti_f = FPNDFMMLibTreeIndependentDataForWrangler(
         fp64_queue.context, None, None, knls, exclude_self=True
     )
-    wr_f = ti_f.get_wrangler(
-        fp64_queue, trav.tree, tbl, np.float64, lambda k, ka, t, lev: fmm_order,
-        quad_order=q_order, traversal=trav,
+    wr_f = FPNDFMMLibExpansionWrangler(
+        ti_f, fp64_queue, trav.tree, [tbl], np.complex128,
+        lambda k, ka, t, lev: fmm_order, q_order, traversal=trav,
     )
-    u_fmmlib = np.asarray(vfmm.drive_volume_fmm(trav, wr_f, rho * wts, rho))
+    raw_f = vfmm.drive_volume_fmm(trav, wr_f, rho * wts, rho)
+    if isinstance(raw_f, (list, tuple)) or (
+        isinstance(raw_f, np.ndarray) and raw_f.dtype == object
+    ):
+        raw_f = raw_f[0]
+    u_fmmlib = np.real(np.asarray(raw_f))
     rel = np.linalg.norm(u_sumpy - u_fmmlib) / np.linalg.norm(u_sumpy)
     assert rel < (1e-7 if dim == 2 else 1e-6), f"dim={dim} Sumpy vs FMMLib rel diff={rel:.3e}"

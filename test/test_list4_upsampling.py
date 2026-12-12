@@ -536,7 +536,7 @@ def test_list4_far_field_integrates_the_interpolant(fp64_queue, backend, dim, q_
     """Default List 4 integrates each source box's interpolant; list4_upsampling=1 gives the point sum."""
     ctx, queue = fp64_queue.context, fp64_queue
     if backend == "sumpy":
-        _, q_points, q_weights, tree, trav, make_wrangler = _sumpy_list4_setup(ctx, dim, q_order, fmm_order)
+        queue, q_points, q_weights, tree, trav, make_wrangler = _sumpy_list4_setup(ctx, dim, q_order, fmm_order)
         user_weights = _density(np.array([q_points[i].get(queue) for i in range(dim)])) * q_weights.get(queue)
         weights = make_wrangler().reorder_sources(cl.array.to_device(queue, user_weights))
         weights_host = weights.get(queue)
