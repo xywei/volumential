@@ -25,6 +25,15 @@ class NearFieldPayloadCacheMixin:
     ``_nearfield_device_payload_cache_max``.
     """
 
+    def _init_nearfield_caches(self, list1_extra_kwargs=None):
+        from collections import OrderedDict
+
+        self.list1_extra_kwargs = dict(list1_extra_kwargs) if list1_extra_kwargs else {}
+        self._table_layout_validation_cache = set()
+        self._nearfield_device_payload_cache = OrderedDict()
+        self._nearfield_device_payload_cache_max = 16
+        self._list1_evaluators = OrderedDict()
+
     def _get_cached_nearfield_payload(
         self,
         cache_key,

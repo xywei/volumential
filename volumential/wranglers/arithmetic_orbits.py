@@ -23,6 +23,7 @@ from volumential.orbit_arithmetic import (  # noqa: F401
     _evaluate_compact_arithmetic_orbit_entry,
     _kernel_axis_preserving_arithmetic_symmetry,
     _rank_multiset,
+    build_arithmetic_case_metadata,
 )
 
 
@@ -52,66 +53,23 @@ def _build_arithmetic_orbit_reconstruction(
     if arithmetic_symmetry is None:
         return None
 
-    axis_sign_power = arithmetic_symmetry["axis_sign_power"]
-    axis_groups = arithmetic_symmetry["axis_groups"]
-    axis_direction_signs = arithmetic_symmetry["axis_direction_signs"]
-    direction_sign_axis = arithmetic_symmetry["direction_sign_axis"]
     if table.n_q_points > np.iinfo(np.uint16).max:
         return None
 
-    case_vecs = np.asarray(table.interaction_case_vecs, dtype=np.int32)
-    canonical_case_ids = np.empty(table.n_cases, dtype=np.int32)
-    case_axis_perm = np.empty((table.n_cases, table.dim), dtype=np.uint8)
-    case_axis_sign = np.empty((table.n_cases, table.dim), dtype=np.int8)
-    case_axis_group = np.empty((table.n_cases, table.dim), dtype=np.uint8)
-
-    for case_id, case_vec in enumerate(case_vecs):
-        axis_perm, axis_sign, axis_group = _case_arithmetic_axis_descriptors(
-            case_vec,
-            axis_groups=axis_groups,
-            direction_signs=axis_direction_signs,
-        )
-        canonical_vec = _canonical_case_from_axis_descriptors(
-            case_vec,
-            axis_perm,
-            axis_sign,
-        )
-        canonical_case_ids[case_id] = int(
-            table.case_indices[table.case_encode(canonical_vec)]
-        )
-        case_axis_perm[case_id, :] = axis_perm
-        case_axis_sign[case_id, :] = axis_sign
-        case_axis_group[case_id, :] = axis_group
-
-    unique_canonical_case_ids = np.unique(canonical_case_ids)
-    if len(unique_canonical_case_ids) > np.iinfo(np.uint16).max:
+    meta = build_arithmetic_case_metadata(table, arithmetic_symmetry)
+    if meta is None:
         return None
 
-    canonical_case_rank_by_id = {
-        int(case_id): rank for rank, case_id in enumerate(unique_canonical_case_ids)
-    }
-    case_orbit_ranks = np.empty(table.n_cases, dtype=np.uint16)
-
-    for case_id in range(table.n_cases):
-        case_orbit_ranks[case_id] = canonical_case_rank_by_id[
-            int(canonical_case_ids[case_id])
-        ]
-
-    case_value_counts = np.empty(len(unique_canonical_case_ids), dtype=np.int64)
-    for case_rank, canonical_case_id in enumerate(unique_canonical_case_ids):
-        case_value_counts[case_rank] = _compact_arithmetic_case_value_count(
-            case_axis_sign[canonical_case_id],
-            case_axis_group[canonical_case_id],
-            table.quad_order,
-        )
-
-    case_value_offsets_i64 = np.zeros(len(unique_canonical_case_ids) + 1, dtype=np.int64)
-    case_value_offsets_i64[1:] = np.cumsum(case_value_counts, dtype=np.int64)
-    if case_value_offsets_i64[-1] > np.iinfo(np.int32).max:
-        return None
-    case_value_offsets = case_value_offsets_i64.astype(np.int32)
-
-    n_compact_entries = int(case_value_offsets_i64[-1])
+    case_orbit_ranks = meta["case_orbit_ranks"]
+    case_axis_perm = meta["case_axis_perm"]
+    case_axis_sign = meta["case_axis_sign"]
+    case_axis_group = meta["case_axis_group"]
+    case_value_offsets = meta["case_value_offsets"]
+    axis_sign_power = meta["axis_sign_power"]
+    axis_direction_signs = meta["axis_direction_signs"]
+    direction_sign_axis = meta["direction_sign_axis"]
+    unique_canonical_case_ids = meta["canonical_case_ids"]
+    n_compact_entries = meta["n_compact_entries"]
     layout_entry_ids = np.full(n_compact_entries, -1, dtype=np.int64)
     layout_entry_scales = np.ones(n_compact_entries, dtype=np.int8)
     sign_convention_conflict_count = 0
@@ -208,16 +166,7 @@ def _build_arithmetic_orbit_reconstruction(
     }
 
 
-def _build_scalar_arithmetic_orbit_reconstruction(
-    table,
-    table_entry_ids,
-    table_entry_scales,
-):
-    return _build_arithmetic_orbit_reconstruction(
-        table,
-        table_entry_ids,
-        table_entry_scales,
-    )
+_build_scalar_arithmetic_orbit_reconstruction = _build_arithmetic_orbit_reconstruction
 
 
 def _build_fast_scalar_arithmetic_orbit_reconstruction(table):
