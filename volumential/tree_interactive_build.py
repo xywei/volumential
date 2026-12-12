@@ -226,7 +226,18 @@ def _enforce_level_restriction(tob, *, _already_rebuilt: bool = False):
         tob = _rebuild_tob_from_geometry(tob)
 
     raw_max_nboxes = os.environ.get("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "").strip()
-    max_nboxes = int(raw_max_nboxes) if raw_max_nboxes.isdigit() and int(raw_max_nboxes) > 0 else None
+    max_nboxes = None
+    if raw_max_nboxes:
+        try:
+            parsed_max_nboxes = int(raw_max_nboxes)
+        except ValueError:
+            logger.warning(
+                "Invalid integer for VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=%r; ignoring.",
+                raw_max_nboxes,
+            )
+        else:
+            if parsed_max_nboxes > 0:
+                max_nboxes = parsed_max_nboxes
     if max_nboxes is not None and tob.nboxes > max_nboxes:
         raise RuntimeError(
             f"level-restriction nboxes limit exceeded (nboxes={tob.nboxes}, max_nboxes={max_nboxes})"

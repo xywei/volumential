@@ -319,12 +319,14 @@ def _clone_source_side_tree_as_targets(tree, queue):
             box_target_counts_nonchild=tree.box_source_counts_nonchild,
             box_target_counts_cumul=tree.box_source_counts_cumul,
             box_target_bounding_box_min=(
-                getattr(tree, "box_source_bounding_box_min", None)
-                or getattr(tree, "box_target_bounding_box_min", None)
+                tree.box_source_bounding_box_min
+                if getattr(tree, "box_source_bounding_box_min", None) is not None
+                else getattr(tree, "box_target_bounding_box_min", None)
             ),
             box_target_bounding_box_max=(
-                getattr(tree, "box_source_bounding_box_max", None)
-                or getattr(tree, "box_target_bounding_box_max", None)
+                tree.box_source_bounding_box_max
+                if getattr(tree, "box_source_bounding_box_max", None) is not None
+                else getattr(tree, "box_target_bounding_box_max", None)
             ),
         )
     except TypeError:

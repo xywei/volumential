@@ -8,6 +8,7 @@ from functools import lru_cache
 from warnings import warn
 
 import loopy as lp
+from loopy.types import AtomicNumpyType
 import numpy as np
 import pyopencl as cl
 from arraycontext import flatten
@@ -357,7 +358,7 @@ class ElementsToSourcesLookupBuilder:
                             {code_get_point}
                             {code_compute_simplex_measures}
                             if {code_measures_have_common_sign}
-                                result[source_id] = iel {{id=write_elem}}
+                                result[source_id] = minimum(result[source_id], iel) {{id=write_elem, atomic}}
                             end
                         end
                     end
@@ -370,7 +371,7 @@ class ElementsToSourcesLookupBuilder:
                 lp.GlobalArg("box_source_starts", np.int32, "nboxes"),
                 lp.GlobalArg("box_source_counts_cumul", np.int32, "nboxes"),
                 lp.GlobalArg("leaves_near_ball_lists", np.int32, None),
-                lp.GlobalArg("result", np.int32, "nsources"),
+                lp.GlobalArg("result", AtomicNumpyType(np.int32), "nsources"),
                 "...",
             ],
             name="build_sources_in_simplex_lookup",
@@ -406,13 +407,14 @@ class ElementsToSourcesLookupBuilder:
 
         exec_knl = self._get_simplex_lookup_executor(actx.queue.context)
         verts_dev = [cl.array.to_device(actx.queue, v) for v in self.discr.mesh.vertices]
+        nelements = self.discr.mesh.nelements
         evt, (source_to_element,) = exec_knl(
             actx.queue,
             dim=self.dim,
             nboxes=self.tree.nboxes,
-            nelements=self.discr.mesh.nelements,
+            nelements=nelements,
             nsources=self.tree.nsources,
-            result=cl.array.zeros(actx.queue, self.tree.nsources, dtype=np.int32) - 1,
+            result=cl.array.zeros(actx.queue, self.tree.nsources, dtype=np.int32) + nelements,
             mesh_vertex_indices=self.discr.mesh.groups[0].vertex_indices,
             box_source_starts=self.tree.box_source_starts,
             box_source_counts_cumul=self.tree.box_source_counts_cumul,
@@ -423,11 +425,19 @@ class ElementsToSourcesLookupBuilder:
             **{f"source_points_{i}": self.tree.sources[i] for i in range(self.dim)},
         )
 
+        if self.tree.nsources > 0:
+            evt.wait()
+            max_elem = int(cl.array.max(source_to_element, queue=actx.queue).get())
+            if max_elem >= nelements:
+                raise ValueError(
+                    "Found source point(s) not covered by any mesh element."
+                )
+
         starts, lists, evt = self.key_value_sorter(
             actx.queue,
             keys=source_to_element,
             values=cl.array.arange(actx.queue, self.tree.nsources, dtype=self.tree.box_id_dtype),
-            nkeys=self.discr.mesh.nelements,
+            nkeys=nelements,
             starts_dtype=self.tree.box_id_dtype,
             wait_for=[evt],
         )
