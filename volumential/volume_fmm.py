@@ -448,7 +448,7 @@ def drive_volume_fmm(
     """Evaluate a volume potential via the two-pass FMM plus table-driven List 1.
 
     :arg traversal: A :mod:`boxtree` FMM traversal.
-    :arg expansion_wrangler: An :class:`ExpansionWranglerInterface` implementation.
+    :arg expansion_wrangler: An :class:`~volumential.expansion_wrangler_interface.ExpansionWranglerInterface` implementation.
     :arg src_weights: Source density multiplied by quadrature weights (far field).
     :arg src_func: Bare source density (near-field table contraction).
     :arg direct_evaluation: Bypass FMM and run a global direct P2P sum.
