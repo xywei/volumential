@@ -14,14 +14,12 @@ import pytest
 import volumential.singular_integral_2d as squad
 from volumential.singular_integral_2d import (
     box_quad,
-    tria_quad,
-    tria_quad_duffy_radial,
+    box_quad_duffy_radial,
+    box_quad_duffy_radial_nd,
 )
 
 
-def test_radial_duffy_quadrature_matches_adaptive_triangle_baseline():
-    tria = ((0.0, 0.0), (1.0, 0.0), (0.3, 0.8))
-
+def test_radial_duffy_quadrature_matches_adaptive_box_baseline():
     cases = [
         lambda x, y: np.log(np.sqrt(x * x + y * y)),
         lambda x, y: 1.0 / np.sqrt(x * x + y * y),
@@ -29,53 +27,34 @@ def test_radial_duffy_quadrature_matches_adaptive_triangle_baseline():
     ]
 
     for func in cases:
-        baseline, _ = tria_quad(
-            func,
-            tria,
-            tol=1e-12,
-            rtol=1e-12,
-            maxiter=80,
-            miniter=3,
-            vec_func=False,
+        baseline, _ = box_quad_duffy_radial(
+            func, 0.0, 1.0, 0.0, 1.0, (0.0, 0.0),
+            radial_rule="adaptive", deg_theta=20,
         )
-
-        val, _ = tria_quad_duffy_radial(
-            func,
-            tria,
-            radial_rule="tanh-sinh-fast",
-            deg_theta=20,
-            radial_quad_order=61,
-            mp_dps=50,
+        val, _ = box_quad_duffy_radial(
+            func, 0.0, 1.0, 0.0, 1.0, (0.0, 0.0),
+            radial_rule="tanh-sinh-fast", deg_theta=20, radial_quad_order=61,
         )
+        assert abs(val - baseline) / max(1.0, abs(baseline)) < 1e-10
 
-        assert abs(val - baseline) / max(1.0, abs(baseline)) < 1e-7
 
-
-def test_radial_duffy_adaptive_matches_adaptive_triangle_baseline():
-    tria = ((0.0, 0.0), (1.0, 0.0), (0.3, 0.8))
-
-    def func(x, y):
-        return 1.0 / np.sqrt(x * x + y * y)
-
-    baseline, _ = tria_quad(
-        func,
-        tria,
-        tol=1e-12,
-        rtol=1e-12,
-        maxiter=80,
-        miniter=3,
-        vec_func=False,
+def test_radial_duffy_exact_unit_square_integrals():
+    # Exact: int_{[0,1]^2} 1/r dx dy = 2 * arcsinh(1)
+    exact_inv_r = 2.0 * math.asinh(1.0)
+    val, _ = box_quad_duffy_radial(
+        lambda x, y: 1.0 / np.sqrt(x * x + y * y),
+        0.0, 1.0, 0.0, 1.0, (0.0, 0.0),
+        radial_rule="tanh-sinh-fast", deg_theta=20, radial_quad_order=61,
     )
+    assert abs(val - exact_inv_r) < 1e-13
 
-    val, _ = tria_quad_duffy_radial(
-        func,
-        tria,
-        radial_rule="adaptive",
-        deg_theta=20,
-        mp_dps=50,
+    # Exact: int_{[0,1]^2} log(r) dx dy = (pi/2 - 3 + log(2)) / 2
+    exact_log_r = 0.5 * (0.5 * math.pi - 3.0 + math.log(2.0))
+    val_log, _ = box_quad(
+        lambda x, y: np.log(np.sqrt(x * x + y * y)),
+        0.0, 1.0, 0.0, 1.0, (0.0, 0.0),
     )
-
-    assert abs(val - baseline) / max(1.0, abs(baseline)) < 1e-10
+    assert abs(val_log - exact_log_r) < 1e-13
 
 
 @pytest.mark.parametrize(
@@ -130,7 +109,7 @@ def test_radial_duffy_keeps_the_imaginary_part(radial_rule):
     keeps the real part: a complex kernel lost its imaginary part with only a
     ``ComplexWarning`` to show for it.
     """
-    tria = ((0.0, 0.0), (1.0, 0.0), (0.3, 0.8))
+    box = (0.0, 1.0, 0.0, 1.0)
     rule = {
         "radial_rule": radial_rule,
         "deg_theta": 8,
@@ -140,8 +119,8 @@ def test_radial_duffy_keeps_the_imaginary_part(radial_rule):
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", np.exceptions.ComplexWarning)
-        real_val, _ = tria_quad_duffy_radial(_log_r, tria, **rule)
-        complex_val, _ = tria_quad_duffy_radial(_complex_log_r, tria, **rule)
+        real_val, _ = box_quad_duffy_radial(_log_r, *box, (0.0, 0.0), **rule)
+        complex_val, _ = box_quad_duffy_radial(_complex_log_r, *box, (0.0, 0.0), **rule)
 
     assert not np.iscomplexobj(real_val)
     assert np.iscomplexobj(complex_val)

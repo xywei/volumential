@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 __copyright__ = "Copyright (C) 2017 - 2018 Xiaoyu Wei"
 
 __doc__ = """Near-field interaction tables and the manager that owns them.
@@ -7,26 +8,6 @@ Tables are stored in SQLite format and managed through
 :class:`TableRequest` -- a :class:`KernelSpec` plus a
 :class:`TableDiscretization` -- to a table that is built, loaded from the
 database, or reconstructed from a symmetry-reduced one.
-"""
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 """
 
 import logging
@@ -318,6 +299,17 @@ def _request_identity(table_request):
     )
 
 
+def _direct_build_routing(table):
+    """Return the recorded direct-build routing for *table*, or ``'unknown'``."""
+    routing = getattr(table, "build_routing", None)
+    return "unknown" if routing is None else str(routing)
+
+
+def _direct_build_fallback_reason(table):
+    """Return the recorded scalar-fallback reason for *table*, if any."""
+    return getattr(table, "build_fallback_reason", None)
+
+
 def _refuse_unverified_build_routing(table, table_request, build_method=None):
     """Refuse a cached table whose routing strict mode would not have produced.
 
@@ -353,11 +345,9 @@ def _refuse_unverified_build_routing(table, table_request, build_method=None):
     if build_method == EXTERNAL_TABLE_BUILD_METHOD:
         return
 
-    import volumential.opcounters as opcounters
-
     from volumential.nearfield_potential_table import DUFFY_BUILD_ROUTINGS
 
-    routing = opcounters.direct_build_routing(table)
+    routing = _direct_build_routing(table)
     # Anything outside the recognized set is corrupt provenance, not
     # verified provenance: a damaged payload whose routing reads
     # "scalar-fallbac" says nothing about which builder ran, so strict
@@ -368,7 +358,7 @@ def _refuse_unverified_build_routing(table, table_request, build_method=None):
 
     identity = _request_identity(table_request)
     if routing == "scalar-fallback":
-        reason = opcounters.direct_build_fallback_reason(table)
+        reason = _direct_build_fallback_reason(table)
         detail = (
             "was produced by the scalar Duffy fallback"
             + (f" ({reason})" if reason else "")
@@ -444,9 +434,7 @@ def _stale_complex_2d_scalar_build(
     if revision is not None and revision >= _COMPLEX_2D_SCALAR_FIX_REVISION:
         return None
 
-    from volumential import opcounters
-
-    routing = opcounters.direct_build_routing(table)
+    routing = _direct_build_routing(table)
     if routing == "batched":
         return None
 
@@ -551,9 +539,7 @@ def _stale_tanh_sinh_node_set_build(
     if revision is not None and revision >= _TANH_SINH_NODE_SET_FIX_REVISION:
         return None
 
-    from volumential import opcounters
-
-    routing = opcounters.direct_build_routing(table)
+    routing = _direct_build_routing(table)
     if table_request.dim == 2 and routing in _SCALAR_ROUTINGS:
         return None
 

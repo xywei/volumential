@@ -1,25 +1,4 @@
-__copyright__ = "Copyright (C) 2026 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-"""
-
+# SPDX-License-Identifier: MIT
 __doc__ = """Tests for :class:`volumential.kernel_cache.KernelCacheWrapper`.
 
 The wrapper reads Volumential's caching and optimization switches together
@@ -37,7 +16,7 @@ import pyopencl as cl
 import sumpy
 
 import volumential
-from volumential import box_operators, expression_eval, kernel_cache
+from volumential import expression_eval, kernel_cache
 from volumential.expression_eval import ScalarFieldExpressionEvaluation
 from volumential.kernel_cache import KernelCacheWrapper
 
@@ -200,22 +179,12 @@ def test_sumpy_optimization_switch_still_routes_to_get_kernel(
 # {{{ host core count in the cache key
 
 
-def test_split_helper_is_shared():
-    assert box_operators._split_over_boxes is kernel_cache._split_over_host_cpus
-
-
 def test_split_helper_matches_a_direct_split():
     evaluator = ScalarFieldExpressionEvaluation(dim=2, expression=pmbl.var("x0"))
     expected = lp.split_iname(
         evaluator.get_kernel(), split_iname="itgt", inner_length=4, inner_tag="g.0"
     )
     assert evaluator.get_optimized_kernel(ncpus=4) == expected
-
-    box_sum = box_operators.BoxSum(2, 3)
-    expected = lp.split_iname(
-        box_sum.get_kernel(), split_iname="bid", inner_length=4, inner_tag="g.0"
-    )
-    assert box_sum.get_optimized_kernel(ncpus=4) == expected
 
 
 def test_scalar_field_eval_cache_key_records_ncpus(code_cache):
@@ -224,21 +193,6 @@ def test_scalar_field_eval_cache_key_records_ncpus(code_cache):
     )
     evaluator.get_cached_optimized_kernel(ncpus=2)
     evaluator.get_cached_optimized_kernel(ncpus=3)
-
-    key_2, key_3 = code_cache.writes
-    assert key_2 != key_3
-    assert ("ncpus", 2) in key_2
-    assert ("ncpus", 3) in key_3
-
-
-@pytest.mark.parametrize(
-    "operator_class",
-    [box_operators.BoxSum, box_operators.DiscreteLegendreTransform],
-)
-def test_box_operator_cache_key_records_ncpus(code_cache, operator_class):
-    operator = operator_class(2, 3)
-    operator.get_cached_optimized_kernel(ncpus=2)
-    operator.get_cached_optimized_kernel(ncpus=3)
 
     key_2, key_3 = code_cache.writes
     assert key_2 != key_3
@@ -266,25 +220,6 @@ def test_scalar_field_eval_call_passes_the_host_core_count(monkeypatch):
         evaluator(None, np.zeros((2, 4)))
 
     assert requests == [{"ncpus": 7}]
-
-
-@pytest.mark.parametrize(
-    "operator_class",
-    [box_operators.BoxSum, box_operators.DiscreteLegendreTransform],
-)
-def test_box_operator_call_passes_the_host_core_count(monkeypatch, operator_class):
-    operator = operator_class(2, 3)
-    requests = []
-    monkeypatch.setattr(box_operators, "_host_cpu_count", lambda: 5)
-    monkeypatch.setattr(box_operators, "_box_filter_multiplier", lambda *_args: None)
-    monkeypatch.setattr(
-        operator, "get_cached_optimized_kernel", _stop_and_record(requests)
-    )
-
-    with pytest.raises(_KernelRequestedError):
-        operator(None, None, None)
-
-    assert requests == [{"ncpus": 5}]
 
 
 def test_scalar_field_eval_runs_on_device(ctx_factory, code_cache):

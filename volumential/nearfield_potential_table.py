@@ -1,25 +1,4 @@
-__copyright__ = "Copyright (C) 2017 - 2018 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-"""
-
+# SPDX-License-Identifier: MIT
 import cmath
 import logging
 import numbers
@@ -928,31 +907,6 @@ class SymmetryReductionDiagnostics:
     l2_reconstruction_error: object = None
 
 
-def _self_tp(vec, tpd=2):
-    """
-    Self tensor product
-    """
-    assert len(vec.shape) == 1
-    if tpd == 1:
-        return vec
-    elif tpd == 2:
-        return vec.reshape([len(vec), 1]) * vec.reshape([1, len(vec)])
-    elif tpd == 3:
-        return (
-            vec.reshape([len(vec), 1, 1])
-            * vec.reshape([1, len(vec), 1])
-            * vec.reshape([1, 1, len(vec)])
-        )
-    else:
-        raise NotImplementedError
-
-
-def _orthonormal(n, i):
-    eb = np.zeros(n)
-    eb[i] = 1
-    return eb
-
-
 def constant_one(x, y=None, z=None):
     """The constant function one, broadcast to the shape of *x*."""
     return np.ones(np.array(x).shape)
@@ -982,124 +936,6 @@ def get_laplace(dim):
             return -0.25 * np.log(np.array(x) ** 2 + np.array(y) ** 2) / np.pi
 
         return laplace
-
-
-def get_cahn_hilliard(dim, b=0, c=0, approx_at_origin=False):
-    r"""The 2D Cahn-Hilliard kernel as a plain callable of its components.
-
-    With :math:`\lambda_1^2` and :math:`\lambda_2^2` the two roots of
-    :math:`\lambda^2 - b\lambda + c`, the returned function evaluates
-
-    .. math::
-
-        -\frac{1}{2\pi(\lambda_1^2 - \lambda_2^2)}
-        \bigl( K_0(\lambda_1 r) - K_0(\lambda_2 r) \bigr),
-
-    the same expression that
-    :class:`volumential.table_manager.CahnHilliardKernel` carries
-    symbolically.  With *approx_at_origin*, each :math:`K_0` is replaced by a
-    small-argument series with the leading logarithmic term removed
-    analytically.
-
-    Distinct positive roots only, and all three inequalities are strict:
-
-    .. math::
-
-        b > 0, \qquad c > 0, \qquad b^2 > 4c.
-
-    The first two make both roots of :math:`\lambda^2 - b\lambda + c`
-    positive (they are its sum and its product) and the third makes them
-    distinct, which is what the three steps here need: the real
-    ``numpy.sqrt`` of each root, a nonzero :math:`\lambda_1^2 -
-    \lambda_2^2` in the prefactor, and a nonzero denominator in the
-    stabilized quadratic formula.  Each boundary case breaks a different one
-    -- :math:`b^2 = 4c` collapses the prefactor, :math:`c = 0` reaches a
-    :math:`0/0`, a negative root reaches :math:`\sqrt{\text{negative}}` --
-    and all of them produce a callable that returns ``nan`` rather than
-    raising, so check the coefficients before tabulating with it.
-    :class:`volumential.table_manager.CahnHilliardKernel` is not restricted
-    this way: it takes the complex square root and rejects coincident roots
-    outright.
-    """
-    if dim != 2:
-        raise NotImplementedError(
-            "Kernel function Laplace" + str(dim) + "D not implemented."
-        )
-    else:
-
-        def quadratic_formula_1(a, b, c):
-            return (-b + np.sqrt(b**2 - 4 * a * c)) / (2 * a)
-
-        def quadratic_formula_2(a, b, c):
-            return (-b - np.sqrt(b**2 - 4 * a * c)) / (2 * a)
-
-        def citardauq_formula_1(a, b, c):
-            return 2 * c / (-b - np.sqrt(b**2 - 4 * a * c))
-
-        def citardauq_formula_2(a, b, c):
-            return 2 * c / (-b + np.sqrt(b**2 - 4 * a * c))
-
-        def f(x):
-            return x**2 - b * x + c
-
-        root11 = quadratic_formula_1(1, -b, c)
-        root12 = citardauq_formula_1(1, -b, c)
-        if np.abs(f(root11)) < np.abs(f(root12)):
-            lam1 = np.sqrt(root11)
-        else:
-            lam1 = np.sqrt(root12)
-
-        root21 = quadratic_formula_2(1, -b, c)
-        root22 = citardauq_formula_2(1, -b, c)
-        if np.abs(f(root21)) < np.abs(f(root22)):
-            # This branch wrote ``lam1`` until 2026-09, which clobbered the
-            # first root and left ``lam2`` unbound: every coefficient pair
-            # that took it raised ``UnboundLocalError`` two statements later.
-            lam2 = np.sqrt(root21)
-        else:
-            lam2 = np.sqrt(root22)
-
-        # assert np.abs(f(lam1**2)) < 1e-12
-        # assert np.abs(f(lam2**2)) < 1e-12
-
-        lambdas = sorted([lam1, lam2], key=abs, reverse=True)  # biggest first
-        lam1 = lambdas[0]
-        lam2 = lambdas[1]
-
-        import scipy.special as sp
-
-        def cahn_hilliard(x, y):
-            r = np.sqrt(np.array(x) ** 2 + np.array(y) ** 2)
-
-            # Leading order removed analytically
-            def k0_approx(rr, lam):
-                euler_constant = 0.57721566490153286060651209008240243104215933593992
-                r = rr * lam
-                return (
-                    -(np.log(lam) + euler_constant)
-                    - (np.log(r / 2) + euler_constant) * (r**2 / 4 + r**4 / 64)
-                    + (r**2 / 4 + r**4 * 3 / 128)
-                )
-
-            if approx_at_origin:
-                return (
-                    -1
-                    / (2 * np.pi * (lam1**2 - lam2**2))
-                    * (k0_approx(r, lam1) - k0_approx(r, lam2))
-                )
-            else:
-                return (
-                    -1
-                    / (2 * np.pi * (lam1**2 - lam2**2))
-                    * (sp.kn(0, lam1 * r) - sp.kn(0, lam2 * r))
-                )
-
-        return cahn_hilliard
-
-
-def get_cahn_hilliard_laplacian(dim, b=0, c=0):
-    """Not implemented; always raises :exc:`NotImplementedError`."""
-    raise NotImplementedError("Cahn-Hilliard-Laplacian kernel function not implemented")
 
 
 # }}} End kernel function getters
@@ -1645,119 +1481,9 @@ class NearFieldInteractionTable:
 
         return mode
 
-    def get_mode_cheb_coeffs(self, mode_index, cheb_order):
-        """
-        Cheb coeffs of a mode.
-        The projection process is performed on [0,1]^dim.
-        """
-
-        import scipy.special as sps
-
-        cheby_nodes, _, cheby_weights = sps.chebyt(cheb_order).weights.T  # pylint: disable=E1136,E0633
-        window = [0, 1]
-
-        cheby_nodes = cheby_nodes * (window[1] - window[0]) / 2 + np.mean(window)
-        cheby_weights = cheby_weights * (window[1] - window[0]) / 2
-
-        mode = self.get_template_mode(mode_index)
-        grid = np.meshgrid(*[cheby_nodes for d in range(self.dim)], indexing="ij")
-        mvals = mode(*grid)
-
-        from numpy.polynomial.chebyshev import Chebyshev
-
-        coef_scale = 2 * np.ones(cheb_order) / cheb_order
-        coef_scale[0] /= 2
-        basis_1d = np.array(
-            [
-                Chebyshev(coef=_orthonormal(cheb_order, i), domain=window)(cheby_nodes)
-                for i in range(cheb_order)
-            ]
-        )
-
-        from itertools import product
-
-        if self.dim == 1:
-            basis_set = basis_1d
-
-        elif self.dim == 2:
-            basis_set = np.array(
-                [
-                    b1.reshape([cheb_order, 1]) * b2.reshape([1, cheb_order])
-                    for b1, b2 in product(*[basis_1d for d in range(self.dim)])
-                ]
-            )
-
-        elif self.dim == 3:
-            basis_set = np.array(
-                [
-                    b1.reshape([cheb_order, 1, 1])
-                    * b2.reshape([1, cheb_order, 1])
-                    * b3.reshape([1, 1, cheb_order])
-                    for b1, b2, b3 in product(*[basis_1d for d in range(self.dim)])
-                ]
-            )
-
-        mode_cheb_coeffs = np.array(
-            [np.sum(mvals * basis) for basis in basis_set]
-        ) * _self_tp(coef_scale, self.dim).reshape(-1)
-
-        # purge small coeffs whose magnitude are less than 8 times machine epsilon
-        mode_cheb_coeffs[
-            np.abs(mode_cheb_coeffs) < 8 * np.finfo(mode_cheb_coeffs.dtype).eps
-        ] = 0
-
-        return mode_cheb_coeffs
-
     # }}} End basis modes in the template box
 
     # {{{ build table via transform
-
-    @memoize_method
-    def get_symmetry_transform(self, source_mode_index):
-        """Apply proper transforms to map source mode to a reduced region
-
-        Returns:
-        - a transform that can be applied on the interaction case
-        vectors connection box centers.
-        - a transform that can be applied to the mode/point indices.
-        """
-        # mat = np.diag(np.ones(self.dim))
-
-        # q_points must be sorted in (ascending) dictionary order
-        k = np.zeros(self.dim)
-        resid = source_mode_index
-        for d in range(-1, -1 - self.dim, -1):
-            k[d] = resid % self.quad_order
-            resid = resid // self.quad_order
-
-        s1 = np.sign((self.quad_order - 0.5) / 2 - k)
-        for d in range(self.dim):
-            if s1[d] < 0:
-                k[d] = self.quad_order - 1 - k[d]
-
-        s2 = sorted(range(len(k)), key=lambda i: abs(k[i]))
-
-        def symmetry_transform(vec):
-            nv = np.array(vec) * s1
-            return nv[s2]
-
-        def qpoint_index_transform(index):
-            k = np.zeros(self.dim, dtype=int)
-            resid = index
-            for d in range(-1, -1 - self.dim, -1):
-                k[d] = resid % self.quad_order
-                resid = resid // self.quad_order
-            assert resid == 0
-            for d in range(self.dim):
-                if s1[d] < 0:
-                    k[d] = self.quad_order - 1 - k[d]
-            k = k[s2]
-            new_id = 0
-            for d in range(self.dim):
-                new_id = new_id * int(self.quad_order) + k[d]
-            return new_id
-
-        return (symmetry_transform, qpoint_index_transform)
 
     def find_target_point(self, target_point_index, case_index):
         """Apply proper transforms to find the target point's coordinate.
@@ -1795,36 +1521,6 @@ class NearFieldInteractionTable:
         # print(vec, new_cntr, new_size)
 
         return new_cntr + new_size * (self.q_points[target_point_index] - self.center)
-
-    def lookup_by_symmetry(self, entry_id):
-        """Loop up table entry that is mapped to a region where:
-        - k_i <= q/2 in all direction i
-        - k_i's are sorted in ascending order
-
-        Returns the mapped entry_id
-        """
-
-        entry_info = self.decode_index(entry_id)
-        # source_mode = self.get_mode(
-        #    entry_info[
-        #        "source_mode_index"])
-        # target_point = self.find_target_point(
-        #    target_point_index=
-        #    entry_info[
-        #        "target_point_index"],
-        #    case_index=entry_info[
-        #        "case_index"])
-
-        vec_map, qp_map = self.get_symmetry_transform(entry_info["source_mode_index"])
-        # mapped (canonical) case_id
-        case_vec = self.interaction_case_vecs[entry_info["case_index"]]
-        cc_vec = vec_map(case_vec)
-        cc_id = self.case_indices[self.case_encode(cc_vec)]
-        cs_id = qp_map(entry_info["source_mode_index"])
-        ct_id = qp_map(entry_info["target_point_index"])
-        centry_id = self.get_entry_index(cs_id, ct_id, cc_id)
-
-        return entry_id, centry_id
 
     def get_entry_data(self, entry_id):
         """Return the requested entry value from full or orbit-reduced storage."""
@@ -2240,27 +1936,6 @@ class NearFieldInteractionTable:
             axes[:, axis] = residual % self.quad_order
             residual //= self.quad_order
         return axes
-
-    @staticmethod
-    def _uf_find(parent, idx):
-        while parent[idx] != idx:
-            parent[idx] = parent[parent[idx]]
-            idx = parent[idx]
-        return idx
-
-    @classmethod
-    def _uf_union(cls, parent, rank, ia, ib):
-        ra = cls._uf_find(parent, ia)
-        rb = cls._uf_find(parent, ib)
-        if ra == rb:
-            return
-        if rank[ra] < rank[rb]:
-            parent[ra] = rb
-        elif rank[ra] > rank[rb]:
-            parent[rb] = ra
-        else:
-            parent[rb] = ra
-            rank[ra] += 1
 
     @staticmethod
     def _signed_uf_find(parent, rel, idx):
@@ -3643,46 +3318,6 @@ class NearFieldInteractionTable:
             "n_entries": int(n_entries),
         }
 
-    def build_table_via_duffy_radial_batched_2d(
-        self,
-        queue,
-        radial_rule="tanh-sinh-fast",
-        deg_theta=20,
-        radial_quad_order=61,
-        mp_dps=50,
-        kernel_kwargs=None,
-    ):
-        if self.dim != 2:
-            raise ValueError("build_table_via_duffy_radial_batched_2d requires dim=2")
-        return self.build_table_via_duffy_radial_batched(
-            queue,
-            radial_rule=radial_rule,
-            deg_theta=deg_theta,
-            radial_quad_order=radial_quad_order,
-            mp_dps=mp_dps,
-            kernel_kwargs=kernel_kwargs,
-        )
-
-    def compute_nmlz(self, mode_id):
-        mode_func = self.get_mode(mode_id)
-        nmlz, err = squad.qquad(
-            func=mode_func,
-            a=0,
-            b=self.source_box_extent,
-            c=0,
-            d=self.source_box_extent,
-            tol=1.0,
-            rtol=1.0,
-            minitero=25,
-            miniteri=25,
-            maxitero=100,
-            maxiteri=100,
-        )
-        # FIXME: cannot pickle logger
-        if err > 1e-15:
-            logger.debug("Normalizer %d quad error is %e" % (mode_id, err))
-        return (mode_id, nmlz)
-
     def _build_normalizer_table_fast_gauss_legendre(self, pb=None):
         if self.dim != 2:
             return False
@@ -3690,9 +3325,6 @@ class NearFieldInteractionTable:
         ref_nodes, ref_weights = np.polynomial.legendre.leggauss(self.quad_order)
         expected_nodes = 0.5 * self.source_box_extent * (ref_nodes + 1.0)
 
-        # Mode construction assumes these are the 1D interpolation nodes in
-        # ascending order. If this assumption is violated, use the generic
-        # integration fallback.
         axis_nodes = np.array(
             [p[self.dim - 1] for p in self.q_points[: self.quad_order]],
             dtype=np.float64,
@@ -3712,34 +3344,30 @@ class NearFieldInteractionTable:
         return True
 
     def build_normalizer_table(self, pool=None, pb=None):
-        """
-        Build normalizers, used for log-scaled kernels,
-        currently only supported in 2D.
-        """
+        """Build mode integrals on ``[0, source_box_extent]**2`` for 2D log-scaled kernels."""
         assert self.dim == 2
 
         if self._build_normalizer_table_fast_gauss_legendre(pb=pb):
             return
 
-        if 0:
-            # FIXME: make everything needed for compute_nmlz picklable
-            if pool is None:
-                from multiprocessing import Pool
-
-                pool = Pool(processes=None)
-
-            for mode_id, nmlz in pool.imap_unordered(
-                self.compute_nmlz, range(self.n_q_points)
-            ):
-                self.mode_normalizers[mode_id] = nmlz
-                if pb is not None:
-                    pb.progress(1)
-        else:
-            for mode_id in range(self.n_q_points):
-                _, nmlz = self.compute_nmlz(mode_id)
-                self.mode_normalizers[mode_id] = nmlz
-                if pb is not None:
-                    pb.progress(1)
+        ref_nodes, ref_weights = np.polynomial.legendre.leggauss(self.quad_order)
+        pts = 0.5 * self.source_box_extent * (ref_nodes + 1.0)
+        wts = 0.5 * self.source_box_extent * ref_weights
+        xi = np.asarray(
+            [p[self.dim - 1] for p in self.q_points[: self.quad_order]],
+            dtype=np.float64,
+        )
+        bary_w = barycentric_lagrange_weights(xi)
+        w1d = np.array(
+            [
+                np.dot(wts, evaluate_lagrange_basis_1d(xi, k, pts, weights=bary_w))
+                for k in range(self.quad_order)
+            ],
+            dtype=self.dtype,
+        )
+        self.mode_normalizers[:] = np.multiply.outer(w1d, w1d).reshape(-1)
+        if pb is not None:
+            pb.progress(self.n_q_points)
 
     def _progress_step(self, nsteps=1):
         if self.pb is not None and nsteps > 0:
@@ -4241,55 +3869,6 @@ class NearFieldInteractionTable:
 
     # }}} End kernel exterior normalizer table
 
-    # {{{ query table and transform to actual box
-
-    def get_potential_scaler(
-        self, entry_id, source_box_size=1, kernel_type=None, kernel_power=None
-    ):
-        """Returns a helper function to rescale the table entry based on
-        source_box's actual size (edge length).
-        """
-        assert source_box_size > 0
-        a = source_box_size
-
-        if kernel_type is None:
-            kernel_type = self.kernel_type
-
-        if kernel_type is None:
-            raise NotImplementedError(
-                "Specify kernel type before performing scaling queries"
-            )
-
-        if kernel_type == "log":
-            assert kernel_power is None
-            source_mode_index = self.decode_index(entry_id)["source_mode_index"]
-            displacement = (a**2) * np.log(a) * self.mode_normalizers[source_mode_index]
-            scaling = a**2
-
-        elif kernel_type == "const":
-            displacement = 0
-            scaling = 1
-
-        elif kernel_type == "inv_power":
-            assert kernel_power is not None
-            displacement = 0
-            scaling = source_box_size ** (2 + kernel_power)
-
-        elif kernel_type == "rigid":
-            # TODO: add assertion for source box size
-            displacement = 0
-            scaling = 1
-
-        else:
-            raise NotImplementedError("Unsupported kernel type")
-
-        def scaler(pot_val):
-            return pot_val * scaling + displacement
-
-        return scaler
-
-
-# }}} End query table and transform to actual box
 
 # }}} End table data structure
 

@@ -387,18 +387,21 @@ def test_coerce_sqlite_int_accepts_int32_blob():
 
 
 def test_get_kernel_function_preserves_cahn_hilliard_coefficients(tmp_path):
+    import scipy.special as sps
+
     filename = tmp_path / "cache.sqlite"
-
-    b = 3.5
-    c = 2.0
-
+    b, c = 3.5, 2.0
     with NFTable(str(filename), progress_bar=False) as table_manager:
         knl_func = table_manager.get_kernel_function(2, "Cahn-Hilliard", b=b, c=c)
 
-    import volumential.nearfield_potential_table as npt
-
-    reference = npt.get_cahn_hilliard(2, b=b, c=c)
-    assert np.isclose(knl_func(0.2, 0.0), reference(0.2, 0.0))
+    disc = np.sqrt(b**2 - 4 * c)
+    lam1 = np.sqrt(0.5 * (b + disc))
+    lam2 = np.sqrt(0.5 * (b - disc))
+    r = 0.2
+    expected = -(sps.kn(0, lam1 * r) - sps.kn(0, lam2 * r)) / (
+        2 * np.pi * (lam1**2 - lam2**2)
+    )
+    assert np.isclose(knl_func(r, 0.0), expected)
 
 
 def test_get_kernel_function_rejects_partial_cahn_hilliard_coefficients(tmp_path):
