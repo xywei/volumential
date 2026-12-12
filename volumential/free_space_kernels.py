@@ -117,10 +117,13 @@ def biot_savart(i, j):
     return _Component(3, expr, 1/(4*pi), (axis,) if sign else ())
 
 
+def _r_power_log_r(r, power):
+    """Return ``r**power * log(r)``, branch-free and zero at ``r == 0``."""
+    return (r**power) * var("log")(r + 1.0e-300)
+
+
 def radial_basis(dim, family, *, epsilon=1.):
     """Real Gaussian, multiquadric, inverse multiquadric or thin-plate spline."""
-    from volumential.wranglers.kernels import _r_power_log_r
-
     _axes(dim, ())
     er = _positive(epsilon, "epsilon")*pymbolic_real_norm_2(make_sym_vector("d", dim))
     if family == "gaussian":

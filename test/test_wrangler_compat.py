@@ -36,12 +36,8 @@ LEGACY_NAMES = (
     "FPNDSumpyExpansionWrangler",
     "FPNDSumpyTreeIndependentDataForWrangler",
     "FPNDTreeIndependentDataForWrangler",
-    "HelmholtzSplitCacheAccounting",
     "SumpyTimingFuture",
     "_ARITHMETIC_RECONSTRUCTION_KINDS",
-    "_HelmholtzSplitSeriesRemainderKernel",
-    "_RadialPowerKernel",
-    "_RadialPowerLogKernel",
     "_array_layout_cache_token",
     "_barycentric_interp_matrix",
     "_build_arithmetic_orbit_reconstruction",
@@ -57,17 +53,12 @@ LEGACY_NAMES = (
     "_evaluate_compact_arithmetic_orbit_entry",
     "_extract_symmetry_source_direction",
     "_find_directional_source_derivative_kernel",
-    "_format_helmholtz_split_term_key",
     "_gauss_legendre_nodes_and_weights",
     "_kernel_axis_preserving_arithmetic_symmetry",
-    "_nearfield_table_payload_bytes",
-    "_normalize_helmholtz_split_term_key",
     "_prepare_table_data_and_entry_map",
     "_queue_from_array_like",
     "_rank_multiset",
     "_resolve_queue",
-    "_select_split_order_from_rho",
-    "_select_split_order_from_rho_components",
     "_table_data_fingerprint",
     "_target_kernels_include_source_derivatives",
     "_validate_table_box_particle_layout",
@@ -203,12 +194,10 @@ def test_mixins_are_in_the_wrangler_mro():
         FMMLibBatchedStagesMixin,
         FPNDFMMLibExpansionWrangler,
         FPNDSumpyExpansionWrangler,
-        HelmholtzSplitCorrectionMixin,
         NearFieldPayloadCacheMixin,
     )
 
     assert issubclass(FPNDSumpyExpansionWrangler, NearFieldPayloadCacheMixin)
-    assert issubclass(FPNDSumpyExpansionWrangler, HelmholtzSplitCorrectionMixin)
     assert issubclass(FPNDFMMLibExpansionWrangler, NearFieldPayloadCacheMixin)
     assert issubclass(FPNDFMMLibExpansionWrangler, FMMLibBatchedStagesMixin)
 

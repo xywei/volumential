@@ -130,7 +130,7 @@ payload checksum the load path verifies.
 
 - Mechanism and certificates: {mod}`volumential.rke_table_assembly`.
 - Online split that motivates the channel structure:
-  {doc}`../user-guide/helmholtz_split`.
+  the windowed RKE assembly workflow in {doc}`../user-guide/helmholtz_split`.
 - What a measurement of the assembly costs has to record before it is worth
   quoting — certificate status, condition numbers and per-parameter
   assembly, registration and load seconds all sit on top of it:

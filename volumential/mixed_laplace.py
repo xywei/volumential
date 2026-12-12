@@ -230,3 +230,93 @@ def _mixed_table(gradient_table, source_axis, source_direction, direction_name, 
     table.is_built = True
     table.build_method = EXTERNAL_TABLE_BUILD_METHOD
     return table
+
+
+def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, parameters):
+    """Assemble physical 2D mixed screened tables from Laplace mixed base tables."""
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        DirectionalSourceDerivative,
+        HelmholtzKernel,
+        LaplaceKernel,
+        YukawaKernel,
+    )
+    from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
+
+    outputs = wrangler.tree_indep.target_kernels
+    is_mixed_screened = all(
+        isinstance(k, AxisTargetDerivative)
+        and k.dim == 2
+        and isinstance(k.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
+        and isinstance(k.inner_kernel.inner_kernel, (HelmholtzKernel, YukawaKernel))
+        and getattr(wrangler.near_field_table[repr(k)][0], "integral_knl", None)
+        == k.replace_base_kernel(LaplaceKernel(2))
+        for k in outputs
+    )
+    if not is_mixed_screened:
+        # Reject legacy Laplace proxy tables supplied for Helmholtz/Yukawa solves
+        # when no mixed-derivative conversion runs, so callers cannot silently
+        # evaluate Laplace near-field entries for a screened solve.
+        for k in outputs:
+            base = k.get_base_kernel() if hasattr(k, "get_base_kernel") else k
+            if not isinstance(base, (HelmholtzKernel, YukawaKernel)):
+                continue
+            for tbl in wrangler.near_field_table.get(repr(k), ()):
+                tbl_knl = getattr(tbl, "integral_knl", None)
+                tbl_base = (
+                    tbl_knl.get_base_kernel()
+                    if tbl_knl is not None and hasattr(tbl_knl, "get_base_kernel")
+                    else tbl_knl
+                )
+                if isinstance(tbl_base, LaplaceKernel) or getattr(tbl, "kernel_type", None) in (
+                    "log",
+                    "inv_power",
+                ):
+                    raise ValueError(
+                        f"Laplace proxy near-field table cannot be used for {base!r}; "
+                        "supply physical per-level screened tables (for example via "
+                        "volumential.rke_table_assembly.assemble_windowed_parameterized_table)."
+                    )
+        return None
+
+    source_boxes = wrangler.traversal.source_boxes.get(wrangler.queue)
+    levels = wrangler.tree.box_levels.get(wrangler.queue)[source_boxes]
+    tables = {}
+    for k in outputs:
+        base = k.get_base_kernel()
+        name = (
+            base.helmholtz_k_name
+            if isinstance(base, HelmholtzKernel)
+            else base.yukawa_lambda_name
+        )
+        source = k.inner_kernel
+        if isinstance(source, AxisSourceDerivative):
+            kwargs = {"source_axis": source.axis}
+        else:
+            direction = _extract_symmetry_source_direction(
+                k, source_extra_kwargs, wrangler.queue
+            )
+            if direction is None:
+                raise ValueError(
+                    f"mixed split table requires the fixed source direction {source.dir_vec_name!r}"
+                )
+            kwargs = {
+                "source_direction": direction,
+                "direction_name": source.dir_vec_name,
+            }
+        tables[repr(k)] = [
+            build_mixed_screened_table(
+                wrangler.queue,
+                base,
+                k.axis,
+                wrangler.quad_order,
+                float(wrangler.tree.root_extent) * 0.5**level,
+                parameters[name],
+                split=True,
+                laplace_mixed=wrangler.near_field_table[repr(k)][0],
+                **kwargs,
+            )
+            for level in range(int(levels.min()), int(levels.max()) + 1)
+        ]
+    return tables

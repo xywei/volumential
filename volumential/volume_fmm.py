@@ -665,11 +665,6 @@ def _build_source_only_wrangler(traversal, wrangler, queue):
     for attr_name in (
         "translation_classes_data",
         "preprocessed_mpole_dtype",
-        "helmholtz_split",
-        "helmholtz_split_order",
-        "helmholtz_split_smooth_quad_order",
-        "helmholtz_split_term_tables",
-        "helmholtz_split_order1_legacy_subtraction",
         "list4_upsampling",
         "list4_precompute",
     ):
@@ -1064,35 +1059,6 @@ def drive_volume_fmm(
                 )
 
             direct_timing_futures.append(timing_future)
-
-            if (
-                hasattr(wrangler, "helmholtz_split")
-                and getattr(wrangler, "helmholtz_split")
-                and hasattr(wrangler, "eval_direct_helmholtz_split_correction")
-            ):
-                correction, correction_timing_future = (
-                    wrangler.eval_direct_helmholtz_split_correction(
-                        traversal.target_boxes,
-                        traversal.neighbor_source_boxes_starts,
-                        traversal.neighbor_source_boxes_lists,
-                        src_weights[idx_s],
-                        src_func=field,
-                    )
-                )
-                if correction_timing_future is not None:
-                    direct_timing_futures.append(correction_timing_future)
-                correction = _coerce_obj_array_like(correction, field_potentials, queue)
-                if check_finite and _contains_nonfinite(correction):
-                    raise RuntimeError(
-                        "Helmholtz split list1 correction produced non-finite values "
-                        f"for field {idx_s}"
-                    )
-                field_potentials = _add_obj_arrays(field_potentials, correction)
-                if check_finite and _contains_nonfinite(field_potentials):
-                    raise RuntimeError(
-                        "combined list1 potential produced non-finite values after "
-                        f"Helmholtz split correction for field {idx_s}"
-                    )
 
             if potentials is None:
                 potentials = field_potentials

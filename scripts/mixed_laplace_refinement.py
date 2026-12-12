@@ -90,7 +90,7 @@ def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib", equation="laplace", para
             actual = np.asarray(list(result))
         else:
             wrangler = FPNDSumpyExpansionWrangler(
-                operators, queue, helmholtz_split=online_split, self_extra_kwargs={"target_to_source": np.arange(len(x), dtype=np.int32)},
+                operators, queue, self_extra_kwargs={"target_to_source": np.arange(len(x), dtype=np.int32)},
                 **kwargs)
             assert wrangler.screened_mixed_split == online_split
             values = cla.to_device(queue, rho.astype(value_dtype))
