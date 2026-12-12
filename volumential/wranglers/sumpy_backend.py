@@ -462,10 +462,16 @@ class FPNDSumpyExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """P2M: form multipole expansions in *source_boxes*."""
+        from volumential.wranglers.sumpy_gemm_farfield import form_multipoles_gemm
+
         timing_start = self._start_stage_timing()
-        mpoles = SumpyExpansionWrangler.form_multipoles(
-            self, self._actx, level_start_source_box_nrs, source_boxes, src_weights
+        mpoles = form_multipoles_gemm(
+            self, level_start_source_box_nrs, source_boxes, src_weights
         )
+        if mpoles is None:
+            mpoles = SumpyExpansionWrangler.form_multipoles(
+                self, self._actx, level_start_source_box_nrs, source_boxes, src_weights
+            )
         return mpoles, self._stage_timing(timing_start)
 
     def coarsen_multipoles(

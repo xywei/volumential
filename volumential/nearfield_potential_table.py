@@ -1316,58 +1316,6 @@ class NearFieldInteractionTable:
             residual //= self.quad_order
         return axes
 
-    @staticmethod
-    def _signed_uf_find(parent, rel, idx):
-        # Iterative signed-find with path compression.
-        node = int(idx)
-        total = 1
-        path_nodes = []
-        path_rels = []
-
-        while True:
-            parent_node = int(parent[node])
-            if parent_node == node:
-                root = node
-                break
-            step_rel = int(rel[node])
-            path_nodes.append(node)
-            path_rels.append(step_rel)
-            total *= step_rel
-            node = parent_node
-
-        suffix = 1
-        for i in range(len(path_nodes) - 1, -1, -1):
-            suffix *= path_rels[i]
-            path_node = path_nodes[i]
-            parent[path_node] = root
-            rel[path_node] = suffix
-
-        return root, int(total)
-
-    @classmethod
-    def _signed_uf_union(cls, parent, rank, rel, ia, ib, sign_b_over_a):
-        root_a, wa = cls._signed_uf_find(parent, rel, ia)
-        root_b, wb = cls._signed_uf_find(parent, rel, ib)
-
-        if root_a == root_b:
-            return
-
-        if rank[root_a] < rank[root_b]:
-            # value[root_a] = t * value[root_b]
-            t = int(wb * sign_b_over_a / wa)
-            parent[root_a] = root_b
-            rel[root_a] = t
-        elif rank[root_a] > rank[root_b]:
-            # value[root_b] = t * value[root_a]
-            t = int(wa / (sign_b_over_a * wb))
-            parent[root_b] = root_a
-            rel[root_b] = t
-        else:
-            t = int(wa / (sign_b_over_a * wb))
-            parent[root_b] = root_a
-            rel[root_b] = t
-            rank[root_a] += 1
-
     def _symmetry_source_direction_key(self, symmetry_source_direction=None):
         direction = (
             self.symmetry_source_direction
@@ -1567,56 +1515,30 @@ class NearFieldInteractionTable:
         n_q_points_i64 = np.int64(self.n_q_points)
         n_pairs_i64 = np.int64(self.n_pairs)
 
-        parent = np.arange(n_entries, dtype=np.int64)
-        rank = np.zeros(n_entries, dtype=np.int8)
-        rel = np.ones(n_entries, dtype=np.int8)
-
         reconstruction_maps = self._get_orbit_reconstruction_maps()
         mode_maps = reconstruction_maps["transform_qpoint_map"]
         case_maps = reconstruction_maps["transform_case_map"]
         transform_signs = reconstruction_maps["transform_signs"]
 
+        # Because G is a finite group, two entries share an orbit iff they share
+        # the same minimum image min_{g in G} g(e). Computing this vectorized
+        # over the <=48 group elements replaces O(n_entries * |G|) Python union-find.
+        canonical_entry_ids = np.arange(n_entries, dtype=np.int64)
+        best_signs = np.ones(n_entries, dtype=np.int8)
         for mode_map, case_map, transform_sign in zip(
-            mode_maps, case_maps, transform_signs
+            mode_maps, case_maps, transform_signs, strict=True
         ):
-            for case_id in range(self.n_cases):
-                case_id_sym = int(case_map[case_id])
-                base = np.int64(case_id) * n_pairs_i64
-                base_sym = np.int64(case_id_sym) * n_pairs_i64
-                for source_mode_id in range(self.n_q_points):
-                    source_mode_id_sym = int(mode_map[source_mode_id])
-                    row = base + np.int64(source_mode_id) * n_q_points_i64
-                    row_sym = base_sym + np.int64(source_mode_id_sym) * n_q_points_i64
-                    for target_mode_id in range(self.n_q_points):
-                        target_mode_id_sym = int(mode_map[target_mode_id])
-                        ia = int(row + np.int64(target_mode_id))
-                        ib = int(row_sym + np.int64(target_mode_id_sym))
-                        self._signed_uf_union(
-                            parent,
-                            rank,
-                            rel,
-                            ia,
-                            ib,
-                            transform_sign,
-                        )
+            m_i64 = mode_map.astype(np.int64)
+            c_i64 = case_map.astype(np.int64)
+            mapped_pair = m_i64[:, None] * n_q_points_i64 + m_i64[None, :]
+            mapped = (c_i64[:, None, None] * n_pairs_i64 + mapped_pair[None, :, :]).ravel()
+            better = mapped < canonical_entry_ids
+            if np.any(better):
+                canonical_entry_ids = np.where(better, mapped, canonical_entry_ids)
+                best_signs = np.where(better, np.int8(transform_sign), best_signs)
 
-        canonical_entry_ids = np.empty(n_entries, dtype=np.int64)
-        weights_to_root = np.empty(n_entries, dtype=np.int8)
-        for entry_id in range(n_entries):
-            root, w = self._signed_uf_find(parent, rel, entry_id)
-            canonical_entry_ids[entry_id] = root
-            weights_to_root[entry_id] = np.int8(w)
-
-        _, first_idx, inv = np.unique(
-            canonical_entry_ids, return_index=True, return_inverse=True
-        )
-        rep_per_root = first_idx.astype(np.int64)
-        rep_w_per_root = weights_to_root[rep_per_root]
-        canonical_entry_ids = rep_per_root[inv]
-        canonical_scales = (
-            weights_to_root.astype(np.int16) * rep_w_per_root[inv].astype(np.int16)
-        ).astype(self.dtype)
-        invariant_entry_ids = np.sort(rep_per_root)
+        invariant_entry_ids = np.unique(canonical_entry_ids)
+        canonical_scales = best_signs.astype(self.dtype)
 
         source_mode_indices = (
             (invariant_entry_ids % n_pairs_i64) // n_q_points_i64
@@ -1911,22 +1833,21 @@ class NearFieldInteractionTable:
             retain_names=[result_name],
             complex_dtype=np.complex128,
         )
-        quad_inames = frozenset(["ientry", "inode"])
-        quad_kernel_insns = []
-        for insn in loopy_insns:
-            predicates = getattr(insn, "predicates", frozenset())
-            quad_kernel_insns.append(
-                insn.copy(
-                    within_inames=insn.within_inames | quad_inames,
-                    predicates=frozenset(predicates) | frozenset(["active"]),
-                )
+        quad_inames = frozenset(["itgt", "iorth", "inode"])
+        quad_kernel_insns = [
+            insn.copy(
+                within_inames=insn.within_inames | quad_inames,
+                predicates=frozenset(getattr(insn, "predicates", frozenset()))
+                | frozenset(["active"]),
             )
+            for insn in loopy_insns
+        ]
         scaling_assignment = lp.Assignment(
             id=None,
             assignee="knl_scaling",
             expression=kernel_global_scaling_const_to_pymbolic(self.integral_knl),
             temp_var_type=lp.Optional(),
-            within_inames=frozenset(["ientry", "inode"]),
+            within_inames=quad_inames,
         )
 
         kernel_arg_types = []
@@ -1941,125 +1862,157 @@ class NearFieldInteractionTable:
                         kernel_arg_types.append(loopy_arg)
 
         for component_name in self._directional_source_component_names():
-            if component_name in kernel_arg_names:
-                continue
-            kernel_arg_names.add(component_name)
-            kernel_arg_types.append(lp.ValueArg(component_name, geom_dtype))
+            if component_name not in kernel_arg_names:
+                kernel_arg_names.add(component_name)
+                kernel_arg_types.append(lp.ValueArg(component_name, geom_dtype))
 
-        setup_lines = ["<> active = 1"]
-        len_terms = []
-        dist_terms = []
-        basis_terms = []
         use_target_minus_source = _kernel_uses_target_minus_source_displacement(
             self.integral_knl
         )
         interp_eps = 8 * np.finfo(np.dtype(geom_dtype)).eps
+        orth_setup = []
+        node_setup = []
+        basis_setup = []
+        len_terms = []
+        dist_terms = []
+        mode_basis_terms = []
+        basis_temps = []
+
         for iaxis in range(self.dim):
             len_name = f"len{iaxis}"
+            sgn_name = f"sgn{iaxis}"
             q_name = f"q{iaxis}"
-            den_name = f"den{iaxis}"
-            basis_name = f"basis{iaxis}"
             d_name = f"d{iaxis}"
-            pos_name = f"len_pos{iaxis}"
-            tol_name = f"interp_tol{iaxis}"
-            hit_mode_name = f"hit_mode{iaxis}"
-            hit_any_name = f"hit_any{iaxis}"
-            num_name = f"num{iaxis}"
-            if use_target_minus_source:
-                dist_expr = f"target_points[{iaxis}, ientry] - {q_name}"
-            else:
-                dist_expr = f"{q_name} - target_points[{iaxis}, ientry]"
-            setup_lines.extend(
+            dist_expr = (
+                f"target_points[{iaxis}, itgt] - {q_name}"
+                if use_target_minus_source
+                else f"{q_name} - target_points[{iaxis}, itgt]"
+            )
+            orth_setup.extend(
                 [
-                    f"<> {len_name} = (decomposition_targets[{iaxis}, ientry] if node_sign[{iaxis}, inode] < 0 else source_box_extent - decomposition_targets[{iaxis}, ientry])",
-                    f"<> {pos_name} = ({len_name} > 0)",
-                    f"active = active and {pos_name}",
-                    f"<> {q_name} = decomposition_targets[{iaxis}, ientry] + node_sign[{iaxis}, inode] * {len_name} * node_u[{iaxis}, inode]",
-                    f"<> {d_name} = ({dist_expr} if {pos_name} else 1)",
+                    f"<> {len_name} = orth_lens[{iaxis}, iorth]",
+                    f"<> {sgn_name} = orth_signs[{iaxis}, iorth]",
                 ]
             )
-            if self.quad_order == 1:
-                setup_lines.append(f"<> {basis_name} = 1")
-            else:
-                setup_lines.extend(
-                    [
-                        f"<> {tol_name} = {interp_eps} * source_box_extent",
-                        f"<> {hit_mode_name} = (1 if abs({q_name} - interp_nodes[mode_i[{iaxis}, ientry]]) < {tol_name} else 0)",
-                        f"<> {hit_any_name} = sum(jq, (1 if abs({q_name} - interp_nodes[jq]) < {tol_name} else 0))",
-                        f"<> {den_name} = sum(jq, (0 if abs({q_name} - interp_nodes[jq]) < {tol_name} else bary_w[jq] / ({q_name} - interp_nodes[jq])))",
-                        f"<> {num_name} = (0 if {hit_mode_name} else bary_w[mode_i[{iaxis}, ientry]] / ({q_name} - interp_nodes[mode_i[{iaxis}, ientry]]))",
-                        f"<> {basis_name} = ({hit_mode_name} if {hit_any_name} > 0 else {num_name} / {den_name})",
-                    ]
-                )
+            node_setup.extend(
+                [
+                    f"<> {q_name} = decomposition_targets[{iaxis}, itgt] + {sgn_name} * {len_name} * cone_u[{iaxis}, inode]",
+                    f"<> {d_name} = {dist_expr}",
+                ]
+            )
             len_terms.append(len_name)
             dist_terms.append(d_name)
-            basis_terms.append(basis_name)
+            if self.quad_order == 1:
+                mode_basis_terms.append("1")
+            else:
+                tol_name = f"interp_tol{iaxis}"
+                hit_any_name = f"hit_any{iaxis}"
+                den_name = f"den{iaxis}"
+                b_arr = f"basis{iaxis}"
+                basis_temps.append(
+                    lp.TemporaryVariable(
+                        b_arr,
+                        dtype=geom_dtype,
+                        shape=("q_order",),
+                        address_space=lp.AddressSpace.PRIVATE,
+                    )
+                )
+                basis_setup.extend(
+                    [
+                        f"<> {tol_name} = {interp_eps} * source_box_extent",
+                        f"<> {hit_any_name} = sum(jq, (1 if abs({q_name} - interp_nodes[jq]) < {tol_name} else 0))",
+                        f"<> {den_name} = sum(jq, (0 if abs({q_name} - interp_nodes[jq]) < {tol_name} else bary_w[jq] / ({q_name} - interp_nodes[jq])))",
+                        "for jq2",
+                        f"    {b_arr}[jq2] = ((1 if abs({q_name} - interp_nodes[jq2]) < {tol_name} else 0) if {hit_any_name} > 0 else (bary_w[jq2] / ({q_name} - interp_nodes[jq2])) / {den_name})",
+                        "end",
+                    ]
+                )
+                mode_basis_terms.append(f"{b_arr}[mode_i[{iaxis}, imode]]")
 
-        # Guard against quadrature nodes that hit the singular point exactly.
-        # For such nodes, the transformed Jacobian factor drives the contribution
-        # to zero, but finite-precision evaluation of the kernel may produce
-        # non-finite values (e.g. log(0)) and then 0*inf -> nan.
-        dist2_expr = " + ".join(f"{d_name} * {d_name}" for d_name in dist_terms)
-        setup_lines.append(f"active = active and ({dist2_expr} > 0)")
-
-        quad_w_expr = "node_jac_base[inode]" + "".join(
-            f" * {len_name}" for len_name in len_terms
-        )
-        basis_expr = " * ".join(basis_terms) if basis_terms else "1"
-        setup_body = "\n".join(f"                {line}" for line in setup_lines)
+        dist2_expr = " + ".join(f"{dn} * {dn}" for dn in dist_terms)
+        orth_vol_expr = " * ".join(len_terms)
+        mode_basis_expr = " * ".join(mode_basis_terms)
+        orth_body = "\n".join(f"                    {line}" for line in orth_setup)
+        node_body = "\n".join(f"                        {line}" for line in node_setup)
+        basis_body = "\n".join(f"                        {line}" for line in basis_setup)
 
         tunit = lp.make_kernel(
-            "{[ientry,inode,jq]: 0<=ientry<n_entries and 0<=inode<n_nodes and 0<=jq<q_order}",
+            [
+                "{[itgt, inode, jq, jq2]: 0<=itgt<n_targets and 0<=inode<n_nodes and 0<=jq<q_order and 0<=jq2<q_order}",
+                "{[imode_init]: mode_beg<=imode_init<mode_end}",
+                "{[iorth, imode]: orth_beg<=iorth<orth_end and mode_beg<=imode<mode_end}",
+            ],
             [
                 f"""
-            for ientry, inode
-{setup_body}
-                <> quad_w = {quad_w_expr}
+            for itgt
+                <> mode_beg = tgt_mode_starts[itgt]
+                <> mode_end = tgt_mode_starts[itgt + 1]
+                <> orth_beg = tgt_orth_starts[itgt]
+                <> orth_end = tgt_orth_starts[itgt + 1]
+                for imode_init
+                    result[imode_init] = 0 {{id=init_res}}
+                end
+                for iorth
+{orth_body}
+                    <> orth_vol = {orth_vol_expr}
+                    for inode
+{node_body}
+                        <> active = ({dist2_expr} > 0)
+                        <> quad_w = cone_jac_base[inode] * orth_vol
+{basis_body}
+                    end
+                end
             end"""
             ]
             + quad_kernel_insns
             + [scaling_assignment]
             + [
-                """
-            result[ientry] = sum(inode, ((knl_val * knl_scaling * quad_w * """
-                + basis_expr
-                + """
-                ) if active else 0)
-            )
-            """
+                f"""
+            for itgt, iorth, inode
+                <> kw = (knl_val * knl_scaling * quad_w if active else 0)
+                for imode
+                    result[imode] = result[imode] + kw * ({mode_basis_expr}) {{id=accum_res, dep=init_res, nosync=init_res}}
+                end
+            end"""
             ],
             [
-                lp.ValueArg("dim,n_entries,n_nodes,q_order", np.int32),
+                lp.ValueArg(
+                    "dim,n_targets,n_entries,n_orthants,n_nodes,q_order", np.int32
+                ),
                 lp.ValueArg("source_box_extent", geom_dtype),
-                lp.GlobalArg("target_points", geom_dtype, "dim,n_entries"),
-                lp.GlobalArg("decomposition_targets", geom_dtype, "dim,n_entries"),
-                lp.GlobalArg("node_u", geom_dtype, "dim,n_nodes"),
-                lp.GlobalArg("node_sign", geom_dtype, "dim,n_nodes"),
-                lp.GlobalArg("node_jac_base", geom_dtype, "n_nodes"),
+                lp.GlobalArg("target_points", geom_dtype, "dim,n_targets"),
+                lp.GlobalArg("decomposition_targets", geom_dtype, "dim,n_targets"),
+                lp.GlobalArg("tgt_mode_starts", np.int32, "n_targets + 1"),
+                lp.GlobalArg("tgt_orth_starts", np.int32, "n_targets + 1"),
+                lp.GlobalArg("orth_signs", geom_dtype, "dim,n_orthants"),
+                lp.GlobalArg("orth_lens", geom_dtype, "dim,n_orthants"),
+                lp.GlobalArg("cone_u", geom_dtype, "dim,n_nodes"),
+                lp.GlobalArg("cone_jac_base", geom_dtype, "n_nodes"),
                 lp.GlobalArg("interp_nodes", geom_dtype, "q_order"),
                 lp.GlobalArg("bary_w", geom_dtype, "q_order"),
                 lp.GlobalArg("mode_i", np.int32, "dim,n_entries"),
             ]
             + kernel_arg_types
+            + basis_temps
             + [
                 lp.GlobalArg(
-                    "result", batched_value_dtype, "n_entries", is_output=True
+                    "result",
+                    batched_value_dtype,
+                    "n_entries",
+                    is_input=False,
+                    is_output=True,
                 ),
                 lp.TemporaryVariable("knl_scaling", batched_value_dtype),
             ],
             name="duffy_invariant_fused_table",
+            silenced_warnings=["write_race(init_res)", "write_race(accum_res)"],
             lang_version=(2018, 2),
         )
         tunit = lp.fix_parameters(tunit, dim=self.dim)
         tunit = self._prepare_loopy_kernel_for_integral_kernel(tunit)
         tunit = lp.set_options(tunit, return_dict=True, no_numpy=True)
-        tunit = lp.split_iname(tunit, "ientry", 64, outer_tag="g.0", inner_tag="l.0")
-        tunit = lp.tag_inames(
-            tunit,
-            {
-                "jq": "unr",
-            },
-        )
+        tunit = lp.split_iname(tunit, "itgt", 32, outer_tag="g.0", inner_tag="l.0")
+        tunit = lp.tag_inames(tunit, {"jq": "unr", "jq2": "unr"})
         tunit = lp.remove_unused_inames(tunit)
         return tunit
 
@@ -2147,6 +2100,8 @@ class NearFieldInteractionTable:
                 u_all_perms[axis, iperm] = u_ordered[k]
         u_per_sign = u_all_perms.reshape(dim, n_perms * n_cone)
 
+        cone_u = np.ascontiguousarray(u_per_sign, dtype=geom_dtype)
+        cone_jac_base = np.ascontiguousarray(np.tile(jac_cone, n_perms), dtype=geom_dtype)
         node_u = np.ascontiguousarray(
             np.tile(u_per_sign, (1, n_signs)), dtype=geom_dtype
         )
@@ -2162,6 +2117,10 @@ class NearFieldInteractionTable:
             "node_u": node_u,
             "node_sign": node_sign,
             "node_jac_base": node_jac_base,
+            "n_cone_nodes": n_perms * n_cone,
+            "cone_u": cone_u,
+            "cone_jac_base": cone_jac_base,
+            "sign_vectors": sign_vectors,
         }
 
     def _batched_duffy_values_for_local_indices(
@@ -2187,27 +2146,62 @@ class NearFieldInteractionTable:
             mp_dps,
         )
         geom_dtype = self._get_geom_dtype()
-        n_nodes = node_data["n_nodes"]
+        n_cone_nodes = node_data["n_cone_nodes"]
 
         all_target_points = self._get_case_target_points()
-
-        mode_axes = invariant_info["mode_axes"][local_entry_indices]
-        mode_i = np.ascontiguousarray(mode_axes.T, dtype=np.int32)
-
         case_indices = invariant_info["case_indices"][local_entry_indices]
         target_point_indices = invariant_info["target_point_indices"][
             local_entry_indices
         ]
+        mode_axes = invariant_info["mode_axes"][local_entry_indices]
 
-        target_points = np.ascontiguousarray(
-            all_target_points[:, case_indices, target_point_indices], dtype=geom_dtype
+        # Group invariant entries by unique (case_id, target_point_id) so the
+        # singular kernel and 1D Lagrange basis are evaluated ONCE per target
+        # instead of once per (target, source_mode).
+        tgt_keys = (
+            case_indices.astype(np.int64) * np.int64(self.n_q_points)
+            + target_point_indices.astype(np.int64)
         )
-        decomposition_targets = np.ascontiguousarray(
+        order = np.argsort(tgt_keys, kind="stable")
+        sorted_keys = tgt_keys[order]
+        change = np.concatenate(([True], sorted_keys[1:] != sorted_keys[:-1], [True]))
+        tgt_mode_starts = np.flatnonzero(change).astype(np.int32)
+        n_targets = len(tgt_mode_starts) - 1
+
+        first_pos = order[tgt_mode_starts[:-1]]
+        uniq_cases = case_indices[first_pos]
+        uniq_tpts = target_point_indices[first_pos]
+        target_points = np.ascontiguousarray(
+            all_target_points[:, uniq_cases, uniq_tpts], dtype=geom_dtype
+        )
+        decomp_targets = np.ascontiguousarray(
             np.clip(target_points, 0.0, self.source_box_extent), dtype=geom_dtype
         )
+        mode_i = np.ascontiguousarray(mode_axes[order].T, dtype=np.int32)
+
+        # Pre-filter active orthants (all axis lengths > 0) for each unique target
+        sign_vecs = node_data["sign_vectors"]  # (2**dim, dim)
+        extent = geom_dtype(self.source_box_extent)
+        # lens_all: (n_targets, n_signs, dim)
+        neg_mask = sign_vecs[None, :, :] < 0
+        lens_all = np.where(
+            neg_mask,
+            decomp_targets.T[:, None, :],
+            extent - decomp_targets.T[:, None, :],
+        )
+        active_orth = np.all(lens_all > 0, axis=2)  # (n_targets, n_signs)
+        orth_counts = np.sum(active_orth, axis=1, dtype=np.int32)
+        tgt_orth_starts = np.zeros(n_targets + 1, dtype=np.int32)
+        tgt_orth_starts[1:] = np.cumsum(orth_counts, dtype=np.int32)
+        t_idx, s_idx = np.nonzero(active_orth)
+        n_orthants = int(len(t_idx))
+        orth_signs = np.ascontiguousarray(sign_vecs[s_idx].T, dtype=geom_dtype)
+        orth_lens = np.ascontiguousarray(lens_all[t_idx, s_idx].T, dtype=geom_dtype)
 
         xi, bw = self._get_barycentric_data()
-        prg = self._get_fused_invariant_duffy_table_program(queue, n_entries, n_nodes)
+        prg = self._get_fused_invariant_duffy_table_program(
+            queue, n_entries, n_cone_nodes
+        )
 
         queue_is_cl = isinstance(queue, cl.CommandQueue)
         if hasattr(prg, "executor"):
@@ -2221,27 +2215,38 @@ class NearFieldInteractionTable:
 
         if queue_is_cl:
             import pyopencl.array as cla
-            wrap = lambda a, dt=geom_dtype: cla.to_device(queue, np.ascontiguousarray(a, dtype=dt))
+            wrap = lambda a, dt=geom_dtype: cla.to_device(
+                queue, np.ascontiguousarray(a, dtype=dt)
+            )
         else:
             wrap = lambda a, dt=geom_dtype: np.ascontiguousarray(a, dtype=dt)
 
         common_kwargs = dict(
-            source_box_extent=geom_dtype(self.source_box_extent),
+            source_box_extent=extent,
             target_points=wrap(target_points),
-            decomposition_targets=wrap(decomposition_targets),
-            node_u=wrap(node_data["node_u"]),
-            node_sign=wrap(node_data["node_sign"]),
-            node_jac_base=wrap(node_data["node_jac_base"]),
+            decomposition_targets=wrap(decomp_targets),
+            tgt_mode_starts=wrap(tgt_mode_starts, np.int32),
+            tgt_orth_starts=wrap(tgt_orth_starts, np.int32),
+            orth_signs=wrap(orth_signs),
+            orth_lens=wrap(orth_lens),
+            cone_u=wrap(node_data["cone_u"]),
+            cone_jac_base=wrap(node_data["cone_jac_base"]),
             interp_nodes=wrap(xi),
             bary_w=wrap(bw),
             mode_i=wrap(mode_i, np.int32),
             **(kernel_kwargs or {}),
         )
 
-        _, res = prg_exec(queue, **common_kwargs) if queue_is_cl else prg_exec(**common_kwargs)
-        result = res["result"]
-        if hasattr(result, "get"):
-            result = result.get()
+        _, res = (
+            prg_exec(queue, **common_kwargs)
+            if queue_is_cl
+            else prg_exec(**common_kwargs)
+        )
+        result_sorted = res["result"]
+        if hasattr(result_sorted, "get"):
+            result_sorted = result_sorted.get()
+        result = np.empty_like(result_sorted)
+        result[order] = result_sorted
         return self._entry_values_in_table_dtype(result, "Batched DuffyRadial kernel")
 
     def _entry_values_in_table_dtype(self, values, producer):
