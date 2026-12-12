@@ -287,7 +287,7 @@ With ``split=True`` the builder integrates the screened-minus-Laplace first
 derivative in the volume and on the boundary, and adds the regularized
 mixed Laplace table. The remainder contributes no point mass. For the
 Sumpy wrangler, pass mixed Laplace tables keyed by the corresponding
-screened outputs and ``helmholtz_split=True``. The wrangler assembles the
+screened outputs with Laplace-backed mixed base tables. The wrangler assembles the
 order-one remainder at each active physical source level during setup and
 reuses it across applications. The runtime direction must match the table
 direction. Higher split orders and online pointwise subtraction of the

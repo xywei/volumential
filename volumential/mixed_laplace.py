@@ -230,3 +230,69 @@ def _mixed_table(gradient_table, source_axis, source_direction, direction_name, 
     table.is_built = True
     table.build_method = EXTERNAL_TABLE_BUILD_METHOD
     return table
+
+
+def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, parameters):
+    """Assemble physical 2D mixed screened tables from Laplace mixed base tables."""
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        DirectionalSourceDerivative,
+        HelmholtzKernel,
+        LaplaceKernel,
+        YukawaKernel,
+    )
+    from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
+
+    outputs = wrangler.tree_indep.target_kernels
+    if not all(
+        isinstance(k, AxisTargetDerivative)
+        and k.dim == 2
+        and isinstance(k.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
+        and isinstance(k.inner_kernel.inner_kernel, (HelmholtzKernel, YukawaKernel))
+        and getattr(wrangler.near_field_table[repr(k)][0], "integral_knl", None)
+        == k.replace_base_kernel(LaplaceKernel(2))
+        for k in outputs
+    ):
+        return None
+
+    source_boxes = wrangler.traversal.source_boxes.get(wrangler.queue)
+    levels = wrangler.tree.box_levels.get(wrangler.queue)[source_boxes]
+    tables = {}
+    for k in outputs:
+        base = k.get_base_kernel()
+        name = (
+            base.helmholtz_k_name
+            if isinstance(base, HelmholtzKernel)
+            else base.yukawa_lambda_name
+        )
+        source = k.inner_kernel
+        if isinstance(source, AxisSourceDerivative):
+            kwargs = {"source_axis": source.axis}
+        else:
+            direction = _extract_symmetry_source_direction(
+                k, source_extra_kwargs, wrangler.queue
+            )
+            if direction is None:
+                raise ValueError(
+                    f"mixed split table requires the fixed source direction {source.dir_vec_name!r}"
+                )
+            kwargs = {
+                "source_direction": direction,
+                "direction_name": source.dir_vec_name,
+            }
+        tables[repr(k)] = [
+            build_mixed_screened_table(
+                wrangler.queue,
+                base,
+                k.axis,
+                wrangler.quad_order,
+                float(wrangler.tree.root_extent) * 0.5**level,
+                parameters[name],
+                split=True,
+                laplace_mixed=wrangler.near_field_table[repr(k)][0],
+                **kwargs,
+            )
+            for level in range(int(levels.min()), int(levels.max()) + 1)
+        ]
+    return tables

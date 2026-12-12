@@ -97,4 +97,38 @@ def evaluate_lagrange_basis_1d(
     return result
 
 
+def evaluate_lagrange_basis_1d_all(
+    nodes: ArrayLike,
+    x: ArrayLike,
+    weights: ArrayLike | None = None,
+) -> np.ndarray:
+    """Evaluate all 1D Lagrange basis functions simultaneously at *x*.
+
+    :returns: array of shape ``(len(nodes), *np.asarray(x).shape)``.
+    """
+    nodes_arr = np.asarray(nodes, dtype=np.float64)
+    q = nodes_arr.size
+    if q == 1:
+        x_arr = np.asarray(x, dtype=np.float64)
+        return np.ones((1, *x_arr.shape), dtype=np.float64)
+    if weights is None:
+        w = barycentric_lagrange_weights(nodes_arr)
+    else:
+        w = np.asarray(weights, dtype=np.float64)
+
+    x_arr = np.asarray(x, dtype=np.float64)
+    flat_diffs = (x_arr[..., np.newaxis] - nodes_arr).reshape(-1, q)
+    exact_node = flat_diffs == 0.0
+    exact_row = np.any(exact_node, axis=1)
+    flat_out = np.empty_like(flat_diffs)
+
+    if np.any(exact_row):
+        flat_out[exact_row] = exact_node[exact_row].astype(np.float64)
+    if np.any(~exact_row):
+        terms = w / flat_diffs[~exact_row]
+        flat_out[~exact_row] = terms / np.sum(terms, axis=1, keepdims=True)
+
+    return flat_out.T.reshape((q, *x_arr.shape))
+
+
 # vim: foldmethod=marker:filetype=python

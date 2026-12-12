@@ -165,7 +165,7 @@ CSR interaction lists the traversal produced).
 *was* importable from it before the split is re-exported and refers to the same
 object, so the historical import path keeps working. It is not a mirror of the
 current package — names added since, the mixins
-`FMMLibBatchedStagesMixin`, `HelmholtzSplitCorrectionMixin` and
+`FMMLibBatchedStagesMixin` and
 `NearFieldPayloadCacheMixin` among them, exist only in
 {mod}`volumential.wranglers`. New code should import from there.
 

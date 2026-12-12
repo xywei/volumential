@@ -17,59 +17,23 @@ coincide**, whatever the kernel or dimension. `_compute_box_local_ids` raises
 `ValueError` in the List 1 stage otherwise, and only a sumpy wrangler gets
 `drive_volume_fmm`'s automatic source-only solve and interpolation onto a
 distinct target array. Every "FMMLib" cell below therefore reads "sumpy" for
-a distinct-target traversal; see the caveats. **The Helmholtz "FMMLib" cells
-additionally assume Helmholtz-backed near-field tables**, for the same reason
-the split-off rows do: `FPNDFMMLibExpansionWrangler` defines no
-`eval_direct_helmholtz_split_correction`, the only method
-{func}`volumential.volume_fmm.drive_volume_fmm` will call to correct a
-Laplace-backed table, so an FMMLib run applies its table unchanged whatever
-kernel built it.
+a distinct-target traversal; see the caveats. **Both backends expect
+Helmholtz-backed near-field tables** (assembled via
+{func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table` or
+Duffy quadrature) for Helmholtz problems.
 
 | kernel and dimension | CPU OpenCL device | fp64 GPU |
 | --- | --- | --- |
-| 3D Helmholtz, high order, split **off** | **FMMLib**, with an OpenMP `pyfmmlib` | **sumpy** |
+| 3D Helmholtz, high order | **FMMLib**, with an OpenMP `pyfmmlib` | **sumpy** |
 | 3D Laplace | either; measure | **sumpy** |
-| 2D Laplace, and 2D Helmholtz with the split **off** | either; measure | **sumpy** |
+| 2D Laplace and 2D Helmholtz | either; measure | **sumpy** |
 | Yukawa, 2D or 3D | **sumpy** (FMMLib has no Yukawa) | **sumpy** |
-| any Helmholtz run with the near-field split **on** | **sumpy** (see the caveat below) | **sumpy** |
 | any kernel sumpy can differentiate but `pyfmmlib` does not implement | sumpy — it is the only option | **sumpy** |
 
-The table's two Helmholtz split-off entries — the first row, and the 2D
-Helmholtz half of the row it shares with 2D Laplace — apply only with the
-split off, and what puts a run there is the near-field tables, not the flag.
-A split-off Helmholtz run **requires tables built for the Helmholtz kernel
-itself**, such as a windowed RKE assembly registered through
-`NearFieldInteractionTableManager.register_external_table` with
-`sumpy_knl=HelmholtzKernel(dim)` (see {doc}`table-build-routing`), because
-with the split off nothing corrects a table for a kernel it was not built
-for: List 1 applies whatever table it is given, unchanged.
-
-With `helmholtz_split` left at `None`, the sumpy wrangler keeps the split on
-when the target kernel and the supplied tables support it — Laplace-backed
-tables, the configuration the committed Helmholtz examples request with
-`helmholtz_split=True`, both `examples/helmholtz2d.py` and
-`examples/helmholtz3d.py` building theirs from the table manager's `"Laplace"`
-kernel — and resets it to off when they do not, as a Helmholtz-backed table
-does. A run that ends up with the split on falls under the split row whatever
-its dimension or order, because FMMLib has no split correction.
-
-`helmholtz_split=False` is a valid way to reach those two Helmholtz
-split-off entries only on tables that are already Helmholtz-backed. It moves
-nothing on the Laplace rows, where `_split_target_kernel_support_status`
-admits only Helmholtz and Yukawa base kernels and there is no split to
-disable, and nothing on the Yukawa row either, which is sumpy in both columns
-because `pyfmmlib` has no Yukawa at all — split or no split.
-
-On the rows where it does apply, it is still not a switch to flip on the
-Laplace-backed tables of the committed examples. The table compatibility
-check — `_split_base_table_support_status`, which is what would report a
-`kernel mismatch` — is called only inside `if self.helmholtz_split:` in the
-sumpy wrangler's constructor, so passing `False` skips the Helmholtz
-correction *and* the check that would have caught the mismatched table, and
-the Laplace table is applied unchanged in List 1. That is a silently wrong
-near field, not a backend choice. (Both checks live on
-`HelmholtzSplitCorrectionMixin` in `volumential/wranglers/helmholtz_split.py`
-and are called from `volumential/wranglers/sumpy_backend.py`.)
+List 1 applies whatever near-field table it is given, unchanged; for
+parameterized kernels (Helmholtz and Yukawa), assemble per-level tables with
+{func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
+(see {doc}`helmholtz_split` and {doc}`table-build-routing`).
 
 The GPU column is sumpy everywhere for one reason: `pyfmmlib` is host
 Fortran, so choosing FMMLib on a GPU host moves the **far field** back onto
@@ -233,8 +197,7 @@ CPU classes never belong in one table whatever produced them.
 ## Caveats before switching a 3D Helmholtz run to FMMLib
 
 - **No near-field Helmholtz split.** The FMMLib wrangler has no
-  `eval_direct_helmholtz_split_correction`, so anything using the online split
-  of {doc}`helmholtz_split` stays on sumpy.
+  Helmholtz tables assembled via {doc}`helmholtz_split` work on both backends.
 - **The backends do not agree to roundoff.** Rotation M2L and volume-Taylor
   M2L agree to about 6.2e-8 relative on the solve above — both give
   1.0760894e-4 against the manufactured solution — which is far above the

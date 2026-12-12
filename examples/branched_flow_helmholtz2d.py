@@ -372,49 +372,19 @@ def _gaussian_bump_raw_field(x, y, config):
 
 
 def _get_near_field_table(queue, table_filename, config, wave_number=None):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.rke_table_assembly import assemble_windowed_parameterized_table
 
-    regular_quad_order = max(8, 4 * config.q_order)
-    radial_quad_order = max(21, 10 * config.q_order)
-    manager_kwargs = {
-        "root_extent": 2.0 * config.root_half_extent,
-        "dtype": np.float64,
-        "queue": queue,
-    }
-    table_kwargs = {}
-    kernel_name = "Laplace"
-    if config.fmm_backend == "fmmlib":
-        from sumpy.kernel import HelmholtzKernel
-
-        kernel = HelmholtzKernel(2)
-        if wave_number is None:
-            wave_number = config.wave_number
-        manager_kwargs["dtype"] = np.complex128
-        kernel_name = "Helmholtz-Reference"
-        table_kwargs = {
-            "source_box_level": config.nlevels - 1,
-            "sumpy_knl": kernel,
-            kernel.helmholtz_k_name: wave_number,
-        }
-
-    with NearFieldInteractionTableManager(
+    if wave_number is None:
+        wave_number = config.wave_number
+    table, _ = assemble_windowed_parameterized_table(
         table_filename,
-        **manager_kwargs,
-    ) as table_manager:
-        table, _ = table_manager.get_table(
-            2,
-            kernel_name,
-            config.q_order,
-            queue=queue,
-            build_config=DuffyBuildConfig(
-                radial_rule="tanh-sinh-fast",
-                regular_quad_order=regular_quad_order,
-                radial_quad_order=radial_quad_order,
-            ),
-            **table_kwargs,
-        )
-
+        2,
+        "Helmholtz",
+        config.q_order,
+        float(wave_number),
+        source_box_level=config.nlevels - 1,
+        root_extent=2.0 * config.root_half_extent,
+    )
     return table
 
 
@@ -1048,7 +1018,6 @@ def run(config, output_dir):
         wrangler = FPNDExpansionWrangler(
             tree_indep=tree_independent,
             traversal=traversal,
-            helmholtz_split=True,
             **wrangler_kwargs,
         )
     else:
@@ -1162,7 +1131,6 @@ def run(config, output_dir):
                         kernel.helmholtz_k_name: float(local_k),
                     },
                     self_extra_kwargs=self_extra_kwargs,
-                    helmholtz_split=False,
                 )
             )
 

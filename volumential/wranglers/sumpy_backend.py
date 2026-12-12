@@ -8,7 +8,6 @@ wrangler plus its tree-independent data, and the default aliases exported as
 """
 
 import logging
-import math
 from collections import OrderedDict
 
 import numpy as np
@@ -32,7 +31,6 @@ from volumential.expansion_wrangler_interface import (
 )
 from volumential.nearfield_potential_table import NearFieldInteractionTable
 from volumential.wranglers.device_arrays import _resolve_queue, inverse_id_map
-from volumential.wranglers.helmholtz_split import HelmholtzSplitCorrectionMixin
 from volumential.wranglers.kernel_symmetry import (
     _derive_source_kernels_from_target_kernels,
     _target_kernels_include_source_derivatives,
@@ -40,10 +38,6 @@ from volumential.wranglers.kernel_symmetry import (
 from volumential.wranglers.list1_dispatch import apply_list1_tables
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
 from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
-from volumential.wranglers.split_terms import (
-    _format_helmholtz_split_term_key,
-    _normalize_helmholtz_split_term_key,
-)
 from volumential.wranglers.timing import SumpyTimingFuture
 
 
@@ -216,7 +210,6 @@ class FPNDSumpyTreeIndependentDataForWrangler(
 class FPNDSumpyExpansionWrangler(
     ExpansionWranglerInterface,
     NearFieldPayloadCacheMixin,
-    HelmholtzSplitCorrectionMixin,
     List4UpsamplingMixin,
     SumpyExpansionWrangler,
 ):
@@ -275,12 +268,6 @@ class FPNDSumpyExpansionWrangler(
         kernel_extra_kwargs=None,
         self_extra_kwargs=None,
         list1_extra_kwargs=None,
-        helmholtz_split=None,
-        helmholtz_split_order=1,
-        helmholtz_split_smooth_quad_order=None,
-        helmholtz_split_auto_config=None,
-        helmholtz_split_term_tables=None,
-        helmholtz_split_order1_legacy_subtraction=False,
         translation_classes_data=None,
         preprocessed_mpole_dtype=None,
         list4_upsampling=None,
@@ -292,46 +279,9 @@ class FPNDSumpyExpansionWrangler(
             2. a list of tables, when len(target_kernels) = 1 (multiple levels)
             3. otherwise, a dictionary from kernel.__repr__() to a list of its tables
 
-        If ``helmholtz_split`` is true, near-field table lookups are interpreted as
-        Laplace contributions and list1 receives an additional online
-        Helmholtz-minus-Laplace correction from neighbor-only direct evaluation.
-        This mode supports Helmholtz/Yukawa output kernels in 2D or 3D,
-        including axis target/source and directional source derivative wrappers.
-        For multiple output kernels, split correction currently runs with
-        ``helmholtz_split_order=1``.
-
-        If ``helmholtz_split`` is ``None`` (default), split mode is enabled
-        automatically for supported Helmholtz/Yukawa target kernels and
-        disabled otherwise.
-
-        ``helmholtz_split_order`` controls how many *non-smooth* correction
-        terms are handled by prebuilt near-field split tables. Values mean:
-        ``helmholtz_split_order=1`` keeps only the Laplace singular part in
-        tables and leaves all Helmholtz-minus-Laplace smooth correction online.
-        For 3D, higher orders add odd powers :math:`r, r^3, ...`.
-        For 2D, higher orders add :math:`r^{2m}\\log r` terms.
-        Smooth polynomial terms (:math:`1, r^2, r^4, ...`) stay in the online
-        smooth correction.
-        For 2D ``power_log`` terms, single-table scaling is supported with a
-        level-dependent :math:`\\log(\\alpha_\\ell)` correction folded into online
-        source strengths. The correction backend is controlled by
-        ``helmholtz_split_auto_config["power_log_single_table_beta_mode"]``:
-        ``"p2p"`` (default) or ``"table"``.
-
-        ``helmholtz_split_smooth_quad_order`` controls the online tensor-product
-        quadrature order used for the smooth split correction integral. For
-        ``helmholtz_split_order > 1``, values ``>= q`` are supported; ``m=q`` uses
-        an analytic split-remainder kernel on the base quadrature.
-
-        ``helmholtz_split_term_tables`` optionally provides precomputed near-field
-        tables for additional split terms. Keys may be integer powers (legacy),
-        ``("power", p)`` for :math:`r^p`, and ``("power_log", p)`` for
-        :math:`r^p\\log r`.
-
-        ``helmholtz_split_order1_legacy_subtraction`` keeps the historical
-        split-order-1 correction path that evaluates Helmholtz and Laplace
-        kernels separately and subtracts them. By default this is ``False`` and
-        split-order-1 uses the analytic series-remainder kernel path.
+        For parameterized kernels (Helmholtz/Yukawa), supply per-level near-field
+        tables built directly or via
+        :func:`~volumential.rke_table_assembly.assemble_windowed_parameterized_table`.
 
         ``list4_upsampling`` sets how List 4 sources enter the far field. A
         List 4 source box is twice the size of the target box and only half
@@ -442,24 +392,34 @@ class FPNDSumpyExpansionWrangler(
                     "Laplace source"
                 )
 
-        self.screened_mixed_split = False
-        if helmholtz_split is not False:
-            order_one = (helmholtz_split_order == 1 and not helmholtz_split_term_tables
-                         and helmholtz_split_smooth_quad_order is None and not helmholtz_split_auto_config
-                         and not helmholtz_split_order1_legacy_subtraction)
-            mixed_tables = self._mixed_screened_split_tables(source_extra_kwargs, kernel_extra_kwargs, order_one)
-            if mixed_tables is not None:
-                self.near_field_table = mixed_tables
-                self.n_tables = {name: len(tables) for name, tables in mixed_tables.items()}
-                self.screened_mixed_split = True
-                # The complete physical mixed tables already include the remainder.
-                helmholtz_split = False
-                list1_extra_kwargs = dict(list1_extra_kwargs or {}, infer_kernel_scaling=False,
-                                          kernel_scaling_code="1.0", kernel_displacement_code="0.0")
+        from volumential.mixed_laplace import (
+            assemble_mixed_screened_tables_for_wrangler,
+            validate_screened_mixed_tables,
+        )
 
-        from volumential.mixed_laplace import validate_screened_mixed_tables
-        validate_screened_mixed_tables(self.near_field_table, kernel_extra_kwargs, self.tree,
-                                       traversal, queue, source_extra_kwargs)
+        self.screened_mixed_split = False
+        mixed_tables = assemble_mixed_screened_tables_for_wrangler(
+            self, source_extra_kwargs, kernel_extra_kwargs
+        )
+        if mixed_tables is not None:
+            self.near_field_table = mixed_tables
+            self.n_tables = {name: len(tables) for name, tables in mixed_tables.items()}
+            self.screened_mixed_split = True
+            list1_extra_kwargs = dict(
+                list1_extra_kwargs or {},
+                infer_kernel_scaling=False,
+                kernel_scaling_code="1.0",
+                kernel_displacement_code="0.0",
+            )
+
+        validate_screened_mixed_tables(
+            self.near_field_table,
+            kernel_extra_kwargs,
+            self.tree,
+            traversal,
+            queue,
+            source_extra_kwargs,
+        )
 
         # TODO: make all parameters table-specific (allow using inhomogeneous tables)
         kname = repr(self.tree_indep.target_kernels[0])
@@ -528,416 +488,7 @@ class FPNDSumpyExpansionWrangler(
                 # deferred until trav.target_boxes is passed when invoking
                 # eval_direct
 
-        if list1_extra_kwargs is None:
-            list1_extra_kwargs = {}
-        else:
-            list1_extra_kwargs = dict(list1_extra_kwargs)
-
-        self._split_user_list1_extra_kwargs = dict(list1_extra_kwargs)
-        self._helmholtz_split_multi_output = False
-
-        self.helmholtz_split = (
-            True if helmholtz_split is None else bool(helmholtz_split)
-        )
-        auto_cfg = dict(helmholtz_split_auto_config or {})
-        self._helmholtz_split_auto_config = dict(auto_cfg)
-        auto_mode = False
-
-        if self.helmholtz_split:
-            split_supported, split_reason = self._split_target_kernel_support_status()
-            if not split_supported:
-                if helmholtz_split is None:
-                    logger.info(
-                        "[split:disable] unsupported target kernels: %s",
-                        split_reason,
-                    )
-                    self.helmholtz_split = False
-                else:
-                    raise RuntimeError(
-                        "helmholtz_split does not support the requested target "
-                        f"kernels; {split_reason}"
-                    )
-
-        if self.helmholtz_split:
-            base_table_supported, base_table_reason = (
-                self._split_base_table_support_status()
-            )
-            if not base_table_supported:
-                if helmholtz_split is None:
-                    logger.info(
-                        "[split:disable] %s",
-                        base_table_reason,
-                    )
-                    self.helmholtz_split = False
-                else:
-                    raise RuntimeError(
-                        "helmholtz_split requires Laplace-backed near-field tables; "
-                        f"{base_table_reason}"
-                    )
-
-        if self.helmholtz_split:
-            auto_enabled = bool(auto_cfg.get("enabled", False))
-            auto_mode = auto_enabled or (
-                isinstance(helmholtz_split_order, str)
-                and helmholtz_split_order.strip().lower() == "auto"
-            )
-
-            if auto_mode:
-                self.helmholtz_split_order = self._choose_auto_helmholtz_split_order(
-                    auto_cfg
-                )
-            else:
-                self.helmholtz_split_order = int(helmholtz_split_order)
-        else:
-            # Split order is irrelevant when split mode is disabled.
-            self.helmholtz_split_order = 1
-
-        if self.helmholtz_split_order < 1:
-            raise ValueError("helmholtz_split_order must be >= 1")
-
-        if self.helmholtz_split and len(self.tree_indep.target_kernels) > 1:
-            self._helmholtz_split_multi_output = True
-            if self.helmholtz_split_order > 1:
-                logger.warning(
-                    "split order %d requested with %d target kernels; "
-                    "clamping to order 1 for multi-output split mode",
-                    self.helmholtz_split_order,
-                    len(self.tree_indep.target_kernels),
-                )
-                self.helmholtz_split_order = 1
-
-        if auto_mode and self.helmholtz_split:
-            max_rho_imag = float(auto_cfg.get("rho_imag_split_max", 8.0))
-            disable_outside = bool(
-                auto_cfg.get("disable_split_if_outside_coverage", False)
-            )
-            if (
-                disable_outside
-                and getattr(self, "_split_auto_rho_imag", 0.0) > max_rho_imag
-            ):
-                logger.warning(
-                    "Imaginary rho %.3g exceeds configured split coverage %.3g. "
-                    "Keeping split mode enabled because direct fallback requires "
-                    "matching direct near-field tables.",
-                    self._split_auto_rho_imag,
-                    max_rho_imag,
-                )
-            elif getattr(self, "_split_auto_rho_imag", 0.0) > max_rho_imag:
-                logger.warning(
-                    "Imaginary rho %.3g exceeds configured split coverage %.3g; "
-                    "continuing with split at configured max order",
-                    self._split_auto_rho_imag,
-                    max_rho_imag,
-                )
-
-        self.helmholtz_split_order1_legacy_subtraction = bool(
-            helmholtz_split_order1_legacy_subtraction
-        )
-
-        self._helmholtz_split_p2p_pair_cache = {}
-        self._helmholtz_split_p2p_pair_include_self_cache = {}
-        self._helmholtz_split_term_p2p = {}
-        self._helmholtz_split_term_p2p_include_self = {}
-        self._helmholtz_split_remainder_p2p = None
-        self._helmholtz_split_remainder_p2p_include_self = None
-        self._helmholtz_split_remainder_p2p_cache_key = None
-        self._helmholtz_split_remainder_p2p_include_self_cache_key = None
-        self._helmholtz_split_remainder_kernel_cache = {}
-        self._helmholtz_split_kernels = None
-        self._helmholtz_split_constant_kernel = None
-        self._helmholtz_split_power_kernels = {}
-        self._helmholtz_split_power_log_kernels = {}
-        self._helmholtz_split_kernel_wrapper_chain = ()
-        self._helmholtz_split_kernel_wrapper_suffix = ""
-        self._helmholtz_split_wrapper_derivative_order = 0
-        self._helmholtz_split_smooth_interp_cache = {}
-        self._helmholtz_split_table_cache_filename = None
-        self._helmholtz_split_table_cache_root_extent = None
-        self._helmholtz_split_table_build_config = None
-        self._helmholtz_split_base_source_box_levels = None
-        self._helmholtz_split_log_alpha_per_source_cache = {}
-        self._helmholtz_split_log_alpha_per_source_dev_cache = {}
-        self.helmholtz_split_term_tables = {}
-        if helmholtz_split_term_tables is None:
-            helmholtz_split_term_tables = {}
-        elif not isinstance(helmholtz_split_term_tables, dict):
-            raise TypeError(
-                "helmholtz_split_term_tables must be a dict mapping term keys to tables"
-            )
-
-        for term_key, tables in helmholtz_split_term_tables.items():
-            normalized_term_key = _normalize_helmholtz_split_term_key(term_key)
-
-            if isinstance(tables, NearFieldInteractionTable):
-                tables = [tables]
-            elif not isinstance(tables, list):
-                raise TypeError(
-                    "helmholtz split term tables must be table or list of tables"
-                )
-
-            if len(tables) == 0:
-                raise ValueError("helmholtz split term table list cannot be empty")
-
-            for lev, table in enumerate(tables):
-                if not isinstance(table, NearFieldInteractionTable):
-                    raise TypeError(
-                        "helmholtz split term list entries must be "
-                        "NearFieldInteractionTable"
-                    )
-                if not table.is_built:
-                    raise RuntimeError(
-                        "helmholtz split term tables must be built before use"
-                    )
-                if table.quad_order != self.quad_order:
-                    raise ValueError(
-                        "helmholtz split term table quadrature order mismatch: "
-                        f"expected {self.quad_order}, got {table.quad_order}"
-                    )
-
-                table_root_extent = table.source_box_extent * 2**lev
-                if (
-                    abs(self.root_table_source_box_extent - table_root_extent)
-                    >= 1.0e-15
-                ):
-                    raise ValueError("helmholtz split term table root extent mismatch")
-
-            self.helmholtz_split_term_tables[normalized_term_key] = tables
-
-        if helmholtz_split_smooth_quad_order is None and self.helmholtz_split:
-            if auto_mode:
-                min_smooth = int(auto_cfg.get("smooth_quad_order_min", self.quad_order))
-                add_per_order = int(auto_cfg.get("smooth_quad_order_per_order", 1))
-                add_per_order_hard = int(
-                    auto_cfg.get("smooth_quad_order_per_order_hard", 1)
-                )
-                if add_per_order < 0 or add_per_order_hard < 0:
-                    raise ValueError(
-                        "smooth quadrature per-order increments must be non-negative"
-                    )
-
-                hard_rho_imag = float(
-                    auto_cfg.get(
-                        "smooth_quad_order_hard_rho_imag",
-                        4.0,
-                    )
-                )
-                hard_rho_real = float(
-                    auto_cfg.get("smooth_quad_order_hard_rho_real", 3.0)
-                )
-                if hard_rho_real <= 0.0:
-                    raise ValueError("smooth_quad_order_hard_rho_real must be > 0")
-
-                rho_real = float(getattr(self, "_split_auto_rho_real", 0.0))
-                rho_imag = float(getattr(self, "_split_auto_rho_imag", 0.0))
-                active_add_per_order = (
-                    add_per_order_hard
-                    if (rho_imag >= hard_rho_imag or rho_real >= hard_rho_real)
-                    else add_per_order
-                )
-
-                rho_boost_start = float(
-                    auto_cfg.get("smooth_quad_order_rho_boost_start", hard_rho_imag)
-                )
-                rho_boost_scale = float(
-                    auto_cfg.get("smooth_quad_order_rho_boost_scale", 1.0)
-                )
-                if rho_boost_scale < 0.0:
-                    raise ValueError("smooth_quad_order_rho_boost_scale must be >= 0")
-
-                rho_boost = int(
-                    math.ceil(max(0.0, rho_imag - rho_boost_start) * rho_boost_scale)
-                )
-
-                rho_boost_cap = auto_cfg.get("smooth_quad_order_rho_boost_cap")
-                if rho_boost_cap is not None:
-                    rho_boost = min(rho_boost, int(rho_boost_cap))
-
-                rho_real_boost_start = float(
-                    auto_cfg.get(
-                        "smooth_quad_order_real_boost_start",
-                        hard_rho_real,
-                    )
-                )
-                rho_real_boost_scale = float(
-                    auto_cfg.get("smooth_quad_order_real_boost_scale", 0.5)
-                )
-                if rho_real_boost_scale < 0.0:
-                    raise ValueError("smooth_quad_order_real_boost_scale must be >= 0")
-
-                rho_real_boost = int(
-                    math.ceil(
-                        max(0.0, rho_real - rho_real_boost_start) * rho_real_boost_scale
-                    )
-                )
-                rho_real_boost_cap = auto_cfg.get("smooth_quad_order_real_boost_cap")
-                if rho_real_boost_cap is not None:
-                    rho_real_boost = min(rho_real_boost, int(rho_real_boost_cap))
-
-                rho_boost += rho_real_boost
-
-                base_smooth_order = (
-                    self.quad_order
-                    + max(0, self.helmholtz_split_order - 1) * active_add_per_order
-                )
-                helmholtz_split_smooth_quad_order = max(
-                    min_smooth,
-                    base_smooth_order + rho_boost,
-                )
-
-                smooth_quad_order_max = auto_cfg.get("smooth_quad_order_max")
-                if smooth_quad_order_max is not None:
-                    helmholtz_split_smooth_quad_order = min(
-                        helmholtz_split_smooth_quad_order,
-                        int(smooth_quad_order_max),
-                    )
-            else:
-                helmholtz_split_smooth_quad_order = self.quad_order
-
-        if helmholtz_split_smooth_quad_order is None:
-            self.helmholtz_split_smooth_quad_order = None
-        else:
-            self.helmholtz_split_smooth_quad_order = int(
-                helmholtz_split_smooth_quad_order
-            )
-            if self.helmholtz_split_smooth_quad_order < 1:
-                raise ValueError("helmholtz_split_smooth_quad_order must be >= 1")
-
-        self._helmholtz_split_smooth_quad_order_requested = (
-            self.helmholtz_split_smooth_quad_order
-        )
-
-        if self.helmholtz_split:
-            from sumpy.kernel import HelmholtzKernel, LaplaceKernel, YukawaKernel
-
-            from volumential.table_manager import ConstantKernel
-
-            out_knl = self.tree_indep.target_kernels[0]
-            base_knl = out_knl.get_base_kernel()
-
-            if not isinstance(base_knl, (HelmholtzKernel, YukawaKernel)):
-                raise NotImplementedError(
-                    "helmholtz_split currently supports only Helmholtz/Yukawa "
-                    "kernels (optionally wrapped by supported derivatives)"
-                )
-
-            wrapper_chain = self._extract_helmholtz_split_kernel_wrapper_chain(
-                out_knl,
-                base_knl,
-            )
-
-            self._helmholtz_split_kernel_wrapper_chain = wrapper_chain
-            self._helmholtz_split_kernel_wrapper_suffix = (
-                self._format_helmholtz_split_kernel_wrapper_suffix(wrapper_chain)
-            )
-            self._helmholtz_split_wrapper_derivative_order = len(wrapper_chain)
-
-            if base_knl.dim not in (2, 3):
-                raise NotImplementedError(
-                    "helmholtz_split currently supports only 2D/3D Helmholtz kernels"
-                )
-
-            self._initialize_helmholtz_split_table_umbrella(out_knl)
-
-            for term_key, term_tables in self.helmholtz_split_term_tables.items():
-                self._validate_helmholtz_split_term_table_umbrella(
-                    term_key,
-                    term_tables,
-                )
-
-            if self.helmholtz_split_order > 1:
-                # Power-table beta corrections are needed only after a power-log
-                # family resolves to one canonical table. Discover requirements
-                # again after auto-building the primary power-log families.
-                for _ in range(2):
-                    required_term_keys = set(
-                        self._helmholtz_split_required_term_keys(base_knl.dim)
-                    )
-                    missing_term_keys = sorted(
-                        required_term_keys - set(self.helmholtz_split_term_tables),
-                    )
-                    if not missing_term_keys:
-                        break
-                    self._autobuild_helmholtz_split_term_tables(
-                        out_knl, missing_term_keys
-                    )
-
-                required_term_keys = set(
-                    self._helmholtz_split_required_term_keys(base_knl.dim)
-                )
-                missing_term_keys = sorted(
-                    required_term_keys - set(self.helmholtz_split_term_tables),
-                )
-                if missing_term_keys:
-                    missing_formatted = [
-                        _format_helmholtz_split_term_key(term_key)
-                        for term_key in missing_term_keys
-                    ]
-                    raise RuntimeError(
-                        "helmholtz_split_order requires precomputed term tables for "
-                        f"{missing_formatted}; provide helmholtz_split_term_tables "
-                        "or use Laplace tables loaded from NearFieldInteractionTableManager "
-                        "to enable auto-build"
-                    )
-
-            if list1_extra_kwargs.get("infer_kernel_scaling", False):
-                logger.info(
-                    "[split:init] infer_kernel_scaling requested; overriding with "
-                    "split-aware scaling/displacement policy"
-                )
-
-            list1_extra_kwargs["infer_kernel_scaling"] = False
-            list1_extra_kwargs.setdefault(
-                "kernel_scaling_code",
-                self._helmholtz_split_list1_scaling_code(base_knl.dim),
-            )
-            list1_extra_kwargs.setdefault(
-                "kernel_displacement_code",
-                self._helmholtz_split_list1_displacement_code(base_knl.dim),
-            )
-
-            self._helmholtz_split_kernels = (
-                self._apply_helmholtz_split_kernel_wrappers(base_knl),
-                self._apply_helmholtz_split_kernel_wrappers(
-                    LaplaceKernel(base_knl.dim)
-                ),
-            )
-            self._helmholtz_split_constant_kernel = ConstantKernel(base_knl.dim)
-
-            wrapper_summary = (
-                ",".join(f"{kind}:{value}" for kind, value in wrapper_chain)
-                if wrapper_chain
-                else "none"
-            )
-            term_key_summary = (
-                ",".join(
-                    _format_helmholtz_split_term_key(term_key)
-                    for term_key in sorted(self.helmholtz_split_term_tables)
-                )
-                if self.helmholtz_split_term_tables
-                else "none"
-            )
-
-            if auto_mode:
-                rho_real = float(getattr(self, "_split_auto_rho_real", 0.0))
-                rho_imag = float(getattr(self, "_split_auto_rho_imag", 0.0))
-                rho_summary = f"{rho_real:.3g},{rho_imag:.3g}"
-            else:
-                rho_summary = "n/a"
-
-            logger.info(
-                "[split:init] dim=%d out=%s base=%s wrappers=%s order=%d "
-                "smooth_q=%s auto=%s rho=%s term_keys=%s",
-                base_knl.dim,
-                out_knl.__class__.__name__,
-                base_knl.__class__.__name__,
-                wrapper_summary,
-                self.helmholtz_split_order,
-                self.helmholtz_split_smooth_quad_order,
-                auto_mode,
-                rho_summary,
-                term_key_summary,
-            )
-        self.list1_extra_kwargs = list1_extra_kwargs
+        self.list1_extra_kwargs = dict(list1_extra_kwargs) if list1_extra_kwargs else {}
         self._table_layout_validation_cache = set()
         self._nearfield_device_payload_cache = OrderedDict()
         self._nearfield_device_payload_cache_max = 16
@@ -1108,14 +659,7 @@ class FPNDSumpyExpansionWrangler(
         pot = self.output_zeros()
         events = []
         for i in range(len(self.tree_indep.target_kernels)):
-            # print("processing near-field of out_kernel", i)
             out_knl = self.tree_indep.target_kernels[i]
-            kernel_list1_extra_kwargs = None
-            if self.helmholtz_split:
-                kernel_list1_extra_kwargs = (
-                    self._split_list1_extra_kwargs_for_out_kernel(out_knl)
-                )
-
             pot[i], evt = self.eval_direct_single_out_kernel(
                 pot[i],
                 out_knl,
@@ -1123,7 +667,6 @@ class FPNDSumpyExpansionWrangler(
                 neighbor_source_boxes_starts,
                 neighbor_source_boxes_lists,
                 mode_coefs,
-                list1_extra_kwargs=kernel_list1_extra_kwargs,
             )
             events.append(evt)
 

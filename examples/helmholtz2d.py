@@ -141,31 +141,18 @@ def _float_env(name, default):
         return default
 
 
-def _get_laplace_table(queue, table_filename, q_order):
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
+def _get_helmholtz_table(table_filename, q_order, nlevels, wave_number):
+    from volumential.rke_table_assembly import assemble_windowed_parameterized_table
 
-    regular_quad_order = max(8, 4 * q_order)
-    radial_quad_order = max(21, 10 * q_order)
-
-    with NearFieldInteractionTableManager(
+    table, _ = assemble_windowed_parameterized_table(
         table_filename,
-        root_extent=2.0,
-        dtype=np.float64,
-        queue=queue,
-    ) as tm:
-        table, _ = tm.get_table(
-            2,
-            "Laplace",
-            q_order,
-            queue=queue,
-            build_config=DuffyBuildConfig(
-                radial_rule="tanh-sinh-fast",
-                regular_quad_order=regular_quad_order,
-                radial_quad_order=radial_quad_order,
-            ),
-        )
-
+        2,
+        "Helmholtz",
+        q_order,
+        wave_number,
+        source_box_level=nlevels - 1,
+        root_extent=1.0,
+    )
     return table
 
 
@@ -234,7 +221,6 @@ def _run_case(
         quad_order=q_order,
         kernel_extra_kwargs={knl.helmholtz_k_name: wave_number},
         self_extra_kwargs=self_extra_kwargs,
-        helmholtz_split=True,
     )
 
     weighted_sources = source_vals * source_weights
@@ -312,7 +298,7 @@ def run_convergence_study(smoke_mode=None):
 
     results = []
     for q_order in q_orders:
-        table = _get_laplace_table(queue, table_filename, q_order)
+        table = _get_helmholtz_table(table_filename, q_order, nlevels, wave_number)
         case = _run_case(
             ctx,
             queue,
