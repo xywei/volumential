@@ -139,7 +139,6 @@ line-ending = "lf"
     "B010", "B905", "C408", "E501", "I001", "RUF005", "RUF046", "RUF059",
     "SIM103", "SIM108", "SIM401", "UP031",
 ]
-"volumential/opcounters.py" = ["I001"]
 "volumential/orbit_arithmetic.py" = ["E501"]
 "volumential/rke_table_assembly.py" = ["I001"]
 "volumential/singular_integral_2d.py" = ["E501"]

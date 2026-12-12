@@ -31,7 +31,6 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
     generated_kernel_modules = [
         "kernel_cache.py",
         "expression_eval.py",
-        "box_operators.py",
         "volume_fmm.py",
         "list1.py",
         "nearfield_potential_table.py",

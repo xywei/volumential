@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Tests for registering externally assembled tables with the table manager.
 
 The registration path (``register_external_table``) stores an offline-built
@@ -5,28 +6,6 @@ table (e.g. windowed RKE assembly) under the standard cache slot so the
 evaluator consumes it exactly like a direct-built table.  Everything here is
 queue-free: the windowed assembler and the manager's load path require no
 OpenCL context.
-"""
-
-__copyright__ = "Copyright (C) 2026 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 """
 
 import sqlite3
@@ -129,7 +108,7 @@ def test_series_assembly_does_not_inherit_the_channel_build_routing(tmp_path):
     """
     import pyopencl as cl
 
-    import volumential.opcounters as opcounters
+    from volumential.table_manager import _direct_build_routing
     from volumential.rke_table_assembly import (
         _get_channel_tables,
         assemble_parameterized_table,
@@ -166,7 +145,7 @@ def test_series_assembly_does_not_inherit_the_channel_build_routing(tmp_path):
     assert table.build_routing is None
     assert table.build_fallback_reason is None
     assert table.builder_revision is None
-    assert opcounters.direct_build_routing(table) == "unknown"
+    assert _direct_build_routing(table) == "unknown"
 
     cache = tmp_path / "registered-routing.sqlite"
     with NearFieldInteractionTableManager(
@@ -186,7 +165,7 @@ def test_series_assembly_does_not_inherit_the_channel_build_routing(tmp_path):
 
     assert not is_recomputed
     assert loaded.build_routing is None
-    assert opcounters.direct_build_routing(loaded) == "unknown"
+    assert _direct_build_routing(loaded) == "unknown"
 
 
 def test_strict_mode_still_loads_a_registered_external_assembly(
@@ -242,13 +221,13 @@ def test_windowed_assembly_clears_the_build_routing_too(assembled_yukawa):
     """The windowed base is a skeleton table, so it has nothing to inherit
     today; the assembled result must still report no DuffyRadial routing so
     a future change of base cannot leak one."""
-    import volumential.opcounters as opcounters
+    from volumential.table_manager import _direct_build_routing
 
     table, _ = assembled_yukawa
     assert table.build_routing is None
     assert table.build_fallback_reason is None
     assert table.builder_revision is None
-    assert opcounters.direct_build_routing(table) == "unknown"
+    assert _direct_build_routing(table) == "unknown"
 
 
 def test_load_misses_on_parameter_mismatch(tmp_path, assembled_yukawa):
