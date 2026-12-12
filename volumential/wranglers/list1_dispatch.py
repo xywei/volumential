@@ -21,6 +21,7 @@ from volumential.wranglers.arithmetic_orbits import (
     _ARITHMETIC_RECONSTRUCTION_KINDS,
 )
 from volumential.wranglers.box_layout import (
+    _array_layout_cache_token,
     _compute_box_local_ids,
     _validate_table_box_particle_layout_cached,
 )
@@ -66,22 +67,6 @@ def _list1_reconstruction_kwargs(payload, reconstruction_kind):
             ],
             "arithmetic_direction_sign_axis": payload[
                 "arithmetic_direction_sign_axis"
-            ],
-        }
-    if reconstruction_kind == "generated-orbit":
-        return {
-            "reconstruction_qpoint_map": payload["reconstruction_qpoint_map_dev"],
-            "reconstruction_case_map": payload["reconstruction_case_map_dev"],
-            "reconstruction_signs": payload["reconstruction_signs_dev"],
-            "reconstruction_lookup_keys": payload["reconstruction_lookup_keys_dev"],
-            "reconstruction_lookup_values": payload[
-                "reconstruction_lookup_values_dev"
-            ],
-            "reconstruction_sign_lookup_keys": payload[
-                "reconstruction_sign_lookup_keys_dev"
-            ],
-            "reconstruction_sign_lookup_values": payload[
-                "reconstruction_sign_lookup_values_dev"
             ],
         }
     return {
@@ -143,17 +128,24 @@ def apply_list1_tables(
     table0 = near_field_tables[0]
 
     if len(near_field_tables) > 1:
-        # this checks that the boxes at the coarsest level
-        # and allows for some round-off error
-        min_lev = np.min(tree.box_levels.get(queue)[target_boxes.get(queue)])
-        largest_cell_extent = tree.root_extent * 0.5**min_lev
-        if not table0.source_box_extent >= (largest_cell_extent - 1e-15):
-            raise RuntimeError(
-                "Insufficient list of tables: the "
-                "coarsest level mesh cells at level "
-                + str(min_lev)
-                + " are not covered."
-            )
+        val_cache = wrangler._table_layout_validation_cache
+        min_lev_key = (
+            "min_lev",
+            _array_layout_cache_token(target_boxes, queue),
+            float(table0.source_box_extent),
+        )
+        if val_cache is None or min_lev_key not in val_cache:
+            min_lev = np.min(tree.box_levels.get(queue)[target_boxes.get(queue)])
+            largest_cell_extent = tree.root_extent * 0.5**min_lev
+            if not table0.source_box_extent >= (largest_cell_extent - 1e-15):
+                raise RuntimeError(
+                    "Insufficient list of tables: the "
+                    "coarsest level mesh cells at level "
+                    + str(min_lev)
+                    + " are not covered."
+                )
+            if val_cache is not None:
+                val_cache.add(min_lev_key)
 
     symmetry_source_direction = _extract_symmetry_source_direction(
         out_kernel,
@@ -193,7 +185,20 @@ def apply_list1_tables(
         payload, reconstruction_kind
     )
 
-    particle_local_ids = _compute_box_local_ids(queue, tree, table0.n_q_points)
+    list1_buf_cache = getattr(wrangler, "_list1_tree_buf_cache", None)
+    if list1_buf_cache is None:
+        list1_buf_cache = {}
+        wrangler._list1_tree_buf_cache = list1_buf_cache
+
+    local_ids_key = (
+        "local_ids",
+        _array_layout_cache_token(tree.sorted_target_ids, queue),
+        int(table0.n_q_points),
+    )
+    particle_local_ids = list1_buf_cache.get(local_ids_key)
+    if particle_local_ids is None:
+        particle_local_ids = _compute_box_local_ids(queue, tree, table0.n_q_points)
+        list1_buf_cache[local_ids_key] = particle_local_ids
 
     _validate_table_box_particle_layout_cached(
         queue,
@@ -205,16 +210,19 @@ def apply_list1_tables(
     )
 
     aligned_nboxes = tree.box_centers.shape[1]
-    source_counts_nonchild = np.zeros(aligned_nboxes, dtype=np.int32)
-    target_counts_nonchild = np.zeros(aligned_nboxes, dtype=np.int32)
-    source_counts_nonchild[: len(tree.box_target_counts_nonchild)] = (
-        tree.box_target_counts_nonchild.get(queue)
+    counts_key = (
+        "counts_nonchild",
+        _array_layout_cache_token(tree.box_target_counts_nonchild, queue),
+        int(aligned_nboxes),
     )
-    target_counts_nonchild[: len(tree.box_target_counts_nonchild)] = (
-        tree.box_target_counts_nonchild.get(queue)
-    )
-    source_counts_nonchild = cl.array.to_device(queue, source_counts_nonchild)
-    target_counts_nonchild = cl.array.to_device(queue, target_counts_nonchild)
+    counts_nonchild_dev = list1_buf_cache.get(counts_key)
+    if counts_nonchild_dev is None:
+        counts_host = np.zeros(aligned_nboxes, dtype=np.int32)
+        counts_host[: len(tree.box_target_counts_nonchild)] = (
+            tree.box_target_counts_nonchild.get(queue)
+        )
+        counts_nonchild_dev = cl.array.to_device(queue, counts_host)
+        list1_buf_cache[counts_key] = counts_nonchild_dev
 
     # NOTE: box_sources for this evaluation should be "box_targets".
     # This is due to the special features of how box-FMM works.
@@ -224,9 +232,9 @@ def apply_list1_tables(
         result=out_pot,
         box_centers=tree.box_centers,
         box_levels=tree.box_levels,
-        box_source_counts_nonchild=source_counts_nonchild,
+        box_source_counts_nonchild=counts_nonchild_dev,
         box_source_starts=tree.box_target_starts,
-        box_target_counts_nonchild=target_counts_nonchild,
+        box_target_counts_nonchild=counts_nonchild_dev,
         box_target_starts=tree.box_target_starts,
         case_indices=payload["case_indices_dev"],
         encoding_base=payload["base"],

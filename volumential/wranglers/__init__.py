@@ -18,8 +18,7 @@ The remaining modules are the pieces both backends share: the table-driven
 List 1 dispatch (:mod:`~volumential.wranglers.list1_dispatch`), near-field
 table marshalling (:mod:`~volumential.wranglers.table_data`), the symmetry-orbit
 reconstruction used to keep reduced tables small
-(:mod:`~volumential.wranglers.arithmetic_orbits`,
-:mod:`~volumential.wranglers.orbit_generated`), the upsampled List 4 sources of
+(:mod:`~volumential.wranglers.arithmetic_orbits`), the upsampled List 4 sources of
 the far field (:mod:`~volumential.wranglers.list4_upsampling`), and assorted
 device-array, kernel-introspection and layout-validation helpers.
 

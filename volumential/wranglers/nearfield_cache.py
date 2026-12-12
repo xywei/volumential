@@ -113,26 +113,6 @@ class NearFieldPayloadCacheMixin:
                     ),
                 }
             )
-        elif reconstruction_kind == "generated-orbit":
-            table_data_shapes.update(
-                {
-                    "n_reconstruction_transforms": reconstruction_info[
-                        "transform_signs"
-                    ].shape[0],
-                    "n_reconstruction_lookup_entries": reconstruction_info[
-                        "lookup_keys"
-                    ].shape[0],
-                    "n_reconstruction_lookup_probes": int(
-                        reconstruction_info["lookup_max_probe_count"]
-                    ),
-                    "n_reconstruction_sign_lookup_entries": reconstruction_info[
-                        "sign_lookup_keys"
-                    ].shape[0],
-                    "n_reconstruction_sign_lookup_probes": int(
-                        reconstruction_info["sign_lookup_max_probe_count"]
-                    ),
-                }
-            )
 
         representative_entry_count = int(
             reconstruction_info.get(
@@ -211,32 +191,6 @@ class NearFieldPayloadCacheMixin:
                     ),
                     "arithmetic_direction_sign_axis": int(
                         reconstruction_info["direction_sign_axis"]
-                    ),
-                }
-            )
-        elif reconstruction_kind == "generated-orbit":
-            payload.update(
-                {
-                    "reconstruction_qpoint_map_dev": cl.array.to_device(
-                        queue, reconstruction_info["transform_qpoint_map"]
-                    ),
-                    "reconstruction_case_map_dev": cl.array.to_device(
-                        queue, reconstruction_info["transform_case_map"]
-                    ),
-                    "reconstruction_signs_dev": cl.array.to_device(
-                        queue, reconstruction_info["transform_signs"]
-                    ),
-                    "reconstruction_lookup_keys_dev": cl.array.to_device(
-                        queue, reconstruction_info["lookup_keys"]
-                    ),
-                    "reconstruction_lookup_values_dev": cl.array.to_device(
-                        queue, reconstruction_info["lookup_values"]
-                    ),
-                    "reconstruction_sign_lookup_keys_dev": cl.array.to_device(
-                        queue, reconstruction_info["sign_lookup_keys"]
-                    ),
-                    "reconstruction_sign_lookup_values_dev": cl.array.to_device(
-                        queue, reconstruction_info["sign_lookup_values"]
                     ),
                 }
             )

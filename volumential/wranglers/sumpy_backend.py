@@ -73,6 +73,7 @@ class FPNDSumpyTreeIndependentDataForWrangler(
         use_rscale=None,
         strength_usage=None,
         source_kernels=None,
+        queue=None,
     ):
         target_has_source_derivatives = _target_kernels_include_source_derivatives(
             target_kernels
@@ -86,7 +87,9 @@ class FPNDSumpyTreeIndependentDataForWrangler(
             if not target_has_source_derivatives:
                 source_kernels = expansion_source_kernels
 
-        queue = cl.CommandQueue(cl_context)
+        owns_private_queue = queue is None
+        if queue is None:
+            queue = cl.CommandQueue(cl_context)
         actx = PyOpenCLArrayContext(queue)
         super_kwargs = dict(
             target_kernels=target_kernels,
@@ -104,16 +107,33 @@ class FPNDSumpyTreeIndependentDataForWrangler(
             **super_kwargs,
         )
         self.expansion_source_kernels = expansion_source_kernels
+        self._owns_private_queue = owns_private_queue
+        self._context_clones = {}
 
     def _for_queue(self, queue):
         setup_queue = getattr(self._setup_actx, "queue", None)
         if queue is None or setup_queue is queue:
             return self
 
+        # OpenCL programs and Sumpy translation units are scoped per Context,
+        # not per CommandQueue. Reusing self on the same context preserves all
+        # memoized expansions, P2M/M2M/M2L/L2L/L2P kernels, and FFT plans.
+        if setup_queue is not None and setup_queue.context == queue.context:
+            if getattr(self, "_owns_private_queue", False):
+                self._setup_actx = PyOpenCLArrayContext(queue)
+                self._owns_private_queue = False
+            return self
+
+        ctx_key = id(queue.context)
+        cached = self._context_clones.get(ctx_key)
+        if cached is not None and cached[0] == queue.context:
+            return cached[1]
+
         ctor_kwargs = dict(
             exclude_self=self.exclude_self,
             strength_usage=self.strength_usage,
             source_kernels=self.source_kernels,
+            queue=queue,
         )
         use_rscale = getattr(self, "use_rscale", None)
         if use_rscale is not None:
@@ -126,7 +146,7 @@ class FPNDSumpyTreeIndependentDataForWrangler(
             self.target_kernels,
             **ctor_kwargs,
         )
-        tree_indep._setup_actx = PyOpenCLArrayContext(queue)
+        self._context_clones[ctx_key] = (queue.context, tree_indep)
         return tree_indep
 
     def get_wrangler(
