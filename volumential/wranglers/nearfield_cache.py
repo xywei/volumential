@@ -80,6 +80,7 @@ class NearFieldPayloadCacheMixin:
         if exterior_mode_nmlz_combined.dtype != eval_dtype:
             exterior_mode_nmlz_combined = exterior_mode_nmlz_combined.astype(eval_dtype)
 
+        symmetry_maps = None
         if reconstruction_kind == "dense":
             symmetry_maps = table0._get_online_symmetry_maps()
             mode_qpoint_map_dev = cl.array.to_device(
@@ -96,6 +97,13 @@ class NearFieldPayloadCacheMixin:
                 table_entry_scales = table_entry_scales.astype(eval_dtype)
             if mode_case_scale.dtype != eval_dtype:
                 mode_case_scale = mode_case_scale.astype(eval_dtype)
+            symmetry_maps_host = {
+                "mode_qpoint_map": np.asarray(symmetry_maps["mode_qpoint_map"], dtype=np.int32),
+                "mode_case_map": np.asarray(symmetry_maps["mode_case_map"], dtype=np.int32),
+                "mode_case_scale": np.asarray(mode_case_scale, dtype=eval_dtype),
+            }
+        else:
+            symmetry_maps_host = None
 
         table_data_shapes = {
             "n_tables": len(near_field_tables),
@@ -152,6 +160,27 @@ class NearFieldPayloadCacheMixin:
             ),
         }
 
+        def _build_grouped_orbit_matrices():
+            cached = payload.get("grouped_orbit_matrices")
+            if cached is not None:
+                return cached
+            from volumential.wranglers.list1_gemm import build_grouped_orbit_matrices
+
+            orbit_data = build_grouped_orbit_matrices(
+                table0,
+                table_data_combined,
+                mode_nmlz_combined,
+                exterior_mode_nmlz_combined,
+                reconstruction_info,
+                table_entry_ids,
+                table_entry_scales,
+                symmetry_maps_host,
+                base,
+                shift,
+            )
+            payload["grouped_orbit_matrices"] = orbit_data
+            return orbit_data
+
         payload = {
             "base": base,
             "shift": shift,
@@ -163,6 +192,7 @@ class NearFieldPayloadCacheMixin:
             ),
             "table_data_shapes": table_data_shapes,
             "reconstruction_diagnostics": reconstruction_diagnostics,
+            "get_grouped_orbit_matrices": _build_grouped_orbit_matrices,
         }
 
         if reconstruction_kind in _ARITHMETIC_RECONSTRUCTION_KINDS:
