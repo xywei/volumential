@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import pathlib
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -449,7 +450,7 @@ def _build_or_load_channel_family(
 
 
 def get_windowed_channel_table(
-    cache_path: str | Path,
+    cache_path: str | pathlib.Path,
     dim: int,
     q_order: int,
     m: int,
@@ -888,7 +889,7 @@ def _assemble_windowed_for_zeta(
 
 
 def assemble_windowed_parameterized_table(
-    cache_path: str | Path,
+    cache_path: str | pathlib.Path,
     dim: int,
     kernel_type: str,
     q_order: int,
@@ -902,7 +903,7 @@ def assemble_windowed_parameterized_table(
     max_condition: float = 1.0e6,
     force_channel_recompute: bool = False,
     heat_order: int = 16,
-) -> _AssemblyResult:
+) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     """Assemble a certified fixed-parameter near-field table from windowed channels.
 
     Supports ``"Helmholtz"`` (outgoing, ``k = parameter``) and ``"Yukawa"``
@@ -937,7 +938,7 @@ def assemble_windowed_parameterized_table(
 
 
 def assemble_windowed_damped_table(
-    cache_path: str | Path,
+    cache_path: str | pathlib.Path,
     dim: int,
     q_order: int,
     zeta: complex,
@@ -950,7 +951,7 @@ def assemble_windowed_damped_table(
     max_condition: float = 1.0e6,
     force_channel_recompute: bool = False,
     heat_order: int = 16,
-) -> _AssemblyResult:
+) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     """Assemble a certified fixed-parameter table at a complex squared frequency ``zeta``."""
     kernel_radial = damped_kernel_radial(dim, zeta)
     table, cert = _assemble_windowed_for_zeta(

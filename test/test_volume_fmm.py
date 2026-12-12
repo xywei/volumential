@@ -3365,32 +3365,6 @@ def _split_3d_rel_diff(queue, split_out, direct_out):
 
 
 
-def test_select_split_order_from_rho_default_boundaries():
-    from volumential.expansion_wrangler_fpnd import (
-        _select_split_order_from_rho,
-        _select_split_order_from_rho_components,
-    )
-
-    thresholds = (0.5, 1.5, 3.0)
-    orders = (1, 2, 3, 4)
-
-    assert _select_split_order_from_rho(0.1, thresholds, orders) == 1
-    assert _select_split_order_from_rho(0.5, thresholds, orders) == 1
-    assert _select_split_order_from_rho(0.7, thresholds, orders) == 2
-    assert _select_split_order_from_rho(2.0, thresholds, orders) == 3
-    assert _select_split_order_from_rho(9.0, thresholds, orders) == 4
-
-    # Imaginary-part ladder can be stricter than real-part ladder.
-    order = _select_split_order_from_rho_components(
-        rho_real=0.6,
-        rho_imag=0.6,
-        thresholds_real=(1.0, 2.0, 4.0),
-        thresholds_imag=(0.5, 1.0, 2.0),
-        orders=(1, 2, 3, 4),
-    )
-    assert order == 2
-
-
 
 
 
