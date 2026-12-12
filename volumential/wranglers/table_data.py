@@ -6,16 +6,12 @@ plus the reconstruction metadata that the near-field OpenCL kernels need.
 """
 
 import hashlib
-import warnings
 
 import numpy as np
 
 from volumential.wranglers.arithmetic_orbits import (
     _build_fast_scalar_arithmetic_orbit_reconstruction,
     _build_scalar_arithmetic_orbit_reconstruction,
-)
-from volumential.wranglers.orbit_generated import (
-    _build_generated_orbit_reconstruction,
 )
 
 
@@ -219,22 +215,6 @@ def _prepare_table_data_and_entry_map(table_levels):
         table_entry_ids,
         table_entry_scales,
     )
-    if reconstruction_info is None:
-        reconstruction_info = _build_generated_orbit_reconstruction(
-            table0,
-            table_entry_ids,
-            table_entry_scales,
-        )
-        if reconstruction_info is not None:
-            warnings.warn(
-                "using generated-orbit fallback for near-field table "
-                "reconstruction; this compact fallback is correct but not "
-                "GPU-ideal because it still uses transform scans and lookup "
-                f"tables (kernel={table0.integral_knl!r})",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-
     if reconstruction_info is None:
         reconstruction_info = {
             "kind": "dense",

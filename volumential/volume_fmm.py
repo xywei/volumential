@@ -1043,6 +1043,10 @@ def drive_volume_fmm(
     if kwargs.get("exclude_list1") and not list1_only:
         potentials = wrangler.output_zeros()
     else:
+        check_finite = bool(kwargs.get("check_finite", False)) or (
+            os.environ.get("VOLUMENTIAL_CHECK_FINITE", "").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
         direct_timing_futures = []
         potentials = None
         for idx_s, field in enumerate(src_func):
@@ -1053,7 +1057,7 @@ def drive_volume_fmm(
                 field,
             )
 
-            if _contains_nonfinite(field_potentials):
+            if check_finite and _contains_nonfinite(field_potentials):
                 raise RuntimeError(
                     "table-based list1 evaluation produced non-finite values for "
                     f"field {idx_s}; check near-field table data integrity"
@@ -1078,13 +1082,13 @@ def drive_volume_fmm(
                 if correction_timing_future is not None:
                     direct_timing_futures.append(correction_timing_future)
                 correction = _coerce_obj_array_like(correction, field_potentials, queue)
-                if _contains_nonfinite(correction):
+                if check_finite and _contains_nonfinite(correction):
                     raise RuntimeError(
                         "Helmholtz split list1 correction produced non-finite values "
                         f"for field {idx_s}"
                     )
                 field_potentials = _add_obj_arrays(field_potentials, correction)
-                if _contains_nonfinite(field_potentials):
+                if check_finite and _contains_nonfinite(field_potentials):
                     raise RuntimeError(
                         "combined list1 potential produced non-finite values after "
                         f"Helmholtz split correction for field {idx_s}"

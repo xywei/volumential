@@ -54,7 +54,7 @@ def test_list1_evaluator_key_covers_every_constructor_input():
         key(potential_kind=2),
         key(table_data_shapes={**shapes, "n_table_entries": 11}),
         key(table_data_shapes={**shapes, "n_cases": 8}),
-        key(table_data_shapes={**shapes, "reconstruction_kind": "generated-orbit"}),
+        key(table_data_shapes={**shapes, "reconstruction_kind": "signed-arithmetic-orbit"}),
         key(extra_kwargs={"case_encoding_warn_tol": 1e-3}),
         key(extra_kwargs={"list1_target_batch_size": 2}),
         key(extra_kwargs={"infer_kernel_scaling": False}),
@@ -463,6 +463,37 @@ def test_fused_duffy_values_do_not_depend_on_the_entry_count(
     )
     np.testing.assert_array_equal(values(5), small)
     np.testing.assert_array_equal(values(n_total), full)
+
+
+def test_sumpy_tree_indep_for_queue_preserves_memoized_caches(ctx_factory):
+    """_for_queue on the same OpenCL context must not discard Sumpy's memoized kernels."""
+    from functools import partial
+
+    import pyopencl as cl
+    from sumpy.expansion import DefaultExpansionFactory
+    from sumpy.kernel import LaplaceKernel
+
+    from volumential.wranglers.sumpy_backend import (
+        FPNDSumpyTreeIndependentDataForWrangler,
+    )
+
+    ctx = ctx_factory()
+    q1 = cl.CommandQueue(ctx)
+    q2 = cl.CommandQueue(ctx)
+    knl = LaplaceKernel(2)
+    factory = DefaultExpansionFactory()
+    tree_indep = FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        partial(factory.get_multipole_expansion_class(knl), knl),
+        partial(factory.get_local_expansion_class(knl), knl),
+        [knl],
+    )
+    p2m_before = tree_indep.p2m(4)
+    ti1 = tree_indep._for_queue(q1)
+    ti2 = tree_indep._for_queue(q2)
+    assert ti1 is tree_indep
+    assert ti2 is tree_indep
+    assert ti1.p2m(4) is p2m_before
 
 
 # }}}

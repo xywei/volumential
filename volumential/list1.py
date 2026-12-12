@@ -112,7 +112,6 @@ class NearFieldEvalBase(KernelCacheWrapper):
         assert np.isreal(self.n_cases)
         assert self.reconstruction_kind in {
             "dense",
-            "generated-orbit",
             "scalar-arithmetic-orbit",
             "signed-arithmetic-orbit",
         }
@@ -893,121 +892,6 @@ class NearFieldFromCSR(NearFieldEvalBase):
                 ", quad_order, n_arithmetic_case_orbits, "
                 "arithmetic_direction_sign_axis"
             )
-        elif self.reconstruction_kind == "generated-orbit":
-            reconstruction_domains = [
-                "{ [ tr ] : 0 <= tr < n_reconstruction_transforms }",
-                "{ [ probe ] : 0 <= probe < n_reconstruction_lookup_probes }",
-                "{ [ sign_probe ] : "
-                "0 <= sign_probe < n_reconstruction_sign_lookup_probes }",
-                "{ [ sign_value_probe ] : "
-                "0 <= sign_value_probe < n_reconstruction_sign_lookup_probes }",
-            ]
-            reconstruction_code = """
-                        <> reconstruction_full_entry_id = \
-                                case_id * (n_q_points * n_q_points) \
-                                + source_mode_id * n_q_points + target_point_id
-                        <> best_reconstruction_key = min((tr),
-                            (
-                                reconstruction_case_map[tr, case_id]
-                                * (n_q_points * n_q_points)
-                                + reconstruction_qpoint_map[tr, source_mode_id]
-                                * n_q_points
-                                + reconstruction_qpoint_map[tr, target_point_id]
-                            ) * (2 * n_reconstruction_transforms)
-                            + (0 if reconstruction_signs[tr] > 0 else 1)
-                            * n_reconstruction_transforms
-                            + tr)
-                        <> best_transform_id = \
-                                best_reconstruction_key % n_reconstruction_transforms
-                        <> representative_entry_id = \
-                                best_reconstruction_key \
-                                // (2 * n_reconstruction_transforms)
-                        <> lookup_start = (representative_entry_id * 33) \
-                                % n_reconstruction_lookup_entries
-                        <> lookup_match_count = sum((probe),
-                            1
-                            if reconstruction_lookup_keys[
-                                (lookup_start + probe)
-                                % n_reconstruction_lookup_entries]
-                                == representative_entry_id
-                            else 0)
-                        <> entry_id = sum((probe),
-                            reconstruction_lookup_values[
-                                (lookup_start + probe)
-                                % n_reconstruction_lookup_entries]
-                            if reconstruction_lookup_keys[
-                                (lookup_start + probe)
-                                % n_reconstruction_lookup_entries]
-                                == representative_entry_id
-                            else 0)
-                        <> sign_lookup_start = (reconstruction_full_entry_id * 33) \
-                                % n_reconstruction_sign_lookup_entries
-                        <> sign_correction_match_count = sum((sign_probe),
-                            1
-                            if reconstruction_sign_lookup_keys[
-                                (sign_lookup_start + sign_probe)
-                                % n_reconstruction_sign_lookup_entries]
-                                == reconstruction_full_entry_id
-                            else 0)
-                        <> sign_correction = (
-                            sum((sign_value_probe),
-                                reconstruction_sign_lookup_values[
-                                    (sign_lookup_start + sign_value_probe)
-                                    % n_reconstruction_sign_lookup_entries]
-                                if reconstruction_sign_lookup_keys[
-                                    (sign_lookup_start + sign_value_probe)
-                                    % n_reconstruction_sign_lookup_entries]
-                                    == reconstruction_full_entry_id
-                                else 0)
-                            if sign_correction_match_count > 0
-                            else 1)
-                        <> entry_sign = reconstruction_signs[best_transform_id] \
-                                * sign_correction
-                        <> has_entry = lookup_match_count > 0
-            """
-            reconstruction_args = [
-                loopy.GlobalArg(
-                    "reconstruction_qpoint_map",
-                    np.int32,
-                    "n_reconstruction_transforms, n_q_points",
-                ),
-                loopy.GlobalArg(
-                    "reconstruction_case_map",
-                    np.int32,
-                    "n_reconstruction_transforms, n_cases",
-                ),
-                loopy.GlobalArg(
-                    "reconstruction_signs",
-                    np.int8,
-                    "n_reconstruction_transforms",
-                ),
-                loopy.GlobalArg(
-                    "reconstruction_lookup_keys",
-                    np.int32,
-                    "n_reconstruction_lookup_entries",
-                ),
-                loopy.GlobalArg(
-                    "reconstruction_lookup_values",
-                    np.int32,
-                    "n_reconstruction_lookup_entries",
-                ),
-                loopy.GlobalArg(
-                    "reconstruction_sign_lookup_keys",
-                    np.int32,
-                    "n_reconstruction_sign_lookup_entries",
-                ),
-                loopy.GlobalArg(
-                    "reconstruction_sign_lookup_values",
-                    np.int8,
-                    "n_reconstruction_sign_lookup_entries",
-                ),
-            ]
-            reconstruction_value_arg_names = (
-                ", n_reconstruction_transforms, "
-                "n_reconstruction_lookup_entries, n_reconstruction_lookup_probes, "
-                "n_reconstruction_sign_lookup_entries, "
-                "n_reconstruction_sign_lookup_probes"
-            )
         else:
             reconstruction_domains = []
             reconstruction_code = """
@@ -1065,6 +949,8 @@ class NearFieldFromCSR(NearFieldEvalBase):
                 for tid
                     if tid < n_box_targets
                     <> target_id = box_target_beg + tid
+                    <> target_point_id = target_point_ids[target_id]
+                    EXTERIOR_SETUP
                     end
                 end
 
@@ -1088,16 +974,6 @@ class NearFieldFromCSR(NearFieldEvalBase):
 
                     for sid
 
-                        <> tgt_scaling = COMPUTE_TGT_SCALING
-                        <> tgt_displacement = COMPUTE_TGT_DISPLACEMENT
-                        tgt_table_lev_tmp = GET_TGT_TABLE_LEVEL {id=tgttab_lev_tmp}
-                        tgt_table_lev = tgt_table_lev_tmp + 0.5 \
-                                {id=tgttab_lev,dep=tgttab_lev_tmp}
-                        <> target_point_id = target_point_ids[target_id]
-                        <> ext_nmlz = exterior_mode_nmlz[tgt_table_lev, target_point_id] \
-                                * tgt_scaling + tgt_displacement \
-                                {id=extnmlz,dep=tgttab_lev}
-
                         <> source_id = box_source_beg + sid
                         <> source_mode_id = source_mode_ids[source_id]
                         RECONSTRUCT_ENTRY
@@ -1109,17 +985,7 @@ class NearFieldFromCSR(NearFieldEvalBase):
                                 + displacement
                                 if has_entry
                                 else 0) {id=integ,dep=tab_lev}
-                        # <> source_id_tree = user_source_ids[source_id]
                         <> coef = source_coefs[source_id] {id=coef}
-
-                        # <> target_id_user = sorted_target_ids[target_id]
-
-                        #db_table_lev[target_id] = table_lev_tmp {dep=tab_lev}
-                        #db_case_id[target_id] = case_id
-                        #db_vec_id[target_id] = vec_id
-                        #db_n_box_targets[target_id] = n_box_targets
-                        #db_n_box_sources[target_id] = n_box_sources
-                        #db_entry_id[target_id] = entry_id
 
                     end
                     end
@@ -1130,7 +996,7 @@ class NearFieldFromCSR(NearFieldEvalBase):
 
                     result[target_id] = sum((sbox, sid),
                         coef * integ) + EXTERIOR_PART \
-                            {id=write_result,dep=integ:coef:extnmlz}
+                            {id=write_result,dep=WRITE_RESULT_DEPS}
 
                     # Try inspecting case_id if something goes wrong
                     # (like segmentation fault) and look for -1's
@@ -1144,20 +1010,44 @@ class NearFieldFromCSR(NearFieldEvalBase):
             .replace("RECONSTRUCT_ENTRY", reconstruction_code)
             .replace("COMPUTE_SCALING", self.codegen_compute_scaling())
             .replace("COMPUTE_DISPLACEMENT", self.codegen_compute_displacement())
-            .replace("COMPUTE_TGT_SCALING", self.codegen_compute_scaling("tbox"))
-            .replace(
-                "COMPUTE_TGT_DISPLACEMENT", self.codegen_compute_displacement("tbox")
-            )
             .replace("GET_TABLE_LEVEL", self.codegen_get_table_level())
-            .replace("GET_TGT_TABLE_LEVEL", self.codegen_get_table_level("tbox"))
+            .replace(
+                "EXTERIOR_SETUP",
+                (
+                    """
+                    <> tgt_scaling = """
+                    + self.codegen_compute_scaling("tbox")
+                    + """
+                    tgt_table_lev_tmp = """
+                    + self.codegen_get_table_level("tbox")
+                    + """ {id=tgttab_lev_tmp}
+                    tgt_table_lev = tgt_table_lev_tmp + 0.5 {id=tgttab_lev,dep=tgttab_lev_tmp}
+                    <> ext_nmlz = exterior_mode_nmlz[tgt_table_lev, target_point_id] * tgt_scaling {id=extnmlz,dep=tgttab_lev}
+                    """
+                )
+                if self.potential_kind == 2
+                else "",
+            )
+            .replace(
+                "WRITE_RESULT_DEPS",
+                "integ:coef:extnmlz" if self.potential_kind == 2 else "integ:coef",
+            )
             .replace("EXTERIOR_PART", self.codegen_exterior_part()),
             [
                 loopy.TemporaryVariable("vec_id", np.int32),
                 loopy.TemporaryVariable("vec_id_tmp", np.float64),
                 loopy.TemporaryVariable("table_lev", np.int32),
                 loopy.TemporaryVariable("table_lev_tmp", np.float64),
-                loopy.TemporaryVariable("tgt_table_lev", np.int32),
-                loopy.TemporaryVariable("tgt_table_lev_tmp", np.float64),
+            ]
+            + (
+                [
+                    loopy.TemporaryVariable("tgt_table_lev", np.int32),
+                    loopy.TemporaryVariable("tgt_table_lev_tmp", np.float64),
+                ]
+                if self.potential_kind == 2
+                else []
+            )
+            + [
                 loopy.ValueArg("encoding_base", np.int32),
                 loopy.GlobalArg("mode_nmlz", potential_dtype, "n_tables, n_q_points"),
                 loopy.GlobalArg(
@@ -1306,35 +1196,6 @@ class NearFieldFromCSR(NearFieldEvalBase):
                 ),
                 "quad_order": self.quad_order,
                 "n_arithmetic_case_orbits": self.n_arithmetic_case_orbits,
-            }
-        elif self.reconstruction_kind == "generated-orbit":
-            reconstruction_kwargs = {
-                "reconstruction_qpoint_map": kwargs.pop("reconstruction_qpoint_map"),
-                "reconstruction_case_map": kwargs.pop("reconstruction_case_map"),
-                "reconstruction_signs": kwargs.pop("reconstruction_signs"),
-                "reconstruction_lookup_keys": kwargs.pop(
-                    "reconstruction_lookup_keys"
-                ),
-                "reconstruction_lookup_values": kwargs.pop(
-                    "reconstruction_lookup_values"
-                ),
-                "reconstruction_sign_lookup_keys": kwargs.pop(
-                    "reconstruction_sign_lookup_keys"
-                ),
-                "reconstruction_sign_lookup_values": kwargs.pop(
-                    "reconstruction_sign_lookup_values"
-                ),
-                "n_reconstruction_transforms": self.n_reconstruction_transforms,
-                "n_reconstruction_lookup_entries": (
-                    self.n_reconstruction_lookup_entries
-                ),
-                "n_reconstruction_lookup_probes": self.n_reconstruction_lookup_probes,
-                "n_reconstruction_sign_lookup_entries": (
-                    self.n_reconstruction_sign_lookup_entries
-                ),
-                "n_reconstruction_sign_lookup_probes": (
-                    self.n_reconstruction_sign_lookup_probes
-                ),
             }
         else:
             reconstruction_kwargs = {
