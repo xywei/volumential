@@ -192,7 +192,10 @@ def test_fused_duffy_program_reuse_and_hashability():
 def test_fused_duffy_values_independent_of_entry_count(kernel_name, quad_order, kernel_kwargs, monkeypatch):
     import loopy as lp
 
-    from test._opencl_test_utils import create_fp64_context_or_skip
+    try:
+        from _opencl_test_utils import create_fp64_context_or_skip
+    except ImportError:
+        from test._opencl_test_utils import create_fp64_context_or_skip
 
     # Use an isolated context/queue so prior tests cannot pre-populate the executor cache.
     queue = cl.CommandQueue(create_fp64_context_or_skip())
