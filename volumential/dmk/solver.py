@@ -209,27 +209,58 @@ def _normalize_kernel_eval(
 
 def _call_root_fourier(
     kernel: Any,
+    k_grids: tuple[np.ndarray, ...],
     k_vec: np.ndarray,
     sigma_root: float,
     window_radius: float,
 ) -> np.ndarray:
-    """Invoke ``kernel.eval_root_fourier`` supporting both 2-arg and 3-arg forms."""
+    """Invoke ``kernel.eval_root_fourier`` supporting both tuple and stacked k-grids."""
     fn = kernel.eval_root_fourier
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
+    first_name = params[0].name if params else ""
+    k_arg: Any = k_grids if first_name == "k_grid" else k_vec
     has_varargs = any(
         p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         for p in params
     )
     if "window_radius" in sig.parameters:
-        return fn(k_vec, sigma_root, window_radius=window_radius)
+        return fn(k_arg, sigma_root, window_radius=window_radius)
+    if "r_trunc" in sig.parameters:
+        return fn(k_arg, sigma_root, r_trunc=window_radius)
     if has_varargs or len(params) >= 3:
-        return fn(k_vec, sigma_root, window_radius)
-    return fn(k_vec, sigma_root)
+        return fn(k_arg, sigma_root, window_radius)
+    return fn(k_arg, sigma_root)
+
+
+def _call_diff_fourier(
+    kernel: Any,
+    k_grids: tuple[np.ndarray, ...],
+    k_vec: np.ndarray,
+    sigma_fine: float,
+    sigma_coarse: float,
+) -> np.ndarray:
+    """Invoke ``kernel.eval_diff_fourier`` honoring parameter order and k-grid shape."""
+    fn = kernel.eval_diff_fourier
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    first_name = params[0].name if params else ""
+    second_name = params[1].name if len(params) >= 2 else ""
+    k_arg: Any = k_grids if first_name == "k_grid" else k_vec
+    if second_name == "sigma_coarse":
+        return fn(k_arg, sigma_coarse, sigma_fine)
+    return fn(k_arg, sigma_fine, sigma_coarse)
 
 
 def _resolve_plan_sigma(plan: Any, level: int, box_extent: float) -> float:
     """Extract splitting scale :math:`\\sigma_\\ell` for *level* from *plan*."""
+    if hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
+        if level == 0:
+            return float(plan.root_level.sigma_fine)
+        diff_levels = plan.diff_levels
+        if level - 1 < len(diff_levels):
+            return float(diff_levels[level - 1].sigma_fine)
+        return float(plan.root_level.sigma_fine) * (0.5**level)
     if hasattr(plan, "sigma_for_level") and callable(plan.sigma_for_level):
         fn = plan.sigma_for_level
         n_params = len(inspect.signature(fn).parameters)
@@ -242,7 +273,8 @@ def _resolve_plan_sigma(plan: Any, level: int, box_extent: float) -> float:
         sigma_factor = getattr(plan, "sigma_over_b", None)
     if sigma_factor is None:
         raise AttributeError(
-            "plan must provide sigma_for_level, sigma_levels, sigma_factor, or sigma_over_b"
+            "plan must provide root_level/diff_levels, sigma_for_level, sigma_levels, "
+            "sigma_factor, or sigma_over_b"
         )
     return float(sigma_factor) * float(box_extent)
 
@@ -256,6 +288,22 @@ def _resolve_plan_pw_grid(
     is_root: bool,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Return ``(k_1d, w_1d, window_radius)`` for a root or difference level."""
+    if hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
+        if is_root:
+            lvl = plan.root_level
+            r_trunc = math.sqrt(dim) * float(box_extent)
+            return (
+                np.asarray(lvl.k_1d, dtype=np.float64),
+                np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
+                r_trunc,
+            )
+        lvl = plan.diff_levels[level]
+        return (
+            np.asarray(lvl.k_1d, dtype=np.float64),
+            np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
+            0.0,
+        )
+
     grid_kind = getattr(plan, "pw_grid_kind", "auto")
     if is_root:
         if hasattr(plan, "root_pw_grid") and callable(plan.root_pw_grid):
@@ -539,6 +587,7 @@ class DMKBoxTreeSolver:
         *,
         trav: Any | None = None,
         q_order: int | None = None,
+        n_proxy: int | None = None,
         transform: str = "auto",
         local_evaluator: Callable[..., Any] | None = None,
         exclude_self: bool = True,
@@ -652,12 +701,28 @@ class DMKBoxTreeSolver:
         self.leaf_boxes_dev = cla.to_device(queue, self.leaf_boxes_host)
 
         # Precompute 1D proxy nodes & P2Proxy / Proxy2P / Parent2Child / Proxy2Parent
-        n_proxy = getattr(plan, "n_proxy", None)
-        if n_proxy is None:
-            n_proxy = getattr(plan, "proxy_order", None)
-        if n_proxy is None:
-            raise AttributeError("plan must provide n_proxy or proxy_order")
-        self.n_proxy = int(n_proxy)
+        resolved_n_proxy = n_proxy
+        if resolved_n_proxy is None:
+            resolved_n_proxy = getattr(plan, "n_proxy", None)
+        if resolved_n_proxy is None:
+            resolved_n_proxy = getattr(plan, "proxy_order", None)
+        if resolved_n_proxy is None and hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
+            import scipy.special as sp
+
+            # Select smallest Chebyshev order resolving exp(i * omega * t) on [-1, 1] to eps.
+            eps_tol = float(getattr(plan, "eps", 1e-6))
+            omegas = [0.5 * float(plan.root_level.box_extent) * float(plan.root_level.k_max)]
+            omegas.extend(
+                0.5 * float(lvl.box_extent) * float(lvl.k_max) for lvl in plan.diff_levels
+            )
+            omega_max = max(omegas)
+            p_cand = max(self.q_order, int(math.ceil(omega_max)) + 4)
+            while p_cand < 512 and 2.0 * abs(float(sp.jv(p_cand, omega_max))) > 0.1 * eps_tol:
+                p_cand += 1
+            resolved_n_proxy = p_cand
+        if resolved_n_proxy is None:
+            raise AttributeError("plan must provide n_proxy, proxy_order, or root_level/diff_levels")
+        self.n_proxy = int(resolved_n_proxy)
         self.proxy_basis = str(getattr(plan, "proxy_basis", "chebyshev"))
         proxy_nodes = _proxy_nodes_1d(self.n_proxy, self.proxy_basis)
         self.proxy_nodes_host = proxy_nodes
@@ -778,11 +843,11 @@ class DMKBoxTreeSolver:
         n_pw = int(k_1d.size)
         pw_shape = (n_pw,) * self.dim
 
-        k_grids = np.meshgrid(*([k_1d] * self.dim), indexing="ij")
+        k_grids = tuple(np.meshgrid(*([k_1d] * self.dim), indexing="ij"))
         k_vec = np.stack(k_grids, axis=0)  # (dim, *pw_shape)
         w_nd = np.prod(np.stack(np.meshgrid(*([w_1d] * self.dim), indexing="ij"), axis=0), axis=0)
 
-        sym_raw = _call_root_fourier(self.kernel, k_vec, self.sigma_levels[0], win_r)
+        sym_raw = _call_root_fourier(self.kernel, k_grids, k_vec, self.sigma_levels[0], win_r)
         sym = _normalize_kernel_eval(sym_raw, self.n_out, self.n_in, pw_shape)
         sym_weighted = sym * w_nd[None, None, ...]
         zero_val = np.sum(sym_weighted, axis=tuple(range(2, 2 + self.dim)))
@@ -828,13 +893,13 @@ class DMKBoxTreeSolver:
         n_pw = int(k_1d.size)
         pw_shape = (n_pw,) * self.dim
 
-        k_grids = np.meshgrid(*([k_1d] * self.dim), indexing="ij")
+        k_grids = tuple(np.meshgrid(*([k_1d] * self.dim), indexing="ij"))
         k_vec = np.stack(k_grids, axis=0)
         w_nd = np.prod(np.stack(np.meshgrid(*([w_1d] * self.dim), indexing="ij"), axis=0), axis=0)
 
         sigma_c = self.sigma_levels[level]
         sigma_f = self.sigma_levels[level + 1]
-        sym_raw = self.kernel.eval_diff_fourier(k_vec, sigma_c, sigma_f)
+        sym_raw = _call_diff_fourier(self.kernel, k_grids, k_vec, sigma_f, sigma_c)
         sym = _normalize_kernel_eval(sym_raw, self.n_out, self.n_in, pw_shape)
         sym_weighted = sym * w_nd[None, None, ...]
         zero_val = np.sum(sym_weighted, axis=tuple(range(2, 2 + self.dim)))
@@ -912,17 +977,25 @@ class DMKBoxTreeSolver:
                 diag = np.arange(self.n_q)
                 r_eval = r_vec.copy()
                 r_eval[0, diag, diag] = 1.0
-                k_raw = self.kernel.eval_local_residual(r_eval, sigma)
+                k_raw = self.kernel.eval_local_residual(
+                    r_eval.reshape(self.dim, -1), sigma
+                )
                 k_mat = _normalize_kernel_eval(
-                    k_raw, self.n_out, self.n_in, (self.n_q, self.n_q)
-                ).astype(out_dtype, copy=True)
+                    k_raw, self.n_out, self.n_in, (self.n_q * self.n_q,)
+                ).reshape(self.n_out, self.n_in, self.n_q, self.n_q).astype(
+                    out_dtype, copy=True
+                )
                 w0 = self.w_smooth_at_zero[lev_max].astype(out_dtype, copy=False)
                 k_mat[:, :, diag, diag] = -w0[:, :, None]
             else:
-                k_raw = self.kernel.eval_local_residual(r_vec, sigma)
+                k_raw = self.kernel.eval_local_residual(
+                    r_vec.reshape(self.dim, -1), sigma
+                )
                 k_mat = _normalize_kernel_eval(
-                    k_raw, self.n_out, self.n_in, (self.n_q, self.n_q)
-                ).astype(out_dtype, copy=False)
+                    k_raw, self.n_out, self.n_in, (self.n_q * self.n_q,)
+                ).reshape(self.n_out, self.n_in, self.n_q, self.n_q).astype(
+                    out_dtype, copy=False
+                )
 
             qs = charges_tree_host[:, s_ids]  # (n_in, n_q)
             # out[:, t_ids] += sum_{ci, j} k_mat[co, ci, i, j] * qs[ci, j]

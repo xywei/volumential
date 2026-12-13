@@ -47,7 +47,8 @@ _DEFAULT_GPU_WG_SIZE = 64
 class DMKExecutorCache:
     """Owner object holding strong references to compiled DMK Loopy executors.
 
-    Pass an instance as ``cache_owner`` (or let :class:`DMKBoxTreeSolver` own
+    Pass an instance as ``cache_owner`` (or let
+    :class:`volumential.dmk.solver.DMKBoxTreeSolver` own
     its own cache) so compiled executors stay alive for the lifetime of the
     owner while remaining weakly shared across owners on the same OpenCL
     context.

@@ -212,17 +212,27 @@ def _direct_eval_all(kernel, points_host: np.ndarray, charges_host: np.ndarray) 
     n_pts = points_host.shape[0]
     pts = points_host.T  # (dim, n_pts)
     q = charges_host.reshape(kernel.n_in, n_pts)
-    out = np.zeros((kernel.n_out, n_pts), dtype=np.float64)
+    out_dtype = np.complex128 if getattr(kernel, "is_complex", False) else np.float64
+    out = np.zeros((kernel.n_out, n_pts), dtype=out_dtype)
     block = 256
     for i0 in range(0, n_pts, block):
         i1 = min(n_pts, i0 + block)
+        blk = i1 - i0
         r_vec = pts[:, i0:i1, None] - pts[:, None, :]  # (dim, blk, n_pts)
-        local_idx = np.arange(i1 - i0)
+        local_idx = np.arange(blk)
         global_idx = np.arange(i0, i1)
         r_vec[0, local_idx, global_idx] = 1.0  # avoid 0/0 on diagonal
-        k_blk = kernel.eval_direct(r_vec)
-        if k_blk.ndim == 2:
-            k_blk = k_blk[None, None, :, :]
+        if hasattr(kernel, "eval_free_space"):
+            k_raw = kernel.eval_free_space(r_vec.reshape(pts.shape[0], -1))
+            if k_raw.ndim == 1:
+                k_blk = k_raw.reshape(1, 1, blk, n_pts)
+            else:
+                k_blk = k_raw.reshape(kernel.n_out, kernel.n_in, blk, n_pts)
+        else:
+            k_blk = kernel.eval_direct(r_vec)
+            if k_blk.ndim == 2:
+                k_blk = k_blk[None, None, :, :]
+        k_blk = k_blk.copy()
         k_blk[:, :, local_idx, global_idx] = 0.0
         out[:, i0:i1] = np.einsum("oijm,im->oj", k_blk, q)
     return out.reshape(n_pts) if charges_host.ndim == 1 and kernel.n_out == 1 else out
@@ -676,3 +686,51 @@ def test_dmk_solver_local_evaluator_hook_and_smooth_only(cl_ctx_queue):
     with_hook = solver.evaluate(charges, include_local=True)
     assert called["count"] == 1
     assert np.max(np.abs((with_hook - smooth_only) - 42.0)) < 1e-13
+
+
+@pytest.mark.parametrize(
+    ("kernel_factory", "nlevels", "q_order", "eps", "tol"),
+    [
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["LaplaceDMKKernel"]).LaplaceDMKKernel(2), 3, 3, 1e-6, 1e-7, id="laplace-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["YukawaDMKKernel"]).YukawaDMKKernel(2, lam=1.7), 3, 3, 1e-6, 1e-7, id="yukawa-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["StokesDMKKernel"]).StokesDMKKernel(2), 3, 3, 1e-6, 1e-7, id="stokes-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["HelmholtzDMKKernel"]).HelmholtzDMKKernel(2, k=2.3), 3, 3, 1e-6, 1e-7, id="helmholtz-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["LaplaceDMKKernel"]).LaplaceDMKKernel(3), 2, 2, 1e-6, 1e-7, id="laplace-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["YukawaDMKKernel"]).YukawaDMKKernel(3, lam=1.7), 2, 2, 1e-6, 1e-7, id="yukawa-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["StokesDMKKernel"]).StokesDMKKernel(3), 2, 2, 1e-6, 1e-7, id="stokes-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["HelmholtzDMKKernel"]).HelmholtzDMKKernel(3, k=2.3), 2, 2, 1e-6, 1e-7, id="helmholtz-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["MaxwellDMKKernel"]).MaxwellDMKKernel(k=2.3), 2, 2, 1e-5, 1e-6, id="maxwell-3d"),
+    ],
+)
+def test_dmk_solver_end_to_end_all_five_kernel_families(
+    cl_ctx_queue, kernel_factory, nlevels, q_order, eps, tol
+):
+    """End-to-end DMKBoxTreeSolver + select_dmk_parameters matches direct sum across all 5 kernel families."""
+    from volumential.dmk import select_dmk_parameters
+
+    ctx, queue = cl_ctx_queue
+    knl = kernel_factory()
+    dim = knl.dim
+    mesh = (MeshGen2D if dim == 2 else MeshGen3D)(q_order, nlevels, a=-0.5, b=0.5, queue=queue)
+    _, _, tree, trav = build_geometry_info(ctx, queue, dim, q_order, mesh, a=-0.5, b=0.5)
+    max_lev = int(np.max(tree.box_levels.get(queue)))
+    plan = select_dmk_parameters(dim, knl, float(tree.root_extent), max_lev, eps=eps)
+    solver = DMKBoxTreeSolver(queue, tree, knl, plan, trav=trav, q_order=q_order)
+
+    rng = np.random.default_rng(42)
+    n_pts = tree.nsources
+    dtype = np.complex128 if knl.is_complex else np.float64
+    weights = (
+        rng.standard_normal(n_pts).astype(dtype)
+        if knl.n_in == 1
+        else rng.standard_normal((knl.n_in, n_pts)).astype(dtype)
+    )
+
+    u_cpu = solver.evaluate(weights, in_tree_order=True, transform="cpu")
+    u_gpu = solver.evaluate(weights, in_tree_order=True, transform="gpu")
+    pts = np.vstack([c.get(queue) for c in tree.sources]).T
+    u_ref = _direct_eval_all(knl, pts, weights)
+
+    rel_err = np.linalg.norm(u_cpu - u_ref) / np.linalg.norm(u_ref)
+    assert rel_err < tol, f"rel_err={rel_err:.3e} exceeded tol={tol:.1e}"
+    assert np.linalg.norm(u_cpu - u_gpu) / max(np.linalg.norm(u_cpu), 1e-300) < 1e-12

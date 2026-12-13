@@ -15,6 +15,13 @@ from volumential.dmk.kernels import (
     StokesDMKKernel,
     YukawaDMKKernel,
 )
+from volumential.dmk.loopy_kernels import (
+    DMKExecutorCache,
+    contract_axis,
+    pw_colleague_translate,
+    tensor_contract_nd,
+)
+from volumential.dmk.solver import DMKBoxTreeSolver
 from volumential.dmk.splitting import (
     DMKLevelSpec,
     DMKPlanSpec,
@@ -23,6 +30,8 @@ from volumential.dmk.splitting import (
 
 
 __all__ = [
+    "DMKBoxTreeSolver",
+    "DMKExecutorCache",
     "DMKKernel",
     "DMKLevelSpec",
     "DMKPlanSpec",
@@ -31,5 +40,8 @@ __all__ = [
     "MaxwellDMKKernel",
     "StokesDMKKernel",
     "YukawaDMKKernel",
+    "contract_axis",
+    "pw_colleague_translate",
     "select_dmk_parameters",
+    "tensor_contract_nd",
 ]
