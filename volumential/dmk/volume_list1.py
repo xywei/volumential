@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Volume-integral List 1 bridge for :class:`~volumential.dmk.DMKBoxTreeSolver`.
+"""Volume-integral List 1 bridge for :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
 
 Connects Volumential's precomputed symmetry-reduced
 :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
 tables (single-level scale-invariant tables or per-level / windowed RKE tables)
-to :class:`~volumential.dmk.DMKBoxTreeSolver` via the portable transformed
+to :class:`~volumential.dmk.solver.DMKBoxTreeSolver` via the portable transformed
 Loopy canonical-orbit kernel in :mod:`volumential.wranglers.list1_gemm`.
 
 For a volume potential
@@ -151,13 +151,15 @@ def _unpack_raw_orbit_matrices(
 
 
 class VolumeDMKList1Evaluator:
-    """Device-resident List 1 volume-quadrature callback for :class:`DMKBoxTreeSolver`.
+    """Device-resident List 1 volume-quadrature callback for
+    :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
 
     Precomputes fused canonical-orbit matrices ``T^(G) / w - W_sigma`` for every
     active source leaf level and uploads them once to the OpenCL device.  During
-    :meth:`DMKBoxTreeSolver.evaluate`, calling this object executes a single
-    transformed Loopy canonical-orbit pass (CPU or GPU) that replaces the smooth
-    DMK point sum on List 1 with the exact precomputed volume integral.
+    :meth:`~volumential.dmk.solver.DMKBoxTreeSolver.evaluate`, calling this object
+    executes a single transformed Loopy canonical-orbit pass (CPU or GPU) that
+    replaces the smooth DMK point sum on List 1 with the exact precomputed volume
+    integral.
 
     Parameters
     ----------
@@ -169,17 +171,18 @@ class VolumeDMKList1Evaluator:
     trav:
         :class:`boxtree.traversal.FMMTraversalInfo` for *tree*.
     dmk_kernel:
-        Scalar isotropic :class:`~volumential.dmk.DMKKernel` (e.g.,
-        :class:`~volumential.dmk.LaplaceDMKKernel`,
-        :class:`~volumential.dmk.YukawaDMKKernel`, or
-        :class:`~volumential.dmk.HelmholtzDMKKernel`).
+        Scalar isotropic :class:`~volumential.dmk.kernels.DMKKernel` (e.g.,
+        :class:`~volumential.dmk.kernels.LaplaceDMKKernel`,
+        :class:`~volumential.dmk.kernels.YukawaDMKKernel`, or
+        :class:`~volumential.dmk.kernels.HelmholtzDMKKernel`).
     plan:
-        :class:`~volumential.dmk.DMKPlanSpec` matching the parent
-        :class:`~volumential.dmk.DMKBoxTreeSolver`.
+        :class:`~volumential.dmk.splitting.DMKPlanSpec` matching the parent
+        :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
     near_field_table:
-        Single built :class:`NearFieldInteractionTable` (scale-invariant
-        Laplace, or uniform-level parameterized kernel) or coarsest-first list
-        of per-level tables.
+        Single built
+        :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+        (scale-invariant Laplace, or uniform-level parameterized kernel) or
+        coarsest-first list of per-level tables.
     quad_order:
         Optional quadrature order per axis; inferred from *near_field_table*
         when omitted.
@@ -533,11 +536,13 @@ def make_volume_dmk_solver(
     dtype: Any = np.float64,
     case_encoding_bias: float = 1e-4,
 ) -> DMKBoxTreeSolver:
-    """Build a volume-integral :class:`DMKBoxTreeSolver` wired to *near_field_table*.
+    """Build a volume-integral :class:`~volumential.dmk.solver.DMKBoxTreeSolver`
+    wired to *near_field_table*.
 
-    Selects multilevel DMK parameters via :func:`select_dmk_parameters` when
-    *plan* is not supplied, attaches a :class:`VolumeDMKList1Evaluator`, and
-    returns a ready-to-evaluate :class:`DMKBoxTreeSolver`.
+    Selects multilevel DMK parameters via
+    :func:`~volumential.dmk.splitting.select_dmk_parameters` when *plan* is not
+    supplied, attaches a :class:`VolumeDMKList1Evaluator`, and returns a
+    ready-to-evaluate :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
 
     Parameters
     ----------
@@ -548,14 +553,15 @@ def make_volume_dmk_solver(
     trav:
         :class:`boxtree.traversal.FMMTraversalInfo` for *tree*.
     dmk_kernel:
-        Scalar isotropic :class:`~volumential.dmk.DMKKernel`.
+        Scalar isotropic :class:`~volumential.dmk.kernels.DMKKernel`.
     near_field_table:
-        Single built :class:`NearFieldInteractionTable` or coarsest-first list
-        of per-level tables.
+        Single built
+        :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+        or coarsest-first list of per-level tables.
     eps:
         Target DMK tolerance used when *plan* is ``None``.
     plan:
-        Optional pre-selected :class:`~volumential.dmk.DMKPlanSpec`.
+        Optional pre-selected :class:`~volumential.dmk.splitting.DMKPlanSpec`.
     quad_order:
         Optional quadrature order per axis; inferred from *near_field_table*.
     potential_kind:
