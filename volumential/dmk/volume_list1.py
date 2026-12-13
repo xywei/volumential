@@ -55,7 +55,12 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
 
-from volumential.dmk.kernels import DMKKernel, LaplaceDMKKernel
+from volumential.dmk.kernels import (
+    DMKKernel,
+    HelmholtzDMKKernel,
+    LaplaceDMKKernel,
+    YukawaDMKKernel,
+)
 from volumential.dmk.solver import DMKBoxTreeSolver, _resolve_plan_sigma
 from volumential.dmk.splitting import DMKPlanSpec, select_dmk_parameters
 from volumential.nearfield_potential_table import NearFieldInteractionTable
@@ -148,6 +153,93 @@ def _unpack_raw_orbit_matrices(
         base=base,
         shift=shift,
     )
+
+
+def _extract_table_kernel_provenance(
+    table: NearFieldInteractionTable,
+) -> tuple[str | None, dict[str, float]]:
+    """Extract ``(kernel_family, param_dict)`` provenance from *table*."""
+    family = getattr(table, "_table_cache_request_kernel_type", None)
+    params: dict[str, float] = {}
+
+    raw_params = getattr(table, "_table_kernel_parameters", None)
+    if isinstance(raw_params, dict):
+        for key, val in raw_params.items():
+            params[str(key)] = float(val)
+
+    kfunc = getattr(table, "kernel_func", None)
+    if kfunc is not None:
+        if family is None:
+            sknl = getattr(kfunc, "_sumpy_knl", None)
+            if sknl is not None:
+                cname = type(sknl).__name__
+                if cname.endswith("Kernel"):
+                    family = cname[: -len("Kernel")]
+        kf_params = getattr(kfunc, "_parameter_values", None)
+        if isinstance(kf_params, dict):
+            for key, val in kf_params.items():
+                params.setdefault(str(key), float(val))
+
+    return (str(family) if family is not None else None), params
+
+
+def _validate_table_kernel_match(
+    tables: list[NearFieldInteractionTable],
+    dmk_kernel: DMKKernel,
+) -> None:
+    """Verify every table in *tables* represents the same operator as *dmk_kernel*."""
+    expected_family: str | None = None
+    expected_param: tuple[str, float] | None = None
+    if isinstance(dmk_kernel, LaplaceDMKKernel):
+        expected_family = "Laplace"
+    elif isinstance(dmk_kernel, YukawaDMKKernel):
+        expected_family = "Yukawa"
+        expected_param = ("lam", float(dmk_kernel.lam))
+    elif isinstance(dmk_kernel, HelmholtzDMKKernel):
+        expected_family = "Helmholtz"
+        expected_param = ("k", float(dmk_kernel.k))
+
+    for idx, tbl in enumerate(tables):
+        tbl_dtype = np.dtype(getattr(tbl, "dtype", np.float64))
+        if dmk_kernel.is_complex and tbl_dtype.kind != "c":
+            raise ValueError(
+                f"near_field_table[{idx}] has real dtype {tbl_dtype} for "
+                f"complex kernel {type(dmk_kernel).__name__}"
+            )
+        if not dmk_kernel.is_complex and tbl_dtype.kind == "c":
+            raise ValueError(
+                f"near_field_table[{idx}] has complex dtype {tbl_dtype} for "
+                f"real kernel {type(dmk_kernel).__name__}"
+            )
+
+        if expected_family is None:
+            continue
+
+        tbl_family, tbl_params = _extract_table_kernel_provenance(tbl)
+        if tbl_family is None:
+            raise ValueError(
+                f"near_field_table[{idx}] does not carry kernel provenance metadata; "
+                f"cannot verify it matches {expected_family}"
+            )
+        if tbl_family != expected_family:
+            raise ValueError(
+                f"near_field_table[{idx}] kernel family {tbl_family!r} does not "
+                f"match {type(dmk_kernel).__name__} (expected {expected_family!r})"
+            )
+
+        if expected_param is not None:
+            pname, pval = expected_param
+            if pname not in tbl_params:
+                raise ValueError(
+                    f"near_field_table[{idx}] does not record parameter {pname!r}; "
+                    f"cannot verify it matches {type(dmk_kernel).__name__}({pname}={pval})"
+                )
+            tval = tbl_params[pname]
+            if abs(tval - pval) > 1e-12 * max(1.0, abs(pval)):
+                raise ValueError(
+                    f"near_field_table[{idx}] parameter {pname}={tval} does not "
+                    f"match {type(dmk_kernel).__name__}({pname}={pval})"
+                )
 
 
 class VolumeDMKList1Evaluator:
@@ -260,6 +352,23 @@ class VolumeDMKList1Evaluator:
                     f"near_field_table[{idx}] extent {tbl.source_box_extent} != "
                     f"expected dyadic extent {expected_ext}"
                 )
+
+        _validate_table_kernel_match(tables, dmk_kernel)
+
+        if potential_kind == 2:
+            for idx, tbl in enumerate(tables):
+                ext_vals = np.asarray(tbl.kernel_exterior_normalizers)
+                if (
+                    ext_vals.shape != (tbl.n_q_points,)
+                    or not np.all(np.isfinite(ext_vals))
+                    or np.any(ext_vals.imag != 0)
+                    or np.any(ext_vals.real <= 0)
+                ):
+                    raise ValueError(
+                        f"near_field_table[{idx}] requires finite, real, positive "
+                        "kernel_exterior_normalizers at every target for "
+                        "potential_kind=2; call build_kernel_exterior_normalizer_table"
+                    )
 
         self.queue = queue
         self.dim = dim
@@ -495,10 +604,11 @@ class VolumeDMKList1Evaluator:
         queue: cl.CommandQueue,
     ) -> cl.Event:
         """Accumulate the fused List 1 volume correction into *out_pot_dev* on device."""
+        active_tf = getattr(solver, "_active_transform", None)
         tf = (
             self.transform
             if self.transform != "auto"
-            else getattr(solver, "_active_transform", solver.transform)
+            else (solver.transform if active_tf is None else active_tf)
         )
         n_pts = int(solver.n_pts)
         q_1d = weighted_charges_dev.reshape(n_pts)
@@ -599,7 +709,7 @@ def make_volume_dmk_solver(
         tables,
         quad_order=q_order,
         potential_kind=potential_kind,
-        transform=transform,
+        transform="auto",
         case_encoding_bias=case_encoding_bias,
     )
     return DMKBoxTreeSolver(

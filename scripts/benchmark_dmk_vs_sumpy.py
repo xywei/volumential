@@ -43,6 +43,8 @@ def run_benchmark(
     cache_path: Path | None,
 ) -> dict:
     """Run one matched DMK vs Sumpy Laplace volume-potential benchmark."""
+    if repeats < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats!r}")
     ctx = cl.create_some_context(interactive=False)
     (device,) = ctx.devices
     required = {"cpu": cl.device_type.CPU, "gpu": cl.device_type.GPU}[device_class]
@@ -149,16 +151,23 @@ def run_benchmark(
     sumpy_setup_s = perf_counter() - t0
 
     sumpy_times = []
-    u_sumpy_dev = None
-    weighted_dev = src_dev * w_dev
+    u_sumpy_tree_dev = None
+    weighted_tree_dev = src_tree_dev * w_tree_dev
     for _ in range(repeats + 1):
         queue.finish()
         ts = perf_counter()
-        (u_sumpy_dev,) = drive_volume_fmm(trav, wrangler, weighted_dev, src_dev)
+        (u_sumpy_tree_dev,) = drive_volume_fmm(
+            trav,
+            wrangler,
+            weighted_tree_dev,
+            src_tree_dev,
+            reorder_sources=False,
+            reorder_potentials=False,
+        )
         queue.finish()
         sumpy_times.append(perf_counter() - ts)
-    assert u_sumpy_dev is not None
-    u_sumpy = u_sumpy_dev.get(queue=queue)
+    assert u_sumpy_tree_dev is not None
+    u_sumpy = u_sumpy_tree_dev.get(queue=queue)[tree.sorted_target_ids.get(queue)]
 
     dmk_warm_s = median(dmk_times[1:])
     sumpy_warm_s = median(sumpy_times[1:])
@@ -207,6 +216,8 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--cache", type=Path, default=None)
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error(f"--repeats must be >= 1, got {args.repeats}")
     result = run_benchmark(
         dim=args.dim,
         q_order=args.q_order,

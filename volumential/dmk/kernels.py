@@ -542,7 +542,6 @@ class DMKKernel(ABC):
             Same shape convention as :meth:`eval_free_space`.
         """
 
-    @abstractmethod
     def eval_smooth(
         self, dx: np.ndarray, sigma: float
     ) -> np.ndarray:
@@ -551,6 +550,10 @@ class DMKKernel(ABC):
         Satisfies :math:`W_\\sigma(\\mathbf{r}) + G_{\\mathrm{local}}(\\mathbf{r}; \\sigma)
         = G(\\mathbf{r})` for :math:`\\mathbf{r} \\ne \\mathbf{0}` and stays
         smooth and cancellation-free at :math:`\\mathbf{r} = \\mathbf{0}`.
+
+        Optional for custom :class:`DMKKernel` subclasses that only use
+        particle-mode :class:`~volumential.dmk.solver.DMKBoxTreeSolver`;
+        required by :class:`~volumential.dmk.volume_list1.VolumeDMKList1Evaluator`.
 
         Parameters
         ----------
@@ -564,6 +567,9 @@ class DMKKernel(ABC):
         np.ndarray
             Same shape convention as :meth:`eval_free_space`.
         """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement eval_smooth(dx, sigma)"
+        )
 
     @abstractmethod
     def eval_diff_fourier(
@@ -1242,10 +1248,10 @@ class HelmholtzDMKKernel(DMKKernel):
             return real_part + 1j * imag_part
 
         z = (r * r) / (2.0 * sigma * sigma)
-        small = z < 1e-3
+        kr = self.k * r
+        small = (z < 1e-3) & (kr < 0.5)
         r_safe = np.where(small, 1.0, r)
         z_safe = np.where(small, 1.0, z)
-        kr = self.k * r
         j0_kr = j0(kr)
 
         # Cancellation-free series for small r.
@@ -1417,49 +1423,58 @@ class MaxwellDMKKernel(DMKKernel):
         r = np.sqrt(r2)
         k0_val = self.k
         inv_k02 = 1.0 / (k0_val * k0_val)
+        k2 = k0_val * k0_val
 
-        # Small-r even Taylor series for F(r) = cos(k r)*erf(r/(sqrt(2)*sig))/(4*pi*r)
-        # + i * sin(k r)/(4*pi*r), accurate to < 1e-15 for xi < 0.25 and kr < 0.25.
+        # Small-r even Taylor series in dimensionless variables
+        # xi = r / (sqrt(2) * sigma) and kappa = sqrt(2) * k * sigma,
+        # avoiding intermediate sigma^{-2n} overflow even for tiny sigma.
         small = (r < 0.25 * _SQRT2 * sig) & (k0_val * r < 0.25)
 
         n_terms = 8
-        inv_2s2 = 0.5 / (sig * sig)
+        kappa = _SQRT2 * k0_val * sig
+        kappa2 = kappa * kappa
         a_erf = [
-            (_INV_2PI_32 / sig)
-            * ((-inv_2s2) ** n)
-            / (math.factorial(n) * (2 * n + 1))
+            _INV_2PI_32 * ((-1.0) ** n) / (math.factorial(n) * (2 * n + 1))
             for n in range(n_terms)
         ]
-        k2 = k0_val * k0_val
-        b_cos = [((-k2) ** m) / math.factorial(2 * m) for m in range(n_terms)]
+        b_cos = [((-kappa2) ** m) / math.factorial(2 * m) for m in range(n_terms)]
         c_re = [
             sum(a_erf[n] * b_cos[p - n] for n in range(p + 1))
             for p in range(n_terms)
         ]
         c_im = [
-            (k0_val * _INV_4PI) * ((-k2) ** p) / math.factorial(2 * p + 1)
+            (kappa * _INV_4PI / _SQRT2)
+            * ((-kappa2) ** p)
+            / math.factorial(2 * p + 1)
             for p in range(n_terms)
         ]
         c_tot = [complex(c_re[p], c_im[p]) for p in range(n_terms)]
 
-        f_s = np.zeros(r.shape, dtype=np.complex128)
-        fp_over_r_s = np.zeros(r.shape, dtype=np.complex128)
-        d2_over_r2_s = np.zeros(r.shape, dtype=np.complex128)
-        r2_pow = np.ones_like(r)
+        # Dimensionless coordinates u = arr / (sqrt(2) * sig) on the small branch
+        inv_s2 = 1.0 / (_SQRT2 * sig)
+        u_small = np.where(small[None, :], arr * inv_s2, 0.0)
+        xi2 = np.sum(u_small * u_small, axis=0)
+
+        f_hat = np.zeros(r.shape, dtype=np.complex128)
+        fp_hat = np.zeros(r.shape, dtype=np.complex128)
+        d2_hat = np.zeros(r.shape, dtype=np.complex128)
+        xi2_pow = np.ones_like(r)
         for p in range(n_terms):
-            f_s = f_s + c_tot[p] * r2_pow
+            f_hat = f_hat + c_tot[p] * xi2_pow
             if p >= 1:
-                fp_over_r_s = fp_over_r_s + (2 * p) * c_tot[p] * (
-                    r2 ** (p - 1) if p > 1 else 1.0
+                fp_hat = fp_hat + (2 * p) * c_tot[p] * (
+                    xi2 ** (p - 1) if p > 1 else 1.0
                 )
             if p >= 2:
-                d2_over_r2_s = d2_over_r2_s + (2 * p * (2 * p - 2)) * c_tot[p] * (
-                    r2 ** (p - 2) if p > 2 else 1.0
+                d2_hat = d2_hat + (2 * p * (2 * p - 2)) * c_tot[p] * (
+                    xi2 ** (p - 2) if p > 2 else 1.0
                 )
-            r2_pow = r2_pow * r2
+            xi2_pow = xi2_pow * xi2
 
-        a_small = f_s + inv_k02 * fp_over_r_s
-        b_over_r2_small = inv_k02 * d2_over_r2_s
+        inv_sig = 1.0 / sig
+        inv_sig_kappa2 = inv_sig / kappa2
+        a_small = f_hat * inv_sig + fp_hat * inv_sig_kappa2
+        b_u_small = d2_hat * inv_sig_kappa2
 
         # Direct formula away from r = 0 (no cancellation for small=False).
         r_safe = np.where(small, 1.0, r)
@@ -1502,12 +1517,15 @@ class MaxwellDMKKernel(DMKKernel):
         b_over_r2_dir = (fpp_dir - fp_dir * inv_r) * (inv_k02 / r2_safe)
 
         a_val = np.where(small, a_small, a_dir)
-        b_over_r2 = np.where(small, b_over_r2_small, b_over_r2_dir)
 
         out = np.empty((3, 3, arr.shape[1]), dtype=np.complex128)
         for i in range(3):
             for j in range(3):
-                val = b_over_r2 * arr[i] * arr[j]
+                val = np.where(
+                    small,
+                    b_u_small * u_small[i] * u_small[j],
+                    b_over_r2_dir * arr[i] * arr[j],
+                )
                 if i == j:
                     val = a_val + val
                 out[i, j] = val

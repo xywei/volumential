@@ -391,8 +391,51 @@ def test_volume_dmk_2d_parameterized_per_level_tables(
     assert np.max(np.abs(u_dmk_cpu - u_dmk_gpu)) < 1e-12
 
 
+def test_eval_smooth_edge_cases_and_backward_compat():
+    """Verify 2D Helmholtz large-kr, Maxwell tiny-sigma, and optional eval_smooth."""
+    from volumential.dmk import DMKKernel
+
+    # 1. 2D Helmholtz with z < 1e-3 but large k*r = 10 must use direct Hankel branch
+    h2 = HelmholtzDMKKernel(2, k=500.0)
+    dx = np.array([[0.02], [0.0]], dtype=np.float64)
+    w_sm = h2.eval_smooth(dx, sigma=1.0)
+    w_ref = h2.eval_free_space(dx) - h2.eval_local_residual(dx, sigma=1.0)
+    assert abs(w_sm[0] - w_ref[0]) / abs(w_ref[0]) < 1e-13
+
+    # 2. 3D Maxwell at dx=0 with tiny sigma=1e-25 must not overflow
+    mx = MaxwellDMKKernel(k=1.0)
+    dx0 = np.zeros((3, 1), dtype=np.float64)
+    w0 = mx.eval_smooth(dx0, sigma=1e-25)
+    assert w0.shape == (3, 3, 1)
+    assert np.all(np.isfinite(w0))
+    assert np.allclose(w0[:, :, 0], w0[0, 0, 0] * np.eye(3))
+
+    # 3. Custom DMKKernel subclass without eval_smooth still instantiates
+    class _LegacyKernel(DMKKernel):
+        dim = 2
+        n_in = 1
+        n_out = 1
+        is_complex = False
+
+        def eval_free_space(self, dx):
+            return np.zeros(dx.shape[1])
+
+        def eval_local_residual(self, dx, sigma):
+            return np.zeros(dx.shape[1])
+
+        def eval_diff_fourier(self, k_grid, sigma_fine, sigma_coarse):
+            return np.zeros_like(k_grid[0])
+
+        def eval_root_fourier(self, k_grid, sigma_root, r_trunc):
+            return np.zeros_like(k_grid[0])
+
+    legacy = _LegacyKernel()
+    with pytest.raises(NotImplementedError):
+        legacy.eval_smooth(dx, 0.1)
+
+
 def test_volume_dmk_list1_validation_errors(cl_ctx_queue, tmp_path):
-    """Verify clear validation errors for unsupported kernels, extents, and options."""
+    """Verify clear validation errors for unsupported kernels, provenance, kind-2, and overrides."""
     ctx, queue = cl_ctx_queue
     mesh = MeshGen2D(2, 2, a=-0.5, b=0.5, queue=queue)
     _, _, tree, trav = build_geometry_info(ctx, queue, 2, 2, mesh, a=-0.5, b=0.5)
@@ -403,6 +446,9 @@ def test_volume_dmk_list1_validation_errors(cl_ctx_queue, tmp_path):
         radial_rule="tanh-sinh-fast", regular_quad_order=8, radial_quad_order=21
     )
     nftable, _ = tm.get_table(2, "Laplace", 2, queue=queue, build_config=cfg)
+    yuk_tbl_lam1, _ = tm.get_table(
+        2, "Yukawa", 2, source_box_level=0, queue=queue, build_config=cfg, lam=1.0
+    )
     lap = LaplaceDMKKernel(2)
     plan = select_dmk_parameters(2, lap, float(tree.root_extent), 1, eps=1e-6)
 
@@ -419,8 +465,41 @@ def test_volume_dmk_list1_validation_errors(cl_ctx_queue, tmp_path):
             queue, tree, trav, lap, plan, nftable, transform="bad"
         )
 
+    # Kind-2 requires populated positive exterior normalizers
+    with pytest.raises(ValueError, match="kernel_exterior_normalizers"):
+        VolumeDMKList1Evaluator(
+            queue, tree, trav, lap, plan, nftable, potential_kind=2
+        )
+
+    # Mismatched kernel family (Laplace table with YukawaDMKKernel)
+    yuk1 = YukawaDMKKernel(2, lam=1.0)
+    yuk2 = YukawaDMKKernel(2, lam=2.0)
+    yuk_plan = select_dmk_parameters(2, yuk1, float(tree.root_extent), 1, eps=1e-6)
+    with pytest.raises(ValueError, match="kernel family"):
+        VolumeDMKList1Evaluator(queue, tree, trav, yuk1, yuk_plan, nftable)
+
+    # Mismatched kernel parameter (lam=1.0 table with lam=2.0 kernel)
+    with pytest.raises(ValueError, match="parameter lam"):
+        VolumeDMKList1Evaluator(queue, tree, trav, yuk2, yuk_plan, yuk_tbl_lam1)
+
     # Single Yukawa table at root_extent=1.0 != active leaf extent 0.5
-    yuk = YukawaDMKKernel(2, lam=1.5)
-    yuk_plan = select_dmk_parameters(2, yuk, float(tree.root_extent), 1, eps=1e-6)
     with pytest.raises(ValueError, match="per-level list"):
-        VolumeDMKList1Evaluator(queue, tree, trav, yuk, yuk_plan, nftable)
+        VolumeDMKList1Evaluator(queue, tree, trav, yuk1, yuk_plan, yuk_tbl_lam1)
+
+    # Factory solver created with transform="cpu" honors evaluate(transform="gpu")
+    # and restores absent _active_transform cleanly on exit
+    solver = make_volume_dmk_solver(
+        queue, tree, trav, lap, nftable, eps=1e-6, quad_order=2, transform="cpu"
+    )
+    assert solver.local_evaluator.transform == "auto"
+    q_np = np.ones(tree.nsources, dtype=np.float64)
+    w_np = mesh.get_q_weights()
+    u_gpu = solver.evaluate(q_np, q_weights=w_np, transform="gpu")
+    assert not hasattr(solver, "_active_transform")
+    assert np.all(np.isfinite(u_gpu))
+    launched = {
+        k[-1]
+        for k in getattr(solver.local_evaluator, "_list1_canon_executors", {})
+        if k[0] == "list1_canon_csr"
+    }
+    assert "gpu" in launched

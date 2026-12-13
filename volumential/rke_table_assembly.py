@@ -975,6 +975,10 @@ def assemble_windowed_parameterized_table(
         force_channel_recompute=force_channel_recompute,
         heat_order=heat_order, result_dtype=result_dtype,
     )
+    table._table_cache_request_kernel_type = kernel_type
+    table._table_kernel_parameters = {
+        "k" if kernel_type == "Helmholtz" else "lam": float(parameter)
+    }
     cert["kernel_type"] = kernel_type
     cert["parameter"] = parameter
     cert["theta"] = theta
