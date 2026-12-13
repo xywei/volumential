@@ -1,32 +1,43 @@
 # SPDX-License-Identifier: MIT
-"""Grouped canonical-orbit batched GEMM evaluator for List 1 near-field tables.
+"""Portable device-resident Loopy canonical-orbit evaluator for List 1 tables.
 
-Instead of decoding symmetry orbits inside a per-element scalar loop, this
-module:
+Instead of decoding symmetry orbits inside a per-element scalar loop or
+copying arrays back to host CPU BLAS, this module:
 
 1. Unpacks only the distinct canonical case orbits (typically 4--14 in 3D,
-   6--9 in 2D) into contiguous ``(n_tables, n_orbits, N_q, N_q)`` interaction
-   matrices once per cached table payload.
-2. Pre-buckets traversal ``(target_box, source_box)`` pairs by
-   ``(table_level, canonical_orbit, case_id)`` once per traversal layout.
-3. Evaluates each ``(table_level, canonical_orbit)`` bucket with a single
-   tiled BLAS Level-3 GEMM (``X @ M_canon``), permuting source/target modes
-   per sub-case in contiguous slices.
-4. Evaluates the 2D Laplace single-table logarithmic displacement term as an
-   :math:`O(B N_q)` rank-1 scalar-per-box update rather than per interaction
-   entry.
+   6--9 in 2D) into compact ``(n_tables * n_orbits, N_q, N_q)`` device matrices
+   once per cached table payload.
+2. Pre-encodes target-centric CSR neighbor metadata ``(sbox, mat_id, case_id,
+   scale)`` sorted by ``(mat_id, case_id)`` per target box once per traversal
+   layout and uploads it to the OpenCL device.
+3. Executes List 1 entirely on device in a single transformed Loopy kernel
+   (plus an optional :math:`O(B N_q)` Loopy kernel for the 2D Laplace
+   single-table rank-1 logarithmic displacement term):
+
+   - **CPU transform** (``ti -> g.0``): unit-stride inner FMA loop over
+     canonical target modes in private L1-resident scratch buffers.
+   - **GPU transform** (``ti -> g.0, t -> l.0``): one workgroup per target box,
+     collaborative ``__local`` (shared) source buffer ``x_s``, private register
+     accumulators, and zero atomics or scatter races.
 """
 
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakKeyDictionary
 
+import loopy as lp
 import numpy as np
+import pyopencl as cl
+import pyopencl.array as cla
 
 
-_TILE_PAIRS = 16384
+# Process-wide weakref executor cache keyed by cl.Context -> (cache_key -> weakref(exec))
+# so live wranglers share compiled Loopy executors without retaining OpenCL contexts.
+_LIST1_CANON_EXECUTOR_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -49,45 +60,34 @@ class GroupedOrbitMatrices:
 
 
 @dataclass(frozen=True)
-class SubCaseRun:
-    """Contiguous slice of pairs sharing one ``case_id`` inside an orbit bucket."""
+class GroupedOrbitDeviceData:
+    """Device buffers for :class:`GroupedOrbitMatrices` cached per context."""
 
-    case_id: int
-    start: int
-    stop: int
-    sbox_active: np.ndarray  # (run_len,) int32
-    tbox_active: np.ndarray  # (run_len,) int32
-    scales: np.ndarray | None  # (run_len,) float64, or None when all ones
-    unique_tboxes: bool
-
-
-@dataclass(frozen=True)
-class OrbitBucket:
-    """All traversal pairs sharing ``(table_lev, orbit_id)``."""
-
-    table_lev: int
-    orbit_id: int
-    n_pairs: int
-    runs: tuple[SubCaseRun, ...]
+    canon_mats_dev: cla.Array  # (n_mats, n_q, n_q)
+    canon_mats_T_dev: cla.Array  # (n_mats, n_q, n_q)
+    case_inv_perm_dev: cla.Array  # (n_cases, n_q) int32
+    case_fwd_perm_dev: cla.Array  # (n_cases, n_q) int32
+    mode_nmlz0_dev: cla.Array  # (n_q,)
+    exterior_mode_nmlz_dev: cla.Array  # (n_tables, n_q)
 
 
 @dataclass(frozen=True)
-class List1GemmPlan:
-    """Cached per-traversal execution plan for grouped canonical-orbit GEMM."""
+class List1CanonicalCSRPlan:
+    """Cached device-resident CSR plan for the Loopy canonical-orbit evaluator."""
 
     n_active_boxes: int
-    gather_idx: np.ndarray  # (n_active_boxes, n_q) int64
-    target_active_ids: np.ndarray  # (n_active_targets,) int32
-    target_gather_idx: np.ndarray  # (n_active_targets, n_q) int64
-    buckets: tuple[OrbitBucket, ...]
-    # Optional 2D Laplace log-displacement rank-1 update data
-    disp_source_active: np.ndarray | None
-    disp_source_factor: np.ndarray | None  # (n_active_boxes,) float64
-    disp_tbox_active: np.ndarray | None  # (n_pairs,) int32
-    disp_sbox_active: np.ndarray | None  # (n_pairs,) int32
-    # Optional exterior term (potential_kind == 2)
-    target_ext_table_lev: np.ndarray | None  # (n_active_targets,) int32
-    target_ext_scale: np.ndarray | None  # (n_active_targets,) float64
+    n_tboxes: int
+    n_pairs: int
+    box_gather_idx_dev: cla.Array  # (n_active_boxes, n_q) int64
+    target_gather_idx_dev: cla.Array  # (n_tboxes, n_q) int64
+    csr_starts_dev: cla.Array  # (n_tboxes + 1,) int32
+    pair_sbox_dev: cla.Array  # (max(n_pairs, 1),) int32
+    pair_mat_id_dev: cla.Array  # (max(n_pairs, 1),) int32
+    pair_case_dev: cla.Array  # (max(n_pairs, 1),) int32
+    pair_scale_dev: cla.Array  # (max(n_pairs, 1),) float64
+    disp_source_factor_dev: cla.Array | None  # (n_active_boxes,) float64
+    target_ext_table_lev_dev: cla.Array | None  # (n_tboxes,) int32
+    target_ext_scale_dev: cla.Array | None  # (n_tboxes,) float64
 
 
 def _decode_mode_axes_all(n_q: int, q_order: int, dim: int) -> np.ndarray:
@@ -322,8 +322,27 @@ def build_grouped_orbit_matrices(
     )
 
 
+def upload_grouped_orbit_matrices(
+    queue: cl.CommandQueue, orbit_data: GroupedOrbitMatrices
+) -> GroupedOrbitDeviceData:
+    """Upload :class:`GroupedOrbitMatrices` arrays to the OpenCL device once."""
+    n_q = orbit_data.n_q_points
+    cm_flat = np.ascontiguousarray(orbit_data.canonical_matrices.reshape(-1, n_q, n_q))
+    cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
+    return GroupedOrbitDeviceData(
+        canon_mats_dev=cla.to_device(queue, cm_flat),
+        canon_mats_T_dev=cla.to_device(queue, cm_T_flat),
+        case_inv_perm_dev=cla.to_device(queue, orbit_data.case_inv_perm),
+        case_fwd_perm_dev=cla.to_device(queue, orbit_data.case_fwd_perm),
+        mode_nmlz0_dev=cla.to_device(queue, np.ascontiguousarray(orbit_data.mode_nmlz[0])),
+        exterior_mode_nmlz_dev=cla.to_device(
+            queue, np.ascontiguousarray(orbit_data.exterior_mode_nmlz)
+        ),
+    )
+
+
 def _scaling_power_and_log_flag(evaluator) -> tuple[int, bool] | None:
-    """Return ``(extent_power, has_2d_laplace_log_disp)`` if GEMM-compatible, else ``None``."""
+    """Return ``(extent_power, has_2d_laplace_log_disp)`` if compatible, else ``None``."""
     policy = evaluator.get_kernel_scaling_policy("sbox")
     mode = policy.mode
     if mode in ("fixed_single_table", "per_level_tables"):
@@ -339,8 +358,9 @@ def _scaling_power_and_log_flag(evaluator) -> tuple[int, bool] | None:
     return None
 
 
-def build_list1_gemm_plan(
+def build_list1_loopy_plan(
     *,
+    queue: cl.CommandQueue,
     orbit_data: GroupedOrbitMatrices,
     box_centers: np.ndarray,
     box_levels: np.ndarray,
@@ -358,8 +378,8 @@ def build_list1_gemm_plan(
     has_log_disp: bool,
     per_level_tables: bool,
     potential_kind: int,
-) -> List1GemmPlan | None:
-    """Build a cached traversal execution plan for grouped canonical-orbit GEMM.
+) -> List1CanonicalCSRPlan | None:
+    """Build a cached device-resident CSR plan for the Loopy canonical-orbit kernel.
 
     Returns ``None`` if any active box is only partially populated (so the
     caller falls back to the general per-particle CSR kernel).
@@ -375,20 +395,25 @@ def build_list1_gemm_plan(
     starts_pt_i64 = np.asarray(box_target_starts, dtype=np.int64)
     lids_i32 = np.asarray(particle_local_ids, dtype=np.int32)
 
-    if len(target_boxes_i32) == 0:
-        return List1GemmPlan(
+    def _empty_plan() -> List1CanonicalCSRPlan:
+        return List1CanonicalCSRPlan(
             n_active_boxes=0,
-            gather_idx=np.empty((0, n_q), dtype=np.int64),
-            target_active_ids=np.empty(0, dtype=np.int32),
-            target_gather_idx=np.empty((0, n_q), dtype=np.int64),
-            buckets=(),
-            disp_source_active=None,
-            disp_source_factor=None,
-            disp_tbox_active=None,
-            disp_sbox_active=None,
-            target_ext_table_lev=None,
-            target_ext_scale=None,
+            n_tboxes=0,
+            n_pairs=0,
+            box_gather_idx_dev=cla.to_device(queue, np.zeros((1, n_q), dtype=np.int64)),
+            target_gather_idx_dev=cla.to_device(queue, np.zeros((1, n_q), dtype=np.int64)),
+            csr_starts_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
+            pair_sbox_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
+            pair_mat_id_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
+            pair_case_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
+            pair_scale_dev=cla.to_device(queue, np.zeros(1, dtype=np.float64)),
+            disp_source_factor_dev=None,
+            target_ext_table_lev_dev=None,
+            target_ext_scale_dev=None,
         )
+
+    if len(target_boxes_i32) == 0:
+        return _empty_plan()
 
     # Filter out empty target boxes (matching `if tid < n_box_targets`)
     tbox_counts = counts_i32[target_boxes_i32]
@@ -396,22 +421,25 @@ def build_list1_gemm_plan(
         return None
     nonempty_tmask = tbox_counts == n_q
     nonempty_tboxes = target_boxes_i32[nonempty_tmask]
+    n_tboxes = len(nonempty_tboxes)
+    if n_tboxes == 0:
+        return _empty_plan()
 
-    # Expand (tbox, sbox) CSR pairs for non-empty target boxes
+    # Expand (tgt_pos, sbox) pairs in target-box CSR order
     row_lens = np.diff(starts_i64)
     if np.all(nonempty_tmask):
-        pair_tbox = np.repeat(target_boxes_i32, row_lens)
+        pair_tgt_pos = np.repeat(np.arange(n_tboxes, dtype=np.int32), row_lens)
         pair_sbox = lists_i32
     else:
         kept_rows = np.flatnonzero(nonempty_tmask)
         t_parts = []
         s_parts = []
-        for idx in kept_rows:
+        for tgt_pos, idx in enumerate(kept_rows):
             a, b = int(starts_i64[idx]), int(starts_i64[idx + 1])
             if b > a:
-                t_parts.append(np.full(b - a, target_boxes_i32[idx], dtype=np.int32))
+                t_parts.append(np.full(b - a, tgt_pos, dtype=np.int32))
                 s_parts.append(lists_i32[a:b])
-        pair_tbox = np.concatenate(t_parts) if t_parts else np.empty(0, dtype=np.int32)
+        pair_tgt_pos = np.concatenate(t_parts) if t_parts else np.empty(0, dtype=np.int32)
         pair_sbox = np.concatenate(s_parts) if s_parts else np.empty(0, dtype=np.int32)
 
     # Drop any empty source boxes
@@ -421,7 +449,7 @@ def build_list1_gemm_plan(
             return None
         s_nonempty = s_cnts == n_q
         if not np.all(s_nonempty):
-            pair_tbox = pair_tbox[s_nonempty]
+            pair_tgt_pos = pair_tgt_pos[s_nonempty]
             pair_sbox = pair_sbox[s_nonempty]
 
     # Compact active box numbering & gather index map (n_active, n_q)
@@ -434,11 +462,9 @@ def build_list1_gemm_plan(
     box_to_active = np.full(nboxes, -1, dtype=np.int32)
     box_to_active[active_boxes] = np.arange(n_active, dtype=np.int32)
 
-    # Vectorized gather_idx[a, mode_id] = particle_index
     begs = starts_pt_i64[active_boxes]  # (n_active,)
-    raw_idx = begs[:, None] + np.arange(n_q, dtype=np.int64)[None, :]  # (n_active, n_q)
-    box_lids = lids_i32[raw_idx]  # (n_active, n_q)
-    # Check identity ordering fast path (true for standard Volumential boxtrees)
+    raw_idx = begs[:, None] + np.arange(n_q, dtype=np.int64)[None, :]
+    box_lids = lids_i32[raw_idx]
     if np.array_equal(box_lids[0], np.arange(n_q, dtype=np.int32)) and np.all(
         box_lids == box_lids[0:1]
     ):
@@ -452,41 +478,47 @@ def build_list1_gemm_plan(
     target_gather_idx = np.ascontiguousarray(gather_idx[target_active_ids], dtype=np.int64)
 
     # Exterior normalizer metadata for potential_kind == 2
-    target_ext_table_lev = None
-    target_ext_scale = None
+    target_ext_table_lev_dev = None
+    target_ext_scale_dev = None
     if potential_kind == 2:
         t_levs = box_levels[nonempty_tboxes].astype(np.int32)
         if per_level_tables:
-            target_ext_table_lev = np.clip(
+            t_ext_tlev = np.clip(
                 t_levs - table_starting_level, 0, orbit_data.n_tables - 1
             ).astype(np.int32)
         else:
-            target_ext_table_lev = np.zeros(len(nonempty_tboxes), dtype=np.int32)
+            t_ext_tlev = np.zeros(n_tboxes, dtype=np.int32)
         if scaling_power == 0:
-            target_ext_scale = np.ones(len(nonempty_tboxes), dtype=np.float64)
+            t_ext_scale = np.ones(n_tboxes, dtype=np.float64)
         else:
             t_ext = float(root_extent) * (0.5 ** t_levs.astype(np.float64))
-            target_ext_scale = (t_ext / float(table_root_extent)) ** scaling_power
+            t_ext_scale = (t_ext / float(table_root_extent)) ** scaling_power
+        target_ext_table_lev_dev = cla.to_device(queue, np.ascontiguousarray(t_ext_tlev))
+        target_ext_scale_dev = cla.to_device(queue, np.ascontiguousarray(t_ext_scale))
 
-    if pair_tbox.size == 0:
-        return List1GemmPlan(
+    n_pairs = int(pair_sbox.size)
+    if n_pairs == 0:
+        return List1CanonicalCSRPlan(
             n_active_boxes=n_active,
-            gather_idx=gather_idx,
-            target_active_ids=target_active_ids,
-            target_gather_idx=target_gather_idx,
-            buckets=(),
-            disp_source_active=None,
-            disp_source_factor=None,
-            disp_tbox_active=None,
-            disp_sbox_active=None,
-            target_ext_table_lev=target_ext_table_lev,
-            target_ext_scale=target_ext_scale,
+            n_tboxes=n_tboxes,
+            n_pairs=0,
+            box_gather_idx_dev=cla.to_device(queue, gather_idx),
+            target_gather_idx_dev=cla.to_device(queue, target_gather_idx),
+            csr_starts_dev=cla.to_device(queue, np.zeros(n_tboxes + 1, dtype=np.int32)),
+            pair_sbox_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
+            pair_mat_id_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
+            pair_case_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
+            pair_scale_dev=cla.to_device(queue, np.zeros(1, dtype=np.float64)),
+            disp_source_factor_dev=None,
+            target_ext_table_lev_dev=target_ext_table_lev_dev,
+            target_ext_scale_dev=target_ext_scale_dev,
         )
 
     # Encode case_id for all pairs vectorized (exact match to NearFieldFromCSR.codegen_vec_id)
+    pair_tbox = nonempty_tboxes[pair_tgt_pos]
     s_levs = box_levels[pair_sbox].astype(np.int32)
     s_ext = float(root_extent) * (0.5 ** s_levs.astype(np.float64))
-    vec_id_f = np.zeros(len(pair_sbox), dtype=np.float64)
+    vec_id_f = np.zeros(n_pairs, dtype=np.float64)
     base_f = float(orbit_data.encoding_base)
     shift_f = float(orbit_data.encoding_shift)
     bias_f = float(case_encoding_bias)
@@ -498,222 +530,468 @@ def build_list1_gemm_plan(
         )
         vec_id_f = vec_id_f * base_f + comp
     vec_id = (vec_id_f + 0.5).astype(np.int64)
-    pair_case = orbit_data.case_indices[vec_id]
-    pair_orbit = orbit_data.case_to_orbit[pair_case]
+    pair_case = orbit_data.case_indices[vec_id].astype(np.int32)
+    pair_orbit = orbit_data.case_to_orbit[pair_case].astype(np.int32)
 
     if per_level_tables:
         pair_tlev = np.clip(
             s_levs - table_starting_level, 0, orbit_data.n_tables - 1
         ).astype(np.int32)
     else:
-        pair_tlev = np.zeros(len(pair_sbox), dtype=np.int32)
+        pair_tlev = np.zeros(n_pairs, dtype=np.int32)
 
-    pair_t_act = box_to_active[pair_tbox]
-    pair_s_act = box_to_active[pair_sbox]
+    n_orbits = int(orbit_data.canonical_matrices.shape[1])
+    pair_mat_id = (pair_tlev * n_orbits + pair_orbit).astype(np.int32)
+    pair_s_act = box_to_active[pair_sbox].astype(np.int32)
 
     # Per-pair combined scalar: scaling(sbox_extent) * case_sign[case_id]
     case_sgn = orbit_data.case_sign[pair_case].astype(np.float64)
     if scaling_power == 0:
         pair_scales = case_sgn
-        all_unit_scale = bool(np.all(pair_scales == 1.0))
     else:
         ratio = s_ext / float(table_root_extent)
         pair_scales = (ratio**scaling_power) * case_sgn
-        all_unit_scale = False
+
+    # Sort pairs by (tgt_pos, mat_id, case_id) so each target box's neighbors are
+    # contiguous in CSR order and grouped by canonical matrix for L1/L2 locality.
+    order = np.lexsort((pair_case, pair_mat_id, pair_tgt_pos))
+    s_tgt_pos = pair_tgt_pos[order]
+    s_sbox = np.ascontiguousarray(pair_s_act[order], dtype=np.int32)
+    s_mat_id = np.ascontiguousarray(pair_mat_id[order], dtype=np.int32)
+    s_case = np.ascontiguousarray(pair_case[order], dtype=np.int32)
+    s_scale = np.ascontiguousarray(pair_scales[order], dtype=np.float64)
+
+    counts_per_t = np.bincount(s_tgt_pos, minlength=n_tboxes).astype(np.int32)
+    csr_starts = np.empty(n_tboxes + 1, dtype=np.int32)
+    csr_starts[0] = 0
+    np.cumsum(counts_per_t, out=csr_starts[1:])
 
     # Rank-1 2D Laplace log displacement metadata (O(B * N_q))
-    disp_source_active = None
-    disp_source_factor = None
-    disp_tbox_active = None
-    disp_sbox_active = None
+    disp_source_factor_dev = None
     if has_log_disp:
         act_levs = box_levels[active_boxes].astype(np.float64)
         act_ratio = (float(root_extent) * (0.5**act_levs)) / float(table_root_extent)
-        disp_source_factor = (
-            (-0.5 / math.pi) * (act_ratio**2) * np.log(act_ratio)
-        )
-        if np.any(disp_source_factor != 0.0):
-            disp_source_active = np.arange(n_active, dtype=np.int32)
-            disp_tbox_active = pair_t_act
-            disp_sbox_active = pair_s_act
-        else:
-            disp_source_factor = None
-
-    # Sort all pairs by (table_lev, orbit_id, case_id) in one radix/lexsort
-    n_cases = len(orbit_data.case_to_orbit)
-    n_orbits = orbit_data.canonical_matrices.shape[1]
-    sort_key = (
-        pair_tlev.astype(np.int64) * (n_orbits * n_cases)
-        + pair_orbit.astype(np.int64) * n_cases
-        + pair_case.astype(np.int64)
-    )
-    order = np.argsort(sort_key, kind="stable")
-    s_tlev = pair_tlev[order]
-    s_orbit = pair_orbit[order]
-    s_case = pair_case[order]
-    s_t_act = pair_t_act[order]
-    s_s_act = pair_s_act[order]
-    s_scales = None if all_unit_scale else pair_scales[order]
-
-    # Split into (table_lev, orbit_id) buckets and inner case_id runs
-    bucket_key = s_tlev.astype(np.int64) * n_orbits + s_orbit.astype(np.int64)
-    b_bounds = np.flatnonzero(np.concatenate(([True], bucket_key[1:] != bucket_key[:-1], [True])))
-
-    buckets: list[OrbitBucket] = []
-    for bi in range(len(b_bounds) - 1):
-        b_start, b_stop = int(b_bounds[bi]), int(b_bounds[bi + 1])
-        b_tlev = int(s_tlev[b_start])
-        b_orbit = int(s_orbit[b_start])
-        sub_cases = s_case[b_start:b_stop]
-        c_bounds = np.flatnonzero(
-            np.concatenate(([True], sub_cases[1:] != sub_cases[:-1], [True]))
-        )
-        runs: list[SubCaseRun] = []
-        for ci in range(len(c_bounds) - 1):
-            r_start, r_stop = int(c_bounds[ci]), int(c_bounds[ci + 1])
-            g_start, g_stop = b_start + r_start, b_start + r_stop
-            t_slice = np.ascontiguousarray(s_t_act[g_start:g_stop], dtype=np.int32)
-            s_slice = np.ascontiguousarray(s_s_act[g_start:g_stop], dtype=np.int32)
-            # Check uniqueness of target boxes within this sub-case (almost always True)
-            unique_t = bool(len(t_slice) <= 1 or len(np.unique(t_slice)) == len(t_slice))
-            sc_slice = (
-                None
-                if s_scales is None
-                else np.ascontiguousarray(s_scales[g_start:g_stop], dtype=np.float64)
+        disp_factor = (-0.5 / math.pi) * (act_ratio**2) * np.log(act_ratio)
+        if np.any(disp_factor != 0.0):
+            disp_source_factor_dev = cla.to_device(
+                queue, np.ascontiguousarray(disp_factor, dtype=np.float64)
             )
-            if sc_slice is not None and np.all(sc_slice == 1.0):
-                sc_slice = None
-            runs.append(
-                SubCaseRun(
-                    case_id=int(sub_cases[r_start]),
-                    start=r_start,
-                    stop=r_stop,
-                    sbox_active=s_slice,
-                    tbox_active=t_slice,
-                    scales=sc_slice,
-                    unique_tboxes=unique_t,
-                )
-            )
-        buckets.append(
-            OrbitBucket(
-                table_lev=b_tlev,
-                orbit_id=b_orbit,
-                n_pairs=b_stop - b_start,
-                runs=tuple(runs),
-            )
-        )
 
-    return List1GemmPlan(
+    return List1CanonicalCSRPlan(
         n_active_boxes=n_active,
-        gather_idx=gather_idx,
-        target_active_ids=target_active_ids,
-        target_gather_idx=target_gather_idx,
-        buckets=tuple(buckets),
-        disp_source_active=disp_source_active,
-        disp_source_factor=disp_source_factor,
-        disp_tbox_active=disp_tbox_active,
-        disp_sbox_active=disp_sbox_active,
-        target_ext_table_lev=target_ext_table_lev,
-        target_ext_scale=target_ext_scale,
+        n_tboxes=n_tboxes,
+        n_pairs=n_pairs,
+        box_gather_idx_dev=cla.to_device(queue, gather_idx),
+        target_gather_idx_dev=cla.to_device(queue, target_gather_idx),
+        csr_starts_dev=cla.to_device(queue, csr_starts),
+        pair_sbox_dev=cla.to_device(queue, s_sbox),
+        pair_mat_id_dev=cla.to_device(queue, s_mat_id),
+        pair_case_dev=cla.to_device(queue, s_case),
+        pair_scale_dev=cla.to_device(queue, s_scale),
+        disp_source_factor_dev=disp_source_factor_dev,
+        target_ext_table_lev_dev=target_ext_table_lev_dev,
+        target_ext_scale_dev=target_ext_scale_dev,
     )
 
 
-def execute_list1_gemm(
+def _make_box_disp_mass_kernel(
+    n_q: int,
+    coef_dtype: np.dtype,
+    nmlz_dtype: np.dtype,
+    work_dtype: np.dtype,
+) -> lp.TranslationUnit:
+    """Build portable Loopy kernel computing 2D Laplace rank-1 per-box masses."""
+    knl = lp.make_kernel(
+        [
+            "{[b]: 0 <= b < n_active_boxes}",
+            f"{{[m]: 0 <= m < {n_q}}}",
+        ],
+        """
+        for b
+            box_disp_mass[b] = disp_source_factor[b] * sum(
+                m, mode_coefs[box_gather_idx[b, m]] * mode_nmlz0[m]
+            )
+        end
+        """,
+        [
+            lp.GlobalArg("mode_coefs", coef_dtype, shape=("n_pts",), offset=lp.auto),
+            lp.GlobalArg("box_gather_idx", np.int64, shape=("n_active_boxes", n_q)),
+            lp.GlobalArg("mode_nmlz0", nmlz_dtype, shape=(n_q,)),
+            lp.GlobalArg("disp_source_factor", np.float64, shape=("n_active_boxes",)),
+            lp.GlobalArg("box_disp_mass", work_dtype, shape=("n_active_boxes",)),
+            lp.ValueArg("n_active_boxes, n_pts", np.int32),
+        ],
+        name="list1_box_disp_mass",
+        lang_version=(2018, 2),
+        assumptions="n_active_boxes >= 1",
+    )
+    return lp.tag_inames(knl, {"b": "g.0"})
+
+
+def _make_list1_canon_csr_kernel(
+    *,
+    n_q: int,
+    coef_dtype: np.dtype,
+    mat_dtype: np.dtype,
+    res_dtype: np.dtype,
+    has_disp: bool,
+    has_ext: bool,
+    transform_kind: str,
+) -> lp.TranslationUnit:
+    """Build portable Loopy canonical-orbit CSR List 1 kernel with CPU or GPU transforms."""
+    work_dtype = np.result_type(coef_dtype, mat_dtype)
+    extra_args: list[Any] = []
+    if has_disp:
+        extra_args.append(lp.GlobalArg("box_disp_mass", work_dtype, shape=("n_active_boxes",)))
+    if has_ext:
+        extra_args.extend([
+            lp.GlobalArg("ext_nmlz", mat_dtype, shape=("n_tables", n_q)),
+            lp.GlobalArg("target_ext_table_lev", np.int32, shape=("n_tboxes",)),
+            lp.GlobalArg("target_ext_scale", np.float64, shape=("n_tboxes",)),
+            lp.ValueArg("n_tables", np.int32),
+        ])
+
+    common_args = [
+        lp.GlobalArg("mode_coefs", coef_dtype, shape=("n_pts",), offset=lp.auto),
+        lp.GlobalArg("result", res_dtype, shape=("n_pts",), offset=lp.auto),
+        lp.GlobalArg("case_inv_perm", np.int32, shape=("n_cases", n_q)),
+        lp.GlobalArg("case_fwd_perm", np.int32, shape=("n_cases", n_q)),
+        lp.GlobalArg("box_gather_idx", np.int64, shape=("n_active_boxes", n_q)),
+        lp.GlobalArg("target_gather_idx", np.int64, shape=("n_tboxes", n_q)),
+        lp.GlobalArg("csr_starts", np.int32, shape=("n_tboxes + 1",)),
+        lp.GlobalArg("pair_sbox", np.int32, shape=("n_pairs_buf",)),
+        lp.GlobalArg("pair_mat_id", np.int32, shape=("n_pairs_buf",)),
+        lp.GlobalArg("pair_case", np.int32, shape=("n_pairs_buf",)),
+        lp.GlobalArg("pair_scale", np.float64, shape=("n_pairs_buf",)),
+        lp.ValueArg(
+            "n_tboxes, n_pairs_buf, n_active_boxes, n_pts, n_mats, n_cases",
+            np.int32,
+        ),
+        *extra_args,
+    ]
+
+    if transform_kind == "gpu":
+        disp_init = "<> disp_acc = 0 {id=init_disp}" if has_disp else ""
+        disp_upd = "disp_acc = disp_acc + box_disp_mass[sbox] {id=upd_disp, dep=init_disp}" if has_disp else ""
+        val_expr = "acc + disp_acc" if has_disp else "acc"
+        if has_ext:
+            val_expr = (
+                f"({val_expr}) + mode_coefs[target_gather_idx[ti, t]] "
+                "* ext_nmlz[target_ext_table_lev[ti], t] * target_ext_scale[ti]"
+            )
+        store_deps = "init_acc:fma"
+        if has_disp:
+            store_deps += ":init_disp:upd_disp"
+
+        knl = lp.make_kernel(
+            [
+                "{[ti]: 0 <= ti < n_tboxes}",
+                "{[p]: p_start <= p < p_end}",
+                f"{{[s, t]: 0 <= s, t < {n_q}}}",
+            ],
+            f"""
+            for ti
+                <> p_start = csr_starts[ti]
+                <> p_end = csr_starts[ti + 1]
+                for t
+                    <> acc = 0 {{id=init_acc}}
+                    {disp_init}
+                    for p
+                        <> sbox = pair_sbox[p]
+                        <> mid = pair_mat_id[p]
+                        <> cid = pair_case[p]
+                        <> sc = pair_scale[p]
+                        <> x_s[t] = sc * mode_coefs[box_gather_idx[sbox, case_inv_perm[cid, t]]] {{id=load_x}}
+                        <> tc = case_fwd_perm[cid, t]
+                        acc = acc + sum(s, x_s[s] * canon_mats_T[mid, tc, s]) {{id=fma, dep=init_acc:load_x}}
+                        {disp_upd}
+                    end
+                    result[target_gather_idx[ti, t]] = {val_expr} {{id=store, dep={store_deps}}}
+                end
+            end
+            """,
+            [
+                lp.GlobalArg("canon_mats_T", mat_dtype, shape=("n_mats", n_q, n_q)),
+                *common_args,
+            ],
+            name="list1_canon_csr_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_tboxes >= 1",
+        )
+        knl = lp.set_temporary_address_space(knl, "x_s", lp.AddressSpace.LOCAL)
+        knl = lp.tag_inames(knl, {"ti": "g.0", "t": "l.0"})
+        knl = lp.add_inames_for_unused_hw_axes(knl)
+        return knl
+
+    # CPU transform: one work-item per target box, unit-stride inner FMA over tc1.
+    disp_init = "<> disp_acc = 0 {id=init_disp}" if has_disp else ""
+    disp_upd = "disp_acc = disp_acc + box_disp_mass[sbox] {id=upd_disp, dep=init_disp}" if has_disp else ""
+    val_expr = "acc[t2] + disp_acc" if has_disp else "acc[t2]"
+    if has_ext:
+        val_expr = (
+            f"({val_expr}) + mode_coefs[target_gather_idx[ti, t2]] "
+            "* ext_nmlz[target_ext_table_lev[ti], t2] * target_ext_scale[ti]"
+        )
+    store_deps = "init_acc:accum"
+    if has_disp:
+        store_deps += ":init_disp:upd_disp"
+
+    knl = lp.make_kernel(
+        [
+            "{[ti]: 0 <= ti < n_tboxes}",
+            "{[p]: p_start <= p < p_end}",
+            f"{{[s0, s1, tc0, tc1, t0, t1, t2]: 0 <= s0, s1, tc0, tc1, t0, t1, t2 < {n_q}}}",
+        ],
+        f"""
+        for ti
+            <> p_start = csr_starts[ti]
+            <> p_end = csr_starts[ti + 1]
+            for t0
+                <> acc[t0] = 0 {{id=init_acc}}
+            end
+            {disp_init}
+            for p
+                <> sbox = pair_sbox[p]
+                <> mid = pair_mat_id[p]
+                <> cid = pair_case[p]
+                <> sc = pair_scale[p]
+                for s0
+                    <> x_s[s0] = sc * mode_coefs[box_gather_idx[sbox, case_inv_perm[cid, s0]]] {{id=load_x}}
+                end
+                for tc0
+                    <> y_c[tc0] = 0 {{id=init_y}}
+                end
+                for s1
+                    for tc1
+                        y_c[tc1] = y_c[tc1] + x_s[s1] * canon_mats[mid, s1, tc1] {{id=fma, dep=load_x:init_y}}
+                    end
+                end
+                for t1
+                    acc[t1] = acc[t1] + y_c[case_fwd_perm[cid, t1]] {{id=accum, dep=init_acc:fma}}
+                end
+                {disp_upd}
+            end
+            for t2
+                result[target_gather_idx[ti, t2]] = {val_expr} {{id=store, dep={store_deps}}}
+            end
+        end
+        """,
+        [
+            lp.GlobalArg("canon_mats", mat_dtype, shape=("n_mats", n_q, n_q)),
+            *common_args,
+        ],
+        name="list1_canon_csr_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_tboxes >= 1",
+    )
+    knl = lp.set_temporary_address_space(knl, "acc", lp.AddressSpace.PRIVATE)
+    knl = lp.set_temporary_address_space(knl, "x_s", lp.AddressSpace.PRIVATE)
+    knl = lp.set_temporary_address_space(knl, "y_c", lp.AddressSpace.PRIVATE)
+    knl = lp.tag_inames(knl, {"ti": "g.0"})
+    return knl
+
+
+def _get_cached_executor(wrangler, ctx: cl.Context, key: tuple, build_fn):
+    """Return a compiled Loopy executor shared weakly per context and owned by *wrangler*."""
+    local_cache = getattr(wrangler, "_list1_canon_executors", None)
+    if local_cache is None:
+        local_cache = {}
+        wrangler._list1_canon_executors = local_cache
+    ex = local_cache.get(key)
+    if ex is not None:
+        return ex
+
+    try:
+        ctx_cache = _LIST1_CANON_EXECUTOR_CACHE.get(ctx)
+        if ctx_cache is None:
+            ctx_cache = {}
+            _LIST1_CANON_EXECUTOR_CACHE[ctx] = ctx_cache
+    except TypeError:
+        ctx_cache = None
+
+    if ctx_cache is not None:
+        ref = ctx_cache.get(key)
+        if ref is not None:
+            shared = ref()
+            if shared is not None:
+                local_cache[key] = shared
+                return shared
+
+    knl = build_fn()
+    ex = knl.executor(ctx)
+    if ctx_cache is not None:
+        try:
+            ctx_cache[key] = weakref.ref(ex)
+        except TypeError:
+            pass
+    local_cache[key] = ex
+    return ex
+
+
+def _resolve_transform_kind(
+    queue: cl.CommandQueue,
+    n_q: int,
+    requested: str = "auto",
+    work_itemsize: int = 16,
+) -> str:
+    """Choose ``'cpu'`` or ``'gpu'`` Loopy transform for *queue* and *n_q*."""
+    if requested not in ("auto", "cpu", "gpu"):
+        raise ValueError(
+            f"unknown list1_transform={requested!r}; expected 'auto', 'cpu', or 'gpu'"
+        )
+    device = getattr(queue, "device", None)
+    max_wg = int(getattr(device, "max_work_group_size", 256)) if device is not None else 256
+    if device is not None:
+        wi_sizes = getattr(device, "max_work_item_sizes", None)
+        if wi_sizes:
+            max_wg = min(max_wg, int(wi_sizes[0]))
+        local_mem = int(getattr(device, "local_mem_size", 0))
+        if local_mem > 0 and n_q * work_itemsize > local_mem:
+            max_wg = 0
+    if requested == "gpu":
+        return "gpu" if n_q <= max_wg else "cpu"
+    if requested == "cpu":
+        return "cpu"
+    device_is_cpu = bool(device is not None and (device.type & cl.device_type.CPU))
+    if device_is_cpu or n_q > max_wg:
+        return "cpu"
+    return "gpu"
+
+
+def execute_list1_loopy(
+    *,
+    wrangler,
+    queue: cl.CommandQueue,
     orbit_data: GroupedOrbitMatrices,
-    plan: List1GemmPlan,
-    mode_coefs_host: np.ndarray,
-    result_host: np.ndarray,
-) -> np.ndarray:
-    """Execute List 1 near-field evaluation via grouped canonical-orbit BLAS GEMM."""
-    if plan.n_active_boxes == 0:
-        return result_host
+    orbit_dev: GroupedOrbitDeviceData,
+    plan: List1CanonicalCSRPlan,
+    mode_coefs,
+    out_pot,
+    transform: str = "auto",
+) -> tuple[Any, cl.Event]:
+    """Execute List 1 near-field evaluation on device via transformed Loopy kernels."""
+    if plan.n_tboxes == 0:
+        return out_pot, cl.enqueue_marker(queue)
 
-    eval_dtype = orbit_data.canonical_matrices.dtype
+    mode_coefs_dev = (
+        mode_coefs
+        if isinstance(mode_coefs, cla.Array)
+        else cla.to_device(queue, np.ascontiguousarray(mode_coefs))
+    )
+    out_is_dev = isinstance(out_pot, cla.Array)
+    out_pot_dev = (
+        out_pot
+        if out_is_dev
+        else cla.to_device(queue, np.ascontiguousarray(out_pot))
+    )
+
     n_q = orbit_data.n_q_points
-    c_boxes = np.asarray(mode_coefs_host[plan.gather_idx], dtype=eval_dtype)
-    p_boxes = np.zeros((plan.n_active_boxes, n_q), dtype=eval_dtype)
+    coef_dtype = np.dtype(mode_coefs_dev.dtype)
+    mat_dtype = np.dtype(orbit_dev.canon_mats_dev.dtype)
+    res_dtype = np.dtype(out_pot_dev.dtype)
+    work_dtype = np.result_type(coef_dtype, mat_dtype)
+    has_disp = plan.disp_source_factor_dev is not None
+    has_ext = (
+        plan.target_ext_table_lev_dev is not None
+        and plan.target_ext_scale_dev is not None
+    )
+    transform_kind = _resolve_transform_kind(
+        queue, n_q, transform, work_itemsize=work_dtype.itemsize
+    )
+    ctx = queue.context
 
-    canon_mats = orbit_data.canonical_matrices
-    fwd_perms = orbit_data.case_fwd_perm
-    inv_perms = orbit_data.case_inv_perm
+    wait_for = list(getattr(mode_coefs_dev, "events", ())) + list(
+        getattr(out_pot_dev, "events", ())
+    )
+    extra_kwargs: dict[str, Any] = {}
 
-    # Reusable tiled GEMM input/output buffers (zero per-bucket allocations)
-    max_tile = min(_TILE_PAIRS, max((b.n_pairs for b in plan.buckets), default=0))
-    x_buf = np.empty((max_tile, n_q), dtype=eval_dtype) if max_tile > 0 else None
-    y_buf = np.empty((max_tile, n_q), dtype=eval_dtype) if max_tile > 0 else None
-    ident = np.arange(n_q, dtype=np.int32)
-    is_ident_inv = [bool(np.array_equal(inv_perms[c], ident)) for c in range(len(inv_perms))]
-    is_ident_fwd = [bool(np.array_equal(fwd_perms[c], ident)) for c in range(len(fwd_perms))]
+    if has_disp:
+        nmlz_dtype = np.dtype(orbit_dev.mode_nmlz0_dev.dtype)
+        disp_key = ("box_disp_mass", n_q, coef_dtype.str, nmlz_dtype.str, work_dtype.str)
+        disp_exec = _get_cached_executor(
+            wrangler,
+            ctx,
+            disp_key,
+            lambda: _make_box_disp_mass_kernel(n_q, coef_dtype, nmlz_dtype, work_dtype),
+        )
+        box_disp_mass_dev = cla.empty(queue, (plan.n_active_boxes,), dtype=work_dtype)
+        evt_disp, _ = disp_exec(
+            queue,
+            mode_coefs=mode_coefs_dev,
+            box_gather_idx=plan.box_gather_idx_dev,
+            mode_nmlz0=orbit_dev.mode_nmlz0_dev,
+            disp_source_factor=plan.disp_source_factor_dev,
+            box_disp_mass=box_disp_mass_dev,
+            wait_for=wait_for,
+        )
+        wait_for = [evt_disp]
+        extra_kwargs["box_disp_mass"] = box_disp_mass_dev
 
-    def _scatter_run(tboxes, y_slice, case_id, unique_t):
-        contrib = y_slice if is_ident_fwd[case_id] else y_slice[:, fwd_perms[case_id]]
-        if unique_t:
-            p_boxes[tboxes] += contrib
-        else:
-            np.add.at(p_boxes, tboxes, contrib)
+    if has_ext:
+        extra_kwargs["ext_nmlz"] = orbit_dev.exterior_mode_nmlz_dev
+        extra_kwargs["target_ext_table_lev"] = plan.target_ext_table_lev_dev
+        extra_kwargs["target_ext_scale"] = plan.target_ext_scale_dev
 
-    for bucket in plan.buckets:
-        mat = canon_mats[bucket.table_lev, bucket.orbit_id]  # (n_q, n_q)
-        assert x_buf is not None and y_buf is not None
-        if bucket.n_pairs <= _TILE_PAIRS:
-            x_view = x_buf[: bucket.n_pairs]
-            y_view = y_buf[: bucket.n_pairs]
-            for run in bucket.runs:
-                dest = x_view[run.start : run.stop]
-                if is_ident_inv[run.case_id]:
-                    np.take(c_boxes, run.sbox_active, axis=0, out=dest)
-                else:
-                    dest[:] = c_boxes[run.sbox_active][:, inv_perms[run.case_id]]
-                if run.scales is not None:
-                    dest *= run.scales[:, None]
-            np.matmul(x_view, mat, out=y_view)
-            for run in bucket.runs:
-                _scatter_run(
-                    run.tbox_active,
-                    y_view[run.start : run.stop],
-                    run.case_id,
-                    run.unique_tboxes,
-                )
-        else:
-            # Tiled execution across runs so every GEMM stays large and cache-friendly
-            for run in bucket.runs:
-                run_len = run.stop - run.start
-                inv_p = inv_perms[run.case_id]
-                ident_inv = is_ident_inv[run.case_id]
-                for off in range(0, run_len, _TILE_PAIRS):
-                    end = min(run_len, off + _TILE_PAIRS)
-                    cnt = end - off
-                    x_view = x_buf[:cnt]
-                    y_view = y_buf[:cnt]
-                    if ident_inv:
-                        np.take(c_boxes, run.sbox_active[off:end], axis=0, out=x_view)
-                    else:
-                        x_view[:] = c_boxes[run.sbox_active[off:end]][:, inv_p]
-                    if run.scales is not None:
-                        x_view *= run.scales[off:end, None]
-                    np.matmul(x_view, mat, out=y_view)
-                    _scatter_run(
-                        run.tbox_active[off:end],
-                        y_view,
-                        run.case_id,
-                        run.unique_tboxes,
-                    )
-
-    # Rank-1 2D Laplace log displacement: O(B * N_q) scalar-per-box update
-    if plan.disp_source_factor is not None:
-        assert plan.disp_tbox_active is not None and plan.disp_sbox_active is not None
-        nmlz0 = orbit_data.mode_nmlz[0]
-        box_mass = (c_boxes @ nmlz0) * plan.disp_source_factor
-        tbox_disp = np.zeros(plan.n_active_boxes, dtype=eval_dtype)
-        np.add.at(tbox_disp, plan.disp_tbox_active, box_mass[plan.disp_sbox_active])
-        p_boxes += tbox_disp[:, None]
-
-    # Exterior normalizer term for potential_kind == 2
-    if plan.target_ext_table_lev is not None and plan.target_ext_scale is not None:
-        ext_nmlz = orbit_data.exterior_mode_nmlz[plan.target_ext_table_lev]
-        p_boxes[plan.target_active_ids] += (
-            c_boxes[plan.target_active_ids] * ext_nmlz * plan.target_ext_scale[:, None]
+    def _run_main(kind: str):
+        main_key = (
+            "list1_canon_csr",
+            n_q,
+            coef_dtype.str,
+            mat_dtype.str,
+            res_dtype.str,
+            has_disp,
+            has_ext,
+            kind,
+        )
+        main_exec = _get_cached_executor(
+            wrangler,
+            ctx,
+            main_key,
+            lambda: _make_list1_canon_csr_kernel(
+                n_q=n_q,
+                coef_dtype=coef_dtype,
+                mat_dtype=mat_dtype,
+                res_dtype=res_dtype,
+                has_disp=has_disp,
+                has_ext=has_ext,
+                transform_kind=kind,
+            ),
+        )
+        mat_kw = (
+            {"canon_mats_T": orbit_dev.canon_mats_T_dev}
+            if kind == "gpu"
+            else {"canon_mats": orbit_dev.canon_mats_dev}
+        )
+        return main_exec(
+            queue,
+            mode_coefs=mode_coefs_dev,
+            result=out_pot_dev,
+            case_inv_perm=orbit_dev.case_inv_perm_dev,
+            case_fwd_perm=orbit_dev.case_fwd_perm_dev,
+            box_gather_idx=plan.box_gather_idx_dev,
+            target_gather_idx=plan.target_gather_idx_dev,
+            csr_starts=plan.csr_starts_dev,
+            pair_sbox=plan.pair_sbox_dev,
+            pair_mat_id=plan.pair_mat_id_dev,
+            pair_case=plan.pair_case_dev,
+            pair_scale=plan.pair_scale_dev,
+            wait_for=wait_for,
+            **mat_kw,
+            **extra_kwargs,
         )
 
-    result_host[plan.target_gather_idx] = p_boxes[plan.target_active_ids]
-    return result_host
+    try:
+        evt, _ = _run_main(transform_kind)
+    except cl.LogicError as exc:
+        if transform_kind == "gpu" and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
+            evt, _ = _run_main("cpu")
+        else:
+            raise
+
+    if out_is_dev:
+        if evt not in out_pot_dev.events:
+            out_pot_dev.add_event(evt)
+        return out_pot_dev, evt
+
+    evt_copy = cl.enqueue_copy(queue, out_pot, out_pot_dev.data, wait_for=[evt])
+    return out_pot, evt_copy

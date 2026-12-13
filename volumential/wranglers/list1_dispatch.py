@@ -12,6 +12,8 @@ host inputs to the device, finishes the result and divides by its scale
 factor; the sumpy wrangler accepts per-call table and keyword overrides.
 """
 
+from collections import OrderedDict
+
 import numpy as np
 
 import pyopencl as cl
@@ -224,23 +226,30 @@ def apply_list1_tables(
         counts_nonchild_dev = cl.array.to_device(queue, counts_host)
         list1_buf_cache[counts_key] = counts_nonchild_dev
 
-    # Grouped canonical-orbit BLAS GEMM path (default on CPU devices, or when
-    # explicitly requested via list1_extra_kwargs={"list1_backend": "gemm"}).
+    # Portable device-resident Loopy canonical-orbit path (default on both CPU
+    # and GPU when list1_backend="auto"; "gemm" is kept as a legacy alias for
+    # "loopy", and "csr" forces the scalar NearFieldFromCSR evaluator).
     list1_backend = (list1_extra_kwargs or {}).get("list1_backend", "auto")
-    if list1_backend not in ("auto", "gemm", "csr"):
+    if list1_backend not in ("auto", "loopy", "gemm", "csr"):
         raise ValueError(
-            f"unknown list1_backend={list1_backend!r}; expected 'auto', 'gemm', or 'csr'"
+            f"unknown list1_backend={list1_backend!r}; "
+            "expected 'auto', 'loopy', 'gemm', or 'csr'"
         )
-    device = getattr(queue, "device", None)
-    device_is_cpu = bool(device is not None and (device.type & cl.device_type.CPU))
-    use_gemm = (list1_backend == "gemm") or (list1_backend == "auto" and device_is_cpu)
+    list1_transform = (list1_extra_kwargs or {}).get("list1_transform", "auto")
+    if list1_transform not in ("auto", "cpu", "gpu"):
+        raise ValueError(
+            f"unknown list1_transform={list1_transform!r}; "
+            "expected 'auto', 'cpu', or 'gpu'"
+        )
+    use_canon_loopy = list1_backend in ("auto", "loopy", "gemm")
 
-    get_orbit_mats = payload.get("get_grouped_orbit_matrices") if use_gemm else None
+    get_orbit_mats = payload.get("get_grouped_orbit_matrices") if use_canon_loopy else None
     if get_orbit_mats is not None:
         from volumential.wranglers.list1_gemm import (
             _scaling_power_and_log_flag,
-            build_list1_gemm_plan,
-            execute_list1_gemm,
+            build_list1_loopy_plan,
+            execute_list1_loopy,
+            upload_grouped_orbit_matrices,
         )
 
         scaling_info = _scaling_power_and_log_flag(near_field)
@@ -262,9 +271,18 @@ def apply_list1_tables(
                 warn_tol=near_field.extra_kwargs.get("case_encoding_warn_tol"),
             )
             orbit_data = get_orbit_mats()
+            # Tie device uploads and bounded layout plans directly to the owning
+            # LRU-managed payload so evicting the payload releases all device buffers
+            # and retired object ids can never collide.
+            orbit_dev = payload.get("canon_orbit_dev")
+            if orbit_dev is None or payload.get("canon_orbit_owner") is not orbit_data:
+                orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
+                payload["canon_orbit_owner"] = orbit_data
+                payload["canon_orbit_dev"] = orbit_dev
+                payload["list1_loopy_plans"] = OrderedDict()
+
+            plan_cache: OrderedDict = payload.setdefault("list1_loopy_plans", OrderedDict())
             plan_key = (
-                "gemm_plan",
-                id(orbit_data),
                 _array_layout_cache_token(target_boxes, queue),
                 _array_layout_cache_token(neighbor_source_boxes_starts, queue),
                 _array_layout_cache_token(neighbor_source_boxes_lists, queue),
@@ -277,10 +295,12 @@ def apply_list1_tables(
                 policy.mode == "per_level_tables",
                 int(wrangler.potential_kind),
             )
-            if plan_key in list1_buf_cache:
-                plan = list1_buf_cache[plan_key]
+            if plan_key in plan_cache:
+                plan = plan_cache[plan_key]
+                plan_cache.move_to_end(plan_key)
             else:
-                plan = build_list1_gemm_plan(
+                plan = build_list1_loopy_plan(
+                    queue=queue,
                     orbit_data=orbit_data,
                     box_centers=tree.box_centers.get(queue),
                     box_levels=tree.box_levels.get(queue),
@@ -299,23 +319,21 @@ def apply_list1_tables(
                     per_level_tables=(policy.mode == "per_level_tables"),
                     potential_kind=int(wrangler.potential_kind),
                 )
-                list1_buf_cache[plan_key] = plan
+                plan_cache[plan_key] = plan
+                while len(plan_cache) > 8:
+                    plan_cache.popitem(last=False)
 
             if plan is not None:
-                mode_coefs_h = (
-                    mode_coefs.get(queue)
-                    if isinstance(mode_coefs, cl.array.Array)
-                    else np.asarray(mode_coefs)
+                return execute_list1_loopy(
+                    wrangler=wrangler,
+                    queue=queue,
+                    orbit_data=orbit_data,
+                    orbit_dev=orbit_dev,
+                    plan=plan,
+                    mode_coefs=mode_coefs,
+                    out_pot=out_pot,
+                    transform=list1_transform,
                 )
-                if isinstance(out_pot, cl.array.Array):
-                    out_h = out_pot.get(queue)
-                    execute_list1_gemm(orbit_data, plan, mode_coefs_h, out_h)
-                    evt = cl.enqueue_copy(queue, out_pot.data, np.ascontiguousarray(out_h))
-                    if evt not in out_pot.events:
-                        out_pot.add_event(evt)
-                    return out_pot, evt
-                execute_list1_gemm(orbit_data, plan, mode_coefs_h, out_pot)
-                return out_pot, cl.enqueue_marker(queue)
 
     # NOTE: box_sources for this evaluation should be "box_targets".
     # This is due to the special features of how box-FMM works.

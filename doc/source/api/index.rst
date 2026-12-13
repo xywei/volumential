@@ -86,8 +86,9 @@ Module map
   * :mod:`volumential.wranglers.fmmlib_backend` and
     :mod:`volumential.wranglers.fmmlib_batched` — :mod:`pyfmmlib` CPU far-field
     backend with batched stage execution.
-  * :mod:`volumential.wranglers.list1_gemm` — CPU tiled canonical-orbit BLAS
-    Level-3 GEMM List 1 evaluator (default on CPU).
+  * :mod:`volumential.wranglers.list1_gemm` — portable device-resident Loopy
+    canonical-orbit List 1 evaluator with CPU and GPU transforms (default when
+    ``list1_backend="auto"``).
   * :mod:`volumential.wranglers.list1_dispatch` and
     :mod:`volumential.wranglers.list1_evaluators` — List 1 backend selection
     and OpenCL CSR dispatch.
