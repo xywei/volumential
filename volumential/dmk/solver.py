@@ -761,7 +761,7 @@ class DMKBoxTreeSolver:
         )
 
         # Precompute per-level octant child/parent index maps using exact geometry
-        self.octant_levels: list[_OctantLevelMap] = []
+        self.octant_levels: list[Any] = []
         for lev in range(1, self.max_level + 1):
             slot_ch: list[list[int]] = [[] for _ in range(n_octants)]
             slot_pa: list[list[int]] = [[] for _ in range(n_octants)]
@@ -810,7 +810,7 @@ class DMKBoxTreeSolver:
         self.root_pw_plan = self._build_root_pw_plan(queue, proxy_nodes)
 
         # Precompute Difference levels (D_0, ..., D_{max_level - 1}) PW plans
-        self.diff_pw_plans: list[_LevelPWPlan] = [
+        self.diff_pw_plans: list[Any] = [
             self._build_diff_pw_plan(queue, lev, proxy_nodes)
             for lev in range(self.max_level)
         ]
@@ -834,7 +834,7 @@ class DMKBoxTreeSolver:
 
     def _build_root_pw_plan(
         self, queue: cl.CommandQueue, proxy_nodes: np.ndarray
-    ) -> _LevelPWPlan:
+    ) -> Any:
         """Precompute root smooth kernel :math:`G_{\\mathrm{root}}` device plan."""
         b0 = self.root_extent
         k_1d, w_1d, win_r = _resolve_plan_pw_grid(
@@ -884,7 +884,7 @@ class DMKBoxTreeSolver:
 
     def _build_diff_pw_plan(
         self, queue: cl.CommandQueue, level: int, proxy_nodes: np.ndarray
-    ) -> _LevelPWPlan:
+    ) -> Any:
         """Precompute difference kernel :math:`D_\\ell` device plan at *level*."""
         b_ell = self.root_extent * (0.5**level)
         k_1d, w_1d, _ = _resolve_plan_pw_grid(

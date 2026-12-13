@@ -32,6 +32,7 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
+import islpy as isl
 import loopy as lp
 import pyopencl as cl
 import pyopencl.array as cla
@@ -670,7 +671,10 @@ def _make_pw_colleague_translate_kernel(
                 },
                 name=f"dmk_pw_translate_{dim}d_scalar_gpu",
                 lang_version=(2018, 2),
-                assumptions="n_tgt_boxes >= 1 and n_k >= 1",
+                assumptions=isl.BasicSet(
+                    f"[n_tgt_boxes, n_k, n_in_dim, n_out_dim] -> "
+                    f"{{ : n_tgt_boxes >= 1 and n_k >= 1 and n_in_dim >= {n_in} and n_out_dim >= {n_out} }}"
+                ),
             )
         else:
             store_stmt = (
@@ -716,7 +720,10 @@ def _make_pw_colleague_translate_kernel(
                 },
                 name=f"dmk_pw_translate_{dim}d_mat_gpu",
                 lang_version=(2018, 2),
-                assumptions="n_tgt_boxes >= 1 and n_k >= 1",
+                assumptions=isl.BasicSet(
+                    f"[n_tgt_boxes, n_k, n_in_dim, n_out_dim] -> "
+                    f"{{ : n_tgt_boxes >= 1 and n_k >= 1 and n_in_dim >= {n_in} and n_out_dim >= {n_out} }}"
+                ),
             )
 
         knl = lp.split_iname(knl, "kf", wg_size, outer_tag="g.0", inner_tag="l.0")
@@ -739,7 +746,11 @@ def _make_pw_colleague_translate_kernel(
         k_outer_setup = ""
         outer_shift_expr = "shift0[pair_shift_ids[p, 0], k0]"
         full_shift_expr = "sh_outer * shift1[pair_shift_ids[p, 1], k1]"
-        cpu_assumptions = "n_tgt_boxes >= 1 and nk0 >= 1 and nk1 >= 1"
+        cpu_assumptions = isl.BasicSet(
+            f"[n_tgt_boxes, nk0, nk1, n_in_dim, n_out_dim] -> "
+            f"{{ : n_tgt_boxes >= 1 and nk0 >= 1 and nk1 >= 1 "
+            f"and n_in_dim >= {n_in} and n_out_dim >= {n_out} }}"
+        )
         cpu_extra_val_args: list[Any] = []
     else:
         k_outer_name = "n_k_outer"
@@ -759,7 +770,11 @@ def _make_pw_colleague_translate_kernel(
             "shift0[pair_shift_ids[p, 0], k0] * shift1[pair_shift_ids[p, 1], k1]"
         )
         full_shift_expr = "sh_outer * shift2[pair_shift_ids[p, 2], k2]"
-        cpu_assumptions = "n_tgt_boxes >= 1 and n_k_outer >= 1 and nk2 >= 1"
+        cpu_assumptions = isl.BasicSet(
+            f"[n_tgt_boxes, n_k_outer, nk2, n_in_dim, n_out_dim] -> "
+            f"{{ : n_tgt_boxes >= 1 and n_k_outer >= 1 and nk2 >= 1 "
+            f"and n_in_dim >= {n_in} and n_out_dim >= {n_out} }}"
+        )
         cpu_extra_val_args = [lp.ValueArg("n_k_outer", np.int32)]
 
     cpu_args = [
