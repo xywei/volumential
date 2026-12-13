@@ -542,6 +542,35 @@ class DMKKernel(ABC):
             Same shape convention as :meth:`eval_free_space`.
         """
 
+    def eval_smooth(
+        self, dx: np.ndarray, sigma: float
+    ) -> np.ndarray:
+        """Evaluate the smooth long-range part :math:`W_\\sigma` down to ``r = 0``.
+
+        Satisfies :math:`W_\\sigma(\\mathbf{r}) + G_{\\mathrm{local}}(\\mathbf{r}; \\sigma)
+        = G(\\mathbf{r})` for :math:`\\mathbf{r} \\ne \\mathbf{0}` and stays
+        smooth and cancellation-free at :math:`\\mathbf{r} = \\mathbf{0}`.
+
+        Optional for custom :class:`DMKKernel` subclasses that only use
+        particle-mode :class:`~volumential.dmk.solver.DMKBoxTreeSolver`;
+        required by :class:`~volumential.dmk.volume_list1.VolumeDMKList1Evaluator`.
+
+        Parameters
+        ----------
+        dx:
+            Array of shape ``(dim, N)``.
+        sigma:
+            Gaussian splitting width (positive).
+
+        Returns
+        -------
+        np.ndarray
+            Same shape convention as :meth:`eval_free_space`.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement eval_smooth(dx, sigma)"
+        )
+
     @abstractmethod
     def eval_diff_fourier(
         self,
@@ -656,39 +685,49 @@ class LaplaceDMKKernel(DMKKernel):
         k2 = sum(c * c for c in ks)
         return _laplace_diff_symbol(k2, sf, sc)
 
-    def _eval_smooth_windowed(
-        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
-    ) -> np.ndarray:
-        """Evaluate ``W_{sigma_root}(r) * eta(r)`` stably down to ``r = 0``."""
-        eta = _smooth_even_window(r, r_mid, s_win)
+    def _eval_smooth_radial(self, r: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate ``W_{sigma}(r)`` stably down to ``r = 0``."""
         if self.dim == 3:
-            xi = r / (_SQRT2 * sigma_root)
+            xi = r / (_SQRT2 * sigma)
             small = xi < 1e-4
             r_safe = np.where(small, 1.0, r)
             xi2 = xi * xi
-            w_val = np.where(
+            return np.where(
                 small,
-                (_INV_2PI_32 / sigma_root)
+                (_INV_2PI_32 / sigma)
                 * (1.0 - xi2 * ((1.0 / 3.0) - xi2 / 10.0)),
                 erf(xi) * (_INV_4PI / r_safe),
             )
-            return w_val * eta
 
-        z = (r * r) / (2.0 * sigma_root * sigma_root)
+        z = (r * r) / (2.0 * sigma * sigma)
         small = z < 1e-3
         r_safe = np.where(small, 1.0, r)
         z_safe = np.where(small, 1.0, z)
-        w_val = np.where(
+        return np.where(
             small,
             _INV_4PI
             * (
                 _EULER_GAMMA
-                - math.log(2.0 * sigma_root * sigma_root)
+                - math.log(2.0 * sigma * sigma)
                 + _e1_small_z_poly(z)
             ),
             -_INV_2PI * np.log(r_safe) - _INV_4PI * exp1(z_safe),
         )
-        return w_val * eta
+
+    def eval_smooth(self, dx: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate the smooth Laplace kernel :math:`W_\\sigma` down to ``r = 0``."""
+        arr = _validate_dx(dx, self.dim)
+        sig = _validate_positive(sigma, "sigma")
+        r = np.linalg.norm(arr, axis=0)
+        return self._eval_smooth_radial(r, sig)
+
+    def _eval_smooth_windowed(
+        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
+    ) -> np.ndarray:
+        """Evaluate ``W_{sigma_root}(r) * eta(r)`` stably down to ``r = 0``."""
+        return self._eval_smooth_radial(r, sigma_root) * _smooth_even_window(
+            r, r_mid, s_win
+        )
 
     def eval_root_fourier(
         self,
@@ -783,14 +822,11 @@ class YukawaDMKKernel(DMKKernel):
         k2_lam2 = sum(c * c for c in ks) + self.lam * self.lam
         return _laplace_diff_symbol(k2_lam2, sf, sc)
 
-    def _eval_smooth_windowed(
-        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
-    ) -> np.ndarray:
-        """Evaluate ``W_{sigma_root}(r) * eta(r)`` stably for 2D/3D Yukawa."""
-        eta = _smooth_even_window(r, r_mid, s_win)
+    def _eval_smooth_radial(self, r: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate ``W_{sigma}(r)`` stably down to ``r = 0`` for 2D/3D Yukawa."""
         if self.dim == 3:
-            x = r / (_SQRT2 * sigma_root)
-            c = self.lam * sigma_root / _SQRT2
+            x = r / (_SQRT2 * sigma)
+            c = self.lam * sigma / _SQRT2
             small = x < 1e-2
 
             # Exact even Taylor series via F'(x)+2cF(x) = (2/sqrt(pi))e^{-c^2-x^2}.
@@ -800,7 +836,7 @@ class YukawaDMKKernel(DMKKernel):
             f3 = 4.0 * c * c * fp0 - 2.0 * two_inv_sqrt_pi * ec2
             f5 = 4.0 * c * c * f3 + 12.0 * two_inv_sqrt_pi * ec2
             x2 = x * x
-            w_small = (_INV_4PI / (_SQRT2 * sigma_root)) * (
+            w_small = (_INV_4PI / (_SQRT2 * sigma)) * (
                 fp0 + x2 * (f3 / 6.0 + x2 * (f5 / 120.0))
             )
 
@@ -819,14 +855,28 @@ class YukawaDMKKernel(DMKKernel):
             )
             t_plus = gauss_fac * erfcx(v_plus)
             w_direct = (_INV_8PI / r_safe) * (t_minus - t_plus)
-            return np.where(small, w_small, w_direct) * eta
+            return np.where(small, w_small, w_direct)
 
-        s_lo = math.log(0.5 * sigma_root * sigma_root)
+        s_lo = math.log(0.5 * sigma * sigma)
         s_hi = math.log(100.0 / (self.lam * self.lam))
-        w_val = _yukawa_2d_log_integral(
+        return _yukawa_2d_log_integral(
             r, self.lam, np.full_like(r, s_lo), np.full_like(r, s_hi)
         )
-        return w_val * eta
+
+    def eval_smooth(self, dx: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate the smooth Yukawa kernel :math:`W_\\sigma` down to ``r = 0``."""
+        arr = _validate_dx(dx, self.dim)
+        sig = _validate_positive(sigma, "sigma")
+        r = np.linalg.norm(arr, axis=0)
+        return self._eval_smooth_radial(r, sig)
+
+    def _eval_smooth_windowed(
+        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
+    ) -> np.ndarray:
+        """Evaluate ``W_{sigma_root}(r) * eta(r)`` stably for 2D/3D Yukawa."""
+        return self._eval_smooth_radial(r, sigma_root) * _smooth_even_window(
+            r, r_mid, s_win
+        )
 
     def eval_root_fourier(
         self,
@@ -989,16 +1039,15 @@ class StokesDMKKernel(DMKKernel):
                 out[i, j] = proj * phi
         return out
 
-    def _eval_smooth_ab_windowed(
-        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
+    def _eval_smooth_ab(
+        self, r: np.ndarray, sigma: float
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Evaluate ``(A(r)*eta(r), B(r)*eta(r))`` for smooth root Stokeslet."""
-        eta = _smooth_even_window(r, r_mid, s_win)
+        """Evaluate smooth Stokeslet radial coefficients ``(A(r), B(r))``."""
         if self.dim == 3:
-            xi = r / (_SQRT2 * sigma_root)
+            xi = r / (_SQRT2 * sigma)
             small = xi < 1e-2
             xi2 = xi * xi
-            pref = 1.0 / (4.0 * _SQRT2 * (math.pi**1.5) * sigma_root)
+            pref = 1.0 / (4.0 * _SQRT2 * (math.pi**1.5) * sigma)
             a_small = pref * (
                 2.0 - xi2 * ((4.0 / 3.0) - xi2 * (0.6 - xi2 * (4.0 / 21.0)))
             )
@@ -1011,21 +1060,48 @@ class StokesDMKKernel(DMKKernel):
             inv_8pi_r = _INV_8PI / r_safe
             a_val = np.where(small, a_small, inv_8pi_r * (erf_xi + gauss_term))
             b_val = np.where(small, b_small, inv_8pi_r * (erf_xi - gauss_term))
-            return a_val * eta, b_val * eta
+            return a_val, b_val
 
-        z = (r * r) / (2.0 * sigma_root * sigma_root)
+        z = (r * r) / (2.0 * sigma * sigma)
         small = z < 1e-3
         r_safe = np.where(small, 1.0, r)
         z_safe = np.where(small, 1.0, z)
         ez = np.exp(-z)
         a_small = _INV_4PI * (
-            0.5 * (_EULER_GAMMA - math.log(2.0 * sigma_root * sigma_root))
+            0.5 * (_EULER_GAMMA - math.log(2.0 * sigma * sigma))
             + 0.5 * _e1_small_z_poly(z)
             + ez
         )
         a_direct = _INV_4PI * (-np.log(r_safe) - 0.5 * exp1(z_safe) + ez)
         a_val = np.where(small, a_small, a_direct)
         b_val = -_INV_4PI * np.expm1(-z)
+        return a_val, b_val
+
+    def eval_smooth(self, dx: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate the smooth Stokeslet tensor :math:`W_\\sigma` down to ``r = 0``."""
+        arr = _validate_dx(dx, self.dim)
+        sig = _validate_positive(sigma, "sigma")
+        r2 = np.sum(arr * arr, axis=0)
+        r = np.sqrt(r2)
+        a_val, b_val = self._eval_smooth_ab(r, sig)
+        # B(r) = O(r^2) as r -> 0, so B(r) / r^2 is finite and multiplied by r_i r_j.
+        nonzero = r2 > 0.0
+        b_over_r2 = np.where(nonzero, b_val / np.where(nonzero, r2, 1.0), 0.0)
+        out = np.empty((self.dim, self.dim, arr.shape[1]), dtype=np.float64)
+        for i in range(self.dim):
+            for j in range(self.dim):
+                val = b_over_r2 * arr[i] * arr[j]
+                if i == j:
+                    val = a_val + val
+                out[i, j] = val
+        return out
+
+    def _eval_smooth_ab_windowed(
+        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate ``(A(r)*eta(r), B(r)*eta(r))`` for smooth root Stokeslet."""
+        eta = _smooth_even_window(r, r_mid, s_win)
+        a_val, b_val = self._eval_smooth_ab(r, sigma_root)
         return a_val * eta, b_val * eta
 
     def eval_root_fourier(
@@ -1154,31 +1230,28 @@ class HelmholtzDMKKernel(DMKKernel):
             out[start:start + chunk] = integrand @ t_weights
         return out.reshape(kmag.shape).astype(np.complex128)
 
-    def _eval_smooth_windowed(
-        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
-    ) -> np.ndarray:
-        """Evaluate ``W_{sigma_root}(r) * eta(r)`` stably for 2D/3D Helmholtz."""
-        eta = _smooth_even_window(r, r_mid, s_win)
+    def _eval_smooth_radial(self, r: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate ``W_{sigma}(r)`` stably down to ``r = 0`` for 2D/3D Helmholtz."""
         if self.dim == 3:
-            xi = r / (_SQRT2 * sigma_root)
+            xi = r / (_SQRT2 * sigma)
             small = xi < 1e-4
             r_safe = np.where(small, 1.0, r)
             xi2 = xi * xi
             erf_over_4pi_r = np.where(
                 small,
-                (_INV_2PI_32 / sigma_root)
+                (_INV_2PI_32 / sigma)
                 * (1.0 - xi2 * ((1.0 / 3.0) - xi2 / 10.0)),
                 erf(xi) * (_INV_4PI / r_safe),
             )
             real_part = np.cos(self.k * r) * erf_over_4pi_r
             imag_part = (self.k * _INV_4PI) * np.sinc((self.k / math.pi) * r)
-            return (real_part + 1j * imag_part) * eta
+            return real_part + 1j * imag_part
 
-        z = (r * r) / (2.0 * sigma_root * sigma_root)
-        small = z < 1e-3
+        z = (r * r) / (2.0 * sigma * sigma)
+        kr = self.k * r
+        small = (z < 1e-3) & (kr < 0.5)
         r_safe = np.where(small, 1.0, r)
         z_safe = np.where(small, 1.0, z)
-        kr = self.k * r
         j0_kr = j0(kr)
 
         # Cancellation-free series for small r.
@@ -1187,7 +1260,7 @@ class HelmholtzDMKKernel(DMKKernel):
         for coeff in reversed(_Y0_COEFFS):
             y0_poly = (y0_poly + coeff) * half_kr2
         log_term = -_EULER_GAMMA - math.log(
-            0.5 * self.k * self.k * sigma_root * sigma_root
+            0.5 * self.k * self.k * sigma * sigma
         )
         w_small = (
             0.25j * j0_kr
@@ -1198,7 +1271,22 @@ class HelmholtzDMKKernel(DMKKernel):
             0.25j * hankel1(0, self.k * r_safe)
             - _INV_4PI * j0_kr * exp1(z_safe)
         )
-        return np.where(small, w_small, w_direct) * eta
+        return np.where(small, w_small, w_direct)
+
+    def eval_smooth(self, dx: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate the smooth Helmholtz kernel :math:`W_\\sigma` down to ``r = 0``."""
+        arr = _validate_dx(dx, self.dim)
+        sig = _validate_positive(sigma, "sigma")
+        r = np.linalg.norm(arr, axis=0)
+        return self._eval_smooth_radial(r, sig).astype(np.complex128)
+
+    def _eval_smooth_windowed(
+        self, r: np.ndarray, sigma_root: float, r_mid: float, s_win: float
+    ) -> np.ndarray:
+        """Evaluate ``W_{sigma_root}(r) * eta(r)`` stably for 2D/3D Helmholtz."""
+        return self._eval_smooth_radial(r, sigma_root) * _smooth_even_window(
+            r, r_mid, s_win
+        )
 
     def eval_root_fourier(
         self,
@@ -1325,6 +1413,122 @@ class MaxwellDMKKernel(DMKKernel):
                 if i == j:
                     val = a_val + val
                 out[i, j] = val.astype(np.complex128)
+        return out
+
+    def eval_smooth(self, dx: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate the smooth 3D Maxwell dyadic :math:`W_\\sigma` down to ``r = 0``."""
+        arr = _validate_dx(dx, 3)
+        sig = _validate_positive(sigma, "sigma")
+        r2 = np.sum(arr * arr, axis=0)
+        r = np.sqrt(r2)
+        k0_val = self.k
+        inv_k02 = 1.0 / (k0_val * k0_val)
+        k2 = k0_val * k0_val
+
+        # Small-r even Taylor series in dimensionless variables
+        # xi = r / (sqrt(2) * sigma) and kappa = sqrt(2) * k * sigma,
+        # avoiding intermediate sigma^{-2n} overflow even for tiny sigma.
+        small = (r < 0.25 * _SQRT2 * sig) & (k0_val * r < 0.25)
+
+        n_terms = 8
+        kappa = _SQRT2 * k0_val * sig
+        kappa2 = kappa * kappa
+        a_erf = [
+            _INV_2PI_32 * ((-1.0) ** n) / (math.factorial(n) * (2 * n + 1))
+            for n in range(n_terms)
+        ]
+        b_cos = [((-kappa2) ** m) / math.factorial(2 * m) for m in range(n_terms)]
+        c_re = [
+            sum(a_erf[n] * b_cos[p - n] for n in range(p + 1))
+            for p in range(n_terms)
+        ]
+        c_im = [
+            (kappa * _INV_4PI / _SQRT2)
+            * ((-kappa2) ** p)
+            / math.factorial(2 * p + 1)
+            for p in range(n_terms)
+        ]
+        c_tot = [complex(c_re[p], c_im[p]) for p in range(n_terms)]
+
+        # Dimensionless coordinates u = arr / (sqrt(2) * sig) on the small branch
+        inv_s2 = 1.0 / (_SQRT2 * sig)
+        u_small = np.where(small[None, :], arr * inv_s2, 0.0)
+        xi2 = np.sum(u_small * u_small, axis=0)
+
+        f_hat = np.zeros(r.shape, dtype=np.complex128)
+        fp_hat = np.zeros(r.shape, dtype=np.complex128)
+        d2_hat = np.zeros(r.shape, dtype=np.complex128)
+        xi2_pow = np.ones_like(r)
+        for p in range(n_terms):
+            f_hat = f_hat + c_tot[p] * xi2_pow
+            if p >= 1:
+                fp_hat = fp_hat + (2 * p) * c_tot[p] * (
+                    xi2 ** (p - 1) if p > 1 else 1.0
+                )
+            if p >= 2:
+                d2_hat = d2_hat + (2 * p * (2 * p - 2)) * c_tot[p] * (
+                    xi2 ** (p - 2) if p > 2 else 1.0
+                )
+            xi2_pow = xi2_pow * xi2
+
+        inv_sig = 1.0 / sig
+        inv_sig_kappa2 = inv_sig / kappa2
+        a_small = f_hat * inv_sig + fp_hat * inv_sig_kappa2
+        b_u_small = d2_hat * inv_sig_kappa2
+
+        # Direct formula away from r = 0 (no cancellation for small=False).
+        r_safe = np.where(small, 1.0, r)
+        r2_safe = np.where(small, 1.0, r2)
+        inv_r = 1.0 / r_safe
+        inv_4pi_r = _INV_4PI * inv_r
+        kr = k0_val * r_safe
+        cos_kr = np.cos(kr)
+        sin_kr = np.sin(kr)
+
+        g_re = cos_kr * inv_4pi_r
+        gp_re = (-k0_val * sin_kr - cos_kr * inv_r) * inv_4pi_r
+        gpp_re = (
+            -k2 * cos_kr
+            + 2.0 * k0_val * sin_kr * inv_r
+            + 2.0 * cos_kr * (inv_r * inv_r)
+        ) * inv_4pi_r
+
+        h = erf(r_safe / (_SQRT2 * sig))
+        hp = (_SQRT_2_OVER_PI / sig) * np.exp(-0.5 * r2_safe / (sig * sig))
+        hpp = -(r_safe / (sig * sig)) * hp
+
+        f_re = g_re * h
+        fp_re = gp_re * h + g_re * hp
+        fpp_re = gpp_re * h + 2.0 * gp_re * hp + g_re * hpp
+
+        f_im = sin_kr * inv_4pi_r
+        fp_im = (k0_val * cos_kr - sin_kr * inv_r) * inv_4pi_r
+        fpp_im = (
+            -k2 * sin_kr
+            - 2.0 * k0_val * cos_kr * inv_r
+            + 2.0 * sin_kr * (inv_r * inv_r)
+        ) * inv_4pi_r
+
+        f_dir = f_re + 1j * f_im
+        fp_dir = fp_re + 1j * fp_im
+        fpp_dir = fpp_re + 1j * fpp_im
+
+        a_dir = f_dir + fp_dir * (inv_k02 * inv_r)
+        b_over_r2_dir = (fpp_dir - fp_dir * inv_r) * (inv_k02 / r2_safe)
+
+        a_val = np.where(small, a_small, a_dir)
+
+        out = np.empty((3, 3, arr.shape[1]), dtype=np.complex128)
+        for i in range(3):
+            for j in range(3):
+                val = np.where(
+                    small,
+                    b_u_small * u_small[i] * u_small[j],
+                    b_over_r2_dir * arr[i] * arr[j],
+                )
+                if i == j:
+                    val = a_val + val
+                out[i, j] = val
         return out
 
     def _apply_dyadic_fourier(
