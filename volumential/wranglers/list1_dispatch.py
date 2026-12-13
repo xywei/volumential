@@ -12,6 +12,8 @@ host inputs to the device, finishes the result and divides by its scale
 factor; the sumpy wrangler accepts per-call table and keyword overrides.
 """
 
+from collections import OrderedDict
+
 import numpy as np
 
 import pyopencl as cl
@@ -234,6 +236,11 @@ def apply_list1_tables(
             "expected 'auto', 'loopy', 'gemm', or 'csr'"
         )
     list1_transform = (list1_extra_kwargs or {}).get("list1_transform", "auto")
+    if list1_transform not in ("auto", "cpu", "gpu"):
+        raise ValueError(
+            f"unknown list1_transform={list1_transform!r}; "
+            "expected 'auto', 'cpu', or 'gpu'"
+        )
     use_canon_loopy = list1_backend in ("auto", "loopy", "gemm")
 
     get_orbit_mats = payload.get("get_grouped_orbit_matrices") if use_canon_loopy else None
@@ -264,15 +271,18 @@ def apply_list1_tables(
                 warn_tol=near_field.extra_kwargs.get("case_encoding_warn_tol"),
             )
             orbit_data = get_orbit_mats()
-            orbit_dev_key = ("canon_orbit_dev", id(orbit_data))
-            orbit_dev = list1_buf_cache.get(orbit_dev_key)
-            if orbit_dev is None:
+            # Tie device uploads and bounded layout plans directly to the owning
+            # LRU-managed payload so evicting the payload releases all device buffers
+            # and retired object ids can never collide.
+            orbit_dev = payload.get("canon_orbit_dev")
+            if orbit_dev is None or payload.get("canon_orbit_owner") is not orbit_data:
                 orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
-                list1_buf_cache[orbit_dev_key] = orbit_dev
+                payload["canon_orbit_owner"] = orbit_data
+                payload["canon_orbit_dev"] = orbit_dev
+                payload["list1_loopy_plans"] = OrderedDict()
 
+            plan_cache: OrderedDict = payload.setdefault("list1_loopy_plans", OrderedDict())
             plan_key = (
-                "list1_loopy_plan",
-                id(orbit_data),
                 _array_layout_cache_token(target_boxes, queue),
                 _array_layout_cache_token(neighbor_source_boxes_starts, queue),
                 _array_layout_cache_token(neighbor_source_boxes_lists, queue),
@@ -285,8 +295,9 @@ def apply_list1_tables(
                 policy.mode == "per_level_tables",
                 int(wrangler.potential_kind),
             )
-            if plan_key in list1_buf_cache:
-                plan = list1_buf_cache[plan_key]
+            if plan_key in plan_cache:
+                plan = plan_cache[plan_key]
+                plan_cache.move_to_end(plan_key)
             else:
                 plan = build_list1_loopy_plan(
                     queue=queue,
@@ -308,7 +319,9 @@ def apply_list1_tables(
                     per_level_tables=(policy.mode == "per_level_tables"),
                     potential_kind=int(wrangler.potential_kind),
                 )
-                list1_buf_cache[plan_key] = plan
+                plan_cache[plan_key] = plan
+                while len(plan_cache) > 8:
+                    plan_cache.popitem(last=False)
 
             if plan is not None:
                 return execute_list1_loopy(

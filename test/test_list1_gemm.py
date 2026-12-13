@@ -82,6 +82,22 @@ def _eval_pair(
         src_dev,
     )
     queue.finish()
+
+    # Verify a non-None device CSR plan was built and the requested transform launched.
+    payloads = list(w_loopy._nearfield_device_payload_cache.values())
+    assert payloads, "expected cached nearfield payload"
+    plans = payloads[-1].get("list1_loopy_plans", {})
+    assert any(p is not None for p in plans.values()), "expected non-None Loopy List 1 plan"
+    launched_transforms = {
+        k[-1] for k in getattr(w_loopy, "_list1_canon_executors", {}) if k[0] == "list1_canon_csr"
+    }
+    if transform in ("cpu", "gpu"):
+        assert transform in launched_transforms, (
+            f"expected {transform!r} transform to launch, got {launched_transforms!r}"
+        )
+    else:
+        assert launched_transforms, "expected a Loopy List 1 transform to launch"
+
     return p_loopy.get(queue), p_csr.get(queue), w_loopy
 
 
@@ -116,12 +132,10 @@ def test_list1_loopy_matches_csr_uniform(tmp_path, dim, kernel_name, q_order, nl
         if kernel_name == "Laplace-Dx"
         else LaplaceKernel(dim)
     )
-    p_loopy, p_csr, w_loopy = _eval_pair(
+    p_loopy, p_csr, _ = _eval_pair(
         ctx, queue, trav, knl, tbl, q_order, np.float64, transform=transform
     )
     np.testing.assert_allclose(p_loopy, p_csr, rtol=1e-13, atol=1e-14)
-    # Verify device CSR plan was cached on wrangler
-    assert any(k[0] == "list1_loopy_plan" for k in w_loopy._list1_tree_buf_cache)
 
 
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
@@ -229,6 +243,7 @@ def test_list1_loopy_rejects_unknown_backend_and_transform(tmp_path):
     for bad_kwargs, match in [
         ({"list1_backend": "bogus"}, "list1_backend"),
         ({"list1_backend": "loopy", "list1_transform": "bogus"}, "list1_transform"),
+        ({"list1_backend": "csr", "list1_transform": "bogus"}, "list1_transform"),
     ]:
         wrangler = FPNDExpansionWrangler(
             ti, queue, trav, np.float64, lambda *_: 6, tbl, 2,
@@ -241,3 +256,50 @@ def test_list1_loopy_rejects_unknown_backend_and_transform(tmp_path):
                 trav.neighbor_source_boxes_lists,
                 src,
             )
+
+
+def test_list1_loopy_accepts_nonzero_offset_device_views(tmp_path):
+    """Nonzero-offset contiguous cl.array views match offset-zero buffers."""
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    q_order = 3
+    mesh = mg.MeshGen2D(q_order, 3, -0.5, 0.5, queue=queue)
+    _, _, tree, trav = mg.build_geometry_info(
+        ctx, queue, 2, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * 2)
+    )
+    with NearFieldInteractionTableManager(
+        str(tmp_path / "t.sqlite"), root_extent=1.0, progress_bar=False
+    ) as mgr:
+        tbl, _ = mgr.get_table(2, "Laplace", q_order, queue=queue)
+    knl = LaplaceKernel(2)
+    ef = DefaultExpansionFactory()
+    ti = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(ef.get_multipole_expansion_class(knl), knl),
+        partial(ef.get_local_expansion_class(knl), knl),
+        [knl],
+        exclude_self=True,
+    )
+    wr = FPNDExpansionWrangler(
+        ti, queue, trav, np.float64, lambda *_: 6, tbl, q_order,
+        list1_extra_kwargs={"list1_backend": "loopy"},
+    )
+    rng = np.random.default_rng(9)
+    raw = rng.standard_normal(tree.nsources)
+    padded = cla.to_device(queue, np.concatenate([[999.0], raw]))
+    sliced = padded[1:]
+    assert sliced.offset > 0
+    (p_ref,), _ = wr.eval_direct(
+        trav.target_boxes,
+        trav.neighbor_source_boxes_starts,
+        trav.neighbor_source_boxes_lists,
+        cla.to_device(queue, raw),
+    )
+    (p_view,), _ = wr.eval_direct(
+        trav.target_boxes,
+        trav.neighbor_source_boxes_starts,
+        trav.neighbor_source_boxes_lists,
+        sliced,
+    )
+    queue.finish()
+    np.testing.assert_allclose(p_view.get(queue), p_ref.get(queue), rtol=1e-14, atol=1e-14)

@@ -614,7 +614,7 @@ def _make_box_disp_mass_kernel(
         end
         """,
         [
-            lp.GlobalArg("mode_coefs", coef_dtype, shape=("n_pts",)),
+            lp.GlobalArg("mode_coefs", coef_dtype, shape=("n_pts",), offset=lp.auto),
             lp.GlobalArg("box_gather_idx", np.int64, shape=("n_active_boxes", n_q)),
             lp.GlobalArg("mode_nmlz0", nmlz_dtype, shape=(n_q,)),
             lp.GlobalArg("disp_source_factor", np.float64, shape=("n_active_boxes",)),
@@ -652,8 +652,8 @@ def _make_list1_canon_csr_kernel(
         ])
 
     common_args = [
-        lp.GlobalArg("mode_coefs", coef_dtype, shape=("n_pts",)),
-        lp.GlobalArg("result", res_dtype, shape=("n_pts",)),
+        lp.GlobalArg("mode_coefs", coef_dtype, shape=("n_pts",), offset=lp.auto),
+        lp.GlobalArg("result", res_dtype, shape=("n_pts",), offset=lp.auto),
         lp.GlobalArg("case_inv_perm", np.int32, shape=("n_cases", n_q)),
         lp.GlobalArg("case_fwd_perm", np.int32, shape=("n_cases", n_q)),
         lp.GlobalArg("box_gather_idx", np.int64, shape=("n_active_boxes", n_q)),
@@ -829,7 +829,10 @@ def _get_cached_executor(wrangler, ctx: cl.Context, key: tuple, build_fn):
 
 
 def _resolve_transform_kind(
-    queue: cl.CommandQueue, n_q: int, requested: str = "auto"
+    queue: cl.CommandQueue,
+    n_q: int,
+    requested: str = "auto",
+    work_itemsize: int = 16,
 ) -> str:
     """Choose ``'cpu'`` or ``'gpu'`` Loopy transform for *queue* and *n_q*."""
     if requested not in ("auto", "cpu", "gpu"):
@@ -838,6 +841,13 @@ def _resolve_transform_kind(
         )
     device = getattr(queue, "device", None)
     max_wg = int(getattr(device, "max_work_group_size", 256)) if device is not None else 256
+    if device is not None:
+        wi_sizes = getattr(device, "max_work_item_sizes", None)
+        if wi_sizes:
+            max_wg = min(max_wg, int(wi_sizes[0]))
+        local_mem = int(getattr(device, "local_mem_size", 0))
+        if local_mem > 0 and n_q * work_itemsize > local_mem:
+            max_wg = 0
     if requested == "gpu":
         return "gpu" if n_q <= max_wg else "cpu"
     if requested == "cpu":
@@ -885,7 +895,9 @@ def execute_list1_loopy(
         plan.target_ext_table_lev_dev is not None
         and plan.target_ext_scale_dev is not None
     )
-    transform_kind = _resolve_transform_kind(queue, n_q, transform)
+    transform_kind = _resolve_transform_kind(
+        queue, n_q, transform, work_itemsize=work_dtype.itemsize
+    )
     ctx = queue.context
 
     wait_for = list(getattr(mode_coefs_dev, "events", ())) + list(
@@ -920,53 +932,61 @@ def execute_list1_loopy(
         extra_kwargs["target_ext_table_lev"] = plan.target_ext_table_lev_dev
         extra_kwargs["target_ext_scale"] = plan.target_ext_scale_dev
 
-    main_key = (
-        "list1_canon_csr",
-        n_q,
-        coef_dtype.str,
-        mat_dtype.str,
-        res_dtype.str,
-        has_disp,
-        has_ext,
-        transform_kind,
-    )
-    main_exec = _get_cached_executor(
-        wrangler,
-        ctx,
-        main_key,
-        lambda: _make_list1_canon_csr_kernel(
-            n_q=n_q,
-            coef_dtype=coef_dtype,
-            mat_dtype=mat_dtype,
-            res_dtype=res_dtype,
-            has_disp=has_disp,
-            has_ext=has_ext,
-            transform_kind=transform_kind,
-        ),
-    )
+    def _run_main(kind: str):
+        main_key = (
+            "list1_canon_csr",
+            n_q,
+            coef_dtype.str,
+            mat_dtype.str,
+            res_dtype.str,
+            has_disp,
+            has_ext,
+            kind,
+        )
+        main_exec = _get_cached_executor(
+            wrangler,
+            ctx,
+            main_key,
+            lambda: _make_list1_canon_csr_kernel(
+                n_q=n_q,
+                coef_dtype=coef_dtype,
+                mat_dtype=mat_dtype,
+                res_dtype=res_dtype,
+                has_disp=has_disp,
+                has_ext=has_ext,
+                transform_kind=kind,
+            ),
+        )
+        mat_kw = (
+            {"canon_mats_T": orbit_dev.canon_mats_T_dev}
+            if kind == "gpu"
+            else {"canon_mats": orbit_dev.canon_mats_dev}
+        )
+        return main_exec(
+            queue,
+            mode_coefs=mode_coefs_dev,
+            result=out_pot_dev,
+            case_inv_perm=orbit_dev.case_inv_perm_dev,
+            case_fwd_perm=orbit_dev.case_fwd_perm_dev,
+            box_gather_idx=plan.box_gather_idx_dev,
+            target_gather_idx=plan.target_gather_idx_dev,
+            csr_starts=plan.csr_starts_dev,
+            pair_sbox=plan.pair_sbox_dev,
+            pair_mat_id=plan.pair_mat_id_dev,
+            pair_case=plan.pair_case_dev,
+            pair_scale=plan.pair_scale_dev,
+            wait_for=wait_for,
+            **mat_kw,
+            **extra_kwargs,
+        )
 
-    mat_kw = (
-        {"canon_mats_T": orbit_dev.canon_mats_T_dev}
-        if transform_kind == "gpu"
-        else {"canon_mats": orbit_dev.canon_mats_dev}
-    )
-    evt, _ = main_exec(
-        queue,
-        mode_coefs=mode_coefs_dev,
-        result=out_pot_dev,
-        case_inv_perm=orbit_dev.case_inv_perm_dev,
-        case_fwd_perm=orbit_dev.case_fwd_perm_dev,
-        box_gather_idx=plan.box_gather_idx_dev,
-        target_gather_idx=plan.target_gather_idx_dev,
-        csr_starts=plan.csr_starts_dev,
-        pair_sbox=plan.pair_sbox_dev,
-        pair_mat_id=plan.pair_mat_id_dev,
-        pair_case=plan.pair_case_dev,
-        pair_scale=plan.pair_scale_dev,
-        wait_for=wait_for,
-        **mat_kw,
-        **extra_kwargs,
-    )
+    try:
+        evt, _ = _run_main(transform_kind)
+    except cl.LogicError as exc:
+        if transform_kind == "gpu" and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
+            evt, _ = _run_main("cpu")
+        else:
+            raise
 
     if out_is_dev:
         if evt not in out_pot_dev.events:
