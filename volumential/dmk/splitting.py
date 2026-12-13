@@ -24,8 +24,7 @@ trapezoidal quadrature sizing of Dual-Space Multilevel Kernel-Splitting
   of period :math:`L_{\\mathrm{per}} = 3 b_\\ell`
   (:math:`h_{\\mathrm{pw}} = 2\\pi / (3 b_\\ell)`) eliminates aliasing on the
   entire colleague region :math:`[-2 b_\\ell, 2 b_\\ell]^d`.
-- At the root level, the smooth even taper window of
-  :func:`volumential.dmk.kernels._root_window_params` makes
+- At the root level, the smooth even taper window makes
   :math:`\\hat{G}_{\\mathrm{root}}(\\mathbf{k})` entire at
   :math:`\\mathbf{k} = \\mathbf{0}` with super-exponential spectral decay and
   period :math:`L_{\\mathrm{per,root}} = L_{\\mathrm{root}} + r_{\\mathrm{support}}`.
@@ -50,31 +49,12 @@ from volumential.dmk.kernels import (
 class DMKLevelSpec:
     """Fourier plane-wave and Gaussian-scale specification for one DMK level.
 
-    Attributes
-    ----------
-    level:
-        Tree level index (``0 .. nlevels - 1`` for difference levels, or
-        ``-1`` for the root coarse level).
-    box_extent:
-        Side length :math:`b_\\ell` of boxes at this level.
-    sigma_fine:
-        Finer Gaussian splitting scale :math:`\\sigma_f` (equals
-        ``sigma_root`` for the root level).
-    sigma_coarse:
-        Coarser Gaussian splitting scale :math:`\\sigma_c = 2 \\sigma_f`
-        (equals ``math.inf`` for the root level).
-    n_pw:
-        Number of 1D plane-wave quadrature nodes (always odd and symmetric
-        around ``0``).
-    k_max:
-        Maximum 1D Fourier frequency ``k_1d[-1] = ((n_pw - 1) // 2) * h_pw``.
-    h_pw:
-        Uniform 1D Fourier grid spacing :math:`h_{\\mathrm{pw}}`.
-    k_1d:
-        1D Fourier nodes of shape ``(n_pw,)``.
-    w_1d:
-        1D trapezoidal quadrature weights of shape ``(n_pw,)`` (constant
-        ``h_pw``).
+    Holds the tree ``level`` index (``0 .. nlevels - 1`` for difference levels
+    or ``-1`` for the root level), ``box_extent`` :math:`b_\\ell`, Gaussian
+    splitting widths ``sigma_fine`` and ``sigma_coarse``, symmetric odd-length
+    plane-wave grid size ``n_pw``, maximum frequency ``k_max``, uniform grid
+    spacing ``h_pw``, 1D Fourier nodes ``k_1d``, and trapezoidal weights
+    ``w_1d``.
     """
 
     level: int
@@ -92,27 +72,10 @@ class DMKLevelSpec:
 class DMKPlanSpec:
     """Complete multilevel DMK kernel-splitting plan across all tree levels.
 
-    Attributes
-    ----------
-    dim:
-        Spatial dimension (2 or 3).
-    root_extent:
-        Side length :math:`L_{\\mathrm{root}}` of the root box.
-    nlevels:
-        Number of multilevel difference levels ``0 .. nlevels - 1``.
-    eps:
-        Requested kernel-splitting accuracy tolerance.
-    sigma_leaf:
-        Finest (leaf) Gaussian splitting width :math:`\\sigma_{\\mathrm{leaf}}`.
-    sigma_root:
-        Coarsest (root) Gaussian splitting width
-        :math:`\\sigma_{\\mathrm{root}} = 2^L \\sigma_{\\mathrm{leaf}}`.
-    root_level:
-        Plane-wave specification for the smooth root kernel
-        :math:`G_{\\mathrm{root}}`.
-    diff_levels:
-        Tuple of :class:`DMKLevelSpec` objects for difference levels
-        ``0 .. nlevels - 1``.
+    Stores spatial dimension ``dim``, ``root_extent``, number of difference
+    levels ``nlevels``, accuracy tolerance ``eps``, leaf/root Gaussian widths
+    ``sigma_leaf`` and ``sigma_root``, the smooth ``root_level`` specification,
+    and the tuple of per-level ``diff_levels``.
     """
 
     dim: int
