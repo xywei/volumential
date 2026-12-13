@@ -266,6 +266,22 @@ def test_eval_sym_coeff_handles_pymbolic_sympy_and_spatial_constant():
         sym.Symbol("_spatial_constant_lam") ** 2, {"lam": 2.5}
     ) == pytest.approx(6.25)
 
+    # Also cover symengine-style objects where complex(expr) raises RuntimeError.
+    class _FakeSym:
+        name = "k"
+
+    class _SymEngineLike:
+        free_symbols = {_FakeSym()}
+
+        def __complex__(self):
+            raise RuntimeError("Symbol cannot be evaluated.")
+
+        def subs(self, mapping):
+            val = next(iter(mapping.values()))
+            return -(val**2)
+
+    assert sgf._eval_sym_coeff(_SymEngineLike(), {"k": 3.0}) == pytest.approx(-9.0)
+
 
 def test_list1_csr_shares_compiled_executor_across_runtime_shapes(monkeypatch):
     """NearFieldFromCSR instances differing only in runtime sizes share one compiled executor."""

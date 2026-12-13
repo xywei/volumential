@@ -70,10 +70,11 @@ def _eval_sym_coeff(expr: Any, subs_map: dict[str, Any]) -> complex:
                 ctx.setdefault(f"_spatial_constant_{k}", v)
         return complex(pymbolic_evaluate(expr, ctx))
 
-    try:
-        return complex(expr)
-    except TypeError:
-        pass
+    if not getattr(expr, "free_symbols", None):
+        try:
+            return complex(expr)
+        except (TypeError, RuntimeError):
+            pass
 
     subbed = expr
     if subs_map and hasattr(expr, "subs"):
@@ -95,8 +96,8 @@ def _eval_sym_coeff(expr: Any, subs_map: dict[str, Any]) -> complex:
         subbed = expr.subs(sym_subs)
     try:
         return complex(subbed)
-    except TypeError:
-        return complex(subbed.evalf())
+    except (TypeError, RuntimeError):
+        return complex(subbed.evalf() if hasattr(subbed, "evalf") else subbed.n())
 
 
 def _numeric_projection_matrix(
