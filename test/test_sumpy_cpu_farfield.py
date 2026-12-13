@@ -41,6 +41,8 @@ def _run_five_stages(wr, trav, sw, queue):
         trav.from_sep_siblings_lists,
         mp,
     )
+    # Snapshot M2L output on host before refine_locals mutates loc in place.
+    loc_m2l_h = loc.get(queue).copy()
     loc2, _ = wr.refine_locals(
         trav.level_start_target_or_target_parent_box_nrs,
         trav.target_or_target_parent_boxes,
@@ -48,7 +50,7 @@ def _run_five_stages(wr, trav, sw, queue):
     )
     pot, _ = wr.eval_locals(trav.level_start_target_box_nrs, trav.target_boxes, loc2)
     queue.finish()
-    return mp.get(queue), loc.get(queue), loc2.get(queue), [p.get(queue) for p in pot]
+    return mp.get(queue), loc_m2l_h, loc2.get(queue), [p.get(queue) for p in pot]
 
 
 @pytest.mark.parametrize(
@@ -113,6 +115,30 @@ def test_cpu_algebraic_farfield_matches_sumpy(
     rng = np.random.default_rng(123)
     w = cla.to_device(queue, rng.normal(size=tree.nsources).astype(dtype))
 
+    import volumential.wranglers.sumpy_gemm_farfield as sgf
+
+    fast_hits: dict[str, int] = {}
+
+    def _spy(name: str):
+        orig = getattr(sgf, name)
+
+        def _wrapped(*args, **kwargs):
+            res = orig(*args, **kwargs)
+            if res is not None:
+                fast_hits[name] = fast_hits.get(name, 0) + 1
+            return res
+
+        monkeypatch.setattr(sgf, name, _wrapped)
+
+    for fn_name in (
+        "form_multipoles_gemm",
+        "coarsen_multipoles_gemm",
+        "multipole_to_local_cpu_fft",
+        "refine_locals_gemm",
+        "eval_locals_gemm",
+    ):
+        _spy(fn_name)
+
     monkeypatch.setenv("VOLUMENTIAL_SUMPY_CPU_FAST", "1")
     wr_fast = ti.get_wrangler(
         queue, trav, dtype, lambda k, ka, t, lev: p_ord,
@@ -120,6 +146,14 @@ def test_cpu_algebraic_farfield_matches_sumpy(
     )
     sw = obj_array_1d([wr_fast.reorder_sources(w)])
     mp_f, loc_f, loc2_f, pots_f = _run_five_stages(wr_fast, trav, sw, queue)
+    for fn_name in (
+        "form_multipoles_gemm",
+        "coarsen_multipoles_gemm",
+        "multipole_to_local_cpu_fft",
+        "refine_locals_gemm",
+        "eval_locals_gemm",
+    ):
+        assert fast_hits.get(fn_name, 0) >= 1, f"expected fast stage {fn_name} to execute"
 
     monkeypatch.setenv("VOLUMENTIAL_SUMPY_CPU_FAST", "0")
     wr_ref = ti.get_wrangler(
@@ -134,6 +168,90 @@ def test_cpu_algebraic_farfield_matches_sumpy(
     for i, (pf, pr) in enumerate(zip(pots_f, pots_r, strict=True)):
         rel = np.linalg.norm(pf - pr) / max(np.linalg.norm(pr), 1e-300)
         assert rel < 1e-12, f"L2P[{i}] rel_err={rel:.3e}"
+
+
+def test_cpu_m2l_both_numpy_and_opencl_branches_match_sumpy(fp64_queue, monkeypatch):
+    """Both host-NumPy and OpenCL M2L pointwise accumulation branches match Sumpy."""
+    if not (fp64_queue.device.type & cl.device_type.CPU):
+        pytest.skip("CPU algebraic far-field path applies to CPU OpenCL devices")
+
+    import volumential.wranglers.sumpy_gemm_farfield as sgf
+
+    ctx, queue = fp64_queue.context, fp64_queue
+    dim, q_order, nlev, p_ord = 2, 3, 4, 6
+    mesh = mg.MeshGen2D(q_order, nlev, -0.5, 0.5, queue=queue)
+    _, _, tree, trav = mg.build_geometry_info(
+        ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim)
+    )
+    knls = [LaplaceKernel(2)]
+    fake_tbl = {repr(knls[0]): [SimpleNamespace(source_box_extent=1.0, quad_order=q_order, is_built=True)]}
+    efac = DefaultExpansionFactory()
+    ti = FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        partial(efac.get_multipole_expansion_class(knls[0]), knls[0]),
+        partial(efac.get_local_expansion_class(knls[0]), knls[0]),
+        knls,
+    )
+    rng = np.random.default_rng(7)
+    w = cla.to_device(queue, rng.normal(size=tree.nsources).astype(np.float64))
+
+    monkeypatch.setenv("VOLUMENTIAL_SUMPY_CPU_FAST", "0")
+    wr_ref = ti.get_wrangler(
+        queue, trav, np.float64, lambda k, ka, t, lev: p_ord,
+        near_field_table=fake_tbl, quad_order=q_order,
+    )
+    sw = obj_array_1d([wr_ref.reorder_sources(w)])
+    _, loc_ref, _, _ = _run_five_stages(wr_ref, trav, sw, queue)
+
+    cl_calls = []
+    orig_get_knl = sgf._get_m2l_pointwise_kernel
+
+    def _counting_knl(wrangler):
+        cl_calls.append(wrangler)
+        return orig_get_knl(wrangler)
+
+    monkeypatch.setattr(sgf, "_get_m2l_pointwise_kernel", _counting_knl)
+    monkeypatch.setenv("VOLUMENTIAL_SUMPY_CPU_FAST", "1")
+
+    # Force host-NumPy branch
+    monkeypatch.setattr(sgf, "_M2L_OPENCL_WORK_THRESHOLD", 10**18)
+    wr_np = ti.get_wrangler(
+        queue, trav, np.float64, lambda k, ka, t, lev: p_ord,
+        near_field_table=fake_tbl, quad_order=q_order,
+    )
+    _, loc_np, _, _ = _run_five_stages(wr_np, trav, sw, queue)
+    assert len(cl_calls) == 0
+    assert np.linalg.norm(loc_np - loc_ref) / np.linalg.norm(loc_ref) < 1e-13
+
+    # Force OpenCL C pointwise branch
+    monkeypatch.setattr(sgf, "_M2L_OPENCL_WORK_THRESHOLD", 0)
+    wr_cl = ti.get_wrangler(
+        queue, trav, np.float64, lambda k, ka, t, lev: p_ord,
+        near_field_table=fake_tbl, quad_order=q_order,
+    )
+    _, loc_cl, _, _ = _run_five_stages(wr_cl, trav, sw, queue)
+    assert len(cl_calls) >= 1
+    assert np.linalg.norm(loc_cl - loc_ref) / np.linalg.norm(loc_ref) < 1e-13
+
+
+def test_custom_volume_taylor_subclass_falls_back_to_sumpy():
+    """Custom VolumeTaylor subclasses are excluded from stock algebraic builders."""
+    from sumpy.expansion.local import VolumeTaylorLocalExpansion
+    from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansion
+
+    import volumential.wranglers.sumpy_gemm_farfield as sgf
+
+    class _CustomMpole(VolumeTaylorMultipoleExpansion):
+        pass
+
+    class _CustomLocal(VolumeTaylorLocalExpansion):
+        pass
+
+    knl = LaplaceKernel(2)
+    assert sgf._is_stock_volume_taylor_mpole(VolumeTaylorMultipoleExpansion(knl, order=4))
+    assert not sgf._is_stock_volume_taylor_mpole(_CustomMpole(knl, order=4))
+    assert sgf._is_stock_volume_taylor_local(VolumeTaylorLocalExpansion(knl, order=4))
+    assert not sgf._is_stock_volume_taylor_local(_CustomLocal(knl, order=4))
 
 
 def test_list1_csr_shares_compiled_executor_across_runtime_shapes(monkeypatch):

@@ -559,14 +559,16 @@ class FPNDSumpyExpansionWrangler(
 
     # {{{ downward pass of fmm
 
-    def run_opencl_fft(self, actx, input_vec, inverse, wait_for):
-        """Run FFT via multi-threaded ``scipy.fft`` on CPU when Sumpy uses Loopy FFT."""
+    def run_opencl_fft(self, actx, input_vec, inverse=False, wait_for=None):
+        """Run FFT via multi-threaded ``scipy.fft`` on CPU unless ``pyvkfft`` is requested."""
         from volumential.wranglers.sumpy_gemm_farfield import run_cpu_fft_if_eligible
 
-        res = run_cpu_fft_if_eligible(self, input_vec, inverse)
+        res = run_cpu_fft_if_eligible(self, input_vec, inverse, wait_for=wait_for)
         if res is not None:
             return res
-        return SumpyExpansionWrangler.run_opencl_fft(self, actx, input_vec, inverse, wait_for)
+        return SumpyExpansionWrangler.run_opencl_fft(
+            self, actx, input_vec, inverse=inverse, wait_for=wait_for
+        )
 
     def multipole_to_local(
         self,

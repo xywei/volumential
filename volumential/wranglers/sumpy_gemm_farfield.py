@@ -23,7 +23,6 @@ import math
 import os
 from functools import lru_cache
 from typing import Any
-from weakref import WeakKeyDictionary
 
 import numpy as np
 import pyopencl as cl
@@ -302,14 +301,39 @@ def _level_slice_host(
 # {{{ P2M: zero-codegen algebraic BLAS GEMM
 
 
+def _is_stock_volume_taylor_mpole(expn) -> bool:
+    """Return True iff *expn* is a stock Sumpy VolumeTaylor multipole class."""
+    from sumpy.expansion.multipole import (
+        LinearPDEConformingVolumeTaylorMultipoleExpansion,
+        VolumeTaylorMultipoleExpansion,
+    )
+
+    return type(expn) in (
+        VolumeTaylorMultipoleExpansion,
+        LinearPDEConformingVolumeTaylorMultipoleExpansion,
+    )
+
+
+def _is_stock_volume_taylor_local(expn) -> bool:
+    """Return True iff *expn* is a stock Sumpy VolumeTaylor local class."""
+    from sumpy.expansion.local import (
+        LinearPDEConformingVolumeTaylorLocalExpansion,
+        VolumeTaylorLocalExpansion,
+    )
+
+    return type(expn) in (
+        VolumeTaylorLocalExpansion,
+        LinearPDEConformingVolumeTaylorLocalExpansion,
+    )
+
+
 def _build_algebraic_p2m_matrix(wrangler, lev: int, ref_offsets: np.ndarray) -> np.ndarray | None:
     """Build ``(n_pts, n_mpole_coefs)`` P2M matrix directly without Sumpy codegen."""
-    from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansionBase
     from sumpy.kernel import KernelWrapper
 
     order = wrangler.level_orders[lev]
     mpole_expn = wrangler.tree_indep.multipole_expansion(order)
-    if not isinstance(mpole_expn, VolumeTaylorMultipoleExpansionBase):
+    if not _is_stock_volume_taylor_mpole(mpole_expn):
         return None
     src_kernels = getattr(wrangler.tree_indep, "expansion_source_kernels", None)
     if src_kernels is None or len(src_kernels) != 1 or isinstance(src_kernels[0], KernelWrapper):
@@ -451,11 +475,9 @@ def _build_m2m_matrix(
     ``dvec = tgt_center - src_center`` using separable 1D shifts on the
     multi-index tensor grid (zero symbolic codegen).
     """
-    from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansionBase
-
     if not (
-        isinstance(src_expn, VolumeTaylorMultipoleExpansionBase)
-        and isinstance(tgt_expn, VolumeTaylorMultipoleExpansionBase)
+        _is_stock_volume_taylor_mpole(src_expn)
+        and _is_stock_volume_taylor_mpole(tgt_expn)
     ):
         return None
 
@@ -517,11 +539,9 @@ def _build_l2l_matrix(
     Matches ``VolumeTaylorLocalExpansionBase.translate_from`` with
     ``dvec = tgt_center - src_center`` using separable 1D shifts (zero codegen).
     """
-    from sumpy.expansion.local import VolumeTaylorLocalExpansionBase
-
     if not (
-        isinstance(src_expn, VolumeTaylorLocalExpansionBase)
-        and isinstance(tgt_expn, VolumeTaylorLocalExpansionBase)
+        _is_stock_volume_taylor_local(src_expn)
+        and _is_stock_volume_taylor_local(tgt_expn)
     ):
         return None
 
@@ -591,7 +611,6 @@ def coarsen_multipoles_gemm(
     """Evaluate Sumpy M2M via octant-batched BLAS GEMMs, or return ``None`` to fall back."""
     if not _cpu_fast_enabled(wrangler):
         return None
-    from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansionBase
 
     q = wrangler.queue
     tree = wrangler.tree
@@ -622,8 +641,8 @@ def coarsen_multipoles_gemm(
             src_expn = wrangler.tree_indep.multipole_expansion(wrangler.level_orders[source_level])
             tgt_expn = wrangler.tree_indep.multipole_expansion(wrangler.level_orders[target_level])
             if not (
-                isinstance(src_expn, VolumeTaylorMultipoleExpansionBase)
-                and isinstance(tgt_expn, VolumeTaylorMultipoleExpansionBase)
+                _is_stock_volume_taylor_mpole(src_expn)
+                and _is_stock_volume_taylor_mpole(tgt_expn)
             ):
                 plan_cache[key] = False
                 return None
@@ -677,7 +696,6 @@ def refine_locals_gemm(
     """Evaluate Sumpy L2L via octant-batched BLAS GEMMs, or return ``None`` to fall back."""
     if not _cpu_fast_enabled(wrangler):
         return None
-    from sumpy.expansion.local import VolumeTaylorLocalExpansionBase
 
     q = wrangler.queue
     tree = wrangler.tree
@@ -707,8 +725,8 @@ def refine_locals_gemm(
             src_expn = wrangler.tree_indep.local_expansion(wrangler.level_orders[source_lev])
             tgt_expn = wrangler.tree_indep.local_expansion(wrangler.level_orders[target_lev])
             if not (
-                isinstance(src_expn, VolumeTaylorLocalExpansionBase)
-                and isinstance(tgt_expn, VolumeTaylorLocalExpansionBase)
+                _is_stock_volume_taylor_local(src_expn)
+                and _is_stock_volume_taylor_local(tgt_expn)
             ):
                 plan_cache[key] = False
                 return None
@@ -760,11 +778,9 @@ def _build_algebraic_l2p_matrices(
     wrangler, lev: int, ref_offsets: np.ndarray
 ) -> list[np.ndarray] | None:
     """Build ``(n_local_coefs, n_pts)`` L2P matrix per target kernel without Sumpy codegen."""
-    from sumpy.expansion.local import VolumeTaylorLocalExpansionBase
-
     order = wrangler.level_orders[lev]
     local_expn = wrangler.tree_indep.local_expansion(order)
-    if not isinstance(local_expn, VolumeTaylorLocalExpansionBase):
+    if not _is_stock_volume_taylor_local(local_expn):
         return None
 
     rscale = float(wrangler.level_to_rscale(lev))
@@ -891,7 +907,7 @@ def _cpu_fft_workers() -> int:
     return -1
 
 
-def run_cpu_fft_if_eligible(wrangler, input_vec, inverse: bool):
+def run_cpu_fft_if_eligible(wrangler, input_vec, inverse: bool, wait_for=None):
     """Run ``scipy.fft`` on CPU OpenCL devices unless ``pyvkfft`` is requested."""
     if not _cpu_fast_enabled(wrangler):
         return None
@@ -901,6 +917,8 @@ def run_cpu_fft_if_eligible(wrangler, input_vec, inverse: bool):
     import scipy.fft
 
     q = wrangler.queue
+    if wait_for:
+        cl.wait_for_events(list(wait_for))
     arr_h = input_vec.get(q)
     workers = _cpu_fft_workers()
     if inverse:
@@ -944,18 +962,17 @@ __kernel void m2l_pointwise_c128(
 }
 """
 
-_M2L_POINTWISE_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 # Pair * frequency threshold above which the multi-core OpenCL C kernel beats host NumPy.
 _M2L_OPENCL_WORK_THRESHOLD = 200_000
 
 
-def _get_m2l_pointwise_kernel(ctx: cl.Context):
+def _get_m2l_pointwise_kernel(wrangler):
     """Return the cached shape-agnostic complex128 pointwise M2L OpenCL kernel."""
-    knl = _M2L_POINTWISE_CACHE.get(ctx)
+    knl = getattr(wrangler.tree_indep, "_m2l_pointwise_kernel", None)
     if knl is None:
-        prg = cl.Program(ctx, _M2L_POINTWISE_CL_SRC).build()
+        prg = cl.Program(wrangler.queue.context, _M2L_POINTWISE_CL_SRC).build()
         knl = prg.m2l_pointwise_c128
-        _M2L_POINTWISE_CACHE[ctx] = knl
+        wrangler.tree_indep._m2l_pointwise_kernel = knl
     return knl
 
 
@@ -994,7 +1011,7 @@ def multipole_to_local_cpu_fft(
     from sumpy.expansion.m2l import VolumeTaylorM2LWithFFT
 
     m2l_tr = wrangler.tree_indep.m2l_translation
-    if not (isinstance(m2l_tr, VolumeTaylorM2LWithFFT) and wrangler.supports_translation_classes):
+    if not (type(m2l_tr) is VolumeTaylorM2LWithFFT and wrangler.supports_translation_classes):
         return None
 
     import scipy.fft
@@ -1044,6 +1061,12 @@ def multipole_to_local_cpu_fft(
             order = wrangler.level_orders[lev]
             src_expn = wrangler.tree_indep.multipole_expansion(order)
             tgt_expn = wrangler.tree_indep.local_expansion(order)
+            if not (
+                _is_stock_volume_taylor_mpole(src_expn)
+                and _is_stock_volume_taylor_local(tgt_expn)
+            ):
+                plan_cache[key] = False
+                return None
             n_circ, src_circ_idx, tgt_rev_idx, tgt_degs = _m2l_fft_index_maps(
                 m2l_tr, tgt_expn, src_expn
             )
@@ -1088,6 +1111,8 @@ def multipole_to_local_cpu_fft(
                 csr_tboxes, csr_starts, csr_sboxes, csr_cids,
             ))
         plan_cache[key] = level_plans
+    elif level_plans is False:
+        return None
 
     local_exps = wrangler.local_expansion_zeros(actx)
     if not level_plans:
@@ -1160,7 +1185,7 @@ def multipole_to_local_cpu_fft(
             t_loc_d, st_d, s_loc_d, cid_d, tr_d = cl_entry
             mp_d = cla.to_device(q, np.ascontiguousarray(mpole_fft, dtype=np.complex128))
             work_d = cla.zeros(q, (n_tgt_boxes, n_freq), dtype=np.complex128)
-            knl = _get_m2l_pointwise_kernel(q.context)
+            knl = _get_m2l_pointwise_kernel(wrangler)
             n_tb = int(len(csr_tboxes))
             g0 = ((n_freq + 63) // 64) * 64
             knl(

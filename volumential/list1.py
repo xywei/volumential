@@ -13,6 +13,7 @@ scaling policy; :class:`NearFieldFromCSR` generates and runs the kernel.
 """
 
 import logging
+import weakref
 from dataclasses import dataclass, fields
 from weakref import WeakKeyDictionary
 
@@ -187,12 +188,17 @@ class NearFieldEvalBase(KernelCacheWrapper):
         if ctx_cache is not None:
             shared = ctx_cache.get(cache_key)
             if shared is not None and shared[0] == knl:
-                self._executors[context] = (knl, shared[1])
-                return shared[1]
+                shared_exec = shared[1]()
+                if shared_exec is not None:
+                    self._executors[context] = (knl, shared_exec)
+                    return shared_exec
 
         knl_exec = knl.executor(context)
         if ctx_cache is not None:
-            ctx_cache[cache_key] = (knl, knl_exec)
+            try:
+                ctx_cache[cache_key] = (knl, weakref.ref(knl_exec))
+            except TypeError:
+                pass
         self._executors[context] = (knl, knl_exec)
         return knl_exec
 
