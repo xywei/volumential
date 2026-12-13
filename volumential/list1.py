@@ -14,6 +14,7 @@ scaling policy; :class:`NearFieldFromCSR` generates and runs the kernel.
 
 import logging
 from dataclasses import dataclass, fields
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -25,6 +26,10 @@ from volumential.wranglers.box_layout import _array_layout_cache_token
 
 
 logger = logging.getLogger(__name__)
+
+# Process-wide compiled executor cache keyed by cl.Context -> (cache_key -> (knl, exec))
+# so multiple NearFieldFromCSR instances sharing a generated kernel never re-JIT.
+_LIST1_EXECUTOR_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
 
 CASE_ENCODING_BIAS_DEFAULT = 1.0e-10
@@ -160,16 +165,36 @@ class NearFieldEvalBase(KernelCacheWrapper):
         self._executors = {}
 
     def _get_executor(self, knl, context):
-        """Return the executor of *knl* for *context*, kept across calls.
+        """Return the executor of *knl* for *context*, shared across instances.
 
-        loopy's executor holds the compiled program, so making a new one per
-        call generates and builds the program again.
+        loopy's executor holds the compiled program, so sharing it by
+        ``(self.get_cache_key(), context)`` avoids regenerating and re-JITting
+        the OpenCL binary across evaluators that differ only in runtime sizes.
         """
         cached = self._executors.get(context)
-        if cached is None or cached[0] is not knl:
-            cached = (knl, knl.executor(context))
-            self._executors[context] = cached
-        return cached[1]
+        if cached is not None and cached[0] is knl:
+            return cached[1]
+
+        try:
+            ctx_cache = _LIST1_EXECUTOR_CACHE.get(context)
+            if ctx_cache is None:
+                ctx_cache = {}
+                _LIST1_EXECUTOR_CACHE[context] = ctx_cache
+        except TypeError:
+            ctx_cache = None
+
+        cache_key = self.get_cache_key()
+        if ctx_cache is not None:
+            shared = ctx_cache.get(cache_key)
+            if shared is not None and shared[0] == knl:
+                self._executors[context] = (knl, shared[1])
+                return shared[1]
+
+        knl_exec = knl.executor(context)
+        if ctx_cache is not None:
+            ctx_cache[cache_key] = (knl, knl_exec)
+        self._executors[context] = (knl, knl_exec)
+        return knl_exec
 
     def get_cache_key(self) -> tuple:
         """Return the loopy kernel cache key for this evaluator."""
@@ -829,7 +854,6 @@ class NearFieldFromCSR(NearFieldEvalBase):
             "complex_kernel=" + str(self.integral_kernel.is_complex_valued),
             f"potential_kind={self.potential_kind:d}",
             "reconstruction_kind=" + self.reconstruction_kind,
-            f"n_arithmetic_case_orbits={self.n_arithmetic_case_orbits:d}",
             f"list1_target_batch_size={self._target_batch_size():d}",
             "infer_scaling=" + str(self.extra_kwargs["infer_kernel_scaling"]),
             "case_encoding_bias=" + repr(self.extra_kwargs["case_encoding_bias"]),

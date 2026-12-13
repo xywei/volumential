@@ -463,12 +463,17 @@ class FPNDSumpyExpansionWrangler(
         mpoles: FMMArray,
     ) -> StageResult:
         """M2M: accumulate child multipole expansions into their parents."""
-        return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.coarsen_multipoles,
-            level_start_source_parent_box_nrs,
-            source_parent_boxes,
-            mpoles,
+        from volumential.wranglers.sumpy_gemm_farfield import coarsen_multipoles_gemm
+
+        timing_start = self._start_stage_timing()
+        res = coarsen_multipoles_gemm(
+            self, level_start_source_parent_box_nrs, source_parent_boxes, mpoles
         )
+        if res is None:
+            res = SumpyExpansionWrangler.coarsen_multipoles(
+                self, self._actx, level_start_source_parent_box_nrs, source_parent_boxes, mpoles
+            )
+        return res, self._stage_timing(timing_start)
 
     # }}} End formation & coarsening of multipoles
 
@@ -554,6 +559,15 @@ class FPNDSumpyExpansionWrangler(
 
     # {{{ downward pass of fmm
 
+    def run_opencl_fft(self, actx, input_vec, inverse, wait_for):
+        """Run FFT via multi-threaded ``scipy.fft`` on CPU when Sumpy uses Loopy FFT."""
+        from volumential.wranglers.sumpy_gemm_farfield import run_cpu_fft_if_eligible
+
+        res = run_cpu_fft_if_eligible(self, input_vec, inverse)
+        if res is not None:
+            return res
+        return SumpyExpansionWrangler.run_opencl_fft(self, actx, input_vec, inverse, wait_for)
+
     def multipole_to_local(
         self,
         level_start_target_box_nrs: BoxIndexArray,
@@ -563,10 +577,28 @@ class FPNDSumpyExpansionWrangler(
         mpole_exps: FMMArray,
     ) -> StageResult:
         """M2L: translate list-2 multipole expansions into local expansions."""
-        return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.multipole_to_local,
-            level_start_target_box_nrs, target_boxes, src_box_starts, src_box_lists, mpole_exps,
+        from volumential.wranglers.sumpy_gemm_farfield import multipole_to_local_cpu_fft
+
+        timing_start = self._start_stage_timing()
+        res = multipole_to_local_cpu_fft(
+            self,
+            level_start_target_box_nrs,
+            target_boxes,
+            src_box_starts,
+            src_box_lists,
+            mpole_exps,
         )
+        if res is None:
+            res = SumpyExpansionWrangler.multipole_to_local(
+                self,
+                self._actx,
+                level_start_target_box_nrs,
+                target_boxes,
+                src_box_starts,
+                src_box_lists,
+                mpole_exps,
+            )
+        return res, self._stage_timing(timing_start)
 
     def eval_multipoles(
         self,
@@ -712,12 +744,24 @@ class FPNDSumpyExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2L: push each parent's local expansion down to its children."""
-        return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.refine_locals,
+        from volumential.wranglers.sumpy_gemm_farfield import refine_locals_gemm
+
+        timing_start = self._start_stage_timing()
+        res = refine_locals_gemm(
+            self,
             level_start_target_or_target_parent_box_nrs,
             target_or_target_parent_boxes,
             local_exps,
         )
+        if res is None:
+            res = SumpyExpansionWrangler.refine_locals(
+                self,
+                self._actx,
+                level_start_target_or_target_parent_box_nrs,
+                target_or_target_parent_boxes,
+                local_exps,
+            )
+        return res, self._stage_timing(timing_start)
 
     def eval_locals(
         self,
@@ -726,10 +770,17 @@ class FPNDSumpyExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2P: evaluate local expansions at the targets."""
-        return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.eval_locals,
-            level_start_target_box_nrs, target_boxes, local_exps,
+        from volumential.wranglers.sumpy_gemm_farfield import eval_locals_gemm
+
+        timing_start = self._start_stage_timing()
+        res = eval_locals_gemm(
+            self, level_start_target_box_nrs, target_boxes, local_exps
         )
+        if res is None:
+            res = SumpyExpansionWrangler.eval_locals(
+                self, self._actx, level_start_target_box_nrs, target_boxes, local_exps
+            )
+        return res, self._stage_timing(timing_start)
 
     def eval_direct_p2p(
         self,
