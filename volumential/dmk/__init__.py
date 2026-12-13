@@ -27,6 +27,10 @@ from volumential.dmk.splitting import (
     DMKPlanSpec,
     select_dmk_parameters,
 )
+from volumential.dmk.volume_list1 import (
+    VolumeDMKList1Evaluator,
+    make_volume_dmk_solver,
+)
 
 
 __all__ = [
@@ -39,8 +43,10 @@ __all__ = [
     "LaplaceDMKKernel",
     "MaxwellDMKKernel",
     "StokesDMKKernel",
+    "VolumeDMKList1Evaluator",
     "YukawaDMKKernel",
     "contract_axis",
+    "make_volume_dmk_solver",
     "pw_colleague_translate",
     "select_dmk_parameters",
     "tensor_contract_nd",

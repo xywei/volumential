@@ -57,6 +57,7 @@ class GroupedOrbitMatrices:
     n_q_points: int
     n_tables: int
     dim: int
+    canon_cases: np.ndarray | None = None  # (n_orbits,) int32
 
 
 @dataclass(frozen=True)
@@ -319,6 +320,7 @@ def build_grouped_orbit_matrices(
         n_q_points=n_q,
         n_tables=int(table_data_combined.shape[0]),
         dim=dim,
+        canon_cases=np.ascontiguousarray(canon_cases, dtype=np.int32),
     )
 
 
@@ -637,6 +639,7 @@ def _make_list1_canon_csr_kernel(
     has_disp: bool,
     has_ext: bool,
     transform_kind: str,
+    accumulate: bool = False,
 ) -> lp.TranslationUnit:
     """Build portable Loopy canonical-orbit CSR List 1 kernel with CPU or GPU transforms."""
     work_dtype = np.result_type(coef_dtype, mat_dtype)
@@ -679,6 +682,8 @@ def _make_list1_canon_csr_kernel(
                 f"({val_expr}) + mode_coefs[target_gather_idx[ti, t]] "
                 "* ext_nmlz[target_ext_table_lev[ti], t] * target_ext_scale[ti]"
             )
+        if accumulate:
+            val_expr = f"result[target_gather_idx[ti, t]] + ({val_expr})"
         store_deps = "init_acc:fma"
         if has_disp:
             store_deps += ":init_disp:upd_disp"
@@ -732,6 +737,8 @@ def _make_list1_canon_csr_kernel(
             f"({val_expr}) + mode_coefs[target_gather_idx[ti, t2]] "
             "* ext_nmlz[target_ext_table_lev[ti], t2] * target_ext_scale[ti]"
         )
+    if accumulate:
+        val_expr = f"result[target_gather_idx[ti, t2]] + ({val_expr})"
     store_deps = "init_acc:accum"
     if has_disp:
         store_deps += ":init_disp:upd_disp"
@@ -868,6 +875,7 @@ def execute_list1_loopy(
     mode_coefs,
     out_pot,
     transform: str = "auto",
+    accumulate: bool = False,
 ) -> tuple[Any, cl.Event]:
     """Execute List 1 near-field evaluation on device via transformed Loopy kernels."""
     if plan.n_tboxes == 0:
@@ -941,6 +949,7 @@ def execute_list1_loopy(
             res_dtype.str,
             has_disp,
             has_ext,
+            accumulate,
             kind,
         )
         main_exec = _get_cached_executor(
@@ -955,6 +964,7 @@ def execute_list1_loopy(
                 has_disp=has_disp,
                 has_ext=has_ext,
                 transform_kind=kind,
+                accumulate=accumulate,
             ),
         )
         mat_kw = (

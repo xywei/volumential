@@ -1452,7 +1452,12 @@ class DMKBoxTreeSolver:
                     c_q = charges_tree_dev.with_queue(queue)
                     for ch in range(self.n_in):
                         weighted_dev[ch] = c_q[ch] * w_1d
-                self.local_evaluator(self, weighted_dev, out_pot_tree_dev, queue)
+                prev_tf = getattr(self, "_active_transform", None)
+                self._active_transform = tf
+                try:
+                    self.local_evaluator(self, weighted_dev, out_pot_tree_dev, queue)
+                finally:
+                    self._active_transform = prev_tf
             else:
                 evt.wait()
                 q_host = charges_tree_dev.get(queue=queue)
