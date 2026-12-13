@@ -44,14 +44,14 @@ parameterized kernels (Helmholtz and Yukawa), assemble per-level tables with
 {func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
 (see {doc}`windowed-rke-tables` and {doc}`table-build-routing`).
 
-On CPU devices, both wranglers default (`list1_backend="auto"`) to the tiled
-canonical-orbit BLAS Level-3 GEMM List 1 evaluator
-({mod}`volumential.wranglers.list1_gemm`), which groups interactions by
-canonical orbit and runs up to an order of magnitude faster than OpenCL CSR on
-CPU. The `sumpy` wrangler also accelerates CPU P2M via batched BLAS GEMM
-({mod}`volumential.wranglers.sumpy_gemm_farfield`). On GPUs, `list1_backend="auto"`
-selects the OpenCL CSR evaluator (`NearFieldFromCSR` in
-{mod}`volumential.list1`) so data stays resident on device.
+On both CPU and GPU devices, both wranglers default (`list1_backend="auto"`) to
+the device-resident transformed Loopy canonical-orbit List 1 evaluator
+({mod}`volumential.wranglers.list1_gemm`), which unpacks only the distinct
+canonical orbits into compact device matrices and executes target-centric CSR
+accumulation entirely in Loopy (unit-stride private scratch buffers on CPU;
+workgroup-shared source buffers with register accumulators on GPU). Passing
+`list1_backend="csr"` selects the general scalar `NearFieldFromCSR` evaluator
+in {mod}`volumential.list1`.
 
 The GPU column is sumpy everywhere for one reason: `pyfmmlib` is host
 Fortran, so choosing FMMLib on a GPU host moves the **far field** back onto

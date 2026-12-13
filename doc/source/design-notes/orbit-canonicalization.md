@@ -89,15 +89,17 @@ Two separate wins, often conflated:
 - **Build time.** The expensive singular quadrature runs once per orbit rather
   than once per entry, which is where most of the table build time is saved.
 
-The runtime consumers turn that same orbit structure into two fast evaluation
-paths:
+The runtime consumers turn that same orbit structure into two device-resident
+Loopy evaluation paths:
 
-- **CPU (`list1_gemm`)**: unpacks each canonical case once into a dense
-  $q^d \times q^d$ matrix and batches all box pairs sharing a case into BLAS
-  Level-3 GEMM calls ({mod}`volumential.wranglers.list1_gemm`).
-- **GPU (`list1`)**: computes canonical addresses on the fly in OpenCL CSR
-  kernels using only the compact per-case descriptors, keeping the working set
-  tiny on device ({mod}`volumential.list1`).
+- **Canonical-orbit Loopy CSR (`list1_gemm`)**: unpacks each distinct canonical
+  orbit once into a compact $q^d \times q^d$ device matrix and executes
+  target-centric CSR accumulation in transformed Loopy kernels for both CPU and
+  GPU ({mod}`volumential.wranglers.list1_gemm`).
+- **Scalar arithmetic OpenCL CSR (`list1`)**: computes canonical addresses on
+  the fly in OpenCL CSR kernels using only the compact per-case descriptors,
+  serving as the general fallback for custom scaling expressions and partially
+  populated boxes ({mod}`volumential.list1`).
 
 ## Where to look
 
