@@ -55,19 +55,48 @@ def _cpu_gemm_eligible(wrangler) -> bool:
 
 
 def _eval_sym_coeff(expr: Any, subs_map: dict[str, Any]) -> complex:
-    """Evaluate a small symbolic PDE coefficient expression numerically."""
+    """Evaluate a small symbolic PDE or kernel coefficient numerically."""
     if isinstance(expr, (int, float, complex, np.number)):
         return complex(expr)
+
+    from pymbolic import evaluate as pymbolic_evaluate
+    from pymbolic.primitives import ExpressionNode
+
+    if isinstance(expr, ExpressionNode):
+        ctx: dict[str, Any] = {"pi": math.pi, "I": 1j}
+        if subs_map:
+            ctx.update(subs_map)
+            for k, v in subs_map.items():
+                ctx.setdefault(f"_spatial_constant_{k}", v)
+        return complex(pymbolic_evaluate(expr, ctx))
+
     try:
         return complex(expr)
     except TypeError:
         pass
-    import sumpy.symbolic as sym
 
     subbed = expr
-    if subs_map:
-        subbed = expr.subs({sym.Symbol(k): v for k, v in subs_map.items()})
-    return complex(subbed)
+    if subs_map and hasattr(expr, "subs"):
+        sym_subs: dict[Any, Any] = {}
+        free_syms = getattr(expr, "free_symbols", None)
+        if free_syms:
+            for s in free_syms:
+                name = getattr(s, "name", str(s))
+                if name in subs_map:
+                    sym_subs[s] = subs_map[name]
+                elif name.startswith("_spatial_constant_") and name[18:] in subs_map:
+                    sym_subs[s] = subs_map[name[18:]]
+        if not sym_subs:
+            import sumpy.symbolic as sym
+
+            for k, v in subs_map.items():
+                sym_subs[sym.Symbol(k)] = v
+                sym_subs[sym.Symbol(f"_spatial_constant_{k}")] = v
+        subbed = expr.subs(sym_subs)
+    try:
+        return complex(subbed)
+    except TypeError:
+        return complex(subbed.evalf())
 
 
 def _numeric_projection_matrix(

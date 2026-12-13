@@ -254,6 +254,19 @@ def test_custom_volume_taylor_subclass_falls_back_to_sumpy():
     assert not sgf._is_stock_volume_taylor_local(_CustomLocal(knl, order=4))
 
 
+def test_eval_sym_coeff_handles_pymbolic_sympy_and_spatial_constant():
+    """_eval_sym_coeff evaluates pymbolic, SymPy, and _spatial_constant_ expressions."""
+    import sumpy.symbolic as sym
+
+    import volumential.wranglers.sumpy_gemm_farfield as sgf
+
+    assert sgf._eval_sym_coeff(-sym.SpatialConstant("k") ** 2, {"k": 4.0}) == pytest.approx(-16.0)
+    assert sgf._eval_sym_coeff(-sym.Symbol("k") ** 2, {"k": 4.0}) == pytest.approx(-16.0)
+    assert sgf._eval_sym_coeff(
+        sym.Symbol("_spatial_constant_lam") ** 2, {"lam": 2.5}
+    ) == pytest.approx(6.25)
+
+
 def test_list1_csr_shares_compiled_executor_across_runtime_shapes(monkeypatch):
     """NearFieldFromCSR instances differing only in runtime sizes share one compiled executor."""
     import loopy as lp
