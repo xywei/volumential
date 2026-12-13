@@ -67,12 +67,13 @@ def _get_cached_executor(
 ):
     """Return a compiled Loopy executor shared weakly per context."""
     local_cache: dict[tuple[Any, ...], Any] | None = None
+    owner_key = (ctx, key)
     if cache_owner is not None:
         local_cache = getattr(cache_owner, "_dmk_executors", None)
         if local_cache is None:
             local_cache = {}
             cache_owner._dmk_executors = local_cache
-        ex = local_cache.get(key)
+        ex = local_cache.get(owner_key)
         if ex is not None:
             return ex
 
@@ -90,7 +91,7 @@ def _get_cached_executor(
             shared = ref()
             if shared is not None:
                 if local_cache is not None:
-                    local_cache[key] = shared
+                    local_cache[owner_key] = shared
                 return shared
 
     knl = build_fn()
@@ -99,7 +100,7 @@ def _get_cached_executor(
         with contextlib.suppress(TypeError):
             ctx_cache[key] = weakref.ref(ex)
     if local_cache is not None:
-        local_cache[key] = ex
+        local_cache[owner_key] = ex
     return ex
 
 
@@ -150,7 +151,9 @@ def _as_contiguous_dev(
     if isinstance(arr, cla.Array):
         if arr.flags.c_contiguous:
             return arr
-        return arr.copy(queue=queue)
+        # Stride-aware fallback for non-C-contiguous or Fortran-order views;
+        # arr.get(queue=queue) synchronizes on producer events before copying.
+        return cla.to_device(queue, np.ascontiguousarray(arr.get(queue=queue)))
     return cla.to_device(queue, np.ascontiguousarray(arr))
 
 
@@ -318,6 +321,11 @@ def contract_axis(
     n_in = int(n_in)
     n_out = int(n_out)
     inner_size = int(inner_size)
+    if outer_size < 0 or n_in < 0 or n_out < 0 or inner_size < 0:
+        raise ValueError(
+            "contraction dimensions must be non-negative; got "
+            f"outer_size={outer_size}, n_in={n_in}, n_out={n_out}, inner_size={inner_size}"
+        )
 
     x_arr = _as_contiguous_dev(queue, x_dev)
     mat_arr = _as_contiguous_dev(queue, mat_dev)
@@ -362,9 +370,11 @@ def contract_axis(
         _attach_event(out_arr, evt)
         return out_arr, evt
     if n_in == 0:
+        deps = _collect_events(wait_for, x_arr, mat_arr, out_arr)
         if not accumulate:
-            out_arr.fill(0, queue=queue)
-        evt = cl.enqueue_marker(queue, wait_for=_collect_events(wait_for, out_arr))
+            out_arr.fill(0, queue=queue, wait_for=deps)
+            deps = _collect_events(None, out_arr)
+        evt = cl.enqueue_marker(queue, wait_for=deps)
         _attach_event(out_arr, evt)
         return out_arr, evt
 

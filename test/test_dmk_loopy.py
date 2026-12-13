@@ -30,12 +30,10 @@ from volumential.dmk.solver import DMKBoxTreeSolver, DMKPlanSpec
 from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 
 
-@pytest.fixture(scope="module")
-def cl_ctx_queue():
-    """Shared OpenCL context and command queue for DMK tests."""
-    ctx = cl.create_some_context(interactive=False)
-    queue = cl.CommandQueue(ctx)
-    return ctx, queue
+@pytest.fixture
+def cl_ctx_queue(fp64_queue):
+    """Shared FP64 OpenCL context and command queue for DMK tests."""
+    return fp64_queue.context, fp64_queue
 
 
 # ---------------------------------------------------------------------------
@@ -436,15 +434,17 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
     e2.wait()
 
     assert len(c1._dmk_executors) == 1
-    key = next(iter(c1._dmk_executors))
-    assert c1._dmk_executors[key] is c2._dmk_executors[key]
+    owner_key = next(iter(c1._dmk_executors))
+    key_ctx, kernel_key = owner_key
+    assert key_ctx == ctx
+    assert c1._dmk_executors[owner_key] is c2._dmk_executors[owner_key]
     assert ctx in _DMK_EXECUTOR_CACHE
-    assert _DMK_EXECUTOR_CACHE[ctx][key]() is c1._dmk_executors[key]
+    assert _DMK_EXECUTOR_CACHE[ctx][kernel_key]() is c1._dmk_executors[owner_key]
 
     # Drop both owners -> weakref in _DMK_EXECUTOR_CACHE clears
     del c1, c2
     gc.collect()
-    assert _DMK_EXECUTOR_CACHE[ctx][key]() is None
+    assert _DMK_EXECUTOR_CACHE[ctx][kernel_key]() is None
 
 
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
@@ -734,3 +734,83 @@ def test_dmk_solver_end_to_end_all_five_kernel_families(
     rel_err = np.linalg.norm(u_cpu - u_ref) / np.linalg.norm(u_ref)
     assert rel_err < tol, f"rel_err={rel_err:.3e} exceeded tol={tol:.1e}"
     assert np.linalg.norm(u_cpu - u_gpu) / max(np.linalg.norm(u_cpu), 1e-300) < 1e-12
+
+
+def test_contract_axis_validation_and_non_contiguous(cl_ctx_queue):
+    """Verify negative-dim rejection, Fortran/strided device inputs, and n_in==0."""
+    _, queue = cl_ctx_queue
+    x_host = np.arange(2 * 3 * 4, dtype=np.float64).reshape(2, 3, 4)
+    m_host = np.arange(5 * 3, dtype=np.float64).reshape(5, 3)
+
+    with pytest.raises(ValueError, match="non-negative"):
+        contract_axis(queue, x_host, m_host, -1, 3, 5, 4)
+
+    # Fortran-order (non-C-contiguous) pyopencl.array input
+    x_f = cla.to_device(queue, np.asfortranarray(x_host))
+    assert not x_f.flags.c_contiguous
+    out_dev, evt = contract_axis(queue, x_f, m_host, 2, 3, 5, 4, transform="cpu")
+    evt.wait()
+    expected = np.einsum("on,inj->ioj", m_host, x_host)
+    assert np.allclose(out_dev.get(queue=queue), expected, atol=1e-13)
+
+    # Zero reduction axis zeroes pre-filled output buffer
+    pre = cla.to_device(queue, np.full((2, 5, 4), 7.0, dtype=np.float64))
+    z_x = cla.zeros(queue, (2, 0, 4), dtype=np.float64)
+    z_m = cla.zeros(queue, (5, 0), dtype=np.float64)
+    out0, evt0 = contract_axis(
+        queue, z_x, z_m, 2, 0, 5, 4, out_dev=pre, accumulate=False
+    )
+    evt0.wait()
+    assert np.array_equal(out0.get(queue=queue), np.zeros((2, 5, 4)))
+
+
+def test_dmk_solver_fallback_detached_and_weighted_multichannel(cl_ctx_queue):
+    """Verify trav=None List 1 fallback, detached device inputs, weighted multi-channel hook, and plan extent check."""
+    from volumential.dmk import LaplaceDMKKernel, StokesDMKKernel, select_dmk_parameters
+
+    ctx, queue = cl_ctx_queue
+    # Adaptive 2D tree: trav=None lattice List 1 matches trav-based List 1
+    mesh = MeshGen2D(2, 2, a=-0.5, b=0.5, queue=queue)
+    centers = mesh.get_cell_centers()
+    dist = np.linalg.norm(centers - np.array([[0.15, -0.15]]), axis=1)
+    mesh.update_mesh(-dist, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0)
+    _, q_weights_dev, tree, trav = build_geometry_info(
+        ctx, queue, 2, 2, mesh, a=-0.5, b=0.5
+    )
+    max_lev = int(np.max(tree.box_levels.get(queue)))
+    lap = LaplaceDMKKernel(2)
+    plan = select_dmk_parameters(2, lap, float(tree.root_extent), max_lev, eps=1e-6)
+
+    s_trav = DMKBoxTreeSolver(queue, tree, lap, plan, trav=trav, q_order=2)
+    s_notrav = DMKBoxTreeSolver(queue, tree, lap, plan, trav=None, q_order=2)
+    assert set(s_trav.list1_leaf_pairs) == set(s_notrav.list1_leaf_pairs)
+
+    # Detached (with_queue(None)) device charges and weights
+    rng = np.random.default_rng(7)
+    q_np = rng.standard_normal(tree.nsources)
+    q_detached = cla.to_device(queue, q_np).with_queue(None)
+    w_detached = q_weights_dev.with_queue(None)
+    u_host = s_trav.evaluate(q_np, q_weights=q_weights_dev.get(queue=queue), in_tree_order=True)
+    u_det = s_trav.evaluate(q_detached, q_weights=w_detached, in_tree_order=True)
+    assert np.allclose(u_det, u_host, atol=1e-13, rtol=1e-13)
+
+    # Multi-channel (Stokes 2D, n_in=2) local_evaluator hook with 1D q_weights
+    stokes = StokesDMKKernel(2)
+    s_plan = select_dmk_parameters(2, stokes, float(tree.root_extent), max_lev, eps=1e-6)
+    seen = {}
+
+    def hook(solver, weighted_dev, out_pot_dev, q):
+        seen["weighted"] = weighted_dev.get(queue=q).copy()
+
+    s_stokes = DMKBoxTreeSolver(
+        queue, tree, stokes, s_plan, trav=trav, q_order=2, local_evaluator=hook
+    )
+    f_np = rng.standard_normal((2, tree.nsources))
+    w_np = q_weights_dev.get(queue=queue)
+    s_stokes.evaluate(f_np, q_weights=q_weights_dev, in_tree_order=True, include_local=True)
+    assert np.allclose(seen["weighted"], f_np * w_np[None, :], atol=1e-14)
+
+    # Mismatched plan root_extent rejected
+    bad_plan = select_dmk_parameters(2, lap, float(tree.root_extent) * 2.0, max_lev, eps=1e-6)
+    with pytest.raises(ValueError, match="root_extent"):
+        DMKBoxTreeSolver(queue, tree, lap, bad_plan, trav=trav, q_order=2)

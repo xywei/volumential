@@ -25,6 +25,7 @@ at least one of :math:`B_t, B_s` is a non-leaf box.  Under this symmetric rule:
 from __future__ import annotations
 
 import inspect
+import itertools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -220,16 +221,21 @@ def _call_root_fourier(
     params = list(sig.parameters.values())
     first_name = params[0].name if params else ""
     k_arg: Any = k_grids if first_name == "k_grid" else k_vec
-    has_varargs = any(
-        p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    pos_params = [
+        p
         for p in params
-    )
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
     if "window_radius" in sig.parameters:
         return fn(k_arg, sigma_root, window_radius=window_radius)
     if "r_trunc" in sig.parameters:
         return fn(k_arg, sigma_root, r_trunc=window_radius)
-    if has_varargs or len(params) >= 3:
+    if has_var_pos or len(pos_params) >= 3:
         return fn(k_arg, sigma_root, window_radius)
+    if has_var_kw:
+        return fn(k_arg, sigma_root, window_radius=window_radius)
     return fn(k_arg, sigma_root)
 
 
@@ -289,6 +295,15 @@ def _resolve_plan_pw_grid(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Return ``(k_1d, w_1d, window_radius)`` for a root or difference level."""
     if hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
+        plan_root_ext = getattr(plan, "root_extent", None)
+        if plan_root_ext is not None and is_root:
+            if not math.isclose(
+                float(plan_root_ext), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
+            ):
+                raise ValueError(
+                    f"DMK plan root_extent ({float(plan_root_ext)!r}) does not match "
+                    f"tree root_extent ({float(box_extent)!r})"
+                )
         if is_root:
             lvl = plan.root_level
             r_trunc = math.sqrt(dim) * float(box_extent)
@@ -298,6 +313,13 @@ def _resolve_plan_pw_grid(
                 r_trunc,
             )
         lvl = plan.diff_levels[level]
+        if not math.isclose(
+            float(lvl.box_extent), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
+        ):
+            raise ValueError(
+                f"DMK plan level {level} box_extent ({float(lvl.box_extent)!r}) does not "
+                f"match tree box_extent ({float(box_extent)!r})"
+            )
         return (
             np.asarray(lvl.k_1d, dtype=np.float64),
             np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
@@ -538,17 +560,69 @@ def _build_list1_leaf_pairs(
                     pairs.append((lt, ls))
         return pairs
 
-    # Geometric List 1 fallback: two closed leaf boxes intersect iff
-    # max_a |c_a(A) - c_a(B)| <= 0.5 * (b_A + b_B) + tol.
+    # Geometric List 1 fallback: O(N_leaves) level + integer lattice hash lookup.
+    # Two closed leaf boxes intersect iff max_a |c_a(A) - c_a(B)| <= 0.5*(b_A + b_B) + tol.
+    if n_leaves == 0:
+        return []
     centers = box_centers[:, leaf_boxes].T  # (n_leaves, dim)
-    extents = root_extent * np.exp2(-box_levels[leaf_boxes].astype(np.float64))
+    dim = int(centers.shape[1])
+    leaf_levs = box_levels[leaf_boxes].astype(np.int32)
+    extents = root_extent * np.exp2(-leaf_levs.astype(np.float64))
+    root_origin = box_centers[:, 0] - 0.5 * root_extent
+
+    grid_by_lev: dict[int, dict[tuple[int, ...], int]] = {}
+    leaves_by_lev: dict[int, list[int]] = {}
+    coords_all: list[tuple[int, ...]] = []
+    for lt in range(n_leaves):
+        lev = int(leaf_levs[lt])
+        b_ext = float(extents[lt])
+        coord = tuple(int(math.floor((centers[lt, a] - root_origin[a]) / b_ext)) for a in range(dim))
+        coords_all.append(coord)
+        grid_by_lev.setdefault(lev, {})[coord] = lt
+        leaves_by_lev.setdefault(lev, []).append(lt)
+
+    same_offsets = list(itertools.product((-1, 0, 1), repeat=dim))
+    fine_offsets = list(itertools.product((-1, 0, 1, 2), repeat=dim))
+    levels_present = sorted(grid_by_lev)
+
     pairs = []
     for lt in range(n_leaves):
-        diff = np.max(np.abs(centers - centers[lt : lt + 1]), axis=1)
-        thresh = 0.5 * (extents[lt] + extents) + 1e-10 * np.minimum(extents[lt], extents)
-        nbrs = np.flatnonzero(diff <= thresh)
-        for ls in nbrs.tolist():
-            pairs.append((lt, int(ls)))
+        lev_t = int(leaf_levs[lt])
+        ext_t = float(extents[lt])
+        c_t = centers[lt]
+        coord_t = coords_all[lt]
+
+        for lev_s in levels_present:
+            g_s = grid_by_lev[lev_s]
+            if lev_s == lev_t:
+                for off in same_offsets:
+                    ls = g_s.get(tuple(coord_t[a] + off[a] for a in range(dim)))
+                    if ls is not None:
+                        thresh = ext_t + 1e-10 * ext_t
+                        if float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                            pairs.append((lt, ls))
+            elif lev_s == lev_t - 1:
+                p_coord = tuple(coord_t[a] >> 1 for a in range(dim))
+                ext_s = float(root_extent * (0.5**lev_s))
+                thresh = 0.5 * (ext_t + ext_s) + 1e-10 * min(ext_t, ext_s)
+                for off in same_offsets:
+                    ls = g_s.get(tuple(p_coord[a] + off[a] for a in range(dim)))
+                    if ls is not None and float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                        pairs.append((lt, ls))
+            elif lev_s == lev_t + 1:
+                ext_s = float(root_extent * (0.5**lev_s))
+                thresh = 0.5 * (ext_t + ext_s) + 1e-10 * min(ext_t, ext_s)
+                for off in fine_offsets:
+                    ls = g_s.get(tuple((coord_t[a] << 1) + off[a] for a in range(dim)))
+                    if ls is not None and float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                        pairs.append((lt, ls))
+            else:
+                # Non-2:1 graded level jump fallback for just that distant level
+                ext_s = float(root_extent * (0.5**lev_s))
+                thresh = 0.5 * (ext_t + ext_s) + 1e-10 * min(ext_t, ext_s)
+                for ls in leaves_by_lev[lev_s]:
+                    if float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                        pairs.append((lt, ls))
     return pairs
 
 
@@ -1094,12 +1168,26 @@ class DMKBoxTreeSolver:
 
         weights_tree_dev: cla.Array | None = None
         if q_weights is not None:
-            if isinstance(q_weights, cla.Array) and in_tree_order:
-                weights_tree_dev = (
-                    q_weights
-                    if q_weights.flags.c_contiguous
-                    else q_weights.copy(queue=queue)
-                )
+            if isinstance(q_weights, cla.Array):
+                if q_weights.size != self.n_pts:
+                    raise ValueError(f"q_weights size {q_weights.size} != {self.n_pts}")
+                if (
+                    in_tree_order
+                    and np.dtype(q_weights.dtype) == self.real_dtype
+                    and q_weights.flags.c_contiguous
+                ):
+                    weights_tree_dev = (
+                        q_weights
+                        if q_weights.shape == (self.n_pts,)
+                        else q_weights.reshape(self.n_pts)
+                    )
+                else:
+                    w_np = q_weights.get(queue=queue).ravel()
+                    if not in_tree_order:
+                        w_np = w_np[self.user_source_ids_host]
+                    weights_tree_dev = cla.to_device(
+                        queue, np.ascontiguousarray(w_np, dtype=self.real_dtype)
+                    )
             else:
                 w_np = _to_host(q_weights, queue).ravel()
                 if w_np.size != self.n_pts:
@@ -1352,19 +1440,26 @@ class DMKBoxTreeSolver:
         if include_local:
             if self.local_evaluator is not None:
                 evt.wait()
-                weighted_dev = (
-                    charges_tree_dev
-                    if weights_tree_dev is None
-                    else charges_tree_dev * weights_tree_dev.reshape(1, self.n_pts)
-                )
+                if weights_tree_dev is None:
+                    weighted_dev = charges_tree_dev
+                else:
+                    # Apply 1D (n_pts,) quadrature weights across every input channel
+                    # without relying on 2D/1D PyOpenCL array broadcasting.
+                    weighted_dev = cla.empty(
+                        queue, (self.n_in, self.n_pts), dtype=charges_tree_dev.dtype
+                    )
+                    w_1d = weights_tree_dev.with_queue(queue)
+                    c_q = charges_tree_dev.with_queue(queue)
+                    for ch in range(self.n_in):
+                        weighted_dev[ch] = c_q[ch] * w_1d
                 self.local_evaluator(self, weighted_dev, out_pot_tree_dev, queue)
             else:
                 evt.wait()
-                q_host = charges_tree_dev.get()
+                q_host = charges_tree_dev.get(queue=queue)
                 if weights_tree_dev is not None:
-                    q_host = q_host * weights_tree_dev.get()[None, :]
+                    q_host = q_host * weights_tree_dev.get(queue=queue)[None, :]
                 local_host = self._eval_local_direct(q_host)
-                pot_tree_host = out_pot_tree_dev.get() + local_host
+                pot_tree_host = out_pot_tree_dev.get(queue=queue) + local_host
                 if not in_tree_order:
                     pot_out_host = pot_tree_host[:, self.sorted_target_ids_host]
                 else:
@@ -1382,7 +1477,7 @@ class DMKBoxTreeSolver:
                 return out_pot_tree_dev.reshape(self.n_pts)
             return out_pot_tree_dev
 
-        pot_tree_host = out_pot_tree_dev.get()
+        pot_tree_host = out_pot_tree_dev.get(queue=queue)
         pot_out_host = (
             pot_tree_host
             if in_tree_order
