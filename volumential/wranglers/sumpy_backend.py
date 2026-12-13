@@ -570,6 +570,16 @@ class FPNDSumpyExpansionWrangler(
             self, actx, input_vec, inverse=inverse, wait_for=wait_for
         )
 
+    @memoize_method
+    def multipole_to_local_precompute(self):
+        """Precompute M2L translation-class data via radial recurrence when eligible."""
+        from volumential.wranglers.m2l_precompute import multipole_to_local_precompute_fast
+
+        res = multipole_to_local_precompute_fast(self)
+        if res is not None:
+            return res
+        return SumpyExpansionWrangler.multipole_to_local_precompute(self)
+
     def multipole_to_local(
         self,
         level_start_target_box_nrs: BoxIndexArray,
