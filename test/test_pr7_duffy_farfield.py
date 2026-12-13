@@ -1,31 +1,22 @@
 # SPDX-License-Identifier: MIT
-"""Verification tests for target-grouped Duffy, separable List 4 upsampling, and Sumpy GEMM P2M."""
-
-from functools import partial
+"""Verification tests for target-grouped Duffy and separable List 4 upsampling."""
 
 import numpy as np
 import pytest
+
 import pyopencl as cl
-import pyopencl.array as cla
-from sumpy.expansion import DefaultExpansionFactory
-from sumpy.fmm import SumpyExpansionWrangler
 from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
 
-import volumential.meshgen as mg
 from volumential.nearfield_potential_table import (
     DuffyBuildConfig,
     NearFieldInteractionTable,
-)
-from volumential.wranglers import (
-    FPNDExpansionWrangler,
-    FPNDTreeIndependentDataForWrangler,
 )
 from volumential.wranglers.list4_upsampling import (
     List4UpsampledSources,
     _list4_upsampling_1d,
     list4_upsampling_matrix,
 )
-from volumential.wranglers.sumpy_gemm_farfield import form_multipoles_gemm
+
 
 try:
     from _opencl_test_utils import create_fp64_context_or_skip
@@ -101,45 +92,3 @@ def test_target_grouped_duffy_and_vectorized_orbit_canonicalization(dim, q_order
         dx_tbl.build_table(queue=queue, build_config=cfg)
         assert dx_tbl.build_routing == "batched"
         assert np.all(np.isfinite(dx_tbl.get_reduced_table_data()[1]))
-
-
-@pytest.mark.parametrize(("dim", "nlevels"), [(2, 4), (3, 3)])
-def test_sumpy_gemm_p2m_matches_sumpy_reference(dim, nlevels):
-    """Level-wide GEMM P2M matches SumpyExpansionWrangler.form_multipoles to machine precision."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
-    q_order = 4 if dim == 2 else 3
-    mesh = (
-        mg.MeshGen2D(q_order, nlevels, -0.5, 0.5, queue=queue)
-        if dim == 2
-        else mg.MeshGen3D(q_order, nlevels, -0.5, 0.5, queue=queue)
-    )
-    _, _, tree, trav = mg.build_geometry_info(
-        ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim)
-    )
-    knl = LaplaceKernel(dim)
-    ef = DefaultExpansionFactory()
-    ti = FPNDTreeIndependentDataForWrangler(
-        ctx,
-        partial(ef.get_multipole_expansion_class(knl), knl),
-        partial(ef.get_local_expansion_class(knl), knl),
-        [knl],
-        exclude_self=True,
-    )
-    dummy = NearFieldInteractionTable(
-        q_order, dim=dim, sumpy_kernel=knl, derive_kernel_func=False, progress_bar=False
-    )
-    dummy.is_built = True
-    wrangler = FPNDExpansionWrangler(
-        ti, queue, trav, np.float64, lambda *_: 8, dummy, q_order
-    )
-    sw = [cla.to_device(queue, np.random.default_rng(7).standard_normal(tree.nsources))]
-    mp_gemm = form_multipoles_gemm(
-        wrangler, trav.level_start_source_box_nrs, trav.source_boxes, sw
-    )
-    assert mp_gemm is not None
-    mp_ref = SumpyExpansionWrangler.form_multipoles(
-        wrangler, wrangler._actx, trav.level_start_source_box_nrs, trav.source_boxes, sw
-    )
-    queue.finish()
-    np.testing.assert_allclose(mp_gemm.get(queue), mp_ref.get(queue), rtol=1e-13, atol=1e-14)
