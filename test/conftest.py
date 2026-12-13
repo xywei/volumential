@@ -31,9 +31,15 @@ from volumential.table_manager import NearFieldInteractionTableManager as NFTMan
 
 
 try:
-    from _opencl_test_utils import create_table_build_queue_or_skip
+    from _opencl_test_utils import (
+        create_fp64_context_or_skip,
+        create_table_build_queue_or_skip,
+    )
 except ImportError:
-    from test._opencl_test_utils import create_table_build_queue_or_skip
+    from test._opencl_test_utils import (
+        create_fp64_context_or_skip,
+        create_table_build_queue_or_skip,
+    )
 
 
 #: Markers this suite defines, registered in :func:`pytest_configure` so that
@@ -152,33 +158,89 @@ def requires_pypvfmm(request):
 
 
 @pytest.fixture(scope="session")
-def table_2d_order1(tmp_path_factory, request):
-    """A shared 2D order-1 Laplace near-field table.
+def fp64_queue():
+    """Shared fp64-capable OpenCL command queue for the test session."""
+    import pyopencl as cl
 
-    Building this table dominates the runtime of the table-manager tests, so
-    it is built once per session (once per ``pytest-xdist`` run, guarded by a
-    file lock, when workers are in play).
+    return cl.CommandQueue(create_fp64_context_or_skip())
+
+
+@pytest.fixture(scope="session")
+def shared_table_cache(tmp_path_factory):
+    """Session-scoped, xdist-safe near-field table cache.
+
+    Returns a callable ``get(dim, kernel_type, q_order, source_box_level=0,
+    root_extent=1.0, dtype=np.float64, queue=None, **kwargs) -> table`` backed
+    by one SQLite cache per ``(root_extent, dtype)`` in the shared temp root
+    and an in-process dictionary so identical tables are built at most once
+    across the entire test session.
     """
-    worker_id = getattr(request.config, "workerinput", {}).get("workerid")
+    import os
 
-    if not worker_id:
-        # not executing in with multiple workers, just produce the data and let
-        # pytest's fixture caching do its job
-        queue = create_table_build_queue_or_skip()
-        with NFTManager("nft.hdf5", progress_bar=True) as table_manager:
-            table, _ = table_manager.get_table(2, "Laplace", q_order=1, queue=queue)
-        _remove_quietly(Path("nft.hdf5"))
+    import numpy as np
+
+    basetemp = tmp_path_factory.getbasetemp()
+    root_tmp_dir = basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+    mem_cache = {}
+    default_queue = None
+
+    def _get(
+        dim,
+        kernel_type,
+        q_order,
+        source_box_level=0,
+        *,
+        root_extent=1.0,
+        dtype=np.float64,
+        queue=None,
+        **kwargs,
+    ):
+        nonlocal default_queue
+        dtype_name = np.dtype(dtype).name
+        key = (
+            int(dim),
+            str(kernel_type),
+            int(q_order),
+            int(source_box_level),
+            float(root_extent),
+            dtype_name,
+            tuple(sorted((k, repr(v)) for k, v in kwargs.items())),
+        )
+        if key in mem_cache:
+            return mem_cache[key]
+
+        if queue is None:
+            if default_queue is None:
+                default_queue = create_table_build_queue_or_skip()
+            queue = default_queue
+
+        safe_ext = f"{float(root_extent):.12g}".replace("-", "m").replace(".", "p")
+        db_path = root_tmp_dir / f"session-nft-{safe_ext}-{dtype_name}.sqlite"
+        with FileLock(str(db_path) + ".lock"):
+            with NFTManager(
+                str(db_path),
+                root_extent=float(root_extent),
+                dtype=dtype,
+                progress_bar=False,
+            ) as mgr:
+                table, _ = mgr.get_table(
+                    dim,
+                    kernel_type,
+                    q_order=q_order,
+                    source_box_level=source_box_level,
+                    queue=queue,
+                    **kwargs,
+                )
+        mem_cache[key] = table
         return table
 
-    # get the temp directory shared by all workers
-    root_tmp_dir = tmp_path_factory.getbasetemp().parent
+    return _get
 
-    fn = root_tmp_dir / "nft.hdf5"
-    with FileLock(str(fn) + ".lock"):
-        queue = create_table_build_queue_or_skip()
-        with NFTManager(str(fn), progress_bar=True) as table_manager:
-            table, _ = table_manager.get_table(2, "Laplace", q_order=1, queue=queue)
-        return table
+
+@pytest.fixture(scope="session")
+def table_2d_order1(shared_table_cache):
+    """A shared 2D order-1 Laplace near-field table."""
+    return shared_table_cache(2, "Laplace", q_order=1)
 
 
 def pytest_sessionfinish(session, exitstatus) -> None:
