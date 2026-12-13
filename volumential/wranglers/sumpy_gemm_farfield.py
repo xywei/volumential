@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import math
 import os
-import warnings
 from functools import lru_cache
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -893,15 +892,10 @@ def _cpu_fft_workers() -> int:
 
 
 def run_cpu_fft_if_eligible(wrangler, input_vec, inverse: bool):
-    """Run ``scipy.fft`` on CPU OpenCL devices when Sumpy would use Loopy fallback FFT."""
+    """Run ``scipy.fft`` on CPU OpenCL devices unless ``pyvkfft`` is requested."""
     if not _cpu_fast_enabled(wrangler):
         return None
-    from sumpy.tools import FFTBackend, _get_fft_backend
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        backend = _get_fft_backend(wrangler.queue)
-    if backend != FFTBackend.loopy:
+    if os.environ.get("SUMPY_FFT_BACKEND", "").strip().lower() == "pyvkfft":
         return None
 
     import scipy.fft
