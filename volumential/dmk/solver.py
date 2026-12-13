@@ -1,0 +1,1490 @@
+# SPDX-License-Identifier: MIT
+"""Device-resident multilevel DMK boxtree solver powered by transformed Loopy kernels.
+
+Implements :class:`DMKBoxTreeSolver`, a Dual-Space Multilevel Kernel-Splitting
+(DMK) solver operating directly on Volumential's :class:`boxtree.Tree`
+(uniform or 2:1 graded adaptive boxtrees in 2D and 3D) for both scalar
+(Laplace, Yukawa, Helmholtz) and vector/dyadic (Stokes, Maxwell) kernels.
+
+Adaptive 2:1 telescoping rule
+-----------------------------
+At each level :math:`\\ell \\in \\{0, \\dots, L_{\\max} - 1\\}`, the smooth
+difference kernel :math:`D_\\ell = W_{\\sigma_{\\ell+1}} - W_{\\sigma_\\ell}` is
+applied to every colleague pair :math:`(B_t, B_s)` at level :math:`\\ell` where
+at least one of :math:`B_t, B_s` is a non-leaf box.  Under this symmetric rule:
+
+* Every non-List-1 pair of leaves :math:`(A, B)` interacts at the finest level
+  where their ancestors are colleagues and receives :math:`W_{\\sigma_s}` with
+  :math:`\\operatorname{dist}(A, B) \\ge b_s \\ge r_{\\mathrm{cut}}(\\sigma_s)`.
+* Every List-1 pair of leaves :math:`(A, B)` (same level or 2:1 adjacent)
+  receives :math:`W_{\\sigma_{\\max(\\ell_A, \\ell_B)}}` from the multilevel pass
+  and completes exact telescoping via
+  :math:`G_{\\mathrm{local}}(\\sigma_{\\max(\\ell_A, \\ell_B)})`.
+"""
+
+from __future__ import annotations
+
+import inspect
+import itertools
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+
+import pyopencl as cl
+import pyopencl.array as cla
+from modepy import LegendreGaussQuadrature
+
+from volumential.dmk.loopy_kernels import (
+    gather_boxes,
+    gather_leaf_particles,
+    pw_colleague_translate,
+    scatter_add_leaf_particles,
+    scatter_boxes,
+    tensor_contract_nd,
+)
+from volumential.lagrange import evaluate_lagrange_basis_1d_all
+
+
+@runtime_checkable
+class DMKKernelProtocol(Protocol):
+    """Protocol implemented by DMK kernel definitions (scalar or vector/dyadic)."""
+
+    dim: int
+    n_in: int
+    n_out: int
+    is_complex: bool
+
+    def eval_local_residual(self, r_vec: np.ndarray, sigma: float) -> np.ndarray:
+        """Evaluate local residual :math:`G_{\\mathrm{local}}(\\mathbf{r}; \\sigma)`."""
+        ...
+
+    def eval_diff_fourier(
+        self, k_vec: np.ndarray, sigma_coarse: float, sigma_fine: float
+    ) -> np.ndarray:
+        """Evaluate difference symbol :math:`\\hat{D}(\\mathbf{k}; \\sigma_c, \\sigma_f)`."""
+        ...
+
+    def eval_root_fourier(
+        self, k_vec: np.ndarray, sigma_root: float, *args: Any, **kwargs: Any
+    ) -> np.ndarray:
+        """Evaluate windowed root symbol :math:`\\hat{G}_{\\mathrm{root}}(\\mathbf{k}; \\sigma_0)`."""
+        ...
+
+
+@dataclass(frozen=True)
+class DMKPlanSpec:
+    """Parameter plan for :class:`DMKBoxTreeSolver`.
+
+    Any duck-typed plan object (such as one returned by
+    ``volumential.dmk.splitting.select_dmk_parameters``) carrying compatible
+    attributes or per-level grid hooks is accepted directly by
+    :class:`DMKBoxTreeSolver`.
+    """
+
+    eps: float
+    dim: int
+    n_proxy: int
+    n_pw: int
+    sigma_factor: float
+    pw_period_factor: float = 3.0
+    n_pw_root: int | None = None
+    root_period_factor: float | None = None
+    root_window_factor: float | None = None
+    proxy_basis: str = "chebyshev"
+    pw_grid_kind: str = "auto"
+
+
+@dataclass(frozen=True)
+class _LevelPWPlan:
+    """Precomputed device-resident data for one DMK plane-wave level."""
+
+    level: int
+    box_extent: float
+    n_active: int
+    n_pairs: int
+    active_boxes_dev: cla.Array  # (n_active,) int32
+    csr_starts_dev: cla.Array  # (n_active + 1,) int32
+    pair_sbox_dev: cla.Array  # (max(n_pairs, 1),) int32
+    pair_shift_ids_dev: cla.Array  # (max(n_pairs, 1), dim) int32
+    shifts_1d_dev: tuple[cla.Array, ...]  # dim arrays of (n_codes, n_pw_a)
+    symbol_dev: cla.Array  # (n_out, n_in, *pw_shape)
+    proxy2pw_mats_dev: tuple[cla.Array, ...]  # dim arrays of (n_pw_a, n_proxy)
+    pw2proxy_mats_dev: tuple[cla.Array, ...]  # dim arrays of (n_proxy, n_pw_a)
+    zero_val_host: np.ndarray  # (n_out, n_in) exact D_ell(0) from Fourier sum
+
+
+@dataclass(frozen=True)
+class _OctantLevelMap:
+    """Per-octant child/parent index arrays at a tree level."""
+
+    level: int
+    slot_children_dev: tuple[cla.Array | None, ...]  # len 2**dim
+    slot_parents_dev: tuple[cla.Array | None, ...]  # len 2**dim
+
+
+def _to_host(arr: Any, queue: cl.CommandQueue | None = None) -> np.ndarray:
+    """Convert a PyOpenCL array (frozen or queue-bound) or array-like to NumPy."""
+    if isinstance(arr, cla.Array):
+        return arr.get(queue=queue)
+    return np.asarray(arr)
+
+
+def _proxy_nodes_1d(n_proxy: int, basis: str = "chebyshev") -> np.ndarray:
+    """Return sorted 1D proxy interpolation nodes in ``[-1, 1]``."""
+    if n_proxy < 1:
+        raise ValueError(f"n_proxy must be >= 1, got {n_proxy!r}")
+    if basis == "chebyshev":
+        if n_proxy == 1:
+            return np.zeros(1, dtype=np.float64)
+        j = np.arange(n_proxy, dtype=np.float64)
+        nodes = -np.cos((2.0 * j + 1.0) * math.pi / (2.0 * n_proxy))
+        return np.ascontiguousarray(nodes, dtype=np.float64)
+    if basis == "chebyshev_lobatto":
+        if n_proxy == 1:
+            return np.zeros(1, dtype=np.float64)
+        j = np.arange(n_proxy, dtype=np.float64)
+        nodes = -np.cos(j * math.pi / (n_proxy - 1.0))
+        return np.ascontiguousarray(nodes, dtype=np.float64)
+    if basis == "legendre":
+        quad = LegendreGaussQuadrature(n_proxy - 1, force_dim_axis=True)
+        return np.ascontiguousarray(np.asarray(quad.nodes, dtype=np.float64).ravel())
+    raise ValueError(
+        f"unknown proxy_basis={basis!r}; expected 'chebyshev', 'chebyshev_lobatto', or 'legendre'"
+    )
+
+
+def _uniform_pw_grid_1d(
+    n_pw: int,
+    h_pw: float,
+    grid_kind: str = "auto",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return symmetric 1D trapezoidal Fourier nodes ``k_1d`` and weights ``w_1d``."""
+    if n_pw < 1:
+        raise ValueError(f"n_pw must be >= 1, got {n_pw!r}")
+    if h_pw <= 0.0:
+        raise ValueError(f"h_pw must be > 0, got {h_pw!r}")
+
+    if grid_kind == "auto":
+        kind = "centered" if (n_pw % 2 == 1) else "midpoint"
+    else:
+        kind = grid_kind
+
+    if kind == "centered":
+        half = (n_pw - 1) / 2.0
+        m = np.arange(n_pw, dtype=np.float64) - half
+    elif kind == "midpoint":
+        half = n_pw / 2.0
+        m = (np.arange(n_pw, dtype=np.float64) - half) + 0.5
+    else:
+        raise ValueError(
+            f"unknown pw_grid_kind={grid_kind!r}; expected 'auto', 'centered', or 'midpoint'"
+        )
+
+    k_1d = np.ascontiguousarray(m * h_pw, dtype=np.float64)
+    w_1d = np.full(n_pw, h_pw / (2.0 * math.pi), dtype=np.float64)
+    return k_1d, w_1d
+
+
+def _normalize_kernel_eval(
+    arr: np.ndarray,
+    n_out: int,
+    n_in: int,
+    tail_shape: tuple[int, ...],
+) -> np.ndarray:
+    """Normalize kernel evaluation output to shape ``(n_out, n_in, *tail_shape)``."""
+    arr = np.asarray(arr)
+    if arr.shape == (n_out, n_in, *tail_shape):
+        return np.ascontiguousarray(arr)
+    if n_out == 1 and n_in == 1 and arr.shape == tail_shape:
+        return np.ascontiguousarray(arr.reshape(1, 1, *tail_shape))
+    if arr.shape == (*tail_shape, n_out, n_in):
+        return np.ascontiguousarray(np.moveaxis(arr, (-2, -1), (0, 1)))
+    raise ValueError(
+        f"kernel returned shape {arr.shape}; expected "
+        f"{(n_out, n_in, *tail_shape)} (or {tail_shape} for scalar)"
+    )
+
+
+def _call_root_fourier(
+    kernel: Any,
+    k_grids: tuple[np.ndarray, ...],
+    k_vec: np.ndarray,
+    sigma_root: float,
+    window_radius: float,
+) -> np.ndarray:
+    """Invoke ``kernel.eval_root_fourier`` supporting both tuple and stacked k-grids."""
+    fn = kernel.eval_root_fourier
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    first_name = params[0].name if params else ""
+    k_arg: Any = k_grids if first_name == "k_grid" else k_vec
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    pos_params = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if "window_radius" in sig.parameters:
+        return fn(k_arg, sigma_root, window_radius=window_radius)
+    if "r_trunc" in sig.parameters:
+        return fn(k_arg, sigma_root, r_trunc=window_radius)
+    if has_var_pos or len(pos_params) >= 3:
+        return fn(k_arg, sigma_root, window_radius)
+    if has_var_kw:
+        return fn(k_arg, sigma_root, window_radius=window_radius)
+    return fn(k_arg, sigma_root)
+
+
+def _call_diff_fourier(
+    kernel: Any,
+    k_grids: tuple[np.ndarray, ...],
+    k_vec: np.ndarray,
+    sigma_fine: float,
+    sigma_coarse: float,
+) -> np.ndarray:
+    """Invoke ``kernel.eval_diff_fourier`` honoring parameter order and k-grid shape."""
+    fn = kernel.eval_diff_fourier
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    first_name = params[0].name if params else ""
+    second_name = params[1].name if len(params) >= 2 else ""
+    k_arg: Any = k_grids if first_name == "k_grid" else k_vec
+    if second_name == "sigma_coarse":
+        return fn(k_arg, sigma_coarse, sigma_fine)
+    return fn(k_arg, sigma_fine, sigma_coarse)
+
+
+def _resolve_plan_sigma(plan: Any, level: int, box_extent: float) -> float:
+    """Extract splitting scale :math:`\\sigma_\\ell` for *level* from *plan*."""
+    if hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
+        if level == 0:
+            return float(plan.root_level.sigma_fine)
+        diff_levels = plan.diff_levels
+        if level - 1 < len(diff_levels):
+            return float(diff_levels[level - 1].sigma_fine)
+        return float(plan.root_level.sigma_fine) * (0.5**level)
+    if hasattr(plan, "sigma_for_level") and callable(plan.sigma_for_level):
+        fn = plan.sigma_for_level
+        n_params = len(inspect.signature(fn).parameters)
+        return float(fn(level, box_extent) if n_params >= 2 else fn(level))
+    sigma_levels = getattr(plan, "sigma_levels", None)
+    if sigma_levels is not None:
+        return float(sigma_levels[level])
+    sigma_factor = getattr(plan, "sigma_factor", None)
+    if sigma_factor is None:
+        sigma_factor = getattr(plan, "sigma_over_b", None)
+    if sigma_factor is None:
+        raise AttributeError(
+            "plan must provide root_level/diff_levels, sigma_for_level, sigma_levels, "
+            "sigma_factor, or sigma_over_b"
+        )
+    return float(sigma_factor) * float(box_extent)
+
+
+def _resolve_plan_pw_grid(
+    plan: Any,
+    dim: int,
+    level: int,
+    box_extent: float,
+    *,
+    is_root: bool,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return ``(k_1d, w_1d, window_radius)`` for a root or difference level."""
+    if hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
+        plan_root_ext = getattr(plan, "root_extent", None)
+        if plan_root_ext is not None and is_root:
+            if not math.isclose(
+                float(plan_root_ext), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
+            ):
+                raise ValueError(
+                    f"DMK plan root_extent ({float(plan_root_ext)!r}) does not match "
+                    f"tree root_extent ({float(box_extent)!r})"
+                )
+        if is_root:
+            lvl = plan.root_level
+            r_trunc = math.sqrt(dim) * float(box_extent)
+            return (
+                np.asarray(lvl.k_1d, dtype=np.float64),
+                np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
+                r_trunc,
+            )
+        lvl = plan.diff_levels[level]
+        if not math.isclose(
+            float(lvl.box_extent), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
+        ):
+            raise ValueError(
+                f"DMK plan level {level} box_extent ({float(lvl.box_extent)!r}) does not "
+                f"match tree box_extent ({float(box_extent)!r})"
+            )
+        return (
+            np.asarray(lvl.k_1d, dtype=np.float64),
+            np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
+            0.0,
+        )
+
+    grid_kind = getattr(plan, "pw_grid_kind", "auto")
+    if is_root:
+        if hasattr(plan, "root_pw_grid") and callable(plan.root_pw_grid):
+            res = plan.root_pw_grid(box_extent)
+            if len(res) == 3:
+                return (
+                    np.asarray(res[0], dtype=np.float64),
+                    np.asarray(res[1], dtype=np.float64),
+                    float(res[2]),
+                )
+            k_1d, w_1d = res
+            win_fac = getattr(plan, "root_window_factor", None)
+            win_r = float(win_fac) * box_extent if win_fac is not None else math.sqrt(dim) * box_extent
+            return np.asarray(k_1d, dtype=np.float64), np.asarray(w_1d, dtype=np.float64), win_r
+
+        n_pw = getattr(plan, "n_pw_root", None)
+        if n_pw is None:
+            n_pw = getattr(plan, "n_pw", None) or getattr(plan, "pw_order", None)
+        if n_pw is None:
+            raise AttributeError("plan must provide n_pw (or n_pw_root / pw_order)")
+        win_fac = getattr(plan, "root_window_factor", None)
+        window_radius = (
+            float(win_fac) * box_extent
+            if win_fac is not None
+            else (math.sqrt(dim) + 0.05) * box_extent
+        )
+        period_fac = getattr(plan, "root_period_factor", None)
+        if period_fac is None:
+            base_pf = float(getattr(plan, "pw_period_factor", 3.0))
+            period_fac = max(base_pf, (window_radius / box_extent) + 1.05)
+        h_pw = (2.0 * math.pi) / (float(period_fac) * box_extent)
+        k_1d, w_1d = _uniform_pw_grid_1d(int(n_pw), h_pw, grid_kind=grid_kind)
+        return k_1d, w_1d, window_radius
+
+    if hasattr(plan, "level_pw_grid") and callable(plan.level_pw_grid):
+        k_1d, w_1d = plan.level_pw_grid(level, box_extent)
+        return np.asarray(k_1d, dtype=np.float64), np.asarray(w_1d, dtype=np.float64), 0.0
+
+    n_pw = getattr(plan, "n_pw", None) or getattr(plan, "pw_order", None)
+    if n_pw is None:
+        raise AttributeError("plan must provide n_pw or pw_order")
+    h_pw_factor = getattr(plan, "h_pw_factor", None)
+    if h_pw_factor is not None:
+        h_pw = float(h_pw_factor) / box_extent
+    else:
+        period_fac = float(getattr(plan, "pw_period_factor", 3.0))
+        h_pw = (2.0 * math.pi) / (period_fac * box_extent)
+    k_1d, w_1d = _uniform_pw_grid_1d(int(n_pw), h_pw, grid_kind=grid_kind)
+    return k_1d, w_1d, 0.0
+
+
+def _build_leaf_gather_indices(
+    tree_sources: np.ndarray,
+    leaf_boxes: np.ndarray,
+    box_centers: np.ndarray,
+    box_levels: np.ndarray,
+    box_source_starts: np.ndarray,
+    box_source_counts: np.ndarray,
+    root_extent: float,
+    q_nodes_1d: np.ndarray,
+) -> np.ndarray:
+    """Build ``(n_leaves, n_q)`` int64 gather indices mapping points to tensor order."""
+    dim = int(tree_sources.shape[0])
+    q_order = int(q_nodes_1d.size)
+    n_q = q_order**dim
+    n_leaves = int(leaf_boxes.size)
+
+    gather_idx = np.empty((n_leaves, n_q), dtype=np.int64)
+    strides = np.array([q_order ** (dim - 1 - ax) for ax in range(dim)], dtype=np.int64)
+
+    for li, bid in enumerate(leaf_boxes.tolist()):
+        cnt = int(box_source_counts[bid])
+        if cnt != n_q:
+            raise ValueError(
+                f"leaf box {bid} has {cnt} points, expected q_order**dim = {n_q}"
+            )
+        beg = int(box_source_starts[bid])
+        pts = tree_sources[:, beg : beg + n_q]  # (dim, n_q)
+        b_ext = root_extent * (0.5 ** int(box_levels[bid]))
+        center = box_centers[:, bid]
+        ref = 2.0 * (pts - center[:, None]) / b_ext  # (dim, n_q) in [-1, 1]
+
+        # Match each coordinate to its nearest 1D quadrature node index
+        local_flat = np.zeros(n_q, dtype=np.int64)
+        for ax in range(dim):
+            diffs = np.abs(ref[ax, :, None] - q_nodes_1d[None, :])
+            idx_ax = np.argmin(diffs, axis=1)
+            if float(np.max(diffs[np.arange(n_q), idx_ax])) > 1e-6:
+                raise ValueError(
+                    f"leaf box {bid} points do not lie on the {q_order}-point "
+                    "tensor-product Gauss-Legendre grid"
+                )
+            local_flat += idx_ax * strides[ax]
+
+        # Invert permutation: gather_idx[li, tensor_id] = tree_particle_id
+        order = np.empty(n_q, dtype=np.int64)
+        order[local_flat] = np.arange(beg, beg + n_q, dtype=np.int64)
+        gather_idx[li] = order
+
+    return np.ascontiguousarray(gather_idx, dtype=np.int64)
+
+
+def _find_colleagues_at_level(
+    level_boxes: np.ndarray,
+    box_centers: np.ndarray,
+    is_leaf: np.ndarray,
+    box_extent: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build symmetric Rule-B colleague CSR for *level_boxes*.
+
+    Includes every colleague pair ``(bt, bs)`` at the level (including self
+    ``bt == bs``) satisfying ``max_a |c_a(bt) - c_a(bs)| <= 1.01 * box_extent``
+    where at least one of ``bt, bs`` is a non-leaf box.
+
+    :returns: ``(active_boxes, csr_starts, pair_sbox_local, pair_shift_ids)``.
+    """
+    dim = int(box_centers.shape[0])
+    n_lev = int(level_boxes.size)
+    if n_lev == 0:
+        return (
+            np.empty(0, dtype=np.int32),
+            np.zeros(1, dtype=np.int32),
+            np.zeros(1, dtype=np.int32),
+            np.zeros((1, dim), dtype=np.int32),
+        )
+
+    centers = box_centers[:, level_boxes].T  # (n_lev, dim)
+    # Integer lattice coordinates at this level (exact for boxtree grids!)
+    origin = np.min(centers, axis=0)
+    grid_idx = np.rint((centers - origin[None, :]) / box_extent).astype(np.int64)
+    key_to_pos: dict[tuple[int, ...], int] = {
+        tuple(int(v) for v in grid_idx[i]): i for i in range(n_lev)
+    }
+
+    # Precompute neighbor offsets in {-1, 0, +1}^dim
+    offsets = np.array(
+        np.meshgrid(*([(-1, 0, 1)] * dim), indexing="ij"), dtype=np.int64
+    ).reshape(dim, -1).T  # (3**dim, dim)
+
+    lev_is_leaf = is_leaf[level_boxes]
+    if np.all(lev_is_leaf):
+        return (
+            np.empty(0, dtype=np.int32),
+            np.zeros(1, dtype=np.int32),
+            np.zeros(1, dtype=np.int32),
+            np.zeros((1, dim), dtype=np.int32),
+        )
+
+    # First pass: collect pairs in level-local positions
+    t_list: list[int] = []
+    s_list: list[int] = []
+    sid_list: list[tuple[int, ...]] = []
+
+    for pos_t in range(n_lev):
+        gt = grid_idx[pos_t]
+        t_leaf = bool(lev_is_leaf[pos_t])
+        for off in offsets:
+            # source lattice = target - off  =>  c_t - c_s = +off * box_extent
+            gs = tuple(int(gt[a] - off[a]) for a in range(dim))
+            pos_s = key_to_pos.get(gs)
+            if pos_s is None:
+                continue
+            if t_leaf and bool(lev_is_leaf[pos_s]):
+                continue
+            # Double check geometric tolerance
+            if np.max(np.abs(centers[pos_t] - centers[pos_s])) > 1.01 * box_extent:
+                continue
+            t_list.append(pos_t)
+            s_list.append(pos_s)
+            sid_list.append(tuple(int(off[a]) + 1 for a in range(dim)))
+
+    if not t_list:
+        return (
+            np.empty(0, dtype=np.int32),
+            np.zeros(1, dtype=np.int32),
+            np.zeros(1, dtype=np.int32),
+            np.zeros((1, dim), dtype=np.int32),
+        )
+
+    t_arr = np.asarray(t_list, dtype=np.int32)
+    s_arr = np.asarray(s_list, dtype=np.int32)
+    sid_arr = np.asarray(sid_list, dtype=np.int32)
+
+    active_pos = np.unique(np.concatenate([t_arr, s_arr]))
+    n_active = int(active_pos.size)
+    pos_to_act = np.full(n_lev, -1, dtype=np.int32)
+    pos_to_act[active_pos] = np.arange(n_active, dtype=np.int32)
+
+    t_act = pos_to_act[t_arr]
+    s_act = pos_to_act[s_arr]
+    order = np.argsort(t_act, kind="stable")
+    t_act = t_act[order]
+    s_act = np.ascontiguousarray(s_act[order], dtype=np.int32)
+    sid_arr = np.ascontiguousarray(sid_arr[order], dtype=np.int32)
+
+    counts = np.bincount(t_act, minlength=n_active).astype(np.int32)
+    csr_starts = np.empty(n_active + 1, dtype=np.int32)
+    csr_starts[0] = 0
+    np.cumsum(counts, out=csr_starts[1:])
+
+    active_boxes = np.ascontiguousarray(level_boxes[active_pos], dtype=np.int32)
+    return active_boxes, csr_starts, s_act, sid_arr
+
+
+def _build_list1_leaf_pairs(
+    leaf_boxes: np.ndarray,
+    box_centers: np.ndarray,
+    box_levels: np.ndarray,
+    root_extent: float,
+    trav: Any | None,
+    queue: cl.CommandQueue | None = None,
+) -> list[tuple[int, int]]:
+    """Return all List 1 leaf pairs ``(leaf_pos_t, leaf_pos_s)``."""
+    n_leaves = int(leaf_boxes.size)
+    n_boxes = int(box_levels.size)
+    box_to_leaf = np.full(n_boxes, -1, dtype=np.int32)
+    box_to_leaf[leaf_boxes] = np.arange(n_leaves, dtype=np.int32)
+
+    if trav is not None:
+        tboxes = _to_host(trav.target_boxes, queue).astype(np.int32)
+        starts = _to_host(trav.neighbor_source_boxes_starts, queue).astype(np.int64)
+        lists = _to_host(trav.neighbor_source_boxes_lists, queue).astype(np.int32)
+        pairs: list[tuple[int, int]] = []
+        for idx, tb in enumerate(tboxes.tolist()):
+            lt = int(box_to_leaf[tb])
+            if lt < 0:
+                continue
+            a, b = int(starts[idx]), int(starts[idx + 1])
+            for sb in lists[a:b].tolist():
+                ls = int(box_to_leaf[sb])
+                if ls >= 0:
+                    pairs.append((lt, ls))
+        return pairs
+
+    # Geometric List 1 fallback: O(N_leaves) level + integer lattice hash lookup.
+    # Two closed leaf boxes intersect iff max_a |c_a(A) - c_a(B)| <= 0.5*(b_A + b_B) + tol.
+    if n_leaves == 0:
+        return []
+    centers = box_centers[:, leaf_boxes].T  # (n_leaves, dim)
+    dim = int(centers.shape[1])
+    leaf_levs = box_levels[leaf_boxes].astype(np.int32)
+    extents = root_extent * np.exp2(-leaf_levs.astype(np.float64))
+    root_origin = box_centers[:, 0] - 0.5 * root_extent
+
+    grid_by_lev: dict[int, dict[tuple[int, ...], int]] = {}
+    leaves_by_lev: dict[int, list[int]] = {}
+    coords_all: list[tuple[int, ...]] = []
+    for lt in range(n_leaves):
+        lev = int(leaf_levs[lt])
+        b_ext = float(extents[lt])
+        coord = tuple(int(math.floor((centers[lt, a] - root_origin[a]) / b_ext)) for a in range(dim))
+        coords_all.append(coord)
+        grid_by_lev.setdefault(lev, {})[coord] = lt
+        leaves_by_lev.setdefault(lev, []).append(lt)
+
+    same_offsets = list(itertools.product((-1, 0, 1), repeat=dim))
+    fine_offsets = list(itertools.product((-1, 0, 1, 2), repeat=dim))
+    levels_present = sorted(grid_by_lev)
+
+    pairs = []
+    for lt in range(n_leaves):
+        lev_t = int(leaf_levs[lt])
+        ext_t = float(extents[lt])
+        c_t = centers[lt]
+        coord_t = coords_all[lt]
+
+        for lev_s in levels_present:
+            g_s = grid_by_lev[lev_s]
+            if lev_s == lev_t:
+                for off in same_offsets:
+                    ls = g_s.get(tuple(coord_t[a] + off[a] for a in range(dim)))
+                    if ls is not None:
+                        thresh = ext_t + 1e-10 * ext_t
+                        if float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                            pairs.append((lt, ls))
+            elif lev_s == lev_t - 1:
+                p_coord = tuple(coord_t[a] >> 1 for a in range(dim))
+                ext_s = float(root_extent * (0.5**lev_s))
+                thresh = 0.5 * (ext_t + ext_s) + 1e-10 * min(ext_t, ext_s)
+                for off in same_offsets:
+                    ls = g_s.get(tuple(p_coord[a] + off[a] for a in range(dim)))
+                    if ls is not None and float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                        pairs.append((lt, ls))
+            elif lev_s == lev_t + 1:
+                ext_s = float(root_extent * (0.5**lev_s))
+                thresh = 0.5 * (ext_t + ext_s) + 1e-10 * min(ext_t, ext_s)
+                for off in fine_offsets:
+                    ls = g_s.get(tuple((coord_t[a] << 1) + off[a] for a in range(dim)))
+                    if ls is not None and float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                        pairs.append((lt, ls))
+            else:
+                # Non-2:1 graded level jump fallback for just that distant level
+                ext_s = float(root_extent * (0.5**lev_s))
+                thresh = 0.5 * (ext_t + ext_s) + 1e-10 * min(ext_t, ext_s)
+                for ls in leaves_by_lev[lev_s]:
+                    if float(np.max(np.abs(centers[ls] - c_t))) <= thresh:
+                        pairs.append((lt, ls))
+    return pairs
+
+
+class DMKBoxTreeSolver:
+    """Device-resident multilevel DMK solver on a Volumential boxtree.
+
+    :arg queue: OpenCL command queue.
+    :arg tree: :class:`boxtree.Tree` carrying tensor-product leaf quadrature
+        nodes (e.g. from :func:`volumential.meshgen.build_geometry_info` or
+        :func:`volumential.tree_interactive_build.build_particle_tree_from_box_tree`).
+    :arg kernel: DMK kernel object implementing :class:`DMKKernelProtocol`.
+    :arg plan: :class:`DMKPlanSpec` (or duck-typed plan from
+        ``volumential.dmk.splitting.select_dmk_parameters``).
+    :arg trav: optional :class:`boxtree.traversal.FMMTraversalInfo` providing
+        List 1 neighbor lists (computed geometrically when omitted).
+    :arg q_order: optional 1D Gauss-Legendre quadrature order per leaf axis
+        (inferred automatically from leaf point counts when omitted).
+    :arg transform: Loopy transform choice (``'auto'``, ``'cpu'``, or ``'gpu'``).
+    :arg local_evaluator: optional custom List 1 residual callback
+        ``local_evaluator(solver, charges_tree_dev, out_pot_tree_dev, queue)``
+        (e.g. wrapping Volumential's precomputed ``NearFieldInteractionTable``).
+    :arg exclude_self: if True (default), the built-in direct local residual
+        evaluator excludes the singular self-particle term ``i == j`` by
+        subtracting the exact smooth self-value :math:`W_{\\sigma}(\\mathbf{0})`.
+        Set to False for non-singular smooth kernels where ``i == j`` is included.
+    :arg dtype: floating-point precision for proxy and potential buffers
+        (default ``np.float64``).
+    """
+
+    def __init__(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        kernel: DMKKernelProtocol,
+        plan: Any,
+        *,
+        trav: Any | None = None,
+        q_order: int | None = None,
+        n_proxy: int | None = None,
+        transform: str = "auto",
+        local_evaluator: Callable[..., Any] | None = None,
+        exclude_self: bool = True,
+        dtype: np.dtype | type = np.float64,
+    ) -> None:
+        self.queue = queue
+        self.tree = tree
+        self.trav = trav
+        self.kernel = kernel
+        self.plan = plan
+        self.transform = transform
+        self.local_evaluator = local_evaluator
+        self.exclude_self = bool(exclude_self)
+        self._dmk_executors: dict[tuple[Any, ...], Any] = {}
+
+        self.dim = int(kernel.dim)
+        self.n_in = int(kernel.n_in)
+        self.n_out = int(kernel.n_out)
+        self.is_complex = bool(kernel.is_complex)
+
+        real_dtype = np.dtype(dtype)
+        if real_dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
+        self.real_dtype = real_dtype
+        self.complex_dtype = (
+            np.dtype(np.complex64)
+            if real_dtype == np.dtype(np.float32)
+            else np.dtype(np.complex128)
+        )
+        self.proxy_dtype = self.complex_dtype if self.is_complex else self.real_dtype
+
+        # Extract tree arrays to host once during precomputation.
+        self.root_extent = float(tree.root_extent)
+        box_levels = _to_host(tree.box_levels, queue).astype(np.int32)
+        n_boxes = int(box_levels.size)
+        box_centers = _to_host(tree.box_centers, queue)[:, :n_boxes].astype(np.float64)
+        box_child_ids = _to_host(tree.box_child_ids, queue)[:, :n_boxes].astype(np.int32)
+        box_source_starts = _to_host(tree.box_source_starts, queue).astype(np.int64)
+        box_source_counts = _to_host(tree.box_source_counts_nonchild, queue).astype(
+            np.int32
+        )
+
+        if box_centers.shape[0] != self.dim:
+            raise ValueError(
+                f"tree dimension {box_centers.shape[0]} != kernel.dim {self.dim}"
+            )
+
+        self.n_boxes = n_boxes
+        self.max_level = int(np.max(box_levels)) if n_boxes > 0 else 0
+        self.box_levels_host = box_levels
+        self.box_centers_host = box_centers
+        self.is_leaf_host = np.all(box_child_ids == 0, axis=0)
+        self.leaf_boxes_host = np.flatnonzero(self.is_leaf_host).astype(np.int32)
+        self.n_leaves = int(self.leaf_boxes_host.size)
+
+        # Extract tree-ordered source coordinates (dim, n_pts)
+        tree_sources = np.ascontiguousarray(
+            np.stack(
+                [_to_host(c, queue).astype(np.float64) for c in tree.sources], axis=0
+            )
+        )
+        self.tree_sources_host = tree_sources
+        self.n_pts = int(tree_sources.shape[1])
+
+        # User <-> tree particle order permutations
+        if getattr(tree, "user_source_ids", None) is not None:
+            self.user_source_ids_host = _to_host(tree.user_source_ids, queue).astype(
+                np.int64
+            )
+        else:
+            self.user_source_ids_host = np.arange(self.n_pts, dtype=np.int64)
+        if getattr(tree, "sorted_target_ids", None) is not None:
+            self.sorted_target_ids_host = _to_host(
+                tree.sorted_target_ids, queue
+            ).astype(np.int64)
+        else:
+            inv = np.empty(self.n_pts, dtype=np.int64)
+            inv[self.user_source_ids_host] = np.arange(self.n_pts, dtype=np.int64)
+            self.sorted_target_ids_host = inv
+
+        # Determine 1D leaf quadrature order q_order
+        if q_order is None:
+            if self.n_leaves == 0:
+                raise ValueError("tree has no leaf boxes")
+            n_q0 = int(box_source_counts[self.leaf_boxes_host[0]])
+            q_guess = round(n_q0 ** (1.0 / self.dim))
+            if q_guess**self.dim != n_q0:
+                raise ValueError(
+                    f"leaf point count {n_q0} is not a {self.dim}D tensor power; "
+                    "pass q_order explicitly"
+                )
+            q_order = q_guess
+        self.q_order = int(q_order)
+        self.n_q = self.q_order**self.dim
+
+        q_quad = LegendreGaussQuadrature(self.q_order - 1, force_dim_axis=True)
+        q_nodes_1d = np.ascontiguousarray(
+            np.asarray(q_quad.nodes, dtype=np.float64).ravel()
+        )
+        self.leaf_gather_idx_host = _build_leaf_gather_indices(
+            tree_sources,
+            self.leaf_boxes_host,
+            box_centers,
+            box_levels,
+            box_source_starts,
+            box_source_counts,
+            self.root_extent,
+            q_nodes_1d,
+        )
+        self.leaf_gather_idx_dev = cla.to_device(queue, self.leaf_gather_idx_host)
+        self.leaf_boxes_dev = cla.to_device(queue, self.leaf_boxes_host)
+
+        # Precompute 1D proxy nodes & P2Proxy / Proxy2P / Parent2Child / Proxy2Parent
+        resolved_n_proxy = n_proxy
+        if resolved_n_proxy is None:
+            resolved_n_proxy = getattr(plan, "n_proxy", None)
+        if resolved_n_proxy is None:
+            resolved_n_proxy = getattr(plan, "proxy_order", None)
+        if resolved_n_proxy is None and hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
+            import scipy.special as sp
+
+            # Select smallest Chebyshev order resolving exp(i * omega * t) on [-1, 1] to eps.
+            eps_tol = float(getattr(plan, "eps", 1e-6))
+            omegas = [0.5 * float(plan.root_level.box_extent) * float(plan.root_level.k_max)]
+            omegas.extend(
+                0.5 * float(lvl.box_extent) * float(lvl.k_max) for lvl in plan.diff_levels
+            )
+            omega_max = max(omegas)
+            p_cand = max(self.q_order, int(math.ceil(omega_max)) + 4)
+            while p_cand < 512 and 2.0 * abs(float(sp.jv(p_cand, omega_max))) > 0.1 * eps_tol:
+                p_cand += 1
+            resolved_n_proxy = p_cand
+        if resolved_n_proxy is None:
+            raise AttributeError("plan must provide n_proxy, proxy_order, or root_level/diff_levels")
+        self.n_proxy = int(resolved_n_proxy)
+        self.proxy_basis = str(getattr(plan, "proxy_basis", "chebyshev"))
+        proxy_nodes = _proxy_nodes_1d(self.n_proxy, self.proxy_basis)
+        self.proxy_nodes_host = proxy_nodes
+
+        m_p2proxy = np.ascontiguousarray(
+            evaluate_lagrange_basis_1d_all(proxy_nodes, q_nodes_1d),
+            dtype=self.real_dtype,
+        )  # (n_proxy, q_order)
+        m_proxy2p = np.ascontiguousarray(m_p2proxy.T, dtype=self.real_dtype)
+        m_p2proxy_dev = cla.to_device(queue, m_p2proxy)
+        m_proxy2p_dev = cla.to_device(queue, m_proxy2p)
+        self.p2proxy_mats_dev = tuple([m_p2proxy_dev] * self.dim)
+        self.proxy2p_mats_dev = tuple([m_proxy2p_dev] * self.dim)
+
+        # Two 1D refinement/coarsening matrices (left half s=0, right half s=1)
+        m_refine_1d = []
+        m_coarsen_1d = []
+        for s in (0, 1):
+            mapped = 0.5 * (proxy_nodes + (2 * s - 1))
+            mat_r = np.ascontiguousarray(
+                evaluate_lagrange_basis_1d_all(proxy_nodes, mapped).T,
+                dtype=self.real_dtype,
+            )  # (n_proxy, n_proxy)
+            m_refine_1d.append(cla.to_device(queue, mat_r))
+            m_coarsen_1d.append(cla.to_device(queue, np.ascontiguousarray(mat_r.T)))
+
+        # Per-octant tuple of dim 1D matrices for Parent2Child and Proxy2Parent
+        n_octants = 1 << self.dim
+        self.parent2child_mats_dev: tuple[tuple[cla.Array, ...], ...] = tuple(
+            tuple(m_refine_1d[(slot >> ax) & 1] for ax in range(self.dim))
+            for slot in range(n_octants)
+        )
+        self.proxy2parent_mats_dev: tuple[tuple[cla.Array, ...], ...] = tuple(
+            tuple(m_coarsen_1d[(slot >> ax) & 1] for ax in range(self.dim))
+            for slot in range(n_octants)
+        )
+
+        # Precompute per-level octant child/parent index maps using exact geometry
+        self.octant_levels: list[Any] = []
+        for lev in range(1, self.max_level + 1):
+            slot_ch: list[list[int]] = [[] for _ in range(n_octants)]
+            slot_pa: list[list[int]] = [[] for _ in range(n_octants)]
+            parents_at_prev = np.flatnonzero(
+                (box_levels == lev - 1) & (~self.is_leaf_host)
+            )
+            for pid in parents_at_prev.tolist():
+                p_center = box_centers[:, pid]
+                for raw_cid in box_child_ids[:, pid].tolist():
+                    cid = int(raw_cid)
+                    if cid == 0:
+                        continue
+                    c_center = box_centers[:, cid]
+                    slot = 0
+                    for ax in range(self.dim):
+                        if c_center[ax] > p_center[ax]:
+                            slot |= 1 << ax
+                    slot_ch[slot].append(cid)
+                    slot_pa[slot].append(pid)
+
+            self.octant_levels.append(
+                _OctantLevelMap(
+                    level=lev,
+                    slot_children_dev=tuple(
+                        cla.to_device(queue, np.asarray(ch, dtype=np.int32))
+                        if ch
+                        else None
+                        for ch in slot_ch
+                    ),
+                    slot_parents_dev=tuple(
+                        cla.to_device(queue, np.asarray(pa, dtype=np.int32))
+                        if pa
+                        else None
+                        for pa in slot_pa
+                    ),
+                )
+            )
+
+        # Precompute per-level splitting scales sigma_0, ..., sigma_{max_level}
+        self.sigma_levels: list[float] = [
+            _resolve_plan_sigma(plan, lev, self.root_extent * (0.5**lev))
+            for lev in range(self.max_level + 1)
+        ]
+
+        # Precompute Root level (G_root) PW plan
+        self.root_pw_plan = self._build_root_pw_plan(queue, proxy_nodes)
+
+        # Precompute Difference levels (D_0, ..., D_{max_level - 1}) PW plans
+        self.diff_pw_plans: list[Any] = [
+            self._build_diff_pw_plan(queue, lev, proxy_nodes)
+            for lev in range(self.max_level)
+        ]
+
+        # Exact cumulative W_{sigma_s}(0) = G_root(0) + sum_{ell < s} D_ell(0)
+        # used for exact self-exclusion on discrete point sums.
+        w_zero = [self.root_pw_plan.zero_val_host.copy()]
+        for lev in range(self.max_level):
+            w_zero.append(w_zero[-1] + self.diff_pw_plans[lev].zero_val_host)
+        self.w_smooth_at_zero: list[np.ndarray] = w_zero
+
+        # Precompute List 1 leaf neighbor pairs for local residual evaluation
+        self.list1_leaf_pairs = _build_list1_leaf_pairs(
+            self.leaf_boxes_host,
+            box_centers,
+            box_levels,
+            self.root_extent,
+            trav,
+            queue=queue,
+        )
+
+    def _build_root_pw_plan(
+        self, queue: cl.CommandQueue, proxy_nodes: np.ndarray
+    ) -> Any:
+        """Precompute root smooth kernel :math:`G_{\\mathrm{root}}` device plan."""
+        b0 = self.root_extent
+        k_1d, w_1d, win_r = _resolve_plan_pw_grid(
+            self.plan, self.dim, 0, b0, is_root=True
+        )
+        n_pw = int(k_1d.size)
+        pw_shape = (n_pw,) * self.dim
+
+        k_grids = tuple(np.meshgrid(*([k_1d] * self.dim), indexing="ij"))
+        k_vec = np.stack(k_grids, axis=0)  # (dim, *pw_shape)
+        w_nd = np.prod(np.stack(np.meshgrid(*([w_1d] * self.dim), indexing="ij"), axis=0), axis=0)
+
+        sym_raw = _call_root_fourier(self.kernel, k_grids, k_vec, self.sigma_levels[0], win_r)
+        sym = _normalize_kernel_eval(sym_raw, self.n_out, self.n_in, pw_shape)
+        sym_weighted = sym * w_nd[None, None, ...]
+        zero_val = np.sum(sym_weighted, axis=tuple(range(2, 2 + self.dim)))
+        if not self.is_complex:
+            zero_val = np.real(zero_val)
+
+        sym_dtype = self.complex_dtype if np.iscomplexobj(sym_weighted) else self.real_dtype
+        sym_dev = cla.to_device(queue, np.ascontiguousarray(sym_weighted, dtype=sym_dtype))
+
+        phase = np.outer(k_1d, 0.5 * b0 * proxy_nodes)
+        m_p2pw = np.ascontiguousarray(np.exp(-1j * phase), dtype=self.complex_dtype)
+        m_pw2p = np.ascontiguousarray(np.exp(+1j * phase).T, dtype=self.complex_dtype)
+        m_p2pw_dev = cla.to_device(queue, m_p2pw)
+        m_pw2p_dev = cla.to_device(queue, m_pw2p)
+
+        shift_one = cla.to_device(queue, np.ones((1, n_pw), dtype=self.complex_dtype))
+        return _LevelPWPlan(
+            level=0,
+            box_extent=b0,
+            n_active=1,
+            n_pairs=1,
+            active_boxes_dev=cla.to_device(queue, np.array([0], dtype=np.int32)),
+            csr_starts_dev=cla.to_device(queue, np.array([0, 1], dtype=np.int32)),
+            pair_sbox_dev=cla.to_device(queue, np.array([0], dtype=np.int32)),
+            pair_shift_ids_dev=cla.to_device(
+                queue, np.zeros((1, self.dim), dtype=np.int32)
+            ),
+            shifts_1d_dev=tuple([shift_one] * self.dim),
+            symbol_dev=sym_dev,
+            proxy2pw_mats_dev=tuple([m_p2pw_dev] * self.dim),
+            pw2proxy_mats_dev=tuple([m_pw2p_dev] * self.dim),
+            zero_val_host=np.asarray(zero_val),
+        )
+
+    def _build_diff_pw_plan(
+        self, queue: cl.CommandQueue, level: int, proxy_nodes: np.ndarray
+    ) -> Any:
+        """Precompute difference kernel :math:`D_\\ell` device plan at *level*."""
+        b_ell = self.root_extent * (0.5**level)
+        k_1d, w_1d, _ = _resolve_plan_pw_grid(
+            self.plan, self.dim, level, b_ell, is_root=False
+        )
+        n_pw = int(k_1d.size)
+        pw_shape = (n_pw,) * self.dim
+
+        k_grids = tuple(np.meshgrid(*([k_1d] * self.dim), indexing="ij"))
+        k_vec = np.stack(k_grids, axis=0)
+        w_nd = np.prod(np.stack(np.meshgrid(*([w_1d] * self.dim), indexing="ij"), axis=0), axis=0)
+
+        sigma_c = self.sigma_levels[level]
+        sigma_f = self.sigma_levels[level + 1]
+        sym_raw = _call_diff_fourier(self.kernel, k_grids, k_vec, sigma_f, sigma_c)
+        sym = _normalize_kernel_eval(sym_raw, self.n_out, self.n_in, pw_shape)
+        sym_weighted = sym * w_nd[None, None, ...]
+        zero_val = np.sum(sym_weighted, axis=tuple(range(2, 2 + self.dim)))
+        if not self.is_complex:
+            zero_val = np.real(zero_val)
+
+        sym_dtype = self.complex_dtype if np.iscomplexobj(sym_weighted) else self.real_dtype
+        sym_dev = cla.to_device(queue, np.ascontiguousarray(sym_weighted, dtype=sym_dtype))
+
+        phase = np.outer(k_1d, 0.5 * b_ell * proxy_nodes)
+        m_p2pw = np.ascontiguousarray(np.exp(-1j * phase), dtype=self.complex_dtype)
+        m_pw2p = np.ascontiguousarray(np.exp(+1j * phase).T, dtype=self.complex_dtype)
+        m_p2pw_dev = cla.to_device(queue, m_p2pw)
+        m_pw2p_dev = cla.to_device(queue, m_pw2p)
+
+        # 3 shift codes {-1, 0, +1} -> exp(+i * k * b_ell * delta)
+        deltas = np.array([-1.0, 0.0, 1.0], dtype=np.float64)
+        shifts_1d = np.ascontiguousarray(
+            np.exp(1j * np.outer(deltas * b_ell, k_1d)), dtype=self.complex_dtype
+        )
+        shifts_dev = cla.to_device(queue, shifts_1d)
+
+        level_boxes = np.flatnonzero(self.box_levels_host == level).astype(np.int32)
+        active_boxes, csr_starts, pair_sbox, pair_sids = _find_colleagues_at_level(
+            level_boxes,
+            self.box_centers_host,
+            self.is_leaf_host,
+            b_ell,
+        )
+        n_active = int(active_boxes.size)
+        n_pairs = int(csr_starts[-1]) if n_active > 0 else 0
+
+        return _LevelPWPlan(
+            level=level,
+            box_extent=b_ell,
+            n_active=n_active,
+            n_pairs=n_pairs,
+            active_boxes_dev=cla.to_device(
+                queue, active_boxes if n_active > 0 else np.zeros(1, dtype=np.int32)
+            ),
+            csr_starts_dev=cla.to_device(queue, csr_starts),
+            pair_sbox_dev=cla.to_device(queue, pair_sbox),
+            pair_shift_ids_dev=cla.to_device(queue, pair_sids),
+            shifts_1d_dev=tuple([shifts_dev] * self.dim),
+            symbol_dev=sym_dev,
+            proxy2pw_mats_dev=tuple([m_p2pw_dev] * self.dim),
+            pw2proxy_mats_dev=tuple([m_pw2p_dev] * self.dim),
+            zero_val_host=np.asarray(zero_val),
+        )
+
+    def _eval_local_direct(
+        self,
+        charges_tree_host: np.ndarray,
+    ) -> np.ndarray:
+        """Evaluate List 1 local residual :math:`G_{\\mathrm{local}}` directly on host."""
+        out_dtype = self.complex_dtype if self.is_complex else self.real_dtype
+        out = np.zeros((self.n_out, self.n_pts), dtype=out_dtype)
+
+        pts = self.tree_sources_host  # (dim, n_pts)
+        leaf_levels = self.box_levels_host[self.leaf_boxes_host]
+        gidx = self.leaf_gather_idx_host  # (n_leaves, n_q)
+
+        for lt, ls in self.list1_leaf_pairs:
+            t_ids = gidx[lt]
+            s_ids = gidx[ls]
+            lev_max = max(int(leaf_levels[lt]), int(leaf_levels[ls]))
+            sigma = self.sigma_levels[lev_max]
+
+            xt = pts[:, t_ids]  # (dim, n_q)
+            xs = pts[:, s_ids]  # (dim, n_q)
+            r_vec = xt[:, :, None] - xs[:, None, :]  # (dim, n_q, n_q)
+
+            if lt == ls and self.exclude_self:
+                # Avoid division by zero on diagonal before replacing with -W_sigma(0)
+                diag = np.arange(self.n_q)
+                r_eval = r_vec.copy()
+                r_eval[0, diag, diag] = 1.0
+                k_raw = self.kernel.eval_local_residual(
+                    r_eval.reshape(self.dim, -1), sigma
+                )
+                k_mat = _normalize_kernel_eval(
+                    k_raw, self.n_out, self.n_in, (self.n_q * self.n_q,)
+                ).reshape(self.n_out, self.n_in, self.n_q, self.n_q).astype(
+                    out_dtype, copy=True
+                )
+                w0 = self.w_smooth_at_zero[lev_max].astype(out_dtype, copy=False)
+                k_mat[:, :, diag, diag] = -w0[:, :, None]
+            else:
+                k_raw = self.kernel.eval_local_residual(
+                    r_vec.reshape(self.dim, -1), sigma
+                )
+                k_mat = _normalize_kernel_eval(
+                    k_raw, self.n_out, self.n_in, (self.n_q * self.n_q,)
+                ).reshape(self.n_out, self.n_in, self.n_q, self.n_q).astype(
+                    out_dtype, copy=False
+                )
+
+            qs = charges_tree_host[:, s_ids]  # (n_in, n_q)
+            # out[:, t_ids] += sum_{ci, j} k_mat[co, ci, i, j] * qs[ci, j]
+            out[:, t_ids] += np.einsum("oijm,im->oj", k_mat, qs)
+
+        return out
+
+    def evaluate(
+        self,
+        charges: cla.Array | np.ndarray,
+        *,
+        q_weights: cla.Array | np.ndarray | None = None,
+        in_tree_order: bool = False,
+        include_local: bool = True,
+        transform: str | None = None,
+        return_device: bool = False,
+    ) -> cla.Array | np.ndarray:
+        """Evaluate the DMK potential for input *charges*.
+
+        :arg charges: charge (or density, if *q_weights* is provided) array of
+            shape ``(n_pts,)`` for scalar kernels or ``(n_in, n_pts)``.
+        :arg q_weights: optional shape ``(n_pts,)`` quadrature weights
+            multiplied into *charges* on device.
+        :arg in_tree_order: if True, *charges* (and *q_weights*) are already in
+            ``tree`` particle order and the output is returned in tree order;
+            otherwise user order (``tree.user_source_ids`` /
+            ``tree.sorted_target_ids``) is used.
+        :arg include_local: if True (default), add the List 1 local residual
+            :math:`G_{\\mathrm{local}}`; set to False to return only the smooth
+            multilevel contribution :math:`W_\\sigma`.
+        :arg transform: override default Loopy transform (``'auto'``, ``'cpu'``,
+            or ``'gpu'``).
+        :arg return_device: if True, return a :class:`pyopencl.array.Array`;
+            otherwise return a host :class:`numpy.ndarray`.
+        :returns: potential of shape ``(n_pts,)`` when ``n_out == 1`` and input
+            was 1D, or ``(n_out, n_pts)``.
+        """
+        tf = self.transform if transform is None else transform
+        queue = self.queue
+
+        # Normalize input shape to (n_in, n_pts)
+        is_1d_input = False
+        if isinstance(charges, cla.Array):
+            q_in_host = None
+            q_arr_in = charges
+            if q_arr_in.ndim == 1:
+                if self.n_in != 1:
+                    raise ValueError(
+                        f"1D charges require n_in=1, got n_in={self.n_in}"
+                    )
+                is_1d_input = True
+                q_arr_in = q_arr_in.reshape(1, self.n_pts)
+        else:
+            q_np = np.asarray(charges)
+            if q_np.ndim == 1:
+                if self.n_in != 1:
+                    raise ValueError(
+                        f"1D charges require n_in=1, got n_in={self.n_in}"
+                    )
+                is_1d_input = True
+                q_np = q_np.reshape(1, self.n_pts)
+            q_in_host = q_np
+            q_arr_in = None
+
+        target_in_dtype = self.complex_dtype if self.is_complex else self.real_dtype
+        if q_arr_in is not None:
+            if q_arr_in.shape != (self.n_in, self.n_pts):
+                raise ValueError(
+                    f"charges shape {q_arr_in.shape} != {(self.n_in, self.n_pts)}"
+                )
+            if in_tree_order and np.dtype(q_arr_in.dtype) == target_in_dtype:
+                charges_tree_dev = (
+                    q_arr_in if q_arr_in.flags.c_contiguous else q_arr_in.copy(queue=queue)
+                )
+            else:
+                q_np = q_arr_in.get(queue=queue)
+                if not in_tree_order:
+                    q_np = q_np[:, self.user_source_ids_host]
+                charges_tree_dev = cla.to_device(
+                    queue, np.ascontiguousarray(q_np, dtype=target_in_dtype)
+                )
+        else:
+            assert q_in_host is not None
+            if q_in_host.shape != (self.n_in, self.n_pts):
+                raise ValueError(
+                    f"charges shape {q_in_host.shape} != {(self.n_in, self.n_pts)}"
+                )
+            q_np = (
+                q_in_host
+                if in_tree_order
+                else q_in_host[:, self.user_source_ids_host]
+            )
+            charges_tree_dev = cla.to_device(
+                queue, np.ascontiguousarray(q_np, dtype=target_in_dtype)
+            )
+
+        weights_tree_dev: cla.Array | None = None
+        if q_weights is not None:
+            if isinstance(q_weights, cla.Array):
+                if q_weights.size != self.n_pts:
+                    raise ValueError(f"q_weights size {q_weights.size} != {self.n_pts}")
+                if (
+                    in_tree_order
+                    and np.dtype(q_weights.dtype) == self.real_dtype
+                    and q_weights.flags.c_contiguous
+                ):
+                    weights_tree_dev = (
+                        q_weights
+                        if q_weights.shape == (self.n_pts,)
+                        else q_weights.reshape(self.n_pts)
+                    )
+                else:
+                    w_np = q_weights.get(queue=queue).ravel()
+                    if not in_tree_order:
+                        w_np = w_np[self.user_source_ids_host]
+                    weights_tree_dev = cla.to_device(
+                        queue, np.ascontiguousarray(w_np, dtype=self.real_dtype)
+                    )
+            else:
+                w_np = _to_host(q_weights, queue).ravel()
+                if w_np.size != self.n_pts:
+                    raise ValueError(f"q_weights size {w_np.size} != {self.n_pts}")
+                if not in_tree_order:
+                    w_np = w_np[self.user_source_ids_host]
+                weights_tree_dev = cla.to_device(
+                    queue, np.ascontiguousarray(w_np, dtype=self.real_dtype)
+                )
+
+        proxy_shape = (self.n_proxy,) * self.dim
+        q_shape = (self.q_order,) * self.dim
+
+        # ------------------------------------------------------------------
+        # Stage 1: Leaf P2Proxy (device-resident)
+        # ------------------------------------------------------------------
+        leaf_q_flat, evt = gather_leaf_particles(
+            queue,
+            charges_tree_dev,
+            self.leaf_gather_idx_dev,
+            weights_dev=weights_tree_dev,
+            transform=tf,
+            cache_owner=self,
+        )
+        leaf_q_nd = leaf_q_flat.reshape(self.n_leaves, self.n_in, *q_shape)
+        leaf_proxy_q, evt = tensor_contract_nd(
+            queue,
+            leaf_q_nd,
+            self.p2proxy_mats_dev,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+
+        proxy_q_dev = cla.zeros(
+            queue, (self.n_boxes, self.n_in, *proxy_shape), dtype=self.proxy_dtype
+        )
+        _, evt = scatter_boxes(
+            queue,
+            leaf_proxy_q,
+            self.leaf_boxes_dev,
+            proxy_q_dev,
+            accumulate=False,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 2: Upward pass Proxy2Parent (max_level down to 1)
+        # ------------------------------------------------------------------
+        for oct_map in reversed(self.octant_levels):
+            for slot, (ch_dev, pa_dev) in enumerate(
+                zip(oct_map.slot_children_dev, oct_map.slot_parents_dev, strict=True)
+            ):
+                if ch_dev is None or pa_dev is None:
+                    continue
+                child_q, evt = gather_boxes(
+                    queue,
+                    proxy_q_dev,
+                    ch_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                coarsened_q, evt = tensor_contract_nd(
+                    queue,
+                    child_q,
+                    self.proxy2parent_mats_dev[slot],
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                _, evt = scatter_boxes(
+                    queue,
+                    coarsened_q,
+                    pa_dev,
+                    proxy_q_dev,
+                    accumulate=True,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+
+        # ------------------------------------------------------------------
+        # Stage 3: Root level smooth pass G_root at level 0
+        # ------------------------------------------------------------------
+        proxy_u_dev = cla.zeros(
+            queue, (self.n_boxes, self.n_out, *proxy_shape), dtype=self.proxy_dtype
+        )
+        rp = self.root_pw_plan
+        root_pw_src, evt = tensor_contract_nd(
+            queue,
+            proxy_q_dev[0:1],
+            rp.proxy2pw_mats_dev,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+        root_pw_loc, evt = pw_colleague_translate(
+            queue,
+            root_pw_src,
+            rp.symbol_dev,
+            rp.shifts_1d_dev,
+            rp.csr_starts_dev,
+            rp.pair_sbox_dev,
+            rp.pair_shift_ids_dev,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+        _, evt = tensor_contract_nd(
+            queue,
+            root_pw_loc,
+            rp.pw2proxy_mats_dev,
+            out_dev=proxy_u_dev[0:1],
+            out_dtype=self.proxy_dtype,
+            accumulate=True,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 4: Multilevel difference pass D_ell (levels 0 .. max_level-1)
+        # ------------------------------------------------------------------
+        for lp_plan in self.diff_pw_plans:
+            if lp_plan.n_active == 0 or lp_plan.n_pairs == 0:
+                continue
+            src_proxy, evt = gather_boxes(
+                queue,
+                proxy_q_dev,
+                lp_plan.active_boxes_dev,
+                transform=tf,
+                cache_owner=self,
+                wait_for=[evt],
+            )
+            src_pw, evt = tensor_contract_nd(
+                queue,
+                src_proxy,
+                lp_plan.proxy2pw_mats_dev,
+                transform=tf,
+                cache_owner=self,
+                wait_for=[evt],
+            )
+            loc_pw, evt = pw_colleague_translate(
+                queue,
+                src_pw,
+                lp_plan.symbol_dev,
+                lp_plan.shifts_1d_dev,
+                lp_plan.csr_starts_dev,
+                lp_plan.pair_sbox_dev,
+                lp_plan.pair_shift_ids_dev,
+                transform=tf,
+                cache_owner=self,
+                wait_for=[evt],
+            )
+            loc_proxy, evt = tensor_contract_nd(
+                queue,
+                loc_pw,
+                lp_plan.pw2proxy_mats_dev,
+                out_dtype=self.proxy_dtype,
+                transform=tf,
+                cache_owner=self,
+                wait_for=[evt],
+            )
+            _, evt = scatter_boxes(
+                queue,
+                loc_proxy,
+                lp_plan.active_boxes_dev,
+                proxy_u_dev,
+                accumulate=True,
+                transform=tf,
+                cache_owner=self,
+                wait_for=[evt],
+            )
+
+        # ------------------------------------------------------------------
+        # Stage 5: Downward pass Parent2Child (1 to max_level)
+        # ------------------------------------------------------------------
+        for oct_map in self.octant_levels:
+            for slot, (ch_dev, pa_dev) in enumerate(
+                zip(oct_map.slot_children_dev, oct_map.slot_parents_dev, strict=True)
+            ):
+                if ch_dev is None or pa_dev is None:
+                    continue
+                parent_u, evt = gather_boxes(
+                    queue,
+                    proxy_u_dev,
+                    pa_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                child_u, evt = tensor_contract_nd(
+                    queue,
+                    parent_u,
+                    self.parent2child_mats_dev[slot],
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                _, evt = scatter_boxes(
+                    queue,
+                    child_u,
+                    ch_dev,
+                    proxy_u_dev,
+                    accumulate=True,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+
+        # ------------------------------------------------------------------
+        # Stage 6: Leaf Proxy2P (device-resident)
+        # ------------------------------------------------------------------
+        leaf_proxy_u, evt = gather_boxes(
+            queue,
+            proxy_u_dev,
+            self.leaf_boxes_dev,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+        leaf_u_nd, evt = tensor_contract_nd(
+            queue,
+            leaf_proxy_u,
+            self.proxy2p_mats_dev,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+        out_pot_tree_dev = cla.zeros(
+            queue, (self.n_out, self.n_pts), dtype=self.proxy_dtype
+        )
+        _, evt = scatter_add_leaf_particles(
+            queue,
+            leaf_u_nd.reshape(self.n_leaves, self.n_out, self.n_q),
+            self.leaf_gather_idx_dev,
+            out_pot_tree_dev,
+            accumulate=False,
+            transform=tf,
+            cache_owner=self,
+            wait_for=[evt],
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 7: Leaf local residual G_local on List 1
+        # ------------------------------------------------------------------
+        if include_local:
+            if self.local_evaluator is not None:
+                evt.wait()
+                if weights_tree_dev is None:
+                    weighted_dev = charges_tree_dev
+                else:
+                    # Apply 1D (n_pts,) quadrature weights across every input channel
+                    # without relying on 2D/1D PyOpenCL array broadcasting.
+                    weighted_dev = cla.empty(
+                        queue, (self.n_in, self.n_pts), dtype=charges_tree_dev.dtype
+                    )
+                    w_1d = weights_tree_dev.with_queue(queue)
+                    c_q = charges_tree_dev.with_queue(queue)
+                    for ch in range(self.n_in):
+                        weighted_dev[ch] = c_q[ch] * w_1d
+                self.local_evaluator(self, weighted_dev, out_pot_tree_dev, queue)
+            else:
+                evt.wait()
+                q_host = charges_tree_dev.get(queue=queue)
+                if weights_tree_dev is not None:
+                    q_host = q_host * weights_tree_dev.get(queue=queue)[None, :]
+                local_host = self._eval_local_direct(q_host)
+                pot_tree_host = out_pot_tree_dev.get(queue=queue) + local_host
+                if not in_tree_order:
+                    pot_out_host = pot_tree_host[:, self.sorted_target_ids_host]
+                else:
+                    pot_out_host = pot_tree_host
+                if is_1d_input and self.n_out == 1:
+                    pot_out_host = pot_out_host.reshape(self.n_pts)
+                if return_device:
+                    return cla.to_device(queue, np.ascontiguousarray(pot_out_host))
+                return pot_out_host
+        else:
+            evt.wait()
+
+        if return_device and in_tree_order:
+            if is_1d_input and self.n_out == 1:
+                return out_pot_tree_dev.reshape(self.n_pts)
+            return out_pot_tree_dev
+
+        pot_tree_host = out_pot_tree_dev.get(queue=queue)
+        pot_out_host = (
+            pot_tree_host
+            if in_tree_order
+            else pot_tree_host[:, self.sorted_target_ids_host]
+        )
+        if is_1d_input and self.n_out == 1:
+            pot_out_host = pot_out_host.reshape(self.n_pts)
+        if return_device:
+            return cla.to_device(queue, np.ascontiguousarray(pot_out_host))
+        return pot_out_host
