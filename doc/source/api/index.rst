@@ -109,7 +109,27 @@ Module map
 * :mod:`volumential.interpolation` — parallel :math:`O(N \log N)` interpolation
   between box-mesh quadrature nodes and :mod:`meshmode` discretizations.
 
-6. Support utilities
+6. Dual-Space Multilevel Kernel-Splitting (DMK)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* :mod:`volumential.dmk` — public DMK solver, kernel families, parameter
+  selection, and volume-integral List 1 bridge:
+
+  * :mod:`volumential.dmk.splitting` — multilevel splitting scales, plane-wave
+    quadrature grids, and :func:`~volumential.dmk.splitting.select_dmk_parameters`.
+  * :mod:`volumential.dmk.kernels` — exact kernel-splitting definitions for
+    2D/3D Laplace, Yukawa, Stokes, Helmholtz, and 3D dyadic Maxwell.
+  * :mod:`volumential.dmk.loopy_kernels` — device-resident transformed
+    :mod:`loopy` primitives (tensor contractions, plane-wave colleague
+    translation, box/leaf gather-scatter) with CPU and GPU transforms.
+  * :mod:`volumential.dmk.solver` — :class:`~volumential.dmk.solver.DMKBoxTreeSolver`
+    operating directly on uniform and 2:1 graded adaptive :mod:`boxtree` trees.
+  * :mod:`volumential.dmk.volume_list1` —
+    :class:`~volumential.dmk.volume_list1.VolumeDMKList1Evaluator` and
+    :func:`~volumential.dmk.volume_list1.make_volume_dmk_solver` bridging
+    precomputed List 1 near-field tables into DMK volume potentials.
+
+7. Support utilities
 ^^^^^^^^^^^^^^^^^^^^
 
 * :mod:`volumential.tools` — host utilities and re-exports.

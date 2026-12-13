@@ -8,19 +8,20 @@ are visible in one place.
 
 | Kernel family | Dimensions | Outputs | Near-field table builder | Far-field wrangler(s) | Automated tests |
 | --- | --- | --- | --- | --- | --- |
-| **Laplace** | 2D, 3D (1D Duffy) | Potential, target/source grad, regularized mixed 2D | Target-grouped Duffy (`SQLite v5.0`); {mod}`volumential.mixed_laplace` | `sumpy`, `pyfmmlib` | `test_volume_fmm.py`, `test_fmm_invariants.py`, `test_component_validation_matrix.py`, `test_mixed_laplace.py` |
-| **Helmholtz** (real & complex $k$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE (`assemble_windowed_parameterized_table` / `assemble_windowed_damped_table`) or Duffy | `sumpy`, `pyfmmlib` | `test_volume_fmm.py`, `test_fmm_invariants.py`, `test_windowed_damped.py`, `test_rke_table_assembly.py` |
-| **Yukawa** (Modified Helmholtz, $\lambda > 0$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE or Duffy | `sumpy` | `test_volume_fmm.py`, `test_windowed_damped.py`, `test_component_validation_matrix.py` |
+| **Laplace** | 2D, 3D (1D Duffy) | Potential, target/source grad, regularized mixed 2D | Target-grouped Duffy (`SQLite v5.0`); {mod}`volumential.mixed_laplace` | `sumpy`, `pyfmmlib`, {mod}`volumential.dmk` | `test_volume_fmm.py`, `test_fmm_invariants.py`, `test_component_validation_matrix.py`, `test_mixed_laplace.py`, `test_dmk_*.py` |
+| **Helmholtz** (real & complex $k$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE (`assemble_windowed_parameterized_table` / `assemble_windowed_damped_table`) or Duffy | `sumpy`, `pyfmmlib`, {mod}`volumential.dmk` | `test_volume_fmm.py`, `test_fmm_invariants.py`, `test_windowed_damped.py`, `test_rke_table_assembly.py`, `test_dmk_*.py` |
+| **Yukawa** (Modified Helmholtz, $\lambda > 0$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE or Duffy | `sumpy`, {mod}`volumential.dmk` | `test_volume_fmm.py`, `test_windowed_damped.py`, `test_component_validation_matrix.py`, `test_dmk_*.py` |
 | **Biharmonic** | 2D, 3D | Scalar potential | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
-| **Stokes & Kelvin** | 2D, 3D | Velocity/displacement, pressure, stress components | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
-| **Biot–Savart & Maxwell** | 3D | Signed vector components, complex potential & curl | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
+| **Stokes & Kelvin** | 2D, 3D | Velocity/displacement, pressure, stress components | Duffy | `sumpy`, {mod}`volumential.dmk` (Stokeslet) | `test_free_space_components.py`, `test_component_validation_matrix.py`, `test_dmk_*.py` |
+| **Biot–Savart & Maxwell** | 3D | Signed vector components, complex potential & curl | Duffy | `sumpy`, {mod}`volumential.dmk` (3D electric dyadic) | `test_free_space_components.py`, `test_component_validation_matrix.py`, `test_dmk_*.py` |
 | **Cahn–Hilliard** | 2D | Potential, Laplacian, target gradients | Duffy / adaptive | `sumpy` | `test_cahn_hilliard.py`, `test_component_validation_matrix.py` |
 | **RBFs & Gaussian mixtures** | 2D, 3D | Gaussian, MQ, IMQ, TPS, signed mixtures | Duffy | `sumpy` | `test_free_space_components.py`, `test_component_validation_matrix.py` |
 | **Fractional Laplacian** $(-\Delta)^s$ | 1D, 2D, 3D | Cell-constant collocation + exterior normalizer | {mod}`volumential.fractional` | `sumpy` | `test_fractional_cell_constant.py`, `test_component_validation_matrix.py` |
 
 See {doc}`derivative_support` for source/target/mixed derivative wrapper rules,
-{doc}`windowed-rke-tables` for parameterized Helmholtz/Yukawa assembly, and
-{doc}`free-space-components` for Cartesian component definitions.
+{doc}`windowed-rke-tables` for parameterized Helmholtz/Yukawa assembly,
+{doc}`dmk-solver` for the Dual-Space Multilevel Kernel-Splitting (DMK) solver,
+and {doc}`free-space-components` for Cartesian component definitions.
 
 ## Test tiers and CI partitioning
 

@@ -365,6 +365,7 @@ jobs:
             --pyopencl-ctx "$PYOPENCL_CTX"
           python examples/helmholtz2d.py
           python examples/helmholtz3d.py
+          python examples/dmk_multikernel.py
 
       - name: Upload Laplace gallery preview
         if: always()

@@ -6,7 +6,7 @@ figures from full-settings runs. Come back here when you need cache names,
 device behavior, smoke modes and the cost warnings for a specific program.
 :::
 
-`examples/` holds seven self-contained programs and three notebooks. Each one
+`examples/` holds eight self-contained programs and three notebooks. Each one
 solves a whole problem — build a mesh, build or load a near-field table, run
 the volume FMM, report an error — rather than demonstrating a single call, so
 the shortest path from {doc}`../getting-started/first-volume-potential` to your
@@ -43,6 +43,7 @@ again. Which build path runs, and how long it takes, is the subject of
 | [`helmholtz2d.py`][helmholtz2d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_laplace2d_for_helmholtz[_smoke].sqlite` | `PYOPENCL_CTX` if set, else picks its own |
 | [`helmholtz3d.py`][helmholtz3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_laplace3d_for_helmholtz[_smoke].sqlite` | `PYOPENCL_CTX` if set, else picks its own |
 | [`branched_flow_helmholtz2d.py`][branched] | `--smoke` | under `--output-dir` | `PYOPENCL_CTX` if set, else picks its own |
+| {ref}`dmk_multikernel.py <dmk-multikernel-example>` | `VOLUMENTIAL_EXAMPLE_SMOKE=1` or `--smoke` | temporary by default (or `--table-cache`) | `PYOPENCL_CTX` |
 
 "Picks its own" is what the three Helmholtz scripts do when `PYOPENCL_CTX` is
 unset: they build an OpenCL context directly, on the first fp64-capable GPU
@@ -53,9 +54,9 @@ fp64.
 {doc}`../getting-started/device-selection` lists which script does what, and
 how to pin the device you meant.
 
-Only `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py` and
-`helmholtz3d.py` run on pull requests, under `VOLUMENTIAL_EXAMPLE_SMOKE=1`, in
-a 30-minute job that holds nothing else. The rest run only in the `Examples`
+Only `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py`,
+`helmholtz3d.py` and `dmk_multikernel.py` run on pull requests, under
+`VOLUMENTIAL_EXAMPLE_SMOKE=1`, in a 30-minute job that holds nothing else. The rest run only in the `Examples`
 job of `CI Full`, at full settings, in a 240-minute budget shared by all seven — so treat "full
 settings" as *tens of minutes each*, and expect the 3D ones to sit at the
 expensive end. See {doc}`../development/ci`.
@@ -217,6 +218,33 @@ describes, and needs a Fortran compiler with OpenMP for that; without one,
 ```bash
 uv run python examples/branched_flow_helmholtz2d.py --smoke
 ```
+
+(dmk-multikernel-example)=
+
+## Dual-Space Multilevel Kernel-Splitting (DMK)
+
+### `dmk_multikernel.py`
+
+Demonstrates {mod}`volumential.dmk` across all five kernel families and
+volume-integral List 1 table integration:
+
+1. Evaluates {class}`~volumential.dmk.kernels.LaplaceDMKKernel`,
+   {class}`~volumential.dmk.kernels.YukawaDMKKernel`,
+   {class}`~volumential.dmk.kernels.StokesDMKKernel`,
+   {class}`~volumential.dmk.kernels.HelmholtzDMKKernel` (in 2D and 3D), and 3D dyadic
+   {class}`~volumential.dmk.kernels.MaxwellDMKKernel` on boxtrees, checking accuracy
+   against direct summation and CPU/GPU Loopy transform parity.
+2. Evaluates 2D uniform and 2:1 graded adaptive Laplace volume potentials via
+   {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` wired to a precomputed
+   List 1 table against a manufactured Gaussian solution.
+
+```bash
+VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run python examples/dmk_multikernel.py   # ~10 s on CPU
+uv run python examples/dmk_multikernel.py                               # higher accuracy
+uv run python examples/dmk_multikernel.py --kernels stokes-3d maxwell-3d
+```
+
+See {doc}`../user-guide/dmk-solver` for the mathematical overview and API guide.
 
 ## Notebooks
 

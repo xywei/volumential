@@ -15,6 +15,7 @@ table-build-routing
 derivative_support
 fractional-laplacian
 free-space-components
+dmk-solver
 supported-kernels
 ```
 
@@ -35,5 +36,8 @@ visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
   derivative tables and wrangler support.
 - {doc}`fractional-laplacian` covers the cell-constant fractional Laplacian
   tables and exterior zero-extension normalizer.
+- {doc}`dmk-solver` introduces the boxtree-native Dual-Space Multilevel
+  Kernel-Splitting (DMK) solver across Laplace, Yukawa, Stokes, Helmholtz, and
+  3D Maxwell, including volume-integral List 1 table integration.
 - {doc}`supported-kernels` consolidates the supported kernel matrix and CI
   validation tiers in one place.
