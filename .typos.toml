@@ -11,4 +11,5 @@ extend-ignore-identifiers-re = [
 [default.extend-words]
 iy = "iy"
 iz = "iz"
+mis = "mis"
 nd = "nd"
