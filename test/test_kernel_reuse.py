@@ -246,3 +246,56 @@ def test_sumpy_tree_indep_for_queue_preserves_memoized_caches(ctx_factory):
     assert ti._for_queue(cl.CommandQueue(ctx)) is ti
     assert ti._for_queue(cl.CommandQueue(ctx)) is ti
     assert ti.p2m(4) is p2m_before
+
+
+def test_list1_csr_shares_compiled_executor_across_runtime_shapes(monkeypatch):
+    """NearFieldFromCSR instances differing only in runtime sizes share one compiled executor."""
+    import loopy as lp
+
+    try:
+        from _opencl_test_utils import create_fp64_context_or_skip
+    except ImportError:
+        from test._opencl_test_utils import create_fp64_context_or_skip
+
+    ctx = create_fp64_context_or_skip()
+    knl = LaplaceKernel(2)
+    ev1 = NearFieldFromCSR(
+        knl,
+        {
+            "n_tables": 1,
+            "n_q_points": 4,
+            "n_table_entries": 73,
+            "n_cases": 21,
+            "reconstruction_kind": "scalar-arithmetic-orbit",
+            "n_arithmetic_case_orbits": 6,
+            "quad_order": 2,
+        },
+    )
+    ev2 = NearFieldFromCSR(
+        knl,
+        {
+            "n_tables": 1,
+            "n_q_points": 9,
+            "n_table_entries": 240,
+            "n_cases": 21,
+            "reconstruction_kind": "scalar-arithmetic-orbit",
+            "n_arithmetic_case_orbits": 9,
+            "quad_order": 3,
+        },
+    )
+    assert ev1.get_cache_key() == ev2.get_cache_key()
+
+    calls = []
+    orig_executor = lp.TranslationUnit.executor
+
+    def _counting_executor(self, *a, **kw):
+        calls.append(self)
+        return orig_executor(self, *a, **kw)
+
+    monkeypatch.setattr(lp.TranslationUnit, "executor", _counting_executor)
+    k1 = ev1.get_cached_optimized_kernel()
+    k2 = ev2.get_cached_optimized_kernel()
+    ex1 = ev1._get_executor(k1, ctx)
+    ex2 = ev2._get_executor(k2, ctx)
+    assert ex1 is ex2
+    assert len(calls) == 1

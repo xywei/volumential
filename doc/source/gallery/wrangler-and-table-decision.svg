@@ -60,7 +60,7 @@
     <!-- Upper branch: Sumpy -->
     <rect x="318" y="366" width="336" height="72" rx="14" fill="#eef4ff" stroke="#8ba8e8" stroke-width="2"/>
     <text x="486" y="396" font-size="16" font-weight="700" fill="#27457f">SumpyExpansionWrangler</text>
-    <text x="486" y="420" font-size="14" fill="#52698f">Any kernel/deriv, GPU + CPU GEMM P2M</text>
+    <text x="486" y="420" font-size="14" fill="#52698f">Any kernel/deriv, GPU &amp; CPU OpenCL</text>
 
     <!-- Lower branch: FMMLib -->
     <rect x="318" y="448" width="336" height="72" rx="14" fill="#f1f4f7" stroke="#b5bec8" stroke-width="2"/>

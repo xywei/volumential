@@ -80,9 +80,8 @@ Module map
 * :mod:`volumential.wranglers` — modular ``fpnd`` wrangler implementation
   (re-exported unchanged by :mod:`volumential.expansion_wrangler_fpnd`):
 
-  * :mod:`volumential.wranglers.sumpy_backend` and
-    :mod:`volumential.wranglers.sumpy_gemm_farfield` — :mod:`sumpy` far-field
-    backend with CPU batched BLAS GEMM P2M.
+  * :mod:`volumential.wranglers.sumpy_backend` — :mod:`sumpy` far-field
+    backend.
   * :mod:`volumential.wranglers.fmmlib_backend` and
     :mod:`volumential.wranglers.fmmlib_batched` — :mod:`pyfmmlib` CPU far-field
     backend with batched stage execution.
