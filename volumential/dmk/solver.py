@@ -28,13 +28,14 @@ import inspect
 import itertools
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
 import pyopencl as cl
 import pyopencl.array as cla
+import pyopencl.tools as cl_tools
 from modepy import LegendreGaussQuadrature
 
 from volumential.dmk.loopy_kernels import (
@@ -99,6 +100,29 @@ class DMKPlanSpec:
 
 
 @dataclass(frozen=True)
+class _PWSlabPlan:
+    """Precomputed axis-0 slab descriptor for memory-bounded directional PW pass."""
+
+    halo_proxy_slots_dev: cla.Array  # (n_halo,) int32
+    tgt_proxy_slots_dev: cla.Array  # (n_inner,) int32
+    inner_offset: int
+    inner_count: int
+    nbr_minus_dev: tuple[cla.Array, ...]
+    nbr_plus_dev: tuple[cla.Array, ...]
+
+
+@dataclass(frozen=True)
+class _PWCSRChunkPlan:
+    """Precomputed target-box chunk descriptor for memory-bounded CSR PW pass."""
+
+    src_proxy_slots_dev: cla.Array  # (n_src_chunk,) int32
+    tgt_proxy_slots_dev: cla.Array  # (n_tgt_chunk,) int32
+    csr_starts_dev: cla.Array  # (n_tgt_chunk + 1,) int32
+    pair_sbox_dev: cla.Array  # (max(n_pairs_chunk, 1),) int32
+    pair_shift_ids_dev: cla.Array  # (max(n_pairs_chunk, 1), dim) int32
+
+
+@dataclass(frozen=True)
 class _LevelPWPlan:
     """Precomputed device-resident data for one DMK plane-wave level."""
 
@@ -106,7 +130,8 @@ class _LevelPWPlan:
     box_extent: float
     n_active: int
     n_pairs: int
-    active_boxes_dev: cla.Array  # (n_active,) int32
+    active_boxes_host: np.ndarray  # (n_active,) int32 tree box IDs
+    active_boxes_dev: cla.Array  # (n_active,) int32 proxy slot IDs
     csr_starts_dev: cla.Array  # (n_active + 1,) int32
     pair_sbox_dev: cla.Array  # (max(n_pairs, 1),) int32
     pair_shift_ids_dev: cla.Array  # (max(n_pairs, 1), dim) int32
@@ -119,6 +144,12 @@ class _LevelPWPlan:
     nbr_plus_dev: tuple[cla.Array, ...] | None = None
     shifts_minus_dev: tuple[cla.Array, ...] | None = None
     shifts_plus_dev: tuple[cla.Array, ...] | None = None
+    grid_spans: tuple[int, ...] | None = None
+    csr_starts_host: np.ndarray | None = None
+    pair_sbox_host: np.ndarray | None = None
+    pair_shift_ids_host: np.ndarray | None = None
+    slabs: tuple[_PWSlabPlan, ...] | None = None
+    csr_chunks: tuple[_PWCSRChunkPlan, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -535,17 +566,39 @@ def _find_colleagues_at_level(
     return active_boxes, csr_starts, s_act, sid_arr
 
 
+def _build_cartesian_neighbors(
+    spans: tuple[int, ...],
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Build per-axis ``(nbr_minus, nbr_plus)`` arrays for a C-ordered Cartesian grid."""
+    dim = len(spans)
+    n_total = int(math.prod(spans))
+    strides = [int(math.prod(spans[a + 1 :])) for a in range(dim)]
+    idx = np.arange(n_total, dtype=np.int32)
+    nbr_minus: list[np.ndarray] = []
+    nbr_plus: list[np.ndarray] = []
+    for ax in range(dim):
+        st = strides[ax]
+        sp = spans[ax]
+        coord = (idx // st) % sp
+        nm = np.where(coord > 0, idx - st, -1).astype(np.int32)
+        np_ = np.where(coord + 1 < sp, idx + st, -1).astype(np.int32)
+        nbr_minus.append(np.ascontiguousarray(nm))
+        nbr_plus.append(np.ascontiguousarray(np_))
+    return nbr_minus, nbr_plus
+
+
 def _try_build_directional_neighbors(
     active_boxes: np.ndarray,
     box_centers: np.ndarray,
     is_leaf: np.ndarray,
     box_extent: float,
-) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
-    """Build per-axis ``(nbr_minus, nbr_plus)`` tables if *active_boxes* form a
-    complete non-leaf Cartesian lattice grid.
+) -> tuple[np.ndarray, tuple[int, ...], list[np.ndarray], list[np.ndarray]] | None:
+    """Build C-ordered Cartesian grid metadata if *active_boxes* form a complete
+    non-leaf lattice rectangle.
 
-    Returns ``None`` on mixed leaf/non-leaf or sparse adaptive levels where
-    factored 1D shifts would skip or introduce diagonal interactions.
+    Returns ``(ordered_active_boxes, spans, nbr_minus, nbr_plus)`` where
+    *ordered_active_boxes* is sorted lexicographically by ``(x_0, ..., x_{d-1})``
+    so axis-0 slabs are contiguous, or ``None`` on mixed/sparse adaptive levels.
     """
     n_active = int(active_boxes.size)
     if n_active <= 1 or np.any(is_leaf[active_boxes]):
@@ -556,33 +609,22 @@ def _try_build_directional_neighbors(
     coords = np.rint((centers - origin[None, :]) / box_extent).astype(np.int64)
     if np.max(np.abs((centers - origin[None, :]) - coords * box_extent)) > 1e-4 * box_extent:
         return None
-    spans = np.max(coords, axis=0) + 1
-    if int(math.prod(int(s) for s in spans)) != n_active:
+    spans_arr = np.max(coords, axis=0) + 1
+    spans = tuple(int(s) for s in spans_arr)
+    if int(math.prod(spans)) != n_active:
         return None
 
-    coord_to_act: dict[tuple[int, ...], int] = {}
-    for pos in range(n_active):
-        key = tuple(int(c) for c in coords[pos])
-        if key in coord_to_act:
-            return None
-        coord_to_act[key] = pos
+    strides = np.array(
+        [int(math.prod(spans[a + 1 :])) for a in range(dim)], dtype=np.int64
+    )
+    flat_keys = coords @ strides
+    if np.unique(flat_keys).size != n_active:
+        return None
 
-    nbr_minus: list[np.ndarray] = []
-    nbr_plus: list[np.ndarray] = []
-    for ax in range(dim):
-        nm = np.full(n_active, -1, dtype=np.int32)
-        np_ = np.full(n_active, -1, dtype=np.int32)
-        for pos in range(n_active):
-            c = coords[pos]
-            key_m = tuple(int(c[a]) - (1 if a == ax else 0) for a in range(dim))
-            key_p = tuple(int(c[a]) + (1 if a == ax else 0) for a in range(dim))
-            if key_m in coord_to_act:
-                nm[pos] = coord_to_act[key_m]
-            if key_p in coord_to_act:
-                np_[pos] = coord_to_act[key_p]
-        nbr_minus.append(nm)
-        nbr_plus.append(np_)
-    return nbr_minus, nbr_plus
+    perm = np.argsort(flat_keys, kind="stable")
+    ordered_active = np.ascontiguousarray(active_boxes[perm], dtype=np.int32)
+    nbr_minus, nbr_plus = _build_cartesian_neighbors(spans)
+    return ordered_active, spans, nbr_minus, nbr_plus
 
 
 def _try_hermitian_halfspace_axis(
@@ -767,6 +809,8 @@ class DMKBoxTreeSolver:
         against the degree-``(q_order - 1)`` leaf polynomial (used by Box-DMK).
     :arg dtype: floating-point precision for proxy and potential buffers
         (default ``np.float64``).
+    :arg max_workspace_bytes: soft cap (bytes, default 256 MiB) for temporary
+        leaf-streaming chunks and plane-wave slab/chunk buffers on device.
     """
 
     def __init__(
@@ -784,6 +828,7 @@ class DMKBoxTreeSolver:
         exclude_self: bool = True,
         volume_projection: bool = False,
         dtype: np.dtype | type = np.float64,
+        max_workspace_bytes: int = 256 << 20,
     ) -> None:
         self.queue = queue
         self.tree = tree
@@ -794,7 +839,21 @@ class DMKBoxTreeSolver:
         self.local_evaluator = local_evaluator
         self.exclude_self = bool(exclude_self)
         self.volume_projection = bool(volume_projection)
+        if int(max_workspace_bytes) < 1:
+            raise ValueError(
+                f"max_workspace_bytes must be >= 1, got {max_workspace_bytes!r}"
+            )
+        if bool(
+            getattr(queue, "properties", 0)
+            & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
+        ):
+            raise ValueError(
+                "DMKBoxTreeSolver requires an in-order OpenCL command queue "
+                "(OUT_OF_ORDER_EXEC_MODE_ENABLE is not supported with ImmediateAllocator)"
+            )
+        self.max_workspace_bytes = int(max_workspace_bytes)
         self._dmk_executors: dict[tuple[Any, ...], Any] = {}
+        self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(queue))
 
         self.dim = int(kernel.dim)
         self.n_in = int(kernel.n_in)
@@ -890,7 +949,7 @@ class DMKBoxTreeSolver:
             self.root_extent,
             q_nodes_1d,
         )
-        self.leaf_gather_idx_dev = cla.to_device(queue, self.leaf_gather_idx_host)
+        self._leaf_gather_idx_dev_cache: cla.Array | None = None
         self.leaf_boxes_dev = cla.to_device(queue, self.leaf_boxes_host)
 
         # Precompute per-level splitting scales sigma_0, ..., sigma_{max_level}
@@ -1037,18 +1096,49 @@ class DMKBoxTreeSolver:
         self.proxy2p_mats_dev = tuple([m_proxy2p_dev] * self.dim)
 
         # Two 1D refinement/coarsening matrices (left half s=0, right half s=1)
+        m_refine_1d_host: list[np.ndarray] = []
+        m_coarsen_1d_host: list[np.ndarray] = []
         m_refine_1d = []
         m_coarsen_1d = []
         for s in (0, 1):
             mapped = 0.5 * (proxy_nodes + (2 * s - 1))
-            mat_r = np.ascontiguousarray(
+            mat_r_f64 = np.ascontiguousarray(
                 evaluate_lagrange_basis_1d_all(proxy_nodes, mapped).T,
-                dtype=self.real_dtype,
+                dtype=np.float64,
             )  # (n_proxy, n_proxy)
-            m_refine_1d.append(cla.to_device(queue, mat_r))
-            m_coarsen_1d.append(cla.to_device(queue, np.ascontiguousarray(mat_r.T)))
+            m_refine_1d_host.append(mat_r_f64)
+            m_coarsen_1d_host.append(np.ascontiguousarray(mat_r_f64.T))
+            m_refine_1d.append(
+                cla.to_device(queue, np.ascontiguousarray(mat_r_f64, dtype=self.real_dtype))
+            )
+            m_coarsen_1d.append(
+                cla.to_device(
+                    queue, np.ascontiguousarray(mat_r_f64.T, dtype=self.real_dtype)
+                )
+            )
 
-        # Per-octant tuple of dim 1D matrices for Parent2Child and Proxy2Parent
+        # Fused 1D leaf-to-parent (M_coarsen @ M_p2proxy) and parent-to-leaf
+        # (M_proxy2p @ M_refine) matrices used to stream finest-level leaves
+        # directly into non-leaf parents without storing leaf proxy buffers.
+        m_p2proxy_f64 = m_p2proxy.astype(np.float64, copy=False)
+        m_proxy2p_f64 = m_proxy2p.astype(np.float64, copy=False)
+        m_l2p_1d = [
+            cla.to_device(
+                queue,
+                np.ascontiguousarray(m_coarsen_1d_host[s] @ m_p2proxy_f64, dtype=self.real_dtype),
+            )
+            for s in (0, 1)
+        ]
+        m_p2l_1d = [
+            cla.to_device(
+                queue,
+                np.ascontiguousarray(m_proxy2p_f64 @ m_refine_1d_host[s], dtype=self.real_dtype),
+            )
+            for s in (0, 1)
+        ]
+
+        # Per-octant tuple of dim 1D matrices for Parent2Child, Proxy2Parent,
+        # and fused Leaf2Parent / Parent2Leaf streaming.
         n_octants = 1 << self.dim
         self.parent2child_mats_dev: tuple[tuple[cla.Array, ...], ...] = tuple(
             tuple(m_refine_1d[(slot >> ax) & 1] for ax in range(self.dim))
@@ -1058,8 +1148,54 @@ class DMKBoxTreeSolver:
             tuple(m_coarsen_1d[(slot >> ax) & 1] for ax in range(self.dim))
             for slot in range(n_octants)
         )
+        self.leaf2parent_mats_dev: tuple[tuple[cla.Array, ...], ...] = tuple(
+            tuple(m_l2p_1d[(slot >> ax) & 1] for ax in range(self.dim))
+            for slot in range(n_octants)
+        )
+        self.parent2leaf_mats_dev: tuple[tuple[cla.Array, ...], ...] = tuple(
+            tuple(m_p2l_1d[(slot >> ax) & 1] for ax in range(self.dim))
+            for slot in range(n_octants)
+        )
 
-        # Precompute per-level octant child/parent index maps using exact geometry
+        # Precompute Root level (G_root) and Difference levels (D_0 .. D_{L-1})
+        # PW plans first so we know exactly which boxes participate in PW passes.
+        self.root_pw_plan = self._build_root_pw_plan(queue, proxy_nodes)
+        raw_diff_plans = [
+            self._build_diff_pw_plan(queue, lev, proxy_nodes)
+            for lev in range(self.max_level)
+        ]
+
+        # Compact proxy box table: allocate proxy_q / proxy_u ONLY for non-leaf
+        # boxes (plus root box 0 and any coarse adaptive leaf appearing in a
+        # Rule-B difference-level colleague pair). On uniform 3D trees this cuts
+        # proxy memory by ~8x (and eliminates leaf-level Proxy2Parent/Parent2Child).
+        needs_proxy = (~self.is_leaf_host).copy()
+        if self.n_boxes > 0:
+            needs_proxy[0] = True
+        for lp_plan in raw_diff_plans:
+            if lp_plan.n_active > 0:
+                needs_proxy[lp_plan.active_boxes_host] = True
+
+        self.proxy_boxes_host = np.flatnonzero(needs_proxy).astype(np.int32)
+        self.n_proxy_boxes = int(self.proxy_boxes_host.size)
+        box_to_proxy_slot = np.full(self.n_boxes, -1, dtype=np.int32)
+        box_to_proxy_slot[self.proxy_boxes_host] = np.arange(
+            self.n_proxy_boxes, dtype=np.int32
+        )
+        self.box_to_proxy_slot_host = box_to_proxy_slot
+
+        # Finalize diff PW plans with compact proxy slot indices + optional
+        # memory-bounded slabs (directional) or target chunks (CSR).
+        self.diff_pw_plans: list[Any] = [
+            self._finalize_pw_plan(queue, lp_plan, box_to_proxy_slot)
+            for lp_plan in raw_diff_plans
+        ]
+
+        # Build compact per-level octant child/parent index maps (only for
+        # children stored in proxy_q/proxy_u) and record parent/octant for every
+        # streamed leaf box.
+        child_parent_host = np.full(self.n_boxes, -1, dtype=np.int32)
+        child_octant_host = np.full(self.n_boxes, -1, dtype=np.int32)
         self.octant_levels: list[Any] = []
         for lev in range(1, self.max_level + 1):
             slot_ch: list[list[int]] = [[] for _ in range(n_octants)]
@@ -1069,6 +1205,7 @@ class DMKBoxTreeSolver:
             )
             for pid in parents_at_prev.tolist():
                 p_center = box_centers[:, pid]
+                p_slot = int(box_to_proxy_slot[pid])
                 for raw_cid in box_child_ids[:, pid].tolist():
                     cid = int(raw_cid)
                     if cid == 0:
@@ -1078,35 +1215,101 @@ class DMKBoxTreeSolver:
                     for ax in range(self.dim):
                         if c_center[ax] > p_center[ax]:
                             slot |= 1 << ax
-                    slot_ch[slot].append(cid)
-                    slot_pa[slot].append(pid)
+                    child_parent_host[cid] = pid
+                    child_octant_host[cid] = slot
+                    c_slot = int(box_to_proxy_slot[cid])
+                    if c_slot >= 0:
+                        slot_ch[slot].append(c_slot)
+                        slot_pa[slot].append(p_slot)
 
-            self.octant_levels.append(
-                _OctantLevelMap(
-                    level=lev,
-                    slot_children_dev=tuple(
-                        cla.to_device(queue, np.asarray(ch, dtype=np.int32))
-                        if ch
-                        else None
-                        for ch in slot_ch
-                    ),
-                    slot_parents_dev=tuple(
-                        cla.to_device(queue, np.asarray(pa, dtype=np.int32))
-                        if pa
-                        else None
-                        for pa in slot_pa
-                    ),
+            if any(slot_ch):
+                self.octant_levels.append(
+                    _OctantLevelMap(
+                        level=lev,
+                        slot_children_dev=tuple(
+                            cla.to_device(queue, np.asarray(ch, dtype=np.int32))
+                            if ch
+                            else None
+                            for ch in slot_ch
+                        ),
+                        slot_parents_dev=tuple(
+                            cla.to_device(queue, np.asarray(pa, dtype=np.int32))
+                            if pa
+                            else None
+                            for pa in slot_pa
+                        ),
+                    )
                 )
+
+        # Partition leaf boxes into stored leaves (have proxy slots, e.g., root-
+        # only tree or adaptive boundary coarse leaves) vs. streamed leaves
+        # (fused Leaf2Parent / Parent2Leaf grouped by octant).
+        stored_leaf_pos: list[int] = []
+        stored_leaf_slots: list[int] = []
+        streamed_pos_by_slot: list[list[int]] = [[] for _ in range(n_octants)]
+        streamed_pa_by_slot: list[list[int]] = [[] for _ in range(n_octants)]
+
+        for li, bid in enumerate(self.leaf_boxes_host.tolist()):
+            pslot = int(box_to_proxy_slot[bid])
+            if pslot >= 0:
+                stored_leaf_pos.append(li)
+                stored_leaf_slots.append(pslot)
+            else:
+                pid = int(child_parent_host[bid])
+                oct_s = int(child_octant_host[bid])
+                if pid < 0 or oct_s < 0 or int(box_to_proxy_slot[pid]) < 0:
+                    raise RuntimeError(
+                        f"streamed leaf box {bid} has invalid parent {pid} / octant {oct_s}"
+                    )
+                streamed_pos_by_slot[oct_s].append(li)
+                streamed_pa_by_slot[oct_s].append(int(box_to_proxy_slot[pid]))
+
+        if stored_leaf_pos:
+            self._stored_leaf_gather_idx_dev: cla.Array | None = cla.to_device(
+                queue,
+                np.ascontiguousarray(
+                    self.leaf_gather_idx_host[stored_leaf_pos], dtype=np.int64
+                ),
             )
+            self._stored_leaf_proxy_slots_dev: cla.Array | None = cla.to_device(
+                queue, np.asarray(stored_leaf_slots, dtype=np.int32)
+            )
+            self._n_stored_leaves = len(stored_leaf_pos)
+        else:
+            self._stored_leaf_gather_idx_dev = None
+            self._stored_leaf_proxy_slots_dev = None
+            self._n_stored_leaves = 0
 
-        # Precompute Root level (G_root) PW plan
-        self.root_pw_plan = self._build_root_pw_plan(queue, proxy_nodes)
+        self._streamed_slot_gather_idx_dev: tuple[cla.Array | None, ...] = tuple(
+            cla.to_device(
+                queue,
+                np.ascontiguousarray(self.leaf_gather_idx_host[pos_list], dtype=np.int64),
+            )
+            if pos_list
+            else None
+            for pos_list in streamed_pos_by_slot
+        )
+        self._streamed_slot_parent_slots_dev: tuple[cla.Array | None, ...] = tuple(
+            cla.to_device(queue, np.asarray(pa_list, dtype=np.int32))
+            if pa_list
+            else None
+            for pa_list in streamed_pa_by_slot
+        )
 
-        # Precompute Difference levels (D_0, ..., D_{max_level - 1}) PW plans
-        self.diff_pw_plans: list[Any] = [
-            self._build_diff_pw_plan(queue, lev, proxy_nodes)
-            for lev in range(self.max_level)
-        ]
+        # Persistent compact proxy buffers (reused across evaluate() calls)
+        proxy_shape = (self.n_proxy,) * self.dim
+        self._proxy_q_dev = cla.empty(
+            queue,
+            (self.n_proxy_boxes, self.n_in, *proxy_shape),
+            dtype=self.proxy_dtype,
+            allocator=self._mem_pool,
+        )
+        self._proxy_u_dev = cla.empty(
+            queue,
+            (self.n_proxy_boxes, self.n_out, *proxy_shape),
+            dtype=self.proxy_dtype,
+            allocator=self._mem_pool,
+        )
 
         # Exact cumulative W_{sigma_s}(0) = G_root(0) + sum_{ell < s} D_ell(0)
         # used for exact self-exclusion on discrete point sums.
@@ -1124,6 +1327,30 @@ class DMKBoxTreeSolver:
             trav,
             queue=queue,
         )
+
+    @property
+    def leaf_gather_idx_dev(self) -> cla.Array:
+        """Device ``(n_leaves, n_q)`` gather-index table (uploaded lazily on first access)."""
+        if self._leaf_gather_idx_dev_cache is None:
+            if (
+                self._n_stored_leaves == self.n_leaves
+                and self._stored_leaf_gather_idx_dev is not None
+            ):
+                self._leaf_gather_idx_dev_cache = self._stored_leaf_gather_idx_dev
+            else:
+                self._leaf_gather_idx_dev_cache = cla.to_device(
+                    self.queue, self.leaf_gather_idx_host
+                )
+        return self._leaf_gather_idx_dev_cache
+
+    @property
+    def proxy_memory_bytes(self) -> int:
+        """Total device bytes held by persistent ``proxy_q`` and ``proxy_u`` buffers."""
+        return int(self._proxy_q_dev.nbytes + self._proxy_u_dev.nbytes)
+
+    def free_workspace(self) -> None:
+        """Release pooled temporary device buffers held by this solver."""
+        self._mem_pool.free_held()
 
     def _build_root_pw_plan(
         self, queue: cl.CommandQueue, proxy_nodes: np.ndarray
@@ -1194,6 +1421,7 @@ class DMKBoxTreeSolver:
             box_extent=b0,
             n_active=1,
             n_pairs=1,
+            active_boxes_host=np.array([0], dtype=np.int32),
             active_boxes_dev=cla.to_device(queue, np.array([0], dtype=np.int32)),
             csr_starts_dev=cla.to_device(queue, np.array([0, 1], dtype=np.int32)),
             pair_sbox_dev=cla.to_device(queue, np.array([0], dtype=np.int32)),
@@ -1297,8 +1525,10 @@ class DMKBoxTreeSolver:
         nbr_plus_dev = None
         shifts_minus_dev = None
         shifts_plus_dev = None
+        grid_spans: tuple[int, ...] | None = None
         if dir_nbrs is not None:
-            nm_list, np_list = dir_nbrs
+            ordered_active, grid_spans, nm_list, np_list = dir_nbrs
+            active_boxes = ordered_active
             nbr_minus_dev = tuple(cla.to_device(queue, arr) for arr in nm_list)
             nbr_plus_dev = tuple(cla.to_device(queue, arr) for arr in np_list)
             # Source at target - e_a (nbr_minus) has c_t - c_s = +b_ell -> shift code +1 (index 2).
@@ -1318,6 +1548,7 @@ class DMKBoxTreeSolver:
             box_extent=b_ell,
             n_active=n_active,
             n_pairs=n_pairs,
+            active_boxes_host=active_boxes,
             active_boxes_dev=cla.to_device(
                 queue, active_boxes if n_active > 0 else np.zeros(1, dtype=np.int32)
             ),
@@ -1333,6 +1564,161 @@ class DMKBoxTreeSolver:
             nbr_plus_dev=nbr_plus_dev,
             shifts_minus_dev=shifts_minus_dev,
             shifts_plus_dev=shifts_plus_dev,
+            grid_spans=grid_spans,
+            csr_starts_host=None if dir_nbrs is not None else csr_starts,
+            pair_sbox_host=None if dir_nbrs is not None else pair_sbox,
+            pair_shift_ids_host=None if dir_nbrs is not None else pair_sids,
+        )
+
+    def _finalize_pw_plan(
+        self,
+        queue: cl.CommandQueue,
+        lp_plan: _LevelPWPlan,
+        box_to_proxy_slot: np.ndarray,
+    ) -> _LevelPWPlan:
+        """Remap *lp_plan* to compact proxy slots and precompute memory-bounded slabs/chunks."""
+        if lp_plan.n_active == 0 or lp_plan.n_pairs == 0:
+            return lp_plan
+
+        active_slots = np.ascontiguousarray(
+            box_to_proxy_slot[lp_plan.active_boxes_host], dtype=np.int32
+        )
+        active_slots_dev = cla.to_device(queue, active_slots)
+
+        pw_shape = tuple(int(s) for s in lp_plan.symbol_dev.shape[2:])
+        n_k = int(math.prod(pw_shape))
+        bytes_per_box = (
+            max(self.n_in, self.n_out) * n_k * self.complex_dtype.itemsize
+        )
+        # Concurrent PW tensors during directional translation:
+        # 4 in 3D (src_pw + 2 alternating directional intermediates + out_pw),
+        # 3 in 2D (src_pw + 1 intermediate + out_pw).
+        n_pw_tensors = 4 if self.dim == 3 else 3
+        total_pw_bytes = n_pw_tensors * lp_plan.n_active * bytes_per_box
+        slabs: tuple[_PWSlabPlan, ...] | None = None
+        csr_chunks: tuple[_PWCSRChunkPlan, ...] | None = None
+
+        if total_pw_bytes > self.max_workspace_bytes:
+            max_boxes = max(
+                1, self.max_workspace_bytes // max(1, n_pw_tensors * bytes_per_box)
+            )
+            if lp_plan.grid_spans is not None and lp_plan.grid_spans[0] >= 2:
+                nx = lp_plan.grid_spans[0]
+                tail_spans = lp_plan.grid_spans[1:]
+                plane_size = int(math.prod(tail_spans))
+                # Account for up to 2 halo planes along axis 0
+                slab_w = max(1, min(nx, max(1, (max_boxes // max(1, plane_size)) - 2)))
+                if slab_w < nx:
+                    slab_list: list[_PWSlabPlan] = []
+                    for x0 in range(0, nx, slab_w):
+                        x1 = min(nx, x0 + slab_w)
+                        h0 = max(0, x0 - 1)
+                        h1 = min(nx, x1 + 1)
+                        h_spans = (h1 - h0, *tail_spans)
+                        nm_s, np_s = _build_cartesian_neighbors(h_spans)
+                        halo_slots = active_slots[h0 * plane_size : h1 * plane_size]
+                        tgt_slots = active_slots[x0 * plane_size : x1 * plane_size]
+                        slab_list.append(
+                            _PWSlabPlan(
+                                halo_proxy_slots_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(halo_slots)
+                                ),
+                                tgt_proxy_slots_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(tgt_slots)
+                                ),
+                                inner_offset=(x0 - h0) * plane_size,
+                                inner_count=(x1 - x0) * plane_size,
+                                nbr_minus_dev=tuple(
+                                    cla.to_device(queue, arr) for arr in nm_s
+                                ),
+                                nbr_plus_dev=tuple(
+                                    cla.to_device(queue, arr) for arr in np_s
+                                ),
+                            )
+                        )
+                    slabs = tuple(slab_list)
+            elif (
+                lp_plan.nbr_minus_dev is None
+                and lp_plan.csr_starts_host is not None
+                and lp_plan.pair_sbox_host is not None
+                and lp_plan.pair_shift_ids_host is not None
+            ):
+                starts_h = lp_plan.csr_starts_host
+                sbox_h = lp_plan.pair_sbox_host
+                sids_h = lp_plan.pair_shift_ids_host
+                # Total box-PW tensors that fit inside max_workspace_bytes.
+                # Peak live tensors for a CSR chunk with n_src unique sources and
+                # n_tgt targets is max(2 * n_src, n_src + n_tgt, 2 * n_tgt).
+                tensor_budget = max(
+                    1, self.max_workspace_bytes // max(1, bytes_per_box)
+                )
+                chunk_ranges: list[tuple[int, int]] = []
+                t0 = 0
+                while t0 < lp_plan.n_active:
+                    src_set: set[int] = set()
+                    t1 = t0
+                    while t1 < lp_plan.n_active:
+                        row_srcs = sbox_h[int(starts_h[t1]) : int(starts_h[t1 + 1])]
+                        cand_n_src = len(src_set)
+                        for s_id in row_srcs.tolist():
+                            if s_id not in src_set:
+                                cand_n_src += 1
+                        cand_n_tgt = (t1 - t0) + 1
+                        peak_tensors = max(
+                            2 * cand_n_src,
+                            cand_n_src + cand_n_tgt,
+                            2 * cand_n_tgt,
+                        )
+                        if t1 > t0 and peak_tensors > tensor_budget:
+                            break
+                        src_set.update(row_srcs.tolist())
+                        t1 += 1
+                    chunk_ranges.append((t0, t1))
+                    t0 = t1
+
+                if len(chunk_ranges) > 1:
+                    chunk_list: list[_PWCSRChunkPlan] = []
+                    for t0, t1 in chunk_ranges:
+                        p0 = int(starts_h[t0])
+                        p1 = int(starts_h[t1])
+                        local_starts = (starts_h[t0 : t1 + 1] - p0).astype(np.int32)
+                        sub_sbox = sbox_h[p0:p1]
+                        sub_sids = sids_h[p0:p1]
+                        if sub_sbox.size > 0:
+                            u_src, inv = np.unique(sub_sbox, return_inverse=True)
+                            src_slots = active_slots[u_src]
+                            local_sbox = inv.astype(np.int32)
+                        else:
+                            src_slots = np.zeros(1, dtype=np.int32)
+                            local_sbox = np.zeros(1, dtype=np.int32)
+                            sub_sids = np.zeros((1, self.dim), dtype=np.int32)
+                        chunk_list.append(
+                            _PWCSRChunkPlan(
+                                src_proxy_slots_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(src_slots, dtype=np.int32)
+                                ),
+                                tgt_proxy_slots_dev=cla.to_device(
+                                    queue,
+                                    np.ascontiguousarray(active_slots[t0:t1], dtype=np.int32),
+                                ),
+                                csr_starts_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(local_starts, dtype=np.int32)
+                                ),
+                                pair_sbox_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(local_sbox, dtype=np.int32)
+                                ),
+                                pair_shift_ids_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(sub_sids, dtype=np.int32)
+                                ),
+                            )
+                        )
+                    csr_chunks = tuple(chunk_list)
+
+        return replace(
+            lp_plan,
+            active_boxes_dev=active_slots_dev,
+            slabs=slabs,
+            csr_chunks=csr_chunks,
         )
 
     def _eval_local_direct(
@@ -1517,44 +1903,121 @@ class DMKBoxTreeSolver:
 
         proxy_shape = (self.n_proxy,) * self.dim
         q_shape = (self.q_order,) * self.dim
+        alloc = self._mem_pool
+
+        # Peak per-leaf workspace across Stages 1 & 6: two concurrent tensors
+        # along tensor_contract_nd sweeps between q_order^d and n_proxy^d.
+        n_max_side = max(self.q_order, self.n_proxy)
+        bytes_per_leaf_work = (
+            2
+            * max(self.n_in, self.n_out)
+            * (n_max_side**self.dim)
+            * self.proxy_dtype.itemsize
+        )
+        leaf_chunk = max(1, self.max_workspace_bytes // max(1, bytes_per_leaf_work))
 
         # ------------------------------------------------------------------
-        # Stage 1: Leaf P2Proxy (device-resident)
+        # Stage 1: Stored leaf P2Proxy + fused streamed Leaf2Parent
         # ------------------------------------------------------------------
-        leaf_q_flat, evt = gather_leaf_particles(
-            queue,
-            charges_tree_dev,
-            self.leaf_gather_idx_dev,
-            weights_dev=weights_tree_dev,
-            transform=tf,
-            cache_owner=self,
-        )
-        leaf_q_nd = leaf_q_flat.reshape(self.n_leaves, self.n_in, *q_shape)
-        leaf_proxy_q, evt = tensor_contract_nd(
-            queue,
-            leaf_q_nd,
-            self.p2proxy_mats_dev,
-            transform=tf,
-            cache_owner=self,
-            wait_for=[evt],
+        proxy_q_dev = self._proxy_q_dev
+        proxy_q_dev.fill(0, queue=queue)
+        evt = cl.enqueue_marker(
+            queue, wait_for=list(getattr(proxy_q_dev, "events", ()))
         )
 
-        proxy_q_dev = cla.zeros(
-            queue, (self.n_boxes, self.n_in, *proxy_shape), dtype=self.proxy_dtype
-        )
-        _, evt = scatter_boxes(
-            queue,
-            leaf_proxy_q,
-            self.leaf_boxes_dev,
-            proxy_q_dev,
-            accumulate=False,
-            transform=tf,
-            cache_owner=self,
-            wait_for=[evt],
-        )
+        if (
+            self._stored_leaf_gather_idx_dev is not None
+            and self._stored_leaf_proxy_slots_dev is not None
+        ):
+            n_st = self._n_stored_leaves
+            for c0 in range(0, n_st, leaf_chunk):
+                c1 = min(n_st, c0 + leaf_chunk)
+                leaf_q_flat, evt = gather_leaf_particles(
+                    queue,
+                    charges_tree_dev,
+                    self._stored_leaf_gather_idx_dev[c0:c1],
+                    weights_dev=weights_tree_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                leaf_q_nd = leaf_q_flat.reshape(c1 - c0, self.n_in, *q_shape)
+                leaf_proxy_q, evt = tensor_contract_nd(
+                    queue,
+                    leaf_q_nd,
+                    self.p2proxy_mats_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                del leaf_q_flat, leaf_q_nd
+                _, evt = scatter_boxes(
+                    queue,
+                    leaf_proxy_q,
+                    self._stored_leaf_proxy_slots_dev[c0:c1],
+                    proxy_q_dev,
+                    accumulate=True,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                del leaf_proxy_q
+
+        did_chunk_work = False
+        for slot, (gidx_dev, pa_slots_dev) in enumerate(
+            zip(
+                self._streamed_slot_gather_idx_dev,
+                self._streamed_slot_parent_slots_dev,
+                strict=True,
+            )
+        ):
+            if gidx_dev is None or pa_slots_dev is None:
+                continue
+            n_sl = int(pa_slots_dev.size)
+            if n_sl > leaf_chunk:
+                did_chunk_work = True
+            for c0 in range(0, n_sl, leaf_chunk):
+                c1 = min(n_sl, c0 + leaf_chunk)
+                leaf_q_flat, evt = gather_leaf_particles(
+                    queue,
+                    charges_tree_dev,
+                    gidx_dev[c0:c1],
+                    weights_dev=weights_tree_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                leaf_q_nd = leaf_q_flat.reshape(c1 - c0, self.n_in, *q_shape)
+                coarsened_q, evt = tensor_contract_nd(
+                    queue,
+                    leaf_q_nd,
+                    self.leaf2parent_mats_dev[slot],
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                del leaf_q_flat, leaf_q_nd
+                _, evt = scatter_boxes(
+                    queue,
+                    coarsened_q,
+                    pa_slots_dev[c0:c1],
+                    proxy_q_dev,
+                    accumulate=True,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                del coarsened_q
+        if did_chunk_work and alloc.held_blocks >= 24:
+            evt.wait()
+            alloc.free_held()
 
         # ------------------------------------------------------------------
-        # Stage 2: Upward pass Proxy2Parent (max_level down to 1)
+        # Stage 2: Upward pass Proxy2Parent on stored proxy boxes
         # ------------------------------------------------------------------
         for oct_map in reversed(self.octant_levels):
             for slot, (ch_dev, pa_dev) in enumerate(
@@ -1569,6 +2032,7 @@ class DMKBoxTreeSolver:
                     transform=tf,
                     cache_owner=self,
                     wait_for=[evt],
+                    allocator=alloc,
                 )
                 coarsened_q, evt = tensor_contract_nd(
                     queue,
@@ -1577,6 +2041,7 @@ class DMKBoxTreeSolver:
                     transform=tf,
                     cache_owner=self,
                     wait_for=[evt],
+                    allocator=alloc,
                 )
                 _, evt = scatter_boxes(
                     queue,
@@ -1592,8 +2057,10 @@ class DMKBoxTreeSolver:
         # ------------------------------------------------------------------
         # Stage 3: Root level smooth pass G_root at level 0
         # ------------------------------------------------------------------
-        proxy_u_dev = cla.zeros(
-            queue, (self.n_boxes, self.n_out, *proxy_shape), dtype=self.proxy_dtype
+        proxy_u_dev = self._proxy_u_dev
+        proxy_u_dev.fill(0, queue=queue)
+        evt = cl.enqueue_marker(
+            queue, wait_for=[evt, *getattr(proxy_u_dev, "events", ())]
         )
         rp = self.root_pw_plan
         root_pw_src, evt = tensor_contract_nd(
@@ -1603,6 +2070,7 @@ class DMKBoxTreeSolver:
             transform=tf,
             cache_owner=self,
             wait_for=[evt],
+            allocator=alloc,
         )
         root_pw_loc, evt = pw_colleague_translate(
             queue,
@@ -1615,6 +2083,7 @@ class DMKBoxTreeSolver:
             transform=tf,
             cache_owner=self,
             wait_for=[evt],
+            allocator=alloc,
         )
         _, evt = tensor_contract_nd(
             queue,
@@ -1626,78 +2095,278 @@ class DMKBoxTreeSolver:
             transform=tf,
             cache_owner=self,
             wait_for=[evt],
+            allocator=alloc,
         )
 
         # ------------------------------------------------------------------
         # Stage 4: Multilevel difference pass D_ell (levels 0 .. max_level-1)
         # ------------------------------------------------------------------
+        heavy_workspace = False
         for lp_plan in self.diff_pw_plans:
             if lp_plan.n_active == 0 or lp_plan.n_pairs == 0:
                 continue
-            src_proxy, evt = gather_boxes(
-                queue,
-                proxy_q_dev,
-                lp_plan.active_boxes_dev,
-                transform=tf,
-                cache_owner=self,
-                wait_for=[evt],
-            )
-            src_pw, evt = tensor_contract_nd(
-                queue,
-                src_proxy,
-                lp_plan.proxy2pw_mats_dev,
-                transform=tf,
-                cache_owner=self,
-                wait_for=[evt],
-            )
-            if lp_plan.nbr_minus_dev is not None:
-                loc_pw, evt = pw_directional_colleague_translate(
-                    queue,
-                    src_pw,
-                    lp_plan.symbol_dev,
-                    lp_plan.shifts_minus_dev,
-                    lp_plan.shifts_plus_dev,
-                    lp_plan.nbr_minus_dev,
-                    lp_plan.nbr_plus_dev,
-                    transform=tf,
-                    cache_owner=self,
-                    wait_for=[evt],
+            if (
+                lp_plan.slabs is not None
+                and lp_plan.shifts_minus_dev is not None
+                and lp_plan.shifts_plus_dev is not None
+            ):
+                did_chunk_work = True
+                max_halo_n = max(
+                    int(s.halo_proxy_slots_dev.size) for s in lp_plan.slabs
                 )
+                pw_b = (
+                    max(self.n_in, self.n_out)
+                    * int(math.prod(lp_plan.symbol_dev.shape[2:]))
+                    * self.complex_dtype.itemsize
+                )
+                n_pw_tensors = 4 if self.dim == 3 else 3
+                level_heavy = (
+                    n_pw_tensors * max_halo_n * pw_b
+                ) > self.max_workspace_bytes
+                if level_heavy:
+                    heavy_workspace = True
+                prev_halo_n: int | None = None
+                for slab in lp_plan.slabs:
+                    cur_halo_n = int(slab.halo_proxy_slots_dev.size)
+                    if (
+                        level_heavy
+                        and prev_halo_n is not None
+                        and cur_halo_n != prev_halo_n
+                    ):
+                        evt.wait()
+                        alloc.free_held()
+                    prev_halo_n = cur_halo_n
+                    src_proxy, evt = gather_boxes(
+                        queue,
+                        proxy_q_dev,
+                        slab.halo_proxy_slots_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    src_pw, evt = tensor_contract_nd(
+                        queue,
+                        src_proxy,
+                        lp_plan.proxy2pw_mats_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del src_proxy
+                    loc_pw, evt = pw_directional_colleague_translate(
+                        queue,
+                        src_pw,
+                        lp_plan.symbol_dev,
+                        lp_plan.shifts_minus_dev,
+                        lp_plan.shifts_plus_dev,
+                        slab.nbr_minus_dev,
+                        slab.nbr_plus_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del src_pw
+                    loc_inner = loc_pw[
+                        slab.inner_offset : slab.inner_offset + slab.inner_count
+                    ]
+                    loc_proxy, evt = tensor_contract_nd(
+                        queue,
+                        loc_inner,
+                        lp_plan.pw2proxy_mats_dev,
+                        out_dtype=self.proxy_dtype,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del loc_pw, loc_inner
+                    _, evt = scatter_boxes(
+                        queue,
+                        loc_proxy,
+                        slab.tgt_proxy_slots_dev,
+                        proxy_u_dev,
+                        accumulate=True,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                    )
+                    del loc_proxy
+                if level_heavy or alloc.held_blocks >= 24:
+                    evt.wait()
+                    alloc.free_held()
+            elif lp_plan.csr_chunks is not None:
+                did_chunk_work = True
+                max_csr_tensors = max(
+                    max(
+                        2 * int(c.src_proxy_slots_dev.size),
+                        int(c.src_proxy_slots_dev.size)
+                        + int(c.tgt_proxy_slots_dev.size),
+                        2 * int(c.tgt_proxy_slots_dev.size),
+                    )
+                    for c in lp_plan.csr_chunks
+                )
+                pw_b = (
+                    max(self.n_in, self.n_out)
+                    * int(math.prod(lp_plan.symbol_dev.shape[2:]))
+                    * self.complex_dtype.itemsize
+                )
+                level_heavy = (max_csr_tensors * pw_b) > self.max_workspace_bytes
+                if level_heavy:
+                    heavy_workspace = True
+                prev_csr_shape: tuple[int, int] | None = None
+                for ch_plan in lp_plan.csr_chunks:
+                    cur_csr_shape = (
+                        int(ch_plan.src_proxy_slots_dev.size),
+                        int(ch_plan.tgt_proxy_slots_dev.size),
+                    )
+                    if (
+                        level_heavy
+                        and prev_csr_shape is not None
+                        and cur_csr_shape != prev_csr_shape
+                    ):
+                        evt.wait()
+                        alloc.free_held()
+                    prev_csr_shape = cur_csr_shape
+                    src_proxy, evt = gather_boxes(
+                        queue,
+                        proxy_q_dev,
+                        ch_plan.src_proxy_slots_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    src_pw, evt = tensor_contract_nd(
+                        queue,
+                        src_proxy,
+                        lp_plan.proxy2pw_mats_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del src_proxy
+                    loc_pw, evt = pw_colleague_translate(
+                        queue,
+                        src_pw,
+                        lp_plan.symbol_dev,
+                        lp_plan.shifts_1d_dev,
+                        ch_plan.csr_starts_dev,
+                        ch_plan.pair_sbox_dev,
+                        ch_plan.pair_shift_ids_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del src_pw
+                    loc_proxy, evt = tensor_contract_nd(
+                        queue,
+                        loc_pw,
+                        lp_plan.pw2proxy_mats_dev,
+                        out_dtype=self.proxy_dtype,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del loc_pw
+                    _, evt = scatter_boxes(
+                        queue,
+                        loc_proxy,
+                        ch_plan.tgt_proxy_slots_dev,
+                        proxy_u_dev,
+                        accumulate=True,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                    )
+                    del loc_proxy
+                if level_heavy or alloc.held_blocks >= 24:
+                    evt.wait()
+                    alloc.free_held()
             else:
-                loc_pw, evt = pw_colleague_translate(
+                src_proxy, evt = gather_boxes(
                     queue,
-                    src_pw,
-                    lp_plan.symbol_dev,
-                    lp_plan.shifts_1d_dev,
-                    lp_plan.csr_starts_dev,
-                    lp_plan.pair_sbox_dev,
-                    lp_plan.pair_shift_ids_dev,
+                    proxy_q_dev,
+                    lp_plan.active_boxes_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                src_pw, evt = tensor_contract_nd(
+                    queue,
+                    src_proxy,
+                    lp_plan.proxy2pw_mats_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                del src_proxy
+                if (
+                    lp_plan.nbr_minus_dev is not None
+                    and lp_plan.nbr_plus_dev is not None
+                    and lp_plan.shifts_minus_dev is not None
+                    and lp_plan.shifts_plus_dev is not None
+                ):
+                    loc_pw, evt = pw_directional_colleague_translate(
+                        queue,
+                        src_pw,
+                        lp_plan.symbol_dev,
+                        lp_plan.shifts_minus_dev,
+                        lp_plan.shifts_plus_dev,
+                        lp_plan.nbr_minus_dev,
+                        lp_plan.nbr_plus_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                else:
+                    loc_pw, evt = pw_colleague_translate(
+                        queue,
+                        src_pw,
+                        lp_plan.symbol_dev,
+                        lp_plan.shifts_1d_dev,
+                        lp_plan.csr_starts_dev,
+                        lp_plan.pair_sbox_dev,
+                        lp_plan.pair_shift_ids_dev,
+                        transform=tf,
+                        cache_owner=self,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                del src_pw
+                loc_proxy, evt = tensor_contract_nd(
+                    queue,
+                    loc_pw,
+                    lp_plan.pw2proxy_mats_dev,
+                    out_dtype=self.proxy_dtype,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                del loc_pw
+                _, evt = scatter_boxes(
+                    queue,
+                    loc_proxy,
+                    lp_plan.active_boxes_dev,
+                    proxy_u_dev,
+                    accumulate=True,
                     transform=tf,
                     cache_owner=self,
                     wait_for=[evt],
                 )
-            loc_proxy, evt = tensor_contract_nd(
-                queue,
-                loc_pw,
-                lp_plan.pw2proxy_mats_dev,
-                out_dtype=self.proxy_dtype,
-                transform=tf,
-                cache_owner=self,
-                wait_for=[evt],
-            )
-            _, evt = scatter_boxes(
-                queue,
-                loc_proxy,
-                lp_plan.active_boxes_dev,
-                proxy_u_dev,
-                accumulate=True,
-                transform=tf,
-                cache_owner=self,
-                wait_for=[evt],
-            )
+                del loc_proxy
 
         # ------------------------------------------------------------------
-        # Stage 5: Downward pass Parent2Child (1 to max_level)
+        # Stage 5: Downward pass Parent2Child on stored proxy boxes
         # ------------------------------------------------------------------
         for oct_map in self.octant_levels:
             for slot, (ch_dev, pa_dev) in enumerate(
@@ -1712,6 +2381,7 @@ class DMKBoxTreeSolver:
                     transform=tf,
                     cache_owner=self,
                     wait_for=[evt],
+                    allocator=alloc,
                 )
                 child_u, evt = tensor_contract_nd(
                     queue,
@@ -1720,6 +2390,7 @@ class DMKBoxTreeSolver:
                     transform=tf,
                     cache_owner=self,
                     wait_for=[evt],
+                    allocator=alloc,
                 )
                 _, evt = scatter_boxes(
                     queue,
@@ -1733,37 +2404,95 @@ class DMKBoxTreeSolver:
                 )
 
         # ------------------------------------------------------------------
-        # Stage 6: Leaf Proxy2P (device-resident)
+        # Stage 6: Stored leaf Proxy2P + fused streamed Parent2Leaf
         # ------------------------------------------------------------------
-        leaf_proxy_u, evt = gather_boxes(
-            queue,
-            proxy_u_dev,
-            self.leaf_boxes_dev,
-            transform=tf,
-            cache_owner=self,
-            wait_for=[evt],
-        )
-        leaf_u_nd, evt = tensor_contract_nd(
-            queue,
-            leaf_proxy_u,
-            self.proxy2p_mats_dev,
-            transform=tf,
-            cache_owner=self,
-            wait_for=[evt],
-        )
         out_pot_tree_dev = cla.zeros(
             queue, (self.n_out, self.n_pts), dtype=self.proxy_dtype
         )
-        _, evt = scatter_add_leaf_particles(
-            queue,
-            leaf_u_nd.reshape(self.n_leaves, self.n_out, self.n_q),
-            self.leaf_gather_idx_dev,
-            out_pot_tree_dev,
-            accumulate=False,
-            transform=tf,
-            cache_owner=self,
-            wait_for=[evt],
+        evt = cl.enqueue_marker(
+            queue, wait_for=[evt, *getattr(out_pot_tree_dev, "events", ())]
         )
+
+        if (
+            self._stored_leaf_gather_idx_dev is not None
+            and self._stored_leaf_proxy_slots_dev is not None
+        ):
+            n_st = self._n_stored_leaves
+            for c0 in range(0, n_st, leaf_chunk):
+                c1 = min(n_st, c0 + leaf_chunk)
+                leaf_proxy_u, evt = gather_boxes(
+                    queue,
+                    proxy_u_dev,
+                    self._stored_leaf_proxy_slots_dev[c0:c1],
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                leaf_u_nd, evt = tensor_contract_nd(
+                    queue,
+                    leaf_proxy_u,
+                    self.proxy2p_mats_dev,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                del leaf_proxy_u
+                _, evt = scatter_add_leaf_particles(
+                    queue,
+                    leaf_u_nd.reshape(c1 - c0, self.n_out, self.n_q),
+                    self._stored_leaf_gather_idx_dev[c0:c1],
+                    out_pot_tree_dev,
+                    accumulate=False,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                del leaf_u_nd
+
+        for slot, (gidx_dev, pa_slots_dev) in enumerate(
+            zip(
+                self._streamed_slot_gather_idx_dev,
+                self._streamed_slot_parent_slots_dev,
+                strict=True,
+            )
+        ):
+            if gidx_dev is None or pa_slots_dev is None:
+                continue
+            n_sl = int(pa_slots_dev.size)
+            for c0 in range(0, n_sl, leaf_chunk):
+                c1 = min(n_sl, c0 + leaf_chunk)
+                parent_u, evt = gather_boxes(
+                    queue,
+                    proxy_u_dev,
+                    pa_slots_dev[c0:c1],
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                leaf_u_nd, evt = tensor_contract_nd(
+                    queue,
+                    parent_u,
+                    self.parent2leaf_mats_dev[slot],
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                del parent_u
+                _, evt = scatter_add_leaf_particles(
+                    queue,
+                    leaf_u_nd.reshape(c1 - c0, self.n_out, self.n_q),
+                    gidx_dev[c0:c1],
+                    out_pot_tree_dev,
+                    accumulate=False,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                )
+                del leaf_u_nd
 
         # ------------------------------------------------------------------
         # Stage 7: Leaf local residual G_local on List 1
@@ -1771,24 +2500,33 @@ class DMKBoxTreeSolver:
         if include_local:
             if self.local_evaluator is not None:
                 evt.wait()
+                if heavy_workspace or alloc.held_blocks >= 24:
+                    alloc.free_held()
                 if weights_tree_dev is None:
                     weighted_dev = charges_tree_dev
                 else:
                     # Apply 1D (n_pts,) quadrature weights across every input channel
-                    # without relying on 2D/1D PyOpenCL array broadcasting.
+                    # without allocating intermediate unpooled arrays.
                     weighted_dev = cla.empty(
-                        queue, (self.n_in, self.n_pts), dtype=charges_tree_dev.dtype
+                        queue,
+                        (self.n_in, self.n_pts),
+                        dtype=charges_tree_dev.dtype,
+                        allocator=alloc,
                     )
                     w_1d = weights_tree_dev.with_queue(queue)
                     c_q = charges_tree_dev.with_queue(queue)
                     for ch in range(self.n_in):
-                        weighted_dev[ch] = c_q[ch] * w_1d
+                        weighted_dev[ch] = c_q[ch]
+                        weighted_dev[ch] *= w_1d
                 _missing = object()
                 prev_tf = getattr(self, "_active_transform", _missing)
                 self._active_transform = tf
                 try:
                     self.local_evaluator(self, weighted_dev, out_pot_tree_dev, queue)
                 finally:
+                    del weighted_dev
+                    if heavy_workspace or alloc.held_blocks >= 24:
+                        alloc.free_held()
                     if prev_tf is _missing:
                         if hasattr(self, "_active_transform"):
                             delattr(self, "_active_transform")

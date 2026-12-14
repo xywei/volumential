@@ -93,6 +93,26 @@ Compiled executors are shared weakly per OpenCL context via
 {class}`~volumential.dmk.loopy_kernels.DMKExecutorCache`, so creating multiple solvers in the
 same context reuses compiled binaries without retaining dead contexts.
 
+### Memory scaling and device workspace control
+
+{class}`~volumential.dmk.solver.DMKBoxTreeSolver` minimizes device memory
+footprint so large 3D problems fit comfortably on GPU:
+
+- **Non-leaf-only proxy storage**: persistent `proxy_q` / `proxy_u` buffers are
+  allocated only for non-leaf boxes (plus root box `0` and any coarse adaptive
+  leaf active in a Rule-B difference level), cutting proxy memory by
+  $\approx 8\times$ in 3D ($\approx 4\times$ in 2D) on uniform trees.
+- **Fused streamed `Leaf2Parent` / `Parent2Leaf`**: leaf charges contract
+  directly into parent proxy slots (and parent proxy potentials contract
+  directly back to leaf quadrature nodes) in bounded chunks without ever
+  materializing leaf proxy expansions.
+- **Slab- and chunk-bounded plane-wave passes + pooled temporaries**:
+  temporary leaf chunks and Stage 4 plane-wave slabs/chunks are capped by
+  `max_workspace_bytes` (default 256 MiB) and allocated from a per-solver
+  `pyopencl.tools.MemoryPool`. Inspect persistent proxy usage with
+  `solver.proxy_memory_bytes` and release idle pooled blocks with
+  `solver.free_workspace()`.
+
 ## Quickstart 1: Multi-kernel boxtree DMK
 
 ```python

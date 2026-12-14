@@ -612,6 +612,13 @@ class BoxDMKLocalEvaluator:
         Loopy transform choice (``'auto'``, ``'cpu'``, or ``'gpu'``).
     dtype:
         Floating-point precision (``np.float64`` or ``np.float32``).
+
+    Notes
+    -----
+    During ``__call__``, Gaussian batch workspace is capped at
+    ``min(128 MiB, solver.max_workspace_bytes)`` while the parent
+    :class:`~volumential.dmk.solver.DMKBoxTreeSolver` uses
+    ``max_workspace_bytes`` to bound leaf-streaming and plane-wave chunks.
     """
 
     def __init__(
@@ -852,6 +859,10 @@ class BoxDMKLocalEvaluator:
             if self.transform == "auto"
             else self.transform
         )
+        alloc = getattr(solver, "_mem_pool", None)
+        max_batch = min(
+            128 << 20, int(getattr(solver, "max_workspace_bytes", 128 << 20))
+        )
         q_shape = (self.q_order,) * self.dim
         inv_w_tree_dev = self._get_inv_gl_weights_tree_dev(solver, queue)
         f_leaf_flat, evt = gather_leaf_particles(
@@ -861,6 +872,7 @@ class BoxDMKLocalEvaluator:
             weights_dev=inv_w_tree_dev,
             transform=tf,
             cache_owner=self,
+            allocator=alloc,
         )
         f_leaf_nd = f_leaf_flat.reshape(self.n_leaves, *q_shape)
 
@@ -874,9 +886,11 @@ class BoxDMKLocalEvaluator:
                 self._c_weights_dev,
                 self._nbr_minus_dev,
                 self._nbr_plus_dev,
+                max_batch_bytes=max_batch,
                 transform=tf,
                 cache_owner=self,
                 wait_for=[evt],
+                allocator=alloc,
             )
         else:
             u_leaf_nd, evt = box_dmk_csr_sog(
@@ -888,9 +902,11 @@ class BoxDMKLocalEvaluator:
                 self._pair_sbox_dev,
                 self._pair_lev_dev,
                 self._pair_mat_ids_dev,
+                max_batch_bytes=max_batch,
                 transform=tf,
                 cache_owner=self,
                 wait_for=[evt],
+                allocator=alloc,
             )
 
         u_leaf_nd, evt = box_dmk_apply_laplacian_tail(
@@ -903,7 +919,9 @@ class BoxDMKLocalEvaluator:
             transform=tf,
             cache_owner=self,
             wait_for=[evt],
+            allocator=alloc,
         )
+        del f_leaf_flat, f_leaf_nd
 
         _, evt = scatter_add_leaf_particles(
             queue,
@@ -916,6 +934,7 @@ class BoxDMKLocalEvaluator:
             wait_for=[evt],
         )
         evt.wait()
+        del u_leaf_nd
         return out_pot_dev
 
 
@@ -931,6 +950,7 @@ def make_box_dmk_solver(
     n_proxy: int | None = None,
     transform: str = "auto",
     dtype: np.dtype | type = np.float64,
+    max_workspace_bytes: int = 256 << 20,
 ) -> DMKBoxTreeSolver:
     """Create a table-free Box-DMK volume potential solver for Laplace or Yukawa.
 
@@ -966,6 +986,9 @@ def make_box_dmk_solver(
         Loopy transform choice (``'auto'``, ``'cpu'``, or ``'gpu'``).
     dtype:
         Floating-point precision (``np.float64`` or ``np.float32``).
+    max_workspace_bytes:
+        Soft cap (bytes, default 256 MiB) for temporary leaf-streaming chunks
+        and plane-wave slab/chunk buffers on device.
 
     Returns
     -------
@@ -1016,4 +1039,5 @@ def make_box_dmk_solver(
         local_evaluator=local_eval,
         volume_projection=True,
         dtype=dtype,
+        max_workspace_bytes=max_workspace_bytes,
     )

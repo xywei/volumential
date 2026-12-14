@@ -412,3 +412,17 @@ def test_box_dmk_validation_and_helpers(cl_ctx_queue):
     # Smooth-only volume pass (include_local=False) stays allowed
     u_smooth = vol_only.evaluate(f_ones, include_local=False)
     assert u_smooth.shape == (tree.nsources,) and np.all(np.isfinite(u_smooth))
+
+    # make_box_dmk_solver forwards max_workspace_bytes and slab-chunked matches single-shot
+    mesh3 = MeshGen2D(3, 4, a=-0.5, b=0.5, queue=queue)
+    _, _, tree3, _ = build_geometry_info(ctx, queue, 2, 3, mesh3, a=-0.5, b=0.5)
+    f3 = np.sin(mesh3.get_q_points()[:, 0]) + np.cos(mesh3.get_q_points()[:, 1])
+    w3 = mesh3.get_q_weights()
+    b_full = make_box_dmk_solver(queue, tree3, LaplaceDMKKernel(2), eps=1e-6, q_order=3)
+    b_slab = make_box_dmk_solver(
+        queue, tree3, LaplaceDMKKernel(2), eps=1e-6, q_order=3, max_workspace_bytes=1
+    )
+    assert any(p.slabs is not None for p in b_slab.diff_pw_plans)
+    u_bf = b_full.evaluate(f3, q_weights=w3, transform="cpu")
+    u_bs = b_slab.evaluate(f3, q_weights=w3, transform="cpu")
+    assert np.max(np.abs(u_bs - u_bf)) < 1e-13

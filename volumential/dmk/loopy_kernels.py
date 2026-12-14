@@ -320,6 +320,7 @@ def contract_axis(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Apply a 1D batched contraction ``(outer, n_in, inner) -> (outer, n_out, inner)``.
 
@@ -385,7 +386,10 @@ def contract_axis(
             else np.result_type(x_dtype, mat_dtype)
         )
         out_arr = cla.empty(
-            queue, (outer_size, n_out, inner_size), dtype=resolved_out_dtype
+            queue,
+            (outer_size, n_out, inner_size),
+            dtype=resolved_out_dtype,
+            allocator=allocator,
         )
 
     if outer_size == 0 or n_out == 0 or inner_size == 0:
@@ -485,6 +489,7 @@ def tensor_contract_nd(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Separable N-D tensor contraction along the trailing ``len(mats_dev)`` axes.
 
@@ -579,6 +584,7 @@ def tensor_contract_nd(
             transform=transform,
             cache_owner=cache_owner,
             wait_for=cur_wait,
+            allocator=allocator,
         )
         cur = res_flat if is_last and target_out is not None else res_flat.reshape(next_shape)
         if not (is_last and target_out is not None):
@@ -941,6 +947,7 @@ def pw_colleague_translate(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate diagonal colleague plane-wave translation on device.
 
@@ -1049,7 +1056,9 @@ def pw_colleague_translate(
         if accumulate:
             raise ValueError("accumulate=True requires out_pw_dev to be provided")
         out_dtype = np.result_type(src_dtype, sym_dtype, shift_dtype)
-        out_arr = cla.empty(queue, expected_out_shape, dtype=out_dtype)
+        out_arr = cla.empty(
+            queue, expected_out_shape, dtype=out_dtype, allocator=allocator
+        )
 
     if n_tgt_boxes == 0 or n_k == 0:
         evt = cl.enqueue_marker(
@@ -1267,6 +1276,7 @@ def gather_boxes(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Gather selected box slices ``out[i, ...] = src[indices[i], ...]`` on device."""
     src_arr = _as_contiguous_dev(queue, src_dev)
@@ -1282,7 +1292,9 @@ def gather_boxes(
     idx_dtype = np.dtype(idx_arr.dtype)
 
     if out_dev is None:
-        out_arr = cla.empty(queue, (n_sel, *tail_shape), dtype=dtype)
+        out_arr = cla.empty(
+            queue, (n_sel, *tail_shape), dtype=dtype, allocator=allocator
+        )
     else:
         if out_dev.shape != (n_sel, *tail_shape):
             raise ValueError(
@@ -1521,6 +1533,7 @@ def gather_leaf_particles(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Gather leaf particle values into ``(n_leaves, n_ch, n_q)`` tensor layout.
 
@@ -1546,7 +1559,9 @@ def gather_leaf_particles(
 
     if out_dev is None:
         out_dtype = np.result_type(val_dtype, w_dtype) if w_dtype is not None else val_dtype
-        out_arr = cla.empty(queue, (n_leaves, n_ch, n_q), dtype=out_dtype)
+        out_arr = cla.empty(
+            queue, (n_leaves, n_ch, n_q), dtype=out_dtype, allocator=allocator
+        )
     else:
         if out_dev.shape != (n_leaves, n_ch, n_q):
             raise ValueError(
@@ -2042,6 +2057,7 @@ def pw_directional_colleague_translate(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Factored 1D directional plane-wave colleague translation on a complete grid.
 
@@ -2142,7 +2158,9 @@ def pw_directional_colleague_translate(
         if accumulate:
             raise ValueError("accumulate=True requires out_pw_dev to be provided")
         out_dtype = np.result_type(src_dtype, sym_dtype, shift_dtype)
-        out_arr = cla.empty(queue, expected_out_shape, dtype=out_dtype)
+        out_arr = cla.empty(
+            queue, expected_out_shape, dtype=out_dtype, allocator=allocator
+        )
 
     if n_boxes == 0 or n_k == 0:
         evt = cl.enqueue_marker(
@@ -2169,7 +2187,9 @@ def pw_directional_colleague_translate(
         n_inner = int(math.prod(pw_shape[ax + 1 :]))
         n_work = n_in * n_k
         n_ch_outer = n_in * n_outer
-        nxt = cla.empty(queue, (n_boxes, n_in, *pw_shape), dtype=mid_dtype)
+        nxt = cla.empty(
+            queue, (n_boxes, n_in, *pw_shape), dtype=mid_dtype, allocator=allocator
+        )
         cur_dtype = np.dtype(cur.dtype)
 
         def _launch_shift(
@@ -2628,6 +2648,7 @@ def box_dmk_directional_sog(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate uniform-grid Box-DMK Sum-of-Gaussians via ``dim`` directional sweeps.
 
@@ -2716,7 +2737,7 @@ def box_dmk_directional_sog(
     else:
         if accumulate:
             raise ValueError("accumulate=True requires out_leaf_dev to be provided")
-        out_arr = cla.empty(queue, f_arr.shape, dtype=val_dtype)
+        out_arr = cla.empty(queue, f_arr.shape, dtype=val_dtype, allocator=allocator)
 
     events = _collect_events(
         wait_for, f_arr, a0_arr, am_arr, ap_arr, cw_arr, out_arr, *nb_m, *nb_p
@@ -2735,9 +2756,13 @@ def box_dmk_directional_sog(
     bytes_per_m = max(1, n_leaves * n_q * val_dtype.itemsize)
     m_chunk = max(1, min(n_m, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
 
-    buf_a = cla.empty(queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype)
+    buf_a = cla.empty(
+        queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype, allocator=allocator
+    )
     buf_b = (
-        cla.empty(queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype)
+        cla.empty(
+            queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype, allocator=allocator
+        )
         if dim > 2
         else None
     )
@@ -3185,6 +3210,7 @@ def box_dmk_csr_sog(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate adaptive 2:1 CSR Box-DMK Sum-of-Gaussians completely on device.
 
@@ -3281,7 +3307,7 @@ def box_dmk_csr_sog(
     else:
         if accumulate:
             raise ValueError("accumulate=True requires out_leaf_dev to be provided")
-        out_arr = cla.empty(queue, f_arr.shape, dtype=val_dtype)
+        out_arr = cla.empty(queue, f_arr.shape, dtype=val_dtype, allocator=allocator)
 
     events = _collect_events(
         wait_for, f_arr, mats_arr, lw_arr, starts_arr, sbox_arr, plev_arr, pmids_arr, out_arr
@@ -3300,8 +3326,12 @@ def box_dmk_csr_sog(
     bytes_per_m = max(1, n_pairs * n_q * val_dtype.itemsize)
     m_chunk = max(1, min(n_m, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
 
-    buf_a = cla.empty(queue, (m_chunk, n_pairs, *q_shape), dtype=val_dtype)
-    buf_b = cla.empty(queue, (m_chunk, n_pairs, *q_shape), dtype=val_dtype)
+    buf_a = cla.empty(
+        queue, (m_chunk, n_pairs, *q_shape), dtype=val_dtype, allocator=allocator
+    )
+    buf_b = cla.empty(
+        queue, (m_chunk, n_pairs, *q_shape), dtype=val_dtype, allocator=allocator
+    )
 
     # Pre-split contiguous per-axis pair_mat_ids views
     pmids_ax = [pmids_arr[ax] for ax in range(dim)]
@@ -3724,6 +3754,7 @@ def box_dmk_apply_laplacian_tail(
     transform: str = "auto",
     cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Accumulate heat-semigroup tail ``sum_{n=0}^{N} gamma_n * (Delta^n f)`` on device.
 
@@ -3827,8 +3858,12 @@ def box_dmk_apply_laplacian_tail(
         _attach_event(u_leaf_dev, evt)
         return u_leaf_dev, evt
 
-    buf_a = cla.empty(queue, f_arr.shape, dtype=val_dtype)
-    buf_b = cla.empty(queue, f_arr.shape, dtype=val_dtype) if len(gammas) > 2 else None
+    buf_a = cla.empty(queue, f_arr.shape, dtype=val_dtype, allocator=allocator)
+    buf_b = (
+        cla.empty(queue, f_arr.shape, dtype=val_dtype, allocator=allocator)
+        if len(gammas) > 2
+        else None
+    )
     cur = f_arr
     last_evt: cl.Event | None = None
 
