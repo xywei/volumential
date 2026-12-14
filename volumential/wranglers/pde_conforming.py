@@ -2217,7 +2217,7 @@ class PDEConformingBoxcodeEngine:
             # Build L2P metadata per active target level
             l2p_by_lev: dict[int, dict[str, Any]] = {}
             # Cache homogeneous E2P probes per distinct ord_val
-            hom_l2p_order_cache: dict[int, dict[str, Any]] = {}
+            unit_l2p_order_cache: dict[int, dict[str, Any]] = {}
             for lv in active_tgt_levels:
                 ord_lv = int(w.level_orders[lv])
                 loc_exp = w.tree_indep.local_expansion(ord_lv)
@@ -2237,7 +2237,7 @@ class PDEConformingBoxcodeEngine:
                             "Sumpy local expansion prefix does not match LinearPDEConforming basis"
                         )
                     if is_homogeneous:
-                        if ord_lv not in hom_l2p_order_cache:
+                        if ord_lv not in unit_l2p_order_cache:
                             tail_oct_dev = None
                             if (not cfg.truncate_l2p) and n_loc > n_tgt_H:
                                 M_tail = self._probe_e2p(
@@ -2255,8 +2255,8 @@ class PDEConformingBoxcodeEngine:
                                 tail_oct_dev = _pack_parity_matrix(
                                     queue, M_tail_oct.astype(dtype), tol=0.0
                                 )
-                            hom_l2p_order_cache[ord_lv] = {"tail_oct": tail_oct_dev}
-                        tail_oct_dev = hom_l2p_order_cache[ord_lv]["tail_oct"]
+                            unit_l2p_order_cache[ord_lv] = {"tail_oct": tail_oct_dev}
+                        tail_oct_dev = unit_l2p_order_cache[ord_lv]["tail_oct"]
                         h_sc = ((b_l / rs_l) ** loc_degs[:n_copy]).astype(dtype)
                         tail_sc_dev = (
                             cla.to_device(
@@ -2311,7 +2311,7 @@ class PDEConformingBoxcodeEngine:
                         "Expected ascending total-degree ordering in Sumpy local expansion"
                     )
                     if is_homogeneous:
-                        if ord_lv not in hom_l2p_order_cache:
+                        if ord_lv not in unit_l2p_order_cache:
                             assert P_H_base_unit is not None
                             V_k_copy = self._probe_e2p(
                                 loc_exp, out_knl, pts_c_unit, 1.0, 1.0, col_indices=copy_cols
@@ -2338,12 +2338,12 @@ class PDEConformingBoxcodeEngine:
                                 tail_oct_dev = _pack_parity_matrix(
                                     queue, M_tail_oct.astype(dtype), tol=0.0
                                 )
-                            hom_l2p_order_cache[ord_lv] = {
+                            unit_l2p_order_cache[ord_lv] = {
                                 "D_pmat": D_pmat,
                                 "tail_oct": tail_oct_dev,
                             }
-                        D_pmat = hom_l2p_order_cache[ord_lv]["D_pmat"]
-                        tail_oct_dev = hom_l2p_order_cache[ord_lv]["tail_oct"]
+                        D_pmat = unit_l2p_order_cache[ord_lv]["D_pmat"]
+                        tail_oct_dev = unit_l2p_order_cache[ord_lv]["tail_oct"]
                         slice_sc = (
                             (b_l ** (-t_ord)) * ((b_l / rs_l) ** loc_degs[:n_copy])
                         ).astype(dtype)
