@@ -615,7 +615,7 @@ class BoxDMKLocalEvaluator:
 
     Notes
     -----
-    During :meth:`__call__`, Gaussian batch workspace is capped at
+    During ``__call__``, Gaussian batch workspace is capped at
     ``min(128 MiB, solver.max_workspace_bytes)`` while the parent
     :class:`~volumential.dmk.solver.DMKBoxTreeSolver` uses
     ``max_workspace_bytes`` to bound leaf-streaming and plane-wave chunks.
