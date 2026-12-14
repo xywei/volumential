@@ -610,6 +610,7 @@ def test_laplace_derivatives_multi_kernel_source_and_second_order(
         list1_extra_kwargs={"infer_kernel_scaling": True},
         pde_conforming=PDEConformingConfig(strip_muted=False, truncate_l2p=False, transform="cpu"),
     )
+    assert w_exact._pde_conforming_engine is not None
     w_cpu = FPNDSumpyExpansionWrangler(
         ti_multi, queue, trav, np.float64, l2o, tbl_dict, q,
         list1_extra_kwargs={"infer_kernel_scaling": True},
@@ -711,6 +712,13 @@ def test_laplace_derivatives_multi_kernel_source_and_second_order(
             pde_conforming=PDEConformingConfig(truncate_l2p=False, transform="cpu"),
         )
         assert pw_dxy._pde_conforming_engine is not None
+        # Mismatched inferred canonical scaling (power=1 vs expected 2-2=0) falls back cleanly
+        pw_dxy_bad = FPNDSumpyExpansionWrangler(
+            ti_dxy, queue, trav, np.float64, l2o, {repr(dxy_knl): tbl_dxy}, q,
+            list1_extra_kwargs={"infer_kernel_scaling": True},
+            pde_conforming=True,
+        )
+        assert pw_dxy_bad._pde_conforming_engine is None
         u_dxy_base = drive_volume_fmm(trav, bw_dxy, sw_dev, f_dev)[0].get(queue)
         u_dxy_pde = drive_volume_fmm(trav, pw_dxy, sw_dev, f_dev)[0].get(queue)
         u_dxy_ex = 4.0 * (alpha**2) * pts_np[0] * pts_np[1] * u_ex
@@ -780,6 +788,7 @@ def test_yukawa_2d_and_3d_uniform_adaptive_and_derivative(
         kernel_extra_kwargs=kkw,
         pde_conforming=PDEConformingConfig(strip_muted=False, truncate_l2p=False, transform="cpu"),
     )
+    assert w_exact._pde_conforming_engine is not None
     w_cpu = FPNDSumpyExpansionWrangler(
         ti, queue, trav, np.complex128, l2o, tbl_dict, q,
         kernel_extra_kwargs=kkw,
@@ -908,6 +917,7 @@ def test_helmholtz_2d_and_3d_uniform_adaptive_derivative_and_fallback(
         kernel_extra_kwargs=kkw,
         pde_conforming=PDEConformingConfig(strip_muted=False, truncate_l2p=False, transform="cpu"),
     )
+    assert w_exact._pde_conforming_engine is not None
     w_cpu = FPNDSumpyExpansionWrangler(
         ti, queue, trav, np.complex128, l2o, tbl_dict, q,
         kernel_extra_kwargs=kkw,

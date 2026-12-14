@@ -1599,7 +1599,7 @@ class PDEConformingBoxcodeEngine:
                 return False, f"unsupported custom List 1 scaling policy for {out_knl!r}"
             policy = near_field.get_kernel_scaling_policy("sbox")
             if (
-                policy.mode == "homogeneous_scaling"
+                policy.mode == "canonical_single_table"
                 and scaling_info[0] != 2 - pk.total_deriv_order
             ):
                 return (
