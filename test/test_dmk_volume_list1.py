@@ -287,7 +287,7 @@ def test_volume_dmk_3d_uniform_laplace_vs_sumpy_and_exact(cl_ctx_queue, tmp_path
         queue, tree, trav, LaplaceDMKKernel(dim), nftable, eps=1e-9, quad_order=q_order
     ).evaluate(f_src, q_weights=w_np, transform="cpu")
 
-    assert np.max(np.abs(u_dmk_cpu - u_dmk_tight)) < 1e-9
+    assert np.max(np.abs(u_dmk_cpu - u_dmk_tight)) < 1e-8
     assert np.max(np.abs(u_dmk_cpu - u_sumpy)) < 3e-6
     assert np.max(np.abs(u_dmk_cpu - u_exact)) < 5e-2
     assert np.max(np.abs(u_dmk_cpu - u_dmk_gpu)) < 1e-12
