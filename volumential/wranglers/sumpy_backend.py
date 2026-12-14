@@ -255,6 +255,7 @@ class FPNDSumpyExpansionWrangler(
         preprocessed_mpole_dtype=None,
         list4_upsampling=None,
         list4_precompute=False,
+        pde_conforming=False,
     ):
         """
         near_field_table can either one of three things:
@@ -282,6 +283,16 @@ class FPNDSumpyExpansionWrangler(
         a coarse-strength-to-local matrix per geometry and level using sumpy.
         This experimental path takes binary64 3-D Laplace sources and an
         explicit upsampling factor. Its first solve pays the matrix build cost.
+
+        ``pde_conforming`` enables PDE-conforming and modal-compressed leaf
+        acceleration (:class:`~volumential.wranglers.pde_conforming.PDEConformingConfig`)
+        for 2-D/3-D scalar Laplace problems using sumpy's
+        ``LinearPDEConformingVolumeTaylor`` expansions. Pass ``True`` for the
+        source-exact default (``source_truncation="max"``, ``strip_muted=True``),
+        or a :class:`~volumential.wranglers.pde_conforming.PDEConformingConfig`
+        / dict (e.g. ``{"source_truncation": "euclidean"}`` for opt-in
+        :math:`\\ell_2` source compression). Incompatible configurations
+        automatically fall back to the standard sumpy/table path.
         """
 
         queue = _resolve_queue(queue, traversal, tree_indep)
@@ -381,6 +392,26 @@ class FPNDSumpyExpansionWrangler(
         )
         self._init_nearfield_caches(list1_extra_kwargs)
 
+        from volumential.wranglers.pde_conforming import (
+            PDEConformingBoxcodeEngine,
+            normalize_pde_conforming_config,
+        )
+
+        self.pde_conforming = normalize_pde_conforming_config(pde_conforming)
+        self._pde_conforming_engine: PDEConformingBoxcodeEngine | None = None
+        self._pde_defer_list1_decode = False
+        if self.pde_conforming is not None:
+            ok, reason = PDEConformingBoxcodeEngine.check_compatibility(self)
+            if ok:
+                self._pde_conforming_engine = PDEConformingBoxcodeEngine(
+                    self, self.pde_conforming
+                )
+            else:
+                logger.info(
+                    "pde_conforming requested but falling back to standard path: %s",
+                    reason,
+                )
+
     # }}} End constructor
 
     # {{{ data vector utilities
@@ -443,6 +474,10 @@ class FPNDSumpyExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """P2M: form multipole expansions in *source_boxes*."""
+        if self._pde_conforming_engine is not None:
+            return self._pde_conforming_engine.form_multipoles(
+                level_start_source_box_nrs, source_boxes, src_weights
+            )
         return self._timed_sumpy_stage(
             SumpyExpansionWrangler.form_multipoles,
             level_start_source_box_nrs, source_boxes, src_weights,
@@ -524,6 +559,10 @@ class FPNDSumpyExpansionWrangler(
         mode_coefs: FMMArray,
     ) -> StageResult:
         """Near-field stage: one table-based pass per target kernel."""
+        if self._pde_conforming_engine is not None:
+            return self._pde_conforming_engine.eval_direct(
+                mode_coefs, defer_decode=bool(self._pde_defer_list1_decode)
+            )
         pot = self.output_zeros()
         events = []
         for i in range(len(self.tree_indep.target_kernels)):
@@ -720,6 +759,10 @@ class FPNDSumpyExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2P: evaluate local expansions at the targets."""
+        if self._pde_conforming_engine is not None:
+            return self._pde_conforming_engine.eval_locals(
+                level_start_target_box_nrs, target_boxes, local_exps
+            )
         return self._timed_sumpy_stage(
             SumpyExpansionWrangler.eval_locals,
             level_start_target_box_nrs, target_boxes, local_exps,
