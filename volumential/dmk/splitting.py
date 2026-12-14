@@ -36,6 +36,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.special import erfcinv
 
 from volumential.dmk.kernels import (
     DMKKernel,
@@ -88,23 +89,31 @@ class DMKPlanSpec:
     diff_levels: tuple[DMKLevelSpec, ...]
 
 
-def _select_cutoff_beta(eps: float, derivative_order: int) -> float:
-    """Solve for Gaussian cutoff parameter ``beta`` achieving accuracy ``eps``.
+def _select_cutoff_betas(eps: float, derivative_order: int) -> tuple[float, float]:
+    """Return ``(beta_spatial, beta_spectral)`` cutoffs achieving accuracy *eps*.
 
-    Accounts for polynomial prefactors :math:`\\beta^p` introduced by spatial
-    derivatives (``p = 0`` for scalar kernels, ``p = 2`` for Stokes, ``p = 3``
-    for Maxwell).
+    For scalar kernels (``derivative_order == 0``), solves
+    ``erfc(beta_x / sqrt(2)) = 0.5 * eps`` for the spatial cutoff and accounts
+    for the ``2 / (3 * beta_k**2)`` decay prefactor of
+    :math:`\\hat{D}_\\ell(k) / \\hat{D}_\\ell(0)` for the spectral cutoff.
+    For derivative kernels (Stokes ``p = 2``, Maxwell ``p = 3``), includes the
+    polynomial prefactor :math:`\\beta^p`.
     """
     if derivative_order <= 0:
-        return math.sqrt(2.0 * math.log(20.0 / eps))
+        beta_x = math.sqrt(2.0) * float(erfcinv(0.2 * eps))
+        beta_k = max(beta_x, 2.0)
+        for _ in range(6):
+            arg = (2.0 / (3.0 * beta_k * beta_k)) / (0.1 * eps)
+            beta_k = math.sqrt(2.0 * math.log(max(arg, math.e)))
+        return beta_x, beta_k
 
     poly_power = 2 if derivative_order == 1 else 3
-    beta = math.sqrt(2.0 * math.log(20.0 / eps))
-    for _ in range(4):
+    beta = math.sqrt(2.0 * math.log(10.0 / eps))
+    for _ in range(5):
         beta = math.sqrt(
-            2.0 * math.log(10.0 * (beta**poly_power) / eps)
+            2.0 * math.log(8.0 * (beta**poly_power) / eps)
         )
-    return beta
+    return beta, beta
 
 
 def _make_trapezoidal_grid(
@@ -162,9 +171,9 @@ def select_dmk_parameters(
 
     deriv_order = int(getattr(kernel, "derivative_order", 0))
     k0 = float(getattr(kernel, "wavenumber", 0.0))
-    beta = _select_cutoff_beta(eps_val, deriv_order)
+    beta_x, beta_k = _select_cutoff_betas(eps_val, deriv_order)
 
-    sigma_root = root_ext / beta
+    sigma_root = root_ext / beta_x
     sigma_leaf = sigma_root / (2**nlevels)
 
     # Root level: smooth window on r <= r_trunc = sqrt(dim) * root_extent,
@@ -173,7 +182,7 @@ def select_dmk_parameters(
     _, _, r_supp = _root_window_params(dim, sigma_root, r_trunc)
     l_per_root = root_ext + r_supp
     h_root = (2.0 * math.pi) / l_per_root
-    k_target_root = k0 + beta / sigma_root
+    k_target_root = k0 + beta_k / sigma_root
     n_pw_r, k_max_r, k_1d_r, w_1d_r = _make_trapezoidal_grid(
         h_root, k_target_root
     )
@@ -198,7 +207,7 @@ def select_dmk_parameters(
         # Colleague displacements reach 2*b_lev and D_l(r) < eps for r >= b_lev,
         # so periodic box period 3*b_lev eliminates aliasing across colleagues.
         h_pw = (2.0 * math.pi) / (3.0 * b_lev)
-        k_target = k0 + beta / sigma_fine
+        k_target = k0 + beta_k / sigma_fine
         n_pw, k_max, k_1d, w_1d = _make_trapezoidal_grid(h_pw, k_target)
         diff_list.append(
             DMKLevelSpec(

@@ -19,6 +19,7 @@ from volumential.dmk.loopy_kernels import (
     DMKExecutorCache,
     contract_axis,
     pw_colleague_translate,
+    pw_directional_colleague_translate,
     tensor_contract_nd,
 )
 from volumential.dmk.solver import DMKBoxTreeSolver
@@ -48,6 +49,7 @@ __all__ = [
     "contract_axis",
     "make_volume_dmk_solver",
     "pw_colleague_translate",
+    "pw_directional_colleague_translate",
     "select_dmk_parameters",
     "tensor_contract_nd",
 ]

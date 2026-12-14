@@ -1688,3 +1688,603 @@ def scatter_add_leaf_particles(
 
     _attach_event(out_dev, evt)
     return out_dev, evt
+
+
+# ---------------------------------------------------------------------------
+# Kernel 5: 1D factored directional plane-wave colleague translation
+# ---------------------------------------------------------------------------
+
+
+def _make_pw_axis_shift_kernel(
+    *,
+    val_dtype: np.dtype,
+    shift_dtype: np.dtype,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build 1D 3-point directional plane-wave shift kernel along one axis.
+
+    For each box ``b`` and mode ``m``, accumulates
+    ``pw_in[b, m] + shift_minus[k_ax] * pw_in[nm, m] + shift_plus[k_ax] * pw_in[np, m]``
+    where ``nm = nbr_minus[b]`` and ``np = nbr_plus[b]`` (skipping ``-1``).
+    """
+    out_dtype = np.result_type(val_dtype, shift_dtype)
+    if transform_kind == "gpu":
+        knl = lp.make_kernel(
+            "{[b, m]: 0 <= b < n_boxes and 0 <= m < n_work}",
+            """
+            for b, m
+                <> k_ax = (m // n_inner) % n_ax
+                <> nm = nbr_minus[b]
+                <> np_ = nbr_plus[b]
+                <> acc = pw_in[b, m] {id=init}
+                if nm >= 0
+                    acc = acc + shift_minus[k_ax] * pw_in[nm, m] {id=add_m, dep=init}
+                end
+                if np_ >= 0
+                    acc = acc + shift_plus[k_ax] * pw_in[np_, m] {id=add_p, dep=init:add_m}
+                end
+                pw_out[b, m] = acc {id=store, dep=init:add_m:add_p}
+            end
+            """,
+            [
+                lp.GlobalArg("pw_in", val_dtype, shape=("n_boxes", "n_work"), offset=lp.auto),
+                lp.GlobalArg("pw_out", out_dtype, shape=("n_boxes", "n_work"), offset=lp.auto),
+                lp.GlobalArg("shift_minus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+                lp.GlobalArg("shift_plus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+                lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+                lp.ValueArg("n_boxes, n_work, n_ax, n_inner", np.int32),
+            ],
+            name="dmk_pw_axis_shift_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_boxes >= 1 and n_work >= 1",
+        )
+        knl = lp.split_iname(knl, "m", wg_size, outer_tag="g.0", inner_tag="l.0")
+        knl = lp.tag_inames(knl, {"b": "g.1"})
+        return knl
+
+    # CPU transform: parallel across boxes (g.0); unit-stride r inner loop.
+    knl = lp.make_kernel(
+        "{[b, bo, k_ax, r]: 0 <= b < n_boxes and 0 <= bo < n_ch_outer and 0 <= k_ax < n_ax and 0 <= r < n_inner}",
+        """
+        for b
+            <> nm = nbr_minus[b]
+            <> np_ = nbr_plus[b]
+            for bo, k_ax
+                <> sm = shift_minus[k_ax]
+                <> sp = shift_plus[k_ax]
+                for r
+                    <> acc = pw_in[b, bo, k_ax, r] {id=init}
+                    if nm >= 0
+                        acc = acc + sm * pw_in[nm, bo, k_ax, r] {id=add_m, dep=init}
+                    end
+                    if np_ >= 0
+                        acc = acc + sp * pw_in[np_, bo, k_ax, r] {id=add_p, dep=init:add_m}
+                    end
+                    pw_out[b, bo, k_ax, r] = acc {id=store, dep=init:add_m:add_p}
+                end
+            end
+        end
+        """,
+        [
+            lp.GlobalArg(
+                "pw_in",
+                val_dtype,
+                shape=("n_boxes", "n_ch_outer", "n_ax", "n_inner"),
+                offset=lp.auto,
+            ),
+            lp.GlobalArg(
+                "pw_out",
+                out_dtype,
+                shape=("n_boxes", "n_ch_outer", "n_ax", "n_inner"),
+                offset=lp.auto,
+            ),
+            lp.GlobalArg("shift_minus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+            lp.GlobalArg("shift_plus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+            lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.ValueArg("n_boxes, n_ch_outer, n_ax, n_inner", np.int32),
+        ],
+        name="dmk_pw_axis_shift_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_boxes >= 1 and n_ch_outer >= 1 and n_ax >= 1 and n_inner >= 1",
+    )
+    return lp.tag_inames(knl, {"b": "g.0"})
+
+
+def _make_pw_axis_shift_symbol_kernel(
+    *,
+    val_dtype: np.dtype,
+    sym_dtype: np.dtype,
+    shift_dtype: np.dtype,
+    out_dtype: np.dtype,
+    n_in: int,
+    n_out: int,
+    accumulate: bool,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build fused final-axis 3-point shift + Fourier symbol multiplication kernel."""
+    is_scalar = n_in == 1 and n_out == 1
+
+    if transform_kind == "gpu":
+        gpu_assumptions = isl.BasicSet(
+            f"[n_boxes, n_k, n_in_dim, n_out_dim] -> "
+            f"{{ : n_boxes >= 1 and n_k >= 1 "
+            f"and n_in_dim >= {n_in} and n_out_dim >= {n_out} }}"
+        )
+        args = [
+            lp.GlobalArg("pw_in", val_dtype, shape=("n_boxes", "n_in_dim", "n_k"), offset=lp.auto),
+            lp.GlobalArg("symbol", sym_dtype, shape=("n_out_dim", "n_in_dim", "n_k"), offset=lp.auto),
+            lp.GlobalArg("pw_out", out_dtype, shape=("n_boxes", "n_out_dim", "n_k"), offset=lp.auto),
+            lp.GlobalArg("shift_minus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+            lp.GlobalArg("shift_plus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+            lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.ValueArg("n_boxes, n_k, n_ax, n_in_dim, n_out_dim", np.int32),
+        ]
+        if is_scalar:
+            store_stmt = (
+                "pw_out[b, 0, m] = pw_out[b, 0, m] + symbol[0, 0, m] * acc {id=store, dep=init:add_m:add_p}"
+                if accumulate
+                else "pw_out[b, 0, m] = symbol[0, 0, m] * acc {id=store, dep=init:add_m:add_p}"
+            )
+            knl = lp.make_kernel(
+                "{[b, m]: 0 <= b < n_boxes and 0 <= m < n_k}",
+                f"""
+                for b, m
+                    <> k_ax = m % n_ax
+                    <> nm = nbr_minus[b]
+                    <> np_ = nbr_plus[b]
+                    <> acc = pw_in[b, 0, m] {{id=init}}
+                    if nm >= 0
+                        acc = acc + shift_minus[k_ax] * pw_in[nm, 0, m] {{id=add_m, dep=init}}
+                    end
+                    if np_ >= 0
+                        acc = acc + shift_plus[k_ax] * pw_in[np_, 0, m] {{id=add_p, dep=init:add_m}}
+                    end
+                    {store_stmt}
+                end
+                """,
+                args,
+                name="dmk_pw_axis_shift_sym_scalar_gpu",
+                lang_version=(2018, 2),
+                assumptions=gpu_assumptions,
+            )
+        else:
+            shift_lines = []
+            all_deps = []
+            for ci in range(n_in):
+                shift_lines.append(
+                    f"<> s_{ci} = pw_in[b, {ci}, m] {{id=init_{ci}}}"
+                )
+                shift_lines.append(
+                    f"if nm >= 0\n"
+                    f"    s_{ci} = s_{ci} + shift_minus[k_ax] * pw_in[nm, {ci}, m] {{id=am_{ci}, dep=init_{ci}}}\n"
+                    f"end"
+                )
+                shift_lines.append(
+                    f"if np_ >= 0\n"
+                    f"    s_{ci} = s_{ci} + shift_plus[k_ax] * pw_in[np_, {ci}, m] {{id=ap_{ci}, dep=init_{ci}:am_{ci}}}\n"
+                    f"end"
+                )
+                all_deps.append(f"init_{ci}:am_{ci}:ap_{ci}")
+            dep_str = ":".join(all_deps)
+            store_lines = []
+            for co in range(n_out):
+                rhs = " + ".join(f"symbol[{co}, {ci}, m] * s_{ci}" for ci in range(n_in))
+                if accumulate:
+                    store_lines.append(
+                        f"pw_out[b, {co}, m] = pw_out[b, {co}, m] + ({rhs}) {{id=st_{co}, dep={dep_str}}}"
+                    )
+                else:
+                    store_lines.append(
+                        f"pw_out[b, {co}, m] = {rhs} {{id=st_{co}, dep={dep_str}}}"
+                    )
+            knl = lp.make_kernel(
+                "{[b, m]: 0 <= b < n_boxes and 0 <= m < n_k}",
+                f"""
+                for b, m
+                    <> k_ax = m % n_ax
+                    <> nm = nbr_minus[b]
+                    <> np_ = nbr_plus[b]
+                    {chr(10).join(shift_lines)}
+                    {chr(10).join(store_lines)}
+                end
+                """,
+                args,
+                name=f"dmk_pw_axis_shift_sym_{n_out}x{n_in}_gpu",
+                lang_version=(2018, 2),
+                assumptions=gpu_assumptions,
+            )
+        knl = lp.split_iname(knl, "m", wg_size, outer_tag="g.0", inner_tag="l.0")
+        knl = lp.tag_inames(knl, {"b": "g.1"})
+        return knl
+
+    # CPU transform: parallel across boxes (g.0), unit-stride inner k_ax loop.
+    cpu_assumptions = isl.BasicSet(
+        f"[n_boxes, n_outer, n_ax, n_in_dim, n_out_dim] -> "
+        f"{{ : n_boxes >= 1 and n_outer >= 1 and n_ax >= 1 "
+        f"and n_in_dim >= {n_in} and n_out_dim >= {n_out} }}"
+    )
+    cpu_args = [
+        lp.GlobalArg(
+            "pw_in", val_dtype, shape=("n_boxes", "n_in_dim", "n_outer", "n_ax"), offset=lp.auto
+        ),
+        lp.GlobalArg(
+            "symbol", sym_dtype, shape=("n_out_dim", "n_in_dim", "n_outer", "n_ax"), offset=lp.auto
+        ),
+        lp.GlobalArg(
+            "pw_out", out_dtype, shape=("n_boxes", "n_out_dim", "n_outer", "n_ax"), offset=lp.auto
+        ),
+        lp.GlobalArg("shift_minus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+        lp.GlobalArg("shift_plus", shift_dtype, shape=("n_ax",), offset=lp.auto),
+        lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+        lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+        lp.ValueArg("n_boxes, n_outer, n_ax, n_in_dim, n_out_dim", np.int32),
+    ]
+    if is_scalar:
+        store_stmt = (
+            "pw_out[b, 0, o, k_ax] = pw_out[b, 0, o, k_ax] + symbol[0, 0, o, k_ax] * acc {id=store, dep=init:add_m:add_p}"
+            if accumulate
+            else "pw_out[b, 0, o, k_ax] = symbol[0, 0, o, k_ax] * acc {id=store, dep=init:add_m:add_p}"
+        )
+        knl = lp.make_kernel(
+            "{[b, o, k_ax]: 0 <= b < n_boxes and 0 <= o < n_outer and 0 <= k_ax < n_ax}",
+            f"""
+            for b
+                <> nm = nbr_minus[b]
+                <> np_ = nbr_plus[b]
+                for o, k_ax
+                    <> acc = pw_in[b, 0, o, k_ax] {{id=init}}
+                    if nm >= 0
+                        acc = acc + shift_minus[k_ax] * pw_in[nm, 0, o, k_ax] {{id=add_m, dep=init}}
+                    end
+                    if np_ >= 0
+                        acc = acc + shift_plus[k_ax] * pw_in[np_, 0, o, k_ax] {{id=add_p, dep=init:add_m}}
+                    end
+                    {store_stmt}
+                end
+            end
+            """,
+            cpu_args,
+            name="dmk_pw_axis_shift_sym_scalar_cpu",
+            lang_version=(2018, 2),
+            assumptions=cpu_assumptions,
+        )
+    else:
+        shift_lines = []
+        all_deps = []
+        for ci in range(n_in):
+            shift_lines.append(
+                f"<> s_{ci} = pw_in[b, {ci}, o, k_ax] {{id=init_{ci}}}"
+            )
+            shift_lines.append(
+                f"if nm >= 0\n"
+                f"    s_{ci} = s_{ci} + shift_minus[k_ax] * pw_in[nm, {ci}, o, k_ax] {{id=am_{ci}, dep=init_{ci}}}\n"
+                f"end"
+            )
+            shift_lines.append(
+                f"if np_ >= 0\n"
+                f"    s_{ci} = s_{ci} + shift_plus[k_ax] * pw_in[np_, {ci}, o, k_ax] {{id=ap_{ci}, dep=init_{ci}:am_{ci}}}\n"
+                f"end"
+            )
+            all_deps.append(f"init_{ci}:am_{ci}:ap_{ci}")
+        dep_str = ":".join(all_deps)
+        store_lines = []
+        for co in range(n_out):
+            rhs = " + ".join(
+                f"symbol[{co}, {ci}, o, k_ax] * s_{ci}" for ci in range(n_in)
+            )
+            if accumulate:
+                store_lines.append(
+                    f"pw_out[b, {co}, o, k_ax] = pw_out[b, {co}, o, k_ax] + ({rhs}) {{id=st_{co}, dep={dep_str}}}"
+                )
+            else:
+                store_lines.append(
+                    f"pw_out[b, {co}, o, k_ax] = {rhs} {{id=st_{co}, dep={dep_str}}}"
+                )
+        knl = lp.make_kernel(
+            "{[b, o, k_ax]: 0 <= b < n_boxes and 0 <= o < n_outer and 0 <= k_ax < n_ax}",
+            f"""
+            for b
+                <> nm = nbr_minus[b]
+                <> np_ = nbr_plus[b]
+                for o, k_ax
+                    {chr(10).join(shift_lines)}
+                    {chr(10).join(store_lines)}
+                end
+            end
+            """,
+            cpu_args,
+            name=f"dmk_pw_axis_shift_sym_{n_out}x{n_in}_cpu",
+            lang_version=(2018, 2),
+            assumptions=cpu_assumptions,
+        )
+    return lp.tag_inames(knl, {"b": "g.0"})
+
+
+def pw_directional_colleague_translate(
+    queue: cl.CommandQueue,
+    src_pw_dev: cla.Array | np.ndarray,
+    symbol_dev: cla.Array | np.ndarray,
+    shifts_minus_dev: Sequence[cla.Array | np.ndarray],
+    shifts_plus_dev: Sequence[cla.Array | np.ndarray],
+    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
+    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    *,
+    out_pw_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    transform: str = "auto",
+    cache_owner: Any | None = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Factored 1D directional plane-wave colleague translation on a complete grid.
+
+    Replaces the :math:`3^d`-colleague sum with :math:`d` sequential 3-point 1D
+    shift passes (reducing 3D neighbor reads from 27 to 9), fusing the final
+    axis shift with the Fourier symbol multiplication.
+
+    :arg queue: OpenCL command queue.
+    :arg src_pw_dev: source plane waves of shape ``(n_boxes, n_in, *pw_shape)``.
+    :arg symbol_dev: Fourier symbol of shape ``(n_out, n_in, *pw_shape)``.
+    :arg shifts_minus_dev: ``dim`` 1D arrays of shape ``(pw_shape[a],)`` holding
+        phase shifts applied to ``nbr_minus[a]``.
+    :arg shifts_plus_dev: ``dim`` 1D arrays of shape ``(pw_shape[a],)`` holding
+        phase shifts applied to ``nbr_plus[a]``.
+    :arg nbr_minus_dev: ``dim`` ``int32`` arrays of shape ``(n_boxes,)`` giving
+        the ``-1`` neighbor index along each axis (``-1`` if absent).
+    :arg nbr_plus_dev: ``dim`` ``int32`` arrays of shape ``(n_boxes,)`` giving
+        the ``+1`` neighbor index along each axis (``-1`` if absent).
+    :arg out_pw_dev: optional preallocated output array of shape
+        ``(n_boxes, n_out, *pw_shape)``.
+    :arg accumulate: if True, add into *out_pw_dev* instead of overwriting.
+    :arg transform: Loopy transform selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
+    :arg cache_owner: optional executor cache owner.
+    :arg wait_for: optional OpenCL events to wait for.
+    :returns: ``(out_pw_dev, event)``.
+    """
+    src_arr = _as_contiguous_dev(queue, src_pw_dev)
+    sym_arr = _as_contiguous_dev(queue, symbol_dev)
+    if src_arr.ndim not in (4, 5):
+        raise ValueError(
+            f"src_pw_dev must have shape (n_boxes, n_in, *pw_shape) in 2D or 3D, "
+            f"got {src_arr.shape}"
+        )
+    dim = src_arr.ndim - 2
+    n_boxes, n_in = int(src_arr.shape[0]), int(src_arr.shape[1])
+    pw_shape = tuple(int(s) for s in src_arr.shape[2:])
+    n_k = int(math.prod(pw_shape))
+
+    if (
+        sym_arr.ndim != dim + 2
+        or int(sym_arr.shape[1]) != n_in
+        or tuple(int(s) for s in sym_arr.shape[2:]) != pw_shape
+    ):
+        raise ValueError(
+            f"symbol_dev shape {sym_arr.shape} incompatible with "
+            f"(n_out, n_in={n_in}, *pw_shape={pw_shape})"
+        )
+    n_out = int(sym_arr.shape[0])
+
+    sh_m = [_as_contiguous_dev(queue, s) for s in shifts_minus_dev]
+    sh_p = [_as_contiguous_dev(queue, s) for s in shifts_plus_dev]
+    nb_m = [_as_contiguous_dev(queue, n) for n in nbr_minus_dev]
+    nb_p = [_as_contiguous_dev(queue, n) for n in nbr_plus_dev]
+    if not (len(sh_m) == len(sh_p) == len(nb_m) == len(nb_p) == dim):
+        raise ValueError(f"expected {dim} shift and neighbor arrays")
+
+    shift_dtype = np.dtype(sh_m[0].dtype)
+    for ax in range(dim):
+        if sh_m[ax].shape != (pw_shape[ax],) or sh_p[ax].shape != (pw_shape[ax],):
+            raise ValueError(f"axis {ax} shift arrays must have shape ({pw_shape[ax]},)")
+        if nb_m[ax].shape != (n_boxes,) or nb_p[ax].shape != (n_boxes,):
+            raise ValueError(f"axis {ax} neighbor arrays must have shape ({n_boxes},)")
+        if np.dtype(sh_m[ax].dtype) != shift_dtype or np.dtype(sh_p[ax].dtype) != shift_dtype:
+            raise ValueError("all shift arrays must share the same dtype")
+
+    src_dtype = np.dtype(src_arr.dtype)
+    sym_dtype = np.dtype(sym_arr.dtype)
+    expected_out_shape = (n_boxes, n_out, *pw_shape)
+
+    if out_pw_dev is not None:
+        if not isinstance(out_pw_dev, cla.Array):
+            raise TypeError("out_pw_dev must be a pyopencl.array.Array")
+        if not out_pw_dev.flags.c_contiguous:
+            raise ValueError("out_pw_dev must be C-contiguous")
+        if out_pw_dev.shape != expected_out_shape:
+            raise ValueError(
+                f"out_pw_dev shape {out_pw_dev.shape} != expected {expected_out_shape}"
+            )
+        out_arr = out_pw_dev
+        out_dtype = np.dtype(out_arr.dtype)
+    else:
+        if accumulate:
+            raise ValueError("accumulate=True requires out_pw_dev to be provided")
+        out_dtype = np.result_type(src_dtype, sym_dtype, shift_dtype)
+        out_arr = cla.empty(queue, expected_out_shape, dtype=out_dtype)
+
+    if n_boxes == 0 or n_k == 0:
+        evt = cl.enqueue_marker(
+            queue,
+            wait_for=_collect_events(
+                wait_for, src_arr, sym_arr, out_arr, *sh_m, *sh_p, *nb_m, *nb_p
+            ),
+        )
+        _attach_event(out_arr, evt)
+        return out_arr, evt
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    ctx = queue.context
+    cur = src_arr
+    events = _collect_events(
+        wait_for, src_arr, sym_arr, out_arr, *sh_m, *sh_p, *nb_m, *nb_p
+    )
+    mid_dtype = np.result_type(src_dtype, shift_dtype)
+
+    # First dim - 1 axes: 1D 3-point shift passes
+    for ax in range(dim - 1):
+        n_outer = int(math.prod(pw_shape[:ax])) if ax > 0 else 1
+        n_ax = pw_shape[ax]
+        n_inner = int(math.prod(pw_shape[ax + 1 :]))
+        n_work = n_in * n_k
+        n_ch_outer = n_in * n_outer
+        nxt = cla.empty(queue, (n_boxes, n_in, *pw_shape), dtype=mid_dtype)
+        cur_dtype = np.dtype(cur.dtype)
+
+        def _launch_shift(
+            kind: str,
+            wg: int,
+            *,
+            _cur=cur,
+            _nxt=nxt,
+            _cur_dtype=cur_dtype,
+            _ax=ax,
+            _n_work=n_work,
+            _n_ch_outer=n_ch_outer,
+            _n_ax=n_ax,
+            _n_inner=n_inner,
+            _events=events,
+        ) -> cl.Event:
+            key = ("dmk_pw_axis_shift", _cur_dtype.str, shift_dtype.str, kind, wg)
+            ex = _get_cached_executor(
+                cache_owner,
+                ctx,
+                key,
+                lambda: _make_pw_axis_shift_kernel(
+                    val_dtype=_cur_dtype,
+                    shift_dtype=shift_dtype,
+                    transform_kind=kind,
+                    wg_size=wg,
+                ),
+            )
+            if kind == "gpu":
+                evt_, _ = ex(
+                    queue,
+                    pw_in=_cur.reshape(n_boxes, _n_work),
+                    pw_out=_nxt.reshape(n_boxes, _n_work),
+                    shift_minus=sh_m[_ax],
+                    shift_plus=sh_p[_ax],
+                    nbr_minus=nb_m[_ax],
+                    nbr_plus=nb_p[_ax],
+                    n_boxes=n_boxes,
+                    n_work=_n_work,
+                    n_ax=_n_ax,
+                    n_inner=_n_inner,
+                    wait_for=_events,
+                )
+            else:
+                evt_, _ = ex(
+                    queue,
+                    pw_in=_cur.reshape(n_boxes, _n_ch_outer, _n_ax, _n_inner),
+                    pw_out=_nxt.reshape(n_boxes, _n_ch_outer, _n_ax, _n_inner),
+                    shift_minus=sh_m[_ax],
+                    shift_plus=sh_p[_ax],
+                    nbr_minus=nb_m[_ax],
+                    nbr_plus=nb_p[_ax],
+                    n_boxes=n_boxes,
+                    n_ch_outer=_n_ch_outer,
+                    n_ax=_n_ax,
+                    n_inner=_n_inner,
+                    wait_for=_events,
+                )
+            return evt_
+
+        try:
+            evt = _launch_shift(transform_kind, wg_size)
+        except cl.LogicError as exc:
+            if (
+                transform_kind == "gpu"
+                and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+            ):
+                evt = _launch_shift("cpu", 1)
+            else:
+                raise
+        cur = nxt
+        events = [evt]
+
+    # Final axis (ax == dim - 1): fused 3-point shift + Fourier symbol multiply
+    last_ax = dim - 1
+    n_outer_last = int(math.prod(pw_shape[:-1]))
+    n_ax_last = pw_shape[last_ax]
+    cur_dtype = np.dtype(cur.dtype)
+
+    def _launch_final(kind: str, wg: int) -> cl.Event:
+        key = (
+            "dmk_pw_axis_shift_sym",
+            cur_dtype.str,
+            sym_dtype.str,
+            shift_dtype.str,
+            out_dtype.str,
+            n_in,
+            n_out,
+            bool(accumulate),
+            kind,
+            wg,
+        )
+        ex = _get_cached_executor(
+            cache_owner,
+            ctx,
+            key,
+            lambda: _make_pw_axis_shift_symbol_kernel(
+                val_dtype=cur_dtype,
+                sym_dtype=sym_dtype,
+                shift_dtype=shift_dtype,
+                out_dtype=out_dtype,
+                n_in=n_in,
+                n_out=n_out,
+                accumulate=accumulate,
+                transform_kind=kind,
+                wg_size=wg,
+            ),
+        )
+        if kind == "gpu":
+            evt_, _ = ex(
+                queue,
+                pw_in=cur.reshape(n_boxes, n_in, n_k),
+                symbol=sym_arr.reshape(n_out, n_in, n_k),
+                pw_out=out_arr.reshape(n_boxes, n_out, n_k),
+                shift_minus=sh_m[last_ax],
+                shift_plus=sh_p[last_ax],
+                nbr_minus=nb_m[last_ax],
+                nbr_plus=nb_p[last_ax],
+                n_boxes=n_boxes,
+                n_k=n_k,
+                n_ax=n_ax_last,
+                n_in_dim=n_in,
+                n_out_dim=n_out,
+                wait_for=events,
+            )
+        else:
+            evt_, _ = ex(
+                queue,
+                pw_in=cur.reshape(n_boxes, n_in, n_outer_last, n_ax_last),
+                symbol=sym_arr.reshape(n_out, n_in, n_outer_last, n_ax_last),
+                pw_out=out_arr.reshape(n_boxes, n_out, n_outer_last, n_ax_last),
+                shift_minus=sh_m[last_ax],
+                shift_plus=sh_p[last_ax],
+                nbr_minus=nb_m[last_ax],
+                nbr_plus=nb_p[last_ax],
+                n_boxes=n_boxes,
+                n_outer=n_outer_last,
+                n_ax=n_ax_last,
+                n_in_dim=n_in,
+                n_out_dim=n_out,
+                wait_for=events,
+            )
+        return evt_
+
+    try:
+        evt = _launch_final(transform_kind, wg_size)
+    except cl.LogicError as exc:
+        if (
+            transform_kind == "gpu"
+            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+        ):
+            evt = _launch_final("cpu", 1)
+        else:
+            raise
+
+    _attach_event(out_arr, evt)
+    return out_arr, evt

@@ -814,3 +814,100 @@ def test_dmk_solver_fallback_detached_and_weighted_multichannel(cl_ctx_queue):
     bad_plan = select_dmk_parameters(2, lap, float(tree.root_extent) * 2.0, max_lev, eps=1e-6)
     with pytest.raises(ValueError, match="root_extent"):
         DMKBoxTreeSolver(queue, tree, lap, bad_plan, trav=trav, q_order=2)
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("n_ch", [1, 3])
+@pytest.mark.parametrize("transform", ["cpu", "gpu"])
+def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch, transform):
+    """Verify factored 1D directional PW colleague translation matches CSR to machine precision."""
+    import itertools
+    from volumential.dmk.loopy_kernels import pw_directional_colleague_translate
+
+    _, queue = cl_ctx_queue
+    rng = np.random.default_rng(77 + dim * 10 + n_ch)
+    side = 3
+    coords = list(itertools.product(range(side), repeat=dim))
+    n_boxes = len(coords)
+    coord_to_idx = {c: i for i, c in enumerate(coords)}
+
+    pw_shape = (5, 3) if dim == 2 else (4, 4, 3)  # non-cubic (Hermitian half-space shape)
+    src_pw = (
+        rng.standard_normal((n_boxes, n_ch, *pw_shape))
+        + 1j * rng.standard_normal((n_boxes, n_ch, *pw_shape))
+    ).astype(np.complex128)
+    symbol = (
+        rng.standard_normal((n_ch, n_ch, *pw_shape))
+        + 1j * rng.standard_normal((n_ch, n_ch, *pw_shape))
+    ).astype(np.complex128)
+
+    # Shift tables per axis: deltas [-1, 0, +1]
+    deltas = np.array([-1.0, 0.0, 1.0], dtype=np.float64)
+    shifts_full = []
+    shifts_minus = []
+    shifts_plus = []
+    for ax in range(dim):
+        k_ax = rng.standard_normal(pw_shape[ax])
+        sh = np.exp(1j * np.outer(deltas, k_ax)).astype(np.complex128)
+        shifts_full.append(sh)
+        shifts_minus.append(np.ascontiguousarray(sh[2]))  # source = target - 1 -> off = +1
+        shifts_plus.append(np.ascontiguousarray(sh[0]))  # source = target + 1 -> off = -1
+
+    # Build directional neighbor arrays
+    nbr_minus = []
+    nbr_plus = []
+    for ax in range(dim):
+        nm = np.full(n_boxes, -1, dtype=np.int32)
+        np_ = np.full(n_boxes, -1, dtype=np.int32)
+        for i, c in enumerate(coords):
+            cm = tuple(c[a] - (1 if a == ax else 0) for a in range(dim))
+            cp = tuple(c[a] + (1 if a == ax else 0) for a in range(dim))
+            if cm in coord_to_idx:
+                nm[i] = coord_to_idx[cm]
+            if cp in coord_to_idx:
+                np_[i] = coord_to_idx[cp]
+        nbr_minus.append(nm)
+        nbr_plus.append(np_)
+
+    # Build equivalent full 3^dim CSR neighbor list
+    csr_starts = [0]
+    pair_sbox = []
+    pair_sids = []
+    offsets = list(itertools.product((-1, 0, 1), repeat=dim))
+    for c_t in coords:
+        for off in offsets:
+            c_s = tuple(c_t[a] - off[a] for a in range(dim))
+            if c_s in coord_to_idx:
+                pair_sbox.append(coord_to_idx[c_s])
+                pair_sids.append(tuple(off[a] + 1 for a in range(dim)))
+        csr_starts.append(len(pair_sbox))
+
+    cache = DMKExecutorCache()
+    out_csr, e1 = pw_colleague_translate(
+        queue,
+        src_pw,
+        symbol,
+        shifts_full,
+        np.asarray(csr_starts, dtype=np.int32),
+        np.asarray(pair_sbox, dtype=np.int32),
+        np.asarray(pair_sids, dtype=np.int32),
+        transform=transform,
+        cache_owner=cache,
+    )
+    out_dir, e2 = pw_directional_colleague_translate(
+        queue,
+        src_pw,
+        symbol,
+        shifts_minus,
+        shifts_plus,
+        nbr_minus,
+        nbr_plus,
+        transform=transform,
+        cache_owner=cache,
+    )
+    e1.wait()
+    e2.wait()
+    ref = out_csr.get(queue=queue)
+    got = out_dir.get(queue=queue)
+    rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+    assert rel < 1e-13, f"directional vs CSR rel_err={rel:.3e}"
