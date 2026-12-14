@@ -128,6 +128,12 @@ Module map
     :class:`~volumential.dmk.volume_list1.VolumeDMKList1Evaluator` and
     :func:`~volumential.dmk.volume_list1.make_volume_dmk_solver` bridging
     precomputed List 1 near-field tables into DMK volume potentials.
+  * :mod:`volumential.dmk.box_dmk` — table-free Box-DMK
+    (:class:`~volumential.dmk.box_dmk.BoxDMKLocalEvaluator`,
+    :func:`~volumential.dmk.box_dmk.make_box_dmk_solver`) combining exact 1D
+    polynomial-to-proxy smooth projection, Sum-of-Gaussians 1D box-integral
+    sweeps, and precomputed heat-semigroup asymptotic tail corrections for
+    2D/3D Laplace and Yukawa.
 
 7. Support utilities
 ^^^^^^^^^^^^^^^^^^^^

@@ -76,11 +76,18 @@ run on the OpenCL device using compiled {mod}`loopy` kernels from
   factored 1D axis contractions via {func}`~volumential.dmk.loopy_kernels.tensor_contract_nd`
   and {func}`~volumential.dmk.loopy_kernels.contract_axis`.
 - **Plane-wave colleague translation (root + levels $0 \dots L-1$)**:
-  {func}`~volumential.dmk.loopy_kernels.pw_colleague_translate` with 1D shift tables and
-  channel matrix-vector products for scalar (`1x1`), Stokes (`2x2`/`3x3`), and
-  Maxwell (`3x3`) symbols.
+  {func}`~volumential.dmk.loopy_kernels.pw_directional_colleague_translate`
+  (1D factored directional shifts on complete non-leaf lattice levels, with
+  Hermitian half-space symmetry for real even-symbol kernels) and
+  {func}`~volumential.dmk.loopy_kernels.pw_colleague_translate` (general CSR
+  fallback for mixed/sparse adaptive levels) supporting scalar (`1x1`),
+  Stokes (`2x2`/`3x3`), and Maxwell (`3x3`) symbols.
 - **Volume-integral List 1**: fused canonical-orbit kernel via
-  {func}`~volumential.wranglers.list1_gemm.execute_list1_loopy`.
+  {func}`~volumential.wranglers.list1_gemm.execute_list1_loopy`, or table-free
+  Box-DMK Sum-of-Gaussians sweeps and Laplacian tail correction via
+  {func}`~volumential.dmk.loopy_kernels.box_dmk_directional_sog`,
+  {func}`~volumential.dmk.loopy_kernels.box_dmk_csr_sog`, and
+  {func}`~volumential.dmk.loopy_kernels.box_dmk_apply_laplacian_tail`.
 
 Compiled executors are shared weakly per OpenCL context via
 {class}`~volumential.dmk.loopy_kernels.DMKExecutorCache`, so creating multiple solvers in the
@@ -184,6 +191,56 @@ small $q$, reproducing the exact volume-integral discretization of
 (including 2:1 graded adaptive trees and per-level or windowed RKE tables for
 Yukawa and Helmholtz).
 
+## Quickstart 3: Table-free Box-DMK (Laplace and Yukawa)
+
+For 2D and 3D Laplace and Yukawa volume potentials — especially at high
+polynomial order $q$ in 3D (e.g. $q = 4, 6, 8$), where building a dense
+$q^3 \times q^3$ Duffy table is expensive —
+{func}`~volumential.dmk.box_dmk.make_box_dmk_solver` and
+{class}`~volumential.dmk.box_dmk.BoxDMKLocalEvaluator` eliminate the near-field
+table completely:
+
+```python
+import numpy as np
+import pyopencl as cl
+from volumential.dmk import LaplaceDMKKernel, make_box_dmk_solver
+from volumential.meshgen import MeshGen3D, build_geometry_info
+
+ctx = cl.create_some_context(interactive=False)
+queue = cl.CommandQueue(ctx)
+
+q_order, n_levels = 6, 3
+mesh = MeshGen3D(q_order, n_levels, a=-0.5, b=0.5, queue=queue)
+pts = mesh.get_q_points()
+q_weights = mesh.get_q_weights()
+r2 = np.sum(pts * pts, axis=1)
+f_src = -(4.0 * 55.0**2 * r2 - 6.0 * 55.0) * np.exp(-55.0 * r2)
+
+_, _, tree, _ = build_geometry_info(ctx, queue, 3, q_order, mesh, a=-0.5, b=0.5)
+solver = make_box_dmk_solver(
+    queue, tree, LaplaceDMKKernel(3), eps=1e-7, q_order=q_order
+)
+pot = solver.evaluate(f_src, q_weights=q_weights)
+```
+
+Box-DMK combines three ingredients on both uniform and 2:1 graded adaptive
+boxtrees:
+
+1. **Exact 1D polynomial-to-proxy smooth projection**
+   (`DMKBoxTreeSolver(..., volume_projection=True)`): projects each leaf box's
+   degree-$(q-1)$ Gauss–Legendre Lagrange interpolant analytically onto the
+   Chebyshev proxy basis, so Stages 1–6 integrate $W_\sigma$ over every box
+   without needing a $-W_\sigma$ List 1 subtraction.
+2. **Separable Sum-of-Gaussians (SOG) local sweeps**: splits
+   $G_{\mathrm{local}}(r; \sigma) = (4\pi)^{-d/2}\int_0^{\sigma^2/2} t^{-d/2} e^{-\lambda^2 t - r^2/(4t)}\,dt$
+   at $t_{\min}$ into $M$ separable Gaussians whose 1D $q \times q$ box-integral
+   matrices precompute in milliseconds and run as $O(M d q^{d+1})$ directional
+   (uniform) or CSR separable (2:1 adaptive) Loopy sweeps.
+3. **Precomputed heat-semigroup asymptotic tail correction**: evaluates the
+   short-time self-box tail $t \in (0, t_{\min}]$ analytically via
+   $\sum_{n=0}^{N} \gamma_n(t_{\min}, \lambda) (\Delta^n f)$ on device using
+   the exact 1D second-derivative matrix $D_2$.
+
 ## Comparing DMK against `FPNDSumpyExpansionWrangler`
 
 Use `scripts/benchmark_dmk_vs_sumpy.py` to measure cold/warm timing and
@@ -196,15 +253,18 @@ PYOPENCL_CTX=portable:0 python scripts/benchmark_dmk_vs_sumpy.py \
 ```
 
 Practical trade-offs to keep in mind:
-- **Cold start / kernel compilation**: DMK's fixed set of tensor-product Loopy
-  kernels compiles much faster than high-order symbolic multipole kernels
-  (especially in 3D).
-- **Kernel breadth**: DMK natively supports vector/dyadic Stokes and 3D Maxwell
-  with the same plane-wave engine.
-- **Warm 3D throughput**: for repeated high-throughput 3D Laplace solves on a
-  fixed tree, `FPNDSumpyExpansionWrangler` can still be faster warm than the
-  current full-cube plane-wave colleague loop (which does not yet exploit
-  Hermitian half-space symmetry).
+- **Cold start / high-order 3D setup**: Box-DMK needs **zero** $q^d \times q^d$
+  Duffy table build (milliseconds of 1D precomputation even at 3D $q = 6, 8$),
+  and DMK's fixed tensor-product Loopy kernels compile far faster than
+  high-order symbolic multipole kernels.
+- **Kernel breadth**: DMK + List 1 supports Helmholtz, Yukawa, and Laplace
+  volume tables; `DMKBoxTreeSolver` natively supports vector/dyadic Stokes and
+  3D Maxwell with the same plane-wave engine.
+- **Warm throughput**: on 2D and high-order 3D problems, DMK's Hermitian
+  half-space + 1D directional plane-wave sweeps and Box-DMK's $O(q^{d+1})$
+  separable local sweeps avoid the $O(q^{2d})$ dense List 1 bottleneck while
+  `FPNDSumpyExpansionWrangler` remains competitive for low-order ($q \le 3$)
+  repeated 3D Laplace solves with cached tables.
 
 See {ref}`examples/dmk_multikernel.py <dmk-multikernel-example>` for a complete
 runnable demonstration of all five kernel families and volume-integral DMK.

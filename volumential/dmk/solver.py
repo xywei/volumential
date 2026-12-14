@@ -760,6 +760,11 @@ class DMKBoxTreeSolver:
         evaluator excludes the singular self-particle term ``i == j`` by
         subtracting the exact smooth self-value :math:`W_{\\sigma}(\\mathbf{0})`.
         Set to False for non-singular smooth kernels where ``i == j`` is included.
+    :arg volume_projection: if True, replace point-charge ``P2Proxy`` with the
+        exact 1D Lagrange-to-proxy mass projection
+        :math:`\\int_{B_s} \\psi_m(\\mathbf{y}) \\phi_j(\\mathbf{y})\\,d\\mathbf{y}`
+        so Stages 1--6 integrate the smooth kernel :math:`W_\\sigma` analytically
+        against the degree-``(q_order - 1)`` leaf polynomial (used by Box-DMK).
     :arg dtype: floating-point precision for proxy and potential buffers
         (default ``np.float64``).
     """
@@ -777,6 +782,7 @@ class DMKBoxTreeSolver:
         transform: str = "auto",
         local_evaluator: Callable[..., Any] | None = None,
         exclude_self: bool = True,
+        volume_projection: bool = False,
         dtype: np.dtype | type = np.float64,
     ) -> None:
         self.queue = queue
@@ -787,6 +793,7 @@ class DMKBoxTreeSolver:
         self.transform = transform
         self.local_evaluator = local_evaluator
         self.exclude_self = bool(exclude_self)
+        self.volume_projection = bool(volume_projection)
         self._dmk_executors: dict[tuple[Any, ...], Any] = {}
 
         self.dim = int(kernel.dim)
@@ -982,11 +989,48 @@ class DMKBoxTreeSolver:
         proxy_nodes = _proxy_nodes_1d(self.n_proxy, self.proxy_basis)
         self.proxy_nodes_host = proxy_nodes
 
-        m_p2proxy = np.ascontiguousarray(
+        m_proxy2p_base = np.ascontiguousarray(
             evaluate_lagrange_basis_1d_all(proxy_nodes, q_nodes_1d),
-            dtype=self.real_dtype,
+            dtype=np.float64,
         )  # (n_proxy, q_order)
-        m_proxy2p = np.ascontiguousarray(m_p2proxy.T, dtype=self.real_dtype)
+        m_proxy2p = np.ascontiguousarray(m_proxy2p_base.T, dtype=self.real_dtype)
+
+        self._default_gl_weights_tree_dev: cla.Array | None = None
+        if self.volume_projection:
+            q_weights_1d = np.ascontiguousarray(
+                np.asarray(q_quad.weights, dtype=np.float64).ravel()
+            )
+            # Exact 1D Lagrange-to-proxy mass matrix on [-1, 1]:
+            # M_vol[m, j] = int_{-1}^{1} psi_m(t) * phi_j(t) dt, divided by w_j
+            # so multiplying by q_weights = (b_s/2)^d * prod(w_j) yields the
+            # exact volume integral over each leaf box B_s.
+            n_gl_proj = max(self.q_order, (self.n_proxy + self.q_order) // 2 + 2)
+            t_g, w_g = np.polynomial.legendre.leggauss(n_gl_proj)
+            psi_g = evaluate_lagrange_basis_1d_all(proxy_nodes, t_g)
+            phi_g = evaluate_lagrange_basis_1d_all(q_nodes_1d, t_g)
+            m_vol = (psi_g * w_g[None, :]) @ phi_g.T
+            m_p2proxy = np.ascontiguousarray(
+                m_vol / q_weights_1d[None, :], dtype=self.real_dtype
+            )
+
+            # Precompute exact tree-order leaf Gauss-Legendre weights for calls
+            # that omit q_weights.
+            w_nd_unit = q_weights_1d
+            for _ in range(self.dim - 1):
+                w_nd_unit = np.multiply.outer(w_nd_unit, q_weights_1d)
+            w_nd_flat = w_nd_unit.ravel()
+            leaf_half = 0.5 * self.root_extent * np.exp2(
+                -box_levels[self.leaf_boxes_host].astype(np.float64)
+            )
+            w_tree_host = np.zeros(self.n_pts, dtype=self.real_dtype)
+            leaf_scales = (leaf_half**self.dim).astype(np.float64)
+            w_tree_host[self.leaf_gather_idx_host] = (
+                leaf_scales[:, None] * w_nd_flat[None, :]
+            ).astype(self.real_dtype)
+            self._default_gl_weights_tree_dev = cla.to_device(queue, w_tree_host)
+        else:
+            m_p2proxy = np.ascontiguousarray(m_proxy2p_base, dtype=self.real_dtype)
+
         m_p2proxy_dev = cla.to_device(queue, m_p2proxy)
         m_proxy2p_dev = cla.to_device(queue, m_proxy2p)
         self.p2proxy_mats_dev = tuple([m_p2proxy_dev] * self.dim)
@@ -1359,7 +1403,11 @@ class DMKBoxTreeSolver:
         :arg charges: charge (or density, if *q_weights* is provided) array of
             shape ``(n_pts,)`` for scalar kernels or ``(n_in, n_pts)``.
         :arg q_weights: optional shape ``(n_pts,)`` quadrature weights
-            multiplied into *charges* on device.
+            multiplied into *charges* on device.  When ``volume_projection=True``
+            and *q_weights* is omitted, the canonical leaf Gauss-Legendre
+            weights are applied automatically; if provided, *q_weights* should
+            match the canonical leaf Gauss-Legendre weights for standard
+            volume integrals.
         :arg in_tree_order: if True, *charges* (and *q_weights*) are already in
             ``tree`` particle order and the output is returned in tree order;
             otherwise user order (``tree.user_source_ids`` /
@@ -1464,6 +1512,8 @@ class DMKBoxTreeSolver:
                 weights_tree_dev = cla.to_device(
                     queue, np.ascontiguousarray(w_np, dtype=self.real_dtype)
                 )
+        elif self.volume_projection:
+            weights_tree_dev = self._default_gl_weights_tree_dev
 
         proxy_shape = (self.n_proxy,) * self.dim
         q_shape = (self.q_order,) * self.dim
@@ -1745,6 +1795,13 @@ class DMKBoxTreeSolver:
                     else:
                         self._active_transform = prev_tf
             else:
+                if self.volume_projection:
+                    raise ValueError(
+                        "volume_projection=True requires a volume-consistent "
+                        "local_evaluator (such as BoxDMKLocalEvaluator) when "
+                        "include_local=True; pass include_local=False to evaluate "
+                        "only the smooth volume pass"
+                    )
                 evt.wait()
                 q_host = charges_tree_dev.get(queue=queue)
                 if weights_tree_dev is not None:
