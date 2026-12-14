@@ -1403,7 +1403,11 @@ class DMKBoxTreeSolver:
         :arg charges: charge (or density, if *q_weights* is provided) array of
             shape ``(n_pts,)`` for scalar kernels or ``(n_in, n_pts)``.
         :arg q_weights: optional shape ``(n_pts,)`` quadrature weights
-            multiplied into *charges* on device.
+            multiplied into *charges* on device.  When ``volume_projection=True``
+            and *q_weights* is omitted, the canonical leaf Gauss-Legendre
+            weights are applied automatically; if provided, *q_weights* should
+            match the canonical leaf Gauss-Legendre weights for standard
+            volume integrals.
         :arg in_tree_order: if True, *charges* (and *q_weights*) are already in
             ``tree`` particle order and the output is returned in tree order;
             otherwise user order (``tree.user_source_ids`` /
@@ -1781,11 +1785,7 @@ class DMKBoxTreeSolver:
                         weighted_dev[ch] = c_q[ch] * w_1d
                 _missing = object()
                 prev_tf = getattr(self, "_active_transform", _missing)
-                prev_unweighted = getattr(
-                    self, "_active_unweighted_charges_dev", _missing
-                )
                 self._active_transform = tf
-                self._active_unweighted_charges_dev = charges_tree_dev
                 try:
                     self.local_evaluator(self, weighted_dev, out_pot_tree_dev, queue)
                 finally:
@@ -1794,12 +1794,14 @@ class DMKBoxTreeSolver:
                             delattr(self, "_active_transform")
                     else:
                         self._active_transform = prev_tf
-                    if prev_unweighted is _missing:
-                        if hasattr(self, "_active_unweighted_charges_dev"):
-                            delattr(self, "_active_unweighted_charges_dev")
-                    else:
-                        self._active_unweighted_charges_dev = prev_unweighted
             else:
+                if self.volume_projection:
+                    raise ValueError(
+                        "volume_projection=True requires a volume-consistent "
+                        "local_evaluator (such as BoxDMKLocalEvaluator) when "
+                        "include_local=True; pass include_local=False to evaluate "
+                        "only the smooth volume pass"
+                    )
                 evt.wait()
                 q_host = charges_tree_dev.get(queue=queue)
                 if weights_tree_dev is not None:

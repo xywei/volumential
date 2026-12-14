@@ -55,6 +55,7 @@ from typing import Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
+from scipy.special import gammainc
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -154,10 +155,23 @@ def _compute_tail_gammas(
             out[n] = (t_min_phys ** (n + 1)) / math.factorial(n + 1)
         return out
 
+    lam2 = lam * lam
+    z = lam2 * t_min_phys
+    if z >= 1e-3:
+        # Exact regularized lower incomplete gamma identity:
+        # (1 / n!) int_0^{t_min} t^n exp(-lam^2 t) dt = gammainc(n + 1, z) / lam^{2(n+1)}
+        # resolves arbitrarily strongly screened Yukawa tails (large z) to full fp64.
+        inv_lam2 = 1.0 / lam2
+        scale = inv_lam2
+        for n in range(tail_order + 1):
+            out[n] = float(gammainc(n + 1, z)) * scale
+            scale *= inv_lam2
+        return out
+
     ux, uw = leggauss(24)
     u = 0.5 * (ux + 1.0)
     w = 0.5 * uw
-    decay = np.exp(-(lam * lam * t_min_phys) * u)
+    decay = np.exp(-z * u)
     for n in range(tail_order + 1):
         out[n] = (t_min_phys ** (n + 1) / math.factorial(n)) * float(
             np.sum(w * (u**n) * decay)
@@ -794,18 +808,36 @@ class BoxDMKLocalEvaluator:
             tail_gammas_dev.append(cla.to_device(queue, np.ascontiguousarray(arr)))
         self._tail_gammas_dev = tuple(tail_gammas_dev)
 
-        # Fallback inverse GL weights in case __call__ is invoked outside
-        # DMKBoxTreeSolver.evaluate without _active_unweighted_charges_dev.
+        # Precompute tree-order inverse canonical Gauss-Legendre weights so the
+        # fused gather kernel converts weighted_charges_dev = w * f consistently
+        # to the effective nodal density used by the smooth pass.
         _, w_1d = leggauss(self.q_order)
         w_nd = w_1d
         for _ in range(self.dim - 1):
             w_nd = np.multiply.outer(w_nd, w_1d)
-        inv_w_leaf = (
+        self._inv_gl_weights_leaf_host = (
             1.0 / (((0.5 * leaf_extents) ** self.dim)[:, None] * w_nd.ravel()[None, :])
         ).astype(real_dtype)
-        self._inv_gl_weights_leaf_dev = cla.to_device(
-            queue, np.ascontiguousarray(inv_w_leaf)
+        self._inv_gl_weights_tree_dev: cla.Array | None = None
+        self._inv_gl_weights_tree_owner_id: int | None = None
+
+    def _get_inv_gl_weights_tree_dev(
+        self, solver: DMKBoxTreeSolver, queue: cl.CommandQueue
+    ) -> cla.Array:
+        """Build and cache tree-order inverse canonical GL weights for *solver*."""
+        owner_id = id(solver)
+        if (
+            self._inv_gl_weights_tree_dev is not None
+            and self._inv_gl_weights_tree_owner_id == owner_id
+        ):
+            return self._inv_gl_weights_tree_dev
+        inv_w_tree = np.zeros(solver.n_pts, dtype=self.real_dtype)
+        inv_w_tree[solver.leaf_gather_idx_host] = self._inv_gl_weights_leaf_host
+        self._inv_gl_weights_tree_dev = cla.to_device(
+            queue, np.ascontiguousarray(inv_w_tree)
         )
+        self._inv_gl_weights_tree_owner_id = owner_id
+        return self._inv_gl_weights_tree_dev
 
     def __call__(
         self,
@@ -821,31 +853,16 @@ class BoxDMKLocalEvaluator:
             else self.transform
         )
         q_shape = (self.q_order,) * self.dim
-
-        unweighted_dev = getattr(solver, "_active_unweighted_charges_dev", None)
-        if unweighted_dev is not None:
-            f_leaf_flat, evt = gather_leaf_particles(
-                queue,
-                unweighted_dev,
-                solver.leaf_gather_idx_dev,
-                transform=tf,
-                cache_owner=self,
-            )
-            f_leaf_nd = f_leaf_flat.reshape(self.n_leaves, *q_shape)
-        else:
-            q_leaf_flat, evt = gather_leaf_particles(
-                queue,
-                weighted_charges_dev,
-                solver.leaf_gather_idx_dev,
-                transform=tf,
-                cache_owner=self,
-            )
-            evt.wait()
-            f_leaf_nd = (
-                q_leaf_flat.reshape(self.n_leaves, self.n_q).with_queue(queue)
-                * self._inv_gl_weights_leaf_dev.with_queue(queue)
-            ).reshape(self.n_leaves, *q_shape)
-            evt = cl.enqueue_marker(queue, wait_for=list(f_leaf_nd.events))
+        inv_w_tree_dev = self._get_inv_gl_weights_tree_dev(solver, queue)
+        f_leaf_flat, evt = gather_leaf_particles(
+            queue,
+            weighted_charges_dev,
+            solver.leaf_gather_idx_dev,
+            weights_dev=inv_w_tree_dev,
+            transform=tf,
+            cache_owner=self,
+        )
+        f_leaf_nd = f_leaf_flat.reshape(self.n_leaves, *q_shape)
 
         if self.use_directional:
             u_leaf_nd, evt = box_dmk_directional_sog(
@@ -954,7 +971,11 @@ def make_box_dmk_solver(
     -------
     DMKBoxTreeSolver
         Configured Box-DMK solver ready to evaluate volume potentials via
-        ``solver.evaluate(f_src, q_weights=w_np)`` (or ``solver.evaluate(f_src)``).
+        ``solver.evaluate(f_src)`` or ``solver.evaluate(f_src, q_weights=w_np)``.
+        When *q_weights* is supplied, it should match the canonical leaf
+        Gauss-Legendre quadrature weights (or omit *q_weights* to use the
+        canonical weights automatically); both smooth and local stages apply
+        the same effective nodal density ``(q_weights * f_src) / w_canonical``.
     """
     if not isinstance(dmk_kernel, (LaplaceDMKKernel, YukawaDMKKernel)):
         raise TypeError(

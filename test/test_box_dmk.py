@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import itertools
-import time
 
 import numpy as np
 import pytest
 
 from volumential.dmk import (
     BoxDMKLocalEvaluator,
+    DMKBoxTreeSolver,
     DMKExecutorCache,
     HelmholtzDMKKernel,
     LaplaceDMKKernel,
@@ -23,9 +23,14 @@ from volumential.dmk import (
     build_sog_decomposition,
     make_box_dmk_solver,
     make_volume_dmk_solver,
+    select_dmk_parameters,
 )
+from volumential.dmk.box_dmk import _compute_tail_gammas
 from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
-from volumential.nearfield_potential_table import DuffyBuildConfig
+from volumential.nearfield_potential_table import (
+    DuffyBuildConfig,
+    NearFieldInteractionTable,
+)
 from volumential.table_manager import NearFieldInteractionTableManager
 
 
@@ -291,13 +296,18 @@ def test_box_dmk_2d_adaptive_graded_laplace_vs_list1_and_exact(cl_ctx_queue, tmp
     assert np.max(np.abs(u_box_cpu - u_box_gpu)) < 1e-13
 
 
-def test_box_dmk_3d_high_order_laplace_table_free(cl_ctx_queue):
+def test_box_dmk_3d_high_order_laplace_table_free(cl_ctx_queue, monkeypatch):
     """3D Laplace at q=4 and high-order q=6: zero table build, spectral convergence."""
     ctx, queue = cl_ctx_queue
     dim = 3
     a, b = -0.5, 0.5
     alpha = 55.0
     dmk_knl = LaplaceDMKKernel(dim)
+
+    def _forbid_table_build(*args, **kwargs):
+        raise AssertionError("Box-DMK must not invoke NearFieldInteractionTable.build_table")
+
+    monkeypatch.setattr(NearFieldInteractionTable, "build_table", _forbid_table_build)
 
     errs = {}
     for q_order in (4, 6):
@@ -309,10 +319,7 @@ def test_box_dmk_3d_high_order_laplace_table_free(cl_ctx_queue):
         f_src = -(4.0 * alpha * alpha * r2 - 6.0 * alpha) * u_exact
         _, _, tree, _ = build_geometry_info(ctx, queue, dim, q_order, mesh, a=a, b=b)
 
-        t0 = time.perf_counter()
         solver = make_box_dmk_solver(queue, tree, dmk_knl, eps=1e-7, q_order=q_order)
-        setup_s = time.perf_counter() - t0
-        assert setup_s < 10.0, f"3D q={q_order} table-free setup unexpectedly slow: {setup_s:.2f}s"
 
         u_cpu = solver.evaluate(f_src, q_weights=w_np, transform="cpu")
         u_gpu = solver.evaluate(f_src, q_weights=w_np, transform="gpu")
@@ -360,14 +367,48 @@ def test_box_dmk_yukawa_exact_gaussian(cl_ctx_queue, dim, q_order, n_levels, alp
 
 
 def test_box_dmk_validation_and_helpers(cl_ctx_queue):
-    """Verify clear errors for unsupported kernels and SOG helper invariants."""
+    """Verify clear errors, strongly screened Yukawa tails, and gamma_0 fast path."""
+    import pyopencl.array as cla
+
     ctx, queue = cl_ctx_queue
     sog = build_sog_decomposition(3, 6, 0.18, 1e-7)
     assert sog.deltas_unit.ndim == 1 and sog.deltas_unit.size >= 6
     mats = build_1d_gaussian_box_matrices(6, sog.deltas_unit, include_adaptive=True)
     assert mats.shape == (sog.deltas_unit.size, 11, 6, 6)
 
+    # Strongly screened Yukawa tail (lam^2 * t_min >> 1): gamma_0 == 1 / lam^2
+    g_screened = _compute_tail_gammas(t_min_phys=8.5e-4, lam=3000.0, tail_order=2)
+    assert abs(g_screened[0] - (1.0 / 3000.0**2)) / (1.0 / 3000.0**2) < 1e-13
+
+    # gamma_0-only tail avoids evaluating Laplacian (zero overflow/NaN)
+    f_huge = np.array([[[1e200]]], dtype=np.float64)
+    u_dev = cla.zeros(queue, (1, 1, 1), dtype=np.float64)
+    _, evt = box_dmk_apply_laplacian_tail(
+        queue,
+        f_huge,
+        np.array([[2.0]], dtype=np.float64),
+        np.array([1e200], dtype=np.float64),
+        [np.array([1.0], dtype=np.float64)],
+        u_dev,
+        transform="cpu",
+    )
+    evt.wait()
+    assert np.all(np.isfinite(u_dev.get(queue=queue)))
+    assert u_dev.get(queue=queue)[0, 0, 0] == 1e200
+
     mesh = MeshGen2D(4, 2, a=-0.5, b=0.5, queue=queue)
     _, _, tree, _ = build_geometry_info(ctx, queue, 2, 4, mesh, a=-0.5, b=0.5)
     with pytest.raises(TypeError, match="LaplaceDMKKernel and YukawaDMKKernel"):
         make_box_dmk_solver(queue, tree, HelmholtzDMKKernel(2, k=1.5), eps=1e-6)
+
+    # volume_projection=True without local_evaluator must reject include_local=True
+    plan = select_dmk_parameters(2, LaplaceDMKKernel(2), eps=1e-6, root_extent=1.0, nlevels=2)
+    vol_only = DMKBoxTreeSolver(
+        queue, tree, LaplaceDMKKernel(2), plan, q_order=4, volume_projection=True
+    )
+    f_ones = np.ones(tree.nsources, dtype=np.float64)
+    with pytest.raises(ValueError, match="volume_projection=True requires"):
+        vol_only.evaluate(f_ones, include_local=True)
+    # Smooth-only volume pass (include_local=False) stays allowed
+    u_smooth = vol_only.evaluate(f_ones, include_local=False)
+    assert u_smooth.shape == (tree.nsources,) and np.all(np.isfinite(u_smooth))

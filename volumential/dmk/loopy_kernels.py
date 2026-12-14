@@ -2644,7 +2644,8 @@ def box_dmk_directional_sog(
     :arg nbr_minus_dev: ``dim`` ``int32`` neighbor index arrays of shape ``(n_leaves,)``.
     :arg nbr_plus_dev: ``dim`` ``int32`` neighbor index arrays of shape ``(n_leaves,)``.
     :arg out_leaf_dev: optional preallocated C-contiguous output of shape
-        ``(n_leaves, *q_shape)``.
+        ``(n_leaves, *q_shape)`` that must not alias *f_leaf_dev* or any
+        input matrix, weight, or neighbor buffer.
     :arg accumulate: if True, add into *out_leaf_dev* instead of overwriting.
     :arg max_batch_bytes: workspace cap per Gaussian chunk (bytes).
     :arg transform: Loopy transform selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
@@ -2703,6 +2704,13 @@ def box_dmk_directional_sog(
             raise ValueError(
                 f"out_leaf_dev shape/dtype ({out_leaf_dev.shape}, {out_leaf_dev.dtype}) "
                 f"does not match ({f_arr.shape}, {val_dtype})"
+            )
+        if any(
+            _arrays_overlap(out_leaf_dev, arr)
+            for arr in (f_arr, a0_arr, am_arr, ap_arr, cw_arr, *nb_m, *nb_p)
+        ):
+            raise ValueError(
+                "out_leaf_dev must not overlap f_leaf_dev, matrices, weights, or neighbor buffers"
             )
         out_arr = out_leaf_dev
     else:
@@ -3190,7 +3198,8 @@ def box_dmk_csr_sog(
     :arg pair_mat_ids_dev: ``int32`` per-axis 1D matrix case indices of shape
         ``(dim, n_pairs)``.
     :arg out_leaf_dev: optional preallocated C-contiguous output of shape
-        ``(n_leaves, *q_shape)``.
+        ``(n_leaves, *q_shape)`` that must not alias *f_leaf_dev* or any
+        input matrix, weight, or CSR buffer.
     :arg accumulate: if True, add into *out_leaf_dev* instead of overwriting.
     :arg max_batch_bytes: workspace cap per Gaussian chunk (bytes).
     :arg transform: Loopy transform selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
@@ -3252,6 +3261,21 @@ def box_dmk_csr_sog(
             raise ValueError(
                 f"out_leaf_dev shape/dtype ({out_leaf_dev.shape}, {out_leaf_dev.dtype}) "
                 f"does not match ({f_arr.shape}, {val_dtype})"
+            )
+        if any(
+            _arrays_overlap(out_leaf_dev, arr)
+            for arr in (
+                f_arr,
+                mats_arr,
+                lw_arr,
+                starts_arr,
+                sbox_arr,
+                plev_arr,
+                pmids_arr,
+            )
+        ):
+            raise ValueError(
+                "out_leaf_dev must not overlap f_leaf_dev, matrices, weights, or CSR buffers"
             )
         out_arr = out_leaf_dev
     else:
@@ -3638,6 +3662,57 @@ def _make_leaf_laplacian_step_kernel(
     return lp.tag_inames(knl, {"bt": "g.0"})
 
 
+def _make_leaf_scaled_add_kernel(
+    *,
+    val_dtype: np.dtype,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build leaf-wise scaled addition ``u_out[bt, ni] += gamma_0[bt] * x_in[bt, ni]``."""
+    if transform_kind == "gpu":
+        knl = lp.make_kernel(
+            "{[j]: 0 <= j < n_work}",
+            """
+            for j
+                <> bt = j // n_q
+                u_out[j] = u_out[j] + gamma0[bt] * x_in[j]
+            end
+            """,
+            [
+                lp.GlobalArg("x_in", val_dtype, shape=("n_work",), offset=lp.auto),
+                lp.GlobalArg("gamma0", val_dtype, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg("u_out", val_dtype, shape=("n_work",), offset=lp.auto),
+                lp.ValueArg("n_boxes, n_q, n_work", np.int32),
+            ],
+            name="box_dmk_scaled_add_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_work >= 1",
+        )
+        return lp.split_iname(knl, "j", wg_size, outer_tag="g.0", inner_tag="l.0")
+
+    knl = lp.make_kernel(
+        "{[bt, ni]: 0 <= bt < n_boxes and 0 <= ni < n_q}",
+        """
+        for bt
+            <> g0 = gamma0[bt]
+            for ni
+                u_out[bt, ni] = u_out[bt, ni] + g0 * x_in[bt, ni]
+            end
+        end
+        """,
+        [
+            lp.GlobalArg("x_in", val_dtype, shape=("n_boxes", "n_q"), offset=lp.auto),
+            lp.GlobalArg("gamma0", val_dtype, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg("u_out", val_dtype, shape=("n_boxes", "n_q"), offset=lp.auto),
+            lp.ValueArg("n_boxes, n_q", np.int32),
+        ],
+        name="box_dmk_scaled_add_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_boxes >= 1 and n_q >= 1",
+    )
+    return lp.tag_inames(knl, {"bt": "g.0"})
+
+
 def box_dmk_apply_laplacian_tail(
     queue: cl.CommandQueue,
     f_leaf_dev: cla.Array | np.ndarray,
@@ -3696,13 +3771,61 @@ def box_dmk_apply_laplacian_tail(
         _attach_event(u_leaf_dev, evt)
         return u_leaf_dev, evt
 
-    # If only gamma_0 is provided, pass a zero gamma_1 array to reuse the fused kernel.
-    if len(gammas) == 1:
-        gammas = [gammas[0], cla.zeros(queue, (n_leaves,), dtype=val_dtype)]
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     ctx = queue.context
     n_work = n_leaves * n_q
+
+    # When only gamma_0 is provided, avoid evaluating the Laplacian altogether
+    # (prevents unnecessary overflow / 0 * inf -> NaN).
+    if len(gammas) == 1:
+
+        def _launch_scale(kind: str, wg: int) -> cl.Event:
+            key = ("box_dmk_scaled_add", val_dtype.str, kind, wg)
+            ex = _get_cached_executor(
+                cache_owner,
+                ctx,
+                key,
+                lambda: _make_leaf_scaled_add_kernel(
+                    val_dtype=val_dtype,
+                    transform_kind=kind,
+                    wg_size=wg,
+                ),
+            )
+            if kind == "gpu":
+                evt_, _ = ex(
+                    queue,
+                    x_in=f_arr.reshape(n_work),
+                    gamma0=gammas[0],
+                    u_out=u_leaf_dev.reshape(n_work),
+                    n_boxes=n_leaves,
+                    n_q=n_q,
+                    n_work=n_work,
+                    wait_for=events,
+                )
+            else:
+                evt_, _ = ex(
+                    queue,
+                    x_in=f_arr.reshape(n_leaves, n_q),
+                    gamma0=gammas[0],
+                    u_out=u_leaf_dev.reshape(n_leaves, n_q),
+                    n_boxes=n_leaves,
+                    n_q=n_q,
+                    wait_for=events,
+                )
+            return evt_
+
+        try:
+            evt = _launch_scale(transform_kind, wg_size)
+        except cl.LogicError as exc:
+            if (
+                transform_kind == "gpu"
+                and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+            ):
+                evt = _launch_scale("cpu", 1)
+            else:
+                raise
+        _attach_event(u_leaf_dev, evt)
+        return u_leaf_dev, evt
 
     buf_a = cla.empty(queue, f_arr.shape, dtype=val_dtype)
     buf_b = cla.empty(queue, f_arr.shape, dtype=val_dtype) if len(gammas) > 2 else None
