@@ -645,6 +645,7 @@ def make_volume_dmk_solver(
     transform: str = "auto",
     dtype: Any = np.float64,
     case_encoding_bias: float = 1e-4,
+    max_workspace_bytes: int = 256 << 20,
 ) -> DMKBoxTreeSolver:
     """Build a volume-integral :class:`~volumential.dmk.solver.DMKBoxTreeSolver`
     wired to *near_field_table*.
@@ -683,6 +684,9 @@ def make_volume_dmk_solver(
         Base real precision (``np.float64`` or ``np.float32``).
     case_encoding_bias:
         Rounding bias for Volumential's List 1 case encoder.
+    max_workspace_bytes:
+        Soft cap (bytes, default 256 MiB) for temporary leaf-streaming chunks
+        and plane-wave slab/chunk buffers on device.
 
     Returns
     -------
@@ -722,4 +726,5 @@ def make_volume_dmk_solver(
         dtype=dtype,
         transform=transform,
         local_evaluator=local_eval,
+        max_workspace_bytes=max_workspace_bytes,
     )

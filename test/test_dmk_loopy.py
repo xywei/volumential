@@ -921,3 +921,107 @@ def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch,
     got = out_dir.get(queue=queue)
     rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
     assert rel < 1e-13, f"directional vs CSR rel_err={rel:.3e}"
+
+
+def test_dmk_compact_proxy_memory_and_slab_csr_chunking(cl_ctx_queue):
+    """Verify non-leaf proxy compression, slab/CSR PW chunking, root-only trees, and free_workspace."""
+    from volumential.dmk import LaplaceDMKKernel, select_dmk_parameters
+
+    ctx, queue = cl_ctx_queue
+    rng = np.random.default_rng(2026)
+
+    # 1. 3D uniform tree (L=2 -> 64 leaves, 9 non-leaves): ~8x smaller proxy table
+    #    and exact parity between single-shot and slab-chunked directional PW + streamed leaves.
+    mesh3 = MeshGen3D(2, 3, a=-0.5, b=0.5, queue=queue)
+    _, _, tree3, trav3 = build_geometry_info(ctx, queue, 3, 2, mesh3, a=-0.5, b=0.5)
+    lap3 = LaplaceDMKKernel(3)
+    max_lev3 = int(np.max(tree3.box_levels.get(queue)))
+    plan3 = select_dmk_parameters(3, lap3, float(tree3.root_extent), max_lev3, eps=1e-5)
+
+    s3_full = DMKBoxTreeSolver(queue, tree3, lap3, plan3, trav=trav3, q_order=2)
+    s3_chunk = DMKBoxTreeSolver(
+        queue, tree3, lap3, plan3, trav=trav3, q_order=2, max_workspace_bytes=1
+    )
+    assert s3_full.n_proxy_boxes == s3_full.n_boxes - s3_full.n_leaves
+    assert s3_full.n_proxy_boxes < s3_full.n_boxes // 4
+    assert s3_full._n_stored_leaves == 0
+    assert s3_full.proxy_memory_bytes == (
+        s3_full._proxy_q_dev.nbytes + s3_full._proxy_u_dev.nbytes
+    )
+    assert all(p.slabs is None for p in s3_full.diff_pw_plans)
+    assert any(p.slabs is not None for p in s3_chunk.diff_pw_plans)
+
+    q3 = rng.standard_normal(tree3.nsources)
+    for tf in ("cpu", "gpu"):
+        u_full = s3_full.evaluate(q3, in_tree_order=True, include_local=False, transform=tf)
+        u_chunk = s3_chunk.evaluate(q3, in_tree_order=True, include_local=False, transform=tf)
+        rel = np.linalg.norm(u_chunk - u_full) / np.linalg.norm(u_full)
+        assert rel < 1e-13, f"3D slab-chunked ({tf}) rel_err={rel:.3e}"
+
+    # free_workspace() releases pooled temporaries without affecting subsequent calls
+    s3_full.free_workspace()
+    u_after_free = s3_full.evaluate(q3, in_tree_order=True, include_local=False, transform="cpu")
+    u_ref_cpu = s3_chunk.evaluate(q3, in_tree_order=True, include_local=False, transform="cpu")
+    assert np.linalg.norm(u_after_free - u_ref_cpu) / np.linalg.norm(u_ref_cpu) < 1e-13
+
+    # 2. 2D uniform tree (nlevels=3 -> L=2 has 4x4 directional grid): multi-slab parity
+    mesh2 = MeshGen2D(2, 4, a=-0.5, b=0.5, queue=queue)
+    _, _, tree2, trav2 = build_geometry_info(ctx, queue, 2, 2, mesh2, a=-0.5, b=0.5)
+    lap2 = LaplaceDMKKernel(2)
+    max_lev2 = int(np.max(tree2.box_levels.get(queue)))
+    plan2 = select_dmk_parameters(2, lap2, float(tree2.root_extent), max_lev2, eps=1e-6)
+
+    s2_full = DMKBoxTreeSolver(queue, tree2, lap2, plan2, trav=trav2, q_order=2)
+    s2_chunk = DMKBoxTreeSolver(
+        queue, tree2, lap2, plan2, trav=trav2, q_order=2, max_workspace_bytes=1
+    )
+    assert any(p.slabs is not None and len(p.slabs) >= 2 for p in s2_chunk.diff_pw_plans)
+    q2 = rng.standard_normal(tree2.nsources)
+    for tf in ("cpu", "gpu"):
+        u_full = s2_full.evaluate(q2, in_tree_order=True, include_local=False, transform=tf)
+        u_chunk = s2_chunk.evaluate(q2, in_tree_order=True, include_local=False, transform=tf)
+        rel = np.linalg.norm(u_chunk - u_full) / np.linalg.norm(u_full)
+        assert rel < 1e-13, f"2D uniform slab-chunked ({tf}) rel_err={rel:.3e}"
+
+    # 3. 2D 2:1 graded adaptive tree: mixed stored coarse leaves + streamed fine leaves
+    #    and chunked CSR plane-wave translation exact parity.
+    mesh_ad = MeshGen2D(2, 3, a=-0.5, b=0.5, queue=queue)
+    centers = mesh_ad.get_cell_centers()
+    dist = np.linalg.norm(centers - np.array([[0.15, -0.15]]), axis=1)
+    mesh_ad.update_mesh(-dist, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0)
+    _, _, tree_ad, trav_ad = build_geometry_info(ctx, queue, 2, 2, mesh_ad, a=-0.5, b=0.5)
+    max_lev_ad = int(np.max(tree_ad.box_levels.get(queue)))
+    plan_ad = select_dmk_parameters(2, lap2, float(tree_ad.root_extent), max_lev_ad, eps=1e-6)
+
+    sad_full = DMKBoxTreeSolver(queue, tree_ad, lap2, plan_ad, trav=trav_ad, q_order=2)
+    sad_chunk = DMKBoxTreeSolver(
+        queue, tree_ad, lap2, plan_ad, trav=trav_ad, q_order=2, max_workspace_bytes=1
+    )
+    assert sad_chunk._n_stored_leaves > 0
+    assert any(p.csr_chunks is not None for p in sad_chunk.diff_pw_plans)
+    q_ad = rng.standard_normal(tree_ad.nsources)
+    for tf in ("cpu", "gpu"):
+        u_full = sad_full.evaluate(q_ad, in_tree_order=True, include_local=False, transform=tf)
+        u_chunk = sad_chunk.evaluate(q_ad, in_tree_order=True, include_local=False, transform=tf)
+        rel = np.linalg.norm(u_chunk - u_full) / np.linalg.norm(u_full)
+        assert rel < 1e-13, f"2D adaptive CSR-chunked ({tf}) rel_err={rel:.3e}"
+
+    # 4. Root-only tree (max_level == 0): single stored leaf works cleanly
+    mesh_root = MeshGen2D(3, 1, a=-0.5, b=0.5, queue=queue)
+    _, _, tree_root, trav_root = build_geometry_info(
+        ctx, queue, 2, 3, mesh_root, a=-0.5, b=0.5
+    )
+    plan_root = select_dmk_parameters(2, lap2, float(tree_root.root_extent), 0, eps=1e-6)
+    s_root = DMKBoxTreeSolver(queue, tree_root, lap2, plan_root, trav=trav_root, q_order=3)
+    assert s_root.max_level == 0
+    assert s_root.n_proxy_boxes == 1
+    assert s_root._n_stored_leaves == 1
+    q_root = rng.standard_normal(tree_root.nsources)
+    u_root = s_root.evaluate(q_root, in_tree_order=True, include_local=True, transform="cpu")
+    assert u_root.shape == (tree_root.nsources,) and np.all(np.isfinite(u_root))
+
+    # 5. Invalid max_workspace_bytes rejected
+    with pytest.raises(ValueError, match="max_workspace_bytes"):
+        DMKBoxTreeSolver(
+            queue, tree_root, lap2, plan_root, q_order=3, max_workspace_bytes=0
+        )
