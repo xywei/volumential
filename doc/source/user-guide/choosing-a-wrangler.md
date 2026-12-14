@@ -271,9 +271,10 @@ CPU classes never belong in one table whatever produced them.
    at the tolerance your gates assert rather than at the tolerance that looks
    small.
 
-## Accelerating Laplace leaf stages with `pde_conforming`
+## Accelerating leaf stages with `pde_conforming`
 
-For 2D and 3D scalar Laplace problems using sumpy's
+For 2D and 3D Laplace, Helmholtz, and Yukawa problems (including single- and
+multi-kernel axis target/source derivatives) using sumpy's
 `LinearPDEConformingVolumeTaylor` expansions,
 {class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler`
 accepts `pde_conforming=True` (or a
@@ -295,12 +296,17 @@ wrangler_l2 = FPNDSumpyExpansionWrangler(
 ```
 
 When active, P2M uses a separable $O(q^{d+1})$ Chebyshev transform and
-$2^d$-way parity-blocked unit-box matvec, List 1 subtracts an online local
-particular solution $u_p$ and projects active cases onto sumpy's exact
-harmonic basis $\mathcal{H}_{p}$, and L2P fuses directly into the same
-harmonic accumulator with a single octant-folded parity decode back to the
-$q^d$ nodes. Non-Laplace kernels, derivative kernels, partial boxes, and
-non-PDE-conforming expansions automatically fall back to the standard path.
+$2^d$-way parity-blocked matvec, List 1 subtracts an online local
+particular solution $u_p$ (evaluated via a parity-blocked Neumann series for
+Helmholtz/Yukawa and differentiated analytically for derivative targets) and
+projects active cases onto sumpy's exact PDE-conforming basis $\mathcal{H}_{p}$,
+and L2P fuses directly into the same accumulator (via zero-flop addition for
+undifferentiated targets or a tiny parity-blocked derivative map $D_k$ for
+target derivatives) with a single octant-folded parity decode back to the
+$q^d$ nodes. Unsupported kernels (such as Biharmonic or directional source
+derivatives), coarse high-frequency boxes exceeding the local Neumann radius,
+partial boxes, and non-PDE-conforming expansions automatically fall back to the
+standard path.
 
 ## Related
 

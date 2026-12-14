@@ -3,34 +3,39 @@
 
 Accelerates the leaf stages (P2M, List 1, and L2P) of
 :class:`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler` for
-2D and 3D scalar Laplace volume potentials using Sumpy's
+2D and 3D scalar Laplace, Helmholtz, and Yukawa volume potentials — including
+single or multi-kernel axis target/source derivatives — using Sumpy's
 ``LinearPDEConformingVolumeTaylor`` expansions:
 
 1. **Separable Chebyshev source encoding** (:math:`O(q^{d+1})`) from the
    :math:`q^d` Gauss--Legendre box grid into ``max`` (default, source-exact),
    ``euclidean`` (:math:`\\ell_2`-ball), or ``total`` modal spaces, computed
-   once in P2M and reused in List 1.
+   once in P2M and reused across all target kernels in List 1.
 2. **Oblique muted-bubble elimination** (optional, default on): strips
-   double-vanishing interior bubbles :math:`-\\Delta(\\Phi^2 w)` via
-   highest-degree pivots per :math:`2^d` parity sector so smooth low-order
-   densities have zero bubble amplitude while exact bubble potentials
-   :math:`\\Phi^2 w` are preserved locally inside :math:`u_p`.
-3. **Parity-blocked scale-invariant P2M**: replaces per-point symbolic P2E
-   with an :math:`O(q^{d+1})` 1D transform plus a :math:`2^d`-way block-diagonal
-   unit-box matrix scaled analytically by :math:`b^d (b / r_{\\text{scale}})^k`.
+   double-vanishing interior bubbles :math:`(-\\Delta + \\sigma)(\\Phi^2 w)`
+   via highest-degree pivots per :math:`2^d` parity sector so smooth low-order
+   densities have zero bubble amplitude while exact bubble potentials (and
+   their derivatives) are preserved locally inside :math:`u_p`.
+3. **Parity-blocked modal P2M**: replaces per-point symbolic P2E with an
+   :math:`O(q^{d+1})` 1D transform plus a :math:`2^d`-way block-diagonal modal
+   matrix (probed once at unit scale for homogeneous Laplace, or once per
+   active source level for parameterized Helmholtz/Yukawa).
 4. **Conforming-target List 1 + online local particular solution** :math:`u_p`:
-   subtracts an exact :math:`O_h`-symmetric local particular solution on self
-   boxes and projects all active List 1 cases onto Sumpy's exact
-   ``LinearPDEConformingVolumeTaylor`` harmonic basis :math:`\\mathcal{H}_p`
-   (eliminating runtime symmetry permutations and cutting List 1 flops/RAM).
-5. **Zero-flop L2P fusion + octant-folded parity decode**: adds
-   ``rscale``-scaled Sumpy local expansions directly into the List 1
-   :math:`\\mathcal{H}_p` accumulator, then performs a single :math:`2^d`-way
-   octant-folded parity decode and butterfly scatter back to the :math:`q^d`
-   leaf nodes.
+   computes an exact :math:`O_h`-symmetric local particular solution (and its
+   exact derivatives) via parity-blocked Neumann series for
+   :math:`(-\\Delta + \\sigma) u_p = f`, subtracts it on self boxes, and
+   projects all active List 1 cases onto Sumpy's exact undifferentiated
+   ``LinearPDEConformingVolumeTaylor`` harmonic/PDE-conforming basis
+   :math:`\\mathcal{H}_p`.
+5. **Fused L2P + octant-folded parity decode**: adds ``rscale``-scaled Sumpy
+   local expansions directly into the List 1 :math:`\\mathcal{H}_p`
+   accumulator (zero-flop elementwise add for undifferentiated targets; small
+   :math:`2^d`-way parity-blocked modal map for target derivatives), then
+   performs a single :math:`2^d`-way octant-folded parity decode and butterfly
+   scatter back to the :math:`q^d` leaf nodes.
 
 All heavy kernels are portable Loopy translation units with dedicated CPU and
-GPU loop transforms.
+GPU loop transforms supporting real and complex precisions.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ from volumential.wranglers.list1_dispatch import (
     _list1_eval_dtype,
 )
 from volumential.wranglers.list1_gemm import (
+    List1CanonicalCSRPlan,
     _scaling_power_and_log_flag,
     build_list1_loopy_plan,
 )
@@ -97,7 +103,7 @@ def _get_exec(owner: Any, ctx: cl.Context, key: tuple[Any, ...], build_fn):
 
 
 # ---------------------------------------------------------------------------
-# 1. Public configuration
+# 1. Public configuration & kernel parsing
 # ---------------------------------------------------------------------------
 
 
@@ -111,20 +117,19 @@ class PDEConformingConfig:
         (:math:`\\ell_2`-ball, opt-in for extra List 1 speedup and smaller
         tables on smooth isotropic fields), or ``"total"``.
     :arg strip_muted: If ``True`` (default), eliminate exact double-vanishing
-        bubbles :math:`-\\Delta(\\Phi^2 w)` via oblique high-degree pivots per
-        :math:`2^d` parity sector.
+        bubbles :math:`(-\\Delta + \\sigma)(\\Phi^2 w)` via oblique
+        high-degree pivots per :math:`2^d` parity sector.
     :arg harm_deg: Degree :math:`p` of Sumpy's ``LinearPDEConformingVolumeTaylor``
-        target harmonic space :math:`\\mathcal{H}_p`. Defaults to ``q + 1`` for
-        ``q >= 4`` and ``q`` for ``q <= 3`` (matching the exact unaliased rank
-        bound on :math:`q^d` Gauss--Legendre grids).
-    :arg truncate_l2p: If ``True`` (default), fuse only the first
-        :math:`\\dim(\\mathcal{H}_p)` local-expansion coefficients into the
+        target space :math:`\\mathcal{H}_p`. Defaults to ``q + 1`` for
+        ``q >= 4``, ``3`` for ``q == 3``, and ``1`` for ``q == 2`` (matching
+        the exact unaliased rank bound on :math:`q^d` Gauss--Legendre grids).
+    :arg truncate_l2p: If ``True`` (default), fuse only the local-expansion
+        coefficients representable inside :math:`\\mathcal{H}_p` into the
         List 1 accumulator. If ``False``, also evaluate any higher-degree
-        ``p_fmm > harm_deg`` local-expansion tail on device for machine-exact
-        L2P parity.
+        local-expansion tail on device for machine-exact L2P parity.
     :arg reuse_encoded_src: If ``True`` (default), reuse the Chebyshev modes
         computed in ``form_multipoles`` during ``eval_direct`` within a single
-        FMM pass.
+        driver-owned FMM pass.
     :arg transform: Loopy transform target: ``"auto"``, ``"cpu"``, or ``"gpu"``.
     """
 
@@ -177,8 +182,142 @@ def normalize_pde_conforming_config(
     )
 
 
+@dataclass(frozen=True)
+class _ParsedPDEKernel:
+    """Unwrapped axis-derivative descriptor for a Laplace, Helmholtz, or Yukawa kernel."""
+
+    kernel: Any
+    base_kernel: Any
+    pde_kind: str  # "laplace" | "helmholtz" | "yukawa"
+    dim: int
+    sigma: float | complex  # (-Delta + sigma) G_phys = +delta
+    param_name: str | None
+    tgt_axes: tuple[int, ...]
+    src_axes: tuple[int, ...]
+    total_deriv_alpha: tuple[int, ...]
+    deriv_sign: float  # (-1)^len(src_axes), since d/dy_a G(x-y) = -d/dx_a G(x-y)
+
+    @property
+    def tgt_deriv_order(self) -> int:
+        return len(self.tgt_axes)
+
+    @property
+    def src_deriv_order(self) -> int:
+        return len(self.src_axes)
+
+    @property
+    def total_deriv_order(self) -> int:
+        return len(self.tgt_axes) + len(self.src_axes)
+
+    @property
+    def tgt_parity_flip(self) -> int:
+        mask = 0
+        for ax in self.tgt_axes:
+            mask ^= 1 << ax
+        return mask
+
+    @property
+    def total_parity_flip(self) -> int:
+        mask = 0
+        for ax, deg in enumerate(self.total_deriv_alpha):
+            if deg & 1:
+                mask ^= 1 << ax
+        return mask
+
+
+def _as_scalar_param(val: Any) -> float | complex | None:
+    """Convert a scalar kernel parameter to ``float | complex``, else ``None``."""
+    if isinstance(val, (bool, np.bool_)):
+        return None
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        v = float(val)
+        return v if math.isfinite(v) else None
+    if isinstance(val, (complex, np.complexfloating)):
+        c = complex(val)
+        if not (math.isfinite(c.real) and math.isfinite(c.imag)):
+            return None
+        return float(c.real) if c.imag == 0.0 else c
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        return _as_scalar_param(val.item())
+    return None
+
+
+def _parse_pde_kernel(
+    knl: Any, kernel_extra_kwargs: dict[str, Any]
+) -> _ParsedPDEKernel | None:
+    """Parse *knl* as an axis-derivative wrapper around Laplace, Helmholtz, or Yukawa."""
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        HelmholtzKernel,
+        LaplaceKernel,
+        YukawaKernel,
+    )
+
+    tgt_axes: list[int] = []
+    src_axes: list[int] = []
+    cur = knl
+    while True:
+        if isinstance(cur, AxisTargetDerivative):
+            tgt_axes.append(int(cur.axis))
+            cur = cur.inner_kernel
+        elif isinstance(cur, AxisSourceDerivative):
+            src_axes.append(int(cur.axis))
+            cur = cur.inner_kernel
+        else:
+            break
+
+    dim = int(getattr(cur, "dim", 0))
+    if dim not in (2, 3):
+        return None
+
+    if type(cur) is LaplaceKernel:
+        pde_kind = "laplace"
+        sigma: float | complex = 0.0
+        param_name = None
+    elif type(cur) is HelmholtzKernel:
+        pde_kind = "helmholtz"
+        param_name = str(cur.helmholtz_k_name)
+        if param_name not in kernel_extra_kwargs:
+            return None
+        k_val = _as_scalar_param(kernel_extra_kwargs[param_name])
+        if k_val is None:
+            return None
+        sigma = -(k_val * k_val)
+    elif type(cur) is YukawaKernel:
+        pde_kind = "yukawa"
+        param_name = str(cur.yukawa_lambda_name)
+        if param_name not in kernel_extra_kwargs:
+            return None
+        lam_val = _as_scalar_param(kernel_extra_kwargs[param_name])
+        if lam_val is None:
+            return None
+        sigma = lam_val * lam_val
+    else:
+        return None
+
+    alpha = [0] * dim
+    for ax in tgt_axes:
+        alpha[ax] += 1
+    for ax in src_axes:
+        alpha[ax] += 1
+
+    return _ParsedPDEKernel(
+        kernel=knl,
+        base_kernel=cur,
+        pde_kind=pde_kind,
+        dim=dim,
+        sigma=sigma,
+        param_name=param_name,
+        tgt_axes=tuple(tgt_axes),
+        src_axes=tuple(src_axes),
+        total_deriv_alpha=tuple(alpha),
+        deriv_sign=(-1.0) ** len(src_axes),
+    )
+
+
 # ---------------------------------------------------------------------------
-# 2. Modal basis, exact particular solver, muted bubbles, and octant folding
+# 2. Modal basis, Neumann particular solver, muted bubbles, and octant folding
 # ---------------------------------------------------------------------------
 
 
@@ -240,53 +379,43 @@ def _build_1d_gl_to_cheb(
     return xi, w1, np.ascontiguousarray(v_cheb), np.ascontiguousarray(c_mat)
 
 
-def _build_exact_oh_symmetric_particular_solver_cheb(
+def _homogeneous_monomial_layer(dim: int, deg: int) -> list[tuple[int, ...]]:
+    if dim == 2:
+        return [(a, deg - a) for a in range(deg + 1)]
+    return [
+        (a, b, deg - a - b)
+        for a in range(deg + 1)
+        for b in range(deg - a + 1)
+    ]
+
+
+def _build_particular_solver_derivatives(
     dim: int,
     modes_src: list[tuple[int, ...]],
     pts_unit: np.ndarray,
-) -> np.ndarray:
-    """Build exact :math:`O_h`-symmetric Laplace particular-solution matrix
-    ``S_up (n_q, n_src)`` evaluating :math:`u_p` at *pts_unit* in
-    :math:`[-1/2, 1/2]^d` such that :math:`(-\\Delta_{\\text{unit}}) u_p = f_m`
-    for every Chebyshev source mode :math:`T_m(2x)` in *modes_src*.
+    *,
+    sigma_hat: float | complex = 0.0,
+    deriv_alphas: list[tuple[int, ...]] | None = None,
+    max_neumann_terms: int = 24,
+) -> dict[tuple[int, ...], np.ndarray]:
+    """Build exact :math:`O_h`-symmetric particular-solution matrices
+    ``S_up[alpha] (n_q, n_src)`` evaluating :math:`\\partial_{\\hat{x}}^{\\alpha} \\hat{u}_p`
+    at *pts_unit* in :math:`[-1/2, 1/2]^d`, where :math:`\\hat{u}_p` solves
+    :math:`(-\\Delta_{\\text{unit}} + \\hat{\\sigma}) \\hat{u}_p = f_m` for every
+    Chebyshev source mode :math:`T_m(2\\hat{x})` in *modes_src*.
+
+    Uses a :math:`2^d`-parity-blocked Neumann series
+    :math:`\\sum_{j \\ge 0} (-\\hat{\\sigma})^j S_{\\text{lap}}^{j+1} f`, which
+    terminates in 1 step for Laplace (:math:`\\hat{\\sigma} = 0`) and converges
+    factorially as :math:`(|\\hat{\\sigma}|/4)^j / (2j)!` for Helmholtz/Yukawa.
     """
-    max_tot = max(sum(m) for m in modes_src)
-    exps_f: list[tuple[int, ...]] = []
-    exps_u: list[tuple[int, ...]] = []
-    for deg in range(max_tot + 3):
-        if dim == 2:
-            layer = [(a, deg - a) for a in range(deg + 1)]
-        else:
-            layer = [
-                (a, b, deg - a - b)
-                for a in range(deg + 1)
-                for b in range(deg - a + 1)
-            ]
-        if deg <= max_tot:
-            exps_f.extend(layer)
-        exps_u.extend(layer)
-
-    idx_f = {e: i for i, e in enumerate(exps_f)}
-    nf, nu = len(exps_f), len(exps_u)
-
-    # Exact (-Delta) on scaled monomials (2x)^alpha -> d^2/dx^2[(2x)^a] = 4*a*(a-1)*(2x)^(a-2)
-    L = np.zeros((nf, nu), dtype=np.float64)
-    for j, alpha in enumerate(exps_u):
-        for ax in range(dim):
-            a = alpha[ax]
-            if a >= 2:
-                beta = list(alpha)
-                beta[ax] = a - 2
-                i = idx_f.get(tuple(beta))
-                if i is not None:
-                    L[i, j] += -4.0 * a * (a - 1)
-
-    # O_h-symmetric minimum-norm right-inverse block-diagonal by homogeneous degree
-    S_mon = np.zeros((nu, nf), dtype=np.float64)
-    for deg in range(max_tot + 1):
-        rows = [i for i, e in enumerate(exps_f) if sum(e) == deg]
-        cols = [j for j, e in enumerate(exps_u) if sum(e) == deg + 2]
-        S_mon[np.ix_(cols, rows)] = np.linalg.pinv(L[np.ix_(rows, cols)], rcond=1e-14)
+    if deriv_alphas is None:
+        deriv_alphas = [(0,) * dim]
+    unique_alphas = list(dict.fromkeys(deriv_alphas))
+    n_src = len(modes_src)
+    n_q = pts_unit.shape[1]
+    is_complex = isinstance(sigma_hat, complex) and sigma_hat.imag != 0.0
+    work_dtype = np.complex128 if is_complex else np.float64
 
     max_1d = max(max(m) for m in modes_src)
     cheb_to_mon_1d = np.zeros((max_1d + 1, max_1d + 1), dtype=np.float64)
@@ -296,13 +425,31 @@ def _build_exact_oh_symmetric_particular_solver_cheb(
         poly = np.polynomial.chebyshev.cheb2poly(c_k)
         cheb_to_mon_1d[: len(poly), k] = poly
 
-    C_src_to_mon = np.zeros((nf, len(modes_src)), dtype=np.float64)
+    layer_cache: dict[int, list[tuple[int, ...]]] = {}
+    layer_idx_cache: dict[int, dict[tuple[int, ...], int]] = {}
+
+    def get_layer(deg: int) -> list[tuple[int, ...]]:
+        lay = layer_cache.get(deg)
+        if lay is None:
+            lay = _homogeneous_monomial_layer(dim, deg)
+            layer_cache[deg] = lay
+            layer_idx_cache[deg] = {e: i for i, e in enumerate(lay)}
+        return lay
+
+    # Express source Chebyshev basis in homogeneous scaled-monomial (2x)^alpha blocks
+    f_by_deg: dict[int, np.ndarray] = {}
     for col, m in enumerate(modes_src):
         if dim == 2:
             p0, p1 = cheb_to_mon_1d[:, m[0]], cheb_to_mon_1d[:, m[1]]
             for a0 in np.flatnonzero(p0):
                 for a1 in np.flatnonzero(p1):
-                    C_src_to_mon[idx_f[(int(a0), int(a1))], col] = p0[a0] * p1[a1]
+                    d = int(a0 + a1)
+                    lay = get_layer(d)
+                    blk = f_by_deg.get(d)
+                    if blk is None:
+                        blk = np.zeros((len(lay), n_src), dtype=work_dtype)
+                        f_by_deg[d] = blk
+                    blk[layer_idx_cache[d][(int(a0), int(a1))], col] += p0[a0] * p1[a1]
         else:
             p0 = cheb_to_mon_1d[:, m[0]]
             p1 = cheb_to_mon_1d[:, m[1]]
@@ -310,48 +457,163 @@ def _build_exact_oh_symmetric_particular_solver_cheb(
             for a0 in np.flatnonzero(p0):
                 for a1 in np.flatnonzero(p1):
                     for a2 in np.flatnonzero(p2):
-                        C_src_to_mon[idx_f[(int(a0), int(a1), int(a2))], col] = (
+                        d = int(a0 + a1 + a2)
+                        lay = get_layer(d)
+                        blk = f_by_deg.get(d)
+                        if blk is None:
+                            blk = np.zeros((len(lay), n_src), dtype=work_dtype)
+                            f_by_deg[d] = blk
+                        blk[layer_idx_cache[d][(int(a0), int(a1), int(a2))], col] += (
                             p0[a0] * p1[a1] * p2[a2]
                         )
 
-    t = 2.0 * pts_unit
-    max_u_1d = max_tot + 2
-    pows = [np.vstack([t[ax] ** k for k in range(max_u_1d + 1)]) for ax in range(dim)]
-    V_u = np.ones((pts_unit.shape[1], nu), dtype=np.float64)
-    for j, e in enumerate(exps_u):
-        for ax in range(dim):
-            if e[ax] > 0:
-                V_u[:, j] *= pows[ax][e[ax]]
+    # Parity-blocked minimum-norm right inverse of (-Delta_unit) from deg -> deg + 2
+    n_par = 1 << dim
+    s_block_cache: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
 
-    return np.ascontiguousarray(V_u @ (S_mon @ C_src_to_mon), dtype=np.float64)
+    def apply_s_lap(deg: int, C: np.ndarray) -> np.ndarray:
+        lay_u = get_layer(deg + 2)
+        sectors = s_block_cache.get(deg)
+        if sectors is None:
+            lay_f = get_layer(deg)
+            idx_f = layer_idx_cache[deg]
+            f_par = np.array([_mode_parity(e) for e in lay_f], dtype=np.int32)
+            u_par = np.array([_mode_parity(e) for e in lay_u], dtype=np.int32)
+            sectors = []
+            for p in range(n_par):
+                r_idx = np.flatnonzero(f_par == p)
+                c_idx = np.flatnonzero(u_par == p)
+                if r_idx.size == 0:
+                    continue
+                r_map = {int(r): i for i, r in enumerate(r_idx)}
+                L_p = np.zeros((r_idx.size, c_idx.size), dtype=np.float64)
+                for j_loc, j_glob in enumerate(c_idx.tolist()):
+                    alpha = lay_u[j_glob]
+                    for ax in range(dim):
+                        a = alpha[ax]
+                        if a >= 2:
+                            beta = list(alpha)
+                            beta[ax] = a - 2
+                            i_glob = idx_f[tuple(beta)]
+                            L_p[r_map[i_glob], j_loc] += -4.0 * a * (a - 1)
+                S_p = np.linalg.pinv(L_p, rcond=1e-14)
+                sectors.append((r_idx, c_idx, S_p))
+            s_block_cache[deg] = sectors
+
+        out = np.zeros((len(lay_u), C.shape[1]), dtype=C.dtype)
+        for r_idx, c_idx, S_p in sectors:
+            out[c_idx, :] = S_p @ C[r_idx, :]
+        return out
+
+    # Neumann series: v_0 = S_lap f, v_j = (-sigma_hat) * S_lap v_{j-1}
+    u_by_deg: dict[int, np.ndarray] = {}
+    n_terms = 1 if sigma_hat == 0.0 else max_neumann_terms
+    cur = f_by_deg
+    last_max = 0.0
+    for j in range(n_terms):
+        nxt: dict[int, np.ndarray] = {}
+        max_nrm = 0.0
+        for d, C in cur.items():
+            U = apply_s_lap(d, C)
+            if j > 0:
+                U = (-sigma_hat) * U
+            # Measure weighted sup-norm at box corners (|2x| <= 1)
+            nrm = float(np.max(np.abs(U))) if U.size else 0.0
+            if nrm > max_nrm:
+                max_nrm = nrm
+            d_u = d + 2
+            nxt[d_u] = U if d_u not in nxt else (nxt[d_u] + U)
+            u_by_deg[d_u] = U.copy() if d_u not in u_by_deg else (u_by_deg[d_u] + U)
+        cur = nxt
+        last_max = max_nrm
+        if sigma_hat != 0.0 and max_nrm < 1e-16:
+            break
+
+    if sigma_hat != 0.0 and last_max > 1e-10:
+        raise RuntimeError(
+            f"Neumann particular solver did not converge for sigma_hat={sigma_hat!r} "
+            f"(tail={last_max:.2e}); box size exceeds supported wave-resolution limit."
+        )
+
+    # Evaluate u_p and requested exact spatial derivatives at pts_unit
+    t = 2.0 * pts_unit
+    max_u_deg = max(u_by_deg.keys(), default=0)
+    pows = [np.vstack([t[ax] ** k for k in range(max_u_deg + 1)]) for ax in range(dim)]
+
+    results: dict[tuple[int, ...], np.ndarray] = {}
+    for d_alpha in unique_alphas:
+        d_ord = sum(d_alpha)
+        mat = np.zeros((n_q, n_src), dtype=work_dtype)
+        for d, C in u_by_deg.items():
+            if d < d_ord:
+                continue
+            lay = get_layer(d)
+            keep_rows: list[int] = []
+            vals_list: list[np.ndarray] = []
+            for r, e in enumerate(lay):
+                if any(e[ax] < d_alpha[ax] for ax in range(dim)):
+                    continue
+                fac = 1.0
+                for ax in range(dim):
+                    for m in range(d_alpha[ax]):
+                        fac *= 2.0 * (e[ax] - m)
+                v = np.full(n_q, fac, dtype=np.float64)
+                for ax in range(dim):
+                    rem = e[ax] - d_alpha[ax]
+                    if rem > 0:
+                        v *= pows[ax][rem]
+                keep_rows.append(r)
+                vals_list.append(v)
+            if keep_rows:
+                V_d = np.column_stack(vals_list)  # (n_q, n_keep)
+                mat += V_d @ C[keep_rows, :]
+        results[d_alpha] = np.ascontiguousarray(mat)
+    return results
+
+
+def _build_exact_oh_symmetric_particular_solver_cheb(
+    dim: int,
+    modes_src: list[tuple[int, ...]],
+    pts_unit: np.ndarray,
+) -> np.ndarray:
+    """Laplace wrapper returning ``S_up (n_q, n_src)`` for :math:`(-\\Delta_{\\text{unit}}) u_p = f_m`."""
+    return _build_particular_solver_derivatives(
+        dim, modes_src, pts_unit, sigma_hat=0.0, deriv_alphas=[(0,) * dim]
+    )[(0,) * dim]
 
 
 def _strip_muted_bubbles_basis(
     dim: int,
     modes_src: list[tuple[int, ...]],
     pts_unit: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    sigma_hat: float | complex = 0.0,
+    deriv_alphas: list[tuple[int, ...]] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[tuple[int, ...], np.ndarray]]:
     """Build exact parity-preserving oblique active/muted decomposition stripping
-    double-vanishing bubbles ``-Delta(Phi^2 * w)`` that lie inside *modes_src*.
+    double-vanishing bubbles ``(-Delta + sigma_hat)(Phi^2 * w)`` that lie inside
+    *modes_src*.
 
-    Selecting the highest-degree pivot rows per :math:`2^d` parity sector
-    guarantees that every smooth low-order polynomial has identically zero
-    bubble amplitude while keeping pure Chebyshev active modes.
-
-    Returns ``(P_act, R_act, P_mut, U_mut)`` satisfying
-    ``R_act @ P_act + M_mut @ P_mut == I``.
+    Returns ``(P_act, R_act, P_mut, U_mut_by_alpha)`` satisfying
+    ``R_act @ P_act + M_mut @ P_mut == I``, where ``U_mut_by_alpha[alpha]``
+    evaluates :math:`\\partial_{\\hat{x}}^{\\alpha} (\\Phi^2 w)` at *pts_unit*.
     """
+    if deriv_alphas is None:
+        deriv_alphas = [(0,) * dim]
+    unique_alphas = list(dict.fromkeys(deriv_alphas))
     n_src = len(modes_src)
     n_q = pts_unit.shape[1]
+    is_complex = isinstance(sigma_hat, complex) and sigma_hat.imag != 0.0
+    work_dtype = np.complex128 if is_complex else np.float64
     mode_to_col = {m: i for i, m in enumerate(modes_src)}
     max_d = max(max(m) for m in modes_src)
     if max_d < 4:
-        eye = np.eye(n_src, dtype=np.float64)
+        eye = np.eye(n_src, dtype=work_dtype)
         return (
             eye,
             eye,
-            np.zeros((0, n_src), dtype=np.float64),
-            np.zeros((n_q, 0), dtype=np.float64),
+            np.zeros((0, n_src), dtype=work_dtype),
+            {a: np.zeros((n_q, 0), dtype=np.float64) for a in unique_alphas},
         )
 
     d1 = np.zeros((max_d + 1, max_d + 1), dtype=np.float64)
@@ -360,20 +622,32 @@ def _strip_muted_bubbles_basis(
             d1[k, n] = 2.0 * n * (0.5 if k == 0 else 1.0)
     d2 = 4.0 * (d1 @ d1)
 
-    def mul_bubble_1d(k_w: int) -> np.ndarray:
+    max_w = max_d - 4
+    bubble_poly_1d: list[np.ndarray] = []
+    bubble_cheb_1d: list[np.ndarray] = []
+    for k_w in range(max_w + 1):
         poly_w = np.zeros(k_w + 1)
         poly_w[k_w] = 1.0
         pw = np.polynomial.chebyshev.cheb2poly(poly_w)
         pb = np.polynomial.polynomial.polymul(pw, np.array([1.0, 0.0, -2.0, 0.0, 1.0]))
+        bubble_poly_1d.append(pb)
         c = np.polynomial.chebyshev.poly2cheb(pb)
         out = np.zeros(max_d + 1)
         out[: len(c)] = c
-        return out
+        bubble_cheb_1d.append(out)
 
-    max_w = max_d - 4
+    # Precompute 1D bubble values and exact derivatives (d/dx = 2 d/dt) at pts_unit
+    max_da_1d = max((max(a) for a in unique_alphas), default=0)
     t = 2.0 * pts_unit
-    phi2_axes = [(1.0 - t[a] * t[a]) ** 2 for a in range(dim)]
-    T_w_axes = [chebvander(t[a], max_w) for a in range(dim)]
+    bub_eval_1d: dict[tuple[int, int, int], np.ndarray] = {}
+    for ax in range(dim):
+        for k_w in range(max_w + 1):
+            p_cur = bubble_poly_1d[k_w]
+            for d_ord in range(max_da_1d + 1):
+                bub_eval_1d[(ax, k_w, d_ord)] = (2.0**d_ord) * np.polynomial.polynomial.polyval(
+                    t[ax], p_cur
+                )
+                p_cur = np.polynomial.polynomial.polyder(p_cur)
 
     w_candidates: list[tuple[int, ...]] = []
     if dim == 2:
@@ -387,60 +661,67 @@ def _strip_muted_bubbles_basis(
                     w_candidates.append((a0, a1, a2))
 
     n_par = 1 << dim
-    mut_by_par: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(n_par)]
+    mut_by_par: list[list[tuple[np.ndarray, dict[tuple[int, ...], np.ndarray]]]] = [
+        [] for _ in range(n_par)
+    ]
+
+    def _add_tensor_term(
+        vec: np.ndarray, vecs_ax: list[np.ndarray], scale: float | complex
+    ) -> bool:
+        nz = [np.flatnonzero(np.abs(v) > 1e-14) for v in vecs_ax]
+        if dim == 2:
+            for i0 in nz[0]:
+                for i1 in nz[1]:
+                    c_id = mode_to_col.get((int(i0), int(i1)))
+                    if c_id is None:
+                        return False
+                    vec[c_id] += scale * vecs_ax[0][i0] * vecs_ax[1][i1]
+        else:
+            for i0 in nz[0]:
+                for i1 in nz[1]:
+                    for i2 in nz[2]:
+                        c_id = mode_to_col.get((int(i0), int(i1), int(i2)))
+                        if c_id is None:
+                            return False
+                        vec[c_id] += scale * vecs_ax[0][i0] * vecs_ax[1][i1] * vecs_ax[2][i2]
+        return True
+
     for w_deg in w_candidates:
-        b1 = [mul_bubble_1d(k) for k in w_deg]
+        b1 = [bubble_cheb_1d[k] for k in w_deg]
         db1 = [d2 @ v for v in b1]
-        vec = np.zeros(n_src, dtype=np.float64)
+        vec = np.zeros(n_src, dtype=work_dtype)
         valid = True
         for diff_ax in range(dim):
             vecs_ax = [db1[a] if a == diff_ax else b1[a] for a in range(dim)]
-            nz = [np.flatnonzero(np.abs(v) > 1e-14) for v in vecs_ax]
-            if dim == 2:
-                for i0 in nz[0]:
-                    for i1 in nz[1]:
-                        c_id = mode_to_col.get((int(i0), int(i1)))
-                        if c_id is None:
-                            valid = False
-                            break
-                        vec[c_id] -= vecs_ax[0][i0] * vecs_ax[1][i1]
-                    if not valid:
-                        break
-            else:
-                for i0 in nz[0]:
-                    for i1 in nz[1]:
-                        for i2 in nz[2]:
-                            c_id = mode_to_col.get((int(i0), int(i1), int(i2)))
-                            if c_id is None:
-                                valid = False
-                                break
-                            vec[c_id] -= vecs_ax[0][i0] * vecs_ax[1][i1] * vecs_ax[2][i2]
-                        if not valid:
-                            break
-                    if not valid:
-                        break
-            if not valid:
+            if not _add_tensor_term(vec, vecs_ax, -1.0):
+                valid = False
                 break
+        if valid and sigma_hat != 0.0:
+            if not _add_tensor_term(vec, b1, sigma_hat):
+                valid = False
         if valid and np.linalg.norm(vec) > 1e-12:
-            u_bub = np.ones(n_q, dtype=np.float64)
-            for a in range(dim):
-                u_bub *= phi2_axes[a] * T_w_axes[a][:, w_deg[a]]
-            mut_by_par[_mode_parity(w_deg)].append((vec, u_bub))
+            u_map: dict[tuple[int, ...], np.ndarray] = {}
+            for d_alpha in unique_alphas:
+                u_val = np.ones(n_q, dtype=np.float64)
+                for a in range(dim):
+                    u_val *= bub_eval_1d[(a, w_deg[a], d_alpha[a])]
+                u_map[d_alpha] = u_val
+            mut_by_par[_mode_parity(w_deg)].append((vec, u_map))
 
     if not any(mut_by_par):
-        eye = np.eye(n_src, dtype=np.float64)
+        eye = np.eye(n_src, dtype=work_dtype)
         return (
             eye,
             eye,
-            np.zeros((0, n_src), dtype=np.float64),
-            np.zeros((n_q, 0), dtype=np.float64),
+            np.zeros((0, n_src), dtype=work_dtype),
+            {a: np.zeros((n_q, 0), dtype=np.float64) for a in unique_alphas},
         )
 
     mode_par = [_mode_parity(m) for m in modes_src]
     piv_global: list[int] = []
     act_global: list[int] = []
     M_mut_all: list[np.ndarray] = []
-    U_mut_all: list[np.ndarray] = []
+    U_mut_all: dict[tuple[int, ...], list[np.ndarray]] = {a: [] for a in unique_alphas}
 
     for p in range(n_par):
         p_idx = [i for i, mp in enumerate(mode_par) if mp == p]
@@ -465,7 +746,7 @@ def _strip_muted_bubbles_basis(
         for r in sec_order:
             row = M_norm[r].copy()
             for qv in row_basis:
-                row -= float(np.dot(row, qv)) * qv
+                row -= np.vdot(qv, row) * qv
             nrm = float(np.linalg.norm(row))
             if nrm > 1e-6:
                 row_basis.append(row / nrm)
@@ -482,24 +763,28 @@ def _strip_muted_bubbles_basis(
         for r in range(len(p_idx)):
             if r not in piv_set:
                 act_global.append(p_idx[r])
-        for v, u in p_mut:
+        for v, u_map in p_mut:
             M_mut_all.append(v)
-            U_mut_all.append(u)
+            for a in unique_alphas:
+                U_mut_all[a].append(u_map[a])
 
     act_global.sort()
     n_act = len(act_global)
     n_mut = len(piv_global)
     M_mut = np.column_stack(M_mut_all)
-    U_mut = np.column_stack(U_mut_all)
+    U_mut_by_alpha = {
+        a: np.ascontiguousarray(np.column_stack(U_mut_all[a]), dtype=np.float64)
+        for a in unique_alphas
+    }
 
     B = np.linalg.inv(M_mut[piv_global, :])
-    P_mut = np.zeros((n_mut, n_src), dtype=np.float64)
+    P_mut = np.zeros((n_mut, n_src), dtype=work_dtype)
     P_mut[:, piv_global] = B
 
-    R_act = np.zeros((n_src, n_act), dtype=np.float64)
+    R_act = np.zeros((n_src, n_act), dtype=work_dtype)
     R_act[act_global, np.arange(n_act)] = 1.0
 
-    P_act = np.zeros((n_act, n_src), dtype=np.float64)
+    P_act = np.zeros((n_act, n_src), dtype=work_dtype)
     P_act[np.arange(n_act), act_global] = 1.0
     P_act[:, piv_global] = -(M_mut[act_global, :] @ B)
 
@@ -509,7 +794,7 @@ def _strip_muted_bubbles_basis(
         np.ascontiguousarray(P_act),
         np.ascontiguousarray(R_act),
         np.ascontiguousarray(P_mut),
-        np.ascontiguousarray(U_mut),
+        U_mut_by_alpha,
     )
 
 
@@ -521,6 +806,8 @@ class _OctantButterflyMeta:
     n_oct: int
     n_q: int
     oct_flat_idx: np.ndarray
+    node_oct_idx_host: np.ndarray
+    node_par_signs_host: np.ndarray
     node_oct_idx_dev: cla.Array
     node_par_signs_dev: cla.Array
 
@@ -535,7 +822,6 @@ def _build_octant_butterfly_meta(
     n_oct = q_h**dim
     n_q = q**dim
 
-    # C-order flat indices of positive-octant nodes (i_a in [offset, q - 1])
     oct_ranges = [np.arange(offset, q, dtype=np.int64)] * dim
     oct_grids = np.meshgrid(*oct_ranges, indexing="ij")
     strides = [q ** (dim - 1 - a) for a in range(dim)]
@@ -543,7 +829,6 @@ def _build_octant_butterfly_meta(
     for a in range(dim):
         oct_flat += oct_grids[a].ravel() * strides[a]
 
-    # Map every node t in [0, q^d) to (oct_idx[t], par_signs[t, p])
     oct_strides = [q_h ** (dim - 1 - a) for a in range(dim)]
     full_grids = np.meshgrid(*([np.arange(q, dtype=np.int64)] * dim), indexing="ij")
     node_oct = np.zeros(n_q, dtype=np.int32)
@@ -554,20 +839,23 @@ def _build_octant_butterfly_meta(
         node_oct += (mirrored * oct_strides[a]).astype(np.int32)
         node_smask |= np.where(ia < offset, 1 << a, 0).astype(np.int32)
 
-    par_signs = np.empty((n_q, n_par), dtype=dtype)
+    par_signs_f64 = np.empty((n_q, n_par), dtype=np.float64)
     for p in range(n_par):
         bits = node_smask & p
-        # Parity of set bits in bits (dim <= 3 -> at most 3 bits)
         pop = (bits & 1) + ((bits >> 1) & 1) + ((bits >> 2) & 1)
-        par_signs[:, p] = np.where((pop & 1) == 0, 1.0, -1.0).astype(dtype)
+        par_signs_f64[:, p] = np.where((pop & 1) == 0, 1.0, -1.0)
 
+    node_oct_c = np.ascontiguousarray(node_oct, dtype=np.int32)
+    par_signs_dev = cla.to_device(queue, np.ascontiguousarray(par_signs_f64, dtype=dtype))
     return _OctantButterflyMeta(
         n_par=n_par,
         n_oct=n_oct,
         n_q=n_q,
         oct_flat_idx=oct_flat,
-        node_oct_idx_dev=cla.to_device(queue, np.ascontiguousarray(node_oct, dtype=np.int32)),
-        node_par_signs_dev=cla.to_device(queue, np.ascontiguousarray(par_signs, dtype=dtype)),
+        node_oct_idx_host=node_oct_c,
+        node_par_signs_host=par_signs_f64,
+        node_oct_idx_dev=cla.to_device(queue, node_oct_c),
+        node_par_signs_dev=par_signs_dev,
     )
 
 
@@ -578,32 +866,30 @@ def _fold_modal_to_octant_matrix(
     *,
     verify_tol: float = 1e-11,
 ) -> np.ndarray:
-    """Pack a modal-to-nodal matrix ``(n_q, n_in)`` with column parities into a
-    ``2^d``-way parity-separated positive-octant matrix ``(n_par * n_oct, n_in)``.
-
-    This cuts nonzeros and evaluation flops by ``2^d`` (4x in 2D, 8x in 3D)
-    exactly for both even and odd quadrature orders.
+    """Pack a real or complex modal-to-nodal matrix ``(n_q, n_in)`` with column
+    parities into a ``2^d``-way parity-separated positive-octant matrix
+    ``(n_par * n_oct, n_in)``.
     """
     n_q, n_in = mat_full.shape
     n_par, n_oct = oct_meta.n_par, oct_meta.n_oct
     if n_q != oct_meta.n_q or len(col_parities) != n_in:
         raise ValueError("Matrix shape does not match octant metadata or column parities")
 
-    M_oct = np.zeros((n_par * n_oct, n_in), dtype=np.float64)
-    oct_rows = mat_full[oct_meta.oct_flat_idx, :]  # (n_oct, n_in)
+    work_dtype = np.complex128 if np.iscomplexobj(mat_full) else np.float64
+    M_oct = np.zeros((n_par * n_oct, n_in), dtype=work_dtype)
+    oct_rows = mat_full[oct_meta.oct_flat_idx, :]
     for p in range(n_par):
         cols_p = [j for j, cp in enumerate(col_parities) if cp == p]
         if cols_p:
             M_oct[p * n_oct : (p + 1) * n_oct, cols_p] = oct_rows[:, cols_p]
 
-    # Fast exactness check on host
-    node_oct = oct_meta.node_oct_idx_dev.get()
-    par_signs = oct_meta.node_par_signs_dev.get().astype(np.float64)
-    recon = np.zeros_like(mat_full, dtype=np.float64)
+    node_oct = oct_meta.node_oct_idx_host
+    par_signs = oct_meta.node_par_signs_host
+    recon = np.zeros_like(mat_full, dtype=work_dtype)
     for p in range(n_par):
         recon += par_signs[:, p : p + 1] * M_oct[p * n_oct + node_oct, :]
-    scale = max(float(np.max(np.abs(mat_full))), 1.0)
-    err = float(np.max(np.abs(recon - mat_full))) / scale
+    scale = max(float(np.max(np.abs(mat_full))) if mat_full.size else 1.0, 1.0)
+    err = float(np.max(np.abs(recon - mat_full))) / scale if mat_full.size else 0.0
     if err > verify_tol:
         raise RuntimeError(
             f"Modal-to-nodal matrix violated expected 2^d parity symmetry (rel err={err:.2e})"
@@ -793,47 +1079,58 @@ def _make_octant_butterfly_scatter_kernel(
     n_oct: int,
     n_q: int,
     val_dtype: np.dtype,
+    has_box_indices: bool,
     accumulate: bool,
     transform_kind: str,
     wg_size: int,
 ) -> lp.TranslationUnit:
     """Reconstruct all ``q^d`` GL nodes from positive-octant parity sectors and
-    scatter directly into tree-order ``pot`` (zero intermediate ``u_box`` buffer).
+    scatter directly into tree-order ``pot``.
     """
+    ti_expr = "tgt_pos[b]" if has_box_indices else "b"
     rhs = (
-        "pot[tgt_gidx[ti, t]] + val"
+        f"pot[tgt_gidx[{ti_expr}, t]] + val"
         if accumulate
         else "val"
     )
+    args: list[Any] = [
+        lp.GlobalArg("y_oct", val_dtype, shape=("n_boxes", n_par * n_oct), offset=lp.auto),
+        lp.GlobalArg("node_oct_idx", np.int32, shape=(n_q,), offset=lp.auto),
+        lp.GlobalArg("node_par_signs", val_dtype, shape=(n_q, n_par), offset=lp.auto),
+        lp.GlobalArg(
+            "tgt_gidx",
+            np.int64,
+            shape=("n_tboxes" if has_box_indices else "n_boxes", n_q),
+            offset=lp.auto,
+        ),
+        lp.GlobalArg("pot", val_dtype, shape=("n_pts",), offset=lp.auto),
+        lp.ValueArg("n_boxes, n_tboxes, n_pts" if has_box_indices else "n_boxes, n_pts", np.int32),
+    ]
+    if has_box_indices:
+        args.append(lp.GlobalArg("tgt_pos", np.int32, shape=("n_boxes",), offset=lp.auto))
+
     knl = lp.make_kernel(
         [
-            f"{{[ti, t]: 0 <= ti < n_tboxes and 0 <= t < {n_q}}}",
+            f"{{[b, t]: 0 <= b < n_boxes and 0 <= t < {n_q}}}",
             f"{{[p]: 0 <= p < {n_par}}}",
         ],
         f"""
-        for ti, t
+        for b, t
             <> oi = node_oct_idx[t]
-            <> val = sum(p, node_par_signs[t, p] * y_oct[ti, p * {n_oct} + oi])
-            pot[tgt_gidx[ti, t]] = {rhs}
+            <> val = sum(p, node_par_signs[t, p] * y_oct[b, p * {n_oct} + oi])
+            pot[tgt_gidx[{ti_expr}, t]] = {rhs}
         end
         """,
-        [
-            lp.GlobalArg("y_oct", val_dtype, shape=("n_tboxes", n_par * n_oct), offset=lp.auto),
-            lp.GlobalArg("node_oct_idx", np.int32, shape=(n_q,), offset=lp.auto),
-            lp.GlobalArg("node_par_signs", val_dtype, shape=(n_q, n_par), offset=lp.auto),
-            lp.GlobalArg("tgt_gidx", np.int64, shape=("n_tboxes", n_q), offset=lp.auto),
-            lp.GlobalArg("pot", val_dtype, shape=("n_pts",), offset=lp.auto),
-            lp.ValueArg("n_tboxes, n_pts", np.int32),
-        ],
-        name=f"pde_octant_butterfly_scatter_{int(accumulate)}_{transform_kind}",
+        args,
+        name=f"pde_octant_bfly_{int(has_box_indices)}{int(accumulate)}_{transform_kind}",
         lang_version=(2018, 2),
-        assumptions="n_tboxes >= 1",
-        silenced_warnings=["write_race(insn)", "write_race(insn_1)"],
+        assumptions="n_boxes >= 1",
+        silenced_warnings=["write_race(insn)", "write_race(insn_1)", "write_race(insn_2)"],
     )
     if transform_kind == "gpu":
         knl = lp.split_iname(knl, "t", wg_size, outer_tag="g.0", inner_tag="l.0")
-        return lp.tag_inames(knl, {"ti": "g.1"})
-    return lp.tag_inames(knl, {"ti": "g.0"})
+        return lp.tag_inames(knl, {"b": "g.1"})
+    return lp.tag_inames(knl, {"b": "g.0"})
 
 
 def _make_compressed_list1_csr_kernel(
@@ -846,11 +1143,7 @@ def _make_compressed_list1_csr_kernel(
     wg_size: int,
 ) -> lp.TranslationUnit:
     """Zero-permutation compressed List 1 CSR kernel accumulating directly into
-    Sumpy's ``LinearPDEConformingVolumeTaylor`` harmonic basis ``u_H (n_tboxes, n_tgt)``.
-
-    Both GPU (coalesced across work-items ``h_i`` with ``__local`` source staging)
-    and CPU (unit-stride inner SIMD FMA over ``h``) read the same ``(n_cases, n_src, n_tgt)``
-    tensor ``T_cases_T``.
+    Sumpy's ``LinearPDEConformingVolumeTaylor`` basis ``u_H (n_tboxes, n_tgt)``.
     """
     common_args: list[Any] = [
         lp.GlobalArg("src_l2", val_dtype, shape=("n_active_boxes", n_src), offset=lp.auto),
@@ -947,7 +1240,6 @@ def _make_compressed_list1_csr_kernel(
         )
         return lp.tag_inames(knl, {"ti": "g.0", "lid": "l.0"})
 
-    # CPU transform: one work-item per target box, unit-stride SIMD FMA over h1
     disp_init = "disp_acc = 0 {id=init_disp}" if has_disp else ""
     disp_upd = (
         "disp_acc = disp_acc + box_disp_mass[sbox] {id=upd_disp, dep=init_disp}"
@@ -1041,28 +1333,28 @@ def _make_zero_flop_l2p_add_kernel(
     return lp.tag_inames(knl, {"b": "g.0"})
 
 
-def _make_gather_scale_tail_kernel(
+def _make_gather_scale_slice_kernel(
     val_dtype: np.dtype, transform_kind: str, wg_size: int
 ) -> lp.TranslationUnit:
-    """Gather and scale high-degree L2P tail coefficients on device (zero host copy)."""
+    """Gather and scale a contiguous slice of local-expansion coefficients on device."""
     knl = lp.make_kernel(
-        "{[b, k]: 0 <= b < n_lev_boxes and 0 <= k < n_tail}",
+        "{[b, k]: 0 <= b < n_lev_boxes and 0 <= k < n_slice}",
         """
         for b, k
             <> li = loc_idx[b]
-            tail_out[b, k] = tail_scale[k] * local_exps[li, tail_offset + k]
+            slice_out[b, k] = slice_scale[k] * local_exps[li, slice_offset + k]
         end
         """,
         [
             lp.GlobalArg("local_exps", val_dtype, shape=("n_loc_boxes", "n_loc_coeffs"), offset=lp.auto),
             lp.GlobalArg("loc_idx", np.int32, shape=("n_lev_boxes",), offset=lp.auto),
-            lp.GlobalArg("tail_scale", val_dtype, shape=("n_tail",), offset=lp.auto),
-            lp.GlobalArg("tail_out", val_dtype, shape=("n_lev_boxes", "n_tail"), offset=lp.auto),
-            lp.ValueArg("n_lev_boxes, n_loc_boxes, n_loc_coeffs, tail_offset, n_tail", np.int32),
+            lp.GlobalArg("slice_scale", val_dtype, shape=("n_slice",), offset=lp.auto),
+            lp.GlobalArg("slice_out", val_dtype, shape=("n_lev_boxes", "n_slice"), offset=lp.auto),
+            lp.ValueArg("n_lev_boxes, n_loc_boxes, n_loc_coeffs, slice_offset, n_slice", np.int32),
         ],
-        name=f"pde_gather_scale_tail_{transform_kind}",
+        name=f"pde_gather_scale_slice_{transform_kind}",
         lang_version=(2018, 2),
-        assumptions="n_lev_boxes >= 1 and n_tail >= 1",
+        assumptions="n_lev_boxes >= 1 and n_slice >= 1",
     )
     if transform_kind == "gpu":
         knl = lp.split_iname(knl, "k", wg_size, outer_tag="g.0", inner_tag="l.0")
@@ -1090,7 +1382,7 @@ class _ParitySparseMatrixDev:
 def _pack_parity_matrix(
     queue: cl.CommandQueue, mat: np.ndarray, *, tol: float = 1e-13
 ) -> _ParitySparseMatrixDev:
-    """Pack a parity-blocked matrix into device CSR, skipping exact zero blocks.
+    """Pack a real or complex parity-blocked matrix into device CSR.
 
     Uses per-column relative thresholding so high-degree Taylor columns whose
     entries scale as :math:`1/k!` are never erroneously dropped.
@@ -1100,21 +1392,21 @@ def _pack_parity_matrix(
         col_thresh = tol * np.max(np.abs(mat), axis=0)
     else:
         col_thresh = np.zeros(n_in, dtype=np.float64)
-    vals: list[float] = []
+    vals: list[Any] = []
     cols: list[int] = []
     starts = np.empty(n_out + 1, dtype=np.int32)
     starts[0] = 0
     for r in range(n_out):
         if tol == 0.0:
-            nz = np.flatnonzero(mat[r] != 0.0)
+            nz = np.flatnonzero(mat[r] != 0)
         else:
             nz = np.flatnonzero(np.abs(mat[r]) > col_thresh)
         for c in nz.tolist():
-            vals.append(float(mat[r, c]))
+            vals.append(mat[r, c])
             cols.append(int(c))
         starts[r + 1] = len(vals)
     if not vals:
-        vals = [0.0]
+        vals = [0]
         cols = [0]
     return _ParitySparseMatrixDev(
         n_out=n_out,
@@ -1127,17 +1419,38 @@ def _pack_parity_matrix(
 
 
 # ---------------------------------------------------------------------------
-# 5. PDEConformingBoxcodeEngine
+# 5. Per-target-kernel compiled state & PDEConformingBoxcodeEngine
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class _TargetKernelState:
+    """Precomputed compressed List 1, local u_p, and L2P operators for one target kernel."""
+
+    parsed: _ParsedPDEKernel
+    plan: List1CanonicalCSRPlan
+    n_comp_cases: int
+    T_cases_T_dev: cla.Array
+    pair_cid_dev: cla.Array
+    pair_scale_dev: cla.Array
+    disp_w_src_dev: cla.Array | None
+    disp_source_factor_dev: cla.Array | None
+    # Homogeneous (sigma == 0): single S_up_oct + per-box scale; Inhomogeneous: per active tgt level
+    S_up_oct_unit: _ParitySparseMatrixDev | None
+    tbox_up_scale_dev: cla.Array | None
+    S_up_oct_by_lev: dict[int, _ParitySparseMatrixDev]
+    # L2P per level:
+    # - if is_direct_add: u_H += h_scale * local_exps[:, :n_copy]
+    # - else (target derivative): u_H += D_pmat @ (slice_scale * local_exps[:, :n_copy])
+    # - plus optional tail_oct_pmat added to y_oct_h before butterfly scatter
+    l2p_by_lev: dict[int, dict[str, Any]]
 
 
 class PDEConformingBoxcodeEngine:
     """Self-contained leaf-stage accelerator attached to an ``FPNDSumpyExpansionWrangler``.
 
-    Holds the compressed List 1 tensor ``T_cases_T``, parity-blocked P2M matrices,
-    octant-folded ``S_up`` and ``V_H`` operators, and device-resident traversal
-    index caches.  Can be dropped onto any compatible scalar Laplace wrangler;
-    incompatibility is detected cleanly via :meth:`check_compatibility`.
+    Supports 2D and 3D scalar Laplace, Helmholtz, and Yukawa potentials,
+    including single- and multi-kernel axis target/source derivatives.
     """
 
     def __init__(self, wrangler: Any, config: PDEConformingConfig) -> None:
@@ -1145,7 +1458,7 @@ class PDEConformingBoxcodeEngine:
         self.config = config
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(wrangler.queue))
         self._setup_done = False
-        self._pending_h_accum: cla.Array | None = None
+        self._pending_h_accum: list[cla.Array] | None = None
         self._cached_src_raw: cla.Array | None = None
         self._cached_src_act: cla.Array | None = None
         self._p2m_level_starts_host: np.ndarray | None = None
@@ -1158,7 +1471,6 @@ class PDEConformingBoxcodeEngine:
         """Return ``(is_compatible, reason)`` for *wrangler*."""
         import sumpy.expansion.local as sel
         import sumpy.expansion.multipole as sem
-        from sumpy.kernel import LaplaceKernel
 
         tree = wrangler.tree
         dim = int(tree.dimensions)
@@ -1168,27 +1480,64 @@ class PDEConformingBoxcodeEngine:
         if q < 2:
             return False, f"quad_order={q} < 2"
         dtype = np.dtype(wrangler.dtype)
-        if dtype.kind != "f":
-            return False, f"non-real dtype={dtype}"
+        if dtype.kind not in ("f", "c"):
+            return False, f"unsupported dtype={dtype}"
         if int(getattr(wrangler, "potential_kind", 1)) != 1:
             return False, f"potential_kind={wrangler.potential_kind} != 1"
         if getattr(wrangler, "screened_mixed_split", False):
             return False, "screened_mixed_split is active"
-        if wrangler.source_extra_kwargs or wrangler.kernel_extra_kwargs:
-            return False, "extra source/kernel kwargs present"
+        if wrangler.source_extra_kwargs:
+            return False, "extra source kwargs present"
         if not getattr(tree, "sources_are_targets", False):
             return False, "tree.sources_are_targets is False"
 
         target_kernels = wrangler.tree_indep.target_kernels
-        if len(target_kernels) != 1 or type(target_kernels[0]) is not LaplaceKernel:
-            return False, "requires single scalar LaplaceKernel target"
+        if not target_kernels:
+            return False, "empty target_kernels"
 
+        kkw = wrangler.kernel_extra_kwargs or {}
+        parsed_tgts: list[_ParsedPDEKernel] = []
+        for knl in target_kernels:
+            pk = _parse_pde_kernel(knl, kkw)
+            if pk is None or pk.dim != dim:
+                return False, f"unsupported target kernel {knl!r}"
+            parsed_tgts.append(pk)
+
+        ref0 = parsed_tgts[0]
+        allowed_kkeys = {ref0.param_name} if ref0.param_name is not None else set()
+        if set(kkw.keys()) - allowed_kkeys:
+            return False, f"unsupported extra kernel kwargs {sorted(set(kkw.keys()) - allowed_kkeys)}"
+        for pk in parsed_tgts[1:]:
+            if pk.base_kernel != ref0.base_kernel or pk.sigma != ref0.sigma:
+                return False, "mixed base kernels across target_kernels"
+
+        # Require complex wrangler dtype whenever any target kernel or sigma is complex
+        needs_complex = (
+            (isinstance(ref0.sigma, complex) and ref0.sigma.imag != 0.0)
+            or any(k.is_complex_valued for k in target_kernels)
+        )
+        if needs_complex and dtype.kind != "c":
+            return False, f"complex kernel requires complex wrangler dtype, got {dtype}"
+
+        # Verify expansion_source_kernels matches single base kernel with axis derivatives only
         source_kernels = getattr(wrangler.tree_indep, "expansion_source_kernels", None)
+        if source_kernels is None or len(source_kernels) != 1:
+            return False, "requires single expansion source kernel"
+        parsed_src = _parse_pde_kernel(source_kernels[0], kkw)
         if (
-            source_kernels is not None
-            and (len(source_kernels) != 1 or type(source_kernels[0]) is not LaplaceKernel)
+            parsed_src is None
+            or parsed_src.base_kernel != ref0.base_kernel
+            or parsed_src.tgt_deriv_order != 0
         ):
-            return False, "requires single undifferentiated LaplaceKernel source"
+            return False, f"unsupported expansion source kernel {source_kernels[0]!r}"
+        src_axes_sorted = sorted(parsed_src.src_axes)
+        for pk in parsed_tgts:
+            if sorted(pk.src_axes) != src_axes_sorted:
+                return (
+                    False,
+                    f"source-derivative mismatch between target {pk.kernel!r} "
+                    f"and source {source_kernels[0]!r}",
+                )
 
         # Verify LinearPDEConformingVolumeTaylor expansions across all level orders
         for ord_val in sorted({int(o) for o in wrangler.level_orders}):
@@ -1205,131 +1554,299 @@ class PDEConformingBoxcodeEngine:
         if np.any((counts != 0) & (counts != n_q)):
             return False, "partially populated boxes detected"
 
-        # Verify List 1 scaling policy is supported by canonical/per-level Loopy plans
-        out_knl = target_kernels[0]
-        tables = wrangler.near_field_table[repr(out_knl)]
-        tbl0 = tables[0]
-        eval_dtype = _list1_eval_dtype(wrangler.dtype, out_knl)
-        symmetry_source_direction = _extract_symmetry_source_direction(
-            out_knl, wrangler.source_extra_kwargs, wrangler.queue
-        )
-        for tbl in tables:
-            tbl.symmetry_source_direction = symmetry_source_direction
-        cache_key = (
-            repr(out_knl),
-            tuple(int(np.asarray(tbl.data).ctypes.data) for tbl in tables),
-            tuple(int(np.asarray(tbl.data).size) for tbl in tables),
-            tuple(_table_data_fingerprint(tbl.data) for tbl in tables),
-            np.dtype(eval_dtype).str,
-            None
-            if symmetry_source_direction is None
-            else tuple(np.asarray(symmetry_source_direction, dtype=float).tolist()),
-        )
-        payload = wrangler._get_cached_nearfield_payload(
-            cache_key, wrangler.queue, tbl0, tables, eval_dtype
-        )
-        near_field = _get_list1_evaluator(
-            wrangler, out_knl, payload["table_data_shapes"], wrangler.list1_extra_kwargs
-        )
-        if _scaling_power_and_log_flag(near_field) is None:
-            return False, "unsupported custom List 1 scaling policy"
+        # For parameterized PDEs (Helmholtz/Yukawa), guard the Neumann-series radius
+        if ref0.sigma != 0.0:
+            box_levels = tree.box_levels.get(wrangler.queue)
+            active_mask = counts == n_q
+            if np.any(active_mask):
+                min_lev = int(np.min(box_levels[: len(counts)][active_mask]))
+                b_max = float(tree.root_extent) * (0.5**min_lev)
+                if abs(ref0.sigma) * (b_max * b_max) > 25.0:
+                    return (
+                        False,
+                        f"|sigma|*b_max^2={abs(ref0.sigma) * b_max**2:.2f} exceeds "
+                        "particular-solver convergence radius",
+                    )
+
+        # Verify List 1 scaling policy is supported for every target kernel
+        for pk, out_knl in zip(parsed_tgts, target_kernels, strict=True):
+            tables = wrangler.near_field_table[repr(out_knl)]
+            tbl0 = tables[0]
+            eval_dtype = _list1_eval_dtype(wrangler.dtype, out_knl)
+            symmetry_source_direction = _extract_symmetry_source_direction(
+                out_knl, wrangler.source_extra_kwargs, wrangler.queue
+            )
+            for tbl in tables:
+                tbl.symmetry_source_direction = symmetry_source_direction
+            cache_key = (
+                repr(out_knl),
+                tuple(int(np.asarray(tbl.data).ctypes.data) for tbl in tables),
+                tuple(int(np.asarray(tbl.data).size) for tbl in tables),
+                tuple(_table_data_fingerprint(tbl.data) for tbl in tables),
+                np.dtype(eval_dtype).str,
+                None
+                if symmetry_source_direction is None
+                else tuple(np.asarray(symmetry_source_direction, dtype=float).tolist()),
+            )
+            payload = wrangler._get_cached_nearfield_payload(
+                cache_key, wrangler.queue, tbl0, tables, eval_dtype
+            )
+            near_field = _get_list1_evaluator(
+                wrangler, out_knl, payload["table_data_shapes"], wrangler.list1_extra_kwargs
+            )
+            scaling_info = _scaling_power_and_log_flag(near_field)
+            if scaling_info is None:
+                return False, f"unsupported custom List 1 scaling policy for {out_knl!r}"
+            policy = near_field.get_kernel_scaling_policy("sbox")
+            if (
+                policy.mode == "homogeneous_scaling"
+                and scaling_info[0] != 2 - pk.total_deriv_order
+            ):
+                return (
+                    False,
+                    f"List 1 scaling power {scaling_info[0]} does not match "
+                    f"expected {2 - pk.total_deriv_order} for {out_knl!r}",
+                )
 
         return True, "ok"
+
+    def _probe_e2p(
+        self,
+        loc_exp,
+        out_knl,
+        pts_c_unit: np.ndarray,
+        b_ext: float,
+        rscale: float,
+        col_indices: list[int] | None = None,
+    ) -> np.ndarray:
+        """Probe Sumpy ``E2PFromSingleBox(loc_exp, [out_knl])`` on a box of extent *b_ext*."""
+        from sumpy.e2p import E2PFromSingleBox
+
+        actx = self.wrangler._actx
+        dim = int(self.wrangler.tree.dimensions)
+        n_q = pts_c_unit.shape[1]
+        n_loc = len(loc_exp)
+        if col_indices is None:
+            col_indices = list(range(n_loc))
+        n_cols = len(col_indices)
+        probe_dtype = np.complex128 if self.dtype.kind == "c" else np.float64
+        eye_mat = np.zeros((n_cols, n_loc), dtype=probe_dtype)
+        for row, col in enumerate(col_indices):
+            eye_mat[row, col] = 1.0
+
+        l2p_knl = E2PFromSingleBox(loc_exp, [out_knl])
+        pts_scaled = b_ext * pts_c_unit
+        tgt_tile = np.tile(pts_scaled, (1, n_cols))
+        starts = np.arange(n_cols + 1, dtype=np.int32) * n_q
+        kkw = self.wrangler.kernel_extra_kwargs or {}
+        pot_dev = l2p_knl(
+            actx,
+            centers=actx.from_numpy(np.zeros((dim, n_cols), dtype=np.float64)),
+            targets=obj_array_1d(
+                [actx.from_numpy(np.ascontiguousarray(tgt_tile[a])) for a in range(dim)]
+            ),
+            target_boxes=actx.from_numpy(np.arange(n_cols, dtype=np.int32)),
+            box_target_starts=actx.from_numpy(starts),
+            box_target_counts_nonchild=actx.from_numpy(np.full(n_cols, n_q, dtype=np.int32)),
+            src_expansions=actx.from_numpy(eye_mat),
+            rscale=float(rscale),
+            src_base_ibox=0,
+            **kkw,
+        )
+        if isinstance(pot_dev, (list, tuple)) or (
+            isinstance(pot_dev, np.ndarray) and pot_dev.dtype == object
+        ):
+            pot_dev = pot_dev[0]
+        return np.ascontiguousarray(actx.to_numpy(pot_dev).reshape(n_cols, n_q).T)
+
+    def _probe_p2m(
+        self,
+        mp_exp,
+        source_kernels: list[Any],
+        pts_c_unit: np.ndarray,
+        w_c_unit: np.ndarray,
+        V_src: np.ndarray,
+        b_ext: float,
+        rscale: float,
+    ) -> np.ndarray:
+        """Probe Sumpy ``P2EFromSingleBox(mp_exp, source_kernels)`` on a box of extent *b_ext*."""
+        from sumpy.p2e import P2EFromSingleBox
+
+        actx = self.wrangler._actx
+        dim = int(self.wrangler.tree.dimensions)
+        n_q, n_src = V_src.shape
+        p2m_knl = P2EFromSingleBox(mp_exp, source_kernels)
+        pts_scaled = b_ext * pts_c_unit
+        pts_tile = np.tile(pts_scaled, (1, n_src))
+        starts_p = np.arange(n_src + 1, dtype=np.int32) * n_q
+        str_dtype = np.complex128 if self.dtype.kind == "c" else np.float64
+        str_p = np.ascontiguousarray(
+            ((b_ext**dim) * w_c_unit[:, None] * V_src).T.ravel(), dtype=str_dtype
+        )
+        kkw = self.wrangler.kernel_extra_kwargs or {}
+        mp_dev = p2m_knl(
+            actx,
+            centers=actx.from_numpy(np.zeros((dim, n_src), dtype=np.float64)),
+            sources=actx.from_numpy(pts_tile),
+            source_boxes=actx.from_numpy(np.arange(n_src, dtype=np.int32)),
+            box_source_starts=actx.from_numpy(starts_p),
+            box_source_counts_nonchild=actx.from_numpy(np.full(n_src, n_q, dtype=np.int32)),
+            strengths=[actx.from_numpy(str_p)],
+            rscale=float(rscale),
+            nboxes=n_src,
+            tgt_base_ibox=0,
+            **kkw,
+        )
+        if isinstance(mp_dev, (list, tuple)) or (
+            isinstance(mp_dev, np.ndarray) and mp_dev.dtype == object
+        ):
+            mp_dev = mp_dev[0]
+        return np.ascontiguousarray(actx.to_numpy(mp_dev).T, dtype=self.dtype)
+
+    @staticmethod
+    def _build_equilibrated_projector(
+        V_H: np.ndarray, w_c_unit: np.ndarray, deg_H: int, q: int, dim: int
+    ) -> np.ndarray:
+        """Compute column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``."""
+        n_tgt_H = V_H.shape[1]
+        sw = np.sqrt(w_c_unit)
+        V_H_w = V_H * sw[:, None]
+        col_norms = np.linalg.norm(V_H_w, axis=0)
+        if float(np.min(col_norms)) <= 0.0:
+            raise ValueError(f"Basis H_{deg_H} has zero column on {q}^{dim} GL grid")
+        U_h, s_h, Vh_h = np.linalg.svd(V_H_w / col_norms[None, :], full_matrices=False)
+        if float(s_h[-1]) <= 1e-12 * float(s_h[0]):
+            raise ValueError(
+                f"PDE-conforming basis H_{deg_H} is rank-deficient on {q}^{dim} GL grid "
+                f"(cond={s_h[0] / max(s_h[-1], 1e-300):.2e}); reduce harm_deg."
+            )
+        P_H = ((Vh_h.conj().T / s_h[None, :]) / col_norms[:, None]) @ (
+            U_h.conj().T * sw[None, :]
+        )
+        err_eq = np.max(
+            np.abs((col_norms[:, None] * (P_H @ V_H - np.eye(n_tgt_H))) / col_norms[None, :])
+        )
+        if err_eq >= 1e-11:
+            raise RuntimeError(f"P_H equilibrated residual too large: {err_eq:.2e}")
+        return np.ascontiguousarray(P_H)
 
     def _ensure_setup(self) -> None:
         if self._setup_done:
             return
 
-        from sumpy.e2p import E2PFromSingleBox
-        from sumpy.p2e import P2EFromSingleBox
         import sumpy.expansion.local as sel
 
         w = self.wrangler
         cfg = self.config
         queue = w.queue
-        actx = w._actx
         tree = w.tree
         trav = w.traversal
         dim = int(tree.dimensions)
         q = int(w.quad_order)
         n_q = q**dim
         dtype = np.dtype(w.dtype)
+        self.dtype = dtype
 
-        out_knl = w.tree_indep.target_kernels[0]
-        kname = repr(out_knl)
-        tables = w.near_field_table[kname]
-        tbl0 = tables[0]
-        table_ext = float(tbl0.source_box_extent)
-        table_start_lev = int(round(math.log2(float(tree.root_extent) / table_ext)))
+        kkw = w.kernel_extra_kwargs or {}
+        target_kernels = list(w.tree_indep.target_kernels)
+        parsed_tgts = [_parse_pde_kernel(k, kkw) for k in target_kernels]
+        assert all(p is not None for p in parsed_tgts)
+        parsed_tgts_nn: list[_ParsedPDEKernel] = [p for p in parsed_tgts if p is not None]
+        ref0 = parsed_tgts_nn[0]
+        base_knl = ref0.base_kernel
+        sigma = ref0.sigma
+        is_homogeneous = sigma == 0.0
 
-        # Reuse volumential's standard near-field payload & canonical Loopy CSR plan
-        symmetry_source_direction = _extract_symmetry_source_direction(
-            out_knl, w.source_extra_kwargs, queue
-        )
-        for tbl in tables:
-            tbl.symmetry_source_direction = symmetry_source_direction
-        eval_dtype = _list1_eval_dtype(w.dtype, out_knl)
-        cache_key = (
-            repr(out_knl),
-            tuple(int(np.asarray(tbl.data).ctypes.data) for tbl in tables),
-            tuple(int(np.asarray(tbl.data).size) for tbl in tables),
-            tuple(_table_data_fingerprint(tbl.data) for tbl in tables),
-            np.dtype(eval_dtype).str,
-            None
-            if symmetry_source_direction is None
-            else tuple(np.asarray(symmetry_source_direction, dtype=float).tolist()),
-        )
-        payload = w._get_cached_nearfield_payload(
-            cache_key, queue, tbl0, tables, eval_dtype
-        )
-        near_field = _get_list1_evaluator(
-            w, out_knl, payload["table_data_shapes"], w.list1_extra_kwargs
-        )
-        scaling_info = _scaling_power_and_log_flag(near_field)
-        if scaling_info is None:
-            raise RuntimeError(
-                "PDEConformingBoxcodeEngine requires canonical or per-level scaling policy"
-            )
-        scaling_power, has_log_disp = scaling_info
-        policy = near_field.get_kernel_scaling_policy("sbox")
-        near_field._check_single_table_source_levels(
-            queue, trav.neighbor_source_boxes_lists, tree.box_levels, table_start_lev
-        )
-        orbit_data = payload["get_grouped_orbit_matrices"]()
-        particle_local_ids = _compute_box_local_ids(queue, tree, tbl0.n_q_points)
+        source_kernels = list(w.tree_indep.expansion_source_kernels)
+        parsed_src = _parse_pde_kernel(source_kernels[0], kkw)
+        assert parsed_src is not None
 
+        # Gather per-kernel near-field payloads & canonical List 1 CSR plans
         aligned_nboxes = int(tree.box_centers.shape[1])
         counts_host = np.zeros(aligned_nboxes, dtype=np.int32)
         counts_host[: len(tree.box_target_counts_nonchild)] = (
             tree.box_target_counts_nonchild.get(queue)
         )
+        box_centers_host = tree.box_centers.get(queue)
+        box_levels_host = tree.box_levels.get(queue).astype(np.int32)
+        box_starts_tgt_host = tree.box_target_starts.get(queue)
+        box_starts_src_host = tree.box_source_starts.get(queue)
+        trav_tboxes_host = trav.target_boxes.get(queue)
+        trav_nstarts_host = trav.neighbor_source_boxes_starts.get(queue)
+        trav_nlists_host = trav.neighbor_source_boxes_lists.get(queue)
+        particle_local_ids_host = _compute_box_local_ids(queue, tree, n_q).get(queue)
 
-        plan = build_list1_loopy_plan(
-            queue=queue,
-            orbit_data=orbit_data,
-            box_centers=tree.box_centers.get(queue),
-            box_levels=tree.box_levels.get(queue),
-            box_target_starts=tree.box_target_starts.get(queue),
-            box_target_counts=counts_host,
-            particle_local_ids=particle_local_ids.get(queue),
-            target_boxes=trav.target_boxes.get(queue),
-            neighbor_source_boxes_starts=trav.neighbor_source_boxes_starts.get(queue),
-            neighbor_source_boxes_lists=trav.neighbor_source_boxes_lists.get(queue),
-            root_extent=float(tree.root_extent),
-            table_root_extent=float(table_ext),
-            table_starting_level=int(table_start_lev),
-            case_encoding_bias=float(near_field.extra_kwargs["case_encoding_bias"]),
-            scaling_power=scaling_power,
-            has_log_disp=has_log_disp,
-            per_level_tables=(policy.mode == "per_level_tables"),
-            potential_kind=int(w.potential_kind),
-        )
-        if plan is None:
-            raise RuntimeError("PDEConformingBoxcodeEngine requires fully populated q^d boxes")
+        per_knl_raw: list[tuple[list[Any], Any, Any, List1CanonicalCSRPlan, bool]] = []
+        for out_knl in target_kernels:
+            tables = w.near_field_table[repr(out_knl)]
+            tbl0 = tables[0]
+            table_ext = float(tbl0.source_box_extent)
+            table_start_lev = int(round(math.log2(float(tree.root_extent) / table_ext)))
+            eval_dtype = _list1_eval_dtype(w.dtype, out_knl)
+            symmetry_source_direction = _extract_symmetry_source_direction(
+                out_knl, w.source_extra_kwargs, queue
+            )
+            for tbl in tables:
+                tbl.symmetry_source_direction = symmetry_source_direction
+            cache_key = (
+                repr(out_knl),
+                tuple(int(np.asarray(tbl.data).ctypes.data) for tbl in tables),
+                tuple(int(np.asarray(tbl.data).size) for tbl in tables),
+                tuple(_table_data_fingerprint(tbl.data) for tbl in tables),
+                np.dtype(eval_dtype).str,
+                None
+                if symmetry_source_direction is None
+                else tuple(np.asarray(symmetry_source_direction, dtype=float).tolist()),
+            )
+            payload = w._get_cached_nearfield_payload(
+                cache_key, queue, tbl0, tables, eval_dtype
+            )
+            near_field = _get_list1_evaluator(
+                w, out_knl, payload["table_data_shapes"], w.list1_extra_kwargs
+            )
+            scaling_info = _scaling_power_and_log_flag(near_field)
+            if scaling_info is None:
+                raise RuntimeError(
+                    f"PDEConformingBoxcodeEngine requires supported scaling policy for {out_knl!r}"
+                )
+            scaling_power, has_log_disp = scaling_info
+            policy = near_field.get_kernel_scaling_policy("sbox")
+            near_field._check_single_table_source_levels(
+                queue, trav.neighbor_source_boxes_lists, tree.box_levels, table_start_lev
+            )
+            orbit_data = payload["get_grouped_orbit_matrices"]()
+            plan = build_list1_loopy_plan(
+                queue=queue,
+                orbit_data=orbit_data,
+                box_centers=box_centers_host,
+                box_levels=box_levels_host,
+                box_target_starts=box_starts_tgt_host,
+                box_target_counts=counts_host,
+                particle_local_ids=particle_local_ids_host,
+                target_boxes=trav_tboxes_host,
+                neighbor_source_boxes_starts=trav_nstarts_host,
+                neighbor_source_boxes_lists=trav_nlists_host,
+                root_extent=float(tree.root_extent),
+                table_root_extent=float(table_ext),
+                table_starting_level=int(table_start_lev),
+                case_encoding_bias=float(near_field.extra_kwargs["case_encoding_bias"]),
+                scaling_power=scaling_power,
+                has_log_disp=has_log_disp,
+                per_level_tables=(policy.mode == "per_level_tables"),
+                potential_kind=int(w.potential_kind),
+            )
+            if plan is None:
+                raise RuntimeError("PDEConformingBoxcodeEngine requires fully populated q^d boxes")
+            per_knl_raw.append(
+                (tables, orbit_data, policy, plan, policy.mode == "per_level_tables")
+            )
 
-        # Match tbl0.q_points (in [0, table_ext]^d) to C-order unit GL grid in [-1/2, 1/2]^d
+        # Reference geometry (box_gather_idx & target_gather_idx are identical across target kernels)
+        tables0, _, _, plan0, _ = per_knl_raw[0]
+        tbl0_ref = tables0[0]
+        table_ext0 = float(tbl0_ref.source_box_extent)
         xi_1d, w_1d, _, C_gl_to_cheb_1d = _build_1d_gl_to_cheb(q)
-        pts_tbl_unit = np.asarray(tbl0.q_points, dtype=np.float64).T / table_ext - 0.5
+        pts_tbl_unit = np.asarray(tbl0_ref.q_points, dtype=np.float64).T / table_ext0 - 0.5
         strides = np.array([q ** (dim - 1 - a) for a in range(dim)], dtype=np.int64)
         tbl_to_c = np.zeros(n_q, dtype=np.int64)
         for ax in range(dim):
@@ -1340,10 +1857,12 @@ class PDEConformingBoxcodeEngine:
         c_to_tbl = np.empty(n_q, dtype=np.int64)
         c_to_tbl[tbl_to_c] = np.arange(n_q, dtype=np.int64)
 
-        box_gidx_tbl = plan.box_gather_idx_dev.get(queue=queue)
-        tgt_gidx_tbl = plan.target_gather_idx_dev.get(queue=queue)
-        box_gidx_c = np.ascontiguousarray(box_gidx_tbl[:, c_to_tbl], dtype=np.int64)
-        tgt_gidx_c = np.ascontiguousarray(tgt_gidx_tbl[:, c_to_tbl], dtype=np.int64)
+        box_gidx_c = np.ascontiguousarray(
+            plan0.box_gather_idx_dev.get(queue=queue)[:, c_to_tbl], dtype=np.int64
+        )
+        tgt_gidx_c = np.ascontiguousarray(
+            plan0.target_gather_idx_dev.get(queue=queue)[:, c_to_tbl], dtype=np.int64
+        )
 
         grids = np.meshgrid(*([xi_1d] * dim), indexing="ij")
         pts_c_unit = np.stack([g.ravel() for g in grids], axis=0)
@@ -1352,263 +1871,555 @@ class PDEConformingBoxcodeEngine:
             w_c_unit = np.multiply.outer(w_c_unit, w_1d)
         w_c_unit = w_c_unit.ravel()
 
-        # Octant even/odd butterfly metadata for 2^d-way modal-to-nodal decode
+        # Map tree box ids -> compact active_idx / tgt_pos and discover active levels
+        n_boxes_total = int(box_levels_host.size)
+        counts_nc = tree.box_target_counts_nonchild.get(queue=queue)
+        box_to_active = np.full(n_boxes_total, -1, dtype=np.int32)
+        box_to_tgt_pos = np.full(n_boxes_total, -1, dtype=np.int32)
+        min_pid_to_active = {
+            int(np.min(box_gidx_c[i])): i for i in range(plan0.n_active_boxes)
+        }
+        min_pid_to_tgt_pos = {
+            int(np.min(tgt_gidx_c[i])): i for i in range(plan0.n_tboxes)
+        }
+        for bid in range(n_boxes_total):
+            if int(counts_nc[bid]) == n_q:
+                ai = min_pid_to_active.get(int(box_starts_src_host[bid]), -1)
+                if ai >= 0:
+                    box_to_active[bid] = ai
+                tp = min_pid_to_tgt_pos.get(int(box_starts_tgt_host[bid]), -1)
+                if tp >= 0:
+                    box_to_tgt_pos[bid] = tp
+
+        tbox_levels = np.empty(plan0.n_tboxes, dtype=np.int32)
+        tbox_active_idx = np.empty(plan0.n_tboxes, dtype=np.int32)
+        for bid in range(n_boxes_total):
+            tp = int(box_to_tgt_pos[bid])
+            if tp >= 0:
+                tbox_levels[tp] = int(box_levels_host[bid])
+                tbox_active_idx[tp] = int(box_to_active[bid])
+        tbox_ext = float(tree.root_extent) * (0.5 ** tbox_levels.astype(np.float64))
+
+        active_src_levels = sorted({
+            int(box_levels_host[bid])
+            for bid in range(n_boxes_total)
+            if int(box_to_active[bid]) >= 0
+        })
+        active_tgt_levels = sorted({int(lv) for lv in tbox_levels.tolist()})
+
+        # Per-level target-box index subsets (used for inhomogeneous u_p & decode)
+        tgt_pos_by_lev_dev: dict[int, cla.Array] = {}
+        tgt_act_by_lev_dev: dict[int, cla.Array] = {}
+        for lv in active_tgt_levels:
+            pos_lv = np.flatnonzero(tbox_levels == lv).astype(np.int32)
+            tgt_pos_by_lev_dev[lv] = cla.to_device(queue, np.ascontiguousarray(pos_lv))
+            tgt_act_by_lev_dev[lv] = cla.to_device(
+                queue, np.ascontiguousarray(tbox_active_idx[pos_lv], dtype=np.int32)
+            )
+
         oct_meta = _build_octant_butterfly_meta(queue, dim, q, dtype)
 
-        # Source modal basis + optional oblique muted-bubble elimination
+        # Source Chebyshev modal basis + optional oblique muted-bubble stripping.
+        # For inhomogeneous multi-level trees, skip muted stripping so all source
+        # levels share a single active modal basis.
         modes_src = select_chebyshev_mode_indices(dim, q, cfg.source_truncation)
         mode_flat_idx = np.array(
             [sum(m[a] * int(strides[a]) for a in range(dim)) for m in modes_src],
             dtype=np.int32,
         )
         n_src_raw = len(modes_src)
-        if cfg.strip_muted:
-            P_act, R_act, P_mut, U_mut = _strip_muted_bubbles_basis(dim, modes_src, pts_c_unit)
+        src_raw_par = [_mode_parity(m) for m in modes_src]
+        all_deriv_alphas = list(dict.fromkeys([pk.total_deriv_alpha for pk in parsed_tgts_nn]))
+
+        use_strip = bool(cfg.strip_muted) and (is_homogeneous or len(active_src_levels) <= 1)
+        if use_strip:
+            if is_homogeneous:
+                strip_sigma_hat: float | complex = 0.0
+            else:
+                b_single = float(tree.root_extent) * (0.5 ** active_src_levels[0])
+                strip_sigma_hat = (b_single * b_single) * sigma
+            P_act, R_act, P_mut, U_mut_by_alpha = _strip_muted_bubbles_basis(
+                dim,
+                modes_src,
+                pts_c_unit,
+                sigma_hat=strip_sigma_hat,
+                deriv_alphas=all_deriv_alphas,
+            )
         else:
             eye_s = np.eye(n_src_raw, dtype=np.float64)
             P_act, R_act = eye_s, eye_s
             P_mut = np.zeros((0, n_src_raw), dtype=np.float64)
-            U_mut = np.zeros((n_q, 0), dtype=np.float64)
+            U_mut_by_alpha = {
+                a: np.zeros((n_q, 0), dtype=np.float64) for a in all_deriv_alphas
+            }
         n_src = R_act.shape[1]
 
         V_axes = [chebvander(2.0 * pts_c_unit[a], q - 1) for a in range(dim)]
         V_src_raw = np.column_stack(
             [np.prod([V_axes[a][:, m[a]] for a in range(dim)], axis=0) for m in modes_src]
         )
-        V_src = np.ascontiguousarray(V_src_raw @ R_act, dtype=np.float64)
+        V_src = np.ascontiguousarray(V_src_raw @ R_act)
 
-        # Local particular solution S_up_raw (exact O_h-symmetric on active + Phi^2 w on muted)
-        S_up_oh = _build_exact_oh_symmetric_particular_solver_cheb(dim, modes_src, pts_c_unit)
-        S_up_act = np.ascontiguousarray(S_up_oh @ R_act, dtype=np.float64)
-        if P_mut.shape[0] > 0:
-            S_up_raw = np.ascontiguousarray(S_up_act @ P_act + U_mut @ P_mut, dtype=np.float64)
-        else:
-            S_up_raw = S_up_act
-
-        src_raw_par = [_mode_parity(m) for m in modes_src]
-        S_up_oct = _fold_modal_to_octant_matrix(S_up_raw, src_raw_par, oct_meta)
-
-        # Probe Sumpy's exact LinearPDEConformingVolumeTaylor H_{deg_H} basis.
-        # Unaliased GL rank bound: H_{q+1} for q >= 4, H_3 for q == 3, H_1 for q == 2.
+        # Build Sumpy's undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
         default_hd = q + 1 if q >= 4 else (3 if q == 3 else 1)
         deg_H = default_hd if cfg.harm_deg is None else int(cfg.harm_deg)
-        loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(out_knl, deg_H)
+        loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(base_knl, deg_H)
         n_tgt_H = len(loc_H)
         if n_tgt_H > n_q:
             raise ValueError(
-                f"Harmonic basis H_{deg_H} has {n_tgt_H} modes, exceeding {q}^{dim}={n_q} "
-                "Gauss-Legendre nodes; reduce harm_deg."
+                f"PDE-conforming basis H_{deg_H} has {n_tgt_H} modes, exceeding "
+                f"{q}^{dim}={n_q} Gauss-Legendre nodes; reduce harm_deg."
             )
         h_ids = list(loc_H.get_coefficient_identifiers())
         h_par = [_mode_parity(mi) for mi in h_ids]
-        l2p_H_knl = E2PFromSingleBox(loc_H, [out_knl])
-        eye_H = np.eye(n_tgt_H, dtype=np.float64)
-        tgt_tile = np.tile(pts_c_unit, (1, n_tgt_H))
-        h_starts = np.arange(n_tgt_H + 1, dtype=np.int32) * n_q
-        pot_H_dev = l2p_H_knl(
-            actx,
-            centers=actx.from_numpy(np.zeros((dim, n_tgt_H), dtype=np.float64)),
-            targets=obj_array_1d(
-                [actx.from_numpy(np.ascontiguousarray(tgt_tile[a])) for a in range(dim)]
-            ),
-            target_boxes=actx.from_numpy(np.arange(n_tgt_H, dtype=np.int32)),
-            box_target_starts=actx.from_numpy(h_starts),
-            box_target_counts_nonchild=actx.from_numpy(np.full(n_tgt_H, n_q, dtype=np.int32)),
-            src_expansions=actx.from_numpy(eye_H),
-            rscale=1.0,
-            src_base_ibox=0,
-        )
-        if isinstance(pot_H_dev, (list, tuple)) or (
-            isinstance(pot_H_dev, np.ndarray) and pot_H_dev.dtype == object
-        ):
-            pot_H_dev = pot_H_dev[0]
-        V_H = np.ascontiguousarray(
-            actx.to_numpy(pot_H_dev).reshape(n_tgt_H, n_q).T, dtype=np.float64
-        )
-        V_H_oct = _fold_modal_to_octant_matrix(V_H, h_par, oct_meta)
+        loc_H_use_rscale = bool(getattr(loc_H, "use_rscale", True))
 
-        # Column-equilibrated weighted least-squares projector P_H onto span(V_H)
-        sw = np.sqrt(w_c_unit)
-        V_H_w = V_H * sw[:, None]
-        col_norms = np.linalg.norm(V_H_w, axis=0)
-        U_h, s_h, Vt_h = np.linalg.svd(V_H_w / col_norms[None, :], full_matrices=False)
-        if float(s_h[-1]) <= 1e-12 * float(s_h[0]):
-            raise ValueError(
-                f"Harmonic basis H_{deg_H} is rank-deficient on {q}^{dim} GL grid "
-                f"(cond={s_h[0] / max(s_h[-1], 1e-300):.2e}); reduce harm_deg."
+        V_H_base_unit: np.ndarray | None = None
+        P_H_base_unit: np.ndarray | None = None
+        V_H_oct_unit_dev: _ParitySparseMatrixDev | None = None
+        V_H_base_by_lev: dict[int, np.ndarray] = {}
+        P_H_base_by_lev: dict[int, np.ndarray] = {}
+        V_H_oct_by_lev_dev: dict[int, _ParitySparseMatrixDev] = {}
+
+        if is_homogeneous:
+            V_H_base_unit = self._probe_e2p(loc_H, base_knl, pts_c_unit, 1.0, 1.0)
+            P_H_base_unit = self._build_equilibrated_projector(
+                V_H_base_unit, w_c_unit, deg_H, q, dim
             )
-        P_H = ((Vt_h.T / s_h[None, :]) / col_norms[:, None]) @ (U_h.T * sw[None, :])
-        err_eq = np.max(
-            np.abs((col_norms[:, None] * (P_H @ V_H - np.eye(n_tgt_H))) / col_norms[None, :])
-        )
-        if err_eq >= 1e-11:
-            raise RuntimeError(f"P_H equilibrated residual too large: {err_eq:.2e}")
-
-        # Compress only the active List 1 cases in this traversal
-        pair_case_host = plan.pair_case_dev.get(queue=queue)
-        pair_mat_host = plan.pair_mat_id_dev.get(queue=queue)
-        pair_scale_host = plan.pair_scale_dev.get(queue=queue)
-        n_orbits = int(orbit_data.canonical_matrices.shape[1])
-
-        if plan.n_pairs > 0:
-            pair_tlev = pair_mat_host // n_orbits
-            unique_keys = sorted(
-                {(int(tl), int(c)) for tl, c in zip(pair_tlev, pair_case_host, strict=True)}
-            )
+            V_H_oct = _fold_modal_to_octant_matrix(V_H_base_unit, h_par, oct_meta)
+            V_H_oct_unit_dev = _pack_parity_matrix(queue, V_H_oct.astype(dtype), tol=0.0)
         else:
-            unique_keys = [(0, 0)]
-        key_to_cid = {k: i for i, k in enumerate(unique_keys)}
-        n_comp_cases = len(unique_keys)
-        T_cases = np.empty((n_comp_cases, n_tgt_H, n_src), dtype=dtype)
+            for lv in active_tgt_levels:
+                b_l = float(tree.root_extent) * (0.5**lv)
+                ord_lv = int(w.level_orders[lv])
+                loc_lv_exp = w.tree_indep.local_expansion(ord_lv)
+                use_rs = bool(getattr(loc_lv_exp, "use_rscale", loc_H_use_rscale))
+                rs_l = float(w.level_to_rscale(lv)) if use_rs else 1.0
+                if ord_lv >= deg_H:
+                    # Probe the prefix of loc_lv_exp itself so zero-flop L2P
+                    # matches Sumpy's Taylor truncation order ord_lv identically.
+                    V_lv = self._probe_e2p(
+                        loc_lv_exp,
+                        base_knl,
+                        pts_c_unit,
+                        b_l,
+                        rs_l,
+                        col_indices=list(range(n_tgt_H)),
+                    )
+                else:
+                    loc_H_lv = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+                        base_knl, deg_H, use_rscale=use_rs
+                    )
+                    V_lv = self._probe_e2p(loc_H_lv, base_knl, pts_c_unit, b_l, rs_l)
+                P_lv = self._build_equilibrated_projector(V_lv, w_c_unit, deg_H, q, dim)
+                V_H_base_by_lev[lv] = V_lv
+                P_H_base_by_lev[lv] = P_lv
+                V_lv_oct = _fold_modal_to_octant_matrix(V_lv, h_par, oct_meta)
+                V_H_oct_by_lev_dev[lv] = _pack_parity_matrix(
+                    queue, V_lv_oct.astype(dtype), tol=0.0
+                )
 
-        self_cids = {
-            cid
-            for cid, cv in enumerate(tbl0.interaction_case_vecs)
-            if all(int(v) == 0 for v in cv)
-        }
-        for idx_k, (tlev, cid) in enumerate(unique_keys):
-            oid = int(orbit_data.case_to_orbit[cid])
-            fwd = orbit_data.case_fwd_perm[cid]
-            Mc = orbit_data.canonical_matrices[tlev, oid]
-            M_tbl = Mc[np.ix_(fwd, fwd)].T
-            M_c = M_tbl[np.ix_(c_to_tbl, c_to_tbl)]
-            M_on_src = M_c @ V_src
-            if cid in self_cids:
-                tbl_lev_ext = float(tables[tlev].source_box_extent)
-                M_on_src = M_on_src - (tbl_lev_ext * tbl_lev_ext) * S_up_act
-            T_cases[idx_k] = (P_H @ M_on_src).astype(dtype, copy=False)
-
-        if plan.n_pairs > 0:
-            pair_comp_cid = np.array(
-                [
-                    key_to_cid[(int(tl), int(c))]
-                    for tl, c in zip(pair_tlev, pair_case_host, strict=True)
-                ],
-                dtype=np.int32,
+        # Build local particular solutions u_p (and derivatives) for unit box or per active level
+        S_up_unit_by_alpha: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
+        S_up_lev_by_alpha: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray]] = {}
+        if is_homogeneous:
+            up_map = _build_particular_solver_derivatives(
+                dim, modes_src, pts_c_unit, sigma_hat=0.0, deriv_alphas=all_deriv_alphas
             )
+            for d_alpha, S_oh in up_map.items():
+                S_act = np.ascontiguousarray(S_oh @ R_act)
+                if P_mut.shape[0] > 0:
+                    S_raw = np.ascontiguousarray(
+                        S_act @ P_act + U_mut_by_alpha[d_alpha] @ P_mut
+                    )
+                else:
+                    S_raw = S_act
+                S_up_unit_by_alpha[d_alpha] = (S_act, S_raw)
         else:
-            pair_comp_cid = np.zeros(1, dtype=np.int32)
+            for lv in active_tgt_levels:
+                b_l = float(tree.root_extent) * (0.5**lv)
+                s_hat = (b_l * b_l) * sigma
+                up_map = _build_particular_solver_derivatives(
+                    dim, modes_src, pts_c_unit, sigma_hat=s_hat, deriv_alphas=all_deriv_alphas
+                )
+                for d_alpha, S_oh in up_map.items():
+                    S_act = np.ascontiguousarray(S_oh @ R_act)
+                    if P_mut.shape[0] > 0:
+                        S_raw = np.ascontiguousarray(
+                            S_act @ P_act + U_mut_by_alpha[d_alpha] @ P_mut
+                        )
+                    else:
+                        S_raw = S_act
+                    S_up_lev_by_alpha[(lv, d_alpha)] = (S_act, S_raw)
 
-        # Probe Sumpy P2M & L2P tail once per distinct FMM order at unit scale
+        # Probe P2M: once per distinct order (homogeneous) or per active source level (inhomogeneous)
         self._p2m_by_order: dict[int, tuple[_ParitySparseMatrixDev, np.ndarray, bool]] = {}
-        self._l2p_tail_by_order: dict[
-            int, tuple[int, _ParitySparseMatrixDev | None, np.ndarray, bool]
-        ] = {}
-        for ord_val in sorted({int(o) for o in w.level_orders}):
-            mp_exp = w.tree_indep.multipole_expansion(ord_val)
-            mp_use_rscale = bool(getattr(mp_exp, "use_rscale", True))
-            mp_degs = np.array(
-                [sum(mi) for mi in mp_exp.get_coefficient_identifiers()], dtype=np.int32
-            )
-            p2m_knl = P2EFromSingleBox(mp_exp, [out_knl])
-            pts_tile = np.tile(pts_c_unit, (1, n_src))
-            starts_p = np.arange(n_src + 1, dtype=np.int32) * n_q
-            str_p = (w_c_unit[:, None] * V_src).T.ravel()
-            mp_dev = p2m_knl(
-                actx,
-                centers=actx.from_numpy(np.zeros((dim, n_src), dtype=np.float64)),
-                sources=actx.from_numpy(pts_tile),
-                source_boxes=actx.from_numpy(np.arange(n_src, dtype=np.int32)),
-                box_source_starts=actx.from_numpy(starts_p),
-                box_source_counts_nonchild=actx.from_numpy(np.full(n_src, n_q, dtype=np.int32)),
-                strengths=[actx.from_numpy(np.ascontiguousarray(str_p))],
-                rscale=1.0,
-                nboxes=n_src,
-                tgt_base_ibox=0,
-            )
-            if isinstance(mp_dev, (list, tuple)) or (
-                isinstance(mp_dev, np.ndarray) and mp_dev.dtype == object
-            ):
-                mp_dev = mp_dev[0]
-            M_p2m_ref = np.ascontiguousarray(actx.to_numpy(mp_dev).T, dtype=dtype)
-            self._p2m_by_order[ord_val] = (
-                _pack_parity_matrix(queue, M_p2m_ref),
-                mp_degs,
-                mp_use_rscale,
-            )
-
-            loc_exp = w.tree_indep.local_expansion(ord_val)
-            loc_use_rscale = bool(getattr(loc_exp, "use_rscale", True))
-            loc_ids = list(loc_exp.get_coefficient_identifiers())
-            n_loc = len(loc_ids)
-            loc_degs = np.array([sum(mi) for mi in loc_ids], dtype=np.int32)
-            n_copy = min(n_loc, n_tgt_H)
-            if loc_ids[:n_copy] != h_ids[:n_copy]:
-                raise RuntimeError(
-                    "Sumpy local expansion prefix does not match LinearPDEConforming basis"
+        self._p2m_by_lev: dict[int, _ParitySparseMatrixDev] = {}
+        if is_homogeneous:
+            for ord_val in sorted({int(o) for o in w.level_orders}):
+                mp_exp = w.tree_indep.multipole_expansion(ord_val)
+                mp_use_rscale = bool(getattr(mp_exp, "use_rscale", True))
+                mp_degs = np.array(
+                    [sum(mi) for mi in mp_exp.get_coefficient_identifiers()], dtype=np.int32
                 )
-            tail_oct_dev = None
-            if (not cfg.truncate_l2p) and n_loc > n_tgt_H:
-                n_tail = n_loc - n_tgt_H
-                l2p_full_knl = E2PFromSingleBox(loc_exp, [out_knl])
-                eye_tail = np.zeros((n_tail, n_loc), dtype=np.float64)
-                for k in range(n_tail):
-                    eye_tail[k, n_tgt_H + k] = 1.0
-                t_tile = np.tile(pts_c_unit, (1, n_tail))
-                ts_tail = np.arange(n_tail + 1, dtype=np.int32) * n_q
-                pt_dev = l2p_full_knl(
-                    actx,
-                    centers=actx.from_numpy(np.zeros((dim, n_tail), dtype=np.float64)),
-                    targets=obj_array_1d(
-                        [actx.from_numpy(np.ascontiguousarray(t_tile[a])) for a in range(dim)]
-                    ),
-                    target_boxes=actx.from_numpy(np.arange(n_tail, dtype=np.int32)),
-                    box_target_starts=actx.from_numpy(ts_tail),
-                    box_target_counts_nonchild=actx.from_numpy(
-                        np.full(n_tail, n_q, dtype=np.int32)
-                    ),
-                    src_expansions=actx.from_numpy(eye_tail),
-                    rscale=1.0,
-                    src_base_ibox=0,
+                M_p2m_ref = self._probe_p2m(
+                    mp_exp, source_kernels, pts_c_unit, w_c_unit, V_src, 1.0, 1.0
                 )
-                if isinstance(pt_dev, (list, tuple)) or (
-                    isinstance(pt_dev, np.ndarray) and pt_dev.dtype == object
-                ):
-                    pt_dev = pt_dev[0]
-                M_tail = np.ascontiguousarray(
-                    actx.to_numpy(pt_dev).reshape(n_tail, n_q).T, dtype=np.float64
+                self._p2m_by_order[ord_val] = (
+                    _pack_parity_matrix(queue, M_p2m_ref),
+                    mp_degs,
+                    mp_use_rscale,
                 )
-                tail_par = [_mode_parity(mi) for mi in loc_ids[n_tgt_H:]]
-                M_tail_oct = _fold_modal_to_octant_matrix(M_tail, tail_par, oct_meta)
-                tail_oct_dev = _pack_parity_matrix(queue, M_tail_oct.astype(dtype), tol=0.0)
-            self._l2p_tail_by_order[ord_val] = (
-                n_copy,
-                tail_oct_dev,
-                loc_degs,
-                loc_use_rscale,
+        else:
+            for lv in active_src_levels:
+                ord_lv = int(w.level_orders[lv])
+                mp_exp = w.tree_indep.multipole_expansion(ord_lv)
+                mp_use_rscale = bool(getattr(mp_exp, "use_rscale", True))
+                b_l = float(tree.root_extent) * (0.5**lv)
+                rs_l = float(w.level_to_rscale(lv)) if mp_use_rscale else 1.0
+                M_p2m_lv = self._probe_p2m(
+                    mp_exp, source_kernels, pts_c_unit, w_c_unit, V_src, b_l, rs_l
+                )
+                self._p2m_by_lev[lv] = _pack_parity_matrix(queue, M_p2m_lv)
+
+        # Precompute compressed List 1, S_up, and L2P operators for EVERY target kernel
+        target_states: list[_TargetKernelState] = []
+        total_table_bytes = 0
+        # Helper cache for homogeneous L2P operators per (k_idx, ord_val)
+        for k_idx, (pk, (tables, orbit_data, _policy, plan, _is_per_lev)) in enumerate(
+            zip(parsed_tgts_nn, per_knl_raw, strict=True)
+        ):
+            out_knl = pk.kernel
+            tbl0 = tables[0]
+            tbl_ext0 = float(tbl0.source_box_extent)
+            d_alpha = pk.total_deriv_alpha
+            d_ord = pk.total_deriv_order
+            d_sgn = pk.deriv_sign
+            up_col_par = [p ^ pk.total_parity_flip for p in src_raw_par]
+
+            # Build octant-folded S_up operators
+            S_up_oct_unit: _ParitySparseMatrixDev | None = None
+            tbox_up_scale_dev: cla.Array | None = None
+            S_up_oct_by_lev: dict[int, _ParitySparseMatrixDev] = {}
+            if is_homogeneous:
+                _, S_raw_u = S_up_unit_by_alpha[d_alpha]
+                S_oct = _fold_modal_to_octant_matrix(S_raw_u, up_col_par, oct_meta)
+                S_up_oct_unit = _pack_parity_matrix(queue, S_oct.astype(dtype), tol=0.0)
+                tbox_up_scale_dev = cla.to_device(
+                    queue, (d_sgn * (tbox_ext ** (2 - d_ord))).astype(dtype)
+                )
+            else:
+                for lv in active_tgt_levels:
+                    b_l = float(tree.root_extent) * (0.5**lv)
+                    _, S_raw_lv = S_up_lev_by_alpha[(lv, d_alpha)]
+                    S_scaled = (d_sgn * (b_l ** (2 - d_ord))) * S_raw_lv
+                    S_oct_lv = _fold_modal_to_octant_matrix(S_scaled, up_col_par, oct_meta)
+                    S_up_oct_by_lev[lv] = _pack_parity_matrix(
+                        queue, S_oct_lv.astype(dtype), tol=0.0
+                    )
+
+            # Compress active List 1 cases onto undifferentiated H_{deg_H}
+            pair_case_host = plan.pair_case_dev.get(queue=queue)
+            pair_mat_host = plan.pair_mat_id_dev.get(queue=queue)
+            pair_scale_host = plan.pair_scale_dev.get(queue=queue)
+            csr_starts_host = plan.csr_starts_dev.get(queue=queue)
+            n_orbits = int(orbit_data.canonical_matrices.shape[1])
+
+            if plan.n_pairs > 0:
+                pair_tlev = pair_mat_host // n_orbits
+                if is_homogeneous:
+                    unique_keys: list[tuple[int, int, int]] = sorted({
+                        (int(tl), 0, int(c))
+                        for tl, c in zip(pair_tlev, pair_case_host, strict=True)
+                    })
+                    pair_tgt_lv = np.zeros(plan.n_pairs, dtype=np.int32)
+                else:
+                    row_lens = np.diff(csr_starts_host)
+                    pair_tgt_lv = np.repeat(tbox_levels, row_lens)
+                    unique_keys = sorted({
+                        (int(tl), int(tlv), int(c))
+                        for tl, tlv, c in zip(
+                            pair_tlev, pair_tgt_lv, pair_case_host, strict=True
+                        )
+                    })
+            else:
+                unique_keys = [(0, active_tgt_levels[0] if active_tgt_levels else 0, 0)]
+                pair_tlev = np.zeros(0, dtype=np.int32)
+                pair_tgt_lv = np.zeros(0, dtype=np.int32)
+
+            key_to_cid = {k: i for i, k in enumerate(unique_keys)}
+            n_comp_cases = len(unique_keys)
+            T_cases = np.empty((n_comp_cases, n_tgt_H, n_src), dtype=dtype)
+            self_cids = {
+                cid
+                for cid, cv in enumerate(tbl0.interaction_case_vecs)
+                if all(int(v) == 0 for v in cv)
+            }
+            for idx_k, (tlev, tgt_lv, cid) in enumerate(unique_keys):
+                oid = int(orbit_data.case_to_orbit[cid])
+                fwd = orbit_data.case_fwd_perm[cid]
+                Mc = orbit_data.canonical_matrices[tlev, oid]
+                M_tbl = Mc[np.ix_(fwd, fwd)].T
+                M_c = M_tbl[np.ix_(c_to_tbl, c_to_tbl)]
+                M_on_src = M_c @ V_src
+                if cid in self_cids:
+                    tbl_lev_ext = float(tables[tlev].source_box_extent)
+                    if is_homogeneous:
+                        S_act_use = S_up_unit_by_alpha[d_alpha][0]
+                    else:
+                        S_act_use = S_up_lev_by_alpha[(tgt_lv, d_alpha)][0]
+                    # pair_scale already carries orbit_data.case_sign[cid] in {+1, -1}
+                    self_sign = float(orbit_data.case_sign[cid])
+                    M_on_src = (
+                        M_on_src
+                        - (self_sign * d_sgn * (tbl_lev_ext ** (2 - d_ord))) * S_act_use
+                    )
+                P_H_use = P_H_base_unit if is_homogeneous else P_H_base_by_lev[tgt_lv]
+                assert P_H_use is not None
+                T_cases[idx_k] = (P_H_use @ M_on_src).astype(dtype, copy=False)
+
+            if plan.n_pairs > 0:
+                pair_comp_cid = np.array(
+                    [
+                        key_to_cid[(int(tl), int(tlv), int(c))]
+                        for tl, tlv, c in zip(
+                            pair_tlev, pair_tgt_lv, pair_case_host, strict=True
+                        )
+                    ],
+                    dtype=np.int32,
+                )
+            else:
+                pair_comp_cid = np.zeros(1, dtype=np.int32)
+
+            T_cases_T_dev = cla.to_device(
+                queue, np.ascontiguousarray(np.transpose(T_cases, (0, 2, 1)))
             )
+            total_table_bytes += int(T_cases_T_dev.nbytes)
 
-        # Map tree box ids -> compact active_idx / target_pos
-        box_levels = tree.box_levels.get(queue=queue).astype(np.int32)
-        counts_nc = tree.box_target_counts_nonchild.get(queue=queue)
-        n_boxes_total = int(box_levels.size)
-        box_starts_src = tree.box_source_starts.get(queue=queue)
-        box_starts_tgt = tree.box_target_starts.get(queue=queue)
-        box_to_active = np.full(n_boxes_total, -1, dtype=np.int32)
-        box_to_tgt_pos = np.full(n_boxes_total, -1, dtype=np.int32)
-        min_pid_to_active = {
-            int(np.min(box_gidx_c[i])): i for i in range(plan.n_active_boxes)
-        }
-        min_pid_to_tgt_pos = {
-            int(np.min(tgt_gidx_c[i])): i for i in range(plan.n_tboxes)
-        }
-        for bid in range(n_boxes_total):
-            if int(counts_nc[bid]) == n_q:
-                ai = min_pid_to_active.get(int(box_starts_src[bid]), -1)
-                if ai >= 0:
-                    box_to_active[bid] = ai
-                tp = min_pid_to_tgt_pos.get(int(box_starts_tgt[bid]), -1)
-                if tp >= 0:
-                    box_to_tgt_pos[bid] = tp
+            # 2D Laplace rank-1 log displacement (only for undifferentiated 2D Laplace!)
+            disp_w_src_dev: cla.Array | None = None
+            disp_source_factor_dev: cla.Array | None = None
+            if plan.disp_source_factor_dev is not None:
+                assert V_H_base_unit is not None
+                v0 = complex(V_H_base_unit[0, 0]) if dtype.kind == "c" else float(V_H_base_unit[0, 0])
+                if not np.allclose(V_H_base_unit[:, 0], v0, rtol=1e-12, atol=1e-13):
+                    raise RuntimeError(
+                        "Expected mode 0 of Sumpy LinearPDEConforming basis to be constant"
+                    )
+                int_V_src = ((tbl_ext0**dim) / v0) * (w_c_unit @ V_src)
+                disp_w_src_dev = cla.to_device(
+                    queue, np.ascontiguousarray(int_V_src, dtype=dtype)
+                )
+                disp_source_factor_dev = cla.to_device(
+                    queue, plan.disp_source_factor_dev.get(queue=queue).astype(dtype)
+                )
 
-        tbox_levels = np.empty(plan.n_tboxes, dtype=np.int32)
-        tbox_active_idx = np.empty(plan.n_tboxes, dtype=np.int32)
-        for bid in range(n_boxes_total):
-            tp = int(box_to_tgt_pos[bid])
-            if tp >= 0:
-                tbox_levels[tp] = int(box_levels[bid])
-                tbox_active_idx[tp] = int(box_to_active[bid])
-        tbox_ext = float(tree.root_extent) * (0.5 ** tbox_levels.astype(np.float64))
+            # Build L2P metadata per active target level
+            l2p_by_lev: dict[int, dict[str, Any]] = {}
+            # Cache homogeneous E2P probes per distinct ord_val
+            hom_l2p_order_cache: dict[int, dict[str, Any]] = {}
+            for lv in active_tgt_levels:
+                ord_lv = int(w.level_orders[lv])
+                loc_exp = w.tree_indep.local_expansion(ord_lv)
+                loc_use_rscale = bool(getattr(loc_exp, "use_rscale", True))
+                loc_ids = list(loc_exp.get_coefficient_identifiers())
+                n_loc = len(loc_ids)
+                loc_degs = np.array([sum(mi) for mi in loc_ids], dtype=np.int32)
+                b_l = float(tree.root_extent) * (0.5**lv)
+                rs_l = float(w.level_to_rscale(lv)) if loc_use_rscale else 1.0
+                t_ord = pk.tgt_deriv_order
+
+                if t_ord == 0 and (is_homogeneous or ord_lv >= deg_H):
+                    # Undifferentiated target (or pure source derivative): zero-flop add!
+                    n_copy = min(n_loc, n_tgt_H)
+                    if loc_ids[:n_copy] != h_ids[:n_copy]:
+                        raise RuntimeError(
+                            "Sumpy local expansion prefix does not match LinearPDEConforming basis"
+                        )
+                    if is_homogeneous:
+                        if ord_lv not in hom_l2p_order_cache:
+                            tail_oct_dev = None
+                            if (not cfg.truncate_l2p) and n_loc > n_tgt_H:
+                                M_tail = self._probe_e2p(
+                                    loc_exp,
+                                    out_knl,
+                                    pts_c_unit,
+                                    1.0,
+                                    1.0,
+                                    col_indices=list(range(n_tgt_H, n_loc)),
+                                )
+                                tail_par = [_mode_parity(mi) for mi in loc_ids[n_tgt_H:]]
+                                M_tail_oct = _fold_modal_to_octant_matrix(
+                                    M_tail, tail_par, oct_meta
+                                )
+                                tail_oct_dev = _pack_parity_matrix(
+                                    queue, M_tail_oct.astype(dtype), tol=0.0
+                                )
+                            hom_l2p_order_cache[ord_lv] = {"tail_oct": tail_oct_dev}
+                        tail_oct_dev = hom_l2p_order_cache[ord_lv]["tail_oct"]
+                        h_sc = ((b_l / rs_l) ** loc_degs[:n_copy]).astype(dtype)
+                        tail_sc_dev = (
+                            cla.to_device(
+                                queue, ((b_l / rs_l) ** loc_degs[n_tgt_H:]).astype(dtype)
+                            )
+                            if tail_oct_dev is not None
+                            else None
+                        )
+                    else:
+                        tail_oct_dev = None
+                        if (not cfg.truncate_l2p) and n_loc > n_tgt_H:
+                            M_tail = self._probe_e2p(
+                                loc_exp,
+                                out_knl,
+                                pts_c_unit,
+                                b_l,
+                                rs_l,
+                                col_indices=list(range(n_tgt_H, n_loc)),
+                            )
+                            tail_par = [_mode_parity(mi) for mi in loc_ids[n_tgt_H:]]
+                            M_tail_oct = _fold_modal_to_octant_matrix(
+                                M_tail, tail_par, oct_meta
+                            )
+                            tail_oct_dev = _pack_parity_matrix(
+                                queue, M_tail_oct.astype(dtype), tol=0.0
+                            )
+                        h_sc = np.ones(n_copy, dtype=dtype)
+                        tail_sc_dev = (
+                            cla.to_device(queue, np.ones(n_loc - n_tgt_H, dtype=dtype))
+                            if tail_oct_dev is not None
+                            else None
+                        )
+                    l2p_by_lev[lv] = {
+                        "is_direct_add": True,
+                        "n_copy": n_copy,
+                        "h_scale_dev": cla.to_device(queue, h_sc),
+                        "D_pmat": None,
+                        "tail_offset": n_tgt_H,
+                        "tail_oct_pmat": tail_oct_dev,
+                        "tail_scale_dev": tail_sc_dev,
+                    }
+                else:
+                    # Target derivative: map local_exps -> undifferentiated H_{deg_H} via
+                    # parity-blocked D_k = P_H_base @ V_H_k!
+                    # For Laplace, d^alpha lowers degree by t_ord so deg <= deg_H + t_ord
+                    # maps EXACTLY into H_{deg_H}.
+                    max_copy_deg = deg_H + t_ord if is_homogeneous else deg_H
+                    copy_cols = [i for i, d in enumerate(loc_degs.tolist()) if d <= max_copy_deg]
+                    n_copy = len(copy_cols)
+                    # Contiguous prefix check (Sumpy orders identifiers by ascending total degree)
+                    assert copy_cols == list(range(n_copy)), (
+                        "Expected ascending total-degree ordering in Sumpy local expansion"
+                    )
+                    if is_homogeneous:
+                        if ord_lv not in hom_l2p_order_cache:
+                            assert P_H_base_unit is not None
+                            V_k_copy = self._probe_e2p(
+                                loc_exp, out_knl, pts_c_unit, 1.0, 1.0, col_indices=copy_cols
+                            )
+                            D_k = (P_H_base_unit @ V_k_copy).astype(dtype, copy=False)
+                            D_pmat = _pack_parity_matrix(queue, D_k)
+                            tail_oct_dev = None
+                            if (not cfg.truncate_l2p) and n_loc > n_copy:
+                                M_tail = self._probe_e2p(
+                                    loc_exp,
+                                    out_knl,
+                                    pts_c_unit,
+                                    1.0,
+                                    1.0,
+                                    col_indices=list(range(n_copy, n_loc)),
+                                )
+                                tail_par = [
+                                    _mode_parity(mi) ^ pk.tgt_parity_flip
+                                    for mi in loc_ids[n_copy:]
+                                ]
+                                M_tail_oct = _fold_modal_to_octant_matrix(
+                                    M_tail, tail_par, oct_meta
+                                )
+                                tail_oct_dev = _pack_parity_matrix(
+                                    queue, M_tail_oct.astype(dtype), tol=0.0
+                                )
+                            hom_l2p_order_cache[ord_lv] = {
+                                "D_pmat": D_pmat,
+                                "tail_oct": tail_oct_dev,
+                            }
+                        D_pmat = hom_l2p_order_cache[ord_lv]["D_pmat"]
+                        tail_oct_dev = hom_l2p_order_cache[ord_lv]["tail_oct"]
+                        slice_sc = (
+                            (b_l ** (-t_ord)) * ((b_l / rs_l) ** loc_degs[:n_copy])
+                        ).astype(dtype)
+                        tail_sc_dev = (
+                            cla.to_device(
+                                queue,
+                                (
+                                    (b_l ** (-t_ord)) * ((b_l / rs_l) ** loc_degs[n_copy:])
+                                ).astype(dtype),
+                            )
+                            if tail_oct_dev is not None
+                            else None
+                        )
+                        tail_offset = n_copy
+                    else:
+                        P_lv = P_H_base_by_lev[lv]
+                        V_lv = V_H_base_by_lev[lv]
+                        V_k_all = self._probe_e2p(
+                            loc_exp,
+                            out_knl,
+                            pts_c_unit,
+                            b_l,
+                            rs_l,
+                            col_indices=list(range(n_loc if not cfg.truncate_l2p else n_copy)),
+                        )
+                        D_k = (P_lv @ V_k_all[:, :n_copy]).astype(dtype, copy=False)
+                        D_pmat = _pack_parity_matrix(queue, D_k)
+                        slice_sc = np.ones(n_copy, dtype=dtype)
+                        tail_oct_dev = None
+                        tail_sc_dev = None
+                        tail_offset = 0
+                        if not cfg.truncate_l2p:
+                            # Exact residual across all n_loc coeffs: V_k_all - V_H_base @ [D_k, 0]
+                            M_rem = V_k_all.copy()
+                            M_rem[:, :n_copy] -= V_lv @ D_k
+                            if float(np.max(np.abs(M_rem))) > 1e-14 * max(
+                                float(np.max(np.abs(V_k_all))), 1.0
+                            ):
+                                rem_par = [
+                                    _mode_parity(mi) ^ pk.tgt_parity_flip for mi in loc_ids
+                                ]
+                                M_rem_oct = _fold_modal_to_octant_matrix(
+                                    M_rem, rem_par, oct_meta
+                                )
+                                tail_oct_dev = _pack_parity_matrix(
+                                    queue, M_rem_oct.astype(dtype), tol=0.0
+                                )
+                                tail_sc_dev = cla.to_device(queue, np.ones(n_loc, dtype=dtype))
+                                tail_offset = 0
+
+                    l2p_by_lev[lv] = {
+                        "is_direct_add": False,
+                        "n_copy": n_copy,
+                        "h_scale_dev": cla.to_device(queue, slice_sc),
+                        "D_pmat": D_pmat,
+                        "tail_offset": tail_offset,
+                        "tail_oct_pmat": tail_oct_dev,
+                        "tail_scale_dev": tail_sc_dev,
+                    }
+
+            target_states.append(
+                _TargetKernelState(
+                    parsed=pk,
+                    plan=plan,
+                    n_comp_cases=n_comp_cases,
+                    T_cases_T_dev=T_cases_T_dev,
+                    pair_cid_dev=cla.to_device(queue, pair_comp_cid),
+                    pair_scale_dev=cla.to_device(queue, pair_scale_host.astype(dtype)),
+                    disp_w_src_dev=disp_w_src_dev,
+                    disp_source_factor_dev=disp_source_factor_dev,
+                    S_up_oct_unit=S_up_oct_unit,
+                    tbox_up_scale_dev=tbox_up_scale_dev,
+                    S_up_oct_by_lev=S_up_oct_by_lev,
+                    l2p_by_lev=l2p_by_lev,
+                )
+            )
 
         self.dim = dim
         self.q = q
@@ -1617,66 +2428,47 @@ class PDEConformingBoxcodeEngine:
         self.n_src_raw = n_src_raw
         self.n_tgt_H = n_tgt_H
         self.harm_deg = deg_H
-        self.n_comp_cases = n_comp_cases
-        self.dtype = dtype
-        self.plan = plan
+        self.is_homogeneous = is_homogeneous
+        self.pde_kind = ref0.pde_kind
+        self.n_target_kernels = len(target_states)
+        self.n_comp_cases = target_states[0].n_comp_cases
+        self.plan = plan0
+        self.table_bytes = total_table_bytes
+        self._parsed_src = parsed_src
+        self._target_states = target_states
+        self._active_tgt_levels = active_tgt_levels
         self._oct_meta = oct_meta
         self._box_to_active = box_to_active
         self._box_to_tgt_pos = box_to_tgt_pos
         self._tbox_active_dev = cla.to_device(queue, tbox_active_idx)
         self._tbox_range_dev = cla.to_device(
-            queue, np.arange(plan.n_tboxes, dtype=np.int32)
+            queue, np.arange(plan0.n_tboxes, dtype=np.int32)
         )
-        self._tbox_b2_dev = cla.to_device(queue, (tbox_ext * tbox_ext).astype(dtype))
+        self._tgt_pos_by_lev_dev = tgt_pos_by_lev_dev
+        self._tgt_act_by_lev_dev = tgt_act_by_lev_dev
         self._box_gidx_c_dev = cla.to_device(queue, box_gidx_c)
         self._tgt_gidx_c_dev = cla.to_device(queue, tgt_gidx_c)
         self._c1d_dev = tuple([cla.to_device(queue, C_gl_to_cheb_1d.astype(dtype))] * dim)
         self._mode_flat_idx_dev = cla.to_device(queue, mode_flat_idx)
         self._p_act_parity = (
             _pack_parity_matrix(queue, np.ascontiguousarray(P_act, dtype=dtype))
-            if cfg.strip_muted and n_src < n_src_raw
+            if use_strip and n_src < n_src_raw
             else None
         )
-        self._S_up_oct_parity = _pack_parity_matrix(queue, S_up_oct.astype(dtype), tol=0.0)
-        self._V_H_oct_parity = _pack_parity_matrix(queue, V_H_oct.astype(dtype), tol=0.0)
-        self._T_cases_T_dev = cla.to_device(
-            queue, np.ascontiguousarray(np.transpose(T_cases, (0, 2, 1)))
-        )
-        self._pair_cid_dev = cla.to_device(queue, pair_comp_cid)
-        self._pair_scale_dev = cla.to_device(queue, pair_scale_host.astype(dtype))
-        self.table_bytes = int(self._T_cases_T_dev.nbytes)
+        self._V_H_oct_unit_dev = V_H_oct_unit_dev
+        self._V_H_oct_by_lev_dev = V_H_oct_by_lev_dev
 
         # Tree-order inverse canonical GL weights for recovering bare f from src_weights
         inv_w_tree = np.zeros(int(tree.nsources), dtype=dtype)
         for bid in range(n_boxes_total):
             ai = int(box_to_active[bid])
             if ai >= 0:
-                b_l = float(tree.root_extent) * (0.5 ** int(box_levels[bid]))
+                b_l = float(tree.root_extent) * (0.5 ** int(box_levels_host[bid]))
                 inv_w_tree[box_gidx_c[ai]] = (1.0 / ((b_l**dim) * w_c_unit)).astype(dtype)
         self._inv_w_tree_dev = cla.to_device(queue, inv_w_tree)
 
-        # 2D Laplace rank-1 log displacement normalized by V_H[0, 0] == global_scaling_const
-        if plan.disp_source_factor_dev is not None:
-            v0 = float(V_H[0, 0])
-            if not np.allclose(V_H[:, 0], v0, rtol=1e-12, atol=1e-13):
-                raise RuntimeError(
-                    "Expected mode 0 of Sumpy LinearPDEConforming basis to be constant"
-                )
-            int_V_src = ((table_ext**dim) / v0) * (w_c_unit @ V_src)
-            self._disp_w_src_dev: cla.Array | None = cla.to_device(
-                queue, np.ascontiguousarray(int_V_src, dtype=dtype)
-            )
-            self._disp_source_factor_dev: cla.Array | None = cla.to_device(
-                queue, plan.disp_source_factor_dev.get(queue=queue).astype(dtype)
-            )
-        else:
-            self._disp_w_src_dev = None
-            self._disp_source_factor_dev = None
-
-        self._p2m_level_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array]] = {}
-        self._l2p_level_cache: dict[
-            int, tuple[cla.Array, cla.Array, cla.Array, cla.Array | None]
-        ] = {}
+        self._p2m_level_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array | None]] = {}
+        self._l2p_box_cache: dict[int, tuple[cla.Array, cla.Array]] = {}
         self._setup_done = True
 
     def _encode_src_modes(
@@ -1806,36 +2598,140 @@ class PDEConformingBoxcodeEngine:
         pot_dev: cla.Array,
         *,
         accumulate: bool,
+        tgt_pos_dev: cla.Array | None = None,
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
         queue = self.wrangler.queue
         kind, wg = resolve_transform_kind(queue, self.config.transform)
         om = self._oct_meta
+        has_idx = tgt_pos_dev is not None
         ex = _get_exec(
             self,
             queue.context,
-            ("oct_bfly", om.n_par, om.n_oct, om.n_q, self.dtype.str, accumulate, kind, wg),
+            (
+                "oct_bfly",
+                om.n_par,
+                om.n_oct,
+                om.n_q,
+                self.dtype.str,
+                has_idx,
+                accumulate,
+                kind,
+                wg,
+            ),
             lambda: _make_octant_butterfly_scatter_kernel(
                 n_par=om.n_par,
                 n_oct=om.n_oct,
                 n_q=om.n_q,
                 val_dtype=self.dtype,
+                has_box_indices=has_idx,
                 accumulate=accumulate,
                 transform_kind=kind,
                 wg_size=wg,
             ),
         )
-        evt, _ = ex(
-            queue,
+        kwargs: dict[str, Any] = dict(
             y_oct=y_oct_dev,
             node_oct_idx=om.node_oct_idx_dev,
             node_par_signs=om.node_par_signs_dev,
             tgt_gidx=self._tgt_gidx_c_dev,
             pot=pot_dev,
-            n_tboxes=self.plan.n_tboxes,
+            n_boxes=int(y_oct_dev.shape[0]),
             n_pts=int(pot_dev.size),
             wait_for=wait_for or [],
         )
+        if has_idx:
+            kwargs["n_tboxes"] = self.plan.n_tboxes
+            kwargs["tgt_pos"] = tgt_pos_dev
+        evt, _ = ex(queue, **kwargs)
+        return evt
+
+    def _decode_u_H_to_pot(
+        self,
+        u_H: cla.Array,
+        pot_dev: cla.Array,
+        *,
+        accumulate: bool,
+        extra_tail_by_lev: dict[int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array]] | None,
+        wait_for: list[cl.Event],
+    ) -> cl.Event:
+        """Decode ``u_H (n_tboxes, n_tgt_H)`` (plus optional per-level tail) into ``pot_dev``."""
+        queue = self.wrangler.queue
+        alloc = self._mem_pool
+        om = self._oct_meta
+        plan = self.plan
+        evt = cl.enqueue_marker(queue, wait_for=wait_for)
+
+        if self.is_homogeneous:
+            assert self._V_H_oct_unit_dev is not None
+            y_oct_h = cla.empty(
+                queue, (plan.n_tboxes, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
+            )
+            evt = self._run_parity_matvec(
+                u_H,
+                self._V_H_oct_unit_dev,
+                y_oct_h,
+                n_boxes=plan.n_tboxes,
+                accumulate=False,
+                wait_for=[evt],
+            )
+            if extra_tail_by_lev:
+                for tail_in, tail_pmat, tgt_pos_dev in extra_tail_by_lev.values():
+                    n_lv = int(tgt_pos_dev.size)
+                    evt = self._run_parity_matvec(
+                        tail_in,
+                        tail_pmat,
+                        y_oct_h,
+                        n_boxes=n_lv,
+                        src_idx_dev=self._tbox_range_dev[:n_lv],
+                        dst_idx_dev=tgt_pos_dev,
+                        accumulate=True,
+                        wait_for=[evt],
+                    )
+            evt = self._run_octant_butterfly_scatter(
+                y_oct_h, pot_dev, accumulate=accumulate, wait_for=[evt]
+            )
+            del y_oct_h
+            return evt
+
+        # Parameterized PDE: decode each active target level with its own V_H_oct_by_lev[lv]
+        for lv in self._active_tgt_levels:
+            if extra_tail_by_lev and lv in extra_tail_by_lev:
+                tail_in, tail_pmat, tgt_pos_lv = extra_tail_by_lev[lv]
+            else:
+                tail_in, tail_pmat = None, None
+                tgt_pos_lv = self._tgt_pos_by_lev_dev[lv]
+            n_lv = int(tgt_pos_lv.size)
+            y_oct_lv = cla.empty(
+                queue, (n_lv, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
+            )
+            evt = self._run_parity_matvec(
+                u_H,
+                self._V_H_oct_by_lev_dev[lv],
+                y_oct_lv,
+                n_boxes=n_lv,
+                src_idx_dev=tgt_pos_lv,
+                dst_idx_dev=self._tbox_range_dev[:n_lv],
+                accumulate=False,
+                wait_for=[evt],
+            )
+            if tail_in is not None and tail_pmat is not None:
+                evt = self._run_parity_matvec(
+                    tail_in,
+                    tail_pmat,
+                    y_oct_lv,
+                    n_boxes=n_lv,
+                    accumulate=True,
+                    wait_for=[evt],
+                )
+            evt = self._run_octant_butterfly_scatter(
+                y_oct_lv,
+                pot_dev,
+                accumulate=accumulate,
+                tgt_pos_dev=tgt_pos_lv,
+                wait_for=[evt],
+            )
+            del y_oct_lv
         return evt
 
     def clear_transient_state(self) -> None:
@@ -1861,8 +2757,6 @@ class PDEConformingBoxcodeEngine:
 
         src_w0 = src_weights[0].with_queue(queue)
         src_raw_dev, src_act_dev, evt = self._encode_src_modes(src_w0, is_weighted=True)
-        # Only cache encoded source modes during a driver-owned single-field FMM pass so
-        # standalone eval_direct() calls can never consume a stale field from form_multipoles().
         if self.config.reuse_encoded_src and getattr(w, "_pde_driver_pass_active", False):
             src_raw_dev.add_event(evt)
             src_act_dev.add_event(evt)
@@ -1879,25 +2773,41 @@ class PDEConformingBoxcodeEngine:
         src_boxes_host = self._p2m_src_boxes_host
         assert src_boxes_host is not None
 
+        src_d_ord = self._parsed_src.src_deriv_order
         for lev in range(w.tree.nlevels):
             start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
             if start == stop:
                 continue
-            ord_val = int(w.level_orders[lev])
-            pmat, mp_degs, mp_use_rscale = self._p2m_by_order[ord_val]
             src_lev_start_ibox, mp_view = w.multipole_expansions_view(mpoles, lev)
-            if lev not in self._p2m_level_cache:
-                lev_boxes = src_boxes_host[start:stop].astype(np.int32)
-                act_ids = self._box_to_active[lev_boxes].astype(np.int32)
-                dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
-                b_l = float(w.tree.root_extent) * (0.5**lev)
-                rs_l = float(w.level_to_rscale(lev)) if mp_use_rscale else 1.0
-                out_sc = ((b_l**self.dim) * ((b_l / rs_l) ** mp_degs)).astype(self.dtype)
-                self._p2m_level_cache[lev] = (
-                    cla.to_device(queue, act_ids),
-                    cla.to_device(queue, dst_ids),
-                    cla.to_device(queue, out_sc),
-                )
+            if self.is_homogeneous:
+                ord_val = int(w.level_orders[lev])
+                pmat, mp_degs, mp_use_rscale = self._p2m_by_order[ord_val]
+                if lev not in self._p2m_level_cache:
+                    lev_boxes = src_boxes_host[start:stop].astype(np.int32)
+                    act_ids = self._box_to_active[lev_boxes].astype(np.int32)
+                    dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
+                    b_l = float(w.tree.root_extent) * (0.5**lev)
+                    rs_l = float(w.level_to_rscale(lev)) if mp_use_rscale else 1.0
+                    out_sc = (
+                        (b_l ** (self.dim - src_d_ord)) * ((b_l / rs_l) ** mp_degs)
+                    ).astype(self.dtype)
+                    self._p2m_level_cache[lev] = (
+                        cla.to_device(queue, act_ids),
+                        cla.to_device(queue, dst_ids),
+                        cla.to_device(queue, out_sc),
+                    )
+            else:
+                pmat = self._p2m_by_lev[lev]
+                if lev not in self._p2m_level_cache:
+                    lev_boxes = src_boxes_host[start:stop].astype(np.int32)
+                    act_ids = self._box_to_active[lev_boxes].astype(np.int32)
+                    dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
+                    self._p2m_level_cache[lev] = (
+                        cla.to_device(queue, act_ids),
+                        cla.to_device(queue, dst_ids),
+                        None,
+                    )
+
             act_ids_dev, dst_ids_dev, out_sc_dev = self._p2m_level_cache[lev]
             evt = self._run_parity_matvec(
                 src_act_dev,
@@ -1927,7 +2837,6 @@ class PDEConformingBoxcodeEngine:
         timing_start = w._start_stage_timing()
         queue = w.queue
         alloc = self._mem_pool
-        plan = self.plan
         om = self._oct_meta
         kind, wg = resolve_transform_kind(queue, self.config.transform)
 
@@ -1952,129 +2861,153 @@ class PDEConformingBoxcodeEngine:
             f_dev = mode_coefs.with_queue(queue)
             src_raw_dev, src_act_dev, evt = self._encode_src_modes(f_dev, is_weighted=False)
 
-        # 1. Online local particular solution u_p via 2^d-way octant-folded matvec + butterfly scatter
-        y_oct_up = cla.empty(
-            queue, (plan.n_tboxes, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
-        )
-        evt = self._run_parity_matvec(
-            src_raw_dev,
-            self._S_up_oct_parity,
-            y_oct_up,
-            n_boxes=plan.n_tboxes,
-            src_idx_dev=self._tbox_active_dev,
-            dst_idx_dev=self._tbox_range_dev,
-            box_scale_dev=self._tbox_b2_dev,
-            accumulate=False,
-            wait_for=[evt],
-        )
-        if src_raw_dev is not src_act_dev:
-            del src_raw_dev
-
         pot = w.output_zeros()
-        evt = self._run_octant_butterfly_scatter(
-            y_oct_up, pot[0], accumulate=False, wait_for=[evt]
-        )
-        del y_oct_up
+        pending_list: list[cla.Array] = []
 
-        # 2. Compressed List 1 CSR directly into u_H (n_tboxes, n_tgt_H)
-        has_disp = self._disp_w_src_dev is not None
-        box_disp_mass = None
-        if has_disp:
-            assert self._disp_source_factor_dev is not None
-            assert self._disp_w_src_dev is not None
-            ex_dm = _get_exec(
+        for k_idx, st in enumerate(self._target_states):
+            plan = st.plan
+            # 1. Online local particular solution u_p via octant-folded parity matvec + butterfly
+            if self.is_homogeneous:
+                assert st.S_up_oct_unit is not None
+                y_oct_up = cla.empty(
+                    queue, (plan.n_tboxes, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
+                )
+                evt = self._run_parity_matvec(
+                    src_raw_dev,
+                    st.S_up_oct_unit,
+                    y_oct_up,
+                    n_boxes=plan.n_tboxes,
+                    src_idx_dev=self._tbox_active_dev,
+                    dst_idx_dev=self._tbox_range_dev,
+                    box_scale_dev=st.tbox_up_scale_dev,
+                    accumulate=False,
+                    wait_for=[evt],
+                )
+                evt = self._run_octant_butterfly_scatter(
+                    y_oct_up, pot[k_idx], accumulate=False, wait_for=[evt]
+                )
+                del y_oct_up
+            else:
+                for lv in self._active_tgt_levels:
+                    tgt_pos_lv = self._tgt_pos_by_lev_dev[lv]
+                    tgt_act_lv = self._tgt_act_by_lev_dev[lv]
+                    n_lv = int(tgt_pos_lv.size)
+                    y_oct_up = cla.empty(
+                        queue, (n_lv, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
+                    )
+                    evt = self._run_parity_matvec(
+                        src_raw_dev,
+                        st.S_up_oct_by_lev[lv],
+                        y_oct_up,
+                        n_boxes=n_lv,
+                        src_idx_dev=tgt_act_lv,
+                        dst_idx_dev=self._tbox_range_dev[:n_lv],
+                        accumulate=False,
+                        wait_for=[evt],
+                    )
+                    evt = self._run_octant_butterfly_scatter(
+                        y_oct_up,
+                        pot[k_idx],
+                        accumulate=False,
+                        tgt_pos_dev=tgt_pos_lv,
+                        wait_for=[evt],
+                    )
+                    del y_oct_up
+
+            # 2. Compressed List 1 CSR into undifferentiated H_{deg_H}
+            has_disp = st.disp_w_src_dev is not None
+            box_disp_mass = None
+            if has_disp:
+                assert st.disp_source_factor_dev is not None
+                assert st.disp_w_src_dev is not None
+                ex_dm = _get_exec(
+                    self,
+                    queue.context,
+                    ("matvec", self.dtype.str, True, False, False, False, kind, wg),
+                    lambda: _make_batched_matvec_kernel(
+                        val_dtype=self.dtype,
+                        has_box_scale=True,
+                        has_out_scale=False,
+                        has_box_indices=False,
+                        accumulate=False,
+                        transform_kind=kind,
+                        wg_size=wg,
+                    ),
+                )
+                box_disp_mass = cla.empty(
+                    queue, (plan.n_active_boxes, 1), dtype=self.dtype, allocator=alloc
+                )
+                evt, _ = ex_dm(
+                    queue,
+                    x=src_act_dev,
+                    mat=st.disp_w_src_dev.reshape(1, self.n_src),
+                    out=box_disp_mass,
+                    box_scale=st.disp_source_factor_dev,
+                    n_boxes=plan.n_active_boxes,
+                    n_in=self.n_src,
+                    n_out=1,
+                    wait_for=[evt],
+                )
+                box_disp_mass = box_disp_mass.reshape(plan.n_active_boxes)
+
+            u_H = cla.empty(
+                queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
+            )
+            ex_l1 = _get_exec(
                 self,
                 queue.context,
-                ("matvec", self.dtype.str, True, False, False, False, kind, wg),
-                lambda: _make_batched_matvec_kernel(
+                ("comp_list1", self.n_src, self.n_tgt_H, self.dtype.str, has_disp, kind, wg),
+                lambda: _make_compressed_list1_csr_kernel(
+                    n_src=self.n_src,
+                    n_tgt=self.n_tgt_H,
                     val_dtype=self.dtype,
-                    has_box_scale=True,
-                    has_out_scale=False,
-                    has_box_indices=False,
-                    accumulate=False,
+                    has_disp=has_disp,
                     transform_kind=kind,
                     wg_size=wg,
                 ),
             )
-            box_disp_mass = cla.empty(
-                queue, (plan.n_active_boxes, 1), dtype=self.dtype, allocator=alloc
-            )
-            evt, _ = ex_dm(
-                queue,
-                x=src_act_dev,
-                mat=self._disp_w_src_dev.reshape(1, self.n_src),
-                out=box_disp_mass,
-                box_scale=self._disp_source_factor_dev,
-                n_boxes=plan.n_active_boxes,
-                n_in=self.n_src,
-                n_out=1,
+            l1_kwargs: dict[str, Any] = dict(
+                src_l2=src_act_dev,
+                T_cases_T=st.T_cases_T_dev,
+                csr_starts=plan.csr_starts_dev,
+                pair_sbox=plan.pair_sbox_dev,
+                pair_case_idx=st.pair_cid_dev,
+                pair_scale=st.pair_scale_dev,
+                u_H=u_H,
+                n_active_boxes=plan.n_active_boxes,
+                n_tboxes=plan.n_tboxes,
+                n_pairs_buf=max(plan.n_pairs, 1),
+                n_cases=st.n_comp_cases,
                 wait_for=[evt],
             )
-            box_disp_mass = box_disp_mass.reshape(plan.n_active_boxes)
+            if has_disp:
+                l1_kwargs["box_disp_mass"] = box_disp_mass
+            evt, _ = ex_l1(queue, **l1_kwargs)
+            if box_disp_mass is not None:
+                del box_disp_mass
 
-        u_H = cla.empty(
-            queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
-        )
-        ex_l1 = _get_exec(
-            self,
-            queue.context,
-            ("comp_list1", self.n_src, self.n_tgt_H, self.dtype.str, has_disp, kind, wg),
-            lambda: _make_compressed_list1_csr_kernel(
-                n_src=self.n_src,
-                n_tgt=self.n_tgt_H,
-                val_dtype=self.dtype,
-                has_disp=has_disp,
-                transform_kind=kind,
-                wg_size=wg,
-            ),
-        )
-        l1_kwargs: dict[str, Any] = dict(
-            src_l2=src_act_dev,
-            T_cases_T=self._T_cases_T_dev,
-            csr_starts=plan.csr_starts_dev,
-            pair_sbox=plan.pair_sbox_dev,
-            pair_case_idx=self._pair_cid_dev,
-            pair_scale=self._pair_scale_dev,
-            u_H=u_H,
-            n_active_boxes=plan.n_active_boxes,
-            n_tboxes=plan.n_tboxes,
-            n_pairs_buf=max(plan.n_pairs, 1),
-            n_cases=self.n_comp_cases,
-            wait_for=[evt],
-        )
-        if has_disp:
-            l1_kwargs["box_disp_mass"] = box_disp_mass
-        evt, _ = ex_l1(queue, **l1_kwargs)
+            if defer_decode:
+                u_H.add_event(evt)
+                pending_list.append(u_H)
+            else:
+                evt = self._decode_u_H_to_pot(
+                    u_H,
+                    pot[k_idx],
+                    accumulate=True,
+                    extra_tail_by_lev=None,
+                    wait_for=[evt],
+                )
+                del u_H
+            pot[k_idx].add_event(evt)
+
+        if src_raw_dev is not src_act_dev:
+            del src_raw_dev
         del src_act_dev
-        if box_disp_mass is not None:
-            del box_disp_mass
 
-        if defer_decode:
-            u_H.add_event(evt)
-            self._pending_h_accum = u_H
-        else:
-            self._pending_h_accum = None
-            y_oct_h = cla.empty(
-                queue, (plan.n_tboxes, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
-            )
-            evt = self._run_parity_matvec(
-                u_H,
-                self._V_H_oct_parity,
-                y_oct_h,
-                n_boxes=plan.n_tboxes,
-                accumulate=False,
-                wait_for=[evt],
-            )
-            del u_H
-            evt = self._run_octant_butterfly_scatter(
-                y_oct_h, pot[0], accumulate=True, wait_for=[evt]
-            )
-            del y_oct_h
-
-        pot[0].add_event(evt)
+        self._pending_h_accum = pending_list if defer_decode else None
         return pot, w._stage_timing(timing_start)
 
-    # --- Stage 3: Zero-Flop L2P + Single Octant-Folded Target Decode ---
+    # --- Stage 3: Fused L2P + Single Octant-Folded Target Decode ---
 
     def eval_locals(
         self,
@@ -2089,18 +3022,7 @@ class PDEConformingBoxcodeEngine:
         actx = w._actx
         alloc = self._mem_pool
         plan = self.plan
-        om = self._oct_meta
         kind, wg = resolve_transform_kind(queue, self.config.transform)
-
-        if self._pending_h_accum is not None:
-            u_H = self._pending_h_accum
-            self._pending_h_accum = None
-            evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
-        else:
-            u_H = cla.zeros(
-                queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
-            )
-            evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
 
         if self._l2p_level_starts_host is None:
             self._l2p_level_starts_host = actx.to_numpy(level_start_target_box_nrs)
@@ -2109,142 +3031,139 @@ class PDEConformingBoxcodeEngine:
         tboxes_host = self._l2p_tgt_boxes_host
         assert tboxes_host is not None
 
-        ex_add = _get_exec(
-            self,
-            queue.context,
-            ("zero_flop_l2p", self.dtype.str, kind, wg),
-            lambda: _make_zero_flop_l2p_add_kernel(self.dtype, kind, wg),
-        )
-
-        # 1. Zero-flop L2P: add rscale-scaled local_exps directly into u_H
-        tail_work: list[
-            tuple[int, cla.Array, cla.Array, cla.Array, _ParitySparseMatrixDev, cla.Array]
-        ] = []
+        # Precompute per-level (tgt_pos_dev, loc_ids_dev) once across all target kernels
+        lev_views: list[tuple[int, cla.Array, cla.Array, cla.Array]] = []
         for lev in range(w.tree.nlevels):
             start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
             if start == stop:
                 continue
-            ord_val = int(w.level_orders[lev])
-            n_copy, tail_oct_pmat, loc_degs, loc_use_rscale = self._l2p_tail_by_order[ord_val]
             tgt_lev_start_ibox, loc_view = w.local_expansions_view(local_exps, lev)
-            if lev not in self._l2p_level_cache:
+            if lev not in self._l2p_box_cache:
                 lev_tboxes = tboxes_host[start:stop].astype(np.int32)
                 tgt_pos = self._box_to_tgt_pos[lev_tboxes].astype(np.int32)
                 valid = tgt_pos >= 0
                 lev_tboxes = lev_tboxes[valid]
                 tgt_pos = tgt_pos[valid]
                 loc_ids = (lev_tboxes - int(tgt_lev_start_ibox)).astype(np.int32)
-                b_l = float(w.tree.root_extent) * (0.5**lev)
-                rs_l = float(w.level_to_rscale(lev)) if loc_use_rscale else 1.0
-                h_sc = ((b_l / rs_l) ** loc_degs[:n_copy]).astype(self.dtype)
-                tail_sc_dev = (
-                    cla.to_device(
-                        queue,
-                        ((b_l / rs_l) ** loc_degs[self.n_tgt_H :]).astype(self.dtype),
-                    )
-                    if tail_oct_pmat is not None
-                    else None
-                )
-                self._l2p_level_cache[lev] = (
+                self._l2p_box_cache[lev] = (
                     cla.to_device(queue, tgt_pos),
                     cla.to_device(queue, loc_ids),
-                    cla.to_device(queue, h_sc),
-                    tail_sc_dev,
                 )
-            tgt_pos_dev, loc_ids_dev, h_sc_dev, tail_sc_dev = self._l2p_level_cache[lev]
-            n_lev_valid = int(tgt_pos_dev.size)
-            if n_lev_valid == 0:
-                continue
-            evt, _ = ex_add(
-                queue,
-                local_exps=loc_view,
-                tgt_pos=tgt_pos_dev,
-                loc_idx=loc_ids_dev,
-                h_scale=h_sc_dev,
-                u_H=u_H,
-                n_lev_boxes=n_lev_valid,
-                n_loc_boxes=int(loc_view.shape[0]),
-                n_loc_coeffs=int(loc_view.shape[1]),
-                n_tboxes=plan.n_tboxes,
-                n_tgt_h=self.n_tgt_H,
-                n_copy=n_copy,
-                wait_for=[evt, *getattr(loc_view, "events", ())],
-            )
-            if tail_oct_pmat is not None and tail_sc_dev is not None:
-                tail_work.append(
-                    (
-                        n_lev_valid,
-                        loc_view,
-                        loc_ids_dev,
-                        tgt_pos_dev,
-                        tail_oct_pmat,
-                        tail_sc_dev,
-                    )
-                )
+            tgt_pos_dev, loc_ids_dev = self._l2p_box_cache[lev]
+            if int(tgt_pos_dev.size) > 0:
+                lev_views.append((lev, loc_view, tgt_pos_dev, loc_ids_dev))
 
-        # 2. Single 2^d-way octant-folded decode: u_H (+ optional tail) -> y_oct_h
-        y_oct_h = cla.empty(
-            queue, (plan.n_tboxes, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
+        ex_add = _get_exec(
+            self,
+            queue.context,
+            ("zero_flop_l2p", self.dtype.str, kind, wg),
+            lambda: _make_zero_flop_l2p_add_kernel(self.dtype, kind, wg),
         )
-        evt = self._run_parity_matvec(
-            u_H,
-            self._V_H_oct_parity,
-            y_oct_h,
-            n_boxes=plan.n_tboxes,
-            accumulate=False,
-            wait_for=[evt],
+        ex_slice = _get_exec(
+            self,
+            queue.context,
+            ("gather_scale_slice", self.dtype.str, kind, wg),
+            lambda: _make_gather_scale_slice_kernel(self.dtype, kind, wg),
         )
-        del u_H
 
-        if tail_work:
-            ex_tail = _get_exec(
-                self,
-                queue.context,
-                ("gather_scale_tail", self.dtype.str, kind, wg),
-                lambda: _make_gather_scale_tail_kernel(self.dtype, kind, wg),
-            )
-            for (
-                n_lv,
-                loc_view,
-                loc_ids_dev,
-                tgt_pos_dev,
-                tail_oct_pmat,
-                tail_sc_dev,
-            ) in tail_work:
-                n_tail = tail_oct_pmat.n_in
-                tail_in = cla.empty(queue, (n_lv, n_tail), dtype=self.dtype, allocator=alloc)
-                evt, _ = ex_tail(
-                    queue,
-                    local_exps=loc_view,
-                    loc_idx=loc_ids_dev,
-                    tail_scale=tail_sc_dev,
-                    tail_out=tail_in,
-                    n_lev_boxes=n_lv,
-                    n_loc_boxes=int(loc_view.shape[0]),
-                    n_loc_coeffs=int(loc_view.shape[1]),
-                    tail_offset=self.n_tgt_H,
-                    n_tail=n_tail,
-                    wait_for=[evt, *getattr(loc_view, "events", ())],
-                )
-                evt = self._run_parity_matvec(
-                    tail_in,
-                    tail_oct_pmat,
-                    y_oct_h,
-                    n_boxes=n_lv,
-                    src_idx_dev=self._tbox_range_dev[:n_lv],
-                    dst_idx_dev=tgt_pos_dev,
-                    accumulate=True,
-                    wait_for=[evt],
-                )
-                del tail_in
-
-        # 3. Fused octant butterfly + scatter directly into tree-order pot
+        pending_in = self._pending_h_accum
+        self._pending_h_accum = None
         pot = w.output_zeros()
-        evt = self._run_octant_butterfly_scatter(
-            y_oct_h, pot[0], accumulate=False, wait_for=[evt]
-        )
-        del y_oct_h
-        pot[0].add_event(evt)
+
+        for k_idx, st in enumerate(self._target_states):
+            if pending_in is not None:
+                u_H = pending_in[k_idx]
+                evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
+            else:
+                u_H = cla.zeros(
+                    queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
+                )
+                evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
+
+            extra_tail_by_lev: dict[
+                int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array]
+            ] = {}
+            for lev, loc_view, tgt_pos_dev, loc_ids_dev in lev_views:
+                info = st.l2p_by_lev[lev]
+                n_lv = int(tgt_pos_dev.size)
+                n_copy = int(info["n_copy"])
+                wait_loc = [evt, *getattr(loc_view, "events", ())]
+
+                if info["is_direct_add"]:
+                    evt, _ = ex_add(
+                        queue,
+                        local_exps=loc_view,
+                        tgt_pos=tgt_pos_dev,
+                        loc_idx=loc_ids_dev,
+                        h_scale=info["h_scale_dev"],
+                        u_H=u_H,
+                        n_lev_boxes=n_lv,
+                        n_loc_boxes=int(loc_view.shape[0]),
+                        n_loc_coeffs=int(loc_view.shape[1]),
+                        n_tboxes=plan.n_tboxes,
+                        n_tgt_h=self.n_tgt_H,
+                        n_copy=n_copy,
+                        wait_for=wait_loc,
+                    )
+                else:
+                    # Target derivative: gather+scale local prefix, then parity-blocked D_k into u_H
+                    loc_in = cla.empty(queue, (n_lv, n_copy), dtype=self.dtype, allocator=alloc)
+                    evt, _ = ex_slice(
+                        queue,
+                        local_exps=loc_view,
+                        loc_idx=loc_ids_dev,
+                        slice_scale=info["h_scale_dev"],
+                        slice_out=loc_in,
+                        n_lev_boxes=n_lv,
+                        n_loc_boxes=int(loc_view.shape[0]),
+                        n_loc_coeffs=int(loc_view.shape[1]),
+                        slice_offset=0,
+                        n_slice=n_copy,
+                        wait_for=wait_loc,
+                    )
+                    evt = self._run_parity_matvec(
+                        loc_in,
+                        info["D_pmat"],
+                        u_H,
+                        n_boxes=n_lv,
+                        src_idx_dev=self._tbox_range_dev[:n_lv],
+                        dst_idx_dev=tgt_pos_dev,
+                        accumulate=True,
+                        wait_for=[evt],
+                    )
+                    del loc_in
+
+                tail_pmat = info["tail_oct_pmat"]
+                tail_sc_dev = info["tail_scale_dev"]
+                if tail_pmat is not None and tail_sc_dev is not None:
+                    n_tail = tail_pmat.n_in
+                    tail_in = cla.empty(queue, (n_lv, n_tail), dtype=self.dtype, allocator=alloc)
+                    evt, _ = ex_slice(
+                        queue,
+                        local_exps=loc_view,
+                        loc_idx=loc_ids_dev,
+                        slice_scale=tail_sc_dev,
+                        slice_out=tail_in,
+                        n_lev_boxes=n_lv,
+                        n_loc_boxes=int(loc_view.shape[0]),
+                        n_loc_coeffs=int(loc_view.shape[1]),
+                        slice_offset=int(info["tail_offset"]),
+                        n_slice=n_tail,
+                        wait_for=[evt, *getattr(loc_view, "events", ())],
+                    )
+                    extra_tail_by_lev[lev] = (tail_in, tail_pmat, tgt_pos_dev)
+
+            evt = self._decode_u_H_to_pot(
+                u_H,
+                pot[k_idx],
+                accumulate=False,
+                extra_tail_by_lev=extra_tail_by_lev or None,
+                wait_for=[evt],
+            )
+            del u_H
+            extra_tail_by_lev.clear()
+            pot[k_idx].add_event(evt)
+
         return pot, w._stage_timing(timing_start)
 
 
