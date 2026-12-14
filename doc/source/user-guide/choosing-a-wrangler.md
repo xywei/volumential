@@ -271,6 +271,37 @@ CPU classes never belong in one table whatever produced them.
    at the tolerance your gates assert rather than at the tolerance that looks
    small.
 
+## Accelerating Laplace leaf stages with `pde_conforming`
+
+For 2D and 3D scalar Laplace problems using sumpy's
+`LinearPDEConformingVolumeTaylor` expansions,
+{class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler`
+accepts `pde_conforming=True` (or a
+{class}`~volumential.wranglers.pde_conforming.PDEConformingConfig` / dict):
+
+```python
+from volumential.wranglers import FPNDSumpyExpansionWrangler, PDEConformingConfig
+
+# Source-exact default: conforming H_{q+1} targets, parity-blocked P2M/L2P,
+# and oblique muted-bubble elimination on the full q^d source space.
+wrangler = FPNDSumpyExpansionWrangler(..., pde_conforming=True)
+
+# Opt-in l2-ball source compression for extra List 1 throughput and smaller tables
+# on smooth isotropic fields.
+wrangler_l2 = FPNDSumpyExpansionWrangler(
+    ...,
+    pde_conforming=PDEConformingConfig(source_truncation="euclidean"),
+)
+```
+
+When active, P2M uses a separable $O(q^{d+1})$ Chebyshev transform and
+$2^d$-way parity-blocked unit-box matvec, List 1 subtracts an online local
+particular solution $u_p$ and projects active cases onto sumpy's exact
+harmonic basis $\mathcal{H}_{p}$, and L2P fuses directly into the same
+harmonic accumulator with a single octant-folded parity decode back to the
+$q^d$ nodes. Non-Laplace kernels, derivative kernels, partial boxes, and
+non-PDE-conforming expansions automatically fall back to the standard path.
+
 ## Related
 
 - {doc}`volume-fmm-workflow` — what each wrangler is and what it plugs into.

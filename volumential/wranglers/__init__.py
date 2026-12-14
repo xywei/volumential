@@ -33,6 +33,10 @@ from volumential.wranglers.fmmlib_backend import (
 from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
 from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
+from volumential.wranglers.pde_conforming import (
+    PDEConformingBoxcodeEngine,
+    PDEConformingConfig,
+)
 from volumential.wranglers.sumpy_backend import (
     FPNDExpansionWrangler,
     FPNDSumpyExpansionWrangler,
@@ -52,6 +56,8 @@ __all__ = [
     "FPNDTreeIndependentDataForWrangler",
     "List4UpsamplingMixin",
     "NearFieldPayloadCacheMixin",
+    "PDEConformingBoxcodeEngine",
+    "PDEConformingConfig",
     "SumpyTimingFuture",
     "inverse_id_map",
     "level_to_rscale",

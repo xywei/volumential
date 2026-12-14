@@ -82,6 +82,9 @@ Module map
 
   * :mod:`volumential.wranglers.sumpy_backend` — :mod:`sumpy` far-field
     backend.
+  * :mod:`volumential.wranglers.pde_conforming` — PDE-conforming target basis,
+    parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
+    :math:`\ell_2` source compression for 2D/3D scalar Laplace Sumpy wranglers.
   * :mod:`volumential.wranglers.fmmlib_backend` and
     :mod:`volumential.wranglers.fmmlib_batched` — :mod:`pyfmmlib` CPU far-field
     backend with batched stage execution.
