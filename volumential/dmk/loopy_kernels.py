@@ -145,16 +145,39 @@ def resolve_transform_kind(
 
 
 def _as_contiguous_dev(
-    queue: cl.CommandQueue, arr: cla.Array | np.ndarray
+    queue: cl.CommandQueue,
+    arr: cla.Array | np.ndarray,
+    *,
+    wait_for: Sequence[cl.Event] | None = None,
 ) -> cla.Array:
     """Return *arr* as a C-contiguous device array, preserving offset views."""
     if isinstance(arr, cla.Array):
         if arr.flags.c_contiguous:
             return arr
-        # Stride-aware fallback for non-C-contiguous or Fortran-order views;
-        # arr.get(queue=queue) synchronizes on producer events before copying.
+        if not arr.flags.forc:
+            raise ValueError(
+                "strided non-contiguous device arrays are not supported; "
+                "pass a C- or Fortran-contiguous array"
+            )
+        if wait_for:
+            cl.wait_for_events(list(wait_for))
+        # Fortran-order device arrays are repacked to C-order after waiting on
+        # both explicit wait_for dependencies and the array's own events.
         return cla.to_device(queue, np.ascontiguousarray(arr.get(queue=queue)))
     return cla.to_device(queue, np.ascontiguousarray(arr))
+
+
+def _arrays_overlap(a: cla.Array, b: cla.Array) -> bool:
+    """Return True if two device arrays alias overlapping byte ranges."""
+    if a.nbytes == 0 or b.nbytes == 0:
+        return False
+    if a.base_data != b.base_data:
+        return False
+    a_lo = int(a.offset)
+    a_hi = a_lo + int(a.nbytes)
+    b_lo = int(b.offset)
+    b_hi = b_lo + int(b.nbytes)
+    return a_lo < b_hi and b_lo < a_hi
 
 
 def _collect_events(
@@ -2027,26 +2050,31 @@ def pw_directional_colleague_translate(
     axis shift with the Fourier symbol multiplication.
 
     :arg queue: OpenCL command queue.
-    :arg src_pw_dev: source plane waves of shape ``(n_boxes, n_in, *pw_shape)``.
-    :arg symbol_dev: Fourier symbol of shape ``(n_out, n_in, *pw_shape)``.
-    :arg shifts_minus_dev: ``dim`` 1D arrays of shape ``(pw_shape[a],)`` holding
-        phase shifts applied to ``nbr_minus[a]``.
-    :arg shifts_plus_dev: ``dim`` 1D arrays of shape ``(pw_shape[a],)`` holding
-        phase shifts applied to ``nbr_plus[a]``.
-    :arg nbr_minus_dev: ``dim`` ``int32`` arrays of shape ``(n_boxes,)`` giving
-        the ``-1`` neighbor index along each axis (``-1`` if absent).
-    :arg nbr_plus_dev: ``dim`` ``int32`` arrays of shape ``(n_boxes,)`` giving
-        the ``+1`` neighbor index along each axis (``-1`` if absent).
-    :arg out_pw_dev: optional preallocated output array of shape
-        ``(n_boxes, n_out, *pw_shape)``.
+    :arg src_pw_dev: contiguous source plane waves of shape
+        ``(n_boxes, n_in, *pw_shape)`` with ``n_in >= 1``.
+    :arg symbol_dev: contiguous Fourier symbol of shape
+        ``(n_out, n_in, *pw_shape)`` with ``n_out >= 1``.
+    :arg shifts_minus_dev: ``dim`` 1D contiguous arrays of shape
+        ``(pw_shape[a],)`` holding phase shifts applied to ``nbr_minus[a]``.
+    :arg shifts_plus_dev: ``dim`` 1D contiguous arrays of shape
+        ``(pw_shape[a],)`` holding phase shifts applied to ``nbr_plus[a]``.
+    :arg nbr_minus_dev: ``dim`` ``int32`` contiguous arrays of shape
+        ``(n_boxes,)`` giving the ``-1`` neighbor index along each axis
+        (``-1`` if absent).
+    :arg nbr_plus_dev: ``dim`` ``int32`` contiguous arrays of shape
+        ``(n_boxes,)`` giving the ``+1`` neighbor index along each axis
+        (``-1`` if absent).
+    :arg out_pw_dev: optional preallocated C-contiguous output array of shape
+        ``(n_boxes, n_out, *pw_shape)`` that must not alias *symbol_dev*,
+        shift tables, or neighbor tables.
     :arg accumulate: if True, add into *out_pw_dev* instead of overwriting.
     :arg transform: Loopy transform selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
     :arg cache_owner: optional executor cache owner.
     :arg wait_for: optional OpenCL events to wait for.
     :returns: ``(out_pw_dev, event)``.
     """
-    src_arr = _as_contiguous_dev(queue, src_pw_dev)
-    sym_arr = _as_contiguous_dev(queue, symbol_dev)
+    src_arr = _as_contiguous_dev(queue, src_pw_dev, wait_for=wait_for)
+    sym_arr = _as_contiguous_dev(queue, symbol_dev, wait_for=wait_for)
     if src_arr.ndim not in (4, 5):
         raise ValueError(
             f"src_pw_dev must have shape (n_boxes, n_in, *pw_shape) in 2D or 3D, "
@@ -2067,11 +2095,16 @@ def pw_directional_colleague_translate(
             f"(n_out, n_in={n_in}, *pw_shape={pw_shape})"
         )
     n_out = int(sym_arr.shape[0])
+    if n_in < 1 or n_out < 1:
+        raise ValueError(
+            f"pw_directional_colleague_translate requires positive channel counts; "
+            f"got n_in={n_in}, n_out={n_out}"
+        )
 
-    sh_m = [_as_contiguous_dev(queue, s) for s in shifts_minus_dev]
-    sh_p = [_as_contiguous_dev(queue, s) for s in shifts_plus_dev]
-    nb_m = [_as_contiguous_dev(queue, n) for n in nbr_minus_dev]
-    nb_p = [_as_contiguous_dev(queue, n) for n in nbr_plus_dev]
+    sh_m = [_as_contiguous_dev(queue, s, wait_for=wait_for) for s in shifts_minus_dev]
+    sh_p = [_as_contiguous_dev(queue, s, wait_for=wait_for) for s in shifts_plus_dev]
+    nb_m = [_as_contiguous_dev(queue, n, wait_for=wait_for) for n in nbr_minus_dev]
+    nb_p = [_as_contiguous_dev(queue, n, wait_for=wait_for) for n in nbr_plus_dev]
     if not (len(sh_m) == len(sh_p) == len(nb_m) == len(nb_p) == dim):
         raise ValueError(f"expected {dim} shift and neighbor arrays")
 
@@ -2096,6 +2129,12 @@ def pw_directional_colleague_translate(
         if out_pw_dev.shape != expected_out_shape:
             raise ValueError(
                 f"out_pw_dev shape {out_pw_dev.shape} != expected {expected_out_shape}"
+            )
+        if _arrays_overlap(out_pw_dev, sym_arr) or any(
+            _arrays_overlap(out_pw_dev, arr) for arr in (*sh_m, *sh_p, *nb_m, *nb_p)
+        ):
+            raise ValueError(
+                "out_pw_dev must not overlap symbol_dev, shift, or neighbor buffers"
             )
         out_arr = out_pw_dev
         out_dtype = np.dtype(out_arr.dtype)

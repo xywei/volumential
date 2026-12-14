@@ -901,49 +901,66 @@ class DMKBoxTreeSolver:
         if resolved_n_proxy is None and hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
             import scipy.special as sp
 
-            # Select smallest Chebyshev order resolving every level's symbol-weighted
-            # plane-wave envelope: max_k [2 * |J_p(0.5 * b * k)| * |S(k)| / max|S|] <= 0.1 * eps.
+            from volumential.dmk.kernels import DMKKernel
+
+            # Use the radial symbol-weighted envelope only for built-in isotropic
+            # DMKKernel subclasses; retain the conservative frequency-only bound for
+            # arbitrary custom DMKKernelProtocol implementations.
+            use_radial_env = isinstance(kernel, DMKKernel)
             eps_tol = float(getattr(plan, "eps", 1e-6))
             level_profiles: list[tuple[np.ndarray, np.ndarray]] = []
 
-            # Root level 1D radial profile
+            # Root level 1D profile
             b0 = float(self.root_extent)
             k1_r, _, win_r = _resolve_plan_pw_grid(plan, self.dim, 0, b0, is_root=True)
             k_pos_r = np.abs(k1_r[k1_r >= 0.0])
-            k_r_grids = tuple(
-                k_pos_r if a == 0 else np.zeros_like(k_pos_r) for a in range(self.dim)
-            )
-            k_r_vec = np.stack(k_r_grids, axis=0)
-            sr_raw = _normalize_kernel_eval(
-                _call_root_fourier(kernel, k_r_grids, k_r_vec, self.sigma_levels[0], win_r),
-                self.n_out,
-                self.n_in,
-                (k_pos_r.size,),
-            )
-            sr_env = np.max(np.abs(sr_raw), axis=(0, 1))
-            sr_max = float(np.max(sr_env)) if sr_env.size else 1.0
-            level_profiles.append((0.5 * b0 * k_pos_r, sr_env / max(sr_max, 1e-300)))
+            if use_radial_env:
+                k_r_grids = tuple(
+                    k_pos_r if a == 0 else np.zeros_like(k_pos_r)
+                    for a in range(self.dim)
+                )
+                k_r_vec = np.stack(k_r_grids, axis=0)
+                sr_raw = _normalize_kernel_eval(
+                    _call_root_fourier(
+                        kernel, k_r_grids, k_r_vec, self.sigma_levels[0], win_r
+                    ),
+                    self.n_out,
+                    self.n_in,
+                    (k_pos_r.size,),
+                )
+                sr_env = np.max(np.abs(sr_raw), axis=(0, 1))
+                sr_max = float(np.max(sr_env)) if sr_env.size else 1.0
+                env_r = sr_env / max(sr_max, 1e-300)
+            else:
+                env_r = np.ones_like(k_pos_r)
+            level_profiles.append((0.5 * b0 * k_pos_r, env_r))
 
-            # Difference level 1D radial profiles
-            for lev in range(len(plan.diff_levels)):
+            # Difference levels actually present in the tree
+            n_tree_diff_levels = min(self.max_level, len(plan.diff_levels))
+            for lev in range(n_tree_diff_levels):
                 b_l = self.root_extent * (0.5**lev)
                 k1_l, _, _ = _resolve_plan_pw_grid(plan, self.dim, lev, b_l, is_root=False)
                 k_pos_l = np.abs(k1_l[k1_l >= 0.0])
-                k_l_grids = tuple(
-                    k_pos_l if a == 0 else np.zeros_like(k_pos_l) for a in range(self.dim)
-                )
-                k_l_vec = np.stack(k_l_grids, axis=0)
-                sc_l = self.sigma_levels[lev]
-                sf_l = self.sigma_levels[lev + 1]
-                sl_raw = _normalize_kernel_eval(
-                    _call_diff_fourier(kernel, k_l_grids, k_l_vec, sf_l, sc_l),
-                    self.n_out,
-                    self.n_in,
-                    (k_pos_l.size,),
-                )
-                sl_env = np.max(np.abs(sl_raw), axis=(0, 1))
-                sl_max = float(np.max(sl_env)) if sl_env.size else 1.0
-                level_profiles.append((0.5 * b_l * k_pos_l, sl_env / max(sl_max, 1e-300)))
+                if use_radial_env:
+                    k_l_grids = tuple(
+                        k_pos_l if a == 0 else np.zeros_like(k_pos_l)
+                        for a in range(self.dim)
+                    )
+                    k_l_vec = np.stack(k_l_grids, axis=0)
+                    sc_l = self.sigma_levels[lev]
+                    sf_l = self.sigma_levels[lev + 1]
+                    sl_raw = _normalize_kernel_eval(
+                        _call_diff_fourier(kernel, k_l_grids, k_l_vec, sf_l, sc_l),
+                        self.n_out,
+                        self.n_in,
+                        (k_pos_l.size,),
+                    )
+                    sl_env = np.max(np.abs(sl_raw), axis=(0, 1))
+                    sl_max = float(np.max(sl_env)) if sl_env.size else 1.0
+                    env_l = sl_env / max(sl_max, 1e-300)
+                else:
+                    env_l = np.ones_like(k_pos_l)
+                level_profiles.append((0.5 * b_l * k_pos_l, env_l))
 
             p_cand = max(self.q_order, 4)
             # Account for 2 * dim 1D Chebyshev interpolations (source + target per axis).

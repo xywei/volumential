@@ -883,6 +883,7 @@ def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch,
         csr_starts.append(len(pair_sbox))
 
     cache = DMKExecutorCache()
+    dir_cache = DMKExecutorCache()
     out_csr, e1 = pw_colleague_translate(
         queue,
         src_pw,
@@ -903,10 +904,19 @@ def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch,
         nbr_minus,
         nbr_plus,
         transform=transform,
-        cache_owner=cache,
+        cache_owner=dir_cache,
     )
     e1.wait()
     e2.wait()
+    if transform == "gpu":
+        dir_keys = [key for (_ctx, key) in dir_cache._dmk_executors]
+        assert any(
+            key[0] == "dmk_pw_axis_shift" and key[-2] == "gpu" for key in dir_keys
+        )
+        assert any(
+            key[0] == "dmk_pw_axis_shift_sym" and key[-2] == "gpu" for key in dir_keys
+        )
+        assert not any(key[-2] == "cpu" for key in dir_keys)
     ref = out_csr.get(queue=queue)
     got = out_dir.get(queue=queue)
     rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
