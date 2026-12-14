@@ -147,8 +147,15 @@ class PDEConformingConfig:
                 f"unknown transform={self.transform!r}; "
                 "expected 'auto', 'cpu', or 'gpu'"
             )
-        if self.harm_deg is not None and int(self.harm_deg) < 0:
-            raise ValueError(f"harm_deg must be non-negative, got {self.harm_deg!r}")
+        if self.harm_deg is not None:
+            if isinstance(self.harm_deg, bool) or not isinstance(
+                self.harm_deg, (int, np.integer)
+            ):
+                raise TypeError(
+                    f"harm_deg must be an int or None, got {type(self.harm_deg).__name__}"
+                )
+            if int(self.harm_deg) < 0:
+                raise ValueError(f"harm_deg must be non-negative, got {self.harm_deg!r}")
 
 
 def normalize_pde_conforming_config(
@@ -1174,7 +1181,14 @@ class PDEConformingBoxcodeEngine:
 
         target_kernels = wrangler.tree_indep.target_kernels
         if len(target_kernels) != 1 or type(target_kernels[0]) is not LaplaceKernel:
-            return False, "requires single scalar LaplaceKernel"
+            return False, "requires single scalar LaplaceKernel target"
+
+        source_kernels = getattr(wrangler.tree_indep, "expansion_source_kernels", None)
+        if (
+            source_kernels is not None
+            and (len(source_kernels) != 1 or type(source_kernels[0]) is not LaplaceKernel)
+        ):
+            return False, "requires single undifferentiated LaplaceKernel source"
 
         # Verify LinearPDEConformingVolumeTaylor expansions across all level orders
         for ord_val in sorted({int(o) for o in wrangler.level_orders}):
@@ -1191,12 +1205,40 @@ class PDEConformingBoxcodeEngine:
         if np.any((counts != 0) & (counts != n_q)):
             return False, "partially populated boxes detected"
 
+        # Verify List 1 scaling policy is supported by canonical/per-level Loopy plans
+        out_knl = target_kernels[0]
+        tables = wrangler.near_field_table[repr(out_knl)]
+        tbl0 = tables[0]
+        eval_dtype = _list1_eval_dtype(wrangler.dtype, out_knl)
+        symmetry_source_direction = _extract_symmetry_source_direction(
+            out_knl, wrangler.source_extra_kwargs, wrangler.queue
+        )
+        for tbl in tables:
+            tbl.symmetry_source_direction = symmetry_source_direction
+        cache_key = (
+            repr(out_knl),
+            tuple(int(np.asarray(tbl.data).ctypes.data) for tbl in tables),
+            tuple(int(np.asarray(tbl.data).size) for tbl in tables),
+            tuple(_table_data_fingerprint(tbl.data) for tbl in tables),
+            np.dtype(eval_dtype).str,
+            None
+            if symmetry_source_direction is None
+            else tuple(np.asarray(symmetry_source_direction, dtype=float).tolist()),
+        )
+        payload = wrangler._get_cached_nearfield_payload(
+            cache_key, wrangler.queue, tbl0, tables, eval_dtype
+        )
+        near_field = _get_list1_evaluator(
+            wrangler, out_knl, payload["table_data_shapes"], wrangler.list1_extra_kwargs
+        )
+        if _scaling_power_and_log_flag(near_field) is None:
+            return False, "unsupported custom List 1 scaling policy"
+
         return True, "ok"
 
     def _ensure_setup(self) -> None:
         if self._setup_done:
             return
-        self._setup_done = True
 
         from sumpy.e2p import E2PFromSingleBox
         from sumpy.p2e import P2EFromSingleBox
@@ -1250,6 +1292,9 @@ class PDEConformingBoxcodeEngine:
             )
         scaling_power, has_log_disp = scaling_info
         policy = near_field.get_kernel_scaling_policy("sbox")
+        near_field._check_single_table_source_levels(
+            queue, trav.neighbor_source_boxes_lists, tree.box_levels, table_start_lev
+        )
         orbit_data = payload["get_grouped_orbit_matrices"]()
         particle_local_ids = _compute_box_local_ids(queue, tree, tbl0.n_q_points)
 
@@ -1343,11 +1388,17 @@ class PDEConformingBoxcodeEngine:
         src_raw_par = [_mode_parity(m) for m in modes_src]
         S_up_oct = _fold_modal_to_octant_matrix(S_up_raw, src_raw_par, oct_meta)
 
-        # Probe Sumpy's exact LinearPDEConformingVolumeTaylor H_{deg_H} basis
-        default_hd = q + 1 if q >= 4 else q
+        # Probe Sumpy's exact LinearPDEConformingVolumeTaylor H_{deg_H} basis.
+        # Unaliased GL rank bound: H_{q+1} for q >= 4, H_3 for q == 3, H_1 for q == 2.
+        default_hd = q + 1 if q >= 4 else (3 if q == 3 else 1)
         deg_H = default_hd if cfg.harm_deg is None else int(cfg.harm_deg)
         loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(out_knl, deg_H)
         n_tgt_H = len(loc_H)
+        if n_tgt_H > n_q:
+            raise ValueError(
+                f"Harmonic basis H_{deg_H} has {n_tgt_H} modes, exceeding {q}^{dim}={n_q} "
+                "Gauss-Legendre nodes; reduce harm_deg."
+            )
         h_ids = list(loc_H.get_coefficient_identifiers())
         h_par = [_mode_parity(mi) for mi in h_ids]
         l2p_H_knl = E2PFromSingleBox(loc_H, [out_knl])
@@ -1423,7 +1474,8 @@ class PDEConformingBoxcodeEngine:
             M_c = M_tbl[np.ix_(c_to_tbl, c_to_tbl)]
             M_on_src = M_c @ V_src
             if cid in self_cids:
-                M_on_src = M_on_src - (table_ext * table_ext) * S_up_act
+                tbl_lev_ext = float(tables[tlev].source_box_extent)
+                M_on_src = M_on_src - (tbl_lev_ext * tbl_lev_ext) * S_up_act
             T_cases[idx_k] = (P_H @ M_on_src).astype(dtype, copy=False)
 
         if plan.n_pairs > 0:
@@ -1438,10 +1490,13 @@ class PDEConformingBoxcodeEngine:
             pair_comp_cid = np.zeros(1, dtype=np.int32)
 
         # Probe Sumpy P2M & L2P tail once per distinct FMM order at unit scale
-        self._p2m_by_order: dict[int, tuple[_ParitySparseMatrixDev, np.ndarray]] = {}
-        self._l2p_tail_by_order: dict[int, tuple[int, _ParitySparseMatrixDev | None, np.ndarray]] = {}
+        self._p2m_by_order: dict[int, tuple[_ParitySparseMatrixDev, np.ndarray, bool]] = {}
+        self._l2p_tail_by_order: dict[
+            int, tuple[int, _ParitySparseMatrixDev | None, np.ndarray, bool]
+        ] = {}
         for ord_val in sorted({int(o) for o in w.level_orders}):
             mp_exp = w.tree_indep.multipole_expansion(ord_val)
+            mp_use_rscale = bool(getattr(mp_exp, "use_rscale", True))
             mp_degs = np.array(
                 [sum(mi) for mi in mp_exp.get_coefficient_identifiers()], dtype=np.int32
             )
@@ -1466,9 +1521,14 @@ class PDEConformingBoxcodeEngine:
             ):
                 mp_dev = mp_dev[0]
             M_p2m_ref = np.ascontiguousarray(actx.to_numpy(mp_dev).T, dtype=dtype)
-            self._p2m_by_order[ord_val] = (_pack_parity_matrix(queue, M_p2m_ref), mp_degs)
+            self._p2m_by_order[ord_val] = (
+                _pack_parity_matrix(queue, M_p2m_ref),
+                mp_degs,
+                mp_use_rscale,
+            )
 
             loc_exp = w.tree_indep.local_expansion(ord_val)
+            loc_use_rscale = bool(getattr(loc_exp, "use_rscale", True))
             loc_ids = list(loc_exp.get_coefficient_identifiers())
             n_loc = len(loc_ids)
             loc_degs = np.array([sum(mi) for mi in loc_ids], dtype=np.int32)
@@ -1511,7 +1571,12 @@ class PDEConformingBoxcodeEngine:
                 tail_par = [_mode_parity(mi) for mi in loc_ids[n_tgt_H:]]
                 M_tail_oct = _fold_modal_to_octant_matrix(M_tail, tail_par, oct_meta)
                 tail_oct_dev = _pack_parity_matrix(queue, M_tail_oct.astype(dtype), tol=0.0)
-            self._l2p_tail_by_order[ord_val] = (n_copy, tail_oct_dev, loc_degs)
+            self._l2p_tail_by_order[ord_val] = (
+                n_copy,
+                tail_oct_dev,
+                loc_degs,
+                loc_use_rscale,
+            )
 
         # Map tree box ids -> compact active_idx / target_pos
         box_levels = tree.box_levels.get(queue=queue).astype(np.int32)
@@ -1612,6 +1677,7 @@ class PDEConformingBoxcodeEngine:
         self._l2p_level_cache: dict[
             int, tuple[cla.Array, cla.Array, cla.Array, cla.Array | None]
         ] = {}
+        self._setup_done = True
 
     def _encode_src_modes(
         self, values_tree_dev: cla.Array, *, is_weighted: bool
@@ -1795,7 +1861,9 @@ class PDEConformingBoxcodeEngine:
 
         src_w0 = src_weights[0].with_queue(queue)
         src_raw_dev, src_act_dev, evt = self._encode_src_modes(src_w0, is_weighted=True)
-        if self.config.reuse_encoded_src:
+        # Only cache encoded source modes during a driver-owned single-field FMM pass so
+        # standalone eval_direct() calls can never consume a stale field from form_multipoles().
+        if self.config.reuse_encoded_src and getattr(w, "_pde_driver_pass_active", False):
             src_raw_dev.add_event(evt)
             src_act_dev.add_event(evt)
             self._cached_src_raw = src_raw_dev
@@ -1816,14 +1884,14 @@ class PDEConformingBoxcodeEngine:
             if start == stop:
                 continue
             ord_val = int(w.level_orders[lev])
-            pmat, mp_degs = self._p2m_by_order[ord_val]
+            pmat, mp_degs, mp_use_rscale = self._p2m_by_order[ord_val]
             src_lev_start_ibox, mp_view = w.multipole_expansions_view(mpoles, lev)
             if lev not in self._p2m_level_cache:
                 lev_boxes = src_boxes_host[start:stop].astype(np.int32)
                 act_ids = self._box_to_active[lev_boxes].astype(np.int32)
                 dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
                 b_l = float(w.tree.root_extent) * (0.5**lev)
-                rs_l = float(w.level_to_rscale(lev))
+                rs_l = float(w.level_to_rscale(lev)) if mp_use_rscale else 1.0
                 out_sc = ((b_l**self.dim) * ((b_l / rs_l) ** mp_degs)).astype(self.dtype)
                 self._p2m_level_cache[lev] = (
                     cla.to_device(queue, act_ids),
@@ -1865,6 +1933,7 @@ class PDEConformingBoxcodeEngine:
 
         if (
             self.config.reuse_encoded_src
+            and getattr(w, "_pde_driver_pass_active", False)
             and self._cached_src_act is not None
             and self._cached_src_raw is not None
         ):
@@ -2056,7 +2125,7 @@ class PDEConformingBoxcodeEngine:
             if start == stop:
                 continue
             ord_val = int(w.level_orders[lev])
-            n_copy, tail_oct_pmat, loc_degs = self._l2p_tail_by_order[ord_val]
+            n_copy, tail_oct_pmat, loc_degs, loc_use_rscale = self._l2p_tail_by_order[ord_val]
             tgt_lev_start_ibox, loc_view = w.local_expansions_view(local_exps, lev)
             if lev not in self._l2p_level_cache:
                 lev_tboxes = tboxes_host[start:stop].astype(np.int32)
@@ -2066,7 +2135,7 @@ class PDEConformingBoxcodeEngine:
                 tgt_pos = tgt_pos[valid]
                 loc_ids = (lev_tboxes - int(tgt_lev_start_ibox)).astype(np.int32)
                 b_l = float(w.tree.root_extent) * (0.5**lev)
-                rs_l = float(w.level_to_rscale(lev))
+                rs_l = float(w.level_to_rscale(lev)) if loc_use_rscale else 1.0
                 h_sc = ((b_l / rs_l) ** loc_degs[:n_copy]).astype(self.dtype)
                 tail_sc_dev = (
                     cla.to_device(

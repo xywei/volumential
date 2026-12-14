@@ -400,6 +400,7 @@ class FPNDSumpyExpansionWrangler(
         self.pde_conforming = normalize_pde_conforming_config(pde_conforming)
         self._pde_conforming_engine: PDEConformingBoxcodeEngine | None = None
         self._pde_defer_list1_decode = False
+        self._pde_driver_pass_active = False
         if self.pde_conforming is not None:
             ok, reason = PDEConformingBoxcodeEngine.check_compatibility(self)
             if ok:
@@ -474,7 +475,11 @@ class FPNDSumpyExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """P2M: form multipole expansions in *source_boxes*."""
-        if self._pde_conforming_engine is not None:
+        if (
+            self._pde_conforming_engine is not None
+            and level_start_source_box_nrs is self.traversal.level_start_source_box_nrs
+            and source_boxes is self.traversal.source_boxes
+        ):
             return self._pde_conforming_engine.form_multipoles(
                 level_start_source_box_nrs, source_boxes, src_weights
             )
@@ -559,7 +564,14 @@ class FPNDSumpyExpansionWrangler(
         mode_coefs: FMMArray,
     ) -> StageResult:
         """Near-field stage: one table-based pass per target kernel."""
-        if self._pde_conforming_engine is not None:
+        if (
+            self._pde_conforming_engine is not None
+            and target_boxes is self.traversal.target_boxes
+            and neighbor_source_boxes_starts
+            is self.traversal.neighbor_source_boxes_starts
+            and neighbor_source_boxes_lists
+            is self.traversal.neighbor_source_boxes_lists
+        ):
             return self._pde_conforming_engine.eval_direct(
                 mode_coefs, defer_decode=bool(self._pde_defer_list1_decode)
             )
@@ -759,7 +771,11 @@ class FPNDSumpyExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2P: evaluate local expansions at the targets."""
-        if self._pde_conforming_engine is not None:
+        if (
+            self._pde_conforming_engine is not None
+            and level_start_target_box_nrs is self.traversal.level_start_target_box_nrs
+            and target_boxes is self.traversal.target_boxes
+        ):
             return self._pde_conforming_engine.eval_locals(
                 level_start_target_box_nrs, target_boxes, local_exps
             )

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import numpy as np
-import pyopencl as cl
 import pyopencl.array as cla
 import pytest
 import sumpy.expansion.local as sel
@@ -113,14 +112,17 @@ def test_pde_conforming_config_validation():
         PDEConformingConfig(transform="fpga")
     with pytest.raises(ValueError, match="harm_deg"):
         PDEConformingConfig(harm_deg=-1)
+    with pytest.raises(TypeError, match="harm_deg"):
+        PDEConformingConfig(harm_deg=-0.5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="harm_deg"):
+        PDEConformingConfig(harm_deg=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="pde_conforming"):
         normalize_pde_conforming_config("yes")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(("dim", "q"), [(2, 3), (2, 4), (2, 6), (3, 3), (3, 4)])
-def test_octant_folding_exact_even_and_odd_orders(ctx_factory, dim: int, q: int):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
+def test_octant_folding_exact_even_and_odd_orders(fp64_queue, dim: int, q: int):
+    queue = fp64_queue
     xi_1d, _, _, _ = _build_1d_gl_to_cheb(q)
     grids = np.meshgrid(*([xi_1d] * dim), indexing="ij")
     pts = np.stack([g.ravel() for g in grids], axis=0)
@@ -160,9 +162,9 @@ def test_oblique_muted_bubble_stripping_properties(dim: int, q: int, expected_mu
 # ---------------------------------------------------------------------------
 
 
-def test_2d_uniform_exact_stage_parity_and_options(ctx_factory, tmp_path):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
+def test_2d_uniform_exact_stage_parity_and_options(fp64_queue, tmp_path):
+    queue = fp64_queue
+    ctx = queue.context
     dim, q, level, p_fmm = 2, 6, 4, 10
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
         ctx, queue, tmp_path, dim=dim, q=q, level=level
@@ -260,10 +262,24 @@ def test_2d_uniform_exact_stage_parity_and_options(ctx_factory, tmp_path):
     u_far_pde = drive_volume_fmm(trav, w_exact, sw_dev, f_dev, exclude_list1=True)[0].get(queue)
     assert np.linalg.norm(u_far_pde - u_far_base) / np.linalg.norm(u_far_base) < 1e-13
 
+    # 6. Standalone eval_direct must not consume cached modes from an earlier form_multipoles
+    w_cpu.form_multipoles(trav.level_start_source_box_nrs, trav.source_boxes, [sw_tree])
+    z_out, _ = w_cpu.eval_direct(
+        trav.target_boxes,
+        trav.neighbor_source_boxes_starts,
+        trav.neighbor_source_boxes_lists,
+        cla.zeros_like(f_dev),
+    )
+    assert float(np.max(np.abs(z_out[0].get(queue)))) == 0.0
 
-def test_2d_adaptive_multilevel_log_displacement(ctx_factory, tmp_path):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
+    # 7. check_finite=True disables deferral so full List 1 output is checked
+    u_cf = drive_volume_fmm(trav, w_cpu, sw_dev, f_dev, check_finite=True)[0].get(queue)
+    assert np.linalg.norm(u_cf - u_cpu) / np.linalg.norm(u_cpu) < 1e-13
+
+
+def test_2d_adaptive_multilevel_log_displacement(fp64_queue, tmp_path):
+    queue = fp64_queue
+    ctx = queue.context
     dim, q, level, p_fmm = 2, 4, 3, 8
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
         ctx, queue, tmp_path, dim=dim, q=q, level=level, adaptive=True
@@ -286,9 +302,9 @@ def test_2d_adaptive_multilevel_log_displacement(ctx_factory, tmp_path):
 
 
 @pytest.mark.parametrize(("q", "level", "adaptive"), [(3, 3, False), (4, 3, False), (3, 2, True)])
-def test_3d_uniform_and_adaptive_even_and_odd_q(ctx_factory, tmp_path, q: int, level: int, adaptive: bool):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
+def test_3d_uniform_and_adaptive_even_and_odd_q(fp64_queue, tmp_path, q: int, level: int, adaptive: bool):
+    queue = fp64_queue
+    ctx = queue.context
     dim = 3
     p_fmm = q + 2
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
@@ -325,9 +341,9 @@ def test_3d_uniform_and_adaptive_even_and_odd_q(ctx_factory, tmp_path, q: int, l
     assert err_pde < max(2.5 * err_base, 1e-3)
 
 
-def test_incompatible_configurations_fall_back_cleanly(ctx_factory, tmp_path):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
+def test_incompatible_configurations_fall_back_cleanly(fp64_queue, tmp_path):
+    queue = fp64_queue
+    ctx = queue.context
     dim, q, level = 2, 4, 3
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
         ctx, queue, tmp_path, dim=dim, q=q, level=level
@@ -354,7 +370,7 @@ def test_incompatible_configurations_fall_back_cleanly(ctx_factory, tmp_path):
     u_plain = drive_volume_fmm(trav, w_plain, sw_dev, f_dev)[0].get(queue)
     assert np.linalg.norm(u_plain - u_ref) / np.linalg.norm(u_ref) < 1e-14
 
-    # Derivative kernel -> automatic fallback
+    # Derivative target kernel -> automatic fallback
     dknl = sk.AxisTargetDerivative(0, sk.LaplaceKernel(dim))
     ti_deriv = FPNDSumpyTreeIndependentDataForWrangler(
         ctx,
@@ -376,3 +392,83 @@ def test_incompatible_configurations_fall_back_cleanly(ctx_factory, tmp_path):
         pde_conforming=True,
     )
     assert w_deriv._pde_conforming_engine is None
+
+    # Derivative source kernel -> automatic fallback
+    sknl = sk.AxisSourceDerivative(0, sk.LaplaceKernel(dim))
+    ti_sderiv = FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        multipole_expansion_factory=lambda o, use_rscale=True: (
+            sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
+                sk.LaplaceKernel(dim), o, use_rscale=use_rscale
+            )
+        ),
+        local_expansion_factory=lambda o, use_rscale=True: (
+            sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+                sk.LaplaceKernel(dim), o, use_rscale=use_rscale
+            )
+        ),
+        target_kernels=[sk.LaplaceKernel(dim)],
+        source_kernels=[sknl],
+    )
+    w_sderiv = FPNDSumpyExpansionWrangler(
+        ti_sderiv, queue, trav, np.float64, l2o, tbl, q,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+        pde_conforming=True,
+    )
+    assert w_sderiv._pde_conforming_engine is None
+
+    # Unsupported custom List 1 scaling policy -> automatic fallback
+    ti_conf = _make_laplace_tree_indep(ctx, dim, conforming=True)
+    w_custom = FPNDSumpyExpansionWrangler(
+        ti_conf, queue, trav, np.float64, l2o, tbl, q,
+        list1_extra_kwargs={
+            "infer_kernel_scaling": False,
+            "kernel_scaling_code": "2.0",
+            "kernel_displacement_code": "0.0",
+        },
+        pde_conforming=True,
+    )
+    assert w_custom._pde_conforming_engine is None
+
+
+def test_2d_q2_and_use_rscale_false(fp64_queue, tmp_path):
+    queue = fp64_queue
+    ctx = queue.context
+    dim, q, level, p_fmm = 2, 2, 4, 6
+    pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
+        ctx, queue, tmp_path, dim=dim, q=q, level=level
+    )
+    f_np, u_ex = _exact_gaussian(dim, pts_np, alpha=15.0)
+    f_dev = cla.to_device(queue, f_np)
+    sw_dev = cla.to_device(queue, f_np * w_np)
+    knl = sk.LaplaceKernel(dim)
+    ti_norscale = FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        multipole_expansion_factory=lambda o, use_rscale=True: (
+            sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(knl, o, use_rscale=False)
+        ),
+        local_expansion_factory=lambda o, use_rscale=True: (
+            sel.LinearPDEConformingVolumeTaylorLocalExpansion(knl, o, use_rscale=False)
+        ),
+        target_kernels=[knl],
+    )
+    l2o = lambda k, o, t, lev: p_fmm
+    bw = FPNDSumpyExpansionWrangler(
+        ti_norscale, queue, trav, np.float64, l2o, tbl, q,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+    )
+    pw = FPNDSumpyExpansionWrangler(
+        ti_norscale, queue, trav, np.float64, l2o, tbl, q,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+        pde_conforming=PDEConformingConfig(truncate_l2p=False, transform="cpu"),
+    )
+    assert pw._pde_conforming_engine is not None
+    assert pw._pde_conforming_engine.config.harm_deg is None
+    sw_tree = bw.reorder_sources(sw_dev)
+    mp_b, _ = bw.form_multipoles(trav.level_start_source_box_nrs, trav.source_boxes, [sw_tree])
+    mp_p, _ = pw.form_multipoles(trav.level_start_source_box_nrs, trav.source_boxes, [sw_tree])
+    assert np.linalg.norm(mp_p.get(queue) - mp_b.get(queue)) / np.linalg.norm(mp_b.get(queue)) < 1e-13
+
+    u_p = drive_volume_fmm(trav, pw, sw_dev, f_dev)[0].get(queue)
+    assert pw._pde_conforming_engine.harm_deg == 1
+    assert np.linalg.norm(u_p - u_ex) / np.linalg.norm(u_ex) < 1e-1

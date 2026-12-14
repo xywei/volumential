@@ -579,15 +579,20 @@ def drive_volume_fmm(
             src_weights[i] = wrangler.reorder_sources(src_weights[i])
             src_func[i] = wrangler.reorder_sources(src_func[i])
 
+    check_finite = bool(kwargs.get("check_finite", False)) or _env_flag_enabled(
+        "VOLUMENTIAL_CHECK_FINITE"
+    )
     pde_engine = getattr(wrangler, "_pde_conforming_engine", None)
-    defer_list1_decode = (
+    driver_pass_active = (
         pde_engine is not None
         and not direct_evaluation
         and not list1_only
         and ns == 1
     )
+    defer_list1_decode = driver_pass_active and not check_finite
     if pde_engine is not None:
         pde_engine.clear_transient_state()
+        wrangler._pde_driver_pass_active = driver_pass_active
         wrangler._pde_defer_list1_decode = defer_list1_decode
 
     try:
@@ -644,9 +649,6 @@ def drive_volume_fmm(
         if kwargs.get("exclude_list1") and not list1_only:
             potentials = wrangler.output_zeros()
         else:
-            check_finite = bool(kwargs.get("check_finite", False)) or _env_flag_enabled(
-                "VOLUMENTIAL_CHECK_FINITE"
-            )
             futs = []
             potentials = None
             for idx_s, field in enumerate(src_func):
@@ -720,6 +722,7 @@ def drive_volume_fmm(
         potentials = _add_obj_arrays(potentials, local_res)
     finally:
         if pde_engine is not None:
+            wrangler._pde_driver_pass_active = False
             wrangler._pde_defer_list1_decode = False
             pde_engine.clear_transient_state()
 
