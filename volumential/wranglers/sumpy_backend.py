@@ -286,7 +286,8 @@ class FPNDSumpyExpansionWrangler(
 
         ``pde_conforming`` enables PDE-conforming and modal-compressed leaf
         acceleration (:class:`~volumential.wranglers.pde_conforming.PDEConformingConfig`)
-        for 2-D/3-D scalar Laplace problems using sumpy's
+        for 2-D/3-D Laplace, Helmholtz, and Yukawa problems (including single-
+        and multi-kernel axis target/source derivatives) using sumpy's
         ``LinearPDEConformingVolumeTaylor`` expansions. Pass ``True`` for the
         source-exact default (``source_truncation="max"``, ``strip_muted=True``),
         or a :class:`~volumential.wranglers.pde_conforming.PDEConformingConfig`
