@@ -2327,3 +2327,1453 @@ def pw_directional_colleague_translate(
 
     _attach_event(out_arr, evt)
     return out_arr, evt
+
+
+# ---------------------------------------------------------------------------
+# Kernel 5: Box-DMK batched Sum-of-Gaussians (SOG) sweeps & Laplacian tail
+# ---------------------------------------------------------------------------
+
+
+def _make_sog_axis_sweep_kernel(
+    *,
+    val_dtype: np.dtype,
+    is_first: bool,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build 1D 3-neighbor batched SOG sweep kernel along one spatial axis."""
+    m_in_expr = "0" if is_first else "m"
+    m_in_dim: int | str = 1 if is_first else "n_m"
+    tag = "first" if is_first else "mid"
+
+    if transform_kind == "gpu":
+        knl = lp.make_kernel(
+            [
+                "{[m, j]: 0 <= m < n_m and 0 <= j < n_work}",
+                "{[p0, p1, p2]: 0 <= p0, p1, p2 < q}",
+            ],
+            f"""
+            for m, j
+                <> bt = j // n_q
+                <> rem = j % n_q
+                <> o = rem // q_inner
+                <> rem2 = rem % q_inner
+                <> i = rem2 // n_inner
+                <> r = rem2 % n_inner
+                <> nm = nbr_minus[bt]
+                <> np_ = nbr_plus[bt]
+                acc = 0 {{id=init_acc}}
+                for p0
+                    acc = acc + a0[m, i, p0] * x_in[{m_in_expr}, bt, o, p0, r] {{id=acc0, dep=init_acc}}
+                end
+                if nm >= 0
+                    for p1
+                        acc = acc + am[m, i, p1] * x_in[{m_in_expr}, nm, o, p1, r] {{id=accm, dep=acc0}}
+                    end
+                end
+                if np_ >= 0
+                    for p2
+                        acc = acc + ap[m, i, p2] * x_in[{m_in_expr}, np_, o, p2, r] {{id=accp, dep=accm:acc0}}
+                    end
+                end
+                x_out[m, j] = acc {{id=store, dep=accp:accm:acc0}}
+            end
+            """,
+            [
+                lp.GlobalArg(
+                    "x_in",
+                    val_dtype,
+                    shape=(m_in_dim, "n_boxes", "n_outer", "q", "n_inner"),
+                    offset=lp.auto,
+                ),
+                lp.GlobalArg("a0", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+                lp.GlobalArg("am", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+                lp.GlobalArg("ap", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+                lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg(
+                    "x_out", val_dtype, shape=("n_m", "n_work"), offset=lp.auto
+                ),
+                lp.ValueArg(
+                    "n_m, n_boxes, n_outer, q, n_inner, q_inner, n_q, n_work",
+                    np.int32,
+                ),
+            ],
+            temporary_variables={
+                "acc": lp.TemporaryVariable("acc", dtype=val_dtype, shape=()),
+            },
+            name=f"box_dmk_sog_sweep_{tag}_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_m >= 1 and n_work >= 1 and q >= 1",
+        )
+        knl = lp.split_iname(knl, "j", wg_size, outer_tag="g.0", inner_tag="l.0")
+        knl = lp.tag_inames(knl, {"m": "g.1"})
+        return knl
+
+    knl = lp.make_kernel(
+        [
+            "{[bm, o, i, r]: 0 <= bm < n_bm and 0 <= o < n_outer and 0 <= i < q and 0 <= r < n_inner}",
+            "{[p0, p1, p2]: 0 <= p0, p1, p2 < q}",
+        ],
+        f"""
+        for bm
+            <> m = bm // n_boxes
+            <> bt = bm % n_boxes
+            <> nm = nbr_minus[bt]
+            <> np_ = nbr_plus[bt]
+            for o, i, r
+                acc = 0 {{id=init_acc}}
+                for p0
+                    acc = acc + a0[m, i, p0] * x_in[{m_in_expr}, bt, o, p0, r] {{id=acc0, dep=init_acc}}
+                end
+                if nm >= 0
+                    for p1
+                        acc = acc + am[m, i, p1] * x_in[{m_in_expr}, nm, o, p1, r] {{id=accm, dep=acc0}}
+                    end
+                end
+                if np_ >= 0
+                    for p2
+                        acc = acc + ap[m, i, p2] * x_in[{m_in_expr}, np_, o, p2, r] {{id=accp, dep=accm:acc0}}
+                    end
+                end
+                x_out[bm, o, i, r] = acc {{id=store, dep=accp:accm:acc0}}
+            end
+        end
+        """,
+        [
+            lp.GlobalArg(
+                "x_in",
+                val_dtype,
+                shape=(m_in_dim, "n_boxes", "n_outer", "q", "n_inner"),
+                offset=lp.auto,
+            ),
+            lp.GlobalArg("a0", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+            lp.GlobalArg("am", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+            lp.GlobalArg("ap", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+            lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg(
+                "x_out",
+                val_dtype,
+                shape=("n_bm", "n_outer", "q", "n_inner"),
+                offset=lp.auto,
+            ),
+            lp.ValueArg("n_bm, n_m, n_boxes, n_outer, q, n_inner", np.int32),
+        ],
+        temporary_variables={
+            "acc": lp.TemporaryVariable("acc", dtype=val_dtype, shape=()),
+        },
+        name=f"box_dmk_sog_sweep_{tag}_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_bm >= 1 and n_outer >= 1 and q >= 1 and n_inner >= 1",
+    )
+    return lp.tag_inames(knl, {"bm": "g.0"})
+
+
+def _make_sog_axis_reduce_kernel(
+    *,
+    val_dtype: np.dtype,
+    accumulate: bool,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build final-axis 3-neighbor SOG sweep fused with weighted reduction over ``m``."""
+    if transform_kind == "gpu":
+        store_stmt = (
+            "x_out[j] = x_out[j] + total {id=store, dep=init_tot:acc_tot}"
+            if accumulate
+            else "x_out[j] = total {id=store, dep=init_tot:acc_tot}"
+        )
+        knl = lp.make_kernel(
+            [
+                "{[j]: 0 <= j < n_work}",
+                "{[m]: 0 <= m < n_m}",
+                "{[p0, p1, p2]: 0 <= p0, p1, p2 < q}",
+            ],
+            f"""
+            for j
+                <> bt = j // n_q
+                <> rem = j % n_q
+                <> o = rem // q
+                <> i = rem % q
+                <> nm = nbr_minus[bt]
+                <> np_ = nbr_plus[bt]
+                total = 0 {{id=init_tot}}
+                for m
+                    acc = 0 {{id=init_acc, dep=init_tot}}
+                    for p0
+                        acc = acc + a0[m, i, p0] * x_in[m, bt, o, p0] {{id=acc0, dep=init_acc}}
+                    end
+                    if nm >= 0
+                        for p1
+                            acc = acc + am[m, i, p1] * x_in[m, nm, o, p1] {{id=accm, dep=acc0}}
+                        end
+                    end
+                    if np_ >= 0
+                        for p2
+                            acc = acc + ap[m, i, p2] * x_in[m, np_, o, p2] {{id=accp, dep=accm:acc0}}
+                        end
+                    end
+                    total = total + c_weights[m] * acc {{id=acc_tot, dep=accp:accm:acc0}}
+                end
+                {store_stmt}
+            end
+            """,
+            [
+                lp.GlobalArg(
+                    "x_in",
+                    val_dtype,
+                    shape=("n_m", "n_boxes", "n_outer", "q"),
+                    offset=lp.auto,
+                ),
+                lp.GlobalArg("a0", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+                lp.GlobalArg("am", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+                lp.GlobalArg("ap", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+                lp.GlobalArg("c_weights", val_dtype, shape=("n_m",), offset=lp.auto),
+                lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg("x_out", val_dtype, shape=("n_work",), offset=lp.auto),
+                lp.ValueArg("n_m, n_boxes, n_outer, q, n_q, n_work", np.int32),
+            ],
+            temporary_variables={
+                "total": lp.TemporaryVariable("total", dtype=val_dtype, shape=()),
+                "acc": lp.TemporaryVariable("acc", dtype=val_dtype, shape=()),
+            },
+            name="box_dmk_sog_reduce_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_work >= 1 and n_m >= 1 and q >= 1",
+        )
+        return lp.split_iname(knl, "j", wg_size, outer_tag="g.0", inner_tag="l.0")
+
+    store_stmt = (
+        "x_out[bt, o, i] = x_out[bt, o, i] + total {id=store, dep=init_tot:acc_tot}"
+        if accumulate
+        else "x_out[bt, o, i] = total {id=store, dep=init_tot:acc_tot}"
+    )
+    knl = lp.make_kernel(
+        [
+            "{[bt, o, i]: 0 <= bt < n_boxes and 0 <= o < n_outer and 0 <= i < q}",
+            "{[m]: 0 <= m < n_m}",
+            "{[p0, p1, p2]: 0 <= p0, p1, p2 < q}",
+        ],
+        f"""
+        for bt
+            <> nm = nbr_minus[bt]
+            <> np_ = nbr_plus[bt]
+            for o, i
+                total = 0 {{id=init_tot}}
+                for m
+                    acc = 0 {{id=init_acc, dep=init_tot}}
+                    for p0
+                        acc = acc + a0[m, i, p0] * x_in[m, bt, o, p0] {{id=acc0, dep=init_acc}}
+                    end
+                    if nm >= 0
+                        for p1
+                            acc = acc + am[m, i, p1] * x_in[m, nm, o, p1] {{id=accm, dep=acc0}}
+                        end
+                    end
+                    if np_ >= 0
+                        for p2
+                            acc = acc + ap[m, i, p2] * x_in[m, np_, o, p2] {{id=accp, dep=accm:acc0}}
+                        end
+                    end
+                    total = total + c_weights[m] * acc {{id=acc_tot, dep=accp:accm:acc0}}
+                end
+                {store_stmt}
+            end
+        end
+        """,
+        [
+            lp.GlobalArg(
+                "x_in",
+                val_dtype,
+                shape=("n_m", "n_boxes", "n_outer", "q"),
+                offset=lp.auto,
+            ),
+            lp.GlobalArg("a0", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+            lp.GlobalArg("am", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+            lp.GlobalArg("ap", val_dtype, shape=("n_m", "q", "q"), offset=lp.auto),
+            lp.GlobalArg("c_weights", val_dtype, shape=("n_m",), offset=lp.auto),
+            lp.GlobalArg("nbr_minus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg("nbr_plus", np.int32, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg(
+                "x_out", val_dtype, shape=("n_boxes", "n_outer", "q"), offset=lp.auto
+            ),
+            lp.ValueArg("n_m, n_boxes, n_outer, q", np.int32),
+        ],
+        temporary_variables={
+            "total": lp.TemporaryVariable("total", dtype=val_dtype, shape=()),
+            "acc": lp.TemporaryVariable("acc", dtype=val_dtype, shape=()),
+        },
+        name="box_dmk_sog_reduce_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_boxes >= 1 and n_outer >= 1 and q >= 1 and n_m >= 1",
+    )
+    return lp.tag_inames(knl, {"bt": "g.0"})
+
+
+def box_dmk_directional_sog(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    a0_dev: cla.Array | np.ndarray,
+    am_dev: cla.Array | np.ndarray,
+    ap_dev: cla.Array | np.ndarray,
+    c_weights_dev: cla.Array | np.ndarray,
+    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
+    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    *,
+    out_leaf_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    max_batch_bytes: int = 128 << 20,
+    transform: str = "auto",
+    cache_owner: Any | None = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Evaluate uniform-grid Box-DMK Sum-of-Gaussians via ``dim`` directional sweeps.
+
+    Batches all ``M`` Gaussians across ``dim`` sequential 1D 3-neighbor sweeps
+    (fusing the weighted sum over ``m`` into the final axis pass), executing in
+    ``O(M * dim * 3 * q^{dim + 1})`` flops per box completely on device.
+
+    :arg queue: OpenCL command queue.
+    :arg f_leaf_dev: leaf density tensor of shape ``(n_leaves, *q_shape)`` in 2D or 3D.
+    :arg a0_dev: self-box 1D Gaussian matrices of shape ``(M, q, q)``.
+    :arg am_dev: ``-1`` neighbor (``c_t - c_s = +b``) 1D matrices of shape ``(M, q, q)``.
+    :arg ap_dev: ``+1`` neighbor (``c_t - c_s = -b``) 1D matrices of shape ``(M, q, q)``.
+    :arg c_weights_dev: scalar SOG weights of shape ``(M,)``.
+    :arg nbr_minus_dev: ``dim`` ``int32`` neighbor index arrays of shape ``(n_leaves,)``.
+    :arg nbr_plus_dev: ``dim`` ``int32`` neighbor index arrays of shape ``(n_leaves,)``.
+    :arg out_leaf_dev: optional preallocated C-contiguous output of shape
+        ``(n_leaves, *q_shape)``.
+    :arg accumulate: if True, add into *out_leaf_dev* instead of overwriting.
+    :arg max_batch_bytes: workspace cap per Gaussian chunk (bytes).
+    :arg transform: Loopy transform selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
+    :arg cache_owner: optional executor cache owner.
+    :arg wait_for: optional OpenCL events to wait for.
+    :returns: ``(out_leaf_dev, event)``.
+    """
+    f_arr = _as_contiguous_dev(queue, f_leaf_dev, wait_for=wait_for)
+    a0_arr = _as_contiguous_dev(queue, a0_dev, wait_for=wait_for)
+    am_arr = _as_contiguous_dev(queue, am_dev, wait_for=wait_for)
+    ap_arr = _as_contiguous_dev(queue, ap_dev, wait_for=wait_for)
+    cw_arr = _as_contiguous_dev(queue, c_weights_dev, wait_for=wait_for)
+    nb_m = [_as_contiguous_dev(queue, arr, wait_for=wait_for) for arr in nbr_minus_dev]
+    nb_p = [_as_contiguous_dev(queue, arr, wait_for=wait_for) for arr in nbr_plus_dev]
+
+    if f_arr.ndim not in (3, 4):
+        raise ValueError(
+            f"f_leaf_dev must have shape (n_leaves, *q_shape) in 2D or 3D, got {f_arr.shape}"
+        )
+    dim = f_arr.ndim - 1
+    n_leaves = int(f_arr.shape[0])
+    q_shape = tuple(int(s) for s in f_arr.shape[1:])
+    if len(set(q_shape)) != 1 or q_shape[0] < 1:
+        raise ValueError(f"f_leaf_dev must have cubic q_shape with q >= 1, got {q_shape}")
+    q = q_shape[0]
+    n_q = q**dim
+
+    if a0_arr.ndim != 3 or a0_arr.shape[1:] != (q, q):
+        raise ValueError(f"a0_dev must have shape (M, {q}, {q}), got {a0_arr.shape}")
+    n_m = int(a0_arr.shape[0])
+    if am_arr.shape != (n_m, q, q) or ap_arr.shape != (n_m, q, q):
+        raise ValueError("a0_dev, am_dev, and ap_dev must share shape (M, q, q)")
+    if cw_arr.shape != (n_m,):
+        raise ValueError(f"c_weights_dev must have shape ({n_m},), got {cw_arr.shape}")
+    if len(nb_m) != dim or len(nb_p) != dim:
+        raise ValueError(f"expected {dim} neighbor arrays for {dim}D directional SOG")
+    for ax in range(dim):
+        if nb_m[ax].shape != (n_leaves,) or nb_p[ax].shape != (n_leaves,):
+            raise ValueError(f"axis {ax} neighbor arrays must have shape ({n_leaves},)")
+
+    val_dtype = np.dtype(f_arr.dtype)
+    if (
+        np.dtype(a0_arr.dtype) != val_dtype
+        or np.dtype(am_arr.dtype) != val_dtype
+        or np.dtype(ap_arr.dtype) != val_dtype
+        or np.dtype(cw_arr.dtype) != val_dtype
+    ):
+        raise ValueError("all floating-point inputs to box_dmk_directional_sog must share dtype")
+
+    if out_leaf_dev is not None:
+        if not isinstance(out_leaf_dev, cla.Array):
+            raise TypeError("out_leaf_dev must be a pyopencl.array.Array")
+        if not out_leaf_dev.flags.c_contiguous:
+            raise ValueError("out_leaf_dev must be C-contiguous")
+        if out_leaf_dev.shape != f_arr.shape or np.dtype(out_leaf_dev.dtype) != val_dtype:
+            raise ValueError(
+                f"out_leaf_dev shape/dtype ({out_leaf_dev.shape}, {out_leaf_dev.dtype}) "
+                f"does not match ({f_arr.shape}, {val_dtype})"
+            )
+        out_arr = out_leaf_dev
+    else:
+        if accumulate:
+            raise ValueError("accumulate=True requires out_leaf_dev to be provided")
+        out_arr = cla.empty(queue, f_arr.shape, dtype=val_dtype)
+
+    events = _collect_events(
+        wait_for, f_arr, a0_arr, am_arr, ap_arr, cw_arr, out_arr, *nb_m, *nb_p
+    )
+    if n_leaves == 0 or n_m == 0:
+        if not accumulate and n_leaves > 0:
+            out_arr.fill(0, queue=queue, wait_for=events)
+            events = _collect_events(None, out_arr)
+        evt = cl.enqueue_marker(queue, wait_for=events)
+        _attach_event(out_arr, evt)
+        return out_arr, evt
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    ctx = queue.context
+
+    bytes_per_m = max(1, n_leaves * n_q * val_dtype.itemsize)
+    m_chunk = max(1, min(n_m, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
+
+    buf_a = cla.empty(queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype)
+    buf_b = (
+        cla.empty(queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype)
+        if dim > 2
+        else None
+    )
+
+    last_evt: cl.Event | None = None
+    for m_start in range(0, n_m, m_chunk):
+        m_end = min(n_m, m_start + m_chunk)
+        mc = m_end - m_start
+        a0_sub = a0_arr[m_start:m_end]
+        am_sub = am_arr[m_start:m_end]
+        ap_sub = ap_arr[m_start:m_end]
+        cw_sub = cw_arr[m_start:m_end]
+        cur: cla.Array = f_arr
+
+        # Passes 0 .. dim - 2
+        for ax in range(dim - 1):
+            is_first = ax == 0
+            n_outer = q**ax
+            n_inner = q ** (dim - 1 - ax)
+            q_inner = q * n_inner
+            n_work = n_leaves * n_q
+            n_bm = mc * n_leaves
+            dst = (buf_a if ax % 2 == 0 else buf_b)[:mc]
+            assert dst is not None
+
+            def _launch_sweep(
+                kind: str,
+                wg: int,
+                *,
+                _is_first=is_first,
+                _cur=cur,
+                _dst=dst,
+                _ax=ax,
+                _mc=mc,
+                _n_outer=n_outer,
+                _n_inner=n_inner,
+                _q_inner=q_inner,
+                _n_work=n_work,
+                _n_bm=n_bm,
+                _a0=a0_sub,
+                _am=am_sub,
+                _ap=ap_sub,
+                _evts=events,
+            ) -> cl.Event:
+                key = ("box_dmk_sog_sweep", val_dtype.str, bool(_is_first), kind, wg)
+                ex = _get_cached_executor(
+                    cache_owner,
+                    ctx,
+                    key,
+                    lambda: _make_sog_axis_sweep_kernel(
+                        val_dtype=val_dtype,
+                        is_first=_is_first,
+                        transform_kind=kind,
+                        wg_size=wg,
+                    ),
+                )
+                m_in_dim = 1 if _is_first else _mc
+                x_in_view = _cur.reshape(m_in_dim, n_leaves, _n_outer, q, _n_inner)
+                if kind == "gpu":
+                    evt_, _ = ex(
+                        queue,
+                        x_in=x_in_view,
+                        a0=_a0,
+                        am=_am,
+                        ap=_ap,
+                        nbr_minus=nb_m[_ax],
+                        nbr_plus=nb_p[_ax],
+                        x_out=_dst.reshape(_mc, _n_work),
+                        n_m=_mc,
+                        n_boxes=n_leaves,
+                        n_outer=_n_outer,
+                        q=q,
+                        n_inner=_n_inner,
+                        q_inner=_q_inner,
+                        n_q=n_q,
+                        n_work=_n_work,
+                        wait_for=_evts,
+                    )
+                else:
+                    evt_, _ = ex(
+                        queue,
+                        x_in=x_in_view,
+                        a0=_a0,
+                        am=_am,
+                        ap=_ap,
+                        nbr_minus=nb_m[_ax],
+                        nbr_plus=nb_p[_ax],
+                        x_out=_dst.reshape(_n_bm, _n_outer, q, _n_inner),
+                        n_bm=_n_bm,
+                        n_m=_mc,
+                        n_boxes=n_leaves,
+                        n_outer=_n_outer,
+                        q=q,
+                        n_inner=_n_inner,
+                        wait_for=_evts,
+                    )
+                return evt_
+
+            try:
+                last_evt = _launch_sweep(transform_kind, wg_size)
+            except cl.LogicError as exc:
+                if (
+                    transform_kind == "gpu"
+                    and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+                ):
+                    last_evt = _launch_sweep("cpu", 1)
+                else:
+                    raise
+            cur = dst
+            events = [last_evt]
+
+        # Final axis (ax == dim - 1) fused with weighted reduction over m
+        last_ax = dim - 1
+        n_outer_last = q ** (dim - 1)
+        n_work_last = n_leaves * n_q
+        use_accum = bool(accumulate) or (m_start > 0)
+
+        def _launch_reduce(
+            kind: str,
+            wg: int,
+            *,
+            _cur=cur,
+            _mc=mc,
+            _use_accum=use_accum,
+            _a0=a0_sub,
+            _am=am_sub,
+            _ap=ap_sub,
+            _cw=cw_sub,
+            _evts=events,
+        ) -> cl.Event:
+            key = ("box_dmk_sog_reduce", val_dtype.str, bool(_use_accum), kind, wg)
+            ex = _get_cached_executor(
+                cache_owner,
+                ctx,
+                key,
+                lambda: _make_sog_axis_reduce_kernel(
+                    val_dtype=val_dtype,
+                    accumulate=_use_accum,
+                    transform_kind=kind,
+                    wg_size=wg,
+                ),
+            )
+            x_in_view = _cur.reshape(_mc, n_leaves, n_outer_last, q)
+            if kind == "gpu":
+                evt_, _ = ex(
+                    queue,
+                    x_in=x_in_view,
+                    a0=_a0,
+                    am=_am,
+                    ap=_ap,
+                    c_weights=_cw,
+                    nbr_minus=nb_m[last_ax],
+                    nbr_plus=nb_p[last_ax],
+                    x_out=out_arr.reshape(n_work_last),
+                    n_m=_mc,
+                    n_boxes=n_leaves,
+                    n_outer=n_outer_last,
+                    q=q,
+                    n_q=n_q,
+                    n_work=n_work_last,
+                    wait_for=_evts,
+                )
+            else:
+                evt_, _ = ex(
+                    queue,
+                    x_in=x_in_view,
+                    a0=_a0,
+                    am=_am,
+                    ap=_ap,
+                    c_weights=_cw,
+                    nbr_minus=nb_m[last_ax],
+                    nbr_plus=nb_p[last_ax],
+                    x_out=out_arr.reshape(n_leaves, n_outer_last, q),
+                    n_m=_mc,
+                    n_boxes=n_leaves,
+                    n_outer=n_outer_last,
+                    q=q,
+                    wait_for=_evts,
+                )
+            return evt_
+
+        try:
+            last_evt = _launch_reduce(transform_kind, wg_size)
+        except cl.LogicError as exc:
+            if (
+                transform_kind == "gpu"
+                and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+            ):
+                last_evt = _launch_reduce("cpu", 1)
+            else:
+                raise
+        events = [last_evt]
+
+    assert last_evt is not None
+    _attach_event(out_arr, last_evt)
+    return out_arr, last_evt
+
+
+def _make_csr_sog_axis_kernel(
+    *,
+    val_dtype: np.dtype,
+    is_first: bool,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build 1D separable pair contraction kernel for adaptive CSR Box-DMK SOG."""
+    tag = "first" if is_first else "mid"
+    if is_first:
+        in_arg = lp.GlobalArg(
+            "x_in",
+            val_dtype,
+            shape=("n_boxes", "n_outer", "q", "n_inner"),
+            offset=lp.auto,
+        )
+        src_read = "x_in[pair_sbox[p_idx], o, p, r]"
+        extra_args = [
+            lp.GlobalArg("pair_sbox", np.int32, shape=("n_pairs",), offset=lp.auto),
+            lp.ValueArg("n_boxes", np.int32),
+        ]
+    else:
+        in_arg = lp.GlobalArg(
+            "x_in",
+            val_dtype,
+            shape=("n_m", "n_pairs", "n_outer", "q", "n_inner"),
+            offset=lp.auto,
+        )
+        src_read = "x_in[m, p_idx, o, p, r]"
+        extra_args = []
+
+    if transform_kind == "gpu":
+        knl = lp.make_kernel(
+            [
+                "{[m, j]: 0 <= m < n_m and 0 <= j < n_work}",
+                "{[p]: 0 <= p < q}",
+            ],
+            f"""
+            for m, j
+                <> p_idx = j // n_q
+                <> rem = j % n_q
+                <> o = rem // q_inner
+                <> rem2 = rem % q_inner
+                <> i = rem2 // n_inner
+                <> r = rem2 % n_inner
+                <> mid = pair_mat_id[p_idx]
+                x_out[m, j] = sum(p, mats_1d[m, mid, i, p] * {src_read})
+            end
+            """,
+            [
+                in_arg,
+                lp.GlobalArg(
+                    "mats_1d",
+                    val_dtype,
+                    shape=("n_m", "n_cases", "q", "q"),
+                    offset=lp.auto,
+                ),
+                lp.GlobalArg("pair_mat_id", np.int32, shape=("n_pairs",), offset=lp.auto),
+                lp.GlobalArg(
+                    "x_out", val_dtype, shape=("n_m", "n_work"), offset=lp.auto
+                ),
+                lp.ValueArg(
+                    "n_cases, n_m, n_pairs, n_outer, q, n_inner, q_inner, n_q, n_work",
+                    np.int32,
+                ),
+                *extra_args,
+            ],
+            name=f"box_dmk_csr_sog_axis_{tag}_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_m >= 1 and n_work >= 1 and q >= 1",
+        )
+        knl = lp.split_iname(knl, "j", wg_size, outer_tag="g.0", inner_tag="l.0")
+        knl = lp.tag_inames(knl, {"m": "g.1"})
+        return knl
+
+    knl = lp.make_kernel(
+        [
+            "{[mp, o, i, r]: 0 <= mp < n_mp and 0 <= o < n_outer and 0 <= i < q and 0 <= r < n_inner}",
+            "{[p]: 0 <= p < q}",
+        ],
+        f"""
+        for mp
+            <> m = mp // n_pairs
+            <> p_idx = mp % n_pairs
+            <> mid = pair_mat_id[p_idx]
+            for o, i, r
+                x_out[mp, o, i, r] = sum(p, mats_1d[m, mid, i, p] * {src_read})
+            end
+        end
+        """,
+        [
+            in_arg,
+            lp.GlobalArg(
+                "mats_1d",
+                val_dtype,
+                shape=("n_m", "n_cases", "q", "q"),
+                offset=lp.auto,
+            ),
+            lp.GlobalArg("pair_mat_id", np.int32, shape=("n_pairs",), offset=lp.auto),
+            lp.GlobalArg(
+                "x_out",
+                val_dtype,
+                shape=("n_mp", "n_outer", "q", "n_inner"),
+                offset=lp.auto,
+            ),
+            lp.ValueArg(
+                "n_mp, n_cases, n_m, n_pairs, n_outer, q, n_inner", np.int32
+            ),
+            *extra_args,
+        ],
+        name=f"box_dmk_csr_sog_axis_{tag}_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_mp >= 1 and n_outer >= 1 and q >= 1 and n_inner >= 1",
+    )
+    return lp.tag_inames(knl, {"mp": "g.0"})
+
+
+def _make_csr_sog_reduce_kernel(
+    *,
+    val_dtype: np.dtype,
+    accumulate: bool,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build CSR reduction over List 1 pairs and SOG terms into target leaves."""
+    if transform_kind == "gpu":
+        store_stmt = (
+            "x_out[j] = x_out[j] + acc {id=store, dep=init_acc:accum}"
+            if accumulate
+            else "x_out[j] = acc {id=store, dep=init_acc:accum}"
+        )
+        knl = lp.make_kernel(
+            [
+                "{[j]: 0 <= j < n_work}",
+                "{[p_idx]: p_start <= p_idx < p_end}",
+                "{[m]: 0 <= m < n_m}",
+            ],
+            f"""
+            for j
+                <> bt = j // n_q
+                <> ni = j % n_q
+                <> p_start = csr_starts[bt]
+                <> p_end = csr_starts[bt + 1]
+                acc = 0 {{id=init_acc}}
+                for p_idx
+                    <> lid = pair_lev[p_idx]
+                    for m
+                        acc = acc + lev_weights[m, lid] * pair_vals[m, p_idx, ni] {{id=accum, dep=init_acc}}
+                    end
+                end
+                {store_stmt}
+            end
+            """,
+            [
+                lp.GlobalArg(
+                    "pair_vals",
+                    val_dtype,
+                    shape=("n_m", "n_pairs", "n_q"),
+                    offset=lp.auto,
+                ),
+                lp.GlobalArg(
+                    "lev_weights", val_dtype, shape=("n_m", "n_levs"), offset=lp.auto
+                ),
+                lp.GlobalArg(
+                    "csr_starts", np.int32, shape=("n_boxes + 1",), offset=lp.auto
+                ),
+                lp.GlobalArg("pair_lev", np.int32, shape=("n_pairs",), offset=lp.auto),
+                lp.GlobalArg("x_out", val_dtype, shape=("n_work",), offset=lp.auto),
+                lp.ValueArg("n_m, n_levs, n_boxes, n_pairs, n_q, n_work", np.int32),
+            ],
+            temporary_variables={
+                "acc": lp.TemporaryVariable("acc", dtype=val_dtype, shape=()),
+            },
+            name="box_dmk_csr_sog_reduce_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_work >= 1 and n_m >= 1",
+        )
+        return lp.split_iname(knl, "j", wg_size, outer_tag="g.0", inner_tag="l.0")
+
+    store_stmt = (
+        "x_out[bt, ni] = x_out[bt, ni] + acc {id=store, dep=init_acc:accum}"
+        if accumulate
+        else "x_out[bt, ni] = acc {id=store, dep=init_acc:accum}"
+    )
+    knl = lp.make_kernel(
+        [
+            "{[bt, ni]: 0 <= bt < n_boxes and 0 <= ni < n_q}",
+            "{[p_idx]: p_start <= p_idx < p_end}",
+            "{[m]: 0 <= m < n_m}",
+        ],
+        f"""
+        for bt
+            <> p_start = csr_starts[bt]
+            <> p_end = csr_starts[bt + 1]
+            for ni
+                acc = 0 {{id=init_acc}}
+                for p_idx
+                    <> lid = pair_lev[p_idx]
+                    for m
+                        acc = acc + lev_weights[m, lid] * pair_vals[m, p_idx, ni] {{id=accum, dep=init_acc}}
+                    end
+                end
+                {store_stmt}
+            end
+        end
+        """,
+        [
+            lp.GlobalArg(
+                "pair_vals",
+                val_dtype,
+                shape=("n_m", "n_pairs", "n_q"),
+                offset=lp.auto,
+            ),
+            lp.GlobalArg(
+                "lev_weights", val_dtype, shape=("n_m", "n_levs"), offset=lp.auto
+            ),
+            lp.GlobalArg(
+                "csr_starts", np.int32, shape=("n_boxes + 1",), offset=lp.auto
+            ),
+            lp.GlobalArg("pair_lev", np.int32, shape=("n_pairs",), offset=lp.auto),
+            lp.GlobalArg("x_out", val_dtype, shape=("n_boxes", "n_q"), offset=lp.auto),
+            lp.ValueArg("n_m, n_levs, n_boxes, n_pairs, n_q", np.int32),
+        ],
+        temporary_variables={
+            "acc": lp.TemporaryVariable("acc", dtype=val_dtype, shape=()),
+        },
+        name="box_dmk_csr_sog_reduce_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_boxes >= 1 and n_q >= 1 and n_m >= 1",
+    )
+    return lp.tag_inames(knl, {"bt": "g.0"})
+
+
+def box_dmk_csr_sog(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    mats_1d_dev: cla.Array | np.ndarray,
+    lev_weights_dev: cla.Array | np.ndarray,
+    csr_starts_dev: cla.Array | np.ndarray,
+    pair_sbox_dev: cla.Array | np.ndarray,
+    pair_lev_dev: cla.Array | np.ndarray,
+    pair_mat_ids_dev: cla.Array | np.ndarray,
+    *,
+    out_leaf_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    max_batch_bytes: int = 128 << 20,
+    transform: str = "auto",
+    cache_owner: Any | None = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Evaluate adaptive 2:1 CSR Box-DMK Sum-of-Gaussians completely on device.
+
+    :arg queue: OpenCL command queue.
+    :arg f_leaf_dev: leaf density tensor of shape ``(n_leaves, *q_shape)`` in 2D or 3D.
+    :arg mats_1d_dev: 1D Gaussian box-integral matrices of shape ``(M, n_cases, q, q)``.
+    :arg lev_weights_dev: per-level scalar weights of shape ``(M, n_levs)``.
+    :arg csr_starts_dev: ``int32`` CSR offsets of shape ``(n_leaves + 1,)``.
+    :arg pair_sbox_dev: ``int32`` source leaf indices of shape ``(n_pairs,)``.
+    :arg pair_lev_dev: ``int32`` level-weight indices of shape ``(n_pairs,)``.
+    :arg pair_mat_ids_dev: ``int32`` per-axis 1D matrix case indices of shape
+        ``(dim, n_pairs)``.
+    :arg out_leaf_dev: optional preallocated C-contiguous output of shape
+        ``(n_leaves, *q_shape)``.
+    :arg accumulate: if True, add into *out_leaf_dev* instead of overwriting.
+    :arg max_batch_bytes: workspace cap per Gaussian chunk (bytes).
+    :arg transform: Loopy transform selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
+    :arg cache_owner: optional executor cache owner.
+    :arg wait_for: optional OpenCL events to wait for.
+    :returns: ``(out_leaf_dev, event)``.
+    """
+    f_arr = _as_contiguous_dev(queue, f_leaf_dev, wait_for=wait_for)
+    mats_arr = _as_contiguous_dev(queue, mats_1d_dev, wait_for=wait_for)
+    lw_arr = _as_contiguous_dev(queue, lev_weights_dev, wait_for=wait_for)
+    starts_arr = _as_contiguous_dev(queue, csr_starts_dev, wait_for=wait_for)
+    sbox_arr = _as_contiguous_dev(queue, pair_sbox_dev, wait_for=wait_for)
+    plev_arr = _as_contiguous_dev(queue, pair_lev_dev, wait_for=wait_for)
+    pmids_arr = _as_contiguous_dev(queue, pair_mat_ids_dev, wait_for=wait_for)
+
+    if f_arr.ndim not in (3, 4):
+        raise ValueError(
+            f"f_leaf_dev must have shape (n_leaves, *q_shape) in 2D or 3D, got {f_arr.shape}"
+        )
+    dim = f_arr.ndim - 1
+    n_leaves = int(f_arr.shape[0])
+    q_shape = tuple(int(s) for s in f_arr.shape[1:])
+    if len(set(q_shape)) != 1 or q_shape[0] < 1:
+        raise ValueError(f"f_leaf_dev must have cubic q_shape with q >= 1, got {q_shape}")
+    q = q_shape[0]
+    n_q = q**dim
+
+    if mats_arr.ndim != 4 or mats_arr.shape[2:] != (q, q):
+        raise ValueError(
+            f"mats_1d_dev must have shape (M, n_cases, {q}, {q}), got {mats_arr.shape}"
+        )
+    n_m, n_cases = int(mats_arr.shape[0]), int(mats_arr.shape[1])
+    if lw_arr.ndim != 2 or int(lw_arr.shape[0]) != n_m:
+        raise ValueError(
+            f"lev_weights_dev must have shape ({n_m}, n_levs), got {lw_arr.shape}"
+        )
+    n_levs = int(lw_arr.shape[1])
+    if starts_arr.shape != (n_leaves + 1,):
+        raise ValueError(
+            f"csr_starts_dev must have shape ({n_leaves + 1},), got {starts_arr.shape}"
+        )
+    n_pairs = int(sbox_arr.shape[0])
+    if plev_arr.shape != (n_pairs,) or pmids_arr.shape != (dim, n_pairs):
+        raise ValueError(
+            f"pair_lev_dev ({plev_arr.shape}) or pair_mat_ids_dev ({pmids_arr.shape}) "
+            f"incompatible with dim={dim}, n_pairs={n_pairs}"
+        )
+
+    val_dtype = np.dtype(f_arr.dtype)
+    if np.dtype(mats_arr.dtype) != val_dtype or np.dtype(lw_arr.dtype) != val_dtype:
+        raise ValueError("floating-point inputs to box_dmk_csr_sog must share dtype")
+
+    if out_leaf_dev is not None:
+        if not isinstance(out_leaf_dev, cla.Array):
+            raise TypeError("out_leaf_dev must be a pyopencl.array.Array")
+        if not out_leaf_dev.flags.c_contiguous:
+            raise ValueError("out_leaf_dev must be C-contiguous")
+        if out_leaf_dev.shape != f_arr.shape or np.dtype(out_leaf_dev.dtype) != val_dtype:
+            raise ValueError(
+                f"out_leaf_dev shape/dtype ({out_leaf_dev.shape}, {out_leaf_dev.dtype}) "
+                f"does not match ({f_arr.shape}, {val_dtype})"
+            )
+        out_arr = out_leaf_dev
+    else:
+        if accumulate:
+            raise ValueError("accumulate=True requires out_leaf_dev to be provided")
+        out_arr = cla.empty(queue, f_arr.shape, dtype=val_dtype)
+
+    events = _collect_events(
+        wait_for, f_arr, mats_arr, lw_arr, starts_arr, sbox_arr, plev_arr, pmids_arr, out_arr
+    )
+    if n_leaves == 0 or n_pairs == 0 or n_m == 0:
+        if not accumulate and n_leaves > 0:
+            out_arr.fill(0, queue=queue, wait_for=events)
+            events = _collect_events(None, out_arr)
+        evt = cl.enqueue_marker(queue, wait_for=events)
+        _attach_event(out_arr, evt)
+        return out_arr, evt
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    ctx = queue.context
+
+    bytes_per_m = max(1, n_pairs * n_q * val_dtype.itemsize)
+    m_chunk = max(1, min(n_m, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
+
+    buf_a = cla.empty(queue, (m_chunk, n_pairs, *q_shape), dtype=val_dtype)
+    buf_b = cla.empty(queue, (m_chunk, n_pairs, *q_shape), dtype=val_dtype)
+
+    # Pre-split contiguous per-axis pair_mat_ids views
+    pmids_ax = [pmids_arr[ax] for ax in range(dim)]
+
+    last_evt: cl.Event | None = None
+    for m_start in range(0, n_m, m_chunk):
+        m_end = min(n_m, m_start + m_chunk)
+        mc = m_end - m_start
+        # Contiguous zero-copy device slices along leading Gaussian axis
+        mats_sub = mats_arr[m_start:m_end]
+        lw_sub = lw_arr[m_start:m_end]
+
+        cur: cla.Array = f_arr
+        for ax in range(dim):
+            is_first = ax == 0
+            n_outer = q**ax
+            n_inner = q ** (dim - 1 - ax)
+            q_inner = q * n_inner
+            n_work = n_pairs * n_q
+            n_mp = mc * n_pairs
+            dst = (buf_a if ax % 2 == 0 else buf_b)[:mc]
+
+            def _launch_ax(
+                kind: str,
+                wg: int,
+                *,
+                _is_first=is_first,
+                _cur=cur,
+                _dst=dst,
+                _ax=ax,
+                _mc=mc,
+                _n_outer=n_outer,
+                _n_inner=n_inner,
+                _q_inner=q_inner,
+                _n_work=n_work,
+                _n_mp=n_mp,
+                _mats=mats_sub,
+                _evts=events,
+            ) -> cl.Event:
+                key = ("box_dmk_csr_sog_axis", val_dtype.str, bool(_is_first), kind, wg)
+                ex = _get_cached_executor(
+                    cache_owner,
+                    ctx,
+                    key,
+                    lambda: _make_csr_sog_axis_kernel(
+                        val_dtype=val_dtype,
+                        is_first=_is_first,
+                        transform_kind=kind,
+                        wg_size=wg,
+                    ),
+                )
+                kwargs: dict[str, Any] = {
+                    "mats_1d": _mats,
+                    "pair_mat_id": pmids_ax[_ax],
+                    "n_cases": n_cases,
+                    "n_m": _mc,
+                    "n_pairs": n_pairs,
+                    "n_outer": _n_outer,
+                    "q": q,
+                    "n_inner": _n_inner,
+                    "wait_for": _evts,
+                }
+                if _is_first:
+                    kwargs["x_in"] = _cur.reshape(n_leaves, _n_outer, q, _n_inner)
+                    kwargs["pair_sbox"] = sbox_arr
+                    kwargs["n_boxes"] = n_leaves
+                else:
+                    kwargs["x_in"] = _cur.reshape(_mc, n_pairs, _n_outer, q, _n_inner)
+                if kind == "gpu":
+                    kwargs["x_out"] = _dst.reshape(_mc, _n_work)
+                    kwargs["q_inner"] = _q_inner
+                    kwargs["n_q"] = n_q
+                    kwargs["n_work"] = _n_work
+                else:
+                    kwargs["x_out"] = _dst.reshape(_n_mp, _n_outer, q, _n_inner)
+                    kwargs["n_mp"] = _n_mp
+                evt_, _ = ex(queue, **kwargs)
+                return evt_
+
+            try:
+                last_evt = _launch_ax(transform_kind, wg_size)
+            except cl.LogicError as exc:
+                if (
+                    transform_kind == "gpu"
+                    and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+                ):
+                    last_evt = _launch_ax("cpu", 1)
+                else:
+                    raise
+            cur = dst
+            events = [last_evt]
+
+        # CSR reduce over pairs & Gaussians into target leaves
+        use_accum = bool(accumulate) or (m_start > 0)
+        n_work_out = n_leaves * n_q
+
+        def _launch_red(
+            kind: str,
+            wg: int,
+            *,
+            _cur=cur,
+            _mc=mc,
+            _lw=lw_sub,
+            _use_accum=use_accum,
+            _evts=events,
+        ) -> cl.Event:
+            key = ("box_dmk_csr_sog_reduce", val_dtype.str, bool(_use_accum), kind, wg)
+            ex = _get_cached_executor(
+                cache_owner,
+                ctx,
+                key,
+                lambda: _make_csr_sog_reduce_kernel(
+                    val_dtype=val_dtype,
+                    accumulate=_use_accum,
+                    transform_kind=kind,
+                    wg_size=wg,
+                ),
+            )
+            pvals = _cur.reshape(_mc, n_pairs, n_q)
+            if kind == "gpu":
+                evt_, _ = ex(
+                    queue,
+                    pair_vals=pvals,
+                    lev_weights=_lw,
+                    csr_starts=starts_arr,
+                    pair_lev=plev_arr,
+                    x_out=out_arr.reshape(n_work_out),
+                    n_m=_mc,
+                    n_levs=n_levs,
+                    n_boxes=n_leaves,
+                    n_pairs=n_pairs,
+                    n_q=n_q,
+                    n_work=n_work_out,
+                    wait_for=_evts,
+                )
+            else:
+                evt_, _ = ex(
+                    queue,
+                    pair_vals=pvals,
+                    lev_weights=_lw,
+                    csr_starts=starts_arr,
+                    pair_lev=plev_arr,
+                    x_out=out_arr.reshape(n_leaves, n_q),
+                    n_m=_mc,
+                    n_levs=n_levs,
+                    n_boxes=n_leaves,
+                    n_pairs=n_pairs,
+                    n_q=n_q,
+                    wait_for=_evts,
+                )
+            return evt_
+
+        try:
+            last_evt = _launch_red(transform_kind, wg_size)
+        except cl.LogicError as exc:
+            if (
+                transform_kind == "gpu"
+                and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+            ):
+                last_evt = _launch_red("cpu", 1)
+            else:
+                raise
+        events = [last_evt]
+
+    assert last_evt is not None
+    _attach_event(out_arr, last_evt)
+    return out_arr, last_evt
+
+
+def _make_leaf_laplacian_step_kernel(
+    *,
+    dim: int,
+    val_dtype: np.dtype,
+    add_self: bool,
+    transform_kind: str,
+    wg_size: int,
+) -> lp.TranslationUnit:
+    """Build fused leaf-box Laplacian + asymptotic tail accumulation kernel."""
+    if dim not in (2, 3):
+        raise ValueError(f"box_dmk_apply_laplacian_tail supports dim=2 or 3, got {dim}")
+    tag = "self" if add_self else "step"
+
+    extra_args = (
+        [lp.GlobalArg("gamma_self", val_dtype, shape=("n_boxes",), offset=lp.auto)]
+        if add_self
+        else []
+    )
+    if dim == 2:
+        shape_nd: tuple[str, ...] = ("n_boxes", "q", "q")
+        if transform_kind == "gpu":
+            idx_code = """
+                <> bt = j // n_q
+                <> rem = j % n_q
+                <> i0 = rem // q
+                <> i1 = rem % q
+            """
+            lap_expr = (
+                "inv_h2[bt] * ("
+                "sum(p0, d2[i0, p0] * x_in[bt, p0, i1]) "
+                "+ sum(p1, d2[i1, p1] * x_in[bt, i0, p1]))"
+            )
+            self_term = "gamma_self[bt] * x_in[bt, i0, i1] + " if add_self else ""
+            knl = lp.make_kernel(
+                [
+                    "{[j]: 0 <= j < n_work}",
+                    "{[p0, p1]: 0 <= p0, p1 < q}",
+                ],
+                f"""
+                for j
+                    {idx_code}
+                    <> lap = {lap_expr}
+                    lap_out[j] = lap
+                    u_out[j] = u_out[j] + {self_term}gamma_lap[bt] * lap
+                end
+                """,
+                [
+                    lp.GlobalArg("x_in", val_dtype, shape=shape_nd, offset=lp.auto),
+                    lp.GlobalArg("d2", val_dtype, shape=("q", "q"), offset=lp.auto),
+                    lp.GlobalArg("inv_h2", val_dtype, shape=("n_boxes",), offset=lp.auto),
+                    lp.GlobalArg("gamma_lap", val_dtype, shape=("n_boxes",), offset=lp.auto),
+                    *extra_args,
+                    lp.GlobalArg("lap_out", val_dtype, shape=("n_work",), offset=lp.auto),
+                    lp.GlobalArg("u_out", val_dtype, shape=("n_work",), offset=lp.auto),
+                    lp.ValueArg("n_boxes, q, n_q, n_work", np.int32),
+                ],
+                name=f"box_dmk_laplacian_2d_{tag}_gpu",
+                lang_version=(2018, 2),
+                assumptions="n_work >= 1 and q >= 1",
+            )
+            return lp.split_iname(knl, "j", wg_size, outer_tag="g.0", inner_tag="l.0")
+
+        lap_expr = (
+            "ih2 * ("
+            "sum(p0, d2[i0, p0] * x_in[bt, p0, i1]) "
+            "+ sum(p1, d2[i1, p1] * x_in[bt, i0, p1]))"
+        )
+        self_term = "gs * x_in[bt, i0, i1] + " if add_self else ""
+        gs_decl = "<> gs = gamma_self[bt]" if add_self else ""
+        knl = lp.make_kernel(
+            [
+                "{[bt, i0, i1]: 0 <= bt < n_boxes and 0 <= i0 < q and 0 <= i1 < q}",
+                "{[p0, p1]: 0 <= p0, p1 < q}",
+            ],
+            f"""
+            for bt
+                <> ih2 = inv_h2[bt]
+                <> gl = gamma_lap[bt]
+                {gs_decl}
+                for i0, i1
+                    <> lap = {lap_expr}
+                    lap_out[bt, i0, i1] = lap
+                    u_out[bt, i0, i1] = u_out[bt, i0, i1] + {self_term}gl * lap
+                end
+            end
+            """,
+            [
+                lp.GlobalArg("x_in", val_dtype, shape=shape_nd, offset=lp.auto),
+                lp.GlobalArg("d2", val_dtype, shape=("q", "q"), offset=lp.auto),
+                lp.GlobalArg("inv_h2", val_dtype, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg("gamma_lap", val_dtype, shape=("n_boxes",), offset=lp.auto),
+                *extra_args,
+                lp.GlobalArg("lap_out", val_dtype, shape=shape_nd, offset=lp.auto),
+                lp.GlobalArg("u_out", val_dtype, shape=shape_nd, offset=lp.auto),
+                lp.ValueArg("n_boxes, q", np.int32),
+            ],
+            name=f"box_dmk_laplacian_2d_{tag}_cpu",
+            lang_version=(2018, 2),
+            assumptions="n_boxes >= 1 and q >= 1",
+        )
+        return lp.tag_inames(knl, {"bt": "g.0"})
+
+    # 3D Laplacian
+    shape_nd = ("n_boxes", "q", "q", "q")
+    if transform_kind == "gpu":
+        idx_code = """
+            <> bt = j // n_q
+            <> rem = j % n_q
+            <> i0 = rem // q2
+            <> rem2 = rem % q2
+            <> i1 = rem2 // q
+            <> i2 = rem2 % q
+        """
+        lap_expr = (
+            "inv_h2[bt] * ("
+            "sum(p0, d2[i0, p0] * x_in[bt, p0, i1, i2]) "
+            "+ sum(p1, d2[i1, p1] * x_in[bt, i0, p1, i2]) "
+            "+ sum(p2, d2[i2, p2] * x_in[bt, i0, i1, p2]))"
+        )
+        self_term = "gamma_self[bt] * x_in[bt, i0, i1, i2] + " if add_self else ""
+        knl = lp.make_kernel(
+            [
+                "{[j]: 0 <= j < n_work}",
+                "{[p0, p1, p2]: 0 <= p0, p1, p2 < q}",
+            ],
+            f"""
+            for j
+                {idx_code}
+                <> lap = {lap_expr}
+                lap_out[j] = lap
+                u_out[j] = u_out[j] + {self_term}gamma_lap[bt] * lap
+            end
+            """,
+            [
+                lp.GlobalArg("x_in", val_dtype, shape=shape_nd, offset=lp.auto),
+                lp.GlobalArg("d2", val_dtype, shape=("q", "q"), offset=lp.auto),
+                lp.GlobalArg("inv_h2", val_dtype, shape=("n_boxes",), offset=lp.auto),
+                lp.GlobalArg("gamma_lap", val_dtype, shape=("n_boxes",), offset=lp.auto),
+                *extra_args,
+                lp.GlobalArg("lap_out", val_dtype, shape=("n_work",), offset=lp.auto),
+                lp.GlobalArg("u_out", val_dtype, shape=("n_work",), offset=lp.auto),
+                lp.ValueArg("n_boxes, q, q2, n_q, n_work", np.int32),
+            ],
+            name=f"box_dmk_laplacian_3d_{tag}_gpu",
+            lang_version=(2018, 2),
+            assumptions="n_work >= 1 and q >= 1",
+        )
+        return lp.split_iname(knl, "j", wg_size, outer_tag="g.0", inner_tag="l.0")
+
+    lap_expr = (
+        "ih2 * ("
+        "sum(p0, d2[i0, p0] * x_in[bt, p0, i1, i2]) "
+        "+ sum(p1, d2[i1, p1] * x_in[bt, i0, p1, i2]) "
+        "+ sum(p2, d2[i2, p2] * x_in[bt, i0, i1, p2]))"
+    )
+    self_term = "gs * x_in[bt, i0, i1, i2] + " if add_self else ""
+    gs_decl = "<> gs = gamma_self[bt]" if add_self else ""
+    knl = lp.make_kernel(
+        [
+            "{[bt, i0, i1, i2]: 0 <= bt < n_boxes and 0 <= i0 < q and 0 <= i1 < q and 0 <= i2 < q}",
+            "{[p0, p1, p2]: 0 <= p0, p1, p2 < q}",
+        ],
+        f"""
+        for bt
+            <> ih2 = inv_h2[bt]
+            <> gl = gamma_lap[bt]
+            {gs_decl}
+            for i0, i1, i2
+                <> lap = {lap_expr}
+                lap_out[bt, i0, i1, i2] = lap
+                u_out[bt, i0, i1, i2] = u_out[bt, i0, i1, i2] + {self_term}gl * lap
+            end
+        end
+        """,
+        [
+            lp.GlobalArg("x_in", val_dtype, shape=shape_nd, offset=lp.auto),
+            lp.GlobalArg("d2", val_dtype, shape=("q", "q"), offset=lp.auto),
+            lp.GlobalArg("inv_h2", val_dtype, shape=("n_boxes",), offset=lp.auto),
+            lp.GlobalArg("gamma_lap", val_dtype, shape=("n_boxes",), offset=lp.auto),
+            *extra_args,
+            lp.GlobalArg("lap_out", val_dtype, shape=shape_nd, offset=lp.auto),
+            lp.GlobalArg("u_out", val_dtype, shape=shape_nd, offset=lp.auto),
+            lp.ValueArg("n_boxes, q", np.int32),
+        ],
+        name=f"box_dmk_laplacian_3d_{tag}_cpu",
+        lang_version=(2018, 2),
+        assumptions="n_boxes >= 1 and q >= 1",
+    )
+    return lp.tag_inames(knl, {"bt": "g.0"})
+
+
+def box_dmk_apply_laplacian_tail(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    d2_dev: cla.Array | np.ndarray,
+    inv_h2_dev: cla.Array | np.ndarray,
+    tail_gammas_dev: Sequence[cla.Array | np.ndarray],
+    u_leaf_dev: cla.Array,
+    *,
+    transform: str = "auto",
+    cache_owner: Any | None = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Accumulate heat-semigroup tail ``sum_{n=0}^{N} gamma_n * (Delta^n f)`` on device.
+
+    :arg queue: OpenCL command queue.
+    :arg f_leaf_dev: leaf density tensor of shape ``(n_leaves, *q_shape)`` in 2D or 3D.
+    :arg d2_dev: 1D unit-box second-derivative matrix of shape ``(q, q)`` on ``[-0.5, 0.5]``.
+    :arg inv_h2_dev: per-leaf inverse squared box extent ``1 / b_s^2`` of shape ``(n_leaves,)``.
+    :arg tail_gammas_dev: sequence ``[gamma_0, gamma_1, ..., gamma_N]`` of per-leaf
+        device arrays each of shape ``(n_leaves,)``.
+    :arg u_leaf_dev: C-contiguous output leaf tensor of shape ``(n_leaves, *q_shape)``
+        updated in place.
+    :arg transform: Loopy transform selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
+    :arg cache_owner: optional executor cache owner.
+    :arg wait_for: optional OpenCL events to wait for.
+    :returns: ``(u_leaf_dev, event)``.
+    """
+    f_arr = _as_contiguous_dev(queue, f_leaf_dev, wait_for=wait_for)
+    d2_arr = _as_contiguous_dev(queue, d2_dev, wait_for=wait_for)
+    ih2_arr = _as_contiguous_dev(queue, inv_h2_dev, wait_for=wait_for)
+    gammas = [_as_contiguous_dev(queue, g, wait_for=wait_for) for g in tail_gammas_dev]
+
+    if f_arr.ndim not in (3, 4):
+        raise ValueError(
+            f"f_leaf_dev must have shape (n_leaves, *q_shape) in 2D or 3D, got {f_arr.shape}"
+        )
+    dim = f_arr.ndim - 1
+    n_leaves = int(f_arr.shape[0])
+    q_shape = tuple(int(s) for s in f_arr.shape[1:])
+    if len(set(q_shape)) != 1 or q_shape[0] < 1:
+        raise ValueError(f"f_leaf_dev must have cubic q_shape with q >= 1, got {q_shape}")
+    q = q_shape[0]
+    n_q = q**dim
+    val_dtype = np.dtype(f_arr.dtype)
+
+    if d2_arr.shape != (q, q) or ih2_arr.shape != (n_leaves,):
+        raise ValueError("d2_dev or inv_h2_dev shape mismatch")
+    if not isinstance(u_leaf_dev, cla.Array) or not u_leaf_dev.flags.c_contiguous:
+        raise ValueError("u_leaf_dev must be a C-contiguous pyopencl.array.Array")
+    if u_leaf_dev.shape != f_arr.shape or np.dtype(u_leaf_dev.dtype) != val_dtype:
+        raise ValueError("u_leaf_dev shape/dtype must match f_leaf_dev")
+
+    events = _collect_events(wait_for, f_arr, d2_arr, ih2_arr, u_leaf_dev, *gammas)
+    if n_leaves == 0 or len(gammas) == 0:
+        evt = cl.enqueue_marker(queue, wait_for=events)
+        _attach_event(u_leaf_dev, evt)
+        return u_leaf_dev, evt
+
+    # If only gamma_0 is provided, pass a zero gamma_1 array to reuse the fused kernel.
+    if len(gammas) == 1:
+        gammas = [gammas[0], cla.zeros(queue, (n_leaves,), dtype=val_dtype)]
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    ctx = queue.context
+    n_work = n_leaves * n_q
+
+    buf_a = cla.empty(queue, f_arr.shape, dtype=val_dtype)
+    buf_b = cla.empty(queue, f_arr.shape, dtype=val_dtype) if len(gammas) > 2 else None
+    cur = f_arr
+    last_evt: cl.Event | None = None
+
+    for step in range(1, len(gammas)):
+        add_self = step == 1
+        dst = buf_a if (step % 2 == 1) else buf_b
+        assert dst is not None
+
+        def _launch_lap(
+            kind: str,
+            wg: int,
+            *,
+            _cur=cur,
+            _dst=dst,
+            _step=step,
+            _add_self=add_self,
+            _evts=events,
+        ) -> cl.Event:
+            key = ("box_dmk_laplacian", dim, val_dtype.str, bool(_add_self), kind, wg)
+            ex = _get_cached_executor(
+                cache_owner,
+                ctx,
+                key,
+                lambda: _make_leaf_laplacian_step_kernel(
+                    dim=dim,
+                    val_dtype=val_dtype,
+                    add_self=_add_self,
+                    transform_kind=kind,
+                    wg_size=wg,
+                ),
+            )
+            kwargs: dict[str, Any] = {
+                "x_in": _cur,
+                "d2": d2_arr,
+                "inv_h2": ih2_arr,
+                "gamma_lap": gammas[_step],
+                "n_boxes": n_leaves,
+                "q": q,
+                "wait_for": _evts,
+            }
+            if _add_self:
+                kwargs["gamma_self"] = gammas[0]
+            if kind == "gpu":
+                kwargs["lap_out"] = _dst.reshape(n_work)
+                kwargs["u_out"] = u_leaf_dev.reshape(n_work)
+                kwargs["n_q"] = n_q
+                kwargs["n_work"] = n_work
+                if dim == 3:
+                    kwargs["q2"] = q * q
+            else:
+                kwargs["lap_out"] = _dst
+                kwargs["u_out"] = u_leaf_dev
+            evt_, _ = ex(queue, **kwargs)
+            return evt_
+
+        try:
+            last_evt = _launch_lap(transform_kind, wg_size)
+        except cl.LogicError as exc:
+            if (
+                transform_kind == "gpu"
+                and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+            ):
+                last_evt = _launch_lap("cpu", 1)
+            else:
+                raise
+        cur = dst
+        events = [last_evt]
+
+    assert last_evt is not None
+    _attach_event(u_leaf_dev, last_evt)
+    return u_leaf_dev, last_evt

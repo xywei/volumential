@@ -7,6 +7,14 @@ selection.
 
 from __future__ import annotations
 
+from volumential.dmk.box_dmk import (
+    BoxDMKLocalEvaluator,
+    SOGDecomposition,
+    build_1d_gaussian_box_matrices,
+    build_1d_second_derivative_matrix,
+    build_sog_decomposition,
+    make_box_dmk_solver,
+)
 from volumential.dmk.kernels import (
     DMKKernel,
     HelmholtzDMKKernel,
@@ -17,6 +25,9 @@ from volumential.dmk.kernels import (
 )
 from volumential.dmk.loopy_kernels import (
     DMKExecutorCache,
+    box_dmk_apply_laplacian_tail,
+    box_dmk_csr_sog,
+    box_dmk_directional_sog,
     contract_axis,
     pw_colleague_translate,
     pw_directional_colleague_translate,
@@ -35,6 +46,7 @@ from volumential.dmk.volume_list1 import (
 
 
 __all__ = [
+    "BoxDMKLocalEvaluator",
     "DMKBoxTreeSolver",
     "DMKExecutorCache",
     "DMKKernel",
@@ -43,10 +55,18 @@ __all__ = [
     "HelmholtzDMKKernel",
     "LaplaceDMKKernel",
     "MaxwellDMKKernel",
+    "SOGDecomposition",
     "StokesDMKKernel",
     "VolumeDMKList1Evaluator",
     "YukawaDMKKernel",
+    "box_dmk_apply_laplacian_tail",
+    "box_dmk_csr_sog",
+    "box_dmk_directional_sog",
+    "build_1d_gaussian_box_matrices",
+    "build_1d_second_derivative_matrix",
+    "build_sog_decomposition",
     "contract_axis",
+    "make_box_dmk_solver",
     "make_volume_dmk_solver",
     "pw_colleague_translate",
     "pw_directional_colleague_translate",
