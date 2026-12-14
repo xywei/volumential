@@ -612,9 +612,13 @@ class BoxDMKLocalEvaluator:
         Loopy transform choice (``'auto'``, ``'cpu'``, or ``'gpu'``).
     dtype:
         Floating-point precision (``np.float64`` or ``np.float32``).
-    max_workspace_bytes:
-        Soft cap (bytes, default 256 MiB) for temporary leaf-streaming chunks
-        and plane-wave slab/chunk buffers on device.
+
+    Notes
+    -----
+    During :meth:`__call__`, Gaussian batch workspace is capped at
+    ``min(128 MiB, solver.max_workspace_bytes)`` while the parent
+    :class:`~volumential.dmk.solver.DMKBoxTreeSolver` uses
+    ``max_workspace_bytes`` to bound leaf-streaming and plane-wave chunks.
     """
 
     def __init__(
@@ -856,7 +860,9 @@ class BoxDMKLocalEvaluator:
             else self.transform
         )
         alloc = getattr(solver, "_mem_pool", None)
-        max_batch = min(256 << 20, int(getattr(solver, "max_workspace_bytes", 256 << 20)))
+        max_batch = min(
+            128 << 20, int(getattr(solver, "max_workspace_bytes", 128 << 20))
+        )
         q_shape = (self.q_order,) * self.dim
         inv_w_tree_dev = self._get_inv_gl_weights_tree_dev(solver, queue)
         f_leaf_flat, evt = gather_leaf_particles(

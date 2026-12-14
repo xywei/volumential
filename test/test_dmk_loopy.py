@@ -945,6 +945,7 @@ def test_dmk_compact_proxy_memory_and_slab_csr_chunking(cl_ctx_queue):
     assert s3_full.n_proxy_boxes == s3_full.n_boxes - s3_full.n_leaves
     assert s3_full.n_proxy_boxes < s3_full.n_boxes // 4
     assert s3_full._n_stored_leaves == 0
+    assert s3_full._leaf_gather_idx_dev_cache is None
     assert s3_full.proxy_memory_bytes == (
         s3_full._proxy_q_dev.nbytes + s3_full._proxy_u_dev.nbytes
     )
@@ -1016,12 +1017,22 @@ def test_dmk_compact_proxy_memory_and_slab_csr_chunking(cl_ctx_queue):
     assert s_root.max_level == 0
     assert s_root.n_proxy_boxes == 1
     assert s_root._n_stored_leaves == 1
+    assert s_root.leaf_gather_idx_dev is s_root._stored_leaf_gather_idx_dev
     q_root = rng.standard_normal(tree_root.nsources)
     u_root = s_root.evaluate(q_root, in_tree_order=True, include_local=True, transform="cpu")
     assert u_root.shape == (tree_root.nsources,) and np.all(np.isfinite(u_root))
 
-    # 5. Invalid max_workspace_bytes rejected
+    # 5. Invalid max_workspace_bytes and out-of-order queues rejected
     with pytest.raises(ValueError, match="max_workspace_bytes"):
         DMKBoxTreeSolver(
             queue, tree_root, lap2, plan_root, q_order=3, max_workspace_bytes=0
         )
+    try:
+        ooo_queue = cl.CommandQueue(
+            ctx, properties=cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
+        )
+    except cl.LogicError:
+        ooo_queue = None
+    if ooo_queue is not None:
+        with pytest.raises(ValueError, match="in-order"):
+            DMKBoxTreeSolver(ooo_queue, tree_root, lap2, plan_root, q_order=3)

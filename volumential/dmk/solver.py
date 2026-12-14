@@ -843,6 +843,14 @@ class DMKBoxTreeSolver:
             raise ValueError(
                 f"max_workspace_bytes must be >= 1, got {max_workspace_bytes!r}"
             )
+        if bool(
+            getattr(queue, "properties", 0)
+            & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
+        ):
+            raise ValueError(
+                "DMKBoxTreeSolver requires an in-order OpenCL command queue "
+                "(OUT_OF_ORDER_EXEC_MODE_ENABLE is not supported with ImmediateAllocator)"
+            )
         self.max_workspace_bytes = int(max_workspace_bytes)
         self._dmk_executors: dict[tuple[Any, ...], Any] = {}
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(queue))
@@ -941,7 +949,7 @@ class DMKBoxTreeSolver:
             self.root_extent,
             q_nodes_1d,
         )
-        self.leaf_gather_idx_dev = cla.to_device(queue, self.leaf_gather_idx_host)
+        self._leaf_gather_idx_dev_cache: cla.Array | None = None
         self.leaf_boxes_dev = cla.to_device(queue, self.leaf_boxes_host)
 
         # Precompute per-level splitting scales sigma_0, ..., sigma_{max_level}
@@ -1321,6 +1329,21 @@ class DMKBoxTreeSolver:
         )
 
     @property
+    def leaf_gather_idx_dev(self) -> cla.Array:
+        """Device ``(n_leaves, n_q)`` gather-index table (uploaded lazily on first access)."""
+        if self._leaf_gather_idx_dev_cache is None:
+            if (
+                self._n_stored_leaves == self.n_leaves
+                and self._stored_leaf_gather_idx_dev is not None
+            ):
+                self._leaf_gather_idx_dev_cache = self._stored_leaf_gather_idx_dev
+            else:
+                self._leaf_gather_idx_dev_cache = cla.to_device(
+                    self.queue, self.leaf_gather_idx_host
+                )
+        return self._leaf_gather_idx_dev_cache
+
+    @property
     def proxy_memory_bytes(self) -> int:
         """Total device bytes held by persistent ``proxy_q`` and ``proxy_u`` buffers."""
         return int(self._proxy_q_dev.nbytes + self._proxy_u_dev.nbytes)
@@ -1567,13 +1590,18 @@ class DMKBoxTreeSolver:
         bytes_per_box = (
             max(self.n_in, self.n_out) * n_k * self.complex_dtype.itemsize
         )
-        # 3 concurrent PW tensors (src_pw + directional intermediate + loc_pw)
-        total_pw_bytes = 3 * lp_plan.n_active * bytes_per_box
+        # Concurrent PW tensors during directional translation:
+        # 4 in 3D (src_pw + 2 alternating directional intermediates + out_pw),
+        # 3 in 2D (src_pw + 1 intermediate + out_pw).
+        n_pw_tensors = 4 if self.dim == 3 else 3
+        total_pw_bytes = n_pw_tensors * lp_plan.n_active * bytes_per_box
         slabs: tuple[_PWSlabPlan, ...] | None = None
         csr_chunks: tuple[_PWCSRChunkPlan, ...] | None = None
 
         if total_pw_bytes > self.max_workspace_bytes:
-            max_boxes = max(1, self.max_workspace_bytes // max(1, 3 * bytes_per_box))
+            max_boxes = max(
+                1, self.max_workspace_bytes // max(1, n_pw_tensors * bytes_per_box)
+            )
             if lp_plan.grid_spans is not None and lp_plan.grid_spans[0] >= 2:
                 nx = lp_plan.grid_spans[0]
                 tail_spans = lp_plan.grid_spans[1:]
@@ -1614,48 +1642,77 @@ class DMKBoxTreeSolver:
                 and lp_plan.csr_starts_host is not None
                 and lp_plan.pair_sbox_host is not None
                 and lp_plan.pair_shift_ids_host is not None
-                and max_boxes < lp_plan.n_active
             ):
                 starts_h = lp_plan.csr_starts_host
                 sbox_h = lp_plan.pair_sbox_host
                 sids_h = lp_plan.pair_shift_ids_host
-                chunk_list: list[_PWCSRChunkPlan] = []
-                for t0 in range(0, lp_plan.n_active, max_boxes):
-                    t1 = min(lp_plan.n_active, t0 + max_boxes)
-                    p0 = int(starts_h[t0])
-                    p1 = int(starts_h[t1])
-                    local_starts = (starts_h[t0 : t1 + 1] - p0).astype(np.int32)
-                    sub_sbox = sbox_h[p0:p1]
-                    sub_sids = sids_h[p0:p1]
-                    if sub_sbox.size > 0:
-                        u_src, inv = np.unique(sub_sbox, return_inverse=True)
-                        src_slots = active_slots[u_src]
-                        local_sbox = inv.astype(np.int32)
-                    else:
-                        src_slots = np.zeros(1, dtype=np.int32)
-                        local_sbox = np.zeros(1, dtype=np.int32)
-                        sub_sids = np.zeros((1, self.dim), dtype=np.int32)
-                    chunk_list.append(
-                        _PWCSRChunkPlan(
-                            src_proxy_slots_dev=cla.to_device(
-                                queue, np.ascontiguousarray(src_slots, dtype=np.int32)
-                            ),
-                            tgt_proxy_slots_dev=cla.to_device(
-                                queue,
-                                np.ascontiguousarray(active_slots[t0:t1], dtype=np.int32),
-                            ),
-                            csr_starts_dev=cla.to_device(
-                                queue, np.ascontiguousarray(local_starts, dtype=np.int32)
-                            ),
-                            pair_sbox_dev=cla.to_device(
-                                queue, np.ascontiguousarray(local_sbox, dtype=np.int32)
-                            ),
-                            pair_shift_ids_dev=cla.to_device(
-                                queue, np.ascontiguousarray(sub_sids, dtype=np.int32)
-                            ),
+                # Total box-PW tensors that fit inside max_workspace_bytes.
+                # Peak live tensors for a CSR chunk with n_src unique sources and
+                # n_tgt targets is max(2 * n_src, n_src + n_tgt, 2 * n_tgt).
+                tensor_budget = max(
+                    1, self.max_workspace_bytes // max(1, bytes_per_box)
+                )
+                chunk_ranges: list[tuple[int, int]] = []
+                t0 = 0
+                while t0 < lp_plan.n_active:
+                    src_set: set[int] = set()
+                    t1 = t0
+                    while t1 < lp_plan.n_active:
+                        row_srcs = sbox_h[int(starts_h[t1]) : int(starts_h[t1 + 1])]
+                        cand_n_src = len(src_set)
+                        for s_id in row_srcs.tolist():
+                            if s_id not in src_set:
+                                cand_n_src += 1
+                        cand_n_tgt = (t1 - t0) + 1
+                        peak_tensors = max(
+                            2 * cand_n_src,
+                            cand_n_src + cand_n_tgt,
+                            2 * cand_n_tgt,
                         )
-                    )
-                csr_chunks = tuple(chunk_list)
+                        if t1 > t0 and peak_tensors > tensor_budget:
+                            break
+                        src_set.update(row_srcs.tolist())
+                        t1 += 1
+                    chunk_ranges.append((t0, t1))
+                    t0 = t1
+
+                if len(chunk_ranges) > 1:
+                    chunk_list: list[_PWCSRChunkPlan] = []
+                    for t0, t1 in chunk_ranges:
+                        p0 = int(starts_h[t0])
+                        p1 = int(starts_h[t1])
+                        local_starts = (starts_h[t0 : t1 + 1] - p0).astype(np.int32)
+                        sub_sbox = sbox_h[p0:p1]
+                        sub_sids = sids_h[p0:p1]
+                        if sub_sbox.size > 0:
+                            u_src, inv = np.unique(sub_sbox, return_inverse=True)
+                            src_slots = active_slots[u_src]
+                            local_sbox = inv.astype(np.int32)
+                        else:
+                            src_slots = np.zeros(1, dtype=np.int32)
+                            local_sbox = np.zeros(1, dtype=np.int32)
+                            sub_sids = np.zeros((1, self.dim), dtype=np.int32)
+                        chunk_list.append(
+                            _PWCSRChunkPlan(
+                                src_proxy_slots_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(src_slots, dtype=np.int32)
+                                ),
+                                tgt_proxy_slots_dev=cla.to_device(
+                                    queue,
+                                    np.ascontiguousarray(active_slots[t0:t1], dtype=np.int32),
+                                ),
+                                csr_starts_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(local_starts, dtype=np.int32)
+                                ),
+                                pair_sbox_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(local_sbox, dtype=np.int32)
+                                ),
+                                pair_shift_ids_dev=cla.to_device(
+                                    queue, np.ascontiguousarray(sub_sids, dtype=np.int32)
+                                ),
+                            )
+                        )
+                    csr_chunks = tuple(chunk_list)
 
         return replace(
             lp_plan,
@@ -1848,12 +1905,16 @@ class DMKBoxTreeSolver:
         q_shape = (self.q_order,) * self.dim
         alloc = self._mem_pool
 
-        bytes_per_proxy = (
-            max(self.n_in, self.n_out)
-            * (self.n_proxy**self.dim)
+        # Peak per-leaf workspace across Stages 1 & 6: two concurrent tensors
+        # along tensor_contract_nd sweeps between q_order^d and n_proxy^d.
+        n_max_side = max(self.q_order, self.n_proxy)
+        bytes_per_leaf_work = (
+            2
+            * max(self.n_in, self.n_out)
+            * (n_max_side**self.dim)
             * self.proxy_dtype.itemsize
         )
-        leaf_chunk = max(1, self.max_workspace_bytes // max(1, 2 * bytes_per_proxy))
+        leaf_chunk = max(1, self.max_workspace_bytes // max(1, bytes_per_leaf_work))
 
         # ------------------------------------------------------------------
         # Stage 1: Stored leaf P2Proxy + fused streamed Leaf2Parent
@@ -2058,7 +2119,10 @@ class DMKBoxTreeSolver:
                     * int(math.prod(lp_plan.symbol_dev.shape[2:]))
                     * self.complex_dtype.itemsize
                 )
-                level_heavy = (3 * max_halo_n * pw_b) > self.max_workspace_bytes
+                n_pw_tensors = 4 if self.dim == 3 else 3
+                level_heavy = (
+                    n_pw_tensors * max_halo_n * pw_b
+                ) > self.max_workspace_bytes
                 if level_heavy:
                     heavy_workspace = True
                 prev_halo_n: int | None = None
@@ -2135,8 +2199,13 @@ class DMKBoxTreeSolver:
                     alloc.free_held()
             elif lp_plan.csr_chunks is not None:
                 did_chunk_work = True
-                max_csr_n = max(
-                    int(c.src_proxy_slots_dev.size) + int(c.tgt_proxy_slots_dev.size)
+                max_csr_tensors = max(
+                    max(
+                        2 * int(c.src_proxy_slots_dev.size),
+                        int(c.src_proxy_slots_dev.size)
+                        + int(c.tgt_proxy_slots_dev.size),
+                        2 * int(c.tgt_proxy_slots_dev.size),
+                    )
                     for c in lp_plan.csr_chunks
                 )
                 pw_b = (
@@ -2144,7 +2213,7 @@ class DMKBoxTreeSolver:
                     * int(math.prod(lp_plan.symbol_dev.shape[2:]))
                     * self.complex_dtype.itemsize
                 )
-                level_heavy = (max_csr_n * pw_b) > self.max_workspace_bytes
+                level_heavy = (max_csr_tensors * pw_b) > self.max_workspace_bytes
                 if level_heavy:
                     heavy_workspace = True
                 prev_csr_shape: tuple[int, int] | None = None
