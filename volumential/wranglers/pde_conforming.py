@@ -647,11 +647,18 @@ def _make_batched_matvec_kernel(
     wg_size: int,
 ) -> lp.TranslationUnit:
     """Dense batched matvec ``out[dst[b], r] (+)= box_scale[b] * out_scale[r] * sum_c mat[r, c] * x[src[b], c]``."""
+    x_dim = "n_x_boxes" if has_box_indices else "n_boxes"
+    o_dim = "n_out_boxes" if has_box_indices else "n_boxes"
+    val_args = (
+        "n_boxes, n_x_boxes, n_out_boxes, n_in, n_out"
+        if has_box_indices
+        else "n_boxes, n_in, n_out"
+    )
     args: list[Any] = [
-        lp.GlobalArg("x", val_dtype, shape=("n_x_boxes", "n_in"), offset=lp.auto),
+        lp.GlobalArg("x", val_dtype, shape=(x_dim, "n_in"), offset=lp.auto),
         lp.GlobalArg("mat", val_dtype, shape=("n_out", "n_in"), offset=lp.auto),
-        lp.GlobalArg("out", val_dtype, shape=("n_out_boxes", "n_out"), offset=lp.auto),
-        lp.ValueArg("n_boxes, n_x_boxes, n_out_boxes, n_in, n_out", np.int32),
+        lp.GlobalArg("out", val_dtype, shape=(o_dim, "n_out"), offset=lp.auto),
+        lp.ValueArg(val_args, np.int32),
     ]
     x_b = "src_idx[b]" if has_box_indices else "b"
     o_b = "dst_idx[b]" if has_box_indices else "b"
@@ -704,13 +711,20 @@ def _make_parity_batched_matvec_kernel(
     wg_size: int,
 ) -> lp.TranslationUnit:
     """2^d-way parity-blocked CSR batched matvec (4x sparse in 2D, 8x sparse in 3D)."""
+    x_dim = "n_x_boxes" if has_box_indices else "n_boxes"
+    o_dim = "n_out_boxes" if has_box_indices else "n_boxes"
+    val_args = (
+        "n_boxes, n_x_boxes, n_out_boxes, n_in, n_out, n_nnz"
+        if has_box_indices
+        else "n_boxes, n_in, n_out, n_nnz"
+    )
     args: list[Any] = [
-        lp.GlobalArg("x", val_dtype, shape=("n_x_boxes", "n_in"), offset=lp.auto),
+        lp.GlobalArg("x", val_dtype, shape=(x_dim, "n_in"), offset=lp.auto),
         lp.GlobalArg("mat_vals", val_dtype, shape=("n_nnz",), offset=lp.auto),
         lp.GlobalArg("row_starts", np.int32, shape=("n_out + 1",), offset=lp.auto),
         lp.GlobalArg("col_idx", np.int32, shape=("n_nnz",), offset=lp.auto),
-        lp.GlobalArg("out", val_dtype, shape=("n_out_boxes", "n_out"), offset=lp.auto),
-        lp.ValueArg("n_boxes, n_x_boxes, n_out_boxes, n_in, n_out, n_nnz", np.int32),
+        lp.GlobalArg("out", val_dtype, shape=(o_dim, "n_out"), offset=lp.auto),
+        lp.ValueArg(val_args, np.int32),
     ]
     x_b = "src_idx[b]" if has_box_indices else "b"
     o_b = "dst_idx[b]" if has_box_indices else "b"
@@ -1506,24 +1520,26 @@ class PDEConformingBoxcodeEngine:
         box_starts_src = tree.box_source_starts.get(queue=queue)
         box_starts_tgt = tree.box_target_starts.get(queue=queue)
         box_to_active = np.full(n_boxes_total, -1, dtype=np.int32)
-        box_to_tpos = np.full(n_boxes_total, -1, dtype=np.int32)
+        box_to_tgt_pos = np.full(n_boxes_total, -1, dtype=np.int32)
         min_pid_to_active = {
             int(np.min(box_gidx_c[i])): i for i in range(plan.n_active_boxes)
         }
-        min_pid_to_tpos = {int(np.min(tgt_gidx_c[i])): i for i in range(plan.n_tboxes)}
+        min_pid_to_tgt_pos = {
+            int(np.min(tgt_gidx_c[i])): i for i in range(plan.n_tboxes)
+        }
         for bid in range(n_boxes_total):
             if int(counts_nc[bid]) == n_q:
                 ai = min_pid_to_active.get(int(box_starts_src[bid]), -1)
                 if ai >= 0:
                     box_to_active[bid] = ai
-                tp = min_pid_to_tpos.get(int(box_starts_tgt[bid]), -1)
+                tp = min_pid_to_tgt_pos.get(int(box_starts_tgt[bid]), -1)
                 if tp >= 0:
-                    box_to_tpos[bid] = tp
+                    box_to_tgt_pos[bid] = tp
 
         tbox_levels = np.empty(plan.n_tboxes, dtype=np.int32)
         tbox_active_idx = np.empty(plan.n_tboxes, dtype=np.int32)
         for bid in range(n_boxes_total):
-            tp = int(box_to_tpos[bid])
+            tp = int(box_to_tgt_pos[bid])
             if tp >= 0:
                 tbox_levels[tp] = int(box_levels[bid])
                 tbox_active_idx[tp] = int(box_to_active[bid])
@@ -1541,7 +1557,7 @@ class PDEConformingBoxcodeEngine:
         self.plan = plan
         self._oct_meta = oct_meta
         self._box_to_active = box_to_active
-        self._box_to_tpos = box_to_tpos
+        self._box_to_tgt_pos = box_to_tgt_pos
         self._tbox_active_dev = cla.to_device(queue, tbox_active_idx)
         self._tbox_range_dev = cla.to_device(
             queue, np.arange(plan.n_tboxes, dtype=np.int32)
@@ -1701,14 +1717,14 @@ class PDEConformingBoxcodeEngine:
             col_idx=pmat.col_idx_dev,
             out=out_dev,
             n_boxes=n_boxes,
-            n_x_boxes=int(x_dev.shape[0]),
-            n_out_boxes=int(out_dev.shape[0]),
             n_in=pmat.n_in,
             n_out=pmat.n_out,
             n_nnz=pmat.n_nnz,
             wait_for=wait_for or [],
         )
         if has_idx:
+            kwargs["n_x_boxes"] = int(x_dev.shape[0])
+            kwargs["n_out_boxes"] = int(out_dev.shape[0])
             kwargs["src_idx"] = src_idx_dev
             kwargs["dst_idx"] = dst_idx_dev
         if has_bs:
@@ -1921,8 +1937,6 @@ class PDEConformingBoxcodeEngine:
                 out=box_disp_mass,
                 box_scale=self._disp_source_factor_dev,
                 n_boxes=plan.n_active_boxes,
-                n_x_boxes=plan.n_active_boxes,
-                n_out_boxes=plan.n_active_boxes,
                 n_in=self.n_src,
                 n_out=1,
                 wait_for=[evt],
@@ -2046,10 +2060,10 @@ class PDEConformingBoxcodeEngine:
             tgt_lev_start_ibox, loc_view = w.local_expansions_view(local_exps, lev)
             if lev not in self._l2p_level_cache:
                 lev_tboxes = tboxes_host[start:stop].astype(np.int32)
-                tpos = self._box_to_tpos[lev_tboxes].astype(np.int32)
-                valid = tpos >= 0
+                tgt_pos = self._box_to_tgt_pos[lev_tboxes].astype(np.int32)
+                valid = tgt_pos >= 0
                 lev_tboxes = lev_tboxes[valid]
-                tpos = tpos[valid]
+                tgt_pos = tgt_pos[valid]
                 loc_ids = (lev_tboxes - int(tgt_lev_start_ibox)).astype(np.int32)
                 b_l = float(w.tree.root_extent) * (0.5**lev)
                 rs_l = float(w.level_to_rscale(lev))
@@ -2063,19 +2077,19 @@ class PDEConformingBoxcodeEngine:
                     else None
                 )
                 self._l2p_level_cache[lev] = (
-                    cla.to_device(queue, tpos),
+                    cla.to_device(queue, tgt_pos),
                     cla.to_device(queue, loc_ids),
                     cla.to_device(queue, h_sc),
                     tail_sc_dev,
                 )
-            tpos_dev, loc_ids_dev, h_sc_dev, tail_sc_dev = self._l2p_level_cache[lev]
-            n_lev_valid = int(tpos_dev.size)
+            tgt_pos_dev, loc_ids_dev, h_sc_dev, tail_sc_dev = self._l2p_level_cache[lev]
+            n_lev_valid = int(tgt_pos_dev.size)
             if n_lev_valid == 0:
                 continue
             evt, _ = ex_add(
                 queue,
                 local_exps=loc_view,
-                tgt_pos=tpos_dev,
+                tgt_pos=tgt_pos_dev,
                 loc_idx=loc_ids_dev,
                 h_scale=h_sc_dev,
                 u_H=u_H,
@@ -2089,7 +2103,14 @@ class PDEConformingBoxcodeEngine:
             )
             if tail_oct_pmat is not None and tail_sc_dev is not None:
                 tail_work.append(
-                    (n_lev_valid, loc_view, loc_ids_dev, tpos_dev, tail_oct_pmat, tail_sc_dev)
+                    (
+                        n_lev_valid,
+                        loc_view,
+                        loc_ids_dev,
+                        tgt_pos_dev,
+                        tail_oct_pmat,
+                        tail_sc_dev,
+                    )
                 )
 
         # 2. Single 2^d-way octant-folded decode: u_H (+ optional tail) -> y_oct_h
@@ -2113,7 +2134,14 @@ class PDEConformingBoxcodeEngine:
                 ("gather_scale_tail", self.dtype.str, kind, wg),
                 lambda: _make_gather_scale_tail_kernel(self.dtype, kind, wg),
             )
-            for n_lv, loc_view, loc_ids_dev, tpos_dev, tail_oct_pmat, tail_sc_dev in tail_work:
+            for (
+                n_lv,
+                loc_view,
+                loc_ids_dev,
+                tgt_pos_dev,
+                tail_oct_pmat,
+                tail_sc_dev,
+            ) in tail_work:
                 n_tail = tail_oct_pmat.n_in
                 tail_in = cla.empty(queue, (n_lv, n_tail), dtype=self.dtype, allocator=alloc)
                 evt, _ = ex_tail(
@@ -2135,7 +2163,7 @@ class PDEConformingBoxcodeEngine:
                     y_oct_h,
                     n_boxes=n_lv,
                     src_idx_dev=self._tbox_range_dev[:n_lv],
-                    dst_idx_dev=tpos_dev,
+                    dst_idx_dev=tgt_pos_dev,
                     accumulate=True,
                     wait_for=[evt],
                 )
