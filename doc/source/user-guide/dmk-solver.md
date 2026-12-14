@@ -113,10 +113,18 @@ forces = np.random.default_rng(0).standard_normal((3, tree.nsources))
 velocity = solver.evaluate(forces, in_tree_order=True, transform="auto")
 ```
 
-Switching to `LaplaceDMKKernel(2)`, `YukawaDMKKernel(3, lam=2.0)`,
-`HelmholtzDMKKernel(3, k=3.0)`, or `MaxwellDMKKernel(k=2.5)` requires changing
-only the kernel constructor (and using `complex128` input arrays for complex
-kernels).
+Switching kernels in this 3D example:
+- **3D vector/dyadic (`MaxwellDMKKernel(k=2.5)`)**: keep the 3D mesh, plan
+  dimension `3`, and `(3, tree.nsources)` input shape, using `complex128`
+  inputs.
+- **3D scalar (`LaplaceDMKKernel(3)`, `YukawaDMKKernel(3, lam=2.0)`,
+  `HelmholtzDMKKernel(3, k=3.0)`)**: pass a 1D input array of shape
+  `(tree.nsources,)` (with `complex128` dtype for Helmholtz).
+- **2D kernels (`LaplaceDMKKernel(2)`, `YukawaDMKKernel(2, ...)`,
+  `StokesDMKKernel(2)`, `HelmholtzDMKKernel(2, ...)`)**: switch `MeshGen3D` to
+  `MeshGen2D`, pass `dim=2` to `build_geometry_info` and
+  `select_dmk_parameters`, and use shape `(tree.nsources,)` for scalar kernels
+  or `(2, tree.nsources)` for 2D Stokes.
 
 ## Quickstart 2: Volume-integral DMK with precomputed List 1 tables
 

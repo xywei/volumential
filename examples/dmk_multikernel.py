@@ -93,6 +93,13 @@ def _run_multikernel_suite(
         ("maxwell-3d", MaxwellDMKKernel(k=2.3), 2, 2, 1e-5 if smoke else 1e-7),
     ]
     if selected:
+        valid_names = {c[0] for c in cases}
+        unknown = [name for name in selected if name not in valid_names]
+        if unknown:
+            raise ValueError(
+                f"unknown kernel name(s): {', '.join(unknown)}; "
+                f"valid choices are: {', '.join(c[0] for c in cases)}"
+            )
         allowed = set(selected)
         cases = [c for c in cases if c[0] in allowed]
 
@@ -233,6 +240,17 @@ def main() -> None:
     parser.add_argument(
         "--kernels",
         nargs="+",
+        choices=[
+            "laplace-2d",
+            "yukawa-2d",
+            "stokes-2d",
+            "helmholtz-2d",
+            "laplace-3d",
+            "yukawa-3d",
+            "stokes-3d",
+            "helmholtz-3d",
+            "maxwell-3d",
+        ],
         default=None,
         help="Optional subset of kernel names for Part 1 (e.g., laplace-2d maxwell-3d).",
     )
