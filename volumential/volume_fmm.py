@@ -404,11 +404,16 @@ def _build_source_only_wrangler(traversal, wrangler, queue):
         "preprocessed_mpole_dtype",
         "list4_upsampling",
         "list4_precompute",
-        "pde_conforming",
     ):
         val = getattr(wrangler, attr, None)
         if val is not None and (accepts_varkw or attr in params):
             ctor_kwargs[attr] = val
+    if accepts_varkw or "pde_conforming" in params:
+        if hasattr(wrangler, "_pde_conforming_arg"):
+            ctor_kwargs["pde_conforming"] = wrangler._pde_conforming_arg
+        elif hasattr(wrangler, "pde_conforming"):
+            pde_val = wrangler.pde_conforming
+            ctor_kwargs["pde_conforming"] = False if pde_val is None else pde_val
 
     source_wrangler = type(wrangler)(**ctor_kwargs)
     wrangler._source_only_fmm_context = (queue, id(tree), source_traversal, source_wrangler)

@@ -338,10 +338,48 @@ def test_odd_stabilizer_parity(dim, q_order, kernel_case):
 
 
 @pytest.mark.parametrize(("dim", "q_order"), [(2, 3), (3, 2)])
-@pytest.mark.parametrize("kernel_case", ["scalar", "target-derivative", "mixed-derivatives", "directional-diagonal"])
+@pytest.mark.parametrize(
+    "kernel_case",
+    ["scalar", "target-derivative", "mixed-derivatives", "directional-diagonal"],
+)
 def test_vectorized_compact_arithmetic_matches_scalar(dim, q_order, kernel_case):
     """Vectorized evaluate_case_compact_arithmetic_entries matches scalar entry evaluator bit-for-bit."""
     table = _table(dim, q_order, kernel_case)
+    _assert_vectorized_matches_scalar(table, dim, q_order)
+
+
+def test_vectorized_compact_arithmetic_axis1_direction_and_nonclosed_group():
+    """Verify non-axis-0 direction_sign_axis ([0, 1]) and non-closed directional symmetry guard."""
+    from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel
+
+    from volumential.nearfield_potential_table import NearFieldInteractionTable
+
+    knl_y = DirectionalSourceDerivative(LaplaceKernel(2), "d")
+    tbl_y = NearFieldInteractionTable(
+        quad_order=3,
+        dim=2,
+        sumpy_kernel=knl_y,
+        derive_kernel_func=False,
+        table_data_is_symmetry_reduced=True,
+        symmetry_source_direction=np.array([0.0, 1.0]),
+    )
+    _assert_vectorized_matches_scalar(tbl_y, 2, 3)
+
+    # Nearly-symmetric 3D direction whose allclose transforms are not closed under composition
+    knl_nc = DirectionalSourceDerivative(LaplaceKernel(3), "d")
+    tbl_nc = NearFieldInteractionTable(
+        quad_order=1,
+        dim=3,
+        sumpy_kernel=knl_nc,
+        derive_kernel_func=False,
+        table_data_is_symmetry_reduced=True,
+        symmetry_source_direction=np.array([1.0, 1.000008, 1.000016]),
+    )
+    info = tbl_nc._get_orbit_canonical_info()
+    assert np.array_equal(info["entry_ids"], np.unique(info["canonical_entry_ids"]))
+
+
+def _assert_vectorized_matches_scalar(table, dim, q_order):
     rmaps = table._get_orbit_reconstruction_maps()
     sym = orbit_arithmetic._kernel_axis_preserving_arithmetic_symmetry(table, rmaps)
     assert sym is not None

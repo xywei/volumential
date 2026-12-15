@@ -1439,6 +1439,29 @@ class NearFieldInteractionTable:
         transform_signs_i8 = [np.int8(s) for s in transform_signs]
         identity_pairs = np.arange(n_pairs_i64, dtype=np.int64)
 
+        # Check whether the accepted transforms form a closed subgroup under
+        # composition (a nearly-symmetric directional vector tolerated by
+        # np.allclose can admit non-closed generators). When closed, min_{g in G}
+        # is idempotent so every canonical representative is already attained
+        # inside self-minimal cases (c_min == cid), avoiding an O(n_entries log n)
+        # global sort.
+        transform_sigs = {
+            (
+                np.asarray(m, dtype=np.int32).tobytes(),
+                np.asarray(c, dtype=np.int32).tobytes(),
+            )
+            for m, c in zip(mode_maps, case_maps, strict=True)
+        }
+        transforms_closed = all(
+            (
+                np.asarray(m1, dtype=np.int32)[m2].tobytes(),
+                np.asarray(c1, dtype=np.int32)[c2].tobytes(),
+            )
+            in transform_sigs
+            for m1, c1 in zip(mode_maps, case_maps, strict=True)
+            for m2, c2 in zip(mode_maps, case_maps, strict=True)
+        )
+
         canon_chunks: list[np.ndarray] = []
         for cid in range(self.n_cases):
             c_images = case_maps_arr[:, cid]
@@ -1467,12 +1490,17 @@ class NearFieldInteractionTable:
             chunk = np.int64(c_min) * n_pairs_i64 + best_pair
             canonical_entry_ids[base : base + int(n_pairs_i64)] = chunk
             best_signs[base : base + int(n_pairs_i64)] = best_sgn
-            if c_min == cid:
+            if transforms_closed and c_min == cid:
                 canon_chunks.append(np.unique(chunk))
 
-        invariant_entry_ids = (
-            np.concatenate(canon_chunks) if canon_chunks else np.empty(0, dtype=np.int64)
-        )
+        if transforms_closed:
+            invariant_entry_ids = (
+                np.concatenate(canon_chunks)
+                if canon_chunks
+                else np.empty(0, dtype=np.int64)
+            )
+        else:
+            invariant_entry_ids = np.unique(canonical_entry_ids)
         canonical_scales = best_signs.astype(self.dtype)
 
         source_mode_indices = (

@@ -400,6 +400,7 @@ class FPNDSumpyExpansionWrangler(
             normalize_pde_conforming_config,
         )
 
+        self._pde_conforming_arg = pde_conforming
         self._pde_conforming_auto = pde_conforming == "auto"
         if self._pde_conforming_auto:
             list1_backend = self.list1_extra_kwargs.get("list1_backend", "auto")
