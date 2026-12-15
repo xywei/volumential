@@ -1040,6 +1040,22 @@ def test_flatiron_provenance_and_stokes_edge_cases(fp64_queue, tmp_path):
         )
 
 
+def test_bhfmm2d_adapter_rejects_legacy_fmm2dpy_005_single_channel_api():
+    """Legacy fmm2dpy 0.0.5 (nd, N) bhfmm2d raises NotImplementedError, not AssertionError."""
+
+    def _legacy_bhfmm2d_005(*, eps, sources, charges=None, pg=0, nd=1):
+        _ = eps, pg
+        n = sources.shape[1]
+        assert charges is not None and charges.shape == (nd, n)
+        return SimpleNamespace(pot=np.zeros((nd, n), dtype=np.complex128), ier=0)
+
+    adapter = make_bhfmm2d_scalar_adapter(_legacy_bhfmm2d_005)
+    pts = np.array([[0.0, 0.5, 0.0], [0.0, 0.0, 1.5]], dtype=np.float64)
+    q = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    with pytest.raises(NotImplementedError, match="fmm2dpy 0.0.5"):
+        adapter(eps=1e-10, sources=pts, charges=q, pg=1)
+
+
 def test_finufft_smooth_backend_hook_exact_fourier_convolution():
     """Verify ``make_finufft_smooth_backend`` via an exact direct-DFT mock of finufft."""
 

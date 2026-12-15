@@ -349,8 +349,11 @@ directly from Flatiron Institute's CPU point-particle libraries:
   (expanding $|\tilde{\mathbf{x}}_i - \tilde{\mathbf{x}}_j|^2$ about the
   bounding-box center into two complex logarithmic `c1` densities with
   `c2 = 0`, verified across two displacements during setup; custom scalar
-  `backend=` callables remain accepted too, and source builds of `fmm2dpy`
-  are required if a wheel omits `bhfmm2d`). For 2D Stokes, the PyPI `fmm2dpy`
+  `backend=` callables remain accepted too). Note that this adapter requires
+  the newer two-channel `(2, N)` / `(nd, 2, N)` `bhfmm2d` API from a
+  `flatironinstitute/fmm2d` source build — the legacy PyPI `fmm2dpy 0.0.5`
+  wheel expects single-channel `(nd, N)` conjugate-coupled charges and raises
+  `NotImplementedError`. For 2D Stokes, the PyPI `fmm2dpy`
   wheel does not export `stfmm2d`, so pass an explicit `backend=` callable (or
   a source build of `fmm2dpy` that exposes `stfmm2d`). Also provides
   {func}`~volumential.wranglers.flatiron_fmm.make_finufft_smooth_backend` as a

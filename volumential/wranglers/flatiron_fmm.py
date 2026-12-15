@@ -897,8 +897,20 @@ def make_bhfmm2d_scalar_adapter(
     :math:`\\sum_{j \\neq i} q_j |\\mathbf{x}_i - \\mathbf{x}_j|^2 \\ln |\\mathbf{x}_i - \\mathbf{x}_j|`.
     When *bhfmm2d_fn* accepts ``nd=2``, both densities are evaluated in a
     single tree traversal; otherwise two ``(2, N)`` ``nd=1`` calls are issued.
+
+    Requires Flatiron's two-channel ``(2, N)`` / ``(nd, 2, N)`` ``bhfmm2d``
+    source API (``flatironinstitute/fmm2d``). Legacy ``fmm2dpy 0.0.5`` wheels
+    expect single-channel ``(nd, N)`` conjugate-coupled charges and are
+    rejected with a clear :class:`NotImplementedError`.
     """
     use_nd2 = _supports_nd_kwarg(bhfmm2d_fn)
+    legacy_msg = (
+        "make_bhfmm2d_scalar_adapter requires Flatiron fmm2d's two-channel "
+        "(2, N) / (nd, 2, N) bhfmm2d source API (flatironinstitute/fmm2d). "
+        "The legacy fmm2dpy 0.0.5 wheel expects single-channel (nd, N) "
+        "conjugate-coupled charges and is not supported by this adapter; "
+        "install fmm2dpy from source or pass an explicit scalar backend= callable."
+    )
 
     def _scalar_biharmonic_backend(
         *,
@@ -936,13 +948,16 @@ def make_bhfmm2d_scalar_adapter(
         bh_charges[1, 0, :] = (q * xs) + 1j * (q * ys)
 
         if use_nd2:
-            res = bhfmm2d_fn(
-                eps=eps,
-                sources=src_f,
-                charges=bh_charges,
-                pg=pg,
-                nd=2,
-            )
+            try:
+                res = bhfmm2d_fn(
+                    eps=eps,
+                    sources=src_f,
+                    charges=bh_charges,
+                    pg=pg,
+                    nd=2,
+                )
+            except AssertionError as exc:
+                raise NotImplementedError(legacy_msg) from exc
             pot = _extract_pot_array(res)
             if pot.shape != (2, n):
                 raise ValueError(
@@ -952,18 +967,21 @@ def make_bhfmm2d_scalar_adapter(
             v0 = np.asarray(pot[0], dtype=np.complex128)
             v1 = np.asarray(pot[1], dtype=np.complex128)
         else:
-            res0 = bhfmm2d_fn(
-                eps=eps,
-                sources=src_f,
-                charges=np.asfortranarray(bh_charges[0], dtype=np.complex128),
-                pg=pg,
-            )
-            res1 = bhfmm2d_fn(
-                eps=eps,
-                sources=src_f,
-                charges=np.asfortranarray(bh_charges[1], dtype=np.complex128),
-                pg=pg,
-            )
+            try:
+                res0 = bhfmm2d_fn(
+                    eps=eps,
+                    sources=src_f,
+                    charges=np.asfortranarray(bh_charges[0], dtype=np.complex128),
+                    pg=pg,
+                )
+                res1 = bhfmm2d_fn(
+                    eps=eps,
+                    sources=src_f,
+                    charges=np.asfortranarray(bh_charges[1], dtype=np.complex128),
+                    pg=pg,
+                )
+            except AssertionError as exc:
+                raise NotImplementedError(legacy_msg) from exc
             pot0 = _extract_pot_array(res0)
             if pot0.ndim == 2 and pot0.shape[0] == 1:
                 pot0 = pot0[0]
