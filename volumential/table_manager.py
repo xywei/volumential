@@ -525,6 +525,14 @@ def _uses_screened_derivative_table(sumpy_knl):
     return isinstance(base, (HelmholtzKernel, YukawaKernel, CahnHilliardKernel))
 
 
+def _uses_tensor_component_symmetry(sumpy_knl):
+    """Return True for Sumpy Cartesian tensor component kernels (icomp/jcomp)."""
+    cur = sumpy_knl
+    while cur is not None and hasattr(cur, "inner_kernel"):
+        cur = cur.inner_kernel
+    return cur is not None and hasattr(cur, "icomp") and hasattr(cur, "jcomp")
+
+
 # }}}
 
 
@@ -1317,6 +1325,24 @@ class NearFieldInteractionTableManager:
                 and loaded_kwargs.get("screened_derivative_version") != 1
             ):
                 raise KeyError("cached 2D screened derivative predates corrected build")
+            if (
+                _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel)
+                and loaded_kwargs.get("tensor_symmetry_version") != 1
+            ):
+                raise KeyError(
+                    "cached tensor-component table predates corrected symmetry rules; rebuild required"
+                )
+
+        if (
+            "reduced_entry_ids" in payload
+            and _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel)
+        ):
+            required_ids = table._get_orbit_canonical_info()["entry_ids"]
+            if not table.has_entry_data_for_full_indices(required_ids):
+                raise KeyError(
+                    "cached compact tensor-component table is missing required orbit "
+                    "representatives; rebuild required"
+                )
 
         stored_checksum = loaded_kwargs.get("external_payload_checksum")
         if stored_checksum is None and stored_build_method == EXTERNAL_TABLE_BUILD_METHOD:
@@ -1438,6 +1464,8 @@ class NearFieldInteractionTableManager:
         cache_kwargs = self._kwargs_for_cache_storage(kwargs)
         if _uses_screened_derivative_table(kernel_bundle.sumpy_kernel):
             cache_kwargs["screened_derivative_version"] = 1
+        if _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel):
+            cache_kwargs["tensor_symmetry_version"] = 1
 
         t_write_start = time.perf_counter()
         self._write_cache_entry(req, record_values, cache_kwargs)

@@ -390,8 +390,9 @@ def test_incompatible_configurations_fall_back_cleanly(fp64_queue, tmp_path):
     u_plain = drive_volume_fmm(trav, w_plain, sw_dev, f_dev)[0].get(queue)
     assert np.linalg.norm(u_plain - u_ref) / np.linalg.norm(u_ref) < 1e-14
 
-    # Unsupported base kernel (Heat) -> automatic fallback
-    hknl = sk.HeatKernel(dim)
+    # Unsupported base kernel (Heat) with matching spatial+time dim -> automatic fallback
+    hknl = sk.HeatKernel(dim - 1)
+    assert hknl.dim == dim
     ti_heat = FPNDSumpyTreeIndependentDataForWrangler(
         ctx,
         multipole_expansion_factory=lambda o, use_rscale=True: (

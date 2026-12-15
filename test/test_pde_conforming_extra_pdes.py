@@ -1145,3 +1145,122 @@ def test_maxwell_3d_curl_of_helmholtz_and_multi_source_p2m(fp64_queue, tmp_path)
     )
     mr, mp = mp_ms_ref.get(queue), mp_ms_pde.get(queue)
     assert np.linalg.norm(mp - mr) / np.linalg.norm(mr) < 1e-13
+
+
+def test_complex_real_declared_material_params_rejected():
+    """Sumpy real-declared parameters (mu, nu, Brinkman k) reject complex values."""
+    from volumential.wranglers.pde_conforming import _parse_pde_kernel
+
+    assert _parse_pde_kernel(sk.StokesletKernel(2, 0, 0), {"mu": 1.0 + 0.1j}) is None
+    assert _parse_pde_kernel(sk.StokesletKernel(2, 0, 0), {"mu": 1.5}) is not None
+    assert _parse_pde_kernel(sk.StokesletKernel(2, 0, 0), {"mu": 1.5 + 0.0j}) is not None
+    assert (
+        _parse_pde_kernel(sk.ElasticityKernel(2, 0, 0), {"mu": 1.0, "nu": 0.25 + 0.1j})
+        is None
+    )
+    assert (
+        _parse_pde_kernel(sk.ElasticityKernel(2, 0, 0), {"mu": 1.0 + 0.1j, "nu": 0.25})
+        is None
+    )
+    assert _parse_pde_kernel(sk.StressletKernel(2, 0, 0, 0), {"mu": 1.0 + 0.2j}) is None
+    assert (
+        _parse_pde_kernel(sk.BrinkmanletKernel(2, 0, 0), {"mu": 1.0, "k": 1.5 + 0.2j})
+        is None
+    )
+    assert (
+        _parse_pde_kernel(sk.BrinkmanletKernel(2, 0, 0), {"mu": 1.0 + 0.2j, "k": 1.5})
+        is None
+    )
+    assert (
+        _parse_pde_kernel(sk.BrinkmanletKernel(2, 0, 0), {"mu": 1.0, "k": 1.5})
+        is not None
+    )
+
+
+def test_tensor_table_cache_invalidates_unversioned_preupgrade_row(fp64_queue, tmp_path):
+    """Pre-upgrade compact tensor tables without tensor_symmetry_version trigger rebuild."""
+    import sqlite3
+
+    db_path = str(tmp_path / "nft_tensor_version.sqlite")
+    knl = sk.StokesletKernel(2, 0, 1)
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=8, radial_quad_order=21
+    )
+
+    tm = NearFieldInteractionTableManager(db_path, root_extent=2.0, queue=fp64_queue)
+    tbl1, recomputed1 = tm.get_table(
+        2, repr(knl), 3, sumpy_knl=knl, mu=1.0, queue=fp64_queue, build_config=cfg
+    )
+    assert recomputed1
+    assert tbl1.is_built
+
+    # Verify normal cached reload hits cache
+    _, recomputed2 = tm.get_table(
+        2, repr(knl), 3, sumpy_knl=knl, mu=1.0, queue=fp64_queue, build_config=cfg
+    )
+    assert not recomputed2
+
+    # Simulate a pre-upgrade SQLite cache row lacking tensor_symmetry_version
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "DELETE FROM nearfield_cache_kwargs WHERE key = 'tensor_symmetry_version'"
+        )
+        conn.commit()
+
+    # Read-only manager reports unavailability / rebuild required
+    tm_ro = NearFieldInteractionTableManager(
+        db_path, root_extent=2.0, queue=fp64_queue, read_only=True
+    )
+    with pytest.raises(RuntimeError, match="read-only"):
+        tm_ro.get_table(
+            2, repr(knl), 3, sumpy_knl=knl, mu=1.0, queue=fp64_queue, build_config=cfg
+        )
+
+    # Writable manager treats it as a cache miss and rebuilds cleanly
+    tbl3, recomputed3 = tm.get_table(
+        2, repr(knl), 3, sumpy_knl=knl, mu=1.0, queue=fp64_queue, build_config=cfg
+    )
+    assert recomputed3
+    assert tbl3.is_built
+
+
+def test_biharmonic_noncanonical_far_field_weights_preserves_bare_density(
+    fp64_queue, tmp_path
+):
+    """Non-canonical far-field weights must not corrupt List 1's bare density."""
+    ctx = fp64_queue.context
+    knl = sk.BiharmonicKernel(2)
+    q, level = 4, 3
+    pts_np, w_np, _tree, trav, tables = _build_mesh_and_tables(
+        ctx,
+        fp64_queue,
+        tmp_path,
+        dim=2,
+        q=q,
+        level=level,
+        target_kernels=[knl],
+        kkw={},
+        dtype=np.dtype(np.float64),
+        tag="bih_nc",
+    )
+    x, y = pts_np[0], pts_np[1]
+    f_np = np.exp(-8.0 * (x**2 + y**2))
+    ti = _make_tree_indep(ctx, knl, [knl])
+    l2o = lambda *args: 6
+
+    w_ref = FPNDSumpyExpansionWrangler(
+        ti, fp64_queue, trav, np.float64, l2o, tables, q, pde_conforming=False
+    )
+    w_pde = FPNDSumpyExpansionWrangler(
+        ti, fp64_queue, trav, np.float64, l2o, tables, q, pde_conforming=True
+    )
+    assert w_pde._pde_conforming_engine is not None
+
+    f_dev = cla.to_device(fp64_queue, np.ascontiguousarray(f_np, dtype=np.float64))
+    noncanon_sw_dev = cla.to_device(
+        fp64_queue, np.ascontiguousarray(2.0 * f_np * w_np, dtype=np.float64)
+    )
+    u_ref = drive_volume_fmm(trav, w_ref, noncanon_sw_dev, f_dev)[0].get(fp64_queue)
+    u_pde = drive_volume_fmm(trav, w_pde, noncanon_sw_dev, f_dev)[0].get(fp64_queue)
+    rel_diff = np.linalg.norm(u_pde - u_ref) / np.linalg.norm(u_ref)
+    assert rel_diff < 5e-3, f"non-canonical weights biharmonic diff={rel_diff:.3e}"

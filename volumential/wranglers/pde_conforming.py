@@ -350,7 +350,7 @@ def _parse_pde_kernel(
         if mu_name not in kernel_extra_kwargs:
             return None
         mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
-        if mu_val is None or mu_val == 0.0:
+        if mu_val is None or isinstance(mu_val, complex) or mu_val == 0.0:
             return None
         param_names = (mu_name,)
         tensor_comps = (int(cur.icomp), int(cur.jcomp))
@@ -364,7 +364,14 @@ def _parse_pde_kernel(
             return None
         mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
         nu_val = _as_scalar_param(kernel_extra_kwargs[nu_name])
-        if mu_val is None or mu_val == 0.0 or nu_val is None or nu_val == 1.0:
+        if (
+            mu_val is None
+            or isinstance(mu_val, complex)
+            or mu_val == 0.0
+            or nu_val is None
+            or isinstance(nu_val, complex)
+            or nu_val == 1.0
+        ):
             return None
         param_names = (mu_name, nu_name)
         tensor_comps = (int(cur.icomp), int(cur.jcomp))
@@ -375,7 +382,7 @@ def _parse_pde_kernel(
         mu_name = str(cur.viscosity_mu_name)
         if mu_name in kernel_extra_kwargs:
             mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
-            if mu_val is None:
+            if mu_val is None or isinstance(mu_val, complex):
                 return None
             param_names = (mu_name,)
         elif any(getattr(a, "name", None) == mu_name for a in cur.get_args()):
@@ -391,7 +398,14 @@ def _parse_pde_kernel(
             return None
         mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
         k_val = _as_scalar_param(kernel_extra_kwargs[k_name])
-        if mu_val is None or mu_val == 0.0 or k_val is None or k_val == 0.0:
+        if (
+            mu_val is None
+            or isinstance(mu_val, complex)
+            or mu_val == 0.0
+            or k_val is None
+            or isinstance(k_val, complex)
+            or k_val == 0.0
+        ):
             return None
         sigma = k_val * k_val
         param_names = (mu_name, k_name)
@@ -1761,6 +1775,7 @@ class PDEConformingBoxcodeEngine:
         self._pending_h_accum: list[cla.Array] | None = None
         self._cached_src_raw: cla.Array | None = None
         self._cached_src_act: cla.Array | None = None
+        self._cached_src_w0_dev: cla.Array | None = None
         self._p2m_level_starts_host: np.ndarray | None = None
         self._p2m_src_boxes_host: np.ndarray | None = None
         self._l2p_level_starts_host: np.ndarray | None = None
@@ -2850,6 +2865,9 @@ class PDEConformingBoxcodeEngine:
                 b_l = float(tree.root_extent) * (0.5 ** int(box_levels_host[bid]))
                 inv_w_tree[box_gidx_c[ai]] = (1.0 / ((b_l**dim) * w_c_unit)).astype(dtype)
         self._inv_w_tree_dev = cla.to_device(queue, inv_w_tree)
+        self._active_src_mask_dev = cla.to_device(
+            queue, (inv_w_tree != 0).astype(dtype)
+        )
 
         self._p2m_level_cache: dict[
             tuple[int, int], tuple[cla.Array, cla.Array, cla.Array | None]
@@ -3125,6 +3143,7 @@ class PDEConformingBoxcodeEngine:
         self._pending_h_accum = None
         self._cached_src_raw = None
         self._cached_src_act = None
+        self._cached_src_w0_dev = None
 
     # --- Stage 1: Parity-blocked compressed P2M ---
 
@@ -3150,6 +3169,7 @@ class PDEConformingBoxcodeEngine:
 
         self._cached_src_raw = None
         self._cached_src_act = None
+        self._cached_src_w0_dev = None
         encoded_by_u: dict[int, tuple[cla.Array, cla.Array, cl.Event]] = {}
         n_srcs = len(self._parsed_srcs)
         for u_idx in dict.fromkeys(self._strength_usage):
@@ -3165,6 +3185,7 @@ class PDEConformingBoxcodeEngine:
                 s_act.add_event(s_evt)
                 self._cached_src_raw = s_raw
                 self._cached_src_act = s_act
+                self._cached_src_w0_dev = src_wu
 
         evt_last: cl.Event | None = None
         for s_idx, u_idx in enumerate(self._strength_usage):
@@ -3240,16 +3261,32 @@ class PDEConformingBoxcodeEngine:
         om = self._oct_meta
         kind, wg = resolve_transform_kind(queue, self.config.transform)
 
-        if (
+        can_reuse_cached = (
             self.config.reuse_encoded_src
             and getattr(w, "_pde_driver_pass_active", False)
             and self._cached_src_act is not None
             and self._cached_src_raw is not None
-        ):
+            and self._cached_src_w0_dev is not None
+        )
+        f_dev = mode_coefs.with_queue(queue)
+        if can_reuse_cached:
+            assert self._cached_src_w0_dev is not None
+            # Reuse P2M-encoded modes only when src_weights / w_canon matches
+            # the supplied bare density mode_coefs on active leaf nodes.
+            f_p2m_dev = self._cached_src_w0_dev * self._inv_w_tree_dev
+            f_masked_dev = f_dev * self._active_src_mask_dev
+            diff_max = float(cla.max(abs(f_p2m_dev - f_masked_dev), queue=queue).get())
+            ref_max = float(cla.max(abs(f_masked_dev), queue=queue).get())
+            can_reuse_cached = diff_max <= (1e-12 * max(ref_max, 1.0) + 1e-13)
+
+        if can_reuse_cached:
+            assert self._cached_src_raw is not None
+            assert self._cached_src_act is not None
             src_raw_dev = self._cached_src_raw
             src_act_dev = self._cached_src_act
             self._cached_src_raw = None
             self._cached_src_act = None
+            self._cached_src_w0_dev = None
             evt = cl.enqueue_marker(
                 queue,
                 wait_for=list(getattr(src_raw_dev, "events", ()))
@@ -3258,7 +3295,7 @@ class PDEConformingBoxcodeEngine:
         else:
             self._cached_src_raw = None
             self._cached_src_act = None
-            f_dev = mode_coefs.with_queue(queue)
+            self._cached_src_w0_dev = None
             src_raw_dev, src_act_dev, evt = self._encode_src_modes(f_dev, is_weighted=False)
 
         pot = w.output_zeros()

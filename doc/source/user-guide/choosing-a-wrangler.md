@@ -276,7 +276,10 @@ CPU classes never belong in one table whatever produced them.
 For 2D and 3D Laplace, Helmholtz, Yukawa, Biharmonic, Stokeslet, Stresslet,
 Elasticity (Navier--Cauchy), and Brinkmanlet problems (including single- and
 multi-kernel axis target/source derivatives, such as 3D Maxwell
-curl-of-Helmholtz, and multi-source-kernel P2M) using sumpy's
+curl-of-Helmholtz, plus multi-source-kernel P2M in isolated `form_multipoles`
+or in `drive_volume_fmm(..., list1_only=True)` on Sumpy wranglers; default
+`list1_only=False` multi-source driver calls raise `NotImplementedError` and
+FMMLib wranglers reject multiple source fields) using sumpy's
 `LinearPDEConformingVolumeTaylor` expansions, both
 {class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler` and
 {class}`~volumential.wranglers.fmmlib_backend.FPNDFMMLibExpansionWrangler`
