@@ -26,11 +26,18 @@ every name this package defines.
 """
 
 from volumential.wranglers.device_arrays import inverse_id_map, level_to_rscale
+from volumential.wranglers.flatiron_fmm import (
+    FlatironFMMVolumeSolver,
+    FusedPointQuadList1Correction,
+    make_finufft_smooth_backend,
+    make_flatiron_fmm_solver,
+)
 from volumential.wranglers.fmmlib_backend import (
     FPNDFMMLibExpansionWrangler,
     FPNDFMMLibTreeIndependentDataForWrangler,
 )
 from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
+from volumential.wranglers.fmmlib_pde_conforming import FMMLibPDEConformingEngine
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
 from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
 from volumential.wranglers.pde_conforming import (
@@ -48,12 +55,15 @@ from volumential.wranglers.timing import SumpyTimingFuture
 
 __all__ = [
     "FMMLibBatchedStagesMixin",
+    "FMMLibPDEConformingEngine",
     "FPNDExpansionWrangler",
     "FPNDFMMLibExpansionWrangler",
     "FPNDFMMLibTreeIndependentDataForWrangler",
     "FPNDSumpyExpansionWrangler",
     "FPNDSumpyTreeIndependentDataForWrangler",
     "FPNDTreeIndependentDataForWrangler",
+    "FlatironFMMVolumeSolver",
+    "FusedPointQuadList1Correction",
     "List4UpsamplingMixin",
     "NearFieldPayloadCacheMixin",
     "PDEConformingBoxcodeEngine",
@@ -61,6 +71,8 @@ __all__ = [
     "SumpyTimingFuture",
     "inverse_id_map",
     "level_to_rscale",
+    "make_finufft_smooth_backend",
+    "make_flatiron_fmm_solver",
 ]
 
 # vim: filetype=pyopencl:foldmethod=marker

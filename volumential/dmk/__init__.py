@@ -33,6 +33,14 @@ from volumential.dmk.loopy_kernels import (
     pw_directional_colleague_translate,
     tensor_contract_nd,
 )
+from volumential.dmk.pydmk_backend import (
+    DMKComparisonResult,
+    PYDMK_KERNEL_IDS,
+    PyDMKParticleSolver,
+    PyDMKVolumeSolver,
+    compare_with_pydmk,
+    make_pydmk_volume_solver,
+)
 from volumential.dmk.solver import DMKBoxTreeSolver
 from volumential.dmk.splitting import (
     DMKLevelSpec,
@@ -48,6 +56,7 @@ from volumential.dmk.volume_list1 import (
 __all__ = [
     "BoxDMKLocalEvaluator",
     "DMKBoxTreeSolver",
+    "DMKComparisonResult",
     "DMKExecutorCache",
     "DMKKernel",
     "DMKLevelSpec",
@@ -55,6 +64,9 @@ __all__ = [
     "HelmholtzDMKKernel",
     "LaplaceDMKKernel",
     "MaxwellDMKKernel",
+    "PYDMK_KERNEL_IDS",
+    "PyDMKParticleSolver",
+    "PyDMKVolumeSolver",
     "SOGDecomposition",
     "StokesDMKKernel",
     "VolumeDMKList1Evaluator",
@@ -65,8 +77,10 @@ __all__ = [
     "build_1d_gaussian_box_matrices",
     "build_1d_second_derivative_matrix",
     "build_sog_decomposition",
+    "compare_with_pydmk",
     "contract_axis",
     "make_box_dmk_solver",
+    "make_pydmk_volume_solver",
     "make_volume_dmk_solver",
     "pw_colleague_translate",
     "pw_directional_colleague_translate",
