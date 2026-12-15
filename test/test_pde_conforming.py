@@ -95,10 +95,11 @@ def test_pde_conforming_config_validation():
     assert normalize_pde_conforming_config(False) is None
     cfg_default = normalize_pde_conforming_config(True)
     assert cfg_default == PDEConformingConfig()
+    assert normalize_pde_conforming_config("auto") == PDEConformingConfig()
     assert cfg_default.source_truncation == "max"
     assert cfg_default.strip_muted is True
     assert cfg_default.harm_deg is None
-    assert cfg_default.truncate_l2p is True
+    assert cfg_default.truncate_l2p is False
 
     cfg_dict = normalize_pde_conforming_config({"source_truncation": "euclidean", "harm_deg": 7})
     assert cfg_dict is not None
@@ -117,8 +118,10 @@ def test_pde_conforming_config_validation():
         PDEConformingConfig(harm_deg=-0.5)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="harm_deg"):
         PDEConformingConfig(harm_deg=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pde_conforming"):
+        normalize_pde_conforming_config("yes")
     with pytest.raises(TypeError, match="pde_conforming"):
-        normalize_pde_conforming_config("yes")  # type: ignore[arg-type]
+        normalize_pde_conforming_config(123)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(("dim", "q"), [(2, 3), (2, 4), (2, 6), (3, 3), (3, 4)])
@@ -180,7 +183,21 @@ def test_2d_uniform_exact_stage_parity_and_options(fp64_queue, tmp_path):
     bw = FPNDSumpyExpansionWrangler(
         ti, queue, trav, np.float64, l2o, tbl, q,
         list1_extra_kwargs={"infer_kernel_scaling": True},
+        pde_conforming=False,
     )
+    assert bw._pde_conforming_engine is None
+    # Default pde_conforming="auto" activates automatically for q >= 3 and list1_backend="auto"
+    w_auto = FPNDSumpyExpansionWrangler(
+        ti, queue, trav, np.float64, l2o, tbl, q,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+    )
+    assert w_auto._pde_conforming_engine is not None
+    # Explicit list1_backend="csr" disables auto activation
+    w_csr = FPNDSumpyExpansionWrangler(
+        ti, queue, trav, np.float64, l2o, tbl, q,
+        list1_extra_kwargs={"infer_kernel_scaling": True, "list1_backend": "csr"},
+    )
+    assert w_csr._pde_conforming_engine is None
     u_base = drive_volume_fmm(trav, bw, sw_dev, f_dev)[0].get(queue)
     err_base = float(np.linalg.norm(u_base - u_ex) / np.linalg.norm(u_ex))
     assert err_base < 1e-5
@@ -321,6 +338,7 @@ def test_3d_uniform_and_adaptive_even_and_odd_q(fp64_queue, tmp_path, q: int, le
     bw = FPNDSumpyExpansionWrangler(
         ti, queue, trav, np.float64, l2o, tbl, q,
         list1_extra_kwargs={"infer_kernel_scaling": True},
+        pde_conforming=False,
     )
     u_base = drive_volume_fmm(trav, bw, sw_dev, f_dev)[0].get(queue)
     err_base = float(np.linalg.norm(u_base - u_ex) / np.linalg.norm(u_ex))
@@ -457,7 +475,14 @@ def test_2d_q2_and_use_rscale_false(fp64_queue, tmp_path):
     bw = FPNDSumpyExpansionWrangler(
         ti_norscale, queue, trav, np.float64, l2o, tbl, q,
         list1_extra_kwargs={"infer_kernel_scaling": True},
+        pde_conforming=False,
     )
+    # Default "auto" skips q=2; explicit pde_conforming forces it on
+    w_q2_auto = FPNDSumpyExpansionWrangler(
+        ti_norscale, queue, trav, np.float64, l2o, tbl, q,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+    )
+    assert w_q2_auto._pde_conforming_engine is None
     pw = FPNDSumpyExpansionWrangler(
         ti_norscale, queue, trav, np.float64, l2o, tbl, q,
         list1_extra_kwargs={"infer_kernel_scaling": True},
@@ -604,6 +629,7 @@ def test_laplace_derivatives_multi_kernel_source_and_second_order(
     bw = FPNDSumpyExpansionWrangler(
         ti_multi, queue, trav, np.float64, l2o, tbl_dict, q,
         list1_extra_kwargs={"infer_kernel_scaling": True},
+        pde_conforming=False,
     )
     w_exact = FPNDSumpyExpansionWrangler(
         ti_multi, queue, trav, np.float64, l2o, tbl_dict, q,
@@ -669,6 +695,7 @@ def test_laplace_derivatives_multi_kernel_source_and_second_order(
     bw_sdx = FPNDSumpyExpansionWrangler(
         ti_sdx, queue, trav, np.float64, l2o, {repr(src_dx_knl): tbl_sdx}, q,
         list1_extra_kwargs={"infer_kernel_scaling": True},
+        pde_conforming=False,
     )
     pw_sdx = FPNDSumpyExpansionWrangler(
         ti_sdx, queue, trav, np.float64, l2o, {repr(src_dx_knl): tbl_sdx}, q,
@@ -705,6 +732,7 @@ def test_laplace_derivatives_multi_kernel_source_and_second_order(
         bw_dxy = FPNDSumpyExpansionWrangler(
             ti_dxy, queue, trav, np.float64, l2o, {repr(dxy_knl): tbl_dxy}, q,
             list1_extra_kwargs={"infer_kernel_scaling": False},
+            pde_conforming=False,
         )
         pw_dxy = FPNDSumpyExpansionWrangler(
             ti_dxy, queue, trav, np.float64, l2o, {repr(dxy_knl): tbl_dxy}, q,
@@ -781,7 +809,9 @@ def test_yukawa_2d_and_3d_uniform_adaptive_and_derivative(
     kkw = {"lam": lam}
 
     bw = FPNDSumpyExpansionWrangler(
-        ti, queue, trav, np.complex128, l2o, tbl_dict, q, kernel_extra_kwargs=kkw
+        ti, queue, trav, np.complex128, l2o, tbl_dict, q,
+        kernel_extra_kwargs=kkw,
+        pde_conforming=False,
     )
     w_exact = FPNDSumpyExpansionWrangler(
         ti, queue, trav, np.complex128, l2o, tbl_dict, q,
@@ -910,7 +940,9 @@ def test_helmholtz_2d_and_3d_uniform_adaptive_derivative_and_fallback(
     kkw = {"k": k_val}
 
     bw = FPNDSumpyExpansionWrangler(
-        ti, queue, trav, np.complex128, l2o, tbl_dict, q, kernel_extra_kwargs=kkw
+        ti, queue, trav, np.complex128, l2o, tbl_dict, q,
+        kernel_extra_kwargs=kkw,
+        pde_conforming=False,
     )
     w_exact = FPNDSumpyExpansionWrangler(
         ti, queue, trav, np.complex128, l2o, tbl_dict, q,
@@ -983,7 +1015,9 @@ def test_helmholtz_2d_and_3d_uniform_adaptive_derivative_and_fallback(
 
         l2o_low = lambda k, o, t, lev: 3
         bw_low = FPNDSumpyExpansionWrangler(
-            ti, queue, trav, np.complex128, l2o_low, tbl_dict, q, kernel_extra_kwargs=kkw
+            ti, queue, trav, np.complex128, l2o_low, tbl_dict, q,
+            kernel_extra_kwargs=kkw,
+            pde_conforming=False,
         )
         pw_low = FPNDSumpyExpansionWrangler(
             ti, queue, trav, np.complex128, l2o_low, tbl_dict, q,
