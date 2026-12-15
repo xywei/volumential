@@ -50,6 +50,14 @@ from volumential.dmk.loopy_kernels import (
     resolve_transform_kind,
     tensor_contract_nd,
 )
+from volumential.wranglers._pde_conforming_loopty_kernels import (
+    run_batched_matvec,
+    run_compressed_list1_csr,
+    run_extract_modes,
+    run_gather_scale_slice,
+    run_octant_butterfly_scatter,
+    run_parity_batched_matvec,
+)
 from volumential.wranglers.box_layout import _compute_box_local_ids
 from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
 from volumential.wranglers.list1_dispatch import (
@@ -68,13 +76,6 @@ from volumential.wranglers.pde_conforming import (
     _build_octant_butterfly_meta,
     _build_particular_solver_derivatives,
     _fold_modal_to_octant_matrix,
-    _get_exec,
-    _make_batched_matvec_kernel,
-    _make_compressed_list1_csr_kernel,
-    _make_extract_modes_kernel,
-    _make_gather_scale_slice_kernel,
-    _make_octant_butterfly_scatter_kernel,
-    _make_parity_batched_matvec_kernel,
     _mode_parity,
     _OctantButterflyMeta,
     _pack_parity_matrix,
@@ -169,6 +170,8 @@ class _FMMLibTargetState:
     T_cases_T_dev: cla.Array
     pair_cid_dev: cla.Array
     pair_scale_dev: cla.Array
+    pair_cid_rows_dev: cla.Array
+    pair_scale_rows_dev: cla.Array
     disp_w_src_dev: cla.Array | None
     disp_source_factor_dev: cla.Array | None
     S_up_oct_unit: _ParitySparseMatrixDev | None
@@ -724,13 +727,18 @@ class FMMLibPDEConformingEngine:
         })
         active_tgt_levels = sorted({int(lv) for lv in tbox_levels.tolist()})
 
+        tgt_gidx_c_i32 = np.ascontiguousarray(tgt_gidx_c, dtype=np.int32)
         tgt_pos_by_lev_dev: dict[int, cla.Array] = {}
         tgt_act_by_lev_dev: dict[int, cla.Array] = {}
+        tgt_gidx_by_lev_dev: dict[int, cla.Array] = {}
         for lv in active_tgt_levels:
             pos_lv = np.flatnonzero(tbox_levels == lv).astype(np.int32)
             tgt_pos_by_lev_dev[lv] = cla.to_device(queue, np.ascontiguousarray(pos_lv))
             tgt_act_by_lev_dev[lv] = cla.to_device(
                 queue, np.ascontiguousarray(tbox_active_idx[pos_lv], dtype=np.int32)
+            )
+            tgt_gidx_by_lev_dev[lv] = cla.to_device(
+                queue, np.ascontiguousarray(tgt_gidx_c_i32[pos_lv])
             )
 
         oct_meta = _build_octant_butterfly_meta(queue, dim, q, dtype)
@@ -994,6 +1002,17 @@ class FMMLibPDEConformingEngine:
                     queue, plan.disp_source_factor_dev.get(queue=queue).astype(dtype)
                 )
 
+            if plan.n_pairs > 0:
+                pair_cid_rows_dev = cla.to_device(queue, pair_comp_cid)
+                pair_scale_rows_dev = cla.to_device(queue, pair_scale_host.astype(dtype))
+                pair_cid_dev = pair_cid_rows_dev
+                pair_scale_dev = pair_scale_rows_dev
+            else:
+                pair_cid_rows_dev = cla.empty(queue, (0,), dtype=np.int32)
+                pair_scale_rows_dev = cla.empty(queue, (0,), dtype=dtype)
+                pair_cid_dev = cla.to_device(queue, pair_comp_cid)
+                pair_scale_dev = cla.to_device(queue, pair_scale_host.astype(dtype))
+
             # L2P operators are populated lazily in _ensure_l2p_setup()
             target_states.append(
                 _FMMLibTargetState(
@@ -1001,8 +1020,10 @@ class FMMLibPDEConformingEngine:
                     plan=plan,
                     n_comp_cases=n_comp_cases,
                     T_cases_T_dev=T_cases_T_dev,
-                    pair_cid_dev=cla.to_device(queue, pair_comp_cid),
-                    pair_scale_dev=cla.to_device(queue, pair_scale_host.astype(dtype)),
+                    pair_cid_dev=pair_cid_dev,
+                    pair_scale_dev=pair_scale_dev,
+                    pair_cid_rows_dev=pair_cid_rows_dev,
+                    pair_scale_rows_dev=pair_scale_rows_dev,
                     disp_w_src_dev=disp_w_src_dev,
                     disp_source_factor_dev=disp_source_factor_dev,
                     S_up_oct_unit=S_up_oct_unit,
@@ -1046,8 +1067,11 @@ class FMMLibPDEConformingEngine:
         )
         self._tgt_pos_by_lev_dev = tgt_pos_by_lev_dev
         self._tgt_act_by_lev_dev = tgt_act_by_lev_dev
+        self._tgt_gidx_by_lev_dev = tgt_gidx_by_lev_dev
         self._box_gidx_c_dev = cla.to_device(queue, box_gidx_c)
+        self._tgt_gidx_c_host = tgt_gidx_c_i32
         self._tgt_gidx_c_dev = cla.to_device(queue, tgt_gidx_c)
+        self._tgt_gidx_c_i32_dev = cla.to_device(queue, tgt_gidx_c_i32)
         self._c1d_dev = tuple([cla.to_device(queue, C_gl_to_cheb_1d.astype(dtype))] * dim)
         self._mode_flat_idx_dev = cla.to_device(queue, mode_flat_idx)
         self._p_act_parity = (
@@ -1069,7 +1093,7 @@ class FMMLibPDEConformingEngine:
         self._inv_w_tree_dev = cla.to_device(queue, inv_w_tree)
 
         self._p2m_level_cache: dict[int, tuple[cla.Array, np.ndarray]] = {}
-        self._l2p_box_cache: dict[int, tuple[cla.Array, np.ndarray]] = {}
+        self._l2p_box_cache: dict[int, tuple[cla.Array, np.ndarray, cla.Array]] = {}
         self._setup_done = True
 
     def _ensure_p2m_setup(self) -> None:
@@ -1267,20 +1291,14 @@ class FMMLibPDEConformingEngine:
         del f_flat, f_nd
 
         src_raw = cla.empty(queue, (n_act, self.n_src_raw), dtype=self.dtype, allocator=alloc)
-        ex_ext = _get_exec(
+        evt = run_extract_modes(
             self,
-            queue.context,
-            ("extract_modes", self.dtype.str, kind, wg),
-            lambda: _make_extract_modes_kernel(self.dtype, kind, wg),
-        )
-        evt, _ = ex_ext(
             queue,
-            x=cheb_nd.reshape(n_act, self.n_q),
-            mode_idx=self._mode_flat_idx_dev,
-            out=src_raw,
-            n_boxes=n_act,
-            n_q=self.n_q,
-            n_modes=self.n_src_raw,
+            cheb_nd.reshape(n_act, self.n_q),
+            self._mode_flat_idx_dev,
+            src_raw,
+            transform_kind=kind,
+            wg_size=wg,
             wait_for=[evt],
         )
         del cheb_nd
@@ -1313,47 +1331,24 @@ class FMMLibPDEConformingEngine:
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
         queue = self.wrangler.queue
+        if n_boxes == 0:
+            return cl.enqueue_marker(queue, wait_for=wait_for or None)
         kind, wg = resolve_transform_kind(queue, self.config.transform)
-        has_idx = src_idx_dev is not None
-        has_bs = box_scale_dev is not None
-        has_os = out_scale_dev is not None
-        ex = _get_exec(
+        return run_parity_batched_matvec(
             self,
-            queue.context,
-            ("parity_mv", self.dtype.str, has_bs, has_os, has_idx, accumulate, kind, wg),
-            lambda: _make_parity_batched_matvec_kernel(
-                val_dtype=self.dtype,
-                has_box_scale=has_bs,
-                has_out_scale=has_os,
-                has_box_indices=has_idx,
-                accumulate=accumulate,
-                transform_kind=kind,
-                wg_size=wg,
-            ),
+            queue,
+            x_dev,
+            pmat,
+            out_dev,
+            src_idx_dev=src_idx_dev,
+            dst_idx_dev=dst_idx_dev,
+            box_scale_dev=box_scale_dev,
+            out_scale_dev=out_scale_dev,
+            accumulate=accumulate,
+            transform_kind=kind,
+            wg_size=wg,
+            wait_for=wait_for,
         )
-        kwargs: dict[str, Any] = dict(
-            x=x_dev,
-            mat_vals=pmat.mat_vals_dev,
-            row_starts=pmat.row_starts_dev,
-            col_idx=pmat.col_idx_dev,
-            out=out_dev,
-            n_boxes=n_boxes,
-            n_in=pmat.n_in,
-            n_out=pmat.n_out,
-            n_nnz=pmat.n_nnz,
-            wait_for=wait_for or [],
-        )
-        if has_idx:
-            kwargs["n_x_boxes"] = int(x_dev.shape[0])
-            kwargs["n_out_boxes"] = int(out_dev.shape[0])
-            kwargs["src_idx"] = src_idx_dev
-            kwargs["dst_idx"] = dst_idx_dev
-        if has_bs:
-            kwargs["box_scale"] = box_scale_dev
-        if has_os:
-            kwargs["out_scale"] = out_scale_dev
-        evt, _ = ex(queue, **kwargs)
-        return evt
 
     def _run_octant_butterfly_scatter(
         self,
@@ -1361,53 +1356,27 @@ class FMMLibPDEConformingEngine:
         pot_dev: cla.Array,
         *,
         accumulate: bool,
-        tgt_pos_dev: cla.Array | None = None,
+        tgt_gidx_dev: cla.Array | None = None,
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
         queue = self.wrangler.queue
         kind, wg = resolve_transform_kind(queue, self.config.transform)
         om = self._oct_meta
-        has_idx = tgt_pos_dev is not None
-        ex = _get_exec(
+        return run_octant_butterfly_scatter(
             self,
-            queue.context,
-            (
-                "oct_bfly",
-                om.n_par,
-                om.n_oct,
-                om.n_q,
-                self.dtype.str,
-                has_idx,
-                accumulate,
-                kind,
-                wg,
-            ),
-            lambda: _make_octant_butterfly_scatter_kernel(
-                n_par=om.n_par,
-                n_oct=om.n_oct,
-                n_q=om.n_q,
-                val_dtype=self.dtype,
-                has_box_indices=has_idx,
-                accumulate=accumulate,
-                transform_kind=kind,
-                wg_size=wg,
-            ),
+            queue,
+            y_oct_dev,
+            om.node_oct_idx_dev,
+            om.node_par_signs_dev,
+            self._tgt_gidx_c_i32_dev if tgt_gidx_dev is None else tgt_gidx_dev,
+            pot_dev,
+            n_par=om.n_par,
+            n_oct=om.n_oct,
+            accumulate=accumulate,
+            transform_kind=kind,
+            wg_size=wg,
+            wait_for=wait_for,
         )
-        kwargs: dict[str, Any] = dict(
-            y_oct=y_oct_dev,
-            node_oct_idx=om.node_oct_idx_dev,
-            node_par_signs=om.node_par_signs_dev,
-            tgt_gidx=self._tgt_gidx_c_dev,
-            pot=pot_dev,
-            n_boxes=int(y_oct_dev.shape[0]),
-            n_pts=int(pot_dev.size),
-            wait_for=wait_for or [],
-        )
-        if has_idx:
-            kwargs["n_tboxes"] = self.plan.n_tboxes
-            kwargs["tgt_pos"] = tgt_pos_dev
-        evt, _ = ex(queue, **kwargs)
-        return evt
 
     def _decode_u_H_to_pot(
         self,
@@ -1415,7 +1384,9 @@ class FMMLibPDEConformingEngine:
         pot_dev: cla.Array,
         *,
         accumulate: bool,
-        extra_tail_by_lev: dict[int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array]] | None,
+        extra_tail_by_lev: (
+            dict[int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array]] | None
+        ),
         wait_for: list[cl.Event],
     ) -> cl.Event:
         """Decode ``u_H`` (plus optional per-level tail) into ``pot_dev``."""
@@ -1439,7 +1410,7 @@ class FMMLibPDEConformingEngine:
                 wait_for=[evt],
             )
             if extra_tail_by_lev:
-                for tail_in, tail_pmat, tgt_pos_dev in extra_tail_by_lev.values():
+                for tail_in, tail_pmat, tgt_pos_dev, _ in extra_tail_by_lev.values():
                     n_lv = int(tgt_pos_dev.size)
                     evt = self._run_parity_matvec(
                         tail_in,
@@ -1459,10 +1430,11 @@ class FMMLibPDEConformingEngine:
 
         for lv in self._active_tgt_levels:
             if extra_tail_by_lev and lv in extra_tail_by_lev:
-                tail_in, tail_pmat, tgt_pos_lv = extra_tail_by_lev[lv]
+                tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv = extra_tail_by_lev[lv]
             else:
                 tail_in, tail_pmat = None, None
                 tgt_pos_lv = self._tgt_pos_by_lev_dev[lv]
+                tgt_gidx_lv = self._tgt_gidx_by_lev_dev[lv]
             n_lv = int(tgt_pos_lv.size)
             y_oct_lv = cla.empty(
                 queue, (n_lv, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
@@ -1490,7 +1462,7 @@ class FMMLibPDEConformingEngine:
                 y_oct_lv,
                 pot_dev,
                 accumulate=accumulate,
-                tgt_pos_dev=tgt_pos_lv,
+                tgt_gidx_dev=tgt_gidx_lv,
                 wait_for=[evt],
             )
             del y_oct_lv
@@ -1696,9 +1668,9 @@ class FMMLibPDEConformingEngine:
                 del y_oct_up
             else:
                 for lv in self._active_tgt_levels:
-                    tgt_pos_lv = self._tgt_pos_by_lev_dev[lv]
                     tgt_act_lv = self._tgt_act_by_lev_dev[lv]
-                    n_lv = int(tgt_pos_lv.size)
+                    tgt_gidx_lv = self._tgt_gidx_by_lev_dev[lv]
+                    n_lv = int(tgt_act_lv.size)
                     y_oct_up = cla.empty(
                         queue, (n_lv, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
                     )
@@ -1716,7 +1688,7 @@ class FMMLibPDEConformingEngine:
                         y_oct_up,
                         pot_dev,
                         accumulate=False,
-                        tgt_pos_dev=tgt_pos_lv,
+                        tgt_gidx_dev=tgt_gidx_lv,
                         wait_for=[evt],
                     )
                     del y_oct_up
@@ -1727,32 +1699,19 @@ class FMMLibPDEConformingEngine:
             if has_disp:
                 assert st.disp_source_factor_dev is not None
                 assert st.disp_w_src_dev is not None
-                ex_dm = _get_exec(
-                    self,
-                    queue.context,
-                    ("matvec", self.dtype.str, True, False, False, False, kind, wg),
-                    lambda: _make_batched_matvec_kernel(
-                        val_dtype=self.dtype,
-                        has_box_scale=True,
-                        has_out_scale=False,
-                        has_box_indices=False,
-                        accumulate=False,
-                        transform_kind=kind,
-                        wg_size=wg,
-                    ),
-                )
                 box_disp_mass = cla.empty(
                     queue, (plan.n_active_boxes, 1), dtype=self.dtype, allocator=alloc
                 )
-                evt, _ = ex_dm(
+                evt = run_batched_matvec(
+                    self,
                     queue,
-                    x=src_act_dev,
-                    mat=st.disp_w_src_dev.reshape(1, self.n_src),
-                    out=box_disp_mass,
-                    box_scale=st.disp_source_factor_dev,
-                    n_boxes=plan.n_active_boxes,
-                    n_in=self.n_src,
-                    n_out=1,
+                    src_act_dev,
+                    st.disp_w_src_dev.reshape(1, self.n_src),
+                    box_disp_mass,
+                    box_scale_dev=st.disp_source_factor_dev,
+                    accumulate=False,
+                    transform_kind=kind,
+                    wg_size=wg,
                     wait_for=[evt],
                 )
                 box_disp_mass = box_disp_mass.reshape(plan.n_active_boxes)
@@ -1760,36 +1719,34 @@ class FMMLibPDEConformingEngine:
             u_H = cla.empty(
                 queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
             )
-            ex_l1 = _get_exec(
-                self,
-                queue.context,
-                ("comp_list1", self.n_src, self.n_tgt_H, self.dtype.str, has_disp, kind, wg),
-                lambda: _make_compressed_list1_csr_kernel(
-                    n_src=self.n_src,
-                    n_tgt=self.n_tgt_H,
-                    val_dtype=self.dtype,
-                    has_disp=has_disp,
-                    transform_kind=kind,
-                    wg_size=wg,
-                ),
+            csr_counts_dev = (
+                plan.csr_counts_dev
+                if plan.csr_counts_dev is not None
+                else (plan.csr_starts_dev[1:] - plan.csr_starts_dev[:-1]).astype(
+                    np.int64, queue=queue
+                )
             )
-            l1_kwargs: dict[str, Any] = dict(
-                src_l2=src_act_dev,
-                T_cases_T=st.T_cases_T_dev,
-                csr_starts=plan.csr_starts_dev,
-                pair_sbox=plan.pair_sbox_dev,
-                pair_case_idx=st.pair_cid_dev,
-                pair_scale=st.pair_scale_dev,
-                u_H=u_H,
-                n_active_boxes=plan.n_active_boxes,
-                n_tboxes=plan.n_tboxes,
-                n_pairs_buf=max(plan.n_pairs, 1),
-                n_cases=st.n_comp_cases,
+            pair_sbox_rows_dev = (
+                plan.pair_sbox_rows_dev
+                if plan.pair_sbox_rows_dev is not None
+                else plan.pair_sbox_dev[: plan.n_pairs]
+            )
+            evt = run_compressed_list1_csr(
+                self,
+                queue,
+                src_act_dev,
+                st.T_cases_T_dev,
+                csr_counts_dev,
+                plan.csr_starts_dev,
+                pair_sbox_rows_dev,
+                st.pair_cid_rows_dev,
+                st.pair_scale_rows_dev,
+                u_H,
+                box_disp_mass_dev=box_disp_mass,
+                transform_kind=kind,
+                wg_size=wg,
                 wait_for=[evt],
             )
-            if has_disp:
-                l1_kwargs["box_disp_mass"] = box_disp_mass
-            evt, _ = ex_l1(queue, **l1_kwargs)
             if box_disp_mass is not None:
                 del box_disp_mass
 
@@ -1846,7 +1803,7 @@ class FMMLibPDEConformingEngine:
         tboxes_host = np.asarray(target_boxes)
 
         # Upload active target boxes' local expansions once per level across all kernels
-        lev_uploads: list[tuple[int, cla.Array, cla.Array]] = []
+        lev_uploads: list[tuple[int, cla.Array, cla.Array, cla.Array]] = []
         for lev in range(w.tree.nlevels):
             start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
             if start == stop:
@@ -1859,25 +1816,22 @@ class FMMLibPDEConformingEngine:
                 lev_tboxes = lev_tboxes[valid]
                 tgt_pos = tgt_pos[valid]
                 loc_ids = (lev_tboxes - int(tgt_lev_start_ibox)).astype(np.int32)
+                tgt_gidx_lv = np.ascontiguousarray(self._tgt_gidx_c_host[tgt_pos])
                 self._l2p_box_cache[lev] = (
                     cla.to_device(queue, np.ascontiguousarray(tgt_pos)),
                     loc_ids,
+                    cla.to_device(queue, tgt_gidx_lv),
                 )
-            tgt_pos_dev, loc_ids_host = self._l2p_box_cache[lev]
+            tgt_pos_dev, loc_ids_host, tgt_gidx_lv_dev = self._l2p_box_cache[lev]
             n_lv = int(loc_ids_host.size)
             if n_lv == 0:
                 continue
             loc_flat = np.ascontiguousarray(
                 loc_view[loc_ids_host].reshape(n_lv, -1), dtype=self.dtype
             )
-            lev_uploads.append((lev, cla.to_device(queue, loc_flat), tgt_pos_dev))
-
-        ex_slice = _get_exec(
-            self,
-            queue.context,
-            ("gather_scale_slice", self.dtype.str, kind, wg),
-            lambda: _make_gather_scale_slice_kernel(self.dtype, kind, wg),
-        )
+            lev_uploads.append(
+                (lev, cla.to_device(queue, loc_flat), tgt_pos_dev, tgt_gidx_lv_dev)
+            )
 
         ntargets = int(w.tree.ntargets)
         host_pots: list[np.ndarray] = []
@@ -1894,11 +1848,11 @@ class FMMLibPDEConformingEngine:
                 evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
 
             extra_tail_by_lev: dict[
-                int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array]
+                int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array]
             ] = {}
             keep_alive: list[cla.Array] = []
 
-            for lev, loc_lv_dev, tgt_pos_dev in lev_uploads:
+            for lev, loc_lv_dev, tgt_pos_dev, tgt_gidx_lv_dev in lev_uploads:
                 info = st.l2p_by_lev[lev]
                 n_lv = int(tgt_pos_dev.size)
                 n_loc = int(info["n_loc"])
@@ -1908,17 +1862,16 @@ class FMMLibPDEConformingEngine:
                     loc_in = cla.empty(
                         queue, (n_lv, n_loc), dtype=self.dtype, allocator=alloc
                     )
-                    evt, _ = ex_slice(
+                    evt = run_gather_scale_slice(
+                        self,
                         queue,
-                        local_exps=loc_lv_dev,
-                        loc_idx=self._box_range_dev[:n_lv],
-                        slice_scale=in_sc_dev,
-                        slice_out=loc_in,
-                        n_lev_boxes=n_lv,
-                        n_loc_boxes=n_lv,
-                        n_loc_coeffs=n_loc,
-                        slice_offset=0,
-                        n_slice=n_loc,
+                        loc_lv_dev,
+                        self._box_range_dev[:n_lv],
+                        in_sc_dev,
+                        0,
+                        loc_in,
+                        transform_kind=kind,
+                        wg_size=wg,
                         wait_for=[evt, *getattr(loc_lv_dev, "events", ())],
                     )
                 else:
@@ -1937,7 +1890,12 @@ class FMMLibPDEConformingEngine:
 
                 tail_pmat = info["tail_oct_pmat"]
                 if tail_pmat is not None:
-                    extra_tail_by_lev[lev] = (loc_in, tail_pmat, tgt_pos_dev)
+                    extra_tail_by_lev[lev] = (
+                        loc_in,
+                        tail_pmat,
+                        tgt_pos_dev,
+                        tgt_gidx_lv_dev,
+                    )
                     keep_alive.append(loc_in)
                 elif loc_in is not loc_lv_dev:
                     del loc_in

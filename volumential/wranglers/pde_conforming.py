@@ -36,20 +36,17 @@ P2M — using Sumpy's ``LinearPDEConformingVolumeTaylor`` expansions:
    performs a single :math:`2^d`-way octant-folded parity decode and butterfly
    scatter back to the :math:`q^d` leaf nodes.
 
-All heavy kernels are portable Loopy translation units with dedicated CPU and
-GPU loop transforms supporting real and complex precisions.
+All heavy kernels are typed Loopty kernels with checked CPU and GPU OpenCL
+schedules supporting real and complex precisions.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import weakref
 from dataclasses import dataclass
 from typing import Any
-from weakref import WeakKeyDictionary
 
-import loopy as lp
 import numpy as np
 from numpy.polynomial.chebyshev import chebvander
 from numpy.polynomial.legendre import leggauss
@@ -63,6 +60,15 @@ from volumential.dmk.loopy_kernels import (
     gather_leaf_particles,
     resolve_transform_kind,
     tensor_contract_nd,
+)
+from volumential.wranglers._pde_conforming_loopty_kernels import (
+    run_batched_matvec,
+    run_compressed_list1_csr,
+    run_direct_add_l2p,
+    run_extract_modes,
+    run_gather_scale_slice,
+    run_octant_butterfly_scatter,
+    run_parity_batched_matvec,
 )
 from volumential.wranglers.box_layout import _compute_box_local_ids
 from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
@@ -78,30 +84,6 @@ from volumential.wranglers.list1_gemm import (
 from volumential.wranglers.table_data import _table_data_fingerprint
 
 logger = logging.getLogger(__name__)
-
-_EXEC_CACHE: WeakKeyDictionary = WeakKeyDictionary()
-
-
-def _get_exec(owner: Any, ctx: cl.Context, key: tuple[Any, ...], build_fn):
-    """Weakly share compiled Loopy executors per OpenCL context."""
-    local_cache = getattr(owner, "_pde_executors", None)
-    if local_cache is None:
-        local_cache = {}
-        owner._pde_executors = local_cache
-    ex = local_cache.get((ctx, key))
-    if ex is not None:
-        return ex
-    ctx_cache = _EXEC_CACHE.setdefault(ctx, {})
-    ref = ctx_cache.get(key)
-    if ref is not None:
-        shared = ref()
-        if shared is not None:
-            local_cache[(ctx, key)] = shared
-            return shared
-    ex = build_fn().executor(ctx)
-    ctx_cache[key] = weakref.ref(ex)
-    local_cache[(ctx, key)] = ex
-    return ex
 
 
 # ---------------------------------------------------------------------------
@@ -1210,472 +1192,7 @@ def _fold_modal_to_octant_matrix(
 
 
 # ---------------------------------------------------------------------------
-# 3. Portable CPU/GPU transformed Loopy kernels
-# ---------------------------------------------------------------------------
-
-
-def _make_extract_modes_kernel(
-    val_dtype: np.dtype, transform_kind: str, wg_size: int
-) -> lp.TranslationUnit:
-    """Gather selected modal indices from full ``q^d`` Chebyshev tensor."""
-    knl = lp.make_kernel(
-        "{[b, m]: 0 <= b < n_boxes and 0 <= m < n_modes}",
-        """
-        for b, m
-            out[b, m] = x[b, mode_idx[m]]
-        end
-        """,
-        [
-            lp.GlobalArg("x", val_dtype, shape=("n_boxes", "n_q"), offset=lp.auto),
-            lp.GlobalArg("mode_idx", np.int32, shape=("n_modes",), offset=lp.auto),
-            lp.GlobalArg("out", val_dtype, shape=("n_boxes", "n_modes"), offset=lp.auto),
-            lp.ValueArg("n_boxes, n_q, n_modes", np.int32),
-        ],
-        name=f"pde_extract_modes_{transform_kind}",
-        lang_version=(2018, 2),
-        assumptions="n_boxes >= 1 and n_modes >= 1",
-    )
-    if transform_kind == "gpu":
-        knl = lp.split_iname(knl, "m", wg_size, outer_tag="g.0", inner_tag="l.0")
-        return lp.tag_inames(knl, {"b": "g.1"})
-    return lp.tag_inames(knl, {"b": "g.0"})
-
-
-def _make_batched_matvec_kernel(
-    *,
-    val_dtype: np.dtype,
-    has_box_scale: bool,
-    has_out_scale: bool,
-    has_box_indices: bool,
-    accumulate: bool,
-    transform_kind: str,
-    wg_size: int,
-) -> lp.TranslationUnit:
-    """Dense batched matvec ``out[dst[b], r] (+)= box_scale[b] * out_scale[r] * sum_c mat[r, c] * x[src[b], c]``."""
-    x_dim = "n_x_boxes" if has_box_indices else "n_boxes"
-    o_dim = "n_out_boxes" if has_box_indices else "n_boxes"
-    val_args = (
-        "n_boxes, n_x_boxes, n_out_boxes, n_in, n_out"
-        if has_box_indices
-        else "n_boxes, n_in, n_out"
-    )
-    args: list[Any] = [
-        lp.GlobalArg("x", val_dtype, shape=(x_dim, "n_in"), offset=lp.auto),
-        lp.GlobalArg("mat", val_dtype, shape=("n_out", "n_in"), offset=lp.auto),
-        lp.GlobalArg("out", val_dtype, shape=(o_dim, "n_out"), offset=lp.auto),
-        lp.ValueArg(val_args, np.int32),
-    ]
-    x_b = "src_idx[b]" if has_box_indices else "b"
-    o_b = "dst_idx[b]" if has_box_indices else "b"
-    if has_box_indices:
-        args.extend([
-            lp.GlobalArg("src_idx", np.int32, shape=("n_boxes",), offset=lp.auto),
-            lp.GlobalArg("dst_idx", np.int32, shape=("n_boxes",), offset=lp.auto),
-        ])
-    scale_parts: list[str] = []
-    if has_box_scale:
-        args.append(lp.GlobalArg("box_scale", val_dtype, shape=("n_boxes",), offset=lp.auto))
-        scale_parts.append("box_scale[b]")
-    if has_out_scale:
-        args.append(lp.GlobalArg("out_scale", val_dtype, shape=("n_out",), offset=lp.auto))
-        scale_parts.append("out_scale[r]")
-    scale_expr = (" * ".join(scale_parts) + " * ") if scale_parts else ""
-    rhs = f"{scale_expr}sum(c, mat[r, c] * x[{x_b}, c])"
-    if accumulate:
-        rhs = f"out[{o_b}, r] + {rhs}"
-    knl = lp.make_kernel(
-        "{[b, r, c]: 0 <= b < n_boxes and 0 <= r < n_out and 0 <= c < n_in}",
-        f"""
-        for b, r
-            out[{o_b}, r] = {rhs}
-        end
-        """,
-        args,
-        name=(
-            f"pde_batched_mv_{int(has_box_scale)}{int(has_out_scale)}"
-            f"{int(has_box_indices)}{int(accumulate)}_{transform_kind}"
-        ),
-        lang_version=(2018, 2),
-        assumptions="n_boxes >= 1 and n_in >= 1 and n_out >= 1",
-        silenced_warnings=["write_race(insn)"],
-    )
-    if transform_kind == "gpu":
-        knl = lp.split_iname(knl, "r", wg_size, outer_tag="g.0", inner_tag="l.0")
-        return lp.tag_inames(knl, {"b": "g.1"})
-    return lp.tag_inames(knl, {"b": "g.0"})
-
-
-def _make_parity_batched_matvec_kernel(
-    *,
-    val_dtype: np.dtype,
-    has_box_scale: bool,
-    has_out_scale: bool,
-    has_box_indices: bool,
-    accumulate: bool,
-    transform_kind: str,
-    wg_size: int,
-) -> lp.TranslationUnit:
-    """2^d-way parity-blocked CSR batched matvec (4x sparse in 2D, 8x sparse in 3D)."""
-    x_dim = "n_x_boxes" if has_box_indices else "n_boxes"
-    o_dim = "n_out_boxes" if has_box_indices else "n_boxes"
-    val_args = (
-        "n_boxes, n_x_boxes, n_out_boxes, n_in, n_out, n_nnz"
-        if has_box_indices
-        else "n_boxes, n_in, n_out, n_nnz"
-    )
-    args: list[Any] = [
-        lp.GlobalArg("x", val_dtype, shape=(x_dim, "n_in"), offset=lp.auto),
-        lp.GlobalArg("mat_vals", val_dtype, shape=("n_nnz",), offset=lp.auto),
-        lp.GlobalArg("row_starts", np.int32, shape=("n_out + 1",), offset=lp.auto),
-        lp.GlobalArg("col_idx", np.int32, shape=("n_nnz",), offset=lp.auto),
-        lp.GlobalArg("out", val_dtype, shape=(o_dim, "n_out"), offset=lp.auto),
-        lp.ValueArg(val_args, np.int32),
-    ]
-    x_b = "src_idx[b]" if has_box_indices else "b"
-    o_b = "dst_idx[b]" if has_box_indices else "b"
-    if has_box_indices:
-        args.extend([
-            lp.GlobalArg("src_idx", np.int32, shape=("n_boxes",), offset=lp.auto),
-            lp.GlobalArg("dst_idx", np.int32, shape=("n_boxes",), offset=lp.auto),
-        ])
-    scale_parts: list[str] = []
-    if has_box_scale:
-        args.append(lp.GlobalArg("box_scale", val_dtype, shape=("n_boxes",), offset=lp.auto))
-        scale_parts.append("box_scale[b]")
-    if has_out_scale:
-        args.append(lp.GlobalArg("out_scale", val_dtype, shape=("n_out",), offset=lp.auto))
-        scale_parts.append("out_scale[r]")
-    scale_expr = (" * ".join(scale_parts) + " * ") if scale_parts else ""
-    rhs = f"{scale_expr}acc"
-    if accumulate:
-        rhs = f"out[{o_b}, r] + {rhs}"
-    knl = lp.make_kernel(
-        [
-            "{[b, r]: 0 <= b < n_boxes and 0 <= r < n_out}",
-            "{[k]: k_start <= k < k_end}",
-        ],
-        f"""
-        for b, r
-            <> xb = {x_b}
-            <> ob = {o_b}
-            <> k_start = row_starts[r]
-            <> k_end = row_starts[r + 1]
-            <> acc = sum(k, mat_vals[k] * x[xb, col_idx[k]])
-            out[ob, r] = {rhs}
-        end
-        """,
-        args,
-        name=(
-            f"pde_parity_mv_{int(has_box_scale)}{int(has_out_scale)}"
-            f"{int(has_box_indices)}{int(accumulate)}_{transform_kind}"
-        ),
-        lang_version=(2018, 2),
-        assumptions="n_boxes >= 1 and n_out >= 1",
-        silenced_warnings=[
-            "write_race(insn)",
-            "write_race(insn_1)",
-            "write_race(insn_2)",
-            "write_race(insn_3)",
-            "write_race(insn_4)",
-        ],
-    )
-    if transform_kind == "gpu":
-        knl = lp.split_iname(knl, "r", wg_size, outer_tag="g.0", inner_tag="l.0")
-        return lp.tag_inames(knl, {"b": "g.1"})
-    return lp.tag_inames(knl, {"b": "g.0"})
-
-
-def _make_octant_butterfly_scatter_kernel(
-    *,
-    n_par: int,
-    n_oct: int,
-    n_q: int,
-    val_dtype: np.dtype,
-    has_box_indices: bool,
-    accumulate: bool,
-    transform_kind: str,
-    wg_size: int,
-) -> lp.TranslationUnit:
-    """Reconstruct all ``q^d`` GL nodes from positive-octant parity sectors and
-    scatter directly into tree-order ``pot``.
-    """
-    ti_expr = "tgt_pos[b]" if has_box_indices else "b"
-    rhs = (
-        f"pot[tgt_gidx[{ti_expr}, t]] + val"
-        if accumulate
-        else "val"
-    )
-    args: list[Any] = [
-        lp.GlobalArg("y_oct", val_dtype, shape=("n_boxes", n_par * n_oct), offset=lp.auto),
-        lp.GlobalArg("node_oct_idx", np.int32, shape=(n_q,), offset=lp.auto),
-        lp.GlobalArg("node_par_signs", val_dtype, shape=(n_q, n_par), offset=lp.auto),
-        lp.GlobalArg(
-            "tgt_gidx",
-            np.int64,
-            shape=("n_tboxes" if has_box_indices else "n_boxes", n_q),
-            offset=lp.auto,
-        ),
-        lp.GlobalArg("pot", val_dtype, shape=("n_pts",), offset=lp.auto),
-        lp.ValueArg("n_boxes, n_tboxes, n_pts" if has_box_indices else "n_boxes, n_pts", np.int32),
-    ]
-    if has_box_indices:
-        args.append(lp.GlobalArg("tgt_pos", np.int32, shape=("n_boxes",), offset=lp.auto))
-
-    knl = lp.make_kernel(
-        [
-            f"{{[b, t]: 0 <= b < n_boxes and 0 <= t < {n_q}}}",
-            f"{{[p]: 0 <= p < {n_par}}}",
-        ],
-        f"""
-        for b, t
-            <> oi = node_oct_idx[t]
-            <> val = sum(p, node_par_signs[t, p] * y_oct[b, p * {n_oct} + oi])
-            pot[tgt_gidx[{ti_expr}, t]] = {rhs}
-        end
-        """,
-        args,
-        name=f"pde_octant_bfly_{int(has_box_indices)}{int(accumulate)}_{transform_kind}",
-        lang_version=(2018, 2),
-        assumptions="n_boxes >= 1",
-        silenced_warnings=["write_race(insn)", "write_race(insn_1)", "write_race(insn_2)"],
-    )
-    if transform_kind == "gpu":
-        knl = lp.split_iname(knl, "t", wg_size, outer_tag="g.0", inner_tag="l.0")
-        return lp.tag_inames(knl, {"b": "g.1"})
-    return lp.tag_inames(knl, {"b": "g.0"})
-
-
-def _make_compressed_list1_csr_kernel(
-    *,
-    n_src: int,
-    n_tgt: int,
-    val_dtype: np.dtype,
-    has_disp: bool,
-    transform_kind: str,
-    wg_size: int,
-) -> lp.TranslationUnit:
-    """Zero-permutation compressed List 1 CSR kernel accumulating directly into
-    Sumpy's ``LinearPDEConformingVolumeTaylor`` basis ``u_H (n_tboxes, n_tgt)``.
-    """
-    common_args: list[Any] = [
-        lp.GlobalArg("src_l2", val_dtype, shape=("n_active_boxes", n_src), offset=lp.auto),
-        lp.GlobalArg("T_cases_T", val_dtype, shape=("n_cases", n_src, n_tgt), offset=lp.auto),
-        lp.GlobalArg("csr_starts", np.int32, shape=("n_tboxes + 1",), offset=lp.auto),
-        lp.GlobalArg("pair_sbox", np.int32, shape=("n_pairs_buf",), offset=lp.auto),
-        lp.GlobalArg("pair_case_idx", np.int32, shape=("n_pairs_buf",), offset=lp.auto),
-        lp.GlobalArg("pair_scale", val_dtype, shape=("n_pairs_buf",), offset=lp.auto),
-        lp.GlobalArg("u_H", val_dtype, shape=("n_tboxes", n_tgt), offset=lp.auto),
-        lp.ValueArg("n_active_boxes, n_tboxes, n_pairs_buf, n_cases", np.int32),
-    ]
-    if has_disp:
-        common_args.append(
-            lp.GlobalArg("box_disp_mass", val_dtype, shape=("n_active_boxes",), offset=lp.auto)
-        )
-
-    if transform_kind == "gpu":
-        eff_wg = min(max(wg_size, 32), max(n_tgt, 32))
-        n_load_iters = (n_src + eff_wg - 1) // eff_wg
-        n_h_iters = (n_tgt + eff_wg - 1) // eff_wg
-        disp_init = "disp_acc = 0 {id=init_disp}" if has_disp else ""
-        disp_upd = (
-            "disp_acc = disp_acc + box_disp_mass[sbox] {id=upd_disp, dep=init_disp}"
-            if has_disp
-            else ""
-        )
-        store_val = (
-            "(acc_h[hi2] + disp_acc) if (h_idx == 0) else acc_h[hi2]"
-            if has_disp
-            else "acc_h[hi2]"
-        )
-        store_dep = "init_acc:fma:init_disp:upd_disp" if has_disp else "init_acc:fma"
-        t_vars: dict[str, Any] = {
-            "x_s": lp.TemporaryVariable(
-                "x_s", dtype=val_dtype, shape=(n_src,), address_space=lp.AddressSpace.LOCAL
-            ),
-            "acc_h": lp.TemporaryVariable(
-                "acc_h", dtype=val_dtype, shape=(n_h_iters,), address_space=lp.AddressSpace.PRIVATE
-            ),
-        }
-        if has_disp:
-            t_vars["disp_acc"] = lp.TemporaryVariable(
-                "disp_acc", dtype=val_dtype, shape=(), address_space=lp.AddressSpace.PRIVATE
-            )
-
-        knl = lp.make_kernel(
-            [
-                f"{{[ti, lid]: 0 <= ti < n_tboxes and 0 <= lid < {eff_wg}}}",
-                "{[p]: p_start <= p < p_end}",
-                f"{{[li]: 0 <= li < {n_load_iters}}}",
-                f"{{[hi0, hi, hi2]: 0 <= hi0, hi, hi2 < {n_h_iters}}}",
-                f"{{[m]: 0 <= m < {n_src}}}",
-            ],
-            f"""
-            for ti, lid
-                <> p_start = csr_starts[ti]
-                <> p_end = csr_starts[ti + 1]
-                for hi0
-                    acc_h[hi0] = 0 {{id=init_acc}}
-                end
-                {disp_init}
-                for p
-                    <> sbox = pair_sbox[p]
-                    <> cid = pair_case_idx[p]
-                    <> sc = pair_scale[p]
-                    for li
-                        <> m_ld = lid + li * {eff_wg}
-                        if m_ld < {n_src}
-                            x_s[m_ld] = sc * src_l2[sbox, m_ld] {{id=load_x}}
-                        end
-                    end
-                    for hi
-                        <> h_i = lid + hi * {eff_wg}
-                        if h_i < {n_tgt}
-                            acc_h[hi] = acc_h[hi] + sum(m, x_s[m] * T_cases_T[cid, m, h_i]) {{id=fma, dep=init_acc:load_x}}
-                        end
-                    end
-                    {disp_upd}
-                end
-                for hi2
-                    <> h_idx = lid + hi2 * {eff_wg}
-                    if h_idx < {n_tgt}
-                        u_H[ti, h_idx] = {store_val} {{id=store, dep={store_dep}}}
-                    end
-                end
-            end
-            """,
-            common_args,
-            temporary_variables=t_vars,
-            name="pde_comp_list1_csr_gpu",
-            lang_version=(2018, 2),
-            assumptions="n_tboxes >= 1",
-            silenced_warnings=["write_race(load_x)", "write_race(store)"],
-        )
-        return lp.tag_inames(knl, {"ti": "g.0", "lid": "l.0"})
-
-    disp_init = "disp_acc = 0 {id=init_disp}" if has_disp else ""
-    disp_upd = (
-        "disp_acc = disp_acc + box_disp_mass[sbox] {id=upd_disp, dep=init_disp}"
-        if has_disp
-        else ""
-    )
-    store_val = (
-        "(acc[h2] + disp_acc) if (h2 == 0) else acc[h2]" if has_disp else "acc[h2]"
-    )
-    store_dep = "init_acc:fma:init_disp:upd_disp" if has_disp else "init_acc:fma"
-    t_vars_cpu: dict[str, Any] = {
-        "acc": lp.TemporaryVariable(
-            "acc", dtype=val_dtype, shape=(n_tgt,), address_space=lp.AddressSpace.PRIVATE
-        ),
-    }
-    if has_disp:
-        t_vars_cpu["disp_acc"] = lp.TemporaryVariable(
-            "disp_acc", dtype=val_dtype, shape=(), address_space=lp.AddressSpace.PRIVATE
-        )
-
-    knl = lp.make_kernel(
-        [
-            "{[ti]: 0 <= ti < n_tboxes}",
-            "{[p]: p_start <= p < p_end}",
-            f"{{[m]: 0 <= m < {n_src}}}",
-            f"{{[h0, h1, h2]: 0 <= h0, h1, h2 < {n_tgt}}}",
-        ],
-        f"""
-        for ti
-            <> p_start = csr_starts[ti]
-            <> p_end = csr_starts[ti + 1]
-            for h0
-                acc[h0] = 0 {{id=init_acc}}
-            end
-            {disp_init}
-            for p
-                <> sbox = pair_sbox[p]
-                <> cid = pair_case_idx[p]
-                <> sc = pair_scale[p]
-                for m
-                    <> xv = sc * src_l2[sbox, m]
-                    for h1
-                        acc[h1] = acc[h1] + xv * T_cases_T[cid, m, h1] {{id=fma, dep=init_acc}}
-                    end
-                end
-                {disp_upd}
-            end
-            for h2
-                u_H[ti, h2] = {store_val} {{id=store, dep={store_dep}}}
-            end
-        end
-        """,
-        common_args,
-        temporary_variables=t_vars_cpu,
-        name="pde_comp_list1_csr_cpu",
-        lang_version=(2018, 2),
-        assumptions="n_tboxes >= 1",
-    )
-    return lp.tag_inames(knl, {"ti": "g.0"})
-
-
-def _make_zero_flop_l2p_add_kernel(
-    val_dtype: np.dtype, transform_kind: str, wg_size: int
-) -> lp.TranslationUnit:
-    """Add ``rscale``-scaled Sumpy ``LinearPDEConforming`` local expansion into ``u_H``."""
-    knl = lp.make_kernel(
-        "{[b, h]: 0 <= b < n_lev_boxes and 0 <= h < n_copy}",
-        """
-        for b, h
-            <> ti = tgt_pos[b]
-            <> li = loc_idx[b]
-            u_H[ti, h] = u_H[ti, h] + h_scale[h] * local_exps[li, h]
-        end
-        """,
-        [
-            lp.GlobalArg("local_exps", val_dtype, shape=("n_loc_boxes", "n_loc_coeffs"), offset=lp.auto),
-            lp.GlobalArg("tgt_pos", np.int32, shape=("n_lev_boxes",), offset=lp.auto),
-            lp.GlobalArg("loc_idx", np.int32, shape=("n_lev_boxes",), offset=lp.auto),
-            lp.GlobalArg("h_scale", val_dtype, shape=("n_copy",), offset=lp.auto),
-            lp.GlobalArg("u_H", val_dtype, shape=("n_tboxes", "n_tgt_h"), offset=lp.auto),
-            lp.ValueArg("n_lev_boxes, n_loc_boxes, n_loc_coeffs, n_tboxes, n_tgt_h, n_copy", np.int32),
-        ],
-        name=f"pde_zero_flop_l2p_add_{transform_kind}",
-        lang_version=(2018, 2),
-        assumptions="n_lev_boxes >= 1 and n_copy >= 1",
-        silenced_warnings=["write_race(insn)", "write_race(insn_1)"],
-    )
-    if transform_kind == "gpu":
-        knl = lp.split_iname(knl, "h", wg_size, outer_tag="g.0", inner_tag="l.0")
-        return lp.tag_inames(knl, {"b": "g.1"})
-    return lp.tag_inames(knl, {"b": "g.0"})
-
-
-def _make_gather_scale_slice_kernel(
-    val_dtype: np.dtype, transform_kind: str, wg_size: int
-) -> lp.TranslationUnit:
-    """Gather and scale a contiguous slice of local-expansion coefficients on device."""
-    knl = lp.make_kernel(
-        "{[b, k]: 0 <= b < n_lev_boxes and 0 <= k < n_slice}",
-        """
-        for b, k
-            <> li = loc_idx[b]
-            slice_out[b, k] = slice_scale[k] * local_exps[li, slice_offset + k]
-        end
-        """,
-        [
-            lp.GlobalArg("local_exps", val_dtype, shape=("n_loc_boxes", "n_loc_coeffs"), offset=lp.auto),
-            lp.GlobalArg("loc_idx", np.int32, shape=("n_lev_boxes",), offset=lp.auto),
-            lp.GlobalArg("slice_scale", val_dtype, shape=("n_slice",), offset=lp.auto),
-            lp.GlobalArg("slice_out", val_dtype, shape=("n_lev_boxes", "n_slice"), offset=lp.auto),
-            lp.ValueArg("n_lev_boxes, n_loc_boxes, n_loc_coeffs, slice_offset, n_slice", np.int32),
-        ],
-        name=f"pde_gather_scale_slice_{transform_kind}",
-        lang_version=(2018, 2),
-        assumptions="n_lev_boxes >= 1 and n_slice >= 1",
-    )
-    if transform_kind == "gpu":
-        knl = lp.split_iname(knl, "k", wg_size, outer_tag="g.0", inner_tag="l.0")
-        return lp.tag_inames(knl, {"b": "g.1"})
-    return lp.tag_inames(knl, {"b": "g.0"})
-
-
-# ---------------------------------------------------------------------------
-# 4. Parity-blocked CSR matrix packing helper
+# 3. Parity-blocked CSR matrix packing helper
 # ---------------------------------------------------------------------------
 
 
@@ -1689,6 +1206,9 @@ class _ParitySparseMatrixDev:
     mat_vals_dev: cla.Array
     row_starts_dev: cla.Array
     col_idx_dev: cla.Array
+    row_counts_dev: cla.Array
+    mat_vals_rows_dev: cla.Array
+    col_idx_rows_dev: cla.Array
 
 
 def _pack_parity_matrix(
@@ -1717,16 +1237,29 @@ def _pack_parity_matrix(
             vals.append(mat[r, c])
             cols.append(int(c))
         starts[r + 1] = len(vals)
+    row_counts = np.diff(starts).astype(np.int64)
     if not vals:
-        vals = [0]
-        cols = [0]
+        mat_vals_rows_dev = cla.empty(queue, (0,), dtype=mat.dtype)
+        col_idx_rows_dev = cla.empty(queue, (0,), dtype=np.int32)
+        mat_vals_dev = cla.to_device(queue, np.zeros(1, dtype=mat.dtype))
+        col_idx_dev = cla.to_device(queue, np.zeros(1, dtype=np.int32))
+        n_nnz = 1
+    else:
+        mat_vals_rows_dev = cla.to_device(queue, np.asarray(vals, dtype=mat.dtype))
+        col_idx_rows_dev = cla.to_device(queue, np.asarray(cols, dtype=np.int32))
+        mat_vals_dev = mat_vals_rows_dev
+        col_idx_dev = col_idx_rows_dev
+        n_nnz = len(vals)
     return _ParitySparseMatrixDev(
         n_out=n_out,
         n_in=n_in,
-        n_nnz=len(vals),
-        mat_vals_dev=cla.to_device(queue, np.asarray(vals, dtype=mat.dtype)),
+        n_nnz=n_nnz,
+        mat_vals_dev=mat_vals_dev,
         row_starts_dev=cla.to_device(queue, starts),
-        col_idx_dev=cla.to_device(queue, np.asarray(cols, dtype=np.int32)),
+        col_idx_dev=col_idx_dev,
+        row_counts_dev=cla.to_device(queue, np.ascontiguousarray(row_counts)),
+        mat_vals_rows_dev=mat_vals_rows_dev,
+        col_idx_rows_dev=col_idx_rows_dev,
     )
 
 
@@ -1745,6 +1278,8 @@ class _TargetKernelState:
     T_cases_T_dev: cla.Array
     pair_cid_dev: cla.Array
     pair_scale_dev: cla.Array
+    pair_cid_rows_dev: cla.Array
+    pair_scale_rows_dev: cla.Array
     disp_w_src_dev: cla.Array | None
     disp_source_factor_dev: cla.Array | None
     # Homogeneous (sigma == 0): single S_up_oct + per-box scale; Inhomogeneous: per active tgt level
@@ -2259,13 +1794,18 @@ class PDEConformingBoxcodeEngine:
         active_tgt_levels = sorted({int(lv) for lv in tbox_levels.tolist()})
 
         # Per-level target-box index subsets (used for inhomogeneous u_p & decode)
+        tgt_gidx_c_i32 = np.ascontiguousarray(tgt_gidx_c, dtype=np.int32)
         tgt_pos_by_lev_dev: dict[int, cla.Array] = {}
         tgt_act_by_lev_dev: dict[int, cla.Array] = {}
+        tgt_gidx_by_lev_dev: dict[int, cla.Array] = {}
         for lv in active_tgt_levels:
             pos_lv = np.flatnonzero(tbox_levels == lv).astype(np.int32)
             tgt_pos_by_lev_dev[lv] = cla.to_device(queue, np.ascontiguousarray(pos_lv))
             tgt_act_by_lev_dev[lv] = cla.to_device(
                 queue, np.ascontiguousarray(tbox_active_idx[pos_lv], dtype=np.int32)
+            )
+            tgt_gidx_by_lev_dev[lv] = cla.to_device(
+                queue, np.ascontiguousarray(tgt_gidx_c_i32[pos_lv])
             )
 
         oct_meta = _build_octant_butterfly_meta(queue, dim, q, dtype)
@@ -2802,14 +2342,27 @@ class PDEConformingBoxcodeEngine:
                         "tail_scale_dev": tail_sc_dev,
                     }
 
+            if plan.n_pairs > 0:
+                pair_cid_rows_dev = cla.to_device(queue, pair_comp_cid)
+                pair_scale_rows_dev = cla.to_device(queue, pair_scale_host.astype(dtype))
+                pair_cid_dev = pair_cid_rows_dev
+                pair_scale_dev = pair_scale_rows_dev
+            else:
+                pair_cid_rows_dev = cla.empty(queue, (0,), dtype=np.int32)
+                pair_scale_rows_dev = cla.empty(queue, (0,), dtype=dtype)
+                pair_cid_dev = cla.to_device(queue, pair_comp_cid)
+                pair_scale_dev = cla.to_device(queue, pair_scale_host.astype(dtype))
+
             target_states.append(
                 _TargetKernelState(
                     parsed=pk,
                     plan=plan,
                     n_comp_cases=n_comp_cases,
                     T_cases_T_dev=T_cases_T_dev,
-                    pair_cid_dev=cla.to_device(queue, pair_comp_cid),
-                    pair_scale_dev=cla.to_device(queue, pair_scale_host.astype(dtype)),
+                    pair_cid_dev=pair_cid_dev,
+                    pair_scale_dev=pair_scale_dev,
+                    pair_cid_rows_dev=pair_cid_rows_dev,
+                    pair_scale_rows_dev=pair_scale_rows_dev,
                     disp_w_src_dev=disp_w_src_dev,
                     disp_source_factor_dev=disp_source_factor_dev,
                     S_up_oct_unit=S_up_oct_unit,
@@ -2845,8 +2398,11 @@ class PDEConformingBoxcodeEngine:
         )
         self._tgt_pos_by_lev_dev = tgt_pos_by_lev_dev
         self._tgt_act_by_lev_dev = tgt_act_by_lev_dev
+        self._tgt_gidx_by_lev_dev = tgt_gidx_by_lev_dev
         self._box_gidx_c_dev = cla.to_device(queue, box_gidx_c)
+        self._tgt_gidx_c_host = tgt_gidx_c_i32
         self._tgt_gidx_c_dev = cla.to_device(queue, tgt_gidx_c)
+        self._tgt_gidx_c_i32_dev = cla.to_device(queue, tgt_gidx_c_i32)
         self._c1d_dev = tuple([cla.to_device(queue, C_gl_to_cheb_1d.astype(dtype))] * dim)
         self._mode_flat_idx_dev = cla.to_device(queue, mode_flat_idx)
         self._p_act_parity = (
@@ -2872,7 +2428,7 @@ class PDEConformingBoxcodeEngine:
         self._p2m_level_cache: dict[
             tuple[int, int], tuple[cla.Array, cla.Array, cla.Array | None]
         ] = {}
-        self._l2p_box_cache: dict[int, tuple[cla.Array, cla.Array]] = {}
+        self._l2p_box_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array]] = {}
         self._setup_done = True
 
     def _encode_src_modes(
@@ -2908,20 +2464,14 @@ class PDEConformingBoxcodeEngine:
         del f_flat, f_nd
 
         src_raw = cla.empty(queue, (n_act, self.n_src_raw), dtype=self.dtype, allocator=alloc)
-        ex_ext = _get_exec(
+        evt = run_extract_modes(
             self,
-            queue.context,
-            ("extract_modes", self.dtype.str, kind, wg),
-            lambda: _make_extract_modes_kernel(self.dtype, kind, wg),
-        )
-        evt, _ = ex_ext(
             queue,
-            x=cheb_nd.reshape(n_act, self.n_q),
-            mode_idx=self._mode_flat_idx_dev,
-            out=src_raw,
-            n_boxes=n_act,
-            n_q=self.n_q,
-            n_modes=self.n_src_raw,
+            cheb_nd.reshape(n_act, self.n_q),
+            self._mode_flat_idx_dev,
+            src_raw,
+            transform_kind=kind,
+            wg_size=wg,
             wait_for=[evt],
         )
         del cheb_nd
@@ -2954,47 +2504,24 @@ class PDEConformingBoxcodeEngine:
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
         queue = self.wrangler.queue
+        if n_boxes == 0:
+            return cl.enqueue_marker(queue, wait_for=wait_for or None)
         kind, wg = resolve_transform_kind(queue, self.config.transform)
-        has_idx = src_idx_dev is not None
-        has_bs = box_scale_dev is not None
-        has_os = out_scale_dev is not None
-        ex = _get_exec(
+        return run_parity_batched_matvec(
             self,
-            queue.context,
-            ("parity_mv", self.dtype.str, has_bs, has_os, has_idx, accumulate, kind, wg),
-            lambda: _make_parity_batched_matvec_kernel(
-                val_dtype=self.dtype,
-                has_box_scale=has_bs,
-                has_out_scale=has_os,
-                has_box_indices=has_idx,
-                accumulate=accumulate,
-                transform_kind=kind,
-                wg_size=wg,
-            ),
+            queue,
+            x_dev,
+            pmat,
+            out_dev,
+            src_idx_dev=src_idx_dev,
+            dst_idx_dev=dst_idx_dev,
+            box_scale_dev=box_scale_dev,
+            out_scale_dev=out_scale_dev,
+            accumulate=accumulate,
+            transform_kind=kind,
+            wg_size=wg,
+            wait_for=wait_for,
         )
-        kwargs: dict[str, Any] = dict(
-            x=x_dev,
-            mat_vals=pmat.mat_vals_dev,
-            row_starts=pmat.row_starts_dev,
-            col_idx=pmat.col_idx_dev,
-            out=out_dev,
-            n_boxes=n_boxes,
-            n_in=pmat.n_in,
-            n_out=pmat.n_out,
-            n_nnz=pmat.n_nnz,
-            wait_for=wait_for or [],
-        )
-        if has_idx:
-            kwargs["n_x_boxes"] = int(x_dev.shape[0])
-            kwargs["n_out_boxes"] = int(out_dev.shape[0])
-            kwargs["src_idx"] = src_idx_dev
-            kwargs["dst_idx"] = dst_idx_dev
-        if has_bs:
-            kwargs["box_scale"] = box_scale_dev
-        if has_os:
-            kwargs["out_scale"] = out_scale_dev
-        evt, _ = ex(queue, **kwargs)
-        return evt
 
     def _run_octant_butterfly_scatter(
         self,
@@ -3002,53 +2529,27 @@ class PDEConformingBoxcodeEngine:
         pot_dev: cla.Array,
         *,
         accumulate: bool,
-        tgt_pos_dev: cla.Array | None = None,
+        tgt_gidx_dev: cla.Array | None = None,
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
         queue = self.wrangler.queue
         kind, wg = resolve_transform_kind(queue, self.config.transform)
         om = self._oct_meta
-        has_idx = tgt_pos_dev is not None
-        ex = _get_exec(
+        return run_octant_butterfly_scatter(
             self,
-            queue.context,
-            (
-                "oct_bfly",
-                om.n_par,
-                om.n_oct,
-                om.n_q,
-                self.dtype.str,
-                has_idx,
-                accumulate,
-                kind,
-                wg,
-            ),
-            lambda: _make_octant_butterfly_scatter_kernel(
-                n_par=om.n_par,
-                n_oct=om.n_oct,
-                n_q=om.n_q,
-                val_dtype=self.dtype,
-                has_box_indices=has_idx,
-                accumulate=accumulate,
-                transform_kind=kind,
-                wg_size=wg,
-            ),
+            queue,
+            y_oct_dev,
+            om.node_oct_idx_dev,
+            om.node_par_signs_dev,
+            self._tgt_gidx_c_i32_dev if tgt_gidx_dev is None else tgt_gidx_dev,
+            pot_dev,
+            n_par=om.n_par,
+            n_oct=om.n_oct,
+            accumulate=accumulate,
+            transform_kind=kind,
+            wg_size=wg,
+            wait_for=wait_for,
         )
-        kwargs: dict[str, Any] = dict(
-            y_oct=y_oct_dev,
-            node_oct_idx=om.node_oct_idx_dev,
-            node_par_signs=om.node_par_signs_dev,
-            tgt_gidx=self._tgt_gidx_c_dev,
-            pot=pot_dev,
-            n_boxes=int(y_oct_dev.shape[0]),
-            n_pts=int(pot_dev.size),
-            wait_for=wait_for or [],
-        )
-        if has_idx:
-            kwargs["n_tboxes"] = self.plan.n_tboxes
-            kwargs["tgt_pos"] = tgt_pos_dev
-        evt, _ = ex(queue, **kwargs)
-        return evt
 
     def _decode_u_H_to_pot(
         self,
@@ -3056,7 +2557,9 @@ class PDEConformingBoxcodeEngine:
         pot_dev: cla.Array,
         *,
         accumulate: bool,
-        extra_tail_by_lev: dict[int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array]] | None,
+        extra_tail_by_lev: (
+            dict[int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array]] | None
+        ),
         wait_for: list[cl.Event],
     ) -> cl.Event:
         """Decode ``u_H (n_tboxes, n_tgt_H)`` (plus optional per-level tail) into ``pot_dev``."""
@@ -3080,7 +2583,7 @@ class PDEConformingBoxcodeEngine:
                 wait_for=[evt],
             )
             if extra_tail_by_lev:
-                for tail_in, tail_pmat, tgt_pos_dev in extra_tail_by_lev.values():
+                for tail_in, tail_pmat, tgt_pos_dev, _ in extra_tail_by_lev.values():
                     n_lv = int(tgt_pos_dev.size)
                     evt = self._run_parity_matvec(
                         tail_in,
@@ -3101,10 +2604,11 @@ class PDEConformingBoxcodeEngine:
         # Parameterized PDE: decode each active target level with its own V_H_oct_by_lev[lv]
         for lv in self._active_tgt_levels:
             if extra_tail_by_lev and lv in extra_tail_by_lev:
-                tail_in, tail_pmat, tgt_pos_lv = extra_tail_by_lev[lv]
+                tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv = extra_tail_by_lev[lv]
             else:
                 tail_in, tail_pmat = None, None
                 tgt_pos_lv = self._tgt_pos_by_lev_dev[lv]
+                tgt_gidx_lv = self._tgt_gidx_by_lev_dev[lv]
             n_lv = int(tgt_pos_lv.size)
             y_oct_lv = cla.empty(
                 queue, (n_lv, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
@@ -3132,7 +2636,7 @@ class PDEConformingBoxcodeEngine:
                 y_oct_lv,
                 pot_dev,
                 accumulate=accumulate,
-                tgt_pos_dev=tgt_pos_lv,
+                tgt_gidx_dev=tgt_gidx_lv,
                 wait_for=[evt],
             )
             del y_oct_lv
@@ -3159,6 +2663,8 @@ class PDEConformingBoxcodeEngine:
         queue = w.queue
         actx = w._actx
         mpoles = w.multipole_expansion_zeros(actx)
+        if self.plan.n_active_boxes == 0:
+            return mpoles, w._stage_timing(timing_start)
 
         if self._p2m_level_starts_host is None:
             self._p2m_level_starts_host = actx.to_numpy(level_start_source_box_nrs)
@@ -3260,6 +2766,9 @@ class PDEConformingBoxcodeEngine:
         alloc = self._mem_pool
         om = self._oct_meta
         kind, wg = resolve_transform_kind(queue, self.config.transform)
+        if self.plan.n_tboxes == 0:
+            self._pending_h_accum = None
+            return w.output_zeros(), w._stage_timing(timing_start)
 
         can_reuse_cached = (
             self.config.reuse_encoded_src
@@ -3326,9 +2835,9 @@ class PDEConformingBoxcodeEngine:
                 del y_oct_up
             else:
                 for lv in self._active_tgt_levels:
-                    tgt_pos_lv = self._tgt_pos_by_lev_dev[lv]
                     tgt_act_lv = self._tgt_act_by_lev_dev[lv]
-                    n_lv = int(tgt_pos_lv.size)
+                    tgt_gidx_lv = self._tgt_gidx_by_lev_dev[lv]
+                    n_lv = int(tgt_act_lv.size)
                     y_oct_up = cla.empty(
                         queue, (n_lv, om.n_par * om.n_oct), dtype=self.dtype, allocator=alloc
                     )
@@ -3346,7 +2855,7 @@ class PDEConformingBoxcodeEngine:
                         y_oct_up,
                         pot[k_idx],
                         accumulate=False,
-                        tgt_pos_dev=tgt_pos_lv,
+                        tgt_gidx_dev=tgt_gidx_lv,
                         wait_for=[evt],
                     )
                     del y_oct_up
@@ -3357,32 +2866,19 @@ class PDEConformingBoxcodeEngine:
             if has_disp:
                 assert st.disp_source_factor_dev is not None
                 assert st.disp_w_src_dev is not None
-                ex_dm = _get_exec(
-                    self,
-                    queue.context,
-                    ("matvec", self.dtype.str, True, False, False, False, kind, wg),
-                    lambda: _make_batched_matvec_kernel(
-                        val_dtype=self.dtype,
-                        has_box_scale=True,
-                        has_out_scale=False,
-                        has_box_indices=False,
-                        accumulate=False,
-                        transform_kind=kind,
-                        wg_size=wg,
-                    ),
-                )
                 box_disp_mass = cla.empty(
                     queue, (plan.n_active_boxes, 1), dtype=self.dtype, allocator=alloc
                 )
-                evt, _ = ex_dm(
+                evt = run_batched_matvec(
+                    self,
                     queue,
-                    x=src_act_dev,
-                    mat=st.disp_w_src_dev.reshape(1, self.n_src),
-                    out=box_disp_mass,
-                    box_scale=st.disp_source_factor_dev,
-                    n_boxes=plan.n_active_boxes,
-                    n_in=self.n_src,
-                    n_out=1,
+                    src_act_dev,
+                    st.disp_w_src_dev.reshape(1, self.n_src),
+                    box_disp_mass,
+                    box_scale_dev=st.disp_source_factor_dev,
+                    accumulate=False,
+                    transform_kind=kind,
+                    wg_size=wg,
                     wait_for=[evt],
                 )
                 box_disp_mass = box_disp_mass.reshape(plan.n_active_boxes)
@@ -3390,36 +2886,34 @@ class PDEConformingBoxcodeEngine:
             u_H = cla.empty(
                 queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
             )
-            ex_l1 = _get_exec(
-                self,
-                queue.context,
-                ("comp_list1", self.n_src, self.n_tgt_H, self.dtype.str, has_disp, kind, wg),
-                lambda: _make_compressed_list1_csr_kernel(
-                    n_src=self.n_src,
-                    n_tgt=self.n_tgt_H,
-                    val_dtype=self.dtype,
-                    has_disp=has_disp,
-                    transform_kind=kind,
-                    wg_size=wg,
-                ),
+            csr_counts_dev = (
+                plan.csr_counts_dev
+                if plan.csr_counts_dev is not None
+                else (plan.csr_starts_dev[1:] - plan.csr_starts_dev[:-1]).astype(
+                    np.int64, queue=queue
+                )
             )
-            l1_kwargs: dict[str, Any] = dict(
-                src_l2=src_act_dev,
-                T_cases_T=st.T_cases_T_dev,
-                csr_starts=plan.csr_starts_dev,
-                pair_sbox=plan.pair_sbox_dev,
-                pair_case_idx=st.pair_cid_dev,
-                pair_scale=st.pair_scale_dev,
-                u_H=u_H,
-                n_active_boxes=plan.n_active_boxes,
-                n_tboxes=plan.n_tboxes,
-                n_pairs_buf=max(plan.n_pairs, 1),
-                n_cases=st.n_comp_cases,
+            pair_sbox_rows_dev = (
+                plan.pair_sbox_rows_dev
+                if plan.pair_sbox_rows_dev is not None
+                else plan.pair_sbox_dev[: plan.n_pairs]
+            )
+            evt = run_compressed_list1_csr(
+                self,
+                queue,
+                src_act_dev,
+                st.T_cases_T_dev,
+                csr_counts_dev,
+                plan.csr_starts_dev,
+                pair_sbox_rows_dev,
+                st.pair_cid_rows_dev,
+                st.pair_scale_rows_dev,
+                u_H,
+                box_disp_mass_dev=box_disp_mass,
+                transform_kind=kind,
+                wg_size=wg,
                 wait_for=[evt],
             )
-            if has_disp:
-                l1_kwargs["box_disp_mass"] = box_disp_mass
-            evt, _ = ex_l1(queue, **l1_kwargs)
             if box_disp_mass is not None:
                 del box_disp_mass
 
@@ -3461,6 +2955,11 @@ class PDEConformingBoxcodeEngine:
         plan = self.plan
         kind, wg = resolve_transform_kind(queue, self.config.transform)
 
+        pending_in = self._pending_h_accum
+        self._pending_h_accum = None
+        if plan.n_tboxes == 0:
+            return w.output_zeros(), w._stage_timing(timing_start)
+
         if self._l2p_level_starts_host is None:
             self._l2p_level_starts_host = actx.to_numpy(level_start_target_box_nrs)
             self._l2p_tgt_boxes_host = actx.to_numpy(target_boxes)
@@ -3468,8 +2967,8 @@ class PDEConformingBoxcodeEngine:
         tboxes_host = self._l2p_tgt_boxes_host
         assert tboxes_host is not None
 
-        # Precompute per-level (tgt_pos_dev, loc_ids_dev) once across all target kernels
-        lev_views: list[tuple[int, cla.Array, cla.Array, cla.Array]] = []
+        # Precompute per-level (tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev) once across all target kernels
+        lev_views: list[tuple[int, cla.Array, cla.Array, cla.Array, cla.Array]] = []
         for lev in range(w.tree.nlevels):
             start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
             if start == stop:
@@ -3482,29 +2981,16 @@ class PDEConformingBoxcodeEngine:
                 lev_tboxes = lev_tboxes[valid]
                 tgt_pos = tgt_pos[valid]
                 loc_ids = (lev_tboxes - int(tgt_lev_start_ibox)).astype(np.int32)
+                tgt_gidx_lv = np.ascontiguousarray(self._tgt_gidx_c_host[tgt_pos])
                 self._l2p_box_cache[lev] = (
                     cla.to_device(queue, tgt_pos),
                     cla.to_device(queue, loc_ids),
+                    cla.to_device(queue, tgt_gidx_lv),
                 )
-            tgt_pos_dev, loc_ids_dev = self._l2p_box_cache[lev]
+            tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev = self._l2p_box_cache[lev]
             if int(tgt_pos_dev.size) > 0:
-                lev_views.append((lev, loc_view, tgt_pos_dev, loc_ids_dev))
+                lev_views.append((lev, loc_view, tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev))
 
-        ex_add = _get_exec(
-            self,
-            queue.context,
-            ("zero_flop_l2p", self.dtype.str, kind, wg),
-            lambda: _make_zero_flop_l2p_add_kernel(self.dtype, kind, wg),
-        )
-        ex_slice = _get_exec(
-            self,
-            queue.context,
-            ("gather_scale_slice", self.dtype.str, kind, wg),
-            lambda: _make_gather_scale_slice_kernel(self.dtype, kind, wg),
-        )
-
-        pending_in = self._pending_h_accum
-        self._pending_h_accum = None
         pot = w.output_zeros()
 
         for k_idx, st in enumerate(self._target_states):
@@ -3518,44 +3004,40 @@ class PDEConformingBoxcodeEngine:
                 evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
 
             extra_tail_by_lev: dict[
-                int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array]
+                int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array]
             ] = {}
-            for lev, loc_view, tgt_pos_dev, loc_ids_dev in lev_views:
+            for lev, loc_view, tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev in lev_views:
                 info = st.l2p_by_lev[lev]
                 n_lv = int(tgt_pos_dev.size)
                 n_copy = int(info["n_copy"])
                 wait_loc = [evt, *getattr(loc_view, "events", ())]
 
                 if info["is_direct_add"]:
-                    evt, _ = ex_add(
+                    evt = run_direct_add_l2p(
+                        self,
                         queue,
-                        local_exps=loc_view,
-                        tgt_pos=tgt_pos_dev,
-                        loc_idx=loc_ids_dev,
-                        h_scale=info["h_scale_dev"],
-                        u_H=u_H,
-                        n_lev_boxes=n_lv,
-                        n_loc_boxes=int(loc_view.shape[0]),
-                        n_loc_coeffs=int(loc_view.shape[1]),
-                        n_tboxes=plan.n_tboxes,
-                        n_tgt_h=self.n_tgt_H,
-                        n_copy=n_copy,
+                        loc_view,
+                        tgt_pos_dev,
+                        loc_ids_dev,
+                        info["h_scale_dev"],
+                        u_H,
+                        transform_kind=kind,
+                        wg_size=wg,
                         wait_for=wait_loc,
                     )
                 else:
                     # Target derivative: gather+scale local prefix, then parity-blocked D_k into u_H
                     loc_in = cla.empty(queue, (n_lv, n_copy), dtype=self.dtype, allocator=alloc)
-                    evt, _ = ex_slice(
+                    evt = run_gather_scale_slice(
+                        self,
                         queue,
-                        local_exps=loc_view,
-                        loc_idx=loc_ids_dev,
-                        slice_scale=info["h_scale_dev"],
-                        slice_out=loc_in,
-                        n_lev_boxes=n_lv,
-                        n_loc_boxes=int(loc_view.shape[0]),
-                        n_loc_coeffs=int(loc_view.shape[1]),
-                        slice_offset=0,
-                        n_slice=n_copy,
+                        loc_view,
+                        loc_ids_dev,
+                        info["h_scale_dev"],
+                        0,
+                        loc_in,
+                        transform_kind=kind,
+                        wg_size=wg,
                         wait_for=wait_loc,
                     )
                     evt = self._run_parity_matvec(
@@ -3575,20 +3057,19 @@ class PDEConformingBoxcodeEngine:
                 if tail_pmat is not None and tail_sc_dev is not None:
                     n_tail = tail_pmat.n_in
                     tail_in = cla.empty(queue, (n_lv, n_tail), dtype=self.dtype, allocator=alloc)
-                    evt, _ = ex_slice(
+                    evt = run_gather_scale_slice(
+                        self,
                         queue,
-                        local_exps=loc_view,
-                        loc_idx=loc_ids_dev,
-                        slice_scale=tail_sc_dev,
-                        slice_out=tail_in,
-                        n_lev_boxes=n_lv,
-                        n_loc_boxes=int(loc_view.shape[0]),
-                        n_loc_coeffs=int(loc_view.shape[1]),
-                        slice_offset=int(info["tail_offset"]),
-                        n_slice=n_tail,
+                        loc_view,
+                        loc_ids_dev,
+                        tail_sc_dev,
+                        int(info["tail_offset"]),
+                        tail_in,
+                        transform_kind=kind,
+                        wg_size=wg,
                         wait_for=[evt, *getattr(loc_view, "events", ())],
                     )
-                    extra_tail_by_lev[lev] = (tail_in, tail_pmat, tgt_pos_dev)
+                    extra_tail_by_lev[lev] = (tail_in, tail_pmat, tgt_pos_dev, tgt_gidx_lv_dev)
 
             evt = self._decode_u_H_to_pot(
                 u_H,
