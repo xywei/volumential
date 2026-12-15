@@ -736,6 +736,30 @@ def test_flatiron_provenance_and_stokes_edge_cases(fp64_queue, tmp_path):
             fp64_queue, tree, trav, "biharmonic", tbl_lap, backend=_mock_bfmm2d
         )
 
+    # Custom cache key alias (e.g. "custom-laplace") with real Laplace kernel is accepted
+    tbl_custom_tag, _ = tm.get_table(
+        2,
+        "custom-laplace",
+        3,
+        sumpy_knl=sk.LaplaceKernel(2),
+        queue=fp64_queue,
+        build_config=cfg,
+    )
+    solver_custom_tag = FlatironFMMVolumeSolver(
+        fp64_queue, tree, trav, "laplace", tbl_custom_tag, backend=_mock_lfmm2d
+    )
+    assert solver_custom_tag.kernel_name == "laplace"
+
+    # Directly constructed table carrying integral_knl (without kernel_func._sumpy_knl) is accepted
+    tbl_direct = copy.copy(tbl_lap)
+    tbl_direct._table_cache_request_kernel_type = None
+    tbl_direct.integral_knl = sk.LaplaceKernel(2)
+    tbl_direct.kernel_func = None
+    solver_direct_prov = FlatironFMMVolumeSolver(
+        fp64_queue, tree, trav, "laplace", tbl_direct, backend=_mock_lfmm2d
+    )
+    assert solver_direct_prov.kernel_name == "laplace"
+
     # Stokes tables at mu=1.0
     stokes_tables = {}
     for i in range(2):

@@ -169,10 +169,18 @@ def test_pydmk_official_10arg_dmk_signature_and_iperiod():
     def _official_pdmk(
         comm, params, n_src, r_src, charge, normal, n_trg, r_trg, pot_src, pot_trg
     ):
-        _ = comm, normal, n_trg, r_trg, pot_trg
-        assert r_src.shape[1] == n_src
+        _ = normal, n_trg, r_trg, pot_trg
+        assert comm is None
+        assert r_src.flags.c_contiguous
+        assert r_src.shape == (n_src * params.n_dim,)
+        assert params.eval_src == 1
+        assert params.n_per_leaf > 0
         assert charge.shape == (n_src,)
         assert pot_src.shape == (n_src,)
+        r_2d = r_src.reshape(n_src, params.n_dim).T
+        if n_src == 2:
+            # Calibration probe points must lie strictly inside [0, 1)^dim
+            assert np.all(r_2d >= 0.0) and np.all(r_2d < 1.0)
         seen_calls.append({
             "dim": params.n_dim,
             "kernel": params.kernel,
@@ -181,7 +189,7 @@ def test_pydmk_official_10arg_dmk_signature_and_iperiod():
             "n_src": n_src,
         })
         out = _mock_pdmk(
-            sources=r_src,
+            sources=r_2d,
             charges=charge,
             ikernel=params.kernel,
             eps=params.eps,

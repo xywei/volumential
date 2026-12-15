@@ -282,7 +282,7 @@ def _extract_table_kernel_provenance(
     table: NearFieldInteractionTable,
 ) -> tuple[str | None, dict[str, complex]]:
     """Extract ``(kernel_family, param_dict)`` provenance from *table*."""
-    family = getattr(table, "_table_cache_request_kernel_type", None)
+    family: str | None = None
     params: dict[str, complex] = {}
 
     raw_params = getattr(table, "_table_kernel_parameters", None)
@@ -292,18 +292,40 @@ def _extract_table_kernel_provenance(
 
     kfunc = getattr(table, "kernel_func", None)
     if kfunc is not None:
-        if family is None:
-            sknl = getattr(kfunc, "_sumpy_knl", None)
-            if sknl is not None:
-                cname = type(sknl).__name__
-                if cname.endswith("Kernel"):
-                    family = cname[: -len("Kernel")]
         kf_params = getattr(kfunc, "_parameter_values", None)
         if isinstance(kf_params, Mapping):
             for key, val in kf_params.items():
                 params.setdefault(str(key), complex(val))
 
-    return (str(family) if family is not None else None), params
+    # Resolve canonical family from the stored sumpy kernel object first so
+    # arbitrary cache identifiers (e.g. "custom-laplace") never override it.
+    sknl = getattr(table, "integral_knl", None)
+    if sknl is None and kfunc is not None:
+        sknl = getattr(kfunc, "_sumpy_knl", None)
+    if sknl is not None:
+        cname = type(sknl).__name__
+        if cname.endswith("Kernel"):
+            family = cname[: -len("Kernel")]
+        else:
+            family = cname
+
+    # Fall back to the cache request tag only when no kernel object is present
+    # and the tag itself is a recognized canonical kernel family name.
+    if family is None:
+        raw_tag = getattr(table, "_table_cache_request_kernel_type", None)
+        if isinstance(raw_tag, str):
+            tag_norm = raw_tag.strip()
+            canonical_tags = {
+                "laplace": "Laplace",
+                "helmholtz": "Helmholtz",
+                "yukawa": "Yukawa",
+                "biharmonic": "Biharmonic",
+                "stokeslet": "Stokeslet",
+            }
+            if tag_norm.lower() in canonical_tags:
+                family = canonical_tags[tag_norm.lower()]
+
+    return family, params
 
 
 def _validate_scalar_table_provenance(

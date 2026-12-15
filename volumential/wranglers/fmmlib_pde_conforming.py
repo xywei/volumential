@@ -198,6 +198,7 @@ class FMMLibPDEConformingEngine:
         self._pending_h_accum: list[cla.Array] | None = None
         self._cached_src_raw: cla.Array | None = None
         self._cached_src_act: cla.Array | None = None
+        self._cached_p2m_f_host: np.ndarray | None = None
 
     @staticmethod
     def check_compatibility(wrangler: Any) -> tuple[bool, str]:
@@ -1064,6 +1065,7 @@ class FMMLibPDEConformingEngine:
             if ai >= 0:
                 b_l = float(host_tree.root_extent) * (0.5 ** int(box_levels_host[bid]))
                 inv_w_tree[box_gidx_c[ai]] = (1.0 / ((b_l**dim) * w_c_unit)).astype(dtype)
+        self._inv_w_tree_host = inv_w_tree
         self._inv_w_tree_dev = cla.to_device(queue, inv_w_tree)
 
         self._p2m_level_cache: dict[int, tuple[cla.Array, np.ndarray]] = {}
@@ -1499,6 +1501,7 @@ class FMMLibPDEConformingEngine:
         self._pending_h_accum = None
         self._cached_src_raw = None
         self._cached_src_act = None
+        self._cached_p2m_f_host = None
 
     # --- Stage 1: Modal P2M into FMMLib multipole arrays ---
 
@@ -1530,9 +1533,15 @@ class FMMLibPDEConformingEngine:
             src_act_dev.add_event(evt)
             self._cached_src_raw = src_raw_dev
             self._cached_src_act = src_act_dev
+            if isinstance(src_w0_raw, cla.Array):
+                src_w0_host = src_w0_raw.get(queue=queue).astype(self.dtype, copy=False)
+            else:
+                src_w0_host = np.asarray(src_w0_raw, dtype=self.dtype)
+            self._cached_p2m_f_host = src_w0_host * self._inv_w_tree_host
         else:
             self._cached_src_raw = None
             self._cached_src_act = None
+            self._cached_p2m_f_host = None
 
         level_starts = np.asarray(level_start_source_box_nrs)
         src_boxes_host = np.asarray(source_boxes)
@@ -1605,16 +1614,43 @@ class FMMLibPDEConformingEngine:
             t1 = cl.enqueue_marker(queue)
             return w.output_zeros(), SumpyTimingFuture(queue, [], markers=(t0, t1))
 
-        if (
+        can_reuse_cached = (
             self.config.reuse_encoded_src
             and getattr(w, "_pde_driver_pass_active", False)
             and self._cached_src_act is not None
             and self._cached_src_raw is not None
-        ):
+            and self._cached_p2m_f_host is not None
+        )
+        if can_reuse_cached:
+            if isinstance(mode_coefs, cla.Array):
+                mode_coefs_host = mode_coefs.get(queue=queue).astype(
+                    self.dtype, copy=False
+                )
+            else:
+                mode_coefs_host = np.asarray(mode_coefs, dtype=self.dtype)
+            # Only reuse P2M-encoded modes when they match the supplied bare
+            # density (e.g. canonical GL weights); otherwise re-encode mode_coefs.
+            active_mask = self._inv_w_tree_host != 0
+            can_reuse_cached = (
+                mode_coefs_host.shape == self._cached_p2m_f_host.shape
+                and bool(
+                    np.allclose(
+                        mode_coefs_host[active_mask],
+                        self._cached_p2m_f_host[active_mask],
+                        rtol=1e-12,
+                        atol=1e-13,
+                    )
+                )
+            )
+
+        if can_reuse_cached:
+            assert self._cached_src_raw is not None
+            assert self._cached_src_act is not None
             src_raw_dev = self._cached_src_raw
             src_act_dev = self._cached_src_act
             self._cached_src_raw = None
             self._cached_src_act = None
+            self._cached_p2m_f_host = None
             evt = cl.enqueue_marker(
                 queue,
                 wait_for=list(getattr(src_raw_dev, "events", ()))
@@ -1623,6 +1659,7 @@ class FMMLibPDEConformingEngine:
         else:
             self._cached_src_raw = None
             self._cached_src_act = None
+            self._cached_p2m_f_host = None
             f_dev = self._to_device_1d(mode_coefs)
             src_raw_dev, src_act_dev, evt = self._encode_src_modes(
                 f_dev, is_weighted=False

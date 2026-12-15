@@ -187,12 +187,15 @@ def _build_official_dmk_params(
     lam: float | None,
     iperiod: int,
 ) -> Any:
-    """Build a Flatiron ``dmk`` 1.0.0 ``PDMKParams`` / ``pdmk_params`` object."""
+    """Build an initialized Flatiron ``dmk`` 1.0.0 ``PdmkParams`` object."""
     mod = sys.modules.get(getattr(fn, "__module__", "")) or sys.modules.get("dmk")
+    init_default = getattr(mod, "pdmk_init_default_params", None) if mod is not None else None
     params_cls = None
     if mod is not None:
-        params_cls = getattr(mod, "PDMKParams", None) or getattr(
-            mod, "pdmk_params", None
+        params_cls = (
+            getattr(mod, "PdmkParams", None)
+            or getattr(mod, "PDMKParams", None)
+            or getattr(mod, "pdmk_params", None)
         )
 
     kernel_enum_names = {
@@ -204,7 +207,10 @@ def _build_official_dmk_params(
     if mod is not None:
         kernel_val = getattr(mod, kernel_enum_names.get(ikernel, ""), ikernel)
 
-    if params_cls is not None:
+    params: Any = None
+    if callable(init_default):
+        params = init_default()
+    elif params_cls is not None:
         try:
             params = params_cls()
         except TypeError:
@@ -215,6 +221,8 @@ def _build_official_dmk_params(
                 pgh_src=1,
                 pgh_trg=0,
             )
+
+    if params is not None:
         for attr, val in (
             ("n_dim", dim),
             ("ndim", dim),
@@ -223,12 +231,16 @@ def _build_official_dmk_params(
             ("ikernel", ikernel),
             ("pgh_src", 1),
             ("pgh_trg", 0),
+            ("eval_src", 1),
+            ("eval_trg", 0),
             ("ifpgh", 1),
             ("iperiod", iperiod),
             ("use_periodic", bool(iperiod)),
         ):
             if hasattr(params, attr):
                 setattr(params, attr, val)
+        if hasattr(params, "n_per_leaf") and int(getattr(params, "n_per_leaf", 0) or 0) <= 0:
+            setattr(params, "n_per_leaf", 80)
         if lam is not None:
             if hasattr(params, "fparam"):
                 cur = getattr(params, "fparam")
@@ -250,19 +262,22 @@ def _build_official_dmk_params(
         beta=lam,
         pgh_src=1,
         pgh_trg=0,
+        eval_src=1,
+        eval_trg=0,
+        n_per_leaf=80,
         iperiod=iperiod,
         use_periodic=bool(iperiod),
     )
 
 
 def _get_mpi_comm() -> Any:
-    """Return ``mpi4py.MPI.COMM_WORLD`` when ``mpi4py`` is installed, else ``None``."""
-    try:
-        from mpi4py import MPI  # type: ignore[import-not-found]
+    """Return ``None`` (official Flatiron ``dmk`` self-communicator mode).
 
-        return MPI.COMM_WORLD
-    except ImportError:
-        return None
+    The upstream ``dmk.pdmk`` ctypes wrapper expects an integer MPI handle or
+    ``None`` (never an ``mpi4py.MPI.Comm`` object directly). Single-rank
+    Volumential calls therefore use the documented ``None`` self-communicator.
+    """
+    return None
 
 
 def _validate_pydmk_table_provenance(
@@ -412,11 +427,14 @@ class PyDMKParticleSolver:
                 iperiod=self.iperiod,
             )
             comm = _get_mpi_comm()
+            # Upstream dmk.pdmk passes r_src through ctypes.from_buffer, which
+            # requires a C-contiguous interleaved (n_src * dim,) float64 buffer.
+            r_src_c = np.ascontiguousarray(sources.T, dtype=np.float64).ravel()
             pot_src = np.zeros(n_src, dtype=np.float64)
-            r_trg = np.empty((self.dim, 0), dtype=np.float64, order="F")
+            r_trg = np.empty(0, dtype=np.float64)
             pot_trg = np.empty(0, dtype=np.float64)
             res = self._pdmk(
-                comm, params, n_src, src_f, chg, None, 0, r_trg, pot_src, pot_trg
+                comm, params, n_src, r_src_c, chg, None, 0, r_trg, pot_src, pot_trg
             )
             if res is None:
                 pot = pot_src
@@ -479,13 +497,16 @@ class PyDMKParticleSolver:
         return pot
 
     def _calibrate_backend_scale(self) -> float:
+        # Keep both probe points strictly inside [0, 1)^dim (as required by
+        # Flatiron's official dmk.pdmk binding) and away from r = 1 where
+        # 2D Laplace -log(r)/(2*pi) vanishes.
         r_probe = (
-            1.0 / max(self.lam, 1.0)
+            min(0.5, 0.5 / max(self.lam, 1.0))
             if self.kernel_name == "yukawa" and self.lam is not None
-            else 2.0
+            else 0.5
         )
-        pts = np.zeros((self.dim, 2), dtype=np.float64, order="F")
-        pts[0, 1] = r_probe
+        pts = np.full((self.dim, 2), 0.25, dtype=np.float64, order="F")
+        pts[0, 1] = 0.25 + r_probe
         dx = np.zeros((self.dim, 1), dtype=np.float64)
         dx[0, 0] = r_probe
         out = self._call_pdmk(pts, np.array([1.0, 0.0], dtype=np.float64))

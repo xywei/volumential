@@ -333,13 +333,15 @@ directly from Flatiron Institute's CPU point-particle libraries:
 
 - **{class}`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`**
   ({func}`~volumential.wranglers.flatiron_fmm.make_flatiron_fmm_solver`):
-  wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`, `stfmm2d`) and `fmm3dpy` (`lfmm3d`,
-  `hfmm3d`, `stfmm3d`) — plus 2D Biharmonic via an explicit `backend=` callable
-  (upstream `fmm2dpy.bhfmm2d` expects 2-channel `(2, N)` complex inputs rather
-  than 1D scalar charges) — to compute the punctured point-quadrature potential
-  and applies a **single fused Loopy canonical-orbit List 1 pass**
-  (`M_vol - M_pt_quad`) to replace all List 1 point interactions with
-  Volumential's singular volume quadrature. Also provides
+  wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`) and `fmm3dpy` (`lfmm3d`, `hfmm3d`,
+  `stfmm3d`) to compute the punctured point-quadrature potential and applies a
+  **single fused Loopy canonical-orbit List 1 pass** (`M_vol - M_pt_quad`) to
+  replace all List 1 point interactions with Volumential's singular volume
+  quadrature. For 2D Stokes, the PyPI `fmm2dpy` wheel does not export
+  `stfmm2d`, so pass an explicit `backend=` callable (or a source build of
+  `fmm2dpy` that exposes `stfmm2d`). Likewise, 2D Biharmonic requires an
+  explicit `backend=` callable (upstream `fmm2dpy.bhfmm2d` expects 2-channel
+  `(2, N)` complex inputs rather than 1D scalar charges). Also provides
   {func}`~volumential.wranglers.flatiron_fmm.make_finufft_smooth_backend` as a
   standalone `finufft` periodic spectral convolution building block (not a
   drop-in free-space `FlatironFMMVolumeSolver` backend).

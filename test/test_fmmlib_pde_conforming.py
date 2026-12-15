@@ -927,13 +927,34 @@ def test_fmmlib_pde_conforming_activation_and_fallbacks(fp64_queue, tmp_path):
     )
     assert w_fake._pde_conforming_engine is None
 
-    # Verify _AnalyticFMMLibTreeIndep supports *formmp_imany (needed by newer boxtree in CI)
+    # Verify _AnalyticFMMLibTreeIndep supports *formmp_imany vs explicitly serial single-box P2M
     formmp_imany = ti.get_routine("%ddformmp", suffix="_imany")
+    formmp_serial = ti.get_routine("%ddformmp")
     htrav = w_off.traversal
     sw_tree = w_off.reorder_sources(np.ones(pts_np.shape[1], dtype=np.complex128))
-    mp_single, _ = w_off.form_multipoles(
-        htrav.level_start_source_box_nrs, htrav.source_boxes, [sw_tree]
-    )
+    mp_single = w_off.multipole_expansion_zeros()
+    all_src = w_off._get_single_sources_array()
+    all_ctr = w_off._get_single_box_centers_array()
+    for lev in range(w_off.tree.nlevels):
+        s0, s1 = int(htrav.level_start_source_box_nrs[lev]), int(htrav.level_start_source_box_nrs[lev + 1])
+        if s0 == s1:
+            continue
+        lev_start, mp_view = w_off.multipole_expansions_view(mp_single, lev)
+        for bid in np.asarray(htrav.source_boxes[s0:s1]):
+            cnt = int(w_off.tree.box_source_counts_nonchild[bid])
+            if cnt == 0:
+                continue
+            b0 = int(w_off.tree.box_source_starts[bid])
+            ier, mp_box = formmp_serial(
+                rscale=w_off.level_to_rscale(lev),
+                source=np.asfortranarray(all_src[:, b0 : b0 + cnt]),
+                center=all_ctr[:, bid],
+                charge=np.ascontiguousarray(sw_tree[b0 : b0 + cnt], dtype=np.complex128),
+                nterms=w_off.level_orders[lev],
+                **w_off.kernel_kwargs,
+            )
+            assert int(ier) == 0
+            mp_view[int(bid) - int(lev_start)] = np.asarray(mp_box).T
     mp_batched = w_off._form_multipoles_batched(
         formmp_imany, htrav.level_start_source_box_nrs, htrav.source_boxes, [sw_tree]
     )
@@ -1024,6 +1045,17 @@ def test_fmmlib_pde_conforming_eval_direct_is_lazy_without_pyfmmlib(
     assert w_lazy._pde_conforming_engine is not None
     assert probe_calls == []
 
+    # Spy on modal eval_direct to prove both standalone and list1_only calls reach it
+    modal_direct_calls = 0
+    orig_eval_direct = w_lazy._pde_conforming_engine.eval_direct
+
+    def _spy_eval_direct(*args, **kwargs):
+        nonlocal modal_direct_calls
+        modal_direct_calls += 1
+        return orig_eval_direct(*args, **kwargs)
+
+    w_lazy._pde_conforming_engine.eval_direct = _spy_eval_direct
+
     htrav = w_lazy.traversal
     f_tree = w_lazy.reorder_sources(f_np.astype(np.complex128))
     l1_lazy, _ = w_lazy.eval_direct(
@@ -1038,13 +1070,31 @@ def test_fmmlib_pde_conforming_eval_direct_is_lazy_without_pyfmmlib(
         htrav.neighbor_source_boxes_lists,
         f_tree,
     )
+    assert modal_direct_calls == 1
     assert probe_calls == []
     assert np.linalg.norm(l1_lazy - l1_ref) / np.linalg.norm(l1_ref) < 5e-3
 
-    # Full driver list1_only=True must also avoid P2M/L2P probes
+    # Full driver list1_only=True must also reach modal List 1 without P2M/L2P probes
     res_l1 = drive_volume_fmm(trav, w_lazy, f_np * w_np, f_np, list1_only=True)
+    assert modal_direct_calls == 2
     assert probe_calls == []
     assert res_l1.shape == f_np.shape
+
+    # Non-canonical far-field weights during a full solve must NOT corrupt List 1's bare density
+    w_nc_ref = _MockFMMLibWrangler(
+        ti_ref, fp64_queue, tree, nft, np.complex128, l2o, 4,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+        traversal=trav, pde_conforming=False,
+    )
+    w_nc_pde = _MockFMMLibWrangler(
+        ti_ref, fp64_queue, tree, nft, np.complex128, l2o, 4,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+        traversal=trav, pde_conforming=True,
+    )
+    noncanon_sw = 2.0 * f_np * w_np
+    u_nc_ref = drive_volume_fmm(trav, w_nc_ref, noncanon_sw, f_np)
+    u_nc_pde = drive_volume_fmm(trav, w_nc_pde, noncanon_sw, f_np)
+    assert np.linalg.norm(u_nc_pde - u_nc_ref) / np.linalg.norm(u_nc_ref) < 5e-3
 
 
 # ---------------------------------------------------------------------------
