@@ -275,19 +275,27 @@ CPU classes never belong in one table whatever produced them.
 
 For 2D and 3D Laplace, Helmholtz, and Yukawa problems (including single- and
 multi-kernel axis target/source derivatives) using sumpy's
-`LinearPDEConformingVolumeTaylor` expansions,
-{class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler`
-enables `pde_conforming="auto"` **by default** whenever `quad_order >= 3` and
-`list1_backend == "auto"`. You can also pass `True`, `False`, or a
+`LinearPDEConformingVolumeTaylor` expansions, both
+{class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler` and
+{class}`~volumential.wranglers.fmmlib_backend.FPNDFMMLibExpansionWrangler`
+(2D/3D Laplace and Helmholtz, including scalar potentials and
+`AxisTargetDerivative` / `ifgrad=True`) enable `pde_conforming="auto"` **by
+default** whenever `quad_order >= 3` and `list1_backend == "auto"`. You can
+also pass `True`, `False`, or a
 {class}`~volumential.wranglers.pde_conforming.PDEConformingConfig` / dict:
 
 ```python
-from volumential.wranglers import FPNDSumpyExpansionWrangler, PDEConformingConfig
+from volumential.wranglers import (
+    FPNDFMMLibExpansionWrangler,
+    FPNDSumpyExpansionWrangler,
+    PDEConformingConfig,
+)
 
 # Enabled automatically by default ("auto"): conforming H_p targets, exact
 # parity-blocked P2M/L2P (truncate_l2p=False), and oblique muted-bubble
 # elimination on the full q^d source space.
 wrangler = FPNDSumpyExpansionWrangler(...)
+fmmlib_wrangler = FPNDFMMLibExpansionWrangler(...)
 
 # Opt-in l2-ball source compression for extra List 1 throughput and smaller tables
 # on smooth isotropic fields.
@@ -296,22 +304,49 @@ wrangler_l2 = FPNDSumpyExpansionWrangler(
     pde_conforming=PDEConformingConfig(source_truncation="euclidean"),
 )
 
-# Disable to use the uncompressed table + Sumpy P2M/L2P path explicitly.
+# Disable to use the uncompressed table + standard P2M/L2P path explicitly.
 wrangler_plain = FPNDSumpyExpansionWrangler(..., pde_conforming=False)
 ```
 
 When active, P2M uses a separable $O(q^{d+1})$ Chebyshev transform and
-$2^d$-way parity-blocked matvec, List 1 subtracts an online local
-particular solution $u_p$ (evaluated via a parity-blocked Neumann series for
-Helmholtz/Yukawa and differentiated analytically for derivative targets) and
-projects active cases onto sumpy's exact PDE-conforming basis $\mathcal{H}_{p}$,
-and L2P fuses directly into the same accumulator (via zero-flop addition for
-undifferentiated targets or a tiny parity-blocked derivative map $D_k$ for
-target derivatives) with a single octant-folded parity decode back to the
-$q^d$ nodes. Unsupported kernels (such as Biharmonic or directional source
-derivatives), coarse high-frequency boxes exceeding the local Neumann radius,
-partial boxes, and non-PDE-conforming expansions automatically fall back to the
-standard path.
+sparse parity-blocked matvec (probing FMMLib's `formmp` routine once per order
+for Laplace or per active source level for Helmholtz), List 1 subtracts an
+online local particular solution $u_p$ (evaluated via a parity-blocked Neumann
+series for Helmholtz/Yukawa and differentiated analytically for derivative
+targets) and projects active cases onto sumpy's exact PDE-conforming basis
+$\mathcal{H}_{p}$, and L2P fuses directly into the same accumulator (via
+zero-flop addition for undifferentiated Sumpy targets, a parity-blocked
+derivative map $D_k$ for Sumpy derivatives, or modal projection
+$D_k = P_{\mathcal{H}} V_{\mathrm{loc}, k}$ with exact octant-folded tail for
+FMMLib's spherical/cylindrical local expansions) with a single octant-folded
+parity decode back to the $q^d$ nodes. Unsupported kernels (such as Biharmonic
+or directional source derivatives), coarse high-frequency boxes exceeding the
+local Neumann radius, partial boxes, and non-PDE-conforming expansions
+automatically fall back to the standard path.
+
+## Flatiron `fmm2dpy` / `fmm3dpy` and `pydmk` bridges
+
+Install the optional `flatiron` extra (`pip install "volumential[flatiron]"`) to
+drive Volumential's singular volume near-field tables directly from Flatiron
+Institute's CPU point-particle libraries:
+
+- **{class}`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`**
+  ({func}`~volumential.wranglers.flatiron_fmm.make_flatiron_fmm_solver`):
+  wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`, `stfmm2d`, `bfmm2d`/`bhfmm2d`) and
+  `fmm3dpy` (`lfmm3d`, `hfmm3d`, `stfmm3d`) to compute the punctured
+  point-quadrature potential and applies a **single fused Loopy canonical-orbit
+  List 1 pass** (`M_vol - M_pt_quad`) to replace all List 1 point interactions
+  with Volumential's singular volume quadrature. Also provides
+  {func}`~volumential.wranglers.flatiron_fmm.make_finufft_smooth_backend` for
+  optional `finufft` spectral convolutions.
+- **{class}`~volumential.dmk.pydmk_backend.PyDMKParticleSolver`** and
+  **{class}`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver`**
+  ({func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver`,
+  {func}`~volumential.dmk.pydmk_backend.compare_with_pydmk`): wrap Flatiron's
+  `pydmk` (`pdmk`/`bdmk`) for 2D/3D Laplace, Yukawa, and square-root Laplace
+  both as a direct benchmark reference for Volumential's device-resident Loopy
+  {class}`~volumential.dmk.solver.DMKBoxTreeSolver` and as a List-1-corrected
+  volume solver sharing the same fused Loopy List 1 engine.
 
 ## Related
 

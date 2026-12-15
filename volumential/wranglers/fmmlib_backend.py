@@ -7,6 +7,7 @@ the Laplace and Helmholtz kernels that pyfmmlib supports.
 """
 
 from collections import OrderedDict
+import logging
 
 import numpy as np
 
@@ -42,6 +43,8 @@ from volumential.wranglers.table_data import (
     validate_near_field_tables,
 )
 from volumential.wranglers.timing import SumpyTimingFuture
+
+logger = logging.getLogger(__name__)
 
 
 class FPNDFMMLibTreeIndependentDataForWrangler(
@@ -203,6 +206,16 @@ class FPNDFMMLibExpansionWrangler(
     ``ceil(list4_upsampling * quad_order)`` Gauss nodes per axis, ``1`` gives
     point quadrature at their own nodes, and the default is 1.5 in 2-D and 1
     in 3-D.
+
+    ``pde_conforming`` controls PDE-conforming and modal-compressed leaf
+    acceleration (:class:`~volumential.wranglers.fmmlib_pde_conforming.FMMLibPDEConformingEngine`)
+    for 2-D/3-D Laplace and Helmholtz potentials (including scalar potentials
+    and ``AxisTargetDerivative`` / ``ifgrad=True`` outputs). Defaults to
+    ``"auto"``, enabling acceleration automatically whenever
+    ``quad_order >= 3`` and ``list1_backend == "auto"``. Pass ``True`` to force
+    activation on compatible wranglers, ``False`` to disable, or a
+    :class:`~volumential.wranglers.pde_conforming.PDEConformingConfig` / dict.
+    Incompatible configurations fall back cleanly to the standard FMMLib path.
     """
 
     # {{{ constructor
@@ -223,6 +236,7 @@ class FPNDFMMLibExpansionWrangler(
         list1_extra_kwargs=None,
         *args,
         list4_upsampling=None,
+        pde_conforming="auto",
         **kwargs,
     ):
         self.tree_indep = tree_indep
@@ -377,6 +391,58 @@ class FPNDFMMLibExpansionWrangler(
             rotation_data=rotation_data,
         )
 
+        from volumential.wranglers.fmmlib_pde_conforming import (
+            FMMLibPDEConformingEngine,
+        )
+        from volumential.wranglers.pde_conforming import (
+            normalize_pde_conforming_config,
+        )
+
+        self._pde_conforming_auto = pde_conforming == "auto"
+        if self._pde_conforming_auto:
+            list1_backend = self.list1_extra_kwargs.get("list1_backend", "auto")
+            self.pde_conforming = (
+                normalize_pde_conforming_config(True)
+                if list1_backend == "auto" and int(self.quad_order) >= 3
+                else None
+            )
+        else:
+            self.pde_conforming = normalize_pde_conforming_config(pde_conforming)
+        self._pde_conforming_engine: FMMLibPDEConformingEngine | None = None
+        self._pde_defer_list1_decode = False
+        self._pde_driver_pass_active = False
+        if self.pde_conforming is not None:
+            ok, reason = FMMLibPDEConformingEngine.check_compatibility(self)
+            if ok:
+                self._pde_conforming_engine = FMMLibPDEConformingEngine(
+                    self, self.pde_conforming
+                )
+            elif not self._pde_conforming_auto:
+                logger.info(
+                    "pde_conforming requested on FMMLib wrangler but falling back "
+                    "to standard path: %s",
+                    reason,
+                )
+
+    def _pde_conforming_active(self) -> bool:
+        """Return whether the FMMLib PDE-conforming leaf engine is active."""
+        if self._pde_conforming_engine is None:
+            return False
+        if (
+            self._pde_conforming_auto
+            and self.list1_extra_kwargs.get("list1_backend", "auto") != "auto"
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _matches_traversal_array(arr, ref) -> bool:
+        if arr is ref:
+            return True
+        arr_np = np.asarray(arr)
+        ref_np = np.asarray(ref)
+        return arr_np.shape == ref_np.shape and bool(np.array_equal(arr_np, ref_np))
+
     # }}} End constructor
 
     # {{{ scale factor for fmmlib
@@ -431,11 +497,22 @@ class FPNDFMMLibExpansionWrangler(
 
     def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
         """Return *potentials*, given in tree order, in user target order."""
+        if isinstance(potentials, np.ndarray) and potentials.dtype == object:
+            return obj_array_1d([
+                FMMLibExpansionWrangler.reorder_potentials(self, comp)
+                for comp in potentials
+            ])
         return FMMLibExpansionWrangler.reorder_potentials(self, potentials)
 
     def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
-        # return potentials
         """Apply pyfmmlib's global scaling to the reordered *potentials*."""
+        if isinstance(potentials, np.ndarray) and potentials.dtype == object:
+            return obj_array_1d([
+                FMMLibExpansionWrangler.finalize_potentials(
+                    self, self._fmmlib_actx, comp
+                )
+                for comp in potentials
+            ])
         return FMMLibExpansionWrangler.finalize_potentials(
             self, self._fmmlib_actx, potentials
         )
@@ -450,7 +527,21 @@ class FPNDFMMLibExpansionWrangler(
         source_boxes: BoxIndexArray,
         src_weights: FMMArray,
     ) -> StageResult:
-        """P2M, through the batched pyfmmlib entry point where it is available."""
+        """P2M, through PDE-conforming modal P2M or the batched pyfmmlib path."""
+        if (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and self._matches_traversal_array(
+                level_start_source_box_nrs,
+                self.traversal.level_start_source_box_nrs,
+            )
+            and self._matches_traversal_array(
+                source_boxes, self.traversal.source_boxes
+            )
+        ):
+            return self._pde_conforming_engine.form_multipoles(
+                level_start_source_box_nrs, source_boxes, src_weights
+            )
         formmp_imany = self._get_batched_formmp_routine()
         if formmp_imany is not None:
             result = self._form_multipoles_batched(
@@ -557,7 +648,25 @@ class FPNDFMMLibExpansionWrangler(
         neighbor_source_boxes_lists: BoxIndexArray,
         mode_coefs: FMMArray,
     ) -> StageResult:
-        """Near-field stage: one table-based pass per target kernel."""
+        """Near-field stage: PDE-conforming compressed List 1 or table-based pass."""
+        if (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and self._matches_traversal_array(
+                target_boxes, self.traversal.target_boxes
+            )
+            and self._matches_traversal_array(
+                neighbor_source_boxes_starts,
+                self.traversal.neighbor_source_boxes_starts,
+            )
+            and self._matches_traversal_array(
+                neighbor_source_boxes_lists,
+                self.traversal.neighbor_source_boxes_lists,
+            )
+        ):
+            return self._pde_conforming_engine.eval_direct(
+                mode_coefs, defer_decode=bool(self._pde_defer_list1_decode)
+            )
         pot = self.output_zeros()
         if pot.dtype != object:
             pot = obj_array_1d(
@@ -719,7 +828,21 @@ class FPNDFMMLibExpansionWrangler(
         target_boxes: BoxIndexArray,
         local_exps: FMMArray,
     ) -> StageResult:
-        """L2P, through the batched GEMM path when the level layout allows it."""
+        """L2P, through PDE-conforming modal L2P or the batched GEMM path."""
+        if (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and self._matches_traversal_array(
+                level_start_target_box_nrs,
+                self.traversal.level_start_target_box_nrs,
+            )
+            and self._matches_traversal_array(
+                target_boxes, self.traversal.target_boxes
+            )
+        ):
+            return self._pde_conforming_engine.eval_locals(
+                level_start_target_box_nrs, target_boxes, local_exps
+            )
         if self._gemm_l2p_supported():
             result = self._eval_locals_gemm(level_start_target_box_nrs, target_boxes, local_exps)
         else:

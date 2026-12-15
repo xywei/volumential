@@ -86,9 +86,15 @@ Module map
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
     :math:`\ell_2` source compression for 2D/3D Laplace, Helmholtz, and Yukawa
     Sumpy wranglers (including axis target/source derivatives).
-  * :mod:`volumential.wranglers.fmmlib_backend` and
-    :mod:`volumential.wranglers.fmmlib_batched` — :mod:`pyfmmlib` CPU far-field
-    backend with batched stage execution.
+  * :mod:`volumential.wranglers.fmmlib_backend`,
+    :mod:`volumential.wranglers.fmmlib_batched`, and
+    :mod:`volumential.wranglers.fmmlib_pde_conforming` — :mod:`pyfmmlib` CPU
+    far-field backend with batched stage execution and PDE-conforming leaf
+    acceleration.
+  * :mod:`volumential.wranglers.flatiron_fmm` — Flatiron ``fmm2dpy`` /
+    ``fmm3dpy`` volume-FMM bridge (:class:`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`)
+    using a single fused Loopy canonical-orbit List 1 correction pass, plus an
+    optional ``finufft`` spectral convolution hook.
   * :mod:`volumential.wranglers.list1_gemm` — portable device-resident Loopy
     canonical-orbit List 1 evaluator with CPU and GPU transforms (default when
     ``list1_backend="auto"``).
@@ -132,6 +138,11 @@ Module map
     :class:`~volumential.dmk.volume_list1.VolumeDMKList1Evaluator` and
     :func:`~volumential.dmk.volume_list1.make_volume_dmk_solver` bridging
     precomputed List 1 near-field tables into DMK volume potentials.
+  * :mod:`volumential.dmk.pydmk_backend` — optional Flatiron ``pydmk``
+    particle/volume DMK backend and benchmark reference
+    (:class:`~volumential.dmk.pydmk_backend.PyDMKParticleSolver`,
+    :class:`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver`,
+    :func:`~volumential.dmk.pydmk_backend.compare_with_pydmk`).
   * :mod:`volumential.dmk.box_dmk` — table-free Box-DMK
     (:class:`~volumential.dmk.box_dmk.BoxDMKLocalEvaluator`,
     :func:`~volumential.dmk.box_dmk.make_box_dmk_solver`) combining exact 1D
