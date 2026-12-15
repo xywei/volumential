@@ -24,20 +24,17 @@ from volumential.dmk import (
     make_volume_dmk_solver,
     select_dmk_parameters,
 )
+from volumential.dmk.pydmk_backend import _load_pydmk_routine
 from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 from volumential.nearfield_potential_table import DuffyBuildConfig
 from volumential.table_manager import NearFieldInteractionTableManager
 
 
 try:
-    import pydmk as _pydmk  # noqa: F401
+    _load_pydmk_routine("pdmk")
     _HAS_PYDMK = True
 except ImportError:
-    try:
-        import dmk as _dmk  # noqa: F401
-        _HAS_PYDMK = True
-    except ImportError:
-        _HAS_PYDMK = False
+    _HAS_PYDMK = False
 
 
 # ---------------------------------------------------------------------------
@@ -161,8 +158,151 @@ def test_pydmk_bdmk_hook_and_validation(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _block_pydmk)
-    with pytest.raises(ImportError, match="volumential\\[flatiron\\]"):
+    with pytest.raises(ImportError, match="flatironinstitute/dmk"):
         PyDMKParticleSolver("laplace", dim=3)
+
+
+def test_pydmk_official_10arg_dmk_signature_and_iperiod():
+    """Exercise official Flatiron dmk 1.0.0 10-arg pdmk signature (#4) & iperiod (#5)."""
+    seen_calls: list[dict] = []
+
+    def _official_pdmk(
+        comm, params, n_src, r_src, charge, normal, n_trg, r_trg, pot_src, pot_trg
+    ):
+        _ = comm, normal, n_trg, r_trg, pot_trg
+        assert r_src.shape[1] == n_src
+        assert charge.shape == (n_src,)
+        assert pot_src.shape == (n_src,)
+        seen_calls.append({
+            "dim": params.n_dim,
+            "kernel": params.kernel,
+            "fparam": params.fparam,
+            "iperiod": params.iperiod,
+            "n_src": n_src,
+        })
+        out = _mock_pdmk(
+            sources=r_src,
+            charges=charge,
+            ikernel=params.kernel,
+            eps=params.eps,
+            beta=params.fparam,
+            iperiod=params.iperiod,
+        ).pot
+        pot_src[:] = out
+        return 0
+
+    # Test Laplace, Yukawa, and sqrt_laplace through the 10-argument signature
+    for knl, dim, lam in [("laplace", 2, None), ("yukawa", 3, 1.7), ("sqrt_laplace", 2, None)]:
+        solver = PyDMKParticleSolver(
+            knl, dim=dim, lam=lam, eps=1e-10, backend=_official_pdmk
+        )
+        rng = np.random.default_rng(7 + dim)
+        pts = rng.uniform(-0.8, 0.8, size=(dim, 12))
+        chg = rng.standard_normal(12)
+        got = solver.evaluate(pts, chg)
+        ref = PyDMKParticleSolver(
+            knl, dim=dim, lam=lam, eps=1e-10, backend=_mock_pdmk
+        ).evaluate(pts, chg)
+        np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-14)
+    assert any(c["kernel"] == 0 and c["fparam"] == 1.7 for c in seen_calls)
+
+    # Nonzero status code from official 10-arg signature raises RuntimeError
+    def _official_pdmk_fail(
+        comm, params, n_src, r_src, charge, normal, n_trg, r_trg, pot_src, pot_trg
+    ):
+        _ = comm, params, n_src, r_src, charge, normal, n_trg, r_trg, pot_src, pot_trg
+        return 2
+
+    with pytest.raises(RuntimeError, match="nonzero status 2"):
+        PyDMKParticleSolver("laplace", dim=2, backend=_official_pdmk_fail)
+
+    # Positional retry must preserve iperiod when supported and reject nonzero iperiod otherwise (#5)
+    seen_iperiod: list[int] = []
+
+    def _positional_with_iperiod(sources, charges, *, ikernel, eps, iperiod=0, beta=None):
+        seen_iperiod.append(iperiod)
+        return _mock_pdmk(
+            sources=sources, charges=charges, ikernel=ikernel, eps=eps, beta=beta
+        ).pot
+
+    ps_per = PyDMKParticleSolver(
+        "laplace", dim=2, iperiod=1, backend=_positional_with_iperiod
+    )
+    assert ps_per.backend_scale == pytest.approx(-1.0 / (2.0 * np.pi), rel=1e-13)
+    assert seen_iperiod and all(v == 1 for v in seen_iperiod)
+
+    def _positional_no_iperiod(sources, charges, *, ikernel, eps, beta=None):
+        return _mock_pdmk(
+            sources=sources, charges=charges, ikernel=ikernel, eps=eps, beta=beta
+        ).pot
+
+    # iperiod=0 succeeds via positional retry
+    ps_free = PyDMKParticleSolver(
+        "laplace", dim=2, iperiod=0, backend=_positional_no_iperiod
+    )
+    assert ps_free.backend_scale == pytest.approx(-1.0 / (2.0 * np.pi), rel=1e-13)
+
+    # iperiod=1 must NOT silently fall back to free-space mode
+    with pytest.raises(ValueError, match="does not accept 'iperiod'"):
+        PyDMKParticleSolver(
+            "laplace", dim=2, iperiod=1, backend=_positional_no_iperiod
+        )
+
+
+def test_pydmk_volume_table_provenance_and_weights_validation(fp64_queue, tmp_path):
+    """Reject mismatched Yukawa lam (#6) and non-canonical explicit weights (#7)."""
+    pts_np, w_np, tree, trav = _build_mesh(fp64_queue, dim=2, q=3, level=2)
+    leaf_lev = int(np.max(tree.box_levels.get(fp64_queue)))
+    tm = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_pydmk_val.sqlite"), root_extent=2.0, queue=fp64_queue
+    )
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=10, radial_quad_order=21
+    )
+    tbl_yuk_16, _ = tm.get_table(
+        2,
+        "Yukawa",
+        3,
+        sumpy_knl=sk.YukawaKernel(2),
+        source_box_level=leaf_lev,
+        lam=1.6,
+        queue=fp64_queue,
+        build_config=cfg,
+    )
+    tbl_lap, _ = tm.get_table(2, "Laplace", 3, queue=fp64_queue, build_config=cfg)
+
+    # Mismatched Yukawa lam rejected (#6)
+    with pytest.raises(ValueError, match="parameter lam="):
+        PyDMKVolumeSolver(
+            fp64_queue,
+            tree,
+            trav,
+            YukawaDMKKernel(2, lam=2.4),
+            tbl_yuk_16,
+            backend=_mock_pdmk,
+        )
+
+    # Mismatched kernel family rejected (#6)
+    with pytest.raises(ValueError, match="kernel family"):
+        PyDMKVolumeSolver(
+            fp64_queue,
+            tree,
+            trav,
+            YukawaDMKKernel(2, lam=1.6),
+            tbl_lap,
+            backend=_mock_pdmk,
+        )
+
+    # Canonical explicit weights accepted; non-canonical weights rejected (#7)
+    vol = PyDMKVolumeSolver(
+        fp64_queue, tree, trav, LaplaceDMKKernel(2), tbl_lap, backend=_mock_pdmk
+    )
+    f_test = np.ones(pts_np.shape[1], dtype=np.float64)
+    u_default = vol.evaluate(f_test)
+    u_explicit = vol.evaluate(f_test, weights=w_np)
+    np.testing.assert_allclose(u_explicit, u_default, rtol=1e-14, atol=1e-14)
+    with pytest.raises(ValueError, match="canonical leaf Gauss-Legendre"):
+        vol.evaluate(f_test, weights=w_np * 0.9)
 
 
 # ---------------------------------------------------------------------------

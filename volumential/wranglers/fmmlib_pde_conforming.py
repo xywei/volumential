@@ -100,7 +100,7 @@ def _fold_general_to_octant_matrix(
     parity sectors ``(n_par * n_oct, n_in)`` via the exact :math:`2^d`
     Walsh--Hadamard reflection transform.
 
-    Unlike :func:`_fold_modal_to_octant_matrix`, this helper makes no
+    Unlike ``_fold_modal_to_octant_matrix``, this helper makes no
     assumption that each input column belongs to a single Cartesian parity
     sector, so it handles complex spherical/cylindrical FMMLib expansions
     (such as :math:`(x + iy)^n` or :math:`r^n Y_n^m`) identically.
@@ -193,6 +193,8 @@ class FMMLibPDEConformingEngine:
             cl_tools.ImmediateAllocator(wrangler.queue)
         )
         self._setup_done = False
+        self._p2m_setup_done = False
+        self._l2p_setup_done = False
         self._pending_h_accum: list[cla.Array] | None = None
         self._cached_src_raw: cla.Array | None = None
         self._cached_src_act: cla.Array | None = None
@@ -313,6 +315,22 @@ class FMMLibPDEConformingEngine:
                     f"List 1 scaling power {scaling_info[0]} does not match "
                     f"expected {2 - pk.total_deriv_order} for {out_knl!r}",
                 )
+            if policy.mode in ("custom_single_table", "fixed_single_table"):
+                tbl_ext = float(tbl0.source_box_extent)
+                box_levels_chk = np.asarray(host_tree.box_levels)
+                active_mask_chk = counts == n_q
+                if np.any(active_mask_chk):
+                    active_levs_chk = np.unique(
+                        box_levels_chk[: len(counts)][active_mask_chk]
+                    )
+                    for lv in active_levs_chk.tolist():
+                        b_lv = float(host_tree.root_extent) * (0.5 ** int(lv))
+                        if abs(b_lv - tbl_ext) > 1e-12 * max(tbl_ext, 1.0):
+                            return (
+                                False,
+                                f"List 1 {policy.mode} table extent {tbl_ext} does not "
+                                f"match active leaf box extent {b_lv} on level {lv}",
+                            )
 
         return True, "ok"
 
@@ -837,64 +855,13 @@ class FMMLibPDEConformingEngine:
                     )
                     S_up_lev_by_alpha[(lv, d_alpha)] = (S_act, S_raw)
 
-        # Probe FMMLib P2M per active source level (reusing unit probe for Laplace when verified)
+        # Defer FMMLib P2M/L2P probing to _ensure_p2m_setup() / _ensure_l2p_setup()
+        # so eval_direct / list1_only never invokes pyfmmlib routines.
         self._p2m_by_lev: dict[int, tuple[_ParitySparseMatrixDev, cla.Array | None]] = {}
-        unit_p2m_cache: dict[int, tuple[np.ndarray, _ParitySparseMatrixDev, np.ndarray]] = {}
-        for lv in active_src_levels:
-            ord_lv = int(w.level_orders[lv])
-            b_l = float(host_tree.root_extent) * (0.5**lv)
-            rs_l = float(w.level_to_rscale(lv))
-            if is_homogeneous:
-                if ord_lv not in unit_p2m_cache:
-                    M_unit = self._probe_fmmlib_formmp(
-                        pts_c_unit, w_c_unit, V_src, 1.0, 1.0, ord_lv
-                    )
-                    mp_degs = _fmmlib_expansion_degrees(dim, w.tree_indep.eqn_letter, ord_lv)
-                    unit_p2m_cache[ord_lv] = (
-                        M_unit,
-                        _pack_parity_matrix(queue, M_unit.astype(dtype)),
-                        mp_degs,
-                    )
-                M_unit, pmat_unit, mp_degs = unit_p2m_cache[ord_lv]
-                out_sc = self._verify_laplace_p2m_scaling(
-                    M_unit, mp_degs, pts_c_unit, w_c_unit, V_src, b_l, rs_l, ord_lv
-                )
-                if out_sc is not None:
-                    self._p2m_by_lev[lv] = (
-                        pmat_unit,
-                        cla.to_device(queue, out_sc.astype(dtype)),
-                    )
-                    continue
-            M_lv = self._probe_fmmlib_formmp(pts_c_unit, w_c_unit, V_src, b_l, rs_l, ord_lv)
-            self._p2m_by_lev[lv] = (_pack_parity_matrix(queue, M_lv.astype(dtype)), None)
 
-        # Probe FMMLib L2P (taeval) across all active target levels
-        tgt_deriv_orders = [pk.tgt_deriv_order for pk in parsed_tgts]
-        unit_l2p_probe_cache: dict[int, tuple[list[np.ndarray], np.ndarray]] = {}
-        l2p_mats_by_lev: dict[int, tuple[list[np.ndarray], list[np.ndarray] | None]] = {}
-        for lv in active_tgt_levels:
-            ord_lv = int(w.level_orders[lv])
-            b_l = float(host_tree.root_extent) * (0.5**lv)
-            rs_l = float(w.level_to_rscale(lv))
-            if is_homogeneous:
-                if ord_lv not in unit_l2p_probe_cache:
-                    V_unit_list = self._probe_fmmlib_taeval(pts_c_unit, 1.0, 1.0, ord_lv)
-                    loc_degs = _fmmlib_expansion_degrees(dim, w.tree_indep.eqn_letter, ord_lv)
-                    unit_l2p_probe_cache[ord_lv] = (V_unit_list, loc_degs)
-                V_unit_list, loc_degs = unit_l2p_probe_cache[ord_lv]
-                scales_list = self._verify_laplace_l2p_scaling(
-                    V_unit_list, loc_degs, pts_c_unit, b_l, rs_l, ord_lv, tgt_deriv_orders
-                )
-                if scales_list is not None:
-                    l2p_mats_by_lev[lv] = (V_unit_list, scales_list)
-                    continue
-            V_lv_list = self._probe_fmmlib_taeval(pts_c_unit, b_l, rs_l, ord_lv)
-            l2p_mats_by_lev[lv] = (V_lv_list, None)
-
-        # Precompute compressed List 1, S_up, and L2P operators for EVERY target kernel
+        # Precompute compressed List 1 and S_up operators for EVERY target kernel
         target_states: list[_FMMLibTargetState] = []
         total_table_bytes = 0
-        unit_l2p_pmat_cache: dict[tuple[int, int], tuple[_ParitySparseMatrixDev, _ParitySparseMatrixDev | None]] = {}
 
         for k_idx, (pk, (tables, orbit_data, _policy, plan, _is_per_lev)) in enumerate(
             zip(parsed_tgts, per_knl_raw, strict=True)
@@ -1026,46 +993,7 @@ class FMMLibPDEConformingEngine:
                     queue, plan.disp_source_factor_dev.get(queue=queue).astype(dtype)
                 )
 
-            # Build modal L2P projection D_k = P_H @ V_loc_k + optional exact octant tail
-            l2p_by_lev: dict[int, dict[str, Any]] = {}
-            for lv in active_tgt_levels:
-                ord_lv = int(w.level_orders[lv])
-                V_list, scales_list = l2p_mats_by_lev[lv]
-                V_loc_k = V_list[k_idx]
-                use_unit_cache = scales_list is not None and is_homogeneous
-                P_H_use = P_H_base_unit if is_homogeneous else P_H_base_by_lev[lv]
-                V_H_use = V_H_base_unit if is_homogeneous else V_H_base_by_lev[lv]
-                assert P_H_use is not None and V_H_use is not None
-
-                if use_unit_cache and (k_idx, ord_lv) in unit_l2p_pmat_cache:
-                    D_pmat, tail_oct_pmat = unit_l2p_pmat_cache[(k_idx, ord_lv)]
-                else:
-                    D_k = (P_H_use @ V_loc_k).astype(dtype, copy=False)
-                    D_pmat = _pack_parity_matrix(queue, D_k)
-                    tail_oct_pmat = None
-                    if not cfg.truncate_l2p:
-                        M_rem = V_loc_k - V_H_use @ D_k
-                        max_v = max(float(np.max(np.abs(V_loc_k))) if V_loc_k.size else 1.0, 1.0)
-                        if M_rem.size and float(np.max(np.abs(M_rem))) > 1e-14 * max_v:
-                            M_rem_oct = _fold_general_to_octant_matrix(M_rem, oct_meta)
-                            tail_oct_pmat = _pack_parity_matrix(
-                                queue, M_rem_oct.astype(dtype)
-                            )
-                    if use_unit_cache:
-                        unit_l2p_pmat_cache[(k_idx, ord_lv)] = (D_pmat, tail_oct_pmat)
-
-                in_scale_dev = (
-                    cla.to_device(queue, scales_list[k_idx].astype(dtype))
-                    if scales_list is not None
-                    else None
-                )
-                l2p_by_lev[lv] = {
-                    "n_loc": int(V_loc_k.shape[1]),
-                    "in_scale_dev": in_scale_dev,
-                    "D_pmat": D_pmat,
-                    "tail_oct_pmat": tail_oct_pmat,
-                }
-
+            # L2P operators are populated lazily in _ensure_l2p_setup()
             target_states.append(
                 _FMMLibTargetState(
                     parsed=pk,
@@ -1079,7 +1007,7 @@ class FMMLibPDEConformingEngine:
                     S_up_oct_unit=S_up_oct_unit,
                     tbox_up_scale_dev=tbox_up_scale_dev,
                     S_up_oct_by_lev=S_up_oct_by_lev,
-                    l2p_by_lev=l2p_by_lev,
+                    l2p_by_lev={},
                 )
             )
 
@@ -1097,7 +1025,16 @@ class FMMLibPDEConformingEngine:
         self.plan = plan0
         self.table_bytes = total_table_bytes
         self._target_states = target_states
+        self._parsed_tgts = parsed_tgts
+        self._active_src_levels = active_src_levels
         self._active_tgt_levels = active_tgt_levels
+        self._pts_c_unit = pts_c_unit
+        self._w_c_unit = w_c_unit
+        self._V_src = V_src
+        self._V_H_base_unit = V_H_base_unit
+        self._P_H_base_unit = P_H_base_unit
+        self._V_H_base_by_lev = V_H_base_by_lev
+        self._P_H_base_by_lev = P_H_base_by_lev
         self._oct_meta = oct_meta
         self._box_to_active = box_to_active
         self._box_to_tgt_pos = box_to_tgt_pos
@@ -1132,6 +1069,159 @@ class FMMLibPDEConformingEngine:
         self._p2m_level_cache: dict[int, tuple[cla.Array, np.ndarray]] = {}
         self._l2p_box_cache: dict[int, tuple[cla.Array, np.ndarray]] = {}
         self._setup_done = True
+
+    def _ensure_p2m_setup(self) -> None:
+        """Lazily probe FMMLib ``formmp`` matrices on first P2M call."""
+        self._ensure_setup()
+        if self._p2m_setup_done:
+            return
+        w = self.wrangler
+        queue = w.queue
+        host_tree = w.tree
+        dtype = self.dtype
+        unit_p2m_cache: dict[
+            int, tuple[np.ndarray, _ParitySparseMatrixDev, np.ndarray]
+        ] = {}
+        for lv in self._active_src_levels:
+            ord_lv = int(w.level_orders[lv])
+            b_l = float(host_tree.root_extent) * (0.5**lv)
+            rs_l = float(w.level_to_rscale(lv))
+            if self.is_homogeneous:
+                if ord_lv not in unit_p2m_cache:
+                    M_unit = self._probe_fmmlib_formmp(
+                        self._pts_c_unit, self._w_c_unit, self._V_src, 1.0, 1.0, ord_lv
+                    )
+                    mp_degs = _fmmlib_expansion_degrees(
+                        self.dim, w.tree_indep.eqn_letter, ord_lv
+                    )
+                    unit_p2m_cache[ord_lv] = (
+                        M_unit,
+                        _pack_parity_matrix(queue, M_unit.astype(dtype)),
+                        mp_degs,
+                    )
+                M_unit, pmat_unit, mp_degs = unit_p2m_cache[ord_lv]
+                out_sc = self._verify_laplace_p2m_scaling(
+                    M_unit,
+                    mp_degs,
+                    self._pts_c_unit,
+                    self._w_c_unit,
+                    self._V_src,
+                    b_l,
+                    rs_l,
+                    ord_lv,
+                )
+                if out_sc is not None:
+                    self._p2m_by_lev[lv] = (
+                        pmat_unit,
+                        cla.to_device(queue, out_sc.astype(dtype)),
+                    )
+                    continue
+            M_lv = self._probe_fmmlib_formmp(
+                self._pts_c_unit, self._w_c_unit, self._V_src, b_l, rs_l, ord_lv
+            )
+            self._p2m_by_lev[lv] = (_pack_parity_matrix(queue, M_lv.astype(dtype)), None)
+        self._p2m_setup_done = True
+
+    def _ensure_l2p_setup(self) -> None:
+        """Lazily probe FMMLib ``taeval`` matrices on first L2P call."""
+        self._ensure_setup()
+        if self._l2p_setup_done:
+            return
+        w = self.wrangler
+        cfg = self.config
+        queue = w.queue
+        host_tree = w.tree
+        dtype = self.dtype
+        tgt_deriv_orders = [pk.tgt_deriv_order for pk in self._parsed_tgts]
+        unit_l2p_probe_cache: dict[int, tuple[list[np.ndarray], np.ndarray]] = {}
+        l2p_mats_by_lev: dict[int, tuple[list[np.ndarray], list[np.ndarray] | None]] = {}
+        for lv in self._active_tgt_levels:
+            ord_lv = int(w.level_orders[lv])
+            b_l = float(host_tree.root_extent) * (0.5**lv)
+            rs_l = float(w.level_to_rscale(lv))
+            if self.is_homogeneous:
+                if ord_lv not in unit_l2p_probe_cache:
+                    V_unit_list = self._probe_fmmlib_taeval(
+                        self._pts_c_unit, 1.0, 1.0, ord_lv
+                    )
+                    loc_degs = _fmmlib_expansion_degrees(
+                        self.dim, w.tree_indep.eqn_letter, ord_lv
+                    )
+                    unit_l2p_probe_cache[ord_lv] = (V_unit_list, loc_degs)
+                V_unit_list, loc_degs = unit_l2p_probe_cache[ord_lv]
+                scales_list = self._verify_laplace_l2p_scaling(
+                    V_unit_list,
+                    loc_degs,
+                    self._pts_c_unit,
+                    b_l,
+                    rs_l,
+                    ord_lv,
+                    tgt_deriv_orders,
+                )
+                if scales_list is not None:
+                    l2p_mats_by_lev[lv] = (V_unit_list, scales_list)
+                    continue
+            V_lv_list = self._probe_fmmlib_taeval(self._pts_c_unit, b_l, rs_l, ord_lv)
+            l2p_mats_by_lev[lv] = (V_lv_list, None)
+
+        unit_l2p_pmat_cache: dict[
+            tuple[int, int],
+            tuple[_ParitySparseMatrixDev, _ParitySparseMatrixDev | None],
+        ] = {}
+        for k_idx, st in enumerate(self._target_states):
+            l2p_by_lev: dict[int, dict[str, Any]] = {}
+            for lv in self._active_tgt_levels:
+                ord_lv = int(w.level_orders[lv])
+                V_list, scales_list = l2p_mats_by_lev[lv]
+                V_loc_k = V_list[k_idx]
+                use_unit_cache = scales_list is not None and self.is_homogeneous
+                P_H_use = (
+                    self._P_H_base_unit
+                    if self.is_homogeneous
+                    else self._P_H_base_by_lev[lv]
+                )
+                V_H_use = (
+                    self._V_H_base_unit
+                    if self.is_homogeneous
+                    else self._V_H_base_by_lev[lv]
+                )
+                assert P_H_use is not None and V_H_use is not None
+
+                if use_unit_cache and (k_idx, ord_lv) in unit_l2p_pmat_cache:
+                    D_pmat, tail_oct_pmat = unit_l2p_pmat_cache[(k_idx, ord_lv)]
+                else:
+                    D_k = (P_H_use @ V_loc_k).astype(dtype, copy=False)
+                    D_pmat = _pack_parity_matrix(queue, D_k)
+                    tail_oct_pmat = None
+                    if not cfg.truncate_l2p:
+                        M_rem = V_loc_k - V_H_use @ D_k
+                        max_v = max(
+                            float(np.max(np.abs(V_loc_k))) if V_loc_k.size else 1.0,
+                            1.0,
+                        )
+                        if M_rem.size and float(np.max(np.abs(M_rem))) > 1e-14 * max_v:
+                            M_rem_oct = _fold_general_to_octant_matrix(
+                                M_rem, self._oct_meta
+                            )
+                            tail_oct_pmat = _pack_parity_matrix(
+                                queue, M_rem_oct.astype(dtype)
+                            )
+                    if use_unit_cache:
+                        unit_l2p_pmat_cache[(k_idx, ord_lv)] = (D_pmat, tail_oct_pmat)
+
+                in_scale_dev = (
+                    cla.to_device(queue, scales_list[k_idx].astype(dtype))
+                    if scales_list is not None
+                    else None
+                )
+                l2p_by_lev[lv] = {
+                    "n_loc": int(V_loc_k.shape[1]),
+                    "in_scale_dev": in_scale_dev,
+                    "D_pmat": D_pmat,
+                    "tail_oct_pmat": tail_oct_pmat,
+                }
+            st.l2p_by_lev = l2p_by_lev
+        self._l2p_setup_done = True
 
     def _to_device_1d(self, ary: Any) -> cla.Array:
         queue = self.wrangler.queue
@@ -1419,7 +1509,7 @@ class FMMLibPDEConformingEngine:
         src_weights: Any,
     ) -> tuple[np.ndarray, SumpyTimingFuture]:
         """Form FMMLib multipole expansions via Chebyshev modal P2M."""
-        self._ensure_setup()
+        self._ensure_p2m_setup()
         w = self.wrangler
         queue = w.queue
         alloc = self._mem_pool
@@ -1701,7 +1791,7 @@ class FMMLibPDEConformingEngine:
         local_exps: Any,
     ) -> tuple[Any, SumpyTimingFuture]:
         """Project FMMLib local expansions into :math:`\\mathcal{H}_p` and decode once."""
-        self._ensure_setup()
+        self._ensure_l2p_setup()
         w = self.wrangler
         queue = w.queue
         alloc = self._mem_pool

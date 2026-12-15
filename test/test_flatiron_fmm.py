@@ -643,10 +643,176 @@ def test_flatiron_validation_and_missing_package_error(fp64_queue, tmp_path, mon
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _block_fmm2dpy)
-    with pytest.raises(ImportError, match="volumential\\[flatiron\\]"):
+    with pytest.raises(ImportError, match="pip install fmm2dpy"):
         FlatironFMMVolumeSolver(fp64_queue, tree, trav, "laplace", tbl)
-    with pytest.raises(ImportError, match="volumential\\[flatiron\\]"):
+    with pytest.raises(ImportError, match="pip install finufft"):
         make_finufft_smooth_backend(2, lambda k: np.ones(k.shape[1]), n_modes=8, domain_extent=2.0)
+
+    # 2D Biharmonic requires an explicit backend= callable (#15)
+    tbl_bih, _ = tm.get_table(2, "Biharmonic", 3, queue=fp64_queue, build_config=cfg)
+    with pytest.raises(NotImplementedError, match="backend="):
+        FlatironFMMVolumeSolver(fp64_queue, tree, trav, "biharmonic", tbl_bih)
+
+    # Nonzero ier from backend must raise RuntimeError (#9)
+    def _mock_lfmm2d_err(*, eps, sources, charges, pg=1):
+        _ = eps, sources, pg
+        return SimpleNamespace(pot=np.zeros_like(charges), ier=4)
+
+    with pytest.raises(RuntimeError, match="ier=4"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "laplace", tbl, backend=_mock_lfmm2d_err
+        )
+
+    # potential_kind=2 rejects tables without valid positive finite exterior normalizers (#10)
+    with pytest.raises(ValueError, match="kernel_exterior_normalizers"):
+        FlatironFMMVolumeSolver(
+            fp64_queue,
+            tree,
+            trav,
+            "laplace",
+            tbl,
+            backend=_mock_lfmm2d,
+            potential_kind=2,
+        )
+
+    # Explicit canonical weights accepted; non-canonical weights rejected (#16)
+    solver = FlatironFMMVolumeSolver(
+        fp64_queue, tree, trav, "laplace", tbl, backend=_mock_lfmm2d
+    )
+    f_test = np.ones(pts_np.shape[1], dtype=np.float64)
+    u_default = solver.evaluate(f_test)
+    u_explicit = solver.evaluate(f_test, weights=w_np)
+    np.testing.assert_allclose(u_explicit, u_default, rtol=1e-14, atol=1e-14)
+    with pytest.raises(ValueError, match="canonical leaf Gauss-Legendre"):
+        solver.evaluate(f_test, weights=w_np * 1.1)
+
+
+def test_flatiron_provenance_and_stokes_edge_cases(fp64_queue, tmp_path):
+    """Verify table provenance (#13), Stokes sign error (#12), and (1, dim, N) squeeze (#14)."""
+    import copy
+
+    pts_np, w_np, tree, trav = _build_mesh(fp64_queue, dim=2, q=3, level=2)
+    leaf_lev = int(np.max(tree.box_levels.get(fp64_queue)))
+    tm = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_fl_prov.sqlite"), root_extent=2.0, queue=fp64_queue
+    )
+    tm_c = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_fl_prov_c.sqlite"),
+        root_extent=2.0,
+        dtype=np.complex128,
+        queue=fp64_queue,
+    )
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=10, radial_quad_order=21
+    )
+
+    # Mismatched Helmholtz k table rejected (#13)
+    knl_h = sk.HelmholtzKernel(2)
+    tbl_h_k15, _ = tm_c.get_table(
+        2,
+        "Helmholtz",
+        3,
+        sumpy_knl=knl_h,
+        source_box_level=leaf_lev,
+        k=1.5,
+        queue=fp64_queue,
+        build_config=cfg,
+    )
+    with pytest.raises(ValueError, match="parameter k="):
+        FlatironFMMVolumeSolver(
+            fp64_queue,
+            tree,
+            trav,
+            "helmholtz",
+            tbl_h_k15,
+            helmholtz_k=2.5,
+            backend=_mock_hfmm2d,
+        )
+
+    # Mismatched scalar kernel family rejected (#13)
+    tbl_lap, _ = tm.get_table(2, "Laplace", 3, queue=fp64_queue, build_config=cfg)
+    with pytest.raises(ValueError, match="kernel family"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "biharmonic", tbl_lap, backend=_mock_bfmm2d
+        )
+
+    # Stokes tables at mu=1.0
+    stokes_tables = {}
+    for i in range(2):
+        for j in range(i, 2):
+            knl_ij = _fixed(sk.StokesletKernel(2, i, j), (i, j), mu=1.0)
+            tbl_ij, _ = tm.get_table(
+                2,
+                repr(knl_ij),
+                3,
+                sumpy_knl=knl_ij,
+                source_box_level=leaf_lev,
+                queue=fp64_queue,
+                build_config=cfg,
+            )
+            stokes_tables[(i, j)] = tbl_ij
+
+    # Stokes (1, dim, N) leading singleton axis squeezed cleanly (#14)
+    def _mock_stfmm2d_3d_out(*, eps, sources, stoklet, ifppreg=1):
+        out = _mock_stfmm2d(
+            eps=eps, sources=sources, stoklet=stoklet, ifppreg=ifppreg
+        )
+        return SimpleNamespace(pot=out.pot[None, :, :], ier=0)
+
+    solver_2d = FlatironFMMVolumeSolver(
+        fp64_queue, tree, trav, "stokes", stokes_tables, backend=_mock_stfmm2d
+    )
+    solver_3d_out = FlatironFMMVolumeSolver(
+        fp64_queue, tree, trav, "stokes", stokes_tables, backend=_mock_stfmm2d_3d_out
+    )
+    f_vec = np.ones((2, pts_np.shape[1]), dtype=np.float64)
+    np.testing.assert_allclose(
+        solver_3d_out.evaluate(f_vec), solver_2d.evaluate(f_vec), rtol=1e-14, atol=1e-14
+    )
+
+    # Stokes sign inference raises when kernel_func is missing or mismatched (#12)
+    t00_no_kf = copy.copy(stokes_tables[(0, 0)])
+    t00_no_kf.kernel_func = None
+    bad_no_kf = dict(stokes_tables)
+    bad_no_kf[(0, 0)] = t00_no_kf
+    with pytest.raises(ValueError, match="stokes_sign"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "stokes", bad_no_kf, backend=_mock_stfmm2d
+        )
+
+    t00_weird = copy.copy(stokes_tables[(0, 0)])
+    t00_weird.kernel_func = lambda x, y: 123.456
+    bad_weird = dict(stokes_tables)
+    bad_weird[(0, 0)] = t00_weird
+    with pytest.raises(ValueError, match="stokes_sign"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "stokes", bad_weird, backend=_mock_stfmm2d
+        )
+
+    # Mismatched Stokes component table rejected (#13)
+    swapped_tables = {
+        (0, 0): stokes_tables[(0, 0)],
+        (0, 1): stokes_tables[(0, 0)],  # wrong component for (0, 1)
+        (1, 0): stokes_tables[(0, 0)],
+        (1, 1): stokes_tables[(1, 1)],
+    }
+    with pytest.raises(ValueError, match="component \\(0, 1\\)"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "stokes", swapped_tables, backend=_mock_stfmm2d
+        )
+
+    # Mismatched Stokes viscosity mu rejected even with explicit stokes_sign (#13)
+    with pytest.raises(ValueError, match="mu=2.5"):
+        FlatironFMMVolumeSolver(
+            fp64_queue,
+            tree,
+            trav,
+            "stokes",
+            stokes_tables,
+            mu=2.5,
+            stokes_sign=-1.0,
+            backend=_mock_stfmm2d,
+        )
 
 
 def test_finufft_smooth_backend_hook_exact_fourier_convolution():

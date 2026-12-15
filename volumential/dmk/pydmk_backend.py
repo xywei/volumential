@@ -2,7 +2,7 @@
 """Optional Flatiron ``pydmk`` backend and benchmark reference for Volumential DMK.
 
 Wraps Flatiron Institute's Dual-Space Multilevel Kernel-Splitting library
-(:mod:`pydmk`: ``pdmk`` / ``bdmk``) — or an injectable compatible callable — in
+(``pydmk``: ``pdmk`` / ``bdmk``) — or an injectable compatible callable — in
 two complementary modes:
 
 1. **Point-particle DMK** (:class:`PyDMKParticleSolver`): evaluates punctured
@@ -22,10 +22,13 @@ two complementary modes:
 
 from __future__ import annotations
 
+import inspect
 import math
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -35,7 +38,11 @@ import pyopencl as cl
 import pyopencl.array as cla
 
 from volumential.dmk.kernels import LaplaceDMKKernel, YukawaDMKKernel
-from volumential.wranglers.flatiron_fmm import FusedPointQuadList1Correction
+from volumential.wranglers.flatiron_fmm import (
+    FusedPointQuadList1Correction,
+    _extract_table_kernel_provenance,
+    _normalize_table_list,
+)
 
 #: Standard Flatiron DMK ``ikernel`` integer identifiers.
 PYDMK_KERNEL_IDS: dict[str, int] = {
@@ -142,10 +149,173 @@ def _load_pydmk_routine(fn_name: str = "pdmk") -> Callable[..., Any]:
         if fn is not None:
             return fn
     raise ImportError(
-        f"PyDMK backend requires the optional Flatiron DMK package 'pydmk' "
-        f"(exposing {fn_name!r}). Install it with "
-        '`pip install "volumential[flatiron]"` (or pass a custom `backend` callable).'
+        f"PyDMK backend requires the optional Flatiron DMK Python bindings "
+        f"('dmk' or 'pydmk', exposing {fn_name!r}). Install Flatiron's DMK "
+        "Python bindings from source (https://github.com/flatironinstitute/dmk) "
+        "or pass a custom `backend` callable."
     )
+
+
+def _is_official_dmk_pdmk(fn: Callable[..., Any]) -> bool:
+    """Return ``True`` when *fn* uses Flatiron ``dmk`` 1.0.0's 10-argument signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        mod = sys.modules.get(getattr(fn, "__module__", ""))
+        return mod is not None and (
+            hasattr(mod, "PDMKParams") or hasattr(mod, "pdmk_params")
+        )
+    params = list(sig.parameters.values())
+    if len(params) >= 10:
+        names = [p.name for p in params[:4]]
+        if names[:2] == ["comm", "params"] or names[:4] == [
+            "comm",
+            "params",
+            "n_src",
+            "r_src",
+        ]:
+            return True
+    return False
+
+
+def _build_official_dmk_params(
+    fn: Callable[..., Any],
+    *,
+    dim: int,
+    ikernel: int,
+    eps: float,
+    lam: float | None,
+    iperiod: int,
+) -> Any:
+    """Build a Flatiron ``dmk`` 1.0.0 ``PDMKParams`` / ``pdmk_params`` object."""
+    mod = sys.modules.get(getattr(fn, "__module__", "")) or sys.modules.get("dmk")
+    params_cls = None
+    if mod is not None:
+        params_cls = getattr(mod, "PDMKParams", None) or getattr(
+            mod, "pdmk_params", None
+        )
+
+    kernel_enum_names = {
+        0: "DMK_YUKAWA",
+        1: "DMK_LAPLACE",
+        2: "DMK_SQRT_LAPLACE",
+    }
+    kernel_val: Any = ikernel
+    if mod is not None:
+        kernel_val = getattr(mod, kernel_enum_names.get(ikernel, ""), ikernel)
+
+    if params_cls is not None:
+        try:
+            params = params_cls()
+        except TypeError:
+            params = params_cls(
+                n_dim=dim,
+                eps=eps,
+                kernel=kernel_val,
+                pgh_src=1,
+                pgh_trg=0,
+            )
+        for attr, val in (
+            ("n_dim", dim),
+            ("ndim", dim),
+            ("eps", eps),
+            ("kernel", kernel_val),
+            ("ikernel", ikernel),
+            ("pgh_src", 1),
+            ("pgh_trg", 0),
+            ("ifpgh", 1),
+            ("iperiod", iperiod),
+            ("use_periodic", bool(iperiod)),
+        ):
+            if hasattr(params, attr):
+                setattr(params, attr, val)
+        if lam is not None:
+            if hasattr(params, "fparam"):
+                cur = getattr(params, "fparam")
+                if isinstance(cur, np.ndarray) and cur.size > 0:
+                    cur[0] = lam
+                else:
+                    setattr(params, "fparam", lam)
+            if hasattr(params, "beta"):
+                setattr(params, "beta", lam)
+        return params
+
+    return SimpleNamespace(
+        n_dim=dim,
+        ndim=dim,
+        eps=eps,
+        kernel=kernel_val,
+        ikernel=ikernel,
+        fparam=lam,
+        beta=lam,
+        pgh_src=1,
+        pgh_trg=0,
+        iperiod=iperiod,
+        use_periodic=bool(iperiod),
+    )
+
+
+def _get_mpi_comm() -> Any:
+    """Return ``mpi4py.MPI.COMM_WORLD`` when ``mpi4py`` is installed, else ``None``."""
+    try:
+        from mpi4py import MPI  # type: ignore[import-not-found]
+
+        return MPI.COMM_WORLD
+    except ImportError:
+        return None
+
+
+def _validate_pydmk_table_provenance(
+    tables: list[Any],
+    kernel_name: str,
+    *,
+    lam: float | None = None,
+) -> None:
+    """Verify every near-field table matches *(kernel_name, lam)*."""
+    expected_families = {
+        "laplace": "Laplace",
+        "yukawa": "Yukawa",
+    }
+    expected_family = expected_families.get(kernel_name)
+
+    for idx, tbl in enumerate(tables):
+        tbl_dtype = np.dtype(getattr(tbl, "dtype", np.float64))
+        if tbl_dtype.kind == "c":
+            raise ValueError(
+                f"near_field_table[{idx}] has complex dtype {tbl_dtype} for "
+                f"real pydmk kernel {kernel_name!r}"
+            )
+
+        tbl_family, tbl_params = _extract_table_kernel_provenance(tbl)
+        if expected_family is not None:
+            if tbl_family is None:
+                raise ValueError(
+                    f"near_field_table[{idx}] does not carry kernel provenance metadata; "
+                    f"cannot verify it matches {expected_family}"
+                )
+            if tbl_family != expected_family:
+                raise ValueError(
+                    f"near_field_table[{idx}] kernel family {tbl_family!r} does not "
+                    f"match {kernel_name!r} (expected {expected_family!r})"
+                )
+            if kernel_name == "yukawa":
+                assert lam is not None
+                if "lam" not in tbl_params:
+                    raise ValueError(
+                        f"near_field_table[{idx}] does not record Yukawa parameter 'lam'; "
+                        f"cannot verify it matches lam={lam}"
+                    )
+                tval = float(np.real(tbl_params["lam"]))
+                if abs(tval - float(lam)) > 1e-12 * max(1.0, abs(float(lam))):
+                    raise ValueError(
+                        f"near_field_table[{idx}] parameter lam={tval} does not "
+                        f"match Yukawa lam={lam}"
+                    )
+        elif tbl_family in ("Laplace", "Yukawa", "Helmholtz", "Biharmonic"):
+            raise ValueError(
+                f"near_field_table[{idx}] kernel family {tbl_family!r} does not "
+                f"match {kernel_name!r}"
+            )
 
 
 def _extract_pydmk_pot(res: Any) -> np.ndarray:
@@ -231,6 +401,37 @@ class PyDMKParticleSolver:
     def _call_pdmk(self, sources: np.ndarray, charges: np.ndarray) -> np.ndarray:
         src_f = np.asfortranarray(sources, dtype=np.float64)
         chg = np.ascontiguousarray(charges, dtype=np.float64)
+        if _is_official_dmk_pdmk(self._pdmk):
+            n_src = int(src_f.shape[1])
+            params = _build_official_dmk_params(
+                self._pdmk,
+                dim=self.dim,
+                ikernel=self.ikernel,
+                eps=self.eps,
+                lam=self.lam,
+                iperiod=self.iperiod,
+            )
+            comm = _get_mpi_comm()
+            pot_src = np.zeros(n_src, dtype=np.float64)
+            r_trg = np.empty((self.dim, 0), dtype=np.float64, order="F")
+            pot_trg = np.empty(0, dtype=np.float64)
+            res = self._pdmk(
+                comm, params, n_src, src_f, chg, None, 0, r_trg, pot_src, pot_trg
+            )
+            if res is None:
+                pot = pot_src
+            elif isinstance(res, (int, np.integer)):
+                if int(res) != 0:
+                    raise RuntimeError(f"dmk.pdmk failed with nonzero status {res}")
+                pot = pot_src
+            else:
+                pot = _extract_pydmk_pot(res)
+            if pot.shape != (n_src,):
+                raise ValueError(
+                    f"pydmk backend returned shape {pot.shape}, expected {(n_src,)}"
+                )
+            return pot
+
         kwargs: dict[str, Any] = {
             "sources": src_f,
             "charges": chg,
@@ -244,11 +445,29 @@ class PyDMKParticleSolver:
         try:
             res = self._pdmk(**kwargs)
         except TypeError:
-            # Fallback for wrappers that omit iperiod/ifpgh or use positional (sources, charges)
+            # Fallback for wrappers that omit ifpgh or use positional (sources, charges)
+            accepts_iperiod = False
+            try:
+                sig = inspect.signature(self._pdmk)
+                accepts_iperiod = "iperiod" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_iperiod = False
+
+            if self.iperiod != 0 and not accepts_iperiod:
+                raise ValueError(
+                    f"pydmk backend {self._pdmk!r} does not accept 'iperiod', "
+                    f"so non-zero iperiod={self.iperiod} cannot be honored"
+                ) from None
+
             minimal_kw: dict[str, Any] = {
                 "ikernel": self.ikernel,
                 "eps": self.eps,
             }
+            if accepts_iperiod:
+                minimal_kw["iperiod"] = self.iperiod
             if self.lam is not None:
                 minimal_kw["beta"] = self.lam
             res = self._pdmk(src_f, chg, **minimal_kw)
@@ -308,7 +527,8 @@ class PyDMKVolumeSolver:
     Evaluates ``pydmk`` on the :math:`q^d` weighted Gauss--Legendre quadrature
     nodes of a Volumential :class:`boxtree.Tree` and replaces List 1 point
     interactions with Volumential's singular volume near-field table in a single
-    fused Loopy canonical-orbit pass (:class:`FusedPointQuadList1Correction`).
+    fused Loopy canonical-orbit pass
+    (:class:`~volumential.wranglers.flatiron_fmm.FusedPointQuadList1Correction`).
     """
 
     def __init__(
@@ -379,6 +599,9 @@ class PyDMKVolumeSolver:
             inv[self.user_source_ids] = np.arange(self.n_pts, dtype=np.int64)
             self.sorted_target_ids = inv
 
+        tables = _normalize_table_list(near_field_table)
+        _validate_pydmk_table_provenance(tables, kernel_name, lam=lam_val)
+
         if kernel_name == "laplace":
             scale_rule = "log_const" if k_dim == 2 else "homogeneous"
             scaling_power = 2.0
@@ -396,7 +619,7 @@ class PyDMKVolumeSolver:
             queue,
             tree,
             trav,
-            near_field_table,
+            tables,
             lambda dx: _eval_pydmk_green(kernel_name, k_dim, dx, lam=lam_val),
             eval_dtype=self.eval_dtype,
             scale_rule=scale_rule,
@@ -436,6 +659,12 @@ class PyDMKVolumeSolver:
                     f"weights must have shape {(self.n_pts,)}, got {w_host.shape}"
                 )
             w_tree = w_host if in_tree_order else w_host[self.user_source_ids]
+            if not np.allclose(w_tree, self.q_weights_tree, rtol=1e-12, atol=1e-13):
+                raise ValueError(
+                    "Explicit weights must match the canonical leaf Gauss-Legendre "
+                    "quadrature weights used by FusedPointQuadList1Correction "
+                    "(within rtol=1e-12, atol=1e-13)."
+                )
 
         u_pt = self.particle_solver.evaluate(self.sources_tree, f_tree * w_tree)
 
@@ -519,25 +748,17 @@ def compare_with_pydmk(
         else _to_host(weights, queue).astype(np.float64, copy=False)
     )
 
-    def _run_volumential() -> np.ndarray:
-        if isinstance(pydmk_solver, PyDMKVolumeSolver):
-            w_use = (
-                w_host
-                if w_host is not None
-                else pydmk_solver.q_weights_tree[pydmk_solver.sorted_target_ids]
-            )
-            res = volumential_solver.evaluate(f_host, q_weights=w_use)
-        else:
-            res = volumential_solver.evaluate(f_host)
-        if queue is not None:
-            queue.finish()
-        return _to_host(res, queue).astype(np.float64, copy=False)
-
-    def _run_pydmk() -> np.ndarray:
-        if isinstance(pydmk_solver, PyDMKVolumeSolver):
-            return np.asarray(
-                pydmk_solver.evaluate(f_host, weights=w_host), dtype=np.float64
-            )
+    if isinstance(pydmk_solver, PyDMKVolumeSolver):
+        w_use_vol = (
+            w_host
+            if w_host is not None
+            else pydmk_solver.q_weights_tree[pydmk_solver.sorted_target_ids]
+        )
+        src_tree: np.ndarray | None = None
+        chg_tree: np.ndarray | None = None
+        s_ids: np.ndarray | None = None
+    else:
+        w_use_vol = None
         tree = volumential_solver.tree
         src_tree = np.asfortranarray(
             np.stack(
@@ -551,6 +772,22 @@ def compare_with_pydmk(
         u_ids = getattr(volumential_solver, "user_source_ids_host", None)
         s_ids = getattr(volumential_solver, "sorted_target_ids_host", None)
         chg_tree = f_host[u_ids] if u_ids is not None else f_host
+
+    def _run_volumential() -> np.ndarray:
+        if isinstance(pydmk_solver, PyDMKVolumeSolver):
+            res = volumential_solver.evaluate(f_host, q_weights=w_use_vol)
+        else:
+            res = volumential_solver.evaluate(f_host)
+        if queue is not None:
+            queue.finish()
+        return _to_host(res, queue).astype(np.float64, copy=False)
+
+    def _run_pydmk() -> np.ndarray:
+        if isinstance(pydmk_solver, PyDMKVolumeSolver):
+            return np.asarray(
+                pydmk_solver.evaluate(f_host, weights=w_host), dtype=np.float64
+            )
+        assert src_tree is not None and chg_tree is not None
         pot_tree = pydmk_solver.evaluate(src_tree, chg_tree)
         return pot_tree[s_ids] if s_ids is not None else pot_tree
 

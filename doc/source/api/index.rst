@@ -93,8 +93,8 @@ Module map
     acceleration.
   * :mod:`volumential.wranglers.flatiron_fmm` — Flatiron ``fmm2dpy`` /
     ``fmm3dpy`` volume-FMM bridge (:class:`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`)
-    using a single fused Loopy canonical-orbit List 1 correction pass, plus an
-    optional ``finufft`` spectral convolution hook.
+    using a single fused Loopy canonical-orbit List 1 correction pass, plus a
+    standalone ``finufft`` periodic spectral convolution hook.
   * :mod:`volumential.wranglers.list1_gemm` — portable device-resident Loopy
     canonical-orbit List 1 evaluator with CPU and GPU transforms (default when
     ``list1_backend="auto"``).

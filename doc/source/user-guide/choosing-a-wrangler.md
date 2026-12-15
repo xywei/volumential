@@ -326,27 +326,31 @@ automatically fall back to the standard path.
 
 ## Flatiron `fmm2dpy` / `fmm3dpy` and `pydmk` bridges
 
-Install the optional `flatiron` extra (`pip install "volumential[flatiron]"`) to
-drive Volumential's singular volume near-field tables directly from Flatiron
-Institute's CPU point-particle libraries:
+Install the optional Flatiron packages directly as needed (`pip install fmm2dpy`,
+`pip install fmm3dpy`, `pip install finufft`, or Flatiron's `dmk` Python
+bindings from source) to drive Volumential's singular volume near-field tables
+directly from Flatiron Institute's CPU point-particle libraries:
 
 - **{class}`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`**
   ({func}`~volumential.wranglers.flatiron_fmm.make_flatiron_fmm_solver`):
-  wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`, `stfmm2d`, `bfmm2d`/`bhfmm2d`) and
-  `fmm3dpy` (`lfmm3d`, `hfmm3d`, `stfmm3d`) to compute the punctured
-  point-quadrature potential and applies a **single fused Loopy canonical-orbit
-  List 1 pass** (`M_vol - M_pt_quad`) to replace all List 1 point interactions
-  with Volumential's singular volume quadrature. Also provides
-  {func}`~volumential.wranglers.flatiron_fmm.make_finufft_smooth_backend` for
-  optional `finufft` spectral convolutions.
+  wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`, `stfmm2d`) and `fmm3dpy` (`lfmm3d`,
+  `hfmm3d`, `stfmm3d`) — plus 2D Biharmonic via an explicit `backend=` callable
+  (upstream `fmm2dpy.bhfmm2d` expects 2-channel `(2, N)` complex inputs rather
+  than 1D scalar charges) — to compute the punctured point-quadrature potential
+  and applies a **single fused Loopy canonical-orbit List 1 pass**
+  (`M_vol - M_pt_quad`) to replace all List 1 point interactions with
+  Volumential's singular volume quadrature. Also provides
+  {func}`~volumential.wranglers.flatiron_fmm.make_finufft_smooth_backend` as a
+  standalone `finufft` periodic spectral convolution building block (not a
+  drop-in free-space `FlatironFMMVolumeSolver` backend).
 - **{class}`~volumential.dmk.pydmk_backend.PyDMKParticleSolver`** and
   **{class}`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver`**
   ({func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver`,
   {func}`~volumential.dmk.pydmk_backend.compare_with_pydmk`): wrap Flatiron's
-  `pydmk` (`pdmk`/`bdmk`) for 2D/3D Laplace, Yukawa, and square-root Laplace
-  both as a direct benchmark reference for Volumential's device-resident Loopy
-  {class}`~volumential.dmk.solver.DMKBoxTreeSolver` and as a List-1-corrected
-  volume solver sharing the same fused Loopy List 1 engine.
+  `dmk` / `pydmk` (`pdmk`/`bdmk`) for 2D/3D Laplace, Yukawa, and square-root
+  Laplace both as a direct benchmark reference for Volumential's device-resident
+  Loopy {class}`~volumential.dmk.solver.DMKBoxTreeSolver` and as a
+  List-1-corrected volume solver sharing the same fused Loopy List 1 engine.
 
 ## Related
 

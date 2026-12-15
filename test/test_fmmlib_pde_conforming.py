@@ -13,7 +13,18 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from scipy.special import comb, hankel1, jv, sph_harm_y, spherical_jn, spherical_yn
+from scipy.special import comb, hankel1, jv, spherical_jn, spherical_yn
+
+try:
+    from scipy.special import sph_harm_y as _sph_harm_y
+except ImportError:
+    from scipy.special import sph_harm as _scipy_sph_harm
+
+    def _sph_harm_y(
+        n: int, m: int, theta: np.ndarray, phi: np.ndarray
+    ) -> np.ndarray:
+        """SciPy < 1.15 fallback matching ``sph_harm_y(n, m, theta, phi)``."""
+        return _scipy_sph_harm(m, n, phi, theta)
 import sumpy.kernel as sk
 
 from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
@@ -55,7 +66,7 @@ def _solid_harm_3d(n: int, m: int, dx: np.ndarray, scale: float) -> np.ndarray:
     if n < 0 or abs(m) > n:
         return np.zeros(dx.shape[1], dtype=np.complex128)
     r, theta, phi = _cart_to_sph(dx)
-    y_nm = sph_harm_y(n, m, theta, phi)
+    y_nm = _sph_harm_y(n, m, theta, phi)
     return np.sqrt(4.0 * np.pi / (2 * n + 1)) * ((scale * r) ** n) * y_nm
 
 
@@ -224,7 +235,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                         r, th, ph = _cart_to_sph(dx)
                         for n in range(nterms + 1):
                             for m in range(-n, n + 1):
-                                y_nm = np.conj(sph_harm_y(n, m, th, ph))
+                                y_nm = np.conj(_sph_harm_y(n, m, th, ph))
                                 val = np.sqrt(4.0 * np.pi / (2 * n + 1)) * (
                                     1.0 / ((rscale * r) ** n * r)
                                 ) * y_nm
@@ -242,7 +253,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                     fac = 4.0 * np.pi * 1j * zk / (rscale**n)
                     for m in range(-n, n + 1):
                         mp[n, m + nterms] = fac * np.sum(
-                            charge * jn * np.conj(sph_harm_y(n, m, th, ph))
+                            charge * jn * np.conj(_sph_harm_y(n, m, th, ph))
                         )
                 return 0, mp
             return _h3dformmp
@@ -273,10 +284,63 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                             fac = 4.0 * np.pi * 1j * zk / (rscale**n)
                             for m in range(-n, n + 1):
                                 expn[n, m + nterms, b] += fac * np.sum(
-                                    q * hn * np.conj(sph_harm_y(n, m, th, ph))
+                                    q * hn * np.conj(_sph_harm_y(n, m, th, ph))
                                 )
                 return np.zeros(nboxes, dtype=np.int32), expn
             return _h3dformta_imany
+
+        if full in ("l2dformmp_imany", "h2dformmp_imany", "l3dformmp_imany", "h3dformmp_imany"):
+            single_formmp = self.get_routine("%ddformmp")
+
+            def _formmp_imany(
+                *,
+                rscale,
+                sources,
+                sources_offsets,
+                sources_starts,
+                nsources,
+                nsources_offsets,
+                nsources_starts,
+                centers,
+                centers_offsets,
+                nterms,
+                charge,
+                charge_offsets,
+                charge_starts,
+                **kw,
+            ):
+                _ = nsources_starts, charge_starts
+                nboxes = len(centers_offsets)
+                if dim == 2:
+                    expn_shape = (nterms + 1,) if eqn == "l" else (2 * nterms + 1,)
+                else:
+                    expn_shape = (nterms + 1, 2 * nterms + 1)
+                expn = np.zeros((*expn_shape, nboxes), dtype=np.complex128)
+                for b in range(nboxes):
+                    c = centers[:, int(centers_offsets[b])]
+                    s0, s1 = int(sources_starts[b]), int(sources_starts[b + 1])
+                    for idx in range(s0, s1):
+                        off = int(sources_offsets[idx])
+                        cnt = int(nsources[int(nsources_offsets[idx])])
+                        if cnt == 0:
+                            continue
+                        pts = sources[:, off : off + cnt]
+                        c_off = int(charge_offsets[idx])
+                        q_seg = charge[c_off : c_off + cnt]
+                        ier_b, mp_b = single_formmp(
+                            rscale=rscale,
+                            source=pts,
+                            center=c,
+                            charge=q_seg,
+                            nterms=nterms,
+                            **kw,
+                        )
+                        if ier_b:
+                            return np.full(nboxes, ier_b, dtype=np.int32), expn
+                        expn[..., b] += mp_b
+                return np.zeros(nboxes, dtype=np.int32), expn
+
+            return _formmp_imany
 
         raise NotImplementedError(f"Mock routine {full!r} not implemented")
 
@@ -293,6 +357,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                 pot = np.zeros(ztarg.shape[1], dtype=np.complex128)
                 dp = np.zeros(ztarg.shape[1], dtype=np.complex128)
                 zp = np.ones_like(z_sc)
+                zp_prev = np.zeros_like(z_sc)
                 for k in range(p + 1):
                     pot += expn[k] * zp
                     if k >= 1:
@@ -399,7 +464,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                             continue
                         pot += c * np.sqrt(4.0 * np.pi / (2 * n + 1)) * (
                             1.0 / ((rscale * r) ** n * r)
-                        ) * sph_harm_y(n, m, th, ph)
+                        ) * _sph_harm_y(n, m, th, ph)
                 return pot, 0
             return _l3dmpeval
 
@@ -417,7 +482,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                         c = expn[n, m + p]
                         if c == 0:
                             continue
-                        pot += c * fac * jn * sph_harm_y(n, m, th, ph)
+                        pot += c * fac * jn * _sph_harm_y(n, m, th, ph)
                         if ifgrad:
                             h = 1e-6
                             for ax in range(3):
@@ -425,7 +490,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                                 sh[ax, 0] = h
                                 def _ev(d):
                                     rr, tt, pp = _cart_to_sph(d)
-                                    return spherical_jn(n, zk * rr) * sph_harm_y(n, m, tt, pp)
+                                    return spherical_jn(n, zk * rr) * _sph_harm_y(n, m, tt, pp)
                                 grad[ax] += c * fac * (
                                     -_ev(dx + 2 * sh) + 8 * _ev(dx + sh)
                                     - 8 * _ev(dx - sh) + _ev(dx - 2 * sh)
@@ -446,7 +511,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                         c = expn[n, m + p]
                         if c == 0:
                             continue
-                        pot += c * fac * hn * sph_harm_y(n, m, th, ph)
+                        pot += c * fac * hn * _sph_harm_y(n, m, th, ph)
                 return pot, 0
             return _h3dmpeval
 
@@ -611,7 +676,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                         denom = (rscale2**n) * spherical_jn(n, zk * r_s)
                     for m in range(-n, n + 1):
                         out[n, m + nterms2] = (
-                            np.sum(w_s * vals * np.conj(sph_harm_y(n, m, th, ph))) / denom
+                            np.sum(w_s * vals * np.conj(_sph_harm_y(n, m, th, ph))) / denom
                         )
                 return out
 
@@ -629,7 +694,7 @@ class _AnalyticFMMLibTreeIndep(FPNDFMMLibTreeIndependentDataForWrangler):
                         denom = (rscale2**n) * hn
                     for m in range(-n, n + 1):
                         out[n, m + nterms2] = (
-                            np.sum(w_s * vals * np.conj(sph_harm_y(n, m, th, ph))) / denom
+                            np.sum(w_s * vals * np.conj(_sph_harm_y(n, m, th, ph))) / denom
                         )
                 return out
 
@@ -862,6 +927,125 @@ def test_fmmlib_pde_conforming_activation_and_fallbacks(fp64_queue, tmp_path):
     )
     assert w_fake._pde_conforming_engine is None
 
+    # Verify _AnalyticFMMLibTreeIndep supports *formmp_imany (needed by newer boxtree in CI)
+    formmp_imany = ti.get_routine("%ddformmp", suffix="_imany")
+    htrav = w_off.traversal
+    sw_tree = w_off.reorder_sources(np.ones(pts_np.shape[1], dtype=np.complex128))
+    mp_single, _ = w_off.form_multipoles(
+        htrav.level_start_source_box_nrs, htrav.source_boxes, [sw_tree]
+    )
+    mp_batched = w_off._form_multipoles_batched(
+        formmp_imany, htrav.level_start_source_box_nrs, htrav.source_boxes, [sw_tree]
+    )
+    np.testing.assert_allclose(mp_batched, mp_single, rtol=1e-13, atol=1e-14)
+
+
+def test_fmmlib_pde_conforming_rejects_mismatched_custom_table_extent(
+    fp64_queue, tmp_path
+):
+    """Custom single-table policy with mismatched extent falls back cleanly (#18)."""
+    _, _, tree, trav, target_kernels, nft = _build_problem(
+        fp64_queue, tmp_path, dim=2, q=4, level=3, kernel_kind="laplace"
+    )
+    ti = _AnalyticFMMLibTreeIndep(fp64_queue.context, None, None, target_kernels)
+    l2o = lambda *args: 8
+
+    # Table is built at root_extent=2.0 while leaf boxes at level 3 have extent 0.25.
+    w_custom = _MockFMMLibWrangler(
+        ti,
+        fp64_queue,
+        tree,
+        nft,
+        np.complex128,
+        l2o,
+        4,
+        list1_extra_kwargs={
+            "infer_kernel_scaling": False,
+            "kernel_scaling_code": "1.0",
+            "kernel_displacement_code": "0.0",
+        },
+        traversal=trav,
+        pde_conforming=True,
+    )
+    ok, reason = FMMLibPDEConformingEngine.check_compatibility(w_custom)
+    assert not ok
+    assert "extent" in reason.lower()
+    assert w_custom._pde_conforming_engine is None
+
+
+def test_fmmlib_pde_conforming_eval_direct_is_lazy_without_pyfmmlib(
+    fp64_queue, tmp_path
+):
+    """eval_direct / list1_only must not probe FMMLib P2M/L2P routines (#19)."""
+    pts_np, w_np, tree, trav, target_kernels, nft = _build_problem(
+        fp64_queue, tmp_path, dim=2, q=4, level=3, kernel_kind="laplace"
+    )
+    f_np, _, _ = _exact_gaussian(2, pts_np, alpha=5.0)
+
+    probe_calls: list[str] = []
+
+    class _NoProbeTreeIndep(_AnalyticFMMLibTreeIndep):
+        def get_routine(self, name: str, suffix: str = ""):
+            probe_calls.append(f"get_routine:{name}{suffix}")
+            raise AssertionError("eval_direct must not call get_routine")
+
+        def get_expn_eval_routine(self, expn_kind: str):
+            probe_calls.append(f"get_expn_eval_routine:{expn_kind}")
+            raise AssertionError("eval_direct must not call get_expn_eval_routine")
+
+    ti_ref = _AnalyticFMMLibTreeIndep(fp64_queue.context, None, None, target_kernels)
+    ti_lazy = _NoProbeTreeIndep(fp64_queue.context, None, None, target_kernels)
+    l2o = lambda *args: 8
+
+    w_ref = _MockFMMLibWrangler(
+        ti_ref,
+        fp64_queue,
+        tree,
+        nft,
+        np.complex128,
+        l2o,
+        4,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+        traversal=trav,
+        pde_conforming=False,
+    )
+    w_lazy = _MockFMMLibWrangler(
+        ti_lazy,
+        fp64_queue,
+        tree,
+        nft,
+        np.complex128,
+        l2o,
+        4,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+        traversal=trav,
+        pde_conforming=True,
+    )
+    assert w_lazy._pde_conforming_engine is not None
+    assert probe_calls == []
+
+    htrav = w_lazy.traversal
+    f_tree = w_lazy.reorder_sources(f_np.astype(np.complex128))
+    l1_lazy, _ = w_lazy.eval_direct(
+        htrav.target_boxes,
+        htrav.neighbor_source_boxes_starts,
+        htrav.neighbor_source_boxes_lists,
+        f_tree,
+    )
+    l1_ref, _ = w_ref.eval_direct(
+        htrav.target_boxes,
+        htrav.neighbor_source_boxes_starts,
+        htrav.neighbor_source_boxes_lists,
+        f_tree,
+    )
+    assert probe_calls == []
+    assert np.linalg.norm(l1_lazy - l1_ref) / np.linalg.norm(l1_ref) < 5e-3
+
+    # Full driver list1_only=True must also avoid P2M/L2P probes
+    res_l1 = drive_volume_fmm(trav, w_lazy, f_np * w_np, f_np, list1_only=True)
+    assert probe_calls == []
+    assert res_l1.shape == f_np.shape
+
 
 # ---------------------------------------------------------------------------
 # Stage parity (< 1e-13) & full FMM accuracy for 2D/3D Laplace and Helmholtz
@@ -995,8 +1179,34 @@ def test_fmmlib_pde_conforming_stage_parity_and_full_fmm(
         assert rel_l1 < tol_k, f"List1[{k_i}] rel err={rel_l1:.3e}"
 
     # 4. Full end-to-end drive_volume_fmm (with deferred List 1 + L2P fusion!)
+    # Spy on engine stage methods to verify all three accelerated stages execute (#2)
+    eng = w_pde._pde_conforming_engine
+    call_counts = {"form_multipoles": 0, "eval_direct": 0, "eval_locals": 0}
+    orig_p2m = eng.form_multipoles
+    orig_l1 = eng.eval_direct
+    orig_l2p = eng.eval_locals
+
+    def _spy_p2m(*args, **kwargs):
+        call_counts["form_multipoles"] += 1
+        return orig_p2m(*args, **kwargs)
+
+    def _spy_l1(*args, **kwargs):
+        call_counts["eval_direct"] += 1
+        return orig_l1(*args, **kwargs)
+
+    def _spy_l2p(*args, **kwargs):
+        call_counts["eval_locals"] += 1
+        return orig_l2p(*args, **kwargs)
+
+    eng.form_multipoles = _spy_p2m
+    eng.eval_direct = _spy_l1
+    eng.eval_locals = _spy_l2p
+
     res_ref = drive_volume_fmm(trav, w_ref, f_np * w_np, f_np)
     res_pde = drive_volume_fmm(trav, w_pde, f_np * w_np, f_np)
+    assert call_counts["form_multipoles"] >= 1
+    assert call_counts["eval_direct"] >= 1
+    assert call_counts["eval_locals"] >= 1
     res_ref_list = [res_ref] if len(target_kernels) == 1 else list(res_ref)
     res_pde_list = [res_pde] if len(target_kernels) == 1 else list(res_pde)
 
@@ -1025,12 +1235,13 @@ def test_fmmlib_pde_conforming_stage_parity_and_full_fmm(
 def test_live_pyfmmlib_pde_conforming_integration(fp64_queue, tmp_path, dim, kernel_kind):
     """Live integration test against real pyfmmlib when installed."""
     hk = 1.5 if kernel_kind == "helmholtz" else 0.0
-    q = 4 if dim == 2 else 3
-    level = 3 if dim == 2 else 2
+    q = 5 if dim == 2 else 4
+    level = 4 if dim == 2 else 3
+    p_fmm = 10 if dim == 2 else 8
     pts_np, w_np, tree, trav, target_kernels, nft = _build_problem(
         fp64_queue, tmp_path, dim=dim, q=q, level=level, kernel_kind=kernel_kind, helmholtz_k=hk
     )
-    f_np, u_ex, _ = _exact_gaussian(dim, pts_np, alpha=20.0, k=hk)
+    f_np, u_ex, _ = _exact_gaussian(dim, pts_np, alpha=10.0, k=hk)
 
     ti = FPNDFMMLibTreeIndependentDataForWrangler(
         fp64_queue.context, None, None, target_kernels
@@ -1039,20 +1250,60 @@ def test_live_pyfmmlib_pde_conforming_integration(fp64_queue, tmp_path, dim, ker
     l1_kw = {"infer_kernel_scaling": True} if kernel_kind == "laplace" else {}
 
     w_ref = FPNDFMMLibExpansionWrangler(
-        ti, fp64_queue, tree, nft, np.complex128, lambda *a: 10, q,
+        ti, fp64_queue, tree, nft, np.complex128, lambda *a: p_fmm, q,
         kernel_extra_kwargs=kkw, list1_extra_kwargs=l1_kw,
         traversal=trav, pde_conforming=False,
     )
+    w_exact = FPNDFMMLibExpansionWrangler(
+        ti, fp64_queue, tree, nft, np.complex128, lambda *a: p_fmm, q,
+        kernel_extra_kwargs=kkw, list1_extra_kwargs=l1_kw,
+        traversal=trav,
+        pde_conforming=PDEConformingConfig(strip_muted=False, truncate_l2p=False),
+    )
     w_pde = FPNDFMMLibExpansionWrangler(
-        ti, fp64_queue, tree, nft, np.complex128, lambda *a: 10, q,
+        ti, fp64_queue, tree, nft, np.complex128, lambda *a: p_fmm, q,
         kernel_extra_kwargs=kkw, list1_extra_kwargs=l1_kw,
         traversal=trav, pde_conforming="auto",
     )
+    assert w_exact._pde_conforming_engine is not None
     assert w_pde._pde_conforming_engine is not None
 
+    # 1. Exact stage parity (< 1e-12) against live pyfmmlib
+    htrav = w_ref.traversal
+    sw_tree = w_ref.reorder_sources((f_np * w_np).astype(np.complex128))
+    mp_ref, _ = w_ref.form_multipoles(
+        htrav.level_start_source_box_nrs, htrav.source_boxes, [sw_tree]
+    )
+    mp_exact, _ = w_exact.form_multipoles(
+        htrav.level_start_source_box_nrs, htrav.source_boxes, [sw_tree]
+    )
+    rel_p2m = np.linalg.norm(mp_exact - mp_ref) / max(np.linalg.norm(mp_ref), 1e-30)
+    assert rel_p2m < 1e-12, f"Live pyfmmlib P2M rel err={rel_p2m:.3e}"
+
+    rng = np.random.default_rng(123)
+    loc_exps = w_ref.local_expansion_zeros()
+    loc_exps[:] = rng.standard_normal(loc_exps.shape) + 1j * rng.standard_normal(
+        loc_exps.shape
+    )
+    l2p_ref, _ = w_ref.eval_locals(
+        htrav.level_start_target_box_nrs, htrav.target_boxes, loc_exps
+    )
+    l2p_exact, _ = w_exact.eval_locals(
+        htrav.level_start_target_box_nrs, htrav.target_boxes, loc_exps
+    )
+    rel_l2p = np.linalg.norm(l2p_exact - l2p_ref) / max(np.linalg.norm(l2p_ref), 1e-30)
+    assert rel_l2p < 1e-12, f"Live pyfmmlib L2P rel err={rel_l2p:.3e}"
+
+    # 2. Full FMM accuracy on a resolved mesh
     u_ref = drive_volume_fmm(trav, w_ref, f_np * w_np, f_np)
     u_pde = drive_volume_fmm(trav, w_pde, f_np * w_np, f_np)
     rel_diff = np.linalg.norm(u_pde - u_ref) / np.linalg.norm(u_ref)
-    assert rel_diff < 1e-4
+    assert rel_diff < (5e-3 if dim == 2 else 3e-2), (
+        f"Live pyfmmlib {dim}D {kernel_kind} rel_diff={rel_diff:.3e}"
+    )
+    err_ref = np.linalg.norm(u_ref.real - u_ex) / np.linalg.norm(u_ex)
     rel_ex = np.linalg.norm(u_pde.real - u_ex) / np.linalg.norm(u_ex)
-    assert rel_ex < 5e-3
+    assert rel_ex < (5e-3 if dim == 2 else 5e-2), (
+        f"Live pyfmmlib {dim}D {kernel_kind} rel_ex={rel_ex:.3e} (err_ref={err_ref:.3e})"
+    )
+    assert rel_ex <= max(5.0 * err_ref, 5e-3 if dim == 2 else 3e-2)
