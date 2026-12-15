@@ -23,6 +23,7 @@ copying arrays back to host CPU BLAS, this module:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import weakref
 from dataclasses import dataclass
@@ -35,15 +36,19 @@ import pyopencl.array as cla
 from loopty import Rows
 
 from volumential.wranglers._list_loopty_kernels import (
+    copy_1d_to_strided,
     ensure_contiguous_1d,
     list1_box_disp_mass_schedule,
+    list1_canon_csr_cpu_staged_schedule,
     list1_canon_csr_schedule,
+    list1_target_init_schedule,
 )
 
 
 # Process-wide weakref executor cache keyed by cl.Context -> (cache_key -> weakref(exec))
 # so live wranglers share compiled Loopy executors without retaining OpenCL contexts.
 _LIST1_CANON_EXECUTOR_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+_MAX_OVERRIDE_QUEUE_CACHE = 8
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,8 @@ class List1CanonicalCSRPlan:
     box_gather_idx_i32_dev: cla.Array | None = None  # (n_active_boxes, n_q) int32
     target_gather_idx_i32_dev: cla.Array | None = None  # (n_tboxes, n_q) int32
     csr_counts_dev: cla.Array | None = None  # (n_tboxes,) int64
+    csr_counts_i32_dev: cla.Array | None = None  # (n_tboxes,) int32
+    max_pairs: int = 0
     pair_sbox_rows_dev: cla.Array | None = None  # (n_pairs,) int32
     pair_mat_id_rows_dev: cla.Array | None = None  # (n_pairs,) int32
     pair_case_rows_dev: cla.Array | None = None  # (n_pairs,) int32
@@ -467,6 +474,8 @@ def build_list1_loopy_plan(
             box_gather_idx_i32_dev=box_gather_idx_i32_dev,
             target_gather_idx_i32_dev=target_gather_idx_i32_dev,
             csr_counts_dev=cla.to_device(queue, np.zeros(n_tboxes, dtype=np.int64)),
+            csr_counts_i32_dev=cla.to_device(queue, np.zeros(n_tboxes, dtype=np.int32)),
+            max_pairs=1,
             pair_sbox_rows_dev=cla.empty(queue, (0,), dtype=np.int32),
             pair_mat_id_rows_dev=cla.empty(queue, (0,), dtype=np.int32),
             pair_case_rows_dev=cla.empty(queue, (0,), dtype=np.int32),
@@ -559,6 +568,10 @@ def build_list1_loopy_plan(
         csr_counts_dev=cla.to_device(
             queue, np.ascontiguousarray(counts_per_t, dtype=np.int64)
         ),
+        csr_counts_i32_dev=cla.to_device(
+            queue, np.ascontiguousarray(counts_per_t, dtype=np.int32)
+        ),
+        max_pairs=(int(counts_per_t.max()) + 1 if n_tboxes > 0 else 1),
         pair_sbox_rows_dev=pair_sbox_dev,
         pair_mat_id_rows_dev=pair_mat_id_dev,
         pair_case_rows_dev=pair_case_dev,
@@ -567,14 +580,38 @@ def build_list1_loopy_plan(
 
 
 def _get_cached_compiled(wrangler, queue: cl.CommandQueue, key: tuple, build_fn):
-    """Return a compiled Loopty call shared weakly per context and owned by *wrangler*."""
-    local_cache = getattr(wrangler, "_list1_canon_executors", None)
-    if local_cache is None:
-        local_cache = {}
-        wrangler._list1_canon_executors = local_cache
-    cached = local_cache.get(key)
-    if cached is not None:
-        return cached
+    """Return a compiled Loopty call shared weakly per context and owned by *wrangler*.
+
+    Entries for the wrangler's own queue are kept in its primary cache; transient
+    queue overrides (e.g. ``accumulate(..., queue=other_queue)``) are kept in a
+    small bounded LRU so dropped caller queues are not retained indefinitely.
+    """
+    primary_queue = getattr(wrangler, "queue", None)
+    is_override = primary_queue is not None and queue != primary_queue
+
+    if is_override:
+        override_cache = getattr(wrangler, "_list1_canon_override_executors", None)
+        if override_cache is None:
+            override_cache = OrderedDict()
+            wrangler._list1_canon_override_executors = override_cache
+        cached = override_cache.get(key)
+        if cached is not None:
+            if cached.queue == queue:
+                override_cache.move_to_end(key)
+                return cached
+            override_cache.pop(key, None)
+        target_cache = override_cache
+    else:
+        local_cache = getattr(wrangler, "_list1_canon_executors", None)
+        if local_cache is None:
+            local_cache = OrderedDict()
+            wrangler._list1_canon_executors = local_cache
+        cached = local_cache.get(key)
+        if cached is not None:
+            if cached.queue == queue:
+                return cached
+            local_cache.pop(key, None)
+        target_cache = local_cache
 
     ctx = queue.context
     try:
@@ -590,16 +627,28 @@ def _get_cached_compiled(wrangler, queue: cl.CommandQueue, key: tuple, build_fn)
         if ref is not None:
             shared = ref()
             if shared is not None and shared.queue == queue:
-                local_cache[key] = shared
+                target_cache[key] = shared
+                if is_override:
+                    while len(target_cache) > _MAX_OVERRIDE_QUEUE_CACHE:
+                        target_cache.popitem(last=False)
                 return shared
+            if shared is None:
+                ctx_cache.pop(key, None)
 
     compiled = build_fn()
     if ctx_cache is not None:
+        if len(ctx_cache) > 64:
+            dead = [k for k, r in ctx_cache.items() if r() is None]
+            for k in dead:
+                ctx_cache.pop(k, None)
         try:
             ctx_cache[key] = weakref.ref(compiled)
         except TypeError:
             pass
-    local_cache[key] = compiled
+    target_cache[key] = compiled
+    if is_override:
+        while len(target_cache) > _MAX_OVERRIDE_QUEUE_CACHE:
+            target_cache.popitem(last=False)
     return compiled
 
 
@@ -671,6 +720,9 @@ def execute_list1_loopy(
     mat_dtype = np.dtype(orbit_dev.canon_mats_T_dev.dtype)
     res_dtype = np.dtype(out_work_dev.dtype)
     work_dtype = np.result_type(coef_dtype, mat_dtype)
+    if not np.issubdtype(coef_dtype, np.inexact):
+        mode_coefs_dev = mode_coefs_dev.astype(work_dtype, queue=queue)
+        coef_dtype = np.dtype(mode_coefs_dev.dtype)
     has_disp = plan.disp_source_factor_dev is not None
     has_ext = (
         plan.target_ext_table_lev_dev is not None
@@ -683,19 +735,20 @@ def execute_list1_loopy(
     box_gather_i32 = (
         plan.box_gather_idx_i32_dev
         if plan.box_gather_idx_i32_dev is not None
-        else plan.box_gather_idx_dev.astype(np.int32, queue=queue)
+        else plan.box_gather_idx_dev.with_queue(queue).astype(np.int32, queue=queue)
     )
     target_gather_i32 = (
         plan.target_gather_idx_i32_dev
         if plan.target_gather_idx_i32_dev is not None
-        else plan.target_gather_idx_dev.astype(np.int32, queue=queue)
+        else plan.target_gather_idx_dev.with_queue(queue).astype(np.int32, queue=queue)
     )
     csr_counts = (
         plan.csr_counts_dev
         if plan.csr_counts_dev is not None
-        else (plan.csr_starts_dev[1:] - plan.csr_starts_dev[:-1]).astype(
-            np.int64, queue=queue
-        )
+        else (
+            plan.csr_starts_dev.with_queue(queue)[1:]
+            - plan.csr_starts_dev.with_queue(queue)[:-1]
+        ).astype(np.int64, queue=queue)
     )
     pair_sbox_rows = (
         plan.pair_sbox_rows_dev
@@ -782,6 +835,110 @@ def execute_list1_loopy(
         extra_kwargs["target_ext_scale"] = plan.target_ext_scale_dev
 
     def _run_main(kind: str):
+        nonlocal wait_for
+        if kind == "cpu":
+            # Stage per-pair gathered source modes into a private length-n_q
+            # window so each pair gathers mode_coefs once instead of n_q times.
+            if not accumulate or has_disp or has_ext:
+                init_key = (
+                    "list1_target_init",
+                    id(queue),
+                    coef_dtype.str,
+                    mat_dtype.str,
+                    res_dtype.str,
+                    has_disp,
+                    has_ext,
+                    accumulate,
+                )
+                init_compiled = _get_cached_compiled(
+                    wrangler,
+                    queue,
+                    init_key,
+                    lambda: list1_target_init_schedule(
+                        coef_dtype,
+                        mat_dtype,
+                        res_dtype,
+                        has_disp=has_disp,
+                        has_ext=has_ext,
+                        accumulate=accumulate,
+                    )
+                    .compiled(queue)
+                    .checking_once(),
+                )
+                init_kwargs: dict[str, Any] = {
+                    "result": out_work_dev,
+                    "target_gather_idx": target_gather_i32,
+                }
+                if has_disp:
+                    init_kwargs["pairs"] = csr_counts
+                    init_kwargs["pair_sbox"] = Rows(
+                        pair_sbox_rows, offsets=plan.csr_starts_dev
+                    )
+                    init_kwargs["box_disp_mass"] = extra_kwargs["box_disp_mass"]
+                if has_ext:
+                    init_kwargs["mode_coefs"] = mode_coefs_dev
+                    init_kwargs["ext_nmlz"] = extra_kwargs["ext_nmlz"]
+                    init_kwargs["target_ext_table_lev"] = extra_kwargs[
+                        "target_ext_table_lev"
+                    ]
+                    init_kwargs["target_ext_scale"] = extra_kwargs["target_ext_scale"]
+                init_compiled(wait_for=wait_for or None, **init_kwargs)
+                evt_init = init_compiled.last_event
+                if evt_init is not None:
+                    wait_for = [evt_init]
+
+            if plan.n_pairs == 0:
+                return wait_for[0] if wait_for else None
+
+            csr_counts_i32 = (
+                plan.csr_counts_i32_dev
+                if plan.csr_counts_i32_dev is not None
+                else csr_counts.with_queue(queue).astype(np.int32, queue=queue)
+            )
+            max_pairs = (
+                plan.max_pairs
+                if plan.max_pairs > 0
+                else int(csr_counts_i32.get(queue=queue).max()) + 1
+            )
+            staged_deps = list(wait_for)
+            staged_deps.extend(getattr(csr_counts_i32, "events", ()))
+            staged_key = (
+                "list1_canon_csr",
+                id(queue),
+                n_q,
+                coef_dtype.str,
+                mat_dtype.str,
+                res_dtype.str,
+                "cpu",
+            )
+            staged_compiled = _get_cached_compiled(
+                wrangler,
+                queue,
+                staged_key,
+                lambda: list1_canon_csr_cpu_staged_schedule(
+                    n_q, coef_dtype, mat_dtype, res_dtype
+                )
+                .compiled(queue)
+                .checking_once(),
+            )
+            staged_compiled(
+                wait_for=staged_deps or None,
+                max_pairs=max_pairs,
+                canon_mats_T=orbit_dev.canon_mats_T_dev,
+                mode_coefs=mode_coefs_dev,
+                result=out_work_dev,
+                case_inv_perm=orbit_dev.case_inv_perm_dev,
+                case_fwd_perm=orbit_dev.case_fwd_perm_dev,
+                box_gather_idx=box_gather_i32,
+                target_gather_idx=target_gather_i32,
+                pairs=csr_counts_i32,
+                pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
+                pair_mat_id=Rows(pair_mat_id_rows, offsets=plan.csr_starts_dev),
+                pair_case=Rows(pair_case_rows, offsets=plan.csr_starts_dev),
+                pair_scale=Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
+            )
+            return staged_compiled.last_event
+
         main_key = (
             "list1_canon_csr",
             id(queue),
@@ -842,23 +999,7 @@ def execute_list1_loopy(
         evt = cl.enqueue_marker(queue, wait_for=wait_for or None)
 
     if out_needs_copyback:
-        itemsize = int(out_pot_dev.dtype.itemsize)
-        stride = int(out_pot_dev.strides[0])
-        if stride > 0:
-            evt = cl.enqueue_copy(
-                queue,
-                out_pot_dev.base_data,
-                out_work_dev.data,
-                src_origin=(0, 0, 0),
-                dst_origin=(int(out_pot_dev.offset), 0, 0),
-                region=(itemsize, int(out_pot_dev.shape[0]), 1),
-                src_pitches=(itemsize, 0),
-                dst_pitches=(stride, 0),
-                wait_for=[evt],
-            )
-        else:
-            out_pot_dev.set(out_work_dev.get(queue=queue), queue=queue)
-            evt = cl.enqueue_marker(queue)
+        evt = copy_1d_to_strided(queue, out_work_dev, out_pot_dev, wait_for=[evt])
 
     if out_is_dev:
         if evt not in out_pot_dev.events:

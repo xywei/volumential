@@ -16,13 +16,20 @@ from loopty.typing import facts_for
 
 from volumential.wranglers import list1_gemm, list4_geometry
 from volumential.wranglers._list_loopty_kernels import (
+    copy_1d_to_strided,
     ensure_contiguous_1d,
     list1_box_disp_mass_schedule,
+    list1_canon_csr_cpu_staged_schedule,
     list1_canon_csr_schedule,
+    list1_target_init_schedule,
     list4_geometry_apply,
     list4_geometry_schedule,
     make_list1_box_disp_mass_kernel,
+    make_list1_canon_csr_cpu_staged_kernel,
     make_list1_canon_csr_kernel,
+    make_list1_target_init_kernel,
+    reverse_elements_bytes,
+    reverse_elements_bytes_schedule,
 )
 
 try:
@@ -50,7 +57,10 @@ def _assert_all_obligations_decided(kern, schedules) -> None:
         assert sched_facts, f"expected non-empty schedule facts for {sched}"
         for fact in sched_facts:
             assert fact.status is not Status.REFUTED, fact
-            assert fact.status is Status.DECIDED, fact
+            if fact.kind == "assumption":
+                assert fact.status is Status.ASSUMED, fact
+            else:
+                assert fact.status is Status.DECIDED, fact
 
 
 def _random_array(rng: np.random.Generator, shape: tuple[int, ...], dtype: np.dtype):
@@ -485,4 +495,299 @@ def test_ensure_contiguous_1d_zero_copy_offset_and_strided_copy() -> None:
     copied = ensure_contiguous_1d(queue, strided_view)
     assert copied is not strided_view and copied.flags.c_contiguous
     np.testing.assert_array_equal(copied.get(queue), raw[1::2])
+
+
+def test_execute_list1_loopy_promotes_integer_mode_coefs() -> None:
+    """Integer mode_coefs (e.g. int64 indicator densities) promote cleanly to float."""
+    from types import SimpleNamespace
+
+    from volumential.wranglers.list1_gemm import (
+        GroupedOrbitDeviceData,
+        GroupedOrbitMatrices,
+        List1CanonicalCSRPlan,
+        execute_list1_loopy,
+    )
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    n_q = 4
+    n_tboxes = 2
+    n_pts = n_tboxes * n_q
+
+    canon_mat = np.arange(1, n_q * n_q + 1, dtype=np.float64).reshape(1, n_q, n_q)
+    canon_mat_T = np.ascontiguousarray(np.swapaxes(canon_mat, -1, -2))
+    perm = np.arange(n_q, dtype=np.int32).reshape(1, n_q)
+    gather = np.arange(n_pts, dtype=np.int64).reshape(n_tboxes, n_q)
+
+    orbit_data = GroupedOrbitMatrices(
+        canonical_matrices=canon_mat.reshape(1, 1, n_q, n_q),
+        case_to_orbit=np.zeros(1, dtype=np.int32),
+        case_fwd_perm=perm,
+        case_inv_perm=perm,
+        case_sign=np.ones(1, dtype=np.int8),
+        mode_nmlz=np.ones((1, n_q), dtype=np.float64),
+        exterior_mode_nmlz=np.zeros((1, n_q), dtype=np.float64),
+        case_indices=np.zeros(1, dtype=np.int32),
+        encoding_base=1,
+        encoding_shift=0,
+        n_q_points=n_q,
+        n_tables=1,
+        dim=2,
+    )
+    orbit_dev = GroupedOrbitDeviceData(
+        canon_mats_dev=cla.to_device(queue, canon_mat),
+        canon_mats_T_dev=cla.to_device(queue, canon_mat_T),
+        case_inv_perm_dev=cla.to_device(queue, perm),
+        case_fwd_perm_dev=cla.to_device(queue, perm),
+        mode_nmlz0_dev=cla.to_device(queue, np.ones(n_q, dtype=np.float64)),
+        exterior_mode_nmlz_dev=cla.to_device(queue, np.zeros((1, n_q), dtype=np.float64)),
+    )
+    plan = List1CanonicalCSRPlan(
+        n_active_boxes=n_tboxes,
+        n_tboxes=n_tboxes,
+        n_pairs=2,
+        box_gather_idx_dev=cla.to_device(queue, gather),
+        target_gather_idx_dev=cla.to_device(queue, gather),
+        csr_starts_dev=cla.to_device(queue, np.array([0, 1, 2], dtype=np.int32)),
+        pair_sbox_dev=cla.to_device(queue, np.array([0, 1], dtype=np.int32)),
+        pair_mat_id_dev=cla.to_device(queue, np.array([0, 0], dtype=np.int32)),
+        pair_case_dev=cla.to_device(queue, np.array([0, 0], dtype=np.int32)),
+        pair_scale_dev=cla.to_device(queue, np.array([1.0, 2.0], dtype=np.float64)),
+        disp_source_factor_dev=None,
+        target_ext_table_lev_dev=None,
+        target_ext_scale_dev=None,
+    )
+
+    wrangler = SimpleNamespace()
+    coefs_i64 = cla.to_device(queue, np.arange(1, n_pts + 1, dtype=np.int64))
+    coefs_f64 = cla.to_device(queue, np.arange(1, n_pts + 1, dtype=np.float64))
+    out_i64 = cla.zeros(queue, (n_pts,), dtype=np.float64)
+    out_f64 = cla.zeros(queue, (n_pts,), dtype=np.float64)
+
+    execute_list1_loopy(
+        wrangler=wrangler,
+        queue=queue,
+        orbit_data=orbit_data,
+        orbit_dev=orbit_dev,
+        plan=plan,
+        mode_coefs=coefs_i64,
+        out_pot=out_i64,
+    )
+    execute_list1_loopy(
+        wrangler=wrangler,
+        queue=queue,
+        orbit_data=orbit_data,
+        orbit_dev=orbit_dev,
+        plan=plan,
+        mode_coefs=coefs_f64,
+        out_pot=out_f64,
+    )
+    np.testing.assert_allclose(out_i64.get(queue), out_f64.get(queue), rtol=1e-13, atol=1e-13)
+
+
+def test_reverse_and_zero_stride_1d_views() -> None:
+    """Negative-stride views gather/scatter on device; zero-stride reads 1 element."""
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    _assert_all_obligations_decided(
+        reverse_elements_bytes, [reverse_elements_bytes_schedule()]
+    )
+
+    raw = np.arange(12, dtype=np.float64)
+    buf = cla.to_device(queue, raw)
+
+    # Full reversed view and strided reversed slice
+    for view, expected in [
+        (buf[::-1], raw[::-1]),
+        (buf[10:1:-2], raw[10:1:-2]),
+    ]:
+        assert view.strides[0] < 0
+        gathered = ensure_contiguous_1d(queue, view)
+        np.testing.assert_array_equal(gathered.get(queue), expected)
+
+    # Scatter back into reversed view and strided reversed slice without disturbing neighbors
+    dst_host = np.full(12, -5.0, dtype=np.float64)
+    dst_buf = cla.to_device(queue, dst_host.copy())
+    src_vals = np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float64)
+    src_dev = cla.to_device(queue, src_vals)
+    evt = copy_1d_to_strided(queue, src_dev, dst_buf[10:1:-2])
+    evt.wait()
+    expected_dst = dst_host.copy()
+    expected_dst[10:1:-2] = src_vals
+    np.testing.assert_array_equal(dst_buf.get(queue), expected_dst)
+
+    # Zero-stride (broadcast) 1D view
+    bcast = cla.Array(
+        queue,
+        (5,),
+        np.float64,
+        data=buf.base_data,
+        offset=3 * np.dtype(np.float64).itemsize,
+        strides=(0,),
+    )
+    np.testing.assert_array_equal(
+        ensure_contiguous_1d(queue, bcast).get(queue), np.full(5, 3.0)
+    )
+    with pytest.raises(ValueError, match="zero-stride"):
+        copy_1d_to_strided(queue, src_dev, bcast)
+
+
+@pytest.mark.parametrize("has_disp", [False, True])
+@pytest.mark.parametrize("has_ext", [False, True])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_list1_cpu_staged_obligations_and_private_window(
+    has_disp: bool, has_ext: bool, accumulate: bool
+) -> None:
+    """Staged CPU List 1 schedules discharge obligations and stage x_s in private memory."""
+    from loopty.executor import emit_code
+
+    init_kern = make_list1_target_init_kernel(
+        np.float64,
+        np.float64,
+        np.float64,
+        has_disp=has_disp,
+        has_ext=has_ext,
+        accumulate=accumulate,
+    )
+    init_sched = list1_target_init_schedule(
+        np.float64,
+        np.float64,
+        np.float64,
+        has_disp=has_disp,
+        has_ext=has_ext,
+        accumulate=accumulate,
+    )
+    _assert_all_obligations_decided(init_kern, [init_sched])
+
+    if not has_disp and not has_ext and not accumulate:
+        staged_kern = make_list1_canon_csr_cpu_staged_kernel(
+            np.float64, np.float64, np.float64
+        )
+        staged_sched = list1_canon_csr_cpu_staged_schedule(
+            16, np.float64, np.float64, np.float64
+        )
+        _assert_all_obligations_decided(staged_kern, [staged_sched])
+        code = emit_code(staged_sched)
+        assert "double x_s_window[16];" in code
+
+
+def test_execute_list1_loopy_reversed_output_and_override_cache() -> None:
+    """execute_list1_loopy scatters into reversed outputs and bounds override-queue caches."""
+    from types import SimpleNamespace
+
+    from volumential.wranglers.list1_gemm import (
+        GroupedOrbitDeviceData,
+        GroupedOrbitMatrices,
+        List1CanonicalCSRPlan,
+        _MAX_OVERRIDE_QUEUE_CACHE,
+        execute_list1_loopy,
+    )
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    n_q = 4
+    n_tboxes = 2
+    n_pts = n_tboxes * n_q
+
+    canon_mat = np.arange(1, n_q * n_q + 1, dtype=np.float64).reshape(1, n_q, n_q)
+    canon_mat_T = np.ascontiguousarray(np.swapaxes(canon_mat, -1, -2))
+    perm = np.arange(n_q, dtype=np.int32).reshape(1, n_q)
+    gather = np.arange(n_pts, dtype=np.int64).reshape(n_tboxes, n_q)
+
+    orbit_data = GroupedOrbitMatrices(
+        canonical_matrices=canon_mat.reshape(1, 1, n_q, n_q),
+        case_to_orbit=np.zeros(1, dtype=np.int32),
+        case_fwd_perm=perm,
+        case_inv_perm=perm,
+        case_sign=np.ones(1, dtype=np.int8),
+        mode_nmlz=np.ones((1, n_q), dtype=np.float64),
+        exterior_mode_nmlz=np.zeros((1, n_q), dtype=np.float64),
+        case_indices=np.zeros(1, dtype=np.int32),
+        encoding_base=1,
+        encoding_shift=0,
+        n_q_points=n_q,
+        n_tables=1,
+        dim=2,
+    )
+    orbit_dev = GroupedOrbitDeviceData(
+        canon_mats_dev=cla.to_device(queue, canon_mat),
+        canon_mats_T_dev=cla.to_device(queue, canon_mat_T),
+        case_inv_perm_dev=cla.to_device(queue, perm),
+        case_fwd_perm_dev=cla.to_device(queue, perm),
+        mode_nmlz0_dev=cla.to_device(queue, np.ones(n_q, dtype=np.float64)),
+        exterior_mode_nmlz_dev=cla.to_device(queue, np.zeros((1, n_q), dtype=np.float64)),
+    )
+    plan = List1CanonicalCSRPlan(
+        n_active_boxes=n_tboxes,
+        n_tboxes=n_tboxes,
+        n_pairs=2,
+        box_gather_idx_dev=cla.to_device(queue, gather),
+        target_gather_idx_dev=cla.to_device(queue, gather),
+        csr_starts_dev=cla.to_device(queue, np.array([0, 1, 2], dtype=np.int32)),
+        pair_sbox_dev=cla.to_device(queue, np.array([0, 1], dtype=np.int32)),
+        pair_mat_id_dev=cla.to_device(queue, np.array([0, 0], dtype=np.int32)),
+        pair_case_dev=cla.to_device(queue, np.array([0, 0], dtype=np.int32)),
+        pair_scale_dev=cla.to_device(queue, np.array([1.0, 2.0], dtype=np.float64)),
+        disp_source_factor_dev=None,
+        target_ext_table_lev_dev=None,
+        target_ext_scale_dev=None,
+    )
+
+    wrangler = SimpleNamespace(queue=queue)
+    coefs_host = np.arange(1, n_pts + 1, dtype=np.float64)
+    coefs_rev_buf = cla.to_device(queue, coefs_host[::-1].copy())
+    coefs_rev = coefs_rev_buf[::-1]
+
+    for accumulate in (False, True):
+        init_host = np.arange(10, 10 + n_pts, dtype=np.float64)
+        out_contig = cla.to_device(queue, init_host.copy())
+        out_rev_buf = cla.to_device(queue, init_host[::-1].copy())
+        out_rev = out_rev_buf[::-1]
+
+        _, evt_c = execute_list1_loopy(
+            wrangler=wrangler,
+            queue=queue,
+            orbit_data=orbit_data,
+            orbit_dev=orbit_dev,
+            plan=plan,
+            mode_coefs=cla.to_device(queue, coefs_host),
+            out_pot=out_contig,
+            accumulate=accumulate,
+        )
+        _, evt_r = execute_list1_loopy(
+            wrangler=wrangler,
+            queue=queue,
+            orbit_data=orbit_data,
+            orbit_dev=orbit_dev,
+            plan=plan,
+            mode_coefs=coefs_rev,
+            out_pot=out_rev,
+            accumulate=accumulate,
+        )
+        evt_c.wait()
+        evt_r.wait()
+        np.testing.assert_allclose(
+            out_rev_buf.get(queue)[::-1],
+            out_contig.get(queue),
+            rtol=1e-13,
+            atol=1e-13,
+        )
+
+    # Transient override queues stay bounded by _MAX_OVERRIDE_QUEUE_CACHE
+    for _ in range(_MAX_OVERRIDE_QUEUE_CACHE + 4):
+        q_override = cl.CommandQueue(ctx)
+        out_tmp = cla.zeros(q_override, (n_pts,), dtype=np.float64)
+        _, evt = execute_list1_loopy(
+            wrangler=wrangler,
+            queue=q_override,
+            orbit_data=orbit_data,
+            orbit_dev=orbit_dev,
+            plan=plan,
+            mode_coefs=cla.to_device(q_override, coefs_host),
+            out_pot=out_tmp,
+        )
+        evt.wait()
+    assert len(wrangler._list1_canon_override_executors) <= _MAX_OVERRIDE_QUEUE_CACHE
+
+
 

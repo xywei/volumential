@@ -622,7 +622,7 @@ wheels = [
 
 [[package]]
 name = "loopty"
-version = "0.7.0"
+version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "islpy" },
@@ -631,9 +631,9 @@ dependencies = [
     { name = "numpy" },
     { name = "pymbolic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7c/c2/366330fbadb04fef8b421284b5aceec167e97946a89d4f779906bcf63061/loopty-0.7.0.tar.gz", hash = "sha256:35b0af3bf2c5353c6946771ceb1f8dde4b6eacc589b88305d805f416f4e587e1", size = 3162129, upload-time = "2026-12-15T18:33:30.887Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/9b/ddcac98356c22217b3b3614ec764c439e431439897b9fcf5e6da7d1d70cf/loopty-0.7.1.tar.gz", hash = "sha256:760b5d52a5c58b2fab93e85761560a140825008c4c93bbf85a30cf4319502b75", size = 3162497, upload-time = "2026-12-15T19:57:27.817Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ed/50/8899f0c6f6e811687316f660202df640ee0f44690dfb74e2bde870391754/loopty-0.7.0-py3-none-any.whl", hash = "sha256:e258056e670d9a7c0722fc6483fbfa2908e48053e9ae7a879e6f9d68c4d2c6c6", size = 1328617, upload-time = "2026-12-15T18:33:29.15Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/78/1799140f6bd843806c35ffb13cf2bc78a864b4e1e718e4b8ddfa700dac75/loopty-0.7.1-py3-none-any.whl", hash = "sha256:12d5c8af1f3182429bf9d81a4a6fd75828fc36581466b15849d0258407d0e7d2", size = 1328602, upload-time = "2026-12-15T19:57:26.207Z" },
 ]
 
 [[package]]
@@ -1794,7 +1794,7 @@ requires-dist = [
     { name = "gmsh-interop", marker = "extra == 'gmsh-support'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
     { name = "gmsh-interop", marker = "extra == 'test'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
     { name = "interrogate", marker = "extra == 'doc'" },
-    { name = "loopty", specifier = ">=0.7.0" },
+    { name = "loopty", specifier = ">=0.7.1" },
     { name = "loopy", git = "https://github.com/inducer/loopy.git?rev=8807bdd42344ef619106866f8f41908e1a461a6f" },
     { name = "meshmode", git = "https://github.com/inducer/meshmode.git?rev=fa2d5450a42468ef31b9b8f420e2514465ba7a5c" },
     { name = "modepy", git = "https://github.com/inducer/modepy.git?rev=a0f44097f4f470c9107c60ef322512ecabda1174" },
