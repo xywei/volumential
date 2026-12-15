@@ -3,12 +3,14 @@
 from dataclasses import dataclass
 from itertools import pairwise
 
+import loopy as lp
 import numpy as np
 
-import pyopencl as cl
 import pyopencl.array as cla
 from pyopencl.tools import context_dependent_memoize
 from pytools.obj_array import new_1d as obj_array_1d
+
+from volumential.dmk.loopy_kernels import resolve_transform_kind
 
 
 @dataclass(frozen=True)
@@ -23,30 +25,59 @@ class _LevelPlan:
 
 
 @context_dependent_memoize
-def _apply_program(context):
-    return cl.Program(
-        context,
+def _apply_executor(context, transform_kind: str, wg_size: int):
+    knl = lp.make_kernel(
+        [
+            "{[row, k]: 0 <= row < n_rows and 0 <= k < ncoeff}",
+            "{[pair]: p_start <= pair < p_end}",
+            "{[c]: 0 <= c < ncoarse}",
+        ],
         """
-        #pragma OPENCL EXTENSION cl_khr_fp64 : enable
-        __kernel void apply(__global double *out, __global const double *weights,
-                long weight_offset, long weight_stride, __global const long *gather,
-                __global const long *offsets, __global const long *starts,
-                __global const long *matrix_ids, __global const long *source_rows,
-                __global const double *matrices, long ncoeff, long ncoarse)
-        {
-            long row = get_global_id(0);
-            long k = get_global_id(1);
-            double sum = 0;
-            for (long pair = starts[row]; pair < starts[row+1]; ++pair) {
-                long m = (matrix_ids[pair] * ncoeff + k) * ncoarse;
-                long g = source_rows[pair] * ncoarse;
-                for (long c = 0; c < ncoarse; ++c)
-                    sum += matrices[m+c] * weights[weight_offset + weight_stride*gather[g+c]];
-            }
-            out[offsets[row]+k] = sum;
-        }
-    """,
-    ).build()
+        for row, k
+            <> p_start = starts[row]
+            <> p_end = starts[row + 1]
+            <> acc = sum(pair, sum(c,
+                matrices[matrix_ids[pair], k, c]
+                * weights[gather[source_rows[pair], c]]))
+            out[offsets[row] + k] = acc
+        end
+        """,
+        [
+            lp.GlobalArg("out", np.float64, shape=("n_out",), offset=lp.auto),
+            lp.GlobalArg(
+                "weights",
+                np.float64,
+                shape=("n_weights",),
+                dim_tags="stride:auto",
+                offset=lp.auto,
+            ),
+            lp.GlobalArg("gather", np.int64, shape=("n_src_rows", "ncoarse"), offset=lp.auto),
+            lp.GlobalArg("offsets", np.int64, shape=("n_rows",), offset=lp.auto),
+            lp.GlobalArg("starts", np.int64, shape=("n_rows + 1",), offset=lp.auto),
+            lp.GlobalArg("matrix_ids", np.int64, shape=("n_pairs",), offset=lp.auto),
+            lp.GlobalArg("source_rows", np.int64, shape=("n_pairs",), offset=lp.auto),
+            lp.GlobalArg(
+                "matrices",
+                np.float64,
+                shape=("n_mats", "ncoeff", "ncoarse"),
+                offset=lp.auto,
+            ),
+            lp.ValueArg(
+                "n_rows, n_out, n_weights, n_src_rows, n_pairs, n_mats, ncoeff, ncoarse",
+                np.int64,
+            ),
+        ],
+        name=f"list4_geometry_apply_{transform_kind}",
+        lang_version=(2018, 2),
+        assumptions="n_rows >= 1 and ncoeff >= 1 and ncoarse >= 1",
+        silenced_warnings=["write_race(insn)", "write_race(insn_1)", "write_race(insn_2)"],
+    )
+    if transform_kind == "gpu":
+        knl = lp.split_iname(knl, "k", wg_size, outer_tag="g.0", inner_tag="l.0")
+        knl = lp.tag_inames(knl, {"row": "g.1"})
+    else:
+        knl = lp.tag_inames(knl, {"row": "g.0"})
+    return knl.executor(context)
 
 
 def _unit_columns(wrangler, level, nodes, center):
@@ -156,7 +187,8 @@ def apply_geometry_groups(wrangler, groups, strengths):
         raise ValueError("a real Laplace geometry plan needs real strengths")
     weights = weights.astype(np.float64) if weights.dtype != np.float64 else weights
     gather, plans = groups
-    kernel = cl.Kernel(_apply_program(queue.context), "apply")
+    transform_kind, wg_size = resolve_transform_kind(queue, "auto")
+    executor = _apply_executor(queue.context, transform_kind, wg_size)
     for plan in plans:
         arrays = [
             gather,
@@ -166,18 +198,25 @@ def apply_geometry_groups(wrangler, groups, strengths):
             plan.source_rows,
             plan.matrices,
         ]
-        _, ncoeff, ncoarse = plan.matrices.shape
-        evt = kernel(
+        n_mats, ncoeff, ncoarse = plan.matrices.shape
+        evt, _ = executor(
             queue,
-            (plan.offsets.size, ncoeff),
-            None,
-            result.data,
-            weights.base_data,
-            np.int64(weights.offset // weights.dtype.itemsize),
-            np.int64(weights.strides[0] // weights.dtype.itemsize),
-            *(a.data for a in arrays),
-            np.int64(ncoeff),
-            np.int64(ncoarse),
+            out=result,
+            weights=weights,
+            gather=gather,
+            offsets=plan.offsets,
+            starts=plan.starts,
+            matrix_ids=plan.matrix_ids,
+            source_rows=plan.source_rows,
+            matrices=plan.matrices,
+            n_rows=np.int64(plan.offsets.size),
+            n_out=np.int64(result.size),
+            n_weights=np.int64(weights.size),
+            n_src_rows=np.int64(gather.shape[0]),
+            n_pairs=np.int64(plan.matrix_ids.size),
+            n_mats=np.int64(n_mats),
+            ncoeff=np.int64(ncoeff),
+            ncoarse=np.int64(ncoarse),
             wait_for=[e for a in [result, weights, *arrays] for e in a.events],
         )
         result.add_event(evt)

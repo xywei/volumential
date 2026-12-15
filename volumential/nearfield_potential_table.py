@@ -245,6 +245,19 @@ def _kernel_symmetry_meta(kernel):
     if hasattr(kernel, "inner_kernel"):
         return _kernel_symmetry_meta(kernel.inner_kernel)
 
+    # Sumpy Cartesian tensor component kernels (Stokeslet, Elasticity,
+    # Brinkmanlet, Stresslet, BrinkmanStress) carry icomp/jcomp/(kcomp).
+    if hasattr(kernel, "icomp") and hasattr(kernel, "jcomp"):
+        axes = tuple(
+            int(getattr(kernel, attr))
+            for attr in ("icomp", "jcomp", "kcomp")
+            if hasattr(kernel, attr)
+        )
+        return (
+            lambda signs, perm, _axes=axes: all(perm[i] == i for i in _axes),
+            lambda signs, perm, _axes=axes: int(np.prod([signs[i] for i in _axes])),
+        )
+
     return (lambda s, p: True), (lambda s, p: 1)
 
 

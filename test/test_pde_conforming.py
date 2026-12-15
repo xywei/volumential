@@ -390,27 +390,27 @@ def test_incompatible_configurations_fall_back_cleanly(fp64_queue, tmp_path):
     u_plain = drive_volume_fmm(trav, w_plain, sw_dev, f_dev)[0].get(queue)
     assert np.linalg.norm(u_plain - u_ref) / np.linalg.norm(u_ref) < 1e-14
 
-    # Unsupported base kernel (Biharmonic) -> automatic fallback
-    bknl = sk.BiharmonicKernel(dim)
-    ti_bih = FPNDSumpyTreeIndependentDataForWrangler(
+    # Unsupported base kernel (Heat) -> automatic fallback
+    hknl = sk.HeatKernel(dim)
+    ti_heat = FPNDSumpyTreeIndependentDataForWrangler(
         ctx,
         multipole_expansion_factory=lambda o, use_rscale=True: (
             sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
-                bknl, o, use_rscale=use_rscale
+                hknl, o, use_rscale=use_rscale
             )
         ),
         local_expansion_factory=lambda o, use_rscale=True: (
             sel.LinearPDEConformingVolumeTaylorLocalExpansion(
-                bknl, o, use_rscale=use_rscale
+                hknl, o, use_rscale=use_rscale
             )
         ),
-        target_kernels=[bknl],
+        target_kernels=[hknl],
     )
-    w_bih = FPNDSumpyExpansionWrangler(
-        ti_bih, queue, trav, np.float64, l2o, {repr(bknl): tbl}, q,
+    w_heat = FPNDSumpyExpansionWrangler(
+        ti_heat, queue, trav, np.float64, l2o, {repr(hknl): tbl}, q,
         pde_conforming=True,
     )
-    assert w_bih._pde_conforming_engine is None
+    assert w_heat._pde_conforming_engine is None
 
     # Mismatched explicit source_kernels vs target_kernels -> automatic fallback
     sknl = sk.AxisSourceDerivative(0, sk.LaplaceKernel(dim))

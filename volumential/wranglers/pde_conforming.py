@@ -3,30 +3,32 @@
 
 Accelerates the leaf stages (P2M, List 1, and L2P) of
 :class:`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler` for
-2D and 3D scalar Laplace, Helmholtz, and Yukawa volume potentials — including
-single or multi-kernel axis target/source derivatives — using Sumpy's
-``LinearPDEConformingVolumeTaylor`` expansions:
+2D and 3D Laplace, Helmholtz, Yukawa, Biharmonic, Stokeslet, Stresslet,
+Elasticity (Navier--Cauchy), and Brinkmanlet volume potentials — including
+single- or multi-kernel axis target/source derivatives and multi-source-kernel
+P2M — using Sumpy's ``LinearPDEConformingVolumeTaylor`` expansions:
 
 1. **Separable Chebyshev source encoding** (:math:`O(q^{d+1})`) from the
    :math:`q^d` Gauss--Legendre box grid into ``max`` (default, source-exact),
    ``euclidean`` (:math:`\\ell_2`-ball), or ``total`` modal spaces, computed
    once in P2M and reused across all target kernels in List 1.
 2. **Oblique muted-bubble elimination** (optional, default on): strips
-   double-vanishing interior bubbles :math:`(-\\Delta + \\sigma)(\\Phi^2 w)`
+   interior vanishing bubbles (:math:`(-\\Delta + \\sigma)(\\Phi^2 w)` for
+   second-order PDEs, and double-clamped :math:`\\Delta^2(\\Phi^4 w)` or
+   :math:`(-\\Delta)(-\\Delta + \\sigma)(\\Phi^4 w)` for fourth-order PDEs)
    via highest-degree pivots per :math:`2^d` parity sector so smooth low-order
    densities have zero bubble amplitude while exact bubble potentials (and
    their derivatives) are preserved locally inside :math:`u_p`.
 3. **Parity-blocked modal P2M**: replaces per-point symbolic P2E with an
    :math:`O(q^{d+1})` 1D transform plus a :math:`2^d`-way block-diagonal modal
-   matrix (probed once at unit scale for homogeneous Laplace, or once per
-   active source level for parameterized Helmholtz/Yukawa).
+   matrix (probed once at unit scale for homogeneous PDEs, or once per active
+   source level for parameterized Helmholtz, Yukawa, and Brinkmanlet PDEs).
 4. **Conforming-target List 1 + online local particular solution** :math:`u_p`:
    computes an exact :math:`O_h`-symmetric local particular solution (and its
-   exact derivatives) via parity-blocked Neumann series for
-   :math:`(-\\Delta + \\sigma) u_p = f`, subtracts it on self boxes, and
-   projects all active List 1 cases onto Sumpy's exact undifferentiated
-   ``LinearPDEConformingVolumeTaylor`` harmonic/PDE-conforming basis
-   :math:`\\mathcal{H}_p`.
+   exact derivatives) via parity-blocked :math:`S_{\\text{lap}}` / Neumann
+   series, subtracts it on self boxes, and projects all active List 1 cases
+   onto Sumpy's exact undifferentiated ``LinearPDEConformingVolumeTaylor``
+   basis :math:`\\mathcal{H}_p`.
 5. **Fused L2P + octant-folded parity decode**: adds ``rscale``-scaled Sumpy
    local expansions directly into the List 1 :math:`\\mathcal{H}_p`
    accumulator (zero-flop elementwise add for undifferentiated targets; small
@@ -190,18 +192,27 @@ def normalize_pde_conforming_config(
 
 @dataclass(frozen=True)
 class _ParsedPDEKernel:
-    """Unwrapped axis-derivative descriptor for a Laplace, Helmholtz, or Yukawa kernel."""
+    """Unwrapped axis-derivative descriptor for a supported PDE kernel."""
 
     kernel: Any
     base_kernel: Any
-    pde_kind: str  # "laplace" | "helmholtz" | "yukawa"
+    pde_kind: str  # laplace|helmholtz|yukawa|biharmonic|stokeslet|elasticity|stresslet|brinkmanlet
+    pde_order: int  # 2 or 4
+    base_power: int  # homogeneous box-extent power of undifferentiated volume potential
     dim: int
-    sigma: float | complex  # (-Delta + sigma) G_phys = +delta
-    param_name: str | None
+    sigma: float | complex  # 0 for homogeneous; -k^2 (Helmholtz), +lam^2 (Yukawa), +k^2 (Brinkman)
+    param_names: tuple[str, ...]
+    tensor_comps: tuple[int, ...]
+    mu: float | complex | None
+    nu: float | complex | None
     tgt_axes: tuple[int, ...]
     src_axes: tuple[int, ...]
     total_deriv_alpha: tuple[int, ...]
     deriv_sign: float  # (-1)^len(src_axes), since d/dy_a G(x-y) = -d/dx_a G(x-y)
+
+    @property
+    def param_name(self) -> str | None:
+        return self.param_names[0] if self.param_names else None
 
     @property
     def tgt_deriv_order(self) -> int:
@@ -214,6 +225,13 @@ class _ParsedPDEKernel:
     @property
     def total_deriv_order(self) -> int:
         return len(self.tgt_axes) + len(self.src_axes)
+
+    @property
+    def base_parity_flip(self) -> int:
+        mask = 0
+        for comp in self.tensor_comps:
+            mask ^= 1 << comp
+        return mask
 
     @property
     def tgt_parity_flip(self) -> int:
@@ -229,6 +247,10 @@ class _ParsedPDEKernel:
             if deg & 1:
                 mask ^= 1 << ax
         return mask
+
+    @property
+    def up_parity_flip(self) -> int:
+        return self.base_parity_flip ^ self.total_parity_flip
 
 
 def _as_scalar_param(val: Any) -> float | complex | None:
@@ -251,12 +273,17 @@ def _as_scalar_param(val: Any) -> float | complex | None:
 def _parse_pde_kernel(
     knl: Any, kernel_extra_kwargs: dict[str, Any]
 ) -> _ParsedPDEKernel | None:
-    """Parse *knl* as an axis-derivative wrapper around Laplace, Helmholtz, or Yukawa."""
+    """Parse *knl* as an axis-derivative wrapper around a supported Sumpy PDE kernel."""
     from sumpy.kernel import (
         AxisSourceDerivative,
         AxisTargetDerivative,
+        BiharmonicKernel,
+        BrinkmanletKernel,
+        ElasticityKernel,
         HelmholtzKernel,
         LaplaceKernel,
+        StokesletKernel,
+        StressletKernel,
         YukawaKernel,
     )
 
@@ -277,29 +304,102 @@ def _parse_pde_kernel(
     if dim not in (2, 3):
         return None
 
+    sigma: float | complex = 0.0
+    param_names: tuple[str, ...] = ()
+    tensor_comps: tuple[int, ...] = ()
+    mu_val: float | complex | None = None
+    nu_val: float | complex | None = None
+
     if type(cur) is LaplaceKernel:
         pde_kind = "laplace"
-        sigma: float | complex = 0.0
-        param_name = None
+        pde_order = 2
+        base_power = 2
     elif type(cur) is HelmholtzKernel:
         pde_kind = "helmholtz"
-        param_name = str(cur.helmholtz_k_name)
-        if param_name not in kernel_extra_kwargs:
+        pde_order = 2
+        base_power = 2
+        k_name = str(cur.helmholtz_k_name)
+        if k_name not in kernel_extra_kwargs:
             return None
-        k_val = _as_scalar_param(kernel_extra_kwargs[param_name])
+        k_val = _as_scalar_param(kernel_extra_kwargs[k_name])
         if k_val is None:
             return None
         sigma = -(k_val * k_val)
+        param_names = (k_name,)
     elif type(cur) is YukawaKernel:
         pde_kind = "yukawa"
-        param_name = str(cur.yukawa_lambda_name)
-        if param_name not in kernel_extra_kwargs:
+        pde_order = 2
+        base_power = 2
+        lam_name = str(cur.yukawa_lambda_name)
+        if lam_name not in kernel_extra_kwargs:
             return None
-        lam_val = _as_scalar_param(kernel_extra_kwargs[param_name])
+        lam_val = _as_scalar_param(kernel_extra_kwargs[lam_name])
         if lam_val is None:
             return None
         sigma = lam_val * lam_val
+        param_names = (lam_name,)
+    elif type(cur) is BiharmonicKernel:
+        pde_kind = "biharmonic"
+        pde_order = 4
+        base_power = 4
+    elif type(cur) is StokesletKernel:
+        pde_kind = "stokeslet"
+        pde_order = 4
+        base_power = 2
+        mu_name = str(cur.viscosity_mu_name)
+        if mu_name not in kernel_extra_kwargs:
+            return None
+        mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
+        if mu_val is None or mu_val == 0.0:
+            return None
+        param_names = (mu_name,)
+        tensor_comps = (int(cur.icomp), int(cur.jcomp))
+    elif type(cur) is ElasticityKernel:
+        pde_kind = "elasticity"
+        pde_order = 4
+        base_power = 2
+        mu_name = str(cur.viscosity_mu_name)
+        nu_name = str(cur.poisson_ratio_name)
+        if mu_name not in kernel_extra_kwargs or nu_name not in kernel_extra_kwargs:
+            return None
+        mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
+        nu_val = _as_scalar_param(kernel_extra_kwargs[nu_name])
+        if mu_val is None or mu_val == 0.0 or nu_val is None or nu_val == 1.0:
+            return None
+        param_names = (mu_name, nu_name)
+        tensor_comps = (int(cur.icomp), int(cur.jcomp))
+    elif type(cur) is StressletKernel:
+        pde_kind = "stresslet"
+        pde_order = 4
+        base_power = 1
+        mu_name = str(cur.viscosity_mu_name)
+        if mu_name in kernel_extra_kwargs:
+            mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
+            if mu_val is None:
+                return None
+            param_names = (mu_name,)
+        elif any(getattr(a, "name", None) == mu_name for a in cur.get_args()):
+            return None
+        tensor_comps = (int(cur.icomp), int(cur.jcomp), int(cur.kcomp))
+    elif type(cur) is BrinkmanletKernel:
+        pde_kind = "brinkmanlet"
+        pde_order = 4
+        base_power = 2
+        mu_name = str(cur.viscosity_mu_name)
+        k_name = str(cur.darcy_impermeability_name)
+        if mu_name not in kernel_extra_kwargs or k_name not in kernel_extra_kwargs:
+            return None
+        mu_val = _as_scalar_param(kernel_extra_kwargs[mu_name])
+        k_val = _as_scalar_param(kernel_extra_kwargs[k_name])
+        if mu_val is None or mu_val == 0.0 or k_val is None or k_val == 0.0:
+            return None
+        sigma = k_val * k_val
+        param_names = (mu_name, k_name)
+        tensor_comps = (int(cur.icomp), int(cur.jcomp))
     else:
+        return None
+
+    if any(c < 0 or c >= dim for c in tensor_comps):
         return None
 
     alpha = [0] * dim
@@ -312,9 +412,14 @@ def _parse_pde_kernel(
         kernel=knl,
         base_kernel=cur,
         pde_kind=pde_kind,
+        pde_order=pde_order,
+        base_power=base_power,
         dim=dim,
         sigma=sigma,
-        param_name=param_name,
+        param_names=param_names,
+        tensor_comps=tensor_comps,
+        mu=mu_val,
+        nu=nu_val,
         tgt_axes=tuple(tgt_axes),
         src_axes=tuple(src_axes),
         total_deriv_alpha=tuple(alpha),
@@ -395,6 +500,13 @@ def _homogeneous_monomial_layer(dim: int, deg: int) -> list[tuple[int, ...]]:
     ]
 
 
+def _add_deriv_axes(alpha: tuple[int, ...], *axes: int) -> tuple[int, ...]:
+    out = list(alpha)
+    for ax in axes:
+        out[ax] += 1
+    return tuple(out)
+
+
 def _build_particular_solver_derivatives(
     dim: int,
     modes_src: list[tuple[int, ...]],
@@ -403,24 +515,39 @@ def _build_particular_solver_derivatives(
     sigma_hat: float | complex = 0.0,
     deriv_alphas: list[tuple[int, ...]] | None = None,
     max_neumann_terms: int = 24,
+    pde_kind: str = "laplace",
+    tensor_comps: tuple[int, ...] = (),
+    mu: float | complex | None = None,
+    nu: float | complex | None = None,
 ) -> dict[tuple[int, ...], np.ndarray]:
     """Build exact :math:`O_h`-symmetric particular-solution matrices
     ``S_up[alpha] (n_q, n_src)`` evaluating :math:`\\partial_{\\hat{x}}^{\\alpha} \\hat{u}_p`
-    at *pts_unit* in :math:`[-1/2, 1/2]^d`, where :math:`\\hat{u}_p` solves
-    :math:`(-\\Delta_{\\text{unit}} + \\hat{\\sigma}) \\hat{u}_p = f_m` for every
-    Chebyshev source mode :math:`T_m(2\\hat{x})` in *modes_src*.
+    at *pts_unit* in :math:`[-1/2, 1/2]^d` for every Chebyshev source mode
+    :math:`T_m(2\\hat{x})` in *modes_src*.
 
-    Uses a :math:`2^d`-parity-blocked Neumann series
-    :math:`\\sum_{j \\ge 0} (-\\hat{\\sigma})^j S_{\\text{lap}}^{j+1} f`, which
-    terminates in 1 step for Laplace (:math:`\\hat{\\sigma} = 0`) and converges
-    factorially as :math:`(|\\hat{\\sigma}|/4)^j / (2j)!` for Helmholtz/Yukawa.
+    Supports:
+    - Second-order scalar PDEs (``laplace``, ``helmholtz``, ``yukawa``):
+      :math:`\\hat{u}_p = S_{\\text{neu}}(\\hat{\\sigma}) f` solving
+      :math:`(-\\Delta_{\\text{unit}} + \\hat{\\sigma}) \\hat{u}_p = f`.
+    - ``biharmonic``: :math:`\\hat{u}_p = S_{\\text{lap}}^2 f` solving
+      :math:`\\Delta^2 \\hat{u}_p = f`.
+    - ``stokeslet`` ``(i, j)``:
+      :math:`\\hat{u}_{p,ij} = -\\mu^{-1}(\\delta_{ij} S_{\\text{lap}} + \\partial_i\\partial_j S_{\\text{lap}}^2) f`.
+    - ``elasticity`` ``(i, j)``:
+      :math:`\\hat{u}_{p,ij} = -\\mu^{-1}\\delta_{ij} S_{\\text{lap}} f - [2\\mu(1-\\nu)]^{-1}\\partial_i\\partial_j S_{\\text{lap}}^2 f`.
+    - ``stresslet`` ``(i, j, k)``:
+      :math:`\\hat{u}_{p,ijk} = -(\\delta_{ij}\\partial_k + \\delta_{ik}\\partial_j + \\delta_{jk}\\partial_i) S_{\\text{lap}} f - 2\\partial_i\\partial_j\\partial_k S_{\\text{lap}}^2 f`.
+    - ``brinkmanlet`` ``(i, j)``:
+      :math:`\\hat{u}_{p,ij} = -\\mu^{-1}(\\delta_{ij} S_{\\text{neu}}(\\hat{\\sigma}) + \\partial_i\\partial_j S_{\\text{lap}} S_{\\text{neu}}(\\hat{\\sigma})) f`.
     """
     if deriv_alphas is None:
         deriv_alphas = [(0,) * dim]
     unique_alphas = list(dict.fromkeys(deriv_alphas))
     n_src = len(modes_src)
     n_q = pts_unit.shape[1]
-    is_complex = isinstance(sigma_hat, complex) and sigma_hat.imag != 0.0
+    is_complex = any(
+        isinstance(v, complex) and v.imag != 0.0 for v in (sigma_hat, mu, nu)
+    )
     work_dtype = np.complex128 if is_complex else np.float64
 
     max_1d = max(max(m) for m in modes_src)
@@ -511,9 +638,15 @@ def _build_particular_solver_derivatives(
             out[c_idx, :] = S_p @ C[r_idx, :]
         return out
 
-    # Neumann series: v_0 = S_lap f, v_j = (-sigma_hat) * S_lap v_{j-1}
-    u_by_deg: dict[int, np.ndarray] = {}
-    n_terms = 1 if sigma_hat == 0.0 else max_neumann_terms
+    # Step 1: u1 = S_neu(sigma_hat) f = sum_{j >= 0} (-sigma_hat)^j S_lap^{j+1} f
+    u1_by_deg: dict[int, np.ndarray] = {}
+    use_neumann = sigma_hat != 0.0 and pde_kind in (
+        "laplace",
+        "helmholtz",
+        "yukawa",
+        "brinkmanlet",
+    )
+    n_terms = max_neumann_terms if use_neumann else 1
     cur = f_by_deg
     last_max = 0.0
     for j in range(n_terms):
@@ -523,34 +656,54 @@ def _build_particular_solver_derivatives(
             U = apply_s_lap(d, C)
             if j > 0:
                 U = (-sigma_hat) * U
-            # Measure weighted sup-norm at box corners (|2x| <= 1)
             nrm = float(np.max(np.abs(U))) if U.size else 0.0
             if nrm > max_nrm:
                 max_nrm = nrm
             d_u = d + 2
             nxt[d_u] = U if d_u not in nxt else (nxt[d_u] + U)
-            u_by_deg[d_u] = U.copy() if d_u not in u_by_deg else (u_by_deg[d_u] + U)
+            u1_by_deg[d_u] = U.copy() if d_u not in u1_by_deg else (u1_by_deg[d_u] + U)
         cur = nxt
         last_max = max_nrm
-        if sigma_hat != 0.0 and max_nrm < 1e-16:
+        if use_neumann and max_nrm < 1e-16:
             break
 
-    if sigma_hat != 0.0 and last_max > 1e-10:
+    if use_neumann and last_max > 1e-10:
         raise RuntimeError(
             f"Neumann particular solver did not converge for sigma_hat={sigma_hat!r} "
             f"(tail={last_max:.2e}); box size exceeds supported wave-resolution limit."
         )
 
-    # Evaluate u_p and requested exact spatial derivatives at pts_unit
+    # Step 2 (4th-order PDEs): u2 = S_lap u1
+    # - Biharmonic/Stokes/Elasticity/Stresslet: u2 = S_lap^2 f
+    # - Brinkmanlet: u2 = S_lap S_neu(sigma_hat) f = sum_{j>=0} (-sigma_hat)^j S_lap^{j+2} f
+    needs_u2 = pde_kind in (
+        "biharmonic",
+        "stokeslet",
+        "elasticity",
+        "stresslet",
+        "brinkmanlet",
+    )
+    u2_by_deg: dict[int, np.ndarray] = {}
+    if needs_u2:
+        for d, C in u1_by_deg.items():
+            U2 = apply_s_lap(d, C)
+            d_u2 = d + 2
+            u2_by_deg[d_u2] = U2 if d_u2 not in u2_by_deg else (u2_by_deg[d_u2] + U2)
+
+    # Evaluate monomial derivatives at pts_unit
     t = 2.0 * pts_unit
-    max_u_deg = max(u_by_deg.keys(), default=0)
+    max_u_deg = max(
+        max(u1_by_deg.keys(), default=0),
+        max(u2_by_deg.keys(), default=0),
+    )
     pows = [np.vstack([t[ax] ** k for k in range(max_u_deg + 1)]) for ax in range(dim)]
 
-    results: dict[tuple[int, ...], np.ndarray] = {}
-    for d_alpha in unique_alphas:
+    def _eval_monomial_deriv(
+        u_dict: dict[int, np.ndarray], d_alpha: tuple[int, ...]
+    ) -> np.ndarray:
         d_ord = sum(d_alpha)
         mat = np.zeros((n_q, n_src), dtype=work_dtype)
-        for d, C in u_by_deg.items():
+        for d, C in u_dict.items():
             if d < d_ord:
                 continue
             lay = get_layer(d)
@@ -561,8 +714,8 @@ def _build_particular_solver_derivatives(
                     continue
                 fac = 1.0
                 for ax in range(dim):
-                    for m in range(d_alpha[ax]):
-                        fac *= 2.0 * (e[ax] - m)
+                    for m_idx in range(d_alpha[ax]):
+                        fac *= 2.0 * (e[ax] - m_idx)
                 v = np.full(n_q, fac, dtype=np.float64)
                 for ax in range(dim):
                     rem = e[ax] - d_alpha[ax]
@@ -571,8 +724,45 @@ def _build_particular_solver_derivatives(
                 keep_rows.append(r)
                 vals_list.append(v)
             if keep_rows:
-                V_d = np.column_stack(vals_list)  # (n_q, n_keep)
+                V_d = np.column_stack(vals_list)
                 mat += V_d @ C[keep_rows, :]
+        return mat
+
+    results: dict[tuple[int, ...], np.ndarray] = {}
+    for d_alpha in unique_alphas:
+        if pde_kind in ("laplace", "helmholtz", "yukawa"):
+            mat = _eval_monomial_deriv(u1_by_deg, d_alpha)
+        elif pde_kind == "biharmonic":
+            mat = _eval_monomial_deriv(u2_by_deg, d_alpha)
+        elif pde_kind in ("stokeslet", "brinkmanlet"):
+            assert mu is not None and len(tensor_comps) == 2
+            ic, jc = tensor_comps
+            mat = _eval_monomial_deriv(u2_by_deg, _add_deriv_axes(d_alpha, ic, jc))
+            if ic == jc:
+                mat = mat + _eval_monomial_deriv(u1_by_deg, d_alpha)
+            mat = (-1.0 / mu) * mat
+        elif pde_kind == "elasticity":
+            assert mu is not None and nu is not None and len(tensor_comps) == 2
+            ic, jc = tensor_comps
+            mat = (-1.0 / (2.0 * mu * (1.0 - nu))) * _eval_monomial_deriv(
+                u2_by_deg, _add_deriv_axes(d_alpha, ic, jc)
+            )
+            if ic == jc:
+                mat = mat + (-1.0 / mu) * _eval_monomial_deriv(u1_by_deg, d_alpha)
+        elif pde_kind == "stresslet":
+            assert len(tensor_comps) == 3
+            ic, jc, kc = tensor_comps
+            mat = (-2.0) * _eval_monomial_deriv(
+                u2_by_deg, _add_deriv_axes(d_alpha, ic, jc, kc)
+            )
+            if ic == jc:
+                mat = mat - _eval_monomial_deriv(u1_by_deg, _add_deriv_axes(d_alpha, kc))
+            if ic == kc:
+                mat = mat - _eval_monomial_deriv(u1_by_deg, _add_deriv_axes(d_alpha, jc))
+            if jc == kc:
+                mat = mat - _eval_monomial_deriv(u1_by_deg, _add_deriv_axes(d_alpha, ic))
+        else:
+            raise ValueError(f"unsupported pde_kind={pde_kind!r}")
         results[d_alpha] = np.ascontiguousarray(mat)
     return results
 
@@ -595,31 +785,51 @@ def _strip_muted_bubbles_basis(
     *,
     sigma_hat: float | complex = 0.0,
     deriv_alphas: list[tuple[int, ...]] | None = None,
+    pde_kind: str = "laplace",
+    tensor_comps: tuple[int, ...] = (),
+    mu: float | complex | None = None,
+    nu: float | complex | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[tuple[int, ...], np.ndarray]]:
     """Build exact parity-preserving oblique active/muted decomposition stripping
-    double-vanishing bubbles ``(-Delta + sigma_hat)(Phi^2 * w)`` that lie inside
-    *modes_src*.
+    interior vanishing bubbles that lie inside *modes_src*:
+
+    - Second-order PDEs (``laplace``, ``helmholtz``, ``yukawa``):
+      :math:`(-\\Delta + \\hat{\\sigma})(\\Phi^2 w)` (active for ``max_d >= 4``).
+    - Fourth-order PDEs (``biharmonic``, ``stokeslet``, ``elasticity``,
+      ``stresslet``, ``brinkmanlet``):
+      :math:`(-\\Delta)(-\\Delta + \\hat{\\sigma})(\\Phi^4 w)` (active for
+      ``max_d >= 8``).
 
     Returns ``(P_act, R_act, P_mut, U_mut_by_alpha)`` satisfying
     ``R_act @ P_act + M_mut @ P_mut == I``, where ``U_mut_by_alpha[alpha]``
-    evaluates :math:`\\partial_{\\hat{x}}^{\\alpha} (\\Phi^2 w)` at *pts_unit*.
+    evaluates :math:`\\partial_{\\hat{x}}^{\\alpha} u_{\\text{mut}}` at *pts_unit*.
     """
     if deriv_alphas is None:
         deriv_alphas = [(0,) * dim]
     unique_alphas = list(dict.fromkeys(deriv_alphas))
     n_src = len(modes_src)
     n_q = pts_unit.shape[1]
-    is_complex = isinstance(sigma_hat, complex) and sigma_hat.imag != 0.0
+    is_complex = any(
+        isinstance(v, complex) and v.imag != 0.0 for v in (sigma_hat, mu, nu)
+    )
     work_dtype = np.complex128 if is_complex else np.float64
+    is_fourth_order = pde_kind in (
+        "biharmonic",
+        "stokeslet",
+        "elasticity",
+        "stresslet",
+        "brinkmanlet",
+    )
+    min_deg = 8 if is_fourth_order else 4
     mode_to_col = {m: i for i, m in enumerate(modes_src)}
     max_d = max(max(m) for m in modes_src)
-    if max_d < 4:
+    if max_d < min_deg:
         eye = np.eye(n_src, dtype=work_dtype)
         return (
             eye,
             eye,
             np.zeros((0, n_src), dtype=work_dtype),
-            {a: np.zeros((n_q, 0), dtype=np.float64) for a in unique_alphas},
+            {a: np.zeros((n_q, 0), dtype=work_dtype) for a in unique_alphas},
         )
 
     d1 = np.zeros((max_d + 1, max_d + 1), dtype=np.float64)
@@ -627,15 +837,21 @@ def _strip_muted_bubbles_basis(
         for k in range(n - 1, -1, -2):
             d1[k, n] = 2.0 * n * (0.5 if k == 0 else 1.0)
     d2 = 4.0 * (d1 @ d1)
+    d4 = d2 @ d2 if is_fourth_order else None
 
-    max_w = max_d - 4
+    phi_pow_poly = (
+        np.array([1.0, 0.0, -4.0, 0.0, 6.0, 0.0, -4.0, 0.0, 1.0])
+        if is_fourth_order
+        else np.array([1.0, 0.0, -2.0, 0.0, 1.0])
+    )
+    max_w = max_d - min_deg
     bubble_poly_1d: list[np.ndarray] = []
     bubble_cheb_1d: list[np.ndarray] = []
     for k_w in range(max_w + 1):
         poly_w = np.zeros(k_w + 1)
         poly_w[k_w] = 1.0
         pw = np.polynomial.chebyshev.cheb2poly(poly_w)
-        pb = np.polynomial.polynomial.polymul(pw, np.array([1.0, 0.0, -2.0, 0.0, 1.0]))
+        pb = np.polynomial.polynomial.polymul(pw, phi_pow_poly)
         bubble_poly_1d.append(pb)
         c = np.polynomial.chebyshev.poly2cheb(pb)
         out = np.zeros(max_d + 1)
@@ -643,7 +859,12 @@ def _strip_muted_bubbles_basis(
         bubble_cheb_1d.append(out)
 
     # Precompute 1D bubble values and exact derivatives (d/dx = 2 d/dt) at pts_unit
-    max_da_1d = max((max(a) for a in unique_alphas), default=0)
+    extra_deriv_pad = (
+        3
+        if pde_kind == "stresslet"
+        else (2 if pde_kind in ("stokeslet", "elasticity", "brinkmanlet") else 0)
+    )
+    max_da_1d = max((max(a) for a in unique_alphas), default=0) + extra_deriv_pad
     t = 2.0 * pts_unit
     bub_eval_1d: dict[tuple[int, int, int], np.ndarray] = {}
     for ax in range(dim):
@@ -654,6 +875,18 @@ def _strip_muted_bubbles_basis(
                     t[ax], p_cur
                 )
                 p_cur = np.polynomial.polynomial.polyder(p_cur)
+
+    def _eval_bub_deriv(w_deg: tuple[int, ...], alpha: tuple[int, ...]) -> np.ndarray:
+        u_val = np.ones(n_q, dtype=np.float64)
+        for a in range(dim):
+            u_val *= bub_eval_1d[(a, w_deg[a], alpha[a])]
+        return u_val
+
+    def _eval_bub_lap(w_deg: tuple[int, ...], alpha: tuple[int, ...]) -> np.ndarray:
+        out_val = np.zeros(n_q, dtype=np.float64)
+        for ax in range(dim):
+            out_val += _eval_bub_deriv(w_deg, _add_deriv_axes(alpha, ax, ax))
+        return out_val
 
     w_candidates: list[tuple[int, ...]] = []
     if dim == 2:
@@ -697,20 +930,79 @@ def _strip_muted_bubbles_basis(
         db1 = [d2 @ v for v in b1]
         vec = np.zeros(n_src, dtype=work_dtype)
         valid = True
-        for diff_ax in range(dim):
-            vecs_ax = [db1[a] if a == diff_ax else b1[a] for a in range(dim)]
-            if not _add_tensor_term(vec, vecs_ax, -1.0):
-                valid = False
-                break
-        if valid and sigma_hat != 0.0:
-            if not _add_tensor_term(vec, b1, sigma_hat):
-                valid = False
+        if not is_fourth_order:
+            for diff_ax in range(dim):
+                vecs_ax = [db1[a] if a == diff_ax else b1[a] for a in range(dim)]
+                if not _add_tensor_term(vec, vecs_ax, -1.0):
+                    valid = False
+                    break
+            if valid and sigma_hat != 0.0:
+                if not _add_tensor_term(vec, b1, sigma_hat):
+                    valid = False
+        else:
+            assert d4 is not None
+            d4b1 = [d4 @ v for v in b1]
+            # Delta^2 (Phi^4 w) = sum_a d_a^4 + 2 * sum_{a < b} d_a^2 d_b^2
+            for ax in range(dim):
+                vecs_ax = [d4b1[a] if a == ax else b1[a] for a in range(dim)]
+                if not _add_tensor_term(vec, vecs_ax, 1.0):
+                    valid = False
+                    break
+            if valid:
+                for ax1 in range(dim):
+                    for ax2 in range(ax1 + 1, dim):
+                        vecs_ax = [
+                            db1[a] if a in (ax1, ax2) else b1[a] for a in range(dim)
+                        ]
+                        if not _add_tensor_term(vec, vecs_ax, 2.0):
+                            valid = False
+                            break
+                    if not valid:
+                        break
+            if valid and sigma_hat != 0.0:
+                # (-Delta)(-Delta + sigma_hat) = Delta^2 - sigma_hat * Delta
+                for diff_ax in range(dim):
+                    vecs_ax = [db1[a] if a == diff_ax else b1[a] for a in range(dim)]
+                    if not _add_tensor_term(vec, vecs_ax, -sigma_hat):
+                        valid = False
+                        break
+
         if valid and np.linalg.norm(vec) > 1e-12:
             u_map: dict[tuple[int, ...], np.ndarray] = {}
             for d_alpha in unique_alphas:
-                u_val = np.ones(n_q, dtype=np.float64)
-                for a in range(dim):
-                    u_val *= bub_eval_1d[(a, w_deg[a], d_alpha[a])]
+                if not is_fourth_order or pde_kind == "biharmonic":
+                    u_val = _eval_bub_deriv(w_deg, d_alpha).astype(work_dtype, copy=False)
+                elif pde_kind in ("stokeslet", "brinkmanlet"):
+                    assert mu is not None and len(tensor_comps) == 2
+                    ic, jc = tensor_comps
+                    u_val = -_eval_bub_deriv(w_deg, _add_deriv_axes(d_alpha, ic, jc))
+                    if ic == jc:
+                        u_val = u_val + _eval_bub_lap(w_deg, d_alpha)
+                    u_val = ((1.0 / mu) * u_val).astype(work_dtype, copy=False)
+                elif pde_kind == "elasticity":
+                    assert mu is not None and nu is not None and len(tensor_comps) == 2
+                    ic, jc = tensor_comps
+                    u_val = (-1.0 / (2.0 * mu * (1.0 - nu))) * _eval_bub_deriv(
+                        w_deg, _add_deriv_axes(d_alpha, ic, jc)
+                    )
+                    if ic == jc:
+                        u_val = u_val + (1.0 / mu) * _eval_bub_lap(w_deg, d_alpha)
+                    u_val = u_val.astype(work_dtype, copy=False)
+                elif pde_kind == "stresslet":
+                    assert len(tensor_comps) == 3
+                    ic, jc, kc = tensor_comps
+                    u_val = (-2.0) * _eval_bub_deriv(
+                        w_deg, _add_deriv_axes(d_alpha, ic, jc, kc)
+                    )
+                    if ic == jc:
+                        u_val = u_val + _eval_bub_lap(w_deg, _add_deriv_axes(d_alpha, kc))
+                    if ic == kc:
+                        u_val = u_val + _eval_bub_lap(w_deg, _add_deriv_axes(d_alpha, jc))
+                    if jc == kc:
+                        u_val = u_val + _eval_bub_lap(w_deg, _add_deriv_axes(d_alpha, ic))
+                    u_val = u_val.astype(work_dtype, copy=False)
+                else:
+                    raise ValueError(f"unsupported pde_kind={pde_kind!r}")
                 u_map[d_alpha] = u_val
             mut_by_par[_mode_parity(w_deg)].append((vec, u_map))
 
@@ -720,7 +1012,7 @@ def _strip_muted_bubbles_basis(
             eye,
             eye,
             np.zeros((0, n_src), dtype=work_dtype),
-            {a: np.zeros((n_q, 0), dtype=np.float64) for a in unique_alphas},
+            {a: np.zeros((n_q, 0), dtype=work_dtype) for a in unique_alphas},
         )
 
     mode_par = [_mode_parity(m) for m in modes_src]
@@ -779,7 +1071,7 @@ def _strip_muted_bubbles_basis(
     n_mut = len(piv_global)
     M_mut = np.column_stack(M_mut_all)
     U_mut_by_alpha = {
-        a: np.ascontiguousarray(np.column_stack(U_mut_all[a]), dtype=np.float64)
+        a: np.ascontiguousarray(np.column_stack(U_mut_all[a]), dtype=work_dtype)
         for a in unique_alphas
     }
 
@@ -1455,8 +1747,10 @@ class _TargetKernelState:
 class PDEConformingBoxcodeEngine:
     """Self-contained leaf-stage accelerator attached to an ``FPNDSumpyExpansionWrangler``.
 
-    Supports 2D and 3D scalar Laplace, Helmholtz, and Yukawa potentials,
-    including single- and multi-kernel axis target/source derivatives.
+    Supports 2D and 3D Laplace, Helmholtz, Yukawa, Biharmonic, Stokeslet,
+    Stresslet, Elasticity (Navier--Cauchy), and Brinkmanlet potentials,
+    including single- and multi-kernel axis target/source derivatives and
+    multi-source-kernel P2M.
     """
 
     def __init__(self, wrangler: Any, config: PDEConformingConfig) -> None:
@@ -1510,40 +1804,62 @@ class PDEConformingBoxcodeEngine:
             parsed_tgts.append(pk)
 
         ref0 = parsed_tgts[0]
-        allowed_kkeys = {ref0.param_name} if ref0.param_name is not None else set()
+        allowed_kkeys = set(ref0.param_names)
         if set(kkw.keys()) - allowed_kkeys:
             return False, f"unsupported extra kernel kwargs {sorted(set(kkw.keys()) - allowed_kkeys)}"
         for pk in parsed_tgts[1:]:
             if pk.base_kernel != ref0.base_kernel or pk.sigma != ref0.sigma:
                 return False, "mixed base kernels across target_kernels"
 
-        # Require complex wrangler dtype whenever any target kernel or sigma is complex
+        # Require complex wrangler dtype whenever any target kernel or parameter is complex
         needs_complex = (
-            (isinstance(ref0.sigma, complex) and ref0.sigma.imag != 0.0)
+            any(
+                isinstance(v, complex) and v.imag != 0.0
+                for v in (ref0.sigma, ref0.mu, ref0.nu)
+            )
             or any(k.is_complex_valued for k in target_kernels)
         )
         if needs_complex and dtype.kind != "c":
             return False, f"complex kernel requires complex wrangler dtype, got {dtype}"
 
-        # Verify expansion_source_kernels matches single base kernel with axis derivatives only
+        # Verify expansion_source_kernels share the same base kernel with axis derivatives only
         source_kernels = getattr(wrangler.tree_indep, "expansion_source_kernels", None)
-        if source_kernels is None or len(source_kernels) != 1:
-            return False, "requires single expansion source kernel"
-        parsed_src = _parse_pde_kernel(source_kernels[0], kkw)
-        if (
-            parsed_src is None
-            or parsed_src.base_kernel != ref0.base_kernel
-            or parsed_src.tgt_deriv_order != 0
-        ):
-            return False, f"unsupported expansion source kernel {source_kernels[0]!r}"
-        src_axes_sorted = sorted(parsed_src.src_axes)
-        for pk in parsed_tgts:
-            if sorted(pk.src_axes) != src_axes_sorted:
-                return (
-                    False,
-                    f"source-derivative mismatch between target {pk.kernel!r} "
-                    f"and source {source_kernels[0]!r}",
-                )
+        if not source_kernels:
+            return False, "missing expansion source kernels"
+        parsed_srcs: list[_ParsedPDEKernel] = []
+        for sknl in source_kernels:
+            ps = _parse_pde_kernel(sknl, kkw)
+            if ps is None or ps.base_kernel != ref0.base_kernel or ps.tgt_deriv_order != 0:
+                return False, f"unsupported expansion source kernel {sknl!r}"
+            parsed_srcs.append(ps)
+        strength_usage = getattr(wrangler.tree_indep, "strength_usage", None)
+        if strength_usage is not None:
+            if len(strength_usage) != len(parsed_srcs) or any(
+                isinstance(u, bool) or not isinstance(u, (int, np.integer)) or int(u) < 0
+                for u in strength_usage
+            ):
+                return False, f"unsupported strength_usage={strength_usage!r}"
+        if len(parsed_srcs) == 1:
+            src_axes_sorted = sorted(parsed_srcs[0].src_axes)
+            for pk in parsed_tgts:
+                if sorted(pk.src_axes) != src_axes_sorted:
+                    return (
+                        False,
+                        f"source-derivative mismatch between target {pk.kernel!r} "
+                        f"and source {source_kernels[0]!r}",
+                    )
+        else:
+            allowed_src_axes = {tuple(sorted(ps.src_axes)) for ps in parsed_srcs}
+            for pk in parsed_tgts:
+                if (
+                    pk.src_deriv_order != 0
+                    and tuple(sorted(pk.src_axes)) not in allowed_src_axes
+                ):
+                    return (
+                        False,
+                        f"source-derivative mismatch between target {pk.kernel!r} "
+                        f"and sources {source_kernels!r}",
+                    )
 
         # Verify LinearPDEConformingVolumeTaylor expansions across all level orders
         for ord_val in sorted({int(o) for o in wrangler.level_orders}):
@@ -1611,12 +1927,12 @@ class PDEConformingBoxcodeEngine:
             policy = near_field.get_kernel_scaling_policy("sbox")
             if (
                 policy.mode == "canonical_single_table"
-                and scaling_info[0] != 2 - pk.total_deriv_order
+                and scaling_info[0] != pk.base_power - pk.total_deriv_order
             ):
                 return (
                     False,
                     f"List 1 scaling power {scaling_info[0]} does not match "
-                    f"expected {2 - pk.total_deriv_order} for {out_knl!r}",
+                    f"expected {pk.base_power - pk.total_deriv_order} for {out_knl!r}",
                 )
 
         return True, "ok"
@@ -1771,8 +2087,15 @@ class PDEConformingBoxcodeEngine:
         is_homogeneous = sigma == 0.0
 
         source_kernels = list(w.tree_indep.expansion_source_kernels)
-        parsed_src = _parse_pde_kernel(source_kernels[0], kkw)
-        assert parsed_src is not None
+        parsed_srcs_raw = [_parse_pde_kernel(k, kkw) for k in source_kernels]
+        assert all(p is not None for p in parsed_srcs_raw)
+        parsed_srcs: list[_ParsedPDEKernel] = [p for p in parsed_srcs_raw if p is not None]
+        raw_su = getattr(w.tree_indep, "strength_usage", None)
+        strength_usage = (
+            tuple(int(u) for u in raw_su)
+            if raw_su is not None
+            else tuple(range(len(parsed_srcs)))
+        )
 
         # Gather per-kernel near-field payloads & canonical List 1 CSR plans
         aligned_nboxes = int(tree.box_centers.shape[1])
@@ -1957,6 +2280,10 @@ class PDEConformingBoxcodeEngine:
                 pts_c_unit,
                 sigma_hat=strip_sigma_hat,
                 deriv_alphas=all_deriv_alphas,
+                pde_kind=ref0.pde_kind,
+                tensor_comps=ref0.tensor_comps,
+                mu=ref0.mu,
+                nu=ref0.nu,
             )
         else:
             eye_s = np.eye(n_src_raw, dtype=np.float64)
@@ -1974,15 +2301,23 @@ class PDEConformingBoxcodeEngine:
         V_src = np.ascontiguousarray(V_src_raw @ R_act)
 
         # Build Sumpy's undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
-        if q >= 4:
-            if dim == 2:
-                default_hd = (2 * q - 1) if q >= 6 else (2 * q - 3)
+        if ref0.pde_order == 2:
+            if q >= 4:
+                if dim == 2:
+                    default_hd = (2 * q - 1) if q >= 6 else (2 * q - 3)
+                else:
+                    default_hd = q + 1
+            elif q == 3:
+                default_hd = 3
             else:
-                default_hd = q + 1
-        elif q == 3:
-            default_hd = 3
+                default_hd = 1
         else:
-            default_hd = 1
+            # 4th-order PDEs (biharmonic / Stokes / elasticity / stresslet / Brinkman):
+            # unaliased full-rank degree bound on q^d GL grids.
+            if q >= 5:
+                default_hd = (2 * q - 5) if dim == 2 else min(2 * q - 5, q + 2)
+            else:
+                default_hd = max(q - 1, 1)
         deg_H = default_hd if cfg.harm_deg is None else int(cfg.harm_deg)
         loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(base_knl, deg_H)
         n_tgt_H = len(loc_H)
@@ -2045,7 +2380,15 @@ class PDEConformingBoxcodeEngine:
         S_up_lev_by_alpha: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray]] = {}
         if is_homogeneous:
             up_map = _build_particular_solver_derivatives(
-                dim, modes_src, pts_c_unit, sigma_hat=0.0, deriv_alphas=all_deriv_alphas
+                dim,
+                modes_src,
+                pts_c_unit,
+                sigma_hat=0.0,
+                deriv_alphas=all_deriv_alphas,
+                pde_kind=ref0.pde_kind,
+                tensor_comps=ref0.tensor_comps,
+                mu=ref0.mu,
+                nu=ref0.nu,
             )
             for d_alpha, S_oh in up_map.items():
                 S_act = np.ascontiguousarray(S_oh @ R_act)
@@ -2061,7 +2404,15 @@ class PDEConformingBoxcodeEngine:
                 b_l = float(tree.root_extent) * (0.5**lv)
                 s_hat = (b_l * b_l) * sigma
                 up_map = _build_particular_solver_derivatives(
-                    dim, modes_src, pts_c_unit, sigma_hat=s_hat, deriv_alphas=all_deriv_alphas
+                    dim,
+                    modes_src,
+                    pts_c_unit,
+                    sigma_hat=s_hat,
+                    deriv_alphas=all_deriv_alphas,
+                    pde_kind=ref0.pde_kind,
+                    tensor_comps=ref0.tensor_comps,
+                    mu=ref0.mu,
+                    nu=ref0.nu,
                 )
                 for d_alpha, S_oh in up_map.items():
                     S_act = np.ascontiguousarray(S_oh @ R_act)
@@ -2074,8 +2425,10 @@ class PDEConformingBoxcodeEngine:
                     S_up_lev_by_alpha[(lv, d_alpha)] = (S_act, S_raw)
 
         # Probe P2M: once per distinct order (homogeneous) or per active source level (inhomogeneous)
-        self._p2m_by_order: dict[int, tuple[_ParitySparseMatrixDev, np.ndarray, bool]] = {}
-        self._p2m_by_lev: dict[int, _ParitySparseMatrixDev] = {}
+        self._p2m_by_order: dict[
+            int, tuple[list[tuple[_ParitySparseMatrixDev, int]], np.ndarray, bool]
+        ] = {}
+        self._p2m_by_lev: dict[int, list[_ParitySparseMatrixDev]] = {}
         if is_homogeneous:
             for ord_val in sorted({int(o) for o in w.level_orders}):
                 mp_exp = w.tree_indep.multipole_expansion(ord_val)
@@ -2083,11 +2436,16 @@ class PDEConformingBoxcodeEngine:
                 mp_degs = np.array(
                     [sum(mi) for mi in mp_exp.get_coefficient_identifiers()], dtype=np.int32
                 )
-                M_p2m_ref = self._probe_p2m(
-                    mp_exp, source_kernels, pts_c_unit, w_c_unit, V_src, 1.0, 1.0
-                )
+                pmats_ord: list[tuple[_ParitySparseMatrixDev, int]] = []
+                for sknl, psrc in zip(source_kernels, parsed_srcs, strict=True):
+                    M_p2m_ref = self._probe_p2m(
+                        mp_exp, [sknl], pts_c_unit, w_c_unit, V_src, 1.0, 1.0
+                    )
+                    pmats_ord.append(
+                        (_pack_parity_matrix(queue, M_p2m_ref), psrc.src_deriv_order)
+                    )
                 self._p2m_by_order[ord_val] = (
-                    _pack_parity_matrix(queue, M_p2m_ref),
+                    pmats_ord,
                     mp_degs,
                     mp_use_rscale,
                 )
@@ -2098,10 +2456,13 @@ class PDEConformingBoxcodeEngine:
                 mp_use_rscale = bool(getattr(mp_exp, "use_rscale", True))
                 b_l = float(tree.root_extent) * (0.5**lv)
                 rs_l = float(w.level_to_rscale(lv)) if mp_use_rscale else 1.0
-                M_p2m_lv = self._probe_p2m(
-                    mp_exp, source_kernels, pts_c_unit, w_c_unit, V_src, b_l, rs_l
-                )
-                self._p2m_by_lev[lv] = _pack_parity_matrix(queue, M_p2m_lv)
+                pmats_lv: list[_ParitySparseMatrixDev] = []
+                for sknl in source_kernels:
+                    M_p2m_lv = self._probe_p2m(
+                        mp_exp, [sknl], pts_c_unit, w_c_unit, V_src, b_l, rs_l
+                    )
+                    pmats_lv.append(_pack_parity_matrix(queue, M_p2m_lv))
+                self._p2m_by_lev[lv] = pmats_lv
 
         # Precompute compressed List 1, S_up, and L2P operators for EVERY target kernel
         target_states: list[_TargetKernelState] = []
@@ -2116,7 +2477,8 @@ class PDEConformingBoxcodeEngine:
             d_alpha = pk.total_deriv_alpha
             d_ord = pk.total_deriv_order
             d_sgn = pk.deriv_sign
-            up_col_par = [p ^ pk.total_parity_flip for p in src_raw_par]
+            up_pow = pk.base_power - d_ord
+            up_col_par = [p ^ pk.up_parity_flip for p in src_raw_par]
 
             # Build octant-folded S_up operators
             S_up_oct_unit: _ParitySparseMatrixDev | None = None
@@ -2127,13 +2489,13 @@ class PDEConformingBoxcodeEngine:
                 S_oct = _fold_modal_to_octant_matrix(S_raw_u, up_col_par, oct_meta)
                 S_up_oct_unit = _pack_parity_matrix(queue, S_oct.astype(dtype), tol=0.0)
                 tbox_up_scale_dev = cla.to_device(
-                    queue, (d_sgn * (tbox_ext ** (2 - d_ord))).astype(dtype)
+                    queue, (d_sgn * (tbox_ext ** up_pow)).astype(dtype)
                 )
             else:
                 for lv in active_tgt_levels:
                     b_l = float(tree.root_extent) * (0.5**lv)
                     _, S_raw_lv = S_up_lev_by_alpha[(lv, d_alpha)]
-                    S_scaled = (d_sgn * (b_l ** (2 - d_ord))) * S_raw_lv
+                    S_scaled = (d_sgn * (b_l ** up_pow)) * S_raw_lv
                     S_oct_lv = _fold_modal_to_octant_matrix(S_scaled, up_col_par, oct_meta)
                     S_up_oct_by_lev[lv] = _pack_parity_matrix(
                         queue, S_oct_lv.astype(dtype), tol=0.0
@@ -2193,7 +2555,7 @@ class PDEConformingBoxcodeEngine:
                     self_sign = float(orbit_data.case_sign[cid])
                     M_on_src = (
                         M_on_src
-                        - (self_sign * d_sgn * (tbl_lev_ext ** (2 - d_ord))) * S_act_use
+                        - (self_sign * d_sgn * (tbl_lev_ext ** up_pow)) * S_act_use
                     )
                 P_H_use = P_H_base_unit if is_homogeneous else P_H_base_by_lev[tgt_lv]
                 assert P_H_use is not None
@@ -2455,7 +2817,8 @@ class PDEConformingBoxcodeEngine:
         self.n_comp_cases = target_states[0].n_comp_cases
         self.plan = plan0
         self.table_bytes = total_table_bytes
-        self._parsed_src = parsed_src
+        self._parsed_srcs = parsed_srcs
+        self._strength_usage = strength_usage
         self._target_states = target_states
         self._active_tgt_levels = active_tgt_levels
         self._oct_meta = oct_meta
@@ -2488,7 +2851,9 @@ class PDEConformingBoxcodeEngine:
                 inv_w_tree[box_gidx_c[ai]] = (1.0 / ((b_l**dim) * w_c_unit)).astype(dtype)
         self._inv_w_tree_dev = cla.to_device(queue, inv_w_tree)
 
-        self._p2m_level_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array | None]] = {}
+        self._p2m_level_cache: dict[
+            tuple[int, int], tuple[cla.Array, cla.Array, cla.Array | None]
+        ] = {}
         self._l2p_box_cache: dict[int, tuple[cla.Array, cla.Array]] = {}
         self._setup_done = True
 
@@ -2776,17 +3141,6 @@ class PDEConformingBoxcodeEngine:
         actx = w._actx
         mpoles = w.multipole_expansion_zeros(actx)
 
-        src_w0 = src_weights[0].with_queue(queue)
-        src_raw_dev, src_act_dev, evt = self._encode_src_modes(src_w0, is_weighted=True)
-        if self.config.reuse_encoded_src and getattr(w, "_pde_driver_pass_active", False):
-            src_raw_dev.add_event(evt)
-            src_act_dev.add_event(evt)
-            self._cached_src_raw = src_raw_dev
-            self._cached_src_act = src_act_dev
-        else:
-            self._cached_src_raw = None
-            self._cached_src_act = None
-
         if self._p2m_level_starts_host is None:
             self._p2m_level_starts_host = actx.to_numpy(level_start_source_box_nrs)
             self._p2m_src_boxes_host = actx.to_numpy(source_boxes)
@@ -2794,54 +3148,79 @@ class PDEConformingBoxcodeEngine:
         src_boxes_host = self._p2m_src_boxes_host
         assert src_boxes_host is not None
 
-        src_d_ord = self._parsed_src.src_deriv_order
-        for lev in range(w.tree.nlevels):
-            start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
-            if start == stop:
-                continue
-            src_lev_start_ibox, mp_view = w.multipole_expansions_view(mpoles, lev)
-            if self.is_homogeneous:
-                ord_val = int(w.level_orders[lev])
-                pmat, mp_degs, mp_use_rscale = self._p2m_by_order[ord_val]
-                if lev not in self._p2m_level_cache:
-                    lev_boxes = src_boxes_host[start:stop].astype(np.int32)
-                    act_ids = self._box_to_active[lev_boxes].astype(np.int32)
-                    dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
-                    b_l = float(w.tree.root_extent) * (0.5**lev)
-                    rs_l = float(w.level_to_rscale(lev)) if mp_use_rscale else 1.0
-                    out_sc = (
-                        (b_l ** (self.dim - src_d_ord)) * ((b_l / rs_l) ** mp_degs)
-                    ).astype(self.dtype)
-                    self._p2m_level_cache[lev] = (
-                        cla.to_device(queue, act_ids),
-                        cla.to_device(queue, dst_ids),
-                        cla.to_device(queue, out_sc),
-                    )
-            else:
-                pmat = self._p2m_by_lev[lev]
-                if lev not in self._p2m_level_cache:
-                    lev_boxes = src_boxes_host[start:stop].astype(np.int32)
-                    act_ids = self._box_to_active[lev_boxes].astype(np.int32)
-                    dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
-                    self._p2m_level_cache[lev] = (
-                        cla.to_device(queue, act_ids),
-                        cla.to_device(queue, dst_ids),
-                        None,
-                    )
+        self._cached_src_raw = None
+        self._cached_src_act = None
+        encoded_by_u: dict[int, tuple[cla.Array, cla.Array, cl.Event]] = {}
+        n_srcs = len(self._parsed_srcs)
+        for u_idx in dict.fromkeys(self._strength_usage):
+            src_wu = src_weights[u_idx].with_queue(queue)
+            s_raw, s_act, s_evt = self._encode_src_modes(src_wu, is_weighted=True)
+            encoded_by_u[u_idx] = (s_raw, s_act, s_evt)
+            if (
+                n_srcs == 1
+                and self.config.reuse_encoded_src
+                and getattr(w, "_pde_driver_pass_active", False)
+            ):
+                s_raw.add_event(s_evt)
+                s_act.add_event(s_evt)
+                self._cached_src_raw = s_raw
+                self._cached_src_act = s_act
 
-            act_ids_dev, dst_ids_dev, out_sc_dev = self._p2m_level_cache[lev]
-            evt = self._run_parity_matvec(
-                src_act_dev,
-                pmat,
-                mp_view,
-                n_boxes=stop - start,
-                src_idx_dev=act_ids_dev,
-                dst_idx_dev=dst_ids_dev,
-                out_scale_dev=out_sc_dev,
-                accumulate=False,
-                wait_for=[evt],
-            )
-            mp_view.add_event(evt)
+        evt_last: cl.Event | None = None
+        for s_idx, u_idx in enumerate(self._strength_usage):
+            _, src_act_dev, s_evt = encoded_by_u[u_idx]
+            wait_s = [s_evt] if evt_last is None else [evt_last, s_evt]
+            evt = cl.enqueue_marker(queue, wait_for=wait_s)
+            for lev in range(w.tree.nlevels):
+                start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
+                if start == stop:
+                    continue
+                src_lev_start_ibox, mp_view = w.multipole_expansions_view(mpoles, lev)
+                cache_key = (lev, s_idx)
+                if self.is_homogeneous:
+                    ord_val = int(w.level_orders[lev])
+                    pmats_ord, mp_degs, mp_use_rscale = self._p2m_by_order[ord_val]
+                    pmat, src_d_ord = pmats_ord[s_idx]
+                    if cache_key not in self._p2m_level_cache:
+                        lev_boxes = src_boxes_host[start:stop].astype(np.int32)
+                        act_ids = self._box_to_active[lev_boxes].astype(np.int32)
+                        dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
+                        b_l = float(w.tree.root_extent) * (0.5**lev)
+                        rs_l = float(w.level_to_rscale(lev)) if mp_use_rscale else 1.0
+                        out_sc = (
+                            (b_l ** (self.dim - src_d_ord)) * ((b_l / rs_l) ** mp_degs)
+                        ).astype(self.dtype)
+                        self._p2m_level_cache[cache_key] = (
+                            cla.to_device(queue, act_ids),
+                            cla.to_device(queue, dst_ids),
+                            cla.to_device(queue, out_sc),
+                        )
+                else:
+                    pmat = self._p2m_by_lev[lev][s_idx]
+                    if cache_key not in self._p2m_level_cache:
+                        lev_boxes = src_boxes_host[start:stop].astype(np.int32)
+                        act_ids = self._box_to_active[lev_boxes].astype(np.int32)
+                        dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
+                        self._p2m_level_cache[cache_key] = (
+                            cla.to_device(queue, act_ids),
+                            cla.to_device(queue, dst_ids),
+                            None,
+                        )
+
+                act_ids_dev, dst_ids_dev, out_sc_dev = self._p2m_level_cache[cache_key]
+                evt = self._run_parity_matvec(
+                    src_act_dev,
+                    pmat,
+                    mp_view,
+                    n_boxes=stop - start,
+                    src_idx_dev=act_ids_dev,
+                    dst_idx_dev=dst_ids_dev,
+                    out_scale_dev=out_sc_dev,
+                    accumulate=(s_idx > 0),
+                    wait_for=[evt],
+                )
+                mp_view.add_event(evt)
+            evt_last = evt
 
         return mpoles, w._stage_timing(timing_start)
 

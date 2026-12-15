@@ -273,8 +273,10 @@ CPU classes never belong in one table whatever produced them.
 
 ## Accelerating leaf stages with `pde_conforming`
 
-For 2D and 3D Laplace, Helmholtz, and Yukawa problems (including single- and
-multi-kernel axis target/source derivatives) using sumpy's
+For 2D and 3D Laplace, Helmholtz, Yukawa, Biharmonic, Stokeslet, Stresslet,
+Elasticity (Navier--Cauchy), and Brinkmanlet problems (including single- and
+multi-kernel axis target/source derivatives, such as 3D Maxwell
+curl-of-Helmholtz, and multi-source-kernel P2M) using sumpy's
 `LinearPDEConformingVolumeTaylor` expansions, both
 {class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler` and
 {class}`~volumential.wranglers.fmmlib_backend.FPNDFMMLibExpansionWrangler`
@@ -311,18 +313,19 @@ wrangler_plain = FPNDSumpyExpansionWrangler(..., pde_conforming=False)
 When active, P2M uses a separable $O(q^{d+1})$ Chebyshev transform and
 sparse parity-blocked matvec (probing FMMLib's `formmp` routine once per order
 for Laplace or per active source level for Helmholtz), List 1 subtracts an
-online local particular solution $u_p$ (evaluated via a parity-blocked Neumann
-series for Helmholtz/Yukawa and differentiated analytically for derivative
-targets) and projects active cases onto sumpy's exact PDE-conforming basis
-$\mathcal{H}_{p}$, and L2P fuses directly into the same accumulator (via
-zero-flop addition for undifferentiated Sumpy targets, a parity-blocked
-derivative map $D_k$ for Sumpy derivatives, or modal projection
-$D_k = P_{\mathcal{H}} V_{\mathrm{loc}, k}$ with exact octant-folded tail for
-FMMLib's spherical/cylindrical local expansions) with a single octant-folded
-parity decode back to the $q^d$ nodes. Unsupported kernels (such as Biharmonic
-or directional source derivatives), coarse high-frequency boxes exceeding the
-local Neumann radius, partial boxes, and non-PDE-conforming expansions
-automatically fall back to the standard path.
+online local particular solution $u_p$ (evaluated via parity-blocked
+$S_{\text{lap}}$ / Neumann series for second- and fourth-order PDEs, including
+tensor combinations for Stokeslet, Elasticity, Stresslet, and Brinkmanlet, and
+differentiated analytically for derivative targets) and projects active cases
+onto sumpy's exact PDE-conforming basis $\mathcal{H}_{p}$, and L2P fuses
+directly into the same accumulator (via zero-flop addition for undifferentiated
+Sumpy targets, a parity-blocked derivative map $D_k$ for Sumpy derivatives, or
+modal projection $D_k = P_{\mathcal{H}} V_{\mathrm{loc}, k}$ with exact
+octant-folded tail for FMMLib's spherical/cylindrical local expansions) with a
+single octant-folded parity decode back to the $q^d$ nodes. Unsupported kernels
+(such as Heat or directional source derivatives), coarse high-frequency boxes
+exceeding the local Neumann radius, partial boxes, and non-PDE-conforming
+expansions automatically fall back to the standard path.
 
 ## Flatiron `fmm2dpy` / `fmm3dpy` and `pydmk` bridges
 
