@@ -683,7 +683,7 @@ def evaluate_case_compact_arithmetic_entries(
     """Vectorized compact arithmetic ORBIT mapping for all ``(n_q, n_q)`` pairs of *case_id*.
 
     Returns ``(entry_ids, entry_signs)`` of shape ``(n_q, n_q)`` with dtypes
-    ``int64`` and ``int8``, matching :func:`_evaluate_compact_arithmetic_orbit_entry`
+    ``int64`` and ``int8``, matching ``_evaluate_compact_arithmetic_orbit_entry``
     element-for-element.
     """
     n_q = int(s_raw.shape[0])
