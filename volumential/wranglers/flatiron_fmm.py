@@ -49,10 +49,17 @@ Volumential uses physical free-space Green's functions:
 * **3D Helmholtz** (``fmm3dpy.hfmm3d``): :math:`G(r) = \\frac{e^{ikr}}{4\\pi r}`
   (Flatiron ``hfmm3d`` evaluates :math:`\\frac{e^{ikr}}{r}` in v1.x or
   :math:`\\frac{e^{ikr}}{4\\pi r}` in v2.1+).
-* **2D Biharmonic** (custom ``backend=`` callable):
-  :math:`G(r) = \\frac{1}{8\\pi} r^2 \\ln r`.  Upstream ``fmm2dpy.bhfmm2d``
-  expects 2-channel ``(2, N)`` complex inputs rather than 1D ``(N,)`` scalar
-  charges, so an explicit ``backend`` callable is currently required.
+* **2D Biharmonic** (``fmm2dpy.bhfmm2d`` via
+  :func:`make_bhfmm2d_scalar_adapter`, or a custom scalar ``backend=``
+  callable): :math:`G(r) = \\frac{1}{8\\pi} r^2 \\ln r`.  Upstream
+  ``fmm2dpy.bhfmm2d`` evaluates the 2-channel complex Goursat kernel
+  :math:`v(z) = \\sum_{j \\neq i} [2 c_{j,1} \\ln|z - z_j| + c_{j,2} (z - z_j)/\\overline{(z - z_j)}]`;
+  the native adapter expands
+  :math:`|\\tilde{\\mathbf{x}}_i - \\tilde{\\mathbf{x}}_j|^2 = |\\tilde{\\mathbf{x}}_i|^2 - 2\\tilde{\\mathbf{x}}_i \\cdot \\tilde{\\mathbf{x}}_j + |\\tilde{\\mathbf{x}}_j|^2`
+  about the bounding-box center and packs the four real logarithmic sums into
+  two complex ``c1`` densities (``c2 = 0``, ``nd = 2``), recovering the exact
+  scalar :math:`r^2 \\ln r` potential with zero :math:`\\ln r`, constant, or
+  anisotropic contamination.
 * **2D / 3D Stokes** (``fmm2dpy.stfmm2d`` / ``fmm3dpy.stfmm3d``):
   :math:`G_{ij}(\\mathbf{r}) = \\frac{s}{4\\pi\\mu}(-\\delta_{ij}\\ln r + r_i r_j / r^2)` in 2D and
   :math:`G_{ij}(\\mathbf{r}) = \\frac{s}{8\\pi\\mu}(\\delta_{ij}/r + r_i r_j / r^3)` in 3D,
@@ -65,6 +72,7 @@ probe automatically reconciles any library version normalization difference
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -170,7 +178,7 @@ _SUPPORTED_FLATIRON_KERNELS: dict[tuple[str, int], tuple[str, tuple[str, ...]]] 
     ("laplace", 2): ("fmm2dpy", ("lfmm2d",)),
     ("helmholtz", 2): ("fmm2dpy", ("hfmm2d",)),
     ("stokes", 2): ("fmm2dpy", ("stfmm2d",)),
-    ("biharmonic", 2): ("fmm2dpy", ()),
+    ("biharmonic", 2): ("fmm2dpy", ("bhfmm2d",)),
     ("laplace", 3): ("fmm3dpy", ("lfmm3d",)),
     ("helmholtz", 3): ("fmm3dpy", ("hfmm3d",)),
     ("stokes", 3): ("fmm3dpy", ("stfmm3d",)),
@@ -839,6 +847,153 @@ class FusedPointQuadList1Correction:
         return evt
 
 
+def _supports_nd_kwarg(fn: Callable[..., Any]) -> bool:
+    """Return True if *fn* accepts a keyword argument ``nd`` (or ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "nd":
+            return True
+    return False
+
+
+def make_bhfmm2d_scalar_adapter(
+    bhfmm2d_fn: Callable[..., Any],
+) -> Callable[..., np.ndarray]:
+    """Wrap an upstream ``fmm2dpy.bhfmm2d`` callable as a scalar 2D Biharmonic backend.
+
+    Upstream ``fmm2dpy.bhfmm2d`` evaluates the 2-channel complex Goursat sum
+
+    .. math::
+
+        v(z_i) = \\sum_{j \\neq i} \\left[
+            2 c_{j,1} \\ln |z_i - z_j|
+            + c_{j,2} \\frac{z_i - z_j}{\\overline{z_i - z_j}}
+        \\right]
+
+    with ``charges`` of shape ``(2, N)`` (``nd=1``) or ``(nd, 2, N)``
+    (``nd > 1``), complex128.  Setting channel 1 (``c2``) to zero and expanding
+
+    .. math::
+
+        |\\mathbf{x}_i - \\mathbf{x}_j|^2
+        = |\\tilde{\\mathbf{x}}_i|^2
+          - 2 (\\tilde{x}_i \\tilde{x}_j + \\tilde{y}_i \\tilde{y}_j)
+          + |\\tilde{\\mathbf{x}}_j|^2
+
+    about the bounding-box center
+    :math:`\\tilde{\\mathbf{x}}_j = \\mathbf{x}_j - \\mathbf{c}` packs all four
+    real logarithmic sums into two complex densities:
+
+    * density 0: :math:`c_{0,1,j} = q_j + i q_j |\\tilde{\\mathbf{x}}_j|^2`,
+      :math:`c_{0,2,j} = 0`
+    * density 1: :math:`c_{1,1,j} = q_j \\tilde{x}_j + i q_j \\tilde{y}_j`,
+      :math:`c_{1,2,j} = 0`
+
+    recombining the real and imaginary parts of ``out.pot`` into the exact
+    punctured scalar sum
+    :math:`\\sum_{j \\neq i} q_j |\\mathbf{x}_i - \\mathbf{x}_j|^2 \\ln |\\mathbf{x}_i - \\mathbf{x}_j|`.
+    When *bhfmm2d_fn* accepts ``nd=2``, both densities are evaluated in a
+    single tree traversal; otherwise two ``(2, N)`` ``nd=1`` calls are issued.
+    """
+    use_nd2 = _supports_nd_kwarg(bhfmm2d_fn)
+
+    def _scalar_biharmonic_backend(
+        *,
+        eps: float,
+        sources: np.ndarray,
+        charges: np.ndarray,
+        pg: int = 1,
+    ) -> np.ndarray:
+        src_f = np.asfortranarray(sources, dtype=np.float64)
+        if src_f.ndim != 2 or src_f.shape[0] != 2:
+            raise ValueError(
+                f"bhfmm2d adapter expects sources of shape (2, N), got {src_f.shape}"
+            )
+        n = int(src_f.shape[1])
+        q = np.asarray(charges, dtype=np.float64)
+        if q.shape != (n,):
+            raise ValueError(
+                f"bhfmm2d adapter expects 1D scalar charges of shape ({n},), got {q.shape}"
+            )
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
+
+        # Center coordinates about bounding-box midpoint to preserve translation
+        # invariance and avoid floating-point cancellation on shifted domains.
+        x = src_f[0]
+        y = src_f[1]
+        cx = 0.5 * (float(np.min(x)) + float(np.max(x)))
+        cy = 0.5 * (float(np.min(y)) + float(np.max(y)))
+        xs = x - cx
+        ys = y - cy
+        r2 = xs * xs + ys * ys
+
+        bh_charges = np.zeros((2, 2, n), dtype=np.complex128, order="F")
+        bh_charges[0, 0, :] = q + 1j * (q * r2)
+        bh_charges[1, 0, :] = (q * xs) + 1j * (q * ys)
+
+        if use_nd2:
+            res = bhfmm2d_fn(
+                eps=eps,
+                sources=src_f,
+                charges=bh_charges,
+                pg=pg,
+                nd=2,
+            )
+            pot = _extract_pot_array(res)
+            if pot.shape != (2, n):
+                raise ValueError(
+                    f"bhfmm2d(nd=2) returned pot with shape {pot.shape}, "
+                    f"expected {(2, n)}"
+                )
+            v0 = np.asarray(pot[0], dtype=np.complex128)
+            v1 = np.asarray(pot[1], dtype=np.complex128)
+        else:
+            res0 = bhfmm2d_fn(
+                eps=eps,
+                sources=src_f,
+                charges=np.asfortranarray(bh_charges[0], dtype=np.complex128),
+                pg=pg,
+            )
+            res1 = bhfmm2d_fn(
+                eps=eps,
+                sources=src_f,
+                charges=np.asfortranarray(bh_charges[1], dtype=np.complex128),
+                pg=pg,
+            )
+            pot0 = _extract_pot_array(res0)
+            if pot0.ndim == 2 and pot0.shape[0] == 1:
+                pot0 = pot0[0]
+            if pot0.shape != (n,):
+                raise ValueError(
+                    f"bhfmm2d(nd=1) returned pot with shape {pot0.shape}, "
+                    f"expected {(n,)}"
+                )
+            pot1 = _extract_pot_array(res1)
+            if pot1.ndim == 2 and pot1.shape[0] == 1:
+                pot1 = pot1[0]
+            if pot1.shape != (n,):
+                raise ValueError(
+                    f"bhfmm2d(nd=1) returned pot with shape {pot1.shape}, "
+                    f"expected {(n,)}"
+                )
+            v0 = np.asarray(pot0, dtype=np.complex128)
+            v1 = np.asarray(pot1, dtype=np.complex128)
+
+        # Upstream bhfmm2d evaluates 2 * c1 * log|z_i - z_j|; multiplying by 0.5
+        # recovers sum_{j != i} q_j |x_i - x_j|^2 log|x_i - x_j|.
+        return 0.5 * (
+            r2 * v0.real
+            - 2.0 * (xs * v1.real + ys * v1.imag)
+            + v0.imag
+        )
+
+    return _scalar_biharmonic_backend
+
+
 def _load_flatiron_routine(kernel_name: str, dim: int) -> Callable[..., Any]:
     """Import and return the Flatiron ``fmm2dpy``/``fmm3dpy`` routine for *(kernel_name, dim)*."""
     pkg_name, fn_names = _SUPPORTED_FLATIRON_KERNELS[(kernel_name, dim)]
@@ -854,10 +1009,13 @@ def _load_flatiron_routine(kernel_name: str, dim: int) -> Callable[..., Any]:
     for fn_name in fn_names:
         fn = getattr(mod, fn_name, None)
         if fn is not None:
+            if kernel_name == "biharmonic" and dim == 2:
+                return make_bhfmm2d_scalar_adapter(fn)
             return fn
     raise ImportError(
         f"Package {pkg_name!r} does not expose any of {fn_names!r} required "
-        f"for {dim}D {kernel_name}."
+        f"for {dim}D {kernel_name}. Install a version of {pkg_name!r} exposing "
+        f"{fn_names[0]!r} or pass a custom `backend` callable."
     )
 
 
@@ -1008,7 +1166,9 @@ class FlatironFMMVolumeSolver:
     backend_scale:
         Multiplicative normalization mapping *backend*'s output to Volumential's
         physical Green's function.  ``"auto"`` (default) calibrates the factor
-        via a two-point probe at setup time.
+        via a probe at setup time (and verifies consistency across two distinct
+        orthogonal displacements for 2D biharmonic to confirm pure
+        :math:`r^2 \\ln r` scaling).
     quad_order:
         Optional quadrature order per axis; inferred from *near_field_table*.
     potential_kind:
@@ -1090,12 +1250,6 @@ class FlatironFMMVolumeSolver:
 
         if backend is not None:
             self._backend = backend
-        elif kernel_name == "biharmonic":
-            raise NotImplementedError(
-                "FlatironFMMVolumeSolver for 2D biharmonic requires an explicit "
-                "`backend=` callable: upstream `fmm2dpy.bhfmm2d` expects 2-channel "
-                "`(2, N)` complex inputs rather than 1D `(N,)` scalar charges."
-            )
         else:
             self._backend = _load_flatiron_routine(kernel_name, k_dim)
 
@@ -1295,6 +1449,44 @@ class FlatironFMMVolumeSolver:
                     f"Stokes backend probe returned invalid value {measured!r}"
                 )
             return ref / measured
+
+        if self.kernel_name == "biharmonic":
+            # Multi-displacement probe at r1 = 0.5 (along x) and r2 = 1.5 (along y):
+            # distinct radii on opposite sides of r = 1 plus orthogonal directions
+            # prove true r^2 log(r) scaling and catch any log(r), constant, r^2,
+            # or anisotropic channel contamination.
+            pts_bh = np.array(
+                [[0.0, 0.5, 0.0], [0.0, 0.0, 1.5]],
+                dtype=np.float64,
+                order="F",
+            )
+            charges_bh = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            out_bh = self._call_backend(pts_bh, charges_bh)
+            dx_bh = pts_bh[:, 1:]
+            ref_bh = _eval_scalar_green("biharmonic", 2, dx_bh)
+            scales: list[float] = []
+            for idx, r_val in enumerate((0.5, 1.5)):
+                m_val = float(out_bh[idx + 1])
+                if not math.isfinite(m_val) or abs(m_val) == 0.0:
+                    raise RuntimeError(
+                        f"Backend probe for 2D biharmonic at r={r_val} "
+                        f"returned invalid value {m_val!r}"
+                    )
+                scales.append(float(ref_bh[idx]) / m_val)
+            rel_diff = abs(scales[0] - scales[1]) / max(
+                abs(scales[0]), abs(scales[1])
+            )
+            tol = min(1e-2, max(1e-8, 1e2 * self.eps))
+            if rel_diff > tol:
+                raise ValueError(
+                    "2D biharmonic backend failed multi-displacement Green's "
+                    f"function calibration: scale(r=0.5)={scales[0]:.12g} vs "
+                    f"scale(r=1.5)={scales[1]:.12g} "
+                    f"(rel_diff={rel_diff:.3e} > {tol:.1e}). "
+                    "Expected scalar kernel proportional to r^2 log(r) without "
+                    "spurious log(r), constant, or anisotropic channel terms."
+                )
+            return 0.5 * (scales[0] + scales[1])
 
         charges = np.array([1.0, 0.0], dtype=self.eval_dtype)
         out = self._call_backend(pts, charges)
@@ -1515,6 +1707,7 @@ def make_finufft_smooth_backend(
 __all__ = [
     "FlatironFMMVolumeSolver",
     "FusedPointQuadList1Correction",
+    "make_bhfmm2d_scalar_adapter",
     "make_finufft_smooth_backend",
     "make_flatiron_fmm_solver",
 ]
