@@ -239,7 +239,7 @@ class FMMLibPDEConformingEngine:
             parsed_tgts.append(pk)
 
         ref0 = parsed_tgts[0]
-        allowed_kkeys = {ref0.param_name} if ref0.param_name is not None else set()
+        allowed_kkeys = set(ref0.param_names)
         if set(kkw.keys()) - allowed_kkeys:
             return (
                 False,

@@ -84,8 +84,10 @@ Module map
     backend.
   * :mod:`volumential.wranglers.pde_conforming` — PDE-conforming target basis,
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
-    :math:`\ell_2` source compression for 2D/3D Laplace, Helmholtz, and Yukawa
-    Sumpy wranglers (including axis target/source derivatives).
+    :math:`\ell_2` source compression for 2D/3D Laplace, Helmholtz, Yukawa,
+    Biharmonic, Stokeslet, Stresslet, Elasticity (Navier--Cauchy), and
+    Brinkmanlet Sumpy wranglers (including axis target/source derivatives and
+    multi-source-kernel P2M).
   * :mod:`volumential.wranglers.fmmlib_backend`,
     :mod:`volumential.wranglers.fmmlib_batched`, and
     :mod:`volumential.wranglers.fmmlib_pde_conforming` — :mod:`pyfmmlib` CPU
