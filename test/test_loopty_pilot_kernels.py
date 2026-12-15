@@ -790,4 +790,132 @@ def test_execute_list1_loopy_reversed_output_and_override_cache() -> None:
     assert len(wrangler._list1_canon_override_executors) <= _MAX_OVERRIDE_QUEUE_CACHE
 
 
+def test_execute_list1_loopy_cpu_staged_matches_independent_native_reference() -> None:
+    """Staged CPU execute_list1_loopy matches independent native reference with precomputed plan fields."""
+    from types import SimpleNamespace
+
+    from volumential.wranglers.list1_gemm import (
+        GroupedOrbitDeviceData,
+        GroupedOrbitMatrices,
+        List1CanonicalCSRPlan,
+        execute_list1_loopy,
+    )
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(707)
+    n_tboxes, n_active, n_q, n_mats, n_cases = 4, 5, 6, 3, 4
+    n_pts = n_active * n_q
+
+    canon_mats = rng.standard_normal((n_mats, n_q, n_q))
+    canon_mats_T = np.ascontiguousarray(np.swapaxes(canon_mats, -1, -2))
+    case_inv = np.stack([rng.permutation(n_q).astype(np.int32) for _ in range(n_cases)])
+    case_fwd = np.stack([rng.permutation(n_q).astype(np.int32) for _ in range(n_cases)])
+    box_gather = np.arange(n_pts, dtype=np.int64).reshape(n_active, n_q)
+    target_gather = box_gather[:n_tboxes].copy()
+    starts = np.array([0, 3, 3, 5, 8], dtype=np.int32)
+    counts_i32 = np.diff(starts).astype(np.int32)
+    counts_i64 = counts_i32.astype(np.int64)
+    n_pairs = int(starts[-1])
+    pair_sbox = rng.integers(0, n_active, size=n_pairs, dtype=np.int32)
+    pair_mat_id = rng.integers(0, n_mats, size=n_pairs, dtype=np.int32)
+    pair_case = rng.integers(0, n_cases, size=n_pairs, dtype=np.int32)
+    pair_scale = rng.standard_normal(n_pairs)
+    mode_coefs = rng.standard_normal(n_pts)
+    init_res = rng.standard_normal(n_pts)
+
+    orbit_data = GroupedOrbitMatrices(
+        canonical_matrices=canon_mats.reshape(1, n_mats, n_q, n_q),
+        case_to_orbit=np.zeros(n_cases, dtype=np.int32),
+        case_fwd_perm=case_fwd,
+        case_inv_perm=case_inv,
+        case_sign=np.ones(n_cases, dtype=np.int8),
+        mode_nmlz=np.ones((1, n_q), dtype=np.float64),
+        exterior_mode_nmlz=np.zeros((1, n_q), dtype=np.float64),
+        case_indices=np.zeros(1, dtype=np.int32),
+        encoding_base=1,
+        encoding_shift=0,
+        n_q_points=n_q,
+        n_tables=1,
+        dim=2,
+    )
+    orbit_dev = GroupedOrbitDeviceData(
+        canon_mats_dev=cla.to_device(queue, canon_mats),
+        canon_mats_T_dev=cla.to_device(queue, canon_mats_T),
+        case_inv_perm_dev=cla.to_device(queue, case_inv),
+        case_fwd_perm_dev=cla.to_device(queue, case_fwd),
+        mode_nmlz0_dev=cla.to_device(queue, np.ones(n_q, dtype=np.float64)),
+        exterior_mode_nmlz_dev=cla.to_device(queue, np.zeros((1, n_q), dtype=np.float64)),
+    )
+    pair_sbox_d = cla.to_device(queue, pair_sbox)
+    pair_mat_id_d = cla.to_device(queue, pair_mat_id)
+    pair_case_d = cla.to_device(queue, pair_case)
+    pair_scale_d = cla.to_device(queue, pair_scale)
+    plan = List1CanonicalCSRPlan(
+        n_active_boxes=n_active,
+        n_tboxes=n_tboxes,
+        n_pairs=n_pairs,
+        box_gather_idx_dev=cla.to_device(queue, box_gather),
+        target_gather_idx_dev=cla.to_device(queue, target_gather),
+        csr_starts_dev=cla.to_device(queue, starts),
+        pair_sbox_dev=pair_sbox_d,
+        pair_mat_id_dev=pair_mat_id_d,
+        pair_case_dev=pair_case_d,
+        pair_scale_dev=pair_scale_d,
+        disp_source_factor_dev=None,
+        target_ext_table_lev_dev=None,
+        target_ext_scale_dev=None,
+        box_gather_idx_i32_dev=cla.to_device(queue, box_gather.astype(np.int32)),
+        target_gather_idx_i32_dev=cla.to_device(queue, target_gather.astype(np.int32)),
+        csr_counts_dev=cla.to_device(queue, counts_i64),
+        csr_counts_i32_dev=cla.to_device(queue, counts_i32),
+        max_pairs=int(counts_i32.max()) + 1,
+        pair_sbox_rows_dev=pair_sbox_d,
+        pair_mat_id_rows_dev=pair_mat_id_d,
+        pair_case_rows_dev=pair_case_d,
+        pair_scale_rows_dev=pair_scale_d,
+    )
+
+    wrangler = SimpleNamespace(queue=queue)
+    for accumulate in (False, True):
+        ref_kern = make_list1_canon_csr_kernel(
+            np.float64,
+            np.float64,
+            np.float64,
+            has_disp=False,
+            has_ext=False,
+            accumulate=accumulate,
+        )
+        res_ref = init_res.copy()
+        ref_kern(
+            canon_mats_T=canon_mats_T,
+            mode_coefs=mode_coefs,
+            result=res_ref,
+            case_inv_perm=case_inv,
+            case_fwd_perm=case_fwd,
+            box_gather_idx=box_gather.astype(np.int32),
+            target_gather_idx=target_gather.astype(np.int32),
+            pairs=counts_i64,
+            pair_sbox=Arr.ragged(counts_i64, pair_sbox),
+            pair_mat_id=Arr.ragged(counts_i64, pair_mat_id),
+            pair_case=Arr.ragged(counts_i64, pair_case),
+            pair_scale=Arr.ragged(counts_i64, pair_scale),
+        )
+        out_dev = cla.to_device(queue, init_res.copy())
+        _, evt = execute_list1_loopy(
+            wrangler=wrangler,
+            queue=queue,
+            orbit_data=orbit_data,
+            orbit_dev=orbit_dev,
+            plan=plan,
+            mode_coefs=cla.to_device(queue, mode_coefs),
+            out_pot=out_dev,
+            transform="cpu",
+            accumulate=accumulate,
+        )
+        evt.wait()
+        np.testing.assert_allclose(out_dev.get(queue), res_ref, rtol=1e-12, atol=1e-12)
+
+
+
 

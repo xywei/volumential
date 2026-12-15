@@ -888,7 +888,7 @@ def execute_list1_loopy(
                     wait_for = [evt_init]
 
             if plan.n_pairs == 0:
-                return wait_for[0] if wait_for else None
+                return None
 
             csr_counts_i32 = (
                 plan.csr_counts_i32_dev
