@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from functools import partial
 from types import SimpleNamespace
 
@@ -22,16 +23,20 @@ from volumential.wranglers import (
     FPNDSumpyExpansionWrangler,
     FPNDSumpyTreeIndependentDataForWrangler,
     FlatironFMMVolumeSolver,
+    make_bhfmm2d_scalar_adapter,
     make_finufft_smooth_backend,
     make_flatiron_fmm_solver,
 )
 
 
 try:
-    import fmm2dpy as _fmm2dpy  # noqa: F401
+    import fmm2dpy as _fmm2dpy
     _HAS_FMM2DPY = True
+    _HAS_FMM2DPY_BHFMM2D = hasattr(_fmm2dpy, "bhfmm2d")
 except ImportError:
+    _fmm2dpy = None  # type: ignore[assignment]
     _HAS_FMM2DPY = False
+    _HAS_FMM2DPY_BHFMM2D = False
 
 try:
     import fmm3dpy as _fmm3dpy  # noqa: F401
@@ -98,7 +103,7 @@ def _mock_hfmm3d(*, eps, zk, sources, charges, pg=1):
 
 
 def _mock_bfmm2d(*, eps, sources, charges, pg=1):
-    """Exact direct sum mimicking ``fmm2dpy.bfmm2d`` (returns ``sum_{j!=i} q_j r^2 log r``)."""
+    """Exact direct sum for a scalar 2D biharmonic backend (returns ``sum_{j!=i} q_j r^2 log r``)."""
     _ = eps, pg
     dx = sources[0, :, None] - sources[0, None, :]
     dy = sources[1, :, None] - sources[1, None, :]
@@ -108,6 +113,62 @@ def _mock_bfmm2d(*, eps, sources, charges, pg=1):
         mat = r2 * np.log(r)
     np.fill_diagonal(mat, 0.0)
     return SimpleNamespace(pot=mat @ charges)
+
+
+def _mock_bhfmm2d(
+    *,
+    eps,
+    sources,
+    charges=None,
+    dipoles=None,
+    targets=None,
+    pg=0,
+    pgt=0,
+    nd=1,
+):
+    """Exact direct sum matching upstream ``fmm2dpy.bhfmm2d`` API and kernel.
+
+    Upstream ``fmm2dpy.bhfmm2d`` (``flatironinstitute/fmm2d`` ``src/biharmonic/bhkernels2d.f``)
+    evaluates:
+
+        u(z_i) = sum_{j != i} [2 * c1_j * log|z_i - z_j| + c2_j * (z_i - z_j) / conj(z_i - z_j)]
+
+    with complex ``charges`` of shape ``(2, N)`` when ``nd == 1`` or ``(nd, 2, N)``
+    when ``nd > 1``, returning an object with ``pot`` and ``ier``.
+    """
+    _ = eps, dipoles, targets, pgt
+    assert sources.shape[0] == 2
+    ns = sources.shape[1]
+    assert pg == 1
+    assert charges is not None
+    charges_arr = np.asarray(charges, dtype=np.complex128)
+    if nd == 1:
+        assert charges_arr.shape == (2, ns)
+        c_nd = charges_arr.reshape(1, 2, ns)
+    else:
+        assert charges_arr.shape == (nd, 2, ns)
+        c_nd = charges_arr
+
+    z = sources[0] + 1j * sources[1]
+    zdis = z[:, None] - z[None, :]
+    r = np.abs(zdis)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_r = np.log(r)
+        ratio_z = zdis / np.conj(zdis)
+    np.fill_diagonal(log_r, 0.0)
+    np.fill_diagonal(ratio_z, 0.0)
+
+    pot = np.empty((nd, ns), dtype=np.complex128)
+    for d in range(nd):
+        pot[d] = 2.0 * (log_r @ c_nd[d, 0]) + (ratio_z @ c_nd[d, 1])
+    if nd == 1:
+        pot = pot.reshape(ns)
+    return SimpleNamespace(pot=pot, grad=None, pottarg=None, gradtarg=None, ier=0)
+
+
+def _mock_bhfmm2d_nd1_only(*, eps, sources, charges=None, pg=1):
+    """Exact direct sum matching upstream ``fmm2dpy.bhfmm2d`` for ``(2, N)`` ``nd=1`` calls only."""
+    return _mock_bhfmm2d(eps=eps, sources=sources, charges=charges, pg=pg, nd=1)
 
 
 def _mock_stfmm2d(*, eps, sources, stoklet, ifppreg=1):
@@ -494,7 +555,7 @@ def test_flatiron_helmholtz_2d_and_3d(
 @pytest.mark.parametrize("adaptive", [False, True])
 def test_flatiron_2d_biharmonic_uniform_and_adaptive(fp64_queue, tmp_path, adaptive):
     q, level = 4, 4 if not adaptive else 3
-    pts_np, w_np, tree, trav = _build_mesh(
+    pts_np, _, tree, trav = _build_mesh(
         fp64_queue, dim=2, q=q, level=level, adaptive=adaptive
     )
     f_np, u_ex = _exact_gaussian_biharmonic_2d(pts_np, alpha=14.0)
@@ -519,6 +580,140 @@ def test_flatiron_2d_biharmonic_uniform_and_adaptive(fp64_queue, tmp_path, adapt
     # Exact analytic Biharmonic Gaussian check
     rel_ex = np.linalg.norm(u_flat - u_ex) / np.linalg.norm(u_ex)
     assert rel_ex < 2e-2, f"2D Biharmonic (adaptive={adaptive}) vs exact err={rel_ex:.3e}"
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_flatiron_2d_biharmonic_native_bhfmm2d_adapter(
+    fp64_queue, tmp_path, monkeypatch, adaptive
+):
+    """Verify native ``fmm2dpy.bhfmm2d`` adapter with ``backend=None`` end-to-end."""
+    q, level = 4, 4 if not adaptive else 3
+    pts_np, _, tree, trav = _build_mesh(
+        fp64_queue, dim=2, q=q, level=level, adaptive=adaptive
+    )
+    f_np, u_ex = _exact_gaussian_biharmonic_2d(pts_np, alpha=14.0)
+
+    tm = NearFieldInteractionTableManager(
+        str(tmp_path / f"nft_fl_bh_native_{int(adaptive)}.sqlite"),
+        root_extent=2.0,
+        queue=fp64_queue,
+    )
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=16, radial_quad_order=35
+    )
+    tbl, _ = tm.get_table(2, "Biharmonic", q, queue=fp64_queue, build_config=cfg)
+
+    # Inject realistic upstream fmm2dpy.bhfmm2d mock so backend=None exercises the native path
+    monkeypatch.setitem(sys.modules, "fmm2dpy", SimpleNamespace(bhfmm2d=_mock_bhfmm2d))
+
+    solver_native = make_flatiron_fmm_solver(
+        fp64_queue, tree, trav, "biharmonic", tbl
+    )
+    assert solver_native.backend_scale == pytest.approx(1.0 / (8.0 * np.pi), rel=1e-13)
+    u_native = solver_native.evaluate(f_np)
+
+    # Exact parity with direct scalar r^2 log(r) backend (< 1e-13) and analytic Gaussian
+    solver_scalar = make_flatiron_fmm_solver(
+        fp64_queue, tree, trav, "biharmonic", tbl, backend=_mock_bfmm2d
+    )
+    u_scalar = solver_scalar.evaluate(f_np)
+    rel_scalar = np.linalg.norm(u_native - u_scalar) / np.linalg.norm(u_scalar)
+    rel_ex = np.linalg.norm(u_native - u_ex) / np.linalg.norm(u_ex)
+    assert rel_scalar < 1e-13, f"native bhfmm2d adapter vs scalar err={rel_scalar:.3e}"
+    assert rel_ex < 2e-2, f"native bhfmm2d adapter vs exact err={rel_ex:.3e}"
+
+    if not adaptive:
+        # Also verify the (2, N) nd=1 fallback path and shifted-domain translation invariance
+        solver_nd1 = FlatironFMMVolumeSolver(
+            fp64_queue,
+            tree,
+            trav,
+            "biharmonic",
+            tbl,
+            backend=make_bhfmm2d_scalar_adapter(_mock_bhfmm2d_nd1_only),
+        )
+        assert solver_nd1.backend_scale == pytest.approx(1.0 / (8.0 * np.pi), rel=1e-13)
+        u_nd1 = solver_nd1.evaluate(f_np)
+        assert np.linalg.norm(u_nd1 - u_scalar) / np.linalg.norm(u_scalar) < 1e-13
+
+        adapter = make_bhfmm2d_scalar_adapter(_mock_bhfmm2d)
+        rng = np.random.default_rng(7)
+        pts_shifted = rng.uniform(-1.0, 1.0, size=(2, 32)) + np.array([[1234.5], [-678.9]])
+        q_rand = rng.standard_normal(32)
+        got_shifted = adapter(eps=1e-12, sources=pts_shifted, charges=q_rand, pg=1)
+        ref_shifted = _mock_bfmm2d(eps=1e-12, sources=pts_shifted, charges=q_rand, pg=1).pot
+        np.testing.assert_allclose(got_shifted, ref_shifted, rtol=1e-12, atol=1e-12)
+
+
+def test_flatiron_2d_biharmonic_calibration_rejects_wrong_kernel(
+    fp64_queue, tmp_path, monkeypatch
+):
+    """Multi-displacement calibration must reject non-(r^2 log r) or contaminated kernels."""
+    _, _, tree, trav = _build_mesh(fp64_queue, dim=2, q=3, level=2)
+    tm = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_fl_bh_neg.sqlite"), root_extent=2.0, queue=fp64_queue
+    )
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=12, radial_quad_order=25
+    )
+    tbl_bih, _ = tm.get_table(2, "Biharmonic", 3, queue=fp64_queue, build_config=cfg)
+
+    # 1. Pure log(r) kernel instead of r^2 log(r)
+    with pytest.raises(ValueError, match="multi-displacement"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "biharmonic", tbl_bih, backend=_mock_lfmm2d
+        )
+
+    # 2. Spurious log(r) contamination: r^2 log(r) + 0.05 * log(r)
+    def _mock_contaminated_log(*, eps, sources, charges, pg=1):
+        out_bh = _mock_bfmm2d(eps=eps, sources=sources, charges=charges, pg=pg).pot
+        out_lap = _mock_lfmm2d(eps=eps, sources=sources, charges=charges, pg=pg).pot
+        return SimpleNamespace(pot=out_bh + 0.05 * out_lap, ier=0)
+
+    with pytest.raises(ValueError, match="multi-displacement"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "biharmonic", tbl_bih, backend=_mock_contaminated_log
+        )
+
+    # 3. Spurious additive constant: r^2 log(r) + 0.05
+    def _mock_contaminated_const(*, eps, sources, charges, pg=1):
+        out_bh = _mock_bfmm2d(eps=eps, sources=sources, charges=charges, pg=pg).pot
+        n = sources.shape[1]
+        ones_offdiag = np.ones((n, n), dtype=np.float64) - np.eye(n, dtype=np.float64)
+        return SimpleNamespace(pot=out_bh + 0.05 * (ones_offdiag @ charges), ier=0)
+
+    with pytest.raises(ValueError, match="multi-displacement"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "biharmonic", tbl_bih, backend=_mock_contaminated_const
+        )
+
+    # 4. Anisotropic channel contamination: r^2 log(r) + 0.05 * Re((z - z_j)/conj(z - z_j))
+    def _mock_contaminated_aniso(*, eps, sources, charges, pg=1):
+        out_bh = _mock_bfmm2d(eps=eps, sources=sources, charges=charges, pg=pg).pot
+        z = sources[0] + 1j * sources[1]
+        zdis = z[:, None] - z[None, :]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            aniso = np.real(zdis / np.conj(zdis))
+        np.fill_diagonal(aniso, 0.0)
+        return SimpleNamespace(pot=out_bh + 0.05 * (aniso @ charges), ier=0)
+
+    with pytest.raises(ValueError, match="multi-displacement"):
+        FlatironFMMVolumeSolver(
+            fp64_queue, tree, trav, "biharmonic", tbl_bih, backend=_mock_contaminated_aniso
+        )
+
+    # 5. Nonzero ier from upstream bhfmm2d raises RuntimeError
+    def _mock_bhfmm2d_err(*, eps, sources, charges=None, pg=1, nd=1):
+        _ = eps, pg
+        ns = sources.shape[1]
+        shape = (ns,) if nd == 1 else (nd, ns)
+        return SimpleNamespace(pot=np.zeros(shape, dtype=np.complex128), ier=7)
+
+    monkeypatch.setitem(
+        sys.modules, "fmm2dpy", SimpleNamespace(bhfmm2d=_mock_bhfmm2d_err)
+    )
+    with pytest.raises(RuntimeError, match="ier=7"):
+        FlatironFMMVolumeSolver(fp64_queue, tree, trav, "biharmonic", tbl_bih)
 
 
 @pytest.mark.parametrize(("dim", "q", "level", "mock_fn"), [
@@ -648,9 +843,15 @@ def test_flatiron_validation_and_missing_package_error(fp64_queue, tmp_path, mon
     with pytest.raises(ImportError, match="pip install finufft"):
         make_finufft_smooth_backend(2, lambda k: np.ones(k.shape[1]), n_modes=8, domain_extent=2.0)
 
-    # 2D Biharmonic requires an explicit backend= callable (#15)
+    # Missing fmm2dpy package -> clear ImportError for 2D Biharmonic too
     tbl_bih, _ = tm.get_table(2, "Biharmonic", 3, queue=fp64_queue, build_config=cfg)
-    with pytest.raises(NotImplementedError, match="backend="):
+    with pytest.raises(ImportError, match="pip install fmm2dpy"):
+        FlatironFMMVolumeSolver(fp64_queue, tree, trav, "biharmonic", tbl_bih)
+
+    # fmm2dpy installed without bhfmm2d attribute -> clear ImportError mentioning bhfmm2d
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    monkeypatch.setitem(sys.modules, "fmm2dpy", SimpleNamespace(lfmm2d=_mock_lfmm2d))
+    with pytest.raises(ImportError, match="bhfmm2d"):
         FlatironFMMVolumeSolver(fp64_queue, tree, trav, "biharmonic", tbl_bih)
 
     # Nonzero ier from backend must raise RuntimeError (#9)
@@ -839,6 +1040,22 @@ def test_flatiron_provenance_and_stokes_edge_cases(fp64_queue, tmp_path):
         )
 
 
+def test_bhfmm2d_adapter_rejects_legacy_fmm2dpy_005_single_channel_api():
+    """Legacy fmm2dpy 0.0.5 (nd, N) bhfmm2d raises NotImplementedError, not AssertionError."""
+
+    def _legacy_bhfmm2d_005(*, eps, sources, charges=None, pg=0, nd=1):
+        _ = eps, pg
+        n = sources.shape[1]
+        assert charges is not None and charges.shape == (nd, n)
+        return SimpleNamespace(pot=np.zeros((nd, n), dtype=np.complex128), ier=0)
+
+    adapter = make_bhfmm2d_scalar_adapter(_legacy_bhfmm2d_005)
+    pts = np.array([[0.0, 0.5, 0.0], [0.0, 0.0, 1.5]], dtype=np.float64)
+    q = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    with pytest.raises(NotImplementedError, match="fmm2dpy 0.0.5"):
+        adapter(eps=1e-10, sources=pts, charges=q, pg=1)
+
+
 def test_finufft_smooth_backend_hook_exact_fourier_convolution():
     """Verify ``make_finufft_smooth_backend`` via an exact direct-DFT mock of finufft."""
 
@@ -904,6 +1121,25 @@ def test_live_fmm2dpy_laplace_volume_solve(fp64_queue, tmp_path):
     solver = make_flatiron_fmm_solver(fp64_queue, tree, trav, "laplace", tbl, eps=1e-10)
     u = solver.evaluate(f_np)
     assert np.linalg.norm(u - u_ex) / np.linalg.norm(u_ex) < 2e-4
+
+
+@pytest.mark.skipif(
+    not _HAS_FMM2DPY_BHFMM2D,
+    reason="fmm2dpy with bhfmm2d not installed",
+)
+def test_live_fmm2dpy_biharmonic_volume_solve(fp64_queue, tmp_path):
+    pts_np, _, tree, trav = _build_mesh(fp64_queue, dim=2, q=4, level=3)
+    f_np, u_ex = _exact_gaussian_biharmonic_2d(pts_np, alpha=14.0)
+    tm = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_live_fmm2d_bh.sqlite"), root_extent=2.0, queue=fp64_queue
+    )
+    tbl, _ = tm.get_table(2, "Biharmonic", 4, queue=fp64_queue)
+    solver = make_flatiron_fmm_solver(
+        fp64_queue, tree, trav, "biharmonic", tbl, eps=1e-10
+    )
+    assert solver.backend_scale == pytest.approx(1.0 / (8.0 * np.pi), rel=1e-8)
+    u = solver.evaluate(f_np)
+    assert np.linalg.norm(u - u_ex) / np.linalg.norm(u_ex) < 2e-2
 
 
 @pytest.mark.skipif(not _HAS_FMM3DPY, reason="fmm3dpy not installed")

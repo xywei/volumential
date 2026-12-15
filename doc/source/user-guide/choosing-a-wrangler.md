@@ -339,15 +339,23 @@ directly from Flatiron Institute's CPU point-particle libraries:
 
 - **{class}`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`**
   ({func}`~volumential.wranglers.flatiron_fmm.make_flatiron_fmm_solver`):
-  wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`) and `fmm3dpy` (`lfmm3d`, `hfmm3d`,
-  `stfmm3d`) to compute the punctured point-quadrature potential and applies a
-  **single fused Loopy canonical-orbit List 1 pass** (`M_vol - M_pt_quad`) to
-  replace all List 1 point interactions with Volumential's singular volume
-  quadrature. For 2D Stokes, the PyPI `fmm2dpy` wheel does not export
-  `stfmm2d`, so pass an explicit `backend=` callable (or a source build of
-  `fmm2dpy` that exposes `stfmm2d`). Likewise, 2D Biharmonic requires an
-  explicit `backend=` callable (upstream `fmm2dpy.bhfmm2d` expects 2-channel
-  `(2, N)` complex inputs rather than 1D scalar charges). Also provides
+  wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`, `bhfmm2d`) and `fmm3dpy` (`lfmm3d`,
+  `hfmm3d`, `stfmm3d`) to compute the punctured point-quadrature potential and
+  applies a **single fused Loopy canonical-orbit List 1 pass**
+  (`M_vol - M_pt_quad`) to replace all List 1 point interactions with
+  Volumential's singular volume quadrature. For 2D Biharmonic, `backend=None`
+  automatically wraps `fmm2dpy.bhfmm2d` via
+  {func}`~volumential.wranglers.flatiron_fmm.make_bhfmm2d_scalar_adapter`
+  (expanding $|\tilde{\mathbf{x}}_i - \tilde{\mathbf{x}}_j|^2$ about the
+  bounding-box center into two complex logarithmic `c1` densities with
+  `c2 = 0`, verified across two displacements during setup; custom scalar
+  `backend=` callables remain accepted too). Note that this adapter requires
+  the newer two-channel `(2, N)` / `(nd, 2, N)` `bhfmm2d` API from a
+  `flatironinstitute/fmm2d` source build — the legacy PyPI `fmm2dpy 0.0.5`
+  wheel expects single-channel `(nd, N)` conjugate-coupled charges and raises
+  `NotImplementedError`. For 2D Stokes, the PyPI `fmm2dpy`
+  wheel does not export `stfmm2d`, so pass an explicit `backend=` callable (or
+  a source build of `fmm2dpy` that exposes `stfmm2d`). Also provides
   {func}`~volumential.wranglers.flatiron_fmm.make_finufft_smooth_backend` as a
   standalone `finufft` periodic spectral convolution building block (not a
   drop-in free-space `FlatironFMMVolumeSolver` backend).

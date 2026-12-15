@@ -29,6 +29,7 @@ from volumential.wranglers.device_arrays import inverse_id_map, level_to_rscale
 from volumential.wranglers.flatiron_fmm import (
     FlatironFMMVolumeSolver,
     FusedPointQuadList1Correction,
+    make_bhfmm2d_scalar_adapter,
     make_finufft_smooth_backend,
     make_flatiron_fmm_solver,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "SumpyTimingFuture",
     "inverse_id_map",
     "level_to_rscale",
+    "make_bhfmm2d_scalar_adapter",
     "make_finufft_smooth_backend",
     "make_flatiron_fmm_solver",
 ]
