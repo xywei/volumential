@@ -77,6 +77,7 @@ def _run_sumpy_volume_fmm(
         kernel_extra_kwargs=kernel_extra_kwargs or {},
         self_extra_kwargs={"target_to_source": np.arange(tree.ntargets, dtype=np.int32)},
         list4_upsampling=list4_upsampling,
+        pde_conforming=False,
     )
     src_dev = cla.to_device(queue, np.ascontiguousarray(source_vals_np, dtype=dtype))
     w_dev = cla.to_device(queue, np.ascontiguousarray(q_weights_np, dtype=np.float64))

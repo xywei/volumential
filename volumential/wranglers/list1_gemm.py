@@ -91,15 +91,6 @@ class List1CanonicalCSRPlan:
     target_ext_scale_dev: cla.Array | None  # (n_tboxes,) float64
 
 
-def _decode_mode_axes_all(n_q: int, q_order: int, dim: int) -> np.ndarray:
-    axes = np.empty((n_q, dim), dtype=np.int32)
-    residual = np.arange(n_q, dtype=np.int64)
-    for ax in range(dim - 1, -1, -1):
-        axes[:, ax] = residual % q_order
-        residual //= q_order
-    return axes
-
-
 def _unpack_arithmetic_canonical_matrices(
     table_data: np.ndarray,
     canon_cases: np.ndarray,
@@ -108,12 +99,17 @@ def _unpack_arithmetic_canonical_matrices(
     dim: int,
 ) -> np.ndarray:
     """Vectorized unpacking of canonical case matrices from arithmetic ORBIT data."""
+    from volumential.orbit_arithmetic import (
+        decode_mode_axes_all,
+        evaluate_case_compact_arithmetic_entries,
+    )
+
     n_tables = table_data.shape[0]
     n_q = q_order**dim
     n_orbits = len(canon_cases)
     out = np.empty((n_tables, n_orbits, n_q, n_q), dtype=table_data.dtype)
 
-    axes_raw = _decode_mode_axes_all(n_q, q_order, dim)
+    axes_raw = decode_mode_axes_all(n_q, q_order, dim)
     s_raw = axes_raw[:, None, :]  # (n_q, 1, dim)
     t_raw = axes_raw[None, :, :]  # (1, n_q, dim)
 
@@ -126,89 +122,22 @@ def _unpack_arithmetic_canonical_matrices(
     axis_direction_signs = recon["axis_direction_signs"]
     direction_sign_axis = int(recon["direction_sign_axis"])
 
-    pair_count = q_order * q_order
-    folded_pair_count = (pair_count + 1) // 2
-
     for o_idx, c0_raw in enumerate(canon_cases.tolist()):
-        c0 = int(c0_raw)
-        perm = case_axis_perm[c0]
-        sgn = case_axis_sign[c0]
-        grp = case_axis_group[c0]
-
-        pair_codes = []
-        entry_sign = np.ones((n_q, n_q), dtype=np.int8)
-        for out_ax in range(dim):
-            in_ax = int(perm[out_ax])
-            ax_sgn = int(sgn[out_ax])
-            sa = np.broadcast_to(s_raw[:, :, in_ax], (n_q, n_q))
-            ta = np.broadcast_to(t_raw[:, :, in_ax], (n_q, n_q))
-
-            if ax_sgn < 0:
-                sa = (q_order - 1) - sa
-                ta = (q_order - 1) - ta
-                applied = np.int8(-1)
-            elif ax_sgn == 0:
-                sf = (q_order - 1) - sa
-                tf = (q_order - 1) - ta
-                flip = (sf < sa) | ((sf == sa) & (tf < ta))
-                sa = np.where(flip, sf, sa)
-                ta = np.where(flip, tf, ta)
-                applied = np.where(flip, np.int8(-1), np.int8(1))
-            else:
-                applied = np.int8(1)
-
-            if int(axis_sign_power[in_ax]):
-                entry_sign = (entry_sign * applied).astype(np.int8)
-            if direction_sign_axis == out_ax:
-                factor = int(axis_direction_signs[in_ax]) * int(
-                    axis_direction_signs[out_ax]
-                )
-                entry_sign = (entry_sign * applied * np.int8(factor)).astype(np.int8)
-
-            pair_codes.append((sa * q_order + ta).astype(np.int32))
-
-        compact_rank = np.zeros((n_q, n_q), dtype=np.int64)
-        for g_id in range(int(np.max(grp)) + 1):
-            g_axes = [ax for ax in range(dim) if int(grp[ax]) == g_id]
-            if not g_axes:
-                continue
-            alpha = (
-                folded_pair_count
-                if any(int(sgn[ax]) == 0 for ax in g_axes)
-                else pair_count
-            )
-            k = len(g_axes)
-            if k == 1:
-                g_cnt = alpha
-                g_rank = pair_codes[g_axes[0]].astype(np.int64)
-            elif k == 2:
-                p0, p1 = pair_codes[g_axes[0]], pair_codes[g_axes[1]]
-                lo = np.minimum(p0, p1).astype(np.int64)
-                hi = np.maximum(p0, p1).astype(np.int64)
-                g_cnt = (alpha * (alpha + 1)) // 2
-                g_rank = g_cnt - ((alpha - lo) * (alpha - lo + 1)) // 2 + (hi - lo)
-            elif k == 3:
-                p0, p1, p2 = (
-                    pair_codes[g_axes[0]],
-                    pair_codes[g_axes[1]],
-                    pair_codes[g_axes[2]],
-                )
-                lo = np.minimum(np.minimum(p0, p1), p2).astype(np.int64)
-                hi = np.maximum(np.maximum(p0, p1), p2).astype(np.int64)
-                mid = p0.astype(np.int64) + p1.astype(np.int64) + p2.astype(np.int64) - lo - hi
-                g_cnt = (alpha * (alpha + 1) * (alpha + 2)) // 6
-                g_rank = (
-                    g_cnt
-                    - ((alpha - lo) * (alpha - lo + 1) * (alpha - lo + 2)) // 6
-                    + ((alpha - lo) * (alpha - lo + 1)) // 2
-                    - ((alpha - mid) * (alpha - mid + 1)) // 2
-                    + (hi - mid)
-                )
-            else:
-                raise NotImplementedError("arithmetic ORBIT supports dim 2 or 3")
-            compact_rank = compact_rank * g_cnt + g_rank
-
-        entry_id = int(case_value_offsets[int(case_orbit_ranks[c0])]) + compact_rank
+        entry_id, entry_sign = evaluate_case_compact_arithmetic_entries(
+            int(c0_raw),
+            s_raw=s_raw,
+            t_raw=t_raw,
+            case_orbit_ranks=case_orbit_ranks,
+            case_value_offsets=case_value_offsets,
+            case_axis_perm=case_axis_perm,
+            case_axis_sign=case_axis_sign,
+            case_axis_group=case_axis_group,
+            axis_sign_power=axis_sign_power,
+            axis_direction_signs=axis_direction_signs,
+            direction_sign_axis=direction_sign_axis,
+            q_order=q_order,
+            dim=dim,
+        )
         out[:, o_idx, :, :] = table_data[:, entry_id] * entry_sign[None, :, :]
 
     return np.ascontiguousarray(out)

@@ -24,6 +24,8 @@ from volumential.orbit_arithmetic import (  # noqa: F401
     _kernel_axis_preserving_arithmetic_symmetry,
     _rank_multiset,
     build_arithmetic_case_metadata,
+    decode_mode_axes_all,
+    evaluate_case_compact_arithmetic_entries,
 )
 
 
@@ -73,22 +75,25 @@ def _build_arithmetic_orbit_reconstruction(
     layout_entry_ids = np.full(n_compact_entries, -1, dtype=np.int64)
     layout_entry_scales = np.ones(n_compact_entries, dtype=np.int8)
     sign_convention_conflict_count = 0
-    full_entry_count = table.n_cases * table.n_pairs
     representative_entry_ids = np.asarray(
         table._get_orbit_canonical_info()["entry_ids"], dtype=np.int64
     )
     table_entry_ids = np.asarray(table_entry_ids, dtype=np.int32)
     expected_scales = np.real(np.asarray(table_entry_scales)).astype(np.int8)
 
-    for full_entry_id in range(full_entry_count):
-        case_id = full_entry_id // table.n_pairs
-        pair_id = full_entry_id % table.n_pairs
-        source_mode_id = pair_id // table.n_q_points
-        target_point_id = pair_id % table.n_q_points
-        arithmetic_row, arithmetic_sign = _evaluate_compact_arithmetic_orbit_entry(
+    q_order = int(table.quad_order)
+    dim = int(table.dim)
+    n_q = int(table.n_q_points)
+    n_pairs = int(table.n_pairs)
+    axes_raw = decode_mode_axes_all(n_q, q_order, dim)
+    s_raw = axes_raw[:, None, :]
+    t_raw = axes_raw[None, :, :]
+
+    for case_id in range(int(table.n_cases)):
+        rows_2d, signs_2d = evaluate_case_compact_arithmetic_entries(
             case_id,
-            source_mode_id,
-            target_point_id,
+            s_raw=s_raw,
+            t_raw=t_raw,
             case_orbit_ranks=case_orbit_ranks,
             case_value_offsets=case_value_offsets,
             case_axis_perm=case_axis_perm,
@@ -96,29 +101,47 @@ def _build_arithmetic_orbit_reconstruction(
             case_axis_group=case_axis_group,
             axis_sign_power=axis_sign_power,
             axis_direction_signs=axis_direction_signs,
-            direction_sign_axis=direction_sign_axis,
-            q_order=table.quad_order,
-            dim=table.dim,
+            direction_sign_axis=int(direction_sign_axis),
+            q_order=q_order,
+            dim=dim,
         )
-        representative_full_id = int(
-            representative_entry_ids[table_entry_ids[full_entry_id]]
-        )
-        layout_scale = int(expected_scales[full_entry_id]) * int(arithmetic_sign)
-        existing = int(layout_entry_ids[arithmetic_row])
-        if existing >= 0 and existing != representative_full_id:
+        rows = rows_2d.ravel()
+        signs = signs_2d.ravel()
+
+        base_full = case_id * n_pairs
+        rep_ids = representative_entry_ids[
+            table_entry_ids[base_full : base_full + n_pairs]
+        ]
+        lscales = (
+            expected_scales[base_full : base_full + n_pairs] * signs
+        ).astype(np.int8, copy=False)
+
+        # Populate unseen compact rows using the smallest pair_id (first writer)
+        uniq_rows, first_idx = np.unique(rows, return_index=True)
+        new_mask = layout_entry_ids[uniq_rows] < 0
+        if np.any(new_mask):
+            new_rows = uniq_rows[new_mask]
+            new_first = first_idx[new_mask]
+            layout_entry_ids[new_rows] = rep_ids[new_first]
+            layout_entry_scales[new_rows] = lscales[new_first]
+
+        if np.any(layout_entry_ids[rows] != rep_ids):
             raise RuntimeError("arithmetic ORBIT row layout is inconsistent")
-        if existing >= 0 and int(layout_entry_scales[arithmetic_row]) != layout_scale:
-            if _entry_has_odd_reconstruction_stabilizer(
-                case_id,
-                source_mode_id,
-                target_point_id,
-                reconstruction_maps,
-            ):
-                sign_convention_conflict_count += 1
-                continue
-            raise RuntimeError("arithmetic ORBIT row sign layout is inconsistent")
-        layout_entry_ids[arithmetic_row] = representative_full_id
-        layout_entry_scales[arithmetic_row] = layout_scale
+
+        mismatch_pids = np.flatnonzero(layout_entry_scales[rows] != lscales)
+        if mismatch_pids.size > 0:
+            for pid in mismatch_pids.tolist():
+                source_mode_id = pid // n_q
+                target_point_id = pid % n_q
+                if _entry_has_odd_reconstruction_stabilizer(
+                    case_id,
+                    source_mode_id,
+                    target_point_id,
+                    reconstruction_maps,
+                ):
+                    sign_convention_conflict_count += 1
+                    continue
+                raise RuntimeError("arithmetic ORBIT row sign layout is inconsistent")
 
     metadata_arrays = (
         case_orbit_ranks,

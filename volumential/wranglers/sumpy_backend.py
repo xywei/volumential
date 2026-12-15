@@ -255,7 +255,7 @@ class FPNDSumpyExpansionWrangler(
         preprocessed_mpole_dtype=None,
         list4_upsampling=None,
         list4_precompute=False,
-        pde_conforming=False,
+        pde_conforming="auto",
     ):
         """
         near_field_table can either one of three things:
@@ -284,13 +284,15 @@ class FPNDSumpyExpansionWrangler(
         This experimental path takes binary64 3-D Laplace sources and an
         explicit upsampling factor. Its first solve pays the matrix build cost.
 
-        ``pde_conforming`` enables PDE-conforming and modal-compressed leaf
+        ``pde_conforming`` controls PDE-conforming and modal-compressed leaf
         acceleration (:class:`~volumential.wranglers.pde_conforming.PDEConformingConfig`)
         for 2-D/3-D Laplace, Helmholtz, and Yukawa problems (including single-
         and multi-kernel axis target/source derivatives) using sumpy's
-        ``LinearPDEConformingVolumeTaylor`` expansions. Pass ``True`` for the
-        source-exact default (``source_truncation="max"``, ``strip_muted=True``),
-        or a :class:`~volumential.wranglers.pde_conforming.PDEConformingConfig`
+        ``LinearPDEConformingVolumeTaylor`` expansions. Defaults to ``"auto"``,
+        which enables acceleration automatically whenever ``quad_order >= 3``
+        and ``list1_backend == "auto"``. Pass ``True`` to force activation on
+        compatible wranglers (including ``quad_order == 2``), ``False`` to
+        disable, or a :class:`~volumential.wranglers.pde_conforming.PDEConformingConfig`
         / dict (e.g. ``{"source_truncation": "euclidean"}`` for opt-in
         :math:`\\ell_2` source compression). Incompatible configurations
         automatically fall back to the standard sumpy/table path.
@@ -398,7 +400,16 @@ class FPNDSumpyExpansionWrangler(
             normalize_pde_conforming_config,
         )
 
-        self.pde_conforming = normalize_pde_conforming_config(pde_conforming)
+        self._pde_conforming_auto = pde_conforming == "auto"
+        if self._pde_conforming_auto:
+            list1_backend = self.list1_extra_kwargs.get("list1_backend", "auto")
+            self.pde_conforming = (
+                normalize_pde_conforming_config(True)
+                if list1_backend == "auto" and int(self.quad_order) >= 3
+                else None
+            )
+        else:
+            self.pde_conforming = normalize_pde_conforming_config(pde_conforming)
         self._pde_conforming_engine: PDEConformingBoxcodeEngine | None = None
         self._pde_defer_list1_decode = False
         self._pde_driver_pass_active = False
@@ -408,11 +419,22 @@ class FPNDSumpyExpansionWrangler(
                 self._pde_conforming_engine = PDEConformingBoxcodeEngine(
                     self, self.pde_conforming
                 )
-            else:
+            elif not self._pde_conforming_auto:
                 logger.info(
                     "pde_conforming requested but falling back to standard path: %s",
                     reason,
                 )
+
+    def _pde_conforming_active(self) -> bool:
+        """Return whether the PDE-conforming leaf engine is active for current kwargs."""
+        if self._pde_conforming_engine is None:
+            return False
+        if (
+            self._pde_conforming_auto
+            and self.list1_extra_kwargs.get("list1_backend", "auto") != "auto"
+        ):
+            return False
+        return True
 
     # }}} End constructor
 
@@ -477,7 +499,8 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """P2M: form multipole expansions in *source_boxes*."""
         if (
-            self._pde_conforming_engine is not None
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
             and level_start_source_box_nrs is self.traversal.level_start_source_box_nrs
             and source_boxes is self.traversal.source_boxes
         ):
@@ -566,7 +589,8 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """Near-field stage: one table-based pass per target kernel."""
         if (
-            self._pde_conforming_engine is not None
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
             and target_boxes is self.traversal.target_boxes
             and neighbor_source_boxes_starts
             is self.traversal.neighbor_source_boxes_starts
@@ -773,7 +797,8 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """L2P: evaluate local expansions at the targets."""
         if (
-            self._pde_conforming_engine is not None
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
             and level_start_target_box_nrs is self.traversal.level_start_target_box_nrs
             and target_boxes is self.traversal.target_boxes
         ):

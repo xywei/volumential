@@ -277,15 +277,17 @@ For 2D and 3D Laplace, Helmholtz, and Yukawa problems (including single- and
 multi-kernel axis target/source derivatives) using sumpy's
 `LinearPDEConformingVolumeTaylor` expansions,
 {class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler`
-accepts `pde_conforming=True` (or a
-{class}`~volumential.wranglers.pde_conforming.PDEConformingConfig` / dict):
+enables `pde_conforming="auto"` **by default** whenever `quad_order >= 3` and
+`list1_backend == "auto"`. You can also pass `True`, `False`, or a
+{class}`~volumential.wranglers.pde_conforming.PDEConformingConfig` / dict:
 
 ```python
 from volumential.wranglers import FPNDSumpyExpansionWrangler, PDEConformingConfig
 
-# Source-exact default: conforming H_{q+1} targets, parity-blocked P2M/L2P,
-# and oblique muted-bubble elimination on the full q^d source space.
-wrangler = FPNDSumpyExpansionWrangler(..., pde_conforming=True)
+# Enabled automatically by default ("auto"): conforming H_p targets, exact
+# parity-blocked P2M/L2P (truncate_l2p=False), and oblique muted-bubble
+# elimination on the full q^d source space.
+wrangler = FPNDSumpyExpansionWrangler(...)
 
 # Opt-in l2-ball source compression for extra List 1 throughput and smaller tables
 # on smooth isotropic fields.
@@ -293,6 +295,9 @@ wrangler_l2 = FPNDSumpyExpansionWrangler(
     ...,
     pde_conforming=PDEConformingConfig(source_truncation="euclidean"),
 )
+
+# Disable to use the uncompressed table + Sumpy P2M/L2P path explicitly.
+wrangler_plain = FPNDSumpyExpansionWrangler(..., pde_conforming=False)
 ```
 
 When active, P2M uses a separable $O(q^{d+1})$ Chebyshev transform and

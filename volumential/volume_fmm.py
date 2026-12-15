@@ -583,6 +583,9 @@ def drive_volume_fmm(
         "VOLUMENTIAL_CHECK_FINITE"
     )
     pde_engine = getattr(wrangler, "_pde_conforming_engine", None)
+    pde_active_fn = getattr(wrangler, "_pde_conforming_active", None)
+    if pde_active_fn is not None and not pde_active_fn():
+        pde_engine = None
     driver_pass_active = (
         pde_engine is not None
         and not direct_evaluation

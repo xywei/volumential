@@ -652,3 +652,121 @@ def enumerate_scalar_arithmetic_representatives(table, metadata) -> np.ndarray:
             out += 1
 
     return entry_ids
+
+
+def decode_mode_axes_all(n_q: int, q_order: int, dim: int) -> np.ndarray:
+    """Decode every mode id ``0..n_q-1`` into a ``(n_q, dim)`` int32 axis grid."""
+    axes = np.empty((n_q, dim), dtype=np.int32)
+    rem = np.arange(n_q, dtype=np.int64)
+    for ax in range(dim - 1, -1, -1):
+        axes[:, ax] = rem % q_order
+        rem //= q_order
+    return axes
+
+
+def evaluate_case_compact_arithmetic_entries(
+    case_id: int,
+    *,
+    s_raw: np.ndarray,
+    t_raw: np.ndarray,
+    case_orbit_ranks: np.ndarray,
+    case_value_offsets: np.ndarray,
+    case_axis_perm: np.ndarray,
+    case_axis_sign: np.ndarray,
+    case_axis_group: np.ndarray,
+    axis_sign_power: np.ndarray,
+    axis_direction_signs: np.ndarray,
+    direction_sign_axis: int,
+    q_order: int,
+    dim: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized compact arithmetic ORBIT mapping for all ``(n_q, n_q)`` pairs of *case_id*.
+
+    Returns ``(entry_ids, entry_signs)`` of shape ``(n_q, n_q)`` with dtypes
+    ``int64`` and ``int8``, matching :func:`_evaluate_compact_arithmetic_orbit_entry`
+    element-for-element.
+    """
+    n_q = int(s_raw.shape[0])
+    perm = case_axis_perm[case_id]
+    sgn = case_axis_sign[case_id]
+    grp = case_axis_group[case_id]
+    pair_count = q_order * q_order
+    folded_pair_count = (pair_count + 1) // 2
+
+    pair_codes: list[np.ndarray] = []
+    entry_sign = np.ones((n_q, n_q), dtype=np.int8)
+    for out_ax in range(dim):
+        in_ax = int(perm[out_ax])
+        ax_sgn = int(sgn[out_ax])
+        sa = np.broadcast_to(s_raw[:, :, in_ax], (n_q, n_q))
+        ta = np.broadcast_to(t_raw[:, :, in_ax], (n_q, n_q))
+
+        if ax_sgn < 0:
+            sa = (q_order - 1) - sa
+            ta = (q_order - 1) - ta
+            applied: np.int8 | np.ndarray = np.int8(-1)
+        elif ax_sgn == 0:
+            sf = (q_order - 1) - sa
+            tf = (q_order - 1) - ta
+            flip = (sf < sa) | ((sf == sa) & (tf < ta))
+            sa = np.where(flip, sf, sa)
+            ta = np.where(flip, tf, ta)
+            applied = np.where(flip, np.int8(-1), np.int8(1))
+        else:
+            applied = np.int8(1)
+
+        if int(axis_sign_power[in_ax]):
+            entry_sign = (entry_sign * applied).astype(np.int8, copy=False)
+        if direction_sign_axis == out_ax:
+            factor = int(axis_direction_signs[in_ax]) * int(
+                axis_direction_signs[out_ax]
+            )
+            entry_sign = (entry_sign * applied * np.int8(factor)).astype(
+                np.int8, copy=False
+            )
+
+        pair_codes.append((sa * q_order + ta).astype(np.int64))
+
+    compact_rank = np.zeros((n_q, n_q), dtype=np.int64)
+    for g_id in range(int(np.max(grp)) + 1):
+        g_axes = [ax for ax in range(dim) if int(grp[ax]) == g_id]
+        if not g_axes:
+            continue
+        alpha = (
+            folded_pair_count
+            if any(int(sgn[ax]) == 0 for ax in g_axes)
+            else pair_count
+        )
+        k = len(g_axes)
+        if k == 1:
+            g_cnt = alpha
+            g_rank = pair_codes[g_axes[0]]
+        elif k == 2:
+            p0, p1 = pair_codes[g_axes[0]], pair_codes[g_axes[1]]
+            lo = np.minimum(p0, p1)
+            hi = np.maximum(p0, p1)
+            g_cnt = (alpha * (alpha + 1)) // 2
+            g_rank = g_cnt - ((alpha - lo) * (alpha - lo + 1)) // 2 + (hi - lo)
+        elif k == 3:
+            p0, p1, p2 = (
+                pair_codes[g_axes[0]],
+                pair_codes[g_axes[1]],
+                pair_codes[g_axes[2]],
+            )
+            lo = np.minimum(np.minimum(p0, p1), p2)
+            hi = np.maximum(np.maximum(p0, p1), p2)
+            mid = p0 + p1 + p2 - lo - hi
+            g_cnt = (alpha * (alpha + 1) * (alpha + 2)) // 6
+            g_rank = (
+                g_cnt
+                - ((alpha - lo) * (alpha - lo + 1) * (alpha - lo + 2)) // 6
+                + ((alpha - lo) * (alpha - lo + 1)) // 2
+                - ((alpha - mid) * (alpha - mid + 1)) // 2
+                + (hi - mid)
+            )
+        else:
+            raise NotImplementedError("arithmetic ORBIT supports dim 2 or 3")
+        compact_rank = compact_rank * g_cnt + g_rank
+
+    entry_ids = int(case_value_offsets[int(case_orbit_ranks[case_id])]) + compact_rank
+    return entry_ids, entry_sign

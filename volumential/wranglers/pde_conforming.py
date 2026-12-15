@@ -120,13 +120,14 @@ class PDEConformingConfig:
         bubbles :math:`(-\\Delta + \\sigma)(\\Phi^2 w)` via oblique
         high-degree pivots per :math:`2^d` parity sector.
     :arg harm_deg: Degree :math:`p` of Sumpy's ``LinearPDEConformingVolumeTaylor``
-        target space :math:`\\mathcal{H}_p`. Defaults to ``q + 1`` for
-        ``q >= 4``, ``3`` for ``q == 3``, and ``1`` for ``q == 2`` (matching
-        the exact unaliased rank bound on :math:`q^d` Gauss--Legendre grids).
-    :arg truncate_l2p: If ``True`` (default), fuse only the local-expansion
-        coefficients representable inside :math:`\\mathcal{H}_p` into the
-        List 1 accumulator. If ``False``, also evaluate any higher-degree
-        local-expansion tail on device for machine-exact L2P parity.
+        target space :math:`\\mathcal{H}_p`. Defaults to ``2 * q - 1`` (``q >= 6``)
+        or ``2 * q - 3`` (``q in (4, 5)``) in 2D, ``q + 1`` (``q >= 4``) in 3D,
+        ``3`` for ``q == 3``, and ``1`` for ``q == 2`` (well-conditioned within
+        the unaliased rank bound on :math:`q^d` Gauss--Legendre grids).
+    :arg truncate_l2p: If ``False`` (default), evaluate any local-expansion
+        coefficients above :math:`\\mathcal{H}_p` on device via the octant-folded
+        parity matvec for machine-exact L2P parity with Sumpy. If ``True``,
+        fuse only the prefix representable inside :math:`\\mathcal{H}_p`.
     :arg reuse_encoded_src: If ``True`` (default), reuse the Chebyshev modes
         computed in ``form_multipoles`` during ``eval_direct`` within a single
         driver-owned FMM pass.
@@ -137,7 +138,7 @@ class PDEConformingConfig:
     source_truncation: str = "max"
     strip_muted: bool = True
     harm_deg: int | None = None
-    truncate_l2p: bool = True
+    truncate_l2p: bool = False
     reuse_encoded_src: bool = True
     transform: str = "auto"
 
@@ -164,20 +165,25 @@ class PDEConformingConfig:
 
 
 def normalize_pde_conforming_config(
-    value: bool | PDEConformingConfig | dict[str, Any] | None,
+    value: bool | str | PDEConformingConfig | dict[str, Any] | None,
 ) -> PDEConformingConfig | None:
-    """Coerce ``bool | PDEConformingConfig | dict | None`` to a config or ``None``."""
+    """Coerce ``bool | "auto" | PDEConformingConfig | dict | None`` to a config or ``None``."""
     if value is None or value is False:
         return None
-    if value is True:
+    if value is True or value == "auto":
         return PDEConformingConfig()
     if isinstance(value, PDEConformingConfig):
         return value if value.enabled else None
     if isinstance(value, dict):
         cfg = PDEConformingConfig(**value)
         return cfg if cfg.enabled else None
+    if isinstance(value, str):
+        raise ValueError(
+            f"unknown pde_conforming={value!r}; expected 'auto', bool, "
+            "PDEConformingConfig, dict, or None"
+        )
     raise TypeError(
-        "pde_conforming must be a bool, PDEConformingConfig, dict, or None; "
+        "pde_conforming must be 'auto', a bool, PDEConformingConfig, dict, or None; "
         f"got {type(value).__name__}"
     )
 
@@ -1571,6 +1577,11 @@ class PDEConformingBoxcodeEngine:
         # Verify List 1 scaling policy is supported for every target kernel
         for pk, out_knl in zip(parsed_tgts, target_kernels, strict=True):
             tables = wrangler.near_field_table[repr(out_knl)]
+            if not tables:
+                return False, f"missing near-field tables for {out_knl!r}"
+            for tbl in tables:
+                if not hasattr(tbl, "data") or not hasattr(tbl, "source_box_extent"):
+                    return False, f"near-field table for {out_knl!r} lacks required data attributes"
             tbl0 = tables[0]
             eval_dtype = _list1_eval_dtype(wrangler.dtype, out_knl)
             symmetry_source_direction = _extract_symmetry_source_direction(
@@ -1634,7 +1645,9 @@ class PDEConformingBoxcodeEngine:
         for row, col in enumerate(col_indices):
             eye_mat[row, col] = 1.0
 
-        l2p_knl = E2PFromSingleBox(loc_exp, [out_knl])
+        l2p_knl = E2PFromSingleBox(
+            loc_exp.with_kernel(out_knl.get_base_kernel()), [out_knl]
+        )
         pts_scaled = b_ext * pts_c_unit
         tgt_tile = np.tile(pts_scaled, (1, n_cols))
         starts = np.arange(n_cols + 1, dtype=np.int32) * n_q
@@ -1961,7 +1974,15 @@ class PDEConformingBoxcodeEngine:
         V_src = np.ascontiguousarray(V_src_raw @ R_act)
 
         # Build Sumpy's undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
-        default_hd = q + 1 if q >= 4 else (3 if q == 3 else 1)
+        if q >= 4:
+            if dim == 2:
+                default_hd = (2 * q - 1) if q >= 6 else (2 * q - 3)
+            else:
+                default_hd = q + 1
+        elif q == 3:
+            default_hd = 3
+        else:
+            default_hd = 1
         deg_H = default_hd if cfg.harm_deg is None else int(cfg.harm_deg)
         loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(base_knl, deg_H)
         n_tgt_H = len(loc_H)
