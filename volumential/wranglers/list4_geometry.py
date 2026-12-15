@@ -1,83 +1,92 @@
+# SPDX-License-Identifier: MIT
 """Opt-in Laplace List 4 P2L maps for repeated solves on a fixed tree."""
 
+from __future__ import annotations
+
+import weakref
 from dataclasses import dataclass
 from itertools import pairwise
+from weakref import WeakKeyDictionary
 
-import loopy as lp
 import numpy as np
-
+import pyopencl as cl
 import pyopencl.array as cla
-from pyopencl.tools import context_dependent_memoize
+from loopty import Rows
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential.dmk.loopy_kernels import resolve_transform_kind
+from volumential.wranglers._list_loopty_kernels import (
+    ensure_contiguous_1d,
+    list4_geometry_schedule,
+)
+
+
+_LIST4_COMPILED_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
 class _LevelPlan:
     """CSR source pairs and their translation matrices for one target level."""
 
-    offsets: cla.Array
+    lev_start: int
+    lev_stop: int
+    n_lev_boxes: int
+    dst_box: cla.Array
+    counts: cla.Array
     starts: cla.Array
     matrix_ids: cla.Array
     source_rows: cla.Array
     matrices: cla.Array
 
 
-@context_dependent_memoize
-def _apply_executor(context, transform_kind: str, wg_size: int):
-    knl = lp.make_kernel(
-        [
-            "{[row, k]: 0 <= row < n_rows and 0 <= k < ncoeff}",
-            "{[pair]: p_start <= pair < p_end}",
-            "{[c]: 0 <= c < ncoarse}",
-        ],
-        """
-        for row, k
-            <> p_start = starts[row]
-            <> p_end = starts[row + 1]
-            <> acc = sum(pair, sum(c,
-                matrices[matrix_ids[pair], k, c]
-                * weights[gather[source_rows[pair], c]]))
-            out[offsets[row] + k] = acc
-        end
-        """,
-        [
-            lp.GlobalArg("out", np.float64, shape=("n_out",), offset=lp.auto),
-            lp.GlobalArg(
-                "weights",
-                np.float64,
-                shape=("n_weights",),
-                dim_tags="stride:auto",
-                offset=lp.auto,
-            ),
-            lp.GlobalArg("gather", np.int64, shape=("n_src_rows", "ncoarse"), offset=lp.auto),
-            lp.GlobalArg("offsets", np.int64, shape=("n_rows",), offset=lp.auto),
-            lp.GlobalArg("starts", np.int64, shape=("n_rows + 1",), offset=lp.auto),
-            lp.GlobalArg("matrix_ids", np.int64, shape=("n_pairs",), offset=lp.auto),
-            lp.GlobalArg("source_rows", np.int64, shape=("n_pairs",), offset=lp.auto),
-            lp.GlobalArg(
-                "matrices",
-                np.float64,
-                shape=("n_mats", "ncoeff", "ncoarse"),
-                offset=lp.auto,
-            ),
-            lp.ValueArg(
-                "n_rows, n_out, n_weights, n_src_rows, n_pairs, n_mats, ncoeff, ncoarse",
-                np.int64,
-            ),
-        ],
-        name=f"list4_geometry_apply_{transform_kind}",
-        lang_version=(2018, 2),
-        assumptions="n_rows >= 1 and ncoeff >= 1 and ncoarse >= 1",
-        silenced_warnings=["write_race(insn)", "write_race(insn_1)", "write_race(insn_2)"],
+def _get_list4_compiled(
+    wrangler,
+    queue: cl.CommandQueue,
+    transform_kind: str,
+    wg_size: int,
+    *,
+    split_k: bool,
+):
+    """Return a cached compiled Loopty call for :func:`apply_geometry_groups`."""
+    eff_wg = int(wg_size) if (transform_kind == "gpu" and split_k) else 1
+    key = (id(queue), transform_kind, eff_wg, bool(split_k))
+
+    local_cache = getattr(wrangler, "_list4_loopty_compiled", None)
+    if local_cache is None:
+        local_cache = {}
+        wrangler._list4_loopty_compiled = local_cache
+    cached = local_cache.get(key)
+    if cached is not None:
+        return cached
+
+    ctx = queue.context
+    try:
+        ctx_cache = _LIST4_COMPILED_CACHE.get(ctx)
+        if ctx_cache is None:
+            ctx_cache = {}
+            _LIST4_COMPILED_CACHE[ctx] = ctx_cache
+    except TypeError:
+        ctx_cache = None
+
+    if ctx_cache is not None:
+        ref = ctx_cache.get(key)
+        if ref is not None:
+            shared = ref()
+            if shared is not None and shared.queue == queue:
+                local_cache[key] = shared
+                return shared
+
+    sched = list4_geometry_schedule(transform_kind, eff_wg, split_k=split_k)
+    compiled = sched.compiled(queue).checking_once(
+        "gather", "dst_box", "pairs", "matrix_ids", "source_rows"
     )
-    if transform_kind == "gpu":
-        knl = lp.split_iname(knl, "k", wg_size, outer_tag="g.0", inner_tag="l.0")
-        knl = lp.tag_inames(knl, {"row": "g.1"})
-    else:
-        knl = lp.tag_inames(knl, {"row": "g.0"})
-    return knl.executor(context)
+    if ctx_cache is not None:
+        try:
+            ctx_cache[key] = weakref.ref(compiled)
+        except TypeError:
+            pass
+    local_cache[key] = compiled
+    return compiled
 
 
 def _unit_columns(wrangler, level, nodes, center):
@@ -120,7 +129,10 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
     offsets = wrangler.local_expansions_level_starts()
     plans = []
 
-    def upload(x):
+    def upload_i32(x):
+        return cla.to_device(q, np.ascontiguousarray(x, dtype=np.int32))
+
+    def upload_i64(x):
         return cla.to_device(q, np.ascontiguousarray(x, dtype=np.int64))
 
     for level, (lo, hi) in enumerate(pairwise(level_starts)):
@@ -144,7 +156,7 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
         starts_fine = layout.box_source_starts[source[first]]
         order = wrangler.level_orders[level]
         ncoeff = len(wrangler.tree_indep.local_expansion(order))
-        bank = np.empty((len(first), ncoeff, ncoarse))
+        bank = np.empty((len(first), ncoeff, ncoarse), dtype=np.float64)
         # Bound the synthetic P2L output to 8 MiB per batch.
         batch = max(1, (8 * 1024**2) // (8 * ncoeff * nfine))
         for begin in range(0, len(first), batch):
@@ -158,24 +170,27 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
 
         # Consecutive equal targets form one output row.
         row_starts = np.r_[0, np.flatnonzero(target[1:] != target[:-1]) + 1]
-        cells = (
-            offsets[level]
-            + (
-                target[row_starts].astype(np.int64)
-                - wrangler.tree_level_start_box_nrs[level]
-            )
-            * ncoeff
-        )
+        starts_level = np.r_[row_starts, len(target)]
+        counts_level = np.diff(starts_level)
+        lev_start = int(offsets[level])
+        lev_stop = int(offsets[level + 1])
+        n_lev_boxes = (lev_stop - lev_start) // ncoeff
+        dst_box = target[row_starts] - wrangler.tree_level_start_box_nrs[level]
+
         plans.append(
             _LevelPlan(
-                upload(cells),
-                upload(np.r_[row_starts, len(target)]),
-                upload(matrix_ids),
-                upload(np.searchsorted(layout.source_boxes, source)),
-                cla.to_device(q, bank),
+                lev_start=lev_start,
+                lev_stop=lev_stop,
+                n_lev_boxes=n_lev_boxes,
+                dst_box=upload_i32(dst_box),
+                counts=upload_i64(counts_level),
+                starts=upload_i32(starts_level),
+                matrix_ids=upload_i32(matrix_ids),
+                source_rows=upload_i32(np.searchsorted(layout.source_boxes, source)),
+                matrices=cla.to_device(q, np.ascontiguousarray(bank, dtype=np.float64)),
             )
         )
-    return upload(layout.gather), plans
+    return upload_i32(layout.gather), plans
 
 
 def apply_geometry_groups(wrangler, groups, strengths):
@@ -185,39 +200,60 @@ def apply_geometry_groups(wrangler, groups, strengths):
     weights = strengths.with_queue(queue)
     if weights.dtype.kind == "c":
         raise ValueError("a real Laplace geometry plan needs real strengths")
-    weights = weights.astype(np.float64) if weights.dtype != np.float64 else weights
+    weights = ensure_contiguous_1d(queue, weights)
+    if weights.dtype != np.float64:
+        weights = weights.astype(np.float64)
+
     gather, plans = groups
     transform_kind, wg_size = resolve_transform_kind(queue, "auto")
-    executor = _apply_executor(queue.context, transform_kind, wg_size)
+
     for plan in plans:
-        arrays = [
+        _, ncoeff, _ = plan.matrices.shape
+        out_level = result[plan.lev_start : plan.lev_stop].reshape(
+            plan.n_lev_boxes, ncoeff
+        )
+        arrays = (
+            result,
+            weights,
             gather,
-            plan.offsets,
+            plan.dst_box,
+            plan.counts,
             plan.starts,
             plan.matrix_ids,
             plan.source_rows,
             plan.matrices,
-        ]
-        n_mats, ncoeff, ncoarse = plan.matrices.shape
-        evt, _ = executor(
-            queue,
-            out=result,
-            weights=weights,
-            gather=gather,
-            offsets=plan.offsets,
-            starts=plan.starts,
-            matrix_ids=plan.matrix_ids,
-            source_rows=plan.source_rows,
-            matrices=plan.matrices,
-            n_rows=np.int64(plan.offsets.size),
-            n_out=np.int64(result.size),
-            n_weights=np.int64(weights.size),
-            n_src_rows=np.int64(gather.shape[0]),
-            n_pairs=np.int64(plan.matrix_ids.size),
-            n_mats=np.int64(n_mats),
-            ncoeff=np.int64(ncoeff),
-            ncoarse=np.int64(ncoarse),
-            wait_for=[e for a in [result, weights, *arrays] for e in a.events],
         )
-        result.add_event(evt)
+        wait_for = [e for a in arrays for e in a.events]
+
+        def _launch(kind: str):
+            split_k = kind == "gpu" and ncoeff > wg_size
+            compiled = _get_list4_compiled(
+                wrangler, queue, kind, wg_size, split_k=split_k
+            )
+            compiled(
+                wait_for=wait_for or None,
+                out=out_level,
+                weights=weights,
+                gather=gather,
+                dst_box=plan.dst_box,
+                pairs=plan.counts,
+                matrix_ids=Rows(plan.matrix_ids, offsets=plan.starts),
+                source_rows=Rows(plan.source_rows, offsets=plan.starts),
+                matrices=plan.matrices,
+            )
+            return compiled.last_event
+
+        try:
+            evt = _launch(transform_kind)
+        except cl.LogicError as exc:
+            if (
+                transform_kind == "gpu"
+                and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+            ):
+                evt = _launch("cpu")
+            else:
+                raise
+
+        if evt is not None:
+            result.add_event(evt)
     return result
