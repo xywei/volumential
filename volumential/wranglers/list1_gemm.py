@@ -11,7 +11,7 @@ copying arrays back to host CPU BLAS, this module:
    scale)`` sorted by ``(mat_id, case_id)`` per target box once per traversal
    layout and uploads it to the OpenCL device.
 3. Executes List 1 entirely on device via top-level polymorphic ``loopty 0.8``
-   :func:`~loopty.kernel` definitions (plus optional rank-1 2D Laplace
+   ``loopty.kernel`` definitions (plus optional rank-1 2D Laplace
    logarithmic displacement and exterior-normalizer passes):
 
    - **CPU transform** (``ti -> g.0``): stages per-pair gathered source modes
@@ -231,7 +231,7 @@ def list1_canon_csr_gpu(
 
 @lru_cache(maxsize=4)
 def list1_box_disp_mass_schedule() -> Schedule:
-    """Build a checked OpenCL schedule for :func:`list1_box_disp_mass`."""
+    """Build a checked OpenCL schedule for ``list1_box_disp_mass``."""
     return Schedule(list1_box_disp_mass, target="opencl").on_groups(
         list1_box_disp_mass.b
     )
@@ -239,7 +239,7 @@ def list1_box_disp_mass_schedule() -> Schedule:
 
 @lru_cache(maxsize=4)
 def list1_zero_targets_schedule(transform_kind: str = "cpu") -> Schedule:
-    """Build a checked OpenCL schedule for :func:`list1_zero_targets`."""
+    """Build a checked OpenCL schedule for ``list1_zero_targets``."""
     sched = Schedule(list1_zero_targets, target="opencl").on_groups(
         list1_zero_targets.ti
     )
@@ -254,7 +254,7 @@ def list1_zero_targets_schedule(transform_kind: str = "cpu") -> Schedule:
 
 @lru_cache(maxsize=4)
 def list1_add_disp_schedule(transform_kind: str = "cpu") -> Schedule:
-    """Build a checked OpenCL schedule for :func:`list1_add_disp`."""
+    """Build a checked OpenCL schedule for ``list1_add_disp``."""
     sched = Schedule(list1_add_disp, target="opencl").on_groups(list1_add_disp.ti)
     if transform_kind == "gpu":
         return sched.on_items(list1_add_disp.t)
@@ -267,7 +267,7 @@ def list1_add_disp_schedule(transform_kind: str = "cpu") -> Schedule:
 
 @lru_cache(maxsize=4)
 def list1_add_ext_schedule(transform_kind: str = "cpu") -> Schedule:
-    """Build a checked OpenCL schedule for :func:`list1_add_ext`."""
+    """Build a checked OpenCL schedule for ``list1_add_ext``."""
     sched = Schedule(list1_add_ext, target="opencl").on_groups(list1_add_ext.ti)
     if transform_kind == "gpu":
         return sched.on_items(list1_add_ext.t)
@@ -307,7 +307,7 @@ def list1_canon_csr_cpu_staged_schedule(
 
 @lru_cache(maxsize=4)
 def list1_canon_csr_gpu_schedule(transform_kind: str = "gpu") -> Schedule:
-    """Build a checked OpenCL schedule for :func:`list1_canon_csr_gpu`."""
+    """Build a checked OpenCL schedule for ``list1_canon_csr_gpu``."""
     sched = Schedule(list1_canon_csr_gpu, target="opencl").on_groups(
         list1_canon_csr_gpu.ti
     )

@@ -30,7 +30,7 @@ dependencies = [
   "arraycontext @ git+https://github.com/inducer/arraycontext.git@4ed685da024473266b2a635b350615e36c3ce176",
   "boxtree @ git+https://github.com/inducer/boxtree.git@82a86d8c0701cd1aa4c1596365ad4206a212c5d2",
   "loopy @ git+https://github.com/inducer/loopy.git@8807bdd42344ef619106866f8f41908e1a461a6f",
-  "loopty>=0.7.1",
+  "loopty>=0.8.0",
   "meshmode @ git+https://github.com/inducer/meshmode.git@fa2d5450a42468ef31b9b8f420e2514465ba7a5c",
   "modepy @ git+https://github.com/inducer/modepy.git@a0f44097f4f470c9107c60ef322512ecabda1174",
   "pymbolic @ git+https://github.com/inducer/pymbolic.git@3963dd2d0be04e3f06ce7b5d1151dff3955ff5aa",

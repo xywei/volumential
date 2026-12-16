@@ -44,7 +44,7 @@ def list4_geometry_schedule(
     *,
     split_k: bool = False,
 ) -> Schedule:
-    """Build a checked OpenCL :class:`~loopty.Schedule` for :func:`list4_geometry_apply`."""
+    """Build a checked OpenCL ``loopty.Schedule`` for ``list4_geometry_apply``."""
     k = list4_geometry_apply
     sched = Schedule(k, target="opencl").on_groups(k.row)
     if transform_kind == "gpu":

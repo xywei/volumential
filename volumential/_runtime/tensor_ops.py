@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Generic device-resident tensor and particle primitives on ``loopty 0.8``.
 
-Provides clean top-level polymorphic :func:`loopty.kernel` definitions and
+Provides clean top-level polymorphic ``loopty.kernel`` definitions and
 device-resident OpenCL wrappers shared by wranglers and DMK:
 
 - :func:`contract_axis` and :func:`tensor_contract_nd`,
@@ -197,7 +197,7 @@ def scatter_add_leaf_particles_kernel(
 
 @lru_cache(maxsize=32)
 def contract_axis_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for :func:`contract_axis_kernel`."""
+    """Build a checked OpenCL schedule for ``contract_axis_kernel``."""
     k = contract_axis_kernel
     if transform_kind == "gpu":
         if wg_size < 1:
@@ -219,7 +219,7 @@ def contract_axis_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
 
 @lru_cache(maxsize=32)
 def gather_boxes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for :func:`gather_boxes_kernel`."""
+    """Build a checked OpenCL schedule for ``gather_boxes_kernel``."""
     k = gather_boxes_kernel
     if transform_kind == "gpu":
         if wg_size < 1:
@@ -240,7 +240,7 @@ def gather_boxes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
 
 @lru_cache(maxsize=32)
 def scatter_boxes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for :func:`scatter_boxes_kernel`."""
+    """Build a checked OpenCL schedule for ``scatter_boxes_kernel``."""
     k = scatter_boxes_kernel
     if transform_kind == "gpu":
         if wg_size < 1:
@@ -290,7 +290,7 @@ def gather_leaf_particles_schedule(
 def scatter_add_leaf_particles_schedule(
     transform_kind: str, wg_size: int = 1
 ) -> Schedule:
-    """Build a checked OpenCL schedule for :func:`scatter_add_leaf_particles_kernel`."""
+    """Build a checked OpenCL schedule for ``scatter_add_leaf_particles_kernel``."""
     k = scatter_add_leaf_particles_kernel
     if transform_kind == "gpu":
         if wg_size < 1:

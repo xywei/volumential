@@ -141,9 +141,9 @@ Module map
 7. Layer-0 runtime utilities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential._runtime` — shared OpenCL device/context/timing helpers
-  (:mod:`volumential._runtime.device`) and Loopty tensor/particle primitives
-  (:mod:`volumential._runtime.tensor_ops`).
+* ``volumential._runtime`` — private Layer-0 OpenCL device/context/timing
+  helpers (``volumential._runtime.device``) and Loopty tensor/particle
+  primitives (``volumential._runtime.tensor_ops``).
 
 Indices
 -------
