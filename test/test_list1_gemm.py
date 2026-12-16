@@ -21,7 +21,7 @@ from volumential.mesh.tree import (
     QuadratureOnBoxTree,
     build_particle_tree_from_box_tree,
 )
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )

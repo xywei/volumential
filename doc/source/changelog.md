@@ -140,7 +140,7 @@ Maintenance
   of its own copy; the token includes the queue only when one is passed. The
   List 4 upsampling rule and the basis L1 norms of the RKE table assembly
   evaluate Lagrange polynomials through the barycentric helpers of
-  `volumential.wranglers.barycentric` and {mod}`volumential.mesh.lagrange`
+  {mod}`volumential.mesh.lagrange`
   instead of their own product formula.
   **What changes for existing callers:** every name stays importable from
   where it was. The List 4 upsampling matrix and the RKE basis norms change

@@ -18,8 +18,8 @@ from volumential.kernels.free_space import _fixed
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 from volumential.tables.table import DuffyBuildConfig
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
-from volumential.wranglers import (
+from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm import (
     FPNDSumpyExpansionWrangler,
     FPNDSumpyTreeIndependentDataForWrangler,
     FlatironFMMVolumeSolver,

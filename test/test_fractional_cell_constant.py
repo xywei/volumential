@@ -84,8 +84,8 @@ def test_device_payload_tracks_changed_fractional_exterior():
 @pytest.mark.parametrize("point_sum", [True, False])
 def test_fractional_evaluation_rejects_missing_diagonal_or_target_density(point_sum):
     from types import SimpleNamespace
-    from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
-    from volumential.volume_fmm import drive_volume_fmm
+    from volumential.fmm.driver import ExpansionWranglerInterface
+    from volumential.fmm.driver import drive_volume_fmm
 
     class Wrangler(ExpansionWranglerInterface):
         dtype = np.float64

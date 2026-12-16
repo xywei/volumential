@@ -480,7 +480,7 @@ def main():
     print("Building expansion wrangler...")
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -522,7 +522,7 @@ def main():
     print("*************************")
 
     from volumential.mesh.interpolation import interpolate_volume_potential
-    from volumential.volume_fmm import drive_volume_fmm
+    from volumential.fmm.driver import drive_volume_fmm
 
     queue.finish()
     t0 = time.time()

@@ -4,7 +4,7 @@ stage contract its subclasses are expected to implement.
 """
 
 
-import volumential.expansion_wrangler_interface as ewi
+import volumential.fmm.driver as ewi
 
 
 def test_interface_allocation():

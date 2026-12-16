@@ -13,14 +13,18 @@ import sumpy.kernel as sk
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 from volumential.tables.table import DuffyBuildConfig
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
-from volumential.wranglers import (
+from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm import (
     FPNDSumpyExpansionWrangler,
     FPNDSumpyTreeIndependentDataForWrangler,
     PDEConformingBoxcodeEngine,
     PDEConformingConfig,
 )
-from volumential.wranglers.pde_conforming import (
+from volumential.fmm.pde_conforming import (
+    normalize_pde_conforming_config,
+    select_chebyshev_mode_indices,
+)
+from volumential.fmm.pde_conforming.basis import (
     _build_1d_gl_to_cheb,
     _build_exact_oh_symmetric_particular_solver_cheb,
     _build_octant_butterfly_meta,
@@ -28,8 +32,6 @@ from volumential.wranglers.pde_conforming import (
     _fold_modal_to_octant_matrix,
     _mode_parity,
     _strip_muted_bubbles_basis,
-    normalize_pde_conforming_config,
-    select_chebyshev_mode_indices,
 )
 
 

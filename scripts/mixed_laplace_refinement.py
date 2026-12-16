@@ -13,14 +13,14 @@ from numpy.polynomial import Polynomial
 from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
 from volumential.mesh import meshgen
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDFMMLibExpansionWrangler, FPNDFMMLibTreeIndependentDataForWrangler,
     FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler,
 )
 from volumential.extensions.mixed_laplace import build_mixed_screened_table, mixed_laplace_table
 from volumential.tables.table import DuffyBuildConfig
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm.driver import drive_volume_fmm
 
 
 def run(queue, levels=(2, 3, 4), q=3, backend="fmmlib", equation="laplace", parameter=1.3, split=False):

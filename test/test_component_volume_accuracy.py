@@ -10,12 +10,12 @@ from sumpy.expansion import DefaultExpansionFactory
 from _opencl_test_utils import create_table_build_queue_or_skip
 from test_component_validation_matrix import CASES, cube_rule, kernel_and_reference
 from volumential.mesh import meshgen as mg
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm.driver import drive_volume_fmm
 
 
 def _volume_error(queue, manager, dim, kernel, closed, level, *, fractional):

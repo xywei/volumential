@@ -6,7 +6,7 @@ This module is the package entry point.  It owns
 
 - the re-exported top-level names and subpackages listed in ``__all__``
   (:mod:`~volumential.kernels`, :mod:`~volumential.mesh`,
-  :mod:`~volumential.tables`, :mod:`~volumential.wranglers`,
+  :mod:`~volumential.tables`, :mod:`~volumential.fmm`,
   :mod:`~volumential.extensions`),
 - the package version metadata (``VERSION``, ``VERSION_TEXT``,
   :data:`volumential_version`),
@@ -21,7 +21,8 @@ from types import TracebackType
 
 from pytools.persistent_dict import WriteOncePersistentDict
 
-from volumential import extensions, kernels, mesh, tables, wranglers
+from volumential import extensions, fmm, kernels, mesh, tables
+from volumential.fmm.driver import drive_volume_fmm
 from volumential.mesh import (
     MeshGen1D,
     MeshGen2D,
@@ -35,7 +36,6 @@ from volumential.tables import (
     NearFieldInteractionTableManager,
 )
 from volumential.version import VERSION, VERSION_TEXT
-from volumential.volume_fmm import drive_volume_fmm
 
 
 #: The package version as a string, i.e.
@@ -58,6 +58,7 @@ __all__ = [
     "code_cache",
     "drive_volume_fmm",
     "extensions",
+    "fmm",
     "interpolate_volume_potential",
     "kernels",
     "mesh",
@@ -65,7 +66,6 @@ __all__ = [
     "set_optimization_enabled",
     "tables",
     "volumential_version",
-    "wranglers",
 ]
 
 #: Persistent cache for the generated :mod:`loopy` kernels, keyed by the

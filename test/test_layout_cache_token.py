@@ -52,10 +52,10 @@ def test_token_names_the_buffer_and_the_queue_only_when_given(ctx_factory):
 
 
 def test_runtime_and_wranglers_import_cleanly_in_a_fresh_process():
-    """``volumential._runtime`` and ``volumential.wranglers`` import cleanly in any order."""
-    for module in ("volumential._runtime", "volumential.wranglers"):
+    """``volumential._runtime`` and ``volumential.fmm`` import cleanly in any order."""
+    for module in ("volumential._runtime", "volumential.fmm"):
         subprocess.run(
-            [sys.executable, "-c", f"import {module}; import volumential.wranglers"],
+            [sys.executable, "-c", f"import {module}; import volumential.fmm"],
             check=True,
         )
 

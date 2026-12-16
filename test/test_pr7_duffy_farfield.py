@@ -11,7 +11,7 @@ from volumential.tables.table import (
     DuffyBuildConfig,
     NearFieldInteractionTable,
 )
-from volumential.wranglers.list4_upsampling import (
+from volumential.fmm.list4 import (
     List4UpsampledSources,
     _list4_upsampling_1d,
     list4_upsampling_matrix,

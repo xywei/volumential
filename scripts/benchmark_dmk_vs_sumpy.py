@@ -24,14 +24,14 @@ from volumential.dmk import (
     make_box_dmk_solver,
     make_volume_dmk_solver,
 )
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDSumpyExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 from volumential.tables.table import DuffyBuildConfig
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm.driver import drive_volume_fmm
 
 
 def run_benchmark(

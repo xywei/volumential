@@ -11,11 +11,11 @@ from sumpy.expansion.local import VolumeTaylorLocalExpansion
 from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansion
 
 from volumential.mesh import meshgen
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler,
 )
 from volumential.tables.table import fractional_cell_constant_table
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm.driver import drive_volume_fmm
 
 
 def _cell_kernel_integrals(d, half_width):

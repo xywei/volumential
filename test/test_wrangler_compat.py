@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Compatibility, MRO, event-chaining, and timing guards for volumential.wranglers."""
+"""Compatibility, MRO, event-chaining, and timing guards for volumential.fmm."""
 
 import inspect
 from math import isnan
@@ -12,10 +12,10 @@ import pytest
 from sumpy.fmm import SumpyTreeIndependentDataForWrangler
 from sumpy.kernel import LaplaceKernel
 
-import volumential.wranglers as wr
+import volumential.fmm as wr
 import volumential.mesh.meshgen as box_layout
 from volumential._runtime.device import SumpyTimingFuture
-from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
+from volumential.fmm.driver import ExpansionWranglerInterface
 
 
 def test_wranglers_public_api():

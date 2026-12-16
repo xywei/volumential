@@ -86,7 +86,7 @@ error of the far pairs one to two source sizes away, and the gap grows with
 So the far field integrates these sources from an upsampled rule: the box's
 density is interpolated to a Gauss rule with `ceil(1.5 * q_order)` nodes per
 axis, and the local expansion is formed from those nodes
-({mod}`volumential.wranglers.list4_upsampling`). That brings the error of these
+({mod}`volumential.fmm.list4`). That brings the error of these
 pairs below that of the other far pairs. The wranglers' `list4_upsampling` sets
 the factor 1.5, and `1` gives point quadrature at the box's own nodes. The
 default is 1.5 in 2-D, where the finer rule added 1.7 to 4% to the near-field
@@ -117,12 +117,12 @@ the choice of the rule and its cost are in
 ### List 4 upsampling and reuse on a fixed 3-D tree
 
 Upsampling uses 1D sum-factorized contractions along each axis
-({mod}`volumential.wranglers.list4_upsampling`, $O(d q_f q^d)$ work on host BLAS
+({mod}`volumential.fmm.list4`, $O(d q_f q^d)$ work on host BLAS
 or on-device `actx.einsum` without host round-trips).
 
 For repeated binary64 Laplace solves with the sumpy backend, pass
 `list4_upsampling=1.5, list4_precompute=True` to the wrangler to enable the
-precomputed geometry-matrix path ({mod}`volumential.wranglers.list4_geometry`).
+precomputed geometry-matrix path ({mod}`volumential.fmm.list4`).
 The first call uses sumpy's P2L operator to evaluate unit sources on the finer
 rule, then composes those coefficients with the quadrature interpolation
 matrix — one matrix per target level, source level, and center displacement.

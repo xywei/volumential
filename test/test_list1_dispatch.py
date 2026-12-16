@@ -37,7 +37,7 @@ def _kernel():
 
 
 def test_sumpy_backend_hands_its_tables_and_overrides_to_the_core(monkeypatch):
-    from volumential.wranglers import sumpy_backend
+    from volumential.fmm import sumpy as sumpy_backend
 
     core = _RecordingCore()
     monkeypatch.setattr(sumpy_backend, "apply_list1_tables", core)
@@ -97,7 +97,7 @@ def test_sumpy_backend_hands_its_tables_and_overrides_to_the_core(monkeypatch):
 def test_fmmlib_backend_moves_inputs_and_scales_the_result(
     monkeypatch, ctx_factory, output_on_device
 ):
-    from volumential.wranglers import fmmlib_backend
+    from volumential.fmm import fmmlib as fmmlib_backend
 
     core = _RecordingCore()
     monkeypatch.setattr(fmmlib_backend, "apply_list1_tables", core)

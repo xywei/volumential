@@ -3,7 +3,7 @@
 
 May import from ``volumential._runtime`` and :mod:`volumential.kernels`;
 contains zero imports from :mod:`volumential.tables`,
-:mod:`volumential.wranglers`, :mod:`volumential.dmk`, or
+:mod:`volumential.fmm`, :mod:`volumential.dmk`, or
 :mod:`volumential.extensions`.
 """
 

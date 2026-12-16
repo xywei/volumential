@@ -15,9 +15,9 @@ import pytest
 from pytools.obj_array import new_1d as obj_array_1d
 
 import volumential.mesh.meshgen as mg
-from volumential import volume_fmm
+from volumential.fmm import driver as volume_fmm
 from volumential.mesh import interpolation as mesh_interp
-from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
+from volumential.fmm.driver import ExpansionWranglerInterface
 
 try:
     from _opencl_test_utils import create_fp64_context_or_skip
@@ -130,7 +130,7 @@ def _make_sumpy_wrangler(
 ):
     from sumpy.expansion import DefaultExpansionFactory
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -293,12 +293,16 @@ def test_interpolation_lookup_tol_and_box_mode_to_source_ids(monkeypatch):
 
 @pytest.mark.parametrize("device_t2s", [False, True])
 def test_build_source_only_wrangler(monkeypatch, device_t2s):
+    from volumential.fmm import sumpy as fmm_sumpy
+
     monkeypatch.setattr("boxtree.array_context.PyOpenCLArrayContext", lambda q: SimpleNamespace(queue=q))
     monkeypatch.setattr("boxtree.traversal.FMMTraversalBuilder", lambda a: (lambda a2, st: (SimpleNamespace(tree=st), None)))
     source_tree = SimpleNamespace(ntargets=3) if device_t2s else object()
-    monkeypatch.setattr(volume_fmm, "_clone_source_side_tree_as_targets", lambda tree, q: source_tree)
+    monkeypatch.setattr(fmm_sumpy, "_clone_source_side_tree_as_targets", lambda tree, q: source_tree)
 
     class _MockW:
+        build_source_only_context = fmm_sumpy.FPNDSumpyExpansionWrangler.build_source_only_context
+
         def __init__(self, **kw):
             if kw:
                 self.__dict__.update(kw)
@@ -318,7 +322,7 @@ def test_build_source_only_wrangler(monkeypatch, device_t2s):
             self.preprocessed_mpole_dtype = np.float32
 
     wr = _MockW()
-    st, sw = volume_fmm._build_source_only_wrangler(SimpleNamespace(tree=object()), wr, queue=object())
+    st, sw = wr.build_source_only_context(SimpleNamespace(tree=object()), queue=object())
     assert st.tree is source_tree
     assert sw.self_extra_kwargs is not wr.self_extra_kwargs
     if device_t2s:
@@ -496,10 +500,11 @@ def test_driver_superposition_permutation_guards_and_stage_order(monkeypatch):
         volume_fmm.drive_volume_fmm(_empty_traversal(3, 2, sources_are_targets=True), _NanW(), s0, s0, list1_only=True, check_finite=True)
 
     # 5) Multi-source full sumpy path rejected
-    class _MockSumpy(_StubWrangler):
-        pass
+    from volumential.fmm.sumpy import FPNDSumpyExpansionWrangler
 
-    monkeypatch.setattr(volume_fmm, "FPNDSumpyExpansionWrangler", _MockSumpy)
+    class _MockSumpy(_StubWrangler):
+        validate_source_fields = FPNDSumpyExpansionWrangler.validate_source_fields
+
     with pytest.raises(NotImplementedError, match="list1_only=True"):
         volume_fmm.drive_volume_fmm(_empty_traversal(), _MockSumpy(), sw, sw)
 
@@ -537,13 +542,17 @@ def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch, noutput
             base = np.array([4.0, 5.0, 6.0, 7.0])
             return tuple(base + i for i in range(self.nresults))
 
+    from volumential.fmm.fmmlib import FPNDFMMLibExpansionWrangler
+
     class _MockFMMLib(_StubWrangler):
+        validate_source_fields = FPNDFMMLibExpansionWrangler.validate_source_fields
+        prepare_driver_inputs = FPNDFMMLibExpansionWrangler.prepare_driver_inputs
+
         def __init__(self):
             q = object()
             self.queue = q
             self.tree_indep = SimpleNamespace(target_kernels=tuple(object() for _ in range(noutputs)), exclude_self=False, _setup_actx=SimpleNamespace(queue=q))
 
-    monkeypatch.setattr(volume_fmm, "FPNDFMMLibExpansionWrangler", _MockFMMLib)
     monkeypatch.setattr(volume_fmm.cl.array, "to_device", lambda q, ary: ary)
     monkeypatch.setitem(sys.modules, "sumpy", SimpleNamespace(P2P=_DummyP2P))
 

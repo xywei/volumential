@@ -59,7 +59,7 @@ Current Support Matrix
        (:mod:`volumential.extensions.mixed_laplace`).
      - Supported for axis and fixed directional source derivatives via Duffy
        tables; directional source paths require ``symmetry_source_direction``.
-     - Supported in 2D via :func:`volumential.extensions.mixed_laplace.build_mixed_screened_table`.
+     - Supported in 2D via :func:`volumential.tables.mixed.build_mixed_screened_table`.
      - Regression and full-accuracy tests cover derivative orbit signs and
        mixed screened tables.
    * - Volume FMM wrangler

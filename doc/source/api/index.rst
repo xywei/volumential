@@ -63,38 +63,45 @@ Module map
 * :mod:`volumential.tables.list1` — portable device-resident Loopty
   canonical-orbit List 1 evaluator, scaling-policy dispatch, and fused
   point-quadrature correction.
+* :mod:`volumential.tables.mixed` — distributional 2D mixed source/target
+  derivative Laplace and screened table builders and validators.
 * :mod:`volumential.tables.cache` — SQLite v5.0 WAL table cache and
   :class:`volumential.tables.cache.NearFieldInteractionTableManager`.
 
 5. FMM driver, wranglers, and runtime evaluators
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential.volume_fmm` — top-level :func:`~volumential.volume_fmm.drive_volume_fmm`
-  driver orchestrating near-field and far-field stages.
-* :mod:`volumential.expansion_wrangler_interface` — abstract wrangler interface
-  driven by the volume FMM.
-* :mod:`volumential.wranglers` — modular ``fpnd`` wrangler implementation:
+* :mod:`volumential.fmm` — modular volume FMM driver and ``fpnd`` wrangler
+  subpackage:
 
-  * :mod:`volumential.wranglers.sumpy_backend` — :mod:`sumpy` far-field
-    backend.
-  * :mod:`volumential.wranglers.pde_conforming` — PDE-conforming target basis,
-    parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
-    :math:`\ell_2` source compression for 2D/3D Laplace, Helmholtz, Yukawa,
-    Biharmonic, Stokeslet, Stresslet, Elasticity (Navier--Cauchy), and
-    Brinkmanlet Sumpy wranglers (including axis target/source derivatives and
-    multi-source-kernel P2M).
-  * :mod:`volumential.wranglers.fmmlib_backend`,
-    :mod:`volumential.wranglers.fmmlib_batched`, and
-    :mod:`volumential.wranglers.fmmlib_pde_conforming` — :mod:`pyfmmlib` CPU
-    far-field backend with batched stage execution and PDE-conforming leaf
-    acceleration.
-  * :mod:`volumential.wranglers.flatiron_fmm` — Flatiron ``fmm2dpy`` /
-    ``fmm3dpy`` volume-FMM bridge (:class:`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`)
+  * :mod:`volumential.fmm.driver` — top-level
+    :func:`~volumential.fmm.driver.drive_volume_fmm` driver and
+    :class:`~volumential.fmm.driver.ExpansionWranglerInterface` /
+    :class:`~volumential.fmm.driver.WranglerProtocol` contracts.
+  * :mod:`volumential.fmm.sumpy` — :mod:`sumpy` far-field backend.
+  * :mod:`volumential.fmm.fmmlib` — :mod:`pyfmmlib` CPU far-field backend
+    with batched P2M and GEMM L2P stages.
+  * :mod:`volumential.fmm.flatiron` — Flatiron ``fmm2dpy`` / ``fmm3dpy``
+    volume-FMM bridge (:class:`~volumential.fmm.flatiron.FlatironFMMVolumeSolver`)
     using a single fused Loopy canonical-orbit List 1 correction pass, plus a
     standalone ``finufft`` periodic spectral convolution hook.
-  * :mod:`volumential.wranglers.list4_geometry` and
-    :mod:`volumential.wranglers.list4_upsampling` — 1D separable sum-factorized
-    List 4 source upsampling on host and device.
+  * :mod:`volumential.fmm.list4` — 1D separable sum-factorized List 4 source
+    upsampling and precomputed geometry-group Loopty P2L evaluation.
+  * :mod:`volumential.fmm.pde_conforming` — PDE-conforming target basis,
+    parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
+    :math:`\ell_2` source compression for Sumpy and FMMLib wranglers:
+
+    * :mod:`volumential.fmm.pde_conforming.config` —
+      :class:`~volumential.fmm.pde_conforming.config.PDEConformingConfig`
+      and kernel classification helpers.
+    * :mod:`volumential.fmm.pde_conforming.basis` — Chebyshev modal bases,
+      exact particular solvers, muted-bubble stripping, and octant folding.
+    * :mod:`volumential.fmm.pde_conforming.kernels` — polymorphic Loopty 0.8
+      OpenCL kernels and checked CPU/GPU schedules.
+    * :mod:`volumential.fmm.pde_conforming.engine` — unified
+      :class:`~volumential.fmm.pde_conforming.engine.BasePDEConformingEngine`,
+      :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
+      and :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`.
 
 * :mod:`volumential.mesh.interpolation` — parallel Loopty interpolation
   between box-mesh quadrature nodes, arbitrary target points, and

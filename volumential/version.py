@@ -27,7 +27,6 @@ def _fallback_kernel_revision() -> str:
 
     rel_paths = [
         "version.py",
-        "volume_fmm.py",
         "mesh/interpolation.py",
         "tables/table.py",
         "tables/list1.py",
@@ -39,8 +38,8 @@ def _fallback_kernel_revision() -> str:
         for module_path in (source_root / "_runtime").glob("*.py")
     )
     rel_paths += sorted(
-        f"wranglers/{module_path.name}"
-        for module_path in (source_root / "wranglers").glob("*.py")
+        module_path.relative_to(source_root).as_posix()
+        for module_path in (source_root / "fmm").rglob("*.py")
     )
 
     for rel_path in rel_paths:

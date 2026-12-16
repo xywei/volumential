@@ -108,12 +108,12 @@ def _run_case(
     from sumpy.kernel import HelmholtzKernel
     from sumpy.point_calculus import CalculusPatch
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
     from volumential.mesh.interpolation import interpolate_volume_potential
-    from volumential.volume_fmm import drive_volume_fmm
+    from volumential.fmm.driver import drive_volume_fmm
 
     dim = 2
     mesh = mg.MeshGen2D(q_order, nlevels, -0.5, 0.5, queue=queue)

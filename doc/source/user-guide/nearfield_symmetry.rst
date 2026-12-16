@@ -49,8 +49,8 @@ Orbit canonicalization
 Runtime consumers: Loopy canonical-orbit vs. scalar CSR
 -------------------------------------------------------
 
-Both :class:`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler`
-and :class:`~volumential.wranglers.fmmlib_backend.FPNDFMMLibExpansionWrangler`
+Both :class:`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`
+and :class:`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`
 consume the same compact canonical tables via
 :mod:`volumential.tables.list1`:
 

@@ -228,7 +228,7 @@ CPU classes never belong in one table whatever produced them.
   L2L stop being free — they become roughly 19 % of the solve — so a profile
   taken before the switch does not describe the run after it.
 - **FMMLib requires a coincident source/target tree.** This is a refusal,
-  not a slower path. {func}`volumential.volume_fmm.drive_volume_fmm` runs its
+  not a slower path. {func}`volumential.fmm.driver.drive_volume_fmm` runs its
   automatic source-mode solve and interpolation onto a distinct target array
   only for a `FPNDSumpyExpansionWrangler`; an FMMLib wrangler skips that
   branch, reaches the List 1 stage with the traversal as given, and
@@ -279,16 +279,16 @@ or in `drive_volume_fmm(..., list1_only=True)` on Sumpy wranglers; default
 `list1_only=False` multi-source driver calls raise `NotImplementedError` and
 FMMLib wranglers reject multiple source fields) using sumpy's
 `LinearPDEConformingVolumeTaylor` expansions, both
-{class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler` and
-{class}`~volumential.wranglers.fmmlib_backend.FPNDFMMLibExpansionWrangler`
+{class}`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler` and
+{class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`
 (2D/3D Laplace and Helmholtz, including scalar potentials and
 `AxisTargetDerivative` / `ifgrad=True`) enable `pde_conforming="auto"` **by
 default** whenever `quad_order >= 3` and `list1_backend == "auto"`. You can
 also pass `True`, `False`, or a
-{class}`~volumential.wranglers.pde_conforming.PDEConformingConfig` / dict:
+{class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` / dict:
 
 ```python
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDFMMLibExpansionWrangler,
     FPNDSumpyExpansionWrangler,
     PDEConformingConfig,
@@ -335,15 +335,15 @@ Install the optional Flatiron packages directly as needed (`pip install fmm2dpy`
 bindings from source) to drive Volumential's singular volume near-field tables
 directly from Flatiron Institute's CPU point-particle libraries:
 
-- **{class}`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`**
-  ({func}`~volumential.wranglers.flatiron_fmm.make_flatiron_fmm_solver`):
+- **{class}`~volumential.fmm.flatiron.FlatironFMMVolumeSolver`**
+  ({func}`~volumential.fmm.flatiron.make_flatiron_fmm_solver`):
   wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`, `bhfmm2d`) and `fmm3dpy` (`lfmm3d`,
   `hfmm3d`, `stfmm3d`) to compute the punctured point-quadrature potential and
   applies a **single fused Loopy canonical-orbit List 1 pass**
   (`M_vol - M_pt_quad`) to replace all List 1 point interactions with
   Volumential's singular volume quadrature. For 2D Biharmonic, `backend=None`
   automatically wraps `fmm2dpy.bhfmm2d` via
-  {func}`~volumential.wranglers.flatiron_fmm.make_bhfmm2d_scalar_adapter`
+  {func}`~volumential.fmm.flatiron.make_bhfmm2d_scalar_adapter`
   (expanding $|\tilde{\mathbf{x}}_i - \tilde{\mathbf{x}}_j|^2$ about the
   bounding-box center into two complex logarithmic `c1` densities with
   `c2 = 0`, verified across two displacements during setup; custom scalar
@@ -354,7 +354,7 @@ directly from Flatiron Institute's CPU point-particle libraries:
   `NotImplementedError`. For 2D Stokes, the PyPI `fmm2dpy`
   wheel does not export `stfmm2d`, so pass an explicit `backend=` callable (or
   a source build of `fmm2dpy` that exposes `stfmm2d`). Also provides
-  {func}`~volumential.wranglers.flatiron_fmm.make_finufft_smooth_backend` as a
+  {func}`~volumential.fmm.flatiron.make_finufft_smooth_backend` as a
   standalone `finufft` periodic spectral convolution building block (not a
   drop-in free-space `FlatironFMMVolumeSolver` backend).
 - **{class}`~volumential.dmk.pydmk_backend.PyDMKParticleSolver`** and

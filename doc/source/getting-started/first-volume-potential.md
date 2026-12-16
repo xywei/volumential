@@ -202,8 +202,8 @@ from sumpy.kernel import LaplaceKernel
 import volumential.mesh.meshgen as mg
 from volumential.tables.table import DuffyBuildConfig
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
-from volumential.wranglers import (
+from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm import (
     FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler)
 
 dim, q_order, n_levels, m_order, alpha = 2, 9, 6, 20, 160

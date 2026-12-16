@@ -96,7 +96,7 @@ plain Markdown:
 A directive. Any Sphinx directive works with this fence.
 ```
 
-{doc}`../user-guide/index` and {mod}`volumential.volume_fmm` are roles.
+{doc}`../user-guide/index` and {mod}`volumential.fmm.driver` are roles.
 
 ```{toctree}
 :maxdepth: 1
