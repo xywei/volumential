@@ -1,12 +1,12 @@
 """Unit tests for the small array-context and geometry helpers used by
-:mod:`volumential.function_extension`.
+:mod:`volumential.extensions.function_extension`.
 """
 
 import types
 
 import pytest
 
-import volumential.function_extension as fe
+import volumential.extensions.function_extension as fe
 
 
 def test_setup_cl_ctx_prefers_queue_context():

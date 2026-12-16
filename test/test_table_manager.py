@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""High-signal tests for :mod:`volumential.table_manager`."""
+"""High-signal tests for :mod:`volumential.tables.cache`."""
 
 import sqlite3
 
@@ -8,17 +8,16 @@ import pyopencl as cl
 import pytest
 from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
-import volumential.nearfield_potential_table as npt
-from volumential.nearfield_potential_table import (
+import volumential.tables.table as npt
+from volumential.tables.table import (
     DUFFY_NO_FALLBACK_ENV_VAR,
     DuffyBuildConfig,
     NearFieldInteractionTable,
 )
-from volumential.table_manager import (
+from volumential.kernels.free_space import CahnHilliardKernel, ConstantKernel
+from volumential.tables.cache import (
     EXTERNAL_TABLE_BUILD_METHOD,
     TABLE_CACHE_SCHEMA_VERSION,
-    CahnHilliardKernel,
-    ConstantKernel,
     NearFieldInteractionTableManager,
     TableRequest,
     UnverifiedBuildRoutingError,

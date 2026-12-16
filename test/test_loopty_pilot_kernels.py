@@ -3,7 +3,7 @@
 
 Covers:
 - :mod:`volumential.wranglers.list4_geometry` (:func:`list4_geometry_apply`),
-- :mod:`volumential.wranglers.list1_gemm` (:func:`list1_box_disp_mass`,
+- :mod:`volumential.tables.list1` (:func:`list1_box_disp_mass`,
   :func:`list1_zero_targets`, :func:`list1_add_disp`, :func:`list1_add_ext`,
   :func:`list1_canon_csr_cpu_staged`, :func:`list1_canon_csr_gpu`),
 - :mod:`volumential._runtime.tensor_ops` (:func:`contract_axis_kernel`,
@@ -26,7 +26,9 @@ from loopty import Arr, Rows
 from loopty.oracle import IslOracle
 from loopty.typing import facts_for
 
+from volumential import volume_fmm
 from volumential._runtime import tensor_ops
+from volumential.mesh import interpolation as mesh_interp
 from volumential._runtime.tensor_ops import (
     contract_axis,
     contract_axis_kernel,
@@ -46,8 +48,9 @@ from volumential._runtime.tensor_ops import (
     scatter_boxes_schedule,
     tensor_contract_nd,
 )
-from volumential.wranglers import list1_gemm, list4_geometry
-from volumential.wranglers.list1_gemm import (
+from volumential.tables import list1 as list1_gemm
+from volumential.wranglers import list4_geometry
+from volumential.tables.list1 import (
     GroupedOrbitDeviceData,
     GroupedOrbitMatrices,
     List1CanonicalCSRPlan,
@@ -112,9 +115,12 @@ def _random_array(rng: np.random.Generator, shape: tuple[int, ...], dtype: np.dt
 
 def test_no_raw_loopy_make_kernel_in_migrated_modules() -> None:
     """Verify zero raw lp.make_kernel calls remain in migrated modules."""
-    for mod in (list4_geometry, list1_gemm, tensor_ops):
+    for mod in (list4_geometry, list1_gemm, tensor_ops, mesh_interp, volume_fmm):
         src = Path(mod.__file__).read_text(encoding="utf-8")
         assert "make_kernel(" not in src, f"raw make_kernel found in {mod.__file__}"
+    for mod in (mesh_interp, volume_fmm):
+        src = Path(mod.__file__).read_text(encoding="utf-8")
+        assert "import loopy" not in src, f"raw import loopy found in {mod.__file__}"
 
 
 def test_list4_geometry_obligations_and_schedules() -> None:
@@ -886,3 +892,114 @@ def test_runtime_tensor_ops_opencl_parity(transform: str) -> None:
     for leaf in range(3):
         want_p[:, gidx[leaf]] += g_wt.get(queue)[leaf]
     np.testing.assert_allclose(out_p.get(queue), want_p, rtol=1e-12)
+
+
+def test_mesh_interpolation_obligations_and_schedules() -> None:
+    """All 6 mesh.interpolation Loopty @kernels discharge obligations with 0 REFUTED."""
+    _assert_all_obligations_decided(
+        mesh_interp.from_meshmode_resampling,
+        [
+            mesh_interp.from_meshmode_resampling_schedule("cpu"),
+            mesh_interp.from_meshmode_resampling_schedule("gpu", 64),
+        ],
+    )
+    for dim in (2, 3):
+        _assert_all_obligations_decided(
+            mesh_interp.from_meshmode_map.specialize(dim=dim),
+            [
+                mesh_interp.from_meshmode_map_schedule(dim, "cpu"),
+                mesh_interp.from_meshmode_map_schedule(dim, "gpu", 64),
+            ],
+        )
+        _assert_all_obligations_decided(
+            mesh_interp.from_meshmode_basis.specialize(dim=dim),
+            [
+                mesh_interp.from_meshmode_basis_schedule(dim, "cpu"),
+                mesh_interp.from_meshmode_basis_schedule(dim, "gpu", 64),
+            ],
+        )
+        _assert_all_obligations_decided(
+            mesh_interp.simplex_lookup.specialize(dim=dim),
+            [
+                mesh_interp.simplex_lookup_schedule(dim, "cpu"),
+                mesh_interp.simplex_lookup_schedule(dim, "gpu", 64),
+            ],
+        )
+    for dim in (1, 2, 3):
+        _assert_all_obligations_decided(
+            mesh_interp.volume_interp_pair.specialize(dim=dim),
+            [
+                mesh_interp.volume_interp_pair_schedule(dim, "cpu"),
+                mesh_interp.volume_interp_pair_schedule(dim, "gpu", 64),
+            ],
+        )
+    _assert_all_obligations_decided(
+        mesh_interp.volume_interp_reduce,
+        [
+            mesh_interp.volume_interp_reduce_schedule("cpu"),
+            mesh_interp.volume_interp_reduce_schedule("gpu", 64),
+        ],
+    )
+
+
+def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
+    """Verify strict acyclic layering, zero wranglers<->dmk cross-imports, and no windowed_rke cycle."""
+    import ast
+    import volumential
+
+    pkg_root = Path(volumential.__file__).resolve().parent
+
+    def _imported_modules(py_path: Path) -> set[str]:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+        return mods
+
+    layer_forbidden = {
+        "_runtime": (
+            "volumential.kernels",
+            "volumential.mesh",
+            "volumential.tables",
+            "volumential.wranglers",
+            "volumential.dmk",
+            "volumential.extensions",
+        ),
+        "kernels": (
+            "volumential.mesh",
+            "volumential.tables",
+            "volumential.wranglers",
+            "volumential.dmk",
+            "volumential.extensions",
+        ),
+        "mesh": (
+            "volumential.tables",
+            "volumential.wranglers",
+            "volumential.dmk",
+            "volumential.extensions",
+        ),
+        "tables": (
+            "volumential.wranglers",
+            "volumential.dmk",
+            "volumential.extensions",
+        ),
+        "dmk": ("volumential.wranglers",),
+        "wranglers": ("volumential.dmk",),
+    }
+
+    violations = []
+    for subpkg, forbidden in layer_forbidden.items():
+        for py_path in sorted((pkg_root / subpkg).glob("*.py")):
+            for mod in _imported_modules(py_path):
+                for forb in forbidden:
+                    if mod == forb or mod.startswith(forb + "."):
+                        violations.append((str(py_path.relative_to(pkg_root)), mod))
+    assert not violations, f"package layering violations: {violations}"
+
+    # Verify windowed_rke is self-contained (zero self/circular imports)
+    wrke_mods = _imported_modules(pkg_root / "tables" / "windowed_rke.py")
+    assert "volumential.tables.windowed_rke" not in wrke_mods

@@ -35,10 +35,10 @@ from volumential.expansion_wrangler_interface import (
 )
 from volumential._runtime.device import SumpyTimingFuture, inverse_id_map
 from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
-from volumential.wranglers.list1_dispatch import apply_list1_tables
+from volumential.tables.list1 import apply_list1_tables
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
-from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
-from volumential.wranglers.table_data import (
+from volumential.tables.table import NearFieldPayloadCacheMixin
+from volumential.tables.table import (
     normalize_near_field_tables,
     validate_near_field_tables,
 )
@@ -314,7 +314,7 @@ class FPNDFMMLibExpansionWrangler(
             self.tree_indep.target_kernels, near_field_table
         )
 
-        from volumential.mixed_laplace import validate_screened_mixed_tables
+        from volumential.extensions.mixed_laplace import validate_screened_mixed_tables
         if "traversal" not in kwargs:
             raise TypeError("FMMLib wrangler requires traversal")
         validate_screened_mixed_tables(

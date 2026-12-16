@@ -6,8 +6,8 @@ from numbers import Integral
 import numpy as np
 from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
-from volumential.lagrange import barycentric_lagrange_weights, evaluate_lagrange_basis_1d
-from volumential.nearfield_potential_table import NearFieldInteractionTable
+from volumential.mesh.lagrange import barycentric_lagrange_weights, evaluate_lagrange_basis_1d
+from volumential.tables.table import NearFieldInteractionTable
 
 
 def _differentiation(nodes, weights):
@@ -70,7 +70,7 @@ def build_mixed_screened_table(queue, kernel, target_axis, q, extent, parameter,
     and add the regularized Laplace channel. Only that channel carries contact.
     """
     from scipy.special import hankel1, k1
-    from volumential.nearfield_potential_table import DuffyBuildConfig
+    from volumential.tables.table import DuffyBuildConfig
 
     if kernel.dim != 2 or not isinstance(kernel, (HelmholtzKernel, YukawaKernel)):
         raise ValueError("expected a 2D Helmholtz or Yukawa kernel")
@@ -136,7 +136,7 @@ def build_mixed_screened_table(queue, kernel, target_axis, q, extent, parameter,
 
 def validate_screened_mixed_tables(tables_by_name, parameters, tree, traversal, queue, source_kwargs):
     """Check physical level coverage and the direction of regularized screened inputs."""
-    from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
+    from volumential.kernels.symmetry import _extract_symmetry_source_direction
 
     extents = None
     for tables in tables_by_name.values():
@@ -167,7 +167,7 @@ def validate_screened_mixed_tables(tables_by_name, parameters, tree, traversal, 
 
 def _mixed_table(gradient_table, source_axis, source_direction, direction_name, boundary_tolerance,
                  radial_factor, subtract_gradient=None):
-    from volumential.table_manager import EXTERNAL_TABLE_BUILD_METHOD
+    from volumential.tables.table import EXTERNAL_TABLE_BUILD_METHOD
 
     first = gradient_table.integral_knl
     if not gradient_table.is_built or gradient_table.dim != 2:
@@ -242,7 +242,7 @@ def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, p
         LaplaceKernel,
         YukawaKernel,
     )
-    from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
+    from volumential.kernels.symmetry import _extract_symmetry_source_direction
 
     outputs = wrangler.tree_indep.target_kernels
     is_mixed_screened = all(
@@ -276,7 +276,7 @@ def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, p
                     raise ValueError(
                         f"Laplace proxy near-field table cannot be used for {base!r}; "
                         "supply physical per-level screened tables (for example via "
-                        "volumential.rke_table_assembly.assemble_windowed_parameterized_table)."
+                        "volumential.tables.windowed_rke.assemble_windowed_parameterized_table)."
                     )
         return None
 

@@ -21,7 +21,7 @@ import pyopencl as cl
 import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
 
-import volumential.meshgen as mg
+import volumential.mesh.meshgen as mg
 from volumential.wranglers.list4_upsampling import (
     LIST4_UPSAMPLING,
     build_list4_upsampled_sources,

@@ -29,9 +29,9 @@ import sumpy.expansion.local as sel
 import sumpy.expansion.multipole as sem
 import sumpy.kernel as sk
 
-import volumential.meshgen as mg
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+import volumential.mesh.meshgen as mg
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 from volumential.wranglers import (
     FPNDSumpyExpansionWrangler,

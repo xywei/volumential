@@ -5,8 +5,8 @@
 
 Parameterized near-field tables for 2D and 3D outgoing Helmholtz, Yukawa
 (modified Helmholtz), and complex damped kernels are assembled directly through
-{func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
-and {func}`volumential.rke_table_assembly.assemble_windowed_damped_table`.
+{func}`volumential.tables.windowed_rke.assemble_windowed_parameterized_table`
+and {func}`volumential.tables.windowed_rke.assemble_windowed_damped_table`.
 
 Unlike a direct Duffy quadrature build — which evaluates special functions
 (Hankel / modified Bessel) at every singular quadrature node for every new
@@ -15,7 +15,7 @@ wavenumber — windowed RKE splits the kernel into:
 1. a small, **parameter-independent** family of Gaussian-windowed singular
    channels $\psi_0, \dots, \psi_{p_\star - 1}$ computed once on the unit
    reference box $[0, 1]^d$ by batched 1D separable quadrature
-   ({mod}`volumential.windowed_entry`) and cached under `<cache_stem>.windowed/`;
+   ({mod}`volumential.tables.windowed_rke`) and cached under `<cache_stem>.windowed/`;
 2. a smooth, bounded remainder $R(r)$ integrated on the fly by tensor-product
    Gauss–Legendre quadrature (using a 1D Chebyshev radial evaluator in 3D); and
 3. a single certified linear recombination scaled to the physical box width
@@ -29,7 +29,7 @@ online `helmholtz_split` correction path has been retired).
 ## Quick usage
 
 ```python
-from volumential.rke_table_assembly import (
+from volumential.tables.windowed_rke import (
     assemble_windowed_parameterized_table,
     assemble_windowed_damped_table,
 )
@@ -61,7 +61,7 @@ damped_table, damped_cert = assemble_windowed_damped_table(
 ```
 
 To persist the assembled table in the SQLite cache for later reload through
-{class}`volumential.table_manager.NearFieldInteractionTableManager`, register
+{class}`volumential.tables.cache.NearFieldInteractionTableManager`, register
 it with `manager.register_external_table(...)`.
 
 ## Coverage, certificates, and refusals
@@ -73,10 +73,10 @@ Each call returns `(table, certificate)` where `certificate` records `theta`,
 
 Certified refusals raise exceptions rather than returning silent bad tables:
 
-- {class}`~volumential.rke_table_assembly.RKEWindowCoverageError` — raised when
+- {class}`~volumential.tables.windowed_rke.RKEWindowCoverageError` — raised when
   $|\zeta|^{1/2} b > \Theta$ (`window_theta`). Increase `window_theta` (or
   refine the tree level so $b$ is smaller).
-- {class}`~volumential.rke_table_assembly.RKEWindowConditioningError` — raised
+- {class}`~volumential.tables.windowed_rke.RKEWindowConditioningError` — raised
   when the recombination condition number exceeds `max_condition`.
 
 ## Unit-box caching across tree levels

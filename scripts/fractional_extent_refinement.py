@@ -10,11 +10,11 @@ import pyopencl.array as cla
 from sumpy.expansion.local import VolumeTaylorLocalExpansion
 from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansion
 
-from volumential import meshgen
+from volumential.mesh import meshgen
 from volumential.wranglers import (
     FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler,
 )
-from volumential.fractional import fractional_cell_constant_table
+from volumential.tables.table import fractional_cell_constant_table
 from volumential.volume_fmm import drive_volume_fmm
 
 

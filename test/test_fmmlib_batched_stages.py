@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from boxtree.pyfmmlib_integration import FMMLibExpansionWrangler
 
-import volumential.meshgen as mg
+import volumential.mesh.meshgen as mg
 from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
 
 

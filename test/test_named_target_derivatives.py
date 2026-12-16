@@ -1,7 +1,7 @@
 import pytest
 from sumpy.kernel import AxisTargetDerivative
 
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.tables.cache import NearFieldInteractionTableManager
 
 
 @pytest.mark.parametrize("base", ["Laplace", "Yukawa"])
@@ -37,7 +37,7 @@ def test_fixed_cahn_hilliard_laplacian_and_gradient(tmp_path):
 def test_screened_derivative_cache_rebuilds_pre_fix_tables(tmp_path):
     import numpy as np
     from _opencl_test_utils import create_table_build_queue_or_skip
-    from volumential.nearfield_potential_table import DuffyBuildConfig
+    from volumential.tables.table import DuffyBuildConfig
 
     queue = create_table_build_queue_or_skip()
     with NearFieldInteractionTableManager(
@@ -72,7 +72,7 @@ def test_screened_derivative_cache_rebuilds_pre_fix_tables(tmp_path):
 def test_mixed_singular_self_requires_regularized_input(kernel_name):
     import numpy as np
     import sumpy.kernel as sk
-    from volumential.nearfield_potential_table import NearFieldInteractionTable
+    from volumential.tables.table import NearFieldInteractionTable
 
     base = getattr(sk, kernel_name)(2)
     op = sk.AxisTargetDerivative(0, sk.AxisSourceDerivative(1, base))

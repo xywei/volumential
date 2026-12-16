@@ -9,11 +9,11 @@ import pyopencl.array as cla
 import pytest
 from sumpy.kernel import HelmholtzKernel, LaplaceKernel
 
-import volumential.nearfield_potential_table as npt
+import volumential.tables.table as npt
 
 
 def _laplace_2d_list1_setup(queue, shared_table_cache, backend):
-    import volumential.meshgen as mg
+    import volumential.mesh.meshgen as mg
 
     ctx, dim, q_order = queue.context, 2, 2
     mesh = mg.MeshGen2D(q_order, 3, -1.0, 1.0, queue=queue)
@@ -76,15 +76,26 @@ def test_eval_direct_reuses_loopty_list1_compiled_call(fp64_queue, shared_table_
 
 
 def test_volume_interpolation_kernel_reuse(fp64_queue, shared_table_cache):
-    from volumential.volume_fmm import _get_volume_interpolation_kernel, interpolate_volume_potential
+    from volumential.mesh.interpolation import (
+        interpolate_volume_potential,
+        volume_interp_pair_schedule,
+        volume_interp_reduce_schedule,
+    )
 
     f8 = np.dtype(np.float64)
-    _get_volume_interpolation_kernel.cache_clear()
-    k1 = _get_volume_interpolation_kernel(2, 3, f8, f8, f8)
-    assert _get_volume_interpolation_kernel(2, 3, f8, f8, f8) is k1
-    assert _get_volume_interpolation_kernel(2, 4, f8, f8, f8) is not k1
-    assert _get_volume_interpolation_kernel.cache_info().misses == 2
-    assert not {"dim", "q_order"} & set(k1.default_entrypoint.arg_dict)
+    volume_interp_pair_schedule.cache_clear()
+    volume_interp_reduce_schedule.cache_clear()
+
+    # Volume interpolation schedules are polymorphic in q_order (no q_order recompilation!)
+    s2 = volume_interp_pair_schedule(2, "cpu").specialize(T_coord=f8, T_val=f8, T_out=f8)
+    c1 = s2.compiled(fp64_queue.context)
+    c2 = volume_interp_pair_schedule(2, "cpu").specialize(T_coord=f8, T_val=f8, T_out=f8).compiled(fp64_queue.context)
+    assert c1._core is c2._core
+    assert volume_interp_pair_schedule.cache_info().misses == 1
+
+    r1 = volume_interp_reduce_schedule("cpu").specialize(T_work=f8, T_out=f8).compiled(fp64_queue.context)
+    r2 = volume_interp_reduce_schedule("cpu").specialize(T_work=f8, T_out=f8).compiled(fp64_queue.context)
+    assert r1._core is r2._core
 
     wrangler, trav, _ = _laplace_2d_list1_setup(fp64_queue, shared_table_cache, "sumpy")
     rng = np.random.default_rng(31)
@@ -93,10 +104,10 @@ def test_volume_interpolation_kernel_reuse(fp64_queue, shared_table_cache):
     for ax in range(2):
         tgts[ax] = cla.to_device(fp64_queue, raw[ax])
     pot = cla.to_device(fp64_queue, rng.standard_normal(wrangler.tree.nsources))
-    _get_volume_interpolation_kernel.cache_clear()
+    volume_interp_pair_schedule.cache_clear()
     p1 = interpolate_volume_potential(tgts, trav, wrangler, pot).get(fp64_queue)
     p2 = interpolate_volume_potential(tgts, trav, wrangler, pot).get(fp64_queue)
-    assert _get_volume_interpolation_kernel.cache_info().misses == 1
+    assert volume_interp_pair_schedule.cache_info().misses == 1
     assert np.all(np.isfinite(p1)) and np.array_equal(p2, p1)
 
 
@@ -178,7 +189,7 @@ def test_sumpy_tree_indep_for_queue_preserves_memoized_caches(ctx_factory):
 
 def test_list1_loopty_shares_context_compiled_core_across_queues():
     """Loopty 0.8 shares compiled OpenCL cores across queues on one context."""
-    from volumential.wranglers.list1_gemm import list1_canon_csr_gpu_schedule
+    from volumential.tables.list1 import list1_canon_csr_gpu_schedule
 
     try:
         from _opencl_test_utils import create_fp64_context_or_skip

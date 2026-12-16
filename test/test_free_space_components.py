@@ -6,8 +6,8 @@ from math import pi
 import numpy as np
 import pytest
 
-from volumential import free_space_kernels as op
-from volumential.nearfield_potential_table import (
+from volumential.kernels import free_space as op
+from volumential.tables.table import (
     _kernel_symmetry_meta,
     sumpy_kernel_to_lambda,
 )
@@ -99,7 +99,7 @@ def test_symmetry_of_fixed_component_rejects_axis_exchange():
 
 
 def test_biharmonic_alias_and_invalid_inputs(tmp_path):
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.cache import NearFieldInteractionTableManager
     with NearFieldInteractionTableManager(str(tmp_path/"tables.sqlite"), 1) as mgr:
         assert mgr.get_kernel_function(3,"Biharmonic")(.0,.0,2.) == pytest.approx(-2/(8*pi))
         assert mgr.get_kernel_function(2,"Biharmonic")(2.,0.) == pytest.approx(4*np.log(2)/(8*pi))
@@ -114,7 +114,7 @@ def test_biharmonic_alias_and_invalid_inputs(tmp_path):
 def test_gaussian_table_center_entry(tmp_path):
     from math import erf, sqrt
     from _opencl_test_utils import create_table_build_queue_or_skip
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     queue = create_table_build_queue_or_skip()
     kernel = op.radial_basis(2, "gaussian", epsilon=0.8)
@@ -153,7 +153,7 @@ def test_manufactured_kelvin_displacement_from_boundary_displacement_and_tractio
 def test_manufactured_biharmonic_polynomial_from_boundary_data(tmp_path):
     """Recover u=x²+y³ from the disk boundary by biharmonic Green identity."""
     from sumpy.kernel import AxisTargetDerivative
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     with NearFieldInteractionTableManager(str(tmp_path/"biharmonic.sqlite"), 1) as mgr:
         kernel = mgr.get_sumpy_kernel(2, "Biharmonic")
@@ -206,7 +206,7 @@ def test_stokes_random_point_cloud_direct_sum():
 
 def test_stokes_off_diagonal_table_and_reflected_sign(tmp_path):
     from _opencl_test_utils import create_table_build_queue_or_skip
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     queue = create_table_build_queue_or_skip()
     mu = 1.4

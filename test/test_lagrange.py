@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from volumential import lagrange
+from volumential.mesh import lagrange
 
 
 def test_high_order_weights_remain_finite_after_float32_cast():

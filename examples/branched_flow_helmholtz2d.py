@@ -67,7 +67,7 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
 
-import volumential.meshgen as mg
+import volumential.mesh.meshgen as mg
 from volumential._runtime.device import create_fp64_context
 
 
@@ -301,7 +301,7 @@ def _gaussian_bump_raw_field(x, y, config):
 
 
 def _get_near_field_table(queue, table_filename, config, wave_number=None):
-    from volumential.rke_table_assembly import assemble_windowed_parameterized_table
+    from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
 
     if wave_number is None:
         wave_number = config.wave_number

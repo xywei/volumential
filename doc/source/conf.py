@@ -499,7 +499,7 @@ linkcheck_retries = 2
 # entry a reason: a 404 that is muted here is a 404 a reader will hit.
 linkcheck_ignore = [
     # One citation, not a host: the reference in
-    # ``volumential.singular_integral_2d`` resolves from a browser and from a
+    # ``volumential.tables.duffy`` resolves from a browser and from a
     # developer machine, but academic publishers commonly answer a CI runner
     # with 403 or a challenge page, which linkcheck reports as broken.  The
     # URL is DOI-derived and stable, so there is nothing for a check to catch.

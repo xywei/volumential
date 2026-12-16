@@ -2,10 +2,10 @@
 """Volume-integral List 1 bridge for :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
 
 Connects Volumential's precomputed symmetry-reduced
-:class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+:class:`~volumential.tables.table.NearFieldInteractionTable`
 tables (single-level scale-invariant tables or per-level / windowed RKE tables)
 to :class:`~volumential.dmk.solver.DMKBoxTreeSolver` via the portable transformed
-Loopy canonical-orbit kernel in :mod:`volumential.wranglers.list1_gemm`.
+Loopy canonical-orbit kernel in :mod:`volumential.tables.list1`.
 
 For a volume potential
 
@@ -63,15 +63,15 @@ from volumential.dmk.kernels import (
 )
 from volumential.dmk.solver import DMKBoxTreeSolver, _resolve_plan_sigma
 from volumential.dmk.splitting import DMKPlanSpec, select_dmk_parameters
-from volumential.nearfield_potential_table import NearFieldInteractionTable
-from volumential.wranglers.box_layout import _compute_box_local_ids
-from volumential.wranglers.list1_gemm import (
+from volumential.tables.table import NearFieldInteractionTable
+from volumential.mesh.meshgen import _compute_box_local_ids
+from volumential.tables.list1 import (
     GroupedOrbitMatrices,
     build_list1_loopy_plan,
     execute_list1_loopy,
     upload_grouped_orbit_matrices,
 )
-from volumential.wranglers.table_data import (
+from volumential.tables.table import (
     _extract_table_kernel_provenance,
     _normalize_table_list,
     _unpack_raw_orbit_matrices,
@@ -167,7 +167,7 @@ class VolumeDMKList1Evaluator:
         :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
     near_field_table:
         Single built
-        :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+        :class:`~volumential.tables.table.NearFieldInteractionTable`
         (scale-invariant Laplace, or uniform-level parameterized kernel) or
         coarsest-first list of per-level tables.
     quad_order:
@@ -562,7 +562,7 @@ def make_volume_dmk_solver(
         Scalar isotropic :class:`~volumential.dmk.kernels.DMKKernel`.
     near_field_table:
         Single built
-        :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+        :class:`~volumential.tables.table.NearFieldInteractionTable`
         or coarsest-first list of per-level tables.
     eps:
         Target DMK tolerance used when *plan* is ``None``.

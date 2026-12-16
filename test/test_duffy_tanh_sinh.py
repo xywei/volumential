@@ -7,8 +7,8 @@ import warnings
 import numpy as np
 import pytest
 
-import volumential.singular_integral_2d as squad
-from volumential.singular_integral_2d import (
+import volumential.tables.duffy as squad
+from volumential.tables.duffy import (
     box_quad,
     box_quad_duffy_radial,
     box_quad_duffy_radial_nd,

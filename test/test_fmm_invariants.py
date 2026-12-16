@@ -22,10 +22,10 @@ from boxtree.traversal import FMMTraversalBuilder
 from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel, LaplaceKernel
 
-import volumential.meshgen as mg
+import volumential.mesh.meshgen as mg
 import volumential.volume_fmm as vfmm
-from volumential.rke_table_assembly import assemble_windowed_parameterized_table
-from volumential.tree_interactive_build import (
+from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
+from volumential.mesh.tree import (
     BoxTree,
     QuadratureOnBoxTree,
     build_particle_tree_from_box_tree,

@@ -25,44 +25,46 @@ Module map
 2. Mesh, adaptive tree, and geometry
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential.meshgen` — uniform and graded box-mesh construction and
+* :mod:`volumential.mesh.meshgen` — uniform and graded box-mesh construction and
   tensor-product Gauss-Legendre volume quadrature nodes.
-* :mod:`volumential.tree_interactive_build` — adaptive tree refinement,
+* :mod:`volumential.mesh.tree` — adaptive tree refinement,
   coarsening, and 2:1 level restriction.
-* :mod:`volumential.lagrange` — 1D barycentric Lagrange weights and
+* :mod:`volumential.mesh.lagrange` — 1D barycentric Lagrange weights and
   interpolation helpers.
 
 3. Kernels, densities, and extensions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential.free_space_kernels` — built-in 2D/3D free-space kernels
-  (Laplace, Helmholtz, Yukawa, and derivatives) with symmetry metadata.
-* :mod:`volumential.mixed_laplace` — mixed second-derivative Laplace kernels
-  and table-scaling helpers.
-* :mod:`volumential.fractional` — fractional Laplacian kernels, near-field
-  helpers, and exterior correction terms.
-* :mod:`volumential.function_extension` — layer-potential extension of curved
-  domain densities onto a bounding box mesh.
-* :mod:`volumential.gaussian` — smooth Gaussian test densities and exact
+* :mod:`volumential.kernels.free_space` — built-in 2D/3D free-space kernels
+  (Laplace, Helmholtz, Yukawa, Kelvin, Stokes, Biot-Savart, Maxwell, radial basis,
+  Constant, Cahn-Hilliard, and fractional Laplacian exterior weights).
+* :mod:`volumential.kernels.symmetry` — kernel introspection, scaling policies,
+  and drift checks.
+* :mod:`volumential.kernels.gaussian` — smooth Gaussian test densities and exact
   reference potentials.
+* :mod:`volumential.extensions.mixed_laplace` — mixed second-derivative Laplace
+  and screened kernels and table assembly helpers.
+* :mod:`volumential.extensions.function_extension` — layer-potential extension of
+  curved domain densities onto a bounding box mesh.
 
 4. Near-field tabulation, symmetry, and caching
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential.nearfield_potential_table` — target-grouped active-orthant
-  Duffy radial-desingularization table builder in 2D and 3D.
-* :mod:`volumential.singular_integral_2d` — specialized 2D CPU Duffy quadrature
+* :mod:`volumential.tables.table` — target-grouped active-orthant
+  Duffy radial-desingularization table builder, fractional cell-constant table
+  builder, table marshalling, and per-queue device payload caching.
+* :mod:`volumential.tables.duffy` — specialized 2D/ND CPU Duffy quadrature
   for algebraic singular kernels.
-* :mod:`volumential.rke_table_assembly` — fast separable windowed reduced
-  kernel expansion (RKE) table assembly with unit-box caching and certificates.
-* :mod:`volumential.windowed_entry` — windowed singular-channel quadrature and
-  Chebyshev/Olver radial evaluators used by RKE table assembly.
-* :mod:`volumential.orbit_arithmetic` — vectorized group-action orbit
-  canonicalization and compact symmetry-code arithmetic.
-* :mod:`volumential.list1_gallery` — enumeration of 2:1 balanced List 1
-  interaction cases.
-* :mod:`volumential.table_manager` — SQLite v5.0 WAL table cache and
-  :class:`volumential.table_manager.NearFieldInteractionTableManager`.
+* :mod:`volumential.tables.windowed_rke` — fast separable windowed reduced
+  kernel expansion (RKE) table assembly with unit-box caching, separable
+  singular-channel quadrature, and certificates.
+* :mod:`volumential.tables.orbits` — enumeration of 2:1 balanced List 1
+  interaction cases and vectorized arithmetic ORBIT canonicalization.
+* :mod:`volumential.tables.list1` — portable device-resident Loopty
+  canonical-orbit List 1 evaluator, scaling-policy dispatch, and fused
+  point-quadrature correction.
+* :mod:`volumential.tables.cache` — SQLite v5.0 WAL table cache and
+  :class:`volumential.tables.cache.NearFieldInteractionTableManager`.
 
 5. FMM driver, wranglers, and runtime evaluators
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -90,22 +92,13 @@ Module map
     ``fmm3dpy`` volume-FMM bridge (:class:`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`)
     using a single fused Loopy canonical-orbit List 1 correction pass, plus a
     standalone ``finufft`` periodic spectral convolution hook.
-  * :mod:`volumential.wranglers.list1_gemm` — portable device-resident Loopty
-    canonical-orbit List 1 evaluator with CPU and GPU transforms.
-  * :mod:`volumential.wranglers.list1_dispatch` — List 1 scaling-policy
-    validation and canonical-orbit CSR dispatch.
   * :mod:`volumential.wranglers.list4_geometry` and
     :mod:`volumential.wranglers.list4_upsampling` — 1D separable sum-factorized
     List 4 source upsampling on host and device.
-  * :mod:`volumential.wranglers.arithmetic_orbits`,
-    :mod:`volumential.wranglers.kernel_symmetry`,
-    :mod:`volumential.wranglers.nearfield_cache`, and
-    :mod:`volumential.wranglers.table_data` — runtime table loading, symmetry
-    metadata, scaling policies, and per-queue caching.
-  * :mod:`volumential.wranglers.box_layout` — box-node layout validation.
 
-* :mod:`volumential.interpolation` — parallel :math:`O(N \log N)` interpolation
-  between box-mesh quadrature nodes and :mod:`meshmode` discretizations.
+* :mod:`volumential.mesh.interpolation` — parallel Loopty interpolation
+  between box-mesh quadrature nodes, arbitrary target points, and
+  :mod:`meshmode` discretizations.
 
 6. Dual-Space Multilevel Kernel-Splitting (DMK)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

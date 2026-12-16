@@ -47,7 +47,7 @@ from volumential.dmk.loopy_kernels import (
     scatter_boxes,
     tensor_contract_nd,
 )
-from volumential.lagrange import evaluate_lagrange_basis_1d_all
+from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 
 
 @runtime_checkable
@@ -785,8 +785,8 @@ class DMKBoxTreeSolver:
 
     :arg queue: OpenCL command queue.
     :arg tree: :class:`boxtree.Tree` carrying tensor-product leaf quadrature
-        nodes (e.g. from :func:`volumential.meshgen.build_geometry_info` or
-        :func:`volumential.tree_interactive_build.build_particle_tree_from_box_tree`).
+        nodes (e.g. from :func:`volumential.mesh.meshgen.build_geometry_info` or
+        :func:`volumential.mesh.tree.build_particle_tree_from_box_tree`).
     :arg kernel: DMK kernel object implementing :class:`DMKKernelProtocol`.
     :arg plan: :class:`DMKPlanSpec` (or duck-typed plan from
         ``volumential.dmk.splitting.select_dmk_parameters``).

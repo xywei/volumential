@@ -18,8 +18,8 @@ from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import LaplaceKernel
 
 from volumential.wranglers import FPNDTreeIndependentDataForWrangler
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 
 
 def run(geometry, level, cache, device_class, q=4, order=12, extent=0.):

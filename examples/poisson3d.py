@@ -143,7 +143,7 @@ def _evaluate_plane(
     potential,
     solution_eval,
 ):
-    from volumential.volume_fmm import interpolate_volume_potential
+    from volumential.mesh.interpolation import interpolate_volume_potential
 
     labels, plot_u, plot_v, xx, yy, zz = _plane_coordinates(plane_name, line, level)
     flat_x = xx.ravel()
@@ -416,7 +416,7 @@ def main():
     queue = cl.CommandQueue(ctx)
 
     print("Generating quadrature mesh...")
-    import volumential.meshgen as mg
+    import volumential.mesh.meshgen as mg
 
     mesh = mg.MeshGen3D(q_order, n_levels, a, b, queue=queue)
     mesh.print_info()
@@ -438,8 +438,8 @@ def main():
     )
 
     print("Building near-field table...")
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.table import DuffyBuildConfig
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     tm = NearFieldInteractionTableManager(
         table_filename, root_extent=root_table_source_extent, queue=queue
@@ -521,7 +521,8 @@ def main():
     print("* Performing FMM ...    ")
     print("*************************")
 
-    from volumential.volume_fmm import drive_volume_fmm, interpolate_volume_potential
+    from volumential.mesh.interpolation import interpolate_volume_potential
+    from volumential.volume_fmm import drive_volume_fmm
 
     queue.finish()
     t0 = time.time()

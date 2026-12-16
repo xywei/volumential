@@ -19,8 +19,8 @@ from pytential.array_context import PyOpenCLArrayContext
 from pytential.qbx import QBXLayerPotentialSource
 from pytential.target import PointsTarget
 
-import volumential.meshgen as mg
-from volumential.function_extension import (
+import volumential.mesh.meshgen as mg
+from volumential.extensions.function_extension import (
     compute_biharmonic_extension,
     compute_constant_extension,
     compute_harmonic_extension,

@@ -1,6 +1,6 @@
 # Windowed singular channels and certified assembly
 
-*Implemented in {mod}`volumential.rke_table_assembly`, and covered by the
+*Implemented in {mod}`volumential.tables.windowed_rke`, and covered by the
 library tests of `test/test_windowed_damped.py`.*
 
 ## The problem
@@ -22,11 +22,11 @@ Yukawa in polynomial small-argument series ($r^{2n}\log r$, $r^{2n}$ in 2D;
 $r^{n-1}$ in 3D), which grow polynomially and lose conditioning as
 $\theta = |\text{parameter}| \cdot b$ increases.
 
-{mod}`volumential.rke_table_assembly` therefore uses **Gaussian-windowed
+{mod}`volumential.tables.windowed_rke` therefore uses **Gaussian-windowed
 singular channels** directly: each channel captures the kernel's singular germ
 near $r = 0$, decays rapidly beyond $r \sim b / \Theta$, and is computed once
 on the unit reference box $[0, 1]^d$ by batched 1D separable quadrature
-({mod}`volumential.windowed_entry`) for any `q_order >= 1` and
+({mod}`volumential.tables.windowed_rke`) for any `q_order >= 1` and
 `window_theta > 0`.
 
 The assembler returns `(table, certificate)`, where the **certificate** records
@@ -110,8 +110,8 @@ payload checksum the load path verifies.
 
 ## Where to look
 
-- Mechanism and certificates: {mod}`volumential.rke_table_assembly` and
-  {mod}`volumential.windowed_entry`.
+- Mechanism and certificates: {mod}`volumential.tables.windowed_rke` and
+  {mod}`volumential.tables.windowed_rke`.
 - Practical assembly workflow: {doc}`../user-guide/windowed-rke-tables`.
 - What a measurement of the assembly costs has to record before it is worth
   quoting — certificate status, condition numbers and per-parameter
@@ -120,12 +120,12 @@ payload checksum the load path verifies.
 
 ## Inspecting individual entries
 
-`volumential.windowed_entry.separable_windowed_channel_entries` computes all
+`volumential.tables.windowed_rke.separable_windowed_channel_entries` computes all
 source cardinal modes and all requested normalized channels for one target.
 Use it to cross-check Duffy entries in two or three dimensions. For instance:
 
 ```python
-from volumential.windowed_entry import separable_windowed_channel_entries
+from volumential.tables.windowed_rke import separable_windowed_channel_entries
 
 values, nodes = separable_windowed_channel_entries(
     (0.5, 0.5), dim=2, q_order=3, source_box_extent=1.0,
@@ -206,7 +206,7 @@ Both complete windowed assemblers (`assemble_windowed_parameterized_table` and
 all `q_order >= 1` and `window_theta > 0` and return `(table, certificate)`:
 
 ```python
-from volumential.rke_table_assembly import assemble_windowed_parameterized_table
+from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
 
 table, certificate = assemble_windowed_parameterized_table(
     "nearfield.sqlite", 2, "Helmholtz", 4, 8.0,

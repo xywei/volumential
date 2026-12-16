@@ -7,7 +7,7 @@ import pytest
 from scipy.special import hankel1, k0
 from sumpy.kernel import HelmholtzKernel, YukawaKernel
 
-from volumential.mixed_laplace import build_mixed_screened_table
+from volumential.extensions.mixed_laplace import build_mixed_screened_table
 
 
 def scalar_box_integral(target, extent, parameter, helmholtz):
@@ -73,7 +73,7 @@ def test_screened_overlapping_manufactured_volume(record_property, backend, equa
 def test_screened_input_guards():
     from types import SimpleNamespace
     from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative
-    from volumential.mixed_laplace import validate_screened_mixed_tables
+    from volumential.extensions.mixed_laplace import validate_screened_mixed_tables
 
     base = YukawaKernel(2)
     kernel = AxisTargetDerivative(0, DirectionalSourceDerivative(base, "direction"))

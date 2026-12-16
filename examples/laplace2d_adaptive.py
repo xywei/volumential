@@ -69,7 +69,7 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array
 
-import volumential.meshgen as mg
+import volumential.mesh.meshgen as mg
 
 
 logger = logging.getLogger(__name__)
@@ -421,8 +421,8 @@ def main():
     from volumential.wranglers import (
         FPNDTreeIndependentDataForWrangler,
     )
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.table import DuffyBuildConfig
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     table_manager = NearFieldInteractionTableManager(
         table_filename, root_extent=2, queue=queue

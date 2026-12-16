@@ -13,7 +13,7 @@ from sumpy.fmm import SumpyTreeIndependentDataForWrangler
 from sumpy.kernel import LaplaceKernel
 
 import volumential.wranglers as wr
-import volumential.wranglers.box_layout as box_layout
+import volumential.mesh.meshgen as box_layout
 from volumential._runtime.device import SumpyTimingFuture
 from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
 
@@ -93,8 +93,8 @@ def test_sumpy_timing_future_events_markers_and_unprofiled():
 
 
 def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
-    import volumential.wranglers.list1_gemm as list1_gemm
-    from volumential.wranglers.list1_gemm import (
+    import volumential.tables.list1 as list1_gemm
+    from volumential.tables.list1 import (
         GroupedOrbitMatrices,
         build_list1_loopy_plan,
         execute_list1_loopy,

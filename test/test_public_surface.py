@@ -10,21 +10,42 @@ import pytest
 
 import volumential
 import volumential.version
-from volumential.nearfield_potential_table import NearFieldInteractionTable
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.mesh import (
+    MeshGen1D,
+    MeshGen2D,
+    MeshGen3D,
+    build_geometry_info,
+    interpolate_volume_potential,
+)
+from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
+from volumential.volume_fmm import drive_volume_fmm
 
 
 EXPECTED_TOP_LEVEL_NAMES = (
     "CACHING_ENABLED",
     "CacheMode",
+    "DuffyBuildConfig",
+    "MeshGen1D",
+    "MeshGen2D",
+    "MeshGen3D",
     "NearFieldInteractionTable",
     "NearFieldInteractionTableManager",
     "OPT_ENABLED",
+    "VERSION",
+    "VERSION_TEXT",
+    "build_geometry_info",
     "code_cache",
-    "nearfield_potential_table",
+    "drive_volume_fmm",
+    "extensions",
+    "interpolate_volume_potential",
+    "kernels",
+    "mesh",
     "set_caching_enabled",
     "set_optimization_enabled",
+    "tables",
     "volumential_version",
+    "wranglers",
 )
 
 
@@ -43,6 +64,13 @@ def test_reexports_match_their_defining_modules():
         volumential.NearFieldInteractionTableManager
         is NearFieldInteractionTableManager
     )
+    assert volumential.DuffyBuildConfig is DuffyBuildConfig
+    assert volumential.MeshGen1D is MeshGen1D
+    assert volumential.MeshGen2D is MeshGen2D
+    assert volumential.MeshGen3D is MeshGen3D
+    assert volumential.build_geometry_info is build_geometry_info
+    assert volumential.interpolate_volume_potential is interpolate_volume_potential
+    assert volumential.drive_volume_fmm is drive_volume_fmm
 
 
 def test_version_metadata():

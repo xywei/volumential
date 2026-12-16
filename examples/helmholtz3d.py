@@ -41,7 +41,7 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array  # noqa: F401
 
-import volumential.meshgen as mg
+import volumential.mesh.meshgen as mg
 from volumential._runtime.device import create_fp64_context
 
 
@@ -81,7 +81,7 @@ def _float_env(name, default):
 
 
 def _get_helmholtz_table(table_filename, q_order, nlevels, wave_number):
-    from volumential.rke_table_assembly import assemble_windowed_parameterized_table
+    from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
 
     table, _ = assemble_windowed_parameterized_table(
         table_filename,
@@ -119,7 +119,8 @@ def _run_case(
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
-    from volumential.volume_fmm import drive_volume_fmm, interpolate_volume_potential
+    from volumential.mesh.interpolation import interpolate_volume_potential
+    from volumential.volume_fmm import drive_volume_fmm
 
     dim = 3
     mesh = mg.MeshGen3D(q_order, nlevels, -0.5, 0.5, queue=queue)

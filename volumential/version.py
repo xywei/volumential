@@ -28,8 +28,9 @@ def _fallback_kernel_revision() -> str:
     rel_paths = [
         "version.py",
         "volume_fmm.py",
-        "nearfield_potential_table.py",
-        "interpolation.py",
+        "mesh/interpolation.py",
+        "tables/table.py",
+        "tables/list1.py",
         "dmk/loopy_kernels.py",
     ]
     # Sorted so the digest does not depend on directory iteration order.

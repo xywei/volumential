@@ -17,7 +17,7 @@ def test_fmmlib_far_derivatives_match_separated_dipole_and_charge_cloud(dim, equ
     from _opencl_test_utils import create_table_build_queue_or_skip
     from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel
 
-    import volumential.meshgen as mg
+    import volumential.mesh.meshgen as mg
     from volumential.wranglers import (
         FPNDFMMLibExpansionWrangler, FPNDFMMLibTreeIndependentDataForWrangler,
     )

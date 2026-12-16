@@ -51,16 +51,16 @@ from volumential._runtime import (
     resolve_transform_kind,
     tensor_contract_nd,
 )
-from volumential.wranglers.box_layout import _compute_box_local_ids
-from volumential.wranglers.kernel_symmetry import (
+from volumential.mesh.meshgen import _compute_box_local_ids
+from volumential.kernels.symmetry import (
     CASE_ENCODING_BIAS_DEFAULT,
     _extract_symmetry_source_direction,
     check_single_table_source_levels,
     get_kernel_scaling_policy,
     scaling_power_and_log_flag,
 )
-from volumential.wranglers.list1_dispatch import _list1_eval_dtype
-from volumential.wranglers.list1_gemm import (
+from volumential.tables.list1 import _list1_eval_dtype
+from volumential.tables.list1 import (
     List1CanonicalCSRPlan,
     build_list1_loopy_plan,
 )
@@ -87,7 +87,7 @@ from volumential.wranglers.pde_conforming import (
     _strip_muted_bubbles_basis,
     select_chebyshev_mode_indices,
 )
-from volumential.wranglers.table_data import _table_data_fingerprint
+from volumential.tables.table import _table_data_fingerprint
 
 logger = logging.getLogger(__name__)
 

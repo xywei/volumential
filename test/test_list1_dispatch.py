@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Both wranglers run List 1 through :mod:`volumential.wranglers.list1_dispatch`.
+"""Both wranglers run List 1 through :mod:`volumential.tables.list1`.
 
 The table-driven List 1 body used to be written out twice, once per backend.
 These tests pin what each backend still does on its own: which tables and
@@ -169,18 +169,18 @@ def test_fmmlib_backend_moves_inputs_and_scales_the_result(
     ],
 )
 def test_list1_eval_dtype(configured, is_complex, expected):
-    from volumential.wranglers.list1_dispatch import _list1_eval_dtype
+    from volumential.tables.list1 import _list1_eval_dtype
 
     knl = SimpleNamespace(is_complex_valued=is_complex)
     assert np.dtype(_list1_eval_dtype(configured, knl)) == np.dtype(expected)
 
 
 def test_scaling_policy_helpers_and_backend_validation():
-    from volumential.wranglers.kernel_symmetry import (
+    from volumential.kernels.symmetry import (
         get_kernel_scaling_policy,
         scaling_power_and_log_flag,
     )
-    from volumential.wranglers.list1_dispatch import apply_list1_tables
+    from volumential.tables.list1 import apply_list1_tables
 
     knl = _kernel()
     p_single = get_kernel_scaling_policy(knl, 1, {})

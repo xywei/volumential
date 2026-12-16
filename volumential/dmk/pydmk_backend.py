@@ -14,7 +14,7 @@ two complementary modes:
    :func:`make_pydmk_volume_solver`): evaluates ``pdmk`` on the :math:`q^d`
    Gauss--Legendre quadrature nodes and applies Volumential's fused
    ``(M_vol - M_pt_quad)`` Loopy canonical-orbit List 1 correction
-   (:class:`~volumential.wranglers.flatiron_fmm.FusedPointQuadList1Correction`).
+   (:class:`~volumential.tables.list1.FusedPointQuadList1Correction`).
 3. **Comparison & benchmark helper** (:func:`compare_with_pydmk`): measures
    median wall time and relative :math:`L_2` / :math:`L_\\infty` agreement
    between Volumential's Loopy DMK solver and ``pydmk``.
@@ -38,8 +38,8 @@ import pyopencl as cl
 import pyopencl.array as cla
 
 from volumential.dmk.kernels import LaplaceDMKKernel, YukawaDMKKernel
-from volumential.wranglers.flatiron_fmm import (
-    FusedPointQuadList1Correction,
+from volumential.tables.list1 import FusedPointQuadList1Correction
+from volumential.tables.table import (
     _extract_table_kernel_provenance,
     _normalize_table_list,
 )
@@ -549,7 +549,7 @@ class PyDMKVolumeSolver:
     nodes of a Volumential :class:`boxtree.Tree` and replaces List 1 point
     interactions with Volumential's singular volume near-field table in a single
     fused Loopy canonical-orbit pass
-    (:class:`~volumential.wranglers.flatiron_fmm.FusedPointQuadList1Correction`).
+    (:class:`~volumential.tables.list1.FusedPointQuadList1Correction`).
     """
 
     def __init__(

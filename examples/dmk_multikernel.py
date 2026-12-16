@@ -40,9 +40,9 @@ from volumential.dmk import (
     make_volume_dmk_solver,
     select_dmk_parameters,
 )
-from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 
 
 def _is_smoke_mode() -> bool:

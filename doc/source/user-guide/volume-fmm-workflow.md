@@ -40,14 +40,14 @@ stages below name the objects and modules behind each box.
 
 ### 1. A box mesh and its quadrature nodes
 
-{mod}`volumential.meshgen` builds a box-shaped mesh over a cube and places
+{mod}`volumential.mesh.meshgen` builds a box-shaped mesh over a cube and places
 tensor-product Gauss-Legendre nodes of order `q_order` in each leaf.
 `MeshGen1D/2D/3D` expose the nodes (`get_q_points`, shape `(nnodes, dim)`) and
 weights (`get_q_weights`) on host or device.
 
 Adaptive refinement and coarsening of the underlying tree of boxes, including
 the 2:1 level restriction that keeps List 1 bounded, live in
-{mod}`volumential.tree_interactive_build`. What that restriction allows in
+{mod}`volumential.mesh.tree`. What that restriction allows in
 List 4, and how the far field integrates those sources, is in
 {ref}`graded-tree-list4`.
 Refinement is driven by a
@@ -57,7 +57,7 @@ the domain does not force a uniform tree everywhere.
 source and compares the result with a uniform tree with at least as many
 leaves ({ref}`laplace2d-adaptive-example`).
 
-{func}`volumential.meshgen.build_geometry_info` assembles the objects the
+{func}`volumential.mesh.meshgen.build_geometry_info` assembles the objects the
 wranglers actually consume from a box mesh: quadrature nodes, quadrature
 weights, particle tree, and FMM traversal.
 
@@ -81,7 +81,7 @@ Two details bite:
 
 ### 3. A near-field interaction table
 
-{class}`volumential.table_manager.NearFieldInteractionTableManager` is the
+{class}`volumential.tables.cache.NearFieldInteractionTableManager` is the
 entry point. `get_table(dim, kernel_type, q_order, ...)` returns a table,
 building it on a cache miss and loading it from SQLite otherwise.
 
@@ -90,9 +90,9 @@ the source box to the target box, as a case vector) and each pair of source
 mode and target node, the integral of the kernel against that source basis
 function. Those integrals are singular on the self box and near-singular on
 the neighbours, and
-{mod}`volumential.nearfield_potential_table` evaluates them with Duffy-type
+{mod}`volumential.tables.table` evaluates them with Duffy-type
 radial desingularization quadrature in 2D and 3D;
-{mod}`volumential.singular_integral_2d` carries an older 2D-only Duffy
+{mod}`volumential.tables.duffy` carries an older 2D-only Duffy
 implementation specialized to `1/r`-type kernels.
 
 A table is keyed by the kernel, the dimension, `q_order` and the
@@ -113,17 +113,17 @@ file is worth keeping. How a build is routed, and how to tell after
 the fact which path produced a cached table, is
 {doc}`table-build-routing`.
 
-The table is stored symmetry-reduced. {mod}`volumential.orbit_arithmetic`
+The table is stored symmetry-reduced. {mod}`volumential.tables.orbits`
 discovers the symmetry operations the kernel and dimension admit and
 canonicalizes entries under them so that only canonical entries are stored;
-{mod}`volumential.list1_gallery` enumerates the cases. See
+{mod}`volumential.tables.orbits` enumerates the cases. See
 {doc}`nearfield_symmetry` for the storage format and the runtime
 reconstruction, and {doc}`../design-notes/orbit-canonicalization` for why the
 arithmetic variant exists.
 
 Fixed-parameter Helmholtz and Yukawa tables can also be *assembled* from a
 parameter-independent channel family instead of being built by quadrature per
-parameter; that is {mod}`volumential.rke_table_assembly` and
+parameter; that is {mod}`volumential.tables.windowed_rke` and
 {doc}`../design-notes/windowed-channels`.
 
 ### 4. A wrangler
@@ -147,10 +147,10 @@ on the same hardware, while a current GPU runs the sumpy path in seconds.
 {doc}`choosing-a-wrangler` has the measurements and the caveats.
 
 Both share the near-field machinery: table marshalling
-(`volumential.wranglers.table_data`), orbit reconstruction
-(`volumential.wranglers.arithmetic_orbits`), List 1 dispatch
-(`volumential.wranglers.list1_dispatch`), and the device-resident Loopty
-canonical-orbit evaluator ({mod}`volumential.wranglers.list1_gemm`).
+(`volumential.tables.table`), orbit reconstruction
+(`volumential.tables.orbits`), List 1 dispatch
+(`volumential.tables.list1`), and the device-resident Loopty
+canonical-orbit evaluator ({mod}`volumential.tables.list1`).
 
 ### 5. Drive it
 
@@ -220,12 +220,12 @@ continues through the traversal as given and `_compute_box_local_ids` raises
 requires `tree.sources_are_targets`. The *automatic* path is therefore
 sumpy-only; FMMLib reaches distinct targets only through the manual route of
 {doc}`choosing-a-wrangler` — a source-only coincident solve followed by
-{func}`volumential.volume_fmm.interpolate_volume_potential`.
+{func}`volumential.mesh.interpolation.interpolate_volume_potential`.
 
-- {func}`volumential.volume_fmm.interpolate_volume_potential` evaluates a
+- {func}`volumential.mesh.interpolation.interpolate_volume_potential` evaluates a
   box-mesh potential at an arbitrary set of target points — the explicit form
   of what the automatic path does.
-- {mod}`volumential.interpolation` transfers between the box mesh and a
+- {mod}`volumential.mesh.interpolation` transfers between the box mesh and a
   {mod}`meshmode` discretization in both directions, which is how Volumential
   couples to a `pytential` boundary-integral solve (see
   `examples/poisson3d.py`).
@@ -240,9 +240,9 @@ quadrature nodes (transfer host NumPy arrays to the device with
 `cl.array.to_device(queue, values)` when using the Sumpy wrangler), or
 constructed with the built-in helpers:
 
-- {mod}`volumential.gaussian` supplies Gaussian fixtures with closed-form
+- {mod}`volumential.kernels.gaussian` supplies Gaussian fixtures with closed-form
   potentials, which is what most accuracy checks measure against.
-- {mod}`volumential.function_extension` continues a density given on a *curved*
+- {mod}`volumential.extensions.function_extension` continues a density given on a *curved*
   domain to the surrounding box using layer potentials, so that the extended
   values can be evaluated directly at volume quadrature targets. That is the
   route from a Poisson problem on a non-box domain to a volume potential on a

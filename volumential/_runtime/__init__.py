@@ -9,6 +9,7 @@ tensor primitives from this package.
 from volumential._runtime.device import (
     DEFAULT_GPU_WG_SIZE,
     SumpyTimingFuture,
+    _array_layout_cache_token,
     _queue_from_array_like,
     _resolve_queue,
     arrays_overlap,

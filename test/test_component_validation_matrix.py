@@ -7,8 +7,8 @@ import pytest
 from scipy.special import hankel1, k0
 from sumpy.kernel import BiharmonicKernel, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
-from volumential import free_space_kernels as op
-from volumential.nearfield_potential_table import sumpy_kernel_to_lambda
+from volumential.kernels import free_space as op
+from volumential.tables.table import sumpy_kernel_to_lambda
 
 
 def kernel_and_reference(family, dim):
@@ -113,7 +113,7 @@ def test_point_reference_inversion_and_separated_box_refinement(family, dim):
 def test_separated_table_entry_matches_independent_box_integral(tmp_path, family):
     from _opencl_test_utils import create_table_build_queue_or_skip
 
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     queue = create_table_build_queue_or_skip()
     kernel, reference, _ = kernel_and_reference(family, 2)

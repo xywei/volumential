@@ -4,16 +4,16 @@ method.
 
 This module is the package entry point.  It owns
 
-- the re-exported top-level names listed in ``__all__``
-  (:class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
-  and :class:`~volumential.table_manager.NearFieldInteractionTableManager`),
-- the package version string :data:`volumential_version`,
+- the re-exported top-level names and subpackages listed in ``__all__``
+  (:mod:`~volumential.kernels`, :mod:`~volumential.mesh`,
+  :mod:`~volumential.tables`, :mod:`~volumential.wranglers`,
+  :mod:`~volumential.extensions`),
+- the package version metadata (``VERSION``, ``VERSION_TEXT``,
+  :data:`volumential_version`),
 - the persistent :data:`code_cache` used by generated :mod:`loopy` kernels, and
 - the process-wide optimization and caching switches
   (:data:`OPT_ENABLED`, :data:`CACHING_ENABLED`, :func:`set_optimization_enabled`,
   :func:`set_caching_enabled` and :class:`CacheMode`).
-
-Everything else lives in the submodules; see the documentation's module map.
 """
 
 import os
@@ -21,9 +21,21 @@ from types import TracebackType
 
 from pytools.persistent_dict import WriteOncePersistentDict
 
-from volumential.nearfield_potential_table import NearFieldInteractionTable
-from volumential.table_manager import NearFieldInteractionTableManager
-from volumential.version import VERSION_TEXT
+from volumential import extensions, kernels, mesh, tables, wranglers
+from volumential.mesh import (
+    MeshGen1D,
+    MeshGen2D,
+    MeshGen3D,
+    build_geometry_info,
+    interpolate_volume_potential,
+)
+from volumential.tables import (
+    DuffyBuildConfig,
+    NearFieldInteractionTable,
+    NearFieldInteractionTableManager,
+)
+from volumential.version import VERSION, VERSION_TEXT
+from volumential.volume_fmm import drive_volume_fmm
 
 
 #: The package version as a string, i.e.
@@ -33,14 +45,27 @@ volumential_version = VERSION_TEXT
 __all__ = [
     "CACHING_ENABLED",
     "OPT_ENABLED",
+    "VERSION",
+    "VERSION_TEXT",
     "CacheMode",
+    "DuffyBuildConfig",
+    "MeshGen1D",
+    "MeshGen2D",
+    "MeshGen3D",
     "NearFieldInteractionTable",
     "NearFieldInteractionTableManager",
+    "build_geometry_info",
     "code_cache",
-    "nearfield_potential_table",
+    "drive_volume_fmm",
+    "extensions",
+    "interpolate_volume_potential",
+    "kernels",
+    "mesh",
     "set_caching_enabled",
     "set_optimization_enabled",
+    "tables",
     "volumential_version",
+    "wranglers",
 ]
 
 #: Persistent cache for the generated :mod:`loopy` kernels, keyed by the

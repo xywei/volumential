@@ -1,6 +1,6 @@
 # Free-space kernel components
 
-Use `volumential.free_space_kernels` to construct a scalar kernel for each
+Use `volumential.kernels.free_space` to construct a scalar kernel for each
 Cartesian component of a free-space operator. Component indices start at zero.
 The displacement points from source to target. Sum over the source component
 to assemble a vector field.
@@ -30,7 +30,7 @@ the kernel name so that different material parameters and component indices
 have distinct cache entries.
 
 ```python
-from volumential.free_space_kernels import stokes_velocity
+from volumential.kernels.free_space import stokes_velocity
 
 kernel = stokes_velocity(3, 0, 1, mu=1.5)
 table, recomputed = manager.get_table(

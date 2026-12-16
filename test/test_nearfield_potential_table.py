@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Mathematical & invariant tests for :mod:`volumential.nearfield_potential_table`."""
+"""Mathematical & invariant tests for :mod:`volumential.tables.table`."""
 
 import numpy as np
 import pyopencl as cl
@@ -13,14 +13,14 @@ from sumpy.kernel import (
     YukawaKernel,
 )
 
-import volumential.lagrange as lagrange
-import volumential.nearfield_potential_table as npt
-from volumential.nearfield_potential_table import (
+import volumential.mesh.lagrange as lagrange
+import volumential.tables.table as npt
+from volumential.tables.table import (
     DUFFY_NO_FALLBACK_ENV_VAR,
     DuffyBuildConfig,
     NearFieldInteractionTable,
 )
-from volumential.table_manager import ConstantKernel
+from volumential.kernels.free_space import ConstantKernel
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])

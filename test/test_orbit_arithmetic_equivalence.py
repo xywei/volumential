@@ -7,9 +7,9 @@ import math
 import numpy as np
 import pytest
 
-import volumential.nearfield_potential_table as npt
-from volumential import orbit_arithmetic
-from volumential.wranglers import arithmetic_orbits
+import volumential.tables.table as npt
+from volumential.tables import orbits as arithmetic_orbits
+from volumential.tables import orbits as orbit_arithmetic
 
 
 HELPER_NAMES = (
@@ -201,7 +201,7 @@ def test_compact_arithmetic_rows_match_generated_list1_kernel(fp64_queue):
 
     import pyopencl.array as cla
 
-    from volumential.wranglers.list1_gemm import (
+    from volumential.tables.list1 import (
         build_grouped_orbit_matrices,
         build_list1_loopy_plan,
         execute_list1_loopy,
@@ -345,7 +345,7 @@ def test_vectorized_compact_arithmetic_axis1_direction_and_nonclosed_group():
     """Verify non-axis-0 direction_sign_axis ([0, 1]) and non-closed directional symmetry guard."""
     from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel
 
-    from volumential.nearfield_potential_table import NearFieldInteractionTable
+    from volumential.tables.table import NearFieldInteractionTable
 
     knl_y = DirectionalSourceDerivative(LaplaceKernel(2), "d")
     tbl_y = NearFieldInteractionTable(

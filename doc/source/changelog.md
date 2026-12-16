@@ -128,19 +128,19 @@ Infrastructure
 
 Maintenance
 : [#262](https://github.com/xywei/volumential/pull/262) — remove duplicated
-  host code. `volumential.wranglers.arithmetic_orbits` imports its eight
-  index-arithmetic helpers from {mod}`volumential.orbit_arithmetic` instead of
+  host code. `volumential.tables.orbits` imports its eight
+  index-arithmetic helpers from {mod}`volumential.tables.orbits` instead of
   keeping a second copy of them. A new test runs the removed copies against
   the library over every entry of small 2D and 3D tables. The two wranglers'
   `eval_direct_single_out_kernel` methods share one List 1 body,
-  `volumential.wranglers.list1_dispatch.apply_list1_tables`; each keeps its
+  `volumential.tables.list1.apply_list1_tables`; each keeps its
   signature and its own steps before and after it, and the shared body uses
   the List 1 evaluators the wrangler keeps. `volumential.list1` uses
-  the array-layout cache token of `volumential.wranglers.box_layout` instead
+  the array-layout cache token of `volumential.mesh.meshgen` instead
   of its own copy; the token includes the queue only when one is passed. The
   List 4 upsampling rule and the basis L1 norms of the RKE table assembly
   evaluate Lagrange polynomials through the barycentric helpers of
-  `volumential.wranglers.barycentric` and {mod}`volumential.lagrange`
+  `volumential.wranglers.barycentric` and {mod}`volumential.mesh.lagrange`
   instead of their own product formula.
   **What changes for existing callers:** every name stays importable from
   where it was. The List 4 upsampling matrix and the RKE basis norms change

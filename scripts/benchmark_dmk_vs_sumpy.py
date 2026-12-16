@@ -28,9 +28,9 @@ from volumential.wranglers import (
     FPNDSumpyExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
-from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 
 

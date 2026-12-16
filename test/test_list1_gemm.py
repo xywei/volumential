@@ -13,10 +13,10 @@ from boxtree.traversal import FMMTraversalBuilder
 from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel, LaplaceKernel
 
-import volumential.meshgen as mg
-from volumential.rke_table_assembly import assemble_windowed_parameterized_table
-from volumential.table_manager import NearFieldInteractionTableManager
-from volumential.tree_interactive_build import (
+import volumential.mesh.meshgen as mg
+from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
+from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.mesh.tree import (
     BoxTree,
     QuadratureOnBoxTree,
     build_particle_tree_from_box_tree,
@@ -25,8 +25,8 @@ from volumential.wranglers import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
-from volumential.wranglers.box_layout import _compute_box_local_ids
-from volumential.wranglers.kernel_symmetry import (
+from volumential.mesh.meshgen import _compute_box_local_ids
+from volumential.kernels.symmetry import (
     CASE_ENCODING_BIAS_DEFAULT,
     get_kernel_scaling_policy,
     scaling_power_and_log_flag,

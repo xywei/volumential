@@ -7,7 +7,7 @@ import pytest
 import pyopencl as cl
 from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
 
-from volumential.nearfield_potential_table import (
+from volumential.tables.table import (
     DuffyBuildConfig,
     NearFieldInteractionTable,
 )
