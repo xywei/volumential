@@ -17,7 +17,6 @@ from meshmode.discretization.poly_element import (
 from meshmode.dof_array import DOFArray
 from meshmode.mesh.generation import generate_regular_rect_mesh
 
-from volumential.geometry import BoundingBoxFactory, BoxFMMGeometryFactory
 from volumential.interpolation import (
     ElementsToSourcesLookupBuilder,
     LeavesToNodesLookupBuilder,
@@ -27,6 +26,7 @@ from volumential.interpolation import (
     interpolate_from_meshmode,
     interpolate_to_meshmode,
 )
+from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 
 
 def random_polynomial_func(dim, degree, seed=None):
@@ -70,10 +70,12 @@ def _make_mesh_and_boxgeo(cl_ctx, queue, dim, degree, nel_1d, n_levels, q_order,
         else PolynomialWarpAndBlend3DRestrictingGroupFactory(order=degree)
     )
     discr = Discretization(arr_ctx, mesh, gfac)
-    boxgeo = BoxFMMGeometryFactory(
-        cl_ctx, dim=dim, order=q_order, nlevels=n_levels,
-        bbox_getter=BoundingBoxFactory(dim=dim), expand_to_hold_mesh=mesh, mesh_padding_factor=0.0,
-    )(queue)
+    meshgen_cls = MeshGen2D if dim == 2 else MeshGen3D
+    box_mesh = meshgen_cls(q_order, n_levels, a=a, b=b, queue=queue)
+    _, _, tree, trav = build_geometry_info(
+        cl_ctx, queue, dim, q_order, box_mesh, a=a, b=b
+    )
+    boxgeo = SimpleNamespace(tree=tree, trav=trav)
     return arr_ctx, discr, boxgeo
 
 

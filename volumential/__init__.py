@@ -5,9 +5,8 @@ method.
 This module is the package entry point.  It owns
 
 - the re-exported top-level names listed in ``__all__``
-  (:class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`,
-  :class:`~volumential.table_manager.NearFieldInteractionTableManager` and
-  :func:`~volumential.singular_integral_2d.box_quad`),
+  (:class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+  and :class:`~volumential.table_manager.NearFieldInteractionTableManager`),
 - the package version string :data:`volumential_version`,
 - the persistent :data:`code_cache` used by generated :mod:`loopy` kernels, and
 - the process-wide optimization and caching switches
@@ -23,7 +22,6 @@ from types import TracebackType
 from pytools.persistent_dict import WriteOncePersistentDict
 
 from volumential.nearfield_potential_table import NearFieldInteractionTable
-from volumential.singular_integral_2d import box_quad
 from volumential.table_manager import NearFieldInteractionTableManager
 from volumential.version import VERSION_TEXT
 
@@ -38,7 +36,6 @@ __all__ = [
     "CacheMode",
     "NearFieldInteractionTable",
     "NearFieldInteractionTableManager",
-    "box_quad",
     "code_cache",
     "nearfield_potential_table",
     "set_caching_enabled",

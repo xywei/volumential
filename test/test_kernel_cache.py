@@ -7,17 +7,13 @@ and keys the kernels split over host cores on the core count they were split
 for.
 """
 
-import numpy as np
 import pytest
 
 import loopy as lp
-import pymbolic as pmbl
-import pyopencl as cl
 import sumpy
 
 import volumential
-from volumential import expression_eval, kernel_cache
-from volumential.expression_eval import ScalarFieldExpressionEvaluation
+from volumential import kernel_cache
 from volumential.kernel_cache import KernelCacheWrapper
 
 
@@ -68,10 +64,6 @@ class _StubKernel(KernelCacheWrapper):
     def get_optimized_kernel(self, **kwargs):
         self.built.append("get_optimized_kernel")
         return ("optimized kernel", tuple(sorted(kwargs.items())))
-
-
-class _KernelRequestedError(Exception):
-    pass
 
 
 @pytest.fixture
@@ -180,64 +172,26 @@ def test_sumpy_optimization_switch_still_routes_to_get_kernel(
 
 
 def test_split_helper_matches_a_direct_split():
-    evaluator = ScalarFieldExpressionEvaluation(dim=2, expression=pmbl.var("x0"))
+    knl = lp.make_kernel(
+        "{[itgt]: 0 <= itgt < n}",
+        "out[itgt] = x[itgt] + 1.0",
+        lang_version=(2018, 2),
+    )
     expected = lp.split_iname(
-        evaluator.get_kernel(), split_iname="itgt", inner_length=4, inner_tag="g.0"
+        knl, split_iname="itgt", inner_length=4, inner_tag="g.0"
     )
-    assert evaluator.get_optimized_kernel(ncpus=4) == expected
+    assert kernel_cache._split_over_host_cpus(knl, ncpus=4, iname="itgt") == expected
 
 
-def test_scalar_field_eval_cache_key_records_ncpus(code_cache):
-    evaluator = ScalarFieldExpressionEvaluation(
-        dim=2, expression=pmbl.var("x0") * pmbl.var("x1")
-    )
-    evaluator.get_cached_optimized_kernel(ncpus=2)
-    evaluator.get_cached_optimized_kernel(ncpus=3)
+def test_cache_key_records_ncpus(code_cache):
+    stub = _StubKernel()
+    stub.get_cached_optimized_kernel(ncpus=2)
+    stub.get_cached_optimized_kernel(ncpus=3)
 
     key_2, key_3 = code_cache.writes
     assert key_2 != key_3
     assert ("ncpus", 2) in key_2
     assert ("ncpus", 3) in key_3
-
-
-def _stop_and_record(requests):
-    def get_cached_optimized_kernel(**kwargs):
-        requests.append(kwargs)
-        raise _KernelRequestedError
-
-    return get_cached_optimized_kernel
-
-
-def test_scalar_field_eval_call_passes_the_host_core_count(monkeypatch):
-    evaluator = ScalarFieldExpressionEvaluation(dim=2, expression=pmbl.var("x0"))
-    requests = []
-    monkeypatch.setattr(expression_eval, "_host_cpu_count", lambda: 7)
-    monkeypatch.setattr(
-        evaluator, "get_cached_optimized_kernel", _stop_and_record(requests)
-    )
-
-    with pytest.raises(_KernelRequestedError):
-        evaluator(None, np.zeros((2, 4)))
-
-    assert requests == [{"ncpus": 7}]
-
-
-def test_scalar_field_eval_runs_on_device(ctx_factory, code_cache):
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx)
-
-    x0, x1 = pmbl.var("x0"), pmbl.var("x1")
-    evaluator = ScalarFieldExpressionEvaluation(dim=2, expression=x0 * x1 + 1)
-    rng = np.random.default_rng(seed=7)
-    points = rng.uniform(-1.0, 1.0, size=(2, 37))
-
-    values = evaluator(queue, points)
-
-    np.testing.assert_allclose(
-        values, points[0] * points[1] + 1, rtol=1e-14, atol=1e-14
-    )
-    (key,) = code_cache.writes
-    assert ("ncpus", kernel_cache._host_cpu_count()) in key
 
 
 # }}} End host core count in the cache key

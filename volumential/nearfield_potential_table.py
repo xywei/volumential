@@ -336,19 +336,15 @@ class DuffyBuildConfig:
 
     The single object that carries a build's accuracy knobs from the caller to
     :meth:`NearFieldInteractionTable.build_table_via_duffy_radial`: the radial
-    rule and its order, the regular (angular/tensor) order, the mpmath working
-    precision, and the optional auto-tuning of the two orders.  It is frozen,
-    so it can be recorded verbatim in a table's provenance.
+    rule and its order, the regular (angular/tensor) order, and the mpmath
+    working precision. It is frozen, so it can be recorded verbatim in a
+    table's provenance.
     """
 
     radial_rule: str = "tanh-sinh-fast"
     regular_quad_order: object = 20
     radial_quad_order: object = 61
     mp_dps: int = 50
-    auto_tune_orders: bool = False
-    auto_tune_samples: int = 5
-    auto_tune_floor_factor: float = 8.0
-    auto_tune_candidates: object = None
 
 
 @dataclass(frozen=True)
@@ -382,35 +378,8 @@ class SymmetryReductionDiagnostics:
     l2_reconstruction_error: object = None
 
 
-def constant_one(x, y=None, z=None):
-    """The constant function one, broadcast to the shape of *x*."""
-    return np.ones(np.array(x).shape)
-
-
 def _is_auto_quad_order(value):
     return value is None or (isinstance(value, str) and value.strip().lower() == "auto")
-
-
-# {{{ kernel function getters
-
-
-def get_laplace(dim):
-    r"""The free-space Laplace kernel as a plain callable of its components.
-
-    2D only: :math:`-\log r / (2\pi)`, evaluated from the Cartesian
-    components of the displacement so that it can be handed to the table
-    builder as an ordinary Python function.
-    """
-    if dim != 2:
-        raise NotImplementedError(
-            "Kernel function Laplace" + str(dim) + "D not implemented."
-        )
-    else:
-
-        def laplace(x, y):
-            return -0.25 * np.log(np.array(x) ** 2 + np.array(y) ** 2) / np.pi
-
-        return laplace
 
 
 # }}} End kernel function getters
@@ -582,8 +551,6 @@ class NearFieldInteractionTable:
 
         The source box is [0, source_box_extent]^dim
         """
-        if kwargs.get("inverse_droste"):
-            raise ValueError("inverse_droste is unsupported; supply a regularized interior table and call build_kernel_exterior_normalizer_table")
         self.quad_order = quad_order
         self.dim = dim
         self.dtype = dtype
@@ -623,9 +590,6 @@ class NearFieldInteractionTable:
 
         if dim not in (1, 2, 3):
             raise NotImplementedError
-        if dim == 2 and kernel_func is None and sumpy_kernel is None:
-            kernel_func = constant_one
-            kernel_type = "const"
         self.kernel_func = kernel_func
         self.kernel_type = kernel_type
         self.integral_knl = sumpy_kernel
@@ -2312,7 +2276,7 @@ class NearFieldInteractionTable:
             "n_entries": int(n_entries),
         }
 
-    def build_normalizer_table(self, pool=None, pb=None):
+    def build_normalizer_table(self, pb=None):
         """Build mode integrals on ``[0, source_box_extent]**2`` for 2D log-scaled kernels."""
         assert self.dim == 2
         ref_nodes, ref_weights = np.polynomial.legendre.leggauss(self.quad_order)
@@ -2337,18 +2301,11 @@ class NearFieldInteractionTable:
             self.pb.progress(nsteps)
 
     def _resolve_duffy_build_config(self, build_config, queue, kernel_kwargs=None):
-        if build_config.auto_tune_orders or build_config.auto_tune_candidates is not None:
-            raise ValueError(
-                "DuffyBuildConfig auto-tuning (auto_tune_orders / auto_tune_candidates) "
-                "has been removed; pass explicit regular_quad_order and radial_quad_order "
-                "(or 'auto' for dimension-based defaults)."
-            )
         default_reg = 2 if self.dim == 1 else (16 if self.dim == 3 else 20)
         default_rad = 41 if self.dim == 1 else 61
         reg = default_reg if _is_auto_quad_order(build_config.regular_quad_order) else int(build_config.regular_quad_order)
         rad = default_rad if _is_auto_quad_order(build_config.radial_quad_order) else int(build_config.radial_quad_order)
         self.last_duffy_order_selection = {
-            "auto_tuned": False,
             "selected_regular_quad_order": reg,
             "selected_radial_quad_order": rad,
         }
@@ -2435,31 +2392,19 @@ class NearFieldInteractionTable:
         queue=None,
         cl_ctx=None,
         build_config=None,
-        auto_tune_orders=False,
-        auto_tune_samples=5,
-        auto_tune_floor_factor=8.0,
-        auto_tune_candidates=None,
         **kwargs,
     ):
         """Populate this table via batched or scalar Duffy-radial quadrature."""
         _require_integrable_duffy_kernel(self.integral_knl)
-        legacy_deg_theta = kwargs.get("deg_theta")
         if build_config is None:
             build_config = DuffyBuildConfig(
                 radial_rule=radial_rule,
-                regular_quad_order=legacy_deg_theta if legacy_deg_theta is not None else regular_quad_order,
+                regular_quad_order=regular_quad_order,
                 radial_quad_order=radial_quad_order,
                 mp_dps=mp_dps,
-                auto_tune_orders=auto_tune_orders,
-                auto_tune_samples=auto_tune_samples,
-                auto_tune_floor_factor=auto_tune_floor_factor,
-                auto_tune_candidates=auto_tune_candidates,
             )
-        else:
-            if not isinstance(build_config, DuffyBuildConfig):
-                raise TypeError("build_config must be a DuffyBuildConfig")
-            if legacy_deg_theta is not None:
-                build_config = dataclass_replace(build_config, regular_quad_order=legacy_deg_theta)
+        elif not isinstance(build_config, DuffyBuildConfig):
+            raise TypeError("build_config must be a DuffyBuildConfig")
 
         if queue is not None and cl_ctx is not None and getattr(queue, "context", cl_ctx) != cl_ctx:
             raise ValueError("queue context does not match cl_ctx")
@@ -2582,8 +2527,6 @@ class NearFieldInteractionTable:
         recorded on the table as ``build_routing`` and
         ``build_fallback_reason``.
         """
-        if kwargs.get("inverse_droste"):
-            raise ValueError("inverse_droste is unsupported by the Duffy builder")
         logger.info("[duffy] build_table invoked")
         self.build_table_via_duffy_radial(
             queue=queue,

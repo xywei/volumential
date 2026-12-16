@@ -310,12 +310,39 @@ def test_kernel_lookup_and_helpers(tmp_path):
         TableRequest.from_args(0, "Constant", 1)
 
 
-def test_removed_legacy_kwargs_fail_loudly(tmp_path):
-    db = tmp_path / "legacy.sqlite"
+def test_legacy_auto_tune_build_config_json_compat(tmp_path):
+    """Legacy SQLite rows storing removed auto_tune_* keys remain readable and recomputable."""
+    import json
+
+    db = tmp_path / "legacy_cfg.sqlite"
+    cfg = _fast_cfg()
     with NearFieldInteractionTableManager(str(db), progress_bar=False) as mgr:
-        with pytest.raises(TypeError, match="compute_method"):
-            mgr.get_table(2, "Laplace", 2, compute_method="DrosteSum")
-        with pytest.raises(TypeError, match="knl_func"):
-            mgr.get_table(2, "Laplace", 2, knl_func=lambda x, y: 1.0)
-        with pytest.raises(TypeError, match="DuffyBuildConfig"):
-            mgr.get_table(2, "Laplace", 2, radial_rule="tanh-sinh-fast")
+        mgr.get_table(2, "Laplace", 2, build_config=cfg)
+        row = mgr.datafile.execute(
+            "SELECT value_text FROM nearfield_cache_kwargs WHERE key='build_config_json'"
+        ).fetchone()
+        assert row is not None
+        legacy_cfg = json.loads(row[0])
+        legacy_cfg.update(
+            {
+                "auto_tune": False,
+                "auto_tune_tol": 1e-12,
+                "auto_tune_max_regular_order": 32,
+                "auto_tune_max_radial_order": 81,
+            }
+        )
+        mgr.datafile.execute(
+            "UPDATE nearfield_cache_kwargs SET value_text=? WHERE key='build_config_json'",
+            (json.dumps(legacy_cfg, sort_keys=True, separators=(",", ":")),),
+        )
+        mgr.datafile.commit()
+
+        # Read-only lookup with matching current DuffyBuildConfig succeeds
+        loaded = mgr.load_saved_table(2, "Laplace", 2, build_config=cfg)
+        assert loaded is not None
+
+        # _kwargs_with_cached_build_config preserves stored quad orders on force_recompute
+        req = TableRequest.from_args(2, "Laplace", 2, 0)
+        resolved = mgr._kwargs_with_cached_build_config(req, {})
+        assert resolved.get("build_config") == cfg
+

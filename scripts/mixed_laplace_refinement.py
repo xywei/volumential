@@ -13,7 +13,7 @@ from numpy.polynomial import Polynomial
 from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
 from volumential import meshgen
-from volumential.expansion_wrangler_fpnd import (
+from volumential.wranglers import (
     FPNDFMMLibExpansionWrangler, FPNDFMMLibTreeIndependentDataForWrangler,
     FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler,
 )

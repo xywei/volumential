@@ -169,7 +169,7 @@ def _run_case(
     from sumpy.kernel import HelmholtzKernel
     from sumpy.point_calculus import CalculusPatch
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )

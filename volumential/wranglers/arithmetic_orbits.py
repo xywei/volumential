@@ -12,8 +12,7 @@ reconstruction metadata the List 1 evaluator consumes.
 import numpy as np
 
 # The helpers are imported, not redefined: this module carried a copy of them
-# until the copies were merged into volumential.orbit_arithmetic.  The names
-# stay importable from here, and from volumential.expansion_wrangler_fpnd.
+# until the copies were merged into volumential.orbit_arithmetic.
 from volumential.orbit_arithmetic import (  # noqa: F401
     _canonical_case_from_axis_descriptors,
     _case_arithmetic_axis_descriptors,

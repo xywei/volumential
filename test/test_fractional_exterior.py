@@ -31,9 +31,7 @@ def test_exterior_against_face_quadrature(dim, s):
     assert config.on_box([3*x], 3)[0] == pytest.approx(expected*3**(-2*s), rel=1e-11)
 
 
-def test_legacy_inverse_request_and_invalid_order():
-    with pytest.raises(ValueError, match="inverse_droste"):
-        NearFieldInteractionTable(1, inverse_droste=True)
+def test_invalid_order_and_boundary_point():
     for s in (0., 1., np.nan):
         with pytest.raises(ValueError, match="fractional order"):
             FractionalLaplacianExterior(s)

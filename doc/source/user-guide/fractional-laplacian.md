@@ -62,9 +62,8 @@ table.build_kernel_exterior_normalizer_table(
 
 This routine supports interior targets in 1D, 2D, and 3D and incorporates the
 source-box extent in its normalization. The weakly singular Duffy builder does
-not construct hypersingular finite-part interior entries (`inverse_droste=True`
-raises explicitly), and inverse evaluation with `potential_kind=2` validates
-the exterior array before upload.
+not construct hypersingular finite-part interior entries, and inverse
+evaluation with `potential_kind=2` validates the exterior array before upload.
 
 ## Related
 

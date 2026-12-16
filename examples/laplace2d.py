@@ -45,11 +45,8 @@ from functools import partial
 
 import numpy as np
 
-import pymbolic as pmbl
 import pyopencl as cl
 import pyopencl.array  # noqa: F401
-
-from volumential.tools import ScalarFieldExpressionEvaluation as Eval
 
 
 #: Fixed rendering settings for the gallery figures. Together with omitting the
@@ -263,16 +260,13 @@ def main():
 
     alpha = 160
 
-    x = pmbl.var("x")
-    y = pmbl.var("y")
-    expp = pmbl.var("exp")
+    def eval_source(points):
+        norm2 = points[0] ** 2 + points[1] ** 2
+        return -(4 * alpha**2 * norm2 - 4 * alpha) * np.exp(-alpha * norm2)
 
-    norm2 = x**2 + y**2
-    source_expr = -(4 * alpha**2 * norm2 - 4 * alpha) * expp(-alpha * norm2)
-    solu_expr = expp(-alpha * norm2)
-
-    logger.info("Source expr: " + str(source_expr))
-    logger.info("Solu expr: " + str(solu_expr))
+    def eval_solution(points):
+        norm2 = points[0] ** 2 + points[1] ** 2
+        return np.exp(-alpha * norm2)
 
     # bounding box
     a = -0.5
@@ -281,14 +275,9 @@ def main():
     ctx = cl.create_some_context()
     queue = cl.CommandQueue(ctx)
 
-    source_eval = Eval(dim, source_expr, [x, y])
-
     # {{{ generate quad points
 
     import volumential.meshgen as mg
-
-    # Show meshgen info
-    mg.greet()
 
     mesh = mg.MeshGen2D(q_order, n_levels, a, b, queue=queue)
     mesh.print_info()
@@ -313,7 +302,7 @@ def main():
 
     # {{{ discretize the source field
 
-    source_vals = cl.array.to_device(queue, source_eval(queue, q_points_host))
+    source_vals = cl.array.to_device(queue, eval_source(q_points_host))
 
     # particle_weigt = source_val * q_weight
 
@@ -399,7 +388,7 @@ def main():
 
     exclude_self = True
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -469,11 +458,9 @@ def main():
 
     # print(pot)
 
-    solu_eval = Eval(dim, solu_expr, [x, y])
-
     x = q_points[0].get()
     y = q_points[1].get()
-    ze = solu_eval(queue, np.array([x, y]))
+    ze = eval_solution(np.array([x, y]))
     zs = pot.get()
 
     print_error = True

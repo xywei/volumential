@@ -11,7 +11,7 @@ from sumpy.expansion.local import VolumeTaylorLocalExpansion
 from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansion
 
 from volumential import meshgen
-from volumential.expansion_wrangler_fpnd import (
+from volumential.wranglers import (
     FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler,
 )
 from volumential.fractional import fractional_cell_constant_table

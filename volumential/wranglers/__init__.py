@@ -20,9 +20,6 @@ reconstruction used to keep reduced tables small
 (:mod:`~volumential.wranglers.arithmetic_orbits`), the upsampled List 4 sources of
 the far field (:mod:`~volumential.wranglers.list4_upsampling`), and assorted
 device-array, kernel-introspection and layout-validation helpers.
-
-:mod:`volumential.expansion_wrangler_fpnd` remains importable and re-exports
-every name this package defines.
 """
 
 from volumential.wranglers.device_arrays import inverse_id_map, level_to_rscale

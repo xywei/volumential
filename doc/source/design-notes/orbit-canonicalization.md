@@ -1,10 +1,9 @@
 # ORBIT canonicalization
 
-*Implemented in {mod}`volumential.list1_symmetry` and
-{mod}`volumential.orbit_arithmetic`, which holds the only host copy of the
-arithmetic index maps; {mod}`volumential.wranglers.arithmetic_orbits` builds the
-List 1 reconstruction metadata from them. The storage format and the runtime
-consumers (CPU tiled GEMM and GPU CSR) are documented in
+*Implemented in {mod}`volumential.orbit_arithmetic`, which holds the only host
+copy of the arithmetic index maps; {mod}`volumential.wranglers.arithmetic_orbits`
+builds the List 1 reconstruction metadata from them. The storage format and the
+runtime consumers (CPU tiled GEMM and GPU CSR) are documented in
 {doc}`../user-guide/nearfield_symmetry`; this page is about why the scheme has
 the shape it has.*
 
@@ -27,7 +26,7 @@ kernel and the box geometry share symmetries. Reflecting a case vector across
 an axis, or permuting two axes, maps one entry onto another entry of the same
 table up to a sign.
 
-{mod}`volumential.list1_symmetry` discovers which operations are available:
+{mod}`volumential.orbit_arithmetic` determines which operations are available:
 they depend on the dimension and on the symmetry properties of the kernel, so a
 scalar Laplace table in 3D admits the full hyperoctahedral group while an
 axis-differentiated kernel admits only the subgroup that preserves the
@@ -105,8 +104,7 @@ Loopy evaluation paths:
 
 - Storage format, reconstruction modes and GPU scheduling:
   {doc}`../user-guide/nearfield_symmetry`.
-- Symmetry discovery: {mod}`volumential.list1_symmetry`.
 - Case enumeration: {mod}`volumential.list1_gallery`.
-- Arithmetic addressing: {mod}`volumential.orbit_arithmetic`.
+- Symmetry and arithmetic addressing: {mod}`volumential.orbit_arithmetic`.
 - What a measurement of the symmetry-reduction counts has to record:
   {doc}`../benchmarks/index`.

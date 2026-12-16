@@ -29,8 +29,6 @@ Module map
   tensor-product Gauss-Legendre volume quadrature nodes.
 * :mod:`volumential.tree_interactive_build` — adaptive tree refinement,
   coarsening, and 2:1 level restriction.
-* :mod:`volumential.geometry` — bounding boxes, quadrature-node geometry
-  objects, and :mod:`boxtree` traversals passed to wranglers.
 * :mod:`volumential.lagrange` — 1D barycentric Lagrange weights and
   interpolation helpers.
 
@@ -47,8 +45,6 @@ Module map
   domain densities onto a bounding box mesh.
 * :mod:`volumential.gaussian` — smooth Gaussian test densities and exact
   reference potentials.
-* :mod:`volumential.symbolic` — symbolic expressions and kernel/density
-  evaluators.
 
 4. Near-field tabulation, symmetry, and caching
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -61,8 +57,6 @@ Module map
   kernel expansion (RKE) table assembly with unit-box caching and certificates.
 * :mod:`volumential.windowed_entry` — windowed singular-channel quadrature and
   Chebyshev/Olver radial evaluators used by RKE table assembly.
-* :mod:`volumential.list1_symmetry` — hyperoctahedral symmetry group discovery
-  and signed kernel parity detection.
 * :mod:`volumential.orbit_arithmetic` — vectorized group-action orbit
   canonicalization and compact symmetry-code arithmetic.
 * :mod:`volumential.list1_gallery` — enumeration of 2:1 balanced List 1
@@ -77,8 +71,7 @@ Module map
   driver orchestrating near-field and far-field stages.
 * :mod:`volumential.expansion_wrangler_interface` — abstract wrangler interface
   driven by the volume FMM.
-* :mod:`volumential.wranglers` — modular ``fpnd`` wrangler implementation
-  (re-exported unchanged by :mod:`volumential.expansion_wrangler_fpnd`):
+* :mod:`volumential.wranglers` — modular ``fpnd`` wrangler implementation:
 
   * :mod:`volumential.wranglers.sumpy_backend` — :mod:`sumpy` far-field
     backend.
@@ -111,10 +104,9 @@ Module map
     :mod:`volumential.wranglers.nearfield_cache`, and
     :mod:`volumential.wranglers.table_data` — runtime table loading, symmetry
     metadata, and per-queue caching.
-  * :mod:`volumential.wranglers.barycentric`,
-    :mod:`volumential.wranglers.box_layout`,
+  * :mod:`volumential.wranglers.box_layout`,
     :mod:`volumential.wranglers.device_arrays`, and
-    :mod:`volumential.wranglers.timing` — barycentric helpers, box-node layout,
+    :mod:`volumential.wranglers.timing` — box-node layout,
     OpenCL buffer helpers, and stage timing.
 
 * :mod:`volumential.list1` — OpenCL CSR List 1 interaction kernels.
@@ -155,9 +147,7 @@ Module map
 7. Support utilities
 ^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential.tools` — host utilities and re-exports.
 * :mod:`volumential.kernel_cache` — :mod:`loopy` kernel disk/memory cache.
-* :mod:`volumential.expression_eval` — scalar-field expression evaluator.
 
 Indices
 -------

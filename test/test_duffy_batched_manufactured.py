@@ -52,7 +52,7 @@ class _HelmholtzPlaneWaveKernel(ExpressionKernel):
 def test_duffy_batched_constant_kernel_matches_exact_volume(fp64_queue, dim):
     table = build_duffy_table(
         fp64_queue, dim=dim, q_order=1, output_kernel=ConstantKernel(dim),
-        kernel_func=npt.constant_one, kernel_type="const",
+        kernel_func=lambda *coords: np.ones(np.shape(coords[0])), kernel_type="const",
     )
     exact = table.source_box_extent**dim
     for case_id in range(table.n_cases):

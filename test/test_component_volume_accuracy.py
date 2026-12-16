@@ -10,7 +10,7 @@ from sumpy.expansion import DefaultExpansionFactory
 from _opencl_test_utils import create_table_build_queue_or_skip
 from test_component_validation_matrix import CASES, cube_rule, kernel_and_reference
 from volumential import meshgen as mg
-from volumential.expansion_wrangler_fpnd import (
+from volumential.wranglers import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )

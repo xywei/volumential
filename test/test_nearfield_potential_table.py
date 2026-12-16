@@ -212,9 +212,6 @@ def test_runtime_n_nodes_reuses_single_compiled_duffy_program(ctx_factory):
     full2 = t2.reconstruct_full_table_from_symmetry()
     assert not np.allclose(full1, full2, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(full1, full2, rtol=1e-4, atol=1e-6)
-    # Verify legacy auto_tune_orders is loudly rejected
-    with pytest.raises(ValueError, match="auto-tuning"):
-        t1.build_table(queue=queue, build_config=DuffyBuildConfig(auto_tune_orders=True))
 
 
 def test_duffy_no_fallback_env_turns_batched_error_into_runtime_error(monkeypatch):

@@ -496,7 +496,7 @@ def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -545,7 +545,7 @@ def test_list4_far_field_integrates_the_interpolant(fp64_queue, backend, dim, q_
         pytest.importorskip("pyfmmlib")
         from sumpy.kernel import LaplaceKernel
 
-        from volumential.expansion_wrangler_fpnd import (
+        from volumential.wranglers import (
             FPNDFMMLibExpansionWrangler,
             FPNDFMMLibTreeIndependentDataForWrangler,
         )
@@ -590,7 +590,7 @@ def test_uniform_tree_takes_the_point_quadrature_path(fp64_queue):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )

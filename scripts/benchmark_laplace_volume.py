@@ -17,7 +17,7 @@ import pyopencl as cl
 from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import LaplaceKernel
 
-from volumential.expansion_wrangler_fpnd import FPNDTreeIndependentDataForWrangler
+from volumential.wranglers import FPNDTreeIndependentDataForWrangler
 from volumential.nearfield_potential_table import DuffyBuildConfig
 from volumential.table_manager import NearFieldInteractionTableManager
 

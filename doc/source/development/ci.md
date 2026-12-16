@@ -170,7 +170,7 @@ Every new documentation dependency goes into the `doc` extra of
 `pyproject.toml`. Both jobs that build this site — `Documentation` in `CI` and
 `Build` in `Docs Pages` — install `.[test,doc]`, so anything in the base
 dependencies, the `test` extra or the `doc` extra is installed for them; only
-an extra that neither selects (`fmmlib` and `gmsh_support`, for instance) is
+an extra that neither selects (`fmmlib`, for instance) is
 missing.
 The `doc` extra is where a documentation dependency belongs regardless, because
 it is what `uv sync --extra test --extra doc` gives a contributor locally.

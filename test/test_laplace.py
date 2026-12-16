@@ -10,8 +10,6 @@ import numpy as np
 
 from sumpy.point_calculus import CalculusPatch
 
-import volumential.nearfield_potential_table as npt
-
 
 logger = logging.getLogger(__name__)
 
@@ -60,15 +58,15 @@ def test_patch_laplace():
 
 def direct_quad(source_func, target_point):
 
-    knl_func = npt.get_laplace(dim)
-
     def integrand(x, y):
-        return source_func(x, y) * knl_func(target_point[0] - x, target_point[1] - y)
+        dx = target_point[0] - x
+        dy = target_point[1] - y
+        return source_func(x, y) * (-0.25 * np.log(dx**2 + dy**2) / np.pi)
 
     import volumential.singular_integral_2d as squad
 
     integral, _error = squad.box_quad(
-        func=integrand, a=0, b=1, c=0, d=1, singular_point=target_point, maxiter=1000
+        func=integrand, a=0, b=1, c=0, d=1, singular_point=target_point
     )
 
     return integral

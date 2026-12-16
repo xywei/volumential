@@ -23,7 +23,7 @@ from volumential.dmk import (
     make_volume_dmk_solver,
     select_dmk_parameters,
 )
-from volumential.expansion_wrangler_fpnd import (
+from volumential.wranglers import (
     FPNDSumpyExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )

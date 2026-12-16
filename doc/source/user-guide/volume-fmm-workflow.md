@@ -57,10 +57,9 @@ the domain does not force a uniform tree everywhere.
 source and compares the result with a uniform tree with at least as many
 leaves ({ref}`laplace2d-adaptive-example`).
 
-{mod}`volumential.geometry` assembles the objects the wranglers actually
-consume: `BoundingBoxFactory` for the root box,
-`BoxFMMGeometryFactory` for the repeated build, and the resulting
-`BoxFMMGeometryData` (nodes, weights, tree, traversal).
+{func}`volumential.meshgen.build_geometry_info` assembles the objects the
+wranglers actually consume from a box mesh: quadrature nodes, quadrature
+weights, particle tree, and FMM traversal.
 
 ### 2. A tree and a traversal
 
@@ -114,10 +113,9 @@ file is worth keeping. How a build is routed, and how to tell after
 the fact which path produced a cached table, is
 {doc}`table-build-routing`.
 
-The table is stored symmetry-reduced. {mod}`volumential.list1_symmetry`
-discovers the symmetry operations the kernel and dimension admit,
-{mod}`volumential.orbit_arithmetic` canonicalizes entries under them, and only
-canonical entries are stored;
+The table is stored symmetry-reduced. {mod}`volumential.orbit_arithmetic`
+discovers the symmetry operations the kernel and dimension admit and
+canonicalizes entries under them so that only canonical entries are stored;
 {mod}`volumential.list1_gallery` enumerates the cases. See
 {doc}`nearfield_symmetry` for the storage format and the runtime
 reconstruction, and {doc}`../design-notes/orbit-canonicalization` for why the
@@ -155,14 +153,6 @@ Both share the near-field machinery: table marshalling
 canonical-orbit evaluator ({mod}`volumential.wranglers.list1_gemm`, selected
 via `list1_backend="auto"` on both CPU and GPU devices), and the general scalar
 OpenCL CSR evaluator in {mod}`volumential.list1` (`NearFieldFromCSR`).
-
-`volumential.expansion_wrangler_fpnd` is a compatibility shim: every name that
-*was* importable from it before the split is re-exported and refers to the same
-object, so the historical import path keeps working. It is not a mirror of the
-current package — names added since, the mixins
-`FMMLibBatchedStagesMixin` and
-`NearFieldPayloadCacheMixin` among them, exist only in
-{mod}`volumential.wranglers`. New code should import from there.
 
 ### 5. Drive it
 
@@ -247,12 +237,11 @@ $O(N)$: the geometry lookup is a very small fraction of the runtime.
 
 ## Sources
 
-The density does not have to arrive as an array.
+A source density can be supplied directly as an array evaluated at the
+quadrature nodes (transfer host NumPy arrays to the device with
+`cl.array.to_device(queue, values)` when using the Sumpy wrangler), or
+constructed with the built-in helpers:
 
-- {mod}`volumential.symbolic` and
-  `volumential.tools.ScalarFieldExpressionEvaluation` evaluate a
-  {mod}`pymbolic` expression at the quadrature nodes on device. This is what
-  the examples use.
 - {mod}`volumential.gaussian` supplies Gaussian fixtures with closed-form
   potentials, which is what most accuracy checks measure against.
 - {mod}`volumential.function_extension` continues a density given on a *curved*

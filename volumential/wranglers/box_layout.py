@@ -6,8 +6,6 @@ carries exactly one box-local quadrature rule; these helpers check that and
 build the box-local particle index map.
 """
 
-import sys
-
 import numpy as np
 
 import pyopencl as cl
@@ -98,25 +96,6 @@ def _array_layout_cache_token(ary, queue=None) -> tuple:
     return ("py", id(ary))
 
 
-_LEGACY_MODULE = "volumential.expansion_wrangler_fpnd"
-
-
-def _active_layout_validator():
-    """Return the validator to call, honoring the legacy module's binding.
-
-    :mod:`volumential.expansion_wrangler_fpnd` re-exports
-    :func:`_validate_table_box_particle_layout`, and callers (tests included)
-    replace the attribute *there* to observe or stub validation.  Looking the
-    name up through that module keeps those replacements effective now that the
-    two functions no longer share a module namespace.
-    """
-    legacy = sys.modules.get(_LEGACY_MODULE)
-    return getattr(
-        legacy, "_validate_table_box_particle_layout",
-        _validate_table_box_particle_layout,
-    )
-
-
 def _validate_table_box_particle_layout_cached(
     queue,
     tree,
@@ -130,10 +109,8 @@ def _validate_table_box_particle_layout_cached(
     *validation_cache* is a mutable set owned by the caller; pass ``None`` to
     validate unconditionally.
     """
-    validate = _active_layout_validator()
-
     if validation_cache is None:
-        validate(
+        _validate_table_box_particle_layout(
             queue,
             tree,
             target_boxes,
@@ -150,7 +127,7 @@ def _validate_table_box_particle_layout_cached(
     if cache_key in validation_cache:
         return
 
-    validate(
+    _validate_table_box_particle_layout(
         queue,
         tree,
         target_boxes,

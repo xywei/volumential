@@ -3,7 +3,7 @@
 
 The List 4 upsampling rule and the basis L1 norms of the RKE table assembly
 used to evaluate Lagrange basis polynomials with their own product formula.
-They now call :func:`volumential.wranglers.barycentric._barycentric_interp_matrix`
+They now call :func:`volumential.lagrange.evaluate_lagrange_basis_1d_all`
 and :func:`volumential.lagrange.evaluate_lagrange_basis_1d`.  These tests hold
 both against the product formula they replaced, to 1e-13 relative, for
 orders 1 to 8.

@@ -18,9 +18,7 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
     ``KERNEL_VERSION`` carries this fingerprint, and it is in the cache key
     ``KernelCacheWrapper`` reuses generated kernels under. A
     module that defines generated-kernel code but is not hashed would let an
-    upgrade serve a stale binary under an unchanged key. ``tools.py`` and
-    ``expansion_wrangler_fpnd.py`` are now re-export shims, so hashing them
-    is not enough on its own.
+    upgrade serve a stale binary under an unchanged key.
     """
     import shutil
     import tempfile
@@ -30,10 +28,11 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
 
     generated_kernel_modules = [
         "kernel_cache.py",
-        "expression_eval.py",
         "volume_fmm.py",
         "list1.py",
         "nearfield_potential_table.py",
+        "interpolation.py",
+        "dmk/loopy_kernels.py",
     ]
     generated_kernel_modules += sorted(
         f"wranglers/{path.name}"

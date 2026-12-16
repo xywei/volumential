@@ -1777,9 +1777,6 @@ doc = [
 fmmlib = [
     { name = "pyfmmlib" },
 ]
-gmsh-support = [
-    { name = "gmsh-interop" },
-]
 test = [
     { name = "filelock" },
     { name = "gmsh-interop" },
@@ -1791,7 +1788,6 @@ requires-dist = [
     { name = "arraycontext", git = "https://github.com/inducer/arraycontext.git?rev=4ed685da024473266b2a635b350615e36c3ce176" },
     { name = "boxtree", git = "https://github.com/inducer/boxtree.git?rev=82a86d8c0701cd1aa4c1596365ad4206a212c5d2" },
     { name = "filelock", marker = "extra == 'test'" },
-    { name = "gmsh-interop", marker = "extra == 'gmsh-support'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
     { name = "gmsh-interop", marker = "extra == 'test'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
     { name = "interrogate", marker = "extra == 'doc'" },
     { name = "loopty", specifier = ">=0.7.1" },
@@ -1817,7 +1813,7 @@ requires-dist = [
     { name = "sphinxext-opengraph", marker = "extra == 'doc'" },
     { name = "sumpy", git = "https://github.com/inducer/sumpy.git?rev=019e780a31113af35a823e0178e032b4d70ebdbc" },
 ]
-provides-extras = ["benchmark", "fmmlib", "gmsh-support", "test", "doc"]
+provides-extras = ["benchmark", "fmmlib", "test", "doc"]
 
 [[package]]
 name = "watchfiles"

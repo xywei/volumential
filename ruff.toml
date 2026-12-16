@@ -20,7 +20,7 @@
 # records the intended style for a future coordinated reformat.
 
 line-length = 85
-target-version = "py311"
+target-version = "py312"
 
 extend-exclude = [
     ".venv",
@@ -128,11 +128,9 @@ line-ending = "lf"
 "volumential/__init__.py" = ["PLW0603"]
 "volumential/function_extension.py" = ["E501", "I001"]
 "volumential/gaussian.py" = ["E501"]
-"volumential/geometry.py" = ["E501", "I001"]
 "volumential/interpolation.py" = ["E501", "I001"]
 "volumential/lagrange.py" = ["E501"]
 "volumential/list1.py" = ["E501"]
-"volumential/list1_symmetry.py" = ["E501"]
 "volumential/meshgen.py" = ["E501", "I001"]
 "volumential/nearfield_potential_table.py" = [
     "B010", "B905", "C408", "E501", "I001", "RUF005", "RUF046", "RUF059",

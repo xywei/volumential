@@ -868,26 +868,28 @@ class NearFieldInteractionTableManager:
             source_box_level=table_request.source_box_level,
         )
 
-    @staticmethod
-    def _validate_request_kwargs(kwargs, where):
-        if kwargs.get("inverse_droste"):
-            raise ValueError(f"inverse_droste is unsupported ({where})")
-        for removed, msg in (
-            ("compute_method", "compute_method has been removed; DuffyRadial is always used"),
-            ("knl_func", "knl_func has been removed; pass sumpy_knl instead"),
-        ):
-            if removed in kwargs:
-                raise TypeError(f"{msg} ({where})")
-        removed_knobs = {
-            "radial_rule", "regular_quad_order", "radial_quad_order",
-            "deg_theta", "mp_dps", "auto_tune_orders", "auto_tune_samples",
-            "auto_tune_floor_factor", "auto_tune_candidates",
-        } & set(kwargs)
-        if removed_knobs:
-            raise TypeError(
-                "pass DuffyBuildConfig via build_config instead of top-level "
-                f"knobs {sorted(removed_knobs)} ({where})"
-            )
+    _LEGACY_REMOVED_BUILD_CONFIG_KEYS = frozenset(
+        {
+            "auto_tune",
+            "auto_tune_tol",
+            "auto_tune_max_regular_order",
+            "auto_tune_max_radial_order",
+        }
+    )
+
+    @classmethod
+    def _decode_build_config(cls, cfg_json):
+        if not cfg_json:
+            return None
+        decoded = json.loads(cfg_json)
+        if not isinstance(decoded, dict):
+            raise TypeError("stored build_config_json must decode to a dict")
+        filtered = {
+            k: v
+            for k, v in decoded.items()
+            if k not in cls._LEGACY_REMOVED_BUILD_CONFIG_KEYS
+        }
+        return DuffyBuildConfig(**filtered)
 
     @staticmethod
     def _build_config_json(kwargs):
@@ -919,9 +921,10 @@ class NearFieldInteractionTableManager:
         if not cfg_json:
             return kwargs
         try:
-            decoded = json.loads(cfg_json)
-            cfg = DuffyBuildConfig(**decoded)
+            cfg = self._decode_build_config(cfg_json)
         except Exception:
+            return kwargs
+        if cfg is None:
             return kwargs
         updated = dict(kwargs)
         updated["build_config"] = cfg
@@ -1130,7 +1133,6 @@ class NearFieldInteractionTableManager:
         """Fetch or build the table identified by *table_request*."""
         t0 = time.perf_counter()
         request_kwargs = dict(kwargs)
-        self._validate_request_kwargs(request_kwargs, "get_table_from_request")
         req = self._coerce_table_request(table_request)
         is_recomputed = False
 
@@ -1174,7 +1176,6 @@ class NearFieldInteractionTableManager:
     def load_saved_table_from_request(self, table_request, **kwargs):
         """Load an existing cached table identified by *table_request*."""
         request_kwargs = dict(kwargs)
-        self._validate_request_kwargs(request_kwargs, "load_saved_table_from_request")
         return self._load_saved_table_for_request(
             self._coerce_table_request(table_request), **request_kwargs
         )
@@ -1193,9 +1194,6 @@ class NearFieldInteractionTableManager:
     ):
         """Build and cache the table identified by *table_request*."""
         request_kwargs = dict(kwargs)
-        self._validate_request_kwargs(
-            request_kwargs, "compute_and_update_table_for_request"
-        )
         return self._compute_and_update_table_for_request(
             self._coerce_table_request(table_request),
             cl_ctx=cl_ctx,
@@ -1373,8 +1371,20 @@ class NearFieldInteractionTableManager:
             raise KeyError("cached symmetry_source_direction mismatch")
 
         req_cfg_json = self._build_config_json(kwargs)
-        if req_cfg_json is not None and loaded_kwargs.get("build_config_json") != req_cfg_json:
-            raise KeyError("cached build_config mismatch")
+        if req_cfg_json is not None:
+            loaded_cfg_json = loaded_kwargs.get("build_config_json")
+            if loaded_cfg_json != req_cfg_json:
+                try:
+                    loaded_cfg = self._decode_build_config(loaded_cfg_json)
+                    normalized_loaded = (
+                        self._build_config_json({"build_config": loaded_cfg})
+                        if loaded_cfg is not None
+                        else None
+                    )
+                except Exception:
+                    normalized_loaded = None
+                if normalized_loaded != req_cfg_json:
+                    raise KeyError("cached build_config mismatch")
 
         for pname, pvalue in self._extract_kernel_parameter_values(
             kernel_bundle.sumpy_kernel, kwargs
@@ -1500,7 +1510,6 @@ class NearFieldInteractionTableManager:
         """
         if self._read_only:
             raise RuntimeError("register_external_table is not supported in read-only mode")
-        self._validate_request_kwargs(kwargs, "register_external_table")
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
 
         if not isinstance(table, NearFieldInteractionTable):

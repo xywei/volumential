@@ -13,7 +13,7 @@ from pytools.obj_array import new_1d
 from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import LaplaceKernel
 
-from volumential.expansion_wrangler_fpnd import FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler
+from volumential.wranglers import FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler
 from volumential.volume_fmm import drive_volume_fmm
 
 

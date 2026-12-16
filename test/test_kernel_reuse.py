@@ -68,7 +68,7 @@ def _laplace_2d_list1_setup(queue, shared_table_cache, backend):
     if backend == "sumpy":
         from sumpy.expansion import DefaultExpansionFactory
 
-        from volumential.expansion_wrangler_fpnd import (
+        from volumential.wranglers import (
             FPNDExpansionWrangler,
             FPNDTreeIndependentDataForWrangler,
         )
@@ -84,7 +84,7 @@ def _laplace_2d_list1_setup(queue, shared_table_cache, backend):
         )
     else:
         pytest.importorskip("pyfmmlib")
-        from volumential.expansion_wrangler_fpnd import (
+        from volumential.wranglers import (
             FPNDFMMLibExpansionWrangler,
             FPNDFMMLibTreeIndependentDataForWrangler,
         )

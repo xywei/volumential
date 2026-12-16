@@ -31,7 +31,7 @@ import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
 
 import volumential.meshgen as mg
-from volumential.expansion_wrangler_fpnd import (
+from volumential.wranglers import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
