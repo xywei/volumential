@@ -2,58 +2,14 @@
 """Generated kernels are reused across calls instead of rebuilt per call."""
 
 from functools import partial
-from types import SimpleNamespace
 
 import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
 import pytest
-from pytools import memoize_method
 from sumpy.kernel import HelmholtzKernel, LaplaceKernel
 
 import volumential.nearfield_potential_table as npt
-from volumential.list1 import NearFieldFromCSR
-from volumential.wranglers.list1_evaluators import (
-    LIST1_EVALUATOR_CACHE_MAX,
-    get_list1_evaluator,
-    list1_evaluator_key,
-)
-
-
-def test_list1_evaluator_key_and_lru_cache():
-    shapes = {"n_tables": 1, "n_q_points": 4, "n_table_entries": 10, "n_cases": 9}
-    key = lambda **ov: list1_evaluator_key(  # noqa: E731
-        NearFieldFromCSR, **{**dict(out_kernel=LaplaceKernel(2), table_data_shapes=dict(shapes), potential_kind=1, extra_kwargs={}), **ov}
-    )
-    assert key() == key() and hash(key()) == hash(key())
-    different = [
-        key(out_kernel=LaplaceKernel(3)), key(potential_kind=2),
-        key(table_data_shapes={**shapes, "n_table_entries": 11}),
-        key(table_data_shapes={**shapes, "n_cases": 8}),
-        key(table_data_shapes={**shapes, "reconstruction_kind": "signed-arithmetic-orbit"}),
-        key(extra_kwargs={"case_encoding_warn_tol": 1e-3}),
-        key(extra_kwargs={"list1_target_batch_size": 2}),
-        key(extra_kwargs={"infer_kernel_scaling": False}),
-    ]
-    assert len({key(), *different}) == 1 + len(different)
-    assert key(extra_kwargs={"case_encoding_bias": 1}) != key(extra_kwargs={"case_encoding_bias": 1.0})
-
-    wr = SimpleNamespace()
-    shapes2 = {"n_tables": 2, "n_q_points": 4, "n_table_entries": 10}
-    get = lambda **kw: get_list1_evaluator(wr, LaplaceKernel(2), dict(shapes2), potential_kind=1, extra_kwargs=kw)  # noqa: E731
-    first = get()
-    assert get() is first and get(case_encoding_warn_tol=1e-3) is not first and get() is first
-    for size in range(2, LIST1_EVALUATOR_CACHE_MAX + 2):
-        get(list1_target_batch_size=size)
-    assert len(wr._list1_evaluators) == LIST1_EVALUATOR_CACHE_MAX and get() is not first
-
-    # Unhashable extra_kwargs bypass the cache
-    class _Unhashable:
-        __hash__ = None
-
-    wr2 = SimpleNamespace()
-    g_unh = lambda: get_list1_evaluator(wr2, LaplaceKernel(2), shapes2, potential_kind=1, extra_kwargs={"opaque": _Unhashable()})  # noqa: E731
-    assert g_unh() is not g_unh() and not getattr(wr2, "_list1_evaluators", None)
 
 
 def _laplace_2d_list1_setup(queue, shared_table_cache, backend):
@@ -107,44 +63,16 @@ def _list1_potential(wrangler, trav, mode_coefs, queue):
     return np.array(pot.get(queue) if isinstance(pot, cla.Array) else pot, copy=True)
 
 
-def _count_list1_kernel_fetches(monkeypatch):
-    fetched = []
-    orig = NearFieldFromCSR.get_cached_optimized_kernel
-
-    @memoize_method
-    def counting(self, **kwargs):
-        fetched.append(self)
-        return orig(self, **kwargs)
-
-    monkeypatch.setattr(NearFieldFromCSR, "get_cached_optimized_kernel", counting)
-    return fetched
-
-
 @pytest.mark.parametrize("backend", ["sumpy", "fmmlib"])
-def test_eval_direct_builds_list1_evaluator_once(fp64_queue, shared_table_cache, backend, monkeypatch):
+def test_eval_direct_reuses_loopty_list1_compiled_call(fp64_queue, shared_table_cache, backend):
     wrangler, trav, mode_coefs = _laplace_2d_list1_setup(fp64_queue, shared_table_cache, backend)
-    wrangler.list1_extra_kwargs = {"list1_backend": "csr"}
-    fetched = _count_list1_kernel_fetches(monkeypatch)
     first = _list1_potential(wrangler, trav, mode_coefs, fp64_queue)
+    before = dict(wrangler._list1_canon_executors)
     second = _list1_potential(wrangler, trav, mode_coefs, fp64_queue)
-    assert len(fetched) == 1 and len(wrangler._list1_evaluators) == 1
-    assert list(fetched[0]._executors) == [fp64_queue.context]
+    assert before
+    assert wrangler._list1_canon_executors == before
+    assert all(wrangler._list1_canon_executors[k] is v for k, v in before.items())
     assert np.all(np.isfinite(first)) and np.array_equal(second, first)
-
-
-def test_changed_list1_extra_kwargs_build_new_evaluator(fp64_queue, shared_table_cache, monkeypatch):
-    wrangler, trav, mode_coefs = _laplace_2d_list1_setup(fp64_queue, shared_table_cache, "sumpy")
-    wrangler.list1_extra_kwargs = {"list1_backend": "csr"}
-    fetched = _count_list1_kernel_fetches(monkeypatch)
-    default = _list1_potential(wrangler, trav, mode_coefs, fp64_queue)
-    wrangler.list1_extra_kwargs = {"list1_backend": "csr", "case_encoding_warn_tol": 0.25}
-    with_tol = _list1_potential(wrangler, trav, mode_coefs, fp64_queue)
-    wrangler.list1_extra_kwargs = {"list1_backend": "csr"}
-    again = _list1_potential(wrangler, trav, mode_coefs, fp64_queue)
-    assert len(fetched) == 2 and len(wrangler._list1_evaluators) == 2
-    assert fetched[1].extra_kwargs["case_encoding_warn_tol"] == 0.25
-    np.testing.assert_array_equal(with_tol, default)
-    np.testing.assert_array_equal(again, default)
 
 
 def test_volume_interpolation_kernel_reuse(fp64_queue, shared_table_cache):
@@ -248,9 +176,9 @@ def test_sumpy_tree_indep_for_queue_preserves_memoized_caches(ctx_factory):
     assert ti.p2m(4) is p2m_before
 
 
-def test_list1_csr_shares_compiled_executor_across_runtime_shapes(monkeypatch):
-    """NearFieldFromCSR instances differing only in runtime sizes share one compiled executor."""
-    import loopy as lp
+def test_list1_loopty_shares_context_compiled_core_across_queues():
+    """Loopty 0.8 shares compiled OpenCL cores across queues on one context."""
+    from volumential.wranglers.list1_gemm import list1_canon_csr_gpu_schedule
 
     try:
         from _opencl_test_utils import create_fp64_context_or_skip
@@ -258,44 +186,10 @@ def test_list1_csr_shares_compiled_executor_across_runtime_shapes(monkeypatch):
         from test._opencl_test_utils import create_fp64_context_or_skip
 
     ctx = create_fp64_context_or_skip()
-    knl = LaplaceKernel(2)
-    ev1 = NearFieldFromCSR(
-        knl,
-        {
-            "n_tables": 1,
-            "n_q_points": 4,
-            "n_table_entries": 73,
-            "n_cases": 21,
-            "reconstruction_kind": "scalar-arithmetic-orbit",
-            "n_arithmetic_case_orbits": 6,
-            "quad_order": 2,
-        },
+    sched = list1_canon_csr_gpu_schedule("gpu").specialize(
+        T_coef=np.float64, T_mat=np.float64, T_res=np.float64, accumulate=False
     )
-    ev2 = NearFieldFromCSR(
-        knl,
-        {
-            "n_tables": 1,
-            "n_q_points": 9,
-            "n_table_entries": 240,
-            "n_cases": 21,
-            "reconstruction_kind": "scalar-arithmetic-orbit",
-            "n_arithmetic_case_orbits": 9,
-            "quad_order": 3,
-        },
-    )
-    assert ev1.get_cache_key() == ev2.get_cache_key()
-
-    calls = []
-    orig_executor = lp.TranslationUnit.executor
-
-    def _counting_executor(self, *a, **kw):
-        calls.append(self)
-        return orig_executor(self, *a, **kw)
-
-    monkeypatch.setattr(lp.TranslationUnit, "executor", _counting_executor)
-    k1 = ev1.get_cached_optimized_kernel()
-    k2 = ev2.get_cached_optimized_kernel()
-    ex1 = ev1._get_executor(k1, ctx)
-    ex2 = ev2._get_executor(k2, ctx)
-    assert ex1 is ex2
-    assert len(calls) == 1
+    c1 = sched.compiled(cl.CommandQueue(ctx))
+    c2 = sched.compiled(cl.CommandQueue(ctx))
+    c_ctx = sched.compiled(ctx)
+    assert c1._core is c2._core is c_ctx._core

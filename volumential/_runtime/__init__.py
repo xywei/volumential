@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: MIT
+"""Layer-0 OpenCL device runtime and generic tensor/particle primitives.
+
+Zero FMM, DMK, or near-field table logic lives here; wranglers, DMK, and
+examples import shared OpenCL array/timing/device utilities and Loopty
+tensor primitives from this package.
+"""
+
+from volumential._runtime.device import (
+    DEFAULT_GPU_WG_SIZE,
+    SumpyTimingFuture,
+    _queue_from_array_like,
+    _resolve_queue,
+    arrays_overlap,
+    attach_event,
+    collect_events,
+    create_fp64_context,
+    device_supports_fp64,
+    direct_self_map,
+    ensure_contiguous_device,
+    inverse_id_map,
+    level_to_rscale,
+    make_stage_timer,
+    require_cl_array,
+    resolve_transform_kind,
+    select_fp64_device,
+    to_device,
+    to_host,
+    tree_order_self_map,
+)
+from volumential._runtime.tensor_ops import (
+    contract_axis,
+    contract_axis_kernel,
+    contract_axis_schedule,
+    gather_boxes,
+    gather_boxes_kernel,
+    gather_boxes_schedule,
+    gather_leaf_particles,
+    gather_leaf_particles_kernel,
+    gather_leaf_particles_schedule,
+    gather_leaf_particles_weighted_kernel,
+    scatter_add_leaf_particles,
+    scatter_add_leaf_particles_kernel,
+    scatter_add_leaf_particles_schedule,
+    scatter_boxes,
+    scatter_boxes_kernel,
+    scatter_boxes_schedule,
+    tensor_contract_nd,
+)
+
+
+__all__ = [
+    "DEFAULT_GPU_WG_SIZE",
+    "SumpyTimingFuture",
+    "arrays_overlap",
+    "attach_event",
+    "collect_events",
+    "contract_axis",
+    "contract_axis_kernel",
+    "contract_axis_schedule",
+    "create_fp64_context",
+    "device_supports_fp64",
+    "direct_self_map",
+    "ensure_contiguous_device",
+    "gather_boxes",
+    "gather_boxes_kernel",
+    "gather_boxes_schedule",
+    "gather_leaf_particles",
+    "gather_leaf_particles_kernel",
+    "gather_leaf_particles_schedule",
+    "gather_leaf_particles_weighted_kernel",
+    "inverse_id_map",
+    "level_to_rscale",
+    "make_stage_timer",
+    "require_cl_array",
+    "resolve_transform_kind",
+    "scatter_add_leaf_particles",
+    "scatter_add_leaf_particles_kernel",
+    "scatter_add_leaf_particles_schedule",
+    "scatter_boxes",
+    "scatter_boxes_kernel",
+    "scatter_boxes_schedule",
+    "select_fp64_device",
+    "tensor_contract_nd",
+    "to_device",
+    "to_host",
+    "tree_order_self_map",
+]

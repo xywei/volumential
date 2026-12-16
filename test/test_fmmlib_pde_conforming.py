@@ -911,13 +911,13 @@ def test_fmmlib_pde_conforming_activation_and_fallbacks(fp64_queue, tmp_path):
     assert w_off._pde_conforming_engine is None
     assert not w_off._pde_conforming_active()
 
-    # list1_backend="csr" disables auto activation
-    w_csr = _MockFMMLibWrangler(
+    # list1_backend="loopy" disables auto activation
+    w_loopy = _MockFMMLibWrangler(
         ti, fp64_queue, tree, nft, np.complex128, l2o, 4,
-        list1_extra_kwargs={"infer_kernel_scaling": True, "list1_backend": "csr"},
+        list1_extra_kwargs={"infer_kernel_scaling": True, "list1_backend": "loopy"},
         traversal=trav,
     )
-    assert w_csr._pde_conforming_engine is None
+    assert w_loopy._pde_conforming_engine is None
 
     # Fake table without .data falls back cleanly (e.g., batched-stage unit tests)
     fake_tbl = SimpleNamespace(source_box_extent=2.0, quad_order=4, is_built=True)

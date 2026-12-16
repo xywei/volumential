@@ -1,0 +1,448 @@
+# SPDX-License-Identifier: MIT
+"""Layer-0 OpenCL device, array, event, context, and timing helpers.
+
+This module contains zero FMM, DMK, or near-field table logic so that every
+layer of :mod:`volumential` (wranglers, DMK, and examples) can share one
+canonical set of OpenCL runtime utilities without circular imports.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+import pyopencl as cl
+import pyopencl.array as cla
+
+
+DEFAULT_GPU_WG_SIZE = 64
+
+
+# {{{ Device / host array transfers and contiguity helpers
+
+
+def to_host(queue: cl.CommandQueue | None, ary: Any) -> np.ndarray:
+    """Return *ary* as a NumPy array on the host.
+
+    If *ary* is a :class:`pyopencl.array.Array`, copies it to host via *queue*
+    (or the array's own queue when *queue* is ``None``). Otherwise returns
+    ``np.asarray(ary)``.
+    """
+    if isinstance(ary, cla.Array):
+        return np.asarray(ary.get(queue=queue))
+    return np.asarray(ary)
+
+
+def to_device(
+    queue: cl.CommandQueue,
+    ary: Any,
+    *,
+    dtype: np.dtype | type | None = None,
+    contiguous: bool = True,
+) -> cla.Array:
+    """Ensure *ary* resides on *queue*'s OpenCL device.
+
+    If *ary* is already a :class:`pyopencl.array.Array`, returns it without
+    copying when *dtype* and contiguity already match.
+    """
+    if isinstance(ary, cla.Array):
+        arr = ary
+        if dtype is not None and np.dtype(arr.dtype) != np.dtype(dtype):
+            arr = arr.astype(np.dtype(dtype), queue=queue)
+        if contiguous and not arr.flags.c_contiguous:
+            arr = ensure_contiguous_device(queue, arr)
+        return arr
+    host = np.asarray(ary, dtype=dtype)
+    if contiguous:
+        host = np.ascontiguousarray(host)
+    return cla.to_device(queue, host)
+
+
+def require_cl_array(
+    ary: Any,
+    name: str = "array",
+    *,
+    contiguous: bool = False,
+) -> cla.Array:
+    """Validate that *ary* is a :class:`pyopencl.array.Array` (optionally C-contiguous)."""
+    if not isinstance(ary, cla.Array):
+        raise TypeError(f"{name} must be a pyopencl.array.Array, got {type(ary).__name__}")
+    if contiguous and not ary.flags.c_contiguous:
+        raise ValueError(f"{name} must be C-contiguous")
+    return ary
+
+
+def ensure_contiguous_device(
+    queue: cl.CommandQueue,
+    arr: cla.Array | np.ndarray,
+    *,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cla.Array:
+    """Return *arr* as a C-contiguous device array, preserving offset views."""
+    if isinstance(arr, cla.Array):
+        if arr.flags.c_contiguous:
+            return arr
+        if not arr.flags.forc:
+            raise ValueError(
+                "strided non-contiguous device arrays are not supported; "
+                "pass a C- or Fortran-contiguous array"
+            )
+        if wait_for:
+            cl.wait_for_events(list(wait_for))
+        return cla.to_device(queue, np.ascontiguousarray(arr.get(queue=queue)))
+    return cla.to_device(queue, np.ascontiguousarray(arr))
+
+
+def arrays_overlap(a: cla.Array, b: cla.Array) -> bool:
+    """Return ``True`` if two device arrays alias overlapping byte ranges."""
+    if a.nbytes == 0 or b.nbytes == 0:
+        return False
+    if a.base_data != b.base_data:
+        return False
+    a_lo = int(a.offset)
+    a_hi = a_lo + int(a.nbytes)
+    b_lo = int(b.offset)
+    b_hi = b_lo + int(b.nbytes)
+    return a_lo < b_hi and b_lo < a_hi
+
+
+# }}}
+
+
+# {{{ Event synchronization and transform selection
+
+
+def collect_events(
+    wait_for: Sequence[cl.Event] | None, *arrays: Any
+) -> list[cl.Event]:
+    """Collect OpenCL wait events from *wait_for* and input device arrays."""
+    events: list[cl.Event] = []
+    if wait_for:
+        events.extend(evt for evt in wait_for if evt is not None)
+    for arr in arrays:
+        if isinstance(arr, cla.Array):
+            events.extend(getattr(arr, "events", ()))
+    return events
+
+
+def attach_event(arr: cla.Array, evt: cl.Event | None) -> None:
+    """Attach *evt* to *arr* so downstream OpenCL operations synchronize."""
+    if evt is not None and evt not in arr.events:
+        arr.add_event(evt)
+
+
+def resolve_transform_kind(
+    queue: cl.CommandQueue,
+    requested: str = "auto",
+    wg_size: int = DEFAULT_GPU_WG_SIZE,
+) -> tuple[str, int]:
+    """Choose ``('cpu', 1)`` or ``('gpu', effective_wg_size)`` for *queue*.
+
+    :arg requested: ``'auto'``, ``'cpu'``, or ``'gpu'``.
+    :arg wg_size: desired 1D local work-group size for GPU transforms.
+    :returns: ``(transform_kind, effective_wg_size)``.
+    """
+    if requested not in ("auto", "cpu", "gpu"):
+        raise ValueError(
+            f"unknown transform={requested!r}; expected 'auto', 'cpu', or 'gpu'"
+        )
+    if wg_size < 1:
+        raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+
+    device = getattr(queue, "device", None)
+    max_wg = (
+        int(getattr(device, "max_work_group_size", 256))
+        if device is not None
+        else 256
+    )
+    if device is not None:
+        wi_sizes = getattr(device, "max_work_item_sizes", None)
+        if wi_sizes:
+            max_wg = min(max_wg, int(wi_sizes[0]))
+
+    if requested == "cpu":
+        return "cpu", 1
+
+    eff_wg = min(int(wg_size), max_wg) if max_wg >= 1 else 0
+    if requested == "gpu":
+        if eff_wg < 1:
+            return "cpu", 1
+        return "gpu", eff_wg
+
+    device_is_cpu = bool(device is not None and (device.type & cl.device_type.CPU))
+    if device_is_cpu or eff_wg < 1:
+        return "cpu", 1
+    return "gpu", eff_wg
+
+
+# }}}
+
+
+# {{{ FP64 OpenCL device and context selection
+
+
+def device_supports_fp64(device: Any) -> bool:
+    """Return ``True`` if OpenCL *device* supports IEEE-754 double precision."""
+    has_khr_fp64 = "cl_khr_fp64" in getattr(device, "extensions", "").split()
+    has_double_config = bool(getattr(device, "double_fp_config", 0))
+    return has_khr_fp64 or has_double_config
+
+
+def select_fp64_device(cl_module: Any = cl) -> Any:
+    """Select an fp64-capable OpenCL device, preferring native GPUs then CPUs."""
+    try:
+        platforms = cl_module.get_platforms()
+    except cl_module.LogicError as exc:
+        raise RuntimeError(f"OpenCL platforms unavailable: {exc}") from exc
+
+    native_gpu_platforms = [
+        platform
+        for platform in platforms
+        if "portable computing language" not in platform.name.lower()
+    ]
+    for platform in native_gpu_platforms:
+        for dev in platform.get_devices():
+            if dev.type & cl_module.device_type.GPU and device_supports_fp64(dev):
+                return dev
+
+    for platform in platforms:
+        for dev in platform.get_devices():
+            if dev.type & cl_module.device_type.GPU and device_supports_fp64(dev):
+                return dev
+
+    for platform in platforms:
+        for dev in platform.get_devices():
+            if dev.type & cl_module.device_type.CPU and device_supports_fp64(dev):
+                return dev
+
+    raise RuntimeError("No OpenCL GPU/CPU device with fp64 support found")
+
+
+def create_fp64_context(cl_module: Any = cl) -> Any:
+    """Create a single-device fp64 OpenCL context, honoring ``PYOPENCL_CTX``.
+
+    When ``PYOPENCL_CTX`` is set, creates a context for exactly the one device
+    it names and verifies double-precision support. Otherwise picks the first
+    fp64-capable GPU (preferring native platforms over PoCL) and falls back to
+    an fp64-capable CPU.
+    """
+    if not os.environ.get("PYOPENCL_CTX"):
+        return cl_module.Context([select_fp64_device(cl_module)])
+
+    # Pass the selector as answers: with the environment alone,
+    # create_some_context would prefer PYOPENCL_TEST when it is also set.
+    context = cl_module.create_some_context(
+        interactive=False, answers=os.environ["PYOPENCL_CTX"].split(":")
+    )
+    if len(context.devices) != 1:
+        raise RuntimeError(
+            f"PYOPENCL_CTX selects {len(context.devices)} devices: "
+            + ", ".join(device.name for device in context.devices)
+            + "; select exactly one"
+        )
+    lacking = [
+        device.name
+        for device in context.devices
+        if not device_supports_fp64(device)
+    ]
+    if lacking:
+        raise RuntimeError(
+            "PYOPENCL_CTX selects a device without fp64 support: "
+            + ", ".join(lacking)
+        )
+    return context
+
+
+# }}}
+
+
+# {{{ Queue discovery, tree/index maps, and stage timing
+
+
+def level_to_rscale(tree: Any, level: int) -> float:
+    """Expansion rescaling factor for boxes on *level*."""
+    return tree.root_extent * (2**-level)
+
+
+def inverse_id_map(
+    queue: cl.CommandQueue, mapped_ids: np.ndarray | cla.Array
+) -> np.ndarray | cla.Array:
+    """Return the inverse permutation of *mapped_ids*, preserving host/device kind."""
+    cl_array = False
+    if isinstance(mapped_ids, cla.Array):
+        cl_array = True
+        mapped_ids = mapped_ids.get(queue)
+
+    inv_ids = np.zeros_like(mapped_ids)
+    inv_ids[mapped_ids] = np.arange(len(mapped_ids))
+
+    if cl_array:
+        inv_ids = cla.to_device(queue, inv_ids)
+
+    return inv_ids
+
+
+def tree_order_self_map(tree: Any, mapping: Any, queue: cl.CommandQueue) -> cla.Array:
+    """Convert user target -> user source IDs to the tree ordering used by P2P.
+
+    A device array already uses tree ordering. A value of ``-1`` includes every
+    source for that target.
+    """
+    on_device = isinstance(mapping, cla.Array)
+    values = mapping.get(queue) if on_device else np.asarray(mapping)
+    if values.shape != (tree.ntargets,) or values.dtype.kind not in "iu":
+        raise ValueError(
+            "target_to_source must be an integer vector with one entry per target"
+        )
+    if np.any(values < -1) or np.any(values >= tree.nsources):
+        raise ValueError(
+            "target_to_source entries must be -1 or a valid source index"
+        )
+    if on_device:
+        return mapping
+
+    user_to_tree_source = inverse_id_map(queue, tree.user_source_ids.get(queue))
+    sorted_targets = tree.sorted_target_ids.get(queue)
+    result = np.full(tree.ntargets, -1, dtype=tree.user_source_ids.dtype)
+    matched = values != -1
+    result[sorted_targets[matched]] = user_to_tree_source[values[matched]]
+    return cla.to_device(queue, result)
+
+
+def direct_self_map(
+    tree: Any, self_kwargs: dict[str, Any], queue: cl.CommandQueue
+) -> cla.Array | None:
+    """Return tree-order exclusions, or ``None`` when all sources contribute."""
+    mapping = self_kwargs.get("target_to_source")
+    if mapping is not None:
+        return mapping
+    if tree.sources_are_targets:
+        return cla.arange(queue, tree.ntargets, dtype=tree.user_source_ids.dtype)
+
+    # Separate populations have independent identities even if the same
+    # coordinates appear in both. Only an explicit map identifies self pairs.
+    return None
+
+
+def _queue_from_array_like(ary: Any) -> cl.CommandQueue | None:
+    """Command queue carried by *ary*, looking inside object arrays."""
+    if isinstance(ary, cla.Array):
+        return ary.queue
+
+    if isinstance(ary, np.ndarray) and ary.dtype == object:
+        for entry in ary.flat:
+            if isinstance(entry, cla.Array):
+                return entry.queue
+
+    return None
+
+
+def _resolve_queue(
+    queue: cl.CommandQueue | None, traversal: Any, tree_indep: Any
+) -> cl.CommandQueue:
+    """Return *queue*, or recover one from the array context or the tree.
+
+    :raises TypeError: when no queue can be found.
+    """
+    if queue is not None:
+        return queue
+
+    setup_actx = getattr(tree_indep, "_setup_actx", None)
+    actx_queue = getattr(setup_actx, "queue", None)
+    if actx_queue is not None:
+        return actx_queue
+
+    tree = getattr(traversal, "tree", None)
+    if tree is not None:
+        for ary_name in ("box_centers", "box_levels", "targets", "sources"):
+            ary = getattr(tree, ary_name, None)
+            ary_queue = _queue_from_array_like(ary)
+            if ary_queue is not None:
+                return ary_queue
+
+    raise TypeError(
+        "queue is required when it cannot be inferred from tree_indep/traversal"
+    )
+
+
+class SumpyTimingFuture:
+    """The timing handle boxtree's FMM driver expects from a wrangler stage.
+
+    Calling it waits for the stage's OpenCL commands and returns a duration in
+    seconds, read from the OpenCL profiling counters of *queue*.
+
+    - With *markers*, a ``(start, end)`` pair of :func:`pyopencl.enqueue_marker`
+      events that the stage enqueued on *queue* before and after its work, it
+      returns ``end.profile.end - start.profile.start``: the span on the device
+      timeline from the start marker to the completion of the end marker.
+    - Otherwise it returns the sum of the durations of *events*.
+
+    A queue without
+    :attr:`pyopencl.command_queue_properties.PROFILING_ENABLE`, a stage with
+    neither events nor markers, or a device that does not report profiling
+    information returns NaN (duration unavailable).
+    """
+
+    def __init__(
+        self,
+        queue: cl.CommandQueue,
+        events: Sequence[cl.Event | None],
+        *,
+        markers: tuple[cl.Event, cl.Event] | None = None,
+    ) -> None:
+        """Initialize a timing future for *queue* from *events* or *markers*."""
+        self.queue = queue
+        self.events = [evt for evt in events if evt is not None]
+        if markers is not None:
+            start, end = markers
+            markers = (start, end)
+        self.markers = markers
+
+    def _profiling_enabled(self) -> bool:
+        """Return whether profiling is enabled on this future's queue."""
+        return bool(
+            self.queue.properties & cl.command_queue_properties.PROFILING_ENABLE
+        )
+
+    def __call__(self) -> float:
+        """Wait for recorded OpenCL events and return elapsed seconds (or NaN)."""
+        for evt in self.events:
+            evt.wait()
+        if self.markers is not None:
+            for marker in self.markers:
+                marker.wait()
+        elif not self.events:
+            return math.nan
+
+        if not self._profiling_enabled():
+            return math.nan
+
+        try:
+            if self.markers is not None:
+                start, end = self.markers
+                elapsed_ns = end.profile.end - start.profile.start
+            else:
+                elapsed_ns = sum(
+                    evt.profile.end - evt.profile.start for evt in self.events
+                )
+        except cl.Error as exc:
+            if exc.code != cl.status_code.PROFILING_INFO_NOT_AVAILABLE:
+                raise
+            return math.nan
+        return elapsed_ns * 1.0e-9
+
+
+def make_stage_timer(
+    queue: cl.CommandQueue,
+    events: Sequence[cl.Event | None] = (),
+    *,
+    markers: tuple[cl.Event, cl.Event] | None = None,
+) -> SumpyTimingFuture:
+    """Create a :class:`SumpyTimingFuture` for an FMM/DMK execution stage."""
+    return SumpyTimingFuture(queue, events, markers=markers)
+
+
+# }}}

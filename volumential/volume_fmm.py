@@ -618,7 +618,7 @@ def drive_volume_fmm(
             if ns > 1:
                 raise NotImplementedError("direct_evaluation=True with multiple source fields is not supported")
             from sumpy import P2P
-            from volumential.wranglers.device_arrays import direct_self_map
+            from volumential._runtime.device import direct_self_map
 
             t2s = (
                 direct_self_map(traversal.tree, wrangler.self_extra_kwargs, wrangler.tree_indep._setup_actx.queue)

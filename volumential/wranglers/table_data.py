@@ -5,6 +5,9 @@ Flattens a per-level list of tables into combined value/normalizer arrays
 plus the reconstruction metadata that the near-field OpenCL kernels need.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
 import hashlib
 
 import numpy as np
@@ -309,5 +312,137 @@ def _prepare_table_data_and_entry_map(table_levels):
         table_entry_scales,
         reconstruction_info,
     )
+
+
+def _normalize_table_list(
+    near_field_table: NearFieldInteractionTable | Sequence[NearFieldInteractionTable],
+) -> list[NearFieldInteractionTable]:
+    """Normalize a single table or sequence of tables into a non-empty list."""
+    if isinstance(near_field_table, NearFieldInteractionTable):
+        return [near_field_table]
+    tables = list(near_field_table)
+    if not tables:
+        raise ValueError("near_field_table cannot be empty")
+    for tbl in tables:
+        if not isinstance(tbl, NearFieldInteractionTable):
+            raise TypeError(
+                "near_field_table entries must be NearFieldInteractionTable instances, "
+                f"got {type(tbl).__name__}"
+            )
+    return tables
+
+
+def _unpack_raw_orbit_matrices(
+    tables: list[NearFieldInteractionTable],
+    eval_dtype: np.dtype,
+):
+    """Unpack canonical-orbit matrices from *tables* into host arrays."""
+    from volumential.wranglers.list1_gemm import build_grouped_orbit_matrices
+
+    table0 = tables[0]
+    distinct_numbers = {
+        int(cvc) for vec in table0.interaction_case_vecs for cvc in vec
+    }
+    lo = min(distinct_numbers)
+    hi = max(distinct_numbers)
+    base = hi - lo + 1
+    shift = -lo
+
+    (
+        table_data_combined,
+        mode_nmlz_combined,
+        exterior_mode_nmlz_combined,
+        table_entry_ids,
+        table_entry_scales,
+        reconstruction_info,
+    ) = _prepare_table_data_and_entry_map(tables)
+
+    if table_data_combined.dtype != eval_dtype:
+        table_data_combined = table_data_combined.astype(eval_dtype)
+    if mode_nmlz_combined.dtype != eval_dtype:
+        mode_nmlz_combined = mode_nmlz_combined.astype(eval_dtype)
+    if exterior_mode_nmlz_combined.dtype != eval_dtype:
+        exterior_mode_nmlz_combined = exterior_mode_nmlz_combined.astype(eval_dtype)
+
+    symmetry_maps = None
+    if reconstruction_info["kind"] == "dense":
+        raw_sym = table0._get_online_symmetry_maps()
+        mode_case_scale = raw_sym.get("mode_case_scale")
+        if mode_case_scale is None:
+            mode_case_scale = np.ones(
+                (table0.n_q_points, table0.n_cases), dtype=eval_dtype
+            )
+        elif mode_case_scale.dtype != eval_dtype:
+            mode_case_scale = mode_case_scale.astype(eval_dtype)
+        if table_entry_scales.dtype != eval_dtype:
+            table_entry_scales = table_entry_scales.astype(eval_dtype)
+        symmetry_maps = {
+            "mode_qpoint_map": np.asarray(raw_sym["mode_qpoint_map"], dtype=np.int32),
+            "mode_case_map": np.asarray(raw_sym["mode_case_map"], dtype=np.int32),
+            "mode_case_scale": np.asarray(mode_case_scale, dtype=eval_dtype),
+        }
+
+    return build_grouped_orbit_matrices(
+        table0=table0,
+        table_data_combined=table_data_combined,
+        mode_nmlz_combined=mode_nmlz_combined,
+        exterior_mode_nmlz_combined=exterior_mode_nmlz_combined,
+        reconstruction_info=reconstruction_info,
+        table_entry_ids=table_entry_ids,
+        table_entry_scales=table_entry_scales,
+        symmetry_maps=symmetry_maps,
+        base=base,
+        shift=shift,
+    )
+
+
+def _extract_table_kernel_provenance(
+    table: NearFieldInteractionTable,
+) -> tuple[str | None, dict[str, complex]]:
+    """Extract ``(kernel_family, param_dict)`` provenance from *table*."""
+    family: str | None = None
+    params: dict[str, complex] = {}
+
+    raw_params = getattr(table, "_table_kernel_parameters", None)
+    if isinstance(raw_params, Mapping):
+        for key, val in raw_params.items():
+            params[str(key)] = complex(val)
+
+    kfunc = getattr(table, "kernel_func", None)
+    if kfunc is not None:
+        kf_params = getattr(kfunc, "_parameter_values", None)
+        if isinstance(kf_params, Mapping):
+            for key, val in kf_params.items():
+                params.setdefault(str(key), complex(val))
+
+    # Resolve canonical family from the stored sumpy kernel object first so
+    # arbitrary cache identifiers (e.g. "custom-laplace") never override it.
+    sknl = getattr(table, "integral_knl", None)
+    if sknl is None and kfunc is not None:
+        sknl = getattr(kfunc, "_sumpy_knl", None)
+    if sknl is not None:
+        cname = type(sknl).__name__
+        if cname.endswith("Kernel"):
+            family = cname[: -len("Kernel")]
+        else:
+            family = cname
+
+    # Fall back to the cache request tag only when no kernel object is present
+    # and the tag itself is a recognized canonical kernel family name.
+    if family is None:
+        raw_tag = getattr(table, "_table_cache_request_kernel_type", None)
+        if isinstance(raw_tag, str):
+            tag_norm = raw_tag.strip()
+            canonical_tags = {
+                "laplace": "Laplace",
+                "helmholtz": "Helmholtz",
+                "yukawa": "Yukawa",
+                "biharmonic": "Biharmonic",
+                "stokeslet": "Stokeslet",
+            }
+            if tag_norm.lower() in canonical_tags:
+                family = canonical_tags[tag_norm.lower()]
+
+    return family, params
 
 # vim: filetype=pyopencl:foldmethod=marker

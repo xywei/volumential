@@ -388,35 +388,35 @@ def test_treebuilder_targets_none_sets_sources_are_targets(fp64_queue):
 def test_list1_scaling_policies_and_source_kernel_derivation():
     from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, HelmholtzKernel, LaplaceKernel
 
-    from volumential.list1 import NearFieldFromCSR
-    from volumential.wranglers.kernel_symmetry import _derive_source_kernels_from_target_kernels
-
-    shapes1 = {"n_tables": 1, "n_q_points": 1, "n_cases": 1, "n_table_entries": 1}
-    shapes3 = {**shapes1, "n_tables": 3}
+    from volumential.wranglers.kernel_symmetry import (
+        _derive_source_kernels_from_target_kernels,
+        get_kernel_scaling_policy,
+    )
 
     with pytest.raises(RuntimeError, match="infer_kernel_scaling is unsupported"):
-        NearFieldFromCSR(HelmholtzKernel(3), shapes1, potential_kind=1, infer_kernel_scaling=True)
+        get_kernel_scaling_policy(HelmholtzKernel(3), 1, {"infer_kernel_scaling": True})
 
-    p_per = NearFieldFromCSR(HelmholtzKernel(3), shapes3, potential_kind=1).get_kernel_scaling_policy()
+    p_per = get_kernel_scaling_policy(HelmholtzKernel(3), 3)
     assert p_per.mode == "per_level_tables" and not p_per.single_table_scaling_supported and "sbox_level" in p_per.table_level_code
 
-    p_fix = NearFieldFromCSR(HelmholtzKernel(3), shapes1, potential_kind=1).get_kernel_scaling_policy()
+    p_fix = get_kernel_scaling_policy(HelmholtzKernel(3), 1)
     assert p_fix.mode == "fixed_single_table" and p_fix.table_level_code == "0.0"
 
-    p_lap2 = NearFieldFromCSR(LaplaceKernel(2), shapes1, potential_kind=1).get_kernel_scaling_policy()
+    p_lap2 = get_kernel_scaling_policy(LaplaceKernel(2), 1)
     assert p_lap2.mode == "canonical_single_table" and "log(sbox_extent / table_root_extent)" in p_lap2.displacement_code
 
-    p_cust = NearFieldFromCSR(
-        HelmholtzKernel(3), shapes1, potential_kind=1,
-        kernel_scaling_code="2 * BOX_extent", kernel_displacement_code="BOX_level",
-    ).get_kernel_scaling_policy()
+    p_cust = get_kernel_scaling_policy(
+        HelmholtzKernel(3),
+        1,
+        {"kernel_scaling_code": "2 * BOX_extent", "kernel_displacement_code": "BOX_level"},
+    )
     assert p_cust.mode == "custom_single_table" and p_cust.scaling_code == "2 * sbox_extent" and p_cust.displacement_code == "sbox_level"
 
     for dim in (2, 3):
         for knl in (AxisTargetDerivative(0, LaplaceKernel(dim)), AxisSourceDerivative(1, LaplaceKernel(dim))):
-            nf = NearFieldFromCSR(knl, shapes1, potential_kind=1)
-            assert "".join(nf.codegen_compute_scaling().split()) == "sbox_extent/table_root_extent"
-            assert "".join(nf.codegen_compute_displacement().split()) == "0.0"
+            pol = get_kernel_scaling_policy(knl, 1)
+            assert "".join(pol.scaling_code.split()) == "sbox_extent/table_root_extent"
+            assert "".join(pol.displacement_code.split()) == "0.0"
 
     base = LaplaceKernel(3)
     (sk,) = _derive_source_kernels_from_target_kernels([AxisTargetDerivative(1, AxisSourceDerivative(0, base))])
@@ -565,7 +565,7 @@ def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch, noutput
 
 @pytest.mark.parametrize("profiled", [False, True])
 def test_sumpy_timing_command_and_marker_span(ctx_factory, profiled):
-    from volumential.wranglers.timing import SumpyTimingFuture
+    from volumential._runtime.device import SumpyTimingFuture
 
     ctx = ctx_factory()
     queue = cl.CommandQueue(ctx, properties=cl.command_queue_properties.PROFILING_ENABLE if profiled else 0)

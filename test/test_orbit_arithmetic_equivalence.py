@@ -196,11 +196,17 @@ def test_compact_arithmetic_orbit_agrees_with_full_group_orbits(dim, q_order, ke
 
 
 def test_compact_arithmetic_rows_match_generated_list1_kernel(fp64_queue):
-    """Generated List 1 OpenCL kernel reads the exact compact rows built by host layout."""
-    import pyopencl.array as cla
-    from sumpy.kernel import LaplaceKernel
+    """Canonical-orbit Loopty List 1 kernel reads the exact compact rows built by host layout."""
+    from types import SimpleNamespace
 
-    from volumential.list1 import NearFieldFromCSR
+    import pyopencl.array as cla
+
+    from volumential.wranglers.list1_gemm import (
+        build_grouped_orbit_matrices,
+        build_list1_loopy_plan,
+        execute_list1_loopy,
+        upload_grouped_orbit_matrices,
+    )
 
     table = _table(2, 2, "scalar")
     table.table_data_is_symmetry_reduced = True
@@ -238,72 +244,59 @@ def test_compact_arithmetic_rows_match_generated_list1_kernel(fp64_queue):
     assert len(self_rows) == 3
     assert len({float(compact_values[r]) for r in self_rows}) == len(self_rows)
 
-    ev = NearFieldFromCSR(
-        LaplaceKernel(2),
-        table_data_shapes={
-            "n_tables": 1,
-            "n_q_points": 4,
-            "n_table_entries": int(recon["compact_value_entry_count"]),
-            "n_cases": int(table.n_cases),
-            "reconstruction_kind": "scalar-arithmetic-orbit",
-            "n_arithmetic_case_orbits": int(recon["n_case_orbits"]),
-            "quad_order": 2,
-        },
-        device=fp64_queue.device,
-    )
     n_q = 4
-    box_centers = cla.to_device(fp64_queue, np.zeros((2, 1), dtype=np.float64))
-    box_levels = cla.to_device(fp64_queue, np.zeros(1, dtype=np.int32))
-    target_boxes = cla.to_device(fp64_queue, np.zeros(1, dtype=np.int32))
-    starts = cla.to_device(fp64_queue, np.array([0, 1], dtype=np.int32))
-    lists = cla.to_device(fp64_queue, np.array([0], dtype=np.int32))
-    box_starts = cla.to_device(fp64_queue, np.array([0], dtype=np.int32))
-    box_counts = cla.to_device(fp64_queue, np.array([n_q], dtype=np.int32))
-    local_q_ids = cla.to_device(fp64_queue, np.arange(n_q, dtype=np.int32))
-    case_indices = cla.to_device(fp64_queue, np.asarray(table.case_indices, dtype=np.int32))
-    tbl_dev = cla.to_device(fp64_queue, compact_values.reshape(1, -1))
     distinct_numbers = {cvc for vec in table.interaction_case_vecs for cvc in vec}
     enc_base = len(range(min(distinct_numbers), max(distinct_numbers) + 1))
     enc_shift = -min(distinct_numbers)
-    mode_nmlz = cla.zeros(fp64_queue, (1, n_q), dtype=np.float64)
-    ext_nmlz = cla.zeros(fp64_queue, (1, n_q), dtype=np.float64)
+    orbit_data = build_grouped_orbit_matrices(
+        table0=table,
+        table_data_combined=compact_values.reshape(1, -1),
+        mode_nmlz_combined=np.zeros((1, n_q), dtype=np.float64),
+        exterior_mode_nmlz_combined=np.zeros((1, n_q), dtype=np.float64),
+        reconstruction_info=recon,
+        table_entry_ids=np.empty(0, dtype=np.int32),
+        table_entry_scales=np.empty(0, dtype=np.float64),
+        symmetry_maps=None,
+        base=enc_base,
+        shift=enc_shift,
+    )
+    orbit_dev = upload_grouped_orbit_matrices(fp64_queue, orbit_data)
+    plan = build_list1_loopy_plan(
+        queue=fp64_queue,
+        orbit_data=orbit_data,
+        box_centers=np.zeros((2, 1), dtype=np.float64),
+        box_levels=np.zeros(1, dtype=np.int32),
+        box_target_starts=np.array([0], dtype=np.int32),
+        box_target_counts=np.array([n_q], dtype=np.int32),
+        particle_local_ids=np.arange(n_q, dtype=np.int32),
+        target_boxes=np.zeros(1, dtype=np.int32),
+        neighbor_source_boxes_starts=np.array([0, 1], dtype=np.int32),
+        neighbor_source_boxes_lists=np.array([0], dtype=np.int32),
+        root_extent=1.0,
+        table_root_extent=1.0,
+        table_starting_level=0,
+        case_encoding_bias=1.0e-10,
+        scaling_power=0,
+        has_log_disp=False,
+        per_level_tables=False,
+        potential_kind=1,
+    )
+    assert plan is not None
+    wr = SimpleNamespace(queue=fp64_queue)
 
     for sm in range(n_q):
         coefs = np.zeros(n_q, dtype=np.float64)
         coefs[sm] = 1.0
-        out_dev, _ = ev(
-            fp64_queue,
-            result=cla.zeros(fp64_queue, n_q, dtype=np.float64),
-            box_centers=box_centers,
-            box_levels=box_levels,
-            box_source_starts=box_starts,
-            box_source_counts_nonchild=box_counts,
-            box_target_starts=box_starts,
-            box_target_counts_nonchild=box_counts,
-            source_mode_ids=local_q_ids,
-            target_point_ids=local_q_ids,
-            root_extent=np.float64(1.0),
-            table_root_extent=np.float64(1.0),
-            table_starting_level=np.int32(0),
-            target_boxes=target_boxes,
-            neighbor_source_boxes_starts=starts,
-            neighbor_source_boxes_lists=lists,
+        out_dev, evt = execute_list1_loopy(
+            wrangler=wr,
+            queue=fp64_queue,
+            orbit_data=orbit_data,
+            orbit_dev=orbit_dev,
+            plan=plan,
             mode_coefs=cla.to_device(fp64_queue, coefs),
-            table_data_combined=tbl_dev,
-            mode_nmlz_combined=mode_nmlz,
-            exterior_mode_nmlz_combined=ext_nmlz,
-            case_indices=case_indices,
-            encoding_shift=np.int32(enc_shift),
-            encoding_base=np.int32(enc_base),
-            arithmetic_case_orbit_ranks=cla.to_device(fp64_queue, recon["case_orbit_ranks"]),
-            arithmetic_case_value_offsets=cla.to_device(fp64_queue, recon["case_value_offsets"]),
-            arithmetic_case_axis_perm=cla.to_device(fp64_queue, recon["case_axis_perm"]),
-            arithmetic_case_axis_sign=cla.to_device(fp64_queue, recon["case_axis_sign"]),
-            arithmetic_case_axis_group=cla.to_device(fp64_queue, recon["case_axis_group"]),
-            arithmetic_axis_sign_power=cla.to_device(fp64_queue, recon["axis_sign_power"]),
-            arithmetic_axis_direction_signs=cla.to_device(fp64_queue, recon["axis_direction_signs"]),
-            arithmetic_direction_sign_axis=np.int32(recon["direction_sign_axis"]),
+            out_pot=cla.zeros(fp64_queue, n_q, dtype=np.float64),
         )
+        evt.wait()
         got = out_dev.get(fp64_queue)
         expected = np.array([
             rep_values[local_ids[(self_case * n_q + sm) * n_q + tp]]

@@ -79,7 +79,7 @@ def test_global_direct_exclusion(case):
 
 @pytest.mark.parametrize("bad", [[0, 1], [0., 1., -1.], [0, -2, 1], [0, 1, 4]])
 def test_reject_invalid_self_map(bad):
-    from volumential.wranglers.device_arrays import tree_order_self_map
+    from volumential._runtime.device import tree_order_self_map
 
     tree = SimpleNamespace(ntargets=3, nsources=4)
     with pytest.raises(ValueError, match="target_to_source"):

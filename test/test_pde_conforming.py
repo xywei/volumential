@@ -192,12 +192,12 @@ def test_2d_uniform_exact_stage_parity_and_options(fp64_queue, tmp_path):
         list1_extra_kwargs={"infer_kernel_scaling": True},
     )
     assert w_auto._pde_conforming_engine is not None
-    # Explicit list1_backend="csr" disables auto activation
-    w_csr = FPNDSumpyExpansionWrangler(
+    # Explicit list1_backend="loopy" disables auto activation
+    w_loopy = FPNDSumpyExpansionWrangler(
         ti, queue, trav, np.float64, l2o, tbl, q,
-        list1_extra_kwargs={"infer_kernel_scaling": True, "list1_backend": "csr"},
+        list1_extra_kwargs={"infer_kernel_scaling": True, "list1_backend": "loopy"},
     )
-    assert w_csr._pde_conforming_engine is None
+    assert w_loopy._pde_conforming_engine is None
     u_base = drive_volume_fmm(trav, bw, sw_dev, f_dev)[0].get(queue)
     err_base = float(np.linalg.norm(u_base - u_ex) / np.linalg.norm(u_ex))
     assert err_base < 1e-5

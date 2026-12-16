@@ -422,16 +422,59 @@ def test_pw_colleague_translate(cl_ctx_queue, transform, dim, channels, dtype_pa
 
 def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
     """Verify weakref per-context sharing across owners without strong leaks."""
+    from loopty.compiled import _CONTEXT_CACHE
+
     ctx, queue = cl_ctx_queue
     c1 = DMKExecutorCache()
     c2 = DMKExecutorCache()
+
+    # 1. Loopty 0.8 tensor_ops primitive shares _CompiledCore weakly per context
     x = cla.zeros(queue, (2, 3, 4), dtype=np.float64)
     m = cla.zeros(queue, (5, 3), dtype=np.float64)
-
     _, e1 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu", cache_owner=c1)
     _, e2 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu", cache_owner=c2)
     e1.wait()
     e2.wait()
+
+    assert len(c1._runtime_loopty_compiled) == 1
+    loopty_key = next(iter(c1._runtime_loopty_compiled))
+    comp1 = next(iter(c1._runtime_loopty_compiled[loopty_key]._cache.values()))
+    comp2 = next(iter(c2._runtime_loopty_compiled[loopty_key]._cache.values()))
+    assert comp1._core is comp2._core
+    assert ctx in _CONTEXT_CACHE
+
+    # 2. Remaining DMK Loopy kernels share executors weakly via _DMK_EXECUTOR_CACHE
+    n_pw = 4
+    src_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.complex128)
+    sym_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.float64)
+    shift_1d = cla.to_device(queue, np.ones((3, n_pw), dtype=np.complex128))
+    starts = cla.to_device(queue, np.array([0, 1], dtype=np.int32))
+    src_boxes = cla.to_device(queue, np.array([0], dtype=np.int32))
+    shift_ids = cla.to_device(queue, np.array([[1, 1]], dtype=np.int32))
+    _, pe1 = pw_colleague_translate(
+        queue,
+        src_pw,
+        sym_pw,
+        [shift_1d, shift_1d],
+        starts,
+        src_boxes,
+        shift_ids,
+        transform="cpu",
+        cache_owner=c1,
+    )
+    _, pe2 = pw_colleague_translate(
+        queue,
+        src_pw,
+        sym_pw,
+        [shift_1d, shift_1d],
+        starts,
+        src_boxes,
+        shift_ids,
+        transform="cpu",
+        cache_owner=c2,
+    )
+    pe1.wait()
+    pe2.wait()
 
     assert len(c1._dmk_executors) == 1
     owner_key = next(iter(c1._dmk_executors))
@@ -442,7 +485,7 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
     assert _DMK_EXECUTOR_CACHE[ctx][kernel_key]() is c1._dmk_executors[owner_key]
 
     # Drop both owners -> weakref in _DMK_EXECUTOR_CACHE clears
-    del c1, c2
+    del c1, c2, comp1, comp2
     gc.collect()
     assert _DMK_EXECUTOR_CACHE[ctx][kernel_key]() is None
 

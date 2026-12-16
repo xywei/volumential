@@ -14,9 +14,8 @@ from sumpy.kernel import LaplaceKernel
 
 import volumential.wranglers as wr
 import volumential.wranglers.box_layout as box_layout
+from volumential._runtime.device import SumpyTimingFuture
 from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
-from volumential.list1 import NearFieldFromCSR
-from volumential.wranglers.timing import SumpyTimingFuture
 
 
 def test_wranglers_public_api():
@@ -93,32 +92,63 @@ def test_sumpy_timing_future_events_markers_and_unprofiled():
     assert isnan(SumpyTimingFuture(queue, [], markers=(_Unprof(), _Unprof()))())
 
 
-def test_list1_chains_events_without_finishing_queue(monkeypatch):
-    class _DevArr:
-        def __init__(self, evt): self.events = [evt]
-        def __len__(self): return 1
-        def add_event(self, evt): self.events.append(evt)
-
-    monkeypatch.setattr(cla, "Array", _DevArr)
-    ev = NearFieldFromCSR(LaplaceKernel(2), {"n_tables": 2, "n_table_entries": 1, "n_q_points": 1})
-    in_r, out_r, rec_r, ext_r, done = (object() for _ in range(5))
-    result, queue = _DevArr(out_r), SimpleNamespace(context=object())
-
-    def _exec(q, *, wait_for, **kw):
-        assert q is queue and kw["result"] is result
-        assert set(wait_for) == {in_r, out_r, rec_r, ext_r}
-        return done, {"result": result}
-
-    monkeypatch.setattr(ev, "get_cached_optimized_kernel", lambda: SimpleNamespace(default_entrypoint=SimpleNamespace(arg_dict={}), executor=lambda ctx: _exec))
-    keys = (
-        "box_centers", "box_levels", "box_source_counts_nonchild", "box_source_starts",
-        "box_target_counts_nonchild", "box_target_starts", "case_indices",
-        "mode_nmlz_combined", "exterior_mode_nmlz_combined", "mode_qpoint_map",
-        "mode_case_map", "mode_case_scale", "table_entry_ids", "table_entry_scales",
-        "neighbor_source_boxes_starts", "neighbor_source_boxes_lists", "mode_coefs",
-        "table_data_combined", "target_boxes", "source_mode_ids", "target_point_ids",
+def test_list1_chains_events_without_finishing_queue(ctx_factory):
+    from volumential.wranglers.list1_gemm import (
+        GroupedOrbitMatrices,
+        build_list1_loopy_plan,
+        execute_list1_loopy,
+        upload_grouped_orbit_matrices,
     )
-    arrays = dict.fromkeys(keys, _DevArr(in_r))
-    arrays["mode_qpoint_map"] = _DevArr(rec_r)
-    out, evt = ev(queue, result=result, wait_for=[ext_r], root_extent=1, table_root_extent=1, table_starting_level=0, encoding_base=1, encoding_shift=0, **arrays)
-    assert out is result and evt is done and result.events == [out_r, done]
+
+    queue = cl.CommandQueue(ctx_factory())
+    n_q = 4
+    orbit_data = GroupedOrbitMatrices(
+        canonical_matrices=np.eye(n_q, dtype=np.float64).reshape(1, 1, n_q, n_q),
+        case_to_orbit=np.zeros(1, dtype=np.int32),
+        case_fwd_perm=np.arange(n_q, dtype=np.int32).reshape(1, n_q),
+        case_inv_perm=np.arange(n_q, dtype=np.int32).reshape(1, n_q),
+        case_sign=np.ones(1, dtype=np.int8),
+        mode_nmlz=np.ones((1, n_q), dtype=np.float64),
+        exterior_mode_nmlz=np.zeros((1, n_q), dtype=np.float64),
+        case_indices=np.zeros(1, dtype=np.int32),
+        encoding_base=1,
+        encoding_shift=0,
+        n_q_points=n_q,
+        n_tables=1,
+        dim=2,
+    )
+    orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
+    plan = build_list1_loopy_plan(
+        queue=queue,
+        orbit_data=orbit_data,
+        box_centers=np.zeros((2, 1), dtype=np.float64),
+        box_levels=np.zeros(1, dtype=np.int32),
+        box_target_starts=np.array([0], dtype=np.int32),
+        box_target_counts=np.array([n_q], dtype=np.int32),
+        particle_local_ids=np.arange(n_q, dtype=np.int32),
+        target_boxes=np.zeros(1, dtype=np.int32),
+        neighbor_source_boxes_starts=np.array([0, 1], dtype=np.int32),
+        neighbor_source_boxes_lists=np.array([0], dtype=np.int32),
+        root_extent=1.0,
+        table_root_extent=1.0,
+        table_starting_level=0,
+        case_encoding_bias=1.0e-10,
+        scaling_power=0,
+        has_log_disp=False,
+        per_level_tables=False,
+        potential_kind=1,
+    )
+    assert plan is not None
+    result = cla.zeros(queue, n_q, dtype=np.float64)
+    coefs = cla.to_device(queue, np.arange(1.0, n_q + 1.0))
+    out, evt = execute_list1_loopy(
+        wrangler=SimpleNamespace(queue=queue),
+        queue=queue,
+        orbit_data=orbit_data,
+        orbit_dev=orbit_dev,
+        plan=plan,
+        mode_coefs=coefs,
+        out_pot=result,
+    )
+    assert out is result and evt is not None and evt in result.events
+    np.testing.assert_allclose(result.get(queue), np.arange(1.0, n_q + 1.0))

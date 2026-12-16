@@ -523,7 +523,7 @@ def test_tensor_kernel_table_symmetry_regression(fp64_queue, tmp_path):
         tbl_dict,
         q,
         kernel_extra_kwargs={"mu": mu},
-        list1_extra_kwargs={"list1_backend": "csr"},
+        list1_extra_kwargs={"list1_backend": "loopy"},
         pde_conforming=False,
     )
     f_ones = cla.to_device(queue, np.ones(pts_np.shape[1], dtype=np.float64))

@@ -149,10 +149,8 @@ on the same hardware, while a current GPU runs the sumpy path in seconds.
 Both share the near-field machinery: table marshalling
 (`volumential.wranglers.table_data`), orbit reconstruction
 (`volumential.wranglers.arithmetic_orbits`), List 1 dispatch
-(`volumential.wranglers.list1_dispatch`), the default device-resident Loopy
-canonical-orbit evaluator ({mod}`volumential.wranglers.list1_gemm`, selected
-via `list1_backend="auto"` on both CPU and GPU devices), and the general scalar
-OpenCL CSR evaluator in {mod}`volumential.list1` (`NearFieldFromCSR`).
+(`volumential.wranglers.list1_dispatch`), and the device-resident Loopty
+canonical-orbit evaluator ({mod}`volumential.wranglers.list1_gemm`).
 
 ### 5. Drive it
 

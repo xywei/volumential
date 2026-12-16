@@ -3,25 +3,62 @@
 
 from __future__ import annotations
 
-import weakref
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import pairwise
-from weakref import WeakKeyDictionary
 
 import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
-from loopty import Rows
+from loopty import Arr, Distinct, Fin, Ragged, Rows, Schedule, kernel, reduce_sum
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential.dmk.loopy_kernels import resolve_transform_kind
-from volumential.wranglers._list_loopty_kernels import (
-    ensure_contiguous_1d,
-    list4_geometry_schedule,
-)
+from volumential._runtime.device import resolve_transform_kind
 
 
-_LIST4_COMPILED_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+@kernel
+def list4_geometry_apply(
+    out: Arr[Fin[n_out_boxes], Fin[ncoeff], np.float64],  # noqa: F821
+    weights: Arr[Fin[n_weights], np.float64],  # noqa: F821
+    gather: Arr[Fin[n_src_rows], Fin[ncoarse], Fin[n_weights]],  # noqa: F821
+    dst_box: Arr[Fin[n_rows], Distinct[Fin[n_out_boxes]]],  # noqa: F821
+    matrix_ids: Arr[Fin[n_rows], Ragged["pairs"], Fin[n_mats]],  # noqa: F821, UP037
+    source_rows: Arr[Fin[n_rows], Ragged["pairs"], Fin[n_src_rows]],  # noqa: F821, UP037
+    matrices: Arr[Fin[n_mats], Fin[ncoeff], Fin[ncoarse], np.float64],  # noqa: F821
+):
+    """Accumulate List 4 P2L geometry-group contributions for one target level."""
+    for row in dst_box.dom:
+        for k in out.dom[0]:
+            out[dst_box[row], k] = reduce_sum(
+                matrices[matrix_ids[row, pair], k, c]
+                * weights[gather[source_rows[row, pair], c]]
+                for pair in matrix_ids.dom[row]
+                for c in gather.dom[0]
+            )
+
+
+@lru_cache(maxsize=64)
+def list4_geometry_schedule(
+    transform_kind: str,
+    wg_size: int = 1,
+    *,
+    split_k: bool = False,
+) -> Schedule:
+    """Build a checked OpenCL :class:`~loopty.Schedule` for :func:`list4_geometry_apply`."""
+    k = list4_geometry_apply
+    sched = Schedule(k, target="opencl").on_groups(k.row)
+    if transform_kind == "gpu":
+        if split_k:
+            if wg_size < 1:
+                raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+            sched = sched.split(k.k, int(wg_size)).on_items(k.k.inner)
+        else:
+            sched = sched.on_items(k.k)
+    elif transform_kind != "cpu":
+        raise ValueError(
+            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
+        )
+    return sched
 
 
 @dataclass(frozen=True)
@@ -32,7 +69,6 @@ class _LevelPlan:
     lev_stop: int
     n_lev_boxes: int
     dst_box: cla.Array
-    counts: cla.Array
     starts: cla.Array
     matrix_ids: cla.Array
     source_rows: cla.Array
@@ -41,50 +77,28 @@ class _LevelPlan:
 
 def _get_list4_compiled(
     wrangler,
-    queue: cl.CommandQueue,
+    ctx: cl.Context,
     transform_kind: str,
     wg_size: int,
     *,
     split_k: bool,
 ):
-    """Return a cached compiled Loopty call for :func:`apply_geometry_groups`."""
+    """Return a context-cached compiled Loopty call for :func:`apply_geometry_groups`."""
     eff_wg = int(wg_size) if (transform_kind == "gpu" and split_k) else 1
-    key = (id(queue), transform_kind, eff_wg, bool(split_k))
+    key = (transform_kind, eff_wg, bool(split_k))
 
     local_cache = getattr(wrangler, "_list4_loopty_compiled", None)
     if local_cache is None:
         local_cache = {}
         wrangler._list4_loopty_compiled = local_cache
     cached = local_cache.get(key)
-    if cached is not None:
+    if cached is not None and cached.context == ctx:
         return cached
 
-    ctx = queue.context
-    try:
-        ctx_cache = _LIST4_COMPILED_CACHE.get(ctx)
-        if ctx_cache is None:
-            ctx_cache = {}
-            _LIST4_COMPILED_CACHE[ctx] = ctx_cache
-    except TypeError:
-        ctx_cache = None
-
-    if ctx_cache is not None:
-        ref = ctx_cache.get(key)
-        if ref is not None:
-            shared = ref()
-            if shared is not None and shared.queue == queue:
-                local_cache[key] = shared
-                return shared
-
     sched = list4_geometry_schedule(transform_kind, eff_wg, split_k=split_k)
-    compiled = sched.compiled(queue).checking_once(
-        "gather", "dst_box", "pairs", "matrix_ids", "source_rows"
+    compiled = sched.compiled(ctx).checking_once(
+        "gather", "dst_box", "matrix_ids", "source_rows"
     )
-    if ctx_cache is not None:
-        try:
-            ctx_cache[key] = weakref.ref(compiled)
-        except TypeError:
-            pass
     local_cache[key] = compiled
     return compiled
 
@@ -132,9 +146,6 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
     def upload_i32(x):
         return cla.to_device(q, np.ascontiguousarray(x, dtype=np.int32))
 
-    def upload_i64(x):
-        return cla.to_device(q, np.ascontiguousarray(x, dtype=np.int64))
-
     for level, (lo, hi) in enumerate(pairwise(level_starts)):
         source = sources[starts_host[lo] : starts_host[hi]]
         if not source.size:
@@ -171,7 +182,6 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
         # Consecutive equal targets form one output row.
         row_starts = np.r_[0, np.flatnonzero(target[1:] != target[:-1]) + 1]
         starts_level = np.r_[row_starts, len(target)]
-        counts_level = np.diff(starts_level)
         lev_start = int(offsets[level])
         lev_stop = int(offsets[level + 1])
         n_lev_boxes = (lev_stop - lev_start) // ncoeff
@@ -183,7 +193,6 @@ def build_geometry_groups(wrangler, layout, targets, starts, lists, *, level_sta
                 lev_stop=lev_stop,
                 n_lev_boxes=n_lev_boxes,
                 dst_box=upload_i32(dst_box),
-                counts=upload_i64(counts_level),
                 starts=upload_i32(starts_level),
                 matrix_ids=upload_i32(matrix_ids),
                 source_rows=upload_i32(np.searchsorted(layout.source_boxes, source)),
@@ -200,9 +209,8 @@ def apply_geometry_groups(wrangler, groups, strengths):
     weights = strengths.with_queue(queue)
     if weights.dtype.kind == "c":
         raise ValueError("a real Laplace geometry plan needs real strengths")
-    weights = ensure_contiguous_1d(queue, weights)
-    if weights.dtype != np.float64:
-        weights = weights.astype(np.float64)
+    if weights.dtype != np.float64 and weights.dtype.kind == "f":
+        weights = weights.astype(np.float64, queue=queue)
 
     gather, plans = groups
     transform_kind, wg_size = resolve_transform_kind(queue, "auto")
@@ -217,7 +225,6 @@ def apply_geometry_groups(wrangler, groups, strengths):
             weights,
             gather,
             plan.dst_box,
-            plan.counts,
             plan.starts,
             plan.matrix_ids,
             plan.source_rows,
@@ -225,35 +232,21 @@ def apply_geometry_groups(wrangler, groups, strengths):
         )
         wait_for = [e for a in arrays for e in a.events]
 
-        def _launch(kind: str):
-            split_k = kind == "gpu" and ncoeff > wg_size
-            compiled = _get_list4_compiled(
-                wrangler, queue, kind, wg_size, split_k=split_k
-            )
-            compiled(
-                wait_for=wait_for or None,
-                out=out_level,
-                weights=weights,
-                gather=gather,
-                dst_box=plan.dst_box,
-                pairs=plan.counts,
-                matrix_ids=Rows(plan.matrix_ids, offsets=plan.starts),
-                source_rows=Rows(plan.source_rows, offsets=plan.starts),
-                matrices=plan.matrices,
-            )
-            return compiled.last_event
-
-        try:
-            evt = _launch(transform_kind)
-        except cl.LogicError as exc:
-            if (
-                transform_kind == "gpu"
-                and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
-            ):
-                evt = _launch("cpu")
-            else:
-                raise
-
-        if evt is not None:
-            result.add_event(evt)
+        split_k = transform_kind == "gpu" and ncoeff > wg_size
+        compiled = _get_list4_compiled(
+            wrangler, queue.context, transform_kind, wg_size, split_k=split_k
+        )
+        compiled(
+            queue=queue,
+            wait_for=wait_for or None,
+            out=out_level,
+            weights=weights,
+            gather=gather,
+            dst_box=plan.dst_box,
+            matrix_ids=Rows(plan.matrix_ids, offsets=plan.starts),
+            source_rows=Rows(plan.source_rows, offsets=plan.starts),
+            matrices=plan.matrices,
+        )
+        if compiled.last_event is not None:
+            result.add_event(compiled.last_event)
     return result

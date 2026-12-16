@@ -90,12 +90,10 @@ Module map
     ``fmm3dpy`` volume-FMM bridge (:class:`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver`)
     using a single fused Loopy canonical-orbit List 1 correction pass, plus a
     standalone ``finufft`` periodic spectral convolution hook.
-  * :mod:`volumential.wranglers.list1_gemm` — portable device-resident Loopy
-    canonical-orbit List 1 evaluator with CPU and GPU transforms (default when
-    ``list1_backend="auto"``).
-  * :mod:`volumential.wranglers.list1_dispatch` and
-    :mod:`volumential.wranglers.list1_evaluators` — List 1 backend selection
-    and OpenCL CSR dispatch.
+  * :mod:`volumential.wranglers.list1_gemm` — portable device-resident Loopty
+    canonical-orbit List 1 evaluator with CPU and GPU transforms.
+  * :mod:`volumential.wranglers.list1_dispatch` — List 1 scaling-policy
+    validation and canonical-orbit CSR dispatch.
   * :mod:`volumential.wranglers.list4_geometry` and
     :mod:`volumential.wranglers.list4_upsampling` — 1D separable sum-factorized
     List 4 source upsampling on host and device.
@@ -103,13 +101,9 @@ Module map
     :mod:`volumential.wranglers.kernel_symmetry`,
     :mod:`volumential.wranglers.nearfield_cache`, and
     :mod:`volumential.wranglers.table_data` — runtime table loading, symmetry
-    metadata, and per-queue caching.
-  * :mod:`volumential.wranglers.box_layout`,
-    :mod:`volumential.wranglers.device_arrays`, and
-    :mod:`volumential.wranglers.timing` — box-node layout,
-    OpenCL buffer helpers, and stage timing.
+    metadata, scaling policies, and per-queue caching.
+  * :mod:`volumential.wranglers.box_layout` — box-node layout validation.
 
-* :mod:`volumential.list1` — OpenCL CSR List 1 interaction kernels.
 * :mod:`volumential.interpolation` — parallel :math:`O(N \log N)` interpolation
   between box-mesh quadrature nodes and :mod:`meshmode` discretizations.
 
@@ -144,10 +138,12 @@ Module map
     sweeps, and precomputed heat-semigroup asymptotic tail corrections for
     2D/3D Laplace and Yukawa.
 
-7. Support utilities
-^^^^^^^^^^^^^^^^^^^^
+7. Layer-0 runtime utilities
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential.kernel_cache` — :mod:`loopy` kernel disk/memory cache.
+* :mod:`volumential._runtime` — shared OpenCL device/context/timing helpers
+  (:mod:`volumential._runtime.device`) and Loopty tensor/particle primitives
+  (:mod:`volumential._runtime.tensor_ops`).
 
 Indices
 -------

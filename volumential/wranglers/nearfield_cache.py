@@ -32,7 +32,6 @@ class NearFieldPayloadCacheMixin:
         self._table_layout_validation_cache = set()
         self._nearfield_device_payload_cache = OrderedDict()
         self._nearfield_device_payload_cache_max = 16
-        self._list1_evaluators = OrderedDict()
 
     def _get_cached_nearfield_payload(
         self,

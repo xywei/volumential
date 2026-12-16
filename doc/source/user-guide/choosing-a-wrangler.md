@@ -44,20 +44,18 @@ parameterized kernels (Helmholtz and Yukawa), assemble per-level tables with
 {func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
 (see {doc}`windowed-rke-tables` and {doc}`table-build-routing`).
 
-On both CPU and GPU devices, both wranglers default (`list1_backend="auto"`) to
-the device-resident transformed Loopy canonical-orbit List 1 evaluator
+On both CPU and GPU devices, both wranglers evaluate List 1 via the
+device-resident Loopty canonical-orbit evaluator
 ({mod}`volumential.wranglers.list1_gemm`), which unpacks only the distinct
 canonical orbits into compact device matrices and executes target-centric CSR
-accumulation entirely in Loopy (unit-stride private scratch buffers on CPU;
-workgroup-shared source buffers with register accumulators on GPU). Passing
-`list1_backend="csr"` selects the general scalar `NearFieldFromCSR` evaluator
-in {mod}`volumential.list1`.
+accumulation entirely on device (private length-$N_q$ staging windows on CPU;
+count-free ragged CSR on GPU).
 
 The GPU column is sumpy everywhere for one reason: `pyfmmlib` is host
 Fortran, so choosing FMMLib on a GPU host moves the **far field** back onto
 the CPU and forfeits the acceleration that made the GPU worth selecting. The
 near-field *kernel* is the same either way — both wranglers apply the table
-through `NearFieldFromCSR` in {mod}`volumential.list1` — but the FMMLib path
+through {mod}`volumential.wranglers.list1_gemm` — but the FMMLib path
 does not keep sumpy's device residency around it: `drive_volume_fmm` brings
 the traversal and sources to the host for that wrangler, and each near-field
 call then uploads its inputs and downloads its result. Treat that as a
@@ -179,8 +177,8 @@ committed CPU row to 2e-6 relative, and the solve's peak device memory is about
 The FFT-based M2L is therefore **not** a bottleneck on a GPU, and there is no
 reason to move a GPU run to FMMLib: its far-field stages are host Fortran, so
 they would take the 139x back off the table. The near-field table apply still
-runs on the device under either wrangler — `NearFieldFromCSR` in
-{mod}`volumential.list1`, which both share — so an FMMLib/GPU run is a hybrid
+runs on the device under either wrangler — {mod}`volumential.wranglers.list1_gemm`,
+which both share — so an FMMLib/GPU run is a hybrid
 rather than a run with an idle GPU, but it pays host round trips per
 near-field call that the sumpy path does not, and none of the numbers above
 were measured on it.
