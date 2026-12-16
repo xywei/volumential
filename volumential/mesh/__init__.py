@@ -49,6 +49,7 @@ from volumential.mesh.meshgen import (
 from volumential.mesh.tree import (
     BoxTree,
     QuadratureOnBoxTree,
+    adapt_boxtree,
     build_particle_tree_from_box_tree,
 )
 
@@ -64,6 +65,7 @@ __all__ = [
     "MeshGen3D",
     "MeshGenBase",
     "QuadratureOnBoxTree",
+    "adapt_boxtree",
     "barycentric_lagrange_weights",
     "build_geometry_info",
     "build_particle_tree_from_box_tree",

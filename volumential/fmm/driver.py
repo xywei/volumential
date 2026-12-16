@@ -9,10 +9,12 @@ the two-pass FMM with table-driven List 1 near-field evaluation.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 import logging
 import os
-from typing import Any, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 import numpy as np
 import pyopencl as cl
@@ -47,6 +49,10 @@ except ImportError:
 
 
 from volumential.mesh.interpolation import interpolate_volume_potential
+
+if TYPE_CHECKING:
+    from volumential.fmm.fmmlib import FPNDFMMLibExpansionWrangler
+    from volumential.fmm.sumpy import FPNDSumpyExpansionWrangler
 
 logger = logging.getLogger(__name__)
 _COINCIDENT_TREE_WARNING_EMITTED = False
@@ -955,6 +961,227 @@ def drive_volume_fmm(
     return result
 
 
+def make_volume_fmm_wrangler(
+    queue: cl.CommandQueue,
+    traversal: Any,
+    target_kernels: Any,
+    near_field_table: Any,
+    quad_order: int,
+    *,
+    fmm_order: int | None = None,
+    fmm_level_to_order: Callable[..., int] | None = None,
+    backend: Literal["sumpy", "fmmlib"] = "sumpy",
+    dtype: np.dtype[Any] | type | None = None,
+    expansion_factory: Any = None,
+    kernel_extra_kwargs: Mapping[str, Any] | None = None,
+    source_extra_kwargs: Mapping[str, Any] | None = None,
+    pde_conforming: Any = "auto",
+    exclude_self: bool = True,
+    **wrangler_kwargs: Any,
+) -> FPNDSumpyExpansionWrangler | FPNDFMMLibExpansionWrangler:
+    """Assemble a volume FMM expansion wrangler for the ``sumpy`` or ``fmmlib`` backend.
+
+    Encapsulates expansion-factory lookup, level-to-order policy,
+    tree-independent data setup, self-exclusion mapping, and wrangler
+    construction into a single factory call.
+
+    Parameters
+    ----------
+    queue:
+        OpenCL command queue used by the wrangler.
+    traversal:
+        :mod:`boxtree` FMM traversal info (with ``traversal.tree``).
+    target_kernels:
+        Single ``sumpy.kernel.Kernel`` or sequence of target kernels sharing
+        a common base kernel.
+    near_field_table:
+        Precomputed :class:`~volumential.tables.table.NearFieldInteractionTable`,
+        list of per-level tables, or kernel-keyed dictionary thereof.
+    quad_order:
+        1D Gauss-Legendre quadrature order per box axis (``>= 1``).
+    fmm_order:
+        Optional constant multipole/local expansion order (mutually exclusive
+        with *fmm_level_to_order*).
+    fmm_level_to_order:
+        Optional callable ``(kernel, kernel_args, tree, level) -> int``.
+    backend:
+        ``"sumpy"`` (default) or ``"fmmlib"``.
+    dtype:
+        Optional output/expansion dtype; inferred from *target_kernels* and
+        *kernel_extra_kwargs* when omitted.
+    expansion_factory:
+        Optional :mod:`sumpy` expansion factory (defaults to
+        ``sumpy.expansion.DefaultExpansionFactory()``).
+    kernel_extra_kwargs:
+        Optional mapping of kernel parameters (e.g. ``{"k": k}`` or
+        ``{"mu": mu}``).
+    source_extra_kwargs:
+        Optional mapping of source-side kernel parameters.
+    pde_conforming:
+        PDE-conforming leaf acceleration setting (default ``"auto"``).
+    exclude_self:
+        Whether to exclude coincident self interactions in direct P2P
+        (default ``True``).
+    **wrangler_kwargs:
+        Additional keyword arguments forwarded to the tree-independent data
+        container (``source_kernels``, ``use_rscale``, ``strength_usage``) or
+        to the concrete wrangler constructor.
+
+    Returns
+    -------
+    FPNDSumpyExpansionWrangler | FPNDFMMLibExpansionWrangler
+        Configured expansion wrangler ready for :func:`drive_volume_fmm`.
+    """
+    from pytools import single_valued
+    from sumpy.expansion import DefaultExpansionFactory
+    from sumpy.kernel import Kernel
+
+    if backend not in ("sumpy", "fmmlib"):
+        raise ValueError(
+            f"Unknown FMM wrangler backend {backend!r}; "
+            "expected 'sumpy' or 'fmmlib'"
+        )
+    if fmm_order is not None and fmm_level_to_order is not None:
+        raise TypeError(
+            "may not specify both fmm_order and fmm_level_to_order"
+        )
+    if quad_order < 1:
+        raise ValueError(f"quad_order must be >= 1, got {quad_order}")
+
+    if isinstance(target_kernels, Kernel):
+        tknls = [target_kernels]
+    else:
+        tknls = list(target_kernels)
+    if not tknls:
+        raise ValueError("target_kernels must not be empty")
+
+    try:
+        fmm_kernel = single_valued(knl.get_base_kernel() for knl in tknls)
+    except ValueError as exc:
+        raise ValueError(
+            "target_kernels must share a single base kernel"
+        ) from exc
+
+    if fmm_level_to_order is not None:
+        level_to_order = fmm_level_to_order
+    else:
+        const_order = (
+            int(fmm_order)
+            if fmm_order is not None
+            else min(16, max(10, 2 * int(quad_order) + 4))
+        )
+
+        def level_to_order(
+            kernel: Any,
+            kernel_args: Any,
+            tree: Any,
+            level: int,
+            _order: int = const_order,
+        ) -> int:
+            return _order
+
+    kernel_kwargs = (
+        dict(kernel_extra_kwargs) if kernel_extra_kwargs is not None else {}
+    )
+    source_kwargs = (
+        dict(source_extra_kwargs) if source_extra_kwargs is not None else {}
+    )
+
+    if dtype is None:
+        is_complex = any(
+            getattr(knl, "is_complex_valued", False) for knl in tknls
+        ) or any(
+            isinstance(val, (complex, np.complexfloating))
+            for val in kernel_kwargs.values()
+        )
+        resolved_dtype = np.dtype(np.complex128 if is_complex else np.float64)
+    else:
+        resolved_dtype = np.dtype(dtype)
+
+    expn_factory = (
+        DefaultExpansionFactory()
+        if expansion_factory is None
+        else expansion_factory
+    )
+    mpole_cls = expn_factory.get_multipole_expansion_class(fmm_kernel)
+    local_cls = expn_factory.get_local_expansion_class(fmm_kernel)
+    mpole_factory = partial(mpole_cls, fmm_kernel)
+    local_factory = partial(local_cls, fmm_kernel)
+
+    extra = dict(wrangler_kwargs)
+    if backend == "sumpy":
+        from volumential.fmm.sumpy import (
+            FPNDSumpyExpansionWrangler,
+            FPNDSumpyTreeIndependentDataForWrangler,
+        )
+
+        source_kernels = extra.pop("source_kernels", None)
+        use_rscale = extra.pop("use_rscale", None)
+        strength_usage = extra.pop("strength_usage", None)
+        tree_indep = FPNDSumpyTreeIndependentDataForWrangler(
+            queue.context,
+            mpole_factory,
+            local_factory,
+            tknls,
+            exclude_self=exclude_self,
+            use_rscale=use_rscale,
+            strength_usage=strength_usage,
+            source_kernels=source_kernels,
+            queue=queue,
+        )
+        self_extra = extra.pop("self_extra_kwargs", None)
+        tree = getattr(traversal, "tree", None)
+        if (
+            self_extra is None
+            and exclude_self
+            and tree is not None
+            and getattr(tree, "sources_are_targets", False)
+        ):
+            self_extra = {
+                "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
+            }
+        return FPNDSumpyExpansionWrangler(
+            tree_indep=tree_indep,
+            queue=queue,
+            traversal=traversal,
+            dtype=resolved_dtype,
+            fmm_level_to_order=level_to_order,
+            near_field_table=near_field_table,
+            quad_order=int(quad_order),
+            source_extra_kwargs=source_kwargs,
+            kernel_extra_kwargs=kernel_kwargs,
+            self_extra_kwargs=self_extra,
+            pde_conforming=pde_conforming,
+            **extra,
+        )
+
+    from volumential.fmm.fmmlib import (
+        FPNDFMMLibExpansionWrangler,
+        FPNDFMMLibTreeIndependentDataForWrangler,
+    )
+
+    tree_indep_fmmlib = FPNDFMMLibTreeIndependentDataForWrangler(
+        queue.context,
+        mpole_factory,
+        local_factory,
+        tknls,
+        exclude_self=exclude_self,
+    )
+    return FPNDFMMLibExpansionWrangler(
+        tree_indep=tree_indep_fmmlib,
+        queue=queue,
+        tree=traversal.tree,
+        near_field_table=near_field_table,
+        dtype=resolved_dtype,
+        fmm_level_to_order=level_to_order,
+        quad_order=int(quad_order),
+        source_extra_kwargs=source_kwargs,
+        kernel_extra_kwargs=kernel_kwargs,
+        pde_conforming=pde_conforming,
+        **extra,
+    )
+
+
 __all__ = [
     "BoxIndexArray",
     "ExpansionWranglerInterface",
@@ -963,4 +1190,5 @@ __all__ = [
     "TreeIndependentDataForWranglerInterface",
     "WranglerProtocol",
     "drive_volume_fmm",
+    "make_volume_fmm_wrangler",
 ]

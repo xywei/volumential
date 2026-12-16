@@ -227,7 +227,7 @@ jobs:
 
       - name: Report executed cases
         if: always()
-        run: python3 scripts/validation_report.py full-accuracy.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
+        run: python3 .github/scripts/validation_report.py full-accuracy.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
 
       - name: Upload full-accuracy results
         if: always()
@@ -270,7 +270,7 @@ jobs:
 
           # --no-lock: uv pip install reads the pins from pyproject.toml, not
           # from uv.lock, so there is nothing to relock for.
-          python scripts/bump_git_pins.py --no-lock | tee dependency-heads.txt
+          python .github/scripts/bump_git_pins.py --no-lock | tee dependency-heads.txt
           {
             echo "### Dependency heads under test"
             echo
@@ -351,7 +351,7 @@ jobs:
 
       - name: Report executed cases
         if: always()
-        run: python3 scripts/validation_report.py pytest.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
+        run: python3 .github/scripts/validation_report.py pytest.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
 
       - name: Upload diagnostics
         if: always()

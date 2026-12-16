@@ -12,6 +12,7 @@ import logging
 import os
 import warnings
 from collections import deque
+from collections.abc import Callable
 from itertools import product
 from typing import NamedTuple
 
@@ -615,13 +616,8 @@ class BoxTree:
             )
         self._sync_device_views()
 
-    def _sync_device_views(self) -> None:
+    def _upload_device_views(self) -> None:
         assert self.queue is not None and self._tree is not None
-        # Single canonical rebuild followed by level restriction (which already
-        # produces a canonical, connected, level-ordered tree when it splits).
-        rebuilt = _rebuild_tob_from_geometry(self._tree)
-        self._tree = _enforce_level_restriction(rebuilt, _already_rebuilt=True)
-
         box_levels = np.asarray(self._tree.box_levels, dtype=self.box_level_dtype)
         box_centers = np.asarray(self._tree.box_centers, dtype=self.coord_dtype)
         active_boxes = np.asarray(self._tree.leaf_boxes, dtype=self.box_id_dtype)
@@ -640,33 +636,230 @@ class BoxTree:
             ]
         )
 
+    def _sync_device_views(self) -> None:
+        assert self.queue is not None and self._tree is not None
+        # Single canonical rebuild followed by level restriction (which already
+        # produces a canonical, connected, level-ordered tree when it splits).
+        rebuilt = _rebuild_tob_from_geometry(self._tree)
+        self._tree = _enforce_level_restriction(rebuilt, _already_rebuilt=True)
+        self._upload_device_views()
+
+    def _require_tree(self):
+        if self._tree is None:
+            raise RuntimeError(
+                "BoxTree has not been initialized; call generate_uniform_boxtree() first"
+            )
+        return self._tree
+
     @property
     def dimensions(self) -> int:
         """Spatial dimension of the tree."""
-        return self._tree.dimensions
+        return self._require_tree().dimensions
 
     @property
     def nboxes(self) -> int:
         """Total number of boxes, leaf and non-leaf."""
-        return self._tree.nboxes
+        return self._require_tree().nboxes
 
     @property
     def nlevels(self) -> int:
         """Number of levels present in the tree."""
-        return int(np.max(self._tree.box_levels)) + 1
+        return int(np.max(self._require_tree().box_levels)) + 1
 
     @property
     def n_active_boxes(self) -> int:
         """Number of leaf boxes."""
-        return len(self._tree.leaf_boxes)
+        return len(self._require_tree().leaf_boxes)
+
+    @property
+    def leaf_boxes(self) -> np.ndarray:
+        """1D integer array of leaf box IDs."""
+        return np.asarray(self._require_tree().leaf_boxes, dtype=np.intp).copy()
+
+    @property
+    def leaf_levels(self) -> np.ndarray:
+        """1D integer array of refinement levels for each leaf box."""
+        tob = self._require_tree()
+        return np.asarray(tob.box_levels[tob.leaf_boxes], dtype=np.intp).copy()
+
+    @property
+    def leaf_centers(self) -> np.ndarray:
+        """``(dim, n_leaves)`` float64 array of leaf box centers."""
+        tob = self._require_tree()
+        return np.asarray(
+            tob.box_centers[:, tob.leaf_boxes], dtype=np.float64
+        ).copy()
+
+    @property
+    def leaf_extents(self) -> np.ndarray:
+        """1D float64 array of side lengths for each leaf box."""
+        return (
+            float(self.root_extent)
+            * np.exp2(-self.leaf_levels.astype(np.float64))
+        ).astype(np.float64, copy=False)
+
+    def copy(self) -> BoxTree:
+        """Return an independent deep copy of this :class:`BoxTree`."""
+        cloned = BoxTree()
+        cloned.queue = self.queue
+        cloned.root_vertex = (
+            None if self.root_vertex is None else self.root_vertex.copy()
+        )
+        cloned.root_extent = self.root_extent
+        cloned.box_id_dtype = self.box_id_dtype
+        cloned.box_level_dtype = self.box_level_dtype
+        cloned.coord_dtype = self.coord_dtype
+        if self._tree is not None:
+            tob = self._tree
+            lstart = getattr(tob, "level_start_box_nrs", None)
+            cloned._tree = _make_tree_of_boxes(
+                tob,
+                box_centers=np.asarray(tob.box_centers).copy(),
+                box_parent_ids=np.asarray(tob.box_parent_ids).copy(),
+                box_child_ids=np.asarray(tob.box_child_ids).copy(),
+                box_levels=np.asarray(tob.box_levels).copy(),
+                level_start_box_nrs=(
+                    None if lstart is None else np.asarray(lstart).copy()
+                ),
+            )
+            if self.queue is not None:
+                cloned._upload_device_views()
+        return cloned
+
+    def refine_leaves(
+        self,
+        refine_mask: np.ndarray,
+        *,
+        coarsen_mask: np.ndarray | None = None,
+        error_on_ignored_flags: bool = False,
+    ) -> None:
+        """Refine (and optionally coarsen) leaves marked by leaf-indexed boolean masks.
+
+        Parameters
+        ----------
+        refine_mask:
+            1D boolean mask of length ``len(self.leaf_boxes)`` marking leaves
+            to split.
+        coarsen_mask:
+            Optional 1D boolean mask of length ``len(self.leaf_boxes)`` marking
+            leaves to coarsen.
+        error_on_ignored_flags:
+            Forwarded to :meth:`refine_and_coarsen`.
+        """
+        leaf_boxes = self.leaf_boxes
+        n_leaves = len(leaf_boxes)
+
+        if isinstance(refine_mask, cl.array.Array):
+            refine_mask = refine_mask.get()
+        refine_arr = np.asarray(refine_mask, dtype=bool)
+        if refine_arr.ndim != 1 or refine_arr.shape[0] != n_leaves:
+            raise ValueError(
+                f"refine_mask must be a 1D array of length {n_leaves}, "
+                f"got shape {refine_arr.shape}"
+            )
+
+        refine_flags = np.zeros(self.nboxes, dtype=bool)
+        refine_flags[leaf_boxes[refine_arr]] = True
+
+        coarsen_flags = np.zeros(self.nboxes, dtype=bool)
+        if coarsen_mask is not None:
+            if isinstance(coarsen_mask, cl.array.Array):
+                coarsen_mask = coarsen_mask.get()
+            coarsen_arr = np.asarray(coarsen_mask, dtype=bool)
+            if coarsen_arr.ndim != 1 or coarsen_arr.shape[0] != n_leaves:
+                raise ValueError(
+                    f"coarsen_mask must be a 1D array of length {n_leaves}, "
+                    f"got shape {coarsen_arr.shape}"
+                )
+            coarsen_flags[leaf_boxes[coarsen_arr]] = True
+
+        if not np.any(refine_flags) and not np.any(coarsen_flags):
+            return
+
+        self.refine_and_coarsen(
+            refine_flags,
+            coarsen_flags,
+            error_on_ignored_flags=error_on_ignored_flags,
+        )
 
     def get_box_extent(self, ibox) -> tuple[np.ndarray, np.ndarray]:
         """Return the (low, high) corners of box *ibox*."""
         if isinstance(ibox, cl.array.Array):
             ibox = int(ibox.get())
-        half = 0.5 * (self.root_extent / (2 ** int(self._tree.box_levels[ibox])))
-        center = self._tree.box_centers[:, ibox]
+        tob = self._require_tree()
+        half = 0.5 * (self.root_extent / (2 ** int(tob.box_levels[ibox])))
+        center = tob.box_centers[:, ibox]
         return (center - half).astype(self.coord_dtype), (center + half).astype(self.coord_dtype)
+
+
+def adapt_boxtree(
+    boxtree: BoxTree,
+    marker: Callable[[BoxTree], np.ndarray],
+    *,
+    max_leaves: int | None = None,
+    max_level: int | None = None,
+    max_passes: int = 32,
+) -> tuple[BoxTree, int]:
+    """Iteratively adapt a :class:`BoxTree` using a leaf-marking callback.
+
+    Starts from an independent copy of *boxtree* and repeatedly queries
+    ``marker(tree)`` for a boolean mask of length ``len(tree.leaf_boxes)``.
+    Each pass refines marked leaves (restoring 2:1 level restriction) until
+    no leaves are marked, *max_level* prevents further refinement, *max_passes*
+    is reached, or the next pass would exceed *max_leaves* (in which case the
+    pass is rolled back via :meth:`BoxTree.copy`).
+
+    Parameters
+    ----------
+    boxtree:
+        Initial :class:`BoxTree` (not modified in place).
+    marker:
+        Callable taking the current :class:`BoxTree` and returning a 1D boolean
+        mask of length ``len(tree.leaf_boxes)``.
+    max_leaves:
+        Optional upper bound on the number of leaf boxes after each pass.
+    max_level:
+        Optional maximum leaf level; leaves already at ``>= max_level`` are
+        never refined.
+    max_passes:
+        Maximum number of refinement passes (default ``32``).
+
+    Returns
+    -------
+    tuple[BoxTree, int]
+        ``(adapted_tree, n_passes)`` where *n_passes* is the number of
+        completed refinement passes.
+    """
+    if max_passes < 0:
+        raise ValueError(f"max_passes must be non-negative, got {max_passes}")
+    if max_leaves is not None and max_leaves < 1:
+        raise ValueError(f"max_leaves must be >= 1, got {max_leaves}")
+    if max_level is not None and max_level < 0:
+        raise ValueError(f"max_level must be >= 0, got {max_level}")
+
+    tree = boxtree.copy()
+    n_passes = 0
+    for _ in range(max_passes):
+        mask = np.asarray(marker(tree), dtype=bool)
+        if mask.ndim != 1 or mask.shape[0] != tree.n_active_boxes:
+            raise ValueError(
+                f"marker must return a 1D mask of length {tree.n_active_boxes}, "
+                f"got shape {mask.shape}"
+            )
+        if max_level is not None:
+            mask = mask & (tree.leaf_levels < max_level)
+        if not np.any(mask):
+            break
+
+        prev_tree = tree.copy() if max_leaves is not None else None
+        tree.refine_leaves(mask)
+        if max_leaves is not None and tree.n_active_boxes > max_leaves:
+            assert prev_tree is not None
+            tree = prev_tree
+            break
+        n_passes += 1
+
+    return tree, n_passes
 
 
 class QuadratureOnBoxTree:

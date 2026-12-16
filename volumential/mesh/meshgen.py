@@ -73,17 +73,37 @@ class MeshGenBase:
         )
         self.quadrature = QuadratureOnBoxTree(self.boxtree, self.quadrature_formula)
 
+    @property
+    def leaf_boxes(self) -> np.ndarray:
+        """1D integer array of leaf box IDs."""
+        return self.boxtree.leaf_boxes
+
+    @property
+    def leaf_levels(self) -> np.ndarray:
+        """1D integer array of refinement levels for each leaf box."""
+        return self.boxtree.leaf_levels
+
+    @property
+    def leaf_centers(self) -> np.ndarray:
+        """``(dim, n_leaves)`` float64 array of leaf box centers."""
+        return self.boxtree.leaf_centers
+
+    @property
+    def leaf_extents(self) -> np.ndarray:
+        """1D float64 array of side lengths for each leaf box."""
+        return self.boxtree.leaf_extents
+
     def _leaf_boxes(self) -> np.ndarray:
-        return np.asarray(self.boxtree._tree.leaf_boxes)
+        return self.leaf_boxes
 
     def _leaf_levels(self) -> np.ndarray:
-        return np.asarray(self.boxtree._tree.box_levels[self._leaf_boxes()])
+        return self.leaf_levels
 
     def _leaf_centers(self) -> np.ndarray:
-        return np.asarray(self.boxtree._tree.box_centers[:, self._leaf_boxes()]).T
+        return self.leaf_centers.T
 
     def _leaf_side_lengths(self) -> np.ndarray:
-        return self.boxtree.root_extent * np.exp2(-self._leaf_levels().astype(np.float64))
+        return self.leaf_extents
 
     def dimension_specific_setup(self) -> None:
         """Promote scalar bounds to ``_target_dim`` or verify existing bounds."""

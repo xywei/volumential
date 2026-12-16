@@ -282,7 +282,6 @@ is not; add `--with plotly` for those.
 :glob:
 
 gallery
-periodic-tail-hybrid
 notebooks/*
 ```
 

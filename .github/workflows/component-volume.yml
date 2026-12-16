@@ -65,7 +65,7 @@ jobs:
         if: always() && hashFiles('volume.xml') != ''
         shell: micromamba-shell {0}
         run: |
-          python scripts/validation_report.py volume.xml volume.csv "$GITHUB_STEP_SUMMARY" --require-suite test.test_component_volume_accuracy
+          python .github/scripts/validation_report.py volume.xml volume.csv "$GITHUB_STEP_SUMMARY" --require-suite test.test_component_volume_accuracy
       - name: Save per-mesh error measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

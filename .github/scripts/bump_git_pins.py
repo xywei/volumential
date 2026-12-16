@@ -17,11 +17,11 @@ require; ``git diff`` shows both files.
 
 Usage::
 
-    python scripts/bump_git_pins.py                  # every pin to its head
-    python scripts/bump_git_pins.py sumpy pytential  # these two to their heads
-    python scripts/bump_git_pins.py loopy=<commit>   # loopy to that commit
-    python scripts/bump_git_pins.py --dry-run        # print the moves only
-    python scripts/bump_git_pins.py --no-lock        # pyproject.toml only
+    python .github/scripts/bump_git_pins.py                 # every pin to head
+    python .github/scripts/bump_git_pins.py sumpy pytential # two pins to head
+    python .github/scripts/bump_git_pins.py loopy=<commit>  # loopy to commit
+    python .github/scripts/bump_git_pins.py --dry-run       # print moves only
+    python .github/scripts/bump_git_pins.py --no-lock       # pyproject.toml only
 
 ``--dry-run`` writes nothing. ``--no-lock`` rewrites ``pyproject.toml`` and
 leaves ``uv.lock`` alone, which is what the weekly dependency-heads job of
@@ -168,7 +168,7 @@ def main() -> None:
         help="rewrite pyproject.toml but do not run uv lock")
     parser.add_argument(
         "--pyproject", type=Path,
-        default=Path(__file__).resolve().parent.parent / "pyproject.toml",
+        default=Path(__file__).resolve().parents[2] / "pyproject.toml",
         help="the pyproject.toml to rewrite (default: this repository's)")
     args = parser.parse_args()
 

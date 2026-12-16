@@ -25,7 +25,6 @@ import tempfile
 import warnings
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import TYPE_CHECKING, Any, override
 
 import numpy as np
@@ -48,7 +47,7 @@ from pytential.source import LayerPotentialSourceBase, evaluate_kernel_arguments
 from pytential.symbolic.mappers import IdentityMapper
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential._runtime.device import to_device, to_host
+from volumential._runtime.device import create_fp64_context, to_device, to_host
 from volumential.mesh.interpolation import (
     _compute_interpolation_lookup_tol,
     interpolate_volume_potential,
@@ -89,6 +88,57 @@ _SUPPORTED_BACKENDS = frozenset(
     }
 )
 _AXIS_SUFFIXES = ("Dx", "Dy", "Dz")
+
+
+# {{{ ArrayContext creation helper
+
+
+def create_array_context(
+    queue: cl.CommandQueue | None = None,
+    *,
+    profiling: bool = False,
+) -> PyOpenCLArrayContext:
+    """Create a :mod:`pytential` :class:`~arraycontext.PyOpenCLArrayContext` on an
+    fp64 OpenCL device.
+
+    When *queue* is ``None``, creates an fp64 OpenCL context via
+    :func:`~volumential.create_fp64_context` and opens a command queue on it
+    (with :attr:`pyopencl.command_queue_properties.PROFILING_ENABLE` when
+    *profiling* is ``True``).
+
+    Parameters
+    ----------
+    queue:
+        Optional existing :class:`pyopencl.CommandQueue`.
+    profiling:
+        If ``True``, enable OpenCL command-queue profiling.  Raises
+        :exc:`ValueError` if an explicit *queue* is passed without
+        ``PROFILING_ENABLE``.
+
+    Returns
+    -------
+    PyOpenCLArrayContext
+        A :class:`pytential.array_context.PyOpenCLArrayContext` bound to *queue*.
+    """
+    from pytential.array_context import (
+        PyOpenCLArrayContext as PytentialPyOpenCLArrayContext,
+    )
+
+    if queue is None:
+        ctx = create_fp64_context()
+        props = cl.command_queue_properties.PROFILING_ENABLE if profiling else 0
+        queue = cl.CommandQueue(ctx, properties=props)
+    elif profiling and not (
+        queue.properties & cl.command_queue_properties.PROFILING_ENABLE
+    ):
+        raise ValueError(
+            "profiling=True requires a command queue created with "
+            "pyopencl.command_queue_properties.PROFILING_ENABLE"
+        )
+    return PytentialPyOpenCLArrayContext(queue)
+
+
+# }}}
 
 
 # {{{ Symbolic helper and optemplate preprocessor
@@ -489,11 +539,29 @@ def _freeze_cache_key_value(val: Any) -> Hashable:
     return (type(scalar).__name__, id(scalar))
 
 
+def _generic_table_cache_name(
+    knl: Kernel,
+    scalar_args: Mapping[str, Any],
+) -> str:
+    """Return a deterministic cache name for an arbitrary :mod:`sumpy` kernel."""
+    base = repr(knl)
+    if not scalar_args:
+        return base
+    params = ",".join(
+        f"{name}={_freeze_cache_key_value(val)!r}"
+        for name, val in sorted(scalar_args.items())
+    )
+    return f"{base}[{params}]"
+
+
 def _classify_sumpy_kernel(
     knl: Kernel,
-) -> tuple[str, int, str | None]:
-    """Return ``(family, dim, deriv_tag)`` for a supported :mod:`sumpy` kernel.
+) -> tuple[str | None, int, str | None]:
+    """Return ``(family, dim, deriv_tag)`` for a :mod:`sumpy` kernel.
 
+    ``family`` is ``"Laplace"``, ``"Helmholtz"``, ``"Yukawa"``, or
+    ``"Biharmonic"`` for built-in fast paths, and ``None`` for any other
+    :mod:`sumpy` kernel (handled by generic Duffy near-field table assembly).
     ``deriv_tag`` is ``None`` for undifferentiated kernels, ``"Dx"``/``"Dy"``/
     ``"Dz"`` for first-order target derivatives, or ``"SrcDx"``/``"SrcDy"``/
     ``"SrcDz"`` for first-order source derivatives.
@@ -524,11 +592,7 @@ def _classify_sumpy_kernel(
         return "Yukawa", int(inner.dim), deriv_tag
     if isinstance(inner, BiharmonicKernel):
         return "Biharmonic", int(inner.dim), deriv_tag
-    raise ValueError(
-        f"Unsupported sumpy kernel {knl!r} for automatic Volumential table lookup; "
-        "supply near_field_table explicitly or use a Laplace/Helmholtz/Yukawa/"
-        "Biharmonic kernel."
-    )
+    return None, int(knl.dim), deriv_tag
 
 
 def _to_dmk_kernel(
@@ -1186,9 +1250,13 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 f"{self.ambient_dim}"
             )
 
+        scalar_args = {
+            name: _scalar_kernel_arg_value(val)
+            for name, val in kernel_args.items()
+        }
         scalar_args_key = tuple(
             (name, _freeze_cache_key_value(val))
-            for name, val in sorted(kernel_args.items())
+            for name, val in sorted(scalar_args.items())
         )
         cache_key = (repr(knl), scalar_args_key)
         if cache_key in self._table_cache:
@@ -1198,7 +1266,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         if self._build_config is not None:
             table_kwargs["build_config"] = self._build_config
 
-        if family in ("Laplace", "Biharmonic"):
+        if family == "Laplace" and deriv_tag in (None, "Dx", "Dy", "Dz"):
             kernel_name = (
                 family if deriv_tag is None else f"{family}-{deriv_tag}"
             )
@@ -1213,18 +1281,18 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             self._table_cache[cache_key] = tbl
             return tbl
 
-        if family in ("Helmholtz", "Yukawa"):
+        if family in ("Helmholtz", "Yukawa") and deriv_tag is None:
             base_knl = knl.get_base_kernel()
             param_name = (
                 base_knl.helmholtz_k_name
                 if family == "Helmholtz"
                 else base_knl.yukawa_lambda_name
             )
-            if param_name not in kernel_args:
+            if param_name not in scalar_args:
                 raise ValueError(
                     f"Missing kernel argument {param_name!r} for {family} kernel"
                 )
-            param_val = _scalar_kernel_arg_value(kernel_args[param_name])
+            param_val = scalar_args[param_name]
             if isinstance(param_val, (complex, np.complexfloating)):
                 if abs(param_val.imag) > 1e-14 * max(1.0, abs(param_val.real)):
                     raise ValueError(
@@ -1236,57 +1304,108 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 param_float = float(param_val)
 
             min_lev, max_lev = self._active_leaf_level_range()
-            if deriv_tag is None:
-                from volumential.tables.windowed_rke import (
-                    assemble_windowed_parameterized_table,
-                )
-
-                rke_cache = self._table_cache_path
-                if rke_cache is None:
-                    rke_cache = os.path.join(
-                        tempfile.gettempdir(),
-                        "volumential_source_windowed_rke.sqlite",
-                    )
-                tables: list[NearFieldInteractionTable] = []
-                for lev in range(min_lev, max_lev + 1):
-                    tbl, _ = assemble_windowed_parameterized_table(
-                        rke_cache,
-                        dim,
-                        family,
-                        self._q_order,
-                        param_float,
-                        source_box_level=lev,
-                        root_extent=float(self._boxtree.root_extent),
-                    )
-                    tables.append(tbl)
-                result_tbl: Any = tables[0] if len(tables) == 1 else tables
-                self._table_cache[cache_key] = result_tbl
-                return result_tbl
-
-            if family == "Yukawa":
-                kernel_name = f"Yukawa-{deriv_tag}"
-                tables = []
-                for lev in range(min_lev, max_lev + 1):
-                    tbl, _ = self.table_manager.get_table(
-                        dim,
-                        kernel_name,
-                        self._q_order,
-                        source_box_level=lev,
-                        queue=queue,
-                        k=param_float,
-                        **table_kwargs,
-                    )
-                    tables.append(tbl)
-                result_tbl = tables[0] if len(tables) == 1 else tables
-                self._table_cache[cache_key] = result_tbl
-                return result_tbl
-
-            raise ValueError(
-                f"Automatic near-field table assembly for {knl!r} is not yet "
-                "supported; pass near_field_table explicitly."
+            from volumential.tables.windowed_rke import (
+                assemble_windowed_parameterized_table,
             )
 
-        raise ValueError(f"Unsupported kernel family {family!r}")
+            rke_cache = self._table_cache_path
+            if rke_cache is None:
+                rke_cache = os.path.join(
+                    tempfile.gettempdir(),
+                    "volumential_source_windowed_rke.sqlite",
+                )
+            tables: list[NearFieldInteractionTable] = []
+            for lev in range(min_lev, max_lev + 1):
+                tbl, _ = assemble_windowed_parameterized_table(
+                    rke_cache,
+                    dim,
+                    family,
+                    self._q_order,
+                    param_float,
+                    source_box_level=lev,
+                    root_extent=float(self._boxtree.root_extent),
+                )
+                tables.append(tbl)
+            result_tbl: Any = tables[0] if len(tables) == 1 else tables
+            self._table_cache[cache_key] = result_tbl
+            return result_tbl
+
+        if family == "Yukawa" and deriv_tag in ("Dx", "Dy", "Dz"):
+            base_knl = knl.get_base_kernel()
+            param_name = base_knl.yukawa_lambda_name
+            if param_name not in scalar_args:
+                raise ValueError(
+                    f"Missing kernel argument {param_name!r} for {family} kernel"
+                )
+            param_val = scalar_args[param_name]
+            param_float = float(np.real(param_val))
+            min_lev, max_lev = self._active_leaf_level_range()
+            kernel_name = f"Yukawa-{deriv_tag}"
+            tables = []
+            for lev in range(min_lev, max_lev + 1):
+                tbl, _ = self.table_manager.get_table(
+                    dim,
+                    kernel_name,
+                    self._q_order,
+                    source_box_level=lev,
+                    queue=queue,
+                    k=param_float,
+                    **table_kwargs,
+                )
+                tables.append(tbl)
+            result_tbl = tables[0] if len(tables) == 1 else tables
+            self._table_cache[cache_key] = result_tbl
+            return result_tbl
+
+        # Generic sumpy kernel fallback (Stokeslet, Stresslet, Biharmonic,
+        # Kelvin, Biot-Savart, Cahn-Hilliard, arbitrary derivatives, etc.).
+        from volumential.kernels.symmetry import inferred_scaling_spec
+
+        extra_table_kwargs = dict(table_kwargs)
+        reserved_keys = {
+            "dim",
+            "kernel_type",
+            "q_order",
+            "source_box_level",
+            "force_recompute",
+            "queue",
+            "sumpy_knl",
+            "build_config",
+        }
+        for arg_name, arg_val in scalar_args.items():
+            if arg_name not in reserved_keys:
+                extra_table_kwargs[arg_name] = arg_val
+
+        generic_name = _generic_table_cache_name(knl, scalar_args)
+        if inferred_scaling_spec(knl) is not None:
+            tbl, _ = self.table_manager.get_table(
+                dim,
+                generic_name,
+                self._q_order,
+                sumpy_knl=knl,
+                source_box_level=0,
+                queue=queue,
+                **extra_table_kwargs,
+            )
+            self._table_cache[cache_key] = tbl
+            return tbl
+
+        min_lev, max_lev = self._active_leaf_level_range()
+        tables = []
+        for lev in range(min_lev, max_lev + 1):
+            tbl, _ = self.table_manager.get_table(
+                dim,
+                generic_name,
+                self._q_order,
+                sumpy_knl=knl,
+                source_box_level=lev,
+                queue=queue,
+                **extra_table_kwargs,
+            )
+            tables.append(tbl)
+        result_tbl = tables[0] if len(tables) == 1 else tables
+        self._table_cache[cache_key] = result_tbl
+        return result_tbl
 
     def _build_table_dict(
         self,
@@ -1424,12 +1543,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         output_dtype: np.dtype[Any],
     ) -> list[cla.Array]:
         """Evaluate volume potentials via ``FPNDSumpyExpansionWrangler``."""
-        from sumpy.expansion import DefaultExpansionFactory
-
-        from volumential.fmm.driver import drive_volume_fmm
-        from volumential.fmm.sumpy import (
-            FPNDSumpyExpansionWrangler,
-            FPNDSumpyTreeIndependentDataForWrangler,
+        from volumential.fmm.driver import (
+            drive_volume_fmm,
+            make_volume_fmm_wrangler,
         )
 
         cache_key = (
@@ -1441,45 +1557,22 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         )
         wrangler = self._solver_cache.get(cache_key)
         if wrangler is None:
-            fmm_kernel = self.get_fmm_kernel(unique_target_kernels)
-            assert fmm_kernel is not None
-            expn_factory = self._extra_kwargs.get(
-                "expansion_factory", DefaultExpansionFactory()
-            )
-            mpole_cls = expn_factory.get_multipole_expansion_class(fmm_kernel)
-            local_cls = expn_factory.get_local_expansion_class(fmm_kernel)
-
             use_explicit_src = any(
                 sk != sk.get_base_kernel() for sk in source_kernels
-            )
-            tree_indep = FPNDSumpyTreeIndependentDataForWrangler(
-                queue.context,
-                partial(mpole_cls, fmm_kernel),
-                partial(local_cls, fmm_kernel),
-                list(unique_target_kernels),
-                exclude_self=True,
-                source_kernels=list(source_kernels) if use_explicit_src else None,
-                queue=queue,
             )
             nftable = self._build_table_dict(
                 unique_target_kernels, scalar_args, queue
             )
-            target_to_source = np.arange(tree.ntargets, dtype=np.int32)
             pde_cfg = (
                 "auto" if self._pde_conforming is None else self._pde_conforming
             )
-            wrangler_kwargs: dict[str, Any] = {
-                "tree_indep": tree_indep,
-                "queue": queue,
-                "traversal": trav,
-                "dtype": np.dtype(output_dtype),
-                "fmm_level_to_order": self._fmm_level_to_order,
-                "near_field_table": nftable,
-                "quad_order": self._q_order,
-                "kernel_extra_kwargs": dict(scalar_args),
-                "self_extra_kwargs": {"target_to_source": target_to_source},
-                "pde_conforming": pde_cfg,
-            }
+            extra_opts: dict[str, Any] = {}
+            if "expansion_factory" in self._extra_kwargs:
+                extra_opts["expansion_factory"] = self._extra_kwargs[
+                    "expansion_factory"
+                ]
+            if use_explicit_src:
+                extra_opts["source_kernels"] = list(source_kernels)
             for opt_key in (
                 "list1_extra_kwargs",
                 "list4_upsampling",
@@ -1487,9 +1580,21 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 "potential_kind",
             ):
                 if opt_key in self._extra_kwargs:
-                    wrangler_kwargs[opt_key] = self._extra_kwargs[opt_key]
+                    extra_opts[opt_key] = self._extra_kwargs[opt_key]
 
-            wrangler = FPNDSumpyExpansionWrangler(**wrangler_kwargs)
+            wrangler = make_volume_fmm_wrangler(
+                queue,
+                trav,
+                unique_target_kernels,
+                nftable,
+                self._q_order,
+                fmm_level_to_order=self._fmm_level_to_order,
+                backend="sumpy",
+                dtype=np.dtype(output_dtype),
+                kernel_extra_kwargs=scalar_args,
+                pde_conforming=pde_cfg,
+                **extra_opts,
+            )
             self._solver_cache[cache_key] = wrangler
 
         src_funcs = [
@@ -1522,12 +1627,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         output_dtype: np.dtype[Any],
     ) -> list[cla.Array]:
         """Evaluate volume potentials via ``FPNDFMMLibExpansionWrangler``."""
-        from sumpy.expansion import DefaultExpansionFactory
-
-        from volumential.fmm.driver import drive_volume_fmm
-        from volumential.fmm.fmmlib import (
-            FPNDFMMLibExpansionWrangler,
-            FPNDFMMLibTreeIndependentDataForWrangler,
+        from volumential.fmm.driver import (
+            drive_volume_fmm,
+            make_volume_fmm_wrangler,
         )
 
         cache_key = (
@@ -1539,37 +1641,29 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         )
         wrangler = self._solver_cache.get(cache_key)
         if wrangler is None:
-            fmm_kernel = self.get_fmm_kernel(unique_target_kernels)
-            assert fmm_kernel is not None
-            expn_factory = self._extra_kwargs.get(
-                "expansion_factory", DefaultExpansionFactory()
-            )
-            mpole_cls = expn_factory.get_multipole_expansion_class(fmm_kernel)
-            local_cls = expn_factory.get_local_expansion_class(fmm_kernel)
-
-            tree_indep = FPNDFMMLibTreeIndependentDataForWrangler(
-                queue.context,
-                partial(mpole_cls, fmm_kernel),
-                partial(local_cls, fmm_kernel),
-                list(unique_target_kernels),
-                exclude_self=True,
-            )
             nftable = self._build_table_dict(
                 unique_target_kernels, scalar_args, queue
             )
             pde_cfg = (
                 "auto" if self._pde_conforming is None else self._pde_conforming
             )
-            wrangler = FPNDFMMLibExpansionWrangler(
-                tree_indep=tree_indep,
-                queue=queue,
-                tree=tree,
-                near_field_table=nftable,
-                dtype=np.dtype(output_dtype),
+            extra_opts: dict[str, Any] = {}
+            if "expansion_factory" in self._extra_kwargs:
+                extra_opts["expansion_factory"] = self._extra_kwargs[
+                    "expansion_factory"
+                ]
+            wrangler = make_volume_fmm_wrangler(
+                queue,
+                trav,
+                unique_target_kernels,
+                nftable,
+                self._q_order,
                 fmm_level_to_order=self._fmm_level_to_order,
-                quad_order=self._q_order,
-                kernel_extra_kwargs=dict(scalar_args),
+                backend="fmmlib",
+                dtype=np.dtype(output_dtype),
+                kernel_extra_kwargs=scalar_args,
                 pde_conforming=pde_cfg,
+                **extra_opts,
             )
             self._solver_cache[cache_key] = wrangler
 
@@ -1835,33 +1929,16 @@ class VolumePotentialSource(LayerPotentialSourceBase):
 
     # }}}
 
-    # {{{ Target routing (self / in_box / out_box)
+    # {{{ Target routing (self / in_box / out_box) and interpolation
 
-    def _get_target_routing(
+    def _build_target_routing_from_coords(
         self,
-        actx: PyOpenCLArrayContext,
-        target_key: Hashable,
-        target_or_discr: Any,
+        queue: cl.CommandQueue,
+        tgt_coords_host: np.ndarray,
     ) -> _TargetRoutingEntry:
-        """Classify non-self target points into ``in_box`` and ``out_box`` and
-        cache the ``AreaQuery`` lookup for ``in_box`` targets.
-        """
-        cache_key = (target_key, id(target_or_discr))
-        cached = self._target_routing_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        queue = actx.queue
+        """Build classification and ``AreaQuery`` routing for ``(dim, N)`` coords."""
         tree, _ = self._ensure_tree_and_traversal()
         dim = self.ambient_dim
-
-        tgt_coords_host = np.stack(
-            [
-                to_host(queue, flatten(coord, actx))
-                for coord in target_or_discr.nodes()
-            ],
-            axis=0,
-        )
         n_targets = int(tgt_coords_host.shape[1])
 
         root_min = np.asarray(self._boxtree.root_vertex, dtype=np.float64)
@@ -1931,7 +2008,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             min_leaf_width = float(self._boxtree.root_extent) * (0.5**max_lev)
             near_boundary_out_box = min_out_dist < min_leaf_width
 
-        entry = _TargetRoutingEntry(
+        return _TargetRoutingEntry(
             n_targets=n_targets,
             in_box_indices=in_box_indices,
             out_box_indices=out_box_indices,
@@ -1942,8 +2019,206 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             near_boundary_out_box=near_boundary_out_box,
             min_out_dist=min_out_dist,
         )
+
+    def _get_target_routing(
+        self,
+        actx: PyOpenCLArrayContext,
+        target_key: Hashable,
+        target_or_discr: Any,
+    ) -> _TargetRoutingEntry:
+        """Classify non-self target points into ``in_box`` and ``out_box`` and
+        cache the ``AreaQuery`` lookup for ``in_box`` targets.
+        """
+        cache_key = (target_key, id(target_or_discr))
+        cached = self._target_routing_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        queue = actx.queue
+        tgt_coords_host = np.stack(
+            [
+                to_host(queue, flatten(coord, actx))
+                for coord in target_or_discr.nodes()
+            ],
+            axis=0,
+        )
+        entry = self._build_target_routing_from_coords(queue, tgt_coords_host)
         self._target_routing_cache[cache_key] = entry
         return entry
+
+    def _coerce_boxtree_field(
+        self,
+        actx: PyOpenCLArrayContext,
+        field: Any,
+    ) -> cla.Array:
+        """Normalize a ``DOFArray`` or flat boxtree array into boxtree order."""
+        from meshmode.dof_array import DOFArray
+
+        if isinstance(field, DOFArray):
+            return self.boxtree_from_dof(actx, field)
+        dev_arr = to_device(actx.queue, field, contiguous=True)
+        if dev_arr.ndim != 1 or dev_arr.size != self.ndofs:
+            raise ValueError(
+                f"Expected a DOFArray or 1D boxtree-ordered array of length "
+                f"{self.ndofs}, got shape {dev_arr.shape}"
+            )
+        return dev_arr
+
+    def _extract_target_coords_host(
+        self,
+        actx: PyOpenCLArrayContext,
+        targets: Any,
+    ) -> np.ndarray:
+        """Extract ``(dim, N)`` host target coordinates from *targets*."""
+        queue = actx.queue
+        dim = self.ambient_dim
+        if isinstance(targets, cla.Array):
+            arr = np.asarray(to_host(queue, targets), dtype=np.float64)
+            if arr.ndim != 2 or arr.shape[0] != dim:
+                raise ValueError(
+                    f"targets array must have shape ({dim}, N), got {arr.shape}"
+                )
+            return arr
+        if isinstance(targets, np.ndarray) and targets.dtype != object:
+            arr = np.asarray(targets, dtype=np.float64)
+            if arr.ndim != 2 or arr.shape[0] != dim:
+                raise ValueError(
+                    f"targets array must have shape ({dim}, N), got {arr.shape}"
+                )
+            return arr
+        if (
+            isinstance(targets, np.ndarray) and targets.dtype == object
+        ) or isinstance(targets, (list, tuple)):
+            comps = list(targets)
+            if len(comps) != dim:
+                raise ValueError(
+                    f"targets sequence must have length {dim}, got {len(comps)}"
+                )
+            host_comps = [
+                np.asarray(to_host(queue, c), dtype=np.float64) for c in comps
+            ]
+            if any(c.ndim != 1 for c in host_comps):
+                raise ValueError(
+                    "each coordinate entry in targets must be a 1D array"
+                )
+            n_pts = host_comps[0].shape[0]
+            if any(c.shape[0] != n_pts for c in host_comps):
+                raise ValueError(
+                    "all coordinate arrays in targets must have equal length"
+                )
+            return np.stack(host_comps, axis=0)
+        raise TypeError(
+            "targets must be a Discretization, PointsTarget, (dim, N) array, "
+            f"or sequence of coordinate arrays; got {type(targets).__name__}"
+        )
+
+    def interpolate(
+        self,
+        actx: PyOpenCLArrayContext,
+        field: Any,
+        targets: Any,
+    ) -> Any:
+        """Interpolate a box-node field onto arbitrary interior *targets*.
+
+        Uses tensor-product barycentric Lagrange interpolation on each leaf box
+        via cached :mod:`boxtree` ``AreaQuery`` lookups.
+
+        Parameters
+        ----------
+        actx:
+            :class:`~arraycontext.PyOpenCLArrayContext` owning the OpenCL queue.
+        field:
+            Scalar :class:`~meshmode.dof_array.DOFArray` on ``density_discr``,
+            flat 1D boxtree-ordered array (:class:`pyopencl.array.Array` or
+            :class:`numpy.ndarray`), or an object array of multiple components.
+        targets:
+            Evaluation targets: a ``(dim, N)`` NumPy or PyOpenCL coordinate
+            array, a sequence / ``obj_array_1d`` of *dim* 1D coordinate arrays,
+            a :class:`~pytential.target.PointsTarget`, or a
+            :class:`~meshmode.discretization.Discretization`.
+
+        Returns
+        -------
+        Any
+            A :class:`~meshmode.dof_array.DOFArray` when *targets* is a
+            :class:`~meshmode.discretization.Discretization`, otherwise a 1D
+            :class:`pyopencl.array.Array` on ``actx.queue``.  For object-array
+            *field* inputs, returns a matching object array of interpolated
+            components.
+        """
+        is_obj_field = isinstance(field, np.ndarray) and field.dtype == object
+        if is_obj_field:
+            flat_components = [
+                self._coerce_boxtree_field(actx, comp) for comp in field.flat
+            ]
+        else:
+            flat_components = [self._coerce_boxtree_field(actx, field)]
+
+        if targets is self.density_discr:
+            outputs: list[Any] = [
+                self.dof_from_boxtree(actx, comp) for comp in flat_components
+            ]
+        else:
+            is_discr = isinstance(targets, Discretization)
+            if hasattr(targets, "nodes") and callable(targets.nodes):
+                routing = self._get_target_routing(
+                    actx, ("interpolate", id(targets)), targets
+                )
+            else:
+                coords_host = self._extract_target_coords_host(actx, targets)
+                routing = self._build_target_routing_from_coords(
+                    actx.queue, coords_host
+                )
+
+            if routing.out_box_indices.size > 0:
+                raise ValueError(
+                    "VolumePotentialSource.interpolate requires all targets to "
+                    f"lie inside the volume bounding box; "
+                    f"{routing.out_box_indices.size} of {routing.n_targets} "
+                    "target(s) lie outside."
+                )
+
+            queue = actx.queue
+            tree, trav = self._ensure_tree_and_traversal()
+            template = actx.thaw(targets.nodes()[0]) if is_discr else None
+            outputs = []
+            for comp in flat_components:
+                if routing.n_targets == 0:
+                    interp_dev = cla.empty(queue, 0, dtype=comp.dtype)
+                else:
+                    interp_dev = interpolate_volume_potential(
+                        routing.in_box_coords_dev,
+                        trav,
+                        None,
+                        comp,
+                        potential_in_tree_order=False,
+                        dim=self.ambient_dim,
+                        tree=tree,
+                        queue=queue,
+                        q_order=self._q_order,
+                        dtype=comp.dtype,
+                        leaves_near_ball_starts=routing.area_starts_dev,
+                        leaves_near_ball_lists=routing.area_lists_dev,
+                    )
+                if is_discr:
+                    assert template is not None
+                    outputs.append(
+                        unflatten(
+                            template,
+                            to_tagged_cl_array(interp_dev),
+                            actx,
+                            strict=False,
+                        )
+                    )
+                else:
+                    outputs.append(interp_dev)
+
+        if is_obj_field:
+            out_arr = np.empty(field.shape, dtype=object)
+            for idx, val in enumerate(outputs):
+                out_arr.flat[idx] = val
+            return out_arr
+        return outputs[0]
 
     def _eval_target_from_boxtree(
         self,
@@ -2112,4 +2387,5 @@ __all__ = [
     "V",
     "VolumePotentialPreprocessor",
     "VolumePotentialSource",
+    "create_array_context",
 ]
