@@ -1,62 +1,52 @@
-"""This example evaluates the volume potential over
-[-0.5, 0.5]^2 with the Laplace kernel.
+# SPDX-License-Identifier: MIT
+"""2D Laplace volume potential on ``[-0.5, 0.5]^2``.
 
-The source is ``f = -Laplacian(u)`` for the Gaussian ``u = exp(-alpha |x|^2)``,
-so ``u`` is the whole-space solution that the computed potential is compared
-against. The integral itself runs over the box only; outside the box the
-Gaussian factor is at most ``exp(-40)`` for ``alpha = 160``, so the source mass
-the box leaves out is at rounding level.
+Evaluates the free-space Laplace volume potential for the manufactured source
+``f = -Laplacian(u)`` with ``u(x) = exp(-alpha |x|^2)`` using
+:class:`~volumential.VolumePotentialSource` and :func:`~volumential.V`.
+Because ``exp(-40)`` is near machine precision at the box boundary for
+``alpha = 160``, the truncated box integral matches the whole-space solution
+``u`` to discretization and FMM accuracy.
 
-Set ``VOLUMENTIAL_GALLERY_OUTPUT_DIR`` to write the documentation gallery figures
-(SVG, requires matplotlib) from the computed data after the solve.
+Set ``VOLUMENTIAL_EXAMPLE_SMOKE=1`` for a quick run, and
+``VOLUMENTIAL_GALLERY_OUTPUT_DIR`` to write the SVG gallery figures
+(``laplace2d_overview.svg`` and ``laplace2d_tree.svg``).
 """
 
-__copyright__ = "Copyright (C) 2017 - 2018 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-"""
+from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
+
+import numpy as np
+from arraycontext import flatten
+
+import pytential
+from pytential import bind, sym
+from sumpy.kernel import LaplaceKernel
+
+from volumential import (
+    DuffyBuildConfig,
+    V,
+    VolumePotentialSource,
+    create_array_context,
+)
+from volumential.kernels.gaussian import (
+    GaussianComponent,
+    GaussianMixture,
+    evaluate_gaussian_laplacian_power,
+    evaluate_gaussian_mixture,
+)
 
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
 
-from functools import partial
-
-import numpy as np
-
-import pyopencl as cl
-import pyopencl.array  # noqa: F401
-
-
-#: Fixed rendering settings for the gallery figures. Together with omitting the
-#: date and software metadata they make a rerun in the same environment
-#: reproduce the SVG files byte for byte.
 _GALLERY_DPI = 150
 _GALLERY_RC = {
     "svg.hashsalt": "volumential-laplace2d",
     "svg.fonttype": "path",
-    # The figures are shown about 600 px wide; keep their labels readable.
     "font.size": 12,
 }
 _GALLERY_SAVE_KWARGS = {
@@ -65,15 +55,25 @@ _GALLERY_SAVE_KWARGS = {
 }
 
 
-def _write_gallery_figures(
-    output_dir, *, points, source, reference, approx, tree, settings
-):
-    """Write the gallery figures from an already-computed Laplace run.
+def _is_smoke_mode() -> bool:
+    return os.environ.get("VOLUMENTIAL_EXAMPLE_SMOKE", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
-    The figures only display data the example has computed: the values at the
-    quadrature nodes, shaded by linear interpolation over a Delaunay
-    triangulation of the nodes, and the tree the FMM traversed.
-    """
+
+def _write_gallery_figures(
+    output_dir: Path,
+    *,
+    points: np.ndarray,
+    source: np.ndarray,
+    reference: np.ndarray,
+    approx: np.ndarray,
+    tree,
+    settings: dict,
+) -> list[Path]:
+    """Write the overview and FMM-tree SVG figures for the documentation gallery."""
     try:
         import matplotlib
 
@@ -96,8 +96,6 @@ def _write_gallery_figures(
     n_nodes = x_coord.size
     triangulation = Triangulation(x_coord, y_coord)
     abs_err = np.abs(approx - reference)
-    # Differences below double-precision rounding of u carry no information,
-    # and a log scale cannot show zero: draw them at eps * max|u|.
     err_floor = np.finfo(abs_err.dtype).eps * np.abs(reference).max()
     err_norm = LogNorm(vmin=err_floor, vmax=max(abs_err.max(), 10 * err_floor))
     source_scale = np.abs(source).max()
@@ -118,15 +116,21 @@ def _write_gallery_figures(
             approx,
             r"Computed volume potential $u_h$",
             r"$u_h$",
-            {"cmap": "viridis", "vmin": potential_range[0],
-             "vmax": potential_range[1]},
+            {
+                "cmap": "viridis",
+                "vmin": potential_range[0],
+                "vmax": potential_range[1],
+            },
         ),
         (
             reference,
             r"Reference $u = e^{-\alpha |x|^2}$ (whole space)",
             r"$u$",
-            {"cmap": "viridis", "vmin": potential_range[0],
-             "vmax": potential_range[1]},
+            {
+                "cmap": "viridis",
+                "vmin": potential_range[0],
+                "vmax": potential_range[1],
+            },
         ),
         (
             np.maximum(abs_err, err_floor),
@@ -183,9 +187,6 @@ def _write_gallery_figures(
             rasterized=True,
             zorder=1,
         )
-        # Coarser levels get thicker, darker outlines, so the hierarchy reads
-        # as nested boxes rather than as one flat grid. The finest level is
-        # drawn first and the root last, on top.
         plotter = TreePlotter(tree)
         box_levels = np.asarray(tree.box_levels)
         level_widths = np.linspace(2.2, 0.4, max(tree.nlevels, 2))
@@ -218,120 +219,19 @@ def _write_gallery_figures(
     return [overview_path, tree_path]
 
 
-def main():
-
-    print("*************************")
-    print("* Setting up...")
-    print("*************************")
-
-    dim = 2
-
-    smoke_mode = os.environ.get("VOLUMENTIAL_EXAMPLE_SMOKE", "").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-
-    # use local SQLite cache; nearfield tables are recomputed on cache miss
-    table_filename = (
-        "nft_laplace2d_smoke.sqlite" if smoke_mode else "nft_laplace2d.sqlite"
-    )
-    root_table_source_extent = 2
-
-    print("Using table cache:", table_filename)
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    smoke_mode = _is_smoke_mode()
 
     if smoke_mode:
-        q_order = 3
-        n_levels = 2
-        m_order = 8
+        q_order, n_levels, m_order = 3, 2, 8
     else:
-        q_order = 9  # quadrature order
-        n_levels = 6  # 2^(n_levels-1) subintervals in 1D
-        m_order = 20  # multipole order
+        q_order, n_levels, m_order = 9, 6, 20
 
-    use_multilevel_table = False
-
-    dtype = np.float64
-    force_direct_evaluation = False
-    # Also evaluate by direct particle-to-particle summation and compare.
-    compare_with_direct_p2p = False
-
-    print("Multipole order =", m_order)
-
-    alpha = 160
-
-    def eval_source(points):
-        norm2 = points[0] ** 2 + points[1] ** 2
-        return -(4 * alpha**2 * norm2 - 4 * alpha) * np.exp(-alpha * norm2)
-
-    def eval_solution(points):
-        norm2 = points[0] ** 2 + points[1] ** 2
-        return np.exp(-alpha * norm2)
-
-    # bounding box
-    a = -0.5
-    b = 0.5
-
-    ctx = cl.create_some_context()
-    queue = cl.CommandQueue(ctx)
-
-    # {{{ generate quad points
-
-    import volumential.mesh.meshgen as mg
-
-    mesh = mg.MeshGen2D(q_order, n_levels, a, b, queue=queue)
-    mesh.print_info()
-    q_points = mesh.get_q_points()
-    q_weights = mesh.get_q_weights()
-
-    assert len(q_points) == len(q_weights)
-    assert q_points.shape[1] == dim
-
-    q_points_host = np.ascontiguousarray(np.transpose(q_points))
-
-    from pytools.obj_array import new_1d as obj_array_1d
-
-    q_points = obj_array_1d(
-        [cl.array.to_device(queue, q_points_host[i]) for i in range(dim)]
-    )
-
-    q_weights = cl.array.to_device(queue, q_weights)
-    # q_radii = cl.array.to_device(queue, q_radii)
-
-    # }}}
-
-    # {{{ discretize the source field
-
-    source_vals = cl.array.to_device(queue, eval_source(q_points_host))
-
-    # particle_weigt = source_val * q_weight
-
-    # }}} End discretize the source field
-
-    # {{{ build tree and traversals
-
-    # Build the particle tree from the mesh's own box tree, so that every leaf
-    # box is a mesh cell holding its q_order**2 Gauss nodes, which is the
-    # geometry the near-field table assumes. A tree built from the particles
-    # alone takes their extent, not [a, b]^2, as its root box, and its leaves
-    # then do not coincide with the mesh cells.
-    from boxtree.array_context import PyOpenCLArrayContext
-
-    actx = PyOpenCLArrayContext(queue)
-    _, _, tree, trav = mg.build_geometry_info(
-        ctx, queue, dim, q_order, mesh,
-        bbox=np.array([[a, b]] * dim, dtype=np.float64),
-    )
-
-    # }}} End build tree and traversals
-
-    # {{{ build near field potential table
-
-    from volumential.tables.table import DuffyBuildConfig
-    from volumential.tables.cache import NearFieldInteractionTableManager
-
-    tm = NearFieldInteractionTableManager(
-        table_filename, root_extent=root_table_source_extent, queue=queue
+    alpha = 160.0
+    domain = (-0.5, 0.5)
+    table_filename = (
+        "nft_laplace2d_smoke.sqlite" if smoke_mode else "nft_laplace2d.sqlite"
     )
     build_config = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
@@ -339,176 +239,85 @@ def main():
         radial_quad_order=21 if smoke_mode else 100,
     )
 
-    if use_multilevel_table:
-        assert (
-            abs(
-                int((b - a) / root_table_source_extent) * root_table_source_extent
-                - (b - a)
-            )
-            < 1e-15
+    actx = create_array_context()
+    vol_src = VolumePotentialSource.from_box(
+        actx,
+        q_order=q_order,
+        nlevels=n_levels,
+        bbox=(domain, domain),
+        fmm_order=m_order,
+        table_cache_path=table_filename,
+        build_config=build_config,
+    )
+
+    mixture = GaussianMixture(
+        name="laplace2d-gaussian",
+        components=(
+            GaussianComponent(amplitude=1.0, center=(0.0, 0.0), alpha=alpha),
+        ),
+    )
+    nodes = vol_src.density_discr.nodes()
+    x_host = actx.to_numpy(flatten(nodes[0], actx))
+    y_host = actx.to_numpy(flatten(nodes[1], actx))
+    points = np.vstack([x_host, y_host])
+
+    f_host = -evaluate_gaussian_laplacian_power(mixture, points, order=1)
+    u_ref_host = evaluate_gaussian_mixture(mixture, points)
+
+    shape = nodes[0][0].shape
+    dof_cls = type(nodes[0])
+    f_dof = dof_cls(actx, (actx.from_numpy(f_host.reshape(shape)),))
+    u_ref_dof = dof_cls(actx, (actx.from_numpy(u_ref_host.reshape(shape)),))
+
+    op = bind(vol_src, V(LaplaceKernel(2), sym.var("f")))
+
+    actx.queue.finish()
+    t0 = time.perf_counter()
+    u_dof = op(actx, f=f_dof)
+    actx.queue.finish()
+    elapsed = time.perf_counter() - t0
+
+    u_host = actx.to_numpy(flatten(u_dof, actx))
+    max_err = float(np.max(np.abs(u_host - u_ref_host)))
+    rel_l2 = float(
+        actx.to_numpy(
+            pytential.norm(vol_src.density_discr, u_dof - u_ref_dof, p=2)
+            / pytential.norm(vol_src.density_discr, u_ref_dof, p=2)
         )
-        nftable = []
-        for lev in range(0, tree.nlevels + 1):
-            print("Getting table at level", lev)
-            tb, _ = tm.get_table(
-                dim,
-                "Laplace",
-                q_order,
-                source_box_level=lev,
-                queue=queue,
-                build_config=build_config,
-            )
-            nftable.append(tb)
-
-        print("Using table list of length", len(nftable))
-
-    else:
-        nftable, _ = tm.get_table(
-            dim,
-            "Laplace",
-            q_order,
-            force_recompute=False,
-            queue=queue,
-            build_config=build_config,
-        )
-
-    # }}} End build near field potential table
-
-    # {{{ sumpy expansion for laplace kernel
-
-    from sumpy.expansion import DefaultExpansionFactory
-    from sumpy.kernel import LaplaceKernel
-
-    knl = LaplaceKernel(dim)
-    out_kernels = [knl]
-
-    expn_factory = DefaultExpansionFactory()
-    local_expn_class = expn_factory.get_local_expansion_class(knl)
-    mpole_expn_class = expn_factory.get_multipole_expansion_class(knl)
-
-    exclude_self = True
-
-    from volumential.fmm import (
-        FPNDExpansionWrangler,
-        FPNDTreeIndependentDataForWrangler,
     )
 
-    tree_indep = FPNDTreeIndependentDataForWrangler(
-        ctx,
-        partial(mpole_expn_class, knl),
-        partial(local_expn_class, knl),
-        out_kernels,
-        exclude_self=exclude_self,
+    print(
+        f"Laplace 2D ({'smoke' if smoke_mode else 'full'}): "
+        f"q={q_order}, nlevels={n_levels}, fmm_order={m_order}, "
+        f"ndofs={vol_src.ndofs}"
     )
-
-    if exclude_self:
-        target_to_source = np.arange(tree.ntargets, dtype=np.int32)
-        self_extra_kwargs = {"target_to_source": target_to_source}
-    else:
-        self_extra_kwargs = {}
-
-    wrangler = FPNDExpansionWrangler(
-        tree_indep=tree_indep,
-        queue=queue,
-        traversal=trav,
-        near_field_table=nftable,
-        dtype=dtype,
-        fmm_level_to_order=lambda kernel, kernel_args, tree, lev: m_order,
-        quad_order=q_order,
-        self_extra_kwargs=self_extra_kwargs,
-    )
-
-    # }}} End sumpy expansion for laplace kernel
-
-    print("*************************")
-    print("* Performing FMM ...")
-    print("*************************")
-
-    # {{{ conduct fmm computation
-
-    import time
-
-    from volumential.fmm.driver import drive_volume_fmm
-
-    queue.finish()
-
-    t0 = time.time()
-
-    (pot,) = drive_volume_fmm(
-        trav,
-        wrangler,
-        source_vals * q_weights,
-        source_vals,
-        direct_evaluation=force_direct_evaluation,
-    )
-    queue.finish()
-
-    t1 = time.time()
-
-    print("Finished in %.2f seconds." % (t1 - t0))
-    print("(%e points per second)" % (len(q_weights) / (t1 - t0)))
-
-    # }}} End conduct fmm computation
-
-    print("*************************")
-    print("* Postprocessing ...")
-    print("*************************")
-
-    # {{{ postprocess and plot
-
-    # print(pot)
-
-    x = q_points[0].get()
-    y = q_points[1].get()
-    ze = eval_solution(np.array([x, y]))
-    zs = pot.get()
-
-    print_error = True
-    if print_error:
-        err = np.max(np.abs(ze - zs))
-        print("Error =", err)
+    print(f"Table cache: {table_filename}")
+    pts_per_s = vol_src.ndofs / max(elapsed, 1e-12)
+    print(f"Elapsed: {elapsed:.3f} s ({pts_per_s:.3e} pts/s)")
+    print(f"Max abs error: {max_err:.3e}")
+    print(f"Relative L2 error: {rel_l2:.3e}")
 
     gallery_output_dir = os.environ.get("VOLUMENTIAL_GALLERY_OUTPUT_DIR")
     if gallery_output_dir:
         written = _write_gallery_figures(
             Path(gallery_output_dir),
-            points=q_points_host,
-            source=source_vals.get(),
-            reference=ze,
-            approx=zs,
-            tree=actx.to_numpy(tree),
+            points=points,
+            source=f_host,
+            reference=u_ref_host,
+            approx=u_host,
+            tree=actx.to_numpy(vol_src.tree),
             settings={
                 "mode": "smoke" if smoke_mode else "full",
                 "alpha": alpha,
                 "q_order": q_order,
                 "n_levels": n_levels,
                 "m_order": m_order,
-                "domain": (a, b),
+                "domain": domain,
             },
         )
         for output_path in written:
             print(f"Wrote {output_path}")
 
-    if compare_with_direct_p2p:
-        print("Performing P2P")
-        (pot_direct,) = drive_volume_fmm(
-            trav,
-            wrangler,
-            source_vals * q_weights,
-            source_vals,
-            direct_evaluation=True,
-        )
-        zds = pot_direct.get()
-
-        print("P2P-FMM diff =", np.max(np.abs(zs - zds)))
-
-        print("P2P Error =", np.max(np.abs(ze - zds)))
-
-    # }}} End postprocess and plot
-
 
 if __name__ == "__main__":
     main()
-
-
-# vim: filetype=pyopencl:foldmethod=marker

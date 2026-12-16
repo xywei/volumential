@@ -1,22 +1,25 @@
 # SPDX-License-Identifier: MIT
 """Dual-Space Multilevel Kernel-Splitting (DMK) multi-kernel and volume example.
 
-Demonstrates Volumential's portable transformed-Loopy DMK solver across:
+Demonstrates Volumential's portable transformed-Loopy DMK solvers across:
 
-1. All five DMK kernel families on 2D and 3D boxtrees
-   (:class:`~volumential.dmk.LaplaceDMKKernel`,
-   :class:`~volumential.dmk.YukawaDMKKernel`,
-   :class:`~volumential.dmk.StokesDMKKernel`,
-   :class:`~volumential.dmk.HelmholtzDMKKernel`, and 3D dyadic
-   :class:`~volumential.dmk.MaxwellDMKKernel`), verified against direct
-   free-space summation and CPU/GPU Loopy transform parity.
-2. End-to-end 2D volume-integral DMK wired to Volumential's precomputed
-   List 1 table via :func:`~volumential.dmk.make_volume_dmk_solver`, evaluated
-   on both uniform and 2:1 graded adaptive boxtrees against an exact Gaussian
-   manufactured solution.
+1. All five point-kernel DMK families on 2D and 3D boxtrees via
+   :class:`~volumential.dmk.DMKBoxTreeSolver` (Laplace, Yukawa, Stokes,
+   Helmholtz, and 3D dyadic Maxwell), verified against direct free-space
+   summation and CPU/GPU Loopy transform parity.
+2. High-level volume-integral DMK through
+   :class:`~volumential.VolumePotentialSource` and :func:`~volumential.V` on
+   both uniform and 2:1-balanced adaptive boxtrees, comparing:
 
-Run with ``VOLUMENTIAL_EXAMPLE_SMOKE=1`` for a quick correctness check (~10 s
-on CPU), or without it for higher accuracy and finer meshes.
+   - ``backend="dmk"`` (fused precomputed List 1 near-field table + DMK), and
+   - ``backend="box_dmk"`` (table-free Box-DMK volume solver).
+
+   When optional Flatiron libraries are installed, :class:`VolumePotentialSource`
+   also supports ``backend="flatiron_pdmk"`` (alias ``"pydmk"``) and
+   ``backend="flatiron_bdmk"`` (alias ``"bdmk"``) with the exact same symbolic
+   expression.
+
+Run with ``VOLUMENTIAL_EXAMPLE_SMOKE=1`` (or ``--smoke``) for a fast check.
 """
 
 from __future__ import annotations
@@ -27,9 +30,18 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from arraycontext import flatten
 
-import pyopencl as cl
+import pytential
+from pytential import bind, sym
+from sumpy.kernel import LaplaceKernel
 
+from volumential import (
+    DuffyBuildConfig,
+    V,
+    VolumePotentialSource,
+    create_array_context,
+)
 from volumential.dmk import (
     DMKBoxTreeSolver,
     HelmholtzDMKKernel,
@@ -37,16 +49,18 @@ from volumential.dmk import (
     MaxwellDMKKernel,
     StokesDMKKernel,
     YukawaDMKKernel,
-    make_volume_dmk_solver,
     select_dmk_parameters,
 )
-from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
-from volumential.tables.table import DuffyBuildConfig
-from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.kernels.gaussian import (
+    GaussianComponent,
+    GaussianMixture,
+    evaluate_gaussian_laplacian_power,
+    evaluate_gaussian_mixture,
+)
+from volumential.mesh import BoxTree, adapt_boxtree
 
 
 def _is_smoke_mode() -> bool:
-    """Return True when ``VOLUMENTIAL_EXAMPLE_SMOKE`` selects fast smoke mode."""
     return os.environ.get("VOLUMENTIAL_EXAMPLE_SMOKE", "").strip().lower() in {
         "1",
         "true",
@@ -54,7 +68,9 @@ def _is_smoke_mode() -> bool:
     }
 
 
-def _direct_free_space_sum(kernel, pts: np.ndarray, weights: np.ndarray) -> np.ndarray:
+def _direct_free_space_sum(
+    kernel, pts: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
     """Evaluate exact direct free-space sum excluding self-interactions."""
     n_pts = pts.shape[0]
     out_dtype = np.complex128 if kernel.is_complex else np.float64
@@ -62,7 +78,7 @@ def _direct_free_space_sum(kernel, pts: np.ndarray, weights: np.ndarray) -> np.n
     out = np.zeros((kernel.n_out, n_pts), dtype=out_dtype)
 
     for i in range(n_pts):
-        dx = (pts[i][None, :] - pts).T  # (dim, n_pts)
+        dx = (pts[i][None, :] - pts).T
         mask = np.ones(n_pts, dtype=bool)
         mask[i] = False
         k_raw = kernel.eval_free_space(dx[:, mask])
@@ -74,22 +90,20 @@ def _direct_free_space_sum(kernel, pts: np.ndarray, weights: np.ndarray) -> np.n
 
 
 def _run_multikernel_suite(
-    ctx: cl.Context,
-    queue: cl.CommandQueue,
-    *,
-    smoke: bool,
-    selected: list[str] | None,
+    actx, *, smoke: bool, selected: list[str] | None
 ) -> None:
     """Verify DMKBoxTreeSolver across Laplace, Yukawa, Stokes, Helmholtz, Maxwell."""
+    eps_std = 1e-6 if smoke else 1e-8
+    n2 = 3 if smoke else 4
     cases = [
-        ("laplace-2d", LaplaceDMKKernel(2), 3 if smoke else 4, 3, 1e-6 if smoke else 1e-8),
-        ("yukawa-2d", YukawaDMKKernel(2, lam=1.7), 3 if smoke else 4, 3, 1e-6 if smoke else 1e-8),
-        ("stokes-2d", StokesDMKKernel(2), 3 if smoke else 4, 3, 1e-6 if smoke else 1e-8),
-        ("helmholtz-2d", HelmholtzDMKKernel(2, k=2.3), 3 if smoke else 4, 3, 1e-6 if smoke else 1e-8),
-        ("laplace-3d", LaplaceDMKKernel(3), 2, 2, 1e-6 if smoke else 1e-8),
-        ("yukawa-3d", YukawaDMKKernel(3, lam=1.7), 2, 2, 1e-6 if smoke else 1e-8),
-        ("stokes-3d", StokesDMKKernel(3), 2, 2, 1e-6 if smoke else 1e-8),
-        ("helmholtz-3d", HelmholtzDMKKernel(3, k=2.3), 2, 2, 1e-6 if smoke else 1e-8),
+        ("laplace-2d", LaplaceDMKKernel(2), n2, 3, eps_std),
+        ("yukawa-2d", YukawaDMKKernel(2, lam=1.7), n2, 3, eps_std),
+        ("stokes-2d", StokesDMKKernel(2), n2, 3, eps_std),
+        ("helmholtz-2d", HelmholtzDMKKernel(2, k=2.3), n2, 3, eps_std),
+        ("laplace-3d", LaplaceDMKKernel(3), 2, 2, eps_std),
+        ("yukawa-3d", YukawaDMKKernel(3, lam=1.7), 2, 2, eps_std),
+        ("stokes-3d", StokesDMKKernel(3), 2, 2, eps_std),
+        ("helmholtz-3d", HelmholtzDMKKernel(3, k=2.3), 2, 2, eps_std),
         ("maxwell-3d", MaxwellDMKKernel(k=2.3), 2, 2, 1e-5 if smoke else 1e-7),
     ]
     if selected:
@@ -104,18 +118,24 @@ def _run_multikernel_suite(
         cases = [c for c in cases if c[0] in allowed]
 
     print("\n=== Part 1: DMKBoxTreeSolver across all 5 kernel families ===")
-    print(f"{'Kernel':<14} {'Dim':>3} {'N_pts':>6} {'RelErr vs Direct':>18} {'CPU/GPU Parity':>16}")
+    print(
+        f"{'Kernel':<14} {'Dim':>3} {'N_pts':>6} "
+        f"{'RelErr vs Direct':>18} {'CPU/GPU Parity':>16}"
+    )
     print("-" * 64)
 
+    queue = actx.queue
     rng = np.random.default_rng(42)
     for name, kernel, n_levels, q_order, eps in cases:
         dim = kernel.dim
-        mesh = (MeshGen2D if dim == 2 else MeshGen3D)(
-            q_order, n_levels, a=-0.5, b=0.5, queue=queue
+        vol_src = VolumePotentialSource.from_box(
+            actx,
+            q_order=q_order,
+            nlevels=n_levels,
+            bbox=tuple((-0.5, 0.5) for _ in range(dim)),
         )
-        _, _, tree, trav = build_geometry_info(
-            ctx, queue, dim, q_order, mesh, a=-0.5, b=0.5
-        )
+        tree = vol_src.tree
+        trav = vol_src.traversal
         max_lev = int(np.max(tree.box_levels.get(queue)))
         plan = select_dmk_parameters(
             dim, kernel, float(tree.root_extent), max_lev, eps=eps
@@ -148,79 +168,106 @@ def _run_multikernel_suite(
 
 
 def _run_volume_potential_demo(
-    ctx: cl.Context,
-    queue: cl.CommandQueue,
-    *,
-    smoke: bool,
-    table_path: Path | None,
+    actx, *, smoke: bool, table_path: Path | None
 ) -> None:
-    """Evaluate 2D uniform and 2:1 graded adaptive Laplace volume potentials."""
+    """Evaluate 2D uniform & adaptive Laplace volume potentials via dmk & box_dmk."""
     dim = 2
     q_order = 4 if smoke else 6
     n_levels = 4 if smoke else 5
-    eps = 1e-7 if smoke else 1e-10
+    eps = 1e-7 if smoke else 1e-9
     alpha = 80.0
-    a, b = -0.5, 0.5
-
-    def _solve_mesh(label: str, mesh: MeshGen2D, nftable) -> None:
-        pts = mesh.get_q_points()
-        w_np = mesh.get_q_weights()
-        r2 = np.sum(pts * pts, axis=1)
-        u_exact = np.exp(-alpha * r2)
-        f_src = (4.0 * alpha - 4.0 * alpha * alpha * r2) * u_exact
-
-        _, _, tree, trav = build_geometry_info(
-            ctx, queue, dim, q_order, mesh, a=a, b=b
-        )
-        solver = make_volume_dmk_solver(
-            queue,
-            tree,
-            trav,
-            LaplaceDMKKernel(dim),
-            nftable,
-            eps=eps,
-            quad_order=q_order,
-        )
-        u_dmk = solver.evaluate(f_src, q_weights=w_np, transform="cpu")
-        u_dmk_gpu = solver.evaluate(f_src, q_weights=w_np, transform="gpu")
-
-        max_err = float(np.max(np.abs(u_dmk - u_exact)))
-        rel_l2 = float(np.linalg.norm(u_dmk - u_exact) / np.linalg.norm(u_exact))
-        parity = float(np.max(np.abs(u_dmk - u_dmk_gpu)))
-        n_leaves = int(np.count_nonzero(tree.box_target_counts_nonchild.get(queue)))
-        print(
-            f"{label:<22} leaves={n_leaves:>4d} pts={pts.shape[0]:>5d} "
-            f"max_err={max_err:.3e} rel_l2={rel_l2:.3e} cpu/gpu={parity:.3e}"
-        )
-        assert rel_l2 < (1e-3 if smoke else 1e-7)
-        assert parity < 1e-12
-
-    print("\n=== Part 2: Volume-integral DMK (fused List 1 table, 2D Laplace) ===")
-    cfg = DuffyBuildConfig(
+    mixture = GaussianMixture(
+        name="dmk-laplace2d-gaussian",
+        components=(
+            GaussianComponent(amplitude=1.0, center=(0.0, 0.0), alpha=alpha),
+        ),
+    )
+    build_cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
         regular_quad_order=12 if smoke else 24,
         radial_quad_order=29 if smoke else 45,
     )
+    expr = V(LaplaceKernel(dim), sym.var("f"))
+
+    def _solve_tree(label: str, boxtree: BoxTree, db_file: Path) -> None:
+        src_dmk = VolumePotentialSource.from_boxtree(
+            actx,
+            boxtree,
+            q_order=q_order,
+            backend="dmk",
+            dmk_eps=eps,
+            table_cache_path=db_file,
+            build_config=build_cfg,
+        )
+        src_box_dmk = src_dmk.copy(backend="box_dmk")
+
+        nodes = src_dmk.density_discr.nodes()
+        pts = np.vstack(
+            [actx.to_numpy(flatten(nodes[ax], actx)) for ax in range(dim)]
+        )
+        f_host = -evaluate_gaussian_laplacian_power(mixture, pts, order=1)
+        u_exact_host = evaluate_gaussian_mixture(mixture, pts)
+
+        shape = nodes[0][0].shape
+        dof_cls = type(nodes[0])
+        f_dof = dof_cls(actx, (actx.from_numpy(f_host.reshape(shape)),))
+        u_exact_dof = dof_cls(actx, (actx.from_numpy(u_exact_host.reshape(shape)),))
+
+        u_dmk = bind(src_dmk, expr)(actx, f=f_dof)
+        u_box_dmk = bind(src_box_dmk, expr)(actx, f=f_dof)
+
+        discr = src_dmk.density_discr
+        ref_norm = pytential.norm(discr, u_exact_dof, p=2)
+        rel_dmk = float(
+            actx.to_numpy(pytential.norm(discr, u_dmk - u_exact_dof, p=2) / ref_norm)
+        )
+        rel_box_dmk = float(
+            actx.to_numpy(
+                pytential.norm(discr, u_box_dmk - u_exact_dof, p=2) / ref_norm
+            )
+        )
+        parity = float(
+            actx.to_numpy(pytential.norm(discr, u_box_dmk - u_dmk, p=2) / ref_norm)
+        )
+        print(
+            f"{label:<22} leaves={boxtree.n_active_boxes:>4d} "
+            f"pts={src_dmk.ndofs:>5d} dmk={rel_dmk:.3e} "
+            f"box_dmk={rel_box_dmk:.3e} parity={parity:.3e}"
+        )
+        tol = 1e-3 if smoke else 1e-6
+        assert rel_dmk < tol
+        assert rel_box_dmk < tol
+        assert parity < (1e-4 if smoke else 1e-6)
+
+    print("\n=== Part 2: Volume-integral DMK vs table-free Box-DMK (2D Laplace) ===")
 
     def _run_with_db(db_file: Path) -> None:
-        with NearFieldInteractionTableManager(
-            str(db_file), root_extent=2.0, queue=queue
-        ) as tm:
-            nftable, _ = tm.get_table(
-                dim, "Laplace", q_order, queue=queue, build_config=cfg
-            )
+        uni_tree = BoxTree()
+        uni_tree.generate_uniform_boxtree(
+            actx.queue,
+            nlevels=n_levels,
+            root_extent=1.0,
+            root_vertex=np.array([-0.5, -0.5], dtype=np.float64),
+        )
+        _solve_tree("2D uniform Laplace", uni_tree, db_file)
 
-        mesh_uni = MeshGen2D(q_order, n_levels, a=a, b=b, queue=queue)
-        _solve_mesh("2D uniform Laplace", mesh_uni, nftable)
+        base_adp = BoxTree()
+        base_adp.generate_uniform_boxtree(
+            actx.queue,
+            nlevels=3,
+            root_extent=1.0,
+            root_vertex=np.array([-0.5, -0.5], dtype=np.float64),
+        )
 
-        mesh_adp = MeshGen2D(q_order, 3, a=a, b=b, queue=queue)
-        for _ in range(2 if smoke else 3):
-            centers = mesh_adp.get_cell_centers()
-            dist = np.linalg.norm(centers, axis=1)
-            mesh_adp.update_mesh(
-                -dist, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
-            )
-        _solve_mesh("2D adaptive Laplace", mesh_adp, nftable)
+        def mark_near_origin(tree: BoxTree) -> np.ndarray:
+            dists = np.linalg.norm(tree.leaf_centers, axis=0)
+            cutoff = np.quantile(dists, 0.25)
+            return dists <= cutoff
+
+        adp_tree, _ = adapt_boxtree(
+            base_adp, mark_near_origin, max_passes=2 if smoke else 3
+        )
+        _solve_tree("2D adaptive Laplace", adp_tree, db_file)
 
     if table_path is not None:
         _run_with_db(table_path)
@@ -235,7 +282,7 @@ def main() -> None:
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="Use fast smoke settings (also enabled by VOLUMENTIAL_EXAMPLE_SMOKE=1).",
+        help="Use fast smoke settings (also enabled via VOLUMENTIAL_EXAMPLE_SMOKE).",
     )
     parser.add_argument(
         "--kernels",
@@ -252,7 +299,7 @@ def main() -> None:
             "maxwell-3d",
         ],
         default=None,
-        help="Optional subset of kernel names for Part 1 (e.g., laplace-2d maxwell-3d).",
+        help="Subset of kernel names for Part 1 (e.g., laplace-2d maxwell-3d).",
     )
     parser.add_argument(
         "--table-cache",
@@ -263,15 +310,12 @@ def main() -> None:
     args = parser.parse_args()
     smoke = args.smoke or _is_smoke_mode()
 
-    ctx = cl.create_some_context(interactive=False)
-    queue = cl.CommandQueue(ctx)
-    dev = queue.device
-    if not dev.double_fp_config:
-        raise RuntimeError(f"DMK example requires an fp64 OpenCL device; got {dev.name}")
+    actx = create_array_context()
+    dev = actx.queue.device
     print(f"OpenCL device: {dev.name} ({dev.platform.name}) | smoke={smoke}")
 
-    _run_multikernel_suite(ctx, queue, smoke=smoke, selected=args.kernels)
-    _run_volume_potential_demo(ctx, queue, smoke=smoke, table_path=args.table_cache)
+    _run_multikernel_suite(actx, smoke=smoke, selected=args.kernels)
+    _run_volume_potential_demo(actx, smoke=smoke, table_path=args.table_cache)
     print("\nAll DMK checks passed.")
 
 
