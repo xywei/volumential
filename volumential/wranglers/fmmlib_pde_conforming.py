@@ -45,20 +45,23 @@ import pyopencl.tools as cl_tools
 from pytools.obj_array import new_1d as obj_array_1d
 from sumpy.array_context import PyOpenCLArrayContext as SumpyPyOpenCLArrayContext
 
-from volumential.dmk.loopy_kernels import (
+from volumential._runtime import (
+    SumpyTimingFuture,
     gather_leaf_particles,
     resolve_transform_kind,
     tensor_contract_nd,
 )
 from volumential.wranglers.box_layout import _compute_box_local_ids
-from volumential.wranglers.kernel_symmetry import _extract_symmetry_source_direction
-from volumential.wranglers.list1_dispatch import (
-    _get_list1_evaluator,
-    _list1_eval_dtype,
+from volumential.wranglers.kernel_symmetry import (
+    CASE_ENCODING_BIAS_DEFAULT,
+    _extract_symmetry_source_direction,
+    check_single_table_source_levels,
+    get_kernel_scaling_policy,
+    scaling_power_and_log_flag,
 )
+from volumential.wranglers.list1_dispatch import _list1_eval_dtype
 from volumential.wranglers.list1_gemm import (
     List1CanonicalCSRPlan,
-    _scaling_power_and_log_flag,
     build_list1_loopy_plan,
 )
 from volumential.wranglers.pde_conforming import (
@@ -85,7 +88,6 @@ from volumential.wranglers.pde_conforming import (
     select_chebyshev_mode_indices,
 )
 from volumential.wranglers.table_data import _table_data_fingerprint
-from volumential.wranglers.timing import SumpyTimingFuture
 
 logger = logging.getLogger(__name__)
 
@@ -300,13 +302,15 @@ class FMMLibPDEConformingEngine:
             payload = wrangler._get_cached_nearfield_payload(
                 cache_key, wrangler.queue, tbl0, tables, eval_dtype
             )
-            near_field = _get_list1_evaluator(
-                wrangler, out_knl, payload["table_data_shapes"], wrangler.list1_extra_kwargs
+            n_tbl = int(payload["table_data_shapes"]["n_tables"])
+            policy = get_kernel_scaling_policy(
+                out_knl, n_tbl, wrangler.list1_extra_kwargs, box_name="sbox"
             )
-            scaling_info = _scaling_power_and_log_flag(near_field)
+            scaling_info = scaling_power_and_log_flag(
+                out_knl, n_tbl, wrangler.list1_extra_kwargs
+            )
             if scaling_info is None:
                 return False, f"unsupported custom List 1 scaling policy for {out_knl!r}"
-            policy = near_field.get_kernel_scaling_policy("sbox")
             if (
                 policy.mode == "canonical_single_table"
                 and scaling_info[0] != 2 - pk.total_deriv_order
@@ -619,18 +623,30 @@ class FMMLibPDEConformingEngine:
             payload = w._get_cached_nearfield_payload(
                 cache_key, queue, tbl0, tables, eval_dtype
             )
-            near_field = _get_list1_evaluator(
-                w, out_knl, payload["table_data_shapes"], w.list1_extra_kwargs
+            n_tbl = int(payload["table_data_shapes"]["n_tables"])
+            policy = get_kernel_scaling_policy(
+                out_knl, n_tbl, w.list1_extra_kwargs, box_name="sbox"
             )
-            scaling_info = _scaling_power_and_log_flag(near_field)
+            scaling_info = scaling_power_and_log_flag(
+                out_knl, n_tbl, w.list1_extra_kwargs
+            )
             if scaling_info is None:
                 raise RuntimeError(
                     f"FMMLibPDEConformingEngine requires supported scaling policy for {out_knl!r}"
                 )
             scaling_power, has_log_disp = scaling_info
-            policy = near_field.get_kernel_scaling_policy("sbox")
-            near_field._check_single_table_source_levels(
-                queue, nlists_dev, tree.box_levels, table_start_lev
+            check_single_table_source_levels(
+                queue,
+                policy,
+                nlists_dev,
+                tree.box_levels,
+                table_start_lev,
+                validation_cache=w._table_layout_validation_cache,
+            )
+            case_encoding_bias = float(
+                (w.list1_extra_kwargs or {}).get(
+                    "case_encoding_bias", CASE_ENCODING_BIAS_DEFAULT
+                )
             )
             orbit_data = payload["get_grouped_orbit_matrices"]()
             plan = build_list1_loopy_plan(
@@ -647,7 +663,7 @@ class FMMLibPDEConformingEngine:
                 root_extent=float(host_tree.root_extent),
                 table_root_extent=float(table_ext),
                 table_starting_level=int(table_start_lev),
-                case_encoding_bias=float(near_field.extra_kwargs["case_encoding_bias"]),
+                case_encoding_bias=case_encoding_bias,
                 scaling_power=scaling_power,
                 has_log_disp=has_log_disp,
                 per_level_tables=(policy.mode == "per_level_tables"),

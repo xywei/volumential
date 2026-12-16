@@ -28,7 +28,11 @@ from volumential.expansion_wrangler_interface import (
     StageResult,
     TreeIndependentDataForWranglerInterface,
 )
-from volumential.wranglers.device_arrays import _resolve_queue, inverse_id_map
+from volumential._runtime.device import (
+    SumpyTimingFuture,
+    _resolve_queue,
+    inverse_id_map,
+)
 from volumential.wranglers.kernel_symmetry import (
     _derive_source_kernels_from_target_kernels,
     _target_kernels_include_source_derivatives,
@@ -40,7 +44,6 @@ from volumential.wranglers.table_data import (
     normalize_near_field_tables,
     validate_near_field_tables,
 )
-from volumential.wranglers.timing import SumpyTimingFuture
 
 
 logger = logging.getLogger(__name__)
@@ -328,7 +331,7 @@ class FPNDSumpyExpansionWrangler(
         self.queue = queue
 
         if "target_to_source" in self.self_extra_kwargs:
-            from volumential.wranglers.device_arrays import tree_order_self_map
+            from volumential._runtime.device import tree_order_self_map
             self.self_extra_kwargs = dict(self.self_extra_kwargs)
             self.self_extra_kwargs["target_to_source"] = tree_order_self_map(
                 self.tree, self.self_extra_kwargs["target_to_source"], queue)

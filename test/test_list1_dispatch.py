@@ -175,33 +175,38 @@ def test_list1_eval_dtype(configured, is_complex, expected):
     assert np.dtype(_list1_eval_dtype(configured, knl)) == np.dtype(expected)
 
 
-def test_core_keeps_the_wranglers_list1_evaluator():
-    from volumential.list1 import NearFieldFromCSR
-    from volumential.wranglers.list1_dispatch import _get_list1_evaluator
-
-    wrangler = SimpleNamespace(potential_kind=1)
-    shapes = {"n_tables": 1, "n_q_points": 4, "n_table_entries": 10, "n_cases": 9}
-
-    first = _get_list1_evaluator(wrangler, _kernel(), dict(shapes), {})
-    assert isinstance(first, NearFieldFromCSR)
-    assert first.potential_kind == 1
-    # The same inputs on the same wrangler give the same evaluator back, so
-    # its kernel, executors and level check survive between calls.
-    assert _get_list1_evaluator(wrangler, _kernel(), dict(shapes), {}) is first
-    assert list(wrangler._list1_evaluators.values()) == [first]
-
-    # Other keyword arguments, or another wrangler, build their own.
-    other = _get_list1_evaluator(
-        wrangler, _kernel(), dict(shapes), {"case_encoding_warn_tol": 1e-3}
+def test_scaling_policy_helpers_and_backend_validation():
+    from volumential.wranglers.kernel_symmetry import (
+        get_kernel_scaling_policy,
+        scaling_power_and_log_flag,
     )
-    assert other is not first
-    assert len(wrangler._list1_evaluators) == 2
-    assert (
-        _get_list1_evaluator(
-            SimpleNamespace(potential_kind=1), _kernel(), dict(shapes), {}
+    from volumential.wranglers.list1_dispatch import apply_list1_tables
+
+    knl = _kernel()
+    p_single = get_kernel_scaling_policy(knl, 1, {})
+    assert p_single.mode == "canonical_single_table"
+    assert scaling_power_and_log_flag(knl, 1, {}) == (2, True)
+
+    p_multi = get_kernel_scaling_policy(knl, 3, {})
+    assert p_multi.mode == "per_level_tables"
+    assert scaling_power_and_log_flag(knl, 3, {}) == (0, False)
+
+    with pytest.raises(ValueError, match="list1_backend"):
+        apply_list1_tables(
+            SimpleNamespace(),
+            queue=None,
+            tree=None,
+            out_pot=None,
+            out_kernel=knl,
+            near_field_tables=[],
+            list1_extra_kwargs={"list1_backend": "csr"},
+            table_root_extent=1.0,
+            table_starting_level=0,
+            target_boxes=None,
+            neighbor_source_boxes_starts=None,
+            neighbor_source_boxes_lists=None,
+            mode_coefs=None,
         )
-        is not first
-    )
 
 
 # vim: filetype=pyopencl:foldmethod=marker

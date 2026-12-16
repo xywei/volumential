@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Parity, caching, and edge-case tests for portable Loopy canonical-orbit List 1."""
+"""Parity, caching, and edge-case tests for portable Loopty canonical-orbit List 1."""
 
 from functools import partial
 from types import SimpleNamespace
@@ -25,11 +25,132 @@ from volumential.wranglers import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
+from volumential.wranglers.box_layout import _compute_box_local_ids
+from volumential.wranglers.kernel_symmetry import (
+    CASE_ENCODING_BIAS_DEFAULT,
+    get_kernel_scaling_policy,
+    scaling_power_and_log_flag,
+)
 
 try:
     from _opencl_test_utils import create_fp64_context_or_skip
 except ImportError:
     from test._opencl_test_utils import create_fp64_context_or_skip
+
+
+def _eval_list1_numpy_reference(
+    queue,
+    trav,
+    wrangler,
+    knl,
+    tables,
+    src_host: np.ndarray,
+    *,
+    pot_kind: int = 1,
+) -> np.ndarray:
+    """Exact pure-NumPy reference evaluator derived independently from table entries."""
+    table_list = tables if isinstance(tables, list) else [tables]
+    table0 = table_list[0]
+    tree = trav.tree
+    dim = int(knl.dim)
+    n_q = int(table0.n_q_points)
+
+    full_mats = [
+        np.asarray(tbl.reconstruct_full_table_from_symmetry()).reshape(-1, n_q, n_q)
+        for tbl in table_list
+    ]
+    case_indices = np.asarray(table0.case_indices, dtype=np.int32)
+    mode_nmlz0 = np.asarray(table0.mode_normalizers)
+    ext_nmlz = [
+        np.asarray(
+            getattr(
+                tbl, "kernel_exterior_normalizers", np.zeros(n_q, dtype=np.float64)
+            )
+        )
+        for tbl in table_list
+    ]
+
+    policy = get_kernel_scaling_policy(
+        knl, len(table_list), wrangler.list1_extra_kwargs, box_name="sbox"
+    )
+    scaling_info = scaling_power_and_log_flag(
+        knl, len(table_list), wrangler.list1_extra_kwargs
+    )
+    assert scaling_info is not None
+    scaling_power, has_log_disp = scaling_info
+    per_level = policy.mode == "per_level_tables"
+
+    box_centers = tree.box_centers.get(queue)
+    box_levels = tree.box_levels.get(queue)
+    box_starts = tree.box_target_starts.get(queue)
+    box_counts = tree.box_target_counts_nonchild.get(queue)
+    lids = _compute_box_local_ids(queue, tree, n_q).get(queue)
+    tboxes = trav.target_boxes.get(queue)
+    nstarts = trav.neighbor_source_boxes_starts.get(queue)
+    nlists = trav.neighbor_source_boxes_lists.get(queue)
+
+    root_extent = float(tree.root_extent)
+    table_root_extent = float(table0.source_box_extent)
+    table_starting_level = int(
+        np.round(np.log(root_extent / table_root_extent) / np.log(2.0))
+    )
+
+    out_dtype = np.result_type(src_host.dtype, full_mats[0].dtype)
+    out = np.zeros_like(src_host, dtype=out_dtype)
+
+    def _box_q_indices(ibox: int) -> np.ndarray:
+        beg = int(box_starts[ibox])
+        raw = beg + np.arange(n_q, dtype=np.int64)
+        idx = np.empty(n_q, dtype=np.int64)
+        idx[lids[raw]] = raw
+        return idx
+
+    for row, tb in enumerate(tboxes.tolist()):
+        if int(box_counts[tb]) == 0:
+            continue
+        t_idx = _box_q_indices(tb)
+        acc = np.zeros(n_q, dtype=out_dtype)
+        for p in range(int(nstarts[row]), int(nstarts[row + 1])):
+            sb = int(nlists[p])
+            if int(box_counts[sb]) == 0:
+                continue
+            s_idx = _box_q_indices(sb)
+            s_lev = int(box_levels[sb])
+            s_ext = root_extent * (0.5**s_lev)
+            vec_int = np.rint(
+                (box_centers[:, tb] - box_centers[:, sb]) / s_ext * 4.0
+            ).astype(int)
+            cid = int(case_indices[table0.case_encode(vec_int)])
+            tlev = (
+                int(np.clip(s_lev - table_starting_level, 0, len(table_list) - 1))
+                if per_level
+                else 0
+            )
+            scale = (
+                1.0
+                if scaling_power == 0
+                else (s_ext / table_root_extent) ** scaling_power
+            )
+            acc += (scale * src_host[s_idx]) @ full_mats[tlev][cid]
+            if has_log_disp:
+                ratio = s_ext / table_root_extent
+                disp_factor = (-0.5 / np.pi) * (ratio**2) * np.log(ratio)
+                acc += disp_factor * np.dot(src_host[s_idx], mode_nmlz0)
+        if pot_kind == 2:
+            t_lev = int(box_levels[tb])
+            t_ext_tlev = (
+                int(np.clip(t_lev - table_starting_level, 0, len(table_list) - 1))
+                if per_level
+                else 0
+            )
+            t_scale = (
+                1.0
+                if scaling_power == 0
+                else (root_extent * (0.5**t_lev) / table_root_extent) ** scaling_power
+            )
+            acc += src_host[t_idx] * ext_nmlz[t_ext_tlev] * t_scale
+        out[t_idx] = acc
+    return out
 
 
 def _eval_pair(
@@ -64,18 +185,7 @@ def _eval_pair(
         potential_kind=pot_kind, kernel_extra_kwargs=kextra or {},
         list1_extra_kwargs={"list1_backend": backend, "list1_transform": transform},
     )
-    w_csr = FPNDExpansionWrangler(
-        ti, queue, trav, dtype, lambda *_: 8, tables, q_order,
-        potential_kind=pot_kind, kernel_extra_kwargs=kextra or {},
-        list1_extra_kwargs={"list1_backend": "csr"},
-    )
     (p_loopy,), _ = w_loopy.eval_direct(
-        trav.target_boxes,
-        trav.neighbor_source_boxes_starts,
-        trav.neighbor_source_boxes_lists,
-        src_dev,
-    )
-    (p_csr,), _ = w_csr.eval_direct(
         trav.target_boxes,
         trav.neighbor_source_boxes_starts,
         trav.neighbor_source_boxes_lists,
@@ -83,7 +193,10 @@ def _eval_pair(
     )
     queue.finish()
 
-    # Verify a non-None device CSR plan was built and the requested transform launched.
+    p_ref = _eval_list1_numpy_reference(
+        queue, trav, w_loopy, knl, tables, src, pot_kind=pot_kind
+    )
+
     payloads = list(w_loopy._nearfield_device_payload_cache.values())
     assert payloads, "expected cached nearfield payload"
     plans = payloads[-1].get("list1_loopy_plans", {})
@@ -98,7 +211,7 @@ def _eval_pair(
     else:
         assert launched_transforms, "expected a Loopy List 1 transform to launch"
 
-    return p_loopy.get(queue), p_csr.get(queue), w_loopy
+    return p_loopy.get(queue), p_ref, w_loopy
 
 
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
@@ -110,8 +223,8 @@ def _eval_pair(
         (3, "Laplace", 3, 3),
     ],
 )
-def test_list1_loopy_matches_csr_uniform(tmp_path, dim, kernel_name, q_order, nlevels, transform):
-    """Both CPU and GPU Loopy canonical-orbit transforms match OpenCL CSR to machine precision."""
+def test_list1_loopy_matches_reference_uniform(tmp_path, dim, kernel_name, q_order, nlevels, transform):
+    """Both CPU and GPU Loopty canonical-orbit transforms match exact reference to machine precision."""
     ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
     mesh = (
@@ -132,15 +245,15 @@ def test_list1_loopy_matches_csr_uniform(tmp_path, dim, kernel_name, q_order, nl
         if kernel_name == "Laplace-Dx"
         else LaplaceKernel(dim)
     )
-    p_loopy, p_csr, _ = _eval_pair(
+    p_loopy, p_ref, _ = _eval_pair(
         ctx, queue, trav, knl, tbl, q_order, np.float64, transform=transform
     )
-    np.testing.assert_allclose(p_loopy, p_csr, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(p_loopy, p_ref, rtol=1e-13, atol=1e-14)
 
 
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
-def test_list1_loopy_matches_csr_adaptive_2d_and_multilevel_helmholtz(tmp_path, transform):
-    """Loopy canonical-orbit matches CSR on a 2:1 graded adaptive tree for single-table Laplace (with rank-1 log disp) and multi-level complex128 Helmholtz."""
+def test_list1_loopy_matches_reference_adaptive_2d_and_multilevel_helmholtz(tmp_path, transform):
+    """Loopty canonical-orbit matches exact reference on a 2:1 graded adaptive tree for single-table Laplace (with rank-1 log disp), exterior potential, and multi-level complex128 Helmholtz."""
     ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
     q_order = 4
@@ -148,7 +261,6 @@ def test_list1_loopy_matches_csr_adaptive_2d_and_multilevel_helmholtz(tmp_path, 
     bt.generate_uniform_boxtree(
         queue, root_vertex=np.array([-0.5, -0.5]), root_extent=1.0, nlevels=3
     )
-    # Refine one quadrant twice with 2:1 level restriction to produce a 3-level graded tree
     for _ in range(2):
         centers = bt.box_centers.get(queue)
         is_leaf = np.all(bt._tree.box_child_ids == 0, axis=0)
@@ -169,17 +281,17 @@ def test_list1_loopy_matches_csr_adaptive_2d_and_multilevel_helmholtz(tmp_path, 
         str(tmp_path / "lap.sqlite"), root_extent=1.0, progress_bar=False
     ) as mgr:
         t_lap, _ = mgr.get_table(2, "Laplace", q_order, queue=queue)
-    p_l, p_c, _ = _eval_pair(
+    p_l, p_ref, _ = _eval_pair(
         ctx, queue, trav, LaplaceKernel(2), t_lap, q_order, np.float64, transform=transform
     )
-    np.testing.assert_allclose(p_l, p_c, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(p_l, p_ref, rtol=1e-13, atol=1e-14)
 
-    # 2. Exterior potential (potential_kind == 2) + legacy backend='gemm' alias
+    # 2. Exterior potential (potential_kind == 2)
     t_lap_ext = t_lap
     orig_ext = t_lap_ext.kernel_exterior_normalizers
     try:
         t_lap_ext.kernel_exterior_normalizers = np.linspace(0.5, 1.5, t_lap_ext.n_q_points)
-        p_ext_l, p_ext_c, _ = _eval_pair(
+        p_ext_l, p_ext_ref, _ = _eval_pair(
             ctx,
             queue,
             trav,
@@ -189,9 +301,9 @@ def test_list1_loopy_matches_csr_adaptive_2d_and_multilevel_helmholtz(tmp_path, 
             np.float64,
             pot_kind=2,
             transform=transform,
-            backend="gemm",
+            backend="auto",
         )
-        np.testing.assert_allclose(p_ext_l, p_ext_c, rtol=1e-13, atol=1e-14)
+        np.testing.assert_allclose(p_ext_l, p_ext_ref, rtol=1e-13, atol=1e-14)
     finally:
         t_lap_ext.kernel_exterior_normalizers = orig_ext
 
@@ -203,7 +315,7 @@ def test_list1_loopy_matches_csr_adaptive_2d_and_multilevel_helmholtz(tmp_path, 
         )[0]
         for lev in range(min_lev, max_lev + 1)
     ]
-    p_lh, p_ch, _ = _eval_pair(
+    p_lh, p_refh, _ = _eval_pair(
         ctx,
         queue,
         trav,
@@ -214,11 +326,11 @@ def test_list1_loopy_matches_csr_adaptive_2d_and_multilevel_helmholtz(tmp_path, 
         kextra={"k": 3.0},
         transform=transform,
     )
-    np.testing.assert_allclose(p_lh, p_ch, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(p_lh, p_refh, rtol=1e-13, atol=1e-14)
 
 
 def test_list1_loopy_rejects_unknown_backend_and_transform(tmp_path):
-    """Unknown list1_backend or list1_transform raises ValueError."""
+    """Unknown or retired list1_backend / list1_transform raises ValueError."""
     ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
     mesh = mg.MeshGen2D(2, 2, -0.5, 0.5, queue=queue)
@@ -242,8 +354,9 @@ def test_list1_loopy_rejects_unknown_backend_and_transform(tmp_path):
 
     for bad_kwargs, match in [
         ({"list1_backend": "bogus"}, "list1_backend"),
+        ({"list1_backend": "csr"}, "list1_backend"),
+        ({"list1_backend": "gemm"}, "list1_backend"),
         ({"list1_backend": "loopy", "list1_transform": "bogus"}, "list1_transform"),
-        ({"list1_backend": "csr", "list1_transform": "bogus"}, "list1_transform"),
     ]:
         wrangler = FPNDExpansionWrangler(
             ti, queue, trav, np.float64, lambda *_: 6, tbl, 2,

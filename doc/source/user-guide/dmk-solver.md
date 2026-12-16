@@ -73,8 +73,8 @@ run on the OpenCL device using compiled {mod}`loopy` kernels from
 (`transform="auto" | "cpu" | "gpu"`):
 
 - **P2Proxy / Proxy2P / Proxy2PW / PW2Proxy / Upward & Downward M2M–L2L**:
-  factored 1D axis contractions via {func}`~volumential.dmk.loopy_kernels.tensor_contract_nd`
-  and {func}`~volumential.dmk.loopy_kernels.contract_axis`.
+  factored 1D axis contractions via `tensor_contract_nd`
+  and `contract_axis` (in `volumential._runtime.tensor_ops`).
 - **Plane-wave colleague translation (root + levels $0 \dots L-1$)**:
   {func}`~volumential.dmk.loopy_kernels.pw_directional_colleague_translate`
   (1D factored directional shifts on complete non-leaf lattice levels, with

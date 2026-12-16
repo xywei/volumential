@@ -22,7 +22,11 @@ the far field (:mod:`~volumential.wranglers.list4_upsampling`), and assorted
 device-array, kernel-introspection and layout-validation helpers.
 """
 
-from volumential.wranglers.device_arrays import inverse_id_map, level_to_rscale
+from volumential._runtime.device import (
+    SumpyTimingFuture,
+    inverse_id_map,
+    level_to_rscale,
+)
 from volumential.wranglers.flatiron_fmm import (
     FlatironFMMVolumeSolver,
     FusedPointQuadList1Correction,
@@ -48,7 +52,6 @@ from volumential.wranglers.sumpy_backend import (
     FPNDSumpyTreeIndependentDataForWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
-from volumential.wranglers.timing import SumpyTimingFuture
 
 
 __all__ = [

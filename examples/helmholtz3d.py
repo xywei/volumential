@@ -42,71 +42,10 @@ import pyopencl as cl
 import pyopencl.array  # noqa: F401
 
 import volumential.meshgen as mg
+from volumential._runtime.device import create_fp64_context
 
 
 logger = logging.getLogger(__name__)
-
-
-def _device_supports_fp64(device):
-    has_khr_fp64 = "cl_khr_fp64" in getattr(device, "extensions", "").split()
-    has_double_config = bool(getattr(device, "double_fp_config", 0))
-    return has_khr_fp64 or has_double_config
-
-
-def _select_opencl_device(cl_module):
-    try:
-        platforms = cl_module.get_platforms()
-    except cl_module.LogicError as exc:
-        raise RuntimeError(f"OpenCL platforms unavailable: {exc}") from exc
-
-    for platform in platforms:
-        for dev in platform.get_devices():
-            if dev.type & cl_module.device_type.GPU and _device_supports_fp64(dev):
-                return dev
-
-    for platform in platforms:
-        for dev in platform.get_devices():
-            if dev.type & cl_module.device_type.CPU and _device_supports_fp64(dev):
-                return dev
-
-    raise RuntimeError("No OpenCL GPU/CPU device with fp64 support found")
-
-
-def _create_opencl_context(cl_module):
-    """Honor ``PYOPENCL_CTX`` when it is set; otherwise pick a device.
-
-    With the variable set, the context is exactly the one device it selects;
-    a selector that matches several devices, or one without fp64, is an
-    error. Without the variable, :func:`_select_opencl_device` prefers the
-    first fp64-capable GPU and falls back to an fp64-capable CPU.
-    """
-    if not os.environ.get("PYOPENCL_CTX"):
-        return cl_module.Context([_select_opencl_device(cl_module)])
-
-    # Pass the selector as answers: with the environment alone,
-    # create_some_context would prefer PYOPENCL_TEST when it is also set.
-    context = cl_module.create_some_context(
-        interactive=False, answers=os.environ["PYOPENCL_CTX"].split(":")
-    )
-    # A selector such as portable:0,1 gives a context with several devices,
-    # and a queue built without naming one would silently use the first.
-    if len(context.devices) != 1:
-        raise RuntimeError(
-            f"PYOPENCL_CTX selects {len(context.devices)} devices: "
-            + ", ".join(device.name for device in context.devices)
-            + "; select exactly one"
-        )
-    lacking = [
-        device.name
-        for device in context.devices
-        if not _device_supports_fp64(device)
-    ]
-    if lacking:
-        raise RuntimeError(
-            "PYOPENCL_CTX selects a device without fp64 support: "
-            + ", ".join(lacking)
-        )
-    return context
 
 
 def _is_smoke_mode():
@@ -298,7 +237,7 @@ def run_convergence_study(smoke_mode=None):
     )
     logger.info("Using table cache: %s", table_filename)
 
-    ctx = _create_opencl_context(cl)
+    ctx = create_fp64_context(cl)
     queue = cl.CommandQueue(ctx)
     logger.info(
         "OpenCL device: %s on %s", queue.device.name, queue.device.platform.name

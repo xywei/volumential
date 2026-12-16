@@ -28,13 +28,15 @@ def _fallback_kernel_revision() -> str:
     rel_paths = [
         "version.py",
         "volume_fmm.py",
-        "list1.py",
         "nearfield_potential_table.py",
-        "kernel_cache.py",
         "interpolation.py",
         "dmk/loopy_kernels.py",
     ]
     # Sorted so the digest does not depend on directory iteration order.
+    rel_paths += sorted(
+        f"_runtime/{module_path.name}"
+        for module_path in (source_root / "_runtime").glob("*.py")
+    )
     rel_paths += sorted(
         f"wranglers/{module_path.name}"
         for module_path in (source_root / "wranglers").glob("*.py")

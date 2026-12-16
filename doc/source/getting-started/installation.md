@@ -61,7 +61,7 @@ is also the recipe for any environment that produces evidence.
 ## Prerequisites
 
 - Python **3.12** or **3.13** (`requires-python = ">=3.12,<3.14"`, matching
-  `loopty>=0.7.1`). Python 3.12 is the version CI tests.
+  `loopty>=0.8.0`). Python 3.12 is the version CI tests.
 - An **OpenCL runtime**. [PoCL](https://portablecl.org/) is the default tested
   backend; a vendor ICD (CUDA, ROCm) works too.
 - **`uv`**.

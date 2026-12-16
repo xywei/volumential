@@ -42,38 +42,67 @@ def test_invalid_order_and_boundary_point():
 
 def test_list1_adds_expected_exterior_to_constant_density():
     """Isolate the exterior term with zero interior entries for a constant field."""
+    from types import SimpleNamespace
+
     from _opencl_test_utils import create_table_build_queue_or_skip
     from pyopencl.array import to_device, zeros
-    from sumpy.kernel import LaplaceKernel
 
-    from volumential.list1 import NearFieldFromCSR
+    from volumential.wranglers.list1_gemm import (
+        GroupedOrbitMatrices,
+        build_list1_loopy_plan,
+        execute_list1_loopy,
+        upload_grouped_orbit_matrices,
+    )
 
     queue = create_table_build_queue_or_skip()
-    evaluator = NearFieldFromCSR(
-        LaplaceKernel(2),
-        dict(n_tables=1, n_q_points=1, n_cases=1, n_table_entries=1),
-        potential_kind=2)
     exterior = FractionalLaplacianExterior(0.5).on_box([[0.5, 0.5]], 1)
-
-    def device(data, dtype=np.int32):
-        return to_device(queue, np.array(data, dtype=dtype))
-
-    zero = device([0])
-    one = device([1])
+    orbit_data = GroupedOrbitMatrices(
+        canonical_matrices=np.zeros((1, 1, 1, 1), dtype=np.float64),
+        case_to_orbit=np.zeros(1, dtype=np.int32),
+        case_fwd_perm=np.zeros((1, 1), dtype=np.int32),
+        case_inv_perm=np.zeros((1, 1), dtype=np.int32),
+        case_sign=np.ones(1, dtype=np.int8),
+        mode_nmlz=np.zeros((1, 1), dtype=np.float64),
+        exterior_mode_nmlz=np.array([exterior], dtype=np.float64),
+        case_indices=np.zeros(1, dtype=np.int32),
+        encoding_base=1,
+        encoding_shift=0,
+        n_q_points=1,
+        n_tables=1,
+        dim=2,
+    )
+    orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
+    plan = build_list1_loopy_plan(
+        queue=queue,
+        orbit_data=orbit_data,
+        box_centers=np.array([[0.5], [0.5]], dtype=np.float64),
+        box_levels=np.array([0], dtype=np.int32),
+        box_target_starts=np.array([0], dtype=np.int32),
+        box_target_counts=np.array([1], dtype=np.int32),
+        particle_local_ids=np.array([0], dtype=np.int32),
+        target_boxes=np.array([0], dtype=np.int32),
+        neighbor_source_boxes_starts=np.array([0, 1], dtype=np.int32),
+        neighbor_source_boxes_lists=np.array([0], dtype=np.int32),
+        root_extent=1.0,
+        table_root_extent=1.0,
+        table_starting_level=0,
+        case_encoding_bias=1.0e-10,
+        scaling_power=0,
+        has_log_disp=False,
+        per_level_tables=False,
+        potential_kind=2,
+    )
+    assert plan is not None
     coefficient = 3.25
-    result, _ = evaluator(
-        queue, result=zeros(queue, 1, np.float64),
-        box_centers=device([[0.5], [0.5]], np.float64), box_levels=device([0], np.uint8),
-        box_source_counts_nonchild=one, box_target_counts_nonchild=one,
-        box_source_starts=zero, box_target_starts=zero, case_indices=zero,
-        encoding_base=np.int32(1), encoding_shift=np.int32(0), mode_nmlz_combined=device([[0.]], np.float64),
-        exterior_mode_nmlz_combined=device([exterior], np.float64),
-        mode_qpoint_map=device([[0]]), mode_case_map=device([[0]]),
-        mode_case_scale=device([[1.]], np.float64), table_entry_ids=zero,
-        table_entry_scales=device([1.], np.float64), root_extent=np.float64(1), table_root_extent=np.float64(1),
-        table_starting_level=0, neighbor_source_boxes_starts=device([0, 1]),
-        neighbor_source_boxes_lists=zero, mode_coefs=device([coefficient], np.float64),
-        table_data_combined=device([[0.]], np.float64), target_boxes=zero,
-        source_mode_ids=zero, target_point_ids=zero)
+    result, evt = execute_list1_loopy(
+        wrangler=SimpleNamespace(queue=queue),
+        queue=queue,
+        orbit_data=orbit_data,
+        orbit_dev=orbit_dev,
+        plan=plan,
+        mode_coefs=to_device(queue, np.array([coefficient], dtype=np.float64)),
+        out_pot=zeros(queue, 1, np.float64),
+    )
+    evt.wait()
     # The normalized exterior integral at the square center, s=1/2, is 4 sqrt(2)/pi.
-    assert result.get()[0] == pytest.approx(coefficient * 4*np.sqrt(2)/pi, rel=1e-12)
+    assert result.get(queue)[0] == pytest.approx(coefficient * 4 * np.sqrt(2) / pi, rel=1e-12)

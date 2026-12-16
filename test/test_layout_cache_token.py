@@ -15,11 +15,13 @@ import pyopencl as cl
 import pyopencl.array as cla
 
 
-def test_list1_and_box_layout_share_one_token_function():
-    from volumential import list1
-    from volumential.wranglers import box_layout
+def test_kernel_symmetry_and_box_layout_share_one_token_function():
+    from volumential.wranglers import box_layout, kernel_symmetry
 
-    assert list1._array_layout_cache_token is box_layout._array_layout_cache_token
+    assert (
+        kernel_symmetry._array_layout_cache_token
+        is box_layout._array_layout_cache_token
+    )
 
 
 def test_token_names_the_buffer_and_the_queue_only_when_given(ctx_factory):
@@ -48,11 +50,11 @@ def test_token_names_the_buffer_and_the_queue_only_when_given(ctx_factory):
     assert _array_layout_cache_token(host, queue) == ("py", id(host))
 
 
-def test_list1_imports_cleanly_in_a_fresh_process():
-    """``volumential.list1`` now imports from ``volumential.wranglers``."""
-    for module in ("volumential.list1", "volumential.wranglers"):
+def test_runtime_and_wranglers_import_cleanly_in_a_fresh_process():
+    """``volumential._runtime`` and ``volumential.wranglers`` import cleanly in any order."""
+    for module in ("volumential._runtime", "volumential.wranglers"):
         subprocess.run(
-            [sys.executable, "-c", f"import {module}; import volumential.list1"],
+            [sys.executable, "-c", f"import {module}; import volumential.wranglers"],
             check=True,
         )
 

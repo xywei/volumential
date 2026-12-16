@@ -33,7 +33,7 @@ from volumential.expansion_wrangler_interface import (
     StageResult,
     TreeIndependentDataForWranglerInterface,
 )
-from volumential.wranglers.device_arrays import inverse_id_map
+from volumential._runtime.device import SumpyTimingFuture, inverse_id_map
 from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
 from volumential.wranglers.list1_dispatch import apply_list1_tables
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
@@ -42,7 +42,6 @@ from volumential.wranglers.table_data import (
     normalize_near_field_tables,
     validate_near_field_tables,
 )
-from volumential.wranglers.timing import SumpyTimingFuture
 
 logger = logging.getLogger(__name__)
 

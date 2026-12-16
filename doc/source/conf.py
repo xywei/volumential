@@ -82,7 +82,8 @@ nitpick_ignore = [
     # boxtree no longer documents ``DeviceDataRecord``, so the base class of
     # the interpolation lookups is absent from its inventory.
     ("py:class", "boxtree.tools.DeviceDataRecord"),
-    # mpmath and pyfmmlib publish no objects.inv at all.
+    # loopty, mpmath and pyfmmlib publish no objects.inv at all.
+    ("py:mod", "loopty"),
     ("py:mod", "mpmath"),
     ("py:mod", "pyfmmlib"),
 ]
@@ -93,6 +94,11 @@ nitpick_ignore_regex = [
     # it with: the bare alias under Sphinx 8, a private ``numpy._typing``
     # path under Sphinx 9, at a depth that moves with the numpy version.
     ("py:class", r"([\w.]+\.)?ArrayLike"),
+    # loopty publishes no Sphinx inventory; ignore its annotation types.
+    ("py:class", r"loopty(\.[\w.]+)?"),
+    ("py:class", r"(Schedule|Kernel|Program|Compiled|LaunchPlan|PolymorphicCompiled)"),
+    # Private _runtime layer is excluded from autosummary by coverage_ignore_modules.
+    ("py:class", r"volumential\._runtime\.[\w.]+"),
 ]
 
 

@@ -27,13 +27,15 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
     source_root = Path(version.__file__).resolve().parent
 
     generated_kernel_modules = [
-        "kernel_cache.py",
         "volume_fmm.py",
-        "list1.py",
         "nearfield_potential_table.py",
         "interpolation.py",
         "dmk/loopy_kernels.py",
     ]
+    generated_kernel_modules += sorted(
+        f"_runtime/{path.name}"
+        for path in (source_root / "_runtime").glob("*.py")
+    )
     generated_kernel_modules += sorted(
         f"wranglers/{path.name}"
         for path in (source_root / "wranglers").glob("*.py")
