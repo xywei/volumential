@@ -125,9 +125,12 @@ def test_no_raw_loopy_make_kernel_in_migrated_modules() -> None:
                 for alias in node.names:
                     if alias.name == "loopy" or alias.name.startswith("loopy."):
                         return True
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module == "loopy" or node.module.startswith("loopy."):
-                    return True
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and (node.module == "loopy" or node.module.startswith("loopy."))
+            ):
+                return True
         return False
 
     fmm_root = Path(fmm_driver.__file__).resolve().parent
@@ -1227,8 +1230,7 @@ def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
 
     def _imported_modules(py_path: Path) -> set[str]:
         rel = py_path.relative_to(pkg_root).with_suffix("")
-        pkg_parts = list(rel.parts[:-1]) if rel.name == "__init__" else list(rel.parts[:-1])
-        cur_pkg = ["volumential", *pkg_parts]
+        cur_pkg = ["volumential", *rel.parts[:-1]]
         tree = ast.parse(py_path.read_text(encoding="utf-8"))
         mods: set[str] = set()
         for node in ast.walk(tree):

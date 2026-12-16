@@ -1,0 +1,684 @@
+# SPDX-License-Identifier: MIT
+"""CI architecture, zero-raw-loopy, and full Loopty obligation quality gates.
+
+Enforces three repository-wide invariants without requiring an OpenCL device:
+
+1. **Strict acyclic layering** across ``volumential/``:
+   ``_runtime`` / ``version`` (Layer 0) -> ``kernels`` (Layer 1) ->
+   ``mesh`` (Layer 2) -> ``tables`` (Layer 3) ->
+   ``fmm`` (Layer 4A) & ``dmk`` (Layer 4B) ->
+   ``source`` (Layer 5A) & ``extensions`` (Layer 5B).
+2. **Zero raw ``loopy`` / ``make_kernel``** anywhere under ``volumential/``
+   except the single justified dynamic symbolic Duffy AST compiler in
+   ``volumential/tables/table.py``.
+3. **Complete Loopty 0.8 obligation & schedule discharge** (0 ``REFUTED``) for
+   every top-level ``@kernel`` across all 6 kernel modules in ``volumential/``,
+   plus an exhaustiveness check ensuring newly added ``@kernel`` definitions
+   cannot bypass the gate.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib
+from pathlib import Path
+
+import numpy as np
+from lanky.ledger import Status
+from loopty.kernel import Kernel as LooptyKernel
+from loopty.oracle import IslOracle
+from loopty.typing import facts_for
+
+import volumential
+from volumential._runtime import tensor_ops
+from volumential.dmk import ops as dmk_ops
+from volumential.fmm import list4 as fmm_list4
+from volumential.fmm.pde_conforming import kernels as pde_kernels
+from volumential.mesh import interpolation as mesh_interp
+from volumential.tables import list1 as tables_list1
+
+
+_VOLUMENTIAL_ROOT = Path(volumential.__file__).resolve().parent
+
+# Explicit architectural layer assignment: (layer_rank, sibling_group)
+# Imports are strictly allowed only to:
+#   - strictly lower layers (target_rank < source_rank), OR
+#   - the exact same (layer_rank, sibling_group).
+_LAYER_MAP: dict[str, tuple[int, str]] = {
+    "version": (0, "version"),
+    "_runtime": (0, "_runtime"),
+    "kernels": (1, "kernels"),
+    "mesh": (2, "mesh"),
+    "tables": (3, "tables"),
+    "fmm": (4, "fmm"),
+    "dmk": (4, "dmk"),
+    "source": (5, "source"),
+    "extensions": (5, "extensions"),
+}
+
+# Only this file is permitted to import raw ``loopy`` or call ``make_kernel``.
+_ALLOWED_RAW_LOOPY_FILES = frozenset({"volumential/tables/table.py"})
+
+_KERNEL_MODULES = (
+    "volumential._runtime.tensor_ops",
+    "volumential.tables.list1",
+    "volumential.mesh.interpolation",
+    "volumential.fmm.list4",
+    "volumential.fmm.pde_conforming.kernels",
+    "volumential.dmk.ops",
+)
+
+
+def _module_top_component(module_name: str) -> str | None:
+    """Return the first subpackage/module name below ``volumential``."""
+    parts = module_name.split(".")
+    if parts[0] != "volumential":
+        return None
+    return parts[1] if len(parts) > 1 else None
+
+
+def _file_to_module_name(path: Path) -> str:
+    """Convert a ``.py`` path inside ``volumential/`` to its dotted module name."""
+    rel = path.relative_to(_VOLUMENTIAL_ROOT.parent)
+    parts = list(rel.with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _resolve_imported_volumential_targets(
+    path: Path, tree: ast.AST
+) -> list[tuple[int, str]]:
+    """Return ``(lineno, target_module)`` for each ``volumential`` import."""
+    mod_name = _file_to_module_name(path)
+    is_pkg = path.name == "__init__.py"
+    pkg_parts = mod_name.split(".") if is_pkg else mod_name.split(".")[:-1]
+
+    targets: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                if name == "volumential" or name.startswith("volumential."):
+                    targets.append((node.lineno, name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                up = node.level - 1
+                base = pkg_parts[: len(pkg_parts) - up] if up else list(pkg_parts)
+                if node.module:
+                    resolved = ".".join([*base, node.module])
+                else:
+                    resolved = ".".join(base)
+                if resolved == "volumential" or resolved.startswith("volumential."):
+                    if resolved == "volumential":
+                        for alias in node.names:
+                            targets.append(
+                                (node.lineno, f"volumential.{alias.name}")
+                            )
+                    else:
+                        targets.append((node.lineno, resolved))
+            elif node.module and (
+                node.module == "volumential"
+                or node.module.startswith("volumential.")
+            ):
+                if node.module == "volumential":
+                    for alias in node.names:
+                        targets.append((node.lineno, f"volumential.{alias.name}"))
+                else:
+                    targets.append((node.lineno, node.module))
+    return targets
+
+
+def test_strict_acyclic_layering() -> None:
+    """Verify strict acyclic layer boundaries across all ``volumential/`` modules."""
+    py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
+    assert py_files
+
+    violations: list[str] = []
+    graph: dict[str, set[str]] = {}
+
+    for path in py_files:
+        rel = path.relative_to(_VOLUMENTIAL_ROOT.parent).as_posix()
+        mod_name = _file_to_module_name(path)
+        src_comp = _module_top_component(mod_name)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+
+        if src_comp is None:
+            # Top-level ``volumential/__init__.py`` may re-export from any layer.
+            continue
+
+        assert src_comp in _LAYER_MAP, (
+            f"Unregistered top-level module/package {src_comp!r} in {rel}; "
+            "assign it an architectural layer in _LAYER_MAP."
+        )
+        src_rank, src_group = _LAYER_MAP[src_comp]
+
+        for lineno, target_mod in _resolve_imported_volumential_targets(path, tree):
+            tgt_comp = _module_top_component(target_mod)
+            if tgt_comp is None:
+                violations.append(
+                    f"{rel}:{lineno}: subpackage imports root 'volumential' directly"
+                )
+                continue
+            if tgt_comp not in _LAYER_MAP:
+                continue
+            tgt_rank, tgt_group = _LAYER_MAP[tgt_comp]
+            graph.setdefault(src_group, set()).add(tgt_group)
+
+            # Layer 0 siblings: _runtime and version must not depend on each other
+            # upward; same rank requires same sibling group.
+            if tgt_rank > src_rank:
+                violations.append(
+                    f"{rel}:{lineno}: upward import from Layer {src_rank} "
+                    f"({src_group}) to Layer {tgt_rank} ({tgt_group}) "
+                    f"via {target_mod}"
+                )
+            elif tgt_rank == src_rank and tgt_group != src_group:
+                violations.append(
+                    f"{rel}:{lineno}: forbidden cross-sibling import at Layer "
+                    f"{src_rank} from {src_group!r} to {tgt_group!r} "
+                    f"via {target_mod}"
+                )
+
+    assert not violations, "Layering violations found:\n" + "\n".join(violations)
+
+    # Confirm source.py sits at Layer 5A and nothing below Layer 5 imports it.
+    for group, deps in graph.items():
+        if group != "source":
+            assert "source" not in deps, (
+                f"Module group {group!r} must not import Layer-5A 'source'"
+            )
+
+
+def test_zero_raw_loopy_across_volumential() -> None:
+    """Only ``volumential/tables/table.py`` may use raw ``loopy``."""
+    py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
+    assert py_files
+
+    violations: list[str] = []
+    for path in py_files:
+        rel = path.relative_to(_VOLUMENTIAL_ROOT.parent).as_posix()
+        if rel in _ALLOWED_RAW_LOOPY_FILES:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "loopy" or alias.name.startswith("loopy."):
+                        violations.append(
+                            f"{rel}:{node.lineno}: import {alias.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and (
+                    node.module == "loopy" or node.module.startswith("loopy.")
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno}: from {node.module} import ..."
+                    )
+            elif isinstance(node, ast.Attribute) and node.attr == "make_kernel":
+                violations.append(f"{rel}:{node.lineno}: .make_kernel reference")
+
+    assert not violations, (
+        "Disallowed raw loopy usage outside volumential/tables/table.py:\n"
+        + "\n".join(violations)
+    )
+
+
+def _assert_all_obligations_decided(
+    oracle: IslOracle,
+    kern,
+    schedules,
+    checked_names: set[str],
+    *,
+    base_name: str | None = None,
+) -> None:
+    """Assert 0 REFUTED facts and every term/schedule obligation is decided."""
+    checked_names.add(kern.term.name if base_name is None else base_name)
+    term_facts = facts_for(kern.term)
+    assert term_facts, f"expected non-empty facts for {kern.term.name}"
+    for fact in term_facts:
+        assert fact.status is not Status.REFUTED, f"{kern.term.name}: {fact}"
+        if fact.status is Status.DECIDED:
+            continue
+        assert fact.status is Status.ASSUMED, f"{kern.term.name}: {fact}"
+        verdict = oracle.decide(fact.term)
+        assert verdict.ok, (
+            f"{kern.term.name} {fact.kind}: {fact.statement} -> {verdict}"
+        )
+
+    for sched in schedules:
+        assert sched.buildable == (True, ""), (
+            kern.term.name,
+            sched,
+            sched.buildable,
+        )
+        sched_facts = sched.facts()
+        assert sched_facts, f"expected non-empty schedule facts for {kern.term.name}"
+        for fact in sched_facts:
+            assert fact.status is not Status.REFUTED, f"{kern.term.name}: {fact}"
+            if fact.kind == "assumption":
+                assert fact.status is Status.ASSUMED, f"{kern.term.name}: {fact}"
+            else:
+                assert fact.status is Status.DECIDED, f"{kern.term.name}: {fact}"
+
+
+def test_all_volumential_loopty_kernels_discharged() -> None:
+    """Every top-level Loopty 0.8 ``@kernel`` and schedule discharges cleanly."""
+    oracle = IslOracle()
+    checked: set[str] = set()
+
+    # 1. Layer 0: volumential._runtime.tensor_ops (7 kernels)
+    _assert_all_obligations_decided(
+        oracle,
+        tensor_ops.pack_int_to_inexact_kernel,
+        [tensor_ops._pack_int_to_inexact_schedule()],
+        checked,
+    )
+    for take_real in (False, True):
+        for accum in (False, True):
+            _assert_all_obligations_decided(
+                oracle,
+                tensor_ops.contract_axis_kernel.specialize(
+                    take_real=take_real, accumulate=accum
+                ),
+                [
+                    tensor_ops.contract_axis_schedule("cpu").specialize(
+                        take_real=take_real, accumulate=accum
+                    ),
+                    tensor_ops.contract_axis_schedule("gpu", 16).specialize(
+                        take_real=take_real, accumulate=accum
+                    ),
+                ],
+                checked,
+                base_name=tensor_ops.contract_axis_kernel.term.name,
+            )
+    _assert_all_obligations_decided(
+        oracle,
+        tensor_ops.gather_boxes_kernel,
+        [
+            tensor_ops.gather_boxes_schedule("cpu"),
+            tensor_ops.gather_boxes_schedule("gpu", 16),
+        ],
+        checked,
+    )
+    for accum in (False, True):
+        _assert_all_obligations_decided(
+            oracle,
+            tensor_ops.scatter_boxes_kernel.specialize(accumulate=accum),
+            [
+                tensor_ops.scatter_boxes_schedule("cpu").specialize(accumulate=accum),
+                tensor_ops.scatter_boxes_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tensor_ops.scatter_boxes_kernel.term.name,
+        )
+        _assert_all_obligations_decided(
+            oracle,
+            tensor_ops.scatter_add_leaf_particles_kernel.specialize(accumulate=accum),
+            [
+                tensor_ops.scatter_add_leaf_particles_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                tensor_ops.scatter_add_leaf_particles_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tensor_ops.scatter_add_leaf_particles_kernel.term.name,
+        )
+    _assert_all_obligations_decided(
+        oracle,
+        tensor_ops.gather_leaf_particles_kernel,
+        [
+            tensor_ops.gather_leaf_particles_schedule("cpu", weighted=False),
+            tensor_ops.gather_leaf_particles_schedule("gpu", 16, weighted=False),
+        ],
+        checked,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        tensor_ops.gather_leaf_particles_weighted_kernel,
+        [
+            tensor_ops.gather_leaf_particles_schedule("cpu", weighted=True),
+            tensor_ops.gather_leaf_particles_schedule("gpu", 16, weighted=True),
+        ],
+        checked,
+    )
+
+    # 2. Layer 2: volumential.mesh.interpolation (6 kernels)
+    _assert_all_obligations_decided(
+        oracle,
+        mesh_interp.from_meshmode_resampling,
+        [
+            mesh_interp.from_meshmode_resampling_schedule("cpu"),
+            mesh_interp.from_meshmode_resampling_schedule("gpu", 64),
+        ],
+        checked,
+    )
+    for dim in (2, 3):
+        _assert_all_obligations_decided(
+            oracle,
+            mesh_interp.from_meshmode_map.specialize(dim=dim),
+            [
+                mesh_interp.from_meshmode_map_schedule(dim, "cpu"),
+                mesh_interp.from_meshmode_map_schedule(dim, "gpu", 64),
+            ],
+            checked,
+            base_name=mesh_interp.from_meshmode_map.term.name,
+        )
+        _assert_all_obligations_decided(
+            oracle,
+            mesh_interp.from_meshmode_basis.specialize(dim=dim),
+            [
+                mesh_interp.from_meshmode_basis_schedule(dim, "cpu"),
+                mesh_interp.from_meshmode_basis_schedule(dim, "gpu", 64),
+            ],
+            checked,
+            base_name=mesh_interp.from_meshmode_basis.term.name,
+        )
+        _assert_all_obligations_decided(
+            oracle,
+            mesh_interp.simplex_lookup.specialize(dim=dim),
+            [
+                mesh_interp.simplex_lookup_schedule(dim, "cpu"),
+                mesh_interp.simplex_lookup_schedule(dim, "gpu", 64),
+            ],
+            checked,
+            base_name=mesh_interp.simplex_lookup.term.name,
+        )
+    for dim in (1, 2, 3):
+        _assert_all_obligations_decided(
+            oracle,
+            mesh_interp.volume_interp_pair.specialize(dim=dim),
+            [
+                mesh_interp.volume_interp_pair_schedule(dim, "cpu"),
+                mesh_interp.volume_interp_pair_schedule(dim, "gpu", 64),
+            ],
+            checked,
+            base_name=mesh_interp.volume_interp_pair.term.name,
+        )
+    _assert_all_obligations_decided(
+        oracle,
+        mesh_interp.volume_interp_reduce,
+        [
+            mesh_interp.volume_interp_reduce_schedule("cpu"),
+            mesh_interp.volume_interp_reduce_schedule("gpu", 64),
+        ],
+        checked,
+    )
+
+    # 3. Layer 3: volumential.tables.list1 (6 kernels)
+    _assert_all_obligations_decided(
+        oracle,
+        tables_list1.list1_box_disp_mass,
+        [tables_list1.list1_box_disp_mass_schedule()],
+        checked,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        tables_list1.list1_zero_targets,
+        [
+            tables_list1.list1_zero_targets_schedule("cpu"),
+            tables_list1.list1_zero_targets_schedule("gpu"),
+        ],
+        checked,
+    )
+    for accum in (False, True):
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_add_disp.specialize(accumulate=accum),
+            [
+                tables_list1.list1_add_disp_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                tables_list1.list1_add_disp_schedule("gpu").specialize(
+                    accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tables_list1.list1_add_disp.term.name,
+        )
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_add_ext.specialize(accumulate=accum),
+            [
+                tables_list1.list1_add_ext_schedule("cpu").specialize(accumulate=accum),
+                tables_list1.list1_add_ext_schedule("gpu").specialize(accumulate=accum),
+            ],
+            checked,
+            base_name=tables_list1.list1_add_ext.term.name,
+        )
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_canon_csr_gpu.specialize(accumulate=accum),
+            [
+                tables_list1.list1_canon_csr_gpu_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                tables_list1.list1_canon_csr_gpu_schedule("gpu").specialize(
+                    accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tables_list1.list1_canon_csr_gpu.term.name,
+        )
+    _assert_all_obligations_decided(
+        oracle,
+        tables_list1.list1_canon_csr_cpu_staged.specialize(
+            T_coef=np.float64,
+            T_mat=np.float64,
+            T_res=np.float64,
+            T_work=np.float64,
+        ),
+        [
+            tables_list1.list1_canon_csr_cpu_staged_schedule(
+                16, np.float64, np.float64, np.float64, np.float64
+            )
+        ],
+        checked,
+        base_name=tables_list1.list1_canon_csr_cpu_staged.term.name,
+    )
+
+    # 4. Layer 4A: volumential.fmm.list4 (1 kernel)
+    _assert_all_obligations_decided(
+        oracle,
+        fmm_list4.list4_geometry_apply,
+        [
+            fmm_list4.list4_geometry_schedule("cpu", 1, split_k=False),
+            fmm_list4.list4_geometry_schedule("gpu", 1, split_k=False),
+            fmm_list4.list4_geometry_schedule("gpu", 4, split_k=True),
+        ],
+        checked,
+    )
+
+    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (10 kernels)
+    for kern, sched_fn in (
+        (pde_kernels.pde_extract_modes, pde_kernels.pde_extract_modes_schedule),
+        (pde_kernels.pde_box_disp_mass, pde_kernels.pde_box_disp_mass_schedule),
+        (
+            pde_kernels.pde_parity_matvec_box_scale,
+            pde_kernels.pde_parity_matvec_box_scale_schedule,
+        ),
+        (
+            pde_kernels.pde_compressed_list1_csr,
+            pde_kernels.pde_compressed_list1_csr_schedule,
+        ),
+        (
+            pde_kernels.pde_compressed_list1_add_disp,
+            pde_kernels.pde_compressed_list1_add_disp_schedule,
+        ),
+        (pde_kernels.pde_direct_add_l2p, pde_kernels.pde_direct_add_l2p_schedule),
+        (
+            pde_kernels.pde_gather_scale_slice,
+            pde_kernels.pde_gather_scale_slice_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle, kern, [sched_fn("cpu"), sched_fn("gpu", 16)], checked
+        )
+    for kern, sched_fn in (
+        (pde_kernels.pde_parity_matvec, pde_kernels.pde_parity_matvec_schedule),
+        (
+            pde_kernels.pde_parity_matvec_out_scale,
+            pde_kernels.pde_parity_matvec_out_scale_schedule,
+        ),
+        (
+            pde_kernels.pde_octant_butterfly_scatter,
+            pde_kernels.pde_octant_butterfly_scatter_schedule,
+        ),
+    ):
+        for accum in (False, True):
+            _assert_all_obligations_decided(
+                oracle,
+                kern.specialize(accumulate=accum),
+                [
+                    sched_fn("cpu").specialize(accumulate=accum),
+                    sched_fn("gpu", 16).specialize(accumulate=accum),
+                ],
+                checked,
+                base_name=kern.term.name,
+            )
+
+    # 6. Layer 4B: volumential.dmk.ops (16 kernels)
+    _assert_all_obligations_decided(
+        oracle,
+        dmk_ops.split_optional_index_kernel,
+        [
+            dmk_ops.split_optional_index_schedule("cpu"),
+            dmk_ops.split_optional_index_schedule("gpu", 16),
+        ],
+        checked,
+    )
+    for accum in (False, True):
+        for kern, scheds in (
+            (
+                dmk_ops.pw_colleague_translate_2d_kernel,
+                (
+                    dmk_ops.pw_colleague_translate_schedule(2, "cpu"),
+                    dmk_ops.pw_colleague_translate_schedule(2, "gpu", 16),
+                ),
+            ),
+            (
+                dmk_ops.pw_colleague_translate_3d_kernel,
+                (
+                    dmk_ops.pw_colleague_translate_schedule(3, "cpu"),
+                    dmk_ops.pw_colleague_translate_schedule(3, "gpu", 16),
+                ),
+            ),
+            (
+                dmk_ops.pw_axis_shift_symbol_kernel,
+                (
+                    dmk_ops.pw_axis_shift_symbol_schedule("cpu"),
+                    dmk_ops.pw_axis_shift_symbol_schedule("gpu", 16),
+                ),
+            ),
+            (
+                dmk_ops.box_dmk_sog_reduce_kernel,
+                (
+                    dmk_ops.box_dmk_sog_reduce_schedule("cpu"),
+                    dmk_ops.box_dmk_sog_reduce_schedule("gpu", 16),
+                ),
+            ),
+            (
+                dmk_ops.box_dmk_csr_sog_reduce_kernel,
+                (
+                    dmk_ops.box_dmk_csr_sog_reduce_schedule("cpu"),
+                    dmk_ops.box_dmk_csr_sog_reduce_schedule("gpu", 16),
+                ),
+            ),
+        ):
+            _assert_all_obligations_decided(
+                oracle,
+                kern.specialize(accumulate=accum),
+                [s.specialize(accumulate=accum) for s in scheds],
+                checked,
+                base_name=kern.term.name,
+            )
+    for kern, scheds in (
+        (
+            dmk_ops.pw_axis_shift_kernel,
+            (
+                dmk_ops.pw_axis_shift_schedule("cpu"),
+                dmk_ops.pw_axis_shift_schedule("gpu", 16),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_sog_sweep_first_kernel,
+            (
+                dmk_ops.box_dmk_sog_sweep_schedule("cpu", is_first=True),
+                dmk_ops.box_dmk_sog_sweep_schedule("gpu", 16, is_first=True),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_sog_sweep_mid_kernel,
+            (
+                dmk_ops.box_dmk_sog_sweep_schedule("cpu", is_first=False),
+                dmk_ops.box_dmk_sog_sweep_schedule("gpu", 16, is_first=False),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_csr_sog_axis_first_kernel,
+            (
+                dmk_ops.box_dmk_csr_sog_axis_schedule("cpu", is_first=True),
+                dmk_ops.box_dmk_csr_sog_axis_schedule("gpu", 16, is_first=True),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_csr_sog_axis_mid_kernel,
+            (
+                dmk_ops.box_dmk_csr_sog_axis_schedule("cpu", is_first=False),
+                dmk_ops.box_dmk_csr_sog_axis_schedule("gpu", 16, is_first=False),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_laplacian_2d_self_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_schedule(2, "cpu", add_self=True),
+                dmk_ops.box_dmk_laplacian_schedule(2, "gpu", 16, add_self=True),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_laplacian_2d_step_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_schedule(2, "cpu", add_self=False),
+                dmk_ops.box_dmk_laplacian_schedule(2, "gpu", 16, add_self=False),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_laplacian_3d_self_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_schedule(3, "cpu", add_self=True),
+                dmk_ops.box_dmk_laplacian_schedule(3, "gpu", 16, add_self=True),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_laplacian_3d_step_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_schedule(3, "cpu", add_self=False),
+                dmk_ops.box_dmk_laplacian_schedule(3, "gpu", 16, add_self=False),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_scaled_add_kernel,
+            (
+                dmk_ops.box_dmk_scaled_add_schedule("cpu"),
+                dmk_ops.box_dmk_scaled_add_schedule("gpu", 16),
+            ),
+        ),
+    ):
+        _assert_all_obligations_decided(oracle, kern, scheds, checked)
+
+    # Exhaustiveness check: every @kernel in the 6 kernel modules must be covered.
+    discovered: set[str] = set()
+    for mod_name in _KERNEL_MODULES:
+        mod = importlib.import_module(mod_name)
+        for obj in vars(mod).values():
+            if isinstance(obj, LooptyKernel):
+                discovered.add(obj.term.name)
+    missing = discovered - checked
+    assert not missing, (
+        "Loopty @kernel definitions missing from CI obligation gate: "
+        f"{sorted(missing)}"
+    )
