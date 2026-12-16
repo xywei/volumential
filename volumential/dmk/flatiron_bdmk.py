@@ -241,78 +241,45 @@ def load_boxdmk_library(
 
 @dataclass(frozen=True)
 class BDMKTreeLayout:
-    """Flatiron ``BoxDMK`` 1-based Fortran tree structure and node-order maps.
+    """Flatiron ``BoxDMK`` 1-based Fortran tree structure and node-order maps."""
 
-    Attributes
-    ----------
-    ndim:
-        Spatial dimension (2 or 3).
-    q_order:
-        Number of 1D Gauss-Legendre nodes per box axis.
-    npbox:
-        Number of tensor-product nodes per leaf box (``q_order**ndim``).
-    nboxes:
-        Total number of boxes in the tree.
-    nlevels:
-        Finest tree level (levels run ``0 .. nlevels``).
-    ltree:
-        Length of ``itree`` (satisfies ``iptr[7] == ltree + 1``).
-    itree:
-        Contiguous ``int32`` 1-based packed Fortran tree array of length
-        ``ltree``.
-    iptr:
-        Contiguous ``int32`` array of length 8 giving 1-based offsets into
-        ``itree`` for ``laddr``, ``ilevel``, ``iparent``, ``nchild``,
-        ``ichild``, ``ncoll``, ``coll``, and ``ltree + 1``.
-    centers:
-        Fortran-order ``float64`` array of shape ``(ndim, nboxes)`` containing
-        origin-shifted box centers (root box at ``0``).
-    boxsize:
-        Contiguous ``float64`` array of shape ``(nlevels + 1,)`` giving box
-        edge lengths ``root_extent * 2**(-lev)``.
-    root_center:
-        Physical center of the root box in Volumential coordinates, shape
-        ``(ndim,)``.
-    root_extent:
-        Physical edge length of the root box.
-    boxtree_to_bdmk:
-        0-based index map ``boxtree_box_id -> bdmk_box_index``.
-    bdmk_to_boxtree:
-        0-based index map ``bdmk_box_index -> boxtree_box_id``.
-    leaf_bdmk_boxes:
-        0-based BDMK box indices of all leaf boxes, shape ``(n_leaves,)``.
-    leaf_f_gather_idx:
-        ``int64`` array of shape ``(n_leaves, npbox)`` giving, for each leaf
-        and each Fortran-order (``x`` fastest) tensor node, the corresponding
-        0-based particle index in Volumential's tree-ordered particle arrays.
-    user_source_ids:
-        Permutation from Volumential user order to tree order, shape
-        ``(n_pts,)``.
-    sorted_target_ids:
-        Inverse permutation from tree order back to Volumential user order,
-        shape ``(n_pts,)``.
-    n_pts:
-        Total number of quadrature points across all leaf boxes.
-    """
-
+    #: Spatial dimension (2 or 3).
     ndim: int
+    #: Number of 1D Gauss-Legendre nodes per box axis.
     q_order: int
+    #: Number of tensor-product nodes per leaf box (``q_order**ndim``).
     npbox: int
+    #: Total number of boxes in the tree.
     nboxes: int
+    #: Finest tree level (levels run ``0 .. nlevels``).
     nlevels: int
+    #: Length of ``itree`` (satisfies ``iptr[7] == ltree + 1``).
     ltree: int
+    #: Contiguous ``int32`` 1-based packed Fortran tree array of length ``ltree``.
     itree: np.ndarray
+    #: Contiguous ``int32`` length-8 array of 1-based offsets into ``itree``.
     iptr: np.ndarray
+    #: Fortran-order ``float64`` array ``(ndim, nboxes)`` of origin-shifted centers.
     centers: np.ndarray
+    #: Contiguous ``float64`` array ``(nlevels + 1,)`` of edge lengths per level.
     boxsize: np.ndarray
+    #: Physical center of the root box in Volumential coordinates, shape ``(ndim,)``.
     root_center: np.ndarray
+    #: Physical edge length of the root box.
     root_extent: float
+    #: 0-based index map ``boxtree_box_id -> bdmk_box_index``.
     boxtree_to_bdmk: np.ndarray
+    #: 0-based index map ``bdmk_box_index -> boxtree_box_id``.
     bdmk_to_boxtree: np.ndarray
+    #: 0-based BDMK box indices of all leaf boxes, shape ``(n_leaves,)``.
     leaf_bdmk_boxes: np.ndarray
+    #: ``int64`` ``(n_leaves, npbox)`` map from Fortran leaf nodes to tree indices.
     leaf_f_gather_idx: np.ndarray
+    #: Permutation from Volumential user order to tree order, shape ``(n_pts,)``.
     user_source_ids: np.ndarray
+    #: Inverse permutation from tree order back to user order, shape ``(n_pts,)``.
     sorted_target_ids: np.ndarray
+    #: Total number of quadrature points across all leaf boxes.
     n_pts: int
 
 
@@ -591,40 +558,21 @@ def boxtree_to_bdmk_tree(
 
 @dataclass(frozen=True)
 class BDMKResult:
-    """Structured output returned by :meth:`FlatironBoxDMKSolver.evaluate_full`.
+    """Structured output returned by :meth:`FlatironBoxDMKSolver.evaluate_full`."""
 
-    Attributes
-    ----------
-    pot:
-        Volume potential at boxtree leaf quadrature nodes: shape ``(n_pts,)``
-        for single RHS or ``(nd, n_pts)`` for multi-RHS.
-    grad:
-        Optional volume potential gradient at leaf nodes (``ifpgh >= 2``):
-        shape ``(ndim, n_pts)`` or ``(nd, ndim, n_pts)``.
-    hess:
-        Optional volume potential Hessian at leaf nodes (``ifpgh >= 3``):
-        shape ``(nhess, n_pts)`` or ``(nd, nhess, n_pts)`` with
-        ``nhess = ndim * (ndim + 1) // 2`` (``xx, xy, yy`` in 2D;
-        ``xx, yy, zz, xy, xz, yz`` in 3D).
-    pote:
-        Optional potential at off-grid targets (``ifpghtarg >= 1``):
-        shape ``(ntarg,)`` or ``(nd, ntarg)``.
-    grade:
-        Optional gradient at off-grid targets (``ifpghtarg >= 2``):
-        shape ``(ndim, ntarg)`` or ``(nd, ndim, ntarg)``.
-    hesse:
-        Optional Hessian at off-grid targets (``ifpghtarg >= 3``):
-        shape ``(nhess, ntarg)`` or ``(nd, nhess, ntarg)``.
-    timeinfo:
-        Stage timing breakdown reported by ``boxdmk_bdmk``.
-    """
-
+    #: Volume potential at leaf quadrature nodes: ``(n_pts,)`` or ``(nd, n_pts)``.
     pot: np.ndarray | cla.Array
+    #: Optional potential gradient at leaf nodes (``ifpgh >= 2``).
     grad: np.ndarray | cla.Array | None = None
+    #: Optional potential Hessian at leaf nodes (``ifpgh >= 3``).
     hess: np.ndarray | cla.Array | None = None
+    #: Optional potential at off-grid targets (``ifpghtarg >= 1``).
     pote: np.ndarray | cla.Array | None = None
+    #: Optional gradient at off-grid targets (``ifpghtarg >= 2``).
     grade: np.ndarray | cla.Array | None = None
+    #: Optional Hessian at off-grid targets (``ifpghtarg >= 3``).
     hesse: np.ndarray | cla.Array | None = None
+    #: Stage timing breakdown reported by ``boxdmk_bdmk``.
     timeinfo: np.ndarray | None = None
 
 
