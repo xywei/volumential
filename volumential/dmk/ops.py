@@ -16,9 +16,9 @@ and context-cached ``Schedule.compiled(ctx)`` launchers:
 - :func:`box_dmk_apply_laplacian_tail`: fused leaf-box Laplacian asymptotic
   tail correction.
 
-Generic tensor and leaf-particle primitives (:func:`contract_axis`,
-:func:`tensor_contract_nd`, :func:`gather_boxes`, :func:`scatter_boxes`,
-:func:`gather_leaf_particles`, :func:`scatter_add_leaf_particles`) are
+Generic tensor and leaf-particle primitives (``contract_axis``,
+``tensor_contract_nd``, ``gather_boxes``, ``scatter_boxes``,
+``gather_leaf_particles``, ``scatter_add_leaf_particles``) are
 re-exported from ``volumential._runtime.tensor_ops``.
 """
 
