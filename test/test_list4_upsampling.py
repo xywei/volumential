@@ -317,11 +317,12 @@ def test_upsampled_sources_refuse_a_foreign_layout(dim):
 # {{{ the List 4 far field
 
 
-def _split_twice_geometry(ctx, queue, dim, q_order):
+def _split_twice_geometry(ctx, queue, dim, q_order, domain=(-0.5, 0.5)):
     """A uniform tree with one leaf split twice, as in the #175 checks."""
-    point = np.array([0.1, 0.07, 0.04][:dim])
+    lo, hi = domain
+    point = (lo + hi) / 2 + (hi - lo) * np.array([0.1, 0.07, 0.04][:dim])
     mesh_cls = {2: mg.MeshGen2D, 3: mg.MeshGen3D}[dim]
-    mesh = mesh_cls(q_order, 4 if dim == 2 else 3, -0.5, 0.5, queue=queue)
+    mesh = mesh_cls(q_order, 4 if dim == 2 else 3, lo, hi, queue=queue)
     for _ in range(2):
         half_sides = 0.5 * mesh.get_cell_measures() ** (1 / dim)
         offsets = np.abs(mesh.get_cell_centers() - point)
@@ -333,7 +334,7 @@ def _split_twice_geometry(ctx, queue, dim, q_order):
             coarsen_flags=np.zeros_like(refine_flags),
         )
     q_points, q_weights, tree, trav = mg.build_geometry_info(
-        ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim)
+        ctx, queue, dim, q_order, mesh, bbox=np.array([domain] * dim)
     )
     return q_points, q_weights, tree, trav
 
@@ -492,7 +493,7 @@ def _check_list4_far_field(dim, q_order, bounds, *, far_field, make_wrangler,
     assert plain_error > 30 * upsampled_error
 
 
-def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
+def _sumpy_list4_setup(ctx, dim, q_order, fmm_order, domain=(-0.5, 0.5)):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
@@ -502,7 +503,9 @@ def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
     )
 
     queue = cl.CommandQueue(ctx)
-    q_points, q_weights, tree, trav = _split_twice_geometry(ctx, queue, dim, q_order)
+    q_points, q_weights, tree, trav = _split_twice_geometry(
+        ctx, queue, dim, q_order, domain
+    )
     assert len(trav.from_sep_bigger_lists) > 0
 
     knl = LaplaceKernel(dim)
@@ -566,24 +569,109 @@ def test_list4_far_field_integrates_the_interpolant(fp64_queue, backend, dim, q_
     _check_list4_far_field(dim, q_order, bounds, far_field=far_field, make_wrangler=make_wrangler, exact=exact, point=point)
 
 
-def test_geometry_maps_reuse_the_rule_with_new_strengths(fp64_queue):
-    queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(fp64_queue.context, 3, 2, 2)
+@pytest.mark.parametrize("order", [2, 15])
+def test_geometry_maps_reuse_the_rule_with_new_strengths(
+    fp64_queue, order, monkeypatch
+):
+    from volumential.fmm import list4
+
+    queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(
+        fp64_queue.context, 3, 2, order, domain=(0.31, 3.06)
+    )
     direct = make_wrangler(list4_upsampling=1.5)
     cached = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
+
+    calls = []
+    original = list4._unit_columns
+
+    def count_columns(wrangler, level, nodes, center, **kwargs):
+        calls.append(nodes.shape[1])
+        return original(wrangler, level, nodes, center, **kwargs)
+
+    monkeypatch.setattr(list4, "_unit_columns", count_columns)
+
     rng = np.random.default_rng(387)
     previous = None
     for _ in range(2):
         strength = cl.array.to_device(queue, rng.normal(size=tree.nsources))
-        args = (trav.level_start_target_or_target_parent_box_nrs, trav.target_or_target_parent_boxes,
-                trav.from_sep_bigger_starts, trav.from_sep_bigger_lists)
+        args = (
+            trav.level_start_target_or_target_parent_box_nrs,
+            trav.target_or_target_parent_boxes,
+            trav.from_sep_bigger_starts,
+            trav.from_sep_bigger_lists,
+        )
         expected, _ = direct.form_locals(*args, obj_array_1d([strength]))
         padded = np.zeros(2 * tree.nsources)
         padded[1::2] = strength.get()
-        actual, _ = cached.form_locals(*args, obj_array_1d([cl.array.to_device(queue, padded)[1::2]]))
-        np.testing.assert_allclose(actual.get(), expected.get(), rtol=2e-12, atol=2e-12)
+        actual, _ = cached.form_locals(
+            *args, obj_array_1d([cl.array.to_device(queue, padded)[1::2]])
+        )
+        np.testing.assert_allclose(
+            actual.get(), expected.get(), rtol=2e-12, atol=2e-12
+        )
         if previous is not None:
             assert previous is cached._list4_geometry_cache
         previous = cached._list4_geometry_cache
+        assert sum(calls) == 19 * 3**3  # 19 canonical maps, 27 fine nodes each
+
+    # A second wrangler shares the context and traversal with a fresh matrix bank.
+    before = list(calls)
+    fresh = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
+    fresh_actual, _ = fresh.form_locals(*args, obj_array_1d([strength]))
+    np.testing.assert_allclose(
+        fresh_actual.get(), expected.get(), rtol=2e-12, atol=2e-12
+    )
+    assert calls == before + before
+
+    if order == 2:
+        # Exercise the physical-coordinate fallback with a fresh unscaled tree_indep.
+        from sumpy.expansion import DefaultExpansionFactory
+        from sumpy.kernel import LaplaceKernel
+
+        from volumential.fmm import (
+            FPNDExpansionWrangler,
+            FPNDTreeIndependentDataForWrangler,
+        )
+
+        knl = LaplaceKernel(3)
+        efac = DefaultExpansionFactory()
+        ti_unscaled = FPNDTreeIndependentDataForWrangler(
+            queue.context,
+            partial(efac.get_multipole_expansion_class(knl), knl, use_rscale=False),
+            partial(efac.get_local_expansion_class(knl), knl, use_rscale=False),
+            [knl],
+            exclude_self=True,
+        )
+        direct_unscaled = FPNDExpansionWrangler(
+            tree_indep=ti_unscaled,
+            queue=queue,
+            traversal=trav,
+            near_field_table=[_fake_table(2)],
+            dtype=np.float64,
+            fmm_level_to_order=lambda k, ka, t, lev: order,
+            quad_order=2,
+            list4_upsampling=1.5,
+        )
+        cached_unscaled = FPNDExpansionWrangler(
+            tree_indep=ti_unscaled,
+            queue=queue,
+            traversal=trav,
+            near_field_table=[_fake_table(2)],
+            dtype=np.float64,
+            fmm_level_to_order=lambda k, ka, t, lev: order,
+            quad_order=2,
+            list4_upsampling=1.5,
+            list4_precompute=True,
+        )
+        expected_unscaled, _ = direct_unscaled.form_locals(
+            *args, obj_array_1d([strength])
+        )
+        fallback_actual, _ = cached_unscaled.form_locals(
+            *args, obj_array_1d([strength])
+        )
+        np.testing.assert_allclose(
+            fallback_actual.get(), expected_unscaled.get(), rtol=2e-12, atol=2e-12
+        )
 
 
 def test_uniform_tree_takes_the_point_quadrature_path(fp64_queue):
