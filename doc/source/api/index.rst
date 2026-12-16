@@ -17,8 +17,12 @@ Module map
 1. Package entry point and versioning
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* :mod:`volumential` — top-level re-exports and process-wide caching/optimization
-  switches.
+* :mod:`volumential` — top-level re-exports (including
+  ``create_fp64_context``, :func:`~volumential.source.create_array_context`,
+  :class:`~volumential.source.VolumePotentialSource`,
+  :func:`~volumential.source.V`, and
+  :func:`~volumential.fmm.driver.drive_volume_fmm`) and process-wide
+  caching/optimization switches.
 * :mod:`volumential.version` — semantic version tuple and kernel-cache revision
   tag.
 
@@ -27,8 +31,12 @@ Module map
 
 * :mod:`volumential.mesh.meshgen` — uniform and graded box-mesh construction and
   tensor-product Gauss-Legendre volume quadrature nodes.
-* :mod:`volumential.mesh.tree` — adaptive tree refinement,
-  coarsening, and 2:1 level restriction.
+* :mod:`volumential.mesh.tree` — :class:`~volumential.mesh.tree.BoxTree`
+  (public leaf geometry properties ``leaf_boxes``, ``leaf_levels``,
+  ``leaf_centers``, ``leaf_extents``, plus :meth:`~volumential.mesh.tree.BoxTree.copy`
+  and :meth:`~volumential.mesh.tree.BoxTree.refine_leaves`), adaptive tree
+  refinement via :func:`~volumential.mesh.tree.adapt_boxtree`, coarsening, and
+  2:1 level restriction.
 * :mod:`volumential.mesh.lagrange` — 1D barycentric Lagrange weights and
   interpolation helpers.
 
@@ -75,7 +83,8 @@ Module map
   subpackage:
 
   * :mod:`volumential.fmm.driver` — top-level
-    :func:`~volumential.fmm.driver.drive_volume_fmm` driver and
+    :func:`~volumential.fmm.driver.drive_volume_fmm` driver,
+    :func:`~volumential.fmm.driver.make_volume_fmm_wrangler` factory, and
     :class:`~volumential.fmm.driver.ExpansionWranglerInterface` /
     :class:`~volumential.fmm.driver.WranglerProtocol` contracts.
   * :mod:`volumential.fmm.sumpy` — :mod:`sumpy` far-field backend.
@@ -152,7 +161,12 @@ Module map
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 * :mod:`volumential.source` — first-class :mod:`pytential` volume-potential
-  source (:class:`~volumential.source.VolumePotentialSource`), optemplate
+  source (:class:`~volumential.source.VolumePotentialSource`, including
+  :meth:`~volumential.source.VolumePotentialSource.from_box`,
+  :meth:`~volumential.source.VolumePotentialSource.from_boxtree`,
+  :meth:`~volumential.source.VolumePotentialSource.copy`, and
+  :meth:`~volumential.source.VolumePotentialSource.interpolate`), array-context
+  helper (:func:`~volumential.source.create_array_context`), optemplate
   preprocessor (:class:`~volumential.source.VolumePotentialPreprocessor`), and
   symbolic helper (:func:`~volumential.source.V`).
 

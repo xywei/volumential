@@ -971,7 +971,7 @@ def make_volume_fmm_wrangler(
     fmm_order: int | None = None,
     fmm_level_to_order: Callable[..., int] | None = None,
     backend: Literal["sumpy", "fmmlib"] = "sumpy",
-    dtype: np.dtype[Any] | type | None = None,
+    dtype: Any = None,
     expansion_factory: Any = None,
     kernel_extra_kwargs: Mapping[str, Any] | None = None,
     source_extra_kwargs: Mapping[str, Any] | None = None,

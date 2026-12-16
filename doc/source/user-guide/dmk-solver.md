@@ -311,16 +311,20 @@ Both Flatiron backends are optional and loaded dynamically at runtime:
   uniform or 2:1-graded adaptive Volumential {class}`boxtree.Tree` directly
   into Fortran ``BoxDMK``'s 1-based tree layout with origin-centered boxes and
   exact F-order node permutations; no near-field interaction table is needed.
+  Pass `lib_path`, `ipoly`, `backend`, or `backend_scale` directly to
+  {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` or via
+  `extra_kwargs={...}` on {class}`~volumential.source.VolumePotentialSource`.
 
 ## Comparing DMK against `FPNDSumpyExpansionWrangler`
 
-Use `scripts/benchmark_dmk_vs_sumpy.py` to measure cold/warm timing and
-accuracy side-by-side on your own CPU or GPU device:
+Run `examples/laplace3d.py` to compare `backend="sumpy"` and table-free
+`backend="box_dmk"` side-by-side on the same 3D mesh, or
+`examples/dmk_multikernel.py` to compare `backend="dmk"` and `backend="box_dmk"`
+on uniform and 2:1-balanced adaptive 2D trees (see {doc}`../benchmarks/index`
+for rules on reporting cold vs. warm timings):
 
 ```bash
-PYOPENCL_CTX=portable:0 python scripts/benchmark_dmk_vs_sumpy.py \
-  --dim 2 --q-order 4 --n-levels 6 --eps 1e-7 --m-order 14 \
-  --device-class cpu --transform cpu
+PYOPENCL_CTX=portable:0 VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run python examples/laplace3d.py
 ```
 
 Practical trade-offs to keep in mind:

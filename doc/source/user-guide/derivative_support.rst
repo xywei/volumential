@@ -257,9 +257,9 @@ self cell and zero on all disjoint cells.
 Pass ``source_direction=(vx, vy)`` instead of ``source_axis`` for a fixed
 direction. Use the same direction for every source in the FMM and record it
 as ``symmetry_source_direction`` when registering/loading that table. The
-2D mixed Laplace volume entries scale as the zeroth power of box width. The
-complete example ``scripts/mixed_laplace_refinement.py`` reuses one table
-per output component across levels with unit scaling and zero displacement.
+2D mixed Laplace volume entries scale as the zeroth power of box width, so one
+table per output component is reused across tree levels with unit scaling and
+zero displacement (covered by ``test/test_mixed_laplace.py``).
 
 Screened mixed tables
 ---------------------
@@ -291,14 +291,13 @@ direction. Higher split orders and online pointwise subtraction of the
 mixed Hessian are unsupported. FMMLIB accepts preassembled Helmholtz tables.
 Yukawa requires Sumpy.
 
-Run ``scripts/mixed_laplace_refinement.py --equation yukawa --backend sumpy
---split`` to exercise this path on the compact manufactured volume field.
-
-Run the manufactured field with either ``--backend fmmlib`` or
-``--backend sumpy``. Both backends use exactly the same near-field tables.
-The Sumpy setup declares a single source dipole shared by the two target
-gradient outputs. On the 36-target smoke mesh, both backends recovered the
-manufactured field with relative L2 error 0.145.
+Both the direct and ``split=True`` screened mixed paths are verified on the
+compact manufactured volume field in ``test/test_mixed_screened.py`` for both
+the ``fmmlib`` (Helmholtz) and ``sumpy`` (Helmholtz and Yukawa) backends. Both
+backends use exactly the same near-field tables. The Sumpy setup declares a
+single source dipole shared by the two target gradient outputs. On the
+36-target smoke mesh, both backends recovered the manufactured field with
+relative L2 error 0.145.
 
 The exact screened trace supplies a second independent check.
 With ``I`` the same-cell nodal identity and ``V`` the scalar volume table,

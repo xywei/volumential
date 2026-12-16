@@ -13,12 +13,17 @@ wrong is an order of magnitude rather than a few percent.
 ## The short version
 
 ```{figure} ../gallery/wrangler-and-table-decision.svg
-:alt: Two-lane decision flowchart. Top lane picks target-grouped Duffy with SQLite v5.0 for scale-invariant kernels versus fast separable windowed RKE with unit-box caching for Helmholtz and Yukawa. Bottom lane picks Sumpy or FMMLib for the far field, both feeding CPU tiled GEMM or GPU OpenCL CSR List 1 evaluation.
+:alt: Two-lane decision flowchart. Top lane picks target-grouped Duffy with SQLite v5.0 for scale-invariant kernels versus fast separable windowed RKE with unit-box caching for Helmholtz and Yukawa. Bottom lane picks Sumpy or FMMLib for the far field, both feeding portable Loopty 0.8 canonical-orbit List 1 evaluation on CPU or GPU.
 :width: 100%
 
 Schematic, not computed output: near-field table assembly, far-field wrangler
-choice, and List 1 runtime backend selection.
+choice, and Loopty List 1 runtime evaluation.
 ```
+
+For most applications, select the backend directly via
+`VolumePotentialSource(..., backend="auto" | "sumpy" | "fmmlib" | "flatiron" | "dmk" | "box_dmk" | "flatiron_pdmk" | "flatiron_bdmk")`
+({doc}`pytential-interop`) or, at the low-level driver layer, via
+{func}`~volumential.fmm.driver.make_volume_fmm_wrangler`.
 
 **Before reading the table: FMMLib requires a tree whose sources and targets
 coincide**, whatever the kernel or dimension. `_compute_box_local_ids` raises

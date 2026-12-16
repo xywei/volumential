@@ -1,7 +1,9 @@
 # A first volume potential
 
 This page runs the maintained example `examples/laplace2d.py`, shows what it
-computes, and then takes the program apart in six steps.
+computes, and walks through the high-level
+{class}`~volumential.source.VolumePotentialSource` + {func}`~volumential.source.V`
+program in about fifteen lines.
 
 ```{figure} ../gallery/laplace2d/laplace2d_overview.svg
 :name: laplace2d-result
@@ -39,9 +41,9 @@ looked at.
 
 ## Run it
 
-Set `PYOPENCL_CTX` before running it. Otherwise `cl.create_some_context()`
-stops and asks which device to use at a terminal, and picks one in an
-implementation-defined manner anywhere else:
+Set `PYOPENCL_CTX` before running it so the device choice is explicit and
+reproducible (otherwise {func}`~volumential.source.create_array_context` picks
+the first fp64-capable GPU it finds, falling back to an fp64 CPU):
 
 ```bash
 export PYOPENCL_CTX=portable:0
@@ -49,15 +51,11 @@ uv run python examples/laplace2d.py
 ```
 
 The first run builds the near-field table and caches it in
-`nft_laplace2d.sqlite` in the working directory; later runs load it. After the
-FMM the example prints the maximum of $|u_h - u|$ over the quadrature nodes.
-The run behind the figure printed
-
-```text
-Error = 8.410442587858608e-11
-```
-
-and a different device or library version may change the trailing digits.
+`nft_laplace2d.sqlite` in the working directory; later runs load it in
+milliseconds. After the solve the example prints the maximum absolute error
+$\max |u_h - u|$ and relative $L^2$ error over the quadrature nodes (for the
+full-settings figure above, $\max |u_h - u| \approx 8.4 \times 10^{-11}$; a
+different device or library version may change the trailing digits).
 
 To write the two figures on this page from your own run, point
 `VOLUMENTIAL_GALLERY_OUTPUT_DIR` at a directory. The figures need matplotlib;
@@ -69,59 +67,78 @@ VOLUMENTIAL_GALLERY_OUTPUT_DIR=build/gallery/laplace2d \
 uv run --with matplotlib python examples/laplace2d.py
 ```
 
-`VOLUMENTIAL_EXAMPLE_SMOKE=1` switches to quadrature order 3, two mesh levels
-and multipole order 8, with a separate cache file. That is what CI runs. It
-checks that the stack works end to end, but it does not resolve the Gaussian:
-its error is of order one, so treat it as a setup check and not as an accuracy
-result.
+`VOLUMENTIAL_EXAMPLE_SMOKE=1` switches to quadrature order 3, two mesh levels,
+and multipole order 8, with a separate cache file (`nft_laplace2d_smoke.sqlite`).
+That is what CI runs. It checks that the stack works end to end, but it does
+not resolve the Gaussian: its error is of order one, so treat it as a setup
+check and not as an accuracy result.
 
 ```bash
 VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run python examples/laplace2d.py
 ```
 
-## The program in six steps
+## The program in fifteen lines
 
-The complete program is at the end of this section. The six steps below are
-the parts that matter; the rest constructs objects and moves arrays between
-host and device.
-
-### 1. Describe the source
-
-```python
-def eval_source(points):
-    norm2 = points[0] ** 2 + points[1] ** 2
-    return -(4 * alpha**2 * norm2 - 4 * alpha) * np.exp(-alpha * norm2)
-```
-
-This is the top-left panel of the figure: $f = -\Delta u$ as a NumPy function,
-evaluated at the quadrature nodes in the next step.
-
-### 2. Put quadrature nodes in boxes
+The complete self-contained script below evaluates the same 2D Laplace volume
+potential using {func}`~volumential.source.create_array_context`,
+{meth}`~volumential.source.VolumePotentialSource.from_box`,
+{func}`~volumential.source.V`, and `pytential.bind`:
 
 ```python
-mesh = mg.MeshGen2D(q_order, n_levels, -0.5, 0.5, queue=queue)
-nodes = np.ascontiguousarray(mesh.get_q_points().T)
-source_vals = cl.array.to_device(queue, eval_source(nodes))
+import pytential
+from pytential import bind, sym
+from sumpy.kernel import LaplaceKernel
+from volumential import (
+    DuffyBuildConfig, V, VolumePotentialSource, create_array_context,
+)
+
+actx = create_array_context()
+vol = VolumePotentialSource.from_box(
+    actx, q_order=9, nlevels=6, bbox=((-0.5, 0.5), (-0.5, 0.5)),
+    fmm_order=20, table_cache_path="nft_laplace2d.sqlite",
+    build_config=DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=50, radial_quad_order=100,
+    ),
+)
+
+x, y = vol.density_discr.nodes()
+r2 = x**2 + y**2
+u_exact = actx.np.exp(-160.0 * r2)
+f = -(4.0 * 160.0**2 * r2 - 4.0 * 160.0) * u_exact
+
+u = bind(vol, V(LaplaceKernel(2), sym.var("f")))(actx, f=f)
+print("max abs error =", float(actx.to_numpy(actx.np.max(actx.np.abs(u - u_exact)))))
+print(
+    "rel L2 error  =",
+    float(actx.to_numpy(
+        pytential.norm(vol.density_discr, u - u_exact, p=2)
+        / pytential.norm(vol.density_discr, u_exact, p=2)
+    )),
+)
 ```
 
-`MeshGen2D` splits the square into $2^{\,n_\mathrm{levels} - 1}$ intervals per
-axis, 32 × 32 leaf boxes here, and puts a tensor-product Gauss–Legendre rule
-of order `q_order` in each: 81 nodes per box, 82944 in all.
+### What each piece does
 
-### 3. Build the tree
-
-```python
-_, q_weights, tree, trav = mg.build_geometry_info(
-    ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim))
-```
-
-`build_geometry_info` builds the FMM tree from the mesh's own boxes, so that
-every leaf is a mesh cell holding its 81 nodes, which is the geometry the
-near-field table assumes. A tree built from the nodes alone would take their
-extent, not the square, as its root box, and its leaves would not coincide
-with the mesh cells. The call then builds the traversal, which records for
-every box the boxes near it and the ones well separated from it, and returns
-the quadrature weights on the device.
+1. **Device context (`create_array_context`)** — opens a
+   {class}`~arraycontext.PyOpenCLArrayContext` on a single fp64 OpenCL device,
+   honoring `PYOPENCL_CTX` (see {doc}`device-selection`).
+2. **Box mesh, tree, and discretization (`VolumePotentialSource.from_box`)** —
+   splits $[-1/2, 1/2]^2$ into $2^{\,n_\mathrm{levels}-1} = 32 \times 32$ leaf
+   boxes with a tensor-product Gauss–Legendre rule of order `q_order = 9` in
+   each ($81$ nodes per box, $82\,944$ in all), builds the FMM tree and
+   traversal, and wraps them as a vertex-free {mod}`meshmode` volume
+   {class}`~meshmode.discretization.Discretization` (`vol.density_discr`).
+3. **Symbolic operator (`V` + `bind`)** — expresses the volume potential as a
+   standard {mod}`pytential` operator. On first call, `vol` builds (or loads
+   from `nft_laplace2d.sqlite`) the symmetry-reduced near-field table and
+   caches the compiled solver for all subsequent calls.
+4. **Off-node interpolation (`vol.interpolate`)** — to evaluate the computed
+   potential at arbitrary interior points `targets` (shape `(2, N)`), call
+   `vol.interpolate(actx, u, targets)` (see {doc}`../user-guide/pytential-interop`).
+5. **Switching solvers (`vol.copy`)** — try another backend on the same mesh
+   without rebuilding geometry, e.g. `vol_dmk = vol.copy(backend="box_dmk",
+   dmk_eps=1e-10)` for table-free Box-DMK or `vol.copy(backend="fmmlib")` for
+   the CPU Fortran far field.
 
 ```{figure} ../gallery/laplace2d/laplace2d_tree.svg
 :alt: The square from -0.5 to 0.5 divided uniformly into a 32 by 32 grid of leaf boxes, with the outlines of the coarser boxes drawn over it and the quadrature nodes as faint dots.
@@ -134,29 +151,7 @@ settings in the same run as the first figure, and regenerated by the same
 command.
 ```
 
-### 4. Get the near-field table
-
-```python
-tm = NearFieldInteractionTableManager(
-    "nft_laplace2d.sqlite", root_extent=2, queue=queue)
-build_config = DuffyBuildConfig(
-    radial_rule="tanh-sinh-fast",
-    regular_quad_order=50, radial_quad_order=100)
-nftable, _ = tm.get_table(
-    dim, "Laplace", q_order, queue=queue, build_config=build_config)
-```
-
-On a cache miss this builds the table by Duffy-transformed quadrature and
-writes it to the SQLite file; later runs load it. `build_config` is the
-quadrature the example uses for that build. A cached table built with a
-different configuration is rebuilt rather than reused.
-
-### 5. Give the FMM a different near-field rule
-
-The wrangler uses ordinary `sumpy` multipole and local expansions for the far
-field, but substitutes the table for the point-to-point near-field stage. That
-substitution is the part specific to Volumential; the complete program below
-shows how the wrangler is constructed.
+## What happens under the hood
 
 ```{figure} ../gallery/near-far-anatomy.svg
 :alt: Schematic. A five by five block of boxes. The target box and its eight neighbors are table lookups, the target box's own interaction included; the outer ring is handled by the FMM with multipole and local expansions.
@@ -168,137 +163,46 @@ well-separated boxes by the FMM.
 {doc}`../user-guide/near-field-anatomy` explains the picture.
 ```
 
-### 6. Drive the FMM and check the answer
+Behind {class}`~volumential.source.VolumePotentialSource`, the default volume
+FMM splits interactions by distance in the tree:
 
-```python
-(pot,) = drive_volume_fmm(
-    trav, wrangler, source_vals * q_weights, source_vals)
+- **Well-separated boxes (far field)** are summed as quadrature-weighted point
+  sources (`f * q_weights`) with ordinary multipole and local expansions.
+- **The target box and its touching neighbors (near field, List 1)** — where
+  point quadrature fails on the singular and near-singular kernel — are
+  evaluated from a precomputed, hyperoctahedrally symmetry-reduced
+  {class}`~volumential.tables.table.NearFieldInteractionTable` cached in
+  SQLite.
 
-reference = np.exp(-alpha * (nodes[0] ** 2 + nodes[1] ** 2))
-print("max error =", np.max(np.abs(pot.get() - reference)))
-```
+The first run builds the near-field table by Duffy-transformed quadrature and
+writes it to `nft_laplace2d.sqlite`; later runs load it in milliseconds. The
+table depends on the kernel, the dimension, `q_order`, and the source-box
+scale (`root_extent` and `source_box_level`), but **not** on the source
+density, tree topology, or target points — so the cache file is reusable
+across runs at the same root extent. See
+{doc}`../user-guide/table-build-routing` for table build provenance and
+{doc}`../user-guide/nearfield_symmetry` for how orbit symmetry shrinks storage
+and runtime cost.
 
-The two source arrays differ on purpose. `source_vals * q_weights` is what the
-far field sums as particle strengths; `source_vals` is the bare density the
-near-field table is contracted against. Passing the same array for both is a
-quiet error.
-
-The bottom-right panel of {ref}`the figure at the top <laplace2d-result>` is
-this difference at every node. It is at most $8.4 \times 10^{-11}$ in that run,
-and it is not uniform: it jumps across box edges, and its nested squares line
-up with the boxes of the tree in step 3.
-
-:::{dropdown} Complete program
-
-```python
-from functools import partial
-
-import numpy as np
-import pyopencl as cl
-import pyopencl.array  # noqa: F401
-from sumpy.expansion import DefaultExpansionFactory
-from sumpy.kernel import LaplaceKernel
-
-import volumential.mesh.meshgen as mg
-from volumential.tables.table import DuffyBuildConfig
-from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.fmm.driver import drive_volume_fmm
-from volumential.fmm import (
-    FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler)
-
-dim, q_order, n_levels, m_order, alpha = 2, 9, 6, 20, 160
-ctx = cl.create_some_context()
-queue = cl.CommandQueue(ctx)
-
-# 1. The source density f = -Laplacian(u) for u = exp(-alpha |x|^2).
-def eval_source(points):
-    norm2 = points[0] ** 2 + points[1] ** 2
-    return -(4 * alpha**2 * norm2 - 4 * alpha) * np.exp(-alpha * norm2)
-
-# 2. A box mesh over [-1/2, 1/2]^2 and its volume quadrature nodes.
-mesh = mg.MeshGen2D(q_order, n_levels, -0.5, 0.5, queue=queue)
-nodes = np.ascontiguousarray(mesh.get_q_points().T)
-source_vals = cl.array.to_device(queue, eval_source(nodes))
-
-# 3. The FMM tree, built from the mesh's boxes, and its traversal.
-_, q_weights, tree, trav = mg.build_geometry_info(
-    ctx, queue, dim, q_order, mesh, bbox=np.array([[-0.5, 0.5]] * dim))
-
-# 4. The near-field interaction table, built once and cached in SQLite.
-tm = NearFieldInteractionTableManager(
-    "nft_laplace2d.sqlite", root_extent=2, queue=queue)
-build_config = DuffyBuildConfig(
-    radial_rule="tanh-sinh-fast",
-    regular_quad_order=50, radial_quad_order=100)
-nftable, _ = tm.get_table(
-    dim, "Laplace", q_order, queue=queue, build_config=build_config)
-
-# 5. The wrangler: sumpy expansions for the far field, the table for the near.
-knl = LaplaceKernel(dim)
-factory = DefaultExpansionFactory()
-tree_indep = FPNDTreeIndependentDataForWrangler(
-    ctx,
-    partial(factory.get_multipole_expansion_class(knl), knl),
-    partial(factory.get_local_expansion_class(knl), knl),
-    [knl],
-    exclude_self=True)
-wrangler = FPNDExpansionWrangler(
-    tree_indep=tree_indep, queue=queue, traversal=trav,
-    near_field_table=nftable, dtype=np.float64,
-    fmm_level_to_order=lambda *args: m_order, quad_order=q_order,
-    self_extra_kwargs={
-        "target_to_source": np.arange(tree.ntargets, dtype=np.int32)})
-
-# 6. Evaluate, and compare with the whole-space Gaussian.
-(pot,) = drive_volume_fmm(
-    trav, wrangler, source_vals * q_weights, source_vals)
-
-reference = np.exp(-alpha * (nodes[0] ** 2 + nodes[1] ** 2))
-print("max error =", np.max(np.abs(pot.get() - reference)))
-```
-
-:::
-
-This program computes the same potential as `examples/laplace2d.py`, with the
-same settings, tree and table configuration, and shares its cache file. The
-maintained example adds the figure output, and carries a multilevel-table
-variant and a direct point-to-point check, both switched off.
-
-## What just happened
-
-Step 2 turns the integral into weighted point sources, `source_vals *
-q_weights`, which the far field sums like particles. Steps 4 and 5 are what
-make the result a volume potential rather than a particle sum: for the target
-box and its neighbors, where point quadrature converges too slowly and
-erratically to be usable, `FPNDExpansionWrangler` takes the interaction from
-the table instead. {doc}`../user-guide/near-field-anatomy` explains why.
-
-Step 4 is where the cost is. The first run builds the near-field table by
-Duffy-transformed quadrature and writes it to `nft_laplace2d.sqlite`; later
-runs load it in milliseconds. The table depends on the kernel, the dimension,
-`q_order` and the *scale* of the source box — the manager's `root_extent` and
-the request's `source_box_level`, from which `source_box_extent` is derived —
-but not on the source density, the tree's topology or the target points. So the
-cache file is worth keeping and reusing across runs of this example, and is
-**not** reusable at a different root extent. See
-{doc}`../user-guide/table-build-routing` for how a build is routed and how to
-tell a cached table's provenance, and {doc}`../user-guide/nearfield_symmetry`
-for why the stored table is much smaller than the number of interactions it
-serves.
+Need direct control over `BoxTree`, `NearFieldInteractionTableManager`,
+{func}`~volumential.fmm.driver.make_volume_fmm_wrangler`, or
+{func}`~volumential.fmm.driver.drive_volume_fmm`? Read
+{doc}`../user-guide/volume-fmm-workflow` for the stage-by-stage low-level
+pipeline.
 
 ## Next
 
-- Computed figures from the other maintained examples, and the command behind
-  each: {doc}`../examples/gallery`.
-- The same kind of run on an adaptive tree, which puts its leaves where the
-  source needs them, next to the uniform tree it replaces:
+- Computed figures from the maintained examples and the command behind each:
+  {doc}`../examples/gallery`.
+- Adaptive refinement with {func}`~volumential.mesh.tree.adapt_boxtree`:
   `examples/laplace2d_adaptive.py`, and its card in {doc}`../examples/gallery`.
+- Coupled volume–boundary PDEs and symbolic expressions:
+  {doc}`../user-guide/pytential-interop`.
 - The near/far split without the API: {doc}`../user-guide/near-field-anatomy`.
-- Other maintained examples: `examples/laplace3d.py`,
-  `examples/helmholtz2d.py`, `examples/helmholtz3d.py`,
-  `examples/poisson3d.py` and `examples/branched_flow_helmholtz2d.py`.
-  All of them read `PYOPENCL_CTX`. Without it, the three Helmholtz scripts
-  pick their own device, preferring an fp64 GPU — see {doc}`device-selection`.
-- Choosing the device the run lands on: {doc}`device-selection`.
-- The whole pipeline, stage by stage:
+- All 10 maintained examples and 3 notebooks (including 3D Laplace FMM vs
+  Box-DMK, Helmholtz convergence, Biharmonic PDE-conforming acceleration,
+  2D Stokes velocity/divergence, DMK multi-kernel, and branched flow):
+  {doc}`../examples/index`.
+- Choosing the OpenCL device and thread caps: {doc}`device-selection`.
+- The low-level pipeline stage by stage:
   {doc}`../user-guide/volume-fmm-workflow`.

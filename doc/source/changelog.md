@@ -232,7 +232,7 @@ Infrastructure
   commit, the same code plus a version bump, and `pyopencl` from `2026.1.2`
   to `2026.1.4`. CI installed the heads of upstream `main`, whatever the lock
   said; it now tests the pins, and a weekly job in `CI Full` tests the heads,
-  `pyfmmlib`'s included. `scripts/bump_git_pins.py` moves the pins
+  `pyfmmlib`'s included. `.github/scripts/bump_git_pins.py` moves the pins
   ({doc}`getting-started/installation`, {doc}`development/releases`).
 
 ### September 2026

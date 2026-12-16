@@ -4,15 +4,15 @@
 # ``html_meta`` is the ordinary search-engine description; the top-level key
 # supplies the OpenGraph description used by link unfurls.
 "og:description": >-
-  Volumential evaluates volume potentials over box-shaped domains with the
-  Fast Multipole Method, for the Laplace, Helmholtz and Yukawa kernels in
-  two and three dimensions.
+  Volumential evaluates 2D and 3D volume potentials over box-shaped domains
+  with Fast Multipole (FMM) and Dual-Space Multilevel Kernel-Splitting (DMK)
+  solvers, integrated with Pytential.
 myst:
   html_meta:
     description: >-
-      Volumential evaluates volume potentials over box-shaped domains with the
-      Fast Multipole Method, for the Laplace, Helmholtz and Yukawa kernels in
-      two and three dimensions.
+      Volumential evaluates 2D and 3D volume potentials over box-shaped domains
+      with Fast Multipole (FMM) and Dual-Space Multilevel Kernel-Splitting (DMK)
+      solvers, integrated with Pytential.
 ---
 
 # Volumential
@@ -41,8 +41,8 @@ Regenerate with
 :link: getting-started/first-volume-potential
 :link-type: doc
 
-Reproduce the figure above, then read the program behind it in six short
-steps: source, quadrature nodes, tree, near-field table, FMM, error.
+Reproduce the figure above and evaluate a 2D Laplace volume potential in
+fifteen lines with `VolumePotentialSource` and `V`.
 :::
 
 :::{grid-item-card} {octicon}`image` Browse the gallery
@@ -63,15 +63,25 @@ u(\boldsymbol{x}) = \int_{\Omega} G(\boldsymbol{x}, \boldsymbol{y})\,
 f(\boldsymbol{y}) \, \mathrm{d}\boldsymbol{y}.
 $$
 
-The far field is an ordinary particle FMM over the volume quadrature nodes;
-the near field is read from precomputed, symmetry-reduced interaction tables.
-That split — *far field by particle approximation, near field direct* — is
-what the code calls the `fpnd` strategy, and it is the thing most of this
-documentation is about.
+The library provides two complementary volume-potential engines behind one
+symbolic {mod}`pytential` interface
+({class}`~volumential.source.VolumePotentialSource` and
+{func}`~volumential.source.V`):
 
-Supported kernels are Laplace, Helmholtz and Yukawa (modified Helmholtz) in
-two and three dimensions, with potential and target-gradient outputs, on
-uniform and adaptively refined 2:1-balanced trees.
+- **Volume FMM (`fpnd`)**: well-separated far fields use particle FMM
+  expansions (`sumpy`, `pyfmmlib`, or Flatiron `fmm2dpy`/`fmm3dpy`) with
+  PDE-conforming leaf acceleration, while singular and near-singular List 1
+  interactions use precomputed, hyperoctahedrally symmetry-reduced tables
+  evaluated on device via Loopty 0.8 canonical-orbit kernels.
+- **Dual-Space Multilevel Kernel-Splitting (DMK)**: boxtree-native OpenCL DMK
+  (`backend="dmk"`), table-free Box-DMK (`backend="box_dmk"`), and optional
+  Flatiron `dmk` / `BoxDMK` bridges.
+
+Supported kernels include Laplace, Helmholtz (real and complex), Yukawa,
+Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell, Cahn–Hilliard,
+RBFs, and the fractional Laplacian (plus arbitrary `sumpy` kernels via
+`VolumePotentialSource`), with potential and derivative outputs on uniform and
+2:1-balanced adaptive trees in 2D and 3D.
 
 ::::{grid} 1 1 2 2
 :gutter: 3
@@ -96,9 +106,9 @@ every maintained program and notebook; the gallery above is the visual map.
 :link: user-guide/index
 :link-type: doc
 
-The volume-FMM workflow end to end: meshes and trees, near-field tables and
-their symmetry reduction, windowed RKE tables, CPU GEMM paths, derivatives,
-and supported kernels.
+Pytential interop, DMK & Box-DMK solvers, the volume-FMM workflow, choosing a
+wrangler, windowed RKE tables, orbit symmetry, derivatives, and supported
+kernels.
 :::
 
 :::{grid-item-card} {octicon}`light-bulb` Design notes

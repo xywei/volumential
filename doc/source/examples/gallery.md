@@ -191,8 +191,8 @@ percentile of the plotted magnitude. The thumbnail shows the intensity, where th
 breaks into branching filaments that keep spreading past the medium.
 
 `examples/branched_flow_helmholtz2d.py`, default (full) configuration:
-quadrature order 4, 9 levels, 1048576 points, the `fmmlib` far field, GMRES
-to a tolerance of $10^{-8}$ without a preconditioner. The medium is a sum of
+quadrature order 4, 9 levels, 1048576 points, the `fmmlib` far field, and
+GMRES converged to a tolerance of $10^{-8}$. The medium is a sum of
 2048 Gaussian bumps of width 0.55 (the example's `correlation_length`
 parameter; refractive-index RMS 0.05, seed 17) on $[-6.4, 3] \times [-5, 5]$,
 faded out over a layer of width 0.5. The run printed 34 GMRES iterations and a
@@ -270,11 +270,16 @@ source in the square, with no boundary to fit.
 - **New to the library:** {doc}`../getting-started/first-volume-potential`.
 - **A source with local features, on an adaptive tree:**
   `laplace2d_adaptive.py`.
+- **3-D Laplace FMM vs. table-free Box-DMK:** `laplace3d.py`.
 - **A 3-D manufactured solve with spatial error diagnostics:** `poisson3d.py`.
 - **Volume and boundary integral machinery together, on a curved domain:** the
-  2-D Poisson notebook.
+  2-D Poisson notebook (`poisson2d_pytential_volumential.ipynb`).
 - **Helmholtz with windowed RKE near-field tables:** `helmholtz2d.py` or
   `helmholtz3d.py`, which are convergence studies in the quadrature order.
+- **Higher-order and vector PDEs (Biharmonic, Stokes) with PDE-conforming
+  acceleration:** `biharmonic_plate_2d.py` and `stokes_volume_2d.py`.
+- **Dual-Space Multilevel Kernel-Splitting (DMK) across five kernel families:**
+  `dmk_multikernel.py`.
 - **A large scattering application:** `branched_flow_helmholtz2d.py`.
 
 Use the convergence studies for numerical behavior, and read

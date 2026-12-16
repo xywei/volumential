@@ -102,7 +102,7 @@ def create_array_context(
     fp64 OpenCL device.
 
     When *queue* is ``None``, creates an fp64 OpenCL context via
-    :func:`~volumential.create_fp64_context` and opens a command queue on it
+    ``volumential.create_fp64_context`` and opens a command queue on it
     (with :attr:`pyopencl.command_queue_properties.PROFILING_ENABLE` when
     *profiling* is ``True``).
 

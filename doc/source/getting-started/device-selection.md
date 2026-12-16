@@ -1,41 +1,63 @@
 # Device selection
 
-Volumential runs its near-field evaluation, table builds and (with the sumpy
-backend) its expansions as OpenCL kernels. Which device those land on changes
-wall-clock time by two orders of magnitude and, on a host with several
-platforms, can change it silently between runs. Select the device explicitly.
+Volumential runs its near-field evaluation, table builds, DMK sweeps, and
+(with the `sumpy` backend) FMM expansions as OpenCL kernels. Which device those
+land on changes wall-clock time by two orders of magnitude and, on a host with
+several platforms, can change it silently between runs. Select the device
+explicitly.
 
-## `PYOPENCL_CTX`
+## Recommended entry points
 
-Anything that calls `pyopencl.create_some_context()` — `examples/laplace2d.py`,
-`laplace2d_adaptive.py`, `laplace3d.py`, `poisson3d.py` and the library's own
-queue-less fallbacks — honours `PYOPENCL_CTX`. It takes a
-platform-substring or index, optionally with a device index:
+Volumential exports two helpers that select a single double-precision (fp64)
+OpenCL device consistently across scripts, notebooks, and applications:
+
+- `volumential.create_fp64_context()` — creates a single-device fp64
+  {class}`pyopencl.Context`. When `PYOPENCL_CTX` is set, it passes
+  `PYOPENCL_CTX` directly to `pyopencl.create_some_context(interactive=False,
+  answers=...)`, so `PYOPENCL_CTX` wins even if `PYOPENCL_TEST` is also set,
+  and raises if the selection matches multiple devices or a device without fp64
+  support. When `PYOPENCL_CTX` is unset, it selects the first fp64-capable GPU
+  (preferring native GPU platforms over PoCL) and falls back to an
+  fp64-capable CPU.
+- {func}`~volumential.source.create_array_context`
+  (`volumential.create_array_context(queue=None, *, profiling=False)`) — builds
+  a {mod}`pytential` {class}`~arraycontext.PyOpenCLArrayContext` from an
+  existing {class}`pyopencl.CommandQueue` or, when `queue=None`, creates one on
+  `volumential.create_fp64_context()` (enabling queue profiling when
+  `profiling=True`).
+
+```python
+from volumential import create_array_context, create_fp64_context
+
+actx = create_array_context()                  # high-level VolumePotentialSource API
+ctx = create_fp64_context()                    # low-level pyopencl Context
+```
+
+## `PYOPENCL_CTX` and `PYOPENCL_TEST`
+
+Pin both environment variables to the same OpenCL platform and device index:
 
 ```bash
 export PYOPENCL_CTX=portable:0     # the PoCL ("Portable Computing Language") platform, device 0
-export PYOPENCL_TEST=portable:0    # the same, for the pytest fixtures
+export PYOPENCL_TEST=portable:0    # the same, for pytest ctx_factory fixtures
 ```
 
-Set the two to the same device. When `PYOPENCL_TEST` is set,
-`create_some_context()` called without explicit answers takes the first device
-*it* selects and ignores `PYOPENCL_CTX`, so with the two apart those callers
-run on the `PYOPENCL_TEST` device.
+Setting both avoids a subtle mismatch:
 
-Without it, `create_some_context()` resolves the device on its own, and which
-way it goes depends on the session: at a TTY it queries interactively, and with
-`sys.stdin.isatty()` false — a batch job, a `tmux` pipeline, CI — it picks a
-device "in an implementation-defined manner" instead. Neither is what a
-reproducible run wants: one blocks on a prompt, the other silently records a
-device nobody chose. Set it even when the host has exactly one platform today.
+- `volumential.create_fp64_context()`,
+  {func}`~volumential.source.create_array_context`, all ten maintained example
+  scripts in `examples/`, and the self-managed fp64 tests (volume FMM
+  regressions, full-accuracy sweeps, windowed RKE tests, manufactured batched
+  Duffy checks, batched FMMLib stage tests, and shared table builds) read
+  **`PYOPENCL_CTX`** directly and ignore `PYOPENCL_TEST`.
+- Code that calls `pyopencl.create_some_context()` with no arguments prefers
+  `PYOPENCL_TEST` over `PYOPENCL_CTX` when both are set, prompts interactively
+  at a TTY when neither is set, and picks an implementation-defined device in
+  non-interactive runs.
+- Pytest tests using the `ctx_factory` fixture read **`PYOPENCL_TEST`**.
 
-The tests that build their own context rather than take the fixtures — the
-volume FMM regressions, the full-accuracy sweeps, the windowed RKE and RKE
-table-assembly direct references, the manufactured batched Duffy checks, the
-batched FMMLib stage tests and the shared near-field table builds — read
-`PYOPENCL_CTX`, not `PYOPENCL_TEST`, and run on exactly the device it selects.
-Without it the fp64 ones prefer an fp64 GPU and fall back to an fp64 CPU; see
-{doc}`../development/testing`.
+Pinning both variables to the same selector keeps every example, library
+helper, and test fixture on the exact device you intend.
 
 On NixOS, also point ICD discovery at a single vendor directory, otherwise
 `pyopencl` fails with `PLATFORM_NOT_FOUND_KHR` even when drivers are
@@ -60,41 +82,12 @@ asked for is absent. The conventional labels are:
 | `pocl-cpu` | an fp64-capable CPU device on the PoCL platform |
 | `cuda-gpu` | an fp64-capable GPU device on the NVIDIA CUDA platform |
 
-Nothing in the tree takes such an argument today — measurement code lives
-outside this repository — but the vocabulary is worth keeping, because timings
-recorded elsewhere are quoted in these pages.
-
-Class selection does not replace `PYOPENCL_CTX`, it sits beside it. Anything
-that reaches `cl.create_some_context(interactive=False)` has no other explicit
-selection at all, and without the variable the device is chosen in an
-implementation-defined way. Set it for every run.
-
-Prefer an explicit class over `auto` for anything whose timings will be quoted.
-`auto` prefers whatever fp64 GPU it finds, so the same command can change cost
-class between two hosts — or between two days on one host — without changing
-the recorded arguments. Record the device the run *resolved*, not the class you
-asked for; see {doc}`../benchmarks/index`.
-
-## Examples that select their own device
-
-Every example script reads `PYOPENCL_CTX`, in one of two ways.
-`laplace2d.py`, `laplace2d_adaptive.py`, `laplace3d.py` and `poisson3d.py`
-leave it to `create_some_context()`, so a `PYOPENCL_TEST` that is also set wins
-over it, as described above. `helmholtz2d.py`, `helmholtz3d.py` and
-`branched_flow_helmholtz2d.py` pass `PYOPENCL_CTX` to `create_some_context()`
-as explicit answers, so it decides the device whatever `PYOPENCL_TEST` says,
-and they stop if it selects several devices or one without fp64.
-
-Those three also differ without the variable: they do not fall through to
-`create_some_context()`. Each carries a `_select_opencl_device` that enumerates
-the platforms and takes the `auto` path: first fp64-capable GPU, else first
-fp64-capable CPU. On a host with both a CUDA GPU and PoCL they run on the GPU
-unless the variable says otherwise. `helmholtz2d.py` and `helmholtz3d.py` log
-the device they resolved. Until 2026-09 those two ignored the variable.
-
-The variable still does not decide the device of the tests that take the
-`ctx_factory` fixture, which read `PYOPENCL_TEST`. Set both, and read the
-device off the run rather than inferring it from the environment.
+Prefer an explicit selector over `auto` for anything whose timings will be
+quoted. `auto` (and `create_fp64_context()` with `PYOPENCL_CTX` unset) prefers
+whatever fp64 GPU it finds, so the same command can change cost class between
+two hosts — or between two days on one host — without changing the recorded
+arguments. Record the device the run *resolved*, not the class you asked for;
+see {doc}`../benchmarks/index`.
 
 ## Thread caps
 
@@ -116,15 +109,16 @@ export VOLUMENTIAL_STRICT_SOURCE_TARGET_TREE=1
 
 to fail fast if a traversal was built with separate-but-identical source and
 target arrays. Pass `targets=None` to `TreeBuilder` to build a genuinely
-coincident tree instead.
+coincident tree instead (which {class}`~volumential.source.VolumePotentialSource`
+does automatically).
 
 ## Which device for which work
 
-Table builds, channel-family assembly and the `pyfmmlib` far field are
+Table builds, channel-family assembly, and the `pyfmmlib` far field are
 host-side or lightly parallel work that a modern CPU serves as well as a GPU;
-evaluator solves and repeated table applications are where a full-fp64 GPU
-wins by one to two orders of magnitude. The first solve in a process is
-dominated by sumpy code generation, so a one-shot run does not pay for a
-GPU unless the compile cache (`XDG_CACHE_HOME`) is already warm. Measure the
-candidate classes once, at a reduced size, before committing a campaign to
-either.
+evaluator solves, DMK plane-wave sweeps, and repeated table applications are
+where a full-fp64 GPU wins by one to two orders of magnitude. The first solve
+in a process is dominated by sumpy code generation, so a one-shot run does not
+pay for a GPU unless the compile cache (`XDG_CACHE_HOME`) is already warm.
+Measure the candidate classes once, at a reduced size, before committing a
+campaign to either.

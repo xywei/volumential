@@ -1,18 +1,18 @@
 # ORBIT canonicalization
 
-*Implemented in {mod}`volumential.tables.orbits`, which holds the only host
-copy of the arithmetic index maps; {mod}`volumential.tables.orbits`
-builds the List 1 reconstruction metadata from them. The storage format and the
-runtime consumers (CPU tiled GEMM and GPU CSR) are documented in
+*Implemented in {mod}`volumential.tables.orbits`, which holds the canonical
+host copy of the arithmetic index maps and builds the List 1 reconstruction
+metadata from them. The storage format and the portable Loopty 0.8 runtime
+consumer ({mod}`volumential.tables.list1`) are documented in
 {doc}`../user-guide/nearfield_symmetry`; this page is about why the scheme has
 the shape it has.*
 
 ```{figure} ../gallery/orbit-reduction.svg
-:alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to CPU tiled BLAS GEMM (list1_gemm) and GPU OpenCL CSR (list1) runtime consumers.
+:alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty 0.8 canonical-orbit CSR runtime evaluation on CPU and GPU.
 :width: 100%
 
-Schematic, not computed output: how canonical orbits flow into both CPU tiled
-GEMM and GPU OpenCL CSR List 1 evaluators.
+Schematic, not computed output: how canonical orbits flow into portable Loopty
+0.8 CPU and GPU List 1 evaluators.
 ```
 
 ## The redundancy
@@ -88,19 +88,19 @@ Two separate wins, often conflated:
 - **Build time.** The expensive singular quadrature runs once per orbit rather
   than once per entry, which is where most of the table build time is saved.
 
-The runtime consumers turn that same orbit structure into two device-resident
-Loopty evaluation path:
+The runtime consumer turns that same orbit structure into a single
+device-resident Loopty 0.8 evaluation path:
 
-- **Canonical-orbit Loopty CSR (`list1_gemm`)**: unpacks each distinct canonical
-  orbit once into a compact $q^d \times q^d$ device matrix and executes
-  target-centric CSR accumulation in checked Loopty kernels for both CPU and
-  GPU ({mod}`volumential.tables.list1`).
+- **Canonical-orbit Loopty CSR ({mod}`volumential.tables.list1`)**: unpacks
+  each distinct canonical orbit once into a compact $q^d \times q^d$ device
+  matrix and executes target-centric CSR accumulation in checked Loopty kernels
+  for both CPU (staged private windows) and GPU (count-free ragged CSR).
 
 ## Where to look
 
-- Storage format, reconstruction modes and GPU scheduling:
+- Storage format, reconstruction modes, and CPU/GPU scheduling:
   {doc}`../user-guide/nearfield_symmetry`.
-- Case enumeration: {mod}`volumential.tables.orbits`.
-- Symmetry and arithmetic addressing: {mod}`volumential.tables.orbits`.
+- Case enumeration, symmetry discovery, and arithmetic addressing:
+  {mod}`volumential.tables.orbits`.
 - What a measurement of the symmetry-reduction counts has to record:
   {doc}`../benchmarks/index`.

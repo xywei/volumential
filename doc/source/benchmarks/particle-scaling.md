@@ -17,32 +17,17 @@ uniform cloud. At 16,384 points the graded case used 622 MiB and processed
 These short ladders show the cost of this geometry and tolerance on this
 single-thread host. They give no asymptotic exponent.
 
-## Reproduce
+## Experimental setup and provenance
 
-The measurements used a Linux x86-64 AVX CPU without hardware FMA, Python
-3.12.10, NumPy 2.4.3, FMM3D 2.1.0, Volumential library revision
-`1e3631d`, its pinned Sumpy `019e780`, and driver revision `9b21345`.
-No OpenCL device or FFT backend participates in the point runs.
-With the project dependencies installed, install the optional benchmark
-comparator into the same environment and run each row in a fresh process.
-
-```sh
-python -m pip install --no-deps fmm3dpy==2.1.0
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-for kernel in laplace stokes; do
-  for geometry in uniform graded; do
-    for backend in direct fmm3d; do
-      sizes="256 1024 4096"
-      if [ "$backend" = fmm3d ]; then sizes="$sizes 16384"; fi
-      for count in $sizes; do
-        python scripts/benchmark_free_space_components.py \
-          --scaling-case "$kernel" --geometry "$geometry" \
-          --backend "$backend" --count "$count" --tolerance 1e-7
-      done
-    done
-  done
-done
-```
+The historical measurements in {download}`particle-scaling.csv` used a Linux
+x86-64 AVX CPU without hardware FMA, Python 3.12.10, NumPy 2.4.3, FMM3D 2.1.0,
+Volumential library revision `1e3631d`, its pinned Sumpy `019e780`, and driver
+revision `9b21345` with single-thread caps (`OPENBLAS_NUM_THREADS=1`,
+`OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`) and one fresh process per row
+(sizes `256`, `1024`, `4096` for direct evaluation, plus `16384` for `fmm3d`
+at tolerance `1e-7`). No OpenCL device or FFT backend participated in the
+point runs. As noted in {doc}`index`, standalone benchmark drivers are no
+longer maintained in this repository.
 
 Source and target clouds are independent draws from the cube, using seed 1847.
 The graded case places 75% of both populations inside a cube with one tenth
@@ -70,19 +55,12 @@ of 0.00264 on 1,024 uniform nodes and 0.000992 on 640 graded nodes spanning
 leaf levels 2–4. These are correctness checks. The {doc}`native-volume` study reports measured native timing and RSS for both
 size ladders and the order and target-radius controls.
 
-Run one case per fresh Linux process with an explicitly selected fp64 device.
-For example, in an environment with a PoCL CPU:
-
-```sh
-export PYOPENCL_CTX='portable:0' OMP_NUM_THREADS=4 POCL_MAX_PTHREAD_COUNT=4
-export OPENBLAS_NUM_THREADS=1
-for level in 4 5 6; do
-  for geometry in uniform graded; do
-    python scripts/benchmark_laplace_volume.py --geometry "$geometry" \
-      --level "$level" --cache laplace-q4.sqlite --device-class cpu
-  done
-done
-```
+Each case ran in a fresh Linux process with an explicitly selected fp64 device
+(for example `PYOPENCL_CTX=portable:0`, `OMP_NUM_THREADS=4`,
+`POCL_MAX_PTHREAD_COUNT=4`, `OPENBLAS_NUM_THREADS=1`) across uniform and
+graded geometries at levels 4 through 6. To run a comparable uniform vs.
+adaptive 2D Laplace workflow interactively today, use
+`examples/laplace2d_adaptive.py`.
 
 The native timer drains the queue on both sides of `drive_volume_fmm`.
 It excludes mesh construction, geometry and wrangler setup, table generation,

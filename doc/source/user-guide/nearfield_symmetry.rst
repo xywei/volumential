@@ -7,11 +7,11 @@ bandwidth by canonicalizing table entries under hyperoctahedral symmetry orbits
 ``(source_mode, target_mode, interaction_case)``.
 
 .. figure:: ../gallery/orbit-reduction.svg
-   :alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to CPU tiled BLAS GEMM (list1_gemm) and GPU OpenCL CSR (list1) runtime consumers.
+   :alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty 0.8 canonical-orbit CSR runtime evaluation on CPU and GPU.
    :width: 100%
 
    Schematic, not computed output: hyperoctahedral orbit reduction from table
-   construction to CPU GEMM and GPU CSR runtime evaluation.
+   construction to portable Loopty 0.8 CPU and GPU runtime evaluation.
 
 At a glance
 -----------
@@ -46,8 +46,8 @@ Orbit canonicalization
   compact arithmetic layout stores ``2,510`` representative rows and
   ``1,576`` bytes of per-case descriptors.
 
-Runtime consumers: Loopy canonical-orbit vs. scalar CSR
--------------------------------------------------------
+Runtime consumer: portable Loopty canonical-orbit CSR
+-----------------------------------------------------
 
 Both :class:`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`
 and :class:`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`

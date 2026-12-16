@@ -94,10 +94,27 @@ micromamba activate volumential-dev
 export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
 export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
 
-git clone https://github.com/xywei/volumential.git
+git clone --filter=blob:none https://github.com/xywei/volumential.git
 cd volumential
 uv sync --extra test --extra doc
 ```
+
+:::{tip} Fast first-time clone
+The repository history includes older binary assets, so a partial or shallow
+clone avoids downloading unnecessary blobs on first checkout:
+
+- **Contributors** (full Git history, fetches old blobs lazily only if needed):
+
+  ```bash
+  git clone --filter=blob:none https://github.com/xywei/volumential.git
+  ```
+
+- **Quick local installs or CI** (smallest download, `HEAD` commit only):
+
+  ```bash
+  git clone --depth=1 https://github.com/xywei/volumential.git
+  ```
+:::
 
 Three lines there are load-bearing, and they fail differently if you skip
 them: without the `eval`, `micromamba activate` fails at once because the

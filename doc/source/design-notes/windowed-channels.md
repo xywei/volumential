@@ -1,7 +1,7 @@
 # Windowed singular channels and certified assembly
 
 *Implemented in {mod}`volumential.tables.windowed_rke`, and covered by the
-library tests of `test/test_windowed_damped.py`.*
+library tests of `test/test_windowed_rke.py`.*
 
 ## The problem
 
@@ -110,7 +110,7 @@ payload checksum the load path verifies.
 
 ## Where to look
 
-- Mechanism and certificates: {mod}`volumential.tables.windowed_rke` and
+- Mechanism, separable channels, and certificates:
   {mod}`volumential.tables.windowed_rke`.
 - Practical assembly workflow: {doc}`../user-guide/windowed-rke-tables`.
 - What a measurement of the assembly costs has to record before it is worth

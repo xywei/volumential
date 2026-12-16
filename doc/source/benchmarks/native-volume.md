@@ -59,20 +59,16 @@ complete replay after populating the table and compiler caches. A
 compilation on process peak RSS. At 1,024 uniform nodes, peak RSS was 788 MiB
 on the priming pass and 403 MiB on replay.
 
-## Reproduce
+## Provenance and archival note
 
-From the repository root, with the project environment installed and an fp64
-PoCL CPU selected, use a new output directory for an empty compiler and table
-cache. The runner launches one process per geometry and setting on each pass.
-Matplotlib is required only to render the plot.
-
-```sh
-export PYOPENCL_CTX='portable:0' POCL_MAX_PTHREAD_COUNT=4
-export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
-python scripts/run_native_laplace_scaling.py build/native-volume
-python scripts/plot_native_volume_scaling.py build/native-volume/measurements.csv \
-  build/native-volume/scaling.png
-```
+This page records a historical measurement campaign conducted at library
+revision `1e3631d` (with order controls at `bb39b72` and extent controls at
+`3492cec`), using explicit thread caps (`PYOPENCL_CTX=portable:0`,
+`POCL_MAX_PTHREAD_COUNT=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=1`) in
+one fresh process per geometry and parameter setting. As noted in
+{doc}`index`, standalone benchmark drivers are no longer maintained in this
+repository; the raw measurements are preserved in
+{download}`native-volume.csv` and {download}`native-volume-priming.csv`.
 
 ## Particle backend tolerance
 
@@ -80,17 +76,7 @@ The {doc}`particle-scaling` study compares direct Volumential particle sums
 with the independent FMM3D particle backend. A separate
 {download}`six-row tolerance sweep <particle-tolerance.csv>` repeats the
 4,096-source, 4,096-target concentrated cloud with requested relative
-tolerances 1e-4, 1e-7 and 1e-10. The measured Laplace errors were 2.72e-8,
-8.67e-12 and 1.84e-15; the Stokes errors were 2.50e-7, 3.95e-11 and
-6.75e-15. Warm time and peak RSS were highest at the intermediate tolerance
-for both kernels on this workload. Use the point study's one-thread
-environment and seed to repeat:
-
-```sh
-for kernel in laplace stokes; do
-  for tol in 1e-4 1e-7 1e-10; do
-    python scripts/benchmark_free_space_components.py --scaling-case "$kernel" \
-      --geometry graded --backend fmm3d --count 4096 --tolerance "$tol"
-  done
-done
-```
+tolerances 1e-4, 1e-7, and 1e-10 under the same single-thread environment and
+random seed. The measured Laplace errors were 2.72e-8, 8.67e-12, and 1.84e-15;
+the Stokes errors were 2.50e-7, 3.95e-11, and 6.75e-15. Warm time and peak RSS
+were highest at the intermediate tolerance for both kernels on this workload.

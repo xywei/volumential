@@ -23,8 +23,7 @@ wavenumber — windowed RKE splits the kernel into:
 
 Because the resulting `NearFieldInteractionTable` uses the exact same compact
 orbit layout as a Duffy table, it works identically with both
-`FPNDSumpyExpansionWrangler` and `FPNDFMMLibExpansionWrangler` (the legacy
-online `helmholtz_split` correction path has been retired).
+`FPNDSumpyExpansionWrangler` and `FPNDFMMLibExpansionWrangler`.
 
 ## Quick usage
 
