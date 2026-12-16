@@ -624,19 +624,53 @@ def test_geometry_maps_reuse_the_rule_with_new_strengths(
     assert calls == before + before
 
     if order == 2:
-        # Exercise the physical-coordinate fallback when use_rscale is disabled.
-        orig_local = fresh.tree_indep.local_expansion
-        monkeypatch.setattr(
-            fresh.tree_indep,
-            "local_expansion",
-            lambda ord_: type(orig_local(ord_))(
-                orig_local(ord_).kernel, ord_, use_rscale=False
-            ),
+        # Exercise the physical-coordinate fallback with a fresh unscaled tree_indep.
+        from sumpy.expansion import DefaultExpansionFactory
+        from sumpy.kernel import LaplaceKernel
+
+        from volumential.fmm import (
+            FPNDExpansionWrangler,
+            FPNDTreeIndependentDataForWrangler,
         )
-        fresh._list4_geometry_cache = None
-        fallback_actual, _ = fresh.form_locals(*args, obj_array_1d([strength]))
+
+        knl = LaplaceKernel(3)
+        efac = DefaultExpansionFactory()
+        ti_unscaled = FPNDTreeIndependentDataForWrangler(
+            queue.context,
+            partial(efac.get_multipole_expansion_class(knl), knl, use_rscale=False),
+            partial(efac.get_local_expansion_class(knl), knl, use_rscale=False),
+            [knl],
+            exclude_self=True,
+        )
+        direct_unscaled = FPNDExpansionWrangler(
+            tree_indep=ti_unscaled,
+            queue=queue,
+            traversal=trav,
+            near_field_table=[_fake_table(2)],
+            dtype=np.float64,
+            fmm_level_to_order=lambda k, ka, t, lev: order,
+            quad_order=2,
+            list4_upsampling=1.5,
+        )
+        cached_unscaled = FPNDExpansionWrangler(
+            tree_indep=ti_unscaled,
+            queue=queue,
+            traversal=trav,
+            near_field_table=[_fake_table(2)],
+            dtype=np.float64,
+            fmm_level_to_order=lambda k, ka, t, lev: order,
+            quad_order=2,
+            list4_upsampling=1.5,
+            list4_precompute=True,
+        )
+        expected_unscaled, _ = direct_unscaled.form_locals(
+            *args, obj_array_1d([strength])
+        )
+        fallback_actual, _ = cached_unscaled.form_locals(
+            *args, obj_array_1d([strength])
+        )
         np.testing.assert_allclose(
-            fallback_actual.get(), expected.get(), rtol=2e-12, atol=2e-12
+            fallback_actual.get(), expected_unscaled.get(), rtol=2e-12, atol=2e-12
         )
 
 
