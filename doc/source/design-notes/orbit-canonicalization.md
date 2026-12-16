@@ -96,8 +96,83 @@ device-resident Loopty 0.8 evaluation path:
   matrix and executes target-centric CSR accumulation in checked Loopty kernels
   for both CPU (staged private windows) and GPU (count-free ragged CSR).
 
+## Portable Loopty 0.8 List 1 evaluation kernels
+
+At runtime, {mod}`volumential.tables.list1` unpacks each distinct canonical
+orbit once into a compact $q^d \times q^d$ transposed device matrix
+`canon_mats_T[mat_id, t_canon, s_canon]` and stores each target box's List 1
+neighbors as target-centric CSR tuples
+`(pair_sbox, pair_mat_id, pair_case, pair_scale)` sorted by `(mat_id, case)`.
+Every interaction pair `(ti, p)` reconstructs the full-case matrix entry on the
+fly via the case's source inverse permutation `case_inv_perm` and target forward
+permutation `case_fwd_perm`:
+
+$$
+u_{t_i}[t] \;\mathrel{+\!=}\;
+\text{scale}_{t_i, p}
+\sum_{s=0}^{q^d - 1}
+T^{\top}_{\mathrm{mat}(t_i, p)}\!\bigl[\pi_{\mathrm{fwd}}(\mathrm{case}, t),\, s\bigr]\,
+f_{\mathrm{sbox}(t_i, p)}\!\bigl[\pi_{\mathrm{inv}}(\mathrm{case}, s)\bigr].
+$$
+
+Because every target box writes to disjoint global quadrature slots
+(`target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]]`),
+Loopty discharges race-freedom statically with zero atomics on both CPU and GPU
+schedules (see {doc}`loopty-kernels` for the annotation vocabulary).
+
+### CPU staged kernel (`list1_canon_csr_cpu_staged`)
+
+On OpenCL CPUs, `list1_canon_csr_cpu_staged` gathers and scales each pair's
+source modes once into a `Scratch` window `x_s` that
+`list1_canon_csr_cpu_staged_schedule` contracts into private register/L1 memory
+(`.contract(kern.x_s, lambda ti, p, s: s, memory="private")`), reusing the
+gathered source vector across all $q^d$ target nodes in the target box:
+
+```{literalinclude} ../../../volumential/tables/list1.py
+:language: python
+:pyobject: list1_canon_csr_cpu_staged
+:caption: volumential/tables/list1.py — list1_canon_csr_cpu_staged
+```
+
+### GPU count-free Ragged CSR kernel (`list1_canon_csr_gpu`)
+
+On GPUs, `list1_canon_csr_gpu_schedule` assigns one workgroup per target box
+(`on_groups(ti)`) and one work-item per target node (`on_items(t)`), reducing
+over each box's variable-length neighbor list via count-free `Ragged["pairs"]`
+CSR without allocating per-thread scratch arrays:
+
+```{literalinclude} ../../../volumential/tables/list1.py
+:language: python
+:pyobject: list1_canon_csr_gpu
+:caption: volumential/tables/list1.py — list1_canon_csr_gpu
+```
+
+### 2D Laplace rank-1 $\ln(h)$ displacement factorization
+
+Rescaling a 2D Laplace canonical table from reference extent $b_{\mathrm{tbl}}$
+to a physical source box of extent $b_s$ adds a constant logarithmic shift
+proportional to $\ln(b_s / b_{\mathrm{tbl}}) \int_{B_s} f(\mathbf{y})\,\mathrm{d}\mathbf{y}$.
+Instead of materializing a level-specific table, {mod}`volumential.tables.list1`
+factors this shift as a rank-1 pass: `list1_box_disp_mass` computes one scalar
+weighted mass per active source box, and `list1_add_disp` accumulates the
+neighbor masses across every target box's `Ragged["pairs"]` list:
+
+```{literalinclude} ../../../volumential/tables/list1.py
+:language: python
+:pyobject: list1_box_disp_mass
+:caption: volumential/tables/list1.py — list1_box_disp_mass
+```
+
+```{literalinclude} ../../../volumential/tables/list1.py
+:language: python
+:pyobject: list1_add_disp
+:caption: volumential/tables/list1.py — list1_add_disp
+```
+
 ## Where to look
 
+- Loopty 0.8 kernel architecture and schedule guide:
+  {doc}`loopty-kernels`.
 - Storage format, reconstruction modes, and CPU/GPU scheduling:
   {doc}`../user-guide/nearfield_symmetry`.
 - Case enumeration, symmetry discovery, and arithmetic addressing:

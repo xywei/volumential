@@ -62,6 +62,11 @@ consume the same compact canonical tables via
   count-free ragged CSR on GPU, plus rank-1 2D Laplace logarithmic
   displacement and exterior-normalizer passes when needed).
 
+See :doc:`../design-notes/orbit-canonicalization` for walkthroughs of the live
+``list1_canon_csr_cpu_staged``, ``list1_canon_csr_gpu``, ``list1_box_disp_mass``,
+and ``list1_add_disp`` kernels, and :doc:`../design-notes/loopty-kernels` for
+how Volumential's ``loopty 0.8`` annotations and CPU/GPU schedules work.
+
 Derivative kernels
 ------------------
 

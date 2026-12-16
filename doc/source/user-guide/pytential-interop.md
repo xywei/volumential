@@ -194,3 +194,43 @@ on multiple targets (for example `vol -> vol` and `vol -> bdry`),
 - **Exterior targets** (`out_box`): evaluated via smooth far-field quadrature
   on $(y_j, w_j f_j)$, emitting a `UserWarning` if any exterior target lies
   within one leaf box width of the volume bounding box.
+
+## Under the hood: tensor-product volume interpolation
+
+When `vol_src.interpolate(actx, field, targets)` (backed by
+{func}`~volumential.mesh.interpolation.interpolate_volume_potential`) evaluates
+a box-node potential at arbitrary interior points, a cached `boxtree`
+`AreaQuery` finds all candidate leaf boxes covering each target point (usually
+one box, or multiple touching boxes when a target sits on a box face, edge, or
+corner).
+
+Execution then runs entirely on device via two checked `loopty 0.8` kernels in
+{mod}`volumential.mesh.interpolation` (see
+{doc}`../design-notes/loopty-kernels`):
+
+1. `volume_interp_pair` maps each `(target, box)` pair to local reference
+   coordinates in $[0, 1]^d$ and evaluates tensor-product barycentric Lagrange
+   interpolation over the box's $q^d$ Gauss–Legendre nodes using private
+   `Scratch` arrays for the per-axis denominators and exact-node guards.
+2. `volume_interp_reduce` reduces over each target's `Ragged["near"]` candidate
+   list, averaging all valid box hits (`multiplicity[tpid]`) and casting to the
+   requested output dtype:
+
+```{literalinclude} ../../../volumential/mesh/interpolation.py
+:language: python
+:pyobject: volume_interp_reduce
+:caption: volumential/mesh/interpolation.py — volume_interp_reduce
+```
+
+For transferring fields from a simplicial {mod}`meshmode` discretization onto
+box quadrature nodes, {mod}`volumential.mesh.interpolation` locates each
+point's enclosing simplex (`simplex_lookup`), computes barycentric coordinates
+(`from_meshmode_map`) and Bernstein-basis resampling weights
+(`from_meshmode_basis`), and applies the per-slot resampling matrix with
+race-free `Distinct[Fin[nsources]]` scatter in `from_meshmode_resampling`:
+
+```{literalinclude} ../../../volumential/mesh/interpolation.py
+:language: python
+:pyobject: from_meshmode_resampling
+:caption: volumential/mesh/interpolation.py — from_meshmode_resampling
+```

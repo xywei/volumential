@@ -135,6 +135,37 @@ indices. Include the first-call setup time when measuring single solves and
 record warm times separately for repeated solves. The 3-D default is point
 quadrature.
 
+#### 3D dimensionless octant-reflection List 4 P2L
+
+For 3D Laplace `VolumeTaylorLocalExpansionBase` expansions with
+`use_rscale=True`, {func}`~volumential.fmm.list4.build_geometry_groups` does
+not evaluate a separate P2L matrix for every physical displacement and level.
+On a 2:1 balanced 3D stencil, a coarser List 4 source box of width $h$ lies at
+normalized center displacement $|\mathbf{c}_t - \mathbf{c}_s| / h \in \{1/4, 3/4, 5/4\}^3$
+outside the $2^3$ touching List 1 core, giving $3^3 - 2^3 = 19$ positive-octant
+geometries ($19 \times 8 = 152$ physical displacements per graded level, e.g.
+304 geometry/level pairs across two graded levels).
+
+Exploiting **octant reflection symmetry** (8 reflections via coarse-node
+permutations `perms` and Taylor parity `signs`) and Laplace $1/h$ scale
+homogeneity collapses all physical geometry/level pairs across the entire tree
+into at most **19 canonical positive-octant unit-box P2L maps** cached once and
+scaled by $1/h$ per level. {func}`~volumential.fmm.list4.apply_geometry_groups`
+then launches one checked Loopty 0.8 kernel per target level over count-free
+`Ragged["pairs"]` CSR rows (see {doc}`../design-notes/loopty-kernels`):
+
+```{literalinclude} ../../../volumential/fmm/list4.py
+:language: python
+:pyobject: list4_geometry_apply
+:caption: volumential/fmm/list4.py — list4_geometry_apply
+```
+
+```{literalinclude} ../../../volumential/fmm/list4.py
+:language: python
+:pyobject: list4_geometry_schedule
+:caption: volumential/fmm/list4.py — list4_geometry_schedule
+```
+
 On the ten graded trees measured at FMM order 15, the cached finer rule had a
 lower warm P2L time than point quadrature on both the CPU and GPU tested.
 After batching the matrix construction, recovering the setup cost took an

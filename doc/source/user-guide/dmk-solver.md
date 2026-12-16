@@ -93,7 +93,9 @@ Compiled call handles are retained per owner via
 {class}`~volumential.dmk.ops.DMKExecutorCache`, while compiled OpenCL binaries
 are shared weakly per OpenCL context inside ``loopty``'s context cache so
 creating multiple solvers in the same context reuses compiled binaries without
-retaining dead contexts.
+retaining dead contexts. See {doc}`../design-notes/loopty-kernels` for a guide
+to the Loopty 0.8 type annotations and CPU/GPU schedule builders used across
+these kernels.
 
 ### Memory scaling and device workspace control
 
@@ -262,6 +264,102 @@ boxtrees:
    short-time self-box tail $t \in (0, t_{\min}]$ analytically via
    $\sum_{n=0}^{N} \gamma_n(t_{\min}, \lambda) (\Delta^n f)$ on device using
    the exact 1D second-derivative matrix $D_2$.
+
+## Under the hood: DMK and Box-DMK Loopty 0.8 kernels
+
+All 16 DMK-specific OpenCL kernels live in {mod}`volumential.dmk.ops` as
+polymorphic `loopty 0.8` `@kernel` definitions with statically checked CPU and
+GPU schedules (see {doc}`../design-notes/loopty-kernels` for the type and
+schedule vocabulary).
+
+### Separable 3-point plane-wave shift and fused Fourier symbol
+
+On complete non-leaf Cartesian lattice levels, the $3^d$-colleague plane-wave
+translation factors into $d$ sequential 1D 3-point sweeps (`self`, `-1`, `+1`)
+costing $O(d \, M_{\mathrm{pw}})$ per box instead of $O(3^d \, M_{\mathrm{pw}})$.
+Pre-splitting sentinel `-1` boundary indices into `(nbr_minus, has_minus)` and
+`(nbr_plus, has_plus)` (via `split_optional_index_kernel`) keeps every gather
+statically in bounds (`Fin[n_boxes]`). Intermediate axes apply
+`pw_axis_shift_kernel`, while the final axis fuses the 3-point shift with the
+scalar or matrix/dyadic Fourier symbol multiplication in
+`pw_axis_shift_symbol_kernel`:
+
+```{literalinclude} ../../../volumential/dmk/ops.py
+:language: python
+:pyobject: pw_axis_shift_kernel
+:caption: volumential/dmk/ops.py — pw_axis_shift_kernel
+```
+
+```{literalinclude} ../../../volumential/dmk/ops.py
+:language: python
+:pyobject: pw_axis_shift_symbol_kernel
+:caption: volumential/dmk/ops.py — pw_axis_shift_symbol_kernel
+```
+
+### Count-free Ragged CSR colleague plane-wave translation
+
+On sparse or mixed 2:1-graded adaptive levels where a full Cartesian lattice
+does not exist, {func}`~volumential.dmk.ops.pw_colleague_translate` falls back
+to count-free `Ragged["pairs"]` CSR colleague translation supporting both
+scalar (`1x1`) and dyadic (`n_out x n_in` Stokes/Maxwell) symbols in 2D
+(`pw_colleague_translate_2d_kernel`, shown below) and 3D
+(`pw_colleague_translate_3d_kernel`):
+
+```{literalinclude} ../../../volumential/dmk/ops.py
+:language: python
+:pyobject: pw_colleague_translate_2d_kernel
+:caption: volumential/dmk/ops.py — pw_colleague_translate_2d_kernel
+```
+
+### Table-free Box-DMK Sum-of-Gaussians (SOG) separable sweep
+
+Box-DMK approximates the local residual as a sum of $M$ separable Gaussians,
+
+$$
+G_{\mathrm{local}}(\mathbf{r}; \sigma)
+\approx \sum_{m=1}^{M} c_m \prod_{a=1}^{d} \exp\!\bigl(-r_a^2 / (4 t_m)\bigr),
+$$
+
+so the $d$-dimensional List 1 volume integral over touching neighbors factors
+into $d$ 1D $q \times q$ contractions (`a0`, `am`, `ap`) per Gaussian mode $m$.
+On uniform trees, `box_dmk_sog_sweep_first_kernel` broadcasts the source tensor
+across $m$ along the first axis, `box_dmk_sog_sweep_mid_kernel` sweeps
+intermediate axes (in 3D), and `box_dmk_sog_reduce_kernel` fuses the final-axis
+3-neighbor sweep with the weighted reduction over $m$:
+
+```{literalinclude} ../../../volumential/dmk/ops.py
+:language: python
+:pyobject: box_dmk_sog_sweep_first_kernel
+:caption: volumential/dmk/ops.py — box_dmk_sog_sweep_first_kernel
+```
+
+```{literalinclude} ../../../volumential/dmk/ops.py
+:language: python
+:pyobject: box_dmk_sog_reduce_kernel
+:caption: volumential/dmk/ops.py — box_dmk_sog_reduce_kernel
+```
+
+On 2:1-graded adaptive trees, {func}`~volumential.dmk.ops.box_dmk_csr_sog` runs
+the same $O(M d q^{d+1})$ separable factorization over adaptive List 1 pairs
+using `box_dmk_csr_sog_axis_first_kernel`, `box_dmk_csr_sog_axis_mid_kernel`,
+and count-free `Ragged["pairs"]` `box_dmk_csr_sog_reduce_kernel`.
+
+### Fused Taylor-series leaf Laplacian
+
+The short-time self-box heat-semigroup tail $t \in (0, t_{\min}]$ is evaluated
+analytically as $u \mathrel{+}= \sum_{n=0}^{N} \gamma_n \Delta^n f$ using the
+exact 1D second-derivative matrix `d2` on each leaf's $q^d$ tensor grid. The
+first iteration (`box_dmk_laplacian_2d_self_kernel` in 2D, shown below, and
+`box_dmk_laplacian_3d_self_kernel` in 3D) fuses the zeroth-order self term
+$\gamma_0 f$ with $\gamma_1 \Delta f$; subsequent orders iterate
+`box_dmk_laplacian_2d_step_kernel` / `box_dmk_laplacian_3d_step_kernel`
+(with `box_dmk_scaled_add_kernel` handling $N = 0$):
+
+```{literalinclude} ../../../volumential/dmk/ops.py
+:language: python
+:pyobject: box_dmk_laplacian_2d_self_kernel
+:caption: volumential/dmk/ops.py — box_dmk_laplacian_2d_self_kernel
+```
 
 ## DMK backend comparison and Flatiron integration
 

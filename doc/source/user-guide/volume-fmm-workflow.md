@@ -178,8 +178,11 @@ on the same hardware, while a current GPU runs the sumpy path in seconds.
 
 Both share the near-field machinery: table marshalling
 (`volumential.tables.table`), orbit reconstruction
-(`volumential.tables.orbits`), and the device-resident Loopty 0.8
-canonical-orbit List 1 evaluator ({mod}`volumential.tables.list1`).
+(`volumential.tables.orbits`), the device-resident Loopty 0.8
+canonical-orbit List 1 evaluator ({mod}`volumential.tables.list1`), and
+default-on PDE-conforming leaf acceleration
+({doc}`../design-notes/pde-conforming-fmm`,
+{doc}`../design-notes/loopty-kernels`).
 
 ### 5. Drive it
 
