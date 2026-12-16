@@ -8,7 +8,7 @@ This module is the package entry point.  It owns
   (:mod:`~volumential.kernels`, :mod:`~volumential.mesh`,
   :mod:`~volumential.tables`, :mod:`~volumential.wranglers`,
   :mod:`~volumential.extensions`),
-- the package version metadata (:data:`VERSION`, :data:`VERSION_TEXT`,
+- the package version metadata (``VERSION``, ``VERSION_TEXT``,
   :data:`volumential_version`),
 - the persistent :data:`code_cache` used by generated :mod:`loopy` kernels, and
 - the process-wide optimization and caching switches

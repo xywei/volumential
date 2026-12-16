@@ -20,7 +20,7 @@ the Flatiron point FMM evaluates the punctured point-quadrature sum
     u_{\\mathrm{pt}}(\\mathbf{x}_i)
     = \\sum_{j \\neq i} G(\\mathbf{x}_i - \\mathbf{x}_j) w_j f_j,
 
-and :class:`FusedPointQuadList1Correction` replaces all List 1 point-quadrature
+and :class:`~volumential.tables.list1.FusedPointQuadList1Correction` replaces all List 1 point-quadrature
 interactions with Volumential's singular volume table :math:`T^{(G)}` in one
 portable transformed Loopy canonical-orbit pass (:mod:`volumential.tables.list1`)
 using the fused per-orbit correction matrix

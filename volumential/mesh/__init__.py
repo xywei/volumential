@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Layer-2 box-tree mesh generation, Lagrange basis helpers, and interpolation.
 
-May import from :mod:`volumential._runtime` and :mod:`volumential.kernels`;
+May import from ``volumential._runtime`` and :mod:`volumential.kernels`;
 contains zero imports from :mod:`volumential.tables`,
 :mod:`volumential.wranglers`, :mod:`volumential.dmk`, or
 :mod:`volumential.extensions`.

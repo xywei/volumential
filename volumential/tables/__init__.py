@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Layer-3 near-field interaction tables, Duffy quadrature, orbits, caching, and List 1.
 
-May import from :mod:`volumential._runtime`, :mod:`volumential.kernels`, and
+May import from ``volumential._runtime``, :mod:`volumential.kernels`, and
 :mod:`volumential.mesh`; contains zero imports from
 :mod:`volumential.wranglers`, :mod:`volumential.dmk`, or
 :mod:`volumential.extensions`.
