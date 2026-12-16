@@ -67,6 +67,20 @@ StageResult: TypeAlias = Any
 
 
 @runtime_checkable
+class ExtentAwareWranglerProtocol(Protocol):
+    """Optional capability protocol for wranglers handling extent-aware close lists."""
+
+    def eval_direct_p2p(
+        self,
+        target_boxes: BoxIndexArray,
+        neighbor_sources_starts: BoxIndexArray,
+        neighbor_sources_lists: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """Evaluate direct point-to-point close interactions for *target_boxes*."""
+
+
+@runtime_checkable
 class WranglerProtocol(Protocol):
     """Structural contract for volume FMM expansion wranglers."""
 
@@ -699,6 +713,11 @@ def drive_volume_fmm(
         )
 
     close_lists = [] if list1_only else _get_extent_close_lists(traversal, extent_aware)
+    if close_lists and not isinstance(wrangler, ExtentAwareWranglerProtocol):
+        raise TypeError(
+            f"{type(wrangler).__name__} does not implement eval_direct_p2p "
+            "required for extent-aware close-list evaluation"
+        )
     tree = getattr(traversal, "tree", None)
     guard_cache = getattr(wrangler, "_coincident_tree_guard_cache", None)
     if guard_cache is None:

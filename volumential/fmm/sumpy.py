@@ -305,18 +305,7 @@ class FPNDSumpyExpansionWrangler(
         self._list4_geometry_cache = None
         self.list4_precompute = list4_precompute
 
-        self._init_nearfield_and_list4(
-            near_field_table=near_field_table,
-            tree=self.tree,
-            traversal=traversal,
-            queue=queue,
-            source_extra_kwargs=source_extra_kwargs,
-            kernel_extra_kwargs=kernel_extra_kwargs,
-            list1_extra_kwargs=list1_extra_kwargs,
-            list4_upsampling=list4_upsampling,
-            assemble_mixed_screened=True,
-        )
-
+        self._init_list4_upsampling(list4_upsampling, self.tree.dimensions)
         if list4_precompute:
             from sumpy.kernel import LaplaceKernel
 
@@ -334,6 +323,18 @@ class FPNDSumpyExpansionWrangler(
                     "list4_precompute needs an upsampled scalar binary64 3D "
                     "Laplace source"
                 )
+
+        self._init_nearfield_and_list4(
+            near_field_table=near_field_table,
+            tree=self.tree,
+            traversal=traversal,
+            queue=queue,
+            source_extra_kwargs=source_extra_kwargs,
+            kernel_extra_kwargs=kernel_extra_kwargs,
+            list1_extra_kwargs=list1_extra_kwargs,
+            list4_upsampling=list4_upsampling,
+            assemble_mixed_screened=True,
+        )
 
         from volumential.fmm.pde_conforming.engine import (
             PDEConformingBoxcodeEngine,

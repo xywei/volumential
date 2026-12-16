@@ -115,20 +115,35 @@ def _random_array(rng: np.random.Generator, shape: tuple[int, ...], dtype: np.dt
 
 
 def test_no_raw_loopy_make_kernel_in_migrated_modules() -> None:
-    """Verify zero raw lp.make_kernel calls remain in migrated modules and all of volumential/fmm/."""
+    """Verify zero raw lp.make_kernel or loopy imports remain in migrated modules and volumential/fmm/."""
+    import ast
+
+    def _has_loopy_import(py_path: Path) -> bool:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "loopy" or alias.name.startswith("loopy."):
+                        return True
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "loopy" or node.module.startswith("loopy."):
+                    return True
+        return False
+
     fmm_root = Path(fmm_driver.__file__).resolve().parent
     fmm_py_files = sorted(fmm_root.rglob("*.py"))
     assert fmm_py_files, "expected Python modules under volumential/fmm/"
     for py_path in fmm_py_files:
         src = py_path.read_text(encoding="utf-8")
         assert "make_kernel(" not in src, f"raw make_kernel found in {py_path}"
-        assert "import loopy" not in src, f"raw import loopy found in {py_path}"
+        assert not _has_loopy_import(py_path), f"raw loopy import found in {py_path}"
     for mod in (fmm_list4, list1_gemm, tensor_ops, mesh_interp, fmm_driver, pde_kernels):
-        src = Path(mod.__file__).read_text(encoding="utf-8")
-        assert "make_kernel(" not in src, f"raw make_kernel found in {mod.__file__}"
+        py_path = Path(mod.__file__)
+        src = py_path.read_text(encoding="utf-8")
+        assert "make_kernel(" not in src, f"raw make_kernel found in {py_path}"
     for mod in (mesh_interp, fmm_driver, pde_kernels):
-        src = Path(mod.__file__).read_text(encoding="utf-8")
-        assert "import loopy" not in src, f"raw import loopy found in {mod.__file__}"
+        py_path = Path(mod.__file__)
+        assert not _has_loopy_import(py_path), f"raw loopy import found in {py_path}"
 
 
 def test_list4_geometry_obligations_and_schedules() -> None:
@@ -1089,7 +1104,8 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     pmat = _pack_parity_matrix(queue, mat, tol=0.0)
     src_idx = np.array([3, 0, 4], dtype=np.int32)
     dst_idx = np.array([2, 0, 3], dtype=np.int32)
-    out_pm = cla.zeros(queue, (5, 4), dtype=dt)
+    init_pm = np.full((5, 4), 7.25, dtype=dt)
+    out_pm = cla.to_device(queue, init_pm.copy())
     pde_kernels.run_parity_matvec(
         owner,
         queue,
@@ -1102,7 +1118,7 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
         accumulate=False,
         transform=transform,
     ).wait()
-    want_pm = np.zeros((5, 4), dtype=dt)
+    want_pm = init_pm.copy()
     want_pm[dst_idx] = (x[src_idx][:, mode_idx] @ mat.T) * np.array([1, 2, 3, 4], dtype=dt)
     np.testing.assert_allclose(out_pm.get(queue), want_pm, rtol=1e-12)
 
@@ -1210,14 +1226,29 @@ def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
     assert not (pkg_root / "expansion_wrangler_interface.py").exists()
 
     def _imported_modules(py_path: Path) -> set[str]:
+        rel = py_path.relative_to(pkg_root).with_suffix("")
+        pkg_parts = list(rel.parts[:-1]) if rel.name == "__init__" else list(rel.parts[:-1])
+        cur_pkg = ["volumential", *pkg_parts]
         tree = ast.parse(py_path.read_text(encoding="utf-8"))
         mods: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     mods.add(alias.name)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                mods.add(node.module)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    up = max(0, node.level - 1)
+                    base_parts = cur_pkg[: len(cur_pkg) - up] if up else list(cur_pkg)
+                    if node.module:
+                        base_parts.extend(node.module.split("."))
+                    base = ".".join(base_parts)
+                else:
+                    base = node.module or ""
+                if base:
+                    mods.add(base)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            mods.add(f"{base}.{alias.name}")
         return mods
 
     layer_forbidden = {

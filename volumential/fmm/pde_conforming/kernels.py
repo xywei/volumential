@@ -555,7 +555,7 @@ def run_parity_matvec(
     kind, wg = resolve_transform_kind(queue, transform)
     mat_vals = Rows(pmat.mat_vals_dev, offsets=pmat.row_starts_dev)
     col_idx = Rows(pmat.col_idx_dev, offsets=pmat.row_starts_dev)
-    check_args = ("col_idx", "src_idx", "dst_idx")
+    check_args = ("mat_vals", "col_idx", "src_idx", "dst_idx")
 
     if box_scale_dev is not None:
         compiled = _get_compiled(
@@ -716,7 +716,7 @@ def run_compressed_list1_csr(
         queue.context,
         ("pde_compressed_list1_csr", kind, wg),
         pde_compressed_list1_csr_schedule(kind, wg),
-        check_once=("pair_sbox", "pair_case_idx"),
+        check_once=("pair_sbox", "pair_case_idx", "pair_scale"),
     )
     compiled(
         queue=queue,
