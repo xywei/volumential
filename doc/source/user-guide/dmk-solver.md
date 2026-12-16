@@ -68,30 +68,32 @@ proxy order) are selected automatically by
 ## Portable transformed Loopy execution
 
 All heavy tensor-product stages of {class}`~volumential.dmk.solver.DMKBoxTreeSolver`
-run on the OpenCL device using compiled {mod}`loopy` kernels from
-{mod}`volumential.dmk.loopy_kernels` with explicit CPU and GPU loop transforms
+run on the OpenCL device using compiled ``loopty 0.8`` kernels from
+{mod}`volumential.dmk.ops` with checked CPU and GPU schedules
 (`transform="auto" | "cpu" | "gpu"`):
 
 - **P2Proxy / Proxy2P / Proxy2PW / PW2Proxy / Upward & Downward M2M–L2L**:
   factored 1D axis contractions via `tensor_contract_nd`
   and `contract_axis` (in `volumential._runtime.tensor_ops`).
 - **Plane-wave colleague translation (root + levels $0 \dots L-1$)**:
-  {func}`~volumential.dmk.loopy_kernels.pw_directional_colleague_translate`
+  {func}`~volumential.dmk.ops.pw_directional_colleague_translate`
   (1D factored directional shifts on complete non-leaf lattice levels, with
   Hermitian half-space symmetry for real even-symbol kernels) and
-  {func}`~volumential.dmk.loopy_kernels.pw_colleague_translate` (general CSR
+  {func}`~volumential.dmk.ops.pw_colleague_translate` (general count-free CSR
   fallback for mixed/sparse adaptive levels) supporting scalar (`1x1`),
   Stokes (`2x2`/`3x3`), and Maxwell (`3x3`) symbols.
 - **Volume-integral List 1**: fused canonical-orbit kernel via
   {func}`~volumential.tables.list1.execute_list1_loopy`, or table-free
   Box-DMK Sum-of-Gaussians sweeps and Laplacian tail correction via
-  {func}`~volumential.dmk.loopy_kernels.box_dmk_directional_sog`,
-  {func}`~volumential.dmk.loopy_kernels.box_dmk_csr_sog`, and
-  {func}`~volumential.dmk.loopy_kernels.box_dmk_apply_laplacian_tail`.
+  {func}`~volumential.dmk.ops.box_dmk_directional_sog`,
+  {func}`~volumential.dmk.ops.box_dmk_csr_sog`, and
+  {func}`~volumential.dmk.ops.box_dmk_apply_laplacian_tail`.
 
-Compiled executors are shared weakly per OpenCL context via
-{class}`~volumential.dmk.loopy_kernels.DMKExecutorCache`, so creating multiple solvers in the
-same context reuses compiled binaries without retaining dead contexts.
+Compiled call handles are retained per owner via
+{class}`~volumential.dmk.ops.DMKExecutorCache`, while compiled OpenCL binaries
+are shared weakly per OpenCL context inside ``loopty``'s context cache so
+creating multiple solvers in the same context reuses compiled binaries without
+retaining dead contexts.
 
 ### Memory scaling and device workspace control
 

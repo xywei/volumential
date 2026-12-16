@@ -132,8 +132,8 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
     e2.wait()
 
     if transform == "gpu":
-        dir_keys = [key for (_ctx, key) in dir_cache._dmk_executors]
-        csr_keys = [key for (_ctx, key) in csr_cache._dmk_executors]
+        dir_keys = list(dir_cache._dmk_loopty_compiled)
+        csr_keys = list(csr_cache._dmk_loopty_compiled)
         assert any(k[0] == "box_dmk_sog_sweep" and k[-2] == "gpu" for k in dir_keys)
         assert any(k[0] == "box_dmk_sog_reduce" and k[-2] == "gpu" for k in dir_keys)
         assert not any(k[-2] == "cpu" for k in dir_keys)
@@ -182,7 +182,7 @@ def test_box_dmk_laplacian_tail_kernel(cl_ctx_queue, dim, transform):
     )
     evt.wait()
     if transform == "gpu":
-        keys = [key for (_ctx, key) in cache._dmk_executors]
+        keys = list(cache._dmk_loopty_compiled)
         assert any(k[0] == "box_dmk_laplacian" and k[-2] == "gpu" for k in keys)
         assert not any(k[-2] == "cpu" for k in keys)
     got = u_dev.get(queue=queue)

@@ -23,7 +23,7 @@ from volumential.dmk.kernels import (
     StokesDMKKernel,
     YukawaDMKKernel,
 )
-from volumential.dmk.loopy_kernels import (
+from volumential.dmk.ops import (
     DMKExecutorCache,
     box_dmk_apply_laplacian_tail,
     box_dmk_csr_sog,

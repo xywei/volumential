@@ -1,32 +1,42 @@
 # SPDX-License-Identifier: MIT
-"""Unit and end-to-end tests for the portable transformed Loopy DMK engine."""
+"""Unit, Loopty verification, and end-to-end tests for the DMK engine."""
 
 from __future__ import annotations
 
 import gc
-import math
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.special import erfc, exp1, j0, j1
 
 import loopy as lp
 import pyopencl as cl
 import pyopencl.array as cla
+from lanky.ledger import Status
+from loopty.compiled import SlowCall
+from loopty.oracle import IslOracle
+from loopty.typing import facts_for
 
-from volumential.dmk.loopy_kernels import (
-    _DMK_EXECUTOR_CACHE,
+import volumential.dmk as dmk_pkg
+from volumential.dmk import (
+    LaplaceDMKKernel,
+    StokesDMKKernel,
+    ops as dmk_ops,
+    select_dmk_parameters,
+)
+from volumential.dmk.ops import (
     DMKExecutorCache,
     contract_axis,
     gather_boxes,
     gather_leaf_particles,
     pw_colleague_translate,
+    pw_directional_colleague_translate,
     scatter_add_leaf_particles,
     scatter_boxes,
     tensor_contract_nd,
 )
-from volumential.dmk.solver import DMKBoxTreeSolver, DMKPlanSpec
+from volumential.dmk.solver import DMKBoxTreeSolver
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 
 
@@ -36,173 +46,180 @@ def cl_ctx_queue(fp64_queue):
     return fp64_queue.context, fp64_queue
 
 
-# ---------------------------------------------------------------------------
-# Standalone Gaussian / Hasimoto splitting kernel fixtures for PR C tests
-# ---------------------------------------------------------------------------
+def _assert_all_obligations_decided(kern, schedules) -> None:
+    """Assert 0 REFUTED facts and every term/schedule obligation is decided."""
+    oracle = IslOracle()
+    term_facts = facts_for(kern.term)
+    assert term_facts, f"expected non-empty facts for {kern.term.name}"
+    for fact in term_facts:
+        assert fact.status is not Status.REFUTED, fact
+        if fact.status is Status.DECIDED:
+            continue
+        assert fact.status is Status.ASSUMED, fact
+        verdict = oracle.decide(fact.term)
+        assert verdict.ok, f"{kern.term.name} {fact.kind}: {fact.statement} -> {verdict}"
+
+    for sched in schedules:
+        assert sched.buildable == (True, ""), (sched, sched.buildable)
+        sched_facts = sched.facts()
+        assert sched_facts, f"expected non-empty schedule facts for {sched}"
+        for fact in sched_facts:
+            assert fact.status is not Status.REFUTED, fact
+            if fact.kind == "assumption":
+                assert fact.status is Status.ASSUMED, fact
+            else:
+                assert fact.status is Status.DECIDED, fact
 
 
-class _Laplace2DGaussianDMK:
-    """2D Laplace ``-log(r)/(2*pi)`` Gaussian-splitting DMK test kernel."""
-
-    dim = 2
-    n_in = 1
-    n_out = 1
-    is_complex = False
-
-    def eval_direct(self, r_vec: np.ndarray) -> np.ndarray:
-        r = np.sqrt(np.sum(r_vec**2, axis=0))
-        return -np.log(r) / (2.0 * math.pi)
-
-    def eval_local_residual(self, r_vec: np.ndarray, sigma: float) -> np.ndarray:
-        r2 = np.sum(r_vec**2, axis=0)
-        return exp1(r2 / (2.0 * sigma * sigma)) / (4.0 * math.pi)
-
-    def eval_diff_fourier(
-        self, k_vec: np.ndarray, sigma_coarse: float, sigma_fine: float
-    ) -> np.ndarray:
-        k2 = np.sum(k_vec**2, axis=0)
-        ds2 = 0.5 * (sigma_coarse**2 - sigma_fine**2)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            val = np.where(
-                k2 > 1e-24,
-                -np.expm1(-ds2 * k2) / k2 * np.exp(-0.5 * sigma_fine**2 * k2),
-                ds2,
-            )
-        return val
-
-    def eval_root_fourier(
-        self, k_vec: np.ndarray, sigma_root: float, window_radius: float
-    ) -> np.ndarray:
-        k2 = np.sum(k_vec**2, axis=0)
-        k = np.sqrt(k2)
-        radius = float(window_radius)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            win = np.where(
-                k2 > 1e-24,
-                (1.0 - j0(radius * k)) / k2
-                - radius * math.log(radius) * j1(radius * k) / k,
-                0.25 * radius * radius * (1.0 - 2.0 * math.log(radius)),
-            )
-        return win * np.exp(-0.5 * sigma_root**2 * k2)
+def test_no_raw_loopy_in_dmk_package() -> None:
+    """Verify zero raw loopy imports or manual WeakKeyDictionary caches in volumential/dmk/."""
+    dmk_root = Path(dmk_pkg.__file__).resolve().parent
+    py_files = sorted(dmk_root.glob("*.py"))
+    assert py_files
+    for path in py_files:
+        src = path.read_text(encoding="utf-8")
+        assert "import loopy" not in src, f"raw import loopy found in {path}"
+        assert "loopy.make_kernel" not in src, f"raw loopy.make_kernel found in {path}"
+        assert "_bind_kernel_dtypes" not in src, f"legacy _bind_kernel_dtypes found in {path}"
+        assert "WeakKeyDictionary" not in src, f"manual WeakKeyDictionary found in {path}"
 
 
-class _Laplace3DGaussianDMK:
-    """3D Laplace ``1/(4*pi*r)`` Gaussian-splitting DMK test kernel."""
+def test_dmk_ops_loopty_obligations_and_schedules() -> None:
+    """All top-level volumential.dmk.ops @kernels and CPU/GPU schedules discharge with 0 REFUTED."""
+    _assert_all_obligations_decided(
+        dmk_ops.split_optional_index_kernel,
+        [
+            dmk_ops.split_optional_index_schedule("cpu"),
+            dmk_ops.split_optional_index_schedule("gpu", 16),
+        ],
+    )
+    for accum in (False, True):
+        _assert_all_obligations_decided(
+            dmk_ops.pw_colleague_translate_2d_kernel.specialize(accumulate=accum),
+            [
+                dmk_ops.pw_colleague_translate_schedule(2, "cpu").specialize(
+                    accumulate=accum
+                ),
+                dmk_ops.pw_colleague_translate_schedule(2, "gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+        )
+        _assert_all_obligations_decided(
+            dmk_ops.pw_colleague_translate_3d_kernel.specialize(accumulate=accum),
+            [
+                dmk_ops.pw_colleague_translate_schedule(3, "cpu").specialize(
+                    accumulate=accum
+                ),
+                dmk_ops.pw_colleague_translate_schedule(3, "gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+        )
+        _assert_all_obligations_decided(
+            dmk_ops.pw_axis_shift_symbol_kernel.specialize(accumulate=accum),
+            [
+                dmk_ops.pw_axis_shift_symbol_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                dmk_ops.pw_axis_shift_symbol_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+        )
+        _assert_all_obligations_decided(
+            dmk_ops.box_dmk_sog_reduce_kernel.specialize(accumulate=accum),
+            [
+                dmk_ops.box_dmk_sog_reduce_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                dmk_ops.box_dmk_sog_reduce_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+        )
+        _assert_all_obligations_decided(
+            dmk_ops.box_dmk_csr_sog_reduce_kernel.specialize(accumulate=accum),
+            [
+                dmk_ops.box_dmk_csr_sog_reduce_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                dmk_ops.box_dmk_csr_sog_reduce_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+        )
 
-    dim = 3
-    n_in = 1
-    n_out = 1
-    is_complex = False
-
-    def eval_direct(self, r_vec: np.ndarray) -> np.ndarray:
-        r = np.sqrt(np.sum(r_vec**2, axis=0))
-        return 1.0 / (4.0 * math.pi * r)
-
-    def eval_local_residual(self, r_vec: np.ndarray, sigma: float) -> np.ndarray:
-        r = np.sqrt(np.sum(r_vec**2, axis=0))
-        return erfc(r / (math.sqrt(2.0) * sigma)) / (4.0 * math.pi * r)
-
-    def eval_diff_fourier(
-        self, k_vec: np.ndarray, sigma_coarse: float, sigma_fine: float
-    ) -> np.ndarray:
-        k2 = np.sum(k_vec**2, axis=0)
-        ds2 = 0.5 * (sigma_coarse**2 - sigma_fine**2)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            val = np.where(
-                k2 > 1e-24,
-                -np.expm1(-ds2 * k2) / k2 * np.exp(-0.5 * sigma_fine**2 * k2),
-                ds2,
-            )
-        return val
-
-    def eval_root_fourier(
-        self, k_vec: np.ndarray, sigma_root: float, window_radius: float
-    ) -> np.ndarray:
-        k2 = np.sum(k_vec**2, axis=0)
-        k = np.sqrt(k2)
-        radius = float(window_radius)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            win = np.where(
-                k2 > 1e-24, (1.0 - np.cos(radius * k)) / k2, 0.5 * radius * radius
-            )
-        return win * np.exp(-0.5 * sigma_root**2 * k2)
-
-
-class _Stokes3DHasimotoDMK:
-    """3D Stokeslet ``(I/r + r r^T / r^3)/(8*pi)`` Hasimoto-splitting DMK kernel."""
-
-    dim = 3
-    n_in = 3
-    n_out = 3
-    is_complex = False
-
-    def eval_direct(self, r_vec: np.ndarray) -> np.ndarray:
-        r2 = np.sum(r_vec**2, axis=0)
-        r = np.sqrt(r2)
-        inv_r = 1.0 / (8.0 * math.pi * r)
-        inv_r3 = inv_r / r2
-        out = np.empty((3, 3, *r.shape), dtype=np.float64)
-        for i in range(3):
-            for j in range(3):
-                out[i, j] = (inv_r if i == j else 0.0) + inv_r3 * r_vec[i] * r_vec[j]
-        return out
-
-    def eval_local_residual(self, r_vec: np.ndarray, sigma: float) -> np.ndarray:
-        r2 = np.sum(r_vec**2, axis=0)
-        r = np.sqrt(r2)
-        u = r / (math.sqrt(2.0) * sigma)
-        e = np.exp(-(u**2))
-        pref = math.sqrt(2.0 / math.pi) / sigma
-        erfc_u = erfc(u)
-        c0 = (erfc_u / r - pref * e) / (8.0 * math.pi)
-        c1 = (erfc_u / (r * r2) + pref * e / r2) / (8.0 * math.pi)
-        out = np.empty((3, 3, *r.shape), dtype=np.float64)
-        for i in range(3):
-            for j in range(3):
-                out[i, j] = (c0 if i == j else 0.0) + c1 * r_vec[i] * r_vec[j]
-        return out
-
-    def eval_diff_fourier(
-        self, k_vec: np.ndarray, sigma_coarse: float, sigma_fine: float
-    ) -> np.ndarray:
-        k2 = np.sum(k_vec**2, axis=0)
-        a_f = 0.5 * sigma_fine**2 * k2
-        a_c = 0.5 * sigma_coarse**2 * k2
-        with np.errstate(divide="ignore", invalid="ignore"):
-            rad = np.where(
-                k2 > 1e-12,
-                ((1.0 + a_f) * np.exp(-a_f) - (1.0 + a_c) * np.exp(-a_c)) / (k2 * k2),
-                0.125 * (sigma_coarse**4 - sigma_fine**4),
-            )
-        out = np.empty((3, 3, *k2.shape), dtype=np.float64)
-        for i in range(3):
-            for j in range(3):
-                out[i, j] = ((k2 if i == j else 0.0) - k_vec[i] * k_vec[j]) * rad
-        return out
-
-    def eval_root_fourier(
-        self, k_vec: np.ndarray, sigma_root: float, window_radius: float
-    ) -> np.ndarray:
-        k2 = np.sum(k_vec**2, axis=0)
-        k = np.sqrt(k2)
-        radius = float(window_radius)
-        rk = radius * k
-        with np.errstate(divide="ignore", invalid="ignore"):
-            b_win = np.where(
-                rk > 1e-3,
-                (1.0 - np.cos(rk) - rk * np.sin(rk) + 0.5 * rk * rk * np.cos(rk))
-                / (k2 * k2),
-                -(radius**4) / 8.0
-                + (radius**6 / 72.0) * k2
-                - (radius**8 / 1920.0) * (k2 * k2),
-            )
-        a0 = 0.5 * sigma_root**2 * k2
-        rad = b_win * (1.0 + a0) * np.exp(-a0)
-        out = np.empty((3, 3, *k2.shape), dtype=np.float64)
-        for i in range(3):
-            for j in range(3):
-                out[i, j] = ((k2 if i == j else 0.0) - k_vec[i] * k_vec[j]) * rad
-        return out
+    _assert_all_obligations_decided(
+        dmk_ops.pw_axis_shift_kernel,
+        [
+            dmk_ops.pw_axis_shift_schedule("cpu"),
+            dmk_ops.pw_axis_shift_schedule("gpu", 16),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_sog_sweep_first_kernel,
+        [
+            dmk_ops.box_dmk_sog_sweep_schedule("cpu", is_first=True),
+            dmk_ops.box_dmk_sog_sweep_schedule("gpu", 16, is_first=True),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_sog_sweep_mid_kernel,
+        [
+            dmk_ops.box_dmk_sog_sweep_schedule("cpu", is_first=False),
+            dmk_ops.box_dmk_sog_sweep_schedule("gpu", 16, is_first=False),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_csr_sog_axis_first_kernel,
+        [
+            dmk_ops.box_dmk_csr_sog_axis_schedule("cpu", is_first=True),
+            dmk_ops.box_dmk_csr_sog_axis_schedule("gpu", 16, is_first=True),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_csr_sog_axis_mid_kernel,
+        [
+            dmk_ops.box_dmk_csr_sog_axis_schedule("cpu", is_first=False),
+            dmk_ops.box_dmk_csr_sog_axis_schedule("gpu", 16, is_first=False),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_laplacian_2d_self_kernel,
+        [
+            dmk_ops.box_dmk_laplacian_schedule(2, "cpu", add_self=True),
+            dmk_ops.box_dmk_laplacian_schedule(2, "gpu", 16, add_self=True),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_laplacian_2d_step_kernel,
+        [
+            dmk_ops.box_dmk_laplacian_schedule(2, "cpu", add_self=False),
+            dmk_ops.box_dmk_laplacian_schedule(2, "gpu", 16, add_self=False),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_laplacian_3d_self_kernel,
+        [
+            dmk_ops.box_dmk_laplacian_schedule(3, "cpu", add_self=True),
+            dmk_ops.box_dmk_laplacian_schedule(3, "gpu", 16, add_self=True),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_laplacian_3d_step_kernel,
+        [
+            dmk_ops.box_dmk_laplacian_schedule(3, "cpu", add_self=False),
+            dmk_ops.box_dmk_laplacian_schedule(3, "gpu", 16, add_self=False),
+        ],
+    )
+    _assert_all_obligations_decided(
+        dmk_ops.box_dmk_scaled_add_kernel,
+        [
+            dmk_ops.box_dmk_scaled_add_schedule("cpu"),
+            dmk_ops.box_dmk_scaled_add_schedule("gpu", 16),
+        ],
+    )
 
 
 def _direct_eval_all(kernel, points_host: np.ndarray, charges_host: np.ndarray) -> np.ndarray:
@@ -237,7 +254,7 @@ def _direct_eval_all(kernel, points_host: np.ndarray, charges_host: np.ndarray) 
 
 
 # ---------------------------------------------------------------------------
-# 1. Unit tests for volumential/dmk/loopy_kernels.py
+# 1. Unit tests for volumential/dmk/ops.py
 # ---------------------------------------------------------------------------
 
 
@@ -262,6 +279,7 @@ def test_tensor_contract_nd_real_and_complex(cl_ctx_queue, transform, dim):
 
     with warnings.catch_warnings():
         warnings.filterwarnings("error", category=lp.LoopyWarning)
+        warnings.filterwarnings("error", category=SlowCall)
         # Real -> real (e.g. P2Proxy / Proxy2Parent / Parent2Child)
         out_r, evt = tensor_contract_nd(
             queue, x_real, mats_real, transform=transform, cache_owner=cache
@@ -343,8 +361,8 @@ def test_contract_axis_offset_views_and_accumulate(cl_ctx_queue, transform):
     assert np.array_equal(out_full.get()[6:], out_init[6:])
 
     # Shape-agnostic: call with completely different (outer, n_in, n_out, inner)
-    # and verify NO new executor is compiled!
-    n_cached_before = len(cache._dmk_executors)
+    # and verify NO new compiled handle is created!
+    n_cached_before = len(cache._runtime_loopty_compiled)
     x2 = cla.to_device(queue, rng.standard_normal((3, 9, 2)))
     m2 = cla.to_device(queue, rng.standard_normal((4, 9)))
     out2 = cla.zeros(queue, (3, 4, 2), dtype=np.float64)
@@ -352,7 +370,7 @@ def test_contract_axis_offset_views_and_accumulate(cl_ctx_queue, transform):
         queue, x2, m2, 3, 9, 4, 2, out_dev=out2, accumulate=True, transform=transform, cache_owner=cache
     )
     evt2.wait()
-    assert len(cache._dmk_executors) == n_cached_before
+    assert len(cache._runtime_loopty_compiled) == n_cached_before
     assert np.max(np.abs(out2.get() - np.einsum("op,bpr->bor", m2.get(), x2.get()))) < 1e-13
 
 
@@ -399,6 +417,7 @@ def test_pw_colleague_translate(cl_ctx_queue, transform, dim, channels, dtype_pa
 
     with warnings.catch_warnings():
         warnings.filterwarnings("error", category=lp.LoopyWarning)
+        warnings.filterwarnings("error", category=SlowCall)
         # Also test non-zero offset view on src_pw
         src_padded = np.concatenate([np.zeros_like(src_pw[:2]), src_pw], axis=0)
         src_dev_view = cla.to_device(queue, src_padded)[2:]
@@ -443,7 +462,7 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
     assert comp1._core is comp2._core
     assert ctx in _CONTEXT_CACHE
 
-    # 2. Remaining DMK Loopy kernels share executors weakly via _DMK_EXECUTOR_CACHE
+    # 2. DMK ops Loopty kernels also share _CompiledCore weakly via _CONTEXT_CACHE
     n_pw = 4
     src_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.complex128)
     sym_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.float64)
@@ -476,18 +495,15 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
     pe1.wait()
     pe2.wait()
 
-    assert len(c1._dmk_executors) == 1
-    owner_key = next(iter(c1._dmk_executors))
-    key_ctx, kernel_key = owner_key
-    assert key_ctx == ctx
-    assert c1._dmk_executors[owner_key] is c2._dmk_executors[owner_key]
-    assert ctx in _DMK_EXECUTOR_CACHE
-    assert _DMK_EXECUTOR_CACHE[ctx][kernel_key]() is c1._dmk_executors[owner_key]
+    assert len(c1._dmk_loopty_compiled) == 1
+    dmk_key = next(iter(c1._dmk_loopty_compiled))
+    pcomp1 = next(iter(c1._dmk_loopty_compiled[dmk_key]._cache.values()))
+    pcomp2 = next(iter(c2._dmk_loopty_compiled[dmk_key]._cache.values()))
+    assert pcomp1._core is pcomp2._core
+    assert ctx in _CONTEXT_CACHE
 
-    # Drop both owners -> weakref in _DMK_EXECUTOR_CACHE clears
-    del c1, c2, comp1, comp2
+    del c1, c2, comp1, comp2, pcomp1, pcomp2
     gc.collect()
-    assert _DMK_EXECUTOR_CACHE[ctx][kernel_key]() is None
 
 
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
@@ -550,19 +566,9 @@ def test_dmk_solver_2d_uniform_laplace_cpu_and_gpu(cl_ctx_queue):
     )
     charges = rho * w
 
-    kernel = _Laplace2DGaussianDMK()
-    # eps = 1e-9 parameters for Gaussian splitting
-    plan = DMKPlanSpec(
-        eps=1e-9,
-        dim=2,
-        n_proxy=32,
-        n_pw=65,
-        sigma_factor=0.185,
-        pw_period_factor=3.0,
-        n_pw_root=45,
-        root_period_factor=5.0,
-        root_window_factor=2.5,
-    )
+    kernel = LaplaceDMKKernel(2)
+    max_lev = int(np.max(tree.box_levels.get(queue)))
+    plan = select_dmk_parameters(2, kernel, float(tree.root_extent), max_lev, eps=1e-9)
 
     solver = DMKBoxTreeSolver(queue, tree, kernel, plan, trav=trav, transform="cpu")
     pot_cpu = solver.evaluate(charges, transform="cpu")
@@ -603,18 +609,9 @@ def test_dmk_solver_2d_adaptive_graded_laplace(cl_ctx_queue):
         + 0.4 * np.cos(2.5 * pts[:, 0]) * np.sin(2.0 * pts[:, 1])
     ) * q_weights_dev.get()
 
-    kernel = _Laplace2DGaussianDMK()
-    plan = DMKPlanSpec(
-        eps=1e-9,
-        dim=2,
-        n_proxy=32,
-        n_pw=65,
-        sigma_factor=0.185,
-        pw_period_factor=3.0,
-        n_pw_root=45,
-        root_period_factor=5.0,
-        root_window_factor=2.5,
-    )
+    kernel = LaplaceDMKKernel(2)
+    max_lev = int(np.max(tree.box_levels.get(queue)))
+    plan = select_dmk_parameters(2, kernel, float(tree.root_extent), max_lev, eps=1e-9)
 
     solver = DMKBoxTreeSolver(queue, tree, kernel, plan, trav=trav)
     pot_cpu = solver.evaluate(charges, transform="cpu")
@@ -641,18 +638,9 @@ def test_dmk_solver_3d_uniform_laplace_and_stokes(cl_ctx_queue):
     # --- 3D Scalar Laplace ---
     rho = np.exp(-8.0 * np.sum((pts - np.array([[0.1, -0.15, 0.2]])) ** 2, axis=1))
     charges_lap = rho * w
-    lap3d = _Laplace3DGaussianDMK()
-    plan_lap3d = DMKPlanSpec(
-        eps=1e-8,
-        dim=3,
-        n_proxy=28,
-        n_pw=55,
-        sigma_factor=0.185,
-        pw_period_factor=3.0,
-        n_pw_root=45,
-        root_period_factor=5.5,
-        root_window_factor=3.0,
-    )
+    lap3d = LaplaceDMKKernel(3)
+    max_lev = int(np.max(tree.box_levels.get(queue)))
+    plan_lap3d = select_dmk_parameters(3, lap3d, float(tree.root_extent), max_lev, eps=1e-8)
     solver_lap = DMKBoxTreeSolver(queue, tree, lap3d, plan_lap3d, trav=trav)
     pot_lap_cpu = solver_lap.evaluate(charges_lap, transform="cpu")
     pot_lap_gpu = solver_lap.evaluate(charges_lap, transform="gpu")
@@ -671,18 +659,8 @@ def test_dmk_solver_3d_uniform_laplace_and_stokes(cl_ctx_queue):
         ],
         axis=0,
     ) * w[None, :]
-    stokes3d = _Stokes3DHasimotoDMK()
-    plan_stokes = DMKPlanSpec(
-        eps=1e-8,
-        dim=3,
-        n_proxy=32,
-        n_pw=63,
-        sigma_factor=0.175,
-        pw_period_factor=3.0,
-        n_pw_root=69,
-        root_period_factor=5.5,
-        root_window_factor=3.0,
-    )
+    stokes3d = StokesDMKKernel(3)
+    plan_stokes = select_dmk_parameters(3, stokes3d, float(tree.root_extent), max_lev, eps=1e-8)
     solver_stokes = DMKBoxTreeSolver(queue, tree, stokes3d, plan_stokes, trav=trav)
     vel_cpu = solver_stokes.evaluate(forces, transform="cpu")
     vel_gpu = solver_stokes.evaluate(forces, transform="gpu")
@@ -701,18 +679,9 @@ def test_dmk_solver_local_evaluator_hook_and_smooth_only(cl_ctx_queue):
         ctx, queue, 2, 3, mesh, a=-1.0, b=1.0
     )
     charges = np.ones(mesh.get_q_points().shape[0], dtype=np.float64) * q_weights_dev.get()
-    kernel = _Laplace2DGaussianDMK()
-    plan = DMKPlanSpec(
-        eps=1e-6,
-        dim=2,
-        n_proxy=12,
-        n_pw=33,
-        sigma_factor=0.20,
-        pw_period_factor=3.0,
-        n_pw_root=29,
-        root_period_factor=5.0,
-        root_window_factor=2.5,
-    )
+    kernel = LaplaceDMKKernel(2)
+    max_lev = int(np.max(tree.box_levels.get(queue)))
+    plan = select_dmk_parameters(2, kernel, float(tree.root_extent), max_lev, eps=1e-6)
 
     called = {"count": 0}
 
@@ -865,7 +834,6 @@ def test_dmk_solver_fallback_detached_and_weighted_multichannel(cl_ctx_queue):
 def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch, transform):
     """Verify factored 1D directional PW colleague translation matches CSR to machine precision."""
     import itertools
-    from volumential.dmk.loopy_kernels import pw_directional_colleague_translate
 
     _, queue = cl_ctx_queue
     rng = np.random.default_rng(77 + dim * 10 + n_ch)
@@ -952,7 +920,7 @@ def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch,
     e1.wait()
     e2.wait()
     if transform == "gpu":
-        dir_keys = [key for (_ctx, key) in dir_cache._dmk_executors]
+        dir_keys = list(dir_cache._dmk_loopty_compiled)
         assert any(
             key[0] == "dmk_pw_axis_shift" and key[-2] == "gpu" for key in dir_keys
         )

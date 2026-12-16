@@ -31,7 +31,7 @@ def _fallback_kernel_revision() -> str:
         "mesh/interpolation.py",
         "tables/table.py",
         "tables/list1.py",
-        "dmk/loopy_kernels.py",
+        "dmk/ops.py",
     ]
     # Sorted so the digest does not depend on directory iteration order.
     rel_paths += sorted(
