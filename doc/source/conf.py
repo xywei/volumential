@@ -97,8 +97,9 @@ nitpick_ignore_regex = [
     # loopty publishes no Sphinx inventory; ignore its annotation types.
     ("py:class", r"loopty(\.[\w.]+)?"),
     ("py:class", r"(Schedule|Kernel|Program|Compiled|LaunchPlan|PolymorphicCompiled)"),
-    # Private _runtime layer is excluded from autosummary by coverage_ignore_modules.
+    # Private modules and underscore-prefixed helper classes are excluded from autosummary.
     ("py:class", r"volumential\._runtime\.[\w.]+"),
+    ("py:class", r"volumential\.[\w.]*\._[\w.]+"),
 ]
 
 

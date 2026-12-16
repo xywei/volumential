@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: MIT
 """Layer-4A volume FMM driver, expansion wranglers, and PDE-conforming acceleration.
 
-Provides the unified two-pass volume FMM driver (:func:`drive_volume_fmm`),
-the wrangler protocol (:class:`WranglerProtocol` and
-:class:`ExpansionWranglerInterface`), List 4 upsampling and geometry groups
-(:mod:`volumential.fmm.list4`), and concrete FMM backends:
+Provides the unified two-pass volume FMM driver
+(:func:`~volumential.fmm.driver.drive_volume_fmm`),
+the wrangler protocol (:class:`~volumential.fmm.driver.WranglerProtocol` and
+:class:`~volumential.fmm.driver.ExpansionWranglerInterface`), List 4 upsampling
+and geometry groups (:mod:`volumential.fmm.list4`), and concrete FMM backends:
 
 * :mod:`volumential.fmm.sumpy` — :mod:`sumpy`-based ``fpnd`` wrangler
-  (:class:`FPNDSumpyExpansionWrangler`, aliased as :class:`FPNDExpansionWrangler`).
+  (:class:`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`, aliased as
+  ``FPNDExpansionWrangler``).
 * :mod:`volumential.fmm.fmmlib` — :mod:`pyfmmlib`-based ``fpnd`` wrangler
-  (:class:`FPNDFMMLibExpansionWrangler`).
+  (:class:`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`).
 * :mod:`volumential.fmm.flatiron` — Flatiron ``fmm2dpy`` / ``fmm3dpy``
-  volume-FMM bridge (:class:`FlatironFMMVolumeSolver`).
+  volume-FMM bridge (:class:`~volumential.fmm.flatiron.FlatironFMMVolumeSolver`).
 * :mod:`volumential.fmm.pde_conforming` — PDE-conforming and modal-compressed
-  leaf-stage acceleration (:class:`PDEConformingConfig`,
-  :class:`PDEConformingBoxcodeEngine`, :class:`FMMLibPDEConformingEngine`).
+  leaf-stage acceleration
+  (:class:`~volumential.fmm.pde_conforming.config.PDEConformingConfig`,
+  :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
+  :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`).
 """
 
 from volumential._runtime.device import (

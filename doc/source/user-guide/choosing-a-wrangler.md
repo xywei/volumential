@@ -285,7 +285,7 @@ FMMLib wranglers reject multiple source fields) using sumpy's
 `AxisTargetDerivative` / `ifgrad=True`) enable `pde_conforming="auto"` **by
 default** whenever `quad_order >= 3` and `list1_backend == "auto"`. You can
 also pass `True`, `False`, or a
-{class}`~volumential.fmm.pde_conforming.PDEConformingConfig` / dict:
+{class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` / dict:
 
 ```python
 from volumential.fmm import (
