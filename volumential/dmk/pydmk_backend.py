@@ -29,6 +29,7 @@ from __future__ import annotations
 import inspect
 import math
 import sys
+import threading
 import time
 import weakref
 from collections.abc import Callable
@@ -426,10 +427,30 @@ def _rescale_to_unit_box(
     scale_l = max(span, 1e-12) * (1.0 + 1e-4)
     pad = 0.5 * (scale_l - extents)
     origin = x_min - pad
+    # Subtract x_min before adding pad so large shared coordinate offsets
+    # (e.g. ~2**52) do not absorb pad via floating-point rounding.
     src_scaled = np.asfortranarray(
-        (sources - origin[:, None]) / scale_l, dtype=np.float64
+        ((sources - x_min[:, None]) + pad[:, None]) / scale_l,
+        dtype=np.float64,
     )
     return src_scaled, origin, scale_l
+
+
+def _wrap_periodic_unit_box(
+    sources: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Wrap periodic ``sources (dim, N)`` modulo 1 into ``[0, 1)^dim``."""
+    dim, n_src = sources.shape
+    if n_src == 0:
+        return sources, np.zeros(dim, dtype=np.float64), 1.0
+    wrapped = np.mod(sources, 1.0)
+    # Clamp tiny negative values where np.mod(x, 1.0) rounds to 1.0.
+    wrapped = np.where(wrapped >= 1.0, 0.0, wrapped)
+    return (
+        np.asfortranarray(wrapped, dtype=np.float64),
+        np.zeros(dim, dtype=np.float64),
+        1.0,
+    )
 
 
 def _postscale_pydmk_output(
@@ -575,9 +596,11 @@ def _extract_pydmk_pot_and_grad(
         raise ValueError(
             f"pydmk backend returned pot shape {pot.shape}, expected {(n_src,)}"
         )
-    if grad.shape == (n_src, dim):
+    if grad.shape == (dim, n_src):
+        grad = np.ascontiguousarray(grad, dtype=np.float64)
+    elif grad.shape == (n_src, dim):
         grad = np.ascontiguousarray(grad.T, dtype=np.float64)
-    if grad.shape != (dim, n_src):
+    else:
         raise ValueError(
             f"pydmk backend returned grad shape {grad.shape}, expected {(dim, n_src)}"
         )
@@ -669,6 +692,7 @@ class PersistentPDMKTree:
     ) -> None:
         self._tree_api = tree_api
         self._handle_box: list[Any] = [handle]
+        self._lock = threading.RLock()
         self.kernel_name = kernel_name
         self.dim = int(dim)
         self.n_src = int(n_src)
@@ -686,15 +710,17 @@ class PersistentPDMKTree:
     @property
     def is_closed(self) -> bool:
         """Return ``True`` once the underlying tree handle has been destroyed."""
-        return self._handle_box[0] is None
+        with self._lock:
+            return self._handle_box[0] is None
 
     def close(self) -> None:
         """Destroy the persistent ``dmk`` tree handle (idempotent)."""
-        if self._handle_box[0] is not None:
-            self._finalizer.detach()
-            _safe_destroy_tree(
-                self._tree_api["pdmk_tree_destroy"], self._handle_box
-            )
+        with self._lock:
+            if self._handle_box[0] is not None:
+                self._finalizer.detach()
+                _safe_destroy_tree(
+                    self._tree_api["pdmk_tree_destroy"], self._handle_box
+                )
 
     def __enter__(self) -> PersistentPDMKTree:
         """Enter context manager returning *self*."""
@@ -708,19 +734,9 @@ class PersistentPDMKTree:
     def _eval_raw(
         self, charges: np.ndarray, normals: np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        handle = self._handle_box[0]
-        if handle is None:
-            raise RuntimeError("PersistentPDMKTree has already been closed")
-
         chg_logical, chg_c, nrm_c = _prepare_charges_and_normals(
             self.kernel_name, self.dim, self.n_src, charges, normals
         )
-        rc_upd = self._tree_api["pdmk_tree_update_charges"](handle, chg_c, nrm_c)
-        if isinstance(rc_upd, (int, np.integer)) and int(rc_upd) != 0:
-            raise RuntimeError(
-                f"pdmk_tree_update_charges failed with nonzero status {rc_upd}"
-            )
-
         if self.kernel_name in _VELOCITY_KERNELS:
             out_dim = self.dim
         elif self.ifgrad:
@@ -729,11 +745,24 @@ class PersistentPDMKTree:
             out_dim = 1
 
         pot_src = np.zeros(out_dim * self.n_src, dtype=np.float64)
-        rc_eval = self._tree_api["pdmk_tree_eval"](handle, pot_src, None)
-        if isinstance(rc_eval, (int, np.integer)) and int(rc_eval) != 0:
-            raise RuntimeError(
-                f"pdmk_tree_eval failed with nonzero status {rc_eval}"
+        with self._lock:
+            handle = self._handle_box[0]
+            if handle is None:
+                raise RuntimeError("PersistentPDMKTree has already been closed")
+
+            rc_upd = self._tree_api["pdmk_tree_update_charges"](
+                handle, chg_c, nrm_c
             )
+            if isinstance(rc_upd, (int, np.integer)) and int(rc_upd) != 0:
+                raise RuntimeError(
+                    f"pdmk_tree_update_charges failed with nonzero status {rc_upd}"
+                )
+
+            rc_eval = self._tree_api["pdmk_tree_eval"](handle, pot_src, None)
+            if isinstance(rc_eval, (int, np.integer)) and int(rc_eval) != 0:
+                raise RuntimeError(
+                    f"pdmk_tree_eval failed with nonzero status {rc_eval}"
+                )
 
         if self.kernel_name in _VELOCITY_KERNELS:
             vel_raw = np.ascontiguousarray(
@@ -941,9 +970,11 @@ class PyDMKParticleSolver:
                     f"{', '.join(_TREE_API_NAMES)}"
                 )
             self._tree_api: dict[str, Callable[..., Any]] | None = resolved_tree_api
+            self._tree_api_injected = True
         else:
             mod = sys.modules.get(getattr(self._pdmk, "__module__", ""))
             self._tree_api = _extract_tree_api(mod)
+            self._tree_api_injected = False
 
         if backend_scale == "auto":
             self.backend_scale = self._calibrate_backend_scale()
@@ -1075,30 +1106,54 @@ class PyDMKParticleSolver:
             res = self._pdmk(**kwargs)
         except TypeError:
             accepts_iperiod = False
+            accepts_ifpgh = ifgrad
+            accepts_normals = normals is not None
             try:
                 sig = inspect.signature(self._pdmk)
-                accepts_iperiod = "iperiod" in sig.parameters or any(
+                has_varkw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD
                     for p in sig.parameters.values()
                 )
+                accepts_iperiod = "iperiod" in sig.parameters or has_varkw
+                accepts_ifpgh = "ifpgh" in sig.parameters or has_varkw
+                accepts_normals = "normals" in sig.parameters or has_varkw
             except (TypeError, ValueError):
-                accepts_iperiod = False
+                pass
 
             if self.iperiod != 0 and not accepts_iperiod:
                 raise ValueError(
                     f"pydmk backend {self._pdmk!r} does not accept 'iperiod', "
                     f"so non-zero iperiod={self.iperiod} cannot be honored"
                 ) from None
+            if ifgrad and not accepts_ifpgh:
+                raise ValueError(
+                    f"pydmk backend {self._pdmk!r} does not accept 'ifpgh', "
+                    "so ifgrad=True cannot be honored"
+                ) from None
+            if normals is not None and not accepts_normals:
+                raise ValueError(
+                    f"pydmk backend {self._pdmk!r} does not accept 'normals'"
+                ) from None
 
-            minimal_kw: dict[str, Any] = {
+            pos_kw: dict[str, Any] = {
                 "ikernel": self.ikernel,
                 "eps": self.eps,
             }
             if accepts_iperiod:
-                minimal_kw["iperiod"] = self.iperiod
+                pos_kw["iperiod"] = self.iperiod
             if lam_use is not None:
-                minimal_kw["beta"] = lam_use
-            res = self._pdmk(src_f, chg_legacy, **minimal_kw)
+                pos_kw["beta"] = lam_use
+            if accepts_ifpgh:
+                pos_kw["ifpgh"] = 2 if ifgrad else 1
+            if normals is not None:
+                pos_kw["normals"] = np.asfortranarray(normals, dtype=np.float64)
+            try:
+                res = self._pdmk(src_f, chg_legacy, **pos_kw)
+            except TypeError:
+                if ifgrad or normals is not None or "ifpgh" not in pos_kw:
+                    raise
+                pos_kw.pop("ifpgh")
+                res = self._pdmk(src_f, chg_legacy, **pos_kw)
 
         if ifgrad:
             return _extract_pydmk_pot_and_grad(res, self.dim, n_src)
@@ -1181,7 +1236,10 @@ class PyDMKParticleSolver:
                 f"sources must have shape ({self.dim}, N), got {src.shape}"
             )
         if self.rescale_to_unit_box:
-            src_use, origin, scale_l = _rescale_to_unit_box(src)
+            if self.iperiod != 0:
+                src_use, origin, scale_l = _wrap_periodic_unit_box(src)
+            else:
+                src_use, origin, scale_l = _rescale_to_unit_box(src)
         else:
             src_use = np.asfortranarray(src, dtype=np.float64)
             origin = np.zeros(self.dim, dtype=np.float64)
@@ -1212,19 +1270,18 @@ class PyDMKParticleSolver:
                 f"{self.kernel_name!r}"
             )
 
-        src = np.asarray(sources, dtype=np.float64)
-        if src.ndim != 2 or src.shape[0] != self.dim:
+        src_use, origin, scale_l, lam_eff = self._prepare_sources(sources)
+        n_src = int(src_use.shape[1])
+        if (
+            not self.rescale_to_unit_box
+            and not self._tree_api_injected
+            and n_src > 0
+            and (bool(np.any(src_use < 0.0)) or bool(np.any(src_use >= 1.0)))
+        ):
             raise ValueError(
-                f"sources must have shape ({self.dim}, N), got {src.shape}"
+                "Native Flatiron dmk pdmk_tree_create requires all coordinates "
+                "in [0, 1)^dim; pass rescale_to_unit_box=True or rescale sources."
             )
-        # Official pdmk_tree_create always requires [0, 1)^d coordinates
-        src_scaled, origin, scale_l = _rescale_to_unit_box(src)
-        n_src = int(src_scaled.shape[1])
-        lam_eff = (
-            self.lam * scale_l
-            if self.kernel_name == "yukawa" and self.lam is not None
-            else self.lam
-        )
         params = _build_official_dmk_params(
             self._pdmk,
             dim=self.dim,
@@ -1237,7 +1294,7 @@ class PyDMKParticleSolver:
             ifgrad=use_grad,
         )
         comm = _get_mpi_comm()
-        r_src_c = np.ascontiguousarray(src_scaled.T, dtype=np.float64).ravel()
+        r_src_c = np.ascontiguousarray(src_use.T, dtype=np.float64).ravel()
         chg_len = n_src if self.kernel_name in _SCALAR_KERNELS else self.dim * n_src
         init_chg = np.zeros(chg_len, dtype=np.float64)
         init_nrm = (

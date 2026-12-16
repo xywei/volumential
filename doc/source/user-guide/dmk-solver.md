@@ -266,14 +266,16 @@ boxtrees:
 ## DMK backend comparison and Flatiron integration
 
 Volumential provides four DMK volume-potential backends sharing the same
-{class}`~volumential.source.VolumePotentialSource` interface:
+{class}`~volumential.source.VolumePotentialSource` interface (which accepts
+{mod}`sumpy` kernel objects such as `LaplaceKernel`, `YukawaKernel`, and
+`HelmholtzKernel`), alongside richer standalone solver APIs:
 
-| `backend=` name | Module / factory | Near-field table | Kernels & derivatives | Execution & external library |
-| --- | --- | --- | --- | --- |
-| `"dmk"` | {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` | Required (List 1) | 2D/3D Laplace, Yukawa, Helmholtz | Built-in OpenCL CPU/GPU (``loopty``) |
-| `"box_dmk"` | {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` | None (table-free) | 2D/3D Laplace, Yukawa | Built-in OpenCL CPU/GPU (``loopty``) |
-| `"pydmk"` / `"flatiron_pdmk"` | {func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver` | Required (List 1) | 2D/3D Laplace, Yukawa, $\sqrt{-\Delta}$ (+ 3D Stokeslet/Stresslet/dipole in particle mode) | Optional Flatiron ``dmk`` 1.0.0 (``libdmk``; CPU or 3D GPU, persistent tree reuse, automatic $[0, 1)^d$ rescaling) |
-| `"flatiron_bdmk"` / `"bdmk"` | {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` | None (table-free) | 2D/3D Laplace, Yukawa, $\sqrt{-\Delta}$ (potentials, gradients, Hessians, multi-RHS, off-grid targets) | Optional Flatiron ``BoxDMK`` (``libboxdmk`` via ``ctypes``) |
+| `backend=` name | Module / factory | Near-field table | Symbolic `VolumePotentialSource` support | Additional standalone solver features | Execution & external library |
+| --- | --- | --- | --- | --- | --- |
+| `"dmk"` | {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` | Required (List 1) | 2D/3D `LaplaceKernel`, `YukawaKernel`, and real-wavenumber `HelmholtzKernel` ($k > 0$) scalar potentials | Stokes and 3D dyadic Maxwell via {class}`~volumential.dmk.solver.DMKBoxTreeSolver` | Built-in OpenCL CPU/GPU (``loopty``) |
+| `"box_dmk"` | {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` | None (table-free) | 2D/3D `LaplaceKernel` and `YukawaKernel` scalar potentials | Direct uniform/adaptive tree evaluation | Built-in OpenCL CPU/GPU (``loopty``) |
+| `"pydmk"` / `"flatiron_pdmk"` | {func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver` | Required (List 1) | 2D/3D `LaplaceKernel` and `YukawaKernel` scalar potentials | Particle mode ({class}`~volumential.dmk.pydmk_backend.PyDMKParticleSolver`): $\sqrt{-\Delta}$, potential + gradient, 3D Stokeslet/Stresslet/Laplace dipole | Optional Flatiron ``dmk`` 1.0.0 (``libdmk``; CPU or 3D GPU, persistent tree reuse, automatic $[0, 1)^d$ rescaling) |
+| `"flatiron_bdmk"` / `"bdmk"` | {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` | None (table-free) | 2D/3D `LaplaceKernel` and `YukawaKernel` scalar potentials and first-order target gradients (`sym.grad`) | {class}`~volumential.dmk.flatiron_bdmk.FlatironBoxDMKSolver`: $\sqrt{-\Delta}$, Hessians (`ifpgh=3`), multi-RHS, off-grid targets (`ifpghtarg`) | Optional Flatiron ``BoxDMK`` (``libboxdmk`` via ``ctypes``) |
 
 ### Configuring `DMK_LIB` and `BOXDMK_LIB`
 
@@ -290,9 +292,12 @@ Both Flatiron backends are optional and loaded dynamically at runtime:
 
   {class}`~volumential.dmk.pydmk_backend.PyDMKParticleSolver` and
   {class}`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver` automatically
-  rescale arbitrary bounding boxes into $[0, 1)^d$, reuse a persistent
-  ``pdmk_tree_*`` handle across repeated solves (`reuse_tree=True`), and
-  accept `eval_path="cpu" | "gpu"` and `gpu_device_id=...` via `extra_kwargs`.
+  rescale free-space bounding boxes into $[0, 1)^d$ (wrapping modulo $1$ in
+  periodic mode), reuse a persistent ``pdmk_tree_*`` handle across repeated
+  solves (`reuse_tree=True`), and accept `eval_path="cpu" | "gpu"` and
+  `gpu_device_id=...` directly as keyword arguments (or via
+  `extra_kwargs={"eval_path": "gpu", "gpu_device_id": ...}` when configuring
+  {class}`~volumential.source.VolumePotentialSource`).
 
 - **Flatiron ``BoxDMK`` (``"flatiron_bdmk"`` / ``"bdmk"``)**: build the
   `libboxdmk` shared library (including `src/bdmk/bdmk_c_api.f90`) from

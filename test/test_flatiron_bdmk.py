@@ -15,7 +15,7 @@ from scipy.special import k0, k1
 
 from pytential import bind, sym
 from pytential.array_context import PyOpenCLArrayContext
-from sumpy.kernel import LaplaceKernel, YukawaKernel
+from sumpy.kernel import HelmholtzKernel, LaplaceKernel, YukawaKernel
 
 from volumential import V, VolumePotentialSource
 from volumential.dmk import (
@@ -137,6 +137,7 @@ def _make_analytical_bdmk_mock(
     alphas: tuple[float, ...],
     *,
     verify_far_quadrature: bool = True,
+    quad_check_counter: list[int] | None = None,
 ):
     """Build a faithful unnormalized ``boxdmk_bdmk`` mock for Gaussian RHSs.
 
@@ -217,47 +218,37 @@ def _make_analytical_bdmk_mock(
 
             if ntarg > 0 and ifpghtarg >= 1:
                 t_pts = targs[:, :ntarg]
-                _, ut, gt, ht = _gaussian_solution_derivatives(
-                    ndim, t_pts, alpha=alpha, lam=lam
-                )
-                pote[rhs_i, :ntarg] = inv_scale * ut
-                if ifpghtarg >= 2:
-                    grade[rhs_i, :, :ntarg] = inv_scale * gt
-                if ifpghtarg >= 3:
-                    hesse[rhs_i, :, :ntarg] = inv_scale * ht
-
-                if verify_far_quadrature:
-                    # Independent raw BoxDMK quadrature check at off-grid targets:
-                    # dx[:, t, s] = x_t - y_s
-                    dx = t_pts[:, :, None] - pts_flat[:, None, :]
-                    r2 = np.sum(dx * dx, axis=0)
-                    r = np.sqrt(r2)
-                    if np.all(r > 0.3):
-                        if ikernel == 1:
-                            g_raw = np.log(r) if ndim == 2 else 1.0 / r
-                            dg_over_r = (
-                                1.0 / r2 if ndim == 2 else -1.0 / (r2 * r)
-                            )
-                        elif ndim == 2:
-                            g_raw = k0(lam * r)
-                            dg_over_r = -lam * k1(lam * r) / r
-                        else:
-                            exp_lr = np.exp(-lam * r)
-                            g_raw = exp_lr / r
-                            dg_over_r = -exp_lr * (1.0 + lam * r) / (r2 * r)
-                        wf = w_flat * f_got
-                        p_quad = g_raw @ wf
-                        np.testing.assert_allclose(
-                            pote[rhs_i, :ntarg], p_quad, rtol=1e-4, atol=1e-6
+                dx = t_pts[:, :, None] - pts_flat[:, None, :]
+                r2 = np.sum(dx * dx, axis=0)
+                r = np.sqrt(r2)
+                if verify_far_quadrature and bool(np.all(r > 0.3)):
+                    if quad_check_counter is not None:
+                        quad_check_counter.append(ntarg)
+                    if ikernel == 1:
+                        g_raw = np.log(r) if ndim == 2 else 1.0 / r
+                        dg_over_r = 1.0 / r2 if ndim == 2 else -1.0 / (r2 * r)
+                    elif ndim == 2:
+                        g_raw = k0(lam * r)
+                        dg_over_r = -lam * k1(lam * r) / r
+                    else:
+                        exp_lr = np.exp(-lam * r)
+                        g_raw = exp_lr / r
+                        dg_over_r = -exp_lr * (1.0 + lam * r) / (r2 * r)
+                    wf = w_flat * f_got
+                    pote[rhs_i, :ntarg] = g_raw @ wf
+                    if ifpghtarg >= 2:
+                        grade[rhs_i, :, :ntarg] = np.einsum(
+                            "ats,ts,s->at", dx, dg_over_r, wf
                         )
-                        if ifpghtarg >= 2:
-                            g_quad = np.einsum("ats,ts,s->at", dx, dg_over_r, wf)
-                            np.testing.assert_allclose(
-                                grade[rhs_i, :, :ntarg],
-                                g_quad,
-                                rtol=1e-4,
-                                atol=1e-6,
-                            )
+                else:
+                    _, ut, gt, ht = _gaussian_solution_derivatives(
+                        ndim, t_pts, alpha=alpha, lam=lam
+                    )
+                    pote[rhs_i, :ntarg] = inv_scale * ut
+                    if ifpghtarg >= 2:
+                        grade[rhs_i, :, :ntarg] = inv_scale * gt
+                    if ifpghtarg >= 3:
+                        hesse[rhs_i, :, :ntarg] = inv_scale * ht
 
         tottimeinfo[0] = 0.001
 
@@ -407,7 +398,7 @@ def test_flatiron_bdmk_solver_normalization_multirhs_and_targets(
 
     q = 4
     level = 4 if dim == 2 else 3
-    pts_np, _, tree, trav = _build_boxtree(
+    pts_np, w_np, tree, trav = _build_boxtree(
         fp64_queue, dim=dim, q=q, level=level, adaptive=False, a=0.5, b=2.5
     )
     root_center = np.full(dim, 1.5, dtype=np.float64)
@@ -454,7 +445,7 @@ def test_flatiron_bdmk_solver_normalization_multirhs_and_targets(
     rel_diff = np.linalg.norm(pot_1 - u_native) / np.linalg.norm(u_native)
     assert rel_diff < (2e-3 if dim == 2 else 5e-2)
 
-    # 2. Multi-RHS (nd=2) + ifpgh=3 + off-grid exterior targets (ifpghtarg=2)
+    # 2. Multi-RHS (nd=2) + ifpgh=3 + off-grid interior targets (ifpghtarg=2)
     t_offsets = list(itertools.product((-0.85, 0.85), repeat=dim))[:4]
     targs_phys = root_center[:, None] + np.array(t_offsets, dtype=np.float64).T
     targs_shifted = targs_phys - root_center[:, None]
@@ -500,6 +491,61 @@ def test_flatiron_bdmk_solver_normalization_multirhs_and_targets(
     np.testing.assert_allclose(res.hess, np.stack([h1, h2], axis=0), rtol=1e-13)
     np.testing.assert_allclose(res.pote, np.stack([ut1, ut2], axis=0), rtol=1e-13)
     np.testing.assert_allclose(res.grade, np.stack([gt1, gt2], axis=0), rtol=1e-13)
+
+    # 3. Genuinely exterior targets outside [-1, 1]^dim (> 0.3 from all source nodes)
+    #    verified directly against physical finite-box Gauss-Legendre quadrature
+    ext_offsets = (
+        [(1.45, 0.2), (-1.45, -0.25)]
+        if dim == 2
+        else [(1.45, 0.2, -0.15), (-1.45, -0.25, 0.15)]
+    )
+    ext_targs_phys = root_center[:, None] + np.array(ext_offsets, dtype=np.float64).T
+    dx_ext = ext_targs_phys[:, :, None] - pts_np[:, None, :]
+    r2_ext = np.sum(dx_ext * dx_ext, axis=0)
+    r_ext = np.sqrt(r2_ext)
+    scale_phys = BDMK_SUMPY_SCALES[(kernel_name, dim)]
+    if kernel_name == "laplace":
+        g_ext_mat = scale_phys * (np.log(r_ext) if dim == 2 else 1.0 / r_ext)
+        dg_ext = scale_phys * (
+            1.0 / r2_ext if dim == 2 else -1.0 / (r2_ext * r_ext)
+        )
+    elif dim == 2:
+        g_ext_mat = scale_phys * k0(lam_val * r_ext)
+        dg_ext = scale_phys * (-lam_val * k1(lam_val * r_ext) / r_ext)
+    else:
+        exp_ext = np.exp(-lam_val * r_ext)
+        g_ext_mat = scale_phys * (exp_ext / r_ext)
+        dg_ext = scale_phys * (-exp_ext * (1.0 + lam_val * r_ext) / (r2_ext * r_ext))
+    wf_multi = f_multi * w_np[None, :]
+    pote_ref = wf_multi @ g_ext_mat.T
+    grade_ref = np.einsum("ats,ts,ms->mat", dx_ext, dg_ext, wf_multi)
+
+    quad_checks: list[int] = []
+    solver_ext = make_flatiron_bdmk_solver(
+        fp64_queue,
+        tree,
+        knl,
+        q_order=q,
+        eps=1e-9,
+        backend=_make_analytical_bdmk_mock(
+            (alpha_1, alpha_2),
+            verify_far_quadrature=True,
+            quad_check_counter=quad_checks,
+        ),
+    )
+    res_ext = solver_ext.evaluate(
+        f_multi,
+        ifpgh=1,
+        targets=ext_targs_phys,
+        ifpghtarg=2,
+        return_device=False,
+    )
+    assert isinstance(res_ext, BDMKResult)
+    assert len(quad_checks) == 2
+    assert res_ext.grad is None
+    assert res_ext.pote is not None and res_ext.grade is not None
+    np.testing.assert_allclose(res_ext.pote, pote_ref, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(res_ext.grade, grade_ref, rtol=1e-13, atol=1e-14)
 
 
 def test_load_boxdmk_library_missing_raises_helpful_import_error(monkeypatch):
@@ -663,3 +709,171 @@ def test_volume_potential_source_flatiron_bdmk_and_pdmk_interop(
     assert tree_counts["update"] == 2
     assert tree_counts["eval"] == 2
     assert math.isfinite(float(np.max(np.abs(u_pdmk_1))))
+
+
+def test_flatiron_bdmk_validation_split_tree_and_target_buffer_safety(fp64_queue):
+    """Verify duplicate-node, split-tree, eps, ipoly, complex, and buffer guards."""
+    pts_np, _, tree, _ = _build_boxtree(
+        fp64_queue, dim=2, q=3, level=2, adaptive=False, a=-1.0, b=1.0
+    )
+    n_pts = pts_np.shape[1]
+
+    # 1. Duplicate tensor-grid node coordinates inside a leaf must raise ValueError
+    dup_src = [tree.sources[d].get(fp64_queue).copy() for d in range(2)]
+    box_starts = tree.box_source_starts.get(fp64_queue)
+    box_counts = tree.box_source_counts_nonchild.get(fp64_queue)
+    leaf_id = int(np.flatnonzero(box_counts > 0)[0])
+    beg = int(box_starts[leaf_id])
+    dup_src[0][beg + 1] = dup_src[0][beg]
+    dup_src[1][beg + 1] = dup_src[1][beg]
+    dup_tree = SimpleNamespace(
+        dimensions=tree.dimensions,
+        nboxes=tree.nboxes,
+        box_levels=tree.box_levels,
+        box_centers=tree.box_centers,
+        box_child_ids=tree.box_child_ids,
+        box_parent_ids=tree.box_parent_ids,
+        box_source_starts=tree.box_source_starts,
+        box_source_counts_nonchild=tree.box_source_counts_nonchild,
+        root_extent=tree.root_extent,
+        sources=dup_src,
+        user_source_ids=tree.user_source_ids,
+    )
+    with pytest.raises(ValueError, match="duplicate or missing nodes"):
+        boxtree_to_bdmk_tree(fp64_queue, dup_tree, q_order=3)
+
+    # 2. Split source/target tree: sorted_target_ids derived from user_source_ids
+    split_tree = SimpleNamespace(
+        dimensions=tree.dimensions,
+        nboxes=tree.nboxes,
+        box_levels=tree.box_levels,
+        box_centers=tree.box_centers,
+        box_child_ids=tree.box_child_ids,
+        box_parent_ids=tree.box_parent_ids,
+        box_source_starts=tree.box_source_starts,
+        box_source_counts_nonchild=tree.box_source_counts_nonchild,
+        root_extent=tree.root_extent,
+        sources=tree.sources,
+        user_source_ids=tree.user_source_ids,
+        sorted_target_ids=np.arange(5, dtype=np.int64),
+    )
+    split_layout = boxtree_to_bdmk_tree(fp64_queue, split_tree, q_order=3)
+    assert split_layout.sorted_target_ids.shape == (n_pts,)
+    np.testing.assert_array_equal(
+        split_layout.sorted_target_ids[split_layout.user_source_ids],
+        np.arange(n_pts, dtype=np.int64),
+    )
+
+    # 3. BoxDMK eps range & ipoly=0 validation
+    noop = lambda **kw: None  # noqa: E731
+    for bad_eps in (1e-14, 0.0, -1e-6, 1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match=r"\[8e-13, 1\.0\)"):
+            FlatironBoxDMKSolver(
+                fp64_queue, tree, "laplace", q_order=3, eps=bad_eps, backend=noop
+            )
+    with pytest.raises(ValueError, match="ipoly=0"):
+        FlatironBoxDMKSolver(
+            fp64_queue, tree, "laplace", q_order=3, ipoly=1, backend=noop
+        )
+
+    # 4. Complex density & complex targets rejected before float64 cast
+    seen_calls: list[dict] = []
+
+    def _spy_bdmk(**kw):
+        seen_calls.append(
+            {
+                "ifpgh": kw["ifpgh"],
+                "ifpghtarg": kw["ifpghtarg"],
+                "grad_shape": kw["grad"].shape,
+                "hess_shape": kw["hess"].shape,
+            }
+        )
+        kw["pot"][:] = 1.0
+        if kw["ifpgh"] >= 2:
+            kw["grad"][:] = 2.0
+        if kw["ifpgh"] >= 3:
+            kw["hess"][:] = 3.0
+        if kw["ntarg"] > 0 and kw["ifpghtarg"] >= 1:
+            kw["pote"][:] = 4.0
+        if kw["ntarg"] > 0 and kw["ifpghtarg"] >= 2:
+            kw["grade"][:] = 5.0
+        if kw["ntarg"] > 0 and kw["ifpghtarg"] >= 3:
+            kw["hesse"][:] = 6.0
+
+    solver = FlatironBoxDMKSolver(
+        fp64_queue, tree, "laplace", q_order=3, eps=1e-9, backend=_spy_bdmk
+    )
+    with pytest.raises(ValueError, match="real-valued densities"):
+        solver.evaluate_full(np.full(n_pts, 1j, dtype=np.complex128))
+    with pytest.raises(ValueError, match="real-valued target"):
+        solver.evaluate_full(
+            np.ones(n_pts, dtype=np.float64),
+            targets=np.full((2, 2), 1j, dtype=np.complex128),
+        )
+
+    # 5. Buffer safety: ifpgh=1 with ifpghtarg=2 and ifpghtarg=3 must size leaf
+    #    grad/hess buffers for max(ifpgh, ifpghtarg) while honoring caller ifpgh
+    targs = np.array([[0.1, -0.2], [0.2, 0.3]], dtype=np.float64)
+    f_real = np.ones(n_pts, dtype=np.float64)
+    expected_grad_shape = (1, 2, solver.layout.npbox, solver.layout.nboxes)
+    expected_hess_shape = (1, 3, solver.layout.npbox, solver.layout.nboxes)
+
+    res2 = solver.evaluate_full(
+        f_real, ifpgh=1, targets=targs, ifpghtarg=2, return_device=False
+    )
+    assert seen_calls[-1]["ifpgh"] == 2
+    assert seen_calls[-1]["grad_shape"] == expected_grad_shape
+    assert res2.grad is None and res2.hess is None
+    assert res2.grade is not None and res2.grade.shape == (2, 2)
+    assert res2.hesse is None
+
+    res3 = solver.evaluate_full(
+        f_real, ifpgh=1, targets=targs, ifpghtarg=3, return_device=False
+    )
+    assert seen_calls[-1]["ifpgh"] == 3
+    assert seen_calls[-1]["grad_shape"] == expected_grad_shape
+    assert seen_calls[-1]["hess_shape"] == expected_hess_shape
+    assert res3.grad is None and res3.hess is None
+    assert res3.grade is not None and res3.hesse is not None
+    assert res3.hesse.shape == (3, 2)
+
+
+def test_volume_potential_source_dmk_helmholtz_real_and_complex_k(
+    fp64_queue, tmp_path
+):
+    """Verify ``backend='dmk'`` supports real Helmholtz ``k`` and rejects complex."""
+    actx = PyOpenCLArrayContext(fp64_queue)
+    bbox = ((-0.5, 0.5), (-0.5, 0.5))
+    cache_path = tmp_path / "nft_helmholtz_dmk.sqlite"
+
+    vol_dmk = VolumePotentialSource.from_box(
+        actx,
+        q_order=3,
+        nlevels=3,
+        bbox=bbox,
+        backend="dmk",
+        dmk_eps=1e-7,
+        table_cache_path=cache_path,
+    )
+    vol_sumpy = vol_dmk.copy(backend="sumpy", fmm_order=12, pde_conforming=False)
+
+    nodes = vol_dmk.density_discr.nodes()
+    x_np = actx.to_numpy(flatten(nodes[0], actx))
+    y_np = actx.to_numpy(flatten(nodes[1], actx))
+    f_np = np.exp(-40.0 * (x_np * x_np + y_np * y_np))
+    shape = nodes[0][0].shape
+    f_dof = type(nodes[0])(actx, (actx.from_numpy(f_np.reshape(shape)),))
+
+    knl_h = HelmholtzKernel(2)
+    expr = V(knl_h, sym.var("f"), k=sym.var("k"))
+
+    u_dmk = actx.to_numpy(flatten(bind(vol_dmk, expr)(actx, f=f_dof, k=2.0), actx))
+    u_ref = actx.to_numpy(
+        flatten(bind(vol_sumpy, expr)(actx, f=f_dof, k=2.0), actx)
+    )
+    rel_err = np.linalg.norm(u_dmk - u_ref) / np.linalg.norm(u_ref)
+    assert rel_err < 1e-5, f"Helmholtz DMK vs Sumpy rel_err={rel_err:.3e}"
+
+    # Non-zero imaginary wavenumber must raise a clear ValueError
+    with pytest.raises(ValueError, match="real positive wavenumbers"):
+        bind(vol_dmk, expr)(actx, f=f_dof, k=2.0 + 0.5j)

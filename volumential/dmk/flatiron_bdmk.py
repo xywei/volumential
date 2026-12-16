@@ -518,6 +518,12 @@ def boxtree_to_bdmk_tree(
                 )
             local_f += idx_ax * strides_f[ax]
 
+        if not np.all(np.bincount(local_f, minlength=npbox) == 1):
+            raise ValueError(
+                f"leaf box {bt_id} contains duplicate or missing nodes on the "
+                f"{q_int}-point tensor-product Gauss-Legendre grid"
+            )
+
         order = np.empty(npbox, dtype=np.int64)
         order[local_f] = np.arange(beg, beg + npbox, dtype=np.int64)
         leaf_f_gather_idx[li] = order
@@ -526,12 +532,11 @@ def boxtree_to_bdmk_tree(
         user_source_ids = _to_host(tree.user_source_ids, queue).astype(np.int64)
     else:
         user_source_ids = np.arange(n_pts, dtype=np.int64)
-    if getattr(tree, "sorted_target_ids", None) is not None:
-        sorted_target_ids = _to_host(tree.sorted_target_ids, queue).astype(np.int64)
-    else:
-        inv = np.empty(n_pts, dtype=np.int64)
-        inv[user_source_ids] = np.arange(n_pts, dtype=np.int64)
-        sorted_target_ids = inv
+    # Always invert user_source_ids rather than reading tree.sorted_target_ids,
+    # which has length ntargets on split source/target trees.
+    inv = np.empty(n_pts, dtype=np.int64)
+    inv[user_source_ids] = np.arange(n_pts, dtype=np.int64)
+    sorted_target_ids = inv
 
     return BDMKTreeLayout(
         ndim=ndim,
@@ -598,12 +603,13 @@ class FlatironBoxDMKSolver:
         Optional 1D Gauss-Legendre quadrature order per axis (inferred from
         *tree* when omitted).
     eps:
-        Requested ``BoxDMK`` tolerance (default ``1e-9``).
+        Requested ``BoxDMK`` tolerance in ``[8e-13, 1.0)`` (default ``1e-9``;
+        upstream ``bdmk4.f`` only assigns proxy orders for ``eps >= 0.8e-12``).
     lam:
         Yukawa screening parameter :math:`\\lambda > 0` (required for Yukawa).
     ipoly:
-        Polynomial basis flag passed to ``boxdmk_bdmk`` (``0`` for Legendre,
-        default; ``1`` for Chebyshev).
+        Polynomial basis flag passed to ``boxdmk_bdmk``; only ``0`` (Legendre,
+        matching Volumential's Gauss-Legendre leaf nodes) is supported.
     backend:
         Optional Python callable overriding ``libboxdmk.boxdmk_bdmk`` (useful
         for analytical unit tests without a compiled Fortran library).
@@ -637,11 +643,18 @@ class FlatironBoxDMKSolver:
             raise ValueError(
                 f"kernel dim ({k_dim}) != tree.dimensions ({inferred_dim})"
             )
-        if float(eps) <= 0.0:
-            raise ValueError(f"eps must be positive, got {eps!r}")
-        if int(ipoly) not in (0, 1):
+        eps_val = float(eps)
+        if not math.isfinite(eps_val) or eps_val < 8e-13 or eps_val >= 1.0:
             raise ValueError(
-                f"ipoly must be 0 (Legendre) or 1 (Chebyshev), got {ipoly!r}"
+                "BoxDMK eps must be finite and in [8e-13, 1.0) "
+                "(upstream bdmk4.f requires eps >= 0.8e-12), "
+                f"got {eps!r}"
+            )
+        if int(ipoly) != 0:
+            raise ValueError(
+                "FlatironBoxDMKSolver only supports ipoly=0 (Legendre, matching "
+                "Volumential's Gauss-Legendre leaf nodes); Chebyshev (ipoly=1) "
+                f"interpolation is not implemented (got ipoly={ipoly!r})."
             )
 
         self.queue = queue
@@ -743,6 +756,9 @@ class FlatironBoxDMKSolver:
         c_ntarg = ctypes.c_int(ntarg)
         c_ifpghtarg = ctypes.c_int(ifpghtarg)
 
+        # Upstream flatironinstitute/BoxDMK (src/bdmk/bdmk_c_api.f90) exposes
+        # ``boxdmk_bdmk`` as a void subroutine with no status/error out-param,
+        # so ABI-compatible calls cannot inspect a C return code.
         self._lib.boxdmk_bdmk(
             ctypes.byref(c_nd),
             ctypes.byref(c_ndim),
@@ -826,7 +842,13 @@ class FlatironBoxDMKSolver:
             raise ValueError(f"ifpgh must be 1, 2, or 3, got {ifpgh!r}")
 
         layout = self.layout
-        f_host = _to_host(density, self.queue).astype(np.float64, copy=False)
+        raw_density = _to_host(density, self.queue)
+        if np.iscomplexobj(raw_density):
+            raise ValueError(
+                "FlatironBoxDMKSolver only supports real-valued densities, "
+                f"got complex dtype {raw_density.dtype}"
+            )
+        f_host = raw_density.astype(np.float64, copy=False)
         if f_host.ndim == 1:
             if f_host.shape != (layout.n_pts,):
                 raise ValueError(
@@ -861,30 +883,14 @@ class FlatironBoxDMKSolver:
         ndim = layout.ndim
         nhess = ndim * (ndim + 1) // 2
 
-        pot_raw = np.zeros(
-            (nd, layout.npbox, layout.nboxes), dtype=np.float64, order="F"
-        )
-        grad_raw = (
-            np.zeros(
-                (nd, ndim, layout.npbox, layout.nboxes),
-                dtype=np.float64,
-                order="F",
-            )
-            if ifpgh_i >= 2
-            else np.zeros((1,), dtype=np.float64, order="F")
-        )
-        hess_raw = (
-            np.zeros(
-                (nd, nhess, layout.npbox, layout.nboxes),
-                dtype=np.float64,
-                order="F",
-            )
-            if ifpgh_i >= 3
-            else np.zeros((1,), dtype=np.float64, order="F")
-        )
-
         if targets is not None:
-            t_host = _to_host(targets, self.queue).astype(np.float64, copy=False)
+            raw_targets = _to_host(targets, self.queue)
+            if np.iscomplexobj(raw_targets):
+                raise ValueError(
+                    "FlatironBoxDMKSolver requires real-valued target "
+                    f"coordinates, got complex dtype {raw_targets.dtype}"
+                )
+            t_host = raw_targets.astype(np.float64, copy=False)
             if t_host.ndim != 2 or t_host.shape[0] != ndim:
                 raise ValueError(
                     f"targets must have shape ({ndim}, ntarg), got {t_host.shape}"
@@ -907,6 +913,32 @@ class FlatironBoxDMKSolver:
             ifpghtarg_i = 0
             targs_shifted = np.zeros((ndim, 1), dtype=np.float64, order="F")
 
+        # Upstream BoxDMK interpolates target gradients/Hessians from the leaf
+        # grad/hess arrays, so leaf buffers must be sized for max(ifpgh, ifpghtarg).
+        native_ifpgh = max(ifpgh_i, ifpghtarg_i)
+
+        pot_raw = np.zeros(
+            (nd, layout.npbox, layout.nboxes), dtype=np.float64, order="F"
+        )
+        grad_raw = (
+            np.zeros(
+                (nd, ndim, layout.npbox, layout.nboxes),
+                dtype=np.float64,
+                order="F",
+            )
+            if native_ifpgh >= 2
+            else np.zeros((1,), dtype=np.float64, order="F")
+        )
+        hess_raw = (
+            np.zeros(
+                (nd, nhess, layout.npbox, layout.nboxes),
+                dtype=np.float64,
+                order="F",
+            )
+            if native_ifpgh >= 3
+            else np.zeros((1,), dtype=np.float64, order="F")
+        )
+
         pote_raw = (
             np.zeros((nd, ntarg), dtype=np.float64, order="F")
             if ntarg > 0 and ifpghtarg_i >= 1
@@ -927,7 +959,7 @@ class FlatironBoxDMKSolver:
         self._invoke_bdmk(
             nd=nd,
             fvals=fvals,
-            ifpgh=ifpgh_i,
+            ifpgh=native_ifpgh,
             pot=pot_raw,
             grad=grad_raw,
             hess=hess_raw,

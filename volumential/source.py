@@ -548,7 +548,18 @@ def _to_dmk_kernel(
         return LaplaceDMKKernel(int(knl.dim))
     if isinstance(knl, HelmholtzKernel):
         k_val = _scalar_kernel_arg_value(kernel_args[knl.helmholtz_k_name])
-        return HelmholtzDMKKernel(int(knl.dim), k=complex(k_val))
+        k_c = complex(k_val)
+        if not (math.isfinite(k_c.real) and math.isfinite(k_c.imag)):
+            raise ValueError(
+                "HelmholtzDMKKernel requires a finite real positive "
+                f"wavenumber k; got k={k_val!r}."
+            )
+        if k_c.imag != 0.0:
+            raise ValueError(
+                "HelmholtzDMKKernel only supports real positive wavenumbers "
+                f"(zero imaginary part); got k={k_val!r}."
+            )
+        return HelmholtzDMKKernel(int(knl.dim), k=float(k_c.real))
     if isinstance(knl, YukawaKernel):
         lam_val = _scalar_kernel_arg_value(kernel_args[knl.yukawa_lambda_name])
         return YukawaDMKKernel(int(knl.dim), lam=float(np.real(lam_val)))

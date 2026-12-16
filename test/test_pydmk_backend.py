@@ -800,11 +800,14 @@ def test_pydmk_gpu_eval_path_and_3d_vector_dipole_kernels():
     pts3 = rng.uniform(-1.5, 2.0, size=(3, 10))
     chg3 = rng.standard_normal(10)
     out_gpu = ps_gpu.evaluate(pts3, chg3)
+    gpu_solve_recs = [r for r in records if r["n_src"] == 10]
+    assert len(gpu_solve_recs) == 1
+    assert gpu_solve_recs[0]["eval_path"] == 1
+    assert gpu_solve_recs[0]["gpu_device_id"] == 2
     out_cpu = PyDMKParticleSolver(
         "laplace", dim=3, eps=1e-8, eval_path="cpu", backend=strict_pdmk
     ).evaluate(pts3, chg3)
     np.testing.assert_allclose(out_gpu, out_cpu, rtol=1e-13, atol=1e-14)
-    assert any(r["eval_path"] == 1 and r["gpu_device_id"] == 2 for r in records)
 
     # GPU validation errors: 2D, periodic, and non-scalar kernels rejected
     with pytest.raises(ValueError, match="only supported in 3D"):
@@ -872,3 +875,224 @@ def test_pydmk_gpu_eval_path_and_3d_vector_dipole_kernels():
     )
     np.testing.assert_allclose(pot_dip, ref_dip[:, 0], rtol=1e-12, atol=1e-13)
     np.testing.assert_allclose(grad_dip, ref_dip[:, 1:].T, rtol=1e-12, atol=1e-13)
+
+
+def test_pydmk_periodic_wrapping_and_large_offset_rescaling():
+    """Verify periodic modulo-1 wrapping (#13) and large-offset precision (#14)."""
+    from volumential.dmk.pydmk_backend import _rescale_to_unit_box
+
+    # 1. Periodic mode wraps modulo 1 without rescaling the periodic box length
+    seen_periodic_r: list[np.ndarray] = []
+
+    def _periodic_pdmk(
+        comm, params, n_src, r_src, charge, normal, n_trg, r_trg, pot_src, pot_trg
+    ):
+        _ = comm, normal, n_trg, r_trg, pot_trg
+        r_2d = r_src.reshape(n_src, params.n_dim).T
+        assert np.all(r_2d >= 0.0) and np.all(r_2d < 1.0)
+        seen_periodic_r.append(r_2d.copy())
+        # Periodic minimum-image distance kernel on [0, 1)^dim
+        dx = r_2d[:, :, None] - r_2d[:, None, :]
+        dx -= np.rint(dx)
+        r = np.sqrt(np.sum(dx * dx, axis=0))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            mat = np.log(r)
+        np.fill_diagonal(mat, 0.0)
+        pot_src[:] = mat @ charge
+        return 0
+
+    ps_per = PyDMKParticleSolver(
+        "laplace", dim=2, iperiod=1, eps=1e-10, backend=_periodic_pdmk
+    )
+    pts_base = np.array([[0.25, 0.625], [0.25, 0.625]], dtype=np.float64)
+    pts_shifted = np.array([[0.875, 1.25], [0.875, 1.25]], dtype=np.float64)
+    chg = np.array([1.3, -0.7], dtype=np.float64)
+
+    u_base = ps_per.evaluate(pts_base, chg)
+    u_shifted = ps_per.evaluate(pts_shifted, chg)
+    np.testing.assert_allclose(u_shifted, u_base, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(
+        seen_periodic_r[-1], np.array([[0.875, 0.25], [0.875, 0.25]]), atol=1e-15
+    )
+
+    # 2. Large shared coordinate offset (~2**52) stays strictly inside (0, 1)^d
+    base_off = float(2**52)
+    pts_huge = np.array(
+        [
+            [base_off + 1.0, base_off + 10001.0, base_off + 4001.0],
+            [base_off + 1.0, base_off + 10001.0, base_off + 7001.0],
+        ],
+        dtype=np.float64,
+    )
+    scaled, _, scale_l = _rescale_to_unit_box(pts_huge)
+    assert np.all(scaled > 0.0) and np.all(scaled < 1.0)
+    assert scale_l == pytest.approx(10000.0 * (1.0 + 1e-4), rel=1e-14)
+
+    strict_pdmk = _make_strict_unit_box_official_pdmk()
+    ps_huge = PyDMKParticleSolver("laplace", dim=2, backend=strict_pdmk)
+    chg3 = np.array([1.0, -0.4, 0.8], dtype=np.float64)
+    u_huge = ps_huge.evaluate(pts_huge, chg3)
+    u_local = ps_huge.evaluate(pts_huge - base_off, chg3)
+    np.testing.assert_allclose(u_huge, u_local, rtol=1e-12, atol=1e-13)
+
+
+def test_pydmk_square_grad_threading_positional_fallback_and_tree_rescale():
+    """Verify square grad (#15), tree lock (#16), pos-only (#17), create_tree (#18)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    from volumential.dmk.pydmk_backend import _extract_pydmk_pot_and_grad
+
+    # 1. Square (dim=2, n_src=2) component-first grad is NOT erroneously transposed
+    asym_grad = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+    pot_in = np.array([10.0, 20.0], dtype=np.float64)
+    pot_out, grad_out = _extract_pydmk_pot_and_grad(
+        SimpleNamespace(pot=pot_in, grad=asym_grad), dim=2, n_src=2
+    )
+    np.testing.assert_array_equal(pot_out, pot_in)
+    np.testing.assert_array_equal(grad_out, asym_grad)
+
+    # 2. PersistentPDMKTree thread safety: concurrent evaluates cannot mix charges
+    shared_state: dict[str, np.ndarray] = {}
+
+    def _t_create(comm, params, n_src, r_src, charge, normal, n_trg, r_trg):
+        _ = comm, params, n_src, normal, n_trg, r_trg
+        shared_state["r"] = r_src.copy()
+        shared_state["c"] = np.array(charge, dtype=np.float64, copy=True)
+        return 1
+
+    def _t_update(handle, charge, normal):
+        _ = handle, normal
+        shared_state["c"] = np.array(charge, dtype=np.float64, copy=True)
+        time.sleep(0.01)
+        return 0
+
+    def _t_eval(handle, pot_src, pot_trg):
+        _ = handle, pot_trg
+        pot_src[:] = 3.0 * shared_state["c"]
+        return 0
+
+    def _t_destroy(handle):
+        _ = handle
+        shared_state.clear()
+
+    lock_tree_api = SimpleNamespace(
+        pdmk_tree_create=_t_create,
+        pdmk_tree_update_charges=_t_update,
+        pdmk_tree_eval=_t_eval,
+        pdmk_tree_destroy=_t_destroy,
+    )
+    strict_pdmk = _make_strict_unit_box_official_pdmk()
+    ps_lock = PyDMKParticleSolver(
+        "laplace",
+        dim=2,
+        backend=strict_pdmk,
+        tree_api=lock_tree_api,
+        backend_scale=1.0,
+    )
+    pts_u = np.array([[0.2, 0.6, 0.8], [0.3, 0.5, 0.7]], dtype=np.float64)
+    with ps_lock.create_tree(pts_u) as ptree:
+        charge_vecs = [
+            np.full(3, float(k + 1), dtype=np.float64) for k in range(8)
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(ptree.evaluate, charge_vecs))
+        for c_vec, got in zip(charge_vecs, results, strict=True):
+            np.testing.assert_allclose(got, 3.0 * c_vec, rtol=1e-14, atol=1e-14)
+
+    # 3. Positional-only legacy callable preserves ifpgh=2 and normals (#17)
+    seen_pos: list[dict] = []
+
+    def _pos_only_pdmk(
+        sources, charges, /, *, ikernel, eps, ifpgh=1, normals=None, beta=None, iperiod=0
+    ):
+        _ = eps, beta, iperiod
+        seen_pos.append({"ikernel": ikernel, "ifpgh": ifpgh, "has_normals": normals is not None})
+        n_src = sources.shape[1]
+        if ikernel == 1:
+            packed = _eval_direct_dmk10(
+                sources=sources,
+                charges=charges,
+                normals=None,
+                ikernel=1,
+                eval_src=ifpgh,
+            )
+            if ifpgh == 2:
+                arr = packed.reshape(n_src, 1 + sources.shape[0])
+                return SimpleNamespace(pot=arr[:, 0], grad=arr[:, 1:].T)
+            return SimpleNamespace(pot=packed)
+        assert ikernel == 4 and normals is not None
+        vel = _eval_direct_dmk10(
+            sources=sources,
+            charges=np.ascontiguousarray(charges.T).ravel(),
+            normals=np.ascontiguousarray(normals.T).ravel(),
+            ikernel=4,
+            eval_src=3,
+        ).reshape(n_src, 3).T
+        return SimpleNamespace(pot=vel)
+
+    ps_pos_grad = PyDMKParticleSolver(
+        "laplace", dim=2, ifgrad=True, backend=_pos_only_pdmk
+    )
+    rng = np.random.default_rng(91)
+    pts2 = rng.uniform(-0.5, 0.5, size=(2, 6))
+    chg2 = rng.standard_normal(6)
+    pot_g, grad_g = ps_pos_grad.evaluate_with_grad(pts2, chg2)
+    assert any(c["ikernel"] == 1 and c["ifpgh"] == 2 for c in seen_pos)
+    ref_g = _eval_direct_dmk10(
+        sources=pts2, charges=chg2, normals=None, ikernel=1, eval_src=2
+    ).reshape(6, 3)
+    np.testing.assert_allclose(pot_g, ps_pos_grad.backend_scale * ref_g[:, 0], rtol=1e-13)
+    np.testing.assert_allclose(grad_g, ps_pos_grad.backend_scale * ref_g[:, 1:].T, rtol=1e-13)
+
+    ps_pos_stress = PyDMKParticleSolver("stresslet", backend=_pos_only_pdmk)
+    pts3 = rng.uniform(-0.5, 0.5, size=(3, 5))
+    q3 = rng.standard_normal((3, 5))
+    n3 = rng.standard_normal((3, 5))
+    vel_s = ps_pos_stress.evaluate(pts3, q3, normals=n3)
+    assert any(c["ikernel"] == 4 and c["has_normals"] for c in seen_pos)
+    ref_s = (
+        ps_pos_stress.backend_scale
+        * _eval_direct_dmk10(
+            sources=pts3,
+            charges=np.ascontiguousarray(q3.T).ravel(),
+            normals=np.ascontiguousarray(n3.T).ravel(),
+            ikernel=4,
+            eval_src=3,
+        ).reshape(5, 3).T
+    )
+    np.testing.assert_allclose(vel_s, ref_s, rtol=1e-13)
+
+    # 4. create_tree honors rescale_to_unit_box=False on injected tree_api (#18)
+    captured_tree_init: dict[str, object] = {}
+
+    def _cap_create(comm, params, n_src, r_src, charge, normal, n_trg, r_trg):
+        _ = comm, charge, normal, n_trg, r_trg
+        captured_tree_init["r_2d"] = r_src.reshape(n_src, params.n_dim).T.copy()
+        captured_tree_init["fparam"] = params.fparam
+        return 7
+
+    cap_api = SimpleNamespace(
+        pdmk_tree_create=_cap_create,
+        pdmk_tree_update_charges=lambda h, c, n: 0,
+        pdmk_tree_eval=lambda h, ps, pt: 0,
+        pdmk_tree_destroy=lambda h: None,
+    )
+    ps_no_rescale = PyDMKParticleSolver(
+        "yukawa",
+        dim=2,
+        lam=1.9,
+        rescale_to_unit_box=False,
+        backend=_mock_pdmk,
+        tree_api=cap_api,
+    )
+    pts_out = np.array([[-2.0, 2.5], [-1.5, 3.0]], dtype=np.float64)
+    with ps_no_rescale.create_tree(pts_out) as pt_nr:
+        assert pt_nr.scale_l == 1.0
+        np.testing.assert_allclose(captured_tree_init["r_2d"], pts_out, atol=1e-15)
+        assert captured_tree_init["fparam"] == pytest.approx(1.9)
+
+    # Simulate non-injected (native) tree_api with rescale_to_unit_box=False
+    ps_no_rescale._tree_api_injected = False
+    with pytest.raises(ValueError, match=r"\[0, 1\)\^dim"):
+        ps_no_rescale.create_tree(pts_out)
