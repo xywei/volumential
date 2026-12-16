@@ -454,15 +454,23 @@ def list4_geometry_apply(
     gather: Arr[Fin[n_src_rows], Fin[ncoarse], Fin[n_weights]],  # noqa: F821
     dst_box: Arr[Fin[n_rows], Distinct[Fin[n_out_boxes]]],  # noqa: F821
     matrix_ids: Arr[Fin[n_rows], Ragged["pairs"], Fin[n_mats]],  # noqa: F821, UP037
+    octant_ids: Arr[Fin[n_rows], Ragged["pairs"], Fin[n_octants]],  # noqa: F821, UP037
     source_rows: Arr[Fin[n_rows], Ragged["pairs"], Fin[n_src_rows]],  # noqa: F821, UP037
     matrices: Arr[Fin[n_mats], Fin[ncoeff], Fin[ncoarse], np.float64],  # noqa: F821
+    signs: Arr[Fin[n_octants], Fin[ncoeff], np.float64],  # noqa: F821
+    perms: Arr[Fin[n_octants], Fin[ncoarse], Fin[ncoarse]],  # noqa: F821
 ):
     """Accumulate List 4 P2L geometry-group contributions for one target level."""
     for row in dst_box.dom:
         for k in out.dom[0]:
             out[dst_box[row], k] = reduce_sum(
-                matrices[matrix_ids[row, pair], k, c]
-                * weights[gather[source_rows[row, pair], c]]
+                signs[octant_ids[row, pair], k]
+                * matrices[matrix_ids[row, pair], k, c]
+                * weights[
+                    gather[
+                        source_rows[row, pair], perms[octant_ids[row, pair], c]
+                    ]
+                ]
                 for pair in matrix_ids.dom[row]
                 for c in gather.dom[0]
             )
@@ -502,8 +510,10 @@ class _LevelPlan:
     dst_box: cla.Array
     starts: cla.Array
     matrix_ids: cla.Array
+    octant_ids: cla.Array
     source_rows: cla.Array
     matrices: cla.Array
+    signs: cla.Array
 
 
 def _get_list4_compiled(
@@ -528,13 +538,13 @@ def _get_list4_compiled(
 
     sched = list4_geometry_schedule(transform_kind, eff_wg, split_k=split_k)
     compiled = sched.compiled(ctx).checking_once(
-        "gather", "dst_box", "matrix_ids", "source_rows"
+        "gather", "dst_box", "matrix_ids", "octant_ids", "source_rows", "perms"
     )
     local_cache[key] = compiled
     return compiled
 
 
-def _unit_columns(wrangler, level, nodes, center):
+def _unit_columns(wrangler, level, nodes, center, *, rscale=None):
     """Evaluate sumpy P2L on one unit source per synthetic target."""
     queue = wrangler.queue
 
@@ -557,15 +567,69 @@ def _unit_columns(wrangler, level, nodes, center):
         strengths=obj_array_1d([upload(np.ones(n))]),
         tgt_expansions=cla.empty(queue, (n, ncoeff), np.float64),
         tgt_base_ibox=0,
-        rscale=wrangler.level_to_rscale(level),
+        rscale=wrangler.level_to_rscale(level) if rscale is None else rscale,
     )
     return cols.get(queue)
+
+
+def _compose_columns(columns, count, nfine, ncoeff, weights):
+    """Compose synthetic unit-source P2L columns with the upsampling matrix."""
+    return columns.reshape(count, nfine, ncoeff).transpose(0, 2, 1) @ weights
+
+
+def _physical_bank(wrangler, layout, level, centers, levels, source, target):
+    """Build per-geometry P2L matrices directly in physical coordinates."""
+    keys = np.column_stack(
+        (levels[source], (centers[:, target] - centers[:, source]).T)
+    )
+    _, first, matrix_ids = np.unique(
+        keys, axis=0, return_index=True, return_inverse=True
+    )
+    nfine, ncoarse = layout.matrix.shape
+    starts_fine = layout.box_source_starts[source[first]]
+    order = wrangler.level_orders[level]
+    ncoeff = len(wrangler.tree_indep.local_expansion(order))
+    bank = np.empty((len(first), ncoeff, ncoarse), dtype=np.float64)
+    batch = max(1, (8 * 1024**2) // (8 * ncoeff * nfine))
+    for begin in range(0, len(first), batch):
+        end = min(begin + batch, len(first))
+        fine = starts_fine[begin:end, None] + np.arange(nfine)
+        nodes = layout.sources[:, fine.ravel()]
+        tgt = np.repeat(centers[:, target[first[begin:end]]], nfine, axis=1)
+        coeffs = _unit_columns(wrangler, level, nodes, tgt)
+        bank[begin:end] = _compose_columns(
+            coeffs, end - begin, nfine, ncoeff, layout.matrix
+        )
+    octant_ids = np.zeros(len(matrix_ids), dtype=np.int32)
+    signs = np.ones((8, ncoeff), dtype=np.float64)
+    return bank, matrix_ids, octant_ids, signs
+
+
+def _octant_reflection_signs(expansion) -> np.ndarray:
+    """Return ``(8, ncoeff)`` reflection parity signs ``±1.0`` for Taylor modes."""
+    degree_masks = (
+        np.asarray(expansion.get_coefficient_identifiers(), dtype=np.int32) % 2
+    ) @ np.array([1, 2, 4], dtype=np.int32)
+    active = np.arange(8, dtype=np.int32)[:, None] & degree_masks[None, :]
+    odd_parity = ((active & 1) + ((active >> 1) & 1) + ((active >> 2) & 1)) & 1
+    return np.where(odd_parity, -1.0, 1.0).astype(np.float64)
 
 
 def build_geometry_groups(
     wrangler, layout, targets, starts, lists, *, level_starts
 ):
-    """Compose unit-source P2L columns with interpolation once per geometry."""
+    """Compose unit-source P2L columns with interpolation once per geometry.
+
+    For 3D Laplace ``VolumeTaylorLocalExpansionBase`` with ``use_rscale=True``,
+    exploits octant reflection symmetry and kernel homogeneity to evaluate at
+    most 19 canonical positive-octant unit-box P2L maps across all tree levels.
+    """
+    from sumpy.expansion.local import VolumeTaylorLocalExpansionBase
+    from sumpy.kernel import LaplaceKernel
+
+    if wrangler.tree.dimensions != 3:
+        raise ValueError("build_geometry_groups requires a 3D tree")
+
     q = wrangler.queue
     centers = wrangler.tree.box_centers.get(q)
     levels = wrangler.tree.box_levels.get(q)
@@ -574,6 +638,25 @@ def build_geometry_groups(
     sources = lists.get(q)
     offsets = wrangler.local_expansions_level_starts()
     plans = []
+
+    canonical = {}
+    q_order = int(wrangler.quad_order)
+    ids = np.arange(q_order**3, dtype=np.int32).reshape((q_order,) * 3)
+    permutations = np.stack(
+        [
+            np.flip(
+                ids, axis=tuple(i for i in range(3) if mask & (1 << i))
+            ).ravel()
+            for mask in range(8)
+        ]
+    )
+    fine_order = (
+        int(layout.matrix_1d.shape[0])
+        if layout.matrix_1d is not None
+        else round(layout.matrix.shape[0] ** (1 / 3))
+    )
+    fine_reference, _ = list4_upsampling_matrix(q_order, fine_order, 3)
+    fine_reference = fine_reference * 0.5
 
     def upload_i32(x):
         return cla.to_device(q, np.ascontiguousarray(x, dtype=np.int32))
@@ -588,26 +671,89 @@ def build_geometry_groups(
         if not source.size:
             continue
 
-        keys = np.column_stack(
-            (levels[source], (centers[:, target] - centers[:, source]).T)
-        )
-        _, first, matrix_ids = np.unique(
-            keys, axis=0, return_index=True, return_inverse=True
-        )
-        nfine, ncoarse = layout.matrix.shape
-        starts_fine = layout.box_source_starts[source[first]]
         order = wrangler.level_orders[level]
-        ncoeff = len(wrangler.tree_indep.local_expansion(order))
-        bank = np.empty((len(first), ncoeff, ncoarse), dtype=np.float64)
-        batch = max(1, (8 * 1024**2) // (8 * ncoeff * nfine))
-        for begin in range(0, len(first), batch):
-            end = min(begin + batch, len(first))
-            fine = starts_fine[begin:end, None] + np.arange(nfine)
-            nodes = layout.sources[:, fine.ravel()]
-            tgt = np.repeat(centers[:, target[first[begin:end]]], nfine, axis=1)
-            coeffs = _unit_columns(wrangler, level, nodes, tgt)
-            coeffs = coeffs.reshape(end - begin, nfine, ncoeff)
-            bank[begin:end] = coeffs.transpose(0, 2, 1) @ layout.matrix
+        expansion = wrangler.tree_indep.local_expansion(order)
+        ncoeff = len(expansion)
+        can_reflect = (
+            wrangler.tree.dimensions == 3
+            and type(expansion.kernel) is LaplaceKernel
+            and isinstance(expansion, VolumeTaylorLocalExpansionBase)
+            and expansion.use_rscale
+        )
+        if not can_reflect:
+            bank, matrix_ids, octant_ids, signs = _physical_bank(
+                wrangler, layout, level, centers, levels, source, target
+            )
+        else:
+            nfine, _ = layout.matrix.shape
+            widths = float(wrangler.tree.root_extent) * (
+                0.5 ** levels[source].astype(np.int64)
+            )
+            delta = (centers[:, target] - centers[:, source]).T / widths[:, None]
+            octant_ids = (delta < 0) @ np.array([1, 2, 4], dtype=np.int32)
+            abs_delta = np.abs(delta)
+            # On a 2:1 balanced 3D stencil there are at most 19 positive-octant
+            # geometries whose quarter-width displacements use odd digits 1, 3, 5.
+            quarter = np.rint(4.0 * abs_delta).astype(np.int64)
+            if (
+                np.all(widths == widths[0])
+                and np.all(quarter >= 1)
+                and np.all(quarter <= 5)
+                and np.all(quarter % 2 == 1)
+                and np.allclose(
+                    quarter,
+                    4.0 * abs_delta,
+                    atol=32 * np.finfo(float).eps,
+                    rtol=0.0,
+                )
+            ):
+                codes = (quarter // 2) @ np.array([9, 3, 1], dtype=np.int64)
+                present, matrix_ids = np.unique(codes, return_inverse=True)
+                canon_xyz = (
+                    2 * np.array(np.unravel_index(present, (3, 3, 3))).T + 1
+                ) / 4.0
+                canon_widths = np.full(len(present), widths[0])
+            else:
+                keys, first, matrix_ids = np.unique(
+                    np.column_stack((levels[source], abs_delta)),
+                    axis=0,
+                    return_index=True,
+                    return_inverse=True,
+                )
+                canon_xyz, canon_widths = keys[:, 1:], widths[first]
+
+            signs = _octant_reflection_signs(expansion)
+            level_rscale = float(wrangler.level_to_rscale(level))
+            canonical_keys = [
+                (order, level_rscale / float(h), float(x), float(y), float(z))
+                for h, (x, y, z) in zip(canon_widths, canon_xyz, strict=True)
+            ]
+            for rscale in {key[1] for key in canonical_keys}:
+                missing = [
+                    key
+                    for key in canonical_keys
+                    if key[1] == rscale and key not in canonical
+                ]
+                batch = max(1, (8 * 1024**2) // (8 * ncoeff * nfine))
+                for begin in range(0, len(missing), batch):
+                    chunk = missing[begin : begin + batch]
+                    nodes = np.tile(fine_reference, (1, len(chunk)))
+                    target_points = np.repeat(
+                        np.array([key[2:] for key in chunk]).T, nfine, axis=1
+                    )
+                    raw = _unit_columns(
+                        wrangler, level, nodes, target_points, rscale=rscale
+                    )
+                    mats = _compose_columns(
+                        raw, len(chunk), nfine, ncoeff, layout.matrix
+                    )
+                    canonical.update(zip(chunk, mats, strict=True))
+            bank = np.stack(
+                [
+                    canonical[key] / float(h)
+                    for key, h in zip(canonical_keys, canon_widths, strict=True)
+                ]
+            )
 
         row_starts = np.r_[0, np.flatnonzero(target[1:] != target[:-1]) + 1]
         starts_level = np.r_[row_starts, len(target)]
@@ -624,15 +770,19 @@ def build_geometry_groups(
                 dst_box=upload_i32(dst_box),
                 starts=upload_i32(starts_level),
                 matrix_ids=upload_i32(matrix_ids),
+                octant_ids=upload_i32(octant_ids),
                 source_rows=upload_i32(
                     np.searchsorted(layout.source_boxes, source)
                 ),
                 matrices=cla.to_device(
                     q, np.ascontiguousarray(bank, dtype=np.float64)
                 ),
+                signs=cla.to_device(
+                    q, np.ascontiguousarray(signs, dtype=np.float64)
+                ),
             )
         )
-    return upload_i32(layout.gather), plans
+    return upload_i32(layout.gather), upload_i32(permutations), plans
 
 
 def apply_geometry_groups(wrangler, groups, strengths):
@@ -645,7 +795,7 @@ def apply_geometry_groups(wrangler, groups, strengths):
     if weights.dtype != np.float64 and weights.dtype.kind == "f":
         weights = weights.astype(np.float64, queue=queue)
 
-    gather, plans = groups
+    gather, permutations, plans = groups
     transform_kind, wg_size = resolve_transform_kind(queue, "auto")
 
     for plan in plans:
@@ -657,11 +807,14 @@ def apply_geometry_groups(wrangler, groups, strengths):
             result,
             weights,
             gather,
+            permutations,
             plan.dst_box,
             plan.starts,
             plan.matrix_ids,
+            plan.octant_ids,
             plan.source_rows,
             plan.matrices,
+            plan.signs,
         )
         wait_for = [e for a in arrays for e in a.events]
 
@@ -677,8 +830,11 @@ def apply_geometry_groups(wrangler, groups, strengths):
             gather=gather,
             dst_box=plan.dst_box,
             matrix_ids=Rows(plan.matrix_ids, offsets=plan.starts),
+            octant_ids=Rows(plan.octant_ids, offsets=plan.starts),
             source_rows=Rows(plan.source_rows, offsets=plan.starts),
             matrices=plan.matrices,
+            signs=plan.signs,
+            perms=permutations,
         )
         if compiled.last_event is not None:
             result.add_event(compiled.last_event)
