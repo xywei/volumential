@@ -41,7 +41,7 @@ from numbers import Real
 
 import numpy as np
 
-from volumential.wranglers.barycentric import _barycentric_interp_matrix
+from volumential.lagrange import evaluate_lagrange_basis_1d_all
 from volumential.wranglers.box_layout import _array_layout_cache_token
 
 
@@ -113,8 +113,8 @@ def _gauss_legendre(order: int):
 def _lagrange_basis_values(nodes, points):
     """``values[i, j]``: the Lagrange basis polynomial of ``nodes[j]`` at
     ``points[i]``, in the barycentric form of
-    :func:`volumential.wranglers.barycentric._barycentric_interp_matrix`."""
-    return _barycentric_interp_matrix(nodes, points)
+    :func:`volumential.lagrange.evaluate_lagrange_basis_1d_all`."""
+    return evaluate_lagrange_basis_1d_all(nodes, points).T
 
 
 @lru_cache(maxsize=32)

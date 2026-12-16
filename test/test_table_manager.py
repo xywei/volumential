@@ -308,14 +308,3 @@ def test_kernel_lookup_and_helpers(tmp_path):
     assert req.kernel.dim == 2
     with pytest.raises(ValueError, match="dim must be positive"):
         TableRequest.from_args(0, "Constant", 1)
-
-
-def test_removed_legacy_kwargs_fail_loudly(tmp_path):
-    db = tmp_path / "legacy.sqlite"
-    with NearFieldInteractionTableManager(str(db), progress_bar=False) as mgr:
-        with pytest.raises(TypeError, match="compute_method"):
-            mgr.get_table(2, "Laplace", 2, compute_method="DrosteSum")
-        with pytest.raises(TypeError, match="knl_func"):
-            mgr.get_table(2, "Laplace", 2, knl_func=lambda x, y: 1.0)
-        with pytest.raises(TypeError, match="DuffyBuildConfig"):
-            mgr.get_table(2, "Laplace", 2, radial_rule="tanh-sinh-fast")

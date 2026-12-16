@@ -869,27 +869,6 @@ class NearFieldInteractionTableManager:
         )
 
     @staticmethod
-    def _validate_request_kwargs(kwargs, where):
-        if kwargs.get("inverse_droste"):
-            raise ValueError(f"inverse_droste is unsupported ({where})")
-        for removed, msg in (
-            ("compute_method", "compute_method has been removed; DuffyRadial is always used"),
-            ("knl_func", "knl_func has been removed; pass sumpy_knl instead"),
-        ):
-            if removed in kwargs:
-                raise TypeError(f"{msg} ({where})")
-        removed_knobs = {
-            "radial_rule", "regular_quad_order", "radial_quad_order",
-            "deg_theta", "mp_dps", "auto_tune_orders", "auto_tune_samples",
-            "auto_tune_floor_factor", "auto_tune_candidates",
-        } & set(kwargs)
-        if removed_knobs:
-            raise TypeError(
-                "pass DuffyBuildConfig via build_config instead of top-level "
-                f"knobs {sorted(removed_knobs)} ({where})"
-            )
-
-    @staticmethod
     def _build_config_json(kwargs):
         cfg = kwargs.get("build_config")
         if cfg is None:
@@ -1130,7 +1109,6 @@ class NearFieldInteractionTableManager:
         """Fetch or build the table identified by *table_request*."""
         t0 = time.perf_counter()
         request_kwargs = dict(kwargs)
-        self._validate_request_kwargs(request_kwargs, "get_table_from_request")
         req = self._coerce_table_request(table_request)
         is_recomputed = False
 
@@ -1174,7 +1152,6 @@ class NearFieldInteractionTableManager:
     def load_saved_table_from_request(self, table_request, **kwargs):
         """Load an existing cached table identified by *table_request*."""
         request_kwargs = dict(kwargs)
-        self._validate_request_kwargs(request_kwargs, "load_saved_table_from_request")
         return self._load_saved_table_for_request(
             self._coerce_table_request(table_request), **request_kwargs
         )
@@ -1193,9 +1170,6 @@ class NearFieldInteractionTableManager:
     ):
         """Build and cache the table identified by *table_request*."""
         request_kwargs = dict(kwargs)
-        self._validate_request_kwargs(
-            request_kwargs, "compute_and_update_table_for_request"
-        )
         return self._compute_and_update_table_for_request(
             self._coerce_table_request(table_request),
             cl_ctx=cl_ctx,
@@ -1500,7 +1474,6 @@ class NearFieldInteractionTableManager:
         """
         if self._read_only:
             raise RuntimeError("register_external_table is not supported in read-only mode")
-        self._validate_request_kwargs(kwargs, "register_external_table")
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
 
         if not isinstance(table, NearFieldInteractionTable):

@@ -909,7 +909,7 @@ def run(config, output_dir):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import HelmholtzKernel
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -1021,7 +1021,7 @@ def run(config, output_dir):
             **wrangler_kwargs,
         )
     else:
-        from volumential.expansion_wrangler_fpnd import (
+        from volumential.wranglers import (
             FPNDFMMLibExpansionWrangler,
             FPNDFMMLibTreeIndependentDataForWrangler,
         )

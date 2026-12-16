@@ -46,9 +46,6 @@ benchmark = ["mpmath"]
 fmmlib = [
   "pyfmmlib @ git+https://github.com/inducer/pyfmmlib.git@c168359adbf20c2402829e85258c21a300446148",
 ]
-gmsh_support = [
-  "gmsh_interop @ git+https://github.com/inducer/gmsh_interop.git@0250c1eff69bf17b2d1e9b296163f2aef5cdbda5",
-]
 test = [
   "filelock",
   "gmsh_interop @ git+https://github.com/inducer/gmsh_interop.git@0250c1eff69bf17b2d1e9b296163f2aef5cdbda5",

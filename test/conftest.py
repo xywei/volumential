@@ -10,14 +10,10 @@ This module owns everything that the whole suite relies on:
   default ``pytest`` run reasonably short;
 * the ``slow`` marker, which labels (but does not skip) the handful of tests
   that dominate the wall clock, so that ``-m 'not slow'`` gives a quick run;
-* the xfail policy for OpenCL platforms that are known to crash;
+* the xfail policy for OpenCL platforms that are known to crash; and
 * the session-scoped ``table_2d_order1`` near-field table, which is expensive
-  enough that every test that needs it shares one build; and
-* the cleanup of stray table caches at the end of a session.
+  enough that every test that needs it shares one build.
 """
-
-import contextlib
-from pathlib import Path
 
 import pytest
 from filelock import FileLock
@@ -135,26 +131,11 @@ def pytest_collection_modifyitems(config, items) -> None:
             item.add_marker(pytest.mark.xfail(reason=xfail_reason, run=False))
 
 
-def _remove_quietly(path: Path) -> None:
-    """Delete `path` if it exists, ignoring every filesystem error."""
-    with contextlib.suppress(OSError):
-        path.unlink(missing_ok=True)
-
-
 @pytest.fixture(scope="session")
 def longrun(request):
     """Skip the requesting test unless ``--longrun`` was passed."""
     if not request.config.option.longrun:
         pytest.skip("needs --longrun option to run")
-
-
-@pytest.fixture(scope="session")
-def requires_pypvfmm(request):
-    """Skip the requesting test unless :mod:`pypvfmm` is importable."""
-    try:
-        import pypvfmm  # noqa: F401
-    except ImportError:
-        pytest.skip("needs pypvfmm to run")
 
 
 @pytest.fixture(scope="session")
@@ -241,19 +222,3 @@ def shared_table_cache(tmp_path_factory):
 def table_2d_order1(shared_table_cache):
     """A shared 2D order-1 Laplace near-field table."""
     return shared_table_cache(2, "Laplace", q_order=1)
-
-
-def pytest_sessionfinish(session, exitstatus) -> None:
-    """Remove the table caches a run may have left in the working directory.
-
-    Under ``pytest-xdist`` every worker finishes a session of its own, and
-    the workers share the working directory, so a worker that ran out of
-    tests early would delete caches the others were still using.  Only the
-    controller, or a run without workers, cleans up; the controller's session
-    ends after the last worker's.
-    """
-    if hasattr(session.config, "workerinput"):
-        return
-
-    for table_file in Path.cwd().glob("*.hdf5"):
-        _remove_quietly(table_file)

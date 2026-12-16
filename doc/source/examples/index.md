@@ -295,9 +295,6 @@ themselves are [`poisson2d_pytential_volumential.ipynb`][nb2d],
 [`poisson3d_volumential.ipynb`][nb3d] and
 [`helmholtz3d_volumential.ipynb`][nbh3d].
 
-`examples/convert_grid` is not an example program but a two-line gmsh script
-used to write a box mesh out as `box_grid.msh`.
-
 [laplace2d]: https://github.com/xywei/volumential/blob/main/examples/laplace2d.py
 [laplace3d]: https://github.com/xywei/volumential/blob/main/examples/laplace3d.py
 [poisson3d]: https://github.com/xywei/volumential/blob/main/examples/poisson3d.py

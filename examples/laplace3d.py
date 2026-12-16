@@ -30,12 +30,9 @@ from functools import partial
 
 import numpy as np
 
-import pymbolic as pmbl
 import pyopencl as cl
 import pyopencl.array  # noqa: F401
 from pytools.obj_array import new_1d as obj_array_1d
-
-from volumential.tools import ScalarFieldExpressionEvaluation as Eval
 
 
 logger = logging.getLogger(__name__)
@@ -82,17 +79,14 @@ def main():
     # a solution that is nearly zero at the boundary
     # exp(-40) = 4.25e-18
     alpha = 80
-    x = pmbl.var("x")
-    y = pmbl.var("y")
-    z = pmbl.var("z")
-    expp = pmbl.var("exp")
 
-    norm2 = x**2 + y**2 + z**2
-    source_expr = -(4 * alpha**2 * norm2 - 6 * alpha) * expp(-alpha * norm2)
-    solu_expr = expp(-alpha * norm2)
+    def eval_source(points):
+        norm2 = points[0] ** 2 + points[1] ** 2 + points[2] ** 2
+        return -(4 * alpha**2 * norm2 - 6 * alpha) * np.exp(-alpha * norm2)
 
-    logger.info("Source expr: " + str(source_expr))
-    logger.info("Solu expr: " + str(solu_expr))
+    def eval_solution(points):
+        norm2 = points[0] ** 2 + points[1] ** 2 + points[2] ** 2
+        return np.exp(-alpha * norm2)
 
     # bounding box
     a = -0.5
@@ -102,15 +96,9 @@ def main():
     ctx = cl.create_some_context()
     queue = cl.CommandQueue(ctx)
 
-    # logger.info("Summary of params: " + get_param_summary())
-    source_eval = Eval(dim, source_expr, [x, y, z])
-
     # {{{ generate quad points
 
     import volumential.meshgen as mg
-
-    # Show meshgen info
-    mg.greet()
 
     mesh = mg.MeshGen3D(q_order, n_levels, a, b, queue=queue)
     mesh.print_info()
@@ -130,7 +118,7 @@ def main():
 
     logger.info("discretizing source field")
     source_vals = cl.array.to_device(
-        queue, source_eval(queue, np.array([coords.get() for coords in q_points]))
+        queue, eval_source(np.array([coords.get() for coords in q_points]))
     )
 
     # particle_weigt = source_val * q_weight
@@ -207,7 +195,7 @@ def main():
     mpole_expn_class = expn_factory.get_multipole_expansion_class(knl)
 
     exclude_self = True
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -277,9 +265,8 @@ def main():
 
     # print(pot)
 
-    solu_eval = Eval(dim, solu_expr, [x, y, z])
     q_coord_host = np.array([coords.get() for coords in q_points])
-    exact_q = solu_eval(queue, q_coord_host)
+    exact_q = eval_solution(q_coord_host)
     approx_q = pot.get()
     q_abs_err = np.abs(exact_q - approx_q)
     q_rel_l2 = np.linalg.norm(exact_q - approx_q) / max(
@@ -288,9 +275,6 @@ def main():
     print("Quadrature-node max abs error =", np.max(q_abs_err))
     print("Quadrature-node relative L2 error =", q_rel_l2)
 
-    # x = q_points[0].get()
-    # y = q_points[1].get()
-    # z = q_points[2].get()
     test_x = np.array([0.0])
     test_y = np.array([0.0])
     test_z = np.array([0.0])
@@ -305,113 +289,13 @@ def main():
 
     from volumential.volume_fmm import interpolate_volume_potential
 
-    ze = solu_eval(queue, np.array([test_x, test_y, test_z]))
+    ze = eval_solution(np.array([test_x, test_y, test_z]))
     zs = interpolate_volume_potential(test_nodes, trav, wrangler, pot).get()
 
     print_error = True
     if print_error:
         err = np.max(np.abs(ze - zs))
         print("Error =", err)
-
-    # Boxtree
-    if 0:
-        import matplotlib.pyplot as plt
-
-        if dim == 2:
-            plt.plot(q_points[0].get(), q_points[1].get(), ".")
-
-        from boxtree.visualization import TreePlotter
-
-        plotter = TreePlotter(tree.get(queue=queue))
-        plotter.draw_tree(fill=False, edgecolor="black")
-        # plotter.draw_box_numbers()
-        plotter.set_bounding_box()
-        plt.gca().set_aspect("equal")
-
-        plt.draw()
-        plt.show()
-        # plt.savefig("tree.png")
-
-    # Direct p2p
-
-    if 0:
-        print("Performing P2P")
-        (pot_direct,) = drive_volume_fmm(
-            trav, wrangler, source_vals * q_weights, source_vals, direct_evaluation=True
-        )
-        zds = pot_direct.get()
-        zs = pot.get()
-
-        print("P2P-FMM diff =", np.max(np.abs(zs - zds)))
-
-        print("P2P Error =", np.max(np.abs(ze - zds)))
-
-    # Write vtk
-    if 0:
-        from meshmode.mesh.io import read_gmsh
-
-        mesh.generate_gmsh("box_grid.msh")
-        modemesh = read_gmsh("box_grid.msh", force_ambient_dim=None)
-        from meshmode.array_context import PyOpenCLArrayContext
-        from meshmode.discretization import Discretization
-        from meshmode.discretization.poly_element import (
-            LegendreGaussLobattoTensorProductGroupFactory,
-        )
-
-        actx = PyOpenCLArrayContext(queue)
-        box_discr = Discretization(
-            actx, modemesh, LegendreGaussLobattoTensorProductGroupFactory(q_order)
-        )
-
-        box_nodes_x = box_discr.nodes()[0].with_queue(queue).get()
-        box_nodes_y = box_discr.nodes()[1].with_queue(queue).get()
-        box_nodes_z = box_discr.nodes()[2].with_queue(queue).get()
-        box_nodes = obj_array_1d(
-            # get() first for CL compatibility issues
-            [
-                cl.array.to_device(queue, box_nodes_x),
-                cl.array.to_device(queue, box_nodes_y),
-                cl.array.to_device(queue, box_nodes_z),
-            ]
-        )
-
-        visual_order = 1
-        from meshmode.discretization.visualization import make_visualizer
-
-        vis = make_visualizer(queue, box_discr, visual_order)
-
-        from volumential.volume_fmm import interpolate_volume_potential
-
-        volume_potential = interpolate_volume_potential(box_nodes, trav, wrangler, pot)
-
-        # qx = q_points[0].get()
-        # qy = q_points[1].get()
-        # qz = q_points[2].get()
-        exact_solution = cl.array.to_device(
-            queue, solu_eval(queue, np.array([box_nodes_x, box_nodes_y, box_nodes_z]))
-        )
-
-        # clean up the mess
-        def clean_file(filename):
-            import os
-
-            try:
-                os.remove(filename)
-            except OSError:
-                pass
-
-        vtu_filename = "laplace3d.vtu"
-        clean_file(vtu_filename)
-        vis.write_vtk_file(
-            vtu_filename,
-            [
-                ("VolPot", volume_potential),
-                # ("SrcDensity", source_density),
-                ("ExactSol", exact_solution),
-                ("Error", volume_potential - exact_solution),
-            ],
-        )
-        print("Written file " + vtu_filename)
 
     # }}} End postprocess and plot
 

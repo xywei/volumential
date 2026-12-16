@@ -14,7 +14,7 @@ from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
 def _build_wrangler(queue, *, dim, kernel_type, q_order, nlevels, fmm_order, graded=False, helmholtz_k=2.0):
     from sumpy.kernel import HelmholtzKernel, LaplaceKernel
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDFMMLibExpansionWrangler,
         FPNDFMMLibTreeIndependentDataForWrangler,
     )

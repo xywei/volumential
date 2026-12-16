@@ -2,7 +2,6 @@
 """Compatibility, MRO, event-chaining, and timing guards for volumential.wranglers."""
 
 import inspect
-import sys
 from math import isnan
 from types import SimpleNamespace
 
@@ -13,46 +12,19 @@ import pytest
 from sumpy.fmm import SumpyTreeIndependentDataForWrangler
 from sumpy.kernel import LaplaceKernel
 
-import volumential.expansion_wrangler_fpnd as legacy
 import volumential.wranglers as wr
+import volumential.wranglers.box_layout as box_layout
 from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
 from volumential.list1 import NearFieldFromCSR
 from volumential.wranglers.timing import SumpyTimingFuture
 
 
-LEGACY_NAMES = (
-    "FPNDExpansionWrangler", "FPNDFMMLibExpansionWrangler", "FPNDFMMLibTreeIndependentDataForWrangler",
-    "FPNDSumpyExpansionWrangler", "FPNDSumpyTreeIndependentDataForWrangler", "FPNDTreeIndependentDataForWrangler",
-    "SumpyTimingFuture", "_ARITHMETIC_RECONSTRUCTION_KINDS", "_array_layout_cache_token",
-    "_barycentric_interp_matrix", "_build_arithmetic_orbit_reconstruction",
-    "_build_fast_scalar_arithmetic_orbit_reconstruction", "_build_scalar_arithmetic_orbit_reconstruction",
-    "_canonical_case_from_axis_descriptors", "_case_arithmetic_axis_descriptors",
-    "_compact_arithmetic_case_value_count", "_compute_box_local_ids",
-    "_derive_source_kernels_from_target_kernels", "_entry_has_odd_reconstruction_stabilizer",
-    "_evaluate_arithmetic_orbit_entry", "_evaluate_compact_arithmetic_orbit_entry",
-    "_extract_symmetry_source_direction", "_find_directional_source_derivative_kernel",
-    "_gauss_legendre_nodes_and_weights", "_kernel_axis_preserving_arithmetic_symmetry",
-    "_prepare_table_data_and_entry_map", "_queue_from_array_like", "_rank_multiset",
-    "_resolve_queue", "_table_data_fingerprint", "_target_kernels_include_source_derivatives",
-    "_validate_table_box_particle_layout", "_validate_table_box_particle_layout_cached",
-    "inverse_id_map", "level_to_rscale", "logger",
-)
-
-
-def test_legacy_shim_reexports_and_public_api():
+def test_wranglers_public_api():
     for name in wr.__all__:
         assert hasattr(wr, name)
-    for name in LEGACY_NAMES:
-        assert hasattr(legacy, name), f"{name} missing from shim"
-        if name == "logger":
-            continue
-        obj = getattr(legacy, name)
-        home = getattr(obj, "__module__", None)
-        if home and home.startswith("volumential.wranglers"):
-            assert getattr(sys.modules[home], name, None) is obj
 
-    assert issubclass(legacy.FPNDExpansionWrangler, legacy.FPNDSumpyExpansionWrangler)
-    assert issubclass(legacy.FPNDTreeIndependentDataForWrangler, legacy.FPNDSumpyTreeIndependentDataForWrangler)
+    assert issubclass(wr.FPNDExpansionWrangler, wr.FPNDSumpyExpansionWrangler)
+    assert issubclass(wr.FPNDTreeIndependentDataForWrangler, wr.FPNDSumpyTreeIndependentDataForWrangler)
     assert issubclass(wr.FPNDSumpyExpansionWrangler, wr.NearFieldPayloadCacheMixin)
     assert issubclass(wr.FPNDFMMLibExpansionWrangler, wr.NearFieldPayloadCacheMixin)
     assert issubclass(wr.FPNDFMMLibExpansionWrangler, wr.FMMLibBatchedStagesMixin)
@@ -74,11 +46,11 @@ def test_mro_ordering_and_no_mixin_collisions():
                 assert not others, f"{cls.__name__}.{name} collides with {others}"
 
 
-def test_patching_legacy_validator_and_fft_plan_hook(monkeypatch):
+def test_patching_box_layout_validator_and_fft_plan_hook(monkeypatch):
     calls = []
-    monkeypatch.setattr(legacy, "_validate_table_box_particle_layout", lambda q, t, tb, sb, nq: calls.append(int(nq)))
+    monkeypatch.setattr(box_layout, "_validate_table_box_particle_layout", lambda q, t, tb, sb, nq: calls.append(int(nq)))
     boxes = np.array([0, 1], dtype=np.int32)
-    legacy._validate_table_box_particle_layout_cached(None, object(), boxes, boxes, 16, None)
+    box_layout._validate_table_box_particle_layout_cached(None, object(), boxes, boxes, 16, None)
     assert calls == [16]
 
     assert wr.FPNDSumpyTreeIndependentDataForWrangler.opencl_fft_app is SumpyTreeIndependentDataForWrangler.opencl_fft_app

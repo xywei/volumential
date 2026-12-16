@@ -130,10 +130,8 @@ autodoc_default_options = {
     "members": True,
     "undoc-members": True,
     "show-inheritance": True,
-    # Document every object on the page of the module that defines it: a
-    # re-export shim such as ``volumential.expansion_wrangler_fpnd`` lists
-    # its names in ``__all__``, and without this they would be documented a
-    # second time there.
+    # Document every object on the page of the module that defines it, rather
+    # than duplicating re-exported names from ``__all__``.
     "ignore-module-all": True,
     # Module-level ``logger`` objects are an implementation detail.
     "exclude-members": "logger",
@@ -502,12 +500,6 @@ linkcheck_ignore = [
     # Spelled out rather than matched by host, so that the next Springer link
     # someone adds is still checked.
     r"https?://link\.springer\.com/10\.1007/BF00370482/?$",
-    # One OpenCL specification page, cited by ``volumential.symbolic``.  It
-    # answers a GitHub Actions runner with 403 (observed in the Documentation
-    # job on 2026-09-12) while resolving normally from a browser and from a
-    # developer machine.  Named exactly, so that another Khronos link is
-    # still checked.
-    r"https?://registry\.khronos\.org/OpenCL/sdk/1\.0/docs/man/xhtml/mathFunctions\.html$",
     # The sphinx-autobuild preview server, which exists only while a
     # contributor is running it.
     r"https?://(127\.0\.0\.1|localhost)(:\d+)?/?.*",

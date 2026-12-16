@@ -135,7 +135,7 @@ activating and both `uv sync` and `uv run` do the right thing.
 branches, as direct references (`name @ git+https://...@<commit>`), and
 `uv.lock` records the same commits: `arraycontext`, `boxtree`, `loopy`,
 `meshmode`, `modepy`, `pymbolic`, `pytential`, `pytools`, `sumpy`,
-`gmsh_interop` in the `test` and `gmsh_support` extras, and `pyfmmlib` in the
+`gmsh_interop` in the `test` extra, and `pyfmmlib` in the
 `fmmlib` extra, at the commit of its `v2026.1` tag. **`pyopencl` is not among
 them** — it resolves from PyPI, `2026.1.4` or later, and `uv.lock` pins a
 release (`2026.1.4`) rather than a commit, so that is the version an audit of

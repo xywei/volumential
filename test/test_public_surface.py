@@ -11,7 +11,6 @@ import pytest
 import volumential
 import volumential.version
 from volumential.nearfield_potential_table import NearFieldInteractionTable
-from volumential.singular_integral_2d import box_quad
 from volumential.table_manager import NearFieldInteractionTableManager
 
 
@@ -21,7 +20,6 @@ EXPECTED_TOP_LEVEL_NAMES = (
     "NearFieldInteractionTable",
     "NearFieldInteractionTableManager",
     "OPT_ENABLED",
-    "box_quad",
     "code_cache",
     "nearfield_potential_table",
     "set_caching_enabled",
@@ -45,7 +43,6 @@ def test_reexports_match_their_defining_modules():
         volumential.NearFieldInteractionTableManager
         is NearFieldInteractionTableManager
     )
-    assert volumential.box_quad is box_quad
 
 
 def test_version_metadata():

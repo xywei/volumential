@@ -36,11 +36,8 @@ from pathlib import Path
 
 import numpy as np
 
-import pymbolic as pmbl
 import pyopencl as cl
 import pyopencl.array  # noqa: F401
-
-from volumential.tools import ScalarFieldExpressionEvaluation as Eval
 
 
 logger = logging.getLogger(__name__)
@@ -76,11 +73,6 @@ def _to_obj_array(queue, arrays):
 
 
 def _build_manufactured_problem(dim):
-    x = pmbl.var("x")
-    y = pmbl.var("y")
-    z = pmbl.var("z")
-    expp = pmbl.var("exp")
-
     # The reference is the whole-space solution, while the volume potential
     # integrates f over the box only; the two differ by the potential of the
     # source outside the box. Keep that negligible: each center is at least
@@ -93,26 +85,23 @@ def _build_manufactured_problem(dim):
     alpha_2 = 240.0
     coeff_2 = -0.65
 
-    dx1 = x + 0.08
-    dy1 = y - 0.06
-    dz1 = z + 0.05
-    r1_sq = dx1**2 + dy1**2 + dz1**2
+    def eval_source(points):
+        x, y, z = points[0], points[1], points[2]
+        r1_sq = (x + 0.08) ** 2 + (y - 0.06) ** 2 + (z + 0.05) ** 2
+        r2_sq = (x - 0.09) ** 2 + (y + 0.07) ** 2 + (z - 0.08) ** 2
+        g1 = np.exp(-alpha_1 * r1_sq)
+        g2 = np.exp(-alpha_2 * r2_sq)
+        return (2 * dim * alpha_1 - 4 * alpha_1**2 * r1_sq) * g1 + coeff_2 * (
+            2 * dim * alpha_2 - 4 * alpha_2**2 * r2_sq
+        ) * g2
 
-    dx2 = x - 0.09
-    dy2 = y + 0.07
-    dz2 = z - 0.08
-    r2_sq = dx2**2 + dy2**2 + dz2**2
+    def eval_solution(points):
+        x, y, z = points[0], points[1], points[2]
+        r1_sq = (x + 0.08) ** 2 + (y - 0.06) ** 2 + (z + 0.05) ** 2
+        r2_sq = (x - 0.09) ** 2 + (y + 0.07) ** 2 + (z - 0.08) ** 2
+        return np.exp(-alpha_1 * r1_sq) + coeff_2 * np.exp(-alpha_2 * r2_sq)
 
-    g1 = expp(-alpha_1 * r1_sq)
-    g2 = expp(-alpha_2 * r2_sq)
-
-    solution_expr = g1 + coeff_2 * g2
-    source_expr = (2 * dim * alpha_1 - 4 * alpha_1**2 * r1_sq) * g1 + coeff_2 * (
-        2 * dim * alpha_2 - 4 * alpha_2**2 * r2_sq
-    ) * g2
-
-    variables = [x, y, z]
-    return source_expr, solution_expr, variables
+    return eval_source, eval_solution
 
 
 def _plane_coordinates(plane_name, line, level):
@@ -163,7 +152,7 @@ def _evaluate_plane(
 
     targets = _to_obj_array(queue, [flat_x, flat_y, flat_z])
     approx = interpolate_volume_potential(targets, trav, wrangler, potential).get()
-    exact = solution_eval(queue, np.array([flat_x, flat_y, flat_z]))
+    exact = solution_eval(np.array([flat_x, flat_y, flat_z]))
 
     approx = approx.reshape(xx.shape)
     exact = exact.reshape(xx.shape)
@@ -421,20 +410,14 @@ def main():
         volume_side_points,
     )
 
-    source_expr, solu_expr, variables = _build_manufactured_problem(dim)
-    logger.info("Source expr: %s", source_expr)
-    logger.info("Solu expr: %s", solu_expr)
+    source_eval, solu_eval = _build_manufactured_problem(dim)
 
     ctx = cl.create_some_context()
     queue = cl.CommandQueue(ctx)
 
-    source_eval = Eval(dim, source_expr, variables)
-    solu_eval = Eval(dim, solu_expr, variables)
-
     print("Generating quadrature mesh...")
     import volumential.meshgen as mg
 
-    mg.greet()
     mesh = mg.MeshGen3D(q_order, n_levels, a, b, queue=queue)
     mesh.print_info()
     q_points, q_weights, tree, trav = mg.build_geometry_info(
@@ -451,7 +434,7 @@ def main():
     logger.info("Discretizing source field")
     source_vals = cl.array.to_device(
         queue,
-        source_eval(queue, np.array([coords.get() for coords in q_points])),
+        source_eval(np.array([coords.get() for coords in q_points])),
     )
 
     print("Building near-field table...")
@@ -497,7 +480,7 @@ def main():
     print("Building expansion wrangler...")
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -558,7 +541,7 @@ def main():
     print(f"({len(q_weights_host) / max(elapsed, 1.0e-15):.6e} points per second)")
 
     q_coord_host = np.array([coords.get() for coords in q_points])
-    exact_q = solu_eval(queue, q_coord_host)
+    exact_q = solu_eval(q_coord_host)
     approx_q = pot.get()
     q_abs_err = np.abs(exact_q - approx_q)
     q_rel_l2 = np.linalg.norm(exact_q - approx_q) / max(
@@ -599,7 +582,7 @@ def main():
     line_diag = np.linspace(a, b, vis_side_points)
     diag_targets = _to_obj_array(queue, [line_diag, line_diag, line_diag])
     approx_diag = interpolate_volume_potential(diag_targets, trav, wrangler, pot).get()
-    exact_diag = solu_eval(queue, np.array([line_diag, line_diag, line_diag]))
+    exact_diag = solu_eval(np.array([line_diag, line_diag, line_diag]))
 
     volume_line = np.linspace(a, b, volume_side_points)
     vol_x, vol_y, vol_z = np.meshgrid(
@@ -608,7 +591,7 @@ def main():
     vol_targets = _to_obj_array(queue, [vol_x.ravel(), vol_y.ravel(), vol_z.ravel()])
     approx_volume = interpolate_volume_potential(vol_targets, trav, wrangler, pot).get()
     exact_volume = solu_eval(
-        queue, np.array([vol_x.ravel(), vol_y.ravel(), vol_z.ravel()])
+        np.array([vol_x.ravel(), vol_y.ravel(), vol_z.ravel()])
     )
     approx_volume = approx_volume.reshape(vol_x.shape)
     exact_volume = exact_volume.reshape(vol_x.shape)

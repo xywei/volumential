@@ -16,12 +16,10 @@ import pyopencl.array as cla
 
 
 def test_list1_and_box_layout_share_one_token_function():
-    import volumential.expansion_wrangler_fpnd as legacy
     from volumential import list1
     from volumential.wranglers import box_layout
 
     assert list1._array_layout_cache_token is box_layout._array_layout_cache_token
-    assert legacy._array_layout_cache_token is box_layout._array_layout_cache_token
 
 
 def test_token_names_the_buffer_and_the_queue_only_when_given(ctx_factory):

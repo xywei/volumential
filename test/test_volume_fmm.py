@@ -129,7 +129,7 @@ def _make_sumpy_wrangler(
 ):
     from sumpy.expansion import DefaultExpansionFactory
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -170,7 +170,6 @@ def _make_sumpy_wrangler(
 
 def test_barycentric_weights_and_interp_matrix():
     from volumential import lagrange
-    from volumential.expansion_wrangler_fpnd import _barycentric_interp_matrix
 
     nodes, weights = volume_fmm.compute_barycentric_lagrange_params(16)
     np.testing.assert_allclose(weights, lagrange.barycentric_lagrange_weights(nodes), rtol=0, atol=0)
@@ -179,10 +178,10 @@ def test_barycentric_weights_and_interp_matrix():
     np.testing.assert_array_equal(lagrange.evaluate_lagrange_basis_1d(nodes, 7, nodes, weights=weights), expected)
 
     src_nodes = 0.5 * (np.polynomial.legendre.leggauss(16)[0] + 1.0)
-    np.testing.assert_allclose(_barycentric_interp_matrix(src_nodes, src_nodes), np.eye(16), rtol=0, atol=0)
+    np.testing.assert_allclose(lagrange.evaluate_lagrange_basis_1d_all(src_nodes, src_nodes).T, np.eye(16), rtol=0, atol=0)
     near_pt = np.nextafter(src_nodes[7], src_nodes[8])
     ref_row = np.array([lagrange.evaluate_lagrange_basis_1d(src_nodes, i, near_pt) for i in range(16)])
-    np.testing.assert_allclose(_barycentric_interp_matrix(src_nodes, np.array([near_pt]))[0], ref_row, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(lagrange.evaluate_lagrange_basis_1d_all(src_nodes, np.array([near_pt])).T[0], ref_row, rtol=1e-14, atol=1e-14)
 
 
 def test_interpolation_target_coverage_guards(monkeypatch):
@@ -206,7 +205,7 @@ def test_interpolation_target_coverage_guards(monkeypatch):
 
 
 def test_validate_table_box_particle_layout_and_cache(monkeypatch):
-    import volumential.expansion_wrangler_fpnd as wmod
+    import volumential.wranglers.box_layout as wmod
 
     good_tree = SimpleNamespace(box_target_counts_nonchild=_FakeArray([16, 0, 16, 16]))
     wmod._validate_table_box_particle_layout(
@@ -389,8 +388,8 @@ def test_treebuilder_targets_none_sets_sources_are_targets(fp64_queue):
 def test_list1_scaling_policies_and_source_kernel_derivation():
     from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, HelmholtzKernel, LaplaceKernel
 
-    from volumential.expansion_wrangler_fpnd import _derive_source_kernels_from_target_kernels
     from volumential.list1 import NearFieldFromCSR
+    from volumential.wranglers.kernel_symmetry import _derive_source_kernels_from_target_kernels
 
     shapes1 = {"n_tables": 1, "n_q_points": 1, "n_cases": 1, "n_table_entries": 1}
     shapes3 = {**shapes1, "n_tables": 3}
@@ -561,32 +560,7 @@ def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch, noutput
 
 # }}}
 
-# {{{ Gmsh export & OpenCL timing
-
-
-@pytest.mark.skipif(mg.provider != "meshgen_boxtree", reason="Meshgen boxtree unavailable")
-def test_meshgen_boxtree_gmsh_export(fp64_queue, tmp_path):
-    # 3D uniform + 2D non-dyadic export
-    m3 = mg.MeshGen3D(degree=2, nlevels=1, a=-1.0, b=1.0, queue=fp64_queue)
-    f3 = tmp_path / "box3.msh"
-    m3.generate_gmsh(str(f3))
-    txt3 = f3.read_text(encoding="ascii")
-    assert "$MeshFormat" in txt3 and "$Nodes" in txt3 and "$Elements" in txt3
-
-    m2 = mg.MeshGen2D(degree=2, nlevels=2, a=0.1, b=0.9, queue=fp64_queue)
-    f2 = tmp_path / "box2.msh"
-    m2.generate_gmsh(str(f2))
-    lines = f2.read_text(encoding="ascii").splitlines()
-    lev = int(m2._leaf_levels()[0])
-    assert int(lines[lines.index("$Nodes") + 1]) == (2**lev + 1) ** 2
-    assert int(lines[lines.index("$Elements") + 1]) == (2**lev) ** 2
-
-    # Mixed levels rejected
-    for _ in range(3):
-        m2.update_mesh(np.arange(m2.n_active_cells(), dtype=float), 0.25, 0.0)
-    assert len(np.unique(m2._leaf_levels())) > 1
-    with pytest.raises(NotImplementedError, match="uniform-level box meshes"):
-        m2.generate_gmsh(str(tmp_path / "adaptive.msh"))
+# {{{ OpenCL timing
 
 
 @pytest.mark.parametrize("profiled", [False, True])
@@ -613,7 +587,6 @@ def test_sumpy_timing_command_and_marker_span(ctx_factory, profiled):
         assert np.isnan(span)
 
 
-@pytest.mark.skipif(mg.provider != "meshgen_boxtree", reason="Adaptive mesh unavailable")
 @pytest.mark.parametrize("profiled", [False, True])
 def test_volume_fmm_far_field_stage_timing(ctx_factory, shared_table_cache, profiled):
     from sumpy.kernel import LaplaceKernel
@@ -654,7 +627,6 @@ def test_volume_fmm_far_field_stage_timing(ctx_factory, shared_table_cache, prof
 # {{{ 2D Laplace adaptive / graded / direct-sum / calculus-patch accuracy
 
 
-@pytest.mark.skipif(mg.provider != "meshgen_boxtree", reason="Adaptive mesh unavailable")
 def test_volume_fmm_laplace_adaptive(fp64_queue, shared_table_cache):
     from sumpy.kernel import LaplaceKernel
 
@@ -688,7 +660,6 @@ def test_volume_fmm_laplace_adaptive(fp64_queue, shared_table_cache):
     assert np.isfinite(max_err) and max_err < 1e-3
 
 
-@pytest.mark.skipif(mg.provider != "meshgen_boxtree", reason="Adaptive mesh unavailable")
 @pytest.mark.parametrize(
     ("q_order", "fmm_order", "max_bound", "rel_l2_bound"),
     [(6, 15, 3e-6, 1e-6), (8, 25, 2.5e-9, 1e-9)],
@@ -738,7 +709,6 @@ def test_volume_fmm_laplace_graded_tree_matches_exact_solution(
     assert float(np.sqrt(np.sum(w * err**2) / np.sum(w * ref**2))) < pde_rel_bound
 
 
-@pytest.mark.skipif(mg.provider != "meshgen_boxtree", reason="Adaptive mesh unavailable")
 def test_volume_fmm_far_field_matches_direct_sum_with_leaf_colleagues(fp64_queue, shared_table_cache):
     from sumpy.kernel import LaplaceKernel
 
@@ -805,32 +775,28 @@ def test_volume_fmm_far_field_matches_direct_sum_with_leaf_colleagues(fp64_queue
     assert np.all(change[l4_pt == 0] == 0)
 
 
-@pytest.mark.skipif(mg.provider != "meshgen_boxtree", reason="Adaptive mesh unavailable")
 @pytest.mark.parametrize("bbox_radius", [1.0, 1.3])
 def test_volume_fmm_calculus_patch_matches_source_density(fp64_queue, shared_table_cache, bbox_radius):
     from sumpy.kernel import LaplaceKernel
     from sumpy.point_calculus import CalculusPatch
 
-    from volumential.geometry import BoundingBoxFactory, BoxFMMGeometryFactory
-
     ctx, queue, q_order = fp64_queue.context, fp64_queue, 4
-    geo = BoxFMMGeometryFactory(
-        ctx, dim=2, order=q_order, nlevels=5,
-        bbox_getter=BoundingBoxFactory(dim=2, center=np.zeros(2), radius=float(bbox_radius)),
-    )(queue)
+    r = float(bbox_radius)
+    mesh = mg.MeshGen2D(q_order, 5, a=-r, b=r, queue=queue)
+    nodes, weights, _, traversal = mg.build_geometry_info(ctx, queue, 2, q_order, mesh, a=-r, b=r)
     patch = CalculusPatch(center=[0.0, 0.0], h=0.36, order=7)
     ptgts = obj_array_1d([cl.array.to_device(queue, np.ascontiguousarray(c)) for c in (patch.x, patch.y)])
     rho_fn = lambda x, y: np.exp(0.3 * x - 0.2 * y) * np.cos(0.8 * x + 0.6 * y)  # noqa: E731
-    src = cl.array.to_device(queue, np.ascontiguousarray(rho_fn(geo.nodes[0].get(queue), geo.nodes[1].get(queue))))
+    src = cl.array.to_device(queue, np.ascontiguousarray(rho_fn(nodes[0].get(queue), nodes[1].get(queue))))
     from volumential.nearfield_potential_table import DuffyBuildConfig
 
     tbl = shared_table_cache(
         2, "Laplace", q_order, queue=queue,
         build_config=DuffyBuildConfig(regular_quad_order=max(8, 4 * q_order), radial_quad_order=max(21, 10 * q_order)),
     )
-    wr = _make_sumpy_wrangler(ctx, queue, geo.traversal, tbl, base_knl=LaplaceKernel(2), q_order=q_order, fmm_order=15, exclude_self=False)
-    (u_src,) = volume_fmm.drive_volume_fmm(geo.traversal, wr, src * geo.weights, src)
-    u_patch = volume_fmm.interpolate_volume_potential(ptgts, geo.traversal, wr, u_src).get(queue)
+    wr = _make_sumpy_wrangler(ctx, queue, traversal, tbl, base_knl=LaplaceKernel(2), q_order=q_order, fmm_order=15, exclude_self=False)
+    (u_src,) = volume_fmm.drive_volume_fmm(traversal, wr, src * weights, src)
+    u_patch = volume_fmm.interpolate_volume_potential(ptgts, traversal, wr, u_src).get(queue)
     rho_patch = rho_fn(patch.x, patch.y)
     assert float(np.linalg.norm(-patch.laplace(u_patch) - rho_patch) / np.linalg.norm(rho_patch)) < 5e-4
 

@@ -66,12 +66,10 @@ from pathlib import Path
 
 import numpy as np
 
-import pymbolic as pmbl
 import pyopencl as cl
 import pyopencl.array
 
 import volumential.meshgen as mg
-from volumential.tools import ScalarFieldExpressionEvaluation as Eval
 
 
 logger = logging.getLogger(__name__)
@@ -104,16 +102,25 @@ _GALLERY_SAVE_KWARGS = {
 
 
 def manufactured_solution():
-    """Return pymbolic expressions for ``f = -Laplacian(u)`` and ``u``."""
-    x, y, exp = pmbl.var("x"), pmbl.var("y"), pmbl.var("exp")
-    source_expr = 0
-    solution_expr = 0
-    for amplitude, alpha, (cx, cy) in GAUSSIANS:
-        r2 = (x - cx) ** 2 + (y - cy) ** 2
-        bump = amplitude * exp(-alpha * r2)
-        solution_expr = solution_expr + bump
-        source_expr = source_expr - (4 * alpha**2 * r2 - 4 * alpha) * bump
-    return source_expr, solution_expr, [x, y]
+    """Return ``(source_eval, solution_eval)`` callables for ``f = -Laplacian(u)`` and ``u``."""
+    def evaluate_source(_queue, points):
+        x, y = points[0], points[1]
+        out = np.zeros_like(x, dtype=np.float64)
+        for amplitude, alpha, (cx, cy) in GAUSSIANS:
+            r2 = (x - cx) ** 2 + (y - cy) ** 2
+            bump = amplitude * np.exp(-alpha * r2)
+            out -= (4 * alpha**2 * r2 - 4 * alpha) * bump
+        return out
+
+    def evaluate_solution(_queue, points):
+        x, y = points[0], points[1]
+        out = np.zeros_like(x, dtype=np.float64)
+        for amplitude, alpha, (cx, cy) in GAUSSIANS:
+            r2 = (x - cx) ** 2 + (y - cy) ** 2
+            out += amplitude * np.exp(-alpha * r2)
+        return out
+
+    return evaluate_source, evaluate_solution
 
 
 def resolution_indicator(queue, mesh, q_order, source_eval):
@@ -176,7 +183,7 @@ def build_adaptive_mesh(queue, q_order, max_leaves, source_eval):
 def solve(ctx, queue, mesh, *, q_order, m_order, nftable, tree_indep,
           source_eval, solution_eval, measure_fmm=False, target_extent_factor=0.):
     """Evaluate the volume potential on the quadrature nodes of *mesh*."""
-    from volumential.expansion_wrangler_fpnd import FPNDExpansionWrangler
+    from volumential.wranglers import FPNDExpansionWrangler
     from volumential.volume_fmm import drive_volume_fmm
 
     nodes = np.ascontiguousarray(mesh.get_q_points().T)
@@ -406,14 +413,12 @@ def main():
     ctx = cl.create_some_context()
     queue = cl.CommandQueue(ctx)
 
-    source_expr, solution_expr, variables = manufactured_solution()
-    source_eval = Eval(DIM, source_expr, variables)
-    solution_eval = Eval(DIM, solution_expr, variables)
+    source_eval, solution_eval = manufactured_solution()
 
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDTreeIndependentDataForWrangler,
     )
     from volumential.nearfield_potential_table import DuffyBuildConfig

@@ -39,7 +39,7 @@ except ImportError:
                 return out
 
 
-from volumential.expansion_wrangler_fpnd import (
+from volumential.wranglers import (
     FPNDFMMLibExpansionWrangler,
     FPNDSumpyExpansionWrangler,
 )

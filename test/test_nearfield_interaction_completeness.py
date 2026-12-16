@@ -116,7 +116,7 @@ def drive_test_completeness(ctx, queue, dim, q_order, table_dir):
     local_expn_class = partial(VolumeTaylorLocalExpansion, use_rscale=True)
     mpole_expn_class = partial(VolumeTaylorMultipoleExpansion, use_rscale=True)
 
-    from volumential.expansion_wrangler_fpnd import (
+    from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )

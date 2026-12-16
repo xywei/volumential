@@ -22,7 +22,7 @@ import numpy as np
 import loopy
 import pyopencl as cl
 
-from volumential.tools import KernelCacheWrapper
+from volumential.kernel_cache import KernelCacheWrapper
 from volumential.wranglers.box_layout import _array_layout_cache_token
 
 

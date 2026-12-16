@@ -9,7 +9,6 @@ and its 2D wrapper :func:`box_quad`.
 import functools
 from itertools import permutations, product
 
-import mpmath
 import numpy as np
 import scipy.integrate as spint
 import scipy.special as sps
@@ -64,6 +63,8 @@ def _mpmath_tanh_sinh_unit_rule(level, mp_dps):
     Returns read-only ``(nodes, weights)`` arrays ordered by the underlying
     trapezoidal parameter ``t``.
     """
+    import mpmath
+
     ctx = mpmath.mp.clone()
     ctx.dps = mp_dps
     ts = mpmath.calculus.quadrature.TanhSinh(ctx)
@@ -317,17 +318,11 @@ def box_quad(
     d,
     singular_point,
     args=(),
-    tol=1.49e-08,
-    rtol=1.49e-08,
-    maxiter=50,
-    vec_func=True,
-    miniter=1,
 ):
     """Compute a singular 2D integral over ``[a, b] x [c, d]``.
 
     Integrates *func* around *singular_point* using Duffy-transformed
-    tanh-sinh radial quadrature. Legacy adaptive keyword arguments (*tol*,
-    *rtol*, *maxiter*, *vec_func*, *miniter*) are accepted for compatibility.
+    tanh-sinh radial quadrature.
 
     :returns: ``(value, error_estimate)``.
     """

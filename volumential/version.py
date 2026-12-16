@@ -8,7 +8,6 @@ revision token that is mixed into generated-kernel cache keys so that cached
 
 # {{{ find install- or run-time git revision
 
-import os
 from hashlib import blake2b
 from pathlib import Path
 
@@ -31,14 +30,9 @@ def _fallback_kernel_revision() -> str:
         "volume_fmm.py",
         "list1.py",
         "nearfield_potential_table.py",
-        # Two re-export shims, kept for the installed layouts that still ship
-        # them.  Neither defines generated-kernel code any more, so on its own
-        # neither moves the token when that code changes; the implementation
-        # modules each shim now fronts are listed with it.
-        "expansion_wrangler_fpnd.py",
-        "tools.py",
         "kernel_cache.py",
-        "expression_eval.py",
+        "interpolation.py",
+        "dmk/loopy_kernels.py",
     ]
     # Sorted so the digest does not depend on directory iteration order.
     rel_paths += sorted(
@@ -66,10 +60,6 @@ def _resolve_git_revision() -> str | None:
     Kept for diagnostics only: :data:`KERNEL_VERSION` does not use it, since a
     commit that touches no kernel code must not invalidate the kernel cache.
     """
-    if os.environ.get("AKPYTHON_EXEC_FROM_WITHIN_WITHIN_SETUP_PY") is not None:
-        # We're just being exec'd by setup.py. We can't import anything.
-        return None
-
     # Generated `_git_rev.py` files can linger in local trees and become stale.
     # Always prefer a live git query; if unavailable, derive a content hash.
     from pytools import find_module_git_revision

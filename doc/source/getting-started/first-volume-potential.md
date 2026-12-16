@@ -88,21 +88,20 @@ host and device.
 ### 1. Describe the source
 
 ```python
-x, y, exp = pmbl.var("x"), pmbl.var("y"), pmbl.var("exp")
-norm2 = x**2 + y**2
-source_expr = -(4 * alpha**2 * norm2 - 4 * alpha) * exp(-alpha * norm2)
+def eval_source(points):
+    norm2 = points[0] ** 2 + points[1] ** 2
+    return -(4 * alpha**2 * norm2 - 4 * alpha) * np.exp(-alpha * norm2)
 ```
 
-This is the top-left panel of the figure: $f = -\Delta u$ as a symbolic
-expression, evaluated at the quadrature nodes in the next step.
+This is the top-left panel of the figure: $f = -\Delta u$ as a NumPy function,
+evaluated at the quadrature nodes in the next step.
 
 ### 2. Put quadrature nodes in boxes
 
 ```python
 mesh = mg.MeshGen2D(q_order, n_levels, -0.5, 0.5, queue=queue)
 nodes = np.ascontiguousarray(mesh.get_q_points().T)
-source_vals = cl.array.to_device(
-    queue, Eval(dim, source_expr, [x, y])(queue, nodes))
+source_vals = cl.array.to_device(queue, eval_source(nodes))
 ```
 
 `MeshGen2D` splits the square into $2^{\,n_\mathrm{levels} - 1}$ intervals per
@@ -195,34 +194,31 @@ up with the boxes of the tree in step 3.
 from functools import partial
 
 import numpy as np
-import pymbolic as pmbl
 import pyopencl as cl
 import pyopencl.array  # noqa: F401
 from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import LaplaceKernel
 
 import volumential.meshgen as mg
-from volumential.expansion_wrangler_fpnd import (
-    FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler)
 from volumential.nearfield_potential_table import DuffyBuildConfig
 from volumential.table_manager import NearFieldInteractionTableManager
-from volumential.tools import ScalarFieldExpressionEvaluation as Eval
 from volumential.volume_fmm import drive_volume_fmm
+from volumential.wranglers import (
+    FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler)
 
 dim, q_order, n_levels, m_order, alpha = 2, 9, 6, 20, 160
 ctx = cl.create_some_context()
 queue = cl.CommandQueue(ctx)
 
-# 1. The source density, as a symbolic expression evaluated on device.
-x, y, exp = pmbl.var("x"), pmbl.var("y"), pmbl.var("exp")
-norm2 = x**2 + y**2
-source_expr = -(4 * alpha**2 * norm2 - 4 * alpha) * exp(-alpha * norm2)
+# 1. The source density f = -Laplacian(u) for u = exp(-alpha |x|^2).
+def eval_source(points):
+    norm2 = points[0] ** 2 + points[1] ** 2
+    return -(4 * alpha**2 * norm2 - 4 * alpha) * np.exp(-alpha * norm2)
 
 # 2. A box mesh over [-1/2, 1/2]^2 and its volume quadrature nodes.
 mesh = mg.MeshGen2D(q_order, n_levels, -0.5, 0.5, queue=queue)
 nodes = np.ascontiguousarray(mesh.get_q_points().T)
-source_vals = cl.array.to_device(
-    queue, Eval(dim, source_expr, [x, y])(queue, nodes))
+source_vals = cl.array.to_device(queue, eval_source(nodes))
 
 # 3. The FMM tree, built from the mesh's boxes, and its traversal.
 _, q_weights, tree, trav = mg.build_geometry_info(
