@@ -1,7 +1,8 @@
 # Development Guide
 
 `pyproject.toml` + `uv.lock` are the source of truth for dependencies (Python
-3.12 is what CI tests; `requires-python` is `>=3.11`). For full installation,
+3.12 and 3.13 are supported via `requires-python = ">=3.12,<3.14"`; CI tests
+3.12). For full installation,
 OpenCL ICD discovery (Linux/macOS/NixOS), and `pyfmmlib` OpenMP verification,
 see [Installation](doc/source/getting-started/installation.md).
 

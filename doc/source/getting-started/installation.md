@@ -60,13 +60,8 @@ is also the recipe for any environment that produces evidence.
 
 ## Prerequisites
 
-- Python **3.12** — the version CI tests, and the only one exercised.
-  `requires-python` is `>=3.11` and nothing in Volumential itself needs 3.12.
-  `loopy` used to import `override` from the standard-library `typing` module,
-  which gained it only in 3.12, so `import loopy` failed outright under 3.11;
-  at the revision `uv.lock` pins that import now comes from
-  `typing_extensions`. Treat 3.11 as untested rather than as known-broken: no
-  job runs it.
+- Python **3.12** or **3.13** (`requires-python = ">=3.12,<3.14"`, matching
+  `loopty>=0.7.1`). Python 3.12 is the version CI tests.
 - An **OpenCL runtime**. [PoCL](https://portablecl.org/) is the default tested
   backend; a vendor ICD (CUDA, ROCm) works too.
 - **`uv`**.
