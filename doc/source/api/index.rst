@@ -138,7 +138,15 @@ Module map
     sweeps, and precomputed heat-semigroup asymptotic tail corrections for
     2D/3D Laplace and Yukawa.
 
-7. Layer-0 runtime utilities
+7. Pytential interoperability
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* :mod:`volumential.source` — first-class :mod:`pytential` volume-potential
+  source (:class:`~volumential.source.VolumePotentialSource`), optemplate
+  preprocessor (:class:`~volumential.source.VolumePotentialPreprocessor`), and
+  symbolic helper (:func:`~volumential.source.V`).
+
+8. Layer-0 runtime utilities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 * ``volumential._runtime`` — private Layer-0 OpenCL device/context/timing

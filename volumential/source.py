@@ -1,0 +1,1973 @@
+# SPDX-License-Identifier: MIT
+"""First-class :mod:`pytential` interoperability for volume potentials.
+
+Provides :class:`VolumePotentialSource`, a subclass of
+:class:`pytential.source.LayerPotentialSourceBase` backed by a vertex-free
+tensor-product :class:`meshmode.discretization.Discretization` over a
+Volumential :class:`~volumential.mesh.tree.BoxTree`, together with the
+symbolic volume-potential helper :func:`V` and the optemplate preprocessor
+:class:`VolumePotentialPreprocessor`.
+
+After ``import volumential``, users can mix :class:`VolumePotentialSource`
+and :class:`~pytential.qbx.QBXLayerPotentialSource` inside a single
+:class:`~pytential.collection.GeometryCollection`, compose standard
+:mod:`pytential` symbolic expressions (``sym.IntG``, ``sym.S``, ``sym.grad``,
+:func:`V`), bind them, and solve coupled volume-boundary integral equations with
+``BoundExpression.scipy_op`` and ``pytential.linalg.gmres.gmres``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import tempfile
+import warnings
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import partial
+from typing import TYPE_CHECKING, Any, override
+
+import numpy as np
+from arraycontext import PyOpenCLArrayContext, flatten, unflatten
+from arraycontext.impl.pyopencl.taggable_cl_array import to_tagged_cl_array
+from constantdict import constantdict
+
+import modepy as mp
+import pyopencl as cl
+import pyopencl.array as cla
+import pytential.symbolic.primitives as pp
+from meshmode.discretization import Discretization
+from meshmode.discretization.poly_element import (
+    GaussLegendreTensorProductElementGroup,
+    GaussLegendreTensorProductGroupFactory,
+)
+from meshmode.mesh import TensorProductElementGroup, make_mesh
+from pymbolic.geometric_algebra import componentwise
+from pytential.source import LayerPotentialSourceBase, evaluate_kernel_arguments
+from pytential.symbolic.mappers import IdentityMapper
+from pytools.obj_array import new_1d as obj_array_1d
+
+from volumential._runtime.device import to_device, to_host
+from volumential.mesh.interpolation import (
+    _compute_interpolation_lookup_tol,
+    interpolate_volume_potential,
+)
+from volumential.mesh.meshgen import MeshGenBase
+from volumential.mesh.tree import (
+    BoxTree,
+    QuadratureOnBoxTree,
+    _tree_of_boxes_from_leaf_keys,
+    build_particle_tree_from_box_tree,
+)
+from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
+
+
+if TYPE_CHECKING:
+    from pytential.collection import GeometryCollection
+    from pytential.symbolic.compiler import ComputePotential
+    from pytential.symbolic.execution import BoundExpression
+    from pytential.symbolic.primitives import IntG
+    from sumpy.kernel import Kernel
+
+
+logger = logging.getLogger(__name__)
+
+_SUPPORTED_BACKENDS = frozenset(
+    {"auto", "sumpy", "fmmlib", "flatiron", "dmk", "box_dmk", "pydmk"}
+)
+_AXIS_SUFFIXES = ("Dx", "Dy", "Dz")
+
+
+# {{{ Symbolic helper and optemplate preprocessor
+
+
+def V(  # noqa: N802
+    kernel: Kernel,
+    density: Any,
+    source: Any = None,
+    target: Any = None,
+    *,
+    qbx_forced_limit: Any = None,
+    kernel_arguments: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Symbolic volume potential operator wrapping ``pytential`` ``int_g_vec``.
+
+    Constructs a standard :mod:`pytential`
+    :class:`~pytential.symbolic.primitives.IntG`
+    expression with ``qbx_forced_limit=None`` by default (since volume potentials
+    have no one-sided jump across boundaries).  Supports scalar and vector
+    densities, target differentiation via ``sym.grad``, and arbitrary kernel
+    parameters passed via *kernel_arguments* or keyword arguments.
+
+    Parameters
+    ----------
+    kernel:
+        Free-space :class:`sumpy.kernel.Kernel` (e.g. ``LaplaceKernel(2)``,
+        ``HelmholtzKernel(2)``, ``YukawaKernel(3)``).
+    density:
+        Symbolic source density (scalar or object array of expressions).
+    source:
+        Optional source :class:`~pytential.symbolic.dof_desc.DOFDescriptor` or
+        geometry identifier in the
+        :class:`~pytential.collection.GeometryCollection`.
+    target:
+        Optional target :class:`~pytential.symbolic.dof_desc.DOFDescriptor` or
+        geometry identifier.
+    qbx_forced_limit:
+        Kept for compatibility with :mod:`pytential`; defaults to ``None`` and
+        is normalized to ``None`` by :class:`VolumePotentialPreprocessor`.
+    kernel_arguments:
+        Optional mapping of symbolic kernel arguments.
+    **kwargs:
+        Additional keyword arguments forwarded as symbolic kernel arguments
+        (for example ``k=sym.var("k")`` for Helmholtz).
+
+    Returns
+    -------
+    Any
+        Symbolic :class:`~pytential.symbolic.primitives.IntG` (or object array
+        thereof) representing the volume potential.
+    """
+    return pp.int_g_vec(
+        kernel,
+        density,
+        qbx_forced_limit=qbx_forced_limit,
+        source=source,
+        target=target,
+        kernel_arguments=kernel_arguments,
+        **kwargs,
+    )
+
+
+@dataclass(frozen=True)
+class VolumePotentialPreprocessor(IdentityMapper):
+    """Dedicated optemplate preprocessor for :class:`VolumePotentialSource`.
+
+    Rewrites only :class:`~pytential.symbolic.primitives.IntG` nodes whose
+    ``source.geometry`` equals ``geometry``, normalizing
+    ``qbx_forced_limit=None``.  Operators belonging to other sources in the
+    same :class:`~pytential.collection.GeometryCollection` (such as a
+    :class:`~pytential.qbx.QBXLayerPotentialSource`) are preserved verbatim,
+    while nested volume-potential densities inside them are still visited.
+    """
+
+    geometry: Hashable
+    places: GeometryCollection
+
+    @override
+    def map_int_g(self, expr: pp.IntG):
+        """Normalize *expr* for ``self.geometry``; otherwise recurse only."""
+        densities = tuple(self.rec(d) for d in expr.densities)
+        kernel_arguments = constantdict(
+            {
+                name: componentwise(self.rec_arith, arg_expr)
+                for name, arg_expr in expr.kernel_arguments.items()
+            }
+        )
+
+        if expr.source.geometry != self.geometry:
+            return replace(
+                expr,
+                densities=densities,
+                kernel_arguments=kernel_arguments,
+            )
+
+        return replace(
+            expr,
+            qbx_forced_limit=None,
+            densities=densities,
+            kernel_arguments=kernel_arguments,
+        )
+
+
+# }}}
+
+
+# {{{ BoxTree <-> meshmode Discretization geometry bridge
+
+
+def _local_axis_reversal_perm(dim: int, q_order: int) -> np.ndarray:
+    """Return the involution mapping ``modepy`` F-order DOFs to C-order DOFs."""
+    n_q = q_order**dim
+    grid = np.arange(n_q, dtype=np.int32).reshape((q_order,) * dim)
+    return np.ascontiguousarray(
+        np.transpose(grid, tuple(reversed(range(dim)))).ravel(),
+        dtype=np.int32,
+    )
+
+
+def _build_discretization_from_boxtree(
+    actx: PyOpenCLArrayContext,
+    boxtree: BoxTree,
+    q_order: int,
+) -> tuple[Discretization, np.ndarray, np.ndarray]:
+    """Build a vertex-free tensor-product :mod:`meshmode` discretization.
+
+    Returns ``(discr, dof_to_boxtree_perm, boxtree_to_dof_perm)`` where the
+    two permutation vectors convert flat :class:`~meshmode.dof_array.DOFArray`
+    entries (``modepy`` F-order per box) to and from Volumential's boxtree
+    C-order quadrature nodes.
+    """
+    tob = boxtree._tree
+    dim = int(tob.dimensions)
+    if dim not in (1, 2, 3):
+        raise ValueError(f"VolumePotentialSource supports 1 <= dim <= 3, got {dim}")
+    if q_order < 1:
+        raise ValueError(f"q_order must be >= 1, got {q_order}")
+
+    leaves = np.asarray(tob.leaf_boxes, dtype=np.int64)
+    n_leaves = int(leaves.size)
+    levels = np.asarray(tob.box_levels[leaves], dtype=np.int64)
+    centers = np.asarray(tob.box_centers[:, leaves], dtype=np.float64)
+    half_extents = (
+        0.5 * float(boxtree.root_extent) * np.exp2(-levels.astype(np.float64))
+    )
+
+    shape = mp.Hypercube(dim)
+    space = mp.space_for_shape(shape, 1)
+    unit_corners = mp.edge_clustered_nodes_for_space(space, shape)
+    corner_nodes = (
+        centers[:, :, None] + half_extents[None, :, None] * unit_corners[:, None, :]
+    ).astype(boxtree.coord_dtype, copy=False)
+
+    meg = TensorProductElementGroup.make_group(
+        order=1,
+        vertex_indices=None,
+        nodes=np.ascontiguousarray(corner_nodes),
+        dim=dim,
+    )
+    mesh = make_mesh(
+        vertices=None,
+        groups=[meg],
+        nodal_adjacency=False,
+        facial_adjacency_groups=False,
+        is_conforming=None,
+        skip_element_orientation_test=True,
+    )
+    discr = Discretization(
+        actx, mesh, GaussLegendreTensorProductGroupFactory(q_order - 1)
+    )
+
+    n_q = q_order**dim
+    local_perm = _local_axis_reversal_perm(dim, q_order)
+    dof_to_boxtree = np.ascontiguousarray(
+        (
+            np.arange(n_leaves, dtype=np.int32)[:, None] * n_q + local_perm[None, :]
+        ).ravel(),
+        dtype=np.int32,
+    )
+    return discr, dof_to_boxtree, dof_to_boxtree
+
+
+def _boxtree_and_perms_from_discretization(
+    actx: PyOpenCLArrayContext,
+    discr: Discretization,
+) -> tuple[BoxTree, int, np.ndarray, np.ndarray]:
+    """Reconstruct a :class:`~volumential.mesh.tree.BoxTree` and DOF maps."""
+    dim = int(discr.ambient_dim)
+    if discr.dim != dim:
+        raise ValueError(
+            "VolumePotentialSource.from_discretization requires a volume "
+            f"discretization (discr.dim == discr.ambient_dim), got dim={discr.dim}, "
+            f"ambient_dim={dim}"
+        )
+    if dim not in (1, 2, 3):
+        raise ValueError(f"VolumePotentialSource supports 1 <= dim <= 3, got {dim}")
+    if not discr.groups:
+        raise ValueError("discr has no element groups")
+
+    q_orders: set[int] = set()
+    el_mins_list: list[np.ndarray] = []
+    el_maxs_list: list[np.ndarray] = []
+    for grp in discr.groups:
+        if not isinstance(grp, GaussLegendreTensorProductElementGroup):
+            raise TypeError(
+                "VolumePotentialSource.from_discretization requires "
+                "GaussLegendreTensorProductElementGroup elements, got "
+                f"{type(grp).__name__}"
+            )
+        q_orders.add(int(grp.order) + 1)
+        meg_nodes = np.asarray(grp.mesh_el_group.nodes, dtype=np.float64)
+        el_mins_list.append(np.min(meg_nodes, axis=2))
+        el_maxs_list.append(np.max(meg_nodes, axis=2))
+
+    if len(q_orders) != 1:
+        raise ValueError(
+            "VolumePotentialSource.from_discretization requires a uniform "
+            f"quadrature order across groups, got {sorted(q_orders)}"
+        )
+    q_order = next(iter(q_orders))
+
+    el_mins = np.concatenate(el_mins_list, axis=1)
+    el_maxs = np.concatenate(el_maxs_list, axis=1)
+    el_extents = el_maxs - el_mins
+    n_elements = int(el_mins.shape[1])
+    if n_elements == 0:
+        raise ValueError("discr has no elements")
+
+    root_min = np.min(el_mins, axis=1)
+    root_max = np.max(el_maxs, axis=1)
+    root_spans = root_max - root_min
+    root_extent = float(np.max(root_spans))
+    if root_extent <= 0.0:
+        raise ValueError("discr has degenerate bounding box")
+    if not np.allclose(
+        root_spans, root_extent, rtol=1e-11, atol=1e-12 * root_extent
+    ):
+        raise ValueError(
+            "VolumePotentialSource.from_discretization requires a cubic "
+            f"(equal-extent) root domain, got spans {root_spans.tolist()}"
+        )
+
+    leaf_keys: list[tuple[int, tuple[int, ...]]] = []
+    key_to_el: dict[tuple[int, tuple[int, ...]], int] = {}
+    volume_sum = 0.0
+    for iel in range(n_elements):
+        ext = el_extents[:, iel]
+        h = float(np.mean(ext))
+        if h <= 0.0 or not np.allclose(
+            ext, h, rtol=1e-11, atol=1e-12 * root_extent
+        ):
+            raise ValueError(
+                f"element {iel} is not an axis-aligned hypercube: "
+                f"extents={ext.tolist()}"
+            )
+        level_f = math.log2(root_extent / h)
+        level = round(level_f)
+        if level < 0 or abs(level_f - level) > 1e-9:
+            raise ValueError(
+                f"element {iel} extent {h:g} is not a dyadic fraction of "
+                f"root_extent {root_extent:g}"
+            )
+        center = 0.5 * (el_mins[:, iel] + el_maxs[:, iel])
+        gidx_f = (center - root_min) / h - 0.5
+        gidx_r = np.rint(gidx_f)
+        if not np.allclose(gidx_f, gidx_r, atol=1e-8):
+            raise ValueError(
+                f"element {iel} center {center.tolist()} does not align with "
+                "a dyadic boxtree grid"
+            )
+        key = (int(level), tuple(int(v) for v in gidx_r.tolist()))
+        if key in key_to_el:
+            raise ValueError(f"duplicate dyadic box key {key} in discretization")
+        key_to_el[key] = iel
+        leaf_keys.append(key)
+        volume_sum += 2.0 ** (-dim * level)
+
+    if not math.isclose(volume_sum, 1.0, rel_tol=1e-10, abs_tol=1e-12):
+        raise ValueError(
+            "discr elements do not form a complete partition of the root box "
+            f"(covered fraction={volume_sum:.12g})"
+        )
+
+    boxtree = BoxTree()
+    boxtree.generate_uniform_boxtree(
+        actx.queue,
+        nlevels=1,
+        root_extent=root_extent,
+        root_vertex=root_min.astype(np.float64),
+    )
+    boxtree._tree = _tree_of_boxes_from_leaf_keys(boxtree._tree, leaf_keys)
+    boxtree._sync_device_views()
+
+    if boxtree.n_active_boxes != n_elements:
+        raise ValueError(
+            "discr elements are not 2:1 level-restricted: enforcing 2:1 balance "
+            f"changed leaf count from {n_elements} to {boxtree.n_active_boxes}"
+        )
+
+    tob = boxtree._tree
+    leaves = np.asarray(tob.leaf_boxes, dtype=np.int64)
+    levels = np.asarray(tob.box_levels[leaves], dtype=np.int64)
+    centers = np.asarray(tob.box_centers[:, leaves], dtype=np.float64)
+    extents = root_extent * np.exp2(-levels.astype(np.float64))
+
+    leaf_to_el = np.empty(n_elements, dtype=np.int32)
+    for l_idx in range(n_elements):
+        lv = int(levels[l_idx])
+        gidx = tuple(
+            int(v)
+            for v in np.rint(
+                (centers[:, l_idx] - root_min) / extents[l_idx] - 0.5
+            ).tolist()
+        )
+        key = (lv, gidx)
+        if key not in key_to_el:
+            raise ValueError(
+                f"reconstructed boxtree leaf {key} not present in discretization"
+            )
+        leaf_to_el[l_idx] = key_to_el[key]
+
+    n_q = q_order**dim
+    local_perm = _local_axis_reversal_perm(dim, q_order)
+    dof_to_boxtree = np.ascontiguousarray(
+        (leaf_to_el[:, None] * n_q + local_perm[None, :]).ravel(),
+        dtype=np.int32,
+    )
+
+    quad = QuadratureOnBoxTree(
+        boxtree, mp.LegendreGaussQuadrature(q_order - 1, force_dim_axis=True)
+    )
+    q_points_host = quad.get_q_points_host()
+    discr_nodes_flat = np.stack(
+        [
+            actx.to_numpy(flatten(coord, actx, leaf_class=None))
+            for coord in discr.nodes()
+        ],
+        axis=-1,
+    )
+    max_diff = float(
+        np.max(np.abs(discr_nodes_flat[dof_to_boxtree] - q_points_host))
+    )
+    if max_diff > 1e-11 * max(1.0, root_extent):
+        # Fallback for elements with non-standard local axis orientation:
+        # match each box's local DOFs by coordinate proximity.
+        dof_to_boxtree = np.empty(n_elements * n_q, dtype=np.int32)
+        for l_idx in range(n_elements):
+            iel = int(leaf_to_el[l_idx])
+            src_slice = discr_nodes_flat[iel * n_q : (iel + 1) * n_q]
+            ref_slice = q_points_host[l_idx * n_q : (l_idx + 1) * n_q]
+            dists = np.linalg.norm(
+                ref_slice[:, None, :] - src_slice[None, :, :], axis=-1
+            )
+            matched = np.argmin(dists, axis=1)
+            if (
+                len(np.unique(matched)) != n_q
+                or float(np.max(np.min(dists, axis=1)))
+                > 1e-11 * max(1.0, root_extent)
+            ):
+                raise ValueError(
+                    "discr Gauss-Legendre nodes do not coincide with boxtree "
+                    f"quadrature nodes on element {iel}"
+                )
+            dof_to_boxtree[l_idx * n_q : (l_idx + 1) * n_q] = (
+                iel * n_q + matched.astype(np.int32)
+            )
+
+    boxtree_to_dof = np.empty_like(dof_to_boxtree)
+    boxtree_to_dof[dof_to_boxtree] = np.arange(len(dof_to_boxtree), dtype=np.int32)
+    return boxtree, q_order, dof_to_boxtree, np.ascontiguousarray(boxtree_to_dof)
+
+
+# }}}
+
+
+# {{{ Kernel classification helpers
+
+
+def _scalar_kernel_arg_value(val: Any) -> Any:
+    """Convert a scalar array/number kernel argument to a Python scalar."""
+    if isinstance(val, cla.Array):
+        arr = val.get()
+        return arr.item() if arr.ndim == 0 or arr.size == 1 else arr
+    if isinstance(val, np.ndarray):
+        return val.item() if val.ndim == 0 or val.size == 1 else val
+    return val
+
+
+def _freeze_cache_key_value(val: Any) -> Hashable:
+    """Return a hashable representation of a scalar or tuple kernel argument."""
+    scalar = _scalar_kernel_arg_value(val)
+    if isinstance(scalar, (int, float, complex, str, bytes, bool, type(None))):
+        return scalar
+    if isinstance(scalar, np.generic):
+        return scalar.item()
+    return (type(scalar).__name__, id(scalar))
+
+
+def _classify_sumpy_kernel(
+    knl: Kernel,
+) -> tuple[str, int, str | None]:
+    """Return ``(family, dim, deriv_tag)`` for a supported :mod:`sumpy` kernel.
+
+    ``deriv_tag`` is ``None`` for undifferentiated kernels, ``"Dx"``/``"Dy"``/
+    ``"Dz"`` for first-order target derivatives, or ``"SrcDx"``/``"SrcDy"``/
+    ``"SrcDz"`` for first-order source derivatives.
+    """
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        BiharmonicKernel,
+        HelmholtzKernel,
+        LaplaceKernel,
+        YukawaKernel,
+    )
+
+    deriv_tag: str | None = None
+    inner = knl
+    if isinstance(inner, AxisTargetDerivative):
+        deriv_tag = _AXIS_SUFFIXES[int(inner.axis)]
+        inner = inner.inner_kernel
+    elif isinstance(inner, AxisSourceDerivative):
+        deriv_tag = f"Src{_AXIS_SUFFIXES[int(inner.axis)]}"
+        inner = inner.inner_kernel
+
+    if isinstance(inner, LaplaceKernel):
+        return "Laplace", int(inner.dim), deriv_tag
+    if isinstance(inner, HelmholtzKernel):
+        return "Helmholtz", int(inner.dim), deriv_tag
+    if isinstance(inner, YukawaKernel):
+        return "Yukawa", int(inner.dim), deriv_tag
+    if isinstance(inner, BiharmonicKernel):
+        return "Biharmonic", int(inner.dim), deriv_tag
+    raise ValueError(
+        f"Unsupported sumpy kernel {knl!r} for automatic Volumential table lookup; "
+        "supply near_field_table explicitly or use a Laplace/Helmholtz/Yukawa/"
+        "Biharmonic kernel."
+    )
+
+
+def _to_dmk_kernel(
+    knl: Kernel,
+    kernel_args: Mapping[str, Any],
+):
+    """Convert an undifferentiated :mod:`sumpy` kernel to a DMK kernel."""
+    from sumpy.kernel import HelmholtzKernel, LaplaceKernel, YukawaKernel
+
+    from volumential.dmk.kernels import (
+        HelmholtzDMKKernel,
+        LaplaceDMKKernel,
+        YukawaDMKKernel,
+    )
+
+    if isinstance(knl, LaplaceKernel):
+        return LaplaceDMKKernel(int(knl.dim))
+    if isinstance(knl, HelmholtzKernel):
+        k_val = _scalar_kernel_arg_value(kernel_args[knl.helmholtz_k_name])
+        return HelmholtzDMKKernel(int(knl.dim), k=complex(k_val))
+    if isinstance(knl, YukawaKernel):
+        lam_val = _scalar_kernel_arg_value(kernel_args[knl.yukawa_lambda_name])
+        return YukawaDMKKernel(int(knl.dim), lam=float(np.real(lam_val)))
+    raise ValueError(
+        f"DMK backend supports scalar Laplace, Helmholtz, and Yukawa kernels "
+        f"(got {knl!r})."
+    )
+
+
+# }}}
+
+
+# {{{ Cached target routing metadata
+
+
+@dataclass(frozen=True)
+class _TargetRoutingEntry:
+    """Cached classification and AreaQuery data for a non-self target geometry."""
+
+    n_targets: int
+    in_box_indices: np.ndarray
+    out_box_indices: np.ndarray
+    in_box_coords_dev: Any
+    out_box_coords_dev: Any
+    area_starts_dev: Any
+    area_lists_dev: Any
+    near_boundary_out_box: bool
+    min_out_dist: float
+
+
+# }}}
+
+
+# {{{ VolumePotentialSource
+
+
+class VolumePotentialSource(LayerPotentialSourceBase):
+    """First-class :mod:`pytential` potential source for Volumential box meshes.
+
+    Subclasses :class:`pytential.source.LayerPotentialSourceBase` and exposes a
+    vertex-free tensor-product :class:`meshmode.discretization.Discretization`
+    as ``density_discr`` whose Gauss-Legendre nodes coincide with the
+    underlying :class:`~volumential.mesh.tree.BoxTree` quadrature points up to
+    an exact local axis-reversal permutation (:meth:`boxtree_from_dof` /
+    :meth:`dof_from_boxtree`).
+
+    Parameters
+    ----------
+    actx:
+        :class:`~arraycontext.PyOpenCLArrayContext` owning the OpenCL queue.
+    boxtree:
+        Uniform or 2:1-balanced adaptive :class:`~volumential.mesh.tree.BoxTree`.
+    q_order:
+        Number of 1D Gauss-Legendre quadrature nodes per box axis (``>= 1``).
+    backend:
+        Volume evaluator backend: ``"auto"`` (default), ``"sumpy"``,
+        ``"fmmlib"``, ``"flatiron"``, ``"dmk"``, ``"box_dmk"``, or ``"pydmk"``.
+    fmm_level_to_order:
+        Optional callable ``(kernel, kernel_args, tree, level) -> int``
+        controlling the multipole/local expansion order for FMM backends.
+    fmm_order:
+        Optional constant integer FMM expansion order (mutually exclusive with
+        *fmm_level_to_order*).
+    pde_conforming:
+        Optional PDE-conforming leaf acceleration setting forwarded to Sumpy /
+        FMMLib wranglers (``None`` defaults to ``"auto"``).
+    table_manager:
+        Optional :class:`~volumential.tables.cache.NearFieldInteractionTableManager`
+        used to fetch or cache near-field interaction tables.
+    near_field_table:
+        Optional prebuilt
+        :class:`~volumential.tables.table.NearFieldInteractionTable`
+        (or list / dict thereof) bypassing automatic table resolution.
+    table_cache_path:
+        Optional SQLite cache path used when *table_manager* is not provided.
+    build_config:
+        Optional :class:`~volumential.tables.table.DuffyBuildConfig` for
+        on-demand near-field table assembly.
+    dmk_eps:
+        Target accuracy tolerance for ``"dmk"``, ``"box_dmk"``, and ``"pydmk"``
+        backends (default ``1e-9``).
+    extra_kwargs:
+        Optional dictionary of extra backend-specific keyword arguments.
+    """
+
+    def __init__(
+        self,
+        actx: PyOpenCLArrayContext,
+        boxtree: BoxTree,
+        q_order: int,
+        *,
+        backend: str = "auto",
+        fmm_level_to_order: Callable[..., int] | None = None,
+        fmm_order: int | None = None,
+        pde_conforming: Any = None,
+        table_manager: NearFieldInteractionTableManager | None = None,
+        near_field_table: Any = None,
+        table_cache_path: str | os.PathLike[str] | None = None,
+        build_config: DuffyBuildConfig | None = None,
+        dmk_eps: float = 1e-9,
+        extra_kwargs: Mapping[str, Any] | None = None,
+        _discr: Discretization | None = None,
+        _dof_to_boxtree: np.ndarray | None = None,
+        _boxtree_to_dof: np.ndarray | None = None,
+    ) -> None:
+        if backend not in _SUPPORTED_BACKENDS:
+            raise ValueError(
+                f"Unknown backend {backend!r}; expected one of "
+                f"{sorted(_SUPPORTED_BACKENDS)}"
+            )
+        if fmm_order is not None and fmm_level_to_order is not None:
+            raise TypeError(
+                "may not specify both fmm_order and fmm_level_to_order"
+            )
+        if q_order < 1:
+            raise ValueError(f"q_order must be >= 1, got {q_order}")
+
+        self._actx = actx
+        self._boxtree = boxtree
+        self._q_order = int(q_order)
+        self._backend = backend
+        self._fmm_order = fmm_order
+        if fmm_level_to_order is not None:
+            self._fmm_level_to_order = fmm_level_to_order
+        elif fmm_order is not None:
+            order_int = int(fmm_order)
+            self._fmm_level_to_order = (
+                lambda kernel, kernel_args, tree, level, _o=order_int: _o
+            )
+        else:
+            default_order = min(16, max(10, 2 * self._q_order + 4))
+            self._fmm_level_to_order = (
+                lambda kernel, kernel_args, tree, level, _o=default_order: _o
+            )
+
+        self._pde_conforming = pde_conforming
+        self._table_manager = table_manager
+        self._near_field_table = near_field_table
+        self._table_cache_path = (
+            os.fspath(table_cache_path) if table_cache_path is not None else None
+        )
+        self._build_config = build_config
+        self._dmk_eps = float(dmk_eps)
+        self._extra_kwargs: dict[str, Any] = (
+            dict(extra_kwargs) if extra_kwargs is not None else {}
+        )
+
+        if _discr is None:
+            discr, dof_to_boxtree, boxtree_to_dof = (
+                _build_discretization_from_boxtree(actx, boxtree, self._q_order)
+            )
+        else:
+            assert _dof_to_boxtree is not None and _boxtree_to_dof is not None
+            discr = _discr
+            dof_to_boxtree = np.ascontiguousarray(_dof_to_boxtree, dtype=np.int32)
+            boxtree_to_dof = np.ascontiguousarray(_boxtree_to_dof, dtype=np.int32)
+
+        super().__init__(discr)
+
+        self._dof_to_boxtree_host = dof_to_boxtree
+        self._boxtree_to_dof_host = boxtree_to_dof
+        self._dof_to_boxtree_dev = cla.to_device(actx.queue, dof_to_boxtree)
+        self._boxtree_to_dof_dev = cla.to_device(actx.queue, boxtree_to_dof)
+
+        quad_formula = mp.LegendreGaussQuadrature(
+            self._q_order - 1, force_dim_axis=True
+        )
+        self._quadrature = QuadratureOnBoxTree(boxtree, quad_formula)
+        self._q_points_host = self._quadrature.get_q_points_host()
+        self._q_weights_host = self._quadrature.get_q_weights_host()
+        self._q_points_dev = obj_array_1d(
+            [
+                cla.to_device(
+                    actx.queue, np.ascontiguousarray(self._q_points_host[:, ax])
+                )
+                for ax in range(self.ambient_dim)
+            ]
+        )
+        self._q_weights_dev = cla.to_device(
+            actx.queue, np.ascontiguousarray(self._q_weights_host)
+        )
+
+        self._tree: Any = None
+        self._traversal: Any = None
+        self._table_cache: dict[tuple[Any, ...], Any] = {}
+        self._solver_cache: dict[tuple[Any, ...], Any] = {}
+        self._target_routing_cache: dict[tuple[Any, ...], _TargetRoutingEntry] = {}
+
+    # {{{ Classmethod constructors
+
+    @classmethod
+    def from_box(
+        cls,
+        actx: PyOpenCLArrayContext,
+        q_order: int,
+        nlevels: int,
+        bbox: Sequence[tuple[float, float]] | None = None,
+        *,
+        dim: int | None = None,
+        **kwargs: Any,
+    ) -> VolumePotentialSource:
+        """Create a uniform :class:`VolumePotentialSource` over an axis-aligned box.
+
+        Parameters
+        ----------
+        actx:
+            :class:`~arraycontext.PyOpenCLArrayContext` owning the OpenCL queue.
+        q_order:
+            1D Gauss-Legendre quadrature order per axis.
+        nlevels:
+            Number of uniform refinement levels (``nlevels=1`` is a single root
+            box; ``nlevels=L`` yields :math:`2^{d(L-1)}` leaf boxes).
+        bbox:
+            Optional sequence of ``(low, high)`` bounds per axis.  Defaults to
+            ``((-0.5, 0.5),) * dim`` with ``dim=2`` if omitted.
+        dim:
+            Optional spatial dimension when *bbox* is omitted.
+        **kwargs:
+            Forwarded to :meth:`VolumePotentialSource.__init__`.
+        """
+        if bbox is None:
+            d = 2 if dim is None else int(dim)
+            bbox_seq = tuple((-0.5, 0.5) for _ in range(d))
+        else:
+            bbox_seq = tuple((float(lo), float(hi)) for lo, hi in bbox)
+            if dim is not None and int(dim) != len(bbox_seq):
+                raise ValueError(
+                    f"dim={dim} does not match len(bbox)={len(bbox_seq)}"
+                )
+
+        lows = np.array([lo for lo, _ in bbox_seq], dtype=np.float64)
+        highs = np.array([hi for _, hi in bbox_seq], dtype=np.float64)
+        spans = highs - lows
+        if np.any(spans <= 0.0):
+            raise ValueError(f"bbox must have positive extents, got {bbox_seq!r}")
+        root_extent = float(np.max(spans))
+        if not np.allclose(
+            spans, root_extent, rtol=1e-11, atol=1e-12 * root_extent
+        ):
+            raise ValueError(
+                "VolumePotentialSource.from_box requires equal extents along all "
+                f"axes, got spans {spans.tolist()}"
+            )
+
+        boxtree = BoxTree()
+        boxtree.generate_uniform_boxtree(
+            actx.queue,
+            nlevels=int(nlevels),
+            root_extent=root_extent,
+            root_vertex=lows,
+        )
+        return cls(actx, boxtree, q_order, **kwargs)
+
+    @classmethod
+    def from_meshgen(
+        cls,
+        actx: PyOpenCLArrayContext,
+        mesh: MeshGenBase,
+        **kwargs: Any,
+    ) -> VolumePotentialSource:
+        """Wrap an existing :class:`~volumential.mesh.meshgen.MeshGen2D` or
+        :class:`~volumential.mesh.meshgen.MeshGen3D` instance.
+        """
+        if not isinstance(mesh, MeshGenBase):
+            raise TypeError(
+                f"expected MeshGenBase instance, got {type(mesh).__name__}"
+            )
+        return cls(actx, mesh.boxtree, mesh.degree, **kwargs)
+
+    @classmethod
+    def from_boxtree(
+        cls,
+        actx: PyOpenCLArrayContext,
+        boxtree: BoxTree,
+        q_order: int,
+        **kwargs: Any,
+    ) -> VolumePotentialSource:
+        """Wrap an existing uniform or adaptive
+        :class:`~volumential.mesh.tree.BoxTree`.
+        """
+        if not isinstance(boxtree, BoxTree):
+            raise TypeError(
+                f"expected BoxTree instance, got {type(boxtree).__name__}"
+            )
+        return cls(actx, boxtree, q_order, **kwargs)
+
+    @classmethod
+    def from_discretization(
+        cls,
+        actx: PyOpenCLArrayContext,
+        discr: Discretization,
+        **kwargs: Any,
+    ) -> VolumePotentialSource:
+        """Wrap an existing tensor-product Gauss-Legendre
+        :class:`~meshmode.discretization.Discretization`.
+        """
+        if not isinstance(discr, Discretization):
+            raise TypeError(
+                f"expected Discretization instance, got {type(discr).__name__}"
+            )
+        boxtree, q_order, dof_to_boxtree, boxtree_to_dof = (
+            _boxtree_and_perms_from_discretization(actx, discr)
+        )
+        return cls(
+            actx,
+            boxtree,
+            q_order,
+            _discr=discr,
+            _dof_to_boxtree=dof_to_boxtree,
+            _boxtree_to_dof=boxtree_to_dof,
+            **kwargs,
+        )
+
+    # }}}
+
+    # {{{ Properties and copy
+
+    @property
+    def boxtree(self) -> BoxTree:
+        """Underlying Volumential :class:`~volumential.mesh.tree.BoxTree`."""
+        return self._boxtree
+
+    @property
+    def q_order(self) -> int:
+        """Number of 1D Gauss-Legendre quadrature nodes per box axis."""
+        return self._q_order
+
+    @property
+    def backend(self) -> str:
+        """Selected volume evaluator backend name."""
+        return self._backend
+
+    @property
+    def fmm_level_to_order(self) -> Callable[..., int]:
+        """Callable returning the FMM expansion order at each tree level."""
+        return self._fmm_level_to_order
+
+    @property
+    def pde_conforming(self) -> Any:
+        """PDE-conforming leaf acceleration setting (``None`` means ``"auto"``)."""
+        return self._pde_conforming
+
+    @property
+    def table_manager(self) -> NearFieldInteractionTableManager:
+        """SQLite near-field interaction table manager."""
+        if self._table_manager is None:
+            cache_path = self._table_cache_path
+            if cache_path is None:
+                root_tag = f"{float(self._boxtree.root_extent):.12g}".replace(
+                    ".", "p"
+                )
+                cache_path = os.path.join(
+                    tempfile.gettempdir(),
+                    f"volumential_source_nft_re{root_tag}.sqlite",
+                )
+            self._table_manager = NearFieldInteractionTableManager(
+                cache_path,
+                root_extent=float(self._boxtree.root_extent),
+                dtype=self.real_dtype,
+                queue=self._actx.queue,
+            )
+        return self._table_manager
+
+    @property
+    def extra_kwargs(self) -> dict[str, Any]:
+        """Extra backend-specific keyword arguments."""
+        return dict(self._extra_kwargs)
+
+    @property
+    def q_points(self) -> Any:
+        """Boxtree quadrature nodes on device as a ``(dim,)`` object array."""
+        return self._q_points_dev
+
+    @property
+    def q_weights(self) -> cla.Array:
+        """Boxtree quadrature weights on device in boxtree user order."""
+        return self._q_weights_dev
+
+    def _ensure_tree_and_traversal(self) -> tuple[Any, Any]:
+        """Lazily build and cache the :mod:`boxtree` particle tree and traversal."""
+        if self._tree is None or self._traversal is None:
+            from boxtree.array_context import (
+                PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
+            )
+            from boxtree.traversal import FMMTraversalBuilder
+
+            bt_actx = BoxtreePyOpenCLArrayContext(self._actx.queue)
+            tree = build_particle_tree_from_box_tree(
+                bt_actx, self._boxtree, self._q_points_host
+            )
+            trav, _ = FMMTraversalBuilder(bt_actx)(bt_actx, tree)
+            self._tree = tree
+            self._traversal = trav
+        return self._tree, self._traversal
+
+    @property
+    def tree(self) -> Any:
+        """Particle :class:`boxtree.Tree` whose leaves match :attr:`boxtree`."""
+        tree, _ = self._ensure_tree_and_traversal()
+        return tree
+
+    @property
+    def traversal(self) -> Any:
+        """:class:`boxtree.traversal.FMMTraversalInfo` for :attr:`tree`."""
+        _, trav = self._ensure_tree_and_traversal()
+        return trav
+
+    def copy(
+        self,
+        *,
+        density_discr: Discretization | None = None,
+        backend: str | None = None,
+        fmm_level_to_order: Callable[..., int] | None = None,
+        fmm_order: int | None = None,
+        pde_conforming: Any = ...,
+        table_manager: NearFieldInteractionTableManager | None = None,
+        near_field_table: Any = ...,
+        table_cache_path: str | os.PathLike[str] | None = None,
+        build_config: DuffyBuildConfig | None = None,
+        dmk_eps: float | None = None,
+        extra_kwargs: Mapping[str, Any] | None = None,
+    ) -> VolumePotentialSource:
+        """Return a shallow copy of this source with optional parameter overrides."""
+        resolved_l2o = fmm_level_to_order
+        resolved_order = fmm_order
+        if resolved_l2o is None and resolved_order is None:
+            if self._fmm_order is not None:
+                resolved_order = self._fmm_order
+            else:
+                resolved_l2o = self._fmm_level_to_order
+
+        resolved_pde = (
+            self._pde_conforming if pde_conforming is ... else pde_conforming
+        )
+        resolved_nft = (
+            self._near_field_table if near_field_table is ... else near_field_table
+        )
+
+        if density_discr is not None and density_discr is not self.density_discr:
+            return type(self).from_discretization(
+                self._actx,
+                density_discr,
+                backend=self._backend if backend is None else backend,
+                fmm_level_to_order=resolved_l2o,
+                fmm_order=resolved_order,
+                pde_conforming=resolved_pde,
+                table_manager=(
+                    self._table_manager if table_manager is None else table_manager
+                ),
+                near_field_table=resolved_nft,
+                table_cache_path=(
+                    self._table_cache_path
+                    if table_cache_path is None
+                    else table_cache_path
+                ),
+                build_config=(
+                    self._build_config if build_config is None else build_config
+                ),
+                dmk_eps=self._dmk_eps if dmk_eps is None else dmk_eps,
+                extra_kwargs=(
+                    self._extra_kwargs if extra_kwargs is None else extra_kwargs
+                ),
+            )
+
+        return type(self)(
+            self._actx,
+            self._boxtree,
+            self._q_order,
+            backend=self._backend if backend is None else backend,
+            fmm_level_to_order=resolved_l2o,
+            fmm_order=resolved_order,
+            pde_conforming=resolved_pde,
+            table_manager=(
+                self._table_manager if table_manager is None else table_manager
+            ),
+            near_field_table=resolved_nft,
+            table_cache_path=(
+                self._table_cache_path
+                if table_cache_path is None
+                else table_cache_path
+            ),
+            build_config=(
+                self._build_config if build_config is None else build_config
+            ),
+            dmk_eps=self._dmk_eps if dmk_eps is None else dmk_eps,
+            extra_kwargs=(
+                self._extra_kwargs if extra_kwargs is None else extra_kwargs
+            ),
+            _discr=self.density_discr,
+            _dof_to_boxtree=self._dof_to_boxtree_host,
+            _boxtree_to_dof=self._boxtree_to_dof_host,
+        )
+
+    # }}}
+
+    # {{{ O(N) DOF <-> BoxTree local axis-reversal conversion
+
+    def boxtree_from_dof(
+        self,
+        actx: PyOpenCLArrayContext,
+        dof_ary: Any,
+    ) -> cla.Array:
+        """Map a :class:`~meshmode.dof_array.DOFArray` (or scalar/flat array)
+        on ``density_discr`` into Volumential's boxtree C-order layout.
+        """
+        queue = actx.queue
+        from arraycontext.typing import is_scalar_like
+
+        if is_scalar_like(dof_ary):
+            scalar_val = _scalar_kernel_arg_value(dof_ary)
+            dt = (
+                self.complex_dtype
+                if isinstance(scalar_val, (complex, np.complexfloating))
+                else self.real_dtype
+            )
+            arr = cla.empty(queue, self.ndofs, dtype=dt)
+            arr.fill(scalar_val, queue=queue)
+            return arr
+
+        flat = flatten(dof_ary, actx)
+        if not isinstance(flat, cla.Array):
+            flat = cla.to_device(queue, np.ascontiguousarray(flat))
+        elif not flat.flags.c_contiguous:
+            flat = flat.copy(queue=queue)
+        if flat.size != self.ndofs:
+            raise ValueError(
+                f"Expected {self.ndofs} DOFs for VolumePotentialSource, "
+                f"got {flat.size}"
+            )
+        return cla.take(flat.ravel(), self._dof_to_boxtree_dev, queue=queue)
+
+    def dof_from_boxtree(
+        self,
+        actx: PyOpenCLArrayContext,
+        ary: Any,
+    ) -> Any:
+        """Map a 1D array in Volumential's boxtree C-order layout onto a
+        :class:`~meshmode.dof_array.DOFArray` on ``density_discr``.
+        """
+        queue = actx.queue
+        dev_ary = to_device(queue, ary, contiguous=True)
+        if dev_ary.size != self.ndofs:
+            raise ValueError(
+                f"Expected {self.ndofs} boxtree entries, got {dev_ary.size}"
+            )
+        flat_dof = cla.take(dev_ary.ravel(), self._boxtree_to_dof_dev, queue=queue)
+        template = actx.thaw(self.density_discr.nodes()[0])
+        return unflatten(template, to_tagged_cl_array(flat_dof), actx, strict=False)
+
+    # }}}
+
+    # {{{ pytential LayerPotentialSourceBase protocol
+
+    @override
+    def op_group_features(self, expr: IntG) -> tuple[Hashable, ...]:
+        """Group volume operators sharing source, densities, and base kernel."""
+        from pytential.utils import sort_arrays_together
+
+        return (
+            expr.source,
+            *sort_arrays_together(expr.source_kernels, expr.densities, key=str),
+            expr.target_kernel.get_base_kernel(),
+        )
+
+    @override
+    def preprocess_optemplate(
+        self,
+        name: Hashable,
+        discretizations: GeometryCollection,
+        expr: Any,
+    ) -> Any:
+        """Preprocess only :class:`~pytential.symbolic.primitives.IntG` nodes
+        whose source geometry matches *name*.
+        """
+        return VolumePotentialPreprocessor(name, discretizations)(expr)
+
+    def cost_model_compute_potential_insn(
+        self,
+        actx: PyOpenCLArrayContext,
+        insn: ComputePotential,
+        bound_expr: BoundExpression[Any],
+        evaluate: Any,
+        calibration_params: dict[str, float],
+        per_box: bool,
+    ) -> Any:
+        """Cost modeling is not implemented for :class:`VolumePotentialSource`."""
+        raise NotImplementedError(
+            "cost_model_compute_potential_insn is not implemented for "
+            "VolumePotentialSource"
+        )
+
+    # }}}
+
+    # {{{ Near-field table resolution
+
+    def _active_leaf_level_range(self) -> tuple[int, int]:
+        """Return ``(min_leaf_level, max_leaf_level)`` of :attr:`boxtree`."""
+        tob = self._boxtree._tree
+        leaf_levels = np.asarray(tob.box_levels[tob.leaf_boxes], dtype=np.int64)
+        return int(np.min(leaf_levels)), int(np.max(leaf_levels))
+
+    def _get_table_for_kernel(
+        self,
+        knl: Kernel,
+        kernel_args: Mapping[str, Any],
+        queue: cl.CommandQueue,
+    ) -> NearFieldInteractionTable | list[NearFieldInteractionTable]:
+        """Fetch or build the near-field interaction table(s) for *knl*."""
+        if self._near_field_table is not None:
+            if isinstance(self._near_field_table, dict):
+                kname = repr(knl)
+                if kname in self._near_field_table:
+                    return self._near_field_table[kname]
+            else:
+                return self._near_field_table
+
+        family, dim, deriv_tag = _classify_sumpy_kernel(knl)
+        if dim != self.ambient_dim:
+            raise ValueError(
+                f"Kernel dimension {dim} does not match source dimension "
+                f"{self.ambient_dim}"
+            )
+
+        scalar_args_key = tuple(
+            (name, _freeze_cache_key_value(val))
+            for name, val in sorted(kernel_args.items())
+        )
+        cache_key = (repr(knl), scalar_args_key)
+        if cache_key in self._table_cache:
+            return self._table_cache[cache_key]
+
+        table_kwargs: dict[str, Any] = {}
+        if self._build_config is not None:
+            table_kwargs["build_config"] = self._build_config
+
+        if family in ("Laplace", "Biharmonic"):
+            kernel_name = (
+                family if deriv_tag is None else f"{family}-{deriv_tag}"
+            )
+            tbl, _ = self.table_manager.get_table(
+                dim,
+                kernel_name,
+                self._q_order,
+                source_box_level=0,
+                queue=queue,
+                **table_kwargs,
+            )
+            self._table_cache[cache_key] = tbl
+            return tbl
+
+        if family in ("Helmholtz", "Yukawa"):
+            base_knl = knl.get_base_kernel()
+            param_name = (
+                base_knl.helmholtz_k_name
+                if family == "Helmholtz"
+                else base_knl.yukawa_lambda_name
+            )
+            if param_name not in kernel_args:
+                raise ValueError(
+                    f"Missing kernel argument {param_name!r} for {family} kernel"
+                )
+            param_val = _scalar_kernel_arg_value(kernel_args[param_name])
+            if isinstance(param_val, (complex, np.complexfloating)):
+                if abs(param_val.imag) > 1e-14 * max(1.0, abs(param_val.real)):
+                    raise ValueError(
+                        f"Windowed RKE table assembly requires real positive "
+                        f"{param_name}, got {param_val!r}"
+                    )
+                param_float = float(param_val.real)
+            else:
+                param_float = float(param_val)
+
+            min_lev, max_lev = self._active_leaf_level_range()
+            if deriv_tag is None:
+                from volumential.tables.windowed_rke import (
+                    assemble_windowed_parameterized_table,
+                )
+
+                rke_cache = self._table_cache_path
+                if rke_cache is None:
+                    rke_cache = os.path.join(
+                        tempfile.gettempdir(),
+                        "volumential_source_windowed_rke.sqlite",
+                    )
+                tables: list[NearFieldInteractionTable] = []
+                for lev in range(min_lev, max_lev + 1):
+                    tbl, _ = assemble_windowed_parameterized_table(
+                        rke_cache,
+                        dim,
+                        family,
+                        self._q_order,
+                        param_float,
+                        source_box_level=lev,
+                        root_extent=float(self._boxtree.root_extent),
+                    )
+                    tables.append(tbl)
+                result_tbl: Any = tables[0] if len(tables) == 1 else tables
+                self._table_cache[cache_key] = result_tbl
+                return result_tbl
+
+            if family == "Yukawa":
+                kernel_name = f"Yukawa-{deriv_tag}"
+                tables = []
+                for lev in range(min_lev, max_lev + 1):
+                    tbl, _ = self.table_manager.get_table(
+                        dim,
+                        kernel_name,
+                        self._q_order,
+                        source_box_level=lev,
+                        queue=queue,
+                        k=param_float,
+                        **table_kwargs,
+                    )
+                    tables.append(tbl)
+                result_tbl = tables[0] if len(tables) == 1 else tables
+                self._table_cache[cache_key] = result_tbl
+                return result_tbl
+
+            raise ValueError(
+                f"Automatic near-field table assembly for {knl!r} is not yet "
+                "supported; pass near_field_table explicitly."
+            )
+
+        raise ValueError(f"Unsupported kernel family {family!r}")
+
+    def _build_table_dict(
+        self,
+        unique_target_kernels: tuple[Kernel, ...],
+        kernel_args: Mapping[str, Any],
+        queue: cl.CommandQueue,
+    ) -> Any:
+        """Build the near-field table argument accepted by FPND wranglers."""
+        if len(unique_target_kernels) == 1:
+            return self._get_table_for_kernel(
+                unique_target_kernels[0], kernel_args, queue
+            )
+        return {
+            repr(knl): self._get_table_for_kernel(knl, kernel_args, queue)
+            for knl in unique_target_kernels
+        }
+
+    # }}}
+
+    # {{{ Volume potential backend evaluation
+
+    def _eval_volume_potentials_boxtree(
+        self,
+        actx: PyOpenCLArrayContext,
+        unique_target_kernels: tuple[Kernel, ...],
+        source_kernels: tuple[Kernel, ...],
+        densities_boxtree: list[cla.Array],
+        kernel_args: Mapping[str, Any],
+        output_dtype: np.dtype[Any],
+    ) -> list[cla.Array]:
+        """Evaluate *unique_target_kernels* at all boxtree nodes in user order."""
+        queue = actx.queue
+        backend = self._backend
+        if backend == "auto":
+            backend = "sumpy"
+
+        tree, trav = self._ensure_tree_and_traversal()
+        scalar_args = {
+            name: _scalar_kernel_arg_value(val)
+            for name, val in kernel_args.items()
+        }
+        scalar_args_key = tuple(
+            (name, _freeze_cache_key_value(val))
+            for name, val in sorted(scalar_args.items())
+        )
+
+        if backend == "sumpy":
+            return self._eval_sumpy_backend(
+                queue,
+                tree,
+                trav,
+                unique_target_kernels,
+                source_kernels,
+                densities_boxtree,
+                scalar_args,
+                scalar_args_key,
+                output_dtype,
+            )
+
+        if backend == "fmmlib":
+            return self._eval_fmmlib_backend(
+                queue,
+                tree,
+                trav,
+                unique_target_kernels,
+                source_kernels,
+                densities_boxtree,
+                scalar_args,
+                scalar_args_key,
+                output_dtype,
+            )
+
+        if len(unique_target_kernels) != 1 or len(densities_boxtree) != 1:
+            raise ValueError(
+                f"Backend {backend!r} supports a single scalar target kernel and "
+                f"single density; got {len(unique_target_kernels)} target kernels "
+                f"and {len(densities_boxtree)} densities. Use backend='sumpy' or "
+                "backend='auto'."
+            )
+        knl = unique_target_kernels[0]
+        if knl != knl.get_base_kernel():
+            raise ValueError(
+                f"Backend {backend!r} does not support derivative kernel {knl!r}; "
+                "use backend='sumpy' or backend='auto'."
+            )
+        density_dev = densities_boxtree[0]
+
+        if backend == "dmk":
+            return [
+                self._eval_dmk_backend(
+                    queue, tree, trav, knl, density_dev, scalar_args, scalar_args_key
+                )
+            ]
+        if backend == "box_dmk":
+            return [
+                self._eval_box_dmk_backend(
+                    queue, tree, trav, knl, density_dev, scalar_args, scalar_args_key
+                )
+            ]
+        if backend == "flatiron":
+            return [
+                self._eval_flatiron_backend(
+                    queue, tree, trav, knl, density_dev, scalar_args, scalar_args_key
+                )
+            ]
+        if backend == "pydmk":
+            return [
+                self._eval_pydmk_backend(
+                    queue, tree, trav, knl, density_dev, scalar_args, scalar_args_key
+                )
+            ]
+        raise ValueError(f"Unsupported backend {backend!r}")
+
+    def _eval_sumpy_backend(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        trav: Any,
+        unique_target_kernels: tuple[Kernel, ...],
+        source_kernels: tuple[Kernel, ...],
+        densities_boxtree: list[cla.Array],
+        scalar_args: dict[str, Any],
+        scalar_args_key: tuple[tuple[str, Hashable], ...],
+        output_dtype: np.dtype[Any],
+    ) -> list[cla.Array]:
+        """Evaluate volume potentials via ``FPNDSumpyExpansionWrangler``."""
+        from sumpy.expansion import DefaultExpansionFactory
+
+        from volumential.fmm.driver import drive_volume_fmm
+        from volumential.fmm.sumpy import (
+            FPNDSumpyExpansionWrangler,
+            FPNDSumpyTreeIndependentDataForWrangler,
+        )
+
+        cache_key = (
+            "sumpy",
+            tuple(repr(k) for k in unique_target_kernels),
+            tuple(repr(k) for k in source_kernels),
+            scalar_args_key,
+            np.dtype(output_dtype).str,
+        )
+        wrangler = self._solver_cache.get(cache_key)
+        if wrangler is None:
+            fmm_kernel = self.get_fmm_kernel(unique_target_kernels)
+            assert fmm_kernel is not None
+            expn_factory = self._extra_kwargs.get(
+                "expansion_factory", DefaultExpansionFactory()
+            )
+            mpole_cls = expn_factory.get_multipole_expansion_class(fmm_kernel)
+            local_cls = expn_factory.get_local_expansion_class(fmm_kernel)
+
+            use_explicit_src = any(
+                sk != sk.get_base_kernel() for sk in source_kernels
+            )
+            tree_indep = FPNDSumpyTreeIndependentDataForWrangler(
+                queue.context,
+                partial(mpole_cls, fmm_kernel),
+                partial(local_cls, fmm_kernel),
+                list(unique_target_kernels),
+                exclude_self=True,
+                source_kernels=list(source_kernels) if use_explicit_src else None,
+                queue=queue,
+            )
+            nftable = self._build_table_dict(
+                unique_target_kernels, scalar_args, queue
+            )
+            target_to_source = np.arange(tree.ntargets, dtype=np.int32)
+            pde_cfg = (
+                "auto" if self._pde_conforming is None else self._pde_conforming
+            )
+            wrangler_kwargs: dict[str, Any] = {
+                "tree_indep": tree_indep,
+                "queue": queue,
+                "traversal": trav,
+                "dtype": np.dtype(output_dtype),
+                "fmm_level_to_order": self._fmm_level_to_order,
+                "near_field_table": nftable,
+                "quad_order": self._q_order,
+                "kernel_extra_kwargs": dict(scalar_args),
+                "self_extra_kwargs": {"target_to_source": target_to_source},
+                "pde_conforming": pde_cfg,
+            }
+            for opt_key in (
+                "list1_extra_kwargs",
+                "list4_upsampling",
+                "list4_precompute",
+                "potential_kind",
+            ):
+                if opt_key in self._extra_kwargs:
+                    wrangler_kwargs[opt_key] = self._extra_kwargs[opt_key]
+
+            wrangler = FPNDSumpyExpansionWrangler(**wrangler_kwargs)
+            self._solver_cache[cache_key] = wrangler
+
+        src_funcs = [
+            d.astype(output_dtype, queue=queue) if d.dtype != output_dtype else d
+            for d in densities_boxtree
+        ]
+        src_weights = [d * self._q_weights_dev for d in src_funcs]
+        src_weights_arg = (
+            src_weights[0] if len(src_weights) == 1 else obj_array_1d(src_weights)
+        )
+        src_funcs_arg = (
+            src_funcs[0] if len(src_funcs) == 1 else obj_array_1d(src_funcs)
+        )
+
+        raw = drive_volume_fmm(trav, wrangler, src_weights_arg, src_funcs_arg)
+        if isinstance(raw, np.ndarray) and raw.dtype == object:
+            return [to_device(queue, p, contiguous=True) for p in raw]
+        return [to_device(queue, raw, contiguous=True)]
+
+    def _eval_fmmlib_backend(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        trav: Any,
+        unique_target_kernels: tuple[Kernel, ...],
+        source_kernels: tuple[Kernel, ...],
+        densities_boxtree: list[cla.Array],
+        scalar_args: dict[str, Any],
+        scalar_args_key: tuple[tuple[str, Hashable], ...],
+        output_dtype: np.dtype[Any],
+    ) -> list[cla.Array]:
+        """Evaluate volume potentials via ``FPNDFMMLibExpansionWrangler``."""
+        from sumpy.expansion import DefaultExpansionFactory
+
+        from volumential.fmm.driver import drive_volume_fmm
+        from volumential.fmm.fmmlib import (
+            FPNDFMMLibExpansionWrangler,
+            FPNDFMMLibTreeIndependentDataForWrangler,
+        )
+
+        cache_key = (
+            "fmmlib",
+            tuple(repr(k) for k in unique_target_kernels),
+            tuple(repr(k) for k in source_kernels),
+            scalar_args_key,
+            np.dtype(output_dtype).str,
+        )
+        wrangler = self._solver_cache.get(cache_key)
+        if wrangler is None:
+            fmm_kernel = self.get_fmm_kernel(unique_target_kernels)
+            assert fmm_kernel is not None
+            expn_factory = self._extra_kwargs.get(
+                "expansion_factory", DefaultExpansionFactory()
+            )
+            mpole_cls = expn_factory.get_multipole_expansion_class(fmm_kernel)
+            local_cls = expn_factory.get_local_expansion_class(fmm_kernel)
+
+            tree_indep = FPNDFMMLibTreeIndependentDataForWrangler(
+                queue.context,
+                partial(mpole_cls, fmm_kernel),
+                partial(local_cls, fmm_kernel),
+                list(unique_target_kernels),
+                exclude_self=True,
+            )
+            nftable = self._build_table_dict(
+                unique_target_kernels, scalar_args, queue
+            )
+            pde_cfg = (
+                "auto" if self._pde_conforming is None else self._pde_conforming
+            )
+            wrangler = FPNDFMMLibExpansionWrangler(
+                tree_indep=tree_indep,
+                queue=queue,
+                tree=tree,
+                near_field_table=nftable,
+                dtype=np.dtype(output_dtype),
+                fmm_level_to_order=self._fmm_level_to_order,
+                quad_order=self._q_order,
+                kernel_extra_kwargs=dict(scalar_args),
+                pde_conforming=pde_cfg,
+            )
+            self._solver_cache[cache_key] = wrangler
+
+        src_funcs = [
+            d.astype(output_dtype, queue=queue) if d.dtype != output_dtype else d
+            for d in densities_boxtree
+        ]
+        src_weights = [d * self._q_weights_dev for d in src_funcs]
+        src_weights_arg = (
+            src_weights[0] if len(src_weights) == 1 else obj_array_1d(src_weights)
+        )
+        src_funcs_arg = (
+            src_funcs[0] if len(src_funcs) == 1 else obj_array_1d(src_funcs)
+        )
+        raw = drive_volume_fmm(trav, wrangler, src_weights_arg, src_funcs_arg)
+        if isinstance(raw, np.ndarray) and raw.dtype == object:
+            return [to_device(queue, p, contiguous=True) for p in raw]
+        return [to_device(queue, raw, contiguous=True)]
+
+    def _eval_dmk_backend(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        trav: Any,
+        knl: Kernel,
+        density_dev: cla.Array,
+        scalar_args: dict[str, Any],
+        scalar_args_key: tuple[tuple[str, Hashable], ...],
+    ) -> cla.Array:
+        """Evaluate a volume potential via ``make_volume_dmk_solver``."""
+        from volumential.dmk.volume_list1 import make_volume_dmk_solver
+
+        cache_key = ("dmk", repr(knl), scalar_args_key, self._dmk_eps)
+        solver = self._solver_cache.get(cache_key)
+        if solver is None:
+            dmk_knl = _to_dmk_kernel(knl, scalar_args)
+            nftable = self._get_table_for_kernel(knl, scalar_args, queue)
+            solver = make_volume_dmk_solver(
+                queue,
+                tree,
+                trav,
+                dmk_knl,
+                nftable,
+                eps=self._dmk_eps,
+                quad_order=self._q_order,
+                dtype=self.real_dtype,
+            )
+            self._solver_cache[cache_key] = solver
+
+        out = solver.evaluate(
+            density_dev,
+            q_weights=self._q_weights_dev,
+            return_device=True,
+        )
+        return to_device(queue, out, contiguous=True)
+
+    def _eval_box_dmk_backend(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        trav: Any,
+        knl: Kernel,
+        density_dev: cla.Array,
+        scalar_args: dict[str, Any],
+        scalar_args_key: tuple[tuple[str, Hashable], ...],
+    ) -> cla.Array:
+        """Evaluate a table-free Box-DMK potential via ``make_box_dmk_solver``."""
+        from volumential.dmk.box_dmk import make_box_dmk_solver
+
+        cache_key = ("box_dmk", repr(knl), scalar_args_key, self._dmk_eps)
+        solver = self._solver_cache.get(cache_key)
+        if solver is None:
+            dmk_knl = _to_dmk_kernel(knl, scalar_args)
+            solver = make_box_dmk_solver(
+                queue,
+                tree,
+                dmk_knl,
+                trav=trav,
+                eps=self._dmk_eps,
+                q_order=self._q_order,
+                dtype=self.real_dtype,
+            )
+            self._solver_cache[cache_key] = solver
+
+        out = solver.evaluate(density_dev, return_device=True)
+        return to_device(queue, out, contiguous=True)
+
+    def _eval_flatiron_backend(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        trav: Any,
+        knl: Kernel,
+        density_dev: cla.Array,
+        scalar_args: dict[str, Any],
+        scalar_args_key: tuple[tuple[str, Hashable], ...],
+    ) -> cla.Array:
+        """Evaluate a volume potential via ``make_flatiron_fmm_solver``."""
+        from sumpy.kernel import HelmholtzKernel
+
+        from volumential.fmm.flatiron import make_flatiron_fmm_solver
+
+        cache_key = ("flatiron", repr(knl), scalar_args_key, self._dmk_eps)
+        solver = self._solver_cache.get(cache_key)
+        if solver is None:
+            nftable = self._get_table_for_kernel(knl, scalar_args, queue)
+            flatiron_kwargs: dict[str, Any] = {"eps": self._dmk_eps}
+            if isinstance(knl, HelmholtzKernel):
+                flatiron_kwargs["helmholtz_k"] = complex(
+                    scalar_args[knl.helmholtz_k_name]
+                )
+            for opt_key in ("backend", "backend_scale"):
+                if opt_key in self._extra_kwargs:
+                    flatiron_kwargs[opt_key] = self._extra_kwargs[opt_key]
+            solver = make_flatiron_fmm_solver(
+                queue, tree, trav, knl, nftable, **flatiron_kwargs
+            )
+            self._solver_cache[cache_key] = solver
+
+        out = solver.evaluate(density_dev, return_device=True)
+        return to_device(queue, out, contiguous=True)
+
+    def _eval_pydmk_backend(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        trav: Any,
+        knl: Kernel,
+        density_dev: cla.Array,
+        scalar_args: dict[str, Any],
+        scalar_args_key: tuple[tuple[str, Hashable], ...],
+    ) -> cla.Array:
+        """Evaluate a volume potential via ``make_pydmk_volume_solver``."""
+        from sumpy.kernel import YukawaKernel
+
+        from volumential.dmk.pydmk_backend import make_pydmk_volume_solver
+
+        cache_key = ("pydmk", repr(knl), scalar_args_key, self._dmk_eps)
+        solver = self._solver_cache.get(cache_key)
+        if solver is None:
+            nftable = self._get_table_for_kernel(knl, scalar_args, queue)
+            pydmk_kwargs: dict[str, Any] = {"eps": self._dmk_eps}
+            if isinstance(knl, YukawaKernel):
+                pydmk_kwargs["lam"] = float(
+                    np.real(scalar_args[knl.yukawa_lambda_name])
+                )
+            for opt_key in ("backend", "backend_scale"):
+                if opt_key in self._extra_kwargs:
+                    pydmk_kwargs[opt_key] = self._extra_kwargs[opt_key]
+            solver = make_pydmk_volume_solver(
+                queue, tree, trav, knl, nftable, **pydmk_kwargs
+            )
+            self._solver_cache[cache_key] = solver
+
+        out = solver.evaluate(density_dev, return_device=True)
+        return to_device(queue, out, contiguous=True)
+
+    # }}}
+
+    # {{{ Target routing (self / in_box / out_box)
+
+    def _get_target_routing(
+        self,
+        actx: PyOpenCLArrayContext,
+        target_key: Hashable,
+        target_or_discr: Any,
+    ) -> _TargetRoutingEntry:
+        """Classify non-self target points into ``in_box`` and ``out_box`` and
+        cache the ``AreaQuery`` lookup for ``in_box`` targets.
+        """
+        cache_key = (target_key, id(target_or_discr))
+        cached = self._target_routing_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        queue = actx.queue
+        tree, _ = self._ensure_tree_and_traversal()
+        dim = self.ambient_dim
+
+        tgt_coords_host = np.stack(
+            [
+                to_host(queue, flatten(coord, actx))
+                for coord in target_or_discr.nodes()
+            ],
+            axis=0,
+        )
+        n_targets = int(tgt_coords_host.shape[1])
+
+        root_min = np.asarray(self._boxtree.root_vertex, dtype=np.float64)
+        root_max = root_min + float(self._boxtree.root_extent)
+        tol = float(_compute_interpolation_lookup_tol(tree))
+
+        in_box_mask = np.all(
+            (tgt_coords_host >= root_min[:, None] - tol)
+            & (tgt_coords_host <= root_max[:, None] + tol),
+            axis=0,
+        )
+        in_box_indices = np.flatnonzero(in_box_mask).astype(np.int32)
+        out_box_indices = np.flatnonzero(~in_box_mask).astype(np.int32)
+
+        in_box_coords_dev = None
+        area_starts_dev = None
+        area_lists_dev = None
+        if in_box_indices.size > 0:
+            from boxtree.area_query import AreaQueryBuilder
+            from boxtree.array_context import (
+                PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
+            )
+
+            in_coords = [
+                cla.to_device(
+                    queue,
+                    np.ascontiguousarray(
+                        tgt_coords_host[ax, in_box_indices], dtype=tree.coord_dtype
+                    ),
+                )
+                for ax in range(dim)
+            ]
+            in_box_coords_dev = obj_array_1d(in_coords)
+            radii_dev = cla.to_device(
+                queue,
+                np.full(in_box_indices.size, tol, dtype=tree.coord_dtype),
+            )
+            bt_actx = BoxtreePyOpenCLArrayContext(queue)
+            area_query, evt = AreaQueryBuilder(bt_actx)(
+                bt_actx, tree, in_box_coords_dev, radii_dev
+            )
+            if evt is not None:
+                evt.wait()
+            area_starts_dev = area_query.leaves_near_ball_starts
+            area_lists_dev = area_query.leaves_near_ball_lists
+
+        out_box_coords_dev = None
+        near_boundary_out_box = False
+        min_out_dist = float("inf")
+        if out_box_indices.size > 0:
+            out_pts = tgt_coords_host[:, out_box_indices]
+            out_box_coords_dev = obj_array_1d(
+                [
+                    cla.to_device(
+                        queue,
+                        np.ascontiguousarray(out_pts[ax], dtype=tree.coord_dtype),
+                    )
+                    for ax in range(dim)
+                ]
+            )
+            # Distance from each exterior target to the box boundary.
+            below = np.maximum(0.0, root_min[:, None] - out_pts)
+            above = np.maximum(0.0, out_pts - root_max[:, None])
+            dists = np.linalg.norm(below + above, axis=0)
+            min_out_dist = float(np.min(dists))
+            _, max_lev = self._active_leaf_level_range()
+            min_leaf_width = float(self._boxtree.root_extent) * (0.5**max_lev)
+            near_boundary_out_box = min_out_dist < min_leaf_width
+
+        entry = _TargetRoutingEntry(
+            n_targets=n_targets,
+            in_box_indices=in_box_indices,
+            out_box_indices=out_box_indices,
+            in_box_coords_dev=in_box_coords_dev,
+            out_box_coords_dev=out_box_coords_dev,
+            area_starts_dev=area_starts_dev,
+            area_lists_dev=area_lists_dev,
+            near_boundary_out_box=near_boundary_out_box,
+            min_out_dist=min_out_dist,
+        )
+        self._target_routing_cache[cache_key] = entry
+        return entry
+
+    def _eval_target_from_boxtree(
+        self,
+        actx: PyOpenCLArrayContext,
+        target_key: Hashable,
+        target_or_discr: Any,
+        target_kernel: Kernel,
+        source_kernels: tuple[Kernel, ...],
+        pot_boxtree: cla.Array,
+        densities_boxtree: list[cla.Array],
+        kernel_args: Mapping[str, Any],
+    ) -> Any:
+        """Route a solved boxtree potential to *target_or_discr*."""
+        if target_or_discr is self.density_discr:
+            return self.dof_from_boxtree(actx, pot_boxtree)
+
+        queue = actx.queue
+        tree, trav = self._ensure_tree_and_traversal()
+        routing = self._get_target_routing(actx, target_key, target_or_discr)
+
+        in_pot_dev: cla.Array | None = None
+        if routing.in_box_indices.size > 0:
+            in_pot_dev = interpolate_volume_potential(
+                routing.in_box_coords_dev,
+                trav,
+                None,
+                pot_boxtree,
+                potential_in_tree_order=False,
+                dim=self.ambient_dim,
+                tree=tree,
+                queue=queue,
+                q_order=self._q_order,
+                dtype=pot_boxtree.dtype,
+                leaves_near_ball_starts=routing.area_starts_dev,
+                leaves_near_ball_lists=routing.area_lists_dev,
+            )
+
+        out_pot_dev: cla.Array | None = None
+        if routing.out_box_indices.size > 0:
+            if routing.near_boundary_out_box:
+                warnings.warn(
+                    "One or more exterior (out_box) targets lie within one leaf "
+                    f"box width of the volume bounding box (min distance "
+                    f"{routing.min_out_dist:.3e}); smooth point quadrature may "
+                    "lose accuracy near the box boundary. Consider enlarging the "
+                    "bounding box.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            p2p = self.get_p2p(
+                actx,
+                target_kernels=(target_kernel,),
+                source_kernels=source_kernels,
+            )
+            flat_strengths = [
+                to_tagged_cl_array(d * self._q_weights_dev)
+                for d in densities_boxtree
+            ]
+            tagged_sources = obj_array_1d(
+                [to_tagged_cl_array(c) for c in self._q_points_dev]
+            )
+            tagged_targets = obj_array_1d(
+                [to_tagged_cl_array(c) for c in routing.out_box_coords_dev]
+            )
+            p2p_out = p2p(
+                actx,
+                targets=tagged_targets,
+                sources=tagged_sources,
+                strength=flat_strengths,
+                **kernel_args,
+            )
+            out_pot_dev = to_device(queue, p2p_out[0], contiguous=True)
+
+        if routing.out_box_indices.size == 0:
+            assert in_pot_dev is not None
+            flat_result = in_pot_dev
+        elif routing.in_box_indices.size == 0:
+            assert out_pot_dev is not None
+            flat_result = out_pot_dev
+        else:
+            assert in_pot_dev is not None and out_pot_dev is not None
+            result_dtype = np.result_type(in_pot_dev.dtype, out_pot_dev.dtype)
+            host_out = np.empty(routing.n_targets, dtype=result_dtype)
+            host_out[routing.in_box_indices] = to_host(queue, in_pot_dev)
+            host_out[routing.out_box_indices] = to_host(queue, out_pot_dev)
+            flat_result = cla.to_device(queue, host_out)
+
+        tagged_flat = to_tagged_cl_array(flat_result)
+        if isinstance(target_or_discr, Discretization):
+            template = actx.thaw(target_or_discr.nodes()[0])
+            return unflatten(template, tagged_flat, actx, strict=False)
+        return tagged_flat
+
+    # }}}
+
+    # {{{ Main pytential execution hook
+
+    def exec_compute_potential_insn(
+        self,
+        actx: PyOpenCLArrayContext,
+        insn: ComputePotential,
+        bound_expr: BoundExpression[Any],
+        evaluate: Any,
+    ) -> list[tuple[str, Any]]:
+        """Execute a compiled :class:`~pytential.symbolic.compiler.ComputePotential`
+        instruction for this volume potential source.
+
+        Deduplicates ``insn.target_kernels`` so multiple target geometries
+        sharing the same kernel and density perform a single volume FMM/DMK
+        solve and reuse the box-node potential across all targets.
+        """
+        kernel_args = evaluate_kernel_arguments(
+            actx, evaluate, insn.kernel_arguments, flat=False
+        )
+        evaluated_densities = [evaluate(density) for density in insn.densities]
+        densities_boxtree = [
+            self.boxtree_from_dof(actx, density) for density in evaluated_densities
+        ]
+
+        # Deduplicate target kernels while preserving deterministic order.
+        unique_target_kernels = tuple(dict.fromkeys(insn.target_kernels))
+        kernel_to_unique_idx = {
+            knl: idx for idx, knl in enumerate(unique_target_kernels)
+        }
+
+        output_dtype = self.get_fmm_output_and_expansion_dtype(
+            unique_target_kernels, evaluated_densities[0]
+        )
+        boxtree_potentials = self._eval_volume_potentials_boxtree(
+            actx,
+            unique_target_kernels,
+            insn.source_kernels,
+            densities_boxtree,
+            kernel_args,
+            output_dtype,
+        )
+
+        results: list[tuple[str, Any]] = []
+        for o in insn.outputs:
+            target_knl = insn.target_kernels[o.target_kernel_index]
+            pot_boxtree = boxtree_potentials[kernel_to_unique_idx[target_knl]]
+            target_or_discr = bound_expr.places.get_target_or_discretization(
+                o.target_name.geometry, o.target_name.discr_stage
+            )
+            value = self._eval_target_from_boxtree(
+                actx,
+                o.target_name,
+                target_or_discr,
+                target_knl,
+                insn.source_kernels,
+                pot_boxtree,
+                densities_boxtree,
+                kernel_args,
+            )
+            results.append((o.name, value))
+
+        return results
+
+    # }}}
+
+
+# }}}
+
+
+__all__ = [
+    "V",
+    "VolumePotentialPreprocessor",
+    "VolumePotentialSource",
+]

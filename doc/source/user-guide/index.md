@@ -16,6 +16,7 @@ derivative_support
 fractional-laplacian
 free-space-components
 dmk-solver
+pytential-interop
 supported-kernels
 ```
 
@@ -39,5 +40,9 @@ visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
 - {doc}`dmk-solver` introduces the boxtree-native Dual-Space Multilevel
   Kernel-Splitting (DMK) solver across Laplace, Yukawa, Stokes, Helmholtz, and
   3D Maxwell, including volume-integral List 1 table integration.
+- {doc}`pytential-interop` explains how to use
+  {class}`~volumential.source.VolumePotentialSource` and
+  {func}`~volumential.source.V` inside {mod}`pytential` expressions and coupled
+  volume–boundary integral equations.
 - {doc}`supported-kernels` consolidates the supported kernel matrix and CI
   validation tiers in one place.
