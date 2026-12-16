@@ -126,11 +126,21 @@ Module map
     :class:`~volumential.dmk.volume_list1.VolumeDMKList1Evaluator` and
     :func:`~volumential.dmk.volume_list1.make_volume_dmk_solver` bridging
     precomputed List 1 near-field tables into DMK volume potentials.
-  * :mod:`volumential.dmk.pydmk_backend` — optional Flatiron ``pydmk``
-    particle/volume DMK backend and benchmark reference
+  * :mod:`volumential.dmk.pydmk_backend` — optional Flatiron ``dmk``
+    (``pdmk`` / ``pdmk_tree_*``) particle and volume DMK backend with unit-box
+    rescaling, persistent tree reuse, optional GPU path, and benchmark
+    reference
     (:class:`~volumential.dmk.pydmk_backend.PyDMKParticleSolver`,
+    :class:`~volumential.dmk.pydmk_backend.PersistentPDMKTree`,
     :class:`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver`,
     :func:`~volumential.dmk.pydmk_backend.compare_with_pydmk`).
+  * :mod:`volumential.dmk.flatiron_bdmk` — optional native ``ctypes`` bridge to
+    Flatiron ``BoxDMK`` (``libboxdmk``) for table-free 2D/3D volume potentials,
+    gradients, Hessians, and off-grid targets
+    (:class:`~volumential.dmk.flatiron_bdmk.FlatironBoxDMKSolver`,
+    :func:`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver`,
+    :func:`~volumential.dmk.flatiron_bdmk.boxtree_to_bdmk_tree`,
+    :func:`~volumential.dmk.flatiron_bdmk.load_boxdmk_library`).
   * :mod:`volumential.dmk.box_dmk` — table-free Box-DMK
     (:class:`~volumential.dmk.box_dmk.BoxDMKLocalEvaluator`,
     :func:`~volumential.dmk.box_dmk.make_box_dmk_solver`) combining exact 1D

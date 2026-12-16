@@ -263,6 +263,50 @@ boxtrees:
    $\sum_{n=0}^{N} \gamma_n(t_{\min}, \lambda) (\Delta^n f)$ on device using
    the exact 1D second-derivative matrix $D_2$.
 
+## DMK backend comparison and Flatiron integration
+
+Volumential provides four DMK volume-potential backends sharing the same
+{class}`~volumential.source.VolumePotentialSource` interface:
+
+| `backend=` name | Module / factory | Near-field table | Kernels & derivatives | Execution & external library |
+| --- | --- | --- | --- | --- |
+| `"dmk"` | {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` | Required (List 1) | 2D/3D Laplace, Yukawa, Helmholtz | Built-in OpenCL CPU/GPU (``loopty``) |
+| `"box_dmk"` | {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` | None (table-free) | 2D/3D Laplace, Yukawa | Built-in OpenCL CPU/GPU (``loopty``) |
+| `"pydmk"` / `"flatiron_pdmk"` | {func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver` | Required (List 1) | 2D/3D Laplace, Yukawa, $\sqrt{-\Delta}$ (+ 3D Stokeslet/Stresslet/dipole in particle mode) | Optional Flatiron ``dmk`` 1.0.0 (``libdmk``; CPU or 3D GPU, persistent tree reuse, automatic $[0, 1)^d$ rescaling) |
+| `"flatiron_bdmk"` / `"bdmk"` | {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` | None (table-free) | 2D/3D Laplace, Yukawa, $\sqrt{-\Delta}$ (potentials, gradients, Hessians, multi-RHS, off-grid targets) | Optional Flatiron ``BoxDMK`` (``libboxdmk`` via ``ctypes``) |
+
+### Configuring `DMK_LIB` and `BOXDMK_LIB`
+
+Both Flatiron backends are optional and loaded dynamically at runtime:
+
+- **Flatiron ``dmk`` 1.0.0 (``"pydmk"`` / ``"flatiron_pdmk"``)**: install the
+  Python bindings from `flatironinstitute/dmk` (putting `bindings/python` on
+  `PYTHONPATH` or installing via `pip`) and point `DMK_LIB` to the compiled
+  `libdmk` shared library:
+
+  ```bash
+  export DMK_LIB=/path/to/dmk/build/lib/libdmk.so
+  ```
+
+  {class}`~volumential.dmk.pydmk_backend.PyDMKParticleSolver` and
+  {class}`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver` automatically
+  rescale arbitrary bounding boxes into $[0, 1)^d$, reuse a persistent
+  ``pdmk_tree_*`` handle across repeated solves (`reuse_tree=True`), and
+  accept `eval_path="cpu" | "gpu"` and `gpu_device_id=...` via `extra_kwargs`.
+
+- **Flatiron ``BoxDMK`` (``"flatiron_bdmk"`` / ``"bdmk"``)**: build the
+  `libboxdmk` shared library (including `src/bdmk/bdmk_c_api.f90`) from
+  `flatironinstitute/BoxDMK` and set `BOXDMK_LIB` (or `BDMK_LIB`):
+
+  ```bash
+  export BOXDMK_LIB=/path/to/BoxDMK/lib/libboxdmk.so
+  ```
+
+  {func}`~volumential.dmk.flatiron_bdmk.boxtree_to_bdmk_tree` converts any
+  uniform or 2:1-graded adaptive Volumential {class}`boxtree.Tree` directly
+  into Fortran ``BoxDMK``'s 1-based tree layout with origin-centered boxes and
+  exact F-order node permutations; no near-field interaction table is needed.
+
 ## Comparing DMK against `FPNDSumpyExpansionWrangler`
 
 Use `scripts/benchmark_dmk_vs_sumpy.py` to measure cold/warm timing and

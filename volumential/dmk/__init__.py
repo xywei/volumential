@@ -2,7 +2,8 @@
 
 Exports the kernel-splitting families (Laplace, Yukawa, Stokes, Helmholtz,
 and Maxwell) together with multilevel scale and plane-wave parameter
-selection.
+selection, native Loopty DMK / Box-DMK solvers, and optional Flatiron
+``dmk`` (``pdmk``) and ``BoxDMK`` (``libboxdmk``) backends.
 """
 
 from __future__ import annotations
@@ -14,6 +15,16 @@ from volumential.dmk.box_dmk import (
     build_1d_second_derivative_matrix,
     build_sog_decomposition,
     make_box_dmk_solver,
+)
+from volumential.dmk.flatiron_bdmk import (
+    BDMK_KERNEL_IDS,
+    BDMK_SUMPY_SCALES,
+    BDMKResult,
+    BDMKTreeLayout,
+    FlatironBoxDMKSolver,
+    boxtree_to_bdmk_tree,
+    load_boxdmk_library,
+    make_flatiron_bdmk_solver,
 )
 from volumential.dmk.kernels import (
     DMKKernel,
@@ -34,8 +45,9 @@ from volumential.dmk.ops import (
     tensor_contract_nd,
 )
 from volumential.dmk.pydmk_backend import (
-    DMKComparisonResult,
     PYDMK_KERNEL_IDS,
+    DMKComparisonResult,
+    PersistentPDMKTree,
     PyDMKParticleSolver,
     PyDMKVolumeSolver,
     compare_with_pydmk,
@@ -54,6 +66,11 @@ from volumential.dmk.volume_list1 import (
 
 
 __all__ = [
+    "BDMK_KERNEL_IDS",
+    "BDMK_SUMPY_SCALES",
+    "PYDMK_KERNEL_IDS",
+    "BDMKResult",
+    "BDMKTreeLayout",
     "BoxDMKLocalEvaluator",
     "DMKBoxTreeSolver",
     "DMKComparisonResult",
@@ -61,10 +78,11 @@ __all__ = [
     "DMKKernel",
     "DMKLevelSpec",
     "DMKPlanSpec",
+    "FlatironBoxDMKSolver",
     "HelmholtzDMKKernel",
     "LaplaceDMKKernel",
     "MaxwellDMKKernel",
-    "PYDMK_KERNEL_IDS",
+    "PersistentPDMKTree",
     "PyDMKParticleSolver",
     "PyDMKVolumeSolver",
     "SOGDecomposition",
@@ -74,12 +92,15 @@ __all__ = [
     "box_dmk_apply_laplacian_tail",
     "box_dmk_csr_sog",
     "box_dmk_directional_sog",
+    "boxtree_to_bdmk_tree",
     "build_1d_gaussian_box_matrices",
     "build_1d_second_derivative_matrix",
     "build_sog_decomposition",
     "compare_with_pydmk",
     "contract_axis",
+    "load_boxdmk_library",
     "make_box_dmk_solver",
+    "make_flatiron_bdmk_solver",
     "make_pydmk_volume_solver",
     "make_volume_dmk_solver",
     "pw_colleague_translate",
