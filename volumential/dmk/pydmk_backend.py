@@ -651,7 +651,7 @@ class PersistentPDMKTree:
     multiple charge vectors via ``pdmk_tree_update_charges`` +
     ``pdmk_tree_eval``.  Releases the underlying C handle deterministically on
     :meth:`close`, context-manager exit, or garbage collection via
-    :func:`weakref.finalize`.
+    :class:`weakref.finalize`.
     """
 
     def __init__(
