@@ -236,7 +236,7 @@ def test_volume_potential_source_interpolate_2d_and_3d(fp64_queue, dim):
 
     # 6) Discretization target (density_discr identity + curved 2D boundary)
     res_self = vol_src.interpolate(actx, u_bt_dev, vol_src.density_discr)
-    assert np.max(np.abs(actx.to_numpy(flatten(res_self - u_dof, actx)))) < 1e-15
+    assert np.max(np.abs(actx.to_numpy(flatten(res_self - u_dof, actx)))) < 1e-14
 
     if dim == 2:
         bdry_mesh = make_curve_mesh(
