@@ -99,7 +99,8 @@ def _normalize_scaling_extra_kwargs(
             "K_k(h r) = h^{-1} K_{k h}(r): exact table scaling requires "
             "changing the effective wave number with box size, which a "
             "single fixed-k table cannot represent. Use multi-level tables "
-            "or provide explicit custom scaling/displacement code."
+            "(arbitrary custom scaling/displacement expressions are not "
+            "supported on the canonical-orbit List 1 path)."
         )
 
     if ("kernel_scaling_code" in opts) or ("kernel_displacement_code" in opts):
@@ -278,6 +279,13 @@ def check_single_table_source_levels(
                 "the table at the active source level or provide scaling rules."
             )
     if validation_cache is not None:
+        stale = [
+            k
+            for k in validation_cache
+            if isinstance(k, tuple) and k and k[0] == "single_table_source_levels"
+        ]
+        for k in stale:
+            validation_cache.discard(k)
         validation_cache.add(cache_key)
 
 

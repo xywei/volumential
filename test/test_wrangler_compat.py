@@ -92,7 +92,8 @@ def test_sumpy_timing_future_events_markers_and_unprofiled():
     assert isnan(SumpyTimingFuture(queue, [], markers=(_Unprof(), _Unprof()))())
 
 
-def test_list1_chains_events_without_finishing_queue(ctx_factory):
+def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
+    import volumential.wranglers.list1_gemm as list1_gemm
     from volumential.wranglers.list1_gemm import (
         GroupedOrbitMatrices,
         build_list1_loopy_plan,
@@ -100,7 +101,8 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory):
         upload_grouped_orbit_matrices,
     )
 
-    queue = cl.CommandQueue(ctx_factory())
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
     n_q = 4
     orbit_data = GroupedOrbitMatrices(
         canonical_matrices=np.eye(n_q, dtype=np.float64).reshape(1, 1, n_q, n_q),
@@ -141,6 +143,21 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory):
     assert plan is not None
     result = cla.zeros(queue, n_q, dtype=np.float64)
     coefs = cla.to_device(queue, np.arange(1.0, n_q + 1.0))
+    dep_evt = cl.enqueue_marker(queue)
+    coefs.add_event(dep_evt)
+
+    seen_wait_sets: list[list[cl.Event]] = []
+    orig_launch = list1_gemm._launch_compiled
+
+    def _spy_launch(compiled, *, queue, wait_for, **kwargs):
+        seen_wait_sets.append(list(wait_for or ()))
+        return orig_launch(compiled, queue=queue, wait_for=wait_for, **kwargs)
+
+    def _forbid_finish(*args, **kwargs):
+        raise AssertionError("execute_list1_loopy must not call queue.finish()")
+
+    monkeypatch.setattr(list1_gemm, "_launch_compiled", _spy_launch)
+    monkeypatch.setattr(cl.CommandQueue, "finish", _forbid_finish)
     out, evt = execute_list1_loopy(
         wrangler=SimpleNamespace(queue=queue),
         queue=queue,
@@ -150,5 +167,6 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory):
         mode_coefs=coefs,
         out_pot=result,
     )
+    assert seen_wait_sets and dep_evt in seen_wait_sets[0]
     assert out is result and evt is not None and evt in result.events
     np.testing.assert_allclose(result.get(queue), np.arange(1.0, n_q + 1.0))

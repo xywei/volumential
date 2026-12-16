@@ -588,6 +588,29 @@ def test_execute_list1_loopy_promotes_integer_mode_coefs() -> None:
             out_i64.get(queue), out_f64.get(queue), rtol=1e-13, atol=1e-13
         )
 
+    # Non-unit strided and reversed integer views must pack their logical elements.
+    interleaved = np.empty(2 * n_pts, dtype=np.int32)
+    interleaved[0::2] = np.arange(1, n_pts + 1, dtype=np.int32)
+    interleaved[1::2] = 999
+    coefs_strided = cla.to_device(queue, interleaved)[::2]
+    coefs_rev_strided = cla.to_device(queue, interleaved[::-1].copy())[::-2]
+    for view in (coefs_strided, coefs_rev_strided):
+        for tf in ("cpu", "gpu"):
+            out_s = cla.zeros(queue, (n_pts,), dtype=np.float64)
+            execute_list1_loopy(
+                wrangler=wrangler,
+                queue=queue,
+                orbit_data=orbit_data,
+                orbit_dev=orbit_dev,
+                plan=plan,
+                mode_coefs=view,
+                out_pot=out_s,
+                transform=tf,
+            )
+            np.testing.assert_allclose(
+                out_s.get(queue), out_f64.get(queue), rtol=1e-13, atol=1e-13
+            )
+
 
 def test_execute_list1_loopy_native_reversed_views_and_multi_queue() -> None:
     """loopty 0.8 handles reversed OpenCL views zero-copy and shares context builds across queues."""

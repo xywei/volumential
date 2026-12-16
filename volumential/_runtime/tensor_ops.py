@@ -12,14 +12,16 @@ device-resident OpenCL wrappers shared by wranglers and DMK:
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Sequence
 from functools import lru_cache
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
-from lanky.prelude import Real
+from lanky.prelude import Int, Real
 from loopty import Arr, Const, Distinct, DType, Fin, Schedule, kernel, reduce_sum
 from loopty.math import real
 
@@ -32,10 +34,32 @@ from volumential._runtime.device import (
 
 
 T_any = DType("T_any", default=Real)
+T_int = DType("T_int", default=Int, kind="integer")
 T_x = DType("T_x", default=Real, kind="inexact")
 T_mat = DType("T_mat", default=Real, kind="inexact")
 T_out = DType("T_out", default=Real, kind="inexact")
 T_w = DType("T_w", default=Real, kind="inexact")
+
+_COMPILED_LOCKS: WeakKeyDictionary[Any, threading.Lock] = WeakKeyDictionary()
+_COMPILED_LOCKS_GUARD = threading.Lock()
+
+
+def _launch_compiled(
+    compiled: Any,
+    *,
+    queue: cl.CommandQueue,
+    wait_for: Sequence[cl.Event] | None,
+    **kwargs: Any,
+) -> cl.Event:
+    """Invoke *compiled* and capture its completion event atomically."""
+    with _COMPILED_LOCKS_GUARD:
+        lock = _COMPILED_LOCKS.get(compiled)
+        if lock is None:
+            lock = threading.Lock()
+            _COMPILED_LOCKS[compiled] = lock
+    with lock:
+        compiled(queue=queue, wait_for=wait_for or None, **kwargs)
+        return compiled.last_event or cl.enqueue_marker(queue, wait_for=wait_for or None)
 
 
 def _is_complex_dtype(dtype: np.dtype) -> bool:
@@ -43,11 +67,56 @@ def _is_complex_dtype(dtype: np.dtype) -> bool:
     return bool(np.issubdtype(np.dtype(dtype), np.complexfloating))
 
 
-def _as_i32_indices(queue: cl.CommandQueue, arr: cla.Array) -> cla.Array:
-    """Return *arr* zero-copy if ``int32``, else cast to ``int32`` on *queue*."""
+@kernel
+def pack_int_to_inexact_kernel(
+    src: Arr[Fin[n], T_int],  # noqa: F821
+    out: Arr[Fin[n], T_out],  # noqa: F821
+):
+    """Pack and cast a possibly strided 1D integer array to a contiguous inexact array."""
+    for i in out.dom:
+        out[i] = src[i]
+
+
+@lru_cache(maxsize=4)
+def _pack_int_to_inexact_schedule() -> Schedule:
+    k = pack_int_to_inexact_kernel
+    return Schedule(k, target="opencl").parallel_for(k.i, device="cpu")
+
+
+def pack_int_to_inexact(
+    queue: cl.CommandQueue,
+    src_dev: cla.Array,
+    dtype: np.dtype | type,
+    *,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cla.Array:
+    """Pack and promote a possibly strided 1D integer device array on device."""
+    target_dtype = np.dtype(dtype)
+    deps = collect_events(wait_for, src_dev)
+    out = cla.empty(queue, (int(src_dev.size),), dtype=target_dtype)
+    if int(src_dev.size) == 0:
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
+        attach_event(out, evt)
+        return out
+    compiled = _pack_int_to_inexact_schedule().compiled(queue.context)
+    evt = _launch_compiled(compiled, queue=queue, wait_for=deps, src=src_dev, out=out)
+    attach_event(out, evt)
+    return out
+
+
+def _as_i32_indices(
+    queue: cl.CommandQueue,
+    arr: cla.Array,
+    *,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cla.Array:
+    """Return *arr* zero-copy if ``int32``, else cast to ``int32`` waiting on *wait_for*."""
     if np.dtype(arr.dtype) == np.int32:
         return arr
-    return arr.astype(np.int32, queue=queue)
+    deps = collect_events(wait_for, arr)
+    if deps:
+        cl.enqueue_barrier(queue, wait_for=deps)
+    return arr.with_queue(queue).astype(np.int32, queue=queue)
 
 
 def _get_compiled(
@@ -421,23 +490,35 @@ def contract_axis(
         resolved_out_dtype
     )
 
-    sched = contract_axis_schedule(transform_kind, wg_size)
-    compiled = _get_compiled(
-        cache_owner,
-        queue.context,
-        ("contract_axis", transform_kind, wg_size),
-        sched,
-    )
-    compiled(
-        queue=queue,
-        wait_for=events or None,
-        x=x_arr.reshape(outer_size, n_in, inner_size),
-        mat=mat_arr,
-        out=out_arr.reshape(outer_size, n_out, inner_size),
-        take_real=take_real,
-        accumulate=bool(accumulate),
-    )
-    evt = compiled.last_event or cl.enqueue_marker(queue, wait_for=events or None)
+    def _launch(kind: str, wg: int) -> cl.Event:
+        sched = contract_axis_schedule(kind, wg)
+        compiled = _get_compiled(
+            cache_owner,
+            queue.context,
+            ("contract_axis", kind, wg),
+            sched,
+        )
+        return _launch_compiled(
+            compiled,
+            queue=queue,
+            wait_for=events,
+            x=x_arr.reshape(outer_size, n_in, inner_size),
+            mat=mat_arr,
+            out=out_arr.reshape(outer_size, n_out, inner_size),
+            take_real=take_real,
+            accumulate=bool(accumulate),
+        )
+
+    try:
+        evt = _launch(transform_kind, wg_size)
+    except cl.LogicError as exc:
+        if (
+            transform_kind == "gpu"
+            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+        ):
+            evt = _launch("cpu", 1)
+        else:
+            raise
     attach_event(out_arr, evt)
     return out_arr, evt
 
@@ -557,7 +638,9 @@ def gather_boxes(
 ) -> tuple[cla.Array, cl.Event]:
     """Gather selected box slices ``out[i, ...] = src[indices[i], ...]`` on device."""
     src_arr = ensure_contiguous_device(queue, src_dev)
-    idx_arr = _as_i32_indices(queue, ensure_contiguous_device(queue, indices_dev))
+    idx_arr = _as_i32_indices(
+        queue, ensure_contiguous_device(queue, indices_dev), wait_for=wait_for
+    )
     if idx_arr.ndim != 1:
         raise ValueError(f"indices_dev must be 1D, got shape {idx_arr.shape}")
 
@@ -593,14 +676,14 @@ def gather_boxes(
         sched,
         check_once=("indices",),
     )
-    compiled(
+    evt = _launch_compiled(
+        compiled,
         queue=queue,
-        wait_for=events or None,
+        wait_for=events,
         src=src_arr.reshape(n_src, stride),
         indices=idx_arr,
         out=out_arr.reshape(n_sel, stride),
     )
-    evt = compiled.last_event or cl.enqueue_marker(queue, wait_for=events or None)
     attach_event(out_arr, evt)
     return out_arr, evt
 
@@ -622,7 +705,9 @@ def scatter_boxes(
     atomic operations are needed.
     """
     src_arr = ensure_contiguous_device(queue, src_dev)
-    idx_arr = _as_i32_indices(queue, ensure_contiguous_device(queue, indices_dev))
+    idx_arr = _as_i32_indices(
+        queue, ensure_contiguous_device(queue, indices_dev), wait_for=wait_for
+    )
     if not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous:
         raise ValueError("out_dev must be a C-contiguous pyopencl.array.Array")
     if idx_arr.ndim != 1 or int(idx_arr.size) != int(src_arr.shape[0]):
@@ -652,15 +737,15 @@ def scatter_boxes(
         sched,
         check_once=("indices",),
     )
-    compiled(
+    evt = _launch_compiled(
+        compiled,
         queue=queue,
-        wait_for=events or None,
+        wait_for=events,
         src=src_arr.reshape(n_sel, stride),
         indices=idx_arr,
         out=out_dev.reshape(n_dst, stride),
         accumulate=bool(accumulate),
     )
-    evt = compiled.last_event or cl.enqueue_marker(queue, wait_for=events or None)
     attach_event(out_dev, evt)
     return out_dev, evt
 
@@ -685,7 +770,9 @@ def gather_leaf_particles(
         in-kernel.
     """
     val_arr = ensure_contiguous_device(queue, values_dev)
-    idx_arr = _as_i32_indices(queue, ensure_contiguous_device(queue, gather_idx_dev))
+    idx_arr = _as_i32_indices(
+        queue, ensure_contiguous_device(queue, gather_idx_dev), wait_for=wait_for
+    )
     w_arr = (
         ensure_contiguous_device(queue, weights_dev)
         if weights_dev is not None
@@ -737,23 +824,24 @@ def gather_leaf_particles(
         check_once=("gather_idx",),
     )
     if weighted:
-        compiled(
+        evt = _launch_compiled(
+            compiled,
             queue=queue,
-            wait_for=events or None,
+            wait_for=events,
             values=val_arr,
             weights=w_arr,
             gather_idx=idx_arr,
             out=out_arr,
         )
     else:
-        compiled(
+        evt = _launch_compiled(
+            compiled,
             queue=queue,
-            wait_for=events or None,
+            wait_for=events,
             values=val_arr,
             gather_idx=idx_arr,
             out=out_arr,
         )
-    evt = compiled.last_event or cl.enqueue_marker(queue, wait_for=events or None)
     attach_event(out_arr, evt)
     return out_arr, evt
 
@@ -774,7 +862,9 @@ def scatter_add_leaf_particles(
     Each leaf must own disjoint particle indices in *gather_idx_dev*.
     """
     box_arr = ensure_contiguous_device(queue, box_values_dev)
-    idx_arr = _as_i32_indices(queue, ensure_contiguous_device(queue, gather_idx_dev))
+    idx_arr = _as_i32_indices(
+        queue, ensure_contiguous_device(queue, gather_idx_dev), wait_for=wait_for
+    )
     if not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous:
         raise ValueError("out_dev must be a C-contiguous pyopencl.array.Array")
     if box_arr.ndim != 3:
@@ -802,15 +892,15 @@ def scatter_add_leaf_particles(
         sched,
         check_once=("gather_idx",),
     )
-    compiled(
+    evt = _launch_compiled(
+        compiled,
         queue=queue,
-        wait_for=events or None,
+        wait_for=events,
         box_values=box_arr,
         gather_idx=idx_arr,
         out=out_dev,
         accumulate=bool(accumulate),
     )
-    evt = compiled.last_event or cl.enqueue_marker(queue, wait_for=events or None)
     attach_event(out_dev, evt)
     return out_dev, evt
 

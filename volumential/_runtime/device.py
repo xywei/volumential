@@ -49,6 +49,11 @@ def to_device(
     copying when *dtype* and contiguity already match.
     """
     if isinstance(ary, cla.Array):
+        if ary.context != queue.context:
+            host = np.asarray(ary.get(queue=ary.queue), dtype=dtype)
+            if contiguous:
+                host = np.ascontiguousarray(host)
+            return cla.to_device(queue, host)
         arr = ary
         if dtype is not None and np.dtype(arr.dtype) != np.dtype(dtype):
             arr = arr.astype(np.dtype(dtype), queue=queue)

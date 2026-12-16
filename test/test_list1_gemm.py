@@ -48,16 +48,27 @@ def _eval_list1_numpy_reference(
     *,
     pot_kind: int = 1,
 ) -> np.ndarray:
-    """Exact pure-NumPy canonical-orbit reference evaluator for List 1."""
+    """Exact pure-NumPy reference evaluator derived independently from table entries."""
     table_list = tables if isinstance(tables, list) else [tables]
     table0 = table_list[0]
     tree = trav.tree
     dim = int(knl.dim)
     n_q = int(table0.n_q_points)
 
-    payloads = list(wrangler._nearfield_device_payload_cache.values())
-    assert payloads, "expected cached nearfield payload"
-    orbit_data = payloads[-1]["get_grouped_orbit_matrices"]()
+    full_mats = [
+        np.asarray(tbl.reconstruct_full_table_from_symmetry()).reshape(-1, n_q, n_q)
+        for tbl in table_list
+    ]
+    case_indices = np.asarray(table0.case_indices, dtype=np.int32)
+    mode_nmlz0 = np.asarray(table0.mode_normalizers)
+    ext_nmlz = [
+        np.asarray(
+            getattr(
+                tbl, "kernel_exterior_normalizers", np.zeros(n_q, dtype=np.float64)
+            )
+        )
+        for tbl in table_list
+    ]
 
     policy = get_kernel_scaling_policy(
         knl, len(table_list), wrangler.list1_extra_kwargs, box_name="sbox"
@@ -84,7 +95,7 @@ def _eval_list1_numpy_reference(
         np.round(np.log(root_extent / table_root_extent) / np.log(2.0))
     )
 
-    out_dtype = np.result_type(src_host.dtype, orbit_data.canonical_matrices.dtype)
+    out_dtype = np.result_type(src_host.dtype, full_mats[0].dtype)
     out = np.zeros_like(src_host, dtype=out_dtype)
 
     def _box_q_indices(ibox: int) -> np.ndarray:
@@ -106,37 +117,29 @@ def _eval_list1_numpy_reference(
             s_idx = _box_q_indices(sb)
             s_lev = int(box_levels[sb])
             s_ext = root_extent * (0.5**s_lev)
-            vec_id_f = 0.0
-            for d in range(dim):
-                comp = (
-                    (box_centers[d, tb] - box_centers[d, sb]) / s_ext * 4.0
-                    + float(orbit_data.encoding_shift)
-                    + CASE_ENCODING_BIAS_DEFAULT
-                )
-                vec_id_f = vec_id_f * float(orbit_data.encoding_base) + comp
-            cid = int(orbit_data.case_indices[int(vec_id_f + 0.5)])
-            orb = int(orbit_data.case_to_orbit[cid])
+            vec_int = np.rint(
+                (box_centers[:, tb] - box_centers[:, sb]) / s_ext * 4.0
+            ).astype(int)
+            cid = int(case_indices[table0.case_encode(vec_int)])
             tlev = (
-                int(np.clip(s_lev - table_starting_level, 0, orbit_data.n_tables - 1))
+                int(np.clip(s_lev - table_starting_level, 0, len(table_list) - 1))
                 if per_level
                 else 0
             )
-            scale = float(orbit_data.case_sign[cid]) * (
-                1.0 if scaling_power == 0 else (s_ext / table_root_extent) ** scaling_power
+            scale = (
+                1.0
+                if scaling_power == 0
+                else (s_ext / table_root_extent) ** scaling_power
             )
-            x_s = scale * src_host[s_idx[orbit_data.case_inv_perm[cid]]]
-            # canonical_matrices[tlev, orb] is (s_canon, t_canon)
-            acc += (x_s @ orbit_data.canonical_matrices[tlev, orb])[
-                orbit_data.case_fwd_perm[cid]
-            ]
+            acc += (scale * src_host[s_idx]) @ full_mats[tlev][cid]
             if has_log_disp:
                 ratio = s_ext / table_root_extent
                 disp_factor = (-0.5 / np.pi) * (ratio**2) * np.log(ratio)
-                acc += disp_factor * np.dot(src_host[s_idx], orbit_data.mode_nmlz[0])
+                acc += disp_factor * np.dot(src_host[s_idx], mode_nmlz0)
         if pot_kind == 2:
             t_lev = int(box_levels[tb])
             t_ext_tlev = (
-                int(np.clip(t_lev - table_starting_level, 0, orbit_data.n_tables - 1))
+                int(np.clip(t_lev - table_starting_level, 0, len(table_list) - 1))
                 if per_level
                 else 0
             )
@@ -145,11 +148,7 @@ def _eval_list1_numpy_reference(
                 if scaling_power == 0
                 else (root_extent * (0.5**t_lev) / table_root_extent) ** scaling_power
             )
-            acc += (
-                src_host[t_idx]
-                * orbit_data.exterior_mode_nmlz[t_ext_tlev]
-                * t_scale
-            )
+            acc += src_host[t_idx] * ext_nmlz[t_ext_tlev] * t_scale
         out[t_idx] = acc
     return out
 
