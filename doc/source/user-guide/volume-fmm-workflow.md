@@ -237,8 +237,10 @@ $O(N)$: the geometry lookup is a very small fraction of the runtime.
 
 ## Sources
 
-A source density can be supplied directly as a NumPy or PyOpenCL array
-evaluated at the quadrature nodes, or constructed with the built-in helpers:
+A source density can be supplied directly as an array evaluated at the
+quadrature nodes (transfer host NumPy arrays to the device with
+`cl.array.to_device(queue, values)` when using the Sumpy wrangler), or
+constructed with the built-in helpers:
 
 - {mod}`volumential.gaussian` supplies Gaussian fixtures with closed-form
   potentials, which is what most accuracy checks measure against.

@@ -868,6 +868,29 @@ class NearFieldInteractionTableManager:
             source_box_level=table_request.source_box_level,
         )
 
+    _LEGACY_REMOVED_BUILD_CONFIG_KEYS = frozenset(
+        {
+            "auto_tune",
+            "auto_tune_tol",
+            "auto_tune_max_regular_order",
+            "auto_tune_max_radial_order",
+        }
+    )
+
+    @classmethod
+    def _decode_build_config(cls, cfg_json):
+        if not cfg_json:
+            return None
+        decoded = json.loads(cfg_json)
+        if not isinstance(decoded, dict):
+            raise TypeError("stored build_config_json must decode to a dict")
+        filtered = {
+            k: v
+            for k, v in decoded.items()
+            if k not in cls._LEGACY_REMOVED_BUILD_CONFIG_KEYS
+        }
+        return DuffyBuildConfig(**filtered)
+
     @staticmethod
     def _build_config_json(kwargs):
         cfg = kwargs.get("build_config")
@@ -898,9 +921,10 @@ class NearFieldInteractionTableManager:
         if not cfg_json:
             return kwargs
         try:
-            decoded = json.loads(cfg_json)
-            cfg = DuffyBuildConfig(**decoded)
+            cfg = self._decode_build_config(cfg_json)
         except Exception:
+            return kwargs
+        if cfg is None:
             return kwargs
         updated = dict(kwargs)
         updated["build_config"] = cfg
@@ -1347,8 +1371,20 @@ class NearFieldInteractionTableManager:
             raise KeyError("cached symmetry_source_direction mismatch")
 
         req_cfg_json = self._build_config_json(kwargs)
-        if req_cfg_json is not None and loaded_kwargs.get("build_config_json") != req_cfg_json:
-            raise KeyError("cached build_config mismatch")
+        if req_cfg_json is not None:
+            loaded_cfg_json = loaded_kwargs.get("build_config_json")
+            if loaded_cfg_json != req_cfg_json:
+                try:
+                    loaded_cfg = self._decode_build_config(loaded_cfg_json)
+                    normalized_loaded = (
+                        self._build_config_json({"build_config": loaded_cfg})
+                        if loaded_cfg is not None
+                        else None
+                    )
+                except Exception:
+                    normalized_loaded = None
+                if normalized_loaded != req_cfg_json:
+                    raise KeyError("cached build_config mismatch")
 
         for pname, pvalue in self._extract_kernel_parameter_values(
             kernel_bundle.sumpy_kernel, kwargs
