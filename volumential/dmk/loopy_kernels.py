@@ -4,7 +4,8 @@
 This module implements the device-resident execution primitives for Dual-Space
 Multilevel Kernel-Splitting (DMK) on OpenCL CPU and GPU devices:
 
-1. :func:`contract_axis` and :func:`tensor_contract_nd`: shape-agnostic 1D
+1. ``contract_axis`` and ``tensor_contract_nd`` (re-exported from
+   ``volumential._runtime.tensor_ops``): shape-agnostic 1D
    batched tensor contractions chained across spatial axes (``O(n^4)`` in 3D,
    ``O(n^3)`` in 2D) covering ``P2Proxy``, ``Proxy2Parent``, ``Proxy2PW``,
    ``PW2Proxy``, ``Parent2Child``, and ``Proxy2P`` without per-order
@@ -13,8 +14,9 @@ Multilevel Kernel-Splitting (DMK) on OpenCL CPU and GPU devices:
    supporting both scalar (``n_in=1, n_out=1``) and matrix/dyadic
    (``n_in, n_out``, e.g. 2D/3D Stokes, 3D Maxwell) Fourier symbols with
    1D separable colleague shift tables.
-3. :func:`gather_boxes`, :func:`scatter_boxes`, :func:`gather_leaf_particles`,
-   and :func:`scatter_add_leaf_particles`: zero-host-copy tree hierarchy
+3. ``gather_boxes``, ``scatter_boxes``, ``gather_leaf_particles``,
+   and ``scatter_add_leaf_particles`` (re-exported from
+   ``volumential._runtime.tensor_ops``): zero-host-copy tree hierarchy
    movement kernels.
 
 All compiled Loopy executors are shared weakly per :class:`pyopencl.Context`
