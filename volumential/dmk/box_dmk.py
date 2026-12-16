@@ -26,9 +26,9 @@ polynomial box representations) directly on Volumential's
    :math:`M` separable Gaussians on :math:`[t_{\\min}, \\sigma^2 / 2]` whose 1D
    :math:`q \\times q` box-integral matrices are precomputed in milliseconds
    (zero :math:`q^d \\times q^d` Duffy table construction) and applied via
-   portable transformed Loopy sweeps
-   (:func:`~volumential.dmk.loopy_kernels.box_dmk_directional_sog` on uniform
-   leaf grids, :func:`~volumential.dmk.loopy_kernels.box_dmk_csr_sog` on 2:1
+   portable ``loopty 0.8`` sweeps
+   (:func:`~volumential.dmk.ops.box_dmk_directional_sog` on uniform
+   leaf grids, :func:`~volumential.dmk.ops.box_dmk_csr_sog` on 2:1
    graded adaptive trees).
 3. **Precomputed heat-semigroup asymptotic tail correction**:
    Because :math:`\\delta_{\\min}` is strictly smaller than the distance from
@@ -44,7 +44,7 @@ polynomial box representations) directly on Volumential's
          (\\Delta^n \\tilde{f}_{B_s})(\\mathbf{x}_i),
 
    applied on device via
-   :func:`~volumential.dmk.loopy_kernels.box_dmk_apply_laplacian_tail`.
+   :func:`~volumential.dmk.ops.box_dmk_apply_laplacian_tail`.
 """
 
 from __future__ import annotations
@@ -60,17 +60,20 @@ from scipy.special import gammainc
 import pyopencl as cl
 import pyopencl.array as cla
 
+from volumential._runtime.tensor_ops import (
+    gather_leaf_particles,
+    scatter_add_leaf_particles,
+)
 from volumential.dmk.kernels import (
     DMKKernel,
     LaplaceDMKKernel,
     YukawaDMKKernel,
 )
-from volumential.dmk.loopy_kernels import (
+from volumential.dmk.ops import (
     box_dmk_apply_laplacian_tail,
     box_dmk_csr_sog,
     box_dmk_directional_sog,
-    gather_leaf_particles,
-    scatter_add_leaf_particles,
+    split_neighbor_sentinels,
 )
 from volumential.dmk.solver import (
     DMKBoxTreeSolver,
@@ -653,7 +656,8 @@ class BoxDMKLocalEvaluator:
         self.lam = float(dmk_kernel.lam) if isinstance(dmk_kernel, YukawaDMKKernel) else 0.0
         self.transform = transform
         self.real_dtype = real_dtype
-        self._dmk_executors: dict[tuple[Any, ...], Any] = {}
+        self._dmk_loopty_compiled: dict[tuple[Any, ...], Any] = {}
+        self._runtime_loopty_compiled: dict[tuple[Any, ...], Any] = {}
 
         # Extract minimal tree metadata once on host
         root_extent = float(tree.root_extent)
@@ -754,8 +758,20 @@ class BoxDMKLocalEvaluator:
             self._c_weights_dev = cla.to_device(
                 queue, np.ascontiguousarray(c_uni, dtype=real_dtype)
             )
-            self._nbr_minus_dev = tuple(cla.to_device(queue, arr) for arr in nm_list)
-            self._nbr_plus_dev = tuple(cla.to_device(queue, arr) for arr in np_list)
+            nm_safe, nm_has = [], []
+            for arr in nm_list:
+                s_h, h_h = split_neighbor_sentinels(arr)
+                nm_safe.append(cla.to_device(queue, s_h))
+                nm_has.append(cla.to_device(queue, h_h))
+            np_safe, np_has = [], []
+            for arr in np_list:
+                s_h, h_h = split_neighbor_sentinels(arr)
+                np_safe.append(cla.to_device(queue, s_h))
+                np_has.append(cla.to_device(queue, h_h))
+            self._nbr_minus_dev = tuple(nm_safe)
+            self._has_minus_dev = tuple(nm_has)
+            self._nbr_plus_dev = tuple(np_safe)
+            self._has_plus_dev = tuple(np_has)
         else:
             list1_pairs = _build_list1_leaf_pairs(
                 leaf_boxes, box_centers, box_levels, root_extent, trav, queue=queue
@@ -788,6 +804,9 @@ class BoxDMKLocalEvaluator:
             self._pair_sbox_dev = cla.to_device(queue, pair_sbox)
             self._pair_lev_dev = cla.to_device(queue, pair_lev)
             self._pair_mat_ids_dev = cla.to_device(queue, pair_mat_ids)
+            self._pair_ids_dev = cla.to_device(
+                queue, np.arange(pair_sbox.size, dtype=np.int32)
+            )
 
         # Precompute 1D second-derivative matrix D2 and per-leaf tail coefficients
         d2_host = build_1d_second_derivative_matrix(self.q_order)
@@ -886,6 +905,8 @@ class BoxDMKLocalEvaluator:
                 self._c_weights_dev,
                 self._nbr_minus_dev,
                 self._nbr_plus_dev,
+                has_minus_dev=self._has_minus_dev,
+                has_plus_dev=self._has_plus_dev,
                 max_batch_bytes=max_batch,
                 transform=tf,
                 cache_owner=self,
@@ -902,6 +923,7 @@ class BoxDMKLocalEvaluator:
                 self._pair_sbox_dev,
                 self._pair_lev_dev,
                 self._pair_mat_ids_dev,
+                pair_ids_dev=self._pair_ids_dev,
                 max_batch_bytes=max_batch,
                 transform=tf,
                 cache_owner=self,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Device-resident multilevel DMK boxtree solver powered by transformed Loopy kernels.
+"""Device-resident multilevel DMK boxtree solver powered by ``loopty 0.8`` kernels.
 
 Implements :class:`DMKBoxTreeSolver`, a Dual-Space Multilevel Kernel-Splitting
 (DMK) solver operating directly on Volumential's :class:`boxtree.Tree`
@@ -24,7 +24,6 @@ at least one of :math:`B_t, B_s` is a non-leaf box.  Under this symmetric rule:
 
 from __future__ import annotations
 
-import inspect
 import itertools
 import math
 from collections.abc import Callable
@@ -38,15 +37,20 @@ import pyopencl.array as cla
 import pyopencl.tools as cl_tools
 from modepy import LegendreGaussQuadrature
 
-from volumential.dmk.loopy_kernels import (
+from volumential._runtime.device import to_host
+from volumential._runtime.tensor_ops import (
     gather_boxes,
     gather_leaf_particles,
-    pw_colleague_translate,
-    pw_directional_colleague_translate,
     scatter_add_leaf_particles,
     scatter_boxes,
     tensor_contract_nd,
 )
+from volumential.dmk.ops import (
+    pw_colleague_translate,
+    pw_directional_colleague_translate,
+    split_neighbor_sentinels,
+)
+from volumential.dmk.splitting import DMKPlanSpec
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 
 
@@ -64,39 +68,22 @@ class DMKKernelProtocol(Protocol):
         ...
 
     def eval_diff_fourier(
-        self, k_vec: np.ndarray, sigma_coarse: float, sigma_fine: float
+        self,
+        k_grid: tuple[np.ndarray, ...],
+        sigma_fine: float,
+        sigma_coarse: float,
     ) -> np.ndarray:
-        """Evaluate difference symbol :math:`\\hat{D}(\\mathbf{k}; \\sigma_c, \\sigma_f)`."""
+        """Evaluate difference symbol :math:`\\hat{D}(\\mathbf{k}; \\sigma_f, \\sigma_c)`."""
         ...
 
     def eval_root_fourier(
-        self, k_vec: np.ndarray, sigma_root: float, *args: Any, **kwargs: Any
+        self,
+        k_grid: tuple[np.ndarray, ...],
+        sigma_root: float,
+        r_trunc: float,
     ) -> np.ndarray:
         """Evaluate windowed root symbol :math:`\\hat{G}_{\\mathrm{root}}(\\mathbf{k}; \\sigma_0)`."""
         ...
-
-
-@dataclass(frozen=True)
-class DMKPlanSpec:
-    """Parameter plan for :class:`DMKBoxTreeSolver`.
-
-    Any duck-typed plan object (such as one returned by
-    ``volumential.dmk.splitting.select_dmk_parameters``) carrying compatible
-    attributes or per-level grid hooks is accepted directly by
-    :class:`DMKBoxTreeSolver`.
-    """
-
-    eps: float
-    dim: int
-    n_proxy: int
-    n_pw: int
-    sigma_factor: float
-    pw_period_factor: float = 3.0
-    n_pw_root: int | None = None
-    root_period_factor: float | None = None
-    root_window_factor: float | None = None
-    proxy_basis: str = "chebyshev"
-    pw_grid_kind: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -108,7 +95,9 @@ class _PWSlabPlan:
     inner_offset: int
     inner_count: int
     nbr_minus_dev: tuple[cla.Array, ...]
+    has_minus_dev: tuple[cla.Array, ...]
     nbr_plus_dev: tuple[cla.Array, ...]
+    has_plus_dev: tuple[cla.Array, ...]
 
 
 @dataclass(frozen=True)
@@ -118,8 +107,8 @@ class _PWCSRChunkPlan:
     src_proxy_slots_dev: cla.Array  # (n_src_chunk,) int32
     tgt_proxy_slots_dev: cla.Array  # (n_tgt_chunk,) int32
     csr_starts_dev: cla.Array  # (n_tgt_chunk + 1,) int32
-    pair_sbox_dev: cla.Array  # (max(n_pairs_chunk, 1),) int32
-    pair_shift_ids_dev: cla.Array  # (max(n_pairs_chunk, 1), dim) int32
+    pair_sbox_dev: cla.Array  # (n_pairs_chunk,) int32
+    pair_sids_1d_dev: tuple[cla.Array, ...]  # dim arrays of (n_pairs_chunk,) int32
 
 
 @dataclass(frozen=True)
@@ -133,15 +122,17 @@ class _LevelPWPlan:
     active_boxes_host: np.ndarray  # (n_active,) int32 tree box IDs
     active_boxes_dev: cla.Array  # (n_active,) int32 proxy slot IDs
     csr_starts_dev: cla.Array  # (n_active + 1,) int32
-    pair_sbox_dev: cla.Array  # (max(n_pairs, 1),) int32
-    pair_shift_ids_dev: cla.Array  # (max(n_pairs, 1), dim) int32
+    pair_sbox_dev: cla.Array  # (n_pairs,) int32
+    pair_sids_1d_dev: tuple[cla.Array, ...]  # dim arrays of (n_pairs,) int32
     shifts_1d_dev: tuple[cla.Array, ...]  # dim arrays of (n_codes, n_pw_a)
     symbol_dev: cla.Array  # (n_out, n_in, *pw_shape)
     proxy2pw_mats_dev: tuple[cla.Array, ...]  # dim arrays of (n_pw_a, n_proxy)
     pw2proxy_mats_dev: tuple[cla.Array, ...]  # dim arrays of (n_proxy, n_pw_a)
     zero_val_host: np.ndarray  # (n_out, n_in) exact D_ell(0) from Fourier sum
     nbr_minus_dev: tuple[cla.Array, ...] | None = None
+    has_minus_dev: tuple[cla.Array, ...] | None = None
     nbr_plus_dev: tuple[cla.Array, ...] | None = None
+    has_plus_dev: tuple[cla.Array, ...] | None = None
     shifts_minus_dev: tuple[cla.Array, ...] | None = None
     shifts_plus_dev: tuple[cla.Array, ...] | None = None
     grid_spans: tuple[int, ...] | None = None
@@ -163,9 +154,35 @@ class _OctantLevelMap:
 
 def _to_host(arr: Any, queue: cl.CommandQueue | None = None) -> np.ndarray:
     """Convert a PyOpenCL array (frozen or queue-bound) or array-like to NumPy."""
-    if isinstance(arr, cla.Array):
-        return arr.get(queue=queue)
-    return np.asarray(arr)
+    return to_host(queue, arr)
+
+
+def _upload_split_neighbors(
+    queue: cl.CommandQueue,
+    nbr_list: list[np.ndarray],
+) -> tuple[tuple[cla.Array, ...], tuple[cla.Array, ...]]:
+    """Split sentinel ``-1`` neighbor arrays on host and upload ``(safe_idx, has_nbr)``."""
+    safe_devs: list[cla.Array] = []
+    has_devs: list[cla.Array] = []
+    for arr in nbr_list:
+        safe_h, has_h = split_neighbor_sentinels(arr)
+        safe_devs.append(cla.to_device(queue, safe_h))
+        has_devs.append(cla.to_device(queue, has_h))
+    return tuple(safe_devs), tuple(has_devs)
+
+
+def _upload_pair_sids_1d(
+    queue: cl.CommandQueue,
+    pair_sids: np.ndarray,
+    dim: int,
+) -> tuple[cla.Array, ...]:
+    """Split 2D ``(n_pairs, dim)`` shift IDs into ``dim`` contiguous 1D device arrays."""
+    if pair_sids.shape[0] == 0:
+        return tuple(cla.empty(queue, (0,), dtype=np.int32) for _ in range(dim))
+    return tuple(
+        cla.to_device(queue, np.ascontiguousarray(pair_sids[:, ax], dtype=np.int32))
+        for ax in range(dim)
+    )
 
 
 def _proxy_nodes_1d(n_proxy: int, basis: str = "chebyshev") -> np.ndarray:
@@ -192,38 +209,6 @@ def _proxy_nodes_1d(n_proxy: int, basis: str = "chebyshev") -> np.ndarray:
     )
 
 
-def _uniform_pw_grid_1d(
-    n_pw: int,
-    h_pw: float,
-    grid_kind: str = "auto",
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return symmetric 1D trapezoidal Fourier nodes ``k_1d`` and weights ``w_1d``."""
-    if n_pw < 1:
-        raise ValueError(f"n_pw must be >= 1, got {n_pw!r}")
-    if h_pw <= 0.0:
-        raise ValueError(f"h_pw must be > 0, got {h_pw!r}")
-
-    if grid_kind == "auto":
-        kind = "centered" if (n_pw % 2 == 1) else "midpoint"
-    else:
-        kind = grid_kind
-
-    if kind == "centered":
-        half = (n_pw - 1) / 2.0
-        m = np.arange(n_pw, dtype=np.float64) - half
-    elif kind == "midpoint":
-        half = n_pw / 2.0
-        m = (np.arange(n_pw, dtype=np.float64) - half) + 0.5
-    else:
-        raise ValueError(
-            f"unknown pw_grid_kind={grid_kind!r}; expected 'auto', 'centered', or 'midpoint'"
-        )
-
-    k_1d = np.ascontiguousarray(m * h_pw, dtype=np.float64)
-    w_1d = np.full(n_pw, h_pw / (2.0 * math.pi), dtype=np.float64)
-    return k_1d, w_1d
-
-
 def _normalize_kernel_eval(
     arr: np.ndarray,
     n_out: int,
@@ -244,85 +229,20 @@ def _normalize_kernel_eval(
     )
 
 
-def _call_root_fourier(
-    kernel: Any,
-    k_grids: tuple[np.ndarray, ...],
-    k_vec: np.ndarray,
-    sigma_root: float,
-    window_radius: float,
-) -> np.ndarray:
-    """Invoke ``kernel.eval_root_fourier`` supporting both tuple and stacked k-grids."""
-    fn = kernel.eval_root_fourier
-    sig = inspect.signature(fn)
-    params = list(sig.parameters.values())
-    first_name = params[0].name if params else ""
-    k_arg: Any = k_grids if first_name == "k_grid" else k_vec
-    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-    pos_params = [
-        p
-        for p in params
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if "window_radius" in sig.parameters:
-        return fn(k_arg, sigma_root, window_radius=window_radius)
-    if "r_trunc" in sig.parameters:
-        return fn(k_arg, sigma_root, r_trunc=window_radius)
-    if has_var_pos or len(pos_params) >= 3:
-        return fn(k_arg, sigma_root, window_radius)
-    if has_var_kw:
-        return fn(k_arg, sigma_root, window_radius=window_radius)
-    return fn(k_arg, sigma_root)
-
-
-def _call_diff_fourier(
-    kernel: Any,
-    k_grids: tuple[np.ndarray, ...],
-    k_vec: np.ndarray,
-    sigma_fine: float,
-    sigma_coarse: float,
-) -> np.ndarray:
-    """Invoke ``kernel.eval_diff_fourier`` honoring parameter order and k-grid shape."""
-    fn = kernel.eval_diff_fourier
-    sig = inspect.signature(fn)
-    params = list(sig.parameters.values())
-    first_name = params[0].name if params else ""
-    second_name = params[1].name if len(params) >= 2 else ""
-    k_arg: Any = k_grids if first_name == "k_grid" else k_vec
-    if second_name == "sigma_coarse":
-        return fn(k_arg, sigma_coarse, sigma_fine)
-    return fn(k_arg, sigma_fine, sigma_coarse)
-
-
-def _resolve_plan_sigma(plan: Any, level: int, box_extent: float) -> float:
+def _resolve_plan_sigma(
+    plan: DMKPlanSpec, level: int, box_extent: float | None = None
+) -> float:
     """Extract splitting scale :math:`\\sigma_\\ell` for *level* from *plan*."""
-    if hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
-        if level == 0:
-            return float(plan.root_level.sigma_fine)
-        diff_levels = plan.diff_levels
-        if level - 1 < len(diff_levels):
-            return float(diff_levels[level - 1].sigma_fine)
-        return float(plan.root_level.sigma_fine) * (0.5**level)
-    if hasattr(plan, "sigma_for_level") and callable(plan.sigma_for_level):
-        fn = plan.sigma_for_level
-        n_params = len(inspect.signature(fn).parameters)
-        return float(fn(level, box_extent) if n_params >= 2 else fn(level))
-    sigma_levels = getattr(plan, "sigma_levels", None)
-    if sigma_levels is not None:
-        return float(sigma_levels[level])
-    sigma_factor = getattr(plan, "sigma_factor", None)
-    if sigma_factor is None:
-        sigma_factor = getattr(plan, "sigma_over_b", None)
-    if sigma_factor is None:
-        raise AttributeError(
-            "plan must provide root_level/diff_levels, sigma_for_level, sigma_levels, "
-            "sigma_factor, or sigma_over_b"
-        )
-    return float(sigma_factor) * float(box_extent)
+    _ = box_extent
+    if level == 0:
+        return float(plan.root_level.sigma_fine)
+    if level - 1 < len(plan.diff_levels):
+        return float(plan.diff_levels[level - 1].sigma_fine)
+    return float(plan.root_level.sigma_fine) * (0.5**level)
 
 
 def _resolve_plan_pw_grid(
-    plan: Any,
+    plan: DMKPlanSpec,
     dim: int,
     level: int,
     box_extent: float,
@@ -330,87 +250,34 @@ def _resolve_plan_pw_grid(
     is_root: bool,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Return ``(k_1d, w_1d, window_radius)`` for a root or difference level."""
-    if hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
-        plan_root_ext = getattr(plan, "root_extent", None)
-        if plan_root_ext is not None and is_root:
-            if not math.isclose(
-                float(plan_root_ext), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
-            ):
-                raise ValueError(
-                    f"DMK plan root_extent ({float(plan_root_ext)!r}) does not match "
-                    f"tree root_extent ({float(box_extent)!r})"
-                )
-        if is_root:
-            lvl = plan.root_level
-            r_trunc = math.sqrt(dim) * float(box_extent)
-            return (
-                np.asarray(lvl.k_1d, dtype=np.float64),
-                np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
-                r_trunc,
-            )
-        lvl = plan.diff_levels[level]
+    if is_root:
         if not math.isclose(
-            float(lvl.box_extent), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
+            float(plan.root_extent), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
         ):
             raise ValueError(
-                f"DMK plan level {level} box_extent ({float(lvl.box_extent)!r}) does not "
-                f"match tree box_extent ({float(box_extent)!r})"
+                f"DMK plan root_extent ({float(plan.root_extent)!r}) does not match "
+                f"tree root_extent ({float(box_extent)!r})"
             )
+        lvl = plan.root_level
+        r_trunc = math.sqrt(dim) * float(box_extent)
         return (
             np.asarray(lvl.k_1d, dtype=np.float64),
             np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
-            0.0,
+            r_trunc,
         )
-
-    grid_kind = getattr(plan, "pw_grid_kind", "auto")
-    if is_root:
-        if hasattr(plan, "root_pw_grid") and callable(plan.root_pw_grid):
-            res = plan.root_pw_grid(box_extent)
-            if len(res) == 3:
-                return (
-                    np.asarray(res[0], dtype=np.float64),
-                    np.asarray(res[1], dtype=np.float64),
-                    float(res[2]),
-                )
-            k_1d, w_1d = res
-            win_fac = getattr(plan, "root_window_factor", None)
-            win_r = float(win_fac) * box_extent if win_fac is not None else math.sqrt(dim) * box_extent
-            return np.asarray(k_1d, dtype=np.float64), np.asarray(w_1d, dtype=np.float64), win_r
-
-        n_pw = getattr(plan, "n_pw_root", None)
-        if n_pw is None:
-            n_pw = getattr(plan, "n_pw", None) or getattr(plan, "pw_order", None)
-        if n_pw is None:
-            raise AttributeError("plan must provide n_pw (or n_pw_root / pw_order)")
-        win_fac = getattr(plan, "root_window_factor", None)
-        window_radius = (
-            float(win_fac) * box_extent
-            if win_fac is not None
-            else (math.sqrt(dim) + 0.05) * box_extent
+    lvl = plan.diff_levels[level]
+    if not math.isclose(
+        float(lvl.box_extent), float(box_extent), rel_tol=1e-9, abs_tol=1e-12
+    ):
+        raise ValueError(
+            f"DMK plan level {level} box_extent ({float(lvl.box_extent)!r}) does not "
+            f"match tree box_extent ({float(box_extent)!r})"
         )
-        period_fac = getattr(plan, "root_period_factor", None)
-        if period_fac is None:
-            base_pf = float(getattr(plan, "pw_period_factor", 3.0))
-            period_fac = max(base_pf, (window_radius / box_extent) + 1.05)
-        h_pw = (2.0 * math.pi) / (float(period_fac) * box_extent)
-        k_1d, w_1d = _uniform_pw_grid_1d(int(n_pw), h_pw, grid_kind=grid_kind)
-        return k_1d, w_1d, window_radius
-
-    if hasattr(plan, "level_pw_grid") and callable(plan.level_pw_grid):
-        k_1d, w_1d = plan.level_pw_grid(level, box_extent)
-        return np.asarray(k_1d, dtype=np.float64), np.asarray(w_1d, dtype=np.float64), 0.0
-
-    n_pw = getattr(plan, "n_pw", None) or getattr(plan, "pw_order", None)
-    if n_pw is None:
-        raise AttributeError("plan must provide n_pw or pw_order")
-    h_pw_factor = getattr(plan, "h_pw_factor", None)
-    if h_pw_factor is not None:
-        h_pw = float(h_pw_factor) / box_extent
-    else:
-        period_fac = float(getattr(plan, "pw_period_factor", 3.0))
-        h_pw = (2.0 * math.pi) / (period_fac * box_extent)
-    k_1d, w_1d = _uniform_pw_grid_1d(int(n_pw), h_pw, grid_kind=grid_kind)
-    return k_1d, w_1d, 0.0
+    return (
+        np.asarray(lvl.k_1d, dtype=np.float64),
+        np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
+        0.0,
+    )
 
 
 def _build_leaf_gather_indices(
@@ -484,8 +351,8 @@ def _find_colleagues_at_level(
         return (
             np.empty(0, dtype=np.int32),
             np.zeros(1, dtype=np.int32),
-            np.zeros(1, dtype=np.int32),
-            np.zeros((1, dim), dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            np.empty((0, dim), dtype=np.int32),
         )
 
     centers = box_centers[:, level_boxes].T  # (n_lev, dim)
@@ -506,8 +373,8 @@ def _find_colleagues_at_level(
         return (
             np.empty(0, dtype=np.int32),
             np.zeros(1, dtype=np.int32),
-            np.zeros(1, dtype=np.int32),
-            np.zeros((1, dim), dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            np.empty((0, dim), dtype=np.int32),
         )
 
     # First pass: collect pairs in level-local positions
@@ -537,8 +404,8 @@ def _find_colleagues_at_level(
         return (
             np.empty(0, dtype=np.int32),
             np.zeros(1, dtype=np.int32),
-            np.zeros(1, dtype=np.int32),
-            np.zeros((1, dim), dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            np.empty((0, dim), dtype=np.int32),
         )
 
     t_arr = np.asarray(t_list, dtype=np.int32)
@@ -635,7 +502,7 @@ def _try_hermitian_halfspace_axis(
     dim: int,
     n_out: int,
     n_in: int,
-    eval_probe: Callable[[tuple[np.ndarray, ...], np.ndarray], np.ndarray],
+    eval_probe: Callable[[tuple[np.ndarray, ...]], np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(k_last, w_last)`` sliced to the Hermitian half-space when exact.
 
@@ -662,8 +529,8 @@ def _try_hermitian_halfspace_axis(
     )
     k_pos = tuple(p_vecs[a] for a in range(dim))
     k_neg = tuple(-p_vecs[a] for a in range(dim))
-    s_pos = _normalize_kernel_eval(eval_probe(k_pos, p_vecs), n_out, n_in, (3,))
-    s_neg = _normalize_kernel_eval(eval_probe(k_neg, -p_vecs), n_out, n_in, (3,))
+    s_pos = _normalize_kernel_eval(eval_probe(k_pos), n_out, n_in, (3,))
+    s_neg = _normalize_kernel_eval(eval_probe(k_neg), n_out, n_in, (3,))
     if np.iscomplexobj(s_pos) and float(np.max(np.abs(np.imag(s_pos)))) > 1e-12 * max(
         float(np.max(np.abs(s_pos))), 1.0
     ):
@@ -788,8 +655,8 @@ class DMKBoxTreeSolver:
         nodes (e.g. from :func:`volumential.mesh.meshgen.build_geometry_info` or
         :func:`volumential.mesh.tree.build_particle_tree_from_box_tree`).
     :arg kernel: DMK kernel object implementing :class:`DMKKernelProtocol`.
-    :arg plan: :class:`DMKPlanSpec` (or duck-typed plan from
-        ``volumential.dmk.splitting.select_dmk_parameters``).
+    :arg plan: :class:`~volumential.dmk.splitting.DMKPlanSpec` from
+        :func:`~volumential.dmk.splitting.select_dmk_parameters`.
     :arg trav: optional :class:`boxtree.traversal.FMMTraversalInfo` providing
         List 1 neighbor lists (computed geometrically when omitted).
     :arg q_order: optional 1D Gauss-Legendre quadrature order per leaf axis
@@ -818,7 +685,7 @@ class DMKBoxTreeSolver:
         queue: cl.CommandQueue,
         tree: Any,
         kernel: DMKKernelProtocol,
-        plan: Any,
+        plan: DMKPlanSpec,
         *,
         trav: Any | None = None,
         q_order: int | None = None,
@@ -852,7 +719,8 @@ class DMKBoxTreeSolver:
                 "(OUT_OF_ORDER_EXEC_MODE_ENABLE is not supported with ImmediateAllocator)"
             )
         self.max_workspace_bytes = int(max_workspace_bytes)
-        self._dmk_executors: dict[tuple[Any, ...], Any] = {}
+        self._dmk_loopty_compiled: dict[tuple[Any, ...], Any] = {}
+        self._runtime_loopty_compiled: dict[tuple[Any, ...], Any] = {}
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(queue))
 
         self.dim = int(kernel.dim)
@@ -961,10 +829,6 @@ class DMKBoxTreeSolver:
         # Precompute 1D proxy nodes & P2Proxy / Proxy2P / Parent2Child / Proxy2Parent
         resolved_n_proxy = n_proxy
         if resolved_n_proxy is None:
-            resolved_n_proxy = getattr(plan, "n_proxy", None)
-        if resolved_n_proxy is None:
-            resolved_n_proxy = getattr(plan, "proxy_order", None)
-        if resolved_n_proxy is None and hasattr(plan, "root_level") and hasattr(plan, "diff_levels"):
             import scipy.special as sp
 
             from volumential.dmk.kernels import DMKKernel
@@ -973,7 +837,7 @@ class DMKBoxTreeSolver:
             # DMKKernel subclasses; retain the conservative frequency-only bound for
             # arbitrary custom DMKKernelProtocol implementations.
             use_radial_env = isinstance(kernel, DMKKernel)
-            eps_tol = float(getattr(plan, "eps", 1e-6))
+            eps_tol = float(plan.eps)
             level_profiles: list[tuple[np.ndarray, np.ndarray]] = []
 
             # Root level 1D profile
@@ -985,11 +849,8 @@ class DMKBoxTreeSolver:
                     k_pos_r if a == 0 else np.zeros_like(k_pos_r)
                     for a in range(self.dim)
                 )
-                k_r_vec = np.stack(k_r_grids, axis=0)
                 sr_raw = _normalize_kernel_eval(
-                    _call_root_fourier(
-                        kernel, k_r_grids, k_r_vec, self.sigma_levels[0], win_r
-                    ),
+                    kernel.eval_root_fourier(k_r_grids, self.sigma_levels[0], win_r),
                     self.n_out,
                     self.n_in,
                     (k_pos_r.size,),
@@ -1012,11 +873,10 @@ class DMKBoxTreeSolver:
                         k_pos_l if a == 0 else np.zeros_like(k_pos_l)
                         for a in range(self.dim)
                     )
-                    k_l_vec = np.stack(k_l_grids, axis=0)
                     sc_l = self.sigma_levels[lev]
                     sf_l = self.sigma_levels[lev + 1]
                     sl_raw = _normalize_kernel_eval(
-                        _call_diff_fourier(kernel, k_l_grids, k_l_vec, sf_l, sc_l),
+                        kernel.eval_diff_fourier(k_l_grids, sf_l, sc_l),
                         self.n_out,
                         self.n_in,
                         (k_pos_l.size,),
@@ -1041,10 +901,8 @@ class DMKBoxTreeSolver:
                     break
                 p_cand += 1
             resolved_n_proxy = p_cand
-        if resolved_n_proxy is None:
-            raise AttributeError("plan must provide n_proxy, proxy_order, or root_level/diff_levels")
         self.n_proxy = int(resolved_n_proxy)
-        self.proxy_basis = str(getattr(plan, "proxy_basis", "chebyshev"))
+        self.proxy_basis = "chebyshev"
         proxy_nodes = _proxy_nodes_1d(self.n_proxy, self.proxy_basis)
         self.proxy_nodes_host = proxy_nodes
 
@@ -1367,8 +1225,8 @@ class DMKBoxTreeSolver:
             dim=self.dim,
             n_out=self.n_out,
             n_in=self.n_in,
-            eval_probe=lambda kg, kv: _call_root_fourier(
-                self.kernel, kg, kv, self.sigma_levels[0], win_r
+            eval_probe=lambda kg: self.kernel.eval_root_fourier(
+                kg, self.sigma_levels[0], win_r
             ),
         )
         k_axes = (*([k_1d] * (self.dim - 1)), k_last)
@@ -1376,10 +1234,9 @@ class DMKBoxTreeSolver:
         pw_shape = tuple(int(k.size) for k in k_axes)
 
         k_grids = tuple(np.meshgrid(*k_axes, indexing="ij"))
-        k_vec = np.stack(k_grids, axis=0)  # (dim, *pw_shape)
         w_nd = np.prod(np.stack(np.meshgrid(*w_axes, indexing="ij"), axis=0), axis=0)
 
-        sym_raw = _call_root_fourier(self.kernel, k_grids, k_vec, self.sigma_levels[0], win_r)
+        sym_raw = self.kernel.eval_root_fourier(k_grids, self.sigma_levels[0], win_r)
         sym = _normalize_kernel_eval(sym_raw, self.n_out, self.n_in, pw_shape)
         sym_weighted = sym * w_nd[None, None, ...]
         zero_val = np.sum(sym_weighted, axis=tuple(range(2, 2 + self.dim)))
@@ -1425,8 +1282,9 @@ class DMKBoxTreeSolver:
             active_boxes_dev=cla.to_device(queue, np.array([0], dtype=np.int32)),
             csr_starts_dev=cla.to_device(queue, np.array([0, 1], dtype=np.int32)),
             pair_sbox_dev=cla.to_device(queue, np.array([0], dtype=np.int32)),
-            pair_shift_ids_dev=cla.to_device(
-                queue, np.zeros((1, self.dim), dtype=np.int32)
+            pair_sids_1d_dev=tuple(
+                cla.to_device(queue, np.zeros(1, dtype=np.int32))
+                for _ in range(self.dim)
             ),
             shifts_1d_dev=(*([shift_one_full] * (self.dim - 1)), shift_one_last),
             symbol_dev=sym_dev,
@@ -1452,8 +1310,8 @@ class DMKBoxTreeSolver:
             dim=self.dim,
             n_out=self.n_out,
             n_in=self.n_in,
-            eval_probe=lambda kg, kv: _call_diff_fourier(
-                self.kernel, kg, kv, sigma_f, sigma_c
+            eval_probe=lambda kg: self.kernel.eval_diff_fourier(
+                kg, sigma_f, sigma_c
             ),
         )
         k_axes = (*([k_1d] * (self.dim - 1)), k_last)
@@ -1461,10 +1319,9 @@ class DMKBoxTreeSolver:
         pw_shape = tuple(int(k.size) for k in k_axes)
 
         k_grids = tuple(np.meshgrid(*k_axes, indexing="ij"))
-        k_vec = np.stack(k_grids, axis=0)
         w_nd = np.prod(np.stack(np.meshgrid(*w_axes, indexing="ij"), axis=0), axis=0)
 
-        sym_raw = _call_diff_fourier(self.kernel, k_grids, k_vec, sigma_f, sigma_c)
+        sym_raw = self.kernel.eval_diff_fourier(k_grids, sigma_f, sigma_c)
         sym = _normalize_kernel_eval(sym_raw, self.n_out, self.n_in, pw_shape)
         sym_weighted = sym * w_nd[None, None, ...]
         zero_val = np.sum(sym_weighted, axis=tuple(range(2, 2 + self.dim)))
@@ -1522,15 +1379,17 @@ class DMKBoxTreeSolver:
             active_boxes, self.box_centers_host, self.is_leaf_host, b_ell
         )
         nbr_minus_dev = None
+        has_minus_dev = None
         nbr_plus_dev = None
+        has_plus_dev = None
         shifts_minus_dev = None
         shifts_plus_dev = None
         grid_spans: tuple[int, ...] | None = None
         if dir_nbrs is not None:
             ordered_active, grid_spans, nm_list, np_list = dir_nbrs
             active_boxes = ordered_active
-            nbr_minus_dev = tuple(cla.to_device(queue, arr) for arr in nm_list)
-            nbr_plus_dev = tuple(cla.to_device(queue, arr) for arr in np_list)
+            nbr_minus_dev, has_minus_dev = _upload_split_neighbors(queue, nm_list)
+            nbr_plus_dev, has_plus_dev = _upload_split_neighbors(queue, np_list)
             # Source at target - e_a (nbr_minus) has c_t - c_s = +b_ell -> shift code +1 (index 2).
             # Source at target + e_a (nbr_plus)  has c_t - c_s = -b_ell -> shift code -1 (index 0).
             sh_m_full = cla.to_device(queue, np.ascontiguousarray(shifts_full[2]))
@@ -1554,14 +1413,16 @@ class DMKBoxTreeSolver:
             ),
             csr_starts_dev=cla.to_device(queue, csr_starts),
             pair_sbox_dev=cla.to_device(queue, pair_sbox),
-            pair_shift_ids_dev=cla.to_device(queue, pair_sids),
+            pair_sids_1d_dev=_upload_pair_sids_1d(queue, pair_sids, self.dim),
             shifts_1d_dev=(*([shifts_dev] * (self.dim - 1)), shifts_last_dev),
             symbol_dev=sym_dev,
             proxy2pw_mats_dev=(*([m_p2pw_dev] * (self.dim - 1)), m_p2pw_last_dev),
             pw2proxy_mats_dev=(*([m_pw2p_dev] * (self.dim - 1)), m_pw2p_last_dev),
             zero_val_host=np.asarray(zero_val),
             nbr_minus_dev=nbr_minus_dev,
+            has_minus_dev=has_minus_dev,
             nbr_plus_dev=nbr_plus_dev,
+            has_plus_dev=has_plus_dev,
             shifts_minus_dev=shifts_minus_dev,
             shifts_plus_dev=shifts_plus_dev,
             grid_spans=grid_spans,
@@ -1616,6 +1477,8 @@ class DMKBoxTreeSolver:
                         h1 = min(nx, x1 + 1)
                         h_spans = (h1 - h0, *tail_spans)
                         nm_s, np_s = _build_cartesian_neighbors(h_spans)
+                        nm_safe_dev, nm_has_dev = _upload_split_neighbors(queue, nm_s)
+                        np_safe_dev, np_has_dev = _upload_split_neighbors(queue, np_s)
                         halo_slots = active_slots[h0 * plane_size : h1 * plane_size]
                         tgt_slots = active_slots[x0 * plane_size : x1 * plane_size]
                         slab_list.append(
@@ -1628,12 +1491,10 @@ class DMKBoxTreeSolver:
                                 ),
                                 inner_offset=(x0 - h0) * plane_size,
                                 inner_count=(x1 - x0) * plane_size,
-                                nbr_minus_dev=tuple(
-                                    cla.to_device(queue, arr) for arr in nm_s
-                                ),
-                                nbr_plus_dev=tuple(
-                                    cla.to_device(queue, arr) for arr in np_s
-                                ),
+                                nbr_minus_dev=nm_safe_dev,
+                                has_minus_dev=nm_has_dev,
+                                nbr_plus_dev=np_safe_dev,
+                                has_plus_dev=np_has_dev,
                             )
                         )
                     slabs = tuple(slab_list)
@@ -1690,8 +1551,8 @@ class DMKBoxTreeSolver:
                             local_sbox = inv.astype(np.int32)
                         else:
                             src_slots = np.zeros(1, dtype=np.int32)
-                            local_sbox = np.zeros(1, dtype=np.int32)
-                            sub_sids = np.zeros((1, self.dim), dtype=np.int32)
+                            local_sbox = np.empty(0, dtype=np.int32)
+                            sub_sids = np.empty((0, self.dim), dtype=np.int32)
                         chunk_list.append(
                             _PWCSRChunkPlan(
                                 src_proxy_slots_dev=cla.to_device(
@@ -1707,8 +1568,8 @@ class DMKBoxTreeSolver:
                                 pair_sbox_dev=cla.to_device(
                                     queue, np.ascontiguousarray(local_sbox, dtype=np.int32)
                                 ),
-                                pair_shift_ids_dev=cla.to_device(
-                                    queue, np.ascontiguousarray(sub_sids, dtype=np.int32)
+                                pair_sids_1d_dev=_upload_pair_sids_1d(
+                                    queue, sub_sids, self.dim
                                 ),
                             )
                         )
@@ -2079,7 +1940,7 @@ class DMKBoxTreeSolver:
             rp.shifts_1d_dev,
             rp.csr_starts_dev,
             rp.pair_sbox_dev,
-            rp.pair_shift_ids_dev,
+            rp.pair_sids_1d_dev,
             transform=tf,
             cache_owner=self,
             wait_for=[evt],
@@ -2163,6 +2024,8 @@ class DMKBoxTreeSolver:
                         lp_plan.shifts_plus_dev,
                         slab.nbr_minus_dev,
                         slab.nbr_plus_dev,
+                        has_minus_dev=slab.has_minus_dev,
+                        has_plus_dev=slab.has_plus_dev,
                         transform=tf,
                         cache_owner=self,
                         wait_for=[evt],
@@ -2256,7 +2119,7 @@ class DMKBoxTreeSolver:
                         lp_plan.shifts_1d_dev,
                         ch_plan.csr_starts_dev,
                         ch_plan.pair_sbox_dev,
-                        ch_plan.pair_shift_ids_dev,
+                        ch_plan.pair_sids_1d_dev,
                         transform=tf,
                         cache_owner=self,
                         wait_for=[evt],
@@ -2310,7 +2173,9 @@ class DMKBoxTreeSolver:
                 del src_proxy
                 if (
                     lp_plan.nbr_minus_dev is not None
+                    and lp_plan.has_minus_dev is not None
                     and lp_plan.nbr_plus_dev is not None
+                    and lp_plan.has_plus_dev is not None
                     and lp_plan.shifts_minus_dev is not None
                     and lp_plan.shifts_plus_dev is not None
                 ):
@@ -2322,6 +2187,8 @@ class DMKBoxTreeSolver:
                         lp_plan.shifts_plus_dev,
                         lp_plan.nbr_minus_dev,
                         lp_plan.nbr_plus_dev,
+                        has_minus_dev=lp_plan.has_minus_dev,
+                        has_plus_dev=lp_plan.has_plus_dev,
                         transform=tf,
                         cache_owner=self,
                         wait_for=[evt],
@@ -2335,7 +2202,7 @@ class DMKBoxTreeSolver:
                         lp_plan.shifts_1d_dev,
                         lp_plan.csr_starts_dev,
                         lp_plan.pair_sbox_dev,
-                        lp_plan.pair_shift_ids_dev,
+                        lp_plan.pair_sids_1d_dev,
                         transform=tf,
                         cache_owner=self,
                         wait_for=[evt],

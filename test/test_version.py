@@ -31,7 +31,7 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
         "mesh/interpolation.py",
         "tables/table.py",
         "tables/list1.py",
-        "dmk/loopy_kernels.py",
+        "dmk/ops.py",
     ]
     generated_kernel_modules += sorted(
         f"_runtime/{path.name}"
