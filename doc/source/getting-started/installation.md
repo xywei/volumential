@@ -115,10 +115,11 @@ clone avoids downloading unnecessary blobs on first checkout:
   git clone --depth=1 https://github.com/xywei/volumential.git
   ```
 
-  Note that `--depth=1` omits historical commits such as `7c75ed1` needed by
-  the optional `git archive` boxtree traversal regression check later on this
-  page; use `--filter=blob:none` above (or fetch that commit explicitly) if
-  you plan to run that historical check.
+  Note that `--depth=1` omits historical commits such as `7c75ed1` required by
+  the `git archive` boxtree traversal regression check later on this page
+  (which is required before using the environment for validation/evidence
+  runs); use `--filter=blob:none` above (or fetch commit `7c75ed1` explicitly)
+  when running that check.
 :::
 
 Three lines there are load-bearing, and they fail differently if you skip

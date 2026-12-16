@@ -22,8 +22,9 @@ Note on the Flatiron FMM backend: the low-level
 {class}`~volumential.fmm.flatiron.FlatironFMMVolumeSolver` supports 2D and 3D
 Stokes via its string kernel selector, whereas the high-level symbolic
 {class}`~volumential.source.VolumePotentialSource` with `backend="flatiron"`
-accepts Laplace, Helmholtz, and Yukawa `sumpy` kernels (for Stokes potentials
-through `VolumePotentialSource`, use `backend="sumpy"` or `"auto"`).
+accepts Laplace and Helmholtz `sumpy` kernels (for Stokes or Yukawa potentials
+through `VolumePotentialSource`, use `backend="sumpy"` or `"auto"`, or a DMK
+backend for Yukawa).
 
 See {doc}`derivative_support` for source/target/mixed derivative wrapper rules,
 {doc}`windowed-rke-tables` for parameterized Helmholtz/Yukawa assembly,

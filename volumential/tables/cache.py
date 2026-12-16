@@ -781,7 +781,7 @@ class NearFieldInteractionTableManager:
 
     def _resolve_table_dtype(self, kwargs):
         req_dtype = kwargs.get("dtype")
-        return np.dtype(self.dtype if req_dtype is None else req_dtype)
+        return np.dtype(self.dtype if req_dtype is None else req_dtype).type
 
     def _kwargs_for_cache_storage(self, kwargs):
         cache_kwargs = dict(kwargs)

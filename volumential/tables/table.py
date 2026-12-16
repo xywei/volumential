@@ -560,7 +560,7 @@ class NearFieldInteractionTable:
         """
         self.quad_order = quad_order
         self.dim = dim
-        self.dtype = dtype
+        self.dtype = np.dtype(dtype).type
 
         assert source_box_extent > 0
         self.source_box_extent = source_box_extent

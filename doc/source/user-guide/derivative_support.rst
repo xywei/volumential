@@ -294,8 +294,10 @@ Yukawa requires Sumpy.
 In ``test/test_mixed_screened.py``, the compact manufactured volume field
 validates the ``fmmlib`` backend for Helmholtz with ``split=False``, and
 validates both ``split=False`` and ``split=True`` with the ``sumpy`` backend
-(for both Helmholtz and Yukawa). Both
-backends use exactly the same near-field tables. The Sumpy setup declares a
+(for both Helmholtz and Yukawa). In the unsplit (``split=False``) case, both
+backends use exactly the same preassembled screened near-field tables (for
+``split=True``, Sumpy uses Laplace tables and assembles the screened correction
+online). The Sumpy setup declares a
 single source dipole shared by the two target gradient outputs. On the
 36-target smoke mesh, both backends recovered the manufactured field with
 relative L2 error 0.145.
