@@ -112,13 +112,23 @@ wrangler, windowed RKE tables, orbit symmetry, derivatives, and supported
 kernels.
 :::
 
-:::{grid-item-card} {octicon}`light-bulb` Design notes
+:::{grid-item-card} {octicon}`light-bulb` Design notes & Loopty 0.8 kernels
 :link: design-notes/index
 :link-type: doc
 
-Short accounts of the two mechanisms that are easiest to misread from the
-source alone: windowed singular channels with certified assembly, and ORBIT
-canonicalization.
+Core computations documented alongside their live, statically checked
+`loopty 0.8` `@kernel` definitions: 6-layer architecture & 46-kernel catalog,
+PDE-conforming FMM & muted-bubble compression, ORBIT canonicalization, and
+windowed singular channels.
+:::
+
+:::{grid-item-card} {octicon}`cpu` PDE-conforming FMM
+:link: design-notes/pde-conforming-fmm
+:link-type: doc
+
+How local particular-solution splitting, muted-bubble stripping ($O(q^6) \to
+O(q^4)$ in 3D), $2^d$-way parity blocking, and fused L2P accelerate volume FMM
+leaf stages.
 :::
 
 :::{grid-item-card} {octicon}`graph` Benchmarks and reproducibility
@@ -153,7 +163,8 @@ release and versioning.
   {doc}`getting-started/first-volume-potential`.
 - Looking for a program close to your problem: {doc}`examples/gallery`, then
   {doc}`examples/index` for run/cost/cache details.
-- Want to understand the machinery: {doc}`user-guide/volume-fmm-workflow`.
+- Want to understand the machinery: {doc}`user-guide/volume-fmm-workflow`,
+  {doc}`design-notes/loopty-kernels`, and {doc}`design-notes/pde-conforming-fmm`.
 - Chasing a slow or wrong table: {doc}`user-guide/table-build-routing` and
   {doc}`user-guide/nearfield_symmetry`.
 - Measuring, or quoting a measurement: {doc}`benchmarks/index`.

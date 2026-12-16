@@ -331,7 +331,10 @@ octant-folded tail for FMMLib's spherical/cylindrical local expansions) with a
 single octant-folded parity decode back to the $q^d$ nodes. Unsupported kernels
 (such as Heat or directional source derivatives), coarse high-frequency boxes
 exceeding the local Neumann radius, partial boxes, and non-PDE-conforming
-expansions automatically fall back to the standard path.
+expansions automatically fall back to the standard path. See
+{doc}`../design-notes/pde-conforming-fmm` for the mathematical derivation,
+muted-bubble compression, and live Loopty 0.8 kernels behind this engine, and
+{doc}`../design-notes/loopty-kernels` for the architecture and schedule guide.
 
 ## Flatiron `fmm2dpy` / `fmm3dpy` and `pydmk` bridges
 
