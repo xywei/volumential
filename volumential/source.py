@@ -75,7 +75,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_BACKENDS = frozenset(
-    {"auto", "sumpy", "fmmlib", "flatiron", "dmk", "box_dmk", "pydmk"}
+    {
+        "auto",
+        "sumpy",
+        "fmmlib",
+        "flatiron",
+        "dmk",
+        "box_dmk",
+        "pydmk",
+        "flatiron_pdmk",
+        "flatiron_bdmk",
+        "bdmk",
+    }
 )
 _AXIS_SUFFIXES = ("Dx", "Dy", "Dz")
 
@@ -537,7 +548,18 @@ def _to_dmk_kernel(
         return LaplaceDMKKernel(int(knl.dim))
     if isinstance(knl, HelmholtzKernel):
         k_val = _scalar_kernel_arg_value(kernel_args[knl.helmholtz_k_name])
-        return HelmholtzDMKKernel(int(knl.dim), k=complex(k_val))
+        k_c = complex(k_val)
+        if not (math.isfinite(k_c.real) and math.isfinite(k_c.imag)):
+            raise ValueError(
+                "HelmholtzDMKKernel requires a finite real positive "
+                f"wavenumber k; got k={k_val!r}."
+            )
+        if k_c.imag != 0.0:
+            raise ValueError(
+                "HelmholtzDMKKernel only supports real positive wavenumbers "
+                f"(zero imaginary part); got k={k_val!r}."
+            )
+        return HelmholtzDMKKernel(int(knl.dim), k=float(k_c.real))
     if isinstance(knl, YukawaKernel):
         lam_val = _scalar_kernel_arg_value(kernel_args[knl.yukawa_lambda_name])
         return YukawaDMKKernel(int(knl.dim), lam=float(np.real(lam_val)))
@@ -594,7 +616,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         Number of 1D Gauss-Legendre quadrature nodes per box axis (``>= 1``).
     backend:
         Volume evaluator backend: ``"auto"`` (default), ``"sumpy"``,
-        ``"fmmlib"``, ``"flatiron"``, ``"dmk"``, ``"box_dmk"``, or ``"pydmk"``.
+        ``"fmmlib"``, ``"flatiron"``, ``"dmk"``, ``"box_dmk"``,
+        ``"pydmk"`` (alias ``"flatiron_pdmk"``), or ``"flatiron_bdmk"``
+        (alias ``"bdmk"``).
     fmm_level_to_order:
         Optional callable ``(kernel, kernel_args, tree, level) -> int``
         controlling the multipole/local expansion order for FMM backends.
@@ -617,8 +641,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         Optional :class:`~volumential.tables.table.DuffyBuildConfig` for
         on-demand near-field table assembly.
     dmk_eps:
-        Target accuracy tolerance for ``"dmk"``, ``"box_dmk"``, and ``"pydmk"``
-        backends (default ``1e-9``).
+        Target accuracy tolerance for ``"dmk"``, ``"box_dmk"``, ``"pydmk"`` /
+        ``"flatiron_pdmk"``, and ``"flatiron_bdmk"`` / ``"bdmk"`` backends
+        (default ``1e-9``).
     extra_kwargs:
         Optional dictionary of extra backend-specific keyword arguments.
     """
@@ -1334,6 +1359,17 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 output_dtype,
             )
 
+        if backend in ("flatiron_bdmk", "bdmk"):
+            return self._eval_flatiron_bdmk_backend(
+                queue,
+                tree,
+                unique_target_kernels,
+                source_kernels,
+                densities_boxtree,
+                scalar_args,
+                scalar_args_key,
+            )
+
         if len(unique_target_kernels) != 1 or len(densities_boxtree) != 1:
             raise ValueError(
                 f"Backend {backend!r} supports a single scalar target kernel and "
@@ -1367,7 +1403,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                     queue, tree, trav, knl, density_dev, scalar_args, scalar_args_key
                 )
             ]
-        if backend == "pydmk":
+        if backend in ("pydmk", "flatiron_pdmk"):
             return [
                 self._eval_pydmk_backend(
                     queue, tree, trav, knl, density_dev, scalar_args, scalar_args_key
@@ -1675,12 +1711,23 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         solver = self._solver_cache.get(cache_key)
         if solver is None:
             nftable = self._get_table_for_kernel(knl, scalar_args, queue)
-            pydmk_kwargs: dict[str, Any] = {"eps": self._dmk_eps}
+            pydmk_kwargs: dict[str, Any] = {
+                "eps": self._dmk_eps,
+                "quad_order": self._q_order,
+            }
             if isinstance(knl, YukawaKernel):
                 pydmk_kwargs["lam"] = float(
                     np.real(scalar_args[knl.yukawa_lambda_name])
                 )
-            for opt_key in ("backend", "backend_scale"):
+            for opt_key in (
+                "eval_path",
+                "gpu_device_id",
+                "reuse_tree",
+                "tree_api",
+                "rescale_to_unit_box",
+                "backend",
+                "backend_scale",
+            ):
                 if opt_key in self._extra_kwargs:
                     pydmk_kwargs[opt_key] = self._extra_kwargs[opt_key]
             solver = make_pydmk_volume_solver(
@@ -1690,6 +1737,101 @@ class VolumePotentialSource(LayerPotentialSourceBase):
 
         out = solver.evaluate(density_dev, return_device=True)
         return to_device(queue, out, contiguous=True)
+
+    def _eval_flatiron_bdmk_backend(
+        self,
+        queue: cl.CommandQueue,
+        tree: Any,
+        unique_target_kernels: tuple[Kernel, ...],
+        source_kernels: tuple[Kernel, ...],
+        densities_boxtree: list[cla.Array],
+        scalar_args: dict[str, Any],
+        scalar_args_key: tuple[tuple[str, Hashable], ...],
+    ) -> list[cla.Array]:
+        """Evaluate volume potentials/gradients via ``make_flatiron_bdmk_solver``."""
+        from sumpy.kernel import (
+            AxisTargetDerivative,
+            LaplaceKernel,
+            YukawaKernel,
+        )
+
+        from volumential.dmk.flatiron_bdmk import make_flatiron_bdmk_solver
+
+        if len(densities_boxtree) != 1:
+            raise ValueError(
+                "Backend 'flatiron_bdmk' supports a single scalar density; "
+                f"got {len(densities_boxtree)} densities."
+            )
+        if any(sk != sk.get_base_kernel() for sk in source_kernels):
+            raise ValueError(
+                "Backend 'flatiron_bdmk' does not support source-derivative "
+                f"kernels {source_kernels!r}; use backend='sumpy' or 'auto'."
+            )
+
+        base_kernels = {knl.get_base_kernel() for knl in unique_target_kernels}
+        if len(base_kernels) != 1:
+            raise ValueError(
+                "Backend 'flatiron_bdmk' requires all target kernels to share a "
+                f"single base kernel; got {unique_target_kernels!r}."
+            )
+        base_knl = next(iter(base_kernels))
+        if not isinstance(base_knl, (LaplaceKernel, YukawaKernel)):
+            raise ValueError(
+                "Backend 'flatiron_bdmk' supports Laplace and Yukawa kernels "
+                f"(and their first-order target gradients); got {base_knl!r}."
+            )
+
+        need_grad = False
+        for knl in unique_target_kernels:
+            if knl == base_knl:
+                continue
+            if (
+                isinstance(knl, AxisTargetDerivative)
+                and knl.inner_kernel == base_knl
+            ):
+                need_grad = True
+                continue
+            raise ValueError(
+                f"Backend 'flatiron_bdmk' does not support target kernel {knl!r}; "
+                "only base Laplace/Yukawa potentials and first-order target "
+                "gradients are supported."
+            )
+
+        cache_key = ("flatiron_bdmk", repr(base_knl), scalar_args_key, self._dmk_eps)
+        solver = self._solver_cache.get(cache_key)
+        if solver is None:
+            bdmk_kwargs: dict[str, Any] = {
+                "q_order": self._q_order,
+                "eps": self._dmk_eps,
+            }
+            if isinstance(base_knl, YukawaKernel):
+                bdmk_kwargs["lam"] = float(
+                    np.real(scalar_args[base_knl.yukawa_lambda_name])
+                )
+            for opt_key in ("lib_path", "backend", "backend_scale", "ipoly"):
+                if opt_key in self._extra_kwargs:
+                    bdmk_kwargs[opt_key] = self._extra_kwargs[opt_key]
+            solver = make_flatiron_bdmk_solver(
+                queue, tree, base_knl, **bdmk_kwargs
+            )
+            self._solver_cache[cache_key] = solver
+
+        res = solver.evaluate_full(
+            densities_boxtree[0],
+            ifpgh=2 if need_grad else 1,
+            return_device=False,
+        )
+        outputs: list[cla.Array] = []
+        for knl in unique_target_kernels:
+            if knl == base_knl:
+                outputs.append(to_device(queue, res.pot, contiguous=True))
+            else:
+                assert isinstance(knl, AxisTargetDerivative)
+                assert res.grad is not None
+                outputs.append(
+                    to_device(queue, res.grad[int(knl.axis)], contiguous=True)
+                )
+        return outputs
 
     # }}}
 

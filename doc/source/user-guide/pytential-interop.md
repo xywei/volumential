@@ -138,9 +138,10 @@ evaluator:
 | `"sumpy"` | {class}`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler` | Full {mod}`sumpy` FMM + near-field tables |
 | `"fmmlib"` | {class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler` | CPU Fortran FMM for 2D/3D Laplace and Helmholtz |
 | `"flatiron"` | {class}`~volumential.fmm.flatiron.FlatironFMMVolumeSolver` | `fmm2dpy` / `fmm3dpy` bridge with fused List 1 correction |
-| `"dmk"` | {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` | Boxtree-native DMK with near-field List 1 tables |
-| `"box_dmk"` | {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` | Table-free Box-DMK for Laplace and Yukawa |
-| `"pydmk"` | {func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver` | Optional Flatiron `pydmk` volume bridge |
+| `"dmk"` | {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` | Boxtree-native OpenCL DMK with near-field List 1 tables (2D/3D Laplace, Yukawa, and real-wavenumber $k > 0$ Helmholtz) |
+| `"box_dmk"` | {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` | Table-free OpenCL Box-DMK for 2D/3D Laplace and Yukawa |
+| `"pydmk"` / `"flatiron_pdmk"` | {func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver` | Optional Flatiron ``dmk`` 1.0.0 ``pdmk`` + List 1 correction for 2D/3D Laplace and Yukawa (automatic $[0, 1)^d$ rescaling, persistent tree reuse, optional 3D GPU path via `extra_kwargs`) |
+| `"flatiron_bdmk"` / `"bdmk"` | {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` | Optional Flatiron ``BoxDMK`` (``libboxdmk``) table-free volume solver supporting 2D/3D Laplace and Yukawa potentials and first-order target gradients (`sym.grad`) |
 
 When a single symbolic expression evaluates the same source density and kernel
 on multiple targets (for example `vol -> vol` and `vol -> bdry`),
