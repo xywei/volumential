@@ -280,15 +280,20 @@ def test_list4_geometry_count_free_ragged_and_offset_views(
     rng = np.random.default_rng(101)
 
     n_out_boxes, n_rows, ncoeff, ncoarse = 9, 5, 10, 4
-    n_weights, n_src_rows, n_mats = 24, 7, 3
+    n_weights, n_src_rows, n_mats, n_octants = 24, 7, 3, 8
     starts = np.array([0, 2, 2, 5, 6, 9], dtype=np.int32)
     n_pairs = int(starts[-1])
     mat_ids = rng.integers(0, n_mats, size=n_pairs, dtype=np.int32)
+    octant_ids = rng.integers(0, n_octants, size=n_pairs, dtype=np.int32)
     src_rows = rng.integers(0, n_src_rows, size=n_pairs, dtype=np.int32)
     dst_box = np.array([7, 1, 5, 0, 8], dtype=np.int32)
     gather = rng.integers(0, n_weights, size=(n_src_rows, ncoarse), dtype=np.int32)
     weights = rng.standard_normal(n_weights)
     matrices = rng.standard_normal((n_mats, ncoeff, ncoarse))
+    signs = rng.choice([-1.0, 1.0], size=(n_octants, ncoeff)).astype(np.float64)
+    perms = np.stack(
+        [rng.permutation(ncoarse).astype(np.int32) for _ in range(n_octants)]
+    )
 
     out_native = np.zeros((n_out_boxes, ncoeff), dtype=np.float64)
     list4_geometry_apply(
@@ -297,8 +302,11 @@ def test_list4_geometry_count_free_ragged_and_offset_views(
         gather=gather,
         dst_box=dst_box,
         matrix_ids=Arr.ragged(offsets=starts, values=mat_ids),
+        octant_ids=Arr.ragged(offsets=starts, values=octant_ids),
         source_rows=Arr.ragged(offsets=starts, values=src_rows),
         matrices=matrices,
+        signs=signs,
+        perms=perms,
     )
 
     pad = 3
@@ -312,14 +320,17 @@ def test_list4_geometry_count_free_ragged_and_offset_views(
 
     sched = list4_geometry_schedule(transform_kind, wg_size, split_k=split_k)
     compiled = sched.compiled(ctx).checking_once(
-        "gather", "dst_box", "matrix_ids", "source_rows"
+        "gather", "dst_box", "matrix_ids", "octant_ids", "source_rows", "perms"
     )
     gather_d = cla.to_device(queue, gather)
     dst_box_d = cla.to_device(queue, dst_box)
     starts_d = cla.to_device(queue, starts)
     mat_ids_d = cla.to_device(queue, mat_ids)
+    octant_ids_d = cla.to_device(queue, octant_ids)
     src_rows_d = cla.to_device(queue, src_rows)
     matrices_d = cla.to_device(queue, matrices)
+    signs_d = cla.to_device(queue, signs)
+    perms_d = cla.to_device(queue, perms)
 
     for _ in range(2):
         compiled(
@@ -329,8 +340,11 @@ def test_list4_geometry_count_free_ragged_and_offset_views(
             gather=gather_d,
             dst_box=dst_box_d,
             matrix_ids=Rows(mat_ids_d, offsets=starts_d),
+            octant_ids=Rows(octant_ids_d, offsets=starts_d),
             source_rows=Rows(src_rows_d, offsets=starts_d),
             matrices=matrices_d,
+            signs=signs_d,
+            perms=perms_d,
         )
     np.testing.assert_allclose(out_level.get(queue), out_native, rtol=1e-12, atol=1e-12)
     np.testing.assert_array_equal(out_full[: pad * ncoeff].get(queue), 0.0)
