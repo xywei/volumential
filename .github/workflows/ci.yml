@@ -31,8 +31,8 @@ jobs:
           config: .typos.toml
           files: |
             .github/workflows
+            .github/scripts
             volumential
-            scripts
             README.md
             DEVELOPMENT.md
             pyproject.toml
@@ -68,7 +68,7 @@ jobs:
       # pyproject.toml pins the Git dependencies and uv.lock records the same
       # commits.  A pin edited without a relock would leave ``uv sync``
       # installing other commits than the ones a release installs and the
-      # other jobs test; scripts/bump_git_pins.py moves a pin and relocks.
+      # other jobs test; .github/scripts/bump_git_pins.py moves a pin and relocks.
       - name: Check that uv.lock agrees with pyproject.toml
         run: |
           python -m pip install uv
@@ -333,7 +333,7 @@ jobs:
       - name: Report executed cases
         if: always()
         run: >-
-          python3 scripts/validation_report.py pytest.xml validation-cases.csv
+          python3 .github/scripts/validation_report.py pytest.xml validation-cases.csv
           "$GITHUB_STEP_SUMMARY" --require-suite test.test_component_validation_matrix
 
       - name: Upload Linux diagnostics

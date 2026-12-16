@@ -25,10 +25,14 @@ uncompressed `sumpy` volume-Taylor expansions for `table.integral_knl`.
 
 ### Extent-aware graded meshes
 
-The probe `scripts/fractional_extent_refinement.py` evaluates a graded 2D mesh
-with and without `extent_aware=True` (`target_extent_factor=0.6`,
-`--close-orders 1 2 4 8`) and compares against both a matching direct rule and
-an analytic face-formula cell reference:
+Evaluating a graded 2D mesh with and without `extent_aware=True`
+(`target_extent_factor=0.6`) against both a matching direct rule and an
+analytic face-formula cell reference (see `test/test_fractional_cell_constant.py`
+and `test/test_extent_close_lists.py`) yields the table below. The close-order
+`1` rows come directly from `drive_volume_fmm`, whereas the close-order `4`
+rows are post-processed experimental results computed after `drive_volume_fmm`
+returns (`drive_volume_fmm` itself does not expose a close-quadrature order
+option):
 
 | Cells | Radius | Close order per axis | Relative L2 vs. direct rule | Relative L2 vs. exact cells |
 |---:|---:|---:|---:|---:|
@@ -67,8 +71,8 @@ evaluation with `potential_kind=2` validates the exterior array before upload.
 
 ## Related
 
-- {mod}`volumential.tables.table` and {mod}`volumential.kernels.free_space` — API reference for fractional table builders and exterior weights
-  and exterior normalizers.
+- {mod}`volumential.tables.table` and {mod}`volumential.kernels.free_space` —
+  API reference for fractional table builders and exterior normalizers.
 - {doc}`volume-fmm-workflow` — `extent_aware=True` and `target_extent_factor`
   setup.
 - {doc}`supported-kernels` — fractional Laplacian validation coverage.

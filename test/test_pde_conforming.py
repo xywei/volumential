@@ -743,10 +743,21 @@ def test_laplace_derivatives_multi_kernel_source_and_second_order(
             pde_conforming=PDEConformingConfig(truncate_l2p=False, transform="cpu"),
         )
         assert pw_dxy._pde_conforming_engine is not None
-        # Mismatched inferred canonical scaling (power=1 vs expected 2-2=0) falls back cleanly
-        pw_dxy_bad = FPNDSumpyExpansionWrangler(
+        # Inferred canonical scaling (power=2-2=0) now matches the 2nd-order derivative;
+        # explicitly mismatched scaling code still falls back cleanly.
+        pw_dxy_inferred = FPNDSumpyExpansionWrangler(
             ti_dxy, queue, trav, np.float64, l2o, {repr(dxy_knl): tbl_dxy}, q,
             list1_extra_kwargs={"infer_kernel_scaling": True},
+            pde_conforming=True,
+        )
+        assert pw_dxy_inferred._pde_conforming_engine is not None
+        pw_dxy_bad = FPNDSumpyExpansionWrangler(
+            ti_dxy, queue, trav, np.float64, l2o, {repr(dxy_knl): tbl_dxy}, q,
+            list1_extra_kwargs={
+                "infer_kernel_scaling": False,
+                "kernel_scaling_code": "pow(extent, 1)",
+                "kernel_displacement_code": "0.0",
+            },
             pde_conforming=True,
         )
         assert pw_dxy_bad._pde_conforming_engine is None

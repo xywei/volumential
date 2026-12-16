@@ -1,6 +1,4 @@
 import json
-import runpy
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -59,11 +57,16 @@ def test_screened_trace_contact_and_split(helmholtz, extent, parameter):
     ("sumpy", "yukawa", True),
 ])
 def test_screened_overlapping_manufactured_volume(record_property, backend, equation, split):
+    from _mixed_refinement_utils import run_mixed_refinement
     from _opencl_test_utils import create_table_build_queue_or_skip
     if backend == "fmmlib":
         pytest.importorskip("pyfmmlib")
-    run = runpy.run_path(str(Path(__file__).resolve().parents[1]/"scripts"/"mixed_laplace_refinement.py"))["run"]
-    results = run(create_table_build_queue_or_skip(), backend=backend, equation=equation, split=split)
+    results = run_mixed_refinement(
+        create_table_build_queue_or_skip(),
+        backend=backend,
+        equation=equation,
+        split=split,
+    )
     record_property(f"screened_mixed_{backend}_{equation}_{split}", json.dumps(results))
     errors = [row["relative_l2"] for row in results]
     assert errors[2] < errors[1] < errors[0]

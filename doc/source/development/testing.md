@@ -34,6 +34,7 @@ Targeted checks worth running after any environment change:
 ```bash
 uv run pytest -q test/test_import.py
 uv run pytest -q test/test_public_surface.py
+uv run pytest -vv test/test_architecture_and_loopty.py
 uv run pytest -q test/test_duffy_tanh_sinh.py
 ```
 
@@ -67,10 +68,10 @@ needs it, and end-of-session cleanup of stray table caches.
 ## The device of the tests that build their own context
 
 Some tests do not take the `ctx_factory` fixture. The volume FMM regressions,
-the full-accuracy sweeps, the direct references of `test_windowed_rke.py` and
-`test_rke_table_assembly.py`, the manufactured batched Duffy checks and the
-batched FMMLib stage tests need double precision whatever platform the fixture
-was pinned to, and the near-field tables built by the session-scoped
+the full-accuracy sweeps, the direct references of `test_windowed_rke.py`, the
+manufactured batched Duffy checks, and the batched FMMLib stage tests need
+double precision whatever platform the fixture was pinned to, and the
+near-field tables built by the session-scoped
 `table_2d_order1` and by `test_nearfield_potential_table.py` want one queue,
 not one per platform. They get their device from `test/_opencl_test_utils.py`,
 which reads `PYOPENCL_CTX`, not `PYOPENCL_TEST`:
@@ -138,24 +139,28 @@ header says so, as `WARNING: ignoring pytest config in pyproject.toml!`).
 
 ## Examples as tests
 
-Four examples run in a reduced configuration on a pull request **targeting
-`main`** — `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py` and
-`helmholtz3d.py`. On a stacked pull request nothing runs at all; see
-{doc}`ci`.
+Five examples run in a reduced configuration on a pull request **targeting
+`main`** — `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py`,
+`helmholtz3d.py`, and `dmk_multikernel.py`. On a stacked pull request nothing
+runs at all; see {doc}`ci`.
 
 ```bash
 VOLUMENTIAL_EXAMPLE_SMOKE=1 python examples/laplace2d.py
 ```
 
-Smoke mode drops the quadrature order, level count and multipole order and uses
-a separate table cache file, so it finishes in seconds. An example that stops
-working in smoke mode is a broken example.
+Smoke mode drops the quadrature order, level count, and multipole order and
+uses a separate table cache file, so it finishes in seconds. An example that
+stops working in smoke mode is a broken example.
 
-The other maintained examples — `laplace3d.py`, `poisson3d.py` and
-`branched_flow_helmholtz2d.py` — run at full settings in `CI Full`, which has
-no `pull_request` trigger. Nothing gates them on a pull request, so run the one
-you touched yourself.
+The other maintained examples — `laplace3d.py`, `poisson3d.py`,
+`biharmonic_plate_2d.py`, `stokes_volume_2d.py`, and
+`branched_flow_helmholtz2d.py` — are not invoked directly by the standalone
+`Examples (Smoke)` job and run as full scripts only in `CI Full` (which has no
+`pull_request` trigger) or locally. Note that
+`test/test_branched_flow_example.py` does run a branched-flow smoke solve
+inside the default pull-request pytest suite (`Testing (Linux)`), while the
+other four have no pull-request gate, so run any of them you touch yourself.
 
-Those four smoke examples are now the whole of the `Examples (Smoke)` job. It
+Those five smoke examples are now the whole of the `Examples (Smoke)` job. It
 used to run five benchmark drivers' smoke modes beside them; the drivers left
 the tree, and the job's benchmark lines left with them.

@@ -1,95 +1,59 @@
-"""Adaptive refinement for a source with local features.
+# SPDX-License-Identifier: MIT
+"""Adaptive 2:1-balanced refinement for a 2D Laplace source with local features.
 
-This example evaluates the Laplace volume potential over [-0.5, 0.5]^2 twice,
-on a uniform tree and on an adaptive tree with at most as many leaves, and
-compares both against the same reference.
+Compares a uniform :class:`~volumential.mesh.BoxTree` against an adaptive tree
+built with :func:`~volumential.mesh.adapt_boxtree` under the same leaf budget,
+evaluating both volume potentials through
+:class:`~volumential.VolumePotentialSource` and :func:`~volumential.V`.
 
-The source is ``f = -Laplacian(u)`` for the sum of two Gaussians of different
-widths,
+The manufactured solution is the two-scale Gaussian sum
 
-    u = exp(-400 |x - c1|^2) + 0.5 exp(-6400 |x - c2|^2),
+    u(x) = exp(-400 |x - c1|^2) + 0.5 exp(-6400 |x - c2|^2),
 
-c1 = (-0.15, -0.1), c2 = (0.22, 0.2), so ``u`` is the whole-space solution
-that the computed potentials are compared against. Outside the box both
-Gaussian factors are below ``exp(-40)``, so the source mass the box leaves out
-is at rounding level.
-
-The adaptive tree starts from the root box and is refined in passes. For every
-leaf, a pass takes the Legendre coefficients of the polynomial that
-interpolates ``f`` at the leaf's ``q x q`` Gauss nodes, which is how the volume
-FMM represents the source on that leaf, and adds up the magnitudes of the
-coefficients of degree ``q - 1`` in either variable. That sum times the leaf's
-area is the leaf's indicator, and the pass refines every leaf whose indicator
-is at least half of the largest; the tree is kept 2:1 balanced. Refinement
-stops before the pass that would give the adaptive tree more leaves than the
-uniform one.
-
-Both trees use the same quadrature order, near-field table and multipole
-order. For each tree the example prints the number of leaves and nodes, the
-maximum of ``|u_h - u|`` over the tree's quadrature nodes, and the relative
-L2 error ``sqrt(sum w (u_h - u)^2 / sum w u^2)`` with the tree's quadrature
-weights ``w``. It then prints the same for uniform trees with two and four
-times as many leaves per side, which shows how many uniform nodes it takes to
-reach the adaptive tree's accuracy.
-
-Set ``VOLUMENTIAL_EXAMPLE_SMOKE=1`` for a small configuration, and
-``VOLUMENTIAL_GALLERY_OUTPUT_DIR`` to write the documentation gallery figure
-(SVG, requires matplotlib) from the computed data after both solves.
+with ``f = -Laplacian(u)`` on ``[-0.5, 0.5]^2``.  Set
+``VOLUMENTIAL_EXAMPLE_SMOKE=1`` for a compact configuration, and
+``VOLUMENTIAL_GALLERY_OUTPUT_DIR`` to write ``laplace2d_adaptive.svg``.
 """
 
-__copyright__ = "Copyright (C) 2026 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-"""
+from __future__ import annotations
 
 import logging
 import os
-from functools import partial
 from pathlib import Path
 
 import numpy as np
+from arraycontext import flatten
 
-import pyopencl as cl
-import pyopencl.array
+import pytential
+from pytential import bind, sym
+from sumpy.kernel import LaplaceKernel
 
-import volumential.mesh.meshgen as mg
+from volumential import (
+    DuffyBuildConfig,
+    NearFieldInteractionTableManager,
+    V,
+    VolumePotentialSource,
+    create_array_context,
+)
+from volumential.kernels.gaussian import (
+    GaussianComponent,
+    GaussianMixture,
+    evaluate_gaussian_laplacian_power,
+    evaluate_gaussian_mixture,
+)
+from volumential.mesh import BoxTree, adapt_boxtree
 
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
 
 DIM = 2
-#: The box is [LOWER, UPPER]^2.
 LOWER, UPPER = -0.5, 0.5
-#: (amplitude, alpha, center) of each Gaussian term of u.
 GAUSSIANS = (
     (1.0, 400.0, (-0.15, -0.1)),
     (0.5, 6400.0, (0.22, 0.2)),
 )
-#: A pass refines every leaf whose indicator is at least this fraction of the
-#: largest indicator.
 REFINE_FRACTION = 0.5
 
-#: Fixed rendering settings for the gallery figure. Together with omitting the
-#: date and software metadata they make a rerun in the same environment
-#: reproduce the SVG file byte for byte.
 _GALLERY_RC = {
     "svg.hashsalt": "volumential-laplace2d-adaptive",
     "svg.fonttype": "path",
@@ -101,176 +65,138 @@ _GALLERY_SAVE_KWARGS = {
 }
 
 
-def manufactured_solution():
-    """Return ``(source_eval, solution_eval)`` callables for ``f = -Laplacian(u)`` and ``u``."""
-    def evaluate_source(_queue, points):
-        x, y = points[0], points[1]
-        out = np.zeros_like(x, dtype=np.float64)
-        for amplitude, alpha, (cx, cy) in GAUSSIANS:
-            r2 = (x - cx) ** 2 + (y - cy) ** 2
-            bump = amplitude * np.exp(-alpha * r2)
-            out -= (4 * alpha**2 * r2 - 4 * alpha) * bump
-        return out
-
-    def evaluate_solution(_queue, points):
-        x, y = points[0], points[1]
-        out = np.zeros_like(x, dtype=np.float64)
-        for amplitude, alpha, (cx, cy) in GAUSSIANS:
-            r2 = (x - cx) ** 2 + (y - cy) ** 2
-            out += amplitude * np.exp(-alpha * r2)
-        return out
-
-    return evaluate_source, evaluate_solution
-
-
-def resolution_indicator(queue, mesh, q_order, source_eval):
-    """Return the refinement indicator of every leaf of *mesh*.
-
-    It is the sum of the magnitudes of the Legendre coefficients of degree
-    ``q_order - 1`` in either variable of the polynomial that interpolates the
-    source at the leaf's Gauss nodes, times the leaf's area.
-    """
-    centers = mesh.get_cell_centers()
-    sides = mesh.get_cell_measures() ** (1 / DIM)
-    gauss_nodes, gauss_weights = np.polynomial.legendre.leggauss(q_order)
-    reference = np.stack(np.meshgrid(gauss_nodes, gauss_nodes, indexing="ij"), -1)
-    points = centers[:, None, None, :] + 0.5 * sides[:, None, None, None] * reference
-    values = source_eval(queue, np.ascontiguousarray(points.reshape(-1, DIM).T))
-    values = values.reshape(-1, q_order, q_order)
-
-    # The Gauss rule is exact for the Legendre coefficients of a polynomial of
-    # degree q_order - 1: c_m = (m + 1/2) sum_k w_k P_m(x_k) f(x_k).
-    vandermonde = np.polynomial.legendre.legvander(gauss_nodes, q_order - 1)
-    transform = (vandermonde * gauss_weights[:, None]).T
-    transform *= (np.arange(q_order) + 0.5)[:, None]
-    coefficients = np.einsum("mk,lkj,nj->lmn", transform, values, transform)
-    top_degree = np.abs(coefficients[:, -1, :]).sum(axis=1) + np.abs(
-        coefficients[:, :-1, -1]
-    ).sum(axis=1)
-    return top_degree * sides**DIM
-
-
-def build_adaptive_mesh(queue, q_order, max_leaves, source_eval):
-    """Refine a mesh from the root box as the module docstring describes.
-
-    Returns the mesh and the number of refinement passes applied to it.
-    """
-
-    def refine(max_passes):
-        mesh = mg.MeshGen2D(q_order, 1, LOWER, UPPER, queue=queue)
-        npasses = 0
-        while max_passes is None or npasses < max_passes:
-            indicator = resolution_indicator(queue, mesh, q_order, source_eval)
-            marked = indicator >= REFINE_FRACTION * indicator.max()
-            refine_flags = np.zeros(mesh.boxtree.nboxes, dtype=bool)
-            refine_flags[mesh.boxtree.active_boxes.get()[marked]] = True
-            mesh.boxtree.refine_and_coarsen(
-                refine_flags=refine_flags,
-                coarsen_flags=np.zeros_like(refine_flags),
-            )
-            if max_passes is None and mesh.n_active_cells() > max_leaves:
-                break
-            npasses += 1
-        return mesh, npasses
-
-    # A refinement cannot be undone, and keeping the tree 2:1 balanced can
-    # refine more leaves than were marked, so first find how many passes stay
-    # within the budget, then rebuild the mesh with that many.
-    _, npasses = refine(None)
-    return refine(npasses)
-
-
-def solve(ctx, queue, mesh, *, q_order, m_order, nftable, tree_indep,
-          source_eval, solution_eval, measure_fmm=False, target_extent_factor=0.):
-    """Evaluate the volume potential on the quadrature nodes of *mesh*."""
-    from volumential.fmm import FPNDExpansionWrangler
-    from volumential.fmm.driver import drive_volume_fmm
-
-    nodes = np.ascontiguousarray(mesh.get_q_points().T)
-    source_vals = cl.array.to_device(queue, source_eval(queue, nodes))
-
-    # As in laplace2d.py, the tree is built from the mesh's own boxes, so that
-    # every leaf is a mesh cell holding its q_order**2 Gauss nodes.
-    _, q_weights, tree, trav = mg.build_geometry_info(
-        ctx, queue, DIM, q_order, mesh,
-        bbox=np.array([[LOWER, UPPER]] * DIM, dtype=np.float64),
-        target_extent_factor=target_extent_factor,
-    )
-    wrangler = FPNDExpansionWrangler(
-        tree_indep=tree_indep,
-        queue=queue,
-        traversal=trav,
-        near_field_table=nftable,
-        dtype=np.float64,
-        fmm_level_to_order=lambda *args: m_order,
-        quad_order=q_order,
-        self_extra_kwargs={
-            "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
-        },
-    )
-    if measure_fmm:
-        from time import perf_counter
-        queue.finish()
-        fmm_start = perf_counter()
-    (pot,) = drive_volume_fmm(
-        trav, wrangler, source_vals * q_weights, source_vals,
-        extent_aware=bool(target_extent_factor),
-    )
-
-    if measure_fmm:
-        queue.finish()
-        fmm_seconds = perf_counter() - fmm_start
-    approx = pot.get()
-    reference = solution_eval(queue, nodes)
-    weights = q_weights.get()
-    error = approx - reference
-    leaf_sides = mesh.get_cell_measures() ** (1 / DIM)
-    leaf_levels = np.rint(np.log2((UPPER - LOWER) / leaf_sides)).astype(int)
-    return {
-        **({"fmm_seconds": fmm_seconds,
-            "close_box_entries": sum(len(values) for values in
-                (trav.from_sep_close_smaller_lists, trav.from_sep_close_bigger_lists)
-                if values is not None)} if measure_fmm else {}),
-        "nodes": nodes,
-        "source": source_vals.get(),
-        "approx": approx,
-        "reference": reference,
-        "leaf_centers": mesh.get_cell_centers(),
-        "leaf_sides": leaf_sides,
-        "n_leaves": mesh.n_active_cells(),
-        "leaf_levels": (int(leaf_levels.min()), int(leaf_levels.max())),
-        "n_boxes": tree.nboxes,
-        "max_error": float(np.abs(error).max()),
-        "rel_l2_error": float(
-            np.sqrt(np.sum(weights * error**2) / np.sum(weights * reference**2))
-        ),
+def _is_smoke_mode() -> bool:
+    return os.environ.get("VOLUMENTIAL_EXAMPLE_SMOKE", "").lower() in {
+        "1",
+        "true",
+        "yes",
     }
 
 
-def _leaf_sides(run):
-    """Describe the leaf side lengths of *run* as fractions of the box."""
+def _manufactured_mixture() -> GaussianMixture:
+    return GaussianMixture(
+        name="laplace2d-adaptive-twoscale",
+        components=tuple(
+            GaussianComponent(amplitude=amp, center=center, alpha=alpha)
+            for amp, alpha, center in GAUSSIANS
+        ),
+    )
+
+
+def _resolution_marker(
+    q_order: int,
+    mixture: GaussianMixture,
+):
+    """Build a Legendre top-mode leaf refinement marker for ``adapt_boxtree``."""
+    gauss_nodes, gauss_weights = np.polynomial.legendre.leggauss(q_order)
+    ref_grid = np.stack(
+        np.meshgrid(gauss_nodes, gauss_nodes, indexing="ij"), axis=-1
+    )
+    vander = np.polynomial.legendre.legvander(gauss_nodes, q_order - 1)
+    transform = (vander * gauss_weights[:, None]).T
+    transform *= (np.arange(q_order) + 0.5)[:, None]
+
+    def marker(tree: BoxTree) -> np.ndarray:
+        centers = tree.leaf_centers.T  # (n_leaves, 2)
+        sides = tree.leaf_extents
+        pts = centers[:, None, None, :] + 0.5 * sides[:, None, None, None] * ref_grid
+        vals = -evaluate_gaussian_laplacian_power(
+            mixture, pts.reshape(-1, DIM), order=1
+        ).reshape(-1, q_order, q_order)
+        coeffs = np.einsum("mk,lkj,nj->lmn", transform, vals, transform)
+        top_degree = np.abs(coeffs[:, -1, :]).sum(axis=1) + np.abs(
+            coeffs[:, :-1, -1]
+        ).sum(axis=1)
+        indicator = top_degree * sides**DIM
+        return indicator >= REFINE_FRACTION * indicator.max()
+
+    return marker
+
+
+def _make_uniform_boxtree(queue, n_levels: int) -> BoxTree:
+    tree = BoxTree()
+    tree.generate_uniform_boxtree(
+        queue,
+        nlevels=n_levels,
+        root_extent=UPPER - LOWER,
+        root_vertex=np.array([LOWER, LOWER], dtype=np.float64),
+    )
+    return tree
+
+
+def _solve_on_tree(
+    actx,
+    boxtree: BoxTree,
+    *,
+    q_order: int,
+    m_order: int,
+    mixture: GaussianMixture,
+    table_manager: NearFieldInteractionTableManager,
+    build_config: DuffyBuildConfig,
+) -> dict:
+    """Evaluate the Laplace volume potential and accuracy metrics on *boxtree*."""
+    vol_src = VolumePotentialSource.from_boxtree(
+        actx,
+        boxtree,
+        q_order=q_order,
+        fmm_order=m_order,
+        table_manager=table_manager,
+        build_config=build_config,
+    )
+    nodes = vol_src.density_discr.nodes()
+    x_host = actx.to_numpy(flatten(nodes[0], actx))
+    y_host = actx.to_numpy(flatten(nodes[1], actx))
+    pts = np.vstack([x_host, y_host])
+
+    f_host = -evaluate_gaussian_laplacian_power(mixture, pts, order=1)
+    u_ref_host = evaluate_gaussian_mixture(mixture, pts)
+
+    shape = nodes[0][0].shape
+    dof_cls = type(nodes[0])
+    f_dof = dof_cls(actx, (actx.from_numpy(f_host.reshape(shape)),))
+    u_ref_dof = dof_cls(actx, (actx.from_numpy(u_ref_host.reshape(shape)),))
+
+    u_dof = bind(vol_src, V(LaplaceKernel(DIM), sym.var("f")))(actx, f=f_dof)
+    u_host = actx.to_numpy(flatten(u_dof, actx))
+
+    rel_l2 = float(
+        actx.to_numpy(
+            pytential.norm(vol_src.density_discr, u_dof - u_ref_dof, p=2)
+            / pytential.norm(vol_src.density_discr, u_ref_dof, p=2)
+        )
+    )
+    leaf_levels = boxtree.leaf_levels
+    return {
+        "nodes": pts,
+        "source": f_host,
+        "approx": u_host,
+        "reference": u_ref_host,
+        "leaf_centers": boxtree.leaf_centers.T,
+        "leaf_sides": boxtree.leaf_extents,
+        "n_leaves": int(boxtree.n_active_boxes),
+        "leaf_levels": (int(leaf_levels.min()), int(leaf_levels.max())),
+        "n_boxes": int(vol_src.tree.nboxes),
+        "max_error": float(np.max(np.abs(u_host - u_ref_host))),
+        "rel_l2_error": rel_l2,
+    }
+
+
+def _leaf_sides_str(run: dict) -> str:
     coarsest, finest = (2**level for level in run["leaf_levels"])
     return f"1/{coarsest}" if coarsest == finest else f"1/{coarsest} to 1/{finest}"
 
 
-def _report(label, run):
-    """Print the tree size and the errors of *run*."""
+def _report(label: str, run: dict) -> None:
     print(
-        f"{label}: {run['n_leaves']} leaves with sides {_leaf_sides(run)}, "
+        f"{label}: {run['n_leaves']} leaves with sides {_leaf_sides_str(run)}, "
         f"{run['n_boxes']} boxes, {run['nodes'].shape[1]} nodes"
     )
     print(f"  max |u_h - u| over the nodes = {run['max_error']:.3e}")
     print(f"  relative L2 error            = {run['rel_l2_error']:.3e}")
 
 
-def _write_gallery_figure(output_dir, results, settings):
-    """Write the gallery figure from the two computed runs.
-
-    The figure only displays data the example has computed: each tree's leaf
-    boxes over the source values at its quadrature nodes, and the pointwise
-    error at those nodes, shaded by linear interpolation over a Delaunay
-    triangulation of the nodes.
-    """
+def _write_gallery_figure(output_dir: str | Path, results: dict, settings: dict):
+    """Write the uniform-vs-adaptive comparison SVG figure."""
     try:
         import matplotlib
 
@@ -290,14 +216,10 @@ def _write_gallery_figure(output_dir, results, settings):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     source_scale = max(np.abs(run["source"]).max() for run in results.values())
-    # The two Gaussian terms of f differ in size by an order of magnitude; a
-    # symmetric log scale shows both, and the rings where f is negative.
     source_norm = SymLogNorm(
         linthresh=1e-2 * source_scale, vmin=-source_scale, vmax=source_scale
     )
     max_u = max(np.abs(run["reference"]).max() for run in results.values())
-    # Differences below double-precision rounding of u carry no information,
-    # and a log scale cannot show zero: draw them at eps * max|u|.
     err_floor = np.finfo(np.float64).eps * max_u
     err_top = max(run["max_error"] for run in results.values())
     err_norm = LogNorm(vmin=err_floor, vmax=max(err_top, 10 * err_floor))
@@ -333,7 +255,7 @@ def _write_gallery_figure(output_dir, results, settings):
             )
             tree_axis.set_title(
                 f"{label.capitalize()} tree: {run['n_leaves']} leaves, "
-                f"sides {_leaf_sides(run)}\n"
+                f"sides {_leaf_sides_str(run)}\n"
                 f"source $f$ at its {run['nodes'].shape[1]} nodes"
             )
 
@@ -360,11 +282,15 @@ def _write_gallery_figure(output_dir, results, settings):
                 axis.set_ylabel("y")
 
         figure.colorbar(
-            source_artist, ax=axes[0, :], shrink=0.82,
+            source_artist,
+            ax=axes[0, :],
+            shrink=0.82,
             label="$f$ (symmetric log scale)",
         )
         figure.colorbar(
-            error_artist, ax=axes[1, :], shrink=0.82,
+            error_artist,
+            ax=axes[1, :],
+            shrink=0.82,
             label=r"$|u_h - u|$ (log scale, floor $\epsilon \max|u|$)",
         )
         terms = " + ".join(
@@ -388,92 +314,67 @@ def _write_gallery_figure(output_dir, results, settings):
     return path
 
 
-def main():
-    smoke_mode = os.environ.get("VOLUMENTIAL_EXAMPLE_SMOKE", "").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    smoke_mode = _is_smoke_mode()
 
     if smoke_mode:
-        q_order = 3
-        n_levels = 3  # the uniform tree has 4 x 4 leaves
-        m_order = 8
+        q_order, n_levels, m_order = 3, 3, 8
     else:
-        q_order = 9
-        n_levels = 5  # the uniform tree has 16 x 16 leaves
-        m_order = 20
+        q_order, n_levels, m_order = 9, 5, 20
 
-    # The same table as laplace2d.py, from the same cache file.
     table_filename = (
-        "nft_laplace2d_smoke.sqlite" if smoke_mode else "nft_laplace2d.sqlite"
+        "nft_laplace2d_unit_smoke.sqlite"
+        if smoke_mode
+        else "nft_laplace2d_unit.sqlite"
     )
     print("Using table cache:", table_filename)
 
-    ctx = cl.create_some_context()
-    queue = cl.CommandQueue(ctx)
-
-    source_eval, solution_eval = manufactured_solution()
-
-    from sumpy.expansion import DefaultExpansionFactory
-    from sumpy.kernel import LaplaceKernel
-
-    from volumential.fmm import (
-        FPNDTreeIndependentDataForWrangler,
+    actx = create_array_context()
+    mixture = _manufactured_mixture()
+    build_config = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast",
+        regular_quad_order=8 if smoke_mode else 50,
+        radial_quad_order=21 if smoke_mode else 100,
     )
-    from volumential.tables.table import DuffyBuildConfig
-    from volumential.tables.cache import NearFieldInteractionTableManager
-
     table_manager = NearFieldInteractionTableManager(
-        table_filename, root_extent=2, queue=queue
-    )
-    nftable, _ = table_manager.get_table(
-        DIM,
-        "Laplace",
-        q_order,
-        queue=queue,
-        build_config=DuffyBuildConfig(
-            radial_rule="tanh-sinh-fast",
-            regular_quad_order=8 if smoke_mode else 50,
-            radial_quad_order=21 if smoke_mode else 100,
-        ),
+        table_filename, root_extent=UPPER - LOWER, queue=actx.queue
     )
 
-    knl = LaplaceKernel(DIM)
-    factory = DefaultExpansionFactory()
-    tree_indep = FPNDTreeIndependentDataForWrangler(
-        ctx,
-        partial(factory.get_multipole_expansion_class(knl), knl),
-        partial(factory.get_local_expansion_class(knl), knl),
-        [knl],
-        exclude_self=True,
-    )
-
-    uniform_mesh = mg.MeshGen2D(q_order, n_levels, LOWER, UPPER, queue=queue)
-    adaptive_mesh, npasses = build_adaptive_mesh(
-        queue, q_order, uniform_mesh.n_active_cells(), source_eval
-    )
-
-    solve_on = partial(
-        solve, ctx, queue,
-        q_order=q_order, m_order=m_order, nftable=nftable,
-        tree_indep=tree_indep, source_eval=source_eval,
-        solution_eval=solution_eval,
+    uniform_tree = _make_uniform_boxtree(actx.queue, n_levels)
+    root_tree = _make_uniform_boxtree(actx.queue, 1)
+    adaptive_tree, npasses = adapt_boxtree(
+        root_tree,
+        _resolution_marker(q_order, mixture),
+        max_leaves=uniform_tree.n_active_boxes,
     )
 
     results = {}
-    for label, mesh in (("uniform", uniform_mesh), ("adaptive", adaptive_mesh)):
-        results[label] = solve_on(mesh)
+    for label, tree in (("uniform", uniform_tree), ("adaptive", adaptive_tree)):
+        results[label] = _solve_on_tree(
+            actx,
+            tree,
+            q_order=q_order,
+            m_order=m_order,
+            mixture=mixture,
+            table_manager=table_manager,
+            build_config=build_config,
+        )
         _report(f"{label} tree", results[label])
     print(f"adaptive refinement passes: {npasses}")
 
-    # How far the uniform tree has to be refined to reach the adaptive tree's
-    # accuracy: the same solve with two and four times as many leaves per side.
     for extra_levels in (1, 2):
-        finer_mesh = mg.MeshGen2D(
-            q_order, n_levels + extra_levels, LOWER, UPPER, queue=queue
+        finer_tree = _make_uniform_boxtree(actx.queue, n_levels + extra_levels)
+        finer_run = _solve_on_tree(
+            actx,
+            finer_tree,
+            q_order=q_order,
+            m_order=m_order,
+            mixture=mixture,
+            table_manager=table_manager,
+            build_config=build_config,
         )
-        _report("finer uniform tree", solve_on(finer_mesh))
+        _report("finer uniform tree", finer_run)
 
     gallery_output_dir = os.environ.get("VOLUMENTIAL_GALLERY_OUTPUT_DIR")
     if gallery_output_dir:

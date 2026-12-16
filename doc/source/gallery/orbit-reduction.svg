@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 450" role="img" aria-labelledby="title desc">
   <title id="title">Symmetry orbit reduction from precomputation to runtime (schematic)</title>
-  <desc id="desc">Three-stage schematic. Raw near-field neighbor cases in 2D (D4) or 3D (Oh) are canonicalized into minimal symmetry orbits and stored in SQLite v5.0 compact tables. At runtime, CPU execution packs orbits into dense BLAS Level-3 GEMM blocks (list1_gemm) while GPU execution evaluates compressed interactions directly via OpenCL CSR arithmetic lookup (list1).</desc>
+  <desc id="desc">Three-stage schematic. Raw near-field neighbor cases in 2D (D4) or 3D (Oh) are canonicalized into minimal symmetry orbits and stored in SQLite v5.0 compact tables. At runtime, Loopty 0.8 canonical-orbit kernels unpack distinct orbits once into compact device matrices and evaluate target-centric CSR interactions using checked CPU or GPU schedules.</desc>
   <rect width="1080" height="450" rx="24" fill="#ffffff"/>
   <text x="44" y="50" font-family="system-ui, sans-serif" font-size="28" font-weight="700" fill="#172033">From symmetry orbits to fast List 1 evaluation</text>
   <text x="44" y="82" font-family="system-ui, sans-serif" font-size="18" fill="#556070">Schematic: hyperoctahedral symmetry shrinks precomputation, storage, and memory bandwidth.</text>
@@ -28,17 +28,17 @@
     <text x="517" y="306" font-size="15" font-weight="700" fill="#4c438c">Compact .npz / WAL cache</text>
     <text x="517" y="326" font-size="14" fill="#625a90">up to 8x (2D) / 48x (3D) smaller</text>
 
-    <!-- Stage 3A: CPU GEMM -->
+    <!-- Stage 3A: CPU Loopty schedule -->
     <rect x="728" y="118" width="308" height="114" rx="18" fill="#fff7df" stroke="#e3b547" stroke-width="2"/>
-    <text x="882" y="152" font-size="18" font-weight="700" fill="#7a5407">3a. CPU tiled GEMM (default)</text>
-    <text x="882" y="180" font-size="15" fill="#7a650e">list1_gemm groups interactions by</text>
-    <text x="882" y="202" font-size="15" fill="#7a650e">case -&gt; BLAS Level-3 MatMul</text>
+    <text x="882" y="152" font-size="18" font-weight="700" fill="#7a5407">3a. CPU Loopty schedule</text>
+    <text x="882" y="180" font-size="15" fill="#7a650e">tables.list1 canonical-orbit CSR</text>
+    <text x="882" y="202" font-size="15" fill="#7a650e">private staging windows on device</text>
 
-    <!-- Stage 3B: GPU CSR -->
+    <!-- Stage 3B: GPU Loopty schedule -->
     <rect x="728" y="256" width="308" height="114" rx="18" fill="#eef4ff" stroke="#8ba8e8" stroke-width="2"/>
-    <text x="882" y="290" font-size="18" font-weight="700" fill="#27457f">3b. GPU OpenCL CSR</text>
-    <text x="882" y="318" font-size="15" fill="#52698f">list1 maps (case, target, source)</text>
-    <text x="882" y="340" font-size="15" fill="#52698f">on the fly via symmetry codes</text>
+    <text x="882" y="290" font-size="18" font-weight="700" fill="#27457f">3b. GPU Loopty schedule</text>
+    <text x="882" y="318" font-size="15" fill="#52698f">tables.list1 count-free ragged CSR</text>
+    <text x="882" y="340" font-size="15" fill="#52698f">compact device orbit matrices</text>
   </g>
 
   <!-- Arrows -->

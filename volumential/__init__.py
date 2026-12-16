@@ -22,6 +22,7 @@ from types import TracebackType
 from pytools.persistent_dict import WriteOncePersistentDict
 
 from volumential import extensions, fmm, kernels, mesh, source, tables
+from volumential._runtime.device import create_fp64_context
 from volumential.fmm.driver import drive_volume_fmm
 from volumential.mesh import (
     MeshGen1D,
@@ -30,7 +31,7 @@ from volumential.mesh import (
     build_geometry_info,
     interpolate_volume_potential,
 )
-from volumential.source import V, VolumePotentialSource
+from volumential.source import V, VolumePotentialSource, create_array_context
 from volumential.tables import (
     DuffyBuildConfig,
     NearFieldInteractionTable,
@@ -59,6 +60,8 @@ __all__ = [
     "VolumePotentialSource",
     "build_geometry_info",
     "code_cache",
+    "create_array_context",
+    "create_fp64_context",
     "drive_volume_fmm",
     "extensions",
     "fmm",

@@ -10,6 +10,7 @@ import pytest
 
 import volumential
 import volumential.version
+from volumential._runtime.device import create_fp64_context
 from volumential.fmm.driver import drive_volume_fmm
 from volumential.mesh import (
     MeshGen1D,
@@ -18,7 +19,7 @@ from volumential.mesh import (
     build_geometry_info,
     interpolate_volume_potential,
 )
-from volumential.source import V, VolumePotentialSource
+from volumential.source import V, VolumePotentialSource, create_array_context
 from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
 
@@ -39,6 +40,8 @@ EXPECTED_TOP_LEVEL_NAMES = (
     "VolumePotentialSource",
     "build_geometry_info",
     "code_cache",
+    "create_array_context",
+    "create_fp64_context",
     "drive_volume_fmm",
     "extensions",
     "fmm",
@@ -77,6 +80,8 @@ def test_reexports_match_their_defining_modules():
     assert volumential.drive_volume_fmm is drive_volume_fmm
     assert volumential.VolumePotentialSource is VolumePotentialSource
     assert volumential.V is V
+    assert volumential.create_array_context is create_array_context
+    assert volumential.create_fp64_context is create_fp64_context
 
 
 def test_version_metadata():

@@ -2,9 +2,9 @@
 
 `pyproject.toml` + `uv.lock` are the source of truth for dependencies (Python
 3.12 and 3.13 are supported via `requires-python = ">=3.12,<3.14"`; CI tests
-3.12). For full installation,
-OpenCL ICD discovery (Linux/macOS/NixOS), and `pyfmmlib` OpenMP verification,
-see [Installation](doc/source/getting-started/installation.md).
+3.12). For full installation, fast git clones (`--filter=blob:none` /
+`--depth=1`), OpenCL ICD discovery (Linux/macOS/NixOS), and `pyfmmlib` OpenMP
+verification, see [Installation](doc/source/getting-started/installation.md).
 
 ## Local environment
 
@@ -32,11 +32,11 @@ in extras) is pinned to tested Git commits directly in `pyproject.toml` (never
 override via `[tool.uv.sources]`), because older PyPI wheels ship silent
 adaptive-tree bugs.
 
-Bump pins and relock with:
+Bump pins and relock with `.github/scripts/bump_git_pins.py`:
 
 ```bash
-python scripts/bump_git_pins.py --dry-run
-python scripts/bump_git_pins.py [pkg ...]
+python .github/scripts/bump_git_pins.py --dry-run
+python .github/scripts/bump_git_pins.py [pkg ...]
 ```
 
 Commit `pyproject.toml` and `uv.lock` together. The weekly `Testing (Linux,
@@ -56,15 +56,18 @@ python build/traversal-check/benchmarks/adaptive_timing_3d.py --mode full \
   --out build/traversal-check/adaptive-timing-3d.csv
 ```
 
-## Lint, types, tests, and docs
+## Lint, architecture, types, tests, and docs
 
 ```bash
-# Lint (ruff.toml is the single config; remove per-file baseline entries as files are cleaned)
+# Lint (ruff.toml is the single config; full check runs in CI)
 uvx ruff@0.13.0 check
-uvx typos --config .typos.toml .github/workflows volumential scripts README.md DEVELOPMENT.md pyproject.toml
+uvx typos --config .typos.toml .github/workflows .github/scripts volumential README.md DEVELOPMENT.md pyproject.toml
 
 # Type check
 uvx basedpyright -p pyproject.toml --level error
+
+# Loopty & architecture layering check (also its own CI job)
+uv run pytest -vv test/test_architecture_and_loopty.py
 
 # Tests (pytest config lives in pyproject.toml; never add pytest.ini)
 uv run pytest -q                                     # default PR suite
@@ -80,8 +83,10 @@ interrogate -v volumential
 sphinx-autobuild --watch examples doc/source doc/build/html
 ```
 
-See [doc/source/development/](doc/source/development/index.md) for test tiers,
-CI workflows, gallery asset policy, and contribution guidelines.
+CI helper scripts live exclusively under `.github/scripts/`
+(`bump_git_pins.py` and `validation_report.py`). See
+[doc/source/development/](doc/source/development/index.md) for test tiers, CI
+workflows, gallery asset policy, and contribution guidelines.
 
 ## Remote compute
 
@@ -94,8 +99,8 @@ repository or published artifacts (see
 ## Releasing
 
 Releases are Git tags `v<year>.<n>` published as GitHub Releases via
-`.github/workflows/publish.yml` (PyPI rejects direct Git dependencies; check
-registry readiness with `scripts/pypi_candidate_requirements.py`):
+`.github/workflows/publish.yml` (PyPI rejects distributions with direct Git
+dependencies):
 
 1. Update `version` in `pyproject.toml`, `VERSION` / `VERSION_STATUS` in
    `volumential/version.py`, and `doc/source/changelog.md` (see

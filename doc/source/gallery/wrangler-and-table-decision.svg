@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" role="img" aria-labelledby="title desc">
   <title id="title">Choosing a near-field table builder and FMM wrangler (schematic)</title>
-  <desc id="desc">Two-lane decision schematic. Top lane chooses the near-field table builder: scale-invariant kernels use target-grouped active-orthant Duffy quadrature cached in SQLite v5.0; scale-dependent Helmholtz or Yukawa kernels use fast separable windowed RKE with unit-box caching. Bottom lane chooses the far-field wrangler: Sumpy for general kernels, derivatives, and GPUs, or FMMLib for standard CPU Laplace and Helmholtz, both feeding CPU tiled canonical-orbit GEMM or GPU CSR List 1 evaluation.</desc>
+  <desc id="desc">Two-lane decision schematic. Top lane chooses the near-field table builder: scale-invariant kernels use target-grouped active-orthant Duffy quadrature cached in SQLite v5.0; scale-dependent Helmholtz or Yukawa kernels use fast separable windowed RKE with unit-box caching. Bottom lane chooses the far-field wrangler: Sumpy for general kernels, derivatives, and GPUs, or FMMLib for standard CPU Laplace and Helmholtz, both feeding portable Loopty 0.8 canonical-orbit List 1 evaluation on CPU or GPU.</desc>
   <rect width="1120" height="560" rx="24" fill="#ffffff"/>
   <text x="44" y="50" font-family="system-ui, sans-serif" font-size="28" font-weight="700" fill="#172033">Choosing a table builder and FMM wrangler</text>
   <text x="44" y="82" font-family="system-ui, sans-serif" font-size="18" fill="#556070">Schematic: near-field table assembly and far-field wrangler selection are independent choices.</text>
@@ -69,10 +69,10 @@
 
     <!-- Convergence to List 1 -->
     <rect x="716" y="384" width="344" height="118" rx="14" fill="#fff7df" stroke="#e3b547" stroke-width="2"/>
-    <text x="888" y="416" font-size="16" font-weight="700" fill="#7a5407">List 1 evaluator (list1_backend="auto")</text>
-    <text x="888" y="444" font-size="14" fill="#7a650e">CPU: Tiled canonical-orbit BLAS GEMM (list1_gemm)</text>
-    <text x="888" y="468" font-size="14" fill="#7a650e">GPU: Arithmetic-orbit OpenCL CSR kernel (list1)</text>
-    <text x="888" y="490" font-size="13" fill="#9a6b08">Shared across both wranglers</text>
+    <text x="888" y="416" font-size="16" font-weight="700" fill="#7a5407">List 1 evaluator (tables.list1)</text>
+    <text x="888" y="444" font-size="14" fill="#7a650e">CPU: Loopty canonical-orbit CSR (staged)</text>
+    <text x="888" y="468" font-size="14" fill="#7a650e">GPU: Loopty count-free ragged CSR</text>
+    <text x="888" y="490" font-size="13" fill="#9a6b08">Shared across Sumpy &amp; FMMLib wranglers</text>
   </g>
 
   <g fill="none" stroke="#7b8794" stroke-width="3.5">

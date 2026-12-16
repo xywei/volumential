@@ -16,8 +16,12 @@ tensor-product {class}`meshmode.discretization.Discretization`
 {class}`~volumential.mesh.tree.BoxTree` quadrature points up to an exact
 $O(N)$ local axis-reversal permutation.
 
-Key constructors:
+Key entry points and constructors:
 
+- {func}`~volumential.source.create_array_context` — create a
+  {class}`~arraycontext.PyOpenCLArrayContext` on a single fp64 OpenCL device
+  (honoring `PYOPENCL_CTX` when `queue=None`; an explicit `queue` is validated
+  for fp64 support and, when `profiling=True`, `PROFILING_ENABLE`).
 - {meth}`~volumential.source.VolumePotentialSource.from_box` — uniform box
   tree over an axis-aligned hypercube.
 - {meth}`~volumential.source.VolumePotentialSource.from_meshgen` — wrap an
@@ -25,24 +29,35 @@ Key constructors:
   {class}`~volumential.mesh.meshgen.MeshGen3D`.
 - {meth}`~volumential.source.VolumePotentialSource.from_boxtree` — wrap an
   existing uniform or 2:1-balanced adaptive
-  {class}`~volumential.mesh.tree.BoxTree`.
+  {class}`~volumential.mesh.tree.BoxTree` (for example one built with
+  {func}`~volumential.mesh.tree.adapt_boxtree`).
 - {meth}`~volumential.source.VolumePotentialSource.from_discretization` — wrap
   an existing Gauss–Legendre tensor-product
   {class}`~meshmode.discretization.Discretization` of dyadic boxes.
+- {meth}`~volumential.source.VolumePotentialSource.copy` — clone a source with
+  updated solver options (such as `backend="box_dmk"` or
+  `pde_conforming=False`) while sharing the underlying box tree and mesh.
+- {meth}`~volumential.source.VolumePotentialSource.interpolate` — interpolate a
+  computed box-node potential (or object array of components) onto arbitrary
+  interior target coordinates, a {class}`~pytential.target.PointsTarget`, or a
+  {class}`~meshmode.discretization.Discretization`.
 
 You can write volume potentials using either standard
-`sym.S(knl, f, qbx_forced_limit=None)` / `sym.IntG` or the thin symbolic helper {func}`~volumential.source.V`:
+`sym.S(knl, f, qbx_forced_limit=None)` / `sym.IntG` or the thin symbolic helper
+{func}`~volumential.source.V`:
 
 ```python
 import volumential
-from pytential import GeometryCollection, bind, sym
+from pytential import bind, sym
 from sumpy.kernel import LaplaceKernel
 
+actx = volumential.create_array_context()
 vol_src = volumential.VolumePotentialSource.from_box(
     actx, q_order=5, nlevels=4, bbox=((-0.5, 0.5), (-0.5, 0.5))
 )
 expr = volumential.V(LaplaceKernel(2), sym.var("f"))
 u = bind(vol_src, expr)(actx, f=f_dof)
+u_probe = vol_src.interpolate(actx, u, probe_coords)
 ```
 
 Because {class}`~volumential.source.VolumePotentialSource` provides a genuine
@@ -50,6 +65,29 @@ Because {class}`~volumential.source.VolumePotentialSource` provides a genuine
 standard helpers such as `pytential.norm` and `sym.integral(dim, dim, ...)`
 work natively, and target derivatives work via
 `sym.grad(dim, volumential.V(...))`.
+
+### Arbitrary `sumpy` kernels and runtime parameters
+
+Beyond Laplace, Helmholtz, and Yukawa,
+{class}`~volumential.source.VolumePotentialSource` automatically falls back to
+a generic Duffy table path for any {mod}`sumpy` kernel (such as
+`BiharmonicKernel`, `StokesletKernel`, `StressletKernel`, `KelvinKernel`, or
+axis derivatives), forwarding runtime keyword arguments like `mu=mu` into both
+table lookup and FMM evaluation:
+
+```python
+from sumpy.kernel import StokesletKernel
+
+g00, g01 = StokesletKernel(2, 0, 0), StokesletKernel(2, 0, 1)
+ux_expr = (
+    volumential.V(g00, sym.var("fx"), mu=sym.var("mu"))
+    + volumential.V(g01, sym.var("fy"), mu=sym.var("mu"))
+)
+ux = bind(vol_src, ux_expr)(actx, fx=fx_dof, fy=fy_dof, mu=1.5)
+```
+
+See `examples/biharmonic_plate_2d.py` and `examples/stokes_volume_2d.py` for
+complete runnable examples.
 
 ## Coupled Poisson–Dirichlet BVP
 

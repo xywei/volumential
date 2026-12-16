@@ -9,6 +9,7 @@ import numbers
 import sqlite3
 import time
 import zipfile
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, is_dataclass
 from urllib.parse import quote
 
@@ -778,8 +779,19 @@ class NearFieldInteractionTableManager:
             raise TypeError("build_config must be a dataclass instance")
         return json.dumps(_to_stable_jsonable(cfg), sort_keys=True, separators=(",", ":"))
 
+    def _resolve_table_dtype(self, kwargs):
+        req_dtype = kwargs.get("dtype")
+        return np.dtype(self.dtype if req_dtype is None else req_dtype).type
+
     def _kwargs_for_cache_storage(self, kwargs):
         cache_kwargs = dict(kwargs)
+        cache_kwargs.pop("dtype", None)
+        kernel_extra = cache_kwargs.pop("kernel_extra_kwargs", None)
+        if kernel_extra is not None:
+            if not isinstance(kernel_extra, Mapping):
+                raise TypeError("kernel_extra_kwargs must be a mapping")
+            for k, v in kernel_extra.items():
+                cache_kwargs[f"kernel_arg:{k}"] = v
         sym_dir = _normalize_symmetry_source_direction(
             cache_kwargs.pop("symmetry_source_direction", None)
         )
@@ -836,13 +848,19 @@ class NearFieldInteractionTableManager:
     def _extract_kernel_parameter_values(self, sumpy_knl, kwargs):
         if sumpy_knl is None:
             return {}
+        kernel_extra = kwargs.get("kernel_extra_kwargs")
+        if kernel_extra is not None and not isinstance(kernel_extra, Mapping):
+            raise TypeError("kernel_extra_kwargs must be a mapping")
         base = sumpy_knl.get_base_kernel() if hasattr(sumpy_knl, "get_base_kernel") else sumpy_knl
         params = {}
         for attr in ("helmholtz_k_name", "yukawa_lambda_name"):
             pname = getattr(base, attr, None)
             if not isinstance(pname, str) or not pname:
                 continue
-            val = kwargs.get(pname)
+            if kernel_extra is not None and pname in kernel_extra:
+                val = kernel_extra[pname]
+            else:
+                val = kwargs.get(pname)
             if val is None:
                 raise TypeError(
                     f"missing kernel parameter {pname!r} for {sumpy_knl.__class__.__name__}"
@@ -1105,16 +1123,17 @@ class NearFieldInteractionTableManager:
         if not payload_blob:
             raise KeyError("table cache payload is missing")
 
+        table_dtype = self._resolve_table_dtype(kwargs)
         t_deser_start = time.perf_counter()
         try:
             payload = _deserialize_table_payload(payload_blob)
             t_deser_end = time.perf_counter()
 
-            unsafe = _unsafe_payload_dtype(payload, self.dtype)
+            unsafe = _unsafe_payload_dtype(payload, table_dtype)
             if unsafe is not None:
                 raise KeyError(
                     f"cached table {unsafe[0]} dtype {unsafe[1]!s} cannot be "
-                    f"safely cast to {np.dtype(self.dtype)!s}"
+                    f"safely cast to {table_dtype!s}"
                 )
 
             extra = dict(self.table_extra_kwargs)
@@ -1122,7 +1141,7 @@ class NearFieldInteractionTableManager:
             table = NearFieldInteractionTable(
                 quad_order=req.q_order,
                 dim=req.dim,
-                dtype=self.dtype,
+                dtype=table_dtype,
                 build_method=_TABLE_BUILD_METHOD,
                 kernel_func=kernel_bundle.kernel_func,
                 kernel_type=kernel_bundle.kernel_scale_type,
@@ -1267,9 +1286,29 @@ class NearFieldInteractionTableManager:
         for pname, pvalue in self._extract_kernel_parameter_values(
             kernel_bundle.sumpy_kernel, kwargs
         ).items():
-            loaded_val = loaded_kwargs.get(pname)
+            loaded_val = loaded_kwargs.get(
+                f"kernel_arg:{pname}", loaded_kwargs.get(pname)
+            )
             if loaded_val is None or not self._kernel_parameter_values_match(loaded_val, pvalue):
                 raise KeyError(f"cached kernel parameter {pname!r} mismatch")
+
+        req_kernel_extra = kwargs.get("kernel_extra_kwargs")
+        if req_kernel_extra is not None:
+            if not isinstance(req_kernel_extra, Mapping):
+                raise TypeError("kernel_extra_kwargs must be a mapping")
+            for kname, kval in req_kernel_extra.items():
+                if kval is None:
+                    continue
+                loaded_val = loaded_kwargs.get(
+                    f"kernel_arg:{kname}", loaded_kwargs.get(kname)
+                )
+                if loaded_val is None:
+                    raise KeyError(f"cached kernel argument {kname!r} mismatch")
+                if isinstance(kval, numbers.Number) and not isinstance(kval, bool):
+                    if not self._kernel_parameter_values_match(loaded_val, kval):
+                        raise KeyError(f"cached kernel argument {kname!r} mismatch")
+                elif loaded_val != kval:
+                    raise KeyError(f"cached kernel argument {kname!r} mismatch")
 
         base_knl = (
             kernel_bundle.sumpy_kernel.get_base_kernel()
@@ -1289,7 +1328,7 @@ class NearFieldInteractionTableManager:
                     raise KeyError(f"cached Cahn-Hilliard coefficient {ch_key!r} mismatch")
 
         for k, v in loaded_kwargs.items():
-            if k not in _PAYLOAD_OWNED_ATTRIBUTES:
+            if k not in _PAYLOAD_OWNED_ATTRIBUTES and not k.startswith("kernel_arg:"):
                 setattr(table, k, v)
 
         _refuse_unverified_build_routing(table, req, stored_build_method)
@@ -1313,8 +1352,10 @@ class NearFieldInteractionTableManager:
 
     def _compute_and_update_table_for_request(self, req, cl_ctx=None, queue=None, **kwargs):
         kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=True)
+        table_dtype = self._resolve_table_dtype(kwargs)
         table_init_kwargs = dict(self.table_extra_kwargs)
         build_kwargs = dict(kwargs)
+        build_kwargs.pop("dtype", None)
         sym_dir = build_kwargs.pop("symmetry_source_direction", None)
         if sym_dir is not None:
             table_init_kwargs["symmetry_source_direction"] = sym_dir
@@ -1323,7 +1364,7 @@ class NearFieldInteractionTableManager:
         table = NearFieldInteractionTable(
             dim=req.dim,
             quad_order=req.q_order,
-            dtype=self.dtype,
+            dtype=table_dtype,
             kernel_func=kernel_bundle.kernel_func,
             kernel_type=kernel_bundle.kernel_scale_type,
             sumpy_kernel=kernel_bundle.sumpy_kernel,
@@ -1418,13 +1459,14 @@ class NearFieldInteractionTableManager:
         kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
         self._extract_kernel_parameter_values(kernel_bundle.sumpy_kernel, kwargs)
 
+        table_dtype = self._resolve_table_dtype(kwargs)
         t0 = time.perf_counter()
         payload = _build_table_payload_dict(table)
-        unsafe = _unsafe_payload_dtype(payload, self.dtype)
+        unsafe = _unsafe_payload_dtype(payload, table_dtype)
         if unsafe is not None:
             raise ValueError(
                 f"table {unsafe[0]} dtype {unsafe[1]!s} cannot be safely represented "
-                f"by manager dtype {np.dtype(self.dtype)!r}"
+                f"by manager dtype {table_dtype!r}"
             )
         _, values = _payload_checksum_arrays(payload)
         if np.asarray(values).size == 0:

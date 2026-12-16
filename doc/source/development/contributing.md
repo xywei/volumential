@@ -17,20 +17,18 @@ land as pull requests against `main`.
 ```bash
 uvx ruff@0.13.0 check
 uvx basedpyright -p pyproject.toml --level error
+uv run pytest -vv test/test_architecture_and_loopty.py
 uv run pytest -q
-sphinx-build -W --keep-going -b html doc/source doc/build/html   # if docs changed
+sphinx-build -W --keep-going -n -b html doc/source doc/build/html   # if docs changed
 ```
 
-Run all four locally. None of them is a safety net you can lean on, and the
+Run these locally. None of them is a safety net you can lean on, and the
 difference matters before you assume CI will catch something ({doc}`ci` has the
 full picture):
 
-- On a pull request **targeting `main`**, `basedpyright` and the default pytest
-  suite run as written above.
-- `ruff` runs there too, but only as `ruff check --select E9,F63,F7,F82` with
-  an unpinned version — the error-level smoke subset, not the `ruff.toml` rule
-  set. The pinned full check above is a local check; it can fail on baseline
-  diagnostics that pull-request CI never looks at.
+- On a pull request **targeting `main`**, `ruff check`, `basedpyright`,
+  `Loopty & Architecture Check` (`test_architecture_and_loopty.py`), and the
+  default pytest suite run as written above.
 - The documentation build (`sphinx-build -W --keep-going -n`, `coverage`,
   `interrogate`, and `linkcheck`) runs in `CI` on every pull request targeting
   `main`.

@@ -47,22 +47,35 @@ def inferred_scaling_spec(integral_kernel: Any) -> tuple[int, bool] | None:
     """Return ``(extent_power, has_2d_laplace_log_disp)`` if exact single-table scaling applies."""
     from sumpy.kernel import (
         AxisTargetDerivative,
+        DirectionalDerivative,
         LaplaceKernel,
     )
 
     dim = int(integral_kernel.dim)
     if dim not in (2, 3):
         return None
-    base = integral_kernel.get_base_kernel()
-    if isinstance(
-        integral_kernel, (AxisTargetDerivative, AxisSourceDerivative)
-    ) and isinstance(integral_kernel.inner_kernel.get_base_kernel(), LaplaceKernel):
-        return 1, False
-    if isinstance(base, LaplaceKernel):
-        return 2, dim == 2
+
+    first_order_derivs = (
+        AxisTargetDerivative,
+        AxisSourceDerivative,
+        DirectionalDerivative,
+    )
+    deriv_order = 0
+    cur = integral_kernel
+    while hasattr(cur, "inner_kernel"):
+        if isinstance(cur, first_order_derivs):
+            deriv_order += 1
+            cur = cur.inner_kernel
+        else:
+            return None
+
+    if isinstance(cur, LaplaceKernel):
+        return 2 - deriv_order, (dim == 2 and deriv_order == 0)
+
     kname = repr(integral_kernel)
-    if kname in {f"CstKnl{dim}D", f"ConstantKernel{dim}D"} or (
-        base.__class__.__name__ == "ConstantKernel"
+    if deriv_order == 0 and (
+        kname in {f"CstKnl{dim}D", f"ConstantKernel{dim}D"}
+        or cur.__class__.__name__ == "ConstantKernel"
     ):
         return dim, False
     return None
@@ -146,12 +159,22 @@ def get_kernel_scaling_policy(
         spec = inferred_scaling_spec(integral_kernel)
         assert spec is not None
         power, has_log_disp = spec
-        if power == 1:
+        if power == 0:
+            sc_tmpl = "1.0"
+        elif power == 1:
             sc_tmpl = "BOX_extent / table_root_extent"
-        else:
+        elif power > 1:
             num = " * ".join(["BOX_extent"] * power)
             den = " * ".join(["table_root_extent"] * power)
             sc_tmpl = f"{num} / ({den})"
+        else:
+            inv_power = -power
+            if inv_power == 1:
+                sc_tmpl = "table_root_extent / BOX_extent"
+            else:
+                num = " * ".join(["table_root_extent"] * inv_power)
+                den = " * ".join(["BOX_extent"] * inv_power)
+                sc_tmpl = f"{num} / ({den})"
         dc_tmpl = (
             f"-0.5 / {math.pi!r} * scaling * "
             "log(BOX_extent / table_root_extent) * mode_nmlz[table_lev, sid]"

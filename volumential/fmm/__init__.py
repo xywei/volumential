@@ -34,6 +34,7 @@ from volumential.fmm.driver import (
     TreeIndependentDataForWranglerInterface,
     WranglerProtocol,
     drive_volume_fmm,
+    make_volume_fmm_wrangler,
 )
 from volumential.fmm.flatiron import (
     FlatironFMMVolumeSolver,
@@ -117,6 +118,7 @@ __all__ = [
     "make_bhfmm2d_scalar_adapter",
     "make_finufft_smooth_backend",
     "make_flatiron_fmm_solver",
+    "make_volume_fmm_wrangler",
     "normalize_list4_upsampling",
     "normalize_pde_conforming_config",
     "select_chebyshev_mode_indices",

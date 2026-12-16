@@ -1,74 +1,41 @@
+# SPDX-License-Identifier: MIT
 """Free-space 2D Helmholtz branched flow in a smooth random medium.
 
-The refractive-index perturbation is generated on a rectangular core and
-multiplied by a C-infinity window that decays to zero in an outer rectangular
-transition layer.  The resulting compactly supported contrast is solved with
-the constant-background Lippmann--Schwinger equation
+Solves the constant-background Lippmann--Schwinger volume integral equation
 
     sigma - m V_k[sigma] = m u_inc,
     u = u_inc + V_k[sigma],
 
-where ``m = k**2 * (n**2 - 1)`` and ``V_k`` is the outgoing free-space
-Helmholtz volume potential.  No artificial outer boundary, BIE, or PML is
-used.
+where ``m = k**2 * (n**2 - 1)`` is a compactly supported refractive-index
+contrast (random Gaussian bumps tapered by a C-infinity box window) and
+``V_k`` is the outgoing free-space 2D Helmholtz volume potential evaluated via
+:class:`~volumential.VolumePotentialSource` and :func:`~volumential.V`.  No
+artificial outer boundary, BIE, or PML is needed.
 
-The optional fixed right preconditioners leave this global operator unchanged.
-They apply a target-restricted List-1 correction using either the background
-wave number or a Lagrange palette of fixed-wave-number tables that approximates
-the source-frozen local kernel.
-
-Use ``--smoke`` for a small local validation.  The default configuration is a
-large publication-pilot workload and should be run on approved remote
-compute resources.  It uses the optional ``pyfmmlib`` backend; install the
-``fmmlib`` project extra before running it, which builds ``pyfmmlib`` from
-Git and needs a Fortran compiler with OpenMP, or, without one,
-``pyfmmlib>=2026.1`` from PyPI's wheels or conda-forge.
-
-``PYOPENCL_CTX`` selects the OpenCL device when it is set.  Without it the
-script picks the first fp64-capable GPU, else an fp64-capable CPU.
+Use ``--smoke`` for a fast local validation run.  The default configuration is
+a large publication workload targeting the optional ``pyfmmlib`` backend
+(``volumential[fmmlib]``).
 """
 
 from __future__ import annotations
 
-__copyright__ = "Copyright (C) 2026 Xiaoyu Wei"
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-"""
-
 import argparse
 import csv
-import hashlib
 import json
 import logging
-import os
-from dataclasses import asdict, dataclass
-from functools import partial
-from pathlib import Path
 import time
+from dataclasses import asdict, dataclass
+from importlib.util import find_spec
+from pathlib import Path
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
+from arraycontext import flatten
 
-import volumential.mesh.meshgen as mg
-from volumential._runtime.device import create_fp64_context
+from pytential import GeometryCollection, bind, sym
+from pytential.linalg.gmres import gmres
+from sumpy.kernel import HelmholtzKernel
+
+from volumential import V, VolumePotentialSource, create_array_context
 
 
 logger = logging.getLogger(__name__)
@@ -76,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class RunConfig:
+    """Configuration for a 2D Helmholtz branched-flow Lippmann--Schwinger run."""
+
     q_order: int
     nlevels: int
     fmm_order: int
@@ -94,25 +63,14 @@ class RunConfig:
     incident_angle_degrees: float
     random_seed: int
     gaussian_bumps: int
-    medium_generator: str
-    medium_grid_points_per_correlation: int
-    medium_filter_truncate: float
-    medium_realization: str
-    medium_reference_half_extent: float
-    medium_normalization_samples: int
     gmres_tolerance: float
     gmres_restart: int
     gmres_maxiter: int
-    preconditioner: str
-    preconditioner_palette_size: int
-    preconditioner_damping: float
-    preconditioner_ordering: str
-    preconditioner_degree: int
     smoke: bool
 
 
-def _smooth_ramp(values):
-    """Return a C-infinity ramp from zero at 0 to one at 1."""
+def _smooth_ramp(values: np.ndarray) -> np.ndarray:
+    """Return a C-infinity ramp from 0 at ``<= 0`` to 1 at ``>= 1``."""
     values = np.asarray(values, dtype=np.float64)
     result = np.empty_like(values)
     result[values <= 0.0] = 0.0
@@ -126,91 +84,48 @@ def _smooth_ramp(values):
     return result
 
 
-def _axis_window(values, core_min, core_max, transition_width):
+def _axis_window(
+    values: np.ndarray, core_min: float, core_max: float, transition_width: float
+) -> np.ndarray:
     if not core_min < core_max:
         raise ValueError("core_min must be less than core_max")
     if not transition_width > 0.0:
         raise ValueError("transition_width must be positive")
 
-    left = _smooth_ramp((values - (core_min - transition_width))
-                        / transition_width)
-    right = _smooth_ramp(((core_max + transition_width) - values)
-                         / transition_width)
+    left = _smooth_ramp((values - (core_min - transition_width)) / transition_width)
+    right = _smooth_ramp(((core_max + transition_width) - values) / transition_width)
     return left * right
 
 
-def _box_window(x, y, config):
-    return (
-        _axis_window(
-            x, config.core_x_min, config.core_x_max, config.transition_width
-        )
-        * _axis_window(
-            y, config.core_y_min, config.core_y_max, config.transition_width
-        )
+def _box_window(x: np.ndarray, y: np.ndarray, config: RunConfig) -> np.ndarray:
+    return _axis_window(
+        x, config.core_x_min, config.core_x_max, config.transition_width
+    ) * _axis_window(
+        y, config.core_y_min, config.core_y_max, config.transition_width
     )
 
 
-def _filtered_grid_raw_field(x, y, config):
-    from scipy.interpolate import RectBivariateSpline
-    from scipy.ndimage import gaussian_filter
-
-    spacing = (
-        config.correlation_length / config.medium_grid_points_per_correlation
+def _random_refractive_perturbation(
+    x: np.ndarray,
+    y: np.ndarray,
+    weights: np.ndarray,
+    window: np.ndarray,
+    config: RunConfig,
+) -> np.ndarray:
+    """Generate a smooth compactly supported Gaussian-bump refractive field."""
+    rng = np.random.default_rng(config.random_seed)
+    centers_x = rng.uniform(
+        config.core_x_min, config.core_x_max, size=config.gaussian_bumps
     )
-    filter_radius = int(np.ceil(
-        config.medium_filter_truncate
-        * config.medium_grid_points_per_correlation
-    ))
-    if config.medium_realization == "nested":
-        half_extent = config.medium_reference_half_extent
-    else:
-        half_extent = config.root_half_extent
-    halo_points = filter_radius + 2
-    index_min = int(np.floor(-half_extent / spacing)) - halo_points
-    index_max = int(np.ceil(half_extent / spacing)) + halo_points
-    grid_axis = spacing * np.arange(index_min, index_max + 1)
-
-    rng = np.random.Generator(
-        np.random.PCG64(np.random.SeedSequence(config.random_seed))
+    centers_y = rng.uniform(
+        config.core_y_min, config.core_y_max, size=config.gaussian_bumps
     )
-    white = rng.standard_normal((grid_axis.size, grid_axis.size))
-    filtered = gaussian_filter(
-        white,
-        sigma=config.medium_grid_points_per_correlation,
-        radius=filter_radius,
-        mode="constant",
-        cval=0.0,
-        output=np.float64,
-    )
-    interpolator = RectBivariateSpline(
-        grid_axis,
-        grid_axis,
-        filtered,
-        kx=3,
-        ky=3,
-        s=0.0,
-    )
-    raw = interpolator.ev(y, x)
+    amplitudes = rng.normal(size=config.gaussian_bumps)
 
-    if config.medium_realization == "nested":
-        reference = config.medium_reference_half_extent
-        core_x = (grid_axis >= -0.8 * reference) & (
-            grid_axis <= 0.375 * reference
-        )
-        core_y = (grid_axis >= -0.625 * reference) & (
-            grid_axis <= 0.625 * reference
-        )
-        reference_values = filtered[np.ix_(core_y, core_x)]
-        return raw, float(np.mean(reference_values)), float(np.std(reference_values))
-
-    return raw, None, None
-
-
-def _random_refractive_perturbation(x, y, weights, window, config):
-    if config.medium_generator == "filtered-grid":
-        raw, fixed_mean, fixed_rms = _filtered_grid_raw_field(x, y, config)
-    else:
-        raw, fixed_mean, fixed_rms = _gaussian_bump_raw_field(x, y, config)
+    raw = np.zeros_like(x, dtype=np.float64)
+    variance_factor = 0.5 / config.correlation_length**2
+    for cx, cy, amp in zip(centers_x, centers_y, amplitudes, strict=True):
+        raw += amp * np.exp(-variance_factor * ((x - cx) ** 2 + (y - cy) ** 2))
 
     core = (
         (x >= config.core_x_min)
@@ -221,366 +136,27 @@ def _random_refractive_perturbation(x, y, weights, window, config):
     if not np.any(core):
         raise RuntimeError("The discretization has no points in the medium core")
 
-    if fixed_mean is not None and fixed_rms is not None:
-        mean = fixed_mean
-        rms = fixed_rms
-    else:
-        core_weights = weights[core]
-        core_raw = raw[core]
-        weight_sum = np.sum(core_weights)
-        mean = np.sum(core_weights * core_raw) / weight_sum
-        rms = np.sqrt(
-            np.sum(core_weights * (core_raw - mean) ** 2) / weight_sum
-        )
-
+    core_w = weights[core]
+    core_raw = raw[core]
+    w_sum = np.sum(core_w)
+    mean = np.sum(core_w * core_raw) / w_sum
+    rms = np.sqrt(np.sum(core_w * (core_raw - mean) ** 2) / w_sum)
     if not rms > 0.0:
         raise RuntimeError("Random refractive field has zero RMS")
+
     return config.refractive_rms * window * (raw - mean) / rms
 
 
-def _gaussian_bump_raw_field(x, y, config):
-    rng = np.random.default_rng(config.random_seed)
-    if config.medium_realization == "nested":
-        center_x_min = -0.8 * config.medium_reference_half_extent
-        center_x_max = 0.375 * config.medium_reference_half_extent
-        center_y_min = -0.625 * config.medium_reference_half_extent
-        center_y_max = 0.625 * config.medium_reference_half_extent
-    else:
-        center_x_min = config.core_x_min
-        center_x_max = config.core_x_max
-        center_y_min = config.core_y_min
-        center_y_max = config.core_y_max
-
-    centers_x = rng.uniform(
-        center_x_min,
-        center_x_max,
-        size=config.gaussian_bumps,
-    )
-    centers_y = rng.uniform(
-        center_y_min,
-        center_y_max,
-        size=config.gaussian_bumps,
-    )
-    amplitudes = rng.normal(size=config.gaussian_bumps)
-
-    raw = np.zeros_like(x)
-    variance_factor = 0.5 / config.correlation_length**2
-    for center_x, center_y, amplitude in zip(
-        centers_x, centers_y, amplitudes, strict=True
-    ):
-        radius_squared = (x - center_x) ** 2 + (y - center_y) ** 2
-        raw += amplitude * np.exp(-variance_factor * radius_squared)
-
-    if config.medium_realization == "nested":
-        normalization_rng = np.random.default_rng(
-            np.random.SeedSequence([config.random_seed, 0x4E455354])
-        )
-        sample_x = normalization_rng.uniform(
-            center_x_min,
-            center_x_max,
-            size=config.medium_normalization_samples,
-        )
-        sample_y = normalization_rng.uniform(
-            center_y_min,
-            center_y_max,
-            size=config.medium_normalization_samples,
-        )
-        sample_raw = np.zeros(config.medium_normalization_samples)
-        for center_x, center_y, amplitude in zip(
-            centers_x, centers_y, amplitudes, strict=True
-        ):
-            sample_radius_squared = (
-                (sample_x - center_x) ** 2 + (sample_y - center_y) ** 2
-            )
-            sample_raw += amplitude * np.exp(
-                -variance_factor * sample_radius_squared
-            )
-        return raw, float(np.mean(sample_raw)), float(np.std(sample_raw))
-
-    return raw, None, None
-
-
-def _get_near_field_table(queue, table_filename, config, wave_number=None):
-    from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
-
-    if wave_number is None:
-        wave_number = config.wave_number
-    table, _ = assemble_windowed_parameterized_table(
-        table_filename,
-        2,
-        "Helmholtz",
-        config.q_order,
-        float(wave_number),
-        source_box_level=config.nlevels - 1,
-        root_extent=2.0 * config.root_half_extent,
-    )
-    return table
-
-
-def _device_norm(queue, vector):
-    return float(np.sqrt(abs(cla.vdot(vector, vector, queue=queue).get(queue))))
-
-
-def _fmm_level_order(config, tree, level):
+def _fmm_level_order(config: RunConfig, tree, level: int) -> int:
     if config.fmm_order_mode == "fixed":
         return config.fmm_order
-
     box_extent = tree.root_extent * 2.0 ** (-level)
     box_radius = box_extent / np.sqrt(2.0)
     phase_order = int(np.ceil(abs(config.wave_number) * box_radius))
     return max(config.fmm_order, phase_order + config.fmm_order_padding)
 
 
-def _chebyshev_lobatto_nodes(lower, upper, count):
-    if count < 2:
-        raise ValueError("Chebyshev-Lobatto interpolation requires at least 2 nodes")
-    if not lower < upper:
-        raise ValueError("interpolation interval must have positive width")
-
-    angles = np.linspace(np.pi, 0.0, count)
-    reference_nodes = np.cos(angles)
-    return 0.5 * (
-        lower + upper + (upper - lower) * reference_nodes
-    )
-
-
-def _lagrange_interpolation_weights(values, nodes):
-    values = np.asarray(values, dtype=np.float64)
-    nodes = np.asarray(nodes, dtype=np.float64)
-    if nodes.ndim != 1 or nodes.size == 0:
-        raise ValueError("interpolation nodes must be a nonempty vector")
-    if np.unique(nodes).size != nodes.size:
-        raise ValueError("interpolation nodes must be distinct")
-
-    weights = []
-    for index, node in enumerate(nodes):
-        weight = np.ones_like(values)
-        for other_index, other_node in enumerate(nodes):
-            if other_index != index:
-                weight *= (values - other_node) / (node - other_node)
-        weights.append(weight)
-    return np.asarray(weights)
-
-
-def _restrict_neighbor_csr(
-    target_boxes,
-    neighbor_starts,
-    neighbor_lists,
-    active_box_flags,
-):
-    target_boxes = np.asarray(target_boxes)
-    neighbor_starts = np.asarray(neighbor_starts)
-    neighbor_lists = np.asarray(neighbor_lists)
-    active_box_flags = np.asarray(active_box_flags, dtype=bool)
-    if neighbor_starts.shape != (target_boxes.size + 1,):
-        raise ValueError("neighbor CSR starts do not match target boxes")
-    if neighbor_starts[-1] != neighbor_lists.size:
-        raise ValueError("neighbor CSR terminal offset does not match its lists")
-    if target_boxes.size and np.max(target_boxes) >= active_box_flags.size:
-        raise ValueError("active-box flags do not cover all target boxes")
-
-    selected_positions = np.flatnonzero(active_box_flags[target_boxes])
-    restricted_targets = target_boxes[selected_positions]
-    restricted_starts = np.zeros(selected_positions.size + 1, dtype=np.int32)
-    chunks = []
-    for output_index, input_index in enumerate(selected_positions):
-        start = int(neighbor_starts[input_index])
-        stop = int(neighbor_starts[input_index + 1])
-        chunks.append(neighbor_lists[start:stop])
-        restricted_starts[output_index + 1] = (
-            restricted_starts[output_index] + stop - start
-        )
-
-    if chunks:
-        restricted_lists = np.concatenate(chunks)
-    else:
-        restricted_lists = np.empty(0, dtype=neighbor_lists.dtype)
-    return restricted_targets, restricted_starts, restricted_lists
-
-
-def _extract_single_potential(potentials):
-    if isinstance(potentials, np.ndarray) and potentials.dtype == object:
-        if len(potentials) != 1:
-            raise ValueError("expected one potential output")
-        return potentials[0]
-    return potentials
-
-
-def _apply_fixed_polynomial(linear_map, vector, degree, damping):
-    result = vector
-    term = vector
-    for _ in range(degree):
-        term = linear_map(term)
-        result = result + damping * term
-    return result
-
-
-class _VolumeIntegralOperator:
-    def __init__(
-        self,
-        queue,
-        traversal,
-        wrangler,
-        source_weights,
-        contrast,
-    ):
-        self.queue = queue
-        self.traversal = traversal
-        self.wrangler = wrangler
-        self.source_weights = source_weights
-        self.contrast = contrast
-        self.shape = (len(contrast), len(contrast))
-        self.application_count = 0
-        self.application_seconds = 0.0
-
-    def volume_potential(self, density):
-        from volumential.fmm.driver import drive_volume_fmm
-
-        self.queue.finish()
-        start = time.perf_counter()
-        potentials = drive_volume_fmm(
-            self.traversal,
-            self.wrangler,
-            density * self.source_weights,
-            density,
-            direct_evaluation=False,
-            list1_only=False,
-        )
-        if isinstance(potentials, np.ndarray) and potentials.dtype != object:
-            potential = potentials
-        else:
-            (potential,) = potentials
-        if not isinstance(potential, cla.Array):
-            potential = cla.to_device(
-                self.queue,
-                np.ascontiguousarray(potential),
-            )
-        self.queue.finish()
-        self.application_count += 1
-        self.application_seconds += time.perf_counter() - start
-        return potential
-
-    def __call__(self, density):
-        return density - self.contrast * self.volume_potential(density)
-
-
-class _NearFieldPotential:
-    """Apply one fixed-wave-number List-1 table on target-owned boxes."""
-
-    def __init__(
-        self,
-        queue,
-        wrangler,
-        target_boxes,
-        neighbor_starts,
-        neighbor_lists,
-    ):
-        self.queue = queue
-        self.wrangler = wrangler
-        self.target_boxes = target_boxes
-        self.neighbor_starts = neighbor_starts
-        self.neighbor_lists = neighbor_lists
-
-    def __call__(self, source_values):
-        tree_values = self.wrangler.reorder_sources(source_values)
-        potentials, _ = self.wrangler.eval_direct(
-            self.target_boxes,
-            self.neighbor_starts,
-            self.neighbor_lists,
-            tree_values,
-        )
-        potentials = self.wrangler.reorder_potentials(potentials)
-        potentials = self.wrangler.finalize_potentials(potentials)
-        potential = _extract_single_potential(potentials)
-        if not isinstance(potential, cla.Array):
-            potential = cla.to_device(
-                self.queue,
-                np.ascontiguousarray(potential),
-            )
-        return potential
-
-
-class _List1PolynomialPreconditioner:
-    """Apply a fixed polynomial in a target- or source-ordered List-1 map."""
-
-    def __init__(
-        self,
-        queue,
-        contrast,
-        active_mask,
-        near_potentials,
-        interpolation_weights,
-        damping,
-        ordering,
-        degree,
-    ):
-        if len(near_potentials) != len(interpolation_weights):
-            raise ValueError("each local wave number needs interpolation weights")
-        if not near_potentials:
-            raise ValueError("at least one local potential is required")
-        self.queue = queue
-        self.contrast = contrast
-        self.active_mask = active_mask
-        self.near_potentials = near_potentials
-        self.interpolation_weights = interpolation_weights
-        self.damping = damping
-        self.ordering = ordering
-        self.degree = degree
-        self.shape = (len(contrast), len(contrast))
-        self.application_count = 0
-        self.application_seconds = 0.0
-
-    def _apply_local_potential(self, source_values):
-        result = cla.zeros_like(source_values)
-        for near_potential, interpolation_weight in zip(
-            self.near_potentials,
-            self.interpolation_weights,
-            strict=True,
-        ):
-            result = result + near_potential(
-                interpolation_weight * source_values
-            )
-        return result
-
-    def __call__(self, residual):
-        self.queue.finish()
-        start = time.perf_counter()
-
-        def apply_term(term):
-            if self.ordering == "target":
-                return self.contrast * self._apply_local_potential(term)
-            return self.active_mask * self._apply_local_potential(
-                self.contrast * term
-            )
-
-        result = _apply_fixed_polynomial(
-            apply_term,
-            residual,
-            self.degree,
-            self.damping,
-        )
-        self.queue.finish()
-        self.application_count += 1
-        self.application_seconds += time.perf_counter() - start
-        return result
-
-
-class _RightPreconditionedOperator:
-    def __init__(self, operator, preconditioner):
-        if operator.shape != preconditioner.shape:
-            raise ValueError("operator and right preconditioner shapes must match")
-        self.operator = operator
-        self.preconditioner = preconditioner
-        self.shape = operator.shape
-
-    def __call__(self, transformed_density):
-        return self.operator(self.preconditioner(transformed_density))
-
-    def recover(self, transformed_density):
-        return self.preconditioner(transformed_density)
-
-
-def _default_config(smoke):
+def _default_config(smoke: bool) -> RunConfig:
     if smoke:
         return RunConfig(
             q_order=3,
@@ -601,20 +177,9 @@ def _default_config(smoke):
             incident_angle_degrees=0.0,
             random_seed=17,
             gaussian_bumps=12,
-            medium_generator="gaussian-bumps",
-            medium_grid_points_per_correlation=8,
-            medium_filter_truncate=6.0,
-            medium_realization="local",
-            medium_reference_half_extent=8.0,
-            medium_normalization_samples=16384,
             gmres_tolerance=1.0e-6,
             gmres_restart=12,
             gmres_maxiter=40,
-            preconditioner="none",
-            preconditioner_palette_size=5,
-            preconditioner_damping=1.0,
-            preconditioner_ordering="target",
-            preconditioner_degree=1,
             smoke=True,
         )
 
@@ -637,25 +202,14 @@ def _default_config(smoke):
         incident_angle_degrees=0.0,
         random_seed=17,
         gaussian_bumps=2048,
-        medium_generator="gaussian-bumps",
-        medium_grid_points_per_correlation=8,
-        medium_filter_truncate=6.0,
-        medium_realization="local",
-        medium_reference_half_extent=8.0,
-        medium_normalization_samples=16384,
         gmres_tolerance=1.0e-8,
         gmres_restart=20,
         gmres_maxiter=120,
-        preconditioner="none",
-        preconditioner_palette_size=5,
-        preconditioner_damping=1.0,
-        preconditioner_ordering="target",
-        preconditioner_degree=1,
         smoke=False,
     )
 
 
-def _validate_config(config):
+def _validate_config(config: RunConfig) -> None:
     if config.q_order <= 0:
         raise ValueError("q_order must be positive")
     if config.nlevels <= 0:
@@ -672,25 +226,28 @@ def _validate_config(config):
         raise ValueError("transition_width must be positive")
     if not config.gmres_tolerance > 0.0:
         raise ValueError("gmres_tolerance must be positive")
+    if config.gmres_restart <= 0:
+        raise ValueError("gmres_restart must be positive")
     if config.gmres_maxiter <= 0:
         raise ValueError("gmres_maxiter must be positive")
 
-    root_min = -config.root_half_extent
-    root_max = config.root_half_extent
-    support_bounds = (
+    root_min, root_max = -config.root_half_extent, config.root_half_extent
+    support_lo = min(
         config.core_x_min - config.transition_width,
-        config.core_x_max + config.transition_width,
         config.core_y_min - config.transition_width,
+    )
+    support_hi = max(
+        config.core_x_max + config.transition_width,
         config.core_y_max + config.transition_width,
     )
-    if min(support_bounds[0], support_bounds[2]) <= root_min:
-        raise ValueError("The transition layer must remain inside the root box")
-    if max(support_bounds[1], support_bounds[3]) >= root_max:
+    if support_lo <= root_min or support_hi >= root_max:
         raise ValueError("The transition layer must remain inside the root box")
     if config.correlation_length <= 0.0:
         raise ValueError("correlation_length must be positive")
     if config.refractive_rms <= 0.0:
         raise ValueError("refractive_rms must be positive")
+    if config.gaussian_bumps <= 0:
+        raise ValueError("gaussian_bumps must be positive")
     if config.fmm_backend not in {"sumpy", "fmmlib"}:
         raise ValueError("fmm_backend must be 'sumpy' or 'fmmlib'")
     if config.fmm_order_mode not in {"fixed", "helmholtz"}:
@@ -699,54 +256,14 @@ def _validate_config(config):
         raise ValueError("fmm_order must be positive")
     if config.fmm_order_padding < 0:
         raise ValueError("fmm_order_padding must be nonnegative")
-    if config.preconditioner not in {"none", "constant", "source-frozen"}:
-        raise ValueError(
-            "preconditioner must be 'none', 'constant', or 'source-frozen'"
-        )
-    if config.preconditioner != "none" and config.fmm_backend != "fmmlib":
-        raise ValueError("List-1 preconditioning currently requires FMMLib tables")
-    if (
-        config.preconditioner == "source-frozen"
-        and config.preconditioner_palette_size < 2
-    ):
-        raise ValueError("preconditioner_palette_size must be at least 2")
-    if not 0.0 <= config.preconditioner_damping <= 1.0:
-        raise ValueError("preconditioner_damping must lie in [0, 1]")
-    if config.preconditioner_ordering not in {"source", "target"}:
-        raise ValueError("preconditioner_ordering must be 'source' or 'target'")
-    if config.preconditioner_degree < 1:
-        raise ValueError("preconditioner_degree must be at least 1")
-    if config.gmres_restart <= 0:
-        raise ValueError("gmres_restart must be positive")
-    if config.medium_realization not in {"local", "nested"}:
-        raise ValueError("medium_realization must be 'local' or 'nested'")
-    if config.medium_reference_half_extent <= 0.0:
-        raise ValueError("medium_reference_half_extent must be positive")
-    if config.medium_normalization_samples <= 0:
-        raise ValueError("medium_normalization_samples must be positive")
-    if config.medium_generator not in {"gaussian-bumps", "filtered-grid"}:
-        raise ValueError(
-            "medium_generator must be 'gaussian-bumps' or 'filtered-grid'"
-        )
-    if config.medium_grid_points_per_correlation < 4:
-        raise ValueError("medium_grid_points_per_correlation must be at least 4")
-    if config.medium_filter_truncate < 4.0:
-        raise ValueError("medium_filter_truncate must be at least 4")
-    if (
-        config.medium_generator == "filtered-grid"
-        and config.medium_realization == "nested"
-        and config.medium_reference_half_extent < config.root_half_extent
-    ):
-        raise ValueError("nested filtered-grid reference must contain the root box")
 
 
 def _write_outputs(
-    output_dir,
-    config,
-    arrays,
-    metadata,
-    residual_norms,
-):
+    output_dir: Path,
+    arrays: dict[str, np.ndarray],
+    metadata: dict,
+    residual_norms: list[float],
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output_dir / "fields.npz", **arrays)
 
@@ -763,9 +280,10 @@ def _write_outputs(
             writer.writerow([iteration, f"{residual:.17e}"])
 
 
-def _write_plot(output_dir, arrays):
+def _write_plot(output_dir: Path, arrays: dict[str, np.ndarray]) -> None:
     try:
         import matplotlib
+
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
@@ -774,45 +292,41 @@ def _write_plot(output_dir, arrays):
 
     x = arrays["x"]
     y = arrays["y"]
-    perturbation = arrays["refractive_index"] - 1.0
-    intensity = arrays["intensity"]
-    field_real = arrays["total_field"].real
     x_axis = np.unique(x)
     y_axis = np.unique(y)
-    x_indices = np.searchsorted(x_axis, x)
-    y_indices = np.searchsorted(y_axis, y)
+    x_idx = np.searchsorted(x_axis, x)
+    y_idx = np.searchsorted(y_axis, y)
 
-    def as_grid(field):
+    def as_grid(field: np.ndarray) -> np.ndarray:
         grid = np.empty((y_axis.size, x_axis.size), dtype=field.dtype)
-        grid[y_indices, x_indices] = field
+        grid[y_idx, x_idx] = field
         return grid
 
-    # Three square panels stacked vertically: a wider figure only leaves blank
-    # space, because each colorbar anchors its panel to the right.
     figure, axes = plt.subplots(
         3, 1, figsize=(6.2, 15.0), sharex=True, sharey=True
     )
-    fields = [perturbation, intensity, field_real]
-    titles = ["refractive-index perturbation", "normalized intensity", "Re(u)"]
-    color_maps = ["RdBu_r", "magma", "RdBu_r"]
-
-    for axis, field, title, color_map in zip(
-        axes, fields, titles, color_maps, strict=True
-    ):
+    panels = (
+        (
+            arrays["refractive_index"] - 1.0,
+            "refractive-index perturbation",
+            "RdBu_r",
+        ),
+        (arrays["intensity"], "normalized intensity", "magma"),
+        (arrays["total_field"].real, "Re(u)", "RdBu_r"),
+    )
+    for axis, (field, title, cmap) in zip(axes, panels, strict=True):
         if title == "normalized intensity":
-            color_min = 0.0
-            color_max = np.quantile(field, 0.995)
+            vmin, vmax = 0.0, float(np.quantile(field, 0.995))
         else:
-            scale = np.quantile(np.abs(field), 0.995)
-            color_min = -scale
-            color_max = scale
+            scale = float(np.quantile(np.abs(field), 0.995))
+            vmin, vmax = -scale, scale
         image = axis.imshow(
             as_grid(field),
             origin="lower",
             extent=[x_axis[0], x_axis[-1], y_axis[0], y_axis[-1]],
-            cmap=color_map,
-            vmin=color_min,
-            vmax=color_max,
+            cmap=cmap,
+            vmin=vmin,
+            vmax=vmax,
             interpolation="nearest",
             aspect="equal",
         )
@@ -822,70 +336,53 @@ def _write_plot(output_dir, arrays):
 
     axes[-1].set_xlabel("x")
     figure.tight_layout()
-    # Keep the Matplotlib version out of the file metadata (gallery assets).
-    # At 150 DPI a panel is about as many pixels wide as a full-settings field
-    # has samples across.
     figure.savefig(
         output_dir / "branched_flow.png", dpi=150, metadata={"Software": None}
     )
     plt.close(figure)
 
 
-def run(config, output_dir):
-    from importlib.util import find_spec
+def _weighted_l2_norm(actx, dof_array, weights_host: np.ndarray) -> float:
+    """Compute the quadrature-weighted L2 norm using *weights_host*."""
+    vals = actx.to_numpy(flatten(dof_array, actx))
+    return float(np.sqrt(np.sum(weights_host * np.abs(vals) ** 2)))
 
-    from pytential.linalg.gmres import gmres
-    from sumpy.expansion import DefaultExpansionFactory
-    from sumpy.kernel import HelmholtzKernel
 
-    from volumential.fmm import (
-        FPNDExpansionWrangler,
-        FPNDTreeIndependentDataForWrangler,
-    )
-
+def run(config: RunConfig, output_dir: Path, *, queue=None) -> dict:
+    """Solve the 2D branched-flow Lippmann--Schwinger equation and write outputs."""
     _validate_config(config)
     if config.fmm_backend == "fmmlib" and find_spec("pyfmmlib") is None:
         raise RuntimeError(
-            "The FMMLib backend requires pyfmmlib 2026.1 or later, the "
-            "first release with OpenMP support and the batched wrappers: "
-            "install the volumential[fmmlib] extra, which builds the "
-            "pinned v2026.1 commit from Git and needs a Fortran compiler "
-            "with OpenMP, or, without one, pyfmmlib>=2026.1 from PyPI's "
-            "wheels or conda-forge"
+            "The FMMLib backend requires pyfmmlib>=2026.1 "
+            "(install volumential[fmmlib] or pass --fmm-backend sumpy)."
         )
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    context = create_fp64_context(cl)
-    queue = cl.CommandQueue(context)
-
-    root_min = -config.root_half_extent
-    root_max = config.root_half_extent
-    mesh = mg.MeshGen2D(
-        config.q_order,
-        config.nlevels,
-        root_min,
-        root_max,
-        queue=queue,
+    actx = create_array_context(queue)
+    root_min, root_max = -config.root_half_extent, config.root_half_extent
+    vol_src = VolumePotentialSource.from_box(
+        actx,
+        q_order=config.q_order,
+        nlevels=config.nlevels,
+        bbox=((root_min, root_max), (root_min, root_max)),
+        backend=config.fmm_backend,
+        fmm_level_to_order=lambda _k, _ka, tree, level: _fmm_level_order(
+            config, tree, level
+        ),
+        table_cache_path=output_dir / "near_field_table.sqlite",
     )
-    q_points, source_weights, tree, traversal = mg.build_geometry_info(
-        context,
-        queue,
-        2,
-        config.q_order,
-        mesh,
-        bbox=np.array([[root_min, root_max]] * 2, dtype=np.float64),
-    )
+    places = GeometryCollection({"vol": vol_src}, auto_where=("vol", "vol"))
 
-    coordinates = np.array([axis.get(queue) for axis in q_points])
-    x = coordinates[0]
-    y = coordinates[1]
-    weights_host = source_weights.get(queue)
+    nodes = vol_src.density_discr.nodes()
+    x = actx.to_numpy(flatten(nodes[0], actx))
+    y = actx.to_numpy(flatten(nodes[1], actx))
+    weights_dof = vol_src.dof_from_boxtree(actx, vol_src.q_weights)
+    weights_host = actx.to_numpy(flatten(weights_dof, actx))
 
     window = _box_window(x, y, config)
-    delta_n = _random_refractive_perturbation(
-        x, y, weights_host, window, config
-    )
+    delta_n = _random_refractive_perturbation(x, y, weights_host, window, config)
     refractive_index = 1.0 + delta_n
     if np.min(refractive_index) <= 0.0:
         raise RuntimeError("The generated refractive index is not positive")
@@ -893,312 +390,69 @@ def run(config, output_dir):
     contrast_host = config.wave_number**2 * (refractive_index**2 - 1.0)
     angle = np.deg2rad(config.incident_angle_degrees)
     incident_host = np.exp(
-        1j
-        * config.wave_number
-        * (np.cos(angle) * x + np.sin(angle) * y)
+        1j * config.wave_number * (np.cos(angle) * x + np.sin(angle) * y)
+    ).astype(np.complex128)
+
+    shape = nodes[0][0].shape
+    dof_cls = type(nodes[0])
+    m_dof = dof_cls(
+        actx, (actx.from_numpy(contrast_host.astype(np.complex128).reshape(shape)),)
+    )
+    u_inc_dof = dof_cls(actx, (actx.from_numpy(incident_host.reshape(shape)),))
+    rhs_dof = m_dof * u_inc_dof
+
+    knl = HelmholtzKernel(2)
+    sigma_sym, m_sym, k_sym = sym.var("sigma"), sym.var("m"), sym.var("k")
+    pot_op = bind(places, V(knl, sigma_sym, k=k_sym))
+    vie_op = bind(places, sigma_sym - m_sym * V(knl, sigma_sym, k=k_sym))
+    scipy_op = vie_op.scipy_op(
+        actx,
+        "sigma",
+        dtype=np.complex128,
+        domains=["vol"],
+        m=m_dof,
+        k=config.wave_number,
     )
 
-    contrast = cla.to_device(
-        queue, np.ascontiguousarray(contrast_host.astype(np.complex128))
-    )
-    incident = cla.to_device(
-        queue, np.ascontiguousarray(incident_host.astype(np.complex128))
-    )
-
-    table = _get_near_field_table(
-        queue,
-        output_dir / "near_field_table.sqlite",
-        config,
-    )
-
-    kernel = HelmholtzKernel(2)
-    expansion_factory = DefaultExpansionFactory()
-    local_expansion_class = expansion_factory.get_local_expansion_class(kernel)
-    multipole_expansion_class = (
-        expansion_factory.get_multipole_expansion_class(kernel)
-    )
-    self_extra_kwargs = {}
-    if tree.sources_are_targets:
-        self_extra_kwargs["target_to_source"] = np.arange(
-            tree.ntargets, dtype=np.int32
-        )
-
-    wrangler_kwargs = {
-        "queue": queue,
-        "near_field_table": table,
-        "dtype": np.complex128,
-        "fmm_level_to_order": (
-            lambda kernel, kernel_args, tree, level: _fmm_level_order(
-                config, tree, level
-            )
-        ),
-        "quad_order": config.q_order,
-        "kernel_extra_kwargs": {kernel.helmholtz_k_name: config.wave_number},
-        "self_extra_kwargs": self_extra_kwargs,
-    }
-    if config.fmm_backend == "sumpy":
-        tree_independent = FPNDTreeIndependentDataForWrangler(
-            context,
-            partial(multipole_expansion_class, kernel),
-            partial(local_expansion_class, kernel),
-            [kernel],
-            exclude_self=True,
-        )
-        wrangler = FPNDExpansionWrangler(
-            tree_indep=tree_independent,
-            traversal=traversal,
-            **wrangler_kwargs,
-        )
-    else:
-        from volumential.fmm import (
-            FPNDFMMLibExpansionWrangler,
-            FPNDFMMLibTreeIndependentDataForWrangler,
-        )
-
-        tree_independent = FPNDFMMLibTreeIndependentDataForWrangler(
-            context,
-            partial(multipole_expansion_class, kernel),
-            partial(local_expansion_class, kernel),
-            [kernel],
-            exclude_self=True,
-        )
-        wrangler = FPNDFMMLibExpansionWrangler(
-            tree_indep=tree_independent,
-            tree=tree,
-            traversal=traversal,
-            **wrangler_kwargs,
-        )
-
-    operator = _VolumeIntegralOperator(
-        queue,
-        traversal,
-        wrangler,
-        source_weights,
-        contrast,
-    )
-    preconditioner = None
-    preconditioner_metadata = {
-        "kind": config.preconditioner,
-        "formula": (
-            (
-                "B_sigma = I + omega sum_(j=1)^p (M_m Q_near)^j"
-                if config.preconditioner_ordering == "target"
-                else "B_sigma = I + omega sum_(j=1)^p (chi_m Q_near M_m)^j"
-            )
-            if config.preconditioner != "none" else "identity"
-        ),
-        "representation": (
-            "fixed-k-table-lagrange-list1"
-            if config.preconditioner == "source-frozen"
-            else "fixed-k-table-list1"
-            if config.preconditioner == "constant"
-            else "none"
-        ),
-        "damping": config.preconditioner_damping,
-        "ordering": config.preconditioner_ordering,
-        "degree": config.preconditioner_degree,
-        "palette_wave_numbers": [],
-        "active_target_boxes": 0,
-        "setup_seconds": 0.0,
-    }
-    if config.preconditioner != "none":
-        preconditioner_setup_start = time.perf_counter()
-        active_host = contrast_host != 0.0
-        active_mask = cla.to_device(
-            queue,
-            np.ascontiguousarray(active_host.astype(np.float64)),
-        )
-
-        if config.preconditioner == "constant":
-            palette_wave_numbers = np.array([config.wave_number])
-            interpolation_weights_host = np.ones((1, x.size))
-        else:
-            local_wave_number = config.wave_number * refractive_index
-            active_wave_numbers = local_wave_number[active_host]
-            palette_wave_numbers = _chebyshev_lobatto_nodes(
-                float(np.min(active_wave_numbers)),
-                float(np.max(active_wave_numbers)),
-                config.preconditioner_palette_size,
-            )
-            interpolation_weights_host = _lagrange_interpolation_weights(
-                local_wave_number,
-                palette_wave_numbers,
-            )
-
-        local_tree_independent = FPNDTreeIndependentDataForWrangler(
-            context,
-            partial(multipole_expansion_class, kernel),
-            partial(local_expansion_class, kernel),
-            [kernel],
-            exclude_self=True,
-        )
-        local_wranglers = []
-        for local_k in palette_wave_numbers:
-            if np.isclose(local_k, config.wave_number, rtol=0.0, atol=1.0e-14):
-                local_table = table
-            else:
-                local_table = _get_near_field_table(
-                    queue,
-                    output_dir / "near_field_table.sqlite",
-                    config,
-                    wave_number=float(local_k),
-                )
-            local_wranglers.append(
-                FPNDExpansionWrangler(
-                    tree_indep=local_tree_independent,
-                    queue=queue,
-                    traversal=traversal,
-                    near_field_table=local_table,
-                    dtype=np.complex128,
-                    fmm_level_to_order=(
-                        lambda kernel, kernel_args, tree, level: _fmm_level_order(
-                            config, tree, level
-                        )
-                    ),
-                    quad_order=config.q_order,
-                    kernel_extra_kwargs={
-                        kernel.helmholtz_k_name: float(local_k),
-                    },
-                    self_extra_kwargs=self_extra_kwargs,
-                )
-            )
-
-        ordered_active = local_wranglers[0].reorder_sources(active_mask)
-        if isinstance(ordered_active, cla.Array):
-            ordered_active_host = ordered_active.get(queue)
-        else:
-            ordered_active_host = np.asarray(ordered_active)
-
-        tree = traversal.tree
-        target_boxes_host = traversal.target_boxes.get(queue)
-        neighbor_starts_host = traversal.neighbor_source_boxes_starts.get(queue)
-        neighbor_lists_host = traversal.neighbor_source_boxes_lists.get(queue)
-        box_target_starts = tree.box_target_starts.get(queue)
-        box_target_counts = tree.box_target_counts_nonchild.get(queue)
-        active_box_flags = np.zeros(tree.box_centers.shape[1], dtype=bool)
-        for target_box in target_boxes_host:
-            start = int(box_target_starts[target_box])
-            stop = start + int(box_target_counts[target_box])
-            active_box_flags[target_box] = np.any(
-                ordered_active_host[start:stop] != 0.0
-            )
-
-        (
-            restricted_target_boxes,
-            restricted_neighbor_starts,
-            restricted_neighbor_lists,
-        ) = _restrict_neighbor_csr(
-            target_boxes_host,
-            neighbor_starts_host,
-            neighbor_lists_host,
-            active_box_flags,
-        )
-        restricted_target_boxes = cla.to_device(
-            queue,
-            np.ascontiguousarray(restricted_target_boxes),
-        )
-        restricted_neighbor_starts = cla.to_device(
-            queue,
-            np.ascontiguousarray(restricted_neighbor_starts),
-        )
-        restricted_neighbor_lists = cla.to_device(
-            queue,
-            np.ascontiguousarray(restricted_neighbor_lists),
-        )
-
-        near_potentials = [
-            _NearFieldPotential(
-                queue,
-                local_wrangler,
-                restricted_target_boxes,
-                restricted_neighbor_starts,
-                restricted_neighbor_lists,
-            )
-            for local_wrangler in local_wranglers
-        ]
-        interpolation_weights = [
-            cla.to_device(queue, np.ascontiguousarray(weight))
-            for weight in interpolation_weights_host
-        ]
-        preconditioner = _List1PolynomialPreconditioner(
-            queue,
-            contrast,
-            active_mask,
-            near_potentials,
-            interpolation_weights,
-            config.preconditioner_damping,
-            config.preconditioner_ordering,
-            config.preconditioner_degree,
-        )
-        queue.finish()
-        preconditioner_metadata.update({
-            "palette_wave_numbers": [
-                float(local_k) for local_k in palette_wave_numbers
-            ],
-            "active_target_boxes": int(restricted_target_boxes.size),
-            "setup_seconds": float(
-                time.perf_counter() - preconditioner_setup_start
-            ),
-        })
-
-    right_hand_side = contrast * incident
-    rhs_norm = _device_norm(queue, right_hand_side)
+    rhs_norm = _weighted_l2_norm(actx, rhs_dof, weights_host)
     if not rhs_norm > 0.0:
         raise RuntimeError("The Lippmann--Schwinger right-hand side is zero")
 
-    solve_start = time.perf_counter()
-    solve_operator = operator
-    if preconditioner is not None:
-        solve_operator = _RightPreconditionedOperator(operator, preconditioner)
+    actx.queue.finish()
+    t0 = time.perf_counter()
     result = gmres(
-        solve_operator,
-        right_hand_side,
+        scipy_op,
+        rhs_dof,
         restart=config.gmres_restart,
         tol=config.gmres_tolerance,
         maxiter=config.gmres_maxiter,
         hard_failure=False,
         stall_iterations=0,
         require_monotonicity=False,
-        inner_product=lambda a, b: cla.vdot(a, b, queue=queue).get(queue).item(),
     )
-    queue.finish()
-    solve_seconds = time.perf_counter() - solve_start
+    actx.queue.finish()
+    solve_seconds = time.perf_counter() - t0
 
-    if preconditioner is None:
-        sigma = result.solution
-    else:
-        sigma = solve_operator.recover(result.solution)
-    true_residual = operator(sigma) - right_hand_side
-    relative_true_residual = _device_norm(queue, true_residual) / rhs_norm
-    scattered = operator.volume_potential(sigma)
-    total = incident + scattered
+    sigma_dof = result.solution
+    true_res_dof = (
+        vie_op(actx, sigma=sigma_dof, m=m_dof, k=config.wave_number) - rhs_dof
+    )
+    relative_true_residual = (
+        _weighted_l2_norm(actx, true_res_dof, weights_host) / rhs_norm
+    )
+    scattered_dof = pot_op(actx, sigma=sigma_dof, k=config.wave_number)
+    total_dof = u_inc_dof + scattered_dof
 
-    sigma_host = sigma.get(queue)
-    scattered_host = scattered.get(queue)
-    total_host = total.get(queue)
-    intensity = np.abs(total_host) ** 2
-    incident_intensity = np.mean(np.abs(incident_host) ** 2)
-    intensity /= incident_intensity
+    sigma_host = actx.to_numpy(flatten(sigma_dof, actx))
+    scattered_host = actx.to_numpy(flatten(scattered_dof, actx))
+    total_host = actx.to_numpy(flatten(total_dof, actx))
+    intensity = np.abs(total_host) ** 2 / np.mean(np.abs(incident_host) ** 2)
 
-    transition = (window > 0.0) & (window < 1.0)
-    active = window > 0.0
-    core = (
-        (x >= config.core_x_min)
-        & (x <= config.core_x_max)
-        & (y >= config.core_y_min)
-        & (y <= config.core_y_max)
-    )
-    core_weight_sum = np.sum(weights_host[core])
-    core_perturbation_mean = float(
-        np.sum(weights_host[core] * delta_n[core]) / core_weight_sum
-    )
-    core_perturbation_rms = float(
-        np.sqrt(
-            np.sum(weights_host[core] * delta_n[core] ** 2)
-            / core_weight_sum
-        )
-    )
-    residual_norms = [float(value) / rhs_norm for value in result.residual_norms]
+    residual_norms = [float(val) for val in result.residual_norms]
+    if residual_norms and residual_norms[0] > 0.0:
+        r0 = residual_norms[0]
+        residual_norms = [val / r0 for val in residual_norms]
+
     arrays = {
         "x": x,
         "y": y,
@@ -1212,129 +466,32 @@ def run(config, output_dir):
         "total_field": total_host,
         "intensity": intensity,
     }
+    leaf_side = 2.0 * config.root_half_extent / 2 ** (config.nlevels - 1)
     metadata = {
         "config": asdict(config),
         "equation": "sigma - m V_k[sigma] = m u_inc",
-        "kernel": "outgoing 2D Helmholtz i/4 H_0^(1)(k r)",
-        "boundary_treatment": "none; free-space outgoing Green function",
-        "support": {
-            "core": [
-                config.core_x_min,
-                config.core_x_max,
-                config.core_y_min,
-                config.core_y_max,
-            ],
-            "outer": [
-                config.core_x_min - config.transition_width,
-                config.core_x_max + config.transition_width,
-                config.core_y_min - config.transition_width,
-                config.core_y_max + config.transition_width,
-            ],
-            "transition_width": config.transition_width,
-            "window": "C-infinity tensor-product box ramp",
-        },
         "discretization": {
             "points": int(x.size),
-            "active_points": int(np.count_nonzero(active)),
-            "transition_points": int(np.count_nonzero(transition)),
-            "leaf_side_length": (
-                2.0 * config.root_half_extent / 2 ** (config.nlevels - 1)
-            ),
-            "local_kh": (
-                config.wave_number
-                * 2.0
-                * config.root_half_extent
-                / 2 ** (config.nlevels - 1)
-            ),
-            "nominal_points_per_wavelength": (
-                2.0
-                * np.pi
-                * config.q_order
-                * 2 ** (config.nlevels - 1)
-                / (config.wave_number * 2.0 * config.root_half_extent)
-            ),
+            "active_points": int(np.count_nonzero(window > 0.0)),
+            "leaf_side_length": leaf_side,
+            "local_kh": config.wave_number * leaf_side,
             "fmm_level_orders": [
-                _fmm_level_order(config, tree, level)
-                for level in range(tree.nlevels)
+                _fmm_level_order(config, vol_src.tree, level)
+                for level in range(vol_src.tree.nlevels)
             ],
-        },
-        "medium": {
-            "generator": config.medium_generator,
-            "realization": config.medium_realization,
-            "refractive_index_sha256": hashlib.sha256(
-                np.ascontiguousarray(refractive_index).view(np.uint8)
-            ).hexdigest(),
-            "minimum_refractive_index": float(np.min(refractive_index)),
-            "maximum_refractive_index": float(np.max(refractive_index)),
-            "core_refractive_perturbation_mean": core_perturbation_mean,
-            "core_refractive_perturbation_rms": core_perturbation_rms,
-            "filtered_grid": (
-                {
-                    "grid_spacing": (
-                        config.correlation_length
-                        / config.medium_grid_points_per_correlation
-                    ),
-                    "filter_sigma_grid_points": (
-                        config.medium_grid_points_per_correlation
-                    ),
-                    "filter_radius_grid_points": int(np.ceil(
-                        config.medium_filter_truncate
-                        * config.medium_grid_points_per_correlation
-                    )),
-                    "covariance_model": (
-                        "approximately exp(-r^2/(4*correlation_length^2))"
-                    ),
-                }
-                if config.medium_generator == "filtered-grid" else None
-            ),
-            "core_length_wavelengths": float(
-                (config.core_x_max - config.core_x_min)
-                * config.wave_number
-                / (2.0 * np.pi)
-            ),
-            "correlation_length_wavelengths": float(
-                config.correlation_length * config.wave_number / (2.0 * np.pi)
-            ),
-            "transition_width_wavelengths": float(
-                config.transition_width * config.wave_number / (2.0 * np.pi)
-            ),
-            "maximum_window_outside_outer_box": float(np.max(window[~active]))
-                if np.any(~active) else 0.0,
         },
         "gmres": {
             "success": bool(result.success),
             "state": result.state,
             "iteration_count": int(result.iteration_count),
-            "reported_residual_norms": residual_norms,
             "relative_true_residual": float(relative_true_residual),
         },
         "timing": {
             "solve_seconds": float(solve_seconds),
-            "volume_applications": int(operator.application_count),
-            "volume_application_seconds": float(operator.application_seconds),
-        },
-        "preconditioner": {
-            **preconditioner_metadata,
-            "application_count": (
-                int(preconditioner.application_count)
-                if preconditioner is not None else 0
-            ),
-            "local_potential_application_count": (
-                int(
-                    preconditioner.application_count
-                    * config.preconditioner_degree
-                    * len(preconditioner.near_potentials)
-                )
-                if preconditioner is not None else 0
-            ),
-            "application_seconds": (
-                float(preconditioner.application_seconds)
-                if preconditioner is not None else 0.0
-            ),
         },
     }
 
-    _write_outputs(output_dir, config, arrays, metadata, residual_norms)
+    _write_outputs(output_dir, arrays, metadata, residual_norms)
     _write_plot(output_dir, arrays)
 
     if config.smoke:
@@ -1357,7 +514,7 @@ def run(config, output_dir):
     return metadata
 
 
-def _parse_arguments():
+def _parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument(
@@ -1368,109 +525,61 @@ def _parse_arguments():
     parser.add_argument("--q-order", type=int)
     parser.add_argument("--nlevels", type=int)
     parser.add_argument("--fmm-order", type=int)
-    parser.add_argument("--fmm-order-mode", choices=("fixed", "helmholtz"))
-    parser.add_argument("--fmm-order-padding", type=int)
     parser.add_argument("--fmm-backend", choices=("sumpy", "fmmlib"))
     parser.add_argument("--wave-number", type=float)
     parser.add_argument("--incident-angle-degrees", type=float)
-    parser.add_argument("--root-half-extent", type=float)
-    parser.add_argument("--core-x-min", type=float)
-    parser.add_argument("--core-x-max", type=float)
-    parser.add_argument("--core-y-min", type=float)
-    parser.add_argument("--core-y-max", type=float)
-    parser.add_argument("--transition-width", type=float)
     parser.add_argument("--refractive-rms", type=float)
     parser.add_argument("--correlation-length", type=float)
     parser.add_argument("--random-seed", type=int)
-    parser.add_argument("--gaussian-bumps", type=int)
-    parser.add_argument(
-        "--medium-generator",
-        choices=("gaussian-bumps", "filtered-grid"),
-    )
-    parser.add_argument("--medium-grid-points-per-correlation", type=int)
-    parser.add_argument("--medium-filter-truncate", type=float)
-    parser.add_argument(
-        "--medium-realization",
-        choices=("local", "nested"),
-    )
-    parser.add_argument("--medium-reference-half-extent", type=float)
-    parser.add_argument("--medium-normalization-samples", type=int)
     parser.add_argument("--gmres-tolerance", type=float)
     parser.add_argument("--gmres-restart", type=int)
     parser.add_argument("--gmres-maxiter", type=int)
-    parser.add_argument(
-        "--preconditioner",
-        choices=("none", "constant", "source-frozen"),
-    )
-    parser.add_argument("--preconditioner-palette-size", type=int)
-    parser.add_argument("--preconditioner-damping", type=float)
-    parser.add_argument(
-        "--preconditioner-ordering",
-        choices=("source", "target"),
-    )
-    parser.add_argument("--preconditioner-degree", type=int)
     return parser.parse_args()
 
 
-def _config_from_arguments(arguments):
+def _config_from_arguments(arguments: argparse.Namespace) -> RunConfig:
     config = _default_config(arguments.smoke)
-    overrides = {
-        "q_order": arguments.q_order,
-        "nlevels": arguments.nlevels,
-        "fmm_order": arguments.fmm_order,
-        "fmm_order_mode": arguments.fmm_order_mode,
-        "fmm_order_padding": arguments.fmm_order_padding,
-        "fmm_backend": arguments.fmm_backend,
-        "wave_number": arguments.wave_number,
-        "incident_angle_degrees": arguments.incident_angle_degrees,
-        "root_half_extent": arguments.root_half_extent,
-        "core_x_min": arguments.core_x_min,
-        "core_x_max": arguments.core_x_max,
-        "core_y_min": arguments.core_y_min,
-        "core_y_max": arguments.core_y_max,
-        "transition_width": arguments.transition_width,
-        "refractive_rms": arguments.refractive_rms,
-        "correlation_length": arguments.correlation_length,
-        "random_seed": arguments.random_seed,
-        "gaussian_bumps": arguments.gaussian_bumps,
-        "medium_generator": arguments.medium_generator,
-        "medium_grid_points_per_correlation": (
-            arguments.medium_grid_points_per_correlation
-        ),
-        "medium_filter_truncate": arguments.medium_filter_truncate,
-        "medium_realization": arguments.medium_realization,
-        "medium_reference_half_extent": arguments.medium_reference_half_extent,
-        "medium_normalization_samples": arguments.medium_normalization_samples,
-        "gmres_tolerance": arguments.gmres_tolerance,
-        "gmres_restart": arguments.gmres_restart,
-        "gmres_maxiter": arguments.gmres_maxiter,
-        "preconditioner": arguments.preconditioner,
-        "preconditioner_palette_size": arguments.preconditioner_palette_size,
-        "preconditioner_damping": arguments.preconditioner_damping,
-        "preconditioner_ordering": arguments.preconditioner_ordering,
-        "preconditioner_degree": arguments.preconditioner_degree,
-    }
     values = asdict(config)
-    values.update(
-        {key: value for key, value in overrides.items() if value is not None}
-    )
+    for field in (
+        "q_order",
+        "nlevels",
+        "fmm_order",
+        "fmm_backend",
+        "wave_number",
+        "incident_angle_degrees",
+        "refractive_rms",
+        "correlation_length",
+        "random_seed",
+        "gmres_tolerance",
+        "gmres_restart",
+        "gmres_maxiter",
+    ):
+        override = getattr(arguments, field)
+        if override is not None:
+            values[field] = override
     return RunConfig(**values)
 
 
-def main():
+def main() -> None:
     logging.basicConfig(level=logging.INFO)
     arguments = _parse_arguments()
     config = _config_from_arguments(arguments)
     metadata = run(config, arguments.output_dir)
-    print(json.dumps({
-        "output_dir": str(arguments.output_dir),
-        "points": metadata["discretization"]["points"],
-        "local_kh": metadata["discretization"]["local_kh"],
-        "gmres_iterations": metadata["gmres"]["iteration_count"],
-        "relative_true_residual": metadata["gmres"]["relative_true_residual"],
-        "solve_seconds": metadata["timing"]["solve_seconds"],
-        "preconditioner": metadata["preconditioner"],
-    }, indent=2))
+    print(
+        json.dumps(
+            {
+                "output_dir": str(arguments.output_dir),
+                "points": metadata["discretization"]["points"],
+                "local_kh": metadata["discretization"]["local_kh"],
+                "gmres_iterations": metadata["gmres"]["iteration_count"],
+                "relative_true_residual": metadata["gmres"][
+                    "relative_true_residual"
+                ],
+                "solve_seconds": metadata["timing"]["solve_seconds"],
+            },
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

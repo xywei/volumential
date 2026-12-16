@@ -227,7 +227,7 @@ jobs:
 
       - name: Report executed cases
         if: always()
-        run: python3 scripts/validation_report.py full-accuracy.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
+        run: python3 .github/scripts/validation_report.py full-accuracy.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
 
       - name: Upload full-accuracy results
         if: always()
@@ -270,7 +270,7 @@ jobs:
 
           # --no-lock: uv pip install reads the pins from pyproject.toml, not
           # from uv.lock, so there is nothing to relock for.
-          python scripts/bump_git_pins.py --no-lock | tee dependency-heads.txt
+          python .github/scripts/bump_git_pins.py --no-lock | tee dependency-heads.txt
           {
             echo "### Dependency heads under test"
             echo
@@ -351,7 +351,7 @@ jobs:
 
       - name: Report executed cases
         if: always()
-        run: python3 scripts/validation_report.py pytest.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
+        run: python3 .github/scripts/validation_report.py pytest.xml validation-cases.csv "$GITHUB_STEP_SUMMARY"
 
       - name: Upload diagnostics
         if: always()
@@ -380,9 +380,9 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            nft_laplace3d.sqlite
-            examples/nft_laplace3d.sqlite
-          key: laplace3d-table-cache-static-v1
+            nft_laplace3d_unit.sqlite
+            examples/nft_laplace3d_unit.sqlite
+          key: laplace3d-table-cache-unit-v1
       - name: Main Script
         shell: micromamba-shell {0}
         run: |

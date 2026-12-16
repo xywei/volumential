@@ -54,12 +54,14 @@ loop and velocity and pressure from a random cloud of 3D point forces.
 
 ## Direct-sum and Gaussian-mixture measurements
 
-Run `python scripts/benchmark_free_space_components.py` to reproduce the
-two point-kernel studies. The following run used Python 3.13, NumPy 2.5.1
-and one host CPU thread, with arrays in double precision. Each warm time is
-the median of three repeats after the first evaluation. These measurements
-cover only the point kernels; volume-FMM setup, traversal and table timings
-are separate quantities.
+The historical point-kernel measurements below used Python 3.13, NumPy 2.5.1,
+and one host CPU thread, with arrays in double precision (correctness of the
+underlying component kernels is exercised continuously in
+`test/test_free_space_components.py`, and end-to-end 2D volume examples live in
+`examples/biharmonic_plate_2d.py` and `examples/stokes_volume_2d.py`). Each
+warm time is the median of three repeats after the first evaluation. These
+measurements cover only the point kernels; volume-FMM setup, traversal, and
+table timings are separate quantities.
 
 The Stokes study evaluates all three velocity components and pressure for
 N sources and N targets. The independent reference uses vector dot products.

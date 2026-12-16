@@ -17,12 +17,13 @@ gets **none** of these checks. See
 
 | Job | What it does |
 | --- | --- |
-| Typos | `crate-ci/typos` over the workflows, `volumential/`, `scripts/`, `README.md`, `DEVELOPMENT.md` and `pyproject.toml`, configured by `.typos.toml` |
-| Ruff | `ruff check --select E9,F63,F7,F82` — the error-level smoke subset, not the full `ruff.toml` rule set |
+| Typos | `crate-ci/typos` over `.github/workflows`, `.github/scripts`, `volumential/`, `README.md`, `DEVELOPMENT.md`, and `pyproject.toml`, configured by `.typos.toml` |
+| Ruff | full `ruff check` against `ruff.toml`, plus `ruff check --select E9,F63,F7,F82 volumential/ test/ examples/` |
 | Lock | `uv lock --check`: `uv.lock` records the commits `pyproject.toml` pins the Git dependencies to, and the versions it resolved, for `pyproject.toml` as it stands |
 | Type checking | `basedpyright -p pyproject.toml --level error` |
-| Testing (Linux) | the default pytest suite, on four `pytest-xdist` workers, under a micromamba environment, installing `.[test,fmmlib]`, so the Git dependencies at the commits `pyproject.toml` pins, `pyfmmlib` built from its pin among them, with a wrapper timeout and a diagnostics artifact (`linux-pytest.log`, `pytest.xml`) uploaded on every outcome |
-| Examples (Smoke) | four examples under `VOLUMENTIAL_EXAMPLE_SMOKE=1` — `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py`, `helmholtz3d.py` — under `set -euo pipefail`; the two Laplace examples run through `doc/tools/render_gallery.py`, and the upload of their figures and manifest as a `gallery-laplace2d-*` artifact is attempted on every outcome, so the artifact exists whenever the renderer wrote files, even if a later example fails (see {doc}`gallery-assets`) |
+| Loopty & Architecture Check | `pytest -vv test/test_architecture_and_loopty.py` — enforces Loopty obligation, no-raw-loopy, and 6-layer package import boundaries |
+| Testing (Linux) | the default pytest suite, on four `pytest-xdist` workers, under a micromamba environment, installing `.[test,fmmlib]`, so the Git dependencies at the commits `pyproject.toml` pins, `pyfmmlib` built from its pin among them, with a wrapper timeout and a diagnostics artifact (`linux-pytest.log`, `pytest.xml`, `validation-cases.csv` via `.github/scripts/validation_report.py`) uploaded on every outcome |
+| Examples (Smoke) | five examples under `VOLUMENTIAL_EXAMPLE_SMOKE=1` — `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py`, `helmholtz3d.py`, and `dmk_multikernel.py` — under `set -euo pipefail`; the two Laplace examples run through `doc/tools/render_gallery.py`, and the upload of their figures and manifest as a `gallery-laplace2d-*` artifact is attempted on every outcome, so the artifact exists whenever the renderer wrote files, even if a later example fails (see {doc}`gallery-assets`) |
 | Documentation | this site: `sphinx-build -W --keep-going -n -b html`, then the two coverage reports (`-b coverage` and `interrogate`), then `-b linkcheck` last. The built HTML is uploaded as a `docs-html-*` artifact and the reports as `docs-coverage-*`; the job installs `.[test,doc]` |
 
 `PYOPENCL_CTX` and `PYOPENCL_TEST` are pinned to `portable:0` at the workflow
@@ -40,9 +41,8 @@ shows `created: 4/4 workers` before the first test. Until
 `yes`, which `ci-support` does not know. It printed
 `unrecognized scheme in CISUPPORT_PARALLEL_PYTEST` and ran the suite in one
 process. In 2026-09 that serial step took from 437 to 772 s, depending on the
-runner. The two 3D cases of `test_assembled_matches_direct_batched` in
-`test_rke_table_assembly.py`, 190 to 231 s of the slowest runs, then moved to
-the full-accuracy tier, which `CI Full` runs
+runner. The two 3D assembled-vs-direct batched RKE cases, 190 to 231 s of the slowest
+runs, then moved to the full-accuracy tier, which `CI Full` runs
 ([#186](https://github.com/xywei/volumential/issues/186)), and the serial
 suite took 475 and 559 s on the next two pushes to `main`. Under xdist it took
 215 to 288 s in the first three runs of the pull request that turned it on, 288 s on
@@ -110,10 +110,14 @@ To review a change to the site rather than to its build, download the
 `index.html`. It is built with the command the deployment uses, so it is what
 would go live; it is kept for 14 days.
 
-Note what the smoke job does **not** cover: `laplace3d.py`, `poisson3d.py`
-and `branched_flow_helmholtz2d.py` run only in the `Examples` job of
-`CI Full`, which has no `pull_request` trigger. A change that breaks one of
-those is not caught before it reaches `main`.
+Note what the standalone `Examples (Smoke)` job does **not** invoke directly:
+`laplace3d.py`, `poisson3d.py`, `biharmonic_plate_2d.py`,
+`stokes_volume_2d.py`, and `branched_flow_helmholtz2d.py` run as scripts only
+in the `Examples` job of `CI Full` (or locally), which has no `pull_request`
+trigger. (`test/test_branched_flow_example.py` does run a branched-flow smoke
+solve inside the default pull-request pytest suite `Testing (Linux)`, whereas
+a change that breaks the other four examples is not caught before it reaches
+`main`.)
 
 ## `CI Full` — `main`, weekly, and on demand
 
@@ -151,7 +155,7 @@ minutes; the runners had different CPUs. The full size is for a manual run.
 
 The dependency-heads job answers a question no other job asks: would the
 next bump of the Git pins break anything? It runs
-`scripts/bump_git_pins.py --no-lock`, which rewrites the pins in the runner's
+`.github/scripts/bump_git_pins.py --no-lock`, which rewrites the pins in the runner's
 copy of `pyproject.toml` to the commits `git ls-remote` reports for each
 repository's default branch — every pin, `pyfmmlib`'s in the `fmmlib` extra
 included, so the job builds `pyfmmlib`'s head — then installs

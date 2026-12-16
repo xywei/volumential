@@ -5,9 +5,9 @@ Evaluates the free-space 2D biharmonic volume potential
 
     u(x) = int_{[-1, 1]^2} G_bih(x - y) f(y) dy,   Delta^2 u = f,
 
-for a smooth compactly supported Gaussian exact solution u(x) = exp(-alpha r^2)
-using Sumpy's ``LinearPDEConformingVolumeTaylor`` expansions, comparing the
-standard near-field/far-field path (``pde_conforming=False``) against
+for the smooth Gaussian ``u(x) = exp(-alpha |x|^2)`` using
+:class:`~volumential.VolumePotentialSource` and :func:`~volumential.V`,
+comparing the standard FMM path (``pde_conforming=False``) against
 PDE-conforming leaf acceleration (``pde_conforming=True``).
 
 Set ``VOLUMENTIAL_EXAMPLE_SMOKE=1`` for a lighter run.
@@ -18,40 +18,27 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+from pathlib import Path
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
-import sumpy.expansion.local as sel
-import sumpy.expansion.multipole as sem
-import sumpy.kernel as sk
+from arraycontext import flatten
 
-import volumential.mesh.meshgen as mg
-from volumential.tables.table import DuffyBuildConfig
-from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.fmm.driver import drive_volume_fmm
-from volumential.fmm import (
-    FPNDSumpyExpansionWrangler,
-    FPNDSumpyTreeIndependentDataForWrangler,
+import pytential
+from pytential import bind, sym
+from sumpy.kernel import BiharmonicKernel
+
+from volumential import (
+    DuffyBuildConfig,
+    V,
+    VolumePotentialSource,
+    create_array_context,
 )
-
-
-def _create_context() -> cl.Context:
-    if os.environ.get("PYOPENCL_CTX"):
-        return cl.create_some_context(
-            interactive=False, answers=os.environ["PYOPENCL_CTX"].split(":")
-        )
-    return cl.create_some_context(interactive=False)
-
-
-def _exact_biharmonic_gaussian_2d(
-    pts: np.ndarray, alpha: float = 32.0
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(f = Delta^2 u, u)`` for ``u(x) = exp(-alpha * |x|^2)`` in 2D."""
-    r2 = np.sum(pts * pts, axis=0)
-    u = np.exp(-alpha * r2)
-    f = (16.0 * (alpha**2) * ((alpha * r2) ** 2 - 4.0 * alpha * r2 + 2.0)) * u
-    return f, u
+from volumential.kernels.gaussian import (
+    GaussianComponent,
+    GaussianMixture,
+    evaluate_gaussian_laplacian_power,
+    evaluate_gaussian_mixture,
+)
 
 
 def main() -> None:
@@ -60,27 +47,12 @@ def main() -> None:
         "true",
         "yes",
     }
-    q = 5 if smoke else 6
-    level = 4
+    q_order = 5 if smoke else 6
+    n_levels = 4
     fmm_order = 6 if smoke else 8
     alpha = 26.0
 
-    ctx = _create_context()
-    queue = cl.CommandQueue(ctx)
-
-    mesh = mg.MeshGen2D(q, level, a=-1.0, b=1.0, queue=queue)
-    q_pts, q_w, tree, trav = mg.build_geometry_info(
-        ctx, queue, 2, q, mesh, a=-1.0, b=1.0
-    )
-    leaf_level = int(tree.nlevels) - 1
-    pts = np.stack([q_pts[0].get(queue), q_pts[1].get(queue)], axis=0)
-    weights = q_w.get(queue)
-
-    f_np, u_exact = _exact_biharmonic_gaussian_2d(pts, alpha=alpha)
-    f_dev = cla.to_device(queue, f_np)
-    sw_dev = cla.to_device(queue, f_np * weights)
-
-    knl = sk.BiharmonicKernel(2)
+    actx = create_array_context()
     build_cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
         regular_quad_order=14,
@@ -88,70 +60,83 @@ def main() -> None:
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        tm = NearFieldInteractionTableManager(
-            os.path.join(tmpdir, "biharmonic_2d.sqlite"),
-            root_extent=2.0,
-            queue=queue,
-        )
-        tbl, _ = tm.get_table(
-            2,
-            repr(knl),
-            q_order=q,
-            sumpy_knl=knl,
-            source_box_level=leaf_level,
-            queue=queue,
+        cache_path = Path(tmpdir) / "biharmonic_2d.sqlite"
+        src_std = VolumePotentialSource.from_box(
+            actx,
+            q_order=q_order,
+            nlevels=n_levels,
+            bbox=((-1.0, 1.0), (-1.0, 1.0)),
+            fmm_order=fmm_order,
+            pde_conforming=False,
+            table_cache_path=cache_path,
             build_config=build_cfg,
         )
+        src_pde = src_std.copy(pde_conforming=True)
 
-    tree_indep = FPNDSumpyTreeIndependentDataForWrangler(
-        ctx,
-        multipole_expansion_factory=lambda order, use_rscale=True: (
-            sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
-                knl, order, use_rscale=use_rscale
+        mixture = GaussianMixture(
+            name="biharmonic2d-gaussian",
+            components=(
+                GaussianComponent(amplitude=1.0, center=(0.0, 0.0), alpha=alpha),
+            ),
+        )
+        nodes = src_std.density_discr.nodes()
+        pts = np.vstack(
+            [actx.to_numpy(flatten(nodes[ax], actx)) for ax in range(2)]
+        )
+        f_host = evaluate_gaussian_laplacian_power(mixture, pts, order=2)
+        u_exact_host = evaluate_gaussian_mixture(mixture, pts)
+
+        shape = nodes[0][0].shape
+        dof_cls = type(nodes[0])
+        f_dof = dof_cls(actx, (actx.from_numpy(f_host.reshape(shape)),))
+        u_exact_dof = dof_cls(actx, (actx.from_numpy(u_exact_host.reshape(shape)),))
+
+        expr = V(BiharmonicKernel(2), sym.var("f"))
+        op_std = bind(src_std, expr)
+        op_pde = bind(src_pde, expr)
+
+        # Warm up (compiles kernels and builds the cached near-field table)
+        _ = op_std(actx, f=f_dof)
+        _ = op_pde(actx, f=f_dof)
+        actx.queue.finish()
+
+        t0 = time.perf_counter()
+        u_std = op_std(actx, f=f_dof)
+        actx.queue.finish()
+        t_std = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        u_pde = op_pde(actx, f=f_dof)
+        actx.queue.finish()
+        t_pde = time.perf_counter() - t0
+
+        discr = src_std.density_discr
+        ref_norm = pytential.norm(discr, u_exact_dof, p=2)
+        err_std = float(
+            actx.to_numpy(pytential.norm(discr, u_std - u_exact_dof, p=2) / ref_norm)
+        )
+        err_pde = float(
+            actx.to_numpy(pytential.norm(discr, u_pde - u_exact_dof, p=2) / ref_norm)
+        )
+        diff_rel = float(
+            actx.to_numpy(
+                pytential.norm(discr, u_pde - u_std, p=2)
+                / pytential.norm(discr, u_std, p=2)
             )
-        ),
-        local_expansion_factory=lambda order, use_rscale=True: (
-            sel.LinearPDEConformingVolumeTaylorLocalExpansion(
-                knl, order, use_rscale=use_rscale
-            )
-        ),
-        target_kernels=[knl],
-    )
-    l2o = lambda _k, _o, _t, _lev: fmm_order  # noqa: E731
-
-    wrangler_std = FPNDSumpyExpansionWrangler(
-        tree_indep, queue, trav, np.float64, l2o, {repr(knl): tbl}, q, pde_conforming=False
-    )
-    wrangler_pde = FPNDSumpyExpansionWrangler(
-        tree_indep, queue, trav, np.float64, l2o, {repr(knl): tbl}, q, pde_conforming=True
-    )
-    assert wrangler_pde._pde_conforming_engine is not None
-
-    # Warm up and time both solvers
-    u_std = drive_volume_fmm(trav, wrangler_std, sw_dev, f_dev)[0].get(queue)
-    u_pde = drive_volume_fmm(trav, wrangler_pde, sw_dev, f_dev)[0].get(queue)
-
-    t0 = time.perf_counter()
-    u_std = drive_volume_fmm(trav, wrangler_std, sw_dev, f_dev)[0].get(queue)
-    queue.finish()
-    t_std = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    u_pde = drive_volume_fmm(trav, wrangler_pde, sw_dev, f_dev)[0].get(queue)
-    queue.finish()
-    t_pde = time.perf_counter() - t0
-
-    nrm_ex = float(np.linalg.norm(u_exact))
-    err_std = float(np.linalg.norm(u_std - u_exact)) / nrm_ex
-    err_pde = float(np.linalg.norm(u_pde - u_exact)) / nrm_ex
-    diff_rel = float(np.linalg.norm(u_pde - u_std)) / float(np.linalg.norm(u_std))
+        )
 
     print(
-        f"2D Biharmonic (q={q}, level={level}, npts={pts.shape[1]}, "
+        f"2D Biharmonic (q={q_order}, nlevels={n_levels}, ndofs={src_std.ndofs}, "
         f"fmm_order={fmm_order}):"
     )
-    print(f"  standard       rel L2 error = {err_std:.3e}  (warm {t_std * 1e3:.1f} ms)")
-    print(f"  pde_conforming rel L2 error = {err_pde:.3e}  (warm {t_pde * 1e3:.1f} ms)")
+    print(
+        f"  standard       rel L2 error = {err_std:.3e}  "
+        f"(warm {t_std * 1e3:.1f} ms)"
+    )
+    print(
+        f"  pde_conforming rel L2 error = {err_pde:.3e}  "
+        f"(warm {t_pde * 1e3:.1f} ms)"
+    )
     print(f"  pde_conforming vs standard  = {diff_rel:.3e}")
 
     tol = 5e-3 if smoke else 5e-4

@@ -5,14 +5,14 @@ Solves the 2D free-space Stokes equations
 
     mu * Delta u - grad p = f,    div u = 0,
 
-on ``[-1, 1]^2`` driven by the smooth divergence-free body force
-``f = mu * Delta u`` derived from the Gaussian streamfunction
-``psi(x, y) = exp(-alpha * r^2)`` (``u = (d_y psi, -d_x psi)``, ``p = 0``).
+on ``[-1, 1]^2`` driven by the divergence-free body force ``f = mu * Delta u``
+from the Gaussian streamfunction ``psi(x, y) = exp(-alpha * r^2)``
+(``u = (d_y psi, -d_x psi)``, ``p = 0``).
 
-Evaluates velocity and velocity gradients simultaneously via multi-target
-axis derivatives of ``StokesletKernel(2, i, j)`` with ``pde_conforming=True``,
-verifying both velocity accuracy against the analytic solution and discrete
-incompressibility ``div u = d_x u_x + d_y u_y ~= 0``.
+Evaluates velocity and its divergence symbolically via
+:class:`~volumential.VolumePotentialSource`, :func:`~volumential.V`,
+:class:`~sumpy.kernel.StokesletKernel`, and ``pytential.sym.grad`` with
+``pde_conforming=True``.
 
 Set ``VOLUMENTIAL_EXAMPLE_SMOKE=1`` for a lighter run.
 """
@@ -21,37 +21,28 @@ from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
-import sumpy.expansion.local as sel
-import sumpy.expansion.multipole as sem
-import sumpy.kernel as sk
+from arraycontext import flatten
 
-import volumential.mesh.meshgen as mg
-from volumential.tables.table import DuffyBuildConfig
-from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.fmm.driver import drive_volume_fmm
-from volumential.fmm import (
-    FPNDSumpyExpansionWrangler,
-    FPNDSumpyTreeIndependentDataForWrangler,
+import pytential
+from pytential import bind, sym
+from pytools.obj_array import new_1d as obj_array_1d
+from sumpy.kernel import StokesletKernel
+
+from volumential import (
+    DuffyBuildConfig,
+    V,
+    VolumePotentialSource,
+    create_array_context,
 )
 
 
-def _create_context() -> cl.Context:
-    if os.environ.get("PYOPENCL_CTX"):
-        return cl.create_some_context(
-            interactive=False, answers=os.environ["PYOPENCL_CTX"].split(":")
-        )
-    return cl.create_some_context(interactive=False)
-
-
 def _exact_stokes_vortex_2d(
-    pts: np.ndarray, *, mu: float = 1.5, alpha: float = 32.0
+    x: np.ndarray, y: np.ndarray, *, mu: float = 1.5, alpha: float = 26.0
 ) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
     """Return ``((f_x, f_y), (u_x, u_y))`` for ``psi(x, y) = exp(-alpha * r^2)``."""
-    x, y = pts[0], pts[1]
     r2 = x * x + y * y
     psi = np.exp(-alpha * r2)
     ux = -2.0 * alpha * y * psi
@@ -68,125 +59,82 @@ def main() -> None:
         "true",
         "yes",
     }
-    q = 5 if smoke else 6
-    level = 4
+    q_order = 5 if smoke else 6
+    n_levels = 4
     fmm_order = 5 if smoke else 7
     mu = 1.5
     alpha = 26.0
 
-    ctx = _create_context()
-    queue = cl.CommandQueue(ctx)
-
-    mesh = mg.MeshGen2D(q, level, a=-1.0, b=1.0, queue=queue)
-    q_pts, q_w, tree, trav = mg.build_geometry_info(
-        ctx, queue, 2, q, mesh, a=-1.0, b=1.0
-    )
-    leaf_level = int(tree.nlevels) - 1
-    pts = np.stack([q_pts[0].get(queue), q_pts[1].get(queue)], axis=0)
-    weights = q_w.get(queue)
-
-    (fx_np, fy_np), (ux_ex, uy_ex) = _exact_stokes_vortex_2d(pts, mu=mu, alpha=alpha)
-    forces = [
-        (cla.to_device(queue, fx_np), cla.to_device(queue, fx_np * weights)),
-        (cla.to_device(queue, fy_np), cla.to_device(queue, fy_np * weights)),
-    ]
-
+    actx = create_array_context()
     build_cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
         regular_quad_order=14,
         radial_quad_order=30,
     )
-    kkw = {"mu": mu}
-    l2o = lambda _k, _o, _t, _lev: fmm_order  # noqa: E731
-
-    # Accumulate u_i = sum_j G_{ij} * f_j and div u = d_x u_x + d_y u_y.
-    # Exploit symmetry G_{10} = G_{01} so only 3 wranglers are built.
-    u_num = [np.zeros_like(ux_ex), np.zeros_like(uy_ex)]
-    du_diag = [np.zeros_like(ux_ex), np.zeros_like(uy_ex)]
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        tm = NearFieldInteractionTableManager(
-            os.path.join(tmpdir, "stokes_2d.sqlite"),
-            root_extent=2.0,
-            queue=queue,
+        vol_src = VolumePotentialSource.from_box(
+            actx,
+            q_order=q_order,
+            nlevels=n_levels,
+            bbox=((-1.0, 1.0), (-1.0, 1.0)),
+            fmm_order=fmm_order,
+            pde_conforming=True,
+            table_cache_path=Path(tmpdir) / "stokes_2d.sqlite",
+            build_config=build_cfg,
         )
 
-        def _make_wrangler(base, tknls):
-            tbl_dict = {}
-            for tk in tknls:
-                tbl, _ = tm.get_table(
-                    2,
-                    repr(tk),
-                    q_order=q,
-                    sumpy_knl=tk,
-                    source_box_level=leaf_level,
-                    queue=queue,
-                    build_config=build_cfg,
-                    **kkw,
-                )
-                tbl_dict[repr(tk)] = tbl
-            tree_indep = FPNDSumpyTreeIndependentDataForWrangler(
-                ctx,
-                multipole_expansion_factory=lambda order, use_rscale=True, b=base: (
-                    sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
-                        b, order, use_rscale=use_rscale
-                    )
-                ),
-                local_expansion_factory=lambda order, use_rscale=True, b=base: (
-                    sel.LinearPDEConformingVolumeTaylorLocalExpansion(
-                        b, order, use_rscale=use_rscale
-                    )
-                ),
-                target_kernels=tknls,
-            )
-            wrangler = FPNDSumpyExpansionWrangler(
-                tree_indep,
-                queue,
-                trav,
-                np.float64,
-                l2o,
-                tbl_dict,
-                q,
-                kernel_extra_kwargs=kkw,
-                pde_conforming=True,
-            )
-            assert wrangler._pde_conforming_engine is not None
-            return wrangler
-
-        # Diagonal blocks G_{00} * f_x and G_{11} * f_y
-        for ic in range(2):
-            base = sk.StokesletKernel(2, ic, ic)
-            wrangler = _make_wrangler(base, [base, sk.AxisTargetDerivative(ic, base)])
-            f_dev, sw_dev = forces[ic]
-            out = drive_volume_fmm(trav, wrangler, sw_dev, f_dev)
-            u_num[ic] += out[0].get(queue)
-            du_diag[ic] += out[1].get(queue)
-
-        # Symmetric off-diagonal block G_{01} (= G_{10}) evaluated on both f_y and f_x
-        g01 = sk.StokesletKernel(2, 0, 1)
-        w01 = _make_wrangler(
-            g01,
-            [g01, sk.AxisTargetDerivative(0, g01), sk.AxisTargetDerivative(1, g01)],
+        nodes = vol_src.density_discr.nodes()
+        x_host = actx.to_numpy(flatten(nodes[0], actx))
+        y_host = actx.to_numpy(flatten(nodes[1], actx))
+        (fx_host, fy_host), (ux_ex, uy_ex) = _exact_stokes_vortex_2d(
+            x_host, y_host, mu=mu, alpha=alpha
         )
-        out_fy = drive_volume_fmm(trav, w01, forces[1][1], forces[1][0])
-        u_num[0] += out_fy[0].get(queue)
-        du_diag[0] += out_fy[1].get(queue)
-        out_fx = drive_volume_fmm(trav, w01, forces[0][1], forces[0][0])
-        u_num[1] += out_fx[0].get(queue)
-        du_diag[1] += out_fx[2].get(queue)
 
-    u_exact_vec = np.concatenate([ux_ex, uy_ex])
-    u_num_vec = np.concatenate([u_num[0], u_num[1]])
-    rel_vel_err = float(np.linalg.norm(u_num_vec - u_exact_vec)) / float(
-        np.linalg.norm(u_exact_vec)
-    )
-    div_u = du_diag[0] + du_diag[1]
-    grad_scale = float(np.linalg.norm(du_diag[0]) + np.linalg.norm(du_diag[1]))
-    rel_div = float(np.linalg.norm(div_u)) / max(grad_scale, 1e-30)
+        shape = nodes[0][0].shape
+        dof_cls = type(nodes[0])
+        fx_dof = dof_cls(actx, (actx.from_numpy(fx_host.reshape(shape)),))
+        fy_dof = dof_cls(actx, (actx.from_numpy(fy_host.reshape(shape)),))
+
+        # u_i = sum_j G_{ij}[f_j] using Stokeslet symmetry G_{10} = G_{01}.
+        g00 = StokesletKernel(2, 0, 0)
+        g01 = StokesletKernel(2, 0, 1)
+        g11 = StokesletKernel(2, 1, 1)
+        fx_sym, fy_sym, mu_sym = sym.var("fx"), sym.var("fy"), sym.var("mu")
+
+        ux_expr = V(g00, fx_sym, mu=mu_sym) + V(g01, fy_sym, mu=mu_sym)
+        uy_expr = V(g01, fx_sym, mu=mu_sym) + V(g11, fy_sym, mu=mu_sym)
+        dux_dx_expr = sym.grad(2, ux_expr)[0]
+        duy_dy_expr = sym.grad(2, uy_expr)[1]
+
+        ux_dof, uy_dof, dux_dx_dof, duy_dy_dof = bind(
+            vol_src,
+            obj_array_1d([ux_expr, uy_expr, dux_dx_expr, duy_dy_expr]),
+        )(actx, fx=fx_dof, fy=fy_dof, mu=mu)
+
+        ux_num = actx.to_numpy(flatten(ux_dof, actx))
+        uy_num = actx.to_numpy(flatten(uy_dof, actx))
+        u_exact_vec = np.concatenate([ux_ex, uy_ex])
+        u_num_vec = np.concatenate([ux_num, uy_num])
+        rel_vel_err = float(np.linalg.norm(u_num_vec - u_exact_vec)) / float(
+            np.linalg.norm(u_exact_vec)
+        )
+
+        discr = vol_src.density_discr
+        div_norm = float(
+            actx.to_numpy(pytential.norm(discr, dux_dx_dof + duy_dy_dof, p=2))
+        )
+        grad_scale = float(
+            actx.to_numpy(
+                pytential.norm(discr, dux_dx_dof, p=2)
+                + pytential.norm(discr, duy_dy_dof, p=2)
+            )
+        )
+        rel_div = div_norm / max(grad_scale, 1e-30)
 
     print(
-        f"2D Stokes volume potential (q={q}, level={level}, npts={pts.shape[1]}, "
-        f"mu={mu}, fmm_order={fmm_order}):"
+        f"2D Stokes volume potential (q={q_order}, nlevels={n_levels}, "
+        f"ndofs={vol_src.ndofs}, mu={mu}, fmm_order={fmm_order}):"
     )
     print(f"  velocity rel L2 error  = {rel_vel_err:.3e}")
     print(f"  incompressibility div  = {rel_div:.3e}")
