@@ -81,7 +81,7 @@ def _assert_close(actual, expected):
 
 @pytest.mark.parametrize("q_order", ORDERS)
 def test_list4_basis_values_match_the_product_formula(q_order):
-    from volumential.wranglers.list4_upsampling import (
+    from volumential.fmm.list4 import (
         _lagrange_basis_values,
         list4_upsampled_q_order,
     )

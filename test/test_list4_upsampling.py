@@ -4,7 +4,7 @@
 A List 4 source box is twice the size of the target box and only half its own
 size away from it, too close for point quadrature at its nodes. The wranglers
 interpolate its density to a finer Gauss rule and form the local expansion from
-those nodes (:mod:`volumential.wranglers.list4_upsampling`). These tests check
+those nodes (:mod:`volumential.fmm.list4`). These tests check
 the rule on its own, the placement of the finer nodes, and the List 4 far field
 of both wranglers against the exact integral of each source box's interpolant.
 """
@@ -22,7 +22,7 @@ import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
 
 import volumential.mesh.meshgen as mg
-from volumential.wranglers.list4_upsampling import (
+from volumential.fmm.list4 import (
     LIST4_UPSAMPLING,
     build_list4_upsampled_sources,
     list4_upsampled_q_order,
@@ -496,7 +496,7 @@ def _sumpy_list4_setup(ctx, dim, q_order, fmm_order):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -545,7 +545,7 @@ def test_list4_far_field_integrates_the_interpolant(fp64_queue, backend, dim, q_
         pytest.importorskip("pyfmmlib")
         from sumpy.kernel import LaplaceKernel
 
-        from volumential.wranglers import (
+        from volumential.fmm import (
             FPNDFMMLibExpansionWrangler,
             FPNDFMMLibTreeIndependentDataForWrangler,
         )
@@ -590,7 +590,7 @@ def test_uniform_tree_takes_the_point_quadrature_path(fp64_queue):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )

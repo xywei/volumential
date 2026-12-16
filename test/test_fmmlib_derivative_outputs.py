@@ -18,10 +18,10 @@ def test_fmmlib_far_derivatives_match_separated_dipole_and_charge_cloud(dim, equ
     from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel
 
     import volumential.mesh.meshgen as mg
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDFMMLibExpansionWrangler, FPNDFMMLibTreeIndependentDataForWrangler,
     )
-    from volumential.volume_fmm import drive_volume_fmm
+    from volumential.fmm.driver import drive_volume_fmm
 
     queue = create_table_build_queue_or_skip()
     ctx = queue.context
@@ -100,7 +100,7 @@ def test_centered_helmholtz_dipole_coefficients(monkeypatch):
     fmmlib = pytest.importorskip("pyfmmlib")
     from sumpy.kernel import DirectionalSourceDerivative, HelmholtzKernel
 
-    from volumential.wranglers.fmmlib_backend import FPNDFMMLibTreeIndependentDataForWrangler
+    from volumential.fmm.fmmlib import FPNDFMMLibTreeIndependentDataForWrangler
 
     kernel = DirectionalSourceDerivative(HelmholtzKernel(3), "direction")
     tree_indep = FPNDFMMLibTreeIndependentDataForWrangler(None, None, None, [kernel])
@@ -130,7 +130,7 @@ def test_helmholtz_local_gradient_at_center():
     pytest.importorskip("pyfmmlib")
     from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel
 
-    from volumential.wranglers.fmmlib_backend import FPNDFMMLibTreeIndependentDataForWrangler
+    from volumential.fmm.fmmlib import FPNDFMMLibTreeIndependentDataForWrangler
 
     kernel = AxisTargetDerivative(0, HelmholtzKernel(3))
     tree_indep = FPNDFMMLibTreeIndependentDataForWrangler(None, None, None, [kernel])

@@ -8,13 +8,13 @@ import pytest
 from boxtree.pyfmmlib_integration import FMMLibExpansionWrangler
 
 import volumential.mesh.meshgen as mg
-from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
+from volumential.fmm.fmmlib import FMMLibBatchedStagesMixin
 
 
 def _build_wrangler(queue, *, dim, kernel_type, q_order, nlevels, fmm_order, graded=False, helmholtz_k=2.0):
     from sumpy.kernel import HelmholtzKernel, LaplaceKernel
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDFMMLibExpansionWrangler,
         FPNDFMMLibTreeIndependentDataForWrangler,
     )

@@ -434,7 +434,7 @@ class _VolumeIntegralOperator:
         self.application_seconds = 0.0
 
     def volume_potential(self, density):
-        from volumential.volume_fmm import drive_volume_fmm
+        from volumential.fmm.driver import drive_volume_fmm
 
         self.queue.finish()
         start = time.perf_counter()
@@ -838,7 +838,7 @@ def run(config, output_dir):
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import HelmholtzKernel
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -950,7 +950,7 @@ def run(config, output_dir):
             **wrangler_kwargs,
         )
     else:
-        from volumential.wranglers import (
+        from volumential.fmm import (
             FPNDFMMLibExpansionWrangler,
             FPNDFMMLibTreeIndependentDataForWrangler,
         )

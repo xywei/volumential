@@ -183,8 +183,8 @@ def build_adaptive_mesh(queue, q_order, max_leaves, source_eval):
 def solve(ctx, queue, mesh, *, q_order, m_order, nftable, tree_indep,
           source_eval, solution_eval, measure_fmm=False, target_extent_factor=0.):
     """Evaluate the volume potential on the quadrature nodes of *mesh*."""
-    from volumential.wranglers import FPNDExpansionWrangler
-    from volumential.volume_fmm import drive_volume_fmm
+    from volumential.fmm import FPNDExpansionWrangler
+    from volumential.fmm.driver import drive_volume_fmm
 
     nodes = np.ascontiguousarray(mesh.get_q_points().T)
     source_vals = cl.array.to_device(queue, source_eval(queue, nodes))
@@ -418,7 +418,7 @@ def main():
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import LaplaceKernel
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDTreeIndependentDataForWrangler,
     )
     from volumential.tables.table import DuffyBuildConfig

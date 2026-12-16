@@ -2,7 +2,7 @@
 """Tests for PDE-conforming leaf acceleration on FMMLib wranglers.
 
 Uses an exact analytical cylindrical/spherical expansion mock of
-:class:`~volumential.wranglers.fmmlib_backend.FPNDFMMLibTreeIndependentDataForWrangler`
+:class:`~volumential.fmm.fmmlib.FPNDFMMLibTreeIndependentDataForWrangler`
 so every test runs reliably in CI even without compiled ``pyfmmlib`` wheels,
 plus optional live ``pyfmmlib`` integration tests when ``pyfmmlib`` is installed.
 """
@@ -30,15 +30,17 @@ import sumpy.kernel as sk
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 from volumential.tables.table import DuffyBuildConfig
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
-from volumential.wranglers import (
+from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm import (
     FMMLibPDEConformingEngine,
     FPNDFMMLibExpansionWrangler,
     FPNDFMMLibTreeIndependentDataForWrangler,
     PDEConformingConfig,
 )
-from volumential.wranglers.fmmlib_pde_conforming import _fold_general_to_octant_matrix
-from volumential.wranglers.pde_conforming import _build_octant_butterfly_meta
+from volumential.fmm.pde_conforming.basis import (
+    _build_octant_butterfly_meta,
+    _fold_general_to_octant_matrix,
+)
 
 
 try:

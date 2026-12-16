@@ -27,7 +27,6 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
     source_root = Path(version.__file__).resolve().parent
 
     generated_kernel_modules = [
-        "volume_fmm.py",
         "mesh/interpolation.py",
         "tables/table.py",
         "tables/list1.py",
@@ -38,8 +37,8 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
         for path in (source_root / "_runtime").glob("*.py")
     )
     generated_kernel_modules += sorted(
-        f"wranglers/{path.name}"
-        for path in (source_root / "wranglers").glob("*.py")
+        path.relative_to(source_root).as_posix()
+        for path in (source_root / "fmm").rglob("*.py")
     )
 
     baseline = version._fallback_kernel_revision()

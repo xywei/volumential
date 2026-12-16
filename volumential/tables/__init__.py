@@ -3,7 +3,7 @@
 
 May import from ``volumential._runtime``, :mod:`volumential.kernels`, and
 :mod:`volumential.mesh`; contains zero imports from
-:mod:`volumential.wranglers`, :mod:`volumential.dmk`, or
+:mod:`volumential.fmm`, :mod:`volumential.dmk`, or
 :mod:`volumential.extensions`.
 """
 
@@ -43,6 +43,12 @@ from volumential.tables.list1 import (
     list1_zero_targets,
     list1_zero_targets_schedule,
     upload_grouped_orbit_matrices,
+)
+from volumential.tables.mixed import (
+    assemble_mixed_screened_tables_for_wrangler,
+    build_mixed_screened_table,
+    mixed_laplace_table,
+    validate_screened_mixed_tables,
 )
 from volumential.tables.orbits import (
     List1Gallery,
@@ -104,6 +110,7 @@ __all__ = [
     "TreeBox",
     "UnverifiedBuildRoutingError",
     "apply_list1_tables",
+    "assemble_mixed_screened_tables_for_wrangler",
     "assemble_windowed_damped_table",
     "assemble_windowed_parameterized_table",
     "box_quad",
@@ -112,6 +119,7 @@ __all__ = [
     "build_arithmetic_case_metadata",
     "build_grouped_orbit_matrices",
     "build_list1_loopy_plan",
+    "build_mixed_screened_table",
     "damped_kernel_radial",
     "decode_mode_axes_all",
     "enumerate_scalar_arithmetic_representatives",
@@ -132,12 +140,14 @@ __all__ = [
     "list1_canon_csr_gpu_schedule",
     "list1_zero_targets",
     "list1_zero_targets_schedule",
+    "mixed_laplace_table",
     "normalize_near_field_tables",
     "separable_windowed_channel_entries",
     "separable_windowed_channel_family_batch",
     "sumpy_kernel_to_lambda",
     "upload_grouped_orbit_matrices",
     "validate_near_field_tables",
+    "validate_screened_mixed_tables",
     "windowed_channel_profile",
     "windowed_remainder_profile",
 ]

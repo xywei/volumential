@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm.driver import ExpansionWranglerInterface
+from volumential.fmm.driver import drive_volume_fmm
 
 
 class _CloseOnlyWrangler(ExpansionWranglerInterface):

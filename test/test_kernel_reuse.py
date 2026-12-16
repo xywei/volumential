@@ -24,7 +24,7 @@ def _laplace_2d_list1_setup(queue, shared_table_cache, backend):
     if backend == "sumpy":
         from sumpy.expansion import DefaultExpansionFactory
 
-        from volumential.wranglers import (
+        from volumential.fmm import (
             FPNDExpansionWrangler,
             FPNDTreeIndependentDataForWrangler,
         )
@@ -40,7 +40,7 @@ def _laplace_2d_list1_setup(queue, shared_table_cache, backend):
         )
     else:
         pytest.importorskip("pyfmmlib")
-        from volumential.wranglers import (
+        from volumential.fmm import (
             FPNDFMMLibExpansionWrangler,
             FPNDFMMLibTreeIndependentDataForWrangler,
         )
@@ -172,7 +172,7 @@ def test_fused_duffy_values_independent_of_entry_count(kernel_name, quad_order, 
 def test_sumpy_tree_indep_for_queue_preserves_memoized_caches(ctx_factory):
     from sumpy.expansion import DefaultExpansionFactory
 
-    from volumential.wranglers.sumpy_backend import FPNDSumpyTreeIndependentDataForWrangler
+    from volumential.fmm.sumpy import FPNDSumpyTreeIndependentDataForWrangler
 
     ctx = ctx_factory()
     knl = LaplaceKernel(2)

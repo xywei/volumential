@@ -2,14 +2,15 @@
 """Verification and parity tests for colocated ``loopty 0.8`` kernels.
 
 Covers:
-- :mod:`volumential.wranglers.list4_geometry` (:func:`list4_geometry_apply`),
-- :mod:`volumential.tables.list1` (:func:`list1_box_disp_mass`,
-  :func:`list1_zero_targets`, :func:`list1_add_disp`, :func:`list1_add_ext`,
-  :func:`list1_canon_csr_cpu_staged`, :func:`list1_canon_csr_gpu`),
-- :mod:`volumential._runtime.tensor_ops` (:func:`contract_axis_kernel`,
-  :func:`gather_boxes_kernel`, :func:`scatter_boxes_kernel`,
-  :func:`gather_leaf_particles_kernel`, :func:`gather_leaf_particles_weighted_kernel`,
-  :func:`scatter_add_leaf_particles_kernel`).
+- :mod:`volumential.fmm.list4` (``list4_geometry_apply``),
+- :mod:`volumential.fmm.pde_conforming.kernels` (all 10 PDE-conforming kernels),
+- :mod:`volumential.tables.list1` (``list1_box_disp_mass``,
+  ``list1_zero_targets``, ``list1_add_disp``, ``list1_add_ext``,
+  ``list1_canon_csr_cpu_staged``, ``list1_canon_csr_gpu``),
+- :mod:`volumential._runtime.tensor_ops` (``contract_axis_kernel``,
+  ``gather_boxes_kernel``, ``scatter_boxes_kernel``,
+  ``gather_leaf_particles_kernel``, ``gather_leaf_particles_weighted_kernel``,
+  ``scatter_add_leaf_particles_kernel``).
 """
 
 from __future__ import annotations
@@ -26,8 +27,13 @@ from loopty import Arr, Rows
 from loopty.oracle import IslOracle
 from loopty.typing import facts_for
 
-from volumential import volume_fmm
 from volumential._runtime import tensor_ops
+from volumential.fmm import driver as fmm_driver, list4 as fmm_list4
+from volumential.fmm.list4 import (
+    list4_geometry_apply,
+    list4_geometry_schedule,
+)
+from volumential.fmm.pde_conforming import kernels as pde_kernels
 from volumential.mesh import interpolation as mesh_interp
 from volumential._runtime.tensor_ops import (
     contract_axis,
@@ -49,7 +55,6 @@ from volumential._runtime.tensor_ops import (
     tensor_contract_nd,
 )
 from volumential.tables import list1 as list1_gemm
-from volumential.wranglers import list4_geometry
 from volumential.tables.list1 import (
     GroupedOrbitDeviceData,
     GroupedOrbitMatrices,
@@ -67,10 +72,6 @@ from volumential.tables.list1 import (
     list1_canon_csr_gpu_schedule,
     list1_zero_targets,
     list1_zero_targets_schedule,
-)
-from volumential.wranglers.list4_geometry import (
-    list4_geometry_apply,
-    list4_geometry_schedule,
 )
 
 try:
@@ -114,11 +115,18 @@ def _random_array(rng: np.random.Generator, shape: tuple[int, ...], dtype: np.dt
 
 
 def test_no_raw_loopy_make_kernel_in_migrated_modules() -> None:
-    """Verify zero raw lp.make_kernel calls remain in migrated modules."""
-    for mod in (list4_geometry, list1_gemm, tensor_ops, mesh_interp, volume_fmm):
+    """Verify zero raw lp.make_kernel calls remain in migrated modules and all of volumential/fmm/."""
+    fmm_root = Path(fmm_driver.__file__).resolve().parent
+    fmm_py_files = sorted(fmm_root.rglob("*.py"))
+    assert fmm_py_files, "expected Python modules under volumential/fmm/"
+    for py_path in fmm_py_files:
+        src = py_path.read_text(encoding="utf-8")
+        assert "make_kernel(" not in src, f"raw make_kernel found in {py_path}"
+        assert "import loopy" not in src, f"raw import loopy found in {py_path}"
+    for mod in (fmm_list4, list1_gemm, tensor_ops, mesh_interp, fmm_driver, pde_kernels):
         src = Path(mod.__file__).read_text(encoding="utf-8")
         assert "make_kernel(" not in src, f"raw make_kernel found in {mod.__file__}"
-    for mod in (mesh_interp, volume_fmm):
+    for mod in (mesh_interp, fmm_driver, pde_kernels):
         src = Path(mod.__file__).read_text(encoding="utf-8")
         assert "import loopy" not in src, f"raw import loopy found in {mod.__file__}"
 
@@ -942,12 +950,264 @@ def test_mesh_interpolation_obligations_and_schedules() -> None:
     )
 
 
+def test_pde_conforming_kernels_obligations_and_schedules() -> None:
+    """All 10 PDE-conforming Loopty 0.8 @kernels discharge obligations with 0 REFUTED."""
+    _assert_all_obligations_decided(
+        pde_kernels.pde_extract_modes,
+        [
+            pde_kernels.pde_extract_modes_schedule("cpu"),
+            pde_kernels.pde_extract_modes_schedule("gpu", 16),
+        ],
+    )
+    _assert_all_obligations_decided(
+        pde_kernels.pde_box_disp_mass,
+        [
+            pde_kernels.pde_box_disp_mass_schedule("cpu"),
+            pde_kernels.pde_box_disp_mass_schedule("gpu", 16),
+        ],
+    )
+    _assert_all_obligations_decided(
+        pde_kernels.pde_parity_matvec_box_scale,
+        [
+            pde_kernels.pde_parity_matvec_box_scale_schedule("cpu"),
+            pde_kernels.pde_parity_matvec_box_scale_schedule("gpu", 16),
+        ],
+    )
+    for accum in (False, True):
+        _assert_all_obligations_decided(
+            pde_kernels.pde_parity_matvec.specialize(accumulate=accum),
+            [
+                pde_kernels.pde_parity_matvec_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                pde_kernels.pde_parity_matvec_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+            ],
+        )
+        _assert_all_obligations_decided(
+            pde_kernels.pde_parity_matvec_out_scale.specialize(accumulate=accum),
+            [
+                pde_kernels.pde_parity_matvec_out_scale_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                pde_kernels.pde_parity_matvec_out_scale_schedule(
+                    "gpu", 16
+                ).specialize(accumulate=accum),
+            ],
+        )
+        _assert_all_obligations_decided(
+            pde_kernels.pde_octant_butterfly_scatter.specialize(accumulate=accum),
+            [
+                pde_kernels.pde_octant_butterfly_scatter_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                pde_kernels.pde_octant_butterfly_scatter_schedule(
+                    "gpu", 16
+                ).specialize(accumulate=accum),
+            ],
+        )
+    _assert_all_obligations_decided(
+        pde_kernels.pde_compressed_list1_csr,
+        [
+            pde_kernels.pde_compressed_list1_csr_schedule("cpu"),
+            pde_kernels.pde_compressed_list1_csr_schedule("gpu", 16),
+        ],
+    )
+    _assert_all_obligations_decided(
+        pde_kernels.pde_compressed_list1_add_disp,
+        [
+            pde_kernels.pde_compressed_list1_add_disp_schedule("cpu"),
+            pde_kernels.pde_compressed_list1_add_disp_schedule("gpu", 16),
+        ],
+    )
+    _assert_all_obligations_decided(
+        pde_kernels.pde_direct_add_l2p,
+        [
+            pde_kernels.pde_direct_add_l2p_schedule("cpu"),
+            pde_kernels.pde_direct_add_l2p_schedule("gpu", 16),
+        ],
+    )
+    _assert_all_obligations_decided(
+        pde_kernels.pde_gather_scale_slice,
+        [
+            pde_kernels.pde_gather_scale_slice_schedule("cpu"),
+            pde_kernels.pde_gather_scale_slice_schedule("gpu", 16),
+        ],
+    )
+
+
+@pytest.mark.parametrize("transform", ["cpu", "gpu"])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
+    """All PDE-conforming Loopty 0.8 wrappers match NumPy across real/complex and CPU/GPU."""
+    from volumential.fmm.pde_conforming.basis import (
+        _build_octant_butterfly_meta,
+        _pack_parity_matrix,
+    )
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(1203)
+    owner = SimpleNamespace()
+    dt = np.dtype(dtype)
+
+    # 1. extract_modes & box_disp_mass
+    n_boxes, n_q, n_modes = 5, 9, 6
+    x = _random_array(rng, (n_boxes, n_q), dt)
+    mode_idx = np.array([0, 2, 4, 5, 7, 8], dtype=np.int32)
+    out_modes = cla.empty(queue, (n_boxes, n_modes), dtype=dt)
+    pde_kernels.run_extract_modes(
+        owner,
+        queue,
+        cla.to_device(queue, x),
+        cla.to_device(queue, mode_idx),
+        out_modes,
+        transform=transform,
+    ).wait()
+    np.testing.assert_allclose(out_modes.get(queue), x[:, mode_idx], rtol=1e-12)
+
+    disp_w = _random_array(rng, (n_modes,), dt)
+    box_sc = _random_array(rng, (n_boxes,), dt)
+    disp_out = cla.empty(queue, (n_boxes,), dtype=dt)
+    pde_kernels.run_box_disp_mass(
+        owner,
+        queue,
+        out_modes,
+        cla.to_device(queue, disp_w),
+        cla.to_device(queue, box_sc),
+        disp_out,
+        transform=transform,
+    ).wait()
+    np.testing.assert_allclose(
+        disp_out.get(queue), box_sc * (x[:, mode_idx] @ disp_w), rtol=1e-12
+    )
+
+    # 2. parity_matvec (plain, box_scale, out_scale + accumulate, including empty CSR row)
+    mat = _random_array(rng, (4, n_modes), dt)
+    mat[2, :] = 0
+    pmat = _pack_parity_matrix(queue, mat, tol=0.0)
+    src_idx = np.array([3, 0, 4], dtype=np.int32)
+    dst_idx = np.array([2, 0, 3], dtype=np.int32)
+    out_pm = cla.zeros(queue, (5, 4), dtype=dt)
+    pde_kernels.run_parity_matvec(
+        owner,
+        queue,
+        out_modes,
+        pmat,
+        out_pm,
+        src_idx_dev=cla.to_device(queue, src_idx),
+        dst_idx_dev=cla.to_device(queue, dst_idx),
+        out_scale_dev=cla.to_device(queue, np.array([1, 2, 3, 4], dtype=dt)),
+        accumulate=False,
+        transform=transform,
+    ).wait()
+    want_pm = np.zeros((5, 4), dtype=dt)
+    want_pm[dst_idx] = (x[src_idx][:, mode_idx] @ mat.T) * np.array([1, 2, 3, 4], dtype=dt)
+    np.testing.assert_allclose(out_pm.get(queue), want_pm, rtol=1e-12)
+
+    # 3. octant_butterfly_scatter
+    om = _build_octant_butterfly_meta(queue, dim=2, q=3, dtype=dt)
+    y_oct = _random_array(rng, (2, om.n_par * om.n_oct), dt)
+    tgt_gidx = rng.permutation(30).astype(np.int32)[: 2 * om.n_q].reshape(2, om.n_q)
+    pot = cla.zeros(queue, (30,), dtype=dt)
+    pde_kernels.run_octant_butterfly_scatter(
+        owner,
+        queue,
+        cla.to_device(queue, y_oct),
+        om,
+        cla.to_device(queue, tgt_gidx),
+        pot,
+        accumulate=False,
+        transform=transform,
+    ).wait()
+    want_pot = np.zeros(30, dtype=dt)
+    y3 = y_oct.reshape(2, om.n_par, om.n_oct)
+    for b in range(2):
+        for t in range(om.n_q):
+            want_pot[tgt_gidx[b, t]] = np.sum(
+                om.node_par_signs_host[t] * y3[b, :, om.node_oct_idx_host[t]]
+            )
+    np.testing.assert_allclose(pot.get(queue), want_pot, rtol=1e-12)
+
+    # 4. compressed_list1_csr + disp + direct_add_l2p + gather_scale_slice
+    n_tboxes, n_tgt, n_cases = 3, 4, 2
+    starts = np.array([0, 2, 2, 3], dtype=np.int32)
+    pair_sbox = np.array([1, 4, 0], dtype=np.int32)
+    pair_cid = np.array([0, 1, 1], dtype=np.int32)
+    pair_sc = _random_array(rng, (3,), dt)
+    T_cases_T = _random_array(rng, (n_cases, n_modes, n_tgt), dt)
+    u_H = cla.empty(queue, (n_tboxes, n_tgt), dtype=dt)
+    pde_kernels.run_compressed_list1_csr(
+        owner,
+        queue,
+        out_modes,
+        cla.to_device(queue, T_cases_T),
+        cla.to_device(queue, starts),
+        cla.to_device(queue, pair_sbox),
+        cla.to_device(queue, pair_cid),
+        cla.to_device(queue, pair_sc),
+        u_H,
+        n_pairs=3,
+        box_disp_mass_dev=disp_out,
+        transform=transform,
+    ).wait()
+    want_uH = np.zeros((n_tboxes, n_tgt), dtype=dt)
+    disp_host = disp_out.get(queue)
+    xm = x[:, mode_idx]
+    for ti in range(n_tboxes):
+        for p in range(starts[ti], starts[ti + 1]):
+            want_uH[ti] += pair_sc[p] * (xm[pair_sbox[p]] @ T_cases_T[pair_cid[p]])
+            want_uH[ti, 0] += disp_host[pair_sbox[p]]
+    np.testing.assert_allclose(u_H.get(queue), want_uH, rtol=1e-12)
+
+    loc_exps = _random_array(rng, (4, 6), dt)
+    tgt_pos = np.array([2, 0], dtype=np.int32)
+    loc_idx = np.array([3, 1], dtype=np.int32)
+    h_sc = _random_array(rng, (3,), dt)
+    pde_kernels.run_direct_add_l2p(
+        owner,
+        queue,
+        cla.to_device(queue, loc_exps),
+        cla.to_device(queue, tgt_pos),
+        cla.to_device(queue, loc_idx),
+        cla.to_device(queue, h_sc),
+        u_H,
+        n_copy=3,
+        transform=transform,
+    ).wait()
+    want_uH[tgt_pos, :3] += h_sc[None, :] * loc_exps[loc_idx, :3]
+    np.testing.assert_allclose(u_H.get(queue), want_uH, rtol=1e-12)
+
+    sl_sc = _random_array(rng, (2,), dt)
+    sl_out = cla.empty(queue, (2, 2), dtype=dt)
+    pde_kernels.run_gather_scale_slice(
+        owner,
+        queue,
+        cla.to_device(queue, loc_exps),
+        cla.to_device(queue, loc_idx),
+        cla.to_device(queue, sl_sc),
+        sl_out,
+        slice_offset=3,
+        n_slice=2,
+        transform=transform,
+    ).wait()
+    np.testing.assert_allclose(
+        sl_out.get(queue), sl_sc[None, :] * loc_exps[loc_idx, 3:5], rtol=1e-12
+    )
+
+
 def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
-    """Verify strict acyclic layering, zero wranglers<->dmk cross-imports, and no windowed_rke cycle."""
+    """Verify strict acyclic layering, zero legacy wrangler paths, and zero fmm<->dmk cross-imports."""
     import ast
     import volumential
 
     pkg_root = Path(volumential.__file__).resolve().parent
+
+    # Verify deleted legacy modules remain absent
+    assert not (pkg_root / "wranglers").exists()
+    assert not (pkg_root / "volume_fmm.py").exists()
+    assert not (pkg_root / "expansion_wrangler_interface.py").exists()
 
     def _imported_modules(py_path: Path) -> set[str]:
         tree = ast.parse(py_path.read_text(encoding="utf-8"))
@@ -965,35 +1225,35 @@ def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
             "volumential.kernels",
             "volumential.mesh",
             "volumential.tables",
-            "volumential.wranglers",
+            "volumential.fmm",
             "volumential.dmk",
             "volumential.extensions",
         ),
         "kernels": (
             "volumential.mesh",
             "volumential.tables",
-            "volumential.wranglers",
+            "volumential.fmm",
             "volumential.dmk",
             "volumential.extensions",
         ),
         "mesh": (
             "volumential.tables",
-            "volumential.wranglers",
+            "volumential.fmm",
             "volumential.dmk",
             "volumential.extensions",
         ),
         "tables": (
-            "volumential.wranglers",
+            "volumential.fmm",
             "volumential.dmk",
             "volumential.extensions",
         ),
-        "dmk": ("volumential.wranglers",),
-        "wranglers": ("volumential.dmk",),
+        "dmk": ("volumential.fmm",),
+        "fmm": ("volumential.dmk", "volumential.extensions"),
     }
 
     violations = []
     for subpkg, forbidden in layer_forbidden.items():
-        for py_path in sorted((pkg_root / subpkg).glob("*.py")):
+        for py_path in sorted((pkg_root / subpkg).rglob("*.py")):
             for mod in _imported_modules(py_path):
                 for forb in forbidden:
                     if mod == forb or mod.startswith(forb + "."):

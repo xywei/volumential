@@ -140,7 +140,7 @@ Maintenance
   of its own copy; the token includes the queue only when one is passed. The
   List 4 upsampling rule and the basis L1 norms of the RKE table assembly
   evaluate Lagrange polynomials through the barycentric helpers of
-  `volumential.wranglers.barycentric` and {mod}`volumential.mesh.lagrange`
+  `volumential.fmm.barycentric` and {mod}`volumential.mesh.lagrange`
   instead of their own product formula.
   **What changes for existing callers:** every name stays importable from
   where it was. The List 4 upsampling matrix and the RKE basis norms change
@@ -408,7 +408,7 @@ Infrastructure
 : [#141](https://github.com/xywei/volumential/pull/141) — restore CI on `main`
   (Python 3.12 test environments, `loopy` bounds check).
 : [#140](https://github.com/xywei/volumential/pull/140) — modernize the
-  codebase: six reviewed packages, the `volumential.wranglers` split, and
+  codebase: six reviewed packages, the `volumential.fmm` split, and
   `ruff.toml` as the single lint configuration.
 : [#135](https://github.com/xywei/volumential/pull/135) — track upstream
   `boxtree` and `pyfmmlib` `main`, so the `fmmlib` extra resolves through

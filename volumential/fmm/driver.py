@@ -1,0 +1,947 @@
+# SPDX-License-Identifier: MIT
+"""Volume FMM driver and wrangler protocol.
+
+Defines the stage-by-stage contract (:class:`WranglerProtocol` and
+:class:`ExpansionWranglerInterface`) implemented by concrete wranglers in
+:mod:`volumential.fmm`, together with :func:`drive_volume_fmm` which executes
+the two-pass FMM with table-driven List 1 near-field evaluation.
+"""
+
+from __future__ import annotations
+
+from contextlib import AbstractContextManager, nullcontext
+import logging
+import os
+from typing import Any, Protocol, TypeAlias, runtime_checkable
+
+import numpy as np
+import pyopencl as cl
+import pyopencl.array  # noqa: F401
+from pyopencl.tools import context_dependent_memoize
+from pytools.obj_array import new_1d as obj_array_1d
+
+try:
+    from boxtree.timing import TimingRecorder
+except ImportError:
+    try:
+        from boxtree.fmm import TimingRecorder
+    except ImportError:
+
+        class TimingRecorder:
+            """Minimal fallback timing recorder when boxtree does not expose one."""
+
+            def __init__(self) -> None:
+                self._futures: list[tuple[str, Any]] = []
+
+            def add(self, stage: str, future: Any) -> None:
+                """Record *future* as the timing result of *stage*."""
+                self._futures.append((stage, future))
+
+            def summarize(self) -> dict[str, Any]:
+                """Resolve recorded timing futures into a ``stage -> seconds`` map."""
+                out: dict[str, Any] = {}
+                for stage, fut in self._futures:
+                    if fut is not None:
+                        out[stage] = fut() if callable(fut) else fut
+                return out
+
+
+from volumential.mesh.interpolation import interpolate_volume_potential
+
+logger = logging.getLogger(__name__)
+_COINCIDENT_TREE_WARNING_EMITTED = False
+
+
+#: Whatever array flavour a stage hands to the next one: a
+#: :class:`pyopencl.array.Array`, a :class:`numpy.ndarray`, or an object array
+#: holding one of those per output kernel.
+FMMArray: TypeAlias = Any
+
+#: A per-box or per-box-pair index array, in tree order.
+BoxIndexArray: TypeAlias = Any
+
+#: What one FMM stage hands back: the stage's array paired with a timing future
+#: for the driver's profiling hooks, or ``None`` when the backend does not time
+#: the stage.
+StageResult: TypeAlias = Any
+
+
+@runtime_checkable
+class WranglerProtocol(Protocol):
+    """Structural contract for volume FMM expansion wranglers."""
+
+    dtype: Any
+
+    def multipole_expansion_zeros(self) -> FMMArray:
+        """Construct zeroed multipole-expansion storage for all boxes."""
+
+    def local_expansion_zeros(self) -> FMMArray:
+        """Construct zeroed local-expansion storage for all boxes."""
+
+    def output_zeros(self) -> FMMArray:
+        """Construct zeroed potential storage for all target points."""
+
+    def reorder_sources(self, source_array: FMMArray) -> FMMArray:
+        """Return *source_array* reordered from user order to tree source order."""
+
+    def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
+        """Return *potentials* reordered from tree target order to user order."""
+
+    def form_multipoles(
+        self,
+        level_start_source_box_nrs: BoxIndexArray,
+        source_boxes: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """Form multipole expansions in *source_boxes* from *src_weights*."""
+
+    def coarsen_multipoles(
+        self,
+        level_start_source_parent_box_nrs: BoxIndexArray,
+        source_parent_boxes: BoxIndexArray,
+        mpoles: FMMArray,
+    ) -> StageResult:
+        """Translate child multipole expansions upward into parent boxes."""
+
+    def eval_direct(
+        self,
+        target_boxes: BoxIndexArray,
+        neighbor_sources_starts: BoxIndexArray,
+        neighbor_sources_lists: BoxIndexArray,
+        *args: Any,
+    ) -> StageResult:
+        """Evaluate near-field (List 1) interactions for *target_boxes*."""
+
+    def multipole_to_local(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        starts: BoxIndexArray,
+        lists: BoxIndexArray,
+        mpole_exps: FMMArray,
+    ) -> StageResult:
+        """Translate List 2 multipole expansions into local expansions."""
+
+    def eval_multipoles(self, *args: Any, **kwargs: Any) -> StageResult:
+        """Evaluate List 3 multipole expansions directly at targets."""
+
+    def form_locals(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        starts: BoxIndexArray,
+        lists: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """Form List 4 local expansions from nearby bigger source boxes."""
+
+    def refine_locals(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        local_exps: FMMArray,
+    ) -> StageResult:
+        """Translate parent local expansions downward to child boxes."""
+
+    def eval_locals(
+        self,
+        level_start_target_box_nrs: BoxIndexArray,
+        target_boxes: BoxIndexArray,
+        local_exps: FMMArray,
+    ) -> StageResult:
+        """Evaluate local expansions at targets in *target_boxes*."""
+
+    def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
+        """Apply any global scaling factors to reordered *potentials*."""
+
+
+class ExpansionWranglerInterface:
+    """Base interface and default driver hooks for volume FMM wranglers.
+
+    Mirrors :mod:`boxtree.fmm` so every concrete wrangler in
+    :mod:`volumential.fmm` can be driven by :func:`drive_volume_fmm` without
+    backend-specific type checks.
+    """
+
+    def multipole_expansion_zeros(self) -> FMMArray:
+        """Construct arrays to store multipole expansions for all boxes."""
+        return None
+
+    def local_expansion_zeros(self) -> FMMArray:
+        """Construct arrays to store local expansions for all boxes."""
+        return None
+
+    def output_zeros(self) -> FMMArray:
+        """Construct arrays to store potential values for all target points."""
+        return None
+
+    def reorder_sources(self, source_array: FMMArray) -> FMMArray:
+        """Return a copy of *source_array* in tree source order."""
+        return None
+
+    def reorder_targets(self, target_array: FMMArray) -> FMMArray:
+        """Return a copy of *target_array* in tree target order."""
+        return None
+
+    def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
+        """Return a copy of *potentials* in user target order."""
+        return None
+
+    def form_multipoles(
+        self,
+        level_start_source_box_nrs: BoxIndexArray,
+        source_boxes: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """Form multipole expansions in *source_boxes* due to *src_weights*."""
+        return None
+
+    def coarsen_multipoles(
+        self,
+        level_start_source_parent_box_nrs: BoxIndexArray,
+        source_parent_boxes: BoxIndexArray,
+        mpoles: FMMArray,
+    ) -> StageResult:
+        """Translate children's multipole expansions upward into parents."""
+        return None
+
+    def eval_direct(
+        self,
+        target_boxes: BoxIndexArray,
+        neighbor_sources_starts: BoxIndexArray,
+        neighbor_sources_lists: BoxIndexArray,
+        *args: Any,
+    ) -> StageResult:
+        """Evaluate List 1 near-field interactions for *target_boxes*."""
+        return None
+
+    def multipole_to_local(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        starts: BoxIndexArray,
+        lists: BoxIndexArray,
+        mpole_exps: FMMArray,
+    ) -> StageResult:
+        """Translate List 2 multipole expansions into local expansions."""
+        return None
+
+    def eval_multipoles(
+        self,
+        level_start_target_box_nrs: BoxIndexArray,
+        target_boxes: BoxIndexArray,
+        starts: BoxIndexArray = None,
+        lists: BoxIndexArray = None,
+        mpole_exps: FMMArray = None,
+    ) -> StageResult:
+        """Evaluate List 3 multipole expansions at targets."""
+        return None
+
+    def form_locals(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        starts: BoxIndexArray,
+        lists: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """Form List 4 local expansions from nearby bigger source boxes."""
+        return None
+
+    def refine_locals(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        local_exps: FMMArray,
+    ) -> StageResult:
+        """Translate parent local expansions downward to children."""
+        return None
+
+    def eval_locals(
+        self,
+        level_start_target_box_nrs: BoxIndexArray,
+        target_boxes: BoxIndexArray,
+        local_exps: FMMArray,
+    ) -> StageResult:
+        """Evaluate local expansions at targets in *target_boxes*."""
+        return None
+
+    def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
+        """Postprocess reordered potentials with any global scaling factor."""
+        return None
+
+    # --- Optional driver hooks overridden by concrete backends ---
+
+    def validate_source_fields(self, n_fields: int, *, list1_only: bool) -> None:
+        """Validate whether *n_fields* source fields are supported by this backend."""
+
+    def prepare_driver_inputs(
+        self,
+        traversal: Any,
+        src_weights: FMMArray,
+        src_func: FMMArray,
+        queue: Any,
+    ) -> tuple[Any, FMMArray, FMMArray, Any]:
+        """Validate or transfer traversal and source arrays for this backend."""
+        return traversal, src_weights, src_func, queue
+
+    def can_auto_interpolate_targets(self) -> bool:
+        """Return ``True`` if non-coincident targets can be interpolated from a source-only solve."""
+        return False
+
+    def build_source_only_context(
+        self, traversal: Any, queue: Any
+    ) -> tuple[Any, ExpansionWranglerInterface]:
+        """Build a coincident source-node traversal and wrangler for target interpolation."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support automatic source-only target interpolation"
+        )
+
+    def wrap_direct_p2p_output(self, p2p_out: Any) -> FMMArray:
+        """Normalize raw ``sumpy.P2P`` output to match this backend's potential container."""
+        if len(p2p_out) == 1:
+            return p2p_out[0]
+        return obj_array_1d(list(p2p_out))
+
+    def fmm_pass_context(
+        self,
+        *,
+        direct_evaluation: bool,
+        list1_only: bool,
+        n_fields: int,
+        check_finite: bool,
+    ) -> AbstractContextManager[None]:
+        """Return a context manager scoping transient per-pass wrangler state."""
+        return nullcontext()
+
+
+class TreeIndependentDataForWranglerInterface:
+    """Base interface for reusable tree-independent wrangler state.
+
+    Holds generated code, expansion factories, and kernel lists that outlive
+    any single :class:`pyopencl.CommandQueue`.
+    """
+
+    def get_wrangler(self, *args: Any, **kwargs: Any) -> ExpansionWranglerInterface:
+        """Create a queue-bound wrangler object."""
+        raise NotImplementedError
+
+
+def _env_flag_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _to_host_array(ary: Any, queue: Any) -> Any:
+    if ary is None:
+        return None
+    if hasattr(ary, "with_queue"):
+        return ary.with_queue(queue).get()
+    if hasattr(ary, "get"):
+        try:
+            return ary.get(queue)
+        except TypeError:
+            return ary.get()
+    return np.asarray(ary)
+
+
+def _cast_source_field_dtype(field: Any, dtype: Any) -> Any:
+    if isinstance(field, np.ndarray):
+        try:
+            return field.astype(dtype, copy=False)
+        except (TypeError, ValueError):
+            return field
+    return (
+        field.astype(dtype)
+        if hasattr(field, "astype")
+        else np.asarray(field, dtype=dtype)
+    )
+
+
+def _normalize_matrix_source_fields(
+    values: Any, expected_length: int | None, field_name: str
+) -> list[Any]:
+    if expected_length is None:
+        raise ValueError(
+            f"{field_name} has ndim=2 but source length is unknown. "
+            "Pass multiple source fields as an object array/list in (nfields,) form."
+        )
+    nrows, ncols = int(values.shape[0]), int(values.shape[1])
+    if nrows == expected_length and ncols == expected_length:
+        raise ValueError(
+            f"{field_name} has ambiguous square shape {values.shape}; "
+            "use an object array/list or an explicit (nfields, npoints) array."
+        )
+    if nrows == expected_length:
+        if ncols == 1:
+            return [values[:, 0]]
+        raise ValueError(
+            f"{field_name} has point-major shape {values.shape}. "
+            "Use object-array/list input or transpose to (nfields, npoints)."
+        )
+    if ncols == expected_length:
+        return [values[i] for i in range(nrows)]
+    raise ValueError(
+        f"{field_name} has shape {values.shape}, but one axis must match "
+        f"the source count ({expected_length})."
+    )
+
+
+def _normalize_source_fields(
+    values: Any,
+    dtype: Any,
+    *,
+    expected_length: int | None = None,
+    field_name: str = "source",
+) -> np.ndarray:
+    if isinstance(values, np.ndarray) and values.dtype == object:
+        if values.ndim <= 1:
+            fields = list(values.flat)
+        elif values.ndim == 2:
+            fields = _normalize_matrix_source_fields(
+                values, expected_length, field_name
+            )
+        else:
+            raise ValueError(f"{field_name} must be 1D or 2D, got ndim={values.ndim}")
+    elif isinstance(values, (list, tuple)):
+        arr = np.asarray(values)
+        if arr.ndim == 1 and arr.dtype != object:
+            fields = [arr]
+        elif arr.ndim == 2 and arr.dtype != object and expected_length is not None:
+            fields = _normalize_matrix_source_fields(arr, expected_length, field_name)
+        else:
+            fields = list(values)
+    elif hasattr(values, "ndim") and values.ndim == 2:
+        fields = _normalize_matrix_source_fields(values, expected_length, field_name)
+    elif hasattr(values, "ndim") and values.ndim > 2:
+        raise ValueError(f"{field_name} must be 1D or 2D, got ndim={values.ndim}")
+    else:
+        fields = [values]
+    return obj_array_1d([_cast_source_field_dtype(f, dtype) for f in fields])
+
+
+def _is_obj_array(values: Any) -> bool:
+    return isinstance(values, np.ndarray) and values.dtype == object
+
+
+def _as_obj_array(potentials: Any) -> np.ndarray:
+    return potentials if _is_obj_array(potentials) else obj_array_1d([potentials])
+
+
+def _add_obj_arrays(lhs: Any, rhs: Any) -> Any:
+    lhs_oa, rhs_oa = _as_obj_array(lhs), _as_obj_array(rhs)
+    if len(lhs_oa) != len(rhs_oa):
+        raise ValueError("incompatible potential vector lengths")
+    added = [a + b for a, b in zip(lhs_oa, rhs_oa, strict=True)]
+    if len(added) == 1 and not (_is_obj_array(lhs) or _is_obj_array(rhs)):
+        return added[0]
+    return obj_array_1d(added)
+
+
+class _CombinedTimingFuture:
+    """Sum multiple per-field timing futures into a single scalar wall-time future."""
+
+    def __init__(self, futures: list[Any]) -> None:
+        self.futures = list(futures)
+
+    def __call__(self) -> float:
+        total = 0.0
+        for fut in self.futures:
+            val = fut() if fut is not None else None
+            total += float(val) if isinstance(val, (int, float)) else np.nan
+        return total
+
+
+@context_dependent_memoize
+def _nonfinite_reduction(context: cl.Context, dtype: np.dtype):
+    from pyopencl.reduction import ReductionKernel
+    from pyopencl.tools import VectorArg
+
+    pred = (
+        "(!isfinite(values[i].real) || !isfinite(values[i].imag))"
+        if dtype.kind == "c"
+        else "!isfinite(values[i])"
+    )
+    return ReductionKernel(
+        context,
+        np.int32,
+        neutral="0",
+        reduce_expr="a | b",
+        map_expr=pred,
+        arguments=[VectorArg(dtype, "values", with_offset=True)],
+    )
+
+
+def _contains_nonfinite(values: Any) -> bool:
+    for entry in _as_obj_array(values):
+        if isinstance(entry, cl.array.Array):
+            if entry.size and entry.dtype.kind in "fc":
+                if _nonfinite_reduction(entry.context, entry.dtype)(entry).get().item():
+                    return True
+        else:
+            arr = entry.get() if hasattr(entry, "get") else entry
+            if not np.all(np.isfinite(arr)):
+                return True
+    return False
+
+
+def _build_inverse_user_permutation(
+    user_ids: Any, nitems: int, *, offset: int = 0
+) -> np.ndarray | None:
+    user_ids = np.asarray(user_ids)
+    if user_ids.ndim != 1 or len(user_ids) != nitems:
+        return None
+    local = user_ids - int(offset)
+    if np.any(local < 0) or np.any(local >= nitems):
+        return None
+    inv = np.full(nitems, -1, dtype=np.int64)
+    inv[local] = np.arange(nitems, dtype=np.int64)
+    return None if np.any(inv < 0) else inv
+
+
+def _axes_allclose(
+    sources: Any,
+    targets: Any,
+    dim: int,
+    queue: Any,
+    src_perm: np.ndarray | None = None,
+    tgt_perm: np.ndarray | None = None,
+) -> bool:
+    for ax in range(int(dim)):
+        sc = np.asarray(_to_host_array(sources[ax], queue))
+        tc = np.asarray(_to_host_array(targets[ax], queue))
+        if src_perm is not None:
+            sc = sc[src_perm]
+        if tgt_perm is not None:
+            tc = tc[tgt_perm]
+        if sc.shape != tc.shape:
+            return False
+        cdtype = np.result_type(sc.dtype, tc.dtype)
+        atol = (
+            max(1e-12, 64 * float(np.finfo(cdtype).eps))
+            if np.issubdtype(cdtype, np.floating)
+            else 0.0
+        )
+        if not np.allclose(sc, tc, rtol=0.0, atol=atol):
+            return False
+    return True
+
+
+def _looks_like_coincident_source_target_setup(tree: Any, queue: Any) -> bool:
+    if tree is None or getattr(tree, "sources_are_targets", False):
+        return False
+    ns = getattr(tree, "nsources", None)
+    nt = getattr(tree, "ntargets", None)
+    sources = getattr(tree, "sources", None)
+    targets = getattr(tree, "targets", None)
+    dim = getattr(tree, "dimensions", None)
+    if any(v is None for v in (ns, nt, sources, targets, dim)) or int(ns) != int(nt):
+        return False
+
+    usrc = _to_host_array(getattr(tree, "user_source_ids", None), queue)
+    utgt = _to_host_array(getattr(tree, "user_target_ids", None), queue)
+    if usrc is None or utgt is None:
+        return _axes_allclose(sources, targets, dim, queue)
+    usrc, utgt = np.asarray(usrc), np.asarray(utgt)
+    if usrc.shape != utgt.shape:
+        return False
+    if np.array_equal(usrc, utgt):
+        return _axes_allclose(sources, targets, dim, queue)
+
+    src_inv = _build_inverse_user_permutation(usrc, int(ns), offset=0)
+    tgt_inv = _build_inverse_user_permutation(utgt, int(nt), offset=int(np.min(utgt)))
+    if src_inv is None or tgt_inv is None:
+        return False
+    return _axes_allclose(sources, targets, dim, queue, src_inv, tgt_inv)
+
+
+def _maybe_guard_coincident_source_target_tree(
+    tree: Any, queue: Any, cache: dict[int, bool] | None = None
+) -> bool:
+    global _COINCIDENT_TREE_WARNING_EMITTED
+    looks = cache.get(id(tree)) if cache is not None else None
+    if looks is None:
+        looks = _looks_like_coincident_source_target_setup(tree, queue)
+        if cache is not None:
+            cache[id(tree)] = looks
+    if not looks:
+        return False
+
+    message = (
+        "tree.sources_are_targets is False, but source/target geometry appears "
+        "coincident (matching counts with equivalent user-id mappings, including "
+        "offset user_target_ids, or coordinate-only fallback when user_target_ids "
+        "are unavailable). Build the tree with targets=None when evaluating on source nodes."
+    )
+    if _env_flag_enabled("VOLUMENTIAL_STRICT_SOURCE_TARGET_TREE"):
+        raise ValueError(message)
+    if not _COINCIDENT_TREE_WARNING_EMITTED:
+        logger.warning(message)
+        _COINCIDENT_TREE_WARNING_EMITTED = True
+    return True
+
+
+def _get_extent_close_lists(
+    traversal: Any, extent_aware: bool
+) -> list[tuple[str, Any, Any]]:
+    lists: list[tuple[str, Any, Any]] = []
+    for size in ("smaller", "bigger"):
+        starts = getattr(traversal, f"from_sep_close_{size}_starts", None)
+        if starts is None:
+            continue
+        if not extent_aware:
+            raise ValueError(
+                "traversal has extent-based close interactions; "
+                "pass extent_aware=True to evaluate them directly"
+            )
+        lists.append((size, starts, getattr(traversal, f"from_sep_close_{size}_lists")))
+    return lists
+
+
+def _apply_extent_close_lists(
+    traversal: Any,
+    close_lists: list[tuple[str, Any, Any]],
+    wrangler: Any,
+    src_weights: Any,
+    potentials: Any,
+    recorder: TimingRecorder,
+) -> Any:
+    for size, starts, lists in close_lists:
+        correction, fut = wrangler.eval_direct_p2p(
+            traversal.target_boxes, starts, lists, src_weights
+        )
+        potentials = _add_obj_arrays(potentials, correction)
+        recorder.add(f"close_p2p_{size}", fut)
+    return potentials
+
+
+def drive_volume_fmm(
+    traversal: Any,
+    expansion_wrangler: ExpansionWranglerInterface | WranglerProtocol,
+    src_weights: Any,
+    src_func: Any,
+    direct_evaluation: bool = False,
+    timing_data: dict[str, Any] | None = None,
+    reorder_sources: bool = True,
+    reorder_potentials: bool = True,
+    *,
+    extent_aware: bool = False,
+    **kwargs: Any,
+) -> FMMArray:
+    """Evaluate a volume potential via the two-pass FMM plus table-driven List 1.
+
+    :arg traversal: A :mod:`boxtree` FMM traversal.
+    :arg expansion_wrangler: A :class:`WranglerProtocol` /
+        :class:`ExpansionWranglerInterface` implementation.
+    :arg src_weights: Source density multiplied by quadrature weights (far field).
+    :arg src_func: Bare source density (near-field table contraction).
+    :arg direct_evaluation: Bypass FMM and run a global direct P2P sum.
+    :arg timing_data: Optional dict updated with per-stage wall-time summaries.
+    :arg reorder_sources: Reorder inputs from user order to tree order.
+    :arg reorder_potentials: Reorder outputs from tree order back to user order.
+    :arg extent_aware: Evaluate separated extent-based close lists via P2P.
+    """
+    wrangler: Any = expansion_wrangler
+    assert isinstance(wrangler, (ExpansionWranglerInterface, WranglerProtocol))
+    recorder = TimingRecorder()
+    logger.info("start fmm")
+
+    expected_src = None
+    if hasattr(traversal, "tree"):
+        expected_src = getattr(traversal.tree, "nsources", None)
+        if expected_src is None:
+            expected_src = getattr(traversal.tree, "ntargets", None)
+
+    src_weights = _normalize_source_fields(
+        src_weights,
+        wrangler.dtype,
+        expected_length=expected_src,
+        field_name="src_weights",
+    )
+    src_func = _normalize_source_fields(
+        src_func,
+        wrangler.dtype,
+        expected_length=expected_src,
+        field_name="src_func",
+    )
+    ns = len(src_weights)
+    if ns != len(src_func):
+        raise ValueError("src_weights and src_func must have the same field count")
+
+    inverse_potential = getattr(wrangler, "potential_kind", 1) == 2
+    if inverse_potential and direct_evaluation:
+        raise ValueError(
+            "global point summation omits the fractional self and exterior terms; "
+            "use the table-based fractional evaluation"
+        )
+    list1_only = bool(kwargs.get("list1_only", False))
+    auto_interpolate_targets = bool(kwargs.pop("auto_interpolate_targets", True))
+    if "allow_list1_p2p_fallback" in kwargs:
+        raise TypeError(
+            "drive_volume_fmm no longer accepts allow_list1_p2p_fallback; "
+            "non-finite list1 table results now raise an error"
+        )
+
+    validate_fn = getattr(wrangler, "validate_source_fields", None)
+    if validate_fn is not None:
+        validate_fn(ns, list1_only=list1_only)
+
+    queue = (
+        src_func[0].queue
+        if isinstance(src_func[0], cl.array.Array)
+        else src_weights[0].queue
+        if isinstance(src_weights[0], cl.array.Array)
+        else getattr(wrangler, "queue", None)
+    )
+    prepare_fn = getattr(wrangler, "prepare_driver_inputs", None)
+    if prepare_fn is not None:
+        traversal, src_weights, src_func, queue = prepare_fn(
+            traversal, src_weights, src_func, queue
+        )
+
+    close_lists = [] if list1_only else _get_extent_close_lists(traversal, extent_aware)
+    tree = getattr(traversal, "tree", None)
+    guard_cache = getattr(wrangler, "_coincident_tree_guard_cache", None)
+    if guard_cache is None:
+        guard_cache = {}
+        wrangler._coincident_tree_guard_cache = guard_cache
+    if tree is not None and not getattr(tree, "sources_are_targets", False):
+        _maybe_guard_coincident_source_target_tree(tree, queue, cache=guard_cache)
+
+    can_interp_fn = getattr(wrangler, "can_auto_interpolate_targets", None)
+    if (
+        auto_interpolate_targets
+        and can_interp_fn is not None
+        and can_interp_fn()
+        and not direct_evaluation
+        and tree is not None
+        and not getattr(tree, "sources_are_targets", False)
+    ):
+        if close_lists:
+            raise ValueError(
+                "source-only rebuilding would discard the extent-aware traversal; "
+                "supply a table-compatible target layout and auto_interpolate_targets=False"
+            )
+        src_trav, src_wrangler = wrangler.build_source_only_context(traversal, queue)
+        src_res = drive_volume_fmm(
+            src_trav,
+            src_wrangler,
+            src_weights,
+            src_func,
+            direct_evaluation=False,
+            timing_data=timing_data,
+            reorder_sources=reorder_sources,
+            reorder_potentials=False,
+            auto_interpolate_targets=False,
+            **kwargs,
+        )
+        interp = [
+            interpolate_volume_potential(
+                tree.targets,
+                src_trav,
+                src_wrangler,
+                pot_i,
+                potential_in_tree_order=True,
+                use_mode_to_source_ids=True,
+            )
+            for pot_i in _as_obj_array(src_res)
+        ]
+        result = obj_array_1d(interp)
+        if reorder_potentials:
+            result = wrangler.reorder_potentials(result)
+        return wrangler.finalize_potentials(result)
+
+    if inverse_potential and tree is not None and not tree.sources_are_targets:
+        raise ValueError(
+            "fractional list 1 requires the target density on source nodes; "
+            "use a source-node tree or Sumpy's automatic target interpolation"
+        )
+
+    if reorder_sources:
+        for i in range(ns):
+            src_weights[i] = wrangler.reorder_sources(src_weights[i])
+            src_func[i] = wrangler.reorder_sources(src_func[i])
+
+    check_finite = bool(kwargs.get("check_finite", False)) or _env_flag_enabled(
+        "VOLUMENTIAL_CHECK_FINITE"
+    )
+    pass_ctx_fn = getattr(wrangler, "fmm_pass_context", None)
+    pass_ctx = (
+        pass_ctx_fn(
+            direct_evaluation=direct_evaluation,
+            list1_only=list1_only,
+            n_fields=ns,
+            check_finite=check_finite,
+        )
+        if pass_ctx_fn is not None
+        else nullcontext()
+    )
+
+    with pass_ctx:
+        if not direct_evaluation and not list1_only:
+            mpole_exps, fut = wrangler.form_multipoles(
+                traversal.level_start_source_box_nrs,
+                traversal.source_boxes,
+                src_weights,
+            )
+            recorder.add("form_multipoles", fut)
+            mpole_exps, fut = wrangler.coarsen_multipoles(
+                traversal.level_start_source_parent_box_nrs,
+                traversal.source_parent_boxes,
+                mpole_exps,
+            )
+            recorder.add("coarsen_multipoles", fut)
+
+        if direct_evaluation:
+            if ns > 1:
+                raise NotImplementedError(
+                    "direct_evaluation=True with multiple source fields is not supported"
+                )
+            from sumpy import P2P
+            from volumential._runtime.device import direct_self_map
+
+            t2s = (
+                direct_self_map(
+                    traversal.tree,
+                    wrangler.self_extra_kwargs,
+                    wrangler.tree_indep._setup_actx.queue,
+                )
+                if wrangler.tree_indep.exclude_self
+                else None
+            )
+            p2p = P2P(
+                wrangler.tree_indep.target_kernels,
+                t2s is not None,
+                value_dtypes=[wrangler.dtype] * len(wrangler.tree_indep.target_kernels),
+            )
+            p2p_kwargs: dict[str, Any] = {}
+            for attr in ("source_extra_kwargs", "kernel_extra_kwargs"):
+                extra = getattr(wrangler, attr, None)
+                if extra is not None:
+                    p2p_kwargs.update(extra)
+            if t2s is not None:
+                p2p_kwargs["target_to_source"] = t2s
+
+            p2p_out = p2p(
+                wrangler.tree_indep._setup_actx,
+                traversal.tree.targets,
+                traversal.tree.sources,
+                (src_weights[0],),
+                **p2p_kwargs,
+            )
+            wrap_fn = getattr(wrangler, "wrap_direct_p2p_output", None)
+            if wrap_fn is not None:
+                potentials = wrap_fn(p2p_out)
+            else:
+                potentials = (
+                    p2p_out[0] if len(p2p_out) == 1 else obj_array_1d(list(p2p_out))
+                )
+            result = (
+                wrangler.reorder_potentials(potentials)
+                if reorder_potentials
+                else potentials
+            )
+            return wrangler.finalize_potentials(result)
+
+        # List 1 near-field direct evaluation
+        if kwargs.get("exclude_list1") and not list1_only:
+            potentials = wrangler.output_zeros()
+        else:
+            futs = []
+            potentials = None
+            for idx_s, field in enumerate(src_func):
+                fpots, fut = wrangler.eval_direct(
+                    traversal.target_boxes,
+                    traversal.neighbor_source_boxes_starts,
+                    traversal.neighbor_source_boxes_lists,
+                    field,
+                )
+                if check_finite and _contains_nonfinite(fpots):
+                    raise RuntimeError(
+                        f"table-based list1 evaluation produced non-finite values for field {idx_s}; "
+                        "check near-field table data integrity"
+                    )
+                futs.append(fut)
+                potentials = (
+                    fpots if potentials is None else _add_obj_arrays(potentials, fpots)
+                )
+            assert potentials is not None
+            recorder.add("eval_direct", _CombinedTimingFuture(futs))
+
+        if list1_only:
+            result = (
+                wrangler.reorder_potentials(potentials)
+                if reorder_potentials
+                else potentials
+            )
+            result = wrangler.finalize_potentials(result)
+            if timing_data is not None:
+                timing_data.update(recorder.summarize())
+            logger.warning("only list 1 results are returned")
+            return result
+
+        # Far-field downward pass (Lists 2, 3, 4, L2L, L2P)
+        local_exps, fut = wrangler.multipole_to_local(
+            traversal.level_start_target_or_target_parent_box_nrs,
+            traversal.target_or_target_parent_boxes,
+            traversal.from_sep_siblings_starts,
+            traversal.from_sep_siblings_lists,
+            mpole_exps,
+        )
+        recorder.add("multipole_to_local", fut)
+
+        mpole_res, fut = wrangler.eval_multipoles(
+            traversal.target_boxes_sep_smaller_by_source_level,
+            traversal.from_sep_smaller_by_level,
+            mpole_exps,
+        )
+        recorder.add("eval_multipoles", fut)
+        potentials = _add_obj_arrays(potentials, mpole_res)
+
+        local_res, fut = wrangler.form_locals(
+            traversal.level_start_target_or_target_parent_box_nrs,
+            traversal.target_or_target_parent_boxes,
+            traversal.from_sep_bigger_starts,
+            traversal.from_sep_bigger_lists,
+            src_weights,
+        )
+        recorder.add("form_locals", fut)
+        local_exps = local_exps + local_res
+
+        potentials = _apply_extent_close_lists(
+            traversal, close_lists, wrangler, src_weights, potentials, recorder
+        )
+
+        local_exps, fut = wrangler.refine_locals(
+            traversal.level_start_target_or_target_parent_box_nrs,
+            traversal.target_or_target_parent_boxes,
+            local_exps,
+        )
+        recorder.add("refine_locals", fut)
+
+        local_res, fut = wrangler.eval_locals(
+            traversal.level_start_target_box_nrs,
+            traversal.target_boxes,
+            local_exps,
+        )
+        recorder.add("eval_locals", fut)
+        potentials = _add_obj_arrays(potentials, local_res)
+
+    result = (
+        wrangler.reorder_potentials(potentials) if reorder_potentials else potentials
+    )
+    result = wrangler.finalize_potentials(result)
+    if timing_data is not None:
+        timing_data.update(recorder.summarize())
+    logger.info("fmm complete")
+    return result
+
+
+__all__ = [
+    "BoxIndexArray",
+    "ExpansionWranglerInterface",
+    "FMMArray",
+    "StageResult",
+    "TreeIndependentDataForWranglerInterface",
+    "WranglerProtocol",
+    "drive_volume_fmm",
+]

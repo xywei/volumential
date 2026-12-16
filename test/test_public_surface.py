@@ -19,7 +19,7 @@ from volumential.mesh import (
 )
 from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm.driver import drive_volume_fmm
 
 
 EXPECTED_TOP_LEVEL_NAMES = (
@@ -38,6 +38,7 @@ EXPECTED_TOP_LEVEL_NAMES = (
     "code_cache",
     "drive_volume_fmm",
     "extensions",
+    "fmm",
     "interpolate_volume_potential",
     "kernels",
     "mesh",
@@ -45,7 +46,6 @@ EXPECTED_TOP_LEVEL_NAMES = (
     "set_optimization_enabled",
     "tables",
     "volumential_version",
-    "wranglers",
 )
 
 

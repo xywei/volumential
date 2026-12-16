@@ -2,7 +2,7 @@
 """Layer-1 free-space kernels, symmetry/scaling introspection, and Gaussian fixtures.
 
 Contains zero imports from :mod:`volumential.mesh`, :mod:`volumential.tables`,
-:mod:`volumential.wranglers`, :mod:`volumential.dmk`, or
+:mod:`volumential.fmm`, :mod:`volumential.dmk`, or
 :mod:`volumential.extensions`.
 """
 

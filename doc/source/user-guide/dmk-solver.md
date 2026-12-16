@@ -207,7 +207,7 @@ At evaluation time, Stage 7 executes a single device-resident Loopy
 canonical-orbit pass accumulating $\tilde{M}^{\mathrm{DMK}} (w f)$ in place.
 The discrete smooth point-sum on List 1 cancels to machine precision even at
 small $q$, reproducing the exact volume-integral discretization of
-{class}`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler`
+{class}`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`
 (including 2:1 graded adaptive trees and per-level or windowed RKE tables for
 Yukawa and Helmholtz).
 

@@ -195,7 +195,7 @@ def main():
     mpole_expn_class = expn_factory.get_multipole_expansion_class(knl)
 
     exclude_self = True
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -235,7 +235,7 @@ def main():
 
     import time
 
-    from volumential.volume_fmm import drive_volume_fmm
+    from volumential.fmm.driver import drive_volume_fmm
 
     queue.finish()
 

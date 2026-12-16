@@ -23,14 +23,14 @@ from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel, LaplaceKernel
 
 import volumential.mesh.meshgen as mg
-import volumential.volume_fmm as vfmm
+import volumential.fmm.driver as vfmm
 from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
 from volumential.mesh.tree import (
     BoxTree,
     QuadratureOnBoxTree,
     build_particle_tree_from_box_tree,
 )
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDFMMLibExpansionWrangler,
     FPNDFMMLibTreeIndependentDataForWrangler,
     FPNDSumpyTreeIndependentDataForWrangler,

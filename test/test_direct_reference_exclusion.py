@@ -13,8 +13,8 @@ from pytools.obj_array import new_1d
 from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import LaplaceKernel
 
-from volumential.wranglers import FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm import FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler
+from volumential.fmm.driver import drive_volume_fmm
 
 
 @pytest.mark.parametrize("case", ["shared", "permuted", "disjoint", "unequal", "device", "included", "logical"])

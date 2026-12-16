@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Tests for Biharmonic, Stokes, Elasticity, Stresslet, Brinkman, and 3D Maxwell PDEs
-in ``volumential.wranglers.pde_conforming``.
+in ``volumential.fmm.pde_conforming``.
 """
 
 from __future__ import annotations
@@ -17,20 +17,20 @@ from pytools.obj_array import new_1d as obj_array_1d
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 from volumential.tables.table import DuffyBuildConfig
 from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.volume_fmm import drive_volume_fmm
-from volumential.wranglers import (
+from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm import (
     FPNDSumpyExpansionWrangler,
     FPNDSumpyTreeIndependentDataForWrangler,
     PDEConformingConfig,
 )
-from volumential.wranglers.pde_conforming import (
+from volumential.fmm.pde_conforming import select_chebyshev_mode_indices
+from volumential.fmm.pde_conforming.basis import (
     _build_1d_gl_to_cheb,
     _build_octant_butterfly_meta,
     _build_particular_solver_derivatives,
     _fold_modal_to_octant_matrix,
     _mode_parity,
     _strip_muted_bubbles_basis,
-    select_chebyshev_mode_indices,
 )
 
 
@@ -1149,7 +1149,7 @@ def test_maxwell_3d_curl_of_helmholtz_and_multi_source_p2m(fp64_queue, tmp_path)
 
 def test_complex_real_declared_material_params_rejected():
     """Sumpy real-declared parameters (mu, nu, Brinkman k) reject complex values."""
-    from volumential.wranglers.pde_conforming import _parse_pde_kernel
+    from volumential.fmm.pde_conforming.config import _parse_pde_kernel
 
     assert _parse_pde_kernel(sk.StokesletKernel(2, 0, 0), {"mu": 1.0 + 0.1j}) is None
     assert _parse_pde_kernel(sk.StokesletKernel(2, 0, 0), {"mu": 1.5}) is not None

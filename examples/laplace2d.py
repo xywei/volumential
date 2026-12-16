@@ -388,7 +388,7 @@ def main():
 
     exclude_self = True
 
-    from volumential.wranglers import (
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )
@@ -428,7 +428,7 @@ def main():
 
     import time
 
-    from volumential.volume_fmm import drive_volume_fmm
+    from volumential.fmm.driver import drive_volume_fmm
 
     queue.finish()
 

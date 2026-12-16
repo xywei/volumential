@@ -1500,7 +1500,7 @@ def _to_host_arr(ary: Any, queue: cl.CommandQueue) -> np.ndarray:
 class FusedPointQuadList1Correction:
     """Portable device-resident fused ``(M_vol - M_pt_quad)`` Loopy List 1 corrector.
 
-    Shared by :class:`~volumential.wranglers.flatiron_fmm.FlatironFMMVolumeSolver` and
+    Shared by :class:`~volumential.fmm.flatiron.FlatironFMMVolumeSolver` and
     :class:`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver`.  Precomputes, for
     every active source leaf level and every canonical List 1 orbit, the exact
     difference between Volumential's singular volume integral matrix and the

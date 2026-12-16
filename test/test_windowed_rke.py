@@ -282,8 +282,8 @@ def test_windowed_rke_end_to_end_2d_helmholtz_fmm(tmp_path):
     except ImportError:
         from test._opencl_test_utils import create_fp64_context_or_skip
     from volumential.mesh.interpolation import interpolate_volume_potential
-    from volumential.volume_fmm import drive_volume_fmm
-    from volumential.wranglers import (
+    from volumential.fmm.driver import drive_volume_fmm
+    from volumential.fmm import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
     )

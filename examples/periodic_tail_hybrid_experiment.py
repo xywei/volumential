@@ -31,13 +31,13 @@ import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
 
 import volumential.mesh.meshgen as mg
-from volumential.wranglers import (
+from volumential.fmm import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
 from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.mesh.interpolation import interpolate_volume_potential
-from volumential.volume_fmm import drive_volume_fmm
+from volumential.fmm.driver import drive_volume_fmm
 
 
 def _parse_args() -> argparse.Namespace:
