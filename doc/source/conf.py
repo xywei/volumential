@@ -82,6 +82,14 @@ nitpick_ignore = [
     # boxtree no longer documents ``DeviceDataRecord``, so the base class of
     # the interpolation lookups is absent from its inventory.
     ("py:class", "boxtree.tools.DeviceDataRecord"),
+    # pytential's inventory omits IdentityMapper and stringified annotations
+    # from ``from __future__ import annotations`` resolve bare type names.
+    ("py:class", "pytential.symbolic.mappers.IdentityMapper"),
+    ("py:class", "GeometryCollection"),
+    ("py:class", "ComputePotential"),
+    ("py:class", "BoundExpression"),
+    ("py:class", "IntG"),
+    ("py:class", "PyOpenCLArrayContext"),
     # loopty, mpmath and pyfmmlib publish no objects.inv at all.
     ("py:mod", "loopty"),
     ("py:mod", "mpmath"),

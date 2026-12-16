@@ -105,7 +105,7 @@ def V(  # noqa: N802
     Parameters
     ----------
     kernel:
-        Free-space :class:`sumpy.kernel.Kernel` (e.g. ``LaplaceKernel(2)``,
+        Free-space ``sumpy.kernel.Kernel`` (e.g. ``LaplaceKernel(2)``,
         ``HelmholtzKernel(2)``, ``YukawaKernel(3)``).
     density:
         Symbolic source density (scalar or object array of expressions).
@@ -756,7 +756,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         dim:
             Optional spatial dimension when *bbox* is omitted.
         **kwargs:
-            Forwarded to :meth:`VolumePotentialSource.__init__`.
+            Forwarded to :class:`VolumePotentialSource`.
         """
         if bbox is None:
             d = 2 if dim is None else int(dim)
