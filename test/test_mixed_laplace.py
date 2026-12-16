@@ -2,9 +2,9 @@ import numpy as np
 import pytest
 from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
 
-from volumential.mixed_laplace import mixed_laplace_table
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.extensions.mixed_laplace import mixed_laplace_table
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 
 
 def gradient(manager, queue, q, axis):

@@ -5,7 +5,7 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 from sumpy.point_calculus import CalculusPatch
 
-import volumential.nearfield_potential_table as npt
+import volumential.tables.table as npt
 
 
 def pick_far_positive_case_id(table) -> int:

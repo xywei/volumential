@@ -27,7 +27,7 @@ from volumential.dmk.loopy_kernels import (
     tensor_contract_nd,
 )
 from volumential.dmk.solver import DMKBoxTreeSolver, DMKPlanSpec
-from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 
 
 @pytest.fixture

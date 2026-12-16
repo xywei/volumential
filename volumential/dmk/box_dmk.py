@@ -79,7 +79,7 @@ from volumential.dmk.solver import (
     _to_host,
 )
 from volumential.dmk.splitting import select_dmk_parameters
-from volumential.lagrange import evaluate_lagrange_basis_1d_all
+from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 
 
 # Canonical 1D shift definitions:
@@ -577,7 +577,7 @@ class BoxDMKLocalEvaluator:
     """Table-free device-resident List 1 evaluator for Box-DMK.
 
     Replaces Volumential's precomputed :math:`q^d \\times q^d`
-    :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+    :class:`~volumential.tables.table.NearFieldInteractionTable`
     on Laplace and Yukawa kernels with:
 
     1. 1D precomputed Sum-of-Gaussians (SOG) box-integral matrices applied via
@@ -954,7 +954,7 @@ def make_box_dmk_solver(
 ) -> DMKBoxTreeSolver:
     """Create a table-free Box-DMK volume potential solver for Laplace or Yukawa.
 
-    Requires no :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`:
+    Requires no :class:`~volumential.tables.table.NearFieldInteractionTable`:
     precomputes 1D polynomial-to-proxy mass matrices, 1D Sum-of-Gaussians
     box-integral matrices, and heat-semigroup asymptotic tail coefficients in
     milliseconds even at high polynomial orders (e.g., ``q = 6, 8`` in 3D).

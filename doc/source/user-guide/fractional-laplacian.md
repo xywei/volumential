@@ -1,12 +1,12 @@
 # Fractional Laplacian
 
-{mod}`volumential.fractional` provides near-field tables and exterior
+{mod}`volumential.tables.table` and {mod}`volumential.kernels.free_space` provide near-field tables and exterior
 zero-extension normalizers for the integral fractional Laplacian
 $(-\Delta)^s$ ($0 < s < 1$, Fourier symbol $|\xi|^{2s}$) in 1D, 2D, and 3D.
 
 ## Cell-constant collocation (`quad_order=1`)
 
-{func}`volumential.fractional.fractional_cell_constant_table` constructs a
+{func}`volumential.tables.table.fractional_cell_constant_table` constructs a
 complete piecewise-constant near-field table with zero exterior data for
 $0 < s < 1$. At each leaf center, the density difference vanishes throughout
 its own cell; off-diagonal source cells integrate the negative kernel by tensor
@@ -15,7 +15,7 @@ the normalized kernel outside the target leaf. This yields a finite collocation
 rule even across jumps between neighboring constant cells.
 
 ```python
-from volumential.fractional import fractional_cell_constant_table
+from volumential.tables.table import fractional_cell_constant_table
 
 table = fractional_cell_constant_table(dim=2, s=0.5, width=0.25)
 ```
@@ -53,7 +53,7 @@ populate its exterior normalizer array before caching or passing it to an
 inverse-potential wrangler (`potential_kind=2`):
 
 ```python
-from volumential.fractional import FractionalLaplacianExterior
+from volumential.kernels.free_space import FractionalLaplacianExterior
 
 table.build_kernel_exterior_normalizer_table(
     config=FractionalLaplacianExterior(0.5)
@@ -67,7 +67,7 @@ evaluation with `potential_kind=2` validates the exterior array before upload.
 
 ## Related
 
-- {mod}`volumential.fractional` — API reference for fractional table builders
+- {mod}`volumential.tables.table` and {mod}`volumential.kernels.free_space` — API reference for fractional table builders and exterior weights
   and exterior normalizers.
 - {doc}`volume-fmm-workflow` — `extent_aware=True` and `target_extent_factor`
   setup.

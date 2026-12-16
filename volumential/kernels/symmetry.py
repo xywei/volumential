@@ -20,8 +20,7 @@ import pyopencl as cl
 import pyopencl.array
 from sumpy.kernel import AxisSourceDerivative, DirectionalSourceDerivative
 
-from volumential._runtime.device import to_host
-from volumential.wranglers.box_layout import _array_layout_cache_token
+from volumential._runtime.device import _array_layout_cache_token, to_host
 
 
 logger = logging.getLogger(__name__)

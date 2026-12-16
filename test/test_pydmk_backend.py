@@ -25,9 +25,9 @@ from volumential.dmk import (
     select_dmk_parameters,
 )
 from volumential.dmk.pydmk_backend import _load_pydmk_routine
-from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 
 
 try:

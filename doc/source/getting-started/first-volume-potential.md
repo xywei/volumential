@@ -199,9 +199,9 @@ import pyopencl.array  # noqa: F401
 from sumpy.expansion import DefaultExpansionFactory
 from sumpy.kernel import LaplaceKernel
 
-import volumential.meshgen as mg
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+import volumential.mesh.meshgen as mg
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 from volumential.wranglers import (
     FPNDExpansionWrangler, FPNDTreeIndependentDataForWrangler)

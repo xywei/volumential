@@ -13,11 +13,20 @@ from dataclasses import asdict, dataclass, is_dataclass
 from urllib.parse import quote
 
 import numpy as np
-from sumpy.kernel import ExpressionKernel
 
-import volumential as vm
-from volumential.nearfield_potential_table import (
+from volumential.tables import table as _table_mod
+from volumential.kernels.free_space import (
+    CahnHilliardKernel,
+    ConstantKernel,
+    _CahnHilliardLaplacianKernel,
+    _compute_cahn_hilliard_lambdas,
+    _extract_cahn_hilliard_coefficients,
+    _uses_screened_derivative_table,
+    _uses_tensor_component_symmetry,
+)
+from volumential.tables.table import (
     DUFFY_BUILD_ROUTINGS,
+    EXTERNAL_TABLE_BUILD_METHOD,
     DuffyBuildConfig,
     NearFieldInteractionTable,
     _duffy_fallback_is_disabled,
@@ -28,7 +37,6 @@ from volumential.nearfield_potential_table import (
 logger = logging.getLogger("NearFieldInteractionTableManager")
 
 _TABLE_BUILD_METHOD = "DuffyRadial"
-EXTERNAL_TABLE_BUILD_METHOD = "ExternalAssembly"
 _ACCEPTED_BUILD_METHODS = (_TABLE_BUILD_METHOD, EXTERNAL_TABLE_BUILD_METHOD)
 TABLE_CACHE_SCHEMA_VERSION = "5.0"
 
@@ -393,7 +401,7 @@ class _LazySumpyKernelCallable:
 
     def __call__(self, *coords):
         if self._fn is None:
-            from volumential.nearfield_potential_table import sumpy_kernel_to_lambda
+            from volumential.tables.table import sumpy_kernel_to_lambda
 
             self._fn = sumpy_kernel_to_lambda(
                 self._sumpy_knl,
@@ -406,139 +414,9 @@ class _LazySumpyKernelCallable:
 # }}}
 
 
-# {{{ built-in helper kernels
-
-
-class ConstantKernel(ExpressionKernel):
-    """Constant unit kernel ``G(x, y) = 1`` for testing and integration checks."""
-
-    init_arg_names = ("dim",)
-    has_efficient_scale_adjustment = True
-    mapper_method = "map_expression_kernel"
-
-    def __init__(self, dim=None):
-        super().__init__(dim, expression=1, global_scaling_const=1)
-
-    @property
-    def is_complex_valued(self):
-        """Return ``False`` (the constant kernel is real-valued)."""
-        return False
-
-    def adjust_for_kernel_scaling(self, expr, rscale, nderivatives):
-        """Divide *expr* by *rscale*."""
-        del nderivatives
-        return expr / rscale
-
-    def __getinitargs__(self):
-        return (self.dim,)
-
-    def __repr__(self):
-        return f"CstKnl{self.dim}D"
-
-
-def _extract_cahn_hilliard_coefficients(ch_kwargs, where):
-    if not ch_kwargs:
-        return None
-    has_b = "b" in ch_kwargs
-    has_c = "c" in ch_kwargs
-    if has_b != has_c or (not has_b and "approx_at_origin" in ch_kwargs):
-        raise TypeError(
-            f"Cahn-Hilliard kernel requires both b and c together ({where})"
-        )
-    if ch_kwargs.get("approx_at_origin", False):
-        raise TypeError(
-            f"approx_at_origin is unsupported for sumpy Cahn-Hilliard kernels ({where})"
-        )
-    b = complex(ch_kwargs["b"])
-    c = complex(ch_kwargs["c"])
-    if not (np.isfinite(b) and np.isfinite(c)):
-        raise ValueError("Cahn-Hilliard coefficients b and c must be finite")
-    return b, c
-
-
-def _compute_cahn_hilliard_lambdas(b, c):
-    roots = np.roots(np.array([1.0, -b, c], dtype=np.complex128))
-    lambdas = sorted((np.lib.scimath.sqrt(r) for r in roots), key=abs, reverse=True)
-    lam1, lam2 = lambdas
-    if abs(lam1**2 - lam2**2) < 1e-15:
-        raise ValueError("degenerate Cahn-Hilliard coefficients: expected distinct roots")
-    return lam1, lam2
-
-
-class CahnHilliardKernel(ExpressionKernel):
-    r"""2D factorized Cahn-Hilliard kernel in Hankel form."""
-
-    init_arg_names = ("dim", "b", "c")
-    _apply_laplacian = False
-    mapper_method = "map_expression_kernel"
-
-    def __init__(self, dim: int | None = None, b: complex = 0j, c: complex = 0j):
-        if dim != 2:
-            raise NotImplementedError("CahnHilliardKernel is only implemented in 2D")
-        from pymbolic import var
-        from pymbolic.primitives import make_sym_vector
-        from sumpy.symbolic import pymbolic_real_norm_2
-
-        lam1, lam2 = _compute_cahn_hilliard_lambdas(b, c)
-        denom = lam1**2 - lam2**2
-        r = pymbolic_real_norm_2(make_sym_vector("d", dim))
-        t1 = var("hankel_1")(0, var("I") * lam1 * r)
-        t2 = var("hankel_1")(0, var("I") * lam2 * r)
-        expr = lam1**2 * t1 - lam2**2 * t2 if self._apply_laplacian else t1 - t2
-        expr = (-var("I") / (4 * denom)) * expr
-        super().__init__(dim, expression=expr, global_scaling_const=1)
-        object.__setattr__(self, "b", b)
-        object.__setattr__(self, "c", c)
-
-    @property
-    def is_complex_valued(self):
-        """Return ``True`` (Hankel form uses complex arithmetic)."""
-        return True
-
-    def prepare_loopy_kernel(self, loopy_knl):
-        """Register sumpy's Bessel callables on *loopy_knl*."""
-        from sumpy.codegen import register_bessel_callables
-
-        return register_bessel_callables(loopy_knl)
-
-    def __getinitargs__(self):
-        return (self.dim, self.b, self.c)
-
-    def __repr__(self):
-        return f"CahnHilliardKnl{self.dim}D(b={self.b}, c={self.c})"
-
-
-class _CahnHilliardLaplacianKernel(CahnHilliardKernel):
-    _apply_laplacian = True
-
-    def __repr__(self):
-        return f"CahnHilliardLaplacianKnl{self.dim}D(b={self.b}, c={self.c})"
-
-
-def _uses_screened_derivative_table(sumpy_knl):
-    """Return True for 2D derivative tables of Helmholtz/Yukawa/Cahn-Hilliard kernels."""
-    from sumpy.kernel import HelmholtzKernel, YukawaKernel
-
-    if sumpy_knl is None or getattr(sumpy_knl, "dim", None) != 2 or not hasattr(sumpy_knl, "inner_kernel"):
-        return False
-    base = sumpy_knl.get_base_kernel()
-    return isinstance(base, (HelmholtzKernel, YukawaKernel, CahnHilliardKernel))
-
-
-def _uses_tensor_component_symmetry(sumpy_knl):
-    """Return True for Sumpy Cartesian tensor component kernels (icomp/jcomp)."""
-    cur = sumpy_knl
-    while cur is not None and hasattr(cur, "inner_kernel"):
-        cur = cur.inner_kernel
-    return cur is not None and hasattr(cur, "icomp") and hasattr(cur, "jcomp")
-
-
-# }}}
-
-
 class NearFieldInteractionTableManager:
     """Manages SQLite-cached construction, lookup, and external registration of
-    :class:`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+    :class:`~volumential.tables.table.NearFieldInteractionTable`
     objects.
 
     Tables are keyed by ``(dim, kernel_type, q_order, source_box_level)`` inside
@@ -1030,7 +908,7 @@ class NearFieldInteractionTableManager:
             sumpy_knl = self.get_sumpy_kernel(dim, kernel_type, **ch_kwargs)
         if sumpy_knl is None:
             raise RuntimeError(f"kernel_type={kernel_type!r} has no sumpy kernel")
-        return vm.nearfield_potential_table.sumpy_kernel_to_lambda(sumpy_knl)
+        return _table_mod.sumpy_kernel_to_lambda(sumpy_knl)
 
     def get_sumpy_kernel(self, dim, kernel_type, **kwargs):
         """Return the symbolic :mod:`sumpy` kernel for *(dim, kernel_type)*."""

@@ -3,12 +3,12 @@
 Near-field tables are produced by two primary builders:
 
 - **Target-grouped active-orthant batched Duffy**
-  ({mod}`volumential.nearfield_potential_table`) — OpenCL kernel for
+  ({mod}`volumential.tables.table`) — OpenCL kernel for
   scale-invariant kernels (Laplace, Biharmonic, Stokes/Kelvin, derivatives,
   RBFs). Groups canonical entries by `(case, target)` so radial Duffy
   quadrature nodes and kernel evaluations are reused across all $q^d$ source
   modes and skipped over inactive orthants.
-- **Fast separable windowed RKE** ({mod}`volumential.rke_table_assembly`) —
+- **Fast separable windowed RKE** ({mod}`volumential.tables.windowed_rke`) —
   recommended builder for parameterized Helmholtz, Yukawa, and complex damped
   kernels ({doc}`windowed-rke-tables`). Registered with
   `build_method = ExternalAssembly`.

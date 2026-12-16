@@ -23,7 +23,7 @@ from pyopencl.tools import (  # noqa: F401
     pytest_generate_tests_for_pyopencl as pytest_generate_tests,
 )
 
-from volumential.table_manager import NearFieldInteractionTableManager as NFTManager
+from volumential.tables.cache import NearFieldInteractionTableManager as NFTManager
 
 
 try:

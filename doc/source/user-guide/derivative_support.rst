@@ -56,10 +56,10 @@ Current Support Matrix
    * - Near-field table generation
      - Helmholtz/Yukawa (windowed RKE & Duffy)
      - Supported via Duffy tables and regularized mixed 2D screened tables
-       (:mod:`volumential.mixed_laplace`).
+       (:mod:`volumential.extensions.mixed_laplace`).
      - Supported for axis and fixed directional source derivatives via Duffy
        tables; directional source paths require ``symmetry_source_direction``.
-     - Supported in 2D via :func:`volumential.mixed_laplace.build_mixed_screened_table`.
+     - Supported in 2D via :func:`volumential.extensions.mixed_laplace.build_mixed_screened_table`.
      - Regression and full-accuracy tests cover derivative orbit signs and
        mixed screened tables.
    * - Volume FMM wrangler
@@ -208,7 +208,7 @@ self interaction additionally requires an appropriate list-1 prescription.
    * - Sumpy
      - Laplace, Helmholtz, and Yukawa
      - Supports axis target, axis source, and directional source derivatives,
-       plus 2D regularized mixed tables from :mod:`volumential.mixed_laplace`.
+       plus 2D regularized mixed tables from :mod:`volumential.extensions.mixed_laplace`.
    * - Duffy tables
      - Laplace, Helmholtz and Yukawa
      - First source or target derivatives are locally integrable. A mixed
@@ -246,7 +246,7 @@ self cell and zero on all disjoint cells.
 .. code-block:: python
 
    from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
-   from volumential.mixed_laplace import mixed_laplace_table
+   from volumential.extensions.mixed_laplace import mixed_laplace_table
 
    dx = AxisTargetDerivative(0, LaplaceKernel(2))
    first, _ = manager.get_table(2, repr(dx), 3, sumpy_knl=dx, queue=queue)
@@ -275,7 +275,7 @@ Pass unit scaling and zero displacement when applying it.
 .. code-block:: python
 
    from sumpy.kernel import YukawaKernel
-   from volumential.mixed_laplace import build_mixed_screened_table
+   from volumential.extensions.mixed_laplace import build_mixed_screened_table
 
    xy = build_mixed_screened_table(queue, YukawaKernel(2), 0, q=3,
                                    extent=0.125, parameter=1.3, source_axis=1)

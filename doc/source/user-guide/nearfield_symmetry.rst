@@ -20,7 +20,7 @@ At a glance
   and compute and store only canonical representatives (up to 8x reduction in
   2D, up to 48x in 3D).
 - Vectorized NumPy group-action canonicalization in
-  :mod:`volumential.orbit_arithmetic` constructs canonical maps in milliseconds
+  :mod:`volumential.tables.orbits` constructs canonical maps in milliseconds
   without Python per-entry loops.
 - Derivative kernels use sign-aware orbit metadata so runtime lookup applies
   exact parity factors when reconstructing an entry from its canonical
@@ -52,9 +52,9 @@ Runtime consumers: Loopy canonical-orbit vs. scalar CSR
 Both :class:`~volumential.wranglers.sumpy_backend.FPNDSumpyExpansionWrangler`
 and :class:`~volumential.wranglers.fmmlib_backend.FPNDFMMLibExpansionWrangler`
 consume the same compact canonical tables via
-:mod:`volumential.wranglers.list1_dispatch`:
+:mod:`volumential.tables.list1`:
 
-- **Portable Loopty canonical-orbit CSR** (:mod:`volumential.wranglers.list1_gemm`):
+- **Portable Loopty canonical-orbit CSR** (:mod:`volumential.tables.list1`):
   unpacks each distinct canonical orbit once into a compact
   :math:`q^d \times q^d` device matrix, sorts each target box's List 1
   neighbors by canonical orbit, and evaluates all interactions on device via
@@ -88,7 +88,7 @@ For derivative kernels, symmetry transforms can introduce sign changes:
 SQLite cache schema 5.0
 -----------------------
 
-- :class:`volumential.table_manager.NearFieldInteractionTableManager` uses
+- :class:`volumential.tables.cache.NearFieldInteractionTableManager` uses
   SQLite schema ``5.0`` in WAL mode with atomic ``BEGIN IMMEDIATE`` writes
   across three tables (metadata, table catalog, and compressed ``.npz``
   payload blobs).

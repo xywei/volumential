@@ -28,7 +28,7 @@ def drive_test_completeness(ctx, queue, dim, q_order, table_dir):
 
     # {{{ generate quad points
 
-    import volumential.meshgen as mg
+    import volumential.mesh.meshgen as mg
 
     mesh_cls = {2: mg.MeshGen2D, 3: mg.MeshGen3D}[dim]
     mesh = mesh_cls(q_order, n_levels, a, b)
@@ -69,7 +69,7 @@ def drive_test_completeness(ctx, queue, dim, q_order, table_dir):
     # visuals
     from boxtree.array_context import PyOpenCLArrayContext
 
-    from volumential.tree_interactive_build import build_particle_tree_from_box_tree
+    from volumential.mesh.tree import build_particle_tree_from_box_tree
 
     actx = PyOpenCLArrayContext(queue)
     tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_points_org)
@@ -81,8 +81,8 @@ def drive_test_completeness(ctx, queue, dim, q_order, table_dir):
 
     # }}} End build tree and traversals
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.table import DuffyBuildConfig
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     # A fresh cache per call, under the test's tmp_path.  It used to be one
     # file in the working directory, deleted before each build; under

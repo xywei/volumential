@@ -3,8 +3,8 @@
 
 The List 4 upsampling rule and the basis L1 norms of the RKE table assembly
 used to evaluate Lagrange basis polynomials with their own product formula.
-They now call :func:`volumential.lagrange.evaluate_lagrange_basis_1d_all`
-and :func:`volumential.lagrange.evaluate_lagrange_basis_1d`.  These tests hold
+They now call :func:`volumential.mesh.lagrange.evaluate_lagrange_basis_1d_all`
+and :func:`volumential.mesh.lagrange.evaluate_lagrange_basis_1d`.  These tests hold
 both against the product formula they replaced, to 1e-13 relative, for
 orders 1 to 8.
 """
@@ -34,7 +34,7 @@ def _product_basis_l1_norms(table):
     """The basis L1 norms of the RKE assembly, by the product formula.
 
     This is the former body of
-    :func:`volumential.rke_table_assembly._basis_l1_norms`, unchanged.
+    :func:`volumential.tables.windowed_rke._basis_l1_norms`, unchanged.
     """
     q = int(table.quad_order)
     extent = float(table.source_box_extent)
@@ -102,7 +102,7 @@ def test_list4_basis_values_match_the_product_formula(q_order):
 @pytest.mark.parametrize("q_order", ORDERS)
 @pytest.mark.parametrize("extent", [1.0, 0.25])
 def test_lagrange_basis_1d_matches_the_product_formula(q_order, extent):
-    from volumential.lagrange import (
+    from volumential.mesh.lagrange import (
         barycentric_lagrange_weights,
         evaluate_lagrange_basis_1d,
     )
@@ -122,7 +122,7 @@ def test_lagrange_basis_1d_matches_the_product_formula(q_order, extent):
 @pytest.mark.parametrize("dim", [2, 3])
 @pytest.mark.parametrize("extent", [1.0, 0.25])
 def test_rke_basis_l1_norms_match_the_product_formula(q_order, dim, extent):
-    from volumential.rke_table_assembly import _basis_l1_norms
+    from volumential.tables.windowed_rke import _basis_l1_norms
 
     nodes = 0.5 * extent * (np.polynomial.legendre.leggauss(q_order)[0] + 1.0)
     table = SimpleNamespace(

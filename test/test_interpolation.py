@@ -17,7 +17,7 @@ from meshmode.discretization.poly_element import (
 from meshmode.dof_array import DOFArray
 from meshmode.mesh.generation import generate_regular_rect_mesh
 
-from volumential.interpolation import (
+from volumential.mesh.interpolation import (
     ElementsToSourcesLookupBuilder,
     LeavesToNodesLookupBuilder,
     _compute_leaves_to_nodes_lookup_tol,
@@ -26,7 +26,7 @@ from volumential.interpolation import (
     interpolate_from_meshmode,
     interpolate_to_meshmode,
 )
-from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 
 
 def random_polynomial_func(dim, degree, seed=None):
@@ -120,7 +120,7 @@ def test_from_meshmode_user_order_and_int_payload(ctx_factory):
 
 
 def test_lookup_helpers_and_prebuilt_forwarding(ctx_factory, monkeypatch):
-    from volumential import volume_fmm
+    from volumential.mesh import interpolation
 
     tree64 = SimpleNamespace(coord_dtype=np.float64, root_extent=1.0, nlevels=1)
     assert _compute_leaves_to_nodes_lookup_tol(tree64, 1.0e-12) == pytest.approx(1.0e-12)
@@ -147,7 +147,7 @@ def test_lookup_helpers_and_prebuilt_forwarding(ctx_factory, monkeypatch):
         captured["lists"] = kwargs.get("leaves_near_ball_lists")
         return cl.array.zeros(queue, len(target_points[0]), dtype=np.float64)
 
-    monkeypatch.setattr(volume_fmm, "interpolate_volume_potential", _fake_interp)
+    monkeypatch.setattr(interpolation, "interpolate_volume_potential", _fake_interp)
     interpolate_to_meshmode(arr_ctx, np.zeros(boxgeo.tree.nsources, dtype=np.float64), lookup)
     assert captured["starts"] is lookup.leaves_near_ball_starts
     assert captured["lists"] is lookup.leaves_near_ball_lists

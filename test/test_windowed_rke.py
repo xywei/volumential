@@ -8,23 +8,23 @@ import pyopencl as cl
 import pytest
 import scipy.special as sps
 
-from volumential.lagrange import (
+from volumential.mesh.lagrange import (
     barycentric_lagrange_weights,
     evaluate_lagrange_basis_1d_all,
 )
-from volumential.rke_table_assembly import (
+from volumential.tables.windowed_rke import (
     RKEWindowCoverageError,
     assemble_windowed_damped_table,
     assemble_windowed_parameterized_table,
     get_windowed_channel_table,
     windowed_channel_profile,
 )
-from volumential.singular_integral_2d import box_quad_duffy_radial
-from volumential.table_manager import (
+from volumential.tables.duffy import box_quad_duffy_radial
+from volumential.tables.cache import (
     EXTERNAL_TABLE_BUILD_METHOD,
     NearFieldInteractionTableManager,
 )
-from volumential.windowed_entry import (
+from volumential.tables.windowed_rke import (
     separable_windowed_channel_entries,
     separable_windowed_channel_family_batch,
 )
@@ -108,7 +108,7 @@ def test_windowed_assembly_accuracy_and_level_scaling(
     tmp_path, monkeypatch, dim, kernel_type, param, q_order
 ):
     """Assembled 2D/3D tables match independent quadrature and scale across arbitrary levels."""
-    import volumential.windowed_entry as we_mod
+    import volumential.tables.windowed_rke as we_mod
 
     cache = tmp_path / "rke.sqlite"
     tbl, cert = assemble_windowed_parameterized_table(
@@ -145,7 +145,7 @@ def test_windowed_assembly_accuracy_and_level_scaling(
     if dim == 3 and kernel_type == "Helmholtz":
         from itertools import permutations, product
 
-        import volumential.singular_integral_2d as squad
+        import volumential.tables.duffy as squad
 
         self_case = tbl.case_indices[tbl.case_encode([0, 0, 0])]
         src_mode = tbl.get_mode(1)
@@ -276,12 +276,13 @@ def test_windowed_rke_end_to_end_2d_helmholtz_fmm(tmp_path):
     from sumpy.kernel import HelmholtzKernel
     from sumpy.point_calculus import CalculusPatch
 
-    import volumential.meshgen as mg
+    import volumential.mesh.meshgen as mg
     try:
         from _opencl_test_utils import create_fp64_context_or_skip
     except ImportError:
         from test._opencl_test_utils import create_fp64_context_or_skip
-    from volumential.volume_fmm import drive_volume_fmm, interpolate_volume_potential
+    from volumential.mesh.interpolation import interpolate_volume_potential
+    from volumential.volume_fmm import drive_volume_fmm
     from volumential.wranglers import (
         FPNDExpansionWrangler,
         FPNDTreeIndependentDataForWrangler,
@@ -338,8 +339,8 @@ def test_windowed_rke_edge_cases_and_guards(tmp_path):
     """Edge cases: Lagrange weight validation, scalar 3D profiles, high p_star,
     extreme parameter/extent scaling, narrow windows, exact target deduplication,
     and rejection of Laplace proxy tables on Helmholtz wranglers."""
-    from volumential.lagrange import evaluate_lagrange_basis_1d_all
-    from volumential.rke_table_assembly import (
+    from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
+    from volumential.tables.windowed_rke import (
         _generalized_exponential_integral_cf,
         _normalized_windowed_profiles_all,
         windowed_channel_profile,
@@ -383,8 +384,8 @@ def test_windowed_rke_edge_cases_and_guards(tmp_path):
 
     # Legacy Laplace proxy table rejected for scalar Helmholtz wrangler
     from sumpy.kernel import HelmholtzKernel, LaplaceKernel
-    from volumential.mixed_laplace import assemble_mixed_screened_tables_for_wrangler
-    from volumential.nearfield_potential_table import NearFieldInteractionTable
+    from volumential.extensions.mixed_laplace import assemble_mixed_screened_tables_for_wrangler
+    from volumential.tables.table import NearFieldInteractionTable
 
     lap_tbl = NearFieldInteractionTable(
         2, dim=2, sumpy_kernel=LaplaceKernel(2), derive_kernel_func=False, progress_bar=False

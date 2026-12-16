@@ -7,8 +7,8 @@ from time import perf_counter
 
 import numpy as np
 
-from volumential import free_space_kernels as op
-from volumential.nearfield_potential_table import sumpy_kernel_to_lambda
+from volumential.kernels import free_space as op
+from volumential.tables.table import sumpy_kernel_to_lambda
 
 
 def measure(evaluate):

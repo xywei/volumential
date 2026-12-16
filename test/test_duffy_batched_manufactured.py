@@ -6,8 +6,8 @@ import pytest
 from pymbolic import var
 from sumpy.kernel import AxisTargetDerivative, ExpressionKernel, LaplaceKernel, YukawaKernel
 
-import volumential.nearfield_potential_table as npt
-from volumential.table_manager import ConstantKernel
+import volumential.tables.table as npt
+from volumential.kernels.free_space import ConstantKernel
 
 try:
     from _duffy_test_utils import (

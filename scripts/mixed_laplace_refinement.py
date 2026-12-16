@@ -12,14 +12,14 @@ import pyopencl.array as cla
 from numpy.polynomial import Polynomial
 from sumpy.kernel import AxisTargetDerivative, DirectionalSourceDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
-from volumential import meshgen
+from volumential.mesh import meshgen
 from volumential.wranglers import (
     FPNDFMMLibExpansionWrangler, FPNDFMMLibTreeIndependentDataForWrangler,
     FPNDSumpyExpansionWrangler, FPNDSumpyTreeIndependentDataForWrangler,
 )
-from volumential.mixed_laplace import build_mixed_screened_table, mixed_laplace_table
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.extensions.mixed_laplace import build_mixed_screened_table, mixed_laplace_table
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 
 

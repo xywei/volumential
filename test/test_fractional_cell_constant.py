@@ -4,7 +4,7 @@ from math import pi
 import numpy as np
 import pytest
 
-from volumential.fractional import fractional_cell_constant_table
+from volumential.tables.table import fractional_cell_constant_table
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
@@ -61,7 +61,7 @@ def test_fractional_fmm_graded_refinement(record_property):
 def test_device_payload_tracks_changed_fractional_exterior():
     from collections import OrderedDict
     from _opencl_test_utils import create_table_build_queue_or_skip
-    from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
+    from volumential.tables.table import NearFieldPayloadCacheMixin
 
     queue = create_table_build_queue_or_skip()
     table = fractional_cell_constant_table(2, .5, 1.)

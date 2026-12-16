@@ -2,7 +2,7 @@
 """Tests that the list-1 interaction-case gallery is complete in 1D-3D."""
 
 
-import volumential.list1_gallery as l1g
+import volumential.tables.orbits as l1g
 
 
 def test_1d():

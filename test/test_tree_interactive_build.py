@@ -15,7 +15,7 @@ from boxtree import (
     uniformly_refine_tree_of_boxes,
 )
 
-from volumential.tree_interactive_build import (
+from volumential.mesh.tree import (
     BoxTree,
     QuadratureOnBoxTree,
     _box_keys_from_geometry,

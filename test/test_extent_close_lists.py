@@ -61,7 +61,7 @@ def test_driver_adds_both_close_lists_by_target_box_with_quadrature_weights():
 
 def test_mesh_extent_preserves_target_layout_and_builds_both_close_lists():
     from _opencl_test_utils import create_table_build_queue_or_skip
-    from volumential import meshgen as mg
+    from volumential.mesh import meshgen as mg
 
     queue = create_table_build_queue_or_skip()
     mesh = mg.MeshGen2D(2, 3, -0.5, 0.5, queue=queue)

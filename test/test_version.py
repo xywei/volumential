@@ -28,8 +28,9 @@ def test_fallback_kernel_revision_covers_every_generated_kernel_module():
 
     generated_kernel_modules = [
         "volume_fmm.py",
-        "nearfield_potential_table.py",
-        "interpolation.py",
+        "mesh/interpolation.py",
+        "tables/table.py",
+        "tables/list1.py",
         "dmk/loopy_kernels.py",
     ]
     generated_kernel_modules += sorted(
@@ -85,7 +86,7 @@ def test_fallback_kernel_revision_ignores_modules_without_kernel_code():
     with tempfile.TemporaryDirectory() as scratch:
         copy_root = Path(scratch) / "volumential"
         shutil.copytree(source_root, copy_root)
-        target = copy_root / "table_manager.py"
+        target = copy_root / "tables" / "cache.py"
         target.write_bytes(target.read_bytes() + b"\n# perturbation\n")
 
         original_file = version.__file__

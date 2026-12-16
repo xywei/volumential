@@ -120,7 +120,7 @@ absolute-error gate for every screened order.
 To assemble the same complete table through the public API:
 
 ```python
-from volumential.rke_table_assembly import assemble_windowed_parameterized_table
+from volumential.tables.windowed_rke import assemble_windowed_parameterized_table
 
 table, certificate = assemble_windowed_parameterized_table(
     "nearfield.sqlite", 3, "Helmholtz", 3, 8.0,

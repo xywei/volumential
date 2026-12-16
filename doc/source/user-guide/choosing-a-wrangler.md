@@ -28,7 +28,7 @@ distinct target array. Every "FMMLib" cell below therefore reads "sumpy" for
 a distinct-target traversal; see the caveats. **Both backends consume
 identical near-field tables** — including parameterized Helmholtz and Yukawa
 tables assembled via
-{func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
+{func}`volumential.tables.windowed_rke.assemble_windowed_parameterized_table`
 (see {doc}`windowed-rke-tables`).
 
 | kernel and dimension | CPU OpenCL device | fp64 GPU |
@@ -41,12 +41,12 @@ tables assembled via
 
 List 1 applies whatever near-field table it is given, unchanged; for
 parameterized kernels (Helmholtz and Yukawa), assemble per-level tables with
-{func}`volumential.rke_table_assembly.assemble_windowed_parameterized_table`
+{func}`volumential.tables.windowed_rke.assemble_windowed_parameterized_table`
 (see {doc}`windowed-rke-tables` and {doc}`table-build-routing`).
 
 On both CPU and GPU devices, both wranglers evaluate List 1 via the
 device-resident Loopty canonical-orbit evaluator
-({mod}`volumential.wranglers.list1_gemm`), which unpacks only the distinct
+({mod}`volumential.tables.list1`), which unpacks only the distinct
 canonical orbits into compact device matrices and executes target-centric CSR
 accumulation entirely on device (private length-$N_q$ staging windows on CPU;
 count-free ragged CSR on GPU).
@@ -55,7 +55,7 @@ The GPU column is sumpy everywhere for one reason: `pyfmmlib` is host
 Fortran, so choosing FMMLib on a GPU host moves the **far field** back onto
 the CPU and forfeits the acceleration that made the GPU worth selecting. The
 near-field *kernel* is the same either way — both wranglers apply the table
-through {mod}`volumential.wranglers.list1_gemm` — but the FMMLib path
+through {mod}`volumential.tables.list1` — but the FMMLib path
 does not keep sumpy's device residency around it: `drive_volume_fmm` brings
 the traversal and sources to the host for that wrangler, and each near-field
 call then uploads its inputs and downloads its result. Treat that as a
@@ -177,7 +177,7 @@ committed CPU row to 2e-6 relative, and the solve's peak device memory is about
 The FFT-based M2L is therefore **not** a bottleneck on a GPU, and there is no
 reason to move a GPU run to FMMLib: its far-field stages are host Fortran, so
 they would take the 139x back off the table. The near-field table apply still
-runs on the device under either wrangler — {mod}`volumential.wranglers.list1_gemm`,
+runs on the device under either wrangler — {mod}`volumential.tables.list1`,
 which both share — so an FMMLib/GPU run is a hybrid
 rather than a run with an idle GPU, but it pays host round trips per
 near-field call that the sumpy path does not, and none of the numbers above
@@ -238,7 +238,7 @@ CPU classes never belong in one table whatever produced them.
   fails mid-solve. To use FMMLib on such a problem, do by hand what
   `drive_volume_fmm` does for a sumpy wrangler: solve on a source-only
   coincident traversal, then call
-  {func}`volumential.volume_fmm.interpolate_volume_potential` on your
+  {func}`volumential.mesh.interpolation.interpolate_volume_potential` on your
   targets, which accepts an FMMLib wrangler. Matched that way the two
   backends evaluate at the same points and *are* comparable — it is the
   automatic path that is sumpy-only, not the computation.

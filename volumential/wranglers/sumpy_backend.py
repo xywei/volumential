@@ -33,14 +33,14 @@ from volumential._runtime.device import (
     _resolve_queue,
     inverse_id_map,
 )
-from volumential.wranglers.kernel_symmetry import (
+from volumential.kernels.symmetry import (
     _derive_source_kernels_from_target_kernels,
     _target_kernels_include_source_derivatives,
 )
-from volumential.wranglers.list1_dispatch import apply_list1_tables
+from volumential.tables.list1 import apply_list1_tables
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
-from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
-from volumential.wranglers.table_data import (
+from volumential.tables.table import NearFieldPayloadCacheMixin
+from volumential.tables.table import (
     normalize_near_field_tables,
     validate_near_field_tables,
 )
@@ -268,7 +268,7 @@ class FPNDSumpyExpansionWrangler(
 
         For parameterized kernels (Helmholtz/Yukawa), supply per-level near-field
         tables built directly or via
-        :func:`~volumential.rke_table_assembly.assemble_windowed_parameterized_table`.
+        :func:`~volumential.tables.windowed_rke.assemble_windowed_parameterized_table`.
 
         ``list4_upsampling`` sets how List 4 sources enter the far field. A
         List 4 source box is twice the size of the target box and only half
@@ -360,7 +360,7 @@ class FPNDSumpyExpansionWrangler(
                     "Laplace source"
                 )
 
-        from volumential.mixed_laplace import (
+        from volumential.extensions.mixed_laplace import (
             assemble_mixed_screened_tables_for_wrangler,
             validate_screened_mixed_tables,
         )

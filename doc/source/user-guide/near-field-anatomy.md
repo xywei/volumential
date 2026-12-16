@@ -63,7 +63,7 @@ Schematic, not computed output: the two paths of the computation.
 An adaptive tree is kept 2:1 balanced: leaves that touch differ by at most one
 level. That keeps List 1 inside the cases the table stores, neighbours of
 half, equal and twice the size of the target box, and the far field needs
-nothing more ({mod}`volumential.tree_interactive_build`).
+nothing more ({mod}`volumential.mesh.tree`).
 
 ```{figure} ../gallery/graded-tree-lists.svg
 :alt: Schematic of a 2:1 balanced adaptive quadtree around a fine target leaf showing List 1 touching neighbors, List 2 well-separated same-level boxes, List 3 finer non-adjacent descendants, and List 4 coarser non-adjacent boxes with 1D separable Lagrange upsampling.

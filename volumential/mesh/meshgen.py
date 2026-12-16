@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: MIT
-"""Box mesh generation on top of the boxtree tree-of-boxes interface."""
+"""Box mesh generation and box/particle layout validation.
+
+Combines uniform/adaptive box-tree mesh generation on top of :mod:`boxtree` with
+the box-local particle layout validation helpers assumed by near-field table
+evaluation.
+"""
+
+from __future__ import annotations
 
 import logging
 
 import numpy as np
 import pyopencl as cl
+import pyopencl.array
 from boxtree import (  # noqa: F401
     make_tree_of_boxes_root,
     refine_and_coarsen_tree_of_boxes,
@@ -13,9 +21,17 @@ from boxtree import (  # noqa: F401
 from modepy import LegendreGaussQuadrature
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential.tree_interactive_build import BoxTree, QuadratureOnBoxTree
+from volumential._runtime.device import _array_layout_cache_token  # noqa: F401
+from volumential.mesh.tree import (
+    BoxTree,
+    QuadratureOnBoxTree,
+    build_particle_tree_from_box_tree,
+)
 
 logger = logging.getLogger(__name__)
+
+
+# {{{ Box mesh generators
 
 
 class MeshGenBase:
@@ -236,7 +252,6 @@ def build_geometry_info(
 
     from boxtree.array_context import PyOpenCLArrayContext
     from boxtree.traversal import FMMTraversalBuilder
-    from volumential.tree_interactive_build import build_particle_tree_from_box_tree
 
     actx = PyOpenCLArrayContext(queue)
     tree = build_particle_tree_from_box_tree(
@@ -244,3 +259,113 @@ def build_geometry_info(
     )
     trav, _ = FMMTraversalBuilder(actx)(actx, tree)
     return q_points, q_weights, tree, trav
+
+
+# }}}
+
+
+# {{{ Box/particle layout validation for near-field tables
+
+
+def _compute_box_local_ids(queue, tree, n_q_points: int) -> cl.array.Array:
+    """Index of each particle within its own box, in tree particle order."""
+    if not getattr(tree, "sources_are_targets", False):
+        raise ValueError(
+            "table-based near-field evaluation requires sources and targets "
+            "to coincide (tree.sources_are_targets=True)"
+        )
+
+    n_particles = tree.ntargets
+    if n_particles % n_q_points != 0:
+        raise ValueError("particle count is not divisible by box-local quadrature size")
+
+    user_local_ids = np.tile(
+        np.arange(n_q_points, dtype=np.int32),
+        n_particles // n_q_points,
+    )
+    sorted_target_ids = tree.sorted_target_ids.get(queue)
+    return cl.array.to_device(queue, user_local_ids[sorted_target_ids])
+
+
+def _validate_table_box_particle_layout(
+    queue,
+    tree,
+    target_boxes,
+    source_boxes,
+    n_q_points: int,
+) -> None:
+    """Raise unless every active box holds exactly *n_q_points* particles."""
+    box_counts = tree.box_target_counts_nonchild.get(queue)
+
+    if hasattr(target_boxes, "get"):
+        target_box_ids = target_boxes.get(queue)
+    else:
+        target_box_ids = np.asarray(target_boxes)
+
+    if hasattr(source_boxes, "get"):
+        source_box_ids = source_boxes.get(queue)
+    else:
+        source_box_ids = np.asarray(source_boxes)
+
+    target_counts = box_counts[target_box_ids]
+    source_counts = box_counts[source_box_ids]
+
+    target_ok = np.all(target_counts == n_q_points)
+    source_ok = np.all(source_counts == n_q_points)
+    if target_ok and source_ok:
+        return
+
+    bad_target = np.unique(target_counts[target_counts != n_q_points])
+    bad_source = np.unique(source_counts[source_counts != n_q_points])
+
+    raise ValueError(
+        "table-based near-field evaluation requires exactly "
+        f"{n_q_points} quadrature points per active source/target box; "
+        f"found target counts {bad_target.tolist()} and source counts "
+        f"{bad_source.tolist()}. Build the particle tree from the mesh box-tree "
+        "(build_particle_tree_from_box_tree) to preserve per-cell quadrature layout."
+    )
+
+
+def _validate_table_box_particle_layout_cached(
+    queue,
+    tree,
+    target_boxes,
+    source_boxes,
+    n_q_points: int,
+    validation_cache: set | None,
+) -> None:
+    """Validate the box layout once per distinct ``(boxes, n_q_points)`` triple.
+
+    *validation_cache* is a mutable set owned by the caller; pass ``None`` to
+    validate unconditionally.
+    """
+    if validation_cache is None:
+        _validate_table_box_particle_layout(
+            queue,
+            tree,
+            target_boxes,
+            source_boxes,
+            n_q_points,
+        )
+        return
+
+    cache_key = (
+        _array_layout_cache_token(target_boxes),
+        _array_layout_cache_token(source_boxes),
+        int(n_q_points),
+    )
+    if cache_key in validation_cache:
+        return
+
+    _validate_table_box_particle_layout(
+        queue,
+        tree,
+        target_boxes,
+        source_boxes,
+        n_q_points,
+    )
+    validation_cache.add(cache_key)
+
+
+# }}}

@@ -277,7 +277,7 @@ def main():
 
     # {{{ generate quad points
 
-    import volumential.meshgen as mg
+    import volumential.mesh.meshgen as mg
 
     mesh = mg.MeshGen2D(q_order, n_levels, a, b, queue=queue)
     mesh.print_info()
@@ -327,8 +327,8 @@ def main():
 
     # {{{ build near field potential table
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
-    from volumential.table_manager import NearFieldInteractionTableManager
+    from volumential.tables.table import DuffyBuildConfig
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
     tm = NearFieldInteractionTableManager(
         table_filename, root_extent=root_table_source_extent, queue=queue

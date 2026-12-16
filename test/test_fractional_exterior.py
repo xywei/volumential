@@ -4,8 +4,8 @@ from math import gamma, pi
 import numpy as np
 import pytest
 
-from volumential.fractional import FractionalLaplacianExterior
-from volumential.nearfield_potential_table import NearFieldInteractionTable
+from volumential.kernels.free_space import FractionalLaplacianExterior
+from volumential.tables.table import NearFieldInteractionTable
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
@@ -47,7 +47,7 @@ def test_list1_adds_expected_exterior_to_constant_density():
     from _opencl_test_utils import create_table_build_queue_or_skip
     from pyopencl.array import to_device, zeros
 
-    from volumential.wranglers.list1_gemm import (
+    from volumential.tables.list1 import (
         GroupedOrbitMatrices,
         build_list1_loopy_plan,
         execute_list1_loopy,

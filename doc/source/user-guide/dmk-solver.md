@@ -83,7 +83,7 @@ run on the OpenCL device using compiled {mod}`loopy` kernels from
   fallback for mixed/sparse adaptive levels) supporting scalar (`1x1`),
   Stokes (`2x2`/`3x3`), and Maxwell (`3x3`) symbols.
 - **Volume-integral List 1**: fused canonical-orbit kernel via
-  {func}`~volumential.wranglers.list1_gemm.execute_list1_loopy`, or table-free
+  {func}`~volumential.tables.list1.execute_list1_loopy`, or table-free
   Box-DMK Sum-of-Gaussians sweeps and Laplacian tail correction via
   {func}`~volumential.dmk.loopy_kernels.box_dmk_directional_sog`,
   {func}`~volumential.dmk.loopy_kernels.box_dmk_csr_sog`, and
@@ -123,7 +123,7 @@ from volumential.dmk import (
     StokesDMKKernel,
     select_dmk_parameters,
 )
-from volumential.meshgen import MeshGen3D, build_geometry_info
+from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
 
 ctx = cl.create_some_context(interactive=False)
 queue = cl.CommandQueue(ctx)
@@ -158,7 +158,7 @@ Switching kernels in this 3D example:
 For a volume potential $u(\mathbf{x}) = \int_\Omega G(\mathbf{x}-\mathbf{y}) f(\mathbf{y})\,d\mathbf{y}$
 on a Volumential mesh, {class}`~volumential.dmk.volume_list1.VolumeDMKList1Evaluator` and
 {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` bridge Volumential's existing
-symmetry-reduced {class}`~volumential.nearfield_potential_table.NearFieldInteractionTable`
+symmetry-reduced {class}`~volumential.tables.table.NearFieldInteractionTable`
 tables (single-table Laplace, per-level Duffy tables, or windowed RKE tables)
 directly into `DMKBoxTreeSolver`:
 
@@ -166,8 +166,8 @@ directly into `DMKBoxTreeSolver`:
 import numpy as np
 import pyopencl as cl
 from volumential.dmk import LaplaceDMKKernel, make_volume_dmk_solver
-from volumential.meshgen import MeshGen2D, build_geometry_info
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.mesh.meshgen import MeshGen2D, build_geometry_info
+from volumential.tables.cache import NearFieldInteractionTableManager
 
 ctx = cl.create_some_context(interactive=False)
 queue = cl.CommandQueue(ctx)
@@ -224,7 +224,7 @@ table completely:
 import numpy as np
 import pyopencl as cl
 from volumential.dmk import LaplaceDMKKernel, make_box_dmk_solver
-from volumential.meshgen import MeshGen3D, build_geometry_info
+from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
 
 ctx = cl.create_some_context(interactive=False)
 queue = cl.CommandQueue(ctx)

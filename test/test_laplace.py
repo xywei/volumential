@@ -63,7 +63,7 @@ def direct_quad(source_func, target_point):
         dy = target_point[1] - y
         return source_func(x, y) * (-0.25 * np.log(dx**2 + dy**2) / np.pi)
 
-    import volumential.singular_integral_2d as squad
+    import volumential.tables.duffy as squad
 
     integral, _error = squad.box_quad(
         func=integrand, a=0, b=1, c=0, d=1, singular_point=target_point

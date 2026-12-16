@@ -11,7 +11,7 @@ from sumpy.kernel import (
     YukawaKernel,
 )
 
-import volumential.nearfield_potential_table as npt
+import volumential.tables.table as npt
 
 try:
     from _duffy_test_utils import (

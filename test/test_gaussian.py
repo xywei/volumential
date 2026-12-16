@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from volumential.gaussian import (
+from volumential.kernels.gaussian import (
     GaussianComponent,
     GaussianMixture,
     dmk_gaussian_split_sigma,

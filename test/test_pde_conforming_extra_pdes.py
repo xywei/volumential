@@ -14,9 +14,9 @@ import sumpy.kernel as sk
 from numpy.polynomial.chebyshev import chebvander
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
-from volumential.nearfield_potential_table import DuffyBuildConfig
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+from volumential.tables.table import DuffyBuildConfig
+from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 from volumential.wranglers import (
     FPNDSumpyExpansionWrangler,

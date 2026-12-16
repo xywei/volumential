@@ -14,10 +14,10 @@ Two backends provide the far field:
   Laplace and Helmholtz but considerably faster.
 
 The remaining modules are the pieces both backends share: the table-driven
-List 1 dispatch (:mod:`~volumential.wranglers.list1_dispatch`), near-field
-table marshalling (:mod:`~volumential.wranglers.table_data`), the symmetry-orbit
+List 1 dispatch (:mod:`~volumential.tables.list1`), near-field
+table marshalling (:mod:`~volumential.tables.table`), the symmetry-orbit
 reconstruction used to keep reduced tables small
-(:mod:`~volumential.wranglers.arithmetic_orbits`), the upsampled List 4 sources of
+(:mod:`~volumential.tables.orbits`), the upsampled List 4 sources of
 the far field (:mod:`~volumential.wranglers.list4_upsampling`), and assorted
 device-array, kernel-introspection and layout-validation helpers.
 """
@@ -29,7 +29,6 @@ from volumential._runtime.device import (
 )
 from volumential.wranglers.flatiron_fmm import (
     FlatironFMMVolumeSolver,
-    FusedPointQuadList1Correction,
     make_bhfmm2d_scalar_adapter,
     make_finufft_smooth_backend,
     make_flatiron_fmm_solver,
@@ -41,7 +40,8 @@ from volumential.wranglers.fmmlib_backend import (
 from volumential.wranglers.fmmlib_batched import FMMLibBatchedStagesMixin
 from volumential.wranglers.fmmlib_pde_conforming import FMMLibPDEConformingEngine
 from volumential.wranglers.list4_upsampling import List4UpsamplingMixin
-from volumential.wranglers.nearfield_cache import NearFieldPayloadCacheMixin
+from volumential.tables.list1 import FusedPointQuadList1Correction
+from volumential.tables.table import NearFieldPayloadCacheMixin
 from volumential.wranglers.pde_conforming import (
     PDEConformingBoxcodeEngine,
     PDEConformingConfig,

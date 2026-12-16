@@ -1,7 +1,7 @@
 # ORBIT canonicalization
 
-*Implemented in {mod}`volumential.orbit_arithmetic`, which holds the only host
-copy of the arithmetic index maps; {mod}`volumential.wranglers.arithmetic_orbits`
+*Implemented in {mod}`volumential.tables.orbits`, which holds the only host
+copy of the arithmetic index maps; {mod}`volumential.tables.orbits`
 builds the List 1 reconstruction metadata from them. The storage format and the
 runtime consumers (CPU tiled GEMM and GPU CSR) are documented in
 {doc}`../user-guide/nearfield_symmetry`; this page is about why the scheme has
@@ -26,7 +26,7 @@ kernel and the box geometry share symmetries. Reflecting a case vector across
 an axis, or permuting two axes, maps one entry onto another entry of the same
 table up to a sign.
 
-{mod}`volumential.orbit_arithmetic` determines which operations are available:
+{mod}`volumential.tables.orbits` determines which operations are available:
 they depend on the dimension and on the symmetry properties of the kernel, so a
 scalar Laplace table in 3D admits the full hyperoctahedral group while an
 axis-differentiated kernel admits only the subgroup that preserves the
@@ -44,7 +44,7 @@ Its cost is the map itself. It is $O(n_{\rm cases} q^{2d})$ integers that have
 to be built at construction time and, in the naive online scheme, *shipped to
 the device* so the List 1 kernel can dereference it per interaction.
 
-**Arithmetic.** {mod}`volumential.orbit_arithmetic` derives, per interaction
+**Arithmetic.** {mod}`volumential.tables.orbits` derives, per interaction
 case and from the case vector alone, an axis permutation, an axis sign pattern
 and an axis grouping. Given those, the canonical address of an entry is an
 integer computation on the mode digits — the same computation on the host and
@@ -94,13 +94,13 @@ Loopty evaluation path:
 - **Canonical-orbit Loopty CSR (`list1_gemm`)**: unpacks each distinct canonical
   orbit once into a compact $q^d \times q^d$ device matrix and executes
   target-centric CSR accumulation in checked Loopty kernels for both CPU and
-  GPU ({mod}`volumential.wranglers.list1_gemm`).
+  GPU ({mod}`volumential.tables.list1`).
 
 ## Where to look
 
 - Storage format, reconstruction modes and GPU scheduling:
   {doc}`../user-guide/nearfield_symmetry`.
-- Case enumeration: {mod}`volumential.list1_gallery`.
-- Symmetry and arithmetic addressing: {mod}`volumential.orbit_arithmetic`.
+- Case enumeration: {mod}`volumential.tables.orbits`.
+- Symmetry and arithmetic addressing: {mod}`volumential.tables.orbits`.
 - What a measurement of the symmetry-reduction counts has to record:
   {doc}`../benchmarks/index`.

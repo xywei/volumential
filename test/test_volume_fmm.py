@@ -14,8 +14,9 @@ import pyopencl.array
 import pytest
 from pytools.obj_array import new_1d as obj_array_1d
 
-import volumential.meshgen as mg
+import volumential.mesh.meshgen as mg
 from volumential import volume_fmm
+from volumential.mesh import interpolation as mesh_interp
 from volumential.expansion_wrangler_interface import ExpansionWranglerInterface
 
 try:
@@ -169,9 +170,9 @@ def _make_sumpy_wrangler(
 
 
 def test_barycentric_weights_and_interp_matrix():
-    from volumential import lagrange
+    from volumential.mesh import lagrange
 
-    nodes, weights = volume_fmm.compute_barycentric_lagrange_params(16)
+    nodes, weights = mesh_interp.compute_barycentric_lagrange_params(16)
     np.testing.assert_allclose(weights, lagrange.barycentric_lagrange_weights(nodes), rtol=0, atol=0)
     expected = np.zeros(16)
     expected[7] = 1.0
@@ -189,23 +190,23 @@ def test_interpolation_target_coverage_guards(monkeypatch):
         raise AssertionError("cl.array.min should not be called")
 
     monkeypatch.setattr(cl.array, "min", _fail_min)
-    volume_fmm._ensure_interpolation_target_coverage(_FakeArray([1, 2, 3]), queue=None)
-    volume_fmm._ensure_interpolation_target_coverage(np.array([1, 1, 3], dtype=np.int32), queue=None)
-    volume_fmm._ensure_interpolation_target_coverage(np.array([], dtype=np.int32), queue=None)
+    mesh_interp._ensure_interpolation_target_coverage(_FakeArray([1, 2, 3]), queue=None)
+    mesh_interp._ensure_interpolation_target_coverage(np.array([1, 1, 3], dtype=np.int32), queue=None)
+    mesh_interp._ensure_interpolation_target_coverage(np.array([], dtype=np.int32), queue=None)
 
     class _EmptyNoGet:
         size = 0
         def with_queue(self, queue): return self
         def get(self, queue=None): raise AssertionError("unexpected host copy")
 
-    volume_fmm._ensure_interpolation_target_coverage(_EmptyNoGet(), queue=None)
+    mesh_interp._ensure_interpolation_target_coverage(_EmptyNoGet(), queue=None)
 
     with pytest.raises(ValueError, match=r"2 targets missed by interpolation lookup"):
-        volume_fmm._ensure_interpolation_target_coverage(_FakeArray([1, 0, -1, 4]), queue=None)
+        mesh_interp._ensure_interpolation_target_coverage(_FakeArray([1, 0, -1, 4]), queue=None)
 
 
 def test_validate_table_box_particle_layout_and_cache(monkeypatch):
-    import volumential.wranglers.box_layout as wmod
+    import volumential.mesh.meshgen as wmod
 
     good_tree = SimpleNamespace(box_target_counts_nonchild=_FakeArray([16, 0, 16, 16]))
     wmod._validate_table_box_particle_layout(
@@ -245,7 +246,7 @@ def test_normalize_source_fields_rejects_point_major_and_legacy_interp_args():
     with pytest.raises(ValueError, match="point-major shape"):
         volume_fmm._normalize_source_fields(np.arange(12.0).reshape(4, 3), np.float64, expected_length=4, field_name="src_weights")
     with pytest.raises(TypeError, match="legacy interpolation arguments"):
-        volume_fmm.interpolate_volume_potential(
+        mesh_interp.interpolate_volume_potential(
             target_points=[np.array([0.0])], traversal=None, wrangler=None,
             potential=np.array([0.0]), dim=1, tree=SimpleNamespace(coord_dtype=np.float64),
             queue=None, q_order=1, dtype=np.float64, use_numpy_interpolation=True,
@@ -254,17 +255,17 @@ def test_normalize_source_fields_rejects_point_major_and_legacy_interp_args():
 
 def test_interpolation_lookup_tol_and_box_mode_to_source_ids(monkeypatch):
     t64 = SimpleNamespace(coord_dtype=np.float64, root_extent=1.0, nlevels=1)
-    assert volume_fmm._compute_interpolation_lookup_tol(t64, 1e-12) == pytest.approx(1e-12)
-    t32 = SimpleNamespace(coord_dtype=np.float32, root_extent=1e8, nlevels=20)
-    assert volume_fmm._compute_interpolation_lookup_tol(t32, 1e-12) == pytest.approx(
+    assert mesh_interp._compute_interpolation_lookup_tol(t64, 1e-12) == pytest.approx(1e-12)
+    t32 = SimpleNamespace(coord_dtype=np.float32, root_extent=1.0e8, nlevels=20)
+    assert mesh_interp._compute_interpolation_lookup_tol(t32, 1e-12) == pytest.approx(
         min(64.0 * np.finfo(np.float32).eps * 1e8, 0.25 * (1e8 / (1 << 19)))
     )
     t_no_lev = SimpleNamespace(coord_dtype=np.float64, root_extent=2.0)
-    assert volume_fmm._compute_interpolation_lookup_tol(t_no_lev, 1e-12) == pytest.approx(
+    assert mesh_interp._compute_interpolation_lookup_tol(t_no_lev, 1e-12) == pytest.approx(
         max(1e-12, 64.0 * np.finfo(np.float64).eps * 2.0)
     )
 
-    monkeypatch.setattr(volume_fmm.cl.array, "to_device", lambda q, ary: ary)
+    monkeypatch.setattr(mesh_interp.cl.array, "to_device", lambda q, ary: ary)
 
     def _make_1box_tree(sx, sy, dtype):
         srcs = np.empty(2, dtype=object)
@@ -278,12 +279,12 @@ def test_interpolation_lookup_tol_and_box_mode_to_source_ids(monkeypatch):
 
     trav = SimpleNamespace(target_boxes=_FakeArray([0]))
     with pytest.raises(ValueError, match="could not build mode-to-source ids"):
-        volume_fmm._build_box_mode_to_source_ids(
+        mesh_interp._build_box_mode_to_source_ids(
             _make_1box_tree([0.0, 0.0, 1.0, 0.9], [0.0, 1.0, 0.0, 1.0], np.float64),
             trav, 2, np.array([0.0, 1.0], dtype=np.float64), queue=None,
         )
     d = np.float32(5e-7)
-    m2s = volume_fmm._build_box_mode_to_source_ids(
+    m2s = mesh_interp._build_box_mode_to_source_ids(
         _make_1box_tree([d, d, 1 - d, 1 - d], [d, 1 - d, d, 1 - d], np.float32),
         trav, 2, np.array([0.0, 1.0], dtype=np.float32), queue=None,
     )
@@ -388,7 +389,7 @@ def test_treebuilder_targets_none_sets_sources_are_targets(fp64_queue):
 def test_list1_scaling_policies_and_source_kernel_derivation():
     from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative, HelmholtzKernel, LaplaceKernel
 
-    from volumential.wranglers.kernel_symmetry import (
+    from volumential.kernels.symmetry import (
         _derive_source_kernels_from_target_kernels,
         get_kernel_scaling_policy,
     )
@@ -646,7 +647,7 @@ def test_volume_fmm_laplace_adaptive(fp64_queue, shared_table_cache):
 
     nodes = np.ascontiguousarray(mesh.get_q_points().T)
     _, qwts, _, trav = mg.build_geometry_info(ctx, queue, 2, q_order, mesh, bbox=np.array([[-1.0, 1.0]] * 2))
-    from volumential.nearfield_potential_table import DuffyBuildConfig
+    from volumential.tables.table import DuffyBuildConfig
 
     tbl = shared_table_cache(
         2, "Laplace", q_order, queue=queue,
@@ -686,7 +687,7 @@ def test_volume_fmm_laplace_graded_tree_matches_exact_solution(
     assert sum(len(_to_host(lev.lists, queue)) for lev in trav.from_sep_smaller_by_level) > 0
     assert len(_to_host(trav.from_sep_bigger_lists, queue)) > 0
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
+    from volumential.tables.table import DuffyBuildConfig
 
     tbl = shared_table_cache(
         2, "Laplace", q_order, queue=queue,
@@ -744,7 +745,7 @@ def test_volume_fmm_far_field_matches_direct_sum_with_leaf_colleagues(fp64_queue
         dist = np.sqrt(np.sum((nodes[:, tmask, None] - nodes[:, None, smask]) ** 2, axis=0))
         far_direct[tmask] = (-np.log(dist) / (2 * np.pi)) @ wcharges[smask]
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
+    from volumential.tables.table import DuffyBuildConfig
 
     tbl = shared_table_cache(
         2, "Laplace", q_order, queue=queue,
@@ -788,7 +789,7 @@ def test_volume_fmm_calculus_patch_matches_source_density(fp64_queue, shared_tab
     ptgts = obj_array_1d([cl.array.to_device(queue, np.ascontiguousarray(c)) for c in (patch.x, patch.y)])
     rho_fn = lambda x, y: np.exp(0.3 * x - 0.2 * y) * np.cos(0.8 * x + 0.6 * y)  # noqa: E731
     src = cl.array.to_device(queue, np.ascontiguousarray(rho_fn(nodes[0].get(queue), nodes[1].get(queue))))
-    from volumential.nearfield_potential_table import DuffyBuildConfig
+    from volumential.tables.table import DuffyBuildConfig
 
     tbl = shared_table_cache(
         2, "Laplace", q_order, queue=queue,
@@ -796,7 +797,7 @@ def test_volume_fmm_calculus_patch_matches_source_density(fp64_queue, shared_tab
     )
     wr = _make_sumpy_wrangler(ctx, queue, traversal, tbl, base_knl=LaplaceKernel(2), q_order=q_order, fmm_order=15, exclude_self=False)
     (u_src,) = volume_fmm.drive_volume_fmm(traversal, wr, src * weights, src)
-    u_patch = volume_fmm.interpolate_volume_potential(ptgts, traversal, wr, u_src).get(queue)
+    u_patch = mesh_interp.interpolate_volume_potential(ptgts, traversal, wr, u_src).get(queue)
     rho_patch = rho_fn(patch.x, patch.y)
     assert float(np.linalg.norm(-patch.laplace(u_patch) - rho_patch) / np.linalg.norm(rho_patch)) < 5e-4
 
@@ -893,7 +894,7 @@ def _run_3d_case(
 def _get_helmholtz_3d_tables(shared_table_cache, queue, q_order, wave_number, max_level):
     from sumpy.kernel import HelmholtzKernel
 
-    from volumential.nearfield_potential_table import DuffyBuildConfig
+    from volumential.tables.table import DuffyBuildConfig
 
     reg_q, rad_q = (6, 21) if q_order <= 2 else (8, 31)
     cfg = DuffyBuildConfig(regular_quad_order=reg_q, radial_quad_order=rad_q)
@@ -936,10 +937,10 @@ def test_volume_fmm_split_tree_auto_interpolation_matches_manual_backends(fp64_q
         reorder_potentials=False, auto_interpolate_targets=False,
     )
     kw = {"potential_in_tree_order": True, "use_mode_to_source_ids": True}
-    p_def = volume_fmm.interpolate_volume_potential(trav.tree.targets, trav, wr, src_pot_tree, **kw)
+    p_def = mesh_interp.interpolate_volume_potential(trav.tree.targets, trav, wr, src_pot_tree, **kw)
     actx = PyOpenCLArrayContext(fp64_queue)
     aq, _ = AreaQueryBuilder(actx)(actx, trav.tree, trav.tree.targets, cl.array.to_device(fp64_queue, np.full(trav.tree.ntargets, 1e-12, dtype=trav.tree.coord_dtype)))
-    p_pre = volume_fmm.interpolate_volume_potential(
+    p_pre = mesh_interp.interpolate_volume_potential(
         trav.tree.targets, trav, wr, src_pot_tree,
         leaves_near_ball_starts=aq.leaves_near_ball_starts, leaves_near_ball_lists=aq.leaves_near_ball_lists, **kw,
     )
@@ -969,8 +970,8 @@ def test_volume_fmm_3d_gaussian_and_calculus_patch_convergence(fp64_queue, share
     ptgts = obj_array_1d([cl.array.to_device(fp64_queue, np.ascontiguousarray(c)) for c in (patch.x, patch.y, patch.z)])
     r2 = patch.x**2 + patch.y**2 + patch.z**2
     rho_p = (120.0 - 1600.0 * r2) * np.exp(-20.0 * r2)
-    res_c = float(np.linalg.norm(-patch.laplace(volume_fmm.interpolate_volume_potential(ptgts, c20["traversal"], c20["wrangler"], c20["potentials"]).get(fp64_queue)) - rho_p) / np.linalg.norm(rho_p))
-    res_f = float(np.linalg.norm(-patch.laplace(volume_fmm.interpolate_volume_potential(ptgts, f20["traversal"], f20["wrangler"], f20["potentials"]).get(fp64_queue)) - rho_p) / np.linalg.norm(rho_p))
+    res_c = float(np.linalg.norm(-patch.laplace(mesh_interp.interpolate_volume_potential(ptgts, c20["traversal"], c20["wrangler"], c20["potentials"]).get(fp64_queue)) - rho_p) / np.linalg.norm(rho_p))
+    res_f = float(np.linalg.norm(-patch.laplace(mesh_interp.interpolate_volume_potential(ptgts, f20["traversal"], f20["wrangler"], f20["potentials"]).get(fp64_queue)) - rho_p) / np.linalg.norm(rho_p))
     assert res_f < 0.7 * res_c and res_f < 0.2
 
 
@@ -984,7 +985,7 @@ def test_volume_fmm_3d_helmholtz_pde_residual_and_multilevel(fp64_queue, shared_
     rho_p = _helmholtz_profile_3d(patch.x, patch.y, patch.z)
 
     def _rel_res(case):
-        u_p = volume_fmm.interpolate_volume_potential(ptgts, case["traversal"], case["wrangler"], case["potentials"]).get(fp64_queue)
+        u_p = mesh_interp.interpolate_volume_potential(ptgts, case["traversal"], case["wrangler"], case["potentials"]).get(fp64_queue)
         return float(np.linalg.norm(-patch.laplace(u_p) - k_val**2 * u_p - rho_p) / np.linalg.norm(rho_p))
 
     t_q2 = _get_helmholtz_3d_tables(shared_table_cache, fp64_queue, 2, k_val, 3)
@@ -1032,8 +1033,8 @@ def test_volume_fmm_3d_laplace_derivative_invariants(fp64_queue, shared_table_ca
     c_du = _run_3d_case(fp64_queue, t_dx, q_order=q_order, nlevels=nlevels, fmm_order=12, out_knl=AxisTargetDerivative(0, base), alpha=80.0)
     patch = CalculusPatch(center=[0.03, 0.05, 0.07], h=0.12, order=5)
     ptgts = obj_array_1d([cl.array.to_device(fp64_queue, np.ascontiguousarray(c)) for c in (patch.x, patch.y, patch.z)])
-    u_p = volume_fmm.interpolate_volume_potential(ptgts, c_u["traversal"], c_u["wrangler"], c_u["potentials"]).get(fp64_queue)
-    du_p = volume_fmm.interpolate_volume_potential(ptgts, c_du["traversal"], c_du["wrangler"], c_du["potentials"]).get(fp64_queue)
+    u_p = mesh_interp.interpolate_volume_potential(ptgts, c_u["traversal"], c_u["wrangler"], c_u["potentials"]).get(fp64_queue)
+    du_p = mesh_interp.interpolate_volume_potential(ptgts, c_du["traversal"], c_du["wrangler"], c_du["potentials"]).get(fp64_queue)
     fd_dx = patch.dx(u_p)
     rel_match = float(np.linalg.norm(du_p - fd_dx) / max(1.0, float(np.linalg.norm(fd_dx))))
     rel_opp = float(np.linalg.norm(du_p + fd_dx) / max(1.0, float(np.linalg.norm(fd_dx))))

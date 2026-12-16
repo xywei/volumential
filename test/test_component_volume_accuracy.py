@@ -9,12 +9,12 @@ from sumpy.expansion import DefaultExpansionFactory
 
 from _opencl_test_utils import create_table_build_queue_or_skip
 from test_component_validation_matrix import CASES, cube_rule, kernel_and_reference
-from volumential import meshgen as mg
+from volumential.mesh import meshgen as mg
 from volumential.wranglers import (
     FPNDExpansionWrangler,
     FPNDTreeIndependentDataForWrangler,
 )
-from volumential.table_manager import NearFieldInteractionTableManager
+from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.volume_fmm import drive_volume_fmm
 
 
@@ -39,7 +39,7 @@ def _volume_error(queue, manager, dim, kernel, closed, level, *, fractional):
     probes = np.all(coords > 0, axis=0)
     assert np.count_nonzero(field) == (2 ** (level - 2)) ** dim
     if fractional:
-        from volumential.fractional import fractional_cell_constant_table
+        from volumential.tables.table import fractional_cell_constant_table
 
         table = fractional_cell_constant_table(dim, 0.5, tree.root_extent / 2**level)
         kernel = table.integral_knl
@@ -124,7 +124,7 @@ def test_volume_refinement(tmp_path, family, dim, record_property):
             return constant / radius ** (dim + 1)
     elif family == "cahn-hilliard":
         from scipy.special import k0
-        from volumential.table_manager import CahnHilliardKernel
+        from volumential.kernels.free_space import CahnHilliardKernel
 
         kernel = CahnHilliardKernel(2, 5.0, 4.0)
 
