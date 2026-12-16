@@ -560,7 +560,7 @@ def boxtree_to_bdmk_tree(
 class BDMKResult:
     """Structured output returned by :meth:`FlatironBoxDMKSolver.evaluate_full`."""
 
-    #: Volume potential at leaf quadrature nodes: ``(n_pts,)`` or ``(nd, n_pts)``.
+    #: Volume potential at leaf nodes with shape ``(n_pts,)`` or ``(nd, n_pts)``.
     pot: np.ndarray | cla.Array
     #: Optional potential gradient at leaf nodes (``ifpgh >= 2``).
     grad: np.ndarray | cla.Array | None = None
