@@ -162,19 +162,19 @@ def test_cli_overrides(monkeypatch):
             "--incident-angle-degrees",
             "17.5",
             "--fmm-backend",
-            "sumpy",
+            "fmmlib",
         ],
     )
     config = _config_from_arguments(_parse_arguments())
     assert config.smoke is True
     assert config.incident_angle_degrees == 17.5
-    assert config.fmm_backend == "sumpy"
+    assert config.fmm_backend == "fmmlib"
 
 
-def test_smoke_run_end_to_end(tmp_path):
+def test_smoke_run_end_to_end(tmp_path, fp64_queue):
     """Run the modernized smoke solve end-to-end and check written artifacts."""
     config = _default_config(smoke=True)
-    metadata = _EXAMPLE.run(config, tmp_path)
+    metadata = _EXAMPLE.run(config, tmp_path, queue=fp64_queue)
     assert metadata["gmres"]["success"] is True
     assert metadata["gmres"]["relative_true_residual"] < 5.0e-5
     assert (tmp_path / "fields.npz").is_file()

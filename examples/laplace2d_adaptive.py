@@ -324,7 +324,9 @@ def main() -> None:
         q_order, n_levels, m_order = 9, 5, 20
 
     table_filename = (
-        "nft_laplace2d_smoke.sqlite" if smoke_mode else "nft_laplace2d.sqlite"
+        "nft_laplace2d_unit_smoke.sqlite"
+        if smoke_mode
+        else "nft_laplace2d_unit.sqlite"
     )
     print("Using table cache:", table_filename)
 

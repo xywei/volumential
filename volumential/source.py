@@ -23,6 +23,7 @@ import math
 import os
 import tempfile
 import warnings
+import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, override
@@ -47,7 +48,12 @@ from pytential.source import LayerPotentialSourceBase, evaluate_kernel_arguments
 from pytential.symbolic.mappers import IdentityMapper
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential._runtime.device import create_fp64_context, to_device, to_host
+from volumential._runtime.device import (
+    create_fp64_context,
+    device_supports_fp64,
+    to_device,
+    to_host,
+)
 from volumential.mesh.interpolation import (
     _compute_interpolation_lookup_tol,
     interpolate_volume_potential,
@@ -102,14 +108,18 @@ def create_array_context(
     fp64 OpenCL device.
 
     When *queue* is ``None``, creates an fp64 OpenCL context via
-    ``volumential.create_fp64_context`` and opens a command queue on it
-    (with :attr:`pyopencl.command_queue_properties.PROFILING_ENABLE` when
-    *profiling* is ``True``).
+    ``volumential.create_fp64_context`` (honoring ``PYOPENCL_CTX``) and opens
+    a command queue on it (with
+    :attr:`pyopencl.command_queue_properties.PROFILING_ENABLE` when
+    *profiling* is ``True``).  When an explicit *queue* is provided, its
+    device is validated for fp64 support (raising :exc:`RuntimeError` if
+    unsupported).
 
     Parameters
     ----------
     queue:
-        Optional existing :class:`pyopencl.CommandQueue`.
+        Optional existing :class:`pyopencl.CommandQueue` on an fp64-capable
+        OpenCL device.
     profiling:
         If ``True``, enable OpenCL command-queue profiling.  Raises
         :exc:`ValueError` if an explicit *queue* is passed without
@@ -128,13 +138,20 @@ def create_array_context(
         ctx = create_fp64_context()
         props = cl.command_queue_properties.PROFILING_ENABLE if profiling else 0
         queue = cl.CommandQueue(ctx, properties=props)
-    elif profiling and not (
-        queue.properties & cl.command_queue_properties.PROFILING_ENABLE
-    ):
-        raise ValueError(
-            "profiling=True requires a command queue created with "
-            "pyopencl.command_queue_properties.PROFILING_ENABLE"
-        )
+    else:
+        if not device_supports_fp64(queue.device):
+            dev_name = getattr(queue.device, "name", repr(queue.device))
+            raise RuntimeError(
+                "create_array_context requires an fp64-capable OpenCL device, "
+                f"but queue device {dev_name!r} does not support cl_khr_fp64."
+            )
+        if profiling and not (
+            queue.properties & cl.command_queue_properties.PROFILING_ENABLE
+        ):
+            raise ValueError(
+                "profiling=True requires a command queue created with "
+                "pyopencl.command_queue_properties.PROFILING_ENABLE"
+            )
     return PytentialPyOpenCLArrayContext(queue)
 
 
@@ -731,6 +748,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         _discr: Discretization | None = None,
         _dof_to_boxtree: np.ndarray | None = None,
         _boxtree_to_dof: np.ndarray | None = None,
+        _snapshot_boxtree: bool = True,
     ) -> None:
         if backend not in _SUPPORTED_BACKENDS:
             raise ValueError(
@@ -745,7 +763,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             raise ValueError(f"q_order must be >= 1, got {q_order}")
 
         self._actx = actx
-        self._boxtree = boxtree
+        self._boxtree = boxtree.copy() if _snapshot_boxtree else boxtree
         self._q_order = int(q_order)
         self._backend = backend
         self._fmm_order = fmm_order
@@ -776,7 +794,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
 
         if _discr is None:
             discr, dof_to_boxtree, boxtree_to_dof = (
-                _build_discretization_from_boxtree(actx, boxtree, self._q_order)
+                _build_discretization_from_boxtree(
+                    actx, self._boxtree, self._q_order
+                )
             )
         else:
             assert _dof_to_boxtree is not None and _boxtree_to_dof is not None
@@ -794,7 +814,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         quad_formula = mp.LegendreGaussQuadrature(
             self._q_order - 1, force_dim_axis=True
         )
-        self._quadrature = QuadratureOnBoxTree(boxtree, quad_formula)
+        self._quadrature = QuadratureOnBoxTree(self._boxtree, quad_formula)
         self._q_points_host = self._quadrature.get_q_points_host()
         self._q_weights_host = self._quadrature.get_q_weights_host()
         self._q_points_dev = obj_array_1d(
@@ -813,7 +833,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         self._traversal: Any = None
         self._table_cache: dict[tuple[Any, ...], Any] = {}
         self._solver_cache: dict[tuple[Any, ...], Any] = {}
-        self._target_routing_cache: dict[tuple[Any, ...], _TargetRoutingEntry] = {}
+        self._target_routing_cache: dict[
+            int, tuple[weakref.ref[Any], _TargetRoutingEntry]
+        ] = {}
 
     # {{{ Classmethod constructors
 
@@ -878,7 +900,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             root_extent=root_extent,
             root_vertex=lows,
         )
-        return cls(actx, boxtree, q_order, **kwargs)
+        return cls(actx, boxtree, q_order, _snapshot_boxtree=False, **kwargs)
 
     @classmethod
     def from_meshgen(
@@ -937,6 +959,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             _discr=discr,
             _dof_to_boxtree=dof_to_boxtree,
             _boxtree_to_dof=boxtree_to_dof,
+            _snapshot_boxtree=False,
             **kwargs,
         )
 
@@ -1118,6 +1141,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             _discr=self.density_discr,
             _dof_to_boxtree=self._dof_to_boxtree_host,
             _boxtree_to_dof=self._boxtree_to_dof_host,
+            _snapshot_boxtree=False,
         )
 
     # }}}
@@ -1338,9 +1362,19 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                     f"Missing kernel argument {param_name!r} for {family} kernel"
                 )
             param_val = scalar_args[param_name]
-            param_float = float(np.real(param_val))
+            if isinstance(param_val, (complex, np.complexfloating)):
+                if abs(param_val.imag) > 1e-14 * max(1.0, abs(param_val.real)):
+                    raise ValueError(
+                        f"Yukawa derivative table assembly requires a real "
+                        f"screening parameter {param_name}, got {param_val!r}"
+                    )
+                param_float = float(param_val.real)
+            else:
+                param_float = float(param_val)
             min_lev, max_lev = self._active_leaf_level_range()
             kernel_name = f"Yukawa-{deriv_tag}"
+            table_knl = self.table_manager.get_sumpy_kernel(dim, kernel_name)
+            table_param_name = table_knl.get_base_kernel().yukawa_lambda_name
             tables = []
             for lev in range(min_lev, max_lev + 1):
                 tbl, _ = self.table_manager.get_table(
@@ -1349,7 +1383,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                     self._q_order,
                     source_box_level=lev,
                     queue=queue,
-                    k=param_float,
+                    kernel_extra_kwargs={table_param_name: param_float},
                     **table_kwargs,
                 )
                 tables.append(tbl)
@@ -1361,20 +1395,14 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         # Kelvin, Biot-Savart, Cahn-Hilliard, arbitrary derivatives, etc.).
         from volumential.kernels.symmetry import inferred_scaling_spec
 
-        extra_table_kwargs = dict(table_kwargs)
-        reserved_keys = {
-            "dim",
-            "kernel_type",
-            "q_order",
-            "source_box_level",
-            "force_recompute",
-            "queue",
-            "sumpy_knl",
-            "build_config",
-        }
-        for arg_name, arg_val in scalar_args.items():
-            if arg_name not in reserved_keys:
-                extra_table_kwargs[arg_name] = arg_val
+        needs_complex_table = bool(getattr(knl, "is_complex_valued", False)) or any(
+            isinstance(val, (complex, np.complexfloating)) and abs(val.imag) > 0.0
+            for val in scalar_args.values()
+        )
+        table_dtype = np.result_type(
+            self.table_manager.dtype,
+            self.complex_dtype if needs_complex_table else self.real_dtype,
+        )
 
         generic_name = _generic_table_cache_name(knl, scalar_args)
         if inferred_scaling_spec(knl) is not None:
@@ -1385,7 +1413,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 sumpy_knl=knl,
                 source_box_level=0,
                 queue=queue,
-                **extra_table_kwargs,
+                dtype=table_dtype,
+                kernel_extra_kwargs=scalar_args,
+                **table_kwargs,
             )
             self._table_cache[cache_key] = tbl
             return tbl
@@ -1400,7 +1430,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 sumpy_knl=knl,
                 source_box_level=lev,
                 queue=queue,
-                **extra_table_kwargs,
+                dtype=table_dtype,
+                kernel_extra_kwargs=scalar_args,
+                **table_kwargs,
             )
             tables.append(tbl)
         result_tbl = tables[0] if len(tables) == 1 else tables
@@ -2027,12 +2059,17 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         target_or_discr: Any,
     ) -> _TargetRoutingEntry:
         """Classify non-self target points into ``in_box`` and ``out_box`` and
-        cache the ``AreaQuery`` lookup for ``in_box`` targets.
+        cache the ``AreaQuery`` lookup for immutable
+        :class:`~meshmode.discretization.Discretization` targets.
         """
-        cache_key = (target_key, id(target_or_discr))
-        cached = self._target_routing_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        is_cacheable = isinstance(target_or_discr, Discretization)
+        cache_key = id(target_or_discr)
+        if is_cacheable:
+            cached = self._target_routing_cache.get(cache_key)
+            if cached is not None:
+                cached_ref, cached_entry = cached
+                if cached_ref() is target_or_discr:
+                    return cached_entry
 
         queue = actx.queue
         tgt_coords_host = np.stack(
@@ -2043,7 +2080,19 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             axis=0,
         )
         entry = self._build_target_routing_from_coords(queue, tgt_coords_host)
-        self._target_routing_cache[cache_key] = entry
+        if is_cacheable:
+            def _evict(
+                _ref: weakref.ref[Any],
+                _k: int = cache_key,
+            ) -> None:
+                cur = self._target_routing_cache.get(_k)
+                if cur is not None and cur[0] is _ref:
+                    self._target_routing_cache.pop(_k, None)
+
+            self._target_routing_cache[cache_key] = (
+                weakref.ref(target_or_discr, _evict),
+                entry,
+            )
         return entry
 
     def _coerce_boxtree_field(
@@ -2183,20 +2232,32 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             template = actx.thaw(targets.nodes()[0]) if is_discr else None
             outputs = []
             for comp in flat_components:
+                interp_dtype = np.result_type(comp.dtype, self.real_dtype)
                 if routing.n_targets == 0:
-                    interp_dev = cla.empty(queue, 0, dtype=comp.dtype)
+                    interp_dev = cla.empty(queue, 0, dtype=interp_dtype)
                 else:
+                    if np.dtype(comp.dtype) == interp_dtype:
+                        comp_in = comp
+                    elif np.dtype(comp.dtype) == np.bool_:
+                        comp_in = cla.to_device(
+                            queue,
+                            np.ascontiguousarray(
+                                to_host(queue, comp), dtype=interp_dtype
+                            ),
+                        )
+                    else:
+                        comp_in = comp.astype(interp_dtype, queue=queue)
                     interp_dev = interpolate_volume_potential(
                         routing.in_box_coords_dev,
                         trav,
                         None,
-                        comp,
+                        comp_in,
                         potential_in_tree_order=False,
                         dim=self.ambient_dim,
                         tree=tree,
                         queue=queue,
                         q_order=self._q_order,
-                        dtype=comp.dtype,
+                        dtype=interp_dtype,
                         leaves_near_ball_starts=routing.area_starts_dev,
                         leaves_near_ball_lists=routing.area_lists_dev,
                     )

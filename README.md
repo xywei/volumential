@@ -22,9 +22,9 @@ over uniform and 2:1-balanced adaptive box trees on OpenCL CPUs and GPUs:
   quadrature and fast separable windowed RKE assembly for Helmholtz, Yukawa,
   and complex damped waves) stored in compact SQLite v5.0 caches.
 - **Broad PDE support**: Laplace, Helmholtz (real & complex), Yukawa,
-  Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell, Cahn–Hilliard,
-  RBFs, and the fractional Laplacian, plus arbitrary `sumpy` kernels via
-  `VolumePotentialSource`.
+  Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell, 2D
+  Cahn–Hilliard, RBFs, and the fractional Laplacian, plus arbitrary `sumpy`
+  kernels via `VolumePotentialSource`.
 
 ## Quick start
 
@@ -39,7 +39,7 @@ vol = VolumePotentialSource.from_box(
     actx, q_order=5, nlevels=4, bbox=((-0.5, 0.5), (-0.5, 0.5)), fmm_order=12
 )
 
-x, y = vol.density_discr.nodes()
+x, y = actx.thaw(vol.density_discr.nodes())
 r2 = x**2 + y**2
 u_exact = actx.np.exp(-160.0 * r2)
 f = -(4.0 * 160.0**2 * r2 - 4.0 * 160.0) * u_exact
@@ -67,7 +67,8 @@ is much faster on first download:
 # For contributors (full git history, skips old binary blobs until needed):
 git clone --filter=blob:none https://github.com/xywei/volumential.git
 
-# For quick local installs or CI (smallest download, HEAD only):
+# For quick local installs or CI (smallest download, HEAD only; omits older
+# commits such as 7c75ed1 used by the optional historical boxtree check):
 git clone --depth=1 https://github.com/xywei/volumential.git
 ```
 

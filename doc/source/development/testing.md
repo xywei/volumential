@@ -154,9 +154,12 @@ stops working in smoke mode is a broken example.
 
 The other maintained examples — `laplace3d.py`, `poisson3d.py`,
 `biharmonic_plate_2d.py`, `stokes_volume_2d.py`, and
-`branched_flow_helmholtz2d.py` — run in `CI Full` (which has no `pull_request`
-trigger) or locally. Nothing gates them on a pull request, so run the one you
-touched yourself.
+`branched_flow_helmholtz2d.py` — are not invoked directly by the standalone
+`Examples (Smoke)` job and run as full scripts only in `CI Full` (which has no
+`pull_request` trigger) or locally. Note that
+`test/test_branched_flow_example.py` does run a branched-flow smoke solve
+inside the default pull-request pytest suite (`Testing (Linux)`), while the
+other four have no pull-request gate, so run any of them you touch yourself.
 
 Those five smoke examples are now the whole of the `Examples (Smoke)` job. It
 used to run five benchmark drivers' smoke modes beside them; the drivers left

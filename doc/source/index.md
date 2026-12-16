@@ -78,10 +78,10 @@ symbolic {mod}`pytential` interface
   Flatiron `dmk` / `BoxDMK` bridges.
 
 Supported kernels include Laplace, Helmholtz (real and complex), Yukawa,
-Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell, Cahn–Hilliard,
-RBFs, and the fractional Laplacian (plus arbitrary `sumpy` kernels via
-`VolumePotentialSource`), with potential and derivative outputs on uniform and
-2:1-balanced adaptive trees in 2D and 3D.
+Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell, 2D
+Cahn–Hilliard, RBFs, and the fractional Laplacian (plus arbitrary `sumpy`
+kernels via `VolumePotentialSource`), with potential and derivative outputs on
+uniform and 2:1-balanced adaptive trees in 2D and 3D.
 
 ::::{grid} 1 1 2 2
 :gutter: 3

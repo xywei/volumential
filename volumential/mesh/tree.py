@@ -557,13 +557,14 @@ class BoxTree:
         if isinstance(coarsen_flags, cl.array.Array):
             coarsen_flags = coarsen_flags.get()
 
-        refine_flags = _resize_bool_flags(refine_flags, self._tree.nboxes)
-        coarsen_flags = _resize_bool_flags(coarsen_flags, self._tree.nboxes)
+        tree = self._require_tree()
+        refine_flags = _resize_bool_flags(refine_flags, tree.nboxes)
+        coarsen_flags = _resize_bool_flags(coarsen_flags, tree.nboxes)
         if np.any(refine_flags & coarsen_flags):
             raise ValueError("some boxes are simultaneously marked to refine and coarsen")
 
         if np.any(refine_flags):
-            tree_before = self._tree
+            tree_before = tree
             coarsen_parent_paths = None
             ignored_parentless = 0
             if not error_on_ignored_flags:
@@ -571,8 +572,8 @@ class BoxTree:
                     tree_before, coarsen_flags
                 )
 
-            self._tree = refine_and_coarsen_tree_of_boxes(
-                self._tree,
+            tree = refine_and_coarsen_tree_of_boxes(
+                tree,
                 refine_flags=refine_flags,
                 coarsen_flags=None,
                 error_on_ignored_flags=error_on_ignored_flags,
@@ -586,7 +587,7 @@ class BoxTree:
                         stacklevel=3,
                     )
                 coarsen_flags, ignored_paths = _coarsen_flags_from_parent_paths(
-                    self._tree, coarsen_parent_paths
+                    tree, coarsen_parent_paths
                 )
                 if ignored_paths:
                     warnings.warn(
@@ -596,9 +597,9 @@ class BoxTree:
                     )
             else:
                 coarsen_flags = _remap_bool_flags_by_box_key(
-                    coarsen_flags, tree_before, self._tree, prefer_descendant_leaf=False
+                    coarsen_flags, tree_before, tree, prefer_descendant_leaf=False
                 )
-                leaf_mask = np.all(self._tree.box_child_ids == 0, axis=0)
+                leaf_mask = np.all(tree.box_child_ids == 0, axis=0)
                 remapped_nonleaf = coarsen_flags & ~leaf_mask
                 if np.any(remapped_nonleaf):
                     msg = (
@@ -611,23 +612,23 @@ class BoxTree:
                     warnings.warn(msg, stacklevel=3)
 
         if np.any(coarsen_flags):
-            self._tree = _coarsen_tree_of_boxes_compat(
-                self._tree, coarsen_flags, error_on_ignored_flags=error_on_ignored_flags
+            tree = _coarsen_tree_of_boxes_compat(
+                tree, coarsen_flags, error_on_ignored_flags=error_on_ignored_flags
             )
-        self._sync_device_views()
+        self._commit_tree(tree)
 
-    def _upload_device_views(self) -> None:
-        assert self.queue is not None and self._tree is not None
-        box_levels = np.asarray(self._tree.box_levels, dtype=self.box_level_dtype)
-        box_centers = np.asarray(self._tree.box_centers, dtype=self.coord_dtype)
-        active_boxes = np.asarray(self._tree.leaf_boxes, dtype=self.box_id_dtype)
+    def _build_device_views(self, tob):
+        assert self.queue is not None
+        box_levels = np.asarray(tob.box_levels, dtype=self.box_level_dtype)
+        box_centers = np.asarray(tob.box_centers, dtype=self.coord_dtype)
+        active_boxes = np.asarray(tob.leaf_boxes, dtype=self.box_id_dtype)
 
-        self.box_levels = cl.array.to_device(self.queue, box_levels)
-        self.box_centers = cl.array.to_device(self.queue, box_centers)
-        self.active_boxes = cl.array.to_device(self.queue, active_boxes)
+        box_levels_dev = cl.array.to_device(self.queue, box_levels)
+        box_centers_dev = cl.array.to_device(self.queue, box_centers)
+        active_boxes_dev = cl.array.to_device(self.queue, active_boxes)
 
         nlevels = int(box_levels.max()) + 1 if box_levels.size else 0
-        self.level_boxes = obj_array_1d(
+        level_boxes_dev = obj_array_1d(
             [
                 cl.array.to_device(
                     self.queue, np.where(box_levels == lv)[0].astype(self.box_id_dtype)
@@ -635,14 +636,30 @@ class BoxTree:
                 for lv in range(nlevels)
             ]
         )
+        return box_levels_dev, box_centers_dev, active_boxes_dev, level_boxes_dev
+
+    def _upload_device_views(self) -> None:
+        assert self.queue is not None and self._tree is not None
+        (
+            self.box_levels,
+            self.box_centers,
+            self.active_boxes,
+            self.level_boxes,
+        ) = self._build_device_views(self._tree)
+
+    def _commit_tree(self, tree) -> None:
+        assert self.queue is not None
+        # Single canonical rebuild followed by level restriction (which already
+        # produces a canonical, connected, level-ordered tree when it splits).
+        rebuilt = _rebuild_tob_from_geometry(tree)
+        balanced = _enforce_level_restriction(rebuilt, _already_rebuilt=True)
+        views = self._build_device_views(balanced)
+        self._tree = balanced
+        self.box_levels, self.box_centers, self.active_boxes, self.level_boxes = views
 
     def _sync_device_views(self) -> None:
         assert self.queue is not None and self._tree is not None
-        # Single canonical rebuild followed by level restriction (which already
-        # produces a canonical, connected, level-ordered tree when it splits).
-        rebuilt = _rebuild_tob_from_geometry(self._tree)
-        self._tree = _enforce_level_restriction(rebuilt, _already_rebuilt=True)
-        self._upload_device_views()
+        self._commit_tree(self._tree)
 
     def _require_tree(self):
         if self._tree is None:
@@ -850,6 +867,13 @@ def adapt_boxtree(
             mask = mask & (tree.leaf_levels < max_level)
         if not np.any(mask):
             break
+
+        if max_leaves is not None:
+            min_next_leaves = tree.n_active_boxes + int(
+                np.count_nonzero(mask)
+            ) * (2**tree.dimensions - 1)
+            if min_next_leaves > max_leaves:
+                break
 
         prev_tree = tree.copy() if max_leaves is not None else None
         tree.refine_leaves(mask)

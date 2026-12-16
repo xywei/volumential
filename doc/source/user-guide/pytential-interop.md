@@ -20,7 +20,8 @@ Key entry points and constructors:
 
 - {func}`~volumential.source.create_array_context` — create a
   {class}`~arraycontext.PyOpenCLArrayContext` on a single fp64 OpenCL device
-  (honoring `PYOPENCL_CTX`).
+  (honoring `PYOPENCL_CTX` when `queue=None`; an explicit `queue` is validated
+  for fp64 support and, when `profiling=True`, `PROFILING_ENABLE`).
 - {meth}`~volumential.source.VolumePotentialSource.from_box` — uniform box
   tree over an axis-aligned hypercube.
 - {meth}`~volumential.source.VolumePotentialSource.from_meshgen` — wrap an

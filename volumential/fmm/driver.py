@@ -1171,6 +1171,7 @@ def make_volume_fmm_wrangler(
         tree_indep=tree_indep_fmmlib,
         queue=queue,
         tree=traversal.tree,
+        traversal=traversal,
         near_field_table=near_field_table,
         dtype=resolved_dtype,
         fmm_level_to_order=level_to_order,

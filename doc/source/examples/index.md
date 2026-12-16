@@ -37,10 +37,10 @@ is covered in {doc}`../user-guide/table-build-routing`.
 
 | Script | Small run | Table cache | Device |
 | --- | --- | --- | --- |
-| [`laplace2d.py`][laplace2d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_laplace2d[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
-| {ref}`laplace2d_adaptive.py <laplace2d-adaptive-example>` | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_laplace2d[_smoke].sqlite`, shared with `laplace2d.py` | `create_array_context()` (`PYOPENCL_CTX`) |
-| [`laplace3d.py`][laplace3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` (plus size env overrides) | `nft_laplace3d[_smoke].sqlite` (FMM); table-free (`box_dmk`) | `create_array_context()` (`PYOPENCL_CTX`) |
-| [`poisson3d.py`][poisson3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_poisson3d[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
+| [`laplace2d.py`][laplace2d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_laplace2d_unit[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
+| {ref}`laplace2d_adaptive.py <laplace2d-adaptive-example>` | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_laplace2d_unit[_smoke].sqlite`, shared with `laplace2d.py` | `create_array_context()` (`PYOPENCL_CTX`) |
+| [`laplace3d.py`][laplace3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` (plus size env overrides) | `nft_laplace3d_unit[_smoke].sqlite` (FMM); table-free (`box_dmk`) | `create_array_context()` (`PYOPENCL_CTX`) |
+| [`poisson3d.py`][poisson3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_poisson3d_unit[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
 | [`helmholtz2d.py`][helmholtz2d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_helmholtz2d[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
 | [`helmholtz3d.py`][helmholtz3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_helmholtz3d[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
 | {ref}`branched_flow_helmholtz2d.py <branched-flow-example>` | `--smoke` | `<output-dir>/near_field_table.sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
@@ -117,7 +117,7 @@ manufactured Gaussian and compares two backends on the exact same
 {class}`~volumential.source.VolumePotentialSource` mesh using
 {meth}`~volumential.source.VolumePotentialSource.copy`:
 
-- `backend="sumpy"` — Duffy near-field table (`nft_laplace3d[_smoke].sqlite`)
+- `backend="sumpy"` — Duffy near-field table (`nft_laplace3d_unit[_smoke].sqlite`)
   plus Sumpy volume FMM, and
 - `backend="box_dmk"` — table-free Box-DMK volume solver.
 

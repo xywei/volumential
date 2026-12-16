@@ -231,7 +231,9 @@ def main() -> None:
     alpha = 160.0
     domain = (-0.5, 0.5)
     table_filename = (
-        "nft_laplace2d_smoke.sqlite" if smoke_mode else "nft_laplace2d.sqlite"
+        "nft_laplace2d_unit_smoke.sqlite"
+        if smoke_mode
+        else "nft_laplace2d_unit.sqlite"
     )
     build_config = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",

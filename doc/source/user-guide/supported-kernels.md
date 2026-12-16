@@ -12,11 +12,18 @@ are visible in one place.
 | **Helmholtz** (real & complex $k$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE (`assemble_windowed_parameterized_table` / `assemble_windowed_damped_table`) or Duffy | `sumpy`, `pyfmmlib`, `flatiron` | 2D/3D potential only, positive real $k > 0$ (particle + List 1 volume `dmk`) | `test_volume_fmm.py`, `test_fmm_invariants.py`, `test_windowed_rke.py`, `test_mixed_screened.py`, `test_dmk_*.py` |
 | **Yukawa** (Modified Helmholtz, $\lambda > 0$) | 2D, 3D | Potential, target/source grad, regularized mixed 2D | Fast separable windowed RKE or Duffy | `sumpy` | 2D/3D potential (`dmk`, `box_dmk`, `flatiron_pdmk`); potential + grad (`flatiron_bdmk`) | `test_volume_fmm.py`, `test_windowed_rke.py`, `test_mixed_screened.py`, `test_component_validation_matrix.py`, `test_dmk_*.py`, `test_box_dmk.py`, `test_pydmk_backend.py`, `test_flatiron_bdmk.py` |
 | **Biharmonic** | 2D, 3D | Scalar potential | Duffy | `sumpy`, `flatiron` (2D) | — | `test_free_space_components.py`, `test_component_validation_matrix.py`, `test_pde_conforming_extra_pdes.py`, `test_api_ergonomics.py` |
-| **Stokes & Kelvin** | 2D, 3D | Velocity/displacement, pressure, stress components | Duffy | `sumpy`, `flatiron` (3D Stokes) | 2D/3D Stokeslet velocity (particle) | `test_free_space_components.py`, `test_component_validation_matrix.py`, `test_pde_conforming_extra_pdes.py`, `test_dmk_*.py`, `test_api_ergonomics.py` |
+| **Stokes & Kelvin** | 2D, 3D | Velocity/displacement, pressure, stress components | Duffy | `sumpy`, low-level `FlatironFMMVolumeSolver` (2D/3D Stokes via string selector) | 2D/3D Stokeslet velocity (particle) | `test_free_space_components.py`, `test_component_validation_matrix.py`, `test_pde_conforming_extra_pdes.py`, `test_dmk_*.py`, `test_api_ergonomics.py` |
 | **Biot–Savart & Maxwell** | 3D | Signed vector components, complex potential & curl | Duffy | `sumpy` | 3D electric dyadic, positive real $k > 0$ (particle) | `test_free_space_components.py`, `test_component_validation_matrix.py`, `test_dmk_*.py` |
 | **Cahn–Hilliard** | 2D | Potential, Laplacian, target gradients | Duffy / adaptive | `sumpy` | — | `test_component_validation_matrix.py`, `test_named_target_derivatives.py` |
 | **RBFs & Gaussian mixtures** | 2D, 3D | Gaussian, MQ, IMQ, TPS, signed mixtures | Duffy | `sumpy` | — | `test_free_space_components.py`, `test_component_validation_matrix.py` |
 | **Fractional Laplacian** $(-\Delta)^s$ | 1D, 2D, 3D | Cell-constant collocation + exterior normalizer | {mod}`volumential.tables.table` | `sumpy` | — | `test_fractional_cell_constant.py`, `test_component_validation_matrix.py` |
+
+Note on the Flatiron FMM backend: the low-level
+{class}`~volumential.fmm.flatiron.FlatironFMMVolumeSolver` supports 2D and 3D
+Stokes via its string kernel selector, whereas the high-level symbolic
+{class}`~volumential.source.VolumePotentialSource` with `backend="flatiron"`
+accepts Laplace, Helmholtz, and Yukawa `sumpy` kernels (for Stokes potentials
+through `VolumePotentialSource`, use `backend="sumpy"` or `"auto"`).
 
 See {doc}`derivative_support` for source/target/mixed derivative wrapper rules,
 {doc}`windowed-rke-tables` for parameterized Helmholtz/Yukawa assembly,

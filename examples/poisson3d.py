@@ -104,7 +104,7 @@ def _evaluate_plane(
         .get(actx.queue)
         .reshape(xx.shape)
     )
-    exact = evaluate_gaussian_mixture(mixture, targets).reshape(xx.shape)
+    exact = evaluate_gaussian_mixture(mixture, targets.T).reshape(xx.shape)
     return {
         "plane": plane_name,
         "labels": labels,
@@ -308,7 +308,9 @@ def main() -> None:
     )
 
     table_filename = (
-        "nft_poisson3d_smoke.sqlite" if smoke_mode else "nft_poisson3d.sqlite"
+        "nft_poisson3d_unit_smoke.sqlite"
+        if smoke_mode
+        else "nft_poisson3d_unit.sqlite"
     )
     a, b = -0.5, 0.5
     vis_plane_level = 0.0
@@ -392,7 +394,7 @@ def main() -> None:
 
     diag_pts = np.vstack([line, line, line])
     approx_diag = vol_src.interpolate(actx, pot_dof, diag_pts).get(actx.queue)
-    exact_diag = evaluate_gaussian_mixture(mixture, diag_pts)
+    exact_diag = evaluate_gaussian_mixture(mixture, diag_pts.T)
 
     volume_line = np.linspace(a, b, volume_side_points)
     vol_x, vol_y, vol_z = np.meshgrid(
@@ -404,7 +406,9 @@ def main() -> None:
         .get(actx.queue)
         .reshape(vol_x.shape)
     )
-    exact_volume = evaluate_gaussian_mixture(mixture, vol_pts).reshape(vol_x.shape)
+    exact_volume = evaluate_gaussian_mixture(mixture, vol_pts.T).reshape(
+        vol_x.shape
+    )
 
     diag_npz = output_dir / "poisson3d_diagnostics.npz"
     np.savez_compressed(

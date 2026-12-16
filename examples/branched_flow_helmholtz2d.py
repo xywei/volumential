@@ -31,7 +31,6 @@ from pathlib import Path
 import numpy as np
 from arraycontext import flatten
 
-import pytential
 from pytential import GeometryCollection, bind, sym
 from pytential.linalg.gmres import gmres
 from sumpy.kernel import HelmholtzKernel
@@ -343,7 +342,13 @@ def _write_plot(output_dir: Path, arrays: dict[str, np.ndarray]) -> None:
     plt.close(figure)
 
 
-def run(config: RunConfig, output_dir: Path) -> dict:
+def _weighted_l2_norm(actx, dof_array, weights_host: np.ndarray) -> float:
+    """Compute the quadrature-weighted L2 norm using *weights_host*."""
+    vals = actx.to_numpy(flatten(dof_array, actx))
+    return float(np.sqrt(np.sum(weights_host * np.abs(vals) ** 2)))
+
+
+def run(config: RunConfig, output_dir: Path, *, queue=None) -> dict:
     """Solve the 2D branched-flow Lippmann--Schwinger equation and write outputs."""
     _validate_config(config)
     if config.fmm_backend == "fmmlib" and find_spec("pyfmmlib") is None:
@@ -355,7 +360,7 @@ def run(config: RunConfig, output_dir: Path) -> dict:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    actx = create_array_context()
+    actx = create_array_context(queue)
     root_min, root_max = -config.root_half_extent, config.root_half_extent
     vol_src = VolumePotentialSource.from_box(
         actx,
@@ -409,9 +414,7 @@ def run(config: RunConfig, output_dir: Path) -> dict:
         k=config.wave_number,
     )
 
-    rhs_norm = float(
-        actx.to_numpy(pytential.norm(vol_src.density_discr, rhs_dof, 2))
-    )
+    rhs_norm = _weighted_l2_norm(actx, rhs_dof, weights_host)
     if not rhs_norm > 0.0:
         raise RuntimeError("The Lippmann--Schwinger right-hand side is zero")
 
@@ -435,8 +438,7 @@ def run(config: RunConfig, output_dir: Path) -> dict:
         vie_op(actx, sigma=sigma_dof, m=m_dof, k=config.wave_number) - rhs_dof
     )
     relative_true_residual = (
-        float(actx.to_numpy(pytential.norm(vol_src.density_discr, true_res_dof, 2)))
-        / rhs_norm
+        _weighted_l2_norm(actx, true_res_dof, weights_host) / rhs_norm
     )
     scattered_dof = pot_op(actx, sigma=sigma_dof, k=config.wave_number)
     total_dof = u_inc_dof + scattered_dof

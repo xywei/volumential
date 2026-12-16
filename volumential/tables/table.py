@@ -2399,6 +2399,7 @@ class NearFieldInteractionTable:
         queue=None,
         cl_ctx=None,
         build_config=None,
+        kernel_extra_kwargs=None,
         **kwargs,
     ):
         """Populate this table via batched or scalar Duffy-radial quadrature."""
@@ -2418,7 +2419,12 @@ class NearFieldInteractionTable:
         if queue is None and cl_ctx is not None and self._supports_batched_duffy_builder():
             queue = cl.CommandQueue(cl_ctx)
 
-        kernel_kwargs = self._extract_integral_kernel_runtime_kwargs(kwargs)
+        merged_kwargs = dict(kwargs)
+        if kernel_extra_kwargs is not None:
+            if not isinstance(kernel_extra_kwargs, Mapping):
+                raise TypeError("kernel_extra_kwargs must be a mapping")
+            merged_kwargs.update(kernel_extra_kwargs)
+        kernel_kwargs = self._extract_integral_kernel_runtime_kwargs(merged_kwargs)
         build_config = self._resolve_duffy_build_config(build_config, queue=queue, kernel_kwargs=kernel_kwargs)
         kernel_name = self.integral_knl.__class__.__name__ if self.integral_knl is not None else "<no-sumpy-kernel>"
         logger.info(
@@ -2525,7 +2531,14 @@ class NearFieldInteractionTable:
 
     # {{{ build table (driver)
 
-    def build_table(self, cl_ctx=None, queue=None, build_config=None, **kwargs):
+    def build_table(
+        self,
+        cl_ctx=None,
+        queue=None,
+        build_config=None,
+        kernel_extra_kwargs=None,
+        **kwargs,
+    ):
         """Fill in this table, by way of the Duffy radial builder.
 
         The entry point the table manager calls.  Which Duffy path actually
@@ -2539,6 +2552,7 @@ class NearFieldInteractionTable:
             queue=queue,
             cl_ctx=cl_ctx,
             build_config=build_config,
+            kernel_extra_kwargs=kernel_extra_kwargs,
             **kwargs,
         )
 

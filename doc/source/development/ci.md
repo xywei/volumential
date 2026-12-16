@@ -110,11 +110,14 @@ To review a change to the site rather than to its build, download the
 `index.html`. It is built with the command the deployment uses, so it is what
 would go live; it is kept for 14 days.
 
-Note what the smoke job does **not** cover: `laplace3d.py`, `poisson3d.py`,
-`biharmonic_plate_2d.py`, `stokes_volume_2d.py`, and
-`branched_flow_helmholtz2d.py` run only in the `Examples` job of `CI Full`
-(or locally), which has no `pull_request` trigger. A change that breaks one of
-those is not caught before it reaches `main`.
+Note what the standalone `Examples (Smoke)` job does **not** invoke directly:
+`laplace3d.py`, `poisson3d.py`, `biharmonic_plate_2d.py`,
+`stokes_volume_2d.py`, and `branched_flow_helmholtz2d.py` run as scripts only
+in the `Examples` job of `CI Full` (or locally), which has no `pull_request`
+trigger. (`test/test_branched_flow_example.py` does run a branched-flow smoke
+solve inside the default pull-request pytest suite `Testing (Linux)`, whereas
+a change that breaks the other four examples is not caught before it reaches
+`main`.)
 
 ## `CI Full` — `main`, weekly, and on demand
 

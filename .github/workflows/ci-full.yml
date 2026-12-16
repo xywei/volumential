@@ -380,9 +380,9 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            nft_laplace3d.sqlite
-            examples/nft_laplace3d.sqlite
-          key: laplace3d-table-cache-static-v1
+            nft_laplace3d_unit.sqlite
+            examples/nft_laplace3d_unit.sqlite
+          key: laplace3d-table-cache-unit-v1
       - name: Main Script
         shell: micromamba-shell {0}
         run: |

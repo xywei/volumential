@@ -21,10 +21,12 @@ OpenCL device consistently across scripts, notebooks, and applications:
   fp64-capable CPU.
 - {func}`~volumential.source.create_array_context`
   (`volumential.create_array_context(queue=None, *, profiling=False)`) — builds
-  a {mod}`pytential` {class}`~arraycontext.PyOpenCLArrayContext` from an
-  existing {class}`pyopencl.CommandQueue` or, when `queue=None`, creates one on
+  a {mod}`pytential` {class}`~arraycontext.PyOpenCLArrayContext`. When
+  `queue=None`, it performs automatic `PYOPENCL_CTX` device discovery via
   `volumential.create_fp64_context()` (enabling queue profiling when
-  `profiling=True`).
+  `profiling=True`). When an explicit {class}`pyopencl.CommandQueue` is
+  supplied, it validates that the queue's device supports fp64 (and that
+  `PROFILING_ENABLE` is set when `profiling=True`).
 
 ```python
 from volumential import create_array_context, create_fp64_context

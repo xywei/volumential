@@ -291,9 +291,10 @@ direction. Higher split orders and online pointwise subtraction of the
 mixed Hessian are unsupported. FMMLIB accepts preassembled Helmholtz tables.
 Yukawa requires Sumpy.
 
-Both the direct and ``split=True`` screened mixed paths are verified on the
-compact manufactured volume field in ``test/test_mixed_screened.py`` for both
-the ``fmmlib`` (Helmholtz) and ``sumpy`` (Helmholtz and Yukawa) backends. Both
+In ``test/test_mixed_screened.py``, the compact manufactured volume field
+validates the ``fmmlib`` backend for Helmholtz with ``split=False``, and
+validates both ``split=False`` and ``split=True`` with the ``sumpy`` backend
+(for both Helmholtz and Yukawa). Both
 backends use exactly the same near-field tables. The Sumpy setup declares a
 single source dipole shared by the two target gradient outputs. On the
 36-target smoke mesh, both backends recovered the manufactured field with

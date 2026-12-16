@@ -74,7 +74,9 @@ def main() -> None:
     alpha = 55.0
     domain = (-0.5, 0.5)
     table_filename = (
-        "nft_laplace3d_smoke.sqlite" if smoke_mode else "nft_laplace3d.sqlite"
+        "nft_laplace3d_unit_smoke.sqlite"
+        if smoke_mode
+        else "nft_laplace3d_unit.sqlite"
     )
     build_config = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
@@ -144,7 +146,9 @@ def main() -> None:
     probe = np.array([[0.0, 0.08], [0.0, -0.05], [0.0, 0.04]], dtype=np.float64)
     probe_fmm = src_fmm.interpolate(actx, u_fmm, probe).get(actx.queue)
     probe_dmk = src_box_dmk.interpolate(actx, u_dmk, probe).get(actx.queue)
-    probe_ref = evaluate_gaussian_mixture(mixture, probe)
+    probe_ref = evaluate_gaussian_mixture(mixture, probe.T)
+    probe_err_fmm = float(np.max(np.abs(probe_fmm - probe_ref)))
+    probe_err_dmk = float(np.max(np.abs(probe_dmk - probe_ref)))
 
     print(
         f"Laplace 3D ({'smoke' if smoke_mode else 'full'}): "
@@ -155,13 +159,20 @@ def main() -> None:
     print(f"  sumpy vs box_dmk rel diff = {parity:.3e}")
     print(
         f"  interpolated probe max abs err: "
-        f"sumpy={np.max(np.abs(probe_fmm - probe_ref)):.3e}, "
-        f"box_dmk={np.max(np.abs(probe_dmk - probe_ref)):.3e}"
+        f"sumpy={probe_err_fmm:.3e}, "
+        f"box_dmk={probe_err_dmk:.3e}"
     )
     err_tol = 2.5e-2 if smoke_mode else 1e-3
+    probe_tol = 8e-2 if smoke_mode else 5e-3
     assert fmm_rel_l2 < err_tol, f"sumpy rel L2 error too large: {fmm_rel_l2:.3e}"
     assert dmk_rel_l2 < err_tol, f"box_dmk rel L2 error too large: {dmk_rel_l2:.3e}"
     assert parity < err_tol, f"sumpy vs box_dmk mismatch: {parity:.3e}"
+    assert probe_err_fmm < probe_tol, (
+        f"sumpy probe interpolation error too large: {probe_err_fmm:.3e}"
+    )
+    assert probe_err_dmk < probe_tol, (
+        f"box_dmk probe interpolation error too large: {probe_err_dmk:.3e}"
+    )
 
 
 if __name__ == "__main__":

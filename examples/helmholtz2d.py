@@ -94,7 +94,10 @@ def _run_case(
         V(HelmholtzKernel(2), sym.var("rho"), k=sym.var("k")),
     )
 
+    # Warm up near-field table assembly and OpenCL/FMM setup before timing.
+    _ = op(actx, rho=rho_dof, k=wave_number)
     actx.queue.finish()
+
     t0 = time.perf_counter()
     u_dof = op(actx, rho=rho_dof, k=wave_number)
     actx.queue.finish()

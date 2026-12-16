@@ -38,6 +38,7 @@ from sumpy.kernel import LaplaceKernel
 
 from volumential import (
     DuffyBuildConfig,
+    NearFieldInteractionTableManager,
     V,
     VolumePotentialSource,
     create_array_context,
@@ -189,14 +190,18 @@ def _run_volume_potential_demo(
     )
     expr = V(LaplaceKernel(dim), sym.var("f"))
 
-    def _solve_tree(label: str, boxtree: BoxTree, db_file: Path) -> None:
+    def _solve_tree(
+        label: str,
+        boxtree: BoxTree,
+        table_manager: NearFieldInteractionTableManager,
+    ) -> None:
         src_dmk = VolumePotentialSource.from_boxtree(
             actx,
             boxtree,
             q_order=q_order,
             backend="dmk",
             dmk_eps=eps,
-            table_cache_path=db_file,
+            table_manager=table_manager,
             build_config=build_cfg,
         )
         src_box_dmk = src_dmk.copy(backend="box_dmk")
@@ -242,32 +247,46 @@ def _run_volume_potential_demo(
     print("\n=== Part 2: Volume-integral DMK vs table-free Box-DMK (2D Laplace) ===")
 
     def _run_with_db(db_file: Path) -> None:
-        uni_tree = BoxTree()
-        uni_tree.generate_uniform_boxtree(
-            actx.queue,
-            nlevels=n_levels,
-            root_extent=1.0,
-            root_vertex=np.array([-0.5, -0.5], dtype=np.float64),
-        )
-        _solve_tree("2D uniform Laplace", uni_tree, db_file)
+        try:
+            manager = NearFieldInteractionTableManager(
+                str(db_file), root_extent=1.0, queue=actx.queue
+            )
+        except RuntimeError as exc:
+            if "root_extent" in str(exc):
+                raise RuntimeError(
+                    f"{exc}. This demo uses root_extent=1.0 on [-0.5, 0.5]^2; "
+                    "pass a fresh --table-cache path rather than a legacy "
+                    "extent-2.0 cache."
+                ) from exc
+            raise
 
-        base_adp = BoxTree()
-        base_adp.generate_uniform_boxtree(
-            actx.queue,
-            nlevels=3,
-            root_extent=1.0,
-            root_vertex=np.array([-0.5, -0.5], dtype=np.float64),
-        )
+        with manager:
+            uni_tree = BoxTree()
+            uni_tree.generate_uniform_boxtree(
+                actx.queue,
+                nlevels=n_levels,
+                root_extent=1.0,
+                root_vertex=np.array([-0.5, -0.5], dtype=np.float64),
+            )
+            _solve_tree("2D uniform Laplace", uni_tree, manager)
 
-        def mark_near_origin(tree: BoxTree) -> np.ndarray:
-            dists = np.linalg.norm(tree.leaf_centers, axis=0)
-            cutoff = np.quantile(dists, 0.25)
-            return dists <= cutoff
+            base_adp = BoxTree()
+            base_adp.generate_uniform_boxtree(
+                actx.queue,
+                nlevels=3,
+                root_extent=1.0,
+                root_vertex=np.array([-0.5, -0.5], dtype=np.float64),
+            )
 
-        adp_tree, _ = adapt_boxtree(
-            base_adp, mark_near_origin, max_passes=2 if smoke else 3
-        )
-        _solve_tree("2D adaptive Laplace", adp_tree, db_file)
+            def mark_near_origin(tree: BoxTree) -> np.ndarray:
+                dists = np.linalg.norm(tree.leaf_centers, axis=0)
+                cutoff = np.quantile(dists, 0.25)
+                return dists <= cutoff
+
+            adp_tree, _ = adapt_boxtree(
+                base_adp, mark_near_origin, max_passes=2 if smoke else 3
+            )
+            _solve_tree("2D adaptive Laplace", adp_tree, manager)
 
     if table_path is not None:
         _run_with_db(table_path)
@@ -305,7 +324,11 @@ def main() -> None:
         "--table-cache",
         type=Path,
         default=None,
-        help="Optional SQLite path for caching the 2D Laplace near-field table.",
+        help=(
+            "Optional SQLite path for caching the 2D Laplace near-field table "
+            "(uses root_extent=1.0; use a fresh path rather than a legacy "
+            "extent-2.0 cache)."
+        ),
     )
     args = parser.parse_args()
     smoke = args.smoke or _is_smoke_mode()

@@ -51,7 +51,7 @@ uv run python examples/laplace2d.py
 ```
 
 The first run builds the near-field table and caches it in
-`nft_laplace2d.sqlite` in the working directory; later runs load it in
+`nft_laplace2d_unit.sqlite` in the working directory; later runs load it in
 milliseconds. After the solve the example prints the maximum absolute error
 $\max |u_h - u|$ and relative $L^2$ error over the quadrature nodes (for the
 full-settings figure above, $\max |u_h - u| \approx 8.4 \times 10^{-11}$; a
@@ -68,7 +68,7 @@ uv run --with matplotlib python examples/laplace2d.py
 ```
 
 `VOLUMENTIAL_EXAMPLE_SMOKE=1` switches to quadrature order 3, two mesh levels,
-and multipole order 8, with a separate cache file (`nft_laplace2d_smoke.sqlite`).
+and multipole order 8, with a separate cache file (`nft_laplace2d_unit_smoke.sqlite`).
 That is what CI runs. It checks that the stack works end to end, but it does
 not resolve the Gaussian: its error is of order one, so treat it as a setup
 check and not as an accuracy result.
@@ -95,13 +95,13 @@ from volumential import (
 actx = create_array_context()
 vol = VolumePotentialSource.from_box(
     actx, q_order=9, nlevels=6, bbox=((-0.5, 0.5), (-0.5, 0.5)),
-    fmm_order=20, table_cache_path="nft_laplace2d.sqlite",
+    fmm_order=20, table_cache_path="nft_laplace2d_unit.sqlite",
     build_config=DuffyBuildConfig(
         radial_rule="tanh-sinh-fast", regular_quad_order=50, radial_quad_order=100,
     ),
 )
 
-x, y = vol.density_discr.nodes()
+x, y = actx.thaw(vol.density_discr.nodes())
 r2 = x**2 + y**2
 u_exact = actx.np.exp(-160.0 * r2)
 f = -(4.0 * 160.0**2 * r2 - 4.0 * 160.0) * u_exact
@@ -130,7 +130,7 @@ print(
    {class}`~meshmode.discretization.Discretization` (`vol.density_discr`).
 3. **Symbolic operator (`V` + `bind`)** — expresses the volume potential as a
    standard {mod}`pytential` operator. On first call, `vol` builds (or loads
-   from `nft_laplace2d.sqlite`) the symmetry-reduced near-field table and
+   from `nft_laplace2d_unit.sqlite`) the symmetry-reduced near-field table and
    caches the compiled solver for all subsequent calls.
 4. **Off-node interpolation (`vol.interpolate`)** — to evaluate the computed
    potential at arbitrary interior points `targets` (shape `(2, N)`), call
@@ -175,7 +175,7 @@ FMM splits interactions by distance in the tree:
   SQLite.
 
 The first run builds the near-field table by Duffy-transformed quadrature and
-writes it to `nft_laplace2d.sqlite`; later runs load it in milliseconds. The
+writes it to `nft_laplace2d_unit.sqlite`; later runs load it in milliseconds. The
 table depends on the kernel, the dimension, `q_order`, and the source-box
 scale (`root_extent` and `source_box_level`), but **not** on the source
 density, tree topology, or target points — so the cache file is reusable
