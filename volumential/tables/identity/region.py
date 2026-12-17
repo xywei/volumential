@@ -84,7 +84,7 @@ class AxisAlignedBox:
 
     @property
     def length_scale(self) -> float:
-        """Half the box width: one reference unit in physical length."""
+        """Half the box width, the physical length of one reference unit."""
         return 0.5 * float(self.extent)
 
     def faces(self) -> tuple[PlanarFace, ...]:

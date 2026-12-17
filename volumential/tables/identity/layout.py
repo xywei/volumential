@@ -81,8 +81,9 @@ class IdentityBuildCertificate:
     :attr faces_semianalytic: face problems solved semi-analytically.
     :attr faces_skipped: faces skipped because their plane holds the target.
     :attr generator_revision: :data:`IDENTITY_GENERATOR_REVISION`.
-    :attr seconds: wall time by stage (``setup``, ``plan``, ``rows``,
-        ``scatter``, ``total``).
+    :attr seconds: wall time by stage (``setup``, ``representatives``, the
+        enumeration of the stored entries, which the table object caches per
+        process; ``plan``, ``rows``, ``scatter``, ``total``).
     """
 
     q_order: int
@@ -293,6 +294,7 @@ def build_identity_table(
     t_setup = time.perf_counter()
 
     ids = np.asarray(table._get_invariant_entry_info()["entry_ids"], dtype=np.int64)
+    t_ids = time.perf_counter()
     nq = np.int64(q**3)
     case = ids // (nq * nq)
     mode = ((ids // nq) % nq).astype(np.int64)
@@ -361,7 +363,8 @@ def build_identity_table(
         faces_skipped=int(stats["faces_skipped"]),
         seconds={
             "setup": t_setup - t_start,
-            "plan": t_plan - t_setup,
+            "representatives": t_ids - t_setup,
+            "plan": t_plan - t_ids,
             "rows": t_rows - t_plan - scatter_seconds,
             "scatter": scatter_seconds,
             "total": t_end - t_start,

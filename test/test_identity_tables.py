@@ -489,6 +489,9 @@ def test_certificate_and_provenance_are_consistent():
     assert cert.n_entries_computed == cert.n_rows * 27
     assert cert.n_representatives == table.get_reduced_entry_ids().size == 2510
     assert cert.n_rows == 266
+    assert set(cert.seconds) == {"setup", "representatives", "plan", "rows",
+                                 "scatter", "total"}
+    assert all(v >= 0 for v in cert.seconds.values())
     prov = cert.as_provenance()
     assert prov["method"] == "identity"
     assert all(isinstance(v, (int, float, str)) for v in prov.values())

@@ -385,7 +385,9 @@ class InverseDistanceChannel:
         """Volume moments by the Legendre Euler identity.
 
         :arg xi: targets of shape ``(T, 3)`` in the reference frame.
-        :arg faces: the box faces, as :meth:`AxisAlignedBox.faces` lists them.
+        :arg faces: the box faces, as
+            :meth:`~volumential.tables.identity.region.AxisAlignedBox.faces`
+            lists them.
         :arg face_values: per face, its moments of shape ``(n * n, T)``
             indexed ``b0 n + b1`` along the face's in-face axes, or ``None``
             for a face whose plane contains the target (its weight is zero).
