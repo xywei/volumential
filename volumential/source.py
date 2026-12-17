@@ -49,11 +49,13 @@ from pytential.symbolic.mappers import IdentityMapper
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import (
+    attach_event,
     create_fp64_context,
     device_supports_fp64,
     to_device,
     to_host,
 )
+from volumential._runtime.tensor_ops import permute_leaf_dofs, scatter_boxes
 from volumential.mesh.interpolation import (
     _compute_interpolation_lookup_tol,
     interpolate_volume_potential,
@@ -277,16 +279,43 @@ def _local_axis_reversal_perm(dim: int, q_order: int) -> np.ndarray:
     )
 
 
+def _factor_leaf_permutation(
+    perm: np.ndarray,
+    n_leaves: int,
+    n_q: int,
+) -> tuple[np.ndarray | None, np.ndarray | None, bool]:
+    """Factor a ``(n_leaves * n_q,)`` permutation into ``(leaf_map, local_perm)``.
+
+    Returns ``(leaf_map, local_perm, True)`` when ``perm[l * n_q + q] ==
+    leaf_map[l] * n_q + local_perm[q]`` for every leaf ``l`` and local node ``q``
+    (with ``leaf_map is None`` when leaves are not reordered), or
+    ``(None, None, False)`` when the permutation does not factor cleanly.
+    """
+    if n_leaves == 0 or n_q == 0:
+        return None, np.arange(n_q, dtype=np.int32), True
+    perm_2d = np.asarray(perm, dtype=np.int32).reshape(n_leaves, n_q)
+    leaf_part = perm_2d // n_q
+    local_part = perm_2d % n_q
+    if not bool(np.all(leaf_part == leaf_part[:, :1])):
+        return None, None, False
+    local_perm = np.ascontiguousarray(local_part[0], dtype=np.int32)
+    if not bool(np.all(local_part == local_perm[None, :])):
+        return None, None, False
+    leaf_ids = np.ascontiguousarray(leaf_part[:, 0], dtype=np.int32)
+    if bool(np.array_equal(leaf_ids, np.arange(n_leaves, dtype=np.int32))):
+        return None, local_perm, True
+    return leaf_ids, local_perm, True
+
+
 def _build_discretization_from_boxtree(
     actx: PyOpenCLArrayContext,
     boxtree: BoxTree,
     q_order: int,
-) -> tuple[Discretization, np.ndarray, np.ndarray]:
+) -> tuple[Discretization, np.ndarray]:
     """Build a vertex-free tensor-product :mod:`meshmode` discretization.
 
-    Returns ``(discr, dof_to_boxtree_perm, boxtree_to_dof_perm)`` where the
-    two permutation vectors convert flat :class:`~meshmode.dof_array.DOFArray`
-    entries (``modepy`` F-order per box) to and from Volumential's boxtree
+    Returns ``(discr, local_perm)`` where ``local_perm`` is the involution
+    mapping ``modepy`` F-order per-box DOFs to and from Volumential's boxtree
     C-order quadrature nodes.
     """
     tob = boxtree._tree
@@ -297,7 +326,6 @@ def _build_discretization_from_boxtree(
         raise ValueError(f"q_order must be >= 1, got {q_order}")
 
     leaves = np.asarray(tob.leaf_boxes, dtype=np.int64)
-    n_leaves = int(leaves.size)
     levels = np.asarray(tob.box_levels[leaves], dtype=np.int64)
     centers = np.asarray(tob.box_centers[:, leaves], dtype=np.float64)
     half_extents = (
@@ -329,15 +357,8 @@ def _build_discretization_from_boxtree(
         actx, mesh, GaussLegendreTensorProductGroupFactory(q_order - 1)
     )
 
-    n_q = q_order**dim
     local_perm = _local_axis_reversal_perm(dim, q_order)
-    dof_to_boxtree = np.ascontiguousarray(
-        (
-            np.arange(n_leaves, dtype=np.int32)[:, None] * n_q + local_perm[None, :]
-        ).ravel(),
-        dtype=np.int32,
-    )
-    return discr, dof_to_boxtree, dof_to_boxtree
+    return discr, local_perm
 
 
 def _boxtree_and_perms_from_discretization(
@@ -663,6 +684,8 @@ class _TargetRoutingEntry:
     n_targets: int
     in_box_indices: np.ndarray
     out_box_indices: np.ndarray
+    in_box_indices_dev: cla.Array | None
+    out_box_indices_dev: cla.Array | None
     in_box_coords_dev: Any
     out_box_coords_dev: Any
     area_starts_dev: Any
@@ -748,6 +771,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         _discr: Discretization | None = None,
         _dof_to_boxtree: np.ndarray | None = None,
         _boxtree_to_dof: np.ndarray | None = None,
+        _perm_state: tuple[Any, ...] | None = None,
         _snapshot_boxtree: bool = True,
     ) -> None:
         if backend not in _SUPPORTED_BACKENDS:
@@ -793,23 +817,80 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         )
 
         if _discr is None:
-            discr, dof_to_boxtree, boxtree_to_dof = (
-                _build_discretization_from_boxtree(
-                    actx, self._boxtree, self._q_order
-                )
+            discr, local_perm = _build_discretization_from_boxtree(
+                actx, self._boxtree, self._q_order
             )
+            super().__init__(discr)
+            self._n_leaves = int(self._boxtree.n_active_boxes)
+            self._n_q = int(self._q_order**self.ambient_dim)
+            local_perm_dev = cla.to_device(actx.queue, local_perm)
+            self._dof_to_boxtree_host: np.ndarray | None = None
+            self._boxtree_to_dof_host: np.ndarray | None = None
+            self._dof_to_boxtree_dev: cla.Array | None = None
+            self._boxtree_to_dof_dev: cla.Array | None = None
+            self._d2b_factored = True
+            self._d2b_leaf_map_dev: cla.Array | None = None
+            self._d2b_local_perm_dev: cla.Array | None = local_perm_dev
+            self._b2d_factored = True
+            self._b2d_leaf_map_dev: cla.Array | None = None
+            self._b2d_local_perm_dev: cla.Array | None = local_perm_dev
+        elif _perm_state is not None:
+            super().__init__(_discr)
+            self._n_leaves = int(self._boxtree.n_active_boxes)
+            self._n_q = int(self._q_order**self.ambient_dim)
+            (
+                self._dof_to_boxtree_host,
+                self._boxtree_to_dof_host,
+                self._dof_to_boxtree_dev,
+                self._boxtree_to_dof_dev,
+                self._d2b_factored,
+                self._d2b_leaf_map_dev,
+                self._d2b_local_perm_dev,
+                self._b2d_factored,
+                self._b2d_leaf_map_dev,
+                self._b2d_local_perm_dev,
+            ) = _perm_state
         else:
             assert _dof_to_boxtree is not None and _boxtree_to_dof is not None
-            discr = _discr
+            super().__init__(_discr)
+            self._n_leaves = int(self._boxtree.n_active_boxes)
+            self._n_q = int(self._q_order**self.ambient_dim)
             dof_to_boxtree = np.ascontiguousarray(_dof_to_boxtree, dtype=np.int32)
             boxtree_to_dof = np.ascontiguousarray(_boxtree_to_dof, dtype=np.int32)
+            self._dof_to_boxtree_host = dof_to_boxtree
+            self._boxtree_to_dof_host = boxtree_to_dof
 
-        super().__init__(discr)
+            d2b_leaf, d2b_local, d2b_ok = _factor_leaf_permutation(
+                dof_to_boxtree, self._n_leaves, self._n_q
+            )
+            self._d2b_factored = d2b_ok
+            if d2b_ok:
+                assert d2b_local is not None
+                self._d2b_leaf_map_dev = (
+                    None if d2b_leaf is None else cla.to_device(actx.queue, d2b_leaf)
+                )
+                self._d2b_local_perm_dev = cla.to_device(actx.queue, d2b_local)
+                self._dof_to_boxtree_dev = None
+            else:
+                self._d2b_leaf_map_dev = None
+                self._d2b_local_perm_dev = None
+                self._dof_to_boxtree_dev = cla.to_device(actx.queue, dof_to_boxtree)
 
-        self._dof_to_boxtree_host = dof_to_boxtree
-        self._boxtree_to_dof_host = boxtree_to_dof
-        self._dof_to_boxtree_dev = cla.to_device(actx.queue, dof_to_boxtree)
-        self._boxtree_to_dof_dev = cla.to_device(actx.queue, boxtree_to_dof)
+            b2d_leaf, b2d_local, b2d_ok = _factor_leaf_permutation(
+                boxtree_to_dof, self._n_leaves, self._n_q
+            )
+            self._b2d_factored = b2d_ok
+            if b2d_ok:
+                assert b2d_local is not None
+                self._b2d_leaf_map_dev = (
+                    None if b2d_leaf is None else cla.to_device(actx.queue, b2d_leaf)
+                )
+                self._b2d_local_perm_dev = cla.to_device(actx.queue, b2d_local)
+                self._boxtree_to_dof_dev = None
+            else:
+                self._b2d_leaf_map_dev = None
+                self._b2d_local_perm_dev = None
+                self._boxtree_to_dof_dev = cla.to_device(actx.queue, boxtree_to_dof)
 
         quad_formula = mp.LegendreGaussQuadrature(
             self._q_order - 1, force_dim_axis=True
@@ -1139,8 +1220,18 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 self._extra_kwargs if extra_kwargs is None else extra_kwargs
             ),
             _discr=self.density_discr,
-            _dof_to_boxtree=self._dof_to_boxtree_host,
-            _boxtree_to_dof=self._boxtree_to_dof_host,
+            _perm_state=(
+                self._dof_to_boxtree_host,
+                self._boxtree_to_dof_host,
+                self._dof_to_boxtree_dev,
+                self._boxtree_to_dof_dev,
+                self._d2b_factored,
+                self._d2b_leaf_map_dev,
+                self._d2b_local_perm_dev,
+                self._b2d_factored,
+                self._b2d_leaf_map_dev,
+                self._b2d_local_perm_dev,
+            ),
             _snapshot_boxtree=False,
         )
 
@@ -1180,6 +1271,17 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 f"Expected {self.ndofs} DOFs for VolumePotentialSource, "
                 f"got {flat.size}"
             )
+        if self._d2b_factored:
+            assert self._d2b_local_perm_dev is not None
+            out_2d, _ = permute_leaf_dofs(
+                queue,
+                flat.reshape(self._n_leaves, self._n_q),
+                self._d2b_local_perm_dev,
+                leaf_map_dev=self._d2b_leaf_map_dev,
+                cache_owner=self,
+            )
+            return out_2d.ravel()
+        assert self._dof_to_boxtree_dev is not None
         return cla.take(flat.ravel(), self._dof_to_boxtree_dev, queue=queue)
 
     def dof_from_boxtree(
@@ -1196,7 +1298,21 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             raise ValueError(
                 f"Expected {self.ndofs} boxtree entries, got {dev_ary.size}"
             )
-        flat_dof = cla.take(dev_ary.ravel(), self._boxtree_to_dof_dev, queue=queue)
+        if self._b2d_factored:
+            assert self._b2d_local_perm_dev is not None
+            flat_dof_2d, _ = permute_leaf_dofs(
+                queue,
+                dev_ary.reshape(self._n_leaves, self._n_q),
+                self._b2d_local_perm_dev,
+                leaf_map_dev=self._b2d_leaf_map_dev,
+                cache_owner=self,
+            )
+            flat_dof = flat_dof_2d.ravel()
+        else:
+            assert self._boxtree_to_dof_dev is not None
+            flat_dof = cla.take(
+                dev_ary.ravel(), self._boxtree_to_dof_dev, queue=queue
+            )
         template = actx.thaw(self.density_discr.nodes()[0])
         return unflatten(template, to_tagged_cl_array(flat_dof), actx, strict=False)
 
@@ -2052,10 +2168,21 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             min_leaf_width = float(self._boxtree.root_extent) * (0.5**max_lev)
             near_boundary_out_box = min_out_dist < min_leaf_width
 
+        in_box_indices_dev = (
+            cla.to_device(queue, in_box_indices) if in_box_indices.size > 0 else None
+        )
+        out_box_indices_dev = (
+            cla.to_device(queue, out_box_indices)
+            if out_box_indices.size > 0
+            else None
+        )
+
         return _TargetRoutingEntry(
             n_targets=n_targets,
             in_box_indices=in_box_indices,
             out_box_indices=out_box_indices,
+            in_box_indices_dev=in_box_indices_dev,
+            out_box_indices_dev=out_box_indices_dev,
             in_box_coords_dev=in_box_coords_dev,
             out_box_coords_dev=out_box_coords_dev,
             area_starts_dev=area_starts_dev,
@@ -2373,11 +2500,40 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             flat_result = out_pot_dev
         else:
             assert in_pot_dev is not None and out_pot_dev is not None
+            assert (
+                routing.in_box_indices_dev is not None
+                and routing.out_box_indices_dev is not None
+            )
             result_dtype = np.result_type(in_pot_dev.dtype, out_pot_dev.dtype)
-            host_out = np.empty(routing.n_targets, dtype=result_dtype)
-            host_out[routing.in_box_indices] = to_host(queue, in_pot_dev)
-            host_out[routing.out_box_indices] = to_host(queue, out_pot_dev)
-            flat_result = cla.to_device(queue, host_out)
+            in_cast = (
+                in_pot_dev
+                if np.dtype(in_pot_dev.dtype) == result_dtype
+                else in_pot_dev.astype(result_dtype, queue=queue)
+            )
+            out_cast = (
+                out_pot_dev
+                if np.dtype(out_pot_dev.dtype) == result_dtype
+                else out_pot_dev.astype(result_dtype, queue=queue)
+            )
+            flat_result = cla.empty(queue, routing.n_targets, dtype=result_dtype)
+            _, evt_in = scatter_boxes(
+                queue,
+                in_cast,
+                routing.in_box_indices_dev,
+                flat_result,
+                accumulate=False,
+                cache_owner=self,
+            )
+            _, evt_out = scatter_boxes(
+                queue,
+                out_cast,
+                routing.out_box_indices_dev,
+                flat_result,
+                accumulate=False,
+                cache_owner=self,
+                wait_for=[evt_in],
+            )
+            attach_event(flat_result, evt_out)
 
         tagged_flat = to_tagged_cl_array(flat_result)
         if isinstance(target_or_discr, Discretization):

@@ -11,6 +11,12 @@ schedules:
 - ``simplex_lookup``
 - ``volume_interp_pair``
 - ``volume_interp_reduce``
+- ``build_box_slot_idx``
+- ``remap_box_pot_idx``
+- ``box_extents_from_levels``
+- ``build_tbox_slot_idx``
+- ``box_mode_match``
+- ``box_mode_invert``
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ import pyopencl.array as cla
 from arraycontext import flatten
 from boxtree.array_context import PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext
 from boxtree.tools import DeviceDataRecord
-from lanky.prelude import Real
+from lanky.prelude import Int, Real
 from loopty import (
     Arr,
     Const,
@@ -41,7 +47,7 @@ from loopty import (
     reduce_min,
     reduce_sum,
 )
-from loopty.math import ipow, where
+from loopty.math import abs as labs, exp2, ipow, where
 from meshmode.array_context import (
     PyOpenCLArrayContext as MeshmodePyOpenCLArrayContext,
 )
@@ -55,11 +61,18 @@ from volumential._runtime.device import (
     to_device,
     to_host,
 )
+from volumential._runtime.tensor_ops import (
+    copy_2d_contiguous,
+    count_out_of_range,
+    expand_csr_row_ids,
+    scatter_boxes,
+)
 from volumential.mesh.lagrange import barycentric_lagrange_weights
 
 logger = logging.getLogger(__name__)
 
 
+T_int = DType("T_int", default=Int, kind="integer")
 T_val = DType("T_val", default=Real, kind="inexact")
 T_coord = DType("T_coord", default=Real, kind="inexact")
 T_work = DType("T_work", default=Real, kind="inexact")
@@ -433,6 +446,185 @@ def volume_interp_reduce(
         p_out[tpid] = where(cnt > 0, tot / where(cnt > 0, cnt, 1), 0.0)
 
 
+@kernel
+def build_box_slot_idx(
+    box_starts: Arr[Fin[n_boxes], np.int32],  # noqa: F821
+    box_counts: Arr[Fin[n_boxes], T_int],  # noqa: F821
+    n_sources: np.int32,
+    mode_offsets: Arr[Fin[n_modes], np.int32],  # noqa: F821
+    box_valid: Arr[Fin[n_boxes], np.int32],  # noqa: F821
+    box_slot_idx: Arr[Fin[n_boxes], Fin[n_modes], np.int32],  # noqa: F821
+):
+    """Build per-box validity mask and tree-order source slot indices on device."""
+    n_modes = box_slot_idx.dom[0].size
+    for b in box_valid.dom:
+        valid = (
+            (box_counts[b] == n_modes)
+            & (box_starts[b] >= 0)
+            & (box_starts[b] + n_modes <= n_sources)
+        )
+        box_valid[b] = where(valid, np.int32(1), np.int32(0))
+        for m in box_slot_idx.dom[b]:
+            box_slot_idx[b, m] = where(
+                valid, box_starts[b] + mode_offsets[m], np.int32(0)
+            )
+
+
+@kernel
+def remap_box_pot_idx(
+    box_valid: Arr[Fin[n_boxes], np.int32],  # noqa: F821
+    in_idx: Arr[Fin[n_boxes], Fin[n_modes], Fin[n_table]],  # noqa: F821
+    table: Arr[Fin[n_table], np.int32],  # noqa: F821
+    out_idx: Arr[Fin[n_boxes], Fin[n_modes], np.int32],  # noqa: F821
+):
+    """Remap per-box source slot indices through a 1D permutation table on device."""
+    for b in box_valid.dom:
+        valid = box_valid[b] != 0
+        for m in out_idx.dom[b]:
+            out_idx[b, m] = where(valid, table[in_idx[b, m]], np.int32(0))
+
+
+@kernel
+def box_extents_from_levels(
+    box_levels: Arr[Fin[n_boxes], T_int],  # noqa: F821
+    root_extent: np.float64,
+    out: Arr[Fin[n_boxes], np.float64],  # noqa: F821
+):
+    """Compute per-box side lengths ``root_extent * 2**(-box_levels[b])`` on device."""
+    for b in out.dom:
+        out[b] = root_extent * exp2(-1.0 * box_levels[b])
+
+
+@kernel
+def build_tbox_slot_idx(
+    target_boxes: Arr[Fin[n_tboxes], Fin[n_boxes]],  # noqa: F821
+    box_starts: Arr[Fin[n_boxes], np.int32],  # noqa: F821
+    box_counts: Arr[Fin[n_boxes], T_int],  # noqa: F821
+    n_sources: np.int32,
+    mode_offsets: Arr[Fin[n_modes], np.int32],  # noqa: F821
+    tbox_valid: Arr[Fin[n_tboxes], np.int32],  # noqa: F821
+    tbox_slot_idx: Arr[Fin[n_tboxes], Fin[n_modes], np.int32],  # noqa: F821
+):
+    """Build validity mask and source slot table for each target box on device."""
+    n_modes = tbox_slot_idx.dom[0].size
+    for ib in tbox_valid.dom:
+        bid = target_boxes[ib]
+        valid = (
+            (box_counts[bid] == n_modes)
+            & (box_starts[bid] >= 0)
+            & (box_starts[bid] + n_modes <= n_sources)
+        )
+        tbox_valid[ib] = where(valid, np.int32(1), np.int32(0))
+        for m in tbox_slot_idx.dom[ib]:
+            tbox_slot_idx[ib, m] = where(
+                valid, box_starts[bid] + mode_offsets[m], np.int32(0)
+            )
+
+
+@kernel
+def box_mode_match(
+    target_boxes: Arr[Fin[n_tboxes], Fin[n_boxes]],  # noqa: F821
+    box_centers: Arr[Fin[dim], Fin[n_boxes], T_coord],  # noqa: F821
+    box_levels: Arr[Fin[n_boxes], T_int],  # noqa: F821
+    src_coords: Arr[Fin[dim], Fin[n_sources], T_coord],  # noqa: F821
+    tbox_valid: Arr[Fin[n_tboxes], np.int32],  # noqa: F821
+    tbox_slot_idx: Arr[Fin[n_tboxes], Fin[n_modes], Fin[n_sources]],  # noqa: F821
+    interp_points_1d: Arr[Fin[q_order], np.float64],  # noqa: F821
+    root_extent: np.float64,
+    tol: np.float64,
+    box_mode_ids: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
+    box_unmatched: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
+    tplt_buf: Scratch[Fin[n_tboxes], Fin[n_modes], Fin[dim], np.float64],  # noqa: F821
+    min_d_buf: Scratch[Fin[n_tboxes], Fin[n_modes], Fin[dim], np.float64],  # noqa: F821
+    best_r_buf: Scratch[Fin[n_tboxes], Fin[n_modes], Fin[dim], np.int64],  # noqa: F821
+    *,
+    dim: Const[int] = 2,
+):
+    """Match each box particle to its nearest tensor-product interpolation mode on device."""
+    q_order = interp_points_1d.dom.size
+    for ib in tbox_valid.dom:
+        bid = target_boxes[ib]
+        valid = tbox_valid[ib] != 0
+        extent = root_extent * exp2(-1.0 * box_levels[bid])
+        for m in box_mode_ids.dom[ib]:
+            if interp_points_1d.dom.size > 0:
+                sid = tbox_slot_idx[ib, m]
+                for ax in tplt_buf.dom[ib, m]:
+                    tplt_buf[ib, m, ax] = (
+                        src_coords[ax, sid] - box_centers[ax, bid]
+                    ) / extent + 0.5
+                    min_d_buf[ib, m, ax] = reduce_min(
+                        labs(tplt_buf[ib, m, ax] - interp_points_1d[r])
+                        for r in interp_points_1d.dom
+                    )
+                    best_r_buf[ib, m, ax] = reduce_min(
+                        where(
+                            labs(tplt_buf[ib, m, ax] - interp_points_1d[r])
+                            <= min_d_buf[ib, m, ax],
+                            r,
+                            q_order,
+                        )
+                        for r in interp_points_1d.dom
+                    )
+                if dim == 1:
+                    box_mode_ids[ib, m] = where(valid, best_r_buf[ib, m, 0], m)
+                    box_unmatched[ib, m] = where(
+                        valid & (min_d_buf[ib, m, 0] <= tol),
+                        0,
+                        where(valid, 1, 0),
+                    )
+                elif dim == 2:
+                    box_mode_ids[ib, m] = where(
+                        valid,
+                        best_r_buf[ib, m, 0] * q_order + best_r_buf[ib, m, 1],
+                        m,
+                    )
+                    box_unmatched[ib, m] = where(
+                        valid
+                        & (min_d_buf[ib, m, 0] <= tol)
+                        & (min_d_buf[ib, m, 1] <= tol),
+                        0,
+                        where(valid, 1, 0),
+                    )
+                else:
+                    box_mode_ids[ib, m] = where(
+                        valid,
+                        (best_r_buf[ib, m, 0] * q_order + best_r_buf[ib, m, 1])
+                        * q_order
+                        + best_r_buf[ib, m, 2],
+                        m,
+                    )
+                    box_unmatched[ib, m] = where(
+                        valid
+                        & (min_d_buf[ib, m, 0] <= tol)
+                        & (min_d_buf[ib, m, 1] <= tol)
+                        & (min_d_buf[ib, m, 2] <= tol),
+                        0,
+                        where(valid, 1, 0),
+                    )
+
+
+@kernel
+def box_mode_invert(
+    tbox_valid: Arr[Fin[n_tboxes], np.int32],  # noqa: F821
+    box_mode_ids: Arr[Fin[n_tboxes], Fin[n_modes], Fin[n_modes]],  # noqa: F821
+    tbox_slot_idx: Arr[Fin[n_tboxes], Fin[n_modes], np.int32],  # noqa: F821
+    box_mode_counts: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
+    inv_src_slot: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
+):
+    """Count mode hits and invert ``mode_id -> source_slot`` in O(n_modes) per box."""
+    for ib in tbox_valid.dom:
+        valid = tbox_valid[ib] != 0
+        for mid in box_mode_counts.dom[ib]:
+            box_mode_counts[ib, mid] = where(valid, 0, 1)
+            inv_src_slot[ib, mid] = 0
+        if valid:
+            for m in box_mode_ids.dom[ib]:
+                mid = box_mode_ids[ib, m]
+                box_mode_counts[ib, mid] += 1
+                inv_src_slot[ib, mid] += tbox_slot_idx[ib, m]
+
+
 # }}}
 
 
@@ -560,6 +752,121 @@ def volume_interp_reduce_schedule(
     raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
 
 
+@lru_cache(maxsize=16)
+def build_box_slot_idx_schedule(
+    transform_kind: str = "cpu", wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``build_box_slot_idx``."""
+    k = build_box_slot_idx
+    if transform_kind == "gpu":
+        return (
+            Schedule(k, target="opencl")
+            .split(k.b, int(wg_size))
+            .on_groups(k.b.outer, axis=0)
+            .on_items(k.b.inner, axis=0)
+        )
+    if transform_kind == "cpu":
+        return Schedule(k, target="opencl").on_groups(k.b)
+    raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
+
+
+@lru_cache(maxsize=16)
+def remap_box_pot_idx_schedule(
+    transform_kind: str = "cpu", wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``remap_box_pot_idx``."""
+    k = remap_box_pot_idx
+    if transform_kind == "gpu":
+        return (
+            Schedule(k, target="opencl")
+            .split(k.b, int(wg_size))
+            .on_groups(k.b.outer, axis=0)
+            .on_items(k.b.inner, axis=0)
+        )
+    if transform_kind == "cpu":
+        return Schedule(k, target="opencl").on_groups(k.b)
+    raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
+
+
+@lru_cache(maxsize=16)
+def box_extents_from_levels_schedule(
+    transform_kind: str = "cpu", wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_extents_from_levels``."""
+    k = box_extents_from_levels
+    if transform_kind == "gpu":
+        return (
+            Schedule(k, target="opencl")
+            .split(k.b, int(wg_size))
+            .on_groups(k.b.outer, axis=0)
+            .on_items(k.b.inner, axis=0)
+        )
+    if transform_kind == "cpu":
+        return Schedule(k, target="opencl").on_groups(k.b)
+    raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
+
+
+@lru_cache(maxsize=16)
+def build_tbox_slot_idx_schedule(
+    transform_kind: str = "cpu", wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``build_tbox_slot_idx``."""
+    k = build_tbox_slot_idx
+    if transform_kind == "gpu":
+        return (
+            Schedule(k, target="opencl")
+            .split(k.ib, int(wg_size))
+            .on_groups(k.ib.outer, axis=0)
+            .on_items(k.ib.inner, axis=0)
+        )
+    if transform_kind == "cpu":
+        return Schedule(k, target="opencl").on_groups(k.ib)
+    raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
+
+
+@lru_cache(maxsize=16)
+def box_mode_match_schedule(
+    dim: int, transform_kind: str = "cpu", wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_mode_match``."""
+    if dim not in (1, 2, 3):
+        raise NotImplementedError(f"unsupported dimension {dim}")
+    k = box_mode_match.specialize(dim=int(dim))
+    sched = (
+        Schedule(k, target="opencl")
+        .contract(k.tplt_buf, lambda ib, m, ax: ax, memory="private")
+        .contract(k.min_d_buf, lambda ib, m, ax: ax, memory="private")
+        .contract(k.best_r_buf, lambda ib, m, ax: ax, memory="private")
+    )
+    if transform_kind == "gpu":
+        return (
+            sched.split(k.ib, int(wg_size))
+            .on_groups(k.ib.outer, axis=0)
+            .on_items(k.ib.inner, axis=0)
+        )
+    if transform_kind == "cpu":
+        return sched.on_groups(k.ib)
+    raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
+
+
+@lru_cache(maxsize=16)
+def box_mode_invert_schedule(
+    transform_kind: str = "cpu", wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_mode_invert``."""
+    k = box_mode_invert
+    if transform_kind == "gpu":
+        return (
+            Schedule(k, target="opencl")
+            .split(k.ib, int(wg_size))
+            .on_groups(k.ib.outer, axis=0)
+            .on_items(k.ib.inner, axis=0)
+        )
+    if transform_kind == "cpu":
+        return Schedule(k, target="opencl").on_groups(k.ib)
+    raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
+
+
 # }}}
 
 
@@ -615,6 +922,21 @@ def _stack_axis_arrays_device(queue, axes_arrays, dtype):
         arr = to_device(queue, axes_arrays[ax], dtype=dtype, contiguous=True)
         out[ax] = arr
     return out
+
+
+def _prepare_box_centers_device(queue, box_centers, dim: int, n_boxes: int, coord_dtype):
+    """Return a C-contiguous ``(dim, n_boxes)`` device view of *box_centers* without host round-trips."""
+    target_dtype = np.dtype(coord_dtype)
+    if isinstance(box_centers, cla.Array) and box_centers.context == queue.context:
+        if box_centers.shape == (dim, n_boxes):
+            return to_device(queue, box_centers, dtype=target_dtype, contiguous=True)
+        sliced = box_centers[:dim, :n_boxes]
+        packed, _ = copy_2d_contiguous(queue, sliced)
+        if np.dtype(packed.dtype) != target_dtype:
+            packed = packed.astype(target_dtype, queue=queue)
+        return packed
+    centers_h = to_host(queue, box_centers)[:dim, :n_boxes]
+    return to_device(queue, np.ascontiguousarray(centers_h, dtype=target_dtype))
 
 
 def _compute_leaves_to_nodes_lookup_tol(tree, tol):
@@ -1038,19 +1360,25 @@ def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="
     mesh = elements_to_sources_lookup.discr.mesh
     dim = elements_to_sources_lookup.discr.dim
     template_simplex = np.ascontiguousarray(megroup.vertex_unit_coordinates().T)
-    starts = elements_to_sources_lookup.sources_in_element_starts.get(queue)
-    lists = np.ascontiguousarray(
-        elements_to_sources_lookup.sources_in_element_lists.get(queue), dtype=np.int32
+    starts_dev = to_device(
+        queue,
+        elements_to_sources_lookup.sources_in_element_starts,
+        dtype=np.int32,
+        contiguous=True,
+    )
+    lists_dev = to_device(
+        queue,
+        elements_to_sources_lookup.sources_in_element_lists,
+        dtype=np.int32,
+        contiguous=True,
     )
     tree = elements_to_sources_lookup.tree
     nsources, nunit_dofs = int(tree.nsources), int(degroup.unit_nodes.shape[1])
     value_dtype = np.dtype(np.result_type(dof_vec.dtype, np.float64))
     coord_dtype = np.dtype(np.result_type(tree.coord_dtype, mesh.vertices.dtype))
 
-    src_el_idx = np.repeat(np.arange(degroup.nelements, dtype=np.int32), np.diff(starts))
-    src_el_dev = to_device(queue, src_el_idx)
-    lists_dev = to_device(queue, lists)
-    n_slots = len(lists)
+    n_slots = int(lists_dev.size)
+    src_el_dev, _ = expand_csr_row_ids(queue, starts_dev, n_slots)
 
     bary_dev = _from_meshmode_source_barycentric_coords(
         actx,
@@ -1170,6 +1498,22 @@ def interpolate_to_meshmode(actx, potential, leaves_to_nodes_lookup, order="tree
 
 
 def _ensure_interpolation_target_coverage(multiplicity, queue):
+    """Raise ``ValueError`` if any interpolation target has non-positive multiplicity."""
+    if queue is not None and isinstance(multiplicity, cla.Array):
+        if int(multiplicity.size) == 0:
+            return
+        hi = (
+            (1 << 31)
+            if np.dtype(multiplicity.dtype) == np.int32
+            else ((1 << 63) - 1)
+        )
+        n_missing = count_out_of_range(queue, multiplicity, 1, hi)
+        if n_missing > 0:
+            raise ValueError(
+                "interpolation did not cover all targets "
+                f"({n_missing} targets missed by interpolation lookup)"
+            )
+        return
     if hasattr(multiplicity, "with_queue"):
         dev = multiplicity.with_queue(queue)
         if int(dev.size) == 0:
@@ -1213,7 +1557,40 @@ def _infer_tree_local_interp_points_1d(tree, traversal, q_order, queue):
     """Infer 1D reference nodes inside a leaf box from tree geometry."""
     if not hasattr(traversal, "target_boxes"):
         return None
-    target_boxes = _to_host_array(traversal.target_boxes, queue)
+    tboxes = traversal.target_boxes
+    if tboxes is None:
+        return None
+
+    if queue is not None and isinstance(tboxes, cla.Array):
+        if int(tboxes.size) == 0:
+            return None
+        box_id = int(tboxes[0:1].get(queue)[0])
+        start = int(tree.box_target_starts[box_id : box_id + 1].get(queue)[0])
+        count = int(tree.box_target_counts_cumul[box_id : box_id + 1].get(queue)[0])
+        if count < q_order**tree.dimensions:
+            return None
+        level = int(tree.box_levels[box_id : box_id + 1].get(queue)[0])
+        extent = float(tree.root_extent) * (0.5**level)
+        box_centers = tree.box_centers
+        if isinstance(box_centers, cla.Array):
+            if box_centers.flags.f_contiguous:
+                center_x = float(box_centers[:, box_id].get(queue)[0])
+            else:
+                center_x = float(box_centers[0, box_id : box_id + 1].get(queue)[0])
+        else:
+            center_x = float(np.asarray(box_centers)[0, box_id])
+        targets_x = tree.targets[0]
+        x_box = (
+            targets_x[start : start + count].get(queue)
+            if isinstance(targets_x, cla.Array)
+            else _to_host_array(targets_x, queue)[start : start + count]
+        )
+        pts = np.sort(
+            np.unique(np.round((x_box - center_x) / extent + 0.5, decimals=14))
+        )
+        return pts if len(pts) == q_order else None
+
+    target_boxes = _to_host_array(tboxes, queue)
     if target_boxes is None or len(target_boxes) == 0:
         return None
 
@@ -1231,12 +1608,10 @@ def _infer_tree_local_interp_points_1d(tree, traversal, q_order, queue):
     return pts if len(pts) == q_order else None
 
 
-def _build_box_mode_to_source_ids(
+def _build_box_mode_to_source_ids_host(
     tree, traversal, q_order, interp_points_1d, queue, match_tol=None
 ):
-    """Map per-box lexicographic mode ids to source indices in tree order."""
-    if not hasattr(traversal, "target_boxes"):
-        return None
+    """Host reference path (and error-diagnostic fallback) for mode-to-source mapping."""
     target_boxes = _to_host_array(traversal.target_boxes, queue)
     if target_boxes is None or len(target_boxes) == 0:
         return None
@@ -1289,6 +1664,154 @@ def _build_box_mode_to_source_ids(
         mode_to_source[start + mode_ids] = np.arange(start, start + count, dtype=np.int32)
 
     return cl.array.to_device(queue, mode_to_source)
+
+
+def _build_box_mode_to_source_ids(
+    tree, traversal, q_order, interp_points_1d, queue, match_tol=None
+):
+    """Map per-box lexicographic mode ids to source indices in tree order."""
+    if not hasattr(traversal, "target_boxes"):
+        return None
+    tboxes_raw = traversal.target_boxes
+    if tboxes_raw is None:
+        return None
+
+    dim = int(tree.dimensions)
+    if (
+        queue is None
+        or dim not in (1, 2, 3)
+        or not isinstance(tree.sources[0], cla.Array)
+        or not isinstance(tboxes_raw, cla.Array)
+    ):
+        return _build_box_mode_to_source_ids_host(
+            tree, traversal, q_order, interp_points_1d, queue, match_tol=match_tol
+        )
+    if int(tboxes_raw.size) == 0:
+        return None
+
+    n_sources = int(len(tree.sources[0]))
+    q_order = int(q_order)
+    expected_modes = int(q_order**dim)
+    interp_pts_arr = np.ascontiguousarray(interp_points_1d, dtype=np.float64)
+    if match_tol is None:
+        common = np.result_type(
+            interp_pts_arr.dtype, *[c.dtype for c in tree.sources[:dim]]
+        )
+        tol = (
+            max(1e-12, 32 * float(np.finfo(common).eps))
+            if np.issubdtype(common, np.floating)
+            else 1e-12
+        )
+    else:
+        tol = float(match_tol)
+
+    n_tboxes = int(tboxes_raw.size)
+    target_boxes_dev = to_device(queue, tboxes_raw, dtype=np.int32, contiguous=True)
+    box_starts_dev = to_device(
+        queue, tree.box_target_starts, dtype=np.int32, contiguous=True
+    )
+    box_counts_dev = to_device(queue, tree.box_target_counts_cumul, contiguous=True)
+    box_levels_dev = to_device(queue, tree.box_levels, contiguous=True)
+    coord_dtype = np.dtype(
+        np.result_type(tree.sources[0].dtype, tree.box_centers.dtype)
+    )
+    n_boxes = int(box_levels_dev.size)
+    box_centers_dev = _prepare_box_centers_device(
+        queue, tree.box_centers, dim, n_boxes, coord_dtype
+    )
+    src_coords_dev = _stack_axis_arrays_device(queue, tree.sources[:dim], coord_dtype)
+    interp_pts_dev = to_device(queue, interp_pts_arr, dtype=np.float64)
+    mode_offsets_dev = cla.arange(queue, expected_modes, dtype=np.int32)
+
+    tbox_valid_dev = cla.empty(queue, (n_tboxes,), dtype=np.int32)
+    tbox_slot_idx_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int32)
+    tf, wg_size = resolve_transform_kind(queue)
+    slot_compiled = build_tbox_slot_idx_schedule(tf, wg_size).compiled(queue.context)
+    slot_compiled(
+        queue=queue,
+        target_boxes=target_boxes_dev,
+        box_starts=box_starts_dev,
+        box_counts=box_counts_dev,
+        n_sources=np.int32(n_sources),
+        mode_offsets=mode_offsets_dev,
+        tbox_valid=tbox_valid_dev,
+        tbox_slot_idx=tbox_slot_idx_dev,
+    )
+    attach_event(tbox_valid_dev, slot_compiled.last_event)
+    attach_event(tbox_slot_idx_dev, slot_compiled.last_event)
+
+    box_mode_ids_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
+    box_unmatched_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
+    match_compiled = box_mode_match_schedule(dim, tf, wg_size).compiled(queue.context)
+    match_compiled(
+        queue=queue,
+        target_boxes=target_boxes_dev,
+        box_centers=box_centers_dev,
+        box_levels=box_levels_dev,
+        src_coords=src_coords_dev,
+        tbox_valid=tbox_valid_dev,
+        tbox_slot_idx=tbox_slot_idx_dev,
+        interp_points_1d=interp_pts_dev,
+        root_extent=np.float64(tree.root_extent),
+        tol=np.float64(tol),
+        box_mode_ids=box_mode_ids_dev,
+        box_unmatched=box_unmatched_dev,
+    )
+    attach_event(box_mode_ids_dev, match_compiled.last_event)
+    attach_event(box_unmatched_dev, match_compiled.last_event)
+
+    if count_out_of_range(queue, box_unmatched_dev.ravel(), 0, 1) > 0:
+        return _build_box_mode_to_source_ids_host(
+            tree, traversal, q_order, interp_points_1d, queue, match_tol=match_tol
+        )
+
+    box_mode_ids_i32 = box_mode_ids_dev.astype(np.int32, queue=queue)
+    box_mode_counts_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
+    inv_src_slot_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
+    inv_compiled = box_mode_invert_schedule(tf, wg_size).compiled(queue.context)
+    inv_compiled(
+        queue=queue,
+        tbox_valid=tbox_valid_dev,
+        box_mode_ids=box_mode_ids_i32,
+        tbox_slot_idx=tbox_slot_idx_dev,
+        box_mode_counts=box_mode_counts_dev,
+        inv_src_slot=inv_src_slot_dev,
+    )
+    attach_event(box_mode_counts_dev, inv_compiled.last_event)
+    attach_event(inv_src_slot_dev, inv_compiled.last_event)
+
+    if count_out_of_range(queue, box_mode_counts_dev.ravel(), 1, 2) > 0:
+        return _build_box_mode_to_source_ids_host(
+            tree, traversal, q_order, interp_points_1d, queue, match_tol=match_tol
+        )
+
+    mode_to_source_dev = cla.arange(queue, n_sources, dtype=np.int32)
+    n_invalid = count_out_of_range(queue, tbox_valid_dev, 1, 2)
+    inv_src_i32 = inv_src_slot_dev.astype(np.int32, queue=queue)
+    if n_invalid == 0:
+        scatter_boxes(
+            queue,
+            inv_src_i32.ravel(),
+            tbox_slot_idx_dev.ravel(),
+            mode_to_source_dev,
+            accumulate=False,
+        )
+    elif n_invalid < n_tboxes:
+        valid_rows = np.flatnonzero(tbox_valid_dev.get(queue) != 0).astype(np.int32)
+        valid_rows_dev = cla.to_device(queue, valid_rows)
+        from volumential._runtime.tensor_ops import gather_boxes
+
+        valid_slots, evt_s = gather_boxes(queue, tbox_slot_idx_dev, valid_rows_dev)
+        valid_vals, evt_v = gather_boxes(queue, inv_src_i32, valid_rows_dev)
+        scatter_boxes(
+            queue,
+            valid_vals.ravel(),
+            valid_slots.ravel(),
+            mode_to_source_dev,
+            accumulate=False,
+            wait_for=[evt_s, evt_v],
+        )
+    return mode_to_source_dev
 
 
 @lru_cache(maxsize=32)
@@ -1381,9 +1904,9 @@ def interpolate_volume_potential(
     if evt is not None:
         evt.wait()
 
-    starts_h = to_host(queue, starts).astype(np.int64)
-    lists_h = to_host(queue, lists).astype(np.int32)
-    n_pairs = int(lists_h.size)
+    starts_i32_dev = to_device(queue, starts, dtype=np.int32, contiguous=True)
+    lists_i32_dev = to_device(queue, lists, dtype=np.int32, contiguous=True)
+    n_pairs = int(lists_i32_dev.size)
 
     interp_1d = _infer_tree_local_interp_points_1d(tree, traversal, q_order, queue)
     if interp_1d is None:
@@ -1408,34 +1931,71 @@ def interpolate_volume_potential(
         )
 
     n_box_modes_expected = int(q_order**dim)
-    box_levels_h = to_host(queue, tree.box_levels).astype(np.int32)
-    n_boxes = int(box_levels_h.size)
-    box_starts_h = to_host(queue, tree.box_target_starts).astype(np.int64)
-    box_counts_h = to_host(queue, tree.box_target_counts_cumul).astype(np.int64)
+    box_levels_dev = to_device(queue, tree.box_levels, contiguous=True)
+    n_boxes = int(box_levels_dev.size)
+    box_starts_dev = to_device(
+        queue, tree.box_target_starts, dtype=np.int32, contiguous=True
+    )
+    box_counts_dev = to_device(queue, tree.box_target_counts_cumul, contiguous=True)
+    n_sources = int(len(tree.sources[0]))
 
-    valid_boxes = np.flatnonzero(box_counts_h == n_box_modes_expected)
-    if n_pairs == 0 or valid_boxes.size == 0:
+    tf, wg_size = resolve_transform_kind(queue)
+    box_valid_dev = cla.empty(queue, (n_boxes,), dtype=np.int32)
+    box_slot_idx_dev = cla.empty(queue, (n_boxes, n_box_modes_expected), dtype=np.int32)
+    mode_offsets_dev = cla.arange(queue, n_box_modes_expected, dtype=np.int32)
+    slot_compiled = build_box_slot_idx_schedule(tf, wg_size).compiled(queue.context)
+    slot_compiled(
+        queue=queue,
+        box_starts=box_starts_dev,
+        box_counts=box_counts_dev,
+        n_sources=np.int32(n_sources),
+        mode_offsets=mode_offsets_dev,
+        box_valid=box_valid_dev,
+        box_slot_idx=box_slot_idx_dev,
+    )
+    attach_event(box_valid_dev, slot_compiled.last_event)
+    attach_event(box_slot_idx_dev, slot_compiled.last_event)
+
+    n_invalid_boxes = count_out_of_range(queue, box_valid_dev, 1, 2)
+    if n_pairs == 0 or n_invalid_boxes == n_boxes:
         _ensure_interpolation_target_coverage(np.zeros(n_points, dtype=np.int32), queue)
         return cla.zeros(queue, n_points, dtype=output_dtype)
 
-    if mode_to_source_ids is None:
-        mode_to_source_h = np.arange(len(tree.sources[0]), dtype=np.int32)
-    else:
-        mode_to_source_h = to_host(queue, mode_to_source_ids).astype(np.int32)
+    cur_idx_dev = box_slot_idx_dev
+    if mode_to_source_ids is not None:
+        m2s_dev = to_device(queue, mode_to_source_ids, dtype=np.int32, contiguous=True)
+        remapped_dev = cla.empty(
+            queue, (n_boxes, n_box_modes_expected), dtype=np.int32
+        )
+        remap_compiled = remap_box_pot_idx_schedule(tf, wg_size).compiled(queue.context)
+        remap_compiled(
+            queue=queue,
+            box_valid=box_valid_dev,
+            in_idx=cur_idx_dev,
+            table=m2s_dev,
+            out_idx=remapped_dev,
+        )
+        attach_event(remapped_dev, remap_compiled.last_event)
+        cur_idx_dev = remapped_dev
 
-    if potential_in_tree_order:
-        user_mode_h = np.arange(len(tree.user_source_ids), dtype=np.int32)
+    if not potential_in_tree_order:
+        user_ids_dev = to_device(
+            queue, tree.user_source_ids, dtype=np.int32, contiguous=True
+        )
+        box_pot_idx_dev = cla.empty(
+            queue, (n_boxes, n_box_modes_expected), dtype=np.int32
+        )
+        remap_compiled = remap_box_pot_idx_schedule(tf, wg_size).compiled(queue.context)
+        remap_compiled(
+            queue=queue,
+            box_valid=box_valid_dev,
+            in_idx=cur_idx_dev,
+            table=user_ids_dev,
+            out_idx=box_pot_idx_dev,
+        )
+        attach_event(box_pot_idx_dev, remap_compiled.last_event)
     else:
-        user_mode_h = to_host(queue, tree.user_source_ids).astype(np.int32)
-
-    box_valid_h = np.zeros(n_boxes, dtype=np.int32)
-    box_valid_h[valid_boxes] = 1
-    box_pot_idx_h = np.zeros((n_boxes, n_box_modes_expected), dtype=np.int32)
-    idx_grid = (
-        box_starts_h[valid_boxes, None]
-        + np.arange(n_box_modes_expected, dtype=np.int64)[None, :]
-    )
-    box_pot_idx_h[valid_boxes] = user_mode_h[mode_to_source_h[idx_grid]]
+        box_pot_idx_dev = cur_idx_dev
 
     coord_dtype = np.dtype(
         np.result_type(target_points[0].dtype, tree.box_centers.dtype)
@@ -1445,17 +2005,24 @@ def interpolate_volume_potential(
     work_dtype = np.dtype(np.result_type(val_dtype, np.float64))
 
     target_coords_dev = _stack_axis_arrays_device(queue, target_points, coord_dtype)
-    box_centers_h = to_host(queue, tree.box_centers)[:dim, :n_boxes]
-    box_centers_dev = to_device(
-        queue, np.ascontiguousarray(box_centers_h, dtype=coord_dtype)
+    box_centers_dev = _prepare_box_centers_device(
+        queue, tree.box_centers, dim, n_boxes, coord_dtype
     )
-    pair_tpid_h = np.repeat(np.arange(n_points, dtype=np.int32), np.diff(starts_h))
+    pair_tpid_dev, _ = expand_csr_row_ids(queue, starts_i32_dev, n_pairs)
 
     pair_val_dev = cla.empty(queue, n_pairs, dtype=work_dtype)
     pair_valid_dev = cla.empty(queue, n_pairs, dtype=np.int32)
 
-    box_extents_h = float(tree.root_extent) * np.exp2(-box_levels_h.astype(np.float64))
-    tf, wg_size = resolve_transform_kind(queue)
+    box_extents_dev = cla.empty(queue, (n_boxes,), dtype=np.float64)
+    ext_compiled = box_extents_from_levels_schedule(tf, wg_size).compiled(queue.context)
+    ext_compiled(
+        queue=queue,
+        box_levels=box_levels_dev,
+        root_extent=np.float64(tree.root_extent),
+        out=box_extents_dev,
+    )
+    attach_event(box_extents_dev, ext_compiled.last_event)
+
     pair_compiled = volume_interp_pair_schedule(dim, tf, wg_size).compiled(
         queue.context
     )
@@ -1463,15 +2030,15 @@ def interpolate_volume_potential(
         queue=queue,
         target_coords=target_coords_dev,
         box_centers=box_centers_dev,
-        box_extents=to_device(queue, box_extents_h),
-        box_valid=to_device(queue, box_valid_h),
-        box_pot_idx=to_device(queue, box_pot_idx_h),
+        box_extents=box_extents_dev,
+        box_valid=box_valid_dev,
+        box_pot_idx=box_pot_idx_dev,
         mode_axis=to_device(queue, _mode_axis_table(dim, q_order)),
         blpoints=to_device(queue, blpoints_host),
         blweights=to_device(queue, blweights_host),
         potential=potential_dev,
-        pair_tpid=to_device(queue, pair_tpid_h),
-        pair_box=to_device(queue, lists_h),
+        pair_tpid=pair_tpid_dev,
+        pair_box=lists_i32_dev,
         pair_val=pair_val_dev,
         pair_valid=pair_valid_dev,
     )
@@ -1480,7 +2047,6 @@ def interpolate_volume_potential(
 
     p_out = cla.empty(queue, n_points, dtype=output_dtype)
     multiplicity = cla.empty(queue, n_points, dtype=np.int32)
-    starts_i32_dev = to_device(queue, np.ascontiguousarray(starts_h, dtype=np.int32))
 
     reduce_compiled = volume_interp_reduce_schedule(tf, wg_size).compiled(
         queue.context
