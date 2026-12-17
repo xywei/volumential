@@ -63,6 +63,10 @@ Module map
   builder, table marshalling, and per-queue device payload caching.
 * :mod:`volumential.tables.duffy` — specialized 2D/ND CPU Duffy quadrature
   for algebraic singular kernels.
+* :mod:`volumential.tables.identity` — 3D Laplace near-field tables from a
+  dimension-reducing identity in the Legendre basis (source region, homogeneous
+  channel, and table layout kept apart), with slab and tensor Gauss routes for
+  far targets and a build certificate.
 * :mod:`volumential.tables.windowed_rke` — fast separable windowed reduced
   kernel expansion (RKE) table assembly with unit-box caching, separable
   singular-channel quadrature, and certificates.

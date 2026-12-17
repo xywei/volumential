@@ -132,6 +132,7 @@ particle-scaling
 native-volume
 complete-2d-windowed
 complete-3d-windowed
+identity-laplace3d
 ```
 
 {doc}`near-field-feasibility` compares interpolation and matrix factorization
@@ -145,6 +146,10 @@ registration and a verified reload for order-four Yukawa and Helmholtz tables.
 
 {doc}`complete-3d-windowed` gives the 3D comparison with direct-volume
 references and native batched Duffy tables at matched accuracy.
+
+{doc}`identity-laplace3d` compares identity-built and Duffy-built 3D Laplace
+tables for accuracy against independent high-precision references, build time
+and memory, and records how the small-order route cap was chosen.
 
 {doc}`native-volume` measures uniform and graded native Laplace volume solves,
 including memory and accuracy as quadrature, expansion order, and target radius vary.
