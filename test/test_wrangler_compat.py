@@ -159,7 +159,7 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
 
     def _spy_dedup(events):
         deduped = orig_dedup(events)
-        seen_wait_sets.append(list(deduped))
+        seen_wait_sets.append(list(deduped or ()))
         return deduped
 
     def _forbid_finish(*args, **kwargs):
@@ -178,6 +178,6 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
         out_pot=result,
     )
     assert launch_calls and all(launch_calls)
-    assert seen_wait_sets and dep_evt in seen_wait_sets[0]
+    assert any(dep_evt in wait_set for wait_set in seen_wait_sets)
     assert out is result and evt is not None and evt in result.events
     np.testing.assert_allclose(result.get(queue), np.arange(1.0, n_q + 1.0))

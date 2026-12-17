@@ -1328,8 +1328,6 @@ def execute_list1_loopy(
             wait_for=list(getattr(mode_coefs_dev, "events", ())) or None,
         )
         coef_dtype = work_dtype
-        if getattr(mode_coefs_dev, "events", ()):
-            last_evt = mode_coefs_dev.events[-1]
 
     def _run_cpu_main() -> None:
         nonlocal last_evt
