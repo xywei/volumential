@@ -2102,6 +2102,13 @@ def invert_permutation(
         attach_event(out_arr, evt)
         return out_arr, evt
 
+    if out_dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
+        signed_idx_dtype = np.int32 if n_val < (1 << 31) else np.int64
+        mapped_signed = src_arr.astype(signed_idx_dtype, queue=queue)
+        events = collect_events(wait_for, src_arr, mapped_signed, out_arr)
+    else:
+        mapped_signed = src_arr
+
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     evt = _launch_with_wg_fallback(
         invert_permutation_schedule,
@@ -2110,7 +2117,7 @@ def invert_permutation(
         (wg_size,),
         (1,),
         wait_for=events,
-        mapped_ids=src_arr,
+        mapped_ids=mapped_signed,
         inv_ids=out_arr,
     )
     attach_event(out_arr, evt)

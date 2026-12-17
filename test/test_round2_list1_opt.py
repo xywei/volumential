@@ -19,7 +19,6 @@ import pyopencl.array as cla
 import sumpy.expansion.local as sel
 import sumpy.expansion.multipole as sem
 import sumpy.kernel as sknl
-from test._opencl_test_utils import create_fp64_context_or_skip
 
 from volumential.fmm.driver import drive_volume_fmm
 from volumential.fmm.pde_conforming.config import PDEConformingConfig
@@ -47,6 +46,12 @@ from volumential.tables.list1 import (
     list1_canon_local_gpu_schedule,
 )
 from volumential.tables.table import DuffyBuildConfig
+
+
+try:
+    from _opencl_test_utils import create_fp64_context_or_skip
+except ImportError:
+    from test._opencl_test_utils import create_fp64_context_or_skip
 
 
 # {{{ 1. Codegen, local-barrier proof & portability unit tests

@@ -2016,7 +2016,7 @@ def box_dmk_sog_self(
       a **single fused vectorized kernel** across all ``M`` modes and all ``d``
       axes with **zero global intermediate buffers**.
     - On GPU (when per-box ``t0`` fits within ``min(32 KiB, local_mem_size // 2)``),
-      dispatches each mode through fused ``__local`` :func:`tensor_contract_nd`
+      dispatches each mode through fused ``__local`` ``tensor_contract_nd``
       accumulating directly into ``out_leaf_dev`` with **zero global intermediate
       buffers**.
     - Falls back to chunked directional sweeps for unusually large ``q``.
