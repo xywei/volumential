@@ -1112,16 +1112,25 @@ def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cac
             seen_sizes.append(size)
             raise RuntimeError("stop-before-alloc")
 
-    app, backend = get_opencl_fft_app(
-        wrangler._actx,
+    orig_opencl_fft_app = tind.opencl_fft_app
+    raw_fft = orig_opencl_fft_app(
         shape=(10, 4096),
         dtype=np.dtype(np.complex128),
         inverse=False,
     )
+    app = raw_fft[0] if isinstance(raw_fft, tuple) else raw_fft
 
-    def _recording_app(queue, *, y, wait_for=None):
-        seen_shapes.append(y.shape)
-        return app(queue, y=y, wait_for=wait_for, allocator=_StopAllocator())
+    def _recording_app(queue, *args, **kwargs):
+        y = kwargs.get("y", args[0] if args else None)
+        if y is not None:
+            seen_shapes.append(y.shape)
+        return app(queue, *args, allocator=_StopAllocator(), **kwargs)
+
+    wrapped_fft = (
+        (_recording_app, *raw_fft[1:])
+        if isinstance(raw_fft, tuple)
+        else _recording_app
+    )
 
     fake_data = cl.array.zeros(fp64_queue, 1, dtype=np.complex128).data
     int32_shaped = cl.array.Array(
@@ -1132,8 +1141,7 @@ def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cac
     )
     assert type(int32_shaped.shape[0]) is np.int32
 
-    orig_opencl_fft_app = tind.opencl_fft_app
-    tind.opencl_fft_app = lambda *_args, **_kwargs: (_recording_app, backend)
+    tind.opencl_fft_app = lambda *_args, **_kwargs: wrapped_fft
     try:
         with pytest.raises(RuntimeError, match="stop-before-alloc"):
             wrangler.run_opencl_fft(
