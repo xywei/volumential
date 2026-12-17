@@ -76,7 +76,7 @@ Tables and numerics
   raises it again. Pass an explicit `DuffyBuildConfig` with a supported order,
   or with `"tanh-sinh-fast"`, to replace it
   ({doc}`user-guide/table-build-routing`).
-: [#306](https://github.com/xywei/volumential/pull/306) — make the 3D
+: [#308](https://github.com/xywei/volumential/pull/308) — make the 3D
   PDE-conforming near field as accurate as the plain List 1 tables at the
   nodes. The 3D default target degree for second-order PDEs (Laplace,
   Helmholtz, Yukawa) was `q + 1`, which truncated smooth content of the
