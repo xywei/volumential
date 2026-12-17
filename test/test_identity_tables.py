@@ -287,6 +287,21 @@ def test_segment_moments_at_a_subnormal_squared_distance():
     assert abs(e[0, 0] - want_e0) < 1e-14
 
 
+@pytest.mark.parametrize(("axial", "dist"), [
+    (-1.0, 2.0**-54), (1.0, 2.0**-54),
+    (-1.0 - 2.0**-52, 2.0**-60), (1.0 + 2.0**-52, 2.0**-60),
+])
+def test_segment_moments_near_an_endpoint(axial, dist):
+    # r_- + 1 + eta rounded to zero at eta = -1, r_- = 2^-54 (and r_+ at +1)
+    channel = InverseDistanceChannel()
+    f, e = channel.segment_moments(np.array([dist * dist]), np.array([axial]),
+                                   4, 2)
+    assert e is not None
+    assert np.all(np.isfinite(f)) and np.all(np.isfinite(e))
+    want_f0 = math.asinh((1.0 - axial) / dist) + math.asinh((1.0 + axial) / dist)
+    assert abs(f[0, 0] - want_f0) < 1e-14 * want_f0
+
+
 def test_face_recurrence_matches_semianalytic():
     n = 8
     rng = np.random.default_rng(7)
@@ -477,10 +492,14 @@ def test_every_entry_reads_back_through_symmetry_reconstruction(q):
     rows = identity_cardinal_rows(targets.reshape(3, -1).T, q)
     direct = rows.reshape(table.n_cases, nq, nq)[case, tgt, mode]
     scale = float(np.max(np.abs(direct)))
-    assert np.max(np.abs(read - direct)) < 1e-13 * scale
+    # the stored entry and the direct row are identity evaluations at two
+    # symmetric images of a target, equal up to rounding the identity route
+    # amplifies (about 1e-13 of the scale at q = 4 to 6); a layout error
+    # would be of the order of the scale
+    assert np.max(np.abs(read - direct)) < REFERENCE_BAR * scale
     rng = np.random.default_rng(q)
     for i in rng.choice(full.size, size=200, replace=False):
-        assert abs(table.get_entry_data(int(i)) - direct[i]) < 1e-13 * scale
+        assert abs(table.get_entry_data(int(i)) - direct[i]) < REFERENCE_BAR * scale
 
 
 def test_level_and_extent_scaling_is_exact():

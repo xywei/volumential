@@ -490,17 +490,19 @@ def _lambda_minus_one(
     beyond = eta > 1.0
     before = eta < -1.0
     with np.errstate(divide="ignore", invalid="ignore"):
+        # the endpoint offsets 1 -+ eta are formed first: they are exact near
+        # the endpoints, where r_+- may be far below one unit roundoff of 1
         out[inside] = 0.5 * (
-            d2[inside] / (rp[inside] + 1.0 - eta[inside])
-            + d2[inside] / (rm[inside] + 1.0 + eta[inside])
+            d2[inside] / (rp[inside] + (1.0 - eta[inside]))
+            + d2[inside] / (rm[inside] + (1.0 + eta[inside]))
         )
         out[beyond] = 0.5 * (
-            rp[beyond] + eta[beyond] - 1.0
-            + d2[beyond] / (rm[beyond] + 1.0 + eta[beyond])
+            rp[beyond] + (eta[beyond] - 1.0)
+            + d2[beyond] / (rm[beyond] + (1.0 + eta[beyond]))
         )
         out[before] = 0.5 * (
-            rm[before] - eta[before] - 1.0
-            + d2[before] / (rp[before] + 1.0 - eta[before])
+            rm[before] + (-1.0 - eta[before])
+            + d2[before] / (rp[before] + (1.0 - eta[before]))
         )
     return out
 
