@@ -267,11 +267,14 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     oracle = IslOracle()
     checked: set[str] = set()
 
-    # 1. Layer 0: volumential._runtime.tensor_ops (7 kernels)
+    # 1. Layer 0: volumential._runtime.tensor_ops (15 kernels)
     _assert_all_obligations_decided(
         oracle,
         tensor_ops.pack_int_to_inexact_kernel,
-        [tensor_ops._pack_int_to_inexact_schedule()],
+        [
+            tensor_ops._pack_int_to_inexact_schedule("cpu"),
+            tensor_ops._pack_int_to_inexact_schedule("gpu", 64),
+        ],
         checked,
     )
     for take_real in (False, True):
@@ -369,8 +372,61 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         ],
         checked,
     )
+    for kern, sched_fn in (
+        (
+            tensor_ops.copy_2d_contiguous_kernel,
+            tensor_ops.copy_2d_contiguous_schedule,
+        ),
+        (
+            tensor_ops.permute_leaf_local_kernel,
+            tensor_ops.permute_leaf_local_schedule,
+        ),
+        (
+            tensor_ops.permute_leaf_factored_kernel,
+            tensor_ops.permute_leaf_factored_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [
+                sched_fn("cpu"),
+                sched_fn("gpu", 16),
+                sched_fn("gpu", 1, 16),
+                sched_fn("gpu", 4, 4),
+            ],
+            checked,
+        )
+    for kern, sched_fn in (
+        (
+            tensor_ops.invert_permutation_kernel,
+            tensor_ops.invert_permutation_schedule,
+        ),
+        (
+            tensor_ops.count_out_of_range_kernel,
+            tensor_ops.count_out_of_range_schedule,
+        ),
+        (
+            tensor_ops.count_indexed_mismatch_kernel,
+            tensor_ops.count_indexed_mismatch_schedule,
+        ),
+        (
+            tensor_ops.modulo_int_kernel,
+            tensor_ops.modulo_int_schedule,
+        ),
+        (
+            tensor_ops.expand_csr_row_ids_kernel,
+            tensor_ops.expand_csr_row_ids_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [sched_fn("cpu"), sched_fn("gpu", 64)],
+            checked,
+        )
 
-    # 2. Layer 2: volumential.mesh.interpolation (6 kernels)
+    # 2. Layer 2: volumential.mesh.interpolation (12 kernels)
     _assert_all_obligations_decided(
         oracle,
         mesh_interp.from_meshmode_resampling,
@@ -431,6 +487,33 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         ],
         checked,
     )
+    for kern, sched_fn in (
+        (mesh_interp.build_box_slot_idx, mesh_interp.build_box_slot_idx_schedule),
+        (mesh_interp.remap_box_pot_idx, mesh_interp.remap_box_pot_idx_schedule),
+        (
+            mesh_interp.box_extents_from_levels,
+            mesh_interp.box_extents_from_levels_schedule,
+        ),
+        (mesh_interp.build_tbox_slot_idx, mesh_interp.build_tbox_slot_idx_schedule),
+        (mesh_interp.box_mode_invert, mesh_interp.box_mode_invert_schedule),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [sched_fn("cpu"), sched_fn("gpu", 64)],
+            checked,
+        )
+    for dim in (1, 2, 3):
+        _assert_all_obligations_decided(
+            oracle,
+            mesh_interp.box_mode_match.specialize(dim=dim),
+            [
+                mesh_interp.box_mode_match_schedule(dim, "cpu"),
+                mesh_interp.box_mode_match_schedule(dim, "gpu", 64),
+            ],
+            checked,
+            base_name=mesh_interp.box_mode_match.term.name,
+        )
 
     # 3. Layer 3: volumential.tables.list1 (6 kernels)
     _assert_all_obligations_decided(

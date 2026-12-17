@@ -22,6 +22,7 @@ from modepy import LegendreGaussQuadrature
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import _array_layout_cache_token  # noqa: F401
+from volumential._runtime.tensor_ops import count_indexed_mismatch, modulo_int
 from volumential.mesh.tree import (
     BoxTree,
     QuadratureOnBoxTree,
@@ -295,16 +296,20 @@ def _compute_box_local_ids(queue, tree, n_q_points: int) -> cl.array.Array:
             "to coincide (tree.sources_are_targets=True)"
         )
 
-    n_particles = tree.ntargets
-    if n_particles % n_q_points != 0:
+    n_particles = int(tree.ntargets)
+    n_q = int(n_q_points)
+    if n_q <= 0:
+        raise ValueError(f"n_q_points must be positive, got {n_q_points!r}")
+    if n_particles % n_q != 0:
         raise ValueError("particle count is not divisible by box-local quadrature size")
 
-    user_local_ids = np.tile(
-        np.arange(n_q_points, dtype=np.int32),
-        n_particles // n_q_points,
-    )
-    sorted_target_ids = tree.sorted_target_ids.get(queue)
-    return cl.array.to_device(queue, user_local_ids[sorted_target_ids])
+    sorted_ids = tree.sorted_target_ids
+    if queue is not None and isinstance(sorted_ids, cl.array.Array):
+        local_ids, _ = modulo_int(queue, sorted_ids, n_q, out_dtype=np.int32)
+        return local_ids
+
+    sorted_host = sorted_ids.get(queue) if hasattr(sorted_ids, "get") else np.asarray(sorted_ids)
+    return cl.array.to_device(queue, np.ascontiguousarray(sorted_host % n_q, dtype=np.int32))
 
 
 def _validate_table_box_particle_layout(
@@ -315,6 +320,19 @@ def _validate_table_box_particle_layout(
     n_q_points: int,
 ) -> None:
     """Raise unless every active box holds exactly *n_q_points* particles."""
+    n_q = int(n_q_points)
+    if queue is not None and isinstance(
+        tree.box_target_counts_nonchild, cl.array.Array
+    ):
+        bad_t = count_indexed_mismatch(
+            queue, tree.box_target_counts_nonchild, target_boxes, n_q
+        )
+        bad_s = count_indexed_mismatch(
+            queue, tree.box_target_counts_nonchild, source_boxes, n_q
+        )
+        if bad_t == 0 and bad_s == 0:
+            return
+
     box_counts = tree.box_target_counts_nonchild.get(queue)
 
     if hasattr(target_boxes, "get"):
@@ -330,17 +348,17 @@ def _validate_table_box_particle_layout(
     target_counts = box_counts[target_box_ids]
     source_counts = box_counts[source_box_ids]
 
-    target_ok = np.all(target_counts == n_q_points)
-    source_ok = np.all(source_counts == n_q_points)
+    target_ok = np.all(target_counts == n_q)
+    source_ok = np.all(source_counts == n_q)
     if target_ok and source_ok:
         return
 
-    bad_target = np.unique(target_counts[target_counts != n_q_points])
-    bad_source = np.unique(source_counts[source_counts != n_q_points])
+    bad_target = np.unique(target_counts[target_counts != n_q])
+    bad_source = np.unique(source_counts[source_counts != n_q])
 
     raise ValueError(
         "table-based near-field evaluation requires exactly "
-        f"{n_q_points} quadrature points per active source/target box; "
+        f"{n_q} quadrature points per active source/target box; "
         f"found target counts {bad_target.tolist()} and source counts "
         f"{bad_source.tolist()}. Build the particle tree from the mesh box-tree "
         "(build_particle_tree_from_box_tree) to preserve per-cell quadrature layout."

@@ -21,10 +21,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise, product
 from numbers import Real
+from typing import Any
 
 import numpy as np
 import pyopencl as cl
@@ -32,7 +33,8 @@ import pyopencl.array as cla
 from loopty import Arr, Distinct, Fin, Ragged, Rows, Schedule, kernel, reduce_sum
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential._runtime.device import resolve_transform_kind
+from volumential._runtime.device import resolve_transform_kind, to_device
+from volumential._runtime.tensor_ops import tensor_contract_nd
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 from volumential.mesh.meshgen import _array_layout_cache_token
 
@@ -162,6 +164,20 @@ class List4UpsampledSources:
     box_source_counts_nonchild: np.ndarray
     #: 1D separable upsampling operator ``(fine_q_order, q_order)`` when known.
     matrix_1d: np.ndarray | None = None
+    _u1_dev_cache: dict[Any, cla.Array] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def _get_u1_dev(self, queue: cl.CommandQueue) -> cla.Array:
+        """Return ``matrix_1d`` on *queue*'s device, cached once per OpenCL context."""
+        ctx = queue.context
+        cached = self._u1_dev_cache.get(ctx)
+        if cached is not None:
+            return cached
+        assert self.matrix_1d is not None
+        u1_dev = to_device(queue, np.ascontiguousarray(self.matrix_1d))
+        self._u1_dev_cache[ctx] = u1_dev
+        return u1_dev
 
     @property
     def nsources(self) -> int:
@@ -204,31 +220,28 @@ class List4UpsampledSources:
 
     def upsample_device(self, actx, strengths, gather, matrix):
         """Interpolate tree-order strengths on device using 1D sum-factorized contractions."""
-        coarse = strengths.with_queue(actx.queue)[gather.reshape(-1)]
+        queue = actx.queue
+        coarse = strengths.with_queue(queue)[gather.reshape(-1)]
         nbox = self.gather.shape[0]
         dim = self.sources.shape[0]
-        if self.matrix_1d is not None and nbox > 0 and dim in (1, 2, 3):
-            c_q = self.matrix_1d.shape[1]
-            u1_dev = cla.to_device(
-                actx.queue, np.ascontiguousarray(self.matrix_1d)
+        if nbox == 0:
+            out_dtype = np.result_type(strengths.dtype, self.matrix.dtype)
+            return cla.empty(queue, (0,), dtype=out_dtype)
+        if self.matrix_1d is not None and dim in (1, 2, 3):
+            c_q = int(self.matrix_1d.shape[1])
+            u1_dev = self._get_u1_dev(queue)
+            out, _ = tensor_contract_nd(
+                queue,
+                coarse.reshape((nbox, *([c_q] * dim))),
+                [u1_dev] * dim,
             )
-            if dim == 1:
-                return actx.einsum(
-                    "fi,bi->bf", u1_dev, coarse.reshape(nbox, c_q)
-                ).reshape(-1)
-            if dim == 2:
-                t1 = actx.einsum(
-                    "gj,bij->big", u1_dev, coarse.reshape(nbox, c_q, c_q)
-                )
-                return actx.einsum("fi,big->bfg", u1_dev, t1).reshape(-1)
-            t1 = actx.einsum(
-                "hk,bijk->bijh", u1_dev, coarse.reshape(nbox, c_q, c_q, c_q)
-            )
-            t2 = actx.einsum("gj,bijh->bigh", u1_dev, t1)
-            return actx.einsum("fi,bigh->bfgh", u1_dev, t2).reshape(-1)
-        return actx.einsum(
-            "fc,bc->bf", matrix, coarse.reshape(self.gather.shape)
-        ).reshape(-1)
+            return out.reshape(-1)
+        out, _ = tensor_contract_nd(
+            queue,
+            coarse.reshape(self.gather.shape),
+            [matrix],
+        )
+        return out.reshape(-1)
 
     def upsample_gathered(self, coarse: np.ndarray) -> np.ndarray:
         """Return upsampled strengths from strengths already gathered in :attr:`gather` order."""

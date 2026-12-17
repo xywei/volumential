@@ -95,6 +95,11 @@ def ensure_contiguous_device(
                 "strided non-contiguous device arrays are not supported; "
                 "pass a C- or Fortran-contiguous array"
             )
+        if arr.ndim == 2:
+            from volumential._runtime.tensor_ops import copy_2d_contiguous
+
+            out, _ = copy_2d_contiguous(queue, arr, wait_for=wait_for)
+            return out
         if wait_for:
             cl.wait_for_events(list(wait_for))
         return cla.to_device(queue, np.ascontiguousarray(arr.get(queue=queue)))
@@ -353,17 +358,19 @@ def inverse_id_map(
     queue: cl.CommandQueue, mapped_ids: np.ndarray | cla.Array
 ) -> np.ndarray | cla.Array:
     """Return the inverse permutation of *mapped_ids*, preserving host/device kind."""
-    cl_array = False
     if isinstance(mapped_ids, cla.Array):
-        cl_array = True
-        mapped_ids = mapped_ids.get(queue)
+        if mapped_ids.ndim == 1 and int(mapped_ids.size) < (1 << 31):
+            from volumential._runtime.tensor_ops import invert_permutation
+
+            inv_dev, _ = invert_permutation(queue, mapped_ids)
+            return inv_dev
+        host_ids = mapped_ids.get(queue)
+        inv_host = np.zeros_like(host_ids)
+        inv_host[host_ids] = np.arange(len(host_ids))
+        return cla.to_device(queue, inv_host)
 
     inv_ids = np.zeros_like(mapped_ids)
     inv_ids[mapped_ids] = np.arange(len(mapped_ids))
-
-    if cl_array:
-        inv_ids = cla.to_device(queue, inv_ids)
-
     return inv_ids
 
 
@@ -373,8 +380,22 @@ def tree_order_self_map(tree: Any, mapping: Any, queue: cl.CommandQueue) -> cla.
     A device array already uses tree ordering. A value of ``-1`` includes every
     source for that target.
     """
-    on_device = isinstance(mapping, cla.Array)
-    values = mapping.get(queue) if on_device else np.asarray(mapping)
+    if isinstance(mapping, cla.Array):
+        if mapping.shape != (tree.ntargets,) or mapping.dtype.kind not in "iu":
+            raise ValueError(
+                "target_to_source must be an integer vector with one entry per target"
+            )
+        if int(mapping.size) > 0:
+            from volumential._runtime.tensor_ops import count_out_of_range
+
+            lo = 0 if mapping.dtype.kind == "u" else -1
+            if count_out_of_range(queue, mapping, lo, int(tree.nsources)) > 0:
+                raise ValueError(
+                    "target_to_source entries must be -1 or a valid source index"
+                )
+        return mapping
+
+    values = np.asarray(mapping)
     if values.shape != (tree.ntargets,) or values.dtype.kind not in "iu":
         raise ValueError(
             "target_to_source must be an integer vector with one entry per target"
@@ -383,8 +404,6 @@ def tree_order_self_map(tree: Any, mapping: Any, queue: cl.CommandQueue) -> cla.
         raise ValueError(
             "target_to_source entries must be -1 or a valid source index"
         )
-    if on_device:
-        return mapping
 
     user_to_tree_source = inverse_id_map(queue, tree.user_source_ids.get(queue))
     sorted_targets = tree.sorted_target_ids.get(queue)
