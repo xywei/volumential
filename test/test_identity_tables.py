@@ -369,6 +369,27 @@ def test_row_sums_equal_box_potential(q):
     assert np.max(np.abs(rows.sum(axis=1) - want)) < 1e-12 * np.max(np.abs(want))
 
 
+EDGE_AND_CORNER_TARGETS = np.array([
+    # corners of the box
+    [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0],
+    # points of its edges
+    [1.0, 1.0, 0.3], [0.0, 0.7, 0.0], [0.5, 1.0, 1.0],
+    # edge lines continued outside the box
+    [1.0, 1.0, 2.5], [0.0, -0.4, 0.0],
+    # next to an edge and next to a face, by a few units in the last place
+    [1.0, 1.0 + 1e-13, 0.5], [1.0 + 2.0**-52, 0.5, 0.5],
+    [1.0 - 2.0**-53, 0.5, 0.5],
+])
+
+
+@pytest.mark.parametrize("q", [3, 8])
+def test_row_sums_at_edges_and_corners(q):
+    rows = identity_cardinal_rows(EDGE_AND_CORNER_TARGETS, q)
+    assert np.all(np.isfinite(rows))
+    want = _box_potential(EDGE_AND_CORNER_TARGETS)
+    assert np.max(np.abs(rows.sum(axis=1) - want)) < 1e-12 * np.max(np.abs(want))
+
+
 @pytest.mark.parametrize("q", [3, 5, 8])
 def test_rows_match_high_precision_references(q):
     refs = _references(q)
