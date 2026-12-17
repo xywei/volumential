@@ -793,8 +793,11 @@ def test_tensor_rows_keep_their_node_counts():
 
 
 def test_inputs_are_validated():
+    # 2D Laplace and its target gradient are built (test_identity_tables_2d)
     with pytest.raises(NotImplementedError, match="supported"):
-        build_identity_table(2, "Laplace", 3)
+        build_identity_table(2, "Biharmonic", 3)
+    with pytest.raises(NotImplementedError, match="supported"):
+        build_identity_table(3, "Laplace-Dx", 3)
     with pytest.raises(NotImplementedError):
         build_identity_table(3, "Yukawa", 3)
     with pytest.raises(ValueError):
@@ -806,7 +809,7 @@ def test_inputs_are_validated():
     with pytest.raises(ValueError):
         build_identity_table(3, "Laplace", 3, source_box_level=-1)
     with pytest.raises(ValueError):
-        identity_cardinal_rows(np.zeros((2, 2)), 3)
+        identity_cardinal_rows(np.zeros((2, 4)), 3)
     with pytest.raises(ValueError):
         IdentityBuildConfig(route_threshold_cap=0.5)
     with pytest.raises(ValueError):
