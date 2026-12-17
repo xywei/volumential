@@ -171,7 +171,12 @@ def _assert_matches_plain(errs, w_pde, *, ratio: float, label: str):
 
 
 def test_3d_second_order_default_degree_rule():
-    """3D second-order PDEs take p = 3q - 5 (q >= 3); 2D defaults are unchanged."""
+    """3D second-order PDEs take p = 3q - 5 (q >= 3); 2D defaults are unchanged.
+
+    At ``q = 3`` the rule gives ``p = 4``, the largest degree the 27 nodes
+    accept; it is plain-table accurate only from ``q = 4`` on (see
+    ``test_3d_laplace_q3_stays_within_twice_plain_tables``).
+    """
     for q in range(3, 13):
         assert _default_harm_deg(3, q, 2) == 3 * q - 5
         # The rule's target space never exceeds the q^3 nodes.
@@ -201,6 +206,56 @@ def test_node_projector_is_rank_revealing():
     sym = (sw[:, None] * proj) / sw[None, :]
     assert np.max(np.abs(sym - sym.T)) < 1e-11
     assert np.max(np.abs(proj @ proj - proj)) < 1e-11
+
+
+def _grid_reflections(q: int) -> list[np.ndarray]:
+    """Node permutations of the three axis reflections of the q^3 tensor grid."""
+    idx = np.arange(q**3).reshape(q, q, q)
+    return [np.flip(idx, axis=a).ravel() for a in range(3)]
+
+
+def test_node_projector_commutes_with_grid_reflections():
+    """With column parities every row of ``P_H`` is exactly even or odd under
+    each grid reflection, like its column, even when the basis has near-null
+    directions in several parity sectors.
+
+    A single truncated SVD mixes the sectors through those directions, so its
+    rows carry cross-parity parts of about ``eps / s_min``, and on multi-level
+    trees the local expansion's remainder outside H_p then failed its 2^3-way
+    parity fold.
+    """
+    q = 5
+    t, w1 = np.polynomial.legendre.leggauss(q)
+    xi, w1 = 0.5 * t, 0.5 * w1
+    grids = np.meshgrid(xi, xi, xi, indexing="ij")
+    x, y, z = (g.ravel() for g in grids)
+    w = np.einsum("i,j,k->ijk", w1, w1, w1).ravel()
+    exps = [(a, b, c) for a in range(4) for b in range(4) for c in range(4)]
+    cols = [x**a * y**b * z**c for a, b, c in exps]
+    pars = [(a & 1) | ((b & 1) << 1) | ((c & 1) << 2) for a, b, c in exps]
+    # Near-null directions of similar sizes in four parity sectors: a column
+    # plus a small multiple of a same-parity degree-4 factor outside the span.
+    xs, ys, zs = x / xi[-1], y / xi[-1], z / xi[-1]
+    near = [
+        ((0, 0, 0), xs**4, 3e-6),
+        ((1, 0, 0), ys**4, 5e-6),
+        ((0, 1, 1), xs**4, 4e-6),
+        ((1, 1, 0), zs**4, 6e-6),
+    ]
+    for (a, b, c), bump, eps in near:
+        base = x**a * y**b * z**c
+        cols.append(base + eps * base * bump)
+        pars.append((a & 1) | ((b & 1) << 1) | ((c & 1) << 2))
+    vmat = np.column_stack(cols)
+    pmat = _build_equilibrated_projector(vmat, w, 7, q, 3, col_parities=pars)
+    # Each row of P_H only sees nodal data of its own column's parity.
+    for i, par in enumerate(pars):
+        for a, perm in enumerate(_grid_reflections(q)):
+            sgn = -1.0 if (par >> a) & 1 else 1.0
+            assert np.array_equal(pmat[i, perm], sgn * pmat[i])
+    # Still the projection onto the range.
+    proj = vmat @ pmat
+    assert np.max(np.abs(proj @ vmat - vmat)) < 1e-8 * np.max(np.abs(vmat))
 
 
 @pytest.mark.parametrize(
@@ -237,9 +292,64 @@ def test_muted_bubble_stripping_is_well_conditioned(q: int, sigma_hat: float):
             assert np.max(np.abs(p_mut[:, i])) == 0.0
 
 
+def test_muted_bubble_stripping_rejects_ill_conditioned_pivots(monkeypatch):
+    """The identity check is absolute and ``P_act`` is bounded, so pivots that
+    leave the split ill-conditioned are refused rather than used.
+
+    The earlier greedy highest-degree pivots give ``||P_act||`` near ``1e8``
+    and an identity residual near ``1e-8`` at ``q = 10``.
+    """
+    import volumential.fmm.pde_conforming.basis as pde_basis
+
+    def greedy(m_norm, order, k, tau=0.5):
+        # The pivoting used before degree priority: take every candidate, in
+        # degree order, whose deflated row is not negligible.
+        piv, basis = [], []
+        for r in order:
+            row = np.array(m_norm[r], dtype=np.float64)
+            for v in basis:
+                row -= np.vdot(v, row) * v
+            nrm = float(np.linalg.norm(row))
+            if nrm > 1e-6:
+                basis.append(row / nrm)
+                piv.append(r)
+                if len(piv) == k:
+                    break
+        return piv
+
+    monkeypatch.setattr(pde_basis, "_degree_priority_pivots", greedy)
+    q = 10
+    xi, _, _, _ = _build_1d_gl_to_cheb(q)
+    grids = np.meshgrid(xi, xi, xi, indexing="ij")
+    pts = np.stack([g.ravel() for g in grids], axis=0)
+    modes = select_chebyshev_mode_indices(3, q, "max")
+    with pytest.raises(RuntimeError, match="muted-bubble"):
+        _strip_muted_bubbles_basis(3, modes, pts)
+
+
 # ---------------------------------------------------------------------------
 # End to end: assembled node error against plain tables and exact potentials
 # ---------------------------------------------------------------------------
+
+
+def test_3d_laplace_q3_stays_within_twice_plain_tables(
+    fp64_queue, shared_table_cache
+):
+    """q = 3 on 512 leaves: the default p = 4 stays within twice the plain tables.
+
+    ``p = 4`` is the largest degree the 27 nodes accept (``H_5`` has 36 modes),
+    so ``q = 3`` cannot reach plain-table accuracy; on larger test sets its
+    node error is 1.0 to 1.9 times the plain tables'. The earlier default
+    ``p = 3`` lost up to a factor of 39.
+    """
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    )
+    errs, w_pde = _node_errors_vs_plain(
+        fp64_queue, shared_table_cache, q=3, nlevels=4, p_fmm=10, build_config=cfg
+    )
+    _assert_matches_plain(errs, w_pde, ratio=2.0, label="q=3 L=4")
+    assert w_pde._pde_conforming_engine.harm_deg == 4
 
 
 def test_3d_laplace_q6_matches_plain_tables(fp64_queue, shared_table_cache):
@@ -327,7 +437,9 @@ def test_3d_helmholtz_q8_matches_plain_tables(fp64_queue, shared_table_cache):
     """Helmholtz at q = 8 with muted stripping on (single level, sigma != 0).
 
     The earlier default refused this case: the stripping pivots were too badly
-    conditioned for the identity check.
+    conditioned for the identity check. At ``p = 19`` the target basis is
+    rank-deficient on the nodes, and the local-expansion remainder must still
+    pass its parity fold at the default tolerance.
     """
     errs, w_pde = _node_errors_vs_plain(
         fp64_queue, shared_table_cache, q=8, nlevels=2, kernel="helmholtz",
