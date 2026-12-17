@@ -57,7 +57,9 @@ _Q_FORWARD_GROWTH_LIMIT = 1e3
 _MILLER_HALF_LOG = 0.5 * math.log(1e18)
 
 #: Below this ``lambda - 1``, ``Q_0 = ln((lambda + 1) / (lambda - 1)) / 2`` is
-#: taken as a difference of logarithms (``2 / (lambda - 1)`` would overflow).
+#: taken as a difference of logarithms (``2 / (lambda - 1)`` would overflow),
+#: with ``ln(lambda - 1)`` formed from factors that stay representable
+#: (``lambda - 1`` itself may be subnormal or round to zero).
 _TINY_LAMBDA_OFFSET = 1e-300
 
 
@@ -458,12 +460,16 @@ def _segment_moments(
     lam = lam_m1 + 1.0
     mu = eta / lam
     with np.errstate(divide="ignore", over="ignore"):
-        # 2 / (lambda - 1) overflows where lambda - 1 is below about 1e-308;
-        # there the difference of logarithms is accurate (no cancellation)
-        q0 = 0.5 * np.where(
-            lam_m1 < _TINY_LAMBDA_OFFSET,
-            np.log(2.0 + lam_m1) - np.log(lam_m1),
-            np.log1p(2.0 / lam_m1),
+        q0 = 0.5 * np.log1p(2.0 / lam_m1)
+    tiny = np.flatnonzero(lam_m1 < _TINY_LAMBDA_OFFSET)
+    if tiny.size:
+        # 2 / (lambda - 1) overflows where lambda - 1 is below about 1e-308,
+        # and lambda - 1 loses digits or rounds to zero where it is subnormal;
+        # the difference of logarithms has no cancellation here
+        q0[tiny] = 0.5 * (
+            np.log(2.0 + lam_m1[tiny])
+            - _log_lambda_minus_one_inside(
+                d2[tiny], eta[tiny], rp[tiny], rm[tiny])
         )
     q = _legendre_q(lam, lam_m1, q0, n_moments, switch_n)
     p = legendre_values(mu, n_moments)
@@ -505,6 +511,23 @@ def _lambda_minus_one(
             + d2[before] / (rp[before] + (1.0 - eta[before]))
         )
     return out
+
+
+def _log_lambda_minus_one_inside(
+    d2: np.ndarray, eta: np.ndarray, rp: np.ndarray, rm: np.ndarray
+) -> np.ndarray:
+    """``ln(lambda - 1)`` for targets with ``|eta| <= 1``.
+
+    There ``lambda - 1 = d2 * s`` with the positive sum
+    ``s = (1 / (r_+ + (1 - eta)) + 1 / (r_- + (1 + eta))) / 2``, so its
+    logarithm is ``ln(d2) + ln(s)``: both factors stay representable where
+    the product is subnormal or rounds to zero.  Only these targets reach
+    :data:`_TINY_LAMBDA_OFFSET`: beyond an end-point ``lambda - 1`` is at
+    least ``|eta| - 1``, which is one unit roundoff or more.
+    """
+    with np.errstate(divide="ignore"):
+        s = 0.5 * (1.0 / (rp + (1.0 - eta)) + 1.0 / (rm + (1.0 + eta)))
+        return np.log(d2) + np.log(s)
 
 
 def _legendre_q(

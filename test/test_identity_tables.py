@@ -315,6 +315,35 @@ def test_segment_moments_near_an_endpoint(axial, dist):
     assert abs(f[0, 0] - want_f0) < 1e-14 * want_f0
 
 
+def test_segment_moments_over_the_subnormal_range():
+    # lambda - 1 rounded to zero at dist2 = 5e-324 between the end-points (so
+    # f_0 was infinite) and lost digits wherever it was subnormal
+    channel = InverseDistanceChannel()
+    smallest_normal = float(np.finfo(np.float64).tiny)
+    dist2 = [math.ldexp(1.0, k) for k in range(-1074, -1022, 3)]
+    dist2 += [math.nextafter(smallest_normal, 0.0), smallest_normal]
+    dist2 += [1e-300, 3e-300]  # either side of the switch at the midpoint
+    axial = [-1.0, -1.0 + 2.0**-30, -0.7, 0.0, 0.3, 1.0 - 2.0**-30, 1.0]
+    d2 = np.repeat(dist2, len(axial))
+    eta = np.tile(axial, len(dist2))
+    f, e = channel.segment_moments(d2, eta, 4, 2)
+    assert e is not None
+    assert np.all(np.isfinite(f)) and np.all(np.isfinite(e))
+    harmonic = [0.0, 1.0, 1.5, 11.0 / 6.0]
+    for i, (dd, et) in enumerate(zip(d2, eta, strict=True)):
+        dist = math.sqrt(dd)
+        want_f0 = math.asinh((1.0 - et) / dist) + math.asinh((1.0 + et) / dist)
+        assert abs(f[0, i] - want_f0) < 1e-14 * want_f0, (dd, et)
+        # lambda is one to far below roundoff, where Q_b = Q_0 - H_b
+        legendre_at_eta = np.polynomial.legendre.legval(et, np.eye(4))
+        for b in range(1, 4):
+            want = legendre_at_eta[b] * (want_f0 - 2.0 * harmonic[b])
+            assert abs(f[b, i] - want) < 1e-14 * want_f0, (dd, et, b)
+    # the reviewer's point, about 745.826
+    f, _ = channel.segment_moments(np.array([5e-324]), np.array([0.0]), 1)
+    assert abs(f[0, 0] - 2.0 * math.asinh(1.0 / math.sqrt(5e-324))) < 1e-12
+
+
 def test_face_recurrence_matches_semianalytic():
     n = 8
     rng = np.random.default_rng(7)
