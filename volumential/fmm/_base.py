@@ -108,9 +108,14 @@ class _FPNDWranglerBase(
         self._pde_conforming_auto = pde_conforming == "auto"
         if self._pde_conforming_auto:
             list1_backend = self.list1_extra_kwargs.get("list1_backend", "auto")
+            # "auto" compresses from q = 3 in 2D and from q = 4 in 3D. At q = 3
+            # in 3D the largest target degree the 27 nodes accept leaves the
+            # node error 1.0 to 1.9 times the plain tables', so the default
+            # runs the plain tables there; an explicit request still compresses.
+            min_auto_q = 4 if int(self.tree.dimensions) == 3 else 3
             self.pde_conforming = (
                 normalize_pde_conforming_config(True)
-                if list1_backend == "auto" and int(self.quad_order) >= 3
+                if list1_backend == "auto" and int(self.quad_order) >= min_auto_q
                 else None
             )
         else:

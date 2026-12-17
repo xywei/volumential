@@ -288,7 +288,12 @@ FMMLib wranglers reject multiple source fields) using sumpy's
 {class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`
 (2D/3D Laplace and Helmholtz, including scalar potentials and
 `AxisTargetDerivative` / `ifgrad=True`) enable `pde_conforming="auto"` **by
-default** whenever `quad_order >= 3` and `list1_backend == "auto"`. You can
+default** whenever `list1_backend == "auto"` and `quad_order >= 3` in 2D or
+`quad_order >= 4` in 3D. At `quad_order = 3` in 3D the default runs the plain
+tables, because there the compressed near field's node error was measured at
+up to about twice the plain tables' for 3D Laplace at the default degree
+({ref}`pde-conforming-accuracy`; other kernels and explicit degrees were not
+measured at that order); pass `pde_conforming=True` to compress anyway. You can
 also pass `True`, `False`, or a
 {class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` / dict:
 

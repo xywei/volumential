@@ -94,10 +94,14 @@ def _node_errors_vs_plain(
     build_config: DuffyBuildConfig | None = None,
     densities: tuple[str, ...] = ("bump", "gauss"),
     pde_config: PDEConformingConfig | None = None,
+    potentials: dict | None = None,
 ):
     """Return ``{density: (err_plain, err_pde)}`` and the PDE-conforming wrangler.
 
     Errors are the maximum over the nodes of ``|u_h - u|`` over ``max |u|``.
+    The second wrangler is built with *pde_config*, or with the default
+    ``pde_conforming="auto"`` when it is ``None``. If *potentials* is a dict,
+    it receives ``{density: (u_plain, u_pde)}``.
     """
     ctx = queue.context
     a, b = -0.5, 0.5
@@ -148,6 +152,8 @@ def _node_errors_vs_plain(
         scale = float(np.max(np.abs(u)))
         u_plain = drive_volume_fmm(trav, w_plain, sw_dev, f_dev)[0].get(queue)
         u_pde = drive_volume_fmm(trav, w_pde, sw_dev, f_dev)[0].get(queue)
+        if potentials is not None:
+            potentials[name] = (u_plain, u_pde)
         out[name] = (
             float(np.max(np.abs(u_plain - u))) / scale,
             float(np.max(np.abs(u_pde - u))) / scale,
@@ -174,8 +180,9 @@ def test_3d_second_order_default_degree_rule():
     """3D second-order PDEs take p = 3q - 5 (q >= 3); 2D defaults are unchanged.
 
     At ``q = 3`` the rule gives ``p = 4``, the largest degree the 27 nodes
-    accept; it is plain-table accurate only from ``q = 4`` on (see
-    ``test_3d_laplace_q3_stays_within_twice_plain_tables``).
+    accept; it is plain-table accurate only from ``q = 4`` on, so ``"auto"``
+    runs the plain tables at ``q = 3`` in 3D (see
+    ``test_3d_q3_auto_resolves_to_plain_tables``).
     """
     for q in range(3, 13):
         assert _default_harm_deg(3, q, 2) == 3 * q - 5
@@ -184,6 +191,59 @@ def test_3d_second_order_default_degree_rule():
     assert _default_harm_deg(3, 2, 2) == 1
     degs_2d = [_default_harm_deg(2, q, 2) for q in (2, 3, 4, 5, 6, 8)]
     assert degs_2d == [1, 3, 5, 7, 11, 15]
+
+
+class _StubEngine:
+    """Engine stand-in that accepts every wrangler."""
+
+    def __init__(self, wrangler, config):
+        self.config = config
+
+    @staticmethod
+    def check_compatibility(wrangler):
+        return True, ""
+
+
+def _resolve_pde_conforming(dim: int, q: int, value, list1_backend: str = "auto"):
+    """Run the wranglers' shared ``pde_conforming`` resolution on a stub."""
+    from types import SimpleNamespace
+
+    from volumential.fmm._base import _FPNDWranglerBase
+
+    stub = SimpleNamespace(
+        quad_order=q,
+        tree=SimpleNamespace(dimensions=dim),
+        list1_extra_kwargs={"list1_backend": list1_backend},
+    )
+    _FPNDWranglerBase._init_pde_conforming(
+        stub, value, _StubEngine, backend_label="stub"
+    )
+    return stub
+
+
+def test_auto_pde_conforming_resolution_by_dimension_and_order():
+    """``"auto"`` compresses from ``q = 3`` in 2D and from ``q = 4`` in 3D.
+
+    At ``q = 3`` in 3D the compressed near field is 1.0 to 1.9 times less
+    accurate at the nodes than the plain tables, so the default runs the plain
+    tables there; an explicit ``True`` or config still selects the compressed
+    route.
+    """
+    for dim, q, active in [
+        (2, 2, False), (2, 3, True), (2, 4, True), (2, 6, True),
+        (3, 2, False), (3, 3, False), (3, 4, True), (3, 6, True), (3, 10, True),
+    ]:
+        stub = _resolve_pde_conforming(dim, q, "auto")
+        assert stub._pde_conforming_auto
+        assert (stub.pde_conforming is not None) == active, (dim, q)
+        assert (stub._pde_conforming_engine is not None) == active, (dim, q)
+    for value in (True, PDEConformingConfig(), {"strip_muted": True}):
+        stub = _resolve_pde_conforming(3, 3, value)
+        assert not stub._pde_conforming_auto
+        assert isinstance(stub._pde_conforming_engine, _StubEngine)
+        assert stub._pde_conforming_engine.config == stub.pde_conforming
+    assert _resolve_pde_conforming(3, 4, "auto", "loopy").pde_conforming is None
+    assert _resolve_pde_conforming(3, 3, False)._pde_conforming_engine is None
 
 
 def test_node_projector_is_rank_revealing():
@@ -332,21 +392,46 @@ def test_muted_bubble_stripping_rejects_ill_conditioned_pivots(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_3d_laplace_q3_stays_within_twice_plain_tables(
+def test_3d_q3_auto_resolves_to_plain_tables(fp64_queue, shared_table_cache):
+    """q = 3 in 3D: the default ``"auto"`` runs the plain tables, bit for bit.
+
+    The compressed near field cannot reach plain-table accuracy at ``q = 3``
+    (see ``test_3d_laplace_q3_explicit_compressed_stays_within_twice_plain``),
+    so the default never selects it there.
+    """
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    )
+    pots: dict = {}
+    _, w_auto = _node_errors_vs_plain(
+        fp64_queue, shared_table_cache, q=3, nlevels=2, p_fmm=10,
+        build_config=cfg, densities=("bump",), potentials=pots,
+    )
+    assert w_auto._pde_conforming_auto
+    assert w_auto.pde_conforming is None
+    assert w_auto._pde_conforming_engine is None
+    assert not w_auto._pde_conforming_active()
+    (u_plain, u_auto), = pots.values()
+    assert np.array_equal(u_auto, u_plain)
+
+
+def test_3d_laplace_q3_explicit_compressed_stays_within_twice_plain(
     fp64_queue, shared_table_cache
 ):
-    """q = 3 on 512 leaves: the default p = 4 stays within twice the plain tables.
+    """q = 3 on 512 leaves, compressed route requested explicitly: p = 4 stays
+    within twice the plain tables.
 
     ``p = 4`` is the largest degree the 27 nodes accept (``H_5`` has 36 modes),
     so ``q = 3`` cannot reach plain-table accuracy; on larger test sets its
     node error is 1.0 to 1.9 times the plain tables'. The earlier default
-    ``p = 3`` lost up to a factor of 39.
+    ``p = 3`` lost up to a factor of 39. ``"auto"`` runs the plain tables here.
     """
     cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
     )
     errs, w_pde = _node_errors_vs_plain(
-        fp64_queue, shared_table_cache, q=3, nlevels=4, p_fmm=10, build_config=cfg
+        fp64_queue, shared_table_cache, q=3, nlevels=4, p_fmm=10, build_config=cfg,
+        pde_config=PDEConformingConfig(),
     )
     _assert_matches_plain(errs, w_pde, ratio=2.0, label="q=3 L=4")
     assert w_pde._pde_conforming_engine.harm_deg == 4

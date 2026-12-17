@@ -32,7 +32,10 @@ class PDEConformingConfig:
         target space :math:`\\mathcal{H}_p`. For second-order PDEs it defaults
         to ``3 * q - 5`` (``q >= 3``) in 3D, which keeps the node error at the
         plain tables' for ``q >= 4`` and within about twice it at ``q = 3``
-        (a smaller explicit value is honoured with a ``UserWarning``), and to ``2 * q - 1`` (``q >= 6``), ``2 * q - 3``
+        (a smaller explicit value is honoured with a ``UserWarning``; at
+        ``q = 3`` in 3D ``pde_conforming="auto"`` runs the plain tables, so
+        this degree applies only when the route is requested explicitly),
+        and to ``2 * q - 1`` (``q >= 6``), ``2 * q - 3``
         (``q in (4, 5)``) or ``3`` (``q == 3``) in 2D; ``1`` for ``q == 2``.
         Fourth-order PDEs default to the unaliased rank bound.
     :arg truncate_l2p: If ``False`` (default), evaluate any local-expansion
