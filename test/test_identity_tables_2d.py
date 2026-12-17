@@ -597,6 +597,18 @@ def test_certificate_and_provenance_are_consistent(kernel_type, n_reps):
     assert table.provenance_method == "identity"
 
 
+@pytest.mark.parametrize("kernel_type", ["Laplace-Dx", "Laplace-Dy"])
+def test_gradient_table_scale_is_positive_at_order_one(kernel_type):
+    # the only node at q = 1 is the centre, where the gradient vanishes; the
+    # scale must still be of the size of the stored entries
+    table, cert = build_identity_table(2, kernel_type, 1)
+    _, vals = table.get_reduced_table_data()
+    stored = float(np.max(np.abs(vals)))
+    assert stored > 0
+    assert 0.1 * stored < cert.table_scale < 10 * stored
+    assert cert.as_provenance()["table_scale"] == cert.table_scale
+
+
 # }}}
 
 
