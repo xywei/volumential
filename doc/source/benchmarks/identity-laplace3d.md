@@ -133,14 +133,22 @@ to 16.
 
 All runs used one host of the Zen 5 EPYC CPU class (AVX-512, hardware FMA),
 with OpenMP, OpenBLAS and PoCL each capped at 4 threads. The Duffy builds ran
-on the PoCL 7.0 CPU device (LLVM 19.1.7, device type `ALL | CPU`), selected
+on the PoCL 7.0 CPU device (LLVM 19.1.7, device type `CPU`), selected
 explicitly with no GPU visible to the process, and every one recorded
-`batched` routing. The identity builder runs no OpenCL. Python was 3.13.14,
-NumPy 2.4.3 and SciPy 1.17.1, from `uv sync --frozen` of the lock at
-Volumential revision `82b7c3f9963dfff9c98649fe5b5b9a0cf9882836` with the
-identity builder of this change applied. Each time is the wall time of one
-`build_identity_table` call or one `build_table` call, measured with
-`time.perf_counter()`.
+`batched` routing. The identity builder runs no OpenCL. The compile caches
+(the PoCL kernel cache and `XDG_CACHE_HOME`) persisted across all runs and
+were not cleared. Earlier runs in the same environment had built Duffy
+tables, so the Duffy first calls ran with a warm cache, at least for the
+kernels those builds share; first and second calls differ by at most 2.3 s at
+every order. A first call with a cold cache adds code generation and
+compilation, which was not measured. Python was 3.13.14,
+NumPy 2.4.3 and SciPy 1.17.1, from `uv sync --frozen` of the lock. The
+measured library code is Volumential commit
+`55df80b5896a2a407117d1fd74a4fc24b5d90fbb` of this change, on base
+`82b7c3f9963dfff9c98649fe5b5b9a0cf9882836`; later commits of the change alter
+tests, documentation and one docstring and error message, no computation.
+Each time is the wall time of one `build_identity_table` call or one
+`build_table` call, measured with `time.perf_counter()`.
 
 To reproduce one row through the public API:
 
