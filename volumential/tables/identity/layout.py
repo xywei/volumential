@@ -409,8 +409,12 @@ def register_identity_table(
     manager rebuilds that slot by Duffy quadrature, as for any cached table.
 
     :returns: the cache request of the registered slot and the certificate.
+    :raises RuntimeError: if *manager* is read-only, before anything is built.
     """
     _require_supported(dim, kernel_type)
+    if manager._read_only:
+        raise RuntimeError(
+            "register_identity_table is not supported in read-only mode")
     table, certificate = build_identity_table(
         dim, kernel_type, q_order,
         source_box_level=source_box_level,

@@ -581,6 +581,26 @@ def test_register_and_reload_through_the_manager(tmp_path):
         register_identity_table(ro, 3, "Laplace", q)
 
 
+def test_read_only_registration_is_refused_before_building(tmp_path,
+                                                          monkeypatch):
+    from volumential.tables.cache import NearFieldInteractionTableManager
+    from volumential.tables.identity import layout
+
+    path = str(tmp_path / "nft.sqlite")
+    with NearFieldInteractionTableManager(path, root_extent=1.0,
+                                          progress_bar=False):
+        pass
+
+    def no_build(*args, **kwargs):
+        raise AssertionError("the table was built for a read-only manager")
+
+    monkeypatch.setattr(layout, "build_identity_table", no_build)
+    with NearFieldInteractionTableManager(path, root_extent=1.0, read_only=True,
+                                          progress_bar=False) as ro, \
+            pytest.raises(RuntimeError, match="read-only"):
+        register_identity_table(ro, 3, "Laplace", 3)
+
+
 def test_certificate_and_provenance_are_consistent():
     table, cert = build_identity_table(3, "Laplace", 3)
     assert sum(cert.rows_by_route.values()) == cert.n_rows
