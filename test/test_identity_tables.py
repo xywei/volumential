@@ -538,6 +538,23 @@ def test_level_and_extent_scaling_is_exact():
     assert not np.any(base.kernel_exterior_normalizers)
 
 
+def test_rows_of_a_box_whose_squared_half_width_overflows():
+    # (b / 2)**2 raised OverflowError although the row itself is finite
+    b = 3e154
+    rows = identity_cardinal_rows(np.array([[0.5 * b] * 3]), 1,
+                                  source_box_extent=b)
+    unit = identity_cardinal_rows(np.array([[1.0] * 3]), 1, source_box_extent=2.0)
+    want = unit * (0.5 * b) * (0.5 * b)  # about 1.7e308
+    assert np.all(np.isfinite(want))
+    np.testing.assert_allclose(rows, want, rtol=1e-14, atol=0)
+    # the whole-table assembly scales the same way
+    table, _ = build_identity_table(3, "Laplace", 1, root_extent=b)
+    unit_table, _ = build_identity_table(3, "Laplace", 1, root_extent=2.0)
+    _, got = table.get_reduced_table_data()
+    _, ref = unit_table.get_reduced_table_data()
+    np.testing.assert_allclose(got, ref * (0.5 * b) * (0.5 * b), rtol=1e-14, atol=0)
+
+
 def test_register_and_reload_through_the_manager(tmp_path):
     from volumential.tables.cache import NearFieldInteractionTableManager
 

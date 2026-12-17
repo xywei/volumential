@@ -219,7 +219,7 @@ def identity_cardinal_rows(
         out[idx] = values
 
     evaluate_rows(xi, setup, plan, channel, region, store)
-    out *= region.length_scale ** (channel.dim + channel.degree)
+    _scale_by_length(out, region.length_scale, channel.dim + channel.degree)
     if not np.all(np.isfinite(out)):
         bad = int(np.flatnonzero(~np.all(np.isfinite(out), axis=1))[0])
         raise IdentityRouteError(
@@ -227,6 +227,18 @@ def identity_cardinal_rows(
             "evaluated this target to a finite value"
         )
     return out
+
+
+def _scale_by_length(values: np.ndarray, length: float, power: int) -> None:
+    """Multiply *values* in place by ``length**power``, one factor at a time.
+
+    The power itself can overflow where the scaled values are representable.
+    """
+    for _ in range(abs(int(power))):
+        if power > 0:
+            values *= length
+        else:
+            values /= length
 
 
 def _physical_nodes(q: int, extent: float) -> np.ndarray:
@@ -313,7 +325,6 @@ def build_identity_table(
     t_plan = time.perf_counter()
 
     values = np.empty(ids.size)
-    scale = region.length_scale ** (channel.dim + channel.degree)
     scatter_seconds = 0.0
 
     def scatter(idx: np.ndarray, rows: np.ndarray) -> None:
@@ -322,10 +333,11 @@ def build_identity_table(
         local = np.full(row_keys.size, -1, dtype=np.int64)
         local[idx] = np.arange(idx.size)
         pos = np.concatenate([order[starts[g]:starts[g + 1]] for g in idx])
-        values[pos] = scale * rows[local[row_of_entry[pos]], mode[pos]]
+        values[pos] = rows[local[row_of_entry[pos]], mode[pos]]
         scatter_seconds += time.perf_counter() - t0
 
     stats = evaluate_rows(xi, setup, plan, channel, region, scatter)
+    _scale_by_length(values, region.length_scale, channel.dim + channel.degree)
     t_rows = time.perf_counter()
 
     if not np.all(np.isfinite(values)):
