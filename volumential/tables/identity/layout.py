@@ -404,9 +404,11 @@ def register_identity_table(
     by Duffy quadrature.  The certificate's scalar summary is stored as the
     record's provenance (``provenance_method == "identity"`` and so on).
 
-    A later request for the same slot that passes a ``build_config`` whose
-    settings differ from the stored ones is not served from this record: the
-    manager rebuilds that slot by Duffy quadrature, as for any cached table.
+    A later request for the same slot that passes a ``build_config`` is not
+    served from this record, which stores none: a writable manager rebuilds
+    that slot by Duffy quadrature and replaces the record once that build and
+    the cache write succeed, as for any cached table; a read-only manager
+    raises :exc:`RuntimeError`.
 
     :returns: the cache request of the registered slot and the certificate.
     :raises RuntimeError: if *manager* is read-only, before anything is built.

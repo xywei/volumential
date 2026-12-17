@@ -601,6 +601,23 @@ def test_read_only_registration_is_refused_before_building(tmp_path,
         register_identity_table(ro, 3, "Laplace", 3)
 
 
+def test_a_build_config_request_is_not_served_from_an_identity_record(tmp_path):
+    from volumential.tables.cache import NearFieldInteractionTableManager
+    from volumential.tables.table import DuffyBuildConfig
+
+    path = str(tmp_path / "nft.sqlite")
+    q = 2
+    with NearFieldInteractionTableManager(path, root_extent=1.0,
+                                          progress_bar=False) as mgr:
+        register_identity_table(mgr, 3, "Laplace", q)
+    with NearFieldInteractionTableManager(path, root_extent=1.0, read_only=True,
+                                          progress_bar=False) as ro:
+        table, recomputed = ro.get_table(3, "Laplace", q)
+        assert not recomputed and table.provenance_method == "identity"
+        with pytest.raises(RuntimeError, match="read-only"):
+            ro.get_table(3, "Laplace", q, build_config=DuffyBuildConfig())
+
+
 def test_certificate_and_provenance_are_consistent():
     table, cert = build_identity_table(3, "Laplace", 3)
     assert sum(cert.rows_by_route.values()) == cert.n_rows
