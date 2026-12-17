@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import math
+import os
 from typing import Any
 import warnings
 
@@ -48,6 +49,7 @@ from volumential.fmm.pde_conforming.basis import (
     _fmmlib_expansion_degrees,
     _fold_general_to_octant_matrix,
     _fold_modal_to_octant_matrix,
+    _mask_cross_parity,
     _mode_parity,
     _node_projection_lebesgue,
     _pack_parity_matrix,
@@ -86,10 +88,17 @@ from volumential.tables.table import _table_data_fingerprint
 
 logger = logging.getLogger(__name__)
 
+#: The installed ``volumential`` package directory; user-facing warnings skip
+#: its frames so they point at the caller.
+_PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+
 #: Largest max-norm Lebesgue constant of the nodal projection onto H_p that the
 #: engine accepts. The compression error at the nodes is at most (1 + Lambda)
 #: times the best approximation of the assembled List 1 remainder in H_p; the
-#: 3D default degree gives Lambda of 3 to 13 for q = 4 to 10.
+#: 3D default degree gives Lambda of 3 to 13 for q = 4 to 10, and no shipped
+#: default exceeds 60 up to q = 16. This guards against an unstable projection
+#: only: it does not detect a degree too low for the remainder, nor density
+#: content discarded by a truncated source space.
 _MAX_NODE_LEBESGUE = 100.0
 
 
@@ -600,8 +609,12 @@ class BasePDEConformingEngine:
                 "List 1 then truncates smooth remainder content and its node "
                 "error can exceed the plain tables' by orders of magnitude"
             )
-            warnings.warn(msg, UserWarning, stacklevel=2)
-            logger.warning(msg)
+            # Attribute the warning to the first frame outside the package.
+            warnings.warn(
+                msg,
+                UserWarning,
+                skip_file_prefixes=(_PACKAGE_DIR,),
+            )
         loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
             base_knl, deg_H, use_rscale=True
         )
@@ -626,7 +639,7 @@ class BasePDEConformingEngine:
                 loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, None, None
             )
             P_H_base_unit = _build_equilibrated_projector(
-                V_H_base_unit, w_c_unit, deg_H, q, dim
+                V_H_base_unit, w_c_unit, deg_H, q, dim, col_parities=h_par
             )
             self._check_node_projection(V_H_base_unit, P_H_base_unit, deg_H)
             V_H_oct = _fold_modal_to_octant_matrix(V_H_base_unit, h_par, oct_meta)
@@ -639,7 +652,9 @@ class BasePDEConformingEngine:
                 V_lv = probe_conforming_basis(
                     loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, b_l, lv
                 )
-                P_lv = _build_equilibrated_projector(V_lv, w_c_unit, deg_H, q, dim)
+                P_lv = _build_equilibrated_projector(
+                    V_lv, w_c_unit, deg_H, q, dim, col_parities=h_par
+                )
                 self._check_node_projection(V_lv, P_lv, deg_H)
                 V_H_base_by_lev[lv] = V_lv
                 P_H_base_by_lev[lv] = P_lv
@@ -1594,6 +1609,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         w_c_unit = common["w_c_unit"]
         V_src = common["V_src"]
         h_ids = common["h_ids"]
+        h_par = [_mode_parity(mi) for mi in h_ids]
         P_H_base_unit = common["P_H_base_unit"]
         V_H_base_by_lev = common["V_H_base_by_lev"]
         P_H_base_by_lev = common["P_H_base_by_lev"]
@@ -1744,7 +1760,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                 1.0,
                                 col_indices=copy_cols,
                             )
-                            D_k = (P_H_base_unit @ V_k_copy).astype(dtype, copy=False)
+                            D_k = _mask_cross_parity(
+                                P_H_base_unit @ V_k_copy,
+                                h_par,
+                                [
+                                    _mode_parity(loc_ids[i]) ^ pk.tgt_parity_flip
+                                    for i in copy_cols
+                                ],
+                            ).astype(dtype, copy=False)
                             D_pmat = _pack_parity_matrix(queue, D_k)
                             tail_oct_dev = None
                             if (not cfg.truncate_l2p) and n_loc > n_copy:
@@ -1800,7 +1823,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                 range(n_loc if not cfg.truncate_l2p else n_copy)
                             ),
                         )
-                        D_k = (P_lv @ V_k_all[:, :n_copy]).astype(dtype, copy=False)
+                        D_k = _mask_cross_parity(
+                            P_lv @ V_k_all[:, :n_copy],
+                            h_par,
+                            [
+                                _mode_parity(mi) ^ pk.tgt_parity_flip
+                                for mi in loc_ids[:n_copy]
+                            ],
+                        ).astype(dtype, copy=False)
                         D_pmat = _pack_parity_matrix(queue, D_k)
                         slice_sc = np.ones(n_copy, dtype=dtype)
                         tail_oct_dev = None
@@ -1816,20 +1846,8 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                     _mode_parity(mi) ^ pk.tgt_parity_flip
                                     for mi in loc_ids
                                 ]
-                                # M_rem is a difference of matrices much larger
-                                # than itself, so its parity holds to rounding in
-                                # their size, not in its own.
-                                op_scale = max(
-                                    float(np.max(np.abs(V_k_all))),
-                                    float(np.max(np.abs(V_lv @ D_k))),
-                                    1.0,
-                                )
-                                rem_scale = max(float(np.max(np.abs(M_rem))), 1.0)
                                 M_rem_oct = _fold_modal_to_octant_matrix(
-                                    M_rem,
-                                    rem_par,
-                                    oct_meta,
-                                    verify_tol=1e-9 * op_scale / rem_scale,
+                                    M_rem, rem_par, oct_meta
                                 )
                                 tail_oct_dev = _pack_parity_matrix(
                                     queue, M_rem_oct.astype(dtype), tol=0.0

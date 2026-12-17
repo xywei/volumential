@@ -111,16 +111,18 @@ def _add_deriv_axes(alpha: tuple[int, ...], *axes: int) -> tuple[int, ...]:
 
 
 def _required_harm_deg(dim: int, q: int, pde_order: int) -> int | None:
-    """Return the smallest target degree known to keep 3D nodes at plain-table accuracy.
+    """Return the 3D target-degree rule, or ``None`` where none is established.
 
-    Only 3D second-order PDEs have a measured requirement, :math:`p = 3q - 5`
-    for ``q >= 3``. On the self box, the minimum-norm particular solution
-    :math:`u_p` of the full tensor Chebyshev modes has total degree up to
-    :math:`3(q - 1) + 2`, so the assembled List 1 remainder
-    :math:`u - u_p` carries smooth homogeneous-solution content up to about
-    that degree, which :math:`\\mathcal{H}_p` has to resolve at the nodes
-    (see ``doc/source/design-notes/pde-conforming-fmm.md``). Returns ``None``
-    where no requirement has been established.
+    Only 3D second-order PDEs have a rule, :math:`p = 3q - 5` for ``q >= 3``.
+    On the self box, any polynomial particular solution :math:`u_p` of the
+    full tensor Chebyshev interpolant has total degree up to
+    :math:`3(q - 1) + 2`, so the assembled List 1 remainder :math:`u - u_p`
+    carries smooth homogeneous-solution content up to about that degree,
+    which :math:`\\mathcal{H}_p` has to resolve at the nodes (see
+    ``doc/source/design-notes/pde-conforming-fmm.md``). From ``q = 4`` to 10
+    the rule was measured to keep the node error at the plain tables'. At
+    ``q = 3`` it gives ``p = 4``, the largest degree the 27 nodes accept,
+    whose node error was measured at 1.0 to 1.9 times the plain tables'.
     """
     if dim == 3 and pde_order == 2 and q >= 3:
         return 3 * q - 5
@@ -146,9 +148,41 @@ def _default_harm_deg(dim: int, q: int, pde_order: int) -> int:
 
 _PROJECTOR_RANK_RTOL = 1e-12
 
+#: Largest max-row-sum norm of the active-mode projector ``P_act`` that muted
+#: stripping accepts; degree-priority pivots give at most about 10 up to q = 14.
+_MAX_P_ACT_NORM = 1e3
+
+
+def _grid_reflection_perms(q: int, dim: int) -> list[np.ndarray]:
+    """Return the node permutations of the *dim* axis reflections of the
+    lexicographically ordered :math:`q^d` tensor grid (axis 0 slowest)."""
+    idx = np.arange(q**dim).reshape((q,) * dim)
+    return [np.ascontiguousarray(np.flip(idx, axis=a).ravel()) for a in range(dim)]
+
+
+def _restrict_rows_to_parity(
+    rows: np.ndarray, parity: int, perms: list[np.ndarray]
+) -> np.ndarray:
+    """Return ``rows @ Pi_parity``: each row made exactly even or odd under every
+    grid reflection, one axis at a time (signs and sums are exact, so the
+    result's symmetry is exact, not merely to rounding)."""
+    out = rows
+    for ax, perm in enumerate(perms):
+        if (parity >> ax) & 1:
+            out = 0.5 * (out - out[:, perm])
+        else:
+            out = 0.5 * (out + out[:, perm])
+    return out
+
 
 def _build_equilibrated_projector(
-    V_H: np.ndarray, w_c_unit: np.ndarray, deg_H: int, q: int, dim: int
+    V_H: np.ndarray,
+    w_c_unit: np.ndarray,
+    deg_H: int,
+    q: int,
+    dim: int,
+    *,
+    col_parities: list[int] | None = None,
 ) -> np.ndarray:
     """Compute the column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``.
 
@@ -165,8 +199,18 @@ def _build_equilibrated_projector(
     are many orders of magnitude smaller than low-degree ones.
     When ``V_H`` has full rank this is the plain left inverse,
     ``P_H V_H = I``.
+
+    With *col_parities* (the axis-parity bitmask of every column, as from
+    :func:`_mode_parity`), the projector is built separately in each of the
+    :math:`2^d` parity sectors, with one rank cut relative to the largest
+    singular value overall, and every row is restricted exactly to its
+    column's parity. ``P_H`` is then block-diagonal by parity and
+    ``V_H P_H`` commutes with the grid reflections to rounding. Without it, a
+    single truncated SVD mixes the sectors through near-null directions and
+    breaks that symmetry at about machine epsilon over the smallest kept
+    relative singular value (about ``1e-9`` at ``q = 8``, ``p = 19``).
     """
-    n_tgt_H = V_H.shape[1]
+    n_q, n_tgt_H = V_H.shape
     sw = np.sqrt(w_c_unit)
     V_H_w = V_H * sw[:, None]
     col_norms = np.linalg.norm(V_H_w, axis=0)
@@ -175,11 +219,45 @@ def _build_equilibrated_projector(
         raise ValueError(f"Basis H_{deg_H} vanishes on the {q}^{dim} GL grid")
     col_sc = np.where(live, col_norms, 1.0)
     V_eq = np.where(live[None, :], V_H_w / col_sc[None, :], 0.0)
-    U_h, s_h, Vh_h = np.linalg.svd(V_eq, full_matrices=False)
-    rank = int(np.sum(s_h > _PROJECTOR_RANK_RTOL * float(s_h[0])))
-    P_H = ((Vh_h[:rank].conj().T / s_h[None, :rank]) / col_sc[:, None]) @ (
-        U_h[:, :rank].conj().T * sw[None, :]
-    )
+
+    perms: list[np.ndarray] | None = None
+    if col_parities is None:
+        sectors: list[tuple[int, np.ndarray]] = [(-1, np.arange(n_tgt_H))]
+    else:
+        if len(col_parities) != n_tgt_H or n_q != q**dim:
+            raise ValueError("col_parities does not match V_H or the q^d grid")
+        perms = _grid_reflection_perms(q, dim)
+        par_arr = np.asarray(col_parities, dtype=np.int64)
+        sectors = [
+            (int(p), np.flatnonzero(par_arr == p)) for p in np.unique(par_arr)
+        ]
+        # The sector construction is only valid for columns of pure parity.
+        sign = np.ones((len(perms), n_tgt_H))
+        for ax in range(len(perms)):
+            sign[ax] = np.where((par_arr >> ax) & 1, -1.0, 1.0)
+        for ax, perm in enumerate(perms):
+            mism = np.max(np.abs(V_eq[perm, :] - sign[ax][None, :] * V_eq))
+            if mism > 1e-12:
+                raise ValueError(
+                    f"Basis H_{deg_H} columns do not have the stated parities "
+                    f"on the {q}^{dim} grid (mismatch {mism:.2e})"
+                )
+
+    svds = [(p, cols, *np.linalg.svd(V_eq[:, cols], full_matrices=False))
+            for p, cols in sectors if cols.size]
+    s_max = max(float(s_h[0]) for _, _, _, s_h, _ in svds)
+    P_H = np.zeros((n_tgt_H, n_q), dtype=np.result_type(V_eq.dtype, np.float64))
+    rank = 0
+    for p, cols, U_h, s_h, Vh_h in svds:
+        r_s = int(np.sum(s_h > _PROJECTOR_RANK_RTOL * s_max))
+        rank += r_s
+        rows = ((Vh_h[:r_s].conj().T / s_h[None, :r_s]) / col_sc[cols][:, None]) @ (
+            U_h[:, :r_s].conj().T * sw[None, :]
+        )
+        if perms is not None:
+            rows = _restrict_rows_to_parity(rows, p, perms)
+        P_H[cols] = rows
+
     err_eq = np.inf
     if rank == n_tgt_H:
         err_eq = np.max(
@@ -196,6 +274,21 @@ def _build_equilibrated_projector(
         if not err_eq < 1e-8:
             raise RuntimeError(f"P_H equilibrated residual too large: {err_eq:.2e}")
     return np.ascontiguousarray(P_H)
+
+
+def _mask_cross_parity(
+    mat: np.ndarray, row_parities: list[int], col_parities: list[int]
+) -> np.ndarray:
+    """Zero the entries of *mat* whose row and column parities differ.
+
+    For a parity block-diagonal ``P_H`` these entries are exactly zero in exact
+    arithmetic; in floating point a product ``P_H @ M`` leaves rounding of
+    the size of ``P_H``'s entries there, which would break the exact parity of
+    ``V_H (P_H @ M)``.
+    """
+    rp = np.asarray(row_parities, dtype=np.int64)
+    cp = np.asarray(col_parities, dtype=np.int64)
+    return np.where(rp[:, None] == cp[None, :], mat, 0)
 
 
 def _node_projection_lebesgue(V_H: np.ndarray, P_H: np.ndarray) -> float:
@@ -819,14 +912,19 @@ def _strip_muted_bubbles_basis(
     P_act[np.arange(n_act), act_global] = 1.0
     P_act[:, piv_global] = -(M_mut[act_global, :] @ B)
 
-    # The identity holds to rounding in the sizes of the operators it multiplies
-    # (an absolute 1e-10 failed at q = 10 although the relative residual was 2e-17).
+    # Absolute checks on purpose: a well-conditioned split meets them by orders
+    # of magnitude (identity residual below 1e-12 up to q = 14), while badly
+    # conditioned pivots (||P_act|| of 1e8 and more) are what they must catch.
     resid = float(np.max(np.abs(R_act @ P_act + M_mut @ P_mut - np.eye(n_src))))
-    op_scale = max(1.0, float(np.max(np.abs(M_mut))) * float(np.max(np.abs(P_mut))))
-    if resid >= 1e-13 * n_src * op_scale:
+    if resid >= 1e-10:
         raise RuntimeError(
-            "Oblique muted-bubble projector identity check failed "
-            f"(residual {resid:.2e}, operator scale {op_scale:.2e})"
+            f"Oblique muted-bubble projector identity check failed (residual {resid:.2e})"
+        )
+    p_act_norm = float(np.max(np.sum(np.abs(P_act), axis=1)))
+    if p_act_norm > _MAX_P_ACT_NORM:
+        raise RuntimeError(
+            "Oblique muted-bubble projector is ill-conditioned "
+            f"(||P_act||_inf = {p_act_norm:.2e} > {_MAX_P_ACT_NORM:g})"
         )
     return (
         np.ascontiguousarray(P_act),
