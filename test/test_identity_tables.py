@@ -705,6 +705,21 @@ def test_a_row_without_admissible_route_is_refused(tmp_path):
             mgr.load_saved_table(3, "Laplace", 3)
 
 
+def test_a_slab_with_a_slice_over_the_face_cap_is_not_chosen():
+    # this row chose S2 although one of its slices needs 34 face nodes
+    q = 8
+    target = np.array([[0.5, 0.5, 1.2]])
+    config = IdentityBuildConfig(face_node_cap=33)
+    channel = InverseDistanceChannel()
+    region = AxisAlignedBox(1.0)
+    setup = routes.make_route_setup(q, channel, region, config)
+    plan = routes.plan_routes(region.to_reference(target), setup, region)
+    assert routes.ROUTE_NAMES[int(plan.route[0])] != "S2"
+    rows = identity_cardinal_rows(target, q, config=config)
+    want = identity_cardinal_rows(target, q)
+    assert np.max(np.abs(rows - want)) < REFERENCE_BAR * np.max(np.abs(want))
+
+
 def test_inputs_are_validated():
     with pytest.raises(NotImplementedError, match="supported"):
         build_identity_table(2, "Laplace", 3)

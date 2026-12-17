@@ -295,6 +295,41 @@ def _face_geometry(
     return out
 
 
+def _slab_slices(
+    xi: np.ndarray, k: int, m: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Heights and in-face targets of the *m* Gauss slices of slab *k*."""
+    others = [j for j in range(3) if j != k]
+    n_rows = xi.shape[0]
+    u, _ = gauss_rule(m)
+    h = (u[:, None] - xi[None, :, k]).ravel()
+    e0 = np.broadcast_to(xi[None, :, others[0]], (m, n_rows)).ravel()
+    e1 = np.broadcast_to(xi[None, :, others[1]], (m, n_rows)).ravel()
+    return h, e0, e1
+
+
+def _slab_slices_admissible(
+    xi: np.ndarray, k: int, counts: np.ndarray, setup: RouteSetup
+) -> np.ndarray:
+    """Per row: every slice of slab *k* with its node count is admissible.
+
+    The same decision :func:`_rows_slab` and :func:`_solve_faces` make: a
+    slice by the recurrence where its growth is within the threshold, else
+    semi-analytic within the face cap.
+    """
+    n = setup.q_order
+    ok = np.zeros(xi.shape[0], dtype=bool)
+    mk = counts.astype(np.int64)
+    for m in np.unique(mk):
+        sel = np.flatnonzero(mk == m)
+        h, e0, e1 = _slab_slices(xi[sel], k, int(m))
+        rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
+        _, m_face = _semianalytic_choice(h, e0, e1, n, setup.quadrature_tolerance)
+        slice_ok = rec | (m_face <= setup.face_node_cap)
+        ok[sel] = np.all(slice_ok.reshape(int(m), sel.size), axis=0)
+    return ok
+
+
 # }}}
 
 
@@ -397,6 +432,23 @@ def plan_routes(
                   + 2 * m0 * n**3)
     cost[:, 4] = np.where(np.all(counts <= cap, axis=1), cost_t, np.inf)
 
+    # a slab is admissible only if each of its slices is: by the recurrence,
+    # or semi-analytic within the face cap; checked where a slab would win
+    route = np.argmin(cost, axis=1)
+    while True:
+        dropped = False
+        for k in range(3):
+            rows = np.flatnonzero(route == 1 + k)
+            if not rows.size:
+                continue
+            ok = _slab_slices_admissible(x[rows], k, counts[rows, k], setup)
+            if not np.all(ok):
+                cost[rows[~ok], 1 + k] = np.inf
+                dropped = True
+        if not dropped:
+            break
+        route = np.argmin(cost, axis=1)
+
     refused = ~np.isfinite(cost).any(axis=1)
     if np.any(refused):
         i = int(np.flatnonzero(refused)[0])
@@ -408,8 +460,8 @@ def plan_routes(
             f"(face cap {setup.face_node_cap}); raise row_node_cap or "
             "face_node_cap in IdentityBuildConfig"
         )
-    route = np.argmin(cost, axis=1).astype(np.int8)
-    return RoutePlan(route=route, node_counts=counts, growth=growth, cost=cost)
+    return RoutePlan(route=route.astype(np.int8), node_counts=counts,
+                     growth=growth, cost=cost)
 
 
 # }}}
@@ -528,12 +580,7 @@ def _rows_slab(
     """Route S_k with *m* Gauss nodes: rows ``(q, q, q, T)``, cardinal."""
     n = setup.q_order
     n_rows = xi.shape[0]
-    others = [j for j in range(3) if j != k]
-    u, _ = gauss_rule(m)
-    h = u[:, None] - xi[None, :, k]
-    e0 = np.broadcast_to(xi[None, :, others[0]], (m, n_rows)).ravel()
-    e1 = np.broadcast_to(xi[None, :, others[1]], (m, n_rows)).ravel()
-    h = h.ravel()
+    h, e0, e1 = _slab_slices(xi, k, m)
     rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
     moments = _solve_faces(h, e0, e1, rec, setup, channel, counters)
     moments = moments.reshape(n, n, m, n_rows)
