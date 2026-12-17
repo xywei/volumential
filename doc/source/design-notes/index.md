@@ -13,6 +13,7 @@ loopty-kernels
 pde-conforming-fmm
 orbit-canonicalization
 windowed-channels
+identity-tables
 ```
 
 - {doc}`loopty-kernels` — the 6-layer acyclic architecture, how to read
@@ -27,7 +28,13 @@ windowed-channels
   displacement kernels.
 - {doc}`windowed-channels` — Gaussian-windowed singular channels and certified
   parameter-sweep assembly for Helmholtz, Yukawa, and damped waves.
+- {doc}`identity-tables` — 3D Laplace near-field tables from a
+  dimension-reducing identity in the Legendre basis: an edge closed form,
+  face and volume recurrences, slab and tensor Gauss routes for far targets,
+  and strict refusal where no route is admissible.
 
 Everything on these pages is implemented and tested in the repository; nothing
-here is a plan. Where a page states a bound, it is the bound the code computes
+here is a plan, except a section titled "Scope of this release", which names
+the extensions an interface is shaped for and says that they are not
+implemented. Where a page states a bound, it is the bound the code computes
 and records, not a sharper one from a manuscript.

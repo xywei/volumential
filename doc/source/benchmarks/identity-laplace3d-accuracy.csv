@@ -1,0 +1,41 @@
+builder,orders,q_order,compared_on,n_entries,max_error_over_scale,route_threshold_cap
+identity,,3,reference entries,115,4.649e-15,100
+identity,,5,reference entries,117,1.376e-14,100
+identity,,8,reference entries,117,1.418e-14,100
+identity,,12,reference entries,117,1.714e-14,100
+identity,,16,reference entries,117,1.099e-13,100
+duffy-batched,20/61,3,reference entries,115,2.060e-10,
+duffy-batched,20/61,5,reference entries,117,1.808e-07,
+duffy-batched,20/61,8,reference entries,117,3.557e-06,
+duffy-batched,48/121,3,reference entries,115,9.831e-13,
+duffy-batched,48/121,5,reference entries,117,1.591e-12,
+identity,,3,every stored entry,2510,2.819e-15,10
+identity,,3,every stored entry,2510,3.967e-15,30
+identity,,3,every stored entry,2510,2.057e-14,100
+identity,,3,every stored entry,2510,4.931e-14,300
+identity,,3,every stored entry,2510,6.092e-13,none
+duffy-batched,20/61,3,every stored entry,2510,2.060e-10,
+duffy-batched,48/121,3,every stored entry,2510,9.831e-13,
+identity,,5,every stored entry,48230,3.636e-15,10
+identity,,5,every stored entry,48230,1.400e-14,30
+identity,,5,every stored entry,48230,6.594e-14,100
+identity,,5,every stored entry,48230,2.569e-13,300
+identity,,5,every stored entry,48230,6.693e-13,none
+duffy-batched,20/61,5,every stored entry,48230,1.808e-07,
+duffy-batched,48/121,5,every stored entry,48230,1.591e-12,
+identity-minus-duffy,20/61,1,every stored entry,10,3.413e-13,100
+identity-minus-duffy,20/61,1,every full-table entry,139,3.413e-13,100
+identity-minus-duffy,20/61,2,every stored entry,256,1.002e-12,100
+identity-minus-duffy,20/61,2,every full-table entry,8896,1.002e-12,100
+identity-minus-duffy,20/61,3,every stored entry,2510,2.060e-10,100
+identity-minus-duffy,20/61,3,every full-table entry,101331,2.060e-10,100
+identity-minus-duffy,20/61,4,every stored entry,12936,6.835e-09,100
+identity-minus-duffy,20/61,4,every full-table entry,569344,6.835e-09,100
+identity-minus-duffy,20/61,5,every stored entry,48230,1.808e-07,100
+identity-minus-duffy,20/61,6,every stored entry,140496,1.612e-06,100
+identity-minus-duffy,20/61,8,every stored entry,776096,4.342e-06,100
+identity-minus-duffy,48/121,3,every stored entry,2510,9.833e-13,100
+identity-minus-duffy,48/121,3,every full-table entry,101331,9.833e-13,100
+identity-minus-duffy,48/121,4,every stored entry,12936,1.419e-12,100
+identity-minus-duffy,48/121,4,every full-table entry,569344,1.419e-12,100
+identity-minus-duffy,48/121,5,every stored entry,48230,1.590e-12,100

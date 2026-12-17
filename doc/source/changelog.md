@@ -11,6 +11,20 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#305](https://github.com/xywei/volumential/pull/305) — add a second
+  builder for the 3D Laplace near-field table,
+  {mod}`volumential.tables.identity`. It computes the stored entries from
+  recurrences of a dimension-reducing identity in the tensor Legendre basis,
+  with Gauss quadrature for targets far from the source box, and registers
+  the table through the existing external-assembly route. Against
+  independent extended-precision references it is within 1.1e-13 of the
+  table scale at orders 3 to 16; at order 8 it builds in 0.50 s against
+  66.3 s for the default Duffy build on the same CPU, and the whole order-16
+  table builds in 12.2 s. **What changes for existing callers:** nothing.
+  Duffy quadrature stays the default and the reference, and the new builder
+  runs only when called ({doc}`user-guide/identity-tables`,
+  {doc}`design-notes/identity-tables`,
+  {doc}`benchmarks/identity-laplace3d`).
 : [#256](https://github.com/xywei/volumential/pull/256) — build the
   windowed channel family with the separable builder by default wherever it
   applies. `assemble_windowed_parameterized_table` and

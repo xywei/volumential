@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Layer-3 near-field interaction tables, Duffy quadrature, orbits, caching, and List 1.
+"""Layer-3 near-field interaction tables, Duffy quadrature, identity-built
+tables, orbits, caching, and List 1.
 
 May import from ``volumential._runtime``, :mod:`volumential.kernels`, and
 :mod:`volumential.mesh`; contains zero imports from
@@ -20,6 +21,14 @@ from volumential.tables.duffy import (
     box_quad,
     box_quad_duffy_radial,
     box_quad_duffy_radial_nd,
+)
+from volumential.tables.identity import (
+    IdentityBuildCertificate,
+    IdentityBuildConfig,
+    IdentityRouteError,
+    build_identity_table,
+    identity_cardinal_rows,
+    register_identity_table,
 )
 from volumential.tables.list1 import (
     FusedPointQuadList1Correction,
@@ -95,6 +104,9 @@ __all__ = [
     "FusedPointQuadList1Correction",
     "GroupedOrbitDeviceData",
     "GroupedOrbitMatrices",
+    "IdentityBuildCertificate",
+    "IdentityBuildConfig",
+    "IdentityRouteError",
     "KernelSpec",
     "List1CanonicalCSRPlan",
     "List1Gallery",
@@ -118,6 +130,7 @@ __all__ = [
     "box_quad_duffy_radial_nd",
     "build_arithmetic_case_metadata",
     "build_grouped_orbit_matrices",
+    "build_identity_table",
     "build_list1_loopy_plan",
     "build_mixed_screened_table",
     "damped_kernel_radial",
@@ -128,6 +141,7 @@ __all__ = [
     "fractional_cell_constant_table",
     "generate_list1_gallery",
     "get_windowed_channel_table",
+    "identity_cardinal_rows",
     "list1_add_disp",
     "list1_add_disp_schedule",
     "list1_add_ext",
@@ -142,6 +156,7 @@ __all__ = [
     "list1_zero_targets_schedule",
     "mixed_laplace_table",
     "normalize_near_field_tables",
+    "register_identity_table",
     "separable_windowed_channel_entries",
     "separable_windowed_channel_family_batch",
     "sumpy_kernel_to_lambda",
