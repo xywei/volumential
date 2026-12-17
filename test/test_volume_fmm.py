@@ -1129,9 +1129,9 @@ def test_sumpy_wrangler_no_int32_fft_shape_overflow(
 
     orig_base_run_fft = SumpyExpansionWrangler.run_opencl_fft
 
-    def _spy_base_run_fft(self_w, actx, input_vec, inverse, wait_for):
+    def _spy_base_run_fft(self_w, actx, input_vec, *args, **kwargs):
         seen_shapes.append(input_vec.shape)
-        return orig_base_run_fft(self_w, actx, input_vec, inverse, wait_for)
+        return orig_base_run_fft(self_w, actx, input_vec, *args, **kwargs)
 
     def _stop_alloc(_self, size):
         seen_sizes.append(size)
