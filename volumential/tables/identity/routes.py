@@ -511,10 +511,12 @@ def _solve_faces(
         )
     counters.faces_semianalytic += int(semi.size)
     counters.max_face_nodes = max(counters.max_face_nodes, int(m.max()))
-    keys = axis.astype(np.int64) * 1_000_000 + m.astype(np.int64)
-    for key in np.unique(keys):
-        sel = semi[keys == key]
-        gauss_axis, n_nodes = int(key // 1_000_000), int(key % 1_000_000)
+    keys = np.column_stack([axis.astype(np.int64), m.astype(np.int64)])
+    uniq, group = np.unique(keys, axis=0, return_inverse=True)
+    group = group.ravel()
+    for g, key in enumerate(uniq):
+        sel = semi[group == g]
+        gauss_axis, n_nodes = int(key[0]), int(key[1])
         per = max(1, (1 << 22) // max(1, n_nodes * n))
         for start in range(0, sel.size, per):
             ii = sel[start:start + per]
@@ -665,11 +667,11 @@ def evaluate_rows(
     it = np.flatnonzero(route == 4)
     if it.size:
         cnt = plan.node_counts[it].astype(np.int64)
-        keys = (cnt[:, 0] * 1_000_000 + cnt[:, 1] * 1_000) + cnt[:, 2]
-        for key in np.unique(keys):
-            sel = it[keys == key]
-            counts = (int(key // 1_000_000), int(key // 1_000 % 1_000),
-                      int(key % 1_000))
+        uniq, group = np.unique(cnt, axis=0, return_inverse=True)
+        group = group.ravel()
+        for g, key in enumerate(uniq):
+            sel = it[group == g]
+            counts = (int(key[0]), int(key[1]), int(key[2]))
             per = max(1, 4_000_000 // (counts[0] * counts[1] * counts[2]))
             for start in range(0, sel.size, per):
                 ii = sel[start:start + per]

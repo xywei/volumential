@@ -720,6 +720,27 @@ def test_a_slab_with_a_slice_over_the_face_cap_is_not_chosen():
     assert np.max(np.abs(rows - want)) < REFERENCE_BAR * np.max(np.abs(want))
 
 
+def test_tensor_rows_keep_their_node_counts():
+    # counts (30, 30, 1000) were packed into one integer, read as (30, 31, 0)
+    q = 3
+    channel = InverseDistanceChannel()
+    region = AxisAlignedBox(2.0)  # one reference unit is one length unit
+    setup = routes.make_route_setup(q, channel, region, IdentityBuildConfig())
+    xi = np.array([[3.0, 0.2, 0.1]])
+    plan = routes.RoutePlan(route=np.array([4], dtype=np.int8),
+                            node_counts=np.array([[30.0, 30.0, 1000.0]]),
+                            growth=np.ones(1), cost=np.zeros((1, 5)))
+    got = []
+
+    def store(idx, values):
+        got.append(values.copy())
+
+    stats = routes.evaluate_rows(xi, setup, plan, channel, region, store)
+    assert stats["max_row_nodes"] == 1000
+    want = identity_cardinal_rows(xi + 1.0, q, source_box_extent=2.0)
+    assert np.max(np.abs(got[0] - want)) < 1e-12 * np.max(np.abs(want))
+
+
 def test_inputs_are_validated():
     with pytest.raises(NotImplementedError, match="supported"):
         build_identity_table(2, "Laplace", 3)
