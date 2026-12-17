@@ -101,4 +101,5 @@ class AxisAlignedBox:
         pts = np.asarray(points, dtype=np.float64)
         if pts.shape[-1] != 3:
             raise ValueError(f"expected points of shape (..., 3), got {pts.shape}")
-        return 2.0 * pts / float(self.extent) - 1.0
+        # divide first: 2 x overflows for x near the largest double
+        return 2.0 * (pts / float(self.extent)) - 1.0

@@ -325,6 +325,13 @@ def test_face_recurrence_matches_semianalytic():
     assert worst < 1e-12
 
 
+def test_reference_map_of_a_box_near_the_largest_double():
+    # 2 x overflowed before the division by the extent
+    box = AxisAlignedBox(1e308)
+    xi = box.to_reference(np.array([[1e308, 0.0, 5e307]]))
+    np.testing.assert_array_equal(xi, [[1.0, -1.0, 0.0]])
+
+
 def test_region_and_channel_conform_to_protocols():
     assert isinstance(AxisAlignedBox(1.0), SourceRegion)
     assert isinstance(InverseDistanceChannel(), HomogeneousChannel)
