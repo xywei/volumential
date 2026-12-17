@@ -10,14 +10,17 @@ copying arrays back to host CPU BLAS, this module:
 2. Pre-encodes target-centric CSR neighbor metadata ``(sbox, mat_id, case_id,
    scale)`` sorted by ``(mat_id, case_id)`` per target box once per traversal
    layout and uploads it to the OpenCL device.
-3. Executes List 1 entirely on device via top-level polymorphic ``loopty 0.8``
+3. Executes List 1 entirely on device via top-level polymorphic ``loopty 0.9/0.10``
    ``loopty.kernel`` definitions (plus optional rank-1 2D Laplace
    logarithmic displacement and exterior-normalizer passes):
 
    - **CPU transform** (``ti -> g.0``): stages per-pair gathered source modes
      in a private length-``n_q`` register/L1 window ``x_s_window[n_q]``.
-   - **GPU transform** (``ti -> g.0, t -> l.0``): one workgroup per target box,
-     count-free ``Ragged["pairs"]`` CSR, zero atomics or scatter races.
+   - **GPU transform** (``bi -> g.0, l.0``): cooperative ``__local``-staged
+     kernel (``list1_canon_local_gpu``) with L1-hot ``canon_mats[mat, s, t]``
+     rows, loading each neighbor's source modes once per work-group instead of
+     ``n_q`` times, with automatic fallback to count-free ``Ragged("pairs")``
+     CSR when ``n_q`` exceeds the device ``__local`` memory budget.
 """
 
 from __future__ import annotations
@@ -67,11 +70,13 @@ from loopty import (
     Rows,
     Schedule,
     Scratch,
+    dims,
     kernel,
     reduce_sum,
+    scratch,
 )
 
-from volumential._runtime.tensor_ops import _launch_compiled, pack_int_to_inexact
+from volumential._runtime.tensor_ops import pack_int_to_inexact
 
 
 T_coef = DType("T_coef", default=Real, kind="inexact")
@@ -79,17 +84,32 @@ T_mat = DType("T_mat", default=Real, kind="inexact")
 T_res = DType("T_res", default=Real, kind="inexact")
 T_work = DType("T_work", default=Real, kind="inexact")
 
+(
+    n_pts,
+    n_active_boxes,
+    n_q,
+    n_tboxes,
+    n_tables,
+    n_mats,
+    n_cases,
+    n_b,
+    max_pairs,
+    pairs,
+) = dims(
+    "n_pts n_active_boxes n_q n_tboxes n_tables n_mats n_cases n_b max_pairs pairs"
+)
 
-# {{{ Top-level loopty 0.8 @kernel definitions & checked OpenCL schedules
+
+# {{{ Top-level loopty @kernel definitions & checked OpenCL schedules
 
 
 @kernel
 def list1_box_disp_mass(
-    mode_coefs: Arr[Fin[n_pts], T_coef],  # noqa: F821
-    box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],  # noqa: F821
-    mode_nmlz0: Arr[Fin[n_q], T_mat],  # noqa: F821
-    disp_source_factor: Arr[Fin[n_active_boxes], np.float64],  # noqa: F821
-    box_disp_mass: Arr[Fin[n_active_boxes], T_work],  # noqa: F821
+    mode_coefs: Arr[Fin[n_pts], T_coef],
+    box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
+    mode_nmlz0: Arr[Fin[n_q], T_mat],
+    disp_source_factor: Arr[Fin[n_active_boxes], np.float64],
+    box_disp_mass: Arr[Fin[n_active_boxes], T_work],
 ):
     """Compute per-box 2D Laplace rank-1 displacement masses."""
     for b in box_disp_mass.dom:
@@ -101,8 +121,8 @@ def list1_box_disp_mass(
 
 @kernel
 def list1_zero_targets(
-    result: Arr[Fin[n_pts], T_res],  # noqa: F821
-    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],  # noqa: F821
+    result: Arr[Fin[n_pts], T_res],
+    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
 ):
     """Zero target quadrature slots prior to staged List 1 accumulation."""
     for ti in target_gather_idx.dom:
@@ -112,10 +132,10 @@ def list1_zero_targets(
 
 @kernel
 def list1_add_disp(
-    result: Arr[Fin[n_pts], T_res],  # noqa: F821
-    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],  # noqa: F821
-    pair_sbox: Arr[Fin[n_tboxes], Ragged["pairs"], Fin[n_active_boxes]],  # noqa: F821, UP037
-    box_disp_mass: Arr[Fin[n_active_boxes], T_work],  # noqa: F821
+    result: Arr[Fin[n_pts], T_res],
+    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
+    pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
+    box_disp_mass: Arr[Fin[n_active_boxes], T_work],
     *,
     accumulate: Const[bool] = True,
 ):
@@ -136,12 +156,12 @@ def list1_add_disp(
 
 @kernel
 def list1_add_ext(
-    mode_coefs: Arr[Fin[n_pts], T_coef],  # noqa: F821
-    result: Arr[Fin[n_pts], T_res],  # noqa: F821
-    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],  # noqa: F821
-    ext_nmlz: Arr[Fin[n_tables], Fin[n_q], T_mat],  # noqa: F821
-    target_ext_table_lev: Arr[Fin[n_tboxes], Fin[n_tables]],  # noqa: F821
-    target_ext_scale: Arr[Fin[n_tboxes], np.float64],  # noqa: F821
+    mode_coefs: Arr[Fin[n_pts], T_coef],
+    result: Arr[Fin[n_pts], T_res],
+    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
+    ext_nmlz: Arr[Fin[n_tables], Fin[n_q], T_mat],
+    target_ext_table_lev: Arr[Fin[n_tboxes], Fin[n_tables]],
+    target_ext_scale: Arr[Fin[n_tboxes], np.float64],
     *,
     accumulate: Const[bool] = True,
 ):
@@ -165,20 +185,20 @@ def list1_add_ext(
 @kernel
 def list1_canon_csr_cpu_staged(
     max_pairs: Nat,
-    canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],  # noqa: F821
-    mode_coefs: Arr[Fin[n_pts], T_coef],  # noqa: F821
-    result: Arr[Fin[n_pts], T_res],  # noqa: F821
-    case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],  # noqa: F821
-    case_fwd_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],  # noqa: F821
-    box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],  # noqa: F821
-    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],  # noqa: F821
-    pairs: Arr[Fin[n_tboxes], Fin[max_pairs]],  # noqa: F821
-    pair_sbox: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_active_boxes]],  # noqa: F821
-    pair_mat_id: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_mats]],  # noqa: F821
-    pair_case: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_cases]],  # noqa: F821
-    pair_scale: Arr[Fin[n_tboxes], Fin[pairs], np.float64],  # noqa: F821
-    x_s: Scratch[Fin[n_tboxes], Fin[max_pairs], Fin[n_q], T_work],  # noqa: F821
-    y_t: Arr[Fin[n_tboxes], Fin[n_q], T_work],  # noqa: F821
+    canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
+    mode_coefs: Arr[Fin[n_pts], T_coef],
+    result: Arr[Fin[n_pts], T_res],
+    case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
+    case_fwd_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
+    box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
+    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
+    pairs: Arr[Fin[n_tboxes], Fin[max_pairs]],
+    pair_sbox: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_active_boxes]],
+    pair_mat_id: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_mats]],
+    pair_case: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_cases]],
+    pair_scale: Arr[Fin[n_tboxes], Fin[pairs], np.float64],
+    x_s: Scratch[Fin[n_tboxes], Fin[max_pairs], Fin[n_q], T_work],
+    y_t: Arr[Fin[n_tboxes], Fin[n_q], T_work],
     *,
     accumulate: Const[bool] = True,
 ):
@@ -214,17 +234,17 @@ def list1_canon_csr_cpu_staged(
 
 @kernel
 def list1_canon_csr_gpu(
-    canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],  # noqa: F821
-    mode_coefs: Arr[Fin[n_pts], T_coef],  # noqa: F821
-    result: Arr[Fin[n_pts], T_res],  # noqa: F821
-    case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],  # noqa: F821
-    case_fwd_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],  # noqa: F821
-    box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],  # noqa: F821
-    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],  # noqa: F821
-    pair_sbox: Arr[Fin[n_tboxes], Ragged["pairs"], Fin[n_active_boxes]],  # noqa: F821, UP037
-    pair_mat_id: Arr[Fin[n_tboxes], Ragged["pairs"], Fin[n_mats]],  # noqa: F821, UP037
-    pair_case: Arr[Fin[n_tboxes], Ragged["pairs"], Fin[n_cases]],  # noqa: F821, UP037
-    pair_scale: Arr[Fin[n_tboxes], Ragged["pairs"], np.float64],  # noqa: F821, UP037
+    canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
+    mode_coefs: Arr[Fin[n_pts], T_coef],
+    result: Arr[Fin[n_pts], T_res],
+    case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
+    case_fwd_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
+    box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
+    target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
+    pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
+    pair_mat_id: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_mats]],
+    pair_case: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_cases]],
+    pair_scale: Arr[Fin[n_tboxes], Ragged("pairs"), np.float64],
     *,
     accumulate: Const[bool] = False,
 ):
@@ -267,11 +287,58 @@ def list1_canon_csr_gpu(
                 )
 
 
+@kernel
+def list1_canon_local_gpu(
+    canon_mats: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
+    mode_coefs: Arr[Fin[n_pts], T_coef],
+    result: Arr[Fin[n_pts], T_res],
+    case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
+    case_fwd_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
+    box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
+    target_gather_idx: Arr[Fin[n_b], Fin[n_q], Distinct[Fin[n_pts]]],
+    pair_sbox: Arr[Fin[n_b], Fin[max_pairs], Fin[n_active_boxes]],
+    pair_mat_id: Arr[Fin[n_b], Fin[max_pairs], Fin[n_mats]],
+    pair_case: Arr[Fin[n_b], Fin[max_pairs], Fin[n_cases]],
+    pair_scale: Arr[Fin[n_b], Fin[max_pairs], np.float64],
+    x_loc: Scratch[Fin[n_b], Fin[max_pairs], Fin[n_q], T_work],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Cooperative ``__local``-staged GPU List 1 kernel with L1-hot ``canon_mats``."""
+    for bi in target_gather_idx.dom:
+        y_loc = scratch(target_gather_idx.dom[bi], dtype=T_work)
+        for t0 in target_gather_idx.dom[bi]:
+            y_loc[t0] = 0.0
+        for p in pair_sbox.dom[bi]:
+            for ms in case_inv_perm.dom[0]:
+                x_loc[bi, p, ms] = pair_scale[bi, p] * mode_coefs[
+                    box_gather_idx[
+                        pair_sbox[bi, p],
+                        case_inv_perm[pair_case[bi, p], ms],
+                    ]
+                ]
+            for t in target_gather_idx.dom[bi]:
+                y_loc[t] += reduce_sum(
+                    x_loc[bi, p, s]
+                    * canon_mats[
+                        pair_mat_id[bi, p],
+                        s,
+                        case_fwd_perm[pair_case[bi, p], t],
+                    ]
+                    for s in case_inv_perm.dom[0]
+                )
+        for t_out in target_gather_idx.dom[bi]:
+            if accumulate:
+                result[target_gather_idx[bi, t_out]] += y_loc[t_out]
+            else:
+                result[target_gather_idx[bi, t_out]] = y_loc[t_out]
+
+
 @lru_cache(maxsize=4)
 def list1_box_disp_mass_schedule() -> Schedule:
     """Build a checked OpenCL schedule for ``list1_box_disp_mass``."""
-    return Schedule(list1_box_disp_mass, target="opencl").on_groups(
-        list1_box_disp_mass.b
+    return Schedule(list1_box_disp_mass, target="opencl").parallel_for(
+        list1_box_disp_mass.b, device="cpu"
     )
 
 
@@ -282,11 +349,13 @@ def _list1_2d_schedule(
     outer_wg_size: int = 1,
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``(ti, t)`` List 1 kernels."""
+    if transform_kind == "auto":
+        return Schedule(k, target="opencl").parallel_for((k.ti, k.t), device="auto")
     if transform_kind == "cpu":
-        return Schedule(k, target="opencl").on_groups(k.ti)
+        return Schedule(k, target="opencl").parallel_for((k.ti, k.t), device="cpu")
     if transform_kind != "gpu":
         raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
+            f"unknown transform_kind={transform_kind!r}; expected 'auto', 'cpu', or 'gpu'"
         )
     in_wg = int(wg_size)
     out_wg = int(outer_wg_size)
@@ -296,29 +365,8 @@ def _list1_2d_schedule(
         )
     if in_wg == 0:
         return Schedule(k, target="opencl").on_groups(k.ti).on_items(k.t)
-    if in_wg == 1 and out_wg > 1:
-        return (
-            Schedule(k, target="opencl")
-            .split(k.ti, out_wg)
-            .on_groups(k.ti.outer, axis=0)
-            .on_items(k.ti.inner, axis=0)
-        )
-    if out_wg > 1:
-        return (
-            Schedule(k, target="opencl")
-            .split(k.ti, out_wg)
-            .on_groups(k.ti.outer, axis=1)
-            .on_items(k.ti.inner, axis=1)
-            .split(k.t, in_wg)
-            .on_groups(k.t.outer, axis=0)
-            .on_items(k.t.inner, axis=0)
-        )
-    return (
-        Schedule(k, target="opencl")
-        .on_groups(k.ti, axis=1)
-        .split(k.t, in_wg)
-        .on_groups(k.t.outer, axis=0)
-        .on_items(k.t.inner, axis=0)
+    return Schedule(k, target="opencl").parallel_for(
+        (k.ti, k.t), local_size=(out_wg, in_wg)
     )
 
 
@@ -388,6 +436,37 @@ def list1_canon_csr_gpu_schedule(
     """Build a checked OpenCL schedule for ``list1_canon_csr_gpu``."""
     return _list1_2d_schedule(
         list1_canon_csr_gpu, transform_kind, wg_size, outer_wg_size
+    )
+
+
+@lru_cache(maxsize=64)
+def list1_canon_local_gpu_schedule(
+    n_q_cap: int,
+    wg_size: int = 64,
+    work_dtype: np.dtype | type = np.float64,
+    *,
+    accumulate: bool = False,
+) -> Schedule:
+    """Build a checked cooperative ``__local`` OpenCL GPU schedule for List 1."""
+    nq_cap = int(n_q_cap)
+    wg = int(wg_size)
+    if nq_cap < 1 or wg < 1:
+        raise ValueError(
+            f"n_q_cap and wg_size must be >= 1, got {n_q_cap!r}, {wg_size!r}"
+        )
+    w_dt = np.dtype(work_dtype)
+    k = list1_canon_local_gpu.specialize(T_work=w_dt, accumulate=bool(accumulate))
+    return (
+        Schedule(k, target="opencl")
+        .assume(k.n_q <= nq_cap)
+        .set_memory(k.y_loc, "local")
+        .contract(k.x_loc, lambda bi, p, s: s, memory="local")
+        .on_groups(k.bi)
+        .split(k.t0, wg)
+        .split(k.ms, wg)
+        .split(k.t, wg)
+        .split(k.t_out, wg)
+        .on_items(k.t0.inner, k.ms.inner, k.t.inner, k.t_out.inner, axis=0)
     )
 
 
@@ -624,8 +703,10 @@ def upload_grouped_orbit_matrices(
     queue: cl.CommandQueue, orbit_data: GroupedOrbitMatrices
 ) -> GroupedOrbitDeviceData:
     """Upload :class:`GroupedOrbitMatrices` arrays to the OpenCL device once."""
-    n_q = orbit_data.n_q_points
-    cm_flat = orbit_data.canonical_matrices.reshape(-1, n_q, n_q)
+    n_q_val = orbit_data.n_q_points
+    cm_flat = np.ascontiguousarray(
+        orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
+    )
     cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
     return GroupedOrbitDeviceData(
         canon_mats_T_dev=cla.to_device(queue, cm_T_flat),
@@ -637,6 +718,7 @@ def upload_grouped_orbit_matrices(
         exterior_mode_nmlz_dev=cla.to_device(
             queue, np.ascontiguousarray(orbit_data.exterior_mode_nmlz)
         ),
+        canon_mats_dev=cla.to_device(queue, cm_flat),
     )
 
 
@@ -914,38 +996,219 @@ def build_list1_loopy_plan(
     )
 
 
-def _get_wrangler_compiled(
+@dataclass(frozen=True)
+class List1CanonGPUBucket:
+    """One dense degree bucket for cooperative ``__local`` standard List 1 on GPU."""
+
+    target_gather_idx_dev: cla.Array  # (n_b, n_q) int32/int64
+    pair_sbox_dev: cla.Array  # (n_b, max_pairs) int32
+    pair_mat_id_dev: cla.Array  # (n_b, max_pairs) int32
+    pair_case_dev: cla.Array  # (n_b, max_pairs) int32
+    pair_scale_dev: cla.Array  # (n_b, max_pairs) float64
+
+
+@dataclass(frozen=True)
+class List1CanonGPUPlan:
+    """Cached degree-bucketed GPU plan for ``list1_canon_local_gpu``."""
+
+    buckets: tuple[List1CanonGPUBucket, ...]
+    empty_target_gather_idx_dev: cla.Array | None
+
+
+def _next_pow2_at_least(n: int, floor: int = 32) -> int:
+    """Return the smallest power of two at least ``max(n, floor)``."""
+    v = max(int(n), int(floor))
+    return 1 << (v - 1).bit_length()
+
+
+def _choose_list1_local_params(
+    queue: cl.CommandQueue,
+    n_q_val: int,
+    itemsize: int,
+) -> tuple[int, int] | None:
+    """Choose portable ``(n_q_cap, wg_size)`` respecting device limits."""
+    dev = queue.device
+    max_wg = int(dev.max_work_group_size)
+    local_mem = int(dev.local_mem_size)
+    if max_wg < 1 or local_mem < 1:
+        return None
+    nq_cap = _next_pow2_at_least(n_q_val, 32)
+    if (2 * nq_cap) * int(itemsize) > local_mem // 2:
+        return None
+    max_wg_pow2 = 1 << (max_wg.bit_length() - 1)
+    if n_q_val <= 32:
+        target_wg = 32
+    elif n_q_val <= 192:
+        target_wg = 64
+    else:
+        target_wg = 128
+    return nq_cap, max(min(target_wg, max_wg_pow2), 1)
+
+
+def _compute_list1_degree_buckets(counts: np.ndarray) -> list[tuple[int, int]]:
+    """Group positive per-box neighbor counts into ``(lo, hi)`` dense buckets."""
+    pos = counts[counts > 0]
+    if pos.size == 0:
+        return []
+    u_cnts = np.unique(pos)
+    if u_cnts.size == 1:
+        c = int(u_cnts[0])
+        return [(c, c)]
+    if u_cnts.size <= 4 and pos.size >= 256:
+        return [(int(c), int(c)) for c in u_cnts.tolist()]
+
+    edges: list[tuple[int, int]] = []
+    lo = int(u_cnts[0])
+    hi = lo
+    for c_raw in u_cnts[1:].tolist():
+        c = int(c_raw)
+        if c <= max(lo + 2, int(lo * 1.35)):
+            hi = c
+        else:
+            edges.append((lo, hi))
+            lo = c
+            hi = c
+    edges.append((lo, hi))
+    return edges
+
+
+def build_list1_canon_gpu_plan(
+    queue: cl.CommandQueue,
+    plan: List1CanonicalCSRPlan,
+    target_gather_dev: cla.Array,
+    pair_sbox_rows: cla.Array,
+    pair_mat_id_rows: cla.Array,
+    pair_case_rows: cla.Array,
+    pair_scale_rows: cla.Array,
+) -> List1CanonGPUPlan:
+    """Pack a :class:`List1CanonicalCSRPlan` into degree-bucketed dense GPU arrays."""
+    starts = np.asarray(plan.csr_starts_dev.get(queue=queue), dtype=np.int64)
+    counts = np.diff(starts)
+    tgt_gidx_h = np.asarray(target_gather_dev.get(queue=queue))
+    empty_rows = np.flatnonzero(counts == 0)
+    empty_tgt_dev = (
+        cla.to_device(queue, np.ascontiguousarray(tgt_gidx_h[empty_rows]))
+        if empty_rows.size > 0
+        else None
+    )
+    edges = _compute_list1_degree_buckets(counts)
+    if not edges or plan.n_pairs == 0:
+        return List1CanonGPUPlan(
+            buckets=(), empty_target_gather_idx_dev=empty_tgt_dev
+        )
+
+    sbox_h = np.asarray(pair_sbox_rows.get(queue=queue), dtype=np.int32)
+    mat_h = np.asarray(pair_mat_id_rows.get(queue=queue), dtype=np.int32)
+    case_h = np.asarray(pair_case_rows.get(queue=queue), dtype=np.int32)
+    scale_h = np.asarray(pair_scale_rows.get(queue=queue), dtype=np.float64)
+    buckets: list[List1CanonGPUBucket] = []
+
+    for lo, hi in edges:
+        rows = np.flatnonzero((counts >= lo) & (counts <= hi))
+        if rows.size == 0:
+            continue
+        b_counts = counts[rows]
+        b_max = int(b_counts.max())
+        b_starts = starts[rows]
+        if lo == hi or bool(np.all(b_counts == b_max)):
+            gather = b_starts[:, None] + np.arange(b_max, dtype=np.int64)[None, :]
+            sbox_2d = np.ascontiguousarray(sbox_h[gather], dtype=np.int32)
+            mat_2d = np.ascontiguousarray(mat_h[gather], dtype=np.int32)
+            case_2d = np.ascontiguousarray(case_h[gather], dtype=np.int32)
+            scale_2d = np.ascontiguousarray(scale_h[gather], dtype=np.float64)
+        else:
+            n_b_val = int(rows.size)
+            sbox_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
+            mat_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
+            case_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
+            scale_2d = np.zeros((n_b_val, b_max), dtype=np.float64)
+            col_grid = np.broadcast_to(
+                np.arange(b_max, dtype=np.int64)[None, :], (n_b_val, b_max)
+            )
+            valid = col_grid < b_counts[:, None]
+            flat_src = np.repeat(b_starts, b_counts) + col_grid[valid]
+            sbox_2d[valid] = sbox_h[flat_src]
+            mat_2d[valid] = mat_h[flat_src]
+            case_2d[valid] = case_h[flat_src]
+            scale_2d[valid] = scale_h[flat_src]
+
+        buckets.append(
+            List1CanonGPUBucket(
+                target_gather_idx_dev=cla.to_device(
+                    queue, np.ascontiguousarray(tgt_gidx_h[rows])
+                ),
+                pair_sbox_dev=cla.to_device(queue, sbox_2d),
+                pair_mat_id_dev=cla.to_device(queue, mat_2d),
+                pair_case_dev=cla.to_device(queue, case_2d),
+                pair_scale_dev=cla.to_device(queue, scale_2d),
+            )
+        )
+
+    return List1CanonGPUPlan(
+        buckets=tuple(buckets), empty_target_gather_idx_dev=empty_tgt_dev
+    )
+
+
+def _get_or_build_list1_gpu_plan(
+    wrangler: Any,
+    queue: cl.CommandQueue,
+    plan: List1CanonicalCSRPlan,
+    target_gather_dev: cla.Array,
+    pair_sbox_rows: cla.Array,
+    pair_mat_id_rows: cla.Array,
+    pair_case_rows: cla.Array,
+    pair_scale_rows: cla.Array,
+) -> List1CanonGPUPlan:
+    """Return a cached :class:`List1CanonGPUPlan`, building it lazily on first GPU run."""
+    key = (id(queue.context), id(plan))
+    if wrangler is not None:
+        cache = getattr(wrangler, "_list1_canon_gpu_plans", None)
+        if cache is None:
+            cache = {}
+            wrangler._list1_canon_gpu_plans = cache
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    gpu_plan = build_list1_canon_gpu_plan(
+        queue,
+        plan,
+        target_gather_dev,
+        pair_sbox_rows,
+        pair_mat_id_rows,
+        pair_case_rows,
+        pair_scale_rows,
+    )
+    if wrangler is not None:
+        cache[key] = gpu_plan
+    return gpu_plan
+
+
+def _record_wrangler_executor(
     wrangler: Any,
     ctx: cl.Context,
     key: tuple[Any, ...],
     sched: Schedule,
-    *,
-    check_once: tuple[str, ...] = (),
-):
-    """Return a context-compiled Loopty call kept on *wrangler* for ``checking_once`` reuse."""
-    if wrangler is not None:
-        local_cache = getattr(wrangler, "_list1_canon_executors", None)
-        if local_cache is None:
-            local_cache = {}
-            wrangler._list1_canon_executors = local_cache
-        cached = local_cache.get(key)
-        if cached is not None and cached.context == ctx:
-            return cached
-        compiled = sched.compiled(ctx)
-        compiled = compiled.checking_once(*check_once)
-        local_cache[key] = compiled
-        return compiled
-    return sched.compiled(ctx).checking_once(*check_once)
+) -> None:
+    """Record a launched schedule's compiled handle on *wrangler* for inspection."""
+    if wrangler is None:
+        return
+    local_cache = getattr(wrangler, "_list1_canon_executors", None)
+    if local_cache is None:
+        local_cache = {}
+        wrangler._list1_canon_executors = local_cache
+    cached = local_cache.get(key)
+    if cached is None or cached.context != ctx:
+        local_cache[key] = sched.compiled(ctx)
 
 
 def _resolve_transform_kind(
     queue: cl.CommandQueue,
-    n_q: int,
+    n_q_val: int,
     requested: str = "auto",
     work_itemsize: int = 16,
 ) -> str:
-    """Choose ``'cpu'`` or ``'gpu'`` Loopty transform for *queue* and *n_q*."""
-    _ = n_q, work_itemsize
+    """Choose ``'cpu'`` or ``'gpu'`` Loopty transform for *queue* and *n_q_val*."""
+    _ = n_q_val, work_itemsize
     if requested not in ("auto", "cpu", "gpu"):
         raise ValueError(
             f"unknown list1_transform={requested!r}; expected 'auto', 'cpu', or 'gpu'"
@@ -966,7 +1229,7 @@ def execute_list1_loopy(
     transform: str = "auto",
     accumulate: bool = False,
 ) -> tuple[Any, cl.Event]:
-    """Execute List 1 near-field evaluation on device via ``loopty 0.8`` kernels."""
+    """Execute List 1 near-field evaluation on device via ``loopty 0.9/0.10`` kernels."""
     if plan.n_tboxes == 0:
         return out_pot, cl.enqueue_marker(queue)
 
@@ -982,7 +1245,7 @@ def execute_list1_loopy(
         else cla.to_device(queue, np.ascontiguousarray(out_pot))
     )
 
-    n_q = orbit_data.n_q_points
+    n_q_val = orbit_data.n_q_points
     coef_dtype = np.dtype(mode_coefs_dev.dtype)
     mat_dtype = np.dtype(orbit_dev.canon_mats_T_dev.dtype)
     work_dtype = np.result_type(
@@ -995,7 +1258,7 @@ def execute_list1_loopy(
         and plan.target_ext_scale_dev is not None
     )
     transform_kind = _resolve_transform_kind(
-        queue, n_q, transform, work_itemsize=work_dtype.itemsize
+        queue, n_q_val, transform, work_itemsize=work_dtype.itemsize
     )
     _, gpu_wg_cap = (
         resolve_transform_kind(queue, "gpu")
@@ -1003,21 +1266,22 @@ def execute_list1_loopy(
         else ("cpu", 1)
     )
     gpu_in_wg, gpu_out_wg = (
-        choose_gpu_2d_wg(queue, gpu_wg_cap, n_q, plan.n_tboxes)
+        choose_gpu_2d_wg(queue, gpu_wg_cap, n_q_val, plan.n_tboxes)
         if transform_kind == "gpu"
         else (0, 1)
     )
     ctx = queue.context
 
-    box_gather_i32 = (
+    # Loopty 0.10 handles int32 | int64 index polymorphism natively.
+    box_gather_idx = (
         plan.box_gather_idx_i32_dev
         if plan.box_gather_idx_i32_dev is not None
-        else plan.box_gather_idx_dev.with_queue(queue).astype(np.int32, queue=queue)
+        else plan.box_gather_idx_dev
     )
-    target_gather_i32 = (
+    target_gather_idx = (
         plan.target_gather_idx_i32_dev
         if plan.target_gather_idx_i32_dev is not None
-        else plan.target_gather_idx_dev.with_queue(queue).astype(np.int32, queue=queue)
+        else plan.target_gather_idx_dev
     )
     pair_sbox_rows = (
         plan.pair_sbox_rows_dev
@@ -1040,66 +1304,34 @@ def execute_list1_loopy(
         else plan.pair_scale_dev[: plan.n_pairs]
     )
 
-    dep_arrays = [
-        mode_coefs_dev,
-        out_pot_dev,
-        orbit_dev.canon_mats_T_dev,
-        orbit_dev.case_inv_perm_dev,
-        orbit_dev.case_fwd_perm_dev,
-        box_gather_i32,
-        target_gather_i32,
-        plan.csr_starts_dev,
-        pair_sbox_rows,
-        pair_mat_id_rows,
-        pair_case_rows,
-        pair_scale_rows,
-    ]
-    if has_disp:
-        dep_arrays.extend([orbit_dev.mode_nmlz0_dev, plan.disp_source_factor_dev])
-    if has_ext:
-        dep_arrays.extend([
-            orbit_dev.exterior_mode_nmlz_dev,
-            plan.target_ext_table_lev_dev,
-            plan.target_ext_scale_dev,
-        ])
-    wait_for = [
-        e for a in dep_arrays if a is not None for e in getattr(a, "events", ())
-    ]
-
-    launched = False
-
-    def _chain(evt: cl.Event | None) -> None:
-        nonlocal wait_for, launched
-        if evt is not None:
-            wait_for = [evt]
-            launched = True
+    last_evt: cl.Event | None = None
 
     if not np.issubdtype(coef_dtype, np.inexact):
         mode_coefs_dev = pack_int_to_inexact(
-            queue, mode_coefs_dev, work_dtype, wait_for=wait_for
+            queue,
+            mode_coefs_dev,
+            work_dtype,
+            wait_for=list(getattr(mode_coefs_dev, "events", ())) or None,
         )
         coef_dtype = work_dtype
-        _chain(
-            mode_coefs_dev.events[-1] if getattr(mode_coefs_dev, "events", ()) else None
-        )
+        if getattr(mode_coefs_dev, "events", ()):
+            last_evt = mode_coefs_dev.events[-1]
 
     def _run_cpu_main() -> None:
+        nonlocal last_evt
         if plan.n_pairs == 0:
             if not accumulate:
-                zero_compiled = _get_wrangler_compiled(
-                    wrangler,
-                    ctx,
-                    ("list1_zero_targets", "cpu"),
-                    list1_zero_targets_schedule("cpu"),
+                sched = list1_zero_targets_schedule("cpu")
+                _record_wrangler_executor(
+                    wrangler, ctx, ("list1_zero_targets", "cpu"), sched
                 )
-                _chain(
-                    _launch_compiled(
-                        zero_compiled,
-                        queue=queue,
-                        wait_for=wait_for,
-                        result=out_pot_dev,
-                        target_gather_idx=target_gather_i32,
-                    )
+                last_evt = sched.launch(
+                    queue,
+                    wait_for=[last_evt] if last_evt is not None else None,
+                    checking_once=("target_gather_idx",),
+                    auto_events=True,
+                    result=out_pot_dev,
+                    target_gather_idx=target_gather_idx,
                 )
             return
 
@@ -1111,21 +1343,27 @@ def execute_list1_loopy(
                 - plan.csr_starts_dev.with_queue(queue)[:-1]
             ).astype(np.int32, queue=queue)
         )
-        max_pairs = (
+        max_pairs_val = (
             plan.max_pairs
             if plan.max_pairs > 0
             else int(csr_counts_i32.get(queue=queue).max()) + 1
         )
         res_dtype = np.dtype(out_pot_dev.dtype)
-        y_t_dev = cla.empty(queue, (plan.n_tboxes, n_q), dtype=work_dtype)
-        staged_deps = list(wait_for)
-        staged_deps.extend(getattr(csr_counts_i32, "events", ()))
-        staged_compiled = _get_wrangler_compiled(
+        y_t_dev = cla.empty(queue, (plan.n_tboxes, n_q_val), dtype=work_dtype)
+        sched = list1_canon_csr_cpu_staged_schedule(
+            n_q_val,
+            coef_dtype,
+            mat_dtype,
+            res_dtype,
+            work_dtype,
+            accumulate=bool(accumulate),
+        )
+        _record_wrangler_executor(
             wrangler,
             ctx,
             (
                 "list1_canon_csr",
-                n_q,
+                n_q_val,
                 coef_dtype.str,
                 mat_dtype.str,
                 res_dtype.str,
@@ -1133,147 +1371,245 @@ def execute_list1_loopy(
                 bool(accumulate),
                 "cpu",
             ),
-            list1_canon_csr_cpu_staged_schedule(
-                n_q,
-                coef_dtype,
-                mat_dtype,
-                res_dtype,
-                work_dtype,
-                accumulate=bool(accumulate),
-            ),
+            sched,
         )
-        _chain(
-            _launch_compiled(
-                staged_compiled,
-                queue=queue,
-                wait_for=staged_deps,
-                max_pairs=max_pairs,
-                canon_mats_T=orbit_dev.canon_mats_T_dev,
-                mode_coefs=mode_coefs_dev,
-                result=out_pot_dev,
-                case_inv_perm=orbit_dev.case_inv_perm_dev,
-                case_fwd_perm=orbit_dev.case_fwd_perm_dev,
-                box_gather_idx=box_gather_i32,
-                target_gather_idx=target_gather_i32,
-                pairs=csr_counts_i32,
-                pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
-                pair_mat_id=Rows(pair_mat_id_rows, offsets=plan.csr_starts_dev),
-                pair_case=Rows(pair_case_rows, offsets=plan.csr_starts_dev),
-                pair_scale=Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
-                y_t=y_t_dev,
-            )
+        last_evt = sched.launch(
+            queue,
+            wait_for=[last_evt] if last_evt is not None else None,
+            checking_once=(
+                "case_inv_perm",
+                "case_fwd_perm",
+                "box_gather_idx",
+                "target_gather_idx",
+                "pairs",
+                "pair_sbox",
+                "pair_mat_id",
+                "pair_case",
+            ),
+            auto_events=True,
+            max_pairs=max_pairs_val,
+            canon_mats_T=orbit_dev.canon_mats_T_dev,
+            mode_coefs=mode_coefs_dev,
+            result=out_pot_dev,
+            case_inv_perm=orbit_dev.case_inv_perm_dev,
+            case_fwd_perm=orbit_dev.case_fwd_perm_dev,
+            box_gather_idx=box_gather_idx,
+            target_gather_idx=target_gather_idx,
+            pairs=csr_counts_i32,
+            pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
+            pair_mat_id=Rows(pair_mat_id_rows, offsets=plan.csr_starts_dev),
+            pair_case=Rows(pair_case_rows, offsets=plan.csr_starts_dev),
+            pair_scale=Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
+            y_t=y_t_dev,
         )
 
-    # 1. Main canonical-orbit CSR pass (CPU private-staged or GPU tiled count-free Ragged)
+    # 1. Main canonical-orbit pass (CPU private-staged or GPU cooperative __local)
     if transform_kind == "cpu":
         _run_cpu_main()
     else:
-        gpu_compiled = _get_wrangler_compiled(
-            wrangler,
-            ctx,
-            ("list1_canon_csr", (gpu_in_wg, gpu_out_wg), "gpu"),
-            list1_canon_csr_gpu_schedule("gpu", gpu_in_wg, gpu_out_wg),
+        local_params = _choose_list1_local_params(
+            queue, n_q_val, int(work_dtype.itemsize)
         )
-        try:
-            _chain(
-                _launch_compiled(
-                    gpu_compiled,
-                    queue=queue,
-                    wait_for=wait_for,
+        used_local = False
+        if local_params is not None:
+            nq_cap, local_wg = local_params
+            canon_mats_dev = (
+                orbit_dev.canon_mats_dev
+                if orbit_dev.canon_mats_dev is not None
+                else cla.to_device(
+                    queue,
+                    np.ascontiguousarray(
+                        orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
+                    ),
+                )
+            )
+            gpu_plan = _get_or_build_list1_gpu_plan(
+                wrangler,
+                queue,
+                plan,
+                target_gather_idx,
+                pair_sbox_rows,
+                pair_mat_id_rows,
+                pair_case_rows,
+                pair_scale_rows,
+            )
+            sched = list1_canon_local_gpu_schedule(
+                nq_cap,
+                local_wg,
+                work_dtype,
+                accumulate=bool(accumulate),
+            )
+            try:
+                if (
+                    not accumulate
+                    and gpu_plan.empty_target_gather_idx_dev is not None
+                ):
+                    z_sched = list1_zero_targets_schedule("gpu", gpu_in_wg, gpu_out_wg)
+                    last_evt = z_sched.launch(
+                        queue,
+                        wait_for=[last_evt] if last_evt is not None else None,
+                        checking_once=("target_gather_idx",),
+                        auto_events=True,
+                        result=out_pot_dev,
+                        target_gather_idx=gpu_plan.empty_target_gather_idx_dev,
+                    )
+                for bucket in gpu_plan.buckets:
+                    last_evt = sched.launch(
+                        queue,
+                        wait_for=[last_evt] if last_evt is not None else None,
+                        checking_once=(
+                            "case_inv_perm",
+                            "case_fwd_perm",
+                            "box_gather_idx",
+                            "target_gather_idx",
+                            "pair_sbox",
+                            "pair_mat_id",
+                            "pair_case",
+                        ),
+                        auto_events=True,
+                        canon_mats=canon_mats_dev,
+                        mode_coefs=mode_coefs_dev,
+                        result=out_pot_dev,
+                        case_inv_perm=orbit_dev.case_inv_perm_dev,
+                        case_fwd_perm=orbit_dev.case_fwd_perm_dev,
+                        box_gather_idx=box_gather_idx,
+                        target_gather_idx=bucket.target_gather_idx_dev,
+                        pair_sbox=bucket.pair_sbox_dev,
+                        pair_mat_id=bucket.pair_mat_id_dev,
+                        pair_case=bucket.pair_case_dev,
+                        pair_scale=bucket.pair_scale_dev,
+                    )
+                _record_wrangler_executor(
+                    wrangler,
+                    ctx,
+                    (
+                        "list1_canon_csr",
+                        "local",
+                        nq_cap,
+                        local_wg,
+                        work_dtype.str,
+                        bool(accumulate),
+                        "gpu",
+                    ),
+                    sched,
+                )
+                used_local = True
+            except cl.LogicError as exc:
+                if exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
+                    used_local = False
+                else:
+                    raise
+
+        if not used_local:
+            gpu_sched = list1_canon_csr_gpu_schedule("gpu", gpu_in_wg, gpu_out_wg)
+            try:
+                last_evt = gpu_sched.launch(
+                    queue,
+                    wait_for=[last_evt] if last_evt is not None else None,
+                    checking_once=(
+                        "case_inv_perm",
+                        "case_fwd_perm",
+                        "box_gather_idx",
+                        "target_gather_idx",
+                        "pair_sbox",
+                        "pair_mat_id",
+                        "pair_case",
+                    ),
+                    auto_events=True,
                     canon_mats_T=orbit_dev.canon_mats_T_dev,
                     mode_coefs=mode_coefs_dev,
                     result=out_pot_dev,
                     case_inv_perm=orbit_dev.case_inv_perm_dev,
                     case_fwd_perm=orbit_dev.case_fwd_perm_dev,
-                    box_gather_idx=box_gather_i32,
-                    target_gather_idx=target_gather_i32,
+                    box_gather_idx=box_gather_idx,
+                    target_gather_idx=target_gather_idx,
                     pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
                     pair_mat_id=Rows(pair_mat_id_rows, offsets=plan.csr_starts_dev),
                     pair_case=Rows(pair_case_rows, offsets=plan.csr_starts_dev),
                     pair_scale=Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
                     accumulate=bool(accumulate),
                 )
-            )
-        except cl.LogicError as exc:
-            if exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
-                transform_kind = "cpu"
-                gpu_in_wg, gpu_out_wg = 0, 1
-                _run_cpu_main()
-            else:
-                raise
+                _record_wrangler_executor(
+                    wrangler,
+                    ctx,
+                    ("list1_canon_csr", (gpu_in_wg, gpu_out_wg), "gpu"),
+                    gpu_sched,
+                )
+            except cl.LogicError as exc:
+                if exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
+                    transform_kind = "cpu"
+                    gpu_in_wg, gpu_out_wg = 0, 1
+                    _run_cpu_main()
+                else:
+                    raise
 
     # 2. Optional 2D Laplace rank-1 logarithmic displacement term
     if has_disp:
-        disp_compiled = _get_wrangler_compiled(
-            wrangler,
-            ctx,
-            ("box_disp_mass",),
-            list1_box_disp_mass_schedule(),
-            check_once=("box_gather_idx",),
-        )
+        disp_sched = list1_box_disp_mass_schedule()
+        _record_wrangler_executor(wrangler, ctx, ("box_disp_mass",), disp_sched)
         box_disp_mass_dev = cla.empty(queue, (plan.n_active_boxes,), dtype=work_dtype)
-        _chain(
-            _launch_compiled(
-                disp_compiled,
-                queue=queue,
-                wait_for=wait_for,
-                mode_coefs=mode_coefs_dev,
-                box_gather_idx=box_gather_i32,
-                mode_nmlz0=orbit_dev.mode_nmlz0_dev,
-                disp_source_factor=plan.disp_source_factor_dev,
-                box_disp_mass=box_disp_mass_dev,
-            )
+        last_evt = disp_sched.launch(
+            queue,
+            wait_for=[last_evt] if last_evt is not None else None,
+            checking_once=("box_gather_idx",),
+            auto_events=True,
+            mode_coefs=mode_coefs_dev,
+            box_gather_idx=box_gather_idx,
+            mode_nmlz0=orbit_dev.mode_nmlz0_dev,
+            disp_source_factor=plan.disp_source_factor_dev,
+            box_disp_mass=box_disp_mass_dev,
         )
 
-        add_disp_compiled = _get_wrangler_compiled(
+        add_disp_sched = list1_add_disp_schedule(
+            transform_kind, gpu_in_wg, gpu_out_wg
+        )
+        _record_wrangler_executor(
             wrangler,
             ctx,
             ("list1_add_disp", (gpu_in_wg, gpu_out_wg), transform_kind),
-            list1_add_disp_schedule(transform_kind, gpu_in_wg, gpu_out_wg),
+            add_disp_sched,
         )
-        _chain(
-            _launch_compiled(
-                add_disp_compiled,
-                queue=queue,
-                wait_for=wait_for,
-                result=out_pot_dev,
-                target_gather_idx=target_gather_i32,
-                pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
-                box_disp_mass=box_disp_mass_dev,
-                accumulate=True,
-            )
+        last_evt = add_disp_sched.launch(
+            queue,
+            wait_for=[last_evt] if last_evt is not None else None,
+            checking_once=("target_gather_idx", "pair_sbox"),
+            auto_events=True,
+            result=out_pot_dev,
+            target_gather_idx=target_gather_idx,
+            pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
+            box_disp_mass=box_disp_mass_dev,
+            accumulate=True,
         )
 
     # 3. Optional exterior normalizer contribution (potential_kind == 2)
     if has_ext:
-        add_ext_compiled = _get_wrangler_compiled(
+        add_ext_sched = list1_add_ext_schedule(
+            transform_kind, gpu_in_wg, gpu_out_wg
+        )
+        _record_wrangler_executor(
             wrangler,
             ctx,
             ("list1_add_ext", (gpu_in_wg, gpu_out_wg), transform_kind),
-            list1_add_ext_schedule(transform_kind, gpu_in_wg, gpu_out_wg),
+            add_ext_sched,
         )
-        _chain(
-            _launch_compiled(
-                add_ext_compiled,
-                queue=queue,
-                wait_for=wait_for,
-                mode_coefs=mode_coefs_dev,
-                result=out_pot_dev,
-                target_gather_idx=target_gather_i32,
-                ext_nmlz=orbit_dev.exterior_mode_nmlz_dev,
-                target_ext_table_lev=plan.target_ext_table_lev_dev,
-                target_ext_scale=plan.target_ext_scale_dev,
-                accumulate=True,
-            )
+        last_evt = add_ext_sched.launch(
+            queue,
+            wait_for=[last_evt] if last_evt is not None else None,
+            checking_once=("target_gather_idx", "target_ext_table_lev"),
+            auto_events=True,
+            mode_coefs=mode_coefs_dev,
+            result=out_pot_dev,
+            target_gather_idx=target_gather_idx,
+            ext_nmlz=orbit_dev.exterior_mode_nmlz_dev,
+            target_ext_table_lev=plan.target_ext_table_lev_dev,
+            target_ext_scale=plan.target_ext_scale_dev,
+            accumulate=True,
         )
 
-    evt = (
-        wait_for[-1]
-        if (launched and wait_for)
-        else cl.enqueue_marker(queue, wait_for=wait_for or None)
-    )
+    evt = last_evt if last_evt is not None else cl.enqueue_marker(queue)
     if out_is_dev:
-        out_pot_dev.add_event(evt)
+        if evt not in out_pot_dev.events:
+            out_pot_dev.add_event(evt)
         return out_pot_dev, evt
 
     evt.wait()
@@ -1906,19 +2242,27 @@ class FusedPointQuadList1Correction:
         self.list1_plan = list1_plan
 
         # Exact tree-order quadrature weights derived from box extents & table0.q_points
-        n_pts = int(tree.nsources)
-        q_w_tree = np.zeros(n_pts, dtype=np.float64)
+        n_pts_val = int(tree.nsources)
+        q_w_tree = np.zeros(n_pts_val, dtype=np.float64)
         box_gidx = np.asarray(list1_plan.box_gather_idx_dev.get(queue), dtype=np.int64)
-        min_pid_to_active = {
-            int(np.min(box_gidx[i])): i for i in range(list1_plan.n_active_boxes)
-        }
         box_source_starts = _to_host_arr(tree.box_source_starts, queue).astype(np.int64)
-        for bid in range(len(raw_counts)):
-            if int(raw_counts[bid]) == self.n_q:
-                ai = min_pid_to_active.get(int(box_source_starts[bid]), -1)
-                if ai >= 0:
-                    b_l = root_extent * (0.5 ** int(box_levels[bid]))
-                    q_w_tree[box_gidx[ai]] = (b_l**dim) * w_tbl_unit
+        full_bids = np.flatnonzero(np.asarray(raw_counts) == self.n_q)
+        if full_bids.size > 0 and list1_plan.n_active_boxes > 0:
+            act_mins = np.min(box_gidx, axis=1)
+            act_order = np.argsort(act_mins)
+            act_sorted = act_mins[act_order]
+            src_starts_full = box_source_starts[full_bids]
+            pos = np.searchsorted(act_sorted, src_starts_full)
+            in_b = pos < act_sorted.size
+            matched = np.zeros(full_bids.size, dtype=bool)
+            matched[in_b] = act_sorted[pos[in_b]] == src_starts_full[in_b]
+            m_bids = full_bids[matched]
+            if m_bids.size > 0:
+                ai_arr = act_order[pos[matched]]
+                b_l_arr = root_extent * (
+                    0.5 ** box_levels[m_bids].astype(np.float64)
+                )
+                q_w_tree[box_gidx[ai_arr]] = (b_l_arr**dim)[:, None] * w_tbl_unit[None, :]
         self.q_weights_tree = q_w_tree
 
     def accumulate(

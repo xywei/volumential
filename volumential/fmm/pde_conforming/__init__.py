@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """PDE-conforming and modal-compressed leaf-stage acceleration subpackage.
 
-Exports configuration, basis helpers, Loopty 0.8 OpenCL kernels/schedules, and
+Exports configuration, basis helpers, Loopty 0.9/0.10 OpenCL kernels/schedules, and
 the unified Sumpy/FMMLib PDE-conforming engines:
 
 - :mod:`volumential.fmm.pde_conforming.config`
@@ -27,6 +27,8 @@ from volumential.fmm.pde_conforming.kernels import (
     pde_compressed_list1_add_disp_schedule,
     pde_compressed_list1_csr,
     pde_compressed_list1_csr_schedule,
+    pde_compressed_list1_local_gpu,
+    pde_compressed_list1_local_gpu_schedule,
     pde_direct_add_l2p,
     pde_direct_add_l2p_schedule,
     pde_extract_modes,
@@ -55,6 +57,8 @@ __all__ = [
     "pde_compressed_list1_add_disp_schedule",
     "pde_compressed_list1_csr",
     "pde_compressed_list1_csr_schedule",
+    "pde_compressed_list1_local_gpu",
+    "pde_compressed_list1_local_gpu_schedule",
     "pde_direct_add_l2p",
     "pde_direct_add_l2p_schedule",
     "pde_extract_modes",

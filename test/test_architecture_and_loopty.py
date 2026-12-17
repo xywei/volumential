@@ -714,6 +714,22 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             checked,
             base_name=tables_list1.list1_canon_csr_cpu_staged.term.name,
         )
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_canon_local_gpu.specialize(
+                T_work=np.float64, accumulate=accum
+            ),
+            [
+                tables_list1.list1_canon_local_gpu_schedule(
+                    64, 32, np.float64, accumulate=accum
+                ),
+                tables_list1.list1_canon_local_gpu_schedule(
+                    512, 64, np.float64, accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tables_list1.list1_canon_local_gpu.term.name,
+        )
 
     # 4. Layer 4A: volumential.fmm.list4 (1 kernel)
     _assert_all_obligations_decided(
@@ -730,8 +746,11 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (11 kernels)
     _assert_all_obligations_decided(
         oracle,
-        pde_kernels.pde_compressed_list1_csr_cpu,
-        [pde_kernels.pde_compressed_list1_csr_cpu_schedule()],
+        pde_kernels.pde_compressed_list1_local_gpu,
+        [
+            pde_kernels.pde_compressed_list1_local_gpu_schedule(64, 64, 32),
+            pde_kernels.pde_compressed_list1_local_gpu_schedule(256, 256, 64),
+        ],
         checked,
     )
     for kern, sched_fn in (
@@ -753,7 +772,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         _assert_all_obligations_decided(
             oracle,
             kern,
-            [sched_fn("cpu"), sched_fn("gpu", 16), sched_fn("gpu", 4, 4)],
+            [
+                sched_fn("auto"),
+                sched_fn("cpu"),
+                sched_fn("gpu", 16),
+                sched_fn("gpu", 4, 4),
+            ],
             checked,
         )
     for kern, sched_fn in (
@@ -764,7 +788,10 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         ),
     ):
         _assert_all_obligations_decided(
-            oracle, kern, [sched_fn("cpu"), sched_fn("gpu", 16)], checked
+            oracle,
+            kern,
+            [sched_fn("auto"), sched_fn("cpu"), sched_fn("gpu", 16)],
+            checked,
         )
     for kern, sched_fn in (
         (pde_kernels.pde_parity_matvec, pde_kernels.pde_parity_matvec_schedule),
