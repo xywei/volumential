@@ -192,9 +192,9 @@ def identity_cardinal_rows(
     ``b (x_i + 1) / 2``, as in
     :class:`~volumential.tables.table.NearFieldInteractionTable`.
 
-    :arg targets: target points of shape ``(T, 3)`` in the same frame; they
-        may lie inside, on or outside the box, but not on an edge or corner
-        line of it.
+    :arg targets: target points of shape ``(T, 3)`` in the same frame,
+        anywhere: inside the box, outside it, or on its faces, edges and
+        corners.
     :returns: an array of shape ``(T, q^3)``: entry ``[t, a0 q^2 + a1 q + a2]``
         is ``int l_a0(y0) l_a1(y1) l_a2(y2) / (4 pi |x_t - y|) dy``.
     :raises IdentityRouteError: if some target has no admissible route.
@@ -223,8 +223,8 @@ def identity_cardinal_rows(
     if not np.all(np.isfinite(out)):
         bad = int(np.flatnonzero(~np.all(np.isfinite(out), axis=1))[0])
         raise IdentityRouteError(
-            f"non-finite row at target {pts[bad].tolist()}; the target may lie "
-            "on an edge line of the source box"
+            f"non-finite row at target {pts[bad].tolist()}; no route "
+            "evaluated this target to a finite value"
         )
     return out
 

@@ -2,8 +2,9 @@
 
 {mod}`volumential.tables.identity` builds the 3D Laplace near-field table
 from recurrences of a dimension-reducing identity, with Gauss quadrature for
-targets far from the source box. It produces the same entries as the default
-Duffy build, without OpenCL and much faster, especially at high order; see
+targets far from the source box. It fills the same stored entries as the
+default Duffy build, to within Duffy's own quadrature error, without OpenCL
+and much faster, especially at high order; see
 {doc}`../benchmarks/identity-laplace3d`. {doc}`../design-notes/identity-tables`
 explains the method. Duffy quadrature stays the default builder: nothing
 changes unless you call this module.
@@ -76,7 +77,7 @@ Entry `[t, a0 q^2 + a1 q + a2]` is the integral over $[0, b]^3$ of the
 product of the cardinal functions $l_{a_0}, l_{a_1}, l_{a_2}$ against
 $1/(4\pi |x_t - y|)$, in the mode order of
 {class}`~volumential.tables.table.NearFieldInteractionTable`. Targets may lie
-inside, on or outside the box, but not on one of its edge lines.
+anywhere: inside the box, outside it, or on its faces, edges and corners.
 
 ## The certificate
 

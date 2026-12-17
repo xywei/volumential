@@ -80,8 +80,9 @@ $|P_{q-1}(\xi_k)|$. No choice of basis removes this growth: the inverse of
 $p \mapsto 2p + (u - \xi)\cdot\nabla p$ evaluates $p$ along the segment from
 $\xi$ into the box, where the cardinal functions are as large as the node
 polynomial. In the Legendre basis the growth is exactly this floor, and the
-final change of basis to the cardinal functions is cheap: it is an isometry
-in the Gauss-weighted 2-norm, and in the max norm it amplifies by
+final change of basis to the cardinal functions is cheap: for the
+normalized Legendre coefficients it is an isometry in the Gauss-weighted
+2-norm, and in the max norm it amplifies by
 $\max_j \sum_k |c_{jk}|$ per axis ($14/9$ at $q = 3$; about 4 at $q = 16$).
 
 The builder therefore computes each row (all $q^3$ modes at one target) by

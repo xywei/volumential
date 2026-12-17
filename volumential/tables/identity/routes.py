@@ -26,10 +26,11 @@ admissible routes the one with the least counted cost is taken.  A row with
 no admissible route, or a semi-analytic face needing more nodes than the face
 node cap, is refused with :class:`IdentityRouteError`: there is no fallback.
 
-The threshold is ``tau = min(cap, max(1, eps / (u A kappa)))``: ``eps`` the
+The threshold is ``tau = min(cap, max(1, eps / (u A^3 kappa)))``: ``eps`` the
 error target relative to the table's scale, ``u`` the unit roundoff, ``A``
-the max-norm amplification of the change of basis and ``kappa`` the ratio of
-the box's centre potential to the table's scale.  At small orders the uncapped
+the per-axis max-norm amplification of the change of basis (cubed for the
+three axes) and ``kappa`` the ratio of the box's centre potential to the
+table's scale.  At small orders the uncapped
 value is in the thousands, which lets the identity run where its growth costs
 digits; the cap (default 100) keeps those rows on the quadrature routes.
 """
