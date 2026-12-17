@@ -334,7 +334,10 @@ def test_face_recurrence_matches_semianalytic():
             h[i:i + 1], e0[i:i + 1], e1[i:i + 1], n, int(axis[i]), int(m[i]))
         scale = np.max(np.abs(semi))
         diff = float(np.max(np.abs(rec[:, :, i] - semi[:, :, 0])))
-        worst = max(worst, diff / scale)
+        rel = diff / scale
+        # a NaN would not raise max(); check every face
+        assert np.isfinite(rel), (h[i], e0[i], e1[i])
+        worst = max(worst, rel)
     assert worst < 1e-12
 
 
