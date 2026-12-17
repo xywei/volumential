@@ -122,7 +122,9 @@ def _required_harm_deg(dim: int, q: int, pde_order: int) -> int | None:
     ``doc/source/design-notes/pde-conforming-fmm.md``). From ``q = 4`` to 10
     the rule was measured to keep the node error at the plain tables'. At
     ``q = 3`` it gives ``p = 4``, the largest degree the 27 nodes accept,
-    whose node error was measured at 1.0 to 1.9 times the plain tables'.
+    whose node error was measured at 1.0 to 1.9 times the plain tables'; for
+    that reason ``pde_conforming="auto"`` runs the plain tables at ``q = 3``
+    in 3D, and this degree applies only to an explicit request.
     """
     if dim == 3 and pde_order == 2 and q >= 3:
         return 3 * q - 5

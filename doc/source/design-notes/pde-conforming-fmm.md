@@ -5,9 +5,12 @@
 {mod}`~volumential.fmm.pde_conforming.basis`,
 {mod}`~volumential.fmm.pde_conforming.kernels`, and
 {mod}`~volumential.fmm.pde_conforming.engine`). Enabled by default
-(`pde_conforming="auto"`) for `quad_order >= 3` on both
+(`pde_conforming="auto"`) for `quad_order >= 3` in 2D and `quad_order >= 4`
+in 3D on both
 {class}`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler` and
-{class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`.*
+{class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`; at
+`quad_order = 3` in 3D the default runs the plain tables
+(see {ref}`pde-conforming-accuracy`).*
 
 ## Why PDE-conforming compression works
 
@@ -236,8 +239,12 @@ At $q = 3$ the rule gives $p = 4$, the largest degree the 27 nodes accept
 ($\mathcal{H}_5$ has 36 modes). It does not reach plain-table accuracy: on
 uniform trees of 64, 512 and 4,096 leaves and an adaptive tree, over five
 densities, the node error was 1.0 to 1.9 times the plain tables' (the earlier
-$p = 3$ gave 1.2 to 39). Where that matters, run $q = 3$ with
-`pde_conforming=False`.
+$p = 3$ gave 1.2 to 39). So the default `pde_conforming="auto"` runs the plain
+tables at $q = 3$ in 3D and is never less accurate than they are there; the
+compressed route, at that accuracy, runs only when requested with
+`pde_conforming=True`, a
+{class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` or a dict.
+In 2D the default still compresses from $q = 3$.
 
 ### Measured accuracy and cost
 
@@ -492,13 +499,17 @@ Both {class}`~volumential.source.VolumePotentialSource` (whose default
 ({class}`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`,
 {class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`) accept
 `pde_conforming="auto" | True | False | PDEConformingConfig | dict`.
+`"auto"` enables the default configuration when `list1_backend` is `"auto"`
+and `quad_order >= 3` in 2D or `quad_order >= 4` in 3D, and runs the plain
+tables otherwise; `True`, a config or a dict request it at any order, subject
+to the fall-backs listed below.
 
 | {class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` field | Default | Effect |
 | --- | --- | --- |
 | `enabled` | `True` | Master toggle when constructing a config object. |
 | `source_truncation` | `"max"` | Chebyshev source modal set inside $q^d$: `"max"` (full tensor product, source-exact), `"euclidean"` ($\ell_2$-ball, opt-in for extra List 1 speedup and smaller tables on smooth isotropic fields), or `"total"`. |
 | `strip_muted` | `True` | Eliminate interior double-vanishing (2nd-order) or quadruple-vanishing (4th-order) muted bubbles via parity-preserving oblique pivots. |
-| `harm_deg` | `None` | Degree $p$ of $\mathcal{H}_p$. For 2nd-order PDEs the default is `3*q - 5` (`q >= 3`) in 3D (see {ref}`pde-conforming-accuracy`; a smaller explicit value is honoured with a `UserWarning`), and `2*q - 1` (`q >= 6`), `2*q - 3` (`q in (4, 5)`) or `3` (`q == 3`) in 2D; `1` for `q == 2`. For 4th-order PDEs: `2*q - 5` in 2D and `min(2*q - 5, q + 2)` in 3D for `q >= 5`, `max(q - 1, 1)` otherwise. |
+| `harm_deg` | `None` | Degree $p$ of $\mathcal{H}_p$. For 2nd-order PDEs the default is `3*q - 5` (`q >= 3`) in 3D (see {ref}`pde-conforming-accuracy`; a smaller explicit value is honoured with a `UserWarning`; at `q = 3` it applies only to an explicit request, since `"auto"` runs the plain tables there), and `2*q - 1` (`q >= 6`), `2*q - 3` (`q in (4, 5)`) or `3` (`q == 3`) in 2D; `1` for `q == 2`. For 4th-order PDEs: `2*q - 5` in 2D and `min(2*q - 5, q + 2)` in 3D for `q >= 5`, `max(q - 1, 1)` otherwise. |
 | `truncate_l2p` | `False` | `False` evaluates local-expansion modes above $\mathcal{H}_p$ via octant-folded parity matvec for machine-exact L2P; `True` fuses only the $\mathcal{H}_p$ prefix. |
 | `reuse_encoded_src` | `True` | Reuses Chebyshev modes computed during `form_multipoles` in `eval_direct` within a single FMM pass. |
 | `transform` | `"auto"` | Loopty OpenCL schedule target: `"auto"`, `"cpu"`, or `"gpu"`. |
@@ -507,7 +518,8 @@ Both {class}`~volumential.source.VolumePotentialSource` (whose default
 import volumential
 from volumential.fmm.pde_conforming.config import PDEConformingConfig
 
-# Default ("auto"): enabled automatically whenever quad_order >= 3 on supported PDEs
+# Default ("auto"): enabled automatically on supported PDEs for quad_order >= 3
+# in 2D and quad_order >= 4 in 3D (plain tables at quad_order 3 in 3D)
 vol_src = volumential.VolumePotentialSource.from_box(
     actx, q_order=6, nlevels=4, bbox=((-0.5, 0.5), (-0.5, 0.5))
 )
