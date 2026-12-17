@@ -662,8 +662,6 @@ class BoxDMKLocalEvaluator:
         self.lam = float(dmk_kernel.lam) if isinstance(dmk_kernel, YukawaDMKKernel) else 0.0
         self.transform = transform
         self.real_dtype = real_dtype
-        self._dmk_loopty_compiled: dict[tuple[Any, ...], Any] = {}
-        self._runtime_loopty_compiled: dict[tuple[Any, ...], Any] = {}
 
         # Extract minimal tree metadata once on host
         root_extent = float(tree.root_extent)
@@ -944,7 +942,6 @@ class BoxDMKLocalEvaluator:
             solver.leaf_gather_idx_dev,
             weights_dev=inv_w_tree_dev,
             transform=tf,
-            cache_owner=self,
             wait_for=wait_for,
             allocator=alloc,
         )
@@ -962,7 +959,6 @@ class BoxDMKLocalEvaluator:
                     self._self_c_weights_dev,
                     max_batch_bytes=max_batch,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -982,7 +978,6 @@ class BoxDMKLocalEvaluator:
                     accumulate=(u_leaf_nd is not None),
                     max_batch_bytes=max_batch,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -999,7 +994,6 @@ class BoxDMKLocalEvaluator:
                 pair_ids_dev=self._pair_ids_dev,
                 max_batch_bytes=max_batch,
                 transform=tf,
-                cache_owner=self,
                 wait_for=[evt],
                 allocator=alloc,
             )
@@ -1012,7 +1006,6 @@ class BoxDMKLocalEvaluator:
             self._tail_gammas_dev,
             u_leaf_nd,
             transform=tf,
-            cache_owner=self,
             wait_for=[evt],
             allocator=alloc,
         )
@@ -1025,7 +1018,6 @@ class BoxDMKLocalEvaluator:
             out_pot_dev,
             accumulate=True,
             transform=tf,
-            cache_owner=self,
             wait_for=[evt],
         )
         del u_leaf_nd

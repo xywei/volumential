@@ -11,7 +11,6 @@ import pytest
 from volumential.dmk import (
     BoxDMKLocalEvaluator,
     DMKBoxTreeSolver,
-    DMKExecutorCache,
     HelmholtzDMKKernel,
     LaplaceDMKKernel,
     YukawaDMKKernel,
@@ -102,7 +101,6 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
                 ref[bt] += c_weights[m] * tmp
         csr_starts.append(len(pair_sbox))
 
-    dir_cache = DMKExecutorCache()
     out_dir, e1 = box_dmk_directional_sog(
         queue,
         f_leaf,
@@ -113,9 +111,7 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
         nbr_minus,
         nbr_plus,
         transform=transform,
-        cache_owner=dir_cache,
     )
-    csr_cache = DMKExecutorCache()
     out_csr, e2 = box_dmk_csr_sog(
         queue,
         f_leaf,
@@ -126,20 +122,9 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
         np.asarray(pair_lev, dtype=np.int32),
         np.asarray(pair_mids, dtype=np.int32),
         transform=transform,
-        cache_owner=csr_cache,
     )
     e1.wait()
     e2.wait()
-
-    if transform == "gpu":
-        dir_keys = list(dir_cache._dmk_loopty_compiled)
-        csr_keys = list(csr_cache._dmk_loopty_compiled)
-        assert any(k[0] == "box_dmk_sog_sweep" and k[-2] == "gpu" for k in dir_keys)
-        assert any(k[0] == "box_dmk_sog_reduce" and k[-2] == "gpu" for k in dir_keys)
-        assert not any(k[-2] == "cpu" for k in dir_keys)
-        assert any(k[0] == "box_dmk_csr_sog_axis" and k[-2] == "gpu" for k in csr_keys)
-        assert any(k[0] == "box_dmk_csr_sog_reduce" and k[-2] == "gpu" for k in csr_keys)
-        assert not any(k[-2] == "cpu" for k in csr_keys)
 
     got_dir = out_dir.get(queue=queue)
     got_csr = out_csr.get(queue=queue)
@@ -176,15 +161,10 @@ def test_box_dmk_laplacian_tail_kernel(cl_ctx_queue, dim, transform):
             cur = inv_h2.reshape(n_leaves, *([1] * dim)) * nxt
 
     u_dev = cla.zeros(queue, f_leaf.shape, dtype=np.float64)
-    cache = DMKExecutorCache()
     _, evt = box_dmk_apply_laplacian_tail(
-        queue, f_leaf, d2, inv_h2, gammas, u_dev, transform=transform, cache_owner=cache
+        queue, f_leaf, d2, inv_h2, gammas, u_dev, transform=transform
     )
     evt.wait()
-    if transform == "gpu":
-        keys = list(cache._dmk_loopty_compiled)
-        assert any(k[0] == "box_dmk_laplacian" and k[-2] == "gpu" for k in keys)
-        assert not any(k[-2] == "cpu" for k in keys)
     got = u_dev.get(queue=queue)
     assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < 1e-13
 
