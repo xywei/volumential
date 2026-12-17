@@ -430,6 +430,58 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             checked,
         )
 
+    # Fused 2D & 3D separable tensor contraction stage kernels and fused programs
+    for stage_kern in (
+        tensor_ops.contract_2d_s0_fwd,
+        tensor_ops.contract_2d_s0_rev,
+        tensor_ops.contract_3d_s0_fwd,
+        tensor_ops.contract_3d_s1_fwd,
+        tensor_ops.contract_3d_s0_rev,
+        tensor_ops.contract_3d_s1_rev,
+    ):
+        _assert_all_obligations_decided(oracle, stage_kern, [], checked)
+    for stage_kern in (
+        tensor_ops.contract_2d_s1_fwd,
+        tensor_ops.contract_2d_s1_rev,
+        tensor_ops.contract_3d_s2_fwd,
+        tensor_ops.contract_3d_s2_rev,
+    ):
+        for take_real in (False, True):
+            for accum in (False, True):
+                _assert_all_obligations_decided(
+                    oracle,
+                    stage_kern.specialize(take_real=take_real, accumulate=accum),
+                    [],
+                    checked,
+                    base_name=stage_kern.term.name,
+                )
+    for ndim, s_in, s_out, x_dt, m_dt, o_dt in (
+        (2, (6, 6), (9, 5), np.float64, np.complex128, np.complex128),
+        (2, (9, 5), (6, 6), np.complex128, np.complex128, np.float64),
+        (3, (9, 9, 9), (13, 13, 7), np.float64, np.complex128, np.complex128),
+        (3, (13, 13, 7), (9, 9, 9), np.complex128, np.complex128, np.float64),
+    ):
+        for tf_kind in ("cpu", "gpu"):
+            sched = tensor_ops.fused_tensor_contract_schedule(
+                ndim,
+                s_in,
+                s_out,
+                x_dtype=x_dt,
+                mat_dtype=m_dt,
+                out_dtype=o_dt,
+                transform_kind=tf_kind,
+            )
+            assert sched is not None
+            assert sched.buildable == (True, ""), (
+                ndim,
+                s_in,
+                s_out,
+                tf_kind,
+                sched.buildable,
+            )
+            for fact in sched.facts():
+                assert fact.status is not Status.REFUTED, fact
+
     # 2. Layer 2: volumential.mesh.interpolation (12 kernels)
     _assert_all_obligations_decided(
         oracle,
@@ -662,6 +714,22 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             checked,
             base_name=tables_list1.list1_canon_csr_cpu_staged.term.name,
         )
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_canon_local_gpu.specialize(
+                T_work=np.float64, accumulate=accum
+            ),
+            [
+                tables_list1.list1_canon_local_gpu_schedule(
+                    64, 32, np.float64, accumulate=accum
+                ),
+                tables_list1.list1_canon_local_gpu_schedule(
+                    512, 64, np.float64, accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tables_list1.list1_canon_local_gpu.term.name,
+        )
 
     # 4. Layer 4A: volumential.fmm.list4 (1 kernel)
     _assert_all_obligations_decided(
@@ -678,8 +746,11 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (11 kernels)
     _assert_all_obligations_decided(
         oracle,
-        pde_kernels.pde_compressed_list1_csr_cpu,
-        [pde_kernels.pde_compressed_list1_csr_cpu_schedule()],
+        pde_kernels.pde_compressed_list1_local_gpu,
+        [
+            pde_kernels.pde_compressed_list1_local_gpu_schedule(64, 64, 32),
+            pde_kernels.pde_compressed_list1_local_gpu_schedule(256, 256, 64),
+        ],
         checked,
     )
     for kern, sched_fn in (
@@ -701,7 +772,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         _assert_all_obligations_decided(
             oracle,
             kern,
-            [sched_fn("cpu"), sched_fn("gpu", 16), sched_fn("gpu", 4, 4)],
+            [
+                sched_fn("auto"),
+                sched_fn("cpu"),
+                sched_fn("gpu", 16),
+                sched_fn("gpu", 4, 4),
+            ],
             checked,
         )
     for kern, sched_fn in (
@@ -712,7 +788,10 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         ),
     ):
         _assert_all_obligations_decided(
-            oracle, kern, [sched_fn("cpu"), sched_fn("gpu", 16)], checked
+            oracle,
+            kern,
+            [sched_fn("auto"), sched_fn("cpu"), sched_fn("gpu", 16)],
+            checked,
         )
     for kern, sched_fn in (
         (pde_kernels.pde_parity_matvec, pde_kernels.pde_parity_matvec_schedule),
@@ -738,7 +817,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 base_name=kern.term.name,
             )
 
-    # 6. Layer 4B: volumential.dmk.ops (20 kernels)
+    # 6. Layer 4B: volumential.dmk.ops
     _assert_all_obligations_decided(
         oracle,
         dmk_ops.split_optional_index_kernel,
@@ -748,6 +827,34 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         ],
         checked,
     )
+    _assert_all_obligations_decided(
+        oracle,
+        dmk_ops.scale_sog_mats_kernel,
+        [
+            dmk_ops.scale_sog_mats_schedule("cpu"),
+            dmk_ops.scale_sog_mats_schedule("gpu", 8),
+        ],
+        checked,
+    )
+    for dim, kern in (
+        (2, dmk_ops.box_dmk_sog_self_2d_fused_kernel),
+        (3, dmk_ops.box_dmk_sog_self_3d_fused_kernel),
+    ):
+        for accum in (False, True):
+            _assert_all_obligations_decided(
+                oracle,
+                kern.specialize(q_ord=6, accumulate=accum),
+                [
+                    dmk_ops.box_dmk_sog_self_fused_schedule(
+                        dim, 6, accumulate=accum, transform_kind="cpu"
+                    ),
+                    dmk_ops.box_dmk_sog_self_fused_schedule(
+                        dim, 6, accumulate=accum, transform_kind="gpu", wg_size=16
+                    ),
+                ],
+                checked,
+                base_name=kern.term.name,
+            )
     for accum in (False, True):
         for kern, scheds in (
             (

@@ -11,7 +11,6 @@ import pytest
 from volumential.dmk import (
     BoxDMKLocalEvaluator,
     DMKBoxTreeSolver,
-    DMKExecutorCache,
     HelmholtzDMKKernel,
     LaplaceDMKKernel,
     YukawaDMKKernel,
@@ -25,6 +24,7 @@ from volumential.dmk import (
     make_volume_dmk_solver,
     select_dmk_parameters,
 )
+from volumential.dmk import ops as dmk_ops
 from volumential.dmk.box_dmk import _compute_tail_gammas
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
 from volumential.tables.table import (
@@ -40,9 +40,37 @@ def cl_ctx_queue(fp64_queue):
     return fp64_queue.context, fp64_queue
 
 
+def _record_dmk_schedule_kinds(monkeypatch) -> list[tuple[str, str]]:
+    """Wrap Box-DMK schedule builders to record ``(builder_name, transform_kind)``."""
+    recorded: list[tuple[str, str]] = []
+    specs = (
+        ("box_dmk_sog_sweep_schedule", 0),
+        ("box_dmk_sog_reduce_schedule", 0),
+        ("box_dmk_csr_sog_axis_schedule", 0),
+        ("box_dmk_csr_sog_reduce_schedule", 0),
+        ("box_dmk_laplacian_schedule", 1),
+        ("box_dmk_scaled_add_schedule", 0),
+    )
+    for name, kind_pos in specs:
+        orig = getattr(dmk_ops, name)
+
+        def _make_wrapper(fn, fn_name, pos):
+            def _wrapped(*args, **kwargs):
+                kind = kwargs.get("transform_kind", args[pos])
+                recorded.append((fn_name, kind))
+                return fn(*args, **kwargs)
+
+            return _wrapped
+
+        monkeypatch.setattr(dmk_ops, name, _make_wrapper(orig, name, kind_pos))
+    return recorded
+
+
 @pytest.mark.parametrize("dim", [2, 3])
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
-def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
+def test_box_dmk_directional_and_csr_sog_parity(
+    cl_ctx_queue, dim, transform, monkeypatch
+):
     """Verify directional and CSR SOG Loopy kernels match a NumPy reference."""
     _, queue = cl_ctx_queue
     rng = np.random.default_rng(42 + dim)
@@ -102,7 +130,7 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
                 ref[bt] += c_weights[m] * tmp
         csr_starts.append(len(pair_sbox))
 
-    dir_cache = DMKExecutorCache()
+    recorded = _record_dmk_schedule_kinds(monkeypatch)
     out_dir, e1 = box_dmk_directional_sog(
         queue,
         f_leaf,
@@ -113,9 +141,9 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
         nbr_minus,
         nbr_plus,
         transform=transform,
-        cache_owner=dir_cache,
     )
-    csr_cache = DMKExecutorCache()
+    dir_calls = list(recorded)
+    recorded.clear()
     out_csr, e2 = box_dmk_csr_sog(
         queue,
         f_leaf,
@@ -126,20 +154,18 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
         np.asarray(pair_lev, dtype=np.int32),
         np.asarray(pair_mids, dtype=np.int32),
         transform=transform,
-        cache_owner=csr_cache,
     )
+    csr_calls = list(recorded)
     e1.wait()
     e2.wait()
 
     if transform == "gpu":
-        dir_keys = list(dir_cache._dmk_loopty_compiled)
-        csr_keys = list(csr_cache._dmk_loopty_compiled)
-        assert any(k[0] == "box_dmk_sog_sweep" and k[-2] == "gpu" for k in dir_keys)
-        assert any(k[0] == "box_dmk_sog_reduce" and k[-2] == "gpu" for k in dir_keys)
-        assert not any(k[-2] == "cpu" for k in dir_keys)
-        assert any(k[0] == "box_dmk_csr_sog_axis" and k[-2] == "gpu" for k in csr_keys)
-        assert any(k[0] == "box_dmk_csr_sog_reduce" and k[-2] == "gpu" for k in csr_keys)
-        assert not any(k[-2] == "cpu" for k in csr_keys)
+        assert ("box_dmk_sog_sweep_schedule", "gpu") in dir_calls
+        assert ("box_dmk_sog_reduce_schedule", "gpu") in dir_calls
+        assert all(kind == "gpu" for _, kind in dir_calls), dir_calls
+        assert ("box_dmk_csr_sog_axis_schedule", "gpu") in csr_calls
+        assert ("box_dmk_csr_sog_reduce_schedule", "gpu") in csr_calls
+        assert all(kind == "gpu" for _, kind in csr_calls), csr_calls
 
     got_dir = out_dir.get(queue=queue)
     got_csr = out_csr.get(queue=queue)
@@ -149,7 +175,7 @@ def test_box_dmk_directional_and_csr_sog_parity(cl_ctx_queue, dim, transform):
 
 @pytest.mark.parametrize("dim", [2, 3])
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
-def test_box_dmk_laplacian_tail_kernel(cl_ctx_queue, dim, transform):
+def test_box_dmk_laplacian_tail_kernel(cl_ctx_queue, dim, transform, monkeypatch):
     """Verify fused leaf Laplacian tail Loopy kernel against exact NumPy sum."""
     _, queue = cl_ctx_queue
     import pyopencl.array as cla
@@ -175,16 +201,15 @@ def test_box_dmk_laplacian_tail_kernel(cl_ctx_queue, dim, transform):
                 )
             cur = inv_h2.reshape(n_leaves, *([1] * dim)) * nxt
 
+    recorded = _record_dmk_schedule_kinds(monkeypatch)
     u_dev = cla.zeros(queue, f_leaf.shape, dtype=np.float64)
-    cache = DMKExecutorCache()
     _, evt = box_dmk_apply_laplacian_tail(
-        queue, f_leaf, d2, inv_h2, gammas, u_dev, transform=transform, cache_owner=cache
+        queue, f_leaf, d2, inv_h2, gammas, u_dev, transform=transform
     )
     evt.wait()
     if transform == "gpu":
-        keys = list(cache._dmk_loopty_compiled)
-        assert any(k[0] == "box_dmk_laplacian" and k[-2] == "gpu" for k in keys)
-        assert not any(k[-2] == "cpu" for k in keys)
+        assert ("box_dmk_laplacian_schedule", "gpu") in recorded
+        assert all(kind == "gpu" for _, kind in recorded), recorded
     got = u_dev.get(queue=queue)
     assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < 1e-13
 

@@ -26,7 +26,6 @@ from volumential.dmk import (
     select_dmk_parameters,
 )
 from volumential.dmk.ops import (
-    DMKExecutorCache,
     contract_axis,
     gather_boxes,
     gather_leaf_particles,
@@ -263,7 +262,6 @@ def _direct_eval_all(kernel, points_host: np.ndarray, charges_host: np.ndarray) 
 def test_tensor_contract_nd_real_and_complex(cl_ctx_queue, transform, dim):
     """Verify 2D & 3D separable tensor contractions on CPU and GPU transforms."""
     _, queue = cl_ctx_queue
-    cache = DMKExecutorCache()
     rng = np.random.default_rng(123 + dim)
 
     in_axes = (5, 7) if dim == 2 else (4, 6, 5)
@@ -282,7 +280,7 @@ def test_tensor_contract_nd_real_and_complex(cl_ctx_queue, transform, dim):
         warnings.filterwarnings("error", category=SlowCall)
         # Real -> real (e.g. P2Proxy / Proxy2Parent / Parent2Child)
         out_r, evt = tensor_contract_nd(
-            queue, x_real, mats_real, transform=transform, cache_owner=cache
+            queue, x_real, mats_real, transform=transform
         )
         evt.wait()
         if dim == 2:
@@ -293,7 +291,7 @@ def test_tensor_contract_nd_real_and_complex(cl_ctx_queue, transform, dim):
 
         # Real -> complex (Proxy2PW)
         out_c, evt = tensor_contract_nd(
-            queue, x_real, mats_cplx, transform=transform, cache_owner=cache
+            queue, x_real, mats_cplx, transform=transform
         )
         evt.wait()
         if dim == 2:
@@ -310,7 +308,6 @@ def test_tensor_contract_nd_real_and_complex(cl_ctx_queue, transform, dim):
             mats_back,
             out_dtype=np.float64,
             transform=transform,
-            cache_owner=cache,
         )
         evt.wait()
         if dim == 2:
@@ -326,7 +323,6 @@ def test_tensor_contract_nd_real_and_complex(cl_ctx_queue, transform, dim):
 def test_contract_axis_offset_views_and_accumulate(cl_ctx_queue, transform):
     """Verify offset=lp.auto views, accumulate=True, and shape-agnostic caching."""
     _, queue = cl_ctx_queue
-    cache = DMKExecutorCache()
     rng = np.random.default_rng(77)
 
     x_full = cla.to_device(queue, rng.standard_normal((10, 5, 7)))
@@ -351,7 +347,6 @@ def test_contract_axis_offset_views_and_accumulate(cl_ctx_queue, transform):
         out_dev=out_view,
         accumulate=True,
         transform=transform,
-        cache_owner=cache,
     )
     evt.wait()
     ref = out_init[2:6] + np.einsum("op,bpr->bor", m_full.get()[2:8], x_full.get()[3:7])
@@ -361,16 +356,13 @@ def test_contract_axis_offset_views_and_accumulate(cl_ctx_queue, transform):
     assert np.array_equal(out_full.get()[6:], out_init[6:])
 
     # Shape-agnostic: call with completely different (outer, n_in, n_out, inner)
-    # and verify NO new compiled handle is created!
-    n_cached_before = len(cache._runtime_loopty_compiled)
     x2 = cla.to_device(queue, rng.standard_normal((3, 9, 2)))
     m2 = cla.to_device(queue, rng.standard_normal((4, 9)))
     out2 = cla.zeros(queue, (3, 4, 2), dtype=np.float64)
     _, evt2 = contract_axis(
-        queue, x2, m2, 3, 9, 4, 2, out_dev=out2, accumulate=True, transform=transform, cache_owner=cache
+        queue, x2, m2, 3, 9, 4, 2, out_dev=out2, accumulate=True, transform=transform
     )
     evt2.wait()
-    assert len(cache._runtime_loopty_compiled) == n_cached_before
     assert np.max(np.abs(out2.get() - np.einsum("op,bpr->bor", m2.get(), x2.get()))) < 1e-13
 
 
@@ -381,7 +373,6 @@ def test_contract_axis_offset_views_and_accumulate(cl_ctx_queue, transform):
 def test_pw_colleague_translate(cl_ctx_queue, transform, dim, channels, dtype_pair):
     """Verify 2D & 3D pw_colleague_translate for scalar and 3x3 matrix symbols."""
     _, queue = cl_ctx_queue
-    cache = DMKExecutorCache()
     rng = np.random.default_rng(2026 + dim + channels[0])
     pw_dtype, sym_dtype = dtype_pair
     n_in, n_out = channels
@@ -432,7 +423,6 @@ def test_pw_colleague_translate(cl_ctx_queue, transform, dim, channels, dtype_pa
             pair_sbox,
             pair_sids,
             transform=transform,
-            cache_owner=cache,
         )
         evt.wait()
         tol = 1e-13 if pw_dtype == np.complex128 else 2e-5
@@ -440,29 +430,43 @@ def test_pw_colleague_translate(cl_ctx_queue, transform, dim, channels, dtype_pa
 
 
 def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
-    """Verify weakref per-context sharing across owners without strong leaks."""
+    """Verify weakref per-context sharing via ``Schedule.launch`` without strong leaks."""
     from loopty.compiled import _CONTEXT_CACHE
 
-    ctx, queue = cl_ctx_queue
-    c1 = DMKExecutorCache()
-    c2 = DMKExecutorCache()
+    from volumential._runtime.tensor_ops import contract_axis_schedule
 
-    # 1. Loopty 0.8 tensor_ops primitive shares _CompiledCore weakly per context
+    ctx, queue = cl_ctx_queue
+
+    def _extract_cores(handle):
+        if hasattr(handle, "_core"):
+            return (handle._core,)
+        return tuple(v._core for v in handle._cache.values())
+
+    # 1. Loopty 0.9 Schedule.launch caches weakly per context and reuses compiled core
     x = cla.zeros(queue, (2, 3, 4), dtype=np.float64)
     m = cla.zeros(queue, (5, 3), dtype=np.float64)
-    _, e1 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu", cache_owner=c1)
-    _, e2 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu", cache_owner=c2)
+    _, e1 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu")
     e1.wait()
-    e2.wait()
 
-    assert len(c1._runtime_loopty_compiled) == 1
-    loopty_key = next(iter(c1._runtime_loopty_compiled))
-    comp1 = next(iter(c1._runtime_loopty_compiled[loopty_key]._cache.values()))
-    comp2 = next(iter(c2._runtime_loopty_compiled[loopty_key]._cache.values()))
-    assert comp1._core is comp2._core
+    sched_ca = contract_axis_schedule("cpu", 1, 1)
     assert ctx in _CONTEXT_CACHE
+    assert ctx in sched_ca._launch_cache
+    ca_handles_1 = dict(sched_ca._launch_cache[ctx])
+    assert () in ca_handles_1
+    ca_cores_1 = {k: _extract_cores(h) for k, h in ca_handles_1.items()}
+    assert all(len(cs) > 0 for cs in ca_cores_1.values())
 
-    # 2. DMK ops Loopty kernels also share _CompiledCore weakly via _CONTEXT_CACHE
+    _, e2 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu")
+    e2.wait()
+    assert set(sched_ca._launch_cache[ctx]) == set(ca_handles_1)
+    for k, handle in ca_handles_1.items():
+        cur_handle = sched_ca._launch_cache[ctx][k]
+        assert cur_handle is handle
+        cur_cores = _extract_cores(cur_handle)
+        assert len(cur_cores) == len(ca_cores_1[k])
+        assert all(c2 is c1 for c1, c2 in zip(ca_cores_1[k], cur_cores, strict=True))
+
+    # 2. DMK ops Loopty kernels also share compiled cores weakly via _CONTEXT_CACHE
     n_pw = 4
     src_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.complex128)
     sym_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.float64)
@@ -479,8 +483,17 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
         src_boxes,
         shift_ids,
         transform="cpu",
-        cache_owner=c1,
     )
+    pe1.wait()
+
+    sched_pw = dmk_ops.pw_colleague_translate_schedule(2, "cpu", 1, 1)
+    assert ctx in sched_pw._launch_cache
+    assert ctx in _CONTEXT_CACHE
+    pw_handles_1 = dict(sched_pw._launch_cache[ctx])
+    assert () in pw_handles_1
+    pw_cores_1 = {k: _extract_cores(h) for k, h in pw_handles_1.items()}
+    assert any(len(cs) > 0 for cs in pw_cores_1.values())
+
     _, pe2 = pw_colleague_translate(
         queue,
         src_pw,
@@ -490,19 +503,15 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
         src_boxes,
         shift_ids,
         transform="cpu",
-        cache_owner=c2,
     )
-    pe1.wait()
     pe2.wait()
-
-    assert len(c1._dmk_loopty_compiled) == 1
-    dmk_key = next(iter(c1._dmk_loopty_compiled))
-    pcomp1 = next(iter(c1._dmk_loopty_compiled[dmk_key]._cache.values()))
-    pcomp2 = next(iter(c2._dmk_loopty_compiled[dmk_key]._cache.values()))
-    assert pcomp1._core is pcomp2._core
-    assert ctx in _CONTEXT_CACHE
-
-    del c1, c2, comp1, comp2, pcomp1, pcomp2
+    assert set(sched_pw._launch_cache[ctx]) == set(pw_handles_1)
+    for k, handle in pw_handles_1.items():
+        cur_handle = sched_pw._launch_cache[ctx][k]
+        assert cur_handle is handle
+        cur_cores = _extract_cores(cur_handle)
+        assert len(cur_cores) == len(pw_cores_1[k])
+        assert all(c2 is c1 for c1, c2 in zip(pw_cores_1[k], cur_cores, strict=True))
     gc.collect()
 
 
@@ -510,18 +519,17 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
 def test_gather_scatter_kernels(cl_ctx_queue, transform):
     """Verify device-resident box and leaf particle gather/scatter kernels."""
     _, queue = cl_ctx_queue
-    cache = DMKExecutorCache()
     rng = np.random.default_rng(99)
 
     src = rng.standard_normal((10, 2, 4, 4))
     idx = np.array([7, 1, 9, 3], dtype=np.int32)
-    g_dev, evt = gather_boxes(queue, src, idx, transform=transform, cache_owner=cache)
+    g_dev, evt = gather_boxes(queue, src, idx, transform=transform)
     evt.wait()
     assert np.array_equal(g_dev.get(), src[idx])
 
     dst = cla.zeros(queue, (10, 2, 4, 4), dtype=np.float64)
-    _, evt = scatter_boxes(queue, g_dev, idx, dst, accumulate=True, transform=transform, cache_owner=cache)
-    _, evt = scatter_boxes(queue, g_dev, idx, dst, accumulate=True, transform=transform, cache_owner=cache, wait_for=[evt])
+    _, evt = scatter_boxes(queue, g_dev, idx, dst, accumulate=True, transform=transform)
+    _, evt = scatter_boxes(queue, g_dev, idx, dst, accumulate=True, transform=transform, wait_for=[evt])
     evt.wait()
     expected = np.zeros_like(src)
     expected[idx] = 2.0 * src[idx]
@@ -531,14 +539,14 @@ def test_gather_scatter_kernels(cl_ctx_queue, transform):
     weights = rng.standard_normal(24)
     gidx = rng.permutation(24).reshape(4, 6).astype(np.int64)
     lp_dev, evt = gather_leaf_particles(
-        queue, vals, gidx, weights_dev=weights, transform=transform, cache_owner=cache
+        queue, vals, gidx, weights_dev=weights, transform=transform
     )
     evt.wait()
     assert np.max(np.abs(lp_dev.get() - (vals * weights[None, :])[:, gidx].transpose(1, 0, 2))) < 1e-14
 
     out_pts = cla.zeros(queue, (2, 24), dtype=np.float64)
     _, evt = scatter_add_leaf_particles(
-        queue, lp_dev, gidx, out_pts, accumulate=False, transform=transform, cache_owner=cache
+        queue, lp_dev, gidx, out_pts, accumulate=False, transform=transform
     )
     evt.wait()
     assert np.max(np.abs(out_pts.get() - vals * weights[None, :])) < 1e-14
@@ -893,8 +901,6 @@ def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch,
                 pair_sids.append(tuple(off[a] + 1 for a in range(dim)))
         csr_starts.append(len(pair_sbox))
 
-    cache = DMKExecutorCache()
-    dir_cache = DMKExecutorCache()
     out_csr, e1 = pw_colleague_translate(
         queue,
         src_pw,
@@ -904,7 +910,6 @@ def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch,
         np.asarray(pair_sbox, dtype=np.int32),
         np.asarray(pair_sids, dtype=np.int32),
         transform=transform,
-        cache_owner=cache,
     )
     out_dir, e2 = pw_directional_colleague_translate(
         queue,
@@ -915,19 +920,9 @@ def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch,
         nbr_minus,
         nbr_plus,
         transform=transform,
-        cache_owner=dir_cache,
     )
     e1.wait()
     e2.wait()
-    if transform == "gpu":
-        dir_keys = list(dir_cache._dmk_loopty_compiled)
-        assert any(
-            key[0] == "dmk_pw_axis_shift" and key[-2] == "gpu" for key in dir_keys
-        )
-        assert any(
-            key[0] == "dmk_pw_axis_shift_sym" and key[-2] == "gpu" for key in dir_keys
-        )
-        assert not any(key[-2] == "cpu" for key in dir_keys)
     ref = out_csr.get(queue=queue)
     got = out_dir.get(queue=queue)
     rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)

@@ -773,8 +773,6 @@ class DMKBoxTreeSolver:
                 "(OUT_OF_ORDER_EXEC_MODE_ENABLE is not supported with ImmediateAllocator)"
             )
         self.max_workspace_bytes = resolved_ws
-        self._dmk_loopty_compiled: dict[tuple[Any, ...], Any] = {}
-        self._runtime_loopty_compiled: dict[tuple[Any, ...], Any] = {}
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(queue))
 
         self.dim = int(kernel.dim)
@@ -1449,7 +1447,6 @@ class DMKBoxTreeSolver:
                 arr.reshape(n_pts, 1),
                 perm_dev,
                 transform=transform,
-                cache_owner=self,
                 wait_for=wait_for,
                 allocator=allocator,
             )
@@ -1466,7 +1463,6 @@ class DMKBoxTreeSolver:
                 perm_dev,
                 out_dev=out[ch].reshape(n_pts, 1),
                 transform=transform,
-                cache_owner=self,
                 wait_for=evt_list,
             )
             evt_list = [last_evt]
@@ -1516,7 +1512,6 @@ class DMKBoxTreeSolver:
                 shards[0],
                 slots_dev,
                 transform=transform,
-                cache_owner=self,
                 wait_for=wait_for,
                 allocator=allocator,
             )
@@ -1528,7 +1523,6 @@ class DMKBoxTreeSolver:
                 shards[sid],
                 local_slots,
                 transform=transform,
-                cache_owner=self,
                 wait_for=wait_for,
                 allocator=allocator,
             )
@@ -1547,7 +1541,6 @@ class DMKBoxTreeSolver:
                 shards[sid],
                 local_slots,
                 transform=transform,
-                cache_owner=self,
                 wait_for=[last_evt],
                 allocator=allocator,
             )
@@ -1558,7 +1551,6 @@ class DMKBoxTreeSolver:
                 out,
                 accumulate=False,
                 transform=transform,
-                cache_owner=self,
                 wait_for=[last_evt],
             )
             del sub
@@ -1585,7 +1577,6 @@ class DMKBoxTreeSolver:
                 shards[0],
                 accumulate=accumulate,
                 transform=transform,
-                cache_owner=self,
                 wait_for=wait_for,
             )
             return evt
@@ -1599,7 +1590,6 @@ class DMKBoxTreeSolver:
                 shards[sid],
                 accumulate=accumulate,
                 transform=transform,
-                cache_owner=self,
                 wait_for=wait_for,
             )
             return evt
@@ -1610,7 +1600,6 @@ class DMKBoxTreeSolver:
                 src_dev,
                 src_pos,
                 transform=transform,
-                cache_owner=self,
                 wait_for=[last_evt],
                 allocator=allocator,
             )
@@ -1621,7 +1610,6 @@ class DMKBoxTreeSolver:
                 shards[sid],
                 accumulate=accumulate,
                 transform=transform,
-                cache_owner=self,
                 wait_for=[last_evt],
             )
             del sub
@@ -2266,7 +2254,6 @@ class DMKBoxTreeSolver:
                     self._stored_leaf_gather_idx_dev[c0:c1],
                     weights_dev=weights_tree_dev,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2276,7 +2263,6 @@ class DMKBoxTreeSolver:
                     leaf_q_nd,
                     self.p2proxy_mats_dev,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2313,7 +2299,6 @@ class DMKBoxTreeSolver:
                     gidx_dev[c0:c1],
                     weights_dev=weights_tree_dev,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2323,7 +2308,6 @@ class DMKBoxTreeSolver:
                     leaf_q_nd,
                     self.leaf2parent_mats_dev[slot],
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2363,7 +2347,6 @@ class DMKBoxTreeSolver:
                     child_q,
                     self.proxy2parent_mats_dev[slot],
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2392,7 +2375,6 @@ class DMKBoxTreeSolver:
             proxy_q_shards[0][0:1],
             rp.proxy2pw_mats_dev,
             transform=tf,
-            cache_owner=self,
             wait_for=[evt],
             allocator=alloc,
         )
@@ -2405,7 +2387,6 @@ class DMKBoxTreeSolver:
             rp.pair_sbox_dev,
             rp.pair_sids_1d_dev,
             transform=tf,
-            cache_owner=self,
             wait_for=[evt],
             allocator=alloc,
         )
@@ -2417,7 +2398,6 @@ class DMKBoxTreeSolver:
             out_dtype=self.proxy_dtype,
             accumulate=True,
             transform=tf,
-            cache_owner=self,
             wait_for=[evt],
             allocator=alloc,
         )
@@ -2464,7 +2444,6 @@ class DMKBoxTreeSolver:
                         src_proxy,
                         lp_plan.proxy2pw_mats_dev,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2482,7 +2461,6 @@ class DMKBoxTreeSolver:
                         inner_slice=(slab.inner_offset, slab.inner_count),
                         nbr_self_0_dev=slab.nbr_self_0_dev,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2493,7 +2471,6 @@ class DMKBoxTreeSolver:
                         lp_plan.pw2proxy_mats_dev,
                         out_dtype=self.proxy_dtype,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2543,7 +2520,6 @@ class DMKBoxTreeSolver:
                         src_proxy,
                         lp_plan.proxy2pw_mats_dev,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2557,7 +2533,6 @@ class DMKBoxTreeSolver:
                         ch_plan.pair_sbox_dev,
                         ch_plan.pair_sids_1d_dev,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2568,7 +2543,6 @@ class DMKBoxTreeSolver:
                         lp_plan.pw2proxy_mats_dev,
                         out_dtype=self.proxy_dtype,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2599,7 +2573,6 @@ class DMKBoxTreeSolver:
                     src_proxy,
                     lp_plan.proxy2pw_mats_dev,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2623,7 +2596,6 @@ class DMKBoxTreeSolver:
                         has_minus_dev=lp_plan.has_minus_dev,
                         has_plus_dev=lp_plan.has_plus_dev,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2637,7 +2609,6 @@ class DMKBoxTreeSolver:
                         lp_plan.pair_sbox_dev,
                         lp_plan.pair_sids_1d_dev,
                         transform=tf,
-                        cache_owner=self,
                         wait_for=[evt],
                         allocator=alloc,
                     )
@@ -2648,7 +2619,6 @@ class DMKBoxTreeSolver:
                     lp_plan.pw2proxy_mats_dev,
                     out_dtype=self.proxy_dtype,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2685,7 +2655,6 @@ class DMKBoxTreeSolver:
                     parent_u,
                     self.parent2child_mats_dev[slot],
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2728,7 +2697,6 @@ class DMKBoxTreeSolver:
                     leaf_proxy_u,
                     self.proxy2p_mats_dev,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2740,7 +2708,6 @@ class DMKBoxTreeSolver:
                     out_pot_tree_dev,
                     accumulate=False,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                 )
                 del leaf_u_nd
@@ -2769,7 +2736,6 @@ class DMKBoxTreeSolver:
                     parent_u,
                     self.parent2leaf_mats_dev[slot],
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                     allocator=alloc,
                 )
@@ -2781,7 +2747,6 @@ class DMKBoxTreeSolver:
                     out_pot_tree_dev,
                     accumulate=False,
                     transform=tf,
-                    cache_owner=self,
                     wait_for=[evt],
                 )
                 del leaf_u_nd

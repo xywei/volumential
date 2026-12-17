@@ -1,0 +1,737 @@
+# SPDX-License-Identifier: MIT
+"""Round-2 Batch 3B tests: cooperative ``__local`` GPU List-1, unified CPU
+``expand_reduction``, portable device-limit checks, and PDE-conforming parity.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from lanky.ledger import Status
+from loopty import Rows, Schedule
+from loopty.executor import emit_code
+
+import pyopencl as cl
+import pyopencl.array as cla
+import sumpy.expansion.local as sel
+import sumpy.expansion.multipole as sem
+import sumpy.kernel as sknl
+
+from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm.pde_conforming.config import PDEConformingConfig
+from volumential.fmm.pde_conforming.kernels import (
+    _choose_local_list1_params,
+    _compute_degree_bucket_edges,
+    build_pde_list1_gpu_plan,
+    pde_compressed_list1_csr,
+    pde_compressed_list1_csr_schedule,
+    pde_compressed_list1_local_gpu_schedule,
+    run_compressed_list1_csr,
+)
+from volumential.fmm.sumpy import (
+    FPNDSumpyExpansionWrangler,
+    FPNDSumpyTreeIndependentDataForWrangler,
+)
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.tables.list1 import (
+    GroupedOrbitDeviceData,
+    GroupedOrbitMatrices,
+    List1CanonicalCSRPlan,
+    _choose_list1_local_params,
+    execute_list1_loopy,
+    list1_canon_local_gpu_schedule,
+)
+from volumential.tables.table import DuffyBuildConfig
+
+
+try:
+    from _opencl_test_utils import create_fp64_context_or_skip
+except ImportError:
+    from test._opencl_test_utils import create_fp64_context_or_skip
+
+
+# {{{ 1. Codegen, local-barrier proof & portability unit tests
+
+
+def test_pde_compressed_list1_local_gpu_codegen_and_obligations() -> None:
+    """Cooperative ``__local`` GPU schedule emits barriers and coalesced loads."""
+    sched = pde_compressed_list1_local_gpu_schedule(256, 256, 64)
+    assert sched.buildable == (True, "")
+    facts = sched.facts()
+    assert not any(f.status is Status.REFUTED for f in facts)
+    assert any(
+        f.kind == "local-barriers" and f.status is Status.DECIDED for f in facts
+    )
+
+    code = emit_code(sched.specialize(T_val=np.float64))
+    assert "reqd_work_group_size(64, 1, 1)" in code
+    assert "__local double x_loc_window[256];" in code
+    assert "__local double y_loc[256];" in code
+    assert code.count("barrier(CLK_LOCAL_MEM_FENCE)") >= 2
+    assert "T_cases_T[" in code
+    assert "lid(0)" in code
+
+    # Complex128 (Helmholtz) polymorphism also emits clean __local cdouble_t
+    code_c = emit_code(sched.specialize(T_val=np.complex128))
+    assert "__local cdouble_t x_loc_window[256];" in code_c
+    assert "__local cdouble_t y_loc[256];" in code_c
+
+
+def test_pde_compressed_list1_unified_cpu_expand_reduction_codegen() -> None:
+    """Unified CPU schedule expands ``reduce_sum`` with unit-stride inner ``h``."""
+    sched = pde_compressed_list1_csr_schedule("cpu")
+    assert sched.buildable == (True, "")
+    facts = sched.facts()
+    assert not any(f.status is Status.REFUTED for f in facts)
+    code = emit_code(sched.specialize(T_val=np.float64))
+    p_pos = code.find("for (int p = 0;")
+    m_pos = code.find("for (int m = 0;")
+    h_pos = code.find("for (int h = 0;")
+    assert 0 < p_pos < m_pos < h_pos, (
+        f"Expected loop nest p -> m -> h, got {(p_pos, m_pos, h_pos)}"
+    )
+
+
+def test_list1_canon_local_gpu_codegen_and_obligations() -> None:
+    """Standard List-1 GPU schedule emits ``__local`` staging & L1-hot mats."""
+    for accum in (False, True):
+        sched = list1_canon_local_gpu_schedule(
+            512, 64, np.float64, accumulate=accum
+        )
+        assert sched.buildable == (True, "")
+        facts = sched.facts()
+        assert not any(f.status is Status.REFUTED for f in facts)
+        assert any(
+            f.kind == "local-barriers" and f.status is Status.DECIDED
+            for f in facts
+        )
+        code = emit_code(
+            sched.specialize(
+                T_coef=np.float64, T_mat=np.float64, T_res=np.float64
+            )
+        )
+        assert "reqd_work_group_size(64, 1, 1)" in code
+        assert "__local double x_loc_window[512];" in code
+        assert "__local double y_loc[512];" in code
+        assert code.count("barrier(CLK_LOCAL_MEM_FENCE)") >= 2
+        assert "canon_mats[" in code
+        assert "canon_mats_T" not in code
+
+
+def test_portable_device_limit_selection_and_fallback() -> None:
+    """Portable ``__local`` selectors respect GPU local memory and WG limits."""
+    # Standard modern GPU (48 KiB local, 1024 max WG)
+    q_gpu = SimpleNamespace(
+        device=SimpleNamespace(local_mem_size=49152, max_work_group_size=1024)
+    )
+    assert _choose_local_list1_params(q_gpu, 216, 144, 8) == (256, 256, 64)
+    assert _choose_local_list1_params(q_gpu, 16, 20, 8) == (64, 64, 32)
+    assert _choose_local_list1_params(q_gpu, 45, 38, 8) == (64, 64, 32)
+    assert _choose_local_list1_params(q_gpu, 400, 256, 8) == (512, 256, 128)
+    assert _choose_list1_local_params(q_gpu, 512, 8) == (512, 128)
+    assert _choose_list1_local_params(q_gpu, 64, 8) == (64, 64)
+
+    # Constrained GPU (16 KiB local, 64 max WG) clamps WG and falls back
+    q_small = SimpleNamespace(
+        device=SimpleNamespace(local_mem_size=16384, max_work_group_size=64)
+    )
+    assert _choose_local_list1_params(q_small, 216, 144, 8) == (256, 256, 64)
+    assert _choose_local_list1_params(q_small, 2000, 500, 8) is None
+    assert _choose_list1_local_params(q_small, 1000, 8) is None
+    assert _choose_list1_local_params(q_small, 256, 8) == (256, 64)
+
+    # Per-axis limit smaller than max_work_group_size must cap axis-0 lanes
+    q_axis = SimpleNamespace(
+        device=SimpleNamespace(
+            local_mem_size=49152,
+            max_work_group_size=256,
+            max_work_item_sizes=(16, 16, 16),
+        )
+    )
+    assert _choose_local_list1_params(q_axis, 45, 38, 8) == (64, 64, 16)
+    assert _choose_list1_local_params(q_axis, 64, 8) == (64, 16)
+
+    # Uniform 3D degree distribution gets exact 0%-padding buckets
+    counts_3d = np.array([27] * 500 + [18] * 100 + [12] * 24 + [8] * 8)
+    assert _compute_degree_bucket_edges(counts_3d) == [
+        (8, 8),
+        (12, 12),
+        (18, 18),
+        (27, 27),
+    ]
+    # Adaptive distribution coalesces into bounded geometric buckets
+    counts_adapt = np.arange(0, 90, dtype=np.int32)
+    edges = _compute_degree_bucket_edges(counts_adapt)
+    assert 1 < len(edges) <= 16
+    assert edges[0][0] == 1 and edges[-1][1] == 89
+
+
+# }}}
+
+
+# {{{ 2. Kernel-level numerical parity (CPU vs GPU __local vs NumPy reference)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("with_empty_and_adaptive", [False, True])
+def test_pde_compressed_list1_cpu_and_local_gpu_match_reference(
+    dtype, with_empty_and_adaptive
+) -> None:
+    """Unified CPU and cooperative ``__local`` GPU List-1 match NumPy < 1e-14."""
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(1234 if dtype == np.float64 else 5678)
+
+    n_active = 40
+    n_tboxes = 36
+    n_src = 45
+    n_tgt = 38
+    n_cases = 11
+
+    if with_empty_and_adaptive:
+        counts = rng.choice([0, 1, 4, 9, 17, 27], size=n_tboxes).astype(np.int32)
+        counts[0] = 0
+        counts[1] = 27
+    else:
+        counts = np.full(n_tboxes, 9, dtype=np.int32)
+
+    starts = np.zeros(n_tboxes + 1, dtype=np.int32)
+    np.cumsum(counts, out=starts[1:])
+    n_pairs = int(starts[-1])
+
+    def _rand(shape):
+        if dtype == np.complex128:
+            return (
+                rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+            ).astype(dtype)
+        return rng.standard_normal(shape).astype(dtype)
+
+    src_l2 = _rand((n_active, n_src))
+    t_cases_t = _rand((n_cases, n_src, n_tgt))
+    pair_sbox = rng.integers(0, n_active, size=n_pairs, dtype=np.int32)
+    pair_cid = rng.integers(0, n_cases, size=n_pairs, dtype=np.int32)
+    pair_scale = _rand((n_pairs,))
+    box_disp = _rand((n_active,))
+
+    # Exact NumPy reference
+    ref = np.zeros((n_tboxes, n_tgt), dtype=dtype)
+    for ti in range(n_tboxes):
+        for p in range(starts[ti], starts[ti + 1]):
+            ref[ti] += pair_scale[p] * (
+                src_l2[pair_sbox[p]] @ t_cases_t[pair_cid[p]]
+            )
+            ref[ti, 0] += box_disp[pair_sbox[p]]
+
+    src_dev = cla.to_device(queue, src_l2)
+    t_dev = cla.to_device(queue, t_cases_t)
+    starts_dev = cla.to_device(queue, starts)
+    sbox_dev = cla.to_device(queue, pair_sbox)
+    cid_dev = cla.to_device(queue, pair_cid)
+    scale_dev = cla.to_device(queue, pair_scale)
+    disp_dev = cla.to_device(queue, box_disp)
+    gpu_plan = build_pde_list1_gpu_plan(
+        queue, starts, pair_sbox, pair_cid, pair_scale
+    )
+
+    owner = SimpleNamespace()
+    for tf, pass_plan in (("cpu", None), ("gpu", gpu_plan), ("gpu", None)):
+        u_h_dev = cla.to_device(queue, _rand((n_tboxes, n_tgt)))
+        evt = run_compressed_list1_csr(
+            owner,
+            queue,
+            src_dev,
+            t_dev,
+            starts_dev,
+            sbox_dev,
+            cid_dev,
+            scale_dev,
+            u_h_dev,
+            n_pairs=n_pairs,
+            box_disp_mass_dev=disp_dev,
+            gpu_plan=pass_plan,
+            transform=tf,
+        )
+        evt.wait()
+        got = u_h_dev.get(queue=queue)
+        rel_err = np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1.0)
+        assert rel_err < 1e-14, f"tf={tf} rel_err={rel_err:.3e}"
+
+
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("mat_dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("index_dtype", [np.int32, np.int64])
+def test_list1_canon_local_gpu_matches_cpu_and_reference(
+    accumulate, mat_dtype, index_dtype
+) -> None:
+    """Standard List-1 GPU matches CPU & reference with int32/int64 indices."""
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(777)
+
+    n_q = 27
+    n_tboxes = 12
+    n_pts = n_tboxes * n_q
+    n_mats = 3
+    n_cases = 5
+
+    mats = rng.standard_normal((1, n_mats, n_q, n_q))
+    if mat_dtype == np.complex128:
+        mats = (mats + 1j * rng.standard_normal((1, n_mats, n_q, n_q))).astype(
+            np.complex128
+        )
+    mats_flat = np.ascontiguousarray(mats.reshape(-1, n_q, n_q))
+    mats_t = np.ascontiguousarray(np.swapaxes(mats_flat, -1, -2))
+    fwd = np.stack([rng.permutation(n_q).astype(np.int32) for _ in range(n_cases)])
+    inv = np.argsort(fwd, axis=1).astype(np.int32)
+
+    counts = np.array([0, 3, 7, 1, 7, 4, 0, 9, 2, 7, 5, 3], dtype=np.int32)
+    starts = np.zeros(n_tboxes + 1, dtype=np.int32)
+    np.cumsum(counts, out=starts[1:])
+    n_pairs = int(starts[-1])
+
+    pair_sbox = rng.integers(0, n_tboxes, size=n_pairs, dtype=np.int32)
+    pair_mat = rng.integers(0, n_mats, size=n_pairs, dtype=np.int32)
+    pair_case = rng.integers(0, n_cases, size=n_pairs, dtype=np.int32)
+    pair_scale = rng.standard_normal(n_pairs).astype(np.float64)
+
+    gather_idx = rng.permutation(n_pts).astype(index_dtype).reshape(n_tboxes, n_q)
+    mode_coefs = rng.standard_normal(n_pts).astype(np.float64)
+    init_pot = rng.standard_normal(n_pts).astype(mat_dtype)
+    if mat_dtype == np.complex128:
+        init_pot = init_pot + 1j * rng.standard_normal(n_pts)
+
+    ref = init_pot.copy() if accumulate else np.zeros_like(init_pot)
+    for ti in range(n_tboxes):
+        for p in range(starts[ti], starts[ti + 1]):
+            s_idx = gather_idx[pair_sbox[p], inv[pair_case[p]]]
+            xs = pair_scale[p] * mode_coefs[s_idx]
+            for t in range(n_q):
+                ref[gather_idx[ti, t]] += np.dot(
+                    xs, mats_flat[pair_mat[p], :, fwd[pair_case[p], t]]
+                )
+
+    orbit_data = GroupedOrbitMatrices(
+        canonical_matrices=mats,
+        case_to_orbit=np.zeros(n_cases, dtype=np.int32),
+        case_fwd_perm=fwd,
+        case_inv_perm=inv,
+        case_sign=np.ones(n_cases, dtype=np.int8),
+        mode_nmlz=np.ones((1, n_q), dtype=mat_dtype),
+        exterior_mode_nmlz=np.zeros((1, n_q), dtype=mat_dtype),
+        case_indices=np.zeros(1, dtype=np.int32),
+        encoding_base=1,
+        encoding_shift=0,
+        n_q_points=n_q,
+        n_tables=1,
+        dim=3,
+    )
+    orbit_dev = GroupedOrbitDeviceData(
+        canon_mats_T_dev=cla.to_device(queue, mats_t),
+        case_inv_perm_dev=cla.to_device(queue, inv),
+        case_fwd_perm_dev=cla.to_device(queue, fwd),
+        mode_nmlz0_dev=cla.to_device(queue, np.ones(n_q, dtype=mat_dtype)),
+        exterior_mode_nmlz_dev=cla.to_device(
+            queue, np.zeros((1, n_q), dtype=mat_dtype)
+        ),
+        canon_mats_dev=cla.to_device(queue, mats_flat),
+    )
+    gidx_dev = cla.to_device(queue, gather_idx)
+    plan = List1CanonicalCSRPlan(
+        n_active_boxes=n_tboxes,
+        n_tboxes=n_tboxes,
+        n_pairs=n_pairs,
+        box_gather_idx_dev=gidx_dev,
+        target_gather_idx_dev=gidx_dev,
+        csr_starts_dev=cla.to_device(queue, starts),
+        pair_sbox_dev=cla.to_device(queue, pair_sbox),
+        pair_mat_id_dev=cla.to_device(queue, pair_mat),
+        pair_case_dev=cla.to_device(queue, pair_case),
+        pair_scale_dev=cla.to_device(queue, pair_scale),
+        disp_source_factor_dev=None,
+        target_ext_table_lev_dev=None,
+        target_ext_scale_dev=None,
+    )
+
+    wrangler = SimpleNamespace()
+    for tf in ("cpu", "gpu"):
+        out_dev = cla.to_device(queue, init_pot.copy())
+        res_dev, evt = execute_list1_loopy(
+            wrangler=wrangler,
+            queue=queue,
+            orbit_data=orbit_data,
+            orbit_dev=orbit_dev,
+            plan=plan,
+            mode_coefs=cla.to_device(queue, mode_coefs),
+            out_pot=out_dev,
+            transform=tf,
+            accumulate=accumulate,
+        )
+        evt.wait()
+        got = res_dev.get(queue=queue)
+        rel_err = np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1.0)
+        assert rel_err < 1e-14, f"tf={tf} rel_err={rel_err:.3e}"
+
+    exec_keys = list(getattr(wrangler, "_list1_canon_executors", {}).keys())
+    assert any(
+        k[0] == "list1_canon_csr" and k[1] == "local" and k[-1] == "gpu"
+        for k in exec_keys
+    )
+    assert queue.context in plan._gpu_plan_cache
+    assert not hasattr(wrangler, "_list1_canon_gpu_plans")
+
+
+def test_round2_list1_edge_cases_and_safety() -> None:
+    """Verify zero-size pairs, in-place CSR updates, strided/offset views & no-op."""
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+
+    # 1. Zero-size pair arrays with gpu_plan=None must not dereference .data
+    n_tboxes, n_src, n_tgt = 3, 4, 4
+    src_dev = cla.to_device(queue, np.ones((2, n_src), dtype=np.float64))
+    t_dev = cla.to_device(queue, np.ones((1, n_src, n_tgt), dtype=np.float64))
+    starts_zero = cla.to_device(queue, np.zeros(n_tboxes + 1, dtype=np.int32))
+    empty_i32 = cla.empty(queue, (0,), dtype=np.int32)
+    empty_f64 = cla.empty(queue, (0,), dtype=np.float64)
+    u_zero = cla.to_device(queue, np.full((n_tboxes, n_tgt), 7.0, dtype=np.float64))
+    evt = run_compressed_list1_csr(
+        SimpleNamespace(),
+        queue,
+        src_dev,
+        t_dev,
+        starts_zero,
+        empty_i32,
+        empty_i32,
+        empty_f64,
+        u_zero,
+        n_pairs=0,
+        transform="gpu",
+    )
+    evt.wait()
+    np.testing.assert_array_equal(u_zero.get(queue=queue), 0.0)
+
+    # 2. Mutating CSR scale buffer in place with gpu_plan=None takes effect
+    owner = SimpleNamespace()
+    starts_1 = cla.to_device(queue, np.array([0, 0, 1], dtype=np.int32))
+    sbox_1 = cla.to_device(queue, np.array([0], dtype=np.int32))
+    cid_1 = cla.to_device(queue, np.array([0], dtype=np.int32))
+    scale_1 = cla.to_device(queue, np.array([1.0], dtype=np.float64))
+    u_mut = cla.empty(queue, (2, n_tgt), dtype=np.float64)
+    run_compressed_list1_csr(
+        owner,
+        queue,
+        src_dev,
+        t_dev,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        u_mut,
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    np.testing.assert_allclose(u_mut.get(queue=queue)[1], 4.0)
+
+    scale_1.set(np.array([2.0], dtype=np.float64), queue=queue)
+    run_compressed_list1_csr(
+        owner,
+        queue,
+        src_dev,
+        t_dev,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        u_mut,
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    np.testing.assert_allclose(u_mut.get(queue=queue)[1], 8.0)
+
+    # 3. Strided view backing[:, :1] and offset view backing[1:] with empty rows
+    backing_s = cla.to_device(
+        queue, np.array([[9.0, 99.0], [8.0, 88.0]], dtype=np.float64)
+    )
+    t_1col = cla.to_device(queue, np.ones((1, n_src, 1), dtype=np.float64))
+    run_compressed_list1_csr(
+        None,
+        queue,
+        src_dev,
+        t_1col,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        backing_s[:, :1],
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    got_s = backing_s.get(queue=queue)
+    np.testing.assert_allclose(got_s[:, 0], [0.0, 8.0])
+    np.testing.assert_allclose(got_s[:, 1], [99.0, 88.0])
+
+    backing_o = cla.to_device(
+        queue,
+        np.array([[77.0, 77.0], [5.0, 5.0], [6.0, 6.0]], dtype=np.float64),
+    )
+    t_2col = cla.to_device(queue, np.ones((1, n_src, 2), dtype=np.float64))
+    run_compressed_list1_csr(
+        None,
+        queue,
+        src_dev,
+        t_2col,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        backing_o[1:],
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    got_o = backing_o.get(queue=queue)
+    np.testing.assert_allclose(got_o[0], [77.0, 77.0])
+    np.testing.assert_allclose(got_o[1], [0.0, 0.0])
+    np.testing.assert_allclose(got_o[2], [8.0, 8.0])
+
+
+# }}}
+
+
+# {{{ 3. End-to-end PDE-conforming FMM CPU vs GPU __local parity across PDEs
+
+
+@pytest.mark.parametrize(
+    ("dim", "q_order", "level", "knl_name", "knl", "kextra", "out_knls"),
+    [
+        (2, 4, 2, "Laplace", sknl.LaplaceKernel(2), {}, None),
+        (
+            2,
+            4,
+            2,
+            "Helmholtz",
+            sknl.HelmholtzKernel(2, helmholtz_k_name="k"),
+            {"k": 1.7},
+            None,
+        ),
+        (3, 3, 2, "Laplace", sknl.LaplaceKernel(3), {}, None),
+        (
+            3,
+            3,
+            2,
+            "Yukawa",
+            sknl.YukawaKernel(3, yukawa_lambda_name="lam"),
+            {"lam": 1.3},
+            None,
+        ),
+        (
+            3,
+            3,
+            2,
+            "Laplace",
+            sknl.LaplaceKernel(3),
+            {},
+            [
+                sknl.LaplaceKernel(3),
+                sknl.AxisTargetDerivative(0, sknl.LaplaceKernel(3)),
+            ],
+        ),
+    ],
+)
+def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
+    tmp_path, monkeypatch, dim, q_order, level, knl_name, knl, kextra, out_knls
+) -> None:
+    """End-to-end PDE-conforming FMM matches < 1e-13 between CPU & GPU local."""
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    a, b = -1.0, 1.0
+    mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
+    mesh = mesh_cls(q_order, level, a=a, b=b, queue=queue)
+    _, q_w, tree, trav = build_geometry_info(
+        ctx, queue, dim, q_order, mesh, a=a, b=b
+    )
+
+    dtype = np.complex128 if knl.is_complex_valued else np.float64
+    tm = NearFieldInteractionTableManager(
+        str(tmp_path / f"nft_r2_{dim}d_{knl_name}.sqlite"),
+        root_extent=2.0,
+        dtype=dtype,
+        queue=queue,
+    )
+    build_cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast",
+        regular_quad_order=12 if dim == 2 else 6,
+        radial_quad_order=25 if dim == 2 else 11,
+    )
+    eval_knls = out_knls if out_knls is not None else [knl]
+    leaf_level = int(tree.nlevels) - 1
+    tables_arg = {}
+    for ek in eval_knls:
+        tbl, _ = tm.get_table(
+            dim,
+            repr(ek),
+            q_order=q_order,
+            sumpy_knl=ek,
+            source_box_level=leaf_level,
+            queue=queue,
+            build_config=build_cfg,
+            **kextra,
+        )
+        tables_arg[repr(ek)] = tbl
+
+    ti = FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        multipole_expansion_factory=lambda o, use_rscale=True: (
+            sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
+                knl, o, use_rscale=use_rscale
+            )
+        ),
+        local_expansion_factory=lambda o, use_rscale=True: (
+            sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+                knl, o, use_rscale=use_rscale
+            )
+        ),
+        target_kernels=eval_knls,
+    )
+
+    rng = np.random.default_rng(2026)
+    n_pts = int(tree.nsources)
+    density = rng.standard_normal(n_pts)
+    if dtype == np.complex128:
+        density = (density + 1j * rng.standard_normal(n_pts)).astype(dtype)
+    q_w_host = q_w.get(queue=queue)
+    src_weights = cla.to_device(
+        queue, np.ascontiguousarray(density * q_w_host, dtype=dtype)
+    )
+    mode_coefs = cla.to_device(
+        queue, np.ascontiguousarray(density, dtype=dtype)
+    )
+
+    results = {}
+    launched_by_tf: dict[str, list[str]] = {"cpu": [], "gpu": []}
+    orig_launch = Schedule.launch
+
+    for tf in ("cpu", "gpu"):
+        launched = launched_by_tf[tf]
+
+        def _record_launch(self, q, *args, _rec=launched, **kwargs):
+            _rec.append(self.term.name)
+            return orig_launch(self, q, *args, **kwargs)
+
+        monkeypatch.setattr(Schedule, "launch", _record_launch)
+        wrangler = FPNDSumpyExpansionWrangler(
+            ti,
+            queue,
+            trav,
+            dtype,
+            lambda *_: 6 if dim == 3 else 8,
+            tables_arg,
+            q_order,
+            kernel_extra_kwargs=kextra,
+            pde_conforming=PDEConformingConfig(enabled=True, transform=tf),
+        )
+        assert wrangler._pde_conforming_engine is not None
+        assert wrangler._pde_conforming_engine.ensure_ready()
+        pot = drive_volume_fmm(
+            trav,
+            wrangler,
+            src_weights,
+            mode_coefs,
+        )
+        results[tf] = [p.get(queue=queue) for p in pot]
+
+    assert any(
+        name.startswith("pde_compressed_list1_local_gpu")
+        for name in launched_by_tf["gpu"]
+    ), f"Expected cooperative __local List-1 on GPU, saw {launched_by_tf['gpu']!r}"
+    assert not any(
+        name.startswith("pde_compressed_list1_csr")
+        for name in launched_by_tf["gpu"]
+    ), f"Unexpected ragged CSR fallback on GPU: {launched_by_tf['gpu']!r}"
+
+    for k_idx, (p_cpu, p_gpu) in enumerate(
+        zip(results["cpu"], results["gpu"], strict=True)
+    ):
+        rel_err = np.linalg.norm(p_cpu - p_gpu) / max(np.linalg.norm(p_cpu), 1.0)
+        assert rel_err < 1e-13, (
+            f"kernel {k_idx} CPU vs GPU __local rel_err={rel_err:.3e}"
+        )
+
+
+# }}}
+
+
+# {{{ 4. Local PoCL CPU microbenchmark sanity check (zero regression)
+
+
+def test_pocl_cpu_expand_reduction_faster_than_unexpanded() -> None:
+    """Unified CPU ``expand_reduction`` matches unexpanded reduction (< 1e-14).
+
+    Set ``VOLUMENTIAL_RUN_TIMING_TESTS=1`` on an OpenCL CPU device to also
+    enforce the wall-clock speedup assertion.
+    """
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(99)
+
+    n_tboxes, n_src, n_tgt, n_cases, deg = 256, 64, 64, 9, 9
+    n_pairs = n_tboxes * deg
+    src_dev = cla.to_device(queue, rng.standard_normal((n_tboxes, n_src)))
+    t_dev = cla.to_device(queue, rng.standard_normal((n_cases, n_src, n_tgt)))
+    starts = np.arange(0, n_pairs + 1, deg, dtype=np.int32)
+    starts_dev = cla.to_device(queue, starts)
+    sbox_dev = cla.to_device(
+        queue, rng.integers(0, n_tboxes, size=n_pairs, dtype=np.int32)
+    )
+    cid_dev = cla.to_device(
+        queue, rng.integers(0, n_cases, size=n_pairs, dtype=np.int32)
+    )
+    scale_dev = cla.to_device(queue, rng.standard_normal(n_pairs))
+    u_fast = cla.empty(queue, (n_tboxes, n_tgt), dtype=np.float64)
+    u_naive = cla.empty(queue, (n_tboxes, n_tgt), dtype=np.float64)
+
+    sched_fast = pde_compressed_list1_csr_schedule("cpu")
+    sched_naive = Schedule(pde_compressed_list1_csr, target="opencl").on_groups(
+        pde_compressed_list1_csr.ti
+    )
+
+    kw_base = {
+        "src_l2": src_dev,
+        "T_cases_T": t_dev,
+        "pair_sbox": Rows(sbox_dev, offsets=starts_dev),
+        "pair_case_idx": Rows(cid_dev, offsets=starts_dev),
+        "pair_scale": Rows(scale_dev, offsets=starts_dev),
+    }
+
+    sched_fast.launch(queue, u_H=u_fast, **kw_base).wait()
+    sched_naive.launch(queue, u_H=u_naive, **kw_base).wait()
+
+    rel_err = np.linalg.norm(u_fast.get() - u_naive.get()) / max(
+        np.linalg.norm(u_naive.get()), 1.0
+    )
+    assert rel_err < 1e-14
+
+    if (
+        os.environ.get("VOLUMENTIAL_RUN_TIMING_TESTS") == "1"
+        and bool(queue.device.type & cl.device_type.CPU)
+    ):
+        t0 = time.perf_counter()
+        for _ in range(3):
+            sched_fast.launch(queue, u_H=u_fast, **kw_base).wait()
+        t_fast = (time.perf_counter() - t0) / 3
+
+        t0 = time.perf_counter()
+        for _ in range(3):
+            sched_naive.launch(queue, u_H=u_naive, **kw_base).wait()
+        t_naive = (time.perf_counter() - t0) / 3
+
+        assert t_fast < t_naive, (
+            f"Expected expand_reduction CPU ({t_fast * 1e3:.2f} ms) "
+            f"< naive ({t_naive * 1e3:.2f} ms)"
+        )
+
+
+# }}}

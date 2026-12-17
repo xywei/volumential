@@ -38,6 +38,7 @@ from volumential._runtime import (
     gather_leaf_particles,
     tensor_contract_nd,
 )
+from volumential._runtime.device import resolve_transform_kind
 from volumential.fmm.pde_conforming.basis import (
     _OctantButterflyMeta,
     _ParitySparseMatrixDev,
@@ -64,6 +65,8 @@ from volumential.fmm.pde_conforming.config import (
     _parse_pde_kernel,
 )
 from volumential.fmm.pde_conforming.kernels import (
+    PDEList1GPUPlan,
+    build_pde_list1_gpu_plan,
     run_box_disp_mass,
     run_compressed_list1_csr,
     run_direct_add_l2p,
@@ -125,6 +128,7 @@ class _TargetKernelState:
     tbox_up_scale_dev: cla.Array | None
     S_up_oct_by_lev: dict[int, _ParitySparseMatrixDev]
     l2p_by_lev: dict[int, dict[str, Any]]
+    gpu_plan: PDEList1GPUPlan | None = None
 
 
 def _nearfield_payload_for_kernel(
@@ -508,36 +512,50 @@ class BasePDEConformingEngine:
         n_boxes_total = int(box_levels_host.size)
         box_to_active = np.full(n_boxes_total, -1, dtype=np.int32)
         box_to_tgt_pos = np.full(n_boxes_total, -1, dtype=np.int32)
-        min_pid_to_active = {
-            int(np.min(box_gidx_c[i])): i for i in range(plan0.n_active_boxes)
-        }
-        min_pid_to_tgt_pos = {
-            int(np.min(tgt_gidx_c[i])): i for i in range(plan0.n_tboxes)
-        }
-        for bid in range(n_boxes_total):
-            if int(raw_counts[bid]) == n_q:
-                ai = min_pid_to_active.get(int(box_starts_src_host[bid]), -1)
-                if ai >= 0:
-                    box_to_active[bid] = ai
-                tp = min_pid_to_tgt_pos.get(int(box_starts_tgt_host[bid]), -1)
-                if tp >= 0:
-                    box_to_tgt_pos[bid] = tp
+        full_bids = np.flatnonzero(np.asarray(raw_counts) == n_q)
+        if full_bids.size > 0 and plan0.n_active_boxes > 0:
+            act_mins = np.min(box_gidx_c, axis=1)
+            act_order = np.argsort(act_mins)
+            act_sorted = act_mins[act_order]
+            src_starts_full = np.asarray(box_starts_src_host, dtype=np.int64)[full_bids]
+            pos = np.searchsorted(act_sorted, src_starts_full)
+            in_b = pos < act_sorted.size
+            matched = np.zeros(full_bids.size, dtype=bool)
+            matched[in_b] = act_sorted[pos[in_b]] == src_starts_full[in_b]
+            box_to_active[full_bids[matched]] = act_order[pos[matched]].astype(np.int32)
+        if full_bids.size > 0 and plan0.n_tboxes > 0:
+            tgt_mins = np.min(tgt_gidx_c, axis=1)
+            tgt_order = np.argsort(tgt_mins)
+            tgt_sorted = tgt_mins[tgt_order]
+            tgt_starts_full = np.asarray(box_starts_tgt_host, dtype=np.int64)[full_bids]
+            pos = np.searchsorted(tgt_sorted, tgt_starts_full)
+            in_b = pos < tgt_sorted.size
+            matched = np.zeros(full_bids.size, dtype=bool)
+            matched[in_b] = tgt_sorted[pos[in_b]] == tgt_starts_full[in_b]
+            box_to_tgt_pos[full_bids[matched]] = tgt_order[pos[matched]].astype(
+                np.int32
+            )
 
         tbox_levels = np.empty(plan0.n_tboxes, dtype=np.int32)
         tbox_active_idx = np.empty(plan0.n_tboxes, dtype=np.int32)
-        for bid in range(n_boxes_total):
-            tp = int(box_to_tgt_pos[bid])
-            if tp >= 0:
-                tbox_levels[tp] = int(box_levels_host[bid])
-                tbox_active_idx[tp] = int(box_to_active[bid])
+        tgt_bids = np.flatnonzero(box_to_tgt_pos >= 0)
+        if tgt_bids.size > 0:
+            tp_arr = box_to_tgt_pos[tgt_bids]
+            tbox_levels[tp_arr] = box_levels_host[tgt_bids].astype(np.int32, copy=False)
+            tbox_active_idx[tp_arr] = box_to_active[tgt_bids]
         tbox_ext = float(root_extent) * (0.5 ** tbox_levels.astype(np.float64))
 
-        active_src_levels = sorted({
-            int(box_levels_host[bid])
-            for bid in range(n_boxes_total)
-            if int(box_to_active[bid]) >= 0
-        })
-        active_tgt_levels = sorted({int(lv) for lv in tbox_levels.tolist()})
+        active_bids = np.flatnonzero(box_to_active >= 0)
+        active_src_levels = (
+            np.unique(box_levels_host[active_bids]).astype(int).tolist()
+            if active_bids.size > 0
+            else []
+        )
+        active_tgt_levels = (
+            np.unique(tbox_levels).astype(int).tolist()
+            if tbox_levels.size > 0
+            else []
+        )
 
         tgt_pos_by_lev_dev: dict[int, cla.Array] = {}
         tgt_act_by_lev_dev: dict[int, cla.Array] = {}
@@ -863,6 +881,20 @@ class BasePDEConformingEngine:
                     plan.disp_source_factor_dev.get(queue=queue).astype(self.dtype),
                 )
 
+            pair_scale_cast = np.ascontiguousarray(
+                pair_scale_host[: plan.n_pairs].astype(self.dtype)
+            )
+            gpu_plan: PDEList1GPUPlan | None = None
+            if resolve_transform_kind(queue, cfg.transform)[0] == "gpu":
+                pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
+                gpu_plan = build_pde_list1_gpu_plan(
+                    queue,
+                    csr_starts_host,
+                    pair_sbox_host,
+                    pair_comp_cid,
+                    pair_scale_cast,
+                )
+
             target_states.append(
                 _TargetKernelState(
                     parsed=pk,
@@ -870,15 +902,14 @@ class BasePDEConformingEngine:
                     n_comp_cases=n_comp_cases,
                     T_cases_T_dev=T_cases_T_dev,
                     pair_cid_dev=cla.to_device(queue, pair_comp_cid),
-                    pair_scale_dev=cla.to_device(
-                        queue, pair_scale_host[: plan.n_pairs].astype(self.dtype)
-                    ),
+                    pair_scale_dev=cla.to_device(queue, pair_scale_cast),
                     disp_w_src_dev=disp_w_src_dev,
                     disp_source_factor_dev=disp_source_factor_dev,
                     S_up_oct_unit=S_up_oct_unit,
                     tbox_up_scale_dev=tbox_up_scale_dev,
                     S_up_oct_by_lev=S_up_oct_by_lev,
                     l2p_by_lev={},
+                    gpu_plan=gpu_plan,
                 )
             )
 
@@ -927,13 +958,15 @@ class BasePDEConformingEngine:
 
         # Tree-order inverse canonical GL weights for recovering bare f from src_weights
         inv_w_tree = np.zeros(int(nsources), dtype=self.dtype)
-        for bid in range(n_boxes_total):
-            ai = int(box_to_active[bid])
-            if ai >= 0:
-                b_l = float(root_extent) * (0.5 ** int(box_levels_host[bid]))
-                inv_w_tree[box_gidx_c[ai]] = (1.0 / ((b_l**dim) * w_c_unit)).astype(
-                    self.dtype
-                )
+        if active_bids.size > 0:
+            ai_arr = box_to_active[active_bids]
+            b_l_arr = float(root_extent) * (
+                0.5 ** box_levels_host[active_bids].astype(np.float64)
+            )
+            inv_w_box = (
+                (1.0 / (b_l_arr**dim))[:, None] * (1.0 / w_c_unit)[None, :]
+            ).astype(self.dtype, copy=False)
+            inv_w_tree[box_gidx_c[ai_arr]] = inv_w_box
         self._inv_w_tree_host = inv_w_tree
         self._inv_w_tree_dev = cla.to_device(queue, inv_w_tree)
         self._active_src_mask_dev = cla.to_device(
@@ -1275,6 +1308,7 @@ class BasePDEConformingEngine:
             u_H,
             n_pairs=plan.n_pairs,
             box_disp_mass_dev=box_disp_mass,
+            gpu_plan=st.gpu_plan,
             transform=tf,
             wait_for=[evt],
         )

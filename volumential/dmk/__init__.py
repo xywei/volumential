@@ -35,7 +35,6 @@ from volumential.dmk.kernels import (
     YukawaDMKKernel,
 )
 from volumential.dmk.ops import (
-    DMKExecutorCache,
     box_dmk_apply_laplacian_tail,
     box_dmk_csr_sog,
     box_dmk_directional_sog,
@@ -74,7 +73,6 @@ __all__ = [
     "BoxDMKLocalEvaluator",
     "DMKBoxTreeSolver",
     "DMKComparisonResult",
-    "DMKExecutorCache",
     "DMKKernel",
     "DMKLevelSpec",
     "DMKPlanSpec",
