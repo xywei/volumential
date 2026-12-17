@@ -1113,7 +1113,10 @@ def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cac
             raise RuntimeError("stop-before-alloc")
 
     app, backend = get_opencl_fft_app(
-        wrangler._actx, (10, 4096), np.dtype(np.complex128), False
+        wrangler._actx,
+        shape=(10, 4096),
+        dtype=np.dtype(np.complex128),
+        inverse=False,
     )
 
     def _recording_app(queue, *, y, wait_for=None):
@@ -1130,7 +1133,7 @@ def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cac
     assert type(int32_shaped.shape[0]) is np.int32
 
     orig_opencl_fft_app = tind.opencl_fft_app
-    tind.opencl_fft_app = lambda _sh, _dt, _inv: (_recording_app, backend)
+    tind.opencl_fft_app = lambda *_args, **_kwargs: (_recording_app, backend)
     try:
         with pytest.raises(RuntimeError, match="stop-before-alloc"):
             wrangler.run_opencl_fft(
