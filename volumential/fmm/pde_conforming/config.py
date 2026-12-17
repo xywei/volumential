@@ -40,12 +40,14 @@ class PDEConformingConfig:
     :arg reuse_encoded_src: If ``True`` (default), reuse the Chebyshev modes
         computed in ``form_multipoles`` during ``eval_direct`` within a single
         driver-owned FMM pass.
-    :arg verify_reuse_encoded_src: If ``True``, run a device-to-host check in
-        ``eval_direct`` confirming ``src_weights == src_func * w`` before
-        reusing cached Chebyshev modes (default ``False`` to avoid blocking
-        host synchronizations on the hot path).
     :arg transform: Loopty OpenCL schedule target: ``"auto"``, ``"cpu"``, or
         ``"gpu"``.
+    :arg verify_reuse_encoded_src: If ``True`` (default), verify that
+        ``src_weights == src_func * w`` before reusing P2M's cached Chebyshev
+        modes in ``eval_direct`` when canonical weights are not guaranteed by
+        the caller. Set to ``False`` (or pass ``canonical_src_weights=True`` to
+        :func:`~volumential.fmm.driver.drive_volume_fmm`) to skip this check on
+        the hot path.
     """
 
     enabled: bool = True
@@ -54,8 +56,8 @@ class PDEConformingConfig:
     harm_deg: int | None = None
     truncate_l2p: bool = False
     reuse_encoded_src: bool = True
-    verify_reuse_encoded_src: bool = False
     transform: str = "auto"
+    verify_reuse_encoded_src: bool = True
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""

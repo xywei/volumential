@@ -1899,12 +1899,22 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             and self._cached_src_w0_dev is not None
         )
         f_dev = mode_coefs.with_queue(queue)
-        if can_reuse_cached and self.config.verify_reuse_encoded_src:
+        if (
+            can_reuse_cached
+            and self.config.verify_reuse_encoded_src
+            and not getattr(w, "_pde_canonical_src_weights", False)
+        ):
             assert self._cached_src_w0_dev is not None
             f_p2m_dev = self._cached_src_w0_dev * self._inv_w_tree_dev
             f_masked_dev = f_dev * self._active_src_mask_dev
-            diff_max = float(cla.max(abs(f_p2m_dev - f_masked_dev), queue=queue).get())
-            ref_max = float(cla.max(abs(f_masked_dev), queue=queue).get())
+            diff_dev = abs(f_p2m_dev - f_masked_dev)
+            del f_p2m_dev
+            diff_max = float(cla.max(diff_dev, queue=queue).get())
+            del diff_dev
+            ref_dev = abs(f_masked_dev)
+            del f_masked_dev
+            ref_max = float(cla.max(ref_dev, queue=queue).get())
+            del ref_dev
             can_reuse_cached = diff_max <= (1e-12 * max(ref_max, 1.0) + 1e-13)
 
         if can_reuse_cached:
@@ -2715,7 +2725,11 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             and self._cached_src_act is not None
             and self._cached_src_raw is not None
         )
-        if can_reuse_cached and self.config.verify_reuse_encoded_src:
+        if (
+            can_reuse_cached
+            and self.config.verify_reuse_encoded_src
+            and not getattr(w, "_pde_canonical_src_weights", False)
+        ):
             if self._cached_p2m_f_host is None:
                 can_reuse_cached = False
             else:

@@ -37,7 +37,11 @@ import pyopencl.array as cla
 import pyopencl.tools as cl_tools
 from modepy import LegendreGaussQuadrature
 
-from volumential._runtime.device import attach_event, to_host
+from volumential._runtime.device import (
+    attach_event,
+    ensure_contiguous_device,
+    to_host,
+)
 from volumential._runtime.tensor_ops import (
     gather_boxes,
     gather_leaf_particles,
@@ -340,8 +344,9 @@ def _build_leaf_gather_indices(
     )
     q_range = np.arange(n_q, dtype=np.int64)[None, :]
 
-    # Chunk across leaves so temporary host memory stays bounded at 100M+ DOFs.
-    chunk_size = max(1, min(n_leaves, 65536))
+    # Bound temporary host memory of diffs (nc, n_q, q_order) to ~64 MiB.
+    bytes_per_leaf = max(1, n_q * q_order * 8)
+    chunk_size = max(1, min(n_leaves, (64 * 1024 * 1024) // bytes_per_leaf))
     for c0 in range(0, n_leaves, chunk_size):
         c1 = min(n_leaves, c0 + chunk_size)
         nc = c1 - c0
@@ -1369,9 +1374,7 @@ class DMKBoxTreeSolver:
     ) -> tuple[cla.Array, cl.Event]:
         """Permute ``(n_ch, n_pts)`` device array along axis 1 completely on device."""
         queue = self.queue
-        arr = src_dev
-        if not arr.flags.c_contiguous:
-            arr = arr.copy(queue=queue)
+        arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
         if np.dtype(arr.dtype) != out_dtype:
             arr = arr.with_queue(queue).astype(out_dtype, queue=queue)
         n_ch, n_pts = int(arr.shape[0]), int(arr.shape[1])
@@ -1804,10 +1807,9 @@ class DMKBoxTreeSolver:
         bytes_per_box = (
             max(self.n_in, self.n_out) * n_k * self.complex_dtype.itemsize
         )
-        # Concurrent PW tensors during directional translation:
-        # 3 in 3D (src_pw + 2 trimmed interior tensors, lazy out_arr),
-        # 2 in 2D (src_pw + 1 trimmed interior tensor, lazy out_arr).
-        n_pw_tensors = 3 if self.dim == 3 else 2
+        # Peak concurrent PW tensors during directional translation:
+        # 3 in both 2D and 3D (caller-held src_pw + 2 interior tensors).
+        n_pw_tensors = 3
         total_pw_bytes = n_pw_tensors * lp_plan.n_active * bytes_per_box
         slabs: tuple[_PWSlabPlan, ...] | None = None
         csr_chunks: tuple[_PWCSRChunkPlan, ...] | None = None
@@ -2085,14 +2087,11 @@ class DMKBoxTreeSolver:
                     f"charges shape {q_arr_in.shape} != {(self.n_in, self.n_pts)}"
                 )
             if in_tree_order:
-                if np.dtype(q_arr_in.dtype) == target_in_dtype:
-                    charges_tree_dev = (
-                        q_arr_in
-                        if q_arr_in.flags.c_contiguous
-                        else q_arr_in.copy(queue=queue)
-                    )
+                arr_c = ensure_contiguous_device(queue, q_arr_in)
+                if np.dtype(arr_c.dtype) == target_in_dtype:
+                    charges_tree_dev = arr_c
                 else:
-                    charges_tree_dev = q_arr_in.with_queue(queue).astype(
+                    charges_tree_dev = arr_c.with_queue(queue).astype(
                         target_in_dtype, queue=queue
                     )
             elif self.n_pts < (1 << 31):
@@ -2129,11 +2128,7 @@ class DMKBoxTreeSolver:
                 if q_weights.size != self.n_pts:
                     raise ValueError(f"q_weights size {q_weights.size} != {self.n_pts}")
                 if in_tree_order:
-                    w_arr = (
-                        q_weights
-                        if q_weights.flags.c_contiguous
-                        else q_weights.copy(queue=queue)
-                    )
+                    w_arr = ensure_contiguous_device(queue, q_weights)
                     if np.dtype(w_arr.dtype) != self.real_dtype:
                         w_arr = w_arr.with_queue(queue).astype(
                             self.real_dtype, queue=queue
@@ -2144,8 +2139,9 @@ class DMKBoxTreeSolver:
                         else w_arr.reshape(self.n_pts)
                     )
                 elif self.n_pts < (1 << 31):
+                    w_c = ensure_contiguous_device(queue, q_weights)
                     w_perm, _ = self._permute_channels_device(
-                        q_weights.reshape(1, self.n_pts),
+                        w_c.reshape(1, self.n_pts),
                         self._get_user_source_ids_dev(),
                         out_dtype=self.real_dtype,
                         transform=tf,
@@ -2382,7 +2378,7 @@ class DMKBoxTreeSolver:
                     * int(math.prod(lp_plan.symbol_dev.shape[2:]))
                     * self.complex_dtype.itemsize
                 )
-                n_pw_tensors = 3 if self.dim == 3 else 2
+                n_pw_tensors = 3
                 level_heavy = (
                     n_pw_tensors * max_halo_n * pw_b
                 ) > self.max_workspace_bytes

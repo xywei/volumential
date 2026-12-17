@@ -1947,6 +1947,7 @@ def pw_directional_colleague_translate(
             queue, transform_kind, wg_size, n_inner, n_out_boxes, _launch_shift
         )
         cur = nxt
+        del _launch_shift
         events = [evt]
 
     # Allocate output lazily on the final axis so at most 2 intermediate buffers live at once
@@ -2361,6 +2362,14 @@ def box_dmk_sog_self(
             raise ValueError("out_leaf_dev must be C-contiguous")
         if out_leaf_dev.shape != f_arr.shape or np.dtype(out_leaf_dev.dtype) != val_dtype:
             raise ValueError("out_leaf_dev shape/dtype must match f_leaf_dev")
+        if (
+            arrays_overlap(out_leaf_dev, f_arr)
+            or arrays_overlap(out_leaf_dev, a0_arr)
+            or arrays_overlap(out_leaf_dev, cw_arr)
+        ):
+            raise ValueError(
+                "out_leaf_dev must not overlap f_leaf_dev, a0_dev, or c_weights_dev"
+            )
         out_arr = out_leaf_dev
     else:
         if accumulate:

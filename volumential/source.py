@@ -1641,7 +1641,13 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             src_funcs[0] if len(src_funcs) == 1 else obj_array_1d(src_funcs)
         )
 
-        raw = drive_volume_fmm(trav, wrangler, src_weights_arg, src_funcs_arg)
+        raw = drive_volume_fmm(
+            trav,
+            wrangler,
+            src_weights_arg,
+            src_funcs_arg,
+            canonical_src_weights=True,
+        )
         if isinstance(raw, np.ndarray) and raw.dtype == object:
             return [to_device(queue, p, contiguous=True) for p in raw]
         return [to_device(queue, raw, contiguous=True)]
@@ -1710,7 +1716,13 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         src_funcs_arg = (
             src_funcs[0] if len(src_funcs) == 1 else obj_array_1d(src_funcs)
         )
-        raw = drive_volume_fmm(trav, wrangler, src_weights_arg, src_funcs_arg)
+        raw = drive_volume_fmm(
+            trav,
+            wrangler,
+            src_weights_arg,
+            src_funcs_arg,
+            canonical_src_weights=True,
+        )
         if isinstance(raw, np.ndarray) and raw.dtype == object:
             return [to_device(queue, p, contiguous=True) for p in raw]
         return [to_device(queue, raw, contiguous=True)]
