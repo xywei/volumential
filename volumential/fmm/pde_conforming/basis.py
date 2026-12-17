@@ -110,13 +110,31 @@ def _add_deriv_axes(alpha: tuple[int, ...], *axes: int) -> tuple[int, ...]:
     return tuple(out)
 
 
+def _required_harm_deg(dim: int, q: int, pde_order: int) -> int | None:
+    """Return the smallest target degree known to keep 3D nodes at plain-table accuracy.
+
+    Only 3D second-order PDEs have a measured requirement, :math:`p = 3q - 5`
+    for ``q >= 3``. On the self box, the minimum-norm particular solution
+    :math:`u_p` of the full tensor Chebyshev modes has total degree up to
+    :math:`3(q - 1) + 2`, so the assembled List 1 remainder
+    :math:`u - u_p` carries smooth homogeneous-solution content up to about
+    that degree, which :math:`\\mathcal{H}_p` has to resolve at the nodes
+    (see ``doc/source/design-notes/pde-conforming-fmm.md``). Returns ``None``
+    where no requirement has been established.
+    """
+    if dim == 3 and pde_order == 2 and q >= 3:
+        return 3 * q - 5
+    return None
+
+
 def _default_harm_deg(dim: int, q: int, pde_order: int) -> int:
     """Return default conforming target degree :math:`p` for (*dim*, *q*, *pde_order*)."""
+    required = _required_harm_deg(dim, q, pde_order)
+    if required is not None:
+        return required
     if pde_order == 2:
         if q >= 4:
-            if dim == 2:
-                return (2 * q - 1) if q >= 6 else (2 * q - 3)
-            return q + 1
+            return (2 * q - 1) if q >= 6 else (2 * q - 3)
         if q == 3:
             return 3
         return 1
@@ -126,31 +144,70 @@ def _default_harm_deg(dim: int, q: int, pde_order: int) -> int:
     return max(q - 1, 1)
 
 
+_PROJECTOR_RANK_RTOL = 1e-12
+
+
 def _build_equilibrated_projector(
     V_H: np.ndarray, w_c_unit: np.ndarray, deg_H: int, q: int, dim: int
 ) -> np.ndarray:
-    """Compute column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``."""
+    """Compute the column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``.
+
+    ``V_H P_H`` is the :math:`W`-orthogonal projection of nodal values onto the
+    range of ``V_H`` (:math:`W` the Gauss--Legendre weights). The construction
+    is rank-revealing: from degree :math:`2q - 2` on (``q <= 6``; later for
+    larger ``q``) some homogeneous solutions vanish at every node of the
+    :math:`q^d` grid, so ``V_H`` loses rank there. Columns that are exactly zero
+    at the nodes, and singular directions of the column-equilibrated matrix
+    below ``_PROJECTOR_RANK_RTOL`` times the largest, are dropped; the nodal
+    projection is then unique and exact on everything the nodes can resolve.
+    Columns are not cut by norm otherwise: Sumpy's Taylor basis scales like
+    :math:`\\hat{x}^\\alpha / \\alpha!`, so genuine high-degree columns
+    are many orders of magnitude smaller than low-degree ones.
+    When ``V_H`` has full rank this is the plain left inverse,
+    ``P_H V_H = I``.
+    """
     n_tgt_H = V_H.shape[1]
     sw = np.sqrt(w_c_unit)
     V_H_w = V_H * sw[:, None]
     col_norms = np.linalg.norm(V_H_w, axis=0)
-    if float(np.min(col_norms)) <= 0.0:
-        raise ValueError(f"Basis H_{deg_H} has zero column on {q}^{dim} GL grid")
-    U_h, s_h, Vh_h = np.linalg.svd(V_H_w / col_norms[None, :], full_matrices=False)
-    if float(s_h[-1]) <= 1e-12 * float(s_h[0]):
-        raise ValueError(
-            f"PDE-conforming basis H_{deg_H} is rank-deficient on {q}^{dim} GL grid "
-            f"(cond={s_h[0] / max(s_h[-1], 1e-300):.2e}); reduce harm_deg."
+    live = col_norms > 1e-300
+    if not np.any(live):
+        raise ValueError(f"Basis H_{deg_H} vanishes on the {q}^{dim} GL grid")
+    col_sc = np.where(live, col_norms, 1.0)
+    V_eq = np.where(live[None, :], V_H_w / col_sc[None, :], 0.0)
+    U_h, s_h, Vh_h = np.linalg.svd(V_eq, full_matrices=False)
+    rank = int(np.sum(s_h > _PROJECTOR_RANK_RTOL * float(s_h[0])))
+    P_H = ((Vh_h[:rank].conj().T / s_h[None, :rank]) / col_sc[:, None]) @ (
+        U_h[:, :rank].conj().T * sw[None, :]
+    )
+    err_eq = np.inf
+    if rank == n_tgt_H:
+        err_eq = np.max(
+            np.abs((col_sc[:, None] * (P_H @ V_H - np.eye(n_tgt_H))) / col_sc[None, :])
         )
-    P_H = ((Vh_h.conj().T / s_h[None, :]) / col_norms[:, None]) @ (
-        U_h.conj().T * sw[None, :]
-    )
-    err_eq = np.max(
-        np.abs((col_norms[:, None] * (P_H @ V_H - np.eye(n_tgt_H))) / col_norms[None, :])
-    )
-    if err_eq >= 1e-11:
-        raise RuntimeError(f"P_H equilibrated residual too large: {err_eq:.2e}")
+    if not err_eq < 1e-11:
+        # Rank-deficient or ill-conditioned: only V_H P_H is ever used, so check
+        # that the nodal projection reproduces the range, column by column
+        # relative to each column's size; directions near the rank tolerance
+        # leave residuals of about that relative size.
+        err_eq = np.max(
+            np.abs((V_H @ (P_H @ V_H) - V_H) * sw[:, None]) / col_sc[None, :]
+        )
+        if not err_eq < 1e-8:
+            raise RuntimeError(f"P_H equilibrated residual too large: {err_eq:.2e}")
     return np.ascontiguousarray(P_H)
+
+
+def _node_projection_lebesgue(V_H: np.ndarray, P_H: np.ndarray) -> float:
+    """Return the max-norm Lebesgue constant of the nodal projection ``V_H P_H``.
+
+    For any nodal field :math:`r`,
+    :math:`\\|(I - V_H P_H) r\\|_\\infty \\le (1 + \\Lambda)
+    \\min_{h \\in \\mathcal{H}_p} \\|r - h\\|_\\infty` at the nodes, so
+    :math:`\\Lambda` bounds how much the compression can amplify the part of
+    the assembled remainder that :math:`\\mathcal{H}_p` cannot represent.
+    """
+    return float(np.max(np.sum(np.abs(V_H @ P_H), axis=1)))
 
 
 def _build_particular_solver_derivatives(
@@ -415,6 +472,43 @@ def _build_exact_oh_symmetric_particular_solver_cheb(
     return _build_particular_solver_derivatives(
         dim, modes_src, pts_unit, sigma_hat=0.0, deriv_alphas=[(0,) * dim]
     )[(0,) * dim]
+
+
+def _degree_priority_pivots(
+    M_norm: np.ndarray, order: list[int], k: int, tau: float = 0.5
+) -> list[int]:
+    """Choose *k* pivot rows of *M_norm* by pivoted Gram--Schmidt with degree priority.
+
+    At each step every candidate row in *order* is deflated against the pivots
+    chosen so far; among the rows whose residual norm is at least *tau* times
+    the largest, the first one in *order* (highest Chebyshev degree first) is
+    taken. ``tau = 1`` is column-pivoted QR on ``M_norm.T``; ``tau -> 0`` is the
+    greedy highest-degree choice, whose pivot blocks become ill-conditioned
+    (``||P_act||`` of order ``1e8`` at ``q = 10`` and ``1e16`` at ``q = 14``).
+    With ``tau = 1/2`` each pivot keeps at least half of the largest available
+    residual, so the pivot block stays well conditioned (``||P_act||`` of 4
+    at ``q = 10`` and 10 at ``q = 14``) while the muted set stays among the
+    high modes.
+    """
+    if not order:
+        return []
+    cand = np.asarray(order, dtype=np.int64)
+    R = np.array(M_norm[cand], dtype=np.result_type(M_norm.dtype, np.float64))
+    taken = np.zeros(len(cand), dtype=bool)
+    piv: list[int] = []
+    for _ in range(k):
+        nr = np.linalg.norm(R, axis=1)
+        nr[taken] = -1.0
+        mx = float(np.max(nr))
+        if mx <= 1e-10:
+            break
+        j = int(np.flatnonzero(nr >= tau * mx)[0])
+        taken[j] = True
+        piv.append(int(cand[j]))
+        v = R[j] / nr[j]
+        for _rep in range(2):
+            R -= np.outer(R @ v.conj(), v)
+    return piv
 
 
 def _strip_muted_bubbles_basis(
@@ -685,18 +779,11 @@ def _strip_muted_bubbles_basis(
         )
         col_sc = np.maximum(np.linalg.norm(M_sub, axis=0), 1e-30)
         M_norm = M_sub / col_sc[None, :]
-        piv_local: list[int] = []
-        row_basis: list[np.ndarray] = []
-        for r in sec_order:
-            row = M_norm[r].copy()
-            for qv in row_basis:
-                row -= np.vdot(qv, row) * qv
-            nrm = float(np.linalg.norm(row))
-            if nrm > 1e-6:
-                row_basis.append(row / nrm)
-                piv_local.append(r)
-                if len(piv_local) == k_p:
-                    break
+        piv_local = _degree_priority_pivots(
+            M_norm,
+            [r for r in sec_order if sum(modes_src[p_idx[r]]) >= min_deg],
+            k_p,
+        )
         if len(piv_local) != k_p:
             raise RuntimeError(
                 f"Failed to locate {k_p} linearly independent muted-bubble pivots"
@@ -732,8 +819,15 @@ def _strip_muted_bubbles_basis(
     P_act[np.arange(n_act), act_global] = 1.0
     P_act[:, piv_global] = -(M_mut[act_global, :] @ B)
 
-    if np.max(np.abs(R_act @ P_act + M_mut @ P_mut - np.eye(n_src))) >= 1e-10:
-        raise RuntimeError("Oblique muted-bubble projector identity check failed")
+    # The identity holds to rounding in the sizes of the operators it multiplies
+    # (an absolute 1e-10 failed at q = 10 although the relative residual was 2e-17).
+    resid = float(np.max(np.abs(R_act @ P_act + M_mut @ P_mut - np.eye(n_src))))
+    op_scale = max(1.0, float(np.max(np.abs(M_mut))) * float(np.max(np.abs(P_mut))))
+    if resid >= 1e-13 * n_src * op_scale:
+        raise RuntimeError(
+            "Oblique muted-bubble projector identity check failed "
+            f"(residual {resid:.2e}, operator scale {op_scale:.2e})"
+        )
     return (
         np.ascontiguousarray(P_act),
         np.ascontiguousarray(R_act),

@@ -29,10 +29,12 @@ class PDEConformingConfig:
         :math:`(-\\Delta)(-\\Delta + \\sigma)(\\Phi^4 w)`) via oblique
         high-degree pivots per :math:`2^d` parity sector.
     :arg harm_deg: Degree :math:`p` of Sumpy's ``LinearPDEConformingVolumeTaylor``
-        target space :math:`\\mathcal{H}_p`. Defaults to ``2 * q - 1`` (``q >= 6``)
-        or ``2 * q - 3`` (``q in (4, 5)``) in 2D, ``q + 1`` (``q >= 4``) in 3D,
-        ``3`` for ``q == 3``, and ``1`` for ``q == 2`` for second-order PDEs
-        (and the unaliased rank bound for fourth-order PDEs).
+        target space :math:`\\mathcal{H}_p`. For second-order PDEs it defaults
+        to ``3 * q - 5`` (``q >= 3``) in 3D, the degree that keeps the node
+        error at the plain tables' (a smaller explicit value is honoured with
+        a ``UserWarning``), and to ``2 * q - 1`` (``q >= 6``), ``2 * q - 3``
+        (``q in (4, 5)``) or ``3`` (``q == 3``) in 2D; ``1`` for ``q == 2``.
+        Fourth-order PDEs default to the unaliased rank bound.
     :arg truncate_l2p: If ``False`` (default), evaluate any local-expansion
         coefficients above :math:`\\mathcal{H}_p` on device via the octant-folded
         parity matvec for machine-exact L2P parity. If ``True``, fuse only the

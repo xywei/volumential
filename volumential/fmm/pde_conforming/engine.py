@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import logging
 import math
 from typing import Any
+import warnings
 
 import numpy as np
 from numpy.polynomial.chebyshev import chebvander
@@ -48,7 +49,9 @@ from volumential.fmm.pde_conforming.basis import (
     _fold_general_to_octant_matrix,
     _fold_modal_to_octant_matrix,
     _mode_parity,
+    _node_projection_lebesgue,
     _pack_parity_matrix,
+    _required_harm_deg,
     _strip_muted_bubbles_basis,
     select_chebyshev_mode_indices,
 )
@@ -82,6 +85,17 @@ from volumential.tables.list1 import (
 from volumential.tables.table import _table_data_fingerprint
 
 logger = logging.getLogger(__name__)
+
+#: Largest max-norm Lebesgue constant of the nodal projection onto H_p that the
+#: engine accepts. The compression error at the nodes is at most (1 + Lambda)
+#: times the best approximation of the assembled List 1 remainder in H_p; the
+#: 3D default degree gives Lambda of 3 to 13 for q = 4 to 10.
+_MAX_NODE_LEBESGUE = 100.0
+
+
+class _PDEConformingFallbackError(RuntimeError):
+    """Raised during engine setup when a computed accuracy check rejects the
+    compressed near field; the wrangler then runs the plain table path."""
 
 
 @dataclass
@@ -150,9 +164,33 @@ class BasePDEConformingEngine:
             cl_tools.ImmediateAllocator(wrangler.queue)
         )
         self._setup_done = False
+        self.fallback_reason: str | None = None
         self._pending_h_accum: list[cla.Array] | None = None
         self._cached_src_raw: cla.Array | None = None
         self._cached_src_act: cla.Array | None = None
+
+    def ensure_ready(self) -> bool:
+        """Run the engine setup once; return ``False`` if it fell back.
+
+        A ``_PDEConformingFallbackError`` raised by a computed accuracy check
+        during setup is recorded in ``fallback_reason`` and logged, and the
+        wrangler then evaluates the near field with the plain tables.
+        """
+        if self.fallback_reason is not None:
+            return False
+        if self._setup_done:
+            return True
+        try:
+            self._ensure_setup()
+        except _PDEConformingFallbackError as exc:
+            self.fallback_reason = str(exc)
+            logger.warning(
+                "PDE-conforming near field falls back to the plain List 1 "
+                "tables: %s",
+                exc,
+            )
+            return False
+        return True
 
     @staticmethod
     def _check_common_compatibility(
@@ -285,6 +323,23 @@ class BasePDEConformingEngine:
                             )
 
         return True, "ok", parsed_tgts
+
+    def _check_node_projection(
+        self, V_H: np.ndarray, P_H: np.ndarray, deg_H: int
+    ) -> None:
+        """Record rank and Lebesgue constant of ``V_H P_H``; reject an unstable one."""
+        lam = _node_projection_lebesgue(V_H, P_H)
+        # V_H P_H is a projection, so its trace is its rank.
+        rank = int(round(float(np.real(np.trace(V_H @ P_H)))))
+        self.node_lebesgue = max(float(getattr(self, "node_lebesgue", 0.0)), lam)
+        prev_rank = getattr(self, "harm_rank", None)
+        self.harm_rank = rank if prev_rank is None else min(int(prev_rank), rank)
+        if not lam <= _MAX_NODE_LEBESGUE:
+            raise _PDEConformingFallbackError(
+                f"nodal projection onto H_{deg_H} has Lebesgue constant "
+                f"{lam:.3g} > {_MAX_NODE_LEBESGUE:g} (rank {rank} of "
+                f"{V_H.shape[1]} on {V_H.shape[0]} nodes)"
+            )
 
     def _setup_common(
         self,
@@ -537,6 +592,16 @@ class BasePDEConformingEngine:
         # Build Sumpy's undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
         default_hd = _default_harm_deg(dim, q, ref0.pde_order)
         deg_H = default_hd if cfg.harm_deg is None else int(cfg.harm_deg)
+        required_hd = _required_harm_deg(dim, q, ref0.pde_order)
+        if required_hd is not None and deg_H < required_hd:
+            msg = (
+                f"PDE-conforming harm_deg={deg_H} is below the {dim}D accuracy "
+                f"rule 3*q - 5 = {required_hd} for quad_order={q}: the compressed "
+                "List 1 then truncates smooth remainder content and its node "
+                "error can exceed the plain tables' by orders of magnitude"
+            )
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            logger.warning(msg)
         loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
             base_knl, deg_H, use_rscale=True
         )
@@ -563,6 +628,7 @@ class BasePDEConformingEngine:
             P_H_base_unit = _build_equilibrated_projector(
                 V_H_base_unit, w_c_unit, deg_H, q, dim
             )
+            self._check_node_projection(V_H_base_unit, P_H_base_unit, deg_H)
             V_H_oct = _fold_modal_to_octant_matrix(V_H_base_unit, h_par, oct_meta)
             V_H_oct_unit_dev = _pack_parity_matrix(
                 queue, V_H_oct.astype(self.dtype), tol=0.0
@@ -574,6 +640,7 @@ class BasePDEConformingEngine:
                     loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, b_l, lv
                 )
                 P_lv = _build_equilibrated_projector(V_lv, w_c_unit, deg_H, q, dim)
+                self._check_node_projection(V_lv, P_lv, deg_H)
                 V_H_base_by_lev[lv] = V_lv
                 P_H_base_by_lev[lv] = P_lv
                 V_lv_oct = _fold_modal_to_octant_matrix(V_lv, h_par, oct_meta)
@@ -1749,8 +1816,20 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                     _mode_parity(mi) ^ pk.tgt_parity_flip
                                     for mi in loc_ids
                                 ]
+                                # M_rem is a difference of matrices much larger
+                                # than itself, so its parity holds to rounding in
+                                # their size, not in its own.
+                                op_scale = max(
+                                    float(np.max(np.abs(V_k_all))),
+                                    float(np.max(np.abs(V_lv @ D_k))),
+                                    1.0,
+                                )
+                                rem_scale = max(float(np.max(np.abs(M_rem))), 1.0)
                                 M_rem_oct = _fold_modal_to_octant_matrix(
-                                    M_rem, rem_par, oct_meta
+                                    M_rem,
+                                    rem_par,
+                                    oct_meta,
+                                    verify_tol=1e-9 * op_scale / rem_scale,
                                 )
                                 tail_oct_dev = _pack_parity_matrix(
                                     queue, M_rem_oct.astype(dtype), tol=0.0
