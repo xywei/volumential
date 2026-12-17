@@ -233,6 +233,95 @@ def test_fused_local_budget_and_wg_portability():
     assert code.count("__kernel") == 1 and "__local" in code
 
 
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_tensor_contract_nd_sequential_fallback_parity(
+    cl_ctx_queue, monkeypatch, accumulate
+):
+    """Verify sequential contract_axis fallback when fused schedule returns None."""
+    _, queue = cl_ctx_queue
+    rng = np.random.default_rng(2027)
+
+    # Force fused_tensor_contract_schedule -> None by zeroing the local-mem budget.
+    monkeypatch.setattr(
+        tensor_ops, "_local_mem_budget_bytes", lambda *_args, **_kwargs: 0
+    )
+    assert (
+        fused_tensor_contract_schedule(
+            3,
+            (9, 9, 9),
+            (13, 13, 7),
+            x_dtype=np.float64,
+            mat_dtype=np.complex128,
+            out_dtype=np.complex128,
+            accumulate=accumulate,
+            transform_kind="gpu",
+            cl_device=queue.device,
+        )
+        is None
+    )
+
+    sweep_calls = 0
+    orig_contract_axis = tensor_ops.contract_axis
+
+    def _counting_contract_axis(*args, **kwargs):
+        nonlocal sweep_calls
+        sweep_calls += 1
+        return orig_contract_axis(*args, **kwargs)
+
+    monkeypatch.setattr(tensor_ops, "contract_axis", _counting_contract_axis)
+
+    # Reverse-order 3D shape: s4_p2pw (9, 9, 9) f64 -> (13, 13, 7) c128
+    assert _choose_contract_order((9, 9, 9), (13, 13, 7)) == "rev"
+    x_p = rng.standard_normal((3, 9, 9, 9))
+    mats_p2pw = [
+        rng.standard_normal((m, 9)) + 1j * rng.standard_normal((m, 9))
+        for m in (13, 13, 7)
+    ]
+    ref_pw = np.einsum("pi,qj,rk,bijk->bpqr", *mats_p2pw, x_p)
+    init_pw = rng.standard_normal(ref_pw.shape) + 1j * rng.standard_normal(
+        ref_pw.shape
+    )
+    out_pw_dev = cla.to_device(queue, init_pw.copy()) if accumulate else None
+    got_pw, evt = tensor_contract_nd(
+        queue,
+        x_p,
+        mats_p2pw,
+        out_dev=out_pw_dev,
+        accumulate=accumulate,
+        transform="gpu",
+    )
+    evt.wait()
+    assert sweep_calls == 3, f"Expected 3 sequential sweeps, got {sweep_calls}"
+    exp_pw = init_pw + ref_pw if accumulate else ref_pw
+    rel_pw = np.linalg.norm(got_pw.get() - exp_pw) / np.linalg.norm(exp_pw)
+    assert rel_pw < 1e-13, f"rev fallback acc={accumulate} rel={rel_pw:.3e}"
+
+    # Forward-order 3D shape: s4_pw2p (13, 13, 7) c128 -> (9, 9, 9) f64
+    assert _choose_contract_order((13, 13, 7), (9, 9, 9)) == "fwd"
+    sweep_calls = 0
+    mats_pw2p = [
+        rng.standard_normal((9, m)) + 1j * rng.standard_normal((9, m))
+        for m in (13, 13, 7)
+    ]
+    ref_p = np.einsum("ip,jq,kr,bpqr->bijk", *mats_pw2p, ref_pw).real
+    init_p = rng.standard_normal(ref_p.shape)
+    out_p_dev = cla.to_device(queue, init_p.copy()) if accumulate else None
+    got_p, evt = tensor_contract_nd(
+        queue,
+        ref_pw,
+        mats_pw2p,
+        out_dev=out_p_dev,
+        out_dtype=np.float64,
+        accumulate=accumulate,
+        transform="gpu",
+    )
+    evt.wait()
+    assert sweep_calls == 3, f"Expected 3 sequential sweeps, got {sweep_calls}"
+    exp_p = init_p + ref_p if accumulate else ref_p
+    rel_p = np.linalg.norm(got_p.get() - exp_p) / np.linalg.norm(exp_p)
+    assert rel_p < 1e-13, f"fwd fallback acc={accumulate} rel={rel_p:.3e}"
+
+
 @pytest.mark.parametrize("transform", ["cpu", "gpu"])
 @pytest.mark.parametrize("accumulate", [False, True])
 def test_tensor_contract_nd_dmk_shapes_parity(cl_ctx_queue, transform, accumulate):
@@ -480,6 +569,63 @@ def test_native_int64_index_polymorphism_without_casts(cl_ctx_queue):
     )
     evt.wait()
     assert out_sog.shape == (2, 3, 3) and np.all(np.isfinite(out_sog.get()))
+
+
+def test_box_dmk_directional_sog_absent_neighbor_masks_nan_from_box0(cl_ctx_queue):
+    """Verify absent neighbors mapped to safe index 0 do not propagate NaN/Inf."""
+    _, queue = cl_ctx_queue
+    rng = np.random.default_rng(707)
+    gshape = (3, 3, 3)
+    q = 2
+    n_m = 2
+    n_leaves = int(np.prod(gshape))
+    f_clean = rng.standard_normal((n_leaves, q, q, q))
+    f_poison = f_clean.copy()
+    f_poison[0, 0, 0, 0] = np.nan
+    f_poison[0, 1, 1, 1] = np.inf
+
+    a0 = rng.standard_normal((n_m, q, q))
+    am = rng.standard_normal((n_m, q, q))
+    ap = rng.standard_normal((n_m, q, q))
+    cw = rng.uniform(0.2, 1.0, size=(n_m,))
+    coords = list(itertools.product(*[range(s) for s in gshape]))
+    c2i = {c: i for i, c in enumerate(coords)}
+    nm: list[np.ndarray] = []
+    np_: list[np.ndarray] = []
+    for ax in range(3):
+        a_m = np.full(n_leaves, -1, dtype=np.int32)
+        a_p = np.full(n_leaves, -1, dtype=np.int32)
+        for i, c in enumerate(coords):
+            cm = tuple(c[k] - (1 if k == ax else 0) for k in range(3))
+            cp = tuple(c[k] + (1 if k == ax else 0) for k in range(3))
+            if cm in c2i:
+                a_m[i] = c2i[cm]
+            if cp in c2i:
+                a_p[i] = c2i[cp]
+        nm.append(a_m)
+        np_.append(a_p)
+
+    # Corner box (2, 2, 2) = index 26 is at Chebyshev distance 2 from box 0
+    # and has absent + neighbors on all 3 axes (safe_idx == 0, has_plus == 0).
+    far_box = n_leaves - 1
+    assert all(np_[ax][far_box] == -1 for ax in range(3))
+
+    for transform in ("cpu", "gpu"):
+        ref, e_ref = box_dmk_directional_sog(
+            queue, f_clean, a0, am, ap, cw, nm, np_, transform=transform
+        )
+        got, e_got = box_dmk_directional_sog(
+            queue, f_poison, a0, am, ap, cw, nm, np_, transform=transform
+        )
+        e_ref.wait()
+        e_got.wait()
+        ref_far = ref.get()[far_box]
+        got_far = got.get()[far_box]
+        assert np.all(np.isfinite(got_far)), (
+            f"{transform}: NaN/Inf leaked from box 0 into box {far_box}"
+        )
+        rel = np.linalg.norm(got_far - ref_far) / np.linalg.norm(ref_far)
+        assert rel < 1e-13, f"{transform}: far box rel={rel:.3e}"
 
 
 def test_loopty_09_glue_deleted():

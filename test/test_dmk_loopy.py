@@ -437,19 +437,36 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
 
     ctx, queue = cl_ctx_queue
 
-    # 1. Loopty 0.9 Schedule.launch caches weakly per context automatically
+    def _extract_cores(handle):
+        if hasattr(handle, "_core"):
+            return (handle._core,)
+        return tuple(v._core for v in handle._cache.values())
+
+    # 1. Loopty 0.9 Schedule.launch caches weakly per context and reuses compiled core
     x = cla.zeros(queue, (2, 3, 4), dtype=np.float64)
     m = cla.zeros(queue, (5, 3), dtype=np.float64)
     _, e1 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu")
-    _, e2 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu")
     e1.wait()
-    e2.wait()
 
     sched_ca = contract_axis_schedule("cpu", 1, 1)
     assert ctx in _CONTEXT_CACHE
     assert ctx in sched_ca._launch_cache
+    ca_handles_1 = dict(sched_ca._launch_cache[ctx])
+    assert () in ca_handles_1
+    ca_cores_1 = {k: _extract_cores(h) for k, h in ca_handles_1.items()}
+    assert all(len(cs) > 0 for cs in ca_cores_1.values())
 
-    # 2. DMK ops Loopty kernels also share compiled binaries weakly via _CONTEXT_CACHE
+    _, e2 = contract_axis(queue, x, m, 2, 3, 5, 4, transform="cpu")
+    e2.wait()
+    assert set(sched_ca._launch_cache[ctx]) == set(ca_handles_1)
+    for k, handle in ca_handles_1.items():
+        cur_handle = sched_ca._launch_cache[ctx][k]
+        assert cur_handle is handle
+        cur_cores = _extract_cores(cur_handle)
+        assert len(cur_cores) == len(ca_cores_1[k])
+        assert all(c2 is c1 for c1, c2 in zip(ca_cores_1[k], cur_cores, strict=True))
+
+    # 2. DMK ops Loopty kernels also share compiled cores weakly via _CONTEXT_CACHE
     n_pw = 4
     src_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.complex128)
     sym_pw = cla.zeros(queue, (1, 1, n_pw, n_pw), dtype=np.float64)
@@ -467,6 +484,16 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
         shift_ids,
         transform="cpu",
     )
+    pe1.wait()
+
+    sched_pw = dmk_ops.pw_colleague_translate_schedule(2, "cpu", 1, 1)
+    assert ctx in sched_pw._launch_cache
+    assert ctx in _CONTEXT_CACHE
+    pw_handles_1 = dict(sched_pw._launch_cache[ctx])
+    assert () in pw_handles_1
+    pw_cores_1 = {k: _extract_cores(h) for k, h in pw_handles_1.items()}
+    assert any(len(cs) > 0 for cs in pw_cores_1.values())
+
     _, pe2 = pw_colleague_translate(
         queue,
         src_pw,
@@ -477,12 +504,14 @@ def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
         shift_ids,
         transform="cpu",
     )
-    pe1.wait()
     pe2.wait()
-
-    sched_pw = dmk_ops.pw_colleague_translate_schedule(2, "cpu", 1, 1)
-    assert ctx in sched_pw._launch_cache
-    assert ctx in _CONTEXT_CACHE
+    assert set(sched_pw._launch_cache[ctx]) == set(pw_handles_1)
+    for k, handle in pw_handles_1.items():
+        cur_handle = sched_pw._launch_cache[ctx][k]
+        assert cur_handle is handle
+        cur_cores = _extract_cores(cur_handle)
+        assert len(cur_cores) == len(pw_cores_1[k])
+        assert all(c2 is c1 for c1, c2 in zip(pw_cores_1[k], cur_cores, strict=True))
     gc.collect()
 
 

@@ -93,7 +93,9 @@ def test_sumpy_timing_future_events_markers_and_unprofiled():
 
 
 def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
-    import volumential.tables.list1 as list1_gemm
+    import loopty.compiled as loopty_compiled
+    from loopty import Schedule
+
     from volumential.tables.list1 import (
         GroupedOrbitMatrices,
         build_list1_loopy_plan,
@@ -147,16 +149,24 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
     coefs.add_event(dep_evt)
 
     seen_wait_sets: list[list[cl.Event]] = []
-    orig_launch = list1_gemm._launch_compiled
+    launch_calls: list[bool] = []
+    orig_launch = Schedule.launch
+    orig_dedup = loopty_compiled._dedup_events
 
-    def _spy_launch(compiled, *, queue, wait_for, **kwargs):
-        seen_wait_sets.append(list(wait_for or ()))
-        return orig_launch(compiled, queue=queue, wait_for=wait_for, **kwargs)
+    def _spy_launch(self, queue, *args, auto_events=True, **kwargs):
+        launch_calls.append(bool(auto_events))
+        return orig_launch(self, queue, *args, auto_events=auto_events, **kwargs)
+
+    def _spy_dedup(events):
+        deduped = orig_dedup(events)
+        seen_wait_sets.append(list(deduped))
+        return deduped
 
     def _forbid_finish(*args, **kwargs):
         raise AssertionError("execute_list1_loopy must not call queue.finish()")
 
-    monkeypatch.setattr(list1_gemm, "_launch_compiled", _spy_launch)
+    monkeypatch.setattr(Schedule, "launch", _spy_launch)
+    monkeypatch.setattr(loopty_compiled, "_dedup_events", _spy_dedup)
     monkeypatch.setattr(cl.CommandQueue, "finish", _forbid_finish)
     out, evt = execute_list1_loopy(
         wrangler=SimpleNamespace(queue=queue),
@@ -167,6 +177,7 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
         mode_coefs=coefs,
         out_pot=result,
     )
+    assert launch_calls and all(launch_calls)
     assert seen_wait_sets and dep_evt in seen_wait_sets[0]
     assert out is result and evt is not None and evt in result.events
     np.testing.assert_allclose(result.get(queue), np.arange(1.0, n_q + 1.0))

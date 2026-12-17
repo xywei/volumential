@@ -26,7 +26,8 @@ copying arrays back to host CPU BLAS, this module:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, field
 from functools import lru_cache
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -39,6 +40,7 @@ from lanky.prelude import Nat, Real
 from volumential._runtime.device import (
     _array_layout_cache_token,
     choose_gpu_2d_wg,
+    collect_events,
     resolve_transform_kind,
     to_host,
 )
@@ -533,6 +535,11 @@ class List1CanonicalCSRPlan:
     pair_mat_id_rows_dev: cla.Array | None = None  # (n_pairs,) int32
     pair_case_rows_dev: cla.Array | None = None  # (n_pairs,) int32
     pair_scale_rows_dev: cla.Array | None = None  # (n_pairs,) float64
+    _gpu_plan_cache: weakref.WeakKeyDictionary[Any, Any] = field(
+        default_factory=weakref.WeakKeyDictionary,
+        repr=False,
+        compare=False,
+    )
 
 
 def _unpack_arithmetic_canonical_matrices(
@@ -1029,6 +1036,9 @@ def _choose_list1_local_params(
     """Choose portable ``(n_q_cap, wg_size)`` respecting device limits."""
     dev = queue.device
     max_wg = int(dev.max_work_group_size)
+    wi_sizes = getattr(dev, "max_work_item_sizes", None)
+    if wi_sizes:
+        max_wg = min(max_wg, int(wi_sizes[0]))
     local_mem = int(dev.local_mem_size)
     if max_wg < 1 or local_mem < 1:
         return None
@@ -1159,16 +1169,12 @@ def _get_or_build_list1_gpu_plan(
     pair_case_rows: cla.Array,
     pair_scale_rows: cla.Array,
 ) -> List1CanonGPUPlan:
-    """Return a cached :class:`List1CanonGPUPlan`, building it lazily on first GPU run."""
-    key = (id(queue.context), id(plan))
-    if wrangler is not None:
-        cache = getattr(wrangler, "_list1_canon_gpu_plans", None)
-        if cache is None:
-            cache = {}
-            wrangler._list1_canon_gpu_plans = cache
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
+    """Return a plan-owned :class:`List1CanonGPUPlan`, built lazily per context."""
+    _ = wrangler
+    ctx = queue.context
+    cached = plan._gpu_plan_cache.get(ctx)
+    if cached is not None:
+        return cached
     gpu_plan = build_list1_canon_gpu_plan(
         queue,
         plan,
@@ -1178,8 +1184,7 @@ def _get_or_build_list1_gpu_plan(
         pair_case_rows,
         pair_scale_rows,
     )
-    if wrangler is not None:
-        cache[key] = gpu_plan
+    plan._gpu_plan_cache[ctx] = gpu_plan
     return gpu_plan
 
 
@@ -1231,7 +1236,15 @@ def execute_list1_loopy(
 ) -> tuple[Any, cl.Event]:
     """Execute List 1 near-field evaluation on device via ``loopty 0.9/0.10`` kernels."""
     if plan.n_tboxes == 0:
-        return out_pot, cl.enqueue_marker(queue)
+        marker_wait = collect_events(
+            None,
+            out_pot if isinstance(out_pot, cla.Array) else None,
+            mode_coefs if isinstance(mode_coefs, cla.Array) else None,
+        )
+        evt = cl.enqueue_marker(queue, wait_for=marker_wait or None)
+        if isinstance(out_pot, cla.Array):
+            out_pot.add_event(evt)
+        return out_pot, evt
 
     mode_coefs_dev = (
         mode_coefs
@@ -1495,7 +1508,10 @@ def execute_list1_loopy(
                 )
                 used_local = True
             except cl.LogicError as exc:
-                if exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
+                if exc.code in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
                     used_local = False
                 else:
                     raise
@@ -1606,7 +1622,11 @@ def execute_list1_loopy(
             accumulate=True,
         )
 
-    evt = last_evt if last_evt is not None else cl.enqueue_marker(queue)
+    if last_evt is not None:
+        evt = last_evt
+    else:
+        marker_wait = collect_events(None, out_pot_dev, mode_coefs_dev)
+        evt = cl.enqueue_marker(queue, wait_for=marker_wait or None)
     if out_is_dev:
         if evt not in out_pot_dev.events:
             out_pot_dev.add_event(evt)

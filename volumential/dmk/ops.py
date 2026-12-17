@@ -342,10 +342,16 @@ def box_dmk_sog_sweep_first_kernel(
                     for r in x_out.dom[m, bt, o, i]:
                         x_out[m, bt, o, i, r] = reduce_sum(
                             a0[m, i, p] * x_in[bt, o, p, r]
-                            + where(has_minus[bt] != 0, am[m, i, p], 0.0)
-                            * x_in[nbr_minus[bt], o, p, r]
-                            + where(has_plus[bt] != 0, ap[m, i, p], 0.0)
-                            * x_in[nbr_plus[bt], o, p, r]
+                            + where(
+                                has_minus[bt] != 0,
+                                am[m, i, p] * x_in[nbr_minus[bt], o, p, r],
+                                0.0,
+                            )
+                            + where(
+                                has_plus[bt] != 0,
+                                ap[m, i, p] * x_in[nbr_plus[bt], o, p, r],
+                                0.0,
+                            )
                             for p in a0.dom[m, i]
                         )
 
@@ -370,10 +376,16 @@ def box_dmk_sog_sweep_mid_kernel(
                     for r in x_out.dom[m, bt, o, i]:
                         x_out[m, bt, o, i, r] = reduce_sum(
                             a0[m, i, p] * x_in[m, bt, o, p, r]
-                            + where(has_minus[bt] != 0, am[m, i, p], 0.0)
-                            * x_in[m, nbr_minus[bt], o, p, r]
-                            + where(has_plus[bt] != 0, ap[m, i, p], 0.0)
-                            * x_in[m, nbr_plus[bt], o, p, r]
+                            + where(
+                                has_minus[bt] != 0,
+                                am[m, i, p] * x_in[m, nbr_minus[bt], o, p, r],
+                                0.0,
+                            )
+                            + where(
+                                has_plus[bt] != 0,
+                                ap[m, i, p] * x_in[m, nbr_plus[bt], o, p, r],
+                                0.0,
+                            )
                             for p in a0.dom[m, i]
                         )
 
@@ -401,10 +413,16 @@ def box_dmk_sog_reduce_kernel(
                     c_weights[m]
                     * (
                         a0[m, i, p] * x_in[m, bt, o, p]
-                        + where(has_minus[bt] != 0, am[m, i, p], 0.0)
-                        * x_in[m, nbr_minus[bt], o, p]
-                        + where(has_plus[bt] != 0, ap[m, i, p], 0.0)
-                        * x_in[m, nbr_plus[bt], o, p]
+                        + where(
+                            has_minus[bt] != 0,
+                            am[m, i, p] * x_in[m, nbr_minus[bt], o, p],
+                            0.0,
+                        )
+                        + where(
+                            has_plus[bt] != 0,
+                            ap[m, i, p] * x_in[m, nbr_plus[bt], o, p],
+                            0.0,
+                        )
                     )
                     for m in c_weights.dom
                     for p in a0.dom[m, i]
@@ -1168,6 +1186,9 @@ def _prepare_directional_neighbors(
             s_arr = ensure_contiguous_device(queue, nbr_seq[ax], wait_for=wait_for)
             h_arr = ensure_contiguous_device(queue, has_seq[ax], wait_for=wait_for)
             if np.dtype(h_arr.dtype) != np.int32:
+                deps = collect_events(wait_for, h_arr)
+                if deps:
+                    cl.enqueue_barrier(queue, wait_for=deps)
                 h_arr = h_arr.with_queue(queue).astype(np.int32, queue=queue)
             if s_arr.shape != (n_boxes_val,) or h_arr.shape != (n_boxes_val,):
                 raise ValueError(

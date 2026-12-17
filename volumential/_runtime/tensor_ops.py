@@ -1632,6 +1632,10 @@ def tensor_contract_nd(
             order=order,
         )
         if sched is not None:
+            if any(np.dtype(m.dtype) != tf_dtype for m in mats):
+                cast_deps = collect_events(wait_for, *mats)
+                if cast_deps:
+                    cl.enqueue_barrier(queue, wait_for=cast_deps)
             mats_cast = [
                 m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
                 for m in mats

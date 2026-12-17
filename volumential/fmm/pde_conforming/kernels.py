@@ -50,6 +50,7 @@ from loopty import (
 
 from volumential._runtime.device import (
     choose_gpu_2d_wg,
+    collect_events,
     resolve_transform_kind,
 )
 from volumential.fmm.pde_conforming.basis import (
@@ -581,6 +582,9 @@ def _choose_local_list1_params(
     """Choose portable ``(n_src_cap, n_tgt_cap, wg_size)`` respecting device limits."""
     dev = queue.device
     max_wg = int(dev.max_work_group_size)
+    wi_sizes = getattr(dev, "max_work_item_sizes", None)
+    if wi_sizes:
+        max_wg = min(max_wg, int(wi_sizes[0]))
     local_mem = int(dev.local_mem_size)
     if max_wg < 1 or local_mem < 1:
         return None
@@ -693,43 +697,37 @@ def build_pde_list1_gpu_plan(
     return PDEList1GPUPlan(buckets=tuple(buckets), has_empty_boxes=has_empty)
 
 
-def _get_or_build_gpu_plan(
-    owner: Any | None,
+def _build_gpu_plan_from_dev(
     queue: cl.CommandQueue,
     csr_starts_dev: cla.Array,
     sbox_vals: cla.Array,
     cid_vals: cla.Array,
     scale_vals: cla.Array,
     n_pairs: int,
+    wait_for: Sequence[cl.Event] | None = None,
 ) -> PDEList1GPUPlan:
-    """Return a cached :class:`PDEList1GPUPlan`, building it lazily on first GPU use."""
-    cache_key = (
-        id(queue.context),
-        int(csr_starts_dev.data.int_ptr),
-        int(sbox_vals.data.int_ptr),
-        int(cid_vals.data.int_ptr),
-        int(scale_vals.data.int_ptr),
-        int(n_pairs),
-    )
-    if owner is not None:
-        cache = getattr(owner, "_pde_list1_gpu_plans", None)
-        if cache is None:
-            cache = {}
-            owner._pde_list1_gpu_plans = cache
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return cached
+    """Build a fresh :class:`PDEList1GPUPlan` from device CSR buffers.
 
-    plan = build_pde_list1_gpu_plan(
-        queue,
-        csr_starts_dev.get(queue=queue),
-        sbox_vals.get(queue=queue),
-        cid_vals.get(queue=queue),
-        scale_vals.get(queue=queue),
+    Waits for *wait_for* and pending CSR array events before reading back to
+    host, and handles zero-size pair buffers without dereferencing ``.data``.
+    """
+    deps = collect_events(wait_for, csr_starts_dev, sbox_vals, cid_vals, scale_vals)
+    if deps:
+        cl.wait_for_events(deps)
+    starts_h = (
+        np.empty(0, dtype=np.int32)
+        if int(csr_starts_dev.size) == 0
+        else csr_starts_dev.get(queue=queue)
     )
-    if owner is not None:
-        cache[cache_key] = plan
-    return plan
+    if int(n_pairs) == 0 or int(sbox_vals.size) == 0:
+        sbox_h = np.empty(0, dtype=np.int32)
+        cid_h = np.empty(0, dtype=np.int32)
+        scale_h = np.empty(0, dtype=scale_vals.dtype)
+    else:
+        sbox_h = sbox_vals.get(queue=queue)
+        cid_h = cid_vals.get(queue=queue)
+        scale_h = scale_vals.get(queue=queue)
+    return build_pde_list1_gpu_plan(queue, starts_h, sbox_h, cid_h, scale_h)
 
 
 # }}}
@@ -780,7 +778,8 @@ def run_extract_modes(
     """Launch ``pde_extract_modes`` on *queue*."""
     _ = owner
     if out_dev.size == 0:
-        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+        deps = collect_events(wait_for, x_dev, mode_idx_dev, out_dev)
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
         out_dev.add_event(evt)
         return evt
     sched = _select_2d_schedule(
@@ -815,7 +814,10 @@ def run_box_disp_mass(
     """Launch ``pde_box_disp_mass`` on *queue*."""
     _ = owner
     if out_dev.size == 0:
-        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+        deps = collect_events(
+            wait_for, src_act_dev, disp_w_src_dev, box_scale_dev, out_dev
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
         out_dev.add_event(evt)
         return evt
     sched = _select_1d_schedule(pde_box_disp_mass_schedule, queue, transform)
@@ -853,7 +855,19 @@ def run_parity_matvec(
         raise ValueError("box_scale_dev with accumulate=True is not supported")
 
     if int(src_idx_dev.size) == 0 or pmat.n_out == 0:
-        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+        deps = collect_events(
+            wait_for,
+            x_dev,
+            pmat.mat_vals_dev,
+            pmat.row_starts_dev,
+            pmat.col_idx_dev,
+            src_idx_dev,
+            dst_idx_dev,
+            box_scale_dev,
+            out_scale_dev,
+            out_dev,
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
         out_dev.add_event(evt)
         return evt
 
@@ -932,7 +946,15 @@ def run_octant_butterfly_scatter(
     _ = owner
     n_boxes_val = int(y_oct_dev.shape[0])
     if n_boxes_val == 0 or oct_meta.n_q == 0:
-        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+        deps = collect_events(
+            wait_for,
+            y_oct_dev,
+            oct_meta.node_oct_idx_dev,
+            oct_meta.node_par_signs_dev,
+            tgt_gidx_dev,
+            pot_dev,
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
         pot_dev.add_event(evt)
         return evt
 
@@ -980,8 +1002,20 @@ def run_compressed_list1_csr(
     cooperative ``__local``-staged GPU kernel on GPUs (falling back to ragged
     CSR only if ``n_src + n_tgt`` exceeds half of ``device.local_mem_size``).
     """
+    _ = owner
     if u_H_dev.size == 0:
-        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+        deps = collect_events(
+            wait_for,
+            src_l2_dev,
+            T_cases_T_dev,
+            csr_starts_dev,
+            pair_sbox_dev,
+            pair_case_idx_dev,
+            pair_scale_dev,
+            box_disp_mass_dev,
+            u_H_dev,
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
         u_H_dev.add_event(evt)
         return evt
 
@@ -1011,55 +1045,71 @@ def run_compressed_list1_csr(
             int(u_H_dev.shape[1]),
             int(u_H_dev.dtype.itemsize),
         )
+        used_local = False
+        evt = None
         if local_params is not None:
             src_cap, tgt_cap, local_wg = local_params
             plan = (
                 gpu_plan
                 if gpu_plan is not None
-                else _get_or_build_gpu_plan(
-                    owner,
+                else _build_gpu_plan_from_dev(
                     queue,
                     csr_starts_dev,
                     sbox_vals,
                     cid_vals,
                     scale_vals,
                     n_pairs,
+                    wait_for=wait_for,
                 )
             )
-            cur_wait: Sequence[cl.Event] | None = wait_for
-            evt = None
-            if plan.has_empty_boxes or not plan.buckets:
-                evt = cl.enqueue_fill_buffer(
-                    queue,
-                    u_H_dev.data,
-                    np.uint8(0),
-                    0,
-                    int(u_H_dev.nbytes),
-                    wait_for=list(cur_wait) if cur_wait else None,
-                )
-                u_H_dev.add_event(evt)
-                cur_wait = [evt]
-            sched = pde_compressed_list1_local_gpu_schedule(
-                src_cap, tgt_cap, local_wg
-            )
-            for bucket in plan.buckets:
-                evt = sched.launch(
-                    queue,
-                    wait_for=cur_wait,
-                    checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
-                    auto_events=True,
-                    src_l2=src_l2_dev,
-                    T_cases_T=T_cases_T_dev,
-                    tbox_idx=bucket.tbox_idx_dev,
-                    pair_sbox=bucket.pair_sbox_dev,
-                    pair_case_idx=bucket.pair_case_idx_dev,
-                    pair_scale=bucket.pair_scale_dev,
-                    u_H=u_H_dev,
-                )
-                cur_wait = [evt]
-            if evt is None:
-                evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
-        else:
+            needs_zero = plan.has_empty_boxes or not plan.buckets
+            if not needs_zero or u_H_dev.flags.c_contiguous:
+                try:
+                    cur_wait: Sequence[cl.Event] | None = wait_for
+                    if needs_zero:
+                        fill_wait = collect_events(cur_wait, u_H_dev)
+                        evt = cl.enqueue_fill_buffer(
+                            queue,
+                            u_H_dev.base_data,
+                            np.uint8(0),
+                            int(getattr(u_H_dev, "offset", 0)),
+                            int(u_H_dev.nbytes),
+                            wait_for=fill_wait or None,
+                        )
+                        u_H_dev.add_event(evt)
+                        cur_wait = [evt]
+                    sched = pde_compressed_list1_local_gpu_schedule(
+                        src_cap, tgt_cap, local_wg
+                    )
+                    for bucket in plan.buckets:
+                        evt = sched.launch(
+                            queue,
+                            wait_for=cur_wait,
+                            checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
+                            auto_events=True,
+                            src_l2=src_l2_dev,
+                            T_cases_T=T_cases_T_dev,
+                            tbox_idx=bucket.tbox_idx_dev,
+                            pair_sbox=bucket.pair_sbox_dev,
+                            pair_case_idx=bucket.pair_case_idx_dev,
+                            pair_scale=bucket.pair_scale_dev,
+                            u_H=u_H_dev,
+                        )
+                        cur_wait = [evt]
+                    if evt is None:
+                        deps = collect_events(cur_wait, u_H_dev)
+                        evt = cl.enqueue_marker(queue, wait_for=deps or None)
+                        u_H_dev.add_event(evt)
+                    used_local = True
+                except cl.LogicError as exc:
+                    if exc.code in (
+                        cl.status_code.INVALID_WORK_GROUP_SIZE,
+                        cl.status_code.INVALID_WORK_ITEM_SIZE,
+                    ):
+                        used_local = False
+                    else:
+                        raise
+        if not used_local:
             in_wg, out_wg = choose_gpu_2d_wg(
                 queue, wg, int(u_H_dev.shape[1]), int(u_H_dev.shape[0])
             )
@@ -1110,7 +1160,10 @@ def run_direct_add_l2p(
     """Launch ``pde_direct_add_l2p`` on *queue* using zero-copy strided views."""
     _ = owner
     if int(tgt_pos_dev.size) == 0 or n_copy == 0:
-        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+        deps = collect_events(
+            wait_for, local_exps_dev, tgt_pos_dev, loc_idx_dev, h_scale_dev, u_H_dev
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
         u_H_dev.add_event(evt)
         return evt
 
@@ -1152,7 +1205,10 @@ def run_gather_scale_slice(
     """Launch ``pde_gather_scale_slice`` on *queue* using a zero-copy strided view."""
     _ = owner
     if int(loc_idx_dev.size) == 0 or n_slice == 0:
-        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+        deps = collect_events(
+            wait_for, local_exps_dev, loc_idx_dev, slice_scale_dev, slice_out_dev
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
         slice_out_dev.add_event(evt)
         return evt
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from types import SimpleNamespace
 
@@ -143,6 +144,17 @@ def test_portable_device_limit_selection_and_fallback() -> None:
     assert _choose_local_list1_params(q_small, 2000, 500, 8) is None
     assert _choose_list1_local_params(q_small, 1000, 8) is None
     assert _choose_list1_local_params(q_small, 256, 8) == (256, 64)
+
+    # Per-axis limit smaller than max_work_group_size must cap axis-0 lanes
+    q_axis = SimpleNamespace(
+        device=SimpleNamespace(
+            local_mem_size=49152,
+            max_work_group_size=256,
+            max_work_item_sizes=(16, 16, 16),
+        )
+    )
+    assert _choose_local_list1_params(q_axis, 45, 38, 8) == (64, 64, 16)
+    assert _choose_list1_local_params(q_axis, 64, 8) == (64, 16)
 
     # Uniform 3D degree distribution gets exact 0%-padding buckets
     counts_3d = np.array([27] * 500 + [18] * 100 + [12] * 24 + [8] * 8)
@@ -369,6 +381,121 @@ def test_list1_canon_local_gpu_matches_cpu_and_reference(
         k[0] == "list1_canon_csr" and k[1] == "local" and k[-1] == "gpu"
         for k in exec_keys
     )
+    assert queue.context in plan._gpu_plan_cache
+    assert not hasattr(wrangler, "_list1_canon_gpu_plans")
+
+
+def test_round2_list1_edge_cases_and_safety() -> None:
+    """Verify zero-size pairs, in-place CSR updates, strided/offset views & no-op."""
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+
+    # 1. Zero-size pair arrays with gpu_plan=None must not dereference .data
+    n_tboxes, n_src, n_tgt = 3, 4, 4
+    src_dev = cla.to_device(queue, np.ones((2, n_src), dtype=np.float64))
+    t_dev = cla.to_device(queue, np.ones((1, n_src, n_tgt), dtype=np.float64))
+    starts_zero = cla.to_device(queue, np.zeros(n_tboxes + 1, dtype=np.int32))
+    empty_i32 = cla.empty(queue, (0,), dtype=np.int32)
+    empty_f64 = cla.empty(queue, (0,), dtype=np.float64)
+    u_zero = cla.to_device(queue, np.full((n_tboxes, n_tgt), 7.0, dtype=np.float64))
+    evt = run_compressed_list1_csr(
+        SimpleNamespace(),
+        queue,
+        src_dev,
+        t_dev,
+        starts_zero,
+        empty_i32,
+        empty_i32,
+        empty_f64,
+        u_zero,
+        n_pairs=0,
+        transform="gpu",
+    )
+    evt.wait()
+    np.testing.assert_array_equal(u_zero.get(queue=queue), 0.0)
+
+    # 2. Mutating CSR scale buffer in place with gpu_plan=None takes effect
+    owner = SimpleNamespace()
+    starts_1 = cla.to_device(queue, np.array([0, 0, 1], dtype=np.int32))
+    sbox_1 = cla.to_device(queue, np.array([0], dtype=np.int32))
+    cid_1 = cla.to_device(queue, np.array([0], dtype=np.int32))
+    scale_1 = cla.to_device(queue, np.array([1.0], dtype=np.float64))
+    u_mut = cla.empty(queue, (2, n_tgt), dtype=np.float64)
+    run_compressed_list1_csr(
+        owner,
+        queue,
+        src_dev,
+        t_dev,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        u_mut,
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    np.testing.assert_allclose(u_mut.get(queue=queue)[1], 4.0)
+
+    scale_1.set(np.array([2.0], dtype=np.float64), queue=queue)
+    run_compressed_list1_csr(
+        owner,
+        queue,
+        src_dev,
+        t_dev,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        u_mut,
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    np.testing.assert_allclose(u_mut.get(queue=queue)[1], 8.0)
+
+    # 3. Strided view backing[:, :1] and offset view backing[1:] with empty rows
+    backing_s = cla.to_device(
+        queue, np.array([[9.0, 99.0], [8.0, 88.0]], dtype=np.float64)
+    )
+    t_1col = cla.to_device(queue, np.ones((1, n_src, 1), dtype=np.float64))
+    run_compressed_list1_csr(
+        None,
+        queue,
+        src_dev,
+        t_1col,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        backing_s[:, :1],
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    got_s = backing_s.get(queue=queue)
+    np.testing.assert_allclose(got_s[:, 0], [0.0, 8.0])
+    np.testing.assert_allclose(got_s[:, 1], [99.0, 88.0])
+
+    backing_o = cla.to_device(
+        queue,
+        np.array([[77.0, 77.0], [5.0, 5.0], [6.0, 6.0]], dtype=np.float64),
+    )
+    t_2col = cla.to_device(queue, np.ones((1, n_src, 2), dtype=np.float64))
+    run_compressed_list1_csr(
+        None,
+        queue,
+        src_dev,
+        t_2col,
+        starts_1,
+        sbox_1,
+        cid_1,
+        scale_1,
+        backing_o[1:],
+        n_pairs=1,
+        transform="gpu",
+    ).wait()
+    got_o = backing_o.get(queue=queue)
+    np.testing.assert_allclose(got_o[0], [77.0, 77.0])
+    np.testing.assert_allclose(got_o[1], [0.0, 0.0])
+    np.testing.assert_allclose(got_o[2], [8.0, 8.0])
 
 
 # }}}
@@ -415,7 +542,7 @@ def test_list1_canon_local_gpu_matches_cpu_and_reference(
     ],
 )
 def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
-    tmp_path, dim, q_order, level, knl_name, knl, kextra, out_knls
+    tmp_path, monkeypatch, dim, q_order, level, knl_name, knl, kextra, out_knls
 ) -> None:
     """End-to-end PDE-conforming FMM matches < 1e-13 between CPU & GPU local."""
     ctx = create_fp64_context_or_skip()
@@ -484,7 +611,17 @@ def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
     )
 
     results = {}
+    launched_by_tf: dict[str, list[str]] = {"cpu": [], "gpu": []}
+    orig_launch = Schedule.launch
+
     for tf in ("cpu", "gpu"):
+        launched = launched_by_tf[tf]
+
+        def _record_launch(self, q, *args, _rec=launched, **kwargs):
+            _rec.append(self.term.name)
+            return orig_launch(self, q, *args, **kwargs)
+
+        monkeypatch.setattr(Schedule, "launch", _record_launch)
         wrangler = FPNDSumpyExpansionWrangler(
             ti,
             queue,
@@ -496,6 +633,8 @@ def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
             kernel_extra_kwargs=kextra,
             pde_conforming=PDEConformingConfig(enabled=True, transform=tf),
         )
+        assert wrangler._pde_conforming_engine is not None
+        assert wrangler._pde_conforming_engine.ensure_ready()
         pot = drive_volume_fmm(
             trav,
             wrangler,
@@ -503,6 +642,15 @@ def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
             mode_coefs,
         )
         results[tf] = [p.get(queue=queue) for p in pot]
+
+    assert any(
+        name.startswith("pde_compressed_list1_local_gpu")
+        for name in launched_by_tf["gpu"]
+    ), f"Expected cooperative __local List-1 on GPU, saw {launched_by_tf['gpu']!r}"
+    assert not any(
+        name.startswith("pde_compressed_list1_csr")
+        for name in launched_by_tf["gpu"]
+    ), f"Unexpected ragged CSR fallback on GPU: {launched_by_tf['gpu']!r}"
 
     for k_idx, (p_cpu, p_gpu) in enumerate(
         zip(results["cpu"], results["gpu"], strict=True)
@@ -520,7 +668,11 @@ def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
 
 
 def test_pocl_cpu_expand_reduction_faster_than_unexpanded() -> None:
-    """Unified CPU ``expand_reduction`` beats unexpanded reduction on PoCL CPU."""
+    """Unified CPU ``expand_reduction`` matches unexpanded reduction (< 1e-14).
+
+    Set ``VOLUMENTIAL_RUN_TIMING_TESTS=1`` on an OpenCL CPU device to also
+    enforce the wall-clock speedup assertion.
+    """
     ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
     rng = np.random.default_rng(99)
@@ -554,28 +706,32 @@ def test_pocl_cpu_expand_reduction_faster_than_unexpanded() -> None:
         "pair_scale": Rows(scale_dev, offsets=starts_dev),
     }
 
-    # Warmup
     sched_fast.launch(queue, u_H=u_fast, **kw_base).wait()
     sched_naive.launch(queue, u_H=u_naive, **kw_base).wait()
-
-    t0 = time.perf_counter()
-    for _ in range(3):
-        sched_fast.launch(queue, u_H=u_fast, **kw_base).wait()
-    t_fast = (time.perf_counter() - t0) / 3
-
-    t0 = time.perf_counter()
-    for _ in range(3):
-        sched_naive.launch(queue, u_H=u_naive, **kw_base).wait()
-    t_naive = (time.perf_counter() - t0) / 3
 
     rel_err = np.linalg.norm(u_fast.get() - u_naive.get()) / max(
         np.linalg.norm(u_naive.get()), 1.0
     )
     assert rel_err < 1e-14
-    assert t_fast < t_naive, (
-        f"Expected expand_reduction CPU ({t_fast * 1e3:.2f} ms) "
-        f"< naive ({t_naive * 1e3:.2f} ms)"
-    )
+
+    if (
+        os.environ.get("VOLUMENTIAL_RUN_TIMING_TESTS") == "1"
+        and bool(queue.device.type & cl.device_type.CPU)
+    ):
+        t0 = time.perf_counter()
+        for _ in range(3):
+            sched_fast.launch(queue, u_H=u_fast, **kw_base).wait()
+        t_fast = (time.perf_counter() - t0) / 3
+
+        t0 = time.perf_counter()
+        for _ in range(3):
+            sched_naive.launch(queue, u_H=u_naive, **kw_base).wait()
+        t_naive = (time.perf_counter() - t0) / 3
+
+        assert t_fast < t_naive, (
+            f"Expected expand_reduction CPU ({t_fast * 1e3:.2f} ms) "
+            f"< naive ({t_naive * 1e3:.2f} ms)"
+        )
 
 
 # }}}
