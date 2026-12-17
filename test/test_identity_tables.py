@@ -271,6 +271,22 @@ def test_segment_closed_form_against_adaptive_quadrature():
     assert directions == {True, False}
 
 
+def test_segment_moments_at_a_subnormal_squared_distance():
+    # 2 / (lambda - 1) overflowed here before the logarithm was taken
+    channel = InverseDistanceChannel()
+    d2 = 1e-310
+    f, e = channel.segment_moments(np.array([d2]), np.array([0.0]), 4, 2)
+    assert e is not None
+    assert np.all(np.isfinite(f)) and np.all(np.isfinite(e))
+    a = math.asinh(1.0 / math.sqrt(d2))
+    want_f0 = 2.0 * a  # about 715.188
+    want_f2 = 1.5 * (math.sqrt(1.0 + d2) - d2 * a) - 0.5 * want_f0
+    want_e0 = math.sqrt(1.0 + d2) + d2 * a  # about 1
+    assert abs(f[0, 0] - want_f0) < 1e-14 * want_f0
+    assert abs(f[2, 0] - want_f2) < 1e-13 * want_f0
+    assert abs(e[0, 0] - want_e0) < 1e-14
+
+
 def test_face_recurrence_matches_semianalytic():
     n = 8
     rng = np.random.default_rng(7)

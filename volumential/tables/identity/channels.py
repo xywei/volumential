@@ -56,6 +56,10 @@ _Q_FORWARD_GROWTH_LIMIT = 1e3
 #: ``ceil(this / ln rho(lambda))``, for a relative truncation below ``1e-18``.
 _MILLER_HALF_LOG = 0.5 * math.log(1e18)
 
+#: Below this ``lambda - 1``, ``Q_0 = ln((lambda + 1) / (lambda - 1)) / 2`` is
+#: taken as a difference of logarithms (``2 / (lambda - 1)`` would overflow).
+_TINY_LAMBDA_OFFSET = 1e-300
+
 
 @runtime_checkable
 class HomogeneousChannel(Protocol):
@@ -453,8 +457,14 @@ def _segment_moments(
     lam_m1 = _lambda_minus_one(d2, eta, rp, rm)
     lam = lam_m1 + 1.0
     mu = eta / lam
-    with np.errstate(divide="ignore"):
-        q0 = 0.5 * np.log1p(2.0 / lam_m1)
+    with np.errstate(divide="ignore", over="ignore"):
+        # 2 / (lambda - 1) overflows where lambda - 1 is below about 1e-308;
+        # there the difference of logarithms is accurate (no cancellation)
+        q0 = 0.5 * np.where(
+            lam_m1 < _TINY_LAMBDA_OFFSET,
+            np.log(2.0 + lam_m1) - np.log(lam_m1),
+            np.log1p(2.0 / lam_m1),
+        )
     q = _legendre_q(lam, lam_m1, q0, n_moments, switch_n)
     p = legendre_values(mu, n_moments)
     f = 2.0 * p * q
