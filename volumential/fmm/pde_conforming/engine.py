@@ -415,11 +415,21 @@ class BasePDEConformingEngine:
         c_to_tbl = np.empty(n_q, dtype=np.int64)
         c_to_tbl[tbl_to_c] = np.arange(n_q, dtype=np.int64)
 
+        box_gidx_src = (
+            plan0.box_gather_idx_i32_dev
+            if plan0.box_gather_idx_i32_dev is not None
+            else plan0.box_gather_idx_dev
+        )
+        tgt_gidx_src = (
+            plan0.target_gather_idx_i32_dev
+            if plan0.target_gather_idx_i32_dev is not None
+            else plan0.target_gather_idx_dev
+        )
         box_gidx_c = np.ascontiguousarray(
-            plan0.box_gather_idx_dev.get(queue=queue)[:, c_to_tbl], dtype=np.int32
+            box_gidx_src.get(queue=queue)[:, c_to_tbl], dtype=np.int32
         )
         tgt_gidx_c = np.ascontiguousarray(
-            plan0.target_gather_idx_dev.get(queue=queue)[:, c_to_tbl], dtype=np.int32
+            tgt_gidx_src.get(queue=queue)[:, c_to_tbl], dtype=np.int32
         )
 
         grids = np.meshgrid(*([xi_1d] * dim), indexing="ij")
@@ -668,28 +678,46 @@ class BasePDEConformingEngine:
             n_orbits = int(orbit_data.canonical_matrices.shape[1])
 
             if plan.n_pairs > 0:
-                pair_tlev = pair_mat_host // n_orbits
+                pair_tlev = (pair_mat_host[: plan.n_pairs] // n_orbits).astype(
+                    np.int64, copy=False
+                )
+                pair_case_sub = pair_case_host[: plan.n_pairs].astype(
+                    np.int64, copy=False
+                )
                 if is_homogeneous:
-                    unique_keys: list[tuple[int, int, int]] = sorted({
-                        (int(tl), 0, int(c))
-                        for tl, c in zip(pair_tlev, pair_case_host, strict=True)
-                    })
-                    pair_tgt_lv = np.zeros(plan.n_pairs, dtype=np.int32)
+                    pair_tgt_lv = np.zeros(plan.n_pairs, dtype=np.int64)
                 else:
                     row_lens = np.diff(csr_starts_host)
-                    pair_tgt_lv = np.repeat(tbox_levels, row_lens)
-                    unique_keys = sorted({
-                        (int(tl), int(tlv), int(c))
-                        for tl, tlv, c in zip(
-                            pair_tlev, pair_tgt_lv, pair_case_host, strict=True
-                        )
-                    })
+                    pair_tgt_lv = np.repeat(tbox_levels, row_lens).astype(
+                        np.int64, copy=False
+                    )
+                c_span = max(int(pair_case_sub.max()) + 1, 1)
+                lv_span = max(int(pair_tgt_lv.max()) + 1, 1)
+                packed = (pair_tlev * lv_span + pair_tgt_lv) * c_span + pair_case_sub
+                max_key = int(packed.max())
+                if max_key < 1_000_000:
+                    present = np.bincount(packed, minlength=max_key + 1) > 0
+                    uniq_packed = np.flatnonzero(present)
+                    lut = np.empty(max_key + 1, dtype=np.int32)
+                    lut[uniq_packed] = np.arange(uniq_packed.size, dtype=np.int32)
+                    pair_comp_cid = np.ascontiguousarray(lut[packed], dtype=np.int32)
+                else:
+                    uniq_packed, inv = np.unique(packed, return_inverse=True)
+                    pair_comp_cid = np.ascontiguousarray(inv, dtype=np.int32)
+                u_c = uniq_packed % c_span
+                u_rem = uniq_packed // c_span
+                u_tlv = u_rem % lv_span
+                u_tl = u_rem // lv_span
+                unique_keys: list[tuple[int, int, int]] = [
+                    (int(tl), int(tlv), int(c))
+                    for tl, tlv, c in zip(
+                        u_tl.tolist(), u_tlv.tolist(), u_c.tolist(), strict=True
+                    )
+                ]
             else:
                 unique_keys = [(0, active_tgt_levels[0] if active_tgt_levels else 0, 0)]
-                pair_tlev = np.zeros(0, dtype=np.int32)
-                pair_tgt_lv = np.zeros(0, dtype=np.int32)
+                pair_comp_cid = np.zeros(0, dtype=np.int32)
 
-            key_to_cid = {k: i for i, k in enumerate(unique_keys)}
             n_comp_cases = len(unique_keys)
             T_cases = np.empty((n_comp_cases, n_tgt_H, n_src), dtype=self.dtype)
             self_cids = {
@@ -721,19 +749,6 @@ class BasePDEConformingEngine:
                 T_cases[idx_k] = (inv_scale_factor * (P_H_use @ M_on_src)).astype(
                     self.dtype, copy=False
                 )
-
-            if plan.n_pairs > 0:
-                pair_comp_cid = np.array(
-                    [
-                        key_to_cid[(int(tl), int(tlv), int(c))]
-                        for tl, tlv, c in zip(
-                            pair_tlev, pair_tgt_lv, pair_case_host, strict=True
-                        )
-                    ],
-                    dtype=np.int32,
-                )
-            else:
-                pair_comp_cid = np.zeros(0, dtype=np.int32)
 
             T_cases_T_dev = cla.to_device(
                 queue, np.ascontiguousarray(np.transpose(T_cases, (0, 2, 1)))
@@ -1884,12 +1899,22 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             and self._cached_src_w0_dev is not None
         )
         f_dev = mode_coefs.with_queue(queue)
-        if can_reuse_cached:
+        if (
+            can_reuse_cached
+            and self.config.verify_reuse_encoded_src
+            and not getattr(w, "_pde_canonical_src_weights", False)
+        ):
             assert self._cached_src_w0_dev is not None
             f_p2m_dev = self._cached_src_w0_dev * self._inv_w_tree_dev
             f_masked_dev = f_dev * self._active_src_mask_dev
-            diff_max = float(cla.max(abs(f_p2m_dev - f_masked_dev), queue=queue).get())
-            ref_max = float(cla.max(abs(f_masked_dev), queue=queue).get())
+            diff_dev = abs(f_p2m_dev - f_masked_dev)
+            del f_p2m_dev
+            diff_max = float(cla.max(diff_dev, queue=queue).get())
+            del diff_dev
+            ref_dev = abs(f_masked_dev)
+            del f_masked_dev
+            ref_max = float(cla.max(ref_dev, queue=queue).get())
+            del ref_dev
             can_reuse_cached = diff_max <= (1e-12 * max(ref_max, 1.0) + 1e-13)
 
         if can_reuse_cached:
@@ -2612,13 +2637,16 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             src_act_dev.add_event(evt)
             self._cached_src_raw = src_raw_dev
             self._cached_src_act = src_act_dev
-            if isinstance(src_w0_raw, cla.Array):
-                src_w0_host = src_w0_raw.get(queue=queue).astype(
-                    self.dtype, copy=False
-                )
+            if self.config.verify_reuse_encoded_src:
+                if isinstance(src_w0_raw, cla.Array):
+                    src_w0_host = src_w0_raw.get(queue=queue).astype(
+                        self.dtype, copy=False
+                    )
+                else:
+                    src_w0_host = np.asarray(src_w0_raw, dtype=self.dtype)
+                self._cached_p2m_f_host = src_w0_host * self._inv_w_tree_host
             else:
-                src_w0_host = np.asarray(src_w0_raw, dtype=self.dtype)
-            self._cached_p2m_f_host = src_w0_host * self._inv_w_tree_host
+                self._cached_p2m_f_host = None
         else:
             self._cached_src_raw = None
             self._cached_src_act = None
@@ -2696,24 +2724,33 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             and getattr(w, "_pde_driver_pass_active", False)
             and self._cached_src_act is not None
             and self._cached_src_raw is not None
-            and self._cached_p2m_f_host is not None
         )
-        if can_reuse_cached:
-            if isinstance(mode_coefs, cla.Array):
-                mode_coefs_host = mode_coefs.get(queue=queue).astype(
-                    self.dtype, copy=False
-                )
+        if (
+            can_reuse_cached
+            and self.config.verify_reuse_encoded_src
+            and not getattr(w, "_pde_canonical_src_weights", False)
+        ):
+            if self._cached_p2m_f_host is None:
+                can_reuse_cached = False
             else:
-                mode_coefs_host = np.asarray(mode_coefs, dtype=self.dtype)
-            active_mask = self._inv_w_tree_host != 0
-            can_reuse_cached = mode_coefs_host.shape == self._cached_p2m_f_host.shape and bool(
-                np.allclose(
-                    mode_coefs_host[active_mask],
-                    self._cached_p2m_f_host[active_mask],
-                    rtol=1e-12,
-                    atol=1e-13,
+                if isinstance(mode_coefs, cla.Array):
+                    mode_coefs_host = mode_coefs.get(queue=queue).astype(
+                        self.dtype, copy=False
+                    )
+                else:
+                    mode_coefs_host = np.asarray(mode_coefs, dtype=self.dtype)
+                active_mask = self._inv_w_tree_host != 0
+                can_reuse_cached = (
+                    mode_coefs_host.shape == self._cached_p2m_f_host.shape
+                    and bool(
+                        np.allclose(
+                            mode_coefs_host[active_mask],
+                            self._cached_p2m_f_host[active_mask],
+                            rtol=1e-12,
+                            atol=1e-13,
+                        )
+                    )
                 )
-            )
 
         if can_reuse_cached:
             assert self._cached_src_raw is not None

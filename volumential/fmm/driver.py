@@ -330,6 +330,7 @@ class ExpansionWranglerInterface:
         list1_only: bool,
         n_fields: int,
         check_finite: bool,
+        canonical_src_weights: bool = False,
     ) -> AbstractContextManager[None]:
         """Return a context manager scoping transient per-pass wrangler state."""
         return nullcontext()
@@ -789,6 +790,7 @@ def drive_volume_fmm(
     check_finite = bool(kwargs.get("check_finite", False)) or _env_flag_enabled(
         "VOLUMENTIAL_CHECK_FINITE"
     )
+    canonical_src_weights = bool(kwargs.get("canonical_src_weights", False))
     pass_ctx_fn = getattr(wrangler, "fmm_pass_context", None)
     pass_ctx = (
         pass_ctx_fn(
@@ -796,6 +798,7 @@ def drive_volume_fmm(
             list1_only=list1_only,
             n_fields=ns,
             check_finite=check_finite,
+            canonical_src_weights=canonical_src_weights,
         )
         if pass_ctx_fn is not None
         else nullcontext()

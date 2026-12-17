@@ -149,6 +149,7 @@ class _FPNDWranglerBase(
         list1_only: bool,
         n_fields: int,
         check_finite: bool,
+        canonical_src_weights: bool = False,
     ) -> Iterator[None]:
         """Manage transient PDE-conforming state across a single driver pass."""
         engine = self._pde_conforming_engine if self._pde_conforming_active() else None
@@ -160,11 +161,13 @@ class _FPNDWranglerBase(
         engine.clear_transient_state()
         self._pde_driver_pass_active = driver_pass_active
         self._pde_defer_list1_decode = driver_pass_active and not check_finite
+        self._pde_canonical_src_weights = driver_pass_active and canonical_src_weights
         try:
             yield
         finally:
             self._pde_driver_pass_active = False
             self._pde_defer_list1_decode = False
+            self._pde_canonical_src_weights = False
             engine.clear_transient_state()
 
 

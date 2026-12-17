@@ -50,6 +50,7 @@ polynomial box representations) directly on Volumential's
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -60,6 +61,7 @@ from scipy.special import gammainc
 import pyopencl as cl
 import pyopencl.array as cla
 
+from volumential._runtime.device import attach_event
 from volumential._runtime.tensor_ops import (
     gather_leaf_particles,
     scatter_add_leaf_particles,
@@ -73,6 +75,7 @@ from volumential.dmk.ops import (
     box_dmk_apply_laplacian_tail,
     box_dmk_csr_sog,
     box_dmk_directional_sog,
+    box_dmk_sog_self,
     split_neighbor_sentinels,
 )
 from volumential.dmk.solver import (
@@ -473,29 +476,31 @@ def _try_build_leaf_directional_neighbors(
     if np.max(np.abs((centers - origin[None, :]) - coords * b_leaf)) > 1e-4 * b_leaf:
         return None
     spans = np.max(coords, axis=0) + 1
-    if int(math.prod(int(s) for s in spans)) != n_leaves:
+    spans_tuple = tuple(int(s) for s in spans)
+    if int(math.prod(spans_tuple)) != n_leaves:
         return None
 
-    coord_to_leaf: dict[tuple[int, ...], int] = {}
-    for pos in range(n_leaves):
-        key = tuple(int(c) for c in coords[pos])
-        if key in coord_to_leaf:
-            return None
-        coord_to_leaf[key] = pos
+    strides = np.array(
+        [int(math.prod(spans_tuple[a + 1 :])) for a in range(dim)], dtype=np.int64
+    )
+    flat_keys = coords @ strides
+    grid_to_leaf = np.full(n_leaves, -1, dtype=np.int32)
+    grid_to_leaf[flat_keys] = np.arange(n_leaves, dtype=np.int32)
+    if np.any(grid_to_leaf < 0):
+        return None
 
     nbr_minus: list[np.ndarray] = []
     nbr_plus: list[np.ndarray] = []
     for ax in range(dim):
+        c_ax = coords[:, ax]
+        st = int(strides[ax])
+        sp = spans_tuple[ax]
+        has_m = c_ax > 0
+        has_p = c_ax + 1 < sp
         nm = np.full(n_leaves, -1, dtype=np.int32)
         np_ = np.full(n_leaves, -1, dtype=np.int32)
-        for pos in range(n_leaves):
-            c = coords[pos]
-            key_m = tuple(int(c[a]) - (1 if a == ax else 0) for a in range(dim))
-            key_p = tuple(int(c[a]) + (1 if a == ax else 0) for a in range(dim))
-            if key_m in coord_to_leaf:
-                nm[pos] = coord_to_leaf[key_m]
-            if key_p in coord_to_leaf:
-                np_[pos] = coord_to_leaf[key_p]
+        nm[has_m] = grid_to_leaf[flat_keys[has_m] - st]
+        np_[has_p] = grid_to_leaf[flat_keys[has_p] + st]
         nbr_minus.append(nm)
         nbr_plus.append(np_)
     return nbr_minus, nbr_plus
@@ -618,11 +623,12 @@ class BoxDMKLocalEvaluator:
 
     Notes
     -----
-    During ``__call__``, Gaussian batch workspace is capped at
-    ``min(128 MiB, solver.max_workspace_bytes)`` while the parent
-    :class:`~volumential.dmk.solver.DMKBoxTreeSolver` uses
-    ``max_workspace_bytes`` to bound leaf-streaming and plane-wave chunks.
+    During ``__call__``, Gaussian batch workspace respects
+    ``solver.max_workspace_bytes`` (the same portable device-scaled cap used
+    for leaf-streaming and plane-wave slab chunks).
     """
+
+    _accepts_bare_density: bool = True
 
     def __init__(
         self,
@@ -746,17 +752,42 @@ class BoxDMKLocalEvaluator:
             #   nbr_minus (c_s = c_t - b) => c_t - c_s = +b => shift index 2 (+1.0)
             #   self      (c_s = c_t)     => c_t - c_s =  0 => shift index 1 ( 0.0)
             #   nbr_plus  (c_s = c_t + b) => c_t - c_s = -b => shift index 0 (-1.0)
+            n_m_total = int(mats_host.shape[0])
+            if n_m_total > 0:
+                self_mask = (
+                    np.max(np.abs(mats_host[:, 2]), axis=(1, 2)) < 1e-16
+                ) & (np.max(np.abs(mats_host[:, 0]), axis=(1, 2)) < 1e-16)
+            else:
+                self_mask = np.zeros(0, dtype=bool)
+            self_ids = np.flatnonzero(self_mask)
+            nbr_ids = np.flatnonzero(~self_mask)
+            self._n_self_modes = int(self_ids.size)
+            self._n_nbr_modes = int(nbr_ids.size)
+            self._self_a0_dev = (
+                cla.to_device(
+                    queue, np.ascontiguousarray(mats_host[self_ids, 1], dtype=real_dtype)
+                )
+                if self._n_self_modes > 0
+                else None
+            )
+            self._self_c_weights_dev = (
+                cla.to_device(
+                    queue, np.ascontiguousarray(c_uni[self_ids], dtype=real_dtype)
+                )
+                if self._n_self_modes > 0
+                else None
+            )
             self._a0_dev = cla.to_device(
-                queue, np.ascontiguousarray(mats_host[:, 1], dtype=real_dtype)
+                queue, np.ascontiguousarray(mats_host[nbr_ids, 1], dtype=real_dtype)
             )
             self._am_dev = cla.to_device(
-                queue, np.ascontiguousarray(mats_host[:, 2], dtype=real_dtype)
+                queue, np.ascontiguousarray(mats_host[nbr_ids, 2], dtype=real_dtype)
             )
             self._ap_dev = cla.to_device(
-                queue, np.ascontiguousarray(mats_host[:, 0], dtype=real_dtype)
+                queue, np.ascontiguousarray(mats_host[nbr_ids, 0], dtype=real_dtype)
             )
             self._c_weights_dev = cla.to_device(
-                queue, np.ascontiguousarray(c_uni, dtype=real_dtype)
+                queue, np.ascontiguousarray(c_uni[nbr_ids], dtype=real_dtype)
             )
             nm_safe, nm_has = [], []
             for arr in nm_list:
@@ -825,13 +856,14 @@ class BoxDMKLocalEvaluator:
             )
             for lev in active_levels
         }
-        tail_gammas_dev = []
-        for order in range(n_tail + 1):
-            arr = np.array(
-                [tail_by_lev[int(lv)][order] for lv in leaf_levels.tolist()],
-                dtype=real_dtype,
-            )
-            tail_gammas_dev.append(cla.to_device(queue, np.ascontiguousarray(arr)))
+        max_lev_val = max(active_levels) if active_levels else 0
+        tail_lut = np.zeros((n_tail + 1, max_lev_val + 1), dtype=real_dtype)
+        for lev, vals in tail_by_lev.items():
+            tail_lut[:, lev] = vals.astype(real_dtype, copy=False)
+        tail_gammas_dev = [
+            cla.to_device(queue, np.ascontiguousarray(tail_lut[order, leaf_levels]))
+            for order in range(n_tail + 1)
+        ]
         self._tail_gammas_dev = tuple(tail_gammas_dev)
 
         # Precompute tree-order inverse canonical Gauss-Legendre weights so the
@@ -871,6 +903,9 @@ class BoxDMKLocalEvaluator:
         weighted_charges_dev: cla.Array,
         out_pot_dev: cla.Array,
         queue: cl.CommandQueue,
+        *,
+        is_bare_density: bool = False,
+        wait_for: Sequence[cl.Event] | None = None,
     ) -> cla.Array:
         """Evaluate the Box-DMK List 1 local residual and accumulate into *out_pot_dev*."""
         tf = (
@@ -879,11 +914,11 @@ class BoxDMKLocalEvaluator:
             else self.transform
         )
         alloc = getattr(solver, "_mem_pool", None)
-        max_batch = min(
-            128 << 20, int(getattr(solver, "max_workspace_bytes", 128 << 20))
-        )
+        max_batch = int(getattr(solver, "max_workspace_bytes", 256 << 20))
         q_shape = (self.q_order,) * self.dim
-        inv_w_tree_dev = self._get_inv_gl_weights_tree_dev(solver, queue)
+        inv_w_tree_dev = (
+            None if is_bare_density else self._get_inv_gl_weights_tree_dev(solver, queue)
+        )
         f_leaf_flat, evt = gather_leaf_particles(
             queue,
             weighted_charges_dev,
@@ -891,28 +926,47 @@ class BoxDMKLocalEvaluator:
             weights_dev=inv_w_tree_dev,
             transform=tf,
             cache_owner=self,
+            wait_for=wait_for,
             allocator=alloc,
         )
         f_leaf_nd = f_leaf_flat.reshape(self.n_leaves, *q_shape)
 
         if self.use_directional:
-            u_leaf_nd, evt = box_dmk_directional_sog(
-                queue,
-                f_leaf_nd,
-                self._a0_dev,
-                self._am_dev,
-                self._ap_dev,
-                self._c_weights_dev,
-                self._nbr_minus_dev,
-                self._nbr_plus_dev,
-                has_minus_dev=self._has_minus_dev,
-                has_plus_dev=self._has_plus_dev,
-                max_batch_bytes=max_batch,
-                transform=tf,
-                cache_owner=self,
-                wait_for=[evt],
-                allocator=alloc,
-            )
+            u_leaf_nd: cla.Array | None = None
+            if self._n_self_modes > 0:
+                assert self._self_a0_dev is not None
+                assert self._self_c_weights_dev is not None
+                u_leaf_nd, evt = box_dmk_sog_self(
+                    queue,
+                    f_leaf_nd,
+                    self._self_a0_dev,
+                    self._self_c_weights_dev,
+                    max_batch_bytes=max_batch,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+            if self._n_nbr_modes > 0 or u_leaf_nd is None:
+                u_leaf_nd, evt = box_dmk_directional_sog(
+                    queue,
+                    f_leaf_nd,
+                    self._a0_dev,
+                    self._am_dev,
+                    self._ap_dev,
+                    self._c_weights_dev,
+                    self._nbr_minus_dev,
+                    self._nbr_plus_dev,
+                    has_minus_dev=self._has_minus_dev,
+                    has_plus_dev=self._has_plus_dev,
+                    out_leaf_dev=u_leaf_nd,
+                    accumulate=(u_leaf_nd is not None),
+                    max_batch_bytes=max_batch,
+                    transform=tf,
+                    cache_owner=self,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
         else:
             u_leaf_nd, evt = box_dmk_csr_sog(
                 queue,
@@ -955,8 +1009,9 @@ class BoxDMKLocalEvaluator:
             cache_owner=self,
             wait_for=[evt],
         )
-        evt.wait()
         del u_leaf_nd
+        attach_event(out_pot_dev, evt)
+        self._last_event = evt
         return out_pot_dev
 
 
@@ -972,7 +1027,7 @@ def make_box_dmk_solver(
     n_proxy: int | None = None,
     transform: str = "auto",
     dtype: np.dtype | type = np.float64,
-    max_workspace_bytes: int = 256 << 20,
+    max_workspace_bytes: int | None = None,
 ) -> DMKBoxTreeSolver:
     """Create a table-free Box-DMK volume potential solver for Laplace or Yukawa.
 

@@ -207,6 +207,59 @@ def resolve_transform_kind(
     return "gpu", eff_wg
 
 
+def choose_gpu_2d_wg(
+    queue: cl.CommandQueue,
+    wg_size: int,
+    inner_extent: int,
+    outer_extent: int,
+) -> tuple[int, int]:
+    """Choose a portable ``(inner_wg, outer_wg)`` GPU work-group tile shape.
+
+    Buckets ``inner_wg`` to a power of two so the number of distinct compiled
+    Loopty schedules stays bounded (at most ``O(log2(wg_size))``), while
+    packing ``outer_wg`` lanes along the outer axis whenever ``inner_extent``
+    is smaller than ``wg_size`` so GPU warps/wavefronts stay saturated.
+
+    :arg queue: OpenCL command queue providing device work-item limits.
+    :arg wg_size: resolved 1D work-group target size from
+        :func:`resolve_transform_kind`.
+    :arg inner_extent: runtime extent of the innermost mapped work-item axis.
+    :arg outer_extent: runtime extent of the outer batch/box axis.
+    :returns: ``(inner_wg, outer_wg)`` respecting device work-group limits.
+    """
+    wg = max(1, int(wg_size))
+    inner = int(inner_extent)
+    outer = int(outer_extent)
+    if wg == 1 or inner <= 0 or outer <= 0:
+        return 1, 1
+
+    device = getattr(queue, "device", None)
+    max_wi0 = wg
+    max_wi1 = wg
+    if device is not None:
+        wi_sizes = getattr(device, "max_work_item_sizes", None)
+        if wi_sizes and len(wi_sizes) >= 1:
+            max_wi0 = min(wg, int(wi_sizes[0]))
+        max_wi1 = (
+            min(wg, int(wi_sizes[1])) if wi_sizes and len(wi_sizes) >= 2 else 1
+        )
+
+    if inner == 1:
+        # Map the outer axis onto local axis 0 (1D work-group).
+        return 1, max(1, min(wg, max_wi0))
+
+    if inner < wg and outer > 1 and max_wi1 > 1:
+        # Coarse 2D buckets (<= 8 -> 8, <= 16 -> 16) saturate GPU warps while
+        # keeping the number of compiled OpenCL schedules tiny (<= 4 variants).
+        bucket_in = 8 if inner <= 8 else (16 if inner <= 16 else wg)
+        inner_wg = min(bucket_in, max_wi0)
+        outer_wg = min(max(1, wg // inner_wg), max_wi1)
+        if outer_wg > 1:
+            return inner_wg, outer_wg
+
+    return max(1, min(wg, max_wi0)), 1
+
+
 # }}}
 
 

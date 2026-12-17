@@ -40,6 +40,7 @@ from loopty import (
 
 from volumential._runtime.device import (
     attach_event,
+    choose_gpu_2d_wg,
     collect_events,
     resolve_transform_kind,
 )
@@ -228,6 +229,29 @@ def pde_compressed_list1_csr(
 
 
 @kernel
+def pde_compressed_list1_csr_cpu(
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],  # noqa: F821
+    T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],  # noqa: F821
+    pair_sbox: Arr[Fin[n_tboxes], Ragged["pairs"], Fin[n_active_boxes]],  # noqa: F821, UP037
+    pair_case_idx: Arr[Fin[n_tboxes], Ragged["pairs"], Fin[n_cases]],  # noqa: F821, UP037
+    pair_scale: Arr[Fin[n_tboxes], Ragged["pairs"], T_val],  # noqa: F821, UP037
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],  # noqa: F821
+):
+    """CPU SIMD-ordered compressed List 1 CSR with unit-stride inner loop ``h``."""
+    for ti in u_H.dom:
+        for h0 in u_H.dom[ti]:
+            u_H[ti, h0] = 0.0
+        for p in pair_sbox.dom[ti]:
+            for m in src_l2.dom[0]:
+                for h in u_H.dom[ti]:
+                    u_H[ti, h] += (
+                        pair_scale[ti, p]
+                        * src_l2[pair_sbox[ti, p], m]
+                        * T_cases_T[pair_case_idx[ti, p], m, h]
+                    )
+
+
+@kernel
 def pde_compressed_list1_add_disp(
     pair_sbox: Arr[Fin[n_tboxes], Ragged["pairs"], Fin[n_active_boxes]],  # noqa: F821, UP037
     box_disp_mass: Arr[Fin[n_active_boxes], T_val],  # noqa: F821
@@ -273,32 +297,62 @@ def pde_gather_scale_slice(
 # {{{ Checked CPU / GPU OpenCL schedules
 
 
-def _validate_transform_args(transform_kind: str, wg_size: int) -> None:
+def _validate_transform_args(
+    transform_kind: str, wg_size: int, outer_wg_size: int = 1
+) -> None:
     if transform_kind not in ("cpu", "gpu"):
         raise ValueError(
             f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
         )
-    if transform_kind == "gpu" and int(wg_size) < 1:
-        raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+    if transform_kind == "gpu" and (int(wg_size) < 1 or int(outer_wg_size) < 1):
+        raise ValueError(
+            f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
+        )
 
 
 def _schedule_2d_box_inner(
-    kern: Any, outer_loop: Any, inner_loop: Any, transform_kind: str, wg_size: int
+    kern: Any,
+    outer_loop: Any,
+    inner_loop: Any,
+    transform_kind: str,
+    wg_size: int,
+    outer_wg_size: int = 1,
 ) -> Schedule:
-    _validate_transform_args(transform_kind, wg_size)
+    _validate_transform_args(transform_kind, wg_size, outer_wg_size)
     if transform_kind == "gpu":
+        in_wg = int(wg_size)
+        out_wg = int(outer_wg_size)
+        if in_wg == 1 and out_wg > 1:
+            return (
+                Schedule(kern, target="opencl")
+                .split(outer_loop, out_wg)
+                .on_groups(outer_loop.outer, axis=0)
+                .on_items(outer_loop.inner, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(kern, target="opencl")
+                .split(outer_loop, out_wg)
+                .on_groups(outer_loop.outer, axis=1)
+                .on_items(outer_loop.inner, axis=1)
+                .split(inner_loop, in_wg)
+                .on_groups(inner_loop.outer, axis=0)
+                .on_items(inner_loop.inner, axis=0)
+            )
         return (
             Schedule(kern, target="opencl")
             .on_groups(outer_loop, axis=1)
-            .split(inner_loop, int(wg_size))
+            .split(inner_loop, in_wg)
             .on_groups(inner_loop.outer, axis=0)
             .on_items(inner_loop.inner)
         )
     return Schedule(kern, target="opencl").on_groups(outer_loop)
 
 
-@lru_cache(maxsize=32)
-def pde_extract_modes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def pde_extract_modes_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_extract_modes``."""
     return _schedule_2d_box_inner(
         pde_extract_modes,
@@ -306,6 +360,7 @@ def pde_extract_modes_schedule(transform_kind: str, wg_size: int = 1) -> Schedul
         pde_extract_modes.m,
         transform_kind,
         wg_size,
+        outer_wg_size,
     )
 
 
@@ -324,8 +379,10 @@ def pde_box_disp_mass_schedule(transform_kind: str, wg_size: int = 1) -> Schedul
     return Schedule(k, target="opencl").on_groups(k.b)
 
 
-@lru_cache(maxsize=32)
-def pde_parity_matvec_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def pde_parity_matvec_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_parity_matvec``."""
     return _schedule_2d_box_inner(
         pde_parity_matvec,
@@ -333,12 +390,13 @@ def pde_parity_matvec_schedule(transform_kind: str, wg_size: int = 1) -> Schedul
         pde_parity_matvec.r,
         transform_kind,
         wg_size,
+        outer_wg_size,
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def pde_parity_matvec_box_scale_schedule(
-    transform_kind: str, wg_size: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_parity_matvec_box_scale``."""
     return _schedule_2d_box_inner(
@@ -347,12 +405,13 @@ def pde_parity_matvec_box_scale_schedule(
         pde_parity_matvec_box_scale.r,
         transform_kind,
         wg_size,
+        outer_wg_size,
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def pde_parity_matvec_out_scale_schedule(
-    transform_kind: str, wg_size: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_parity_matvec_out_scale``."""
     return _schedule_2d_box_inner(
@@ -361,12 +420,13 @@ def pde_parity_matvec_out_scale_schedule(
         pde_parity_matvec_out_scale.r,
         transform_kind,
         wg_size,
+        outer_wg_size,
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def pde_octant_butterfly_scatter_schedule(
-    transform_kind: str, wg_size: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_octant_butterfly_scatter``."""
     return _schedule_2d_box_inner(
@@ -375,12 +435,13 @@ def pde_octant_butterfly_scatter_schedule(
         pde_octant_butterfly_scatter.t,
         transform_kind,
         wg_size,
+        outer_wg_size,
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def pde_compressed_list1_csr_schedule(
-    transform_kind: str, wg_size: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_compressed_list1_csr``."""
     return _schedule_2d_box_inner(
@@ -389,6 +450,15 @@ def pde_compressed_list1_csr_schedule(
         pde_compressed_list1_csr.h,
         transform_kind,
         wg_size,
+        outer_wg_size,
+    )
+
+
+@lru_cache(maxsize=4)
+def pde_compressed_list1_csr_cpu_schedule() -> Schedule:
+    """Build a checked OpenCL CPU schedule for ``pde_compressed_list1_csr_cpu``."""
+    return Schedule(pde_compressed_list1_csr_cpu, target="opencl").on_groups(
+        pde_compressed_list1_csr_cpu.ti
     )
 
 
@@ -409,8 +479,10 @@ def pde_compressed_list1_add_disp_schedule(
     return Schedule(k, target="opencl").on_groups(k.ti)
 
 
-@lru_cache(maxsize=32)
-def pde_direct_add_l2p_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def pde_direct_add_l2p_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_direct_add_l2p``."""
     return _schedule_2d_box_inner(
         pde_direct_add_l2p,
@@ -418,12 +490,13 @@ def pde_direct_add_l2p_schedule(transform_kind: str, wg_size: int = 1) -> Schedu
         pde_direct_add_l2p.h,
         transform_kind,
         wg_size,
+        outer_wg_size,
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def pde_gather_scale_slice_schedule(
-    transform_kind: str, wg_size: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_gather_scale_slice``."""
     return _schedule_2d_box_inner(
@@ -432,6 +505,7 @@ def pde_gather_scale_slice_schedule(
         pde_gather_scale_slice.k,
         transform_kind,
         wg_size,
+        outer_wg_size,
     )
 
 
@@ -458,11 +532,16 @@ def run_extract_modes(
         attach_event(out_dev, evt)
         return evt
     kind, wg = resolve_transform_kind(queue, transform)
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg, int(out_dev.shape[1]), int(out_dev.shape[0]))
+        if kind == "gpu"
+        else (1, 1)
+    )
     compiled = _get_compiled(
         owner,
         queue.context,
-        ("pde_extract_modes", kind, wg),
-        pde_extract_modes_schedule(kind, wg),
+        ("pde_extract_modes", kind, in_wg, out_wg),
+        pde_extract_modes_schedule(kind, in_wg, out_wg),
         check_once=("mode_idx",),
     )
     compiled(
@@ -553,6 +632,11 @@ def run_parity_matvec(
         return evt
 
     kind, wg = resolve_transform_kind(queue, transform)
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg, int(pmat.n_out), int(src_idx_dev.size))
+        if kind == "gpu"
+        else (1, 1)
+    )
     mat_vals = Rows(pmat.mat_vals_dev, offsets=pmat.row_starts_dev)
     col_idx = Rows(pmat.col_idx_dev, offsets=pmat.row_starts_dev)
     check_args = ("mat_vals", "col_idx", "src_idx", "dst_idx")
@@ -561,8 +645,8 @@ def run_parity_matvec(
         compiled = _get_compiled(
             owner,
             queue.context,
-            ("pde_parity_matvec_box_scale", kind, wg),
-            pde_parity_matvec_box_scale_schedule(kind, wg),
+            ("pde_parity_matvec_box_scale", kind, in_wg, out_wg),
+            pde_parity_matvec_box_scale_schedule(kind, in_wg, out_wg),
             check_once=check_args,
         )
         compiled(
@@ -580,8 +664,8 @@ def run_parity_matvec(
         compiled = _get_compiled(
             owner,
             queue.context,
-            ("pde_parity_matvec_out_scale", kind, wg),
-            pde_parity_matvec_out_scale_schedule(kind, wg),
+            ("pde_parity_matvec_out_scale", kind, in_wg, out_wg),
+            pde_parity_matvec_out_scale_schedule(kind, in_wg, out_wg),
             check_once=check_args,
         )
         compiled(
@@ -600,8 +684,8 @@ def run_parity_matvec(
         compiled = _get_compiled(
             owner,
             queue.context,
-            ("pde_parity_matvec", kind, wg),
-            pde_parity_matvec_schedule(kind, wg),
+            ("pde_parity_matvec", kind, in_wg, out_wg),
+            pde_parity_matvec_schedule(kind, in_wg, out_wg),
             check_once=check_args,
         )
         compiled(
@@ -648,11 +732,16 @@ def run_octant_butterfly_scatter(
         return evt
 
     kind, wg = resolve_transform_kind(queue, transform)
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg, int(oct_meta.n_q), n_boxes)
+        if kind == "gpu"
+        else (1, 1)
+    )
     compiled = _get_compiled(
         owner,
         queue.context,
-        ("pde_octant_butterfly_scatter", kind, wg),
-        pde_octant_butterfly_scatter_schedule(kind, wg),
+        ("pde_octant_butterfly_scatter", kind, in_wg, out_wg),
+        pde_octant_butterfly_scatter_schedule(kind, in_wg, out_wg),
         check_once=("node_oct_idx", "tgt_gidx"),
     )
     compiled(
@@ -711,13 +800,25 @@ def run_compressed_list1_csr(
     pair_case_idx = Rows(cid_vals, offsets=csr_starts_dev)
     pair_scale = Rows(scale_vals, offsets=csr_starts_dev)
 
-    compiled = _get_compiled(
-        owner,
-        queue.context,
-        ("pde_compressed_list1_csr", kind, wg),
-        pde_compressed_list1_csr_schedule(kind, wg),
-        check_once=("pair_sbox", "pair_case_idx", "pair_scale"),
-    )
+    if kind == "cpu":
+        compiled = _get_compiled(
+            owner,
+            queue.context,
+            ("pde_compressed_list1_csr_cpu",),
+            pde_compressed_list1_csr_cpu_schedule(),
+            check_once=("pair_sbox", "pair_case_idx", "pair_scale"),
+        )
+    else:
+        in_wg, out_wg = choose_gpu_2d_wg(
+            queue, wg, int(u_H_dev.shape[1]), int(u_H_dev.shape[0])
+        )
+        compiled = _get_compiled(
+            owner,
+            queue.context,
+            ("pde_compressed_list1_csr", kind, in_wg, out_wg),
+            pde_compressed_list1_csr_schedule(kind, in_wg, out_wg),
+            check_once=("pair_sbox", "pair_case_idx", "pair_scale"),
+        )
     compiled(
         queue=queue,
         wait_for=events or None,
@@ -774,11 +875,16 @@ def run_direct_add_l2p(
         return evt
 
     kind, wg = resolve_transform_kind(queue, transform)
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg, int(n_copy), int(tgt_pos_dev.size))
+        if kind == "gpu"
+        else (1, 1)
+    )
     compiled = _get_compiled(
         owner,
         queue.context,
-        ("pde_direct_add_l2p", kind, wg),
-        pde_direct_add_l2p_schedule(kind, wg),
+        ("pde_direct_add_l2p", kind, in_wg, out_wg),
+        pde_direct_add_l2p_schedule(kind, in_wg, out_wg),
         check_once=("tgt_pos", "loc_idx"),
     )
     compiled(
@@ -818,11 +924,16 @@ def run_gather_scale_slice(
         return evt
 
     kind, wg = resolve_transform_kind(queue, transform)
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg, int(n_slice), int(loc_idx_dev.size))
+        if kind == "gpu"
+        else (1, 1)
+    )
     compiled = _get_compiled(
         owner,
         queue.context,
-        ("pde_gather_scale_slice", kind, wg),
-        pde_gather_scale_slice_schedule(kind, wg),
+        ("pde_gather_scale_slice", kind, in_wg, out_wg),
+        pde_gather_scale_slice_schedule(kind, in_wg, out_wg),
         check_once=("loc_idx",),
     )
     compiled(
@@ -847,6 +958,8 @@ __all__ = [
     "pde_compressed_list1_add_disp",
     "pde_compressed_list1_add_disp_schedule",
     "pde_compressed_list1_csr",
+    "pde_compressed_list1_csr_cpu",
+    "pde_compressed_list1_csr_cpu_schedule",
     "pde_compressed_list1_csr_schedule",
     "pde_direct_add_l2p",
     "pde_direct_add_l2p_schedule",
