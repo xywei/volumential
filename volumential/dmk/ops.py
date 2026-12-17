@@ -49,6 +49,7 @@ from loopty.math import where
 from volumential._runtime.device import (
     arrays_overlap,
     attach_event,
+    choose_gpu_2d_wg,
     collect_events,
     ensure_contiguous_device,
     resolve_transform_kind,
@@ -101,6 +102,17 @@ def _check_transform(transform_kind: str, wg_size: int) -> int:
     return wg
 
 
+def _check_transform_2d(
+    transform_kind: str, wg_size: int, outer_wg_size: int
+) -> tuple[int, int]:
+    """Validate *transform_kind*, *wg_size*, and *outer_wg_size*."""
+    in_wg = _check_transform(transform_kind, wg_size)
+    out_wg = int(outer_wg_size)
+    if out_wg < 1:
+        raise ValueError(f"outer_wg_size must be >= 1, got {outer_wg_size!r}")
+    return in_wg, out_wg
+
+
 def _get_dmk_compiled(
     cache_owner: Any | None,
     ctx: cl.Context,
@@ -143,6 +155,31 @@ def _run_with_gpu_fallback(
             and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
         ):
             return launcher("cpu", 1)
+        raise
+
+
+def _run_with_gpu_fallback_2d(
+    queue: cl.CommandQueue,
+    transform_kind: str,
+    wg_size: int,
+    inner_extent: int,
+    outer_extent: int,
+    launcher: Callable[[str, int, int], cl.Event],
+) -> cl.Event:
+    """Launch with portable 2D GPU work-group packing, falling back to CPU on invalid WG."""
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg_size, inner_extent, outer_extent)
+        if transform_kind == "gpu"
+        else (1, 1)
+    )
+    try:
+        return launcher(transform_kind, in_wg, out_wg)
+    except cl.LogicError as exc:
+        if (
+            transform_kind == "gpu"
+            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+        ):
+            return launcher("cpu", 1, 1)
         raise
 
 
@@ -268,6 +305,38 @@ def pw_axis_shift_kernel(
                 for r in pw_out.dom[b, bo, k_ax]:
                     pw_out[b, bo, k_ax, r] = (
                         pw_in[b, bo, k_ax, r]
+                        + where(
+                            has_minus[b] != 0,
+                            shift_minus[k_ax] * pw_in[nbr_minus[b], bo, k_ax, r],
+                            0.0,
+                        )
+                        + where(
+                            has_plus[b] != 0,
+                            shift_plus[k_ax] * pw_in[nbr_plus[b], bo, k_ax, r],
+                            0.0,
+                        )
+                    )
+
+
+@kernel
+def pw_axis_shift_slice_kernel(
+    pw_in: Arr[Fin[n_in_boxes], Fin[n_ch_outer], Fin[n_ax], Fin[n_inner], T_src],  # noqa: F821
+    pw_out: Arr[Fin[n_out_boxes], Fin[n_ch_outer], Fin[n_ax], Fin[n_inner], T_out],  # noqa: F821
+    shift_minus: Arr[Fin[n_ax], T_shift],  # noqa: F821
+    shift_plus: Arr[Fin[n_ax], T_shift],  # noqa: F821
+    nbr_self: Arr[Fin[n_out_boxes], Fin[n_in_boxes]],  # noqa: F821
+    nbr_minus: Arr[Fin[n_out_boxes], Fin[n_in_boxes]],  # noqa: F821
+    has_minus: Arr[Fin[n_out_boxes], np.int32],  # noqa: F821
+    nbr_plus: Arr[Fin[n_out_boxes], Fin[n_in_boxes]],  # noqa: F821
+    has_plus: Arr[Fin[n_out_boxes], np.int32],  # noqa: F821
+):
+    """Apply 3-point directional shift writing only interior slab boxes."""
+    for b in pw_out.dom:
+        for bo in pw_out.dom[b]:
+            for k_ax in pw_out.dom[b, bo]:
+                for r in pw_out.dom[b, bo, k_ax]:
+                    pw_out[b, bo, k_ax, r] = (
+                        pw_in[nbr_self[b], bo, k_ax, r]
                         + where(
                             has_minus[b] != 0,
                             shift_minus[k_ax] * pw_in[nbr_minus[b], bo, k_ax, r],
@@ -436,6 +505,64 @@ def box_dmk_sog_reduce_kernel(
                         for m in c_weights.dom
                         for p in ap.dom[m, i]
                     )
+                if accumulate:
+                    x_out[bt, o, i] += total
+                else:
+                    x_out[bt, o, i] = total
+
+
+@kernel
+def box_dmk_sog_self_sweep_first_kernel(
+    x_in: Arr[Fin[n_boxes], Fin[n_outer], Fin[q_ord], Fin[n_inner], T_val],  # noqa: F821
+    a0: Arr[Fin[n_m], Fin[q_ord], Fin[q_ord], T_val],  # noqa: F821
+    x_out: Arr[Fin[n_m], Fin[n_boxes], Fin[n_outer], Fin[q_ord], Fin[n_inner], T_val],  # noqa: F821
+):
+    """First-axis self-only batched Box-DMK SOG sweep (zero neighbor reads)."""
+    for m in x_out.dom:
+        for bt in x_out.dom[m]:
+            for o in x_out.dom[m, bt]:
+                for i in x_out.dom[m, bt, o]:
+                    for r in x_out.dom[m, bt, o, i]:
+                        x_out[m, bt, o, i, r] = reduce_sum(
+                            a0[m, i, p] * x_in[bt, o, p, r] for p in a0.dom[m, i]
+                        )
+
+
+@kernel
+def box_dmk_sog_self_sweep_mid_kernel(
+    x_in: Arr[Fin[n_m], Fin[n_boxes], Fin[n_outer], Fin[q_ord], Fin[n_inner], T_val],  # noqa: F821
+    a0: Arr[Fin[n_m], Fin[q_ord], Fin[q_ord], T_val],  # noqa: F821
+    x_out: Arr[Fin[n_m], Fin[n_boxes], Fin[n_outer], Fin[q_ord], Fin[n_inner], T_val],  # noqa: F821
+):
+    """Intermediate-axis self-only batched Box-DMK SOG sweep (zero neighbor reads)."""
+    for m in x_out.dom:
+        for bt in x_out.dom[m]:
+            for o in x_out.dom[m, bt]:
+                for i in x_out.dom[m, bt, o]:
+                    for r in x_out.dom[m, bt, o, i]:
+                        x_out[m, bt, o, i, r] = reduce_sum(
+                            a0[m, i, p] * x_in[m, bt, o, p, r] for p in a0.dom[m, i]
+                        )
+
+
+@kernel
+def box_dmk_sog_self_reduce_kernel(
+    x_in: Arr[Fin[n_m], Fin[n_boxes], Fin[n_outer], Fin[q_ord], T_val],  # noqa: F821
+    a0: Arr[Fin[n_m], Fin[q_ord], Fin[q_ord], T_val],  # noqa: F821
+    c_weights: Arr[Fin[n_m], T_val],  # noqa: F821
+    x_out: Arr[Fin[n_boxes], Fin[n_outer], Fin[q_ord], T_val],  # noqa: F821
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Final-axis self-only Box-DMK SOG contraction fused with reduction over ``m``."""
+    for bt in x_out.dom:
+        for o in x_out.dom[bt]:
+            for i in x_out.dom[bt, o]:
+                total = reduce_sum(
+                    c_weights[m] * a0[m, i, p] * x_in[m, bt, o, p]
+                    for m in c_weights.dom
+                    for p in a0.dom[m, i]
+                )
                 if accumulate:
                     x_out[bt, o, i] += total
                 else:
@@ -652,15 +779,34 @@ def split_optional_index_schedule(transform_kind: str, wg_size: int = 1) -> Sche
     return Schedule(k, target="opencl").on_groups(k.b)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def pw_colleague_translate_schedule(
-    dim: int, transform_kind: str, wg_size: int = 1
+    dim: int, transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for 2D/3D ``pw_colleague_translate_*_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     if dim == 2:
         k = pw_colleague_translate_2d_kernel
         if transform_kind == "gpu":
+            if wg == 1 and out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=1)
+                    .on_items(k.bt.inner, axis=0)
+                    .on_groups(k.k0, axis=0)
+                )
+            if out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=1)
+                    .on_items(k.bt.inner, axis=1)
+                    .on_groups(k.k0, axis=0)
+                    .split(k.k1, wg)
+                    .on_groups(k.k1.outer, axis=2)
+                    .on_items(k.k1.inner, axis=0)
+                )
             return (
                 Schedule(k, target="opencl")
                 .on_groups(k.bt, axis=1)
@@ -677,6 +823,26 @@ def pw_colleague_translate_schedule(
     if dim == 3:
         k = pw_colleague_translate_3d_kernel
         if transform_kind == "gpu":
+            if wg == 1 and out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=2)
+                    .on_items(k.bt.inner, axis=0)
+                    .on_groups(k.k0, axis=1)
+                    .on_groups(k.k1, axis=0)
+                )
+            if out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=2)
+                    .on_items(k.bt.inner, axis=1)
+                    .on_groups(k.k0, axis=1)
+                    .on_groups(k.k1, axis=0)
+                    .split(k.k2, wg)
+                    .on_items(k.k2.inner, axis=0)
+                )
             return (
                 Schedule(k, target="opencl")
                 .on_groups(k.bt, axis=2)
@@ -694,12 +860,32 @@ def pw_colleague_translate_schedule(
     raise ValueError(f"pw_colleague_translate supports dim=2 or 3, got {dim}")
 
 
-@lru_cache(maxsize=32)
-def pw_axis_shift_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for ``pw_axis_shift_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
-    k = pw_axis_shift_kernel
+def _pw_axis_shift_schedule_impl(
+    k: Any, transform_kind: str, wg_size: int, outer_wg_size: int
+) -> Schedule:
+    """Shared checked schedule builder for directional PW shift kernels."""
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     if transform_kind == "gpu":
+        if wg == 1 and out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.b, out_wg)
+                .on_groups(k.b.outer, axis=2)
+                .on_items(k.b.inner, axis=0)
+                .on_groups(k.bo, axis=1)
+                .on_groups(k.k_ax, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.b, out_wg)
+                .on_groups(k.b.outer, axis=2)
+                .on_items(k.b.inner, axis=1)
+                .on_groups(k.bo, axis=1)
+                .on_groups(k.k_ax, axis=0)
+                .split(k.r, wg)
+                .on_items(k.r.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.b, axis=2)
@@ -711,12 +897,53 @@ def pw_axis_shift_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
     return Schedule(k, target="opencl").on_groups(k.b)
 
 
-@lru_cache(maxsize=32)
-def pw_axis_shift_symbol_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def pw_axis_shift_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pw_axis_shift_kernel``."""
+    return _pw_axis_shift_schedule_impl(
+        pw_axis_shift_kernel, transform_kind, wg_size, outer_wg_size
+    )
+
+
+@lru_cache(maxsize=64)
+def pw_axis_shift_slice_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pw_axis_shift_slice_kernel``."""
+    return _pw_axis_shift_schedule_impl(
+        pw_axis_shift_slice_kernel, transform_kind, wg_size, outer_wg_size
+    )
+
+
+@lru_cache(maxsize=64)
+def pw_axis_shift_symbol_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``pw_axis_shift_symbol_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     k = pw_axis_shift_symbol_kernel
     if transform_kind == "gpu":
+        if wg == 1 and out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.b, out_wg)
+                .on_groups(k.b.outer, axis=1)
+                .on_items(k.b.inner, axis=0)
+                .on_groups(k.o, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.b, out_wg)
+                .on_groups(k.b.outer, axis=1)
+                .on_items(k.b.inner, axis=1)
+                .on_groups(k.o, axis=0)
+                .split(k.k_ax, wg)
+                .on_groups(k.k_ax.outer, axis=2)
+                .on_items(k.k_ax.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.b, axis=1)
@@ -728,14 +955,32 @@ def pw_axis_shift_symbol_schedule(transform_kind: str, wg_size: int = 1) -> Sche
     return Schedule(k, target="opencl").on_groups(k.b)
 
 
-@lru_cache(maxsize=32)
-def box_dmk_sog_sweep_schedule(
-    transform_kind: str, wg_size: int = 1, *, is_first: bool = False
+def _sog_sweep_schedule_impl(
+    k: Any, transform_kind: str, wg_size: int, outer_wg_size: int
 ) -> Schedule:
-    """Build a checked OpenCL schedule for ``box_dmk_sog_sweep_*_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
-    k = box_dmk_sog_sweep_first_kernel if is_first else box_dmk_sog_sweep_mid_kernel
+    """Shared checked schedule builder for Box-DMK SOG sweep kernels."""
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     if transform_kind == "gpu":
+        if wg == 1 and out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .on_groups(k.m, axis=2)
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=1)
+                .on_items(k.bt.inner, axis=0)
+                .on_groups(k.o, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .on_groups(k.m, axis=2)
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=1)
+                .on_items(k.bt.inner, axis=1)
+                .on_groups(k.o, axis=0)
+                .split(k.r, wg)
+                .on_items(k.r.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.m, axis=2)
@@ -747,12 +992,61 @@ def box_dmk_sog_sweep_schedule(
     return Schedule(k, target="opencl").on_groups(k.m, axis=1).on_groups(k.bt, axis=0)
 
 
-@lru_cache(maxsize=32)
-def box_dmk_sog_reduce_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for ``box_dmk_sog_reduce_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
-    k = box_dmk_sog_reduce_kernel
+@lru_cache(maxsize=64)
+def box_dmk_sog_sweep_schedule(
+    transform_kind: str,
+    wg_size: int = 1,
+    *,
+    is_first: bool = False,
+    outer_wg_size: int = 1,
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_dmk_sog_sweep_*_kernel``."""
+    k = box_dmk_sog_sweep_first_kernel if is_first else box_dmk_sog_sweep_mid_kernel
+    return _sog_sweep_schedule_impl(k, transform_kind, wg_size, outer_wg_size)
+
+
+@lru_cache(maxsize=64)
+def box_dmk_sog_self_sweep_schedule(
+    transform_kind: str,
+    wg_size: int = 1,
+    *,
+    is_first: bool = False,
+    outer_wg_size: int = 1,
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_dmk_sog_self_sweep_*_kernel``."""
+    k = (
+        box_dmk_sog_self_sweep_first_kernel
+        if is_first
+        else box_dmk_sog_self_sweep_mid_kernel
+    )
+    return _sog_sweep_schedule_impl(k, transform_kind, wg_size, outer_wg_size)
+
+
+def _sog_reduce_schedule_impl(
+    k: Any, transform_kind: str, wg_size: int, outer_wg_size: int
+) -> Schedule:
+    """Shared checked schedule builder for Box-DMK SOG reduce kernels."""
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     if transform_kind == "gpu":
+        if wg == 1 and out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=1)
+                .on_items(k.bt.inner, axis=0)
+                .on_groups(k.o, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=1)
+                .on_items(k.bt.inner, axis=1)
+                .on_groups(k.o, axis=0)
+                .split(k.i, wg)
+                .on_groups(k.i.outer, axis=2)
+                .on_items(k.i.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.bt, axis=1)
@@ -764,18 +1058,62 @@ def box_dmk_sog_reduce_schedule(transform_kind: str, wg_size: int = 1) -> Schedu
     return Schedule(k, target="opencl").on_groups(k.bt)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
+def box_dmk_sog_reduce_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_dmk_sog_reduce_kernel``."""
+    return _sog_reduce_schedule_impl(
+        box_dmk_sog_reduce_kernel, transform_kind, wg_size, outer_wg_size
+    )
+
+
+@lru_cache(maxsize=64)
+def box_dmk_sog_self_reduce_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_dmk_sog_self_reduce_kernel``."""
+    return _sog_reduce_schedule_impl(
+        box_dmk_sog_self_reduce_kernel, transform_kind, wg_size, outer_wg_size
+    )
+
+
+@lru_cache(maxsize=64)
 def box_dmk_csr_sog_axis_schedule(
-    transform_kind: str, wg_size: int = 1, *, is_first: bool = False
+    transform_kind: str,
+    wg_size: int = 1,
+    *,
+    is_first: bool = False,
+    outer_wg_size: int = 1,
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_csr_sog_axis_*_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     k = (
         box_dmk_csr_sog_axis_first_kernel
         if is_first
         else box_dmk_csr_sog_axis_mid_kernel
     )
     if transform_kind == "gpu":
+        if wg == 1 and out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .on_groups(k.m, axis=2)
+                .split(k.p_idx, out_wg)
+                .on_groups(k.p_idx.outer, axis=1)
+                .on_items(k.p_idx.inner, axis=0)
+                .on_groups(k.o, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .on_groups(k.m, axis=2)
+                .split(k.p_idx, out_wg)
+                .on_groups(k.p_idx.outer, axis=1)
+                .on_items(k.p_idx.inner, axis=1)
+                .on_groups(k.o, axis=0)
+                .split(k.r, wg)
+                .on_items(k.r.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.m, axis=2)
@@ -791,12 +1129,31 @@ def box_dmk_csr_sog_axis_schedule(
     )
 
 
-@lru_cache(maxsize=32)
-def box_dmk_csr_sog_reduce_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def box_dmk_csr_sog_reduce_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_csr_sog_reduce_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     k = box_dmk_csr_sog_reduce_kernel
     if transform_kind == "gpu":
+        if wg == 1 and out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=0)
+                .on_items(k.bt.inner, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=1)
+                .on_items(k.bt.inner, axis=1)
+                .split(k.ni, wg)
+                .on_groups(k.ni.outer, axis=0)
+                .on_items(k.ni.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.bt, axis=1)
@@ -807,16 +1164,17 @@ def box_dmk_csr_sog_reduce_schedule(transform_kind: str, wg_size: int = 1) -> Sc
     return Schedule(k, target="opencl").on_groups(k.bt)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def box_dmk_laplacian_schedule(
     dim: int,
     transform_kind: str,
     wg_size: int = 1,
     *,
     add_self: bool = False,
+    outer_wg_size: int = 1,
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_laplacian_{2d,3d}_*_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     if dim == 2:
         k = (
             box_dmk_laplacian_2d_self_kernel
@@ -824,6 +1182,25 @@ def box_dmk_laplacian_schedule(
             else box_dmk_laplacian_2d_step_kernel
         )
         if transform_kind == "gpu":
+            if wg == 1 and out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=1)
+                    .on_items(k.bt.inner, axis=0)
+                    .on_groups(k.i0, axis=0)
+                )
+            if out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=1)
+                    .on_items(k.bt.inner, axis=1)
+                    .on_groups(k.i0, axis=0)
+                    .split(k.i1, wg)
+                    .on_groups(k.i1.outer, axis=2)
+                    .on_items(k.i1.inner, axis=0)
+                )
             return (
                 Schedule(k, target="opencl")
                 .on_groups(k.bt, axis=1)
@@ -840,6 +1217,26 @@ def box_dmk_laplacian_schedule(
             else box_dmk_laplacian_3d_step_kernel
         )
         if transform_kind == "gpu":
+            if wg == 1 and out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=2)
+                    .on_items(k.bt.inner, axis=0)
+                    .on_groups(k.i0, axis=1)
+                    .on_groups(k.i1, axis=0)
+                )
+            if out_wg > 1:
+                return (
+                    Schedule(k, target="opencl")
+                    .split(k.bt, out_wg)
+                    .on_groups(k.bt.outer, axis=2)
+                    .on_items(k.bt.inner, axis=1)
+                    .on_groups(k.i0, axis=1)
+                    .on_groups(k.i1, axis=0)
+                    .split(k.i2, wg)
+                    .on_items(k.i2.inner, axis=0)
+                )
             return (
                 Schedule(k, target="opencl")
                 .on_groups(k.bt, axis=2)
@@ -852,12 +1249,31 @@ def box_dmk_laplacian_schedule(
     raise ValueError(f"box_dmk_apply_laplacian_tail supports dim=2 or 3, got {dim}")
 
 
-@lru_cache(maxsize=32)
-def box_dmk_scaled_add_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def box_dmk_scaled_add_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_scaled_add_kernel``."""
-    wg = _check_transform(transform_kind, wg_size)
+    wg, out_wg = _check_transform_2d(transform_kind, wg_size, outer_wg_size)
     k = box_dmk_scaled_add_kernel
     if transform_kind == "gpu":
+        if wg == 1 and out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=0)
+                .on_items(k.bt.inner, axis=0)
+            )
+        if out_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.bt, out_wg)
+                .on_groups(k.bt.outer, axis=1)
+                .on_items(k.bt.inner, axis=1)
+                .split(k.ni, wg)
+                .on_groups(k.ni.outer, axis=0)
+                .on_items(k.ni.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.bt, axis=1)
@@ -1200,8 +1616,8 @@ def pw_colleague_translate(
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     ctx = queue.context
 
-    def _launch(kind: str, wg: int) -> cl.Event:
-        sched = pw_colleague_translate_schedule(dim, kind, wg)
+    def _launch(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+        sched = pw_colleague_translate_schedule(dim, kind, in_wg, out_wg)
         check_args = (
             ("pair_sbox", "pair_sid0", "pair_sid1")
             if dim == 2
@@ -1210,7 +1626,7 @@ def pw_colleague_translate(
         compiled = _get_dmk_compiled(
             cache_owner,
             ctx,
-            ("dmk_pw_translate", dim, kind, wg),
+            ("dmk_pw_translate", dim, kind, (in_wg, out_wg)),
             sched,
             check_once=check_args,
         )
@@ -1230,7 +1646,9 @@ def pw_colleague_translate(
             kwargs["pair_sid2"] = Rows(sids_1d[2], offsets=starts_arr)
         return _launch_compiled(compiled, queue=queue, wait_for=events, **kwargs)
 
-    evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch)
+    evt = _run_with_gpu_fallback_2d(
+        queue, transform_kind, wg_size, pw_shape[-1], n_tgt_boxes, _launch
+    )
     attach_event(out_arr, evt)
     return out_arr, evt
 
@@ -1246,6 +1664,8 @@ def pw_directional_colleague_translate(
     *,
     has_minus_dev: Sequence[cla.Array | np.ndarray] | None = None,
     has_plus_dev: Sequence[cla.Array | np.ndarray] | None = None,
+    inner_slice: tuple[int, int] | None = None,
+    nbr_self_0_dev: cla.Array | np.ndarray | None = None,
     out_pw_dev: cla.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
@@ -1268,18 +1688,22 @@ def pw_directional_colleague_translate(
         phase shifts applied to ``nbr_minus[a]``.
     :arg shifts_plus_dev: ``dim`` 1D arrays of shape ``(pw_shape[a],)`` holding
         phase shifts applied to ``nbr_plus[a]``.
-    :arg nbr_minus_dev: ``dim`` ``int32`` arrays of shape ``(n_boxes,)`` giving
-        the ``-1`` neighbor index along each axis (``-1`` if absent when
-        *has_minus_dev* is omitted, or pre-clamped ``0 .. n_boxes - 1`` when
-        *has_minus_dev* is supplied).
-    :arg nbr_plus_dev: ``dim`` ``int32`` arrays of shape ``(n_boxes,)`` giving
-        the ``+1`` neighbor index along each axis.
+    :arg nbr_minus_dev: ``dim`` ``int32`` arrays giving the ``-1`` neighbor
+        index along each axis (length ``n_boxes``, or length ``inner_count``
+        when *inner_slice* is supplied).
+    :arg nbr_plus_dev: ``dim`` ``int32`` arrays giving the ``+1`` neighbor
+        index along each axis.
     :arg has_minus_dev: optional ``dim`` pre-split ``0/1`` ``int32`` presence
         masks matching *nbr_minus_dev*.
     :arg has_plus_dev: optional ``dim`` pre-split ``0/1`` ``int32`` presence
         masks matching *nbr_plus_dev*.
+    :arg inner_slice: optional ``(inner_offset, inner_count)`` pair trimming
+        axis-0 halo planes immediately during the axis-0 shift so subsequent
+        axes and the output operate only on ``inner_count`` interior boxes.
+    :arg nbr_self_0_dev: optional precomputed ``int32`` array
+        ``arange(inner_offset, inner_offset + inner_count)`` for *inner_slice*.
     :arg out_pw_dev: optional preallocated C-contiguous output array of shape
-        ``(n_boxes, n_out, *pw_shape)`` that must not alias *symbol_dev*,
+        ``(n_out_boxes, n_out, *pw_shape)`` that must not alias *symbol_dev*,
         shift tables, or neighbor tables.
     :arg accumulate: if True, add into *out_pw_dev* instead of overwriting.
     :arg transform: schedule selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
@@ -1296,9 +1720,24 @@ def pw_directional_colleague_translate(
             f"got {src_arr.shape}"
         )
     dim = src_arr.ndim - 2
-    n_boxes, n_in = int(src_arr.shape[0]), int(src_arr.shape[1])
+    n_in_boxes, n_in = int(src_arr.shape[0]), int(src_arr.shape[1])
     pw_shape = tuple(int(s) for s in src_arr.shape[2:])
     n_k = int(math.prod(pw_shape))
+
+    if inner_slice is not None:
+        inner_offset, inner_count = int(inner_slice[0]), int(inner_slice[1])
+        if (
+            inner_offset < 0
+            or inner_count < 0
+            or inner_offset + inner_count > n_in_boxes
+        ):
+            raise ValueError(
+                f"inner_slice={inner_slice!r} out of range for n_in_boxes={n_in_boxes}"
+            )
+        n_out_boxes = inner_count
+    else:
+        inner_offset = 0
+        n_out_boxes = n_in_boxes
 
     if (
         sym_arr.ndim != dim + 2
@@ -1330,7 +1769,7 @@ def pw_directional_colleague_translate(
 
     src_dtype = np.dtype(src_arr.dtype)
     sym_dtype = np.dtype(sym_arr.dtype)
-    expected_out_shape = (n_boxes, n_out, *pw_shape)
+    expected_out_shape = (n_out_boxes, n_out, *pw_shape)
 
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     nb_m_safe, has_m, ev_m = _prepare_directional_neighbors(
@@ -1338,7 +1777,7 @@ def pw_directional_colleague_translate(
         nbr_minus_dev,
         has_minus_dev,
         dim=dim,
-        n_boxes=n_boxes,
+        n_boxes=n_out_boxes,
         transform_kind=transform_kind,
         wg_size=wg_size,
         cache_owner=cache_owner,
@@ -1350,13 +1789,32 @@ def pw_directional_colleague_translate(
         nbr_plus_dev,
         has_plus_dev,
         dim=dim,
-        n_boxes=n_boxes,
+        n_boxes=n_out_boxes,
         transform_kind=transform_kind,
         wg_size=wg_size,
         cache_owner=cache_owner,
         wait_for=wait_for,
         allocator=allocator,
     )
+
+    nbr_self_0: cla.Array | None = None
+    if inner_slice is not None:
+        if nbr_self_0_dev is not None:
+            nbr_self_0 = _as_i32_indices(
+                queue,
+                ensure_contiguous_device(queue, nbr_self_0_dev, wait_for=wait_for),
+                wait_for=wait_for,
+            )
+            if nbr_self_0.shape != (n_out_boxes,):
+                raise ValueError(
+                    f"nbr_self_0_dev shape {nbr_self_0.shape} != ({n_out_boxes},)"
+                )
+        else:
+            nbr_self_0 = cla.to_device(
+                queue,
+                np.arange(inner_offset, inner_offset + n_out_boxes, dtype=np.int32),
+                allocator=allocator,
+            )
 
     if out_pw_dev is not None:
         if not isinstance(out_pw_dev, cla.Array):
@@ -1381,20 +1839,18 @@ def pw_directional_colleague_translate(
             raise ValueError(
                 "out_pw_dev must not overlap symbol_dev, shift, or neighbor buffers"
             )
-        out_arr = out_pw_dev
+        out_arr: cla.Array | None = out_pw_dev
     else:
         if accumulate:
             raise ValueError("accumulate=True requires out_pw_dev to be provided")
-        out_dtype = np.result_type(src_dtype, sym_dtype, shift_dtype)
-        out_arr = cla.empty(
-            queue, expected_out_shape, dtype=out_dtype, allocator=allocator
-        )
+        out_arr = None
 
     events = collect_events(
         [*ev_m, *ev_p],
         src_arr,
         sym_arr,
         out_arr,
+        nbr_self_0,
         *sh_m,
         *sh_p,
         *nb_m_safe,
@@ -1402,7 +1858,12 @@ def pw_directional_colleague_translate(
         *has_m,
         *has_p,
     )
-    if n_boxes == 0 or n_k == 0:
+    if n_out_boxes == 0 or n_k == 0:
+        if out_arr is None:
+            out_dtype = np.result_type(src_dtype, sym_dtype, shift_dtype)
+            out_arr = cla.empty(
+                queue, expected_out_shape, dtype=out_dtype, allocator=allocator
+            )
         evt = cl.enqueue_marker(queue, wait_for=events or None)
         attach_event(out_arr, evt)
         return out_arr, evt
@@ -1411,33 +1872,60 @@ def pw_directional_colleague_translate(
     cur = src_arr
     mid_dtype = np.result_type(src_dtype, shift_dtype)
 
-    # First dim - 1 axes: 1D 3-point shift passes
+    # First dim - 1 axes: 1D 3-point shift passes (trimming axis-0 halo on ax == 0)
     for ax in range(dim - 1):
         n_outer = int(math.prod(pw_shape[:ax])) if ax > 0 else 1
         n_ax = pw_shape[ax]
         n_inner = int(math.prod(pw_shape[ax + 1 :]))
         n_ch_outer = n_in * n_outer
+        use_slice = ax == 0 and inner_slice is not None
         nxt = cla.empty(
-            queue, (n_boxes, n_in, *pw_shape), dtype=mid_dtype, allocator=allocator
+            queue, (n_out_boxes, n_in, *pw_shape), dtype=mid_dtype, allocator=allocator
         )
 
         def _launch_shift(
             kind: str,
-            wg: int,
+            in_wg: int,
+            out_wg: int,
             *,
             _cur=cur,
             _nxt=nxt,
             _ax=ax,
+            _use_slice=use_slice,
             _n_ch_outer=n_ch_outer,
             _n_ax=n_ax,
             _n_inner=n_inner,
             _events=events,
         ) -> cl.Event:
-            sched = pw_axis_shift_schedule(kind, wg)
+            if _use_slice:
+                assert nbr_self_0 is not None
+                sched = pw_axis_shift_slice_schedule(kind, in_wg, out_wg)
+                compiled = _get_dmk_compiled(
+                    cache_owner,
+                    ctx,
+                    ("dmk_pw_axis_shift_slice", kind, (in_wg, out_wg)),
+                    sched,
+                    check_once=("nbr_self", "nbr_minus", "nbr_plus"),
+                )
+                return _launch_compiled(
+                    compiled,
+                    queue=queue,
+                    wait_for=_events,
+                    pw_in=_cur.reshape(n_in_boxes, _n_ch_outer, _n_ax, _n_inner),
+                    pw_out=_nxt.reshape(n_out_boxes, _n_ch_outer, _n_ax, _n_inner),
+                    shift_minus=sh_m[_ax],
+                    shift_plus=sh_p[_ax],
+                    nbr_self=nbr_self_0,
+                    nbr_minus=nb_m_safe[_ax],
+                    has_minus=has_m[_ax],
+                    nbr_plus=nb_p_safe[_ax],
+                    has_plus=has_p[_ax],
+                )
+            sched = pw_axis_shift_schedule(kind, in_wg, out_wg)
             compiled = _get_dmk_compiled(
                 cache_owner,
                 ctx,
-                ("dmk_pw_axis_shift", kind, wg),
+                ("dmk_pw_axis_shift", kind, (in_wg, out_wg)),
                 sched,
                 check_once=("nbr_minus", "nbr_plus"),
             )
@@ -1445,8 +1933,8 @@ def pw_directional_colleague_translate(
                 compiled,
                 queue=queue,
                 wait_for=_events,
-                pw_in=_cur.reshape(n_boxes, _n_ch_outer, _n_ax, _n_inner),
-                pw_out=_nxt.reshape(n_boxes, _n_ch_outer, _n_ax, _n_inner),
+                pw_in=_cur.reshape(n_out_boxes, _n_ch_outer, _n_ax, _n_inner),
+                pw_out=_nxt.reshape(n_out_boxes, _n_ch_outer, _n_ax, _n_inner),
                 shift_minus=sh_m[_ax],
                 shift_plus=sh_p[_ax],
                 nbr_minus=nb_m_safe[_ax],
@@ -1455,21 +1943,31 @@ def pw_directional_colleague_translate(
                 has_plus=has_p[_ax],
             )
 
-        evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_shift)
+        evt = _run_with_gpu_fallback_2d(
+            queue, transform_kind, wg_size, n_inner, n_out_boxes, _launch_shift
+        )
         cur = nxt
         events = [evt]
+
+    # Allocate output lazily on the final axis so at most 2 intermediate buffers live at once
+    if out_arr is None:
+        out_dtype = np.result_type(src_dtype, sym_dtype, shift_dtype)
+        out_arr = cla.empty(
+            queue, expected_out_shape, dtype=out_dtype, allocator=allocator
+        )
 
     # Final axis (ax == dim - 1): fused 3-point shift + Fourier symbol multiply
     last_ax = dim - 1
     n_outer_last = int(math.prod(pw_shape[:-1]))
     n_ax_last = pw_shape[last_ax]
 
-    def _launch_final(kind: str, wg: int) -> cl.Event:
-        sched = pw_axis_shift_symbol_schedule(kind, wg)
+    def _launch_final(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+        assert out_arr is not None
+        sched = pw_axis_shift_symbol_schedule(kind, in_wg, out_wg)
         compiled = _get_dmk_compiled(
             cache_owner,
             ctx,
-            ("dmk_pw_axis_shift_sym", kind, wg),
+            ("dmk_pw_axis_shift_sym", kind, (in_wg, out_wg)),
             sched,
             check_once=("nbr_minus", "nbr_plus"),
         )
@@ -1477,9 +1975,9 @@ def pw_directional_colleague_translate(
             compiled,
             queue=queue,
             wait_for=events,
-            pw_in=cur.reshape(n_boxes, n_in, n_outer_last, n_ax_last),
+            pw_in=cur.reshape(n_out_boxes, n_in, n_outer_last, n_ax_last),
             symbol=sym_arr.reshape(n_out, n_in, n_outer_last, n_ax_last),
-            pw_out=out_arr.reshape(n_boxes, n_out, n_outer_last, n_ax_last),
+            pw_out=out_arr.reshape(n_out_boxes, n_out, n_outer_last, n_ax_last),
             shift_minus=sh_m[last_ax],
             shift_plus=sh_p[last_ax],
             nbr_minus=nb_m_safe[last_ax],
@@ -1489,7 +1987,9 @@ def pw_directional_colleague_translate(
             accumulate=bool(accumulate),
         )
 
-    evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_final)
+    evt = _run_with_gpu_fallback_2d(
+        queue, transform_kind, wg_size, n_ax_last, n_out_boxes, _launch_final
+    )
     attach_event(out_arr, evt)
     return out_arr, evt
 
@@ -1698,7 +2198,8 @@ def box_dmk_directional_sog(
 
             def _launch_sweep(
                 kind: str,
-                wg: int,
+                in_wg: int,
+                out_wg: int,
                 *,
                 _is_first=is_first,
                 _cur=cur,
@@ -1712,11 +2213,13 @@ def box_dmk_directional_sog(
                 _ap=ap_sub,
                 _evts=events,
             ) -> cl.Event:
-                sched = box_dmk_sog_sweep_schedule(kind, wg, is_first=_is_first)
+                sched = box_dmk_sog_sweep_schedule(
+                    kind, in_wg, is_first=_is_first, outer_wg_size=out_wg
+                )
                 compiled = _get_dmk_compiled(
                     cache_owner,
                     ctx,
-                    ("box_dmk_sog_sweep", bool(_is_first), kind, wg),
+                    ("box_dmk_sog_sweep", bool(_is_first), kind, (in_wg, out_wg)),
                     sched,
                     check_once=("nbr_minus", "nbr_plus"),
                 )
@@ -1740,7 +2243,9 @@ def box_dmk_directional_sog(
                     x_out=_dst.reshape(_mc, n_leaves, _n_outer, q, _n_inner),
                 )
 
-            last_evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_sweep)
+            last_evt = _run_with_gpu_fallback_2d(
+                queue, transform_kind, wg_size, n_inner, n_leaves, _launch_sweep
+            )
             cur = dst
             events = [last_evt]
 
@@ -1750,7 +2255,8 @@ def box_dmk_directional_sog(
 
         def _launch_reduce(
             kind: str,
-            wg: int,
+            in_wg: int,
+            out_wg: int,
             *,
             _cur=cur,
             _mc=mc,
@@ -1761,11 +2267,11 @@ def box_dmk_directional_sog(
             _cw=cw_sub,
             _evts=events,
         ) -> cl.Event:
-            sched = box_dmk_sog_reduce_schedule(kind, wg)
+            sched = box_dmk_sog_reduce_schedule(kind, in_wg, out_wg)
             compiled = _get_dmk_compiled(
                 cache_owner,
                 ctx,
-                ("box_dmk_sog_reduce", kind, wg),
+                ("box_dmk_sog_reduce", kind, (in_wg, out_wg)),
                 sched,
                 check_once=("nbr_minus", "nbr_plus"),
             )
@@ -1786,7 +2292,200 @@ def box_dmk_directional_sog(
                 accumulate=bool(_use_accum),
             )
 
-        last_evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_reduce)
+        last_evt = _run_with_gpu_fallback_2d(
+            queue, transform_kind, wg_size, q, n_leaves, _launch_reduce
+        )
+        events = [last_evt]
+
+    assert last_evt is not None
+    attach_event(out_arr, last_evt)
+    return out_arr, last_evt
+
+
+def box_dmk_sog_self(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    a0_dev: cla.Array | np.ndarray,
+    c_weights_dev: cla.Array | np.ndarray,
+    *,
+    out_leaf_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    max_batch_bytes: int = 128 << 20,
+    transform: str = "auto",
+    cache_owner: Any | None = None,
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Evaluate self-only Box-DMK Sum-of-Gaussians modes with zero neighbor reads.
+
+    Applies :math:`\\sum_{m=0}^{M-1} c_m (A_0^{(m)})^{\\otimes d} f_b` independently
+    on each leaf box for short-range Gaussian modes whose neighbor integral
+    matrices vanish to machine precision.
+    """
+    f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
+    a0_arr = ensure_contiguous_device(queue, a0_dev, wait_for=wait_for)
+    cw_arr = ensure_contiguous_device(queue, c_weights_dev, wait_for=wait_for)
+
+    if f_arr.ndim not in (3, 4):
+        raise ValueError(
+            f"f_leaf_dev must have shape (n_leaves, *q_shape) in 2D or 3D, "
+            f"got {f_arr.shape}"
+        )
+    dim = f_arr.ndim - 1
+    n_leaves = int(f_arr.shape[0])
+    q_shape = tuple(int(s) for s in f_arr.shape[1:])
+    if len(set(q_shape)) != 1 or q_shape[0] < 1:
+        raise ValueError(
+            f"f_leaf_dev must have cubic q_shape with q >= 1, got {q_shape}"
+        )
+    q = q_shape[0]
+    n_q = q**dim
+
+    if a0_arr.ndim != 3 or a0_arr.shape[1:] != (q, q):
+        raise ValueError(
+            f"a0_dev must have shape (M, {q}, {q}), got {a0_arr.shape}"
+        )
+    n_m = int(a0_arr.shape[0])
+    if cw_arr.shape != (n_m,):
+        raise ValueError(
+            f"c_weights_dev must have shape ({n_m},), got {cw_arr.shape}"
+        )
+    val_dtype = np.dtype(f_arr.dtype)
+    if np.dtype(a0_arr.dtype) != val_dtype or np.dtype(cw_arr.dtype) != val_dtype:
+        raise ValueError("all inputs to box_dmk_sog_self must share dtype")
+
+    if out_leaf_dev is not None:
+        if not isinstance(out_leaf_dev, cla.Array):
+            raise TypeError("out_leaf_dev must be a pyopencl.array.Array")
+        if not out_leaf_dev.flags.c_contiguous:
+            raise ValueError("out_leaf_dev must be C-contiguous")
+        if out_leaf_dev.shape != f_arr.shape or np.dtype(out_leaf_dev.dtype) != val_dtype:
+            raise ValueError("out_leaf_dev shape/dtype must match f_leaf_dev")
+        out_arr = out_leaf_dev
+    else:
+        if accumulate:
+            raise ValueError("accumulate=True requires out_leaf_dev to be provided")
+        out_arr = cla.empty(queue, f_arr.shape, dtype=val_dtype, allocator=allocator)
+
+    events = collect_events(wait_for, f_arr, a0_arr, cw_arr, out_arr)
+    if n_leaves == 0 or n_m == 0:
+        if not accumulate and n_leaves > 0:
+            out_arr.fill(0, queue=queue, wait_for=events or None)
+            events = collect_events(None, out_arr)
+        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        attach_event(out_arr, evt)
+        return out_arr, evt
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    ctx = queue.context
+    bytes_per_m = max(1, n_leaves * n_q * val_dtype.itemsize)
+    m_chunk = max(1, min(n_m, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
+
+    buf_a = cla.empty(
+        queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype, allocator=allocator
+    )
+    buf_b = (
+        cla.empty(
+            queue, (m_chunk, n_leaves, *q_shape), dtype=val_dtype, allocator=allocator
+        )
+        if dim > 2
+        else None
+    )
+
+    last_evt: cl.Event | None = None
+    for m_start in range(0, n_m, m_chunk):
+        m_end = min(n_m, m_start + m_chunk)
+        mc = m_end - m_start
+        a0_sub = a0_arr[m_start:m_end]
+        cw_sub = cw_arr[m_start:m_end]
+        cur: cla.Array = f_arr
+
+        for ax in range(dim - 1):
+            is_first = ax == 0
+            n_outer = q**ax
+            n_inner = q ** (dim - 1 - ax)
+            dst = (buf_a if ax % 2 == 0 else buf_b)[:mc]
+            assert dst is not None
+
+            def _launch_self_sweep(
+                kind: str,
+                in_wg: int,
+                out_wg: int,
+                *,
+                _is_first=is_first,
+                _cur=cur,
+                _dst=dst,
+                _mc=mc,
+                _n_outer=n_outer,
+                _n_inner=n_inner,
+                _a0=a0_sub,
+                _evts=events,
+            ) -> cl.Event:
+                sched = box_dmk_sog_self_sweep_schedule(
+                    kind, in_wg, is_first=_is_first, outer_wg_size=out_wg
+                )
+                compiled = _get_dmk_compiled(
+                    cache_owner,
+                    ctx,
+                    ("box_dmk_sog_self_sweep", bool(_is_first), kind, (in_wg, out_wg)),
+                    sched,
+                )
+                x_in_view = (
+                    _cur.reshape(n_leaves, _n_outer, q, _n_inner)
+                    if _is_first
+                    else _cur.reshape(_mc, n_leaves, _n_outer, q, _n_inner)
+                )
+                return _launch_compiled(
+                    compiled,
+                    queue=queue,
+                    wait_for=_evts,
+                    x_in=x_in_view,
+                    a0=_a0,
+                    x_out=_dst.reshape(_mc, n_leaves, _n_outer, q, _n_inner),
+                )
+
+            last_evt = _run_with_gpu_fallback_2d(
+                queue, transform_kind, wg_size, n_inner, n_leaves, _launch_self_sweep
+            )
+            cur = dst
+            events = [last_evt]
+
+        n_outer_last = q ** (dim - 1)
+        use_accum = bool(accumulate) or (m_start > 0)
+
+        def _launch_self_reduce(
+            kind: str,
+            in_wg: int,
+            out_wg: int,
+            *,
+            _cur=cur,
+            _mc=mc,
+            _use_accum=use_accum,
+            _a0=a0_sub,
+            _cw=cw_sub,
+            _evts=events,
+        ) -> cl.Event:
+            sched = box_dmk_sog_self_reduce_schedule(kind, in_wg, out_wg)
+            compiled = _get_dmk_compiled(
+                cache_owner,
+                ctx,
+                ("box_dmk_sog_self_reduce", kind, (in_wg, out_wg)),
+                sched,
+            )
+            return _launch_compiled(
+                compiled,
+                queue=queue,
+                wait_for=_evts,
+                x_in=_cur.reshape(_mc, n_leaves, n_outer_last, q),
+                a0=_a0,
+                c_weights=_cw,
+                x_out=out_arr.reshape(n_leaves, n_outer_last, q),
+                accumulate=bool(_use_accum),
+            )
+
+        last_evt = _run_with_gpu_fallback_2d(
+            queue, transform_kind, wg_size, q, n_leaves, _launch_self_reduce
+        )
         events = [last_evt]
 
     assert last_evt is not None
@@ -1976,7 +2675,8 @@ def box_dmk_csr_sog(
 
             def _launch_ax(
                 kind: str,
-                wg: int,
+                in_wg: int,
+                out_wg: int,
                 *,
                 _is_first=is_first,
                 _cur=cur,
@@ -1988,12 +2688,14 @@ def box_dmk_csr_sog(
                 _mats=mats_sub,
                 _evts=events,
             ) -> cl.Event:
-                sched = box_dmk_csr_sog_axis_schedule(kind, wg, is_first=_is_first)
+                sched = box_dmk_csr_sog_axis_schedule(
+                    kind, in_wg, is_first=_is_first, outer_wg_size=out_wg
+                )
                 check_args = ("pair_mat_id", "pair_sbox") if _is_first else ("pair_mat_id",)
                 compiled = _get_dmk_compiled(
                     cache_owner,
                     ctx,
-                    ("box_dmk_csr_sog_axis", bool(_is_first), kind, wg),
+                    ("box_dmk_csr_sog_axis", bool(_is_first), kind, (in_wg, out_wg)),
                     sched,
                     check_once=check_args,
                 )
@@ -2009,7 +2711,9 @@ def box_dmk_csr_sog(
                     kwargs["x_in"] = _cur.reshape(_mc, n_pairs, _n_outer, q, _n_inner)
                 return _launch_compiled(compiled, queue=queue, wait_for=_evts, **kwargs)
 
-            last_evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_ax)
+            last_evt = _run_with_gpu_fallback_2d(
+                queue, transform_kind, wg_size, n_inner, n_pairs, _launch_ax
+            )
             cur = dst
             events = [last_evt]
 
@@ -2017,7 +2721,8 @@ def box_dmk_csr_sog(
 
         def _launch_red(
             kind: str,
-            wg: int,
+            in_wg: int,
+            out_wg: int,
             *,
             _cur=cur,
             _mc=mc,
@@ -2025,11 +2730,11 @@ def box_dmk_csr_sog(
             _use_accum=use_accum,
             _evts=events,
         ) -> cl.Event:
-            sched = box_dmk_csr_sog_reduce_schedule(kind, wg)
+            sched = box_dmk_csr_sog_reduce_schedule(kind, in_wg, out_wg)
             compiled = _get_dmk_compiled(
                 cache_owner,
                 ctx,
-                ("box_dmk_csr_sog_reduce", kind, wg),
+                ("box_dmk_csr_sog_reduce", kind, (in_wg, out_wg)),
                 sched,
                 check_once=("pair_ids", "pair_lev"),
             )
@@ -2046,7 +2751,9 @@ def box_dmk_csr_sog(
                 accumulate=bool(_use_accum),
             )
 
-        last_evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_red)
+        last_evt = _run_with_gpu_fallback_2d(
+            queue, transform_kind, wg_size, n_q, n_leaves, _launch_red
+        )
         events = [last_evt]
 
     assert last_evt is not None
@@ -2124,10 +2831,13 @@ def box_dmk_apply_laplacian_tail(
     # (prevents unnecessary overflow / 0 * inf -> NaN).
     if len(gammas) == 1:
 
-        def _launch_scale(kind: str, wg: int) -> cl.Event:
-            sched = box_dmk_scaled_add_schedule(kind, wg)
+        def _launch_scale(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+            sched = box_dmk_scaled_add_schedule(kind, in_wg, out_wg)
             compiled = _get_dmk_compiled(
-                cache_owner, ctx, ("box_dmk_scaled_add", kind, wg), sched
+                cache_owner,
+                ctx,
+                ("box_dmk_scaled_add", kind, (in_wg, out_wg)),
+                sched,
             )
             return _launch_compiled(
                 compiled,
@@ -2138,7 +2848,9 @@ def box_dmk_apply_laplacian_tail(
                 u_out=u_leaf_dev.reshape(n_leaves, n_q),
             )
 
-        evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_scale)
+        evt = _run_with_gpu_fallback_2d(
+            queue, transform_kind, wg_size, n_q, n_leaves, _launch_scale
+        )
         attach_event(u_leaf_dev, evt)
         return u_leaf_dev, evt
 
@@ -2158,7 +2870,8 @@ def box_dmk_apply_laplacian_tail(
 
         def _launch_lap(
             kind: str,
-            wg: int,
+            in_wg: int,
+            out_wg: int,
             *,
             _cur=cur,
             _dst=dst,
@@ -2166,11 +2879,13 @@ def box_dmk_apply_laplacian_tail(
             _add_self=add_self,
             _evts=events,
         ) -> cl.Event:
-            sched = box_dmk_laplacian_schedule(dim, kind, wg, add_self=_add_self)
+            sched = box_dmk_laplacian_schedule(
+                dim, kind, in_wg, add_self=_add_self, outer_wg_size=out_wg
+            )
             compiled = _get_dmk_compiled(
                 cache_owner,
                 ctx,
-                ("box_dmk_laplacian", dim, bool(_add_self), kind, wg),
+                ("box_dmk_laplacian", dim, bool(_add_self), kind, (in_wg, out_wg)),
                 sched,
             )
             kwargs: dict[str, Any] = {
@@ -2185,7 +2900,9 @@ def box_dmk_apply_laplacian_tail(
                 kwargs["gamma_self"] = gammas[0]
             return _launch_compiled(compiled, queue=queue, wait_for=_evts, **kwargs)
 
-        last_evt = _run_with_gpu_fallback(transform_kind, wg_size, _launch_lap)
+        last_evt = _run_with_gpu_fallback_2d(
+            queue, transform_kind, wg_size, q, n_leaves, _launch_lap
+        )
         cur = dst
         events = [last_evt]
 
@@ -2216,6 +2933,12 @@ __all__ = [
     "box_dmk_scaled_add_schedule",
     "box_dmk_sog_reduce_kernel",
     "box_dmk_sog_reduce_schedule",
+    "box_dmk_sog_self",
+    "box_dmk_sog_self_reduce_kernel",
+    "box_dmk_sog_self_reduce_schedule",
+    "box_dmk_sog_self_sweep_first_kernel",
+    "box_dmk_sog_self_sweep_mid_kernel",
+    "box_dmk_sog_self_sweep_schedule",
     "box_dmk_sog_sweep_first_kernel",
     "box_dmk_sog_sweep_mid_kernel",
     "box_dmk_sog_sweep_schedule",
@@ -2224,6 +2947,8 @@ __all__ = [
     "gather_leaf_particles",
     "pw_axis_shift_kernel",
     "pw_axis_shift_schedule",
+    "pw_axis_shift_slice_kernel",
+    "pw_axis_shift_slice_schedule",
     "pw_axis_shift_symbol_kernel",
     "pw_axis_shift_symbol_schedule",
     "pw_colleague_translate",

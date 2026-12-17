@@ -288,6 +288,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                     tensor_ops.contract_axis_schedule("gpu", 16).specialize(
                         take_real=take_real, accumulate=accum
                     ),
+                    tensor_ops.contract_axis_schedule("gpu", 1, 16).specialize(
+                        take_real=take_real, accumulate=accum
+                    ),
+                    tensor_ops.contract_axis_schedule("gpu", 4, 4).specialize(
+                        take_real=take_real, accumulate=accum
+                    ),
                 ],
                 checked,
                 base_name=tensor_ops.contract_axis_kernel.term.name,
@@ -298,6 +304,8 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         [
             tensor_ops.gather_boxes_schedule("cpu"),
             tensor_ops.gather_boxes_schedule("gpu", 16),
+            tensor_ops.gather_boxes_schedule("gpu", 1, 16),
+            tensor_ops.gather_boxes_schedule("gpu", 4, 4),
         ],
         checked,
     )
@@ -308,6 +316,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             [
                 tensor_ops.scatter_boxes_schedule("cpu").specialize(accumulate=accum),
                 tensor_ops.scatter_boxes_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+                tensor_ops.scatter_boxes_schedule("gpu", 1, 16).specialize(
+                    accumulate=accum
+                ),
+                tensor_ops.scatter_boxes_schedule("gpu", 4, 4).specialize(
                     accumulate=accum
                 ),
             ],
@@ -324,6 +338,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 tensor_ops.scatter_add_leaf_particles_schedule("gpu", 16).specialize(
                     accumulate=accum
                 ),
+                tensor_ops.scatter_add_leaf_particles_schedule(
+                    "gpu", 4, 4
+                ).specialize(accumulate=accum),
             ],
             checked,
             base_name=tensor_ops.scatter_add_leaf_particles_kernel.term.name,
@@ -334,6 +351,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         [
             tensor_ops.gather_leaf_particles_schedule("cpu", weighted=False),
             tensor_ops.gather_leaf_particles_schedule("gpu", 16, weighted=False),
+            tensor_ops.gather_leaf_particles_schedule(
+                "gpu", 4, weighted=False, outer_wg_size=4
+            ),
         ],
         checked,
     )
@@ -343,6 +363,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         [
             tensor_ops.gather_leaf_particles_schedule("cpu", weighted=True),
             tensor_ops.gather_leaf_particles_schedule("gpu", 16, weighted=True),
+            tensor_ops.gather_leaf_particles_schedule(
+                "gpu", 4, weighted=True, outer_wg_size=4
+            ),
         ],
         checked,
     )
@@ -422,6 +445,8 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         [
             tables_list1.list1_zero_targets_schedule("cpu"),
             tables_list1.list1_zero_targets_schedule("gpu"),
+            tables_list1.list1_zero_targets_schedule("gpu", 16),
+            tables_list1.list1_zero_targets_schedule("gpu", 4, 4),
         ],
         checked,
     )
@@ -436,6 +461,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 tables_list1.list1_add_disp_schedule("gpu").specialize(
                     accumulate=accum
                 ),
+                tables_list1.list1_add_disp_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+                tables_list1.list1_add_disp_schedule("gpu", 4, 4).specialize(
+                    accumulate=accum
+                ),
             ],
             checked,
             base_name=tables_list1.list1_add_disp.term.name,
@@ -446,6 +477,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             [
                 tables_list1.list1_add_ext_schedule("cpu").specialize(accumulate=accum),
                 tables_list1.list1_add_ext_schedule("gpu").specialize(accumulate=accum),
+                tables_list1.list1_add_ext_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+                tables_list1.list1_add_ext_schedule("gpu", 4, 4).specialize(
+                    accumulate=accum
+                ),
             ],
             checked,
             base_name=tables_list1.list1_add_ext.term.name,
@@ -460,26 +497,38 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 tables_list1.list1_canon_csr_gpu_schedule("gpu").specialize(
                     accumulate=accum
                 ),
+                tables_list1.list1_canon_csr_gpu_schedule("gpu", 16).specialize(
+                    accumulate=accum
+                ),
+                tables_list1.list1_canon_csr_gpu_schedule("gpu", 4, 4).specialize(
+                    accumulate=accum
+                ),
             ],
             checked,
             base_name=tables_list1.list1_canon_csr_gpu.term.name,
         )
-    _assert_all_obligations_decided(
-        oracle,
-        tables_list1.list1_canon_csr_cpu_staged.specialize(
-            T_coef=np.float64,
-            T_mat=np.float64,
-            T_res=np.float64,
-            T_work=np.float64,
-        ),
-        [
-            tables_list1.list1_canon_csr_cpu_staged_schedule(
-                16, np.float64, np.float64, np.float64, np.float64
-            )
-        ],
-        checked,
-        base_name=tables_list1.list1_canon_csr_cpu_staged.term.name,
-    )
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_canon_csr_cpu_staged.specialize(
+                T_coef=np.float64,
+                T_mat=np.float64,
+                T_res=np.float64,
+                T_work=np.float64,
+                accumulate=accum,
+            ),
+            [
+                tables_list1.list1_canon_csr_cpu_staged_schedule(
+                    16,
+                    np.float64,
+                    np.float64,
+                    np.float64,
+                    np.float64,
+                    accumulate=accum,
+                )
+            ],
+            checked,
+            base_name=tables_list1.list1_canon_csr_cpu_staged.term.name,
+        )
 
     # 4. Layer 4A: volumential.fmm.list4 (1 kernel)
     _assert_all_obligations_decided(
@@ -493,10 +542,15 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         checked,
     )
 
-    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (10 kernels)
+    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (11 kernels)
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_compressed_list1_csr_cpu,
+        [pde_kernels.pde_compressed_list1_csr_cpu_schedule()],
+        checked,
+    )
     for kern, sched_fn in (
         (pde_kernels.pde_extract_modes, pde_kernels.pde_extract_modes_schedule),
-        (pde_kernels.pde_box_disp_mass, pde_kernels.pde_box_disp_mass_schedule),
         (
             pde_kernels.pde_parity_matvec_box_scale,
             pde_kernels.pde_parity_matvec_box_scale_schedule,
@@ -505,14 +559,23 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             pde_kernels.pde_compressed_list1_csr,
             pde_kernels.pde_compressed_list1_csr_schedule,
         ),
-        (
-            pde_kernels.pde_compressed_list1_add_disp,
-            pde_kernels.pde_compressed_list1_add_disp_schedule,
-        ),
         (pde_kernels.pde_direct_add_l2p, pde_kernels.pde_direct_add_l2p_schedule),
         (
             pde_kernels.pde_gather_scale_slice,
             pde_kernels.pde_gather_scale_slice_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [sched_fn("cpu"), sched_fn("gpu", 16), sched_fn("gpu", 4, 4)],
+            checked,
+        )
+    for kern, sched_fn in (
+        (pde_kernels.pde_box_disp_mass, pde_kernels.pde_box_disp_mass_schedule),
+        (
+            pde_kernels.pde_compressed_list1_add_disp,
+            pde_kernels.pde_compressed_list1_add_disp_schedule,
         ),
     ):
         _assert_all_obligations_decided(
@@ -536,12 +599,13 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 [
                     sched_fn("cpu").specialize(accumulate=accum),
                     sched_fn("gpu", 16).specialize(accumulate=accum),
+                    sched_fn("gpu", 4, 4).specialize(accumulate=accum),
                 ],
                 checked,
                 base_name=kern.term.name,
             )
 
-    # 6. Layer 4B: volumential.dmk.ops (16 kernels)
+    # 6. Layer 4B: volumential.dmk.ops (20 kernels)
     _assert_all_obligations_decided(
         oracle,
         dmk_ops.split_optional_index_kernel,
@@ -558,6 +622,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 (
                     dmk_ops.pw_colleague_translate_schedule(2, "cpu"),
                     dmk_ops.pw_colleague_translate_schedule(2, "gpu", 16),
+                    dmk_ops.pw_colleague_translate_schedule(2, "gpu", 4, 4),
                 ),
             ),
             (
@@ -565,6 +630,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 (
                     dmk_ops.pw_colleague_translate_schedule(3, "cpu"),
                     dmk_ops.pw_colleague_translate_schedule(3, "gpu", 16),
+                    dmk_ops.pw_colleague_translate_schedule(3, "gpu", 4, 4),
                 ),
             ),
             (
@@ -572,6 +638,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 (
                     dmk_ops.pw_axis_shift_symbol_schedule("cpu"),
                     dmk_ops.pw_axis_shift_symbol_schedule("gpu", 16),
+                    dmk_ops.pw_axis_shift_symbol_schedule("gpu", 4, 4),
                 ),
             ),
             (
@@ -579,6 +646,15 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 (
                     dmk_ops.box_dmk_sog_reduce_schedule("cpu"),
                     dmk_ops.box_dmk_sog_reduce_schedule("gpu", 16),
+                    dmk_ops.box_dmk_sog_reduce_schedule("gpu", 4, 4),
+                ),
+            ),
+            (
+                dmk_ops.box_dmk_sog_self_reduce_kernel,
+                (
+                    dmk_ops.box_dmk_sog_self_reduce_schedule("cpu"),
+                    dmk_ops.box_dmk_sog_self_reduce_schedule("gpu", 16),
+                    dmk_ops.box_dmk_sog_self_reduce_schedule("gpu", 4, 4),
                 ),
             ),
             (
@@ -586,6 +662,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 (
                     dmk_ops.box_dmk_csr_sog_reduce_schedule("cpu"),
                     dmk_ops.box_dmk_csr_sog_reduce_schedule("gpu", 16),
+                    dmk_ops.box_dmk_csr_sog_reduce_schedule("gpu", 4, 4),
                 ),
             ),
         ):
@@ -602,6 +679,17 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.pw_axis_shift_schedule("cpu"),
                 dmk_ops.pw_axis_shift_schedule("gpu", 16),
+                dmk_ops.pw_axis_shift_schedule("gpu", 1, 16),
+                dmk_ops.pw_axis_shift_schedule("gpu", 4, 4),
+            ),
+        ),
+        (
+            dmk_ops.pw_axis_shift_slice_kernel,
+            (
+                dmk_ops.pw_axis_shift_slice_schedule("cpu"),
+                dmk_ops.pw_axis_shift_slice_schedule("gpu", 16),
+                dmk_ops.pw_axis_shift_slice_schedule("gpu", 1, 16),
+                dmk_ops.pw_axis_shift_slice_schedule("gpu", 4, 4),
             ),
         ),
         (
@@ -609,6 +697,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_sog_sweep_schedule("cpu", is_first=True),
                 dmk_ops.box_dmk_sog_sweep_schedule("gpu", 16, is_first=True),
+                dmk_ops.box_dmk_sog_sweep_schedule(
+                    "gpu", 4, is_first=True, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -616,6 +707,29 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_sog_sweep_schedule("cpu", is_first=False),
                 dmk_ops.box_dmk_sog_sweep_schedule("gpu", 16, is_first=False),
+                dmk_ops.box_dmk_sog_sweep_schedule(
+                    "gpu", 4, is_first=False, outer_wg_size=4
+                ),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_sog_self_sweep_first_kernel,
+            (
+                dmk_ops.box_dmk_sog_self_sweep_schedule("cpu", is_first=True),
+                dmk_ops.box_dmk_sog_self_sweep_schedule("gpu", 16, is_first=True),
+                dmk_ops.box_dmk_sog_self_sweep_schedule(
+                    "gpu", 4, is_first=True, outer_wg_size=4
+                ),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_sog_self_sweep_mid_kernel,
+            (
+                dmk_ops.box_dmk_sog_self_sweep_schedule("cpu", is_first=False),
+                dmk_ops.box_dmk_sog_self_sweep_schedule("gpu", 16, is_first=False),
+                dmk_ops.box_dmk_sog_self_sweep_schedule(
+                    "gpu", 4, is_first=False, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -623,6 +737,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_csr_sog_axis_schedule("cpu", is_first=True),
                 dmk_ops.box_dmk_csr_sog_axis_schedule("gpu", 16, is_first=True),
+                dmk_ops.box_dmk_csr_sog_axis_schedule(
+                    "gpu", 1, is_first=True, outer_wg_size=16
+                ),
+                dmk_ops.box_dmk_csr_sog_axis_schedule(
+                    "gpu", 4, is_first=True, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -630,6 +750,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_csr_sog_axis_schedule("cpu", is_first=False),
                 dmk_ops.box_dmk_csr_sog_axis_schedule("gpu", 16, is_first=False),
+                dmk_ops.box_dmk_csr_sog_axis_schedule(
+                    "gpu", 1, is_first=False, outer_wg_size=16
+                ),
+                dmk_ops.box_dmk_csr_sog_axis_schedule(
+                    "gpu", 4, is_first=False, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -637,6 +763,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_laplacian_schedule(2, "cpu", add_self=True),
                 dmk_ops.box_dmk_laplacian_schedule(2, "gpu", 16, add_self=True),
+                dmk_ops.box_dmk_laplacian_schedule(
+                    2, "gpu", 4, add_self=True, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -644,6 +773,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_laplacian_schedule(2, "cpu", add_self=False),
                 dmk_ops.box_dmk_laplacian_schedule(2, "gpu", 16, add_self=False),
+                dmk_ops.box_dmk_laplacian_schedule(
+                    2, "gpu", 4, add_self=False, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -651,6 +783,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_laplacian_schedule(3, "cpu", add_self=True),
                 dmk_ops.box_dmk_laplacian_schedule(3, "gpu", 16, add_self=True),
+                dmk_ops.box_dmk_laplacian_schedule(
+                    3, "gpu", 4, add_self=True, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -658,6 +793,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_laplacian_schedule(3, "cpu", add_self=False),
                 dmk_ops.box_dmk_laplacian_schedule(3, "gpu", 16, add_self=False),
+                dmk_ops.box_dmk_laplacian_schedule(
+                    3, "gpu", 4, add_self=False, outer_wg_size=4
+                ),
             ),
         ),
         (
@@ -665,6 +803,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             (
                 dmk_ops.box_dmk_scaled_add_schedule("cpu"),
                 dmk_ops.box_dmk_scaled_add_schedule("gpu", 16),
+                dmk_ops.box_dmk_scaled_add_schedule("gpu", 4, 4),
             ),
         ),
     ):

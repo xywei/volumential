@@ -27,6 +27,7 @@ from loopty.math import real
 
 from volumential._runtime.device import (
     attach_event,
+    choose_gpu_2d_wg,
     collect_events,
     ensure_contiguous_device,
     resolve_transform_kind,
@@ -264,18 +265,43 @@ def scatter_add_leaf_particles_kernel(
 # {{{ Checked OpenCL schedules
 
 
-@lru_cache(maxsize=32)
-def contract_axis_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def contract_axis_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``contract_axis_kernel``."""
     k = contract_axis_kernel
     if transform_kind == "gpu":
-        if wg_size < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+        inner_wg = int(wg_size)
+        outer_wg = int(outer_wg_size)
+        if inner_wg < 1 or outer_wg < 1:
+            raise ValueError(
+                f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
+            )
+        if inner_wg == 1 and outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.b, outer_wg)
+                .on_groups(k.b.outer, axis=0)
+                .on_groups(k.o, axis=1)
+                .on_items(k.b.inner, axis=0)
+            )
+        if outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.b, outer_wg)
+                .on_groups(k.b.outer, axis=1)
+                .on_items(k.b.inner, axis=1)
+                .on_groups(k.o, axis=2)
+                .split(k.r, inner_wg)
+                .on_groups(k.r.outer, axis=0)
+                .on_items(k.r.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.b, axis=1)
             .on_groups(k.o, axis=2)
-            .split(k.r, int(wg_size))
+            .split(k.r, inner_wg)
             .on_groups(k.r.outer, axis=0)
             .on_items(k.r.inner)
         )
@@ -286,17 +312,40 @@ def contract_axis_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
     )
 
 
-@lru_cache(maxsize=32)
-def gather_boxes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def gather_boxes_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``gather_boxes_kernel``."""
     k = gather_boxes_kernel
     if transform_kind == "gpu":
-        if wg_size < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+        inner_wg = int(wg_size)
+        outer_wg = int(outer_wg_size)
+        if inner_wg < 1 or outer_wg < 1:
+            raise ValueError(
+                f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
+            )
+        if inner_wg == 1 and outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.i, outer_wg)
+                .on_groups(k.i.outer, axis=0)
+                .on_items(k.i.inner, axis=0)
+            )
+        if outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.i, outer_wg)
+                .on_groups(k.i.outer, axis=1)
+                .on_items(k.i.inner, axis=1)
+                .split(k.s, inner_wg)
+                .on_groups(k.s.outer, axis=0)
+                .on_items(k.s.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.i, axis=1)
-            .split(k.s, int(wg_size))
+            .split(k.s, inner_wg)
             .on_groups(k.s.outer, axis=0)
             .on_items(k.s.inner)
         )
@@ -307,17 +356,40 @@ def gather_boxes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
     )
 
 
-@lru_cache(maxsize=32)
-def scatter_boxes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+@lru_cache(maxsize=64)
+def scatter_boxes_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``scatter_boxes_kernel``."""
     k = scatter_boxes_kernel
     if transform_kind == "gpu":
-        if wg_size < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+        inner_wg = int(wg_size)
+        outer_wg = int(outer_wg_size)
+        if inner_wg < 1 or outer_wg < 1:
+            raise ValueError(
+                f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
+            )
+        if inner_wg == 1 and outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.i, outer_wg)
+                .on_groups(k.i.outer, axis=0)
+                .on_items(k.i.inner, axis=0)
+            )
+        if outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.i, outer_wg)
+                .on_groups(k.i.outer, axis=1)
+                .on_items(k.i.inner, axis=1)
+                .split(k.s, inner_wg)
+                .on_groups(k.s.outer, axis=0)
+                .on_items(k.s.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.i, axis=1)
-            .split(k.s, int(wg_size))
+            .split(k.s, inner_wg)
             .on_groups(k.s.outer, axis=0)
             .on_items(k.s.inner)
         )
@@ -328,9 +400,13 @@ def scatter_boxes_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def gather_leaf_particles_schedule(
-    transform_kind: str, wg_size: int = 1, *, weighted: bool = False
+    transform_kind: str,
+    wg_size: int = 1,
+    *,
+    weighted: bool = False,
+    outer_wg_size: int = 1,
 ) -> Schedule:
     """Build a checked OpenCL schedule for leaf-particle gather kernels."""
     k = (
@@ -339,12 +415,33 @@ def gather_leaf_particles_schedule(
         else gather_leaf_particles_kernel
     )
     if transform_kind == "gpu":
-        if wg_size < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+        inner_wg = int(wg_size)
+        outer_wg = int(outer_wg_size)
+        if inner_wg < 1 or outer_wg < 1:
+            raise ValueError(
+                f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
+            )
+        if inner_wg == 1 and outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.leaf, outer_wg)
+                .on_groups(k.leaf.outer, axis=0)
+                .on_items(k.leaf.inner, axis=0)
+            )
+        if outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.leaf, outer_wg)
+                .on_groups(k.leaf.outer, axis=1)
+                .on_items(k.leaf.inner, axis=1)
+                .split(k.m, inner_wg)
+                .on_groups(k.m.outer, axis=0)
+                .on_items(k.m.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.leaf, axis=1)
-            .split(k.m, int(wg_size))
+            .split(k.m, inner_wg)
             .on_groups(k.m.outer, axis=0)
             .on_items(k.m.inner)
         )
@@ -355,19 +452,40 @@ def gather_leaf_particles_schedule(
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def scatter_add_leaf_particles_schedule(
-    transform_kind: str, wg_size: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``scatter_add_leaf_particles_kernel``."""
     k = scatter_add_leaf_particles_kernel
     if transform_kind == "gpu":
-        if wg_size < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+        inner_wg = int(wg_size)
+        outer_wg = int(outer_wg_size)
+        if inner_wg < 1 or outer_wg < 1:
+            raise ValueError(
+                f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
+            )
+        if inner_wg == 1 and outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.leaf, outer_wg)
+                .on_groups(k.leaf.outer, axis=0)
+                .on_items(k.leaf.inner, axis=0)
+            )
+        if outer_wg > 1:
+            return (
+                Schedule(k, target="opencl")
+                .split(k.leaf, outer_wg)
+                .on_groups(k.leaf.outer, axis=1)
+                .on_items(k.leaf.inner, axis=1)
+                .split(k.m, inner_wg)
+                .on_groups(k.m.outer, axis=0)
+                .on_items(k.m.inner, axis=0)
+            )
         return (
             Schedule(k, target="opencl")
             .on_groups(k.leaf, axis=1)
-            .split(k.m, int(wg_size))
+            .split(k.m, inner_wg)
             .on_groups(k.m.outer, axis=0)
             .on_items(k.m.inner)
         )
@@ -485,17 +603,22 @@ def contract_axis(
         return out_arr, evt
 
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    inner_wg, outer_wg = (
+        choose_gpu_2d_wg(queue, wg_size, inner_size, outer_size)
+        if transform_kind == "gpu"
+        else (1, 1)
+    )
     work_dtype = np.result_type(x_dtype, mat_dtype)
     take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(
         resolved_out_dtype
     )
 
-    def _launch(kind: str, wg: int) -> cl.Event:
-        sched = contract_axis_schedule(kind, wg)
+    def _launch(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+        sched = contract_axis_schedule(kind, in_wg, out_wg)
         compiled = _get_compiled(
             cache_owner,
             queue.context,
-            ("contract_axis", kind, wg),
+            ("contract_axis", kind, in_wg, out_wg),
             sched,
         )
         return _launch_compiled(
@@ -510,13 +633,13 @@ def contract_axis(
         )
 
     try:
-        evt = _launch(transform_kind, wg_size)
+        evt = _launch(transform_kind, inner_wg, outer_wg)
     except cl.LogicError as exc:
         if (
             transform_kind == "gpu"
             and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
         ):
-            evt = _launch("cpu", 1)
+            evt = _launch("cpu", 1, 1)
         else:
             raise
     attach_event(out_arr, evt)
@@ -668,22 +791,40 @@ def gather_boxes(
         return out_arr, evt
 
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    sched = gather_boxes_schedule(transform_kind, wg_size)
-    compiled = _get_compiled(
-        cache_owner,
-        queue.context,
-        ("gather_boxes", transform_kind, wg_size),
-        sched,
-        check_once=("indices",),
+    inner_wg, outer_wg = (
+        choose_gpu_2d_wg(queue, wg_size, stride, n_sel)
+        if transform_kind == "gpu"
+        else (1, 1)
     )
-    evt = _launch_compiled(
-        compiled,
-        queue=queue,
-        wait_for=events,
-        src=src_arr.reshape(n_src, stride),
-        indices=idx_arr,
-        out=out_arr.reshape(n_sel, stride),
-    )
+
+    def _launch_gather(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+        sched = gather_boxes_schedule(kind, in_wg, out_wg)
+        compiled = _get_compiled(
+            cache_owner,
+            queue.context,
+            ("gather_boxes", kind, in_wg, out_wg),
+            sched,
+            check_once=("indices",),
+        )
+        return _launch_compiled(
+            compiled,
+            queue=queue,
+            wait_for=events,
+            src=src_arr.reshape(n_src, stride),
+            indices=idx_arr,
+            out=out_arr.reshape(n_sel, stride),
+        )
+
+    try:
+        evt = _launch_gather(transform_kind, inner_wg, outer_wg)
+    except cl.LogicError as exc:
+        if (
+            transform_kind == "gpu"
+            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+        ):
+            evt = _launch_gather("cpu", 1, 1)
+        else:
+            raise
     attach_event(out_arr, evt)
     return out_arr, evt
 
@@ -729,23 +870,41 @@ def scatter_boxes(
         return out_dev, evt
 
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    sched = scatter_boxes_schedule(transform_kind, wg_size)
-    compiled = _get_compiled(
-        cache_owner,
-        queue.context,
-        ("scatter_boxes", transform_kind, wg_size),
-        sched,
-        check_once=("indices",),
+    inner_wg, outer_wg = (
+        choose_gpu_2d_wg(queue, wg_size, stride, n_sel)
+        if transform_kind == "gpu"
+        else (1, 1)
     )
-    evt = _launch_compiled(
-        compiled,
-        queue=queue,
-        wait_for=events,
-        src=src_arr.reshape(n_sel, stride),
-        indices=idx_arr,
-        out=out_dev.reshape(n_dst, stride),
-        accumulate=bool(accumulate),
-    )
+
+    def _launch_scatter(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+        sched = scatter_boxes_schedule(kind, in_wg, out_wg)
+        compiled = _get_compiled(
+            cache_owner,
+            queue.context,
+            ("scatter_boxes", kind, in_wg, out_wg),
+            sched,
+            check_once=("indices",),
+        )
+        return _launch_compiled(
+            compiled,
+            queue=queue,
+            wait_for=events,
+            src=src_arr.reshape(n_sel, stride),
+            indices=idx_arr,
+            out=out_dev.reshape(n_dst, stride),
+            accumulate=bool(accumulate),
+        )
+
+    try:
+        evt = _launch_scatter(transform_kind, inner_wg, outer_wg)
+    except cl.LogicError as exc:
+        if (
+            transform_kind == "gpu"
+            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+        ):
+            evt = _launch_scatter("cpu", 1, 1)
+        else:
+            raise
     attach_event(out_dev, evt)
     return out_dev, evt
 
@@ -814,34 +973,53 @@ def gather_leaf_particles(
         return out_arr, evt
 
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    weighted = w_arr is not None
-    sched = gather_leaf_particles_schedule(transform_kind, wg_size, weighted=weighted)
-    compiled = _get_compiled(
-        cache_owner,
-        queue.context,
-        ("gather_leaf_particles", weighted, transform_kind, wg_size),
-        sched,
-        check_once=("gather_idx",),
+    inner_wg, outer_wg = (
+        choose_gpu_2d_wg(queue, wg_size, n_q, n_leaves)
+        if transform_kind == "gpu"
+        else (1, 1)
     )
-    if weighted:
-        evt = _launch_compiled(
+    weighted = w_arr is not None
+
+    def _launch_gather_leaf(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+        sched = gather_leaf_particles_schedule(
+            kind, in_wg, weighted=weighted, outer_wg_size=out_wg
+        )
+        compiled = _get_compiled(
+            cache_owner,
+            queue.context,
+            ("gather_leaf_particles", weighted, kind, in_wg, out_wg),
+            sched,
+            check_once=("gather_idx",),
+        )
+        if weighted:
+            return _launch_compiled(
+                compiled,
+                queue=queue,
+                wait_for=events,
+                values=val_arr,
+                weights=w_arr,
+                gather_idx=idx_arr,
+                out=out_arr,
+            )
+        return _launch_compiled(
             compiled,
             queue=queue,
             wait_for=events,
             values=val_arr,
-            weights=w_arr,
             gather_idx=idx_arr,
             out=out_arr,
         )
-    else:
-        evt = _launch_compiled(
-            compiled,
-            queue=queue,
-            wait_for=events,
-            values=val_arr,
-            gather_idx=idx_arr,
-            out=out_arr,
-        )
+
+    try:
+        evt = _launch_gather_leaf(transform_kind, inner_wg, outer_wg)
+    except cl.LogicError as exc:
+        if (
+            transform_kind == "gpu"
+            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+        ):
+            evt = _launch_gather_leaf("cpu", 1, 1)
+        else:
+            raise
     attach_event(out_arr, evt)
     return out_arr, evt
 
@@ -884,23 +1062,41 @@ def scatter_add_leaf_particles(
         return out_dev, evt
 
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    sched = scatter_add_leaf_particles_schedule(transform_kind, wg_size)
-    compiled = _get_compiled(
-        cache_owner,
-        queue.context,
-        ("scatter_add_leaf_particles", transform_kind, wg_size),
-        sched,
-        check_once=("gather_idx",),
+    inner_wg, outer_wg = (
+        choose_gpu_2d_wg(queue, wg_size, n_q, n_leaves)
+        if transform_kind == "gpu"
+        else (1, 1)
     )
-    evt = _launch_compiled(
-        compiled,
-        queue=queue,
-        wait_for=events,
-        box_values=box_arr,
-        gather_idx=idx_arr,
-        out=out_dev,
-        accumulate=bool(accumulate),
-    )
+
+    def _launch_scatter_leaf(kind: str, in_wg: int, out_wg: int) -> cl.Event:
+        sched = scatter_add_leaf_particles_schedule(kind, in_wg, out_wg)
+        compiled = _get_compiled(
+            cache_owner,
+            queue.context,
+            ("scatter_add_leaf_particles", kind, in_wg, out_wg),
+            sched,
+            check_once=("gather_idx",),
+        )
+        return _launch_compiled(
+            compiled,
+            queue=queue,
+            wait_for=events,
+            box_values=box_arr,
+            gather_idx=idx_arr,
+            out=out_dev,
+            accumulate=bool(accumulate),
+        )
+
+    try:
+        evt = _launch_scatter_leaf(transform_kind, inner_wg, outer_wg)
+    except cl.LogicError as exc:
+        if (
+            transform_kind == "gpu"
+            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
+        ):
+            evt = _launch_scatter_leaf("cpu", 1, 1)
+        else:
+            raise
     attach_event(out_dev, evt)
     return out_dev, evt
 

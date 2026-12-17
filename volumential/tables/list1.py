@@ -33,7 +33,12 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
 from lanky.prelude import Nat, Real
-from volumential._runtime.device import _array_layout_cache_token, to_host
+from volumential._runtime.device import (
+    _array_layout_cache_token,
+    choose_gpu_2d_wg,
+    resolve_transform_kind,
+    to_host,
+)
 from volumential.kernels.symmetry import (
     CASE_ENCODING_BIAS_DEFAULT,
     _extract_symmetry_source_direction,
@@ -173,9 +178,14 @@ def list1_canon_csr_cpu_staged(
     pair_case: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_cases]],  # noqa: F821
     pair_scale: Arr[Fin[n_tboxes], Fin[pairs], np.float64],  # noqa: F821
     x_s: Scratch[Fin[n_tboxes], Fin[max_pairs], Fin[n_q], T_work],  # noqa: F821
+    y_t: Arr[Fin[n_tboxes], Fin[n_q], T_work],  # noqa: F821
+    *,
+    accumulate: Const[bool] = True,
 ):
-    """Accumulate canonical-orbit List 1 CSR pairs reusing per-pair private ``x_s``."""
+    """Accumulate canonical-orbit List 1 CSR pairs into contiguous ``y_t`` and scatter once."""
     for ti in target_gather_idx.dom:
+        for t0 in target_gather_idx.dom[ti]:
+            y_t[ti, t0] = 0.0
         for p in pair_sbox.dom[ti]:
             if p < max_pairs:
                 for t in case_inv_perm.dom[0]:
@@ -186,7 +196,7 @@ def list1_canon_csr_cpu_staged(
                         ]
                     ]
                 for t1 in target_gather_idx.dom[ti]:
-                    result[target_gather_idx[ti, t1]] += reduce_sum(
+                    y_t[ti, t1] += reduce_sum(
                         x_s[ti, p, s]
                         * canon_mats_T[
                             pair_mat_id[ti, p],
@@ -195,6 +205,11 @@ def list1_canon_csr_cpu_staged(
                         ]
                         for s in case_inv_perm.dom[0]
                     )
+        for t2 in target_gather_idx.dom[ti]:
+            if accumulate:
+                result[target_gather_idx[ti, t2]] += y_t[ti, t2]
+            else:
+                result[target_gather_idx[ti, t2]] = y_t[ti, t2]
 
 
 @kernel
@@ -260,45 +275,77 @@ def list1_box_disp_mass_schedule() -> Schedule:
     )
 
 
-@lru_cache(maxsize=4)
-def list1_zero_targets_schedule(transform_kind: str = "cpu") -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_zero_targets``."""
-    sched = Schedule(list1_zero_targets, target="opencl").on_groups(
-        list1_zero_targets.ti
+def _list1_2d_schedule(
+    k: Any,
+    transform_kind: str,
+    wg_size: int = 0,
+    outer_wg_size: int = 1,
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``(ti, t)`` List 1 kernels."""
+    if transform_kind == "cpu":
+        return Schedule(k, target="opencl").on_groups(k.ti)
+    if transform_kind != "gpu":
+        raise ValueError(
+            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
+        )
+    in_wg = int(wg_size)
+    out_wg = int(outer_wg_size)
+    if in_wg < 0 or out_wg < 1:
+        raise ValueError(
+            f"wg_size must be >= 0 and outer_wg_size >= 1, got {wg_size!r}, {outer_wg_size!r}"
+        )
+    if in_wg == 0:
+        return Schedule(k, target="opencl").on_groups(k.ti).on_items(k.t)
+    if in_wg == 1 and out_wg > 1:
+        return (
+            Schedule(k, target="opencl")
+            .split(k.ti, out_wg)
+            .on_groups(k.ti.outer, axis=0)
+            .on_items(k.ti.inner, axis=0)
+        )
+    if out_wg > 1:
+        return (
+            Schedule(k, target="opencl")
+            .split(k.ti, out_wg)
+            .on_groups(k.ti.outer, axis=1)
+            .on_items(k.ti.inner, axis=1)
+            .split(k.t, in_wg)
+            .on_groups(k.t.outer, axis=0)
+            .on_items(k.t.inner, axis=0)
+        )
+    return (
+        Schedule(k, target="opencl")
+        .on_groups(k.ti, axis=1)
+        .split(k.t, in_wg)
+        .on_groups(k.t.outer, axis=0)
+        .on_items(k.t.inner, axis=0)
     )
-    if transform_kind == "gpu":
-        return sched.on_items(list1_zero_targets.t)
-    if transform_kind != "cpu":
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-        )
-    return sched
 
 
-@lru_cache(maxsize=4)
-def list1_add_disp_schedule(transform_kind: str = "cpu") -> Schedule:
+@lru_cache(maxsize=64)
+def list1_zero_targets_schedule(
+    transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``list1_zero_targets``."""
+    return _list1_2d_schedule(
+        list1_zero_targets, transform_kind, wg_size, outer_wg_size
+    )
+
+
+@lru_cache(maxsize=64)
+def list1_add_disp_schedule(
+    transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_add_disp``."""
-    sched = Schedule(list1_add_disp, target="opencl").on_groups(list1_add_disp.ti)
-    if transform_kind == "gpu":
-        return sched.on_items(list1_add_disp.t)
-    if transform_kind != "cpu":
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-        )
-    return sched
+    return _list1_2d_schedule(list1_add_disp, transform_kind, wg_size, outer_wg_size)
 
 
-@lru_cache(maxsize=4)
-def list1_add_ext_schedule(transform_kind: str = "cpu") -> Schedule:
+@lru_cache(maxsize=64)
+def list1_add_ext_schedule(
+    transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_add_ext``."""
-    sched = Schedule(list1_add_ext, target="opencl").on_groups(list1_add_ext.ti)
-    if transform_kind == "gpu":
-        return sched.on_items(list1_add_ext.t)
-    if transform_kind != "cpu":
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-        )
-    return sched
+    return _list1_2d_schedule(list1_add_ext, transform_kind, wg_size, outer_wg_size)
 
 
 @lru_cache(maxsize=64)
@@ -308,6 +355,8 @@ def list1_canon_csr_cpu_staged_schedule(
     mat_dtype: np.dtype | type = np.float64,
     res_dtype: np.dtype | type = np.float64,
     work_dtype: np.dtype | type | None = None,
+    *,
+    accumulate: bool = True,
 ) -> Schedule:
     """Build a checked OpenCL schedule with private ``x_s`` window of size *n_q*."""
     nq = int(n_q)
@@ -318,7 +367,11 @@ def list1_canon_csr_cpu_staged_schedule(
     r_dt = np.dtype(res_dtype)
     w_dt = np.dtype(work_dtype) if work_dtype is not None else np.result_type(c_dt, m_dt)
     kern = list1_canon_csr_cpu_staged.specialize(
-        T_coef=c_dt, T_mat=m_dt, T_res=r_dt, T_work=w_dt
+        T_coef=c_dt,
+        T_mat=m_dt,
+        T_res=r_dt,
+        T_work=w_dt,
+        accumulate=bool(accumulate),
     )
     return (
         Schedule(kern, target="opencl")
@@ -328,19 +381,14 @@ def list1_canon_csr_cpu_staged_schedule(
     )
 
 
-@lru_cache(maxsize=4)
-def list1_canon_csr_gpu_schedule(transform_kind: str = "gpu") -> Schedule:
+@lru_cache(maxsize=64)
+def list1_canon_csr_gpu_schedule(
+    transform_kind: str = "gpu", wg_size: int = 0, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_canon_csr_gpu``."""
-    sched = Schedule(list1_canon_csr_gpu, target="opencl").on_groups(
-        list1_canon_csr_gpu.ti
+    return _list1_2d_schedule(
+        list1_canon_csr_gpu, transform_kind, wg_size, outer_wg_size
     )
-    if transform_kind == "gpu":
-        return sched.on_items(list1_canon_csr_gpu.t)
-    if transform_kind != "cpu":
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-        )
-    return sched
 
 
 # }}}
@@ -373,12 +421,12 @@ class GroupedOrbitMatrices:
 class GroupedOrbitDeviceData:
     """Device buffers for :class:`GroupedOrbitMatrices` cached per context."""
 
-    canon_mats_dev: cla.Array  # (n_mats, n_q, n_q)
     canon_mats_T_dev: cla.Array  # (n_mats, n_q, n_q)
     case_inv_perm_dev: cla.Array  # (n_cases, n_q) int32
     case_fwd_perm_dev: cla.Array  # (n_cases, n_q) int32
     mode_nmlz0_dev: cla.Array  # (n_q,)
     exterior_mode_nmlz_dev: cla.Array  # (n_tables, n_q)
+    canon_mats_dev: cla.Array | None = None  # deprecated; kept for API compat
 
 
 @dataclass(frozen=True)
@@ -577,10 +625,9 @@ def upload_grouped_orbit_matrices(
 ) -> GroupedOrbitDeviceData:
     """Upload :class:`GroupedOrbitMatrices` arrays to the OpenCL device once."""
     n_q = orbit_data.n_q_points
-    cm_flat = np.ascontiguousarray(orbit_data.canonical_matrices.reshape(-1, n_q, n_q))
+    cm_flat = orbit_data.canonical_matrices.reshape(-1, n_q, n_q)
     cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
     return GroupedOrbitDeviceData(
-        canon_mats_dev=cla.to_device(queue, cm_flat),
         canon_mats_T_dev=cla.to_device(queue, cm_T_flat),
         case_inv_perm_dev=cla.to_device(queue, orbit_data.case_inv_perm),
         case_fwd_perm_dev=cla.to_device(queue, orbit_data.case_fwd_perm),
@@ -756,8 +803,8 @@ def build_list1_loopy_plan(
             n_active_boxes=n_active,
             n_tboxes=n_tboxes,
             n_pairs=0,
-            box_gather_idx_dev=cla.to_device(queue, gather_idx),
-            target_gather_idx_dev=cla.to_device(queue, target_gather_idx),
+            box_gather_idx_dev=box_gather_idx_i32_dev,
+            target_gather_idx_dev=target_gather_idx_i32_dev,
             csr_starts_dev=cla.to_device(queue, np.zeros(n_tboxes + 1, dtype=np.int32)),
             pair_sbox_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
             pair_mat_id_dev=cla.to_device(queue, np.zeros(1, dtype=np.int32)),
@@ -844,8 +891,8 @@ def build_list1_loopy_plan(
         n_active_boxes=n_active,
         n_tboxes=n_tboxes,
         n_pairs=n_pairs,
-        box_gather_idx_dev=cla.to_device(queue, gather_idx),
-        target_gather_idx_dev=cla.to_device(queue, target_gather_idx),
+        box_gather_idx_dev=box_gather_idx_i32_dev,
+        target_gather_idx_dev=target_gather_idx_i32_dev,
         csr_starts_dev=cla.to_device(queue, csr_starts),
         pair_sbox_dev=pair_sbox_dev,
         pair_mat_id_dev=pair_mat_id_dev,
@@ -898,31 +945,13 @@ def _resolve_transform_kind(
     work_itemsize: int = 16,
 ) -> str:
     """Choose ``'cpu'`` or ``'gpu'`` Loopty transform for *queue* and *n_q*."""
+    _ = n_q, work_itemsize
     if requested not in ("auto", "cpu", "gpu"):
         raise ValueError(
             f"unknown list1_transform={requested!r}; expected 'auto', 'cpu', or 'gpu'"
         )
-    device = getattr(queue, "device", None)
-    max_wg = (
-        int(getattr(device, "max_work_group_size", 256))
-        if device is not None
-        else 256
-    )
-    if device is not None:
-        wi_sizes = getattr(device, "max_work_item_sizes", None)
-        if wi_sizes:
-            max_wg = min(max_wg, int(wi_sizes[0]))
-        local_mem = int(getattr(device, "local_mem_size", 0))
-        if local_mem > 0 and n_q * work_itemsize > local_mem:
-            max_wg = 0
-    if requested == "gpu":
-        return "gpu" if n_q <= max_wg else "cpu"
-    if requested == "cpu":
-        return "cpu"
-    device_is_cpu = bool(device is not None and (device.type & cl.device_type.CPU))
-    if device_is_cpu or n_q > max_wg:
-        return "cpu"
-    return "gpu"
+    kind, _ = resolve_transform_kind(queue, requested)
+    return kind
 
 
 def execute_list1_loopy(
@@ -967,6 +996,16 @@ def execute_list1_loopy(
     )
     transform_kind = _resolve_transform_kind(
         queue, n_q, transform, work_itemsize=work_dtype.itemsize
+    )
+    _, gpu_wg_cap = (
+        resolve_transform_kind(queue, "gpu")
+        if transform_kind == "gpu"
+        else ("cpu", 1)
+    )
+    gpu_in_wg, gpu_out_wg = (
+        choose_gpu_2d_wg(queue, gpu_wg_cap, n_q, plan.n_tboxes)
+        if transform_kind == "gpu"
+        else (0, 1)
     )
     ctx = queue.context
 
@@ -1045,86 +1084,95 @@ def execute_list1_loopy(
         )
 
     def _run_cpu_main() -> None:
-        if not accumulate:
-            zero_compiled = _get_wrangler_compiled(
-                wrangler,
-                ctx,
-                ("list1_zero_targets", "cpu"),
-                list1_zero_targets_schedule("cpu"),
-            )
-            _chain(
-                _launch_compiled(
-                    zero_compiled,
-                    queue=queue,
-                    wait_for=wait_for,
-                    result=out_pot_dev,
-                    target_gather_idx=target_gather_i32,
+        if plan.n_pairs == 0:
+            if not accumulate:
+                zero_compiled = _get_wrangler_compiled(
+                    wrangler,
+                    ctx,
+                    ("list1_zero_targets", "cpu"),
+                    list1_zero_targets_schedule("cpu"),
                 )
-            )
-
-        if plan.n_pairs > 0:
-            csr_counts_i32 = (
-                plan.csr_counts_i32_dev
-                if plan.csr_counts_i32_dev is not None
-                else (
-                    plan.csr_starts_dev.with_queue(queue)[1:]
-                    - plan.csr_starts_dev.with_queue(queue)[:-1]
-                ).astype(np.int32, queue=queue)
-            )
-            max_pairs = (
-                plan.max_pairs
-                if plan.max_pairs > 0
-                else int(csr_counts_i32.get(queue=queue).max()) + 1
-            )
-            res_dtype = np.dtype(out_pot_dev.dtype)
-            staged_deps = list(wait_for)
-            staged_deps.extend(getattr(csr_counts_i32, "events", ()))
-            staged_compiled = _get_wrangler_compiled(
-                wrangler,
-                ctx,
-                (
-                    "list1_canon_csr",
-                    n_q,
-                    coef_dtype.str,
-                    mat_dtype.str,
-                    res_dtype.str,
-                    work_dtype.str,
-                    "cpu",
-                ),
-                list1_canon_csr_cpu_staged_schedule(
-                    n_q, coef_dtype, mat_dtype, res_dtype, work_dtype
-                ),
-            )
-            _chain(
-                _launch_compiled(
-                    staged_compiled,
-                    queue=queue,
-                    wait_for=staged_deps,
-                    max_pairs=max_pairs,
-                    canon_mats_T=orbit_dev.canon_mats_T_dev,
-                    mode_coefs=mode_coefs_dev,
-                    result=out_pot_dev,
-                    case_inv_perm=orbit_dev.case_inv_perm_dev,
-                    case_fwd_perm=orbit_dev.case_fwd_perm_dev,
-                    box_gather_idx=box_gather_i32,
-                    target_gather_idx=target_gather_i32,
-                    pairs=csr_counts_i32,
-                    pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
-                    pair_mat_id=Rows(pair_mat_id_rows, offsets=plan.csr_starts_dev),
-                    pair_case=Rows(pair_case_rows, offsets=plan.csr_starts_dev),
-                    pair_scale=Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
+                _chain(
+                    _launch_compiled(
+                        zero_compiled,
+                        queue=queue,
+                        wait_for=wait_for,
+                        result=out_pot_dev,
+                        target_gather_idx=target_gather_i32,
+                    )
                 )
-            )
+            return
 
-    # 1. Main canonical-orbit CSR pass (CPU private-staged or GPU count-free Ragged)
+        csr_counts_i32 = (
+            plan.csr_counts_i32_dev
+            if plan.csr_counts_i32_dev is not None
+            else (
+                plan.csr_starts_dev.with_queue(queue)[1:]
+                - plan.csr_starts_dev.with_queue(queue)[:-1]
+            ).astype(np.int32, queue=queue)
+        )
+        max_pairs = (
+            plan.max_pairs
+            if plan.max_pairs > 0
+            else int(csr_counts_i32.get(queue=queue).max()) + 1
+        )
+        res_dtype = np.dtype(out_pot_dev.dtype)
+        y_t_dev = cla.empty(queue, (plan.n_tboxes, n_q), dtype=work_dtype)
+        staged_deps = list(wait_for)
+        staged_deps.extend(getattr(csr_counts_i32, "events", ()))
+        staged_compiled = _get_wrangler_compiled(
+            wrangler,
+            ctx,
+            (
+                "list1_canon_csr",
+                n_q,
+                coef_dtype.str,
+                mat_dtype.str,
+                res_dtype.str,
+                work_dtype.str,
+                bool(accumulate),
+                "cpu",
+            ),
+            list1_canon_csr_cpu_staged_schedule(
+                n_q,
+                coef_dtype,
+                mat_dtype,
+                res_dtype,
+                work_dtype,
+                accumulate=bool(accumulate),
+            ),
+        )
+        _chain(
+            _launch_compiled(
+                staged_compiled,
+                queue=queue,
+                wait_for=staged_deps,
+                max_pairs=max_pairs,
+                canon_mats_T=orbit_dev.canon_mats_T_dev,
+                mode_coefs=mode_coefs_dev,
+                result=out_pot_dev,
+                case_inv_perm=orbit_dev.case_inv_perm_dev,
+                case_fwd_perm=orbit_dev.case_fwd_perm_dev,
+                box_gather_idx=box_gather_i32,
+                target_gather_idx=target_gather_i32,
+                pairs=csr_counts_i32,
+                pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
+                pair_mat_id=Rows(pair_mat_id_rows, offsets=plan.csr_starts_dev),
+                pair_case=Rows(pair_case_rows, offsets=plan.csr_starts_dev),
+                pair_scale=Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
+                y_t=y_t_dev,
+            )
+        )
+
+    # 1. Main canonical-orbit CSR pass (CPU private-staged or GPU tiled count-free Ragged)
     if transform_kind == "cpu":
         _run_cpu_main()
     else:
         gpu_compiled = _get_wrangler_compiled(
             wrangler,
             ctx,
-            ("list1_canon_csr", "gpu"),
-            list1_canon_csr_gpu_schedule("gpu"),
+            ("list1_canon_csr", (gpu_in_wg, gpu_out_wg), "gpu"),
+            list1_canon_csr_gpu_schedule("gpu", gpu_in_wg, gpu_out_wg),
         )
         try:
             _chain(
@@ -1149,6 +1197,7 @@ def execute_list1_loopy(
         except cl.LogicError as exc:
             if exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
                 transform_kind = "cpu"
+                gpu_in_wg, gpu_out_wg = 0, 1
                 _run_cpu_main()
             else:
                 raise
@@ -1179,8 +1228,8 @@ def execute_list1_loopy(
         add_disp_compiled = _get_wrangler_compiled(
             wrangler,
             ctx,
-            ("list1_add_disp", transform_kind),
-            list1_add_disp_schedule(transform_kind),
+            ("list1_add_disp", (gpu_in_wg, gpu_out_wg), transform_kind),
+            list1_add_disp_schedule(transform_kind, gpu_in_wg, gpu_out_wg),
         )
         _chain(
             _launch_compiled(
@@ -1200,8 +1249,8 @@ def execute_list1_loopy(
         add_ext_compiled = _get_wrangler_compiled(
             wrangler,
             ctx,
-            ("list1_add_ext", transform_kind),
-            list1_add_ext_schedule(transform_kind),
+            ("list1_add_ext", (gpu_in_wg, gpu_out_wg), transform_kind),
+            list1_add_ext_schedule(transform_kind, gpu_in_wg, gpu_out_wg),
         )
         _chain(
             _launch_compiled(

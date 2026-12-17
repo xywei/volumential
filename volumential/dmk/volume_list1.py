@@ -540,7 +540,7 @@ def make_volume_dmk_solver(
     transform: str = "auto",
     dtype: Any = np.float64,
     case_encoding_bias: float = 1e-4,
-    max_workspace_bytes: int = 256 << 20,
+    max_workspace_bytes: int | None = None,
 ) -> DMKBoxTreeSolver:
     """Build a volume-integral :class:`~volumential.dmk.solver.DMKBoxTreeSolver`
     wired to *near_field_table*.
