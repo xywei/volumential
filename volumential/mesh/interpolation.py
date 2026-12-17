@@ -62,6 +62,7 @@ from volumential._runtime.device import (
     to_host,
 )
 from volumential._runtime.tensor_ops import (
+    copy_2d_contiguous,
     count_out_of_range,
     expand_csr_row_ids,
     scatter_boxes,
@@ -568,7 +569,9 @@ def box_mode_match(
                 if dim == 1:
                     box_mode_ids[ib, m] = where(valid, best_r_buf[ib, m, 0], m)
                     box_unmatched[ib, m] = where(
-                        valid & (min_d_buf[ib, m, 0] > tol), 1, 0
+                        valid & (min_d_buf[ib, m, 0] <= tol),
+                        0,
+                        where(valid, 1, 0),
                     )
                 elif dim == 2:
                     box_mode_ids[ib, m] = where(
@@ -578,12 +581,10 @@ def box_mode_match(
                     )
                     box_unmatched[ib, m] = where(
                         valid
-                        & (
-                            (min_d_buf[ib, m, 0] > tol)
-                            | (min_d_buf[ib, m, 1] > tol)
-                        ),
-                        1,
+                        & (min_d_buf[ib, m, 0] <= tol)
+                        & (min_d_buf[ib, m, 1] <= tol),
                         0,
+                        where(valid, 1, 0),
                     )
                 else:
                     box_mode_ids[ib, m] = where(
@@ -595,38 +596,33 @@ def box_mode_match(
                     )
                     box_unmatched[ib, m] = where(
                         valid
-                        & (
-                            (min_d_buf[ib, m, 0] > tol)
-                            | (min_d_buf[ib, m, 1] > tol)
-                            | (min_d_buf[ib, m, 2] > tol)
-                        ),
-                        1,
+                        & (min_d_buf[ib, m, 0] <= tol)
+                        & (min_d_buf[ib, m, 1] <= tol)
+                        & (min_d_buf[ib, m, 2] <= tol),
                         0,
+                        where(valid, 1, 0),
                     )
 
 
 @kernel
 def box_mode_invert(
     tbox_valid: Arr[Fin[n_tboxes], np.int32],  # noqa: F821
-    box_mode_ids: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
+    box_mode_ids: Arr[Fin[n_tboxes], Fin[n_modes], Fin[n_modes]],  # noqa: F821
     tbox_slot_idx: Arr[Fin[n_tboxes], Fin[n_modes], np.int32],  # noqa: F821
-    box_dup_err: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
+    box_mode_counts: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
     inv_src_slot: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
 ):
-    """Verify mode bijection per box and invert ``mode_id -> source_slot`` on device."""
+    """Count mode hits and invert ``mode_id -> source_slot`` in O(n_modes) per box."""
     for ib in tbox_valid.dom:
         valid = tbox_valid[ib] != 0
-        for mid in box_mode_ids.dom[ib]:
-            cnt = reduce_sum(
-                where(box_mode_ids[ib, m] == mid, 1, 0)
-                for m in box_mode_ids.dom[ib]
-            )
-            src_slot = reduce_sum(
-                where(box_mode_ids[ib, m] == mid, tbox_slot_idx[ib, m], 0)
-                for m in box_mode_ids.dom[ib]
-            )
-            box_dup_err[ib, mid] = where(valid & (cnt != 1), 1, 0)
-            inv_src_slot[ib, mid] = where(valid, src_slot, 0)
+        for mid in box_mode_counts.dom[ib]:
+            box_mode_counts[ib, mid] = where(valid, 0, 1)
+            inv_src_slot[ib, mid] = 0
+        if valid:
+            for m in box_mode_ids.dom[ib]:
+                mid = box_mode_ids[ib, m]
+                box_mode_counts[ib, mid] += 1
+                inv_src_slot[ib, mid] += tbox_slot_idx[ib, m]
 
 
 # }}}
@@ -926,6 +922,21 @@ def _stack_axis_arrays_device(queue, axes_arrays, dtype):
         arr = to_device(queue, axes_arrays[ax], dtype=dtype, contiguous=True)
         out[ax] = arr
     return out
+
+
+def _prepare_box_centers_device(queue, box_centers, dim: int, n_boxes: int, coord_dtype):
+    """Return a C-contiguous ``(dim, n_boxes)`` device view of *box_centers* without host round-trips."""
+    target_dtype = np.dtype(coord_dtype)
+    if isinstance(box_centers, cla.Array) and box_centers.context == queue.context:
+        if box_centers.shape == (dim, n_boxes):
+            return to_device(queue, box_centers, dtype=target_dtype, contiguous=True)
+        sliced = box_centers[:dim, :n_boxes]
+        packed, _ = copy_2d_contiguous(queue, sliced)
+        if np.dtype(packed.dtype) != target_dtype:
+            packed = packed.astype(target_dtype, queue=queue)
+        return packed
+    centers_h = to_host(queue, box_centers)[:dim, :n_boxes]
+    return to_device(queue, np.ascontiguousarray(centers_h, dtype=target_dtype))
 
 
 def _compute_leaves_to_nodes_lookup_tol(tree, tol):
@@ -1705,16 +1716,9 @@ def _build_box_mode_to_source_ids(
         np.result_type(tree.sources[0].dtype, tree.box_centers.dtype)
     )
     n_boxes = int(box_levels_dev.size)
-    box_centers_dev = to_device(
-        queue, tree.box_centers, dtype=coord_dtype, contiguous=True
+    box_centers_dev = _prepare_box_centers_device(
+        queue, tree.box_centers, dim, n_boxes, coord_dtype
     )
-    if box_centers_dev.shape != (dim, n_boxes):
-        box_centers_dev = to_device(
-            queue,
-            np.ascontiguousarray(
-                to_host(queue, box_centers_dev)[:dim, :n_boxes], dtype=coord_dtype
-            ),
-        )
     src_coords_dev = _stack_axis_arrays_device(queue, tree.sources[:dim], coord_dtype)
     interp_pts_dev = to_device(queue, interp_pts_arr, dtype=np.float64)
     mode_offsets_dev = cla.arange(queue, expected_modes, dtype=np.int32)
@@ -1761,21 +1765,22 @@ def _build_box_mode_to_source_ids(
             tree, traversal, q_order, interp_points_1d, queue, match_tol=match_tol
         )
 
-    box_dup_err_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
+    box_mode_ids_i32 = box_mode_ids_dev.astype(np.int32, queue=queue)
+    box_mode_counts_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
     inv_src_slot_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
     inv_compiled = box_mode_invert_schedule(tf, wg_size).compiled(queue.context)
     inv_compiled(
         queue=queue,
         tbox_valid=tbox_valid_dev,
-        box_mode_ids=box_mode_ids_dev,
+        box_mode_ids=box_mode_ids_i32,
         tbox_slot_idx=tbox_slot_idx_dev,
-        box_dup_err=box_dup_err_dev,
+        box_mode_counts=box_mode_counts_dev,
         inv_src_slot=inv_src_slot_dev,
     )
-    attach_event(box_dup_err_dev, inv_compiled.last_event)
+    attach_event(box_mode_counts_dev, inv_compiled.last_event)
     attach_event(inv_src_slot_dev, inv_compiled.last_event)
 
-    if count_out_of_range(queue, box_dup_err_dev.ravel(), 0, 1) > 0:
+    if count_out_of_range(queue, box_mode_counts_dev.ravel(), 1, 2) > 0:
         return _build_box_mode_to_source_ids_host(
             tree, traversal, q_order, interp_points_1d, queue, match_tol=match_tol
         )
@@ -2000,16 +2005,9 @@ def interpolate_volume_potential(
     work_dtype = np.dtype(np.result_type(val_dtype, np.float64))
 
     target_coords_dev = _stack_axis_arrays_device(queue, target_points, coord_dtype)
-    box_centers_dev = to_device(
-        queue, tree.box_centers, dtype=coord_dtype, contiguous=True
+    box_centers_dev = _prepare_box_centers_device(
+        queue, tree.box_centers, dim, n_boxes, coord_dtype
     )
-    if box_centers_dev.shape != (dim, n_boxes):
-        box_centers_dev = to_device(
-            queue,
-            np.ascontiguousarray(
-                to_host(queue, box_centers_dev)[:dim, :n_boxes], dtype=coord_dtype
-            ),
-        )
     pair_tpid_dev, _ = expand_csr_row_ids(queue, starts_i32_dev, n_pairs)
 
     pair_val_dev = cla.empty(queue, n_pairs, dtype=work_dtype)

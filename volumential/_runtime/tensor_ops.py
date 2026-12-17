@@ -357,7 +357,7 @@ def count_indexed_mismatch_kernel(
 @kernel
 def modulo_int_kernel(
     ids: Arr[Fin[n], T_int],  # noqa: F821
-    divisor: np.int32,
+    divisor: T_int,
     out: Arr[Fin[n], T_int],  # noqa: F821
 ):
     """Compute elementwise remainder ``out[i] = ids[i] % divisor``."""
@@ -1738,7 +1738,8 @@ def modulo_int(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Compute elementwise remainder ``ids_dev % divisor`` on device."""
-    if int(divisor) <= 0:
+    divisor_int = int(divisor)
+    if divisor_int <= 0:
         raise ValueError(f"divisor must be positive, got {divisor!r}")
     src_arr = ensure_contiguous_device(queue, ids_dev, wait_for=wait_for).ravel()
     n = int(src_arr.size)
@@ -1750,7 +1751,22 @@ def modulo_int(
         attach_event(out_empty, evt)
         return out_empty, evt
 
-    work_arr = cla.empty(queue, (n,), dtype=src_arr.dtype, allocator=allocator)
+    src_dtype = np.dtype(src_arr.dtype)
+    if src_dtype.kind not in "iu":
+        raise TypeError(f"ids_dev must have integer dtype, got {src_dtype}")
+    if divisor_int > int(np.iinfo(src_dtype).max):
+        if divisor_int > int(np.iinfo(np.int64).max):
+            raise ValueError(
+                f"divisor {divisor_int} exceeds maximum supported int64 range"
+            )
+        if events:
+            cl.enqueue_barrier(queue, wait_for=events)
+        src_arr = src_arr.with_queue(queue).astype(np.int64, queue=queue)
+        src_dtype = np.dtype(np.int64)
+        events = collect_events(events, src_arr)
+
+    divisor_scalar = src_dtype.type(divisor_int)
+    work_arr = cla.empty(queue, (n,), dtype=src_dtype, allocator=allocator)
     events = collect_events(events, work_arr)
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
 
@@ -1767,7 +1783,7 @@ def modulo_int(
             queue=queue,
             wait_for=events,
             ids=src_arr,
-            divisor=np.int32(divisor),
+            divisor=divisor_scalar,
             out=work_arr,
         )
 

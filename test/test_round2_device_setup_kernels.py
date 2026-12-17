@@ -19,6 +19,7 @@ from volumential._runtime.device import (
 from volumential._runtime.tensor_ops import (
     _pack_int_to_inexact_schedule,
     expand_csr_row_ids,
+    modulo_int,
     pack_int_to_inexact,
     permute_leaf_dofs,
 )
@@ -151,7 +152,7 @@ def test_compute_box_local_ids_and_validate_layout_on_device(
 ) -> None:
     """``_compute_box_local_ids`` and layout validation stay on device."""
     queue = _make_queue()
-    n_boxes = 128
+    n_boxes = 512
     n_q = 16
     n_pts = n_boxes * n_q
     rng = np.random.default_rng(42)
@@ -159,30 +160,47 @@ def test_compute_box_local_ids_and_validate_layout_on_device(
     counts = np.full(n_boxes, n_q, dtype=np.int32)
     active = np.arange(n_boxes, dtype=np.int32)
 
+    sorted_ids_dev = cla.to_device(queue, sorted_ids)
+    counts_dev = cla.to_device(queue, counts)
+    active_dev = cla.to_device(queue, active)
+    protected_ptrs = {
+        int(sorted_ids_dev.base_data.int_ptr),
+        int(counts_dev.base_data.int_ptr),
+        int(active_dev.base_data.int_ptr),
+    }
+
     tree = SimpleNamespace(
         sources_are_targets=True,
         ntargets=n_pts,
-        sorted_target_ids=cla.to_device(queue, sorted_ids),
-        box_target_counts_nonchild=cla.to_device(queue, counts),
+        sorted_target_ids=sorted_ids_dev,
+        box_target_counts_nonchild=counts_dev,
     )
-    active_dev = cla.to_device(queue, active)
     orig_get = cla.Array.get
 
-    def _reject_large_get(self, *args, **kwargs):
-        if int(self.size) >= n_boxes:
+    def _reject_input_get(self, *args, **kwargs):
+        ptr = int(self.base_data.int_ptr)
+        if ptr in protected_ptrs or int(self.size) >= n_boxes:
             raise AssertionError(
                 f"unexpected host download of size {self.size}"
             )
         return orig_get(self, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(cla.Array, "get", _reject_large_get)
+        patch.setattr(cla.Array, "get", _reject_input_get)
         local_ids = _compute_box_local_ids(queue, tree, n_q)
         _validate_table_box_particle_layout(
             queue, tree, active_dev, active_dev, n_q
         )
 
     np.testing.assert_array_equal(local_ids.get(queue), sorted_ids % n_q)
+
+    # Also verify modulo_int handles int64 divisors >= 2**31 without narrowing.
+    big_div = (1 << 32) + 7
+    big_ids = np.array([0, 17, big_div + 5, 2 * big_div + 11], dtype=np.int64)
+    rem_dev, _ = modulo_int(
+        queue, cla.to_device(queue, big_ids), big_div, out_dtype=np.int64
+    )
+    np.testing.assert_array_equal(rem_dev.get(queue), big_ids % big_div)
 
     bad_counts = counts.copy()
     bad_counts[17] = 12
@@ -291,8 +309,44 @@ def test_volume_potential_source_factored_perm_and_device_merge() -> None:
     assert merged_h.shape == (5,)
     assert np.all(np.isfinite(merged_h))
 
+    # Verify mixed-target values match separate inside-only / outside-only runs.
+    in_idx = [0, 1, 3]
+    out_idx = [2, 4]
+    in_only = actx.to_numpy(
+        src._eval_target_from_boxtree(
+            actx,
+            "in_only",
+            PointsTarget(
+                actx.from_numpy(np.ascontiguousarray(pts[:, in_idx]))
+            ),
+            knl,
+            (knl,),
+            pot_bt,
+            [density_bt],
+            {},
+        )
+    )
+    out_only = actx.to_numpy(
+        src._eval_target_from_boxtree(
+            actx,
+            "out_only",
+            PointsTarget(
+                actx.from_numpy(np.ascontiguousarray(pts[:, out_idx]))
+            ),
+            knl,
+            (knl,),
+            pot_bt,
+            [density_bt],
+            {},
+        )
+    )
+    np.testing.assert_allclose(merged_h[in_idx], in_only, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(
+        merged_h[out_idx], out_only, rtol=1e-14, atol=1e-14
+    )
 
-def test_expand_csr_row_ids_and_device_mode_matching() -> None:
+
+def test_expand_csr_row_ids_and_device_mode_matching(monkeypatch) -> None:
     """CSR expansion, mode matching, and coverage check run on device."""
     queue = _make_queue()
     starts = cla.to_device(queue, np.array([0, 3, 3, 4, 7], dtype=np.int32))
@@ -313,16 +367,18 @@ def test_expand_csr_row_ids_and_device_mode_matching() -> None:
             queue,
         )
 
-    # Device _build_box_mode_to_source_ids on 2D shuffled sources.
+    # Device _build_box_mode_to_source_ids on 2D shuffled sources with padded
+    # box_centers (shape (2, 32) > n_boxes=3) — stays 100% on device.
     pts_1d = np.array([0.2, 0.8], dtype=np.float64)
     sx = np.array([0.4, 0.1, 0.4, 0.1, 0.6, 0.9, 0.6, 0.9], dtype=np.float64)
     sy = np.array([0.4, 0.4, 0.1, 0.1, 0.1, 0.1, 0.4, 0.4], dtype=np.float64)
     srcs = np.empty(2, dtype=object)
     srcs[0] = cla.to_device(queue, sx)
     srcs[1] = cla.to_device(queue, sy)
-    centers_f = np.asfortranarray(
-        np.array([[0.5, 0.25, 0.75], [0.5, 0.25, 0.25]])
-    )
+    padded_centers = np.zeros((2, 32), dtype=np.float64, order="F")
+    padded_centers[:, :3] = np.array([[0.5, 0.25, 0.75], [0.5, 0.25, 0.25]])
+    centers_dev = cla.to_device(queue, padded_centers)
+    centers_ptr = int(centers_dev.base_data.int_ptr)
     tree = SimpleNamespace(
         dimensions=2,
         root_extent=1.0,
@@ -333,19 +389,42 @@ def test_expand_csr_row_ids_and_device_mode_matching() -> None:
             queue, np.array([8, 4, 4], dtype=np.int32)
         ),
         box_levels=cla.to_device(queue, np.array([0, 1, 1], dtype=np.int32)),
-        box_centers=cla.to_device(queue, centers_f),
+        box_centers=centers_dev,
         sources=srcs,
     )
     trav = SimpleNamespace(
         target_boxes=cla.to_device(queue, np.array([1, 2], dtype=np.int32))
     )
-    m2s_dev = mesh_interp._build_box_mode_to_source_ids(
-        tree, trav, 2, pts_1d, queue
-    )
+    orig_get = cla.Array.get
+
+    def _reject_centers_get(self, *args, **kwargs):
+        if int(self.base_data.int_ptr) == centers_ptr:
+            raise AssertionError("padded box_centers was copied to host")
+        return orig_get(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cla.Array, "get", _reject_centers_get)
+        m2s_dev = mesh_interp._build_box_mode_to_source_ids(
+            tree, trav, 2, pts_1d, queue
+        )
     m2s_host = mesh_interp._build_box_mode_to_source_ids_host(
         tree, trav, 2, pts_1d, queue
     )
     np.testing.assert_array_equal(m2s_dev.get(queue), m2s_host.get(queue))
+
+    # Duplicate mode detection raises ValueError via diagnostic fallback.
+    dup_srcs = np.empty(2, dtype=object)
+    dup_srcs[0] = cla.to_device(
+        queue, np.array([0.4, 0.4, 0.4, 0.1, 0.6, 0.9, 0.6, 0.9])
+    )
+    dup_srcs[1] = cla.to_device(
+        queue, np.array([0.4, 0.4, 0.1, 0.1, 0.1, 0.1, 0.4, 0.4])
+    )
+    dup_tree = SimpleNamespace(**{**vars(tree), "sources": dup_srcs})
+    with pytest.raises(ValueError, match="duplicate_mode_ids"):
+        mesh_interp._build_box_mode_to_source_ids(
+            dup_tree, trav, 2, pts_1d, queue
+        )
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])

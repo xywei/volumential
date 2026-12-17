@@ -362,7 +362,12 @@ def inverse_id_map(
         if mapped_ids.ndim == 1 and int(mapped_ids.size) < (1 << 31):
             from volumential._runtime.tensor_ops import invert_permutation
 
-            inv_dev, _ = invert_permutation(queue, mapped_ids)
+            inv_dev, evt = invert_permutation(queue, mapped_ids)
+            if (
+                queue.properties
+                & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
+            ):
+                evt.wait()
             return inv_dev
         host_ids = mapped_ids.get(queue)
         inv_host = np.zeros_like(host_ids)
