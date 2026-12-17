@@ -146,7 +146,8 @@ times. Every order from 1 to 16 is in the
 {download}`timing results <identity-laplace2d-timings.csv>`, with the raw
 series. Warm, the identity build was about as fast as Duffy's second call up
 to order 5 (both near 10 ms, mostly fixed costs) and about five times faster
-at order 16. Both builds take well under a second at every order. The
+at order 16. Warm, both builds took under 0.6 s at every order; Duffy's
+first call took 1.5 to 2.4 s from order 10 up, with a warm compile cache. The
 difference that matters in 2D is accuracy, above, and that the identity runs
 no OpenCL. Duffy at 48/151 took 0.019 to 0.023 s at order 3 and 0.047 to
 0.052 s at order 5 (second calls).
@@ -176,8 +177,9 @@ and `XDG_CACHE_HOME`) persisted across all runs and were not cleared, so the
 Duffy first calls ran with a warm cache. A first call with a cold cache adds
 code generation and compilation, which was not measured. Python was 3.12.14,
 NumPy 2.4.3 and SciPy 1.17.1, from `uv sync --frozen` of the lock. The
-measured library code is Volumential commit `b5a8579` of this change, on base
-`540944a`. Each time is the wall time of one `build_identity_table` call or
+measured library code is this change's table builder on base `540944a`; later
+commits of the change touched only the certificate's gradient scale, which no
+measured value depends on, documentation and tests. Each time is the wall time of one `build_identity_table` call or
 one `build_table` call, measured with `time.perf_counter()`.
 
 To reproduce one row through the public API:

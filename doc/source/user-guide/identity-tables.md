@@ -5,8 +5,10 @@ of a dimension-reducing identity, with Gauss quadrature for targets far from
 the source box: the 3D Laplace table, and the 2D Laplace table with its
 target-gradient tables `Laplace-Dx` and `Laplace-Dy`. It fills the same
 stored entries as the default Duffy build, to within Duffy's own quadrature
-error, without OpenCL and much faster, especially at high order; see
-{doc}`../benchmarks/identity-laplace3d` and
+error, without OpenCL. In 3D it is much faster, especially at high order; see
+{doc}`../benchmarks/identity-laplace3d`. In 2D it is about as fast as Duffy at
+low order, up to about five times faster at order 16, and far more accurate
+than Duffy at its default quadrature orders; see
 {doc}`../benchmarks/identity-laplace2d`. {doc}`../design-notes/identity-tables`
 explains the method. Duffy quadrature stays the default builder: nothing
 changes unless you call this module.

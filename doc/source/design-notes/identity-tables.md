@@ -212,8 +212,10 @@ one axis with the edge closed form along the other at each node; T, tensor
 Gauss. There is no face problem, so there is no face cap and no route `S2`.
 The threshold formula uses $A^2$ for the two axes. $\kappa$ is the potential
 of the unit square at its centre over the largest entry of the central row,
-both taken without the log term. A gradient table is built with the
-potential's plan:
+both taken without the log term. The gradient vanishes at the centre, the
+only node at order 1, so a gradient table's scale is the largest entry of
+the rows at the box's nodes, corners and edge midpoints. A gradient table is
+built with the potential's plan:
 
 - V rows take the Legendre derivative above;
 - strip rows take the closed-form derivatives of the edge moments;
