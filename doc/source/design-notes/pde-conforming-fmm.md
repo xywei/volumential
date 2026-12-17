@@ -91,11 +91,13 @@ below 4 (8 for fourth-order PDEs) are never muted. A purely greedy
 highest-degree choice, used until 2026-12, made $\|P_{\text{act}}\|_\infty$
 grow to $4 \times 10^4$ at $q = 8$, $10^8$ at $q = 10$ and $10^{16}$ at
 $q = 14$ (Laplace), and to $10^{10}$ at $q = 8$ with $|\hat{\sigma}| = 6.25$;
-the identity check, then absolute, failed at $q = 10$ and for Helmholtz and
-Yukawa at $q = 8$. With degree priority $\|P_{\text{act}}\|_\infty$ is at
-most 2.4 at $q = 8$ and 4.2 at $q = 10$ for $\hat{\sigma}$ from $-25$ to $25$,
-and 10 at $q = 14$ (Laplace), and the identity is checked relative to the
-sizes of the operators it multiplies. All off-self List 1 interactions and far-field P2M operate solely on
+the identity check failed at $q = 10$ and for Helmholtz and Yukawa at
+$q = 8$. With degree priority $\|P_{\text{act}}\|_\infty$ is at most 2.4 at
+$q = 8$ and 4.2 at $q = 10$ for $\hat{\sigma}$ from $-25$ to $25$, 6.9 at
+$q = 12$ with $|\hat{\sigma}|$ up to 25, and 10 at $q = 14$ (Laplace), and the
+identity residual stays below $10^{-12}$. The checks are absolute: the
+identity must hold to $10^{-10}$ and $\|P_{\text{act}}\|_\infty$ must not
+exceed $10^3$, so an ill-conditioned split is refused rather than used. All off-self List 1 interactions and far-field P2M operate solely on
 the stripped active modes `src_act` $= P_{\text{act}}\,\text{src\_raw}$ of
 dimension $n_{\text{src}} = q^d - (q - 4)^d = O(q^{d-1})$ (for second-order
 PDEs at $q \ge 5$ with `source_truncation="max"`). Paired with the
@@ -163,18 +165,23 @@ not smooth on $B$ when the source box is $B$ or touches it, and its projection
 error near the faces is large. Even the plain tables, evaluated anywhere but at
 the nodes, are inaccurate near faces and corners. Neither is the quantity a
 user sees. For a smooth density the jumps of neighbouring boxes cancel in the
-sum, and $r$ is a field that satisfies the homogeneous PDE on $B$. The
+sum, up to the mismatch of neighbouring boxes' interpolants on their shared
+faces, which is of the size of the discretisation error, and $r$ is a smooth
+field that satisfies the homogeneous PDE on $B$ to that accuracy. The
 accuracy that matters is that of the assembled potential of a smooth density
 at the nodes, against the exact potential and against the same run on plain
 tables. The measurements below use that yardstick.
 
 ### What $\mathcal{H}_p$ has to resolve
 
-$r$ is not low-degree. The particular solution $u_p$ is the minimum-norm
-polynomial solution for the full tensor Chebyshev modes, of total degree up to
-$3(q - 1) + 2$, and it is not orthogonal to the homogeneous solutions. So
-$r = u - u_p$ carries a homogeneous-solution component up to about that
-degree, on top of the neighbours' smooth fields. A target space that stops
+$r$ is not low-degree. The particular solution $u_p$ is a polynomial solution
+for the full tensor Chebyshev interpolant of the density, of total degree up
+to $3(q - 1) + 2$; any polynomial particular solution of that interpolant has
+that degree, and the minimum-norm $u_p$ is not orthogonal to the homogeneous
+solutions. So $r = u - u_p$ carries a homogeneous-solution component up to
+about that degree, on top of the neighbours' smooth fields. A particular
+solution orthogonal to the homogeneous polynomials lowers the needed degree
+by only about two. A target space that stops
 far below it truncates smooth content of $r$, and those errors do not cancel
 when the boxes are put together; the fix is the degree, not cancellation.
 With the 3D default $p = q + 1$ used until 2026-12, the node error exceeded the
@@ -222,8 +229,15 @@ $\Lambda$ its amplification. At the rule:
 Two degrees fewer is not enough: at $q = 10$ with 512 leaves, $p = 23$ left
 the node error 12 times the plain tables' on the compactly supported density
 below, and at $q = 8$, $p = 17$ left it 3.3 times on 64 leaves and 5.3 times
-on 512, while $p = 3q - 5$ matches them in both cases. 2D defaults and the fourth-order defaults
-are unchanged.
+on 512, while $p = 3q - 5$ matches them in both cases. 2D defaults and the
+fourth-order defaults are unchanged.
+
+At $q = 3$ the rule gives $p = 4$, the largest degree the 27 nodes accept
+($\mathcal{H}_5$ has 36 modes). It does not reach plain-table accuracy: on
+uniform trees of 64, 512 and 4,096 leaves and an adaptive tree, over five
+densities, the node error was 1.0 to 1.9 times the plain tables' (the earlier
+$p = 3$ gave 1.2 to 39). Where that matters, run $q = 3$ with
+`pde_conforming=False`.
 
 ### Measured accuracy and cost
 
@@ -281,18 +295,42 @@ and the ratios there carry little.
   (`_MAX_NODE_LEBESGUE` in {mod}`volumential.fmm.pde_conforming.engine`), the
   engine's set-up stops, `fallback_reason` records why, a `WARNING` is
   logged, and the wrangler evaluates the near field with the plain tables.
-  Accuracy is then the plain tables'; only the speed-up is lost.
+  Accuracy is then the plain tables'; only the speed-up is lost. This guards
+  against an unstable projection only. No shipped default comes near it (up
+  to $q = 16$ the largest $\Lambda$ is 25 for the 3D rule, 57 for the 3D
+  fourth-order default and 8 for the 2D defaults), and it does not detect a
+  degree too low for the remainder (the earlier $q + 1$ had $\Lambda$ of 5 to
+  19 and lost up to a factor of 6,300) nor density content discarded by a
+  truncated source space (below). The degree rule is what protects accuracy.
 - **Explicit low degree.** A `harm_deg` below the 3D rule is honoured, with a
-  `UserWarning` and a logged warning that the node error can exceed the plain
-  tables' by orders of magnitude.
-- **Muted stripping.** Degree-priority pivots and a relative identity check
-  (see {ref}`muted stripping <pde-conforming-muted-stripping>`) keep the split
-  well conditioned up to at least $q = 14$, with or without $\sigma$.
+  `UserWarning` attributed to the caller, saying that the node error can
+  exceed the plain tables' by orders of magnitude.
+- **Muted stripping.** Degree-priority pivots, an absolute identity check and
+  a bound on $\|P_{\text{act}}\|_\infty$ (see
+  {ref}`muted stripping <pde-conforming-muted-stripping>`). The split was
+  measured well conditioned up to $q = 14$ for Laplace and up to $q = 12$ with
+  $|\hat{\sigma}|$ up to 25.
+- **Parity of the rank-deficient projection.** At the rule's degrees
+  $V_{\mathcal{H}}$ has near-null directions on the grid (smallest kept
+  singular value, relative to the largest: $1 \times 10^{-4}$ at $q = 6$,
+  $4 \times 10^{-8}$ at $q = 8$, $7 \times 10^{-9}$ at $q = 10$). A single
+  truncated SVD mixes the $2^d$ parity sectors through them, so
+  $V_{\mathcal{H}} P_{\mathcal{H}}$ broke the reflection symmetry of the grid
+  by about machine epsilon over that value, and on multi-level trees the
+  local expansion's remainder outside $\mathcal{H}_p$ failed its $2^d$ parity
+  fold (Helmholtz and Yukawa at $q = 8$). $P_{\mathcal{H}}$ is therefore built
+  per parity sector, with one rank cut, and each row is restricted exactly to
+  its sector; the local-to-target map $P_{\mathcal{H}} V_{\text{loc}}$ keeps
+  only its same-parity blocks. The fold check keeps its default tolerance.
+- **Rounding floor.** $P_{\mathcal{H}}$ is applied in the coefficients of
+  $\mathcal{H}_p$, where the near-null directions make its entries large, so
+  rounding in those coefficients reaches the nodes at about machine epsilon
+  over the smallest kept singular value: about $10^{-12}$ of the data at
+  $q = 6$, $4 \times 10^{-9}$ at $q = 8$ and $2 \times 10^{-8}$ at $q = 10$,
+  measured on random and smooth nodal data against an orthonormal-basis
+  projection (the per-sector construction leaves it unchanged). This is far
+  below the plain tables' node error at those orders on the trees above.
 - **Parameterised PDEs.** The guard $|\sigma| b_{\max}^2 \le 25$ is unchanged.
-  On multi-level trees, where $\hat{\sigma}$ varies by level, the local
-  expansion's residual outside $\mathcal{H}_p$ is a difference of matrices
-  much larger than itself; its parity check is now relative to their size
-  (it failed at $p \ge 17$ before).
 
 ### The other knobs at the new degree
 
@@ -314,16 +352,30 @@ stay opt-in.
 
 ### Scope
 
-Measured: 3D Laplace for $q = 4$ to 10, Helmholtz and Yukawa for $q = 6$ and
-8, uniform trees of 8 to 4,096 leaves and one adaptive tree. Covered by the
-rule and the computed checks but not measured end to end: $q \ge 12$, and the
-3D fourth-order kernels, whose default degree is unchanged.
+Measured end to end: 3D Laplace for $q = 3$ to 10, Helmholtz at $q = 6$, 7,
+8 and 10 and Yukawa at $q = 6$, 8 and 9 ($k$ and $\lambda$ from 5 to 15),
+uniform trees of 8 to 4,096 leaves and adaptive trees. Not measured end to end: $q \ge 11$, where
+the rounding floor keeps growing with $q$ and no computed check sees it, and
+the 3D fourth-order kernels, whose default degree is unchanged and which are
+probably affected by the same mechanism.
+
+One measured limit: Helmholtz at $q = 10$ on 8 leaves with $k = 10$, where
+$|\hat{\sigma}| = k^2 b^2 = 25$ sits at the guard, left the node error 3.8
+times the plain tables' on the compactly supported density of the tests
+($2.0 \times 10^{-5}$ against $7.5 \times 10^{-5}$; 1.03 on the Gaussian),
+with or without muted stripping and before the per-parity projector as well;
+$p = 27$ is refused there by the projector's range check. At
+$|\hat{\sigma}| = 6.25$ ($k = 5$ on 8 leaves, or $k = 10$ on 64 leaves) the
+same case gives 1.00 to 1.22, and Helmholtz at $q = 8$ with
+$|\hat{\sigma}| = 25$ gives 1.00. Parameterised PDEs near the guard at the
+highest orders may need a tighter guard; that is not changed here.
 
 ### Provenance
 
-Measured on this branch at the revision that introduces the rule, with the
-repository's locked environment (`uv sync --frozen --extra test`, Python
-3.12), on the PoCL 7.0 CPU device (LLVM 19.1.7; device type `CPU`) of an AMD
+The tables above were measured with the code of commit `5979b9f`, which
+introduces the rule, with the repository's locked environment
+(`uv sync --frozen --extra test`, Python 3.12, `pyfmmlib` at the `fmmlib`
+extra's pinned commit), on the PoCL 7.0 CPU device (LLVM 19.1.7; device type `CPU`) of an AMD
 EPYC Zen 5 server CPU with hardware FMA, `POCL_MAX_PTHREAD_COUNT=4` and
 `OMP_NUM_THREADS=4`, on a shared host. `pyvkfft` was not installed, so sumpy
 used its loopy FFT. Tables: default `DuffyBuildConfig` (tanh-sinh-fast,
@@ -343,9 +395,27 @@ passes after a first pass that generated the code, stage times summed over
 `form_multipoles`, `eval_direct` and `eval_locals` for the near field, and
 `drive_volume_fmm` for the whole pass; plain and default timed one after the
 other in one process. The "before" column is the same measurement on `main`
-at 82b7c3f, from an earlier session on the same host class. The rank,
-Lebesgue-constant and pivot figures are computed by the functions named above
-and reproduce without tables. `test/test_pde_conforming_3d_accuracy.py`
+at 82b7c3f, from an earlier session on the same host class. The $q = 3$ figures,
+and the odd orders and extra kernels listed under the scope, were measured the
+same way with the same code on further densities: at $q = 3$, FMM order 10, on
+uniform trees of 64, 512 and 4,096 leaves and an adaptive tree refined twice
+towards $(-0.2, 0.15, 0.1)$ (fraction 0.3), with $u$ equal to
+$e^{-200 |x - (0.125, 0.0625, -0.125)|^2}$ (centred on leaf edges),
+$e^{-150 |x - a|^2} - 0.7\, e^{-350 |x - b|^2}$ with
+$a = (-0.06, 0.05, 0.02)$ and $b = (0.09, -0.04, -0.07)$,
+$(25 \rho_1^2 - 40 \rho_2 \rho_3 + 0.1)\, e^{-120 |\rho|^2}$ with
+$\rho = x - (-0.04, 0.06, 0.03)$,
+$e^{-130 |x - c|^2} \sin(25 (x_1 - 0.02) - 10 (x_2 - 0.03) + 15 (x_3 + 0.05) + 0.4)$
+with $c = (0.02, 0.03, -0.05)$, and
+$(1 - |x - (-0.1, 0.07, 0.05)|^2 / 0.4^2)_+^5$. The per-parity projector
+and the absolute stripping checks came after (commit `6d93294`); they change
+node values only at the rounding level, which was re-checked against the plain
+tables on 8 leaves with the two densities of
+`test/test_pde_conforming_3d_accuracy.py` (Laplace at $q = 6$, 8 and 10 and
+Helmholtz with $k = 10$ at $q = 8$: 0.95 to 1.21; Helmholtz with $k = 10$ at
+$q = 10$: see the scope) and by the `full_accuracy` tests. The rank,
+Lebesgue-constant, singular-value, rounding-floor and pivot figures are
+computed by the functions named above and reproduce without tables. `test/test_pde_conforming_3d_accuracy.py`
 checks the same claims at smaller sizes (default suite) and at $q = 8$ and 10
 (`full_accuracy`).
 
