@@ -102,7 +102,9 @@ used, the face problems by method, and wall time by stage.
   node counts.
 - `row_node_cap` ($8q + 32$) and `face_node_cap` ($32q$): the most Gauss
   nodes per axis of a quadrature row and of a semi-analytic face.
-- `max_q_order` (16): the highest order accepted.
+- `max_q_order` (16): the highest order accepted, a positive integer. The
+  tests cover orders 1 to 16; a higher value is accepted at the caller's
+  discretion, and rows without an admissible route are still refused.
 
 A row with no admissible route raises
 {class}`~volumential.tables.identity.routes.IdentityRouteError`, which names the

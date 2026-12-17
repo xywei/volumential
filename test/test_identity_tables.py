@@ -724,6 +724,15 @@ def test_inputs_are_validated():
         IdentityBuildConfig(route_threshold_cap=0.5)
     with pytest.raises(ValueError):
         IdentityBuildConfig(row_node_cap=0)
+    # a NaN limit compared false and disabled the order check
+    for bad in (float("nan"), float("inf"), 16.5, 0, True):
+        with pytest.raises(ValueError, match="max_q_order"):
+            IdentityBuildConfig(max_q_order=bad)
+    for name in ("row_node_cap", "face_node_cap"):
+        for bad in (float("nan"), float("inf"), 2.5):
+            with pytest.raises(ValueError, match=name):
+                IdentityBuildConfig(**{name: bad})
+    assert IdentityBuildConfig(max_q_order=8).max_q_order == 8
 
 
 # }}}

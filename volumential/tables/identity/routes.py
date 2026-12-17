@@ -40,6 +40,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -87,6 +88,16 @@ class IdentityRouteError(RuntimeError):
     """
 
 
+def _is_positive_integer(val: Any) -> bool:
+    """Whether *val* is a positive integer value (not a bool, NaN or inf)."""
+    if isinstance(val, bool):
+        return False
+    try:
+        return int(val) == val and val >= 1
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 @dataclass(frozen=True)
 class IdentityBuildConfig:
     """Settings of the identity table builder.
@@ -101,7 +112,9 @@ class IdentityBuildConfig:
         ``None`` means ``8 q + 32``.
     :attr face_node_cap: most Gauss nodes of a semi-analytic face; ``None``
         means ``32 q``.
-    :attr max_q_order: highest supported order.
+    :attr max_q_order: highest order accepted, a positive integer.  The
+        default 16 is the tested range; a higher value is accepted, and rows
+        without an admissible route are still refused.
     """
 
     route_threshold_cap: float = 100.0
@@ -124,11 +137,12 @@ class IdentityBuildConfig:
             raise ValueError(f"quadrature_tolerance must be in (0, 1), got {tol!r}")
         for name in ("row_node_cap", "face_node_cap"):
             val = getattr(self, name)
-            if val is not None and (isinstance(val, bool) or int(val) != val
-                                    or val < 1):
-                raise ValueError(f"{name} must be a positive integer or None")
-        if isinstance(self.max_q_order, bool) or self.max_q_order < 1:
-            raise ValueError("max_q_order must be a positive integer")
+            if val is not None and not _is_positive_integer(val):
+                raise ValueError(
+                    f"{name} must be a positive integer or None, got {val!r}")
+        if not _is_positive_integer(self.max_q_order):
+            raise ValueError(
+                f"max_q_order must be a positive integer, got {self.max_q_order!r}")
 
     def row_cap(self, q_order: int) -> int:
         """Most Gauss nodes per axis of a slab or tensor row at this order."""
