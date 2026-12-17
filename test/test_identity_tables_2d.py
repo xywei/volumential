@@ -449,6 +449,64 @@ def test_dy_is_the_axis_swap_of_dx():
     assert np.max(np.abs(dy - swapped)) < 1e-13 * np.max(np.abs(dy))
 
 
+@pytest.mark.parametrize("axis", [None, 0, 1])
+def test_kernel_has_no_overflow_and_is_unchanged_in_the_normal_range(axis):
+    import mpmath as mp
+
+    channel = LogDistanceChannel(target_derivative=axis)
+    # offsets whose r^2 overflows or underflows, and their mirror images
+    far = np.array([[1e160, 1.0], [1.0, -1e160], [-3e200, 4e200],
+                    [1.5e154, 1.5e154], [2e-170, -1e-170], [1e-300, 0.0],
+                    [0.0, 3e-160], [1e300, 1e-300]])
+    got = channel.kernel(far[:, 0], far[:, 1])
+    assert np.all(np.isfinite(got))
+    with mp.workdps(30):
+        for (a, b), value in zip(far, got, strict=True):
+            ma, mb = mp.mpf(float(a)), mp.mpf(float(b))
+            r2 = ma * ma + mb * mb
+            want = (mp.log(r2) / 2 if axis is None
+                    else -(ma, mb)[axis] / r2)
+            # a result below the normal range has only a few digits: allow
+            # a few units of the smallest subnormal there
+            assert value == pytest.approx(float(want), rel=1e-15, abs=1e-322), (
+                a, b)
+    # inside the normal range the plain formula is kept bit for bit, in the
+    # broadcast shapes of the tensor route
+    rng = np.random.default_rng(7)
+    mags = 10.0 ** rng.uniform(-149, 149, (3, 5, 1))
+    d0 = mags * rng.choice([-1.0, 1.0], mags.shape)
+    d1 = 10.0 ** rng.uniform(-149, 149, (1, 1, 4))
+    d1[0, 0, 0] = 0.0
+    r2 = d0 * d0 + d1 * d1
+    plain = (0.5 * np.log(r2) if axis is None
+             else -(d0, d1)[axis] / r2)
+    np.testing.assert_array_equal(channel.kernel(d0, d1), plain)
+
+
+@pytest.mark.parametrize("q", [1, 3])
+def test_rows_of_a_target_beyond_the_square_of_double_range(q):
+    # 1e160 squared overflows a double; the rows are those of a point source
+    # at that distance, to rounding
+    w = np.polynomial.legendre.leggauss(q)[1] / 2
+    mass = np.outer(w, w).ravel()
+    pts = np.array([[1e160, 0.5], [0.5, -1e160]])
+    value = identity_cardinal_rows(pts, q)
+    np.testing.assert_allclose(
+        value, -math.log(1e160) / (2 * math.pi) * np.vstack([mass, mass]),
+        rtol=1e-13, atol=0)
+    dx = identity_cardinal_rows(pts, q, kernel_type="Laplace-Dx")
+    dy = identity_cardinal_rows(pts, q, kernel_type="Laplace-Dy")
+    # d/dx_t of -(1/(2 pi)) log |x_t - y| is -(1/(2 pi)) (x_t - y) / r^2
+    np.testing.assert_allclose(dx[0], -1e-160 / (2 * math.pi) * mass,
+                               rtol=1e-13, atol=0)
+    np.testing.assert_allclose(dy[1], 1e-160 / (2 * math.pi) * mass,
+                               rtol=1e-13, atol=0)
+    # across the far direction the derivative is about 1e-320
+    for r in (dx[1], dy[0]):
+        assert np.all(np.isfinite(r))
+        assert np.max(np.abs(r)) < 1e-300
+
+
 # }}}
 
 
