@@ -330,6 +330,7 @@ class ExpansionWranglerInterface:
         list1_only: bool,
         n_fields: int,
         check_finite: bool,
+        canonical_src_weights: bool = False,
     ) -> AbstractContextManager[None]:
         """Return a context manager scoping transient per-pass wrangler state."""
         return nullcontext()
