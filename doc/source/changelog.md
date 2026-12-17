@@ -11,6 +11,18 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#310](https://github.com/xywei/volumential/pull/310) — extend
+  {mod}`volumential.tables.identity` to the 2D Laplace table and its
+  target-gradient tables `Laplace-Dx` and `Laplace-Dy`, from closed-form
+  edge moments and the 2D Euler identity, whose rank-one log term matches
+  the existing 2D level law. Against independent extended-precision
+  references the three tables are within 1.3e-13 of the table scale at
+  orders 3 to 16, where Duffy at its default orders is 3.7e-4 off on the
+  gradients at order 8; warm, the build is about as fast as Duffy up to
+  order 5 and about five times faster at order 16, without OpenCL. **What
+  changes for existing callers:** nothing. Duffy quadrature stays the
+  default and the reference, and the 2D level law is unchanged
+  ({doc}`benchmarks/identity-laplace2d`).
 : [#305](https://github.com/xywei/volumential/pull/305) — add a second
   builder for the 3D Laplace near-field table,
   {mod}`volumential.tables.identity`. It computes the stored entries from
