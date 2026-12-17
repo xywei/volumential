@@ -157,7 +157,8 @@ def make_planar_route_setup(
     scale is the largest entry of that central row of *channel*'s own table
     for the unit box (``b = 1``), with the potential's log term; for a
     gradient, which vanishes at the centre, the largest entry of the rows at
-    every node of the box.
+    every node of the box and at its corners and edge midpoints (at
+    ``q = 1`` the centre is the only node).
 
     :arg nodes: the cardinal nodes in the reference frame; the Gauss-Legendre
         nodes of order *q_order* by default.
@@ -191,8 +192,10 @@ def make_planar_route_setup(
         row = value_row
     else:
         grid = np.stack(np.meshgrid(nodes, nodes, indexing="ij"), axis=-1)
-        row = _rows_identity(grid.reshape(-1, 2), provisional, channel, region,
-                             _Counters())
+        rim = np.array([[a, b] for a in (-1.0, 0.0, 1.0) for b in (-1.0, 0.0, 1.0)
+                        if (a, b) != (0.0, 0.0)])
+        targets = np.concatenate([grid.reshape(-1, 2), rim])
+        row = _rows_identity(targets, provisional, channel, region, _Counters())
     # the unit box: one reference unit is half a box width
     half = 0.5
     if channel.has_log_term:
