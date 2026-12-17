@@ -528,7 +528,7 @@ class FPNDSumpyExpansionWrangler(
 
     m2l_work_array_zeros = m2l_preproc_mpole_expansion_zeros
 
-    def run_opencl_fft(self, actx, input_vec, inverse, wait_for):
+    def run_opencl_fft(self, actx, input_vec, *args, **kwargs):
         """Run Sumpy's OpenCL FFT with pure Python ``int`` shape dimensions.
 
         Loopy's generated FFT invoker computes ``itemsize * Nbatch0 * n_fft``
@@ -541,7 +541,7 @@ class FPNDSumpyExpansionWrangler(
                 tuple(int(dim) for dim in input_vec.shape)
             )
         return SumpyExpansionWrangler.run_opencl_fft(
-            self, actx, input_vec, inverse, wait_for
+            self, actx, input_vec, *args, **kwargs
         )
 
     def multipole_expansion_zeros(self, actx=None) -> FMMArray:
