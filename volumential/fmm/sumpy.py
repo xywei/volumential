@@ -495,6 +495,55 @@ class FPNDSumpyExpansionWrangler(
     def _actx(self):
         return self.tree_indep._setup_actx
 
+    @property
+    @memoize_method
+    def tree_level_start_box_nrs(self) -> np.ndarray:
+        """Return host ``level_start_box_nrs`` promoted to ``int64``.
+
+        Prevents 32-bit signed integer overflow in Sumpy's
+        ``build_csr_level_starts`` and M2L work-buffer allocation when
+        ``tree.box_id_dtype`` is ``int32`` and per-level expansion buffers
+        exceed 2 GiB.
+        """
+        assert self.tree.level_start_box_nrs is not None
+        return np.asarray(
+            self._actx.to_numpy(self.tree.level_start_box_nrs), dtype=np.int64
+        )
+
+    def m2l_preproc_mpole_expansion_zeros(self, actx, template_ary):
+        """Allocate per-level preprocessed M2L buffers with Python ``int`` shapes."""
+        level_starts = self.m2l_preproc_mpole_expansions_level_starts()
+        result = []
+        for level in range(self.tree.nlevels):
+            expn_start, expn_stop = level_starts[level : level + 2]
+            box_start, box_stop = self.tree_level_start_box_nrs[level : level + 2]
+            n_entries = int(expn_stop) - int(expn_start)
+            n_boxes = int(box_stop) - int(box_start)
+            exprs_level = actx.np.zeros(
+                n_entries,
+                dtype=self.preprocessed_mpole_dtype,
+            ).reshape(n_boxes, -1)
+            result.append(exprs_level)
+        return result
+
+    m2l_work_array_zeros = m2l_preproc_mpole_expansion_zeros
+
+    def run_opencl_fft(self, actx, input_vec, inverse, wait_for):
+        """Run Sumpy's OpenCL FFT with pure Python ``int`` shape dimensions.
+
+        Loopy's generated FFT invoker computes ``itemsize * Nbatch0 * n_fft``
+        using the element type of ``input_vec.shape``; when ``shape`` holds
+        ``np.int32`` scalars from ``box_id_dtype``, buffers >= 2 GiB overflow
+        32-bit signed arithmetic and fail in ``DeferredAllocator``.
+        """
+        if any(type(dim) is not int for dim in input_vec.shape):
+            input_vec = input_vec.reshape(
+                tuple(int(dim) for dim in input_vec.shape)
+            )
+        return SumpyExpansionWrangler.run_opencl_fft(
+            self, actx, input_vec, inverse, wait_for
+        )
+
     def multipole_expansion_zeros(self, actx=None) -> FMMArray:
         """Return zeroed multipole-expansion storage."""
         return SumpyExpansionWrangler.multipole_expansion_zeros(

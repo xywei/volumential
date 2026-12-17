@@ -1359,3 +1359,90 @@ def test_live_pyfmmlib_pde_conforming_integration(fp64_queue, tmp_path, dim, ker
         f"Live pyfmmlib {dim}D {kernel_kind} rel_ex={rel_ex:.3e} (err_ref={err_ref:.3e})"
     )
     assert rel_ex <= max(5.0 * err_ref, 5e-3 if dim == 2 else 3e-2)
+
+
+def test_fmmlib_pde_conforming_2d_high_order_q12_l2p_exact(fp64_queue, tmp_path):
+    """Regression test: equilibrated D_k sparsification preserves machine-precision L2P at 2D q=12.
+
+    At high quadrature order (2D q=12, deg_H=23), Sumpy's VolumeTaylor basis
+    columns scale down to ~1e-29 (1/23! * 2^-23), so raw column-max thresholding
+    of D_k = P_H @ V_loc can drop genuine O(1) low-degree entries whenever
+    amplified roundoff noise in high-degree rows exceeds 1e13 * |D_k[0, 0]|.
+    """
+    from volumential.fmm.pde_conforming.basis import _sparsify_projected_matrix
+
+    pts_np, _w_np, tree, trav, target_kernels, nft = _build_problem(
+        fp64_queue, tmp_path, dim=2, q=12, level=3, kernel_kind="laplace"
+    )
+    _ = pts_np
+    ti = _AnalyticFMMLibTreeIndep(fp64_queue.context, None, None, target_kernels)
+
+    for p_fmm in (12, 18):
+        w_ref = _MockFMMLibWrangler(
+            ti,
+            fp64_queue,
+            tree,
+            nft,
+            np.complex128,
+            lambda *_a, p=p_fmm: p,
+            12,
+            traversal=trav,
+            list1_extra_kwargs={"infer_kernel_scaling": True},
+            pde_conforming=False,
+        )
+        w_pde = _MockFMMLibWrangler(
+            ti,
+            fp64_queue,
+            tree,
+            nft,
+            np.complex128,
+            lambda *_a, p=p_fmm: p,
+            12,
+            traversal=trav,
+            list1_extra_kwargs={"infer_kernel_scaling": True},
+            pde_conforming=True,
+        )
+        eng = w_pde._pde_conforming_engine
+        assert eng is not None
+        eng._ensure_l2p_setup()
+
+        # Verify exact L2P parity on both random and realistic decaying expansions
+        rng = np.random.default_rng(1200 + p_fmm)
+        loc = w_ref.local_expansion_zeros()
+        loc[:] = rng.standard_normal(loc.shape) + 1j * rng.standard_normal(loc.shape)
+        pot_ref, _ = w_ref.eval_locals(
+            w_ref.traversal.level_start_target_box_nrs,
+            w_ref.traversal.target_boxes,
+            loc,
+        )
+        pot_pde, _ = w_pde.eval_locals(
+            w_pde.traversal.level_start_target_box_nrs,
+            w_pde.traversal.target_boxes,
+            loc,
+        )
+        rel_diff = float(np.linalg.norm(pot_pde - pot_ref) / np.linalg.norm(pot_ref))
+        assert rel_diff < 1e-13, f"2D q=12 p={p_fmm} L2P rel_diff={rel_diff:.3e}"
+
+        # No spurious roundoff tail matrix when p_fmm <= deg_H (= 23)
+        st = eng._target_states[0]
+        for info in st.l2p_by_lev.values():
+            assert info["tail_oct_pmat"] is None
+
+        # Simulate Fortran pyfmmlib ULP perturbation (1e-15) in V_loc and verify
+        # equilibrated sparsification never drops low-degree modes.
+        v_loc = eng._probe_fmmlib_taeval(eng._pts_c_unit, 1.0, 1.0, p_fmm)[0]
+        v_loc_noisy = v_loc + 1e-15 * (
+            rng.standard_normal(v_loc.shape) + 1j * rng.standard_normal(v_loc.shape)
+        )
+        d_clean = _sparsify_projected_matrix(
+            eng._P_H_base_unit @ v_loc_noisy,
+            eng._V_H_base_unit,
+            eng._w_c_unit,
+        )
+        recon_err = float(
+            np.max(np.abs(eng._V_H_base_unit @ d_clean - v_loc_noisy))
+            / np.max(np.abs(v_loc_noisy))
+        )
+        assert recon_err < 1e-11, (
+            f"2D q=12 p={p_fmm} perturbed D_clean recon_err={recon_err:.3e}"
+        )

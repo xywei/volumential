@@ -755,6 +755,7 @@ class DMKBoxTreeSolver:
         self.local_evaluator = local_evaluator
         self.exclude_self = bool(exclude_self)
         self.volume_projection = bool(volume_projection)
+        self._user_max_workspace_bytes = max_workspace_bytes
         if max_workspace_bytes is None:
             resolved_ws = _default_workspace_bytes(queue)
         else:
@@ -1098,13 +1099,6 @@ class DMKBoxTreeSolver:
         )
         self.box_to_proxy_slot_host = box_to_proxy_slot
 
-        # Finalize diff PW plans with compact proxy slot indices + optional
-        # memory-bounded slabs (directional) or target chunks (CSR).
-        self.diff_pw_plans: list[Any] = [
-            self._finalize_pw_plan(queue, lp_plan, box_to_proxy_slot)
-            for lp_plan in raw_diff_plans
-        ]
-
         # Build compact per-level octant child/parent index maps (only for
         # children stored in proxy_q/proxy_u) and record parent/octant for every
         # streamed leaf box.
@@ -1278,6 +1272,31 @@ class DMKBoxTreeSolver:
             tuple[int, int, int], list[tuple[int, cla.Array, cla.Array]]
         ] = {}
 
+        # Tighten default workspace budget on GPUs after subtracting the actual
+        # persistent device footprint (proxy shards, gather/octant tables, PW
+        # metadata, and I/O buffers) while keeping ~15% VRAM headroom.
+        if self._user_max_workspace_bytes is None:
+            dev = getattr(queue, "device", None)
+            if dev is not None and bool(dev.type & cl.device_type.GPU):
+                gmem = int(getattr(dev, "global_mem_size", 0))
+                if gmem > 0:
+                    persistent_bytes = self._estimate_persistent_device_bytes(
+                        raw_diff_plans
+                    )
+                    headroom_avail = int(0.85 * gmem) - persistent_bytes
+                    if headroom_avail < self.max_workspace_bytes:
+                        self.max_workspace_bytes = max(
+                            1 << 20, int(0.8 * max(0, headroom_avail))
+                        )
+
+        # Finalize diff PW plans with compact proxy slot indices + optional
+        # memory-bounded slabs (directional) or target chunks (CSR) using the
+        # tightened workspace budget.
+        self.diff_pw_plans: list[Any] = [
+            self._finalize_pw_plan(queue, lp_plan, box_to_proxy_slot)
+            for lp_plan in raw_diff_plans
+        ]
+
         # Exact cumulative W_{sigma_s}(0) = G_root(0) + sum_{ell < s} D_ell(0)
         # used for exact self-exclusion on discrete point sums.
         w_zero = [self.root_pw_plan.zero_val_host.copy()]
@@ -1339,6 +1358,52 @@ class DMKBoxTreeSolver:
             sum(a.nbytes for a in self._proxy_q_shards)
             + sum(a.nbytes for a in self._proxy_u_shards)
         )
+
+    def _estimate_persistent_device_bytes(
+        self, raw_diff_plans: list[_LevelPWPlan]
+    ) -> int:
+        """Return persistent device footprint (bytes) allocated by this solver."""
+        total = self.proxy_memory_bytes
+        total += int(self.leaf_boxes_dev.nbytes)
+        if self._default_gl_weights_tree_dev is not None:
+            total += int(self._default_gl_weights_tree_dev.nbytes)
+        if self._stored_leaf_gather_idx_dev is not None:
+            total += int(self._stored_leaf_gather_idx_dev.nbytes)
+        if self._stored_leaf_proxy_slots_dev is not None:
+            total += int(self._stored_leaf_proxy_slots_dev.nbytes)
+        for arr in self._streamed_slot_gather_idx_dev:
+            if arr is not None:
+                total += int(arr.nbytes)
+        for arr in self._streamed_slot_parent_slots_dev:
+            if arr is not None:
+                total += int(arr.nbytes)
+        for oct_map in self.octant_levels:
+            for arr in oct_map.slot_children_dev:
+                if arr is not None:
+                    total += int(arr.nbytes)
+            for arr in oct_map.slot_parents_dev:
+                if arr is not None:
+                    total += int(arr.nbytes)
+        for lp_plan in raw_diff_plans:
+            total += int(lp_plan.active_boxes_dev.nbytes)
+            total += int(lp_plan.csr_starts_dev.nbytes)
+            total += int(lp_plan.pair_sbox_dev.nbytes)
+            total += int(lp_plan.symbol_dev.nbytes)
+            for arr in lp_plan.pair_sids_1d_dev:
+                total += int(arr.nbytes)
+            for arr_tuple in (
+                lp_plan.nbr_minus_dev,
+                lp_plan.has_minus_dev,
+                lp_plan.nbr_plus_dev,
+                lp_plan.has_plus_dev,
+            ):
+                if arr_tuple is not None:
+                    for arr in arr_tuple:
+                        total += int(arr.nbytes)
+        # Account for caller-resident tree coordinates + charges/output buffers
+        # (~3x particle payload during evaluate()).
+        total += 3 * max(self.n_in, self.n_out) * self.n_pts * self.proxy_dtype.itemsize
+        return int(total)
 
     def _get_user_source_ids_dev(self) -> cla.Array:
         """Return cached device ``user_source_ids`` for zero-host-sync input permutation."""
@@ -2370,27 +2435,16 @@ class DMKBoxTreeSolver:
                 and lp_plan.shifts_plus_dev is not None
             ):
                 did_chunk_work = True
-                max_halo_n = max(
-                    int(s.halo_proxy_slots_dev.size) for s in lp_plan.slabs
-                )
-                pw_b = (
-                    max(self.n_in, self.n_out)
-                    * int(math.prod(lp_plan.symbol_dev.shape[2:]))
-                    * self.complex_dtype.itemsize
-                )
-                n_pw_tensors = 3
-                level_heavy = (
-                    n_pw_tensors * max_halo_n * pw_b
-                ) > self.max_workspace_bytes
-                if level_heavy:
-                    heavy_workspace = True
+                heavy_workspace = True
+                if alloc.held_blocks > 0:
+                    evt.wait()
+                    alloc.free_held()
                 n_slabs = len(lp_plan.slabs)
                 prev_halo_n: int | None = None
                 for slab in lp_plan.slabs:
                     cur_halo_n = int(slab.halo_proxy_slots_dev.size)
                     if (
-                        level_heavy
-                        and n_slabs > 1
+                        n_slabs > 1
                         and prev_halo_n is not None
                         and cur_halo_n != prev_halo_n
                         and alloc.held_blocks > 0
@@ -2454,30 +2508,15 @@ class DMKBoxTreeSolver:
                         allocator=alloc,
                     )
                     del loc_proxy
-                if (level_heavy and n_slabs > 1 and alloc.held_blocks > 0) or (
-                    alloc.held_blocks >= 24
-                ):
+                if alloc.held_blocks > 0:
                     evt.wait()
                     alloc.free_held()
             elif lp_plan.csr_chunks is not None:
                 did_chunk_work = True
-                max_csr_tensors = max(
-                    max(
-                        2 * int(c.src_proxy_slots_dev.size),
-                        int(c.src_proxy_slots_dev.size)
-                        + int(c.tgt_proxy_slots_dev.size),
-                        2 * int(c.tgt_proxy_slots_dev.size),
-                    )
-                    for c in lp_plan.csr_chunks
-                )
-                pw_b = (
-                    max(self.n_in, self.n_out)
-                    * int(math.prod(lp_plan.symbol_dev.shape[2:]))
-                    * self.complex_dtype.itemsize
-                )
-                level_heavy = (max_csr_tensors * pw_b) > self.max_workspace_bytes
-                if level_heavy:
-                    heavy_workspace = True
+                heavy_workspace = True
+                if alloc.held_blocks > 0:
+                    evt.wait()
+                    alloc.free_held()
                 prev_csr_shape: tuple[int, int] | None = None
                 for ch_plan in lp_plan.csr_chunks:
                     cur_csr_shape = (
@@ -2485,8 +2524,7 @@ class DMKBoxTreeSolver:
                         int(ch_plan.tgt_proxy_slots_dev.size),
                     )
                     if (
-                        level_heavy
-                        and prev_csr_shape is not None
+                        prev_csr_shape is not None
                         and cur_csr_shape != prev_csr_shape
                         and alloc.held_blocks > 0
                     ):
@@ -2545,7 +2583,7 @@ class DMKBoxTreeSolver:
                         allocator=alloc,
                     )
                     del loc_proxy
-                if (level_heavy and alloc.held_blocks > 0) or alloc.held_blocks >= 24:
+                if alloc.held_blocks > 0:
                     evt.wait()
                     alloc.free_held()
             else:

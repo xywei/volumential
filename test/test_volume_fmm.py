@@ -1050,4 +1050,102 @@ def test_volume_fmm_3d_laplace_derivative_invariants(fp64_queue, shared_table_ca
     assert rel_match < 0.5 and rel_match < 0.5 * rel_opp
 
 
+def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cache):
+    """Regression test: int32 box_id_dtype must not overflow Sumpy level starts or Loopy FFT."""
+    from sumpy.expansion.local import VolumeTaylorLocalExpansion
+    from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansion
+    from sumpy.fmm import build_csr_level_starts, get_opencl_fft_app
+    from sumpy.kernel import LaplaceKernel
+    from volumential.fmm import (
+        FPNDSumpyExpansionWrangler,
+        FPNDSumpyTreeIndependentDataForWrangler,
+    )
+    from volumential.mesh.meshgen import MeshGen2D, build_geometry_info
+
+    q_order = 2
+    mesh = MeshGen2D(q_order, 3, a=-1, b=1, queue=fp64_queue)
+    _, _, tree, trav = build_geometry_info(
+        fp64_queue.context, fp64_queue, 2, q_order, mesh, a=-1, b=1
+    )
+    assert tree.box_id_dtype == np.dtype(np.int32)
+
+    knl = LaplaceKernel(2)
+    tbl = shared_table_cache(2, "Laplace", q_order, queue=fp64_queue)
+    tind = FPNDSumpyTreeIndependentDataForWrangler(
+        fp64_queue.context,
+        lambda order: VolumeTaylorMultipoleExpansion(knl, order),
+        lambda order: VolumeTaylorLocalExpansion(knl, order),
+        [knl],
+        queue=fp64_queue,
+    )
+    wrangler = FPNDSumpyExpansionWrangler(
+        tind,
+        fp64_queue,
+        trav,
+        np.float64,
+        lambda *_a: 4,
+        {repr(knl): [tbl]},
+        q_order,
+        pde_conforming=False,
+    )
+
+    # 1. tree_level_start_box_nrs promoted to int64 prevents build_csr_level_starts overflow
+    lstarts = wrangler.tree_level_start_box_nrs
+    assert lstarts.dtype == np.dtype(np.int64)
+    big_lstarts = np.array([0, 1, 1_000_001], dtype=np.int64)
+    csr = build_csr_level_starts([10, 10], lambda _o: 4096, big_lstarts)
+    assert int(csr[-1]) == 4096 * 1_000_001
+
+    # 2. m2l_preproc_mpole_expansion_zeros produces pure Python int shapes
+    if tind.m2l_translation.use_preprocessing:
+        mpoles = wrangler.multipole_expansion_zeros()
+        preproc = wrangler.m2l_preproc_mpole_expansion_zeros(wrangler._actx, mpoles)
+        for arr in preproc:
+            assert all(type(dim) is int for dim in arr.shape)
+
+    # 3. run_opencl_fft sanitizes np.int32 shapes so > 2 GiB allocations never overflow int32
+    seen_shapes: list[tuple[object, ...]] = []
+    seen_sizes: list[int] = []
+
+    class _StopAllocator:
+        def __call__(self, size):
+            seen_sizes.append(size)
+            raise RuntimeError("stop-before-alloc")
+
+    app, backend = get_opencl_fft_app(
+        wrangler._actx, (10, 4096), np.dtype(np.complex128), False
+    )
+
+    def _recording_app(queue, *, y, wait_for=None):
+        seen_shapes.append(y.shape)
+        return app(queue, y=y, wait_for=wait_for, allocator=_StopAllocator())
+
+    fake_data = cl.array.zeros(fp64_queue, 1, dtype=np.complex128).data
+    int32_shaped = cl.array.Array(
+        fp64_queue,
+        (np.int32(100_000), np.int32(4096)),
+        np.dtype(np.complex128),
+        data=fake_data,
+    )
+    assert type(int32_shaped.shape[0]) is np.int32
+
+    orig_opencl_fft_app = tind.opencl_fft_app
+    tind.opencl_fft_app = lambda _sh, _dt, _inv: (_recording_app, backend)
+    try:
+        with pytest.raises(RuntimeError, match="stop-before-alloc"):
+            wrangler.run_opencl_fft(
+                wrangler._actx,
+                int32_shaped,
+                inverse=False,
+                wait_for=None,
+            )
+    finally:
+        tind.opencl_fft_app = orig_opencl_fft_app
+
+    assert seen_shapes == [(100_000, 4096)]
+    assert all(type(d) is int for d in seen_shapes[0])
+    assert seen_sizes == [100_000 * 4096 * 16]
+    assert type(seen_sizes[0]) is int
+
+
 # }}}

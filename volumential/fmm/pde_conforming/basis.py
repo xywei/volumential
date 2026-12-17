@@ -928,6 +928,30 @@ class _ParitySparseMatrixDev:
     col_idx_dev: cla.Array
 
 
+def _sparsify_projected_matrix(
+    d_mat: np.ndarray,
+    v_basis: np.ndarray,
+    w_quad: np.ndarray,
+    *,
+    tol: float = 1e-13,
+) -> np.ndarray:
+    """Zero entries of *d_mat* whose equilibrated nodal contribution is below *tol*.
+
+    For a modal projection :math:`D = P_H V_{\\text{loc}}` onto a Taylor basis
+    :math:`V_H` whose column norms span many orders of magnitude (e.g.
+    :math:`1/k!`), raw column-max thresholding of :math:`D` can drop genuine
+    low-degree entries due to amplified roundoff noise in high-degree rows.
+    Weighting row :math:`r` by :math:`\\|\\sqrt{w}\\,V_H[:, r]\\|_2` measures
+    the actual nodal :math:`L^2_w` contribution of each entry before pruning.
+    """
+    if d_mat.size == 0 or tol <= 0.0:
+        return np.ascontiguousarray(d_mat)
+    row_scales = np.linalg.norm(v_basis * np.sqrt(w_quad)[:, None], axis=0)
+    d_eq = row_scales[:, None] * np.abs(d_mat)
+    col_thresh = tol * np.max(d_eq, axis=0, keepdims=True)
+    return np.ascontiguousarray(np.where(d_eq > col_thresh, d_mat, 0))
+
+
 def _pack_parity_matrix(
     queue: cl.CommandQueue, mat: np.ndarray, *, tol: float = 1e-13
 ) -> _ParitySparseMatrixDev:

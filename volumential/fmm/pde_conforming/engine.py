@@ -49,6 +49,7 @@ from volumential.fmm.pde_conforming.basis import (
     _fold_modal_to_octant_matrix,
     _mode_parity,
     _pack_parity_matrix,
+    _sparsify_projected_matrix,
     _strip_muted_bubbles_basis,
     select_chebyshev_mode_indices,
 )
@@ -1527,6 +1528,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         w_c_unit = common["w_c_unit"]
         V_src = common["V_src"]
         h_ids = common["h_ids"]
+        V_H_base_unit = common["V_H_base_unit"]
         P_H_base_unit = common["P_H_base_unit"]
         V_H_base_by_lev = common["V_H_base_by_lev"]
         P_H_base_by_lev = common["P_H_base_by_lev"]
@@ -1669,6 +1671,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                     if self.is_homogeneous:
                         if ord_lv not in unit_l2p_order_cache:
                             assert P_H_base_unit is not None
+                            assert V_H_base_unit is not None
                             V_k_copy = self._probe_e2p(
                                 loc_exp,
                                 out_knl,
@@ -1677,8 +1680,12 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                 1.0,
                                 col_indices=copy_cols,
                             )
-                            D_k = (P_H_base_unit @ V_k_copy).astype(dtype, copy=False)
-                            D_pmat = _pack_parity_matrix(queue, D_k)
+                            D_k = _sparsify_projected_matrix(
+                                (P_H_base_unit @ V_k_copy).astype(dtype, copy=False),
+                                V_H_base_unit,
+                                w_c_unit,
+                            )
+                            D_pmat = _pack_parity_matrix(queue, D_k, tol=0.0)
                             tail_oct_dev = None
                             if (not cfg.truncate_l2p) and n_loc > n_copy:
                                 M_tail = self._probe_e2p(
@@ -1733,8 +1740,12 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                 range(n_loc if not cfg.truncate_l2p else n_copy)
                             ),
                         )
-                        D_k = (P_lv @ V_k_all[:, :n_copy]).astype(dtype, copy=False)
-                        D_pmat = _pack_parity_matrix(queue, D_k)
+                        D_k = _sparsify_projected_matrix(
+                            (P_lv @ V_k_all[:, :n_copy]).astype(dtype, copy=False),
+                            V_lv,
+                            w_c_unit,
+                        )
+                        D_pmat = _pack_parity_matrix(queue, D_k, tol=0.0)
                         slice_sc = np.ones(n_copy, dtype=dtype)
                         tail_oct_dev = None
                         tail_sc_dev = None
@@ -2565,8 +2576,12 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 if use_unit_cache and (k_idx, ord_lv) in unit_l2p_pmat_cache:
                     D_pmat, tail_oct_pmat = unit_l2p_pmat_cache[(k_idx, ord_lv)]
                 else:
-                    D_k = (P_H_use @ V_loc_k).astype(dtype, copy=False)
-                    D_pmat = _pack_parity_matrix(queue, D_k)
+                    D_k = _sparsify_projected_matrix(
+                        (P_H_use @ V_loc_k).astype(dtype, copy=False),
+                        V_H_use,
+                        self._w_c_unit,
+                    )
+                    D_pmat = _pack_parity_matrix(queue, D_k, tol=0.0)
                     tail_oct_pmat = None
                     if not cfg.truncate_l2p:
                         M_rem = V_loc_k - V_H_use @ D_k
@@ -2579,7 +2594,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                                 M_rem, self._oct_meta
                             )
                             tail_oct_pmat = _pack_parity_matrix(
-                                queue, M_rem_oct.astype(dtype)
+                                queue, M_rem_oct.astype(dtype), tol=0.0
                             )
                     if use_unit_cache:
                         unit_l2p_pmat_cache[(k_idx, ord_lv)] = (D_pmat, tail_oct_pmat)
