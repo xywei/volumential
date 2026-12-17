@@ -80,6 +80,13 @@ __all__ = ["LogDistanceChannel", "PlanarChannel"]
 #: also gives the right limit on the segment.
 _Q0_FAR = 2.0
 
+#: Offsets whose larger component lies in ``[_KERNEL_PLAIN_MIN,
+#: _KERNEL_PLAIN_MAX]`` have ``r^2`` a normal double, so
+#: :meth:`LogDistanceChannel.kernel` forms it; outside, it neither overflows
+#: nor underflows by going through ``hypot``.
+_KERNEL_PLAIN_MIN = 1e-150
+_KERNEL_PLAIN_MAX = 1e150
+
 
 @runtime_checkable
 class PlanarChannel(Protocol):
@@ -232,12 +239,37 @@ class LogDistanceChannel:
         return self.scale * 2.0 * (math.log(2.0) - 3.0 + 0.5 * math.pi)
 
     def kernel(self, d0: np.ndarray, d1: np.ndarray) -> np.ndarray:
-        """``log r`` or ``d log r / d xi_k`` at offsets ``d = u - xi``."""
-        r2 = d0 * d0 + d1 * d1
-        if self.target_derivative is None:
-            return 0.5 * np.log(r2)
-        d = d0 if self.target_derivative == 0 else d1
-        return -d / r2
+        """``log r`` or ``d log r / d xi_k`` at offsets ``d = u - xi``.
+
+        Finite wherever the result is representable: an offset whose larger
+        component lies outside ``[1e-150, 1e150]``, where ``r^2`` would
+        overflow or lose digits to underflow, is evaluated from ``r =
+        hypot(d0, d1)`` without forming ``r^2``.  Every other offset takes
+        the plain formula, bit for bit.
+        """
+        d0 = np.asarray(d0, dtype=np.float64)
+        d1 = np.asarray(d1, dtype=np.float64)
+        d = None if self.target_derivative is None else (
+            d0 if self.target_derivative == 0 else d1)
+        big = np.maximum(np.abs(d0), np.abs(d1))
+        rescale = (big > _KERNEL_PLAIN_MAX) | (
+            (big < _KERNEL_PLAIN_MIN) & (big > 0.0))
+        with np.errstate(over="ignore", under="ignore"):
+            r2 = np.asarray(d0 * d0 + d1 * d1)
+        if rescale.any():
+            # a placeholder where the plain formula is replaced below
+            r2[rescale] = 1.0
+        out = 0.5 * np.log(r2) if d is None else -d / r2
+        if not rescale.any():
+            return out
+        out = np.array(out, dtype=np.float64)
+        b0, b1 = np.broadcast_arrays(d0, d1)
+        r = np.hypot(b0[rescale], b1[rescale])
+        if d is None:
+            out[rescale] = np.log(r)
+        else:
+            out[rescale] = (-np.broadcast_to(d, rescale.shape)[rescale] / r) / r
+        return out
 
     def segment_moments(
         self, height: np.ndarray, axial: np.ndarray, n: int
