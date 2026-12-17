@@ -236,15 +236,17 @@ on 512, while $p = 3q - 5$ matches them in both cases. 2D defaults and the
 fourth-order defaults are unchanged.
 
 At $q = 3$ the rule gives $p = 4$, the largest degree the 27 nodes accept
-($\mathcal{H}_5$ has 36 modes). It does not reach plain-table accuracy: on
-uniform trees of 64, 512 and 4,096 leaves and an adaptive tree, over five
+($\mathcal{H}_5$ has 36 modes). It does not reach plain-table accuracy: for
+3D Laplace on uniform trees of 64, 512 and 4,096 leaves and an adaptive tree, over five
 densities, the node error was 1.0 to 1.9 times the plain tables' (the earlier
 $p = 3$ gave 1.2 to 39). So the default `pde_conforming="auto"` runs the plain
 tables at $q = 3$ in 3D and is never less accurate than they are there; the
 compressed route, at that accuracy, runs only when requested with
 `pde_conforming=True`, a
 {class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` or a dict.
-In 2D the default still compresses from $q = 3$.
+That ratio covers only the measured case, Laplace at the default degree;
+fourth-order kernels (default degree 2 at $q = 3$) and explicit degrees were
+not measured at this order. In 2D the default still compresses from $q = 3$.
 
 ### Measured accuracy and cost
 

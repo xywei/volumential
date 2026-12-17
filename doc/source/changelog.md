@@ -108,15 +108,18 @@ Tables and numerics
 : [#309](https://github.com/xywei/volumential/pull/309) — run the plain
   List 1 tables by default at order 3 in 3D. At `quad_order = 3` the largest
   target degree the 27 nodes accept, `p = 4`, leaves the compressed near
-  field's node error 1.0 to 1.9 times the plain tables' on the densities and
-  trees measured for #308, so `pde_conforming="auto"` now enables the
+  field's node error 1.0 to 1.9 times the plain tables' for the 3D Laplace
+  kernel on the densities and trees measured for #308, so `pde_conforming="auto"` now enables the
   PDE-conforming route from order 3 in 2D and from order 4 in 3D, and the
   default is never less accurate than the plain tables. **What changes for
   existing callers:** a 3D wrangler or `VolumePotentialSource` at order 3
   with the default `pde_conforming` runs the plain tables, for every
   PDE-conforming kernel (second- and fourth-order), with the plain path's
   cost; passing `pde_conforming=True`, a `PDEConformingConfig` or a dict
-  still selects the compressed route there, at the accuracy above. 2D, and
+  still selects the compressed route there. The ratio above holds only for
+  the measured case, Laplace at the default degree; fourth-order kernels
+  (default degree 2 at this order) and explicit degrees were not measured
+  at order 3. 2D, and
   3D from order 4 on, are unchanged ({ref}`pde-conforming-accuracy`).
 
 Performance
