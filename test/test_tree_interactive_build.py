@@ -635,3 +635,141 @@ def test_enforce_level_restriction_nboxes_guard_is_fail_fast(monkeypatch):
 
     with pytest.raises(RuntimeError, match="nboxes limit exceeded"):
         _enforce_level_restriction(tob)
+
+
+@pytest.mark.parametrize(
+    ("dim", "nlevels", "adaptive", "target_extent_factor"),
+    [
+        (1, 1, False, 0.0),
+        (2, 1, False, 0.5),
+        (2, 4, False, 0.0),
+        (2, 4, True, 0.5),
+        (3, 3, False, 0.0),
+        (3, 3, True, 0.25),
+    ],
+)
+def test_build_particle_tree_loopty_invariants(
+    ctx_factory, dim, nlevels, adaptive, target_extent_factor
+):
+    """Verify Loopty-accelerated ``build_particle_tree_from_box_tree`` invariants."""
+    from collections import deque
+
+    from boxtree.array_context import PyOpenCLArrayContext
+
+    from volumential.mesh.tree import (
+        _leaf_dfs_order,
+        build_particle_tree_from_box_tree,
+    )
+
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+    actx = PyOpenCLArrayContext(queue)
+
+    bt = BoxTree()
+    bt.generate_uniform_boxtree(
+        queue, root_vertex=np.full(dim, -1.0), root_extent=2.0, nlevels=nlevels
+    )
+    if adaptive:
+        rf = np.zeros(bt.nboxes, dtype=bool)
+        rf[bt.leaf_boxes[0]] = True
+        rf[bt.leaf_boxes[-1]] = True
+        bt.refine_and_coarsen(rf, np.zeros_like(rf))
+
+    qbt = QuadratureOnBoxTree(bt)
+    qpts = qbt.get_q_points_host()
+    tree = build_particle_tree_from_box_tree(
+        actx, bt, qpts, target_extent_factor=target_extent_factor
+    )
+
+    tob = bt._tree
+    n_q = qpts.shape[0] // len(tob.leaf_boxes)
+
+    # Independent BFS oracle traversing tob.box_child_ids in child-slot order
+    bfs_order: list[int] = []
+    bfs_q: deque[int] = deque([0])
+    while bfs_q:
+        ibox = bfs_q.popleft()
+        bfs_order.append(ibox)
+        for ch in tob.box_child_ids[:, ibox]:
+            cid = int(ch)
+            if cid != 0:
+                bfs_q.append(cid)
+    order = np.asarray(bfs_order, dtype=np.int64)
+    old_to_new = np.empty(tob.nboxes, dtype=tob.box_id_dtype)
+    old_to_new[order] = np.arange(tob.nboxes, dtype=tob.box_id_dtype)
+
+    # Child/parent consistency and exact BFS level ordering
+    child_ids = tree.box_child_ids.get(queue)[:, : tob.nboxes]
+    parent_ids = tree.box_parent_ids.get(queue)
+    assert int(parent_ids[0]) == 0
+    for p in range(tob.nboxes):
+        for kid in child_ids[:, p]:
+            if int(kid) != 0:
+                assert int(parent_ids[int(kid)]) == p
+
+    # Exact DFS leaf ordering and particle permutation inverse
+    leaf_order_old = [
+        b
+        for b in _leaf_dfs_order(tob.box_child_ids)
+        if np.all(tob.box_child_ids[:, b] == 0)
+    ]
+    starts = tree.box_source_starts.get(queue)
+    nonchild = tree.box_source_counts_nonchild.get(queue)
+    cumul = tree.box_source_counts_cumul.get(queue)
+    assert int(cumul[0]) == qpts.shape[0]
+    for dfs_idx, old_b in enumerate(leaf_order_old):
+        nb = int(old_to_new[old_b])
+        assert int(starts[nb]) == dfs_idx * n_q
+        assert int(nonchild[nb]) == n_q
+        assert int(cumul[nb]) == n_q
+
+    perm = tree.user_source_ids.get(queue)
+    inv_perm = tree.sorted_target_ids.get(queue)
+    assert np.array_equal(inv_perm[perm], np.arange(len(perm), dtype=inv_perm.dtype))
+    for ax in range(dim):
+        assert np.array_equal(tree.sources[ax].get(queue), qpts[perm, ax])
+
+    if target_extent_factor:
+        radii = tree.target_radii.get(queue)
+        lower = tree.box_target_bounding_box_min.get(queue)[:, : tob.nboxes]
+        upper = tree.box_target_bounding_box_max.get(queue)[:, : tob.nboxes]
+        assert radii.shape == (qpts.shape[0],)
+        for ax in range(dim):
+            assert float(lower[ax, 0]) <= float(np.min(qpts[:, ax] - radii[inv_perm])) + 1e-14
+            assert float(upper[ax, 0]) >= float(np.max(qpts[:, ax] + radii[inv_perm])) - 1e-14
+
+
+def test_uniform_boxtree_edge_cases_and_max_nboxes(ctx_factory, monkeypatch):
+    """Verify 1-level level_start_box_nrs, float32 root center, and nboxes guard."""
+    queue = cl.CommandQueue(ctx_factory())
+
+    # 1. Single-level uniform tree produces [0, 1] level_start_box_nrs
+    bt1 = BoxTree()
+    bt1.generate_uniform_boxtree(
+        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=1
+    )
+    assert np.asarray(bt1._tree.level_start_box_nrs).tolist() == [0, 1]
+
+    # 2. float32 root center matches make_tree_of_boxes_root across levels
+    v32 = np.array([0.1, -0.3], dtype=np.float32)
+    ext32 = np.float32(1.7)
+    tmpl = make_tree_of_boxes_root((v32, v32 + ext32))
+    bt32 = BoxTree()
+    bt32.generate_uniform_boxtree(
+        queue, root_vertex=v32, root_extent=ext32, nlevels=3, coord_dtype=np.float32
+    )
+    assert np.array_equal(bt32._tree.box_centers[:, 0], tmpl.box_centers[:, 0])
+
+    # 3. VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES enforces nboxes cap before allocation
+    monkeypatch.setenv("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "4")
+    with pytest.raises(RuntimeError, match="nboxes limit exceeded"):
+        BoxTree().generate_uniform_boxtree(
+            queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
+        )
+
+    monkeypatch.setenv("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "5")
+    bt_ok = BoxTree()
+    bt_ok.generate_uniform_boxtree(
+        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
+    )
+    assert bt_ok.nboxes == 5

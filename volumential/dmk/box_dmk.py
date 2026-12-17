@@ -714,6 +714,7 @@ class BoxDMKLocalEvaluator:
             )
 
         eps = float(getattr(plan, "eps", 1e-7))
+        self.eps = eps
         leaf_extents = root_extent * np.exp2(-leaf_levels.astype(np.float64))
         min_b = float(np.min(leaf_extents))
         max_b = float(np.max(leaf_extents))
@@ -754,9 +755,27 @@ class BoxDMKLocalEvaluator:
             #   nbr_plus  (c_s = c_t + b) => c_t - c_s = -b => shift index 0 (-1.0)
             n_m_total = int(mats_host.shape[0])
             if n_m_total > 0:
-                self_mask = (
-                    np.max(np.abs(mats_host[:, 2]), axis=(1, 2)) < 1e-16
-                ) & (np.max(np.abs(mats_host[:, 0]), axis=(1, 2)) < 1e-16)
+                # Route modes whose neighbor-box contribution is provably
+                # negligible relative to self.eps into the zero-halo
+                # box_dmk_sog_self fast path.  Using operator l_inf norms,
+                # mode m's total neighbor contribution is bounded by
+                #   |c_m| * ((||A0|| + 2*||Anbr||)^d - ||A0||^d),
+                # so thresholding each mode at
+                #   (1e-2 * eps / n_m_total) * total_scale
+                # guarantees the sum of all omitted neighbor contributions is
+                # <= 1e-2 * eps * total_scale (100x below target eps).
+                a0_norm = np.max(np.sum(np.abs(mats_host[:, 1]), axis=2), axis=1)
+                am_norm = np.max(np.sum(np.abs(mats_host[:, 2]), axis=2), axis=1)
+                ap_norm = np.max(np.sum(np.abs(mats_host[:, 0]), axis=2), axis=1)
+                anbr_norm = np.maximum(am_norm, ap_norm)
+                abs_c = np.abs(c_uni)
+                full_mode_bound = abs_c * ((a0_norm + 2.0 * anbr_norm) ** self.dim)
+                mode_nbr_bound = abs_c * (
+                    (a0_norm + 2.0 * anbr_norm) ** self.dim - (a0_norm**self.dim)
+                )
+                total_scale = float(np.sum(full_mode_bound))
+                nbr_thresh = (1e-2 * self.eps / max(1, n_m_total)) * total_scale
+                self_mask = mode_nbr_bound <= nbr_thresh
             else:
                 self_mask = np.zeros(0, dtype=bool)
             self_ids = np.flatnonzero(self_mask)

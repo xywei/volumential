@@ -34,7 +34,10 @@ from volumential._runtime import tensor_ops
 from volumential.dmk import ops as dmk_ops
 from volumential.fmm import list4 as fmm_list4
 from volumential.fmm.pde_conforming import kernels as pde_kernels
-from volumential.mesh import interpolation as mesh_interp
+from volumential.mesh import (
+    _tree_kernels as mesh_tree_kernels,
+    interpolation as mesh_interp,
+)
 from volumential.tables import list1 as tables_list1
 
 
@@ -63,6 +66,7 @@ _KERNEL_MODULES = (
     "volumential._runtime.tensor_ops",
     "volumential.tables.list1",
     "volumential.mesh.interpolation",
+    "volumential.mesh._tree_kernels",
     "volumential.fmm.list4",
     "volumential.fmm.pde_conforming.kernels",
     "volumential.dmk.ops",
@@ -513,6 +517,52 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             ],
             checked,
             base_name=mesh_interp.box_mode_match.term.name,
+        )
+
+    # 2b. Layer 2: volumential.mesh._tree_kernels (9 kernels)
+    for kern, sched_fn in (
+        (
+            mesh_tree_kernels.tree_remap_boxes_kernel,
+            mesh_tree_kernels.tree_remap_boxes_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_fill_parent_ids_kernel,
+            mesh_tree_kernels.tree_fill_parent_ids_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_level_accumulate_counts_kernel,
+            mesh_tree_kernels.tree_level_accumulate_counts_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_level_propagate_dfs_starts_kernel,
+            mesh_tree_kernels.tree_level_propagate_dfs_starts_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_scale_box_ranges_kernel,
+            mesh_tree_kernels.tree_scale_box_ranges_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_scatter_leaf_order_kernel,
+            mesh_tree_kernels.tree_scatter_leaf_order_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_reorder_leaf_points_kernel,
+            mesh_tree_kernels.tree_reorder_leaf_points_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_leaf_bbox_and_radii_kernel,
+            mesh_tree_kernels.tree_leaf_bbox_and_radii_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_level_accumulate_bbox_kernel,
+            mesh_tree_kernels.tree_level_accumulate_bbox_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [sched_fn("cpu"), sched_fn("gpu", 128)],
+            checked,
         )
 
     # 3. Layer 3: volumential.tables.list1 (6 kernels)

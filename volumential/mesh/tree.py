@@ -27,8 +27,9 @@ from boxtree import (
     box_flags_enum,
     make_tree_of_boxes_root,
     refine_and_coarsen_tree_of_boxes,
-    uniformly_refine_tree_of_boxes,
 )
+
+from volumential.mesh._tree_kernels import build_particle_tree_arrays_device
 
 logger = logging.getLogger(__name__)
 
@@ -221,24 +222,30 @@ def _tree_of_boxes_from_leaf_keys(template_tob, leaf_keys):
     return _build_tob_from_keys(template_tob, ordered_keys, geo.root_extent, geo.root_min)
 
 
+def _get_level_restriction_max_nboxes() -> int | None:
+    """Parse optional ``VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES`` limit."""
+    raw_max_nboxes = os.environ.get(
+        "VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", ""
+    ).strip()
+    if not raw_max_nboxes:
+        return None
+    try:
+        parsed_max_nboxes = int(raw_max_nboxes)
+    except ValueError:
+        logger.warning(
+            "Invalid integer for VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=%r; ignoring.",
+            raw_max_nboxes,
+        )
+        return None
+    return parsed_max_nboxes if parsed_max_nboxes > 0 else None
+
+
 def _enforce_level_restriction(tob, *, _already_rebuilt: bool = False):
     """Refine leaves until adjacent leaves differ by at most one level (2:1)."""
     if not _already_rebuilt:
         tob = _rebuild_tob_from_geometry(tob)
 
-    raw_max_nboxes = os.environ.get("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "").strip()
-    max_nboxes = None
-    if raw_max_nboxes:
-        try:
-            parsed_max_nboxes = int(raw_max_nboxes)
-        except ValueError:
-            logger.warning(
-                "Invalid integer for VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=%r; ignoring.",
-                raw_max_nboxes,
-            )
-        else:
-            if parsed_max_nboxes > 0:
-                max_nboxes = parsed_max_nboxes
+    max_nboxes = _get_level_restriction_max_nboxes()
     if max_nboxes is not None and tob.nboxes > max_nboxes:
         raise RuntimeError(
             f"level-restriction nboxes limit exceeded (nboxes={tob.nboxes}, max_nboxes={max_nboxes})"
@@ -512,6 +519,92 @@ def _coarsen_tree_of_boxes_compat(tob, coarsen_flags, *, error_on_ignored_flags:
     )
 
 
+def _build_uniform_tree_of_boxes(
+    root_vertex: np.ndarray,
+    root_extent,
+    nlevels: int,
+    *,
+    coord_dtype,
+):
+    """Build a canonical level-ordered uniform ``TreeOfBoxes`` in O(N) vectorized NumPy."""
+    root_vertex = np.asarray(root_vertex, dtype=coord_dtype)
+    dim = int(root_vertex.size)
+    nlevels = max(1, int(nlevels))
+    nchildren = 1 << dim
+    template = make_tree_of_boxes_root(
+        (root_vertex, root_vertex + coord_dtype(root_extent))
+    )
+
+    level_counts = np.array([1 << (dim * lv) for lv in range(nlevels)], dtype=np.int64)
+    level_starts = np.zeros(nlevels + 1, dtype=np.int64)
+    level_starts[1:] = np.cumsum(level_counts)
+    nboxes = int(level_starts[-1])
+
+    max_nboxes = _get_level_restriction_max_nboxes()
+    if max_nboxes is not None and nboxes > max_nboxes:
+        raise RuntimeError(
+            f"level-restriction nboxes limit exceeded (nboxes={nboxes}, max_nboxes={max_nboxes})"
+        )
+
+    box_levels = np.repeat(
+        np.arange(nlevels, dtype=template.box_level_dtype), level_counts
+    )
+    box_centers = np.empty((dim, nboxes), dtype=template.coord_dtype)
+    box_parent_ids = np.full(nboxes, -1, dtype=template.box_id_dtype)
+    box_child_ids = np.zeros((nchildren, nboxes), dtype=template.box_id_dtype)
+
+    slot_bits = _child_slot_bits(dim)
+    root_ext_f = float(template.root_extent)
+    root_min = (
+        np.asarray(template.box_centers[:, 0], dtype=np.float64) - 0.5 * root_ext_f
+    )
+
+    for lv in range(nlevels):
+        s0, s1 = int(level_starts[lv]), int(level_starts[lv + 1])
+        n_lv = s1 - s0
+        side = 1 << lv
+        b_size = root_ext_f * (0.5**lv)
+        flat = np.arange(n_lv, dtype=np.int64)
+        coords = np.empty((dim, n_lv), dtype=np.int64)
+        rem = flat
+        for ax in range(dim - 1, -1, -1):
+            coords[ax] = rem & (side - 1)
+            rem = rem >> lv
+        box_centers[:, s0:s1] = (root_min[:, None] + (coords + 0.5) * b_size).astype(
+            template.coord_dtype
+        )
+
+        if lv > 0:
+            p_side = 1 << (lv - 1)
+            p_start = int(level_starts[lv - 1])
+            p_flat = np.zeros(n_lv, dtype=np.int64)
+            for ax in range(dim):
+                p_flat = p_flat * p_side + (coords[ax] >> 1)
+            box_parent_ids[s0:s1] = (p_start + p_flat).astype(template.box_id_dtype)
+
+        if lv + 1 < nlevels:
+            c_side = 1 << (lv + 1)
+            c_start = int(level_starts[lv + 1])
+            base_c = np.zeros(n_lv, dtype=np.int64)
+            for ax in range(dim):
+                base_c = base_c * c_side + (coords[ax] << 1)
+            slot_offsets = np.zeros(nchildren, dtype=np.int64)
+            for ax in range(dim):
+                slot_offsets = slot_offsets * c_side + slot_bits[:, ax]
+            box_child_ids[:, s0:s1] = (
+                c_start + base_c[None, :] + slot_offsets[:, None]
+            ).astype(template.box_id_dtype)
+
+    return _make_tree_of_boxes(
+        template,
+        box_centers=box_centers,
+        box_parent_ids=box_parent_ids,
+        box_child_ids=box_child_ids,
+        box_levels=box_levels,
+        level_start_box_nrs=level_starts.astype(template.box_id_dtype),
+    )
+
+
 class BoxTree:
     """Mutable 2:1-balanced box tree backed by ``boxtree.tree_of_boxes``."""
 
@@ -542,11 +635,13 @@ class BoxTree:
         self.box_level_dtype = box_level_dtype
         self.coord_dtype = coord_dtype
 
-        tree = make_tree_of_boxes_root((self.root_vertex, self.root_vertex + self.root_extent))
-        for _ in range(max(0, nlevels - 1)):
-            tree = uniformly_refine_tree_of_boxes(tree)
-        self._tree = tree
-        self._sync_device_views()
+        self._tree = _build_uniform_tree_of_boxes(
+            self.root_vertex,
+            self.root_extent,
+            nlevels,
+            coord_dtype=coord_dtype,
+        )
+        self._upload_device_views()
 
     def refine_and_coarsen(
         self, refine_flags, coarsen_flags, error_on_ignored_flags: bool = False
@@ -963,34 +1058,61 @@ def _leaf_dfs_order(box_child_ids, ibox: int = 0) -> list[int]:
     return result
 
 
-def _level_order_boxes(box_child_ids, *, root_id: int = 0) -> list[int]:
-    nboxes = int(box_child_ids.shape[1])
-    result: list[int] = []
-    current = [int(root_id)]
-    seen: set[int] = set()
-    while current:
-        nxt: list[int] = []
-        queued: set[int] = set()
-        for raw_ibox in current:
-            ibox = int(raw_ibox)
-            if ibox < 0 or ibox >= nboxes:
-                raise ValueError("tree-of-boxes contains invalid box id")
-            if ibox in seen:
-                raise ValueError("tree-of-boxes contains cyclic or repeated parent links")
-            seen.add(ibox)
-            result.append(ibox)
-            for ch in box_child_ids[:, ibox]:
-                cid = int(ch)
-                if cid == 0:
-                    continue
-                if cid < 0 or cid >= nboxes:
-                    raise ValueError("tree-of-boxes contains invalid child id")
-                if cid in seen or cid in queued:
-                    raise ValueError("tree-of-boxes contains cyclic or repeated child links")
-                queued.add(cid)
-                nxt.append(cid)
-        current = nxt
-    return result
+def _level_order_boxes_with_parents(
+    box_child_ids, *, root_id: int = 0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(order, bfs_level_starts, edge_children, edge_parents)`` via vectorized BFS."""
+    child_ids = np.asarray(box_child_ids)
+    nchildren, nboxes = int(child_ids.shape[0]), int(child_ids.shape[1])
+    root_id = int(root_id)
+    if root_id < 0 or root_id >= nboxes:
+        raise ValueError("tree-of-boxes contains invalid box id")
+
+    visited = np.zeros(nboxes, dtype=bool)
+    visited[root_id] = True
+    frontier = np.array([root_id], dtype=np.int64)
+    order_chunks: list[np.ndarray] = [frontier]
+    level_starts: list[int] = [0, 1]
+    parent_chunks: list[np.ndarray] = []
+    cur_start = 0
+
+    while frontier.size:
+        n_front = int(frontier.size)
+        kids_flat = child_ids[:, frontier].T.ravel()
+        mask = kids_flat != 0
+        valid_kids = kids_flat[mask].astype(np.int64, copy=False)
+        if valid_kids.size == 0:
+            break
+        if int(valid_kids.min()) < 0 or int(valid_kids.max()) >= nboxes:
+            raise ValueError("tree-of-boxes contains invalid child id")
+        if np.any(visited[valid_kids]):
+            raise ValueError("tree-of-boxes contains cyclic or repeated child links")
+        prev_seen = int(np.count_nonzero(visited))
+        visited[valid_kids] = True
+        if int(np.count_nonzero(visited)) != prev_seen + int(valid_kids.size):
+            raise ValueError("tree-of-boxes contains cyclic or repeated child links")
+
+        new_front_ids = np.arange(cur_start, cur_start + n_front, dtype=np.int64)
+        parent_chunks.append(np.repeat(new_front_ids, nchildren)[mask])
+        order_chunks.append(valid_kids)
+        cur_start += n_front
+        level_starts.append(cur_start + int(valid_kids.size))
+        frontier = valid_kids
+
+    order = np.concatenate(order_chunks)
+    bfs_level_starts = np.asarray(level_starts, dtype=np.int64)
+    if parent_chunks:
+        edge_parents = np.concatenate(parent_chunks)
+        edge_children = np.arange(1, int(order.size), dtype=np.int64)
+    else:
+        edge_parents = np.empty(0, dtype=np.int64)
+        edge_children = np.empty(0, dtype=np.int64)
+    return order, bfs_level_starts, edge_children, edge_parents
+
+
+def _level_order_boxes(box_child_ids, *, root_id: int = 0) -> np.ndarray:
+    order, _, _, _ = _level_order_boxes_with_parents(box_child_ids, root_id=root_id)
+    return order
 
 
 def _prune_unreachable_boxes(tob):
@@ -1074,138 +1196,95 @@ def build_particle_tree_from_box_tree(
     if not np.isfinite(target_extent_factor) or target_extent_factor < 0:
         raise ValueError("target_extent_factor must be finite and nonnegative")
     tob = box_tree._tree
-    dim = tob.dimensions
-    n_q_points = q_points_host.shape[0] // len(tob.leaf_boxes)
+    dim = int(tob.dimensions)
     box_level_dtype = np.dtype(np.uint8)
+    box_id_dtype = np.dtype(tob.box_id_dtype)
+    coord_dtype = np.dtype(box_tree.coord_dtype)
 
-    box_order_old = _level_order_boxes(tob.box_child_ids)
-    old_to_new = np.empty(tob.nboxes, dtype=tob.box_id_dtype)
-    old_to_new[box_order_old] = np.arange(tob.nboxes, dtype=tob.box_id_dtype)
-
-    leaf_order_old = [
-        b for b in _leaf_dfs_order(tob.box_child_ids) if np.all(tob.box_child_ids[:, b] == 0)
-    ]
-    old_leaf_pos = {int(b): i for i, b in enumerate(tob.leaf_boxes)}
-    leaf_base = np.array([old_leaf_pos[b] * n_q_points for b in leaf_order_old], dtype=tob.box_id_dtype)
-    particle_perm = (leaf_base[:, None] + np.arange(n_q_points, dtype=tob.box_id_dtype)[None, :]).ravel()
-    inverse_particle_perm = np.empty_like(particle_perm)
-    inverse_particle_perm[particle_perm] = np.arange(len(particle_perm), dtype=tob.box_id_dtype)
-
-    leaf_pos = {b: i for i, b in enumerate(leaf_order_old)}
-    box_starts = np.zeros(tob.nboxes, dtype=tob.box_id_dtype)
-    box_nonchild = np.zeros(tob.nboxes, dtype=tob.box_id_dtype)
-    box_cumul = np.zeros(tob.nboxes, dtype=tob.box_id_dtype)
-
-    def assign_ranges(ibox: int):
-        children = [int(ch) for ch in tob.box_child_ids[:, ibox] if int(ch) != 0]
-        if not children:
-            start = leaf_pos[ibox] * n_q_points
-            box_starts[ibox] = start
-            box_nonchild[ibox] = n_q_points
-            box_cumul[ibox] = n_q_points
-            return start, n_q_points
-        ranges = [assign_ranges(ch) for ch in children]
-        start = min(s for s, _ in ranges)
-        stop = max(s + c for s, c in ranges)
-        assert sum(c for _, c in ranges) == stop - start
-        box_starts[ibox] = start
-        box_cumul[ibox] = stop - start
-        return start, stop - start
-
-    assign_ranges(0)
-
-    reordered_points = q_points_host[particle_perm]
-    sources = obj_array_1d(
-        [actx.from_numpy(np.ascontiguousarray(reordered_points[:, ax])) for ax in range(dim)]
+    box_order_old, bfs_level_starts, edge_children, edge_parents = (
+        _level_order_boxes_with_parents(tob.box_child_ids)
     )
+    old_to_new = np.empty(tob.nboxes, dtype=box_id_dtype)
+    old_to_new[box_order_old] = np.arange(tob.nboxes, dtype=box_id_dtype)
 
     level_counts = np.bincount(
-        np.asarray(tob.box_levels, dtype=np.int32), minlength=int(np.max(tob.box_levels)) + 1
+        np.asarray(tob.box_levels, dtype=np.int32),
+        minlength=int(np.max(tob.box_levels)) + 1,
     )
-    level_start_box_nrs = np.zeros(len(level_counts) + 1, dtype=tob.box_id_dtype)
+    level_start_box_nrs = np.zeros(len(level_counts) + 1, dtype=box_id_dtype)
     level_start_box_nrs[1:] = np.cumsum(level_counts)
 
-    aligned_nboxes = ((tob.nboxes + 31) // 32) * 32
-    box_centers = np.zeros((dim, aligned_nboxes), dtype=box_tree.coord_dtype)
-    box_centers[:, : tob.nboxes] = tob.box_centers[:, box_order_old]
-
-    box_child_ids = np.zeros((2**dim, aligned_nboxes), dtype=tob.box_id_dtype)
-    old_child_ids = tob.box_child_ids[:, box_order_old]
-    box_child_ids[:, : tob.nboxes] = np.where(old_child_ids != 0, old_to_new[old_child_ids], 0)
-
-    box_parent_ids = np.zeros(tob.nboxes, dtype=tob.box_id_dtype)
-    for parent in range(tob.nboxes):
-        kids = box_child_ids[:, parent]
-        box_parent_ids[kids[kids != 0]] = parent
-
-    box_flags = np.zeros(tob.nboxes, dtype=box_flags_enum.dtype)
-    has_children = np.any(box_child_ids[:, : tob.nboxes] != 0, axis=0)
-    box_flags[~has_children] |= box_flags_enum.IS_SOURCE_BOX | box_flags_enum.IS_TARGET_BOX
-    box_flags[has_children] |= (
+    leaf_flag = int(box_flags_enum.IS_SOURCE_BOX | box_flags_enum.IS_TARGET_BOX)
+    parent_flag = int(
         box_flags_enum.HAS_SOURCE_CHILD_BOXES | box_flags_enum.HAS_TARGET_CHILD_BOXES
     )
 
-    zeros_bbox = obj_array_1d(
-        [actx.from_numpy(np.zeros(aligned_nboxes, dtype=box_tree.coord_dtype)) for _ in range(dim)]
+    dev = build_particle_tree_arrays_device(
+        actx.queue,
+        old_child_ids_host=np.asarray(tob.box_child_ids),
+        old_centers_host=np.asarray(tob.box_centers),
+        old_levels_host=np.asarray(tob.box_levels, dtype=box_level_dtype),
+        box_order_old_host=box_order_old,
+        old_to_new_host=old_to_new,
+        edge_children_host=edge_children,
+        edge_parents_host=edge_parents,
+        bfs_level_starts_host=bfs_level_starts,
+        old_leaf_boxes_host=np.asarray(tob.leaf_boxes, dtype=np.int64),
+        q_points_host=np.asarray(q_points_host, dtype=coord_dtype),
+        root_extent=float(box_tree.root_extent),
+        box_id_dtype=box_id_dtype,
+        box_level_dtype=box_level_dtype,
+        coord_dtype=coord_dtype,
+        flag_dtype=np.dtype(box_flags_enum.dtype),
+        leaf_flag=leaf_flag,
+        parent_flag=parent_flag,
+        target_extent_factor=float(target_extent_factor),
     )
-    target_radii = None
-    target_min = target_max = zeros_bbox
-    if target_extent_factor:
-        radii = np.empty(len(reordered_points), dtype=box_tree.coord_dtype)
-        lower = np.zeros((dim, aligned_nboxes), dtype=box_tree.coord_dtype)
-        upper = np.zeros_like(lower)
-        for box in reversed(range(tob.nboxes)):
-            old = box_order_old[box]
-            kids = box_child_ids[:, box]
-            kids = kids[kids != 0]
-            if len(kids):
-                lower[:, box] = np.min(lower[:, kids], axis=1)
-                upper[:, box] = np.max(upper[:, kids], axis=1)
-            else:
-                first = box_starts[old]
-                stop = first + box_nonchild[old]
-                radius = target_extent_factor * box_tree.root_extent * 2.0 ** (-int(tob.box_levels[old]))
-                radii[first:stop] = radius
-                lower[:, box] = np.min(reordered_points[first:stop], axis=0) - radius
-                upper[:, box] = np.max(reordered_points[first:stop], axis=0) + radius
-        target_radii = actx.from_numpy(radii)
-        target_min = actx.from_numpy(lower)
-        target_max = actx.from_numpy(upper)
 
-    starts_dev = actx.from_numpy(box_starts[box_order_old])
-    nonchild_dev = actx.from_numpy(box_nonchild[box_order_old])
-    cumul_dev = actx.from_numpy(box_cumul[box_order_old])
+    aligned_nboxes = int(dev["aligned_nboxes"])
+    zeros_bbox = obj_array_1d(
+        [
+            cl.array.zeros(actx.queue, (aligned_nboxes,), dtype=coord_dtype)
+            for _ in range(dim)
+        ]
+    )
+    sources = obj_array_1d(dev["sources"])
+    target_radii = dev["target_radii"]
+    target_min = dev["target_min"] if target_extent_factor else zeros_bbox
+    target_max = dev["target_max"] if target_extent_factor else zeros_bbox
+
+    starts_dev = dev["box_starts"]
+    nonchild_dev = dev["box_nonchild"]
+    cumul_dev = dev["box_cumul"]
 
     return actx.freeze(
         Tree(
             root_extent=box_tree.root_extent,
-            box_centers=actx.from_numpy(box_centers),
-            box_parent_ids=actx.from_numpy(box_parent_ids),
-            box_child_ids=actx.from_numpy(box_child_ids),
-            box_levels=actx.from_numpy(
-                np.asarray(tob.box_levels, dtype=box_level_dtype)[box_order_old]
-            ),
-            box_flags=actx.from_numpy(box_flags),
+            box_centers=dev["box_centers"],
+            box_parent_ids=dev["box_parent_ids"],
+            box_child_ids=dev["box_child_ids"],
+            box_levels=dev["box_levels"],
+            box_flags=dev["box_flags"],
             level_start_box_nrs=actx.from_numpy(level_start_box_nrs),
-            box_id_dtype=np.dtype(tob.box_id_dtype),
+            box_id_dtype=box_id_dtype,
             box_level_dtype=box_level_dtype,
-            coord_dtype=np.dtype(box_tree.coord_dtype),
+            coord_dtype=coord_dtype,
             sources_have_extent=False,
             targets_have_extent=bool(target_extent_factor),
             extent_norm="linf" if target_extent_factor else None,
             stick_out_factor=2 * target_extent_factor,
             sources_are_targets=True,
-            particle_id_dtype=np.dtype(tob.box_id_dtype),
+            particle_id_dtype=box_id_dtype,
             sources=sources,
             source_radii=None,
             targets=sources,
             target_radii=target_radii,
             bounding_box=(
-                np.asarray(box_tree.root_vertex, dtype=box_tree.coord_dtype),
-                np.asarray(box_tree.root_vertex + box_tree.root_extent, dtype=box_tree.coord_dtype),
+                np.asarray(box_tree.root_vertex, dtype=coord_dtype),
+                np.asarray(box_tree.root_vertex + box_tree.root_extent, dtype=coord_dtype),
             ),
-            user_source_ids=actx.from_numpy(particle_perm.astype(np.int32)),
-            sorted_target_ids=actx.from_numpy(inverse_particle_perm.astype(np.int32)),
+            user_source_ids=dev["user_source_ids"],
+            sorted_target_ids=dev["sorted_target_ids"],
             box_source_starts=starts_dev,
             box_source_counts_nonchild=nonchild_dev,
             box_source_counts_cumul=cumul_dev,

@@ -426,3 +426,72 @@ def test_box_dmk_validation_and_helpers(cl_ctx_queue):
     u_bf = b_full.evaluate(f3, q_weights=w3, transform="cpu")
     u_bs = b_slab.evaluate(f3, q_weights=w3, transform="cpu")
     assert np.max(np.abs(u_bs - u_bf)) < 1e-13
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("eps", [1e-6, 1e-9])
+def test_box_dmk_sog_self_modes_activate_with_eps(cl_ctx_queue, dim, eps):
+    """Verify eps-scaled self-only SOG routing activates without accuracy regression."""
+    ctx, queue = cl_ctx_queue
+    q_order = 8 if dim == 2 else 4
+    nlevels = 4 if dim == 2 else 3
+    a, b = -0.5, 0.5
+    alpha = 140.0 if dim == 2 else 60.0
+
+    mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
+    mesh = mesh_cls(q_order, nlevels, a=a, b=b, queue=queue)
+    pts = mesh.get_q_points()
+    r2 = np.sum(pts * pts, axis=1)
+    u_exact = np.exp(-alpha * r2)
+    f_src = -(4.0 * alpha * alpha * r2 - 2.0 * dim * alpha) * u_exact
+    _, _, tree, _ = build_geometry_info(ctx, queue, dim, q_order, mesh, a=a, b=b)
+
+    knl = LaplaceDMKKernel(dim)
+    solver = make_box_dmk_solver(queue, tree, knl, eps=eps, q_order=q_order)
+    loc = solver.local_evaluator
+    assert isinstance(loc, BoxDMKLocalEvaluator)
+    assert loc.use_directional
+    assert loc._n_self_modes > 0, (
+        f"Expected eps-scaled self-only SOG modes to activate for {dim}D eps={eps}"
+    )
+
+    u_self = solver.evaluate(f_src)
+
+    # Compare directly against routing ALL modes through the full neighbor stencil
+    import pyopencl.array as cla
+
+    mats_all = build_1d_gaussian_box_matrices(
+        loc.q_order, loc.sog.deltas_unit, include_adaptive=False
+    )
+    b_uni = float(tree.root_extent) * (0.5 ** (nlevels - 1))
+    c_all = (b_uni * b_uni) * loc.sog.base_weights_unit
+    loc_all = BoxDMKLocalEvaluator(
+        queue, tree, knl, solver.plan, q_order=q_order
+    )
+    loc_all._n_self_modes = 0
+    loc_all._n_nbr_modes = int(mats_all.shape[0])
+    loc_all._self_a0_dev = None
+    loc_all._self_c_weights_dev = None
+    loc_all._a0_dev = cla.to_device(
+        queue, np.ascontiguousarray(mats_all[:, 1], dtype=np.float64)
+    )
+    loc_all._am_dev = cla.to_device(
+        queue, np.ascontiguousarray(mats_all[:, 2], dtype=np.float64)
+    )
+    loc_all._ap_dev = cla.to_device(
+        queue, np.ascontiguousarray(mats_all[:, 0], dtype=np.float64)
+    )
+    loc_all._c_weights_dev = cla.to_device(
+        queue, np.ascontiguousarray(c_all, dtype=np.float64)
+    )
+    solver.local_evaluator = loc_all
+    u_full = solver.evaluate(f_src)
+
+    routing_diff = float(np.linalg.norm(u_self - u_full) / np.linalg.norm(u_full))
+    assert routing_diff < 0.1 * eps, (
+        f"{dim}D eps={eps} self-mode routing diff={routing_diff:.3e} "
+        f"({loc._n_self_modes} self modes)"
+    )
+    rel_l2 = float(np.linalg.norm(u_self - u_exact) / np.linalg.norm(u_exact))
+    rel_l2_full = float(np.linalg.norm(u_full - u_exact) / np.linalg.norm(u_exact))
+    assert rel_l2 <= rel_l2_full + eps
