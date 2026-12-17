@@ -76,6 +76,29 @@ Tables and numerics
   raises it again. Pass an explicit `DuffyBuildConfig` with a supported order,
   or with `"tanh-sinh-fast"`, to replace it
   ({doc}`user-guide/table-build-routing`).
+: [#306](https://github.com/xywei/volumential/pull/306) — make the 3D
+  PDE-conforming near field as accurate as the plain List 1 tables at the
+  nodes. The 3D default target degree for second-order PDEs (Laplace,
+  Helmholtz, Yukawa) was `q + 1`, which truncated smooth content of the
+  assembled List 1 remainder: on smooth densities with exact potentials the
+  node error exceeded the plain tables' by 1.6 to 14 times at order 4, 25 to
+  230 at order 6 and 83 to 6,300 at order 8, and order 10 raised
+  `Oblique muted-bubble projector identity check failed`, as did Helmholtz and
+  Yukawa at order 8. The default is now `3 * q - 5` (`q >= 3`); the projector
+  onto the target space is rank-revealing, so degrees at which some modes
+  vanish at every node are usable; the muted-bubble pivots are chosen by
+  degree-priority Gram–Schmidt and checked relative to the operators' size.
+  The node error is now 0.87 to 1.35 times the plain tables' from order 4 to
+  10 (Laplace) and 0.93 to 1.20 for Helmholtz and Yukawa at orders 6 and 8,
+  with the near field at 0.03 to 0.12 of the plain path's time from 512 leaves
+  on. **What changes for existing callers:** 3D PDE-conforming runs at order
+  3 and above use the larger degree, with larger compressed tables (for a real
+  kernel on a uniform tree, 39 MB at order 8 and 114 MB at order 10) and a set-up of up to about 6 s; an
+  explicit `harm_deg` below `3 * q - 5` is still honoured but now emits a
+  `UserWarning`; and if the nodal projection's Lebesgue constant exceeds 100
+  the wrangler falls back to the plain tables with a logged warning. 2D and
+  fourth-order defaults are unchanged
+  ({ref}`pde-conforming-accuracy`).
 
 Performance
 : [#258](https://github.com/xywei/volumential/pull/258) — reuse generated

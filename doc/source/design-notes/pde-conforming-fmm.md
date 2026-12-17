@@ -48,7 +48,11 @@ $(p+1)^2$ harmonic modes in 3D instead of $q^3$ nodes).
 The column-equilibrated weighted least-squares projector $P_{\mathcal{H}}$
 (built once per unit box or active level in
 {mod}`volumential.fmm.pde_conforming.basis`) compresses every active List 1
-interaction case matrix onto $\mathcal{H}_p$:
+interaction case matrix onto $\mathcal{H}_p$. It is rank-revealing: where
+some modes of $\mathcal{H}_p$ vanish at every Gauss–Legendre node (see
+{ref}`pde-conforming-accuracy`), they are dropped, and $V_{\mathcal{H}}
+P_{\mathcal{H}}$ is still the weighted orthogonal projection of nodal values
+onto everything $\mathcal{H}_p$ can represent at the nodes.
 
 $$
 T^{\text{comp}}_{c} = P_{\mathcal{H}} \bigl(M_c V_{\text{src}} - \delta_{c,\text{self}}\, S_{\text{act}}\bigr),
@@ -58,6 +62,7 @@ so both off-self and self-residual List 1 interactions accumulate directly into
 a compact modal vector $u_{\mathcal{H}} \in \mathbb{K}^{n_{\text{tgt}}}$ per
 target box.
 
+(pde-conforming-muted-stripping)=
 ### 2. Muted bubble stripping ($O(q^6) \to O(q^4)$ in 3D)
 
 On the source side, interior bubble functions vanishing to sufficient order on
@@ -78,8 +83,19 @@ $$
 R_{\text{act}} P_{\text{act}} + M_{\text{mut}} P_{\text{mut}} = I
 $$
 
-by selecting high-degree pivots independently within each of the $2^d$ parity
-sectors. All off-self List 1 interactions and far-field P2M operate solely on
+by selecting pivots independently within each of the $2^d$ parity sectors.
+The pivots come from Gram–Schmidt with degree priority: at each step, among
+the candidate modes whose deflated row keeps at least half of the largest
+remaining norm, the highest-degree one is taken, and modes of total degree
+below 4 (8 for fourth-order PDEs) are never muted. A purely greedy
+highest-degree choice, used until 2026-12, made $\|P_{\text{act}}\|_\infty$
+grow to $4 \times 10^4$ at $q = 8$, $10^8$ at $q = 10$ and $10^{16}$ at
+$q = 14$ (Laplace), and to $10^{10}$ at $q = 8$ with $|\hat{\sigma}| = 6.25$;
+the identity check, then absolute, failed at $q = 10$ and for Helmholtz and
+Yukawa at $q = 8$. With degree priority $\|P_{\text{act}}\|_\infty$ is at
+most 2.4 at $q = 8$ and 4.2 at $q = 10$ for $\hat{\sigma}$ from $-25$ to $25$,
+and 10 at $q = 14$ (Laplace), and the identity is checked relative to the
+sizes of the operators it multiplies. All off-self List 1 interactions and far-field P2M operate solely on
 the stripped active modes `src_act` $= P_{\text{act}}\,\text{src\_raw}$ of
 dimension $n_{\text{src}} = q^d - (q - 4)^d = O(q^{d-1})$ (for second-order
 PDEs at $q \ge 5$ with `source_truncation="max"`). Paired with the
@@ -110,6 +126,228 @@ requiring Cartesian column parity.
 Once the positive-octant parity values $y_{\text{oct}}[b, p, \text{oi}]$ are
 computed, a single butterfly sum over the $2^d$ parities reconstructs all $q^d$
 Gauss–Legendre nodal values and scatters them into global tree order.
+
+(pde-conforming-accuracy)=
+## Accuracy of the compressed near field
+
+### Where the error comes from
+
+On each target leaf $B$ the PDE-conforming path returns, at the $q^d$
+Gauss–Legendre nodes of $B$,
+
+$$
+u_h = u_{\text{far}} + u_p + V_{\mathcal{H}} P_{\mathcal{H}}\, r,
+\qquad
+r = \sum_{c \in \text{List 1}(B)} M_c f_c - u_p ,
+$$
+
+where $u_{\text{far}}$ is the far field (the local expansion, decoded
+exactly), $u_p$ the particular solution on $B$, $M_c$ the plain List 1 case
+matrices and $f_c$ the source values of the neighbour (or self) box $c$. The
+plain table path returns $u_{\text{far}} + \sum_c M_c f_c$, so
+
+$$
+u_h - u_{\text{plain}} = -\,(I - V_{\mathcal{H}} P_{\mathcal{H}})\, r
+$$
+
+at the nodes, and nothing else differs. Every $T^{\text{comp}}_c$ is linear
+and the modal vectors are summed before the single decode, so projecting each
+case and summing is the same as projecting the assembled remainder $r$; only
+$r$ matters.
+
+### The yardstick: assembled fields at the nodes
+
+The field of a single source box is singular at that box's faces, because
+its density jumps to zero there. The remainder of one List 1 pair is therefore
+not smooth on $B$ when the source box is $B$ or touches it, and its projection
+error near the faces is large. Even the plain tables, evaluated anywhere but at
+the nodes, are inaccurate near faces and corners. Neither is the quantity a
+user sees. For a smooth density the jumps of neighbouring boxes cancel in the
+sum, and $r$ is a field that satisfies the homogeneous PDE on $B$. The
+accuracy that matters is that of the assembled potential of a smooth density
+at the nodes, against the exact potential and against the same run on plain
+tables. The measurements below use that yardstick.
+
+### What $\mathcal{H}_p$ has to resolve
+
+$r$ is not low-degree. The particular solution $u_p$ is the minimum-norm
+polynomial solution for the full tensor Chebyshev modes, of total degree up to
+$3(q - 1) + 2$, and it is not orthogonal to the homogeneous solutions. So
+$r = u - u_p$ carries a homogeneous-solution component up to about that
+degree, on top of the neighbours' smooth fields. A target space that stops
+far below it truncates smooth content of $r$, and those errors do not cancel
+when the boxes are put together; the fix is the degree, not cancellation.
+With the 3D default $p = q + 1$ used until 2026-12, the node error exceeded the
+plain tables' on every tree and density of the table below: by factors of 1.6
+to 14 at $q = 4$, 25 to 230 at $q = 6$, and 83 to 6,300 at $q = 8$. At
+$q = 6$ and 8 on 8 leaves it exceeded the solution itself, and $q = 10$ did
+not run.
+
+Two facts of the $q^d$ grid shape the rule. Some homogeneous solutions vanish
+at every node — for Laplace in 3D, from degree $2q - 2$ for $q \le 6$ and from
+higher degrees for larger $q$ — so $V_{\mathcal{H}}$ loses rank at the nodes
+from there on. Such modes cannot change a node value, and the rank-revealing
+$P_{\mathcal{H}}$ drops them; the projector used until 2026-12 refused any
+rank-deficient basis, which ruled out every degree above about $2q - 3$. And
+$\dim \mathcal{H}_p = (p + 1)^2$ in 3D must not exceed the $q^3$ nodes.
+
+### The default rule
+
+For second-order PDEs in 3D the default is
+
+$$
+p = 3q - 5 \quad (q \ge 3), \qquad (3q - 4)^2 \le q^3 ,
+$$
+
+(`_required_harm_deg` and `_default_harm_deg` in
+{mod}`volumential.fmm.pde_conforming.basis`). For any nodal field the
+projection obeys
+
+$$
+\|(I - V_{\mathcal{H}} P_{\mathcal{H}})\, r\|_\infty \le (1 + \Lambda)
+\min_{h \in \mathcal{H}_p} \|r - h\|_\infty \quad \text{at the nodes},
+\qquad \Lambda = \|V_{\mathcal{H}} P_{\mathcal{H}}\|_\infty ,
+$$
+
+so the degree controls the best-approximation error and the Lebesgue constant
+$\Lambda$ its amplification. At the rule:
+
+| $q$ | $p$ | modes | rank at the nodes | $\Lambda$ |
+| --- | --- | --- | --- | --- |
+| 4 | 7 | 64 | 55 | 2.9 |
+| 6 | 13 | 196 | 182 | 4.8 |
+| 8 | 19 | 400 | 393 | 8.8 |
+| 10 | 25 | 676 | 674 | 12.7 |
+
+Two degrees fewer is not enough: at $q = 10$ with 512 leaves, $p = 23$ left
+the node error 12 times the plain tables' on the compactly supported density
+below, and at $q = 8$, $p = 17$ left it 3.3 times on 64 leaves and 5.3 times
+on 512, while $p = 3q - 5$ matches them in both cases. 2D defaults and the fourth-order defaults
+are unchanged.
+
+### Measured accuracy and cost
+
+Laplace. Node error over $\max |u|$: the plain tables' ("plain error"), and
+the PDE-conforming default's over the plain tables', minimum to maximum over
+five densities, before (degree $q + 1$) and after (degree
+$3q - 5$); near-field and whole-pass times over the plain path's, warm, from
+the same runs as the "after" column.
+
+| $q$ | tree (leaves) | plain error | before | after | near field | whole pass |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 | uniform, 64 | 1.8e-2 to 3.7e-1 | 1.6 to 7.8 | 0.95 to 1.35 | 0.63 | 0.95 |
+| 4 | uniform, 512 | 2.6e-3 to 6.6e-2 | 2.1 to 10 | 0.98 to 1.15 | 0.12 | 0.79 |
+| 4 | uniform, 4,096 | 6.5e-5 to 2.6e-3 | 2.6 to 14 | 0.99 to 1.02 | 0.036 | 0.59 |
+| 4 | adaptive, 694 | 6.5e-5 to 3.1e-3 | 2.7 to 14 | 1.00 to 1.02 | 0.12 | 0.77 |
+| 6 | uniform, 8 | 5.1e-2 to 5.4e-1 | 25 to 130 | 0.87 to 1.14 | 0.76 | 0.78 |
+| 6 | uniform, 64 | 4.2e-3 to 1.4e-1 | 59 to 230 | 0.97 to 1.05 | 0.11 | 0.52 |
+| 6 | uniform, 512 | 4.8e-5 to 5.7e-3 | 47 to 150 | 1.00 to 1.03 | 0.027 | 0.21 |
+| 6 | adaptive, 694 | 2.7e-7 to 1.3e-3 | 39 to 140 | 0.99 to 1.01 | 0.030 | 0.28 |
+| 8 | uniform, 8 | 1.2e-2 to 2.2e-1 | 1,200 to 6,300 | 1.00 to 1.19 | 0.19 | 0.22 |
+| 8 | uniform, 64 | 2.5e-4 to 2.3e-2 | 1,700 to 4,600 | 0.99 to 1.05 | 0.042 | 0.16 |
+| 8 | uniform, 512 | 9.4e-7 to 4.7e-4 | 83 to 2,700 | 0.99 to 1.03 | 0.032 | 0.071 |
+| 10 | uniform, 8 | 3.2e-3 to 8.4e-2 | refused | 1.00 to 1.26 | 0.092 | 0.10 |
+| 10 | uniform, 64 | 2.2e-5 to 5.0e-3 | refused | 0.99 to 1.01 | 0.057 | 0.091 |
+| 10 | uniform, 512 | 1.5e-6 to 2.8e-4 | refused | 0.99 to 1.01 | 0.039 | 0.050 |
+
+Helmholtz ($k = 10$) and Yukawa ($\lambda = 10$), four densities, same
+columns. Muted stripping is on for the uniform trees and off on the adaptive
+ones, where $\hat{\sigma}$ varies by level:
+
+| kernel | $q$ | tree (leaves) | plain error | before | after | near field | whole pass |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Helmholtz | 6 | uniform, 8 | 8.2e-3 to 5.5e-1 | 31 to 510 | 0.98 to 1.09 | 0.68 | 0.74 |
+| Helmholtz | 6 | uniform, 64 | 3.3e-5 to 7.1e-2 | 370 to 2,700 | 0.99 to 1.05 | 0.10 | 0.38 |
+| Helmholtz | 6 | adaptive, 694 | 2.7e-7 to 2.3e-5 | 42 to 140 | 1.00 to 1.00 | 0.068 | 0.31 |
+| Helmholtz | 8 | uniform, 64 | 1.4e-6 to 8.9e-3 | refused | 1.00 to 1.04 | 0.084 | 0.17 |
+| Yukawa | 6 | uniform, 8 | 4.5e-3 to 3.4e-1 | 110 to 1,500 | 0.93 to 1.20 | 0.70 | 0.74 |
+| Yukawa | 6 | uniform, 64 | 3.9e-5 to 6.1e-2 | 430 to 4,200 | 0.99 to 1.20 | 0.11 | 0.42 |
+| Yukawa | 6 | adaptive, 694 | 2.8e-7 to 1.2e-5 | 44 to 140 | 1.00 to 1.00 | 0.075 | 0.23 |
+| Yukawa | 8 | uniform, 64 | 1.2e-6 to 8.4e-3 | refused | 1.00 to 1.05 | 0.11 | 0.19 |
+
+The near field at the rule costs more than at $q + 1$ — the compressed tables
+grow with $(p + 1)^2$: for a real kernel on a uniform tree, with muted
+stripping, they take 39 MB at $q = 8$ and 114 MB at $q = 10$; complex kernels
+take twice that, and an adaptive tree needs one compressed matrix per
+interaction case and level pair (198 MB for Helmholtz at $q = 6$ on the
+adaptive tree above) — but it stays a small fraction of the plain path's from
+512 leaves on. The warm set-up (compression of the dense case matrices) took 0.9
+to 6.3 s. At 64 leaves and fewer the whole pass is dominated by fixed costs
+and the ratios there carry little.
+
+### Automatic checks and fall-back
+
+- **Unstable node projection.** If $\Lambda$ exceeds 100
+  (`_MAX_NODE_LEBESGUE` in {mod}`volumential.fmm.pde_conforming.engine`), the
+  engine's set-up stops, `fallback_reason` records why, a `WARNING` is
+  logged, and the wrangler evaluates the near field with the plain tables.
+  Accuracy is then the plain tables'; only the speed-up is lost.
+- **Explicit low degree.** A `harm_deg` below the 3D rule is honoured, with a
+  `UserWarning` and a logged warning that the node error can exceed the plain
+  tables' by orders of magnitude.
+- **Muted stripping.** Degree-priority pivots and a relative identity check
+  (see {ref}`muted stripping <pde-conforming-muted-stripping>`) keep the split
+  well conditioned up to at least $q = 14$, with or without $\sigma$.
+- **Parameterised PDEs.** The guard $|\sigma| b_{\max}^2 \le 25$ is unchanged.
+  On multi-level trees, where $\hat{\sigma}$ varies by level, the local
+  expansion's residual outside $\mathcal{H}_p$ is a difference of matrices
+  much larger than itself; its parity check is now relative to their size
+  (it failed at $p \ge 17$ before).
+
+### The other knobs at the new degree
+
+On 64 uniform leaves (Laplace, five densities, node error over the plain
+tables'):
+
+| setting | $q = 6$ | $q = 8$ |
+| --- | --- | --- |
+| default | 0.97 to 1.05 | 0.99 to 1.05 |
+| `strip_muted=False` | 0.97 to 1.05 | 1.00 to 1.05 |
+| `truncate_l2p=True` | 0.97 to 1.05 | 0.99 to 1.05 |
+| `source_truncation="euclidean"` | 1.3 to 9.2 | 0.88 to 16 |
+| `source_truncation="total"` | 1.2 to 20 | 1.1 to 89 |
+
+Muted stripping is neutral, and so is `truncate_l2p` whenever the FMM order is
+at most $p$, as it is here. The truncated source spaces discard density
+content that the tables then never see, which no target degree recovers; they
+stay opt-in.
+
+### Scope
+
+Measured: 3D Laplace for $q = 4$ to 10, Helmholtz and Yukawa for $q = 6$ and
+8, uniform trees of 8 to 4,096 leaves and one adaptive tree. Covered by the
+rule and the computed checks but not measured end to end: $q \ge 12$, and the
+3D fourth-order kernels, whose default degree is unchanged.
+
+### Provenance
+
+Measured on this branch at the revision that introduces the rule, with the
+repository's locked environment (`uv sync --frozen --extra test`, Python
+3.12), on the PoCL 7.0 CPU device (LLVM 19.1.7; device type `CPU`) of an AMD
+EPYC Zen 5 server CPU with hardware FMA, `POCL_MAX_PTHREAD_COUNT=4` and
+`OMP_NUM_THREADS=4`, on a shared host. `pyvkfft` was not installed, so sumpy
+used its loopy FFT. Tables: default `DuffyBuildConfig` (tanh-sinh-fast,
+regular order 20, radial order 61), root box $[-1/2, 1/2]^3$, built once per
+kernel and order and loaded warm. FMM order $\min(16, \max(10, 2q + 4))$.
+Uniform trees from `VolumePotentialSource.from_box` with `nlevels` 2 to 5; the
+adaptive tree starts at 64 leaves and refines the quarter of leaves closest to
+the density centre twice. Densities, with $\rho = x - x_0$,
+$x_0 = (0.03, -0.02, 0.01)$ and $f = (-\Delta + \sigma) u$ from the exact $u$:
+$u = e^{-150 |\rho|^2}$, $u = e^{-600 |\rho|^2}$,
+$u = e^{-150 |\rho|^2} \cos(k \cdot \rho + 0.3)$ with $k = (30, -20, 12)$,
+$u = (1 - |\rho|^2 / 0.35^2)_+^3$, and $u = e^{-\rho^T A \rho}$ with $A$ a
+rotation of $\operatorname{diag}(300, 100, 40)$; for Helmholtz and Yukawa the
+fourth is $(1 - |\rho|^2 / 0.45^2)_+^8$ instead of the second. Error: maximum
+over all nodes of $|u_h - u|$ over $\max |u|$. Times: median of five warm
+passes after a first pass that generated the code, stage times summed over
+`form_multipoles`, `eval_direct` and `eval_locals` for the near field, and
+`drive_volume_fmm` for the whole pass; plain and default timed one after the
+other in one process. The "before" column is the same measurement on `main`
+at 82b7c3f, from an earlier session on the same host class. The rank,
+Lebesgue-constant and pivot figures are computed by the functions named above
+and reproduce without tables. `test/test_pde_conforming_3d_accuracy.py`
+checks the same claims at smaller sizes (default suite) and at $q = 8$ and 10
+(`full_accuracy`).
 
 ## Executable Loopty 0.8 kernels
 
@@ -190,7 +428,7 @@ Both {class}`~volumential.source.VolumePotentialSource` (whose default
 | `enabled` | `True` | Master toggle when constructing a config object. |
 | `source_truncation` | `"max"` | Chebyshev source modal set inside $q^d$: `"max"` (full tensor product, source-exact), `"euclidean"` ($\ell_2$-ball, opt-in for extra List 1 speedup and smaller tables on smooth isotropic fields), or `"total"`. |
 | `strip_muted` | `True` | Eliminate interior double-vanishing (2nd-order) or quadruple-vanishing (4th-order) muted bubbles via parity-preserving oblique pivots. |
-| `harm_deg` | `None` | Degree $p$ of $\mathcal{H}_p$. Defaults to `2*q - 1` (`q >= 6`) or `2*q - 3` (`q in (4, 5)`) in 2D, `q + 1` (`q >= 4`) in 3D, `3` for `q == 3`, `1` for `q == 2` for 2nd-order PDEs (and `2*q - 5` in 2D / `min(2*q - 5, q + 2)` in 3D for `q >= 5`, `max(q - 1, 1)` otherwise for 4th-order PDEs). |
+| `harm_deg` | `None` | Degree $p$ of $\mathcal{H}_p$. For 2nd-order PDEs the default is `3*q - 5` (`q >= 3`) in 3D (see {ref}`pde-conforming-accuracy`; a smaller explicit value is honoured with a `UserWarning`), and `2*q - 1` (`q >= 6`), `2*q - 3` (`q in (4, 5)`) or `3` (`q == 3`) in 2D; `1` for `q == 2`. For 4th-order PDEs: `2*q - 5` in 2D and `min(2*q - 5, q + 2)` in 3D for `q >= 5`, `max(q - 1, 1)` otherwise. |
 | `truncate_l2p` | `False` | `False` evaluates local-expansion modes above $\mathcal{H}_p$ via octant-folded parity matvec for machine-exact L2P; `True` fuses only the $\mathcal{H}_p$ prefix. |
 | `reuse_encoded_src` | `True` | Reuses Chebyshev modes computed during `form_multipoles` in `eval_direct` within a single FMM pass. |
 | `transform` | `"auto"` | Loopty OpenCL schedule target: `"auto"`, `"cpu"`, or `"gpu"`. |
@@ -218,6 +456,8 @@ vol_src_plain = vol_src.copy(pde_conforming=False)
 ```
 
 Unsupported kernels (such as `DirectionalSourceDerivative` or non-PDE kernels),
-partially populated boxes, and coarse high-frequency boxes exceeding
-$|\sigma| b_{\max}^2 > 25$ automatically fall back to the standard
-canonical-orbit List 1 path ({doc}`orbit-canonicalization`).
+partially populated boxes, coarse high-frequency boxes exceeding
+$|\sigma| b_{\max}^2 > 25$, and a nodal projection onto $\mathcal{H}_p$
+whose Lebesgue constant exceeds 100 ({ref}`pde-conforming-accuracy`)
+automatically fall back to the standard canonical-orbit List 1 path
+({doc}`orbit-canonicalization`).
