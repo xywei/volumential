@@ -1,0 +1,697 @@
+# SPDX-License-Identifier: MIT
+"""Route planning and row evaluation for the identity table builder.
+
+A *row* is every source mode's integral at one target: ``q^3`` numbers.  Each
+row is computed by one of three routes, chosen per row:
+
+``V`` (identity)
+    Edge, face and volume moments by the recurrences of
+    :mod:`volumential.tables.identity.channels`, then the change of basis
+    from Legendre coefficients to the cardinal functions in all three axes.
+    Its rounding error grows like the homogeneous growth of the Legendre
+    recurrence at the target, ``g_V = prod_k max(1, |P_{q-1}(xi_k)|)``, so it
+    is admissible only where ``g_V`` is at most the threshold ``tau``.
+``S_k`` (slab along axis ``k``)
+    Gauss-Legendre in axis ``k``; at each node a face problem in the plane
+    (recurrence or semi-analytic), then the cardinal functions in axis ``k``
+    directly and the change of basis in the other two.
+``T`` (tensor)
+    Tensor Gauss-Legendre in all three axes with the cardinal functions
+    evaluated directly; for targets far from the box.
+
+A Gauss axis needs ``m_k`` nodes, from the Bernstein ellipse through the
+integrand's nearest complex singularity.  ``S_k`` is admissible when ``m_k``
+is at most the row node cap and ``T`` when all three are.  Among the
+admissible routes the one with the least counted cost is taken.  A row with
+no admissible route, or a semi-analytic face needing more nodes than the face
+node cap, is refused with :class:`IdentityRouteError`: there is no fallback.
+
+The threshold is ``tau = min(cap, max(1, eps / (u A^3 kappa)))``: ``eps`` the
+error target relative to the table's scale, ``u`` the unit roundoff, ``A``
+the per-axis max-norm amplification of the change of basis (cubed for the
+three axes) and ``kappa`` the ratio of the box's centre potential to the
+table's scale.  At small orders the uncapped
+value is in the thousands, which lets the identity run where its growth costs
+digits; the cap (default 100) keeps those rows on the quadrature routes.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
+from volumential.tables.identity.channels import HomogeneousChannel
+from volumential.tables.identity.legendre import (
+    cardinal_change_of_basis,
+    change_of_basis_amplification,
+    gauss_node_count,
+    gauss_rule,
+    legendre_growth,
+)
+from volumential.tables.identity.region import SourceRegion
+
+
+__all__ = [
+    "ROUTE_NAMES",
+    "IdentityBuildConfig",
+    "IdentityRouteError",
+    "RoutePlan",
+    "RouteSetup",
+    "evaluate_rows",
+    "make_route_setup",
+    "plan_routes",
+]
+
+#: Route names, in the order of the route codes of :class:`RoutePlan`.
+ROUTE_NAMES = ("V", "S0", "S1", "S2", "T")
+
+_UNIT_ROUNDOFF = 2.0**-53
+
+# Counted operation weights of the cost model: one per add or multiply, 8 per
+# division or square root, 40 per elementary function call.
+_W_DIV = 8
+_W_ELEM = 40
+_MILLER_DEPTH_ESTIMATE = 25
+
+
+class IdentityRouteError(RuntimeError):
+    """Raised when a row, or a face of a row, has no admissible route.
+
+    The builder refuses the whole table rather than fall back to a route that
+    is outside its accuracy guarantee.  Raising the node caps of
+    :class:`IdentityBuildConfig` admits more rows to the quadrature routes.
+    """
+
+
+def _is_positive_integer(val: Any) -> bool:
+    """Whether *val* is a positive integer value (not a bool, NaN or inf)."""
+    if isinstance(val, bool):
+        return False
+    try:
+        return int(val) == val and val >= 1
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+@dataclass(frozen=True)
+class IdentityBuildConfig:
+    """Settings of the identity table builder.
+
+    :attr route_threshold_cap: largest admissible growth ``tau`` of the
+        identity route; caps the threshold at small orders.
+    :attr error_target: the rounding error the threshold is set for, relative
+        to the table's scale.
+    :attr quadrature_tolerance: the Gauss truncation error the node counts
+        are chosen for, relative.
+    :attr row_node_cap: most Gauss nodes per axis of a slab or tensor row;
+        ``None`` means ``8 q + 32``.
+    :attr face_node_cap: most Gauss nodes of a semi-analytic face; ``None``
+        means ``32 q``.
+    :attr max_q_order: highest order accepted, a positive integer.  The
+        default 16 is the tested range; a higher value is accepted, and rows
+        without an admissible route are still refused.
+    """
+
+    route_threshold_cap: float = 100.0
+    error_target: float = 1e-11
+    quadrature_tolerance: float = 1e-17
+    row_node_cap: int | None = None
+    face_node_cap: int | None = None
+    max_q_order: int = 16
+
+    def __post_init__(self) -> None:
+        """Validate the settings."""
+        for name in ("route_threshold_cap", "error_target"):
+            val = getattr(self, name)
+            if not (math.isfinite(val) and val > 0):
+                raise ValueError(f"{name} must be positive and finite, got {val!r}")
+        if self.route_threshold_cap < 1.0:
+            raise ValueError("route_threshold_cap must be at least 1")
+        tol = self.quadrature_tolerance
+        if not (math.isfinite(tol) and 0.0 < tol < 1.0):
+            raise ValueError(f"quadrature_tolerance must be in (0, 1), got {tol!r}")
+        for name in ("row_node_cap", "face_node_cap"):
+            val = getattr(self, name)
+            if val is not None and not _is_positive_integer(val):
+                raise ValueError(
+                    f"{name} must be a positive integer or None, got {val!r}")
+        if not _is_positive_integer(self.max_q_order):
+            raise ValueError(
+                f"max_q_order must be a positive integer, got {self.max_q_order!r}")
+
+    def row_cap(self, q_order: int) -> int:
+        """Most Gauss nodes per axis of a slab or tensor row at this order."""
+        if self.row_node_cap is not None:
+            return int(self.row_node_cap)
+        return 8 * q_order + 32
+
+    def face_cap(self, q_order: int) -> int:
+        """Most Gauss nodes of a semi-analytic face at this order."""
+        if self.face_node_cap is not None:
+            return int(self.face_node_cap)
+        return 32 * q_order
+
+
+@dataclass(frozen=True)
+class RouteSetup:
+    """Per-order quantities shared by every row of a build.
+
+    :attr q_order: the order ``q`` (nodes per axis).
+    :attr nodes: the ``q`` cardinal nodes in the reference frame.
+    :attr change_of_basis: ``c`` with ``l_j = sum_k c[j, k] P_k``.
+    :attr amplification: max-norm amplification of ``c`` per axis.
+    :attr center_potential: the channel's potential of the unit-density
+        reference box at its centre.
+    :attr table_scale: the largest entry of a central row of the unit-box
+        table, the scale the error target is relative to.
+    :attr threshold_uncapped: ``max(1, eps / (u A^3 kappa))``.
+    :attr threshold: the threshold in force, the uncapped one capped.
+    :attr row_node_cap: most Gauss nodes per axis of a quadrature row.
+    :attr face_node_cap: most Gauss nodes of a semi-analytic face.
+    :attr quadrature_tolerance: Gauss truncation target of the node counts.
+    """
+
+    q_order: int
+    nodes: np.ndarray
+    change_of_basis: np.ndarray
+    amplification: float
+    center_potential: float
+    table_scale: float
+    threshold_uncapped: float
+    threshold: float
+    row_node_cap: int
+    face_node_cap: int
+    quadrature_tolerance: float
+
+
+@dataclass(frozen=True)
+class RoutePlan:
+    """The route of every row of a batch of targets.
+
+    :attr route: route code per row, an index into :data:`ROUTE_NAMES`.
+    :attr node_counts: Gauss node counts ``m_k`` per row and axis (float,
+        ``inf`` where an axis cannot be integrated by Gauss).
+    :attr growth: the identity's growth indicator ``g_V`` per row.
+    :attr cost: counted cost per row and route (``inf`` if inadmissible).
+    """
+
+    route: np.ndarray
+    node_counts: np.ndarray
+    growth: np.ndarray
+    cost: np.ndarray
+
+
+@dataclass
+class _Counters:
+    """Work counted during an evaluation, for the build certificate."""
+
+    faces_recurrence: int = 0
+    faces_semianalytic: int = 0
+    faces_skipped: int = 0
+    max_face_nodes: int = 0
+    max_row_nodes: int = 0
+
+
+# {{{ cost model
+
+
+def _edge_cost(n_moments: int, n: int, with_distance: bool) -> float:
+    cost = 2 * _W_DIV + 6 + 4 * _W_DIV + 6 + _W_ELEM + 2 + _W_DIV + 2
+    cost += 11 * n_moments
+    if with_distance:
+        cost += 8 + 7 * (n + 1) + 3 * n
+    return cost + 12 * _MILLER_DEPTH_ESTIMATE
+
+
+def _face_recurrence_cost(n: int) -> float:
+    return (4 * _edge_cost(n + 2, n, True) + 4 * _W_ELEM + 9 * _W_DIV + 40
+            + 28 * n * n)
+
+
+def _face_semianalytic_cost(n: int, m: np.ndarray) -> np.ndarray:
+    return m * _edge_cost(n, n, False) + 2 * m * n * n + 4 * m
+
+
+# }}}
+
+
+# {{{ geometry of the decisions
+
+
+def _row_node_counts(xi: np.ndarray, n: int, tol: float) -> np.ndarray:
+    """``m_k`` per row: ``z_k = |xi_k| + i D_k``, ``D_k`` the in-plane distance."""
+    d = np.maximum(0.0, np.abs(xi) - 1.0)
+    out = np.empty(xi.shape)
+    for k in range(3):
+        others = [j for j in range(3) if j != k]
+        dk = np.sqrt(d[:, others[0]] ** 2 + d[:, others[1]] ** 2)
+        out[:, k] = gauss_node_count(np.abs(xi[:, k]) + 1j * dk, n, tol)
+    return out
+
+
+def _semianalytic_choice(
+    h: np.ndarray, e0: np.ndarray, e1: np.ndarray, n: int, tol: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Gauss axis (0 or 1) and node count of a semi-analytic face."""
+    d0 = np.maximum(0.0, np.abs(e0) - 1.0)
+    d1 = np.maximum(0.0, np.abs(e1) - 1.0)
+    m0 = gauss_node_count(e0 + 1j * np.sqrt(h * h + d1 * d1), n, tol)
+    m1 = gauss_node_count(e1 + 1j * np.sqrt(h * h + d0 * d0), n, tol)
+    axis = np.where(m0 <= m1, 0, 1)
+    return axis, np.minimum(m0, m1)
+
+
+def _identity_face_growth(
+    xi: np.ndarray, n: int, k: int, h: np.ndarray, e0: np.ndarray,
+    e1: np.ndarray,
+) -> np.ndarray:
+    """Growth of a face recurrence chained with the volume's, per row."""
+    ah = np.abs(h)
+    g0 = np.maximum(legendre_growth(e0 + 1j * ah, n), legendre_growth(np.abs(e0), n))
+    g1 = np.maximum(legendre_growth(e1 + 1j * ah, n), legendre_growth(np.abs(e1), n))
+    return ah * legendre_growth(np.abs(xi[:, k]), n) * g0 * g1
+
+
+def _slab_face_growth(
+    h: np.ndarray, e0: np.ndarray, e1: np.ndarray, n: int
+) -> np.ndarray:
+    ah = np.abs(h)
+    return legendre_growth(e0 + 1j * ah, n) * legendre_growth(e1 + 1j * ah, n)
+
+
+def _face_geometry(
+    xi: np.ndarray, region: SourceRegion
+) -> list[tuple[int, float, np.ndarray, np.ndarray, np.ndarray]]:
+    out = []
+    for face in region.faces():
+        k = face.normal_axis
+        a, b = face.in_face_axes
+        out.append((k, face.side, face.side - xi[:, k], xi[:, a], xi[:, b]))
+    return out
+
+
+def _slab_slices(
+    xi: np.ndarray, k: int, m: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Heights and in-face targets of the *m* Gauss slices of slab *k*."""
+    others = [j for j in range(3) if j != k]
+    n_rows = xi.shape[0]
+    u, _ = gauss_rule(m)
+    h = (u[:, None] - xi[None, :, k]).ravel()
+    e0 = np.broadcast_to(xi[None, :, others[0]], (m, n_rows)).ravel()
+    e1 = np.broadcast_to(xi[None, :, others[1]], (m, n_rows)).ravel()
+    return h, e0, e1
+
+
+def _slab_slices_admissible(
+    xi: np.ndarray, k: int, counts: np.ndarray, setup: RouteSetup
+) -> np.ndarray:
+    """Per row: every slice of slab *k* with its node count is admissible.
+
+    The same decision :func:`_rows_slab` and :func:`_solve_faces` make: a
+    slice by the recurrence where its growth is within the threshold, else
+    semi-analytic within the face cap.
+    """
+    n = setup.q_order
+    ok = np.zeros(xi.shape[0], dtype=bool)
+    mk = counts.astype(np.int64)
+    for m in np.unique(mk):
+        sel = np.flatnonzero(mk == m)
+        h, e0, e1 = _slab_slices(xi[sel], k, int(m))
+        rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
+        _, m_face = _semianalytic_choice(h, e0, e1, n, setup.quadrature_tolerance)
+        slice_ok = rec | (m_face <= setup.face_node_cap)
+        ok[sel] = np.all(slice_ok.reshape(int(m), sel.size), axis=0)
+    return ok
+
+
+# }}}
+
+
+# {{{ setup and plan
+
+
+def make_route_setup(
+    q_order: int,
+    channel: HomogeneousChannel,
+    region: SourceRegion,
+    config: IdentityBuildConfig,
+    nodes: np.ndarray | None = None,
+) -> RouteSetup:
+    """Per-order setup: change of basis, table scale and the threshold.
+
+    The table scale is taken from the table itself: the largest entry of the
+    row at the node nearest the box centre, computed by the identity route
+    with every face semi-analytic (a computation whose stability does not
+    depend on the threshold).
+
+    :arg nodes: the cardinal nodes in the reference frame; the Gauss-Legendre
+        nodes of order *q_order* by default.
+    """
+    n = int(q_order)
+    if nodes is None:
+        nodes = np.polynomial.legendre.leggauss(n)[0]
+    nodes = np.asarray(nodes, dtype=np.float64)
+    if nodes.shape != (n,):
+        raise ValueError(f"expected {n} nodes, got shape {nodes.shape}")
+    c = cardinal_change_of_basis(nodes)
+    amp = change_of_basis_amplification(c)
+    j_center = channel.center_potential
+    provisional = RouteSetup(
+        q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
+        center_potential=j_center, table_scale=float("nan"),
+        threshold_uncapped=1.0, threshold=1.0,
+        row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
+        quadrature_tolerance=config.quadrature_tolerance,
+    )
+    mid = int(np.argmin(np.abs(nodes)))
+    center_target = nodes[[mid, mid, mid]][None, :]
+    row = _rows_identity(center_target, provisional, channel, region,
+                         _Counters(), all_semianalytic=True)
+    # entries of the unit box: one reference unit is half a box width
+    unit = 0.5 ** (channel.dim + channel.degree)
+    table_scale = unit * float(np.max(np.abs(row)))
+    kappa = unit * j_center / table_scale
+    uncapped = max(1.0, config.error_target
+                   / (_UNIT_ROUNDOFF * amp**3 * kappa))
+    tau = min(config.route_threshold_cap, uncapped)
+    return RouteSetup(
+        q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
+        center_potential=j_center, table_scale=table_scale,
+        threshold_uncapped=uncapped, threshold=tau,
+        row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
+        quadrature_tolerance=config.quadrature_tolerance,
+    )
+
+
+def plan_routes(
+    xi: np.ndarray, setup: RouteSetup, region: SourceRegion
+) -> RoutePlan:
+    """Choose a route for every target of *xi* (shape ``(T, 3)``, reference).
+
+    :raises IdentityRouteError: if some row has no admissible route.
+    """
+    x = np.asarray(xi, dtype=np.float64)
+    n = setup.q_order
+    tau = setup.threshold
+    tol = setup.quadrature_tolerance
+    n_rows = x.shape[0]
+    growth = np.prod(legendre_growth(np.abs(x), n), axis=1)
+    counts = _row_node_counts(x, n, tol)
+    cost = np.full((n_rows, len(ROUTE_NAMES)), np.inf)
+
+    # V
+    cost_v = np.full(n_rows, 30.0 * n**3 + 6.0 * n**4)
+    faces_ok = np.ones(n_rows, dtype=bool)
+    rec_cost = _face_recurrence_cost(n)
+    for k, _side, h, e0, e1 in _face_geometry(x, region):
+        live = h != 0.0
+        rec = _identity_face_growth(x, n, k, h, e0, e1) <= tau
+        _, m_face = _semianalytic_choice(h, e0, e1, n, tol)
+        semi_ok = m_face <= setup.face_node_cap
+        faces_ok &= ~live | rec | semi_ok
+        m_cost = np.where(np.isfinite(m_face), m_face, setup.face_node_cap)
+        face_cost = np.where(rec, rec_cost, _face_semianalytic_cost(n, m_cost))
+        cost_v += np.where(live, face_cost, 0.0)
+    cost[:, 0] = np.where((growth <= tau) & faces_ok, cost_v, np.inf)
+
+    # S_k and T
+    cap = setup.row_node_cap
+    for k in range(3):
+        mk = counts[:, k]
+        cost_s = (mk * rec_cost + 2 * mk * n**3 + 4 * n**4 + 3 * mk * n * n)
+        cost[:, 1 + k] = np.where(mk <= cap, cost_s, np.inf)
+    m0, m1, m2 = counts[:, 0], counts[:, 1], counts[:, 2]
+    with np.errstate(invalid="ignore"):
+        cost_t = (m0 * m1 * m2 * (2 * n + 14) + 2 * m0 * m1 * n * n
+                  + 2 * m0 * n**3)
+    cost[:, 4] = np.where(np.all(counts <= cap, axis=1), cost_t, np.inf)
+
+    # a slab is admissible only if each of its slices is: by the recurrence,
+    # or semi-analytic within the face cap; checked where a slab would win
+    route = np.argmin(cost, axis=1)
+    while True:
+        dropped = False
+        for k in range(3):
+            rows = np.flatnonzero(route == 1 + k)
+            if not rows.size:
+                continue
+            ok = _slab_slices_admissible(x[rows], k, counts[rows, k], setup)
+            if not np.all(ok):
+                cost[rows[~ok], 1 + k] = np.inf
+                dropped = True
+        if not dropped:
+            break
+        route = np.argmin(cost, axis=1)
+
+    refused = ~np.isfinite(cost).any(axis=1)
+    if np.any(refused):
+        i = int(np.flatnonzero(refused)[0])
+        raise IdentityRouteError(
+            f"{int(refused.sum())} of {n_rows} rows have no admissible route at "
+            f"q = {n}; first: target {x[i].tolist()} (reference frame), "
+            f"identity growth {growth[i]:.3g} > threshold {tau:.3g}, Gauss "
+            f"node counts {counts[i].tolist()} against the row cap {cap} "
+            f"(face cap {setup.face_node_cap}); raise row_node_cap or "
+            "face_node_cap in IdentityBuildConfig"
+        )
+    return RoutePlan(route=route.astype(np.int8), node_counts=counts,
+                     growth=growth, cost=cost)
+
+
+# }}}
+
+
+# {{{ routes
+
+
+def _to_cardinal(values: np.ndarray, axes: tuple[int, ...], c: np.ndarray):
+    """Replace the Legendre axes *axes* of *values* by cardinal ones."""
+    out = values
+    for ax in axes:
+        out = np.moveaxis(np.tensordot(c, out, axes=([1], [ax])), 0, ax)
+    return out
+
+
+def _solve_faces(
+    h: np.ndarray,
+    e0: np.ndarray,
+    e1: np.ndarray,
+    recurrence: np.ndarray,
+    setup: RouteSetup,
+    channel: HomogeneousChannel,
+    counters: _Counters,
+) -> np.ndarray:
+    """Face moments ``(n, n, N)`` of many face problems, by the chosen method."""
+    n = setup.q_order
+    n_faces = h.size
+    out = np.empty((n, n, n_faces))
+    rec = np.flatnonzero(recurrence)
+    for start in range(0, rec.size, 4096):
+        ii = rec[start:start + 4096]
+        out[:, :, ii] = channel.face_moments_recurrence(h[ii], e0[ii], e1[ii], n)
+    counters.faces_recurrence += int(rec.size)
+    semi = np.flatnonzero(~recurrence)
+    if not semi.size:
+        return out
+    axis, m = _semianalytic_choice(h[semi], e0[semi], e1[semi], n,
+                                   setup.quadrature_tolerance)
+    if np.any(~(m <= setup.face_node_cap)):
+        j = int(np.flatnonzero(~(m <= setup.face_node_cap))[0])
+        raise IdentityRouteError(
+            f"a semi-analytic face at q = {n} needs {m[j]:g} Gauss nodes, over "
+            f"the face cap {setup.face_node_cap} (height {h[semi][j]:.6g}, "
+            f"in-face target ({e0[semi][j]:.6g}, {e1[semi][j]:.6g})); raise "
+            "face_node_cap in IdentityBuildConfig"
+        )
+    counters.faces_semianalytic += int(semi.size)
+    counters.max_face_nodes = max(counters.max_face_nodes, int(m.max()))
+    keys = np.column_stack([axis.astype(np.int64), m.astype(np.int64)])
+    uniq, group = np.unique(keys, axis=0, return_inverse=True)
+    group = group.ravel()
+    for g, key in enumerate(uniq):
+        sel = semi[group == g]
+        gauss_axis, n_nodes = int(key[0]), int(key[1])
+        per = max(1, (1 << 22) // max(1, n_nodes * n))
+        for start in range(0, sel.size, per):
+            ii = sel[start:start + per]
+            out[:, :, ii] = channel.face_moments_semianalytic(
+                h[ii], e0[ii], e1[ii], n, gauss_axis, n_nodes)
+    return out
+
+
+def _rows_identity(
+    xi: np.ndarray,
+    setup: RouteSetup,
+    channel: HomogeneousChannel,
+    region: SourceRegion,
+    counters: _Counters,
+    *,
+    all_semianalytic: bool = False,
+) -> np.ndarray:
+    """Route V: rows of shape ``(q, q, q, T)`` in the cardinal basis."""
+    n = setup.q_order
+    n_rows = xi.shape[0]
+    geometry = _face_geometry(xi, region)
+    hs, a0s, a1s, recs = [], [], [], []
+    for k, _side, h, e0, e1 in geometry:
+        if all_semianalytic:
+            rec = np.zeros(n_rows, dtype=bool)
+        else:
+            rec = _identity_face_growth(xi, n, k, h, e0, e1) <= setup.threshold
+        hs.append(h)
+        a0s.append(e0)
+        a1s.append(e1)
+        recs.append(rec)
+    h_all = np.concatenate(hs)
+    live = np.flatnonzero(h_all != 0.0)
+    counters.faces_skipped += int(h_all.size - live.size)
+    moments = np.zeros((n, n, h_all.size))
+    if live.size:
+        moments[:, :, live] = _solve_faces(
+            h_all[live], np.concatenate(a0s)[live], np.concatenate(a1s)[live],
+            np.concatenate(recs)[live], setup, channel, counters)
+    face_values: list[np.ndarray | None] = []
+    for i in range(len(geometry)):
+        block = moments[:, :, i * n_rows:(i + 1) * n_rows]
+        face_values.append(block.reshape(n * n, n_rows))
+    vol = channel.volume_moments(xi, region.faces(), face_values, n)
+    vol = vol.reshape(n, n, n, n_rows)
+    return channel.scale * _to_cardinal(vol, (0, 1, 2), setup.change_of_basis)
+
+
+def _cardinal_weights(setup: RouteSetup, m: int) -> np.ndarray:
+    """``w_s l_c(u_s)`` at the ``m`` Gauss nodes: shape ``(q, m)``."""
+    u, w = gauss_rule(m)
+    return evaluate_lagrange_basis_1d_all(setup.nodes, u) * w[None, :]
+
+
+def _rows_slab(
+    xi: np.ndarray,
+    k: int,
+    m: int,
+    setup: RouteSetup,
+    channel: HomogeneousChannel,
+    counters: _Counters,
+) -> np.ndarray:
+    """Route S_k with *m* Gauss nodes: rows ``(q, q, q, T)``, cardinal."""
+    n = setup.q_order
+    n_rows = xi.shape[0]
+    h, e0, e1 = _slab_slices(xi, k, m)
+    rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
+    moments = _solve_faces(h, e0, e1, rec, setup, channel, counters)
+    moments = moments.reshape(n, n, m, n_rows)
+    partial = np.einsum("cs,abst->cabt", _cardinal_weights(setup, m), moments)
+    rows = _to_cardinal(partial, (1, 2), setup.change_of_basis)
+    perm = {0: (0, 1, 2, 3), 1: (1, 0, 2, 3), 2: (1, 2, 0, 3)}[k]
+    counters.max_row_nodes = max(counters.max_row_nodes, m)
+    return channel.scale * np.transpose(rows, perm)
+
+
+def _rows_tensor(
+    xi: np.ndarray,
+    counts: tuple[int, int, int],
+    setup: RouteSetup,
+    channel: HomogeneousChannel,
+    counters: _Counters,
+) -> np.ndarray:
+    """Route T with per-axis counts *counts*: rows ``(q, q, q, T)``, cardinal."""
+    nodes = [gauss_rule(m)[0] for m in counts]
+    weights = [_cardinal_weights(setup, m) for m in counts]
+    d0 = (nodes[0][None, :] - xi[:, 0:1]) ** 2
+    d1 = (nodes[1][None, :] - xi[:, 1:2]) ** 2
+    d2 = (nodes[2][None, :] - xi[:, 2:3]) ** 2
+    r2 = d0[:, :, None, None] + d1[:, None, :, None] + d2[:, None, None, :]
+    kern = channel.kernel(r2)  # (T, m0, m1, m2)
+    rows = np.einsum("tijk,ck->tijc", kern, weights[2])
+    rows = np.einsum("tijc,bj->tibc", rows, weights[1])
+    rows = np.einsum("tibc,ai->abct", rows, weights[0])
+    counters.max_row_nodes = max(counters.max_row_nodes, *counts)
+    return channel.scale * rows
+
+
+def evaluate_rows(
+    xi: np.ndarray,
+    setup: RouteSetup,
+    plan: RoutePlan,
+    channel: HomogeneousChannel,
+    region: SourceRegion,
+    on_rows: Callable[[np.ndarray, np.ndarray], None],
+    *,
+    identity_chunk: int = 512,
+) -> dict[str, float | int]:
+    """Evaluate every row of *xi* by its planned route.
+
+    :arg on_rows: called as ``on_rows(row_indices, values)`` with *values* of
+        shape ``(len(row_indices), q^3)`` in Volumential's mode order
+        (``a0 q^2 + a1 q + a2``), in the reference frame (multiply by the
+        region's length scale to the power ``dim + degree`` for physical
+        units).
+    :returns: counters for the build certificate.
+    """
+    import time
+
+    x = np.asarray(xi, dtype=np.float64)
+    n = setup.q_order
+    nq = n**3
+    counters = _Counters()
+    route = plan.route
+
+    def emit(idx: np.ndarray, rows: np.ndarray) -> None:
+        values = np.ascontiguousarray(np.moveaxis(rows.reshape(nq, -1), 0, 1))
+        on_rows(idx, values)
+
+    t0 = time.perf_counter()
+    iv = np.flatnonzero(route == 0)
+    for start in range(0, iv.size, identity_chunk):
+        ii = iv[start:start + identity_chunk]
+        emit(ii, _rows_identity(x[ii], setup, channel, region, counters))
+    t1 = time.perf_counter()
+    for k in range(3):
+        ik = np.flatnonzero(route == 1 + k)
+        if not ik.size:
+            continue
+        mk = plan.node_counts[ik, k].astype(np.int64)
+        for m in np.unique(mk):
+            sel = ik[mk == m]
+            per = max(1, 6000 // int(m))
+            for start in range(0, sel.size, per):
+                ii = sel[start:start + per]
+                emit(ii, _rows_slab(x[ii], k, int(m), setup, channel, counters))
+    t2 = time.perf_counter()
+    it = np.flatnonzero(route == 4)
+    if it.size:
+        cnt = plan.node_counts[it].astype(np.int64)
+        uniq, group = np.unique(cnt, axis=0, return_inverse=True)
+        group = group.ravel()
+        for g, key in enumerate(uniq):
+            sel = it[group == g]
+            counts = (int(key[0]), int(key[1]), int(key[2]))
+            per = max(1, 4_000_000 // (counts[0] * counts[1] * counts[2]))
+            for start in range(0, sel.size, per):
+                ii = sel[start:start + per]
+                emit(ii, _rows_tensor(x[ii], counts, setup, channel, counters))
+    t3 = time.perf_counter()
+    stats: dict[str, float | int] = {
+        f"rows_{name}": int(np.sum(route == code))
+        for code, name in enumerate(ROUTE_NAMES)
+    }
+    stats.update(
+        faces_recurrence=counters.faces_recurrence,
+        faces_semianalytic=counters.faces_semianalytic,
+        faces_skipped=counters.faces_skipped,
+        max_face_nodes=counters.max_face_nodes,
+        max_row_nodes=counters.max_row_nodes,
+        seconds_identity=t1 - t0,
+        seconds_slab=t2 - t1,
+        seconds_tensor=t3 - t2,
+    )
+    return stats
+
+
+# }}}

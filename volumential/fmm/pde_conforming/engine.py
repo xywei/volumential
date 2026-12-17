@@ -21,7 +21,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import math
+import os
 from typing import Any
+import warnings
 
 import numpy as np
 from numpy.polynomial.chebyshev import chebvander
@@ -47,8 +49,11 @@ from volumential.fmm.pde_conforming.basis import (
     _fmmlib_expansion_degrees,
     _fold_general_to_octant_matrix,
     _fold_modal_to_octant_matrix,
+    _mask_cross_parity,
     _mode_parity,
+    _node_projection_lebesgue,
     _pack_parity_matrix,
+    _required_harm_deg,
     _sparsify_projected_matrix,
     _strip_muted_bubbles_basis,
     select_chebyshev_mode_indices,
@@ -83,6 +88,24 @@ from volumential.tables.list1 import (
 from volumential.tables.table import _table_data_fingerprint
 
 logger = logging.getLogger(__name__)
+
+#: The installed ``volumential`` package directory; user-facing warnings skip
+#: its frames so they point at the caller.
+_PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+
+#: Largest max-norm Lebesgue constant of the nodal projection onto H_p that the
+#: engine accepts. The compression error at the nodes is at most (1 + Lambda)
+#: times the best approximation of the assembled List 1 remainder in H_p; the
+#: 3D default degree gives Lambda of 3 to 13 for q = 4 to 10, and no shipped
+#: default exceeds 60 up to q = 16. This guards against an unstable projection
+#: only: it does not detect a degree too low for the remainder, nor density
+#: content discarded by a truncated source space.
+_MAX_NODE_LEBESGUE = 100.0
+
+
+class _PDEConformingFallbackError(RuntimeError):
+    """Raised during engine setup when a computed accuracy check rejects the
+    compressed near field; the wrangler then runs the plain table path."""
 
 
 @dataclass
@@ -151,9 +174,33 @@ class BasePDEConformingEngine:
             cl_tools.ImmediateAllocator(wrangler.queue)
         )
         self._setup_done = False
+        self.fallback_reason: str | None = None
         self._pending_h_accum: list[cla.Array] | None = None
         self._cached_src_raw: cla.Array | None = None
         self._cached_src_act: cla.Array | None = None
+
+    def ensure_ready(self) -> bool:
+        """Run the engine setup once; return ``False`` if it fell back.
+
+        A ``_PDEConformingFallbackError`` raised by a computed accuracy check
+        during setup is recorded in ``fallback_reason`` and logged, and the
+        wrangler then evaluates the near field with the plain tables.
+        """
+        if self.fallback_reason is not None:
+            return False
+        if self._setup_done:
+            return True
+        try:
+            self._ensure_setup()
+        except _PDEConformingFallbackError as exc:
+            self.fallback_reason = str(exc)
+            logger.warning(
+                "PDE-conforming near field falls back to the plain List 1 "
+                "tables: %s",
+                exc,
+            )
+            return False
+        return True
 
     @staticmethod
     def _check_common_compatibility(
@@ -286,6 +333,23 @@ class BasePDEConformingEngine:
                             )
 
         return True, "ok", parsed_tgts
+
+    def _check_node_projection(
+        self, V_H: np.ndarray, P_H: np.ndarray, deg_H: int
+    ) -> None:
+        """Record rank and Lebesgue constant of ``V_H P_H``; reject an unstable one."""
+        lam = _node_projection_lebesgue(V_H, P_H)
+        # V_H P_H is a projection, so its trace is its rank.
+        rank = int(round(float(np.real(np.trace(V_H @ P_H)))))
+        self.node_lebesgue = max(float(getattr(self, "node_lebesgue", 0.0)), lam)
+        prev_rank = getattr(self, "harm_rank", None)
+        self.harm_rank = rank if prev_rank is None else min(int(prev_rank), rank)
+        if not lam <= _MAX_NODE_LEBESGUE:
+            raise _PDEConformingFallbackError(
+                f"nodal projection onto H_{deg_H} has Lebesgue constant "
+                f"{lam:.3g} > {_MAX_NODE_LEBESGUE:g} (rank {rank} of "
+                f"{V_H.shape[1]} on {V_H.shape[0]} nodes)"
+            )
 
     def _setup_common(
         self,
@@ -538,6 +602,20 @@ class BasePDEConformingEngine:
         # Build Sumpy's undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
         default_hd = _default_harm_deg(dim, q, ref0.pde_order)
         deg_H = default_hd if cfg.harm_deg is None else int(cfg.harm_deg)
+        required_hd = _required_harm_deg(dim, q, ref0.pde_order)
+        if required_hd is not None and deg_H < required_hd:
+            msg = (
+                f"PDE-conforming harm_deg={deg_H} is below the {dim}D accuracy "
+                f"rule 3*q - 5 = {required_hd} for quad_order={q}: the compressed "
+                "List 1 then truncates smooth remainder content and its node "
+                "error can exceed the plain tables' by orders of magnitude"
+            )
+            # Attribute the warning to the first frame outside the package.
+            warnings.warn(
+                msg,
+                UserWarning,
+                skip_file_prefixes=(_PACKAGE_DIR,),
+            )
         loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
             base_knl, deg_H, use_rscale=True
         )
@@ -562,8 +640,9 @@ class BasePDEConformingEngine:
                 loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, None, None
             )
             P_H_base_unit = _build_equilibrated_projector(
-                V_H_base_unit, w_c_unit, deg_H, q, dim
+                V_H_base_unit, w_c_unit, deg_H, q, dim, col_parities=h_par
             )
+            self._check_node_projection(V_H_base_unit, P_H_base_unit, deg_H)
             V_H_oct = _fold_modal_to_octant_matrix(V_H_base_unit, h_par, oct_meta)
             V_H_oct_unit_dev = _pack_parity_matrix(
                 queue, V_H_oct.astype(self.dtype), tol=0.0
@@ -574,7 +653,10 @@ class BasePDEConformingEngine:
                 V_lv = probe_conforming_basis(
                     loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, b_l, lv
                 )
-                P_lv = _build_equilibrated_projector(V_lv, w_c_unit, deg_H, q, dim)
+                P_lv = _build_equilibrated_projector(
+                    V_lv, w_c_unit, deg_H, q, dim, col_parities=h_par
+                )
+                self._check_node_projection(V_lv, P_lv, deg_H)
                 V_H_base_by_lev[lv] = V_lv
                 P_H_base_by_lev[lv] = P_lv
                 V_lv_oct = _fold_modal_to_octant_matrix(V_lv, h_par, oct_meta)
@@ -1528,6 +1610,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         w_c_unit = common["w_c_unit"]
         V_src = common["V_src"]
         h_ids = common["h_ids"]
+        h_par = [_mode_parity(mi) for mi in h_ids]
         V_H_base_unit = common["V_H_base_unit"]
         P_H_base_unit = common["P_H_base_unit"]
         V_H_base_by_lev = common["V_H_base_by_lev"]
@@ -1681,7 +1764,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                 col_indices=copy_cols,
                             )
                             D_k = _sparsify_projected_matrix(
-                                (P_H_base_unit @ V_k_copy).astype(dtype, copy=False),
+                                _mask_cross_parity(
+                                    P_H_base_unit @ V_k_copy,
+                                    h_par,
+                                    [
+                                        _mode_parity(loc_ids[i]) ^ pk.tgt_parity_flip
+                                        for i in copy_cols
+                                    ],
+                                ).astype(dtype, copy=False),
                                 V_H_base_unit,
                                 w_c_unit,
                             )
@@ -1741,7 +1831,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                             ),
                         )
                         D_k = _sparsify_projected_matrix(
-                            (P_lv @ V_k_all[:, :n_copy]).astype(dtype, copy=False),
+                            _mask_cross_parity(
+                                P_lv @ V_k_all[:, :n_copy],
+                                h_par,
+                                [
+                                    _mode_parity(mi) ^ pk.tgt_parity_flip
+                                    for mi in loc_ids[:n_copy]
+                                ],
+                            ).astype(dtype, copy=False),
                             V_lv,
                             w_c_unit,
                         )

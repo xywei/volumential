@@ -11,6 +11,20 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#305](https://github.com/xywei/volumential/pull/305) — add a second
+  builder for the 3D Laplace near-field table,
+  {mod}`volumential.tables.identity`. It computes the stored entries from
+  recurrences of a dimension-reducing identity in the tensor Legendre basis,
+  with Gauss quadrature for targets far from the source box, and registers
+  the table through the existing external-assembly route. Against
+  independent extended-precision references it is within 1.1e-13 of the
+  table scale at orders 3 to 16; at order 8 it builds in 0.50 s against
+  66.3 s for the default Duffy build on the same CPU, and the whole order-16
+  table builds in 12.2 s. **What changes for existing callers:** nothing.
+  Duffy quadrature stays the default and the reference, and the new builder
+  runs only when called ({doc}`user-guide/identity-tables`,
+  {doc}`design-notes/identity-tables`,
+  {doc}`benchmarks/identity-laplace3d`).
 : [#256](https://github.com/xywei/volumential/pull/256) — build the
   windowed channel family with the separable builder by default wherever it
   applies. `assemble_windowed_parameterized_table` and
@@ -62,6 +76,35 @@ Tables and numerics
   raises it again. Pass an explicit `DuffyBuildConfig` with a supported order,
   or with `"tanh-sinh-fast"`, to replace it
   ({doc}`user-guide/table-build-routing`).
+: [#308](https://github.com/xywei/volumential/pull/308) — make the 3D
+  PDE-conforming near field as accurate as the plain List 1 tables at the
+  nodes. The 3D default target degree for second-order PDEs (Laplace,
+  Helmholtz, Yukawa) was `q + 1`, which truncated smooth content of the
+  assembled List 1 remainder: on smooth densities with exact potentials the
+  node error exceeded the plain tables' by 1.2 to 39 times at order 3, 1.6 to
+  14 at order 4, 25 to 230 at order 6 and 83 to 6,300 at order 8, and order 10
+  raised `Oblique muted-bubble projector identity check failed`, as did
+  Helmholtz and Yukawa at order 8. The default is now `3 * q - 5` (`q >= 3`).
+  The projector onto the target space is rank-revealing, so degrees at which
+  some modes vanish at every node are usable, and it is built per parity
+  sector, so it keeps the grid's reflection symmetry exactly. The muted-bubble
+  pivots are chosen by degree-priority Gram–Schmidt, and the split is refused
+  if its identity residual exceeds `1e-10` or its active-mode projector's norm
+  exceeds `1e3`. The node error is now 0.87 to 1.35 times the plain tables'
+  from order 4 to 10 (Laplace) and 0.93 to 1.20 for Helmholtz and Yukawa at
+  orders 6 and 8 (one measured exception: Helmholtz at order 10 on its
+  coarsest admissible leaves, `|σ| b^2 = 25`, up to 3.8 times); at order 3, where `p = 4` is the largest degree the nodes
+  accept, it is 1.0 to 1.9 times. From 512 leaves on, the near field takes
+  0.03 to 0.12 of the plain path's time. **What changes for existing
+  callers:** 3D PDE-conforming runs at order 3 and above use the larger
+  degree, with larger compressed tables (for a real kernel on a uniform tree,
+  39 MB at order 8 and 114 MB at order 10) and a set-up of up to about 6 s; an
+  explicit `harm_deg` below `3 * q - 5` is still honoured but now emits a
+  `UserWarning`; and if the nodal projection's Lebesgue constant exceeds 100
+  the wrangler falls back to the plain tables with a logged warning (a guard
+  against an unstable projection, which no default reaches; it does not
+  detect a degree that is too low). 2D and fourth-order defaults are unchanged
+  ({ref}`pde-conforming-accuracy`).
 
 Performance
 : [#258](https://github.com/xywei/volumential/pull/258) — reuse generated

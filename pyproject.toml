@@ -104,7 +104,7 @@ markers = [
 ]
 
 [tool.basedpyright]
-include = ["volumential/version.py"]
+include = ["volumential/version.py", "volumential/tables/identity"]
 exclude = ["test", "examples"]
 typeCheckingMode = "basic"
 failOnWarnings = false

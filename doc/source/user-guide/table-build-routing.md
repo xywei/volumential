@@ -1,6 +1,7 @@
 # Near-field table build routing
 
-Near-field tables are produced by two primary builders:
+Near-field tables are produced by two primary builders, and a third for 3D
+Laplace:
 
 - **Target-grouped active-orthant batched Duffy**
   ({mod}`volumential.tables.table`) — OpenCL kernel for
@@ -12,6 +13,12 @@ Near-field tables are produced by two primary builders:
   recommended builder for parameterized Helmholtz, Yukawa, and complex damped
   kernels ({doc}`windowed-rke-tables`). Registered with
   `build_method = ExternalAssembly`.
+- **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace
+  tables from a dimension-reducing identity in the Legendre basis, host code
+  without OpenCL ({doc}`identity-tables`). Not chosen automatically: call
+  {func}`~volumential.tables.identity.layout.register_identity_table` to put one in
+  the cache. Registered with `build_method = ExternalAssembly` and
+  `provenance_method = "identity"`.
 
 Behind the batched Duffy kernel sits a slower scalar per-entry builder. Which
 Duffy route ran affects both runtime and convergence at identical quadrature

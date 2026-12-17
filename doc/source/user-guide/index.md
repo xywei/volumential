@@ -10,6 +10,7 @@ volume-fmm-workflow
 near-field-anatomy
 choosing-a-wrangler
 windowed-rke-tables
+identity-tables
 nearfield_symmetry
 table-build-routing
 derivative_support
@@ -29,6 +30,9 @@ visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
   0.8 canonical-orbit List 1 evaluation.
 - {doc}`windowed-rke-tables` shows how to assemble certified Helmholtz, Yukawa,
   and damped near-field tables via separable windowed RKE channels.
+- {doc}`identity-tables` builds 3D Laplace near-field tables by a
+  dimension-reducing identity, without OpenCL, and shows how to register one
+  so that a solve uses it.
 - {doc}`nearfield_symmetry` explains hyperoctahedral orbit reduction, compact
   SQLite v5.0 storage, and how {mod}`volumential.tables.list1` evaluates
   canonical tables on CPU and GPU devices.

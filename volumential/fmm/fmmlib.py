@@ -8,6 +8,7 @@ upsampling, and PDE-conforming leaf acceleration.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 
@@ -152,9 +153,22 @@ class FMMLibBatchedStagesMixin:
         nref = ref_offsets.shape[1]
         if not (counts == nref).all():
             return False
+        boxes = np.ascontiguousarray(boxes)
+        cache = getattr(self, "_l2p_layout_cache", None)
+        cache_key = None
+        if cache is not None:
+            cache_key = (
+                int(lev),
+                boxes.shape,
+                boxes.dtype.str,
+                hashlib.sha1(boxes.tobytes()).hexdigest(),
+                int(nref),
+            )
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
         box_size = self.tree.root_extent * 2.0 ** (-lev)
         tol = self._L2P_OFFSET_RTOL * box_size
-        boxes = np.asarray(boxes)
         starts = np.asarray(self.box_target_starts())[boxes]
         index = starts[:, np.newaxis] + np.arange(nref)[np.newaxis, :]
         targets = self._get_targets(slice(None))
@@ -162,9 +176,12 @@ class FMMLibBatchedStagesMixin:
             targets[:, index]
             - self.tree.box_centers[:, boxes][:, :, np.newaxis]
         )
-        return bool(
+        ok = bool(
             np.abs(offsets - ref_offsets[:, np.newaxis, :]).max() < tol
         )
+        if cache is not None and cache_key is not None:
+            cache[cache_key] = ok
+        return ok
 
     @memoize_method
     def _l2p_matrix(self, lev, ref_ibox):
@@ -219,6 +236,8 @@ class FMMLibBatchedStagesMixin:
         self, level_start_target_box_nrs, target_boxes, local_exps
     ):
         """GEMM-accelerated per-level L2P with automatic fallback for non-uniform boxes."""
+        if not hasattr(self, "_l2p_layout_cache"):
+            self._l2p_layout_cache = {}
         output = FMMLibExpansionWrangler.output_zeros(self)
         for lev in range(self.tree.nlevels):
             start, stop = level_start_target_box_nrs[lev : lev + 2]
@@ -440,6 +459,7 @@ class FPNDFMMLibExpansionWrangler(
         self.dtype = dtype
         self.quad_order = quad_order
         self.potential_kind = potential_kind
+        self._l2p_layout_cache: dict[tuple[Any, ...], bool] = {}
 
         outputs = []
         source_deriv_names = []
