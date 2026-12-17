@@ -94,7 +94,8 @@ def gauss_node_count(
     """
     log_rho = np.log(bernstein_rho(z))
     with np.errstate(divide="ignore", invalid="ignore"):
-        m = np.ceil((np.log(1.0 / tolerance) / log_rho + n) / 2.0) + 1.0
+        # -ln(tol), not ln(1/tol): 1/tol overflows for a subnormal tolerance
+        m = np.ceil((-np.log(tolerance) / log_rho + n) / 2.0) + 1.0
     return np.where(log_rho > 1e-15, m, np.inf)
 
 

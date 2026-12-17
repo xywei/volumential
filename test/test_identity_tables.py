@@ -227,6 +227,19 @@ def test_change_of_basis_amplification_closed_forms():
     assert abs(a5 - 2.1449) < 1e-4
 
 
+def test_node_count_at_a_subnormal_tolerance():
+    # ln(1 / tol) was infinite here, so every count was infinite
+    tol = 1e-310
+    m = legendre.gauss_node_count(np.array([2.0 + 0j]), 1, tol)
+    rho = 2.0 + math.sqrt(3.0)
+    assert m[0] == math.ceil((-math.log(tol) / math.log(rho) + 1) / 2) + 1
+    config = IdentityBuildConfig(quadrature_tolerance=tol, face_node_cap=1024)
+    target = np.array([[0.5, 0.5, 0.5]])
+    rows = identity_cardinal_rows(target, 1, config=config)
+    want = identity_cardinal_rows(target, 1)
+    assert abs(rows[0, 0] - want[0, 0]) < 1e-12 * abs(want[0, 0])
+
+
 @pytest.mark.filterwarnings("ignore::scipy.integrate.IntegrationWarning")
 def test_segment_closed_form_against_adaptive_quadrature():
     from scipy.integrate import quad
