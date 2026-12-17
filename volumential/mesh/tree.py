@@ -222,24 +222,30 @@ def _tree_of_boxes_from_leaf_keys(template_tob, leaf_keys):
     return _build_tob_from_keys(template_tob, ordered_keys, geo.root_extent, geo.root_min)
 
 
+def _get_level_restriction_max_nboxes() -> int | None:
+    """Parse optional ``VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES`` limit."""
+    raw_max_nboxes = os.environ.get(
+        "VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", ""
+    ).strip()
+    if not raw_max_nboxes:
+        return None
+    try:
+        parsed_max_nboxes = int(raw_max_nboxes)
+    except ValueError:
+        logger.warning(
+            "Invalid integer for VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=%r; ignoring.",
+            raw_max_nboxes,
+        )
+        return None
+    return parsed_max_nboxes if parsed_max_nboxes > 0 else None
+
+
 def _enforce_level_restriction(tob, *, _already_rebuilt: bool = False):
     """Refine leaves until adjacent leaves differ by at most one level (2:1)."""
     if not _already_rebuilt:
         tob = _rebuild_tob_from_geometry(tob)
 
-    raw_max_nboxes = os.environ.get("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "").strip()
-    max_nboxes = None
-    if raw_max_nboxes:
-        try:
-            parsed_max_nboxes = int(raw_max_nboxes)
-        except ValueError:
-            logger.warning(
-                "Invalid integer for VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=%r; ignoring.",
-                raw_max_nboxes,
-            )
-        else:
-            if parsed_max_nboxes > 0:
-                max_nboxes = parsed_max_nboxes
+    max_nboxes = _get_level_restriction_max_nboxes()
     if max_nboxes is not None and tob.nboxes > max_nboxes:
         raise RuntimeError(
             f"level-restriction nboxes limit exceeded (nboxes={tob.nboxes}, max_nboxes={max_nboxes})"
@@ -528,13 +534,17 @@ def _build_uniform_tree_of_boxes(
     template = make_tree_of_boxes_root(
         (root_vertex, root_vertex + coord_dtype(root_extent))
     )
-    if nlevels == 1:
-        return template
 
     level_counts = np.array([1 << (dim * lv) for lv in range(nlevels)], dtype=np.int64)
     level_starts = np.zeros(nlevels + 1, dtype=np.int64)
     level_starts[1:] = np.cumsum(level_counts)
     nboxes = int(level_starts[-1])
+
+    max_nboxes = _get_level_restriction_max_nboxes()
+    if max_nboxes is not None and nboxes > max_nboxes:
+        raise RuntimeError(
+            f"level-restriction nboxes limit exceeded (nboxes={nboxes}, max_nboxes={max_nboxes})"
+        )
 
     box_levels = np.repeat(
         np.arange(nlevels, dtype=template.box_level_dtype), level_counts
@@ -544,8 +554,10 @@ def _build_uniform_tree_of_boxes(
     box_child_ids = np.zeros((nchildren, nboxes), dtype=template.box_id_dtype)
 
     slot_bits = _child_slot_bits(dim)
-    root_min = root_vertex.astype(np.float64)
-    root_ext_f = float(root_extent)
+    root_ext_f = float(template.root_extent)
+    root_min = (
+        np.asarray(template.box_centers[:, 0], dtype=np.float64) - 0.5 * root_ext_f
+    )
 
     for lv in range(nlevels):
         s0, s1 = int(level_starts[lv]), int(level_starts[lv + 1])

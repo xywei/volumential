@@ -1050,11 +1050,14 @@ def test_volume_fmm_3d_laplace_derivative_invariants(fp64_queue, shared_table_ca
     assert rel_match < 0.5 and rel_match < 0.5 * rel_opp
 
 
-def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cache):
+def test_sumpy_wrangler_no_int32_fft_shape_overflow(
+    fp64_queue, shared_table_cache, monkeypatch
+):
     """Regression test: int32 box_id_dtype must not overflow Sumpy level starts or Loopy FFT."""
+    import pyopencl.tools as cl_tools
     from sumpy.expansion.local import VolumeTaylorLocalExpansion
     from sumpy.expansion.multipole import VolumeTaylorMultipoleExpansion
-    from sumpy.fmm import build_csr_level_starts, get_opencl_fft_app
+    from sumpy.fmm import SumpyExpansionWrangler, build_csr_level_starts
     from sumpy.kernel import LaplaceKernel
     from volumential.fmm import (
         FPNDSumpyExpansionWrangler,
@@ -1103,35 +1106,18 @@ def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cac
         for arr in preproc:
             assert all(type(dim) is int for dim in arr.shape)
 
-    # 3. run_opencl_fft sanitizes np.int32 shapes so > 2 GiB allocations never overflow int32
+    # 3. run_opencl_fft sanitizes np.int32 shapes so > 2 GiB allocations never overflow int32.
+    # Keep the real TranslationUnit returned by opencl_fft_app intact (so Sumpy's
+    # isinstance(app, lp.TranslationUnit) dispatch works across Sumpy versions) and
+    # intercept allocation below Sumpy's dispatch boundary.
     seen_shapes: list[tuple[object, ...]] = []
     seen_sizes: list[int] = []
 
-    class _StopAllocator:
-        def __call__(self, size):
-            seen_sizes.append(size)
-            raise RuntimeError("stop-before-alloc")
-
-    orig_opencl_fft_app = tind.opencl_fft_app
-    raw_fft = orig_opencl_fft_app(
+    raw_fft = tind.opencl_fft_app(
         shape=(10, 4096),
         dtype=np.dtype(np.complex128),
         inverse=False,
     )
-    app = raw_fft[0] if isinstance(raw_fft, tuple) else raw_fft
-
-    def _recording_app(queue, *args, **kwargs):
-        y = kwargs.get("y", args[0] if args else None)
-        if y is not None:
-            seen_shapes.append(y.shape)
-        return app(queue, *args, allocator=_StopAllocator(), **kwargs)
-
-    wrapped_fft = (
-        (_recording_app, *raw_fft[1:])
-        if isinstance(raw_fft, tuple)
-        else _recording_app
-    )
-
     fake_data = cl.array.zeros(fp64_queue, 1, dtype=np.complex128).data
     int32_shaped = cl.array.Array(
         fp64_queue,
@@ -1141,17 +1127,34 @@ def test_sumpy_wrangler_no_int32_fft_shape_overflow(fp64_queue, shared_table_cac
     )
     assert type(int32_shaped.shape[0]) is np.int32
 
-    tind.opencl_fft_app = lambda *_args, **_kwargs: wrapped_fft
-    try:
-        with pytest.raises(RuntimeError, match="stop-before-alloc"):
-            wrangler.run_opencl_fft(
-                wrangler._actx,
-                int32_shaped,
-                inverse=False,
-                wait_for=None,
-            )
-    finally:
-        tind.opencl_fft_app = orig_opencl_fft_app
+    orig_base_run_fft = SumpyExpansionWrangler.run_opencl_fft
+
+    def _spy_base_run_fft(self_w, actx, input_vec, inverse, wait_for):
+        seen_shapes.append(input_vec.shape)
+        return orig_base_run_fft(self_w, actx, input_vec, inverse, wait_for)
+
+    def _stop_alloc(_self, size):
+        seen_sizes.append(size)
+        raise RuntimeError("stop-before-alloc")
+
+    class _StopAllocator:
+        def __call__(self, size):
+            seen_sizes.append(size)
+            raise RuntimeError("stop-before-alloc")
+
+    monkeypatch.setattr(tind, "opencl_fft_app", lambda *_a, **_kw: raw_fft)
+    monkeypatch.setattr(SumpyExpansionWrangler, "run_opencl_fft", _spy_base_run_fft)
+    monkeypatch.setattr(cl_tools.DeferredAllocator, "__call__", _stop_alloc)
+    if hasattr(wrangler._actx, "allocator"):
+        monkeypatch.setattr(wrangler._actx, "allocator", _StopAllocator())
+
+    with pytest.raises(RuntimeError, match="stop-before-alloc"):
+        wrangler.run_opencl_fft(
+            wrangler._actx,
+            int32_shaped,
+            inverse=False,
+            wait_for=None,
+        )
 
     assert seen_shapes == [(100_000, 4096)]
     assert all(type(d) is int for d in seen_shapes[0])

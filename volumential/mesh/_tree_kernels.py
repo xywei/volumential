@@ -18,11 +18,9 @@ to build :class:`boxtree.Tree` objects in parallel without per-box Python loops:
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Sequence
 from functools import lru_cache
 from typing import Any
-from weakref import WeakKeyDictionary
 
 import numpy as np
 from lanky.prelude import Int, Real
@@ -56,36 +54,6 @@ T_pid = DType("T_pid", default=Int, kind="integer")
 T_flag = DType("T_flag", default=Int, kind="integer")
 T_lvl = DType("T_lvl", default=Int, kind="integer")
 T_coord = DType("T_coord", default=Real, kind="inexact")
-
-_TREE_COMPILED_CACHE: WeakKeyDictionary[cl.Context, dict[tuple[Any, ...], Any]] = (
-    WeakKeyDictionary()
-)
-_TREE_COMPILED_GUARD = threading.Lock()
-
-
-def _get_tree_compiled(
-    ctx: cl.Context,
-    key: tuple[Any, ...],
-    sched: Schedule,
-    *,
-    check_once: tuple[str, ...] = (),
-) -> Any:
-    """Return a context-cached compiled Loopty handle for *sched*."""
-    with _TREE_COMPILED_GUARD:
-        per_ctx = _TREE_COMPILED_CACHE.get(ctx)
-        if per_ctx is None:
-            per_ctx = {}
-            _TREE_COMPILED_CACHE[ctx] = per_ctx
-        compiled = per_ctx.get(key)
-        if compiled is not None:
-            return compiled
-    compiled = sched.compiled(ctx)
-    if check_once:
-        compiled = compiled.checking_once(*check_once)
-    with _TREE_COMPILED_GUARD:
-        per_ctx = _TREE_COMPILED_CACHE.setdefault(ctx, {})
-        per_ctx.setdefault(key, compiled)
-        return per_ctx[key]
 
 
 # {{{ Top-level loopty 0.8 @kernel definitions
@@ -558,7 +526,7 @@ def build_particle_tree_arrays_device(
     target_extent_factor: float = 0.0,
 ) -> dict[str, Any]:
     """Run all Loopty 0.8 kernels for ``build_particle_tree_from_box_tree``."""
-    tf, _ = resolve_transform_kind(queue, "auto")
+    tf, wg_size = resolve_transform_kind(queue, "auto", wg_size=128)
     ctx = queue.context
     n_children = int(old_child_ids_host.shape[0])
     n_boxes = int(old_child_ids_host.shape[1])
@@ -619,9 +587,7 @@ def build_particle_tree_arrays_device(
     box_nonchild_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
 
     evt = _launch_compiled(
-        _get_tree_compiled(
-            ctx, ("remap", tf), tree_remap_boxes_schedule(tf)
-        ),
+        tree_remap_boxes_schedule(tf, wg_size).compiled(ctx),
         queue=queue,
         wait_for=None,
         old_child_ids=old_child_ids_dev,
@@ -651,9 +617,7 @@ def build_particle_tree_arrays_device(
             queue, np.ascontiguousarray(edge_parents_host, dtype=fin_dtype)
         )
         evt = _launch_compiled(
-            _get_tree_compiled(
-                ctx, ("parents", tf), tree_fill_parent_ids_schedule(tf)
-            ),
+            tree_fill_parent_ids_schedule(tf, wg_size).compiled(ctx),
             queue=queue,
             wait_for=collect_events([evt], box_parent_ids_dev),
             edge_children=edge_children_dev,
@@ -665,9 +629,9 @@ def build_particle_tree_arrays_device(
     n_bfs_levels = int(bfs_level_starts_host.size) - 1
     cnt_itemsize = int(cnt_dtype.itemsize)
     if n_bfs_levels > 1:
-        accum_compiled = _get_tree_compiled(
-            ctx, ("accum_counts", tf), tree_level_accumulate_counts_schedule(tf)
-        )
+        accum_compiled = tree_level_accumulate_counts_schedule(
+            tf, wg_size
+        ).compiled(ctx)
         for lev in range(n_bfs_levels - 2, -1, -1):
             l0 = int(bfs_level_starts_host[lev])
             l1 = int(bfs_level_starts_host[lev + 1])
@@ -700,11 +664,10 @@ def build_particle_tree_arrays_device(
     )
     all_box_ids_dev = cla.to_device(queue, np.arange(n_boxes, dtype=fin_dtype))
     if n_bfs_levels > 1:
-        prop_compiled = _get_tree_compiled(
-            ctx,
-            ("prop_dfs", tf),
-            tree_level_propagate_dfs_starts_schedule(tf),
-            check_once=("child_ids_t",),
+        prop_compiled = (
+            tree_level_propagate_dfs_starts_schedule(tf, wg_size)
+            .compiled(ctx)
+            .checking_once("child_ids_t")
         )
         for lev in range(1, n_bfs_levels):
             l0 = int(bfs_level_starts_host[lev])
@@ -738,9 +701,7 @@ def build_particle_tree_arrays_device(
     box_starts_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
     box_cumul_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
     evt = _launch_compiled(
-        _get_tree_compiled(
-            ctx, ("scale_ranges", tf), tree_scale_box_ranges_schedule(tf)
-        ),
+        tree_scale_box_ranges_schedule(tf, wg_size).compiled(ctx),
         queue=queue,
         wait_for=[evt],
         box_leaf_start=box_leaf_start_dev,
@@ -766,9 +727,7 @@ def build_particle_tree_arrays_device(
     dfs_to_old_leaf_i64 = cla.empty(queue, (n_leaves,), dtype=cnt_dtype)
     dfs_leaf_box_ids_dev = cla.empty(queue, (n_leaves,), dtype=fin_dtype)
     evt = _launch_compiled(
-        _get_tree_compiled(
-            ctx, ("scatter_leaf", tf), tree_scatter_leaf_order_schedule(tf)
-        ),
+        tree_scatter_leaf_order_schedule(tf, wg_size).compiled(ctx),
         queue=queue,
         wait_for=collect_events([evt], leaf_dfs_pos_dev),
         leaf_dfs_pos=leaf_dfs_pos_dev,
@@ -790,9 +749,7 @@ def build_particle_tree_arrays_device(
     particle_perm_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=cnt_dtype)
     inv_particle_perm_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=cnt_dtype)
     evt = _launch_compiled(
-        _get_tree_compiled(
-            ctx, ("reorder_pts", tf), tree_reorder_leaf_points_schedule(tf)
-        ),
+        tree_reorder_leaf_points_schedule(tf, wg_size).compiled(ctx),
         queue=queue,
         wait_for=collect_events([evt], dfs_to_old_leaf_dev),
         q_points=q_points_dev,
@@ -820,9 +777,7 @@ def build_particle_tree_arrays_device(
         lower_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
         upper_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
         evt = _launch_compiled(
-            _get_tree_compiled(
-                ctx, ("leaf_bbox", tf), tree_leaf_bbox_and_radii_schedule(tf)
-            ),
+            tree_leaf_bbox_and_radii_schedule(tf, wg_size).compiled(ctx),
             queue=queue,
             wait_for=collect_events([evt], lower_unpadded, upper_unpadded),
             reordered_sources=reordered_sources_3d,
@@ -834,9 +789,9 @@ def build_particle_tree_arrays_device(
         )
         coord_itemsize = int(coord_dtype.itemsize)
         if n_bfs_levels > 1:
-            bbox_compiled = _get_tree_compiled(
-                ctx, ("accum_bbox", tf), tree_level_accumulate_bbox_schedule(tf)
-            )
+            bbox_compiled = tree_level_accumulate_bbox_schedule(
+                tf, wg_size
+            ).compiled(ctx)
             big_pos = float(np.finfo(coord_dtype).max)
             big_neg = -big_pos
             for lev in range(n_bfs_levels - 2, -1, -1):

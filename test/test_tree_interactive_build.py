@@ -652,11 +652,12 @@ def test_build_particle_tree_loopty_invariants(
     ctx_factory, dim, nlevels, adaptive, target_extent_factor
 ):
     """Verify Loopty-accelerated ``build_particle_tree_from_box_tree`` invariants."""
+    from collections import deque
+
     from boxtree.array_context import PyOpenCLArrayContext
 
     from volumential.mesh.tree import (
         _leaf_dfs_order,
-        _level_order_boxes,
         build_particle_tree_from_box_tree,
     )
 
@@ -682,7 +683,18 @@ def test_build_particle_tree_loopty_invariants(
 
     tob = bt._tree
     n_q = qpts.shape[0] // len(tob.leaf_boxes)
-    order = _level_order_boxes(tob.box_child_ids)
+
+    # Independent BFS oracle traversing tob.box_child_ids in child-slot order
+    bfs_order: list[int] = []
+    bfs_q: deque[int] = deque([0])
+    while bfs_q:
+        ibox = bfs_q.popleft()
+        bfs_order.append(ibox)
+        for ch in tob.box_child_ids[:, ibox]:
+            cid = int(ch)
+            if cid != 0:
+                bfs_q.append(cid)
+    order = np.asarray(bfs_order, dtype=np.int64)
     old_to_new = np.empty(tob.nboxes, dtype=tob.box_id_dtype)
     old_to_new[order] = np.arange(tob.nboxes, dtype=tob.box_id_dtype)
 
@@ -725,3 +737,39 @@ def test_build_particle_tree_loopty_invariants(
         for ax in range(dim):
             assert float(lower[ax, 0]) <= float(np.min(qpts[:, ax] - radii[inv_perm])) + 1e-14
             assert float(upper[ax, 0]) >= float(np.max(qpts[:, ax] + radii[inv_perm])) - 1e-14
+
+
+def test_uniform_boxtree_edge_cases_and_max_nboxes(ctx_factory, monkeypatch):
+    """Verify 1-level level_start_box_nrs, float32 root center, and nboxes guard."""
+    queue = cl.CommandQueue(ctx_factory())
+
+    # 1. Single-level uniform tree produces [0, 1] level_start_box_nrs
+    bt1 = BoxTree()
+    bt1.generate_uniform_boxtree(
+        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=1
+    )
+    assert np.asarray(bt1._tree.level_start_box_nrs).tolist() == [0, 1]
+
+    # 2. float32 root center matches make_tree_of_boxes_root across levels
+    v32 = np.array([0.1, -0.3], dtype=np.float32)
+    ext32 = np.float32(1.7)
+    tmpl = make_tree_of_boxes_root((v32, v32 + ext32))
+    bt32 = BoxTree()
+    bt32.generate_uniform_boxtree(
+        queue, root_vertex=v32, root_extent=ext32, nlevels=3, coord_dtype=np.float32
+    )
+    assert np.array_equal(bt32._tree.box_centers[:, 0], tmpl.box_centers[:, 0])
+
+    # 3. VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES enforces nboxes cap before allocation
+    monkeypatch.setenv("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "4")
+    with pytest.raises(RuntimeError, match="nboxes limit exceeded"):
+        BoxTree().generate_uniform_boxtree(
+            queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
+        )
+
+    monkeypatch.setenv("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "5")
+    bt_ok = BoxTree()
+    bt_ok.generate_uniform_boxtree(
+        queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
+    )
+    assert bt_ok.nboxes == 5
