@@ -82,8 +82,9 @@ _Q0_FAR = 2.0
 
 #: Offsets whose larger component lies in ``[_KERNEL_PLAIN_MIN,
 #: _KERNEL_PLAIN_MAX]`` have ``r^2`` a normal double, so
-#: :meth:`LogDistanceChannel.kernel` forms it; outside, it neither overflows
-#: nor underflows by going through ``hypot``.
+#: :meth:`LogDistanceChannel.kernel` forms it; outside, the kernel scales the
+#: offset by that component first, so that neither ``r^2`` nor ``r`` overflows
+#: or underflows.
 _KERNEL_PLAIN_MIN = 1e-150
 _KERNEL_PLAIN_MAX = 1e150
 
@@ -242,18 +243,20 @@ class LogDistanceChannel:
         """``log r`` or ``d log r / d xi_k`` at offsets ``d = u - xi``.
 
         Finite wherever the result is representable: an offset whose larger
-        component lies outside ``[1e-150, 1e150]``, where ``r^2`` would
-        overflow or lose digits to underflow, is evaluated from ``r =
-        hypot(d0, d1)`` without forming ``r^2``.  Every other offset takes
-        the plain formula, bit for bit.
+        component ``m`` lies outside ``[1e-150, 1e150]``, where ``r^2`` would
+        overflow or lose digits to underflow, is evaluated from the offset
+        scaled by ``1 / m``, of length ``t = hypot(d0 / m, d1 / m)`` in ``[1,
+        sqrt(2)]``: ``log r = log m + log t`` and ``d / r^2 = ((d / m) / t /
+        t) / m``, so neither ``r^2`` nor ``r`` is formed.  Every other offset
+        takes the plain formula, bit for bit.
         """
         d0 = np.asarray(d0, dtype=np.float64)
         d1 = np.asarray(d1, dtype=np.float64)
         d = None if self.target_derivative is None else (
             d0 if self.target_derivative == 0 else d1)
         big = np.maximum(np.abs(d0), np.abs(d1))
-        rescale = (big > _KERNEL_PLAIN_MAX) | (
-            (big < _KERNEL_PLAIN_MIN) & (big > 0.0))
+        rescale = np.isfinite(big) & (
+            (big > _KERNEL_PLAIN_MAX) | ((big < _KERNEL_PLAIN_MIN) & (big > 0.0)))
         with np.errstate(over="ignore", under="ignore"):
             r2 = np.asarray(d0 * d0 + d1 * d1)
         if rescale.any():
@@ -264,11 +267,13 @@ class LogDistanceChannel:
             return out
         out = np.array(out, dtype=np.float64)
         b0, b1 = np.broadcast_arrays(d0, d1)
-        r = np.hypot(b0[rescale], b1[rescale])
+        m = big[rescale]
+        t = np.hypot(b0[rescale] / m, b1[rescale] / m)
         if d is None:
-            out[rescale] = np.log(r)
+            out[rescale] = np.log(m) + np.log(t)
         else:
-            out[rescale] = (-np.broadcast_to(d, rescale.shape)[rescale] / r) / r
+            s = np.broadcast_to(d, rescale.shape)[rescale] / m
+            out[rescale] = ((-s / t) / t) / m
         return out
 
     def segment_moments(
