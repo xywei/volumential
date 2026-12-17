@@ -1,0 +1,450 @@
+# SPDX-License-Identifier: MIT
+"""3D accuracy of the PDE-conforming near field against plain List 1 tables.
+
+The yardstick is the assembled potential of a smooth density at the leaves'
+Gauss--Legendre nodes, compared with the exact potential and with the same FMM
+run on the plain (uncompressed) List 1 tables. Single-pair List 1 fields are
+singular at the source box's faces, so they are not a useful yardstick; the
+assembled field is (see ``doc/source/design-notes/pde-conforming-fmm.md``).
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+import pyopencl.array as cla
+import sumpy.expansion.local as sel
+import sumpy.expansion.multipole as sem
+import sumpy.kernel as sk
+
+from volumential.fmm import (
+    FPNDSumpyExpansionWrangler,
+    FPNDSumpyTreeIndependentDataForWrangler,
+    PDEConformingConfig,
+)
+from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm.pde_conforming import select_chebyshev_mode_indices
+from volumential.fmm.pde_conforming.basis import (
+    _build_1d_gl_to_cheb,
+    _build_equilibrated_projector,
+    _default_harm_deg,
+    _strip_muted_bubbles_basis,
+)
+from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
+from volumential.tables.table import DuffyBuildConfig
+
+
+_CENTER = np.array([0.03, -0.02, 0.01])
+
+
+def _density(name: str, pts: np.ndarray, sigma: float = 0.0):
+    """Return ``(f, u)`` with ``(-Laplace + sigma) u = f`` at points (3, n).
+
+    ``"bump"`` is the compactly supported ``(1 - r^2/R^2)^8`` with ``R = 0.45``
+    (exact, no truncation by the root box); ``"gauss"`` is ``exp(-150 r^2)``,
+    whose mass outside the unit root box is below ``1e-12``.
+    """
+    rho = pts - _CENTER[:, None]
+    r2 = np.sum(rho * rho, axis=0)
+    if name == "gauss":
+        a = 150.0
+        u = np.exp(-a * r2)
+        f = (6.0 * a - 4.0 * a * a * r2) * u
+    elif name == "bump":
+        big_r2, m = 0.45**2, 8
+        s = r2 / big_r2
+        om = np.where(s < 1.0, 1.0 - s, 0.0)
+        u = om**m
+        lap = (4 * m * (m - 1) * om ** (m - 2) * s - 6 * m * om ** (m - 1)) / big_r2
+        f = -np.where(s < 1.0, lap, 0.0)
+    else:
+        raise ValueError(name)
+    return f + sigma * u, u
+
+
+def _tree_indep(ctx, knl):
+    return FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        multipole_expansion_factory=lambda o, use_rscale=True: (
+            sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
+                knl, o, use_rscale=use_rscale
+            )
+        ),
+        local_expansion_factory=lambda o, use_rscale=True: (
+            sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+                knl, o, use_rscale=use_rscale
+            )
+        ),
+        target_kernels=[knl],
+    )
+
+
+def _node_errors_vs_plain(
+    queue,
+    get_table,
+    *,
+    q: int,
+    nlevels: int,
+    kernel: str = "laplace",
+    param: float = 0.0,
+    p_fmm: int = 12,
+    build_config: DuffyBuildConfig | None = None,
+    densities: tuple[str, ...] = ("bump", "gauss"),
+    pde_config: PDEConformingConfig | None = None,
+):
+    """Return ``{density: (err_plain, err_pde)}`` and the PDE-conforming wrangler.
+
+    Errors are the maximum over the nodes of ``|u_h - u|`` over ``max |u|``.
+    """
+    ctx = queue.context
+    a, b = -0.5, 0.5
+    mesh = MeshGen3D(q, nlevels, a=a, b=b, queue=queue)
+    q_pts, q_w, _tree, trav = build_geometry_info(ctx, queue, 3, q, mesh, a=a, b=b)
+    pts = np.stack([q_pts[d].get(queue) for d in range(3)], axis=0)
+    w = q_w.get(queue)
+    leaf_lv = nlevels - 1
+
+    if kernel == "laplace":
+        knl, kkw, sigma, dtype = sk.LaplaceKernel(3), None, 0.0, np.float64
+    elif kernel == "helmholtz":
+        knl, kkw, sigma, dtype = (
+            sk.HelmholtzKernel(3), {"k": param}, -(param**2), np.complex128
+        )
+    else:
+        raise ValueError(kernel)
+
+    cfg = build_config if build_config is not None else DuffyBuildConfig()
+    if kernel == "laplace":
+        tbl = get_table(3, "Laplace", q, queue=queue, build_config=cfg)
+    else:
+        tbl = get_table(
+            3, "Helmholtz", q, source_box_level=leaf_lv, dtype=dtype,
+            queue=queue, sumpy_knl=knl, build_config=cfg, k=param,
+        )
+
+    ti = _tree_indep(ctx, knl)
+    l2o = lambda k, o, t, lev: p_fmm  # noqa: E731
+    common: dict = {}
+    if kkw is not None:
+        common["kernel_extra_kwargs"] = kkw
+    if kernel == "laplace":
+        common["list1_extra_kwargs"] = {"infer_kernel_scaling": True}
+    w_plain = FPNDSumpyExpansionWrangler(
+        ti, queue, trav, dtype, l2o, tbl, q, pde_conforming=False, **common
+    )
+    w_pde = FPNDSumpyExpansionWrangler(
+        ti, queue, trav, dtype, l2o, tbl, q,
+        pde_conforming="auto" if pde_config is None else pde_config,
+        **common,
+    )
+    out = {}
+    for name in densities:
+        f, u = _density(name, pts, sigma=sigma)
+        f_dev = cla.to_device(queue, f.astype(dtype))
+        sw_dev = cla.to_device(queue, (f * w).astype(dtype))
+        scale = float(np.max(np.abs(u)))
+        u_plain = drive_volume_fmm(trav, w_plain, sw_dev, f_dev)[0].get(queue)
+        u_pde = drive_volume_fmm(trav, w_pde, sw_dev, f_dev)[0].get(queue)
+        out[name] = (
+            float(np.max(np.abs(u_plain - u))) / scale,
+            float(np.max(np.abs(u_pde - u))) / scale,
+        )
+    return out, w_pde
+
+
+def _assert_matches_plain(errs, w_pde, *, ratio: float, label: str):
+    eng = w_pde._pde_conforming_engine
+    assert eng is not None and w_pde._pde_conforming_active(), label
+    for name, (e_plain, e_pde) in errs.items():
+        assert e_pde <= ratio * e_plain, (
+            f"{label} {name}: PDE-conforming node error {e_pde:.3e} exceeds "
+            f"{ratio} x plain-table error {e_plain:.3e} (harm_deg={eng.harm_deg})"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Unit checks: degree rule, rank-revealing node projector, stripping pivots
+# ---------------------------------------------------------------------------
+
+
+def test_3d_second_order_default_degree_rule():
+    """3D second-order PDEs take p = 3q - 5 (q >= 3); 2D defaults are unchanged.
+
+    At ``q = 3`` the rule gives ``p = 4``, the largest degree the 27 nodes
+    accept; it is plain-table accurate only from ``q = 4`` on (see
+    ``test_3d_laplace_q3_stays_within_twice_plain_tables``).
+    """
+    for q in range(3, 13):
+        assert _default_harm_deg(3, q, 2) == 3 * q - 5
+        # The rule's target space never exceeds the q^3 nodes.
+        assert (3 * q - 4) ** 2 <= q**3
+    assert _default_harm_deg(3, 2, 2) == 1
+    degs_2d = [_default_harm_deg(2, q, 2) for q in (2, 3, 4, 5, 6, 8)]
+    assert degs_2d == [1, 3, 5, 7, 11, 15]
+
+
+def test_node_projector_is_rank_revealing():
+    """A target basis that is rank-deficient on the grid, or has a column vanishing
+    at every node, still yields the weighted orthogonal projection onto its range."""
+    rng = np.random.default_rng(7)
+    n_q, r = 64, 40
+    w = rng.uniform(0.5, 1.5, n_q)
+    base = rng.standard_normal((n_q, r))
+    mix = rng.standard_normal((r, 15))
+    # The last column vanishes at every node, as a grid-null mode can.
+    vmat = np.column_stack([base, base @ mix, np.zeros(n_q)])
+    pmat = _build_equilibrated_projector(vmat, w, 7, 4, 3)
+    assert pmat.shape == (vmat.shape[1], n_q)
+    sw = np.sqrt(w)
+    proj = vmat @ pmat
+    # Reproduces its range ...
+    assert np.max(np.abs(proj @ base - base)) < 1e-11 * np.max(np.abs(base))
+    # ... and is the W-orthogonal projection (symmetric in the W inner product).
+    sym = (sw[:, None] * proj) / sw[None, :]
+    assert np.max(np.abs(sym - sym.T)) < 1e-11
+    assert np.max(np.abs(proj @ proj - proj)) < 1e-11
+
+
+def _grid_reflections(q: int) -> list[np.ndarray]:
+    """Node permutations of the three axis reflections of the q^3 tensor grid."""
+    idx = np.arange(q**3).reshape(q, q, q)
+    return [np.flip(idx, axis=a).ravel() for a in range(3)]
+
+
+def test_node_projector_commutes_with_grid_reflections():
+    """With column parities every row of ``P_H`` is exactly even or odd under
+    each grid reflection, like its column, even when the basis has near-null
+    directions in several parity sectors.
+
+    A single truncated SVD mixes the sectors through those directions, so its
+    rows carry cross-parity parts of about ``eps / s_min``, and on multi-level
+    trees the local expansion's remainder outside H_p then failed its 2^3-way
+    parity fold.
+    """
+    q = 5
+    t, w1 = np.polynomial.legendre.leggauss(q)
+    xi, w1 = 0.5 * t, 0.5 * w1
+    grids = np.meshgrid(xi, xi, xi, indexing="ij")
+    x, y, z = (g.ravel() for g in grids)
+    w = np.einsum("i,j,k->ijk", w1, w1, w1).ravel()
+    exps = [(a, b, c) for a in range(4) for b in range(4) for c in range(4)]
+    cols = [x**a * y**b * z**c for a, b, c in exps]
+    pars = [(a & 1) | ((b & 1) << 1) | ((c & 1) << 2) for a, b, c in exps]
+    # Near-null directions of similar sizes in four parity sectors: a column
+    # plus a small multiple of a same-parity degree-4 factor outside the span.
+    xs, ys, zs = x / xi[-1], y / xi[-1], z / xi[-1]
+    near = [
+        ((0, 0, 0), xs**4, 3e-6),
+        ((1, 0, 0), ys**4, 5e-6),
+        ((0, 1, 1), xs**4, 4e-6),
+        ((1, 1, 0), zs**4, 6e-6),
+    ]
+    for (a, b, c), bump, eps in near:
+        base = x**a * y**b * z**c
+        cols.append(base + eps * base * bump)
+        pars.append((a & 1) | ((b & 1) << 1) | ((c & 1) << 2))
+    vmat = np.column_stack(cols)
+    pmat = _build_equilibrated_projector(vmat, w, 7, q, 3, col_parities=pars)
+    # Each row of P_H only sees nodal data of its own column's parity.
+    for i, par in enumerate(pars):
+        for a, perm in enumerate(_grid_reflections(q)):
+            sgn = -1.0 if (par >> a) & 1 else 1.0
+            assert np.array_equal(pmat[i, perm], sgn * pmat[i])
+    # Still the projection onto the range.
+    proj = vmat @ pmat
+    assert np.max(np.abs(proj @ vmat - vmat)) < 1e-8 * np.max(np.abs(vmat))
+
+
+@pytest.mark.parametrize(
+    ("q", "sigma_hat"), [(10, 0.0), (12, 0.0), (8, 6.25), (8, -6.25)]
+)
+def test_muted_bubble_stripping_is_well_conditioned(q: int, sigma_hat: float):
+    """The oblique active/muted split holds to roundoff with bounded operators.
+
+    Greedy highest-degree pivoting made ``P_act`` grow like ``1e8`` at ``q = 10``
+    (Laplace) and ``1e10`` at ``q = 8`` with ``|sigma_hat| = 6.25``, which failed
+    the absolute identity check; degree-priority pivoting keeps it near 4.
+    """
+    xi, _, _, _ = _build_1d_gl_to_cheb(q)
+    grids = np.meshgrid(xi, xi, xi, indexing="ij")
+    pts = np.stack([g.ravel() for g in grids], axis=0)
+    modes = select_chebyshev_mode_indices(3, q, "max")
+    p_act, r_act, p_mut, u_mut = _strip_muted_bubbles_basis(
+        3, modes, pts, sigma_hat=sigma_hat
+    )
+    n_src = len(modes)
+    n_mut = (q - 4) ** 3
+    assert p_mut.shape[0] == n_mut
+    assert r_act.shape == (n_src, n_src - n_mut)
+    assert u_mut[(0, 0, 0)].shape == (q**3, n_mut)
+    # P_act is the conditioning that matters: every off-self List 1 case and
+    # the far field act on p_act @ src_raw.
+    assert np.max(np.sum(np.abs(p_act), axis=1)) < 20.0
+    # The muted projector I - R_act P_act is a projection to roundoff.
+    q_mut = np.eye(n_src) - r_act @ p_act
+    assert np.max(np.abs(q_mut @ q_mut - q_mut)) < 1e-10
+    # Low-degree polynomials carry no muted amplitude.
+    for i, m in enumerate(modes):
+        if sum(m) < 4:
+            assert np.max(np.abs(p_mut[:, i])) == 0.0
+
+
+def test_muted_bubble_stripping_rejects_ill_conditioned_pivots(monkeypatch):
+    """The identity check is absolute and ``P_act`` is bounded, so pivots that
+    leave the split ill-conditioned are refused rather than used.
+
+    The earlier greedy highest-degree pivots give ``||P_act||`` near ``1e8``
+    and an identity residual near ``1e-8`` at ``q = 10``.
+    """
+    import volumential.fmm.pde_conforming.basis as pde_basis
+
+    def greedy(m_norm, order, k, tau=0.5):
+        # The pivoting used before degree priority: take every candidate, in
+        # degree order, whose deflated row is not negligible.
+        piv, basis = [], []
+        for r in order:
+            row = np.array(m_norm[r], dtype=np.float64)
+            for v in basis:
+                row -= np.vdot(v, row) * v
+            nrm = float(np.linalg.norm(row))
+            if nrm > 1e-6:
+                basis.append(row / nrm)
+                piv.append(r)
+                if len(piv) == k:
+                    break
+        return piv
+
+    monkeypatch.setattr(pde_basis, "_degree_priority_pivots", greedy)
+    q = 10
+    xi, _, _, _ = _build_1d_gl_to_cheb(q)
+    grids = np.meshgrid(xi, xi, xi, indexing="ij")
+    pts = np.stack([g.ravel() for g in grids], axis=0)
+    modes = select_chebyshev_mode_indices(3, q, "max")
+    with pytest.raises(RuntimeError, match="muted-bubble"):
+        _strip_muted_bubbles_basis(3, modes, pts)
+
+
+# ---------------------------------------------------------------------------
+# End to end: assembled node error against plain tables and exact potentials
+# ---------------------------------------------------------------------------
+
+
+def test_3d_laplace_q3_stays_within_twice_plain_tables(
+    fp64_queue, shared_table_cache
+):
+    """q = 3 on 512 leaves: the default p = 4 stays within twice the plain tables.
+
+    ``p = 4`` is the largest degree the 27 nodes accept (``H_5`` has 36 modes),
+    so ``q = 3`` cannot reach plain-table accuracy; on larger test sets its
+    node error is 1.0 to 1.9 times the plain tables'. The earlier default
+    ``p = 3`` lost up to a factor of 39.
+    """
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    )
+    errs, w_pde = _node_errors_vs_plain(
+        fp64_queue, shared_table_cache, q=3, nlevels=4, p_fmm=10, build_config=cfg
+    )
+    _assert_matches_plain(errs, w_pde, ratio=2.0, label="q=3 L=4")
+    assert w_pde._pde_conforming_engine.harm_deg == 4
+
+
+def test_3d_laplace_q6_matches_plain_tables(fp64_queue, shared_table_cache):
+    """q = 6 on 8 leaves: the default near field is as accurate as plain tables.
+
+    With the earlier default degree ``q + 1`` this case lost a factor of 25 to
+    200 against plain tables at the nodes.
+    """
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=8, radial_quad_order=15
+    )
+    errs, w_pde = _node_errors_vs_plain(
+        fp64_queue, shared_table_cache, q=6, nlevels=2, p_fmm=10, build_config=cfg
+    )
+    _assert_matches_plain(errs, w_pde, ratio=1.3, label="q=6 L=2")
+    assert w_pde._pde_conforming_engine.harm_deg == 13
+
+
+def test_3d_explicit_low_degree_warns_and_default_does_not(
+    fp64_queue, shared_table_cache
+):
+    """A user-chosen degree below the 3D rule is honoured, but not silently."""
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    )
+    with pytest.warns(UserWarning, match="harm_deg=5 is below"):
+        _, w_low = _node_errors_vs_plain(
+            fp64_queue, shared_table_cache, q=4, nlevels=2, p_fmm=8,
+            build_config=cfg, densities=("bump",),
+            pde_config=PDEConformingConfig(harm_deg=5),
+        )
+    assert w_low._pde_conforming_engine.harm_deg == 5
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        errs, w_pde = _node_errors_vs_plain(
+            fp64_queue, shared_table_cache, q=4, nlevels=2, p_fmm=8,
+            build_config=cfg, densities=("bump",),
+        )
+    assert not [c for c in caught if "is below" in str(c.message)]
+    assert w_pde._pde_conforming_engine.harm_deg == 7
+    _assert_matches_plain(errs, w_pde, ratio=1.3, label="q=4 L=2")
+
+
+def test_3d_unstable_node_projector_falls_back_to_plain(
+    fp64_queue, shared_table_cache, monkeypatch
+):
+    """When the computed node-projector bound is exceeded the wrangler runs the
+    plain table path, with the reason recorded, instead of losing accuracy."""
+    import volumential.fmm.pde_conforming.engine as pde_engine
+
+    monkeypatch.setattr(pde_engine, "_MAX_NODE_LEBESGUE", 1.0)
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    )
+    errs, w_pde = _node_errors_vs_plain(
+        fp64_queue, shared_table_cache, q=4, nlevels=2, p_fmm=8,
+        build_config=cfg, densities=("bump",),
+    )
+    eng = w_pde._pde_conforming_engine
+    assert eng is not None and not w_pde._pde_conforming_active()
+    assert "Lebesgue" in eng.fallback_reason
+    (e_plain, e_pde), = errs.values()
+    assert abs(e_pde - e_plain) <= 1e-12 * max(e_plain, 1.0)
+
+
+@pytest.mark.full_accuracy
+@pytest.mark.parametrize(("q", "nlevels"), [(8, 2), (8, 3), (10, 2)])
+def test_3d_laplace_high_order_matches_plain_tables(
+    fp64_queue, shared_table_cache, q, nlevels
+):
+    """q = 8 and 10 with the default table build: node errors match plain tables.
+
+    The earlier default lost a factor of 80 to 6,000 at ``q = 8`` and refused
+    ``q = 10``.
+    """
+    errs, w_pde = _node_errors_vs_plain(
+        fp64_queue, shared_table_cache, q=q, nlevels=nlevels, p_fmm=16
+    )
+    _assert_matches_plain(errs, w_pde, ratio=1.3, label=f"q={q} L={nlevels}")
+    assert w_pde._pde_conforming_engine.harm_deg == 3 * q - 5
+
+
+@pytest.mark.full_accuracy
+def test_3d_helmholtz_q8_matches_plain_tables(fp64_queue, shared_table_cache):
+    """Helmholtz at q = 8 with muted stripping on (single level, sigma != 0).
+
+    The earlier default refused this case: the stripping pivots were too badly
+    conditioned for the identity check. At ``p = 19`` the target basis is
+    rank-deficient on the nodes, and the local-expansion remainder must still
+    pass its parity fold at the default tolerance.
+    """
+    errs, w_pde = _node_errors_vs_plain(
+        fp64_queue, shared_table_cache, q=8, nlevels=2, kernel="helmholtz",
+        param=8.0, p_fmm=16,
+    )
+    _assert_matches_plain(errs, w_pde, ratio=1.3, label="helmholtz q=8 L=2")
+    eng = w_pde._pde_conforming_engine
+    assert eng.harm_deg == 19 and eng.n_src < 8**3

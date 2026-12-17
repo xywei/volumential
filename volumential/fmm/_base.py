@@ -139,7 +139,7 @@ class _FPNDWranglerBase(
             and self.list1_extra_kwargs.get("list1_backend", "auto") != "auto"
         ):
             return False
-        return True
+        return bool(self._pde_conforming_engine.ensure_ready())
 
     @contextmanager
     def fmm_pass_context(
