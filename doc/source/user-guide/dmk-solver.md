@@ -89,12 +89,11 @@ run on the OpenCL device using compiled ``loopty 0.8`` kernels from
   {func}`~volumential.dmk.ops.box_dmk_csr_sog`, and
   {func}`~volumential.dmk.ops.box_dmk_apply_laplacian_tail`.
 
-Compiled call handles are retained per owner via
-{class}`~volumential.dmk.ops.DMKExecutorCache`, while compiled OpenCL binaries
-are shared weakly per OpenCL context inside ``loopty``'s context cache so
-creating multiple solvers in the same context reuses compiled binaries without
+Compiled OpenCL binaries are shared weakly per OpenCL context inside ``loopty``'s
+context cache and launched directly via ``Schedule.launch(..., auto_events=True)``,
+so creating multiple solvers in the same context reuses compiled binaries without
 retaining dead contexts. See {doc}`../design-notes/loopty-kernels` for a guide
-to the Loopty 0.8 type annotations and CPU/GPU schedule builders used across
+to the Loopty type annotations and CPU/GPU schedule builders used across
 these kernels.
 
 ### Memory scaling and device workspace control
