@@ -133,6 +133,7 @@ native-volume
 complete-2d-windowed
 complete-3d-windowed
 identity-laplace3d
+identity-laplace2d
 ```
 
 {doc}`near-field-feasibility` compares interpolation and matrix factorization
@@ -150,6 +151,9 @@ references and native batched Duffy tables at matched accuracy.
 {doc}`identity-laplace3d` compares identity-built and Duffy-built 3D Laplace
 tables for accuracy against independent high-precision references, build time
 and memory, and records how the small-order route cap was chosen.
+
+{doc}`identity-laplace2d` does the same for the 2D Laplace potential and
+gradient tables (`Laplace`, `Laplace-Dx`, `Laplace-Dy`).
 
 {doc}`native-volume` measures uniform and graded native Laplace volume solves,
 including memory and accuracy as quadrature, expansion order, and target radius vary.

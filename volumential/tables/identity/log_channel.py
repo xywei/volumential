@@ -213,7 +213,10 @@ class LogDistanceChannel:
 
     @property
     def has_log_term(self) -> bool:
-        """True for the potential: ``log(lam r) = log r + log lam``."""
+        """Whether the output has a log term, as the potential has.
+
+        ``log(lam r) = log r + log lam``; a gradient has no such term.
+        """
         return self.target_derivative is None
 
     @property

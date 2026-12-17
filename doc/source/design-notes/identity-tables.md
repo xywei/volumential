@@ -4,12 +4,15 @@ A near-field table entry is the integral of one cardinal source mode against
 the kernel over the source box, evaluated at one target point of one List 1
 case. {mod}`volumential.tables.table` computes every stored entry by its own
 Duffy quadrature. This page describes the second builder,
-{mod}`volumential.tables.identity`. It builds the 3D Laplace table from exact
+{mod}`volumential.tables.identity`. It builds the 3D Laplace table, and the
+2D Laplace table with its two target-gradient tables, from exact
 recurrences: a dimension-reducing identity turns the volume integrals into
 face integrals, and those into edge integrals, which have a closed form.
 Targets far from the box go to Gauss quadrature instead. Both builders fill
 the same symmetry representatives in the same layout, so a table from either
-one works anywhere a near-field table is used.
+one works anywhere a near-field table is used. The 3D method comes first
+below; [the two-dimensional identity](#the-two-dimensional-identity) follows
+it.
 
 ## The identity
 
@@ -140,6 +143,91 @@ keeps the modes the representatives need, and stores them with
 from the table, so the identity table and a Duffy table hold the same
 entries at the same ids.
 
+## The two-dimensional identity
+
+In 2D the source box is the reference square $B = [-1, 1]^2$ and the kernel
+$G(r) = -\tfrac{1}{2\pi} \log r$, whose tables are `Laplace`, and its
+derivatives in the target coordinates, `Laplace-Dx` and `Laplace-Dy`. The
+logarithm is not homogeneous, but nearly: $\log(\lambda r) = \log r +
+\log \lambda$. With
+$L_\alpha = \int_B P_\alpha(u) \log|u - \xi|\, du$, the divergence
+theorem applied to $(u - \xi)\, P_\alpha(u) \log|u - \xi|$ gives
+
+$$
+(2 + |\alpha|)\, L_\alpha
+= \mathrm{Bd}_\alpha - 4\,\delta_{\alpha 0}
+  - \sum_{k} \bigl(S^{(k)}_{\alpha - e_k} - \xi_k S^{(k)}_\alpha\bigr),
+$$
+
+the 3D recurrence with $d + \deg G = 2$ and one extra term. The term
+$4\,\delta_{\alpha 0}$ is $\int_B P_\alpha$, from
+$(u - \xi)\cdot\nabla \log|u - \xi| = 1$: it is rank one, nonzero only
+for the constant. It is the same rank-one structure as Volumential's 2D level
+law ({mod}`volumential.kernels.symmetry`), under which the table of a box of
+width $B$ is the table of width $b_0$ scaled by $s = (B/b_0)^2$, minus
+$\tfrac{1}{2\pi} s \log(B/b_0)$ times the mode integrals. The builder makes
+one table per requested level and does not change the law; the tests check
+that tables at two levels obey it to rounding.
+
+The boundary terms are integrals along the four edges. With $z = \eta +
+i|h|$ for a target at axial coordinate $\eta$ and height $h$ from the edge's
+line, Neumann's integral $\int_{-1}^{1} P_b(v)\, dv / (z - v) = 2 Q_b(z)$
+([DLMF 14.12](https://dlmf.nist.gov/14.12)) integrates by parts to
+
+$$
+\int_{-1}^{1} P_b(v) \log|v - z|\, dv
+= \frac{2}{2b + 1} \operatorname{Re}\bigl(Q_{b+1}(z) - Q_{b-1}(z)\bigr),
+\qquad b \ge 1,
+$$
+
+and to $2 \operatorname{Re} Q_1(z) + \log|z + 1| + \log|z - 1|$ for
+$b = 0$. $Q_b$ is computed as in 3D, now at complex $z$: backward by Miller's
+algorithm where the recurrence grows, forward near the segment. Targets on
+the edge's line are covered. Beyond the ends $z$ is real. On the segment the
+real parts are the Ferrers functions of the second kind, which obey the same
+recurrence, run forward. At an end the closed form diverges, but the moments
+do not: $\int P_b(v) \log|v \mp 1|\, dv$ is $2 \log 2 - 2$ for $b = 0$ and
+$-2/(b(b+1))$ for $b \ge 1$, with the sign $(-1)^b$ at the end $-1$. An edge
+whose line holds the target has weight zero in the identity, as a face does
+in 3D.
+
+The gradient tables come from the same moments. Moving $\partial/\partial
+\xi_k = -\partial/\partial u_k$ onto the polynomial is one integration by
+parts:
+
+$$
+\frac{\partial L_\alpha}{\partial \xi_k}
+= S^{(k)}_\alpha - g^{(k,+)}_{\alpha \setminus k}
+  + (-1)^{\alpha_k}\, g^{(k,-)}_{\alpha \setminus k},
+$$
+
+where $g^{(k,\pm)}$ are the moments of the edges $u_k = \pm 1$ in the
+other axis. These include the edges whose line holds the target, which is
+why the closed form has to cover them. The edge moments themselves have
+target derivatives in closed form, $2 \operatorname{Re} Q_b(z)$ along the
+line and $2\, \mathrm{sign}(h) \operatorname{Im} Q_b(z)$ across it.
+
+The routes are the 3D ones without faces: V as above; S0 and S1, Gauss in
+one axis with the edge closed form along the other at each node; T, tensor
+Gauss. There is no face problem, so there is no face cap and no route `S2`.
+The threshold formula uses $A^2$ for the two axes. $\kappa$ is the potential
+of the unit square at its centre over the largest entry of the central row,
+both taken without the log term. A gradient table is built with the
+potential's plan:
+
+- V rows take the Legendre derivative above;
+- strip rows take the closed-form derivatives of the edge moments;
+- T rows take Gauss quadrature of the derivative kernel.
+
+A first version differentiated strip rows in the cardinal basis instead:
+the differentiation matrix of the cardinal functions, plus the two edges
+normal to the derivative's axis. It lost up to $1.6\times10^{-12}$ of the
+scale at order 16, about ten times the closed-form derivatives' loss, so it
+was dropped. With the default cap the identity route admits rows of growth
+at most 100 at every order up to 16, since the uncapped threshold stays
+above 100 there (328 at $q = 16$). The measured accuracy is in
+{doc}`../benchmarks/identity-laplace2d`.
+
 ## How the package is organised
 
 The code separates the three things a table depends on:
@@ -156,19 +244,30 @@ The code separates the three things a table depends on:
   {class}`~volumential.tables.identity.channels.InverseDistanceChannel`, $1/r$ in 3D,
   is the one implementation. The coefficient $2 + |\alpha|$ above is
   $d + \deg G + |\alpha|$.
+- {mod}`volumential.tables.identity.log_channel`: the 2D kernel through the
+  {class}`~volumential.tables.identity.log_channel.PlanarChannel` protocol
+  (its edge moments and their derivatives, and its volume moments).
+  {class}`~volumential.tables.identity.log_channel.LogDistanceChannel` is the
+  potential, or with `target_derivative=0` or `1` its gradient.
 - {mod}`volumential.tables.identity.layout`: the conversion to the table's
   layout and the public entry points.
 
 {mod}`volumential.tables.identity.routes` plans and evaluates the routes
-against these two protocols.
+against the 3D protocols, and {mod}`volumential.tables.identity.planar_routes`
+against the 2D ones. Both share the setup, plan, certificate and error types.
+The region's `dim` selects the 2D or 3D path.
 
 ## Scope of this release
 
-This release builds the 3D Laplace potential table on uncut boxes and
-nothing else. The interface is shaped for these extensions:
+This release builds, on uncut boxes, the 3D Laplace potential table and the
+2D Laplace potential and target-gradient tables (`Laplace`, `Laplace-Dx`,
+`Laplace-Dy`), and nothing else. The interface is shaped for these
+extensions:
 
-- other homogeneous channels: $\log r$ in 2D, $r^{2m-1}$, and their target
-  derivatives, from which other kernels' tables are assembled;
+- 3D target gradients, from the 3D moments by the same integration by parts;
+- other channels: $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, and their
+  target derivatives, from which other kernels' tables (the biharmonic among
+  them) are assembled;
 - other source regions: a box clipped by a plane, for cut cells.
 
 None of them is implemented, and
@@ -178,7 +277,7 @@ reference.
 
 ## What is tested
 
-`test/test_identity_tables.py` checks each piece against an independent
+`test/test_identity_tables.py` (3D) checks each piece against an independent
 computation: the change of basis, the edge closed form against adaptive
 quadrature, the two face methods and the three routes against each other,
 and row sums against the closed-form potential of a homogeneous box. It
@@ -191,3 +290,12 @@ also read every entry back through the table's symmetry reconstruction,
 check the level scaling, the cache round trip, the small-order cap, coverage
 of every 2:1 orbit class, and the refusals. Measured accuracy and build times
 are in {doc}`../benchmarks/identity-laplace3d`.
+
+`test/test_identity_tables_2d.py` does the same for the 2D tables. It also
+checks the edge closed form and its derivatives on the segment and at its
+ends, gradients against finite differences, Dy as the axis swap of Dx, and
+the 2D level law with its log term. Its references are generated by
+`test/reference_data/generate_identity_laplace2d_references.py`, by a
+triangle decomposition from the target with the $\log t$ part integrated
+exactly, and by a quadtree for exterior targets. Its measurements are in
+{doc}`../benchmarks/identity-laplace2d`.
