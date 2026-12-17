@@ -358,7 +358,12 @@ def test_routes_agree_where_both_are_admissible():
 @pytest.mark.parametrize("q", [3, 4])
 def test_row_sums_equal_box_potential(q):
     table = _skeleton(q)
-    pts = table._get_case_target_points().reshape(3, -1).T
+    rng = np.random.default_rng(q)
+    # targets on the box surface, away from its edges
+    surface = rng.uniform(0.05, 0.95, (12, 3))
+    surface[np.arange(12), np.arange(12) % 3] = np.tile([0.0, 1.0], 6)
+    pts = np.concatenate([table._get_case_target_points().reshape(3, -1).T,
+                          surface])
     rows = identity_cardinal_rows(pts, q)
     want = _box_potential(pts)
     assert np.max(np.abs(rows.sum(axis=1) - want)) < 1e-12 * np.max(np.abs(want))
