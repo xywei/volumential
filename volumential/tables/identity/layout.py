@@ -277,15 +277,16 @@ def build_identity_table(
     region = AxisAlignedBox(extent)
     channel = InverseDistanceChannel()
 
-    table = NearFieldInteractionTable(
-        quad_order=q,
-        dim=3,
-        kernel_type="inv_power",
-        sumpy_kernel=LaplaceKernel(3),
-        source_box_extent=extent,
-        dtype=np.float64,
-        progress_bar=False,
-    )
+    table_kwargs: dict[str, Any] = {
+        "quad_order": q,
+        "dim": 3,
+        "kernel_type": "inv_power",
+        "sumpy_kernel": LaplaceKernel(3),
+        "source_box_extent": extent,
+        "dtype": np.float64,
+        "progress_bar": False,
+    }
+    table = NearFieldInteractionTable(**table_kwargs)
     first_points = np.asarray(table.q_points[:q], dtype=np.float64)
     nodes = region.to_reference(first_points)[:, 2]
     setup = make_route_setup(q, channel, region, config, nodes=nodes)
@@ -335,8 +336,9 @@ def build_identity_table(
     table.build_routing = None
     table.build_fallback_reason = None
     table.builder_revision = None
-    table.source_box_level = level
-    table.kernel_type_cached = "inv_power"
+    # attributes a manager-built table carries as well
+    setattr(table, "source_box_level", level)  # noqa: B010
+    setattr(table, "kernel_type_cached", "inv_power")  # noqa: B010
     table.is_built = True
     t_end = time.perf_counter()
 
