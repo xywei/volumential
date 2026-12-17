@@ -265,10 +265,12 @@ def select(q: int, rng: np.random.Generator):
             chosen += [int(order[0]), int(order[-1])]
         else:
             order = np.argsort(dist, kind="stable")
-            chosen += [int(order[0]), int(order[1])]
+            # the two nearest targets, or the only one at order 1
+            chosen += [int(i) for i in order[:2]]
             chosen.append(int(np.argmax(growth)))
         others = [i for i in range(q**3) if i not in chosen]
-        chosen.append(int(rng.choice(others)))
+        if others:
+            chosen.append(int(rng.choice(others)))
         for tgt in dict.fromkeys(chosen):
             near = np.argmin(np.abs(nodes[:, None] - pts[tgt][None, :]), axis=0)
             far = np.argmax(np.abs(nodes[:, None] - pts[tgt][None, :]), axis=0)

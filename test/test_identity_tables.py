@@ -453,6 +453,25 @@ def test_rows_match_high_precision_references(q):
     assert np.max(np.abs(got - want)) < REFERENCE_BAR * scale
 
 
+def _reference_generator():
+    import importlib.util
+
+    path = REFERENCE_CSV.with_name("generate_identity_laplace3d_references.py")
+    spec = importlib.util.spec_from_file_location("_reference_generator", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_reference_generator_selects_targets_at_order_one():
+    # one target per case: the selection used to index a second one
+    gen = _reference_generator()
+    _, _, picks = gen.select(1, np.random.default_rng(gen.SEED))
+    classes = {name.removesuffix("-plane") for _, _, _, name, _ in picks}
+    assert classes == set(ORBIT_CLASSES)
+
+
 def test_references_cover_every_orbit_class_and_face_planes():
     refs = _references()
     for q in sorted({r["q"] for r in refs}):
