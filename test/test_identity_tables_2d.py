@@ -454,10 +454,12 @@ def test_kernel_has_no_overflow_and_is_unchanged_in_the_normal_range(axis):
     import mpmath as mp
 
     channel = LogDistanceChannel(target_derivative=axis)
-    # offsets whose r^2 overflows or underflows, and their mirror images
+    # offsets whose r^2 overflows or underflows, and their mirror images;
+    # near the top of the double range r itself overflows
     far = np.array([[1e160, 1.0], [1.0, -1e160], [-3e200, 4e200],
                     [1.5e154, 1.5e154], [2e-170, -1e-170], [1e-300, 0.0],
-                    [0.0, 3e-160], [1e300, 1e-300]])
+                    [0.0, 3e-160], [1e300, 1e-300],
+                    [1.7e308, 1.7e308], [-1.7e308, 1e308], [1e308, -1.79e308]])
     got = channel.kernel(far[:, 0], far[:, 1])
     assert np.all(np.isfinite(got))
     with mp.workdps(30):
