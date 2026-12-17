@@ -535,8 +535,9 @@ class List1CanonicalCSRPlan:
     pair_mat_id_rows_dev: cla.Array | None = None  # (n_pairs,) int32
     pair_case_rows_dev: cla.Array | None = None  # (n_pairs,) int32
     pair_scale_rows_dev: cla.Array | None = None  # (n_pairs,) float64
-    _gpu_plan_cache: weakref.WeakKeyDictionary[Any, Any] = field(
+    _gpu_plan_cache: Any = field(
         default_factory=weakref.WeakKeyDictionary,
+        init=False,
         repr=False,
         compare=False,
     )
