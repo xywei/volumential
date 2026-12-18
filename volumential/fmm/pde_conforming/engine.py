@@ -892,13 +892,24 @@ class BasePDEConformingEngine:
             cpu_plan: PDEList1CPUPlan | None = None
             if tf_kind == "gpu":
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
-                gpu_plan = build_pde_list1_gpu_plan(
-                    queue,
-                    csr_starts_host,
-                    pair_sbox_host,
-                    pair_comp_cid,
-                    pair_scale_cast,
-                )
+                if n_src <= 144 and n_tgt_H <= 64:
+                    gpu_plan = build_pde_list1_gpu_plan(
+                        queue,
+                        csr_starts_host,
+                        pair_sbox_host,
+                        pair_comp_cid,
+                        pair_scale_cast,
+                    )
+                else:
+                    gpu_tile_b = 4 if self.dtype.kind == "c" else 8
+                    cpu_plan = build_pde_list1_cpu_plan(
+                        queue,
+                        csr_starts_host,
+                        pair_sbox_host,
+                        pair_comp_cid,
+                        pair_scale_cast,
+                        tile_b=gpu_tile_b,
+                    )
             elif n_tgt_H >= 64:
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
                 cpu_plan = build_pde_list1_cpu_plan(
@@ -2280,11 +2291,18 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self._p2m_setup_done = False
         self._l2p_setup_done = False
         self._cached_p2m_f_host: np.ndarray | None = None
+        self._cached_src_raw_im: cla.Array | None = None
+        self._cached_src_act_im: cla.Array | None = None
+        self._pending_h_accum_im: list[cla.Array | None] | None = None
+        self._oct_meta_expn: _OctantButterflyMeta | None = None
 
     def clear_transient_state(self) -> None:
         """Drop any cached per-pass buffers (safe to call in ``finally`` blocks)."""
         super().clear_transient_state()
         self._cached_p2m_f_host = None
+        self._cached_src_raw_im = None
+        self._cached_src_act_im = None
+        self._pending_h_accum_im = None
 
     @staticmethod
     def check_compatibility(wrangler: Any) -> tuple[bool, str]:
@@ -2555,12 +2573,18 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 return self._probe_sumpy_e2p(loc_H, base_knl, pts_c_unit, 1.0, 1.0)
             return self._probe_sumpy_e2p(loc_H, base_knl, pts_c_unit, b_l, b_l)
 
+        self._expn_dtype = np.dtype(w.tree_indep.dtype)
+        self._is_real_pde = w.tree_indep.eqn_letter == "l"
+        leaf_dtype = (
+            np.dtype(np.float64) if self._is_real_pde else self._expn_dtype
+        )
+
         common = self._setup_common(
             device_tree=w.device_tree,
             root_extent=float(host_tree.root_extent),
             nsources=int(host_tree.nsources),
             dim=int(w.dim),
-            dtype=np.dtype(w.tree_indep.dtype),
+            dtype=leaf_dtype,
             inv_scale_factor=1.0 / float(w.get_scale_factor()),
             raw_counts=np.asarray(host_tree.box_target_counts_nonchild, dtype=np.int32),
             box_centers_host=np.asarray(host_tree.box_centers, dtype=np.float64),
@@ -2599,7 +2623,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         w = self.wrangler
         queue = w.queue
         host_tree = w.tree
-        dtype = self.dtype
+        dtype = self._expn_dtype
         unit_p2m_cache: dict[
             int, tuple[np.ndarray, _ParitySparseMatrixDev, np.ndarray]
         ] = {}
@@ -2652,7 +2676,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         cfg = self.config
         queue = w.queue
         host_tree = w.tree
-        dtype = self.dtype
+        dtype = self._expn_dtype
         tgt_deriv_orders = [pk.tgt_deriv_order for pk in self._parsed_tgts]
         unit_l2p_probe_cache: dict[int, tuple[list[np.ndarray], np.ndarray]] = {}
         l2p_mats_by_lev: dict[
@@ -2759,6 +2783,45 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             return dev
         return cla.to_device(queue, np.ascontiguousarray(ary, dtype=self.dtype))
 
+    def _split_input_to_device_1d(
+        self, ary: Any
+    ) -> tuple[cla.Array, cla.Array | None]:
+        """Convert *ary* into ``(re_dev, im_dev)`` matching ``self.dtype``.
+
+        For real PDEs (Laplace, ``self.dtype == float64``), purely real inputs
+        return ``(re_dev, None)`` so source encoding, local ``u_p``, and
+        compressed List 1 run in full-speed SIMD ``float64`` (matching
+        ``sumpy_pde``); complex inputs split into ``(re_dev, im_dev)``.
+        """
+        queue = self.wrangler.queue
+        if not self._is_real_pde:
+            return self._to_device_1d(ary), None
+        if isinstance(ary, cla.Array):
+            if np.issubdtype(ary.dtype, np.complexfloating):
+                ary_h = ary.get(queue=queue)
+                re_dev = cla.to_device(
+                    queue, np.ascontiguousarray(ary_h.real, dtype=self.dtype)
+                )
+                if bool(np.any(ary_h.imag != 0)):
+                    im_dev = cla.to_device(
+                        queue, np.ascontiguousarray(ary_h.imag, dtype=self.dtype)
+                    )
+                    return re_dev, im_dev
+                return re_dev, None
+            return self._to_device_1d(ary), None
+        ary_np = np.asarray(ary)
+        if np.iscomplexobj(ary_np):
+            re_dev = cla.to_device(
+                queue, np.ascontiguousarray(ary_np.real, dtype=self.dtype)
+            )
+            if bool(np.any(ary_np.imag != 0)):
+                im_dev = cla.to_device(
+                    queue, np.ascontiguousarray(ary_np.imag, dtype=self.dtype)
+                )
+                return re_dev, im_dev
+            return re_dev, None
+        return cla.to_device(queue, np.ascontiguousarray(ary_np, dtype=self.dtype)), None
+
     def form_multipoles(
         self,
         level_start_source_box_nrs: Any,
@@ -2778,10 +2841,18 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             return mpoles, SumpyTimingFuture(queue, [], markers=(t0, t1))
 
         (src_w0_raw,) = src_weights
-        src_w0_dev = self._to_device_1d(src_w0_raw)
+        src_w0_re_dev, src_w0_im_dev = self._split_input_to_device_1d(src_w0_raw)
         src_raw_dev, src_act_dev, evt = self._encode_src_modes(
-            src_w0_dev, is_weighted=True
+            src_w0_re_dev, is_weighted=True
         )
+        src_raw_im_dev: cla.Array | None = None
+        src_act_im_dev: cla.Array | None = None
+        if src_w0_im_dev is not None:
+            src_raw_im_dev, src_act_im_dev, evt_im = self._encode_src_modes(
+                src_w0_im_dev, is_weighted=True
+            )
+            evt = cl.enqueue_marker(queue, wait_for=[evt, evt_im])
+
         if self.config.reuse_encoded_src and getattr(
             w, "_pde_driver_pass_active", False
         ):
@@ -2789,20 +2860,40 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             src_act_dev.add_event(evt)
             self._cached_src_raw = src_raw_dev
             self._cached_src_act = src_act_dev
+            if src_raw_im_dev is not None and src_act_im_dev is not None:
+                src_raw_im_dev.add_event(evt)
+                src_act_im_dev.add_event(evt)
+            self._cached_src_raw_im = src_raw_im_dev
+            self._cached_src_act_im = src_act_im_dev
             if self.config.verify_reuse_encoded_src:
                 if isinstance(src_w0_raw, cla.Array):
-                    src_w0_host = src_w0_raw.get(queue=queue).astype(
-                        self.dtype, copy=False
-                    )
+                    src_w0_host = src_w0_raw.get(queue=queue)
                 else:
-                    src_w0_host = np.asarray(src_w0_raw, dtype=self.dtype)
-                self._cached_p2m_f_host = src_w0_host * self._inv_w_tree_host
+                    src_w0_host = np.asarray(src_w0_raw)
+                self._cached_p2m_f_host = (
+                    src_w0_host * self._inv_w_tree_host
+                ).astype(self._expn_dtype, copy=False)
             else:
                 self._cached_p2m_f_host = None
         else:
             self._cached_src_raw = None
             self._cached_src_act = None
+            self._cached_src_raw_im = None
+            self._cached_src_act_im = None
             self._cached_p2m_f_host = None
+
+        if self.dtype != self._expn_dtype:
+            evt.wait()
+            src_act_h = src_act_dev.get(queue=queue)
+            if src_act_im_dev is not None:
+                src_act_c = (
+                    src_act_h + 1j * src_act_im_dev.get(queue=queue)
+                ).astype(self._expn_dtype, copy=False)
+            else:
+                src_act_c = np.ascontiguousarray(src_act_h, dtype=self._expn_dtype)
+            src_act_p2m_dev = cla.to_device(queue, src_act_c)
+        else:
+            src_act_p2m_dev = src_act_dev
 
         level_starts = np.asarray(level_start_source_box_nrs)
         src_boxes_host = np.asarray(source_boxes)
@@ -2832,10 +2923,10 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             pmat, out_sc_dev = self._p2m_by_lev[lev]
             expn_shape = w.expansion_shape(int(w.level_orders[lev]))
             mp_lev_dev = cla.empty(
-                queue, (n_lv, pmat.n_out), dtype=self.dtype, allocator=alloc
+                queue, (n_lv, pmat.n_out), dtype=self._expn_dtype, allocator=alloc
             )
             evt = self._run_parity_matvec(
-                src_act_dev,
+                src_act_p2m_dev,
                 pmat,
                 mp_lev_dev,
                 n_boxes=n_lv,
@@ -2850,6 +2941,8 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             mp_view[dst_ids_host] = mp_lev_host.reshape(n_lv, *expn_shape)
             del mp_lev_dev
 
+        if src_act_p2m_dev is not src_act_dev:
+            del src_act_p2m_dev
         t1 = cl.enqueue_marker(queue, wait_for=[evt])
         return mpoles, SumpyTimingFuture(queue, [], markers=(t0, t1))
 
@@ -2868,6 +2961,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
 
         if self.plan.n_tboxes == 0:
             self._pending_h_accum = None
+            self._pending_h_accum_im = None
             t1 = cl.enqueue_marker(queue)
             return w.output_zeros(), SumpyTimingFuture(queue, [], markers=(t0, t1))
 
@@ -2887,10 +2981,10 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             else:
                 if isinstance(mode_coefs, cla.Array):
                     mode_coefs_host = mode_coefs.get(queue=queue).astype(
-                        self.dtype, copy=False
+                        self._expn_dtype, copy=False
                     )
                 else:
-                    mode_coefs_host = np.asarray(mode_coefs, dtype=self.dtype)
+                    mode_coefs_host = np.asarray(mode_coefs, dtype=self._expn_dtype)
                 active_mask = self._inv_w_tree_host != 0
                 can_reuse_cached = (
                     mode_coefs_host.shape == self._cached_p2m_f_host.shape
@@ -2909,26 +3003,43 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             assert self._cached_src_act is not None
             src_raw_dev = self._cached_src_raw
             src_act_dev = self._cached_src_act
+            src_raw_im_dev = self._cached_src_raw_im
+            src_act_im_dev = self._cached_src_act_im
             self._cached_src_raw = None
             self._cached_src_act = None
+            self._cached_src_raw_im = None
+            self._cached_src_act_im = None
             self._cached_p2m_f_host = None
-            evt = cl.enqueue_marker(
-                queue,
-                wait_for=list(getattr(src_raw_dev, "events", ()))
-                + list(getattr(src_act_dev, "events", ())),
+            wait_evts = list(getattr(src_raw_dev, "events", ())) + list(
+                getattr(src_act_dev, "events", ())
             )
+            if src_raw_im_dev is not None:
+                wait_evts.extend(getattr(src_raw_im_dev, "events", ()))
+            if src_act_im_dev is not None:
+                wait_evts.extend(getattr(src_act_im_dev, "events", ()))
+            evt = cl.enqueue_marker(queue, wait_for=wait_evts)
         else:
             self._cached_src_raw = None
             self._cached_src_act = None
+            self._cached_src_raw_im = None
+            self._cached_src_act_im = None
             self._cached_p2m_f_host = None
-            f_dev = self._to_device_1d(mode_coefs)
+            f_re_dev, f_im_dev = self._split_input_to_device_1d(mode_coefs)
             src_raw_dev, src_act_dev, evt = self._encode_src_modes(
-                f_dev, is_weighted=False
+                f_re_dev, is_weighted=False
             )
+            src_raw_im_dev = None
+            src_act_im_dev = None
+            if f_im_dev is not None:
+                src_raw_im_dev, src_act_im_dev, evt_im = self._encode_src_modes(
+                    f_im_dev, is_weighted=False
+                )
+                evt = cl.enqueue_marker(queue, wait_for=[evt, evt_im])
 
         ntargets = int(w.tree.ntargets)
         host_pots: list[np.ndarray] = []
         pending_list: list[cla.Array] = []
+        pending_im_list: list[cla.Array | None] = []
 
         for st in self._target_states:
             pot_dev = cla.zeros(queue, (ntargets,), dtype=self.dtype, allocator=alloc)
@@ -2943,14 +3054,42 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             if u_H is not None:
                 pending_list.append(u_H)
             pot_dev.add_event(evt)
-            host_pots.append(pot_dev.get(queue=queue))
+            pot_re_h = pot_dev.get(queue=queue)
             del pot_dev
+
+            if src_raw_im_dev is not None and src_act_im_dev is not None:
+                pot_im_dev = cla.zeros(
+                    queue, (ntargets,), dtype=self.dtype, allocator=alloc
+                )
+                u_H_im, evt = self._eval_direct_target(
+                    st,
+                    src_raw_im_dev,
+                    src_act_im_dev,
+                    pot_im_dev,
+                    defer_decode=defer_decode,
+                    evt=evt,
+                )
+                if defer_decode:
+                    pending_im_list.append(u_H_im)
+                pot_im_dev.add_event(evt)
+                pot_im_h = pot_im_dev.get(queue=queue)
+                del pot_im_dev
+                host_pots.append((pot_re_h + 1j * pot_im_h).astype(self._expn_dtype))
+            else:
+                if defer_decode:
+                    pending_im_list.append(None)
+                host_pots.append(pot_re_h.astype(self._expn_dtype, copy=False))
 
         if src_raw_dev is not src_act_dev:
             del src_raw_dev
         del src_act_dev
+        if src_raw_im_dev is not None and src_raw_im_dev is not src_act_im_dev:
+            del src_raw_im_dev
+        if src_act_im_dev is not None:
+            del src_act_im_dev
 
         self._pending_h_accum = pending_list if defer_decode else None
+        self._pending_h_accum_im = pending_im_list if defer_decode else None
         t1 = cl.enqueue_marker(queue, wait_for=[evt])
         result = host_pots[0] if len(host_pots) == 1 else obj_array_1d(host_pots)
         return result, SumpyTimingFuture(queue, [], markers=(t0, t1))
@@ -2971,7 +3110,9 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         t0 = cl.enqueue_marker(queue)
 
         pending_in = self._pending_h_accum
+        pending_im_in = self._pending_h_accum_im
         self._pending_h_accum = None
+        self._pending_h_accum_im = None
         if plan.n_tboxes == 0:
             t1 = cl.enqueue_marker(queue)
             return w.output_zeros(), SumpyTimingFuture(queue, [], markers=(t0, t1))
@@ -3005,7 +3146,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             if n_lv == 0:
                 continue
             loc_flat = np.ascontiguousarray(
-                loc_view[loc_ids_host].reshape(n_lv, -1), dtype=self.dtype
+                loc_view[loc_ids_host].reshape(n_lv, -1), dtype=self._expn_dtype
             )
             lev_uploads.append(
                 (lev, cla.to_device(queue, loc_flat), tgt_pos_dev, tgt_gidx_lv_dev)
@@ -3016,14 +3157,14 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         last_evt = t0
 
         for k_idx, st in enumerate(self._target_states):
-            if pending_in is not None:
+            if not self._is_real_pde and pending_in is not None:
                 u_H = pending_in[k_idx]
                 evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
             else:
                 u_H = cla.zeros(
                     queue,
                     (plan.n_tboxes, self.n_tgt_H),
-                    dtype=self.dtype,
+                    dtype=self._expn_dtype,
                     allocator=alloc,
                 )
                 evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
@@ -3041,7 +3182,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
 
                 if in_sc_dev is not None:
                     loc_in = cla.empty(
-                        queue, (n_lv, n_loc), dtype=self.dtype, allocator=alloc
+                        queue, (n_lv, n_loc), dtype=self._expn_dtype, allocator=alloc
                     )
                     evt = run_gather_scale_slice(
                         queue,
@@ -3080,20 +3221,134 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 elif loc_in is not loc_lv_dev:
                     del loc_in
 
-            pot_dev = cla.zeros(queue, (ntargets,), dtype=self.dtype, allocator=alloc)
+            if not self._is_real_pde:
+                pot_dev = cla.zeros(
+                    queue, (ntargets,), dtype=self._expn_dtype, allocator=alloc
+                )
+                evt = self._decode_u_H_to_pot(
+                    u_H,
+                    pot_dev,
+                    accumulate=False,
+                    extra_tail_by_lev=extra_tail_by_lev or None,
+                    wait_for=[evt],
+                )
+                del u_H
+                extra_tail_by_lev.clear()
+                keep_alive.clear()
+                pot_dev.add_event(evt)
+                host_pots.append(pot_dev.get(queue=queue))
+                del pot_dev
+                last_evt = evt
+                continue
+
+            # Real PDE (Laplace): u_H from FMMLib L2P is complex128 while
+            # V_H_oct and deferred List 1 u_H are float64. Combine real/imag
+            # parts and decode through the real V_H_oct basis (skipping the
+            # imaginary decode when the imaginary part is identically zero).
+            u_H.add_event(evt)
+            u_H_loc_h = u_H.get(queue=queue)
+            del u_H
+
+            u_H_re_h = np.ascontiguousarray(u_H_loc_h.real, dtype=self.dtype)
+            u_H_im_h = np.ascontiguousarray(u_H_loc_h.imag, dtype=self.dtype)
+            if pending_in is not None:
+                p_re = pending_in[k_idx]
+                u_H_re_h = u_H_re_h + p_re.get(queue=queue)
+                del p_re
+            p_im_present = (
+                pending_im_in is not None and pending_im_in[k_idx] is not None
+            )
+            if p_im_present:
+                assert pending_im_in is not None
+                p_im = pending_im_in[k_idx]
+                assert p_im is not None
+                u_H_im_h = u_H_im_h + p_im.get(queue=queue)
+                del p_im
+
+            u_H_re_dev = cla.to_device(queue, u_H_re_h)
+            pot_re_dev = cla.zeros(
+                queue, (ntargets,), dtype=self.dtype, allocator=alloc
+            )
             evt = self._decode_u_H_to_pot(
-                u_H,
-                pot_dev,
+                u_H_re_dev,
+                pot_re_dev,
                 accumulate=False,
-                extra_tail_by_lev=extra_tail_by_lev or None,
+                extra_tail_by_lev=None,
                 wait_for=[evt],
             )
-            del u_H
+            del u_H_re_dev
+            pot_re_dev.add_event(evt)
+            pot_re_h = pot_re_dev.get(queue=queue)
+            del pot_re_dev
+
+            re_scale = max(float(np.max(np.abs(u_H_re_h))) if u_H_re_h.size else 0.0, 1.0)
+            im_max = float(np.max(np.abs(u_H_im_h))) if u_H_im_h.size else 0.0
+            if p_im_present or im_max > 1e-14 * re_scale:
+                u_H_im_dev = cla.to_device(queue, u_H_im_h)
+                pot_im_dev = cla.zeros(
+                    queue, (ntargets,), dtype=self.dtype, allocator=alloc
+                )
+                evt = self._decode_u_H_to_pot(
+                    u_H_im_dev,
+                    pot_im_dev,
+                    accumulate=False,
+                    extra_tail_by_lev=None,
+                    wait_for=[evt],
+                )
+                del u_H_im_dev
+                pot_im_dev.add_event(evt)
+                pot_total_h = (pot_re_h + 1j * pot_im_dev.get(queue=queue)).astype(
+                    self._expn_dtype
+                )
+                del pot_im_dev
+            else:
+                pot_total_h = pot_re_h.astype(self._expn_dtype)
+
+            if extra_tail_by_lev:
+                if self._oct_meta_expn is None:
+                    self._oct_meta_expn = _build_octant_butterfly_meta(
+                        queue, self.dim, self.q, self._expn_dtype
+                    )
+                om_e = self._oct_meta_expn
+                pot_tail_dev = cla.zeros(
+                    queue, (ntargets,), dtype=self._expn_dtype, allocator=alloc
+                )
+                for tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv in (
+                    extra_tail_by_lev.values()
+                ):
+                    n_lv = int(tgt_pos_lv.size)
+                    y_oct_t = cla.empty(
+                        queue,
+                        (n_lv, om_e.n_par * om_e.n_oct),
+                        dtype=self._expn_dtype,
+                        allocator=alloc,
+                    )
+                    evt = self._run_parity_matvec(
+                        tail_in,
+                        tail_pmat,
+                        y_oct_t,
+                        n_boxes=n_lv,
+                        accumulate=False,
+                        wait_for=[evt],
+                    )
+                    evt = run_octant_butterfly_scatter(
+                        queue,
+                        y_oct_t,
+                        om_e,
+                        tgt_gidx_lv,
+                        pot_tail_dev,
+                        accumulate=True,
+                        transform=tf,
+                        wait_for=[evt],
+                    )
+                    del y_oct_t
+                pot_tail_dev.add_event(evt)
+                pot_total_h = pot_total_h + pot_tail_dev.get(queue=queue)
+                del pot_tail_dev
+
             extra_tail_by_lev.clear()
             keep_alive.clear()
-            pot_dev.add_event(evt)
-            host_pots.append(pot_dev.get(queue=queue))
-            del pot_dev
+            host_pots.append(pot_total_h)
             last_evt = evt
 
         lev_uploads.clear()

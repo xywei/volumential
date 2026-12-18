@@ -750,6 +750,60 @@ def box_dmk_scaled_add_kernel(
             u_out[bt, ni] += gamma0[bt] * x_in[bt, ni]
 
 
+@kernel
+def dmk_verify_uniform_leaf_axis_kernel(
+    src_ax_2d: Arr[Fin[n_boxes], Fin[n_q], T_src],
+    leaf_block: Arr[Fin[n_boxes], Fin[n_boxes]],
+    perm0: Arr[Fin[n_q], Fin[n_q]],
+    leaf_center_ax: Arr[Fin[n_boxes], np.float64],
+    leaf_inv_half_ext: Arr[Fin[n_boxes], np.float64],
+    ref_nodes_ax: Arr[Fin[n_q], np.float64],
+    bad_counts: Arr[Fin[n_boxes], np.int32],
+    tol2: np.float64,
+):
+    """Count per-leaf coordinate mismatches along one axis against *perm0*."""
+    for b in bad_counts.dom:
+        blk = leaf_block[b]
+        c_ax = leaf_center_ax[b]
+        inv_h = leaf_inv_half_ext[b]
+        bad_counts[b] = reduce_sum(
+            where(
+                ((src_ax_2d[blk, perm0[k]] - c_ax) * inv_h - ref_nodes_ax[k])
+                * ((src_ax_2d[blk, perm0[k]] - c_ax) * inv_h - ref_nodes_ax[k])
+                > tol2,
+                np.int32(1),
+                np.int32(0),
+            )
+            for k in perm0.dom
+        )
+
+
+@kernel
+def dmk_fill_uniform_leaf_gather_kernel(
+    leaf_starts: Arr[Fin[n_boxes], T_idx],
+    perm0: Arr[Fin[n_q], T_idx],
+    gather_idx: Arr[Fin[n_boxes], Fin[n_q], T_idx],
+):
+    """Fill ``gather_idx[b, k] = leaf_starts[b] + perm0[k]`` directly on device."""
+    for b in gather_idx.dom:
+        beg = leaf_starts[b]
+        for k in gather_idx.dom[b]:
+            gather_idx[b, k] = beg + perm0[k]
+
+
+@kernel
+def dmk_fill_contiguous_leaf_weights_kernel(
+    dfs_leaf_scales: Arr[Fin[n_boxes], T_val],
+    w_raw_order: Arr[Fin[n_q], T_val],
+    out_weights_2d: Arr[Fin[n_boxes], Fin[n_q], T_val],
+):
+    """Fill contiguous DFS-ordered tree quadrature weights on device."""
+    for b in out_weights_2d.dom:
+        sc = dfs_leaf_scales[b]
+        for k in out_weights_2d.dom[b]:
+            out_weights_2d[b, k] = sc * w_raw_order[k]
+
+
 # }}}
 
 
@@ -2494,6 +2548,173 @@ def box_dmk_apply_laplacian_tail(
     return u_leaf_dev, last_evt
 
 
+@lru_cache(maxsize=16)
+def dmk_verify_uniform_leaf_axis_schedule(
+    transform_kind: str, wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``dmk_verify_uniform_leaf_axis_kernel``."""
+    k = dmk_verify_uniform_leaf_axis_kernel
+    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
+
+
+@lru_cache(maxsize=64)
+def dmk_fill_uniform_leaf_gather_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``dmk_fill_uniform_leaf_gather_kernel``."""
+    k = dmk_fill_uniform_leaf_gather_kernel
+    return parallel_2d(
+        k, k.b, k.k, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
+
+
+@lru_cache(maxsize=64)
+def dmk_fill_contiguous_leaf_weights_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``dmk_fill_contiguous_leaf_weights_kernel``."""
+    k = dmk_fill_contiguous_leaf_weights_kernel
+    return parallel_2d(
+        k, k.b, k.k, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
+
+
+def dmk_verify_uniform_leaf_axis(
+    queue: cl.CommandQueue,
+    src_ax_2d_dev: cla.Array,
+    leaf_block_dev: cla.Array,
+    perm0_dev: cla.Array,
+    leaf_center_ax_dev: cla.Array,
+    leaf_inv_half_ext_dev: cla.Array,
+    ref_nodes_ax_dev: cla.Array,
+    *,
+    tol: float = 1e-6,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Verify on device that every leaf's *ax* coordinates match *perm0* within *tol*."""
+    n_leaves_val = int(leaf_block_dev.size)
+    bad_counts_dev = cla.empty(queue, (n_leaves_val,), dtype=np.int32)
+    events = collect_events(
+        wait_for,
+        src_ax_2d_dev,
+        leaf_block_dev,
+        perm0_dev,
+        leaf_center_ax_dev,
+        leaf_inv_half_ext_dev,
+        ref_nodes_ax_dev,
+        bad_counts_dev,
+    )
+    if n_leaves_val == 0:
+        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        attach_event(bad_counts_dev, evt)
+        return bad_counts_dev, evt
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    evt = _launch_with_wg_fallback(
+        dmk_verify_uniform_leaf_axis_schedule,
+        queue,
+        transform_kind,
+        (wg_size,),
+        (1,),
+        wait_for=events,
+        checking_once=("leaf_block", "perm0"),
+        src_ax_2d=src_ax_2d_dev,
+        leaf_block=leaf_block_dev,
+        perm0=perm0_dev,
+        leaf_center_ax=leaf_center_ax_dev,
+        leaf_inv_half_ext=leaf_inv_half_ext_dev,
+        ref_nodes_ax=ref_nodes_ax_dev,
+        bad_counts=bad_counts_dev,
+        tol2=np.float64(tol * tol),
+    )
+    attach_event(bad_counts_dev, evt)
+    return bad_counts_dev, evt
+
+
+def dmk_fill_uniform_leaf_gather(
+    queue: cl.CommandQueue,
+    leaf_starts_dev: cla.Array,
+    perm0_dev: cla.Array,
+    *,
+    idx_dtype: np.dtype | type = np.int32,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Fill ``(n_leaves, n_q)`` gather indices ``leaf_starts[b] + perm0[k]`` on device."""
+    n_leaves_val = int(leaf_starts_dev.size)
+    n_q_val = int(perm0_dev.size)
+    out_dev = cla.empty(
+        queue, (n_leaves_val, n_q_val), dtype=np.dtype(idx_dtype), allocator=allocator
+    )
+    events = collect_events(wait_for, leaf_starts_dev, perm0_dev, out_dev)
+    if n_leaves_val == 0 or n_q_val == 0:
+        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        attach_event(out_dev, evt)
+        return out_dev, evt
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
+        if transform_kind == "gpu"
+        else (1, 1)
+    )
+    evt = _launch_with_wg_fallback(
+        dmk_fill_uniform_leaf_gather_schedule,
+        queue,
+        transform_kind,
+        (in_wg, out_wg),
+        (1, 1),
+        wait_for=events,
+        leaf_starts=leaf_starts_dev,
+        perm0=perm0_dev,
+        gather_idx=out_dev,
+    )
+    attach_event(out_dev, evt)
+    return out_dev, evt
+
+
+def dmk_fill_contiguous_leaf_weights(
+    queue: cl.CommandQueue,
+    dfs_leaf_scales_dev: cla.Array,
+    w_raw_order_dev: cla.Array,
+    *,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Fill contiguous 1D tree-order leaf quadrature weights directly on device."""
+    n_leaves_val = int(dfs_leaf_scales_dev.size)
+    n_q_val = int(w_raw_order_dev.size)
+    dtype = np.dtype(dfs_leaf_scales_dev.dtype)
+    out_flat = cla.empty(
+        queue, (n_leaves_val * n_q_val,), dtype=dtype, allocator=allocator
+    )
+    events = collect_events(wait_for, dfs_leaf_scales_dev, w_raw_order_dev, out_flat)
+    if n_leaves_val == 0 or n_q_val == 0:
+        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        attach_event(out_flat, evt)
+        return out_flat, evt
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    in_wg, out_wg = (
+        choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
+        if transform_kind == "gpu"
+        else (1, 1)
+    )
+    evt = _launch_with_wg_fallback(
+        dmk_fill_contiguous_leaf_weights_schedule,
+        queue,
+        transform_kind,
+        (in_wg, out_wg),
+        (1, 1),
+        wait_for=events,
+        dfs_leaf_scales=dfs_leaf_scales_dev,
+        w_raw_order=w_raw_order_dev,
+        out_weights_2d=out_flat.reshape(n_leaves_val, n_q_val),
+    )
+    attach_event(out_flat, evt)
+    return out_flat, evt
+
+
 # }}}
 
 
@@ -2528,6 +2749,15 @@ __all__ = [
     "box_dmk_sog_sweep_mid_kernel",
     "box_dmk_sog_sweep_schedule",
     "contract_axis",
+    "dmk_fill_contiguous_leaf_weights",
+    "dmk_fill_contiguous_leaf_weights_kernel",
+    "dmk_fill_contiguous_leaf_weights_schedule",
+    "dmk_fill_uniform_leaf_gather",
+    "dmk_fill_uniform_leaf_gather_kernel",
+    "dmk_fill_uniform_leaf_gather_schedule",
+    "dmk_verify_uniform_leaf_axis",
+    "dmk_verify_uniform_leaf_axis_kernel",
+    "dmk_verify_uniform_leaf_axis_schedule",
     "gather_boxes",
     "gather_leaf_particles",
     "pw_axis_shift_kernel",

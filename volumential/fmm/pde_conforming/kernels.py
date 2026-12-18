@@ -16,6 +16,10 @@ with statically checked CPU and GPU OpenCL schedules:
 - ``pde_compressed_list1_local_gpu``: cooperative ``__local``-staged GPU List 1
   kernel that loads each neighbor's source modes once per work-group and
   streams coalesced ``T_cases_T[case, m, h]`` tiles across warps.
+- ``pde_compressed_list1_gpu_tiled``: register-tiled shared-stencil GPU List 1
+  kernel for large 3D harmonic bases (unbounded ``n_src`` and ``n_tgt``) with
+  unit-stride coalesced ``T_cases_T[case, m, h]`` loads and zero ``__local``
+  or barrier overhead.
 - ``pde_compressed_list1_add_disp``: rank-1 2D Laplace displacement sum.
 - ``pde_direct_add_l2p`` and ``pde_gather_scale_slice``: zero-copy strided
   local-expansion prefix accumulation and tail gathering.
@@ -305,6 +309,35 @@ def pde_compressed_list1_local_gpu(
 
 
 @kernel
+def pde_compressed_list1_gpu_tiled(
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    pair_sbox: Arr[Fin[n_g], Fin[n_p], Fin[tile_b], Fin[n_active_boxes]],
+    pair_case_idx: Arr[Fin[n_p], Fin[n_cases]],
+    pair_scale: Arr[Fin[n_g], Fin[n_p], Fin[tile_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+):
+    """GPU register-tiled shared-stencil List 1 kernel with coalesced ``T_cases_T``."""
+    for g in tbox_idx.dom:
+        for h in u_H.dom[0]:
+            y = scratch(tbox_idx.dom[g], dtype=T_val)
+            for bi0 in tbox_idx.dom[g]:
+                y[bi0] = 0.0
+            for p in pair_case_idx.dom:
+                for m in src_l2.dom[0]:
+                    t_val = T_cases_T[pair_case_idx[p], m, h]
+                    for bi in tbox_idx.dom[g]:
+                        y[bi] += (
+                            pair_scale[g, p, bi] * src_l2[pair_sbox[g, p, bi], m]
+                        ) * t_val
+            for bi_out in tbox_idx.dom[g]:
+                u_H[tbox_idx[g, bi_out], h] = y[bi_out]
+
+
+@kernel
 def pde_compressed_list1_add_disp(
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
     box_disp_mass: Arr[Fin[n_active_boxes], T_val],
@@ -497,6 +530,31 @@ def pde_compressed_list1_local_gpu_schedule(
 
 
 @lru_cache(maxsize=32)
+def pde_compressed_list1_gpu_tiled_schedule(
+    tile_b: int = 8, wg_size: int = 64
+) -> Schedule:
+    """Build a checked GPU register-tiled OpenCL schedule for ``pde_compressed_list1_gpu_tiled``."""
+    tb = int(tile_b)
+    wg = int(wg_size)
+    if tb < 1 or wg < 1:
+        raise ValueError(
+            f"tile_b and wg_size must be >= 1, got {tile_b!r}, {wg_size!r}"
+        )
+    k = pde_compressed_list1_gpu_tiled.specialize(tile_b=tb)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.y, "private")
+        .split(k.h, wg)
+        .on_groups(k.g, axis=0)
+        .on_groups(k.h.outer, axis=1)
+        .on_items(k.h.inner, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.bi)
+        .unroll(k.bi_out)
+    )
+
+
+@lru_cache(maxsize=32)
 def pde_compressed_list1_add_disp_schedule(
     transform_kind: str = "auto", wg_size: int = 1
 ) -> Schedule:
@@ -623,6 +681,20 @@ def _choose_local_list1_params(
     if (src_cap + tgt_cap) * int(itemsize) > local_mem // 2:
         return None
     return src_cap, tgt_cap, wg
+
+
+def _choose_gpu_tiled_list1_wg(queue: cl.CommandQueue, n_tgt: int) -> int:
+    """Choose portable 1D work-group size along ``h`` for ``pde_compressed_list1_gpu_tiled``."""
+    dev = queue.device
+    max_wg = int(dev.max_work_group_size)
+    wi_sizes = getattr(dev, "max_work_item_sizes", None)
+    if wi_sizes:
+        max_wg = min(max_wg, int(wi_sizes[0]))
+    if max_wg < 1:
+        return 1
+    max_wg_pow2 = 1 << (max_wg.bit_length() - 1)
+    target_wg = 64 if int(n_tgt) >= 64 else 32
+    return max(min(target_wg, max_wg_pow2), 1)
 
 
 def build_pde_list1_gpu_plan(
@@ -1228,6 +1300,90 @@ def run_compressed_list1_csr(
                         used_local = False
                     else:
                         raise
+        if (
+            not used_local
+            and cpu_plan is not None
+            and cpu_plan.buckets
+            and (not cpu_plan.has_empty_boxes or u_H_dev.flags.c_contiguous)
+        ):
+            tiled_wg = _choose_gpu_tiled_list1_wg(queue, int(u_H_dev.shape[1]))
+            try:
+                cur_wait = wait_for
+                if cpu_plan.has_empty_boxes:
+                    evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
+                    cur_wait = [evt]
+                sched = pde_compressed_list1_gpu_tiled_schedule(
+                    cpu_plan.tile_b, tiled_wg
+                )
+                for bucket in cpu_plan.buckets:
+                    evt = sched.launch(
+                        queue,
+                        wait_for=cur_wait,
+                        checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
+                        auto_events=True,
+                        src_l2=src_l2_dev,
+                        T_cases_T=T_cases_T_dev,
+                        tbox_idx=bucket.tbox_idx_dev,
+                        pair_sbox=bucket.pair_sbox_dev,
+                        pair_case_idx=bucket.pair_case_idx_dev,
+                        pair_scale=bucket.pair_scale_dev,
+                        u_H=u_H_dev,
+                    )
+                    cur_wait = [evt]
+                if cpu_plan.rem_tbox_idx_dev is not None:
+                    assert cpu_plan.rem_csr_starts_dev is not None
+                    assert cpu_plan.rem_pair_sbox_dev is not None
+                    assert cpu_plan.rem_pair_case_idx_dev is not None
+                    assert cpu_plan.rem_pair_scale_dev is not None
+                    n_rem = int(cpu_plan.rem_tbox_idx_dev.size)
+                    u_rem = cla.empty(
+                        queue, (n_rem, int(u_H_dev.shape[1])), dtype=u_H_dev.dtype
+                    )
+                    rem_in_wg, rem_out_wg = choose_gpu_2d_wg(
+                        queue, wg, int(u_H_dev.shape[1]), n_rem
+                    )
+                    evt = pde_compressed_list1_csr_schedule(
+                        "gpu", rem_in_wg, rem_out_wg
+                    ).launch(
+                        queue,
+                        wait_for=cur_wait,
+                        checking_once=("pair_sbox", "pair_case_idx", "pair_scale"),
+                        auto_events=True,
+                        src_l2=src_l2_dev,
+                        T_cases_T=T_cases_T_dev,
+                        pair_sbox=Rows(
+                            cpu_plan.rem_pair_sbox_dev,
+                            offsets=cpu_plan.rem_csr_starts_dev,
+                        ),
+                        pair_case_idx=Rows(
+                            cpu_plan.rem_pair_case_idx_dev,
+                            offsets=cpu_plan.rem_csr_starts_dev,
+                        ),
+                        pair_scale=Rows(
+                            cpu_plan.rem_pair_scale_dev,
+                            offsets=cpu_plan.rem_csr_starts_dev,
+                        ),
+                        u_H=u_rem,
+                    )
+                    _, evt = scatter_boxes(
+                        queue,
+                        u_rem,
+                        cpu_plan.rem_tbox_idx_dev,
+                        u_H_dev,
+                        accumulate=False,
+                        transform="gpu",
+                        wait_for=[evt],
+                    )
+                assert evt is not None
+                used_local = True
+            except cl.LogicError as exc:
+                if exc.code in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
+                    used_local = False
+                else:
+                    raise
         if not used_local:
             in_wg, out_wg = choose_gpu_2d_wg(
                 queue, wg, int(u_H_dev.shape[1]), int(u_H_dev.shape[0])
@@ -1364,6 +1520,8 @@ __all__ = [
     "pde_compressed_list1_cpu_tiled_schedule",
     "pde_compressed_list1_csr",
     "pde_compressed_list1_csr_schedule",
+    "pde_compressed_list1_gpu_tiled",
+    "pde_compressed_list1_gpu_tiled_schedule",
     "pde_compressed_list1_local_gpu",
     "pde_compressed_list1_local_gpu_schedule",
     "pde_direct_add_l2p",

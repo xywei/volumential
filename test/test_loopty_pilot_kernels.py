@@ -435,7 +435,7 @@ def test_list1_canon_csr_gpu_count_free_ragged_matches_native(
     starts = np.array([0, 2, 2, 5, 7], dtype=np.int32)
     n_pairs = int(starts[-1])
 
-    canon_mats_T = _random_array(rng, (n_mats, n_q, n_q), mat_dtype)
+    canon_mats = _random_array(rng, (n_mats, n_q, n_q), mat_dtype)
     mode_coefs = _random_array(rng, (n_pts,), coef_dtype)
     init_res = _random_array(rng, (n_pts,), res_dtype)
 
@@ -454,7 +454,7 @@ def test_list1_canon_csr_gpu_count_free_ragged_matches_native(
     )
     res_native = init_res.copy()
     spec(
-        canon_mats_T=canon_mats_T,
+        canon_mats=canon_mats,
         mode_coefs=mode_coefs,
         result=res_native,
         case_inv_perm=case_inv,
@@ -482,7 +482,7 @@ def test_list1_canon_csr_gpu_count_free_ragged_matches_native(
     starts_d = cla.to_device(queue, starts)
     compiled(
         queue=queue,
-        canon_mats_T=cla.to_device(queue, canon_mats_T),
+        canon_mats=cla.to_device(queue, canon_mats),
         mode_coefs=mc_view,
         result=res_view,
         case_inv_perm=cla.to_device(queue, case_inv),
@@ -519,7 +519,7 @@ def test_list1_canon_csr_zero_pairs(transform_kind: str, accumulate: bool) -> No
 
     compiled(
         queue=queue,
-        canon_mats_T=cla.to_device(queue, np.ones((n_mats, n_q, n_q))),
+        canon_mats=cla.to_device(queue, np.ones((n_mats, n_q, n_q))),
         mode_coefs=cla.to_device(queue, np.ones(n_pts)),
         result=res_d,
         case_inv_perm=cla.to_device(

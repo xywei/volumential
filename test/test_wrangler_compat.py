@@ -324,7 +324,8 @@ def test_nearfield_payload_cache_boundary_and_vram_hygiene(ctx_factory):
 
     assert wr.NearFieldPayloadCacheMixin is fmm_base.NearFieldPayloadCacheMixin
     assert not hasattr(tables_pkg, "NearFieldPayloadCacheMixin")
-    assert "canon_mats_dev" not in GroupedOrbitDeviceData.__dataclass_fields__
+    assert "canon_mats_dev" in GroupedOrbitDeviceData.__dataclass_fields__
+    assert "canon_mats_T_dev" in GroupedOrbitDeviceData.__dataclass_fields__
 
     ctx = ctx_factory()
     queue = cl.CommandQueue(ctx)
@@ -339,8 +340,13 @@ def test_nearfield_payload_cache_boundary_and_vram_hygiene(ctx_factory):
     assert not any(k.endswith("_dev") for k in payload)
     assert not any(isinstance(v, cla.Array) for v in payload.values())
 
-    # Uploading canonical-orbit matrices only allocates the single transposed copy.
+    # Uploading canonical-orbit matrices allocates ONLY the single layout
+    # optimal for the target device (never both canon_mats_dev and canon_mats_T_dev).
     orbit_data = payload["get_grouped_orbit_matrices"]()
-    orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
-    assert not hasattr(orbit_dev, "canon_mats_dev")
-    assert isinstance(orbit_dev.canon_mats_T_dev, cla.Array)
+    orbit_cpu = upload_grouped_orbit_matrices(queue, orbit_data, transform="cpu")
+    assert orbit_cpu.canon_mats_dev is None
+    assert isinstance(orbit_cpu.canon_mats_T_dev, cla.Array)
+
+    orbit_gpu = upload_grouped_orbit_matrices(queue, orbit_data, transform="gpu")
+    assert orbit_gpu.canon_mats_T_dev is None
+    assert isinstance(orbit_gpu.canon_mats_dev, cla.Array)

@@ -76,6 +76,7 @@ from volumential.dmk.ops import (
     box_dmk_csr_sog,
     box_dmk_directional_sog,
     box_dmk_sog_self,
+    dmk_fill_contiguous_leaf_weights,
     split_neighbor_sentinels,
 )
 from volumential.dmk.solver import (
@@ -882,16 +883,17 @@ class BoxDMKLocalEvaluator:
         ]
         self._tail_gammas_dev = tuple(tail_gammas_dev)
 
-        # Precompute tree-order inverse canonical Gauss-Legendre weights so the
-        # fused gather kernel converts weighted_charges_dev = w * f consistently
-        # to the effective nodal density used by the smooth pass.
+        # Store compact 1D/per-leaf factors so inverse tree-order canonical GL
+        # weights are built lazily on device only if a caller supplies custom
+        # q_weights (avoids an 8.6 GiB host allocation at 1B DOFs).
         _, w_1d = leggauss(self.q_order)
         w_nd = w_1d
         for _ in range(self.dim - 1):
             w_nd = np.multiply.outer(w_nd, w_1d)
-        self._inv_gl_weights_leaf_host = (
-            1.0 / (((0.5 * leaf_extents) ** self.dim)[:, None] * w_nd.ravel()[None, :])
+        self._inv_leaf_vol_scales_host = (
+            1.0 / ((0.5 * leaf_extents) ** self.dim)
         ).astype(real_dtype)
+        self._inv_w_nd_flat_host = (1.0 / w_nd.ravel()).astype(real_dtype)
         self._inv_gl_weights_tree_dev: cla.Array | None = None
         self._inv_gl_weights_tree_owner_id: int | None = None
 
@@ -905,11 +907,35 @@ class BoxDMKLocalEvaluator:
             and self._inv_gl_weights_tree_owner_id == owner_id
         ):
             return self._inv_gl_weights_tree_dev
-        inv_w_tree = np.zeros(solver.n_pts, dtype=self.real_dtype)
-        inv_w_tree[solver.leaf_gather_idx_host] = self._inv_gl_weights_leaf_host
-        self._inv_gl_weights_tree_dev = cla.to_device(
-            queue, np.ascontiguousarray(inv_w_tree)
-        )
+        uniform_meta = getattr(solver, "_uniform_leaf_meta", None)
+        if uniform_meta is not None:
+            _, inv_perm0, leaf_blocks, _ = uniform_meta
+            dfs_inv_scales = np.empty(self.n_leaves, dtype=self.real_dtype)
+            dfs_inv_scales[leaf_blocks] = self._inv_leaf_vol_scales_host
+            inv_w_raw = np.ascontiguousarray(
+                self._inv_w_nd_flat_host[inv_perm0], dtype=self.real_dtype
+            )
+            tf = (
+                getattr(solver, "_active_transform", solver.transform)
+                if self.transform == "auto"
+                else self.transform
+            )
+            inv_w_dev, _ = dmk_fill_contiguous_leaf_weights(
+                queue,
+                cla.to_device(queue, dfs_inv_scales),
+                cla.to_device(queue, inv_w_raw),
+                transform=tf,
+            )
+            self._inv_gl_weights_tree_dev = inv_w_dev
+        else:
+            inv_w_tree = np.zeros(solver.n_pts, dtype=self.real_dtype)
+            inv_w_tree[solver.leaf_gather_idx_host] = (
+                self._inv_leaf_vol_scales_host[:, None]
+                * self._inv_w_nd_flat_host[None, :]
+            )
+            self._inv_gl_weights_tree_dev = cla.to_device(
+                queue, np.ascontiguousarray(inv_w_tree)
+            )
         self._inv_gl_weights_tree_owner_id = owner_id
         return self._inv_gl_weights_tree_dev
 
