@@ -37,6 +37,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 import pyopencl as cl
@@ -836,13 +837,15 @@ def pde_unpad_tgt_modes_schedule(
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def pde_compressed_list1_gpu_gemm_schedule(
     reg_b_val: int = 4,
     wg_y_val: int = 16,
     reg_h_val: int = 2,
     wg_x_val: int = 16,
     tile_m_val: int = 16,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
 ) -> Schedule:
     """Build a checked 2D ``__local`` K-tiled GEMM schedule for ``pde_compressed_list1_gpu_gemm``."""
     rb = int(reg_b_val)
@@ -860,9 +863,16 @@ def pde_compressed_list1_gpu_gemm_schedule(
             f"tile_m must equal wg_x and wg_y for 1-to-1 cooperative loads, got "
             f"tile_m={tm}, wg_x={wx}, wg_y={wy}"
         )
-    k = pde_compressed_list1_gpu_gemm.specialize(
-        reg_b=rb, wg_y=wy, reg_h=rh, wg_x=wx, tile_m=tm
-    )
+    spec_kwargs: dict[str, Any] = {
+        "reg_b": rb,
+        "wg_y": wy,
+        "reg_h": rh,
+        "wg_x": wx,
+        "tile_m": tm,
+    }
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_compressed_list1_gpu_gemm.specialize(**spec_kwargs)
     return (
         Schedule(k, target="opencl")
         .set_memory(k.y_loc, "local")
@@ -1933,11 +1943,13 @@ def run_compressed_list1_csr(
                     )
                     cur_wait = [evt]
                     src_pad_dev = src_pad_2d.reshape(n_act_v, gp.n_m_tiles, gp.tile_m)
-                sched = specialize_schedule(
-                    pde_compressed_list1_gpu_gemm_schedule(
-                        gp.reg_b, gp.wg_y, gp.reg_h, gp.wg_x, gp.tile_m
-                    ),
-                    ("T_val", val_dt),
+                sched = pde_compressed_list1_gpu_gemm_schedule(
+                    gp.reg_b,
+                    gp.wg_y,
+                    gp.reg_h,
+                    gp.wg_x,
+                    gp.tile_m,
+                    val_dtype=val_dt,
                 )
                 for bucket in tp.buckets:
                     evt = sched.launch(
