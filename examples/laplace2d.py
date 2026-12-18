@@ -3,7 +3,8 @@
 
 Evaluates the free-space Laplace volume potential for the manufactured source
 ``f = -Laplacian(u)`` with ``u(x) = exp(-alpha |x|^2)`` using
-:class:`~volumential.VolumePotentialSource` and :func:`~volumential.V`.
+:class:`~volumential.VolumePotentialSource` and
+:meth:`~volumential.VolumePotentialSource.evaluate`.
 Because ``exp(-40)`` is near machine precision at the box boundary for
 ``alpha = 160``, the truncated box integral matches the whole-space solution
 ``u`` to discretization and FMM accuracy.
@@ -21,18 +22,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-from arraycontext import flatten
 
 import pytential
-from pytential import bind, sym
 from sumpy.kernel import LaplaceKernel
 
-from volumential import (
-    DuffyBuildConfig,
-    V,
-    VolumePotentialSource,
-    create_array_context,
-)
+from volumential import VolumePotentialSource, create_array_context
 from volumential.kernels.gaussian import (
     GaussianComponent,
     GaussianMixture,
@@ -235,12 +229,6 @@ def main() -> None:
         if smoke_mode
         else "nft_laplace2d_unit.sqlite"
     )
-    build_config = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast",
-        regular_quad_order=8 if smoke_mode else 50,
-        radial_quad_order=21 if smoke_mode else 100,
-    )
-
     actx = create_array_context()
     vol_src = VolumePotentialSource.from_box(
         actx,
@@ -249,7 +237,6 @@ def main() -> None:
         bbox=(domain, domain),
         fmm_order=m_order,
         table_cache_path=table_filename,
-        build_config=build_config,
     )
 
     mixture = GaussianMixture(
@@ -258,28 +245,22 @@ def main() -> None:
             GaussianComponent(amplitude=1.0, center=(0.0, 0.0), alpha=alpha),
         ),
     )
-    nodes = vol_src.density_discr.nodes()
-    x_host = actx.to_numpy(flatten(nodes[0], actx))
-    y_host = actx.to_numpy(flatten(nodes[1], actx))
+    x_host, y_host = vol_src.nodes_numpy()
     points = np.vstack([x_host, y_host])
 
     f_host = -evaluate_gaussian_laplacian_power(mixture, points, order=1)
     u_ref_host = evaluate_gaussian_mixture(mixture, points)
 
-    shape = nodes[0][0].shape
-    dof_cls = type(nodes[0])
-    f_dof = dof_cls(actx, (actx.from_numpy(f_host.reshape(shape)),))
-    u_ref_dof = dof_cls(actx, (actx.from_numpy(u_ref_host.reshape(shape)),))
-
-    op = bind(vol_src, V(LaplaceKernel(2), sym.var("f")))
+    f_dof = vol_src.dof_from_numpy(f_host)
+    u_ref_dof = vol_src.dof_from_numpy(u_ref_host)
 
     actx.queue.finish()
     t0 = time.perf_counter()
-    u_dof = op(actx, f=f_dof)
+    u_dof = vol_src.evaluate(LaplaceKernel(2), f_dof)
     actx.queue.finish()
     elapsed = time.perf_counter() - t0
 
-    u_host = actx.to_numpy(flatten(u_dof, actx))
+    u_host = vol_src.to_numpy(u_dof)
     max_err = float(np.max(np.abs(u_host - u_ref_host)))
     rel_l2 = float(
         actx.to_numpy(

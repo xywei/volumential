@@ -39,6 +39,8 @@ logger = logging.getLogger("NearFieldInteractionTableManager")
 
 _TABLE_BUILD_METHOD = "DuffyRadial"
 _ACCEPTED_BUILD_METHODS = (_TABLE_BUILD_METHOD, EXTERNAL_TABLE_BUILD_METHOD)
+_VALID_BUILDERS = ("auto", "identity", "duffy")
+_IDENTITY_BENIGN_TABLE_KWARGS = frozenset({"progress_bar", "queue", "cl_ctx", "verbose"})
 TABLE_CACHE_SCHEMA_VERSION = "5.0"
 
 _PAYLOAD_OWNED_ATTRIBUTES = frozenset({
@@ -180,6 +182,15 @@ class UnverifiedBuildRoutingError(RuntimeError):
 
 
 # {{{ serialization and checksums
+
+
+def _validate_builder(builder):
+    """Validate and return the table-builder routing mode."""
+    if builder not in _VALID_BUILDERS:
+        raise ValueError(
+            f"Unknown builder {builder!r}; expected one of {_VALID_BUILDERS}"
+        )
+    return builder
 
 
 def _sqlite_uri(filename, mode):
@@ -1003,6 +1014,70 @@ class NearFieldInteractionTableManager:
 
     # {{{ public cache interface
 
+    def _should_use_identity_builder(self, req, builder, kwargs):
+        """Return ``True`` if *req* should build via :mod:`volumential.tables.identity`."""
+        from volumential.tables.identity import (
+            SUPPORTED_IDENTITY_KERNELS,
+            IdentityBuildConfig,
+        )
+
+        builder = _validate_builder(builder)
+        has_duffy_cfg = (
+            kwargs.get("build_config") is not None
+            or kwargs.get("duffy_config") is not None
+        )
+        identity_cfg = kwargs.get("identity_config")
+        if builder == "duffy":
+            if identity_cfg is not None:
+                raise TypeError("identity_config cannot be used with builder='duffy'")
+            return False
+
+        table_dtype = self._resolve_table_dtype(kwargs)
+        dtype_ok = bool(np.can_cast(np.float64, table_dtype, casting="safe"))
+        supported = (req.dim, req.kernel_type) in SUPPORTED_IDENTITY_KERNELS
+        max_q = (
+            IdentityBuildConfig().max_q_order
+            if identity_cfg is None
+            else identity_cfg.max_q_order
+        )
+
+        if builder == "identity":
+            if has_duffy_cfg:
+                raise ValueError("cannot combine builder='identity' with build_config")
+            if not supported:
+                supported_str = ", ".join(
+                    f"({d}, {k!r})" for d, k in SUPPORTED_IDENTITY_KERNELS
+                )
+                raise NotImplementedError(
+                    f"builder='identity' does not support dim={req.dim!r}, "
+                    f"kernel_type={req.kernel_type!r}; supported: {supported_str}"
+                )
+            if not dtype_ok:
+                raise ValueError(
+                    f"builder='identity' produces float64 tables, which cannot be "
+                    f"safely cast to {table_dtype!r}"
+                )
+            return True
+
+        # builder == "auto"
+        if not supported or has_duffy_cfg or not dtype_ok or req.q_order > max_q:
+            return False
+        if (
+            "sumpy_knl" in kwargs
+            or kwargs.get("kernel_extra_kwargs") is not None
+            or kwargs.get("symmetry_source_direction") is not None
+        ):
+            return False
+        if set(kwargs) - {"dtype", "identity_config"}:
+            return False
+        for k, v in self.table_extra_kwargs.items():
+            if k in _IDENTITY_BENIGN_TABLE_KWARGS:
+                continue
+            if k == "use_symmetry" and bool(v):
+                continue
+            return False
+        return True
+
     def get_table(
         self,
         dim,
@@ -1011,23 +1086,40 @@ class NearFieldInteractionTableManager:
         source_box_level=0,
         force_recompute=False,
         queue=None,
+        builder="auto",
         **kwargs,
     ):
         """Fetch a cached near-field table or build and cache it on demand.
+
+        Parameters
+        ----------
+        builder:
+            Table builder routing policy: ``"auto"`` (default), ``"identity"``,
+            or ``"duffy"``.  Under ``"auto"``, supported homogeneous kernels
+            (2D/3D ``"Laplace"`` and ``"Biharmonic"``, plus 2D ``"Laplace-Dx"``
+            / ``"Laplace-Dy"``) build via the OpenCL-free
+            :mod:`volumential.tables.identity` builder whenever no custom
+            ``build_config`` or Duffy-specific override is supplied.
 
         :returns: ``(table, is_recomputed)`` where *is_recomputed* is ``True``
             when the table was freshly built.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.get_table_from_request(
-            req, force_recompute=force_recompute, queue=queue, **kwargs
+            req, force_recompute=force_recompute, queue=queue, builder=builder, **kwargs
         )
 
     def get_table_from_request(
-        self, table_request, force_recompute=False, queue=None, **kwargs
+        self,
+        table_request,
+        force_recompute=False,
+        queue=None,
+        builder="auto",
+        **kwargs,
     ):
         """Fetch or build the table identified by *table_request*."""
         t0 = time.perf_counter()
+        builder = _validate_builder(builder)
         request_kwargs = dict(kwargs)
         req = self._coerce_table_request(table_request)
         is_recomputed = False
@@ -1035,13 +1127,20 @@ class NearFieldInteractionTableManager:
         record_exists = self._record_exists(req)
         if record_exists and not force_recompute:
             try:
-                table = self._load_saved_table_for_request(req, **request_kwargs)
+                table = self._load_saved_table_for_request(
+                    req, builder=builder, **request_kwargs
+                )
             except KeyError as exc:
                 if self._read_only:
                     raise RuntimeError("Cached table data is unavailable in read-only mode.") from exc
                 is_recomputed = True
+                kw = (
+                    request_kwargs
+                    if builder == "identity"
+                    else self._kwargs_with_cached_build_config(req, request_kwargs)
+                )
                 table = self._compute_and_update_table_for_request(
-                    req, queue=queue, **self._kwargs_with_cached_build_config(req, request_kwargs)
+                    req, queue=queue, builder=builder, **kw
                 )
         else:
             if self._read_only:
@@ -1052,8 +1151,14 @@ class NearFieldInteractionTableManager:
                 )
                 raise RuntimeError(msg)
             is_recomputed = True
-            kw = self._kwargs_with_cached_build_config(req, request_kwargs) if record_exists else request_kwargs
-            table = self._compute_and_update_table_for_request(req, queue=queue, **kw)
+            kw = (
+                self._kwargs_with_cached_build_config(req, request_kwargs)
+                if (record_exists and builder != "identity")
+                else request_kwargs
+            )
+            table = self._compute_and_update_table_for_request(
+                req, queue=queue, builder=builder, **kw
+            )
 
         self.last_get_table_timings = {
             "total_s": time.perf_counter() - t0,
@@ -1077,16 +1182,24 @@ class NearFieldInteractionTableManager:
         )
 
     def compute_and_update_table(
-        self, dim, kernel_type, q_order, source_box_level=0, cl_ctx=None, queue=None, **kwargs
+        self,
+        dim,
+        kernel_type,
+        q_order,
+        source_box_level=0,
+        cl_ctx=None,
+        queue=None,
+        builder="auto",
+        **kwargs,
     ):
         """Build a near-field table and store it in the SQLite cache."""
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.compute_and_update_table_for_request(
-            req, cl_ctx=cl_ctx, queue=queue, **kwargs
+            req, cl_ctx=cl_ctx, queue=queue, builder=builder, **kwargs
         )
 
     def compute_and_update_table_for_request(
-        self, table_request, cl_ctx=None, queue=None, **kwargs
+        self, table_request, cl_ctx=None, queue=None, builder="auto", **kwargs
     ):
         """Build and cache the table identified by *table_request*."""
         request_kwargs = dict(kwargs)
@@ -1094,6 +1207,7 @@ class NearFieldInteractionTableManager:
             self._coerce_table_request(table_request),
             cl_ctx=cl_ctx,
             queue=queue,
+            builder=builder,
             **request_kwargs,
         )
 
@@ -1101,8 +1215,9 @@ class NearFieldInteractionTableManager:
 
     # {{{ load, build, and external registration internals
 
-    def _load_saved_table_for_request(self, req, **kwargs):
+    def _load_saved_table_for_request(self, req, builder="auto", **kwargs):
         t_start = time.perf_counter()
+        builder = _validate_builder(builder)
         record, loaded_kwargs = self._load_record_with_kwargs(req)
         t_fetch = time.perf_counter()
         if record is None:
@@ -1117,6 +1232,10 @@ class NearFieldInteractionTableManager:
             and stored_build_method not in _ACCEPTED_BUILD_METHODS
         ):
             raise KeyError(f"unsupported cached build_method {stored_build_method!r}")
+        if builder == "identity" and loaded_kwargs.get("provenance_method") != "identity":
+            raise KeyError("cached table was not built with identity builder")
+        if builder == "duffy" and stored_build_method != _TABLE_BUILD_METHOD:
+            raise KeyError("cached table was not built with duffy builder")
 
         kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
         payload_blob = record["payload"]
@@ -1350,7 +1469,53 @@ class NearFieldInteractionTableManager:
         cmin, cmax = min(comps), max(comps)
         return int(cmax - cmin + 1), int(-cmin)
 
-    def _compute_and_update_table_for_request(self, req, cl_ctx=None, queue=None, **kwargs):
+    def _compute_and_update_table_for_request(
+        self, req, cl_ctx=None, queue=None, builder="auto", **kwargs
+    ):
+        if self._should_use_identity_builder(req, builder, kwargs):
+            from volumential.tables.identity import build_identity_table
+
+            identity_cfg = kwargs.get("identity_config")
+            table_dtype = self._resolve_table_dtype(kwargs)
+            t_build_start = time.perf_counter()
+            table, certificate = build_identity_table(
+                req.dim,
+                req.kernel_type,
+                req.q_order,
+                source_box_level=req.source_box_level,
+                root_extent=float(self.root_extent),
+                config=identity_cfg,
+            )
+            t_build_end = time.perf_counter()
+            base, shift = self._case_encoding_params(table)
+            table.case_encoding_base = base
+            table.case_encoding_shift = shift
+
+            t_reg_start = time.perf_counter()
+            self.register_external_table(
+                req.dim,
+                req.kernel_type,
+                req.q_order,
+                table,
+                source_box_level=req.source_box_level,
+                provenance=certificate.as_provenance(),
+                dtype=table_dtype,
+            )
+            t_reg_end = time.perf_counter()
+            if np.dtype(table.dtype) != np.dtype(table_dtype):
+                table = self._load_saved_table_for_request(req, dtype=table_dtype)
+            self.last_compute_timings = {
+                "table_build_s": t_build_end - t_build_start,
+                "payload_serialize_s": 0.0,
+                "db_write_commit_s": t_reg_end - t_reg_start,
+                "total_s": t_reg_end - t_build_start,
+                "payload_bytes": int(
+                    (self.last_register_timings or {}).get("payload_bytes", 0)
+                ),
+                "builder": "identity",
+            }
+            return table
+
         kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=True)
         table_dtype = self._resolve_table_dtype(kwargs)
         table_init_kwargs = dict(self.table_extra_kwargs)
@@ -1406,6 +1571,7 @@ class NearFieldInteractionTableManager:
             "db_write_commit_s": t_write_end - t_write_start,
             "total_s": t_write_end - t_build_start,
             "payload_bytes": len(payload_blob),
+            "builder": "duffy",
         }
         table.source_box_level = req.source_box_level
         table.kernel_type_cached = kernel_bundle.kernel_scale_type

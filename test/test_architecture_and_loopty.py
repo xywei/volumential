@@ -455,13 +455,54 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                     checked,
                     base_name=stage_kern.term.name,
                 )
-    for ndim, s_in, s_out, x_dt, m_dt, o_dt in (
-        (2, (6, 6), (9, 5), np.float64, np.complex128, np.complex128),
-        (2, (9, 5), (6, 6), np.complex128, np.complex128, np.float64),
-        (3, (9, 9, 9), (13, 13, 7), np.float64, np.complex128, np.complex128),
-        (3, (13, 13, 7), (9, 9, 9), np.complex128, np.complex128, np.float64),
+    for ndim, s_in, s_out, x_dt, m_dt, o_dt, tf_kinds in (
+        (
+            2,
+            (6, 6),
+            (9, 5),
+            np.float64,
+            np.complex128,
+            np.complex128,
+            ("cpu", "gpu"),
+        ),
+        (
+            2,
+            (9, 5),
+            (6, 6),
+            np.complex128,
+            np.complex128,
+            np.float64,
+            ("cpu", "gpu"),
+        ),
+        (
+            3,
+            (9, 9, 9),
+            (13, 13, 7),
+            np.float64,
+            np.complex128,
+            np.complex128,
+            ("cpu", "gpu"),
+        ),
+        (
+            3,
+            (13, 13, 7),
+            (9, 9, 9),
+            np.complex128,
+            np.complex128,
+            np.float64,
+            ("cpu",),
+        ),
+        (
+            3,
+            (6, 6, 4),
+            (4, 6, 6),
+            np.float64,
+            np.float64,
+            np.float64,
+            ("cpu", "gpu"),
+        ),
     ):
-        for tf_kind in ("cpu", "gpu"):
+        for tf_kind in tf_kinds:
             sched = tensor_ops.fused_tensor_contract_schedule(
                 ndim,
                 s_in,

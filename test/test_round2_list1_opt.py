@@ -124,14 +124,19 @@ def test_list1_canon_local_gpu_codegen_and_obligations() -> None:
 
 def test_portable_device_limit_selection_and_fallback() -> None:
     """Portable ``__local`` selectors respect GPU local memory and WG limits."""
-    # Standard modern GPU (48 KiB local, 1024 max WG)
+    # Standard modern GPU (48 KiB local, 1024 max WG):
+    # Cooperative __local staging is selected only for n_src <= 144 and n_tgt <= 64
+    # (2D q <= 12 & 3D q <= 4); larger 3D stencils route to flat CSR (None).
     q_gpu = SimpleNamespace(
         device=SimpleNamespace(local_mem_size=49152, max_work_group_size=1024)
     )
-    assert _choose_local_list1_params(q_gpu, 216, 144, 8) == (256, 256, 64)
     assert _choose_local_list1_params(q_gpu, 16, 20, 8) == (64, 64, 32)
     assert _choose_local_list1_params(q_gpu, 45, 38, 8) == (64, 64, 32)
-    assert _choose_local_list1_params(q_gpu, 400, 256, 8) == (512, 256, 128)
+    assert _choose_local_list1_params(q_gpu, 144, 64, 8) == (256, 64, 32)
+    assert _choose_local_list1_params(q_gpu, 145, 64, 8) is None
+    assert _choose_local_list1_params(q_gpu, 144, 65, 8) is None
+    assert _choose_local_list1_params(q_gpu, 216, 144, 8) is None
+    assert _choose_local_list1_params(q_gpu, 400, 256, 8) is None
     assert _choose_list1_local_params(q_gpu, 512, 8) == (512, 128)
     assert _choose_list1_local_params(q_gpu, 64, 8) == (64, 64)
 
@@ -139,10 +144,16 @@ def test_portable_device_limit_selection_and_fallback() -> None:
     q_small = SimpleNamespace(
         device=SimpleNamespace(local_mem_size=16384, max_work_group_size=64)
     )
-    assert _choose_local_list1_params(q_small, 216, 144, 8) == (256, 256, 64)
-    assert _choose_local_list1_params(q_small, 2000, 500, 8) is None
+    assert _choose_local_list1_params(q_small, 144, 64, 8) == (256, 64, 32)
+    assert _choose_local_list1_params(q_small, 216, 144, 8) is None
     assert _choose_list1_local_params(q_small, 1000, 8) is None
     assert _choose_list1_local_params(q_small, 256, 8) == (256, 64)
+
+    # Tiny local memory (< (256 + 64) * 8 * 2 = 5120 bytes) falls back cleanly
+    q_tiny = SimpleNamespace(
+        device=SimpleNamespace(local_mem_size=4096, max_work_group_size=64)
+    )
+    assert _choose_local_list1_params(q_tiny, 144, 64, 8) is None
 
     # Per-axis limit smaller than max_work_group_size must cap axis-0 lanes
     q_axis = SimpleNamespace(

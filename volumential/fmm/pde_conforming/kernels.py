@@ -579,7 +579,16 @@ def _choose_local_list1_params(
     n_tgt: int,
     itemsize: int,
 ) -> tuple[int, int, int] | None:
-    """Choose portable ``(n_src_cap, n_tgt_cap, wg_size)`` respecting device limits."""
+    """Choose portable ``(n_src_cap, n_tgt_cap, wg_size)`` respecting device limits.
+
+    Cooperative 1-WG-per-box ``__local`` staging is selected only when
+    ``n_src <= 144`` and ``n_tgt <= 64`` (covering 2D ``q <= 12`` and 3D
+    ``q <= 4`` where it delivers 1.15x-1.62x speedups).  Larger 3D stencils
+    route to the flat per-(box, target) ``pde_compressed_list1_csr`` kernel to
+    preserve GPU SM occupancy.
+    """
+    if int(n_src) > 144 or int(n_tgt) > 64:
+        return None
     dev = queue.device
     max_wg = int(dev.max_work_group_size)
     wi_sizes = getattr(dev, "max_work_item_sizes", None)
@@ -590,12 +599,7 @@ def _choose_local_list1_params(
         return None
 
     max_wg_pow2 = 1 << (max_wg.bit_length() - 1)
-    if n_tgt <= 64:
-        target_wg = 32
-    elif n_tgt <= 192:
-        target_wg = 64
-    else:
-        target_wg = 128
+    target_wg = 32
     wg = max(min(target_wg, max_wg_pow2), 1)
 
     # Ensure src_cap > wg and tgt_cap > wg so ms.inner and h.inner share static l.0 extent wg.
