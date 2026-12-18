@@ -19,8 +19,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, runtime_che
 import numpy as np
 import pyopencl as cl
 import pyopencl.array  # noqa: F401
-from pyopencl.tools import context_dependent_memoize
 from pytools.obj_array import new_1d as obj_array_1d
+
+from volumential._runtime.device import to_host
+from volumential._runtime.tensor_ops import contains_nonfinite
 
 try:
     from boxtree.timing import TimingRecorder
@@ -352,19 +354,6 @@ def _env_flag_enabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _to_host_array(ary: Any, queue: Any) -> Any:
-    if ary is None:
-        return None
-    if hasattr(ary, "with_queue"):
-        return ary.with_queue(queue).get()
-    if hasattr(ary, "get"):
-        try:
-            return ary.get(queue)
-        except TypeError:
-            return ary.get()
-    return np.asarray(ary)
-
-
 def _cast_source_field_dtype(field: Any, dtype: Any) -> Any:
     if isinstance(field, np.ndarray):
         try:
@@ -472,31 +461,15 @@ class _CombinedTimingFuture:
         return total
 
 
-@context_dependent_memoize
-def _nonfinite_reduction(context: cl.Context, dtype: np.dtype):
-    from pyopencl.reduction import ReductionKernel
-    from pyopencl.tools import VectorArg
-
-    pred = (
-        "(!isfinite(values[i].real) || !isfinite(values[i].imag))"
-        if dtype.kind == "c"
-        else "!isfinite(values[i])"
-    )
-    return ReductionKernel(
-        context,
-        np.int32,
-        neutral="0",
-        reduce_expr="a | b",
-        map_expr=pred,
-        arguments=[VectorArg(dtype, "values", with_offset=True)],
-    )
-
-
-def _contains_nonfinite(values: Any) -> bool:
+def _contains_nonfinite(values: Any, queue: cl.CommandQueue | None = None) -> bool:
     for entry in _as_obj_array(values):
         if isinstance(entry, cl.array.Array):
             if entry.size and entry.dtype.kind in "fc":
-                if _nonfinite_reduction(entry.context, entry.dtype)(entry).get().item():
+                q = queue if queue is not None else entry.queue
+                if q is not None:
+                    if contains_nonfinite(q, entry):
+                        return True
+                elif not np.all(np.isfinite(entry.get())):
                     return True
         else:
             arr = entry.get() if hasattr(entry, "get") else entry
@@ -528,8 +501,8 @@ def _axes_allclose(
     tgt_perm: np.ndarray | None = None,
 ) -> bool:
     for ax in range(int(dim)):
-        sc = np.asarray(_to_host_array(sources[ax], queue))
-        tc = np.asarray(_to_host_array(targets[ax], queue))
+        sc = to_host(queue, sources[ax])
+        tc = to_host(queue, targets[ax])
         if src_perm is not None:
             sc = sc[src_perm]
         if tgt_perm is not None:
@@ -558,8 +531,10 @@ def _looks_like_coincident_source_target_setup(tree: Any, queue: Any) -> bool:
     if any(v is None for v in (ns, nt, sources, targets, dim)) or int(ns) != int(nt):
         return False
 
-    usrc = _to_host_array(getattr(tree, "user_source_ids", None), queue)
-    utgt = _to_host_array(getattr(tree, "user_target_ids", None), queue)
+    raw_usrc = getattr(tree, "user_source_ids", None)
+    raw_utgt = getattr(tree, "user_target_ids", None)
+    usrc = None if raw_usrc is None else to_host(queue, raw_usrc)
+    utgt = None if raw_utgt is None else to_host(queue, raw_utgt)
     if usrc is None or utgt is None:
         return _axes_allclose(sources, targets, dim, queue)
     usrc, utgt = np.asarray(usrc), np.asarray(utgt)

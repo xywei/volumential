@@ -1417,7 +1417,6 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 flat.reshape(self._n_leaves, self._n_q),
                 self._d2b_local_perm_dev,
                 leaf_map_dev=self._d2b_leaf_map_dev,
-                cache_owner=self,
             )
             return out_2d.ravel()
         assert self._dof_to_boxtree_dev is not None
@@ -1444,7 +1443,6 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 dev_ary.reshape(self._n_leaves, self._n_q),
                 self._b2d_local_perm_dev,
                 leaf_map_dev=self._b2d_leaf_map_dev,
-                cache_owner=self,
             )
             flat_dof = flat_dof_2d.ravel()
         else:
@@ -2873,7 +2871,6 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 routing.in_box_indices_dev,
                 flat_result,
                 accumulate=False,
-                cache_owner=self,
             )
             _, evt_out = scatter_boxes(
                 queue,
@@ -2881,7 +2878,6 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 routing.out_box_indices_dev,
                 flat_result,
                 accumulate=False,
-                cache_owner=self,
                 wait_for=[evt_in],
             )
             attach_event(flat_result, evt_out)

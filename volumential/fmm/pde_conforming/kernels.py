@@ -26,7 +26,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
 
 import numpy as np
 import pyopencl as cl
@@ -53,6 +52,15 @@ from volumential._runtime.device import (
     collect_events,
     resolve_transform_kind,
 )
+from volumential._runtime.schedule import (
+    iter_csr_degree_buckets,
+    next_pow2_at_least,
+    parallel_1d,
+    parallel_2d,
+    select_1d_schedule,
+    select_2d_schedule,
+)
+from volumential._runtime.tensor_ops import scatter_boxes
 from volumential.fmm.pde_conforming.basis import (
     _OctantButterflyMeta,
     _ParitySparseMatrixDev,
@@ -83,10 +91,13 @@ T_val = DType("T_val", default=Real, kind="inexact")
     n_copy,
     n_lev_boxes,
     n_slice,
+    n_g,
+    n_p,
+    tile_b,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
-    "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice"
+    "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b"
 )
 
 
@@ -238,6 +249,34 @@ def pde_compressed_list1_csr(
 
 
 @kernel
+def pde_compressed_list1_cpu_tiled(
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    pair_sbox: Arr[Fin[n_g], Fin[n_p], Fin[tile_b], Fin[n_active_boxes]],
+    pair_case_idx: Arr[Fin[n_p], Fin[n_cases]],
+    pair_scale: Arr[Fin[n_g], Fin[n_p], Fin[tile_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 4,
+):
+    """CPU 4-box register-tiled List 1 kernel sharing ``T_cases_T[case, m, h]`` rows."""
+    for g in tbox_idx.dom:
+        for bi0 in tbox_idx.dom[g]:
+            for h0 in u_H.dom[0]:
+                u_H[tbox_idx[g, bi0], h0] = 0.0
+        for p in pair_case_idx.dom:
+            for m in src_l2.dom[0]:
+                for h in u_H.dom[0]:
+                    for bi in tbox_idx.dom[g]:
+                        u_H[tbox_idx[g, bi], h] += (
+                            pair_scale[g, p, bi]
+                            * src_l2[pair_sbox[g, p, bi], m]
+                            * T_cases_T[pair_case_idx[p], m, h]
+                        )
+
+
+@kernel
 def pde_compressed_list1_local_gpu(
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
@@ -311,65 +350,12 @@ def pde_gather_scale_slice(
 # {{{ Checked CPU / GPU OpenCL schedules
 
 
-def _parallel_2d(
-    kern: Any,
-    outer_loop: Any,
-    inner_loop: Any,
-    transform_kind: str,
-    wg_size: int = 1,
-    outer_wg_size: int = 1,
-) -> Schedule:
-    """Build a checked 2D OpenCL schedule via ``Schedule.parallel_for``."""
-    if transform_kind == "auto":
-        return Schedule(kern, target="opencl").parallel_for(
-            (outer_loop, inner_loop), device="auto"
-        )
-    if transform_kind == "cpu":
-        return Schedule(kern, target="opencl").parallel_for(
-            (outer_loop, inner_loop), device="cpu"
-        )
-    if transform_kind != "gpu":
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'auto', 'cpu', or 'gpu'"
-        )
-    in_wg = int(wg_size)
-    out_wg = int(outer_wg_size)
-    if in_wg < 1 or out_wg < 1:
-        raise ValueError(
-            f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
-        )
-    return Schedule(kern, target="opencl").parallel_for(
-        (outer_loop, inner_loop), local_size=(out_wg, in_wg)
-    )
-
-
-def _parallel_1d(
-    kern: Any,
-    loop: Any,
-    transform_kind: str,
-    wg_size: int = 1,
-) -> Schedule:
-    """Build a checked 1D OpenCL schedule via ``Schedule.parallel_for``."""
-    if transform_kind == "auto":
-        return Schedule(kern, target="opencl").parallel_for(loop, device="auto")
-    if transform_kind == "cpu":
-        return Schedule(kern, target="opencl").parallel_for(loop, device="cpu")
-    if transform_kind != "gpu":
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'auto', 'cpu', or 'gpu'"
-        )
-    wg = int(wg_size)
-    if wg < 1:
-        raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
-    return Schedule(kern, target="opencl").parallel_for(loop, local_size=wg)
-
-
 @lru_cache(maxsize=64)
 def pde_extract_modes_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_extract_modes``."""
-    return _parallel_2d(
+    return parallel_2d(
         pde_extract_modes,
         pde_extract_modes.b,
         pde_extract_modes.m,
@@ -384,7 +370,7 @@ def pde_box_disp_mass_schedule(
     transform_kind: str = "auto", wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_box_disp_mass``."""
-    return _parallel_1d(
+    return parallel_1d(
         pde_box_disp_mass, pde_box_disp_mass.b, transform_kind, wg_size
     )
 
@@ -394,7 +380,7 @@ def pde_parity_matvec_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_parity_matvec``."""
-    return _parallel_2d(
+    return parallel_2d(
         pde_parity_matvec,
         pde_parity_matvec.b,
         pde_parity_matvec.r,
@@ -409,7 +395,7 @@ def pde_parity_matvec_box_scale_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_parity_matvec_box_scale``."""
-    return _parallel_2d(
+    return parallel_2d(
         pde_parity_matvec_box_scale,
         pde_parity_matvec_box_scale.b,
         pde_parity_matvec_box_scale.r,
@@ -424,7 +410,7 @@ def pde_parity_matvec_out_scale_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_parity_matvec_out_scale``."""
-    return _parallel_2d(
+    return parallel_2d(
         pde_parity_matvec_out_scale,
         pde_parity_matvec_out_scale.b,
         pde_parity_matvec_out_scale.r,
@@ -439,7 +425,7 @@ def pde_octant_butterfly_scatter_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_octant_butterfly_scatter``."""
-    return _parallel_2d(
+    return parallel_2d(
         pde_octant_butterfly_scatter,
         pde_octant_butterfly_scatter.b,
         pde_octant_butterfly_scatter.t,
@@ -461,7 +447,17 @@ def pde_compressed_list1_csr_schedule(
     k = pde_compressed_list1_csr
     if transform_kind == "cpu":
         return Schedule(k, target="opencl").expand_reduction(k.u_H).on_groups(k.ti)
-    return _parallel_2d(k, k.ti, k.h, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(k, k.ti, k.h, transform_kind, wg_size, outer_wg_size)
+
+
+@lru_cache(maxsize=8)
+def pde_compressed_list1_cpu_tiled_schedule(tile_b: int = 4) -> Schedule:
+    """Build a checked CPU register-tiled OpenCL schedule for ``pde_compressed_list1_cpu_tiled``."""
+    tb = int(tile_b)
+    if tb < 1:
+        raise ValueError(f"tile_b must be >= 1, got {tile_b!r}")
+    k = pde_compressed_list1_cpu_tiled.specialize(tile_b=tb)
+    return Schedule(k, target="opencl").on_groups(k.g).unroll(k.bi)
 
 
 @lru_cache(maxsize=64)
@@ -505,7 +501,7 @@ def pde_compressed_list1_add_disp_schedule(
     transform_kind: str = "auto", wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_compressed_list1_add_disp``."""
-    return _parallel_1d(
+    return parallel_1d(
         pde_compressed_list1_add_disp,
         pde_compressed_list1_add_disp.ti,
         transform_kind,
@@ -518,7 +514,7 @@ def pde_direct_add_l2p_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_direct_add_l2p``."""
-    return _parallel_2d(
+    return parallel_2d(
         pde_direct_add_l2p,
         pde_direct_add_l2p.b,
         pde_direct_add_l2p.h,
@@ -533,7 +529,7 @@ def pde_gather_scale_slice_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pde_gather_scale_slice``."""
-    return _parallel_2d(
+    return parallel_2d(
         pde_gather_scale_slice,
         pde_gather_scale_slice.b,
         pde_gather_scale_slice.k,
@@ -567,10 +563,28 @@ class PDEList1GPUPlan:
     has_empty_boxes: bool
 
 
-def _next_pow2_at_least(n: int, floor: int = 32) -> int:
-    """Return the smallest power of two at least ``max(n, floor)``."""
-    v = max(int(n), int(floor))
-    return 1 << (v - 1).bit_length()
+@dataclass(frozen=True)
+class PDEList1CPUTileBucket:
+    """One shared-stencil tile bucket for ``pde_compressed_list1_cpu_tiled``."""
+
+    tbox_idx_dev: cla.Array  # (n_g, tile_b) int32
+    pair_sbox_dev: cla.Array  # (n_g, n_p, tile_b) int32
+    pair_case_idx_dev: cla.Array  # (n_p,) int32
+    pair_scale_dev: cla.Array  # (n_g, n_p, tile_b) T_val
+
+
+@dataclass(frozen=True)
+class PDEList1CPUPlan:
+    """Cached shared-stencil 4-box-tiled CPU plan for ``pde_compressed_list1_cpu_tiled``."""
+
+    tile_b: int
+    buckets: tuple[PDEList1CPUTileBucket, ...]
+    has_empty_boxes: bool
+    rem_tbox_idx_dev: cla.Array | None
+    rem_csr_starts_dev: cla.Array | None
+    rem_pair_sbox_dev: cla.Array | None
+    rem_pair_case_idx_dev: cla.Array | None
+    rem_pair_scale_dev: cla.Array | None
 
 
 def _choose_local_list1_params(
@@ -604,43 +618,11 @@ def _choose_local_list1_params(
 
     # Ensure src_cap > wg and tgt_cap > wg so ms.inner and h.inner share static l.0 extent wg.
     min_cap = max(32, 2 * wg)
-    src_cap = _next_pow2_at_least(n_src, min_cap)
-    tgt_cap = _next_pow2_at_least(n_tgt, min_cap)
+    src_cap = next_pow2_at_least(n_src, min_cap)
+    tgt_cap = next_pow2_at_least(n_tgt, min_cap)
     if (src_cap + tgt_cap) * int(itemsize) > local_mem // 2:
         return None
     return src_cap, tgt_cap, wg
-
-
-def _compute_degree_bucket_edges(counts: np.ndarray) -> list[tuple[int, int]]:
-    """Group positive per-box neighbor counts into ``(lo, hi)`` dense buckets.
-
-    Exact buckets are emitted for uniform trees (at most 4 unique degrees with
-    ``>= 256`` boxes, yielding 0% padding); adaptive trees use geometric
-    grouping (ratio <= 1.35) to cap launch count while bounding padding.
-    """
-    pos = counts[counts > 0]
-    if pos.size == 0:
-        return []
-    u_cnts = np.unique(pos)
-    if u_cnts.size == 1:
-        c = int(u_cnts[0])
-        return [(c, c)]
-    if u_cnts.size <= 4 and pos.size >= 256:
-        return [(int(c), int(c)) for c in u_cnts.tolist()]
-
-    edges: list[tuple[int, int]] = []
-    lo = int(u_cnts[0])
-    hi = lo
-    for c_raw in u_cnts[1:].tolist():
-        c = int(c_raw)
-        if c <= max(lo + 2, int(lo * 1.35)):
-            hi = c
-        else:
-            edges.append((lo, hi))
-            lo = c
-            hi = c
-    edges.append((lo, hi))
-    return edges
 
 
 def build_pde_list1_gpu_plan(
@@ -654,51 +636,147 @@ def build_pde_list1_gpu_plan(
     starts = np.asarray(csr_starts_host, dtype=np.int64)
     counts = np.diff(starts)
     has_empty = bool(np.any(counts == 0))
-    edges = _compute_degree_bucket_edges(counts)
-    if not edges:
+    if not np.any(counts > 0):
         return PDEList1GPUPlan(buckets=(), has_empty_boxes=has_empty)
 
     sbox_h = np.asarray(pair_sbox_host, dtype=np.int32)
     cid_h = np.asarray(pair_case_idx_host, dtype=np.int32)
     scale_h = np.asarray(pair_scale_host)
-    buckets: list[PDEList1GPUBucket] = []
-
-    for lo, hi in edges:
-        rows = np.flatnonzero((counts >= lo) & (counts <= hi)).astype(np.int32)
-        if rows.size == 0:
-            continue
-        b_counts = counts[rows]
-        b_max = int(b_counts.max())
-        b_starts = starts[rows]
-        if lo == hi or bool(np.all(b_counts == b_max)):
-            gather = b_starts[:, None] + np.arange(b_max, dtype=np.int64)[None, :]
-            sbox_2d = np.ascontiguousarray(sbox_h[gather], dtype=np.int32)
-            cid_2d = np.ascontiguousarray(cid_h[gather], dtype=np.int32)
-            scale_2d = np.ascontiguousarray(scale_h[gather])
-        else:
-            n_b_val = int(rows.size)
-            sbox_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
-            cid_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
-            scale_2d = np.zeros((n_b_val, b_max), dtype=scale_h.dtype)
-            col_grid = np.broadcast_to(
-                np.arange(b_max, dtype=np.int64)[None, :], (n_b_val, b_max)
-            )
-            valid = col_grid < b_counts[:, None]
-            flat_src = np.repeat(b_starts, b_counts) + col_grid[valid]
-            sbox_2d[valid] = sbox_h[flat_src]
-            cid_2d[valid] = cid_h[flat_src]
-            scale_2d[valid] = scale_h[flat_src]
-
-        buckets.append(
-            PDEList1GPUBucket(
-                tbox_idx_dev=cla.to_device(queue, np.ascontiguousarray(rows)),
-                pair_sbox_dev=cla.to_device(queue, sbox_2d),
-                pair_case_idx_dev=cla.to_device(queue, cid_2d),
-                pair_scale_dev=cla.to_device(queue, scale_2d),
-            )
+    buckets = [
+        PDEList1GPUBucket(
+            tbox_idx_dev=cla.to_device(
+                queue, np.ascontiguousarray(rows, dtype=np.int32)
+            ),
+            pair_sbox_dev=cla.to_device(queue, sbox_2d),
+            pair_case_idx_dev=cla.to_device(queue, cid_2d),
+            pair_scale_dev=cla.to_device(queue, scale_2d),
         )
-
+        for rows, (sbox_2d, cid_2d, scale_2d) in iter_csr_degree_buckets(
+            starts, (sbox_h, cid_h, scale_h)
+        )
+    ]
     return PDEList1GPUPlan(buckets=tuple(buckets), has_empty_boxes=has_empty)
+
+
+def build_pde_list1_cpu_plan(
+    queue: cl.CommandQueue,
+    csr_starts_host: np.ndarray,
+    pair_sbox_host: np.ndarray,
+    pair_case_idx_host: np.ndarray,
+    pair_scale_host: np.ndarray,
+    *,
+    tile_b: int = 4,
+) -> PDEList1CPUPlan | None:
+    """Pack CSR List 1 pairs into shared-stencil ``tile_b``-box CPU buckets.
+
+    Boxes sharing identical neighbor case-index sequences are tiled in groups
+    of *tile_b* so each ``T_cases_T[case, m, h]`` row is loaded once and reused
+    across *tile_b* target boxes in registers.  Returns ``None`` when fewer
+    than half of the pairs can be tiled (e.g. tiny or highly irregular meshes).
+    """
+    tb = int(tile_b)
+    if tb < 2:
+        raise ValueError(f"tile_b must be >= 2, got {tile_b!r}")
+    starts = np.asarray(csr_starts_host, dtype=np.int64)
+    counts = np.diff(starts)
+    total_pairs = int(starts[-1]) if starts.size else 0
+    if total_pairs == 0 or counts.size < tb:
+        return None
+
+    has_empty = bool(np.any(counts == 0))
+    sbox_h = np.asarray(pair_sbox_host, dtype=np.int32)
+    cid_h = np.asarray(pair_case_idx_host, dtype=np.int32)
+    scale_h = np.asarray(pair_scale_host)
+
+    buckets: list[PDEList1CPUTileBucket] = []
+    rem_rows_list: list[np.ndarray] = []
+    tiled_pairs = 0
+
+    for deg in np.unique(counts[counts > 0]).tolist():
+        deg_i = int(deg)
+        rows = np.flatnonzero(counts == deg_i)
+        if rows.size < tb:
+            rem_rows_list.append(rows)
+            continue
+        gather = starts[rows][:, None] + np.arange(deg_i, dtype=np.int64)[None, :]
+        cids_2d = cid_h[gather]
+        if bool(np.all(cids_2d == cids_2d[0:1])):
+            groups: list[tuple[np.ndarray, np.ndarray]] = [(rows, cids_2d[0])]
+        else:
+            uniq_cids, inv = np.unique(cids_2d, axis=0, return_inverse=True)
+            order = np.argsort(inv, kind="stable")
+            inv_s = inv[order]
+            rows_s = rows[order]
+            splits = np.flatnonzero(np.diff(inv_s)) + 1
+            grp_bounds = np.concatenate(([0], splits, [rows_s.size]))
+            groups = [
+                (rows_s[grp_bounds[i] : grp_bounds[i + 1]], uniq_cids[inv_s[grp_bounds[i]]])
+                for i in range(grp_bounds.size - 1)
+            ]
+
+        for grp_rows, case_seq in groups:
+            n_g_val = int(grp_rows.size) // tb
+            if n_g_val == 0:
+                rem_rows_list.append(grp_rows)
+                continue
+            used = grp_rows[: n_g_val * tb]
+            if grp_rows.size > used.size:
+                rem_rows_list.append(grp_rows[used.size :])
+            g_idx = starts[used][:, None] + np.arange(deg_i, dtype=np.int64)[None, :]
+            sbox_t = np.ascontiguousarray(
+                sbox_h[g_idx].reshape(n_g_val, tb, deg_i).transpose(0, 2, 1),
+                dtype=np.int32,
+            )
+            scale_t = np.ascontiguousarray(
+                scale_h[g_idx].reshape(n_g_val, tb, deg_i).transpose(0, 2, 1)
+            )
+            buckets.append(
+                PDEList1CPUTileBucket(
+                    tbox_idx_dev=cla.to_device(
+                        queue, np.ascontiguousarray(used.reshape(n_g_val, tb), dtype=np.int32)
+                    ),
+                    pair_sbox_dev=cla.to_device(queue, sbox_t),
+                    pair_case_idx_dev=cla.to_device(
+                        queue, np.ascontiguousarray(case_seq, dtype=np.int32)
+                    ),
+                    pair_scale_dev=cla.to_device(queue, scale_t),
+                )
+            )
+            tiled_pairs += n_g_val * tb * deg_i
+
+    if not buckets or tiled_pairs * 2 < total_pairs:
+        return None
+
+    if rem_rows_list:
+        rem_rows = np.concatenate(rem_rows_list)
+        rem_cnts = counts[rem_rows]
+        rem_starts = np.zeros(rem_rows.size + 1, dtype=np.int32)
+        np.cumsum(rem_cnts, out=rem_starts[1:])
+        rem_flat = np.concatenate(
+            [np.arange(starts[r], starts[r + 1], dtype=np.int64) for r in rem_rows]
+        )
+        rem_tbox_dev = cla.to_device(queue, np.ascontiguousarray(rem_rows, dtype=np.int32))
+        rem_starts_dev = cla.to_device(queue, rem_starts)
+        rem_sbox_dev = cla.to_device(queue, np.ascontiguousarray(sbox_h[rem_flat], dtype=np.int32))
+        rem_cid_dev = cla.to_device(queue, np.ascontiguousarray(cid_h[rem_flat], dtype=np.int32))
+        rem_scale_dev = cla.to_device(queue, np.ascontiguousarray(scale_h[rem_flat]))
+    else:
+        rem_tbox_dev = None
+        rem_starts_dev = None
+        rem_sbox_dev = None
+        rem_cid_dev = None
+        rem_scale_dev = None
+
+    return PDEList1CPUPlan(
+        tile_b=tb,
+        buckets=tuple(buckets),
+        has_empty_boxes=has_empty,
+        rem_tbox_idx_dev=rem_tbox_dev,
+        rem_csr_starts_dev=rem_starts_dev,
+        rem_pair_sbox_dev=rem_sbox_dev,
+        rem_pair_case_idx_dev=rem_cid_dev,
+        rem_pair_scale_dev=rem_scale_dev,
+    )
 
 
 def _build_gpu_plan_from_dev(
@@ -740,37 +818,7 @@ def _build_gpu_plan_from_dev(
 # {{{ Runtime launch wrappers
 
 
-def _select_2d_schedule(
-    sched_fn: Any,
-    queue: cl.CommandQueue,
-    transform: str,
-    inner_extent: int,
-    outer_extent: int,
-) -> Schedule:
-    """Select an adaptive or explicit CPU/GPU 2D ``Schedule`` for *queue*."""
-    if transform == "auto":
-        return sched_fn("auto")
-    kind, wg = resolve_transform_kind(queue, transform)
-    if kind == "cpu":
-        return sched_fn("cpu")
-    in_wg, out_wg = choose_gpu_2d_wg(queue, wg, int(inner_extent), int(outer_extent))
-    return sched_fn("gpu", in_wg, out_wg)
-
-
-def _select_1d_schedule(
-    sched_fn: Any,
-    queue: cl.CommandQueue,
-    transform: str,
-) -> Schedule:
-    """Select an adaptive or explicit CPU/GPU 1D ``Schedule`` for *queue*."""
-    if transform == "auto":
-        return sched_fn("auto")
-    kind, wg = resolve_transform_kind(queue, transform)
-    return sched_fn(kind, wg) if kind == "gpu" else sched_fn("cpu")
-
-
 def run_extract_modes(
-    owner: Any | None,
     queue: cl.CommandQueue,
     x_dev: cla.Array,
     mode_idx_dev: cla.Array,
@@ -780,13 +828,12 @@ def run_extract_modes(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_extract_modes`` on *queue*."""
-    _ = owner
     if out_dev.size == 0:
         deps = collect_events(wait_for, x_dev, mode_idx_dev, out_dev)
         evt = cl.enqueue_marker(queue, wait_for=deps or None)
         out_dev.add_event(evt)
         return evt
-    sched = _select_2d_schedule(
+    sched = select_2d_schedule(
         pde_extract_modes_schedule,
         queue,
         transform,
@@ -805,7 +852,6 @@ def run_extract_modes(
 
 
 def run_box_disp_mass(
-    owner: Any | None,
     queue: cl.CommandQueue,
     src_act_dev: cla.Array,
     disp_w_src_dev: cla.Array,
@@ -816,7 +862,6 @@ def run_box_disp_mass(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_box_disp_mass`` on *queue*."""
-    _ = owner
     if out_dev.size == 0:
         deps = collect_events(
             wait_for, src_act_dev, disp_w_src_dev, box_scale_dev, out_dev
@@ -824,7 +869,7 @@ def run_box_disp_mass(
         evt = cl.enqueue_marker(queue, wait_for=deps or None)
         out_dev.add_event(evt)
         return evt
-    sched = _select_1d_schedule(pde_box_disp_mass_schedule, queue, transform)
+    sched = select_1d_schedule(pde_box_disp_mass_schedule, queue, transform)
     return sched.launch(
         queue,
         wait_for=wait_for,
@@ -837,7 +882,6 @@ def run_box_disp_mass(
 
 
 def run_parity_matvec(
-    owner: Any | None,
     queue: cl.CommandQueue,
     x_dev: cla.Array,
     pmat: _ParitySparseMatrixDev,
@@ -852,7 +896,6 @@ def run_parity_matvec(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch the appropriate parity-blocked CSR matvec kernel on *queue*."""
-    _ = owner
     if box_scale_dev is not None and out_scale_dev is not None:
         raise ValueError("box_scale_dev and out_scale_dev cannot both be set")
     if box_scale_dev is not None and accumulate:
@@ -882,7 +925,7 @@ def run_parity_matvec(
     n_boxes_val = int(src_idx_dev.size)
 
     if box_scale_dev is not None:
-        sched = _select_2d_schedule(
+        sched = select_2d_schedule(
             pde_parity_matvec_box_scale_schedule, queue, transform, n_out_val, n_boxes_val
         )
         return sched.launch(
@@ -899,7 +942,7 @@ def run_parity_matvec(
             out=out_dev,
         )
     if out_scale_dev is not None:
-        sched = _select_2d_schedule(
+        sched = select_2d_schedule(
             pde_parity_matvec_out_scale_schedule, queue, transform, n_out_val, n_boxes_val
         )
         return sched.launch(
@@ -916,7 +959,7 @@ def run_parity_matvec(
             out=out_dev,
             accumulate=bool(accumulate),
         )
-    sched = _select_2d_schedule(
+    sched = select_2d_schedule(
         pde_parity_matvec_schedule, queue, transform, n_out_val, n_boxes_val
     )
     return sched.launch(
@@ -935,7 +978,6 @@ def run_parity_matvec(
 
 
 def run_octant_butterfly_scatter(
-    owner: Any | None,
     queue: cl.CommandQueue,
     y_oct_dev: cla.Array,
     oct_meta: _OctantButterflyMeta,
@@ -947,7 +989,6 @@ def run_octant_butterfly_scatter(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_octant_butterfly_scatter`` on *queue*."""
-    _ = owner
     n_boxes_val = int(y_oct_dev.shape[0])
     if n_boxes_val == 0 or oct_meta.n_q == 0:
         deps = collect_events(
@@ -962,7 +1003,7 @@ def run_octant_butterfly_scatter(
         pot_dev.add_event(evt)
         return evt
 
-    sched = _select_2d_schedule(
+    sched = select_2d_schedule(
         pde_octant_butterfly_scatter_schedule,
         queue,
         transform,
@@ -983,8 +1024,25 @@ def run_octant_butterfly_scatter(
     )
 
 
+def _zero_device_buffer(
+    queue: cl.CommandQueue,
+    arr: cla.Array,
+    wait_for: Sequence[cl.Event] | None,
+) -> cl.Event:
+    """Fill contiguous device buffer *arr* with zero bytes and attach its event."""
+    evt = cl.enqueue_fill_buffer(
+        queue,
+        arr.base_data,
+        np.uint8(0),
+        int(getattr(arr, "offset", 0)),
+        int(arr.nbytes),
+        wait_for=collect_events(wait_for, arr) or None,
+    )
+    arr.add_event(evt)
+    return evt
+
+
 def run_compressed_list1_csr(
-    owner: Any | None,
     queue: cl.CommandQueue,
     src_l2_dev: cla.Array,
     T_cases_T_dev: cla.Array,
@@ -997,16 +1055,17 @@ def run_compressed_list1_csr(
     n_pairs: int,
     box_disp_mass_dev: cla.Array | None = None,
     gpu_plan: PDEList1GPUPlan | None = None,
+    cpu_plan: PDEList1CPUPlan | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch compressed List 1 (and optional displacement add) on *queue*.
 
-    Uses the unified ``expand_reduction`` CPU schedule on CPU devices and the
-    cooperative ``__local``-staged GPU kernel on GPUs (falling back to ragged
-    CSR only if ``n_src + n_tgt`` exceeds half of ``device.local_mem_size``).
+    On CPU, uses the 4-box register-tiled ``pde_compressed_list1_cpu_tiled``
+    schedule when *cpu_plan* is supplied (falling back to the unified
+    ``expand_reduction`` CSR schedule otherwise).  On GPU, uses cooperative
+    ``__local`` staging for compact stencils and flat CSR otherwise.
     """
-    _ = owner
     if u_H_dev.size == 0:
         deps = collect_events(
             wait_for,
@@ -1030,18 +1089,83 @@ def run_compressed_list1_csr(
     pair_sbox = Rows(sbox_vals, offsets=csr_starts_dev)
 
     if kind == "cpu":
-        evt = pde_compressed_list1_csr_schedule("cpu").launch(
-            queue,
-            wait_for=wait_for,
-            checking_once=("pair_sbox", "pair_case_idx", "pair_scale"),
-            auto_events=True,
-            src_l2=src_l2_dev,
-            T_cases_T=T_cases_T_dev,
-            pair_sbox=pair_sbox,
-            pair_case_idx=Rows(cid_vals, offsets=csr_starts_dev),
-            pair_scale=Rows(scale_vals, offsets=csr_starts_dev),
-            u_H=u_H_dev,
-        )
+        if cpu_plan is not None and cpu_plan.buckets and (
+            not cpu_plan.has_empty_boxes or u_H_dev.flags.c_contiguous
+        ):
+            cur_wait: Sequence[cl.Event] | None = wait_for
+            evt = None
+            if cpu_plan.has_empty_boxes:
+                evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
+                cur_wait = [evt]
+            sched = pde_compressed_list1_cpu_tiled_schedule(cpu_plan.tile_b)
+            for bucket in cpu_plan.buckets:
+                evt = sched.launch(
+                    queue,
+                    wait_for=cur_wait,
+                    checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
+                    auto_events=True,
+                    src_l2=src_l2_dev,
+                    T_cases_T=T_cases_T_dev,
+                    tbox_idx=bucket.tbox_idx_dev,
+                    pair_sbox=bucket.pair_sbox_dev,
+                    pair_case_idx=bucket.pair_case_idx_dev,
+                    pair_scale=bucket.pair_scale_dev,
+                    u_H=u_H_dev,
+                )
+                cur_wait = [evt]
+            if cpu_plan.rem_tbox_idx_dev is not None:
+                assert cpu_plan.rem_csr_starts_dev is not None
+                assert cpu_plan.rem_pair_sbox_dev is not None
+                assert cpu_plan.rem_pair_case_idx_dev is not None
+                assert cpu_plan.rem_pair_scale_dev is not None
+                n_rem = int(cpu_plan.rem_tbox_idx_dev.size)
+                u_rem = cla.empty(
+                    queue, (n_rem, int(u_H_dev.shape[1])), dtype=u_H_dev.dtype
+                )
+                evt = pde_compressed_list1_csr_schedule("cpu").launch(
+                    queue,
+                    wait_for=cur_wait,
+                    checking_once=("pair_sbox", "pair_case_idx", "pair_scale"),
+                    auto_events=True,
+                    src_l2=src_l2_dev,
+                    T_cases_T=T_cases_T_dev,
+                    pair_sbox=Rows(
+                        cpu_plan.rem_pair_sbox_dev,
+                        offsets=cpu_plan.rem_csr_starts_dev,
+                    ),
+                    pair_case_idx=Rows(
+                        cpu_plan.rem_pair_case_idx_dev,
+                        offsets=cpu_plan.rem_csr_starts_dev,
+                    ),
+                    pair_scale=Rows(
+                        cpu_plan.rem_pair_scale_dev,
+                        offsets=cpu_plan.rem_csr_starts_dev,
+                    ),
+                    u_H=u_rem,
+                )
+                _, evt = scatter_boxes(
+                    queue,
+                    u_rem,
+                    cpu_plan.rem_tbox_idx_dev,
+                    u_H_dev,
+                    accumulate=False,
+                    transform="cpu",
+                    wait_for=[evt],
+                )
+            assert evt is not None
+        else:
+            evt = pde_compressed_list1_csr_schedule("cpu").launch(
+                queue,
+                wait_for=wait_for,
+                checking_once=("pair_sbox", "pair_case_idx", "pair_scale"),
+                auto_events=True,
+                src_l2=src_l2_dev,
+                T_cases_T=T_cases_T_dev,
+                pair_sbox=pair_sbox,
+                pair_case_idx=Rows(cid_vals, offsets=csr_starts_dev),
+                pair_scale=Rows(scale_vals, offsets=csr_starts_dev),
+                u_H=u_H_dev,
+            )
     else:
         local_params = _choose_local_list1_params(
             queue,
@@ -1069,18 +1193,9 @@ def run_compressed_list1_csr(
             needs_zero = plan.has_empty_boxes or not plan.buckets
             if not needs_zero or u_H_dev.flags.c_contiguous:
                 try:
-                    cur_wait: Sequence[cl.Event] | None = wait_for
+                    cur_wait = wait_for
                     if needs_zero:
-                        fill_wait = collect_events(cur_wait, u_H_dev)
-                        evt = cl.enqueue_fill_buffer(
-                            queue,
-                            u_H_dev.base_data,
-                            np.uint8(0),
-                            int(getattr(u_H_dev, "offset", 0)),
-                            int(u_H_dev.nbytes),
-                            wait_for=fill_wait or None,
-                        )
-                        u_H_dev.add_event(evt)
+                        evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
                         cur_wait = [evt]
                     sched = pde_compressed_list1_local_gpu_schedule(
                         src_cap, tgt_cap, local_wg
@@ -1131,7 +1246,7 @@ def run_compressed_list1_csr(
             )
 
     if box_disp_mass_dev is not None and n_pairs > 0:
-        disp_sched = _select_1d_schedule(
+        disp_sched = select_1d_schedule(
             pde_compressed_list1_add_disp_schedule, queue, transform
         )
         evt = disp_sched.launch(
@@ -1149,7 +1264,6 @@ def run_compressed_list1_csr(
 
 
 def run_direct_add_l2p(
-    owner: Any | None,
     queue: cl.CommandQueue,
     local_exps_dev: cla.Array,
     tgt_pos_dev: cla.Array,
@@ -1162,7 +1276,6 @@ def run_direct_add_l2p(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_direct_add_l2p`` on *queue* using zero-copy strided views."""
-    _ = owner
     if int(tgt_pos_dev.size) == 0 or n_copy == 0:
         deps = collect_events(
             wait_for, local_exps_dev, tgt_pos_dev, loc_idx_dev, h_scale_dev, u_H_dev
@@ -1171,7 +1284,7 @@ def run_direct_add_l2p(
         u_H_dev.add_event(evt)
         return evt
 
-    sched = _select_2d_schedule(
+    sched = select_2d_schedule(
         pde_direct_add_l2p_schedule,
         queue,
         transform,
@@ -1194,7 +1307,6 @@ def run_direct_add_l2p(
 
 
 def run_gather_scale_slice(
-    owner: Any | None,
     queue: cl.CommandQueue,
     local_exps_dev: cla.Array,
     loc_idx_dev: cla.Array,
@@ -1207,7 +1319,6 @@ def run_gather_scale_slice(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_gather_scale_slice`` on *queue* using a zero-copy strided view."""
-    _ = owner
     if int(loc_idx_dev.size) == 0 or n_slice == 0:
         deps = collect_events(
             wait_for, local_exps_dev, loc_idx_dev, slice_scale_dev, slice_out_dev
@@ -1216,7 +1327,7 @@ def run_gather_scale_slice(
         slice_out_dev.add_event(evt)
         return evt
 
-    sched = _select_2d_schedule(
+    sched = select_2d_schedule(
         pde_gather_scale_slice_schedule,
         queue,
         transform,
@@ -1239,13 +1350,18 @@ def run_gather_scale_slice(
 
 
 __all__ = [
+    "PDEList1CPUPlan",
+    "PDEList1CPUTileBucket",
     "PDEList1GPUBucket",
     "PDEList1GPUPlan",
+    "build_pde_list1_cpu_plan",
     "build_pde_list1_gpu_plan",
     "pde_box_disp_mass",
     "pde_box_disp_mass_schedule",
     "pde_compressed_list1_add_disp",
     "pde_compressed_list1_add_disp_schedule",
+    "pde_compressed_list1_cpu_tiled",
+    "pde_compressed_list1_cpu_tiled_schedule",
     "pde_compressed_list1_csr",
     "pde_compressed_list1_csr_schedule",
     "pde_compressed_list1_local_gpu",

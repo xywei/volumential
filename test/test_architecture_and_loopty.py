@@ -228,6 +228,30 @@ def test_zero_raw_loopy_across_volumential() -> None:
     )
 
 
+def test_zero_raw_reduction_kernel_across_volumential() -> None:
+    """No module under ``volumential/`` may use raw ``ReductionKernel``."""
+    py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
+    violations: list[str] = []
+    for path in py_files:
+        rel = path.relative_to(_VOLUMENTIAL_ROOT.parent).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "pyopencl.reduction"
+            ):
+                violations.append(
+                    f"{rel}:{node.lineno}: from pyopencl.reduction import ..."
+                )
+            elif isinstance(node, ast.Name) and node.id == "ReductionKernel":
+                violations.append(f"{rel}:{node.lineno}: ReductionKernel reference")
+            elif isinstance(node, ast.Attribute) and node.attr == "ReductionKernel":
+                violations.append(f"{rel}:{node.lineno}: .ReductionKernel reference")
+    assert not violations, (
+        "Disallowed raw ReductionKernel usage:\n" + "\n".join(violations)
+    )
+
+
 def _assert_all_obligations_decided(
     oracle: IslOracle,
     kern,
@@ -428,6 +452,22 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             kern,
             [sched_fn("cpu"), sched_fn("gpu", 64)],
             checked,
+        )
+
+    for is_complex in (False, True):
+        _assert_all_obligations_decided(
+            oracle,
+            tensor_ops.count_nonfinite_kernel.specialize(is_complex=is_complex),
+            [
+                tensor_ops.count_nonfinite_schedule("cpu").specialize(
+                    is_complex=is_complex
+                ),
+                tensor_ops.count_nonfinite_schedule("gpu", 64).specialize(
+                    is_complex=is_complex
+                ),
+            ],
+            checked,
+            base_name=tensor_ops.count_nonfinite_kernel.term.name,
         )
 
     # Fused 2D & 3D separable tensor contraction stage kernels and fused programs
@@ -639,12 +679,20 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             mesh_tree_kernels.tree_scatter_leaf_order_schedule,
         ),
         (
-            mesh_tree_kernels.tree_reorder_leaf_points_kernel,
-            mesh_tree_kernels.tree_reorder_leaf_points_schedule,
+            mesh_tree_kernels.tree_build_leaf_perms_kernel,
+            mesh_tree_kernels.tree_build_leaf_perms_schedule,
         ),
         (
-            mesh_tree_kernels.tree_leaf_bbox_and_radii_kernel,
-            mesh_tree_kernels.tree_leaf_bbox_and_radii_schedule,
+            mesh_tree_kernels.tree_reorder_leaf_axis_kernel,
+            mesh_tree_kernels.tree_reorder_leaf_axis_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_leaf_radii_kernel,
+            mesh_tree_kernels.tree_leaf_radii_schedule,
+        ),
+        (
+            mesh_tree_kernels.tree_leaf_axis_bbox_kernel,
+            mesh_tree_kernels.tree_leaf_axis_bbox_schedule,
         ),
         (
             mesh_tree_kernels.tree_level_accumulate_bbox_kernel,
@@ -784,7 +832,14 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         checked,
     )
 
-    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (11 kernels)
+    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (12 kernels)
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_compressed_list1_cpu_tiled.specialize(tile_b=4),
+        [pde_kernels.pde_compressed_list1_cpu_tiled_schedule(4)],
+        checked,
+        base_name=pde_kernels.pde_compressed_list1_cpu_tiled.term.name,
+    )
     _assert_all_obligations_decided(
         oracle,
         pde_kernels.pde_compressed_list1_local_gpu,

@@ -850,7 +850,6 @@ def test_runtime_tensor_ops_opencl_parity(transform: str) -> None:
     ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
     rng = np.random.default_rng(909)
-    owner = SimpleNamespace()
 
     # 1. contract_axis + tensor_contract_nd (complex -> real extraction + accumulate)
     x = (rng.standard_normal((3, 4, 5)) + 1j * rng.standard_normal((3, 4, 5))).astype(
@@ -863,7 +862,7 @@ def test_runtime_tensor_ops_opencl_parity(transform: str) -> None:
         np.complex128
     )
     out_nd, _ = tensor_contract_nd(
-        queue, x, [m0, m1], out_dtype=np.float64, transform=transform, cache_owner=owner
+        queue, x, [m0, m1], out_dtype=np.float64, transform=transform
     )
     ref_nd = np.real(np.einsum("ij,kl,bjl->bik", m0, m1, x))
     np.testing.assert_allclose(out_nd.get(queue), ref_nd, rtol=1e-12, atol=1e-12)
@@ -881,7 +880,6 @@ def test_runtime_tensor_ops_opencl_parity(transform: str) -> None:
         out_dev=acc_out,
         accumulate=True,
         transform=transform,
-        cache_owner=owner,
     )
     np.testing.assert_allclose(
         acc_out.get(queue), 1.0 + np.einsum("op,bpr->bor", m0, x), rtol=1e-12
@@ -890,13 +888,11 @@ def test_runtime_tensor_ops_opencl_parity(transform: str) -> None:
     # 2. gather_boxes & scatter_boxes (int64 indices + overwrite/accumulate)
     src = rng.standard_normal((8, 3, 2))
     idx = np.array([5, 1, 7, 2], dtype=np.int64)
-    gathered, _ = gather_boxes(queue, src, idx, transform=transform, cache_owner=owner)
+    gathered, _ = gather_boxes(queue, src, idx, transform=transform)
     np.testing.assert_allclose(gathered.get(queue), src[idx])
 
     dst = cla.to_device(queue, np.ones_like(src))
-    scatter_boxes(
-        queue, gathered, idx, dst, accumulate=True, transform=transform, cache_owner=owner
-    )
+    scatter_boxes(queue, gathered, idx, dst, accumulate=True, transform=transform)
     want_dst = np.ones_like(src)
     want_dst[idx] += src[idx]
     np.testing.assert_allclose(dst.get(queue), want_dst, rtol=1e-12)
@@ -906,15 +902,13 @@ def test_runtime_tensor_ops_opencl_parity(transform: str) -> None:
     wts = rng.standard_normal(20)
     gidx = rng.permutation(20).astype(np.int64)[:12].reshape(3, 4)
 
-    g_raw, _ = gather_leaf_particles(
-        queue, vals, gidx, transform=transform, cache_owner=owner
-    )
+    g_raw, _ = gather_leaf_particles(queue, vals, gidx, transform=transform)
     np.testing.assert_allclose(
         g_raw.get(queue), vals[:, gidx].transpose(1, 0, 2), rtol=1e-12
     )
 
     g_wt, _ = gather_leaf_particles(
-        queue, vals, gidx, weights_dev=wts, transform=transform, cache_owner=owner
+        queue, vals, gidx, weights_dev=wts, transform=transform
     )
     np.testing.assert_allclose(
         g_wt.get(queue),
@@ -924,7 +918,7 @@ def test_runtime_tensor_ops_opencl_parity(transform: str) -> None:
 
     out_p = cla.zeros(queue, (2, 20), np.float64)
     scatter_add_leaf_particles(
-        queue, g_wt, gidx, out_p, accumulate=True, transform=transform, cache_owner=owner
+        queue, g_wt, gidx, out_p, accumulate=True, transform=transform
     )
     want_p = np.zeros_like(vals)
     for leaf in range(3):
@@ -1079,7 +1073,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     ctx = create_fp64_context_or_skip()
     queue = cl.CommandQueue(ctx)
     rng = np.random.default_rng(1203)
-    owner = SimpleNamespace()
     dt = np.dtype(dtype)
 
     # 1. extract_modes & box_disp_mass
@@ -1088,7 +1081,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     mode_idx = np.array([0, 2, 4, 5, 7, 8], dtype=np.int32)
     out_modes = cla.empty(queue, (n_boxes, n_modes), dtype=dt)
     pde_kernels.run_extract_modes(
-        owner,
         queue,
         cla.to_device(queue, x),
         cla.to_device(queue, mode_idx),
@@ -1101,7 +1093,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     box_sc = _random_array(rng, (n_boxes,), dt)
     disp_out = cla.empty(queue, (n_boxes,), dtype=dt)
     pde_kernels.run_box_disp_mass(
-        owner,
         queue,
         out_modes,
         cla.to_device(queue, disp_w),
@@ -1122,7 +1113,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     init_pm = np.full((5, 4), 7.25, dtype=dt)
     out_pm = cla.to_device(queue, init_pm.copy())
     pde_kernels.run_parity_matvec(
-        owner,
         queue,
         out_modes,
         pmat,
@@ -1143,7 +1133,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     tgt_gidx = rng.permutation(30).astype(np.int32)[: 2 * om.n_q].reshape(2, om.n_q)
     pot = cla.zeros(queue, (30,), dtype=dt)
     pde_kernels.run_octant_butterfly_scatter(
-        owner,
         queue,
         cla.to_device(queue, y_oct),
         om,
@@ -1170,7 +1159,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     T_cases_T = _random_array(rng, (n_cases, n_modes, n_tgt), dt)
     u_H = cla.empty(queue, (n_tboxes, n_tgt), dtype=dt)
     pde_kernels.run_compressed_list1_csr(
-        owner,
         queue,
         out_modes,
         cla.to_device(queue, T_cases_T),
@@ -1197,7 +1185,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     loc_idx = np.array([3, 1], dtype=np.int32)
     h_sc = _random_array(rng, (3,), dt)
     pde_kernels.run_direct_add_l2p(
-        owner,
         queue,
         cla.to_device(queue, loc_exps),
         cla.to_device(queue, tgt_pos),
@@ -1213,7 +1200,6 @@ def test_pde_conforming_kernels_opencl_parity(transform: str, dtype) -> None:
     sl_sc = _random_array(rng, (2,), dt)
     sl_out = cla.empty(queue, (2, 2), dtype=dt)
     pde_kernels.run_gather_scale_slice(
-        owner,
         queue,
         cla.to_device(queue, loc_exps),
         cla.to_device(queue, loc_idx),

@@ -157,11 +157,6 @@ class _OctantLevelMap:
     slot_parents_dev: tuple[cla.Array | None, ...]  # len 2**dim
 
 
-def _to_host(arr: Any, queue: cl.CommandQueue | None = None) -> np.ndarray:
-    """Convert a PyOpenCL array (frozen or queue-bound) or array-like to NumPy."""
-    return to_host(queue, arr)
-
-
 def _upload_split_neighbors(
     queue: cl.CommandQueue,
     nbr_list: list[np.ndarray],
@@ -317,6 +312,9 @@ def _build_leaf_gather_indices(
     box_source_counts: np.ndarray,
     root_extent: float,
     q_nodes_1d: np.ndarray,
+    *,
+    order: str = "C",
+    check_unique: bool = False,
 ) -> np.ndarray:
     """Build ``(n_leaves, n_q)`` int64 gather indices mapping points to tensor order."""
     dim = int(tree_sources.shape[0])
@@ -337,7 +335,10 @@ def _build_leaf_gather_indices(
         )
 
     gather_idx = np.empty((n_leaves, n_q), dtype=np.int64)
-    strides = np.array([q_order ** (dim - 1 - ax) for ax in range(dim)], dtype=np.int64)
+    strides = np.array(
+        [q_order**ax if order == "F" else q_order ** (dim - 1 - ax) for ax in range(dim)],
+        dtype=np.int64,
+    )
     begs = box_source_starts[leaf_boxes].astype(np.int64, copy=False)
     leaf_extents = root_extent * np.exp2(
         -box_levels[leaf_boxes].astype(np.float64)
@@ -369,6 +370,17 @@ def _build_leaf_gather_indices(
                     "tensor-product Gauss-Legendre grid"
                 )
             local_flat += idx_ax * strides[ax]
+
+        if check_unique:
+            seen = np.zeros((nc, n_q), dtype=bool)
+            seen[np.arange(nc, dtype=np.int64)[:, None], local_flat] = True
+            if not bool(np.all(seen)):
+                bad_li = int(np.flatnonzero(~np.all(seen, axis=1))[0])
+                bid = int(sub_leaves[bad_li])
+                raise ValueError(
+                    f"leaf box {bid} contains duplicate or missing nodes on the "
+                    f"{q_order}-point tensor-product Gauss-Legendre grid"
+                )
 
         order_chunk = np.empty((nc, n_q), dtype=np.int64)
         rows = np.arange(nc, dtype=np.int64)[:, None]
@@ -613,9 +625,9 @@ def _build_list1_leaf_pairs(
     box_to_leaf[leaf_boxes] = np.arange(n_leaves, dtype=np.int32)
 
     if trav is not None:
-        tboxes = _to_host(trav.target_boxes, queue).astype(np.int32)
-        starts = _to_host(trav.neighbor_source_boxes_starts, queue).astype(np.int64)
-        lists = _to_host(trav.neighbor_source_boxes_lists, queue).astype(np.int32)
+        tboxes = to_host(queue, trav.target_boxes).astype(np.int32)
+        starts = to_host(queue, trav.neighbor_source_boxes_starts).astype(np.int64)
+        lists = to_host(queue, trav.neighbor_source_boxes_lists).astype(np.int32)
         pairs: list[tuple[int, int]] = []
         for idx, tb in enumerate(tboxes.tolist()):
             lt = int(box_to_leaf[tb])
@@ -793,12 +805,12 @@ class DMKBoxTreeSolver:
 
         # Extract tree arrays to host once during precomputation.
         self.root_extent = float(tree.root_extent)
-        box_levels = _to_host(tree.box_levels, queue).astype(np.int32)
+        box_levels = to_host(queue, tree.box_levels).astype(np.int32)
         n_boxes = int(box_levels.size)
-        box_centers = _to_host(tree.box_centers, queue)[:, :n_boxes].astype(np.float64)
-        box_child_ids = _to_host(tree.box_child_ids, queue)[:, :n_boxes].astype(np.int32)
-        box_source_starts = _to_host(tree.box_source_starts, queue).astype(np.int64)
-        box_source_counts = _to_host(tree.box_source_counts_nonchild, queue).astype(
+        box_centers = to_host(queue, tree.box_centers)[:, :n_boxes].astype(np.float64)
+        box_child_ids = to_host(queue, tree.box_child_ids)[:, :n_boxes].astype(np.int32)
+        box_source_starts = to_host(queue, tree.box_source_starts).astype(np.int64)
+        box_source_counts = to_host(queue, tree.box_source_counts_nonchild).astype(
             np.int32
         )
 
@@ -818,7 +830,7 @@ class DMKBoxTreeSolver:
         # Extract tree-ordered source coordinates (dim, n_pts)
         tree_sources = np.ascontiguousarray(
             np.stack(
-                [_to_host(c, queue).astype(np.float64) for c in tree.sources], axis=0
+                [to_host(queue, c).astype(np.float64) for c in tree.sources], axis=0
             )
         )
         self.tree_sources_host = tree_sources
@@ -826,14 +838,14 @@ class DMKBoxTreeSolver:
 
         # User <-> tree particle order permutations
         if getattr(tree, "user_source_ids", None) is not None:
-            self.user_source_ids_host = _to_host(tree.user_source_ids, queue).astype(
+            self.user_source_ids_host = to_host(queue, tree.user_source_ids).astype(
                 np.int64
             )
         else:
             self.user_source_ids_host = np.arange(self.n_pts, dtype=np.int64)
         if getattr(tree, "sorted_target_ids", None) is not None:
-            self.sorted_target_ids_host = _to_host(
-                tree.sorted_target_ids, queue
+            self.sorted_target_ids_host = to_host(
+                queue, tree.sorted_target_ids
             ).astype(np.int64)
         else:
             inv = np.empty(self.n_pts, dtype=np.int64)
@@ -2207,7 +2219,7 @@ class DMKBoxTreeSolver:
                         queue, np.ascontiguousarray(w_np, dtype=self.real_dtype)
                     )
             else:
-                w_np = _to_host(q_weights, queue).ravel()
+                w_np = to_host(queue, q_weights).ravel()
                 if w_np.size != self.n_pts:
                     raise ValueError(f"q_weights size {w_np.size} != {self.n_pts}")
                 if not in_tree_order:

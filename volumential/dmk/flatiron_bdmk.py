@@ -37,7 +37,9 @@ from numpy.polynomial.legendre import leggauss
 import pyopencl as cl
 import pyopencl.array as cla
 
+from volumential._runtime.device import to_host
 from volumential.dmk.kernels import LaplaceDMKKernel, YukawaDMKKernel
+from volumential.dmk.solver import _build_leaf_gather_indices
 
 
 #: Flatiron ``BoxDMK`` ``ikernel`` integer identifiers.
@@ -92,13 +94,6 @@ _BOXDMK_BDMK_ARGTYPES: list[Any] = [
     _C_DBL_P,  # hesse
     _C_DBL_P,  # tottimeinfo
 ]
-
-
-def _to_host(ary: Any, queue: cl.CommandQueue | None) -> np.ndarray:
-    """Copy a PyOpenCL array or array-like to a host NumPy array."""
-    if isinstance(ary, cla.Array):
-        return np.asarray(ary.get(queue) if queue is not None else ary.get())
-    return np.asarray(ary)
 
 
 def _normalize_bdmk_kernel(
@@ -321,13 +316,13 @@ def boxtree_to_bdmk_tree(
     if nboxes < 1:
         raise ValueError("tree must contain at least one box")
 
-    box_levels = _to_host(tree.box_levels, queue).astype(np.int64)
-    box_centers = _to_host(tree.box_centers, queue).astype(np.float64)
-    box_child_ids = _to_host(tree.box_child_ids, queue).astype(np.int64)
-    box_parent_ids = _to_host(tree.box_parent_ids, queue).astype(np.int64)
-    box_source_starts = _to_host(tree.box_source_starts, queue).astype(np.int64)
-    box_source_counts = _to_host(
-        tree.box_source_counts_nonchild, queue
+    box_levels = to_host(queue, tree.box_levels).astype(np.int64)
+    box_centers = to_host(queue, tree.box_centers).astype(np.float64)
+    box_child_ids = to_host(queue, tree.box_child_ids).astype(np.int64)
+    box_parent_ids = to_host(queue, tree.box_parent_ids).astype(np.int64)
+    box_source_starts = to_host(queue, tree.box_source_starts).astype(np.int64)
+    box_source_counts = to_host(
+        queue, tree.box_source_counts_nonchild
     ).astype(np.int64)
     root_extent = float(tree.root_extent)
 
@@ -464,7 +459,7 @@ def boxtree_to_bdmk_tree(
     tree_sources = np.ascontiguousarray(
         np.stack(
             [
-                _to_host(tree.sources[a], queue).astype(np.float64)
+                to_host(queue, tree.sources[a]).astype(np.float64)
                 for a in range(ndim)
             ],
             axis=0,
@@ -490,46 +485,22 @@ def boxtree_to_bdmk_tree(
     # Build exact F-order (x fastest) leaf gather indices matching BoxDMK's
     # ``polytens.f`` Gauss-Legendre tensor-product grid ordering.
     q_nodes_1d = np.ascontiguousarray(leggauss(q_int)[0], dtype=np.float64)
-    strides_f = np.array([q_int**ax for ax in range(ndim)], dtype=np.int64)
-    leaf_f_gather_idx = np.empty((n_leaves, npbox), dtype=np.int64)
-
-    for li, b_idx in enumerate(leaf_bdmk_boxes.tolist()):
-        bt_id = int(bdmk_to_boxtree[b_idx])
-        cnt = int(box_source_counts[bt_id])
-        if cnt != npbox:
-            raise ValueError(
-                f"leaf box {bt_id} has {cnt} points, "
-                f"expected q_order**ndim = {npbox}"
-            )
-        beg = int(box_source_starts[bt_id])
-        pts = tree_sources[:, beg : beg + npbox]  # (ndim, npbox)
-        b_ext = float(boxsize[int(ilevel[b_idx])])
-        ctr_phys = box_centers[:, bt_id]
-        ref = 2.0 * (pts - ctr_phys[:, None]) / b_ext
-
-        local_f = np.zeros(npbox, dtype=np.int64)
-        for ax in range(ndim):
-            diffs = np.abs(ref[ax, :, None] - q_nodes_1d[None, :])
-            idx_ax = np.argmin(diffs, axis=1)
-            if float(np.max(diffs[np.arange(npbox), idx_ax])) > 1e-6:
-                raise ValueError(
-                    f"leaf box {bt_id} points do not lie on the {q_int}-point "
-                    "tensor-product Gauss-Legendre grid"
-                )
-            local_f += idx_ax * strides_f[ax]
-
-        if not np.all(np.bincount(local_f, minlength=npbox) == 1):
-            raise ValueError(
-                f"leaf box {bt_id} contains duplicate or missing nodes on the "
-                f"{q_int}-point tensor-product Gauss-Legendre grid"
-            )
-
-        order = np.empty(npbox, dtype=np.int64)
-        order[local_f] = np.arange(beg, beg + npbox, dtype=np.int64)
-        leaf_f_gather_idx[li] = order
+    leaf_bt_ids = bdmk_to_boxtree[leaf_bdmk_boxes]
+    leaf_f_gather_idx = _build_leaf_gather_indices(
+        tree_sources,
+        leaf_bt_ids,
+        box_centers,
+        box_levels,
+        box_source_starts,
+        box_source_counts,
+        root_extent,
+        q_nodes_1d,
+        order="F",
+        check_unique=True,
+    )
 
     if getattr(tree, "user_source_ids", None) is not None:
-        user_source_ids = _to_host(tree.user_source_ids, queue).astype(np.int64)
+        user_source_ids = to_host(queue, tree.user_source_ids).astype(np.int64)
     else:
         user_source_ids = np.arange(n_pts, dtype=np.int64)
     # Always invert user_source_ids rather than reading tree.sorted_target_ids,
@@ -842,7 +813,7 @@ class FlatironBoxDMKSolver:
             raise ValueError(f"ifpgh must be 1, 2, or 3, got {ifpgh!r}")
 
         layout = self.layout
-        raw_density = _to_host(density, self.queue)
+        raw_density = to_host(self.queue, density)
         if np.iscomplexobj(raw_density):
             raise ValueError(
                 "FlatironBoxDMKSolver only supports real-valued densities, "
@@ -884,7 +855,7 @@ class FlatironBoxDMKSolver:
         nhess = ndim * (ndim + 1) // 2
 
         if targets is not None:
-            raw_targets = _to_host(targets, self.queue)
+            raw_targets = to_host(self.queue, targets)
             if np.iscomplexobj(raw_targets):
                 raise ValueError(
                     "FlatironBoxDMKSolver requires real-valued target "

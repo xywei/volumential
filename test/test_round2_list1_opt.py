@@ -21,11 +21,13 @@ import sumpy.expansion.local as sel
 import sumpy.expansion.multipole as sem
 import sumpy.kernel as sknl
 
+from volumential._runtime.schedule import (
+    compute_degree_bucket_edges as _compute_degree_bucket_edges,
+)
 from volumential.fmm.driver import drive_volume_fmm
 from volumential.fmm.pde_conforming.config import PDEConformingConfig
 from volumential.fmm.pde_conforming.kernels import (
     _choose_local_list1_params,
-    _compute_degree_bucket_edges,
     build_pde_list1_gpu_plan,
     pde_compressed_list1_csr,
     pde_compressed_list1_csr_schedule,
@@ -248,11 +250,9 @@ def test_pde_compressed_list1_cpu_and_local_gpu_match_reference(
         queue, starts, pair_sbox, pair_cid, pair_scale
     )
 
-    owner = SimpleNamespace()
     for tf, pass_plan in (("cpu", None), ("gpu", gpu_plan), ("gpu", None)):
         u_h_dev = cla.to_device(queue, _rand((n_tboxes, n_tgt)))
         evt = run_compressed_list1_csr(
-            owner,
             queue,
             src_dev,
             t_dev,
@@ -270,6 +270,96 @@ def test_pde_compressed_list1_cpu_and_local_gpu_match_reference(
         got = u_h_dev.get(queue=queue)
         rel_err = np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1.0)
         assert rel_err < 1e-14, f"tf={tf} rel_err={rel_err:.3e}"
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_pde_compressed_list1_cpu_tiled_matches_reference(dtype) -> None:
+    """CPU tiled List-1 matches NumPy on shared, adaptive, and empty rows."""
+    from volumential.fmm.pde_conforming.kernels import build_pde_list1_cpu_plan
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(2026)
+
+    n_src_boxes, n_src, n_tgt, n_cases = 24, 15, 72, 9
+    # Mix of: shared 5-box pattern (1 tile of 4 + 1 remainder), shared 8-box
+    # pattern (2 full tiles of 4), distinct adaptive patterns, and empty boxes.
+    patterns = [
+        [0, 2, 5, 7],
+        [0, 2, 5, 7],
+        [0, 2, 5, 7],
+        [0, 2, 5, 7],
+        [0, 2, 5, 7],
+        [],
+        [1, 3, 4],
+        [1, 3, 4],
+        [1, 3, 4],
+        [1, 3, 4],
+        [1, 3, 4],
+        [1, 3, 4],
+        [1, 3, 4],
+        [1, 3, 4],
+        [8, 6],
+        [0, 1],
+        [],
+    ]
+    n_tboxes = len(patterns)
+    starts = np.zeros(n_tboxes + 1, dtype=np.int32)
+    cids_list: list[int] = []
+    for i, pat in enumerate(patterns):
+        cids_list.extend(pat)
+        starts[i + 1] = len(cids_list)
+    n_pairs = len(cids_list)
+    pair_cid = np.asarray(cids_list, dtype=np.int32)
+    pair_sbox = rng.integers(0, n_src_boxes, size=n_pairs, dtype=np.int32)
+
+    def _rand(shape):
+        arr = rng.standard_normal(shape)
+        if dtype == np.complex128:
+            arr = arr + 1j * rng.standard_normal(shape)
+        return np.ascontiguousarray(arr, dtype=dtype)
+
+    pair_scale = _rand((n_pairs,))
+
+    src_l2 = _rand((n_src_boxes, n_src))
+    t_cases_t = _rand((n_cases, n_src, n_tgt))
+    box_disp = _rand((n_src_boxes,))
+
+    ref = np.zeros((n_tboxes, n_tgt), dtype=dtype)
+    for ti in range(n_tboxes):
+        for p in range(starts[ti], starts[ti + 1]):
+            ref[ti] += pair_scale[p] * (
+                src_l2[pair_sbox[p]] @ t_cases_t[pair_cid[p]]
+            )
+            ref[ti, 0] += box_disp[pair_sbox[p]]
+
+    cpu_plan = build_pde_list1_cpu_plan(
+        queue, starts, pair_sbox, pair_cid, pair_scale, tile_b=4
+    )
+    assert len(cpu_plan.buckets) >= 2
+    assert cpu_plan.rem_tbox_idx_dev is not None
+    assert int(cpu_plan.rem_tbox_idx_dev.size) >= 3
+    assert cpu_plan.has_empty_boxes is True
+
+    u_h_dev = cla.to_device(queue, _rand((n_tboxes, n_tgt)))
+    evt = run_compressed_list1_csr(
+        queue,
+        cla.to_device(queue, src_l2),
+        cla.to_device(queue, t_cases_t),
+        cla.to_device(queue, starts),
+        cla.to_device(queue, pair_sbox),
+        cla.to_device(queue, pair_cid),
+        cla.to_device(queue, pair_scale),
+        u_h_dev,
+        n_pairs=n_pairs,
+        box_disp_mass_dev=cla.to_device(queue, box_disp),
+        cpu_plan=cpu_plan,
+        transform="cpu",
+    )
+    evt.wait()
+    got = u_h_dev.get(queue=queue)
+    rel_err = np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1.0)
+    assert rel_err < 1e-14, f"cpu_tiled rel_err={rel_err:.3e}"
 
 
 @pytest.mark.parametrize("accumulate", [False, True])
@@ -408,7 +498,6 @@ def test_round2_list1_edge_cases_and_safety() -> None:
     empty_f64 = cla.empty(queue, (0,), dtype=np.float64)
     u_zero = cla.to_device(queue, np.full((n_tboxes, n_tgt), 7.0, dtype=np.float64))
     evt = run_compressed_list1_csr(
-        SimpleNamespace(),
         queue,
         src_dev,
         t_dev,
@@ -424,14 +513,12 @@ def test_round2_list1_edge_cases_and_safety() -> None:
     np.testing.assert_array_equal(u_zero.get(queue=queue), 0.0)
 
     # 2. Mutating CSR scale buffer in place with gpu_plan=None takes effect
-    owner = SimpleNamespace()
     starts_1 = cla.to_device(queue, np.array([0, 0, 1], dtype=np.int32))
     sbox_1 = cla.to_device(queue, np.array([0], dtype=np.int32))
     cid_1 = cla.to_device(queue, np.array([0], dtype=np.int32))
     scale_1 = cla.to_device(queue, np.array([1.0], dtype=np.float64))
     u_mut = cla.empty(queue, (2, n_tgt), dtype=np.float64)
     run_compressed_list1_csr(
-        owner,
         queue,
         src_dev,
         t_dev,
@@ -447,7 +534,6 @@ def test_round2_list1_edge_cases_and_safety() -> None:
 
     scale_1.set(np.array([2.0], dtype=np.float64), queue=queue)
     run_compressed_list1_csr(
-        owner,
         queue,
         src_dev,
         t_dev,
@@ -467,7 +553,6 @@ def test_round2_list1_edge_cases_and_safety() -> None:
     )
     t_1col = cla.to_device(queue, np.ones((1, n_src, 1), dtype=np.float64))
     run_compressed_list1_csr(
-        None,
         queue,
         src_dev,
         t_1col,
@@ -489,7 +574,6 @@ def test_round2_list1_edge_cases_and_safety() -> None:
     )
     t_2col = cla.to_device(queue, np.ones((1, n_src, 2), dtype=np.float64))
     run_compressed_list1_csr(
-        None,
         queue,
         src_dev,
         t_2col,

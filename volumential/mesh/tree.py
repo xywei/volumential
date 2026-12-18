@@ -1200,6 +1200,13 @@ def build_particle_tree_from_box_tree(
     box_level_dtype = np.dtype(np.uint8)
     box_id_dtype = np.dtype(tob.box_id_dtype)
     coord_dtype = np.dtype(box_tree.coord_dtype)
+    n_pts = int(np.asarray(q_points_host).shape[0])
+    max_pid = int(np.iinfo(box_id_dtype).max)
+    if n_pts > max_pid:
+        raise OverflowError(
+            f"particle count {n_pts} exceeds boxtree {box_id_dtype} limit ({max_pid}); "
+            "reduce refinement level or quadrature order"
+        )
 
     box_order_old, bfs_level_starts, edge_children, edge_parents = (
         _level_order_boxes_with_parents(tob.box_child_ids)

@@ -11,8 +11,10 @@ to build :class:`boxtree.Tree` objects in parallel without per-box Python loops:
 - :func:`tree_level_propagate_dfs_starts_kernel`
 - :func:`tree_scale_box_ranges_kernel`
 - :func:`tree_scatter_leaf_order_kernel`
-- :func:`tree_reorder_leaf_points_kernel`
-- :func:`tree_leaf_bbox_and_radii_kernel`
+- :func:`tree_build_leaf_perms_kernel`
+- :func:`tree_reorder_leaf_axis_kernel`
+- :func:`tree_leaf_radii_kernel`
+- :func:`tree_leaf_axis_bbox_kernel`
 - :func:`tree_level_accumulate_bbox_kernel`
 """
 
@@ -30,6 +32,7 @@ from loopty import (
     DType,
     Fin,
     Schedule,
+    dims,
     kernel,
     reduce_max,
     reduce_min,
@@ -45,7 +48,8 @@ from volumential._runtime.device import (
     collect_events,
     resolve_transform_kind,
 )
-from volumential._runtime.tensor_ops import _launch_compiled, gather_boxes
+from volumential._runtime.schedule import parallel_1d
+from volumential._runtime.tensor_ops import gather_boxes
 
 
 T_id = DType("T_id", default=Int, kind="integer")
@@ -55,24 +59,28 @@ T_flag = DType("T_flag", default=Int, kind="integer")
 T_lvl = DType("T_lvl", default=Int, kind="integer")
 T_coord = DType("T_coord", default=Real, kind="inexact")
 
+n_children, n_boxes, dim, n_edges, n_level, n_leaves, n_q = dims(
+    "n_children n_boxes dim n_edges n_level n_leaves n_q"
+)
+
 
 # {{{ Top-level loopty 0.8 @kernel definitions
 
 
 @kernel
 def tree_remap_boxes_kernel(
-    old_child_ids: Arr[Fin[n_children], Fin[n_boxes], Fin[n_boxes]],  # noqa: F821
-    old_centers: Arr[Fin[dim], Fin[n_boxes], T_coord],  # noqa: F821
-    old_levels: Arr[Fin[n_boxes], T_lvl],  # noqa: F821
-    box_order_old: Arr[Fin[n_boxes], Fin[n_boxes]],  # noqa: F821
-    old_to_new: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    new_child_ids: Arr[Fin[n_children], Fin[n_boxes], T_id],  # noqa: F821
-    new_child_ids_t: Arr[Fin[n_boxes], Fin[n_children], T_id],  # noqa: F821
-    new_centers: Arr[Fin[dim], Fin[n_boxes], T_coord],  # noqa: F821
-    new_levels: Arr[Fin[n_boxes], T_lvl],  # noqa: F821
-    box_flags: Arr[Fin[n_boxes], T_flag],  # noqa: F821
-    subtree_leaves: Arr[Fin[n_boxes], T_cnt],  # noqa: F821
-    box_nonchild: Arr[Fin[n_boxes], T_cnt],  # noqa: F821
+    old_child_ids: Arr[Fin[n_children], Fin[n_boxes], Fin[n_boxes]],
+    old_centers: Arr[Fin[dim], Fin[n_boxes], T_coord],
+    old_levels: Arr[Fin[n_boxes], T_lvl],
+    box_order_old: Arr[Fin[n_boxes], Fin[n_boxes]],
+    old_to_new: Arr[Fin[n_boxes], T_id],
+    new_child_ids: Arr[Fin[n_children], Fin[n_boxes], T_id],
+    new_child_ids_t: Arr[Fin[n_boxes], Fin[n_children], T_id],
+    new_centers: Arr[Fin[dim], Fin[n_boxes], T_coord],
+    new_levels: Arr[Fin[n_boxes], T_lvl],
+    box_flags: Arr[Fin[n_boxes], T_flag],
+    subtree_leaves: Arr[Fin[n_boxes], T_cnt],
+    box_nonchild: Arr[Fin[n_boxes], T_cnt],
     n_q_points: Int,
     leaf_flag: Int,
     parent_flag: Int,
@@ -98,9 +106,9 @@ def tree_remap_boxes_kernel(
 
 @kernel
 def tree_fill_parent_ids_kernel(
-    edge_children: Arr[Fin[n_edges], Distinct[Fin[n_boxes]]],  # noqa: F821
-    edge_parents: Arr[Fin[n_edges], T_id],  # noqa: F821
-    box_parent_ids: Arr[Fin[n_boxes], T_id],  # noqa: F821
+    edge_children: Arr[Fin[n_edges], Distinct[Fin[n_boxes]]],
+    edge_parents: Arr[Fin[n_edges], T_id],
+    box_parent_ids: Arr[Fin[n_boxes], T_id],
 ):
     """Scatter parent box IDs into ``box_parent_ids`` for every non-root child."""
     for e in edge_children.dom:
@@ -109,9 +117,9 @@ def tree_fill_parent_ids_kernel(
 
 @kernel
 def tree_level_accumulate_counts_kernel(
-    child_ids_level: Arr[Fin[n_level], Fin[n_children], Fin[n_boxes]],  # noqa: F821
-    subtree_leaves_in: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    subtree_leaves_out: Arr[Fin[n_level], T_id],  # noqa: F821
+    child_ids_level: Arr[Fin[n_level], Fin[n_children], Fin[n_boxes]],
+    subtree_leaves_in: Arr[Fin[n_boxes], T_id],
+    subtree_leaves_out: Arr[Fin[n_level], T_id],
 ):
     """Accumulate subtree leaf counts bottom-up for one tree level."""
     for i in subtree_leaves_out.dom:
@@ -128,12 +136,12 @@ def tree_level_accumulate_counts_kernel(
 
 @kernel
 def tree_level_propagate_dfs_starts_kernel(
-    level_box_ids: Arr[Fin[n_level], Fin[n_boxes]],  # noqa: F821
-    parent_ids_level: Arr[Fin[n_level], Fin[n_boxes]],  # noqa: F821
-    child_ids_t: Arr[Fin[n_boxes], Fin[n_children], Fin[n_boxes]],  # noqa: F821
-    subtree_leaves: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    box_leaf_start_in: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    box_leaf_start_out: Arr[Fin[n_level], T_id],  # noqa: F821
+    level_box_ids: Arr[Fin[n_level], Fin[n_boxes]],
+    parent_ids_level: Arr[Fin[n_level], Fin[n_boxes]],
+    child_ids_t: Arr[Fin[n_boxes], Fin[n_children], Fin[n_boxes]],
+    subtree_leaves: Arr[Fin[n_boxes], T_id],
+    box_leaf_start_in: Arr[Fin[n_boxes], T_id],
+    box_leaf_start_out: Arr[Fin[n_level], T_id],
 ):
     """Propagate DFS leaf start offsets top-down from parents for one level."""
     for i in level_box_ids.dom:
@@ -155,11 +163,11 @@ def tree_level_propagate_dfs_starts_kernel(
 
 @kernel
 def tree_scale_box_ranges_kernel(
-    box_leaf_start: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    subtree_leaves: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    box_starts: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    box_cumul: Arr[Fin[n_boxes], T_id],  # noqa: F821
-    n_q_points: Int,
+    box_leaf_start: Arr[Fin[n_boxes], T_id],
+    subtree_leaves: Arr[Fin[n_boxes], T_id],
+    box_starts: Arr[Fin[n_boxes], T_id],
+    box_cumul: Arr[Fin[n_boxes], T_id],
+    n_q_points: np.int64,
 ):
     """Convert leaf-indexed DFS starts and counts to particle-indexed ranges."""
     for b in box_starts.dom:
@@ -169,10 +177,10 @@ def tree_scale_box_ranges_kernel(
 
 @kernel
 def tree_scatter_leaf_order_kernel(
-    leaf_dfs_pos: Arr[Fin[n_leaves], Distinct[Fin[n_leaves]]],  # noqa: F821
-    leaf_new_box_ids: Arr[Fin[n_leaves], T_id],  # noqa: F821
-    dfs_to_old_leaf: Arr[Fin[n_leaves], T_cnt],  # noqa: F821
-    dfs_leaf_box_ids: Arr[Fin[n_leaves], T_id],  # noqa: F821
+    leaf_dfs_pos: Arr[Fin[n_leaves], Distinct[Fin[n_leaves]]],
+    leaf_new_box_ids: Arr[Fin[n_leaves], T_id],
+    dfs_to_old_leaf: Arr[Fin[n_leaves], T_cnt],
+    dfs_leaf_box_ids: Arr[Fin[n_leaves], T_id],
 ):
     """Invert ``old_leaf -> dfs_leaf`` permutation and gather DFS leaf box IDs."""
     for old_leaf in leaf_dfs_pos.dom:
@@ -182,61 +190,80 @@ def tree_scatter_leaf_order_kernel(
 
 
 @kernel
-def tree_reorder_leaf_points_kernel(
-    q_points: Arr[Fin[n_leaves], Fin[n_q], Fin[dim], T_coord],  # noqa: F821
-    dfs_to_old_leaf: Arr[Fin[n_leaves], Fin[n_leaves]],  # noqa: F821
-    leaf_dfs_pos: Arr[Fin[n_leaves], Fin[n_leaves]],  # noqa: F821
-    reordered_sources: Arr[Fin[dim], Fin[n_leaves], Fin[n_q], T_coord],  # noqa: F821
-    particle_perm: Arr[Fin[n_leaves], Fin[n_q], T_pid],  # noqa: F821
-    inv_particle_perm: Arr[Fin[n_leaves], Fin[n_q], T_pid],  # noqa: F821
-    n_q_val: Int,
+def tree_build_leaf_perms_kernel(
+    dfs_to_old_leaf: Arr[Fin[n_leaves], Fin[n_leaves]],
+    leaf_dfs_pos: Arr[Fin[n_leaves], Fin[n_leaves]],
+    particle_perm: Arr[Fin[n_leaves], Fin[n_q], T_pid],
+    inv_particle_perm: Arr[Fin[n_leaves], Fin[n_q], T_pid],
+    n_q_val: np.int64,
 ):
-    """Reorder leaf quadrature coordinates into DFS order and build permutations."""
+    """Build forward and inverse DFS particle permutations using 64-bit offsets."""
     for leaf in dfs_to_old_leaf.dom:
         old_leaf = dfs_to_old_leaf[leaf]
         dfs_of_leaf = leaf_dfs_pos[leaf]
         for q in particle_perm.dom[leaf]:
             particle_perm[leaf, q] = old_leaf * n_q_val + q
             inv_particle_perm[leaf, q] = dfs_of_leaf * n_q_val + q
-            for ax in reordered_sources.dom:
-                reordered_sources[ax, leaf, q] = q_points[old_leaf, q, ax]
 
 
 @kernel
-def tree_leaf_bbox_and_radii_kernel(
-    reordered_sources: Arr[Fin[dim], Fin[n_leaves], Fin[n_q], T_coord],  # noqa: F821
-    dfs_leaf_box_ids: Arr[Fin[n_leaves], Distinct[Fin[n_boxes]]],  # noqa: F821
-    box_radii_by_box: Arr[Fin[n_boxes], T_coord],  # noqa: F821
-    target_radii: Arr[Fin[n_leaves], Fin[n_q], T_coord],  # noqa: F821
-    lower: Arr[Fin[dim], Fin[n_boxes], T_coord],  # noqa: F821
-    upper: Arr[Fin[dim], Fin[n_boxes], T_coord],  # noqa: F821
+def tree_reorder_leaf_axis_kernel(
+    q_points_ax: Arr[Fin[n_leaves], Fin[n_q], T_coord],
+    dfs_to_old_leaf: Arr[Fin[n_leaves], Fin[n_leaves]],
+    reordered_ax: Arr[Fin[n_leaves], Fin[n_q], T_coord],
 ):
-    """Compute per-particle target radii and leaf bounding boxes on device."""
+    """Reorder one coordinate axis of leaf quadrature nodes into DFS order.
+
+    Operating per axis keeps flat array indexing bounded by ``n_leaves * n_q``
+    instead of ``dim * n_leaves * n_q``, avoiding ``int32`` wraparound above
+    ``2^31 / dim`` DOFs (e.g. 3D ``q=14, L=7`` at 719.3M DOFs).
+    """
+    for leaf in dfs_to_old_leaf.dom:
+        old_leaf = dfs_to_old_leaf[leaf]
+        for q in reordered_ax.dom[leaf]:
+            reordered_ax[leaf, q] = q_points_ax[old_leaf, q]
+
+
+@kernel
+def tree_leaf_radii_kernel(
+    dfs_leaf_box_ids: Arr[Fin[n_leaves], Fin[n_boxes]],
+    box_radii_by_box: Arr[Fin[n_boxes], T_coord],
+    target_radii: Arr[Fin[n_leaves], Fin[n_q], T_coord],
+):
+    """Fill per-particle target radii for every DFS-ordered leaf box."""
+    for leaf in dfs_leaf_box_ids.dom:
+        rad = box_radii_by_box[dfs_leaf_box_ids[leaf]]
+        for q in target_radii.dom[leaf]:
+            target_radii[leaf, q] = rad
+
+
+@kernel
+def tree_leaf_axis_bbox_kernel(
+    reordered_ax: Arr[Fin[n_leaves], Fin[n_q], T_coord],
+    dfs_leaf_box_ids: Arr[Fin[n_leaves], Distinct[Fin[n_boxes]]],
+    box_radii_by_box: Arr[Fin[n_boxes], T_coord],
+    lower_ax: Arr[Fin[n_boxes], T_coord],
+    upper_ax: Arr[Fin[n_boxes], T_coord],
+):
+    """Compute one coordinate axis of leaf target bounding boxes on device."""
     for leaf in dfs_leaf_box_ids.dom:
         b = dfs_leaf_box_ids[leaf]
         rad = box_radii_by_box[b]
-        for q in target_radii.dom[leaf]:
-            target_radii[leaf, q] = rad
-        for ax in reordered_sources.dom:
-            if target_radii.dom[leaf].size > 0:
-                lo = reduce_min(
-                    reordered_sources[ax, leaf, q] for q in target_radii.dom[leaf]
-                )
-                hi = reduce_max(
-                    reordered_sources[ax, leaf, q] for q in target_radii.dom[leaf]
-                )
-                lower[ax, b] = lo - rad
-                upper[ax, b] = hi + rad
+        if reordered_ax.dom[leaf].size > 0:
+            lo = reduce_min(reordered_ax[leaf, q] for q in reordered_ax.dom[leaf])
+            hi = reduce_max(reordered_ax[leaf, q] for q in reordered_ax.dom[leaf])
+            lower_ax[b] = lo - rad
+            upper_ax[b] = hi + rad
 
 
 @kernel
 def tree_level_accumulate_bbox_kernel(
-    child_ids_level: Arr[Fin[n_level], Fin[n_children], Fin[n_boxes]],  # noqa: F821
-    level_box_ids: Arr[Fin[n_level], Fin[n_boxes]],  # noqa: F821
-    lower_in: Arr[Fin[dim], Fin[n_boxes], T_coord],  # noqa: F821
-    upper_in: Arr[Fin[dim], Fin[n_boxes], T_coord],  # noqa: F821
-    lower_out: Arr[Fin[dim], Fin[n_level], T_coord],  # noqa: F821
-    upper_out: Arr[Fin[dim], Fin[n_level], T_coord],  # noqa: F821
+    child_ids_level: Arr[Fin[n_level], Fin[n_children], Fin[n_boxes]],
+    level_box_ids: Arr[Fin[n_level], Fin[n_boxes]],
+    lower_in: Arr[Fin[dim], Fin[n_boxes], T_coord],
+    upper_in: Arr[Fin[dim], Fin[n_boxes], T_coord],
+    lower_out: Arr[Fin[dim], Fin[n_level], T_coord],
+    upper_out: Arr[Fin[dim], Fin[n_level], T_coord],
     big_pos: T_coord,
     big_neg: T_coord,
 ):
@@ -275,33 +302,11 @@ def tree_level_accumulate_bbox_kernel(
 # {{{ Checked OpenCL schedules
 
 
-def _make_1d_schedule(
-    kern: Any, axis: Any, transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build a checked 1D OpenCL schedule for *kern* over *axis*."""
-    if transform_kind == "gpu":
-        wg = int(wg_size)
-        if wg < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
-        return (
-            Schedule(kern, target="opencl")
-            .split(axis, wg)
-            .on_groups(axis.outer, axis=0)
-            .on_items(axis.inner, axis=0)
-        )
-    if transform_kind == "cpu":
-        return Schedule(kern, target="opencl").on_groups(axis)
-    raise ValueError(
-        f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-    )
-
-
 @lru_cache(maxsize=16)
 def tree_remap_boxes_schedule(transform_kind: str, wg_size: int = 128) -> Schedule:
     """Build a checked OpenCL schedule for ``tree_remap_boxes_kernel``."""
-    return _make_1d_schedule(
-        tree_remap_boxes_kernel, tree_remap_boxes_kernel.b, transform_kind, wg_size
-    )
+    k = tree_remap_boxes_kernel
+    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
@@ -309,12 +314,8 @@ def tree_fill_parent_ids_schedule(
     transform_kind: str, wg_size: int = 128
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``tree_fill_parent_ids_kernel``."""
-    return _make_1d_schedule(
-        tree_fill_parent_ids_kernel,
-        tree_fill_parent_ids_kernel.e,
-        transform_kind,
-        wg_size,
-    )
+    k = tree_fill_parent_ids_kernel
+    return parallel_1d(k, k.e, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
@@ -322,12 +323,8 @@ def tree_level_accumulate_counts_schedule(
     transform_kind: str, wg_size: int = 128
 ) -> Schedule:
     """Build an OpenCL schedule for ``tree_level_accumulate_counts_kernel``."""
-    return _make_1d_schedule(
-        tree_level_accumulate_counts_kernel,
-        tree_level_accumulate_counts_kernel.i,
-        transform_kind,
-        wg_size,
-    )
+    k = tree_level_accumulate_counts_kernel
+    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
@@ -335,12 +332,8 @@ def tree_level_propagate_dfs_starts_schedule(
     transform_kind: str, wg_size: int = 128
 ) -> Schedule:
     """Build an OpenCL schedule for ``tree_level_propagate_dfs_starts_kernel``."""
-    return _make_1d_schedule(
-        tree_level_propagate_dfs_starts_kernel,
-        tree_level_propagate_dfs_starts_kernel.i,
-        transform_kind,
-        wg_size,
-    )
+    k = tree_level_propagate_dfs_starts_kernel
+    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
@@ -348,12 +341,8 @@ def tree_scale_box_ranges_schedule(
     transform_kind: str, wg_size: int = 128
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``tree_scale_box_ranges_kernel``."""
-    return _make_1d_schedule(
-        tree_scale_box_ranges_kernel,
-        tree_scale_box_ranges_kernel.b,
-        transform_kind,
-        wg_size,
-    )
+    k = tree_scale_box_ranges_kernel
+    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
@@ -361,48 +350,42 @@ def tree_scatter_leaf_order_schedule(
     transform_kind: str, wg_size: int = 128
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``tree_scatter_leaf_order_kernel``."""
-    return _make_1d_schedule(
-        tree_scatter_leaf_order_kernel,
-        tree_scatter_leaf_order_kernel.old_leaf,
-        transform_kind,
-        wg_size,
-    )
+    k = tree_scatter_leaf_order_kernel
+    return parallel_1d(k, k.old_leaf, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
-def tree_reorder_leaf_points_schedule(
+def tree_build_leaf_perms_schedule(
     transform_kind: str, wg_size: int = 128
 ) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_reorder_leaf_points_kernel``."""
-    k = tree_reorder_leaf_points_kernel
-    if transform_kind == "gpu":
-        wg = int(wg_size)
-        if wg < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
-        return (
-            Schedule(k, target="opencl")
-            .split(k.leaf, wg)
-            .on_groups(k.leaf.outer, axis=0)
-            .on_items(k.leaf.inner, axis=0)
-        )
-    if transform_kind == "cpu":
-        return Schedule(k, target="opencl").on_groups(k.leaf)
-    raise ValueError(
-        f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-    )
+    """Build a checked OpenCL schedule for ``tree_build_leaf_perms_kernel``."""
+    k = tree_build_leaf_perms_kernel
+    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
-def tree_leaf_bbox_and_radii_schedule(
+def tree_reorder_leaf_axis_schedule(
     transform_kind: str, wg_size: int = 128
 ) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_leaf_bbox_and_radii_kernel``."""
-    return _make_1d_schedule(
-        tree_leaf_bbox_and_radii_kernel,
-        tree_leaf_bbox_and_radii_kernel.leaf,
-        transform_kind,
-        wg_size,
-    )
+    """Build a checked OpenCL schedule for ``tree_reorder_leaf_axis_kernel``."""
+    k = tree_reorder_leaf_axis_kernel
+    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
+
+
+@lru_cache(maxsize=16)
+def tree_leaf_radii_schedule(transform_kind: str, wg_size: int = 128) -> Schedule:
+    """Build a checked OpenCL schedule for ``tree_leaf_radii_kernel``."""
+    k = tree_leaf_radii_kernel
+    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
+
+
+@lru_cache(maxsize=16)
+def tree_leaf_axis_bbox_schedule(
+    transform_kind: str, wg_size: int = 128
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``tree_leaf_axis_bbox_kernel``."""
+    k = tree_leaf_axis_bbox_kernel
+    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
@@ -411,22 +394,12 @@ def tree_level_accumulate_bbox_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``tree_level_accumulate_bbox_kernel``."""
     k = tree_level_accumulate_bbox_kernel
-    if transform_kind == "gpu":
-        wg = int(wg_size)
-        if wg < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
-        return (
-            Schedule(k, target="opencl")
-            .on_groups(k.ax, axis=1)
-            .split(k.i, wg)
-            .on_groups(k.i.outer, axis=0)
-            .on_items(k.i.inner, axis=0)
-        )
-    if transform_kind == "cpu":
-        return Schedule(k, target="opencl").on_groups(k.i)
-    raise ValueError(
-        f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
+    base = (
+        Schedule(k, target="opencl").on_groups(k.ax, axis=1)
+        if transform_kind == "gpu"
+        else None
     )
+    return parallel_1d(k, k.i, transform_kind, wg_size, base=base, allow_auto=False)
 
 
 # }}}
@@ -471,38 +444,6 @@ def _pad_2d_axis1_device(
     return out_dev, evt
 
 
-def _extract_contiguous_rows(
-    queue: cl.CommandQueue,
-    arr_2d: cla.Array,
-    *,
-    wait_for: Sequence[cl.Event] | None = None,
-) -> tuple[list[cla.Array], cl.Event]:
-    """Copy each row of a 2D ``(rows, cols)`` array into standalone 1D buffers."""
-    rows, cols = int(arr_2d.shape[0]), int(arr_2d.shape[1])
-    deps = collect_events(wait_for, arr_2d)
-    itemsize = int(arr_2d.dtype.itemsize)
-    row_bytes = cols * itemsize
-    out_rows: list[cla.Array] = []
-    evts: list[cl.Event] = []
-    for r in range(rows):
-        row_dev = cla.empty(queue, (cols,), dtype=arr_2d.dtype)
-        if row_bytes > 0:
-            ev = cl.enqueue_copy(
-                queue,
-                row_dev.data,
-                arr_2d.data,
-                dst_offset=0,
-                src_offset=r * row_bytes,
-                byte_count=row_bytes,
-                wait_for=deps or None,
-            )
-            attach_event(row_dev, ev)
-            evts.append(ev)
-        out_rows.append(row_dev)
-    evt = cl.enqueue_marker(queue, wait_for=evts or deps or None)
-    return out_rows, evt
-
-
 def build_particle_tree_arrays_device(
     queue: cl.CommandQueue,
     *,
@@ -527,7 +468,6 @@ def build_particle_tree_arrays_device(
 ) -> dict[str, Any]:
     """Run all Loopty 0.8 kernels for ``build_particle_tree_from_box_tree``."""
     tf, wg_size = resolve_transform_kind(queue, "auto", wg_size=128)
-    ctx = queue.context
     n_children = int(old_child_ids_host.shape[0])
     n_boxes = int(old_child_ids_host.shape[1])
     dim = int(old_centers_host.shape[0])
@@ -545,6 +485,17 @@ def build_particle_tree_arrays_device(
         if box_id_dtype == np.dtype(np.int32)
         else box_id_dtype
     )
+    max_box_id = int(np.iinfo(box_id_dtype).max)
+    max_pid = int(np.iinfo(pid_dtype).max)
+    if n_boxes > max_box_id:
+        raise OverflowError(
+            f"box count {n_boxes} exceeds {box_id_dtype} limit ({max_box_id})"
+        )
+    if n_pts > max_pid:
+        raise OverflowError(
+            f"particle count {n_pts} exceeds boxtree {pid_dtype} limit ({max_pid}); "
+            "reduce refinement level or quadrature order"
+        )
     # Fin[n] index arrays use int32 (loopty 0.8 Fin storage width for n < 2^31);
     # count/start/permutation arithmetic uses int64 so every store discharges
     # statically without 32-bit overflow host-replay checks, then casts on device.
@@ -586,10 +537,10 @@ def build_particle_tree_arrays_device(
     subtree_leaves_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
     box_nonchild_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
 
-    evt = _launch_compiled(
-        tree_remap_boxes_schedule(tf, wg_size).compiled(ctx),
-        queue=queue,
+    evt = tree_remap_boxes_schedule(tf, wg_size).launch(
+        queue,
         wait_for=None,
+        auto_events=False,
         old_child_ids=old_child_ids_dev,
         old_centers=old_centers_dev,
         old_levels=old_levels_dev,
@@ -616,10 +567,10 @@ def build_particle_tree_arrays_device(
         edge_parents_dev = cla.to_device(
             queue, np.ascontiguousarray(edge_parents_host, dtype=fin_dtype)
         )
-        evt = _launch_compiled(
-            tree_fill_parent_ids_schedule(tf, wg_size).compiled(ctx),
-            queue=queue,
-            wait_for=collect_events([evt], box_parent_ids_dev),
+        evt = tree_fill_parent_ids_schedule(tf, wg_size).launch(
+            queue,
+            wait_for=collect_events([evt], box_parent_ids_dev) or None,
+            auto_events=False,
             edge_children=edge_children_dev,
             edge_parents=edge_parents_dev,
             box_parent_ids=box_parent_ids_dev,
@@ -629,9 +580,7 @@ def build_particle_tree_arrays_device(
     n_bfs_levels = int(bfs_level_starts_host.size) - 1
     cnt_itemsize = int(cnt_dtype.itemsize)
     if n_bfs_levels > 1:
-        accum_compiled = tree_level_accumulate_counts_schedule(
-            tf, wg_size
-        ).compiled(ctx)
+        accum_sched = tree_level_accumulate_counts_schedule(tf, wg_size)
         for lev in range(n_bfs_levels - 2, -1, -1):
             l0 = int(bfs_level_starts_host[lev])
             l1 = int(bfs_level_starts_host[lev + 1])
@@ -639,10 +588,10 @@ def build_particle_tree_arrays_device(
             if n_lev <= 0:
                 continue
             out_lev = cla.empty(queue, (n_lev,), dtype=cnt_dtype)
-            evt = _launch_compiled(
-                accum_compiled,
-                queue=queue,
+            evt = accum_sched.launch(
+                queue,
                 wait_for=[evt],
+                auto_events=False,
                 child_ids_level=child_ids_t_dev[l0:l1],
                 subtree_leaves_in=subtree_leaves_dev,
                 subtree_leaves_out=out_lev,
@@ -664,11 +613,7 @@ def build_particle_tree_arrays_device(
     )
     all_box_ids_dev = cla.to_device(queue, np.arange(n_boxes, dtype=fin_dtype))
     if n_bfs_levels > 1:
-        prop_compiled = (
-            tree_level_propagate_dfs_starts_schedule(tf, wg_size)
-            .compiled(ctx)
-            .checking_once("child_ids_t")
-        )
+        prop_sched = tree_level_propagate_dfs_starts_schedule(tf, wg_size)
         for lev in range(1, n_bfs_levels):
             l0 = int(bfs_level_starts_host[lev])
             l1 = int(bfs_level_starts_host[lev + 1])
@@ -676,10 +621,11 @@ def build_particle_tree_arrays_device(
             if n_lev <= 0:
                 continue
             out_lev = cla.empty(queue, (n_lev,), dtype=cnt_dtype)
-            evt = _launch_compiled(
-                prop_compiled,
-                queue=queue,
+            evt = prop_sched.launch(
+                queue,
                 wait_for=[evt],
+                checking_once=("child_ids_t",),
+                auto_events=False,
                 level_box_ids=all_box_ids_dev[l0:l1],
                 parent_ids_level=box_parent_ids_dev[l0:l1],
                 child_ids_t=child_ids_t_dev,
@@ -700,15 +646,15 @@ def build_particle_tree_arrays_device(
     # 5. Convert leaf starts/counts into particle starts/cumul
     box_starts_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
     box_cumul_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
-    evt = _launch_compiled(
-        tree_scale_box_ranges_schedule(tf, wg_size).compiled(ctx),
-        queue=queue,
+    evt = tree_scale_box_ranges_schedule(tf, wg_size).launch(
+        queue,
         wait_for=[evt],
+        auto_events=False,
         box_leaf_start=box_leaf_start_dev,
         subtree_leaves=subtree_leaves_dev,
         box_starts=box_starts_dev,
         box_cumul=box_cumul_dev,
-        n_q_points=int(n_q_points),
+        n_q_points=np.int64(n_q_points),
     )
 
     # 6. Invert leaf DFS permutation and reorder quadrature points on device
@@ -726,10 +672,10 @@ def build_particle_tree_arrays_device(
     leaf_dfs_pos_dev = _cast_dev(leaf_dfs_pos_2d.reshape(n_leaves), fin_dtype, evt)
     dfs_to_old_leaf_i64 = cla.empty(queue, (n_leaves,), dtype=cnt_dtype)
     dfs_leaf_box_ids_dev = cla.empty(queue, (n_leaves,), dtype=fin_dtype)
-    evt = _launch_compiled(
-        tree_scatter_leaf_order_schedule(tf, wg_size).compiled(ctx),
-        queue=queue,
-        wait_for=collect_events([evt], leaf_dfs_pos_dev),
+    evt = tree_scatter_leaf_order_schedule(tf, wg_size).launch(
+        queue,
+        wait_for=collect_events([evt], leaf_dfs_pos_dev) or None,
+        auto_events=False,
         leaf_dfs_pos=leaf_dfs_pos_dev,
         leaf_new_box_ids=leaf_new_box_ids_dev,
         dfs_to_old_leaf=dfs_to_old_leaf_i64,
@@ -737,29 +683,43 @@ def build_particle_tree_arrays_device(
     )
     dfs_to_old_leaf_dev = _cast_dev(dfs_to_old_leaf_i64, fin_dtype, evt)
 
-    q_points_dev = cla.to_device(
-        queue,
-        np.ascontiguousarray(q_points_host, dtype=coord_dtype).reshape(
-            n_leaves, n_q_points, dim
-        ),
-    )
-    reordered_sources_3d = cla.empty(
-        queue, (dim, n_leaves, n_q_points), dtype=coord_dtype
-    )
     particle_perm_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=cnt_dtype)
     inv_particle_perm_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=cnt_dtype)
-    evt = _launch_compiled(
-        tree_reorder_leaf_points_schedule(tf, wg_size).compiled(ctx),
-        queue=queue,
-        wait_for=collect_events([evt], dfs_to_old_leaf_dev),
-        q_points=q_points_dev,
+    evt = tree_build_leaf_perms_schedule(tf, wg_size).launch(
+        queue,
+        wait_for=collect_events([evt], dfs_to_old_leaf_dev) or None,
+        auto_events=False,
         dfs_to_old_leaf=dfs_to_old_leaf_dev,
         leaf_dfs_pos=leaf_dfs_pos_dev,
-        reordered_sources=reordered_sources_3d,
         particle_perm=particle_perm_2d,
         inv_particle_perm=inv_particle_perm_2d,
-        n_q_val=int(n_q_points),
+        n_q_val=np.int64(n_q_points),
     )
+
+    # Reorder each coordinate axis independently as a 2D (n_leaves, n_q_points)
+    # buffer so flat OpenCL indexing stays <= n_pts (avoiding 3*N > 2^31-1
+    # int32 wraparound) and peak device upload/buffer memory is cut ~3x.
+    reorder_axis_sched = tree_reorder_leaf_axis_schedule(tf, wg_size)
+    source_axes_2d: list[cla.Array] = []
+    for ax in range(dim):
+        q_ax_dev = cla.to_device(
+            queue,
+            np.ascontiguousarray(q_points_host[:, ax], dtype=coord_dtype).reshape(
+                n_leaves, n_q_points
+            ),
+        )
+        reordered_ax = cla.empty(queue, (n_leaves, n_q_points), dtype=coord_dtype)
+        evt = reorder_axis_sched.launch(
+            queue,
+            wait_for=collect_events([evt], q_ax_dev, dfs_to_old_leaf_dev) or None,
+            auto_events=False,
+            q_points_ax=q_ax_dev,
+            dfs_to_old_leaf=dfs_to_old_leaf_dev,
+            reordered_ax=reordered_ax,
+        )
+        attach_event(reordered_ax, evt)
+        source_axes_2d.append(reordered_ax)
+        del q_ax_dev
 
     # 7. Optional bottom-up bounding boxes and target radii
     target_radii_dev: cla.Array | None = None
@@ -774,24 +734,34 @@ def build_particle_tree_arrays_device(
         ).astype(coord_dtype)
         box_radii_dev = cla.to_device(queue, np.ascontiguousarray(box_radii_host))
         target_radii_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=coord_dtype)
-        lower_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
-        upper_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
-        evt = _launch_compiled(
-            tree_leaf_bbox_and_radii_schedule(tf, wg_size).compiled(ctx),
-            queue=queue,
-            wait_for=collect_events([evt], lower_unpadded, upper_unpadded),
-            reordered_sources=reordered_sources_3d,
+        evt = tree_leaf_radii_schedule(tf, wg_size).launch(
+            queue,
+            wait_for=collect_events([evt], box_radii_dev) or None,
+            auto_events=False,
             dfs_leaf_box_ids=dfs_leaf_box_ids_dev,
             box_radii_by_box=box_radii_dev,
             target_radii=target_radii_2d,
-            lower=lower_unpadded,
-            upper=upper_unpadded,
         )
+        lower_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
+        upper_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
+        leaf_bbox_sched = tree_leaf_axis_bbox_schedule(tf, wg_size)
+        for ax in range(dim):
+            evt = leaf_bbox_sched.launch(
+                queue,
+                wait_for=collect_events(
+                    [evt], source_axes_2d[ax], lower_unpadded, upper_unpadded
+                )
+                or None,
+                auto_events=False,
+                reordered_ax=source_axes_2d[ax],
+                dfs_leaf_box_ids=dfs_leaf_box_ids_dev,
+                box_radii_by_box=box_radii_dev,
+                lower_ax=lower_unpadded[ax],
+                upper_ax=upper_unpadded[ax],
+            )
         coord_itemsize = int(coord_dtype.itemsize)
         if n_bfs_levels > 1:
-            bbox_compiled = tree_level_accumulate_bbox_schedule(
-                tf, wg_size
-            ).compiled(ctx)
+            bbox_sched = tree_level_accumulate_bbox_schedule(tf, wg_size)
             big_pos = float(np.finfo(coord_dtype).max)
             big_neg = -big_pos
             for lev in range(n_bfs_levels - 2, -1, -1):
@@ -802,10 +772,10 @@ def build_particle_tree_arrays_device(
                     continue
                 lo_lev = cla.empty(queue, (dim, n_lev), dtype=coord_dtype)
                 hi_lev = cla.empty(queue, (dim, n_lev), dtype=coord_dtype)
-                evt = _launch_compiled(
-                    bbox_compiled,
-                    queue=queue,
+                evt = bbox_sched.launch(
+                    queue,
                     wait_for=[evt],
+                    auto_events=False,
                     child_ids_level=child_ids_t_dev[l0:l1],
                     level_box_ids=all_box_ids_dev[l0:l1],
                     lower_in=lower_unpadded,
@@ -850,7 +820,7 @@ def build_particle_tree_arrays_device(
             queue, upper_unpadded, aligned_nboxes, wait_for=[evt]
         )
 
-    # Pad 2D box arrays to aligned_nboxes and extract standalone 1D source axes
+    # Pad 2D box arrays to aligned_nboxes; per-axis source arrays are already 1D.
     box_centers_dev, evt = _pad_2d_axis1_device(
         queue, new_centers_unpadded, aligned_nboxes, wait_for=[evt]
     )
@@ -858,9 +828,9 @@ def build_particle_tree_arrays_device(
     box_child_ids_dev, evt = _pad_2d_axis1_device(
         queue, new_child_ids_cast, aligned_nboxes, wait_for=[evt]
     )
-    source_axes_dev, evt = _extract_contiguous_rows(
-        queue, reordered_sources_3d.reshape(dim, n_pts), wait_for=[evt]
-    )
+    source_axes_dev = [ax_2d.reshape(n_pts) for ax_2d in source_axes_2d]
+    for ax_1d in source_axes_dev:
+        attach_event(ax_1d, evt)
 
     attach_event(new_levels_dev, evt)
     attach_event(box_flags_dev, evt)
@@ -893,10 +863,14 @@ def build_particle_tree_arrays_device(
 
 __all__ = [
     "build_particle_tree_arrays_device",
+    "tree_build_leaf_perms_kernel",
+    "tree_build_leaf_perms_schedule",
     "tree_fill_parent_ids_kernel",
     "tree_fill_parent_ids_schedule",
-    "tree_leaf_bbox_and_radii_kernel",
-    "tree_leaf_bbox_and_radii_schedule",
+    "tree_leaf_axis_bbox_kernel",
+    "tree_leaf_axis_bbox_schedule",
+    "tree_leaf_radii_kernel",
+    "tree_leaf_radii_schedule",
     "tree_level_accumulate_bbox_kernel",
     "tree_level_accumulate_bbox_schedule",
     "tree_level_accumulate_counts_kernel",
@@ -905,8 +879,8 @@ __all__ = [
     "tree_level_propagate_dfs_starts_schedule",
     "tree_remap_boxes_kernel",
     "tree_remap_boxes_schedule",
-    "tree_reorder_leaf_points_kernel",
-    "tree_reorder_leaf_points_schedule",
+    "tree_reorder_leaf_axis_kernel",
+    "tree_reorder_leaf_axis_schedule",
     "tree_scale_box_ranges_kernel",
     "tree_scale_box_ranges_schedule",
     "tree_scatter_leaf_order_kernel",

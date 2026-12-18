@@ -65,7 +65,9 @@ from volumential.fmm.pde_conforming.config import (
     _parse_pde_kernel,
 )
 from volumential.fmm.pde_conforming.kernels import (
+    PDEList1CPUPlan,
     PDEList1GPUPlan,
+    build_pde_list1_cpu_plan,
     build_pde_list1_gpu_plan,
     run_box_disp_mass,
     run_compressed_list1_csr,
@@ -129,6 +131,7 @@ class _TargetKernelState:
     S_up_oct_by_lev: dict[int, _ParitySparseMatrixDev]
     l2p_by_lev: dict[int, dict[str, Any]]
     gpu_plan: PDEList1GPUPlan | None = None
+    cpu_plan: PDEList1CPUPlan | None = None
 
 
 def _nearfield_payload_for_kernel(
@@ -884,10 +887,21 @@ class BasePDEConformingEngine:
             pair_scale_cast = np.ascontiguousarray(
                 pair_scale_host[: plan.n_pairs].astype(self.dtype)
             )
+            tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
             gpu_plan: PDEList1GPUPlan | None = None
-            if resolve_transform_kind(queue, cfg.transform)[0] == "gpu":
+            cpu_plan: PDEList1CPUPlan | None = None
+            if tf_kind == "gpu":
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
                 gpu_plan = build_pde_list1_gpu_plan(
+                    queue,
+                    csr_starts_host,
+                    pair_sbox_host,
+                    pair_comp_cid,
+                    pair_scale_cast,
+                )
+            elif n_tgt_H >= 64:
+                pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
+                cpu_plan = build_pde_list1_cpu_plan(
                     queue,
                     csr_starts_host,
                     pair_sbox_host,
@@ -910,6 +924,7 @@ class BasePDEConformingEngine:
                     S_up_oct_by_lev=S_up_oct_by_lev,
                     l2p_by_lev={},
                     gpu_plan=gpu_plan,
+                    cpu_plan=cpu_plan,
                 )
             )
 
@@ -1000,7 +1015,6 @@ class BasePDEConformingEngine:
             self._box_gidx_c_dev,
             weights_dev=(self._inv_w_tree_dev if is_weighted else None),
             transform=tf,
-            cache_owner=self,
             allocator=alloc,
         )
         f_nd = f_flat.reshape(n_act, *q_shape)
@@ -1009,7 +1023,6 @@ class BasePDEConformingEngine:
             f_nd,
             self._c1d_dev,
             transform=tf,
-            cache_owner=self,
             wait_for=[evt],
             allocator=alloc,
         )
@@ -1019,7 +1032,6 @@ class BasePDEConformingEngine:
             queue, (n_act, self.n_src_raw), dtype=self.dtype, allocator=alloc
         )
         evt = run_extract_modes(
-            self,
             queue,
             cheb_nd.reshape(n_act, self.n_q),
             self._mode_flat_idx_dev,
@@ -1070,7 +1082,6 @@ class BasePDEConformingEngine:
             else self._box_range_dev[:n_boxes]
         )
         return run_parity_matvec(
-            self,
             self.wrangler.queue,
             x_dev,
             pmat,
@@ -1095,7 +1106,6 @@ class BasePDEConformingEngine:
     ) -> cl.Event:
         """Reconstruct ``q^d`` GL nodes from positive-octant parity sectors and scatter."""
         return run_octant_butterfly_scatter(
-            self,
             self.wrangler.queue,
             y_oct_dev,
             self._oct_meta,
@@ -1283,7 +1293,6 @@ class BasePDEConformingEngine:
                 queue, (plan.n_active_boxes,), dtype=self.dtype, allocator=alloc
             )
             evt = run_box_disp_mass(
-                self,
                 queue,
                 src_act_dev,
                 st.disp_w_src_dev,
@@ -1297,7 +1306,6 @@ class BasePDEConformingEngine:
             queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
         )
         evt = run_compressed_list1_csr(
-            self,
             queue,
             src_act_dev,
             st.T_cases_T_dev,
@@ -1309,6 +1317,7 @@ class BasePDEConformingEngine:
             n_pairs=plan.n_pairs,
             box_disp_mass_dev=box_disp_mass,
             gpu_plan=st.gpu_plan,
+            cpu_plan=st.cpu_plan,
             transform=tf,
             wait_for=[evt],
         )
@@ -2180,7 +2189,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
                 if info["is_direct_add"]:
                     evt = run_direct_add_l2p(
-                        self,
                         queue,
                         loc_view,
                         tgt_pos_dev,
@@ -2196,7 +2204,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                         queue, (n_lv, n_copy), dtype=self.dtype, allocator=alloc
                     )
                     evt = run_gather_scale_slice(
-                        self,
                         queue,
                         loc_view,
                         loc_ids_dev,
@@ -2227,7 +2234,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                         queue, (n_lv, n_tail), dtype=self.dtype, allocator=alloc
                     )
                     evt = run_gather_scale_slice(
-                        self,
                         queue,
                         loc_view,
                         loc_ids_dev,
@@ -3038,7 +3044,6 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                         queue, (n_lv, n_loc), dtype=self.dtype, allocator=alloc
                     )
                     evt = run_gather_scale_slice(
-                        self,
                         queue,
                         loc_lv_dev,
                         self._box_range_dev[:n_lv],

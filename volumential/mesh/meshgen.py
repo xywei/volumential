@@ -286,6 +286,16 @@ def build_geometry_info(
     if not isinstance(mesh, expected_cls):
         raise ValueError(f"expected {expected_cls.__name__} for dim={dim}")
 
+    box_id_dtype = np.dtype(mesh.boxtree._tree.box_id_dtype)
+    n_pts_total = int(mesh.n_active_cells()) * int(mesh.n_q_points)
+    max_pid = int(np.iinfo(box_id_dtype).max)
+    if n_pts_total > max_pid:
+        raise OverflowError(
+            f"particle count {n_pts_total} ({mesh.n_active_cells()} leaves x "
+            f"{mesh.n_q_points} points) exceeds boxtree {box_id_dtype} limit "
+            f"({max_pid}); reduce refinement level or quadrature order"
+        )
+
     q_points_host = mesh.get_q_points()
     q_weights_host = mesh.get_q_weights()
     q_points = obj_array_1d(

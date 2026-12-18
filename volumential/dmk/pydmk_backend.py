@@ -43,6 +43,7 @@ from scipy.special import k0
 import pyopencl as cl
 import pyopencl.array as cla
 
+from volumential._runtime.device import to_host
 from volumential.dmk.kernels import (
     LaplaceDMKKernel,
     StokesDMKKernel,
@@ -75,13 +76,6 @@ _TREE_API_NAMES = (
     "pdmk_tree_eval",
     "pdmk_tree_destroy",
 )
-
-
-def _to_host(ary: Any, queue: cl.CommandQueue | None) -> np.ndarray:
-    """Copy a PyOpenCL array or array-like to a host NumPy array."""
-    if isinstance(ary, cla.Array):
-        return np.asarray(ary.get(queue) if queue is not None else ary.get())
-    return np.asarray(ary)
 
 
 def _normalize_pydmk_kernel(
@@ -1484,21 +1478,21 @@ class PyDMKVolumeSolver:
         self.sources_tree = np.asfortranarray(
             np.stack(
                 [
-                    _to_host(tree.sources[a], queue).astype(np.float64)
+                    to_host(queue, tree.sources[a]).astype(np.float64)
                     for a in range(k_dim)
                 ],
                 axis=0,
             )
         )
         if getattr(tree, "user_source_ids", None) is not None:
-            self.user_source_ids = _to_host(tree.user_source_ids, queue).astype(
+            self.user_source_ids = to_host(queue, tree.user_source_ids).astype(
                 np.int64
             )
         else:
             self.user_source_ids = np.arange(self.n_pts, dtype=np.int64)
         if getattr(tree, "sorted_target_ids", None) is not None:
-            self.sorted_target_ids = _to_host(
-                tree.sorted_target_ids, queue
+            self.sorted_target_ids = to_host(
+                queue, tree.sorted_target_ids
             ).astype(np.int64)
         else:
             inv = np.empty(self.n_pts, dtype=np.int64)
@@ -1570,7 +1564,7 @@ class PyDMKVolumeSolver:
     ) -> np.ndarray | cla.Array:
         """Evaluate the volume potential for *density* on the boxtree nodes."""
         queue = self.queue
-        f_host = _to_host(density, queue).astype(np.float64, copy=False)
+        f_host = to_host(queue, density).astype(np.float64, copy=False)
         if f_host.shape != (self.n_pts,):
             raise ValueError(
                 f"density must have shape {(self.n_pts,)}, got {f_host.shape}"
@@ -1580,7 +1574,7 @@ class PyDMKVolumeSolver:
         if weights is None:
             w_tree = self.q_weights_tree
         else:
-            w_host = _to_host(weights, queue).astype(np.float64, copy=False)
+            w_host = to_host(queue, weights).astype(np.float64, copy=False)
             if w_host.shape != (self.n_pts,):
                 raise ValueError(
                     f"weights must have shape {(self.n_pts,)}, got {w_host.shape}"
@@ -1676,11 +1670,11 @@ def compare_with_pydmk(
         raise ValueError(f"n_warmup must be >= 0, got {n_warmup}")
 
     queue = getattr(volumential_solver, "queue", None)
-    f_host = _to_host(density, queue).astype(np.float64, copy=False)
+    f_host = to_host(queue, density).astype(np.float64, copy=False)
     w_host = (
         None
         if weights is None
-        else _to_host(weights, queue).astype(np.float64, copy=False)
+        else to_host(queue, weights).astype(np.float64, copy=False)
     )
 
     if isinstance(pydmk_solver, PyDMKVolumeSolver):
@@ -1698,7 +1692,7 @@ def compare_with_pydmk(
         src_tree = np.asfortranarray(
             np.stack(
                 [
-                    _to_host(tree.sources[a], queue).astype(np.float64)
+                    to_host(queue, tree.sources[a]).astype(np.float64)
                     for a in range(pydmk_solver.dim)
                 ],
                 axis=0,
@@ -1715,7 +1709,7 @@ def compare_with_pydmk(
             res = volumential_solver.evaluate(f_host)
         if queue is not None:
             queue.finish()
-        return _to_host(res, queue).astype(np.float64, copy=False)
+        return to_host(queue, res).astype(np.float64, copy=False)
 
     def _run_pydmk() -> np.ndarray:
         if isinstance(pydmk_solver, PyDMKVolumeSolver):
