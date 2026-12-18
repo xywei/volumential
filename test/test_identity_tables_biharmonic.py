@@ -808,19 +808,23 @@ def test_threshold_takes_the_magnitude_of_a_negative_center_potential():
     assert flipped.threshold_uncapped == setup.threshold_uncapped
 
 
-def test_3d_table_scale_is_the_largest_entry_of_the_table():
-    # r grows with the distance: the largest entries are at the far end of
-    # the 2:1 neighbourhood, not in the central row
+@pytest.mark.parametrize("dim", [3, 2])
+def test_table_scale_is_the_largest_entry_of_the_table(dim):
+    # the kernel grows with the distance: the largest entries are at the far
+    # end of the 2:1 neighbourhood, not in the central row
     for q in (2, 3, 4):
-        table, cert = build_identity_table(3, "Biharmonic", q)
+        table, cert = build_identity_table(dim, "Biharmonic", q)
         _, vals = table.get_reduced_table_data()
         stored = float(np.max(np.abs(vals)))
-        assert 0.8 * stored < cert.table_scale < 1.5 * stored, q
-    center_only = routes.make_route_setup(
-        3, InverseDistanceChannel(), AxisAlignedBox(1.0), IdentityBuildConfig())
-    laplace, _ = build_identity_table(3, "Laplace", 3)
-    assert center_only.table_scale == pytest.approx(
-        float(np.max(np.abs(laplace.get_reduced_table_data()[1]))), rel=0.2)
+        # the far corner lies beyond the farthest node, more so at low order
+        assert 0.8 * stored < cert.table_scale < 2.0 * stored, q
+    if dim == 3:
+        # for 1/r the central row holds the largest entries
+        center_only = routes.make_route_setup(
+            3, InverseDistanceChannel(), AxisAlignedBox(1.0), IdentityBuildConfig())
+        laplace, _ = build_identity_table(3, "Laplace", 3)
+        assert center_only.table_scale == pytest.approx(
+            float(np.max(np.abs(laplace.get_reduced_table_data()[1]))), rel=0.2)
 
 
 @pytest.mark.parametrize("dim", [3, 2])
