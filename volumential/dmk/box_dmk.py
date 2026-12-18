@@ -61,7 +61,7 @@ from scipy.special import gammainc
 import pyopencl as cl
 import pyopencl.array as cla
 
-from volumential._runtime.device import attach_event
+from volumential._runtime.device import attach_event, to_host
 from volumential._runtime.tensor_ops import (
     gather_leaf_particles,
     scatter_add_leaf_particles,
@@ -82,7 +82,6 @@ from volumential.dmk.solver import (
     DMKBoxTreeSolver,
     _build_list1_leaf_pairs,
     _resolve_plan_sigma,
-    _to_host,
 )
 from volumential.dmk.splitting import select_dmk_parameters
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
@@ -665,11 +664,11 @@ class BoxDMKLocalEvaluator:
 
         # Extract minimal tree metadata once on host
         root_extent = float(tree.root_extent)
-        box_levels = _to_host(tree.box_levels, queue).astype(np.int32)
+        box_levels = to_host(queue, tree.box_levels).astype(np.int32)
         n_boxes = int(box_levels.size)
-        box_centers = _to_host(tree.box_centers, queue)[:, :n_boxes].astype(np.float64)
-        box_child_ids = _to_host(tree.box_child_ids, queue)[:, :n_boxes].astype(np.int32)
-        box_source_counts = _to_host(tree.box_source_counts_nonchild, queue).astype(
+        box_centers = to_host(queue, tree.box_centers)[:, :n_boxes].astype(np.float64)
+        box_child_ids = to_host(queue, tree.box_child_ids)[:, :n_boxes].astype(np.int32)
+        box_source_counts = to_host(queue, tree.box_source_counts_nonchild).astype(
             np.int32
         )
 

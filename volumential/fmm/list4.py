@@ -529,34 +529,6 @@ class _LevelPlan:
     signs: cla.Array
 
 
-def _get_list4_compiled(
-    wrangler,
-    ctx: cl.Context,
-    transform_kind: str,
-    wg_size: int,
-    *,
-    split_k: bool,
-):
-    """Return a context-cached compiled Loopty call for :func:`apply_geometry_groups`."""
-    eff_wg = int(wg_size) if (transform_kind == "gpu" and split_k) else 1
-    key = (transform_kind, eff_wg, bool(split_k))
-
-    local_cache = getattr(wrangler, "_list4_loopty_compiled", None)
-    if local_cache is None:
-        local_cache = {}
-        wrangler._list4_loopty_compiled = local_cache
-    cached = local_cache.get(key)
-    if cached is not None and cached.context == ctx:
-        return cached
-
-    sched = list4_geometry_schedule(transform_kind, eff_wg, split_k=split_k)
-    compiled = sched.compiled(ctx).checking_once(
-        "gather", "dst_box", "matrix_ids", "octant_ids", "source_rows", "perms"
-    )
-    local_cache[key] = compiled
-    return compiled
-
-
 def _unit_columns(wrangler, level, nodes, center, *, rscale=None):
     """Evaluate sumpy P2L on one unit source per synthetic target."""
     queue = wrangler.queue
@@ -832,12 +804,21 @@ def apply_geometry_groups(wrangler, groups, strengths):
         wait_for = [e for a in arrays for e in a.events]
 
         split_k = transform_kind == "gpu" and ncoeff > wg_size
-        compiled = _get_list4_compiled(
-            wrangler, queue.context, transform_kind, wg_size, split_k=split_k
-        )
-        compiled(
-            queue=queue,
+        eff_wg = int(wg_size) if split_k else 1
+        evt = list4_geometry_schedule(
+            transform_kind, eff_wg, split_k=split_k
+        ).launch(
+            queue,
             wait_for=wait_for or None,
+            checking_once=(
+                "gather",
+                "dst_box",
+                "matrix_ids",
+                "octant_ids",
+                "source_rows",
+                "perms",
+            ),
+            auto_events=False,
             out=out_level,
             weights=weights,
             gather=gather,
@@ -849,8 +830,8 @@ def apply_geometry_groups(wrangler, groups, strengths):
             signs=plan.signs,
             perms=permutations,
         )
-        if compiled.last_event is not None:
-            result.add_event(compiled.last_event)
+        if evt is not None:
+            result.add_event(evt)
     return result
 
 

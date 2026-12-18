@@ -44,6 +44,11 @@ from volumential._runtime.device import (
     resolve_transform_kind,
     to_host,
 )
+from volumential._runtime.schedule import (
+    iter_csr_degree_buckets,
+    next_pow2_at_least,
+    parallel_2d,
+)
 from volumential.kernels.symmetry import (
     CASE_ENCODING_BIAS_DEFAULT,
     _extract_symmetry_source_direction,
@@ -344,41 +349,14 @@ def list1_box_disp_mass_schedule() -> Schedule:
     )
 
 
-def _list1_2d_schedule(
-    k: Any,
-    transform_kind: str,
-    wg_size: int = 0,
-    outer_wg_size: int = 1,
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``(ti, t)`` List 1 kernels."""
-    if transform_kind == "auto":
-        return Schedule(k, target="opencl").parallel_for((k.ti, k.t), device="auto")
-    if transform_kind == "cpu":
-        return Schedule(k, target="opencl").parallel_for((k.ti, k.t), device="cpu")
-    if transform_kind != "gpu":
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'auto', 'cpu', or 'gpu'"
-        )
-    in_wg = int(wg_size)
-    out_wg = int(outer_wg_size)
-    if in_wg < 0 or out_wg < 1:
-        raise ValueError(
-            f"wg_size must be >= 0 and outer_wg_size >= 1, got {wg_size!r}, {outer_wg_size!r}"
-        )
-    if in_wg == 0:
-        return Schedule(k, target="opencl").on_groups(k.ti).on_items(k.t)
-    return Schedule(k, target="opencl").parallel_for(
-        (k.ti, k.t), local_size=(out_wg, in_wg)
-    )
-
-
 @lru_cache(maxsize=64)
 def list1_zero_targets_schedule(
     transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_zero_targets``."""
-    return _list1_2d_schedule(
-        list1_zero_targets, transform_kind, wg_size, outer_wg_size
+    k = list1_zero_targets
+    return parallel_2d(
+        k, k.ti, k.t, transform_kind, wg_size, outer_wg_size, allow_zero_wg=True
     )
 
 
@@ -387,7 +365,10 @@ def list1_add_disp_schedule(
     transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_add_disp``."""
-    return _list1_2d_schedule(list1_add_disp, transform_kind, wg_size, outer_wg_size)
+    k = list1_add_disp
+    return parallel_2d(
+        k, k.ti, k.t, transform_kind, wg_size, outer_wg_size, allow_zero_wg=True
+    )
 
 
 @lru_cache(maxsize=64)
@@ -395,7 +376,10 @@ def list1_add_ext_schedule(
     transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_add_ext``."""
-    return _list1_2d_schedule(list1_add_ext, transform_kind, wg_size, outer_wg_size)
+    k = list1_add_ext
+    return parallel_2d(
+        k, k.ti, k.t, transform_kind, wg_size, outer_wg_size, allow_zero_wg=True
+    )
 
 
 @lru_cache(maxsize=64)
@@ -436,8 +420,9 @@ def list1_canon_csr_gpu_schedule(
     transform_kind: str = "gpu", wg_size: int = 0, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_canon_csr_gpu``."""
-    return _list1_2d_schedule(
-        list1_canon_csr_gpu, transform_kind, wg_size, outer_wg_size
+    k = list1_canon_csr_gpu
+    return parallel_2d(
+        k, k.ti, k.t, transform_kind, wg_size, outer_wg_size, allow_zero_wg=True
     )
 
 
@@ -1021,12 +1006,6 @@ class List1CanonGPUPlan:
     empty_target_gather_idx_dev: cla.Array | None
 
 
-def _next_pow2_at_least(n: int, floor: int = 32) -> int:
-    """Return the smallest power of two at least ``max(n, floor)``."""
-    v = max(int(n), int(floor))
-    return 1 << (v - 1).bit_length()
-
-
 def _choose_list1_local_params(
     queue: cl.CommandQueue,
     n_q_val: int,
@@ -1041,7 +1020,7 @@ def _choose_list1_local_params(
     local_mem = int(dev.local_mem_size)
     if max_wg < 1 or local_mem < 1:
         return None
-    nq_cap = _next_pow2_at_least(n_q_val, 32)
+    nq_cap = next_pow2_at_least(n_q_val, 32)
     if (2 * nq_cap) * int(itemsize) > local_mem // 2:
         return None
     max_wg_pow2 = 1 << (max_wg.bit_length() - 1)
@@ -1052,33 +1031,6 @@ def _choose_list1_local_params(
     else:
         target_wg = 128
     return nq_cap, max(min(target_wg, max_wg_pow2), 1)
-
-
-def _compute_list1_degree_buckets(counts: np.ndarray) -> list[tuple[int, int]]:
-    """Group positive per-box neighbor counts into ``(lo, hi)`` dense buckets."""
-    pos = counts[counts > 0]
-    if pos.size == 0:
-        return []
-    u_cnts = np.unique(pos)
-    if u_cnts.size == 1:
-        c = int(u_cnts[0])
-        return [(c, c)]
-    if u_cnts.size <= 4 and pos.size >= 256:
-        return [(int(c), int(c)) for c in u_cnts.tolist()]
-
-    edges: list[tuple[int, int]] = []
-    lo = int(u_cnts[0])
-    hi = lo
-    for c_raw in u_cnts[1:].tolist():
-        c = int(c_raw)
-        if c <= max(lo + 2, int(lo * 1.35)):
-            hi = c
-        else:
-            edges.append((lo, hi))
-            lo = c
-            hi = c
-    edges.append((lo, hi))
-    return edges
 
 
 def build_list1_canon_gpu_plan(
@@ -1100,8 +1052,7 @@ def build_list1_canon_gpu_plan(
         if empty_rows.size > 0
         else None
     )
-    edges = _compute_list1_degree_buckets(counts)
-    if not edges or plan.n_pairs == 0:
+    if plan.n_pairs == 0 or not np.any(counts > 0):
         return List1CanonGPUPlan(
             buckets=(), empty_target_gather_idx_dev=empty_tgt_dev
         )
@@ -1110,56 +1061,26 @@ def build_list1_canon_gpu_plan(
     mat_h = np.asarray(pair_mat_id_rows.get(queue=queue), dtype=np.int32)
     case_h = np.asarray(pair_case_rows.get(queue=queue), dtype=np.int32)
     scale_h = np.asarray(pair_scale_rows.get(queue=queue), dtype=np.float64)
-    buckets: list[List1CanonGPUBucket] = []
-
-    for lo, hi in edges:
-        rows = np.flatnonzero((counts >= lo) & (counts <= hi))
-        if rows.size == 0:
-            continue
-        b_counts = counts[rows]
-        b_max = int(b_counts.max())
-        b_starts = starts[rows]
-        if lo == hi or bool(np.all(b_counts == b_max)):
-            gather = b_starts[:, None] + np.arange(b_max, dtype=np.int64)[None, :]
-            sbox_2d = np.ascontiguousarray(sbox_h[gather], dtype=np.int32)
-            mat_2d = np.ascontiguousarray(mat_h[gather], dtype=np.int32)
-            case_2d = np.ascontiguousarray(case_h[gather], dtype=np.int32)
-            scale_2d = np.ascontiguousarray(scale_h[gather], dtype=np.float64)
-        else:
-            n_b_val = int(rows.size)
-            sbox_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
-            mat_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
-            case_2d = np.zeros((n_b_val, b_max), dtype=np.int32)
-            scale_2d = np.zeros((n_b_val, b_max), dtype=np.float64)
-            col_grid = np.broadcast_to(
-                np.arange(b_max, dtype=np.int64)[None, :], (n_b_val, b_max)
-            )
-            valid = col_grid < b_counts[:, None]
-            flat_src = np.repeat(b_starts, b_counts) + col_grid[valid]
-            sbox_2d[valid] = sbox_h[flat_src]
-            mat_2d[valid] = mat_h[flat_src]
-            case_2d[valid] = case_h[flat_src]
-            scale_2d[valid] = scale_h[flat_src]
-
-        buckets.append(
-            List1CanonGPUBucket(
-                target_gather_idx_dev=cla.to_device(
-                    queue, np.ascontiguousarray(tgt_gidx_h[rows])
-                ),
-                pair_sbox_dev=cla.to_device(queue, sbox_2d),
-                pair_mat_id_dev=cla.to_device(queue, mat_2d),
-                pair_case_dev=cla.to_device(queue, case_2d),
-                pair_scale_dev=cla.to_device(queue, scale_2d),
-            )
+    buckets = [
+        List1CanonGPUBucket(
+            target_gather_idx_dev=cla.to_device(
+                queue, np.ascontiguousarray(tgt_gidx_h[rows])
+            ),
+            pair_sbox_dev=cla.to_device(queue, sbox_2d),
+            pair_mat_id_dev=cla.to_device(queue, mat_2d),
+            pair_case_dev=cla.to_device(queue, case_2d),
+            pair_scale_dev=cla.to_device(queue, scale_2d),
         )
-
+        for rows, (sbox_2d, mat_2d, case_2d, scale_2d) in iter_csr_degree_buckets(
+            starts, (sbox_h, mat_h, case_h, scale_h)
+        )
+    ]
     return List1CanonGPUPlan(
         buckets=tuple(buckets), empty_target_gather_idx_dev=empty_tgt_dev
     )
 
 
 def _get_or_build_list1_gpu_plan(
-    wrangler: Any,
     queue: cl.CommandQueue,
     plan: List1CanonicalCSRPlan,
     target_gather_dev: cla.Array,
@@ -1169,7 +1090,6 @@ def _get_or_build_list1_gpu_plan(
     pair_scale_rows: cla.Array,
 ) -> List1CanonGPUPlan:
     """Return a plan-owned :class:`List1CanonGPUPlan`, built lazily per context."""
-    _ = wrangler
     ctx = queue.context
     cached = plan._gpu_plan_cache.get(ctx)
     if cached is not None:
@@ -1203,22 +1123,6 @@ def _record_wrangler_executor(
     cached = local_cache.get(key)
     if cached is None or cached.context != ctx:
         local_cache[key] = sched.compiled(ctx)
-
-
-def _resolve_transform_kind(
-    queue: cl.CommandQueue,
-    n_q_val: int,
-    requested: str = "auto",
-    work_itemsize: int = 16,
-) -> str:
-    """Choose ``'cpu'`` or ``'gpu'`` Loopty transform for *queue* and *n_q_val*."""
-    _ = n_q_val, work_itemsize
-    if requested not in ("auto", "cpu", "gpu"):
-        raise ValueError(
-            f"unknown list1_transform={requested!r}; expected 'auto', 'cpu', or 'gpu'"
-        )
-    kind, _ = resolve_transform_kind(queue, requested)
-    return kind
 
 
 def execute_list1_loopy(
@@ -1269,14 +1173,7 @@ def execute_list1_loopy(
         plan.target_ext_table_lev_dev is not None
         and plan.target_ext_scale_dev is not None
     )
-    transform_kind = _resolve_transform_kind(
-        queue, n_q_val, transform, work_itemsize=work_dtype.itemsize
-    )
-    _, gpu_wg_cap = (
-        resolve_transform_kind(queue, "gpu")
-        if transform_kind == "gpu"
-        else ("cpu", 1)
-    )
+    transform_kind, gpu_wg_cap = resolve_transform_kind(queue, transform)
     gpu_in_wg, gpu_out_wg = (
         choose_gpu_2d_wg(queue, gpu_wg_cap, n_q_val, plan.n_tboxes)
         if transform_kind == "gpu"
@@ -1417,14 +1314,15 @@ def execute_list1_loopy(
     if transform_kind == "cpu":
         _run_cpu_main()
     else:
-        local_params = _choose_list1_local_params(
-            queue, n_q_val, int(work_dtype.itemsize)
+        local_params = (
+            _choose_list1_local_params(queue, n_q_val, int(work_dtype.itemsize))
+            if (mode_coefs_dev.flags.c_contiguous and out_pot_dev.flags.c_contiguous)
+            else None
         )
         used_local = False
         if local_params is not None:
             nq_cap, local_wg = local_params
             gpu_plan = _get_or_build_list1_gpu_plan(
-                wrangler,
                 queue,
                 plan,
                 target_gather_idx,
@@ -1885,8 +1783,159 @@ def apply_list1_tables(
 # {{{ Fused point-quadrature List 1 correction
 
 
-def _to_host_arr(ary: Any, queue: cl.CommandQueue) -> np.ndarray:
-    return to_host(queue, ary)
+def _validate_near_field_tables(
+    near_field_table: NearFieldInteractionTable | Sequence[NearFieldInteractionTable],
+    *,
+    quad_order: int | None,
+    potential_kind: int,
+    caller: str,
+) -> tuple[list[NearFieldInteractionTable], int, int, float]:
+    """Validate normalized near-field tables and return ``(tables, dim, q_order, ext0)``."""
+    tables = _normalize_table_list(near_field_table)
+    table0 = tables[0]
+    dim = int(table0.dim)
+    q_order = int(table0.quad_order) if quad_order is None else int(quad_order)
+    table0_extent = float(table0.source_box_extent)
+    for idx, tbl in enumerate(tables):
+        if not tbl.is_built:
+            raise RuntimeError(
+                f"NearFieldInteractionTable must be built before passing to {caller}"
+            )
+        if int(tbl.dim) != dim or int(tbl.quad_order) != q_order:
+            raise ValueError(
+                f"near_field_table[{idx}] has dim={tbl.dim}, "
+                f"quad_order={tbl.quad_order}; expected dim={dim}, "
+                f"quad_order={q_order}"
+            )
+        expected_ext = table0_extent * (0.5**idx)
+        if abs(float(tbl.source_box_extent) - expected_ext) > 1e-12 * max(
+            expected_ext, 1.0
+        ):
+            raise ValueError(
+                f"near_field_table[{idx}] extent {tbl.source_box_extent} != "
+                f"expected dyadic extent {expected_ext}"
+            )
+    if potential_kind == 2:
+        for idx, tbl in enumerate(tables):
+            ext_vals = np.asarray(tbl.kernel_exterior_normalizers)
+            if (
+                ext_vals.shape != (tbl.n_q_points,)
+                or not np.all(np.isfinite(ext_vals))
+                or np.any(ext_vals.imag != 0)
+                or np.any(ext_vals.real <= 0)
+            ):
+                raise ValueError(
+                    f"near_field_table[{idx}] requires finite, real, positive "
+                    "kernel_exterior_normalizers at every target for "
+                    "potential_kind=2; call build_kernel_exterior_normalizer_table"
+                )
+    return tables, dim, q_order, table0_extent
+
+
+def _extract_list1_tree_host(
+    queue: cl.CommandQueue, tree: Any, trav: Any
+) -> dict[str, Any]:
+    """Extract List 1 tree/traversal host arrays and active source level bounds."""
+    box_levels = to_host(queue, tree.box_levels).astype(np.int32)
+    box_centers = to_host(queue, tree.box_centers).astype(np.float64)
+    box_target_starts = to_host(queue, tree.box_target_starts).astype(np.int64)
+    raw_counts = to_host(queue, tree.box_target_counts_nonchild).astype(np.int32)
+    counts_nonchild = np.zeros(int(box_centers.shape[1]), dtype=np.int32)
+    counts_nonchild[: len(raw_counts)] = raw_counts
+
+    target_boxes = to_host(queue, trav.target_boxes).astype(np.int32)
+    starts = to_host(queue, trav.neighbor_source_boxes_starts).astype(np.int64)
+    lists = to_host(queue, trav.neighbor_source_boxes_lists).astype(np.int32)
+
+    active_src_boxes = (
+        lists[counts_nonchild[lists] > 0]
+        if lists.size
+        else target_boxes[counts_nonchild[target_boxes] > 0]
+    )
+    max_tree_lev = int(np.max(box_levels)) if box_levels.size else 0
+    if active_src_boxes.size:
+        min_src_lev = int(np.min(box_levels[active_src_boxes]))
+        max_src_lev = int(np.max(box_levels[active_src_boxes]))
+    else:
+        min_src_lev = max_tree_lev
+        max_src_lev = max_tree_lev
+    return {
+        "box_levels": box_levels,
+        "box_centers": box_centers,
+        "box_target_starts": box_target_starts,
+        "raw_counts": raw_counts,
+        "counts_nonchild": counts_nonchild,
+        "target_boxes": target_boxes,
+        "starts": starts,
+        "lists": lists,
+        "max_tree_lev": max_tree_lev,
+        "min_src_lev": min_src_lev,
+        "max_src_lev": max_src_lev,
+    }
+
+
+def _finalize_fused_list1_orbit_plan(
+    queue: cl.CommandQueue,
+    tree: Any,
+    raw_orbit: GroupedOrbitMatrices,
+    th: dict[str, Any],
+    *,
+    fused_mats: np.ndarray,
+    fused_mode_nmlz: np.ndarray,
+    fused_ext_nmlz: np.ndarray,
+    n_q: int,
+    dim: int,
+    root_extent: float,
+    potential_kind: int,
+    case_encoding_bias: float,
+    caller: str,
+) -> tuple[GroupedOrbitMatrices, GroupedOrbitDeviceData, List1CanonicalCSRPlan]:
+    """Pack fused per-level canonical matrices, upload to device, and build the CSR plan."""
+    min_src_lev = int(th["min_src_lev"])
+    orbit_data = GroupedOrbitMatrices(
+        canonical_matrices=np.ascontiguousarray(fused_mats),
+        case_to_orbit=raw_orbit.case_to_orbit,
+        case_fwd_perm=raw_orbit.case_fwd_perm,
+        case_inv_perm=raw_orbit.case_inv_perm,
+        case_sign=raw_orbit.case_sign,
+        mode_nmlz=np.ascontiguousarray(fused_mode_nmlz),
+        exterior_mode_nmlz=np.ascontiguousarray(fused_ext_nmlz),
+        case_indices=raw_orbit.case_indices,
+        encoding_base=raw_orbit.encoding_base,
+        encoding_shift=raw_orbit.encoding_shift,
+        n_q_points=n_q,
+        n_tables=int(fused_mats.shape[0]),
+        dim=dim,
+        canon_cases=raw_orbit.canon_cases,
+    )
+    orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
+    particle_local_ids = _compute_box_local_ids(queue, tree, n_q)
+    list1_plan = build_list1_loopy_plan(
+        queue=queue,
+        orbit_data=orbit_data,
+        box_centers=th["box_centers"],
+        box_levels=th["box_levels"],
+        box_target_starts=th["box_target_starts"],
+        box_target_counts=th["counts_nonchild"],
+        particle_local_ids=np.asarray(particle_local_ids.get(queue), dtype=np.int32),
+        target_boxes=th["target_boxes"],
+        neighbor_source_boxes_starts=th["starts"],
+        neighbor_source_boxes_lists=th["lists"],
+        root_extent=root_extent,
+        table_root_extent=root_extent * (0.5**min_src_lev),
+        table_starting_level=min_src_lev,
+        case_encoding_bias=float(case_encoding_bias),
+        scaling_power=0,
+        has_log_disp=False,
+        per_level_tables=True,
+        potential_kind=potential_kind,
+    )
+    if list1_plan is None:
+        raise ValueError(
+            f"{caller} requires every non-empty leaf box to hold "
+            f"exactly {n_q} quadrature nodes"
+        )
+    return orbit_data, orbit_dev, list1_plan
 
 
 class FusedPointQuadList1Correction:
@@ -1939,46 +1988,13 @@ class FusedPointQuadList1Correction:
         if scale_rule not in ("none", "homogeneous", "log_const", "biharmonic_2d"):
             raise ValueError(f"unknown scale_rule={scale_rule!r}")
 
-        tables = _normalize_table_list(near_field_table)
+        tables, dim, q_order, table0_extent = _validate_near_field_tables(
+            near_field_table,
+            quad_order=quad_order,
+            potential_kind=potential_kind,
+            caller="FusedPointQuadList1Correction",
+        )
         table0 = tables[0]
-        dim = int(table0.dim)
-        q_order = int(table0.quad_order) if quad_order is None else int(quad_order)
-        table0_extent = float(table0.source_box_extent)
-        for idx, tbl in enumerate(tables):
-            if not tbl.is_built:
-                raise RuntimeError(
-                    "NearFieldInteractionTable must be built before passing to "
-                    "FusedPointQuadList1Correction"
-                )
-            if int(tbl.dim) != dim or int(tbl.quad_order) != q_order:
-                raise ValueError(
-                    f"near_field_table[{idx}] has dim={tbl.dim}, "
-                    f"quad_order={tbl.quad_order}; expected dim={dim}, "
-                    f"quad_order={q_order}"
-                )
-            expected_ext = table0_extent * (0.5**idx)
-            if abs(float(tbl.source_box_extent) - expected_ext) > 1e-12 * max(
-                expected_ext, 1.0
-            ):
-                raise ValueError(
-                    f"near_field_table[{idx}] extent {tbl.source_box_extent} != "
-                    f"expected dyadic extent {expected_ext}"
-                )
-
-        if potential_kind == 2:
-            for idx, tbl in enumerate(tables):
-                ext_vals = np.asarray(tbl.kernel_exterior_normalizers)
-                if (
-                    ext_vals.shape != (tbl.n_q_points,)
-                    or not np.all(np.isfinite(ext_vals))
-                    or np.any(ext_vals.imag != 0)
-                    or np.any(ext_vals.real <= 0)
-                ):
-                    raise ValueError(
-                        f"near_field_table[{idx}] requires finite, real, positive "
-                        "kernel_exterior_normalizers at every target for "
-                        "potential_kind=2; call build_kernel_exterior_normalizer_table"
-                    )
 
         self.queue = queue
         self.dim = dim
@@ -1993,32 +2009,11 @@ class FusedPointQuadList1Correction:
         assert canon_cases is not None
 
         root_extent = float(tree.root_extent)
-        box_levels = _to_host_arr(tree.box_levels, queue).astype(np.int32)
-        box_centers = _to_host_arr(tree.box_centers, queue).astype(np.float64)
-        box_target_starts = _to_host_arr(tree.box_target_starts, queue).astype(np.int64)
-        raw_counts = _to_host_arr(tree.box_target_counts_nonchild, queue).astype(
-            np.int32
-        )
-        aligned_nboxes = int(box_centers.shape[1])
-        counts_nonchild = np.zeros(aligned_nboxes, dtype=np.int32)
-        counts_nonchild[: len(raw_counts)] = raw_counts
-
-        target_boxes = _to_host_arr(trav.target_boxes, queue).astype(np.int32)
-        starts = _to_host_arr(trav.neighbor_source_boxes_starts, queue).astype(np.int64)
-        lists = _to_host_arr(trav.neighbor_source_boxes_lists, queue).astype(np.int32)
-
-        active_src_boxes = (
-            lists[counts_nonchild[lists] > 0]
-            if lists.size
-            else target_boxes[counts_nonchild[target_boxes] > 0]
-        )
-        max_tree_lev = int(np.max(box_levels)) if box_levels.size else 0
-        if active_src_boxes.size:
-            min_src_lev = int(np.min(box_levels[active_src_boxes]))
-            max_src_lev = int(np.max(box_levels[active_src_boxes]))
-        else:
-            min_src_lev = max_tree_lev
-            max_src_lev = max_tree_lev
+        th = _extract_list1_tree_host(queue, tree, trav)
+        box_levels = th["box_levels"]
+        raw_counts = th["raw_counts"]
+        min_src_lev = th["min_src_lev"]
+        max_src_lev = th["max_src_lev"]
 
         table_starting_level = int(round(math.log2(root_extent / table0_extent)))
 
@@ -2200,59 +2195,28 @@ class FusedPointQuadList1Correction:
         self.canonical_pt_quad_matrices = pt_quad_mats
         self.canonical_corr_matrices = fused_mats
 
-        self.orbit_data = GroupedOrbitMatrices(
-            canonical_matrices=np.ascontiguousarray(fused_mats),
-            case_to_orbit=raw_orbit.case_to_orbit,
-            case_fwd_perm=raw_orbit.case_fwd_perm,
-            case_inv_perm=raw_orbit.case_inv_perm,
-            case_sign=raw_orbit.case_sign,
-            mode_nmlz=np.ascontiguousarray(fused_mode_nmlz),
-            exterior_mode_nmlz=np.ascontiguousarray(fused_ext_nmlz),
-            case_indices=raw_orbit.case_indices,
-            encoding_base=raw_orbit.encoding_base,
-            encoding_shift=raw_orbit.encoding_shift,
-            n_q_points=self.n_q,
-            n_tables=n_active_levs,
+        self.orbit_data, self.orbit_dev, list1_plan = _finalize_fused_list1_orbit_plan(
+            queue,
+            tree,
+            raw_orbit,
+            th,
+            fused_mats=fused_mats,
+            fused_mode_nmlz=fused_mode_nmlz,
+            fused_ext_nmlz=fused_ext_nmlz,
+            n_q=self.n_q,
             dim=dim,
-            canon_cases=canon_cases,
-        )
-        self.orbit_dev = upload_grouped_orbit_matrices(queue, self.orbit_data)
-
-        particle_local_ids = _compute_box_local_ids(queue, tree, self.n_q)
-        list1_plan = build_list1_loopy_plan(
-            queue=queue,
-            orbit_data=self.orbit_data,
-            box_centers=box_centers,
-            box_levels=box_levels,
-            box_target_starts=box_target_starts,
-            box_target_counts=counts_nonchild,
-            particle_local_ids=np.asarray(
-                particle_local_ids.get(queue), dtype=np.int32
-            ),
-            target_boxes=target_boxes,
-            neighbor_source_boxes_starts=starts,
-            neighbor_source_boxes_lists=lists,
             root_extent=root_extent,
-            table_root_extent=root_extent * (0.5**min_src_lev),
-            table_starting_level=min_src_lev,
-            case_encoding_bias=float(case_encoding_bias),
-            scaling_power=0,
-            has_log_disp=False,
-            per_level_tables=True,
             potential_kind=self.potential_kind,
+            case_encoding_bias=case_encoding_bias,
+            caller="FusedPointQuadList1Correction",
         )
-        if list1_plan is None:
-            raise ValueError(
-                "FusedPointQuadList1Correction requires every non-empty leaf box "
-                f"to hold exactly {self.n_q} quadrature nodes"
-            )
         self.list1_plan = list1_plan
 
         # Exact tree-order quadrature weights derived from box extents & table0.q_points
         n_pts_val = int(tree.nsources)
         q_w_tree = np.zeros(n_pts_val, dtype=np.float64)
         box_gidx = np.asarray(list1_plan.box_gather_idx_dev.get(queue), dtype=np.int64)
-        box_source_starts = _to_host_arr(tree.box_source_starts, queue).astype(np.int64)
+        box_source_starts = to_host(queue, tree.box_source_starts).astype(np.int64)
         full_bids = np.flatnonzero(np.asarray(raw_counts) == self.n_q)
         if full_bids.size > 0 and list1_plan.n_active_boxes > 0:
             act_mins = np.min(box_gidx, axis=1)

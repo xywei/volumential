@@ -58,6 +58,7 @@ from volumential._runtime.device import (
     ensure_contiguous_device,
     resolve_transform_kind,
 )
+from volumential._runtime.schedule import parallel_1d, parallel_2d
 from volumential._runtime.tensor_ops import (
     _launch_with_wg_fallback,
     _local_mem_budget_bytes,
@@ -770,24 +771,55 @@ def _validate_transform(transform_kind: str, wg_size: int, outer_wg_size: int = 
     return in_wg, out_wg
 
 
+def _gpu_3d_group_schedule(
+    k: Any, outer: Any, g1: Any, g0: Any, inner: Any, wg: int, out_wg: int
+) -> Schedule:
+    """Build a 3-group-axis GPU schedule mapping ``(outer, g1, g0, inner)``."""
+    sched = Schedule(k, target="opencl")
+    if wg == 1 and out_wg > 1:
+        return (
+            sched.split(outer, out_wg)
+            .on_groups(outer.outer, axis=2)
+            .on_items(outer.inner, axis=0)
+            .on_groups(g1, axis=1)
+            .on_groups(g0, axis=0)
+        )
+    if out_wg > 1:
+        return (
+            sched.split(outer, out_wg)
+            .on_groups(outer.outer, axis=2)
+            .on_items(outer.inner, axis=1)
+            .on_groups(g1, axis=1)
+            .on_groups(g0, axis=0)
+            .split(inner, wg)
+            .on_items(inner.inner, axis=0)
+        )
+    return (
+        sched.on_groups(outer, axis=2)
+        .on_groups(g1, axis=1)
+        .on_groups(g0, axis=0)
+        .split(inner, wg)
+        .on_items(inner.inner, axis=0)
+    )
+
+
 @lru_cache(maxsize=32)
 def split_optional_index_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
     """Build a checked OpenCL schedule for ``split_optional_index_kernel``."""
-    wg, _ = _validate_transform(transform_kind, wg_size)
-    k = split_optional_index_kernel
-    if transform_kind == "gpu":
-        return Schedule(k, target="opencl").parallel_for(k.b, local_size=wg)
-    return Schedule(k, target="opencl").parallel_for(k.b, device="cpu")
+    return parallel_1d(
+        split_optional_index_kernel,
+        split_optional_index_kernel.b,
+        transform_kind,
+        wg_size,
+        allow_auto=False,
+    )
 
 
 @lru_cache(maxsize=32)
 def scale_sog_mats_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
     """Build a checked OpenCL schedule for ``scale_sog_mats_kernel``."""
-    wg, _ = _validate_transform(transform_kind, wg_size)
     k = scale_sog_mats_kernel
-    if transform_kind == "gpu":
-        return Schedule(k, target="opencl").parallel_for((k.m, k.j), local_size=(1, wg))
-    return Schedule(k, target="opencl").on_groups(k.m)
+    return parallel_2d(k, k.m, k.j, transform_kind, wg_size, 1, allow_auto=False)
 
 
 @lru_cache(maxsize=64)
@@ -799,10 +831,8 @@ def pw_colleague_translate_schedule(
     if dim == 2:
         k = pw_colleague_translate_2d_kernel
         if transform_kind == "gpu":
-            return (
-                Schedule(k, target="opencl")
-                .on_groups(k.k0, axis=1 if wg == 1 else 2)
-                .parallel_for((k.bt, k.k1), local_size=(out_wg, wg))
+            return parallel_2d(
+                k, k.bt, k.k1, "gpu", wg, out_wg, extra_group_loop=k.k0, allow_auto=False
             )
         return (
             Schedule(k, target="opencl")
@@ -812,34 +842,7 @@ def pw_colleague_translate_schedule(
     if dim == 3:
         k = pw_colleague_translate_3d_kernel
         if transform_kind == "gpu":
-            if wg == 1 and out_wg > 1:
-                return (
-                    Schedule(k, target="opencl")
-                    .split(k.bt, out_wg)
-                    .on_groups(k.bt.outer, axis=2)
-                    .on_items(k.bt.inner, axis=0)
-                    .on_groups(k.k0, axis=1)
-                    .on_groups(k.k1, axis=0)
-                )
-            if out_wg > 1:
-                return (
-                    Schedule(k, target="opencl")
-                    .split(k.bt, out_wg)
-                    .on_groups(k.bt.outer, axis=2)
-                    .on_items(k.bt.inner, axis=1)
-                    .on_groups(k.k0, axis=1)
-                    .on_groups(k.k1, axis=0)
-                    .split(k.k2, wg)
-                    .on_items(k.k2.inner, axis=0)
-                )
-            return (
-                Schedule(k, target="opencl")
-                .on_groups(k.bt, axis=2)
-                .on_groups(k.k0, axis=1)
-                .on_groups(k.k1, axis=0)
-                .split(k.k2, wg)
-                .on_items(k.k2.inner, axis=0)
-            )
+            return _gpu_3d_group_schedule(k, k.bt, k.k0, k.k1, k.k2, wg, out_wg)
         return (
             Schedule(k, target="opencl")
             .on_groups(k.bt, axis=2)
@@ -855,34 +858,7 @@ def _pw_axis_shift_schedule_impl(
     """Shared checked schedule builder for directional PW shift kernels."""
     wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
     if transform_kind == "gpu":
-        if wg == 1 and out_wg > 1:
-            return (
-                Schedule(k, target="opencl")
-                .split(k.b, out_wg)
-                .on_groups(k.b.outer, axis=2)
-                .on_items(k.b.inner, axis=0)
-                .on_groups(k.bo, axis=1)
-                .on_groups(k.k_ax, axis=0)
-            )
-        if out_wg > 1:
-            return (
-                Schedule(k, target="opencl")
-                .split(k.b, out_wg)
-                .on_groups(k.b.outer, axis=2)
-                .on_items(k.b.inner, axis=1)
-                .on_groups(k.bo, axis=1)
-                .on_groups(k.k_ax, axis=0)
-                .split(k.r, wg)
-                .on_items(k.r.inner, axis=0)
-            )
-        return (
-            Schedule(k, target="opencl")
-            .on_groups(k.b, axis=2)
-            .on_groups(k.bo, axis=1)
-            .on_groups(k.k_ax, axis=0)
-            .split(k.r, wg)
-            .on_items(k.r.inner, axis=0)
-        )
+        return _gpu_3d_group_schedule(k, k.b, k.bo, k.k_ax, k.r, wg, out_wg)
     return Schedule(k, target="opencl").on_groups(k.b)
 
 
@@ -911,15 +887,10 @@ def pw_axis_shift_symbol_schedule(
     transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pw_axis_shift_symbol_kernel``."""
-    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
     k = pw_axis_shift_symbol_kernel
-    if transform_kind == "gpu":
-        return (
-            Schedule(k, target="opencl")
-            .on_groups(k.o, axis=1 if wg == 1 else 2)
-            .parallel_for((k.b, k.k_ax), local_size=(out_wg, wg))
-        )
-    return Schedule(k, target="opencl").on_groups(k.b)
+    return parallel_2d(
+        k, k.b, k.k_ax, transform_kind, wg_size, outer_wg_size, extra_group_loop=k.o, allow_auto=False
+    )
 
 
 def _sog_sweep_schedule_impl(
@@ -933,10 +904,8 @@ def _sog_sweep_schedule_impl(
     """
     wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
     if transform_kind == "gpu":
-        return (
-            Schedule(k, target="opencl")
-            .on_groups(k.m, axis=1 if wg == 1 else 2)
-            .parallel_for((k.bt, k.r), local_size=(out_wg, wg))
+        return parallel_2d(
+            k, k.bt, k.r, "gpu", wg, out_wg, extra_group_loop=k.m, allow_auto=False
         )
     return (
         Schedule(k, target="opencl")
@@ -986,34 +955,20 @@ def box_dmk_sog_self_fused_schedule(
     wg_size: int = 1,
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_sog_self_{2d,3d}_fused_kernel``."""
-    wg, _ = _validate_transform(transform_kind, wg_size)
-    if dim == 2:
-        k = box_dmk_sog_self_2d_fused_kernel.specialize(
-            q_ord=int(q_order), accumulate=bool(accumulate)
-        )
-    elif dim == 3:
-        k = box_dmk_sog_self_3d_fused_kernel.specialize(
-            q_ord=int(q_order), accumulate=bool(accumulate)
-        )
-    else:
+    if dim not in (2, 3):
         raise ValueError(f"box_dmk_sog_self supports dim=2 or 3, got {dim!r}")
-    if transform_kind == "gpu":
-        return Schedule(k, target="opencl").parallel_for(k.bt, local_size=wg)
-    return Schedule(k, target="opencl").on_groups(k.bt, axis=0)
+    base = box_dmk_sog_self_2d_fused_kernel if dim == 2 else box_dmk_sog_self_3d_fused_kernel
+    k = base.specialize(q_ord=int(q_order), accumulate=bool(accumulate))
+    return parallel_1d(k, k.bt, transform_kind, wg_size, allow_auto=False)
 
 
 def _sog_reduce_schedule_impl(
     k: Any, transform_kind: str, wg_size: int, outer_wg_size: int
 ) -> Schedule:
     """Shared checked schedule builder for Box-DMK SOG reduce kernels."""
-    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
-    if transform_kind == "gpu":
-        return (
-            Schedule(k, target="opencl")
-            .on_groups(k.o, axis=1 if wg == 1 else 2)
-            .parallel_for((k.bt, k.i), local_size=(out_wg, wg))
-        )
-    return Schedule(k, target="opencl").on_groups(k.bt)
+    return parallel_2d(
+        k, k.bt, k.i, transform_kind, wg_size, outer_wg_size, extra_group_loop=k.o, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1052,10 +1007,8 @@ def box_dmk_csr_sog_axis_schedule(
         else box_dmk_csr_sog_axis_mid_kernel
     )
     if transform_kind == "gpu":
-        return (
-            Schedule(k, target="opencl")
-            .on_groups(k.m, axis=1 if wg == 1 else 2)
-            .parallel_for((k.p_idx, k.r), local_size=(out_wg, wg))
+        return parallel_2d(
+            k, k.p_idx, k.r, "gpu", wg, out_wg, extra_group_loop=k.m, allow_auto=False
         )
     return (
         Schedule(k, target="opencl")
@@ -1070,13 +1023,10 @@ def box_dmk_csr_sog_reduce_schedule(
     transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_csr_sog_reduce_kernel``."""
-    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
     k = box_dmk_csr_sog_reduce_kernel
-    if transform_kind == "gpu":
-        return Schedule(k, target="opencl").parallel_for(
-            (k.bt, k.ni), local_size=(out_wg, wg)
-        )
-    return Schedule(k, target="opencl").on_groups(k.bt)
+    return parallel_2d(
+        k, k.bt, k.ni, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1096,13 +1046,9 @@ def box_dmk_laplacian_schedule(
             if add_self
             else box_dmk_laplacian_2d_step_kernel
         )
-        if transform_kind == "gpu":
-            return (
-                Schedule(k, target="opencl")
-                .on_groups(k.i0, axis=1 if wg == 1 else 2)
-                .parallel_for((k.bt, k.i1), local_size=(out_wg, wg))
-            )
-        return Schedule(k, target="opencl").on_groups(k.bt)
+        return parallel_2d(
+            k, k.bt, k.i1, transform_kind, wg, out_wg, extra_group_loop=k.i0, allow_auto=False
+        )
     if dim == 3:
         k = (
             box_dmk_laplacian_3d_self_kernel
@@ -1110,34 +1056,7 @@ def box_dmk_laplacian_schedule(
             else box_dmk_laplacian_3d_step_kernel
         )
         if transform_kind == "gpu":
-            if wg == 1 and out_wg > 1:
-                return (
-                    Schedule(k, target="opencl")
-                    .split(k.bt, out_wg)
-                    .on_groups(k.bt.outer, axis=2)
-                    .on_items(k.bt.inner, axis=0)
-                    .on_groups(k.i0, axis=1)
-                    .on_groups(k.i1, axis=0)
-                )
-            if out_wg > 1:
-                return (
-                    Schedule(k, target="opencl")
-                    .split(k.bt, out_wg)
-                    .on_groups(k.bt.outer, axis=2)
-                    .on_items(k.bt.inner, axis=1)
-                    .on_groups(k.i0, axis=1)
-                    .on_groups(k.i1, axis=0)
-                    .split(k.i2, wg)
-                    .on_items(k.i2.inner, axis=0)
-                )
-            return (
-                Schedule(k, target="opencl")
-                .on_groups(k.bt, axis=2)
-                .on_groups(k.i0, axis=1)
-                .on_groups(k.i1, axis=0)
-                .split(k.i2, wg)
-                .on_items(k.i2.inner, axis=0)
-            )
+            return _gpu_3d_group_schedule(k, k.bt, k.i0, k.i1, k.i2, wg, out_wg)
         return Schedule(k, target="opencl").on_groups(k.bt)
     raise ValueError(f"box_dmk_apply_laplacian_tail supports dim=2 or 3, got {dim}")
 
@@ -1147,13 +1066,10 @@ def box_dmk_scaled_add_schedule(
     transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_scaled_add_kernel``."""
-    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
     k = box_dmk_scaled_add_kernel
-    if transform_kind == "gpu":
-        return Schedule(k, target="opencl").parallel_for(
-            (k.bt, k.ni), local_size=(out_wg, wg)
-        )
-    return Schedule(k, target="opencl").on_groups(k.bt)
+    return parallel_2d(
+        k, k.bt, k.ni, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 # }}}
@@ -1323,12 +1239,10 @@ def pw_colleague_translate(
     *,
     accumulate: bool = False,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate diagonal colleague plane-wave translation on device."""
-    _ = cache_owner
     src_arr = ensure_contiguous_device(queue, src_pw_dev, wait_for=wait_for)
     sym_arr = ensure_contiguous_device(queue, symbol_dev, wait_for=wait_for)
     starts_arr = ensure_contiguous_device(queue, csr_starts_dev, wait_for=wait_for)
@@ -1495,12 +1409,10 @@ def pw_directional_colleague_translate(
     out_pw_dev: cla.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Factored 1D directional plane-wave colleague translation on a complete grid."""
-    _ = cache_owner
     src_arr = ensure_contiguous_device(queue, src_pw_dev, wait_for=wait_for)
     sym_arr = ensure_contiguous_device(queue, symbol_dev, wait_for=wait_for)
     if src_arr.ndim not in (4, 5):
@@ -1779,12 +1691,10 @@ def box_dmk_directional_sog(
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate uniform-grid Box-DMK Sum-of-Gaussians via ``dim`` directional sweeps."""
-    _ = cache_owner
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     a0_arr = ensure_contiguous_device(queue, a0_dev, wait_for=wait_for)
     am_arr = ensure_contiguous_device(queue, am_dev, wait_for=wait_for)
@@ -2024,7 +1934,6 @@ def box_dmk_sog_self(
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
@@ -2042,7 +1951,6 @@ def box_dmk_sog_self(
       buffers**.
     - Falls back to chunked directional sweeps for unusually large ``q``.
     """
-    _ = cache_owner
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     a0_arr = ensure_contiguous_device(queue, a0_dev, wait_for=wait_for)
     cw_arr = ensure_contiguous_device(queue, c_weights_dev, wait_for=wait_for)
@@ -2265,12 +2173,10 @@ def box_dmk_csr_sog(
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate adaptive 2:1 CSR Box-DMK Sum-of-Gaussians completely on device."""
-    _ = cache_owner
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     mats_arr = ensure_contiguous_device(queue, mats_1d_dev, wait_for=wait_for)
     lw_arr = ensure_contiguous_device(queue, lev_weights_dev, wait_for=wait_for)
@@ -2479,12 +2385,10 @@ def box_dmk_apply_laplacian_tail(
     u_leaf_dev: cla.Array,
     *,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Accumulate heat-semigroup tail ``sum_{n=0}^{N} gamma_n * (Delta^n f)`` on device."""
-    _ = cache_owner
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     d2_arr = ensure_contiguous_device(queue, d2_dev, wait_for=wait_for)
     ih2_arr = ensure_contiguous_device(queue, inv_h2_dev, wait_for=wait_for)

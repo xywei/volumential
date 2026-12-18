@@ -773,3 +773,82 @@ def test_uniform_boxtree_edge_cases_and_max_nboxes(ctx_factory, monkeypatch):
         queue, root_vertex=np.array([-1.0, -1.0]), root_extent=2.0, nlevels=2
     )
     assert bt_ok.nboxes == 5
+
+
+def test_tree_per_axis_int64_index_safety_and_overflow_guards(ctx_factory):
+    """Verify per-axis 2D tree kernels avoid 3*N int32 wraparound & guard >= 2^31."""
+    from types import SimpleNamespace
+
+    from loopty.executor import emit_code
+
+    from volumential._runtime.tensor_ops import _chunk_offsets, contains_nonfinite
+    from volumential.mesh import _tree_kernels as tk
+    from volumential.mesh.meshgen import build_geometry_info
+
+    # 1. Per-axis tree kernels have strictly 2D (n_leaves, n_q) domains (no dim*N)
+    #    and use 64-bit long arithmetic for particle/leaf range scaling.
+    reorder_code = emit_code(
+        tk.tree_reorder_leaf_axis_schedule("cpu").specialize(T_coord=np.float64)
+    )
+    assert "n_leaves" in reorder_code and "n_q" in reorder_code
+    assert "dim" not in reorder_code
+    bbox_code = emit_code(
+        tk.tree_leaf_axis_bbox_schedule("cpu").specialize(T_coord=np.float64)
+    )
+    assert "n_leaves" in bbox_code and "n_q" in bbox_code
+    assert "dim" not in bbox_code
+    perm_code = emit_code(
+        tk.tree_build_leaf_perms_schedule("cpu").specialize(T_pid=np.int32)
+    )
+    assert "long const n_q_val" in perm_code
+    scale_code = emit_code(
+        tk.tree_scale_box_ranges_schedule("cpu").specialize(T_id=np.int32)
+    )
+    assert "long const n_q_points" in scale_code
+
+    # 2. Clean OverflowError when particle count exceeds int32 max (2^31 - 1)
+    queue = cl.CommandQueue(ctx_factory())
+    over_i32 = int(np.iinfo(np.int32).max) + 1
+    with pytest.raises(OverflowError, match="int32"):
+        _chunk_offsets(queue, over_i32, "cpu")
+    with pytest.raises(OverflowError, match="int32"):
+        tk.build_particle_tree_arrays_device(
+            queue,
+            old_child_ids_host=np.zeros((8, 1), dtype=np.int32),
+            old_centers_host=np.zeros((3, 1), dtype=np.float64),
+            old_levels_host=np.zeros(1, dtype=np.uint8),
+            box_order_old_host=np.zeros(1, dtype=np.int32),
+            old_to_new_host=np.zeros(1, dtype=np.int32),
+            edge_children_host=np.empty(0, dtype=np.int32),
+            edge_parents_host=np.empty(0, dtype=np.int32),
+            bfs_level_starts_host=np.array([0, 1], dtype=np.int32),
+            old_leaf_boxes_host=np.zeros(1, dtype=np.int32),
+            q_points_host=SimpleNamespace(shape=(over_i32, 3)),
+            root_extent=1.0,
+            box_id_dtype=np.dtype(np.int32),
+            box_level_dtype=np.dtype(np.uint8),
+            coord_dtype=np.dtype(np.float64),
+            flag_dtype=np.dtype(np.uint8),
+            leaf_flag=1,
+            parent_flag=2,
+        )
+    from volumential.mesh.meshgen import MeshGen3D
+
+    fake_mesh = object.__new__(MeshGen3D)
+    fake_mesh.boxtree = SimpleNamespace(
+        _tree=SimpleNamespace(box_id_dtype=np.dtype(np.int32))
+    )
+    fake_mesh.n_active_cells = lambda: over_i32
+    fake_mesh.n_q_points = 1
+    with pytest.raises(OverflowError, match="int32"):
+        build_geometry_info(queue.context, queue, dim=3, q_order=1, mesh=fake_mesh)
+
+    # 3. Loopty contains_nonfinite detects NaN/Inf on float64 and complex128
+    for arr_np, expected in (
+        (np.array([1.0, -2.5, 0.0], dtype=np.float64), False),
+        (np.array([1.0, np.nan, 0.0], dtype=np.float64), True),
+        (np.array([1.0, -np.inf], dtype=np.float64), True),
+        (np.array([1.0 + 2.0j, -3.0 + 0.0j], dtype=np.complex128), False),
+        (np.array([1.0 + np.inf * 1j, 0.0 + 0.0j], dtype=np.complex128), True),
+    ):
+        assert contains_nonfinite(queue, cl.array.to_device(queue, arr_np)) is expected

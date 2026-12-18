@@ -38,7 +38,7 @@ from loopty import (
     program,
     reduce_sum,
 )
-from loopty.math import real, where
+from loopty.math import imag, isfinite, real, where
 
 from volumential._runtime.device import (
     attach_event,
@@ -47,6 +47,7 @@ from volumential._runtime.device import (
     ensure_contiguous_device,
     resolve_transform_kind,
 )
+from volumential._runtime.schedule import parallel_1d, parallel_2d
 
 
 T_any = DType("T_any", default=Real)
@@ -77,24 +78,6 @@ _DEFAULT_GPU_MAX_WG = 256
 
 #: Portable cap (bytes) on per-thread private 1D staging buffer in fused 3D GPU kernels.
 _DEFAULT_PRIVATE_SLICE_CAP = 512
-
-
-def _launch_compiled(
-    compiled: Any,
-    *,
-    queue: cl.CommandQueue,
-    wait_for: Sequence[cl.Event] | None,
-    **kwargs: Any,
-) -> cl.Event:
-    """Invoke *compiled* via thread-safe ``compiled.launch`` and return its event.
-
-    Retained as a thin compatibility helper for external callers in other
-    subpackages (``tables`` and ``mesh``) that pass pre-compiled handles.
-    """
-    evt = compiled.launch(
-        queue, wait_for=wait_for or None, auto_events=False, **kwargs
-    )
-    return evt or cl.enqueue_marker(queue, wait_for=wait_for or None)
 
 
 def _is_complex_dtype(dtype: np.dtype) -> bool:
@@ -680,6 +663,30 @@ def count_indexed_mismatch_kernel(
 
 
 @kernel
+def count_nonfinite_kernel(
+    vals: Arr[Fin[n_blocks], blk, T_x],
+    out: Arr[Fin[n_blocks], np.int64],
+    *,
+    is_complex: Const[bool] = False,
+):
+    """Count per-block non-finite floating or complex entries on device."""
+    for b in out.dom:
+        if is_complex:
+            out[b] = reduce_sum(
+                where(
+                    isfinite(real(vals[b, j])) & isfinite(imag(vals[b, j])),
+                    0,
+                    1,
+                )
+                for j in vals.dom[b]
+            )
+        else:
+            out[b] = reduce_sum(
+                where(isfinite(vals[b, j]), 0, 1) for j in vals.dom[b]
+            )
+
+
+@kernel
 def modulo_int_kernel(
     ids: Arr[Fin[n], T_int],
     divisor: T_int,
@@ -732,65 +739,17 @@ def permute_leaf_factored_kernel(
 # {{{ Checked OpenCL schedules (loopty 0.9 parallel_for + fuse_stages)
 
 
-def _schedule_1d(
-    k: Any, loop: Any, transform_kind: str, wg_size: int
-) -> Schedule:
-    """Build a checked 1D OpenCL schedule using ``Schedule.parallel_for``."""
-    if transform_kind == "gpu":
-        wg = int(wg_size)
-        if wg < 1:
-            raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
-        return Schedule(k, target="opencl").parallel_for(loop, local_size=wg)
-    if transform_kind == "cpu":
-        return Schedule(k, target="opencl").parallel_for(loop, device="cpu")
-    raise ValueError(
-        f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-    )
-
-
-def _schedule_2d(
-    k: Any,
-    outer_loop: Any,
-    inner_loop: Any,
-    transform_kind: str,
-    wg_size: int,
-    outer_wg_size: int,
-    *,
-    extra_group_loop: Any | None = None,
-) -> Schedule:
-    """Build a checked 2D OpenCL schedule using ``Schedule.parallel_for``."""
-    if transform_kind == "gpu":
-        in_wg = int(wg_size)
-        out_wg = int(outer_wg_size)
-        if in_wg < 1 or out_wg < 1:
-            raise ValueError(
-                f"wg_size and outer_wg_size must be >= 1, got {wg_size!r}, {outer_wg_size!r}"
-            )
-        base = Schedule(k, target="opencl")
-        if extra_group_loop is not None:
-            base = base.on_groups(extra_group_loop, axis=1 if in_wg == 1 else 2)
-        return base.parallel_for(
-            (outer_loop, inner_loop), local_size=(out_wg, in_wg)
-        )
-    if transform_kind == "cpu":
-        return Schedule(k, target="opencl").parallel_for(
-            (outer_loop, inner_loop), device="cpu"
-        )
-    raise ValueError(
-        f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-    )
-
-
 @lru_cache(maxsize=16)
 def _pack_int_to_inexact_schedule(
     transform_kind: str = "cpu", wg_size: int = 64
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pack_int_to_inexact_kernel``."""
-    return _schedule_1d(
+    return parallel_1d(
         pack_int_to_inexact_kernel,
         pack_int_to_inexact_kernel.i,
         transform_kind,
         wg_size,
+        allow_auto=False,
     )
 
 
@@ -800,7 +759,7 @@ def contract_axis_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``contract_axis_kernel``."""
     k = contract_axis_kernel
-    return _schedule_2d(
+    return parallel_2d(
         k,
         k.b,
         k.r,
@@ -808,6 +767,7 @@ def contract_axis_schedule(
         wg_size,
         outer_wg_size,
         extra_group_loop=k.o,
+        allow_auto=False,
     )
 
 
@@ -1216,7 +1176,9 @@ def gather_boxes_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``gather_boxes_kernel``."""
     k = gather_boxes_kernel
-    return _schedule_2d(k, k.i, k.s, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(
+        k, k.i, k.s, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1225,7 +1187,9 @@ def scatter_boxes_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``scatter_boxes_kernel``."""
     k = scatter_boxes_kernel
-    return _schedule_2d(k, k.i, k.s, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(
+        k, k.i, k.s, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1242,7 +1206,9 @@ def gather_leaf_particles_schedule(
         if weighted
         else gather_leaf_particles_kernel
     )
-    return _schedule_2d(k, k.leaf, k.m, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(
+        k, k.leaf, k.m, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1251,7 +1217,9 @@ def scatter_add_leaf_particles_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``scatter_add_leaf_particles_kernel``."""
     k = scatter_add_leaf_particles_kernel
-    return _schedule_2d(k, k.leaf, k.m, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(
+        k, k.leaf, k.m, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1260,33 +1228,23 @@ def copy_2d_contiguous_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``copy_2d_contiguous_kernel``."""
     k = copy_2d_contiguous_kernel
-    return _schedule_2d(k, k.i, k.j, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(
+        k, k.i, k.j, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=16)
-def invert_permutation_schedule(
-    transform_kind: str = "cpu", wg_size: int = 64
-) -> Schedule:
+def invert_permutation_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
     """Build a checked OpenCL schedule for ``invert_permutation_kernel``."""
-    return _schedule_1d(
-        invert_permutation_kernel,
-        invert_permutation_kernel.i,
-        transform_kind,
-        wg_size,
-    )
+    k = invert_permutation_kernel
+    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
-def count_out_of_range_schedule(
-    transform_kind: str = "cpu", wg_size: int = 64
-) -> Schedule:
+def count_out_of_range_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
     """Build a checked OpenCL schedule for ``count_out_of_range_kernel``."""
-    return _schedule_1d(
-        count_out_of_range_kernel,
-        count_out_of_range_kernel.b,
-        transform_kind,
-        wg_size,
-    )
+    k = count_out_of_range_kernel
+    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
@@ -1294,35 +1252,29 @@ def count_indexed_mismatch_schedule(
     transform_kind: str = "cpu", wg_size: int = 64
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``count_indexed_mismatch_kernel``."""
-    return _schedule_1d(
-        count_indexed_mismatch_kernel,
-        count_indexed_mismatch_kernel.b,
-        transform_kind,
-        wg_size,
-    )
+    k = count_indexed_mismatch_kernel
+    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
-def modulo_int_schedule(
-    transform_kind: str = "cpu", wg_size: int = 64
-) -> Schedule:
+def count_nonfinite_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
+    """Build a checked OpenCL schedule for ``count_nonfinite_kernel``."""
+    k = count_nonfinite_kernel
+    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
+
+
+@lru_cache(maxsize=16)
+def modulo_int_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
     """Build a checked OpenCL schedule for ``modulo_int_kernel``."""
-    return _schedule_1d(
-        modulo_int_kernel, modulo_int_kernel.i, transform_kind, wg_size
-    )
+    k = modulo_int_kernel
+    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=16)
-def expand_csr_row_ids_schedule(
-    transform_kind: str = "cpu", wg_size: int = 64
-) -> Schedule:
+def expand_csr_row_ids_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
     """Build a checked OpenCL schedule for ``expand_csr_row_ids_kernel``."""
-    return _schedule_1d(
-        expand_csr_row_ids_kernel,
-        expand_csr_row_ids_kernel.r,
-        transform_kind,
-        wg_size,
-    )
+    k = expand_csr_row_ids_kernel
+    return parallel_1d(k, k.r, transform_kind, wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=64)
@@ -1331,7 +1283,9 @@ def permute_leaf_local_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``permute_leaf_local_kernel``."""
     k = permute_leaf_local_kernel
-    return _schedule_2d(k, k.leaf, k.q, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(
+        k, k.leaf, k.q, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1340,7 +1294,9 @@ def permute_leaf_factored_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``permute_leaf_factored_kernel``."""
     k = permute_leaf_factored_kernel
-    return _schedule_2d(k, k.leaf, k.q, transform_kind, wg_size, outer_wg_size)
+    return parallel_2d(
+        k, k.leaf, k.q, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
 
 
 # }}}
@@ -1429,7 +1385,6 @@ def contract_axis(
     out_dtype: np.dtype | type | None = None,
     accumulate: bool = False,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
@@ -1448,11 +1403,9 @@ def contract_axis(
         for complex inputs extracts the real part directly inside the kernel.
     :arg accumulate: if True, add into *out_dev* instead of overwriting.
     :arg transform: schedule selection (``'auto'``, ``'cpu'``, or ``'gpu'``).
-    :arg cache_owner: deprecated no-op (caching is automatic per OpenCL context).
     :arg wait_for: optional OpenCL events to wait for.
     :returns: ``(out_dev, event)``.
     """
-    _ = cache_owner
     outer_size = int(outer_size)
     n_in = int(n_in)
     n_out = int(n_out)
@@ -1554,7 +1507,6 @@ def tensor_contract_nd(
     out_dtype: np.dtype | type | None = None,
     accumulate: bool = False,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
@@ -1574,7 +1526,6 @@ def tensor_contract_nd(
       budget, executes sequential 1D sweeps via :func:`contract_axis` in the
       optimal axis order.
     """
-    _ = cache_owner
     mats = [ensure_contiguous_device(queue, m) for m in mats_dev]
     dim = len(mats)
     if dim < 1:
@@ -1760,12 +1711,10 @@ def gather_boxes(
     *,
     out_dev: cla.Array | None = None,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Gather selected box slices ``out[i, ...] = src[indices[i], ...]`` on device."""
-    _ = cache_owner
     src_arr = ensure_contiguous_device(queue, src_dev)
     idx_arr = ensure_contiguous_device(queue, indices_dev, wait_for=wait_for)
     if idx_arr.ndim != 1:
@@ -1824,7 +1773,6 @@ def scatter_boxes(
     *,
     accumulate: bool = True,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Scatter (or add) box slices ``out[indices[i], ...] (+)= src[i, ...]`` on device.
@@ -1832,7 +1780,6 @@ def scatter_boxes(
     The destination indices in *indices_dev* must be pairwise distinct so no
     atomic operations are needed.
     """
-    _ = cache_owner
     src_arr = ensure_contiguous_device(queue, src_dev)
     idx_arr = ensure_contiguous_device(queue, indices_dev, wait_for=wait_for)
     if not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous:
@@ -1886,7 +1833,6 @@ def gather_leaf_particles(
     weights_dev: cla.Array | np.ndarray | None = None,
     out_dev: cla.Array | None = None,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
@@ -1897,7 +1843,6 @@ def gather_leaf_particles(
     :arg weights_dev: optional shape ``(n_pts,)`` quadrature weights multiplied
         in-kernel.
     """
-    _ = cache_owner
     val_arr = ensure_contiguous_device(queue, values_dev)
     idx_arr = ensure_contiguous_device(queue, gather_idx_dev, wait_for=wait_for)
     w_arr = (
@@ -1916,7 +1861,14 @@ def gather_leaf_particles(
         )
 
     n_ch_val = int(val_arr.shape[0])
+    n_pts_val = int(val_arr.shape[1])
     n_leaves_val, n_q_val = int(idx_arr.shape[0]), int(idx_arr.shape[1])
+    max_i32 = (1 << 31) - 1
+    if n_ch_val * n_pts_val > max_i32 or n_leaves_val * n_ch_val * n_q_val > max_i32:
+        raise OverflowError(
+            f"gather_leaf_particles flat element count exceeds int32 OpenCL indexing "
+            f"limit ({max_i32}): values={val_arr.shape}, out={(n_leaves_val, n_ch_val, n_q_val)}"
+        )
     val_dtype = np.dtype(val_arr.dtype)
     w_dtype = np.dtype(w_arr.dtype) if w_arr is not None else None
 
@@ -1984,14 +1936,12 @@ def scatter_add_leaf_particles(
     *,
     accumulate: bool = True,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Scatter (or add) leaf box values ``(n_leaves, n_ch, n_q)`` into ``(n_ch, n_pts)``.
 
     Each leaf must own disjoint particle indices in *gather_idx_dev*.
     """
-    _ = cache_owner
     box_arr = ensure_contiguous_device(queue, box_values_dev)
     idx_arr = ensure_contiguous_device(queue, gather_idx_dev, wait_for=wait_for)
     if not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous:
@@ -2006,6 +1956,12 @@ def scatter_add_leaf_particles(
         raise ValueError("out_dev must have shape (n_ch, n_pts)")
 
     n_leaves_val, n_ch_val, n_q_val = (int(s) for s in box_arr.shape)
+    max_i32 = (1 << 31) - 1
+    if int(out_dev.size) > max_i32 or n_leaves_val * n_ch_val * n_q_val > max_i32:
+        raise OverflowError(
+            f"scatter_add_leaf_particles flat element count exceeds int32 OpenCL "
+            f"indexing limit ({max_i32}): box_values={box_arr.shape}, out={out_dev.shape}"
+        )
     events = collect_events(wait_for, box_arr, idx_arr, out_dev)
     if n_leaves_val == 0 or n_ch_val == 0 or n_q_val == 0:
         evt = cl.enqueue_marker(queue, wait_for=events or None)
@@ -2039,9 +1995,14 @@ def _chunk_offsets(
     queue: cl.CommandQueue, n_elems: int, transform_kind: str
 ) -> tuple[int, cla.Array]:
     """Partition ``0..n_elems`` into balanced block offsets for parallel device reductions."""
+    n_total = int(n_elems)
+    if n_total > (1 << 31) - 1:
+        raise OverflowError(
+            f"device reduction size {n_total} exceeds int32 CSR offset limit ({(1 << 31) - 1})"
+        )
     max_blocks = 256 if transform_kind == "gpu" else 64
-    n_blks = max(1, min(int(n_elems), max_blocks))
-    offsets_h = np.linspace(0, int(n_elems), n_blks + 1, dtype=np.int32)
+    n_blks = max(1, min(n_total, max_blocks))
+    offsets_h = np.linspace(0, n_total, n_blks + 1, dtype=np.int64).astype(np.int32)
     return n_blks, cla.to_device(queue, offsets_h)
 
 
@@ -2051,12 +2012,10 @@ def copy_2d_contiguous(
     *,
     out_dev: cla.Array | None = None,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Copy a 2D (e.g. Fortran-contiguous) device array into C-contiguous storage."""
-    _ = cache_owner
     if not isinstance(src_dev, cla.Array) or src_dev.ndim != 2:
         raise ValueError("copy_2d_contiguous requires a 2D pyopencl.array.Array")
     nr, nc = int(src_dev.shape[0]), int(src_dev.shape[1])
@@ -2104,12 +2063,10 @@ def invert_permutation(
     mapped_ids_dev: cla.Array,
     *,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Invert a 1D device permutation ``inv_ids[mapped_ids[i]] = i`` on device."""
-    _ = cache_owner
     src_arr = ensure_contiguous_device(queue, mapped_ids_dev, wait_for=wait_for)
     if src_arr.ndim != 1:
         raise ValueError(
@@ -2146,6 +2103,37 @@ def invert_permutation(
     return out_arr, evt
 
 
+def _run_block_count(
+    sched_fn: Any,
+    queue: cl.CommandQueue,
+    ragged_arg: str,
+    flat: cla.Array,
+    *,
+    transform: str,
+    wait_for: Sequence[cl.Event] | None,
+    extra_arrays: tuple[cla.Array, ...] = (),
+    **kwargs: Any,
+) -> int:
+    """Run a ragged per-block ``int64`` reduction kernel and sum block counts on host."""
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    n_blks, offsets_dev = _chunk_offsets(queue, int(flat.size), transform_kind)
+    block_counts = cla.empty(queue, (n_blks,), dtype=np.int64)
+    events = collect_events(wait_for, flat, offsets_dev, block_counts, *extra_arrays)
+    evt = _launch_with_wg_fallback(
+        sched_fn,
+        queue,
+        transform_kind,
+        (wg_size,),
+        (1,),
+        wait_for=events,
+        out=block_counts,
+        **{ragged_arg: Rows(flat, offsets=offsets_dev)},
+        **kwargs,
+    )
+    attach_event(block_counts, evt)
+    return int(np.sum(block_counts.get(queue)))
+
+
 def count_out_of_range(
     queue: cl.CommandQueue,
     values_dev: cla.Array,
@@ -2153,34 +2141,22 @@ def count_out_of_range(
     hi: int,
     *,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> int:
     """Count integer entries in *values_dev* outside ``[lo, hi)`` on device."""
-    _ = cache_owner
     arr = ensure_contiguous_device(queue, values_dev, wait_for=wait_for)
-    n_val = int(arr.size)
-    if n_val == 0:
+    if int(arr.size) == 0:
         return 0
-    flat = arr.ravel()
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    n_blks, offsets_dev = _chunk_offsets(queue, n_val, transform_kind)
-    block_counts = cla.empty(queue, (n_blks,), dtype=np.int64)
-    events = collect_events(wait_for, flat, offsets_dev, block_counts)
-    evt = _launch_with_wg_fallback(
+    return _run_block_count(
         count_out_of_range_schedule,
         queue,
-        transform_kind,
-        (wg_size,),
-        (1,),
-        wait_for=events,
-        vals=Rows(flat, offsets=offsets_dev),
+        "vals",
+        arr.ravel(),
+        transform=transform,
+        wait_for=wait_for,
         lo=np.int64(lo),
         hi=np.int64(hi),
-        out=block_counts,
     )
-    attach_event(block_counts, evt)
-    return int(np.sum(block_counts.get(queue)))
 
 
 def count_indexed_mismatch(
@@ -2190,34 +2166,49 @@ def count_indexed_mismatch(
     expected: int,
     *,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> int:
     """Count entries where ``values_dev[indices_dev[i]] != expected`` on device."""
-    _ = cache_owner
     vals = ensure_contiguous_device(queue, values_dev, wait_for=wait_for).ravel()
     idxs = ensure_contiguous_device(queue, indices_dev, wait_for=wait_for).ravel()
-    n_val = int(idxs.size)
-    if n_val == 0:
+    if int(idxs.size) == 0:
         return 0
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    n_blks, offsets_dev = _chunk_offsets(queue, n_val, transform_kind)
-    block_counts = cla.empty(queue, (n_blks,), dtype=np.int64)
-    events = collect_events(wait_for, vals, idxs, offsets_dev, block_counts)
-    evt = _launch_with_wg_fallback(
+    return _run_block_count(
         count_indexed_mismatch_schedule,
         queue,
-        transform_kind,
-        (wg_size,),
-        (1,),
-        wait_for=events,
+        "indices",
+        idxs,
+        transform=transform,
+        wait_for=wait_for,
+        extra_arrays=(vals,),
         values=vals,
-        indices=Rows(idxs, offsets=offsets_dev),
         expected=np.int64(expected),
-        out=block_counts,
     )
-    attach_event(block_counts, evt)
-    return int(np.sum(block_counts.get(queue)))
+
+
+def contains_nonfinite(
+    queue: cl.CommandQueue,
+    values_dev: cla.Array,
+    *,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+) -> bool:
+    """Return ``True`` if floating or complex *values_dev* contains NaN or Inf."""
+    if int(values_dev.size) == 0 or values_dev.dtype.kind not in "fc":
+        return False
+    arr = ensure_contiguous_device(queue, values_dev, wait_for=wait_for)
+    return (
+        _run_block_count(
+            count_nonfinite_schedule,
+            queue,
+            "vals",
+            arr.ravel(),
+            transform=transform,
+            wait_for=wait_for,
+            is_complex=bool(arr.dtype.kind == "c"),
+        )
+        > 0
+    )
 
 
 def modulo_int(
@@ -2227,12 +2218,10 @@ def modulo_int(
     *,
     out_dtype: np.dtype | type = np.int32,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Compute elementwise remainder ``ids_dev % divisor`` on device."""
-    _ = cache_owner
     divisor_int = int(divisor)
     if divisor_int <= 0:
         raise ValueError(f"divisor must be positive, got {divisor!r}")
@@ -2290,12 +2279,10 @@ def expand_csr_row_ids(
     n_entries: int,
     *,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Expand CSR *starts_dev* of length ``n_rows + 1`` into per-entry row IDs on device."""
-    _ = cache_owner
     starts_arr = ensure_contiguous_device(queue, starts_dev, wait_for=wait_for).ravel()
     n_rows_val = max(0, int(starts_arr.size) - 1)
     n_entries = int(n_entries)
@@ -2331,12 +2318,10 @@ def permute_leaf_dofs(
     leaf_map_dev: cla.Array | np.ndarray | None = None,
     out_dev: cla.Array | None = None,
     transform: str = "auto",
-    cache_owner: Any | None = None,
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Permute ``(n_leaves, n_q)`` leaf DOFs using a compact ``local_perm`` (and optional ``leaf_map``)."""
-    _ = cache_owner
     src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
     if src_arr.ndim != 2:
         raise ValueError(

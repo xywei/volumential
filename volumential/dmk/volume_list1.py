@@ -63,15 +63,14 @@ from volumential.dmk.kernels import (
 )
 from volumential.dmk.solver import DMKBoxTreeSolver, _resolve_plan_sigma
 from volumential.dmk.splitting import DMKPlanSpec, select_dmk_parameters
-from volumential.tables.table import NearFieldInteractionTable
-from volumential.mesh.meshgen import _compute_box_local_ids
 from volumential.tables.list1 import (
-    GroupedOrbitMatrices,
-    build_list1_loopy_plan,
+    _extract_list1_tree_host,
+    _finalize_fused_list1_orbit_plan,
+    _validate_near_field_tables,
     execute_list1_loopy,
-    upload_grouped_orbit_matrices,
 )
 from volumential.tables.table import (
+    NearFieldInteractionTable,
     _extract_table_kernel_provenance,
     _normalize_table_list,
     _unpack_raw_orbit_matrices,
@@ -218,52 +217,19 @@ class VolumeDMKList1Evaluator:
                 f"unknown transform={transform!r}; expected 'auto', 'cpu', or 'gpu'"
             )
 
-        tables = _normalize_table_list(near_field_table)
+        tables, tbl_dim, q_order, table0_extent = _validate_near_field_tables(
+            near_field_table,
+            quad_order=quad_order,
+            potential_kind=potential_kind,
+            caller="VolumeDMKList1Evaluator",
+        )
         table0 = tables[0]
         dim = int(dmk_kernel.dim)
-        if int(table0.dim) != dim:
+        if tbl_dim != dim:
             raise ValueError(
-                f"near_field_table dim ({table0.dim}) != dmk_kernel dim ({dim})"
+                f"near_field_table dim ({tbl_dim}) != dmk_kernel dim ({dim})"
             )
-        q_order = int(table0.quad_order) if quad_order is None else int(quad_order)
-        table0_extent = float(table0.source_box_extent)
-        for idx, tbl in enumerate(tables):
-            if not tbl.is_built:
-                raise RuntimeError(
-                    "NearFieldInteractionTable must be built before passing to "
-                    "VolumeDMKList1Evaluator"
-                )
-            if int(tbl.dim) != dim or int(tbl.quad_order) != q_order:
-                raise ValueError(
-                    f"near_field_table[{idx}] has dim={tbl.dim}, "
-                    f"quad_order={tbl.quad_order}; expected dim={dim}, "
-                    f"quad_order={q_order}"
-                )
-            expected_ext = table0_extent * (0.5**idx)
-            if abs(float(tbl.source_box_extent) - expected_ext) > 1e-12 * max(
-                expected_ext, 1.0
-            ):
-                raise ValueError(
-                    f"near_field_table[{idx}] extent {tbl.source_box_extent} != "
-                    f"expected dyadic extent {expected_ext}"
-                )
-
         _validate_table_kernel_match(tables, dmk_kernel)
-
-        if potential_kind == 2:
-            for idx, tbl in enumerate(tables):
-                ext_vals = np.asarray(tbl.kernel_exterior_normalizers)
-                if (
-                    ext_vals.shape != (tbl.n_q_points,)
-                    or not np.all(np.isfinite(ext_vals))
-                    or np.any(ext_vals.imag != 0)
-                    or np.any(ext_vals.real <= 0)
-                ):
-                    raise ValueError(
-                        f"near_field_table[{idx}] requires finite, real, positive "
-                        "kernel_exterior_normalizers at every target for "
-                        "potential_kind=2; call build_kernel_exterior_normalizer_table"
-                    )
 
         self.queue = queue
         self.dim = dim
@@ -283,37 +249,10 @@ class VolumeDMKList1Evaluator:
 
         # Extract tree/traversal arrays on host once at setup
         root_extent = float(tree.root_extent)
-        box_levels = np.asarray(tree.box_levels.get(queue), dtype=np.int32)
-        box_centers = np.asarray(tree.box_centers.get(queue), dtype=np.float64)
-        box_target_starts = np.asarray(
-            tree.box_target_starts.get(queue), dtype=np.int64
-        )
-        raw_counts = np.asarray(
-            tree.box_target_counts_nonchild.get(queue), dtype=np.int32
-        )
-        aligned_nboxes = int(box_centers.shape[1])
-        counts_nonchild = np.zeros(aligned_nboxes, dtype=np.int32)
-        counts_nonchild[: len(raw_counts)] = raw_counts
-
-        target_boxes = np.asarray(trav.target_boxes.get(queue), dtype=np.int32)
-        starts = np.asarray(
-            trav.neighbor_source_boxes_starts.get(queue), dtype=np.int64
-        )
-        lists = np.asarray(trav.neighbor_source_boxes_lists.get(queue), dtype=np.int32)
-
-        # Identify active source leaf level range
-        active_src_boxes = (
-            lists[counts_nonchild[lists] > 0]
-            if lists.size
-            else target_boxes[counts_nonchild[target_boxes] > 0]
-        )
-        max_tree_lev = int(np.max(box_levels)) if box_levels.size else 0
-        if active_src_boxes.size:
-            min_src_lev = int(np.min(box_levels[active_src_boxes]))
-            max_src_lev = int(np.max(box_levels[active_src_boxes]))
-        else:
-            min_src_lev = max_tree_lev
-            max_src_lev = max_tree_lev
+        th = _extract_list1_tree_host(queue, tree, trav)
+        max_tree_lev = th["max_tree_lev"]
+        min_src_lev = th["min_src_lev"]
+        max_src_lev = th["max_src_lev"]
 
         table_starting_level = int(
             round(math.log2(root_extent / table0_extent))
@@ -443,53 +382,23 @@ class VolumeDMKList1Evaluator:
                 ).reshape(self.n_q, self.n_q)
                 fused_mats[lev_idx, o_idx] = t_g[o_idx] / w_s[:, None] - w_smooth
 
-        self.orbit_data = GroupedOrbitMatrices(
-            canonical_matrices=np.ascontiguousarray(fused_mats),
-            case_to_orbit=raw_orbit.case_to_orbit,
-            case_fwd_perm=raw_orbit.case_fwd_perm,
-            case_inv_perm=raw_orbit.case_inv_perm,
-            case_sign=raw_orbit.case_sign,
-            mode_nmlz=np.ascontiguousarray(fused_mode_nmlz),
-            exterior_mode_nmlz=np.ascontiguousarray(fused_ext_nmlz),
-            case_indices=raw_orbit.case_indices,
-            encoding_base=raw_orbit.encoding_base,
-            encoding_shift=raw_orbit.encoding_shift,
-            n_q_points=self.n_q,
-            n_tables=n_active_levs,
-            dim=dim,
-            canon_cases=canon_cases,
-        )
-        self.orbit_dev = upload_grouped_orbit_matrices(queue, self.orbit_data)
-
-        particle_local_ids = _compute_box_local_ids(queue, tree, self.n_q)
-        list1_plan = build_list1_loopy_plan(
-            queue=queue,
-            orbit_data=self.orbit_data,
-            box_centers=box_centers,
-            box_levels=box_levels,
-            box_target_starts=box_target_starts,
-            box_target_counts=counts_nonchild,
-            particle_local_ids=np.asarray(
-                particle_local_ids.get(queue), dtype=np.int32
-            ),
-            target_boxes=target_boxes,
-            neighbor_source_boxes_starts=starts,
-            neighbor_source_boxes_lists=lists,
-            root_extent=root_extent,
-            table_root_extent=root_extent * (0.5**min_src_lev),
-            table_starting_level=min_src_lev,
-            case_encoding_bias=float(case_encoding_bias),
-            scaling_power=0,
-            has_log_disp=False,
-            per_level_tables=True,
-            potential_kind=self.potential_kind,
-        )
-        if list1_plan is None:
-            raise ValueError(
-                "VolumeDMKList1Evaluator requires every non-empty leaf box to hold "
-                f"exactly {self.n_q} quadrature nodes"
+        self.orbit_data, self.orbit_dev, self.list1_plan = (
+            _finalize_fused_list1_orbit_plan(
+                queue,
+                tree,
+                raw_orbit,
+                th,
+                fused_mats=fused_mats,
+                fused_mode_nmlz=fused_mode_nmlz,
+                fused_ext_nmlz=fused_ext_nmlz,
+                n_q=self.n_q,
+                dim=dim,
+                root_extent=root_extent,
+                potential_kind=self.potential_kind,
+                case_encoding_bias=case_encoding_bias,
+                caller="VolumeDMKList1Evaluator",
             )
-        self.list1_plan = list1_plan
+        )
 
     def __call__(
         self,

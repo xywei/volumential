@@ -82,6 +82,7 @@ from scipy.special import hankel1
 
 import pyopencl as cl
 import pyopencl.array as cla
+from volumential._runtime.device import to_host
 
 from volumential.tables.list1 import FusedPointQuadList1Correction
 from volumential.tables.table import (
@@ -99,12 +100,6 @@ _SUPPORTED_FLATIRON_KERNELS: dict[tuple[str, int], tuple[str, tuple[str, ...]]] 
     ("helmholtz", 3): ("fmm3dpy", ("hfmm3d",)),
     ("stokes", 3): ("fmm3dpy", ("stfmm3d",)),
 }
-
-
-def _to_host_array(ary: Any, queue: cl.CommandQueue) -> np.ndarray:
-    if isinstance(ary, cla.Array):
-        return np.asarray(ary.get(queue))
-    return np.asarray(ary)
 
 
 def _normalize_kernel_name(kernel: Any, dim: int | None) -> tuple[str, int]:
@@ -738,19 +733,19 @@ class FlatironFMMVolumeSolver:
         # Extract tree-order coordinates and user<->tree permutations once
         self.sources_tree = np.asfortranarray(
             np.stack(
-                [_to_host_array(tree.sources[a], queue).astype(np.float64) for a in range(k_dim)],
+                [to_host(queue, tree.sources[a]).astype(np.float64) for a in range(k_dim)],
                 axis=0,
             )
         )
         if getattr(tree, "user_source_ids", None) is not None:
-            self.user_source_ids = _to_host_array(tree.user_source_ids, queue).astype(
+            self.user_source_ids = to_host(queue, tree.user_source_ids).astype(
                 np.int64
             )
         else:
             self.user_source_ids = np.arange(self.n_pts, dtype=np.int64)
         if getattr(tree, "sorted_target_ids", None) is not None:
-            self.sorted_target_ids = _to_host_array(
-                tree.sorted_target_ids, queue
+            self.sorted_target_ids = to_host(
+                queue, tree.sorted_target_ids
             ).astype(np.int64)
         else:
             inv = np.empty(self.n_pts, dtype=np.int64)
@@ -1009,7 +1004,7 @@ class FlatironFMMVolumeSolver:
             (only valid when ``in_tree_order=True`` or after reordering).
         """
         queue = self.queue
-        f_host = _to_host_array(density, queue).astype(self.eval_dtype, copy=False)
+        f_host = to_host(queue, density).astype(self.eval_dtype, copy=False)
 
         if self.is_vector:
             if f_host.shape != (self.dim, self.n_pts):
@@ -1027,7 +1022,7 @@ class FlatironFMMVolumeSolver:
         if weights is None:
             w_tree = self.q_weights_tree
         else:
-            w_host = _to_host_array(weights, queue).astype(np.float64, copy=False)
+            w_host = to_host(queue, weights).astype(np.float64, copy=False)
             if w_host.shape != (self.n_pts,):
                 raise ValueError(
                     f"weights must have shape {(self.n_pts,)}, got {w_host.shape}"

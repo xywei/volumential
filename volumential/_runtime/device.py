@@ -27,12 +27,19 @@ DEFAULT_GPU_WG_SIZE = 64
 def to_host(queue: cl.CommandQueue | None, ary: Any) -> np.ndarray:
     """Return *ary* as a NumPy array on the host.
 
-    If *ary* is a :class:`pyopencl.array.Array`, copies it to host via *queue*
-    (or the array's own queue when *queue* is ``None``). Otherwise returns
-    ``np.asarray(ary)``.
+    If *ary* is a :class:`pyopencl.array.Array` (or array-like exposing
+    ``.get``), copies it to host via *queue* (or the array's own queue when
+    *queue* is ``None``). Otherwise returns ``np.asarray(ary)``.
     """
     if isinstance(ary, cla.Array):
         return np.asarray(ary.get(queue=queue))
+    if hasattr(ary, "with_queue") and queue is not None:
+        return np.asarray(ary.with_queue(queue).get())
+    if hasattr(ary, "get"):
+        try:
+            return np.asarray(ary.get(queue) if queue is not None else ary.get())
+        except TypeError:
+            return np.asarray(ary.get())
     return np.asarray(ary)
 
 
