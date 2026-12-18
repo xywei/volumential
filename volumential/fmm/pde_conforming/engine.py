@@ -66,8 +66,11 @@ from volumential.fmm.pde_conforming.config import (
 )
 from volumential.fmm.pde_conforming.kernels import (
     PDEList1CPUPlan,
+    PDEList1GPUGEMMPlan,
     PDEList1GPUPlan,
+    _choose_gpu_gemm_list1_params,
     build_pde_list1_cpu_plan,
+    build_pde_list1_gpu_gemm_plan,
     build_pde_list1_gpu_plan,
     run_box_disp_mass,
     run_compressed_list1_csr,
@@ -132,6 +135,7 @@ class _TargetKernelState:
     l2p_by_lev: dict[int, dict[str, Any]]
     gpu_plan: PDEList1GPUPlan | None = None
     cpu_plan: PDEList1CPUPlan | None = None
+    gpu_gemm_plan: PDEList1GPUGEMMPlan | None = None
 
 
 def _nearfield_payload_for_kernel(
@@ -666,7 +670,10 @@ class BasePDEConformingEngine:
             self._check_node_projection(V_H_base_unit, P_H_base_unit, deg_H)
             V_H_oct = _fold_modal_to_octant_matrix(V_H_base_unit, h_par, oct_meta)
             V_H_oct_unit_dev = _pack_parity_matrix(
-                queue, V_H_oct.astype(self.dtype), tol=0.0
+                queue,
+                V_H_oct.astype(self.dtype),
+                tol=0.0,
+                n_par_blocks=oct_meta.n_par,
             )
         else:
             for lv in active_tgt_levels:
@@ -682,7 +689,10 @@ class BasePDEConformingEngine:
                 P_H_base_by_lev[lv] = P_lv
                 V_lv_oct = _fold_modal_to_octant_matrix(V_lv, h_par, oct_meta)
                 V_H_oct_by_lev_dev[lv] = _pack_parity_matrix(
-                    queue, V_lv_oct.astype(self.dtype), tol=0.0
+                    queue,
+                    V_lv_oct.astype(self.dtype),
+                    tol=0.0,
+                    n_par_blocks=oct_meta.n_par,
                 )
 
         # Build local particular solutions u_p (and derivatives) for unit box or per active level
@@ -756,7 +766,10 @@ class BasePDEConformingEngine:
                 _, S_raw_u = S_up_unit_by_alpha[d_alpha]
                 S_oct = _fold_modal_to_octant_matrix(S_raw_u, up_col_par, oct_meta)
                 S_up_oct_unit = _pack_parity_matrix(
-                    queue, S_oct.astype(self.dtype), tol=0.0
+                    queue,
+                    S_oct.astype(self.dtype),
+                    tol=0.0,
+                    n_par_blocks=oct_meta.n_par,
                 )
                 tbox_up_scale_dev = cla.to_device(
                     queue,
@@ -771,7 +784,10 @@ class BasePDEConformingEngine:
                         S_scaled, up_col_par, oct_meta
                     )
                     S_up_oct_by_lev[lv] = _pack_parity_matrix(
-                        queue, S_oct_lv.astype(self.dtype), tol=0.0
+                        queue,
+                        S_oct_lv.astype(self.dtype),
+                        tol=0.0,
+                        n_par_blocks=oct_meta.n_par,
                     )
 
             # Compress active List 1 cases onto undifferentiated H_{deg_H}
@@ -854,9 +870,8 @@ class BasePDEConformingEngine:
                     self.dtype, copy=False
                 )
 
-            T_cases_T_dev = cla.to_device(
-                queue, np.ascontiguousarray(np.transpose(T_cases, (0, 2, 1)))
-            )
+            T_cases_T_host = np.ascontiguousarray(np.transpose(T_cases, (0, 2, 1)))
+            T_cases_T_dev = cla.to_device(queue, T_cases_T_host)
             total_table_bytes += int(T_cases_T_dev.nbytes)
 
             # 2D Laplace rank-1 log displacement (only for undifferentiated 2D Laplace)
@@ -890,6 +905,7 @@ class BasePDEConformingEngine:
             tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
             gpu_plan: PDEList1GPUPlan | None = None
             cpu_plan: PDEList1CPUPlan | None = None
+            gpu_gemm_plan: PDEList1GPUGEMMPlan | None = None
             if tf_kind == "gpu":
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
                 if n_src <= 144 and n_tgt_H <= 64:
@@ -901,15 +917,29 @@ class BasePDEConformingEngine:
                         pair_scale_cast,
                     )
                 else:
-                    gpu_tile_b = 4 if self.dtype.kind == "c" else 8
-                    cpu_plan = build_pde_list1_cpu_plan(
-                        queue,
-                        csr_starts_host,
-                        pair_sbox_host,
-                        pair_comp_cid,
-                        pair_scale_cast,
-                        tile_b=gpu_tile_b,
+                    gemm_params = _choose_gpu_gemm_list1_params(
+                        queue, n_src, n_tgt_H, self.dtype.itemsize
                     )
+                    if gemm_params is not None:
+                        gpu_gemm_plan = build_pde_list1_gpu_gemm_plan(
+                            queue,
+                            csr_starts_host,
+                            pair_sbox_host,
+                            pair_comp_cid,
+                            pair_scale_cast,
+                            T_cases_T_host,
+                            gemm_params,
+                        )
+                    if gpu_gemm_plan is None:
+                        gpu_tile_b = 4 if self.dtype.kind == "c" else 8
+                        cpu_plan = build_pde_list1_cpu_plan(
+                            queue,
+                            csr_starts_host,
+                            pair_sbox_host,
+                            pair_comp_cid,
+                            pair_scale_cast,
+                            tile_b=gpu_tile_b,
+                        )
             elif n_tgt_H >= 64:
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
                 cpu_plan = build_pde_list1_cpu_plan(
@@ -936,6 +966,7 @@ class BasePDEConformingEngine:
                     l2p_by_lev={},
                     gpu_plan=gpu_plan,
                     cpu_plan=cpu_plan,
+                    gpu_gemm_plan=gpu_gemm_plan,
                 )
             )
 
@@ -964,6 +995,10 @@ class BasePDEConformingEngine:
         self._box_range_dev = cla.to_device(
             queue, np.arange(max_range, dtype=np.int32)
         )
+        self._box_range_slices: dict[int, cla.Array] = {
+            plan0.n_tboxes: self._box_range_dev[: plan0.n_tboxes],
+            plan0.n_active_boxes: self._box_range_dev[: plan0.n_active_boxes],
+        }
         self._tgt_pos_by_lev_dev = tgt_pos_by_lev_dev
         self._tgt_act_by_lev_dev = tgt_act_by_lev_dev
         self._tgt_gidx_by_lev_dev = tgt_gidx_by_lev_dev
@@ -1082,16 +1117,20 @@ class BasePDEConformingEngine:
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
         """Execute a parity-blocked CSR matvec via Loopty ``pde_parity_matvec*``."""
-        src_idx = (
-            src_idx_dev
-            if src_idx_dev is not None
-            else self._box_range_dev[:n_boxes]
-        )
-        dst_idx = (
-            dst_idx_dev
-            if dst_idx_dev is not None
-            else self._box_range_dev[:n_boxes]
-        )
+        if src_idx_dev is not None:
+            src_idx = src_idx_dev
+        else:
+            src_idx = self._box_range_slices.get(n_boxes)
+            if src_idx is None:
+                src_idx = self._box_range_dev[:n_boxes]
+                self._box_range_slices[n_boxes] = src_idx
+        if dst_idx_dev is not None:
+            dst_idx = dst_idx_dev
+        else:
+            dst_idx = self._box_range_slices.get(n_boxes)
+            if dst_idx is None:
+                dst_idx = self._box_range_dev[:n_boxes]
+                self._box_range_slices[n_boxes] = dst_idx
         return run_parity_matvec(
             self.wrangler.queue,
             x_dev,
@@ -1329,6 +1368,7 @@ class BasePDEConformingEngine:
             box_disp_mass_dev=box_disp_mass,
             gpu_plan=st.gpu_plan,
             cpu_plan=st.cpu_plan,
+            gpu_gemm_plan=st.gpu_gemm_plan,
             transform=tf,
             wait_for=[evt],
         )
@@ -1750,7 +1790,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                     M_tail, tail_par, oct_meta
                                 )
                                 tail_oct_dev = _pack_parity_matrix(
-                                    queue, M_tail_oct.astype(dtype), tol=0.0
+                                    queue,
+                                    M_tail_oct.astype(dtype),
+                                    tol=0.0,
+                                    n_par_blocks=oct_meta.n_par,
                                 )
                             unit_l2p_order_cache[ord_lv] = {"tail_oct": tail_oct_dev}
                         tail_oct_dev = unit_l2p_order_cache[ord_lv]["tail_oct"]
@@ -1779,7 +1822,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                 M_tail, tail_par, oct_meta
                             )
                             tail_oct_dev = _pack_parity_matrix(
-                                queue, M_tail_oct.astype(dtype), tol=0.0
+                                queue,
+                                M_tail_oct.astype(dtype),
+                                tol=0.0,
+                                n_par_blocks=oct_meta.n_par,
                             )
                         h_sc = np.ones(n_copy, dtype=dtype)
                         tail_sc_dev = (
@@ -1848,7 +1894,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                     M_tail, tail_par, oct_meta
                                 )
                                 tail_oct_dev = _pack_parity_matrix(
-                                    queue, M_tail_oct.astype(dtype), tol=0.0
+                                    queue,
+                                    M_tail_oct.astype(dtype),
+                                    tol=0.0,
+                                    n_par_blocks=oct_meta.n_par,
                                 )
                             unit_l2p_order_cache[ord_lv] = {
                                 "D_pmat": D_pmat,
@@ -1915,7 +1964,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                                     M_rem, rem_par, oct_meta
                                 )
                                 tail_oct_dev = _pack_parity_matrix(
-                                    queue, M_rem_oct.astype(dtype), tol=0.0
+                                    queue,
+                                    M_rem_oct.astype(dtype),
+                                    tol=0.0,
+                                    n_par_blocks=oct_meta.n_par,
                                 )
                                 tail_sc_dev = cla.to_device(
                                     queue, np.ones(n_loc, dtype=dtype)
@@ -2755,7 +2807,10 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                                 M_rem, self._oct_meta
                             )
                             tail_oct_pmat = _pack_parity_matrix(
-                                queue, M_rem_oct.astype(dtype), tol=0.0
+                                queue,
+                                M_rem_oct.astype(dtype),
+                                tol=0.0,
+                                n_par_blocks=self._oct_meta.n_par,
                             )
                     if use_unit_cache:
                         unit_l2p_pmat_cache[(k_idx, ord_lv)] = (D_pmat, tail_oct_pmat)

@@ -1024,3 +1024,186 @@ def test_wave4_dmk_multistage_order_and_last_axis_gpu_parity() -> None:
 
 
 # }}}
+
+
+# {{{ 7. Wave-5: 2D GPU List-1 GEMM, parity-block GPU GEMM, bucket coalescing
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("n_src", [32, 37])
+def test_pde_compressed_list1_gpu_gemm_matches_reference(dtype, n_src) -> None:
+    """2D ``__local`` K-tiled GPU List-1 GEMM matches NumPy on exact/padded/rem."""
+    from volumential.fmm.pde_conforming.kernels import (
+        _choose_gpu_gemm_list1_params,
+        build_pde_list1_gpu_gemm_plan,
+        run_compressed_list1_csr,
+    )
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    seed = 5050 + int(n_src) + (1 if dtype == np.complex128 else 0)
+    rng = np.random.default_rng(seed)
+
+    n_active = 96
+    n_tgt = 45
+    n_cases = 13
+    # 64 shared-stencil boxes (2 tiles of 32) + 3 remainder + 2 empty boxes
+    patterns: list[list[int]] = [[0, 2, 5, 7, 11] for _ in range(64)]
+    patterns.extend([[1, 3, 4], [2, 6], [0, 9, 12], [], []])
+    n_tboxes = len(patterns)
+    starts = np.zeros(n_tboxes + 1, dtype=np.int32)
+    cids_list: list[int] = []
+    for i, pat in enumerate(patterns):
+        cids_list.extend(pat)
+        starts[i + 1] = len(cids_list)
+    n_pairs = len(cids_list)
+    pair_cid = np.asarray(cids_list, dtype=np.int32)
+    pair_sbox = rng.integers(0, n_active, size=n_pairs, dtype=np.int32)
+
+    def _rand(shape):
+        arr = rng.standard_normal(shape)
+        if dtype == np.complex128:
+            arr = arr + 1j * rng.standard_normal(shape)
+        return arr.astype(dtype)
+
+    src_l2 = _rand((n_active, n_src))
+    t_cases_t = _rand((n_cases, n_src, n_tgt))
+    pair_scale = _rand((n_pairs,))
+
+    ref = np.zeros((n_tboxes, n_tgt), dtype=dtype)
+    for ti in range(n_tboxes):
+        for p in range(starts[ti], starts[ti + 1]):
+            ref[ti] += pair_scale[p] * (
+                src_l2[pair_sbox[p]] @ t_cases_t[pair_cid[p]]
+            )
+
+    gemm_params = _choose_gpu_gemm_list1_params(
+        queue, n_src, n_tgt, np.dtype(dtype).itemsize, force=True
+    )
+    assert gemm_params is not None
+    gemm_plan = build_pde_list1_gpu_gemm_plan(
+        queue, starts, pair_sbox, pair_cid, pair_scale, t_cases_t, gemm_params
+    )
+    assert gemm_plan is not None
+
+    u_h_dev = cla.to_device(queue, _rand((n_tboxes, n_tgt)))
+    evt = run_compressed_list1_csr(
+        queue,
+        cla.to_device(queue, src_l2),
+        cla.to_device(queue, t_cases_t),
+        cla.to_device(queue, starts),
+        cla.to_device(queue, pair_sbox),
+        cla.to_device(queue, pair_cid),
+        cla.to_device(queue, pair_scale),
+        u_h_dev,
+        n_pairs=n_pairs,
+        gpu_gemm_plan=gemm_plan,
+        transform="gpu",
+    )
+    evt.wait()
+    got = u_h_dev.get(queue=queue)
+    rel_err = np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1.0)
+    assert rel_err < 1e-13, f"dtype={dtype} n_src={n_src} rel_err={rel_err:.3e}"
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("mode", ["plain", "accum", "box_scale"])
+def test_pde_parity_block_gemm_gpu_matches_reference(dtype, mode) -> None:
+    """Coalesced GPU parity-block GEMM matches NumPy on full + remainder boxes."""
+    from volumential.fmm.pde_conforming.basis import _pack_parity_matrix
+    from volumential.fmm.pde_conforming.kernels import run_parity_matvec
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(7070 if dtype == np.float64 else 8080)
+
+    n_par = 8
+    n_oct = 27
+    n_out = n_par * n_oct
+    n_in = 132
+    n_boxes = 37  # non-multiple of tile_b=8/16 to exercise remainder fallback
+
+    def _rand(shape):
+        arr = rng.standard_normal(shape)
+        if dtype == np.complex128:
+            arr = arr + 1j * rng.standard_normal(shape)
+        return arr.astype(dtype)
+
+    mat = np.zeros((n_out, n_in), dtype=dtype)
+    for s in range(n_par):
+        cols = np.arange(s, n_in, n_par)
+        mat[s * n_oct : (s + 1) * n_oct, cols] = _rand((n_oct, cols.size))
+    # Also include an all-zero row (e.g. odd-q coordinate-plane node)
+    mat[n_oct, :] = 0.0
+
+    pmat = _pack_parity_matrix(queue, mat, tol=0.0, n_par_blocks=n_par)
+    assert pmat.block_mat_t_dev is not None
+    assert pmat.block_col_idx_dev is not None
+
+    x = _rand((n_boxes + 5, n_in))
+    src_idx = rng.permutation(n_boxes + 5)[:n_boxes].astype(np.int32)
+    dst_idx = rng.permutation(n_boxes + 3)[:n_boxes].astype(np.int32)
+    init_out = _rand((n_boxes + 3, n_out))
+    box_scale = _rand((n_boxes,))
+
+    ref = init_out.copy()
+    prod = x[src_idx] @ mat.T
+    if mode == "plain":
+        ref[dst_idx] = prod
+    elif mode == "accum":
+        ref[dst_idx] += prod
+    else:
+        ref[dst_idx] = box_scale[:, None] * prod
+
+    out_dev = cla.to_device(queue, init_out)
+    evt = run_parity_matvec(
+        queue,
+        cla.to_device(queue, x),
+        pmat,
+        out_dev,
+        src_idx_dev=cla.to_device(queue, src_idx),
+        dst_idx_dev=cla.to_device(queue, dst_idx),
+        box_scale_dev=(
+            cla.to_device(queue, box_scale) if mode == "box_scale" else None
+        ),
+        accumulate=(mode == "accum"),
+        transform="gpu",
+    )
+    evt.wait()
+    got = out_dev.get(queue=queue)
+    rel_err = np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1.0)
+    assert rel_err < 1e-13, f"dtype={dtype} mode={mode} rel_err={rel_err:.3e}"
+
+
+def test_degree_bucket_coalescing_and_3d_rev_local_t1() -> None:
+    """Small GPU degree buckets coalesce and 3D rev GPU keeps t1 in __local__."""
+    from loopty.executor import emit_code
+
+    from volumential._runtime.schedule import compute_degree_bucket_edges
+    from volumential._runtime.tensor_ops import fused_tensor_contract_schedule
+
+    # Uniform 2D L=8 tree: 4 corners (deg 4), 1016 edges (deg 6), 64516 interior
+    counts_2d = np.array([9] * 64516 + [6] * 1016 + [4] * 4, dtype=np.int32)
+    assert compute_degree_bucket_edges(
+        counts_2d, max_pad_fraction=0.125, min_bucket_boxes=64
+    ) == [(4, 9)]
+
+    # 3D reverse fused GPU schedule for (9,9,9)->(13,13,7) puts t1 in __local
+    sched = fused_tensor_contract_schedule(
+        3,
+        (9, 9, 9),
+        (13, 13, 7),
+        x_dtype=np.float64,
+        mat_dtype=np.complex128,
+        out_dtype=np.complex128,
+        transform_kind="gpu",
+        local_mem_budget=32768,
+    )
+    assert sched is not None
+    code = emit_code(sched)
+    assert "__local cdouble_t t0_window[" in code
+    assert "__local cdouble_t t1_window[" in code
+    assert code.count("barrier(CLK_LOCAL_MEM_FENCE)") == 1
+
+
+# }}}

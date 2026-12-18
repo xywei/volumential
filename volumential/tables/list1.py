@@ -48,6 +48,7 @@ from volumential._runtime.schedule import (
     iter_csr_degree_buckets,
     next_pow2_at_least,
     parallel_2d,
+    specialize_schedule,
 )
 from volumential.kernels.symmetry import (
     CASE_ENCODING_BIAS_DEFAULT,
@@ -1147,7 +1148,10 @@ def build_list1_canon_gpu_plan(
             pair_scale_dev=cla.to_device(queue, scale_2d),
         )
         for rows, (sbox_2d, mat_2d, case_2d, scale_2d) in iter_csr_degree_buckets(
-            starts, (sbox_h, mat_h, case_h, scale_h)
+            starts,
+            (sbox_h, mat_h, case_h, scale_h),
+            max_pad_fraction=0.125,
+            min_bucket_boxes=64,
         )
     ]
     return List1CanonGPUPlan(
@@ -1428,12 +1432,21 @@ def execute_list1_loopy(
                 work_dtype,
                 accumulate=bool(accumulate),
             )
+            sched_spec = specialize_schedule(
+                sched,
+                ("T_coef", coef_dtype),
+                ("T_mat", mat_dtype),
+                ("T_res", np.dtype(out_pot_dev.dtype)),
+            )
             try:
                 if (
                     not accumulate
                     and gpu_plan.empty_target_gather_idx_dev is not None
                 ):
-                    z_sched = list1_zero_targets_schedule("gpu", gpu_in_wg, gpu_out_wg)
+                    z_sched = specialize_schedule(
+                        list1_zero_targets_schedule("gpu", gpu_in_wg, gpu_out_wg),
+                        ("T_res", np.dtype(out_pot_dev.dtype)),
+                    )
                     last_evt = z_sched.launch(
                         queue,
                         wait_for=[last_evt] if last_evt is not None else None,
@@ -1443,7 +1456,7 @@ def execute_list1_loopy(
                         target_gather_idx=gpu_plan.empty_target_gather_idx_dev,
                     )
                 for bucket in gpu_plan.buckets:
-                    last_evt = sched.launch(
+                    last_evt = sched_spec.launch(
                         queue,
                         wait_for=[last_evt] if last_evt is not None else None,
                         checking_once=(
@@ -1540,8 +1553,14 @@ def execute_list1_loopy(
     if has_disp:
         disp_sched = list1_box_disp_mass_schedule()
         _record_wrangler_executor(wrangler, ctx, ("box_disp_mass",), disp_sched)
+        disp_sched_spec = specialize_schedule(
+            disp_sched,
+            ("T_coef", coef_dtype),
+            ("T_mat", mat_dtype),
+            ("T_work", work_dtype),
+        )
         box_disp_mass_dev = cla.empty(queue, (plan.n_active_boxes,), dtype=work_dtype)
-        last_evt = disp_sched.launch(
+        last_evt = disp_sched_spec.launch(
             queue,
             wait_for=[last_evt] if last_evt is not None else None,
             checking_once=("box_gather_idx",),
@@ -1562,7 +1581,13 @@ def execute_list1_loopy(
             ("list1_add_disp", (gpu_in_wg, gpu_out_wg), transform_kind),
             add_disp_sched,
         )
-        last_evt = add_disp_sched.launch(
+        add_disp_sched_spec = specialize_schedule(
+            add_disp_sched,
+            ("T_res", np.dtype(out_pot_dev.dtype)),
+            ("T_work", work_dtype),
+            ("accumulate", True),
+        )
+        last_evt = add_disp_sched_spec.launch(
             queue,
             wait_for=[last_evt] if last_evt is not None else None,
             checking_once=("target_gather_idx", "pair_sbox"),
@@ -1571,7 +1596,6 @@ def execute_list1_loopy(
             target_gather_idx=target_gather_idx,
             pair_sbox=Rows(pair_sbox_rows, offsets=plan.csr_starts_dev),
             box_disp_mass=box_disp_mass_dev,
-            accumulate=True,
         )
 
     # 3. Optional exterior normalizer contribution (potential_kind == 2)
@@ -1706,8 +1730,16 @@ def apply_list1_tables(
         table.symmetry_source_direction = symmetry_source_direction
 
     eval_dtype = _list1_eval_dtype(wrangler.dtype, out_kernel)
+    repr_cache = getattr(wrangler, "_kernel_repr_cache", None)
+    if repr_cache is not None:
+        out_knl_repr = repr_cache.get(out_kernel)
+        if out_knl_repr is None:
+            out_knl_repr = repr(out_kernel)
+            repr_cache[out_kernel] = out_knl_repr
+    else:
+        out_knl_repr = repr(out_kernel)
     cache_key = (
-        repr(out_kernel),
+        out_knl_repr,
         tuple(int(np.asarray(tbl.data).ctypes.data) for tbl in near_field_tables),
         tuple(int(np.asarray(tbl.data).size) for tbl in near_field_tables),
         tuple(_table_data_fingerprint(tbl.data) for tbl in near_field_tables),

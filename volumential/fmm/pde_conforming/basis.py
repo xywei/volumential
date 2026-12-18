@@ -1112,7 +1112,15 @@ def _fmmlib_expansion_degrees(dim: int, eqn_letter: str, nterms: int) -> np.ndar
 
 @dataclass(frozen=True)
 class _ParitySparseMatrixDev:
-    """Compact CSR representation of a structurally sparse parity-blocked matrix."""
+    """Compact CSR representation of a structurally sparse parity-blocked matrix.
+
+    When *n_par_blocks* is known (e.g. octant-folded ``V_H_oct``, ``S_up_oct``,
+    and ``tail_oct`` matrices whose rows partition into ``n_par_blocks``
+    contiguous sectors of ``n_block_rows`` rows each), optional transposed
+    block-dense arrays ``block_mat_t_dev (n_par_blocks, k_max, n_block_rows)``
+    and ``block_col_idx_dev (n_par_blocks, k_max)`` are also populated for
+    coalesced register-tiled GPU block-GEMM execution.
+    """
 
     n_out: int
     n_in: int
@@ -1120,6 +1128,10 @@ class _ParitySparseMatrixDev:
     mat_vals_dev: cla.Array
     row_starts_dev: cla.Array
     col_idx_dev: cla.Array
+    n_par_blocks: int = 0
+    n_block_rows: int = 0
+    block_mat_t_dev: cla.Array | None = None
+    block_col_idx_dev: cla.Array | None = None
 
 
 def _sparsify_projected_matrix(
@@ -1147,33 +1159,73 @@ def _sparsify_projected_matrix(
 
 
 def _pack_parity_matrix(
-    queue: cl.CommandQueue, mat: np.ndarray, *, tol: float = 1e-13
+    queue: cl.CommandQueue,
+    mat: np.ndarray,
+    *,
+    tol: float = 1e-13,
+    n_par_blocks: int | None = None,
 ) -> _ParitySparseMatrixDev:
     """Pack a real or complex parity-blocked matrix into device CSR.
 
     Uses per-column relative thresholding so high-degree Taylor columns whose
     entries scale as :math:`1/k!` are never erroneously dropped. Empty matrices
     produce exact zero-length value/column buffers with ``row_starts[-1] == 0``
-    for count-free ragged CSR execution.
+    for count-free ragged CSR execution. When *n_par_blocks* divides ``n_out``
+    with at least 4 rows per block, also packs transposed parity-sector dense
+    blocks for coalesced GPU block-GEMM execution.
     """
     n_out, n_in = mat.shape
     if mat.size:
         col_thresh = tol * np.max(np.abs(mat), axis=0)
+        nz_mask = (mat != 0) if tol == 0.0 else (np.abs(mat) > col_thresh[None, :])
     else:
-        col_thresh = np.zeros(n_in, dtype=np.float64)
+        nz_mask = np.zeros((n_out, n_in), dtype=bool)
     vals: list[Any] = []
     cols: list[int] = []
     starts = np.empty(n_out + 1, dtype=np.int32)
     starts[0] = 0
     for r in range(n_out):
-        if tol == 0.0:
-            nz = np.flatnonzero(mat[r] != 0)
-        else:
-            nz = np.flatnonzero(np.abs(mat[r]) > col_thresh)
+        nz = np.flatnonzero(nz_mask[r])
         for c in nz.tolist():
             vals.append(mat[r, c])
             cols.append(int(c))
         starts[r + 1] = len(vals)
+
+    blk_par = 0
+    blk_rows = 0
+    block_mat_t_dev: cla.Array | None = None
+    block_col_idx_dev: cla.Array | None = None
+    if (
+        n_par_blocks is not None
+        and n_par_blocks > 0
+        and n_out > 0
+        and n_in > 0
+        and n_out % n_par_blocks == 0
+    ):
+        r_per = n_out // n_par_blocks
+        if r_per >= 4:
+            sector_cols = [
+                np.flatnonzero(
+                    np.any(nz_mask[s * r_per : (s + 1) * r_per, :], axis=0)
+                ).astype(np.int32)
+                for s in range(n_par_blocks)
+            ]
+            k_max = max((int(c.size) for c in sector_cols), default=0)
+            if k_max > 0:
+                mat_t = np.zeros((n_par_blocks, k_max, r_per), dtype=mat.dtype)
+                cidx = np.zeros((n_par_blocks, k_max), dtype=np.int32)
+                for s, cols_s in enumerate(sector_cols):
+                    n_c = int(cols_s.size)
+                    if n_c > 0:
+                        cidx[s, :n_c] = cols_s
+                        blk_slice = mat[s * r_per : (s + 1) * r_per, cols_s]
+                        mask_slice = nz_mask[s * r_per : (s + 1) * r_per, cols_s]
+                        mat_t[s, :n_c, :] = np.where(mask_slice, blk_slice, 0).T
+                blk_par = int(n_par_blocks)
+                blk_rows = int(r_per)
+                block_mat_t_dev = cla.to_device(queue, np.ascontiguousarray(mat_t))
+                block_col_idx_dev = cla.to_device(queue, np.ascontiguousarray(cidx))
+
     return _ParitySparseMatrixDev(
         n_out=n_out,
         n_in=n_in,
@@ -1181,6 +1233,10 @@ def _pack_parity_matrix(
         mat_vals_dev=cla.to_device(queue, np.asarray(vals, dtype=mat.dtype)),
         row_starts_dev=cla.to_device(queue, starts),
         col_idx_dev=cla.to_device(queue, np.asarray(cols, dtype=np.int32)),
+        n_par_blocks=blk_par,
+        n_block_rows=blk_rows,
+        block_mat_t_dev=block_mat_t_dev,
+        block_col_idx_dev=block_col_idx_dev,
     )
 
 

@@ -9,6 +9,7 @@ schedule selectors, and CSR degree-bucket packing shared across ``_runtime``,
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -87,14 +88,28 @@ def parallel_2d(
     return base.parallel_for((outer_loop, inner_loop), local_size=(out_wg, in_wg))
 
 
+@lru_cache(maxsize=256)
+def specialize_schedule(
+    sched: Schedule,
+    *spec_items: tuple[str, Any],
+) -> Schedule:
+    """Return a cached specialization of *sched* for ``(name, value)`` pairs.
+
+    Specializing polymorphic ``DType`` and ``Const`` parameters once per
+    schedule lets ``Schedule.launch`` bypass ``PolymorphicCompiled`` dispatch
+    on warm calls.
+    """
+    if not spec_items:
+        return sched
+    return sched.specialize(**dict(spec_items))
+
+
 def select_1d_schedule(
     sched_fn: Any,
     queue: cl.CommandQueue,
     transform: str,
 ) -> Schedule:
-    """Select an adaptive or explicit CPU/GPU 1D ``Schedule`` for *queue*."""
-    if transform == "auto":
-        return sched_fn("auto")
+    """Select a concrete CPU/GPU 1D ``Schedule`` for *queue*."""
     kind, wg = resolve_transform_kind(queue, transform)
     return sched_fn(kind, wg) if kind == "gpu" else sched_fn("cpu")
 
@@ -106,9 +121,7 @@ def select_2d_schedule(
     inner_extent: int,
     outer_extent: int,
 ) -> Schedule:
-    """Select an adaptive or explicit CPU/GPU 2D ``Schedule`` for *queue*."""
-    if transform == "auto":
-        return sched_fn("auto")
+    """Select a concrete CPU/GPU 2D ``Schedule`` for *queue*."""
     kind, wg = resolve_transform_kind(queue, transform)
     if kind == "cpu":
         return sched_fn("cpu")
@@ -122,41 +135,90 @@ def next_pow2_at_least(n: int, floor: int = 32) -> int:
     return 1 << (v - 1).bit_length()
 
 
-def compute_degree_bucket_edges(counts: np.ndarray) -> list[tuple[int, int]]:
+def compute_degree_bucket_edges(
+    counts: np.ndarray,
+    *,
+    max_pad_fraction: float = 0.0,
+    min_bucket_boxes: int = 1,
+) -> list[tuple[int, int]]:
     """Group positive per-box neighbor counts into ``(lo, hi)`` dense buckets.
 
-    Exact buckets are emitted for uniform trees (at most 4 unique degrees with
-    ``>= 256`` boxes, yielding 0% padding); adaptive trees use geometric
-    grouping (ratio <= 1.35) to cap launch count while bounding padding.
+    Exact buckets are emitted by default for uniform trees (at most 4 unique
+    degrees with ``>= 256`` boxes, yielding 0% padding); adaptive trees use
+    geometric grouping (ratio <= 1.35) to cap launch count while bounding
+    padding.
+
+    When *max_pad_fraction* ``> 0`` or *min_bucket_boxes* ``> 1``, adjacent
+    buckets are greedily coalesced whenever merging either absorbs a tiny
+    bucket (``< min_bucket_boxes`` boxes, e.g. 4 corners in 2D or 8 in 3D) or
+    keeps the merged padding fraction ``<= max_pad_fraction``, eliminating
+    redundant kernel launches on small and uniform GPU trees.
     """
     pos = counts[counts > 0]
     if pos.size == 0:
         return []
-    u_cnts = np.unique(pos)
+    u_cnts, u_freqs = np.unique(pos, return_counts=True)
     if u_cnts.size == 1:
         c = int(u_cnts[0])
         return [(c, c)]
     if u_cnts.size <= 4 and pos.size >= 256:
-        return [(int(c), int(c)) for c in u_cnts.tolist()]
+        edges: list[tuple[int, int]] = [(int(c), int(c)) for c in u_cnts.tolist()]
+    else:
+        edges = []
+        lo = int(u_cnts[0])
+        hi = lo
+        for c_raw in u_cnts[1:].tolist():
+            c = int(c_raw)
+            if c <= max(lo + 2, int(lo * 1.35)):
+                hi = c
+            else:
+                edges.append((lo, hi))
+                lo = c
+                hi = c
+        edges.append((lo, hi))
 
-    edges: list[tuple[int, int]] = []
-    lo = int(u_cnts[0])
-    hi = lo
-    for c_raw in u_cnts[1:].tolist():
-        c = int(c_raw)
-        if c <= max(lo + 2, int(lo * 1.35)):
-            hi = c
+    pad_cap = float(max_pad_fraction)
+    min_boxes = max(1, int(min_bucket_boxes))
+    if (pad_cap <= 0.0 and min_boxes <= 1) or len(edges) <= 1:
+        return edges
+
+    # Compute exact box counts and real pair totals for each initial bucket.
+    # Each entry is [lo, hi, n_boxes, real_pairs].
+    bstats: list[list[int]] = []
+    for lo, hi in edges:
+        mask = (u_cnts >= lo) & (u_cnts <= hi)
+        nb = int(np.sum(u_freqs[mask]))
+        rp = int(np.sum(u_cnts[mask] * u_freqs[mask]))
+        bstats.append([lo, hi, nb, rp])
+
+    # Small trees (<= 1024 active boxes): launch overhead dominates compute, so
+    # coalesce up to 4x degree ratio into a single bucket when pad_cap > 0.
+    small_tree = int(pos.size) <= 1024 and pad_cap > 0.0
+    merged: list[list[int]] = [bstats[0]]
+    for cur in bstats[1:]:
+        prev = merged[-1]
+        m_nb = prev[2] + cur[2]
+        m_rp = prev[3] + cur[3]
+        m_slots = m_nb * cur[1]
+        pad_frac = float(m_slots - m_rp) / float(m_slots) if m_slots > 0 else 0.0
+        tiny_prev = prev[2] < min_boxes and cur[1] <= max(prev[0] * 4, prev[0] + 16)
+        small_ok = small_tree and cur[1] <= max(prev[0] * 4, prev[0] + 16)
+        if tiny_prev or small_ok or pad_frac <= pad_cap:
+            prev[1] = cur[1]
+            prev[2] = m_nb
+            prev[3] = m_rp
         else:
-            edges.append((lo, hi))
-            lo = c
-            hi = c
-    edges.append((lo, hi))
-    return edges
+            merged.append(cur)
+
+    return [(b[0], b[1]) for b in merged]
 
 
 def iter_csr_degree_buckets(
     starts: np.ndarray,
     arrays: Sequence[np.ndarray],
+    *,
+    max_pad_fraction: float = 0.0,
+    min_bucket_boxes: int = 1,
 ) -> Iterator[tuple[np.ndarray, tuple[np.ndarray, ...]]]:
     """Yield ``(rows, packed_2d_arrays)`` for each positive-degree CSR bucket.
 
@@ -166,7 +228,11 @@ def iter_csr_degree_buckets(
     """
     starts_i64 = np.asarray(starts, dtype=np.int64)
     counts = np.diff(starts_i64)
-    edges = compute_degree_bucket_edges(counts)
+    edges = compute_degree_bucket_edges(
+        counts,
+        max_pad_fraction=max_pad_fraction,
+        min_bucket_boxes=min_bucket_boxes,
+    )
     if not edges:
         return
 
@@ -204,4 +270,5 @@ __all__ = [
     "parallel_2d",
     "select_1d_schedule",
     "select_2d_schedule",
+    "specialize_schedule",
 ]

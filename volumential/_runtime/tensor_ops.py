@@ -1092,16 +1092,47 @@ def _fused_tensor_contract_schedule_cached(
             )
 
         # GPU reverse 2 -> 1 -> 0:
-        # Fast path 1: __local t0 + private t1 (ONLY 1 barrier, HALF __local bytes,
-        # 100% coalesced l.0=i2 writes!). Fits even p=12, n_pw=17, nh=9 in 20.7 KiB!
+        # Fast path 1: __local t0 + __local t1 (ONLY 1 barrier — t1 is accessed
+        # per work-item (i2, i1) so Loopty proves no second barrier is needed —
+        # and ZERO __private register spill!).
         wg0 = o2
         wg1 = max(i1, o1)
+        can_local_t0_t1 = (
+            t0_bytes + t1_bytes <= local_mem_budget
+            and wg0 <= min(max_wg, max_l0)
+            and wg1 <= max_l1
+            and wg0 * wg1 <= max_wg
+        )
+        if can_local_t0_t1:
+            prog = contract_3d_rev_program.specialize(
+                {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
+                n0=i0,
+                n1=i1,
+                n2=i2,
+                m0=o0,
+                m1=o1,
+                m2=o2,
+                take_real=take_real,
+                accumulate=accumulate,
+            )
+            s0 = prog.contract_3d_s0_rev
+            s1 = prog.contract_3d_s1_rev
+            s2 = prog.contract_3d_s2_rev
+            return (
+                Schedule(prog, target="opencl")
+                .fuse(s0.b, s1.b, s2.b)
+                .contract(prog.t0, memory="local")
+                .contract(prog.t1, memory="local")
+                .on_groups(s0.b, axis=0)
+                .on_items(s0.i2, s1.i2, s2.i2, axis=0)
+                .on_items(s0.j1, s1.i1, s2.i1, axis=1)
+            )
         can_private_t1 = (
             t0_bytes <= local_mem_budget
             and wg0 <= min(max_wg, max_l0)
             and wg1 <= max_l1
             and wg0 * wg1 <= max_wg
-            and i0 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
+            and t1_bytes <= _DEFAULT_PRIVATE_SLICE_CAP
         )
         if can_private_t1:
             prog = contract_3d_rev_program.specialize(
@@ -1238,7 +1269,7 @@ def _fused_tensor_contract_schedule_cached(
         and wg0_p <= min(max_wg, max_l0)
         and wg1_p <= max_l1
         and wg0_p * wg1_p <= max_wg
-        and i2 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
+        and t1_bytes <= _DEFAULT_PRIVATE_SLICE_CAP
     ):
         prog = contract_3d_fwd_program.specialize(
             {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},

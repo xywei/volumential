@@ -303,6 +303,8 @@ class FPNDSumpyExpansionWrangler(
         self.potential_kind = potential_kind
         self._list4_upsampled_device = None
         self._list4_geometry_cache = None
+        self._kernel_repr_cache: dict[Any, str] = {}
+        self._last_stage_zero = False
         self.list4_precompute = list4_precompute
 
         self._init_list4_upsampling(list4_upsampling, self.tree.dimensions)
@@ -651,7 +653,14 @@ class FPNDSumpyExpansionWrangler(
         list1_extra_kwargs=None,
     ) -> tuple[FMMArray, object]:
         """Near-field (List 1) contribution to *out_pot* for one target kernel."""
-        kname = repr(out_kernel)
+        repr_cache = getattr(self, "_kernel_repr_cache", None)
+        if repr_cache is None:
+            kname = repr(out_kernel)
+        else:
+            kname = repr_cache.get(out_kernel)
+            if kname is None:
+                kname = repr(out_kernel)
+                repr_cache[out_kernel] = kname
         if near_field_tables is None:
             near_field_tables = self.near_field_table[kname]
         if list1_extra_kwargs is None:
@@ -702,10 +711,10 @@ class FPNDSumpyExpansionWrangler(
             return self._pde_conforming_engine.eval_direct(
                 mode_coefs, defer_decode=bool(self._pde_defer_list1_decode)
             )
+        timing_start = self._start_stage_timing()
         pot = self.output_zeros()
-        events = []
         for i, out_knl in enumerate(self.tree_indep.target_kernels):
-            pot[i], evt = self.eval_direct_single_out_kernel(
+            pot[i], _ = self.eval_direct_single_out_kernel(
                 pot[i],
                 out_knl,
                 target_boxes,
@@ -713,8 +722,7 @@ class FPNDSumpyExpansionWrangler(
                 neighbor_source_boxes_lists,
                 mode_coefs,
             )
-            events.append(evt)
-        return pot, SumpyTimingFuture(self.queue, events)
+        return pot, self._stage_timing(timing_start)
 
     # --- Downward pass ---
 
@@ -743,6 +751,11 @@ class FPNDSumpyExpansionWrangler(
         mpole_exps: FMMArray,
     ) -> StageResult:
         """M2P: evaluate List 3 multipole expansions at targets."""
+        if all(len(tb) == 0 for tb in target_boxes_by_source_level):
+            timing_start = self._start_stage_timing()
+            self._last_stage_zero = True
+            return self.output_zeros(self._actx), self._stage_timing(timing_start)
+        self._last_stage_zero = False
         return self._timed_sumpy_stage(
             SumpyExpansionWrangler.eval_multipoles,
             target_boxes_by_source_level,
@@ -760,6 +773,12 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """P2L: form local expansions from List 4 sources (with optional upsampling)."""
         timing_start = self._start_stage_timing()
+        if len(lists) == 0:
+            self._last_stage_zero = True
+            return self.local_expansion_zeros(self._actx), self._stage_timing(
+                timing_start
+            )
+        self._last_stage_zero = False
 
         def gather_coordinates(sources, indices):
             gather = cl.array.to_device(self.queue, indices.reshape(-1))
