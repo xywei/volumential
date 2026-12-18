@@ -110,24 +110,31 @@ def _add_deriv_axes(alpha: tuple[int, ...], *axes: int) -> tuple[int, ...]:
     return tuple(out)
 
 
+_MAX_3D_SECOND_ORDER_HARM_DEG = 28
+
+
 def _required_harm_deg(dim: int, q: int, pde_order: int) -> int | None:
     """Return the 3D target-degree rule, or ``None`` where none is established.
 
-    Only 3D second-order PDEs have a rule, :math:`p = 3q - 5` for ``q >= 3``.
-    On the self box, any polynomial particular solution :math:`u_p` of the
-    full tensor Chebyshev interpolant has total degree up to
+    Only 3D second-order PDEs have a rule: :math:`p = \\min(3q - 5, 28)` for
+    ``q >= 3``. On the self box, any polynomial particular solution :math:`u_p`
+    of the full tensor Chebyshev interpolant has total degree up to
     :math:`3(q - 1) + 2`, so the assembled List 1 remainder :math:`u - u_p`
     carries smooth homogeneous-solution content up to about that degree,
     which :math:`\\mathcal{H}_p` has to resolve at the nodes (see
     ``doc/source/design-notes/pde-conforming-fmm.md``). From ``q = 4`` to 10
-    the rule was measured to keep the node error at the plain tables'. At
-    ``q = 3`` it gives ``p = 4``, the largest degree the 27 nodes accept,
-    whose node error was measured at 1.0 to 1.9 times the plain tables'; for
-    that reason ``pde_conforming="auto"`` runs the plain tables at ``q = 3``
-    in 3D, and this degree applies only to an explicit request.
+    ``3q - 5`` stays well conditioned and matches the plain tables' accuracy;
+    above degree 28, 3D harmonic Taylor monomials lose binary64 conditioning
+    (e.g. ``p = 31`` at ``q = 12`` exceeds the ``1e-8`` projector residual
+    tolerance), so capping at ``p = 28`` keeps ``q = 12, 14, 16`` full-rank
+    with equilibrated residual ``< 3e-10`` and fast basis setup. At ``q = 3``
+    it gives ``p = 4``, the largest degree the 27 nodes accept, whose node
+    error was measured at 1.0 to 1.9 times the plain tables'; for that reason
+    ``pde_conforming="auto"`` runs the plain tables at ``q = 3`` in 3D, and
+    this degree applies only to an explicit request.
     """
     if dim == 3 and pde_order == 2 and q >= 3:
-        return 3 * q - 5
+        return min(3 * q - 5, _MAX_3D_SECOND_ORDER_HARM_DEG)
     return None
 
 
@@ -291,6 +298,99 @@ def _mask_cross_parity(
     rp = np.asarray(row_parities, dtype=np.int64)
     cp = np.asarray(col_parities, dtype=np.int64)
     return np.where(rp[:, None] == cp[None, :], mat, 0)
+
+
+def _eval_conforming_taylor_basis_numpy(
+    loc_exp: Any,
+    out_knl: Any,
+    pts_scaled: np.ndarray,
+    rscale: float,
+    *,
+    kernel_extra_kwargs: dict[str, Any] | None = None,
+    col_indices: list[int] | None = None,
+    out_dtype: np.dtype[Any] | None = None,
+) -> np.ndarray | None:
+    """Evaluate a Sumpy ``LinearPDEConformingVolumeTaylorLocalExpansion`` directly in NumPy.
+
+    Avoids multi-minute SymPy/Loopy codegen of ``E2PFromSingleBox`` at high 3D
+    harmonic degrees (``deg_H >= 20``) while matching it to machine precision
+    (``< 1e-15``) for undifferentiated scalar base kernels. Returns ``None``
+    when the expansion or target kernel requires the general ``E2P`` fallback.
+    """
+    import sumpy.expansion.local as sel
+    import sumpy.symbolic as sym
+
+    if not isinstance(loc_exp, sel.LinearPDEConformingVolumeTaylorLocalExpansion):
+        return None
+    if out_knl != out_knl.get_base_kernel():
+        return None
+
+    dim = int(out_knl.dim)
+    if pts_scaled.shape[0] != dim:
+        return None
+
+    kkw = kernel_extra_kwargs or {}
+    bvec = sym.make_sym_vector("b", dim)
+    post = out_knl.postprocess_at_target(sym.Integer(1), bvec)
+    bvec_syms = set(bvec)
+    if getattr(post, "free_symbols", set()) & bvec_syms:
+        return None
+
+    is_cplx = bool(out_knl.is_complex_valued) or any(
+        isinstance(v, complex) for v in kkw.values()
+    )
+    if out_dtype is not None and np.dtype(out_dtype).kind == "c":
+        is_cplx = True
+    work_dt = np.complex128 if is_cplx else np.float64
+    subs = {sym.Symbol(k): v for k, v in kkw.items()}
+
+    def _eval_scalar(expr: Any) -> float | complex:
+        if subs and hasattr(expr, "subs"):
+            expr = expr.subs(subs)
+        if hasattr(expr, "evalf"):
+            expr = expr.evalf()
+        return complex(expr) if is_cplx else float(expr)
+
+    try:
+        scale_val = _eval_scalar(post * out_knl.get_global_scaling_const())
+    except (TypeError, ValueError):
+        return None
+
+    rs = float(rscale) if getattr(loc_exp, "use_rscale", True) else 1.0
+    wr = loc_exp.expansion_terms_wrangler
+    proj = wr.get_projection_matrix(sym.sympify(rs))
+    full_ids = list(wr.get_full_coefficient_identifiers())
+    n_full, n_stored = proj.shape
+
+    proj_mat = np.zeros((n_full, n_stored), dtype=work_dt)
+    try:
+        for row_idx in range(n_full):
+            for col_idx, coeff in proj.from_input_coeffs_by_row[row_idx]:
+                proj_mat[row_idx, col_idx] += _eval_scalar(coeff)
+            for prev_row, coeff in proj.from_output_coeffs_by_row[row_idx]:
+                proj_mat[row_idx, :] += _eval_scalar(coeff) * proj_mat[prev_row, :]
+    except (TypeError, ValueError):
+        return None
+
+    if col_indices is not None:
+        proj_mat = np.ascontiguousarray(proj_mat[:, col_indices])
+
+    pts_rs = pts_scaled / rs
+    max_d = int(loc_exp.order)
+    pows = [
+        [pts_rs[ax] ** k / math.factorial(k) for k in range(max_d + 1)]
+        for ax in range(dim)
+    ]
+    n_q = int(pts_scaled.shape[1])
+    monomials = np.empty((n_q, n_full), dtype=np.float64)
+    for j, mi in enumerate(full_ids):
+        col = pows[0][mi[0]]
+        for ax in range(1, dim):
+            col = col * pows[ax][mi[ax]]
+        monomials[:, j] = col
+
+    res = scale_val * (monomials @ proj_mat)
+    return np.ascontiguousarray(res, dtype=work_dt)
 
 
 def _node_projection_lebesgue(V_H: np.ndarray, P_H: np.ndarray) -> float:
