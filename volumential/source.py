@@ -1473,7 +1473,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         -------
         tuple[numpy.ndarray, ...]
             A ``dim``-tuple of 1D NumPy arrays ``(x, y, ...)``, each of length
-            :attr:`ndofs`, aligned with :meth:`dof_from_numpy` and
+            ``ndofs``, aligned with :meth:`dof_from_numpy` and
             :meth:`to_numpy`.
         """
         ctx = self._actx if actx is None else actx
@@ -1492,7 +1492,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         Parameters
         ----------
         arr:
-            Array-like of length :attr:`ndofs` (1D flat or shaped like the
+            Array-like of length ``ndofs`` (1D flat or shaped like the
             discretization element group) in ``density_discr`` DOF order, or an
             object array of such component arrays.
         actx:
@@ -1550,7 +1550,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         Returns
         -------
         numpy.ndarray
-            1D NumPy array of length :attr:`ndofs` for scalar inputs, or shape
+            1D NumPy array of length ``ndofs`` for scalar inputs, or shape
             ``(*dof.shape, ndofs)`` for object-array inputs.
         """
         ctx = self._actx if actx is None else actx
@@ -1583,13 +1583,13 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         Parameters
         ----------
         kernel:
-            Free-space :class:`sumpy.kernel.Kernel` (for example
+            Free-space ``sumpy.kernel.Kernel`` (for example
             ``LaplaceKernel(2)``, ``HelmholtzKernel(2)``, or
             ``YukawaKernel(3)``).
         density:
             Source density as a :class:`~meshmode.dof_array.DOFArray`,
             :class:`pyopencl.array.Array`, or NumPy array-like of length
-            :attr:`ndofs` (in ``density_discr`` DOF order).
+            ``ndofs`` (in ``density_discr`` DOF order).
         actx:
             Optional :class:`~arraycontext.PyOpenCLArrayContext`.  Defaults to
             the array context supplied when this source was constructed.

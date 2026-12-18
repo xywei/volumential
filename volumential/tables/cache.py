@@ -1101,7 +1101,10 @@ class NearFieldInteractionTableManager:
             :mod:`volumential.tables.identity` builder whenever no custom
             ``build_config`` or Duffy-specific override is supplied.
 
-        :returns: ``(table, is_recomputed)`` where *is_recomputed* is ``True``
+        Returns
+        -------
+        tuple[NearFieldInteractionTable, bool]
+            ``(table, is_recomputed)`` where *is_recomputed* is ``True``
             when the table was freshly built.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
