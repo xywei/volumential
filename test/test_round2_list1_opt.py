@@ -1029,13 +1029,14 @@ def test_wave4_dmk_multistage_order_and_last_axis_gpu_parity() -> None:
 # {{{ 7. Wave-5: 2D GPU List-1 GEMM, parity-block GPU GEMM, bucket coalescing
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("dtype,tile_b", [(np.float64, 24), (np.complex128, 12)])
 @pytest.mark.parametrize("n_src", [32, 37])
-def test_pde_compressed_list1_gpu_gemm_matches_reference(dtype, n_src) -> None:
-    """2D ``__local`` K-tiled GPU List-1 GEMM matches NumPy on exact/padded/rem."""
+def test_pde_compressed_list1_gpu_tiled_wide_matches_reference(
+    dtype, tile_b, n_src
+) -> None:
+    """Wide register-tiled GPU List-1 (24-box f64 / 12-box c128) matches NumPy."""
     from volumential.fmm.pde_conforming.kernels import (
-        _choose_gpu_gemm_list1_params,
-        build_pde_list1_gpu_gemm_plan,
+        build_pde_list1_cpu_plan,
         run_compressed_list1_csr,
     )
 
@@ -1045,10 +1046,10 @@ def test_pde_compressed_list1_gpu_gemm_matches_reference(dtype, n_src) -> None:
     rng = np.random.default_rng(seed)
 
     n_active = 96
-    n_tgt = 45
+    n_tgt = 140
     n_cases = 13
-    # 64 shared-stencil boxes (2 tiles of 32) + 3 remainder + 2 empty boxes
-    patterns: list[list[int]] = [[0, 2, 5, 7, 11] for _ in range(64)]
+    # 2 full tiles + 3 remainder + 2 empty boxes
+    patterns: list[list[int]] = [[0, 2, 5, 7, 11] for _ in range(2 * tile_b)]
     patterns.extend([[1, 3, 4], [2, 6], [0, 9, 12], [], []])
     n_tboxes = len(patterns)
     starts = np.zeros(n_tboxes + 1, dtype=np.int32)
@@ -1077,14 +1078,10 @@ def test_pde_compressed_list1_gpu_gemm_matches_reference(dtype, n_src) -> None:
                 src_l2[pair_sbox[p]] @ t_cases_t[pair_cid[p]]
             )
 
-    gemm_params = _choose_gpu_gemm_list1_params(
-        queue, n_src, n_tgt, np.dtype(dtype).itemsize, force=True
+    tiled_plan = build_pde_list1_cpu_plan(
+        queue, starts, pair_sbox, pair_cid, pair_scale, tile_b=tile_b
     )
-    assert gemm_params is not None
-    gemm_plan = build_pde_list1_gpu_gemm_plan(
-        queue, starts, pair_sbox, pair_cid, pair_scale, t_cases_t, gemm_params
-    )
-    assert gemm_plan is not None
+    assert tiled_plan is not None
 
     u_h_dev = cla.to_device(queue, _rand((n_tboxes, n_tgt)))
     evt = run_compressed_list1_csr(
@@ -1097,7 +1094,7 @@ def test_pde_compressed_list1_gpu_gemm_matches_reference(dtype, n_src) -> None:
         cla.to_device(queue, pair_scale),
         u_h_dev,
         n_pairs=n_pairs,
-        gpu_gemm_plan=gemm_plan,
+        cpu_plan=tiled_plan,
         transform="gpu",
     )
     evt.wait()

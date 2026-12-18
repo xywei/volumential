@@ -22,11 +22,8 @@ with statically checked CPU and GPU OpenCL schedules:
 - ``pde_compressed_list1_gpu_tiled``: register-tiled shared-stencil GPU List 1
   kernel for large 3D harmonic bases (unbounded ``n_src`` and ``n_tgt``) with
   unit-stride coalesced ``T_cases_T[case, m, h]`` loads and zero ``__local``
-  or barrier overhead.
-- ``pde_compressed_list1_gpu_gemm`` and ``pde_pad_src_modes``: 2D register +
-  ``__local`` K-tiled GEMM GPU List 1 kernel for discrete GPUs with large 3D
-  harmonic bases, delivering 32x--64x reuse of ``T_cases_T`` and 16x--32x reuse
-  of ``src_l2`` with 100% coalesced global memory accesses and 2 barriers/tile.
+  or barrier overhead (24-box ``float64`` / 12-box ``complex128`` on discrete
+  GPUs, 8-box / 4-box on smaller GPUs).
 - ``pde_compressed_list1_add_disp``: rank-1 2D Laplace displacement sum.
 - ``pde_direct_add_l2p`` and ``pde_gather_scale_slice``: zero-copy strided
   local-expansion prefix accumulation and tail gathering.
@@ -48,7 +45,6 @@ from loopty import (
     Distinct,
     DType,
     Fin,
-    Nat,
     Ragged,
     Real,
     Rows,
@@ -418,127 +414,6 @@ def pde_compressed_list1_gpu_tiled(
 
 
 @kernel
-def pde_pad_src_modes(
-    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
-    src_l2_pad: Arr[Fin[n_active_boxes], Fin[n_src_pad], T_val],
-):
-    """Zero-pad trailing source-mode columns when ``n_src`` is not a multiple of ``tile_m``."""
-    for b in src_l2_pad.dom:
-        for m in src_l2_pad.dom[b]:
-            if m < n_src:
-                src_l2_pad[b, m] = src_l2[b, m]
-            else:
-                src_l2_pad[b, m] = 0.0
-
-
-@kernel
-def pde_unpad_tgt_modes(
-    u_H_pad: Arr[Fin[n_tboxes], Fin[n_tgt_pad], T_val],
-    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
-):
-    """Strip trailing padded target-mode columns when ``n_tgt`` is not a multiple of ``tile_h``."""
-    for b in u_H.dom:
-        for h in u_H.dom[b]:
-            if h < n_tgt_pad:
-                u_H[b, h] = u_H_pad[b, h]
-
-
-@kernel
-def pde_compressed_list1_gpu_gemm(
-    n_h_tiles: Nat,
-    n_m_tiles: Nat,
-    src_l2_pad: Arr[Fin[n_active_boxes], Fin[n_m_tiles], Fin[tile_m], T_val],
-    T_cases_T_pad: Arr[
-        Fin[n_cases],
-        Fin[n_m_tiles],
-        Fin[tile_m],
-        Fin[n_h_tiles],
-        Fin[reg_h],
-        Fin[wg_x],
-        T_val,
-    ],
-    tbox_idx: Arr[Fin[n_g], Fin[reg_b], Fin[wg_y], Distinct[Fin[n_tboxes]]],
-    pair_sbox: Arr[Fin[n_g], Fin[n_p], Fin[reg_b], Fin[wg_y], Fin[n_active_boxes]],
-    pair_case_idx: Arr[Fin[n_p], Fin[n_cases]],
-    pair_scale: Arr[Fin[n_g], Fin[n_p], Fin[reg_b], Fin[wg_y], T_val],
-    a_loc: Scratch[
-        Fin[n_g],
-        Fin[n_h_tiles],
-        Fin[n_p],
-        Fin[n_m_tiles],
-        Fin[reg_b],
-        Fin[wg_y],
-        Fin[tile_m],
-        T_val,
-    ],
-    b_loc: Scratch[
-        Fin[n_g],
-        Fin[n_h_tiles],
-        Fin[n_p],
-        Fin[n_m_tiles],
-        Fin[tile_m],
-        Fin[reg_h],
-        Fin[wg_x],
-        T_val,
-    ],
-    u_H_pad: Arr[Fin[n_tboxes], Fin[n_h_tiles], Fin[reg_h], Fin[wg_x], T_val],
-    *,
-    reg_b: Const[int] = 4,
-    wg_y: Const[int] = 16,
-    reg_h: Const[int] = 2,
-    wg_x: Const[int] = 16,
-    tile_m: Const[int] = 16,
-):
-    """2D register-blocked + ``__local`` K-tiled GEMM GPU List 1 kernel."""
-    for g in tbox_idx.dom:
-        for ht in Fin[n_h_tiles]:
-            y_loc = scratch((reg_b, wg_y, reg_h, wg_x), dtype=T_val)
-            for ty0 in y_loc.dom[0]:
-                for tx0 in y_loc.dom[0, 0, 0]:
-                    for rb0 in y_loc.dom:
-                        for rh0 in y_loc.dom[rb0, ty0]:
-                            y_loc[rb0, ty0, rh0, tx0] = 0.0
-            for p in pair_case_idx.dom:
-                for mt in Fin[n_m_tiles]:
-                    for ty_a in y_loc.dom[0]:
-                        for tx_a in a_loc.dom[g, ht, p, mt, 0, 0]:
-                            for rb_a in y_loc.dom:
-                                a_loc[g, ht, p, mt, rb_a, ty_a, tx_a] = (
-                                    pair_scale[g, p, rb_a, ty_a]
-                                    * src_l2_pad[pair_sbox[g, p, rb_a, ty_a], mt, tx_a]
-                                )
-                    for ty_b in b_loc.dom[g, ht, p, mt]:
-                        for tx_b in y_loc.dom[0, 0, 0]:
-                            for rh_b in y_loc.dom[0, 0]:
-                                b_loc[g, ht, p, mt, ty_b, rh_b, tx_b] = T_cases_T_pad[
-                                    pair_case_idx[p], mt, ty_b, ht, rh_b, tx_b
-                                ]
-                    for ty_c in y_loc.dom[0]:
-                        for tx_c in y_loc.dom[0, 0, 0]:
-                            c_reg = scratch((reg_b, reg_h), dtype=T_val)
-                            for rb1 in c_reg.dom:
-                                for rh1 in c_reg.dom[rb1]:
-                                    c_reg[rb1, rh1] = 0.0
-                            for k in b_loc.dom[g, ht, p, mt]:
-                                for rh in c_reg.dom[0]:
-                                    b_val = b_loc[g, ht, p, mt, k, rh, tx_c]
-                                    for rb in c_reg.dom:
-                                        c_reg[rb, rh] += (
-                                            a_loc[g, ht, p, mt, rb, ty_c, k] * b_val
-                                        )
-                            for rb2 in c_reg.dom:
-                                for rh2 in c_reg.dom[rb2]:
-                                    y_loc[rb2, ty_c, rh2, tx_c] += c_reg[rb2, rh2]
-            for ty_o in y_loc.dom[0]:
-                for tx_o in y_loc.dom[0, 0, 0]:
-                    for rb_o in y_loc.dom:
-                        for rh_o in y_loc.dom[rb_o, ty_o]:
-                            u_H_pad[tbox_idx[g, rb_o, ty_o], ht, rh_o, tx_o] = y_loc[
-                                rb_o, ty_o, rh_o, tx_o
-                            ]
-
-
-@kernel
 def pde_compressed_list1_add_disp(
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
     box_disp_mass: Arr[Fin[n_active_boxes], T_val],
@@ -782,9 +657,12 @@ def pde_compressed_list1_local_gpu_schedule(
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def pde_compressed_list1_gpu_tiled_schedule(
-    tile_b: int = 8, wg_size: int = 64
+    tile_b: int = 8,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
 ) -> Schedule:
     """Build a checked GPU register-tiled OpenCL schedule for ``pde_compressed_list1_gpu_tiled``."""
     tb = int(tile_b)
@@ -793,7 +671,10 @@ def pde_compressed_list1_gpu_tiled_schedule(
         raise ValueError(
             f"tile_b and wg_size must be >= 1, got {tile_b!r}, {wg_size!r}"
         )
-    k = pde_compressed_list1_gpu_tiled.specialize(tile_b=tb)
+    spec_kwargs: dict[str, Any] = {"tile_b": tb}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_compressed_list1_gpu_tiled.specialize(**spec_kwargs)
     return (
         Schedule(k, target="opencl")
         .set_memory(k.y, "private")
@@ -804,91 +685,6 @@ def pde_compressed_list1_gpu_tiled_schedule(
         .unroll(k.bi0)
         .unroll(k.bi)
         .unroll(k.bi_out)
-    )
-
-
-@lru_cache(maxsize=64)
-def pde_pad_src_modes_schedule(
-    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``pde_pad_src_modes``."""
-    return parallel_2d(
-        pde_pad_src_modes,
-        pde_pad_src_modes.b,
-        pde_pad_src_modes.m,
-        transform_kind,
-        wg_size,
-        outer_wg_size,
-    )
-
-
-@lru_cache(maxsize=64)
-def pde_unpad_tgt_modes_schedule(
-    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``pde_unpad_tgt_modes``."""
-    return parallel_2d(
-        pde_unpad_tgt_modes,
-        pde_unpad_tgt_modes.b,
-        pde_unpad_tgt_modes.h,
-        transform_kind,
-        wg_size,
-        outer_wg_size,
-    )
-
-
-@lru_cache(maxsize=32)
-def pde_compressed_list1_gpu_gemm_schedule(
-    reg_b_val: int = 4,
-    wg_y_val: int = 16,
-    reg_h_val: int = 2,
-    wg_x_val: int = 16,
-    tile_m_val: int = 16,
-    *,
-    val_dtype: np.dtype[Any] | type | None = None,
-) -> Schedule:
-    """Build a checked 2D ``__local`` K-tiled GEMM schedule for ``pde_compressed_list1_gpu_gemm``."""
-    rb = int(reg_b_val)
-    wy = int(wg_y_val)
-    rh = int(reg_h_val)
-    wx = int(wg_x_val)
-    tm = int(tile_m_val)
-    if min(rb, wy, rh, wx, tm) < 1:
-        raise ValueError(
-            "GEMM tile parameters must all be >= 1, got "
-            f"({reg_b_val!r}, {wg_y_val!r}, {reg_h_val!r}, {wg_x_val!r}, {tile_m_val!r})"
-        )
-    if tm != wx or tm != wy:
-        raise ValueError(
-            f"tile_m must equal wg_x and wg_y for 1-to-1 cooperative loads, got "
-            f"tile_m={tm}, wg_x={wx}, wg_y={wy}"
-        )
-    spec_kwargs: dict[str, Any] = {
-        "reg_b": rb,
-        "wg_y": wy,
-        "reg_h": rh,
-        "wg_x": wx,
-        "tile_m": tm,
-    }
-    if val_dtype is not None:
-        spec_kwargs["T_val"] = np.dtype(val_dtype)
-    k = pde_compressed_list1_gpu_gemm.specialize(**spec_kwargs)
-    return (
-        Schedule(k, target="opencl")
-        .set_memory(k.y_loc, "local")
-        .set_memory(k.c_reg, "private")
-        .contract(k.a_loc, lambda g, ht, p, mt, r_b, ty, m: (r_b, ty, m), memory="local")
-        .contract(k.b_loc, lambda g, ht, p, mt, m, r_h, tx: (m, r_h, tx), memory="local")
-        .unroll(k.rb1)
-        .unroll(k.rh1)
-        .unroll(k.rh)
-        .unroll(k.rb)
-        .unroll(k.rb2)
-        .unroll(k.rh2)
-        .on_groups(k.g, axis=0)
-        .on_groups(k.ht, axis=1)
-        .on_items(k.tx0, k.tx_a, k.tx_b, k.tx_c, k.tx_o, axis=0)
-        .on_items(k.ty0, k.ty_a, k.ty_b, k.ty_c, k.ty_o, axis=1)
     )
 
 
@@ -983,154 +779,6 @@ class PDEList1CPUPlan:
     rem_pair_scale_dev: cla.Array | None
 
 
-@dataclass(frozen=True)
-class PDEList1GPUGEMMPlan:
-    """Cached 2D ``__local`` K-tiled GEMM plan for ``pde_compressed_list1_gpu_gemm``."""
-
-    reg_b: int
-    wg_y: int
-    reg_h: int
-    wg_x: int
-    tile_m: int
-    n_h_tiles: int
-    n_m_tiles: int
-    T_cases_T_pad_dev: cla.Array
-    tile_plan: PDEList1CPUPlan
-
-
-def _choose_gpu_gemm_list1_params(
-    queue: cl.CommandQueue,
-    n_src: int,
-    n_tgt: int,
-    itemsize: int,
-    *,
-    force: bool = False,
-) -> tuple[int, int, int, int, int] | None:
-    """Choose portable ``(reg_b, wg_y, reg_h, wg_x, tile_m)`` for 2D GPU List 1 GEMM.
-
-    Activates automatically on discrete/datacenter GPUs (``max_work_group_size >= 512``
-    and ``local_mem_size >= 32768``) for large 3D harmonic bases (``n_tgt >= 128``
-    and ``n_src >= 64``) where register-tiled ``tile_b=8`` becomes HBM-bandwidth
-    bound on ``T_cases_T``. Small integrated GPUs (``max_wg <= 256``) continue to
-    use zero-barrier ``pde_compressed_list1_gpu_tiled`` unless *force* is ``True``.
-    """
-    if not force and (int(n_tgt) < 128 or int(n_src) < 64):
-        return None
-    dev = queue.device
-    max_wg = int(getattr(dev, "max_work_group_size", 0))
-    local_mem = int(getattr(dev, "local_mem_size", 0))
-    if not force and (max_wg < 512 or local_mem < 32768):
-        return None
-    wi_sizes = getattr(dev, "max_work_item_sizes", None)
-    max_l0 = int(wi_sizes[0]) if wi_sizes and len(wi_sizes) >= 1 else max_wg
-    max_l1 = int(wi_sizes[1]) if wi_sizes and len(wi_sizes) >= 2 else max_wg
-    # Candidate configs ordered by highest T_cases_T reuse (tile_b = reg_b * wg_y)
-    # while keeping per-WG __local memory within a portable fraction of local_mem.
-    if int(itemsize) <= 8:
-        candidates = (
-            (4, 16, 2, 16, 16),  # tile_b=64, tile_h=32, wg=256, 28 KiB __local
-            (2, 16, 2, 16, 16),  # tile_b=32, tile_h=32, wg=256, 16 KiB __local
-            (4, 8, 2, 8, 8),     # tile_b=32, tile_h=16, wg=64,   7 KiB __local
-        )
-    else:
-        candidates = (
-            (2, 16, 2, 16, 16),  # tile_b=32, tile_h=32, wg=256, 32 KiB __local
-            (4, 8, 2, 8, 8),     # tile_b=32, tile_h=16, wg=64,  14 KiB __local
-        )
-    for rb, wy, rh, wx, tm in candidates:
-        if wy * wx > max_wg or wx > max_l0 or wy > max_l1:
-            continue
-        loc_elems = (rb * wy * tm) + (tm * rh * wx) + (rb * wy * rh * wx)
-        # Keep static __local <= 75% of device local_mem_size (and <= 32 KiB)
-        loc_bytes = loc_elems * int(itemsize)
-        if loc_bytes <= min(32768, (3 * local_mem) // 4):
-            return rb, wy, rh, wx, tm
-    return None
-
-
-def build_pde_list1_gpu_gemm_plan(
-    queue: cl.CommandQueue,
-    csr_starts_host: np.ndarray,
-    pair_sbox_host: np.ndarray,
-    pair_case_idx_host: np.ndarray,
-    pair_scale_host: np.ndarray,
-    T_cases_T_host: np.ndarray,
-    gemm_params: tuple[int, int, int, int, int],
-) -> PDEList1GPUGEMMPlan | None:
-    """Build a 2D ``__local`` K-tiled GEMM plan with pre-padded ``T_cases_T_pad``."""
-    rb, wy, rh, wx, tm = (int(v) for v in gemm_params)
-    tb = rb * wy
-    tile_plan = build_pde_list1_cpu_plan(
-        queue,
-        csr_starts_host,
-        pair_sbox_host,
-        pair_case_idx_host,
-        pair_scale_host,
-        tile_b=tb,
-    )
-    if tile_plan is None and rb > 2:
-        # Fall back to half tile_b (e.g. 64 -> 32) for smaller trees
-        rb = rb // 2
-        tb = rb * wy
-        tile_plan = build_pde_list1_cpu_plan(
-            queue,
-            csr_starts_host,
-            pair_sbox_host,
-            pair_case_idx_host,
-            pair_scale_host,
-            tile_b=tb,
-        )
-    if tile_plan is None:
-        return None
-    n_cases_v, n_src_v, n_tgt_v = (int(s) for s in T_cases_T_host.shape)
-    tile_h = rh * wx
-    n_ht = (n_tgt_v + tile_h - 1) // tile_h
-    n_mt = (n_src_v + tm - 1) // tm
-    t_pad = np.zeros(
-        (n_cases_v, n_mt * tm, n_ht * tile_h), dtype=T_cases_T_host.dtype
-    )
-    t_pad[:, :n_src_v, :n_tgt_v] = T_cases_T_host
-    t_pad_dev = cla.to_device(
-        queue,
-        np.ascontiguousarray(t_pad.reshape(n_cases_v, n_mt, tm, n_ht, rh, wx)),
-    )
-    # Reshape bucket index/scale arrays zero-copy to (n_g, reg_b, wg_y) / (n_g, n_p, reg_b, wg_y)
-    reshaped_buckets = tuple(
-        PDEList1CPUTileBucket(
-            tbox_idx_dev=b.tbox_idx_dev.reshape(int(b.tbox_idx_dev.shape[0]), rb, wy),
-            pair_sbox_dev=b.pair_sbox_dev.reshape(
-                int(b.pair_sbox_dev.shape[0]), int(b.pair_sbox_dev.shape[1]), rb, wy
-            ),
-            pair_case_idx_dev=b.pair_case_idx_dev,
-            pair_scale_dev=b.pair_scale_dev.reshape(
-                int(b.pair_scale_dev.shape[0]), int(b.pair_scale_dev.shape[1]), rb, wy
-            ),
-        )
-        for b in tile_plan.buckets
-    )
-    reshaped_plan = PDEList1CPUPlan(
-        tile_b=tb,
-        buckets=reshaped_buckets,
-        has_empty_boxes=tile_plan.has_empty_boxes,
-        rem_tbox_idx_dev=tile_plan.rem_tbox_idx_dev,
-        rem_csr_starts_dev=tile_plan.rem_csr_starts_dev,
-        rem_pair_sbox_dev=tile_plan.rem_pair_sbox_dev,
-        rem_pair_case_idx_dev=tile_plan.rem_pair_case_idx_dev,
-        rem_pair_scale_dev=tile_plan.rem_pair_scale_dev,
-    )
-    return PDEList1GPUGEMMPlan(
-        reg_b=rb,
-        wg_y=wy,
-        reg_h=rh,
-        wg_x=wx,
-        tile_m=tm,
-        n_h_tiles=n_ht,
-        n_m_tiles=n_mt,
-        T_cases_T_pad_dev=t_pad_dev,
-        tile_plan=reshaped_plan,
-    )
-
-
 def _choose_local_list1_params(
     queue: cl.CommandQueue,
     n_src: int,
@@ -1179,7 +827,11 @@ def _choose_gpu_tiled_list1_wg(queue: cl.CommandQueue, n_tgt: int) -> int:
     if max_wg < 1:
         return 1
     max_wg_pow2 = 1 << (max_wg.bit_length() - 1)
-    target_wg = 64 if int(n_tgt) >= 64 else 32
+    target_wg = (
+        128
+        if (max_wg >= 512 and int(n_tgt) >= 128)
+        else (64 if int(n_tgt) >= 64 else 32)
+    )
     return max(min(target_wg, max_wg_pow2), 1)
 
 
@@ -1702,7 +1354,6 @@ def run_compressed_list1_csr(
     box_disp_mass_dev: cla.Array | None = None,
     gpu_plan: PDEList1GPUPlan | None = None,
     cpu_plan: PDEList1CPUPlan | None = None,
-    gpu_gemm_plan: PDEList1GPUGEMMPlan | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
@@ -1880,172 +1531,6 @@ def run_compressed_list1_csr(
                         raise
         if (
             not used_local
-            and gpu_gemm_plan is not None
-            and gpu_gemm_plan.tile_plan.buckets
-            and (
-                not gpu_gemm_plan.tile_plan.has_empty_boxes
-                or u_H_dev.flags.c_contiguous
-            )
-            and src_l2_dev.flags.c_contiguous
-        ):
-            gp = gpu_gemm_plan
-            tp = gp.tile_plan
-            val_dt = np.dtype(u_H_dev.dtype)
-            try:
-                cur_wait = wait_for
-                n_tboxes_v = int(u_H_dev.shape[0])
-                n_tgt_v = int(u_H_dev.shape[1])
-                n_tgt_pad_v = gp.n_h_tiles * gp.reg_h * gp.wg_x
-                need_unpad = n_tgt_v != n_tgt_pad_v
-                if need_unpad:
-                    uh_pad_2d = cla.empty(
-                        queue, (n_tboxes_v, n_tgt_pad_v), dtype=val_dt
-                    )
-                    if tp.has_empty_boxes:
-                        evt = _zero_device_buffer(queue, uh_pad_2d, cur_wait)
-                        cur_wait = [evt]
-                    uh_pad_dev = uh_pad_2d.reshape(
-                        n_tboxes_v, gp.n_h_tiles, gp.reg_h, gp.wg_x
-                    )
-                else:
-                    uh_pad_2d = None
-                    if tp.has_empty_boxes:
-                        evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
-                        cur_wait = [evt]
-                    uh_pad_dev = u_H_dev.reshape(
-                        n_tboxes_v, gp.n_h_tiles, gp.reg_h, gp.wg_x
-                    )
-                n_act_v = int(src_l2_dev.shape[0])
-                n_src_v = int(src_l2_dev.shape[1])
-                n_src_pad_v = gp.n_m_tiles * gp.tile_m
-                if n_src_v == n_src_pad_v:
-                    src_pad_dev = src_l2_dev.reshape(n_act_v, gp.n_m_tiles, gp.tile_m)
-                else:
-                    src_pad_2d = cla.empty(
-                        queue, (n_act_v, n_src_pad_v), dtype=val_dt
-                    )
-                    pad_sched = specialize_schedule(
-                        select_2d_schedule(
-                            pde_pad_src_modes_schedule,
-                            queue,
-                            "gpu",
-                            n_src_pad_v,
-                            n_act_v,
-                        ),
-                        ("T_val", val_dt),
-                    )
-                    evt = pad_sched.launch(
-                        queue,
-                        wait_for=cur_wait,
-                        auto_events=True,
-                        src_l2=src_l2_dev,
-                        src_l2_pad=src_pad_2d,
-                    )
-                    cur_wait = [evt]
-                    src_pad_dev = src_pad_2d.reshape(n_act_v, gp.n_m_tiles, gp.tile_m)
-                sched = pde_compressed_list1_gpu_gemm_schedule(
-                    gp.reg_b,
-                    gp.wg_y,
-                    gp.reg_h,
-                    gp.wg_x,
-                    gp.tile_m,
-                    val_dtype=val_dt,
-                )
-                for bucket in tp.buckets:
-                    evt = sched.launch(
-                        queue,
-                        wait_for=cur_wait,
-                        checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
-                        auto_events=True,
-                        n_h_tiles=gp.n_h_tiles,
-                        n_m_tiles=gp.n_m_tiles,
-                        src_l2_pad=src_pad_dev,
-                        T_cases_T_pad=gp.T_cases_T_pad_dev,
-                        tbox_idx=bucket.tbox_idx_dev,
-                        pair_sbox=bucket.pair_sbox_dev,
-                        pair_case_idx=bucket.pair_case_idx_dev,
-                        pair_scale=bucket.pair_scale_dev,
-                        u_H_pad=uh_pad_dev,
-                    )
-                    cur_wait = [evt]
-                if need_unpad:
-                    assert uh_pad_2d is not None
-                    unpad_sched = specialize_schedule(
-                        select_2d_schedule(
-                            pde_unpad_tgt_modes_schedule,
-                            queue,
-                            "gpu",
-                            n_tgt_v,
-                            n_tboxes_v,
-                        ),
-                        ("T_val", val_dt),
-                    )
-                    evt = unpad_sched.launch(
-                        queue,
-                        wait_for=cur_wait,
-                        auto_events=True,
-                        u_H_pad=uh_pad_2d,
-                        u_H=u_H_dev,
-                    )
-                    cur_wait = [evt]
-                if tp.rem_tbox_idx_dev is not None:
-                    assert tp.rem_csr_starts_dev is not None
-                    assert tp.rem_pair_sbox_dev is not None
-                    assert tp.rem_pair_case_idx_dev is not None
-                    assert tp.rem_pair_scale_dev is not None
-                    n_rem = int(tp.rem_tbox_idx_dev.size)
-                    u_rem = cla.empty(
-                        queue, (n_rem, int(u_H_dev.shape[1])), dtype=val_dt
-                    )
-                    rem_in_wg, rem_out_wg = choose_gpu_2d_wg(
-                        queue, wg, int(u_H_dev.shape[1]), n_rem
-                    )
-                    rem_sched = specialize_schedule(
-                        pde_compressed_list1_csr_schedule("gpu", rem_in_wg, rem_out_wg),
-                        ("T_val", val_dt),
-                    )
-                    evt = rem_sched.launch(
-                        queue,
-                        wait_for=cur_wait,
-                        checking_once=("pair_sbox", "pair_case_idx", "pair_scale"),
-                        auto_events=True,
-                        src_l2=src_l2_dev,
-                        T_cases_T=T_cases_T_dev,
-                        pair_sbox=Rows(
-                            tp.rem_pair_sbox_dev,
-                            offsets=tp.rem_csr_starts_dev,
-                        ),
-                        pair_case_idx=Rows(
-                            tp.rem_pair_case_idx_dev,
-                            offsets=tp.rem_csr_starts_dev,
-                        ),
-                        pair_scale=Rows(
-                            tp.rem_pair_scale_dev,
-                            offsets=tp.rem_csr_starts_dev,
-                        ),
-                        u_H=u_rem,
-                    )
-                    _, evt = scatter_boxes(
-                        queue,
-                        u_rem,
-                        tp.rem_tbox_idx_dev,
-                        u_H_dev,
-                        accumulate=False,
-                        transform="gpu",
-                        wait_for=[evt],
-                    )
-                assert evt is not None
-                used_local = True
-            except cl.LogicError as exc:
-                if exc.code in (
-                    cl.status_code.INVALID_WORK_GROUP_SIZE,
-                    cl.status_code.INVALID_WORK_ITEM_SIZE,
-                ):
-                    used_local = False
-                else:
-                    raise
-        if (
-            not used_local
             and cpu_plan is not None
             and cpu_plan.buckets
             and (not cpu_plan.has_empty_boxes or u_H_dev.flags.c_contiguous)
@@ -2056,11 +1541,10 @@ def run_compressed_list1_csr(
                 if cpu_plan.has_empty_boxes:
                     evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
                     cur_wait = [evt]
-                sched = specialize_schedule(
-                    pde_compressed_list1_gpu_tiled_schedule(
-                        cpu_plan.tile_b, tiled_wg
-                    ),
-                    ("T_val", np.dtype(u_H_dev.dtype)),
+                sched = pde_compressed_list1_gpu_tiled_schedule(
+                    cpu_plan.tile_b,
+                    tiled_wg,
+                    val_dtype=np.dtype(u_H_dev.dtype),
                 )
                 for bucket in cpu_plan.buckets:
                     evt = sched.launch(
@@ -2249,10 +1733,8 @@ __all__ = [
     "PDEList1CPUPlan",
     "PDEList1CPUTileBucket",
     "PDEList1GPUBucket",
-    "PDEList1GPUGEMMPlan",
     "PDEList1GPUPlan",
     "build_pde_list1_cpu_plan",
-    "build_pde_list1_gpu_gemm_plan",
     "build_pde_list1_gpu_plan",
     "pde_box_disp_mass",
     "pde_box_disp_mass_schedule",
@@ -2262,8 +1744,6 @@ __all__ = [
     "pde_compressed_list1_cpu_tiled_schedule",
     "pde_compressed_list1_csr",
     "pde_compressed_list1_csr_schedule",
-    "pde_compressed_list1_gpu_gemm",
-    "pde_compressed_list1_gpu_gemm_schedule",
     "pde_compressed_list1_gpu_tiled",
     "pde_compressed_list1_gpu_tiled_schedule",
     "pde_compressed_list1_local_gpu",
@@ -2276,8 +1756,6 @@ __all__ = [
     "pde_gather_scale_slice_schedule",
     "pde_octant_butterfly_scatter",
     "pde_octant_butterfly_scatter_schedule",
-    "pde_pad_src_modes",
-    "pde_pad_src_modes_schedule",
     "pde_parity_block_gemm_box_scale_gpu",
     "pde_parity_block_gemm_box_scale_gpu_schedule",
     "pde_parity_block_gemm_gpu",
@@ -2288,8 +1766,6 @@ __all__ = [
     "pde_parity_matvec_out_scale",
     "pde_parity_matvec_out_scale_schedule",
     "pde_parity_matvec_schedule",
-    "pde_unpad_tgt_modes",
-    "pde_unpad_tgt_modes_schedule",
     "run_box_disp_mass",
     "run_compressed_list1_csr",
     "run_direct_add_l2p",
