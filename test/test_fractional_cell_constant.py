@@ -265,7 +265,7 @@ def test_fractional_fmm_graded_refinement(record_property):
 def test_device_payload_tracks_changed_fractional_exterior():
     from collections import OrderedDict
     from _opencl_test_utils import create_table_build_queue_or_skip
-    from volumential.tables.table import NearFieldPayloadCacheMixin
+    from volumential.fmm import NearFieldPayloadCacheMixin
 
     queue = create_table_build_queue_or_skip()
     table = fractional_cell_constant_table(2, .5, 1.)
@@ -275,11 +275,13 @@ def test_device_payload_tracks_changed_fractional_exterior():
     cache._nearfield_device_payload_cache_max = 3
     args = ("unchanged table entries", queue, table, [table], np.dtype(np.float64))
     original = cache._get_cached_nearfield_payload(*args)
-    old_values = original["exterior_mode_nmlz_dev"].get(queue)
+    old_values = original["get_grouped_orbit_matrices"]().exterior_mode_nmlz
     assert cache._get_cached_nearfield_payload(*args) is original
     table.kernel_exterior_normalizers *= 2
     updated = cache._get_cached_nearfield_payload(*args)
-    np.testing.assert_allclose(updated["exterior_mode_nmlz_dev"].get(queue), 2*old_values)
+    np.testing.assert_allclose(
+        updated["get_grouped_orbit_matrices"]().exterior_mode_nmlz, 2 * old_values
+    )
     table.kernel_exterior_normalizers[:] = np.nan
     with pytest.raises(ValueError, match="positive exterior normalizer"):
         cache._get_cached_nearfield_payload(*args)

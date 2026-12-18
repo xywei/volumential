@@ -26,6 +26,7 @@ from volumential._runtime.device import (
     inverse_id_map,
     level_to_rscale,
 )
+from volumential.fmm._base import NearFieldPayloadCacheMixin
 from volumential.fmm.driver import (
     BoxIndexArray,
     ExpansionWranglerInterface,
@@ -76,7 +77,6 @@ from volumential.fmm.sumpy import (
     FPNDTreeIndependentDataForWrangler,
 )
 from volumential.tables.list1 import FusedPointQuadList1Correction
-from volumential.tables.table import NearFieldPayloadCacheMixin
 
 
 __all__ = [

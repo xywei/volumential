@@ -2,22 +2,12 @@
 
 ## Where the version lives
 
-`volumential/version.py` owns two things:
+`volumential/version.py` owns the package version metadata:
 
-- `VERSION` / `VERSION_TEXT`, the package version. `pyproject.toml` carries
-  it as a literal too (`2026.1`), and the documentation build reads the
-  module, so the two have to be changed together; the release workflow stops
-  if they differ from each other or from the tag.
-- `KERNEL_VERSION`, the revision token mixed into the cache keys of generated
-  kernels so that cached {mod}`loopy` kernels are not reused across changes to
-  the code that generates them. It is `(VERSION, <fingerprint>, 0)`, where the
-  fingerprint is a hash of the content of the kernel-defining modules
-  (`nogit-<hex>`). It is derived, not hand-maintained, and it is the same in a
-  Git checkout and in an installed artifact. A commit that touches none of
-  those modules keeps the kernel cache; an uncommitted edit to one of them
-  invalidates it. It is not the package version and does not track releases.
-- `LOOPY_LANG_VERSION`, the loopy language version the generated kernels
-  declare.
+- `VERSION` / `VERSION_TEXT` (and `VERSION_STATUS`), the package version.
+  `pyproject.toml` carries it as a literal too (`2026.1`), and the
+  documentation build reads the module, so the two have to be changed together;
+  the release workflow stops if they differ from each other or from the tag.
 
 Related invalidation knobs that are *not* the version: a table's build
 configuration is hashed into the table-cache fingerprint, so changing a

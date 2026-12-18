@@ -9,7 +9,7 @@ reorganizing the package cannot silently drop one.
 import pytest
 
 import volumential
-import volumential.version
+from volumential import dmk, version as volumential_version_mod
 from volumential._runtime.device import create_fp64_context
 from volumential.fmm.driver import drive_volume_fmm
 from volumential.mesh import (
@@ -25,34 +25,38 @@ from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
 
 
 EXPECTED_TOP_LEVEL_NAMES = (
-    "CACHING_ENABLED",
-    "CacheMode",
     "DuffyBuildConfig",
     "MeshGen1D",
     "MeshGen2D",
     "MeshGen3D",
     "NearFieldInteractionTable",
     "NearFieldInteractionTableManager",
-    "OPT_ENABLED",
     "V",
     "VERSION",
     "VERSION_TEXT",
     "VolumePotentialSource",
     "build_geometry_info",
-    "code_cache",
     "create_array_context",
     "create_fp64_context",
+    "dmk",
     "drive_volume_fmm",
     "extensions",
     "fmm",
     "interpolate_volume_potential",
     "kernels",
     "mesh",
-    "set_caching_enabled",
-    "set_optimization_enabled",
     "source",
     "tables",
     "volumential_version",
+)
+
+REMOVED_LEGACY_CACHE_NAMES = (
+    "CACHING_ENABLED",
+    "CacheMode",
+    "OPT_ENABLED",
+    "code_cache",
+    "set_caching_enabled",
+    "set_optimization_enabled",
 )
 
 
@@ -65,7 +69,14 @@ def test_exported_name_resolves(name):
     assert hasattr(volumential, name)
 
 
+@pytest.mark.parametrize("name", REMOVED_LEGACY_CACHE_NAMES)
+def test_removed_legacy_cache_names_absent(name):
+    assert not hasattr(volumential, name)
+    assert name not in volumential.__all__
+
+
 def test_reexports_match_their_defining_modules():
+    assert volumential.dmk is dmk
     assert volumential.NearFieldInteractionTable is NearFieldInteractionTable
     assert (
         volumential.NearFieldInteractionTableManager
@@ -85,43 +96,20 @@ def test_reexports_match_their_defining_modules():
 
 
 def test_version_metadata():
-    version = volumential.version
+    version = volumential_version_mod
 
     assert version.VERSION_TEXT.startswith(
         ".".join(str(part) for part in version.VERSION)
     )
     assert volumential.volumential_version == version.VERSION_TEXT
-    assert version.KERNEL_VERSION[0] == version.VERSION
     assert set(version.__all__) == {
-        "KERNEL_VERSION",
-        "LOOPY_LANG_VERSION",
         "VERSION",
         "VERSION_STATUS",
         "VERSION_TEXT",
     }
-
-
-def test_caching_switches_round_trip():
-    original = volumential.CACHING_ENABLED
-    try:
-        volumential.set_caching_enabled(not original)
-        assert volumential.CACHING_ENABLED is (not original)
-
-        with volumential.CacheMode(original):
-            assert volumential.CACHING_ENABLED is original
-        assert volumential.CACHING_ENABLED is (not original)
-    finally:
-        volumential.set_caching_enabled(original)
-
-    assert volumential.CACHING_ENABLED is original
-
-
-def test_optimization_switch_round_trip():
-    original = volumential.OPT_ENABLED
-    try:
-        volumential.set_optimization_enabled(not original)
-        assert volumential.OPT_ENABLED is (not original)
-    finally:
-        volumential.set_optimization_enabled(original)
-
-    assert volumential.OPT_ENABLED is original
+    for removed in (
+        "KERNEL_VERSION",
+        "LOOPY_LANG_VERSION",
+        "_fallback_kernel_revision",
+    ):
+        assert not hasattr(version, removed)

@@ -181,3 +181,166 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
     assert any(dep_evt in wait_set for wait_set in seen_wait_sets)
     assert out is result and evt is not None and evt in result.events
     np.testing.assert_allclose(result.get(queue), np.arange(1.0, n_q + 1.0))
+
+
+def test_fmmlib_tree_indep_get_wrangler_and_direct_eval(ctx_factory):
+    """Exercise FPNDFMMLibTreeIndependentDataForWrangler.get_wrangler and direct_evaluation=True."""
+    pytest.importorskip("pyfmmlib")
+    from functools import partial
+    from sumpy.expansion import DefaultExpansionFactory
+
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+    dim, q_order, nlevels, fmm_order = 2, 2, 2, 6
+    mesh = box_layout.MeshGen2D(q_order, nlevels, -0.5, 0.5, queue=queue)
+    q_points, q_weights, tree, traversal = box_layout.build_geometry_info(
+        ctx,
+        queue,
+        dim,
+        q_order,
+        mesh,
+        bbox=np.array([[-0.5, 0.5]] * dim, dtype=np.float64),
+    )
+
+    knl = LaplaceKernel(dim)
+    fake_table = SimpleNamespace(
+        source_box_extent=1.0, quad_order=q_order, is_built=True
+    )
+    level_to_order = lambda kernel, kernel_args, tree_, lev: fmm_order  # noqa: E731
+
+    # 1. Exercise get_wrangler with both keyword-aligned and positional arguments.
+    tree_indep = wr.FPNDFMMLibTreeIndependentDataForWrangler(
+        ctx, None, None, [knl], exclude_self=True
+    )
+    wr_kw = tree_indep.get_wrangler(
+        queue,
+        tree,
+        np.float64,
+        level_to_order,
+        near_field_table=[fake_table],
+        quad_order=q_order,
+        potential_kind=1,
+        source_extra_kwargs={},
+        kernel_extra_kwargs={},
+        traversal=traversal,
+        pde_conforming=False,
+    )
+    assert isinstance(wr_kw, wr.FPNDFMMLibExpansionWrangler)
+    assert wr_kw.quad_order == q_order
+    assert wr_kw.potential_kind == 1
+    assert wr_kw.dtype == np.float64
+    assert wr_kw.near_field_table[repr(knl)] == [fake_table]
+
+    wr_pos = tree_indep.get_wrangler(
+        queue,
+        tree,
+        np.float64,
+        level_to_order,
+        [fake_table],
+        q_order,
+        1,
+        traversal=traversal,
+        pde_conforming=False,
+    )
+    assert isinstance(wr_pos, wr.FPNDFMMLibExpansionWrangler)
+    assert wr_pos.quad_order == q_order
+    assert wr_pos.dtype == np.float64
+    assert wr_pos.near_field_table[repr(knl)] == [fake_table]
+
+    # 2. Verify drive_volume_fmm(..., direct_evaluation=True) works on FMMLib
+    #    (which has no tree_indep._setup_actx) and matches Sumpy direct P2P.
+    assert not hasattr(tree_indep, "_setup_actx")
+    coords = np.array([c.get(queue) for c in q_points])
+    rho_host = np.exp(-4.0 * np.sum(coords**2, axis=0))
+    weights_host = rho_host * q_weights.get(queue)
+
+    pot_fmmlib = wr.drive_volume_fmm(
+        traversal,
+        wr_kw,
+        weights_host,
+        rho_host,
+        direct_evaluation=True,
+    )
+
+    efac = DefaultExpansionFactory()
+    ti_sumpy = wr.FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        partial(efac.get_multipole_expansion_class(knl), knl),
+        partial(efac.get_local_expansion_class(knl), knl),
+        [knl],
+        exclude_self=True,
+        queue=queue,
+    )
+    wr_sumpy = ti_sumpy.get_wrangler(
+        queue,
+        traversal,
+        np.float64,
+        level_to_order,
+        near_field_table=[fake_table],
+        quad_order=q_order,
+        pde_conforming=False,
+    )
+    pot_sumpy = wr.drive_volume_fmm(
+        traversal,
+        wr_sumpy,
+        cla.to_device(queue, weights_host),
+        cla.to_device(queue, rho_host),
+        direct_evaluation=True,
+    )[0].get(queue)
+
+    np.testing.assert_allclose(pot_fmmlib, pot_sumpy, rtol=1e-13, atol=1e-13)
+
+
+def test_direct_evaluation_rejects_wrangler_without_target_kernels():
+    """Non-Sumpy wranglers lacking tree_indep.target_kernels raise a clear error."""
+
+    class _CustomWrangler(ExpansionWranglerInterface):
+        dtype = np.float64
+
+    trav = SimpleNamespace(
+        tree=SimpleNamespace(nsources=2, ntargets=2, sources_are_targets=True)
+    )
+    with pytest.raises(NotImplementedError, match=r"tree_indep\.target_kernels"):
+        wr.drive_volume_fmm(
+            trav,
+            _CustomWrangler(),
+            np.ones(2),
+            np.ones(2),
+            direct_evaluation=True,
+            reorder_sources=False,
+            reorder_potentials=False,
+        )
+
+
+def test_nearfield_payload_cache_boundary_and_vram_hygiene(ctx_factory):
+    """NearFieldPayloadCacheMixin lives in Layer-4 fmm._base and uploads no legacy GPU buffers."""
+    import volumential.fmm._base as fmm_base
+    import volumential.tables as tables_pkg
+    from volumential.tables.list1 import (
+        GroupedOrbitDeviceData,
+        upload_grouped_orbit_matrices,
+    )
+    from volumential.tables.table import fractional_cell_constant_table
+
+    assert wr.NearFieldPayloadCacheMixin is fmm_base.NearFieldPayloadCacheMixin
+    assert not hasattr(tables_pkg, "NearFieldPayloadCacheMixin")
+    assert "canon_mats_dev" not in GroupedOrbitDeviceData.__dataclass_fields__
+
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+    table = fractional_cell_constant_table(2, 0.5, 1.0)
+    cache = wr.NearFieldPayloadCacheMixin()
+    cache._init_nearfield_caches()
+    payload = cache._get_cached_nearfield_payload(
+        "vram-hygiene", queue, table, [table], np.dtype(np.float64)
+    )
+
+    # No eager legacy OpenCL buffers in the cached payload.
+    assert not any(k.endswith("_dev") for k in payload)
+    assert not any(isinstance(v, cla.Array) for v in payload.values())
+
+    # Uploading canonical-orbit matrices only allocates the single transposed copy.
+    orbit_data = payload["get_grouped_orbit_matrices"]()
+    orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
+    assert not hasattr(orbit_dev, "canon_mats_dev")
+    assert isinstance(orbit_dev.canon_mats_T_dev, cla.Array)

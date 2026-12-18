@@ -119,8 +119,7 @@ def test_list1_canon_local_gpu_codegen_and_obligations() -> None:
         assert "__local double x_loc_window[512];" in code
         assert "__local double y_loc[512];" in code
         assert code.count("barrier(CLK_LOCAL_MEM_FENCE)") >= 2
-        assert "canon_mats[" in code
-        assert "canon_mats_T" not in code
+        assert "canon_mats_T[" in code
 
 
 def test_portable_device_limit_selection_and_fallback() -> None:
@@ -338,7 +337,6 @@ def test_list1_canon_local_gpu_matches_cpu_and_reference(
         exterior_mode_nmlz_dev=cla.to_device(
             queue, np.zeros((1, n_q), dtype=mat_dtype)
         ),
-        canon_mats_dev=cla.to_device(queue, mats_flat),
     )
     gidx_dev = cla.to_device(queue, gather_idx)
     plan = List1CanonicalCSRPlan(

@@ -25,6 +25,8 @@ from pytential.symbolic.stokes import StokesletWrapper, StressletWrapper
 from pytools.obj_array import new_1d as obj_array_1d
 from sumpy.kernel import AxisTargetDerivative, ExpressionKernel
 
+from volumential._runtime.device import create_fp64_context
+
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ def setup_cl_ctx(ctx=None, queue=None):
     """Return an OpenCL context, taken from *ctx*, *queue*, or created."""
     if ctx is not None:
         return ctx
-    return cl.create_some_context() if queue is None else queue.context
+    return create_fp64_context() if queue is None else queue.context
 
 
 def setup_command_queue(ctx=None, queue=None):

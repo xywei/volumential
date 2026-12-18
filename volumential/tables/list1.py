@@ -17,7 +17,7 @@ copying arrays back to host CPU BLAS, this module:
    - **CPU transform** (``ti -> g.0``): stages per-pair gathered source modes
      in a private length-``n_q`` register/L1 window ``x_s_window[n_q]``.
    - **GPU transform** (``bi -> g.0, l.0``): cooperative ``__local``-staged
-     kernel (``list1_canon_local_gpu``) with L1-hot ``canon_mats[mat, s, t]``
+     kernel (``list1_canon_local_gpu``) reading shared ``canon_mats_T[mat, t, s]``
      rows, loading each neighbor's source modes once per work-group instead of
      ``n_q`` times, with automatic fallback to count-free ``Ragged("pairs")``
      CSR when ``n_q`` exceeds the device ``__local`` memory budget.
@@ -291,7 +291,7 @@ def list1_canon_csr_gpu(
 
 @kernel
 def list1_canon_local_gpu(
-    canon_mats: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
+    canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
     mode_coefs: Arr[Fin[n_pts], T_coef],
     result: Arr[Fin[n_pts], T_res],
     case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
@@ -306,7 +306,7 @@ def list1_canon_local_gpu(
     *,
     accumulate: Const[bool] = False,
 ):
-    """Cooperative ``__local``-staged GPU List 1 kernel with L1-hot ``canon_mats``."""
+    """Cooperative ``__local``-staged GPU List 1 kernel reading ``canon_mats_T``."""
     for bi in target_gather_idx.dom:
         y_loc = scratch(target_gather_idx.dom[bi], dtype=T_work)
         for t0 in target_gather_idx.dom[bi]:
@@ -322,10 +322,10 @@ def list1_canon_local_gpu(
             for t in target_gather_idx.dom[bi]:
                 y_loc[t] += reduce_sum(
                     x_loc[bi, p, s]
-                    * canon_mats[
+                    * canon_mats_T[
                         pair_mat_id[bi, p],
-                        s,
                         case_fwd_perm[pair_case[bi, p], t],
+                        s,
                     ]
                     for s in case_inv_perm.dom[0]
                 )
@@ -507,7 +507,6 @@ class GroupedOrbitDeviceData:
     case_fwd_perm_dev: cla.Array  # (n_cases, n_q) int32
     mode_nmlz0_dev: cla.Array  # (n_q,)
     exterior_mode_nmlz_dev: cla.Array  # (n_tables, n_q)
-    canon_mats_dev: cla.Array | None = None  # deprecated; kept for API compat
 
 
 @dataclass(frozen=True)
@@ -726,7 +725,6 @@ def upload_grouped_orbit_matrices(
         exterior_mode_nmlz_dev=cla.to_device(
             queue, np.ascontiguousarray(orbit_data.exterior_mode_nmlz)
         ),
-        canon_mats_dev=cla.to_device(queue, cm_flat),
     )
 
 
@@ -1425,16 +1423,6 @@ def execute_list1_loopy(
         used_local = False
         if local_params is not None:
             nq_cap, local_wg = local_params
-            canon_mats_dev = (
-                orbit_dev.canon_mats_dev
-                if orbit_dev.canon_mats_dev is not None
-                else cla.to_device(
-                    queue,
-                    np.ascontiguousarray(
-                        orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
-                    ),
-                )
-            )
             gpu_plan = _get_or_build_list1_gpu_plan(
                 wrangler,
                 queue,
@@ -1479,7 +1467,7 @@ def execute_list1_loopy(
                             "pair_case",
                         ),
                         auto_events=True,
-                        canon_mats=canon_mats_dev,
+                        canon_mats_T=orbit_dev.canon_mats_T_dev,
                         mode_coefs=mode_coefs_dev,
                         result=out_pot_dev,
                         case_inv_perm=orbit_dev.case_inv_perm_dev,
