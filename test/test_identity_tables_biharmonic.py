@@ -595,7 +595,8 @@ def test_laplacian_of_the_rows_is_the_laplace_rows(dim):
 
 
 @pytest.mark.parametrize(("dim", "q", "level", "bar"), [
-    # ten times Duffy's measured distance from tighter Duffy settings
+    # ten to twenty times the measured differences (3D: Duffy's own, about
+    # 3e-13 from tighter Duffy settings, is larger still)
     (3, 1, 0, 1e-12), (3, 2, 0, 1e-12),
     (2, 1, 0, 2e-14), (2, 2, 0, 3e-14), (2, 3, 0, 3e-14), (2, 2, 1, 3e-14),
 ])
