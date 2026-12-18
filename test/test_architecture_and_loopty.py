@@ -858,7 +858,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         checked,
     )
 
-    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (12 kernels)
+    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (16 kernels)
     _assert_all_obligations_decided(
         oracle,
         pde_kernels.pde_compressed_list1_cpu_tiled.specialize(tile_b=4),
@@ -878,6 +878,18 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     )
     _assert_all_obligations_decided(
         oracle,
+        pde_kernels.pde_compressed_list1_gpu_gemm.specialize(
+            reg_b=2, wg_y=16, reg_h=2, wg_x=16, tile_m=16
+        ),
+        [
+            pde_kernels.pde_compressed_list1_gpu_gemm_schedule(2, 16, 2, 16, 16),
+            pde_kernels.pde_compressed_list1_gpu_gemm_schedule(4, 8, 2, 8, 8),
+        ],
+        checked,
+        base_name=pde_kernels.pde_compressed_list1_gpu_gemm.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
         pde_kernels.pde_compressed_list1_local_gpu,
         [
             pde_kernels.pde_compressed_list1_local_gpu_schedule(64, 64, 32),
@@ -885,8 +897,36 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         ],
         checked,
     )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_parity_block_gemm_box_scale_gpu.specialize(tile_b=8),
+        [
+            pde_kernels.pde_parity_block_gemm_box_scale_gpu_schedule(8, 64),
+            pde_kernels.pde_parity_block_gemm_box_scale_gpu_schedule(16, 32),
+        ],
+        checked,
+        base_name=pde_kernels.pde_parity_block_gemm_box_scale_gpu.term.name,
+    )
+    for accum in (False, True):
+        _assert_all_obligations_decided(
+            oracle,
+            pde_kernels.pde_parity_block_gemm_gpu.specialize(
+                tile_b=8, accumulate=accum
+            ),
+            [
+                pde_kernels.pde_parity_block_gemm_gpu_schedule(8, 64).specialize(
+                    accumulate=accum
+                ),
+                pde_kernels.pde_parity_block_gemm_gpu_schedule(16, 32).specialize(
+                    accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=pde_kernels.pde_parity_block_gemm_gpu.term.name,
+        )
     for kern, sched_fn in (
         (pde_kernels.pde_extract_modes, pde_kernels.pde_extract_modes_schedule),
+        (pde_kernels.pde_pad_src_modes, pde_kernels.pde_pad_src_modes_schedule),
         (
             pde_kernels.pde_parity_matvec_box_scale,
             pde_kernels.pde_parity_matvec_box_scale_schedule,

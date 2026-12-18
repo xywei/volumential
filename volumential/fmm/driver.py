@@ -355,15 +355,23 @@ def _env_flag_enabled(name: str) -> bool:
 
 
 def _cast_source_field_dtype(field: Any, dtype: Any) -> Any:
+    target_dtype = np.dtype(dtype)
     if isinstance(field, np.ndarray):
         try:
-            return field.astype(dtype, copy=False)
+            return field.astype(target_dtype, copy=False)
         except (TypeError, ValueError):
             return field
+    field_dtype = getattr(field, "dtype", None)
+    if field_dtype is not None:
+        try:
+            if np.dtype(field_dtype) == target_dtype:
+                return field
+        except (TypeError, ValueError):
+            pass
     return (
-        field.astype(dtype)
+        field.astype(target_dtype)
         if hasattr(field, "astype")
-        else np.asarray(field, dtype=dtype)
+        else np.asarray(field, dtype=target_dtype)
     )
 
 
@@ -437,11 +445,31 @@ def _as_obj_array(potentials: Any) -> np.ndarray:
     return potentials if _is_obj_array(potentials) else obj_array_1d([potentials])
 
 
-def _add_obj_arrays(lhs: Any, rhs: Any) -> Any:
+def _consume_stage_zero(wrangler: Any) -> bool:
+    if getattr(wrangler, "_last_stage_zero", False):
+        wrangler._last_stage_zero = False
+        return True
+    return False
+
+
+def _add_obj_arrays(lhs: Any, rhs: Any, *, inplace: bool = False) -> Any:
     lhs_oa, rhs_oa = _as_obj_array(lhs), _as_obj_array(rhs)
     if len(lhs_oa) != len(rhs_oa):
         raise ValueError("incompatible potential vector lengths")
-    added = [a + b for a, b in zip(lhs_oa, rhs_oa, strict=True)]
+    added = []
+    for left, right in zip(lhs_oa, rhs_oa, strict=True):
+        if (
+            inplace
+            and isinstance(left, cl.array.Array)
+            and isinstance(right, cl.array.Array)
+            and left.dtype == np.result_type(left.dtype, right.dtype)
+            and left.shape == right.shape
+        ):
+            acc = left
+            acc += right
+            added.append(acc)
+        else:
+            added.append(left + right)
     if len(added) == 1 and not (_is_obj_array(lhs) or _is_obj_array(rhs)):
         return added[0]
     return obj_array_1d(added)
@@ -953,7 +981,8 @@ def drive_volume_fmm(
             mpole_exps,
         )
         recorder.add("eval_multipoles", fut)
-        potentials = _add_obj_arrays(potentials, mpole_res)
+        if not _consume_stage_zero(wrangler):
+            potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
 
         local_res, fut = wrangler.form_locals(
             traversal.level_start_target_or_target_parent_box_nrs,
@@ -963,7 +992,16 @@ def drive_volume_fmm(
             src_weights,
         )
         recorder.add("form_locals", fut)
-        local_exps = local_exps + local_res
+        if not _consume_stage_zero(wrangler):
+            if (
+                isinstance(local_exps, cl.array.Array)
+                and isinstance(local_res, cl.array.Array)
+                and local_exps.dtype == np.result_type(local_exps.dtype, local_res.dtype)
+                and local_exps.shape == local_res.shape
+            ):
+                local_exps += local_res
+            else:
+                local_exps = local_exps + local_res
 
         potentials = _apply_extent_close_lists(
             traversal, close_lists, wrangler, src_weights, potentials, recorder
@@ -982,7 +1020,7 @@ def drive_volume_fmm(
             local_exps,
         )
         recorder.add("eval_locals", fut)
-        potentials = _add_obj_arrays(potentials, local_res)
+        potentials = _add_obj_arrays(potentials, local_res, inplace=True)
 
     result = (
         wrangler.reorder_potentials(potentials) if reorder_potentials else potentials
