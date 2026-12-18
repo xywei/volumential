@@ -52,6 +52,7 @@ from loopty import (
     Distinct,
     DType,
     Fin,
+    Nat,
     Ragged,
     Real,
     Rows,
@@ -64,7 +65,7 @@ from loopty import (
     scratch,
     stream_batches,
 )
-from loopty.math import imag, real, where
+from loopty.math import imag, real
 
 from volumential._runtime.device import (
     choose_gpu_2d_wg,
@@ -124,13 +125,14 @@ T_val = DType("T_val", default=Real, kind="inexact")
     tile_m,
     n_src_pad,
     n_tgt_pad,
+    n_slots,
     n_lanes,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
     "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b k_max "
     "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad "
-    "n_lanes"
+    "n_slots n_lanes"
 )
 
 
@@ -172,72 +174,133 @@ def pde_zero_2d(out: Arr[Fin[n_tboxes], Fin[n_tgt], T_val]):
 
 @kernel
 def pde_verify_canonical_weights(
+    n_b_iters: Nat,
+    n_t_iters: Nat,
     src_w: Arr[Fin[n_pts], T_val],
     src_f: Arr[Fin[n_pts], T_val],
     box_gidx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
     inv_w_unit: Arr[Fin[n_q], Real],
     inv_box_vol: Arr[Fin[n_active_boxes], Real],
-    lane_diff: Arr[Fin[n_active_boxes], Fin[n_lanes], Real],
-    lane_ref: Arr[Fin[n_active_boxes], Fin[n_lanes], Real],
+    slot_diff: Arr[Fin[n_slots], Fin[n_lanes], Real],
+    slot_ref: Arr[Fin[n_slots], Fin[n_lanes], Real],
     *,
+    n_slots: Const[int] = 256,
     n_lanes: Const[int] = 64,
     is_complex: Const[bool] = False,
 ):
-    """Compute per-(box, lane) max mismatch between unweighted ``src_w`` and ``src_f``."""
-    for b in lane_diff.dom:
-        for lane in lane_diff.dom[b]:
-            if box_gidx.dom[b].size > 0:
+    """Reduce max mismatch between unweighted ``src_w`` and ``src_f`` on a fixed grid."""
+    for slot in slot_diff.dom:
+        for lane in slot_diff.dom[slot]:
+            if (
+                slot < n_active_boxes
+                and lane < n_q
+                and n_b_iters > 0
+                and n_t_iters > 0
+            ):
                 if is_complex:
-                    lane_diff[b, lane] = reduce_max(
-                        where(
-                            t % n_lanes == lane,
-                            abs(
-                                real(src_w[box_gidx[b, t]])
-                                * (inv_box_vol[b] * inv_w_unit[t])
-                                - real(src_f[box_gidx[b, t]])
+                    slot_diff[slot, lane] = reduce_max(
+                        abs(
+                            real(
+                                src_w[
+                                    box_gidx[
+                                        kb * n_slots + slot, kt * n_lanes + lane
+                                    ]
+                                ]
                             )
-                            + abs(
-                                imag(src_w[box_gidx[b, t]])
-                                * (inv_box_vol[b] * inv_w_unit[t])
-                                - imag(src_f[box_gidx[b, t]])
-                            ),
-                            0.0,
+                            * (
+                                inv_box_vol[kb * n_slots + slot]
+                                * inv_w_unit[kt * n_lanes + lane]
+                            )
+                            - real(
+                                src_f[
+                                    box_gidx[
+                                        kb * n_slots + slot, kt * n_lanes + lane
+                                    ]
+                                ]
+                            )
                         )
-                        for t in box_gidx.dom[b]
+                        + abs(
+                            imag(
+                                src_w[
+                                    box_gidx[
+                                        kb * n_slots + slot, kt * n_lanes + lane
+                                    ]
+                                ]
+                            )
+                            * (
+                                inv_box_vol[kb * n_slots + slot]
+                                * inv_w_unit[kt * n_lanes + lane]
+                            )
+                            - imag(
+                                src_f[
+                                    box_gidx[
+                                        kb * n_slots + slot, kt * n_lanes + lane
+                                    ]
+                                ]
+                            )
+                        )
+                        for kb in Fin[n_b_iters]
+                        for kt in Fin[n_t_iters]
+                        if kb * n_slots + slot < n_active_boxes
+                        and kt * n_lanes + lane < n_q
                     )
-                    lane_ref[b, lane] = reduce_max(
-                        where(
-                            t % n_lanes == lane,
-                            abs(real(src_f[box_gidx[b, t]]))
-                            + abs(imag(src_f[box_gidx[b, t]])),
-                            0.0,
+                    slot_ref[slot, lane] = reduce_max(
+                        abs(
+                            real(
+                                src_f[
+                                    box_gidx[
+                                        kb * n_slots + slot, kt * n_lanes + lane
+                                    ]
+                                ]
+                            )
                         )
-                        for t in box_gidx.dom[b]
+                        + abs(
+                            imag(
+                                src_f[
+                                    box_gidx[
+                                        kb * n_slots + slot, kt * n_lanes + lane
+                                    ]
+                                ]
+                            )
+                        )
+                        for kb in Fin[n_b_iters]
+                        for kt in Fin[n_t_iters]
+                        if kb * n_slots + slot < n_active_boxes
+                        and kt * n_lanes + lane < n_q
                     )
                 else:
-                    lane_diff[b, lane] = reduce_max(
-                        where(
-                            t % n_lanes == lane,
-                            abs(
-                                src_w[box_gidx[b, t]]
-                                * (inv_box_vol[b] * inv_w_unit[t])
-                                - src_f[box_gidx[b, t]]
-                            ),
-                            0.0,
+                    slot_diff[slot, lane] = reduce_max(
+                        abs(
+                            src_w[
+                                box_gidx[kb * n_slots + slot, kt * n_lanes + lane]
+                            ]
+                            * (
+                                inv_box_vol[kb * n_slots + slot]
+                                * inv_w_unit[kt * n_lanes + lane]
+                            )
+                            - src_f[
+                                box_gidx[kb * n_slots + slot, kt * n_lanes + lane]
+                            ]
                         )
-                        for t in box_gidx.dom[b]
+                        for kb in Fin[n_b_iters]
+                        for kt in Fin[n_t_iters]
+                        if kb * n_slots + slot < n_active_boxes
+                        and kt * n_lanes + lane < n_q
                     )
-                    lane_ref[b, lane] = reduce_max(
-                        where(
-                            t % n_lanes == lane,
-                            abs(src_f[box_gidx[b, t]]),
-                            0.0,
+                    slot_ref[slot, lane] = reduce_max(
+                        abs(
+                            src_f[
+                                box_gidx[kb * n_slots + slot, kt * n_lanes + lane]
+                            ]
                         )
-                        for t in box_gidx.dom[b]
+                        for kb in Fin[n_b_iters]
+                        for kt in Fin[n_t_iters]
+                        if kb * n_slots + slot < n_active_boxes
+                        and kt * n_lanes + lane < n_q
                     )
             else:
-                lane_diff[b, lane] = 0.0
-                lane_ref[b, lane] = 0.0
+                slot_diff[slot, lane] = 0.0
+                slot_ref[slot, lane] = 0.0
 
 
 @kernel
@@ -655,24 +718,32 @@ def pde_verify_canonical_weights_schedule(
     transform_kind: str = "cpu",
     wg_size: int = 64,
     *,
+    n_slots: int | None = None,
     is_complex: bool = False,
 ) -> Schedule:
-    """Build a checked coalesced OpenCL schedule for ``pde_verify_canonical_weights``."""
+    """Build a checked fixed-grid coalesced schedule for ``pde_verify_canonical_weights``."""
+    slots = (
+        (64 if transform_kind == "cpu" else 256)
+        if n_slots is None
+        else int(n_slots)
+    )
+    if slots < 1 or slots > 1024:
+        raise ValueError(f"n_slots must be in [1, 1024], got {slots!r}")
     if transform_kind == "cpu":
         k = pde_verify_canonical_weights.specialize(
-            n_lanes=1, is_complex=bool(is_complex)
+            n_slots=slots, n_lanes=1, is_complex=bool(is_complex)
         )
-        return Schedule(k, target="opencl").on_groups(k.b)
+        return Schedule(k, target="opencl").on_groups(k.slot)
     wg = int(wg_size)
     if wg < 1:
         raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
     k = pde_verify_canonical_weights.specialize(
-        n_lanes=wg, is_complex=bool(is_complex)
+        n_slots=slots, n_lanes=wg, is_complex=bool(is_complex)
     )
     return (
         Schedule(k, target="opencl")
         .split(k.lane, wg)
-        .on_groups(k.b, axis=0)
+        .on_groups(k.slot, axis=0)
         .on_groups(k.lane.outer, axis=1)
         .on_items(k.lane.inner, axis=0)
     )
@@ -1545,7 +1616,7 @@ def run_verify_canonical_weights(
     allocator: Any = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> tuple[float, float]:
-    """Return ``(diff_max, ref_max)`` verifying ``src_w == src_f * w`` without O(N) buffers."""
+    """Return ``(diff_max, ref_max)`` verifying ``src_w == src_f * w`` with O(1) temp memory."""
     n_act, n_q_val = int(box_gidx_dev.shape[0]), int(box_gidx_dev.shape[1])
     if n_act == 0 or n_q_val == 0:
         return 0.0, 0.0
@@ -1553,9 +1624,12 @@ def run_verify_canonical_weights(
     is_complex = val_dt.kind == "c"
     kind, wg = resolve_transform_kind(queue, transform)
     if kind == "cpu":
+        n_slots_val = 64
         n_lanes_val = 1
         sched = specialize_schedule(
-            pde_verify_canonical_weights_schedule("cpu", is_complex=is_complex),
+            pde_verify_canonical_weights_schedule(
+                "cpu", n_slots=n_slots_val, is_complex=is_complex
+            ),
             ("T_val", val_dt),
         )
     else:
@@ -1564,36 +1638,41 @@ def run_verify_canonical_weights(
         if wi_sizes:
             max_wg = min(max_wg, int(wi_sizes[0]))
         max_wg_pow2 = 1 << (max(max_wg, 1).bit_length() - 1)
+        n_slots_val = 256
         n_lanes_val = min(max(wg, 32), max_wg_pow2, 64)
         sched = specialize_schedule(
             pde_verify_canonical_weights_schedule(
-                "gpu", n_lanes_val, is_complex=is_complex
+                "gpu", n_lanes_val, n_slots=n_slots_val, is_complex=is_complex
             ),
             ("T_val", val_dt),
         )
-    lane_diff = cla.empty(
-        queue, (n_act, n_lanes_val), dtype=np.float64, allocator=allocator
+    n_b_iters = (n_act + n_slots_val - 1) // n_slots_val
+    n_t_iters = (n_q_val + n_lanes_val - 1) // n_lanes_val
+    slot_diff = cla.empty(
+        queue, (n_slots_val, n_lanes_val), dtype=np.float64, allocator=allocator
     )
-    lane_ref = cla.empty(
-        queue, (n_act, n_lanes_val), dtype=np.float64, allocator=allocator
+    slot_ref = cla.empty(
+        queue, (n_slots_val, n_lanes_val), dtype=np.float64, allocator=allocator
     )
     evt = sched.launch(
         queue,
         wait_for=wait_for,
         checking_once=("box_gidx",),
         auto_events=True,
+        n_b_iters=n_b_iters,
+        n_t_iters=n_t_iters,
         src_w=src_w_dev,
         src_f=src_f_dev,
         box_gidx=box_gidx_dev,
         inv_w_unit=inv_w_unit_dev,
         inv_box_vol=inv_box_vol_dev,
-        lane_diff=lane_diff,
-        lane_ref=lane_ref,
+        slot_diff=slot_diff,
+        slot_ref=slot_ref,
     )
     evt.wait()
-    diff_max = float(np.max(lane_diff.get(queue=queue)))
-    ref_max = float(np.max(lane_ref.get(queue=queue)))
-    del lane_diff, lane_ref
+    diff_max = float(np.max(slot_diff.get(queue=queue)))
+    ref_max = float(np.max(slot_ref.get(queue=queue)))
+    del slot_diff, slot_ref
     return diff_max, ref_max
 
 

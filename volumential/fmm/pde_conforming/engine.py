@@ -47,6 +47,7 @@ from volumential.fmm.pde_conforming.basis import (
     _build_octant_butterfly_meta,
     _build_particular_solver_derivatives,
     _default_harm_deg,
+    _eval_conforming_taylor_basis_numpy,
     _fmmlib_expansion_degrees,
     _fold_general_to_octant_matrix,
     _fold_modal_to_octant_matrix,
@@ -658,7 +659,7 @@ class BasePDEConformingEngine:
         if required_hd is not None and deg_H < required_hd:
             msg = (
                 f"PDE-conforming harm_deg={deg_H} is below the {dim}D accuracy "
-                f"rule 3*q - 5 = {required_hd} for quad_order={q}: the compressed "
+                f"rule {required_hd} for quad_order={q}: the compressed "
                 "List 1 then truncates smooth remainder content and its node "
                 "error can exceed the plain tables' by orders of magnitude"
             )
@@ -1711,13 +1712,25 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         for row, col in enumerate(col_indices):
             eye_mat[row, col] = 1.0
 
+        pts_scaled = b_ext * pts_c_unit
+        kkw = self.wrangler.kernel_extra_kwargs or {}
+        fast = _eval_conforming_taylor_basis_numpy(
+            loc_exp.with_kernel(out_knl.get_base_kernel()),
+            out_knl,
+            pts_scaled,
+            rscale,
+            kernel_extra_kwargs=kkw,
+            col_indices=col_indices,
+            out_dtype=self.dtype,
+        )
+        if fast is not None:
+            return fast
+
         l2p_knl = E2PFromSingleBox(
             loc_exp.with_kernel(out_knl.get_base_kernel()), [out_knl]
         )
-        pts_scaled = b_ext * pts_c_unit
         tgt_tile = np.tile(pts_scaled, (1, n_cols))
         starts = np.arange(n_cols + 1, dtype=np.int32) * n_q
-        kkw = self.wrangler.kernel_extra_kwargs or {}
         pot_dev = l2p_knl(
             actx,
             centers=actx.from_numpy(np.zeros((dim, n_cols), dtype=np.float64)),
@@ -2589,11 +2602,22 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         probe_dtype = np.complex128 if base_knl.is_complex_valued else np.float64
         eye_mat = np.eye(n_loc, dtype=probe_dtype)
 
-        l2p_knl = E2PFromSingleBox(loc_exp, [base_knl])
         pts_scaled = b_ext * pts_c_unit
+        kkw = self.wrangler.kernel_extra_kwargs or {}
+        fast = _eval_conforming_taylor_basis_numpy(
+            loc_exp,
+            base_knl,
+            pts_scaled,
+            rscale,
+            kernel_extra_kwargs=kkw,
+            out_dtype=np.dtype(probe_dtype),
+        )
+        if fast is not None:
+            return fast
+
+        l2p_knl = E2PFromSingleBox(loc_exp, [base_knl])
         tgt_tile = np.tile(pts_scaled, (1, n_loc))
         starts = np.arange(n_loc + 1, dtype=np.int32) * n_q
-        kkw = self.wrangler.kernel_extra_kwargs or {}
         pot_dev = l2p_knl(
             actx,
             centers=actx.from_numpy(np.zeros((dim, n_loc), dtype=np.float64)),

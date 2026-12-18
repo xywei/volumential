@@ -177,17 +177,20 @@ def _assert_matches_plain(errs, w_pde, *, ratio: float, label: str):
 
 
 def test_3d_second_order_default_degree_rule():
-    """3D second-order PDEs take p = 3q - 5 (q >= 3); 2D defaults are unchanged.
+    """3D second-order PDEs take p = min(3q - 5, 28) (q >= 3); 2D defaults unchanged.
 
     At ``q = 3`` the rule gives ``p = 4``, the largest degree the 27 nodes
     accept; it is plain-table accurate only from ``q = 4`` on, so ``"auto"``
     runs the plain tables at ``q = 3`` in 3D (see
-    ``test_3d_q3_auto_resolves_to_plain_tables``).
+    ``test_3d_q3_auto_resolves_to_plain_tables``). Above degree 28, 3D harmonic
+    Taylor polynomials lose binary64 projector conditioning, so ``q >= 12``
+    caps cleanly at ``p = 28``.
     """
-    for q in range(3, 13):
-        assert _default_harm_deg(3, q, 2) == 3 * q - 5
+    for q in range(3, 17):
+        expected = min(3 * q - 5, 28)
+        assert _default_harm_deg(3, q, 2) == expected
         # The rule's target space never exceeds the q^3 nodes.
-        assert (3 * q - 4) ** 2 <= q**3
+        assert (expected + 1) ** 2 <= q**3
     assert _default_harm_deg(3, 2, 2) == 1
     degs_2d = [_default_harm_deg(2, q, 2) for q in (2, 3, 4, 5, 6, 8)]
     assert degs_2d == [1, 3, 5, 7, 11, 15]

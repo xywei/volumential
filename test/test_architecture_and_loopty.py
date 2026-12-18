@@ -894,7 +894,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         _assert_all_obligations_decided(
             oracle,
             pde_kernels.pde_verify_canonical_weights.specialize(
-                n_lanes=64, is_complex=is_complex, T_val=dt
+                n_slots=256, n_lanes=64, is_complex=is_complex, T_val=dt
             ),
             [
                 pde_kernels.pde_verify_canonical_weights_schedule(
@@ -1512,9 +1512,12 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             ).specialize({"T_val": dt}),
             device="generic_gpu",
             shape_hints={
-                "n_active_boxes": 512,
-                "n_q": 512,
-                "n_pts": 262144,
+                "n_active_boxes": 4194304,
+                "n_b_iters": 16384,
+                "n_q": 144,
+                "n_t_iters": 3,
+                "n_pts": 603979776,
+                "n_slots": 256,
                 "n_lanes": 64,
             },
             max_local_bytes=0,
