@@ -116,11 +116,12 @@ T_val = DType("T_val", default=Real, kind="inexact")
     wg_x,
     tile_m,
     n_src_pad,
+    n_tgt_pad,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
     "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b k_max "
-    "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad"
+    "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad"
 )
 
 
@@ -430,6 +431,18 @@ def pde_pad_src_modes(
 
 
 @kernel
+def pde_unpad_tgt_modes(
+    u_H_pad: Arr[Fin[n_tboxes], Fin[n_tgt_pad], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+):
+    """Strip trailing padded target-mode columns when ``n_tgt`` is not a multiple of ``tile_h``."""
+    for b in u_H.dom:
+        for h in u_H.dom[b]:
+            if h < n_tgt_pad:
+                u_H[b, h] = u_H_pad[b, h]
+
+
+@kernel
 def pde_compressed_list1_gpu_gemm(
     n_h_tiles: Nat,
     n_m_tiles: Nat,
@@ -467,7 +480,7 @@ def pde_compressed_list1_gpu_gemm(
         Fin[wg_x],
         T_val,
     ],
-    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    u_H_pad: Arr[Fin[n_tboxes], Fin[n_h_tiles], Fin[reg_h], Fin[wg_x], T_val],
     *,
     reg_b: Const[int] = 4,
     wg_y: Const[int] = 16,
@@ -476,7 +489,6 @@ def pde_compressed_list1_gpu_gemm(
     tile_m: Const[int] = 16,
 ):
     """2D register-blocked + ``__local`` K-tiled GEMM GPU List 1 kernel."""
-    tile_h = reg_h * wg_x
     for g in tbox_idx.dom:
         for ht in Fin[n_h_tiles]:
             y_loc = scratch((reg_b, wg_y, reg_h, wg_x), dtype=T_val)
@@ -520,11 +532,9 @@ def pde_compressed_list1_gpu_gemm(
                 for tx_o in y_loc.dom[0, 0, 0]:
                     for rb_o in y_loc.dom:
                         for rh_o in y_loc.dom[rb_o, ty_o]:
-                            if ht * tile_h + rh_o * wg_x + tx_o < n_tgt:
-                                u_H[
-                                    tbox_idx[g, rb_o, ty_o],
-                                    ht * tile_h + rh_o * wg_x + tx_o,
-                                ] = y_loc[rb_o, ty_o, rh_o, tx_o]
+                            u_H_pad[tbox_idx[g, rb_o, ty_o], ht, rh_o, tx_o] = y_loc[
+                                rb_o, ty_o, rh_o, tx_o
+                            ]
 
 
 @kernel
@@ -805,6 +815,21 @@ def pde_pad_src_modes_schedule(
         pde_pad_src_modes,
         pde_pad_src_modes.b,
         pde_pad_src_modes.m,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_unpad_tgt_modes_schedule(
+    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_unpad_tgt_modes``."""
+    return parallel_2d(
+        pde_unpad_tgt_modes,
+        pde_unpad_tgt_modes.b,
+        pde_unpad_tgt_modes.h,
         transform_kind,
         wg_size,
         outer_wg_size,
@@ -1858,9 +1883,28 @@ def run_compressed_list1_csr(
             val_dt = np.dtype(u_H_dev.dtype)
             try:
                 cur_wait = wait_for
-                if tp.has_empty_boxes:
-                    evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
-                    cur_wait = [evt]
+                n_tboxes_v = int(u_H_dev.shape[0])
+                n_tgt_v = int(u_H_dev.shape[1])
+                n_tgt_pad_v = gp.n_h_tiles * gp.reg_h * gp.wg_x
+                need_unpad = n_tgt_v != n_tgt_pad_v
+                if need_unpad:
+                    uh_pad_2d = cla.empty(
+                        queue, (n_tboxes_v, n_tgt_pad_v), dtype=val_dt
+                    )
+                    if tp.has_empty_boxes:
+                        evt = _zero_device_buffer(queue, uh_pad_2d, cur_wait)
+                        cur_wait = [evt]
+                    uh_pad_dev = uh_pad_2d.reshape(
+                        n_tboxes_v, gp.n_h_tiles, gp.reg_h, gp.wg_x
+                    )
+                else:
+                    uh_pad_2d = None
+                    if tp.has_empty_boxes:
+                        evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
+                        cur_wait = [evt]
+                    uh_pad_dev = u_H_dev.reshape(
+                        n_tboxes_v, gp.n_h_tiles, gp.reg_h, gp.wg_x
+                    )
                 n_act_v = int(src_l2_dev.shape[0])
                 n_src_v = int(src_l2_dev.shape[1])
                 n_src_pad_v = gp.n_m_tiles * gp.tile_m
@@ -1909,6 +1953,26 @@ def run_compressed_list1_csr(
                         pair_sbox=bucket.pair_sbox_dev,
                         pair_case_idx=bucket.pair_case_idx_dev,
                         pair_scale=bucket.pair_scale_dev,
+                        u_H_pad=uh_pad_dev,
+                    )
+                    cur_wait = [evt]
+                if need_unpad:
+                    assert uh_pad_2d is not None
+                    unpad_sched = specialize_schedule(
+                        select_2d_schedule(
+                            pde_unpad_tgt_modes_schedule,
+                            queue,
+                            "gpu",
+                            n_tgt_v,
+                            n_tboxes_v,
+                        ),
+                        ("T_val", val_dt),
+                    )
+                    evt = unpad_sched.launch(
+                        queue,
+                        wait_for=cur_wait,
+                        auto_events=True,
+                        u_H_pad=uh_pad_2d,
                         u_H=u_H_dev,
                     )
                     cur_wait = [evt]
@@ -2212,6 +2276,8 @@ __all__ = [
     "pde_parity_matvec_out_scale",
     "pde_parity_matvec_out_scale_schedule",
     "pde_parity_matvec_schedule",
+    "pde_unpad_tgt_modes",
+    "pde_unpad_tgt_modes_schedule",
     "run_box_disp_mass",
     "run_compressed_list1_csr",
     "run_direct_add_l2p",

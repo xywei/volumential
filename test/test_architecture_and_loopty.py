@@ -927,6 +927,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     for kern, sched_fn in (
         (pde_kernels.pde_extract_modes, pde_kernels.pde_extract_modes_schedule),
         (pde_kernels.pde_pad_src_modes, pde_kernels.pde_pad_src_modes_schedule),
+        (pde_kernels.pde_unpad_tgt_modes, pde_kernels.pde_unpad_tgt_modes_schedule),
         (
             pde_kernels.pde_parity_matvec_box_scale,
             pde_kernels.pde_parity_matvec_box_scale_schedule,
