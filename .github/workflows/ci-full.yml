@@ -331,6 +331,11 @@ jobs:
           export PYTHONFAULTHANDLER=1
           export PYTEST_FLAGS="--junitxml=$GITHUB_WORKSPACE/pytest.xml -vv -o faulthandler_timeout=300"
           export CISUPPORT_PARALLEL_PYTEST=xdist
+          export CISUPPORT_PYTEST_NRUNNERS=2
+          export POCL_MAX_PTHREAD_COUNT=2
+          export OMP_NUM_THREADS=2
+          export OPENBLAS_NUM_THREADS=1
+          export MALLOC_ARENA_MAX=2
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_LEAF_PAIR_TOTAL=50000000000
@@ -338,13 +343,13 @@ jobs:
           curl -L -O https://tiker.net/ci-support-v0
 
           set +e
-          timeout --signal=SIGINT --kill-after=120 900 bash -c 'source ./ci-support-v0; test_py_project' \
+          timeout --signal=SIGINT --kill-after=120 2100 bash -c 'source ./ci-support-v0; test_py_project' \
             2>&1 | tee linux-pytest.log
           test_status=${PIPESTATUS[0]}
           set -e
 
           if [ "$test_status" -eq 124 ]; then
-            echo "::error::Linux pytest wrapper timed out after 900s"
+            echo "::error::Linux pytest wrapper timed out after 2100s"
           fi
 
           exit "$test_status"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Device-resident ``loopty 0.9/0.10`` kernels and OpenCL wrappers for multilevel DMK.
+"""Device-resident ``loopty 0.11`` kernels and OpenCL wrappers for multilevel DMK.
 
 Implements all DMK-specific OpenCL execution primitives as top-level
 polymorphic ``loopty.kernel`` definitions with checked CPU and GPU schedules
@@ -34,13 +34,15 @@ from typing import Any
 import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
-from lanky.prelude import Int, Nat, Real
 from loopty import (
     Arr,
     Const,
     DType,
     Fin,
+    Int,
+    Nat,
     Ragged,
+    Real,
     Rows,
     Schedule,
     dims,
@@ -2605,10 +2607,6 @@ def dmk_verify_uniform_leaf_axis(
         ref_nodes_ax_dev,
         bad_counts_dev,
     )
-    if n_leaves_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(bad_counts_dev, evt)
-        return bad_counts_dev, evt
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     evt = _launch_with_wg_fallback(
         dmk_verify_uniform_leaf_axis_schedule,
@@ -2648,10 +2646,6 @@ def dmk_fill_uniform_leaf_gather(
         queue, (n_leaves_val, n_q_val), dtype=np.dtype(idx_dtype), allocator=allocator
     )
     events = collect_events(wait_for, leaf_starts_dev, perm0_dev, out_dev)
-    if n_leaves_val == 0 or n_q_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_dev, evt)
-        return out_dev, evt
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     in_wg, out_wg = (
         choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
@@ -2690,10 +2684,6 @@ def dmk_fill_contiguous_leaf_weights(
         queue, (n_leaves_val * n_q_val,), dtype=dtype, allocator=allocator
     )
     events = collect_events(wait_for, dfs_leaf_scales_dev, w_raw_order_dev, out_flat)
-    if n_leaves_val == 0 or n_q_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_flat, evt)
-        return out_flat, evt
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     in_wg, out_wg = (
         choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)

@@ -23,9 +23,7 @@ import pyopencl as cl
 import pyopencl.array as cla
 import pytest
 from lanky.ledger import Status
-from loopty import Arr, Rows
-from loopty.oracle import IslOracle
-from loopty.typing import facts_for
+from loopty import Arr, IslOracle, Rows, facts_for
 
 from volumential._runtime import tensor_ops
 from volumential.fmm import driver as fmm_driver, list4 as fmm_list4
@@ -1294,3 +1292,120 @@ def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
     # Verify windowed_rke is self-contained (zero self/circular imports)
     wrke_mods = _imported_modules(pkg_root / "tables" / "windowed_rke.py")
     assert "volumential.tables.windowed_rke" not in wrke_mods
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.int64, np.uint32])
+@pytest.mark.parametrize("n_val", [0, 7])
+def test_invert_permutation_uint32_and_empty(fp64_queue, dtype, n_val) -> None:
+    """Verify ``invert_permutation`` handles ``uint32`` and ``n == 0`` natively."""
+    q = fp64_queue
+    perm = np.array([3, 0, 6, 1, 5, 2, 4][:n_val], dtype=dtype)
+    src_dev = cla.to_device(q, perm)
+    inv_dev, evt = tensor_ops.invert_permutation(q, src_dev)
+    evt.wait()
+    assert inv_dev.dtype == np.dtype(dtype)
+    assert inv_dev.shape == (n_val,)
+    assert evt in inv_dev.events
+    expected = np.argsort(perm).astype(dtype)
+    assert np.array_equal(inv_dev.get(q), expected)
+
+
+def test_zero_size_native_loopty_launches(fp64_queue) -> None:
+    """Verify zero-size launches return valid ``(out, evt)`` via Loopty 0.11."""
+    q = fp64_queue
+    # pack_int_to_inexact
+    out_p = tensor_ops.pack_int_to_inexact(
+        q, cla.empty(q, (0,), dtype=np.int32), np.float64
+    )
+    assert out_p.shape == (0,) and out_p.dtype == np.float64
+
+    # gather_boxes & scatter_boxes
+    g_out, g_evt = tensor_ops.gather_boxes(
+        q, cla.empty(q, (4, 3), dtype=np.float64), cla.empty(q, (0,), dtype=np.int32)
+    )
+    g_evt.wait()
+    assert g_out.shape == (0, 3) and g_evt in g_out.events
+
+    s_dst = cla.zeros(q, (4, 3), dtype=np.float64)
+    s_out, s_evt = tensor_ops.scatter_boxes(
+        q,
+        cla.empty(q, (0, 3), dtype=np.float64),
+        cla.empty(q, (0,), dtype=np.int32),
+        s_dst,
+    )
+    s_evt.wait()
+    assert s_out is s_dst and s_evt in s_dst.events
+
+    # gather_leaf_particles & scatter_add_leaf_particles
+    vals = cla.empty(q, (2, 8), dtype=np.float64)
+    gidx = cla.empty(q, (0, 4), dtype=np.int32)
+    gl_out, gl_evt = tensor_ops.gather_leaf_particles(q, vals, gidx)
+    gl_evt.wait()
+    assert gl_out.shape == (0, 2, 4) and gl_evt in gl_out.events
+    sl_out, sl_evt = tensor_ops.scatter_add_leaf_particles(q, gl_out, gidx, vals)
+    sl_evt.wait()
+    assert sl_out is vals and sl_evt in vals.events
+
+    # copy_2d_contiguous & permute_leaf_dofs
+    c_out, c_evt = tensor_ops.copy_2d_contiguous(
+        q, cla.empty(q, (0, 4), dtype=np.float64)
+    )
+    c_evt.wait()
+    assert c_out.shape == (0, 4) and c_evt in c_out.events
+
+    p_out, p_evt = tensor_ops.permute_leaf_dofs(
+        q,
+        cla.empty(q, (0, 4), dtype=np.float64),
+        cla.to_device(q, np.arange(4, dtype=np.int32)),
+    )
+    p_evt.wait()
+    assert p_out.shape == (0, 4) and p_evt in p_out.events
+
+    # PDE-conforming zero-size launch wrappers
+    ext_out = cla.empty(q, (0, 2), dtype=np.float64)
+    ext_evt = pde_kernels.run_extract_modes(
+        q,
+        cla.empty(q, (0, 4), dtype=np.float64),
+        cla.to_device(q, np.array([0, 1], dtype=np.int32)),
+        ext_out,
+    )
+    ext_evt.wait()
+    assert ext_evt in ext_out.events
+
+    dm_out = cla.empty(q, (0,), dtype=np.float64)
+    dm_evt = pde_kernels.run_box_disp_mass(
+        q,
+        cla.empty(q, (0, 4), dtype=np.float64),
+        cla.to_device(q, np.ones(4, dtype=np.float64)),
+        cla.empty(q, (0,), dtype=np.float64),
+        dm_out,
+    )
+    dm_evt.wait()
+    assert dm_evt in dm_out.events
+
+    le = cla.empty(q, (4, 6), dtype=np.float64)
+    uh = cla.empty(q, (4, 6), dtype=np.float64)
+    l2p_evt = pde_kernels.run_direct_add_l2p(
+        q,
+        le,
+        cla.empty(q, (0,), dtype=np.int32),
+        cla.empty(q, (0,), dtype=np.int32),
+        cla.to_device(q, np.ones(6, dtype=np.float64)),
+        uh,
+        n_copy=6,
+    )
+    l2p_evt.wait()
+    assert l2p_evt in uh.events
+
+    gs_out = cla.empty(q, (0, 3), dtype=np.float64)
+    gs_evt = pde_kernels.run_gather_scale_slice(
+        q,
+        le,
+        cla.empty(q, (0,), dtype=np.int32),
+        cla.to_device(q, np.ones(3, dtype=np.float64)),
+        gs_out,
+        slice_offset=0,
+        n_slice=3,
+    )
+    gs_evt.wait()
+    assert gs_evt in gs_out.events

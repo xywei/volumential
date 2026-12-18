@@ -25,12 +25,13 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from lanky.prelude import Int, Real
 from loopty import (
     Arr,
     Distinct,
     DType,
     Fin,
+    Int,
+    Real,
     Schedule,
     dims,
     kernel,
@@ -591,6 +592,7 @@ def build_particle_tree_arrays_device(
             evt = accum_sched.launch(
                 queue,
                 wait_for=[evt],
+                checking_once=("child_ids_level",),
                 auto_events=False,
                 child_ids_level=child_ids_t_dev[l0:l1],
                 subtree_leaves_in=subtree_leaves_dev,
@@ -624,7 +626,7 @@ def build_particle_tree_arrays_device(
             evt = prop_sched.launch(
                 queue,
                 wait_for=[evt],
-                checking_once=("child_ids_t",),
+                checking_once=("child_ids_t", "level_box_ids", "parent_ids_level"),
                 auto_events=False,
                 level_box_ids=all_box_ids_dev[l0:l1],
                 parent_ids_level=box_parent_ids_dev[l0:l1],
@@ -712,6 +714,7 @@ def build_particle_tree_arrays_device(
         evt = reorder_axis_sched.launch(
             queue,
             wait_for=collect_events([evt], q_ax_dev, dfs_to_old_leaf_dev) or None,
+            checking_once=("dfs_to_old_leaf",),
             auto_events=False,
             q_points_ax=q_ax_dev,
             dfs_to_old_leaf=dfs_to_old_leaf_dev,
@@ -752,6 +755,7 @@ def build_particle_tree_arrays_device(
                     [evt], source_axes_2d[ax], lower_unpadded, upper_unpadded
                 )
                 or None,
+                checking_once=("dfs_leaf_box_ids",),
                 auto_events=False,
                 reordered_ax=source_axes_2d[ax],
                 dfs_leaf_box_ids=dfs_leaf_box_ids_dev,
@@ -775,6 +779,7 @@ def build_particle_tree_arrays_device(
                 evt = bbox_sched.launch(
                     queue,
                     wait_for=[evt],
+                    checking_once=("child_ids_level", "level_box_ids"),
                     auto_events=False,
                     child_ids_level=child_ids_t_dev[l0:l1],
                     level_box_ids=all_box_ids_dev[l0:l1],

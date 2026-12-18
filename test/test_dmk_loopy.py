@@ -14,9 +14,8 @@ import loopy as lp
 import pyopencl as cl
 import pyopencl.array as cla
 from lanky.ledger import Status
+from loopty import IslOracle, facts_for
 from loopty.compiled import SlowCall
-from loopty.oracle import IslOracle
-from loopty.typing import facts_for
 
 import volumential.dmk as dmk_pkg
 from volumential.dmk import (

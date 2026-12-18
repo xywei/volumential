@@ -311,7 +311,17 @@ jobs:
           # ``-n 4`` (``-n $CISUPPORT_PYTEST_NRUNNERS`` when that is set), and
           # "no".  Anything else -- "yes" was here until #194 -- only prints
           # "unrecognized scheme" and runs the suite in one process.
+          #
+          # Cap at 2 xdist workers x 2 PoCL/OpenMP threads on 4-vCPU / 16 GiB
+          # ubuntu-latest runners: 4 workers x unbounded PoCL/LLVM JIT caches
+          # and glibc arenas exhaust 16 GiB RAM near the end of the suite and
+          # trigger a runner OOM shutdown (exit code 143).
           export CISUPPORT_PARALLEL_PYTEST=xdist
+          export CISUPPORT_PYTEST_NRUNNERS=2
+          export POCL_MAX_PTHREAD_COUNT=2
+          export OMP_NUM_THREADS=2
+          export OPENBLAS_NUM_THREADS=1
+          export MALLOC_ARENA_MAX=2
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_LEAF_PAIR_TOTAL=50000000000

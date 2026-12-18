@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Generic device-resident tensor and particle primitives on ``loopty 0.9/0.10``.
+"""Generic device-resident tensor and particle primitives on ``loopty 0.11``.
 
 Provides clean top-level polymorphic ``loopty.kernel`` and ``loopty.program``
 definitions and device-resident OpenCL wrappers shared by wranglers and DMK:
@@ -22,7 +22,6 @@ from typing import Any
 import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
-from lanky.prelude import Int, Real
 from loopty import (
     Arr,
     Const,
@@ -30,7 +29,9 @@ from loopty import (
     Distinct,
     DType,
     Fin,
+    Int,
     Ragged,
+    Real,
     Rows,
     Schedule,
     Scratch,
@@ -1506,10 +1507,6 @@ def pack_int_to_inexact(
     target_dtype = np.dtype(dtype)
     deps = collect_events(wait_for, src_dev)
     out = cla.empty(queue, (int(src_dev.size),), dtype=target_dtype)
-    if int(src_dev.size) == 0:
-        evt = cl.enqueue_marker(queue, wait_for=deps or None)
-        attach_event(out, evt)
-        return out
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     evt = _launch_with_wg_fallback(
         _pack_int_to_inexact_schedule,
@@ -1938,11 +1935,6 @@ def gather_boxes(
         out_arr = out_dev
 
     events = collect_events(wait_for, src_arr, idx_arr, out_arr)
-    if n_sel_val == 0 or stride_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_arr, evt)
-        return out_arr, evt
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     inner_wg, outer_wg = (
         choose_gpu_2d_wg(queue, wg_size, stride_val, n_sel_val)
@@ -1997,11 +1989,6 @@ def scatter_boxes(
         raise ValueError("src_dev and out_dev must share identical dtype")
 
     events = collect_events(wait_for, src_arr, idx_arr, out_dev)
-    if n_sel_val == 0 or stride_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_dev, evt)
-        return out_dev, evt
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     inner_wg, outer_wg = (
         choose_gpu_2d_wg(queue, wg_size, stride_val, n_sel_val)
@@ -2088,11 +2075,6 @@ def gather_leaf_particles(
         out_arr = out_dev
 
     events = collect_events(wait_for, val_arr, idx_arr, w_arr, out_arr)
-    if n_leaves_val == 0 or n_ch_val == 0 or n_q_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_arr, evt)
-        return out_arr, evt
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     inner_wg, outer_wg = (
         choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
@@ -2163,11 +2145,6 @@ def scatter_add_leaf_particles(
             f"indexing limit ({max_i32}): box_values={box_arr.shape}, out={out_dev.shape}"
         )
     events = collect_events(wait_for, box_arr, idx_arr, out_dev)
-    if n_leaves_val == 0 or n_ch_val == 0 or n_q_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_dev, evt)
-        return out_dev, evt
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     inner_wg, outer_wg = (
         choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
@@ -2233,11 +2210,6 @@ def copy_2d_contiguous(
         out_arr = out_dev
 
     events = collect_events(wait_for, src_dev, out_arr)
-    if nr == 0 or nc == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_arr, evt)
-        return out_arr, evt
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     inner_wg, outer_wg = (
         choose_gpu_2d_wg(queue, wg_size, nc, nr)
@@ -2272,22 +2244,10 @@ def invert_permutation(
         raise ValueError(
             f"mapped_ids_dev must be 1D, got shape {src_arr.shape}"
         )
-    n_val = int(src_arr.size)
-    out_dtype = np.dtype(src_arr.dtype)
-    out_arr = cla.empty(queue, (n_val,), dtype=out_dtype, allocator=allocator)
+    out_arr = cla.empty(
+        queue, (int(src_arr.size),), dtype=np.dtype(src_arr.dtype), allocator=allocator
+    )
     events = collect_events(wait_for, src_arr, out_arr)
-    if n_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_arr, evt)
-        return out_arr, evt
-
-    if out_dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
-        signed_idx_dtype = np.int32 if n_val < (1 << 31) else np.int64
-        mapped_signed = src_arr.astype(signed_idx_dtype, queue=queue)
-        events = collect_events(wait_for, src_arr, mapped_signed, out_arr)
-    else:
-        mapped_signed = src_arr
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     evt = _launch_with_wg_fallback(
         invert_permutation_schedule,
@@ -2296,7 +2256,7 @@ def invert_permutation(
         (wg_size,),
         (1,),
         wait_for=events,
-        mapped_ids=mapped_signed,
+        mapped_ids=src_arr,
         inv_ids=out_arr,
     )
     attach_event(out_arr, evt)
@@ -2559,11 +2519,6 @@ def permute_leaf_dofs(
         out_arr = out_dev
 
     events = collect_events(wait_for, src_arr, local_arr, leaf_arr, out_arr)
-    if n_leaves_val == 0 or n_q_val == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_arr, evt)
-        return out_arr, evt
-
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
     inner_wg, outer_wg = (
         choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Polymorphic ``loopty 0.9/0.10`` kernels and portable OpenCL schedules for PDE-conforming FMM.
+"""Polymorphic ``loopty 0.11`` kernels and portable OpenCL schedules for PDE-conforming FMM.
 
 All leaf-stage operators are concise, top-level polymorphic ``@kernel`` definitions
 with statically checked CPU and GPU OpenCL schedules:
@@ -34,7 +34,6 @@ from functools import lru_cache
 import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
-from lanky.prelude import Real
 from loopty import (
     Arr,
     Const,
@@ -42,6 +41,7 @@ from loopty import (
     DType,
     Fin,
     Ragged,
+    Real,
     Rows,
     Schedule,
     Scratch,
@@ -900,11 +900,6 @@ def run_extract_modes(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_extract_modes`` on *queue*."""
-    if out_dev.size == 0:
-        deps = collect_events(wait_for, x_dev, mode_idx_dev, out_dev)
-        evt = cl.enqueue_marker(queue, wait_for=deps or None)
-        out_dev.add_event(evt)
-        return evt
     sched = select_2d_schedule(
         pde_extract_modes_schedule,
         queue,
@@ -934,13 +929,6 @@ def run_box_disp_mass(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_box_disp_mass`` on *queue*."""
-    if out_dev.size == 0:
-        deps = collect_events(
-            wait_for, src_act_dev, disp_w_src_dev, box_scale_dev, out_dev
-        )
-        evt = cl.enqueue_marker(queue, wait_for=deps or None)
-        out_dev.add_event(evt)
-        return evt
     sched = select_1d_schedule(pde_box_disp_mass_schedule, queue, transform)
     return sched.launch(
         queue,
@@ -972,23 +960,6 @@ def run_parity_matvec(
         raise ValueError("box_scale_dev and out_scale_dev cannot both be set")
     if box_scale_dev is not None and accumulate:
         raise ValueError("box_scale_dev with accumulate=True is not supported")
-
-    if int(src_idx_dev.size) == 0 or pmat.n_out == 0:
-        deps = collect_events(
-            wait_for,
-            x_dev,
-            pmat.mat_vals_dev,
-            pmat.row_starts_dev,
-            pmat.col_idx_dev,
-            src_idx_dev,
-            dst_idx_dev,
-            box_scale_dev,
-            out_scale_dev,
-            out_dev,
-        )
-        evt = cl.enqueue_marker(queue, wait_for=deps or None)
-        out_dev.add_event(evt)
-        return evt
 
     mat_vals = Rows(pmat.mat_vals_dev, offsets=pmat.row_starts_dev)
     col_idx = Rows(pmat.col_idx_dev, offsets=pmat.row_starts_dev)
@@ -1062,19 +1033,6 @@ def run_octant_butterfly_scatter(
 ) -> cl.Event:
     """Launch ``pde_octant_butterfly_scatter`` on *queue*."""
     n_boxes_val = int(y_oct_dev.shape[0])
-    if n_boxes_val == 0 or oct_meta.n_q == 0:
-        deps = collect_events(
-            wait_for,
-            y_oct_dev,
-            oct_meta.node_oct_idx_dev,
-            oct_meta.node_par_signs_dev,
-            tgt_gidx_dev,
-            pot_dev,
-        )
-        evt = cl.enqueue_marker(queue, wait_for=deps or None)
-        pot_dev.add_event(evt)
-        return evt
-
     sched = select_2d_schedule(
         pde_octant_butterfly_scatter_schedule,
         queue,
@@ -1432,14 +1390,6 @@ def run_direct_add_l2p(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_direct_add_l2p`` on *queue* using zero-copy strided views."""
-    if int(tgt_pos_dev.size) == 0 or n_copy == 0:
-        deps = collect_events(
-            wait_for, local_exps_dev, tgt_pos_dev, loc_idx_dev, h_scale_dev, u_H_dev
-        )
-        evt = cl.enqueue_marker(queue, wait_for=deps or None)
-        u_H_dev.add_event(evt)
-        return evt
-
     sched = select_2d_schedule(
         pde_direct_add_l2p_schedule,
         queue,
@@ -1475,14 +1425,6 @@ def run_gather_scale_slice(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch ``pde_gather_scale_slice`` on *queue* using a zero-copy strided view."""
-    if int(loc_idx_dev.size) == 0 or n_slice == 0:
-        deps = collect_events(
-            wait_for, local_exps_dev, loc_idx_dev, slice_scale_dev, slice_out_dev
-        )
-        evt = cl.enqueue_marker(queue, wait_for=deps or None)
-        slice_out_dev.add_event(evt)
-        return evt
-
     sched = select_2d_schedule(
         pde_gather_scale_slice_schedule,
         queue,

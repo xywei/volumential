@@ -32,14 +32,15 @@ import pyopencl.array as cla
 from arraycontext import flatten
 from boxtree.array_context import PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext
 from boxtree.tools import DeviceDataRecord
-from lanky.prelude import Int, Real
 from loopty import (
     Arr,
     Const,
     Distinct,
     DType,
     Fin,
+    Int,
     Ragged,
+    Real,
     Rows,
     Schedule,
     Scratch,
