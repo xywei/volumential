@@ -58,7 +58,7 @@ recurrence, forward), and at an end-point ``int P_b(v) log |v - 1| dv`` is
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Protocol, runtime_checkable
@@ -100,7 +100,7 @@ class PlanarChannel(Protocol):
 
     @property
     def degree(self) -> int:
-        """Homogeneity degree of the output in the distance (0 or ``-1``)."""
+        """Homogeneity degree of the output in the distance (up to a log term)."""
         ...
 
     @property
@@ -110,7 +110,7 @@ class PlanarChannel(Protocol):
 
     @property
     def has_log_term(self) -> bool:
-        """Whether a change of length adds a multiple of the mode integrals."""
+        """Whether a change of length adds a term, :meth:`log_term` times a log."""
         ...
 
     @property
@@ -130,7 +130,7 @@ class PlanarChannel(Protocol):
     def segment_moments(
         self, height: np.ndarray, axial: np.ndarray, n: int
     ) -> np.ndarray:
-        """Moments of ``log r`` along the segment ``[-1, 1]`` of a line."""
+        """Moments of the kernel along the segment ``[-1, 1]`` of a line."""
         ...
 
     def segment_gradient_moments(
@@ -147,6 +147,15 @@ class PlanarChannel(Protocol):
         n: int,
     ) -> np.ndarray:
         """Legendre moments of the output, shape ``(n^2, T)``, from the edges."""
+        ...
+
+    def log_term(self, xi: np.ndarray, change_of_basis: np.ndarray) -> np.ndarray:
+        """What ``scale * log(lam)`` multiplies when lengths grow by ``lam``.
+
+        The cardinal moments, shape ``(q, q, T)`` for targets *xi* of shape
+        ``(T, 2)`` in the reference frame, of the function the logarithm of a
+        change of length adds to the kernel; used where :attr:`has_log_term`.
+        """
         ...
 
 
@@ -328,48 +337,95 @@ class LogDistanceChannel:
             ``a0 n + a1``.
         """
         x = np.asarray(xi, dtype=np.float64)
-        n_t = x.shape[0]
-        pad = n * n
-        big_l = np.zeros((pad + 1, n_t))
-        s = [np.zeros((pad + 1, n_t)) for _ in range(2)]
-        weighted: list[list[np.ndarray | None]] = [[None, None] for _ in range(2)]
-        raw: list[list[np.ndarray | None]] = [[None, None] for _ in range(2)]
-        for face, vals in zip(faces, edge_values, strict=True):
-            k = face.normal_axis
-            slot = 0 if face.side > 0 else 1
-            raw[k][slot] = vals
-            # (1 - side xi_k): the outward flux weight of the edge, exactly 0
-            # where the edge's line holds the target
-            weighted[k][slot] = (1.0 - face.side * x[:, k]) * vals
-        for total, lev in enumerate(_square_levels(n)):
-            idx = lev["idx"]
-            for k in range(2):
-                kk = lev[f"k{k}"]
-                if kk.size:
-                    s[k][idx[kk]] = (s[k][lev[f"mm{k}"][kk]]
-                                     + lev[f"c{k}"][kk] * big_l[lev[f"m{k}"][kk]])
-            acc = np.zeros((idx.size, n_t))
-            for k in range(2):
-                plus, minus = weighted[k]
-                if plus is not None:
-                    acc += plus[lev[f"f{k}"]]
-                if minus is not None:
-                    acc += lev[f"s{k}"] * minus[lev[f"f{k}"]]
-                acc -= s[k][lev[f"m{k}"]] - x[:, k] * s[k][idx]
-            if total == 0:
-                # the integral of P_0 over the square: the logarithm's term
-                acc -= 4.0
-            big_l[idx] = acc / (2.0 + total)
+        # the integral of P_0 over the square, 4: the logarithm's term
+        big_l, s, raw = _planar_euler_volume(x, faces, edge_values, n, 2.0,
+                                             {0: 4.0})
         k = self.target_derivative
         if k is None:
-            return big_l[:pad]
+            return big_l
         plus, minus = raw[k]
         if plus is None or minus is None:
             raise ValueError("a gradient needs both edges normal to its axis")
         alphas = np.array(list(np.ndindex(n, n)), dtype=np.int64).reshape(-1, 2)
         other = alphas[:, 1 - k]
         sign = np.where(alphas[:, k] % 2 == 0, 1.0, -1.0)[:, None]
-        return s[k][:pad] - plus[other] + sign * minus[other]
+        return s[k][:n * n] - plus[other] + sign * minus[other]
+
+    def log_term(self, xi: np.ndarray, change_of_basis: np.ndarray) -> np.ndarray:
+        """The mode integrals over ``[-1, 1]^2``, the same for every target.
+
+        ``log(lam r) = log r + log lam``: a change of length adds the integral
+        of each mode times ``log lam``.  ``int l_j = 2 c[j, 0]`` for ``l_j =
+        sum_k c[j, k] P_k``.
+
+        :returns: an array of shape ``(q, q, T)``, a broadcast view.
+        """
+        w = 2.0 * np.asarray(change_of_basis)[:, 0]
+        n_t = np.asarray(xi).shape[0]
+        return np.broadcast_to(np.multiply.outer(w, w)[:, :, None],
+                               (w.size, w.size, n_t))
+
+
+# {{{ the volume recurrence
+
+
+def _planar_euler_volume(
+    x: np.ndarray,
+    faces: Sequence[PlanarFace],
+    edge_values: Sequence[np.ndarray],
+    n: int,
+    base: float,
+    source: Mapping[int, float | np.ndarray],
+) -> tuple[np.ndarray, list[np.ndarray], list[list[np.ndarray | None]]]:
+    """The volume recurrence of the 2D Euler identity, ``(base + |alpha|) L``.
+
+    Body of :meth:`LogDistanceChannel.volume_moments`, shared with the
+    ``r^2 log r`` channel of :mod:`volumential.tables.identity.polyharmonic`.
+    *base* is ``2 + deg``; *source* maps a total degree ``|alpha|`` to the
+    term subtracted at that degree (the moments of ``P_alpha`` times
+    ``r k'(r) - deg k(r)``, a scalar or an array of the level's entries), and
+    is empty at every other degree.
+
+    :returns: ``(L, S, raw)``: the moments of shape ``(n^2, T)``, the running
+        sums of the derivative moments per axis (shape ``(n^2 + 1, T)``, the
+        last row the zero padding slot), and the edge values per axis and
+        side.
+    """
+    n_t = x.shape[0]
+    pad = n * n
+    big_l = np.zeros((pad + 1, n_t))
+    s = [np.zeros((pad + 1, n_t)) for _ in range(2)]
+    weighted: list[list[np.ndarray | None]] = [[None, None] for _ in range(2)]
+    raw: list[list[np.ndarray | None]] = [[None, None] for _ in range(2)]
+    for face, vals in zip(faces, edge_values, strict=True):
+        k = face.normal_axis
+        slot = 0 if face.side > 0 else 1
+        raw[k][slot] = vals
+        # (1 - side xi_k): the outward flux weight of the edge, exactly 0
+        # where the edge's line holds the target
+        weighted[k][slot] = (1.0 - face.side * x[:, k]) * vals
+    for total, lev in enumerate(_square_levels(n)):
+        idx = lev["idx"]
+        for k in range(2):
+            kk = lev[f"k{k}"]
+            if kk.size:
+                s[k][idx[kk]] = (s[k][lev[f"mm{k}"][kk]]
+                                 + lev[f"c{k}"][kk] * big_l[lev[f"m{k}"][kk]])
+        acc = np.zeros((idx.size, n_t))
+        for k in range(2):
+            plus, minus = weighted[k]
+            if plus is not None:
+                acc += plus[lev[f"f{k}"]]
+            if minus is not None:
+                acc += lev[f"s{k}"] * minus[lev[f"f{k}"]]
+            acc -= s[k][lev[f"m{k}"]] - x[:, k] * s[k][idx]
+        if total in source:
+            acc -= source[total]
+        big_l[idx] = acc / (base + total)
+    return big_l[:pad], s, raw
+
+
+# }}}
 
 
 # {{{ the closed form of the edges
