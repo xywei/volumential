@@ -91,31 +91,6 @@ certificate's scalars as provenance (`provenance_method`,
 `provenance_route_threshold`, `provenance_rows_route_V`, ...), and the cache
 checks its payload checksum on every load.
 
-### The biharmonic in a solve: one table per level
-
-Volumential has no level law for `BiharmonicKernel`
-({mod}`volumential.kernels.symmetry` infers none), so its List 1 evaluation
-takes one table per source box level, whichever builder made it. A single
-table must have the level of every source box, such as the leaf level of a
-uniform tree, and a list of tables covers consecutive levels from the
-coarsest. Register one table per level the solve uses:
-
-```python
-with NearFieldInteractionTableManager("bh.sqlite", root_extent=1.0) as mgr:
-    for level in (3, 4, 5):
-        register_identity_table(mgr, 3, "Biharmonic", 6, source_box_level=level)
-```
-
-or pass the tables to a wrangler directly, keyed by the kernel:
-
-```python
-from sumpy.kernel import BiharmonicKernel
-
-tables = [build_identity_table(3, "Biharmonic", 6, source_box_level=level)[0]
-          for level in (3, 4, 5)]
-near_field_table = {repr(BiharmonicKernel(3)): tables}
-```
-
 Alternatively, hand the table to the source directly:
 {class}`~volumential.source.VolumePotentialSource` takes a
 `near_field_table=` argument. Build it at level 0 with `root_extent` equal to
@@ -129,6 +104,40 @@ replaces the record once that build and the cache write succeed; a read-only
 manager raises `RuntimeError`. To keep an identity-built table, request it
 without a `build_config`. Registration itself needs a writable manager: a
 read-only one raises `RuntimeError` before anything is built.
+
+### The biharmonic in a solve: one table per level
+
+Volumential has no level law for `BiharmonicKernel`
+({mod}`volumential.kernels.symmetry` infers none), so its List 1 evaluation
+takes one table per source box level, whichever builder made it. A single
+table must have the level of every source box, such as the leaf level of a
+uniform tree, and a list of tables covers consecutive levels from the
+coarsest. Build one table per level the solve uses and pass the list,
+keyed by the kernel, to a wrangler or as the `near_field_table=` argument of
+{class}`~volumential.source.VolumePotentialSource`:
+
+```python
+from sumpy.kernel import BiharmonicKernel
+
+tables = [build_identity_table(3, "Biharmonic", 6, source_box_level=level)[0]
+          for level in (3, 4, 5)]
+near_field_table = {repr(BiharmonicKernel(3)): tables}
+```
+
+Registering them in a manager's cache primes the requests made under the
+name `"Biharmonic"`, such as
+`mgr.get_table(3, "Biharmonic", 6, source_box_level=4)`:
+
+```python
+with NearFieldInteractionTableManager("bh.sqlite", root_extent=1.0) as mgr:
+    for level in (3, 4, 5):
+        register_identity_table(mgr, 3, "Biharmonic", 6, source_box_level=level)
+```
+
+{class}`~volumential.source.VolumePotentialSource` does not make those
+requests: it asks its manager for a biharmonic table under the kernel's
+`repr`, which these records do not match, so it does not load them. Pass
+the tables directly, as above, for that solve.
 
 ## Rows at arbitrary targets
 
