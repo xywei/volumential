@@ -13,7 +13,8 @@ the box for the recurrences to be stable are computed by Gauss quadrature in
 one axis (slabs) or in all of them (tensor), whichever is cheaper; a row
 for which neither is admissible is refused.  In 2D the faces are the edges of
 a square, which have closed forms, and the logarithm adds one rank-one term
-to the identity.
+to the identity.  The biharmonic kernels (``r`` in 3D, ``r^2 log r`` in 2D)
+are the first rung of the polyharmonic ladder on the same recurrences.
 
 The package is split along the three things a table depends on, so that later
 kernels and source regions are added without reshaping it:
@@ -25,6 +26,8 @@ kernels and source regions are added without reshaping it:
 * :mod:`~volumential.tables.identity.log_channel`: the 2D kernel
   ``log r`` and its target gradient, with the edge closed form and the 2D
   Euler identity;
+* :mod:`~volumential.tables.identity.polyharmonic`: the biharmonic channels,
+  ``r`` in 3D and ``r^2 log r`` in 2D;
 * :mod:`~volumential.tables.identity.layout`: the conversion to
   :class:`~volumential.tables.table.NearFieldInteractionTable`'s layout and
   the public entry points.
@@ -50,6 +53,10 @@ from volumential.tables.identity.log_channel import (
     LogDistanceChannel,
     PlanarChannel,
 )
+from volumential.tables.identity.polyharmonic import (
+    DistancePowerChannel,
+    DistancePowerLogChannel,
+)
 from volumential.tables.identity.region import (
     AxisAlignedBox,
     PlanarFace,
@@ -65,6 +72,8 @@ __all__ = [
     "IDENTITY_GENERATOR_REVISION",
     "SUPPORTED_IDENTITY_KERNELS",
     "AxisAlignedBox",
+    "DistancePowerChannel",
+    "DistancePowerLogChannel",
     "HomogeneousChannel",
     "IdentityBuildCertificate",
     "IdentityBuildConfig",
