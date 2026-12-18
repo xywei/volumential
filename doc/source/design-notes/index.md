@@ -28,10 +28,11 @@ identity-tables
   displacement kernels.
 - {doc}`windowed-channels` — Gaussian-windowed singular channels and certified
   parameter-sweep assembly for Helmholtz, Yukawa, and damped waves.
-- {doc}`identity-tables` — 3D Laplace near-field tables from a
-  dimension-reducing identity in the Legendre basis: an edge closed form,
-  face and volume recurrences, slab and tensor Gauss routes for far targets,
-  and strict refusal where no route is admissible.
+- {doc}`identity-tables` — 3D Laplace, and 2D Laplace potential and
+  gradient, near-field tables from a dimension-reducing identity in the
+  Legendre basis: an edge closed form, face and volume recurrences, slab and
+  tensor Gauss routes for far targets, and strict refusal where no route is
+  admissible.
 
 Everything on these pages is implemented and tested in the repository; nothing
 here is a plan, except a section titled "Scope of this release", which names

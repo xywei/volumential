@@ -12,10 +12,14 @@ The public entry points of :mod:`volumential.tables.identity`:
 * :func:`register_identity_table` builds one and registers it in a
   :class:`~volumential.tables.cache.NearFieldInteractionTableManager` through
   the external-assembly route, so that a later solve loads it from the cache.
+
+The kernels are the 3D Laplace potential and the 2D Laplace potential and its
+target gradient (:data:`SUPPORTED_IDENTITY_KERNELS`).
 """
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -24,11 +28,19 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from volumential.tables.identity.channels import InverseDistanceChannel
+from volumential.tables.identity.log_channel import LogDistanceChannel
+from volumential.tables.identity.planar_routes import (
+    evaluate_planar_rows,
+    make_planar_route_setup,
+    mode_integrals,
+    plan_planar_routes,
+)
 from volumential.tables.identity.region import AxisAlignedBox
 from volumential.tables.identity.routes import (
     ROUTE_NAMES,
     IdentityBuildConfig,
     IdentityRouteError,
+    RouteSetup,
     evaluate_rows,
     make_route_setup,
     plan_routes,
@@ -56,7 +68,23 @@ __all__ = [
 IDENTITY_GENERATOR_REVISION = 1
 
 #: The ``(dim, kernel_type)`` pairs this release builds.
-SUPPORTED_IDENTITY_KERNELS = ((3, "Laplace"),)
+SUPPORTED_IDENTITY_KERNELS = (
+    (3, "Laplace"),
+    (2, "Laplace"),
+    (2, "Laplace-Dx"),
+    (2, "Laplace-Dy"),
+)
+
+#: The table's ``kernel_type`` (its scaling class) per supported pair, as the
+#: table manager's ``get_kernel_function_type`` gives it.
+_KERNEL_SCALE_TYPES: dict[tuple[int, str], str | None] = {
+    (3, "Laplace"): "inv_power",
+    (2, "Laplace"): "log",
+    (2, "Laplace-Dx"): None,
+    (2, "Laplace-Dy"): None,
+}
+
+_TARGET_DERIVATIVE_AXES = {"Laplace": None, "Laplace-Dx": 0, "Laplace-Dy": 1}
 
 
 @dataclass(frozen=True)
@@ -68,7 +96,7 @@ class IdentityBuildCertificate:
     :attr source_box_level: the level that width corresponds to.
     :attr n_representatives: stored entries (the symmetry representatives).
     :attr n_rows: (case, target) rows computed.
-    :attr n_entries_computed: entries computed (``n_rows * q^3``).
+    :attr n_entries_computed: entries computed (``n_rows * q^d``).
     :attr rows_by_route: number of rows per route name.
     :attr route_threshold: the identity route's threshold in force.
     :attr route_threshold_uncapped: the threshold before the small-order cap.
@@ -76,14 +104,21 @@ class IdentityBuildCertificate:
     :attr change_of_basis_amplification: per-axis max-norm amplification of
         the change from Legendre coefficients to cardinal values.
     :attr max_row_nodes: most Gauss nodes used in one axis of a row.
-    :attr max_face_nodes: most Gauss nodes used by a semi-analytic face.
-    :attr faces_recurrence: face problems solved by the in-face recurrence.
-    :attr faces_semianalytic: face problems solved semi-analytically.
-    :attr faces_skipped: faces skipped because their plane holds the target.
+    :attr max_face_nodes: most Gauss nodes used by a semi-analytic face (0 in
+        2D, where every edge has a closed form).
+    :attr faces_recurrence: face problems solved by the in-face recurrence
+        (0 in 2D).
+    :attr faces_semianalytic: face problems solved semi-analytically (0 in
+        2D).
+    :attr faces_skipped: faces (edges in 2D) skipped in the identity because
+        their plane (line) holds the target.
     :attr generator_revision: :data:`IDENTITY_GENERATOR_REVISION`.
     :attr seconds: wall time by stage (``setup``, ``representatives``, the
         enumeration of the stored entries, which the table object caches per
         process; ``plan``, ``rows``, ``scatter``, ``total``).
+    :attr dim: the spatial dimension of the table.
+    :attr kernel_type: the table's kernel name, as in
+        :data:`SUPPORTED_IDENTITY_KERNELS`.
     """
 
     q_order: int
@@ -104,6 +139,8 @@ class IdentityBuildCertificate:
     faces_skipped: int
     generator_revision: int = IDENTITY_GENERATOR_REVISION
     seconds: Mapping[str, float] = field(default_factory=dict)
+    dim: int = 3
+    kernel_type: str = "Laplace"
 
     def as_provenance(self) -> dict[str, Any]:
         """Scalar summary for ``register_external_table(provenance=...)``.
@@ -178,48 +215,122 @@ def _require_extent(name: str, value: Any) -> float:
 # }}}
 
 
+def _channel_for(dim: int, kernel_type: str) -> Any:
+    """The channel that computes the table of ``(dim, kernel_type)``."""
+    if dim == 3:
+        return InverseDistanceChannel()
+    return LogDistanceChannel(target_derivative=_TARGET_DERIVATIVE_AXES[kernel_type])
+
+
+def _sumpy_kernel_for(dim: int, kernel_type: str) -> Any:
+    """The sumpy kernel the table manager attaches to ``(dim, kernel_type)``."""
+    from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
+
+    axis = _TARGET_DERIVATIVE_AXES[kernel_type]
+    if axis is None:
+        return LaplaceKernel(dim)
+    return AxisTargetDerivative(axis, LaplaceKernel(dim))
+
+
+def _route_setup(
+    q: int, channel: Any, region: AxisAlignedBox, config: IdentityBuildConfig,
+    nodes: np.ndarray,
+) -> RouteSetup:
+    if region.dim == 2:
+        return make_planar_route_setup(q, channel, region, config, nodes=nodes)
+    return make_route_setup(q, channel, region, config, nodes=nodes)
+
+
+def _evaluate(
+    xi: np.ndarray,
+    setup: RouteSetup,
+    channel: Any,
+    region: AxisAlignedBox,
+    on_rows: Any,
+) -> dict[str, Any]:
+    """Plan and evaluate the rows of *xi*; refuse before any row is computed."""
+    if region.dim == 2:
+        plan = plan_planar_routes(xi, setup)
+        return evaluate_planar_rows(xi, setup, plan, channel, region, on_rows)
+    plan = plan_routes(xi, setup, region)
+    return evaluate_rows(xi, setup, plan, channel, region, on_rows)
+
+
+def _to_physical(
+    values: np.ndarray,
+    modes: np.ndarray | None,
+    channel: Any,
+    region: AxisAlignedBox,
+    setup: RouteSetup,
+) -> None:
+    """Turn reference-frame values into physical table values, in place.
+
+    The values scale with the half-width ``w`` as ``w^(dim + degree)``; the 2D
+    potential also gains ``scale * log(w)`` times the mode integrals over the
+    reference square (*modes* indexes the mode of each value, or ``None`` for
+    whole rows).
+    """
+    w = region.length_scale
+    if getattr(channel, "has_log_term", False):
+        m = mode_integrals(setup.change_of_basis).ravel()
+        shift = channel.scale * math.log(w) * (m if modes is None else m[modes])
+        values += shift
+    _scale_by_length(values, w, channel.dim + channel.degree)
+
+
 def identity_cardinal_rows(
     targets: np.ndarray,
     q_order: int,
     *,
+    kernel_type: str = "Laplace",
     source_box_extent: float = 1.0,
     config: IdentityBuildConfig | None = None,
 ) -> np.ndarray:
-    """Integrals of every cardinal source mode against ``1/(4 pi r)``.
+    """Integrals of every cardinal source mode against the kernel.
 
-    The source box is ``[0, b]^3`` with ``b`` = *source_box_extent*, its
-    modes the tensor Lagrange cardinal functions at the Gauss-Legendre nodes
-    ``b (x_i + 1) / 2``, as in
-    :class:`~volumential.tables.table.NearFieldInteractionTable`.
+    The source box is ``[0, b]^d`` with ``b`` = *source_box_extent* and ``d``
+    the targets' dimension, its modes the tensor Lagrange cardinal functions
+    at the Gauss-Legendre nodes ``b (x_i + 1) / 2``, as in
+    :class:`~volumential.tables.table.NearFieldInteractionTable`.  The kernel
+    is ``1/(4 pi r)`` in 3D; in 2D it is ``-(1/(2 pi)) log r`` for
+    ``"Laplace"`` and its derivative in the target's ``x`` or ``y`` for
+    ``"Laplace-Dx"`` and ``"Laplace-Dy"``.
 
-    :arg targets: target points of shape ``(T, 3)`` in the same frame,
-        anywhere: inside the box, outside it, or on its faces, edges and
-        corners.
-    :returns: an array of shape ``(T, q^3)``: entry ``[t, a0 q^2 + a1 q + a2]``
-        is ``int l_a0(y0) l_a1(y1) l_a2(y2) / (4 pi |x_t - y|) dy``.
+    :arg targets: target points of shape ``(T, d)``, ``d`` 2 or 3, in the same
+        frame, anywhere: inside the box, outside it, or on its faces, edges
+        and corners.
+    :arg kernel_type: one of the kernels of :data:`SUPPORTED_IDENTITY_KERNELS`
+        for that dimension.
+    :returns: an array of shape ``(T, q^d)``: in 3D entry ``[t, a0 q^2 + a1 q +
+        a2]`` is ``int l_a0(y0) l_a1(y1) l_a2(y2) / (4 pi |x_t - y|) dy``; in 2D
+        entry ``[t, a0 q + a1]`` is ``int l_a0(y0) l_a1(y1) G(x_t - y) dy``.
+    :raises NotImplementedError: for a kernel this release does not build.
     :raises IdentityRouteError: if some target has no admissible route.
     """
     config = IdentityBuildConfig() if config is None else config
     q = _require_q_order(q_order, config)
-    region = AxisAlignedBox(_require_extent("source_box_extent", source_box_extent))
-    channel = InverseDistanceChannel()
     pts = np.asarray(targets, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError(f"targets must have shape (T, 3), got {pts.shape}")
+    if pts.ndim != 2 or pts.shape[1] not in (2, 3):
+        raise ValueError(
+            f"targets must have shape (T, 2) or (T, 3), got {pts.shape}")
+    dim = int(pts.shape[1])
+    _require_supported(dim, kernel_type)
     if not np.all(np.isfinite(pts)):
         raise ValueError("targets must be finite")
+    region = AxisAlignedBox(
+        _require_extent("source_box_extent", source_box_extent), dim=dim)
+    channel = _channel_for(dim, kernel_type)
     phys = _physical_nodes(q, region.extent)
-    nodes = region.to_reference(np.column_stack([phys, phys, phys]))[:, 0]
-    setup = make_route_setup(q, channel, region, config, nodes=nodes)
+    nodes = region.to_reference(np.column_stack([phys] * dim))[:, 0]
+    setup = _route_setup(q, channel, region, config, nodes)
     xi = region.to_reference(pts)
-    plan = plan_routes(xi, setup, region)
-    out = np.empty((pts.shape[0], q**3))
+    out = np.empty((pts.shape[0], q**dim))
 
     def store(idx: np.ndarray, values: np.ndarray) -> None:
         out[idx] = values
 
-    evaluate_rows(xi, setup, plan, channel, region, store)
-    _scale_by_length(out, region.length_scale, channel.dim + channel.degree)
+    _evaluate(xi, setup, channel, region, store)
+    _to_physical(out, None, channel, region, setup)
     if not np.all(np.isfinite(out)):
         bad = int(np.flatnonzero(~np.all(np.isfinite(out), axis=1))[0])
         raise IdentityRouteError(
@@ -261,10 +372,13 @@ def build_identity_table(
     Only the symmetry representatives the table stores are filled (the same
     entries a Duffy build computes and the table cache stores), from the
     (case, target) rows they need.  The table's ``build_method`` is
-    ``"ExternalAssembly"``.
+    ``"ExternalAssembly"``.  A 2D table also carries the mode integrals
+    ``mode_normalizers`` a Duffy build computes, which the 2D Laplace level
+    scaling uses.
 
-    :arg dim: spatial dimension; 3 in this release.
-    :arg kernel_type: ``"Laplace"`` in this release.
+    :arg dim: spatial dimension, 2 or 3.
+    :arg kernel_type: ``"Laplace"`` in 3D; ``"Laplace"``, ``"Laplace-Dx"`` or
+        ``"Laplace-Dy"`` in 2D (:data:`SUPPORTED_IDENTITY_KERNELS`).
     :arg q_order: nodes per axis, from 1 to ``config.max_q_order``.
     :arg source_box_level: the table is for boxes of width
         ``root_extent * 2**(-source_box_level)``.
@@ -274,8 +388,6 @@ def build_identity_table(
     :raises IdentityRouteError: if some row has no admissible route; nothing
         is returned in that case.
     """
-    from sumpy.kernel import LaplaceKernel
-
     from volumential.tables.table import (
         EXTERNAL_TABLE_BUILD_METHOD,
         NearFieldInteractionTable,
@@ -287,27 +399,32 @@ def build_identity_table(
     q = _require_q_order(q_order, config)
     level = _require_level(source_box_level)
     extent = _require_extent("root_extent", root_extent) * 0.5**level
-    region = AxisAlignedBox(extent)
-    channel = InverseDistanceChannel()
+    region = AxisAlignedBox(extent, dim=dim)
+    channel = _channel_for(dim, kernel_type)
+    scale_type = _KERNEL_SCALE_TYPES[dim, kernel_type]
 
     table_kwargs: dict[str, Any] = {
         "quad_order": q,
-        "dim": 3,
-        "kernel_type": "inv_power",
-        "sumpy_kernel": LaplaceKernel(3),
+        "dim": dim,
+        "kernel_type": scale_type,
+        "sumpy_kernel": _sumpy_kernel_for(dim, kernel_type),
         "source_box_extent": extent,
         "dtype": np.float64,
         "progress_bar": False,
     }
     table = NearFieldInteractionTable(**table_kwargs)
+    if dim == 2:
+        # the mode integrals a Duffy build computes as well
+        table.build_normalizer_table()
+        setattr(table, "has_normalizers", True)  # noqa: B010
     first_points = np.asarray(table.q_points[:q], dtype=np.float64)
-    nodes = region.to_reference(first_points)[:, 2]
-    setup = make_route_setup(q, channel, region, config, nodes=nodes)
+    nodes = region.to_reference(first_points)[:, dim - 1]
+    setup = _route_setup(q, channel, region, config, nodes)
     t_setup = time.perf_counter()
 
     ids = np.asarray(table._get_invariant_entry_info()["entry_ids"], dtype=np.int64)
     t_ids = time.perf_counter()
-    nq = np.int64(q**3)
+    nq = np.int64(q**dim)
     case = ids // (nq * nq)
     mode = ((ids // nq) % nq).astype(np.int64)
     row_key = case * nq + ids % nq
@@ -317,11 +434,14 @@ def build_identity_table(
     order = np.argsort(row_of_entry, kind="stable")
     starts = np.concatenate([[0], np.cumsum(np.bincount(row_of_entry,
                                                         minlength=row_keys.size))])
-    all_targets = table._get_case_target_points()  # (3, n_cases, q^3)
+    all_targets = table._get_case_target_points()  # (dim, n_cases, q^dim)
     row_case = row_keys // nq
     row_target = row_keys % nq
     xi = region.to_reference(all_targets[:, row_case, row_target].T)
-    plan = plan_routes(xi, setup, region)
+    if dim == 2:
+        plan = plan_planar_routes(xi, setup)
+    else:
+        plan = plan_routes(xi, setup, region)
     t_plan = time.perf_counter()
 
     values = np.empty(ids.size)
@@ -336,8 +456,11 @@ def build_identity_table(
         values[pos] = rows[local[row_of_entry[pos]], mode[pos]]
         scatter_seconds += time.perf_counter() - t0
 
-    stats = evaluate_rows(xi, setup, plan, channel, region, scatter)
-    _scale_by_length(values, region.length_scale, channel.dim + channel.degree)
+    if dim == 2:
+        stats = evaluate_planar_rows(xi, setup, plan, channel, region, scatter)
+    else:
+        stats = evaluate_rows(xi, setup, plan, channel, region, scatter)
+    _to_physical(values, mode, channel, region, setup)
     t_rows = time.perf_counter()
 
     if not np.all(np.isfinite(values)):
@@ -352,7 +475,7 @@ def build_identity_table(
     table.builder_revision = None
     # attributes a manager-built table carries as well
     setattr(table, "source_box_level", level)  # noqa: B010
-    setattr(table, "kernel_type_cached", "inv_power")  # noqa: B010
+    setattr(table, "kernel_type_cached", scale_type)  # noqa: B010
     table.is_built = True
     t_end = time.perf_counter()
 
@@ -362,7 +485,7 @@ def build_identity_table(
         source_box_level=level,
         n_representatives=int(ids.size),
         n_rows=int(row_keys.size),
-        n_entries_computed=int(row_keys.size) * q**3,
+        n_entries_computed=int(row_keys.size) * q**dim,
         rows_by_route={name: int(stats[f"rows_{name}"]) for name in ROUTE_NAMES},
         route_threshold=setup.threshold,
         route_threshold_uncapped=setup.threshold_uncapped,
@@ -381,6 +504,8 @@ def build_identity_table(
             "scatter": scatter_seconds,
             "total": t_end - t_start,
         },
+        dim=dim,
+        kernel_type=kernel_type,
     )
     for key, val in certificate.as_provenance().items():
         setattr(table, f"provenance_{key}", val)
