@@ -66,11 +66,8 @@ from volumential.fmm.pde_conforming.config import (
 )
 from volumential.fmm.pde_conforming.kernels import (
     PDEList1CPUPlan,
-    PDEList1GPUGEMMPlan,
     PDEList1GPUPlan,
-    _choose_gpu_gemm_list1_params,
     build_pde_list1_cpu_plan,
-    build_pde_list1_gpu_gemm_plan,
     build_pde_list1_gpu_plan,
     run_box_disp_mass,
     run_compressed_list1_csr,
@@ -135,7 +132,6 @@ class _TargetKernelState:
     l2p_by_lev: dict[int, dict[str, Any]]
     gpu_plan: PDEList1GPUPlan | None = None
     cpu_plan: PDEList1CPUPlan | None = None
-    gpu_gemm_plan: PDEList1GPUGEMMPlan | None = None
 
 
 def _nearfield_payload_for_kernel(
@@ -905,7 +901,6 @@ class BasePDEConformingEngine:
             tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
             gpu_plan: PDEList1GPUPlan | None = None
             cpu_plan: PDEList1CPUPlan | None = None
-            gpu_gemm_plan: PDEList1GPUGEMMPlan | None = None
             if tf_kind == "gpu":
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
                 if n_src <= 144 and n_tgt_H <= 64:
@@ -917,29 +912,19 @@ class BasePDEConformingEngine:
                         pair_scale_cast,
                     )
                 else:
-                    gemm_params = _choose_gpu_gemm_list1_params(
-                        queue, n_src, n_tgt_H, self.dtype.itemsize
-                    )
-                    if gemm_params is not None:
-                        gpu_gemm_plan = build_pde_list1_gpu_gemm_plan(
-                            queue,
-                            csr_starts_host,
-                            pair_sbox_host,
-                            pair_comp_cid,
-                            pair_scale_cast,
-                            T_cases_T_host,
-                            gemm_params,
-                        )
-                    if gpu_gemm_plan is None:
+                    max_wg = int(getattr(queue.device, "max_work_group_size", 64))
+                    if max_wg >= 512 and n_tgt_H >= 128:
+                        gpu_tile_b = 12 if self.dtype.kind == "c" else 24
+                    else:
                         gpu_tile_b = 4 if self.dtype.kind == "c" else 8
-                        cpu_plan = build_pde_list1_cpu_plan(
-                            queue,
-                            csr_starts_host,
-                            pair_sbox_host,
-                            pair_comp_cid,
-                            pair_scale_cast,
-                            tile_b=gpu_tile_b,
-                        )
+                    cpu_plan = build_pde_list1_cpu_plan(
+                        queue,
+                        csr_starts_host,
+                        pair_sbox_host,
+                        pair_comp_cid,
+                        pair_scale_cast,
+                        tile_b=gpu_tile_b,
+                    )
             elif n_tgt_H >= 64:
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
                 cpu_plan = build_pde_list1_cpu_plan(
@@ -966,7 +951,6 @@ class BasePDEConformingEngine:
                     l2p_by_lev={},
                     gpu_plan=gpu_plan,
                     cpu_plan=cpu_plan,
-                    gpu_gemm_plan=gpu_gemm_plan,
                 )
             )
 
@@ -1368,7 +1352,6 @@ class BasePDEConformingEngine:
             box_disp_mass_dev=box_disp_mass,
             gpu_plan=st.gpu_plan,
             cpu_plan=st.cpu_plan,
-            gpu_gemm_plan=st.gpu_gemm_plan,
             transform=tf,
             wait_for=[evt],
         )
