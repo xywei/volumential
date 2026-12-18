@@ -50,6 +50,9 @@ from volumential._runtime.tensor_ops import (
     tensor_contract_nd,
 )
 from volumential.dmk.ops import (
+    dmk_fill_contiguous_leaf_weights,
+    dmk_fill_uniform_leaf_gather,
+    dmk_verify_uniform_leaf_axis,
     pw_colleague_translate,
     pw_directional_colleague_translate,
     split_neighbor_sentinels,
@@ -390,13 +393,132 @@ def _build_leaf_gather_indices(
     return np.ascontiguousarray(gather_idx, dtype=np.int64)
 
 
+def _try_build_leaf_gather_indices_device(
+    queue: cl.CommandQueue,
+    tree: Any,
+    leaf_boxes: np.ndarray,
+    box_centers: np.ndarray,
+    box_levels: np.ndarray,
+    box_source_starts: np.ndarray,
+    box_source_counts: np.ndarray,
+    root_extent: float,
+    q_nodes_1d: np.ndarray,
+    *,
+    n_pts: int,
+    idx_dtype: np.dtype,
+    transform: str = "auto",
+) -> tuple[cla.Array, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fast device-resident gather-index builder for uniform intra-leaf ordering.
+
+    Verifies every leaf particle on device against leaf 0's local Gauss-Legendre
+    permutation ``perm0`` (exact tolerance ``1e-6``) and fills
+    ``gather_idx_dev (n_leaves, n_q)`` directly on device without copying
+    ``tree.sources`` to host.  Returns ``None`` if the tree is non-contiguous,
+    host-resident, or uses per-leaf varying intra-leaf orderings so the caller
+    falls back cleanly to :func:`_build_leaf_gather_indices`.
+    """
+    dim = int(box_centers.shape[0])
+    q_order = int(q_nodes_1d.size)
+    n_q = q_order**dim
+    n_leaves = int(leaf_boxes.size)
+    if n_leaves == 0 or n_leaves * n_q != int(n_pts):
+        return None
+    if len(tree.sources) != dim or not all(
+        isinstance(c, cla.Array) and c.flags.c_contiguous for c in tree.sources
+    ):
+        return None
+
+    counts = box_source_counts[leaf_boxes]
+    if np.any(counts != n_q):
+        return None
+
+    begs = box_source_starts[leaf_boxes].astype(np.int64, copy=False)
+    if np.any((begs < 0) | ((begs % n_q) != 0)):
+        return None
+    leaf_blocks = (begs // n_q).astype(np.int64, copy=False)
+    if int(leaf_blocks.max()) >= n_leaves:
+        return None
+    seen_blk = np.zeros(n_leaves, dtype=bool)
+    seen_blk[leaf_blocks] = True
+    if not bool(np.all(seen_blk)):
+        return None
+
+    # Probe leaf 0 on host (n_q points only) to discover perm0 and reference nodes.
+    bid0 = int(leaf_boxes[0])
+    beg0 = int(begs[0])
+    ext0 = float(root_extent) * (0.5 ** int(box_levels[bid0]))
+    inv_h0 = 2.0 / ext0
+    strides = np.array([q_order ** (dim - 1 - ax) for ax in range(dim)], dtype=np.int64)
+    local_flat0 = np.zeros(n_q, dtype=np.int64)
+    idx_axes0: list[np.ndarray] = []
+    for ax in range(dim):
+        src_ax_dev = tree.sources[ax].with_queue(queue)
+        pts0_ax = np.asarray(
+            src_ax_dev[beg0 : beg0 + n_q].get(queue=queue), dtype=np.float64
+        )
+        ref_ax = (pts0_ax - float(box_centers[ax, bid0])) * inv_h0
+        diffs = np.abs(ref_ax[:, None] - q_nodes_1d[None, :])
+        idx_ax = np.argmin(diffs, axis=1)
+        if float(np.max(diffs[np.arange(n_q), idx_ax])) > 1e-6:
+            return None
+        local_flat0 += idx_ax * strides[ax]
+        idx_axes0.append(idx_ax)
+
+    seen_q = np.zeros(n_q, dtype=bool)
+    seen_q[local_flat0] = True
+    if not bool(np.all(seen_q)):
+        return None
+
+    perm0 = np.empty(n_q, dtype=np.int64)
+    perm0[local_flat0] = np.arange(n_q, dtype=np.int64)
+    inv_perm0 = local_flat0  # inv_perm0[raw_k] = tensor_slot; perm0[tensor_slot] = raw_k
+
+    # Reference coordinates in tensor order (ax, tensor_slot)
+    ref_nodes_nd = np.empty((dim, n_q), dtype=np.float64)
+    for ax in range(dim):
+        ref_nodes_nd[ax] = q_nodes_1d[idx_axes0[ax][perm0]]
+
+    leaf_extents = root_extent * np.exp2(-box_levels[leaf_boxes].astype(np.float64))
+    leaf_inv_half_ext_dev = cla.to_device(
+        queue, np.ascontiguousarray(2.0 / leaf_extents, dtype=np.float64)
+    )
+    leaf_block_dev = cla.to_device(
+        queue, np.ascontiguousarray(leaf_blocks, dtype=np.int32)
+    )
+    perm0_i32_dev = cla.to_device(queue, np.ascontiguousarray(perm0, dtype=np.int32))
+
+    # Verify all n_leaves * n_q particles on device one axis at a time.
+    for ax in range(dim):
+        src_ax_2d = tree.sources[ax].with_queue(queue).reshape(n_leaves, n_q)
+        leaf_center_ax_dev = cla.to_device(
+            queue, np.ascontiguousarray(box_centers[ax, leaf_boxes], dtype=np.float64)
+        )
+        ref_ax_dev = cla.to_device(queue, np.ascontiguousarray(ref_nodes_nd[ax]))
+        bad_dev, evt = dmk_verify_uniform_leaf_axis(
+            queue,
+            src_ax_2d,
+            leaf_block_dev,
+            perm0_i32_dev,
+            leaf_center_ax_dev,
+            leaf_inv_half_ext_dev,
+            ref_ax_dev,
+            tol=1e-6,
+            transform=transform,
+        )
+        evt.wait()
+        if bool(np.any(bad_dev.get(queue=queue) != 0)):
+            return None
+
+    return perm0, inv_perm0, leaf_blocks.astype(np.int32, copy=False), begs
+
+
 def _find_colleagues_at_level(
     level_boxes: np.ndarray,
     box_centers: np.ndarray,
     is_leaf: np.ndarray,
     box_extent: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build symmetric Rule-B colleague CSR for *level_boxes*.
+    """Build symmetric Rule-B colleague CSR for *level_boxes* (vectorized NumPy).
 
     Includes every colleague pair ``(bt, bs)`` at the level (including self
     ``bt == bs``) satisfying ``max_a |c_a(bt) - c_a(bs)| <= 1.01 * box_extent``
@@ -414,21 +536,70 @@ def _find_colleagues_at_level(
             np.empty((0, dim), dtype=np.int32),
         )
 
+    lev_is_leaf = is_leaf[level_boxes]
+    if bool(np.all(lev_is_leaf)):
+        return (
+            np.empty(0, dtype=np.int32),
+            np.zeros(1, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            np.empty((0, dim), dtype=np.int32),
+        )
+
     centers = box_centers[:, level_boxes].T  # (n_lev, dim)
-    # Integer lattice coordinates at this level (exact for boxtree grids!)
     origin = np.min(centers, axis=0)
     grid_idx = np.rint((centers - origin[None, :]) / box_extent).astype(np.int64)
-    key_to_pos: dict[tuple[int, ...], int] = {
-        tuple(int(v) for v in grid_idx[i]): i for i in range(n_lev)
-    }
 
-    # Precompute neighbor offsets in {-1, 0, +1}^dim
+    # Encode lattice coordinates with a +1 guard margin on every axis so
+    # subtracting any offset in {-1, 0, +1}^dim never wraps across axes.
+    spans = np.max(grid_idx, axis=0) + 3
+    strides = np.empty(dim, dtype=np.int64)
+    st = 1
+    for ax in range(dim - 1, -1, -1):
+        strides[ax] = st
+        st *= int(spans[ax])
+    keys = (grid_idx + 1) @ strides
+    sort_ord = np.argsort(keys)
+    sorted_keys = keys[sort_ord]
+
     offsets = np.array(
         np.meshgrid(*([(-1, 0, 1)] * dim), indexing="ij"), dtype=np.int64
     ).reshape(dim, -1).T  # (3**dim, dim)
 
-    lev_is_leaf = is_leaf[level_boxes]
-    if np.all(lev_is_leaf):
+    pos_all = np.arange(n_lev, dtype=np.int32)
+    tol = 1.01 * box_extent
+    t_parts: list[np.ndarray] = []
+    s_parts: list[np.ndarray] = []
+    sid_parts: list[np.ndarray] = []
+
+    for off in offsets:
+        # source lattice = target - off => c_t - c_s = +off * box_extent
+        q_keys = keys - int(off @ strides)
+        idx = np.searchsorted(sorted_keys, q_keys)
+        in_b = idx < n_lev
+        safe_idx = np.where(in_b, idx, 0)
+        matched = in_b & (sorted_keys[safe_idx] == q_keys)
+        if not bool(np.any(matched)):
+            continue
+        pos_t = pos_all[matched]
+        pos_s = sort_ord[safe_idx[matched]].astype(np.int32, copy=False)
+        keep = ~(lev_is_leaf[pos_t] & lev_is_leaf[pos_s])
+        if not bool(np.any(keep)):
+            continue
+        pos_t = pos_t[keep]
+        pos_s = pos_s[keep]
+        # Geometric tolerance check
+        geo_ok = np.max(np.abs(centers[pos_t] - centers[pos_s]), axis=1) <= tol
+        if not bool(np.all(geo_ok)):
+            pos_t = pos_t[geo_ok]
+            pos_s = pos_s[geo_ok]
+        if pos_t.size == 0:
+            continue
+        t_parts.append(pos_t)
+        s_parts.append(pos_s)
+        sid_row = (off + 1).astype(np.int32)
+        sid_parts.append(np.broadcast_to(sid_row, (pos_t.size, dim)))
+
+    if not t_parts:
         return (
             np.empty(0, dtype=np.int32),
             np.zeros(1, dtype=np.int32),
@@ -436,40 +607,9 @@ def _find_colleagues_at_level(
             np.empty((0, dim), dtype=np.int32),
         )
 
-    # First pass: collect pairs in level-local positions
-    t_list: list[int] = []
-    s_list: list[int] = []
-    sid_list: list[tuple[int, ...]] = []
-
-    for pos_t in range(n_lev):
-        gt = grid_idx[pos_t]
-        t_leaf = bool(lev_is_leaf[pos_t])
-        for off in offsets:
-            # source lattice = target - off  =>  c_t - c_s = +off * box_extent
-            gs = tuple(int(gt[a] - off[a]) for a in range(dim))
-            pos_s = key_to_pos.get(gs)
-            if pos_s is None:
-                continue
-            if t_leaf and bool(lev_is_leaf[pos_s]):
-                continue
-            # Double check geometric tolerance
-            if np.max(np.abs(centers[pos_t] - centers[pos_s])) > 1.01 * box_extent:
-                continue
-            t_list.append(pos_t)
-            s_list.append(pos_s)
-            sid_list.append(tuple(int(off[a]) + 1 for a in range(dim)))
-
-    if not t_list:
-        return (
-            np.empty(0, dtype=np.int32),
-            np.zeros(1, dtype=np.int32),
-            np.empty(0, dtype=np.int32),
-            np.empty((0, dim), dtype=np.int32),
-        )
-
-    t_arr = np.asarray(t_list, dtype=np.int32)
-    s_arr = np.asarray(s_list, dtype=np.int32)
-    sid_arr = np.asarray(sid_list, dtype=np.int32)
+    t_arr = np.concatenate(t_parts)
+    s_arr = np.concatenate(s_parts)
+    sid_arr = np.concatenate(sid_parts, axis=0)
 
     active_pos = np.unique(np.concatenate([t_arr, s_arr]))
     n_active = int(active_pos.size)
@@ -827,30 +967,12 @@ class DMKBoxTreeSolver:
         self.leaf_boxes_host = np.flatnonzero(self.is_leaf_host).astype(np.int32)
         self.n_leaves = int(self.leaf_boxes_host.size)
 
-        # Extract tree-ordered source coordinates (dim, n_pts)
-        tree_sources = np.ascontiguousarray(
-            np.stack(
-                [to_host(queue, c).astype(np.float64) for c in tree.sources], axis=0
-            )
-        )
-        self.tree_sources_host = tree_sources
-        self.n_pts = int(tree_sources.shape[1])
-
-        # User <-> tree particle order permutations
-        if getattr(tree, "user_source_ids", None) is not None:
-            self.user_source_ids_host = to_host(queue, tree.user_source_ids).astype(
-                np.int64
-            )
-        else:
-            self.user_source_ids_host = np.arange(self.n_pts, dtype=np.int64)
-        if getattr(tree, "sorted_target_ids", None) is not None:
-            self.sorted_target_ids_host = to_host(
-                queue, tree.sorted_target_ids
-            ).astype(np.int64)
-        else:
-            inv = np.empty(self.n_pts, dtype=np.int64)
-            inv[self.user_source_ids_host] = np.arange(self.n_pts, dtype=np.int64)
-            self.sorted_target_ids_host = inv
+        # Defer downloading large particle-sized coordinate and permutation
+        # arrays until accessed on host (saves >40 GiB host RAM at 1B DOFs).
+        self._tree_sources_host_cache: np.ndarray | None = None
+        self._user_source_ids_host_cache: np.ndarray | None = None
+        self._sorted_target_ids_host_cache: np.ndarray | None = None
+        self.n_pts = int(getattr(tree, "nsources", len(tree.sources[0])))
 
         # Determine 1D leaf quadrature order q_order
         if q_order is None:
@@ -866,13 +988,22 @@ class DMKBoxTreeSolver:
             q_order = q_guess
         self.q_order = int(q_order)
         self.n_q = self.q_order**self.dim
+        self._leaf_idx_dtype = np.dtype(
+            np.int32 if self.n_pts < (1 << 31) else np.int64
+        )
 
         q_quad = LegendreGaussQuadrature(self.q_order - 1, force_dim_axis=True)
         q_nodes_1d = np.ascontiguousarray(
             np.asarray(q_quad.nodes, dtype=np.float64).ravel()
         )
-        self.leaf_gather_idx_host = _build_leaf_gather_indices(
-            tree_sources,
+        self._leaf_gather_idx_host_cache: np.ndarray | None = None
+        self._leaf_gather_idx_dev_cache: cla.Array | None = None
+        self._uniform_leaf_meta: (
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+        ) = None
+        dev_gather = _try_build_leaf_gather_indices_device(
+            queue,
+            tree,
             self.leaf_boxes_host,
             box_centers,
             box_levels,
@@ -880,11 +1011,25 @@ class DMKBoxTreeSolver:
             box_source_counts,
             self.root_extent,
             q_nodes_1d,
+            n_pts=self.n_pts,
+            idx_dtype=self._leaf_idx_dtype,
+            transform=self.transform,
         )
-        self._leaf_gather_idx_dev_cache: cla.Array | None = None
+        if dev_gather is not None:
+            self._uniform_leaf_meta = dev_gather
+        else:
+            self._leaf_gather_idx_host_cache = _build_leaf_gather_indices(
+                self.tree_sources_host,
+                self.leaf_boxes_host,
+                box_centers,
+                box_levels,
+                box_source_starts,
+                box_source_counts,
+                self.root_extent,
+                q_nodes_1d,
+            )
         self._user_source_ids_dev_cache: cla.Array | None = None
         self._sorted_target_ids_dev_cache: cla.Array | None = None
-        self._leaf_idx_dtype = np.int32 if self.n_pts < (1 << 31) else np.int64
         self.leaf_boxes_dev = cla.to_device(queue, self.leaf_boxes_host)
 
         # Precompute per-level splitting scales sigma_0, ..., sigma_{max_level}
@@ -998,7 +1143,7 @@ class DMKBoxTreeSolver:
             )
 
             # Precompute exact tree-order leaf Gauss-Legendre weights for calls
-            # that omit q_weights.
+            # that omit q_weights (built directly on device when uniform).
             w_nd_unit = q_weights_1d
             for _ in range(self.dim - 1):
                 w_nd_unit = np.multiply.outer(w_nd_unit, q_weights_1d)
@@ -1006,12 +1151,29 @@ class DMKBoxTreeSolver:
             leaf_half = 0.5 * self.root_extent * np.exp2(
                 -box_levels[self.leaf_boxes_host].astype(np.float64)
             )
-            w_tree_host = np.zeros(self.n_pts, dtype=self.real_dtype)
             leaf_scales = (leaf_half**self.dim).astype(np.float64)
-            w_tree_host[self.leaf_gather_idx_host] = (
-                leaf_scales[:, None] * w_nd_flat[None, :]
-            ).astype(self.real_dtype)
-            self._default_gl_weights_tree_dev = cla.to_device(queue, w_tree_host)
+            if self._uniform_leaf_meta is not None:
+                _, inv_perm0, leaf_blocks, _ = self._uniform_leaf_meta
+                dfs_leaf_scales = np.empty(self.n_leaves, dtype=self.real_dtype)
+                dfs_leaf_scales[leaf_blocks] = leaf_scales.astype(
+                    self.real_dtype, copy=False
+                )
+                w_raw_order = np.ascontiguousarray(
+                    w_nd_flat[inv_perm0], dtype=self.real_dtype
+                )
+                w_tree_dev, _ = dmk_fill_contiguous_leaf_weights(
+                    queue,
+                    cla.to_device(queue, dfs_leaf_scales),
+                    cla.to_device(queue, w_raw_order),
+                    transform=self.transform,
+                )
+                self._default_gl_weights_tree_dev = w_tree_dev
+            else:
+                w_tree_host = np.zeros(self.n_pts, dtype=self.real_dtype)
+                w_tree_host[self.leaf_gather_idx_host] = (
+                    leaf_scales[:, None] * w_nd_flat[None, :]
+                ).astype(self.real_dtype)
+                self._default_gl_weights_tree_dev = cla.to_device(queue, w_tree_host)
         else:
             m_p2proxy = np.ascontiguousarray(m_proxy2p_base, dtype=self.real_dtype)
 
@@ -1109,112 +1271,158 @@ class DMKBoxTreeSolver:
         )
         self.box_to_proxy_slot_host = box_to_proxy_slot
 
-        # Build compact per-level octant child/parent index maps (only for
-        # children stored in proxy_q/proxy_u) and record parent/octant for every
-        # streamed leaf box.
+        # Build compact per-level octant child/parent index maps (vectorized
+        # NumPy) and record parent/octant for every streamed leaf box.
         child_parent_host = np.full(self.n_boxes, -1, dtype=np.int32)
         child_octant_host = np.full(self.n_boxes, -1, dtype=np.int32)
         self.octant_levels: list[Any] = []
         for lev in range(1, self.max_level + 1):
-            slot_ch: list[list[int]] = [[] for _ in range(n_octants)]
-            slot_pa: list[list[int]] = [[] for _ in range(n_octants)]
             parents_at_prev = np.flatnonzero(
                 (box_levels == lev - 1) & (~self.is_leaf_host)
-            )
-            for pid in parents_at_prev.tolist():
-                p_center = box_centers[:, pid]
-                p_slot = int(box_to_proxy_slot[pid])
-                for raw_cid in box_child_ids[:, pid].tolist():
-                    cid = int(raw_cid)
-                    if cid == 0:
-                        continue
-                    c_center = box_centers[:, cid]
-                    slot = 0
-                    for ax in range(self.dim):
-                        if c_center[ax] > p_center[ax]:
-                            slot |= 1 << ax
-                    child_parent_host[cid] = pid
-                    child_octant_host[cid] = slot
-                    c_slot = int(box_to_proxy_slot[cid])
-                    if c_slot >= 0:
-                        slot_ch[slot].append(c_slot)
-                        slot_pa[slot].append(p_slot)
+            ).astype(np.int32, copy=False)
+            if parents_at_prev.size == 0:
+                continue
+            cids = box_child_ids[:, parents_at_prev]  # (n_octants, n_p)
+            valid = cids != 0
+            if not bool(np.any(valid)):
+                continue
+            p_bcast = np.broadcast_to(parents_at_prev[None, :], cids.shape)
+            v_cids = cids[valid]
+            v_pids = p_bcast[valid]
+            v_slots = np.zeros(v_cids.size, dtype=np.int32)
+            for ax in range(self.dim):
+                v_slots |= (
+                    (box_centers[ax, v_cids] > box_centers[ax, v_pids]).astype(np.int32)
+                    << ax
+                )
+            child_parent_host[v_cids] = v_pids
+            child_octant_host[v_cids] = v_slots
 
-            if any(slot_ch):
+            v_cslots = box_to_proxy_slot[v_cids]
+            keep_proxy = v_cslots >= 0
+            if bool(np.any(keep_proxy)):
+                kp_slots = v_slots[keep_proxy]
+                kp_cslots = v_cslots[keep_proxy]
+                kp_pslots = box_to_proxy_slot[v_pids[keep_proxy]]
+                slot_ch_dev: list[cla.Array | None] = []
+                slot_pa_dev: list[cla.Array | None] = []
+                for s in range(n_octants):
+                    m_s = kp_slots == s
+                    if bool(np.any(m_s)):
+                        slot_ch_dev.append(
+                            cla.to_device(
+                                queue, np.ascontiguousarray(kp_cslots[m_s], dtype=np.int32)
+                            )
+                        )
+                        slot_pa_dev.append(
+                            cla.to_device(
+                                queue, np.ascontiguousarray(kp_pslots[m_s], dtype=np.int32)
+                            )
+                        )
+                    else:
+                        slot_ch_dev.append(None)
+                        slot_pa_dev.append(None)
                 self.octant_levels.append(
                     _OctantLevelMap(
                         level=lev,
-                        slot_children_dev=tuple(
-                            cla.to_device(queue, np.asarray(ch, dtype=np.int32))
-                            if ch
-                            else None
-                            for ch in slot_ch
-                        ),
-                        slot_parents_dev=tuple(
-                            cla.to_device(queue, np.asarray(pa, dtype=np.int32))
-                            if pa
-                            else None
-                            for pa in slot_pa
-                        ),
+                        slot_children_dev=tuple(slot_ch_dev),
+                        slot_parents_dev=tuple(slot_pa_dev),
                     )
                 )
 
         # Partition leaf boxes into stored leaves (have proxy slots, e.g., root-
         # only tree or adaptive boundary coarse leaves) vs. streamed leaves
-        # (fused Leaf2Parent / Parent2Leaf grouped by octant).
-        stored_leaf_pos: list[int] = []
-        stored_leaf_slots: list[int] = []
-        streamed_pos_by_slot: list[list[int]] = [[] for _ in range(n_octants)]
-        streamed_pa_by_slot: list[list[int]] = [[] for _ in range(n_octants)]
+        # (fused Leaf2Parent / Parent2Leaf grouped by octant) in vectorized NumPy.
+        leaf_pslots = box_to_proxy_slot[self.leaf_boxes_host]
+        stored_mask = leaf_pslots >= 0
+        stored_leaf_pos = np.flatnonzero(stored_mask).astype(np.int32)
+        stored_leaf_slots = leaf_pslots[stored_leaf_pos].astype(np.int32, copy=False)
 
-        for li, bid in enumerate(self.leaf_boxes_host.tolist()):
-            pslot = int(box_to_proxy_slot[bid])
-            if pslot >= 0:
-                stored_leaf_pos.append(li)
-                stored_leaf_slots.append(pslot)
-            else:
-                pid = int(child_parent_host[bid])
-                oct_s = int(child_octant_host[bid])
-                if pid < 0 or oct_s < 0 or int(box_to_proxy_slot[pid]) < 0:
-                    raise RuntimeError(
-                        f"streamed leaf box {bid} has invalid parent {pid} / octant {oct_s}"
-                    )
-                streamed_pos_by_slot[oct_s].append(li)
-                streamed_pa_by_slot[oct_s].append(int(box_to_proxy_slot[pid]))
+        streamed_pos = np.flatnonzero(~stored_mask).astype(np.int32)
+        streamed_pos_by_slot: list[np.ndarray] = [
+            np.empty(0, dtype=np.int32) for _ in range(n_octants)
+        ]
+        streamed_pa_by_slot: list[np.ndarray] = [
+            np.empty(0, dtype=np.int32) for _ in range(n_octants)
+        ]
+        if streamed_pos.size > 0:
+            s_bids = self.leaf_boxes_host[streamed_pos]
+            s_pids = child_parent_host[s_bids]
+            s_octs = child_octant_host[s_bids]
+            s_pa_slots = np.where(
+                s_pids >= 0, box_to_proxy_slot[np.maximum(s_pids, 0)], -1
+            )
+            bad_s = (s_pids < 0) | (s_octs < 0) | (s_pa_slots < 0)
+            if bool(np.any(bad_s)):
+                bi = int(np.flatnonzero(bad_s)[0])
+                raise RuntimeError(
+                    f"streamed leaf box {int(s_bids[bi])} has invalid parent "
+                    f"{int(s_pids[bi])} / octant {int(s_octs[bi])}"
+                )
+            for s in range(n_octants):
+                m_s = s_octs == s
+                if bool(np.any(m_s)):
+                    streamed_pos_by_slot[s] = streamed_pos[m_s]
+                    streamed_pa_by_slot[s] = s_pa_slots[m_s].astype(np.int32, copy=False)
 
-        if stored_leaf_pos:
-            self._stored_leaf_gather_idx_dev: cla.Array | None = cla.to_device(
+        perm0_idx_dev: cla.Array | None = (
+            cla.to_device(
                 queue,
                 np.ascontiguousarray(
-                    self.leaf_gather_idx_host[stored_leaf_pos],
-                    dtype=self._leaf_idx_dtype,
+                    self._uniform_leaf_meta[0], dtype=self._leaf_idx_dtype
                 ),
             )
-            self._stored_leaf_proxy_slots_dev: cla.Array | None = cla.to_device(
-                queue, np.asarray(stored_leaf_slots, dtype=np.int32)
+            if self._uniform_leaf_meta is not None
+            else None
+        )
+
+        def _slice_leaf_gather_dev(pos_arr: np.ndarray) -> cla.Array:
+            if self._uniform_leaf_meta is not None:
+                assert perm0_idx_dev is not None
+                begs_sub = cla.to_device(
+                    queue,
+                    np.ascontiguousarray(
+                        self._uniform_leaf_meta[3][pos_arr],
+                        dtype=self._leaf_idx_dtype,
+                    ),
+                )
+                sub_dev, _ = dmk_fill_uniform_leaf_gather(
+                    queue,
+                    begs_sub,
+                    perm0_idx_dev,
+                    idx_dtype=self._leaf_idx_dtype,
+                    transform=self.transform,
+                )
+                return sub_dev
+            return cla.to_device(
+                queue,
+                np.ascontiguousarray(
+                    self.leaf_gather_idx_host[pos_arr], dtype=self._leaf_idx_dtype
+                ),
             )
-            self._n_stored_leaves = len(stored_leaf_pos)
+
+        if stored_leaf_pos.size > 0:
+            self._stored_leaf_gather_idx_dev: cla.Array | None = _slice_leaf_gather_dev(
+                stored_leaf_pos
+            )
+            self._stored_leaf_proxy_slots_dev: cla.Array | None = cla.to_device(
+                queue, np.ascontiguousarray(stored_leaf_slots, dtype=np.int32)
+            )
+            self._n_stored_leaves = int(stored_leaf_pos.size)
         else:
             self._stored_leaf_gather_idx_dev = None
             self._stored_leaf_proxy_slots_dev = None
             self._n_stored_leaves = 0
 
         self._streamed_slot_gather_idx_dev: tuple[cla.Array | None, ...] = tuple(
-            cla.to_device(
-                queue,
-                np.ascontiguousarray(
-                    self.leaf_gather_idx_host[pos_list], dtype=self._leaf_idx_dtype
-                ),
-            )
-            if pos_list
-            else None
-            for pos_list in streamed_pos_by_slot
+            _slice_leaf_gather_dev(pos_arr) if pos_arr.size > 0 else None
+            for pos_arr in streamed_pos_by_slot
         )
         self._streamed_slot_parent_slots_dev: tuple[cla.Array | None, ...] = tuple(
-            cla.to_device(queue, np.asarray(pa_list, dtype=np.int32))
-            if pa_list
+            cla.to_device(queue, np.ascontiguousarray(pa_arr, dtype=np.int32))
+            if pa_arr.size > 0
             else None
-            for pa_list in streamed_pa_by_slot
+            for pa_arr in streamed_pa_by_slot
         )
 
         # Persistent compact proxy buffers (reused across evaluate() calls),
@@ -1330,6 +1538,66 @@ class DMKBoxTreeSolver:
         )
 
     @property
+    def tree_sources_host(self) -> np.ndarray:
+        """Tree-ordered source coordinates ``(dim, n_pts)`` on host (downloaded lazily)."""
+        if self._tree_sources_host_cache is None:
+            self._tree_sources_host_cache = np.ascontiguousarray(
+                np.stack(
+                    [
+                        to_host(self.queue, c).astype(np.float64)
+                        for c in self.tree.sources
+                    ],
+                    axis=0,
+                )
+            )
+        return self._tree_sources_host_cache
+
+    @property
+    def user_source_ids_host(self) -> np.ndarray:
+        """User-to-tree source permutation on host (downloaded lazily)."""
+        if self._user_source_ids_host_cache is None:
+            if getattr(self.tree, "user_source_ids", None) is not None:
+                self._user_source_ids_host_cache = to_host(
+                    self.queue, self.tree.user_source_ids
+                ).astype(np.int64)
+            else:
+                self._user_source_ids_host_cache = np.arange(
+                    self.n_pts, dtype=np.int64
+                )
+        return self._user_source_ids_host_cache
+
+    @property
+    def sorted_target_ids_host(self) -> np.ndarray:
+        """Tree-to-user target permutation on host (downloaded lazily)."""
+        if self._sorted_target_ids_host_cache is None:
+            if getattr(self.tree, "sorted_target_ids", None) is not None:
+                self._sorted_target_ids_host_cache = to_host(
+                    self.queue, self.tree.sorted_target_ids
+                ).astype(np.int64)
+            else:
+                inv = np.empty(self.n_pts, dtype=np.int64)
+                inv[self.user_source_ids_host] = np.arange(self.n_pts, dtype=np.int64)
+                self._sorted_target_ids_host_cache = inv
+        return self._sorted_target_ids_host_cache
+
+    @property
+    def leaf_gather_idx_host(self) -> np.ndarray:
+        """Host ``(n_leaves, n_q)`` int64 leaf gather-index table (computed lazily)."""
+        if self._leaf_gather_idx_host_cache is None:
+            if self._uniform_leaf_meta is not None:
+                perm0, _, _, begs = self._uniform_leaf_meta
+                self._leaf_gather_idx_host_cache = np.ascontiguousarray(
+                    begs[:, None] + perm0[None, :], dtype=np.int64
+                )
+            else:
+                assert self._leaf_gather_idx_dev_cache is not None
+                self._leaf_gather_idx_host_cache = np.ascontiguousarray(
+                    self._leaf_gather_idx_dev_cache.get(queue=self.queue),
+                    dtype=np.int64,
+                )
+        return self._leaf_gather_idx_host_cache
+
+    @property
     def list1_leaf_pairs(self) -> list[tuple[int, int]]:
         """List 1 leaf pairs ``(leaf_pos_t, leaf_pos_s)`` (built lazily if deferred)."""
         if self._list1_leaf_pairs_cache is None:
@@ -1352,6 +1620,22 @@ class DMKBoxTreeSolver:
                 and self._stored_leaf_gather_idx_dev is not None
             ):
                 self._leaf_gather_idx_dev_cache = self._stored_leaf_gather_idx_dev
+            elif self._uniform_leaf_meta is not None:
+                perm0, _, _, begs = self._uniform_leaf_meta
+                gidx_dev, _ = dmk_fill_uniform_leaf_gather(
+                    self.queue,
+                    cla.to_device(
+                        self.queue,
+                        np.ascontiguousarray(begs, dtype=self._leaf_idx_dtype),
+                    ),
+                    cla.to_device(
+                        self.queue,
+                        np.ascontiguousarray(perm0, dtype=self._leaf_idx_dtype),
+                    ),
+                    idx_dtype=self._leaf_idx_dtype,
+                    transform=self.transform,
+                )
+                self._leaf_gather_idx_dev_cache = gidx_dev
             else:
                 self._leaf_gather_idx_dev_cache = cla.to_device(
                     self.queue,
@@ -1418,23 +1702,47 @@ class DMKBoxTreeSolver:
     def _get_user_source_ids_dev(self) -> cla.Array:
         """Return cached device ``user_source_ids`` for zero-host-sync input permutation."""
         if self._user_source_ids_dev_cache is None:
-            self._user_source_ids_dev_cache = cla.to_device(
-                self.queue,
-                np.ascontiguousarray(
-                    self.user_source_ids_host, dtype=self._leaf_idx_dtype
-                ),
-            )
+            raw = getattr(self.tree, "user_source_ids", None)
+            if (
+                isinstance(raw, cla.Array)
+                and raw.flags.c_contiguous
+                and np.dtype(raw.dtype) == self._leaf_idx_dtype
+            ):
+                self._user_source_ids_dev_cache = raw.with_queue(self.queue)
+            elif isinstance(raw, cla.Array):
+                self._user_source_ids_dev_cache = raw.with_queue(self.queue).astype(
+                    self._leaf_idx_dtype, queue=self.queue
+                )
+            else:
+                self._user_source_ids_dev_cache = cla.to_device(
+                    self.queue,
+                    np.ascontiguousarray(
+                        self.user_source_ids_host, dtype=self._leaf_idx_dtype
+                    ),
+                )
         return self._user_source_ids_dev_cache
 
     def _get_sorted_target_ids_dev(self) -> cla.Array:
         """Return cached device ``sorted_target_ids`` for zero-host-sync output permutation."""
         if self._sorted_target_ids_dev_cache is None:
-            self._sorted_target_ids_dev_cache = cla.to_device(
-                self.queue,
-                np.ascontiguousarray(
-                    self.sorted_target_ids_host, dtype=self._leaf_idx_dtype
-                ),
-            )
+            raw = getattr(self.tree, "sorted_target_ids", None)
+            if (
+                isinstance(raw, cla.Array)
+                and raw.flags.c_contiguous
+                and np.dtype(raw.dtype) == self._leaf_idx_dtype
+            ):
+                self._sorted_target_ids_dev_cache = raw.with_queue(self.queue)
+            elif isinstance(raw, cla.Array):
+                self._sorted_target_ids_dev_cache = raw.with_queue(self.queue).astype(
+                    self._leaf_idx_dtype, queue=self.queue
+                )
+            else:
+                self._sorted_target_ids_dev_cache = cla.to_device(
+                    self.queue,
+                    np.ascontiguousarray(
+                        self.sorted_target_ids_host, dtype=self._leaf_idx_dtype
+                    ),
+                )
         return self._sorted_target_ids_dev_cache
 
     def _permute_channels_device(
@@ -1787,17 +2095,8 @@ class DMKBoxTreeSolver:
             shifts_last_dev = cla.to_device(queue, shifts_last)
 
         level_boxes = np.flatnonzero(self.box_levels_host == level).astype(np.int32)
-        active_boxes, csr_starts, pair_sbox, pair_sids = _find_colleagues_at_level(
-            level_boxes,
-            self.box_centers_host,
-            self.is_leaf_host,
-            b_ell,
-        )
-        n_active = int(active_boxes.size)
-        n_pairs = int(csr_starts[-1]) if n_active > 0 else 0
-
         dir_nbrs = _try_build_directional_neighbors(
-            active_boxes, self.box_centers_host, self.is_leaf_host, b_ell
+            level_boxes, self.box_centers_host, self.is_leaf_host, b_ell
         )
         nbr_minus_dev = None
         has_minus_dev = None
@@ -1809,6 +2108,11 @@ class DMKBoxTreeSolver:
         if dir_nbrs is not None:
             ordered_active, grid_spans, nm_list, np_list = dir_nbrs
             active_boxes = ordered_active
+            n_active = int(active_boxes.size)
+            n_pairs = int(math.prod(3 * s - 2 for s in grid_spans))
+            csr_starts = np.zeros(1, dtype=np.int32)
+            pair_sbox = np.empty(0, dtype=np.int32)
+            pair_sids = np.empty((0, self.dim), dtype=np.int32)
             nbr_minus_dev, has_minus_dev = _upload_split_neighbors(queue, nm_list)
             nbr_plus_dev, has_plus_dev = _upload_split_neighbors(queue, np_list)
             # Source at target - e_a (nbr_minus) has c_t - c_s = +b_ell -> shift code +1 (index 2).
@@ -1822,6 +2126,15 @@ class DMKBoxTreeSolver:
                 sh_p_last = cla.to_device(queue, np.ascontiguousarray(shifts_last[0]))
             shifts_minus_dev = (*([sh_m_full] * (self.dim - 1)), sh_m_last)
             shifts_plus_dev = (*([sh_p_full] * (self.dim - 1)), sh_p_last)
+        else:
+            active_boxes, csr_starts, pair_sbox, pair_sids = _find_colleagues_at_level(
+                level_boxes,
+                self.box_centers_host,
+                self.is_leaf_host,
+                b_ell,
+            )
+            n_active = int(active_boxes.size)
+            n_pairs = int(csr_starts[-1]) if n_active > 0 else 0
 
         return _LevelPWPlan(
             level=level,

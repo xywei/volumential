@@ -17,10 +17,11 @@ copying arrays back to host CPU BLAS, this module:
    - **CPU transform** (``ti -> g.0``): stages per-pair gathered source modes
      in a private length-``n_q`` register/L1 window ``x_s_window[n_q]``.
    - **GPU transform** (``bi -> g.0, l.0``): cooperative ``__local``-staged
-     kernel (``list1_canon_local_gpu``) reading shared ``canon_mats_T[mat, t, s]``
-     rows, loading each neighbor's source modes once per work-group instead of
-     ``n_q`` times, with automatic fallback to count-free ``Ragged("pairs")``
-     CSR when ``n_q`` exceeds the device ``__local`` memory budget.
+     kernel (``list1_canon_local_gpu``) reading unit-stride ``canon_mats[mat, s, t]``
+     rows across warp lanes, loading each neighbor's source modes once per
+     work-group instead of ``n_q`` times, with automatic fallback to count-free
+     ``Ragged("pairs")`` CSR when ``n_q`` exceeds the device ``__local`` memory
+     budget.
 """
 
 from __future__ import annotations
@@ -241,7 +242,7 @@ def list1_canon_csr_cpu_staged(
 
 @kernel
 def list1_canon_csr_gpu(
-    canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
+    canon_mats: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
     mode_coefs: Arr[Fin[n_pts], T_coef],
     result: Arr[Fin[n_pts], T_res],
     case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
@@ -267,10 +268,10 @@ def list1_canon_csr_gpu(
                             case_inv_perm[pair_case[ti, p], s],
                         ]
                     ]
-                    * canon_mats_T[
+                    * canon_mats[
                         pair_mat_id[ti, p],
-                        case_fwd_perm[pair_case[ti, p], t],
                         s,
+                        case_fwd_perm[pair_case[ti, p], t],
                     ]
                     for p in pair_sbox.dom[ti]
                     for s in case_inv_perm.dom[0]
@@ -284,10 +285,10 @@ def list1_canon_csr_gpu(
                             case_inv_perm[pair_case[ti, p], s],
                         ]
                     ]
-                    * canon_mats_T[
+                    * canon_mats[
                         pair_mat_id[ti, p],
-                        case_fwd_perm[pair_case[ti, p], t],
                         s,
+                        case_fwd_perm[pair_case[ti, p], t],
                     ]
                     for p in pair_sbox.dom[ti]
                     for s in case_inv_perm.dom[0]
@@ -296,7 +297,7 @@ def list1_canon_csr_gpu(
 
 @kernel
 def list1_canon_local_gpu(
-    canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
+    canon_mats: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
     mode_coefs: Arr[Fin[n_pts], T_coef],
     result: Arr[Fin[n_pts], T_res],
     case_inv_perm: Arr[Fin[n_cases], Fin[n_q], Fin[n_q]],
@@ -311,7 +312,7 @@ def list1_canon_local_gpu(
     *,
     accumulate: Const[bool] = False,
 ):
-    """Cooperative ``__local``-staged GPU List 1 kernel reading ``canon_mats_T``."""
+    """Cooperative ``__local``-staged GPU List 1 kernel with coalesced ``canon_mats``."""
     for bi in target_gather_idx.dom:
         y_loc = scratch(target_gather_idx.dom[bi], dtype=T_work)
         for t0 in target_gather_idx.dom[bi]:
@@ -327,10 +328,10 @@ def list1_canon_local_gpu(
             for t in target_gather_idx.dom[bi]:
                 y_loc[t] += reduce_sum(
                     x_loc[bi, p, s]
-                    * canon_mats_T[
+                    * canon_mats[
                         pair_mat_id[bi, p],
-                        case_fwd_perm[pair_case[bi, p], t],
                         s,
+                        case_fwd_perm[pair_case[bi, p], t],
                     ]
                     for s in case_inv_perm.dom[0]
                 )
@@ -485,13 +486,27 @@ class GroupedOrbitMatrices:
 
 @dataclass(frozen=True)
 class GroupedOrbitDeviceData:
-    """Device buffers for :class:`GroupedOrbitMatrices` cached per context."""
+    """Device buffers for :class:`GroupedOrbitMatrices` cached per context.
 
-    canon_mats_T_dev: cla.Array  # (n_mats, n_q, n_q)
+    Stores only the single canonical-matrix layout optimal for the target
+    device to avoid duplicating table VRAM: ``canon_mats_dev`` (``[mat, s, t]``,
+    unit-stride in target ``t`` across GPU warp lanes) on GPUs, or
+    ``canon_mats_T_dev`` (``[mat, t, s]``, unit-stride in source ``s`` for CPU
+    SIMD dot products) on CPUs.
+    """
+
+    canon_mats_T_dev: cla.Array | None  # (n_mats, n_q, n_q) [mat, t, s] (CPU)
     case_inv_perm_dev: cla.Array  # (n_cases, n_q) int32
     case_fwd_perm_dev: cla.Array  # (n_cases, n_q) int32
     mode_nmlz0_dev: cla.Array  # (n_q,)
     exterior_mode_nmlz_dev: cla.Array  # (n_tables, n_q)
+    canon_mats_dev: cla.Array | None = None  # (n_mats, n_q, n_q) [mat, s, t] (GPU)
+    _lazy_alt_mats: dict[str, cla.Array] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -692,16 +707,32 @@ def build_grouped_orbit_matrices(
 
 
 def upload_grouped_orbit_matrices(
-    queue: cl.CommandQueue, orbit_data: GroupedOrbitMatrices
+    queue: cl.CommandQueue,
+    orbit_data: GroupedOrbitMatrices,
+    *,
+    transform: str = "auto",
 ) -> GroupedOrbitDeviceData:
-    """Upload :class:`GroupedOrbitMatrices` arrays to the OpenCL device once."""
+    """Upload :class:`GroupedOrbitMatrices` arrays to the OpenCL device once.
+
+    Uploads only the layout optimal for *queue*'s device: ``canon_mats_dev``
+    (``[mat, s, t]``) on GPUs for coalesced warp loads in target ``t``, or
+    ``canon_mats_T_dev`` (``[mat, t, s]``) on CPUs for contiguous SIMD dot
+    products in source ``s``.
+    """
     n_q_val = orbit_data.n_q_points
+    kind, _ = resolve_transform_kind(queue, transform)
     cm_flat = np.ascontiguousarray(
         orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
     )
-    cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
+    if kind == "gpu":
+        canon_mats_dev: cla.Array | None = cla.to_device(queue, cm_flat)
+        canon_mats_T_dev: cla.Array | None = None
+    else:
+        cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
+        canon_mats_dev = None
+        canon_mats_T_dev = cla.to_device(queue, cm_T_flat)
     return GroupedOrbitDeviceData(
-        canon_mats_T_dev=cla.to_device(queue, cm_T_flat),
+        canon_mats_T_dev=canon_mats_T_dev,
         case_inv_perm_dev=cla.to_device(queue, orbit_data.case_inv_perm),
         case_fwd_perm_dev=cla.to_device(queue, orbit_data.case_fwd_perm),
         mode_nmlz0_dev=cla.to_device(
@@ -710,7 +741,50 @@ def upload_grouped_orbit_matrices(
         exterior_mode_nmlz_dev=cla.to_device(
             queue, np.ascontiguousarray(orbit_data.exterior_mode_nmlz)
         ),
+        canon_mats_dev=canon_mats_dev,
     )
+
+
+def _resolve_orbit_mats_dev(
+    queue: cl.CommandQueue,
+    orbit_data: GroupedOrbitMatrices,
+    orbit_dev: GroupedOrbitDeviceData,
+    *,
+    transposed: bool,
+) -> cla.Array:
+    """Return device canonical matrices in ``[mat, t, s]`` or ``[mat, s, t]`` layout.
+
+    Uses the primary device buffer when it matches *transposed*; only uploads
+    the alternate layout lazily when a caller forces a cross-device transform
+    (e.g. ``transform='gpu'`` on a CPU-uploaded :class:`GroupedOrbitDeviceData`).
+    """
+    if transposed:
+        if orbit_dev.canon_mats_T_dev is not None:
+            return orbit_dev.canon_mats_T_dev
+        cached = orbit_dev._lazy_alt_mats.get("T")
+        if cached is not None:
+            return cached
+        n_q_val = orbit_data.n_q_points
+        cm_flat = np.ascontiguousarray(
+            orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
+        )
+        cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
+        buf = cla.to_device(queue, cm_T_flat)
+        orbit_dev._lazy_alt_mats["T"] = buf
+        return buf
+
+    if orbit_dev.canon_mats_dev is not None:
+        return orbit_dev.canon_mats_dev
+    cached = orbit_dev._lazy_alt_mats.get("N")
+    if cached is not None:
+        return cached
+    n_q_val = orbit_data.n_q_points
+    cm_flat = np.ascontiguousarray(
+        orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
+    )
+    buf = cla.to_device(queue, cm_flat)
+    orbit_dev._lazy_alt_mats["N"] = buf
+    return buf
 
 
 # }}}
@@ -1163,7 +1237,16 @@ def execute_list1_loopy(
 
     n_q_val = orbit_data.n_q_points
     coef_dtype = np.dtype(mode_coefs_dev.dtype)
-    mat_dtype = np.dtype(orbit_dev.canon_mats_T_dev.dtype)
+    primary_mats = (
+        orbit_dev.canon_mats_dev
+        if orbit_dev.canon_mats_dev is not None
+        else orbit_dev.canon_mats_T_dev
+    )
+    mat_dtype = (
+        np.dtype(primary_mats.dtype)
+        if primary_mats is not None
+        else np.dtype(orbit_data.canonical_matrices.dtype)
+    )
     work_dtype = np.result_type(
         np.float64 if not np.issubdtype(coef_dtype, np.inexact) else coef_dtype,
         mat_dtype,
@@ -1280,6 +1363,9 @@ def execute_list1_loopy(
             ),
             sched,
         )
+        canon_mats_T_dev = _resolve_orbit_mats_dev(
+            queue, orbit_data, orbit_dev, transposed=True
+        )
         last_evt = sched.launch(
             queue,
             wait_for=[last_evt] if last_evt is not None else None,
@@ -1295,7 +1381,7 @@ def execute_list1_loopy(
             ),
             auto_events=True,
             max_pairs=max_pairs_val,
-            canon_mats_T=orbit_dev.canon_mats_T_dev,
+            canon_mats_T=canon_mats_T_dev,
             mode_coefs=mode_coefs_dev,
             result=out_pot_dev,
             case_inv_perm=orbit_dev.case_inv_perm_dev,
@@ -1314,6 +1400,9 @@ def execute_list1_loopy(
     if transform_kind == "cpu":
         _run_cpu_main()
     else:
+        canon_mats_dev = _resolve_orbit_mats_dev(
+            queue, orbit_data, orbit_dev, transposed=False
+        )
         local_params = (
             _choose_list1_local_params(queue, n_q_val, int(work_dtype.itemsize))
             if (mode_coefs_dev.flags.c_contiguous and out_pot_dev.flags.c_contiguous)
@@ -1365,7 +1454,7 @@ def execute_list1_loopy(
                             "pair_case",
                         ),
                         auto_events=True,
-                        canon_mats_T=orbit_dev.canon_mats_T_dev,
+                        canon_mats=canon_mats_dev,
                         mode_coefs=mode_coefs_dev,
                         result=out_pot_dev,
                         case_inv_perm=orbit_dev.case_inv_perm_dev,
@@ -1417,7 +1506,7 @@ def execute_list1_loopy(
                         "pair_case",
                     ),
                     auto_events=True,
-                    canon_mats_T=orbit_dev.canon_mats_T_dev,
+                    canon_mats=canon_mats_dev,
                     mode_coefs=mode_coefs_dev,
                     result=out_pot_dev,
                     case_inv_perm=orbit_dev.case_inv_perm_dev,

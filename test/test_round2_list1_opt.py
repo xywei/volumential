@@ -121,7 +121,8 @@ def test_list1_canon_local_gpu_codegen_and_obligations() -> None:
         assert "__local double x_loc_window[512];" in code
         assert "__local double y_loc[512];" in code
         assert code.count("barrier(CLK_LOCAL_MEM_FENCE)") >= 2
-        assert "canon_mats_T[" in code
+        assert "canon_mats[" in code
+        assert "canon_mats_T[" not in code
 
 
 def test_portable_device_limit_selection_and_fallback() -> None:
@@ -825,6 +826,200 @@ def test_pocl_cpu_expand_reduction_faster_than_unexpanded() -> None:
             f"Expected expand_reduction CPU ({t_fast * 1e3:.2f} ms) "
             f"< naive ({t_naive * 1e3:.2f} ms)"
         )
+
+
+def test_wave4_pde_compressed_list1_gpu_tiled_large_3d_parity() -> None:
+    """Wave-4 register-tiled GPU List 1 handles unbounded 3D bases (< 1e-13)."""
+    from volumential.fmm.pde_conforming.kernels import (
+        build_pde_list1_cpu_plan,
+        pde_compressed_list1_gpu_tiled_schedule,
+    )
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(2026)
+
+    # Verify codegen has zero __local, zero barriers, coalesced T_cases_T reads.
+    rep = (
+        pde_compressed_list1_gpu_tiled_schedule(8, 64)
+        .specialize({"T_val": np.float64})
+        .inspect()
+    )
+    assert rep.local_mem_bytes == 0
+    assert "T_cases_T[" in rep.code
+    assert "reqd_work_group_size(64, 1, 1)" in rep.code
+
+    # Large 3D q=6/q=8-sized stencils (exceeding local_gpu's 144/64 cap)
+    # with empty boxes + remainder boxes + shared-stencil interior buckets.
+    for dtype, tile_b, n_src, n_tgt in (
+        (np.float64, 8, 208, 196),
+        (np.complex128, 4, 160, 140),
+    ):
+        n_tboxes = 35  # 32 interior (groups of 8 or 4), 2 rem, 1 empty
+        n_active = 40
+        n_cases = 12
+        starts = [0]
+        sbox_l: list[int] = []
+        cid_l: list[int] = []
+        scale_l: list[complex | float] = []
+        shared_cids = [0, 3, 5, 7, 2, 11, 4]
+        for ti in range(n_tboxes):
+            if ti == 0:
+                starts.append(starts[-1])
+                continue
+            cids = shared_cids if ti <= 32 else [1, 2, 3]
+            for c in cids:
+                sbox_l.append(int(rng.integers(0, n_active)))
+                cid_l.append(c)
+                val = rng.standard_normal()
+                if np.issubdtype(dtype, np.complexfloating):
+                    val = val + 1j * rng.standard_normal()
+                scale_l.append(val)
+            starts.append(len(sbox_l))
+
+        starts_h = np.asarray(starts, dtype=np.int32)
+        sbox_h = np.asarray(sbox_l, dtype=np.int32)
+        cid_h = np.asarray(cid_l, dtype=np.int32)
+        scale_h = np.asarray(scale_l, dtype=dtype)
+
+        def _rand(shape, dt=dtype):
+            if np.issubdtype(dt, np.complexfloating):
+                return (
+                    rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+                ).astype(dt)
+            return rng.standard_normal(shape).astype(dt)
+
+        src_h = _rand((n_active, n_src))
+        t_h = _rand((n_cases, n_src, n_tgt))
+        plan = build_pde_list1_cpu_plan(
+            queue, starts_h, sbox_h, cid_h, scale_h, tile_b=tile_b
+        )
+        assert plan is not None and plan.buckets and plan.has_empty_boxes
+        assert plan.rem_tbox_idx_dev is not None
+
+        u_gpu = cla.to_device(queue, np.full((n_tboxes, n_tgt), 99.0, dtype=dtype))
+        u_cpu = cla.empty(queue, (n_tboxes, n_tgt), dtype=dtype)
+        kw = {
+            "src_l2_dev": cla.to_device(queue, src_h),
+            "T_cases_T_dev": cla.to_device(queue, t_h),
+            "csr_starts_dev": cla.to_device(queue, starts_h),
+            "pair_sbox_dev": cla.to_device(queue, sbox_h),
+            "pair_case_idx_dev": cla.to_device(queue, cid_h),
+            "pair_scale_dev": cla.to_device(queue, scale_h),
+            "n_pairs": len(sbox_l),
+            "cpu_plan": plan,
+        }
+        run_compressed_list1_csr(queue, u_H_dev=u_gpu, transform="gpu", **kw).wait()
+        run_compressed_list1_csr(queue, u_H_dev=u_cpu, transform="cpu", **kw).wait()
+        got_gpu = u_gpu.get(queue=queue)
+        got_cpu = u_cpu.get(queue=queue)
+        np.testing.assert_array_equal(got_gpu[0], 0.0)
+        rel_err = np.linalg.norm(got_gpu - got_cpu) / np.linalg.norm(got_cpu)
+        assert rel_err < 1e-13, f"dtype={dtype} rel_err={rel_err:.3e}"
+
+
+def test_wave4_dmk_multistage_order_and_last_axis_gpu_parity() -> None:
+    """Wave-4 multi-stage order picks ``fwd`` for ``s6_eval`` & matches CPU."""
+    from volumential._runtime.tensor_ops import (
+        _choose_multistage_contract_order,
+        contract_axis,
+        tensor_contract_nd,
+    )
+
+    assert _choose_multistage_contract_order((30, 30, 30), (8, 8, 8)) == "fwd"
+    assert _choose_multistage_contract_order((12, 12, 12), (8, 8, 8)) == "fwd"
+    assert _choose_multistage_contract_order((8, 8, 8), (30, 30, 30)) == "rev"
+    assert _choose_multistage_contract_order((13, 13, 7), (9, 9, 9)) == "fwd"
+    assert _choose_multistage_contract_order((9, 9, 9), (13, 13, 7)) == "rev"
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    rng = np.random.default_rng(123)
+
+    # Test inner_size == 1 GPU cooperative __local path on s4_pw2p & s6_eval shapes
+    for outer_n, n_in, n_out, x_dt, m_dt, o_dt, accum in (
+        (160, 7, 9, np.complex128, np.complex128, np.float64, False),
+        (160, 9, 12, np.complex128, np.complex128, np.float64, True),
+        (128, 26, 30, np.complex128, np.complex128, np.float64, False),
+        (128, 30, 8, np.float64, np.float64, np.float64, False),
+    ):
+        def _mk(shape, dt):
+            if np.issubdtype(dt, np.complexfloating):
+                return (
+                    rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+                ).astype(dt)
+            return rng.standard_normal(shape).astype(dt)
+
+        x_h = _mk((outer_n, n_in, 1), x_dt)
+        m_h = _mk((n_out, n_in), m_dt)
+        init_h = _mk((outer_n, n_out, 1), o_dt) if accum else None
+        out_gpu_in = cla.to_device(queue, init_h.copy()) if accum else None
+        out_cpu_in = cla.to_device(queue, init_h.copy()) if accum else None
+        res_gpu, ev_g = contract_axis(
+            queue,
+            cla.to_device(queue, x_h),
+            cla.to_device(queue, m_h),
+            outer_n,
+            n_in,
+            n_out,
+            1,
+            out_dev=out_gpu_in,
+            out_dtype=o_dt,
+            accumulate=accum,
+            transform="gpu",
+        )
+        res_cpu, ev_c = contract_axis(
+            queue,
+            cla.to_device(queue, x_h),
+            cla.to_device(queue, m_h),
+            outer_n,
+            n_in,
+            n_out,
+            1,
+            out_dev=out_cpu_in,
+            out_dtype=o_dt,
+            accumulate=accum,
+            transform="cpu",
+        )
+        ev_g.wait()
+        ev_c.wait()
+        got_g = res_gpu.get(queue=queue)
+        got_c = res_cpu.get(queue=queue)
+        rel_err = np.linalg.norm(got_g - got_c) / np.linalg.norm(got_c)
+        assert rel_err < 1e-13, f"({n_in}->{n_out}) rel_err={rel_err:.3e}"
+
+    # Full 3D multi-stage s4_pw2p & s6_eval CPU vs GPU parity
+    x_pw = (
+        rng.standard_normal((4, 13, 13, 7))
+        + 1j * rng.standard_normal((4, 13, 13, 7))
+    ).astype(np.complex128)
+    mats_pw = [
+        (rng.standard_normal((9, s)) + 1j * rng.standard_normal((9, s))).astype(
+            np.complex128
+        )
+        for s in (13, 13, 7)
+    ]
+    g_pw, ev1 = tensor_contract_nd(
+        queue, x_pw, mats_pw, out_dtype=np.float64, transform="gpu"
+    )
+    c_pw, ev2 = tensor_contract_nd(
+        queue, x_pw, mats_pw, out_dtype=np.float64, transform="cpu"
+    )
+    ev1.wait()
+    ev2.wait()
+    assert (
+        np.linalg.norm(g_pw.get() - c_pw.get()) / np.linalg.norm(c_pw.get()) < 1e-13
+    )
+
+    x_s6 = rng.standard_normal((4, 12, 12, 12)).astype(np.float64)
+    mats_s6 = [rng.standard_normal((8, 12)).astype(np.float64) for _ in range(3)]
+    g_s6, ev3 = tensor_contract_nd(queue, x_s6, mats_s6, transform="gpu")
+    c_s6, ev4 = tensor_contract_nd(queue, x_s6, mats_s6, transform="cpu")
+    ev3.wait()
+    ev4.wait()
+    assert (
+        np.linalg.norm(g_s6.get() - c_s6.get()) / np.linalg.norm(c_s6.get()) < 1e-13
+    )
 
 
 # }}}

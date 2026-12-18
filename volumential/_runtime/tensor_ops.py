@@ -33,6 +33,7 @@ from loopty import (
     Ragged,
     Rows,
     Schedule,
+    Scratch,
     dims,
     kernel,
     program,
@@ -47,7 +48,11 @@ from volumential._runtime.device import (
     ensure_contiguous_device,
     resolve_transform_kind,
 )
-from volumential._runtime.schedule import parallel_1d, parallel_2d
+from volumential._runtime.schedule import (
+    next_pow2_at_least,
+    parallel_1d,
+    parallel_2d,
+)
 
 
 T_any = DType("T_any", default=Real)
@@ -162,6 +167,40 @@ def _choose_contract_order(
     return "fwd"
 
 
+def _choose_multistage_contract_order(
+    in_axes: Sequence[int], out_axes: Sequence[int]
+) -> str:
+    """Choose ``'fwd'`` or ``'rev'`` axis order for multi-stage :func:`contract_axis`.
+
+    Minimizes total FLOPs first; on FLOP ties (e.g. isotropic 3D contractions
+    such as DMK ``s6_eval`` ``(p, p, p) -> (q, q, q)``), schedules the last-axis
+    (``inner_size == 1``) sweep on the smaller outer-slice count so shrinking
+    contractions run ``0 -> 1 -> 2`` (``q^2`` last-axis rows instead of ``p^2``).
+    """
+    ndim = len(in_axes)
+    if ndim == 2:
+        i0, i1 = int(in_axes[0]), int(in_axes[1])
+        o0, o1 = int(out_axes[0]), int(out_axes[1])
+        fwd_flops = o0 * i0 * i1 + o0 * o1 * i1
+        rev_flops = i0 * i1 * o1 + o0 * i0 * o1
+        if rev_flops < fwd_flops:
+            return "rev"
+        if fwd_flops < rev_flops:
+            return "fwd"
+        return "fwd" if o0 <= i0 else "rev"
+    if ndim == 3:
+        i0, i1, i2 = int(in_axes[0]), int(in_axes[1]), int(in_axes[2])
+        o0, o1, o2 = int(out_axes[0]), int(out_axes[1]), int(out_axes[2])
+        fwd_flops = o0 * i0 * i1 * i2 + o0 * o1 * i1 * i2 + o0 * o1 * o2 * i2
+        rev_flops = i0 * i1 * o2 * i2 + i0 * o1 * o2 * i1 + o0 * o1 * o2 * i0
+        if rev_flops < fwd_flops:
+            return "rev"
+        if fwd_flops < rev_flops:
+            return "fwd"
+        return "fwd" if (o0 * o1) <= (i0 * i1) else "rev"
+    return "fwd"
+
+
 # {{{ Top-level loopty 0.9/0.10 @kernel and @program definitions
 
 
@@ -205,6 +244,51 @@ def contract_axis_kernel(
                     out[b, o, r] = reduce_sum(
                         mat[o, p] * x[b, p, r] for p in mat.dom[o]
                     )
+
+
+@kernel
+def transpose_2d_kernel(
+    src: Arr[Fin[nrows], Fin[ncols], T_mat],
+    dst: Arr[Fin[ncols], Fin[nrows], T_mat],
+):
+    """Transpose a 2D factor matrix ``dst[j, i] = src[i, j]`` on device."""
+    for j in dst.dom:
+        for i in dst.dom[j]:
+            dst[j, i] = src[i, j]
+
+
+@kernel
+def contract_last_axis_gpu_kernel(
+    x: Arr[Fin[outer], Fin[n_in], T_x],
+    mat_t: Arr[Fin[n_in], Fin[n_out], T_mat],
+    x_loc: Scratch[Fin[outer], Fin[n_in], T_x],
+    out: Arr[Fin[outer], Fin[n_out], T_out],
+    *,
+    take_real: Const[bool] = False,
+    accumulate: Const[bool] = False,
+):
+    """Cooperative ``__local``-staged coalesced GPU contraction for ``inner_size == 1``."""
+    for b in out.dom:
+        for ps in x.dom[b]:
+            x_loc[b, ps] = x[b, ps]
+        for o in out.dom[b]:
+            if take_real:
+                if accumulate:
+                    out[b, o] += real(
+                        reduce_sum(mat_t[p, o] * x_loc[b, p] for p in mat_t.dom)
+                    )
+                else:
+                    out[b, o] = real(
+                        reduce_sum(mat_t[p, o] * x_loc[b, p] for p in mat_t.dom)
+                    )
+            elif accumulate:
+                out[b, o] += reduce_sum(
+                    mat_t[p, o] * x_loc[b, p] for p in mat_t.dom
+                )
+            else:
+                out[b, o] = reduce_sum(
+                    mat_t[p, o] * x_loc[b, p] for p in mat_t.dom
+                )
 
 
 # --- Fused 2D separable tensor contraction stages (forward 0->1 & reverse 1->0) ---
@@ -769,6 +853,75 @@ def contract_axis_schedule(
         extra_group_loop=k.o,
         allow_auto=False,
     )
+
+
+@lru_cache(maxsize=64)
+def transpose_2d_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``transpose_2d_kernel``."""
+    k = transpose_2d_kernel
+    return parallel_2d(
+        k, k.j, k.i, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
+
+
+@lru_cache(maxsize=64)
+def contract_last_axis_gpu_schedule(
+    n_in_cap: int, wg_col: int = 32, tile_b: int = 8
+) -> Schedule:
+    """Build a checked cooperative ``__local`` GPU schedule for ``inner_size == 1``."""
+    cap = int(n_in_cap)
+    wc = int(wg_col)
+    tb = int(tile_b)
+    if cap < 1 or wc < 1 or tb < 1:
+        raise ValueError(
+            f"n_in_cap, wg_col, and tile_b must be >= 1, got {n_in_cap!r}, {wg_col!r}, {tile_b!r}"
+        )
+    k = contract_last_axis_gpu_kernel
+    return (
+        Schedule(k, target="opencl")
+        .assume(k.n_in <= cap)
+        .split(k.b, tb)
+        .contract(k.x_loc, lambda b, p: (b % tb, p), memory="local")
+        .split(k.ps, wc)
+        .split(k.o, wc)
+        .on_groups(k.b.outer, axis=0)
+        .on_items(k.ps.inner, k.o.inner, axis=0)
+        .on_items(k.b.inner, axis=1)
+    )
+
+
+def _choose_last_axis_gpu_params(
+    cl_device: Any,
+    outer_size: int,
+    n_in: int,
+    n_out: int,
+    x_itemsize: int,
+) -> tuple[int, int, int] | None:
+    """Choose ``(n_in_cap, wg_col, tile_b)`` for coalesced ``inner_size == 1`` GPU sweeps."""
+    if outer_size < 64 or n_in < 2 or n_out < 2 or n_in > 128:
+        return None
+    max_wg, max_l0, max_l1 = _device_wg_limits(cl_device)
+    budget = _local_mem_budget_bytes(cl_device)
+    if max_wg < 8 or max_l0 < 8 or budget < 1:
+        return None
+    target_wc = 16 if max(n_in, n_out) <= 16 else 32
+    wc = _prev_pow2(min(target_wc, max_wg, max_l0))
+    if wc < 1:
+        return None
+    cap = next_pow2_at_least(n_in, wc)
+    if cap > 128:
+        return None
+    target_tb = 16 if wc <= 16 else 8
+    tb = _prev_pow2(min(target_tb, max_wg // wc, max_l1))
+    if tb < 1:
+        return None
+    while tb > 1 and tb * cap * int(x_itemsize) > budget // 2:
+        tb //= 2
+    if tb * cap * int(x_itemsize) > budget:
+        return None
+    return cap, wc, tb
 
 
 @lru_cache(maxsize=128)
@@ -1471,14 +1624,56 @@ def contract_axis(
         return out_arr, evt
 
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    work_dtype = np.result_type(x_dtype, mat_dtype)
+    take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(
+        resolved_out_dtype
+    )
+
+    if transform_kind == "gpu" and inner_size == 1:
+        last_params = _choose_last_axis_gpu_params(
+            queue.device, outer_size, n_in, n_out, x_dtype.itemsize
+        )
+        if last_params is not None:
+            cap, wc, tb = last_params
+            mat_t_arr = cla.empty(
+                queue, (n_in, n_out), dtype=mat_dtype, allocator=allocator
+            )
+            t_in_wg, t_out_wg = choose_gpu_2d_wg(queue, wg_size, n_out, n_in)
+            t_evt = _launch_with_wg_fallback(
+                transpose_2d_schedule,
+                queue,
+                "gpu",
+                (t_in_wg, t_out_wg),
+                (1, 1),
+                wait_for=collect_events(wait_for, mat_arr),
+                src=mat_arr,
+                dst=mat_t_arr,
+            )
+            attach_event(mat_t_arr, t_evt)
+            try:
+                evt = contract_last_axis_gpu_schedule(cap, wc, tb).launch(
+                    queue,
+                    wait_for=collect_events(events, mat_t_arr) or None,
+                    auto_events=True,
+                    x=x_arr.reshape(outer_size, n_in),
+                    mat_t=mat_t_arr,
+                    out=out_arr.reshape(outer_size, n_out),
+                    take_real=take_real,
+                    accumulate=bool(accumulate),
+                )
+                attach_event(out_arr, evt)
+                return out_arr, evt
+            except cl.LogicError as exc:
+                if exc.code not in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
+                    raise
+
     inner_wg, outer_wg = (
         choose_gpu_2d_wg(queue, wg_size, inner_size, outer_size)
         if transform_kind == "gpu"
         else (1, 1)
-    )
-    work_dtype = np.result_type(x_dtype, mat_dtype)
-    take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(
-        resolved_out_dtype
     )
 
     evt = _launch_with_wg_fallback(
@@ -1652,10 +1847,15 @@ def tensor_contract_nd(
             return out_arr, evt
 
     # Multi-stage fallback (1D, >3D, empty axes, or oversized modes) in optimal order.
+    ms_order = (
+        _choose_multistage_contract_order(in_axes, out_axes)
+        if dim in (2, 3)
+        else "fwd"
+    )
     cur_axes = list(in_axes)
     cur_wait: Sequence[cl.Event] | None = wait_for
     last_evt: cl.Event | None = None
-    ax_seq = list(reversed(range(dim))) if order == "rev" else list(range(dim))
+    ax_seq = list(reversed(range(dim))) if ms_order == "rev" else list(range(dim))
 
     for step_idx, ax in enumerate(ax_seq):
         is_last = step_idx == dim - 1
