@@ -4,7 +4,11 @@
 All leaf-stage operators are concise, top-level polymorphic ``@kernel`` definitions
 with statically checked CPU and GPU OpenCL schedules:
 
-- ``pde_extract_modes``: gather selected Chebyshev modes from ``q^d`` tensors.
+- ``pde_extract_modes`` and ``pde_extract_modes_box_scale``: gather selected
+  Chebyshev modes from ``q^d`` tensors (optionally scaled per box).
+- ``pde_verify_canonical_weights``: zero-temporary coalesced per-box check
+  confirming ``src_weights == src_func * w`` without materializing
+  ``O(N)`` inverse-weight or mask buffers.
 - ``pde_box_disp_mass``: 2D Laplace rank-1 displacement mass per active box.
 - ``pde_parity_matvec``, ``pde_parity_matvec_box_scale``, and
   ``pde_parity_matvec_out_scale``: :math:`2^d`-way parity-blocked CSR matvecs.
@@ -24,6 +28,9 @@ with statically checked CPU and GPU OpenCL schedules:
   unit-stride coalesced ``T_cases_T[case, m, h]`` loads and zero ``__local``
   or barrier overhead (24-box ``float64`` / 12-box ``complex128`` on discrete
   GPUs, 8-box / 4-box on smaller GPUs).
+- ``pde_stream_case_list1`` and ``pde_stream_case_list1_tiled``: single-case
+  List 1 accumulation kernels driven by :func:`loopty.stream_batches` for
+  double-buffered host-streamed high-order 3D tables without device VRAM blowup.
 - ``pde_compressed_list1_add_disp``: rank-1 2D Laplace displacement sum.
 - ``pde_direct_add_l2p`` and ``pde_gather_scale_slice``: zero-copy strided
   local-expansion prefix accumulation and tail gathering.
@@ -52,9 +59,12 @@ from loopty import (
     Scratch,
     dims,
     kernel,
+    reduce_max,
     reduce_sum,
     scratch,
+    stream_batches,
 )
+from loopty.math import imag, real, where
 
 from volumential._runtime.device import (
     choose_gpu_2d_wg,
@@ -114,11 +124,13 @@ T_val = DType("T_val", default=Real, kind="inexact")
     tile_m,
     n_src_pad,
     n_tgt_pad,
+    n_lanes,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
     "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b k_max "
-    "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad"
+    "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad "
+    "n_lanes"
 )
 
 
@@ -135,6 +147,97 @@ def pde_extract_modes(
     for b in out.dom:
         for m in out.dom[b]:
             out[b, m] = x[b, mode_idx[m]]
+
+
+@kernel
+def pde_extract_modes_box_scale(
+    x: Arr[Fin[n_boxes], Fin[n_q], T_val],
+    mode_idx: Arr[Fin[n_modes], Fin[n_q]],
+    box_scale: Arr[Fin[n_boxes], T_val],
+    out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
+):
+    """Gather selected Chebyshev modes from ``q^d`` tensors with per-box scaling."""
+    for b in out.dom:
+        for m in out.dom[b]:
+            out[b, m] = box_scale[b] * x[b, mode_idx[m]]
+
+
+@kernel
+def pde_zero_2d(out: Arr[Fin[n_tboxes], Fin[n_tgt], T_val]):
+    """Zero a 2D (possibly strided) device array."""
+    for b in out.dom:
+        for h in out.dom[b]:
+            out[b, h] = 0.0
+
+
+@kernel
+def pde_verify_canonical_weights(
+    src_w: Arr[Fin[n_pts], T_val],
+    src_f: Arr[Fin[n_pts], T_val],
+    box_gidx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
+    inv_w_unit: Arr[Fin[n_q], Real],
+    inv_box_vol: Arr[Fin[n_active_boxes], Real],
+    lane_diff: Arr[Fin[n_active_boxes], Fin[n_lanes], Real],
+    lane_ref: Arr[Fin[n_active_boxes], Fin[n_lanes], Real],
+    *,
+    n_lanes: Const[int] = 64,
+    is_complex: Const[bool] = False,
+):
+    """Compute per-(box, lane) max mismatch between unweighted ``src_w`` and ``src_f``."""
+    for b in lane_diff.dom:
+        for lane in lane_diff.dom[b]:
+            if box_gidx.dom[b].size > 0:
+                if is_complex:
+                    lane_diff[b, lane] = reduce_max(
+                        where(
+                            t % n_lanes == lane,
+                            abs(
+                                real(src_w[box_gidx[b, t]])
+                                * (inv_box_vol[b] * inv_w_unit[t])
+                                - real(src_f[box_gidx[b, t]])
+                            )
+                            + abs(
+                                imag(src_w[box_gidx[b, t]])
+                                * (inv_box_vol[b] * inv_w_unit[t])
+                                - imag(src_f[box_gidx[b, t]])
+                            ),
+                            0.0,
+                        )
+                        for t in box_gidx.dom[b]
+                    )
+                    lane_ref[b, lane] = reduce_max(
+                        where(
+                            t % n_lanes == lane,
+                            abs(real(src_f[box_gidx[b, t]]))
+                            + abs(imag(src_f[box_gidx[b, t]])),
+                            0.0,
+                        )
+                        for t in box_gidx.dom[b]
+                    )
+                else:
+                    lane_diff[b, lane] = reduce_max(
+                        where(
+                            t % n_lanes == lane,
+                            abs(
+                                src_w[box_gidx[b, t]]
+                                * (inv_box_vol[b] * inv_w_unit[t])
+                                - src_f[box_gidx[b, t]]
+                            ),
+                            0.0,
+                        )
+                        for t in box_gidx.dom[b]
+                    )
+                    lane_ref[b, lane] = reduce_max(
+                        where(
+                            t % n_lanes == lane,
+                            abs(src_f[box_gidx[b, t]]),
+                            0.0,
+                        )
+                        for t in box_gidx.dom[b]
+                    )
+            else:
+                lane_diff[b, lane] = 0.0
+                lane_ref[b, lane] = 0.0
 
 
 @kernel
@@ -414,6 +517,49 @@ def pde_compressed_list1_gpu_tiled(
 
 
 @kernel
+def pde_stream_case_list1(
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_case: Arr[Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_b], Distinct[Fin[n_tboxes]]],
+    sbox_idx: Arr[Fin[n_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+):
+    """Accumulate one streamed List 1 case matrix ``T_case`` into ``u_H``."""
+    for b in tbox_idx.dom:
+        for h in u_H.dom[0]:
+            u_H[tbox_idx[b], h] += reduce_sum(
+                (scale[b] * src_l2[sbox_idx[b], m]) * T_case[m, h]
+                for m in src_l2.dom[0]
+            )
+
+
+@kernel
+def pde_stream_case_list1_tiled(
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_case: Arr[Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    sbox_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_g], Fin[tile_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+):
+    """Register-tiled GPU streamed List 1 case kernel accumulating ``T_case`` into ``u_H``."""
+    for g in tbox_idx.dom:
+        for h in u_H.dom[0]:
+            y = scratch(tbox_idx.dom[g], dtype=T_val)
+            for bi0 in tbox_idx.dom[g]:
+                y[bi0] = 0.0
+            for m in src_l2.dom[0]:
+                t_val = T_case[m, h]
+                for bi in tbox_idx.dom[g]:
+                    y[bi] += (scale[g, bi] * src_l2[sbox_idx[g, bi], m]) * t_val
+            for bi_out in tbox_idx.dom[g]:
+                u_H[tbox_idx[g, bi_out], h] += y[bi_out]
+
+
+@kernel
 def pde_compressed_list1_add_disp(
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
     box_disp_mass: Arr[Fin[n_active_boxes], T_val],
@@ -471,6 +617,64 @@ def pde_extract_modes_schedule(
         transform_kind,
         wg_size,
         outer_wg_size,
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_extract_modes_box_scale_schedule(
+    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_extract_modes_box_scale``."""
+    return parallel_2d(
+        pde_extract_modes_box_scale,
+        pde_extract_modes_box_scale.b,
+        pde_extract_modes_box_scale.m,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_zero_2d_schedule(
+    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_zero_2d``."""
+    return parallel_2d(
+        pde_zero_2d,
+        pde_zero_2d.b,
+        pde_zero_2d.h,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+    )
+
+
+@lru_cache(maxsize=32)
+def pde_verify_canonical_weights_schedule(
+    transform_kind: str = "cpu",
+    wg_size: int = 64,
+    *,
+    is_complex: bool = False,
+) -> Schedule:
+    """Build a checked coalesced OpenCL schedule for ``pde_verify_canonical_weights``."""
+    if transform_kind == "cpu":
+        k = pde_verify_canonical_weights.specialize(
+            n_lanes=1, is_complex=bool(is_complex)
+        )
+        return Schedule(k, target="opencl").on_groups(k.b)
+    wg = int(wg_size)
+    if wg < 1:
+        raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+    k = pde_verify_canonical_weights.specialize(
+        n_lanes=wg, is_complex=bool(is_complex)
+    )
+    return (
+        Schedule(k, target="opencl")
+        .split(k.lane, wg)
+        .on_groups(k.b, axis=0)
+        .on_groups(k.lane.outer, axis=1)
+        .on_items(k.lane.inner, axis=0)
     )
 
 
@@ -688,6 +892,52 @@ def pde_compressed_list1_gpu_tiled_schedule(
     )
 
 
+@lru_cache(maxsize=64)
+def pde_stream_case_list1_schedule(
+    transform_kind: str = "cpu", wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_stream_case_list1``.
+
+    On CPU, expands the reduction so ``h`` is the unit-stride innermost SIMD
+    loop over ``T_case[m, h]`` and ``u_H[tbox_idx[b], h]``.
+    """
+    k = pde_stream_case_list1
+    if transform_kind == "cpu":
+        return Schedule(k, target="opencl").expand_reduction(k.u_H).on_groups(k.b)
+    return parallel_2d(k, k.b, k.h, transform_kind, wg_size, outer_wg_size)
+
+
+@lru_cache(maxsize=64)
+def pde_stream_case_list1_tiled_schedule(
+    tile_b: int = 8,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked zero-barrier GPU register-tiled schedule for ``pde_stream_case_list1_tiled``."""
+    tb = int(tile_b)
+    wg = int(wg_size)
+    if tb < 1 or wg < 1:
+        raise ValueError(
+            f"tile_b and wg_size must be >= 1, got {tile_b!r}, {wg_size!r}"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_stream_case_list1_tiled.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.y, "private")
+        .split(k.h, wg)
+        .on_groups(k.g, axis=0)
+        .on_groups(k.h.outer, axis=1)
+        .on_items(k.h.inner, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.bi)
+        .unroll(k.bi_out)
+    )
+
+
 @lru_cache(maxsize=32)
 def pde_compressed_list1_add_disp_schedule(
     transform_kind: str = "auto", wg_size: int = 1
@@ -777,6 +1027,205 @@ class PDEList1CPUPlan:
     rem_pair_sbox_dev: cla.Array | None
     rem_pair_case_idx_dev: cla.Array | None
     rem_pair_scale_dev: cla.Array | None
+
+
+@dataclass(frozen=True)
+class PDEList1StreamStep:
+    """One conflict-free case round for double-buffered streamed List 1."""
+
+    case_id: int
+    n_pairs: int
+    tbox_idx_dev: cla.Array  # (n_pairs,) int32, Distinct[Fin[n_tboxes]]
+    sbox_idx_dev: cla.Array  # (n_pairs,) int32
+    scale_dev: cla.Array  # (n_pairs,) T_val
+    tiled_tbox_idx_dev: cla.Array | None  # (n_g, tile_b) int32
+    tiled_sbox_idx_dev: cla.Array | None  # (n_g, tile_b) int32
+    tiled_scale_dev: cla.Array | None  # (n_g, tile_b) T_val
+
+
+@dataclass(frozen=True)
+class PDEList1StreamPlan:
+    """Case-grouped, conflict-free streaming List 1 plan for :func:`loopty.stream_batches`."""
+
+    n_tboxes: int
+    tile_b: int
+    pad_rows: int
+    steps: tuple[PDEList1StreamStep, ...]
+    _tbox_buf: cla.Array | None = None
+    _sbox_buf: cla.Array | None = None
+    _scale_buf: cla.Array | None = None
+
+
+def _choose_gpu_stream_tile_b(queue: cl.CommandQueue, n_tgt: int, dtype: np.dtype[Any]) -> int:
+    """Choose register tile width ``tile_b`` for ``pde_stream_case_list1_tiled``."""
+    max_wg = int(getattr(queue.device, "max_work_group_size", 64))
+    if max_wg >= 512 and int(n_tgt) >= 128:
+        return 12 if np.dtype(dtype).kind == "c" else 24
+    return 4 if np.dtype(dtype).kind == "c" else 8
+
+
+def build_pde_list1_stream_plan(
+    queue: cl.CommandQueue,
+    csr_starts_host: np.ndarray,
+    pair_sbox_host: np.ndarray,
+    pair_case_idx_host: np.ndarray,
+    pair_scale_host: np.ndarray,
+    *,
+    tile_b: int = 1,
+) -> PDEList1StreamPlan:
+    """Group List 1 CSR pairs by ``case_id`` into conflict-free ``Distinct`` rounds.
+
+    Within each active ``case_id``, pairs are partitioned into the minimal
+    number of rounds (typically 1; >1 only when symmetry folding or general
+    stencils map multiple neighbors of one target box to the same ``case_id``)
+    such that ``tbox_idx`` is strictly ``Distinct`` in every round.  When
+    ``tile_b > 1``, each round is zero-scale padded to a multiple of ``tile_b``
+    using distinct dummy target indices ``n_tboxes .. n_tboxes + pad_rows - 1``
+    so one contiguous device allocation serves both tiled GPU and flat views.
+    """
+    tb = int(tile_b)
+    if tb < 1:
+        raise ValueError(f"tile_b must be >= 1, got {tile_b!r}")
+    starts = np.asarray(csr_starts_host, dtype=np.int64)
+    n_tboxes_val = max(int(starts.size) - 1, 0)
+    n_pairs_val = int(starts[-1]) if starts.size else 0
+    if n_tboxes_val == 0 or n_pairs_val == 0:
+        return PDEList1StreamPlan(
+            n_tboxes=n_tboxes_val,
+            tile_b=tb,
+            pad_rows=0,
+            steps=(),
+        )
+
+    counts = np.diff(starts)
+    pair_tbox = np.repeat(np.arange(n_tboxes_val, dtype=np.int32), counts)
+    sbox_h = np.asarray(pair_sbox_host[:n_pairs_val], dtype=np.int32)
+    cid_h = np.asarray(pair_case_idx_host[:n_pairs_val], dtype=np.int32)
+    scale_h = np.asarray(pair_scale_host[:n_pairs_val])
+
+    # Stable sort by case_id preserves non-decreasing pair_tbox inside each case.
+    order = np.argsort(cid_h, kind="stable")
+    cids_s = cid_h[order]
+    tbox_s = pair_tbox[order]
+    sbox_s = sbox_h[order]
+    scale_s = scale_h[order]
+
+    splits = np.flatnonzero(np.diff(cids_s)) + 1
+    bounds = np.concatenate(([0], splits, [n_pairs_val]))
+
+    raw_steps: list[tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray]] = []
+    pad_rows = 0
+    for i in range(bounds.size - 1):
+        a, b = int(bounds[i]), int(bounds[i + 1])
+        cid = int(cids_s[a])
+        tb_c = tbox_s[a:b]
+        sb_c = sbox_s[a:b]
+        sc_c = scale_s[a:b]
+
+        if tb_c.size <= 1 or bool(np.all(tb_c[1:] != tb_c[:-1])):
+            rounds: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = [
+                (tb_c, sb_c, sc_c)
+            ]
+        else:
+            run_starts = np.concatenate(
+                ([0], np.flatnonzero(tb_c[1:] != tb_c[:-1]) + 1)
+            )
+            run_lens = np.diff(np.concatenate((run_starts, [tb_c.size])))
+            run_id = np.repeat(np.arange(run_starts.size), run_lens)
+            occ = np.arange(tb_c.size, dtype=np.int32) - run_starts[run_id]
+            n_rounds = int(occ.max()) + 1
+            rounds = [
+                (tb_c[occ == r], sb_c[occ == r], sc_c[occ == r])
+                for r in range(n_rounds)
+            ]
+
+        for tb_r, sb_r, sc_r in rounds:
+            n_r = int(tb_r.size)
+            if tb > 1:
+                n_g_val = (n_r + tb - 1) // tb
+                n_alloc = n_g_val * tb
+                n_pad = n_alloc - n_r
+                if n_pad > 0:
+                    pad_rows = max(pad_rows, n_pad)
+                    tb_pad = np.concatenate(
+                        (
+                            tb_r,
+                            np.arange(
+                                n_tboxes_val, n_tboxes_val + n_pad, dtype=np.int32
+                            ),
+                        )
+                    )
+                    sb_pad = np.concatenate(
+                        (sb_r, np.zeros(n_pad, dtype=np.int32))
+                    )
+                    sc_pad = np.concatenate(
+                        (sc_r, np.zeros(n_pad, dtype=scale_h.dtype))
+                    )
+                else:
+                    tb_pad, sb_pad, sc_pad = tb_r, sb_r, sc_r
+            else:
+                n_alloc = n_r
+                tb_pad, sb_pad, sc_pad = tb_r, sb_r, sc_r
+            raw_steps.append((cid, n_r, n_alloc, tb_pad, sb_pad, sc_pad))
+
+    tbox_all = np.ascontiguousarray(
+        np.concatenate([s[3] for s in raw_steps]), dtype=np.int32
+    )
+    sbox_all = np.ascontiguousarray(
+        np.concatenate([s[4] for s in raw_steps]), dtype=np.int32
+    )
+    scale_all = np.ascontiguousarray(
+        np.concatenate([s[5] for s in raw_steps]), dtype=scale_h.dtype
+    )
+
+    tbox_buf = cla.to_device(queue, tbox_all)
+    sbox_buf = cla.to_device(queue, sbox_all)
+    scale_buf = cla.to_device(queue, scale_all)
+
+    steps: list[PDEList1StreamStep] = []
+    off = 0
+    for cid, n_r, n_alloc, _, _, _ in raw_steps:
+        tb_flat = tbox_buf[off : off + n_r]
+        sb_flat = sbox_buf[off : off + n_r]
+        sc_flat = scale_buf[off : off + n_r]
+        if tb > 1:
+            n_g_val = n_alloc // tb
+            tb_tiled: cla.Array | None = tbox_buf[off : off + n_alloc].reshape(
+                n_g_val, tb
+            )
+            sb_tiled: cla.Array | None = sbox_buf[off : off + n_alloc].reshape(
+                n_g_val, tb
+            )
+            sc_tiled: cla.Array | None = scale_buf[off : off + n_alloc].reshape(
+                n_g_val, tb
+            )
+        else:
+            tb_tiled = None
+            sb_tiled = None
+            sc_tiled = None
+        steps.append(
+            PDEList1StreamStep(
+                case_id=cid,
+                n_pairs=n_r,
+                tbox_idx_dev=tb_flat,
+                sbox_idx_dev=sb_flat,
+                scale_dev=sc_flat,
+                tiled_tbox_idx_dev=tb_tiled,
+                tiled_sbox_idx_dev=sb_tiled,
+                tiled_scale_dev=sc_tiled,
+            )
+        )
+        off += n_alloc
+
+    return PDEList1StreamPlan(
+        n_tboxes=n_tboxes_val,
+        tile_b=tb,
+        pad_rows=pad_rows,
+        steps=tuple(steps),
+        _tbox_buf=tbox_buf,
+        _sbox_buf=sbox_buf,
+        _scale_buf=scale_buf,
+    )
 
 
 def _choose_local_list1_params(
@@ -1037,10 +1486,32 @@ def run_extract_modes(
     mode_idx_dev: cla.Array,
     out_dev: cla.Array,
     *,
+    box_scale_dev: cla.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
-    """Launch ``pde_extract_modes`` on *queue*."""
+    """Launch ``pde_extract_modes`` (or ``pde_extract_modes_box_scale``) on *queue*."""
+    if box_scale_dev is not None:
+        sched = specialize_schedule(
+            select_2d_schedule(
+                pde_extract_modes_box_scale_schedule,
+                queue,
+                transform,
+                int(out_dev.shape[1]),
+                int(out_dev.shape[0]),
+            ),
+            ("T_val", np.dtype(out_dev.dtype)),
+        )
+        return sched.launch(
+            queue,
+            wait_for=wait_for,
+            checking_once=("mode_idx",),
+            auto_events=True,
+            x=x_dev,
+            mode_idx=mode_idx_dev,
+            box_scale=box_scale_dev,
+            out=out_dev,
+        )
     sched = specialize_schedule(
         select_2d_schedule(
             pde_extract_modes_schedule,
@@ -1060,6 +1531,70 @@ def run_extract_modes(
         mode_idx=mode_idx_dev,
         out=out_dev,
     )
+
+
+def run_verify_canonical_weights(
+    queue: cl.CommandQueue,
+    src_w_dev: cla.Array,
+    src_f_dev: cla.Array,
+    box_gidx_dev: cla.Array,
+    inv_w_unit_dev: cla.Array,
+    inv_box_vol_dev: cla.Array,
+    *,
+    transform: str = "auto",
+    allocator: Any = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> tuple[float, float]:
+    """Return ``(diff_max, ref_max)`` verifying ``src_w == src_f * w`` without O(N) buffers."""
+    n_act, n_q_val = int(box_gidx_dev.shape[0]), int(box_gidx_dev.shape[1])
+    if n_act == 0 or n_q_val == 0:
+        return 0.0, 0.0
+    val_dt = np.dtype(src_f_dev.dtype)
+    is_complex = val_dt.kind == "c"
+    kind, wg = resolve_transform_kind(queue, transform)
+    if kind == "cpu":
+        n_lanes_val = 1
+        sched = specialize_schedule(
+            pde_verify_canonical_weights_schedule("cpu", is_complex=is_complex),
+            ("T_val", val_dt),
+        )
+    else:
+        max_wg = int(getattr(queue.device, "max_work_group_size", 64))
+        wi_sizes = getattr(queue.device, "max_work_item_sizes", None)
+        if wi_sizes:
+            max_wg = min(max_wg, int(wi_sizes[0]))
+        max_wg_pow2 = 1 << (max(max_wg, 1).bit_length() - 1)
+        n_lanes_val = min(max(wg, 32), max_wg_pow2, 64)
+        sched = specialize_schedule(
+            pde_verify_canonical_weights_schedule(
+                "gpu", n_lanes_val, is_complex=is_complex
+            ),
+            ("T_val", val_dt),
+        )
+    lane_diff = cla.empty(
+        queue, (n_act, n_lanes_val), dtype=np.float64, allocator=allocator
+    )
+    lane_ref = cla.empty(
+        queue, (n_act, n_lanes_val), dtype=np.float64, allocator=allocator
+    )
+    evt = sched.launch(
+        queue,
+        wait_for=wait_for,
+        checking_once=("box_gidx",),
+        auto_events=True,
+        src_w=src_w_dev,
+        src_f=src_f_dev,
+        box_gidx=box_gidx_dev,
+        inv_w_unit=inv_w_unit_dev,
+        inv_box_vol=inv_box_vol_dev,
+        lane_diff=lane_diff,
+        lane_ref=lane_ref,
+    )
+    evt.wait()
+    diff_max = float(np.max(lane_diff.get(queue=queue)))
+    ref_max = float(np.max(lane_ref.get(queue=queue)))
+    del lane_diff, lane_ref
+    return diff_max, ref_max
 
 
 def run_box_disp_mass(
@@ -1326,17 +1861,176 @@ def _zero_device_buffer(
     queue: cl.CommandQueue,
     arr: cla.Array,
     wait_for: Sequence[cl.Event] | None,
+    *,
+    transform: str = "auto",
 ) -> cl.Event:
-    """Fill contiguous device buffer *arr* with zero bytes and attach its event."""
-    evt = cl.enqueue_fill_buffer(
-        queue,
-        arr.base_data,
-        np.uint8(0),
-        int(getattr(arr, "offset", 0)),
-        int(arr.nbytes),
-        wait_for=collect_events(wait_for, arr) or None,
+    """Fill device array *arr* with zeros and attach its event."""
+    deps = collect_events(wait_for, arr) or None
+    if arr.flags.c_contiguous:
+        evt = cl.enqueue_fill_buffer(
+            queue,
+            arr.base_data,
+            np.uint8(0),
+            int(getattr(arr, "offset", 0)),
+            int(arr.nbytes),
+            wait_for=deps,
+        )
+        arr.add_event(evt)
+        return evt
+    sched = specialize_schedule(
+        select_2d_schedule(
+            pde_zero_2d_schedule,
+            queue,
+            transform,
+            int(arr.shape[1]),
+            int(arr.shape[0]),
+        ),
+        ("T_val", np.dtype(arr.dtype)),
     )
-    arr.add_event(evt)
+    return sched.launch(queue, wait_for=deps, auto_events=True, out=arr)
+
+
+def run_streamed_list1(
+    queue: cl.CommandQueue,
+    src_l2_dev: cla.Array,
+    T_cases_T_host: np.ndarray,
+    stream_plan: PDEList1StreamPlan,
+    u_H_dev: cla.Array,
+    *,
+    box_disp_mass_dev: cla.Array | None = None,
+    csr_starts_dev: cla.Array | None = None,
+    pair_sbox_dev: cla.Array | None = None,
+    n_pairs: int = 0,
+    transform: str = "auto",
+    slots: int = 2,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Execute double-buffered host-streamed compressed List 1 via :func:`loopty.stream_batches`.
+
+    Zeroes ``u_H_dev`` first, then streams each active case matrix
+    ``T_cases_T_host[c]`` across conflict-free ``Distinct`` rounds using
+    ``slots`` reusable ping-pong device buffers without uploading the full
+    ``T_cases_T`` tensor to device VRAM.
+    """
+    if u_H_dev.size == 0:
+        deps = collect_events(
+            wait_for,
+            src_l2_dev,
+            box_disp_mass_dev,
+            u_H_dev,
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
+        u_H_dev.add_event(evt)
+        return evt
+
+    evt = _zero_device_buffer(queue, u_H_dev, wait_for, transform=transform)
+    if not stream_plan.steps:
+        return evt
+
+    val_dt = np.dtype(u_H_dev.dtype)
+    kind, wg = resolve_transform_kind(queue, transform)
+    use_pinned = bool(queue.device.type & cl.device_type.GPU)
+    batches = [{"T_case": T_cases_T_host[step.case_id]} for step in stream_plan.steps]
+    fixed_kw = {"src_l2": src_l2_dev, "u_H": u_H_dev}
+
+    use_tiled_gpu = (
+        kind == "gpu"
+        and stream_plan.tile_b > 1
+        and all(step.tiled_tbox_idx_dev is not None for step in stream_plan.steps)
+        and int(u_H_dev.shape[0]) >= stream_plan.n_tboxes + stream_plan.pad_rows
+    )
+
+    launched_tiled = False
+    if use_tiled_gpu:
+        tiled_wg = _choose_gpu_tiled_list1_wg(queue, int(u_H_dev.shape[1]))
+        sched_tiled = pde_stream_case_list1_tiled_schedule(
+            stream_plan.tile_b, tiled_wg, val_dtype=val_dt
+        )
+        step_kw_tiled = [
+            {
+                "tbox_idx": step.tiled_tbox_idx_dev,
+                "sbox_idx": step.tiled_sbox_idx_dev,
+                "scale": step.tiled_scale_dev,
+            }
+            for step in stream_plan.steps
+        ]
+        try:
+            evt = stream_batches(
+                sched_tiled,
+                queue,
+                batches,
+                fixed_kwargs=fixed_kw,
+                step_kwargs=step_kw_tiled,
+                checking_once=("tbox_idx", "sbox_idx"),
+                wait_for=[evt],
+                slots=slots,
+                pinned=use_pinned,
+            )
+            launched_tiled = True
+        except cl.LogicError as exc:
+            if exc.code in (
+                cl.status_code.INVALID_WORK_GROUP_SIZE,
+                cl.status_code.INVALID_WORK_ITEM_SIZE,
+            ):
+                launched_tiled = False
+            else:
+                raise
+
+    if not launched_tiled:
+        u_h_flat = u_H_dev[: stream_plan.n_tboxes]
+        fixed_flat = {"src_l2": src_l2_dev, "u_H": u_h_flat}
+        if kind == "cpu":
+            sched_flat = specialize_schedule(
+                pde_stream_case_list1_schedule("cpu"), ("T_val", val_dt)
+            )
+        else:
+            max_b = max(step.n_pairs for step in stream_plan.steps)
+            in_wg, out_wg = choose_gpu_2d_wg(queue, wg, int(u_H_dev.shape[1]), max_b)
+            sched_flat = specialize_schedule(
+                pde_stream_case_list1_schedule("gpu", in_wg, out_wg), ("T_val", val_dt)
+            )
+        step_kw_flat = [
+            {
+                "tbox_idx": step.tbox_idx_dev,
+                "sbox_idx": step.sbox_idx_dev,
+                "scale": step.scale_dev,
+            }
+            for step in stream_plan.steps
+        ]
+        evt = stream_batches(
+            sched_flat,
+            queue,
+            batches,
+            fixed_kwargs=fixed_flat,
+            step_kwargs=step_kw_flat,
+            checking_once=("tbox_idx", "sbox_idx"),
+            wait_for=[evt],
+            slots=slots,
+            pinned=use_pinned,
+        )
+
+    u_H_dev.add_event(evt)
+
+    if box_disp_mass_dev is not None and n_pairs > 0:
+        assert csr_starts_dev is not None and pair_sbox_dev is not None
+        pair_sbox = Rows(pair_sbox_dev[:n_pairs], offsets=csr_starts_dev)
+        disp_sched = specialize_schedule(
+            select_1d_schedule(
+                pde_compressed_list1_add_disp_schedule, queue, transform
+            ),
+            ("T_val", val_dt),
+        )
+        evt = disp_sched.launch(
+            queue,
+            wait_for=[evt],
+            checking_once=("pair_sbox",),
+            auto_events=True,
+            pair_sbox=pair_sbox,
+            box_disp_mass=box_disp_mass_dev,
+            u_H_col0=u_H_dev[: stream_plan.n_tboxes, 0],
+        )
+        u_H_dev.add_event(evt)
+
     return evt
 
 
@@ -1734,8 +2428,11 @@ __all__ = [
     "PDEList1CPUTileBucket",
     "PDEList1GPUBucket",
     "PDEList1GPUPlan",
+    "PDEList1StreamPlan",
+    "PDEList1StreamStep",
     "build_pde_list1_cpu_plan",
     "build_pde_list1_gpu_plan",
+    "build_pde_list1_stream_plan",
     "pde_box_disp_mass",
     "pde_box_disp_mass_schedule",
     "pde_compressed_list1_add_disp",
@@ -1751,6 +2448,8 @@ __all__ = [
     "pde_direct_add_l2p",
     "pde_direct_add_l2p_schedule",
     "pde_extract_modes",
+    "pde_extract_modes_box_scale",
+    "pde_extract_modes_box_scale_schedule",
     "pde_extract_modes_schedule",
     "pde_gather_scale_slice",
     "pde_gather_scale_slice_schedule",
@@ -1766,6 +2465,14 @@ __all__ = [
     "pde_parity_matvec_out_scale",
     "pde_parity_matvec_out_scale_schedule",
     "pde_parity_matvec_schedule",
+    "pde_stream_case_list1",
+    "pde_stream_case_list1_schedule",
+    "pde_stream_case_list1_tiled",
+    "pde_stream_case_list1_tiled_schedule",
+    "pde_verify_canonical_weights",
+    "pde_verify_canonical_weights_schedule",
+    "pde_zero_2d",
+    "pde_zero_2d_schedule",
     "run_box_disp_mass",
     "run_compressed_list1_csr",
     "run_direct_add_l2p",
@@ -1773,4 +2480,6 @@ __all__ = [
     "run_gather_scale_slice",
     "run_octant_butterfly_scatter",
     "run_parity_matvec",
+    "run_streamed_list1",
+    "run_verify_canonical_weights",
 ]

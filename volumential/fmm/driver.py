@@ -952,6 +952,8 @@ def drive_volume_fmm(
                 )
             assert potentials is not None
             recorder.add("eval_direct", _CombinedTimingFuture(futs))
+        # src_func is never read after eval_direct; drop reordered copy promptly.
+        src_func = None
 
         if list1_only:
             result = (
@@ -964,6 +966,17 @@ def drive_volume_fmm(
                 timing_data.update(recorder.summarize())
             logger.warning("only list 1 results are returned")
             return result
+
+        # If List 4 and extent close lists are both empty on an FPND wrangler,
+        # drop reordered src_weights before M2L to reduce peak device VRAM.
+        bigger_lists = getattr(traversal, "from_sep_bigger_lists", None)
+        if (
+            getattr(wrangler, "_driver_skip_empty_stage_alloc", False)
+            and bigger_lists is not None
+            and len(bigger_lists) == 0
+            and not close_lists
+        ):
+            src_weights = None
 
         # Far-field downward pass (Lists 2, 3, 4, L2L, L2P)
         local_exps, fut = wrangler.multipole_to_local(
@@ -980,9 +993,11 @@ def drive_volume_fmm(
             traversal.from_sep_smaller_by_level,
             mpole_exps,
         )
+        del mpole_exps
         recorder.add("eval_multipoles", fut)
         if not _consume_stage_zero(wrangler):
             potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
+        del mpole_res
 
         local_res, fut = wrangler.form_locals(
             traversal.level_start_target_or_target_parent_box_nrs,
@@ -1002,10 +1017,12 @@ def drive_volume_fmm(
                 local_exps += local_res
             else:
                 local_exps = local_exps + local_res
+        del local_res
 
         potentials = _apply_extent_close_lists(
             traversal, close_lists, wrangler, src_weights, potentials, recorder
         )
+        src_weights = None
 
         local_exps, fut = wrangler.refine_locals(
             traversal.level_start_target_or_target_parent_box_nrs,
@@ -1014,17 +1031,32 @@ def drive_volume_fmm(
         )
         recorder.add("refine_locals", fut)
 
-        local_res, fut = wrangler.eval_locals(
-            traversal.level_start_target_box_nrs,
-            traversal.target_boxes,
-            local_exps,
+        acc_inplace = (
+            hasattr(wrangler, "_pde_accumulate_pot")
+            and getattr(wrangler, "_pde_driver_pass_active", False)
         )
+        if acc_inplace:
+            wrangler._pde_accumulate_pot = potentials
+        try:
+            local_res, fut = wrangler.eval_locals(
+                traversal.level_start_target_box_nrs,
+                traversal.target_boxes,
+                local_exps,
+            )
+        finally:
+            if acc_inplace:
+                wrangler._pde_accumulate_pot = None
+        del local_exps
         recorder.add("eval_locals", fut)
-        potentials = _add_obj_arrays(potentials, local_res, inplace=True)
+        if local_res is not potentials:
+            potentials = _add_obj_arrays(potentials, local_res, inplace=True)
+        del local_res
 
     result = (
         wrangler.reorder_potentials(potentials) if reorder_potentials else potentials
     )
+    if reorder_potentials:
+        del potentials
     result = wrangler.finalize_potentials(result)
     if timing_data is not None:
         timing_data.update(recorder.summarize())

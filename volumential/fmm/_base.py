@@ -13,7 +13,11 @@ import numpy as np
 
 from volumential.fmm.driver import ExpansionWranglerInterface
 from volumential.fmm.list4 import List4UpsamplingMixin
-from volumential.tables.list1 import build_grouped_orbit_matrices
+from volumential.tables.list1 import (
+    build_grouped_orbit_matrices,
+    build_grouped_orbit_metadata,
+    unpack_single_orbit_matrix,
+)
 from volumential.tables.mixed import (
     assemble_mixed_screened_tables_for_wrangler,
     validate_screened_mixed_tables,
@@ -192,6 +196,32 @@ class NearFieldPayloadCacheMixin:
             ),
         }
 
+        def _build_orbit_metadata():
+            cached_meta = payload.get("orbit_metadata")
+            if cached_meta is not None:
+                return cached_meta
+            meta = build_grouped_orbit_metadata(
+                table0, int(table_data_combined.shape[0]), base, shift
+            )
+            payload["orbit_metadata"] = meta
+            return meta
+
+        def _unpack_orbit_matrix(tlev: int, oid: int) -> np.ndarray:
+            cached_full = payload.get("grouped_orbit_matrices")
+            if cached_full is not None:
+                return cached_full.canonical_matrices[int(tlev), int(oid)]
+            meta = _build_orbit_metadata()
+            return unpack_single_orbit_matrix(
+                table_data_combined,
+                meta,
+                int(tlev),
+                int(oid),
+                reconstruction_info,
+                table_entry_ids,
+                table_entry_scales,
+                symmetry_maps_host,
+            )
+
         def _build_grouped_orbit_matrices():
             cached = payload.get("grouped_orbit_matrices")
             if cached is not None:
@@ -216,6 +246,8 @@ class NearFieldPayloadCacheMixin:
             "shift": shift,
             "table_data_shapes": table_data_shapes,
             "reconstruction_diagnostics": reconstruction_diagnostics,
+            "get_orbit_metadata": _build_orbit_metadata,
+            "unpack_orbit_matrix": _unpack_orbit_matrix,
             "get_grouped_orbit_matrices": _build_grouped_orbit_matrices,
         }
         self._nearfield_device_payload_cache[cache_key] = payload
@@ -327,6 +359,7 @@ class _FPNDWranglerBase(
         self._pde_conforming_engine: Any = None
         self._pde_defer_list1_decode = False
         self._pde_driver_pass_active = False
+        self._driver_skip_empty_stage_alloc = False
         if self.pde_conforming is not None:
             ok, reason = engine_cls.check_compatibility(self)
             if ok:
@@ -362,8 +395,12 @@ class _FPNDWranglerBase(
     ) -> Iterator[None]:
         """Manage transient PDE-conforming state across a single driver pass."""
         engine = self._pde_conforming_engine if self._pde_conforming_active() else None
+        self._driver_skip_empty_stage_alloc = True
         if engine is None:
-            yield
+            try:
+                yield
+            finally:
+                self._driver_skip_empty_stage_alloc = False
             return
 
         driver_pass_active = not direct_evaluation and not list1_only and n_fields == 1
@@ -374,6 +411,7 @@ class _FPNDWranglerBase(
         try:
             yield
         finally:
+            self._driver_skip_empty_stage_alloc = False
             self._pde_driver_pass_active = False
             self._pde_defer_list1_decode = False
             self._pde_canonical_src_weights = False

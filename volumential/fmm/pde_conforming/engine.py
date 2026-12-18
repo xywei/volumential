@@ -67,8 +67,11 @@ from volumential.fmm.pde_conforming.config import (
 from volumential.fmm.pde_conforming.kernels import (
     PDEList1CPUPlan,
     PDEList1GPUPlan,
+    PDEList1StreamPlan,
+    _choose_gpu_stream_tile_b,
     build_pde_list1_cpu_plan,
     build_pde_list1_gpu_plan,
+    build_pde_list1_stream_plan,
     run_box_disp_mass,
     run_compressed_list1_csr,
     run_direct_add_l2p,
@@ -76,6 +79,8 @@ from volumential.fmm.pde_conforming.kernels import (
     run_gather_scale_slice,
     run_octant_butterfly_scatter,
     run_parity_matvec,
+    run_streamed_list1,
+    run_verify_canonical_weights,
 )
 from volumential.kernels.symmetry import (
     CASE_ENCODING_BIAS_DEFAULT,
@@ -113,16 +118,28 @@ class _PDEConformingFallbackError(RuntimeError):
     compressed near field; the wrangler then runs the plain table path."""
 
 
+@dataclass(frozen=True)
+class _PDEList1Plan:
+    """Minimal List 1 CSR geometry retained on device by PDE-conforming engines."""
+
+    n_active_boxes: int
+    n_tboxes: int
+    n_pairs: int
+    csr_starts_dev: cla.Array | None
+    pair_sbox_dev: cla.Array | None
+
+
 @dataclass
 class _TargetKernelState:
     """Precomputed compressed List 1, local ``u_p``, and L2P operators for one target kernel."""
 
     parsed: _ParsedPDEKernel
-    plan: List1CanonicalCSRPlan
+    plan: _PDEList1Plan
     n_comp_cases: int
-    T_cases_T_dev: cla.Array
-    pair_cid_dev: cla.Array
-    pair_scale_dev: cla.Array
+    T_cases_T_dev: cla.Array | None
+    T_cases_T_host: np.ndarray | None
+    pair_cid_dev: cla.Array | None
+    pair_scale_dev: cla.Array | None
     disp_w_src_dev: cla.Array | None
     disp_source_factor_dev: cla.Array | None
     # Homogeneous (sigma == 0): single S_up_oct + per-box scale; Inhomogeneous: per active tgt level
@@ -132,6 +149,7 @@ class _TargetKernelState:
     l2p_by_lev: dict[int, dict[str, Any]]
     gpu_plan: PDEList1GPUPlan | None = None
     cpu_plan: PDEList1CPUPlan | None = None
+    stream_plan: PDEList1StreamPlan | None = None
 
 
 def _nearfield_payload_for_kernel(
@@ -410,7 +428,9 @@ class BasePDEConformingEngine:
             queue, device_tree, n_q
         ).get(queue)
 
-        per_knl_raw: list[tuple[list[Any], Any, Any, List1CanonicalCSRPlan, bool]] = []
+        per_knl_raw: list[
+            tuple[list[Any], Any, Callable[[int, int], np.ndarray], Any, List1CanonicalCSRPlan, bool]
+        ] = []
         for out_knl in target_kernels:
             tables = w.near_field_table[repr(out_knl)]
             tbl0 = tables[0]
@@ -442,10 +462,11 @@ class BasePDEConformingEngine:
                     "case_encoding_bias", CASE_ENCODING_BIAS_DEFAULT
                 )
             )
-            orbit_data = payload["get_grouped_orbit_matrices"]()
+            orbit_meta = payload["get_orbit_metadata"]()
+            unpack_orbit_matrix = payload["unpack_orbit_matrix"]
             plan = build_list1_loopy_plan(
                 queue=queue,
-                orbit_data=orbit_data,
+                orbit_data=orbit_meta,
                 box_centers=box_centers_host,
                 box_levels=box_levels_host,
                 box_target_starts=box_starts_tgt_host,
@@ -466,11 +487,18 @@ class BasePDEConformingEngine:
             if plan is None:
                 raise RuntimeError(f"{engine_name} requires fully populated q^d boxes")
             per_knl_raw.append(
-                (tables, orbit_data, policy, plan, policy.mode == "per_level_tables")
+                (
+                    tables,
+                    orbit_meta,
+                    unpack_orbit_matrix,
+                    policy,
+                    plan,
+                    policy.mode == "per_level_tables",
+                )
             )
 
         # Reference canonical GL geometry
-        tables0, _, _, plan0, _ = per_knl_raw[0]
+        tables0, _, _, _, plan0, _ = per_knl_raw[0]
         tbl0_ref = tables0[0]
         table_ext0 = float(tbl0_ref.source_box_extent)
         xi_1d, w_1d, _, C_gl_to_cheb_1d = _build_1d_gl_to_cheb(q)
@@ -563,15 +591,18 @@ class BasePDEConformingEngine:
         tgt_pos_by_lev_dev: dict[int, cla.Array] = {}
         tgt_act_by_lev_dev: dict[int, cla.Array] = {}
         tgt_gidx_by_lev_dev: dict[int, cla.Array] = {}
-        for lv in active_tgt_levels:
-            pos_lv = np.flatnonzero(tbox_levels == lv).astype(np.int32)
-            tgt_pos_by_lev_dev[lv] = cla.to_device(queue, np.ascontiguousarray(pos_lv))
-            tgt_act_by_lev_dev[lv] = cla.to_device(
-                queue, np.ascontiguousarray(tbox_active_idx[pos_lv], dtype=np.int32)
-            )
-            tgt_gidx_by_lev_dev[lv] = cla.to_device(
-                queue, np.ascontiguousarray(tgt_gidx_c[pos_lv], dtype=np.int32)
-            )
+        if not is_homogeneous:
+            for lv in active_tgt_levels:
+                pos_lv = np.flatnonzero(tbox_levels == lv).astype(np.int32)
+                tgt_pos_by_lev_dev[lv] = cla.to_device(
+                    queue, np.ascontiguousarray(pos_lv)
+                )
+                tgt_act_by_lev_dev[lv] = cla.to_device(
+                    queue, np.ascontiguousarray(tbox_active_idx[pos_lv], dtype=np.int32)
+                )
+                tgt_gidx_by_lev_dev[lv] = cla.to_device(
+                    queue, np.ascontiguousarray(tgt_gidx_c[pos_lv], dtype=np.int32)
+                )
 
         oct_meta = _build_octant_butterfly_meta(queue, dim, q, self.dtype)
 
@@ -743,9 +774,15 @@ class BasePDEConformingEngine:
         # Precompute compressed List 1 and S_up operators for EVERY target kernel
         target_states: list[_TargetKernelState] = []
         total_table_bytes = 0
-        for pk, (tables, orbit_data, _policy, plan, _is_per_lev) in zip(
-            parsed_tgts, per_knl_raw, strict=True
-        ):
+        total_table_device_bytes = 0
+        for pk, (
+            tables,
+            orbit_meta,
+            unpack_orbit_matrix,
+            _policy,
+            plan,
+            _is_per_lev,
+        ) in zip(parsed_tgts, per_knl_raw, strict=True):
             tbl0 = tables[0]
             tbl_ext0 = float(tbl0.source_box_extent)
             d_alpha = pk.total_deriv_alpha
@@ -791,7 +828,7 @@ class BasePDEConformingEngine:
             pair_mat_host = plan.pair_mat_id_dev.get(queue=queue)
             pair_scale_host = plan.pair_scale_dev.get(queue=queue)
             csr_starts_host = plan.csr_starts_dev.get(queue=queue)
-            n_orbits = int(orbit_data.canonical_matrices.shape[1])
+            n_orbits = int(orbit_meta.n_orbits)
 
             if plan.n_pairs > 0:
                 pair_tlev = (pair_mat_host[: plan.n_pairs] // n_orbits).astype(
@@ -834,41 +871,67 @@ class BasePDEConformingEngine:
                 unique_keys = [(0, active_tgt_levels[0] if active_tgt_levels else 0, 0)]
                 pair_comp_cid = np.zeros(0, dtype=np.int32)
 
+            # Orbit-by-orbit projection directly into preallocated T_cases_T_host
+            # (n_comp_cases, n_src, n_tgt_H): only ONE (n_q, n_q) canonical orbit
+            # matrix is ever materialized at a time, with zero M_tbl/M_c/T_cases copies.
             n_comp_cases = len(unique_keys)
-            T_cases = np.empty((n_comp_cases, n_tgt_H, n_src), dtype=self.dtype)
+            T_cases_T_host = np.empty(
+                (n_comp_cases, n_src, n_tgt_H), dtype=self.dtype
+            )
             self_cids = {
                 cid
                 for cid, cv in enumerate(tbl0.interaction_case_vecs)
                 if all(int(v) == 0 for v in cv)
             }
+            keys_by_orbit: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
             for idx_k, (tlev, tgt_lv, cid) in enumerate(unique_keys):
-                oid = int(orbit_data.case_to_orbit[cid])
-                fwd = orbit_data.case_fwd_perm[cid]
-                Mc = orbit_data.canonical_matrices[tlev, oid]
-                M_tbl = Mc[np.ix_(fwd, fwd)].T
-                M_c = M_tbl[np.ix_(c_to_tbl, c_to_tbl)]
-                M_on_src = M_c @ V_src
-                if cid in self_cids:
-                    tbl_lev_ext = float(tables[tlev].source_box_extent)
-                    S_act_use = (
-                        S_up_unit_by_alpha[d_alpha][0]
-                        if is_homogeneous
-                        else S_up_lev_by_alpha[(tgt_lv, d_alpha)][0]
-                    )
-                    self_sign = float(orbit_data.case_sign[cid])
-                    M_on_src = (
-                        M_on_src
-                        - (self_sign * d_sgn * (tbl_lev_ext**up_pow)) * S_act_use
-                    )
-                P_H_use = P_H_base_unit if is_homogeneous else P_H_base_by_lev[tgt_lv]
-                assert P_H_use is not None
-                T_cases[idx_k] = (inv_scale_factor * (P_H_use @ M_on_src)).astype(
-                    self.dtype, copy=False
-                )
+                oid = int(orbit_meta.case_to_orbit[cid])
+                keys_by_orbit.setdefault((tlev, oid), []).append((idx_k, tgt_lv, cid))
 
-            T_cases_T_host = np.ascontiguousarray(np.transpose(T_cases, (0, 2, 1)))
-            T_cases_T_dev = cla.to_device(queue, T_cases_T_host)
-            total_table_bytes += int(T_cases_T_dev.nbytes)
+            self_proj_cache: dict[int, np.ndarray] = {}
+            ar_nq = np.arange(n_q, dtype=np.int64)
+            for (tlev, oid), orbit_items in keys_by_orbit.items():
+                Mc = unpack_orbit_matrix(tlev, oid)
+                for idx_k, tgt_lv, cid in orbit_items:
+                    fwd = orbit_meta.case_fwd_perm[cid]
+                    perm = fwd[c_to_tbl]
+                    inv_perm = np.empty(n_q, dtype=np.int64)
+                    inv_perm[perm] = ar_nq
+                    P_H_use = (
+                        P_H_base_unit if is_homogeneous else P_H_base_by_lev[tgt_lv]
+                    )
+                    assert P_H_use is not None
+                    V_perm = V_src[inv_perm, :]
+                    P_perm_T = P_H_use[:, inv_perm].T
+                    if n_tgt_H <= n_src:
+                        R_T = V_perm.T @ (Mc @ P_perm_T)
+                    else:
+                        R_T = (V_perm.T @ Mc) @ P_perm_T
+                    if cid in self_cids:
+                        tbl_lev_ext = float(tables[tlev].source_box_extent)
+                        self_proj_T = self_proj_cache.get(tgt_lv)
+                        if self_proj_T is None:
+                            S_act_use = (
+                                S_up_unit_by_alpha[d_alpha][0]
+                                if is_homogeneous
+                                else S_up_lev_by_alpha[(tgt_lv, d_alpha)][0]
+                            )
+                            self_proj_T = np.ascontiguousarray((P_H_use @ S_act_use).T)
+                            self_proj_cache[tgt_lv] = self_proj_T
+                        self_sign = float(orbit_meta.case_sign[cid])
+                        R_T = (
+                            R_T
+                            - (self_sign * d_sgn * (tbl_lev_ext**up_pow))
+                            * self_proj_T
+                        )
+                    T_cases_T_host[idx_k] = (inv_scale_factor * R_T).astype(
+                        self.dtype, copy=False
+                    )
+                del Mc
+
+            table_bytes_k = int(T_cases_T_host.nbytes)
+            total_table_bytes += table_bytes_k
+            use_stream = table_bytes_k > int(cfg.list1_stream_threshold_bytes)
 
             # 2D Laplace rank-1 log displacement (only for undifferentiated 2D Laplace)
             disp_w_src_dev: cla.Array | None = None
@@ -901,48 +964,93 @@ class BasePDEConformingEngine:
             tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
             gpu_plan: PDEList1GPUPlan | None = None
             cpu_plan: PDEList1CPUPlan | None = None
-            if tf_kind == "gpu":
+            stream_plan: PDEList1StreamPlan | None = None
+            T_cases_T_dev: cla.Array | None = None
+            T_cases_T_keep: np.ndarray | None = None
+            pair_cid_dev: cla.Array | None = None
+            pair_scale_dev: cla.Array | None = None
+
+            if use_stream:
+                T_cases_T_keep = T_cases_T_host
+                stream_tile_b = (
+                    _choose_gpu_stream_tile_b(queue, n_tgt_H, self.dtype)
+                    if tf_kind == "gpu"
+                    else 1
+                )
                 pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
-                if n_src <= 144 and n_tgt_H <= 64:
-                    gpu_plan = build_pde_list1_gpu_plan(
-                        queue,
-                        csr_starts_host,
-                        pair_sbox_host,
-                        pair_comp_cid,
-                        pair_scale_cast,
-                    )
-                else:
-                    max_wg = int(getattr(queue.device, "max_work_group_size", 64))
-                    if max_wg >= 512 and n_tgt_H >= 128:
-                        gpu_tile_b = 12 if self.dtype.kind == "c" else 24
+                stream_plan = build_pde_list1_stream_plan(
+                    queue,
+                    csr_starts_host,
+                    pair_sbox_host,
+                    pair_comp_cid,
+                    pair_scale_cast,
+                    tile_b=stream_tile_b,
+                )
+                compact_plan = _PDEList1Plan(
+                    n_active_boxes=plan.n_active_boxes,
+                    n_tboxes=plan.n_tboxes,
+                    n_pairs=plan.n_pairs,
+                    csr_starts_dev=(
+                        plan.csr_starts_dev if disp_w_src_dev is not None else None
+                    ),
+                    pair_sbox_dev=(
+                        plan.pair_sbox_dev if disp_w_src_dev is not None else None
+                    ),
+                )
+            else:
+                T_cases_T_dev = cla.to_device(queue, T_cases_T_host)
+                total_table_device_bytes += int(T_cases_T_dev.nbytes)
+                del T_cases_T_host
+                if tf_kind == "gpu":
+                    pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
+                    if n_src <= 144 and n_tgt_H <= 64:
+                        gpu_plan = build_pde_list1_gpu_plan(
+                            queue,
+                            csr_starts_host,
+                            pair_sbox_host,
+                            pair_comp_cid,
+                            pair_scale_cast,
+                        )
                     else:
-                        gpu_tile_b = 4 if self.dtype.kind == "c" else 8
+                        gpu_tile_b = _choose_gpu_stream_tile_b(
+                            queue, n_tgt_H, self.dtype
+                        )
+                        cpu_plan = build_pde_list1_cpu_plan(
+                            queue,
+                            csr_starts_host,
+                            pair_sbox_host,
+                            pair_comp_cid,
+                            pair_scale_cast,
+                            tile_b=gpu_tile_b,
+                        )
+                elif n_tgt_H >= 64:
+                    pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
                     cpu_plan = build_pde_list1_cpu_plan(
                         queue,
                         csr_starts_host,
                         pair_sbox_host,
                         pair_comp_cid,
                         pair_scale_cast,
-                        tile_b=gpu_tile_b,
                     )
-            elif n_tgt_H >= 64:
-                pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
-                cpu_plan = build_pde_list1_cpu_plan(
-                    queue,
-                    csr_starts_host,
-                    pair_sbox_host,
-                    pair_comp_cid,
-                    pair_scale_cast,
+                pair_cid_dev = cla.to_device(queue, pair_comp_cid)
+                pair_scale_dev = cla.to_device(queue, pair_scale_cast)
+                compact_plan = _PDEList1Plan(
+                    n_active_boxes=plan.n_active_boxes,
+                    n_tboxes=plan.n_tboxes,
+                    n_pairs=plan.n_pairs,
+                    csr_starts_dev=plan.csr_starts_dev,
+                    pair_sbox_dev=plan.pair_sbox_dev,
                 )
 
             target_states.append(
                 _TargetKernelState(
                     parsed=pk,
-                    plan=plan,
+                    plan=compact_plan,
                     n_comp_cases=n_comp_cases,
                     T_cases_T_dev=T_cases_T_dev,
-                    pair_cid_dev=cla.to_device(queue, pair_comp_cid),
-                    pair_scale_dev=cla.to_device(queue, pair_scale_cast),
+                    T_cases_T_host=T_cases_T_keep,
+                    pair_cid_dev=pair_cid_dev,
+                    pair_scale_dev=pair_scale_dev,
                     disp_w_src_dev=disp_w_src_dev,
                     disp_source_factor_dev=disp_source_factor_dev,
                     S_up_oct_unit=S_up_oct_unit,
@@ -951,9 +1059,11 @@ class BasePDEConformingEngine:
                     l2p_by_lev={},
                     gpu_plan=gpu_plan,
                     cpu_plan=cpu_plan,
+                    stream_plan=stream_plan,
                 )
             )
 
+        compact_plan0 = target_states[0].plan
         self.dim = dim
         self.q = q
         self.n_q = n_q
@@ -965,8 +1075,12 @@ class BasePDEConformingEngine:
         self.pde_kind = ref0.pde_kind
         self.n_target_kernels = len(target_states)
         self.n_comp_cases = target_states[0].n_comp_cases
-        self.plan = plan0
+        self.plan = compact_plan0
         self.table_bytes = total_table_bytes
+        self.table_device_bytes = total_table_device_bytes
+        self.uses_streamed_list1 = any(
+            st.stream_plan is not None for st in target_states
+        )
         self._target_states = target_states
         self._parsed_tgts = parsed_tgts
         self._active_src_levels = active_src_levels
@@ -975,22 +1089,34 @@ class BasePDEConformingEngine:
         self._box_to_active = box_to_active
         self._box_to_tgt_pos = box_to_tgt_pos
         self._tbox_active_dev = cla.to_device(queue, tbox_active_idx)
-        max_range = max(plan0.n_tboxes, plan0.n_active_boxes, 1)
+        max_range = max(compact_plan0.n_tboxes, compact_plan0.n_active_boxes, 1)
         self._box_range_dev = cla.to_device(
             queue, np.arange(max_range, dtype=np.int32)
         )
         self._box_range_slices: dict[int, cla.Array] = {
-            plan0.n_tboxes: self._box_range_dev[: plan0.n_tboxes],
-            plan0.n_active_boxes: self._box_range_dev[: plan0.n_active_boxes],
+            compact_plan0.n_tboxes: self._box_range_dev[: compact_plan0.n_tboxes],
+            compact_plan0.n_active_boxes: self._box_range_dev[
+                : compact_plan0.n_active_boxes
+            ],
         }
         self._tgt_pos_by_lev_dev = tgt_pos_by_lev_dev
         self._tgt_act_by_lev_dev = tgt_act_by_lev_dev
         self._tgt_gidx_by_lev_dev = tgt_gidx_by_lev_dev
         self._tgt_gidx_c_host = tgt_gidx_c
         self._box_gidx_c_dev = cla.to_device(queue, box_gidx_c)
-        self._tgt_gidx_c_dev = cla.to_device(queue, tgt_gidx_c)
+        self._tgt_gidx_c_dev = (
+            self._box_gidx_c_dev
+            if np.array_equal(tgt_gidx_c, box_gidx_c)
+            else cla.to_device(queue, tgt_gidx_c)
+        )
         self._c1d_dev = tuple(
             [cla.to_device(queue, C_gl_to_cheb_1d.astype(self.dtype))] * dim
+        )
+        C_gl_to_cheb_weighted_1d = np.ascontiguousarray(
+            C_gl_to_cheb_1d / w_1d[None, :], dtype=self.dtype
+        )
+        self._c1d_weighted_dev = tuple(
+            [cla.to_device(queue, C_gl_to_cheb_weighted_1d)] * dim
         )
         self._mode_flat_idx_dev = cla.to_device(queue, mode_flat_idx)
         self._p_act_parity = (
@@ -1001,22 +1127,33 @@ class BasePDEConformingEngine:
         self._V_H_oct_unit_dev = V_H_oct_unit_dev
         self._V_H_oct_by_lev_dev = V_H_oct_by_lev_dev
 
-        # Tree-order inverse canonical GL weights for recovering bare f from src_weights
-        inv_w_tree = np.zeros(int(nsources), dtype=self.dtype)
+        # Compact per-box inverse volumes & 1D inverse GL weights (O(n_boxes + n_q),
+        # eliminating 16-32 B/DOF persistent O(N) _inv_w_tree_dev/_active_src_mask_dev).
+        act_inv_vol = np.zeros(compact_plan0.n_active_boxes, dtype=np.float64)
         if active_bids.size > 0:
             ai_arr = box_to_active[active_bids]
             b_l_arr = float(root_extent) * (
                 0.5 ** box_levels_host[active_bids].astype(np.float64)
             )
-            inv_w_box = (
-                (1.0 / (b_l_arr**dim))[:, None] * (1.0 / w_c_unit)[None, :]
-            ).astype(self.dtype, copy=False)
-            inv_w_tree[box_gidx_c[ai_arr]] = inv_w_box
-        self._inv_w_tree_host = inv_w_tree
-        self._inv_w_tree_dev = cla.to_device(queue, inv_w_tree)
-        self._active_src_mask_dev = cla.to_device(
-            queue, (inv_w_tree != 0).astype(self.dtype)
+            act_inv_vol[ai_arr] = 1.0 / (b_l_arr**dim)
+        self._act_inv_vol_f64_dev = cla.to_device(
+            queue, np.ascontiguousarray(act_inv_vol, dtype=np.float64)
         )
+        self._act_inv_vol_dev = (
+            self._act_inv_vol_f64_dev
+            if self.dtype == np.float64
+            else cla.to_device(
+                queue, np.ascontiguousarray(act_inv_vol, dtype=self.dtype)
+            )
+        )
+        self._inv_w_unit_f64_dev = cla.to_device(
+            queue, np.ascontiguousarray(1.0 / w_c_unit, dtype=np.float64)
+        )
+        self._nsources = int(nsources)
+        self._act_inv_vol_host = act_inv_vol
+        self._w_c_unit_host = w_c_unit
+        self._box_gidx_c_host = box_gidx_c
+        self._inv_w_tree_host_cache: np.ndarray | None = None
 
         return {
             "pts_c_unit": pts_c_unit,
@@ -1028,6 +1165,20 @@ class BasePDEConformingEngine:
             "V_H_base_by_lev": V_H_base_by_lev,
             "P_H_base_by_lev": P_H_base_by_lev,
         }
+
+    @property
+    def _inv_w_tree_host(self) -> np.ndarray:
+        """Lazily materialized host inverse canonical GL weights (for FMMLib host checks)."""
+        if self._inv_w_tree_host_cache is None:
+            inv_w_tree = np.zeros(self._nsources, dtype=self.dtype)
+            if self._act_inv_vol_host.size > 0:
+                inv_w_box = (
+                    self._act_inv_vol_host[:, None]
+                    * (1.0 / self._w_c_unit_host)[None, :]
+                ).astype(self.dtype, copy=False)
+                inv_w_tree[self._box_gidx_c_host] = inv_w_box
+            self._inv_w_tree_host_cache = inv_w_tree
+        return self._inv_w_tree_host_cache
 
     def _encode_src_modes(
         self, values_tree_dev: cla.Array, *, is_weighted: bool
@@ -1043,7 +1194,7 @@ class BasePDEConformingEngine:
             queue,
             values_tree_dev.reshape(1, int(values_tree_dev.size)),
             self._box_gidx_c_dev,
-            weights_dev=(self._inv_w_tree_dev if is_weighted else None),
+            weights_dev=None,
             transform=tf,
             allocator=alloc,
         )
@@ -1051,7 +1202,7 @@ class BasePDEConformingEngine:
         cheb_nd, evt = tensor_contract_nd(
             queue,
             f_nd,
-            self._c1d_dev,
+            self._c1d_weighted_dev if is_weighted else self._c1d_dev,
             transform=tf,
             wait_for=[evt],
             allocator=alloc,
@@ -1066,6 +1217,7 @@ class BasePDEConformingEngine:
             cheb_nd.reshape(n_act, self.n_q),
             self._mode_flat_idx_dev,
             src_raw,
+            box_scale_dev=(self._act_inv_vol_dev if is_weighted else None),
             transform=tf,
             wait_for=[evt],
         )
@@ -1157,7 +1309,8 @@ class BasePDEConformingEngine:
         *,
         accumulate: bool,
         extra_tail_by_lev: dict[
-            int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array]
+            int,
+            tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None],
         ]
         | None,
         wait_for: list[cl.Event],
@@ -1336,25 +1489,53 @@ class BasePDEConformingEngine:
                 wait_for=[evt],
             )
 
-        u_H = cla.empty(
-            queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
-        )
-        evt = run_compressed_list1_csr(
-            queue,
-            src_act_dev,
-            st.T_cases_T_dev,
-            plan.csr_starts_dev,
-            plan.pair_sbox_dev,
-            st.pair_cid_dev,
-            st.pair_scale_dev,
-            u_H,
-            n_pairs=plan.n_pairs,
-            box_disp_mass_dev=box_disp_mass,
-            gpu_plan=st.gpu_plan,
-            cpu_plan=st.cpu_plan,
-            transform=tf,
-            wait_for=[evt],
-        )
+        if st.stream_plan is not None:
+            assert st.T_cases_T_host is not None
+            u_H_full = cla.empty(
+                queue,
+                (plan.n_tboxes + st.stream_plan.pad_rows, self.n_tgt_H),
+                dtype=self.dtype,
+                allocator=alloc,
+            )
+            evt = run_streamed_list1(
+                queue,
+                src_act_dev,
+                st.T_cases_T_host,
+                st.stream_plan,
+                u_H_full,
+                box_disp_mass_dev=box_disp_mass,
+                csr_starts_dev=plan.csr_starts_dev,
+                pair_sbox_dev=plan.pair_sbox_dev,
+                n_pairs=plan.n_pairs,
+                transform=tf,
+                wait_for=[evt],
+            )
+            u_H = u_H_full[: plan.n_tboxes]
+        else:
+            assert st.T_cases_T_dev is not None
+            assert plan.csr_starts_dev is not None
+            assert plan.pair_sbox_dev is not None
+            assert st.pair_cid_dev is not None
+            assert st.pair_scale_dev is not None
+            u_H = cla.empty(
+                queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
+            )
+            evt = run_compressed_list1_csr(
+                queue,
+                src_act_dev,
+                st.T_cases_T_dev,
+                plan.csr_starts_dev,
+                plan.pair_sbox_dev,
+                st.pair_cid_dev,
+                st.pair_scale_dev,
+                u_H,
+                n_pairs=plan.n_pairs,
+                box_disp_mass_dev=box_disp_mass,
+                gpu_plan=st.gpu_plan,
+                cpu_plan=st.cpu_plan,
+                transform=tf,
+                wait_for=[evt],
+            )
         if box_disp_mass is not None:
             del box_disp_mass
 
@@ -1373,10 +1554,11 @@ class BasePDEConformingEngine:
         return None, evt
 
     def clear_transient_state(self) -> None:
-        """Drop any cached per-pass buffers (safe to call in ``finally`` blocks)."""
+        """Drop any cached per-pass buffers and release held pool VRAM."""
         self._pending_h_accum = None
         self._cached_src_raw = None
         self._cached_src_act = None
+        self._mem_pool.free_held()
 
 
 class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
@@ -1973,7 +2155,9 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         self._p2m_level_cache: dict[
             tuple[int, int], tuple[cla.Array, cla.Array, cla.Array | None]
         ] = {}
-        self._l2p_box_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array]] = {}
+        self._l2p_box_cache: dict[
+            int, tuple[cla.Array, cla.Array, cla.Array | None]
+        ] = {}
         self._setup_done = True
 
     def form_multipoles(
@@ -2102,16 +2286,16 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             and not getattr(w, "_pde_canonical_src_weights", False)
         ):
             assert self._cached_src_w0_dev is not None
-            f_p2m_dev = self._cached_src_w0_dev * self._inv_w_tree_dev
-            f_masked_dev = f_dev * self._active_src_mask_dev
-            diff_dev = abs(f_p2m_dev - f_masked_dev)
-            del f_p2m_dev
-            diff_max = float(cla.max(diff_dev, queue=queue).get())
-            del diff_dev
-            ref_dev = abs(f_masked_dev)
-            del f_masked_dev
-            ref_max = float(cla.max(ref_dev, queue=queue).get())
-            del ref_dev
+            diff_max, ref_max = run_verify_canonical_weights(
+                queue,
+                self._cached_src_w0_dev,
+                f_dev,
+                self._box_gidx_c_dev,
+                self._inv_w_unit_f64_dev,
+                self._act_inv_vol_f64_dev,
+                transform=self.config.transform,
+                allocator=self._mem_pool,
+            )
             can_reuse_cached = diff_max <= (1e-12 * max(ref_max, 1.0) + 1e-13)
 
         if can_reuse_cached:
@@ -2153,6 +2337,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         if src_raw_dev is not src_act_dev:
             del src_raw_dev
         del src_act_dev
+        self._mem_pool.free_held()
 
         self._pending_h_accum = pending_list if defer_decode else None
         return pot, w._stage_timing(timing_start)
@@ -2162,8 +2347,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         level_start_target_box_nrs,
         target_boxes,
         local_exps,
+        *,
+        out_pot: Any = None,
     ):
-        """Fuse Sumpy local expansions into :math:`\\mathcal{H}_p` and decode once."""
+        """Fuse Sumpy local expansions into :math:`\\mathcal{H}_p` and decode once.
+
+        When *out_pot* is provided, accumulates decoded potentials directly into
+        *out_pot* in place, avoiding a duplicate ``O(N)`` output buffer.
+        """
         self._ensure_setup()
         w = self.wrangler
         timing_start = w._start_stage_timing()
@@ -2180,7 +2371,9 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         tboxes_host = self._l2p_tgt_boxes_host
         assert tboxes_host is not None
 
-        lev_views: list[tuple[int, cla.Array, cla.Array, cla.Array, cla.Array]] = []
+        lev_views: list[
+            tuple[int, cla.Array, cla.Array, cla.Array, cla.Array | None]
+        ] = []
         for lev in range(w.tree.nlevels):
             start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
             if start == stop:
@@ -2193,13 +2386,16 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 lev_tboxes = lev_tboxes[valid]
                 tgt_pos = tgt_pos[valid]
                 loc_ids = (lev_tboxes - int(tgt_lev_start_ibox)).astype(np.int32)
-                tgt_gidx_lv = np.ascontiguousarray(
-                    self._tgt_gidx_c_host[tgt_pos], dtype=np.int32
-                )
+                tgt_gidx_lv_dev: cla.Array | None = None
+                if not self.is_homogeneous:
+                    tgt_gidx_lv = np.ascontiguousarray(
+                        self._tgt_gidx_c_host[tgt_pos], dtype=np.int32
+                    )
+                    tgt_gidx_lv_dev = cla.to_device(queue, tgt_gidx_lv)
                 self._l2p_box_cache[lev] = (
                     cla.to_device(queue, np.ascontiguousarray(tgt_pos)),
                     cla.to_device(queue, np.ascontiguousarray(loc_ids)),
-                    cla.to_device(queue, tgt_gidx_lv),
+                    tgt_gidx_lv_dev,
                 )
             tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev = self._l2p_box_cache[lev]
             if int(tgt_pos_dev.size) > 0:
@@ -2209,7 +2405,8 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
         pending_in = self._pending_h_accum
         self._pending_h_accum = None
-        pot = w.output_zeros()
+        accumulate_pot = out_pot is not None
+        pot = out_pot if accumulate_pot else w.output_zeros()
 
         for k_idx, st in enumerate(self._target_states):
             if pending_in is not None:
@@ -2225,7 +2422,8 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
 
             extra_tail_by_lev: dict[
-                int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array]
+                int,
+                tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None],
             ] = {}
             for lev, loc_view, tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev in lev_views:
                 info = st.l2p_by_lev[lev]
@@ -2297,17 +2495,22 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                         tgt_gidx_lv_dev,
                     )
 
+            decode_wait = [evt]
+            if accumulate_pot:
+                decode_wait.extend(getattr(pot[k_idx], "events", ()))
             evt = self._decode_u_H_to_pot(
                 u_H,
                 pot[k_idx],
-                accumulate=False,
+                accumulate=accumulate_pot,
                 extra_tail_by_lev=extra_tail_by_lev or None,
-                wait_for=[evt],
+                wait_for=decode_wait,
             )
             del u_H
             extra_tail_by_lev.clear()
             pot[k_idx].add_event(evt)
 
+        del pending_in
+        self._mem_pool.free_held()
         return pot, w._stage_timing(timing_start)
 
 
@@ -2647,7 +2850,9 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self._P_H_base_by_lev = common["P_H_base_by_lev"]
         self._p2m_by_lev: dict[int, tuple[_ParitySparseMatrixDev, cla.Array | None]] = {}
         self._p2m_level_cache: dict[int, tuple[cla.Array, np.ndarray]] = {}
-        self._l2p_box_cache: dict[int, tuple[cla.Array, np.ndarray, cla.Array]] = {}
+        self._l2p_box_cache: dict[
+            int, tuple[cla.Array, np.ndarray, cla.Array | None]
+        ] = {}
         self._setup_done = True
 
     def _ensure_p2m_setup(self) -> None:
@@ -3158,7 +3363,9 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         level_starts = np.asarray(level_start_target_box_nrs)
         tboxes_host = np.asarray(target_boxes)
 
-        lev_uploads: list[tuple[int, cla.Array, cla.Array, cla.Array]] = []
+        lev_uploads: list[
+            tuple[int, cla.Array, cla.Array, cla.Array | None]
+        ] = []
         for lev in range(w.tree.nlevels):
             start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
             if start == stop:
@@ -3171,13 +3378,16 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 lev_tboxes = lev_tboxes[valid]
                 tgt_pos = tgt_pos[valid]
                 loc_ids = (lev_tboxes - int(tgt_lev_start_ibox)).astype(np.int32)
-                tgt_gidx_lv = np.ascontiguousarray(
-                    self._tgt_gidx_c_host[tgt_pos], dtype=np.int32
-                )
+                tgt_gidx_lv_dev: cla.Array | None = None
+                if not self.is_homogeneous:
+                    tgt_gidx_lv = np.ascontiguousarray(
+                        self._tgt_gidx_c_host[tgt_pos], dtype=np.int32
+                    )
+                    tgt_gidx_lv_dev = cla.to_device(queue, tgt_gidx_lv)
                 self._l2p_box_cache[lev] = (
                     cla.to_device(queue, np.ascontiguousarray(tgt_pos)),
                     loc_ids,
-                    cla.to_device(queue, tgt_gidx_lv),
+                    tgt_gidx_lv_dev,
                 )
             tgt_pos_dev, loc_ids_host, tgt_gidx_lv_dev = self._l2p_box_cache[lev]
             n_lv = int(loc_ids_host.size)
@@ -3208,7 +3418,8 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
 
             extra_tail_by_lev: dict[
-                int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array]
+                int,
+                tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None],
             ] = {}
             keep_alive: list[cla.Array] = []
 

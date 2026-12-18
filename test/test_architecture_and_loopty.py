@@ -858,7 +858,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         checked,
     )
 
-    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (16 kernels)
+    # 5. Layer 4A: volumential.fmm.pde_conforming.kernels (20 kernels)
     _assert_all_obligations_decided(
         oracle,
         pde_kernels.pde_compressed_list1_cpu_tiled.specialize(tile_b=4),
@@ -878,6 +878,35 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         checked,
         base_name=pde_kernels.pde_compressed_list1_gpu_tiled.term.name,
     )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_stream_case_list1_tiled.specialize(tile_b=8),
+        [
+            pde_kernels.pde_stream_case_list1_tiled_schedule(8, 64),
+            pde_kernels.pde_stream_case_list1_tiled_schedule(4, 32),
+            pde_kernels.pde_stream_case_list1_tiled_schedule(24, 128),
+            pde_kernels.pde_stream_case_list1_tiled_schedule(12, 128),
+        ],
+        checked,
+        base_name=pde_kernels.pde_stream_case_list1_tiled.term.name,
+    )
+    for is_complex, dt in ((False, np.float64), (True, np.complex128)):
+        _assert_all_obligations_decided(
+            oracle,
+            pde_kernels.pde_verify_canonical_weights.specialize(
+                n_lanes=64, is_complex=is_complex, T_val=dt
+            ),
+            [
+                pde_kernels.pde_verify_canonical_weights_schedule(
+                    "cpu", is_complex=is_complex
+                ).specialize(T_val=dt),
+                pde_kernels.pde_verify_canonical_weights_schedule(
+                    "gpu", 64, is_complex=is_complex
+                ).specialize(T_val=dt),
+            ],
+            checked,
+            base_name=pde_kernels.pde_verify_canonical_weights.term.name,
+        )
     _assert_all_obligations_decided(
         oracle,
         pde_kernels.pde_compressed_list1_local_gpu,
@@ -917,12 +946,24 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     for kern, sched_fn in (
         (pde_kernels.pde_extract_modes, pde_kernels.pde_extract_modes_schedule),
         (
+            pde_kernels.pde_extract_modes_box_scale,
+            pde_kernels.pde_extract_modes_box_scale_schedule,
+        ),
+        (
             pde_kernels.pde_parity_matvec_box_scale,
             pde_kernels.pde_parity_matvec_box_scale_schedule,
         ),
         (
             pde_kernels.pde_compressed_list1_csr,
             pde_kernels.pde_compressed_list1_csr_schedule,
+        ),
+        (
+            pde_kernels.pde_stream_case_list1,
+            pde_kernels.pde_stream_case_list1_schedule,
+        ),
+        (
+            pde_kernels.pde_zero_2d,
+            pde_kernels.pde_zero_2d_schedule,
         ),
         (pde_kernels.pde_direct_add_l2p, pde_kernels.pde_direct_add_l2p_schedule),
         (
@@ -1375,6 +1416,115 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
         max_barriers=0,
         allow_warnings=False,
     )
+
+    # 5b. PDE-conforming streamed List-1 GPU register-tiled (8/24-box f64 &
+    #     4/12-box c128) & flat fallback + canonical weight check: 0 warnings.
+    for tile_b, wg_sz, max_priv, min_occ, dtype, hints in (
+        (
+            8,
+            64,
+            128,
+            40.0,
+            np.float64,
+            {
+                "n_g": 128,
+                "n_src": 1000,
+                "n_tgt": 784,
+                "n_tboxes": 1024,
+                "n_active_boxes": 1024,
+            },
+        ),
+        (
+            24,
+            128,
+            256,
+            25.0,
+            np.float64,
+            {
+                "n_g": 128,
+                "n_src": 1000,
+                "n_tgt": 784,
+                "n_tboxes": 3072,
+                "n_active_boxes": 3072,
+            },
+        ),
+        (
+            4,
+            64,
+            128,
+            40.0,
+            np.complex128,
+            {
+                "n_g": 128,
+                "n_src": 448,
+                "n_tgt": 400,
+                "n_tboxes": 1024,
+                "n_active_boxes": 1024,
+            },
+        ),
+        (
+            12,
+            128,
+            256,
+            25.0,
+            np.complex128,
+            {
+                "n_g": 128,
+                "n_src": 1000,
+                "n_tgt": 784,
+                "n_tboxes": 2048,
+                "n_active_boxes": 2048,
+            },
+        ),
+    ):
+        assert_perf_budget(
+            pde_kernels.pde_stream_case_list1_tiled_schedule(
+                tile_b, wg_sz, val_dtype=dtype
+            ),
+            device="generic_gpu",
+            shape_hints=hints,
+            max_local_bytes=0,
+            max_private_bytes=max_priv,
+            min_occupancy_pct=min_occ,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=0,
+            allow_warnings=False,
+        )
+    assert_perf_budget(
+        pde_kernels.pde_stream_case_list1_schedule("gpu", 64, 1).specialize(
+            {"T_val": np.float64}
+        ),
+        device="generic_gpu",
+        shape_hints={"n_b": 1024, "n_src": 1000, "n_tgt": 784, "n_tboxes": 1024},
+        max_local_bytes=0,
+        max_private_bytes=64,
+        min_occupancy_pct=75.0,
+        max_strided_reads=0,
+        max_strided_writes=0,
+        max_barriers=0,
+        allow_warnings=False,
+    )
+    for is_complex, dt in ((False, np.float64), (True, np.complex128)):
+        assert_perf_budget(
+            pde_kernels.pde_verify_canonical_weights_schedule(
+                "gpu", 64, is_complex=is_complex
+            ).specialize({"T_val": dt}),
+            device="generic_gpu",
+            shape_hints={
+                "n_active_boxes": 512,
+                "n_q": 512,
+                "n_pts": 262144,
+                "n_lanes": 64,
+            },
+            max_local_bytes=0,
+            max_private_bytes=64,
+            min_occupancy_pct=75.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=0,
+            allow_warnings=False,
+        )
 
     # 6. Cooperative __local-staged last-axis contraction GPU kernel (DMK s4/s6):
     #    100% occupancy, single barrier, zero strided accesses, zero warnings.

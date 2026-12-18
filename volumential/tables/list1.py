@@ -467,6 +467,25 @@ def list1_canon_local_gpu_schedule(
 
 
 @dataclass(frozen=True)
+class GroupedOrbitMetadata:
+    """Lightweight canonical-orbit metadata without materialized ``(n_q, n_q)`` matrices."""
+
+    case_to_orbit: np.ndarray  # (n_cases,) int32
+    case_fwd_perm: np.ndarray  # (n_cases, n_q) int32
+    case_inv_perm: np.ndarray  # (n_cases, n_q) int32
+    case_sign: np.ndarray  # (n_cases,) int8
+    canon_cases: np.ndarray  # (n_orbits,) int32
+    case_indices: np.ndarray  # (n_enc,) int32
+    encoding_base: int
+    encoding_shift: int
+    n_q_points: int
+    n_tables: int
+    n_orbits: int
+    dim: int
+    quad_order: int
+
+
+@dataclass(frozen=True)
 class GroupedOrbitMatrices:
     """Canonical-orbit interaction matrices and per-case symmetry permutations."""
 
@@ -484,6 +503,11 @@ class GroupedOrbitMatrices:
     n_tables: int
     dim: int
     canon_cases: np.ndarray | None = None  # (n_orbits,) int32
+
+    @property
+    def n_orbits(self) -> int:
+        """Number of canonical case orbits stored in ``canonical_matrices``."""
+        return int(self.canonical_matrices.shape[1])
 
 
 @dataclass(frozen=True)
@@ -639,19 +663,13 @@ def _unpack_dense_canonical_matrices(
     return np.ascontiguousarray(out)
 
 
-def build_grouped_orbit_matrices(
+def build_grouped_orbit_metadata(
     table0,
-    table_data_combined: np.ndarray,
-    mode_nmlz_combined: np.ndarray,
-    exterior_mode_nmlz_combined: np.ndarray,
-    reconstruction_info: dict[str, Any],
-    table_entry_ids: np.ndarray,
-    table_entry_scales: np.ndarray,
-    symmetry_maps: dict[str, np.ndarray] | None,
+    n_tables: int,
     base: int,
     shift: int,
-) -> GroupedOrbitMatrices:
-    """Unpack canonical case orbits and per-case symmetry permutations once."""
+) -> GroupedOrbitMetadata:
+    """Build lightweight canonical-orbit index metadata without unpacking matrices."""
     n_cases = int(table0.n_cases)
     n_q = int(table0.n_q_points)
     dim = int(table0.dim)
@@ -674,37 +692,146 @@ def build_grouped_orbit_matrices(
     )
     case_sign = np.ascontiguousarray(t_signs[best_g], dtype=np.int8)
 
+    return GroupedOrbitMetadata(
+        case_to_orbit=case_to_orbit,
+        case_fwd_perm=case_fwd_perm,
+        case_inv_perm=case_inv_perm,
+        case_sign=case_sign,
+        canon_cases=np.ascontiguousarray(canon_cases, dtype=np.int32),
+        case_indices=np.ascontiguousarray(table0.case_indices, dtype=np.int32),
+        encoding_base=int(base),
+        encoding_shift=int(shift),
+        n_q_points=n_q,
+        n_tables=int(n_tables),
+        n_orbits=int(canon_cases.size),
+        dim=dim,
+        quad_order=q_order,
+    )
+
+
+def unpack_single_orbit_matrix(
+    table_data_combined: np.ndarray,
+    orbit_meta: GroupedOrbitMetadata,
+    tlev: int,
+    oid: int,
+    reconstruction_info: dict[str, Any],
+    table_entry_ids: np.ndarray,
+    table_entry_scales: np.ndarray,
+    symmetry_maps: dict[str, np.ndarray] | None,
+) -> np.ndarray:
+    """Unpack one ``(n_q, n_q)`` canonical orbit matrix for ``(tlev, oid)`` on demand."""
+    n_q = int(orbit_meta.n_q_points)
+    q_order = int(orbit_meta.quad_order)
+    dim = int(orbit_meta.dim)
+    c0 = int(orbit_meta.canon_cases[int(oid)])
+    row_data = table_data_combined[int(tlev)]
+    kind = reconstruction_info["kind"]
+
+    if kind in ("scalar-arithmetic-orbit", "signed-arithmetic-orbit"):
+        from volumential.tables.orbits import (
+            decode_mode_axes_all,
+            evaluate_case_compact_arithmetic_entries,
+        )
+
+        axes_raw = decode_mode_axes_all(n_q, q_order, dim)
+        entry_id, entry_sign = evaluate_case_compact_arithmetic_entries(
+            c0,
+            s_raw=axes_raw[:, None, :],
+            t_raw=axes_raw[None, :, :],
+            case_orbit_ranks=reconstruction_info["case_orbit_ranks"],
+            case_value_offsets=reconstruction_info["case_value_offsets"],
+            case_axis_perm=reconstruction_info["case_axis_perm"],
+            case_axis_sign=reconstruction_info["case_axis_sign"],
+            case_axis_group=reconstruction_info["case_axis_group"],
+            axis_sign_power=reconstruction_info["axis_sign_power"],
+            axis_direction_signs=reconstruction_info["axis_direction_signs"],
+            direction_sign_axis=int(reconstruction_info["direction_sign_axis"]),
+            q_order=q_order,
+            dim=dim,
+        )
+        mat = row_data[entry_id]
+        mat *= entry_sign
+        return np.ascontiguousarray(mat)
+
+    assert symmetry_maps is not None
+    mode_qpoint_map = symmetry_maps["mode_qpoint_map"]
+    mode_case_map = symmetry_maps["mode_case_map"]
+    mode_case_scale = symmetry_maps.get("mode_case_scale")
+    if mode_case_scale is None:
+        mode_case_scale = np.ones(
+            (n_q, mode_case_map.shape[1]), dtype=row_data.dtype
+        )
+
+    s_idx = np.arange(n_q, dtype=np.int64)[:, None]
+    t_idx = np.arange(n_q, dtype=np.int64)[None, :]
+    s_sym = mode_qpoint_map[s_idx, s_idx]
+    t_sym = mode_qpoint_map[s_idx, t_idx]
+    pair_sym = s_sym * n_q + t_sym
+
+    c_sym = mode_case_map[s_idx, c0]
+    m_sign = mode_case_scale[s_idx, c0]
+    full_id = c_sym * (n_q * n_q) + pair_sym
+    eid = table_entry_ids[full_id]
+    esign = table_entry_scales[full_id] * m_sign
+    valid = eid >= 0
+    safe_eid = np.where(valid, eid, 0)
+    vals = row_data[safe_eid] * esign
+    if not np.all(valid):
+        vals = np.where(valid, vals, 0)
+    return np.ascontiguousarray(vals)
+
+
+def build_grouped_orbit_matrices(
+    table0,
+    table_data_combined: np.ndarray,
+    mode_nmlz_combined: np.ndarray,
+    exterior_mode_nmlz_combined: np.ndarray,
+    reconstruction_info: dict[str, Any],
+    table_entry_ids: np.ndarray,
+    table_entry_scales: np.ndarray,
+    symmetry_maps: dict[str, np.ndarray] | None,
+    base: int,
+    shift: int,
+) -> GroupedOrbitMatrices:
+    """Unpack canonical case orbits and per-case symmetry permutations once."""
+    meta = build_grouped_orbit_metadata(
+        table0, int(table_data_combined.shape[0]), base, shift
+    )
     kind = reconstruction_info["kind"]
     if kind in ("scalar-arithmetic-orbit", "signed-arithmetic-orbit"):
         canon_mats = _unpack_arithmetic_canonical_matrices(
-            table_data_combined, canon_cases, reconstruction_info, q_order, dim
+            table_data_combined,
+            meta.canon_cases,
+            reconstruction_info,
+            meta.quad_order,
+            meta.dim,
         )
     else:
         assert symmetry_maps is not None
         canon_mats = _unpack_dense_canonical_matrices(
             table_data_combined,
-            canon_cases,
+            meta.canon_cases,
             table_entry_ids,
             table_entry_scales,
             symmetry_maps,
-            n_q,
+            meta.n_q_points,
         )
 
     return GroupedOrbitMatrices(
         canonical_matrices=canon_mats,
-        case_to_orbit=case_to_orbit,
-        case_fwd_perm=case_fwd_perm,
-        case_inv_perm=case_inv_perm,
-        case_sign=case_sign,
+        case_to_orbit=meta.case_to_orbit,
+        case_fwd_perm=meta.case_fwd_perm,
+        case_inv_perm=meta.case_inv_perm,
+        case_sign=meta.case_sign,
         mode_nmlz=np.ascontiguousarray(mode_nmlz_combined),
         exterior_mode_nmlz=np.ascontiguousarray(exterior_mode_nmlz_combined),
-        case_indices=np.ascontiguousarray(table0.case_indices, dtype=np.int32),
-        encoding_base=int(base),
-        encoding_shift=int(shift),
-        n_q_points=n_q,
-        n_tables=int(table_data_combined.shape[0]),
-        dim=dim,
-        canon_cases=np.ascontiguousarray(canon_cases, dtype=np.int32),
+        case_indices=meta.case_indices,
+        encoding_base=meta.encoding_base,
+        encoding_shift=meta.encoding_shift,
+        n_q_points=meta.n_q_points,
+        n_tables=meta.n_tables,
+        dim=meta.dim,
+        canon_cases=meta.canon_cases,
     )
 
 
@@ -798,7 +925,7 @@ def _resolve_orbit_mats_dev(
 def build_list1_loopy_plan(
     *,
     queue: cl.CommandQueue,
-    orbit_data: GroupedOrbitMatrices,
+    orbit_data: GroupedOrbitMatrices | GroupedOrbitMetadata,
     box_centers: np.ndarray,
     box_levels: np.ndarray,
     box_target_starts: np.ndarray,
@@ -998,7 +1125,7 @@ def build_list1_loopy_plan(
     else:
         pair_tlev = np.zeros(n_pairs, dtype=np.int32)
 
-    n_orbits = int(orbit_data.canonical_matrices.shape[1])
+    n_orbits = int(orbit_data.n_orbits)
     pair_mat_id = (pair_tlev * n_orbits + pair_orbit).astype(np.int32)
     pair_s_act = box_to_active[pair_sbox].astype(np.int32)
 
