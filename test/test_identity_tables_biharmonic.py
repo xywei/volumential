@@ -904,6 +904,13 @@ def test_a_row_without_admissible_route_is_refused(tmp_path, dim):
             mgr.load_saved_table(dim, "Biharmonic", 3)
 
 
+@pytest.mark.parametrize("dim", [3, 2])
+def test_no_targets_give_an_empty_row_block(dim):
+    rows = identity_cardinal_rows(np.zeros((0, dim)), 3, kernel_type="Biharmonic",
+                                  source_box_extent=0.5)
+    assert rows.shape == (0, 3**dim)
+
+
 def test_other_kernels_are_still_not_built():
     for dim, kernel_type in ((3, "Biharmonic-Dx"), (2, "Yukawa"), (3, "Helmholtz"),
                              (3, "Laplace-Dz"), (2, "Cahn-Hilliard")):
