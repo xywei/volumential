@@ -403,8 +403,13 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
         tree,
         dtype,
         fmm_level_to_order,
+        near_field_table,
+        quad_order,
+        potential_kind=1,
         source_extra_kwargs=None,
         kernel_extra_kwargs=None,
+        self_extra_kwargs=None,
+        list1_extra_kwargs=None,
         *args,
         **kwargs,
     ) -> FPNDFMMLibExpansionWrangler:
@@ -416,10 +421,15 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
             self,
             queue,
             tree,
+            near_field_table,
             dtype,
             fmm_level_to_order,
+            quad_order,
+            potential_kind,
             source_extra_kwargs,
             kernel_extra_kwargs,
+            self_extra_kwargs,
+            list1_extra_kwargs,
             *args,
             **kwargs,
         )
@@ -629,6 +639,20 @@ class FPNDFMMLibExpansionWrangler(
         if isinstance(src_func[0], cl.array.Array):
             src_func = obj_array_1d([sf.get(queue) for sf in src_func])
         return traversal, src_weights, src_func, queue
+
+    def wrap_direct_p2p_output(self, p2p_out: Any) -> FMMArray:
+        """Convert direct P2P outputs to host arrays scaled for :meth:`finalize_potentials`."""
+        inv_scale = 1.0 / self.get_scale_factor()
+        comps = [
+            (
+                comp.get(self.queue)
+                if isinstance(comp, cl.array.Array)
+                else np.asarray(comp)
+            )
+            * inv_scale
+            for comp in p2p_out
+        ]
+        return comps[0] if len(comps) == 1 else obj_array_1d(comps)
 
     # --- Normalization & data vector utilities ---
 

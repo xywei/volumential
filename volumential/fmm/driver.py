@@ -824,22 +824,54 @@ def drive_volume_fmm(
                 raise NotImplementedError(
                     "direct_evaluation=True with multiple source fields is not supported"
                 )
-            from sumpy import P2P
-            from volumential._runtime.device import direct_self_map
+            tree_indep = getattr(wrangler, "tree_indep", None)
+            if tree_indep is None or not hasattr(tree_indep, "target_kernels"):
+                raise NotImplementedError(
+                    "direct_evaluation=True requires a wrangler with "
+                    f"tree_indep.target_kernels (got {type(wrangler).__name__})"
+                )
 
+            from sumpy import P2P
+            from volumential._runtime.device import _resolve_queue, direct_self_map
+
+            setup_actx = getattr(tree_indep, "_setup_actx", None)
+            if setup_actx is not None:
+                p2p_actx = setup_actx
+                p2p_queue = getattr(setup_actx, "queue", None)
+                if p2p_queue is None:
+                    p2p_queue = _resolve_queue(queue, traversal, tree_indep)
+            else:
+                p2p_queue = _resolve_queue(queue, traversal, tree_indep)
+                if not isinstance(p2p_queue, cl.CommandQueue):
+                    raise TypeError(
+                        "direct_evaluation=True requires a pyopencl.CommandQueue "
+                        f"or tree_indep._setup_actx (got {type(p2p_queue).__name__})"
+                    )
+                from sumpy.array_context import PyOpenCLArrayContext
+
+                p2p_actx = PyOpenCLArrayContext(p2p_queue)
+
+            self_extra = getattr(wrangler, "self_extra_kwargs", None) or {}
             t2s = (
                 direct_self_map(
                     traversal.tree,
-                    wrangler.self_extra_kwargs,
-                    wrangler.tree_indep._setup_actx.queue,
+                    self_extra,
+                    p2p_queue,
                 )
-                if wrangler.tree_indep.exclude_self
+                if getattr(tree_indep, "exclude_self", False)
                 else None
             )
+            if (
+                t2s is not None
+                and isinstance(p2p_queue, cl.CommandQueue)
+                and not isinstance(t2s, cl.array.Array)
+            ):
+                t2s = cl.array.to_device(p2p_queue, np.ascontiguousarray(t2s))
+
             p2p = P2P(
-                wrangler.tree_indep.target_kernels,
+                tree_indep.target_kernels,
                 t2s is not None,
-                value_dtypes=[wrangler.dtype] * len(wrangler.tree_indep.target_kernels),
+                value_dtypes=[wrangler.dtype] * len(tree_indep.target_kernels),
             )
             p2p_kwargs: dict[str, Any] = {}
             for attr in ("source_extra_kwargs", "kernel_extra_kwargs"):
@@ -849,11 +881,34 @@ def drive_volume_fmm(
             if t2s is not None:
                 p2p_kwargs["target_to_source"] = t2s
 
+            p2p_targets = traversal.tree.targets
+            p2p_sources = traversal.tree.sources
+            p2p_weights = src_weights[0]
+            if isinstance(p2p_queue, cl.CommandQueue):
+                if not isinstance(p2p_targets[0], cl.array.Array):
+                    p2p_targets = obj_array_1d(
+                        [
+                            cl.array.to_device(p2p_queue, np.ascontiguousarray(ax))
+                            for ax in p2p_targets
+                        ]
+                    )
+                if not isinstance(p2p_sources[0], cl.array.Array):
+                    p2p_sources = obj_array_1d(
+                        [
+                            cl.array.to_device(p2p_queue, np.ascontiguousarray(ax))
+                            for ax in p2p_sources
+                        ]
+                    )
+                if not isinstance(p2p_weights, cl.array.Array):
+                    p2p_weights = cl.array.to_device(
+                        p2p_queue, np.ascontiguousarray(p2p_weights)
+                    )
+
             p2p_out = p2p(
-                wrangler.tree_indep._setup_actx,
-                traversal.tree.targets,
-                traversal.tree.sources,
-                (src_weights[0],),
+                p2p_actx,
+                p2p_targets,
+                p2p_sources,
+                (p2p_weights,),
                 **p2p_kwargs,
             )
             wrap_fn = getattr(wrangler, "wrap_direct_p2p_output", None)

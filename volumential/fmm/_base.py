@@ -3,24 +3,228 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
 from typing import Any
 
+import numpy as np
+
 from volumential.fmm.driver import ExpansionWranglerInterface
 from volumential.fmm.list4 import List4UpsamplingMixin
+from volumential.tables.list1 import build_grouped_orbit_matrices
 from volumential.tables.mixed import (
     assemble_mixed_screened_tables_for_wrangler,
     validate_screened_mixed_tables,
 )
+from volumential.tables.orbits import _ARITHMETIC_RECONSTRUCTION_KINDS
 from volumential.tables.table import (
-    NearFieldPayloadCacheMixin,
+    _prepare_table_data_and_entry_map,
     normalize_near_field_tables,
     validate_near_field_tables,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class NearFieldPayloadCacheMixin:
+    """Cache prepared near-field table metadata and lazy canonical-orbit unpacks.
+
+    Expects the host class to provide ``_nearfield_device_payload_cache`` (an
+    :class:`collections.OrderedDict`) and
+    ``_nearfield_device_payload_cache_max``.
+    """
+
+    def _init_nearfield_caches(self, list1_extra_kwargs=None) -> None:
+        """Initialize List 1 layout-validation and table-payload LRU caches."""
+        self.list1_extra_kwargs = dict(list1_extra_kwargs) if list1_extra_kwargs else {}
+        self._table_layout_validation_cache: set[Any] = set()
+        self._nearfield_device_payload_cache: OrderedDict[Any, dict[str, Any]] = (
+            OrderedDict()
+        )
+        self._nearfield_device_payload_cache_max = 16
+
+    def _get_cached_nearfield_payload(
+        self,
+        cache_key,
+        queue,
+        table0,
+        near_field_tables,
+        eval_dtype,
+    ):
+        """Return a cached near-field payload for *near_field_tables*.
+
+        Unpacks host metadata and lazily constructs canonical-orbit matrices on
+        demand via ``payload["get_grouped_orbit_matrices"]()`` without eagerly
+        uploading obsolete legacy GPU buffers.
+        """
+        _ = queue
+        if getattr(self, "potential_kind", 1) == 2:
+            exterior_signature = []
+            for table in near_field_tables:
+                values = np.asarray(table.kernel_exterior_normalizers)
+                if (
+                    values.shape != (table.n_q_points,)
+                    or not np.all(np.isfinite(values))
+                    or np.any(values.imag != 0)
+                    or np.any(values.real <= 0)
+                ):
+                    raise ValueError(
+                        "fractional evaluation requires a positive exterior normalizer "
+                        "at every target; call build_kernel_exterior_normalizer_table"
+                    )
+
+                exterior_signature.append((values.dtype.str, values.tobytes()))
+            cache_key = (cache_key, tuple(exterior_signature))
+
+        payload = self._nearfield_device_payload_cache.get(cache_key)
+        if payload is not None:
+            self._nearfield_device_payload_cache.move_to_end(cache_key)
+            return payload
+
+        distinct_numbers = set()
+        for vec in table0.interaction_case_vecs:
+            for cvc in vec:
+                distinct_numbers.add(cvc)
+        base = len(range(min(distinct_numbers), max(distinct_numbers) + 1))
+        shift = -min(distinct_numbers)
+
+        (
+            table_data_combined,
+            mode_nmlz_combined,
+            exterior_mode_nmlz_combined,
+            table_entry_ids,
+            table_entry_scales,
+            reconstruction_info,
+        ) = _prepare_table_data_and_entry_map(near_field_tables)
+
+        reconstruction_kind = reconstruction_info["kind"]
+        dense_id_bytes = int(table_entry_ids.nbytes)
+        dense_scale_bytes = int(
+            table_entry_scales.size * np.dtype(eval_dtype).itemsize
+        )
+
+        if table_data_combined.dtype != eval_dtype:
+            table_data_combined = table_data_combined.astype(eval_dtype)
+        if mode_nmlz_combined.dtype != eval_dtype:
+            mode_nmlz_combined = mode_nmlz_combined.astype(eval_dtype)
+        if exterior_mode_nmlz_combined.dtype != eval_dtype:
+            exterior_mode_nmlz_combined = exterior_mode_nmlz_combined.astype(
+                eval_dtype
+            )
+
+        symmetry_maps_host = None
+        if reconstruction_kind == "dense":
+            symmetry_maps = table0._get_online_symmetry_maps()
+            mode_case_scale = symmetry_maps.get("mode_case_scale")
+            if mode_case_scale is None:
+                mode_case_scale = np.ones(
+                    (table0.n_q_points, table0.n_cases),
+                    dtype=np.int8,
+                )
+            if table_entry_scales.dtype != eval_dtype:
+                table_entry_scales = table_entry_scales.astype(eval_dtype)
+            if mode_case_scale.dtype != eval_dtype:
+                mode_case_scale = mode_case_scale.astype(eval_dtype)
+            symmetry_maps_host = {
+                "mode_qpoint_map": np.asarray(
+                    symmetry_maps["mode_qpoint_map"], dtype=np.int32
+                ),
+                "mode_case_map": np.asarray(
+                    symmetry_maps["mode_case_map"], dtype=np.int32
+                ),
+                "mode_case_scale": np.asarray(mode_case_scale, dtype=eval_dtype),
+            }
+
+        table_data_shapes = {
+            "n_tables": len(near_field_tables),
+            "quad_order": table0.quad_order,
+            "n_q_points": table0.n_q_points,
+            "n_cases": table0.n_cases,
+            "n_table_entries": table_data_combined.shape[1],
+            "reconstruction_kind": reconstruction_kind,
+        }
+        if reconstruction_kind in _ARITHMETIC_RECONSTRUCTION_KINDS:
+            table_data_shapes.update(
+                {
+                    "n_arithmetic_case_orbits": int(
+                        reconstruction_info["n_case_orbits"]
+                    ),
+                }
+            )
+
+        representative_entry_count = int(
+            reconstruction_info.get(
+                "representative_entry_count",
+                table_data_combined.shape[1],
+            )
+        )
+        reconstruction_diagnostics = {
+            "kind": reconstruction_kind,
+            "online_value_bytes": int(table_data_combined.nbytes),
+            "representative_value_bytes": int(
+                representative_entry_count
+                * len(near_field_tables)
+                * np.dtype(eval_dtype).itemsize
+            ),
+            "generated_reconstruction_metadata_bytes": int(
+                reconstruction_info["metadata_bytes"]
+            ),
+            "normalizer_auxiliary_bytes": int(
+                mode_nmlz_combined.nbytes + exterior_mode_nmlz_combined.nbytes
+            ),
+            "value_dense_block_equivalents": float(
+                table_data_combined.shape[1] / table0.n_pairs
+            ),
+            "dense_entry_id_bytes": dense_id_bytes,
+            "dense_entry_scale_bytes": dense_scale_bytes,
+            "dense_metadata_bytes": int(dense_id_bytes + dense_scale_bytes),
+            "generated_metadata_bytes": int(reconstruction_info["metadata_bytes"]),
+            "generated_sign_correction_count": int(
+                reconstruction_info.get("sign_correction_count", 0)
+            ),
+            "sign_convention_conflict_count": int(
+                reconstruction_info.get("sign_convention_conflict_count", 0)
+            ),
+            "unused_arithmetic_layout_entries": int(
+                reconstruction_info.get("unused_layout_entry_count", 0)
+            ),
+        }
+
+        def _build_grouped_orbit_matrices():
+            cached = payload.get("grouped_orbit_matrices")
+            if cached is not None:
+                return cached
+            orbit_data = build_grouped_orbit_matrices(
+                table0,
+                table_data_combined,
+                mode_nmlz_combined,
+                exterior_mode_nmlz_combined,
+                reconstruction_info,
+                table_entry_ids,
+                table_entry_scales,
+                symmetry_maps_host,
+                base,
+                shift,
+            )
+            payload["grouped_orbit_matrices"] = orbit_data
+            return orbit_data
+
+        payload = {
+            "base": base,
+            "shift": shift,
+            "table_data_shapes": table_data_shapes,
+            "reconstruction_diagnostics": reconstruction_diagnostics,
+            "get_grouped_orbit_matrices": _build_grouped_orbit_matrices,
+        }
+        self._nearfield_device_payload_cache[cache_key] = payload
+        while (
+            len(self._nearfield_device_payload_cache)
+            > self._nearfield_device_payload_cache_max
+        ):
+            self._nearfield_device_payload_cache.popitem(last=False)
+        return payload
 
 
 class _FPNDWranglerBase(
@@ -176,4 +380,4 @@ class _FPNDWranglerBase(
             engine.clear_transient_state()
 
 
-__all__ = ["_FPNDWranglerBase"]
+__all__ = ["NearFieldPayloadCacheMixin", "_FPNDWranglerBase"]

@@ -18,13 +18,12 @@ Module map
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 * :mod:`volumential` — top-level re-exports (including
-  ``create_fp64_context``, :func:`~volumential.source.create_array_context`,
+  :mod:`~volumential.dmk`, ``create_fp64_context``,
+  :func:`~volumential.source.create_array_context`,
   :class:`~volumential.source.VolumePotentialSource`,
   :func:`~volumential.source.V`, and
-  :func:`~volumential.fmm.driver.drive_volume_fmm`) and process-wide
-  caching/optimization switches.
-* :mod:`volumential.version` — semantic version tuple and kernel-cache revision
-  tag.
+  :func:`~volumential.fmm.driver.drive_volume_fmm`).
+* :mod:`volumential.version` — semantic version tuple and string.
 
 2. Mesh, adaptive tree, and geometry
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -60,7 +59,7 @@ Module map
 
 * :mod:`volumential.tables.table` — target-grouped active-orthant
   Duffy radial-desingularization table builder, fractional cell-constant table
-  builder, table marshalling, and per-queue device payload caching.
+  builder, and table marshalling.
 * :mod:`volumential.tables.duffy` — specialized 2D/ND CPU Duffy quadrature
   for algebraic singular kernels.
 * :mod:`volumential.tables.identity` — 3D Laplace, 2D Laplace (potential

@@ -21,7 +21,10 @@ from boxtree import (  # noqa: F401
 from modepy import LegendreGaussQuadrature
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential._runtime.device import _array_layout_cache_token  # noqa: F401
+from volumential._runtime.device import (
+    _array_layout_cache_token,  # noqa: F401
+    create_fp64_context,
+)
 from volumential._runtime.tensor_ops import count_indexed_mismatch, modulo_int
 from volumential.mesh.tree import (
     BoxTree,
@@ -60,7 +63,7 @@ class MeshGenBase:
         self.dim = len(self.bound_a)
         self.root_vertex = self.bound_a
         self.root_extent = np.max(self.bound_b - self.bound_a)
-        self.queue = cl.CommandQueue(cl.create_some_context()) if queue is None else queue
+        self.queue = cl.CommandQueue(create_fp64_context()) if queue is None else queue
 
         self.dimension_specific_setup()
         self.n_q_points = self.degree**self.dim
@@ -216,7 +219,7 @@ def make_uniform_cubic_grid(
 ) -> tuple[np.ndarray, np.ndarray, None]:
     """Uniform cubic grid in ``[-1, 1]^dim``."""
     if queue is None:
-        queue = cl.CommandQueue(cl.create_some_context())
+        queue = cl.CommandQueue(create_fp64_context())
     nlevels = kwargs.get("level", nlevels)
     mesh = {1: MeshGen1D, 2: MeshGen2D, 3: MeshGen3D}[dim](
         degree, nlevels, a=-1, b=1, queue=queue

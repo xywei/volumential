@@ -570,7 +570,6 @@ def _make_tiny_list1_problem(queue: cl.CommandQueue):
         dim=2,
     )
     orbit_dev = GroupedOrbitDeviceData(
-        canon_mats_dev=cla.to_device(queue, canon_mat),
         canon_mats_T_dev=cla.to_device(queue, canon_mat_T),
         case_inv_perm_dev=cla.to_device(queue, perm),
         case_fwd_perm_dev=cla.to_device(queue, perm),
@@ -769,7 +768,6 @@ def test_execute_list1_loopy_cpu_and_gpu_match_independent_reference() -> None:
         dim=2,
     )
     orbit_dev = GroupedOrbitDeviceData(
-        canon_mats_dev=cla.to_device(queue, canon_mats),
         canon_mats_T_dev=cla.to_device(queue, canon_mats_T),
         case_inv_perm_dev=cla.to_device(queue, case_inv),
         case_fwd_perm_dev=cla.to_device(queue, case_fwd),
