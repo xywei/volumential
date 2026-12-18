@@ -932,6 +932,24 @@ def _fused_tensor_contract_schedule_cached(
     # ndim == 3
     i0, i1, i2 = shape_in
     o0, o1, o2 = shape_out
+    if transform_kind == "gpu":
+        # On 3D GPUs, fused __local contractions win 1.9x-2.75x when expanding
+        # (s1_p2proxy) or halving complex spectrum (s4_p2pw) and on small
+        # tensors (n_in < 512), whereas take_real=True (s4_pw2p) and large
+        # shrinking/square contractions (n_in >= 512, n_in >= n_out, e.g.
+        # s6_eval at p >= 9) run faster via 3 coalesced axis sweeps due to
+        # lower register pressure.
+        n_in_total = i0 * i1 * i2
+        n_out_total = o0 * o1 * o2
+        is_real_to_complex = (
+            not _is_complex_dtype(tx_t) and _is_complex_dtype(tout_t)
+        )
+        if take_real or (
+            not is_real_to_complex
+            and n_in_total >= 512
+            and n_in_total >= n_out_total
+        ):
+            return None
     if order == "rev":
         t0_bytes = i0 * i1 * o2 * work_itemsize
         t1_bytes = i0 * o1 * o2 * work_itemsize

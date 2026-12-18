@@ -45,16 +45,33 @@ class MeshGenBase:
 
     def __init__(
         self,
-        degree: int,
-        nlevels: int,
+        degree: int | None = None,
+        nlevels: int = 1,
         a=-1,
         b=1,
         queue: cl.CommandQueue | None = None,
+        *,
+        q_order: int | None = None,
     ) -> None:
-        assert degree > 0 and nlevels > 0
-        self.degree = degree
-        self.quadrature_formula = LegendreGaussQuadrature(degree - 1, force_dim_axis=True)
-        self.nlevels = nlevels
+        if degree is not None and q_order is not None:
+            raise TypeError(
+                "MeshGenBase.__init__() received both 'degree' and 'q_order'"
+            )
+        resolved_degree = q_order if degree is None else degree
+        if resolved_degree is None:
+            raise TypeError(
+                "MeshGenBase.__init__() missing required argument: "
+                "'degree' (or 'q_order')"
+            )
+        if resolved_degree <= 0:
+            raise ValueError(f"degree/q_order must be positive, got {resolved_degree!r}")
+        if nlevels <= 0:
+            raise ValueError(f"nlevels must be positive, got {nlevels!r}")
+        self.degree = int(resolved_degree)
+        self.quadrature_formula = LegendreGaussQuadrature(
+            self.degree - 1, force_dim_axis=True
+        )
+        self.nlevels = int(nlevels)
 
         self.bound_a = np.array([a]).flatten()
         self.bound_b = np.array([b]).flatten()
@@ -76,6 +93,11 @@ class MeshGenBase:
             root_vertex=self.root_vertex,
         )
         self.quadrature = QuadratureOnBoxTree(self.boxtree, self.quadrature_formula)
+
+    @property
+    def q_order(self) -> int:
+        """Number of 1D Gauss-Legendre quadrature nodes per box axis (alias for ``degree``)."""
+        return self.degree
 
     @property
     def leaf_boxes(self) -> np.ndarray:
@@ -271,8 +293,7 @@ def build_geometry_info(
     )
     q_weights = cl.array.to_device(queue, q_weights_host)
 
-    if bbox is None:
-        assert np.isscalar(a) and np.isscalar(b)
+    _ = (ctx, q_order, bbox, a, b)
 
     from boxtree.array_context import PyOpenCLArrayContext
     from boxtree.traversal import FMMTraversalBuilder

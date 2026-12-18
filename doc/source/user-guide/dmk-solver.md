@@ -121,6 +121,7 @@ footprint so large 3D problems fit comfortably on GPU:
 ```python
 import numpy as np
 import pyopencl as cl
+from volumential import create_fp64_context
 from volumential.dmk import (
     DMKBoxTreeSolver,
     StokesDMKKernel,
@@ -128,11 +129,11 @@ from volumential.dmk import (
 )
 from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
 
-ctx = cl.create_some_context(interactive=False)
+ctx = create_fp64_context()
 queue = cl.CommandQueue(ctx)
 
 mesh = MeshGen3D(q_order=3, nlevels=3, a=-0.5, b=0.5, queue=queue)
-_, _, tree, trav = build_geometry_info(ctx, queue, 3, 3, mesh, a=-0.5, b=0.5)
+_, _, tree, trav = build_geometry_info(ctx, queue, 3, 3, mesh)
 
 kernel = StokesDMKKernel(3)
 max_lev = int(np.max(tree.box_levels.get(queue)))
@@ -168,22 +169,23 @@ directly into `DMKBoxTreeSolver`:
 ```python
 import numpy as np
 import pyopencl as cl
+from volumential import create_fp64_context
 from volumential.dmk import LaplaceDMKKernel, make_volume_dmk_solver
 from volumential.mesh.meshgen import MeshGen2D, build_geometry_info
 from volumential.tables.cache import NearFieldInteractionTableManager
 
-ctx = cl.create_some_context(interactive=False)
+ctx = create_fp64_context()
 queue = cl.CommandQueue(ctx)
 
 q_order, n_levels = 5, 4
-mesh = MeshGen2D(q_order, n_levels, a=-0.5, b=0.5, queue=queue)
+mesh = MeshGen2D(q_order=q_order, nlevels=n_levels, a=-0.5, b=0.5, queue=queue)
 pts = mesh.get_q_points()
 q_weights = mesh.get_q_weights()
 r2 = np.sum(pts * pts, axis=1)
 f_src = (4.0 * 120.0 - 4.0 * 120.0**2 * r2) * np.exp(-120.0 * r2)
 
-_, _, tree, trav = build_geometry_info(ctx, queue, 2, q_order, mesh, a=-0.5, b=0.5)
-with NearFieldInteractionTableManager("nft_lap2d.sqlite", root_extent=2.0, queue=queue) as tm:
+_, _, tree, trav = build_geometry_info(ctx, queue, 2, q_order, mesh)
+with NearFieldInteractionTableManager("nft_lap2d.sqlite", root_extent=1.0, queue=queue) as tm:
     nftable, _ = tm.get_table(2, "Laplace", q_order, queue=queue)
 
 solver = make_volume_dmk_solver(
@@ -226,20 +228,21 @@ table completely:
 ```python
 import numpy as np
 import pyopencl as cl
+from volumential import create_fp64_context
 from volumential.dmk import LaplaceDMKKernel, make_box_dmk_solver
 from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
 
-ctx = cl.create_some_context(interactive=False)
+ctx = create_fp64_context()
 queue = cl.CommandQueue(ctx)
 
 q_order, n_levels = 6, 3
-mesh = MeshGen3D(q_order, n_levels, a=-0.5, b=0.5, queue=queue)
+mesh = MeshGen3D(q_order=q_order, nlevels=n_levels, a=-0.5, b=0.5, queue=queue)
 pts = mesh.get_q_points()
 q_weights = mesh.get_q_weights()
 r2 = np.sum(pts * pts, axis=1)
 f_src = -(4.0 * 55.0**2 * r2 - 6.0 * 55.0) * np.exp(-55.0 * r2)
 
-_, _, tree, _ = build_geometry_info(ctx, queue, 3, q_order, mesh, a=-0.5, b=0.5)
+_, _, tree, _ = build_geometry_info(ctx, queue, 3, q_order, mesh)
 solver = make_box_dmk_solver(
     queue, tree, LaplaceDMKKernel(3), eps=1e-7, q_order=q_order
 )

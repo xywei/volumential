@@ -100,31 +100,7 @@ def test_optimal_contraction_axis_order():
             49152,
             "rev",
         ),
-        # 3D s4_pw2p eps=1e-6: fwd order, take_real=True, 22.2 KiB <= 24 KiB
-        (
-            "3d_pw2p_e6_48k",
-            3,
-            (13, 13, 7),
-            (9, 9, 9),
-            np.complex128,
-            np.complex128,
-            np.float64,
-            49152,
-            "fwd",
-        ),
-        # 3D s4_pw2p eps=1e-9: fwd order, take_real=True, __local t0 = 29.4 KiB
-        (
-            "3d_pw2p_e9_64k",
-            3,
-            (17, 17, 9),
-            (12, 12, 12),
-            np.complex128,
-            np.complex128,
-            np.float64,
-            65536,
-            "fwd",
-        ),
-        # 3D real s1_p2proxy / s6_eval
+        # 3D real expanding s1_p2proxy and small s6_eval stay fused on GPU
         (
             "3d_s1_p2proxy",
             3,
@@ -137,17 +113,17 @@ def test_optimal_contraction_axis_order():
             "rev",
         ),
         (
-            "3d_s6_eval",
+            "3d_s6_eval_small",
             3,
-            (9, 9, 9),
-            (8, 8, 8),
+            (6, 6, 6),
+            (4, 4, 4),
             np.float64,
             np.float64,
             np.float64,
             49152,
             "rev",
         ),
-        # 2D s4_p2pw & s4_pw2p
+        # 2D s4_p2pw & s4_pw2p stay fused across all stages
         (
             "2d_p2pw",
             2,
@@ -195,6 +171,80 @@ def test_fused_local_gpu_codegen_and_obligations(
     code = emit_code(sched)
     assert code.count("__kernel") == 1, f"{label}: expected 1 fused __kernel"
     assert "__local" in code, f"{label}: expected __local scratchpad in OpenCL C"
+
+
+@pytest.mark.parametrize(
+    ("label", "s_in", "s_out", "x_dt", "m_dt", "o_dt", "local_mem"),
+    [
+        # 3D s4_pw2p (take_real=True) routes to 3 coalesced sweeps on GPU
+        (
+            "3d_pw2p_e6",
+            (13, 13, 7),
+            (9, 9, 9),
+            np.complex128,
+            np.complex128,
+            np.float64,
+            49152,
+        ),
+        (
+            "3d_pw2p_e9",
+            (17, 17, 9),
+            (12, 12, 12),
+            np.complex128,
+            np.complex128,
+            np.float64,
+            65536,
+        ),
+        # 3D s6_eval with n_in >= 512 and n_in >= n_out routes to 3 sweeps on GPU
+        (
+            "3d_s6_eval_p9",
+            (9, 9, 9),
+            (8, 8, 8),
+            np.float64,
+            np.float64,
+            np.float64,
+            49152,
+        ),
+        (
+            "3d_s6_eval_p12",
+            (12, 12, 12),
+            (8, 8, 8),
+            np.float64,
+            np.float64,
+            np.float64,
+            65536,
+        ),
+    ],
+)
+def test_fused_local_gpu_3d_shrinking_and_pw2p_route_to_3sweep(
+    label, s_in, s_out, x_dt, m_dt, o_dt, local_mem
+):
+    """Verify 3D GPU s4_pw2p and large shrinking s6_eval route to 3-sweep path."""
+    gpu = _mock_gpu(local_mem_size=local_mem, max_wg=256)
+    sched_gpu = fused_tensor_contract_schedule(
+        3,
+        s_in,
+        s_out,
+        x_dtype=x_dt,
+        mat_dtype=m_dt,
+        out_dtype=o_dt,
+        transform_kind="gpu",
+        cl_device=gpu,
+    )
+    assert sched_gpu is None, f"expected 3-sweep fallback on GPU for {label}"
+    # CPU fused private path remains available when within scratchpad budget
+    if label in ("3d_pw2p_e6", "3d_s6_eval_p9"):
+        sched_cpu = fused_tensor_contract_schedule(
+            3,
+            s_in,
+            s_out,
+            x_dtype=x_dt,
+            mat_dtype=m_dt,
+            out_dtype=o_dt,
+            transform_kind="cpu",
+            cl_device=gpu,
+        )
+        assert sched_cpu is not None and sched_cpu.buildable == (True, "")
 
 
 def test_fused_local_budget_and_wg_portability():

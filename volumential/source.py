@@ -95,7 +95,89 @@ _SUPPORTED_BACKENDS = frozenset(
         "bdmk",
     }
 )
+_DEFAULT_DMK_EPS = 1e-9
+_FMM_ORDER_BACKENDS = frozenset({"auto", "sumpy", "fmmlib"})
+_DMK_EPS_BACKENDS = frozenset(
+    {"dmk", "box_dmk", "flatiron", "pydmk", "flatiron_pdmk", "flatiron_bdmk", "bdmk"}
+)
+_BACKEND_EXTRA_KWARGS: dict[str, frozenset[str]] = {
+    "auto": frozenset(
+        {
+            "expansion_factory",
+            "list1_extra_kwargs",
+            "list4_upsampling",
+            "list4_precompute",
+            "potential_kind",
+        }
+    ),
+    "sumpy": frozenset(
+        {
+            "expansion_factory",
+            "list1_extra_kwargs",
+            "list4_upsampling",
+            "list4_precompute",
+            "potential_kind",
+        }
+    ),
+    "fmmlib": frozenset({"expansion_factory"}),
+    "flatiron": frozenset({"backend", "backend_scale"}),
+    "dmk": frozenset(),
+    "box_dmk": frozenset(),
+    "pydmk": frozenset(
+        {
+            "eval_path",
+            "gpu_device_id",
+            "reuse_tree",
+            "tree_api",
+            "rescale_to_unit_box",
+            "backend",
+            "backend_scale",
+        }
+    ),
+    "flatiron_pdmk": frozenset(
+        {
+            "eval_path",
+            "gpu_device_id",
+            "reuse_tree",
+            "tree_api",
+            "rescale_to_unit_box",
+            "backend",
+            "backend_scale",
+        }
+    ),
+    "flatiron_bdmk": frozenset({"lib_path", "backend", "backend_scale", "ipoly"}),
+    "bdmk": frozenset({"lib_path", "backend", "backend_scale", "ipoly"}),
+}
 _AXIS_SUFFIXES = ("Dx", "Dy", "Dz")
+
+
+def _default_table_cache_dir() -> str:
+    """Return a writable user-scoped directory for default SQLite table caches.
+
+    Uses ``$XDG_CACHE_HOME/volumential`` (defaulting to
+    ``~/.cache/volumential``) when writable, falling back to a per-UID
+    subdirectory under :func:`tempfile.gettempdir` otherwise.
+    """
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = (
+        os.path.expanduser(xdg_cache)
+        if xdg_cache
+        else os.path.join(os.path.expanduser("~"), ".cache")
+    )
+    primary = os.path.join(base, "volumential")
+    try:
+        os.makedirs(primary, exist_ok=True)
+        if os.access(primary, os.W_OK | os.X_OK):
+            return primary
+    except OSError:
+        pass
+
+    uid_suffix = (
+        f"volumential-{os.getuid()}" if hasattr(os, "getuid") else "volumential"
+    )
+    fallback = os.path.join(tempfile.gettempdir(), uid_suffix)
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
 
 
 # {{{ ArrayContext creation helper
@@ -766,7 +848,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         near_field_table: Any = None,
         table_cache_path: str | os.PathLike[str] | None = None,
         build_config: DuffyBuildConfig | None = None,
-        dmk_eps: float = 1e-9,
+        dmk_eps: float | None = None,
         extra_kwargs: Mapping[str, Any] | None = None,
         _discr: Discretization | None = None,
         _dof_to_boxtree: np.ndarray | None = None,
@@ -785,6 +867,39 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             )
         if q_order < 1:
             raise ValueError(f"q_order must be >= 1, got {q_order}")
+
+        dmk_eps_explicit = dmk_eps is not None
+        dmk_eps_val = float(_DEFAULT_DMK_EPS if dmk_eps is None else dmk_eps)
+        if not math.isfinite(dmk_eps_val) or dmk_eps_val <= 0.0:
+            raise ValueError(
+                f"dmk_eps must be finite and positive, got {dmk_eps!r}"
+            )
+        if backend in ("flatiron_bdmk", "bdmk") and (
+            dmk_eps_val < 8e-13 or dmk_eps_val >= 1.0
+        ):
+            raise ValueError(
+                f"backend={backend!r} requires dmk_eps in [8e-13, 1.0), "
+                f"got {dmk_eps_val!r}"
+            )
+
+        if (
+            fmm_order is not None or fmm_level_to_order is not None
+        ) and backend not in _FMM_ORDER_BACKENDS:
+            warnings.warn(
+                f"VolumePotentialSource(backend={backend!r}) ignores "
+                "fmm_order / fmm_level_to_order; control accuracy via dmk_eps "
+                "instead.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if dmk_eps_explicit and backend not in _DMK_EPS_BACKENDS:
+            warnings.warn(
+                f"VolumePotentialSource(backend={backend!r}) ignores dmk_eps; "
+                "control FMM accuracy via fmm_order / fmm_level_to_order "
+                "instead.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self._actx = actx
         self._boxtree = boxtree.copy() if _snapshot_boxtree else boxtree
@@ -811,10 +926,20 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             os.fspath(table_cache_path) if table_cache_path is not None else None
         )
         self._build_config = build_config
-        self._dmk_eps = float(dmk_eps)
+        self._dmk_eps = dmk_eps_val
         self._extra_kwargs: dict[str, Any] = (
             dict(extra_kwargs) if extra_kwargs is not None else {}
         )
+        unknown_extra = sorted(
+            set(self._extra_kwargs) - _BACKEND_EXTRA_KWARGS[backend]
+        )
+        if unknown_extra:
+            warnings.warn(
+                f"VolumePotentialSource(backend={backend!r}) does not use "
+                f"extra_kwargs keys {unknown_extra}; they will be ignored.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         if _discr is None:
             discr, local_perm = _build_discretization_from_boxtree(
@@ -1083,7 +1208,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                     ".", "p"
                 )
                 cache_path = os.path.join(
-                    tempfile.gettempdir(),
+                    _default_table_cache_dir(),
                     f"volumential_source_nft_re{root_tag}.sqlite",
                 )
             self._table_manager = NearFieldInteractionTableManager(
@@ -1154,14 +1279,28 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         extra_kwargs: Mapping[str, Any] | None = None,
     ) -> VolumePotentialSource:
         """Return a shallow copy of this source with optional parameter overrides."""
+        target_backend = self._backend if backend is None else backend
         resolved_l2o = fmm_level_to_order
         resolved_order = fmm_order
-        if resolved_l2o is None and resolved_order is None:
+        if (
+            resolved_l2o is None
+            and resolved_order is None
+            and target_backend in _FMM_ORDER_BACKENDS
+        ):
             if self._fmm_order is not None:
                 resolved_order = self._fmm_order
             else:
                 resolved_l2o = self._fmm_level_to_order
 
+        resolved_dmk_eps = (
+            dmk_eps
+            if dmk_eps is not None
+            else (
+                self._dmk_eps
+                if target_backend in _DMK_EPS_BACKENDS
+                else None
+            )
+        )
         resolved_pde = (
             self._pde_conforming if pde_conforming is ... else pde_conforming
         )
@@ -1173,7 +1312,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             return type(self).from_discretization(
                 self._actx,
                 density_discr,
-                backend=self._backend if backend is None else backend,
+                backend=target_backend,
                 fmm_level_to_order=resolved_l2o,
                 fmm_order=resolved_order,
                 pde_conforming=resolved_pde,
@@ -1189,7 +1328,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 build_config=(
                     self._build_config if build_config is None else build_config
                 ),
-                dmk_eps=self._dmk_eps if dmk_eps is None else dmk_eps,
+                dmk_eps=resolved_dmk_eps,
                 extra_kwargs=(
                     self._extra_kwargs if extra_kwargs is None else extra_kwargs
                 ),
@@ -1199,7 +1338,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             self._actx,
             self._boxtree,
             self._q_order,
-            backend=self._backend if backend is None else backend,
+            backend=target_backend,
             fmm_level_to_order=resolved_l2o,
             fmm_order=resolved_order,
             pde_conforming=resolved_pde,
@@ -1215,7 +1354,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             build_config=(
                 self._build_config if build_config is None else build_config
             ),
-            dmk_eps=self._dmk_eps if dmk_eps is None else dmk_eps,
+            dmk_eps=resolved_dmk_eps,
             extra_kwargs=(
                 self._extra_kwargs if extra_kwargs is None else extra_kwargs
             ),
@@ -1315,6 +1454,201 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             )
         template = actx.thaw(self.density_discr.nodes()[0])
         return unflatten(template, to_tagged_cl_array(flat_dof), actx, strict=False)
+
+    # }}}
+
+    # {{{ NumPy / DOFArray convenience helpers
+
+    def nodes_numpy(
+        self,
+        actx: PyOpenCLArrayContext | None = None,
+    ) -> tuple[np.ndarray, ...]:
+        """Return host quadrature node coordinates in ``density_discr`` DOF order.
+
+        Parameters
+        ----------
+        actx:
+            Optional :class:`~arraycontext.PyOpenCLArrayContext`.  Defaults to
+            the array context supplied when this source was constructed.
+
+        Returns
+        -------
+        tuple[numpy.ndarray, ...]
+            A ``dim``-tuple of 1D NumPy arrays ``(x, y, ...)``, each of length
+            :attr:`ndofs`, aligned with :meth:`dof_from_numpy` and
+            :meth:`to_numpy`.
+        """
+        ctx = self._actx if actx is None else actx
+        nodes = self.density_discr.nodes()
+        return tuple(
+            np.asarray(ctx.to_numpy(flatten(coord, ctx))) for coord in nodes
+        )
+
+    def dof_from_numpy(
+        self,
+        arr: Any,
+        actx: PyOpenCLArrayContext | None = None,
+    ) -> Any:
+        """Upload a NumPy array as a ``DOFArray`` on ``density_discr``.
+
+        Parameters
+        ----------
+        arr:
+            Array-like of length :attr:`ndofs` (1D flat or shaped like the
+            discretization element group) in ``density_discr`` DOF order, or an
+            object array of such component arrays.
+        actx:
+            Optional :class:`~arraycontext.PyOpenCLArrayContext`.  Defaults to
+            the array context supplied when this source was constructed.
+
+        Returns
+        -------
+        meshmode.dof_array.DOFArray | numpy.ndarray
+            A :class:`~meshmode.dof_array.DOFArray` on ``density_discr`` (or a
+            matching object array of ``DOFArray`` components).
+        """
+        from meshmode.dof_array import DOFArray
+
+        ctx = self._actx if actx is None else actx
+        if isinstance(arr, np.ndarray) and arr.dtype == object:
+            out = np.empty(arr.shape, dtype=object)
+            for idx, comp in enumerate(arr.flat):
+                out.flat[idx] = self.dof_from_numpy(comp, actx=ctx)
+            return out
+
+        np_arr = np.asarray(arr)
+        if np_arr.size != self.ndofs:
+            raise ValueError(
+                f"Expected {self.ndofs} entries for VolumePotentialSource, "
+                f"got shape {np_arr.shape} ({np_arr.size} entries)"
+            )
+        node0 = self.density_discr.nodes()[0]
+        if len(node0) == 1:
+            shape = node0[0].shape
+            return DOFArray(
+                ctx, (ctx.from_numpy(np.ascontiguousarray(np_arr.reshape(shape))),)
+            )
+        template = ctx.thaw(node0)
+        dev_flat = cla.to_device(ctx.queue, np.ascontiguousarray(np_arr.ravel()))
+        return unflatten(template, to_tagged_cl_array(dev_flat), ctx, strict=False)
+
+    def to_numpy(
+        self,
+        dof: Any,
+        actx: PyOpenCLArrayContext | None = None,
+    ) -> np.ndarray:
+        """Convert a ``DOFArray``, device array, or component array to NumPy.
+
+        Parameters
+        ----------
+        dof:
+            A :class:`~meshmode.dof_array.DOFArray` on ``density_discr``, a
+            :class:`pyopencl.array.Array`, a NumPy array, or an object array of
+            field components (such as a gradient).
+        actx:
+            Optional :class:`~arraycontext.PyOpenCLArrayContext`.  Defaults to
+            the array context supplied when this source was constructed.
+
+        Returns
+        -------
+        numpy.ndarray
+            1D NumPy array of length :attr:`ndofs` for scalar inputs, or shape
+            ``(*dof.shape, ndofs)`` for object-array inputs.
+        """
+        ctx = self._actx if actx is None else actx
+        if isinstance(dof, np.ndarray) and dof.dtype == object:
+            comps = [self.to_numpy(comp, actx=ctx) for comp in dof.flat]
+            return np.stack(comps, axis=0).reshape((*dof.shape, -1))
+        if isinstance(dof, cla.Array):
+            return np.asarray(dof.get(ctx.queue)).ravel()
+        if isinstance(dof, np.ndarray):
+            return np.asarray(dof).ravel()
+        return np.asarray(ctx.to_numpy(flatten(dof, ctx))).ravel()
+
+    def evaluate(
+        self,
+        kernel: Kernel,
+        density: Any,
+        *,
+        actx: PyOpenCLArrayContext | None = None,
+        to_numpy: bool = False,
+        **kernel_kwargs: Any,
+    ) -> Any:
+        """Evaluate the volume potential :math:`V_G[f]` on ``density_discr``.
+
+        Convenience wrapper around :func:`pytential.bind` and :func:`V` that
+        accepts a :class:`~meshmode.dof_array.DOFArray`, a device
+        :class:`pyopencl.array.Array` (in ``density_discr`` DOF order), or a
+        NumPy array, and returns a :class:`~meshmode.dof_array.DOFArray` by
+        default (or a flat NumPy array when ``to_numpy=True``).
+
+        Parameters
+        ----------
+        kernel:
+            Free-space :class:`sumpy.kernel.Kernel` (for example
+            ``LaplaceKernel(2)``, ``HelmholtzKernel(2)``, or
+            ``YukawaKernel(3)``).
+        density:
+            Source density as a :class:`~meshmode.dof_array.DOFArray`,
+            :class:`pyopencl.array.Array`, or NumPy array-like of length
+            :attr:`ndofs` (in ``density_discr`` DOF order).
+        actx:
+            Optional :class:`~arraycontext.PyOpenCLArrayContext`.  Defaults to
+            the array context supplied when this source was constructed.
+        to_numpy:
+            If ``True``, convert the evaluated potential to a flat NumPy array
+            via :meth:`to_numpy`.  Defaults to ``False``, returning a
+            :class:`~meshmode.dof_array.DOFArray`.
+        **kernel_kwargs:
+            Scalar kernel parameters forwarded to :func:`V` and
+            :func:`pytential.bind` (for example ``k=5.0`` or ``lam=2.0``).
+
+        Returns
+        -------
+        meshmode.dof_array.DOFArray | numpy.ndarray
+            Evaluated volume potential on ``density_discr``.
+        """
+        from meshmode.dof_array import DOFArray
+        from pytential import bind, sym
+
+        ctx = self._actx if actx is None else actx
+        if isinstance(density, DOFArray):
+            density_dof = density
+        elif isinstance(density, cla.Array):
+            if density.size != self.ndofs:
+                raise ValueError(
+                    f"Expected {self.ndofs} entries for VolumePotentialSource, "
+                    f"got shape {density.shape} ({density.size} entries)"
+                )
+            dev_contig = (
+                density
+                if density.flags.c_contiguous
+                else density.copy(queue=ctx.queue)
+            )
+            node0 = self.density_discr.nodes()[0]
+            if len(node0) == 1:
+                density_dof = DOFArray(
+                    ctx, (to_tagged_cl_array(dev_contig.reshape(node0[0].shape)),)
+                )
+            else:
+                template = ctx.thaw(node0)
+                density_dof = unflatten(
+                    template,
+                    to_tagged_cl_array(dev_contig.ravel()),
+                    ctx,
+                    strict=False,
+                )
+        else:
+            density_dof = self.dof_from_numpy(density, actx=ctx)
+
+        sym_kernel_args = {name: sym.var(name) for name in kernel_kwargs}
+        expr = V(kernel, sym.var("_vol_density"), **sym_kernel_args)
+        result = bind(self, expr)(
+            ctx, _vol_density=density_dof, **kernel_kwargs
+        )
+        if to_numpy:
+            return self.to_numpy(result, actx=ctx)
+        return result
 
     # }}}
 
@@ -1421,6 +1755,23 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             self._table_cache[cache_key] = tbl
             return tbl
 
+        if family == "Biharmonic" and deriv_tag is None:
+            min_lev, max_lev = self._active_leaf_level_range()
+            tables: list[NearFieldInteractionTable] = []
+            for lev in range(min_lev, max_lev + 1):
+                tbl, _ = self.table_manager.get_table(
+                    dim,
+                    "Biharmonic",
+                    self._q_order,
+                    source_box_level=lev,
+                    queue=queue,
+                    **table_kwargs,
+                )
+                tables.append(tbl)
+            result_tbl: Any = tables[0] if len(tables) == 1 else tables
+            self._table_cache[cache_key] = result_tbl
+            return result_tbl
+
         if family in ("Helmholtz", "Yukawa") and deriv_tag is None:
             base_knl = knl.get_base_kernel()
             param_name = (
@@ -1451,10 +1802,10 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             rke_cache = self._table_cache_path
             if rke_cache is None:
                 rke_cache = os.path.join(
-                    tempfile.gettempdir(),
+                    _default_table_cache_dir(),
                     "volumential_source_windowed_rke.sqlite",
                 )
-            tables: list[NearFieldInteractionTable] = []
+            tables = []
             for lev in range(min_lev, max_lev + 1):
                 tbl, _ = assemble_windowed_parameterized_table(
                     rke_cache,
@@ -1466,7 +1817,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                     root_extent=float(self._boxtree.root_extent),
                 )
                 tables.append(tbl)
-            result_tbl: Any = tables[0] if len(tables) == 1 else tables
+            result_tbl = tables[0] if len(tables) == 1 else tables
             self._table_cache[cache_key] = result_tbl
             return result_tbl
 
