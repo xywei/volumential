@@ -1,15 +1,17 @@
-# Identity-built Laplace tables
+# Identity-built near-field tables
 
 {mod}`volumential.tables.identity` builds near-field tables from recurrences
 of a dimension-reducing identity, with Gauss quadrature for targets far from
-the source box: the 3D Laplace table, and the 2D Laplace table with its
-target-gradient tables `Laplace-Dx` and `Laplace-Dy`. It fills the same
+the source box: the 3D Laplace table, the 2D Laplace table with its
+target-gradient tables `Laplace-Dx` and `Laplace-Dy`, and the 3D and 2D
+biharmonic tables. It fills the same
 stored entries as the default Duffy build, to within Duffy's own quadrature
 error, without OpenCL. In 3D it is much faster, especially at high order; see
 {doc}`../benchmarks/identity-laplace3d`. In 2D it is about as fast as Duffy at
 low order, up to about five times faster at order 16, and far more accurate
 than Duffy at its default quadrature orders; see
-{doc}`../benchmarks/identity-laplace2d`. {doc}`../design-notes/identity-tables`
+{doc}`../benchmarks/identity-laplace2d`. For the biharmonic see
+{doc}`../benchmarks/identity-biharmonic`. {doc}`../design-notes/identity-tables`
 explains the method. Duffy quadrature stays the default builder: nothing
 changes unless you call this module.
 
@@ -41,6 +43,18 @@ computes and that the 2D level scaling uses. The gradient tables are the
 derivatives in the target's $x$ and $y$ of $-\tfrac{1}{2\pi} \log r$, with
 the displacement taken from source to target, as for the `Laplace-Dx` and
 `Laplace-Dy` kernels of the table manager.
+
+The biharmonic tables are `"Biharmonic"` in either dimension, the tables of
+{class}`sumpy.kernel.BiharmonicKernel`: $-r/(8\pi)$ in 3D and
+$r^2 \log r/(8\pi)$ in 2D.
+
+```python
+table_3d, _ = build_identity_table(3, "Biharmonic", 6, source_box_level=4)
+table_2d, _ = build_identity_table(2, "Biharmonic", 6, source_box_level=4)
+```
+
+Unlike the Laplace tables, a biharmonic table serves one box width only; see
+[the biharmonic in a solve](#the-biharmonic-in-a-solve-one-table-per-level).
 
 ## Using it in a solve: prime the cache
 
@@ -77,6 +91,31 @@ certificate's scalars as provenance (`provenance_method`,
 `provenance_route_threshold`, `provenance_rows_route_V`, ...), and the cache
 checks its payload checksum on every load.
 
+### The biharmonic in a solve: one table per level
+
+Volumential has no level law for `BiharmonicKernel`
+({mod}`volumential.kernels.symmetry` infers none), so its List 1 evaluation
+takes one table per source box level, whichever builder made it. A single
+table must have the level of every source box, such as the leaf level of a
+uniform tree, and a list of tables covers consecutive levels from the
+coarsest. Register one table per level the solve uses:
+
+```python
+with NearFieldInteractionTableManager("bh.sqlite", root_extent=1.0) as mgr:
+    for level in (3, 4, 5):
+        register_identity_table(mgr, 3, "Biharmonic", 6, source_box_level=level)
+```
+
+or pass the tables to a wrangler directly, keyed by the kernel:
+
+```python
+from sumpy.kernel import BiharmonicKernel
+
+tables = [build_identity_table(3, "Biharmonic", 6, source_box_level=level)[0]
+          for level in (3, 4, 5)]
+near_field_table = {repr(BiharmonicKernel(3)): tables}
+```
+
 Alternatively, hand the table to the source directly:
 {class}`~volumential.source.VolumePotentialSource` takes a
 `near_field_table=` argument. Build it at level 0 with `root_extent` equal to
@@ -107,7 +146,8 @@ rows_2d = identity_cardinal_rows(np.array([[1.3, 0.5]]), 4,
 
 Entry `[t, a0 q^2 + a1 q + a2]` is the integral over $[0, b]^3$ of the
 product of the cardinal functions $l_{a_0}, l_{a_1}, l_{a_2}$ against
-$1/(4\pi |x_t - y|)$, in the mode order of
+$1/(4\pi |x_t - y|)$ (against $-|x_t - y|/(8\pi)$ with
+`kernel_type="Biharmonic"`), in the mode order of
 {class}`~volumential.tables.table.NearFieldInteractionTable`. The dimension
 is the targets' own, and in 2D entry `[t, a0 q + a1]` is the integral over
 $[0, b]^2$ against the kernel `kernel_type` names (`"Laplace"` by default).
@@ -130,7 +170,8 @@ times.
 {class}`~volumential.tables.identity.routes.IdentityBuildConfig` holds the settings:
 
 - `route_threshold_cap` (100): the largest growth the identity route may
-  admit. It binds at small orders; see the design note.
+  admit. It binds at small orders, and at every order for the 2D tables;
+  see the design note.
 - `error_target` ($10^{-11}$): the rounding error, relative to the table
   scale, the threshold is set for.
 - `quadrature_tolerance` ($10^{-17}$): the Gauss truncation target of the
@@ -147,7 +188,7 @@ A row with no admissible route raises
 target, its growth indicator and node counts. The builder has no fallback,
 and nothing is returned or registered. Raising the caps admits more rows to
 the quadrature routes. With the defaults no row is refused at any order
-from 1 to 16, in 2D or 3D.
+from 1 to 16, in 2D or 3D, for any of the supported tables.
 
 ## Supported range
 
@@ -158,9 +199,11 @@ This release builds, on uncut source boxes at orders 1 to 16:
 | 3 | `"Laplace"` | $1/(4\pi r)$ |
 | 2 | `"Laplace"` | $-\tfrac{1}{2\pi} \log r$ |
 | 2 | `"Laplace-Dx"`, `"Laplace-Dy"` | its derivative in the target's $x$, $y$ |
+| 3 | `"Biharmonic"` | $-r/(8\pi)$ |
+| 2 | `"Biharmonic"` | $r^2 \log r/(8\pi)$ |
 
 Every other `(dim, kernel_type)` raises `NotImplementedError`; the list is
 {data}`~volumential.tables.identity.layout.SUPPORTED_IDENTITY_KERNELS`. 3D
-gradients, other kernels and cut cells are later work, listed in the design
-note's scope section. For them Duffy quadrature ({doc}`table-build-routing`)
+gradients, the biharmonic's derivatives, other kernels and cut cells are
+later work, listed in the design note's scope section. For them Duffy quadrature ({doc}`table-build-routing`)
 and the windowed channels ({doc}`windowed-rke-tables`) remain the builders.

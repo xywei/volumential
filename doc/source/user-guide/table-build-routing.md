@@ -13,9 +13,9 @@ Laplace:
   recommended builder for parameterized Helmholtz, Yukawa, and complex damped
   kernels ({doc}`windowed-rke-tables`). Registered with
   `build_method = ExternalAssembly`.
-- **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace
-  and 2D Laplace, Laplace-Dx and Laplace-Dy tables from a dimension-reducing
-  identity in the Legendre basis, host code without OpenCL
+- **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace,
+  2D Laplace, Laplace-Dx and Laplace-Dy, and 2D and 3D Biharmonic tables from
+  a dimension-reducing identity in the Legendre basis, host code without OpenCL
   ({doc}`identity-tables`). Not chosen automatically: call
   {func}`~volumential.tables.identity.layout.register_identity_table` to put one in
   the cache. Registered with `build_method = ExternalAssembly` and
