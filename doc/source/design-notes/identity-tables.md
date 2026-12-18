@@ -251,8 +251,9 @@ $(3 + |\beta|) R_\beta = \mathrm{Bd}_\beta + h^2 F_\beta - \sum_k
 moments, or are computed semi-analytically, Gauss in one in-face axis and the
 closed-form edge moments of $r$ in the other. Those edge moments are the
 banded combination of the $1/r$ edge moments that the faces use. The
-recurrences and their growth are those of the $1/r$ table, so the routes,
-the node counts and the caps are the same.
+growth indicator, the node counts and the caps are those of the $1/r$
+table; only the threshold differs (below), which moves a few rows to the
+identity at orders 10 and 12.
 
 **2D, the channel $r^2 \log r$.** Along an edge, with $r^2 = h^2 + (v -
 \eta)^2$, one integration by parts of $P_b = (P'_{b+1} - P'_{b-1})/(2b+1)$
@@ -290,9 +291,10 @@ nonzero only at total degree at most 2.
 **Box size.** A table is built for one box width. In 3D the table of width
 $B$ is $(B/b_0)^4$ times the table of width $b_0$. In 2D,
 $(\lambda r)^2 \log(\lambda r) = \lambda^2 (r^2 \log r + \log\lambda\;
-r^2)$, so the table of width $B$ is $s^4$, $s = B/b_0$, times the table of
-width $b_0$ plus $\tfrac{1}{8\pi} \log s \int l_i(y)\, |x - y|^2\, dy$,
-which depends on the target and is not of the rank-one form of the 2D
+r^2)$, so with $s = B/b_0$ the table of width $B$ is
+$s^4 \bigl[T + \tfrac{1}{8\pi} \log s \int l_i(y)\, |x - y|^2\, dy\bigr]$,
+with $T$ the table of width $b_0$ and the integral over its box; the added
+term depends on the target and is not of the rank-one form of the 2D
 Laplace law. The builder uses these relations only to go from the reference
 box to the requested width. Volumential infers no level law for
 `BiharmonicKernel` ({mod}`volumential.kernels.symmetry`), so its List 1

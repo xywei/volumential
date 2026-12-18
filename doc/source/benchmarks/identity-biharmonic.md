@@ -90,8 +90,8 @@ table's largest entry, on the stored entries:
 At orders 1 to 3 in 3D and 1 to 4 in 2D the comparison was repeated on every
 entry of the full tables (139 to 101,331 entries in 3D, 33 to 8,448 in 2D),
 each read through the table's own symmetry reconstruction, and gave the same
-maxima. In 3D the two Duffy settings differ from each other by about as much
-as the identity differs from either ($2.7\times10^{-13}$ to
+maxima. In 3D the two Duffy settings differ from each other by about as much as,
+or more than, the identity differs from either ($2.7\times10^{-13}$ to
 $6.0\times10^{-13}$ at orders 1 to 3), and at order 3 the identity is within
 $1.8\times10^{-15}$ of the references where Duffy 20/61 is within
 $3.1\times10^{-13}$: the difference is Duffy's error. In 2D, Duffy 48/151
@@ -162,9 +162,14 @@ in 3D): the first call, then the median of the others. Each Duffy row is a
 fresh process making two calls. The identity's first call includes one-time
 costs, among them Volumential's enumeration of the stored entries, which the
 table class caches per process; a Duffy build performs the same enumeration.
-The identity build needs no OpenCL runtime. In 3D its peak memory, about
-1.0 GiB at order 12 and 4.6 GiB at order 16, stays below that of the 3D
-Laplace identity build of the same order ({doc}`identity-laplace3d`).
+The identity build needs no OpenCL runtime. In 3D its peak memory is about
+that of the 3D Laplace identity build of the same order
+({doc}`identity-laplace3d`): measured on one host in one session, a fresh
+process per kernel making two builds, the peak resident set was 1,149 MiB
+(biharmonic) against 1,150 MiB (Laplace) at order 12 and 5,478 MiB against
+5,481 MiB at order 16. Peak resident set varies between processes: these
+figures are 13% and 16% above those of the timing processes in the table
+above.
 
 ## Environment
 
@@ -177,9 +182,9 @@ the runs and were not cleared, so the Duffy first calls ran with a warm
 cache; a first call with a cold cache adds code generation and compilation,
 which was not measured. Python was 3.12.14, NumPy 2.4.3 and SciPy 1.17.1,
 from `uv sync --frozen` of the lock. The measured library code is this
-change's table builder; a later commit of the change moved the 2D threshold
-before the cap and the certificate's 2D scale, which changes no route and no
-value, and the 2D identity rows were timed again after it. Each time is the
+change's table builder; a later commit of the change took the 2D table
+scale at the far corner too, which changes the uncapped 2D threshold and the
+certificate's scale but no route and no value, and the 2D identity rows were timed again after it. Each time is the
 wall time of one `build_identity_table` call or one `build_table` call,
 measured with `time.perf_counter()`.
 
