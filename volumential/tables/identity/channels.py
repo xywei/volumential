@@ -28,9 +28,11 @@ heights.  The face moments follow in the same way from the segment moments
 along the four edges, or are computed semi-analytically (Gauss in one in-face
 axis, the segment closed form in the other).
 
-This release has one channel, :class:`InverseDistanceChannel` (``1/r`` in 3D,
-scaled to the Laplace Green's function ``1/(4 pi r)``).  The protocol
-:class:`HomogeneousChannel` is the interface later channels implement.
+This module holds the 3D channel ``1/r``, :class:`InverseDistanceChannel`
+(scaled to the Laplace Green's function ``1/(4 pi r)``), and the face and
+volume recurrences it shares with the ``r`` channel of
+:mod:`volumential.tables.identity.polyharmonic`.  The protocol
+:class:`HomogeneousChannel` is the interface every 3D channel implements.
 """
 
 from __future__ import annotations
@@ -277,72 +279,8 @@ class InverseDistanceChannel:
         :arg eta1: target coordinate along its second in-face axis.
         :returns: ``F`` of shape ``(n, n, N)``.
         """
-        h = np.asarray(height, dtype=np.float64).ravel()
-        e0 = np.asarray(eta0, dtype=np.float64).ravel()
-        e1 = np.asarray(eta1, dtype=np.float64).ravel()
-        nf = h.size
-        h2 = h * h
-        # four edges: v0 = +-1 (along axis 1, axial e1), v1 = +-1 (along axis 0)
-        d2 = np.stack([h2 + (1.0 - e0) ** 2, h2 + (1.0 + e0) ** 2,
-                       h2 + (1.0 - e1) ** 2, h2 + (1.0 + e1) ** 2])
-        ax = np.stack([e1, e1, e0, e0])
-        f_edge, e_edge = _segment_moments(d2, ax, n + 2, n, n)
-        assert e_edge is not None
-        f_edge = f_edge.reshape(n + 2, 4, nf)
-        e_edge = e_edge.reshape(n, 4, nf)
-        e0p, e0m, e1p, e1m = (e_edge[:, i] for i in range(4))
-        w0p, w0m, w1p, w1m = 1.0 - e0, 1.0 + e0, 1.0 - e1, 1.0 + e1
-        f00 = (w0p * f_edge[0, 0] + w0m * f_edge[0, 1] + w1p * f_edge[0, 2]
-               + w1m * f_edge[0, 3] - _height_times_solid_angle(h, e0, e1))
-
-        pad = n * n
-        big_f = np.zeros((pad + 1, nf))
-        big_r = np.zeros((pad + 1, nf))
-        s0 = np.zeros((pad + 1, nf))
-        s1 = np.zeros((pad + 1, nf))
-        for lev in _face_levels(n):
-            b0, b1, idx = lev["b0"], lev["b1"], lev["idx"]
-            if idx.size == 1 and idx[0] == 0:
-                big_f[0] = f00
-            else:
-                sel = lev["along0"]
-                if sel.size:
-                    g = b0[sel]
-                    sign = np.where((g - 1) % 2 == 0, 1.0, -1.0)[:, None]
-                    edge = e0p[b1[sel]] - sign * e0m[b1[sel]]
-                    c1 = (2 * g - 1).astype(np.float64)[:, None]
-                    c0 = (g - 1).astype(np.float64)[:, None]
-                    val = (c1 * (e0 * big_f[lev["m0"][sel]] + edge
-                                 - s0[lev["m0"][sel]])
-                           - c0 * big_f[lev["mm0"][sel]])
-                    big_f[idx[sel]] = val / g.astype(np.float64)[:, None]
-                sel = lev["along1"]
-                if sel.size:
-                    g = b1[sel]
-                    sign = np.where((g - 1) % 2 == 0, 1.0, -1.0)[:, None]
-                    edge = e1p[b0[sel]] - sign * e1m[b0[sel]]
-                    c1 = (2 * g - 1).astype(np.float64)[:, None]
-                    c0 = (g - 1).astype(np.float64)[:, None]
-                    val = (c1 * (e1 * big_f[lev["m1"][sel]] + edge
-                                 - s1[lev["m1"][sel]])
-                           - c0 * big_f[lev["mm1"][sel]])
-                    big_f[idx[sel]] = val / g.astype(np.float64)[:, None]
-                # running sums of the derivative moments, from R one level down
-                k0 = np.flatnonzero(b0 >= 1)
-                if k0.size:
-                    c = (2 * b0[k0] - 1).astype(np.float64)[:, None]
-                    s0[idx[k0]] = s0[lev["mm0"][k0]] + c * big_r[lev["m0"][k0]]
-                k1 = np.flatnonzero(b1 >= 1)
-                if k1.size:
-                    c = (2 * b1[k1] - 1).astype(np.float64)[:, None]
-                    s1[idx[k1]] = s1[lev["mm1"][k1]] + c * big_r[lev["m1"][k1]]
-            bd = (w0p * e0p[b1] + lev["s0"] * (w0m * e0m[b1])
-                  + w1p * e1p[b0] + lev["s1"] * (w1m * e1m[b0]))
-            val = (bd + h2 * big_f[idx]
-                   - (s0[lev["m0"]] - e0 * s0[idx])
-                   - (s1[lev["m1"]] - e1 * s1[idx]))
-            big_r[idx] = val / float(3 + b0[0] + b1[0])
-        return big_f[:pad].reshape(n, n, nf)
+        big_f, _ = _face_recurrence(height, eta0, eta1, n)
+        return big_f
 
     def face_moments_semianalytic(
         self,
@@ -400,42 +338,137 @@ class InverseDistanceChannel:
         :returns: ``J`` of shape ``(n^3, T)``, flat index
             ``a0 n^2 + a1 n + a2``.
         """
-        x = np.asarray(xi, dtype=np.float64)
-        n_t = x.shape[0]
-        pad = n**3
-        big_j = np.zeros((pad + 1, n_t))
-        s = [np.zeros((pad + 1, n_t)) for _ in range(3)]
-        weighted: list[list[np.ndarray | None]] = [[None, None] for _ in range(3)]
-        for face, vals in zip(faces, face_values, strict=True):
-            if vals is None:
-                continue
-            k = face.normal_axis
-            slot = 0 if face.side > 0 else 1
-            # (1 - side xi_k) side^a_k: the outward flux weight of the face
-            weighted[k][slot] = (1.0 - face.side * x[:, k]) * vals
-        coeff_base = float(self.dim + self.degree)
-        for total, lev in enumerate(_volume_levels(n)):
-            idx = lev["idx"]
-            for k in range(3):
-                kk = lev[f"k{k}"]
-                if kk.size:
-                    s[k][idx[kk]] = (s[k][lev[f"mm{k}"][kk]]
-                                     + lev[f"c{k}"][kk] * big_j[lev[f"m{k}"][kk]])
-            acc = np.zeros((idx.size, n_t))
-            for k in range(3):
-                plus, minus = weighted[k]
-                if plus is not None:
-                    acc += plus[lev[f"f{k}"]]
-                if minus is not None:
-                    acc += lev[f"s{k}"] * minus[lev[f"f{k}"]]
-                acc -= s[k][lev[f"m{k}"]] - x[:, k] * s[k][idx]
-            big_j[idx] = acc / (coeff_base + total)
-        return big_j[:pad]
+        return _euler_volume_moments(xi, faces, face_values, n,
+                                     float(self.dim + self.degree))
 
     # }}}
 
 
 # {{{ helpers of the closed form
+
+
+def _face_recurrence(
+    height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray, n: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The coupled in-face recurrences for ``int P_beta / r`` and ``int P_beta r``.
+
+    Body of :meth:`InverseDistanceChannel.face_moments_recurrence`, shared with
+    the ``r`` channel of :mod:`volumential.tables.identity.polyharmonic`,
+    which needs the second of the two.
+
+    :returns: ``(F, R)``, each of shape ``(n, n, N)``.
+    """
+    h = np.asarray(height, dtype=np.float64).ravel()
+    e0 = np.asarray(eta0, dtype=np.float64).ravel()
+    e1 = np.asarray(eta1, dtype=np.float64).ravel()
+    nf = h.size
+    h2 = h * h
+    # four edges: v0 = +-1 (along axis 1, axial e1), v1 = +-1 (along axis 0)
+    d2 = np.stack([h2 + (1.0 - e0) ** 2, h2 + (1.0 + e0) ** 2,
+                   h2 + (1.0 - e1) ** 2, h2 + (1.0 + e1) ** 2])
+    ax = np.stack([e1, e1, e0, e0])
+    f_edge, e_edge = _segment_moments(d2, ax, n + 2, n, n)
+    assert e_edge is not None
+    f_edge = f_edge.reshape(n + 2, 4, nf)
+    e_edge = e_edge.reshape(n, 4, nf)
+    e0p, e0m, e1p, e1m = (e_edge[:, i] for i in range(4))
+    w0p, w0m, w1p, w1m = 1.0 - e0, 1.0 + e0, 1.0 - e1, 1.0 + e1
+    f00 = (w0p * f_edge[0, 0] + w0m * f_edge[0, 1] + w1p * f_edge[0, 2]
+           + w1m * f_edge[0, 3] - _height_times_solid_angle(h, e0, e1))
+
+    pad = n * n
+    big_f = np.zeros((pad + 1, nf))
+    big_r = np.zeros((pad + 1, nf))
+    s0 = np.zeros((pad + 1, nf))
+    s1 = np.zeros((pad + 1, nf))
+    for lev in _face_levels(n):
+        b0, b1, idx = lev["b0"], lev["b1"], lev["idx"]
+        if idx.size == 1 and idx[0] == 0:
+            big_f[0] = f00
+        else:
+            sel = lev["along0"]
+            if sel.size:
+                g = b0[sel]
+                sign = np.where((g - 1) % 2 == 0, 1.0, -1.0)[:, None]
+                edge = e0p[b1[sel]] - sign * e0m[b1[sel]]
+                c1 = (2 * g - 1).astype(np.float64)[:, None]
+                c0 = (g - 1).astype(np.float64)[:, None]
+                val = (c1 * (e0 * big_f[lev["m0"][sel]] + edge
+                             - s0[lev["m0"][sel]])
+                       - c0 * big_f[lev["mm0"][sel]])
+                big_f[idx[sel]] = val / g.astype(np.float64)[:, None]
+            sel = lev["along1"]
+            if sel.size:
+                g = b1[sel]
+                sign = np.where((g - 1) % 2 == 0, 1.0, -1.0)[:, None]
+                edge = e1p[b0[sel]] - sign * e1m[b0[sel]]
+                c1 = (2 * g - 1).astype(np.float64)[:, None]
+                c0 = (g - 1).astype(np.float64)[:, None]
+                val = (c1 * (e1 * big_f[lev["m1"][sel]] + edge
+                             - s1[lev["m1"][sel]])
+                       - c0 * big_f[lev["mm1"][sel]])
+                big_f[idx[sel]] = val / g.astype(np.float64)[:, None]
+            # running sums of the derivative moments, from R one level down
+            k0 = np.flatnonzero(b0 >= 1)
+            if k0.size:
+                c = (2 * b0[k0] - 1).astype(np.float64)[:, None]
+                s0[idx[k0]] = s0[lev["mm0"][k0]] + c * big_r[lev["m0"][k0]]
+            k1 = np.flatnonzero(b1 >= 1)
+            if k1.size:
+                c = (2 * b1[k1] - 1).astype(np.float64)[:, None]
+                s1[idx[k1]] = s1[lev["mm1"][k1]] + c * big_r[lev["m1"][k1]]
+        bd = (w0p * e0p[b1] + lev["s0"] * (w0m * e0m[b1])
+              + w1p * e1p[b0] + lev["s1"] * (w1m * e1m[b0]))
+        val = (bd + h2 * big_f[idx]
+               - (s0[lev["m0"]] - e0 * s0[idx])
+               - (s1[lev["m1"]] - e1 * s1[idx]))
+        big_r[idx] = val / float(3 + b0[0] + b1[0])
+    return big_f[:pad].reshape(n, n, nf), big_r[:pad].reshape(n, n, nf)
+
+
+def _euler_volume_moments(
+    xi: np.ndarray,
+    faces: Sequence[PlanarFace],
+    face_values: Sequence[np.ndarray | None],
+    n: int,
+    coeff_base: float,
+) -> np.ndarray:
+    """The volume recurrence of the Euler identity, ``(d + deg + |alpha|) J``.
+
+    Body of :meth:`InverseDistanceChannel.volume_moments`; *coeff_base* is
+    ``d + deg``, the dimension plus the kernel's degree of homogeneity, so
+    that every channel homogeneous in the distance shares it.
+    """
+    x = np.asarray(xi, dtype=np.float64)
+    n_t = x.shape[0]
+    pad = n**3
+    big_j = np.zeros((pad + 1, n_t))
+    s = [np.zeros((pad + 1, n_t)) for _ in range(3)]
+    weighted: list[list[np.ndarray | None]] = [[None, None] for _ in range(3)]
+    for face, vals in zip(faces, face_values, strict=True):
+        if vals is None:
+            continue
+        k = face.normal_axis
+        slot = 0 if face.side > 0 else 1
+        # (1 - side xi_k) side^a_k: the outward flux weight of the face
+        weighted[k][slot] = (1.0 - face.side * x[:, k]) * vals
+    for total, lev in enumerate(_volume_levels(n)):
+        idx = lev["idx"]
+        for k in range(3):
+            kk = lev[f"k{k}"]
+            if kk.size:
+                s[k][idx[kk]] = (s[k][lev[f"mm{k}"][kk]]
+                                 + lev[f"c{k}"][kk] * big_j[lev[f"m{k}"][kk]])
+        acc = np.zeros((idx.size, n_t))
+        for k in range(3):
+            plus, minus = weighted[k]
+            if plus is not None:
+                acc += plus[lev[f"f{k}"]]
+            if minus is not None:
+                acc += lev[f"s{k}"] * minus[lev[f"f{k}"]]
+            acc -= s[k][lev[f"m{k}"]] - x[:, k] * s[k][idx]
+        big_j[idx] = acc / (coeff_base + total)
+    return big_j[:pad]
 
 
 def _segment_moments(

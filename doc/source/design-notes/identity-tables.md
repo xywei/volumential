@@ -4,14 +4,15 @@ A near-field table entry is the integral of one cardinal source mode against
 the kernel over the source box, evaluated at one target point of one List 1
 case. {mod}`volumential.tables.table` computes every stored entry by its own
 Duffy quadrature. This page describes the second builder,
-{mod}`volumential.tables.identity`. It builds the 3D Laplace table, and the
-2D Laplace table with its two target-gradient tables, from exact
-recurrences: a dimension-reducing identity turns the volume integrals into
+{mod}`volumential.tables.identity`. It builds the 3D Laplace table, the
+2D Laplace table with its two target-gradient tables, and the 3D and 2D
+biharmonic tables, from exact recurrences: a dimension-reducing identity turns the volume integrals into
 face integrals, and those into edge integrals, which have a closed form.
 Targets far from the box go to Gauss quadrature instead. Both builders fill
 the same symmetry representatives in the same layout, so a table from either
 one works anywhere a near-field table is used. The 3D method comes first
-below; [the two-dimensional identity](#the-two-dimensional-identity) follows
+below; [the two-dimensional identity](#the-two-dimensional-identity) and
+[the biharmonic tables](#polyharmonic-channels-the-biharmonic-tables) follow
 it.
 
 ## The identity
@@ -121,8 +122,8 @@ $$
 $$
 
 where $u$ is the unit roundoff, $A$ the per-axis amplification of the change
-of basis, and $\kappa$ the ratio of the box's centre potential to the
-table's scale. The scale is taken from the table itself: the largest entry of
+of basis, and $\kappa$ the ratio of the magnitude of the box's centre
+potential to the table's scale. The scale is taken from the table itself: the largest entry of
 the row at the node nearest the centre, computed with every face
 semi-analytic. At small orders the uncapped value is large (4,820 at
 $q = 3$), and admitting the identity that far costs digits on the coarser
@@ -230,6 +231,106 @@ at most 100 at every order up to 16, since the uncapped threshold stays
 above 100 there (328 at $q = 16$). The measured accuracy is in
 {doc}`../benchmarks/identity-laplace2d`.
 
+## Polyharmonic channels: the biharmonic tables
+
+The biharmonic Green's functions are powers of the distance, up to a
+logarithm. As Volumential's `Biharmonic` kernels
+({class}`sumpy.kernel.BiharmonicKernel`) they are $-r/(8\pi)$ in 3D and
+$r^2 \log r/(8\pi)$ in 2D. They are the first rung of the polyharmonic
+ladder, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, and each rung uses the
+three steps of the identity above: edge, face (3D) and volume.
+
+**3D, the channel $r$.** The kernel is homogeneous of degree 1, so the
+volume recurrence is the one above with coefficient
+$d + \deg G + |\alpha| = 4 + |\alpha|$. Its boundary terms are the face
+moments $R_\beta = \int_F P_\beta\, r$, which the face step of the $1/r$
+table already computes. They are the second of its two coupled in-face
+recurrences,
+$(3 + |\beta|) R_\beta = \mathrm{Bd}_\beta + h^2 F_\beta - \sum_k
+(S^{(k)}_{\beta - e_k} - \eta_k S^{(k)}_\beta)$ with $F$ the $1/r$ face
+moments, or are computed semi-analytically, Gauss in one in-face axis and the
+closed-form edge moments of $r$ in the other. Those edge moments are the
+banded combination of the $1/r$ edge moments that the faces use. The
+growth indicator, the node counts and the caps are those of the $1/r$
+table; only the threshold differs (below), which moves a few rows to the
+identity at orders 10 and 12.
+
+**2D, the channel $r^2 \log r$.** Along an edge, with $r^2 = h^2 + (v -
+\eta)^2$, one integration by parts of $P_b = (P'_{b+1} - P'_{b-1})/(2b+1)$
+turns the moments of $r^2 \log r$ into those of $\log r$, $g_b$, which have
+the closed form above:
+
+$$
+\int_{-1}^{1} P_b\, r^2 \log r\, dv
+= \frac{2 (N_{b-1} - N_{b+1}) + (p_{b-1} - p_{b+1})}{2b + 1},
+\qquad b \ge 1,
+$$
+
+where $N_k = \int P_k\, (v - \eta) \log r$ is a banded combination of the
+$g_b$, and $p_k = \int P_k\, (v - \eta)$ is nonzero only for $k \le 1$. For
+$b = 0$ the same integration by parts against $v - \eta$ gives
+$3 \int r^2 \log r = [(v - \eta)\, r^2 \log r]_{-1}^{1} + 2 h^2 g_0 -
+\int (v - \eta)^2$. There is no recurrence in $b$, and the moments are
+finite and continuous onto the edge's line and its ends, where those of
+$\log r$ are. The divergence theorem applied to
+$(u - \xi)\, P_\alpha(u)\, r^2 \log r$, with
+$r\, \tfrac{d}{dr}(r^2 \log r) = 2 r^2 \log r + r^2$, gives
+
+$$
+(4 + |\alpha|)\, L_\alpha
+= \mathrm{Bd}_\alpha - \mathcal{P}_\alpha
+  - \sum_{k} \bigl(S^{(k)}_{\alpha - e_k} - \xi_k S^{(k)}_\alpha\bigr),
+\qquad
+\mathcal{P}_\alpha = \int_B P_\alpha(u)\, |u - \xi|^2\, du,
+$$
+
+the 2D identity with the coefficient $d + 2 + |\alpha|$ and, in place of
+the rank-one term of $\log r$, the moments of the polynomial $|u - \xi|^2$,
+nonzero only at total degree at most 2.
+
+**Box size.** A table is built for one box width. In 3D the table of width
+$B$ is $(B/b_0)^4$ times the table of width $b_0$. In 2D,
+$(\lambda r)^2 \log(\lambda r) = \lambda^2 (r^2 \log r + \log\lambda\;
+r^2)$, so with $s = B/b_0$ the table of width $B$ is
+$s^4 \bigl[T + \tfrac{1}{8\pi} \log s \int l_i(y)\, |x - y|^2\, dy\bigr]$,
+with $T$ the table of width $b_0$ and the integral over its box; the added
+term depends on the target and is not of the rank-one form of the 2D
+Laplace law. The builder uses these relations only to go from the reference
+box to the requested width. Volumential infers no level law for
+`BiharmonicKernel` ({mod}`volumential.kernels.symmetry`), so its List 1
+evaluation takes one table per source box level, as it does for Duffy-built
+biharmonic tables, and the builder makes one table per requested level
+without changing that. The tests check both relations between tables of two
+levels.
+
+**The threshold.** Two things change for these kernels. The 3D
+normalization is negative, and so is the centre potential; $\kappa$ takes
+its magnitude. And $r$ grows with the distance, so the central row holds the
+table's smallest entries rather than its largest. For a kernel of positive
+degree the table scale is the largest entry of the rows at the centre and
+at the far corner of a coarser neighbour across a corner of the box,
+$(5, 5, 5)$ or $(5, 5)$ in the reference frame, where the table's largest
+entries are. That row is taken by tensor Gauss quadrature, since the
+identity's growth there is far beyond any threshold. With the central row
+as the scale, $\tau_0$ fell to 2.4 at order 12 in 3D, and a row of a
+coarser case next to a corner of the box, of growth 5.0, had no admissible
+route. With the table's largest entry, $\tau_0$ for $r$ is 18,940 at
+order 3, 174 at order 8, 30.4 at order 12 and 8.7 at order 16, close to the
+$1/r$ table's 4,820, 105, 27.1 and 10.2, and no row is refused at any order
+from 1 to 16. For $r^2 \log r$, $\tau_0$ stays above $7\times10^{4}$ up to
+order 16, so the cap binds at every order, and the 2D routes are those of
+the 2D Laplace table. The Laplace setups are unchanged, and the Laplace
+tables are bitwise the same as before.
+
+**The next rungs** are not built. They reuse these steps: in 3D the edge
+moments of $r^s$ follow from those of $r^{s-2}$ by the same banded
+combination, the face recurrence gains the source $s\, h^2 R^{(s-2)}$, and the
+volume coefficient is $3 + s + |\alpha|$; in 2D the edge moments of $r^{2m}
+\log r$ follow from those of $r^{2m-2} \log r$ by the integration by parts
+above, and the volume identity has the coefficient $2 + 2m + |\alpha|$ and
+the moments of $|u - \xi|^{2m}$ as source. Both channels carry their
+exponent as a field, `power`, and accept only the first rung.
+
 ## How the package is organised
 
 The code separates the three things a table depends on:
@@ -251,6 +352,15 @@ The code separates the three things a table depends on:
   (its edge moments and their derivatives, and its volume moments).
   {class}`~volumential.tables.identity.log_channel.LogDistanceChannel` is the
   potential, or with `target_derivative=0` or `1` its gradient.
+- {mod}`volumential.tables.identity.polyharmonic`: the biharmonic channels,
+  {class}`~volumential.tables.identity.polyharmonic.DistancePowerChannel`
+  ($r$, a 3D channel) and
+  {class}`~volumential.tables.identity.polyharmonic.DistancePowerLogChannel`
+  ($r^2 \log r$, a 2D channel, potential only). A 2D channel with a log term
+  supplies what a change of length adds to its kernel
+  ({meth}`~volumential.tables.identity.log_channel.PlanarChannel.log_term`):
+  the mode integrals for $\log r$, the moments of $|u - \xi|^2$ for
+  $r^2 \log r$.
 - {mod}`volumential.tables.identity.layout`: the conversion to the table's
   layout and the public entry points.
 
@@ -261,15 +371,15 @@ The region's `dim` selects the 2D or 3D path.
 
 ## Scope of this release
 
-This release builds, on uncut boxes, the 3D Laplace potential table and the
+This release builds, on uncut boxes, the 3D Laplace potential table, the
 2D Laplace potential and target-gradient tables (`Laplace`, `Laplace-Dx`,
-`Laplace-Dy`), and nothing else. The interface is shaped for these
-extensions:
+`Laplace-Dy`), and the 3D and 2D biharmonic potential tables (`Biharmonic`),
+and nothing else. The interface is shaped for these extensions:
 
 - 3D target gradients, from the 3D moments by the same integration by parts;
-- other channels: $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, and their
-  target derivatives, from which other kernels' tables (the biharmonic among
-  them) are assembled;
+- the biharmonic's target derivatives and the higher polyharmonic rungs,
+  $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, from which other kernels'
+  tables are assembled;
 - other source regions: a box clipped by a plane, for cut cells.
 
 None of them is implemented, and
@@ -301,3 +411,18 @@ the 2D level law with its log term. Its references are generated by
 triangle decomposition from the target with the $\log t$ part integrated
 exactly, and by a quadtree for exterior targets. Its measurements are in
 {doc}`../benchmarks/identity-laplace2d`.
+
+`test/test_identity_tables_biharmonic.py` covers the biharmonic tables in
+both dimensions. It checks the edge moments of $r$ and of $r^2 \log r$
+against adaptive quadrature (the latter on the segment and at its ends), the
+face methods and the routes against each other, the centre potentials, the
+log term and the kernel convention against independent computations, and the
+Laplacian of the rows against the Laplace rows. Whole tables are compared
+with Duffy-built ones at low order, every entry is read back through the
+table's symmetry reconstruction, and the tests check the level and extent
+relations, the cache round trip at two levels, the threshold changes above,
+every 2:1 orbit class, and the refusals. Rows and whole tables are compared
+with stored references at orders 3 to 16, generated in extended precision by
+`test/reference_data/generate_identity_biharmonic3d_references.py` and
+`generate_identity_biharmonic2d_references.py`. Measurements are in
+{doc}`../benchmarks/identity-biharmonic`.

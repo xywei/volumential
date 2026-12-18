@@ -60,6 +60,7 @@ from volumential.tables.identity.legendre import (
 from volumential.tables.identity.log_channel import LogDistanceChannel, PlanarChannel
 from volumential.tables.identity.region import SourceRegion
 from volumential.tables.identity.routes import (
+    _FAR_CORNER,
     _UNIT_ROUNDOFF,
     _W_ELEM,
     ROUTE_NAMES,
@@ -153,9 +154,14 @@ def make_planar_route_setup(
     The threshold comes from the potential (also for a gradient channel,
     whose rows use the potential's moments): ``kappa`` is the potential of
     the unit-density square at its centre over the largest entry of the row
-    at the node nearest the centre, both in the reference frame.  The table
-    scale is the largest entry of that central row of *channel*'s own table
-    for the unit box (``b = 1``), with the potential's log term; for a
+    at the node nearest the centre, both in the reference frame.  For a
+    kernel that grows with the distance (positive degree, such as
+    ``r^2 log r``) the largest entries lie at the far end of the 2:1
+    neighbourhood instead, and the row at the far corner of a coarser
+    neighbour across a corner of the square, ``(5, 5)`` in the reference
+    frame, taken by tensor Gauss quadrature, joins the central one.  The
+    table scale is the largest entry of those rows of *channel*'s own table
+    for the unit box (``b = 1``), with its log term (if any); for a
     gradient, which vanishes at the centre, the largest entry of the rows at
     every node of the box and at its corners and edge midpoints (at
     ``q = 1`` the centre is the only node).
@@ -184,12 +190,22 @@ def make_planar_route_setup(
     value = _value_channel(channel)
     value_row = _rows_identity(center_target, provisional, value, region,
                                _Counters())
+    value_targets = center_target
+    if value.degree > 0:
+        far = np.full((1, 2), _FAR_CORNER)
+        counts = _strip_node_counts(far, n, config.quadrature_tolerance)[0]
+        far_row = _rows_tensor(far, (int(counts[0]), int(counts[1])),
+                               provisional, value, _Counters())
+        value_row = np.concatenate([value_row, far_row], axis=-1)
+        value_targets = np.concatenate([center_target, far])
     kappa = abs(value.center_potential) / float(np.max(np.abs(value_row)))
     uncapped = max(1.0, config.error_target / (_UNIT_ROUNDOFF * amp**2 * kappa))
     tau = min(config.route_threshold_cap, uncapped)
 
+    row_targets = center_target
     if channel.target_derivative is None:
         row = value_row
+        row_targets = value_targets
     else:
         grid = np.stack(np.meshgrid(nodes, nodes, indexing="ij"), axis=-1)
         rim = np.array([[a, b] for a in (-1.0, 0.0, 1.0) for b in (-1.0, 0.0, 1.0)
@@ -199,7 +215,7 @@ def make_planar_route_setup(
     # the unit box: one reference unit is half a box width
     half = 0.5
     if channel.has_log_term:
-        row = row + channel.scale * np.log(half) * mode_integrals(c)[:, :, None]
+        row = row + channel.scale * np.log(half) * channel.log_term(row_targets, c)
     table_scale = half ** (channel.dim + channel.degree) * float(np.max(np.abs(row)))
     return RouteSetup(
         q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
@@ -305,7 +321,7 @@ def _rows_strip(
     """Route S_k with *m* Gauss nodes: rows ``(q, q, T)``, cardinal.
 
     At each node the closed-form moments of the segment across the strip:
-    of ``log r``, or of its target derivative along the segment (derivative
+    of the kernel, or of its target derivative along the segment (derivative
     axis other than ``k``) or across it (axis ``k``).
     """
     n = setup.q_order
@@ -365,7 +381,9 @@ def evaluate_planar_rows(
         shape ``(len(row_indices), q^2)`` in Volumential's mode order
         (``a0 q + a1``), in the reference frame: multiply by the region's
         length scale to the power ``dim + degree`` for physical units, after
-        adding ``scale * log(length) * M`` (:func:`mode_integrals`) for a
+        adding ``scale * log(length)`` times the channel's
+        :meth:`~volumential.tables.identity.log_channel.PlanarChannel.log_term`
+        (the mode integrals :func:`mode_integrals` for ``log r``) for a
         channel with a log term.
     :returns: counters for the build certificate.
     """

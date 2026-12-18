@@ -29,8 +29,8 @@ node cap, is refused with :class:`IdentityRouteError`: there is no fallback.
 The threshold is ``tau = min(cap, max(1, eps / (u A^3 kappa)))``: ``eps`` the
 error target relative to the table's scale, ``u`` the unit roundoff, ``A``
 the per-axis max-norm amplification of the change of basis (cubed for the
-three axes) and ``kappa`` the ratio of the box's centre potential to the
-table's scale.  At small orders the uncapped
+three axes) and ``kappa`` the ratio of the magnitude of the box's centre
+potential to the table's scale.  At small orders the uncapped
 value is in the thousands, which lets the identity run where its growth costs
 digits; the cap (default 100) keeps those rows on the quadrature routes.
 """
@@ -71,6 +71,10 @@ __all__ = [
 ROUTE_NAMES = ("V", "S0", "S1", "S2", "T")
 
 _UNIT_ROUNDOFF = 2.0**-53
+
+# The far corner of a coarser neighbour across a corner of the source box, in
+# the reference frame (the box is [-1, 1]^d, the neighbour [1, 5]^d).
+_FAR_CORNER = 5.0
 
 # Counted operation weights of the cost model: one per add or multiply, 8 per
 # division or square root, 40 per elementary function call.
@@ -167,8 +171,9 @@ class RouteSetup:
     :attr amplification: max-norm amplification of ``c`` per axis.
     :attr center_potential: the channel's potential of the unit-density
         reference box at its centre.
-    :attr table_scale: the largest entry of a central row of the unit-box
-        table, the scale the error target is relative to.
+    :attr table_scale: the largest entry of the unit-box table, from the
+        rows :func:`make_route_setup` evaluates; the scale the error target
+        is relative to.
     :attr threshold_uncapped: ``max(1, eps / (u A^3 kappa))``.
     :attr threshold: the threshold in force, the uncapped one capped.
     :attr row_node_cap: most Gauss nodes per axis of a quadrature row.
@@ -348,7 +353,14 @@ def make_route_setup(
     The table scale is taken from the table itself: the largest entry of the
     row at the node nearest the box centre, computed by the identity route
     with every face semi-analytic (a computation whose stability does not
-    depend on the threshold).
+    depend on the threshold).  For a kernel that decays with the distance
+    that row holds the table's largest entries.  For a kernel that grows
+    with it (positive degree, such as the biharmonic ``r``) they lie at the
+    far end of the 2:1 neighbourhood instead: there the scale is the largest
+    entry of the rows at the centre and at the far corner of a coarser
+    neighbour across a corner of the box, ``(5, 5, 5)`` in the reference
+    frame, whose row is taken by tensor Gauss quadrature (the identity's
+    growth there is far beyond any threshold).
 
     :arg nodes: the cardinal nodes in the reference frame; the Gauss-Legendre
         nodes of order *q_order* by default.
@@ -373,10 +385,20 @@ def make_route_setup(
     center_target = nodes[[mid, mid, mid]][None, :]
     row = _rows_identity(center_target, provisional, channel, region,
                          _Counters(), all_semianalytic=True)
+    largest = float(np.max(np.abs(row)))
+    if channel.degree > 0:
+        far = np.full((1, 3), _FAR_CORNER)
+        counts = _row_node_counts(far, n, config.quadrature_tolerance)[0]
+        far_row = _rows_tensor(far, (int(counts[0]), int(counts[1]),
+                                     int(counts[2])),
+                               provisional, channel, _Counters())
+        largest = max(largest, float(np.max(np.abs(far_row))))
     # entries of the unit box: one reference unit is half a box width
     unit = 0.5 ** (channel.dim + channel.degree)
-    table_scale = unit * float(np.max(np.abs(row)))
-    kappa = unit * j_center / table_scale
+    table_scale = unit * largest
+    # the magnitude: a kernel with a negative normalization (the 3D
+    # biharmonic's) has a negative centre potential
+    kappa = unit * abs(j_center) / table_scale
     uncapped = max(1.0, config.error_target
                    / (_UNIT_ROUNDOFF * amp**3 * kappa))
     tau = min(config.route_threshold_cap, uncapped)

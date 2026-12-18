@@ -746,8 +746,8 @@ def test_a_row_without_admissible_route_is_refused(tmp_path):
 
 
 def test_inputs_are_validated():
-    for dim, kernel_type in ((2, "Biharmonic"), (2, "Laplace-Dz"), (2, "Yukawa"),
-                             (3, "Laplace-Dx")):
+    for dim, kernel_type in ((2, "Biharmonic-Dx"), (2, "Laplace-Dz"),
+                             (2, "Yukawa"), (3, "Laplace-Dx")):
         with pytest.raises(NotImplementedError, match="supported"):
             build_identity_table(dim, kernel_type, 3)
     with pytest.raises(NotImplementedError):

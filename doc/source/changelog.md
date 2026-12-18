@@ -11,6 +11,20 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#312](https://github.com/xywei/volumential/pull/312) — extend
+  {mod}`volumential.tables.identity` to the `Biharmonic` tables in 3D
+  (`-r/(8 pi)`) and 2D (`r^2 log r/(8 pi)`), as the first rung of a
+  polyharmonic channel ladder: the face moments of `r` that the `1/r`
+  recurrence already computes, and a closed form for the edge moments of
+  `r^2 log r` from those of `log r`. Against independent
+  extended-precision references both tables are within 8e-15 of the table
+  scale at orders 3 to 16, where Duffy at its default orders is 4.8e-6 off
+  in 3D at order 8 and 2e-2 in 2D at order 16; warm, the 3D build is 26
+  times faster than Duffy at order 3 and 87 times at order 8, without
+  OpenCL. **What changes for existing callers:** nothing. Duffy quadrature
+  stays the default and the reference, the biharmonic still takes one table
+  per level, and the Laplace tables are bitwise unchanged
+  ({doc}`benchmarks/identity-biharmonic`).
 : [#310](https://github.com/xywei/volumential/pull/310) — extend
   {mod}`volumential.tables.identity` to the 2D Laplace table and its
   target-gradient tables `Laplace-Dx` and `Laplace-Dy`, from closed-form

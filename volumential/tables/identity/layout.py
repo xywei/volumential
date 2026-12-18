@@ -13,8 +13,9 @@ The public entry points of :mod:`volumential.tables.identity`:
   :class:`~volumential.tables.cache.NearFieldInteractionTableManager` through
   the external-assembly route, so that a later solve loads it from the cache.
 
-The kernels are the 3D Laplace potential and the 2D Laplace potential and its
-target gradient (:data:`SUPPORTED_IDENTITY_KERNELS`).
+The kernels are the 3D Laplace potential, the 2D Laplace potential and its
+target gradient, and the biharmonic potential in 2D and 3D
+(:data:`SUPPORTED_IDENTITY_KERNELS`).
 """
 
 from __future__ import annotations
@@ -34,6 +35,12 @@ from volumential.tables.identity.planar_routes import (
     make_planar_route_setup,
     mode_integrals,
     plan_planar_routes,
+)
+from volumential.tables.identity.polyharmonic import (
+    _BIHARMONIC_SCALE_2D,
+    _BIHARMONIC_SCALE_3D,
+    DistancePowerChannel,
+    DistancePowerLogChannel,
 )
 from volumential.tables.identity.region import AxisAlignedBox
 from volumential.tables.identity.routes import (
@@ -73,6 +80,8 @@ SUPPORTED_IDENTITY_KERNELS = (
     (2, "Laplace"),
     (2, "Laplace-Dx"),
     (2, "Laplace-Dy"),
+    (3, "Biharmonic"),
+    (2, "Biharmonic"),
 )
 
 #: The table's ``kernel_type`` (its scaling class) per supported pair, as the
@@ -82,6 +91,8 @@ _KERNEL_SCALE_TYPES: dict[tuple[int, str], str | None] = {
     (2, "Laplace"): "log",
     (2, "Laplace-Dx"): None,
     (2, "Laplace-Dy"): None,
+    (3, "Biharmonic"): None,
+    (2, "Biharmonic"): None,
 }
 
 _TARGET_DERIVATIVE_AXES = {"Laplace": None, "Laplace-Dx": 0, "Laplace-Dy": 1}
@@ -217,6 +228,10 @@ def _require_extent(name: str, value: Any) -> float:
 
 def _channel_for(dim: int, kernel_type: str) -> Any:
     """The channel that computes the table of ``(dim, kernel_type)``."""
+    if kernel_type == "Biharmonic":
+        if dim == 3:
+            return DistancePowerChannel(power=1, scale=_BIHARMONIC_SCALE_3D)
+        return DistancePowerLogChannel(power=2, scale=_BIHARMONIC_SCALE_2D)
     if dim == 3:
         return InverseDistanceChannel()
     return LogDistanceChannel(target_derivative=_TARGET_DERIVATIVE_AXES[kernel_type])
@@ -224,8 +239,10 @@ def _channel_for(dim: int, kernel_type: str) -> Any:
 
 def _sumpy_kernel_for(dim: int, kernel_type: str) -> Any:
     """The sumpy kernel the table manager attaches to ``(dim, kernel_type)``."""
-    from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
+    from sumpy.kernel import AxisTargetDerivative, BiharmonicKernel, LaplaceKernel
 
+    if kernel_type == "Biharmonic":
+        return BiharmonicKernel(dim)
     axis = _TARGET_DERIVATIVE_AXES[kernel_type]
     if axis is None:
         return LaplaceKernel(dim)
@@ -262,19 +279,37 @@ def _to_physical(
     channel: Any,
     region: AxisAlignedBox,
     setup: RouteSetup,
+    xi: np.ndarray | None = None,
+    rows: np.ndarray | None = None,
 ) -> None:
     """Turn reference-frame values into physical table values, in place.
 
-    The values scale with the half-width ``w`` as ``w^(dim + degree)``; the 2D
-    potential also gains ``scale * log(w)`` times the mode integrals over the
-    reference square (*modes* indexes the mode of each value, or ``None`` for
-    whole rows).
+    The values scale with the half-width ``w`` as ``w^(dim + degree)``; a 2D
+    channel with a log term also gains ``scale * log(w)`` times its
+    :meth:`~volumential.tables.identity.log_channel.PlanarChannel.log_term`:
+    the mode integrals over the reference square for ``log r``, the same for
+    every target, or the moments of ``|u - xi|^2`` for ``r^2 log r``, which
+    depend on the target.  *modes* indexes the mode of each value (``None``
+    for whole rows, ``values`` of shape ``(T, q^2)``); *xi* are the targets
+    of the rows in the reference frame and *rows* the row of each value.
     """
     w = region.length_scale
     if getattr(channel, "has_log_term", False):
-        m = mode_integrals(setup.change_of_basis).ravel()
-        shift = channel.scale * math.log(w) * (m if modes is None else m[modes])
-        values += shift
+        if isinstance(channel, LogDistanceChannel):
+            m = mode_integrals(setup.change_of_basis).ravel()
+            shift = channel.scale * math.log(w) * (m if modes is None else m[modes])
+            values += shift
+        else:
+            if xi is None:
+                raise ValueError("a target-dependent log term needs the targets")
+            term = channel.log_term(xi, setup.change_of_basis)
+            # (q^2, T); explicit sizes, so that no targets give (q^2, 0)
+            term = term.reshape(term.shape[0] * term.shape[1], term.shape[2])
+            factor = channel.scale * math.log(w)
+            if modes is None:
+                values += factor * term.T
+            else:
+                values += factor * term[modes, rows]
     _scale_by_length(values, w, channel.dim + channel.degree)
 
 
@@ -294,7 +329,9 @@ def identity_cardinal_rows(
     :class:`~volumential.tables.table.NearFieldInteractionTable`.  The kernel
     is ``1/(4 pi r)`` in 3D; in 2D it is ``-(1/(2 pi)) log r`` for
     ``"Laplace"`` and its derivative in the target's ``x`` or ``y`` for
-    ``"Laplace-Dx"`` and ``"Laplace-Dy"``.
+    ``"Laplace-Dx"`` and ``"Laplace-Dy"``.  For ``"Biharmonic"`` it is
+    ``-r / (8 pi)`` in 3D and ``r^2 log r / (8 pi)`` in 2D, as
+    :class:`sumpy.kernel.BiharmonicKernel` has it.
 
     :arg targets: target points of shape ``(T, d)``, ``d`` 2 or 3, in the same
         frame, anywhere: inside the box, outside it, or on its faces, edges
@@ -302,8 +339,9 @@ def identity_cardinal_rows(
     :arg kernel_type: one of the kernels of :data:`SUPPORTED_IDENTITY_KERNELS`
         for that dimension.
     :returns: an array of shape ``(T, q^d)``: in 3D entry ``[t, a0 q^2 + a1 q +
-        a2]`` is ``int l_a0(y0) l_a1(y1) l_a2(y2) / (4 pi |x_t - y|) dy``; in 2D
-        entry ``[t, a0 q + a1]`` is ``int l_a0(y0) l_a1(y1) G(x_t - y) dy``.
+        a2]`` is ``int l_a0(y0) l_a1(y1) l_a2(y2) G(x_t - y) dy``; in 2D entry
+        ``[t, a0 q + a1]`` is ``int l_a0(y0) l_a1(y1) G(x_t - y) dy``, ``G``
+        the kernel.
     :raises NotImplementedError: for a kernel this release does not build.
     :raises IdentityRouteError: if some target has no admissible route.
     """
@@ -330,7 +368,7 @@ def identity_cardinal_rows(
         out[idx] = values
 
     _evaluate(xi, setup, channel, region, store)
-    _to_physical(out, None, channel, region, setup)
+    _to_physical(out, None, channel, region, setup, xi=xi)
     if not np.all(np.isfinite(out)):
         bad = int(np.flatnonzero(~np.all(np.isfinite(out), axis=1))[0])
         raise IdentityRouteError(
@@ -344,12 +382,15 @@ def _scale_by_length(values: np.ndarray, length: float, power: int) -> None:
     """Multiply *values* in place by ``length**power``, one factor at a time.
 
     The power itself can overflow where the scaled values are representable.
+    A value that overflows becomes infinite without a warning: the callers
+    refuse a non-finite result.
     """
-    for _ in range(abs(int(power))):
-        if power > 0:
-            values *= length
-        else:
-            values /= length
+    with np.errstate(over="ignore"):
+        for _ in range(abs(int(power))):
+            if power > 0:
+                values *= length
+            else:
+                values /= length
 
 
 def _physical_nodes(q: int, extent: float) -> np.ndarray:
@@ -376,9 +417,14 @@ def build_identity_table(
     ``mode_normalizers`` a Duffy build computes, which the 2D Laplace level
     scaling uses.
 
+    The biharmonic tables have no single-table level law in Volumential's
+    List 1 path: a solve uses one table per source box level, so build (or
+    register) one per level it needs.
+
     :arg dim: spatial dimension, 2 or 3.
-    :arg kernel_type: ``"Laplace"`` in 3D; ``"Laplace"``, ``"Laplace-Dx"`` or
-        ``"Laplace-Dy"`` in 2D (:data:`SUPPORTED_IDENTITY_KERNELS`).
+    :arg kernel_type: ``"Laplace"`` or ``"Biharmonic"`` in 3D; ``"Laplace"``,
+        ``"Laplace-Dx"``, ``"Laplace-Dy"`` or ``"Biharmonic"`` in 2D
+        (:data:`SUPPORTED_IDENTITY_KERNELS`).
     :arg q_order: nodes per axis, from 1 to ``config.max_q_order``.
     :arg source_box_level: the table is for boxes of width
         ``root_extent * 2**(-source_box_level)``.
@@ -460,7 +506,7 @@ def build_identity_table(
         stats = evaluate_planar_rows(xi, setup, plan, channel, region, scatter)
     else:
         stats = evaluate_rows(xi, setup, plan, channel, region, scatter)
-    _to_physical(values, mode, channel, region, setup)
+    _to_physical(values, mode, channel, region, setup, xi=xi, rows=row_of_entry)
     t_rows = time.perf_counter()
 
     if not np.all(np.isfinite(values)):

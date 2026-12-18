@@ -134,6 +134,7 @@ complete-2d-windowed
 complete-3d-windowed
 identity-laplace3d
 identity-laplace2d
+identity-biharmonic
 ```
 
 {doc}`near-field-feasibility` compares interpolation and matrix factorization
@@ -154,6 +155,9 @@ and memory, and records how the small-order route cap was chosen.
 
 {doc}`identity-laplace2d` does the same for the 2D Laplace potential and
 gradient tables (`Laplace`, `Laplace-Dx`, `Laplace-Dy`).
+
+{doc}`identity-biharmonic` does the same for the 3D and 2D biharmonic
+tables.
 
 {doc}`native-volume` measures uniform and graded native Laplace volume solves,
 including memory and accuracy as quadrature, expansion order, and target radius vary.
