@@ -303,7 +303,8 @@ def _to_physical(
             if xi is None:
                 raise ValueError("a target-dependent log term needs the targets")
             term = channel.log_term(xi, setup.change_of_basis)
-            term = term.reshape(-1, term.shape[-1])  # (q^2, T)
+            # (q^2, T); explicit sizes, so that no targets give (q^2, 0)
+            term = term.reshape(term.shape[0] * term.shape[1], term.shape[2])
             factor = channel.scale * math.log(w)
             if modes is None:
                 values += factor * term.T
