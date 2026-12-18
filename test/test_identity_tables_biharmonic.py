@@ -29,6 +29,7 @@ polynomial source.  These tests check
 from __future__ import annotations
 
 import csv
+import itertools
 import math
 import pathlib
 
@@ -161,6 +162,40 @@ def _read_back(table, entry_ids):
     canonical = np.asarray(info["canonical_entry_ids"], dtype=np.int64)[entry_ids]
     scales = np.asarray(info["canonical_scales"], dtype=np.float64)[entry_ids]
     return scales * table.get_entry_data_for_full_indices(canonical)
+
+
+def _stored_value(table, entry_id):
+    """Value of any full entry of a compact table, through its images.
+
+    The stored entries are one representative per orbit of the symmetries of
+    the cube (square) acting on (case, source mode, target point) together;
+    the kernel is radial, so the value is invariant and one image of the
+    entry is stored.  Unlike :func:`_read_back` this needs no orbit map of
+    the whole table, which at high order in 3D is larger than the table.
+    """
+    dim, q = table.dim, table.quad_order
+    nq = q**dim
+    shape = (q,) * dim
+    case, rest = divmod(int(entry_id), nq * nq)
+    mode, tgt = divmod(rest, nq)
+    cv = np.asarray(table.interaction_case_vecs[case], dtype=int)
+    mode_ax = np.array(np.unravel_index(mode, shape))
+    tgt_ax = np.array(np.unravel_index(tgt, shape))
+    stored_ids, stored_vals = table.get_reduced_table_data()
+    for perm in itertools.permutations(range(dim)):
+        for flips in itertools.product((False, True), repeat=dim):
+            f = np.array(flips)
+            new_cv = np.where(f, -cv, cv)[list(perm)]
+            new_mode = np.where(f, q - 1 - mode_ax, mode_ax)[list(perm)]
+            new_tgt = np.where(f, q - 1 - tgt_ax, tgt_ax)[list(perm)]
+            new_case = int(table.case_indices[table.case_encode(new_cv.tolist())])
+            new_id = (new_case * nq * nq
+                      + int(np.ravel_multi_index(new_mode, shape)) * nq
+                      + int(np.ravel_multi_index(new_tgt, shape)))
+            pos = np.searchsorted(stored_ids, new_id)
+            if pos < stored_ids.size and stored_ids[pos] == new_id:
+                return float(stored_vals[pos])
+    raise AssertionError(f"no stored image of entry {entry_id}")
 
 
 def _reference_generator(dim):
@@ -884,7 +919,7 @@ def test_other_kernels_are_still_not_built():
 def test_whole_table_matches_high_precision_references(dim, q):
     refs = [r for r in _references(dim, q) if r["case"] >= 0]
     table, cert = build_identity_table(dim, "Biharmonic", q)
-    got = _read_back(table, np.array([r["entry_id"] for r in refs]))
+    got = np.array([_stored_value(table, r["entry_id"]) for r in refs])
     want = np.array([r["value"] for r in refs])
     assert np.max(np.abs(got - want)) < REFERENCE_BAR * refs[0]["scale"]
     assert sum(cert.rows_by_route.values()) == cert.n_rows
