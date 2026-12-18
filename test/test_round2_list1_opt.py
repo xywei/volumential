@@ -14,6 +14,7 @@ import pytest
 from lanky.ledger import Status
 from loopty import Rows, Schedule
 from loopty.executor import emit_code
+from loopty.tools import inspect as loopty_inspect
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -840,10 +841,10 @@ def test_wave4_pde_compressed_list1_gpu_tiled_large_3d_parity() -> None:
     rng = np.random.default_rng(2026)
 
     # Verify codegen has zero __local, zero barriers, coalesced T_cases_T reads.
-    rep = (
-        pde_compressed_list1_gpu_tiled_schedule(8, 64)
-        .specialize({"T_val": np.float64})
-        .inspect()
+    rep = loopty_inspect(
+        pde_compressed_list1_gpu_tiled_schedule(8, 64).specialize(
+            {"T_val": np.float64}
+        )
     )
     assert rep.local_mem_bytes == 0
     assert "T_cases_T[" in rep.code

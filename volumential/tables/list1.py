@@ -10,7 +10,7 @@ copying arrays back to host CPU BLAS, this module:
 2. Pre-encodes target-centric CSR neighbor metadata ``(sbox, mat_id, case_id,
    scale)`` sorted by ``(mat_id, case_id)`` per target box once per traversal
    layout and uploads it to the OpenCL device.
-3. Executes List 1 entirely on device via top-level polymorphic ``loopty 0.9/0.10``
+3. Executes List 1 entirely on device via top-level polymorphic ``loopty 0.11``
    ``loopty.kernel`` definitions (plus optional rank-1 2D Laplace
    logarithmic displacement and exterior-normalizer passes):
 
@@ -37,7 +37,6 @@ from typing import Any
 import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
-from lanky.prelude import Nat, Real
 from volumential._runtime.device import (
     _array_layout_cache_token,
     choose_gpu_2d_wg,
@@ -74,7 +73,9 @@ from loopty import (
     Distinct,
     DType,
     Fin,
+    Nat,
     Ragged,
+    Real,
     Rows,
     Schedule,
     Scratch,
@@ -1378,6 +1379,7 @@ def execute_list1_loopy(
                 "pair_sbox",
                 "pair_mat_id",
                 "pair_case",
+                "pair_scale",
             ),
             auto_events=True,
             max_pairs=max_pairs_val,
@@ -1504,6 +1506,7 @@ def execute_list1_loopy(
                         "pair_sbox",
                         "pair_mat_id",
                         "pair_case",
+                        "pair_scale",
                     ),
                     auto_events=True,
                     canon_mats=canon_mats_dev,

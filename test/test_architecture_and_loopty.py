@@ -11,10 +11,11 @@ Enforces three repository-wide invariants without requiring an OpenCL device:
 2. **Zero raw ``loopy`` / ``make_kernel``** anywhere under ``volumential/``
    except the single justified dynamic symbolic Duffy AST compiler in
    ``volumential/tables/table.py``.
-3. **Complete Loopty 0.8 obligation & schedule discharge** (0 ``REFUTED``) for
+3. **Complete Loopty 0.11 obligation & schedule discharge** (0 ``REFUTED``) for
    every top-level ``@kernel`` across all 6 kernel modules in ``volumential/``,
    plus an exhaustiveness check ensuring newly added ``@kernel`` definitions
-   cannot bypass the gate.
+   cannot bypass the gate, and static GPU performance budget gates via
+   :func:`loopty.tools.assert_perf_budget`.
 """
 
 from __future__ import annotations
@@ -25,9 +26,8 @@ from pathlib import Path
 
 import numpy as np
 from lanky.ledger import Status
-from loopty.kernel import Kernel as LooptyKernel
-from loopty.oracle import IslOracle
-from loopty.typing import facts_for
+from loopty import IslOracle, Kernel as LooptyKernel, facts_for
+from loopty.tools import assert_perf_budget
 
 import volumential
 from volumential._runtime import tensor_ops
@@ -1215,4 +1215,188 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     assert not missing, (
         "Loopty @kernel definitions missing from CI obligation gate: "
         f"{sorted(missing)}"
+    )
+
+
+def test_flagship_gpu_schedules_perf_budgets() -> None:
+    """Gate Volumential's critical GPU schedules with ``assert_perf_budget``.
+
+    Runs purely statically (no OpenCL GPU required) against ``loopty``'s
+    ``generic_gpu`` profile so warp-coalescing, ``__local`` memory, register,
+    barrier, or occupancy regressions fail fast in CI.
+    """
+    # 1. Dense List-1 cooperative __local GPU (q=64, f64): unit-stride coalesced
+    rep = assert_perf_budget(
+        tables_list1.list1_canon_local_gpu_schedule(
+            64, 64, accumulate=False
+        ).specialize(
+            {"T_coef": np.float64, "T_mat": np.float64, "T_res": np.float64}
+        ),
+        device="generic_gpu",
+        shape_hints={"n_q": 64, "n_tboxes": 1024, "n_pairs": 27},
+        max_local_bytes=4096,
+        max_private_bytes=64,
+        min_occupancy_pct=50.0,
+        max_strided_reads=0,
+        max_strided_writes=0,
+        max_barriers=2,
+    )
+    assert not [w for w in rep.warnings if w.severity == "high"], rep.warnings
+
+    # 2. Dense List-1 CSR GPU fallback (wg=64, f64): zero warnings, coalesced
+    assert_perf_budget(
+        tables_list1.list1_canon_csr_gpu_schedule("gpu", 64).specialize(
+            {
+                "T_coef": np.float64,
+                "T_mat": np.float64,
+                "T_res": np.float64,
+                "accumulate": False,
+            }
+        ),
+        device="generic_gpu",
+        shape_hints={"n_q": 64, "n_tboxes": 1024},
+        max_local_bytes=0,
+        max_private_bytes=64,
+        min_occupancy_pct=70.0,
+        max_strided_reads=0,
+        max_strided_writes=0,
+        max_barriers=0,
+        allow_warnings=False,
+    )
+
+    # 3. PDE-conforming compressed List-1 cooperative __local GPU (128x64, wg=32)
+    rep = assert_perf_budget(
+        pde_kernels.pde_compressed_list1_local_gpu_schedule(
+            128, 64, 32
+        ).specialize({"T_val": np.float64}),
+        device="generic_gpu",
+        shape_hints={"n_src": 128, "n_tgt": 64, "n_tboxes": 1024, "n_pairs": 27},
+        max_local_bytes=4096,
+        max_private_bytes=64,
+        min_occupancy_pct=40.0,
+        max_strided_reads=0,
+        max_strided_writes=0,
+        max_barriers=2,
+    )
+    assert not [w for w in rep.warnings if w.severity == "high"], rep.warnings
+
+    # 4. PDE-conforming compressed List-1 register-tiled GPU (8-box f64 & 4-box
+    #    c128): zero __local, zero barriers, zero strided accesses, zero warnings.
+    for tile_b, dtype, hints in (
+        (
+            8,
+            np.float64,
+            {"n_src": 208, "n_tgt": 196, "n_groups": 128, "n_pairs": 27},
+        ),
+        (
+            4,
+            np.complex128,
+            {"n_src": 160, "n_tgt": 140, "n_groups": 128, "n_pairs": 27},
+        ),
+    ):
+        assert_perf_budget(
+            pde_kernels.pde_compressed_list1_gpu_tiled_schedule(
+                tile_b, 64
+            ).specialize({"T_val": dtype}),
+            device="generic_gpu",
+            shape_hints=hints,
+            max_local_bytes=0,
+            max_private_bytes=128,
+            min_occupancy_pct=40.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=0,
+            allow_warnings=False,
+        )
+
+    # 5. PDE-conforming compressed List-1 CSR GPU fallback: 100% occ, 0 warnings
+    assert_perf_budget(
+        pde_kernels.pde_compressed_list1_csr_schedule("gpu", 64, 1).specialize(
+            {"T_val": np.float64}
+        ),
+        device="generic_gpu",
+        shape_hints={"n_src": 128, "n_tgt": 128, "n_tboxes": 1024},
+        max_local_bytes=0,
+        max_private_bytes=64,
+        min_occupancy_pct=75.0,
+        max_strided_reads=0,
+        max_strided_writes=0,
+        max_barriers=0,
+        allow_warnings=False,
+    )
+
+    # 6. Cooperative __local-staged last-axis contraction GPU kernel (DMK s4/s6):
+    #    100% occupancy, single barrier, zero strided accesses, zero warnings.
+    for cap, wc, tb, n_in, n_out in ((64, 32, 8, 32, 32), (16, 16, 16, 16, 16)):
+        assert_perf_budget(
+            tensor_ops.contract_last_axis_gpu_schedule(cap, wc, tb).specialize(
+                {
+                    "T_x": np.float64,
+                    "T_mat": np.float64,
+                    "T_out": np.float64,
+                    "take_real": False,
+                    "accumulate": False,
+                }
+            ),
+            device="generic_gpu",
+            shape_hints={"outer": 4096, "n_in": n_in, "n_out": n_out},
+            max_local_bytes=8192,
+            max_private_bytes=64,
+            min_occupancy_pct=75.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=1,
+            allow_warnings=False,
+        )
+
+    # 7. Fused 2D DMK contractions (p2pw & pw2p): single barrier, coalesced batch
+    #    reads/writes (at most 1 strided read from the tiny L1-resident 1D matrix).
+    for s_in, s_out, x_dt, m_dt, o_dt in (
+        ((9, 9), (13, 7), np.float64, np.complex128, np.complex128),
+        ((13, 7), (9, 9), np.complex128, np.complex128, np.float64),
+    ):
+        sched = tensor_ops.fused_tensor_contract_schedule(
+            2,
+            s_in,
+            s_out,
+            x_dtype=x_dt,
+            mat_dtype=m_dt,
+            out_dtype=o_dt,
+            transform_kind="gpu",
+        )
+        assert sched is not None
+        assert_perf_budget(
+            sched,
+            device="generic_gpu",
+            shape_hints={"nb": 1024},
+            max_local_bytes=4096,
+            max_private_bytes=64,
+            min_occupancy_pct=70.0,
+            max_strided_reads=1,
+            max_strided_writes=0,
+            max_barriers=1,
+        )
+
+    # 8. Fused 3D DMK forward __local contraction: bounded __local & __private,
+    #    coalesced batch writes, healthy occupancy.
+    sched_3d_fwd = tensor_ops.fused_tensor_contract_schedule(
+        3,
+        (6, 6, 4),
+        (4, 6, 6),
+        x_dtype=np.float64,
+        mat_dtype=np.float64,
+        out_dtype=np.float64,
+        transform_kind="gpu",
+    )
+    assert sched_3d_fwd is not None
+    assert_perf_budget(
+        sched_3d_fwd,
+        device="generic_gpu",
+        shape_hints={"nb": 1024},
+        max_local_bytes=4096,
+        max_private_bytes=64,
+        min_occupancy_pct=40.0,
+        max_strided_reads=1,
+        max_strided_writes=0,
+        max_barriers=2,
     )
