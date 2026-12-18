@@ -305,6 +305,7 @@ class FPNDSumpyExpansionWrangler(
         self._list4_geometry_cache = None
         self._kernel_repr_cache: dict[Any, str] = {}
         self._last_stage_zero = False
+        self._pde_accumulate_pot: Any = None
         self.list4_precompute = list4_precompute
 
         self._init_list4_upsampling(list4_upsampling, self.tree.dimensions)
@@ -754,7 +755,12 @@ class FPNDSumpyExpansionWrangler(
         if all(len(tb) == 0 for tb in target_boxes_by_source_level):
             timing_start = self._start_stage_timing()
             self._last_stage_zero = True
-            return self.output_zeros(self._actx), self._stage_timing(timing_start)
+            out = (
+                None
+                if getattr(self, "_driver_skip_empty_stage_alloc", False)
+                else self.output_zeros(self._actx)
+            )
+            return out, self._stage_timing(timing_start)
         self._last_stage_zero = False
         return self._timed_sumpy_stage(
             SumpyExpansionWrangler.eval_multipoles,
@@ -775,9 +781,12 @@ class FPNDSumpyExpansionWrangler(
         timing_start = self._start_stage_timing()
         if len(lists) == 0:
             self._last_stage_zero = True
-            return self.local_expansion_zeros(self._actx), self._stage_timing(
-                timing_start
+            out = (
+                None
+                if getattr(self, "_driver_skip_empty_stage_alloc", False)
+                else self.local_expansion_zeros(self._actx)
             )
+            return out, self._stage_timing(timing_start)
         self._last_stage_zero = False
 
         def gather_coordinates(sources, indices):
@@ -927,8 +936,13 @@ class FPNDSumpyExpansionWrangler(
             is self.traversal.level_start_target_box_nrs
             and target_boxes is self.traversal.target_boxes
         ):
+            out_pot = self._pde_accumulate_pot
+            self._pde_accumulate_pot = None
             return self._pde_conforming_engine.eval_locals(
-                level_start_target_box_nrs, target_boxes, local_exps
+                level_start_target_box_nrs,
+                target_boxes,
+                local_exps,
+                out_pot=out_pot,
             )
         return self._timed_sumpy_stage(
             SumpyExpansionWrangler.eval_locals,

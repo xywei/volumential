@@ -53,6 +53,11 @@ class PDEConformingConfig:
         the caller. Set to ``False`` (or pass ``canonical_src_weights=True`` to
         :func:`~volumential.fmm.driver.drive_volume_fmm`) to skip this check on
         the hot path.
+    :arg list1_stream_threshold_bytes: Byte threshold above which compressed
+        List 1 interaction tables ``T_cases_T`` stay on host and are streamed
+        case-by-case via double-buffered async H2D transfers
+        (:func:`loopty.stream_batches`) instead of residing in device VRAM
+        (default ``128 * 1024 * 1024``, i.e. 128 MiB).
     """
 
     enabled: bool = True
@@ -63,6 +68,7 @@ class PDEConformingConfig:
     reuse_encoded_src: bool = True
     transform: str = "auto"
     verify_reuse_encoded_src: bool = True
+    list1_stream_threshold_bytes: int = 128 * 1024 * 1024
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -85,6 +91,18 @@ class PDEConformingConfig:
                 )
             if int(self.harm_deg) < 0:
                 raise ValueError(f"harm_deg must be non-negative, got {self.harm_deg!r}")
+        if isinstance(self.list1_stream_threshold_bytes, bool) or not isinstance(
+            self.list1_stream_threshold_bytes, (int, np.integer)
+        ):
+            raise TypeError(
+                "list1_stream_threshold_bytes must be a non-negative int, "
+                f"got {type(self.list1_stream_threshold_bytes).__name__}"
+            )
+        if int(self.list1_stream_threshold_bytes) < 0:
+            raise ValueError(
+                "list1_stream_threshold_bytes must be non-negative, "
+                f"got {self.list1_stream_threshold_bytes!r}"
+            )
 
 
 def normalize_pde_conforming_config(
