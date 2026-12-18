@@ -73,7 +73,7 @@ ROUTE_NAMES = ("V", "S0", "S1", "S2", "T")
 _UNIT_ROUNDOFF = 2.0**-53
 
 # The far corner of a coarser neighbour across a corner of the source box, in
-# the reference frame (the box is [-1, 1]^3, the neighbour [1, 5]^3).
+# the reference frame (the box is [-1, 1]^d, the neighbour [1, 5]^d).
 _FAR_CORNER = 5.0
 
 # Counted operation weights of the cost model: one per add or multiply, 8 per
