@@ -29,7 +29,7 @@ with statically checked CPU and GPU OpenCL schedules:
   or barrier overhead (24-box ``float64`` / 12-box ``complex128`` on discrete
   GPUs, 8-box / 4-box on smaller GPUs).
 - ``pde_stream_case_list1`` and ``pde_stream_case_list1_tiled``: single-case
-  List 1 accumulation kernels driven by :func:`loopty.stream_batches` for
+  List 1 accumulation kernels driven by ``loopty.stream_batches`` for
   double-buffered host-streamed high-order 3D tables without device VRAM blowup.
 - ``pde_compressed_list1_add_disp``: rank-1 2D Laplace displacement sum.
 - ``pde_direct_add_l2p`` and ``pde_gather_scale_slice``: zero-copy strided
@@ -1410,7 +1410,7 @@ class PDEList1StreamStep:
 
 @dataclass(frozen=True)
 class PDEList1StreamPlan:
-    """Case-grouped, conflict-free streaming List 1 plan for :func:`loopty.stream_batches`."""
+    """Case-grouped, conflict-free streaming List 1 plan for ``loopty.stream_batches``."""
 
     n_tboxes: int
     tile_b: int
@@ -2354,7 +2354,7 @@ def run_streamed_list1(
     force_gemm: bool = False,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
-    """Execute double-buffered host-streamed compressed List 1 via :func:`loopty.stream_batches`.
+    """Execute double-buffered host-streamed compressed List 1 via ``loopty.stream_batches``.
 
     Zeroes ``u_H_dev`` first, then streams each active case matrix
     ``T_cases_T_host[c]`` across conflict-free ``Distinct`` rounds using
