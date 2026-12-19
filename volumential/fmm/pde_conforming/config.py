@@ -56,7 +56,7 @@ class PDEConformingConfig:
     :arg list1_stream_threshold_bytes: Byte threshold above which compressed
         List 1 interaction tables ``T_cases_T`` stay on host and are streamed
         case-by-case via double-buffered async H2D transfers
-        (:func:`loopty.stream_batches`) instead of residing in device VRAM
+        (``loopty.stream_batches``) instead of residing in device VRAM
         (default ``128 * 1024 * 1024``, i.e. 128 MiB).
     """
 
