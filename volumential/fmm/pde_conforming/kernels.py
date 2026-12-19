@@ -127,12 +127,18 @@ T_val = DType("T_val", default=Real, kind="inexact")
     n_tgt_pad,
     n_slots,
     n_lanes,
+    reg_m,
+    wg_m,
+    n_m_pad,
+    n_k_pad,
+    n_n_pad,
+    n_t_tgt,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
     "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b k_max "
     "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad "
-    "n_slots n_lanes"
+    "n_slots n_lanes reg_m wg_m n_m_pad n_k_pad n_n_pad n_t_tgt"
 )
 
 
@@ -176,6 +182,8 @@ def pde_zero_2d(out: Arr[Fin[n_tboxes], Fin[n_tgt], T_val]):
 def pde_verify_canonical_weights(
     n_b_iters: Nat,
     n_t_iters: Nat,
+    b_off: Nat,
+    t_off: Nat,
     src_w: Arr[Fin[n_pts], T_val],
     src_f: Arr[Fin[n_pts], T_val],
     box_gidx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
@@ -192,10 +200,12 @@ def pde_verify_canonical_weights(
     for slot in slot_diff.dom:
         for lane in slot_diff.dom[slot]:
             if (
-                slot < n_active_boxes
-                and lane < n_q
-                and n_b_iters > 0
+                n_b_iters > 0
                 and n_t_iters > 0
+                and b_off >= 0
+                and t_off >= 0
+                and b_off + n_b_iters * n_slots <= n_active_boxes
+                and t_off + n_t_iters * n_lanes <= n_q
             ):
                 if is_complex:
                     slot_diff[slot, lane] = reduce_max(
@@ -203,18 +213,20 @@ def pde_verify_canonical_weights(
                             real(
                                 src_w[
                                     box_gidx[
-                                        kb * n_slots + slot, kt * n_lanes + lane
+                                        b_off + kb * n_slots + slot,
+                                        t_off + kt * n_lanes + lane,
                                     ]
                                 ]
                             )
                             * (
-                                inv_box_vol[kb * n_slots + slot]
-                                * inv_w_unit[kt * n_lanes + lane]
+                                inv_box_vol[b_off + kb * n_slots + slot]
+                                * inv_w_unit[t_off + kt * n_lanes + lane]
                             )
                             - real(
                                 src_f[
                                     box_gidx[
-                                        kb * n_slots + slot, kt * n_lanes + lane
+                                        b_off + kb * n_slots + slot,
+                                        t_off + kt * n_lanes + lane,
                                     ]
                                 ]
                             )
@@ -223,33 +235,34 @@ def pde_verify_canonical_weights(
                             imag(
                                 src_w[
                                     box_gidx[
-                                        kb * n_slots + slot, kt * n_lanes + lane
+                                        b_off + kb * n_slots + slot,
+                                        t_off + kt * n_lanes + lane,
                                     ]
                                 ]
                             )
                             * (
-                                inv_box_vol[kb * n_slots + slot]
-                                * inv_w_unit[kt * n_lanes + lane]
+                                inv_box_vol[b_off + kb * n_slots + slot]
+                                * inv_w_unit[t_off + kt * n_lanes + lane]
                             )
                             - imag(
                                 src_f[
                                     box_gidx[
-                                        kb * n_slots + slot, kt * n_lanes + lane
+                                        b_off + kb * n_slots + slot,
+                                        t_off + kt * n_lanes + lane,
                                     ]
                                 ]
                             )
                         )
                         for kb in Fin[n_b_iters]
                         for kt in Fin[n_t_iters]
-                        if kb * n_slots + slot < n_active_boxes
-                        and kt * n_lanes + lane < n_q
                     )
                     slot_ref[slot, lane] = reduce_max(
                         abs(
                             real(
                                 src_f[
                                     box_gidx[
-                                        kb * n_slots + slot, kt * n_lanes + lane
+                                        b_off + kb * n_slots + slot,
+                                        t_off + kt * n_lanes + lane,
                                     ]
                                 ]
                             )
@@ -258,49 +271,50 @@ def pde_verify_canonical_weights(
                             imag(
                                 src_f[
                                     box_gidx[
-                                        kb * n_slots + slot, kt * n_lanes + lane
+                                        b_off + kb * n_slots + slot,
+                                        t_off + kt * n_lanes + lane,
                                     ]
                                 ]
                             )
                         )
                         for kb in Fin[n_b_iters]
                         for kt in Fin[n_t_iters]
-                        if kb * n_slots + slot < n_active_boxes
-                        and kt * n_lanes + lane < n_q
                     )
                 else:
                     slot_diff[slot, lane] = reduce_max(
                         abs(
                             src_w[
-                                box_gidx[kb * n_slots + slot, kt * n_lanes + lane]
+                                box_gidx[
+                                    b_off + kb * n_slots + slot,
+                                    t_off + kt * n_lanes + lane,
+                                ]
                             ]
                             * (
-                                inv_box_vol[kb * n_slots + slot]
-                                * inv_w_unit[kt * n_lanes + lane]
+                                inv_box_vol[b_off + kb * n_slots + slot]
+                                * inv_w_unit[t_off + kt * n_lanes + lane]
                             )
                             - src_f[
-                                box_gidx[kb * n_slots + slot, kt * n_lanes + lane]
+                                box_gidx[
+                                    b_off + kb * n_slots + slot,
+                                    t_off + kt * n_lanes + lane,
+                                ]
                             ]
                         )
                         for kb in Fin[n_b_iters]
                         for kt in Fin[n_t_iters]
-                        if kb * n_slots + slot < n_active_boxes
-                        and kt * n_lanes + lane < n_q
                     )
                     slot_ref[slot, lane] = reduce_max(
                         abs(
                             src_f[
-                                box_gidx[kb * n_slots + slot, kt * n_lanes + lane]
+                                box_gidx[
+                                    b_off + kb * n_slots + slot,
+                                    t_off + kt * n_lanes + lane,
+                                ]
                             ]
                         )
                         for kb in Fin[n_b_iters]
                         for kt in Fin[n_t_iters]
-                        if kb * n_slots + slot < n_active_boxes
-                        and kt * n_lanes + lane < n_q
                     )
-            else:
-                slot_diff[slot, lane] = 0.0
-                slot_ref[slot, lane] = 0.0
 
 
 @kernel
@@ -599,8 +613,11 @@ def pde_stream_case_list1(
 
 @kernel
 def pde_stream_case_list1_tiled(
+    n_h: Nat,
+    t_h_offset: Nat,
+    u_h_offset: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
-    T_case: Arr[Fin[n_src], Fin[n_tgt], T_val],
+    T_case: Arr[Fin[n_src], Fin[n_t_tgt], T_val],
     tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
     sbox_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_active_boxes]],
     scale: Arr[Fin[n_g], Fin[tile_b], T_val],
@@ -610,16 +627,207 @@ def pde_stream_case_list1_tiled(
 ):
     """Register-tiled GPU streamed List 1 case kernel accumulating ``T_case`` into ``u_H``."""
     for g in tbox_idx.dom:
-        for h in u_H.dom[0]:
-            y = scratch(tbox_idx.dom[g], dtype=T_val)
-            for bi0 in tbox_idx.dom[g]:
-                y[bi0] = 0.0
-            for m in src_l2.dom[0]:
-                t_val = T_case[m, h]
-                for bi in tbox_idx.dom[g]:
-                    y[bi] += (scale[g, bi] * src_l2[sbox_idx[g, bi], m]) * t_val
-            for bi_out in tbox_idx.dom[g]:
-                u_H[tbox_idx[g, bi_out], h] += y[bi_out]
+        for h in Fin[n_h]:
+            if (
+                t_h_offset >= 0
+                and u_h_offset >= 0
+                and t_h_offset + h < n_t_tgt
+                and u_h_offset + h < n_tgt
+            ):
+                y = scratch(tbox_idx.dom[g], dtype=T_val)
+                for bi0 in tbox_idx.dom[g]:
+                    y[bi0] = 0.0
+                for m in src_l2.dom[0]:
+                    t_val = T_case[m, t_h_offset + h]
+                    for bi in tbox_idx.dom[g]:
+                        y[bi] += (scale[g, bi] * src_l2[sbox_idx[g, bi], m]) * t_val
+                for bi_out in tbox_idx.dom[g]:
+                    u_H[tbox_idx[g, bi_out], u_h_offset + h] += y[bi_out]
+
+
+@kernel
+def pde_stream_case_list1_gemm(
+    n_gh: Nat,
+    n_gk: Nat,
+    n_krem: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_case: Arr[Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[reg_m], Fin[wg_m], Distinct[Fin[n_tboxes]]],
+    sbox_idx: Arr[Fin[n_g], Fin[reg_m], Fin[wg_m], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_g], Fin[reg_m], Fin[wg_m], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    reg_m: Const[int] = 4,
+    wg_m: Const[int] = 16,
+    reg_n: Const[int] = 4,
+    wg_n: Const[int] = 16,
+    bk: Const[int] = 16,
+):
+    """2D ``__local`` K-tiled register-blocked case-GEMM accumulating ``T_case`` into ``u_H``."""
+    bm = reg_m * wg_m
+    bn = reg_n * wg_n
+    for g in tbox_idx.dom:
+        for gh in Fin[n_gh]:
+            if (
+                n_gk >= 0
+                and n_krem >= 0
+                and gh * bn + bn <= n_tgt
+                and n_gk * bk + n_krem <= n_src
+            ):
+                acc = scratch((wg_m, wg_n, reg_m, reg_n), dtype=T_val)
+                for lm0 in acc.dom:
+                    for ln0 in acc.dom[lm0]:
+                        for r0 in acc.dom[lm0, ln0]:
+                            for c0 in acc.dom[lm0, ln0, r0]:
+                                acc[lm0, ln0, r0, c0] = 0.0
+                for gk in Fin[n_gk]:
+                    a_loc = scratch((bm, bk + 1), dtype=T_val)
+                    b_loc = scratch((bk, bn + 1), dtype=T_val)
+                    for lm_a in acc.dom:
+                        for ln_a in acc.dom[lm_a]:
+                            for r_a in acc.dom[lm_a, ln_a]:
+                                if bk < wg_n:
+                                    if ln_a < bk:
+                                        a_loc[r_a * wg_m + lm_a, ln_a] = (
+                                            scale[g, r_a, lm_a]
+                                            * src_l2[
+                                                sbox_idx[g, r_a, lm_a],
+                                                gk * bk + ln_a,
+                                            ]
+                                        )
+                                else:
+                                    a_loc[r_a * wg_m + lm_a, ln_a] = (
+                                        scale[g, r_a, lm_a]
+                                        * src_l2[
+                                            sbox_idx[g, r_a, lm_a],
+                                            gk * bk + ln_a,
+                                        ]
+                                    )
+                    for lm_b in acc.dom:
+                        for ln_b in acc.dom[lm_b]:
+                            for c_b in acc.dom[lm_b, ln_b, 0]:
+                                if bk < wg_m:
+                                    if lm_b < bk:
+                                        b_loc[lm_b, c_b * wg_n + ln_b] = T_case[
+                                            gk * bk + lm_b,
+                                            gh * bn + c_b * wg_n + ln_b,
+                                        ]
+                                else:
+                                    b_loc[lm_b, c_b * wg_n + ln_b] = T_case[
+                                        gk * bk + lm_b,
+                                        gh * bn + c_b * wg_n + ln_b,
+                                    ]
+                    for lm_c in acc.dom:
+                        for ln_c in acc.dom[lm_c]:
+                            for kk in b_loc.dom:
+                                for r_c in acc.dom[lm_c, ln_c]:
+                                    a_v = a_loc[r_c * wg_m + lm_c, kk]
+                                    for c_c in acc.dom[lm_c, ln_c, r_c]:
+                                        acc[lm_c, ln_c, r_c, c_c] += (
+                                            a_v * b_loc[kk, c_c * wg_n + ln_c]
+                                        )
+                for lm_r in acc.dom:
+                    for ln_r in acc.dom[lm_r]:
+                        for kr in Fin[n_krem]:
+                            for r_r in acc.dom[lm_r, ln_r]:
+                                a_r = (
+                                    scale[g, r_r, lm_r]
+                                    * src_l2[sbox_idx[g, r_r, lm_r], n_gk * bk + kr]
+                                )
+                                for c_r in acc.dom[lm_r, ln_r, r_r]:
+                                    acc[lm_r, ln_r, r_r, c_r] += a_r * T_case[
+                                        n_gk * bk + kr, gh * bn + c_r * wg_n + ln_r
+                                    ]
+                for lm_w in acc.dom:
+                    for ln_w in acc.dom[lm_w]:
+                        for r_w in acc.dom[lm_w, ln_w]:
+                            for c_w in acc.dom[lm_w, ln_w, r_w]:
+                                u_H[
+                                    tbox_idx[g, r_w, lm_w],
+                                    gh * bn + c_w * wg_n + ln_w,
+                                ] += acc[lm_w, ln_w, r_w, c_w]
+
+
+@kernel
+def pde_dense_gemm_gpu(
+    n_gm: Nat,
+    n_gn: Nat,
+    n_gk: Nat,
+    a: Arr[Fin[n_m_pad], Fin[n_k_pad], T_val],
+    b: Arr[Fin[n_k_pad], Fin[n_n_pad], T_val],
+    c: Arr[Fin[n_m_pad], Fin[n_n_pad], T_val],
+    *,
+    reg_m: Const[int] = 4,
+    wg_m: Const[int] = 16,
+    reg_n: Const[int] = 4,
+    wg_n: Const[int] = 16,
+    bk: Const[int] = 16,
+):
+    """Padded 2D ``__local`` K-tiled register-blocked GPU GEMM ``c = a @ b``."""
+    bm = reg_m * wg_m
+    bn = reg_n * wg_n
+    for gm in Fin[n_gm]:
+        for gn in Fin[n_gn]:
+            if (
+                n_gk >= 0
+                and gm * bm + bm <= n_m_pad
+                and gn * bn + bn <= n_n_pad
+                and n_gk * bk <= n_k_pad
+            ):
+                acc = scratch((wg_m, wg_n, reg_m, reg_n), dtype=T_val)
+                for lm0 in acc.dom:
+                    for ln0 in acc.dom[lm0]:
+                        for r0 in acc.dom[lm0, ln0]:
+                            for c0 in acc.dom[lm0, ln0, r0]:
+                                acc[lm0, ln0, r0, c0] = 0.0
+                for gk in Fin[n_gk]:
+                    a_loc = scratch((bm, bk + 1), dtype=T_val)
+                    b_loc = scratch((bk, bn + 1), dtype=T_val)
+                    for lm_a in acc.dom:
+                        for ln_a in acc.dom[lm_a]:
+                            for r_a in acc.dom[lm_a, ln_a]:
+                                if bk < wg_n:
+                                    if ln_a < bk:
+                                        a_loc[r_a * wg_m + lm_a, ln_a] = a[
+                                            gm * bm + r_a * wg_m + lm_a,
+                                            gk * bk + ln_a,
+                                        ]
+                                else:
+                                    a_loc[r_a * wg_m + lm_a, ln_a] = a[
+                                        gm * bm + r_a * wg_m + lm_a,
+                                        gk * bk + ln_a,
+                                    ]
+                    for lm_b in acc.dom:
+                        for ln_b in acc.dom[lm_b]:
+                            for c_b in acc.dom[lm_b, ln_b, 0]:
+                                if bk < wg_m:
+                                    if lm_b < bk:
+                                        b_loc[lm_b, c_b * wg_n + ln_b] = b[
+                                            gk * bk + lm_b,
+                                            gn * bn + c_b * wg_n + ln_b,
+                                        ]
+                                else:
+                                    b_loc[lm_b, c_b * wg_n + ln_b] = b[
+                                        gk * bk + lm_b,
+                                        gn * bn + c_b * wg_n + ln_b,
+                                    ]
+                    for lm_c in acc.dom:
+                        for ln_c in acc.dom[lm_c]:
+                            for kk in b_loc.dom:
+                                for r_c in acc.dom[lm_c, ln_c]:
+                                    a_v = a_loc[r_c * wg_m + lm_c, kk]
+                                    for c_c in acc.dom[lm_c, ln_c, r_c]:
+                                        acc[lm_c, ln_c, r_c, c_c] += (
+                                            a_v * b_loc[kk, c_c * wg_n + ln_c]
+                                        )
+                for lm_w in acc.dom:
+                    for ln_w in acc.dom[lm_w]:
+                        for r_w in acc.dom[lm_w, ln_w]:
+                            for c_w in acc.dom[lm_w, ln_w, r_w]:
+                                c[
+                                    gm * bm + r_w * wg_m + lm_w,
+                                    gn * bn + c_w * wg_n + ln_w,
+                                ] = acc[lm_w, ln_w, r_w, c_w]
 
 
 @kernel
@@ -1009,6 +1217,92 @@ def pde_stream_case_list1_tiled_schedule(
     )
 
 
+@lru_cache(maxsize=64)
+def pde_stream_case_list1_gemm_schedule(
+    reg_m: int = 4,
+    wg_m: int = 16,
+    reg_n: int = 4,
+    wg_n: int = 16,
+    bk: int = 16,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked 2D ``__local`` K-tiled GPU schedule for ``pde_stream_case_list1_gemm``."""
+    rm, wm, rn, wn, bk_v = (
+        int(reg_m),
+        int(wg_m),
+        int(reg_n),
+        int(wg_n),
+        int(bk),
+    )
+    if min(rm, wm, rn, wn, bk_v) < 1 or bk_v > min(wm, wn):
+        raise ValueError(
+            f"invalid GEMM tile params: {(rm, wm, rn, wn, bk_v)!r}"
+        )
+    spec_kwargs: dict[str, Any] = {
+        "reg_m": rm,
+        "wg_m": wm,
+        "reg_n": rn,
+        "wg_n": wn,
+        "bk": bk_v,
+    }
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_stream_case_list1_gemm.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .contract(k.a_loc, memory="local")
+        .contract(k.b_loc, memory="local")
+        .on_groups(k.gh, axis=0)
+        .on_groups(k.g, axis=1)
+        .on_items(k.ln0, k.ln_a, k.ln_b, k.ln_c, k.ln_r, k.ln_w, axis=0)
+        .on_items(k.lm0, k.lm_a, k.lm_b, k.lm_c, k.lm_r, k.lm_w, axis=1)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_dense_gemm_gpu_schedule(
+    reg_m: int = 4,
+    wg_m: int = 16,
+    reg_n: int = 4,
+    wg_n: int = 16,
+    bk: int = 16,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked 2D ``__local`` K-tiled GPU schedule for ``pde_dense_gemm_gpu``."""
+    rm, wm, rn, wn, bk_v = (
+        int(reg_m),
+        int(wg_m),
+        int(reg_n),
+        int(wg_n),
+        int(bk),
+    )
+    if min(rm, wm, rn, wn, bk_v) < 1 or bk_v > min(wm, wn):
+        raise ValueError(
+            f"invalid dense GEMM tile params: {(rm, wm, rn, wn, bk_v)!r}"
+        )
+    spec_kwargs: dict[str, Any] = {
+        "reg_m": rm,
+        "wg_m": wm,
+        "reg_n": rn,
+        "wg_n": wn,
+        "bk": bk_v,
+    }
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_dense_gemm_gpu.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .contract(k.a_loc, memory="local")
+        .contract(k.b_loc, memory="local")
+        .on_groups(k.gn, axis=0)
+        .on_groups(k.gm, axis=1)
+        .on_items(k.ln0, k.ln_a, k.ln_b, k.ln_c, k.ln_w, axis=0)
+        .on_items(k.lm0, k.lm_a, k.lm_b, k.lm_c, k.lm_w, axis=1)
+    )
+
+
 @lru_cache(maxsize=32)
 def pde_compressed_list1_add_disp_schedule(
     transform_kind: str = "auto", wg_size: int = 1
@@ -1127,8 +1421,68 @@ class PDEList1StreamPlan:
     _scale_buf: cla.Array | None = None
 
 
-def _choose_gpu_stream_tile_b(queue: cl.CommandQueue, n_tgt: int, dtype: np.dtype[Any]) -> int:
-    """Choose register tile width ``tile_b`` for ``pde_stream_case_list1_tiled``."""
+def _choose_gpu_gemm_list1_params(
+    queue: cl.CommandQueue,
+    n_src: int,
+    n_tgt: int,
+    dtype: np.dtype[Any],
+    *,
+    allow_small_gpu: bool = False,
+) -> tuple[int, int, int, int, int] | None:
+    """Return ``(reg_m, wg_m, reg_n, wg_n, bk)`` for 2D ``__local`` case-GEMM, or ``None``.
+
+    Activates automatically on discrete GPUs (``cl.device_type.GPU`` with
+    ``max_wg >= 512``) for 3D high-order bases (``n_tgt >= 128`` and
+    ``n_src >= 64``), and optionally on integrated GPUs or CPU OpenCL drivers
+    (``allow_small_gpu=True``) for orbit GEMMs and parity testing.
+    """
+    dev = queue.device
+    is_gpu = bool(int(getattr(dev, "type", 0)) & int(cl.device_type.GPU))
+    max_wg = int(getattr(dev, "max_work_group_size", 64))
+    wi_sizes = getattr(dev, "max_work_item_sizes", None)
+    max_l0 = int(wi_sizes[0]) if wi_sizes and len(wi_sizes) >= 1 else max_wg
+    max_l1 = int(wi_sizes[1]) if wi_sizes and len(wi_sizes) >= 2 else max_wg
+    local_mem = int(getattr(dev, "local_mem_size", 0))
+    if not allow_small_gpu and (
+        not is_gpu or max_wg < 512 or int(n_tgt) < 128 or int(n_src) < 64
+    ):
+        return None
+    dt = np.dtype(dtype)
+    itemsize = int(dt.itemsize)
+    is_complex = dt.kind == "c"
+    if not is_gpu:
+        candidates = [(2, 8, 2, 8, 8)]
+    elif is_complex:
+        candidates = [(2, 16, 2, 16, 8)]
+    elif max_wg >= 512:
+        candidates = [(4, 16, 4, 16, 16), (2, 16, 2, 16, 16)]
+    else:
+        candidates = [(2, 16, 2, 16, 16)]
+    for rm, wm, rn, wn, bk in candidates:
+        if max_wg < wm * wn or max_l0 < wm or max_l1 < wn:
+            continue
+        bm = rm * wm
+        bn = rn * wn
+        if int(n_tgt) < bn:
+            continue
+        loc_bytes = (bm * bk + bk * bn) * itemsize
+        if local_mem >= loc_bytes * 2:
+            return (rm, wm, rn, wn, bk)
+    return None
+
+
+def _choose_gpu_stream_tile_b(
+    queue: cl.CommandQueue,
+    n_tgt: int,
+    dtype: np.dtype[Any],
+    *,
+    n_src: int | None = None,
+) -> int:
+    """Choose box tile width ``tile_b`` for GPU case-grouped List 1."""
+    if n_src is not None:
+        gemm_params = _choose_gpu_gemm_list1_params(queue, n_src, n_tgt, dtype)
+        if gemm_params is not None:
+            return int(gemm_params[0] * gemm_params[1])
     max_wg = int(getattr(queue.device, "max_work_group_size", 64))
     if max_wg >= 512 and int(n_tgt) >= 128:
         return 12 if np.dtype(dtype).kind == "c" else 24
@@ -1624,7 +1978,7 @@ def run_verify_canonical_weights(
     is_complex = val_dt.kind == "c"
     kind, wg = resolve_transform_kind(queue, transform)
     if kind == "cpu":
-        n_slots_val = 64
+        n_slots_val = next(s for s in (64, 16, 4, 1) if s <= n_act)
         n_lanes_val = 1
         sched = specialize_schedule(
             pde_verify_canonical_weights_schedule(
@@ -1638,40 +1992,55 @@ def run_verify_canonical_weights(
         if wi_sizes:
             max_wg = min(max_wg, int(wi_sizes[0]))
         max_wg_pow2 = 1 << (max(max_wg, 1).bit_length() - 1)
-        n_slots_val = 256
-        n_lanes_val = min(max(wg, 32), max_wg_pow2, 64)
+        lane_cap = min(max(wg, 32), max_wg_pow2, 64, n_q_val)
+        n_slots_val = next(s for s in (256, 64, 16, 4, 1) if s <= n_act)
+        n_lanes_val = next(
+            lane_sz for lane_sz in (64, 32, 16, 4, 1) if lane_sz <= lane_cap
+        )
         sched = specialize_schedule(
             pde_verify_canonical_weights_schedule(
                 "gpu", n_lanes_val, n_slots=n_slots_val, is_complex=is_complex
             ),
             ("T_val", val_dt),
         )
-    n_b_iters = (n_act + n_slots_val - 1) // n_slots_val
-    n_t_iters = (n_q_val + n_lanes_val - 1) // n_lanes_val
+    b_windows = [(0, n_act // n_slots_val)]
+    if n_act % n_slots_val != 0:
+        b_windows.append((n_act - n_slots_val, 1))
+    t_windows = [(0, n_q_val // n_lanes_val)]
+    if n_q_val % n_lanes_val != 0:
+        t_windows.append((n_q_val - n_lanes_val, 1))
     slot_diff = cla.empty(
         queue, (n_slots_val, n_lanes_val), dtype=np.float64, allocator=allocator
     )
     slot_ref = cla.empty(
         queue, (n_slots_val, n_lanes_val), dtype=np.float64, allocator=allocator
     )
-    evt = sched.launch(
-        queue,
-        wait_for=wait_for,
-        checking_once=("box_gidx",),
-        auto_events=True,
-        n_b_iters=n_b_iters,
-        n_t_iters=n_t_iters,
-        src_w=src_w_dev,
-        src_f=src_f_dev,
-        box_gidx=box_gidx_dev,
-        inv_w_unit=inv_w_unit_dev,
-        inv_box_vol=inv_box_vol_dev,
-        slot_diff=slot_diff,
-        slot_ref=slot_ref,
-    )
-    evt.wait()
-    diff_max = float(np.max(slot_diff.get(queue=queue)))
-    ref_max = float(np.max(slot_ref.get(queue=queue)))
+    diff_max = 0.0
+    ref_max = 0.0
+    cur_wait = wait_for
+    for b_off_val, n_b_it in b_windows:
+        for t_off_val, n_t_it in t_windows:
+            evt = sched.launch(
+                queue,
+                wait_for=cur_wait,
+                checking_once=("box_gidx",),
+                auto_events=True,
+                n_b_iters=n_b_it,
+                n_t_iters=n_t_it,
+                b_off=b_off_val,
+                t_off=t_off_val,
+                src_w=src_w_dev,
+                src_f=src_f_dev,
+                box_gidx=box_gidx_dev,
+                inv_w_unit=inv_w_unit_dev,
+                inv_box_vol=inv_box_vol_dev,
+                slot_diff=slot_diff,
+                slot_ref=slot_ref,
+            )
+            evt.wait()
+            diff_max = max(diff_max, float(np.max(slot_diff.get(queue=queue))))
+            ref_max = max(ref_max, float(np.max(slot_ref.get(queue=queue))))
+            cur_wait = None
     del slot_diff, slot_ref
     return diff_max, ref_max
 
@@ -1982,6 +2351,7 @@ def run_streamed_list1(
     n_pairs: int = 0,
     transform: str = "auto",
     slots: int = 2,
+    force_gemm: bool = False,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Execute double-buffered host-streamed compressed List 1 via :func:`loopty.stream_batches`.
@@ -1989,7 +2359,9 @@ def run_streamed_list1(
     Zeroes ``u_H_dev`` first, then streams each active case matrix
     ``T_cases_T_host[c]`` across conflict-free ``Distinct`` rounds using
     ``slots`` reusable ping-pong device buffers without uploading the full
-    ``T_cases_T`` tensor to device VRAM.
+    ``T_cases_T`` tensor to device VRAM.  On GPUs with large 3D harmonic bases
+    (or when *force_gemm* is ``True``), dispatches to the 2D ``__local``
+    K-tiled register-blocked ``pde_stream_case_list1_gemm`` kernel.
     """
     if u_H_dev.size == 0:
         deps = collect_events(
@@ -2007,6 +2379,8 @@ def run_streamed_list1(
         return evt
 
     val_dt = np.dtype(u_H_dev.dtype)
+    n_src_val = int(src_l2_dev.shape[1])
+    n_tgt_val = int(u_H_dev.shape[1])
     kind, wg = resolve_transform_kind(queue, transform)
     use_pinned = bool(queue.device.type & cl.device_type.GPU)
     batches = [{"T_case": T_cases_T_host[step.case_id]} for step in stream_plan.steps]
@@ -2021,12 +2395,120 @@ def run_streamed_list1(
 
     launched_tiled = False
     if use_tiled_gpu:
-        tiled_wg = _choose_gpu_tiled_list1_wg(queue, int(u_H_dev.shape[1]))
+        gemm_params = _choose_gpu_gemm_list1_params(
+            queue,
+            n_src_val,
+            n_tgt_val,
+            val_dt,
+            allow_small_gpu=bool(force_gemm),
+        )
+        if (
+            gemm_params is not None
+            and stream_plan.tile_b == gemm_params[0] * gemm_params[1]
+        ):
+            rm, wm, rn, wn, bk = gemm_params
+            bn = rn * wn
+            n_gh_val = n_tgt_val // bn
+            n_gk_val = n_src_val // bk
+            n_krem_val = n_src_val % bk
+            sched_gemm = pde_stream_case_list1_gemm_schedule(
+                rm, wm, rn, wn, bk, val_dtype=val_dt
+            )
+            step_kw_gemm = []
+            for step in stream_plan.steps:
+                assert step.tiled_tbox_idx_dev is not None
+                assert step.tiled_sbox_idx_dev is not None
+                assert step.tiled_scale_dev is not None
+                n_g_s = int(step.tiled_tbox_idx_dev.shape[0])
+                step_kw_gemm.append(
+                    {
+                        "n_gh": n_gh_val,
+                        "n_gk": n_gk_val,
+                        "n_krem": n_krem_val,
+                        "tbox_idx": step.tiled_tbox_idx_dev.reshape(n_g_s, rm, wm),
+                        "sbox_idx": step.tiled_sbox_idx_dev.reshape(n_g_s, rm, wm),
+                        "scale": step.tiled_scale_dev.reshape(n_g_s, rm, wm),
+                    }
+                )
+            try:
+                if n_gh_val > 0:
+                    evt = stream_batches(
+                        sched_gemm,
+                        queue,
+                        batches,
+                        fixed_kwargs=fixed_kw,
+                        step_kwargs=step_kw_gemm,
+                        checking_once=("tbox_idx", "sbox_idx"),
+                        wait_for=[evt],
+                        slots=slots,
+                        pinned=use_pinned,
+                    )
+                h_main = n_gh_val * bn
+                n_hrem = n_tgt_val - h_main
+                if n_hrem > 0:
+                    tail_tb = 8 if stream_plan.tile_b % 8 == 0 else stream_plan.tile_b
+                    tail_wg = _choose_gpu_tiled_list1_wg(queue, n_hrem)
+                    sched_tail = pde_stream_case_list1_tiled_schedule(
+                        tail_tb, tail_wg, val_dtype=val_dt
+                    )
+                    batches_tail = [
+                        {
+                            "T_case": np.ascontiguousarray(
+                                T_cases_T_host[step.case_id, :, h_main:]
+                            )
+                        }
+                        for step in stream_plan.steps
+                    ]
+                    step_kw_tail = []
+                    for step in stream_plan.steps:
+                        assert step.tiled_tbox_idx_dev is not None
+                        assert step.tiled_sbox_idx_dev is not None
+                        assert step.tiled_scale_dev is not None
+                        step_kw_tail.append(
+                            {
+                                "n_h": n_hrem,
+                                "t_h_offset": 0,
+                                "u_h_offset": h_main,
+                                "tbox_idx": step.tiled_tbox_idx_dev.reshape(
+                                    -1, tail_tb
+                                ),
+                                "sbox_idx": step.tiled_sbox_idx_dev.reshape(
+                                    -1, tail_tb
+                                ),
+                                "scale": step.tiled_scale_dev.reshape(-1, tail_tb),
+                            }
+                        )
+                    evt = stream_batches(
+                        sched_tail,
+                        queue,
+                        batches_tail,
+                        fixed_kwargs=fixed_kw,
+                        step_kwargs=step_kw_tail,
+                        checking_once=("tbox_idx", "sbox_idx"),
+                        wait_for=[evt],
+                        slots=slots,
+                        pinned=use_pinned,
+                    )
+                launched_tiled = True
+            except cl.LogicError as exc:
+                if exc.code in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
+                    launched_tiled = False
+                else:
+                    raise
+
+    if use_tiled_gpu and not launched_tiled:
+        tiled_wg = _choose_gpu_tiled_list1_wg(queue, n_tgt_val)
         sched_tiled = pde_stream_case_list1_tiled_schedule(
             stream_plan.tile_b, tiled_wg, val_dtype=val_dt
         )
         step_kw_tiled = [
             {
+                "n_h": n_tgt_val,
+                "t_h_offset": 0,
+                "u_h_offset": 0,
                 "tbox_idx": step.tiled_tbox_idx_dev,
                 "sbox_idx": step.tiled_sbox_idx_dev,
                 "scale": step.tiled_scale_dev,
@@ -2064,7 +2546,7 @@ def run_streamed_list1(
             )
         else:
             max_b = max(step.n_pairs for step in stream_plan.steps)
-            in_wg, out_wg = choose_gpu_2d_wg(queue, wg, int(u_H_dev.shape[1]), max_b)
+            in_wg, out_wg = choose_gpu_2d_wg(queue, wg, n_tgt_val, max_b)
             sched_flat = specialize_schedule(
                 pde_stream_case_list1_schedule("gpu", in_wg, out_wg), ("T_val", val_dt)
             )
@@ -2110,6 +2592,204 @@ def run_streamed_list1(
         )
         u_H_dev.add_event(evt)
 
+    return evt
+
+
+def run_resident_case_list1_gpu(
+    queue: cl.CommandQueue,
+    src_l2_dev: cla.Array,
+    T_cases_T_dev: cla.Array,
+    stream_plan: PDEList1StreamPlan,
+    u_H_dev: cla.Array,
+    *,
+    box_disp_mass_dev: cla.Array | None = None,
+    csr_starts_dev: cla.Array | None = None,
+    pair_sbox_dev: cla.Array | None = None,
+    n_pairs: int = 0,
+    force_gemm: bool = False,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Execute resident device-table case-grouped List 1 via 2D ``__local`` GEMM.
+
+    Passes zero-copy device slices ``T_cases_T_dev[step.case_id]`` directly into
+    ``pde_stream_case_list1_gemm`` (with a zero-copy ``pde_stream_case_list1_tiled``
+    epilogue if ``n_tgt % bn != 0``), requiring zero host-to-device traffic.
+    """
+    if u_H_dev.size == 0:
+        deps = collect_events(
+            wait_for,
+            src_l2_dev,
+            T_cases_T_dev,
+            box_disp_mass_dev,
+            u_H_dev,
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
+        u_H_dev.add_event(evt)
+        return evt
+
+    evt = _zero_device_buffer(queue, u_H_dev, wait_for, transform="gpu")
+    if not stream_plan.steps:
+        return evt
+
+    val_dt = np.dtype(u_H_dev.dtype)
+    n_src_val = int(src_l2_dev.shape[1])
+    n_tgt_val = int(u_H_dev.shape[1])
+    gemm_params = _choose_gpu_gemm_list1_params(
+        queue,
+        n_src_val,
+        n_tgt_val,
+        val_dt,
+        allow_small_gpu=bool(force_gemm),
+    )
+    if (
+        gemm_params is None
+        or stream_plan.tile_b != gemm_params[0] * gemm_params[1]
+        or int(u_H_dev.shape[0]) < stream_plan.n_tboxes + stream_plan.pad_rows
+    ):
+        raise ValueError(
+            "run_resident_case_list1_gpu requires a GEMM-compatible stream_plan "
+            "and padded u_H_dev"
+        )
+
+    rm, wm, rn, wn, bk = gemm_params
+    bn = rn * wn
+    n_gh_val = n_tgt_val // bn
+    n_gk_val = n_src_val // bk
+    n_krem_val = n_src_val % bk
+    sched_gemm = pde_stream_case_list1_gemm_schedule(
+        rm, wm, rn, wn, bk, val_dtype=val_dt
+    )
+    h_main = n_gh_val * bn
+    n_hrem = n_tgt_val - h_main
+    sched_tail: Schedule | None = None
+    tail_tb = 8 if stream_plan.tile_b % 8 == 0 else stream_plan.tile_b
+    if n_hrem > 0:
+        tail_wg = _choose_gpu_tiled_list1_wg(queue, n_hrem)
+        sched_tail = pde_stream_case_list1_tiled_schedule(
+            tail_tb, tail_wg, val_dtype=val_dt
+        )
+
+    cur_wait: Sequence[cl.Event] = [evt]
+    for step in stream_plan.steps:
+        assert step.tiled_tbox_idx_dev is not None
+        assert step.tiled_sbox_idx_dev is not None
+        assert step.tiled_scale_dev is not None
+        t_case_dev = T_cases_T_dev[step.case_id]
+        n_g_s = int(step.tiled_tbox_idx_dev.shape[0])
+        if n_gh_val > 0:
+            evt = sched_gemm.launch(
+                queue,
+                wait_for=cur_wait,
+                checking_once=("tbox_idx", "sbox_idx"),
+                auto_events=True,
+                n_gh=n_gh_val,
+                n_gk=n_gk_val,
+                n_krem=n_krem_val,
+                src_l2=src_l2_dev,
+                T_case=t_case_dev,
+                tbox_idx=step.tiled_tbox_idx_dev.reshape(n_g_s, rm, wm),
+                sbox_idx=step.tiled_sbox_idx_dev.reshape(n_g_s, rm, wm),
+                scale=step.tiled_scale_dev.reshape(n_g_s, rm, wm),
+                u_H=u_H_dev,
+            )
+            cur_wait = [evt]
+        if sched_tail is not None:
+            evt = sched_tail.launch(
+                queue,
+                wait_for=cur_wait,
+                checking_once=("tbox_idx", "sbox_idx"),
+                auto_events=True,
+                n_h=n_hrem,
+                t_h_offset=h_main,
+                u_h_offset=h_main,
+                src_l2=src_l2_dev,
+                T_case=t_case_dev,
+                tbox_idx=step.tiled_tbox_idx_dev.reshape(-1, tail_tb),
+                sbox_idx=step.tiled_sbox_idx_dev.reshape(-1, tail_tb),
+                scale=step.tiled_scale_dev.reshape(-1, tail_tb),
+                u_H=u_H_dev,
+            )
+            cur_wait = [evt]
+
+    u_H_dev.add_event(evt)
+
+    if box_disp_mass_dev is not None and n_pairs > 0:
+        assert csr_starts_dev is not None and pair_sbox_dev is not None
+        pair_sbox = Rows(pair_sbox_dev[:n_pairs], offsets=csr_starts_dev)
+        disp_sched = specialize_schedule(
+            select_1d_schedule(
+                pde_compressed_list1_add_disp_schedule, queue, "gpu"
+            ),
+            ("T_val", val_dt),
+        )
+        evt = disp_sched.launch(
+            queue,
+            wait_for=[evt],
+            checking_once=("pair_sbox",),
+            auto_events=True,
+            pair_sbox=pair_sbox,
+            box_disp_mass=box_disp_mass_dev,
+            u_H_col0=u_H_dev[: stream_plan.n_tboxes, 0],
+        )
+        u_H_dev.add_event(evt)
+
+    return evt
+
+
+def pad_2d_host_for_gemm(
+    arr: np.ndarray, m_mult: int, n_mult: int, dtype: np.dtype[Any]
+) -> np.ndarray:
+    """Zero-pad a 2D host matrix to ``(ceil(M/m_mult)*m_mult, ceil(N/n_mult)*n_mult)``."""
+    m, n = int(arr.shape[0]), int(arr.shape[1])
+    mp = ((m + m_mult - 1) // m_mult) * m_mult
+    np_ = ((n + n_mult - 1) // n_mult) * n_mult
+    if mp == m and np_ == n and np.dtype(arr.dtype) == np.dtype(dtype):
+        return np.ascontiguousarray(arr)
+    out = np.zeros((mp, np_), dtype=dtype)
+    out[:m, :n] = arr
+    return out
+
+
+def run_dense_gemm_gpu(
+    queue: cl.CommandQueue,
+    a_pad_dev: cla.Array,
+    b_pad_dev: cla.Array,
+    c_pad_dev: cla.Array,
+    gemm_params: tuple[int, int, int, int, int],
+    *,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Launch ``pde_dense_gemm_gpu`` on padded device buffers ``c_pad = a_pad @ b_pad``."""
+    rm, wm, rn, wn, bk = gemm_params
+    bm = rm * wm
+    bn = rn * wn
+    m_pad, k_pad = int(a_pad_dev.shape[0]), int(a_pad_dev.shape[1])
+    n_pad = int(b_pad_dev.shape[1])
+    if (
+        m_pad % bm != 0
+        or k_pad % bk != 0
+        or n_pad % bn != 0
+        or int(b_pad_dev.shape[0]) != k_pad
+        or c_pad_dev.shape != (m_pad, n_pad)
+    ):
+        raise ValueError(
+            "run_dense_gemm_gpu requires dimensions aligned to (bm, bk, bn)"
+        )
+    sched = pde_dense_gemm_gpu_schedule(
+        rm, wm, rn, wn, bk, val_dtype=np.dtype(c_pad_dev.dtype)
+    )
+    evt = sched.launch(
+        queue,
+        wait_for=wait_for,
+        auto_events=True,
+        n_gm=m_pad // bm,
+        n_gn=n_pad // bn,
+        n_gk=k_pad // bk,
+        a=a_pad_dev,
+        b=b_pad_dev,
+        c=c_pad_dev,
+    )
+    c_pad_dev.add_event(evt)
     return evt
 
 
@@ -2512,6 +3192,7 @@ __all__ = [
     "build_pde_list1_cpu_plan",
     "build_pde_list1_gpu_plan",
     "build_pde_list1_stream_plan",
+    "pad_2d_host_for_gemm",
     "pde_box_disp_mass",
     "pde_box_disp_mass_schedule",
     "pde_compressed_list1_add_disp",
@@ -2524,6 +3205,8 @@ __all__ = [
     "pde_compressed_list1_gpu_tiled_schedule",
     "pde_compressed_list1_local_gpu",
     "pde_compressed_list1_local_gpu_schedule",
+    "pde_dense_gemm_gpu",
+    "pde_dense_gemm_gpu_schedule",
     "pde_direct_add_l2p",
     "pde_direct_add_l2p_schedule",
     "pde_extract_modes",
@@ -2545,6 +3228,8 @@ __all__ = [
     "pde_parity_matvec_out_scale_schedule",
     "pde_parity_matvec_schedule",
     "pde_stream_case_list1",
+    "pde_stream_case_list1_gemm",
+    "pde_stream_case_list1_gemm_schedule",
     "pde_stream_case_list1_schedule",
     "pde_stream_case_list1_tiled",
     "pde_stream_case_list1_tiled_schedule",
@@ -2554,11 +3239,13 @@ __all__ = [
     "pde_zero_2d_schedule",
     "run_box_disp_mass",
     "run_compressed_list1_csr",
+    "run_dense_gemm_gpu",
     "run_direct_add_l2p",
     "run_extract_modes",
     "run_gather_scale_slice",
     "run_octant_butterfly_scatter",
     "run_parity_matvec",
+    "run_resident_case_list1_gpu",
     "run_streamed_list1",
     "run_verify_canonical_weights",
 ]

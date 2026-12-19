@@ -510,6 +510,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         tensor_ops.contract_2d_s1_fwd,
         tensor_ops.contract_2d_s1_rev,
         tensor_ops.contract_3d_s2_fwd,
+        tensor_ops.contract_3d_s2_fwd_t,
         tensor_ops.contract_3d_s2_rev,
     ):
         for take_real in (False, True):
@@ -521,6 +522,29 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                     checked,
                     base_name=stage_kern.term.name,
                 )
+    for s_in, s_out, x_dt, m_dt, o_dt in (
+        ((9, 9, 9), (13, 13, 7), np.float64, np.complex128, np.complex128),
+        ((13, 13, 7), (9, 9, 9), np.complex128, np.complex128, np.float64),
+    ):
+        for accum in (False, True):
+            sched = tensor_ops.fused_3d_slab_contract_schedule(
+                s_in,
+                s_out,
+                x_dtype=x_dt,
+                mat_dtype=m_dt,
+                out_dtype=o_dt,
+                accumulate=accum,
+                local_mem_budget=49152,
+            )
+            assert sched is not None
+            assert sched.buildable == (True, ""), (
+                s_in,
+                s_out,
+                accum,
+                sched.buildable,
+            )
+            for fact in sched.facts():
+                assert fact.status is not Status.REFUTED, fact
     for ndim, s_in, s_out, x_dt, m_dt, o_dt, tf_kinds in (
         (
             2,
@@ -890,6 +914,36 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         checked,
         base_name=pde_kernels.pde_stream_case_list1_tiled.term.name,
     )
+    for rm, wm, rn, wn, bk, dt in (
+        (4, 16, 4, 16, 16, np.float64),
+        (2, 16, 2, 16, 8, np.complex128),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            pde_kernels.pde_stream_case_list1_gemm.specialize(
+                reg_m=rm, wg_m=wm, reg_n=rn, wg_n=wn, bk=bk, T_val=dt
+            ),
+            [
+                pde_kernels.pde_stream_case_list1_gemm_schedule(
+                    rm, wm, rn, wn, bk, val_dtype=dt
+                )
+            ],
+            checked,
+            base_name=pde_kernels.pde_stream_case_list1_gemm.term.name,
+        )
+        _assert_all_obligations_decided(
+            oracle,
+            pde_kernels.pde_dense_gemm_gpu.specialize(
+                reg_m=rm, wg_m=wm, reg_n=rn, wg_n=wn, bk=bk, T_val=dt
+            ),
+            [
+                pde_kernels.pde_dense_gemm_gpu_schedule(
+                    rm, wm, rn, wn, bk, val_dtype=dt
+                )
+            ],
+            checked,
+            base_name=pde_kernels.pde_dense_gemm_gpu.term.name,
+        )
     for is_complex, dt in ((False, np.float64), (True, np.complex128)):
         _assert_all_obligations_decided(
             oracle,
@@ -1418,7 +1472,8 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
     )
 
     # 5b. PDE-conforming streamed List-1 GPU register-tiled (8/24-box f64 &
-    #     4/12-box c128) & flat fallback + canonical weight check: 0 warnings.
+    #     4/12-box c128), 2D __local K-tiled case-GEMM & dense orbit GEMM,
+    #     flat fallback, and canonical weight check.
     for tile_b, wg_sz, max_priv, min_occ, dtype, hints in (
         (
             8,
@@ -1430,6 +1485,10 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
                 "n_g": 128,
                 "n_src": 1000,
                 "n_tgt": 784,
+                "n_t_tgt": 784,
+                "n_h": 784,
+                "t_h_offset": 0,
+                "u_h_offset": 0,
                 "n_tboxes": 1024,
                 "n_active_boxes": 1024,
             },
@@ -1444,6 +1503,10 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
                 "n_g": 128,
                 "n_src": 1000,
                 "n_tgt": 784,
+                "n_t_tgt": 784,
+                "n_h": 784,
+                "t_h_offset": 0,
+                "u_h_offset": 0,
                 "n_tboxes": 3072,
                 "n_active_boxes": 3072,
             },
@@ -1458,6 +1521,10 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
                 "n_g": 128,
                 "n_src": 448,
                 "n_tgt": 400,
+                "n_t_tgt": 400,
+                "n_h": 400,
+                "t_h_offset": 0,
+                "u_h_offset": 0,
                 "n_tboxes": 1024,
                 "n_active_boxes": 1024,
             },
@@ -1472,6 +1539,10 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
                 "n_g": 128,
                 "n_src": 1000,
                 "n_tgt": 784,
+                "n_t_tgt": 784,
+                "n_h": 784,
+                "t_h_offset": 0,
+                "u_h_offset": 0,
                 "n_tboxes": 2048,
                 "n_active_boxes": 2048,
             },
@@ -1490,6 +1561,58 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             max_strided_writes=0,
             max_barriers=0,
             allow_warnings=False,
+        )
+    for rm, wm, rn, wn, bk, dt, max_loc, max_priv, min_occ in (
+        (4, 16, 4, 16, 16, np.float64, 16384, 256, 35.0),
+        (2, 16, 2, 16, 8, np.complex128, 8192, 128, 45.0),
+    ):
+        rep_case = assert_perf_budget(
+            pde_kernels.pde_stream_case_list1_gemm_schedule(
+                rm, wm, rn, wn, bk, val_dtype=dt
+            ),
+            device="generic_gpu",
+            shape_hints={
+                "n_g": 64,
+                "n_gh": 12,
+                "n_gk": 28,
+                "n_krem": 0,
+                "n_src": 28 * bk,
+                "n_tgt": 12 * rn * wn,
+                "n_tboxes": 4096,
+                "n_active_boxes": 4096,
+            },
+            max_local_bytes=max_loc,
+            max_private_bytes=max_priv,
+            min_occupancy_pct=min_occ,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=2,
+        )
+        assert not [w for w in rep_case.warnings if w.severity == "high"], (
+            rep_case.warnings
+        )
+        rep_dense = assert_perf_budget(
+            pde_kernels.pde_dense_gemm_gpu_schedule(
+                rm, wm, rn, wn, bk, val_dtype=dt
+            ),
+            device="generic_gpu",
+            shape_hints={
+                "n_gm": 27,
+                "n_gn": 14,
+                "n_gk": 108,
+                "m": 27 * rm * wm,
+                "k": 108 * bk,
+                "n": 14 * rn * wn,
+            },
+            max_local_bytes=max_loc,
+            max_private_bytes=max_priv,
+            min_occupancy_pct=min_occ,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=2,
+        )
+        assert not [w for w in rep_dense.warnings if w.severity == "high"], (
+            rep_dense.warnings
         )
     assert_perf_budget(
         pde_kernels.pde_stream_case_list1_schedule("gpu", 64, 1).specialize(
@@ -1514,8 +1637,10 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             shape_hints={
                 "n_active_boxes": 4194304,
                 "n_b_iters": 16384,
+                "b_off": 0,
+                "t_off": 0,
                 "n_q": 144,
-                "n_t_iters": 3,
+                "n_t_iters": 2,
                 "n_pts": 603979776,
                 "n_slots": 256,
                 "n_lanes": 64,
@@ -1581,8 +1706,8 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             max_barriers=1,
         )
 
-    # 8. Fused 3D DMK forward __local contraction: bounded __local & __private,
-    #    coalesced batch writes, healthy occupancy.
+    # 8. Fused 3D DMK forward __local contraction & 3D slab-fused p2pw/pw2p:
+    #    bounded __local & __private, coalesced accesses, healthy occupancy.
     sched_3d_fwd = tensor_ops.fused_tensor_contract_schedule(
         3,
         (6, 6, 4),
@@ -1604,3 +1729,33 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
         max_strided_writes=0,
         max_barriers=2,
     )
+    for s_in, s_out, x_dt, m_dt, o_dt in (
+        ((9, 9, 9), (13, 13, 7), np.float64, np.complex128, np.complex128),
+        ((12, 12, 12), (17, 17, 9), np.float64, np.complex128, np.complex128),
+        ((16, 16, 16), (25, 25, 13), np.float64, np.complex128, np.complex128),
+        ((13, 13, 7), (9, 9, 9), np.complex128, np.complex128, np.float64),
+        ((17, 17, 9), (12, 12, 12), np.complex128, np.complex128, np.float64),
+        ((25, 25, 13), (16, 16, 16), np.complex128, np.complex128, np.float64),
+    ):
+        sched_slab = tensor_ops.fused_3d_slab_contract_schedule(
+            s_in,
+            s_out,
+            x_dtype=x_dt,
+            mat_dtype=m_dt,
+            out_dtype=o_dt,
+            accumulate=False,
+            local_mem_budget=49152,
+        )
+        assert sched_slab is not None
+        assert_perf_budget(
+            sched_slab,
+            device="generic_gpu",
+            shape_hints={"nb": 1024},
+            max_local_bytes=16384,
+            max_private_bytes=64,
+            min_occupancy_pct=50.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=2,
+            allow_warnings=False,
+        )
