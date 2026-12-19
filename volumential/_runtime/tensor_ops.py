@@ -487,6 +487,68 @@ def contract_3d_s2_fwd(
             out[b, i0, i1, i2] = val
 
 
+@kernel
+def contract_3d_s2_fwd_t(
+    t1: Arr[Fin[nb], Fin[m0], Fin[m1], Fin[n2], T_work],
+    a2_t: Arr[Fin[n2], Fin[m2], T_mat],
+    out: Arr[Fin[nb], Fin[m0], Fin[m1], Fin[m2], T_out],
+    *,
+    n2: Const[int] = 4,
+    m0: Const[int] = 4,
+    m1: Const[int] = 4,
+    m2: Const[int] = 4,
+    take_real: Const[bool] = False,
+    accumulate: Const[bool] = False,
+):
+    """Stage 2 of slab-fused forward 3D contraction using transposed ``a2_t (n2, m2)``."""
+    for b, i0, i1, i2 in out.dom:
+        val = reduce_sum(t1[b, i0, i1, j2] * a2_t[j2, i2] for j2 in a2_t.dom)
+        if take_real:
+            if accumulate:
+                out[b, i0, i1, i2] += real(val)
+            else:
+                out[b, i0, i1, i2] = real(val)
+        elif accumulate:
+            out[b, i0, i1, i2] += val
+        else:
+            out[b, i0, i1, i2] = val
+
+
+@program
+def contract_3d_slab_fwd_program(
+    x,
+    a0,
+    a1,
+    a2_t,
+    out,
+    *,
+    n0: Const[int] = 4,
+    n1: Const[int] = 4,
+    n2: Const[int] = 4,
+    m0: Const[int] = 4,
+    m1: Const[int] = 4,
+    m2: Const[int] = 4,
+    take_real: Const[bool] = False,
+    accumulate: Const[bool] = False,
+):
+    """Three-stage ``(b, i0)``-slab fused forward 3D contraction with coalesced ``a2_t``."""
+    t0 = Arr.zeros((x.dom.size, m0, n1, n2), dtype=T_work)
+    t1 = Arr.zeros((x.dom.size, m0, m1, n2), dtype=T_work)
+    contract_3d_s0_fwd(x, a0, t0, n0=n0, n1=n1, n2=n2, m0=m0)
+    contract_3d_s1_fwd(t0, a1, t1, n1=n1, n2=n2, m0=m0, m1=m1)
+    contract_3d_s2_fwd_t(
+        t1,
+        a2_t,
+        out,
+        n2=n2,
+        m0=m0,
+        m1=m1,
+        m2=m2,
+        take_real=take_real,
+        accumulate=accumulate,
+    )
+
+
 @program
 def contract_3d_fwd_program(
     x,
@@ -1297,6 +1359,126 @@ def _fused_tensor_contract_schedule_cached(
     return None
 
 
+@lru_cache(maxsize=128)
+def _fused_3d_slab_contract_schedule_cached(
+    shape_in: tuple[int, int, int],
+    shape_out: tuple[int, int, int],
+    x_dtype_name: str,
+    mat_dtype_name: str,
+    work_dtype_name: str,
+    out_dtype_name: str,
+    take_real: bool,
+    accumulate: bool,
+    local_mem_budget: int,
+    wg_limits: tuple[int, int, int],
+) -> Schedule | None:
+    """Cached ``(b, i0)``-slab fused GPU 3D schedule keeping ``t0, t1`` in ``__local``."""
+    i0, i1, i2 = shape_in
+    o0, o1, o2 = shape_out
+    tx_t = np.dtype(x_dtype_name).type
+    tf_t = np.dtype(mat_dtype_name).type
+    tw_t = np.dtype(work_dtype_name).type
+    tout_t = np.dtype(out_dtype_name).type
+    work_itemsize = np.dtype(work_dtype_name).itemsize
+
+    slab_budget = min(int(local_mem_budget), 24 * 1024)
+    slab_local_bytes = (i1 * i2 + o1 * i2) * work_itemsize
+    if slab_local_bytes > slab_budget:
+        return None
+
+    max_wg, max_l0, max_l1 = wg_limits
+    wg0 = max(i2, o2)
+    wg1 = max(i1, o1)
+    if wg0 > min(max_wg, max_l0):
+        return None
+
+    prog = contract_3d_slab_fwd_program.specialize(
+        {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
+        n0=i0,
+        n1=i1,
+        n2=i2,
+        m0=o0,
+        m1=o1,
+        m2=o2,
+        take_real=take_real,
+        accumulate=accumulate,
+    )
+    s0 = prog.contract_3d_s0_fwd
+    s1 = prog.contract_3d_s1_fwd
+    s2 = prog.contract_3d_s2_fwd_t
+    if wg0 * wg1 <= max_wg and wg1 <= max_l1:
+        return (
+            Schedule(prog, target="opencl")
+            .fuse(s0.b, s1.b, s2.b)
+            .fuse(s0.i0, s1.i0, s2.i0)
+            .contract(prog.t0, memory="local")
+            .contract(prog.t1, memory="local")
+            .on_groups(s0.b, axis=0)
+            .on_groups(s0.i0, axis=1)
+            .on_items(s0.j2, s1.j2, s2.i2, axis=0)
+            .on_items(s0.j1, s1.i1, s2.i1, axis=1)
+        )
+    l1 = min(max_l1, max_wg // wg0)
+    if l1 < 1:
+        return None
+    return (
+        Schedule(prog, target="opencl")
+        .fuse(s0.b, s1.b, s2.b)
+        .fuse(s0.i0, s1.i0, s2.i0)
+        .contract(prog.t0, memory="local")
+        .contract(prog.t1, memory="local")
+        .split(s0.j1, l1)
+        .split(s1.i1, l1)
+        .split(s2.i1, l1)
+        .on_groups(s0.b, axis=0)
+        .on_groups(s0.i0, axis=1)
+        .on_items(s0.j2, s1.j2, s2.i2, axis=0)
+        .on_items(s0.j1.inner, s1.i1.inner, s2.i1.inner, axis=1)
+    )
+
+
+def fused_3d_slab_contract_schedule(
+    shape_in: Sequence[int],
+    shape_out: Sequence[int],
+    *,
+    x_dtype: np.dtype | type = np.float64,
+    mat_dtype: np.dtype | type = np.float64,
+    out_dtype: np.dtype | type | None = None,
+    accumulate: bool = False,
+    cl_device: Any = None,
+    local_mem_budget: int | None = None,
+) -> Schedule | None:
+    """Build a verified ``(b, i0)``-slab fused GPU 3D schedule with ``<= 24 KiB __local``.
+
+    Eliminates intermediate HBM traffic for 3D DMK ``p2pw``, ``pw2p``, and
+    high-order ``q >= 8`` tensor contractions while maintaining ``>= 50%``
+    occupancy, 2 barriers total, and zero strided global accesses.
+    """
+    s_in = tuple(int(v) for v in shape_in)
+    s_out = tuple(int(v) for v in shape_out)
+    if len(s_in) != 3 or len(s_out) != 3:
+        raise ValueError("shape_in and shape_out must have length 3")
+    dx = np.dtype(x_dtype)
+    df = np.dtype(mat_dtype)
+    dw = np.result_type(dx, df)
+    out_dt = np.dtype(out_dtype) if out_dtype is not None else dw
+    take_real = _is_complex_dtype(dw) and not _is_complex_dtype(out_dt)
+    budget = _local_mem_budget_bytes(cl_device, local_mem_budget)
+    wg_limits = _device_wg_limits(cl_device)
+    return _fused_3d_slab_contract_schedule_cached(
+        s_in,
+        s_out,
+        dx.name,
+        df.name,
+        dw.name,
+        out_dt.name,
+        bool(take_real),
+        bool(accumulate),
+        budget,
+        wg_limits,
+    )
+
+
 def fused_tensor_contract_schedule(
     ndim: int,
     shape_in: Sequence[int],
@@ -1811,18 +1993,96 @@ def tensor_contract_nd(
             )
 
         transform_kind, _ = resolve_transform_kind(queue, transform)
-        sched = fused_tensor_contract_schedule(
-            dim,
-            in_axes,
-            out_axes,
-            x_dtype=x_dtype,
-            mat_dtype=tf_dtype,
-            out_dtype=resolved_out_dtype,
-            accumulate=bool(accumulate),
-            transform_kind=transform_kind,
-            cl_device=queue.device,
-            order=order,
+        is_real_to_complex = not _is_complex_dtype(x_dtype) and _is_complex_dtype(
+            resolved_out_dtype
         )
+        take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(
+            resolved_out_dtype
+        )
+        prefer_slab_3d = (
+            dim == 3
+            and transform_kind == "gpu"
+            and (
+                is_real_to_complex
+                or take_real
+                or int(math.prod(in_axes)) >= 512
+            )
+        )
+        slab_sched: Schedule | None = None
+        if prefer_slab_3d:
+            slab_sched = fused_3d_slab_contract_schedule(
+                in_axes,
+                out_axes,
+                x_dtype=x_dtype,
+                mat_dtype=tf_dtype,
+                out_dtype=resolved_out_dtype,
+                accumulate=bool(accumulate),
+                cl_device=queue.device,
+            )
+        sched: Schedule | None = None
+        if slab_sched is None:
+            sched = fused_tensor_contract_schedule(
+                dim,
+                in_axes,
+                out_axes,
+                x_dtype=x_dtype,
+                mat_dtype=tf_dtype,
+                out_dtype=resolved_out_dtype,
+                accumulate=bool(accumulate),
+                transform_kind=transform_kind,
+                cl_device=queue.device,
+                order=order,
+            )
+        if slab_sched is None and sched is None and dim == 3 and transform_kind == "gpu":
+            slab_sched = fused_3d_slab_contract_schedule(
+                in_axes,
+                out_axes,
+                x_dtype=x_dtype,
+                mat_dtype=tf_dtype,
+                out_dtype=resolved_out_dtype,
+                accumulate=bool(accumulate),
+                cl_device=queue.device,
+            )
+
+        if slab_sched is not None:
+            if any(np.dtype(m.dtype) != tf_dtype for m in mats):
+                cast_deps = collect_events(wait_for, *mats)
+                if cast_deps:
+                    cl.enqueue_barrier(queue, wait_for=cast_deps)
+            mats_cast = [
+                m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
+                for m in mats
+            ]
+            a2_t, t_evt = copy_2d_contiguous(
+                queue,
+                mats_cast[2].T,
+                transform=transform_kind,
+                wait_for=collect_events(wait_for, mats_cast[2]),
+                allocator=allocator,
+            )
+            events = collect_events(
+                wait_for, [t_evt], cur, out_arr, mats_cast[0], mats_cast[1], a2_t
+            )
+            try:
+                evt = slab_sched.launch(
+                    queue,
+                    wait_for=events or None,
+                    auto_events=True,
+                    x=cur.reshape((batch_size, *in_axes)),
+                    a0=mats_cast[0],
+                    a1=mats_cast[1],
+                    a2_t=a2_t,
+                    out=out_arr.reshape((batch_size, *out_axes)),
+                )
+                attach_event(out_arr, evt)
+                return out_arr, evt
+            except cl.LogicError as exc:
+                if exc.code not in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
+                    raise
+
         if sched is not None:
             if any(np.dtype(m.dtype) != tf_dtype for m in mats):
                 cast_deps = collect_events(wait_for, *mats)

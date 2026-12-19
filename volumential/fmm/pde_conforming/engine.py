@@ -17,7 +17,7 @@ octant-folded online particular-solution evaluation, and fused L2P decoding in
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import logging
 import math
@@ -69,17 +69,21 @@ from volumential.fmm.pde_conforming.kernels import (
     PDEList1CPUPlan,
     PDEList1GPUPlan,
     PDEList1StreamPlan,
+    _choose_gpu_gemm_list1_params,
     _choose_gpu_stream_tile_b,
     build_pde_list1_cpu_plan,
     build_pde_list1_gpu_plan,
     build_pde_list1_stream_plan,
+    pad_2d_host_for_gemm,
     run_box_disp_mass,
     run_compressed_list1_csr,
+    run_dense_gemm_gpu,
     run_direct_add_l2p,
     run_extract_modes,
     run_gather_scale_slice,
     run_octant_butterfly_scatter,
     run_parity_matvec,
+    run_resident_case_list1_gpu,
     run_streamed_list1,
     run_verify_canonical_weights,
 )
@@ -151,6 +155,244 @@ class _TargetKernelState:
     gpu_plan: PDEList1GPUPlan | None = None
     cpu_plan: PDEList1CPUPlan | None = None
     stream_plan: PDEList1StreamPlan | None = None
+
+
+def _project_orbit_cases(
+    queue: cl.CommandQueue,
+    allocator: Any,
+    *,
+    keys_by_orbit: dict[tuple[int, int], list[tuple[int, int, int]]],
+    unpack_orbit_matrix: Callable[[int, int], np.ndarray],
+    orbit_meta: Any,
+    c_to_tbl: np.ndarray,
+    V_src: np.ndarray,
+    P_H_base_unit: np.ndarray | None,
+    P_H_base_by_lev: dict[int, np.ndarray],
+    is_homogeneous: bool,
+    self_cids: set[int],
+    tables: Sequence[Any],
+    S_up_unit_by_alpha: dict[Any, tuple[np.ndarray, np.ndarray]],
+    S_up_lev_by_alpha: dict[tuple[int, Any], tuple[np.ndarray, np.ndarray]],
+    d_alpha: Any,
+    d_sgn: float,
+    up_pow: int,
+    inv_scale_factor: float,
+    T_cases_T_host: np.ndarray,
+    use_gpu_gemm: bool,
+) -> bool:
+    """Project canonical orbit matrices directly into ``T_cases_T_host``.
+
+    Unpacks at most one ``(n_q, n_q)`` canonical orbit matrix at a time to keep
+    host RSS bounded at high 3D orders.  When *use_gpu_gemm* is ``True`` and
+    ``n_q >= 216``, uploads each orbit matrix once to device and offloads the
+    two dense projection GEMMs to :func:`run_dense_gemm_gpu`.
+
+    Returns ``True`` if GPU GEMM offload was used, else ``False``.
+    """
+    n_q, n_src = int(V_src.shape[0]), int(V_src.shape[1])
+    n_tgt_H = int(T_cases_T_host.shape[2])
+    out_dtype = T_cases_T_host.dtype
+    self_proj_cache: dict[int, np.ndarray] = {}
+    ar_nq = np.arange(n_q, dtype=np.int64)
+
+    gpu_enabled = bool(use_gpu_gemm) and n_q >= 216
+    used_gpu = False
+    gemm_params: tuple[int, int, int, int, int] | None = None
+    tile = 0
+    orbit_dt: np.dtype[Any] | None = None
+    mc_dev: cla.Array | None = None
+    v_t_dev: cla.Array | None = None
+    p_t_dev: cla.Array | None = None
+    tmp_dev: cla.Array | None = None
+    out_dev: cla.Array | None = None
+    v_t_host: np.ndarray | None = None
+    p_t_host: np.ndarray | None = None
+    V_src_T_cast: np.ndarray | None = None
+
+    try:
+        for (tlev, oid), orbit_items in keys_by_orbit.items():
+            Mc: np.ndarray | None = unpack_orbit_matrix(tlev, oid)
+            if gpu_enabled and gemm_params is None and orbit_items:
+                assert Mc is not None
+                p_sample = (
+                    P_H_base_unit
+                    if is_homogeneous
+                    else P_H_base_by_lev[orbit_items[0][1]]
+                )
+                assert p_sample is not None
+                cand_dt = np.dtype(
+                    np.result_type(Mc.dtype, V_src.dtype, p_sample.dtype)
+                )
+                cand_params = (
+                    _choose_gpu_gemm_list1_params(
+                        queue,
+                        n_q,
+                        max(n_q, n_src, n_tgt_H),
+                        cand_dt,
+                        allow_small_gpu=True,
+                    )
+                    if cand_dt in (np.dtype(np.float64), np.dtype(np.complex128))
+                    else None
+                )
+                if cand_params is not None:
+                    rm, wm, rn, wn, bk = cand_params
+                    bm = rm * wm
+                    if bm == rn * wn and bm % bk == 0:
+                        gemm_params = cand_params
+                        tile = bm
+                        orbit_dt = cand_dt
+                        n_q_pad = ((n_q + tile - 1) // tile) * tile
+                        n_src_pad = ((n_src + tile - 1) // tile) * tile
+                        n_tgt_pad = ((n_tgt_H + tile - 1) // tile) * tile
+                        mc_dev = cla.empty(
+                            queue,
+                            (n_q_pad, n_q_pad),
+                            dtype=orbit_dt,
+                            allocator=allocator,
+                        )
+                        v_t_dev = cla.empty(
+                            queue,
+                            (n_src_pad, n_q_pad),
+                            dtype=orbit_dt,
+                            allocator=allocator,
+                        )
+                        p_t_dev = cla.empty(
+                            queue,
+                            (n_q_pad, n_tgt_pad),
+                            dtype=orbit_dt,
+                            allocator=allocator,
+                        )
+                        tmp_shape = (
+                            (n_q_pad, n_tgt_pad)
+                            if n_tgt_H <= n_src
+                            else (n_src_pad, n_q_pad)
+                        )
+                        tmp_dev = cla.empty(
+                            queue, tmp_shape, dtype=orbit_dt, allocator=allocator
+                        )
+                        out_dev = cla.empty(
+                            queue,
+                            (n_src_pad, n_tgt_pad),
+                            dtype=orbit_dt,
+                            allocator=allocator,
+                        )
+                        v_t_host = np.zeros((n_src_pad, n_q_pad), dtype=orbit_dt)
+                        p_t_host = np.zeros((n_q_pad, n_tgt_pad), dtype=orbit_dt)
+                        V_src_T_cast = np.ascontiguousarray(V_src.T, dtype=orbit_dt)
+                    else:
+                        gpu_enabled = False
+                else:
+                    gpu_enabled = False
+
+            if gemm_params is not None:
+                assert Mc is not None
+                assert orbit_dt is not None and mc_dev is not None
+                mc_pad = pad_2d_host_for_gemm(Mc, tile, tile, orbit_dt)
+                mc_dev.set(mc_pad, queue=queue)
+                del mc_pad
+                if used_gpu:
+                    Mc = None
+
+            for idx_k, tgt_lv, cid in orbit_items:
+                fwd = orbit_meta.case_fwd_perm[cid]
+                perm = fwd[c_to_tbl]
+                inv_perm = np.empty(n_q, dtype=np.int64)
+                inv_perm[perm] = ar_nq
+                P_H_use = (
+                    P_H_base_unit if is_homogeneous else P_H_base_by_lev[tgt_lv]
+                )
+                assert P_H_use is not None
+
+                R_T: np.ndarray | None = None
+                if gemm_params is not None:
+                    assert (
+                        mc_dev is not None
+                        and v_t_dev is not None
+                        and p_t_dev is not None
+                        and tmp_dev is not None
+                        and out_dev is not None
+                        and v_t_host is not None
+                        and p_t_host is not None
+                        and V_src_T_cast is not None
+                    )
+                    v_t_host[:n_src, :n_q] = V_src_T_cast[:, inv_perm]
+                    p_t_host[:n_q, :n_tgt_H] = P_H_use[:, inv_perm].T
+                    v_t_dev.set(v_t_host, queue=queue)
+                    p_t_dev.set(p_t_host, queue=queue)
+                    try:
+                        if n_tgt_H <= n_src:
+                            evt = run_dense_gemm_gpu(
+                                queue, mc_dev, p_t_dev, tmp_dev, gemm_params
+                            )
+                            evt = run_dense_gemm_gpu(
+                                queue,
+                                v_t_dev,
+                                tmp_dev,
+                                out_dev,
+                                gemm_params,
+                                wait_for=[evt],
+                            )
+                        else:
+                            evt = run_dense_gemm_gpu(
+                                queue, v_t_dev, mc_dev, tmp_dev, gemm_params
+                            )
+                            evt = run_dense_gemm_gpu(
+                                queue,
+                                tmp_dev,
+                                p_t_dev,
+                                out_dev,
+                                gemm_params,
+                                wait_for=[evt],
+                            )
+                        evt.wait()
+                        R_T = out_dev.get(queue=queue)[:n_src, :n_tgt_H]
+                        used_gpu = True
+                        Mc = None
+                    except cl.LogicError as exc:
+                        if exc.code in (
+                            cl.status_code.INVALID_WORK_GROUP_SIZE,
+                            cl.status_code.INVALID_WORK_ITEM_SIZE,
+                        ):
+                            gemm_params = None
+                            gpu_enabled = False
+                            if Mc is None:
+                                Mc = unpack_orbit_matrix(tlev, oid)
+                        else:
+                            raise
+
+                if R_T is None:
+                    assert Mc is not None
+                    V_perm = V_src[inv_perm, :]
+                    P_perm_T = P_H_use[:, inv_perm].T
+                    if n_tgt_H <= n_src:
+                        R_T = V_perm.T @ (Mc @ P_perm_T)
+                    else:
+                        R_T = (V_perm.T @ Mc) @ P_perm_T
+
+                if cid in self_cids:
+                    tbl_lev_ext = float(tables[tlev].source_box_extent)
+                    self_proj_T = self_proj_cache.get(tgt_lv)
+                    if self_proj_T is None:
+                        S_act_use = (
+                            S_up_unit_by_alpha[d_alpha][0]
+                            if is_homogeneous
+                            else S_up_lev_by_alpha[(tgt_lv, d_alpha)][0]
+                        )
+                        self_proj_T = np.ascontiguousarray((P_H_use @ S_act_use).T)
+                        self_proj_cache[tgt_lv] = self_proj_T
+                    self_sign = float(orbit_meta.case_sign[cid])
+                    R_T = (
+                        R_T
+                        - (self_sign * d_sgn * (tbl_lev_ext**up_pow)) * self_proj_T
+                    )
+                T_cases_T_host[idx_k] = (inv_scale_factor * R_T).astype(
+                    out_dtype, copy=False
+                )
+            Mc = None
+    finally:
+        del mc_dev, v_t_dev, p_t_dev, tmp_dev, out_dev
+
+    return used_gpu
 
 
 def _nearfield_payload_for_kernel(
@@ -889,46 +1131,35 @@ class BasePDEConformingEngine:
                 oid = int(orbit_meta.case_to_orbit[cid])
                 keys_by_orbit.setdefault((tlev, oid), []).append((idx_k, tgt_lv, cid))
 
-            self_proj_cache: dict[int, np.ndarray] = {}
-            ar_nq = np.arange(n_q, dtype=np.int64)
-            for (tlev, oid), orbit_items in keys_by_orbit.items():
-                Mc = unpack_orbit_matrix(tlev, oid)
-                for idx_k, tgt_lv, cid in orbit_items:
-                    fwd = orbit_meta.case_fwd_perm[cid]
-                    perm = fwd[c_to_tbl]
-                    inv_perm = np.empty(n_q, dtype=np.int64)
-                    inv_perm[perm] = ar_nq
-                    P_H_use = (
-                        P_H_base_unit if is_homogeneous else P_H_base_by_lev[tgt_lv]
-                    )
-                    assert P_H_use is not None
-                    V_perm = V_src[inv_perm, :]
-                    P_perm_T = P_H_use[:, inv_perm].T
-                    if n_tgt_H <= n_src:
-                        R_T = V_perm.T @ (Mc @ P_perm_T)
-                    else:
-                        R_T = (V_perm.T @ Mc) @ P_perm_T
-                    if cid in self_cids:
-                        tbl_lev_ext = float(tables[tlev].source_box_extent)
-                        self_proj_T = self_proj_cache.get(tgt_lv)
-                        if self_proj_T is None:
-                            S_act_use = (
-                                S_up_unit_by_alpha[d_alpha][0]
-                                if is_homogeneous
-                                else S_up_lev_by_alpha[(tgt_lv, d_alpha)][0]
-                            )
-                            self_proj_T = np.ascontiguousarray((P_H_use @ S_act_use).T)
-                            self_proj_cache[tgt_lv] = self_proj_T
-                        self_sign = float(orbit_meta.case_sign[cid])
-                        R_T = (
-                            R_T
-                            - (self_sign * d_sgn * (tbl_lev_ext**up_pow))
-                            * self_proj_T
-                        )
-                    T_cases_T_host[idx_k] = (inv_scale_factor * R_T).astype(
-                        self.dtype, copy=False
-                    )
-                del Mc
+            tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
+            use_gpu_orbit_gemm = (
+                tf_kind == "gpu"
+                and bool(int(queue.device.type) & int(cl.device_type.GPU))
+                and int(getattr(queue.device, "max_work_group_size", 0)) >= 512
+                and n_q >= 216
+            )
+            _project_orbit_cases(
+                queue,
+                self._mem_pool,
+                keys_by_orbit=keys_by_orbit,
+                unpack_orbit_matrix=unpack_orbit_matrix,
+                orbit_meta=orbit_meta,
+                c_to_tbl=c_to_tbl,
+                V_src=V_src,
+                P_H_base_unit=P_H_base_unit,
+                P_H_base_by_lev=P_H_base_by_lev,
+                is_homogeneous=is_homogeneous,
+                self_cids=self_cids,
+                tables=tables,
+                S_up_unit_by_alpha=S_up_unit_by_alpha,
+                S_up_lev_by_alpha=S_up_lev_by_alpha,
+                d_alpha=d_alpha,
+                d_sgn=d_sgn,
+                up_pow=up_pow,
+                inv_scale_factor=inv_scale_factor,
+                T_cases_T_host=T_cases_T_host,
+                use_gpu_gemm=use_gpu_orbit_gemm,
+            )
 
             table_bytes_k = int(T_cases_T_host.nbytes)
             total_table_bytes += table_bytes_k
@@ -962,7 +1193,6 @@ class BasePDEConformingEngine:
             pair_scale_cast = np.ascontiguousarray(
                 pair_scale_host[: plan.n_pairs].astype(self.dtype)
             )
-            tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
             gpu_plan: PDEList1GPUPlan | None = None
             cpu_plan: PDEList1CPUPlan | None = None
             stream_plan: PDEList1StreamPlan | None = None
@@ -974,7 +1204,9 @@ class BasePDEConformingEngine:
             if use_stream:
                 T_cases_T_keep = T_cases_T_host
                 stream_tile_b = (
-                    _choose_gpu_stream_tile_b(queue, n_tgt_H, self.dtype)
+                    _choose_gpu_stream_tile_b(
+                        queue, n_tgt_H, self.dtype, n_src=n_src
+                    )
                     if tf_kind == "gpu"
                     else 1
                 )
@@ -1002,46 +1234,77 @@ class BasePDEConformingEngine:
                 T_cases_T_dev = cla.to_device(queue, T_cases_T_host)
                 total_table_device_bytes += int(T_cases_T_dev.nbytes)
                 del T_cases_T_host
-                if tf_kind == "gpu":
+                res_gemm_params = (
+                    _choose_gpu_gemm_list1_params(queue, n_src, n_tgt_H, self.dtype)
+                    if tf_kind == "gpu"
+                    else None
+                )
+                if res_gemm_params is not None:
                     pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
-                    if n_src <= 144 and n_tgt_H <= 64:
-                        gpu_plan = build_pde_list1_gpu_plan(
-                            queue,
-                            csr_starts_host,
-                            pair_sbox_host,
-                            pair_comp_cid,
-                            pair_scale_cast,
-                        )
-                    else:
-                        gpu_tile_b = _choose_gpu_stream_tile_b(
-                            queue, n_tgt_H, self.dtype
-                        )
+                    stream_plan = build_pde_list1_stream_plan(
+                        queue,
+                        csr_starts_host,
+                        pair_sbox_host,
+                        pair_comp_cid,
+                        pair_scale_cast,
+                        tile_b=int(res_gemm_params[0] * res_gemm_params[1]),
+                    )
+                    compact_plan = _PDEList1Plan(
+                        n_active_boxes=plan.n_active_boxes,
+                        n_tboxes=plan.n_tboxes,
+                        n_pairs=plan.n_pairs,
+                        csr_starts_dev=(
+                            plan.csr_starts_dev if disp_w_src_dev is not None else None
+                        ),
+                        pair_sbox_dev=(
+                            plan.pair_sbox_dev if disp_w_src_dev is not None else None
+                        ),
+                    )
+                else:
+                    if tf_kind == "gpu":
+                        pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[
+                            : plan.n_pairs
+                        ]
+                        if n_src <= 144 and n_tgt_H <= 64:
+                            gpu_plan = build_pde_list1_gpu_plan(
+                                queue,
+                                csr_starts_host,
+                                pair_sbox_host,
+                                pair_comp_cid,
+                                pair_scale_cast,
+                            )
+                        else:
+                            gpu_tile_b = _choose_gpu_stream_tile_b(
+                                queue, n_tgt_H, self.dtype
+                            )
+                            cpu_plan = build_pde_list1_cpu_plan(
+                                queue,
+                                csr_starts_host,
+                                pair_sbox_host,
+                                pair_comp_cid,
+                                pair_scale_cast,
+                                tile_b=gpu_tile_b,
+                            )
+                    elif n_tgt_H >= 64:
+                        pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[
+                            : plan.n_pairs
+                        ]
                         cpu_plan = build_pde_list1_cpu_plan(
                             queue,
                             csr_starts_host,
                             pair_sbox_host,
                             pair_comp_cid,
                             pair_scale_cast,
-                            tile_b=gpu_tile_b,
                         )
-                elif n_tgt_H >= 64:
-                    pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
-                    cpu_plan = build_pde_list1_cpu_plan(
-                        queue,
-                        csr_starts_host,
-                        pair_sbox_host,
-                        pair_comp_cid,
-                        pair_scale_cast,
+                    pair_cid_dev = cla.to_device(queue, pair_comp_cid)
+                    pair_scale_dev = cla.to_device(queue, pair_scale_cast)
+                    compact_plan = _PDEList1Plan(
+                        n_active_boxes=plan.n_active_boxes,
+                        n_tboxes=plan.n_tboxes,
+                        n_pairs=plan.n_pairs,
+                        csr_starts_dev=plan.csr_starts_dev,
+                        pair_sbox_dev=plan.pair_sbox_dev,
                     )
-                pair_cid_dev = cla.to_device(queue, pair_comp_cid)
-                pair_scale_dev = cla.to_device(queue, pair_scale_cast)
-                compact_plan = _PDEList1Plan(
-                    n_active_boxes=plan.n_active_boxes,
-                    n_tboxes=plan.n_tboxes,
-                    n_pairs=plan.n_pairs,
-                    csr_starts_dev=plan.csr_starts_dev,
-                    pair_sbox_dev=plan.pair_sbox_dev,
-                )
 
             target_states.append(
                 _TargetKernelState(
@@ -1080,7 +1343,7 @@ class BasePDEConformingEngine:
         self.table_bytes = total_table_bytes
         self.table_device_bytes = total_table_device_bytes
         self.uses_streamed_list1 = any(
-            st.stream_plan is not None for st in target_states
+            st.T_cases_T_host is not None for st in target_states
         )
         self._target_states = target_states
         self._parsed_tgts = parsed_tgts
@@ -1491,26 +1754,40 @@ class BasePDEConformingEngine:
             )
 
         if st.stream_plan is not None:
-            assert st.T_cases_T_host is not None
             u_H_full = cla.empty(
                 queue,
                 (plan.n_tboxes + st.stream_plan.pad_rows, self.n_tgt_H),
                 dtype=self.dtype,
                 allocator=alloc,
             )
-            evt = run_streamed_list1(
-                queue,
-                src_act_dev,
-                st.T_cases_T_host,
-                st.stream_plan,
-                u_H_full,
-                box_disp_mass_dev=box_disp_mass,
-                csr_starts_dev=plan.csr_starts_dev,
-                pair_sbox_dev=plan.pair_sbox_dev,
-                n_pairs=plan.n_pairs,
-                transform=tf,
-                wait_for=[evt],
-            )
+            if st.T_cases_T_host is not None:
+                evt = run_streamed_list1(
+                    queue,
+                    src_act_dev,
+                    st.T_cases_T_host,
+                    st.stream_plan,
+                    u_H_full,
+                    box_disp_mass_dev=box_disp_mass,
+                    csr_starts_dev=plan.csr_starts_dev,
+                    pair_sbox_dev=plan.pair_sbox_dev,
+                    n_pairs=plan.n_pairs,
+                    transform=tf,
+                    wait_for=[evt],
+                )
+            else:
+                assert st.T_cases_T_dev is not None
+                evt = run_resident_case_list1_gpu(
+                    queue,
+                    src_act_dev,
+                    st.T_cases_T_dev,
+                    st.stream_plan,
+                    u_H_full,
+                    box_disp_mass_dev=box_disp_mass,
+                    csr_starts_dev=plan.csr_starts_dev,
+                    pair_sbox_dev=plan.pair_sbox_dev,
+                    n_pairs=plan.n_pairs,
+                    wait_for=[evt],
+                )
             u_H = u_H_full[: plan.n_tboxes]
         else:
             assert st.T_cases_T_dev is not None
