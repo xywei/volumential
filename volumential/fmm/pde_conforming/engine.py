@@ -69,6 +69,7 @@ from volumential.fmm.pde_conforming.kernels import (
     PDEList1CPUPlan,
     PDEList1GPUPlan,
     PDEList1StreamPlan,
+    PDEList1SVDFactors,
     _choose_gpu_gemm_list1_params,
     _choose_gpu_stream_tile_b,
     build_pde_list1_cpu_plan,
@@ -84,6 +85,7 @@ from volumential.fmm.pde_conforming.kernels import (
     run_octant_butterfly_scatter,
     run_parity_matvec,
     run_resident_case_list1_gpu,
+    run_resident_hybrid_list1,
     run_streamed_list1,
     run_verify_canonical_weights,
 )
@@ -141,8 +143,8 @@ class _TargetKernelState:
     parsed: _ParsedPDEKernel
     plan: _PDEList1Plan
     n_comp_cases: int
-    T_cases_T_dev: cla.Array | None
-    T_cases_T_host: np.ndarray | None
+    T_cases_T_dev: cla.Array | dict[int, cla.Array] | None
+    T_cases_T_host: np.ndarray | dict[int, np.ndarray] | None
     pair_cid_dev: cla.Array | None
     pair_scale_dev: cla.Array | None
     disp_w_src_dev: cla.Array | None
@@ -155,6 +157,137 @@ class _TargetKernelState:
     gpu_plan: PDEList1GPUPlan | None = None
     cpu_plan: PDEList1CPUPlan | None = None
     stream_plan: PDEList1StreamPlan | None = None
+    svd_factors: PDEList1SVDFactors | None = None
+
+
+def _factorize_orbit_low_rank(
+    Mc: np.ndarray,
+    sw_tbl: np.ndarray | None = None,
+    *,
+    inv_scale_factor: float,
+    svd_tol: float,
+    svd_rank_ratio: float,
+    n_src: int,
+    n_tgt_H: int,
+) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Compute a truncated low-rank SVD projector for one canonical orbit operator.
+
+    Factorizes either:
+
+    - an arbitrary nodal-metric operator ``Mc`` of shape ``(n_q, n_cols)``
+      (e.g., ``(Mc_orbit @ P_H^T) @ R_H^T`` where ``V_H = Q_H R_H``) directly
+      with a unitary left range projector ``a_left = inv_scale_factor * U_r``,
+      ``b_left = U_r^H`` when *sw_tbl* is ``None``, or
+    - the :math:`L^2(w)`-weighted square orbit operator
+      ``K_L2 = (Mc / sw_tbl[:, None]) * sw_tbl[None, :]`` when *sw_tbl* is
+      supplied.
+
+    Uses a stabilized single-shot randomized range finder with a 4-column early
+    full-rank bailout when ``r_max + 20 < 0.75 * min(n_rows, n_cols)``, and
+    exact ``np.linalg.svd`` otherwise.
+
+    Returns ``(a_left, b_left, r)`` whenever
+    ``r * (n_src + n_tgt_H) < svd_rank_ratio * n_src * n_tgt_H``, or ``None``
+    when the orbit should remain dense.
+    """
+    denom = int(n_src) + int(n_tgt_H)
+    if denom <= 0 or Mc.size == 0:
+        return None
+    max_budget = float(svd_rank_ratio) * float(int(n_src) * int(n_tgt_H))
+    r_max = int(math.ceil(max_budget / denom)) - 1
+    if r_max <= 0:
+        return None
+
+    n_rows, n_cols = int(Mc.shape[0]), int(Mc.shape[1])
+    n_min = min(n_rows, n_cols)
+    work_dt = np.complex128 if np.iscomplexobj(Mc) else np.float64
+    use_l2_weight = sw_tbl is not None and n_rows == n_cols == int(sw_tbl.shape[0])
+    if use_l2_weight:
+        assert sw_tbl is not None
+        work_mat = np.ascontiguousarray(
+            (Mc.astype(work_dt, copy=False) / sw_tbl[:, None]) * sw_tbl[None, :]
+        )
+    else:
+        work_mat = np.ascontiguousarray(Mc, dtype=work_dt)
+
+    oversamp = 20
+    k_rand = r_max + oversamp
+    if k_rand < int(0.75 * n_min):
+        rng = np.random.default_rng(20260801)
+        is_cplx = work_dt == np.complex128
+        omega = rng.standard_normal((n_cols, k_rand))
+        if is_cplx:
+            omega = (omega + 1j * rng.standard_normal((n_cols, k_rand))) * (
+                1.0 / math.sqrt(2.0)
+            )
+        omega = omega.astype(work_dt, copy=False)
+        y_mat = work_mat @ omega
+        q_mat, _ = np.linalg.qr(y_mat, mode="reduced")
+
+        # Fast early bailout on clearly high-rank orbits (e.g. face-sharing):
+        # a 4-column Gaussian probe detects tails >> tol before power iteration.
+        g_probe = rng.standard_normal((n_cols, 4))
+        if is_cplx:
+            g_probe = (g_probe + 1j * rng.standard_normal((n_cols, 4))) * (
+                1.0 / math.sqrt(2.0)
+            )
+        g_probe = g_probe.astype(work_dt, copy=False)
+        p_full = work_mat @ g_probe
+        p_norm = float(np.linalg.norm(p_full))
+        if p_norm == 0.0:
+            return (
+                np.zeros((n_rows, 0), dtype=work_dt),
+                np.zeros((0, n_rows), dtype=work_dt),
+                0,
+            )
+        p_res = p_full - q_mat @ (q_mat.conj().T @ p_full)
+        if float(np.linalg.norm(p_res)) > 1000.0 * float(svd_tol) * p_norm:
+            return None
+
+        # One stabilized subspace iteration for machine-accurate singular values.
+        z_mat = work_mat.conj().T @ q_mat
+        qz_mat, _ = np.linalg.qr(z_mat, mode="reduced")
+        y_mat = work_mat @ qz_mat
+        q_mat, _ = np.linalg.qr(y_mat, mode="reduced")
+
+        b_mat = q_mat.conj().T @ work_mat
+        r_b = np.linalg.qr(b_mat.conj().T, mode="r")
+        ub_mat, s_vals, _ = np.linalg.svd(r_b.conj().T, full_matrices=False)
+        if s_vals.size == 0 or float(s_vals[0]) == 0.0:
+            return (
+                np.zeros((n_rows, 0), dtype=work_dt),
+                np.zeros((0, n_rows), dtype=work_dt),
+                0,
+            )
+        # Apply a 0.5x spectral cutoff margin so multi-neighbor FMM errors stay
+        # strictly below svd_tol without inflating rank.
+        cutoff = 0.5 * float(svd_tol) * float(s_vals[0])
+        r_val = int(np.sum(s_vals > cutoff))
+        if r_val > r_max or float(s_vals[-1]) > cutoff:
+            return None
+        u_r = q_mat @ ub_mat[:, :r_val]
+    else:
+        u_mat, s_vals, _ = np.linalg.svd(work_mat, full_matrices=False)
+        if s_vals.size == 0 or float(s_vals[0]) == 0.0:
+            return (
+                np.zeros((n_rows, 0), dtype=work_dt),
+                np.zeros((0, n_rows), dtype=work_dt),
+                0,
+            )
+        cutoff = 0.5 * float(svd_tol) * float(s_vals[0])
+        r_val = int(np.sum(s_vals > cutoff))
+        if r_val > r_max:
+            return None
+        u_r = u_mat[:, :r_val]
+
+    if use_l2_weight:
+        assert sw_tbl is not None
+        a_left = np.ascontiguousarray((inv_scale_factor * sw_tbl[:, None]) * u_r)
+        b_left = np.ascontiguousarray(u_r.conj().T / sw_tbl[None, :])
+    else:
+        a_left = np.ascontiguousarray(inv_scale_factor * u_r)
+        b_left = np.ascontiguousarray(u_r.conj().T)
+    return a_left, b_left, r_val
 
 
 def _project_orbit_cases(
@@ -177,21 +310,38 @@ def _project_orbit_cases(
     d_sgn: float,
     up_pow: int,
     inv_scale_factor: float,
-    T_cases_T_host: np.ndarray,
+    T_cases_T_host: np.ndarray | None,
     use_gpu_gemm: bool,
+    sw_tbl: np.ndarray | None = None,
+    R_H_base_unit: np.ndarray | None = None,
+    R_H_base_by_lev: dict[int, np.ndarray] | None = None,
+    svd_tol: float | None = None,
+    svd_rank_ratio: float = 0.65,
+    svd_factors_out: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    dense_cases_out: dict[int, np.ndarray] | None = None,
+    n_tgt_H_override: int | None = None,
+    out_dtype_override: np.dtype[Any] | None = None,
 ) -> bool:
-    """Project canonical orbit matrices directly into ``T_cases_T_host``.
+    """Project canonical orbit matrices into dense cases and/or low-rank SVD factors.
 
     Unpacks at most one ``(n_q, n_q)`` canonical orbit matrix at a time to keep
-    host RSS bounded at high 3D orders.  When *use_gpu_gemm* is ``True`` and
-    ``n_q >= 216``, uploads each orbit matrix once to device and offloads the
-    two dense projection GEMMs to :func:`run_dense_gemm_gpu`.
+    host RSS bounded at high 3D orders.  When *svd_tol* and *svd_factors_out*
+    are supplied, attempts an orbit-level truncated :math:`L^2`-weighted SVD
+    once per non-self canonical orbit and propagates ``(U_c, V_c)`` cleanly to
+    all orbit members whenever ``r_c * (n_src + n_tgt) < svd_rank_ratio * n_src * n_tgt``.
+    Remaining dense orbits use CPU BLAS or :func:`run_dense_gemm_gpu` when
+    *use_gpu_gemm* is ``True`` and ``n_q >= 216``.
 
     Returns ``True`` if GPU GEMM offload was used, else ``False``.
     """
     n_q, n_src = int(V_src.shape[0]), int(V_src.shape[1])
-    n_tgt_H = int(T_cases_T_host.shape[2])
-    out_dtype = T_cases_T_host.dtype
+    if T_cases_T_host is not None:
+        n_tgt_H = int(T_cases_T_host.shape[2])
+        out_dtype = T_cases_T_host.dtype
+    else:
+        assert n_tgt_H_override is not None and out_dtype_override is not None
+        n_tgt_H = int(n_tgt_H_override)
+        out_dtype = np.dtype(out_dtype_override)
     self_proj_cache: dict[int, np.ndarray] = {}
     ar_nq = np.arange(n_q, dtype=np.int64)
 
@@ -212,12 +362,138 @@ def _project_orbit_cases(
     try:
         for (tlev, oid), orbit_items in keys_by_orbit.items():
             Mc: np.ndarray | None = unpack_orbit_matrix(tlev, oid)
-            if gpu_enabled and gemm_params is None and orbit_items:
+            dense_items = orbit_items
+            is_self_orbit = any(cid in self_cids for _, _, cid in orbit_items)
+            if (
+                svd_tol is not None
+                and not is_self_orbit
+                and svd_factors_out is not None
+                and orbit_items
+            ):
+                assert Mc is not None
+                use_rh_metric = (
+                    R_H_base_unit is not None
+                    if is_homogeneous
+                    else bool(R_H_base_by_lev)
+                )
+                if use_rh_metric:
+                    by_lev: dict[int | None, list[tuple[int, int, int]]] = {}
+                    for item in orbit_items:
+                        lv_key = None if is_homogeneous else item[1]
+                        by_lev.setdefault(lv_key, []).append(item)
+                    dense_orbit_items: list[tuple[int, int, int]] = []
+                    for grp_items in by_lev.values():
+                        idx_0, tgt_lv_0, cid_0 = grp_items[0]
+                        P_H_use = (
+                            P_H_base_unit
+                            if is_homogeneous
+                            else P_H_base_by_lev[tgt_lv_0]
+                        )
+                        R_H_use = (
+                            R_H_base_unit
+                            if is_homogeneous
+                            else (
+                                R_H_base_by_lev[tgt_lv_0]
+                                if R_H_base_by_lev is not None
+                                else None
+                            )
+                        )
+                        assert P_H_use is not None and R_H_use is not None
+                        fwd_0 = orbit_meta.case_fwd_perm[cid_0]
+                        perm_0 = fwd_0[c_to_tbl]
+                        inv_perm_0 = np.empty(n_q, dtype=np.int64)
+                        inv_perm_0[perm_0] = ar_nq
+                        m1_0 = Mc @ P_H_use[:, inv_perm_0].T
+                        b1_0 = m1_0 @ R_H_use.T
+                        orb_svd = _factorize_orbit_low_rank(
+                            b1_0,
+                            None,
+                            inv_scale_factor=inv_scale_factor,
+                            svd_tol=float(svd_tol),
+                            svd_rank_ratio=float(svd_rank_ratio),
+                            n_src=n_src,
+                            n_tgt_H=n_tgt_H,
+                        )
+                        if orb_svd is None and sw_tbl is not None:
+                            # When high-degree P_H cancellation inflates B1_0
+                            # rank slightly above r_max, fall back to the
+                            # physical L2(w)-weighted orbit matrix Mc.
+                            orb_svd = _factorize_orbit_low_rank(
+                                Mc,
+                                sw_tbl,
+                                inv_scale_factor=inv_scale_factor,
+                                svd_tol=float(svd_tol),
+                                svd_rank_ratio=float(svd_rank_ratio),
+                                n_src=n_src,
+                                n_tgt_H=n_tgt_H,
+                            )
+                        if orb_svd is None:
+                            dense_orbit_items.extend(grp_items)
+                            continue
+                        a_left, b_left, _r = orb_svd
+                        svd_factors_out[idx_0] = (
+                            np.ascontiguousarray(
+                                V_src[inv_perm_0, :].T @ a_left, dtype=out_dtype
+                            ),
+                            np.ascontiguousarray(b_left @ m1_0, dtype=out_dtype),
+                        )
+                        for idx_k, _tgt_lv, cid in grp_items[1:]:
+                            fwd = orbit_meta.case_fwd_perm[cid]
+                            perm = fwd[c_to_tbl]
+                            inv_perm = np.empty(n_q, dtype=np.int64)
+                            inv_perm[perm] = ar_nq
+                            u_c = np.ascontiguousarray(
+                                V_src[inv_perm, :].T @ a_left, dtype=out_dtype
+                            )
+                            v_c = np.ascontiguousarray(
+                                b_left @ (Mc @ P_H_use[:, inv_perm].T),
+                                dtype=out_dtype,
+                            )
+                            svd_factors_out[idx_k] = (u_c, v_c)
+                    if not dense_orbit_items:
+                        Mc = None
+                        continue
+                    dense_items = dense_orbit_items
+                elif sw_tbl is not None:
+                    orb_svd = _factorize_orbit_low_rank(
+                        Mc,
+                        sw_tbl,
+                        inv_scale_factor=inv_scale_factor,
+                        svd_tol=float(svd_tol),
+                        svd_rank_ratio=float(svd_rank_ratio),
+                        n_src=n_src,
+                        n_tgt_H=n_tgt_H,
+                    )
+                    if orb_svd is not None:
+                        a_left, b_left, _r = orb_svd
+                        for idx_k, tgt_lv, cid in dense_items:
+                            fwd = orbit_meta.case_fwd_perm[cid]
+                            perm = fwd[c_to_tbl]
+                            inv_perm = np.empty(n_q, dtype=np.int64)
+                            inv_perm[perm] = ar_nq
+                            P_H_use = (
+                                P_H_base_unit
+                                if is_homogeneous
+                                else P_H_base_by_lev[tgt_lv]
+                            )
+                            assert P_H_use is not None
+                            u_c = np.ascontiguousarray(
+                                V_src[inv_perm, :].T @ a_left, dtype=out_dtype
+                            )
+                            v_c = np.ascontiguousarray(
+                                b_left @ (Mc @ P_H_use[:, inv_perm].T),
+                                dtype=out_dtype,
+                            )
+                            svd_factors_out[idx_k] = (u_c, v_c)
+                        Mc = None
+                        continue
+
+            if gpu_enabled and gemm_params is None and dense_items:
                 assert Mc is not None
                 p_sample = (
                     P_H_base_unit
                     if is_homogeneous
-                    else P_H_base_by_lev[orbit_items[0][1]]
+                    else P_H_base_by_lev[dense_items[0][1]]
                 )
                 assert p_sample is not None
                 cand_dt = np.dtype(
@@ -293,7 +569,7 @@ def _project_orbit_cases(
                 if used_gpu:
                     Mc = None
 
-            for idx_k, tgt_lv, cid in orbit_items:
+            for idx_k, tgt_lv, cid in dense_items:
                 fwd = orbit_meta.case_fwd_perm[cid]
                 perm = fwd[c_to_tbl]
                 inv_perm = np.empty(n_q, dtype=np.int64)
@@ -385,9 +661,13 @@ def _project_orbit_cases(
                         R_T
                         - (self_sign * d_sgn * (tbl_lev_ext**up_pow)) * self_proj_T
                     )
-                T_cases_T_host[idx_k] = (inv_scale_factor * R_T).astype(
-                    out_dtype, copy=False
+                dense_mat = np.ascontiguousarray(
+                    (inv_scale_factor * R_T).astype(out_dtype, copy=False)
                 )
+                if T_cases_T_host is not None:
+                    T_cases_T_host[idx_k] = dense_mat
+                elif dense_cases_out is not None:
+                    dense_cases_out[idx_k] = dense_mat
             Mc = None
     finally:
         del mc_dev, v_t_dev, p_t_dev, tmp_dev, out_dev
@@ -1017,7 +1297,25 @@ class BasePDEConformingEngine:
         # Precompute compressed List 1 and S_up operators for EVERY target kernel
         target_states: list[_TargetKernelState] = []
         total_table_bytes = 0
+        total_table_dense_bytes = 0
         total_table_device_bytes = 0
+        sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)
+        use_svd_attempt = (
+            dim == 3 and q >= 8 and cfg.list1_svd_tol is not None
+        )
+        R_H_base_unit: np.ndarray | None = None
+        R_H_base_by_lev: dict[int, np.ndarray] = {}
+        if use_svd_attempt:
+            if is_homogeneous:
+                assert V_H_base_unit is not None
+                R_H_base_unit = np.ascontiguousarray(
+                    np.linalg.qr(V_H_base_unit, mode="r")
+                )
+            else:
+                R_H_base_by_lev = {
+                    lv: np.ascontiguousarray(np.linalg.qr(V_lv, mode="r"))
+                    for lv, V_lv in V_H_base_by_lev.items()
+                }
         for pk, (
             tables,
             orbit_meta,
@@ -1114,13 +1412,10 @@ class BasePDEConformingEngine:
                 unique_keys = [(0, active_tgt_levels[0] if active_tgt_levels else 0, 0)]
                 pair_comp_cid = np.zeros(0, dtype=np.int32)
 
-            # Orbit-by-orbit projection directly into preallocated T_cases_T_host
-            # (n_comp_cases, n_src, n_tgt_H): only ONE (n_q, n_q) canonical orbit
-            # matrix is ever materialized at a time, with zero M_tbl/M_c/T_cases copies.
+            # Orbit-by-orbit projection directly into dense cases and/or
+            # orbit-level low-rank SVD factors: only ONE (n_q, n_q) canonical
+            # orbit matrix is ever materialized at a time.
             n_comp_cases = len(unique_keys)
-            T_cases_T_host = np.empty(
-                (n_comp_cases, n_src, n_tgt_H), dtype=self.dtype
-            )
             self_cids = {
                 cid
                 for cid, cv in enumerate(tbl0.interaction_case_vecs)
@@ -1138,31 +1433,89 @@ class BasePDEConformingEngine:
                 and int(getattr(queue.device, "max_work_group_size", 0)) >= 512
                 and n_q >= 216
             )
-            _project_orbit_cases(
-                queue,
-                self._mem_pool,
-                keys_by_orbit=keys_by_orbit,
-                unpack_orbit_matrix=unpack_orbit_matrix,
-                orbit_meta=orbit_meta,
-                c_to_tbl=c_to_tbl,
-                V_src=V_src,
-                P_H_base_unit=P_H_base_unit,
-                P_H_base_by_lev=P_H_base_by_lev,
-                is_homogeneous=is_homogeneous,
-                self_cids=self_cids,
-                tables=tables,
-                S_up_unit_by_alpha=S_up_unit_by_alpha,
-                S_up_lev_by_alpha=S_up_lev_by_alpha,
-                d_alpha=d_alpha,
-                d_sgn=d_sgn,
-                up_pow=up_pow,
-                inv_scale_factor=inv_scale_factor,
-                T_cases_T_host=T_cases_T_host,
-                use_gpu_gemm=use_gpu_orbit_gemm,
-            )
 
-            table_bytes_k = int(T_cases_T_host.nbytes)
+            dense_cases_host: dict[int, np.ndarray] = {}
+            svd_factors_host: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            T_cases_T_host: np.ndarray | None
+            if use_svd_attempt:
+                T_cases_T_host = None
+                _project_orbit_cases(
+                    queue,
+                    self._mem_pool,
+                    keys_by_orbit=keys_by_orbit,
+                    unpack_orbit_matrix=unpack_orbit_matrix,
+                    orbit_meta=orbit_meta,
+                    c_to_tbl=c_to_tbl,
+                    V_src=V_src,
+                    P_H_base_unit=P_H_base_unit,
+                    P_H_base_by_lev=P_H_base_by_lev,
+                    is_homogeneous=is_homogeneous,
+                    self_cids=self_cids,
+                    tables=tables,
+                    S_up_unit_by_alpha=S_up_unit_by_alpha,
+                    S_up_lev_by_alpha=S_up_lev_by_alpha,
+                    d_alpha=d_alpha,
+                    d_sgn=d_sgn,
+                    up_pow=up_pow,
+                    inv_scale_factor=inv_scale_factor,
+                    T_cases_T_host=None,
+                    use_gpu_gemm=use_gpu_orbit_gemm,
+                    sw_tbl=sw_tbl,
+                    R_H_base_unit=R_H_base_unit,
+                    R_H_base_by_lev=R_H_base_by_lev,
+                    svd_tol=cfg.list1_svd_tol,
+                    svd_rank_ratio=cfg.list1_svd_rank_ratio,
+                    svd_factors_out=svd_factors_host,
+                    dense_cases_out=dense_cases_host,
+                    n_tgt_H_override=n_tgt_H,
+                    out_dtype_override=self.dtype,
+                )
+                if not svd_factors_host:
+                    T_cases_T_host = np.empty(
+                        (n_comp_cases, n_src, n_tgt_H), dtype=self.dtype
+                    )
+                    for idx_k, arr in dense_cases_host.items():
+                        T_cases_T_host[idx_k] = arr
+                    dense_cases_host.clear()
+            else:
+                T_cases_T_host = np.empty(
+                    (n_comp_cases, n_src, n_tgt_H), dtype=self.dtype
+                )
+                _project_orbit_cases(
+                    queue,
+                    self._mem_pool,
+                    keys_by_orbit=keys_by_orbit,
+                    unpack_orbit_matrix=unpack_orbit_matrix,
+                    orbit_meta=orbit_meta,
+                    c_to_tbl=c_to_tbl,
+                    V_src=V_src,
+                    P_H_base_unit=P_H_base_unit,
+                    P_H_base_by_lev=P_H_base_by_lev,
+                    is_homogeneous=is_homogeneous,
+                    self_cids=self_cids,
+                    tables=tables,
+                    S_up_unit_by_alpha=S_up_unit_by_alpha,
+                    S_up_lev_by_alpha=S_up_lev_by_alpha,
+                    d_alpha=d_alpha,
+                    d_sgn=d_sgn,
+                    up_pow=up_pow,
+                    inv_scale_factor=inv_scale_factor,
+                    T_cases_T_host=T_cases_T_host,
+                    use_gpu_gemm=use_gpu_orbit_gemm,
+                )
+
+            case_dense_bytes = n_src * n_tgt_H * int(self.dtype.itemsize)
+            table_dense_bytes_k = n_comp_cases * case_dense_bytes
+            if svd_factors_host:
+                table_bytes_k = len(dense_cases_host) * case_dense_bytes + sum(
+                    int(u.nbytes + v.nbytes)
+                    for u, v in svd_factors_host.values()
+                )
+            else:
+                assert T_cases_T_host is not None
+                table_bytes_k = int(T_cases_T_host.nbytes)
             total_table_bytes += table_bytes_k
+            total_table_dense_bytes += table_dense_bytes_k
             use_stream = table_bytes_k > int(cfg.list1_stream_threshold_bytes)
 
             # 2D Laplace rank-1 log displacement (only for undifferentiated 2D Laplace)
@@ -1196,12 +1549,81 @@ class BasePDEConformingEngine:
             gpu_plan: PDEList1GPUPlan | None = None
             cpu_plan: PDEList1CPUPlan | None = None
             stream_plan: PDEList1StreamPlan | None = None
-            T_cases_T_dev: cla.Array | None = None
-            T_cases_T_keep: np.ndarray | None = None
+            svd_factors: PDEList1SVDFactors | None = None
+            T_cases_T_dev: cla.Array | dict[int, cla.Array] | None = None
+            T_cases_T_keep: np.ndarray | dict[int, np.ndarray] | None = None
             pair_cid_dev: cla.Array | None = None
             pair_scale_dev: cla.Array | None = None
 
-            if use_stream:
+            if svd_factors_host:
+                ranks_k = {
+                    cid: int(uv[0].shape[1])
+                    for cid, uv in svd_factors_host.items()
+                }
+                dense_cids_k = frozenset(dense_cases_host.keys())
+                stream_tile_b = (
+                    _choose_gpu_stream_tile_b(
+                        queue, n_tgt_H, self.dtype, n_src=n_src
+                    )
+                    if tf_kind == "gpu"
+                    else 4
+                )
+                pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
+                stream_plan = build_pde_list1_stream_plan(
+                    queue,
+                    csr_starts_host,
+                    pair_sbox_host,
+                    pair_comp_cid,
+                    pair_scale_cast,
+                    tile_b=stream_tile_b,
+                )
+                if use_stream:
+                    T_cases_T_keep = dense_cases_host
+                    svd_factors = PDEList1SVDFactors(
+                        ranks=ranks_k,
+                        factors_host=svd_factors_host,
+                        factors_dev=None,
+                        dense_case_ids=dense_cids_k,
+                        n_src=n_src,
+                        n_tgt=n_tgt_H,
+                        total_dense_bytes=table_dense_bytes_k,
+                        total_effective_bytes=table_bytes_k,
+                    )
+                else:
+                    T_cases_T_dev = {
+                        cid: cla.to_device(queue, arr)
+                        for cid, arr in dense_cases_host.items()
+                    }
+                    factors_dev_k = {
+                        cid: (cla.to_device(queue, u_c), cla.to_device(queue, v_c))
+                        for cid, (u_c, v_c) in svd_factors_host.items()
+                    }
+                    svd_factors = PDEList1SVDFactors(
+                        ranks=ranks_k,
+                        factors_host=None,
+                        factors_dev=factors_dev_k,
+                        dense_case_ids=dense_cids_k,
+                        n_src=n_src,
+                        n_tgt=n_tgt_H,
+                        total_dense_bytes=table_dense_bytes_k,
+                        total_effective_bytes=table_bytes_k,
+                    )
+                    total_table_device_bytes += table_bytes_k
+                    dense_cases_host.clear()
+                    svd_factors_host.clear()
+                compact_plan = _PDEList1Plan(
+                    n_active_boxes=plan.n_active_boxes,
+                    n_tboxes=plan.n_tboxes,
+                    n_pairs=plan.n_pairs,
+                    csr_starts_dev=(
+                        plan.csr_starts_dev if disp_w_src_dev is not None else None
+                    ),
+                    pair_sbox_dev=(
+                        plan.pair_sbox_dev if disp_w_src_dev is not None else None
+                    ),
+                )
+            elif use_stream:
+                assert T_cases_T_host is not None
                 T_cases_T_keep = T_cases_T_host
                 stream_tile_b = (
                     _choose_gpu_stream_tile_b(
@@ -1231,6 +1653,7 @@ class BasePDEConformingEngine:
                     ),
                 )
             else:
+                assert T_cases_T_host is not None
                 T_cases_T_dev = cla.to_device(queue, T_cases_T_host)
                 total_table_device_bytes += int(T_cases_T_dev.nbytes)
                 del T_cases_T_host
@@ -1293,6 +1716,7 @@ class BasePDEConformingEngine:
                     gpu_plan=gpu_plan,
                     cpu_plan=cpu_plan,
                     stream_plan=stream_plan,
+                    svd_factors=svd_factors,
                 )
             )
 
@@ -1310,9 +1734,21 @@ class BasePDEConformingEngine:
         self.n_comp_cases = target_states[0].n_comp_cases
         self.plan = compact_plan0
         self.table_bytes = total_table_bytes
+        self.table_dense_bytes = total_table_dense_bytes
         self.table_device_bytes = total_table_device_bytes
         self.uses_streamed_list1 = any(
-            st.T_cases_T_host is not None for st in target_states
+            st.T_cases_T_host is not None
+            or (st.svd_factors is not None and st.svd_factors.factors_host is not None)
+            for st in target_states
+        )
+        self.uses_svd_list1 = any(
+            st.svd_factors is not None and bool(st.svd_factors.ranks)
+            for st in target_states
+        )
+        self.svd_case_ranks: dict[int, int] = (
+            dict(target_states[0].svd_factors.ranks)
+            if target_states[0].svd_factors is not None
+            else {}
         )
         self._target_states = target_states
         self._parsed_tgts = parsed_tgts
@@ -1729,22 +2165,42 @@ class BasePDEConformingEngine:
                 dtype=self.dtype,
                 allocator=alloc,
             )
-            if st.T_cases_T_host is not None:
+            if st.T_cases_T_host is not None or (
+                st.svd_factors is not None and st.svd_factors.factors_host is not None
+            ):
                 evt = run_streamed_list1(
                     queue,
                     src_act_dev,
                     st.T_cases_T_host,
                     st.stream_plan,
                     u_H_full,
+                    svd_factors=st.svd_factors,
                     box_disp_mass_dev=box_disp_mass,
                     csr_starts_dev=plan.csr_starts_dev,
                     pair_sbox_dev=plan.pair_sbox_dev,
                     n_pairs=plan.n_pairs,
                     transform=tf,
+                    allocator=alloc,
+                    wait_for=[evt],
+                )
+            elif st.svd_factors is not None:
+                evt = run_resident_hybrid_list1(
+                    queue,
+                    src_act_dev,
+                    st.T_cases_T_dev,
+                    st.stream_plan,
+                    u_H_full,
+                    svd_factors=st.svd_factors,
+                    box_disp_mass_dev=box_disp_mass,
+                    csr_starts_dev=plan.csr_starts_dev,
+                    pair_sbox_dev=plan.pair_sbox_dev,
+                    n_pairs=plan.n_pairs,
+                    transform=tf,
+                    allocator=alloc,
                     wait_for=[evt],
                 )
             else:
-                assert st.T_cases_T_dev is not None
+                assert isinstance(st.T_cases_T_dev, cla.Array)
                 evt = run_resident_case_list1_gpu(
                     queue,
                     src_act_dev,
@@ -1759,7 +2215,7 @@ class BasePDEConformingEngine:
                 )
             u_H = u_H_full[: plan.n_tboxes]
         else:
-            assert st.T_cases_T_dev is not None
+            assert isinstance(st.T_cases_T_dev, cla.Array)
             assert plan.csr_starts_dev is not None
             assert plan.pair_sbox_dev is not None
             assert st.pair_cid_dev is not None
