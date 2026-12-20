@@ -687,7 +687,9 @@ def test_orders_above_the_limit_are_refused_before_any_work(tmp_path):
     with NearFieldInteractionTableManager(path, root_extent=1.0,
                                           progress_bar=False) as mgr:
         for name in KERNELS:
-            for q in (13, 16):
+            # 17 is above the configuration's max_q_order (16) too: the
+            # gradients' own limit, with its advice, is named first
+            for q in (13, 16, 17):
                 t0 = time.perf_counter()
                 with pytest.raises(NotImplementedError, match="up to order 12"):
                     build_identity_table(3, name, q)
@@ -703,6 +705,16 @@ def test_orders_above_the_limit_are_refused_before_any_work(tmp_path):
                 assert time.perf_counter() - t0 < 2.0
                 with pytest.raises(KeyError):
                     mgr.load_saved_table(3, name, q)
+    # within the gradients' limit an order is still bounded by the
+    # configuration; the potential has no limit of its own
+    low = IdentityBuildConfig(max_q_order=8)
+    with pytest.raises(ValueError, match="max_q_order"):
+        build_identity_table(3, "Laplace-Dx", 9, config=low)
+    with pytest.raises(ValueError, match="max_q_order"):
+        identity_cardinal_rows(np.ones((1, 3)), 9, kernel_type="Laplace-Dz",
+                               config=low)
+    with pytest.raises(ValueError, match="max_q_order"):
+        build_identity_table(3, "Laplace", 17)
 
 
 def test_other_kernels_are_still_not_built():
