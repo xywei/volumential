@@ -100,15 +100,17 @@ SUPPORTED_IDENTITY_KERNELS = (
 AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS[:6]
 
 _ORDER_LIMITS: dict[tuple[int, str], int] = {
-    (3, "Laplace-Dx"): 12,
-    (3, "Laplace-Dy"): 12,
-    (3, "Laplace-Dz"): 12,
+    (3, "Laplace-Dx"): 14,
+    (3, "Laplace-Dy"): 14,
+    (3, "Laplace-Dz"): 14,
 }
 
 #: Highest order built per pair, where it is below the configuration's
 #: ``max_q_order``.  The 3D gradient tables are built, measured against
-#: high-precision references and tested at orders 1 to 12; above that the
-#: builder refuses, and Duffy quadrature builds them.  Read-only.
+#: high-precision references and tested at orders 1 to 14.  At order 15 the
+#: hardest rows measured exceed the gradients' bar, 5e-12 of the table scale
+#: (5.5e-12), so above 14 the builder refuses, and Duffy quadrature builds
+#: them.  Read-only.
 IDENTITY_ORDER_LIMITS: Mapping[tuple[int, str], int] = MappingProxyType(
     _ORDER_LIMITS)
 

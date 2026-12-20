@@ -70,9 +70,9 @@ __all__ = [
 #: faces took the recurrence.  With a quarter of it every row measured at
 #: orders 1 to 12 is within 2.8e-12 of the table scale (2.7e-12 at order 12,
 #: at 2:1 targets next to a corner of the box).  These are measurements on
-#: selected rows, not a bound over whole tables.  A smaller threshold leaves
-#: rows next to the corners of the box without an admissible route (at
-#: order 12 with an eighth).
+#: selected rows, not a bound over whole tables.  An eighth or a sixteenth
+#: was measured at orders 13 to 20 too: it lowers the worst at orders 13 to
+#: 16 but raises it at 18 and 20, so the quarter is kept at every order.
 GRADIENT_THRESHOLD_DIVISOR = 4.0
 
 
