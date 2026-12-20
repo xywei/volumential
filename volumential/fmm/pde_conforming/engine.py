@@ -1234,77 +1234,46 @@ class BasePDEConformingEngine:
                 T_cases_T_dev = cla.to_device(queue, T_cases_T_host)
                 total_table_device_bytes += int(T_cases_T_dev.nbytes)
                 del T_cases_T_host
-                res_gemm_params = (
-                    _choose_gpu_gemm_list1_params(queue, n_src, n_tgt_H, self.dtype)
-                    if tf_kind == "gpu"
-                    else None
-                )
-                if res_gemm_params is not None:
+                if tf_kind == "gpu":
                     pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
-                    stream_plan = build_pde_list1_stream_plan(
-                        queue,
-                        csr_starts_host,
-                        pair_sbox_host,
-                        pair_comp_cid,
-                        pair_scale_cast,
-                        tile_b=int(res_gemm_params[0] * res_gemm_params[1]),
-                    )
-                    compact_plan = _PDEList1Plan(
-                        n_active_boxes=plan.n_active_boxes,
-                        n_tboxes=plan.n_tboxes,
-                        n_pairs=plan.n_pairs,
-                        csr_starts_dev=(
-                            plan.csr_starts_dev if disp_w_src_dev is not None else None
-                        ),
-                        pair_sbox_dev=(
-                            plan.pair_sbox_dev if disp_w_src_dev is not None else None
-                        ),
-                    )
-                else:
-                    if tf_kind == "gpu":
-                        pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[
-                            : plan.n_pairs
-                        ]
-                        if n_src <= 144 and n_tgt_H <= 64:
-                            gpu_plan = build_pde_list1_gpu_plan(
-                                queue,
-                                csr_starts_host,
-                                pair_sbox_host,
-                                pair_comp_cid,
-                                pair_scale_cast,
-                            )
-                        else:
-                            gpu_tile_b = _choose_gpu_stream_tile_b(
-                                queue, n_tgt_H, self.dtype
-                            )
-                            cpu_plan = build_pde_list1_cpu_plan(
-                                queue,
-                                csr_starts_host,
-                                pair_sbox_host,
-                                pair_comp_cid,
-                                pair_scale_cast,
-                                tile_b=gpu_tile_b,
-                            )
-                    elif n_tgt_H >= 64:
-                        pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[
-                            : plan.n_pairs
-                        ]
-                        cpu_plan = build_pde_list1_cpu_plan(
+                    if n_src <= 144 and n_tgt_H <= 64:
+                        gpu_plan = build_pde_list1_gpu_plan(
                             queue,
                             csr_starts_host,
                             pair_sbox_host,
                             pair_comp_cid,
                             pair_scale_cast,
                         )
-                    pair_cid_dev = cla.to_device(queue, pair_comp_cid)
-                    pair_scale_dev = cla.to_device(queue, pair_scale_cast)
-                    compact_plan = _PDEList1Plan(
-                        n_active_boxes=plan.n_active_boxes,
-                        n_tboxes=plan.n_tboxes,
-                        n_pairs=plan.n_pairs,
-                        csr_starts_dev=plan.csr_starts_dev,
-                        pair_sbox_dev=plan.pair_sbox_dev,
+                    else:
+                        gpu_tile_b = _choose_gpu_stream_tile_b(
+                            queue, n_tgt_H, self.dtype
+                        )
+                        cpu_plan = build_pde_list1_cpu_plan(
+                            queue,
+                            csr_starts_host,
+                            pair_sbox_host,
+                            pair_comp_cid,
+                            pair_scale_cast,
+                            tile_b=gpu_tile_b,
+                        )
+                elif n_tgt_H >= 64:
+                    pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
+                    cpu_plan = build_pde_list1_cpu_plan(
+                        queue,
+                        csr_starts_host,
+                        pair_sbox_host,
+                        pair_comp_cid,
+                        pair_scale_cast,
                     )
+                pair_cid_dev = cla.to_device(queue, pair_comp_cid)
+                pair_scale_dev = cla.to_device(queue, pair_scale_cast)
+                compact_plan = _PDEList1Plan(
+                    n_active_boxes=plan.n_active_boxes,
+                    n_tboxes=plan.n_tboxes,
+                    n_pairs=plan.n_pairs,
+                    csr_starts_dev=plan.csr_starts_dev,
+                    pair_sbox_dev=plan.pair_sbox_dev,
+                )
 
             target_states.append(
                 _TargetKernelState(

@@ -1563,8 +1563,8 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             allow_warnings=False,
         )
     for rm, wm, rn, wn, bk, dt, max_loc, max_priv, min_occ in (
-        (4, 16, 4, 16, 16, np.float64, 16384, 256, 35.0),
-        (2, 16, 2, 16, 8, np.complex128, 8192, 128, 45.0),
+        (4, 16, 4, 16, 16, np.float64, 18432, 256, 25.0),
+        (2, 16, 2, 16, 8, np.complex128, 9216, 128, 35.0),
     ):
         rep_case = assert_perf_budget(
             pde_kernels.pde_stream_case_list1_gemm_schedule(

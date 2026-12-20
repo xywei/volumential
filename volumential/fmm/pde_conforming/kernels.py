@@ -684,39 +684,22 @@ def pde_stream_case_list1_gemm(
                     a_loc = scratch((bm, bk + 1), dtype=T_val)
                     b_loc = scratch((bk, bn + 1), dtype=T_val)
                     for lm_a in acc.dom:
-                        for ln_a in acc.dom[lm_a]:
-                            for r_a in acc.dom[lm_a, ln_a]:
-                                if bk < wg_n:
-                                    if ln_a < bk:
-                                        a_loc[r_a * wg_m + lm_a, ln_a] = (
-                                            scale[g, r_a, lm_a]
-                                            * src_l2[
-                                                sbox_idx[g, r_a, lm_a],
-                                                gk * bk + ln_a,
-                                            ]
-                                        )
-                                else:
-                                    a_loc[r_a * wg_m + lm_a, ln_a] = (
-                                        scale[g, r_a, lm_a]
-                                        * src_l2[
-                                            sbox_idx[g, r_a, lm_a],
-                                            gk * bk + ln_a,
-                                        ]
-                                    )
-                    for lm_b in acc.dom:
-                        for ln_b in acc.dom[lm_b]:
-                            for c_b in acc.dom[lm_b, ln_b, 0]:
-                                if bk < wg_m:
-                                    if lm_b < bk:
-                                        b_loc[lm_b, c_b * wg_n + ln_b] = T_case[
-                                            gk * bk + lm_b,
-                                            gh * bn + c_b * wg_n + ln_b,
-                                        ]
-                                else:
-                                    b_loc[lm_b, c_b * wg_n + ln_b] = T_case[
-                                        gk * bk + lm_b,
-                                        gh * bn + c_b * wg_n + ln_b,
+                        for ln_a in b_loc.dom:
+                            for r_a in acc.dom[lm_a, 0]:
+                                a_loc[r_a * wg_m + lm_a, ln_a] = (
+                                    scale[g, r_a, lm_a]
+                                    * src_l2[
+                                        sbox_idx[g, r_a, lm_a],
+                                        gk * bk + ln_a,
                                     ]
+                                )
+                    for lm_b in b_loc.dom:
+                        for ln_b in acc.dom[0]:
+                            for c_b in acc.dom[0, ln_b, 0]:
+                                b_loc[lm_b, c_b * wg_n + ln_b] = T_case[
+                                    gk * bk + lm_b,
+                                    gh * bn + c_b * wg_n + ln_b,
+                                ]
                     for lm_c in acc.dom:
                         for ln_c in acc.dom[lm_c]:
                             for kk in b_loc.dom:
@@ -784,33 +767,19 @@ def pde_dense_gemm_gpu(
                     a_loc = scratch((bm, bk + 1), dtype=T_val)
                     b_loc = scratch((bk, bn + 1), dtype=T_val)
                     for lm_a in acc.dom:
-                        for ln_a in acc.dom[lm_a]:
-                            for r_a in acc.dom[lm_a, ln_a]:
-                                if bk < wg_n:
-                                    if ln_a < bk:
-                                        a_loc[r_a * wg_m + lm_a, ln_a] = a[
-                                            gm * bm + r_a * wg_m + lm_a,
-                                            gk * bk + ln_a,
-                                        ]
-                                else:
-                                    a_loc[r_a * wg_m + lm_a, ln_a] = a[
-                                        gm * bm + r_a * wg_m + lm_a,
-                                        gk * bk + ln_a,
-                                    ]
-                    for lm_b in acc.dom:
-                        for ln_b in acc.dom[lm_b]:
-                            for c_b in acc.dom[lm_b, ln_b, 0]:
-                                if bk < wg_m:
-                                    if lm_b < bk:
-                                        b_loc[lm_b, c_b * wg_n + ln_b] = b[
-                                            gk * bk + lm_b,
-                                            gn * bn + c_b * wg_n + ln_b,
-                                        ]
-                                else:
-                                    b_loc[lm_b, c_b * wg_n + ln_b] = b[
-                                        gk * bk + lm_b,
-                                        gn * bn + c_b * wg_n + ln_b,
-                                    ]
+                        for ln_a in b_loc.dom:
+                            for r_a in acc.dom[lm_a, 0]:
+                                a_loc[r_a * wg_m + lm_a, ln_a] = a[
+                                    gm * bm + r_a * wg_m + lm_a,
+                                    gk * bk + ln_a,
+                                ]
+                    for lm_b in b_loc.dom:
+                        for ln_b in acc.dom[0]:
+                            for c_b in acc.dom[0, ln_b, 0]:
+                                b_loc[lm_b, c_b * wg_n + ln_b] = b[
+                                    gk * bk + lm_b,
+                                    gn * bn + c_b * wg_n + ln_b,
+                                ]
                     for lm_c in acc.dom:
                         for ln_c in acc.dom[lm_c]:
                             for kk in b_loc.dom:
@@ -1251,12 +1220,22 @@ def pde_stream_case_list1_gemm_schedule(
     k = pde_stream_case_list1_gemm.specialize(**spec_kwargs)
     return (
         Schedule(k, target="opencl")
-        .contract(k.a_loc, memory="local")
-        .contract(k.b_loc, memory="local")
+        .contract(k.a_loc, memory="local", pad=(0, 1))
+        .contract(k.b_loc, memory="local", pad=(0, 1))
         .on_groups(k.gh, axis=0)
         .on_groups(k.g, axis=1)
         .on_items(k.ln0, k.ln_a, k.ln_b, k.ln_c, k.ln_r, k.ln_w, axis=0)
         .on_items(k.lm0, k.lm_a, k.lm_b, k.lm_c, k.lm_r, k.lm_w, axis=1)
+        .unroll(k.r0)
+        .unroll(k.c0)
+        .unroll(k.r_a)
+        .unroll(k.c_b)
+        .unroll(k.r_c)
+        .unroll(k.c_c)
+        .unroll(k.r_r)
+        .unroll(k.c_r)
+        .unroll(k.r_w)
+        .unroll(k.c_w)
     )
 
 
@@ -1294,12 +1273,20 @@ def pde_dense_gemm_gpu_schedule(
     k = pde_dense_gemm_gpu.specialize(**spec_kwargs)
     return (
         Schedule(k, target="opencl")
-        .contract(k.a_loc, memory="local")
-        .contract(k.b_loc, memory="local")
+        .contract(k.a_loc, memory="local", pad=(0, 1))
+        .contract(k.b_loc, memory="local", pad=(0, 1))
         .on_groups(k.gn, axis=0)
         .on_groups(k.gm, axis=1)
         .on_items(k.ln0, k.ln_a, k.ln_b, k.ln_c, k.ln_w, axis=0)
         .on_items(k.lm0, k.lm_a, k.lm_b, k.lm_c, k.lm_w, axis=1)
+        .unroll(k.r0)
+        .unroll(k.c0)
+        .unroll(k.r_a)
+        .unroll(k.c_b)
+        .unroll(k.r_c)
+        .unroll(k.c_c)
+        .unroll(k.r_w)
+        .unroll(k.c_w)
     )
 
 
@@ -1465,7 +1452,7 @@ def _choose_gpu_gemm_list1_params(
         bn = rn * wn
         if int(n_tgt) < bn:
             continue
-        loc_bytes = (bm * bk + bk * bn) * itemsize
+        loc_bytes = (bm * (bk + 1) + bk * (bn + 1)) * itemsize
         if local_mem >= loc_bytes * 2:
             return (rm, wm, rn, wn, bk)
     return None
