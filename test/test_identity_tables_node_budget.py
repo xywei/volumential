@@ -339,6 +339,7 @@ def test_planar_rows_beyond_the_budget_sum_to_the_square_potential(
     assert np.max(np.abs(rows.sum(axis=1) - want)) < POTENTIAL_BAR * scale
 
 
+@FULL
 def test_a_whole_table_with_rows_beyond_the_budget_records_them():
     # a tight quadrature tolerance raises every node count: some rows of the
     # table then have no route within the budget
