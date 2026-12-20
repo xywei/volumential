@@ -64,12 +64,13 @@ from loopty import (
     Scratch,
     dims,
     kernel,
+    let,
     reduce_max,
     reduce_sum,
     scratch,
     stream_batches,
 )
-from loopty.math import imag, real
+from loopty.math import bit_and, exp2, imag, real, rshift, where
 
 from volumential._runtime.device import (
     choose_gpu_2d_wg,
@@ -93,6 +94,14 @@ from volumential.fmm.pde_conforming.basis import (
 
 
 T_val = DType("T_val", default=Real, kind="inexact")
+T_in = DType("T_in", default=Real, kind="inexact")
+T_out = DType("T_out", default=Real, kind="inexact")
+T_scale = DType("T_scale", default=Real, kind="inexact")
+
+#: Per-case byte threshold above which streamed/hybrid dense List 1 cases use
+#: the 2D ``__local`` K-tiled GEMM kernel instead of zero-barrier register
+#: tiling (16 MiB keeps 3D ``q <= 14`` dense cases L2-resident and barrier-free).
+_STREAM_GEMM_L2_THRESHOLD_BYTES: int = 16 * 1024 * 1024
 
 (
     n_boxes,
@@ -343,7 +352,7 @@ def pde_parity_matvec(
     col_idx: Arr[Fin[n_out], Ragged("nnz"), Fin[n_in]],
     src_idx: Arr[Fin[n_boxes], Fin[n_x_boxes]],
     dst_idx: Arr[Fin[n_boxes], Distinct[Fin[n_out_boxes]]],
-    out: Arr[Fin[n_out_boxes], Fin[n_out], T_val],
+    out: Arr[Fin[n_out_boxes], Fin[n_out], T_out],
     *,
     accumulate: Const[bool] = False,
 ):
@@ -370,7 +379,7 @@ def pde_parity_matvec_box_scale(
     src_idx: Arr[Fin[n_boxes], Fin[n_x_boxes]],
     dst_idx: Arr[Fin[n_boxes], Distinct[Fin[n_out_boxes]]],
     box_scale: Arr[Fin[n_boxes], T_val],
-    out: Arr[Fin[n_out_boxes], Fin[n_out], T_val],
+    out: Arr[Fin[n_out_boxes], Fin[n_out], T_out],
 ):
     """Apply a parity-blocked CSR matrix with per-box scaling."""
     for b in src_idx.dom:
@@ -389,7 +398,7 @@ def pde_parity_matvec_out_scale(
     src_idx: Arr[Fin[n_boxes], Fin[n_x_boxes]],
     dst_idx: Arr[Fin[n_boxes], Distinct[Fin[n_out_boxes]]],
     out_scale: Arr[Fin[n_out], T_val],
-    out: Arr[Fin[n_out_boxes], Fin[n_out], T_val],
+    out: Arr[Fin[n_out_boxes], Fin[n_out], T_out],
     *,
     accumulate: Const[bool] = False,
 ):
@@ -415,7 +424,7 @@ def pde_parity_block_gemm_gpu(
     col_idx: Arr[Fin[n_par], Fin[k_max], Fin[n_in]],
     src_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_x_boxes]],
     dst_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_out_boxes]]],
-    out: Arr[Fin[n_out_boxes], Fin[n_par], Fin[n_oct], T_val],
+    out: Arr[Fin[n_out_boxes], Fin[n_par], Fin[n_oct], T_out],
     *,
     tile_b: Const[int] = 8,
     accumulate: Const[bool] = False,
@@ -447,7 +456,7 @@ def pde_parity_block_gemm_box_scale_gpu(
     src_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_x_boxes]],
     dst_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_out_boxes]]],
     box_scale: Arr[Fin[n_g], Fin[tile_b], T_val],
-    out: Arr[Fin[n_out_boxes], Fin[n_par], Fin[n_oct], T_val],
+    out: Arr[Fin[n_out_boxes], Fin[n_par], Fin[n_oct], T_out],
     *,
     tile_b: Const[int] = 8,
 ):
@@ -473,7 +482,7 @@ def pde_octant_butterfly_scatter(
     node_oct_idx: Arr[Fin[n_q], Fin[n_oct]],
     node_par_signs: Arr[Fin[n_q], Fin[n_par], T_val],
     tgt_gidx: Arr[Fin[n_boxes], Fin[n_q], Distinct[Fin[n_pts]]],
-    pot: Arr[Fin[n_pts], T_val],
+    pot: Arr[Fin[n_pts], T_out],
     *,
     accumulate: Const[bool] = False,
 ):
@@ -866,11 +875,11 @@ def pde_compressed_list1_add_disp(
 
 @kernel
 def pde_direct_add_l2p(
-    local_exps: Arr[Fin[n_loc_boxes], Fin[n_copy], T_val],
+    local_exps: Arr[Fin[n_loc_boxes], Fin[n_copy], T_in],
     tgt_pos: Arr[Fin[n_lev_boxes], Distinct[Fin[n_tboxes]]],
     loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
-    h_scale: Arr[Fin[n_copy], T_val],
-    u_H: Arr[Fin[n_tboxes], Fin[n_copy], T_val],
+    h_scale: Arr[Fin[n_copy], T_scale],
+    u_H: Arr[Fin[n_tboxes], Fin[n_copy], T_out],
 ):
     """Add ``rscale``-scaled local-expansion prefix directly into ``u_H``."""
     for b in tgt_pos.dom:
@@ -880,10 +889,10 @@ def pde_direct_add_l2p(
 
 @kernel
 def pde_gather_scale_slice(
-    local_exps: Arr[Fin[n_loc_boxes], Fin[n_slice], T_val],
+    local_exps: Arr[Fin[n_loc_boxes], Fin[n_slice], T_in],
     loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
-    slice_scale: Arr[Fin[n_slice], T_val],
-    slice_out: Arr[Fin[n_lev_boxes], Fin[n_slice], T_val],
+    slice_scale: Arr[Fin[n_slice], T_scale],
+    slice_out: Arr[Fin[n_lev_boxes], Fin[n_slice], T_out],
 ):
     """Gather and scale a column slice of local-expansion coefficients on device."""
     for b in loc_idx.dom:
@@ -1638,16 +1647,47 @@ def _choose_gpu_gemm_list1_params(
     return None
 
 
+def _should_use_streamed_gemm(
+    n_src_val: int,
+    n_tgt_val: int,
+    dtype: np.dtype[Any],
+    *,
+    force_gemm: bool = False,
+    gemm_threshold_bytes: int = _STREAM_GEMM_L2_THRESHOLD_BYTES,
+) -> bool:
+    """Return ``True`` when dense streamed/hybrid cases should use 2D ``__local`` GEMM.
+
+    When a single case matrix ``T_case`` fits comfortably in GPU L2 cache
+    (``<= gemm_threshold_bytes``, default 16 MiB — covering all 3D ``q <= 14``
+    tables), the zero-barrier register-tiled ``pde_stream_case_list1_tiled``
+    kernel outperforms barrier-heavy 2D ``__local`` GEMM by 3x+.
+    """
+    if force_gemm:
+        return True
+    case_bytes = int(n_src_val) * int(n_tgt_val) * int(np.dtype(dtype).itemsize)
+    return case_bytes > int(gemm_threshold_bytes)
+
+
 def _choose_gpu_stream_tile_b(
     queue: cl.CommandQueue,
     n_tgt: int,
     dtype: np.dtype[Any],
     *,
     n_src: int | None = None,
+    force_gemm: bool = False,
+    gemm_threshold_bytes: int = _STREAM_GEMM_L2_THRESHOLD_BYTES,
 ) -> int:
     """Choose box tile width ``tile_b`` for GPU case-grouped List 1."""
-    if n_src is not None:
-        gemm_params = _choose_gpu_gemm_list1_params(queue, n_src, n_tgt, dtype)
+    if n_src is not None and _should_use_streamed_gemm(
+        n_src,
+        n_tgt,
+        dtype,
+        force_gemm=force_gemm,
+        gemm_threshold_bytes=gemm_threshold_bytes,
+    ):
+        gemm_params = _choose_gpu_gemm_list1_params(
+            queue, n_src, n_tgt, dtype, allow_small_gpu=bool(force_gemm)
+        )
         if gemm_params is not None:
             return int(gemm_params[0] * gemm_params[1])
     max_wg = int(getattr(queue.device, "max_work_group_size", 64))
@@ -2260,7 +2300,8 @@ def run_parity_matvec(
 
     n_out_val = int(pmat.n_out)
     n_boxes_val = int(src_idx_dev.size)
-    val_dt = np.dtype(out_dev.dtype)
+    val_dt = np.dtype(x_dev.dtype)
+    out_dt = np.dtype(out_dev.dtype)
 
     # Coalesced register-tiled GPU parity-block GEMM fast path for octant-folded
     # operators (V_H_oct, S_up_oct, tail_oct): reuses each transposed parity block
@@ -2320,6 +2361,7 @@ def run_parity_matvec(
                 sched = specialize_schedule(
                     pde_parity_block_gemm_box_scale_gpu_schedule(tb, wg_r),
                     ("T_val", val_dt),
+                    ("T_out", out_dt),
                 )
                 evt = sched.launch(
                     queue,
@@ -2338,6 +2380,7 @@ def run_parity_matvec(
                 sched = specialize_schedule(
                     pde_parity_block_gemm_gpu_schedule(tb, wg_r),
                     ("T_val", val_dt),
+                    ("T_out", out_dt),
                     ("accumulate", bool(accumulate)),
                 )
                 evt = sched.launch(
@@ -2375,6 +2418,7 @@ def run_parity_matvec(
                 n_boxes_val,
             ),
             ("T_val", val_dt),
+            ("T_out", out_dt),
         )
         return sched.launch(
             queue,
@@ -2399,6 +2443,7 @@ def run_parity_matvec(
                 n_boxes_val,
             ),
             ("T_val", val_dt),
+            ("T_out", out_dt),
             ("accumulate", bool(accumulate)),
         )
         return sched.launch(
@@ -2419,6 +2464,7 @@ def run_parity_matvec(
             pde_parity_matvec_schedule, queue, transform, n_out_val, n_boxes_val
         ),
         ("T_val", val_dt),
+        ("T_out", out_dt),
         ("accumulate", bool(accumulate)),
     )
     return sched.launch(
@@ -2448,6 +2494,11 @@ def run_octant_butterfly_scatter(
 ) -> cl.Event:
     """Launch ``pde_octant_butterfly_scatter`` on *queue*."""
     n_boxes_val = int(y_oct_dev.shape[0])
+    val_dt = np.dtype(y_oct_dev.dtype)
+    out_dt = np.dtype(pot_dev.dtype)
+    par_signs_dev = oct_meta.node_par_signs_dev
+    if np.dtype(par_signs_dev.dtype) != val_dt:
+        par_signs_dev = par_signs_dev.with_queue(queue).astype(val_dt, queue=queue)
     sched = specialize_schedule(
         select_2d_schedule(
             pde_octant_butterfly_scatter_schedule,
@@ -2456,7 +2507,8 @@ def run_octant_butterfly_scatter(
             int(oct_meta.n_q),
             n_boxes_val,
         ),
-        ("T_val", np.dtype(pot_dev.dtype)),
+        ("T_val", val_dt),
+        ("T_out", out_dt),
         ("accumulate", bool(accumulate)),
     )
     return sched.launch(
@@ -2466,7 +2518,7 @@ def run_octant_butterfly_scatter(
         auto_events=True,
         y_oct=y_oct_dev.reshape(n_boxes_val, oct_meta.n_par, oct_meta.n_oct),
         node_oct_idx=oct_meta.node_oct_idx_dev,
-        node_par_signs=oct_meta.node_par_signs_dev,
+        node_par_signs=par_signs_dev,
         tgt_gidx=tgt_gidx_dev,
         pot=pot_dev,
     )
@@ -2727,6 +2779,7 @@ def run_streamed_list1(
     transform: str = "auto",
     slots: int = 2,
     force_gemm: bool = False,
+    gemm_threshold_bytes: int = _STREAM_GEMM_L2_THRESHOLD_BYTES,
     allocator: Any = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
@@ -2736,11 +2789,12 @@ def run_streamed_list1(
     ``T_cases_T_host[c]`` and any low-rank SVD factor pairs ``(U_c, V_c)``
     across conflict-free ``Distinct`` rounds using ``slots`` reusable
     ping-pong device buffers without uploading the full ``T_cases_T`` tensor
-    to device VRAM.  On GPUs with large 3D harmonic bases (or when *force_gemm*
-    is ``True``), dispatches dense cases to the 2D ``__local`` K-tiled
-    register-blocked ``pde_stream_case_list1_gemm`` kernel and low-rank cases
-    to the two-stage ``pde_list1_svd_project`` / ``pde_list1_svd_reconstruct``
-    kernels.
+    to device VRAM.  On GPUs, dense cases whose per-case matrix fits within
+    *gemm_threshold_bytes* (default 16 MiB, covering 3D ``q <= 14``) route to
+    the zero-barrier register-tiled ``pde_stream_case_list1_tiled`` kernel;
+    larger matrices (or ``force_gemm=True``) route to the 2D ``__local``
+    K-tiled ``pde_stream_case_list1_gemm`` kernel, while low-rank cases run
+    through ``pde_list1_svd_project`` / ``pde_list1_svd_reconstruct``.
     """
     if u_H_dev.size == 0:
         deps = collect_events(
@@ -2786,7 +2840,13 @@ def run_streamed_list1(
         )
 
         launched_tiled = False
-        if use_tiled_gpu:
+        if use_tiled_gpu and _should_use_streamed_gemm(
+            n_src_val,
+            n_tgt_val,
+            val_dt,
+            force_gemm=force_gemm,
+            gemm_threshold_bytes=gemm_threshold_bytes,
+        ):
             gemm_params = _choose_gpu_gemm_list1_params(
                 queue,
                 n_src_val,
@@ -3166,6 +3226,7 @@ def run_resident_hybrid_list1(
     n_pairs: int = 0,
     transform: str = "auto",
     force_gemm: bool = False,
+    gemm_threshold_bytes: int = _STREAM_GEMM_L2_THRESHOLD_BYTES,
     allocator: Any = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
@@ -3214,7 +3275,13 @@ def run_resident_hybrid_list1(
             and int(u_H_dev.shape[0]) >= stream_plan.n_tboxes + stream_plan.pad_rows
         )
         launched_dense = False
-        if use_tiled_gpu:
+        if use_tiled_gpu and _should_use_streamed_gemm(
+            n_src_val,
+            n_tgt_val,
+            val_dt,
+            force_gemm=force_gemm,
+            gemm_threshold_bytes=gemm_threshold_bytes,
+        ):
             gemm_params = _choose_gpu_gemm_list1_params(
                 queue,
                 n_src_val,
@@ -3773,6 +3840,240 @@ def run_compressed_list1_csr(
     return evt
 
 
+@kernel
+def pde_unpack_fp16_col_scaled(
+    in_bits: Arr[Fin[n_src], Fin[n_tgt], np.uint16],
+    col_scales: Arr[Fin[n_tgt], np.float32],
+    out: Arr[Fin[n_src], Fin[n_tgt], np.float32],
+):
+    """Unpack per-column rescaled IEEE-754 binary16 matrix ``(n_src, n_tgt)``.
+
+    Each harmonic column ``h`` carries its own ``float32`` scale so high-degree
+    equilibrated harmonic columns (whose magnitudes can span ``10^8``) retain
+    full binary16 relative accuracy without underflowing low-degree modes.
+    """
+    for m in out.dom:
+        for h in out.dom[m]:
+            s = col_scales[h]
+            bits = in_bits[m, h]
+            sign = rshift(bits, np.uint16(15))
+            exp_u = let(bit_and(rshift(bits, np.uint16(10)), np.uint16(31)))
+            mant_u = bit_and(bits, np.uint16(1023))
+            mag = where(
+                exp_u > np.uint16(0),
+                (np.float32(1.0) + mant_u * np.float32(1.0 / 1024.0))
+                * exp2(exp_u - np.float32(15.0)),
+                mant_u * np.float32(1.0 / 16777216.0),
+            )
+            signed_s = where(sign != np.uint16(0), np.float32(0.0) - s, s)
+            out[m, h] = mag * signed_s
+
+
+@lru_cache(maxsize=32)
+def pde_unpack_fp16_col_scaled_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_unpack_fp16_col_scaled``."""
+    k = pde_unpack_fp16_col_scaled
+    return parallel_2d(
+        k, k.m, k.h, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
+
+
+def run_fp16_case_list1(
+    queue: cl.CommandQueue,
+    src_l2_dev: cla.Array,
+    fp16_bits_cases: Mapping[int, cla.Array | np.ndarray],
+    fp16_scales_cases: Mapping[int, cla.Array | np.ndarray],
+    stream_plan: PDEList1StreamPlan,
+    u_H_dev: cla.Array,
+    *,
+    svd_factors: PDEList1SVDFactors | None = None,
+    box_disp_mass_dev: cla.Array | None = None,
+    csr_starts_dev: cla.Array | None = None,
+    pair_sbox_dev: cla.Array | None = None,
+    n_pairs: int = 0,
+    transform: str = "auto",
+    allocator: Any = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Execute List 1 from per-row rescaled IEEE-754 binary16 ``uint16`` case tables.
+
+    Unpacks each active dense case matrix ``(n_src, n_tgt)`` from compact 2-byte
+    ``uint16`` binary16 storage + per-row ``float32`` scales into a single
+    reusable ``float32`` scratch matrix on device, then accumulates into
+    ``u_H_dev`` via zero-barrier ``pde_stream_case_list1_tiled`` (GPU) or
+    ``pde_stream_case_list1`` (CPU).
+    """
+    if u_H_dev.size == 0:
+        deps = collect_events(wait_for, src_l2_dev, box_disp_mass_dev, u_H_dev)
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
+        u_H_dev.add_event(evt)
+        return evt
+
+    evt = _zero_device_buffer(queue, u_H_dev, wait_for, transform=transform)
+    if not stream_plan.steps:
+        return evt
+
+    svd_ranks = svd_factors.ranks if svd_factors is not None else {}
+    dense_steps = tuple(
+        step for step in stream_plan.steps if step.case_id not in svd_ranks
+    )
+    svd_steps = tuple(
+        step for step in stream_plan.steps if step.case_id in svd_ranks
+    )
+
+    val_dt = np.dtype(u_H_dev.dtype)
+    n_src_val = int(src_l2_dev.shape[1])
+    n_tgt_val = int(u_H_dev.shape[1])
+    kind, wg = resolve_transform_kind(queue, transform)
+
+    if dense_steps:
+        t_case_f32 = cla.empty(
+            queue, (n_src_val, n_tgt_val), dtype=np.float32, allocator=allocator
+        )
+        use_tiled_gpu = (
+            kind == "gpu"
+            and stream_plan.tile_b > 1
+            and all(step.tiled_tbox_idx_dev is not None for step in dense_steps)
+            and int(u_H_dev.shape[0]) >= stream_plan.n_tboxes + stream_plan.pad_rows
+        )
+        tiled_tb = (
+            _choose_svd_tile_b(
+                queue, "gpu", stream_plan.tile_b, val_dt, use_tiled=True
+            )
+            if use_tiled_gpu
+            else 1
+        )
+        tiled_wg = (
+            _choose_gpu_tiled_list1_wg(queue, n_tgt_val) if use_tiled_gpu else 1
+        )
+        sched_tiled = (
+            pde_stream_case_list1_tiled_schedule(
+                tiled_tb, tiled_wg, val_dtype=val_dt
+            )
+            if use_tiled_gpu
+            else None
+        )
+        sched_flat = (
+            specialize_schedule(
+                pde_stream_case_list1_schedule(
+                    kind,
+                    choose_gpu_2d_wg(queue, wg, n_tgt_val, 1)[0]
+                    if kind == "gpu"
+                    else 1,
+                ),
+                ("T_val", val_dt),
+            )
+            if not use_tiled_gpu
+            else None
+        )
+        unpack_sched = select_2d_schedule(
+            pde_unpack_fp16_col_scaled_schedule,
+            queue,
+            transform,
+            n_tgt_val,
+            n_src_val,
+        )
+        last_cid: int | None = None
+        for step in dense_steps:
+            cid = step.case_id
+            if cid != last_cid:
+                bits_src = fp16_bits_cases[cid]
+                sc_src = fp16_scales_cases[cid]
+                bits_dev = (
+                    bits_src
+                    if isinstance(bits_src, cla.Array)
+                    else cla.to_device(queue, np.ascontiguousarray(bits_src))
+                )
+                sc_dev = (
+                    sc_src
+                    if isinstance(sc_src, cla.Array)
+                    else cla.to_device(queue, np.ascontiguousarray(sc_src))
+                )
+                evt = unpack_sched.launch(
+                    queue,
+                    wait_for=[evt],
+                    auto_events=True,
+                    in_bits=bits_dev,
+                    col_scales=sc_dev,
+                    out=t_case_f32,
+                )
+                last_cid = cid
+            if use_tiled_gpu and sched_tiled is not None:
+                assert step.tiled_tbox_idx_dev is not None
+                assert step.tiled_sbox_idx_dev is not None
+                assert step.tiled_scale_dev is not None
+                evt = sched_tiled.launch(
+                    queue,
+                    wait_for=[evt],
+                    checking_once=("tbox_idx", "sbox_idx"),
+                    auto_events=True,
+                    n_h=n_tgt_val,
+                    t_h_offset=0,
+                    u_h_offset=0,
+                    src_l2=src_l2_dev,
+                    T_case=t_case_f32,
+                    tbox_idx=step.tiled_tbox_idx_dev.reshape(-1, tiled_tb),
+                    sbox_idx=step.tiled_sbox_idx_dev.reshape(-1, tiled_tb),
+                    scale=step.tiled_scale_dev.reshape(-1, tiled_tb),
+                    u_H=u_H_dev,
+                )
+            else:
+                assert sched_flat is not None
+                evt = sched_flat.launch(
+                    queue,
+                    wait_for=[evt],
+                    checking_once=("tbox_idx", "sbox_idx"),
+                    auto_events=True,
+                    src_l2=src_l2_dev,
+                    T_case=t_case_f32,
+                    tbox_idx=step.tbox_idx_dev,
+                    sbox_idx=step.sbox_idx_dev,
+                    scale=step.scale_dev,
+                    u_H=u_H_dev,
+                )
+        del t_case_f32
+
+    if svd_steps:
+        assert svd_factors is not None
+        evt = run_svd_list1_steps(
+            queue,
+            src_l2_dev,
+            svd_steps,
+            svd_factors,
+            u_H_dev,
+            tile_b=stream_plan.tile_b,
+            pad_rows=stream_plan.pad_rows,
+            n_tboxes=stream_plan.n_tboxes,
+            transform=transform,
+            allocator=allocator,
+            wait_for=[evt],
+        )
+
+    if box_disp_mass_dev is not None and n_pairs > 0:
+        assert csr_starts_dev is not None
+        assert pair_sbox_dev is not None
+        pair_sbox = Rows(pair_sbox_dev[:n_pairs], offsets=csr_starts_dev)
+        disp_sched = specialize_schedule(
+            select_1d_schedule(
+                pde_compressed_list1_add_disp_schedule, queue, transform
+            ),
+            ("T_val", val_dt),
+        )
+        evt = disp_sched.launch(
+            queue,
+            wait_for=[evt],
+            checking_once=("pair_sbox",),
+            auto_events=True,
+            pair_sbox=pair_sbox,
+            box_disp_mass=box_disp_mass_dev,
+            u_H_col0=u_H_dev[: stream_plan.n_tboxes, 0],
+        )
+    u_H_dev.add_event(evt)
+    return evt
+
+
 def run_direct_add_l2p(
     queue: cl.CommandQueue,
     local_exps_dev: cla.Array,
@@ -3794,7 +4095,9 @@ def run_direct_add_l2p(
             int(n_copy),
             int(tgt_pos_dev.size),
         ),
-        ("T_val", np.dtype(u_H_dev.dtype)),
+        ("T_in", np.dtype(local_exps_dev.dtype)),
+        ("T_scale", np.dtype(h_scale_dev.dtype)),
+        ("T_out", np.dtype(u_H_dev.dtype)),
     )
     evt = sched.launch(
         queue,
@@ -3832,7 +4135,9 @@ def run_gather_scale_slice(
             int(n_slice),
             int(loc_idx_dev.size),
         ),
-        ("T_val", np.dtype(slice_out_dev.dtype)),
+        ("T_in", np.dtype(local_exps_dev.dtype)),
+        ("T_scale", np.dtype(slice_scale_dev.dtype)),
+        ("T_out", np.dtype(slice_out_dev.dtype)),
     )
     return sched.launch(
         queue,
@@ -3905,6 +4210,8 @@ __all__ = [
     "pde_stream_case_list1_schedule",
     "pde_stream_case_list1_tiled",
     "pde_stream_case_list1_tiled_schedule",
+    "pde_unpack_fp16_col_scaled",
+    "pde_unpack_fp16_col_scaled_schedule",
     "pde_verify_canonical_weights",
     "pde_verify_canonical_weights_schedule",
     "pde_zero_2d",
@@ -3914,6 +4221,7 @@ __all__ = [
     "run_dense_gemm_gpu",
     "run_direct_add_l2p",
     "run_extract_modes",
+    "run_fp16_case_list1",
     "run_gather_scale_slice",
     "run_octant_butterfly_scatter",
     "run_parity_matvec",
