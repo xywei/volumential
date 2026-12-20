@@ -817,6 +817,8 @@ def test_a_row_without_admissible_route_is_refused(tmp_path):
 
 @FULL
 def test_whole_tables_match_high_precision_references():
+    # whole tables are built; they are compared at the table entries the
+    # reference file lists (156 at order 8), not at every entry
     q = 8
     refs = [r for r in _references(q) if r["case"] >= 0]
     for kernel_type in KERNELS:

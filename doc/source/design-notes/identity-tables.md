@@ -533,5 +533,8 @@ reconstruction with its sign, and the tests check the level law, the cache
 round trip, the threshold, a route for every row up to order 12, every 2:1
 orbit class, the refusals above order 12, and the table manager keeping
 Duffy as the automatic builder. Rows are compared with stored references at
-orders 3, 5, 8 and 12, and whole tables at order 8, the references generated
-in extended precision by `test/reference_data/generate_identity_laplace3d_gradient_references.py`.
+orders 3, 5, 8 and 12. At order 8 whole tables are built, and their values
+at the 156 table entries the reference file lists, read back through the
+symmetry reconstruction, are compared with the references; the other
+entries are not compared. The references are generated in extended
+precision by `test/reference_data/generate_identity_laplace3d_gradient_references.py`.

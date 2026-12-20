@@ -121,8 +121,11 @@ selections, by up to a factor 2.7 (order 2); at order 12 the worst,
 $2.7\times10^{-12}$, is at finer 2:1 targets next to a corner of the source
 box. Every row measured at orders 1 to 12 is within $2.8\times10^{-12}$ of
 the table scale. The tests
-assert $5\times10^{-12}$ for rows and whole tables against the stored
-references, where the 3D Laplace and biharmonic tests assert $10^{-12}$.
+assert $5\times10^{-12}$ against the stored references, where the 3D
+Laplace and biharmonic tests assert $10^{-12}$: for rows at orders 3, 5, 8
+and 12, and for whole tables built at order 8, which are compared at the
+156 table entries the reference file lists at that order, not at every
+entry.
 
 ### The threshold
 
