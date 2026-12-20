@@ -68,7 +68,7 @@ __all__ = [
 #: to 1.5e-11 of the table scale against high-precision references at orders
 #: 10 to 12, on identity rows near the threshold and on slab rows whose end
 #: faces took the recurrence.  With a quarter of it the measured loss stays
-#: at 1.5e-12 or below at every order from 1 to 12.  A smaller threshold
+#: at 1.8e-12 or below at every order from 1 to 12.  A smaller threshold
 #: leaves rows next to the corners of the box without an admissible route
 #: (at order 12 with an eighth).
 GRADIENT_THRESHOLD_DIVISOR = 4.0
