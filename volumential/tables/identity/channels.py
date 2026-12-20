@@ -517,7 +517,41 @@ def _segment_moments(
         mm[k] = ((k + 1) * f[k + 1] + k * f[k - 1]) / (2 * k + 1) - eta * f[k]
     for b in range(1, n_distance):
         e[b] = (mm[b - 1] - mm[b + 1]) / (2 * b + 1)
+    on = np.flatnonzero((d2 == 0.0) & (np.abs(eta) <= 1.0))
+    if on.size:
+        # a target on the segment, end-points included: the moments of 1/r
+        # diverge there and the combination above is not defined, but the
+        # distance moments are finite and have a closed form
+        e[:, on] = _distance_moments_on_segment(eta[on], n_distance)
     return f, e
+
+
+def _distance_moments_on_segment(eta: np.ndarray, n: int) -> np.ndarray:
+    """``e_b = int_{-1}^{1} P_b(w) |w - eta| dw`` for ``b < n``, ``|eta| <= 1``.
+
+    Splitting at ``eta``, ``e_b = 2 int_eta^1 P_b (w - eta) dw - int_{-1}^{1}
+    P_b (w - eta) dw``; the first integral is ``int_eta^1 I_b`` with ``I_b(x)
+    = int_x^1 P_b = (P_{b-1}(x) - P_{b+1}(x)) / (2 b + 1)`` (``1 - x`` for
+    ``b = 0``), the second is ``-2 eta`` at ``b = 0``, ``2/3`` at ``b = 1`` and
+    zero above.  Everything is a combination of Legendre values at ``eta``,
+    which the forward recurrence gives stably on ``[-1, 1]``.
+
+    :returns: an array of shape ``(n, N)``.
+    """
+    p = legendre_values(eta, n + 2)
+    tail = np.empty((n + 1, eta.size))  # I_k(eta), k <= n
+    tail[0] = 1.0 - eta
+    for k in range(1, n + 1):
+        tail[k] = (p[k - 1] - p[k + 1]) / (2 * k + 1)
+    out = np.empty((n, eta.size))
+    if n == 0:
+        return out
+    out[0] = 1.0 + eta * eta
+    for b in range(1, n):
+        out[b] = 2.0 * (tail[b - 1] - tail[b + 1]) / (2 * b + 1)
+    if n > 1:
+        out[1] -= 2.0 / 3.0
+    return out
 
 
 def _lambda_minus_one(
