@@ -213,7 +213,9 @@ def _gauss_rule_double_double(m: int) -> tuple[np.ndarray, np.ndarray]:
     three-term recurrence in double, then one with ``P_m`` evaluated by the
     recurrence in double-double arithmetic, which leaves the nodes as
     double-double numbers; the weights ``2 / ((1 - x^2) P_m'(x)^2)`` at those
-    nodes, also in double-double, rounded once.  The rule is built
+    nodes, with ``1 - x^2`` and ``P_m'`` from the double-double recurrence
+    and the final quotient in double, within a few units in the last place.
+    The rule is built
     on the nodes in ``(0, 1)`` and mirrored, with the node ``0`` exactly for
     odd ``m``.  The work is ``O(m^2)``.
     """

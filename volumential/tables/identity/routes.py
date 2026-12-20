@@ -31,9 +31,10 @@ with as many nodes as it needs, up to the configuration's ``node_ceiling``.
 So a row that has a route within the budget always takes that route, and
 only the rows that need more nodes use more.  A row with no admissible route
 even then, or a semi-analytic face needing more nodes than its row's limit,
-is refused with :class:`IdentityRouteError`: there is no fallback.  Node caps
-set explicitly in :class:`IdentityBuildConfig` are hard limits instead, with
-no second plan.
+is refused with :class:`IdentityRouteError`: there is no fallback.  A node
+cap set explicitly in :class:`IdentityBuildConfig` is a hard limit for its
+own count (the row axis or the face) instead; a count whose cap is unset
+stays a budget.
 
 The threshold is ``tau = min(cap, max(1, eps / (u A^3 kappa)))``: ``eps`` the
 error target relative to the table's scale, ``u`` the unit roundoff, ``A``
