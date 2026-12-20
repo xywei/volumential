@@ -1157,8 +1157,9 @@ class NearFieldInteractionTableManager:
     def _should_use_identity_builder(self, req, builder, kwargs):
         """Return ``True`` if *req* should build via :mod:`volumential.tables.identity`."""
         from volumential.tables.identity import (
+            AUTOMATIC_IDENTITY_KERNELS,
             SUPPORTED_IDENTITY_KERNELS,
-            IdentityBuildConfig,
+            max_identity_order,
         )
 
         builder = _validate_builder(builder)
@@ -1175,11 +1176,6 @@ class NearFieldInteractionTableManager:
         table_dtype = self._resolve_table_dtype(kwargs)
         dtype_ok = bool(np.can_cast(np.float64, table_dtype, casting="safe"))
         supported = (req.dim, req.kernel_type) in SUPPORTED_IDENTITY_KERNELS
-        max_q = (
-            IdentityBuildConfig().max_q_order
-            if identity_cfg is None
-            else identity_cfg.max_q_order
-        )
 
         if builder == "identity":
             if has_duffy_cfg:
@@ -1199,8 +1195,11 @@ class NearFieldInteractionTableManager:
                 )
             return True
 
-        # builder == "auto"
-        if not supported or has_duffy_cfg or not dtype_ok or req.q_order > max_q:
+        # builder == "auto": the automatic pairs, up to their order limit
+        if (req.dim, req.kernel_type) not in AUTOMATIC_IDENTITY_KERNELS:
+            return False
+        max_q = max_identity_order(req.dim, req.kernel_type, identity_cfg)
+        if has_duffy_cfg or not dtype_ok or req.q_order > max_q:
             return False
         if (
             "sumpy_knl" in kwargs
@@ -1237,9 +1236,13 @@ class NearFieldInteractionTableManager:
             Table builder routing policy: ``"auto"`` (default), ``"identity"``,
             or ``"duffy"``.  Under ``"auto"``, supported homogeneous kernels
             (2D/3D ``"Laplace"`` and ``"Biharmonic"``, plus 2D ``"Laplace-Dx"``
-            / ``"Laplace-Dy"``) build via the OpenCL-free
-            :mod:`volumential.tables.identity` builder whenever no custom
-            ``build_config`` or Duffy-specific override is supplied.
+            / ``"Laplace-Dy"``; the pairs of
+            ``volumential.tables.identity.AUTOMATIC_IDENTITY_KERNELS``) build
+            via the OpenCL-free :mod:`volumential.tables.identity` builder
+            whenever no custom ``build_config`` or Duffy-specific override is
+            supplied.  The 3D ``"Laplace-Dx"`` / ``"-Dy"`` / ``"-Dz"`` tables
+            build by Duffy quadrature under ``"auto"`` and by the identity
+            under ``"identity"`` (up to order 12).
 
         Returns
         -------

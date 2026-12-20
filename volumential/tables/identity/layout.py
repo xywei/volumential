@@ -13,9 +13,11 @@ The public entry points of :mod:`volumential.tables.identity`:
   :class:`~volumential.tables.cache.NearFieldInteractionTableManager` through
   the external-assembly route, so that a later solve loads it from the cache.
 
-The kernels are the 3D Laplace potential, the 2D Laplace potential and its
-target gradient, and the biharmonic potential in 2D and 3D
-(:data:`SUPPORTED_IDENTITY_KERNELS`).
+The kernels are the Laplace potential and its target gradient in 2D and 3D
+and the biharmonic potential in 2D and 3D
+(:data:`SUPPORTED_IDENTITY_KERNELS`); the 3D gradient up to the order
+:data:`IDENTITY_ORDER_LIMITS` gives, every other kernel up to the
+configuration's ``max_q_order``.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -63,11 +66,14 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AUTOMATIC_IDENTITY_KERNELS",
     "IDENTITY_GENERATOR_REVISION",
+    "IDENTITY_ORDER_LIMITS",
     "SUPPORTED_IDENTITY_KERNELS",
     "IdentityBuildCertificate",
     "build_identity_table",
     "identity_cardinal_rows",
+    "max_identity_order",
     "register_identity_table",
 ]
 
@@ -82,7 +88,29 @@ SUPPORTED_IDENTITY_KERNELS = (
     (2, "Laplace-Dy"),
     (3, "Biharmonic"),
     (2, "Biharmonic"),
+    (3, "Laplace-Dx"),
+    (3, "Laplace-Dy"),
+    (3, "Laplace-Dz"),
 )
+
+#: The pairs the table manager's automatic builder (``builder="auto"``) takes
+#: to the identity builder.  The 3D gradients are built only on request
+#: (``builder="identity"`` or :func:`register_identity_table`); Duffy
+#: quadrature stays their automatic builder.
+AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS[:6]
+
+_ORDER_LIMITS: dict[tuple[int, str], int] = {
+    (3, "Laplace-Dx"): 12,
+    (3, "Laplace-Dy"): 12,
+    (3, "Laplace-Dz"): 12,
+}
+
+#: Highest order built per pair, where it is below the configuration's
+#: ``max_q_order``.  The 3D gradient tables are built, measured against
+#: high-precision references and tested at orders 1 to 12; above that the
+#: builder refuses, and Duffy quadrature builds them.  Read-only.
+IDENTITY_ORDER_LIMITS: Mapping[tuple[int, str], int] = MappingProxyType(
+    _ORDER_LIMITS)
 
 #: The table's ``kernel_type`` (its scaling class) per supported pair, as the
 #: table manager's ``get_kernel_function_type`` gives it.
@@ -93,9 +121,13 @@ _KERNEL_SCALE_TYPES: dict[tuple[int, str], str | None] = {
     (2, "Laplace-Dy"): None,
     (3, "Biharmonic"): None,
     (2, "Biharmonic"): None,
+    (3, "Laplace-Dx"): None,
+    (3, "Laplace-Dy"): None,
+    (3, "Laplace-Dz"): None,
 }
 
-_TARGET_DERIVATIVE_AXES = {"Laplace": None, "Laplace-Dx": 0, "Laplace-Dy": 1}
+_TARGET_DERIVATIVE_AXES = {"Laplace": None, "Laplace-Dx": 0, "Laplace-Dy": 1,
+                           "Laplace-Dz": 2}
 
 
 @dataclass(frozen=True)
@@ -205,6 +237,37 @@ def _require_q_order(q_order: Any, config: IdentityBuildConfig) -> int:
     return q
 
 
+def max_identity_order(
+    dim: int, kernel_type: str, config: IdentityBuildConfig | None = None
+) -> int:
+    """The highest order the identity builder builds for ``(dim, kernel_type)``.
+
+    The configuration's ``max_q_order``, or the pair's entry of
+    :data:`IDENTITY_ORDER_LIMITS` where that is lower.
+
+    :raises NotImplementedError: for a pair not in
+        :data:`SUPPORTED_IDENTITY_KERNELS`.
+    """
+    _require_supported(dim, kernel_type)
+    config = IdentityBuildConfig() if config is None else config
+    limit = _ORDER_LIMITS.get((dim, kernel_type))
+    if limit is None:
+        return int(config.max_q_order)
+    return min(int(config.max_q_order), limit)
+
+
+def _require_order_supported(dim: int, kernel_type: str, q: int) -> None:
+    """Refuse an order above the pair's limit, before anything is computed."""
+    limit = _ORDER_LIMITS.get((dim, kernel_type))
+    if limit is not None and q > limit:
+        raise NotImplementedError(
+            f"the identity builder builds {kernel_type!r} in {dim}D up to order "
+            f"{limit}, got q_order {q}: higher orders of this table are not "
+            "validated; build it by Duffy quadrature (builder='duffy', or the "
+            "table manager's automatic builder)"
+        )
+
+
 def _require_level(level: Any) -> int:
     try:
         val = int(level)
@@ -232,9 +295,10 @@ def _channel_for(dim: int, kernel_type: str) -> Any:
         if dim == 3:
             return DistancePowerChannel(power=1, scale=_BIHARMONIC_SCALE_3D)
         return DistancePowerLogChannel(power=2, scale=_BIHARMONIC_SCALE_2D)
+    axis = _TARGET_DERIVATIVE_AXES[kernel_type]
     if dim == 3:
-        return InverseDistanceChannel()
-    return LogDistanceChannel(target_derivative=_TARGET_DERIVATIVE_AXES[kernel_type])
+        return InverseDistanceChannel(target_derivative=axis)
+    return LogDistanceChannel(target_derivative=axis)
 
 
 def _sumpy_kernel_for(dim: int, kernel_type: str) -> Any:
@@ -327,9 +391,10 @@ def identity_cardinal_rows(
     the targets' dimension, its modes the tensor Lagrange cardinal functions
     at the Gauss-Legendre nodes ``b (x_i + 1) / 2``, as in
     :class:`~volumential.tables.table.NearFieldInteractionTable`.  The kernel
-    is ``1/(4 pi r)`` in 3D; in 2D it is ``-(1/(2 pi)) log r`` for
-    ``"Laplace"`` and its derivative in the target's ``x`` or ``y`` for
-    ``"Laplace-Dx"`` and ``"Laplace-Dy"``.  For ``"Biharmonic"`` it is
+    is ``1/(4 pi r)`` in 3D and ``-(1/(2 pi)) log r`` in 2D for
+    ``"Laplace"``, and its derivative in the target's ``x``, ``y`` or ``z``
+    for ``"Laplace-Dx"``, ``"Laplace-Dy"`` and ``"Laplace-Dz"`` (3D only),
+    up to the order :func:`max_identity_order` gives.  For ``"Biharmonic"`` it is
     ``-r / (8 pi)`` in 3D and ``r^2 log r / (8 pi)`` in 2D, as
     :class:`sumpy.kernel.BiharmonicKernel` has it.
 
@@ -342,7 +407,8 @@ def identity_cardinal_rows(
         a2]`` is ``int l_a0(y0) l_a1(y1) l_a2(y2) G(x_t - y) dy``; in 2D entry
         ``[t, a0 q + a1]`` is ``int l_a0(y0) l_a1(y1) G(x_t - y) dy``, ``G``
         the kernel.
-    :raises NotImplementedError: for a kernel this release does not build.
+    :raises NotImplementedError: for a kernel this release does not build, or
+        an order above its limit (:data:`IDENTITY_ORDER_LIMITS`).
     :raises IdentityRouteError: if some target has no admissible route.
     """
     config = IdentityBuildConfig() if config is None else config
@@ -353,6 +419,7 @@ def identity_cardinal_rows(
             f"targets must have shape (T, 2) or (T, 3), got {pts.shape}")
     dim = int(pts.shape[1])
     _require_supported(dim, kernel_type)
+    _require_order_supported(dim, kernel_type, q)
     if not np.all(np.isfinite(pts)):
         raise ValueError("targets must be finite")
     region = AxisAlignedBox(
@@ -421,16 +488,25 @@ def build_identity_table(
     List 1 path: a solve uses one table per source box level, so build (or
     register) one per level it needs.
 
+    A 3D gradient table (``"Laplace-Dx"``, ``-Dy``, ``-Dz``) is invariant only
+    under the symmetries of the box that keep its axis, with a sign where
+    they reverse it, so it stores about three times as many representatives
+    as the potential's; Volumential's enumeration of them takes memory of the
+    order of the full table (about 17 bytes per entry, ``139 q^6`` entries).
+
     :arg dim: spatial dimension, 2 or 3.
-    :arg kernel_type: ``"Laplace"`` or ``"Biharmonic"`` in 3D; ``"Laplace"``,
+    :arg kernel_type: ``"Laplace"``, ``"Laplace-Dx"``, ``"Laplace-Dy"``,
+        ``"Laplace-Dz"`` or ``"Biharmonic"`` in 3D; ``"Laplace"``,
         ``"Laplace-Dx"``, ``"Laplace-Dy"`` or ``"Biharmonic"`` in 2D
         (:data:`SUPPORTED_IDENTITY_KERNELS`).
-    :arg q_order: nodes per axis, from 1 to ``config.max_q_order``.
+    :arg q_order: nodes per axis, from 1 to :func:`max_identity_order`.
     :arg source_box_level: the table is for boxes of width
         ``root_extent * 2**(-source_box_level)``.
     :arg root_extent: the root box width.
     :returns: the built table and its :class:`IdentityBuildCertificate`.
-    :raises NotImplementedError: for any other ``(dim, kernel_type)``.
+    :raises NotImplementedError: for any other ``(dim, kernel_type)``, or an
+        order above the pair's limit (:data:`IDENTITY_ORDER_LIMITS`), before
+        anything is computed.
     :raises IdentityRouteError: if some row has no admissible route; nothing
         is returned in that case.
     """
@@ -443,6 +519,7 @@ def build_identity_table(
     _require_supported(dim, kernel_type)
     config = IdentityBuildConfig() if config is None else config
     q = _require_q_order(q_order, config)
+    _require_order_supported(dim, kernel_type, q)
     level = _require_level(source_box_level)
     extent = _require_extent("root_extent", root_extent) * 0.5**level
     region = AxisAlignedBox(extent, dim=dim)
@@ -583,8 +660,13 @@ def register_identity_table(
 
     :returns: the cache request of the registered slot and the certificate.
     :raises RuntimeError: if *manager* is read-only, before anything is built.
+    :raises NotImplementedError: for an unsupported pair or an order above
+        its limit, before anything is built or registered.
     """
     _require_supported(dim, kernel_type)
+    config = IdentityBuildConfig() if config is None else config
+    _require_order_supported(dim, kernel_type,
+                             _require_q_order(q_order, config))
     if manager._read_only:
         raise RuntimeError(
             "register_identity_table is not supported in read-only mode")

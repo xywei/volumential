@@ -33,19 +33,40 @@ three axes) and ``kappa`` the ratio of the magnitude of the box's centre
 potential to the table's scale.  At small orders the uncapped
 value is in the thousands, which lets the identity run where its growth costs
 digits; the cap (default 100) keeps those rows on the quadrature routes.
+
+A gradient table (a channel with a target derivative) is planned as its
+potential is, on a quarter of the potential's threshold (at least one), and
+uses the pieces of
+:mod:`volumential.tables.identity.gradients`: on ``V`` rows the Legendre
+derivative of the potential's moments, on ``S_k`` rows the cardinal
+differentiation of the potential's slab row, on ``T`` rows Gauss quadrature
+of the derivative kernel.  The two faces normal to the derivative axis enter
+those rows with weight one, so ``V`` and ``S_k`` are admissible only where
+those faces are too.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 from volumential.tables.identity.channels import HomogeneousChannel
+from volumential.tables.identity.gradients import (
+    cardinal_derivative_matrix,
+    cardinal_end_values,
+    gradient_face_rule,
+    gradient_from_value_rows,
+    gradient_threshold,
+    target_derivative_of,
+    tensor_gradient_kernel,
+    value_channel,
+)
 from volumential.tables.identity.legendre import (
     cardinal_change_of_basis,
     change_of_basis_amplification,
@@ -179,6 +200,9 @@ class RouteSetup:
     :attr row_node_cap: most Gauss nodes per axis of a quadrature row.
     :attr face_node_cap: most Gauss nodes of a semi-analytic face.
     :attr quadrature_tolerance: Gauss truncation target of the node counts.
+    :attr target_derivative: the target axis a 3D gradient table
+        differentiates along, or ``None`` for the potential (the 2D routes
+        read the axis from their channel and leave this ``None``).
     """
 
     q_order: int
@@ -192,6 +216,7 @@ class RouteSetup:
     row_node_cap: int
     face_node_cap: int
     quadrature_tolerance: float
+    target_derivative: int | None = None
 
 
 @dataclass(frozen=True)
@@ -335,6 +360,29 @@ def _slab_slices_admissible(
     return ok
 
 
+def _end_faces_admissible(xi: np.ndarray, setup: RouteSetup) -> np.ndarray:
+    """Per row: both faces normal to the derivative axis are admissible.
+
+    A gradient's slab row needs those two faces with weight one, solved by
+    the slab rule (:func:`~volumential.tables.identity.gradients.
+    gradient_face_rule`), or semi-analytically within the face cap.
+    """
+    axis = setup.target_derivative
+    ok = np.ones(xi.shape[0], dtype=bool)
+    if axis is None:
+        return ok
+    n = setup.q_order
+    others = [j for j in range(3) if j != axis]
+    for side in (1.0, -1.0):
+        h = side - xi[:, axis]
+        e0, e1 = xi[:, others[0]], xi[:, others[1]]
+        rec = gradient_face_rule(np.ones(h.size, dtype=bool), h, e0, e1, n,
+                                 setup.threshold)
+        _, m_face = _semianalytic_choice(h, e0, e1, n, setup.quadrature_tolerance)
+        ok &= rec | (m_face <= setup.face_node_cap)
+    return ok
+
+
 # }}}
 
 
@@ -362,6 +410,14 @@ def make_route_setup(
     frame, whose row is taken by tensor Gauss quadrature (the identity's
     growth there is far beyond any threshold).
 
+    A gradient channel takes the threshold of its potential, divided by
+    :data:`~volumential.tables.identity.gradients.GRADIENT_THRESHOLD_DIVISOR`
+    (before and after the cap) and at least one.  Its table
+    scale, which only the certificate records, is the largest entry of its
+    rows at every node of the box and at the 26 points of ``{-1, 0, 1}^3``
+    other than the centre (face centres, edge midpoints, corners), taken by
+    their planned routes: the gradient vanishes at the centre.
+
     :arg nodes: the cardinal nodes in the reference frame; the Gauss-Legendre
         nodes of order *q_order* by default.
     """
@@ -373,6 +429,11 @@ def make_route_setup(
         raise ValueError(f"expected {n} nodes, got shape {nodes.shape}")
     c = cardinal_change_of_basis(nodes)
     amp = change_of_basis_amplification(c)
+    axis = target_derivative_of(channel)
+    if axis is not None:
+        value = make_route_setup(n, value_channel(channel), region, config,
+                                 nodes=nodes)
+        return _gradient_route_setup(value, axis, channel, region)
     j_center = channel.center_potential
     provisional = RouteSetup(
         q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
@@ -411,6 +472,34 @@ def make_route_setup(
     )
 
 
+def _gradient_route_setup(
+    value: RouteSetup,
+    axis: int,
+    channel: HomogeneousChannel,
+    region: SourceRegion,
+) -> RouteSetup:
+    """The setup of a gradient channel from its potential's setup."""
+    nodes = value.nodes
+    setup = replace(
+        value, center_potential=channel.center_potential, target_derivative=axis,
+        threshold_uncapped=gradient_threshold(value.threshold_uncapped),
+        threshold=gradient_threshold(value.threshold))
+    grid = np.stack(np.meshgrid(nodes, nodes, nodes, indexing="ij"), axis=-1)
+    rim = np.array([p for p in itertools.product((-1.0, 0.0, 1.0), repeat=3)
+                    if p != (0.0, 0.0, 0.0)])
+    targets = np.concatenate([grid.reshape(-1, 3), rim])
+    largest = [0.0]
+
+    def keep(_idx: np.ndarray, rows: np.ndarray) -> None:
+        largest[0] = max(largest[0], float(np.max(np.abs(rows))))
+
+    plan = plan_routes(targets, setup, region)
+    evaluate_rows(targets, setup, plan, channel, region, keep)
+    # entries of the unit box: one reference unit is half a box width
+    unit = 0.5 ** (channel.dim + channel.degree)
+    return replace(setup, table_scale=unit * largest[0])
+
+
 def plan_routes(
     xi: np.ndarray, setup: RouteSetup, region: SourceRegion
 ) -> RoutePlan:
@@ -431,9 +520,14 @@ def plan_routes(
     cost_v = np.full(n_rows, 30.0 * n**3 + 6.0 * n**4)
     faces_ok = np.ones(n_rows, dtype=bool)
     rec_cost = _face_recurrence_cost(n)
+    axis = setup.target_derivative
     for k, _side, h, e0, e1 in _face_geometry(x, region):
         live = h != 0.0
         rec = _identity_face_growth(x, n, k, h, e0, e1) <= tau
+        if k == axis:
+            # with weight one, also in their plane
+            live = np.ones(n_rows, dtype=bool)
+            rec = gradient_face_rule(rec, h, e0, e1, n, tau)
         _, m_face = _semianalytic_choice(h, e0, e1, n, tol)
         semi_ok = m_face <= setup.face_node_cap
         faces_ok &= ~live | rec | semi_ok
@@ -444,10 +538,11 @@ def plan_routes(
 
     # S_k and T
     cap = setup.row_node_cap
+    ends_ok = _end_faces_admissible(x, setup)
     for k in range(3):
         mk = counts[:, k]
         cost_s = (mk * rec_cost + 2 * mk * n**3 + 4 * n**4 + 3 * mk * n * n)
-        cost[:, 1 + k] = np.where(mk <= cap, cost_s, np.inf)
+        cost[:, 1 + k] = np.where((mk <= cap) & ends_ok, cost_s, np.inf)
     m0, m1, m2 = counts[:, 0], counts[:, 1], counts[:, 2]
     with np.errstate(invalid="ignore"):
         cost_t = (m0 * m1 * m2 * (2 * n + 14) + 2 * m0 * m1 * n * n
@@ -559,6 +654,7 @@ def _rows_identity(
     """Route V: rows of shape ``(q, q, q, T)`` in the cardinal basis."""
     n = setup.q_order
     n_rows = xi.shape[0]
+    axis = setup.target_derivative
     geometry = _face_geometry(xi, region)
     hs, a0s, a1s, recs = [], [], [], []
     for k, _side, h, e0, e1 in geometry:
@@ -566,12 +662,20 @@ def _rows_identity(
             rec = np.zeros(n_rows, dtype=bool)
         else:
             rec = _identity_face_growth(xi, n, k, h, e0, e1) <= setup.threshold
+        if k == axis:
+            rec = gradient_face_rule(rec, h, e0, e1, n, setup.threshold)
         hs.append(h)
         a0s.append(e0)
         a1s.append(e1)
         recs.append(rec)
     h_all = np.concatenate(hs)
-    live = np.flatnonzero(h_all != 0.0)
+    needed = h_all != 0.0
+    if axis is not None:
+        # the faces normal to the derivative axis, also in their plane
+        for i, (k, *_rest) in enumerate(geometry):
+            if k == axis:
+                needed[i * n_rows:(i + 1) * n_rows] = True
+    live = np.flatnonzero(needed)
     counters.faces_skipped += int(h_all.size - live.size)
     moments = np.zeros((n, n, h_all.size))
     if live.size:
@@ -612,7 +716,36 @@ def _rows_slab(
     rows = _to_cardinal(partial, (1, 2), setup.change_of_basis)
     perm = {0: (0, 1, 2, 3), 1: (1, 0, 2, 3), 2: (1, 2, 0, 3)}[k]
     counters.max_row_nodes = max(counters.max_row_nodes, m)
-    return channel.scale * np.transpose(rows, perm)
+    out = channel.scale * np.transpose(rows, perm)
+    axis = setup.target_derivative
+    if axis is None:
+        return out
+    return _slab_gradient(out, xi, axis, setup, channel, counters)
+
+
+def _slab_gradient(
+    rows: np.ndarray,
+    xi: np.ndarray,
+    axis: int,
+    setup: RouteSetup,
+    channel: HomogeneousChannel,
+    counters: _Counters,
+) -> np.ndarray:
+    """Gradient rows from a slab's potential rows and the two end faces."""
+    n = setup.q_order
+    others = [j for j in range(3) if j != axis]
+    faces = []
+    for side in (1.0, -1.0):
+        h = side - xi[:, axis]
+        e0, e1 = xi[:, others[0]], xi[:, others[1]]
+        rec = gradient_face_rule(np.ones(h.size, dtype=bool), h, e0, e1, n,
+                                 setup.threshold)
+        moments = _solve_faces(h, e0, e1, rec, setup, channel, counters)
+        faces.append(channel.scale * _to_cardinal(moments, (0, 1),
+                                                  setup.change_of_basis))
+    return gradient_from_value_rows(
+        rows, axis, faces[0], faces[1], cardinal_derivative_matrix(setup.nodes),
+        cardinal_end_values(setup.nodes))
 
 
 def _rows_tensor(
@@ -629,7 +762,14 @@ def _rows_tensor(
     d1 = (nodes[1][None, :] - xi[:, 1:2]) ** 2
     d2 = (nodes[2][None, :] - xi[:, 2:3]) ** 2
     r2 = d0[:, :, None, None] + d1[:, None, :, None] + d2[:, None, None, :]
-    kern = channel.kernel(r2)  # (T, m0, m1, m2)
+    axis = setup.target_derivative
+    if axis is None:
+        kern = channel.kernel(r2)  # (T, m0, m1, m2)
+    else:
+        shape = [xi.shape[0], 1, 1, 1]
+        shape[1 + axis] = counts[axis]
+        offset = (nodes[axis][None, :] - xi[:, axis:axis + 1]).reshape(shape)
+        kern = tensor_gradient_kernel(channel, r2, offset)
     rows = np.einsum("tijk,ck->tijc", kern, weights[2])
     rows = np.einsum("tijc,bj->tibc", rows, weights[1])
     rows = np.einsum("tibc,ai->abct", rows, weights[0])
