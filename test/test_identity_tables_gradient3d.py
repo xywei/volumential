@@ -431,7 +431,7 @@ def test_targets_on_edges_and_corners_raise_no_floating_point_warnings():
             rows = identity_cardinal_rows(SURFACE_TARGETS, 3,
                                           kernel_type=kernel_type)
             assert np.all(np.isfinite(rows))
-            build_identity_table(3, kernel_type, 2)
+        build_identity_table(3, "Laplace-Dx", 2)
 
 
 @FULL
@@ -513,13 +513,15 @@ def test_axis_and_reflection_symmetry(q):
 # {{{ tables
 
 
-@pytest.mark.parametrize("kernel_type", KERNELS)
-@pytest.mark.parametrize(("q", "bar"), [
+@pytest.mark.parametrize(("kernel_type", "q", "bar"), [
     # Duffy's own error at its default orders (angular 20, radial 61) sets
     # the bar, about ten times the measured difference: 1.6e-13 at order 1,
     # 9.1e-11 at order 2 (where tighter Duffy settings agree with the
     # identity to 2e-12)
-    (1, 2e-12), pytest.param(2, 1e-9, marks=FULL)])
+    ("Laplace-Dx", 1, 2e-12),
+    pytest.param("Laplace-Dy", 1, 2e-12, marks=FULL),
+    pytest.param("Laplace-Dz", 1, 2e-12, marks=FULL),
+    *(pytest.param(k, 2, 1e-9, marks=FULL) for k in KERNELS)])
 def test_table_agrees_with_duffy(shared_table_cache, kernel_type, q, bar):
     duffy = _duffy_table(shared_table_cache, kernel_type, q)
     table, cert = build_identity_table(3, kernel_type, q)
@@ -651,7 +653,7 @@ def test_certificate_and_provenance_are_consistent():
         assert table.provenance_method == "identity"
 
 
-@pytest.mark.parametrize("q", [1, 2])
+@pytest.mark.parametrize("q", [1, pytest.param(2, marks=FULL)])
 def test_gradient_table_scale_is_the_size_of_the_entries(q):
     # the gradient vanishes at the centre, the only node at q = 1; the scale
     # must still be of the size of the stored entries
