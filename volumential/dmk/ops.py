@@ -27,6 +27,7 @@ re-exported from ``volumential._runtime.tensor_ops``.
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Sequence
 from functools import lru_cache
 from typing import Any
@@ -62,11 +63,13 @@ from volumential._runtime.device import (
 )
 from volumential._runtime.schedule import parallel_1d, parallel_2d
 from volumential._runtime.tensor_ops import (
+    _device_3d_box_wg_limits,
     _launch_with_wg_fallback,
     _local_mem_budget_bytes,
     contract_axis,
     gather_boxes,
     gather_leaf_particles,
+    permute_leaf_local_schedule,
     scatter_add_leaf_particles,
     scatter_boxes,
     tensor_contract_nd,
@@ -92,6 +95,23 @@ pairs = Ragged("pairs")
 
 #: Maximum per-box L1/L2 private scratchpad budget (bytes) for fused CPU SOG self.
 _CPU_FUSED_SOG_SELF_CAP = 64 * 1024
+
+_SOG_TRANSPOSE_PERM_CACHE: weakref.WeakKeyDictionary[
+    cl.Context, dict[int, cla.Array]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_sog_transpose_perm_dev(queue: cl.CommandQueue, q: int) -> cla.Array:
+    """Return cached device int32 transpose permutation for ``(q, q)`` matrices."""
+    ctx_cache = _SOG_TRANSPOSE_PERM_CACHE.setdefault(queue.context, {})
+    perm_dev = ctx_cache.get(q)
+    if perm_dev is None:
+        perm_h = np.ascontiguousarray(
+            np.arange(q * q, dtype=np.int32).reshape(q, q).T.ravel()
+        )
+        perm_dev = cla.to_device(queue, perm_h)
+        ctx_cache[q] = perm_dev
+    return perm_dev
 
 
 def split_neighbor_sentinels(nbr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -479,35 +499,79 @@ def box_dmk_sog_self_3d_fused_kernel(
     *,
     q_ord: Const[int] = 8,
     accumulate: Const[bool] = False,
+    transposed_a0: Const[bool] = False,
 ):
-    """Fused single-kernel 3D self-only Box-DMK SOG across all modes using L1 scratch."""
-    for bt in x_out.dom:
-        if not accumulate:
-            for z0, z1, z2 in x_out.dom[bt]:
-                x_out[bt, z0, z1, z2] = 0.0
-        for m in c_weights.dom:
-            t0 = scratch((q_ord, q_ord, q_ord), like=x_in)
-            t1 = scratch((q_ord, q_ord, q_ord), like=x_in)
-            for j0, j1, k2 in t0.dom:
-                t0[j0, j1, k2] = reduce_sum(
-                    x_in[bt, j0, j1, j2] * a0[m, k2, j2] for j2 in a0.dom[m, k2]
-                )
-            for j0_z, i1_z, i2_z in t1.dom:
-                t1[j0_z, i1_z, i2_z] = 0.0
-            for j0_m in t1.dom:
-                for i1_m in t1.dom[j0_m]:
-                    for j1_r in a0.dom[m, i1_m]:
-                        for i2_m in t1.dom[j0_m, i1_m]:
-                            t1[j0_m, i1_m, i2_m] += (
-                                a0[m, i1_m, j1_r] * t0[j0_m, j1_r, i2_m]
+    """Fused single-kernel 3D self-only Box-DMK SOG across all modes.
+
+    When ``transposed_a0=False`` (CPU L1-scratch path), ``a0`` has layout
+    ``(n_m, row, col)``.  When ``transposed_a0=True`` (GPU 1-WG-per-box path),
+    ``a0`` has transposed layout ``(n_m, col, row)`` for coalesced ``l.0`` reads
+    and zero-barrier register accumulation across all ``n_m`` modes.
+    """
+    if transposed_a0:
+        for bt in x_out.dom:
+            acc = scratch((q_ord, q_ord, q_ord), like=x_out)
+            for i1_z in acc.dom:
+                for i2_z in acc.dom[i1_z]:
+                    for i0_z in acc.dom[i1_z, i2_z]:
+                        acc[i1_z, i2_z, i0_z] = 0.0
+            for m in c_weights.dom:
+                for j0 in a0.dom[m]:
+                    t0 = scratch((q_ord, q_ord + 1), like=x_in)
+                    v_buf = scratch((q_ord, q_ord + 1), like=x_in)
+                    for j1_a in a0.dom[m]:
+                        for i2_a in a0.dom[m, j0]:
+                            t0[j1_a, i2_a] = reduce_sum(
+                                x_in[bt, j0, j1_a, j2] * a0[m, j2, i2_a]
+                                for j2 in a0.dom[m]
                             )
-            for i0 in x_out.dom[bt]:
-                for j0_r in a0.dom[m, i0]:
-                    for i1 in x_out.dom[bt, i0]:
-                        for i2 in x_out.dom[bt, i0, i1]:
-                            x_out[bt, i0, i1, i2] += (
-                                c_weights[m] * a0[m, i0, j0_r] * t1[j0_r, i1, i2]
+                    for i1_v in a0.dom[m]:
+                        for i2_v in a0.dom[m, j0]:
+                            v_buf[i1_v, i2_v] = reduce_sum(
+                                t0[j1_b, i2_v] * a0[m, j1_b, i1_v]
+                                for j1_b in a0.dom[m]
                             )
+                    for i1_c in acc.dom:
+                        for i2_c in acc.dom[i1_c]:
+                            for i0_c in acc.dom[i1_c, i2_c]:
+                                acc[i1_c, i2_c, i0_c] += (
+                                    c_weights[m] * a0[m, j0, i0_c] * v_buf[i1_c, i2_c]
+                                )
+            for i1_w in acc.dom:
+                for i2_w in acc.dom[i1_w]:
+                    for i0_w in acc.dom[i1_w, i2_w]:
+                        if accumulate:
+                            x_out[bt, i0_w, i1_w, i2_w] += acc[i1_w, i2_w, i0_w]
+                        else:
+                            x_out[bt, i0_w, i1_w, i2_w] = acc[i1_w, i2_w, i0_w]
+    else:
+        for bt in x_out.dom:
+            if not accumulate:
+                for z0, z1, z2 in x_out.dom[bt]:
+                    x_out[bt, z0, z1, z2] = 0.0
+            for m in c_weights.dom:
+                t0 = scratch((q_ord, q_ord, q_ord), like=x_in)
+                t1 = scratch((q_ord, q_ord, q_ord), like=x_in)
+                for j0, j1, k2 in t0.dom:
+                    t0[j0, j1, k2] = reduce_sum(
+                        x_in[bt, j0, j1, j2] * a0[m, k2, j2] for j2 in a0.dom[m, k2]
+                    )
+                for j0_z, i1_z, i2_z in t1.dom:
+                    t1[j0_z, i1_z, i2_z] = 0.0
+                for j0_m in t1.dom:
+                    for i1_m in t1.dom[j0_m]:
+                        for j1_r in a0.dom[m, i1_m]:
+                            for i2_m in t1.dom[j0_m, i1_m]:
+                                t1[j0_m, i1_m, i2_m] += (
+                                    a0[m, i1_m, j1_r] * t0[j0_m, j1_r, i2_m]
+                                )
+                for i0 in x_out.dom[bt]:
+                    for j0_r in a0.dom[m, i0]:
+                        for i1 in x_out.dom[bt, i0]:
+                            for i2 in x_out.dom[bt, i0, i1]:
+                                x_out[bt, i0, i1, i2] += (
+                                    c_weights[m] * a0[m, i0, j0_r] * t1[j0_r, i1, i2]
+                                )
 
 
 @kernel
@@ -1028,11 +1092,63 @@ def box_dmk_sog_self_fused_schedule(
     accumulate: bool = False,
     transform_kind: str = "cpu",
     wg_size: int = 1,
+    transposed_a0: bool = False,
+    wg0: int = 1,
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_sog_self_{2d,3d}_fused_kernel``."""
     if dim not in (2, 3):
         raise ValueError(f"box_dmk_sog_self supports dim=2 or 3, got {dim!r}")
-    base = box_dmk_sog_self_2d_fused_kernel if dim == 2 else box_dmk_sog_self_3d_fused_kernel
+    if dim == 3 and transform_kind == "gpu" and transposed_a0:
+        q_int = int(q_order)
+        wg0_int = int(wg0)
+        if wg0_int not in (1, 2):
+            raise ValueError(f"wg0 must be 1 or 2, got {wg0!r}")
+        k = box_dmk_sog_self_3d_fused_kernel.specialize(
+            q_ord=q_int,
+            accumulate=bool(accumulate),
+            transposed_a0=True,
+        )
+        sched = Schedule(k, target="opencl").contract(
+            k.t0, memory="local", pad=(0, 1)
+        )
+        if wg0_int > 1:
+            sched = sched.contract(k.v_buf, memory="local", pad=(0, 1))
+        sched = sched.on_groups(k.bt, axis=0).on_items(
+            k.i2_z, k.i2_a, k.i2_v, k.i2_c, k.i2_w, axis=0
+        )
+        if wg0_int > 1:
+            sched = (
+                sched.split(k.j1_a, wg0_int)
+                .split(k.i1_v, wg0_int)
+                .on_items(k.i1_z, k.j1_a.outer, k.i1_v.outer, k.i1_c, k.i1_w, axis=1)
+                .split(k.i0_z, wg0_int)
+                .split(k.i0_c, wg0_int)
+                .split(k.i0_w, wg0_int)
+                .on_items(
+                    k.i0_z.inner,
+                    k.j1_a.inner,
+                    k.i1_v.inner,
+                    k.i0_c.inner,
+                    k.i0_w.inner,
+                    axis=2,
+                )
+                .unroll(k.i0_z.outer)
+                .unroll(k.i0_c.outer)
+                .unroll(k.i0_w.outer)
+            )
+        else:
+            sched = (
+                sched.on_items(k.i1_z, k.j1_a, k.i1_v, k.i1_c, k.i1_w, axis=1)
+                .unroll(k.i0_z)
+                .unroll(k.i0_c)
+                .unroll(k.i0_w)
+            )
+        return sched
+    base = (
+        box_dmk_sog_self_2d_fused_kernel
+        if dim == 2
+        else box_dmk_sog_self_3d_fused_kernel
+    )
     k = base.specialize(q_ord=int(q_order), accumulate=bool(accumulate))
     return parallel_1d(k, k.bt, transform_kind, wg_size, allow_auto=False)
 
@@ -2127,9 +2243,72 @@ def box_dmk_sog_self(
         attach_event(out_arr, evt)
         return out_arr, evt
 
-    # Fast path 2 (GPU): zero global intermediate buffers via fused __local
-    # tensor_contract_nd accumulating each mode directly into out_arr.
+    # Fast path 2a (GPU 3D): single fused multi-mode 1-WG-per-box kernel across
+    # all M modes (reads x_in once from L1/HBM and writes x_out once, 0 high
+    # warnings, <= 88 B private memory, zero host sync).
     gpu_budget = _local_mem_budget_bytes(queue.device)
+    if transform_kind == "gpu" and dim == 3 and q >= 6:
+        max_wg, max_l0, max_l1, max_l2 = _device_3d_box_wg_limits(queue.device)
+        chosen_wg0: int | None = None
+        if q <= max_l0 and q <= max_l1:
+            t0_bytes = q * (q + 1) * val_dtype.itemsize
+            for cand_wg0 in (1, 2):
+                if cand_wg0 > max_l2 or q * q * cand_wg0 > max_wg:
+                    continue
+                if cand_wg0 > 1 and q < 4:
+                    continue
+                priv_est = ((q + cand_wg0 - 1) // cand_wg0 + 3) * val_dtype.itemsize
+                loc_est = t0_bytes * (2 if cand_wg0 > 1 else 1)
+                if priv_est <= 96 and loc_est <= min(16 * 1024, gpu_budget):
+                    chosen_wg0 = cand_wg0
+                    break
+        if chosen_wg0 is not None:
+            perm_dev = _get_sog_transpose_perm_dev(queue, q)
+            a0_t_flat = cla.empty(
+                queue, (n_m_val, q * q), dtype=val_dtype, allocator=allocator
+            )
+            tr_in_wg, tr_out_wg = choose_gpu_2d_wg(queue, wg_size, q * q, n_m_val)
+            tr_evt = _launch_with_wg_fallback(
+                permute_leaf_local_schedule,
+                queue,
+                "gpu",
+                (tr_in_wg, tr_out_wg),
+                (1, 1),
+                wait_for=events,
+                checking_once=("local_perm",),
+                src=a0_arr.reshape(n_m_val, q * q),
+                local_perm=perm_dev,
+                out=a0_t_flat,
+            )
+            sched_gpu = box_dmk_sog_self_fused_schedule(
+                3,
+                q,
+                accumulate=bool(accumulate),
+                transform_kind="gpu",
+                transposed_a0=True,
+                wg0=chosen_wg0,
+            )
+            try:
+                evt = sched_gpu.launch(
+                    queue,
+                    wait_for=[tr_evt],
+                    auto_events=True,
+                    x_in=f_arr,
+                    a0=a0_t_flat.reshape(n_m_val, q, q),
+                    c_weights=cw_arr,
+                    x_out=out_arr,
+                )
+                attach_event(out_arr, evt)
+                return out_arr, evt
+            except cl.LogicError as exc:
+                if exc.code not in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
+                    raise
+
+    # Fast path 2b (GPU 2D or large-q 3D): zero global intermediate buffers via
+    # fused __local tensor_contract_nd accumulating each mode directly into out_arr.
     if transform_kind == "gpu" and n_q_val * val_dtype.itemsize <= gpu_budget:
         scaled_a0 = cla.empty(
             queue, (n_m_val, q, q), dtype=val_dtype, allocator=allocator
