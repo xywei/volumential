@@ -42,6 +42,17 @@ from volumential._runtime.device import (
     ensure_contiguous_device,
     to_host,
 )
+from volumential._runtime.precision import (
+    PrecisionMode,
+    PrecisionReport,
+    PrecisionStageError,
+    PrecisionTrace,
+    compute_stage_rel_l2,
+    device_supports_fp16,
+    per_box_rescale_device,
+    per_box_unscale_device,
+    resolve_precision,
+)
 from volumential._runtime.tensor_ops import (
     gather_boxes,
     gather_leaf_particles,
@@ -874,7 +885,19 @@ class DMKBoxTreeSolver:
         so Stages 1--6 integrate the smooth kernel :math:`W_\\sigma` analytically
         against the degree-``(q_order - 1)`` leaf polynomial (used by Box-DMK).
     :arg dtype: floating-point precision for proxy and potential buffers
-        (default ``np.float64``).
+        (default ``np.float64``).  Ignored when *precision* is explicitly set.
+    :arg precision: precision-adaptive mode (``'fp64'``, ``'fp32'``,
+        ``'fp16'``, ``'mixed'``, or ``'auto'``).  When ``None`` (default),
+        infers ``'fp32'`` if ``dtype=np.float32`` and ``'fp64'`` otherwise.
+        Geometry, quadrature nodes, and 1D polynomial/plane-wave tables are
+        always computed in ``float64`` before casting to runtime dtypes.
+    :arg return_work_dtype: if True, :meth:`evaluate` returns arrays in the
+        solver's working dtype (e.g. ``float32`` for ``precision='fp32'`` or
+        ``'fp16'``).  When False (default), output matches the caller's input
+        floating-point precision (or ``float32`` if input is ``float32``).
+    :arg trace_precision: if True, :meth:`evaluate` records stage-by-stage
+        relative L2 errors against an FP64 reference pass in
+        :attr:`last_precision_trace`.
     :arg max_workspace_bytes: optional soft cap (bytes) for temporary
         leaf-streaming chunks and plane-wave slab/chunk buffers on device.
         When ``None`` (default), scales portably from OpenCL device memory
@@ -896,6 +919,9 @@ class DMKBoxTreeSolver:
         exclude_self: bool = True,
         volume_projection: bool = False,
         dtype: np.dtype | type = np.float64,
+        precision: PrecisionMode | None = None,
+        return_work_dtype: bool = False,
+        trace_precision: bool = False,
         max_workspace_bytes: int | None = None,
     ) -> None:
         self.queue = queue
@@ -907,6 +933,10 @@ class DMKBoxTreeSolver:
         self.local_evaluator = local_evaluator
         self.exclude_self = bool(exclude_self)
         self.volume_projection = bool(volume_projection)
+        self.return_work_dtype = bool(return_work_dtype)
+        self.trace_precision = bool(trace_precision)
+        self.last_precision_trace: PrecisionTrace | None = None
+        self._fp64_trace_ref_solver: DMKBoxTreeSolver | None = None
         self._user_max_workspace_bytes = max_workspace_bytes
         if max_workspace_bytes is None:
             resolved_ws = _default_workspace_bytes(queue)
@@ -932,16 +962,38 @@ class DMKBoxTreeSolver:
         self.n_out = int(kernel.n_out)
         self.is_complex = bool(kernel.is_complex)
 
-        real_dtype = np.dtype(dtype)
-        if real_dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
-            raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
-        self.real_dtype = real_dtype
-        self.complex_dtype = (
-            np.dtype(np.complex64)
-            if real_dtype == np.dtype(np.float32)
-            else np.dtype(np.complex128)
+        if precision is None:
+            legacy_dt = np.dtype(dtype)
+            if legacy_dt not in (np.dtype(np.float32), np.dtype(np.float64)):
+                raise ValueError(
+                    f"dtype must be float32 or float64, got {dtype!r}"
+                )
+        else:
+            legacy_dt = None
+
+        plan_eps = float(getattr(plan, "eps", 1e-7))
+        self.precision_report: PrecisionReport = resolve_precision(
+            precision,
+            eps=plan_eps,
+            has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+            dtype=legacy_dt,
+            is_complex=self.is_complex,
         )
-        self.proxy_dtype = self.complex_dtype if self.is_complex else self.real_dtype
+        self.precision_mode = self.precision_report.resolved
+        self.real_dtype = self.precision_report.work_real_dtype
+        self.complex_dtype = self.precision_report.work_complex_dtype
+        self.proxy_dtype = (
+            self.complex_dtype if self.is_complex else self.real_dtype
+        )
+        self.output_accum_dtype = (
+            np.dtype(np.complex128 if self.is_complex else np.float64)
+            if self.precision_mode == "mixed"
+            else self.proxy_dtype
+        )
+        self._use_fp16_storage = (
+            self.precision_mode == "fp16" and not self.is_complex
+        )
+        self._root_slot_dev = cla.to_device(queue, np.zeros(1, dtype=np.int32))
 
         # Extract tree arrays to host once during precomputation.
         self.root_extent = float(tree.root_extent)
@@ -1405,17 +1457,31 @@ class DMKBoxTreeSolver:
             self._stored_leaf_gather_idx_dev: cla.Array | None = _slice_leaf_gather_dev(
                 stored_leaf_pos
             )
+            self._stored_leaf_pos_dev: cla.Array | None = (
+                cla.to_device(
+                    queue, np.ascontiguousarray(stored_leaf_pos, dtype=np.int32)
+                )
+                if self._use_fp16_storage
+                else None
+            )
             self._stored_leaf_proxy_slots_dev: cla.Array | None = cla.to_device(
                 queue, np.ascontiguousarray(stored_leaf_slots, dtype=np.int32)
             )
             self._n_stored_leaves = int(stored_leaf_pos.size)
         else:
             self._stored_leaf_gather_idx_dev = None
+            self._stored_leaf_pos_dev = None
             self._stored_leaf_proxy_slots_dev = None
             self._n_stored_leaves = 0
 
         self._streamed_slot_gather_idx_dev: tuple[cla.Array | None, ...] = tuple(
             _slice_leaf_gather_dev(pos_arr) if pos_arr.size > 0 else None
+            for pos_arr in streamed_pos_by_slot
+        )
+        self._streamed_slot_leaf_pos_dev: tuple[cla.Array | None, ...] = tuple(
+            cla.to_device(queue, np.ascontiguousarray(pos_arr, dtype=np.int32))
+            if (self._use_fp16_storage and pos_arr.size > 0)
+            else None
             for pos_arr in streamed_pos_by_slot
         )
         self._streamed_slot_parent_slots_dev: tuple[cla.Array | None, ...] = tuple(
@@ -1427,11 +1493,16 @@ class DMKBoxTreeSolver:
 
         # Persistent compact proxy buffers (reused across evaluate() calls),
         # automatically sharded when total size would approach max_mem_alloc_size.
+        # In ``precision='fp16'`` mode, store bit-exact IEEE-754 binary16
+        # values (``uint16``, 2 B/elem) plus per-box ``float32`` scales.
         proxy_shape = (self.n_proxy,) * self.dim
+        proxy_storage_dtype = (
+            np.dtype(np.uint16) if self._use_fp16_storage else self.proxy_dtype
+        )
         bytes_per_proxy = (
             max(self.n_in, self.n_out)
             * (self.n_proxy**self.dim)
-            * self.proxy_dtype.itemsize
+            * proxy_storage_dtype.itemsize
         )
         max_alloc = int(getattr(queue.device, "max_mem_alloc_size", 0))
         shard_budget = int(0.75 * max_alloc) if max_alloc > 0 else 0
@@ -1446,12 +1517,14 @@ class DMKBoxTreeSolver:
 
         q_shards: list[cla.Array] = []
         u_shards: list[cla.Array] = []
+        q_scales: list[cla.Array] = []
+        u_scales: list[cla.Array] = []
         if self.n_proxy_boxes == 0:
             q_shards.append(
                 cla.empty(
                     queue,
                     (0, self.n_in, *proxy_shape),
-                    dtype=self.proxy_dtype,
+                    dtype=proxy_storage_dtype,
                     allocator=self._mem_pool,
                 )
             )
@@ -1459,10 +1532,27 @@ class DMKBoxTreeSolver:
                 cla.empty(
                     queue,
                     (0, self.n_out, *proxy_shape),
-                    dtype=self.proxy_dtype,
+                    dtype=proxy_storage_dtype,
                     allocator=self._mem_pool,
                 )
             )
+            if self._use_fp16_storage:
+                q_scales.append(
+                    cla.empty(
+                        queue,
+                        (0, self.n_in),
+                        dtype=np.float32,
+                        allocator=self._mem_pool,
+                    )
+                )
+                u_scales.append(
+                    cla.empty(
+                        queue,
+                        (0, self.n_out),
+                        dtype=np.float32,
+                        allocator=self._mem_pool,
+                    )
+                )
         else:
             for s0 in range(0, self.n_proxy_boxes, self._proxy_shard_size):
                 s1 = min(self.n_proxy_boxes, s0 + self._proxy_shard_size)
@@ -1470,7 +1560,7 @@ class DMKBoxTreeSolver:
                     cla.empty(
                         queue,
                         (s1 - s0, self.n_in, *proxy_shape),
-                        dtype=self.proxy_dtype,
+                        dtype=proxy_storage_dtype,
                         allocator=self._mem_pool,
                     )
                 )
@@ -1478,12 +1568,35 @@ class DMKBoxTreeSolver:
                     cla.empty(
                         queue,
                         (s1 - s0, self.n_out, *proxy_shape),
-                        dtype=self.proxy_dtype,
+                        dtype=proxy_storage_dtype,
                         allocator=self._mem_pool,
                     )
                 )
+                if self._use_fp16_storage:
+                    q_scales.append(
+                        cla.empty(
+                            queue,
+                            (s1 - s0, self.n_in),
+                            dtype=np.float32,
+                            allocator=self._mem_pool,
+                        )
+                    )
+                    u_scales.append(
+                        cla.empty(
+                            queue,
+                            (s1 - s0, self.n_out),
+                            dtype=np.float32,
+                            allocator=self._mem_pool,
+                        )
+                    )
         self._proxy_q_shards: tuple[cla.Array, ...] = tuple(q_shards)
         self._proxy_u_shards: tuple[cla.Array, ...] = tuple(u_shards)
+        self._proxy_q_scales: tuple[cla.Array, ...] | None = (
+            tuple(q_scales) if self._use_fp16_storage else None
+        )
+        self._proxy_u_scales: tuple[cla.Array, ...] | None = (
+            tuple(u_scales) if self._use_fp16_storage else None
+        )
         self._proxy_q_dev = self._proxy_q_shards[0]
         self._proxy_u_dev = self._proxy_u_shards[0]
         self._proxy_shard_plan_cache: dict[
@@ -1648,10 +1761,14 @@ class DMKBoxTreeSolver:
     @property
     def proxy_memory_bytes(self) -> int:
         """Total device bytes held by persistent ``proxy_q`` and ``proxy_u`` buffers."""
-        return int(
-            sum(a.nbytes for a in self._proxy_q_shards)
-            + sum(a.nbytes for a in self._proxy_u_shards)
+        total = sum(a.nbytes for a in self._proxy_q_shards) + sum(
+            a.nbytes for a in self._proxy_u_shards
         )
+        if self._proxy_q_scales is not None:
+            total += sum(a.nbytes for a in self._proxy_q_scales)
+        if self._proxy_u_scales is not None:
+            total += sum(a.nbytes for a in self._proxy_u_scales)
+        return int(total)
 
     def _estimate_persistent_device_bytes(
         self, raw_diff_plans: list[_LevelPWPlan]
@@ -1816,7 +1933,7 @@ class DMKBoxTreeSolver:
         self._proxy_shard_plan_cache[key] = parts
         return parts
 
-    def _gather_proxy(
+    def _gather_raw_shards(
         self,
         shards: tuple[cla.Array, ...],
         slots_dev: cla.Array,
@@ -1825,7 +1942,7 @@ class DMKBoxTreeSolver:
         wait_for: list[cl.Event],
         allocator: Any,
     ) -> tuple[cla.Array, cl.Event]:
-        """Gather selected proxy boxes across one or more proxy buffer shards."""
+        """Gather raw boxes across one or more shards without FP16 unpacking."""
         if len(shards) == 1:
             return gather_boxes(
                 self.queue,
@@ -1877,7 +1994,7 @@ class DMKBoxTreeSolver:
         attach_event(out, last_evt)
         return out, last_evt
 
-    def _scatter_proxy(
+    def _scatter_raw_shards(
         self,
         src_dev: cla.Array,
         slots_dev: cla.Array,
@@ -1888,7 +2005,7 @@ class DMKBoxTreeSolver:
         wait_for: list[cl.Event],
         allocator: Any,
     ) -> cl.Event:
-        """Scatter (or add) proxy boxes into one or more proxy buffer shards."""
+        """Scatter (or add) raw boxes into one or more shards without FP16 packing."""
         if len(shards) == 1:
             _, evt = scatter_boxes(
                 self.queue,
@@ -1934,6 +2051,228 @@ class DMKBoxTreeSolver:
             )
             del sub
         return last_evt
+
+    def _scales_for_shards(
+        self, shards: tuple[cla.Array, ...]
+    ) -> tuple[cla.Array, ...] | None:
+        """Return matching per-box FP16 scale shards for *shards*, if any."""
+        if not self._use_fp16_storage:
+            return None
+        if shards is self._proxy_q_shards:
+            return self._proxy_q_scales
+        if shards is self._proxy_u_shards:
+            return self._proxy_u_scales
+        return None
+
+    def _gather_proxy(
+        self,
+        shards: tuple[cla.Array, ...],
+        slots_dev: cla.Array,
+        *,
+        transform: str,
+        wait_for: list[cl.Event],
+        allocator: Any,
+    ) -> tuple[cla.Array, cl.Event]:
+        """Gather selected proxy boxes across one or more proxy buffer shards."""
+        scale_shards = self._scales_for_shards(shards)
+        if scale_shards is None:
+            return self._gather_raw_shards(
+                shards,
+                slots_dev,
+                transform=transform,
+                wait_for=wait_for,
+                allocator=allocator,
+            )
+        bits_dev, evt_b = self._gather_raw_shards(
+            shards,
+            slots_dev,
+            transform=transform,
+            wait_for=wait_for,
+            allocator=allocator,
+        )
+        scales_dev, evt_s = self._gather_raw_shards(
+            scale_shards,
+            slots_dev,
+            transform=transform,
+            wait_for=wait_for,
+            allocator=allocator,
+        )
+        n_sel = int(bits_dev.shape[0])
+        n_ch = int(bits_dev.shape[1])
+        tail = tuple(int(s) for s in bits_dev.shape[2:])
+        unpacked, evt = per_box_unscale_device(
+            self.queue,
+            bits_dev.reshape(n_sel * n_ch, *tail),
+            scales_dev.reshape(n_sel * n_ch),
+            transform=transform,
+            wait_for=[evt_b, evt_s],
+            allocator=allocator,
+        )
+        del bits_dev, scales_dev
+        out = unpacked.reshape(n_sel, n_ch, *tail)
+        attach_event(out, evt)
+        return out, evt
+
+    def _scatter_proxy(
+        self,
+        src_dev: cla.Array,
+        slots_dev: cla.Array,
+        shards: tuple[cla.Array, ...],
+        *,
+        accumulate: bool,
+        transform: str,
+        wait_for: list[cl.Event],
+        allocator: Any,
+    ) -> cl.Event:
+        """Scatter (or add) proxy boxes into one or more proxy buffer shards."""
+        scale_shards = self._scales_for_shards(shards)
+        if scale_shards is None:
+            return self._scatter_raw_shards(
+                src_dev,
+                slots_dev,
+                shards,
+                accumulate=accumulate,
+                transform=transform,
+                wait_for=wait_for,
+                allocator=allocator,
+            )
+        n_sel = int(src_dev.shape[0])
+        n_ch = int(src_dev.shape[1])
+        tail = tuple(int(s) for s in src_dev.shape[2:])
+        if accumulate:
+            old_bits, evt_b = self._gather_raw_shards(
+                shards,
+                slots_dev,
+                transform=transform,
+                wait_for=wait_for,
+                allocator=allocator,
+            )
+            old_scales, evt_s = self._gather_raw_shards(
+                scale_shards,
+                slots_dev,
+                transform=transform,
+                wait_for=wait_for,
+                allocator=allocator,
+            )
+            combined = cla.empty(
+                self.queue,
+                src_dev.shape,
+                dtype=np.float32,
+                allocator=allocator,
+            )
+            evt_cp = cl.enqueue_copy(
+                self.queue,
+                combined.data,
+                src_dev.data,
+                wait_for=wait_for or None,
+            )
+            _, evt_acc = per_box_unscale_device(
+                self.queue,
+                old_bits.reshape(n_sel * n_ch, *tail),
+                old_scales.reshape(n_sel * n_ch),
+                out_dev=combined.reshape(n_sel * n_ch, *tail),
+                accumulate=True,
+                transform=transform,
+                wait_for=[evt_b, evt_s, evt_cp],
+                allocator=allocator,
+            )
+            del old_bits, old_scales
+            pack_src = combined
+            pack_wait = [evt_acc]
+        else:
+            pack_src = src_dev
+            pack_wait = wait_for
+
+        new_bits, new_scales, evt_p = per_box_rescale_device(
+            self.queue,
+            pack_src.reshape(n_sel * n_ch, *tail),
+            transform=transform,
+            wait_for=pack_wait,
+            allocator=allocator,
+        )
+        if accumulate:
+            del pack_src
+        evt_sb = self._scatter_raw_shards(
+            new_bits.reshape(n_sel, n_ch, *tail),
+            slots_dev,
+            shards,
+            accumulate=False,
+            transform=transform,
+            wait_for=[evt_p],
+            allocator=allocator,
+        )
+        evt_ss = self._scatter_raw_shards(
+            new_scales.reshape(n_sel, n_ch),
+            slots_dev,
+            scale_shards,
+            accumulate=False,
+            transform=transform,
+            wait_for=[evt_p],
+            allocator=allocator,
+        )
+        del new_bits, new_scales
+        return cl.enqueue_marker(self.queue, wait_for=[evt_sb, evt_ss])
+
+    def _dump_proxy_shards_host(
+        self,
+        shards: tuple[cla.Array, ...],
+        *,
+        transform: str,
+        wait_for: list[cl.Event],
+    ) -> np.ndarray:
+        """Read all persistent proxy boxes to host in float64/complex128 for tracing."""
+        if self.n_proxy_boxes == 0:
+            return np.zeros((0,), dtype=np.float64)
+        all_slots = cla.to_device(
+            self.queue, np.arange(self.n_proxy_boxes, dtype=np.int32)
+        )
+        gathered, evt = self._gather_proxy(
+            shards,
+            all_slots,
+            transform=transform,
+            wait_for=wait_for,
+            allocator=self._mem_pool,
+        )
+        evt.wait()
+        return gathered.get(queue=self.queue)
+
+    def _get_fp64_trace_ref_solver(self) -> DMKBoxTreeSolver:
+        """Lazily build and cache an FP64 reference solver for ``trace_precision``."""
+        if self._fp64_trace_ref_solver is not None:
+            return self._fp64_trace_ref_solver
+        ref_local = self.local_evaluator
+        if (
+            ref_local is not None
+            and type(ref_local).__name__ == "BoxDMKLocalEvaluator"
+            and getattr(ref_local, "real_dtype", np.dtype(np.float64))
+            != np.dtype(np.float64)
+        ):
+            ref_local = type(ref_local)(
+                self.queue,
+                self.tree,
+                self.kernel,
+                self.plan,
+                trav=self.trav,
+                q_order=self.q_order,
+                transform=getattr(ref_local, "transform", "auto"),
+                dtype=np.float64,
+            )
+        self._fp64_trace_ref_solver = DMKBoxTreeSolver(
+            self.queue,
+            self.tree,
+            self.kernel,
+            self.plan,
+            trav=self.trav,
+            q_order=self.q_order,
+            n_proxy=self.n_proxy,
+            transform=self.transform,
+            local_evaluator=ref_local,
+            exclude_self=self.exclude_self,
+            volume_projection=self.volume_projection,
+            precision="fp64",
+            max_workspace_bytes=self._user_max_workspace_bytes,
+        )
+        return self._fp64_trace_ref_solver
 
     def free_workspace(self) -> None:
         """Release pooled temporary device buffers held by this solver."""
@@ -2405,6 +2744,9 @@ class DMKBoxTreeSolver:
         include_local: bool = True,
         transform: str | None = None,
         return_device: bool = False,
+        return_work_dtype: bool | None = None,
+        trace_precision: bool | None = None,
+        _stage_snapshots: dict[str, np.ndarray] | None = None,
     ) -> cla.Array | np.ndarray:
         """Evaluate the DMK potential for input *charges*.
 
@@ -2427,15 +2769,37 @@ class DMKBoxTreeSolver:
             or ``'gpu'``).
         :arg return_device: if True, return a :class:`pyopencl.array.Array`;
             otherwise return a host :class:`numpy.ndarray`.
+        :arg return_work_dtype: override the solver's ``return_work_dtype``
+            setting for this call.  When True, returns the solver's working
+            dtype (``float32`` in ``fp32``/``fp16`` modes); when False,
+            preserves the caller's input floating-point precision.
+        :arg trace_precision: override ``trace_precision`` for this call.
+            When True, populates :attr:`last_precision_trace` with
+            stage-by-stage relative L2 errors against an FP64 reference pass.
         :returns: potential of shape ``(n_pts,)`` when ``n_out == 1`` and input
             was 1D, or ``(n_out, n_pts)``.
         """
         tf = self.transform if transform is None else transform
         queue = self.queue
+        eff_return_work = (
+            self.return_work_dtype
+            if return_work_dtype is None
+            else bool(return_work_dtype)
+        )
+        active_trace = (
+            (self.trace_precision if trace_precision is None else bool(trace_precision))
+            and _stage_snapshots is None
+        )
+        snaps: dict[str, np.ndarray] | None = (
+            _stage_snapshots
+            if _stage_snapshots is not None
+            else ({} if active_trace else None)
+        )
 
         # Normalize input shape to (n_in, n_pts)
         is_1d_input = False
         if isinstance(charges, cla.Array):
+            in_dtype_orig = np.dtype(charges.dtype)
             q_in_host = None
             q_arr_in = charges
             if q_arr_in.ndim == 1:
@@ -2447,6 +2811,7 @@ class DMKBoxTreeSolver:
                 q_arr_in = q_arr_in.reshape(1, self.n_pts)
         else:
             q_np = np.asarray(charges)
+            in_dtype_orig = np.dtype(q_np.dtype)
             if q_np.ndim == 1:
                 if self.n_in != 1:
                     raise ValueError(
@@ -2457,8 +2822,30 @@ class DMKBoxTreeSolver:
             q_in_host = q_np
             q_arr_in = None
 
+        in_is_narrow = in_dtype_orig in (
+            np.dtype(np.float16),
+            np.dtype(np.float32),
+            np.dtype(np.complex64),
+        )
+        if self.precision_mode == "fp64" or eff_return_work:
+            out_ret_dtype = self.proxy_dtype
+        elif in_is_narrow:
+            out_ret_dtype = (
+                np.dtype(np.complex64) if self.is_complex else np.dtype(np.float32)
+            )
+        else:
+            out_ret_dtype = (
+                np.dtype(np.complex128) if self.is_complex else np.dtype(np.float64)
+            )
+
         alloc = self._mem_pool
         target_in_dtype = self.complex_dtype if self.is_complex else self.real_dtype
+        local_in_dtype = (
+            np.dtype(np.complex128 if self.is_complex else np.float64)
+            if self.precision_mode == "mixed"
+            else target_in_dtype
+        )
+        charges_local_tree_dev: cla.Array | None = None
         if q_arr_in is not None:
             if q_arr_in.shape != (self.n_in, self.n_pts):
                 raise ValueError(
@@ -2466,6 +2853,14 @@ class DMKBoxTreeSolver:
                 )
             if in_tree_order:
                 arr_c = ensure_contiguous_device(queue, q_arr_in)
+                if self.precision_mode == "mixed":
+                    charges_local_tree_dev = (
+                        arr_c
+                        if np.dtype(arr_c.dtype) == local_in_dtype
+                        else arr_c.with_queue(queue).astype(
+                            local_in_dtype, queue=queue
+                        )
+                    )
                 if np.dtype(arr_c.dtype) == target_in_dtype:
                     charges_tree_dev = arr_c
                 else:
@@ -2473,15 +2868,31 @@ class DMKBoxTreeSolver:
                         target_in_dtype, queue=queue
                     )
             elif self.n_pts < (1 << 31):
-                charges_tree_dev, _ = self._permute_channels_device(
-                    q_arr_in,
-                    self._get_user_source_ids_dev(),
-                    out_dtype=target_in_dtype,
-                    transform=tf,
-                    allocator=alloc,
-                )
+                if self.precision_mode == "mixed":
+                    charges_local_tree_dev, _ = self._permute_channels_device(
+                        q_arr_in,
+                        self._get_user_source_ids_dev(),
+                        out_dtype=local_in_dtype,
+                        transform=tf,
+                        allocator=alloc,
+                    )
+                    charges_tree_dev = charges_local_tree_dev.with_queue(
+                        queue
+                    ).astype(target_in_dtype, queue=queue)
+                else:
+                    charges_tree_dev, _ = self._permute_channels_device(
+                        q_arr_in,
+                        self._get_user_source_ids_dev(),
+                        out_dtype=target_in_dtype,
+                        transform=tf,
+                        allocator=alloc,
+                    )
             else:
                 q_np = q_arr_in.get(queue=queue)[:, self.user_source_ids_host]
+                if self.precision_mode == "mixed":
+                    charges_local_tree_dev = cla.to_device(
+                        queue, np.ascontiguousarray(q_np, dtype=local_in_dtype)
+                    )
                 charges_tree_dev = cla.to_device(
                     queue, np.ascontiguousarray(q_np, dtype=target_in_dtype)
                 )
@@ -2496,17 +2907,35 @@ class DMKBoxTreeSolver:
                 if in_tree_order
                 else q_in_host[:, self.user_source_ids_host]
             )
+            if self.precision_mode == "mixed":
+                charges_local_tree_dev = cla.to_device(
+                    queue, np.ascontiguousarray(q_np, dtype=local_in_dtype)
+                )
             charges_tree_dev = cla.to_device(
                 queue, np.ascontiguousarray(q_np, dtype=target_in_dtype)
             )
 
         weights_tree_dev: cla.Array | None = None
+        weights_local_tree_dev: cla.Array | None = None
         if q_weights is not None:
             if isinstance(q_weights, cla.Array):
                 if q_weights.size != self.n_pts:
                     raise ValueError(f"q_weights size {q_weights.size} != {self.n_pts}")
                 if in_tree_order:
                     w_arr = ensure_contiguous_device(queue, q_weights)
+                    if self.precision_mode == "mixed":
+                        w_loc = (
+                            w_arr
+                            if np.dtype(w_arr.dtype) == np.dtype(np.float64)
+                            else w_arr.with_queue(queue).astype(
+                                np.float64, queue=queue
+                            )
+                        )
+                        weights_local_tree_dev = (
+                            w_loc
+                            if w_loc.shape == (self.n_pts,)
+                            else w_loc.reshape(self.n_pts)
+                        )
                     if np.dtype(w_arr.dtype) != self.real_dtype:
                         w_arr = w_arr.with_queue(queue).astype(
                             self.real_dtype, queue=queue
@@ -2518,16 +2947,33 @@ class DMKBoxTreeSolver:
                     )
                 elif self.n_pts < (1 << 31):
                     w_c = ensure_contiguous_device(queue, q_weights)
-                    w_perm, _ = self._permute_channels_device(
-                        w_c.reshape(1, self.n_pts),
-                        self._get_user_source_ids_dev(),
-                        out_dtype=self.real_dtype,
-                        transform=tf,
-                        allocator=alloc,
-                    )
-                    weights_tree_dev = w_perm.reshape(self.n_pts)
+                    if self.precision_mode == "mixed":
+                        w_loc_p, _ = self._permute_channels_device(
+                            w_c.reshape(1, self.n_pts),
+                            self._get_user_source_ids_dev(),
+                            out_dtype=np.dtype(np.float64),
+                            transform=tf,
+                            allocator=alloc,
+                        )
+                        weights_local_tree_dev = w_loc_p.reshape(self.n_pts)
+                        weights_tree_dev = weights_local_tree_dev.with_queue(
+                            queue
+                        ).astype(self.real_dtype, queue=queue)
+                    else:
+                        w_perm, _ = self._permute_channels_device(
+                            w_c.reshape(1, self.n_pts),
+                            self._get_user_source_ids_dev(),
+                            out_dtype=self.real_dtype,
+                            transform=tf,
+                            allocator=alloc,
+                        )
+                        weights_tree_dev = w_perm.reshape(self.n_pts)
                 else:
                     w_np = q_weights.get(queue=queue).ravel()[self.user_source_ids_host]
+                    if self.precision_mode == "mixed":
+                        weights_local_tree_dev = cla.to_device(
+                            queue, np.ascontiguousarray(w_np, dtype=np.float64)
+                        )
                     weights_tree_dev = cla.to_device(
                         queue, np.ascontiguousarray(w_np, dtype=self.real_dtype)
                     )
@@ -2537,6 +2983,10 @@ class DMKBoxTreeSolver:
                     raise ValueError(f"q_weights size {w_np.size} != {self.n_pts}")
                 if not in_tree_order:
                     w_np = w_np[self.user_source_ids_host]
+                if self.precision_mode == "mixed":
+                    weights_local_tree_dev = cla.to_device(
+                        queue, np.ascontiguousarray(w_np, dtype=np.float64)
+                    )
                 weights_tree_dev = cla.to_device(
                     queue, np.ascontiguousarray(w_np, dtype=self.real_dtype)
                 )
@@ -2564,7 +3014,98 @@ class DMKBoxTreeSolver:
         for shard in proxy_q_shards:
             shard.fill(0, queue=queue)
             q_zero_evts.extend(getattr(shard, "events", ()))
+        if self._proxy_q_scales is not None:
+            for sc_shard in self._proxy_q_scales:
+                sc_shard.fill(np.float32(0.0), queue=queue)
+                q_zero_evts.extend(getattr(sc_shard, "events", ()))
         evt = cl.enqueue_marker(queue, wait_for=q_zero_evts or None)
+
+        # In ``precision='fp16'`` mode, per-box rescale leaf density into
+        # 2-byte IEEE-754 binary16 ``uint16`` storage + per-box ``float32``
+        # scales so arbitrary amplitudes (e.g., 1e5 or 1e-5) never overflow
+        # or underflow FP16, and unpack chunks to FP32 on the fly.
+        leaf_f16_bits_dev: cla.Array | None = None
+        leaf_f16_scales_dev: cla.Array | None = None
+        if self._use_fp16_storage and self.n_leaves > 0:
+            raw_leaf_flat, evt = gather_leaf_particles(
+                queue,
+                charges_tree_dev,
+                self.leaf_gather_idx_dev,
+                weights_dev=None,
+                transform=tf,
+                wait_for=[evt],
+                allocator=alloc,
+            )
+            leaf_bits_2d, leaf_sc_1d, evt = per_box_rescale_device(
+                queue,
+                raw_leaf_flat.reshape(self.n_leaves * self.n_in, self.n_q),
+                transform=tf,
+                wait_for=[evt],
+                allocator=alloc,
+            )
+            del raw_leaf_flat
+            leaf_f16_bits_dev = leaf_bits_2d.reshape(
+                self.n_leaves, self.n_in, self.n_q
+            )
+            leaf_f16_scales_dev = leaf_sc_1d.reshape(self.n_leaves, self.n_in)
+
+        def _unpack_fp16_leaf_chunk(
+            bits_src: cla.Array,
+            scales_src: cla.Array,
+            pos_slice: cla.Array,
+            gidx_slice: cla.Array,
+            wait_evt: cl.Event,
+        ) -> tuple[cla.Array, cl.Event]:
+            """Gather and unpack a leaf chunk from per-box FP16 storage to FP32."""
+            b_sub, ev_b = gather_boxes(
+                queue,
+                bits_src,
+                pos_slice,
+                transform=tf,
+                wait_for=[wait_evt],
+                allocator=alloc,
+            )
+            s_sub, ev_s = gather_boxes(
+                queue,
+                scales_src,
+                pos_slice,
+                transform=tf,
+                wait_for=[wait_evt],
+                allocator=alloc,
+            )
+            n_sub = int(b_sub.shape[0])
+            f_sub, ev_u = per_box_unscale_device(
+                queue,
+                b_sub.reshape(n_sub * self.n_in, self.n_q),
+                s_sub.reshape(n_sub * self.n_in),
+                transform=tf,
+                wait_for=[ev_b, ev_s],
+                allocator=alloc,
+            )
+            del b_sub, s_sub
+            f_out = f_sub.reshape(n_sub, self.n_in, self.n_q)
+            if weights_tree_dev is not None:
+                w_sub, ev_w = gather_leaf_particles(
+                    queue,
+                    weights_tree_dev.reshape(1, self.n_pts),
+                    gidx_slice,
+                    weights_dev=None,
+                    transform=tf,
+                    wait_for=[ev_u],
+                    allocator=alloc,
+                )
+                ev_w.wait()
+                if self.n_in == 1:
+                    f_out *= w_sub
+                else:
+                    w_q = w_sub[:, 0, :]
+                    for ch_i in range(self.n_in):
+                        f_out[:, ch_i, :] *= w_q
+                ev_u = cl.enqueue_marker(
+                    queue, wait_for=[ev_w, *getattr(f_out, "events", ())]
+                )
+                del w_sub
+            return f_out, ev_u
 
         if (
             self._stored_leaf_gather_idx_dev is not None
@@ -2573,15 +3114,28 @@ class DMKBoxTreeSolver:
             n_st = self._n_stored_leaves
             for c0 in range(0, n_st, leaf_chunk):
                 c1 = min(n_st, c0 + leaf_chunk)
-                leaf_q_flat, evt = gather_leaf_particles(
-                    queue,
-                    charges_tree_dev,
-                    self._stored_leaf_gather_idx_dev[c0:c1],
-                    weights_dev=weights_tree_dev,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
+                if (
+                    leaf_f16_bits_dev is not None
+                    and leaf_f16_scales_dev is not None
+                    and self._stored_leaf_pos_dev is not None
+                ):
+                    leaf_q_flat, evt = _unpack_fp16_leaf_chunk(
+                        leaf_f16_bits_dev,
+                        leaf_f16_scales_dev,
+                        self._stored_leaf_pos_dev[c0:c1],
+                        self._stored_leaf_gather_idx_dev[c0:c1],
+                        evt,
+                    )
+                else:
+                    leaf_q_flat, evt = gather_leaf_particles(
+                        queue,
+                        charges_tree_dev,
+                        self._stored_leaf_gather_idx_dev[c0:c1],
+                        weights_dev=weights_tree_dev,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
                 leaf_q_nd = leaf_q_flat.reshape(c1 - c0, self.n_in, *q_shape)
                 leaf_proxy_q, evt = tensor_contract_nd(
                     queue,
@@ -2604,10 +3158,11 @@ class DMKBoxTreeSolver:
                 del leaf_proxy_q
 
         did_chunk_work = False
-        for slot, (gidx_dev, pa_slots_dev) in enumerate(
+        for slot, (gidx_dev, pa_slots_dev, leaf_pos_dev) in enumerate(
             zip(
                 self._streamed_slot_gather_idx_dev,
                 self._streamed_slot_parent_slots_dev,
+                self._streamed_slot_leaf_pos_dev,
                 strict=True,
             )
         ):
@@ -2618,15 +3173,28 @@ class DMKBoxTreeSolver:
                 did_chunk_work = True
             for c0 in range(0, n_sl, leaf_chunk):
                 c1 = min(n_sl, c0 + leaf_chunk)
-                leaf_q_flat, evt = gather_leaf_particles(
-                    queue,
-                    charges_tree_dev,
-                    gidx_dev[c0:c1],
-                    weights_dev=weights_tree_dev,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
+                if (
+                    leaf_f16_bits_dev is not None
+                    and leaf_f16_scales_dev is not None
+                    and leaf_pos_dev is not None
+                ):
+                    leaf_q_flat, evt = _unpack_fp16_leaf_chunk(
+                        leaf_f16_bits_dev,
+                        leaf_f16_scales_dev,
+                        leaf_pos_dev[c0:c1],
+                        gidx_dev[c0:c1],
+                        evt,
+                    )
+                else:
+                    leaf_q_flat, evt = gather_leaf_particles(
+                        queue,
+                        charges_tree_dev,
+                        gidx_dev[c0:c1],
+                        weights_dev=weights_tree_dev,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
                 leaf_q_nd = leaf_q_flat.reshape(c1 - c0, self.n_in, *q_shape)
                 coarsened_q, evt = tensor_contract_nd(
                     queue,
@@ -2685,6 +3253,11 @@ class DMKBoxTreeSolver:
                     allocator=alloc,
                 )
 
+        if snaps is not None:
+            snaps["proxy_q_upward"] = self._dump_proxy_shards_host(
+                proxy_q_shards, transform=tf, wait_for=[evt]
+            )
+
         # ------------------------------------------------------------------
         # Stage 3: Root level smooth pass G_root at level 0
         # ------------------------------------------------------------------
@@ -2693,16 +3266,32 @@ class DMKBoxTreeSolver:
         for shard in proxy_u_shards:
             shard.fill(0, queue=queue)
             u_zero_evts.extend(getattr(shard, "events", ()))
+        if self._proxy_u_scales is not None:
+            for sc_shard in self._proxy_u_scales:
+                sc_shard.fill(np.float32(0.0), queue=queue)
+                u_zero_evts.extend(getattr(sc_shard, "events", ()))
         evt = cl.enqueue_marker(queue, wait_for=u_zero_evts)
         rp = self.root_pw_plan
+        if self._use_fp16_storage:
+            root_proxy_q, evt = self._gather_proxy(
+                proxy_q_shards,
+                self._root_slot_dev,
+                transform=tf,
+                wait_for=[evt],
+                allocator=alloc,
+            )
+        else:
+            root_proxy_q = proxy_q_shards[0][0:1]
         root_pw_src, evt = tensor_contract_nd(
             queue,
-            proxy_q_shards[0][0:1],
+            root_proxy_q,
             rp.proxy2pw_mats_dev,
             transform=tf,
             wait_for=[evt],
             allocator=alloc,
         )
+        if self._use_fp16_storage:
+            del root_proxy_q
         root_pw_loc, evt = pw_colleague_translate(
             queue,
             root_pw_src,
@@ -2715,17 +3304,39 @@ class DMKBoxTreeSolver:
             wait_for=[evt],
             allocator=alloc,
         )
-        _, evt = tensor_contract_nd(
-            queue,
-            root_pw_loc,
-            rp.pw2proxy_mats_dev,
-            out_dev=proxy_u_shards[0][0:1],
-            out_dtype=self.proxy_dtype,
-            accumulate=True,
-            transform=tf,
-            wait_for=[evt],
-            allocator=alloc,
-        )
+        if self._use_fp16_storage:
+            root_proxy_u, evt = tensor_contract_nd(
+                queue,
+                root_pw_loc,
+                rp.pw2proxy_mats_dev,
+                out_dtype=self.proxy_dtype,
+                accumulate=False,
+                transform=tf,
+                wait_for=[evt],
+                allocator=alloc,
+            )
+            evt = self._scatter_proxy(
+                root_proxy_u,
+                self._root_slot_dev,
+                proxy_u_shards,
+                accumulate=True,
+                transform=tf,
+                wait_for=[evt],
+                allocator=alloc,
+            )
+            del root_proxy_u
+        else:
+            _, evt = tensor_contract_nd(
+                queue,
+                root_pw_loc,
+                rp.pw2proxy_mats_dev,
+                out_dev=proxy_u_shards[0][0:1],
+                out_dtype=self.proxy_dtype,
+                accumulate=True,
+                transform=tf,
+                wait_for=[evt],
+                allocator=alloc,
+            )
 
         # ------------------------------------------------------------------
         # Stage 4: Multilevel difference pass D_ell (levels 0 .. max_level-1)
@@ -2959,6 +3570,11 @@ class DMKBoxTreeSolver:
                 )
                 del loc_proxy
 
+        if snaps is not None:
+            snaps["proxy_u_pw"] = self._dump_proxy_shards_host(
+                proxy_u_shards, transform=tf, wait_for=[evt]
+            )
+
         # ------------------------------------------------------------------
         # Stage 5: Downward pass Parent2Child on stored proxy boxes
         # ------------------------------------------------------------------
@@ -3076,36 +3692,72 @@ class DMKBoxTreeSolver:
                 )
                 del leaf_u_nd
 
+        if snaps is not None:
+            evt.wait()
+            snaps["smooth_potential"] = out_pot_tree_dev.get(queue=queue)
+
+        # In ``precision='mixed'`` mode, promote the FP32 smooth multilevel
+        # potential to FP64/Complex128 before adding the FP64 local residual.
+        if (
+            self.precision_mode == "mixed"
+            and np.dtype(out_pot_tree_dev.dtype) != self.output_accum_dtype
+        ):
+            evt.wait()
+            out_pot_tree_dev = out_pot_tree_dev.with_queue(queue).astype(
+                self.output_accum_dtype, queue=queue
+            )
+            evt = cl.enqueue_marker(
+                queue, wait_for=getattr(out_pot_tree_dev, "events", None) or None
+            )
+
         # ------------------------------------------------------------------
         # Stage 7: Leaf local residual G_local on List 1
         # ------------------------------------------------------------------
         if include_local:
             if self.local_evaluator is not None:
+                local_charges_dev = (
+                    charges_local_tree_dev
+                    if charges_local_tree_dev is not None
+                    else charges_tree_dev
+                )
+                local_weights_dev = (
+                    weights_local_tree_dev
+                    if (
+                        self.precision_mode == "mixed"
+                        and weights_local_tree_dev is not None
+                    )
+                    else weights_tree_dev
+                )
                 use_bare_density = (
                     bool(getattr(self.local_evaluator, "_accepts_bare_density", False))
                     and self._default_gl_weights_tree_dev is not None
                     and weights_tree_dev is self._default_gl_weights_tree_dev
                 )
+                use_fp16_local = (
+                    leaf_f16_bits_dev is not None
+                    and leaf_f16_scales_dev is not None
+                    and bool(getattr(self.local_evaluator, "_accepts_fp16_leaves", False))
+                )
                 if heavy_workspace or alloc.held_blocks >= 24:
                     evt.wait()
                     alloc.free_held()
-                elif not use_bare_density:
+                elif not use_bare_density and not use_fp16_local:
                     attach_event(out_pot_tree_dev, evt)
                 weighted_dev: cla.Array | None = None
-                if not use_bare_density:
-                    if weights_tree_dev is None:
-                        weighted_dev = charges_tree_dev
+                if not use_bare_density and not use_fp16_local:
+                    if local_weights_dev is None:
+                        weighted_dev = local_charges_dev
                     else:
                         # Apply 1D (n_pts,) quadrature weights across every input channel
                         # without allocating intermediate unpooled arrays.
                         weighted_dev = cla.empty(
                             queue,
                             (self.n_in, self.n_pts),
-                            dtype=charges_tree_dev.dtype,
+                            dtype=local_charges_dev.dtype,
                             allocator=alloc,
                         )
-                        w_1d = weights_tree_dev.with_queue(queue)
-                        c_q = charges_tree_dev.with_queue(queue)
+                        w_1d = local_weights_dev.with_queue(queue)
+                        c_q = local_charges_dev.with_queue(queue)
                         for ch in range(self.n_in):
                             weighted_dev[ch] = c_q[ch]
                             weighted_dev[ch] *= w_1d
@@ -3113,10 +3765,26 @@ class DMKBoxTreeSolver:
                 prev_tf = getattr(self, "_active_transform", _missing)
                 self._active_transform = tf
                 try:
-                    if use_bare_density:
+                    if use_fp16_local:
+                        assert leaf_f16_bits_dev is not None
+                        assert leaf_f16_scales_dev is not None
                         self.local_evaluator(
                             self,
-                            charges_tree_dev,
+                            local_charges_dev,
+                            out_pot_tree_dev,
+                            queue,
+                            is_bare_density=use_bare_density,
+                            f_leaf_fp16=(leaf_f16_bits_dev, leaf_f16_scales_dev),
+                            weights_tree_dev=weights_tree_dev,
+                            wait_for=[evt],
+                        )
+                        local_evt = getattr(self.local_evaluator, "_last_event", None)
+                        if local_evt is not None:
+                            evt = local_evt
+                    elif use_bare_density:
+                        self.local_evaluator(
+                            self,
+                            local_charges_dev,
                             out_pot_tree_dev,
                             queue,
                             is_bare_density=True,
@@ -3157,28 +3825,73 @@ class DMKBoxTreeSolver:
                         "only the smooth volume pass"
                     )
                 evt.wait()
-                q_host = charges_tree_dev.get(queue=queue)
+                local_q_dev = (
+                    charges_local_tree_dev
+                    if charges_local_tree_dev is not None
+                    else charges_tree_dev
+                )
+                q_host = local_q_dev.get(queue=queue)
                 if weights_tree_dev is not None:
-                    q_host = q_host * weights_tree_dev.get(queue=queue)[None, :]
+                    w_ref = (
+                        weights_local_tree_dev
+                        if weights_local_tree_dev is not None
+                        else weights_tree_dev
+                    )
+                    q_host = q_host * w_ref.get(queue=queue)[None, :]
                 local_host = self._eval_local_direct(q_host)
                 pot_tree_host = out_pot_tree_dev.get(queue=queue) + local_host
+                if snaps is not None:
+                    snaps["total_potential"] = pot_tree_host.copy()
                 if not in_tree_order:
                     pot_out_host = pot_tree_host[:, self.sorted_target_ids_host]
                 else:
                     pot_out_host = pot_tree_host
+                pot_out_host = np.asarray(pot_out_host, dtype=out_ret_dtype)
                 if is_1d_input and self.n_out == 1:
                     pot_out_host = pot_out_host.reshape(self.n_pts)
+                if active_trace:
+                    assert snaps is not None
+                    self._record_precision_trace(
+                        snaps,
+                        charges,
+                        q_weights=q_weights,
+                        in_tree_order=in_tree_order,
+                        include_local=include_local,
+                        transform=tf,
+                    )
                 if return_device:
                     return cla.to_device(queue, np.ascontiguousarray(pot_out_host))
                 return pot_out_host
 
+        del leaf_f16_bits_dev, leaf_f16_scales_dev
+
+        if snaps is not None:
+            evt.wait()
+            snaps["total_potential"] = out_pot_tree_dev.get(queue=queue)
+            if active_trace:
+                self._record_precision_trace(
+                    snaps,
+                    charges,
+                    q_weights=q_weights,
+                    in_tree_order=in_tree_order,
+                    include_local=include_local,
+                    transform=tf,
+                )
+
         attach_event(out_pot_tree_dev, evt)
         if return_device:
             if in_tree_order:
+                out_dev_cast = (
+                    out_pot_tree_dev
+                    if np.dtype(out_pot_tree_dev.dtype) == out_ret_dtype
+                    else out_pot_tree_dev.with_queue(queue).astype(
+                        out_ret_dtype, queue=queue
+                    )
+                )
                 out_ret = (
-                    out_pot_tree_dev.reshape(self.n_pts)
+                    out_dev_cast.reshape(self.n_pts)
                     if (is_1d_input and self.n_out == 1)
-                    else out_pot_tree_dev
+                    else out_dev_cast
                 )
                 attach_event(out_ret, evt)
                 return out_ret
@@ -3186,7 +3899,7 @@ class DMKBoxTreeSolver:
                 out_user_dev, perm_evt = self._permute_channels_device(
                     out_pot_tree_dev,
                     self._get_sorted_target_ids_dev(),
-                    out_dtype=np.dtype(out_pot_tree_dev.dtype),
+                    out_dtype=out_ret_dtype,
                     transform=tf,
                     wait_for=[evt],
                 )
@@ -3204,8 +3917,68 @@ class DMKBoxTreeSolver:
             if in_tree_order
             else pot_tree_host[:, self.sorted_target_ids_host]
         )
+        if np.dtype(pot_out_host.dtype) != out_ret_dtype:
+            pot_out_host = pot_out_host.astype(out_ret_dtype, copy=False)
         if is_1d_input and self.n_out == 1:
             pot_out_host = pot_out_host.reshape(self.n_pts)
         if return_device:
             return cla.to_device(queue, np.ascontiguousarray(pot_out_host))
         return pot_out_host
+
+    def _record_precision_trace(
+        self,
+        snaps: dict[str, np.ndarray],
+        charges: cla.Array | np.ndarray,
+        *,
+        q_weights: cla.Array | np.ndarray | None,
+        in_tree_order: bool,
+        include_local: bool,
+        transform: str,
+    ) -> None:
+        """Compare *snaps* against an FP64 reference pass and store ``last_precision_trace``."""
+        if self.precision_mode == "fp64":
+            ref_snaps = snaps
+        else:
+            ref_solver = self._get_fp64_trace_ref_solver()
+            ref_snaps = {}
+            ref_solver.evaluate(
+                charges,
+                q_weights=q_weights,
+                in_tree_order=in_tree_order,
+                include_local=include_local,
+                transform=transform,
+                return_device=False,
+                trace_precision=False,
+                _stage_snapshots=ref_snaps,
+            )
+        stage_dtype_map = {
+            "proxy_q_upward": self.precision_report.stage_dtypes.get("upward", "unknown"),
+            "proxy_u_pw": self.precision_report.stage_dtypes.get("pw_translate", "unknown"),
+            "smooth_potential": self.precision_report.stage_dtypes.get("proxy2p", "unknown"),
+            "total_potential": self.precision_report.stage_dtypes.get("output_accum", "unknown"),
+        }
+        entries: list[PrecisionStageError] = []
+        for stage_name in (
+            "proxy_q_upward",
+            "proxy_u_pw",
+            "smooth_potential",
+            "total_potential",
+        ):
+            if stage_name not in snaps or stage_name not in ref_snaps:
+                continue
+            rel_l2, max_abs, ref_l2 = compute_stage_rel_l2(
+                snaps[stage_name], ref_snaps[stage_name]
+            )
+            entries.append(
+                PrecisionStageError(
+                    stage=stage_name,
+                    dtype=stage_dtype_map[stage_name],
+                    rel_l2_vs_fp64=rel_l2,
+                    max_abs_vs_fp64=max_abs,
+                    ref_l2_norm=ref_l2,
+                )
+            )
+        self.last_precision_trace = PrecisionTrace(
+            report=self.precision_report,
+            stages=entries,
+        )

@@ -62,6 +62,12 @@ import pyopencl as cl
 import pyopencl.array as cla
 
 from volumential._runtime.device import attach_event, to_host
+from volumential._runtime.precision import (
+    PrecisionMode,
+    device_supports_fp16,
+    per_box_unscale_device,
+    resolve_precision,
+)
 from volumential._runtime.tensor_ops import (
     gather_leaf_particles,
     scatter_add_leaf_particles,
@@ -629,6 +635,7 @@ class BoxDMKLocalEvaluator:
     """
 
     _accepts_bare_density: bool = True
+    _accepts_fp16_leaves: bool = True
 
     def __init__(
         self,
@@ -947,6 +954,8 @@ class BoxDMKLocalEvaluator:
         queue: cl.CommandQueue,
         *,
         is_bare_density: bool = False,
+        f_leaf_fp16: tuple[cla.Array, cla.Array] | None = None,
+        weights_tree_dev: cla.Array | None = None,
         wait_for: Sequence[cl.Event] | None = None,
     ) -> cla.Array:
         """Evaluate the Box-DMK List 1 local residual and accumulate into *out_pot_dev*."""
@@ -958,18 +967,56 @@ class BoxDMKLocalEvaluator:
         alloc = getattr(solver, "_mem_pool", None)
         max_batch = int(getattr(solver, "max_workspace_bytes", 256 << 20))
         q_shape = (self.q_order,) * self.dim
-        inv_w_tree_dev = (
-            None if is_bare_density else self._get_inv_gl_weights_tree_dev(solver, queue)
-        )
-        f_leaf_flat, evt = gather_leaf_particles(
-            queue,
-            weighted_charges_dev,
-            solver.leaf_gather_idx_dev,
-            weights_dev=inv_w_tree_dev,
-            transform=tf,
-            wait_for=wait_for,
-            allocator=alloc,
-        )
+        if f_leaf_fp16 is not None:
+            bits_dev, scales_dev = f_leaf_fp16
+            f_leaf_2d, evt = per_box_unscale_device(
+                queue,
+                bits_dev.reshape(self.n_leaves, self.n_q),
+                scales_dev.reshape(self.n_leaves),
+                transform=tf,
+                wait_for=wait_for,
+                allocator=alloc,
+            )
+            f_leaf_flat = f_leaf_2d.reshape(self.n_leaves, 1, self.n_q)
+            if not is_bare_density and weights_tree_dev is not None:
+                inv_w_tree_dev = self._get_inv_gl_weights_tree_dev(solver, queue)
+                w_ratio_leaf, evt = gather_leaf_particles(
+                    queue,
+                    weights_tree_dev.reshape(1, solver.n_pts),
+                    solver.leaf_gather_idx_dev,
+                    weights_dev=inv_w_tree_dev,
+                    transform=tf,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                evt.wait()
+                f_leaf_flat *= w_ratio_leaf
+                evt = cl.enqueue_marker(
+                    queue, wait_for=[evt, *getattr(f_leaf_flat, "events", ())]
+                )
+                del w_ratio_leaf
+        else:
+            inv_w_tree_dev = (
+                None
+                if is_bare_density
+                else self._get_inv_gl_weights_tree_dev(solver, queue)
+            )
+            src_charges_dev = (
+                weighted_charges_dev
+                if np.dtype(weighted_charges_dev.dtype) == self.real_dtype
+                else weighted_charges_dev.with_queue(queue).astype(
+                    self.real_dtype, queue=queue
+                )
+            )
+            f_leaf_flat, evt = gather_leaf_particles(
+                queue,
+                src_charges_dev,
+                solver.leaf_gather_idx_dev,
+                weights_dev=inv_w_tree_dev,
+                transform=tf,
+                wait_for=wait_for,
+                allocator=alloc,
+            )
         f_leaf_nd = f_leaf_flat.reshape(self.n_leaves, *q_shape)
 
         if self.use_directional:
@@ -1063,6 +1110,9 @@ def make_box_dmk_solver(
     n_proxy: int | None = None,
     transform: str = "auto",
     dtype: np.dtype | type = np.float64,
+    precision: PrecisionMode | None = None,
+    return_work_dtype: bool = False,
+    trace_precision: bool = False,
     max_workspace_bytes: int | None = None,
 ) -> DMKBoxTreeSolver:
     """Create a table-free Box-DMK volume potential solver for Laplace or Yukawa.
@@ -1098,7 +1148,19 @@ def make_box_dmk_solver(
     transform:
         Loopy transform choice (``'auto'``, ``'cpu'``, or ``'gpu'``).
     dtype:
-        Floating-point precision (``np.float64`` or ``np.float32``).
+        Legacy floating-point precision (``np.float64`` or ``np.float32``),
+        honored when *precision* is ``None``.
+    precision:
+        Precision-adaptive mode: ``'fp64'`` (default), ``'fp32'``, ``'fp16'``
+        (per-box rescaled IEEE-754 binary16 storage + FP32 compute),
+        ``'mixed'`` (FP32/Complex64 far-field sweeps + FP64 local residual),
+        or ``'auto'`` (selects minimal precision from *eps*).
+    return_work_dtype:
+        If ``True``, ``solver.evaluate()`` returns arrays in the solver's
+        working dtype; otherwise matches the caller's input floating precision.
+    trace_precision:
+        If ``True``, records stage-by-stage error telemetry against an FP64
+        reference pass in ``solver.last_precision_trace``.
     max_workspace_bytes:
         Soft cap (bytes, default 256 MiB) for temporary leaf-streaming chunks
         and plane-wave slab/chunk buffers on device.
@@ -1130,6 +1192,17 @@ def make_box_dmk_solver(
             nlevels=n_levels,
         )
 
+    plan_eps = float(getattr(plan, "eps", eps))
+    prec_report = resolve_precision(
+        precision,
+        eps=plan_eps,
+        has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+        dtype=dtype if precision is None else None,
+        is_complex=bool(dmk_kernel.is_complex),
+    )
+    local_dtype = (
+        np.float64 if prec_report.resolved in ("fp64", "mixed") else np.float32
+    )
     local_eval = BoxDMKLocalEvaluator(
         queue,
         tree,
@@ -1138,7 +1211,7 @@ def make_box_dmk_solver(
         trav=trav,
         q_order=q_order,
         transform="auto",
-        dtype=dtype,
+        dtype=local_dtype,
     )
     return DMKBoxTreeSolver(
         queue,
@@ -1152,5 +1225,8 @@ def make_box_dmk_solver(
         local_evaluator=local_eval,
         volume_projection=True,
         dtype=dtype,
+        precision=precision,
+        return_work_dtype=return_work_dtype,
+        trace_precision=trace_precision,
         max_workspace_bytes=max_workspace_bytes,
     )

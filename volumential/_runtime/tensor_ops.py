@@ -38,11 +38,25 @@ from loopty import (
     Scratch,
     dims,
     kernel,
+    let,
     program,
+    reduce_max,
     reduce_sum,
     scratch,
 )
-from loopty.math import imag, isfinite, real, where
+from loopty.math import (
+    abs as l_abs,
+    bit_and,
+    exp2,
+    floor,
+    imag,
+    isfinite,
+    log2,
+    real,
+    rint,
+    rshift,
+    where,
+)
 
 from volumential._runtime.device import (
     attach_event,
@@ -1035,6 +1049,118 @@ def permute_leaf_factored_kernel(
     for leaf in out.dom:
         for q in out.dom[leaf]:
             out[leaf, q] = src[leaf_map[leaf], local_perm[q]]
+
+
+@kernel
+def per_box_absmax_tiled_kernel(
+    x: Arr[Fin[nb], Fin[n_q], np.float32],
+    scales: Arr[Fin[nb], np.float32],
+    *,
+    tile_w: Const[int] = 16,
+    n_sub: Const[int] = 4,
+):
+    """Compute per-box ``float32`` absmax scales via a coalesced ``__local`` tile."""
+    tile_b = tile_w * n_sub
+    n_bt = (nb + tile_b - 1) // tile_b
+    tile_max: Scratch[
+        Fin[n_bt], Fin[n_sub], Fin[tile_w], Fin[tile_w], np.float32
+    ] = scratch((n_bt, n_sub, tile_w, tile_w), np.float32)
+    for bt in tile_max.dom:
+        for sub in tile_max.dom[bt]:
+            for bi in tile_max.dom[bt, sub]:
+                for lane in tile_max.dom[bt, sub, bi]:
+                    b_idx = bt * tile_b + sub * tile_w + bi
+                    if b_idx < nb and lane < n_q:
+                        n_k = (n_q - 1 - lane) // tile_w + 1
+                        tile_max[bt, sub, bi, lane] = reduce_max(
+                            l_abs(x[b_idx, k * tile_w + lane]) for k in Fin[n_k]
+                        )
+        for sub_o in tile_max.dom[bt]:
+            for bo in tile_max.dom[bt, sub_o]:
+                b_out = bt * tile_b + sub_o * tile_w + bo
+                if b_out < nb:
+                    if n_q >= tile_w:
+                        scales[b_out] = reduce_max(
+                            tile_max[bt, sub_o, bo, t]
+                            for t in tile_max.dom[bt, sub_o, bo]
+                        )
+                    elif n_q > 0:
+                        scales[b_out] = reduce_max(
+                            tile_max[bt, sub_o, bo, t2] for t2 in Fin[n_q]
+                        )
+                    else:
+                        scales[b_out] = np.float32(0.0)
+
+
+@kernel
+def per_box_quantize_fp16_kernel(
+    x: Arr[Fin[nb], Fin[n_q], np.float32],
+    scales: Arr[Fin[nb], np.float32],
+    out_bits: Arr[Fin[nb], Fin[n_q], np.uint16],
+):
+    """Encode per-box rescaled ``float32`` values into IEEE-754 binary16 ``uint16`` bits."""
+    for b in out_bits.dom:
+        s = scales[b]
+        inv_s = let(
+            where(s > np.float32(0.0), np.float32(1.0) / s, np.float32(0.0))
+        )
+        for j in out_bits.dom[b]:
+            v = let(x[b, j] * inv_s)
+            av = let(l_abs(v))
+            sign_f = where(
+                v < np.float32(0.0), np.float32(32768.0), np.float32(0.0)
+            )
+            is_norm = av >= np.float32(6.103515625e-5)
+            av_safe = where(is_norm, av, np.float32(1.0))
+            e_f = let(floor(log2(av_safe)))
+            e_c = let(
+                where(
+                    e_f < np.float32(-14.0),
+                    np.float32(-14.0),
+                    where(e_f > np.float32(0.0), np.float32(0.0), e_f),
+                )
+            )
+            m_f = let(
+                floor(
+                    (av_safe * exp2(np.float32(0.0) - e_c) - np.float32(1.0))
+                    * np.float32(1024.0)
+                    + np.float32(0.5)
+                )
+            )
+            norm_code = (e_c + np.float32(15.0)) * np.float32(1024.0) + m_f
+            sub_code = floor(av * np.float32(16777216.0) + np.float32(0.5))
+            code_f = where(is_norm, norm_code, sub_code)
+            out_bits[b, j] = rint(sign_f + code_f)
+
+
+@kernel
+def per_box_unpack_fp16_kernel(
+    in_bits: Arr[Fin[nb], Fin[n_q], np.uint16],
+    scales: Arr[Fin[nb], np.float32],
+    y: Arr[Fin[nb], Fin[n_q], np.float32],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Decode IEEE-754 binary16 ``uint16`` bits with per-box ``float32`` scales."""
+    for b in y.dom:
+        s = scales[b]
+        for j in y.dom[b]:
+            sign = rshift(in_bits[b, j], np.uint16(15))
+            exp_u = let(
+                bit_and(rshift(in_bits[b, j], np.uint16(10)), np.uint16(31))
+            )
+            mant_u = bit_and(in_bits[b, j], np.uint16(1023))
+            mag = where(
+                exp_u > np.uint16(0),
+                (np.float32(1.0) + mant_u * np.float32(1.0 / 1024.0))
+                * exp2(exp_u - np.float32(15.0)),
+                mant_u * np.float32(1.0 / 16777216.0),
+            )
+            signed_s = where(sign != np.uint16(0), np.float32(0.0) - s, s)
+            if accumulate:
+                y[b, j] += mag * signed_s
+            else:
+                y[b, j] = mag * signed_s
 
 
 # }}}
@@ -3311,6 +3437,242 @@ def permute_leaf_dofs(
             local_perm=local_arr,
             out=out_arr,
         )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
+@lru_cache(maxsize=32)
+def per_box_absmax_schedule(
+    transform_kind: str, tile_w: int = 16, n_sub: int = 4
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``per_box_absmax_tiled_kernel``."""
+    k = per_box_absmax_tiled_kernel.specialize(tile_w=int(tile_w), n_sub=int(n_sub))
+    if transform_kind == "gpu":
+        return (
+            Schedule(k, target="opencl")
+            .contract(k.tile_max, memory="local", pad=(0, 0, 1))
+            .on_groups(k.bt, axis=0)
+            .on_items(k.lane, k.bo, axis=0)
+            .on_items(k.sub, k.sub_o, axis=1)
+        )
+    return (
+        Schedule(k, target="opencl")
+        .contract(k.tile_max, memory="private")
+        .on_groups(k.bt, axis=0)
+    )
+
+
+@lru_cache(maxsize=32)
+def per_box_quantize_fp16_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``per_box_quantize_fp16_kernel``."""
+    k = per_box_quantize_fp16_kernel
+    return parallel_2d(
+        k, k.b, k.j, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
+
+
+@lru_cache(maxsize=32)
+def per_box_unpack_fp16_schedule(
+    transform_kind: str,
+    wg_size: int = 1,
+    outer_wg_size: int = 1,
+    *,
+    accumulate: bool = False,
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``per_box_unpack_fp16_kernel``."""
+    k = per_box_unpack_fp16_kernel.specialize(accumulate=bool(accumulate))
+    return parallel_2d(
+        k, k.b, k.j, transform_kind, wg_size, outer_wg_size, allow_auto=False
+    )
+
+
+def per_box_pack_fp16(
+    queue: cl.CommandQueue,
+    x_dev: cla.Array | np.ndarray,
+    *,
+    out_bits_dev: cla.Array | None = None,
+    scales_dev: cla.Array | None = None,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cla.Array, cl.Event]:
+    """Pack a device ``(n_boxes, *box_shape)`` array into per-box rescaled IEEE-754 binary16.
+
+    Each box ``b`` is rescaled by ``scales[b] = max_j |x[b, j]|`` into ``[-1, 1]``
+    before encoding to 2-byte ``uint16`` IEEE-754 binary16 bit patterns (matching
+    ``np.float16.view(np.uint16)`` bit-for-bit), eliminating FP16 overflow and
+    underflow for arbitrary finite input magnitudes.
+    """
+    x_arr = ensure_contiguous_device(queue, x_dev, wait_for=wait_for)
+    if x_arr.ndim < 2:
+        raise ValueError(
+            f"x_dev must have shape (n_boxes, *box_shape) with ndim >= 2, "
+            f"got {x_arr.shape}"
+        )
+    if np.dtype(x_arr.dtype) != np.dtype(np.float32):
+        x_arr = x_arr.with_queue(queue).astype(np.float32, queue=queue)
+    n_boxes = int(x_arr.shape[0])
+    box_shape = tuple(int(s) for s in x_arr.shape[1:])
+    n_elem = int(math.prod(box_shape))
+
+    if out_bits_dev is None:
+        bits_arr = cla.empty(
+            queue, (n_boxes, *box_shape), dtype=np.uint16, allocator=allocator
+        )
+    else:
+        if (
+            not isinstance(out_bits_dev, cla.Array)
+            or not out_bits_dev.flags.c_contiguous
+            or np.dtype(out_bits_dev.dtype) != np.dtype(np.uint16)
+            or out_bits_dev.shape != (n_boxes, *box_shape)
+        ):
+            raise ValueError(
+                "out_bits_dev must be a C-contiguous uint16 pyopencl.array.Array "
+                f"of shape {(n_boxes, *box_shape)}"
+            )
+        bits_arr = out_bits_dev
+
+    if scales_dev is None:
+        sc_arr = cla.empty(
+            queue, (n_boxes,), dtype=np.float32, allocator=allocator
+        )
+    else:
+        if (
+            not isinstance(scales_dev, cla.Array)
+            or not scales_dev.flags.c_contiguous
+            or np.dtype(scales_dev.dtype) != np.dtype(np.float32)
+            or scales_dev.shape != (n_boxes,)
+        ):
+            raise ValueError(
+                "scales_dev must be a C-contiguous float32 pyopencl.array.Array "
+                f"of shape {(n_boxes,)}"
+            )
+        sc_arr = scales_dev
+
+    events = collect_events(wait_for, x_arr, bits_arr, sc_arr)
+    if n_boxes == 0 or n_elem == 0:
+        if n_boxes > 0:
+            sc_arr.fill(np.float32(0.0), queue=queue)
+            events.extend(getattr(sc_arr, "events", ()))
+        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        attach_event(bits_arr, evt)
+        attach_event(sc_arr, evt)
+        return bits_arr, sc_arr, evt
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    x_2d = x_arr.reshape(n_boxes, n_elem)
+    bits_2d = bits_arr.reshape(n_boxes, n_elem)
+
+    if transform_kind == "gpu":
+        sched_max = per_box_absmax_schedule("gpu", tile_w=16, n_sub=4)
+        try:
+            evt_max = sched_max.launch(
+                queue, x=x_2d, scales=sc_arr, wait_for=events or None
+            )
+        except cl.RuntimeError:
+            sched_max = per_box_absmax_schedule("cpu", tile_w=16, n_sub=4)
+            evt_max = sched_max.launch(
+                queue, x=x_2d, scales=sc_arr, wait_for=events or None
+            )
+        inner_wg, outer_wg = choose_gpu_2d_wg(queue, wg_size, n_elem, n_boxes)
+    else:
+        sched_max = per_box_absmax_schedule("cpu", tile_w=16, n_sub=4)
+        evt_max = sched_max.launch(
+            queue, x=x_2d, scales=sc_arr, wait_for=events or None
+        )
+        inner_wg, outer_wg = (1, 1)
+
+    evt = _launch_with_wg_fallback(
+        per_box_quantize_fp16_schedule,
+        queue,
+        transform_kind,
+        (inner_wg, outer_wg),
+        (1, 1),
+        wait_for=[evt_max],
+        x=x_2d,
+        scales=sc_arr,
+        out_bits=bits_2d,
+    )
+    attach_event(bits_arr, evt)
+    attach_event(sc_arr, evt)
+    return bits_arr, sc_arr, evt
+
+
+def per_box_unpack_fp16(
+    queue: cl.CommandQueue,
+    in_bits_dev: cla.Array | np.ndarray,
+    scales_dev: cla.Array | np.ndarray,
+    *,
+    out_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Unpack per-box rescaled IEEE-754 binary16 ``uint16`` storage to ``float32``."""
+    bits_arr = ensure_contiguous_device(queue, in_bits_dev, wait_for=wait_for)
+    if bits_arr.ndim < 2 or np.dtype(bits_arr.dtype) != np.dtype(np.uint16):
+        raise ValueError(
+            "in_bits_dev must be a uint16 array with shape (n_boxes, *box_shape), "
+            f"got dtype={bits_arr.dtype}, shape={bits_arr.shape}"
+        )
+    sc_arr = ensure_contiguous_device(queue, scales_dev, wait_for=wait_for).ravel()
+    n_boxes = int(bits_arr.shape[0])
+    box_shape = tuple(int(s) for s in bits_arr.shape[1:])
+    n_elem = int(math.prod(box_shape))
+    if int(sc_arr.size) != n_boxes:
+        raise ValueError(
+            f"scales_dev size {sc_arr.size} does not match n_boxes={n_boxes}"
+        )
+    if np.dtype(sc_arr.dtype) != np.dtype(np.float32):
+        sc_arr = sc_arr.with_queue(queue).astype(np.float32, queue=queue)
+
+    if out_dev is None:
+        if accumulate:
+            raise ValueError("accumulate=True requires an explicit out_dev")
+        out_arr = cla.empty(
+            queue, (n_boxes, *box_shape), dtype=np.float32, allocator=allocator
+        )
+    else:
+        if (
+            not isinstance(out_dev, cla.Array)
+            or not out_dev.flags.c_contiguous
+            or np.dtype(out_dev.dtype) != np.dtype(np.float32)
+            or out_dev.shape != (n_boxes, *box_shape)
+        ):
+            raise ValueError(
+                "out_dev must be a C-contiguous float32 pyopencl.array.Array "
+                f"of shape {(n_boxes, *box_shape)}"
+            )
+        out_arr = out_dev
+
+    events = collect_events(wait_for, bits_arr, sc_arr, out_arr)
+    if n_boxes == 0 or n_elem == 0:
+        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        attach_event(out_arr, evt)
+        return out_arr, evt
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    inner_wg, outer_wg = (
+        choose_gpu_2d_wg(queue, wg_size, n_elem, n_boxes)
+        if transform_kind == "gpu"
+        else (1, 1)
+    )
+    evt = _launch_with_wg_fallback(
+        lambda tk, iwg, owg: per_box_unpack_fp16_schedule(
+            tk, iwg, owg, accumulate=accumulate
+        ),
+        queue,
+        transform_kind,
+        (inner_wg, outer_wg),
+        (1, 1),
+        wait_for=events,
+        in_bits=bits_arr.reshape(n_boxes, n_elem),
+        scales=sc_arr,
+        y=out_arr.reshape(n_boxes, n_elem),
+    )
     attach_event(out_arr, evt)
     return out_arr, evt
 
