@@ -81,7 +81,19 @@ dz_table, certificate = build_identity_table(3, "Laplace-Dz", 8)
 
 Above order 14 the call raises `NotImplementedError` before any work; build
 those tables by Duffy quadrature, which is what the table manager's
-automatic builder does for them. A gradient table scales with one power of
+automatic builder does for them.
+
+Orders 12 to 14 are accepted, and every row there has a route and meets the
+accuracy bar, but a whole gradient table at those orders needs more memory
+than a machine of 8 GiB has: the enumeration of its stored entries holds
+arrays over all $139 q^6$ table entries. The order-11 table peaked at
+5.5 GiB, and at order 12 the enumeration alone passed 8 GiB; no whole table
+above order 11 has been built in the measurements
+({ref}`identity-attained-order-limits`). Below order 12 the memory is
+modest, and at any supported order so are
+[rows at chosen targets](#rows-at-arbitrary-targets).
+
+A gradient table scales with one power of
 the box width, so one level-0 table serves every level, as for a Duffy-built
 gradient table.
 
@@ -250,9 +262,10 @@ times.
   quadrature row and of a semi-analytic face. Unset, they are a budget,
   $8q + 32$ and $32q$: every row is planned within it first, and only a row
   with no route within the budget is planned again with up to
-  `node_ceiling` nodes. Set to an integer, a cap is a hard limit, as in
-  earlier releases. In 2D every edge has a closed form, so `face_node_cap`
-  does not apply.
+  `node_ceiling` nodes. Set to an integer, a cap is a hard limit for its
+  own count, the row axis or the face, as in earlier releases; a count whose
+  cap is unset stays a budget. In 2D every edge has a closed form, so
+  `face_node_cap` does not apply.
 - `node_ceiling` (2,048): the most Gauss nodes a row axis or
   a face may use beyond the budget. It guards against a runaway count; no
   row of a supported table comes near it (the largest count measured is
@@ -281,7 +294,8 @@ With the defaults no row is refused at any supported order, in 2D or 3D,
 for any of the supported tables. The certificate's `rows_beyond_budget`
 counts the rows that used more nodes than the budget. They are rows next
 to a corner of the box: in the supported range only the 3D gradient tables
-at order 14 have them (8 of the rows of all cases); with `max_q_order`
+at order 14 have them (8 rows over all cases; the certificate counts the
+stored rows among them); with `max_q_order`
 raised, the 3D biharmonic from order 18 and the 3D Laplace potential from
 order 20 have them too, and the 2D tables have none up to order 32
 ({doc}`../benchmarks/identity-attained-order`).
@@ -289,7 +303,8 @@ order 20 have them too, and the 2D tables have none up to order 32
 ## Supported range
 
 This release builds, on uncut source boxes at orders 1 to 16 (1 to 14 for
-the 3D gradients):
+the 3D gradients, whose whole tables above order 11 need more than 8 GiB of
+memory):
 
 | `dim` | `kernel_type` | table |
 |---:|---|---|
