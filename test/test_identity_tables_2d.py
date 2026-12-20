@@ -188,9 +188,15 @@ def _square_potential(points, kernel_type="Laplace"):
     return -total / (2 * math.pi)
 
 
-def _duffy_table(shared_table_cache, kernel_type, q):
-    queue = create_table_build_queue_or_skip()
-    return shared_table_cache(2, kernel_type, q, queue=queue)
+def _duffy_table(shared_table_cache, kernel_type, q, queue=None):
+    # the automatic builder builds these tables by the identity: the
+    # comparison table names Duffy quadrature and checks that it got it
+    if queue is None:
+        queue = create_table_build_queue_or_skip()
+    table = shared_table_cache(2, kernel_type, q, queue=queue, builder="duffy")
+    assert table.build_method == "DuffyRadial"
+    assert getattr(table, "provenance_method", None) != "identity"
+    return table
 
 
 EDGE_AND_CORNER_TARGETS = np.array([
@@ -827,7 +833,7 @@ def test_volume_potential_and_gradient_with_identity_tables_match_duffy(
     q, nlevels = 3, 4
     base = LaplaceKernel(2)
     knls = (base, AxisTargetDerivative(0, base), AxisTargetDerivative(1, base))
-    duffy = {repr(k): [shared_table_cache(2, name, q, queue=fp64_queue)]
+    duffy = {repr(k): [_duffy_table(shared_table_cache, name, q, queue=fp64_queue)]
              for k, name in zip(knls, KERNELS, strict=True)}
     identity = {repr(k): [build_identity_table(2, name, q)[0]]
                 for k, name in zip(knls, KERNELS, strict=True)}

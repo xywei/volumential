@@ -201,6 +201,16 @@ def _duffy_table(q, queue):
         quad_order=q, dim=3, kernel_type="inv_power",
         sumpy_kernel=LaplaceKernel(3), progress_bar=False)
     table.build_table(queue=queue)
+    assert table.build_method == "DuffyRadial"
+    return table
+
+
+def _cached_duffy_table(shared_table_cache, q, queue):
+    # the automatic builder builds this table by the identity: the
+    # comparison table names Duffy quadrature and checks that it got it
+    table = shared_table_cache(3, "Laplace", q, queue=queue, builder="duffy")
+    assert table.build_method == "DuffyRadial"
+    assert getattr(table, "provenance_method", None) != "identity"
     return table
 
 
@@ -905,7 +915,7 @@ def test_volume_potential_with_identity_table_matches_duffy(fp64_queue,
         from test.test_volume_fmm import _run_3d_case
 
     q = 3
-    duffy = shared_table_cache(3, "Laplace", q, queue=fp64_queue)
+    duffy = _cached_duffy_table(shared_table_cache, q, fp64_queue)
     identity, _ = build_identity_table(3, "Laplace", q)
     ref = _run_3d_case(fp64_queue, duffy, q_order=q, nlevels=3, fmm_order=12,
                        alpha=80.0)
