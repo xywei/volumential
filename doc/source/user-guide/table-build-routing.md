@@ -20,8 +20,14 @@ Laplace:
   ({doc}`identity-tables`). The manager's automatic builder
   (`get_table(..., builder="auto")`, the default) takes the pairs of
   {data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS` to
-  it when the request carries no Duffy configuration or other Duffy option;
-  the 3D gradients are built by it only on request, with
+  it when the request is one it builds: an order up to the identity
+  configuration's `max_q_order` (16 by default), a table dtype that float64
+  casts to safely, no Duffy configuration, `sumpy_knl`, kernel arguments or
+  other request option besides `dtype` and `identity_config`, and no table
+  option on the manager besides `progress_bar`, `queue`, `cl_ctx`, `verbose`
+  and `use_symmetry=True`. Any other request, an order-17 Laplace table for
+  instance, goes to Duffy quadrature. The 3D gradients are built by the
+  identity only on request, with
   `builder="identity"` or
   {func}`~volumential.tables.identity.layout.register_identity_table`, and
   stay on Duffy quadrature otherwise. `builder="duffy"` always builds by

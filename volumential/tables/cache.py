@@ -1269,10 +1269,20 @@ class NearFieldInteractionTableManager:
             / ``"Laplace-Dy"``; the pairs of
             ``volumential.tables.identity.AUTOMATIC_IDENTITY_KERNELS``) build
             via the OpenCL-free :mod:`volumential.tables.identity` builder
-            whenever no custom ``build_config`` or Duffy-specific override is
-            supplied.  The 3D ``"Laplace-Dx"`` / ``"-Dy"`` / ``"-Dz"`` tables
-            build by Duffy quadrature under ``"auto"`` and by the identity
-            under ``"identity"`` (up to order 12).
+            when the request is one it builds: an order up to the identity
+            configuration's ``max_q_order`` (16 by default), a table dtype
+            that float64 casts to safely (``float64``, ``complex128``), no
+            ``build_config`` or other Duffy option, no ``sumpy_knl``,
+            kernel arguments or other request option besides ``dtype`` and
+            ``identity_config``, and no manager table option besides
+            ``progress_bar``, ``queue``, ``cl_ctx``, ``verbose`` and
+            ``use_symmetry=True``.  Any other request builds by Duffy
+            quadrature.  The 3D ``"Laplace-Dx"`` / ``"-Dy"`` / ``"-Dz"``
+            tables build by Duffy quadrature under ``"auto"`` and by the
+            identity under ``"identity"`` (up to order 12).  ``"identity"``
+            builds the table of the ``kernel_type``'s own kernel and refuses
+            a ``sumpy_knl`` that is another kernel, and kernel arguments,
+            with :exc:`ValueError`.
 
         Returns
         -------

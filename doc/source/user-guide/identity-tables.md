@@ -21,11 +21,25 @@ The table manager's automatic builder (`builder="auto"`, the default of
 builds the pairs of
 {data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS` (the
 3D and 2D Laplace and biharmonic tables and the 2D gradients) by this
-module, unless the request carries a Duffy configuration or other Duffy
-options. The 3D gradient tables stay on Duffy quadrature under the
+module when the request is one it builds:
+
+- an order up to the configuration's `max_q_order` (16 by default; see
+  {func}`~volumential.tables.identity.layout.max_identity_order`);
+- a table dtype that float64 casts to safely (`float64`, `complex128`);
+- no Duffy configuration (`build_config`), no `sumpy_knl`, no kernel
+  arguments, and no other request option besides `dtype` and
+  `identity_config`;
+- no table option on the manager besides `progress_bar`, `queue`, `cl_ctx`,
+  `verbose` and `use_symmetry=True`.
+
+Any other request, an order-17 Laplace table for instance, is built by
+Duffy quadrature. The 3D gradient tables stay on Duffy quadrature under the
 automatic builder; `builder="identity"` or
 {func}`~volumential.tables.identity.layout.register_identity_table` builds
-them by the identity. Duffy quadrature remains the reference.
+them by the identity. `builder="identity"` builds the table of the
+`kernel_type`'s own kernel, without kernel arguments: it refuses a
+`sumpy_knl` that is another kernel, or kernel arguments, with `ValueError`.
+Duffy quadrature remains the reference.
 
 ## Building a table
 
@@ -237,7 +251,10 @@ times.
   discretion, and rows without an admissible route are still refused. The
   3D gradient tables have their own limit, 12
   ({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`), which
-  no setting raises; {func}`~volumential.tables.identity.layout.max_identity_order`
+  no setting raises: above it they are refused with `NotImplementedError`,
+  which points to Duffy quadrature, whatever `max_q_order` is, and an order
+  within it but above `max_q_order` with `ValueError`;
+  {func}`~volumential.tables.identity.layout.max_identity_order`
   gives the order limit of a pair under a configuration.
 
 A row with no admissible route raises
