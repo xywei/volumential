@@ -11,6 +11,31 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#338](https://github.com/xywei/volumential/pull/338): let
+  {mod}`volumential.tables.identity` plan a row with more Gauss nodes than
+  the node budget when it has no route within it. Every row is planned
+  first within the budget ($8q + 32$ nodes per row axis, $32q$ per face),
+  and only the rows with no route there are planned again with up to
+  `node_ceiling` nodes (2,048 by default); above that the builder raises
+  `IdentityRouteError`. Rows within the budget keep their routes and their
+  bits; the certificate counts the others in `rows_beyond_budget`. Gauss
+  rules above 512 nodes are computed by Newton's method in double-double
+  arithmetic. The 3D gradient tables are supported up to order 14 (from
+  12), within $2.7\times10^{-12}$ of the table scale against
+  extended-precision references; above 14 the derivative route's rounding
+  passes the $5\times10^{-12}$ bar. A whole 3D gradient table above order
+  11 needs more than 8 GiB of memory, so at orders 12 to 14 rows are what a
+  machine of that size computes. No row of any supported pair is left
+  without a route up to order 24 in 3D and 32 in 2D, and above order 16 the
+  rows measured of the other pairs stay within the $10^{-12}$ bar
+  ({doc}`benchmarks/identity-attained-order`). **What changes for existing
+  callers:** the builder accepts the 3D gradient tables at orders 13 and
+  14, refused before with `NotImplementedError`; with `max_q_order` raised,
+  the rows of the 3D biharmonic from order 18 and of the 3D Laplace
+  potential from order 20 that `IdentityRouteError` refused at the old caps
+  are now built; `row_node_cap` and `face_node_cap` set explicitly remain
+  hard limits. The default `max_q_order` (16) and the automatic builder's
+  list are unchanged, and every table built before is bitwise unchanged.
 : [#337](https://github.com/xywei/volumential/pull/337): stop a table
   built by Duffy quadrature from standing in for the automatic builder's.
   For a request that `builder="auto"` builds by the identity builder, a
