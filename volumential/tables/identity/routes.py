@@ -22,9 +22,18 @@ row is computed by one of three routes, chosen per row:
 A Gauss axis needs ``m_k`` nodes, from the Bernstein ellipse through the
 integrand's nearest complex singularity.  ``S_k`` is admissible when ``m_k``
 is at most the row node cap and ``T`` when all three are.  Among the
-admissible routes the one with the least counted cost is taken.  A row with
-no admissible route, or a semi-analytic face needing more nodes than the face
-node cap, is refused with :class:`IdentityRouteError`: there is no fallback.
+admissible routes the one with the least counted cost is taken.
+
+The node caps are a budget, not a limit.  Every row is first planned within
+the budget (``8 q + 32`` nodes per row axis and ``32 q`` per semi-analytic
+face by default); a row with no admissible route within it is planned again
+with as many nodes as it needs, up to the configuration's ``node_ceiling``.
+So a row that has a route within the budget always takes that route, and
+only the rows that need more nodes use more.  A row with no admissible route
+even then, or a semi-analytic face needing more nodes than its row's limit,
+is refused with :class:`IdentityRouteError`: there is no fallback.  Node caps
+set explicitly in :class:`IdentityBuildConfig` are hard limits instead, with
+no second plan.
 
 The threshold is ``tau = min(cap, max(1, eps / (u A^3 kappa)))``: ``eps`` the
 error target relative to the table's scale, ``u`` the unit roundoff, ``A``
@@ -103,13 +112,18 @@ _W_DIV = 8
 _W_ELEM = 40
 _MILLER_DEPTH_ESTIMATE = 25
 
+# what a refusal suggests
+_RAISE_HINT = ("raise node_ceiling in IdentityBuildConfig, or its row_node_cap "
+               "and face_node_cap where they are set")
+
 
 class IdentityRouteError(RuntimeError):
     """Raised when a row, or a face of a row, has no admissible route.
 
     The builder refuses the whole table rather than fall back to a route that
-    is outside its accuracy guarantee.  Raising the node caps of
-    :class:`IdentityBuildConfig` admits more rows to the quadrature routes.
+    is outside its accuracy guarantee.  Raising the ``node_ceiling`` of
+    :class:`IdentityBuildConfig` (or its explicit node caps, where set) admits
+    more rows to the quadrature routes.
     """
 
 
@@ -133,13 +147,21 @@ class IdentityBuildConfig:
         to the table's scale.
     :attr quadrature_tolerance: the Gauss truncation error the node counts
         are chosen for, relative.
-    :attr row_node_cap: most Gauss nodes per axis of a slab or tensor row;
-        ``None`` means ``8 q + 32``.
-    :attr face_node_cap: most Gauss nodes of a semi-analytic face; ``None``
-        means ``32 q``.
+    :attr row_node_cap: most Gauss nodes per axis of a slab or tensor row, a
+        hard limit; ``None`` (the default) means a budget of ``8 q + 32``
+        that a row exceeds only if it has no admissible route within it, up
+        to *node_ceiling*.
+    :attr face_node_cap: most Gauss nodes of a semi-analytic face, a hard
+        limit; ``None`` (the default) means a budget of ``32 q`` that the
+        faces of a row exceed only if the row has no admissible route within
+        it, up to *node_ceiling*.
     :attr max_q_order: highest order accepted, a positive integer.  The
         default 16 is the tested range; a higher value is accepted, and rows
         without an admissible route are still refused.
+    :attr node_ceiling: most Gauss nodes per row axis or semi-analytic face
+        that a row beyond the budget may use, a positive integer; a row that
+        needs more is refused, naming the counts it needs.  It also bounds
+        the budget.  It does not apply where the caps are set explicitly.
     """
 
     route_threshold_cap: float = 100.0
@@ -148,6 +170,7 @@ class IdentityBuildConfig:
     row_node_cap: int | None = None
     face_node_cap: int | None = None
     max_q_order: int = 16
+    node_ceiling: int = 4096
 
     def __post_init__(self) -> None:
         """Validate the settings."""
@@ -168,18 +191,48 @@ class IdentityBuildConfig:
         if not _is_positive_integer(self.max_q_order):
             raise ValueError(
                 f"max_q_order must be a positive integer, got {self.max_q_order!r}")
+        if not _is_positive_integer(self.node_ceiling):
+            raise ValueError(
+                "node_ceiling must be a positive integer, got "
+                f"{self.node_ceiling!r}")
 
     def row_cap(self, q_order: int) -> int:
-        """Most Gauss nodes per axis of a slab or tensor row at this order."""
+        """Gauss nodes per axis of a slab or tensor row within the budget.
+
+        The explicit ``row_node_cap``, else ``8 q + 32`` (at most
+        ``node_ceiling``).
+        """
         if self.row_node_cap is not None:
             return int(self.row_node_cap)
-        return 8 * q_order + 32
+        return min(8 * q_order + 32, int(self.node_ceiling))
 
     def face_cap(self, q_order: int) -> int:
-        """Most Gauss nodes of a semi-analytic face at this order."""
+        """Gauss nodes of a semi-analytic face within the budget.
+
+        The explicit ``face_node_cap``, else ``32 q`` (at most
+        ``node_ceiling``).
+        """
         if self.face_node_cap is not None:
             return int(self.face_node_cap)
-        return 32 * q_order
+        return min(32 * q_order, int(self.node_ceiling))
+
+    def row_limit(self, q_order: int) -> int:
+        """Most Gauss nodes per axis of a row beyond the budget.
+
+        The explicit ``row_node_cap``, else ``node_ceiling``.
+        """
+        if self.row_node_cap is not None:
+            return int(self.row_node_cap)
+        return max(self.row_cap(q_order), int(self.node_ceiling))
+
+    def face_limit(self, q_order: int) -> int:
+        """Most Gauss nodes of a semi-analytic face of a row beyond the budget.
+
+        The explicit ``face_node_cap``, else ``node_ceiling``.
+        """
+        if self.face_node_cap is not None:
+            return int(self.face_node_cap)
+        return max(self.face_cap(q_order), int(self.node_ceiling))
 
 
 @dataclass(frozen=True)
@@ -197,12 +250,19 @@ class RouteSetup:
         is relative to.
     :attr threshold_uncapped: ``max(1, eps / (u A^3 kappa))``.
     :attr threshold: the threshold in force, the uncapped one capped.
-    :attr row_node_cap: most Gauss nodes per axis of a quadrature row.
-    :attr face_node_cap: most Gauss nodes of a semi-analytic face.
+    :attr row_node_cap: most Gauss nodes per axis of a quadrature row
+        within the budget.
+    :attr face_node_cap: most Gauss nodes of a semi-analytic face within the
+        budget.
     :attr quadrature_tolerance: Gauss truncation target of the node counts.
     :attr target_derivative: the target axis a 3D gradient table
         differentiates along, or ``None`` for the potential (the 2D routes
         read the axis from their channel and leave this ``None``).
+    :attr row_node_limit: most Gauss nodes per axis of a row that has no
+        admissible route within the budget; ``None`` means *row_node_cap*,
+        that is, no second plan.
+    :attr face_node_limit: most Gauss nodes of a semi-analytic face of such
+        a row; ``None`` means *face_node_cap*.
     """
 
     q_order: int
@@ -217,6 +277,25 @@ class RouteSetup:
     face_node_cap: int
     quadrature_tolerance: float
     target_derivative: int | None = None
+    row_node_limit: int | None = None
+    face_node_limit: int | None = None
+
+    def row_limit(self) -> int:
+        """Most Gauss nodes per axis of any row: the limit, else the cap."""
+        if self.row_node_limit is None:
+            return self.row_node_cap
+        return max(self.row_node_cap, self.row_node_limit)
+
+    def face_limit(self) -> int:
+        """Most Gauss nodes of any semi-analytic face: the limit, else the cap."""
+        if self.face_node_limit is None:
+            return self.face_node_cap
+        return max(self.face_node_cap, self.face_node_limit)
+
+    def widened(self) -> RouteSetup:
+        """This setup with the limits as its caps, for rows beyond the budget."""
+        return replace(self, row_node_cap=self.row_limit(),
+                       face_node_cap=self.face_limit())
 
 
 @dataclass(frozen=True)
@@ -228,12 +307,16 @@ class RoutePlan:
         ``inf`` where an axis cannot be integrated by Gauss).
     :attr growth: the identity's growth indicator ``g_V`` per row.
     :attr cost: counted cost per row and route (``inf`` if inadmissible).
+    :attr beyond_budget: per row, whether it was planned beyond the node
+        budget (it has no admissible route within it); ``None`` for a plan
+        made without that information.
     """
 
     route: np.ndarray
     node_counts: np.ndarray
     growth: np.ndarray
     cost: np.ndarray
+    beyond_budget: np.ndarray | None = None
 
 
 @dataclass
@@ -441,6 +524,7 @@ def make_route_setup(
         threshold_uncapped=1.0, threshold=1.0,
         row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
         quadrature_tolerance=config.quadrature_tolerance,
+        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
     )
     mid = int(np.argmin(np.abs(nodes)))
     center_target = nodes[[mid, mid, mid]][None, :]
@@ -469,6 +553,7 @@ def make_route_setup(
         threshold_uncapped=uncapped, threshold=tau,
         row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
         quadrature_tolerance=config.quadrature_tolerance,
+        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
     )
 
 
@@ -505,9 +590,83 @@ def plan_routes(
 ) -> RoutePlan:
     """Choose a route for every target of *xi* (shape ``(T, 3)``, reference).
 
-    :raises IdentityRouteError: if some row has no admissible route.
+    Every row is planned within the setup's node caps (the budget); the rows
+    with no admissible route there are planned again with the caps raised to
+    the setup's limits (:meth:`RouteSetup.widened`) and marked in
+    :attr:`RoutePlan.beyond_budget`.  Rows are planned independently, so a
+    row's route does not depend on the other targets of *xi*.
+
+    :raises IdentityRouteError: if some row has no admissible route within
+        the limits; the message names the first such target, its node counts
+        and the limits.
     """
     x = np.asarray(xi, dtype=np.float64)
+    plan = _plan_within(x, setup, region)
+    refused = ~np.isfinite(plan.cost).any(axis=1)
+    beyond = np.zeros(x.shape[0], dtype=bool)
+    wide = setup.widened()
+    if np.any(refused) and (wide.row_node_cap > setup.row_node_cap
+                            or wide.face_node_cap > setup.face_node_cap):
+        idx = np.flatnonzero(refused)
+        second = _plan_within(x[idx], wide, region)
+        plan.route[idx] = second.route
+        plan.cost[idx] = second.cost
+        beyond[idx] = np.isfinite(second.cost).any(axis=1)
+        refused[idx] = ~beyond[idx]
+    if np.any(refused):
+        raise IdentityRouteError(_refusal_message(x, plan, refused, setup, region))
+    return replace(plan, beyond_budget=beyond)
+
+
+def _slab_face_need(
+    x: np.ndarray, k: int, m: int, setup: RouteSetup
+) -> float:
+    """Most semi-analytic face nodes a slice of slab *k* of the row *x* needs."""
+    h, e0, e1 = _slab_slices(x[None, :], k, m)
+    rec = _slab_face_growth(h, e0, e1, setup.q_order) <= setup.threshold
+    _, m_face = _semianalytic_choice(h, e0, e1, setup.q_order,
+                                     setup.quadrature_tolerance)
+    need = m_face[~rec]
+    return float(need.max()) if need.size else 0.0
+
+
+def _refusal_message(
+    x: np.ndarray,
+    plan: RoutePlan,
+    refused: np.ndarray,
+    setup: RouteSetup,
+    region: SourceRegion,
+) -> str:
+    """What a refused row needs: its target, node counts and the limits."""
+    n = setup.q_order
+    i = int(np.flatnonzero(refused)[0])
+    counts = plan.node_counts[i]
+    wide = setup.widened()
+    needs = []
+    for k in range(3):
+        if np.isfinite(counts[k]) and counts[k] <= wide.row_node_cap:
+            face = _slab_face_need(x[i], k, int(counts[k]), wide)
+            needs.append(f"slab {k}: faces of {face:g} nodes")
+    slabs = ""
+    if needs:
+        slabs = f"; the slabs within the row limit need {', '.join(needs)}"
+    return (
+        f"{int(refused.sum())} of {x.shape[0]} rows have no admissible route "
+        f"at q = {n}; first: target {x[i].tolist()} (reference frame), "
+        f"identity growth {plan.growth[i]:.3g} > threshold {setup.threshold:.3g}, "
+        f"Gauss node counts {counts.tolist()} against the row node limit "
+        f"{wide.row_node_cap} (face node limit {wide.face_node_cap}){slabs}; "
+        f"{_RAISE_HINT}"
+    )
+
+
+def _plan_within(
+    x: np.ndarray, setup: RouteSetup, region: SourceRegion
+) -> RoutePlan:
+    """The cheapest route of every row within the setup's node caps.
+
+    A row with no admissible route has an infinite cost in every column.
+    """
     n = setup.q_order
     tau = setup.threshold
     tol = setup.quadrature_tolerance
@@ -565,18 +724,6 @@ def plan_routes(
         if not dropped:
             break
         route = np.argmin(cost, axis=1)
-
-    refused = ~np.isfinite(cost).any(axis=1)
-    if np.any(refused):
-        i = int(np.flatnonzero(refused)[0])
-        raise IdentityRouteError(
-            f"{int(refused.sum())} of {n_rows} rows have no admissible route at "
-            f"q = {n}; first: target {x[i].tolist()} (reference frame), "
-            f"identity growth {growth[i]:.3g} > threshold {tau:.3g}, Gauss "
-            f"node counts {counts[i].tolist()} against the row cap {cap} "
-            f"(face cap {setup.face_node_cap}); raise row_node_cap or "
-            "face_node_cap in IdentityBuildConfig"
-        )
     return RoutePlan(route=route.astype(np.int8), node_counts=counts,
                      growth=growth, cost=cost)
 
@@ -618,13 +765,16 @@ def _solve_faces(
         return out
     axis, m = _semianalytic_choice(h[semi], e0[semi], e1[semi], n,
                                    setup.quadrature_tolerance)
-    if np.any(~(m <= setup.face_node_cap)):
-        j = int(np.flatnonzero(~(m <= setup.face_node_cap))[0])
+    # the planner keeps every face of a row within its tier's cap, and the
+    # faces of rows within the budget within the budget
+    limit = setup.face_limit()
+    if np.any(~(m <= limit)):
+        j = int(np.flatnonzero(~(m <= limit))[0])
         raise IdentityRouteError(
             f"a semi-analytic face at q = {n} needs {m[j]:g} Gauss nodes, over "
-            f"the face cap {setup.face_node_cap} (height {h[semi][j]:.6g}, "
-            f"in-face target ({e0[semi][j]:.6g}, {e1[semi][j]:.6g})); raise "
-            "face_node_cap in IdentityBuildConfig"
+            f"the face cap {limit} (height {h[semi][j]:.6g}, "
+            f"in-face target ({e0[semi][j]:.6g}, {e1[semi][j]:.6g})); "
+            f"{_RAISE_HINT}"
         )
     counters.faces_semianalytic += int(semi.size)
     counters.max_face_nodes = max(counters.max_face_nodes, int(m.max()))
@@ -755,7 +905,14 @@ def _rows_tensor(
     channel: HomogeneousChannel,
     counters: _Counters,
 ) -> np.ndarray:
-    """Route T with per-axis counts *counts*: rows ``(q, q, q, T)``, cardinal."""
+    """Route T with per-axis counts *counts*: rows ``(q, q, q, T)``, cardinal.
+
+    Counts within the row budget are summed in one block; a row beyond it
+    one block of axis-0 nodes at a time, so that its kernel values never
+    take more than a few million numbers per row.
+    """
+    if max(counts) > setup.row_node_cap:
+        return _rows_tensor_blocked(xi, counts, setup, channel, counters)
     nodes = [gauss_rule(m)[0] for m in counts]
     weights = [_cardinal_weights(setup, m) for m in counts]
     d0 = (nodes[0][None, :] - xi[:, 0:1]) ** 2
@@ -773,6 +930,42 @@ def _rows_tensor(
     rows = np.einsum("tijk,ck->tijc", kern, weights[2])
     rows = np.einsum("tijc,bj->tibc", rows, weights[1])
     rows = np.einsum("tibc,ai->abct", rows, weights[0])
+    counters.max_row_nodes = max(counters.max_row_nodes, *counts)
+    return channel.scale * rows
+
+
+def _rows_tensor_blocked(
+    xi: np.ndarray,
+    counts: tuple[int, int, int],
+    setup: RouteSetup,
+    channel: HomogeneousChannel,
+    counters: _Counters,
+) -> np.ndarray:
+    """Route T summed over blocks of axis-0 nodes: rows ``(q, q, q, T)``."""
+    nodes = [gauss_rule(m)[0] for m in counts]
+    weights = [_cardinal_weights(setup, m) for m in counts]
+    n = setup.q_order
+    axis = setup.target_derivative
+    d1 = (nodes[1][None, :] - xi[:, 1:2]) ** 2
+    d2 = (nodes[2][None, :] - xi[:, 2:3]) ** 2
+    rows = np.zeros((n, n, n, xi.shape[0]))
+    block = max(1, 4_000_000 // (counts[1] * counts[2]))
+    for start in range(0, counts[0], block):
+        sl = slice(start, min(counts[0], start + block))
+        u0 = nodes[0][sl]
+        d0 = (u0[None, :] - xi[:, 0:1]) ** 2
+        r2 = d0[:, :, None, None] + d1[:, None, :, None] + d2[:, None, None, :]
+        if axis is None:
+            kern = channel.kernel(r2)
+        else:
+            shape = [xi.shape[0], 1, 1, 1]
+            shape[1 + axis] = r2.shape[1 + axis]
+            axis_nodes = u0 if axis == 0 else nodes[axis]
+            offset = (axis_nodes[None, :] - xi[:, axis:axis + 1]).reshape(shape)
+            kern = tensor_gradient_kernel(channel, r2, offset)
+        part = np.einsum("tijk,ck->tijc", kern, weights[2])
+        part = np.einsum("tijc,bj->tibc", part, weights[1])
+        rows += np.einsum("tibc,ai->abct", part, weights[0][:, sl])
     counters.max_row_nodes = max(counters.max_row_nodes, *counts)
     return channel.scale * rows
 

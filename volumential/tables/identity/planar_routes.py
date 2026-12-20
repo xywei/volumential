@@ -25,8 +25,10 @@ There are no faces to plan in 2D: every edge has a closed form, so route
 ``S2`` never occurs.  A Gauss axis needs ``m_k`` nodes, from the Bernstein
 ellipse through the integrand's nearest complex singularity; ``S_k`` is
 admissible when ``m_k`` is at most the row node cap and ``T`` when both are.
-Among the admissible routes the one with the least counted cost is taken; a
-row with none is refused with
+Among the admissible routes the one with the least counted cost is taken.
+As in 3D the cap is a budget: a row with no admissible route within it is
+planned again with up to the setup's row node limit, and a row with none
+even then is refused with
 :class:`~volumential.tables.identity.routes.IdentityRouteError`.
 
 The threshold is ``tau = min(cap, max(1, eps / (u A^2 kappa)))``, as in 3D
@@ -61,6 +63,7 @@ from volumential.tables.identity.log_channel import LogDistanceChannel, PlanarCh
 from volumential.tables.identity.region import SourceRegion
 from volumential.tables.identity.routes import (
     _FAR_CORNER,
+    _RAISE_HINT,
     _UNIT_ROUNDOFF,
     _W_ELEM,
     ROUTE_NAMES,
@@ -184,6 +187,7 @@ def make_planar_route_setup(
         threshold_uncapped=1.0, threshold=1.0,
         row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
         quadrature_tolerance=config.quadrature_tolerance,
+        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
     )
     mid = int(np.argmin(np.abs(nodes)))
     center_target = nodes[[mid, mid]][None, :]
@@ -223,6 +227,7 @@ def make_planar_route_setup(
         threshold_uncapped=uncapped, threshold=tau,
         row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
         quadrature_tolerance=config.quadrature_tolerance,
+        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
     )
 
 
@@ -230,16 +235,46 @@ def plan_planar_routes(xi: np.ndarray, setup: RouteSetup) -> RoutePlan:
     """Choose a route for every target of *xi* (shape ``(T, 2)``, reference).
 
     The plan has the 3D layout: five route columns, the ``S2`` column always
-    inadmissible.
+    inadmissible.  Rows with no admissible route within the setup's row node
+    cap are planned again with its row node limit and marked in
+    :attr:`~volumential.tables.identity.routes.RoutePlan.beyond_budget`.
 
-    :raises IdentityRouteError: if some row has no admissible route.
+    :raises IdentityRouteError: if some row has no admissible route within
+        the limit.
     """
     x = np.asarray(xi, dtype=np.float64)
     if x.ndim != 2 or x.shape[1] != 2:
         raise ValueError(f"expected targets of shape (T, 2), got {x.shape}")
     n = setup.q_order
+    cost = _planar_costs(x, setup, setup.row_node_cap)
+    refused = ~np.isfinite(cost).any(axis=1)
+    beyond = np.zeros(x.shape[0], dtype=bool)
+    limit = setup.row_limit()
+    if np.any(refused) and limit > setup.row_node_cap:
+        idx = np.flatnonzero(refused)
+        cost[idx] = _planar_costs(x[idx], setup, limit)
+        beyond[idx] = np.isfinite(cost[idx]).any(axis=1)
+        refused[idx] = ~beyond[idx]
+    growth = np.prod(legendre_growth(np.abs(x), n), axis=1)
+    counts = _strip_node_counts(x, n, setup.quadrature_tolerance)
+    if np.any(refused):
+        i = int(np.flatnonzero(refused)[0])
+        raise IdentityRouteError(
+            f"{int(refused.sum())} of {x.shape[0]} rows have no admissible "
+            f"route at q = {n}; first: target {x[i].tolist()} (reference "
+            f"frame), identity growth {growth[i]:.3g} > threshold "
+            f"{setup.threshold:.3g}, Gauss node counts {counts[i].tolist()} "
+            f"against the row node limit {limit}; {_RAISE_HINT}"
+        )
+    route = np.argmin(cost, axis=1)
+    return RoutePlan(route=route.astype(np.int8), node_counts=counts,
+                     growth=growth, cost=cost, beyond_budget=beyond)
+
+
+def _planar_costs(x: np.ndarray, setup: RouteSetup, cap: int) -> np.ndarray:
+    """Counted cost per row and route with the row node cap *cap*."""
+    n = setup.q_order
     tau = setup.threshold
-    cap = setup.row_node_cap
     n_rows = x.shape[0]
     growth = np.prod(legendre_growth(np.abs(x), n), axis=1)
     counts = _strip_node_counts(x, n, setup.quadrature_tolerance)
@@ -250,19 +285,7 @@ def plan_planar_routes(xi: np.ndarray, setup: RouteSetup) -> RoutePlan:
         cost[:, code] = np.where(mk <= cap, _cost_strip(n, mk), np.inf)
     cost[:, _T] = np.where(np.all(counts <= cap, axis=1),
                            _cost_tensor(n, counts[:, 0], counts[:, 1]), np.inf)
-    refused = ~np.isfinite(cost).any(axis=1)
-    if np.any(refused):
-        i = int(np.flatnonzero(refused)[0])
-        raise IdentityRouteError(
-            f"{int(refused.sum())} of {n_rows} rows have no admissible route at "
-            f"q = {n}; first: target {x[i].tolist()} (reference frame), "
-            f"identity growth {growth[i]:.3g} > threshold {tau:.3g}, Gauss "
-            f"node counts {counts[i].tolist()} against the row cap {cap}; "
-            "raise row_node_cap in IdentityBuildConfig"
-        )
-    route = np.argmin(cost, axis=1)
-    return RoutePlan(route=route.astype(np.int8), node_counts=counts,
-                     growth=growth, cost=cost)
+    return cost
 
 
 # }}}

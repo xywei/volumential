@@ -162,6 +162,11 @@ class IdentityBuildCertificate:
     :attr dim: the spatial dimension of the table.
     :attr kernel_type: the table's kernel name, as in
         :data:`SUPPORTED_IDENTITY_KERNELS`.
+    :attr rows_beyond_budget: rows planned beyond the node budget, because
+        they have no admissible route within it (see
+        :class:`~volumential.tables.identity.routes.IdentityBuildConfig`).
+        Not part of the provenance, whose ``max_row_nodes`` and
+        ``max_face_nodes`` show such a build.
     """
 
     q_order: int
@@ -184,6 +189,7 @@ class IdentityBuildCertificate:
     seconds: Mapping[str, float] = field(default_factory=dict)
     dim: int = 3
     kernel_type: str = "Laplace"
+    rows_beyond_budget: int = 0
 
     def as_provenance(self) -> dict[str, Any]:
         """Scalar summary for ``register_external_table(provenance=...)``.
@@ -638,6 +644,8 @@ def build_identity_table(
         },
         dim=dim,
         kernel_type=kernel_type,
+        rows_beyond_budget=(0 if plan.beyond_budget is None
+                            else int(np.sum(plan.beyond_budget))),
     )
     for key, val in certificate.as_provenance().items():
         setattr(table, f"provenance_{key}", val)
