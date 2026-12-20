@@ -10,19 +10,19 @@ it on an OpenCL device for a block of cases and a window of their (source
 mode, target point) pairs at a time, so memory is bounded by the block, not
 by the table:
 
-- :func:`orbit_axis_codes_kernel`: per entry and output axis, the oriented
+- ``orbit_axis_codes_kernel``: per entry and output axis, the oriented
   code ``s q + t`` (the source axis's digits, reflected or folded to the
   smaller orientation), its slot among the axes of its group, and whether the
   axis contributes a reflection to the sign;
-- :func:`orbit_fold_product_kernel`: the closed form of a product group
+- ``orbit_fold_product_kernel``: the closed form of a product group
   (place the codes by slot), its sign, and the representative's compact rank
   (lexicographic multiset ranks of the groups in mixed radix);
-- :func:`orbit_fold_coset_kernel`: any other closed group, by the smallest
+- ``orbit_fold_coset_kernel``: any other closed group, by the smallest
   image over the elements that reach the canonical case, first in visiting
   order;
-- :func:`orbit_rank_to_position_kernel`: compact rank to the position of the
+- ``orbit_rank_to_position_kernel``: compact rank to the position of the
   representative among the stored ids;
-- :func:`orbit_unfold_kernel`: the gather ``out[e] = sign(e) values[pos(e)]``.
+- ``orbit_unfold_kernel``: the gather ``out[e] = sign(e) values[pos(e)]``.
 
 Every array index is a loop variable or an entry of an index array whose type
 bounds it, so the bounds and single-writer obligations of each kernel are
@@ -389,7 +389,7 @@ def orbit_unfold_kernel(
 def orbit_axis_codes_schedule(
     transform_kind: str = "cpu", wg_size: int = 64
 ) -> Schedule:
-    """Checked OpenCL schedule of :func:`orbit_axis_codes_kernel`."""
+    """Checked OpenCL schedule of ``orbit_axis_codes_kernel``."""
     k = orbit_axis_codes_kernel
     return parallel_2d(k, k.c, k.p, transform_kind, wg_size, allow_auto=False)
 
@@ -398,7 +398,7 @@ def orbit_axis_codes_schedule(
 def orbit_fold_product_schedule(
     transform_kind: str = "cpu", wg_size: int = 64
 ) -> Schedule:
-    """Checked OpenCL schedule of :func:`orbit_fold_product_kernel`."""
+    """Checked OpenCL schedule of ``orbit_fold_product_kernel``."""
     k = orbit_fold_product_kernel
     return parallel_2d(k, k.c, k.p, transform_kind, wg_size, allow_auto=False)
 
@@ -407,7 +407,7 @@ def orbit_fold_product_schedule(
 def orbit_fold_coset_schedule(
     transform_kind: str = "cpu", wg_size: int = 64
 ) -> Schedule:
-    """Checked OpenCL schedule of :func:`orbit_fold_coset_kernel`."""
+    """Checked OpenCL schedule of ``orbit_fold_coset_kernel``."""
     k = orbit_fold_coset_kernel
     return parallel_2d(k, k.c, k.p, transform_kind, wg_size, allow_auto=False)
 
@@ -416,7 +416,7 @@ def orbit_fold_coset_schedule(
 def orbit_rank_to_position_schedule(
     transform_kind: str = "cpu", wg_size: int = 128
 ) -> Schedule:
-    """Checked OpenCL schedule of :func:`orbit_rank_to_position_kernel`."""
+    """Checked OpenCL schedule of ``orbit_rank_to_position_kernel``."""
     k = orbit_rank_to_position_kernel
     return parallel_1d(k, k.e, transform_kind, wg_size, allow_auto=False)
 
@@ -425,7 +425,7 @@ def orbit_rank_to_position_schedule(
 def orbit_unfold_schedule(
     transform_kind: str = "cpu", wg_size: int = 128
 ) -> Schedule:
-    """Checked OpenCL schedule of :func:`orbit_unfold_kernel`."""
+    """Checked OpenCL schedule of ``orbit_unfold_kernel``."""
     k = orbit_unfold_kernel
     return parallel_1d(k, k.e, transform_kind, wg_size, allow_auto=False)
 

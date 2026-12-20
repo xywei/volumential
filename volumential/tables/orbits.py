@@ -1220,8 +1220,8 @@ class OrbitStructure:
     character ``chi(g)`` (``+1`` or ``-1``).  The stored representative of
     an entry is the image with the smallest case id and, among the elements
     that reach that case, the smallest pair id; its sign is the character
-    of the first such element in the enumeration order of
-    :meth:`~volumential.tables.table.NearFieldInteractionTable._get_orbit_canonical_info`
+    of the first such element in the enumeration order of the generic
+    canonicalization, ``NearFieldInteractionTable._get_orbit_canonical_info``
     (the identity first on an entry that is its own representative).
 
     Two engines evaluate that map without any array over the whole table.
@@ -1258,13 +1258,13 @@ class OrbitStructure:
     #: order the generic canonicalization visits them (the identity first on a
     #: canonical case).
     coset_transforms: np.ndarray
-    #: Product engine: the input axis that feeds each output axis, per case.
+    #: The input axis that feeds each output axis, per case (product engine).
     case_source_axis: np.ndarray
-    #: Product engine: ``+1`` keep, ``-1`` reflect, ``0`` fold each output axis.
+    #: ``+1`` keep, ``-1`` reflect, ``0`` fold each output axis (product engine).
     case_orientation: np.ndarray
-    #: Product engine: the group label of each output axis (axes sorted together).
+    #: The group label of each output axis, axes sorted together (product engine).
     case_group: np.ndarray
-    #: Product engine: per case and axis, the sign factor of an odd axis whose
+    #: Per case and axis (product engine), the sign factor of an odd axis whose
     #: case component is nonzero, ``0`` for an odd axis whose sign depends on
     #: the digits, ``+1`` for an even axis.
     case_axis_tau: np.ndarray
