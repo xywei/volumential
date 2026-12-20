@@ -67,7 +67,9 @@ four seeded ones). The references come from the integrators of the
 repository's reference generators (`test/reference_data/`), in 80-bit
 extended precision, each at two resolutions that agree within
 $3\times10^{-18}$ of the table scale. They are not stored in the repository, except
-those of the extended reference file below.
+those of the extended reference file below. The selection is a sample, not
+a bound over whole tables: it takes the hardest rows by their route
+statistics, and a row elsewhere can be worse (see below).
 
 The worst row over the table scale, per order, from the hardest rows of
 each order (for the 2D and 3D gradients, the worst of the components):
@@ -96,8 +98,19 @@ each order (for the 2D and 3D gradients, the worst of the components):
 | 32 | | | | 1.5e-14 | 5.8e-14 | 1.3e-14 |
 
 Every 3D gradient order from 21 to 24 had its worst row on an S0 or S1 slab
-row next to the box, and every 3D and 2D potential and biharmonic order is
-within $2.7\times10^{-13}$ of the table scale.
+row next to the box. Every 3D and 2D potential and biharmonic order is
+within the bar of $10^{-12}$ of the table scale on the rows measured, but
+the selection above can miss the worst row by a factor of a few: a second,
+independent check with its own extended-precision references, on a wider
+selection that adds the identity (V) rows whose growth is next to the
+threshold and the targets nearest the box in every case, found
+$3.5\times10^{-13}$ for the 3D `Laplace` table at order 20 (on a V row next
+to the threshold, against $9.4\times10^{-14}$ in the table above),
+$1.3\times10^{-13}$ for it at order 16, and $1.1\times10^{-13}$ for the 2D
+`Laplace-Dx` table at order 32 (against $5.8\times10^{-14}$). For the 3D
+gradients the same check found $2.7\times10^{-12}$ at order 14 over the six
+targets nearest the box in every case, as above, and $5.5\times10^{-12}$ at
+order 15.
 
 The bars are those of the test suites: $5\times10^{-12}$ of the table scale
 for the 3D gradients and $10^{-12}$ for the other tables. Orders up to 12
@@ -115,6 +128,7 @@ capped at 1. Its two resolutions agree within $2.5\times10^{-18}$ of each
 component's scale. The full-accuracy tests compare the rows at orders 13
 and 14 with it, and the default tests the rows next to the corner.
 
+(identity-attained-order-limits)=
 ## Which limit binds
 
 **The 3D gradients above order 14: the derivative route's rounding.** At
@@ -187,13 +201,22 @@ No row of these tables needed more nodes than the budget. The order-8
 gradient table took the same time as in {doc}`identity-laplace3d-gradient`
 on the same host class (5.6 s and 4.2 s there), where Duffy quadrature at
 its default orders took 466 s for the first call and 463 s for the second.
-Measured here on the same host class and thread count, a first call of the
-identity and of Duffy at its default orders 20/61 took 0.084 s against
-4.1 s for `Laplace-Dx` at order 2, 0.23 s against 8.3 s at order 3 (65.7 s
-with Duffy at 48/151, the settings it needs to agree with the identity to
-$10^{-12}$) and 0.54 s against 23.0 s at order 4; for `Laplace` at order 3,
-0.11 s against 5.4 s (39.6 s at 48/151). Over the Duffy table's largest
-stored entry the two agree within $9.6\times10^{-13}$ (`Laplace-Dx`) and
+Measured here on the same host class and thread count, in one process
+that built, in turn, `Laplace-Dx` at order 2, at order 3, `Laplace` at
+order 3 and `Laplace-Dx` at order 4, each by Duffy quadrature first and then
+by the identity, a first call of the identity and of Duffy at its default
+orders 20/61 took 0.23 s against 8.3 s for `Laplace-Dx` at order 3
+(65.7 s with Duffy at 48/151, the settings it needs to agree with the
+identity to $10^{-12}$) and 0.54 s against 23.0 s at order 4; for
+`Laplace` at order 3, 0.11 s against 5.4 s (39.6 s at 48/151). The first
+Duffy build of a process also generates and compiles its OpenCL kernels.
+At orders 3 and 4 that is a small part of a call: repeated in a second
+check, a second Duffy call took 7.2 s and 21.8 s for `Laplace-Dx` at
+orders 3 and 4, and 4.4 s for `Laplace` at order 3. At order 2, the first build of the
+process, it is most of it: for `Laplace-Dx` there the identity took
+0.084 s against 4.1 s for Duffy's first call, and Duffy's second call took
+1.7 s. The identity builder is host code without OpenCL. Over the Duffy
+table's largest stored entry the two agree within $9.6\times10^{-13}$ (`Laplace-Dx`) and
 $8.2\times10^{-13}$ (`Laplace`) at order 3 with Duffy at 48/151, on every
 stored entry, and at order 2 within $9.1\times10^{-11}$ on every entry of
 the full table read through the symmetry reconstruction, which is Duffy's
@@ -238,8 +261,9 @@ at 2,048 and 0.35 at 8,192, against 40-digit rules. Up to 512 nodes the
 builder keeps `leggauss` and its bits; every row within the budget, at every
 order measured, uses fewer. Above 512 it computes the rule by Newton's
 method on the three-term recurrence with the last step and the weights in
-double-double arithmetic: nodes within 0.5 and weights within 3.1 units in
-the last place at every count measured from 8 to 4,096, at 0.42 s for 513
+double-double arithmetic: nodes within 0.5 and weights within 4 units in
+the last place at every count measured from 8 to 4,096 (the largest
+measured, 3.6, at 600 nodes), at 0.42 s for 513
 nodes, 1.7 s for 2,048 and 4.2 s for 4,096, once per count and process.
 
 ## Provenance
@@ -261,7 +285,10 @@ and the comparison with Duffy on one host of the Haswell Xeon CPU class
 threads and its memory at 8 GiB. Both hosts were shared with other work, so
 the times are of a loaded host. The Duffy builds ran on the PoCL CPU device,
 selected explicitly with no GPU visible to the process. Python was 3.12.10
-and NumPy 2.4.3. The library code measured is that of this release, up to
-the change of the default ceiling (from 4,096 to 2,048) and of the gradients'
-order limit, which change no row: no row measured needs more than 329
-nodes, and the order limit only refuses.
+and NumPy 2.4.3. The library code measured is that of this release, with
+the measurements run at a ceiling of 4,096 nodes and the gradients' order
+limit lifted; neither changes a row, as no row measured needs more than 329
+nodes and the order limit only refuses. A second, independent check of the
+accuracy, of the agreement with Duffy and of the cost of a second Duffy call
+ran later on the code of this change, on hosts of the same two classes under the
+same caps.
