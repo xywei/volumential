@@ -11,6 +11,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from itertools import permutations, product
 from typing import Any, NamedTuple
 
@@ -1193,5 +1194,687 @@ def _build_fast_scalar_arithmetic_orbit_reconstruction(table):
         "unused_layout_entry_count": 0,
         "sign_convention_conflict_count": 0,
     }
+
+
+# {{{ Signed arithmetic orbits
+
+
+#: Entries processed at once by the chunked fold and unfold.
+ORBIT_CHUNK_ENTRIES = 1 << 20
+
+
+@dataclass(frozen=True)
+class OrbitStructure:
+    """The symmetry group of a table's entries, reduced to per-case data.
+
+    A group element ``g = (sigma, pi)`` reflects input axis ``j`` when
+    ``sigma[j] = -1`` and moves input axis ``pi[i]`` to output axis ``i``:
+    a mode digit becomes ``(g a)[i] = phi(sigma[pi[i]], a[pi[i]])`` with
+    ``phi(-1, x) = q - 1 - x``, and a case vector ``(g c)[i] = sigma[pi[i]]
+    c[pi[i]]``.  The same element acts on the source mode and the target
+    point of an entry, and the table value changes by the kernel's
+    character ``chi(g)`` (``+1`` or ``-1``).  The stored representative of
+    an entry is the image with the smallest case id and, among the elements
+    that reach that case, the smallest pair id; its sign is the character
+    of the first such element in the enumeration order of
+    :meth:`~volumential.tables.table.NearFieldInteractionTable._get_orbit_canonical_info`
+    (the identity first on an entry that is its own representative).
+
+    Two engines evaluate that map without any array over the whole table.
+    The ``"product"`` engine serves groups that are a product of all
+    reflections with the permutations fixing a set of axes, with a
+    character that is a product of reflections: there the representative
+    is a closed form (fold the reflection-symmetric axes to their smaller
+    orientation, sort the per-axis codes within groups of equal case
+    value) and so is its sign.  The ``"coset"`` engine serves every other
+    closed group by visiting, per case, the few elements that reach the
+    canonical case.  Build one with :func:`build_orbit_structure`.
+    """
+
+    #: Spatial dimension, 2 or 3.
+    dim: int
+    #: Gauss-Legendre nodes per axis.
+    q_order: int
+    #: Number of List 1 cases.
+    n_cases: int
+    #: ``"product"`` or ``"coset"``.
+    engine: str
+    #: Canonical case id of every case, shape ``(n_cases,)``.
+    case_min: np.ndarray
+    #: Reflections of every group element by input axis, shape ``(n_g + 1, dim)``;
+    #: the last row is the identity.
+    transform_signs: np.ndarray
+    #: Permutation of every group element, shape ``(n_g + 1, dim)``.
+    transform_perms: np.ndarray
+    #: Character of every group element, shape ``(n_g + 1,)``.
+    transform_characters: np.ndarray
+    #: Offsets of each case's visiting list in :attr:`coset_transforms`.
+    coset_offsets: np.ndarray
+    #: Per case, the elements that map the case to its canonical case, in the
+    #: order the generic canonicalization visits them (the identity first on a
+    #: canonical case).
+    coset_transforms: np.ndarray
+    #: Product engine: the input axis that feeds each output axis, per case.
+    case_source_axis: np.ndarray
+    #: Product engine: ``+1`` keep, ``-1`` reflect, ``0`` fold each output axis.
+    case_orientation: np.ndarray
+    #: Product engine: the group label of each output axis (axes sorted together).
+    case_group: np.ndarray
+    #: Product engine: per case and axis, the sign factor of an odd axis whose
+    #: case component is nonzero, ``0`` for an odd axis whose sign depends on
+    #: the digits, ``+1`` for an even axis.
+    case_axis_tau: np.ndarray
+
+    @property
+    def n_q_points(self) -> int:
+        """Modes (and target points) per box, ``q_order**dim``."""
+        return int(self.q_order) ** int(self.dim)
+
+    @property
+    def n_pairs(self) -> int:
+        """(source mode, target point) pairs per case."""
+        return self.n_q_points**2
+
+
+def _transform_maps_are_closed(
+    mode_maps: np.ndarray, case_maps: np.ndarray
+) -> bool:
+    """Whether the transforms are closed under composition as maps.
+
+    The same test as the generic canonicalization, which decides there
+    whether the representatives are the fixed points of canonical cases.
+    """
+    signatures = {
+        (
+            np.asarray(m, dtype=np.int32).tobytes(),
+            np.asarray(c, dtype=np.int32).tobytes(),
+        )
+        for m, c in zip(mode_maps, case_maps, strict=True)
+    }
+    return all(
+        (
+            np.asarray(m1, dtype=np.int32)[m2].tobytes(),
+            np.asarray(c1, dtype=np.int32)[c2].tobytes(),
+        )
+        in signatures
+        for m1, c1 in zip(mode_maps, case_maps, strict=True)
+        for m2, c2 in zip(mode_maps, case_maps, strict=True)
+    )
+
+
+def _product_group_axes(
+    signs: np.ndarray, perms: np.ndarray, characters: np.ndarray
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """The fixed axes and odd axes of a product-type group, else ``None``.
+
+    The group must be every reflection combined with every permutation that
+    fixes the axes ``F`` all its elements fix, and its character the product
+    of the reflections of a set ``O`` within ``F``.
+    """
+    n_g, dim = signs.shape
+    fixed = np.all(perms == np.arange(dim)[None, :], axis=0)
+    free = [ax for ax in range(dim) if not fixed[ax]]
+    expected = set()
+    for sign_tuple in product((-1, 1), repeat=dim):
+        for perm_free in permutations(free):
+            perm = list(range(dim))
+            for ax, img in zip(free, perm_free, strict=True):
+                perm[ax] = img
+            expected.add((sign_tuple, tuple(perm)))
+    actual = {
+        (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g]))
+        for g in range(n_g)
+    }
+    if actual != expected or len(actual) != n_g:
+        return None
+
+    identity_perm = tuple(range(dim))
+    char_of = {
+        (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g])): int(
+            characters[g]
+        )
+        for g in range(n_g)
+    }
+    odd = np.zeros(dim, dtype=bool)
+    for ax in range(dim):
+        flip = tuple(-1 if b == ax else 1 for b in range(dim))
+        odd[ax] = char_of[(flip, identity_perm)] < 0
+    if np.any(odd & ~fixed):
+        return None
+    for g in range(n_g):
+        expected_char = int(np.prod(np.where(odd, signs[g], 1)))
+        if expected_char != int(characters[g]):
+            return None
+    return fixed, odd
+
+
+def build_orbit_structure(table: Any) -> OrbitStructure | None:
+    """Reduce *table*'s entry symmetry group to per-case data.
+
+    The group is the one the generic canonicalization uses, from
+    ``table._get_orbit_reconstruction_maps()``: its size is at most
+    ``2**dim dim!`` and the data kept here is per case, so building it
+    costs nothing near the table's size.
+
+    :returns: an :class:`OrbitStructure`, or ``None`` when the table is not
+        2D or 3D, or when its transforms are not closed under composition
+        (a nearly symmetric direction can admit such a set); the generic
+        canonicalization serves those tables.
+    :raises RuntimeError: if the transforms are inconsistent with a group
+        action (an element missing its inverse's character, say), which
+        would make any closed form wrong.
+    """
+    dim = int(table.dim)
+    if dim not in (2, 3):
+        return None
+    q = int(table.quad_order)
+    n_cases = int(table.n_cases)
+    rmaps = table._get_orbit_reconstruction_maps()
+    mode_maps = np.asarray(rmaps["transform_qpoint_map"], dtype=np.int32)
+    case_maps = np.asarray(rmaps["transform_case_map"], dtype=np.int64)
+    characters = np.asarray(rmaps["transform_signs"], dtype=np.int8)
+    signatures = rmaps["transform_signatures"]
+    n_g = len(signatures)
+    signs = np.array([sig[0] for sig in signatures], dtype=np.int8).reshape(n_g, dim)
+    perms = np.array([sig[1] for sig in signatures], dtype=np.int8).reshape(n_g, dim)
+
+    # The maps must be the ones the signatures induce, or no digit formula
+    # reproduces them.
+    axes = decode_mode_axes_all(table.n_q_points, q, dim)
+    weights = np.array([q ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
+    case_vecs = np.asarray(table.interaction_case_vecs, dtype=np.int64)
+    for g in range(n_g):
+        src = axes[:, perms[g]].astype(np.int64)
+        flip = signs[g][perms[g]] < 0
+        src[:, flip] = q - 1 - src[:, flip]
+        if not np.array_equal(src @ weights, mode_maps[g]):
+            raise RuntimeError("orbit transform mode map disagrees with its signature")
+        images = case_vecs[:, perms[g]] * signs[g][perms[g]][None, :]
+        image_ids = np.array(
+            [table.case_indices[table.case_encode(v.tolist())] for v in images],
+            dtype=np.int64,
+        )
+        if not np.array_equal(image_ids, case_maps[g]):
+            raise RuntimeError("orbit transform case map disagrees with its signature")
+    if not _transform_maps_are_closed(mode_maps, case_maps):
+        return None
+
+    # The character is a homomorphism on a closed set of signatures.
+    index_of = {
+        (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g])): g
+        for g in range(n_g)
+    }
+    signatures_closed = True
+    for g in range(n_g):
+        for h in range(n_g):
+            # (g h)(a)[i] = (g (h a))[i]: input axis perms[h][perms[g][i]].
+            comp_perm = tuple(int(perms[h][perms[g][i]]) for i in range(dim))
+            comp_sign = [0] * dim
+            for i in range(dim):
+                j = int(perms[g][i])
+                comp_sign[int(perms[h][j])] = int(signs[g][j]) * int(
+                    signs[h][int(perms[h][j])]
+                )
+            key = (tuple(comp_sign), comp_perm)
+            k = index_of.get(key)
+            if k is None:
+                signatures_closed = False
+                continue
+            if int(characters[k]) != int(characters[g]) * int(characters[h]):
+                raise RuntimeError("orbit transform characters are not a homomorphism")
+
+    identity_row = n_g
+    all_signs = np.vstack([signs, np.ones((1, dim), dtype=np.int8)])
+    all_perms = np.vstack([perms, np.arange(dim, dtype=np.int8)[None, :]])
+    all_chars = np.concatenate([characters, np.ones(1, dtype=np.int8)])
+
+    case_min = np.empty(n_cases, dtype=np.int64)
+    coset_lists: list[np.ndarray] = []
+    for cid in range(n_cases):
+        images = case_maps[:, cid]
+        c_min = min(cid, int(np.min(images)))
+        case_min[cid] = c_min
+        matching = np.flatnonzero(images == c_min).astype(np.int32)
+        if c_min == cid:
+            matching = np.concatenate(
+                [np.array([identity_row], dtype=np.int32), matching]
+            )
+        coset_lists.append(matching)
+    coset_offsets = np.zeros(n_cases + 1, dtype=np.int64)
+    coset_offsets[1:] = np.cumsum([len(m) for m in coset_lists])
+    coset_transforms = np.concatenate(coset_lists).astype(np.int32)
+
+    source_axis = np.empty((n_cases, dim), dtype=np.int8)
+    orientation = np.empty((n_cases, dim), dtype=np.int8)
+    group = np.empty((n_cases, dim), dtype=np.int8)
+    axis_tau = np.ones((n_cases, dim), dtype=np.int8)
+
+    product_axes = (
+        _product_group_axes(signs, perms, characters) if signatures_closed else None
+    )
+    engine = "coset" if product_axes is None else "product"
+    if product_axes is not None:
+        fixed, odd = product_axes
+        for cid in range(n_cases):
+            g0 = int(coset_lists[cid][0])
+            c = case_vecs[cid]
+            c_canon = case_vecs[int(case_min[cid])]
+            labels: dict[int, int] = {}
+            for i in range(dim):
+                j = int(all_perms[g0][i])
+                source_axis[cid, i] = j
+                orientation[cid, i] = 0 if c[j] == 0 else int(all_signs[g0][j])
+                if fixed[i]:
+                    group[cid, i] = i
+                else:
+                    key = int(c_canon[i])
+                    if key not in labels:
+                        labels[key] = i
+                    group[cid, i] = labels[key]
+            for ax in range(dim):
+                if odd[ax]:
+                    axis_tau[cid, ax] = 0 if c[ax] == 0 else -int(np.sign(c[ax]))
+            # Fixed axes keep their input axis, and a canonical case is
+            # non-positive with equal magnitudes in a group.
+            if not np.all(c_canon <= 0) or np.any(
+                source_axis[cid][fixed] != np.flatnonzero(fixed)
+            ):
+                raise RuntimeError("product orbit structure disagrees with its group")
+    else:
+        source_axis[:] = np.arange(dim, dtype=np.int8)[None, :]
+        orientation[:] = 1
+        group[:] = np.arange(dim, dtype=np.int8)[None, :]
+
+    return OrbitStructure(
+        dim=dim,
+        q_order=q,
+        n_cases=n_cases,
+        engine=engine,
+        case_min=case_min,
+        transform_signs=all_signs,
+        transform_perms=all_perms,
+        transform_characters=all_chars,
+        coset_offsets=coset_offsets,
+        coset_transforms=coset_transforms,
+        case_source_axis=source_axis,
+        case_orientation=orientation,
+        case_group=group,
+        case_axis_tau=axis_tau,
+    )
+
+
+def _digit_weights(structure: OrbitStructure) -> np.ndarray:
+    """``q**(dim - 1 - i)``, the weight of axis ``i`` in a mode id."""
+    q = int(structure.q_order)
+    return np.array(
+        [q ** (structure.dim - 1 - i) for i in range(structure.dim)], dtype=np.int64
+    )
+
+
+def _split_entries(
+    structure: OrbitStructure, entry_ids: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Case ids and per-axis source and target digits of *entry_ids*."""
+    q = np.int64(structure.q_order)
+    n_q = np.int64(structure.n_q_points)
+    n_pairs = np.int64(structure.n_pairs)
+    case = entry_ids // n_pairs
+    pair = entry_ids - case * n_pairs
+    src = pair // n_q
+    tgt = pair - src * n_q
+    weights = _digit_weights(structure)
+    s_dig = (src[:, None] // weights[None, :]) % q
+    t_dig = (tgt[:, None] // weights[None, :]) % q
+    return case, s_dig, t_dig, weights
+
+
+def _fold_product(
+    structure: OrbitStructure, entry_ids: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The product engine's fold of one chunk of entry ids."""
+    q = np.int64(structure.q_order)
+    dim = structure.dim
+    case, s_dig, t_dig, weights = _split_entries(structure, entry_ids)
+    src_axis = structure.case_source_axis[case].astype(np.intp)
+    orient = structure.case_orientation[case]
+    s = np.take_along_axis(s_dig, src_axis, axis=1)
+    t = np.take_along_axis(t_dig, src_axis, axis=1)
+    s_flip = q - 1 - s
+    t_flip = q - 1 - t
+    flip = (orient < 0) | (
+        (orient == 0) & ((s_flip < s) | ((s_flip == s) & (t_flip < t)))
+    )
+    s = np.where(flip, s_flip, s)
+    t = np.where(flip, t_flip, t)
+    code = s * q + t
+    grp = structure.case_group[case]
+    network = ((0, 1),) if dim == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))
+    for i, j in network:
+        swap = (grp[:, i] == grp[:, j]) & (code[:, j] < code[:, i])
+        lo = np.where(swap, code[:, j], code[:, i])
+        hi = np.where(swap, code[:, i], code[:, j])
+        code[:, i] = lo
+        code[:, j] = hi
+    s_new = (code // q) @ weights
+    t_new = (code % q) @ weights
+    n_q = np.int64(structure.n_q_points)
+    rep = structure.case_min[case] * np.int64(structure.n_pairs) + s_new * n_q + t_new
+
+    sign = np.ones(entry_ids.shape[0], dtype=np.int8)
+    tau = structure.case_axis_tau[case]
+    for ax in range(dim):
+        if np.all(tau[:, ax] == 1):
+            continue
+        sa, ta = s_dig[:, ax], t_dig[:, ax]
+        less = (sa < q - 1 - sa) | ((sa == q - 1 - sa) & (ta < q - 1 - ta))
+        factor = np.where(tau[:, ax] == 0, np.where(less, 1, -1), tau[:, ax])
+        sign = (sign * factor).astype(np.int8)
+    sign[rep == entry_ids] = 1
+    return rep, sign
+
+
+def _apply_transform(
+    structure: OrbitStructure,
+    g: int,
+    s_dig: np.ndarray,
+    t_dig: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Pair ids of the images of digit rows under transform *g*."""
+    q = np.int64(structure.q_order)
+    perm = structure.transform_perms[g].astype(np.intp)
+    flip = structure.transform_signs[g][perm] < 0
+    s = s_dig[:, perm]
+    t = t_dig[:, perm]
+    s = np.where(flip[None, :], q - 1 - s, s)
+    t = np.where(flip[None, :], q - 1 - t, t)
+    return (s @ weights) * np.int64(structure.n_q_points) + (t @ weights)
+
+
+def _fold_coset_case(
+    structure: OrbitStructure, cid: int, entry_ids: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The coset engine's fold of entries that all lie in case *cid*."""
+    _, s_dig, t_dig, weights = _split_entries(structure, entry_ids)
+    n_pairs = np.int64(structure.n_pairs)
+    c_min = int(structure.case_min[cid])
+    visit = structure.coset_transforms[
+        structure.coset_offsets[cid]:structure.coset_offsets[cid + 1]
+    ]
+    best = np.full(entry_ids.shape[0], n_pairs, dtype=np.int64)
+    best_sign = np.ones(entry_ids.shape[0], dtype=np.int8)
+    for g in visit.tolist():
+        mapped = _apply_transform(structure, int(g), s_dig, t_dig, weights)
+        better = mapped < best
+        best = np.where(better, mapped, best)
+        best_sign = np.where(
+            better, structure.transform_characters[int(g)], best_sign
+        ).astype(np.int8)
+    return np.int64(c_min) * n_pairs + best, best_sign
+
+
+def canonicalize_entries(
+    structure: OrbitStructure,
+    entry_ids: np.ndarray,
+    *,
+    chunk: int = ORBIT_CHUNK_ENTRIES,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fold full-table entry ids to their representatives and signs.
+
+    The value of entry ``e`` is ``sign[e]`` times the value of entry
+    ``rep[e]``.  The result equals the generic canonicalization's
+    ``canonical_entry_ids`` and ``canonical_scales`` at *entry_ids*, and is
+    computed *chunk* entries at a time, so memory is of the order of the
+    output and one chunk.
+
+    :returns: ``(rep, sign)``, ``int64`` and ``int8`` arrays of the shape of
+        *entry_ids*.
+    """
+    ids = np.asarray(entry_ids, dtype=np.int64)
+    shape = ids.shape
+    ids = ids.ravel()
+    rep = np.empty(ids.size, dtype=np.int64)
+    sign = np.empty(ids.size, dtype=np.int8)
+    step = max(1, int(chunk))
+    n_pairs = np.int64(structure.n_pairs)
+    for start in range(0, ids.size, step):
+        part = ids[start:start + step]
+        if structure.engine == "product":
+            r, sg = _fold_product(structure, part)
+        else:
+            r = np.empty(part.size, dtype=np.int64)
+            sg = np.empty(part.size, dtype=np.int8)
+            case = part // n_pairs
+            for cid in np.unique(case).tolist():
+                sel = np.flatnonzero(case == cid)
+                r[sel], sg[sel] = _fold_coset_case(structure, int(cid), part[sel])
+        rep[start:start + step] = r
+        sign[start:start + step] = sg
+    return rep.reshape(shape), sign.reshape(shape)
+
+
+def _multisets(alphabet: int, size: int) -> np.ndarray:
+    """All sorted ``size``-tuples over ``range(alphabet)``, in lexicographic order."""
+    if size == 0:
+        return np.zeros((1, 0), dtype=np.int64)
+    if size == 1:
+        return np.arange(alphabet, dtype=np.int64)[:, None]
+    if size == 2:
+        i, j = np.triu_indices(alphabet)
+        return np.stack([i, j], axis=1).astype(np.int64)
+    if size == 3:
+        r = np.arange(alphabet)
+        mask = (r[:, None, None] <= r[None, :, None]) & (
+            r[None, :, None] <= r[None, None, :]
+        )
+        return np.stack(np.nonzero(mask), axis=1).astype(np.int64)
+    raise NotImplementedError("orbit multisets support at most three axes")
+
+
+def _case_code_groups(
+    structure: OrbitStructure, cid: int
+) -> list[tuple[list[int], int]]:
+    """The groups of output axes of canonical case *cid*, with their alphabets."""
+    q2 = int(structure.q_order) ** 2
+    groups: dict[int, list[int]] = {}
+    for i in range(structure.dim):
+        groups.setdefault(int(structure.case_group[cid, i]), []).append(i)
+    out = []
+    for label in sorted(groups):
+        axes = groups[label]
+        folded = any(int(structure.case_orientation[cid, i]) == 0 for i in axes)
+        out.append((axes, (q2 + 1) // 2 if folded else q2))
+    return out
+
+
+def _product_case_representatives(structure: OrbitStructure, cid: int) -> np.ndarray:
+    """The sorted representative ids of canonical case *cid* (product engine)."""
+    q = np.int64(structure.q_order)
+    weights = _digit_weights(structure)
+    groups = _case_code_groups(structure, cid)
+    tuples = [_multisets(alphabet, len(axes)) for axes, alphabet in groups]
+    grids = np.meshgrid(*[np.arange(len(t)) for t in tuples], indexing="ij")
+    n = int(np.prod([len(t) for t in tuples]))
+    code = np.empty((n, structure.dim), dtype=np.int64)
+    for (axes, _), tup, grid in zip(groups, tuples, grids, strict=True):
+        picked = tup[grid.ravel()]
+        for k, ax in enumerate(axes):
+            code[:, ax] = picked[:, k]
+    ids = (
+        np.int64(cid) * np.int64(structure.n_pairs)
+        + ((code // q) @ weights) * np.int64(structure.n_q_points)
+        + (code % q) @ weights
+    )
+    ids.sort()
+    return ids
+
+
+def _coset_case_representatives(
+    structure: OrbitStructure, cid: int, chunk: int
+) -> np.ndarray:
+    """The sorted representative ids of canonical case *cid* (coset engine)."""
+    n_pairs = int(structure.n_pairs)
+    base = np.int64(cid) * np.int64(n_pairs)
+    kept: list[np.ndarray] = []
+    for start in range(0, n_pairs, chunk):
+        ids = base + np.arange(start, min(n_pairs, start + chunk), dtype=np.int64)
+        rep, _ = _fold_coset_case(structure, cid, ids)
+        kept.append(ids[rep == ids])
+    return np.concatenate(kept) if kept else np.empty(0, dtype=np.int64)
+
+
+def enumerate_orbit_representatives(
+    structure: OrbitStructure, *, chunk: int = ORBIT_CHUNK_ENTRIES
+) -> np.ndarray:
+    """The full-table ids of the orbit representatives, ascending.
+
+    The same ids, in the same order, as the generic canonicalization's
+    ``entry_ids`` for a closed group.  The product engine lists them in
+    closed form, case by case (multisets of per-axis codes); the coset
+    engine keeps, per canonical case and *chunk* pairs at a time, the
+    entries that are their own representatives.  No array over the whole
+    table is formed: memory is the output (8 bytes per representative) and
+    one case's or one chunk's temporaries.
+    """
+    parts = []
+    step = max(1, int(chunk))
+    for cid in range(int(structure.n_cases)):
+        if int(structure.case_min[cid]) != cid:
+            continue
+        if structure.engine == "product":
+            parts.append(_product_case_representatives(structure, cid))
+        else:
+            parts.append(_coset_case_representatives(structure, cid, step))
+    return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+
+
+def orbit_compact_ranks(structure: OrbitStructure, rep_ids: np.ndarray) -> np.ndarray:
+    """The rank of each representative in the compact order of its orbits.
+
+    Representatives of the product engine are ranked case by case: canonical
+    cases in ascending id, and within a case the mixed radix of the
+    lexicographic ranks of each group's sorted codes (the last group
+    fastest).  The ranks are ``0 .. n - 1`` over the representatives of
+    :func:`enumerate_orbit_representatives`, in a different order than the
+    ids, and the device fold computes them without a search.
+
+    :raises ValueError: for the coset engine, which has no closed-form rank.
+    """
+    if structure.engine != "product":
+        raise ValueError("compact orbit ranks exist only for the product engine")
+    ids = np.asarray(rep_ids, dtype=np.int64)
+    q = np.int64(structure.q_order)
+    case, s_dig, t_dig, _ = _split_entries(structure, ids)
+    code = s_dig * q + t_dig
+    offsets, value_counts = _compact_case_offsets(structure)
+    ranks = offsets[case].copy()
+    for cid in np.unique(case).tolist():
+        sel = np.flatnonzero(case == cid)
+        groups = _case_code_groups(structure, int(cid))
+        rank = np.zeros(sel.size, dtype=np.int64)
+        for axes, alphabet in groups:
+            values = np.sort(code[sel][:, axes], axis=1)
+            rank = rank * _comb(alphabet + len(axes) - 1, len(axes)) + _lex_multiset_rank(
+                values, alphabet
+            )
+        ranks[sel] += rank
+    del value_counts
+    return ranks
+
+
+def _comb(n: int, k: int) -> int:
+    """``math.comb`` that is zero below the diagonal."""
+    return math.comb(n, k) if 0 <= k <= n else 0
+
+
+def _comb_array(n: np.ndarray, k: int) -> np.ndarray:
+    """``C(n, k)`` elementwise for ``k`` in 1..4 and ``n >= 0``."""
+    out = np.ones_like(n)
+    for i in range(k):
+        out = out * (n - i)
+    return out // math.factorial(k)
+
+
+def _lex_multiset_rank(values: np.ndarray, alphabet: int) -> np.ndarray:
+    """Lexicographic rank of each sorted row of *values* among sorted tuples.
+
+    With ``r = k - 1 - m`` the number of entries after position ``m``, the
+    tuples below a row are counted position by position: those that agree
+    before ``m`` and put a smaller value ``x`` at ``m`` number
+    ``sum_{x = v[m-1]}^{v[m]-1} C(alphabet - x + r - 1, r)``, which telescopes
+    to ``C(alphabet - v[m-1] + r, r + 1) - C(alphabet - v[m] + r, r + 1)``.
+    """
+    k = values.shape[1]
+    rank = np.zeros(values.shape[0], dtype=np.int64)
+    prev = np.zeros(values.shape[0], dtype=np.int64)
+    for m in range(k):
+        r = k - 1 - m
+        cur = values[:, m]
+        rank += _comb_array(alphabet - prev + r, r + 1) - _comb_array(
+            alphabet - cur + r, r + 1
+        )
+        prev = cur
+    return rank
+
+
+def _compact_case_offsets(structure: OrbitStructure) -> tuple[np.ndarray, np.ndarray]:
+    """Per case, the compact rank of its first representative, and the counts."""
+    counts = np.zeros(structure.n_cases, dtype=np.int64)
+    for cid in range(structure.n_cases):
+        if int(structure.case_min[cid]) != cid:
+            continue
+        n = 1
+        for axes, alphabet in _case_code_groups(structure, cid):
+            n *= _comb(alphabet + len(axes) - 1, len(axes))
+        counts[cid] = n
+    offsets = np.zeros(structure.n_cases, dtype=np.int64)
+    offsets[1:] = np.cumsum(counts)[:-1]
+    return offsets, counts
+
+
+def unfold_reduced_entries(
+    structure: OrbitStructure,
+    stored_ids: np.ndarray,
+    values: np.ndarray,
+    entry_ids: np.ndarray | None = None,
+    *,
+    out: np.ndarray | None = None,
+    chunk: int = ORBIT_CHUNK_ENTRIES,
+) -> np.ndarray:
+    """Expand orbit-reduced values to full-table entries.
+
+    ``out[i] = sign(e) * values[position of rep(e)]`` for ``e = entry_ids[i]``
+    (all entries, case-major, when *entry_ids* is ``None``), with the sign
+    cast to the values' dtype first, as the generic reconstruction does.
+    Computed *chunk* entries at a time.
+
+    :arg stored_ids: the ascending full-table ids *values* are stored at.
+    :raises RuntimeError: if a representative is not among *stored_ids*.
+    """
+    stored = np.asarray(stored_ids, dtype=np.int64)
+    vals = np.asarray(values)
+    n_full = int(structure.n_cases) * int(structure.n_pairs)
+    n_out = n_full if entry_ids is None else int(np.asarray(entry_ids).size)
+    if out is None:
+        out = np.empty(n_out, dtype=vals.dtype)
+    ids_all = None if entry_ids is None else np.asarray(entry_ids, dtype=np.int64).ravel()
+    step = max(1, int(chunk))
+    for start in range(0, n_out, step):
+        stop = min(n_out, start + step)
+        ids = (
+            np.arange(start, stop, dtype=np.int64)
+            if ids_all is None
+            else ids_all[start:stop]
+        )
+        rep, sign = canonicalize_entries(structure, ids, chunk=step)
+        pos = np.searchsorted(stored, rep)
+        if np.any(pos >= stored.size) or not np.array_equal(stored[pos], rep):
+            raise RuntimeError("orbit canonical IDs are not present in representatives")
+        out[start:stop] = sign.astype(vals.dtype) * vals[pos]
+    return out
+
+
+# }}} Signed arithmetic orbits
+
 
 # vim: filetype=pyopencl:foldmethod=marker

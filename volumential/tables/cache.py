@@ -1719,7 +1719,7 @@ class NearFieldInteractionTableManager:
             "reduced_entry_ids" in payload
             and _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel)
         ):
-            required_ids = table._get_orbit_canonical_info()["entry_ids"]
+            required_ids = table._get_invariant_entry_ids()
             if not table.has_entry_data_for_full_indices(required_ids):
                 raise KeyError(
                     "cached compact tensor-component table is missing required orbit "
