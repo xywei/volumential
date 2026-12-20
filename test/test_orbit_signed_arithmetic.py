@@ -15,13 +15,16 @@ same order, same signs, for every kind of group (axis derivatives and their
 chains, source derivatives, tensor components, directional derivatives along
 one or several axes, the scalar group) in 2D and 3D.  They also check the
 consumers of the maps, the scalar enumeration against the loop it replaces,
-and the rejection of inconsistent groups.
+the rejection of inconsistent groups, and that an identity build forms no
+whole-table map.
 """
 
 from __future__ import annotations
 
+import csv
 import dataclasses
 import itertools
+import pathlib
 
 import numpy as np
 import pytest
@@ -79,6 +82,9 @@ KINDS_3D = (
     "directional-target-dx",
 )
 
+REFERENCE_DIR = pathlib.Path(__file__).parent / "reference_data"
+GRADIENTS = ("Laplace-Dx", "Laplace-Dy", "Laplace-Dz")
+COLUMNS = {"Laplace-Dx": "dx", "Laplace-Dy": "dy", "Laplace-Dz": "dz"}
 
 
 # {{{ helpers
@@ -486,5 +492,96 @@ def test_one_dimensional_tables_have_no_orbit_structure():
 
 # }}}
 
+
+# {{{ identity builds form no whole-table map
+
+
+def _forbid_generic_maps(monkeypatch):
+    def refuse(self):
+        raise AssertionError("the generic whole-table maps were built")
+
+    monkeypatch.setattr(NearFieldInteractionTable, "_get_orbit_canonical_info",
+                        refuse)
+
+
+@pytest.mark.parametrize(("dim", "kernel_type", "q"), [
+    (3, "Laplace-Dx", 3), (3, "Laplace-Dz", 2), (2, "Laplace-Dy", 4),
+    (3, "Laplace", 3), (2, "Biharmonic", 3),
+])
+def test_identity_builds_form_no_whole_table_map(monkeypatch, dim, kernel_type, q):
+    from volumential.tables.identity import (
+        build_identity_table,
+        identity_cardinal_rows,
+    )
+
+    _forbid_generic_maps(monkeypatch)
+    table, cert = build_identity_table(dim, kernel_type, q, source_box_level=1)
+    ids, values = table.get_reduced_table_data()
+    assert np.all(ids[:-1] < ids[1:])
+    assert cert.n_representatives == ids.size
+    monkeypatch.undo()
+    assert np.array_equal(ids, table._get_orbit_canonical_info()["entry_ids"])
+
+    # each stored entry is its row's value at its mode
+    n_q = table.n_q_points
+    case, pair = np.divmod(ids, table.n_pairs)
+    mode, target = np.divmod(pair, n_q)
+    targets = table._get_case_target_points()[:, case, target].T
+    rows = identity_cardinal_rows(targets, q, kernel_type=kernel_type,
+                                  source_box_extent=table.source_box_extent)
+    want = rows[np.arange(ids.size), mode]
+    if dim == 2 and kernel_type == "Biharmonic":
+        assert np.allclose(values, want, rtol=1e-13, atol=1e-15)
+    else:
+        assert np.max(np.abs(values - want)) <= 1e-13 * np.max(np.abs(want))
+
+# }}}
+
+
+# {{{ whole 3D gradient tables at high order
+
+
+def _gradient_references(q):
+    paths = [REFERENCE_DIR / "identity_laplace3d_gradient_references.csv",
+             REFERENCE_DIR / "identity_laplace3d_gradient_references_extended.csv"]
+    refs = []
+    for path in paths:
+        with open(path) as fh:
+            lines = [ln for ln in fh if not ln.startswith("#")]
+        for rec in csv.DictReader(lines):
+            if int(rec["q_order"]) == q and int(rec["entry_id"]) >= 0:
+                refs.append(rec)
+    return refs
+
+
+@FULL
+@pytest.mark.parametrize("q", [12, 13, 14])
+@pytest.mark.parametrize("kernel_type", GRADIENTS)
+def test_whole_gradient_tables_at_high_order_match_references(q, kernel_type):
+    from volumential.tables.identity import (
+        AxisAlignedBox,
+        IdentityBuildConfig,
+        InverseDistanceChannel,
+        build_identity_table,
+    )
+    from volumential.tables.identity.routes import make_route_setup
+
+    refs = _gradient_references(q)
+    assert refs
+    table, cert = build_identity_table(3, kernel_type, q)
+    structure = table._get_orbit_structure()
+    assert structure is not None and structure.engine == "product"
+    entry_ids = np.array([int(r["entry_id"]) for r in refs], dtype=np.int64)
+    rep, sign = canonicalize_entries(structure, entry_ids)
+    got = sign * table.get_entry_data_for_full_indices(rep)
+    want = np.array([float(r[COLUMNS[kernel_type]]) for r in refs])
+    axis = GRADIENTS.index(kernel_type)
+    scale = make_route_setup(
+        q, InverseDistanceChannel(target_derivative=axis), AxisAlignedBox(1.0),
+        IdentityBuildConfig()).table_scale
+    assert np.max(np.abs(got - want)) < 5e-12 * scale
+    assert sum(cert.rows_by_route.values()) == cert.n_rows
+
+# }}}
 
 # vim: fdm=marker
