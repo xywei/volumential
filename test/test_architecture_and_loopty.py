@@ -997,6 +997,42 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     )
     _assert_all_obligations_decided(
         oracle,
+        pde_kernels.pde_compressed_list1_gpu_outer.specialize(
+            tile_b=8, tile_h=2, wg_h=32, T_val=np.float64
+        ),
+        [
+            pde_kernels.pde_compressed_list1_gpu_outer_schedule(
+                8, 2, 32, val_dtype=np.float64
+            ),
+            pde_kernels.pde_compressed_list1_gpu_outer_schedule(
+                4, 4, 32, val_dtype=np.float64
+            ),
+            pde_kernels.pde_compressed_list1_gpu_outer_schedule(
+                4, 2, 32, val_dtype=np.complex128
+            ),
+            pde_kernels.pde_compressed_list1_gpu_outer_schedule(
+                8, 4, 32, val_dtype=np.float32
+            ),
+        ],
+        checked,
+        base_name=pde_kernels.pde_compressed_list1_gpu_outer.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_compressed_list1_gpu_tiled_tail.specialize(tile_b=8),
+        [
+            pde_kernels.pde_compressed_list1_gpu_tiled_tail_schedule(
+                8, 64, val_dtype=np.float64
+            ),
+            pde_kernels.pde_compressed_list1_gpu_tiled_tail_schedule(
+                4, 32, val_dtype=np.complex128
+            ),
+        ],
+        checked,
+        base_name=pde_kernels.pde_compressed_list1_gpu_tiled_tail.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
         pde_kernels.pde_stream_case_list1_tiled.specialize(tile_b=8),
         [
             pde_kernels.pde_stream_case_list1_tiled_schedule(8, 64),
@@ -1006,6 +1042,22 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         ],
         checked,
         base_name=pde_kernels.pde_stream_case_list1_tiled.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_stream_case_list1_outer_gpu.specialize(
+            tile_b=8, tile_h=2, wg_h=32, T_val=np.float64
+        ),
+        [
+            pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
+                8, 2, 32, val_dtype=np.float64
+            ),
+            pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
+                4, 2, 32, val_dtype=np.complex128
+            ),
+        ],
+        checked,
+        base_name=pde_kernels.pde_stream_case_list1_outer_gpu.term.name,
     )
     for rm, wm, rn, wn, bk, dt in (
         (4, 16, 4, 16, 16, np.float64),
@@ -1168,6 +1220,46 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             [
                 sched_fn("cpu", 4, 1),
                 sched_fn("gpu", 4, 64),
+            ],
+            checked,
+            base_name=kern.term.name,
+        )
+    for kern, sched_fn in (
+        (
+            pde_kernels.pde_list1_svd_project_outer_gpu,
+            pde_kernels.pde_list1_svd_project_outer_gpu_schedule,
+        ),
+        (
+            pde_kernels.pde_list1_svd_reconstruct_outer_gpu,
+            pde_kernels.pde_list1_svd_reconstruct_outer_gpu_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern.specialize(tile_b=8, tile_h=2, wg_h=32, T_val=np.float64),
+            [
+                sched_fn(8, 2, 32, val_dtype=np.float64),
+                sched_fn(4, 2, 32, val_dtype=np.complex128),
+            ],
+            checked,
+            base_name=kern.term.name,
+        )
+    for kern, sched_fn in (
+        (
+            pde_kernels.pde_list1_svd_project_tail_gpu,
+            pde_kernels.pde_list1_svd_project_tail_gpu_schedule,
+        ),
+        (
+            pde_kernels.pde_list1_svd_reconstruct_tail_gpu,
+            pde_kernels.pde_list1_svd_reconstruct_tail_gpu_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern.specialize(tile_b=8),
+            [
+                sched_fn(8, 64, val_dtype=np.float64),
+                sched_fn(4, 32, val_dtype=np.complex128),
             ],
             checked,
             base_name=kern.term.name,
@@ -2075,3 +2167,42 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
                 dt_pde,
                 rep_pde.warnings,
             )
+
+    # 11. Wave-8h 2D outer-product register-blocked 3D PDE List 1 GPU schedules
+    for sched_op in (
+        pde_kernels.pde_compressed_list1_gpu_outer_schedule(
+            8, 2, 32, val_dtype=np.float64
+        ),
+        pde_kernels.pde_compressed_list1_gpu_outer_schedule(
+            4, 4, 32, val_dtype=np.float64
+        ),
+        pde_kernels.pde_compressed_list1_gpu_outer_schedule(
+            4, 2, 32, val_dtype=np.complex128
+        ),
+        pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
+            8, 2, 32, val_dtype=np.float64
+        ),
+        pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
+            4, 2, 32, val_dtype=np.complex128
+        ),
+        pde_kernels.pde_list1_svd_project_outer_gpu_schedule(
+            8, 2, 32, val_dtype=np.float64
+        ),
+        pde_kernels.pde_list1_svd_reconstruct_outer_gpu_schedule(
+            8, 2, 32, val_dtype=np.float64
+        ),
+    ):
+        rep_op = assert_perf_budget(
+            sched_op,
+            device="generic_gpu",
+            max_local_bytes=0,
+            max_private_bytes=128,
+            min_occupancy_pct=25.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=0,
+        )
+        assert not [w for w in rep_op.warnings if w.severity == "high"], (
+            sched_op,
+            rep_op.warnings,
+        )
