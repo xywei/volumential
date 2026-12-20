@@ -1586,9 +1586,12 @@ def _choose_svd_tile_b(
         candidates: tuple[int, ...] = (4, 2, 1)
     else:
         max_wg = int(getattr(queue.device, "max_work_group_size", 64))
-        is_complex = np.dtype(dtype).kind == "c"
+        dt = np.dtype(dtype)
+        is_complex = dt.kind == "c"
         if is_complex:
             candidates = (8, 4, 2, 1) if max_wg >= 512 else (4, 2, 1)
+        elif dt == np.dtype(np.float32):
+            candidates = (16, 12, 8, 4, 2, 1)
         else:
             candidates = (16, 12, 8, 4, 2, 1) if max_wg >= 512 else (8, 4, 2, 1)
     for cand in candidates:
@@ -1690,10 +1693,17 @@ def _choose_gpu_stream_tile_b(
         )
         if gemm_params is not None:
             return int(gemm_params[0] * gemm_params[1])
+    dt = np.dtype(dtype)
     max_wg = int(getattr(queue.device, "max_work_group_size", 64))
+    if dt == np.dtype(np.float32) and int(n_tgt) >= 128:
+        # 16 float32 boxes/thread = 64 B private regs, doubling GPU occupancy
+        # vs tile_b=24 (25% -> 50%) while retaining high T_case reuse.
+        return 16
     if max_wg >= 512 and int(n_tgt) >= 128:
-        return 12 if np.dtype(dtype).kind == "c" else 24
-    return 4 if np.dtype(dtype).kind == "c" else 8
+        return 12 if dt.kind == "c" else 24
+    if dt == np.dtype(np.complex64) and int(n_tgt) >= 128:
+        return 8
+    return 4 if dt.kind == "c" else 8
 
 
 def build_pde_list1_stream_plan(

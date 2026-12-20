@@ -408,27 +408,32 @@ def box_dmk_sog_reduce_kernel(
     *,
     accumulate: Const[bool] = False,
 ):
-    """Final-axis branch-free 3-neighbor Box-DMK SOG contraction fused with ``m`` reduction."""
+    """Final-axis branch-free 3-neighbor Box-DMK SOG contraction fused with ``m`` reduction.
+
+    ``a0``, ``am``, and ``ap`` are stored transposed as ``(n_m, p, i)`` so that
+    threads iterating ``i`` along ``l.0`` read all three matrices with unit
+    stride (zero strided global reads on GPU).
+    """
     for bt in x_out.dom:
         for o in x_out.dom[bt]:
             for i in x_out.dom[bt, o]:
                 total = reduce_sum(
                     c_weights[m]
                     * (
-                        a0[m, i, p] * x_in[m, bt, o, p]
+                        a0[m, p, i] * x_in[m, bt, o, p]
                         + where(
                             has_minus[bt] != 0,
-                            am[m, i, p] * x_in[m, nbr_minus[bt], o, p],
+                            am[m, p, i] * x_in[m, nbr_minus[bt], o, p],
                             np.float32(0.0),
                         )
                         + where(
                             has_plus[bt] != 0,
-                            ap[m, i, p] * x_in[m, nbr_plus[bt], o, p],
+                            ap[m, p, i] * x_in[m, nbr_plus[bt], o, p],
                             np.float32(0.0),
                         )
                     )
                     for m in c_weights.dom
-                    for p in a0.dom[m, i]
+                    for p in a0.dom[m]
                 )
                 if accumulate:
                     x_out[bt, o, i] += total
@@ -548,14 +553,17 @@ def box_dmk_sog_self_reduce_kernel(
     *,
     accumulate: Const[bool] = False,
 ):
-    """Final-axis self-only Box-DMK SOG contraction fused with ``m`` reduction (large-q fallback)."""
+    """Final-axis self-only Box-DMK SOG contraction fused with ``m`` reduction (large-q fallback).
+
+    ``a0`` is stored transposed as ``(n_m, p, i)`` for coalesced GPU reads along ``i``.
+    """
     for bt in x_out.dom:
         for o in x_out.dom[bt]:
             for i in x_out.dom[bt, o]:
                 total = reduce_sum(
-                    c_weights[m] * a0[m, i, p] * x_in[m, bt, o, p]
+                    c_weights[m] * a0[m, p, i] * x_in[m, bt, o, p]
                     for m in c_weights.dom
-                    for p in a0.dom[m, i]
+                    for p in a0.dom[m]
                 )
                 if accumulate:
                     x_out[bt, o, i] += total
@@ -872,10 +880,21 @@ def split_optional_index_schedule(transform_kind: str, wg_size: int = 1) -> Sche
 
 
 @lru_cache(maxsize=32)
-def scale_sog_mats_schedule(transform_kind: str, wg_size: int = 1) -> Schedule:
+def scale_sog_mats_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build a checked OpenCL schedule for ``scale_sog_mats_kernel``."""
     k = scale_sog_mats_kernel
-    return parallel_2d(k, k.m, k.j, transform_kind, wg_size, 1, allow_auto=False)
+    return parallel_2d(
+        k,
+        k.i,
+        k.j,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+        extra_group_loop=k.m,
+        allow_auto=False,
+    )
 
 
 @lru_cache(maxsize=64)
@@ -1896,6 +1915,19 @@ def box_dmk_directional_sog(
         else None
     )
 
+    a0_t_arr = cla.to_device(
+        queue,
+        np.ascontiguousarray(a0_arr.get(queue=queue).transpose(0, 2, 1)),
+    )
+    am_t_arr = cla.to_device(
+        queue,
+        np.ascontiguousarray(am_arr.get(queue=queue).transpose(0, 2, 1)),
+    )
+    ap_t_arr = cla.to_device(
+        queue,
+        np.ascontiguousarray(ap_arr.get(queue=queue).transpose(0, 2, 1)),
+    )
+
     last_evt: cl.Event | None = None
     for m_start in range(0, n_m_val, m_chunk):
         m_end = min(n_m_val, m_start + m_chunk)
@@ -1903,6 +1935,9 @@ def box_dmk_directional_sog(
         a0_sub = a0_arr[m_start:m_end]
         am_sub = am_arr[m_start:m_end]
         ap_sub = ap_arr[m_start:m_end]
+        a0_t_sub = a0_t_arr[m_start:m_end]
+        am_t_sub = am_t_arr[m_start:m_end]
+        ap_t_sub = ap_t_arr[m_start:m_end]
         cw_sub = cw_arr[m_start:m_end]
         cur: cla.Array = f_arr
 
@@ -1962,9 +1997,9 @@ def box_dmk_directional_sog(
             wait_for=events,
             checking_once=("nbr_minus", "nbr_plus"),
             x_in=cur.reshape(mc, n_leaves_val, n_outer_last, q),
-            a0=a0_sub,
-            am=am_sub,
-            ap=ap_sub,
+            a0=a0_t_sub,
+            am=am_t_sub,
+            ap=ap_t_sub,
             c_weights=cw_sub,
             nbr_minus=nb_m_safe[last_ax],
             has_minus=has_m[last_ax],
@@ -2099,12 +2134,13 @@ def box_dmk_sog_self(
         scaled_a0 = cla.empty(
             queue, (n_m_val, q, q), dtype=val_dtype, allocator=allocator
         )
+        sc_in_wg, sc_out_wg = choose_gpu_2d_wg(queue, wg_size, q, q)
         evt = _launch_with_wg_fallback(
             scale_sog_mats_schedule,
             queue,
             "gpu",
-            (min(wg_size, max(1, q)),),
-            (1,),
+            (sc_in_wg, sc_out_wg),
+            (1, 1),
             wait_for=events,
             a0=a0_arr,
             c_weights=cw_arr,
@@ -2147,11 +2183,16 @@ def box_dmk_sog_self(
         else None
     )
 
+    a0_t_arr = cla.to_device(
+        queue,
+        np.ascontiguousarray(a0_arr.get(queue=queue).transpose(0, 2, 1)),
+    )
     last_evt: cl.Event | None = None
     for m_start in range(0, n_m_val, m_chunk):
         m_end = min(n_m_val, m_start + m_chunk)
         mc = m_end - m_start
         a0_sub = a0_arr[m_start:m_end]
+        a0_t_sub = a0_t_arr[m_start:m_end]
         cw_sub = cw_arr[m_start:m_end]
         cur: cla.Array = f_arr
 
@@ -2202,7 +2243,7 @@ def box_dmk_sog_self(
             (1, 1),
             wait_for=events,
             x_in=cur.reshape(mc, n_leaves_val, n_outer_last, q),
-            a0=a0_sub,
+            a0=a0_t_sub,
             c_weights=cw_sub,
             x_out=out_arr.reshape(n_leaves_val, n_outer_last, q),
             accumulate=bool(use_accum),

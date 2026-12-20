@@ -14,10 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from volumential._runtime.precision import (
-    VALID_PRECISION_MODES,
-    PrecisionMode,
-)
+from volumential._runtime.precision import VALID_PRECISION_MODES
 
 
 @dataclass(frozen=True)
@@ -78,8 +75,7 @@ class PDEConformingConfig:
         modal projections), or ``"auto"`` (selects minimal precision from
         ``precision_tol`` or ``quad_order``).
     :arg precision_tol: Optional target accuracy tolerance used when
-        ``precision="auto"`` (passed to
-        :func:`~volumential._runtime.precision.resolve_precision`).  When
+        ``precision="auto"`` (passed to ``resolve_precision``).  When
         omitted, ``"auto"`` infers ``1e-5`` (``"fp32"``) for ``q <= 4`` and
         ``1e-9`` (``"fp64"``) for ``q >= 5``.
     :arg return_work_dtype: If ``True``, allocate and return output potential
@@ -104,7 +100,7 @@ class PDEConformingConfig:
     list1_stream_threshold_bytes: int = 128 * 1024 * 1024
     list1_svd_tol: float | None = 1e-12
     list1_svd_rank_ratio: float = 0.65
-    precision: PrecisionMode = "fp64"
+    precision: str = "fp64"
     precision_tol: float | None = None
     return_work_dtype: bool = False
     list1_stream_gemm_threshold_bytes: int = 16 * 1024 * 1024

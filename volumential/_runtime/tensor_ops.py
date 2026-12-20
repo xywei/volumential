@@ -30,7 +30,6 @@ from loopty import (
     DType,
     Fin,
     Int,
-    Nat,
     Ragged,
     Real,
     Rows,
@@ -604,7 +603,6 @@ def contract_3d_slab_fwd_program(
 
 @kernel
 def contract_3d_box_fused(
-    n_c0: Nat,
     x: Arr[Fin[nb], Fin[n0], Fin[n1], Fin[n2], T_x],
     a0: Arr[Fin[m0], Fin[n0], T_mat],
     a1: Arr[Fin[m1], Fin[n1], T_mat],
@@ -671,53 +669,55 @@ def contract_3d_box_fused(
                         else:
                             out[b, i0_w, i1_w, i2_w] = acc[i1_w, i2_w, i0_w]
         else:
-            for c0 in Fin[n_c0]:
-                acc = scratch((m1, m2, tile_m0), dtype=T_out)
-                for i1_z in acc.dom:
-                    for i2_z in acc.dom[i1_z]:
-                        for i0_z in acc.dom[i1_z, i2_z]:
-                            acc[i1_z, i2_z, i0_z] = 0.0
-                for j0 in x.dom[b]:
-                    t0 = scratch((n1, m2 + 1), dtype=T_mat)
-                    v_buf = scratch((m1, m2 + 1), dtype=T_mat)
-                    for j1_a in a1.dom[0]:
-                        for i2_a in a2_t.dom[0]:
-                            t0[j1_a, i2_a] = reduce_sum(
-                                x[b, j0, j1_a, j2] * a2_t[j2, i2_a]
-                                for j2 in a2_t.dom
-                            )
-                    for i1_v in a1.dom:
-                        for i2_v in a2_t.dom[0]:
-                            v_buf[i1_v, i2_v] = reduce_sum(
-                                t0[j1_b, i2_v] * a1[i1_v, j1_b]
-                                for j1_b in a1.dom[i1_v]
-                            )
-                    for i1_c in acc.dom:
-                        for i2_c in acc.dom[i1_c]:
-                            for i0_c in acc.dom[i1_c, i2_c]:
-                                i0_g = c0 * tile_m0 + i0_c
-                                if i0_g < m0:
-                                    if take_real:
-                                        acc[i1_c, i2_c, i0_c] += real(
-                                            a0[i0_g, j0] * v_buf[i1_c, i2_c]
-                                        )
+            n_c0_c = (m0 + tile_m0 - 1) // tile_m0
+            for c0 in a0.dom:
+                if c0 < n_c0_c:
+                    acc = scratch((m1, m2, tile_m0), dtype=T_out)
+                    for i1_z in acc.dom:
+                        for i2_z in acc.dom[i1_z]:
+                            for i0_z in acc.dom[i1_z, i2_z]:
+                                acc[i1_z, i2_z, i0_z] = 0.0
+                    for j0 in x.dom[b]:
+                        t0 = scratch((n1, m2 + 1), dtype=T_mat)
+                        v_buf = scratch((m1, m2 + 1), dtype=T_mat)
+                        for j1_a in a1.dom[0]:
+                            for i2_a in a2_t.dom[0]:
+                                t0[j1_a, i2_a] = reduce_sum(
+                                    x[b, j0, j1_a, j2] * a2_t[j2, i2_a]
+                                    for j2 in a2_t.dom
+                                )
+                        for i1_v in a1.dom:
+                            for i2_v in a2_t.dom[0]:
+                                v_buf[i1_v, i2_v] = reduce_sum(
+                                    t0[j1_b, i2_v] * a1[i1_v, j1_b]
+                                    for j1_b in a1.dom[i1_v]
+                                )
+                        for i1_c in acc.dom:
+                            for i2_c in acc.dom[i1_c]:
+                                for i0_c in acc.dom[i1_c, i2_c]:
+                                    i0_g = c0 * tile_m0 + i0_c
+                                    if i0_g < m0:
+                                        if take_real:
+                                            acc[i1_c, i2_c, i0_c] += real(
+                                                a0[i0_g, j0] * v_buf[i1_c, i2_c]
+                                            )
+                                        else:
+                                            acc[i1_c, i2_c, i0_c] += (
+                                                a0[i0_g, j0] * v_buf[i1_c, i2_c]
+                                            )
+                    for i1_w in acc.dom:
+                        for i2_w in acc.dom[i1_w]:
+                            for i0_w in acc.dom[i1_w, i2_w]:
+                                i0_gw = c0 * tile_m0 + i0_w
+                                if i0_gw < m0:
+                                    if accumulate:
+                                        out[b, i0_gw, i1_w, i2_w] += acc[
+                                            i1_w, i2_w, i0_w
+                                        ]
                                     else:
-                                        acc[i1_c, i2_c, i0_c] += (
-                                            a0[i0_g, j0] * v_buf[i1_c, i2_c]
-                                        )
-                for i1_w in acc.dom:
-                    for i2_w in acc.dom[i1_w]:
-                        for i0_w in acc.dom[i1_w, i2_w]:
-                            i0_gw = c0 * tile_m0 + i0_w
-                            if i0_gw < m0:
-                                if accumulate:
-                                    out[b, i0_gw, i1_w, i2_w] += acc[
-                                        i1_w, i2_w, i0_w
-                                    ]
-                                else:
-                                    out[b, i0_gw, i1_w, i2_w] = acc[
-                                        i1_w, i2_w, i0_w
-                                    ]
+                                        out[b, i0_gw, i1_w, i2_w] = acc[
+                                            i1_w, i2_w, i0_w
+                                        ]
 
 
 @program
@@ -1161,6 +1161,38 @@ def per_box_unpack_fp16_kernel(
                 y[b, j] += mag * signed_s
             else:
                 y[b, j] = mag * signed_s
+
+
+@kernel
+def gather_unpack_fp16_boxes_kernel(
+    in_bits: Arr[Fin[n_src], Fin[n_ch], Fin[n_q], np.uint16],
+    scales: Arr[Fin[n_src], Fin[n_ch], np.float32],
+    indices: Arr[Fin[n_sel], Fin[n_src]],
+    y: Arr[Fin[n_sel], Fin[n_ch], Fin[n_q], np.float32],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Fused indexed box gather + IEEE-754 binary16 unpack into ``float32``."""
+    for i in y.dom:
+        src_b = indices[i]
+        for c in y.dom[i]:
+            s = scales[src_b, c]
+            for j in y.dom[i, c]:
+                bits = in_bits[src_b, c, j]
+                sign = rshift(bits, np.uint16(15))
+                exp_u = let(bit_and(rshift(bits, np.uint16(10)), np.uint16(31)))
+                mant_u = bit_and(bits, np.uint16(1023))
+                mag = where(
+                    exp_u > np.uint16(0),
+                    (np.float32(1.0) + mant_u * np.float32(1.0 / 1024.0))
+                    * exp2(exp_u - np.float32(15.0)),
+                    mant_u * np.float32(1.0 / 16777216.0),
+                )
+                signed_s = where(sign != np.uint16(0), np.float32(0.0) - s, s)
+                if accumulate:
+                    y[i, c, j] += mag * signed_s
+                else:
+                    y[i, c, j] = mag * signed_s
 
 
 # }}}
@@ -1796,7 +1828,10 @@ def _choose_3d_box_params(
         if l1 < 1:
             continue
         r1 = (o1 + l1 - 1) // l1
-        if r1 > 1 and wg0 > 1:
+        if r1 > 2 or (r1 > 1 and wg0 > 1):
+            continue
+        wg_sz = o2 * l1 * wg0
+        if wg_sz < 32:
             continue
         # Leave headroom for acc_j2 + acc_j1_b (and private v_buf when wg0 == 1)
         acc_budget = 96 if wg0 > 1 else 80
@@ -1816,7 +1851,6 @@ def _choose_3d_box_params(
         acc_bytes = r1 * r0 * out_itemsize
         if acc_bytes > acc_budget:
             continue
-        wg_sz = o2 * l1 * wg0
         score = (r1, n_c0, wg0, acc_bytes, -wg_sz)
         if best is None or score < best[0]:
             best = (score, (wg0, l1, tile_m0, n_c0))
@@ -2526,13 +2560,11 @@ def tensor_contract_nd(
         )
         slab_grid_ok = batch_size * int(out_axes[0]) <= 33_554_432
         n_in_total = int(math.prod(in_axes))
+        n_out_total = int(math.prod(out_axes))
         prefer_box_3d = (
             dim == 3
             and transform_kind == "gpu"
-            and (
-                ((is_real_to_complex or take_real) and n_in_total >= 216)
-                or n_in_total >= 512
-            )
+            and max(n_in_total, n_out_total) >= 216
         )
         box_plan: tuple[Schedule, int] | None = None
         if prefer_box_3d:
@@ -2546,7 +2578,7 @@ def tensor_contract_nd(
                 cl_device=queue.device,
             )
         if box_plan is not None:
-            box_sched, n_c0_val = box_plan
+            box_sched, _n_c0_val = box_plan
             if any(np.dtype(m.dtype) != tf_dtype for m in mats):
                 cast_deps = collect_events(wait_for, *mats)
                 if cast_deps:
@@ -2555,22 +2587,39 @@ def tensor_contract_nd(
                 m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
                 for m in mats
             ]
-            a2_t, t_evt = copy_2d_contiguous(
-                queue,
-                mats_cast[2].T,
-                transform=transform_kind,
-                wait_for=collect_events(wait_for, mats_cast[2]),
-                allocator=allocator,
-            )
+            m2_arr = mats_cast[2]
+            cached_t = getattr(m2_arr, "_vol_cached_t_dev", None)
+            if (
+                isinstance(cached_t, cla.Array)
+                and cached_t.flags.c_contiguous
+                and cached_t.shape == (m2_arr.shape[1], m2_arr.shape[0])
+                and np.dtype(cached_t.dtype) == tf_dtype
+                and cached_t.context == queue.context
+            ):
+                a2_t = cached_t
+                t_evt = None
+            else:
+                a2_t, t_evt = copy_2d_contiguous(
+                    queue,
+                    m2_arr.T,
+                    transform=transform_kind,
+                    wait_for=collect_events(wait_for, m2_arr),
+                    allocator=allocator,
+                )
             events = collect_events(
-                wait_for, [t_evt], cur, out_arr, mats_cast[0], mats_cast[1], a2_t
+                wait_for,
+                [t_evt] if t_evt is not None else None,
+                cur,
+                out_arr,
+                mats_cast[0],
+                mats_cast[1],
+                a2_t,
             )
             try:
                 evt = box_sched.launch(
                     queue,
                     wait_for=events or None,
                     auto_events=True,
-                    n_c0=n_c0_val,
                     x=cur.reshape((batch_size, *in_axes)),
                     a0=mats_cast[0],
                     a1=mats_cast[1],
@@ -2647,15 +2696,33 @@ def tensor_contract_nd(
                 m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
                 for m in mats
             ]
-            a2_t, t_evt = copy_2d_contiguous(
-                queue,
-                mats_cast[2].T,
-                transform=transform_kind,
-                wait_for=collect_events(wait_for, mats_cast[2]),
-                allocator=allocator,
-            )
+            m2_arr = mats_cast[2]
+            cached_t = getattr(m2_arr, "_vol_cached_t_dev", None)
+            if (
+                isinstance(cached_t, cla.Array)
+                and cached_t.flags.c_contiguous
+                and cached_t.shape == (m2_arr.shape[1], m2_arr.shape[0])
+                and np.dtype(cached_t.dtype) == tf_dtype
+                and cached_t.context == queue.context
+            ):
+                a2_t = cached_t
+                t_evt = None
+            else:
+                a2_t, t_evt = copy_2d_contiguous(
+                    queue,
+                    m2_arr.T,
+                    transform=transform_kind,
+                    wait_for=collect_events(wait_for, m2_arr),
+                    allocator=allocator,
+                )
             events = collect_events(
-                wait_for, [t_evt], cur, out_arr, mats_cast[0], mats_cast[1], a2_t
+                wait_for,
+                [t_evt] if t_evt is not None else None,
+                cur,
+                out_arr,
+                mats_cast[0],
+                mats_cast[1],
+                a2_t,
             )
             try:
                 evt = slab_sched.launch(
@@ -3488,6 +3555,55 @@ def per_box_unpack_fp16_schedule(
     )
 
 
+@lru_cache(maxsize=32)
+def gather_unpack_fp16_boxes_schedule(
+    transform_kind: str,
+    wg_size: int = 1,
+    outer_wg_size: int = 1,
+    *,
+    accumulate: bool = False,
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``gather_unpack_fp16_boxes_kernel``."""
+    k = gather_unpack_fp16_boxes_kernel.specialize(accumulate=bool(accumulate))
+    return parallel_2d(
+        k,
+        k.i,
+        k.j,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+        extra_group_loop=k.c,
+        allow_auto=False,
+    )
+
+
+def attach_transposed_2d_cache(
+    queue: cl.CommandQueue,
+    mat_dev: cla.Array,
+    *,
+    host_mat: np.ndarray | None = None,
+) -> cla.Array:
+    """Attach a precomputed C-contiguous transpose onto an immutable 2D matrix.
+
+    Allows :func:`tensor_contract_nd` to skip per-call ``copy_2d_contiguous``
+    allocations and transpose kernel launches when reusing static 1D operators.
+    Callers must only use this on read-only matrices that are never mutated in
+    place after attachment.
+    """
+    if not isinstance(mat_dev, cla.Array) or mat_dev.ndim != 2:
+        raise ValueError("attach_transposed_2d_cache requires a 2D pyopencl Array")
+    if host_mat is not None:
+        t_dev = cla.to_device(
+            queue,
+            np.ascontiguousarray(np.asarray(host_mat, dtype=mat_dev.dtype).T),
+        )
+    else:
+        t_dev, ev = copy_2d_contiguous(queue, mat_dev.T, transform="auto")
+        attach_event(t_dev, ev)
+    mat_dev._vol_cached_t_dev = t_dev  # type: ignore[attr-defined]
+    return mat_dev
+
+
 def per_box_pack_fp16(
     queue: cl.CommandQueue,
     x_dev: cla.Array | np.ndarray,
@@ -3672,6 +3788,106 @@ def per_box_unpack_fp16(
         in_bits=bits_arr.reshape(n_boxes, n_elem),
         scales=sc_arr,
         y=out_arr.reshape(n_boxes, n_elem),
+    )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
+def gather_unpack_fp16_boxes(
+    queue: cl.CommandQueue,
+    in_bits_dev: cla.Array,
+    scales_dev: cla.Array,
+    indices_dev: cla.Array | np.ndarray,
+    *,
+    out_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Fused indexed box gather + IEEE-754 binary16 unpack into ``float32``.
+
+    Gathers boxes selected by *indices_dev* directly from ``in_bits_dev`` of
+    shape ``(n_src, n_ch, *box_shape)`` (``uint16``) and ``scales_dev`` of shape
+    ``(n_src, n_ch)`` (``float32``), eliminating the intermediate gathered
+    ``bits``/``scales`` allocations and two extra kernel launches per chunk.
+    """
+    if (
+        not isinstance(in_bits_dev, cla.Array)
+        or not in_bits_dev.flags.c_contiguous
+        or np.dtype(in_bits_dev.dtype) != np.dtype(np.uint16)
+        or in_bits_dev.ndim < 3
+    ):
+        raise ValueError(
+            "in_bits_dev must be a C-contiguous uint16 pyopencl Array of shape "
+            "(n_src, n_ch, *box_shape)"
+        )
+    if (
+        not isinstance(scales_dev, cla.Array)
+        or not scales_dev.flags.c_contiguous
+        or np.dtype(scales_dev.dtype) != np.dtype(np.float32)
+        or scales_dev.shape != in_bits_dev.shape[:2]
+    ):
+        raise ValueError(
+            "scales_dev must be a C-contiguous float32 pyopencl Array of shape "
+            f"{in_bits_dev.shape[:2]}"
+        )
+    idx_arr = ensure_contiguous_device(queue, indices_dev, wait_for=wait_for).ravel()
+    if idx_arr.dtype != np.int32:
+        idx_arr = idx_arr.astype(np.int32, queue=queue)
+
+    n_src_val = int(in_bits_dev.shape[0])
+    n_ch_val = int(in_bits_dev.shape[1])
+    box_shape = tuple(int(s) for s in in_bits_dev.shape[2:])
+    n_elem = int(math.prod(box_shape))
+    n_sel_val = int(idx_arr.size)
+    out_shape = (n_sel_val, n_ch_val, *box_shape)
+
+    if out_dev is None:
+        if accumulate:
+            raise ValueError("accumulate=True requires an explicit out_dev")
+        out_arr = cla.empty(
+            queue, out_shape, dtype=np.float32, allocator=allocator
+        )
+    else:
+        if (
+            not isinstance(out_dev, cla.Array)
+            or not out_dev.flags.c_contiguous
+            or np.dtype(out_dev.dtype) != np.dtype(np.float32)
+            or out_dev.shape != out_shape
+        ):
+            raise ValueError(
+                "out_dev must be a C-contiguous float32 pyopencl Array of shape "
+                f"{out_shape}"
+            )
+        out_arr = out_dev
+
+    events = collect_events(wait_for, in_bits_dev, scales_dev, idx_arr, out_arr)
+    if n_sel_val == 0 or n_ch_val == 0 or n_elem == 0:
+        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        attach_event(out_arr, evt)
+        return out_arr, evt
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    inner_wg, outer_wg = (
+        choose_gpu_2d_wg(queue, wg_size, n_elem, n_sel_val)
+        if transform_kind == "gpu"
+        else (1, 1)
+    )
+    evt = _launch_with_wg_fallback(
+        lambda tk, iwg, owg: gather_unpack_fp16_boxes_schedule(
+            tk, iwg, owg, accumulate=accumulate
+        ),
+        queue,
+        transform_kind,
+        (inner_wg, outer_wg),
+        (1, 1),
+        wait_for=events,
+        checking_once=("indices",),
+        in_bits=in_bits_dev.reshape(n_src_val, n_ch_val, n_elem),
+        scales=scales_dev,
+        indices=idx_arr,
+        y=out_arr.reshape(n_sel_val, n_ch_val, n_elem),
     )
     attach_event(out_arr, evt)
     return out_arr, evt
