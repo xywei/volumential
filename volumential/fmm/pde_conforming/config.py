@@ -14,6 +14,11 @@ from typing import Any
 
 import numpy as np
 
+from volumential._runtime.precision import (
+    VALID_PRECISION_MODES,
+    PrecisionMode,
+)
+
 
 @dataclass(frozen=True)
 class PDEConformingConfig:
@@ -66,6 +71,26 @@ class PDEConformingConfig:
         ``r_c * (n_src + n_tgt) / (n_src * n_tgt)`` below which a non-self
         3D List 1 case is stored and evaluated in low-rank factored form
         ``U_c @ V_c`` instead of dense form (default ``0.65``).
+    :arg precision: Precision-adaptive execution mode: ``"fp64"`` (default,
+        bit-exact with legacy behavior), ``"fp32"``, ``"fp16"`` (per-box
+        rescaled IEEE-754 binary16 storage + FP32 compute), ``"mixed"``
+        (FP64/Complex128 List 1 near-field + FP32/Complex64 far-field
+        modal projections), or ``"auto"`` (selects minimal precision from
+        ``precision_tol`` or ``quad_order``).
+    :arg precision_tol: Optional target accuracy tolerance used when
+        ``precision="auto"`` (passed to
+        :func:`~volumential._runtime.precision.resolve_precision`).  When
+        omitted, ``"auto"`` infers ``1e-5`` (``"fp32"``) for ``q <= 4`` and
+        ``1e-9`` (``"fp64"``) for ``q >= 5``.
+    :arg return_work_dtype: If ``True``, allocate and return output potential
+        arrays in the engine's working dtype (e.g. ``float32`` / ``complex64``
+        in ``"fp32"`` or ``"fp16"`` mode) instead of the wrangler's native
+        ``float64`` / ``complex128`` dtype (default ``False``).
+    :arg list1_stream_gemm_threshold_bytes: Per-case matrix byte threshold
+        above which streamed/hybrid dense List 1 cases route to the 2D
+        ``__local`` K-tiled ``pde_stream_case_list1_gemm`` kernel instead of
+        the zero-barrier L2-friendly ``pde_stream_case_list1_tiled`` kernel
+        (default ``16 * 1024 * 1024``, i.e. 16 MiB).
     """
 
     enabled: bool = True
@@ -79,6 +104,10 @@ class PDEConformingConfig:
     list1_stream_threshold_bytes: int = 128 * 1024 * 1024
     list1_svd_tol: float | None = 1e-12
     list1_svd_rank_ratio: float = 0.65
+    precision: PrecisionMode = "fp64"
+    precision_tol: float | None = None
+    return_work_dtype: bool = False
+    list1_stream_gemm_threshold_bytes: int = 16 * 1024 * 1024
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -139,6 +168,44 @@ class PDEConformingConfig:
             raise ValueError(
                 "list1_svd_rank_ratio must be finite and in (0, 1], "
                 f"got {self.list1_svd_rank_ratio!r}"
+            )
+        if (
+            not isinstance(self.precision, str)
+            or self.precision not in VALID_PRECISION_MODES
+        ):
+            raise ValueError(
+                f"unknown precision={self.precision!r}; expected one of "
+                f"{sorted(VALID_PRECISION_MODES)}"
+            )
+        if self.precision_tol is not None:
+            if isinstance(self.precision_tol, (bool, np.bool_)) or not isinstance(
+                self.precision_tol, (int, float, np.integer, np.floating)
+            ):
+                raise TypeError(
+                    "precision_tol must be a positive float or None, "
+                    f"got {type(self.precision_tol).__name__}"
+                )
+            ptol = float(self.precision_tol)
+            if not math.isfinite(ptol) or ptol <= 0.0:
+                raise ValueError(
+                    f"precision_tol must be finite and > 0, got {self.precision_tol!r}"
+                )
+        if not isinstance(self.return_work_dtype, bool):
+            raise TypeError(
+                "return_work_dtype must be a bool, got "
+                f"{type(self.return_work_dtype).__name__}"
+            )
+        if isinstance(self.list1_stream_gemm_threshold_bytes, bool) or not isinstance(
+            self.list1_stream_gemm_threshold_bytes, (int, np.integer)
+        ):
+            raise TypeError(
+                "list1_stream_gemm_threshold_bytes must be a non-negative int, "
+                f"got {type(self.list1_stream_gemm_threshold_bytes).__name__}"
+            )
+        if int(self.list1_stream_gemm_threshold_bytes) < 0:
+            raise ValueError(
+                "list1_stream_gemm_threshold_bytes must be non-negative, "
+                f"got {self.list1_stream_gemm_threshold_bytes!r}"
             )
 
 

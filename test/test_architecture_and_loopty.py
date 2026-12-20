@@ -1138,6 +1138,36 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             [sched_fn("auto"), sched_fn("cpu"), sched_fn("gpu", 16)],
             checked,
         )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_unpack_fp16_col_scaled,
+        [
+            pde_kernels.pde_unpack_fp16_col_scaled_schedule("cpu"),
+            pde_kernels.pde_unpack_fp16_col_scaled_schedule("gpu", 16),
+            pde_kernels.pde_unpack_fp16_col_scaled_schedule("gpu", 4, 4),
+        ],
+        checked,
+    )
+    for kern, sched_fn in (
+        (
+            pde_kernels.pde_list1_svd_project,
+            pde_kernels.pde_list1_svd_project_schedule,
+        ),
+        (
+            pde_kernels.pde_list1_svd_reconstruct,
+            pde_kernels.pde_list1_svd_reconstruct_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern.specialize(tile_b=4),
+            [
+                sched_fn("cpu", 4, 1),
+                sched_fn("gpu", 4, 64),
+            ],
+            checked,
+            base_name=kern.term.name,
+        )
     for kern, sched_fn in (
         (pde_kernels.pde_parity_matvec, pde_kernels.pde_parity_matvec_schedule),
         (
@@ -1948,3 +1978,60 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
         assert not [w for w in rep_fp16.warnings if w.severity == "high"], (
             rep_fp16.warnings
         )
+
+    # 10. Precision-adaptive FP32/Complex64 & binary16-unpack PDE GPU schedules
+    rep_unpack = assert_perf_budget(
+        pde_kernels.pde_unpack_fp16_col_scaled_schedule("gpu", 64, 1),
+        device="generic_gpu",
+        shape_hints={"n_src": 448, "n_tgt": 841},
+        max_local_bytes=0,
+        max_private_bytes=64,
+        min_occupancy_pct=50.0,
+        max_strided_reads=0,
+        max_strided_writes=0,
+        max_barriers=0,
+    )
+    assert not [w for w in rep_unpack.warnings if w.severity == "high"], (
+        rep_unpack.warnings
+    )
+    for dt_pde in (np.dtype(np.float32), np.dtype(np.complex64)):
+        for sched_pde, hints_pde in (
+            (
+                pde_kernels.pde_stream_case_list1_tiled_schedule(
+                    8, 64, val_dtype=dt_pde
+                ),
+                {
+                    "n_tiles": 512,
+                    "n_src": 208,
+                    "n_tgt": 196,
+                    "n_h": 196,
+                },
+            ),
+            (
+                pde_kernels.pde_list1_svd_project_schedule(
+                    "gpu", 8, 64, val_dtype=dt_pde
+                ),
+                {"n_tiles": 512, "n_src": 208, "rank": 32},
+            ),
+            (
+                pde_kernels.pde_list1_svd_reconstruct_schedule(
+                    "gpu", 8, 64, val_dtype=dt_pde
+                ),
+                {"n_tiles": 512, "rank": 32, "n_tgt": 196},
+            ),
+        ):
+            rep_pde = assert_perf_budget(
+                sched_pde,
+                device="generic_gpu",
+                shape_hints=hints_pde,
+                max_local_bytes=0,
+                max_private_bytes=128,
+                min_occupancy_pct=35.0,
+                max_strided_reads=0,
+                max_strided_writes=0,
+                max_barriers=0,
+            )
+            assert not [w for w in rep_pde.warnings if w.severity == "high"], (
+                dt_pde,
+                rep_pde.warnings,
+            )
