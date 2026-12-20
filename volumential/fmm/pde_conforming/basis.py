@@ -342,7 +342,11 @@ def _eval_conforming_taylor_basis_numpy(
     if out_dtype is not None and np.dtype(out_dtype).kind == "c":
         is_cplx = True
     work_dt = np.complex128 if is_cplx else np.float64
-    subs = {sym.Symbol(k): v for k, v in kkw.items()}
+    subs: dict[Any, Any] = {}
+    for k, v in kkw.items():
+        k_str = str(k)
+        subs[sym.Symbol(k_str)] = v
+        subs[sym.Symbol(f"_spatial_constant_{k_str}")] = v
 
     def _eval_scalar(expr: Any) -> float | complex:
         if subs and hasattr(expr, "subs"):
@@ -353,7 +357,7 @@ def _eval_conforming_taylor_basis_numpy(
 
     try:
         scale_val = _eval_scalar(post * out_knl.get_global_scaling_const())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RuntimeError):
         return None
 
     rs = float(rscale) if getattr(loc_exp, "use_rscale", True) else 1.0
@@ -369,7 +373,7 @@ def _eval_conforming_taylor_basis_numpy(
                 proj_mat[row_idx, col_idx] += _eval_scalar(coeff)
             for prev_row, coeff in proj.from_output_coeffs_by_row[row_idx]:
                 proj_mat[row_idx, :] += _eval_scalar(coeff) * proj_mat[prev_row, :]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RuntimeError):
         return None
 
     if col_indices is not None:

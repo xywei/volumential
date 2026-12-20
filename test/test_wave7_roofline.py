@@ -6,10 +6,12 @@ Python-3.12-safe ``pde_verify_canonical_weights``.
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from loopty.executor import emit_code
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -23,12 +25,15 @@ from volumential._runtime.tensor_ops import (
 )
 from volumential.dmk import LaplaceDMKKernel, make_box_dmk_solver
 from volumential.fmm.driver import drive_volume_fmm
+from volumential.fmm.pde_conforming.basis import _eval_conforming_taylor_basis_numpy
 from volumential.fmm.pde_conforming.config import PDEConformingConfig
 from volumential.fmm.pde_conforming.engine import _project_orbit_cases
 from volumential.fmm.pde_conforming.kernels import (
     _choose_gpu_gemm_list1_params,
     build_pde_list1_stream_plan,
     pad_2d_host_for_gemm,
+    pde_dense_gemm_gpu_schedule,
+    pde_stream_case_list1_gemm_schedule,
     run_dense_gemm_gpu,
     run_resident_case_list1_gpu,
     run_streamed_list1,
@@ -610,6 +615,60 @@ def test_verify_canonical_weights_single_pass_parity(dtype, transform: str) -> N
     )
     assert abs(diff_got - diff_ref) <= 1e-13 * max(diff_ref, 1.0)
     assert abs(ref_got - ref_ref) <= 1e-13 * max(ref_ref, 1.0)
+
+
+# }}}
+
+
+# {{{ 5. Wave-7b emitted-C codegen & _spatial_constant_* basis regression checks
+
+
+@pytest.mark.parametrize(
+    ("rm", "wm", "rn", "wn", "bk", "dt"),
+    [
+        (4, 16, 4, 16, 16, np.float64),
+        (2, 16, 2, 16, 8, np.complex128),
+    ],
+)
+def test_gemm_emitted_c_unrolled_and_bank_conflict_padded(
+    rm: int, wm: int, rn: int, wn: int, bk: int, dt
+) -> None:
+    """Both case-GEMM and dense-GEMM emit +1 padded ``__local`` tiles and
+    zero dynamic indexing on ``acc[...]`` (including ``bk=8 < wg_m=16``).
+    """
+    bm, bn = rm * wm, rn * wn
+    exp_a = f"a_loc_window[{bm * (bk + 1)}]"
+    exp_b = f"b_loc_window[{bk * (bn + 1)}]"
+    dyn_acc = re.compile(r"acc\[[^\]]*\b[rc](?:0|_c|_r|_w)\b")
+
+    for sched in (
+        pde_stream_case_list1_gemm_schedule(rm, wm, rn, wn, bk, val_dtype=dt),
+        pde_dense_gemm_gpu_schedule(rm, wm, rn, wn, bk, val_dtype=dt),
+    ):
+        assert sched.buildable == (True, ""), sched.buildable
+        code = emit_code(sched)
+        assert exp_a in code, f"missing padded {exp_a}"
+        assert exp_b in code, f"missing padded {exp_b}"
+        bad = [line.strip() for line in code.splitlines() if dyn_acc.search(line)]
+        assert not bad, f"dynamic acc[...] indexing found: {bad[:3]}"
+
+
+def test_fast_taylor_probe_substitutes_spatial_constants() -> None:
+    """Fast NumPy Taylor probe substitutes ``_spatial_constant_<name>`` cleanly."""
+    rng = np.random.default_rng(7400)
+    pts2 = rng.uniform(-0.4, 0.4, size=(2, 16))
+    pts3 = rng.uniform(-0.4, 0.4, size=(3, 27))
+    for knl, pts, kkw in (
+        (sknl.StokesletComponentKernel(2, 0, 0), pts2, {"mu": 1.5}),
+        (sknl.StokesletComponentKernel(3, 0, 1), pts3, {"mu": 2.0}),
+        (sknl.ElasticityComponentKernel(2, 0, 0), pts2, {"mu": 1.5, "nu": 0.3}),
+        (sknl.BrinkmanletComponentKernel(2, 0, 0), pts2, {"mu": 1.5, "k": 2.0}),
+    ):
+        loc = sel.LinearPDEConformingVolumeTaylorLocalExpansion(knl, order=4)
+        res = _eval_conforming_taylor_basis_numpy(
+            loc, knl, pts, 1.0, kernel_extra_kwargs=kkw
+        )
+        assert res is not None and np.all(np.isfinite(res))
 
 
 # }}}

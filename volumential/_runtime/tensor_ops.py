@@ -1194,7 +1194,7 @@ def _fused_tensor_contract_schedule_cached(
             and wg0 <= min(max_wg, max_l0)
             and wg1 <= max_l1
             and wg0 * wg1 <= max_wg
-            and t1_bytes <= _DEFAULT_PRIVATE_SLICE_CAP
+            and i0 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
         )
         if can_private_t1:
             prog = contract_3d_rev_program.specialize(
@@ -1331,7 +1331,7 @@ def _fused_tensor_contract_schedule_cached(
         and wg0_p <= min(max_wg, max_l0)
         and wg1_p <= max_l1
         and wg0_p * wg1_p <= max_wg
-        and t1_bytes <= _DEFAULT_PRIVATE_SLICE_CAP
+        and i2 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
     ):
         prog = contract_3d_fwd_program.specialize(
             {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
@@ -1999,13 +1999,15 @@ def tensor_contract_nd(
         take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(
             resolved_out_dtype
         )
+        slab_grid_ok = batch_size * int(out_axes[0]) <= 33_554_432
+        n_in_total = int(math.prod(in_axes))
         prefer_slab_3d = (
             dim == 3
             and transform_kind == "gpu"
+            and slab_grid_ok
             and (
-                is_real_to_complex
-                or take_real
-                or int(math.prod(in_axes)) >= 512
+                n_in_total >= 512
+                or ((is_real_to_complex or take_real) and n_in_total >= 343)
             )
         )
         slab_sched: Schedule | None = None
@@ -2033,7 +2035,14 @@ def tensor_contract_nd(
                 cl_device=queue.device,
                 order=order,
             )
-        if slab_sched is None and sched is None and dim == 3 and transform_kind == "gpu":
+        if (
+            slab_sched is None
+            and sched is None
+            and dim == 3
+            and transform_kind == "gpu"
+            and slab_grid_ok
+            and n_in_total >= 343
+        ):
             slab_sched = fused_3d_slab_contract_schedule(
                 in_axes,
                 out_axes,

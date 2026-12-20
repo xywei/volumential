@@ -1234,77 +1234,46 @@ class BasePDEConformingEngine:
                 T_cases_T_dev = cla.to_device(queue, T_cases_T_host)
                 total_table_device_bytes += int(T_cases_T_dev.nbytes)
                 del T_cases_T_host
-                res_gemm_params = (
-                    _choose_gpu_gemm_list1_params(queue, n_src, n_tgt_H, self.dtype)
-                    if tf_kind == "gpu"
-                    else None
-                )
-                if res_gemm_params is not None:
+                if tf_kind == "gpu":
                     pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
-                    stream_plan = build_pde_list1_stream_plan(
-                        queue,
-                        csr_starts_host,
-                        pair_sbox_host,
-                        pair_comp_cid,
-                        pair_scale_cast,
-                        tile_b=int(res_gemm_params[0] * res_gemm_params[1]),
-                    )
-                    compact_plan = _PDEList1Plan(
-                        n_active_boxes=plan.n_active_boxes,
-                        n_tboxes=plan.n_tboxes,
-                        n_pairs=plan.n_pairs,
-                        csr_starts_dev=(
-                            plan.csr_starts_dev if disp_w_src_dev is not None else None
-                        ),
-                        pair_sbox_dev=(
-                            plan.pair_sbox_dev if disp_w_src_dev is not None else None
-                        ),
-                    )
-                else:
-                    if tf_kind == "gpu":
-                        pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[
-                            : plan.n_pairs
-                        ]
-                        if n_src <= 144 and n_tgt_H <= 64:
-                            gpu_plan = build_pde_list1_gpu_plan(
-                                queue,
-                                csr_starts_host,
-                                pair_sbox_host,
-                                pair_comp_cid,
-                                pair_scale_cast,
-                            )
-                        else:
-                            gpu_tile_b = _choose_gpu_stream_tile_b(
-                                queue, n_tgt_H, self.dtype
-                            )
-                            cpu_plan = build_pde_list1_cpu_plan(
-                                queue,
-                                csr_starts_host,
-                                pair_sbox_host,
-                                pair_comp_cid,
-                                pair_scale_cast,
-                                tile_b=gpu_tile_b,
-                            )
-                    elif n_tgt_H >= 64:
-                        pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[
-                            : plan.n_pairs
-                        ]
-                        cpu_plan = build_pde_list1_cpu_plan(
+                    if n_src <= 144 and n_tgt_H <= 64:
+                        gpu_plan = build_pde_list1_gpu_plan(
                             queue,
                             csr_starts_host,
                             pair_sbox_host,
                             pair_comp_cid,
                             pair_scale_cast,
                         )
-                    pair_cid_dev = cla.to_device(queue, pair_comp_cid)
-                    pair_scale_dev = cla.to_device(queue, pair_scale_cast)
-                    compact_plan = _PDEList1Plan(
-                        n_active_boxes=plan.n_active_boxes,
-                        n_tboxes=plan.n_tboxes,
-                        n_pairs=plan.n_pairs,
-                        csr_starts_dev=plan.csr_starts_dev,
-                        pair_sbox_dev=plan.pair_sbox_dev,
+                    else:
+                        gpu_tile_b = _choose_gpu_stream_tile_b(
+                            queue, n_tgt_H, self.dtype
+                        )
+                        cpu_plan = build_pde_list1_cpu_plan(
+                            queue,
+                            csr_starts_host,
+                            pair_sbox_host,
+                            pair_comp_cid,
+                            pair_scale_cast,
+                            tile_b=gpu_tile_b,
+                        )
+                elif n_tgt_H >= 64:
+                    pair_sbox_host = plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs]
+                    cpu_plan = build_pde_list1_cpu_plan(
+                        queue,
+                        csr_starts_host,
+                        pair_sbox_host,
+                        pair_comp_cid,
+                        pair_scale_cast,
                     )
+                pair_cid_dev = cla.to_device(queue, pair_comp_cid)
+                pair_scale_dev = cla.to_device(queue, pair_scale_cast)
+                compact_plan = _PDEList1Plan(
+                    n_active_boxes=plan.n_active_boxes,
+                    n_tboxes=plan.n_tboxes,
+                    n_pairs=plan.n_pairs,
+                    csr_starts_dev=plan.csr_starts_dev,
+                    pair_sbox_dev=plan.pair_sbox_dev,
+                )
 
             target_states.append(
                 _TargetKernelState(
@@ -3863,35 +3832,69 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 pot_tail_dev = cla.zeros(
                     queue, (ntargets,), dtype=self._expn_dtype, allocator=alloc
                 )
-                for tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv in (
-                    extra_tail_by_lev.values()
-                ):
-                    n_lv = int(tgt_pos_lv.size)
-                    y_oct_t = cla.empty(
+                if self.is_homogeneous:
+                    y_oct_t = cla.zeros(
                         queue,
-                        (n_lv, om_e.n_par * om_e.n_oct),
+                        (plan.n_tboxes, om_e.n_par * om_e.n_oct),
                         dtype=self._expn_dtype,
                         allocator=alloc,
                     )
-                    evt = self._run_parity_matvec(
-                        tail_in,
-                        tail_pmat,
-                        y_oct_t,
-                        n_boxes=n_lv,
-                        accumulate=False,
-                        wait_for=[evt],
-                    )
+                    for tail_in, tail_pmat, tgt_pos_lv, _ in (
+                        extra_tail_by_lev.values()
+                    ):
+                        n_lv = int(tgt_pos_lv.size)
+                        evt = self._run_parity_matvec(
+                            tail_in,
+                            tail_pmat,
+                            y_oct_t,
+                            n_boxes=n_lv,
+                            src_idx_dev=self._box_range_dev[:n_lv],
+                            dst_idx_dev=tgt_pos_lv,
+                            accumulate=True,
+                            wait_for=[evt],
+                        )
                     evt = run_octant_butterfly_scatter(
                         queue,
                         y_oct_t,
                         om_e,
-                        tgt_gidx_lv,
+                        self._tgt_gidx_c_dev,
                         pot_tail_dev,
                         accumulate=True,
                         transform=tf,
                         wait_for=[evt],
                     )
                     del y_oct_t
+                else:
+                    for tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv in (
+                        extra_tail_by_lev.values()
+                    ):
+                        assert tgt_gidx_lv is not None
+                        n_lv = int(tgt_pos_lv.size)
+                        y_oct_t = cla.empty(
+                            queue,
+                            (n_lv, om_e.n_par * om_e.n_oct),
+                            dtype=self._expn_dtype,
+                            allocator=alloc,
+                        )
+                        evt = self._run_parity_matvec(
+                            tail_in,
+                            tail_pmat,
+                            y_oct_t,
+                            n_boxes=n_lv,
+                            accumulate=False,
+                            wait_for=[evt],
+                        )
+                        evt = run_octant_butterfly_scatter(
+                            queue,
+                            y_oct_t,
+                            om_e,
+                            tgt_gidx_lv,
+                            pot_tail_dev,
+                            accumulate=True,
+                            transform=tf,
+                            wait_for=[evt],
+                        )
+                        del y_oct_t
                 pot_tail_dev.add_event(evt)
                 pot_total_h = pot_total_h + pot_tail_dev.get(queue=queue)
                 del pot_tail_dev

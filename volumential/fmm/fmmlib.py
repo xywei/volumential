@@ -938,6 +938,15 @@ class FPNDFMMLibExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """P2L: form local expansions from List 4 sources (with optional upsampling)."""
+        if len(lists) == 0:
+            self._last_stage_zero = True
+            out = (
+                None
+                if getattr(self, "_driver_skip_empty_stage_alloc", False)
+                else self.local_expansion_zeros()
+            )
+            return out, None
+        self._last_stage_zero = False
         upsampled = self._get_list4_upsampled_sources(lists, np.asarray)
         if upsampled is None:
             result = FMMLibExpansionWrangler.form_locals(
