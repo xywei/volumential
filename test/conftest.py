@@ -152,9 +152,18 @@ def shared_table_cache(tmp_path_factory):
 
     Returns a callable ``get(dim, kernel_type, q_order, source_box_level=0,
     root_extent=1.0, dtype=np.float64, queue=None, **kwargs) -> table`` backed
-    by one SQLite cache per ``(root_extent, dtype)`` in the shared temp root
-    and an in-process dictionary so identical tables are built at most once
-    across the entire test session.
+    by one SQLite cache per ``(root_extent, dtype, builder)`` in the shared
+    temp root and an in-process dictionary so identical tables are built at
+    most once across the entire test session.
+
+    A request that names a ``builder`` other than ``"auto"`` gets a cache
+    file of its own.  The manager keeps one record per table slot; it serves
+    an automatic request whatever record is there, and a request without a
+    ``build_config`` whatever Duffy configuration built the record.  In a
+    shared file a ``builder="duffy"`` rebuild would replace the
+    identity-built record that the automatic requests of other tests load,
+    and a ``builder="duffy"`` comparison table could be one that another
+    test built with a coarser ``build_config``.
     """
     import os
 
@@ -196,7 +205,9 @@ def shared_table_cache(tmp_path_factory):
             queue = default_queue
 
         safe_ext = f"{float(root_extent):.12g}".replace("-", "m").replace(".", "p")
-        db_path = root_tmp_dir / f"session-nft-{safe_ext}-{dtype_name}.sqlite"
+        builder = kwargs.get("builder", "auto")
+        suffix = "" if builder == "auto" else f"-{builder}"
+        db_path = root_tmp_dir / f"session-nft-{safe_ext}-{dtype_name}{suffix}.sqlite"
         with FileLock(str(db_path) + ".lock"):
             with NFTManager(
                 str(db_path),

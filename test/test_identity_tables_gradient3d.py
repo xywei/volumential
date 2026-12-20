@@ -245,9 +245,13 @@ def _box_potential(points):
     return total / (4 * math.pi)
 
 
-def _duffy_table(shared_table_cache, kernel_type, q):
-    queue = create_table_build_queue_or_skip()
-    return shared_table_cache(3, kernel_type, q, queue=queue, builder="duffy")
+def _duffy_table(shared_table_cache, kernel_type, q, queue=None):
+    if queue is None:
+        queue = create_table_build_queue_or_skip()
+    table = shared_table_cache(3, kernel_type, q, queue=queue, builder="duffy")
+    assert table.build_method == "DuffyRadial"
+    assert getattr(table, "provenance_method", None) != "identity"
+    return table
 
 
 # }}}
@@ -858,8 +862,8 @@ def test_volume_gradient_with_identity_tables_matches_duffy(
     duffy = {repr(base): [value]}
     identity = {repr(base): [value]}
     for k, name in zip(knls[1:], KERNELS, strict=True):
-        duffy[repr(k)] = [shared_table_cache(3, name, q, queue=fp64_queue,
-                                             builder="duffy")]
+        duffy[repr(k)] = [_duffy_table(shared_table_cache, name, q,
+                                       queue=fp64_queue)]
         identity[repr(k)] = [build_identity_table(3, name, q)[0]]
 
     def density(pts):

@@ -218,6 +218,18 @@ def _square_box(dim, extent):
     return AxisAlignedBox(extent, dim=dim)
 
 
+def _duffy_table(shared_table_cache, dim, q, level=0, queue=None):
+    # the automatic builder builds these tables by the identity: the
+    # comparison table names Duffy quadrature and checks that it got it
+    if queue is None:
+        queue = create_table_build_queue_or_skip()
+    table = shared_table_cache(dim, "Biharmonic", q, source_box_level=level,
+                               queue=queue, builder="duffy")
+    assert table.build_method == "DuffyRadial"
+    assert getattr(table, "provenance_method", None) != "identity"
+    return table
+
+
 # }}}
 
 
@@ -675,9 +687,7 @@ def test_laplacian_of_the_rows_is_the_laplace_rows(dim):
     (2, 1, 0, 2e-14), (2, 2, 0, 3e-14), (2, 3, 0, 3e-14), (2, 2, 1, 3e-14),
 ])
 def test_table_agrees_with_duffy(shared_table_cache, dim, q, level, bar):
-    queue = create_table_build_queue_or_skip()
-    duffy = shared_table_cache(dim, "Biharmonic", q, source_box_level=level,
-                               queue=queue)
+    duffy = _duffy_table(shared_table_cache, dim, q, level)
     table, cert = build_identity_table(dim, "Biharmonic", q,
                                        source_box_level=level)
     ids_i, vals_i = table.get_reduced_table_data()
@@ -1022,8 +1032,7 @@ def test_high_order_rows_match_high_precision_references(dim, q):
 
 @pytest.mark.full_accuracy
 def test_3d_table_agrees_with_duffy_at_order_three(shared_table_cache):
-    queue = create_table_build_queue_or_skip()
-    duffy = shared_table_cache(3, "Biharmonic", 3, queue=queue)
+    duffy = _duffy_table(shared_table_cache, 3, 3)
     table, _ = build_identity_table(3, "Biharmonic", 3)
     ids_i, vals_i = table.get_reduced_table_data()
     ids_d, vals_d = duffy.get_reduced_table_data()
@@ -1046,9 +1055,8 @@ def test_volume_potential_with_identity_tables_matches_duffy(
     leaf = nlevels - 1
     knl = BiharmonicKernel(dim)
     # one table at the leaf level: the biharmonic is not scaled across levels
-    duffy = {repr(knl): [shared_table_cache(dim, "Biharmonic", q,
-                                            source_box_level=leaf,
-                                            queue=fp64_queue)]}
+    duffy = {repr(knl): [_duffy_table(shared_table_cache, dim, q, leaf,
+                                      queue=fp64_queue)]}
     identity = {repr(knl): [build_identity_table(dim, "Biharmonic", q,
                                                  source_box_level=leaf)[0]]}
 
