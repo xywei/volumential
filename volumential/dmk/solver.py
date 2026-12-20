@@ -170,6 +170,7 @@ class _OctantLevelMap:
     level: int
     slot_children_dev: tuple[cla.Array | None, ...]  # len 2**dim
     slot_parents_dev: tuple[cla.Array | None, ...]  # len 2**dim
+    shared_parents_dev: cla.Array | None = None
 
 
 def _upload_split_neighbors(
@@ -1370,6 +1371,7 @@ class DMKBoxTreeSolver:
                 kp_pslots = box_to_proxy_slot[v_pids[keep_proxy]]
                 slot_ch_dev: list[cla.Array | None] = []
                 slot_pa_dev: list[cla.Array | None] = []
+                slot_pa_host: list[np.ndarray | None] = []
                 for s in range(n_octants):
                     m_s = kp_slots == s
                     if bool(np.any(m_s)):
@@ -1378,19 +1380,31 @@ class DMKBoxTreeSolver:
                                 queue, np.ascontiguousarray(kp_cslots[m_s], dtype=np.int32)
                             )
                         )
-                        slot_pa_dev.append(
-                            cla.to_device(
-                                queue, np.ascontiguousarray(kp_pslots[m_s], dtype=np.int32)
-                            )
-                        )
+                        pa_h = np.ascontiguousarray(kp_pslots[m_s], dtype=np.int32)
+                        slot_pa_host.append(pa_h)
+                        slot_pa_dev.append(cla.to_device(queue, pa_h))
                     else:
                         slot_ch_dev.append(None)
+                        slot_pa_host.append(None)
                         slot_pa_dev.append(None)
+                active_pa = [
+                    (idx, arr)
+                    for idx, arr in enumerate(slot_pa_host)
+                    if arr is not None
+                ]
+                shared_pa_dev: cla.Array | None = None
+                if len(active_pa) >= 2:
+                    first_idx, first_pa = active_pa[0]
+                    if all(np.array_equal(first_pa, arr) for _, arr in active_pa[1:]):
+                        shared_pa_dev = slot_pa_dev[first_idx]
+                        for idx, _ in active_pa[1:]:
+                            slot_pa_dev[idx] = shared_pa_dev
                 self.octant_levels.append(
                     _OctantLevelMap(
                         level=lev,
                         slot_children_dev=tuple(slot_ch_dev),
                         slot_parents_dev=tuple(slot_pa_dev),
+                        shared_parents_dev=shared_pa_dev,
                     )
                 )
 
@@ -1496,11 +1510,26 @@ class DMKBoxTreeSolver:
             else None
             for pos_arr in streamed_pos_by_slot
         )
-        self._streamed_slot_parent_slots_dev: tuple[cla.Array | None, ...] = tuple(
+        streamed_pa_devs: list[cla.Array | None] = [
             cla.to_device(queue, np.ascontiguousarray(pa_arr, dtype=np.int32))
             if pa_arr.size > 0
             else None
             for pa_arr in streamed_pa_by_slot
+        ]
+        active_streamed_pa = [
+            (idx, pa_arr)
+            for idx, pa_arr in enumerate(streamed_pa_by_slot)
+            if pa_arr.size > 0
+        ]
+        self._streamed_shared_parent_slots_dev: cla.Array | None = None
+        if len(active_streamed_pa) >= 2:
+            first_idx, first_pa = active_streamed_pa[0]
+            if all(np.array_equal(first_pa, arr) for _, arr in active_streamed_pa[1:]):
+                self._streamed_shared_parent_slots_dev = streamed_pa_devs[first_idx]
+                for idx, _ in active_streamed_pa[1:]:
+                    streamed_pa_devs[idx] = self._streamed_shared_parent_slots_dev
+        self._streamed_slot_parent_slots_dev: tuple[cla.Array | None, ...] = tuple(
+            streamed_pa_devs
         )
 
         # Persistent compact proxy buffers (reused across evaluate() calls),
@@ -1797,15 +1826,18 @@ class DMKBoxTreeSolver:
         for arr in self._streamed_slot_gather_idx_dev:
             if arr is not None:
                 total += int(arr.nbytes)
+        seen_pa_ids: set[int] = set()
         for arr in self._streamed_slot_parent_slots_dev:
-            if arr is not None:
+            if arr is not None and id(arr) not in seen_pa_ids:
+                seen_pa_ids.add(id(arr))
                 total += int(arr.nbytes)
         for oct_map in self.octant_levels:
             for arr in oct_map.slot_children_dev:
                 if arr is not None:
                     total += int(arr.nbytes)
             for arr in oct_map.slot_parents_dev:
-                if arr is not None:
+                if arr is not None and id(arr) not in seen_pa_ids:
+                    seen_pa_ids.add(id(arr))
                     total += int(arr.nbytes)
         for lp_plan in raw_diff_plans:
             total += int(lp_plan.active_boxes_dev.nbytes)
@@ -3202,63 +3234,129 @@ class DMKBoxTreeSolver:
                 del leaf_proxy_q
 
         did_chunk_work = False
-        for slot, (gidx_dev, pa_slots_dev, leaf_pos_dev) in enumerate(
-            zip(
-                self._streamed_slot_gather_idx_dev,
-                self._streamed_slot_parent_slots_dev,
-                self._streamed_slot_leaf_pos_dev,
-                strict=True,
-            )
-        ):
-            if gidx_dev is None or pa_slots_dev is None:
-                continue
-            n_sl = int(pa_slots_dev.size)
+        if self._streamed_shared_parent_slots_dev is not None:
+            shared_pa = self._streamed_shared_parent_slots_dev
+            n_sl = int(shared_pa.size)
             if n_sl > leaf_chunk:
                 did_chunk_work = True
+            active_slots = [
+                (slot, gidx_dev, leaf_pos_dev)
+                for slot, (gidx_dev, leaf_pos_dev) in enumerate(
+                    zip(
+                        self._streamed_slot_gather_idx_dev,
+                        self._streamed_slot_leaf_pos_dev,
+                        strict=True,
+                    )
+                )
+                if gidx_dev is not None
+            ]
             for c0 in range(0, n_sl, leaf_chunk):
                 c1 = min(n_sl, c0 + leaf_chunk)
-                if (
-                    leaf_f16_bits_dev is not None
-                    and leaf_f16_scales_dev is not None
-                    and leaf_pos_dev is not None
-                ):
-                    leaf_q_flat, evt = _unpack_fp16_leaf_chunk(
-                        leaf_f16_bits_dev,
-                        leaf_f16_scales_dev,
-                        leaf_pos_dev[c0:c1],
-                        gidx_dev[c0:c1],
-                        evt,
-                    )
-                else:
-                    leaf_q_flat, evt = gather_leaf_particles(
+                coarsened_accum: cla.Array | None = None
+                for slot, gidx_dev, leaf_pos_dev in active_slots:
+                    if (
+                        leaf_f16_bits_dev is not None
+                        and leaf_f16_scales_dev is not None
+                        and leaf_pos_dev is not None
+                    ):
+                        leaf_q_flat, evt = _unpack_fp16_leaf_chunk(
+                            leaf_f16_bits_dev,
+                            leaf_f16_scales_dev,
+                            leaf_pos_dev[c0:c1],
+                            gidx_dev[c0:c1],
+                            evt,
+                        )
+                    else:
+                        leaf_q_flat, evt = gather_leaf_particles(
+                            queue,
+                            charges_tree_dev,
+                            gidx_dev[c0:c1],
+                            weights_dev=weights_tree_dev,
+                            transform=tf,
+                            wait_for=[evt],
+                            allocator=alloc,
+                        )
+                    leaf_q_nd = leaf_q_flat.reshape(c1 - c0, self.n_in, *q_shape)
+                    coarsened_accum, evt = tensor_contract_nd(
                         queue,
-                        charges_tree_dev,
-                        gidx_dev[c0:c1],
-                        weights_dev=weights_tree_dev,
+                        leaf_q_nd,
+                        self.leaf2parent_mats_dev[slot],
+                        out_dev=coarsened_accum,
+                        accumulate=(coarsened_accum is not None),
                         transform=tf,
                         wait_for=[evt],
                         allocator=alloc,
                     )
-                leaf_q_nd = leaf_q_flat.reshape(c1 - c0, self.n_in, *q_shape)
-                coarsened_q, evt = tensor_contract_nd(
-                    queue,
-                    leaf_q_nd,
-                    self.leaf2parent_mats_dev[slot],
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
-                del leaf_q_flat, leaf_q_nd
+                    del leaf_q_flat, leaf_q_nd
+                assert coarsened_accum is not None
                 evt = self._scatter_proxy(
-                    coarsened_q,
-                    pa_slots_dev[c0:c1],
+                    coarsened_accum,
+                    shared_pa[c0:c1],
                     proxy_q_shards,
                     accumulate=True,
                     transform=tf,
                     wait_for=[evt],
                     allocator=alloc,
                 )
-                del coarsened_q
+                del coarsened_accum
+        else:
+            for slot, (gidx_dev, pa_slots_dev, leaf_pos_dev) in enumerate(
+                zip(
+                    self._streamed_slot_gather_idx_dev,
+                    self._streamed_slot_parent_slots_dev,
+                    self._streamed_slot_leaf_pos_dev,
+                    strict=True,
+                )
+            ):
+                if gidx_dev is None or pa_slots_dev is None:
+                    continue
+                n_sl = int(pa_slots_dev.size)
+                if n_sl > leaf_chunk:
+                    did_chunk_work = True
+                for c0 in range(0, n_sl, leaf_chunk):
+                    c1 = min(n_sl, c0 + leaf_chunk)
+                    if (
+                        leaf_f16_bits_dev is not None
+                        and leaf_f16_scales_dev is not None
+                        and leaf_pos_dev is not None
+                    ):
+                        leaf_q_flat, evt = _unpack_fp16_leaf_chunk(
+                            leaf_f16_bits_dev,
+                            leaf_f16_scales_dev,
+                            leaf_pos_dev[c0:c1],
+                            gidx_dev[c0:c1],
+                            evt,
+                        )
+                    else:
+                        leaf_q_flat, evt = gather_leaf_particles(
+                            queue,
+                            charges_tree_dev,
+                            gidx_dev[c0:c1],
+                            weights_dev=weights_tree_dev,
+                            transform=tf,
+                            wait_for=[evt],
+                            allocator=alloc,
+                        )
+                    leaf_q_nd = leaf_q_flat.reshape(c1 - c0, self.n_in, *q_shape)
+                    coarsened_q, evt = tensor_contract_nd(
+                        queue,
+                        leaf_q_nd,
+                        self.leaf2parent_mats_dev[slot],
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del leaf_q_flat, leaf_q_nd
+                    evt = self._scatter_proxy(
+                        coarsened_q,
+                        pa_slots_dev[c0:c1],
+                        proxy_q_shards,
+                        accumulate=True,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del coarsened_q
         if did_chunk_work and alloc.held_blocks >= 24:
             evt.wait()
             alloc.free_held()
@@ -3267,35 +3365,74 @@ class DMKBoxTreeSolver:
         # Stage 2: Upward pass Proxy2Parent on stored proxy boxes
         # ------------------------------------------------------------------
         for oct_map in reversed(self.octant_levels):
-            for slot, (ch_dev, pa_dev) in enumerate(
-                zip(oct_map.slot_children_dev, oct_map.slot_parents_dev, strict=True)
-            ):
-                if ch_dev is None or pa_dev is None:
-                    continue
-                child_q, evt = self._gather_proxy(
-                    proxy_q_shards,
-                    ch_dev,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
-                coarsened_q, evt = tensor_contract_nd(
-                    queue,
-                    child_q,
-                    self.proxy2parent_mats_dev[slot],
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
-                evt = self._scatter_proxy(
-                    coarsened_q,
-                    pa_dev,
-                    proxy_q_shards,
-                    accumulate=True,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
+            if oct_map.shared_parents_dev is not None:
+                coarsened_accum_up: cla.Array | None = None
+                for slot, ch_dev in enumerate(oct_map.slot_children_dev):
+                    if ch_dev is None:
+                        continue
+                    child_q, evt = self._gather_proxy(
+                        proxy_q_shards,
+                        ch_dev,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    coarsened_accum_up, evt = tensor_contract_nd(
+                        queue,
+                        child_q,
+                        self.proxy2parent_mats_dev[slot],
+                        out_dev=coarsened_accum_up,
+                        accumulate=(coarsened_accum_up is not None),
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del child_q
+                if coarsened_accum_up is not None:
+                    evt = self._scatter_proxy(
+                        coarsened_accum_up,
+                        oct_map.shared_parents_dev,
+                        proxy_q_shards,
+                        accumulate=True,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del coarsened_accum_up
+            else:
+                for slot, (ch_dev, pa_dev) in enumerate(
+                    zip(
+                        oct_map.slot_children_dev,
+                        oct_map.slot_parents_dev,
+                        strict=True,
+                    )
+                ):
+                    if ch_dev is None or pa_dev is None:
+                        continue
+                    child_q, evt = self._gather_proxy(
+                        proxy_q_shards,
+                        ch_dev,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    coarsened_q, evt = tensor_contract_nd(
+                        queue,
+                        child_q,
+                        self.proxy2parent_mats_dev[slot],
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    evt = self._scatter_proxy(
+                        coarsened_q,
+                        pa_dev,
+                        proxy_q_shards,
+                        accumulate=True,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
 
         if snaps is not None:
             snaps["proxy_q_upward"] = self._dump_proxy_shards_host(
@@ -3623,35 +3760,70 @@ class DMKBoxTreeSolver:
         # Stage 5: Downward pass Parent2Child on stored proxy boxes
         # ------------------------------------------------------------------
         for oct_map in self.octant_levels:
-            for slot, (ch_dev, pa_dev) in enumerate(
-                zip(oct_map.slot_children_dev, oct_map.slot_parents_dev, strict=True)
-            ):
-                if ch_dev is None or pa_dev is None:
-                    continue
-                parent_u, evt = self._gather_proxy(
+            if oct_map.shared_parents_dev is not None:
+                parent_u_shared, evt = self._gather_proxy(
                     proxy_u_shards,
-                    pa_dev,
+                    oct_map.shared_parents_dev,
                     transform=tf,
                     wait_for=[evt],
                     allocator=alloc,
                 )
-                child_u, evt = tensor_contract_nd(
-                    queue,
-                    parent_u,
-                    self.parent2child_mats_dev[slot],
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
-                evt = self._scatter_proxy(
-                    child_u,
-                    ch_dev,
-                    proxy_u_shards,
-                    accumulate=True,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
-                )
+                for slot, ch_dev in enumerate(oct_map.slot_children_dev):
+                    if ch_dev is None:
+                        continue
+                    child_u, evt = tensor_contract_nd(
+                        queue,
+                        parent_u_shared,
+                        self.parent2child_mats_dev[slot],
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    evt = self._scatter_proxy(
+                        child_u,
+                        ch_dev,
+                        proxy_u_shards,
+                        accumulate=True,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del child_u
+                del parent_u_shared
+            else:
+                for slot, (ch_dev, pa_dev) in enumerate(
+                    zip(
+                        oct_map.slot_children_dev,
+                        oct_map.slot_parents_dev,
+                        strict=True,
+                    )
+                ):
+                    if ch_dev is None or pa_dev is None:
+                        continue
+                    parent_u, evt = self._gather_proxy(
+                        proxy_u_shards,
+                        pa_dev,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    child_u, evt = tensor_contract_nd(
+                        queue,
+                        parent_u,
+                        self.parent2child_mats_dev[slot],
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    evt = self._scatter_proxy(
+                        child_u,
+                        ch_dev,
+                        proxy_u_shards,
+                        accumulate=True,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
 
         # ------------------------------------------------------------------
         # Stage 6: Stored leaf Proxy2P + fused streamed Parent2Leaf
@@ -3697,44 +3869,82 @@ class DMKBoxTreeSolver:
                 )
                 del leaf_u_nd
 
-        for slot, (gidx_dev, pa_slots_dev) in enumerate(
-            zip(
-                self._streamed_slot_gather_idx_dev,
-                self._streamed_slot_parent_slots_dev,
-                strict=True,
-            )
-        ):
-            if gidx_dev is None or pa_slots_dev is None:
-                continue
-            n_sl = int(pa_slots_dev.size)
+        if self._streamed_shared_parent_slots_dev is not None:
+            shared_pa = self._streamed_shared_parent_slots_dev
+            n_sl = int(shared_pa.size)
+            active_slots_dn = [
+                (slot, gidx_dev)
+                for slot, gidx_dev in enumerate(self._streamed_slot_gather_idx_dev)
+                if gidx_dev is not None
+            ]
             for c0 in range(0, n_sl, leaf_chunk):
                 c1 = min(n_sl, c0 + leaf_chunk)
-                parent_u, evt = self._gather_proxy(
+                parent_u_shared, evt = self._gather_proxy(
                     proxy_u_shards,
-                    pa_slots_dev[c0:c1],
+                    shared_pa[c0:c1],
                     transform=tf,
                     wait_for=[evt],
                     allocator=alloc,
                 )
-                leaf_u_nd, evt = tensor_contract_nd(
-                    queue,
-                    parent_u,
-                    self.parent2leaf_mats_dev[slot],
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
+                for slot, gidx_dev in active_slots_dn:
+                    leaf_u_nd, evt = tensor_contract_nd(
+                        queue,
+                        parent_u_shared,
+                        self.parent2leaf_mats_dev[slot],
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    _, evt = scatter_add_leaf_particles(
+                        queue,
+                        leaf_u_nd.reshape(c1 - c0, self.n_out, self.n_q),
+                        gidx_dev[c0:c1],
+                        out_pot_tree_dev,
+                        accumulate=False,
+                        transform=tf,
+                        wait_for=[evt],
+                    )
+                    del leaf_u_nd
+                del parent_u_shared
+        else:
+            for slot, (gidx_dev, pa_slots_dev) in enumerate(
+                zip(
+                    self._streamed_slot_gather_idx_dev,
+                    self._streamed_slot_parent_slots_dev,
+                    strict=True,
                 )
-                del parent_u
-                _, evt = scatter_add_leaf_particles(
-                    queue,
-                    leaf_u_nd.reshape(c1 - c0, self.n_out, self.n_q),
-                    gidx_dev[c0:c1],
-                    out_pot_tree_dev,
-                    accumulate=False,
-                    transform=tf,
-                    wait_for=[evt],
-                )
-                del leaf_u_nd
+            ):
+                if gidx_dev is None or pa_slots_dev is None:
+                    continue
+                n_sl = int(pa_slots_dev.size)
+                for c0 in range(0, n_sl, leaf_chunk):
+                    c1 = min(n_sl, c0 + leaf_chunk)
+                    parent_u, evt = self._gather_proxy(
+                        proxy_u_shards,
+                        pa_slots_dev[c0:c1],
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    leaf_u_nd, evt = tensor_contract_nd(
+                        queue,
+                        parent_u,
+                        self.parent2leaf_mats_dev[slot],
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                    del parent_u
+                    _, evt = scatter_add_leaf_particles(
+                        queue,
+                        leaf_u_nd.reshape(c1 - c0, self.n_out, self.n_q),
+                        gidx_dev[c0:c1],
+                        out_pot_tree_dev,
+                        accumulate=False,
+                        transform=tf,
+                        wait_for=[evt],
+                    )
+                    del leaf_u_nd
 
         if snaps is not None:
             evt.wait()

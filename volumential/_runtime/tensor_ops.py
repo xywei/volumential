@@ -81,7 +81,9 @@ T_w = DType("T_w", default=Real, kind="inexact")
 
 # Typed symbolic dimensions and ragged families (no lint suppressions needed).
 n = Dim("n")
-nb, outer, n_in, n_out, inner = dims("nb outer n_in n_out inner")
+nb, boxes_per_wg, outer, n_in, n_out, inner = dims(
+    "nb boxes_per_wg outer n_in n_out inner"
+)
 n0, n1, n2, m0, m1, m2 = dims("n0 n1 n2 m0 m1 m2")
 n_src, n_dst, n_sel, stride = dims("n_src n_dst n_sel stride")
 n_ch, n_pts, n_leaves, n_q = dims("n_ch n_pts n_leaves n_q")
@@ -603,12 +605,13 @@ def contract_3d_slab_fwd_program(
 
 @kernel
 def contract_3d_box_fused(
-    x: Arr[Fin[nb], Fin[n0], Fin[n1], Fin[n2], T_x],
+    x: Arr[Fin[nb], Fin[boxes_per_wg], Fin[n0], Fin[n1], Fin[n2], T_x],
     a0: Arr[Fin[m0], Fin[n0], T_mat],
     a1: Arr[Fin[m1], Fin[n1], T_mat],
     a2_t: Arr[Fin[n2], Fin[m2], T_mat],
-    out: Arr[Fin[nb], Fin[m0], Fin[m1], Fin[m2], T_out],
+    out: Arr[Fin[nb], Fin[boxes_per_wg], Fin[m0], Fin[m1], Fin[m2], T_out],
     *,
+    boxes_per_wg: Const[int] = 1,
     n0: Const[int] = 9,
     n1: Const[int] = 9,
     n2: Const[int] = 9,
@@ -619,105 +622,156 @@ def contract_3d_box_fused(
     take_real: Const[bool] = False,
     accumulate: Const[bool] = False,
 ):
-    """1-workgroup-per-box plane-streaming fused 3D contraction with coalesced ``a2_t``.
+    """Plane-streaming fused 3D GPU contraction with coalesced ``a2_t`` and optional multi-box packing.
 
-    Streams input planes ``x[b, j0, :, :]`` once per box into a bank-conflict-free
+    Streams input planes ``x[b, bi, j0, :, :]`` once per box into a bank-conflict-free
     ``(n1, m2 + 1)`` ``__local`` slab after contracting axis 2, contracts axis 1
     into a scalar register, and accumulates axis 0 into unrolled per-item
-    registers (writing coalesced along ``i2``).  When ``tile_m0 < m0``, chunks
-    ``m0`` inside the same work-group to keep register footprint ``<= 128 B``
-    without launching multiple work-groups per box.
+    registers (writing coalesced along ``i2``).  When ``boxes_per_wg > 1``, packs
+    multiple boxes per work-group along ``l.2`` to eliminate warp-tail waste on
+    small-WG 3D shapes.  When ``tile_m0 < m0``, chunks ``m0`` inside the same
+    work-group to keep register footprint ``<= 128 B``.
     """
-    for b in x.dom:
-        if tile_m0 >= m0:
-            acc = scratch((m1, m2, m0), dtype=T_out)
-            for i1_z in acc.dom:
-                for i2_z in acc.dom[i1_z]:
-                    for i0_z in acc.dom[i1_z, i2_z]:
-                        acc[i1_z, i2_z, i0_z] = 0.0
-            for j0 in x.dom[b]:
-                t0 = scratch((n1, m2 + 1), dtype=T_mat)
-                v_buf = scratch((m1, m2 + 1), dtype=T_mat)
-                for j1_a in a1.dom[0]:
-                    for i2_a in a2_t.dom[0]:
-                        t0[j1_a, i2_a] = reduce_sum(
-                            x[b, j0, j1_a, j2] * a2_t[j2, i2_a]
-                            for j2 in a2_t.dom
-                        )
-                for i1_v in a1.dom:
-                    for i2_v in a2_t.dom[0]:
-                        v_buf[i1_v, i2_v] = reduce_sum(
-                            t0[j1_b, i2_v] * a1[i1_v, j1_b]
-                            for j1_b in a1.dom[i1_v]
-                        )
-                for i1_c in acc.dom:
-                    for i2_c in acc.dom[i1_c]:
-                        for i0_c in acc.dom[i1_c, i2_c]:
-                            if take_real:
-                                acc[i1_c, i2_c, i0_c] += real(
-                                    a0[i0_c, j0] * v_buf[i1_c, i2_c]
-                                )
+    if boxes_per_wg > 1:
+        for b in x.dom:
+            acc = scratch((boxes_per_wg, m1, m2, m0), dtype=T_out)
+            for bi_z in acc.dom:
+                for i1_z in acc.dom[bi_z]:
+                    for i2_z in acc.dom[bi_z, i1_z]:
+                        for i0_z in acc.dom[bi_z, i1_z, i2_z]:
+                            acc[bi_z, i1_z, i2_z, i0_z] = 0.0
+            for j0 in a0.dom[0]:
+                t0 = scratch((boxes_per_wg, n1, m2 + 1), dtype=T_mat)
+                v_buf = scratch((boxes_per_wg, m1, m2 + 1), dtype=T_mat)
+                for bi_a in x.dom[b]:
+                    for j1_a in a1.dom[0]:
+                        for i2_a in a2_t.dom[0]:
+                            t0[bi_a, j1_a, i2_a] = reduce_sum(
+                                x[b, bi_a, j0, j1_a, j2] * a2_t[j2, i2_a]
+                                for j2 in a2_t.dom
+                            )
+                for bi_v in x.dom[b]:
+                    for i1_v in a1.dom:
+                        for i2_v in a2_t.dom[0]:
+                            v_buf[bi_v, i1_v, i2_v] = reduce_sum(
+                                t0[bi_v, j1_b, i2_v] * a1[i1_v, j1_b]
+                                for j1_b in a1.dom[i1_v]
+                            )
+                for bi_c in acc.dom:
+                    for i1_c in acc.dom[bi_c]:
+                        for i2_c in acc.dom[bi_c, i1_c]:
+                            for i0_c in acc.dom[bi_c, i1_c, i2_c]:
+                                if take_real:
+                                    acc[bi_c, i1_c, i2_c, i0_c] += real(
+                                        a0[i0_c, j0] * v_buf[bi_c, i1_c, i2_c]
+                                    )
+                                else:
+                                    acc[bi_c, i1_c, i2_c, i0_c] += (
+                                        a0[i0_c, j0] * v_buf[bi_c, i1_c, i2_c]
+                                    )
+            for bi_w in acc.dom:
+                for i1_w in acc.dom[bi_w]:
+                    for i2_w in acc.dom[bi_w, i1_w]:
+                        for i0_w in acc.dom[bi_w, i1_w, i2_w]:
+                            if accumulate:
+                                out[b, bi_w, i0_w, i1_w, i2_w] += acc[
+                                    bi_w, i1_w, i2_w, i0_w
+                                ]
                             else:
-                                acc[i1_c, i2_c, i0_c] += (
-                                    a0[i0_c, j0] * v_buf[i1_c, i2_c]
-                                )
-            for i1_w in acc.dom:
-                for i2_w in acc.dom[i1_w]:
-                    for i0_w in acc.dom[i1_w, i2_w]:
-                        if accumulate:
-                            out[b, i0_w, i1_w, i2_w] += acc[i1_w, i2_w, i0_w]
-                        else:
-                            out[b, i0_w, i1_w, i2_w] = acc[i1_w, i2_w, i0_w]
-        else:
-            n_c0_c = (m0 + tile_m0 - 1) // tile_m0
-            for c0 in a0.dom:
-                if c0 < n_c0_c:
-                    acc = scratch((m1, m2, tile_m0), dtype=T_out)
-                    for i1_z in acc.dom:
-                        for i2_z in acc.dom[i1_z]:
-                            for i0_z in acc.dom[i1_z, i2_z]:
-                                acc[i1_z, i2_z, i0_z] = 0.0
-                    for j0 in x.dom[b]:
-                        t0 = scratch((n1, m2 + 1), dtype=T_mat)
-                        v_buf = scratch((m1, m2 + 1), dtype=T_mat)
-                        for j1_a in a1.dom[0]:
-                            for i2_a in a2_t.dom[0]:
-                                t0[j1_a, i2_a] = reduce_sum(
-                                    x[b, j0, j1_a, j2] * a2_t[j2, i2_a]
-                                    for j2 in a2_t.dom
-                                )
-                        for i1_v in a1.dom:
-                            for i2_v in a2_t.dom[0]:
-                                v_buf[i1_v, i2_v] = reduce_sum(
-                                    t0[j1_b, i2_v] * a1[i1_v, j1_b]
-                                    for j1_b in a1.dom[i1_v]
-                                )
-                        for i1_c in acc.dom:
-                            for i2_c in acc.dom[i1_c]:
-                                for i0_c in acc.dom[i1_c, i2_c]:
-                                    i0_g = c0 * tile_m0 + i0_c
-                                    if i0_g < m0:
-                                        if take_real:
-                                            acc[i1_c, i2_c, i0_c] += real(
-                                                a0[i0_g, j0] * v_buf[i1_c, i2_c]
-                                            )
+                                out[b, bi_w, i0_w, i1_w, i2_w] = acc[
+                                    bi_w, i1_w, i2_w, i0_w
+                                ]
+    else:
+        for b in x.dom:
+            if tile_m0 >= m0:
+                acc = scratch((m1, m2, m0), dtype=T_out)
+                for i1_z in acc.dom:
+                    for i2_z in acc.dom[i1_z]:
+                        for i0_z in acc.dom[i1_z, i2_z]:
+                            acc[i1_z, i2_z, i0_z] = 0.0
+                for j0 in a0.dom[0]:
+                    t0 = scratch((n1, m2 + 1), dtype=T_mat)
+                    v_buf = scratch((m1, m2 + 1), dtype=T_mat)
+                    for j1_a in a1.dom[0]:
+                        for i2_a in a2_t.dom[0]:
+                            t0[j1_a, i2_a] = reduce_sum(
+                                x[b, 0, j0, j1_a, j2] * a2_t[j2, i2_a]
+                                for j2 in a2_t.dom
+                            )
+                    for i1_v in a1.dom:
+                        for i2_v in a2_t.dom[0]:
+                            v_buf[i1_v, i2_v] = reduce_sum(
+                                t0[j1_b, i2_v] * a1[i1_v, j1_b]
+                                for j1_b in a1.dom[i1_v]
+                            )
+                    for i1_c in acc.dom:
+                        for i2_c in acc.dom[i1_c]:
+                            for i0_c in acc.dom[i1_c, i2_c]:
+                                if take_real:
+                                    acc[i1_c, i2_c, i0_c] += real(
+                                        a0[i0_c, j0] * v_buf[i1_c, i2_c]
+                                    )
+                                else:
+                                    acc[i1_c, i2_c, i0_c] += (
+                                        a0[i0_c, j0] * v_buf[i1_c, i2_c]
+                                    )
+                for i1_w in acc.dom:
+                    for i2_w in acc.dom[i1_w]:
+                        for i0_w in acc.dom[i1_w, i2_w]:
+                            if accumulate:
+                                out[b, 0, i0_w, i1_w, i2_w] += acc[i1_w, i2_w, i0_w]
+                            else:
+                                out[b, 0, i0_w, i1_w, i2_w] = acc[i1_w, i2_w, i0_w]
+            else:
+                n_c0_c = (m0 + tile_m0 - 1) // tile_m0
+                for c0 in a0.dom:
+                    if c0 < n_c0_c:
+                        acc = scratch((m1, m2, tile_m0), dtype=T_out)
+                        for i1_z in acc.dom:
+                            for i2_z in acc.dom[i1_z]:
+                                for i0_z in acc.dom[i1_z, i2_z]:
+                                    acc[i1_z, i2_z, i0_z] = 0.0
+                        for j0 in a0.dom[0]:
+                            t0 = scratch((n1, m2 + 1), dtype=T_mat)
+                            v_buf = scratch((m1, m2 + 1), dtype=T_mat)
+                            for j1_a in a1.dom[0]:
+                                for i2_a in a2_t.dom[0]:
+                                    t0[j1_a, i2_a] = reduce_sum(
+                                        x[b, 0, j0, j1_a, j2] * a2_t[j2, i2_a]
+                                        for j2 in a2_t.dom
+                                    )
+                            for i1_v in a1.dom:
+                                for i2_v in a2_t.dom[0]:
+                                    v_buf[i1_v, i2_v] = reduce_sum(
+                                        t0[j1_b, i2_v] * a1[i1_v, j1_b]
+                                        for j1_b in a1.dom[i1_v]
+                                    )
+                            for i1_c in acc.dom:
+                                for i2_c in acc.dom[i1_c]:
+                                    for i0_c in acc.dom[i1_c, i2_c]:
+                                        i0_g = c0 * tile_m0 + i0_c
+                                        if i0_g < m0:
+                                            if take_real:
+                                                acc[i1_c, i2_c, i0_c] += real(
+                                                    a0[i0_g, j0] * v_buf[i1_c, i2_c]
+                                                )
+                                            else:
+                                                acc[i1_c, i2_c, i0_c] += (
+                                                    a0[i0_g, j0] * v_buf[i1_c, i2_c]
+                                                )
+                        for i1_w in acc.dom:
+                            for i2_w in acc.dom[i1_w]:
+                                for i0_w in acc.dom[i1_w, i2_w]:
+                                    i0_gw = c0 * tile_m0 + i0_w
+                                    if i0_gw < m0:
+                                        if accumulate:
+                                            out[b, 0, i0_gw, i1_w, i2_w] += acc[
+                                                i1_w, i2_w, i0_w
+                                            ]
                                         else:
-                                            acc[i1_c, i2_c, i0_c] += (
-                                                a0[i0_g, j0] * v_buf[i1_c, i2_c]
-                                            )
-                    for i1_w in acc.dom:
-                        for i2_w in acc.dom[i1_w]:
-                            for i0_w in acc.dom[i1_w, i2_w]:
-                                i0_gw = c0 * tile_m0 + i0_w
-                                if i0_gw < m0:
-                                    if accumulate:
-                                        out[b, i0_gw, i1_w, i2_w] += acc[
-                                            i1_w, i2_w, i0_w
-                                        ]
-                                    else:
-                                        out[b, i0_gw, i1_w, i2_w] = acc[
-                                            i1_w, i2_w, i0_w
-                                        ]
+                                            out[b, 0, i0_gw, i1_w, i2_w] = acc[
+                                                i1_w, i2_w, i0_w
+                                            ]
 
 
 @program
@@ -1857,6 +1911,63 @@ def _choose_3d_box_params(
     return None if best is None else best[1]
 
 
+def _warp_tail_waste(wg_size: int, warp_size: int = 32) -> float:
+    """Return fractional idle SIMD lanes on a ``warp_size``-lane GPU warp."""
+    padded = ((wg_size + warp_size - 1) // warp_size) * warp_size
+    return 1.0 - (wg_size / padded)
+
+
+def _choose_3d_box_bpw(
+    shape_in: tuple[int, int, int],
+    shape_out: tuple[int, int, int],
+    work_itemsize: int,
+    out_itemsize: int,
+    local_mem_budget: int,
+    wg_limits: tuple[int, int, int, int],
+    params: tuple[int, int, int, int],
+    requested_bpw: int | str = "auto",
+) -> int:
+    """Choose multi-box-per-WG packing factor ``boxes_per_wg`` for ``contract_3d_box_fused``."""
+    wg0, l1, _tile_m0, n_c0 = params
+    _i0, i1, _i2 = shape_in
+    _o0, o1, o2 = shape_out
+    max_wg, _max_l0, _max_l1, max_l2 = wg_limits
+    if wg0 != 1 or n_c0 != 1 or l1 != o1:
+        return 1
+    wg_single = o2 * o1
+    t0_bytes = i1 * (o2 + 1) * work_itemsize
+    loc_cap = min(12 * 1024, max(t0_bytes, int(local_mem_budget) // 2))
+
+    if requested_bpw != "auto":
+        bpw_req = int(requested_bpw)
+        if bpw_req <= 1:
+            return 1
+        if (
+            bpw_req <= max_l2
+            and wg_single * bpw_req <= max_wg
+            and bpw_req * t0_bytes <= loc_cap
+        ):
+            return bpw_req
+        return 1
+
+    if wg_single >= 160:
+        return 1
+    base_waste = _warp_tail_waste(wg_single)
+    max_packed_wg = 384 if max_wg >= 512 else 192
+    for bpw in (4, 2):
+        wg_packed = wg_single * bpw
+        if bpw > max_l2 or wg_packed > min(max_wg, max_packed_wg):
+            continue
+        if bpw * t0_bytes > loc_cap:
+            continue
+        # On narrow-WG integrated GPUs, avoid oversubscribing FP64 EU groups.
+        if max_wg < 512 and out_itemsize >= 8 and wg_packed > 128:
+            continue
+        if _warp_tail_waste(wg_packed) <= base_waste - 0.03:
+            return bpw
+    return 1
+
+
 @lru_cache(maxsize=128)
 def _fused_3d_box_contract_plan_cached(
     shape_in: tuple[int, int, int],
@@ -1868,8 +1979,9 @@ def _fused_3d_box_contract_plan_cached(
     accumulate: bool,
     local_mem_budget: int,
     wg_limits: tuple[int, int, int, int],
-) -> tuple[Schedule, int] | None:
-    """Cached 1-WG-per-box fused GPU 3D schedule returning ``(schedule, n_c0)``."""
+    requested_bpw: int | str = 1,
+) -> tuple[Schedule, int, int] | None:
+    """Cached fused GPU 3D schedule returning ``(schedule, n_c0, boxes_per_wg)``."""
     i0, i1, i2 = shape_in
     o0, o1, o2 = shape_out
     dx = np.dtype(x_dtype_name)
@@ -1886,9 +1998,20 @@ def _fused_3d_box_contract_plan_cached(
     if params is None:
         return None
     wg0, l1, tile_m0, n_c0 = params
+    bpw = _choose_3d_box_bpw(
+        shape_in,
+        shape_out,
+        df.itemsize,
+        do.itemsize,
+        local_mem_budget,
+        wg_limits,
+        params,
+        requested_bpw=requested_bpw,
+    )
 
     k = contract_3d_box_fused.specialize(
         {T_x: dx.type, T_mat: df.type, T_out: do.type},
+        boxes_per_wg=bpw,
         n0=i0,
         n1=i1,
         n2=i2,
@@ -1899,12 +2022,28 @@ def _fused_3d_box_contract_plan_cached(
         take_real=take_real,
         accumulate=accumulate,
     )
-    sched = Schedule(k, target="opencl").contract(k.t0, memory="local", pad=(0, 1))
-    if wg0 > 1:
+    t0_pad = (0, 0, 1) if bpw > 1 else (0, 1)
+    sched = Schedule(k, target="opencl").contract(k.t0, memory="local", pad=t0_pad)
+    if wg0 > 1 and bpw == 1:
         sched = sched.contract(k.v_buf, memory="local", pad=(0, 1))
     sched = sched.on_groups(k.b, axis=0).on_items(
         k.i2_z, k.i2_a, k.i2_v, k.i2_c, k.i2_w, axis=0
     )
+    if bpw > 1:
+        if i1 > o1:
+            sched = sched.split(k.j1_a, o1)
+            j1_a_1 = k.j1_a.inner
+        else:
+            j1_a_1 = k.j1_a
+        sched = (
+            sched.on_items(k.i1_z, j1_a_1, k.i1_v, k.i1_c, k.i1_w, axis=1)
+            .on_items(k.bi_z, k.bi_a, k.bi_v, k.bi_c, k.bi_w, axis=2)
+            .unroll(k.i0_z)
+            .unroll(k.i0_c)
+            .unroll(k.i0_w)
+        )
+        return (sched, n_c0, bpw)
+
     if l1 < o1:
         sched = (
             sched.split(k.i1_z, l1)
@@ -1965,10 +2104,10 @@ def _fused_3d_box_contract_plan_cached(
             .unroll(k.i1_c.outer)
             .unroll(k.i1_w.outer)
         )
-    return (sched, n_c0)
+    return (sched, n_c0, 1)
 
 
-def fused_3d_box_contract_plan(
+def fused_3d_box_contract_spec(
     shape_in: Sequence[int],
     shape_out: Sequence[int],
     *,
@@ -1978,14 +2117,13 @@ def fused_3d_box_contract_plan(
     accumulate: bool = False,
     cl_device: Any = None,
     local_mem_budget: int | None = None,
-) -> tuple[Schedule, int] | None:
-    """Build a verified 1-WG-per-box GPU 3D schedule returning ``(schedule, n_c0)``.
+    boxes_per_wg: int | str = "auto",
+) -> tuple[Schedule, int, int] | None:
+    """Build a verified fused GPU 3D schedule returning ``(schedule, n_c0, boxes_per_wg)``.
 
-    Streams each input plane ``x[b, j0, :, :]`` once per box through a padded
-    ``(n1, m2 + 1)`` ``__local`` slab (``<= 7 KiB`` across ``q = 6..16``) and
-    accumulates axis 0 in unrolled registers (``<= 128 B`` private memory,
-    zero strided global accesses, and zero high-severity warnings), eliminating
-    the ``m0``-fold HBM read amplification of slab-tiled work-groups.
+    With ``boxes_per_wg="auto"``, packs 2 or 4 boxes per work-group on small-WG
+    shapes to minimize GPU warp-tail waste while keeping ``__local <= 12 KiB``,
+    ``__private <= 128 B``, and zero high-severity cost-model warnings.
     """
     s_in = tuple(int(v) for v in shape_in)
     s_out = tuple(int(v) for v in shape_out)
@@ -2000,6 +2138,9 @@ def fused_3d_box_contract_plan(
     take_real = _is_complex_dtype(dw) and not _is_complex_dtype(out_dt)
     budget = _local_mem_budget_bytes(cl_device, local_mem_budget)
     wg_limits = _device_3d_box_wg_limits(cl_device)
+    req_bpw: int | str = (
+        "auto" if boxes_per_wg == "auto" else max(1, int(boxes_per_wg))
+    )
     return _fused_3d_box_contract_plan_cached(
         s_in,
         s_out,
@@ -2010,7 +2151,42 @@ def fused_3d_box_contract_plan(
         bool(accumulate),
         budget,
         wg_limits,
+        req_bpw,
     )
+
+
+def fused_3d_box_contract_plan(
+    shape_in: Sequence[int],
+    shape_out: Sequence[int],
+    *,
+    x_dtype: np.dtype | type = np.float64,
+    mat_dtype: np.dtype | type = np.float64,
+    out_dtype: np.dtype | type | None = None,
+    accumulate: bool = False,
+    cl_device: Any = None,
+    local_mem_budget: int | None = None,
+    boxes_per_wg: int | str = 1,
+) -> tuple[Schedule, int] | None:
+    """Build a verified 1-WG-per-box (or packed) GPU 3D schedule returning ``(schedule, n_c0)``.
+
+    Streams each input plane ``x[b, bi, j0, :, :]`` once per box through a padded
+    ``(n1, m2 + 1)`` ``__local`` slab (``<= 12 KiB`` across ``q = 6..16``) and
+    accumulates axis 0 in unrolled registers (``<= 128 B`` private memory,
+    zero strided global accesses, and zero high-severity warnings), eliminating
+    the ``m0``-fold HBM read amplification of slab-tiled work-groups.
+    """
+    spec = fused_3d_box_contract_spec(
+        shape_in,
+        shape_out,
+        x_dtype=x_dtype,
+        mat_dtype=mat_dtype,
+        out_dtype=out_dtype,
+        accumulate=accumulate,
+        cl_device=cl_device,
+        local_mem_budget=local_mem_budget,
+        boxes_per_wg=boxes_per_wg,
+    )
+    return None if spec is None else (spec[0], spec[1])
 
 
 def fused_3d_box_contract_schedule(
@@ -2566,9 +2742,9 @@ def tensor_contract_nd(
             and transform_kind == "gpu"
             and max(n_in_total, n_out_total) >= 216
         )
-        box_plan: tuple[Schedule, int] | None = None
+        box_spec: tuple[Schedule, int, int] | None = None
         if prefer_box_3d:
-            box_plan = fused_3d_box_contract_plan(
+            box_spec = fused_3d_box_contract_spec(
                 in_axes,
                 out_axes,
                 x_dtype=x_dtype,
@@ -2576,9 +2752,10 @@ def tensor_contract_nd(
                 out_dtype=resolved_out_dtype,
                 accumulate=bool(accumulate),
                 cl_device=queue.device,
+                boxes_per_wg="auto",
             )
-        if box_plan is not None:
-            box_sched, _n_c0_val = box_plan
+        if box_spec is not None:
+            box_sched, _n_c0_val, bpw_val = box_spec
             if any(np.dtype(m.dtype) != tf_dtype for m in mats):
                 cast_deps = collect_events(wait_for, *mats)
                 if cast_deps:
@@ -2616,16 +2793,70 @@ def tensor_contract_nd(
                 a2_t,
             )
             try:
-                evt = box_sched.launch(
-                    queue,
-                    wait_for=events or None,
-                    auto_events=True,
-                    x=cur.reshape((batch_size, *in_axes)),
-                    a0=mats_cast[0],
-                    a1=mats_cast[1],
-                    a2_t=a2_t,
-                    out=out_arr.reshape((batch_size, *out_axes)),
-                )
+                cur_4d = cur.reshape((batch_size, *in_axes))
+                out_4d = out_arr.reshape((batch_size, *out_axes))
+                if bpw_val > 1 and batch_size >= bpw_val:
+                    nb_bulk = (batch_size // bpw_val) * bpw_val
+                    nb_rem = batch_size - nb_bulk
+                    evt = box_sched.launch(
+                        queue,
+                        wait_for=events or None,
+                        auto_events=True,
+                        x=cur_4d[:nb_bulk].reshape((nb_bulk // bpw_val, bpw_val, *in_axes)),
+                        a0=mats_cast[0],
+                        a1=mats_cast[1],
+                        a2_t=a2_t,
+                        out=out_4d[:nb_bulk].reshape(
+                            (nb_bulk // bpw_val, bpw_val, *out_axes)
+                        ),
+                    )
+                    if nb_rem > 0:
+                        rem_spec = fused_3d_box_contract_spec(
+                            in_axes,
+                            out_axes,
+                            x_dtype=x_dtype,
+                            mat_dtype=tf_dtype,
+                            out_dtype=resolved_out_dtype,
+                            accumulate=bool(accumulate),
+                            cl_device=queue.device,
+                            boxes_per_wg=1,
+                        )
+                        assert rem_spec is not None
+                        evt = rem_spec[0].launch(
+                            queue,
+                            wait_for=[evt],
+                            auto_events=True,
+                            x=cur_4d[nb_bulk:].reshape((nb_rem, 1, *in_axes)),
+                            a0=mats_cast[0],
+                            a1=mats_cast[1],
+                            a2_t=a2_t,
+                            out=out_4d[nb_bulk:].reshape((nb_rem, 1, *out_axes)),
+                        )
+                else:
+                    launch_sched = box_sched
+                    if bpw_val > 1:
+                        one_spec = fused_3d_box_contract_spec(
+                            in_axes,
+                            out_axes,
+                            x_dtype=x_dtype,
+                            mat_dtype=tf_dtype,
+                            out_dtype=resolved_out_dtype,
+                            accumulate=bool(accumulate),
+                            cl_device=queue.device,
+                            boxes_per_wg=1,
+                        )
+                        assert one_spec is not None
+                        launch_sched = one_spec[0]
+                    evt = launch_sched.launch(
+                        queue,
+                        wait_for=events or None,
+                        auto_events=True,
+                        x=cur_4d.reshape((batch_size, 1, *in_axes)),
+                        a0=mats_cast[0],
+                        a1=mats_cast[1],
+                        a2_t=a2_t,
+                        out=out_4d.reshape((batch_size, 1, *out_axes)),
+                    )
                 attach_event(out_arr, evt)
                 return out_arr, evt
             except cl.LogicError as exc:
