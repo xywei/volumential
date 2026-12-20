@@ -100,15 +100,17 @@ SUPPORTED_IDENTITY_KERNELS = (
 AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS[:6]
 
 _ORDER_LIMITS: dict[tuple[int, str], int] = {
-    (3, "Laplace-Dx"): 12,
-    (3, "Laplace-Dy"): 12,
-    (3, "Laplace-Dz"): 12,
+    (3, "Laplace-Dx"): 14,
+    (3, "Laplace-Dy"): 14,
+    (3, "Laplace-Dz"): 14,
 }
 
 #: Highest order built per pair, where it is below the configuration's
 #: ``max_q_order``.  The 3D gradient tables are built, measured against
-#: high-precision references and tested at orders 1 to 12; above that the
-#: builder refuses, and Duffy quadrature builds them.  Read-only.
+#: high-precision references and tested at orders 1 to 14.  At order 15 the
+#: hardest rows measured exceed the gradients' bar, 5e-12 of the table scale
+#: (5.5e-12), so above 14 the builder refuses, and Duffy quadrature builds
+#: them.  Read-only.
 IDENTITY_ORDER_LIMITS: Mapping[tuple[int, str], int] = MappingProxyType(
     _ORDER_LIMITS)
 
@@ -162,6 +164,11 @@ class IdentityBuildCertificate:
     :attr dim: the spatial dimension of the table.
     :attr kernel_type: the table's kernel name, as in
         :data:`SUPPORTED_IDENTITY_KERNELS`.
+    :attr rows_beyond_budget: rows planned beyond the node budget, because
+        they have no admissible route within it (see
+        :class:`~volumential.tables.identity.routes.IdentityBuildConfig`).
+        Not part of the provenance, whose ``max_row_nodes`` and
+        ``max_face_nodes`` show such a build.
     """
 
     q_order: int
@@ -184,6 +191,7 @@ class IdentityBuildCertificate:
     seconds: Mapping[str, float] = field(default_factory=dict)
     dim: int = 3
     kernel_type: str = "Laplace"
+    rows_beyond_budget: int = 0
 
     def as_provenance(self) -> dict[str, Any]:
         """Scalar summary for ``register_external_table(provenance=...)``.
@@ -501,7 +509,10 @@ def build_identity_table(
     under the symmetries of the box that keep its axis, with a sign where
     they reverse it, so it stores about three times as many representatives
     as the potential's; Volumential's enumeration of them takes memory of the
-    order of the full table (about 17 bytes per entry, ``139 q^6`` entries).
+    order of the full table (16 bytes kept per entry, ``139 q^6`` entries,
+    and more while it runs): a whole table at order 11 peaked at 5.5 GiB,
+    and order 12 needs more than 8 GiB.  A 3D potential table holds about
+    100 bytes per stored entry while it is built (6.6 GiB at order 17).
 
     :arg dim: spatial dimension, 2 or 3.
     :arg kernel_type: ``"Laplace"``, ``"Laplace-Dx"``, ``"Laplace-Dy"``,
@@ -638,6 +649,8 @@ def build_identity_table(
         },
         dim=dim,
         kernel_type=kernel_type,
+        rows_beyond_budget=(0 if plan.beyond_budget is None
+                            else int(np.sum(plan.beyond_budget))),
     )
     for key, val in certificate.as_provenance().items():
         setattr(table, f"provenance_{key}", val)

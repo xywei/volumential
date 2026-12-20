@@ -73,15 +73,27 @@ the displacement taken from source to target, as for the `Laplace-Dx` and
 In 3D the gradient tables are `"Laplace-Dx"`, `"Laplace-Dy"` and
 `"Laplace-Dz"`, the derivatives of $1/(4\pi r)$ in the target's
 coordinates, as for the table manager's kernels of those names, up to
-order 12:
+order 14:
 
 ```python
 dz_table, certificate = build_identity_table(3, "Laplace-Dz", 8)
 ```
 
-Above order 12 the call raises `NotImplementedError` before any work; build
+Above order 14 the call raises `NotImplementedError` before any work; build
 those tables by Duffy quadrature, which is what the table manager's
-automatic builder does for them. A gradient table scales with one power of
+automatic builder does for them.
+
+Orders 12 to 14 are accepted, and every row there has a route and meets the
+accuracy bar, but a whole gradient table at those orders needs more memory
+than a machine of 8 GiB has: the enumeration of its stored entries holds
+arrays over all $139 q^6$ table entries. The order-11 table peaked at
+5.5 GiB, and at order 12 the enumeration alone passed 8 GiB; no whole table
+above order 11 has been built in the measurements
+({ref}`identity-attained-order-limits`). Below order 12 the memory is
+modest, and at any supported order so are
+[rows at chosen targets](#rows-at-arbitrary-targets).
+
+A gradient table scales with one power of
 the box width, so one level-0 table serves every level, as for a Duffy-built
 gradient table.
 
@@ -246,13 +258,26 @@ times.
   scale, the threshold is set for.
 - `quadrature_tolerance` ($10^{-17}$): the Gauss truncation target of the
   node counts.
-- `row_node_cap` ($8q + 32$) and `face_node_cap` ($32q$): the most Gauss
-  nodes per axis of a quadrature row and of a semi-analytic face. In 2D
-  every edge has a closed form, so `face_node_cap` does not apply.
+- `row_node_cap` and `face_node_cap` (unset): the Gauss nodes per axis of a
+  quadrature row and of a semi-analytic face. Unset, they are a budget,
+  $8q + 32$ and $32q$: every row is planned within it first, and only a row
+  with no route within the budget is planned again with up to
+  `node_ceiling` nodes. Set to an integer, a cap is a hard limit for its
+  own count, the row axis or the face, as in earlier releases; a count whose
+  cap is unset stays a budget. In 2D every edge has a closed form, so
+  `face_node_cap` does not apply.
+- `node_ceiling` (2,048): the most Gauss nodes a row axis or
+  a face may use beyond the budget. It guards against a runaway count; no
+  row of a supported table comes near it (the largest count measured is
+  given in {doc}`../benchmarks/identity-attained-order`).
 - `max_q_order` (16): the highest order accepted, a positive integer. The
   tests cover orders 1 to 16; a higher value is accepted at the caller's
-  discretion, and rows without an admissible route are still refused. The
-  3D gradient tables have their own limit, 12
+  discretion, and rows without an admissible route are still refused. Above
+  16 the hardest rows of the 3D Laplace and biharmonic tables were measured
+  within $10^{-12}$ of the table scale up to order 24, and those of the 2D
+  tables up to order 32; what limits those tables there is the memory and
+  time of a whole table ({doc}`../benchmarks/identity-attained-order`). The
+  3D gradient tables have their own limit, 14
   ({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`), which
   no setting raises: above it they are refused with `NotImplementedError`,
   which points to Duffy quadrature, whatever `max_q_order` is, and an order
@@ -260,22 +285,31 @@ times.
   {func}`~volumential.tables.identity.layout.max_identity_order`
   gives the order limit of a pair under a configuration.
 
-A row with no admissible route raises
+A row with no admissible route within the ceiling (or within the caps, where
+they are set) raises
 {class}`~volumential.tables.identity.routes.IdentityRouteError`, which names the
-target, its growth indicator and node counts. The builder has no fallback,
-and nothing is returned or registered. Raising the caps admits more rows to
-the quadrature routes. With the defaults no row is refused at any supported
-order, in 2D or 3D, for any of the supported tables.
+target, its growth indicator, the node counts it needs and the setting to
+raise. The builder has no fallback, and nothing is returned or registered.
+With the defaults no row is refused at any supported order, in 2D or 3D,
+for any of the supported tables. The certificate's `rows_beyond_budget`
+counts the rows that used more nodes than the budget. They are rows next
+to a corner of the box: in the supported range only the 3D gradient tables
+at order 14 have them (8 rows over all cases; the certificate counts the
+stored rows among them); with `max_q_order`
+raised, the 3D biharmonic from order 18 and the 3D Laplace potential from
+order 20 have them too, and the 2D tables have none up to order 32
+({doc}`../benchmarks/identity-attained-order`).
 
 ## Supported range
 
-This release builds, on uncut source boxes at orders 1 to 16 (1 to 12 for
-the 3D gradients):
+This release builds, on uncut source boxes at orders 1 to 16 (1 to 14 for
+the 3D gradients, whose whole tables above order 11 need more than 8 GiB of
+memory):
 
 | `dim` | `kernel_type` | table |
 |---:|---|---|
 | 3 | `"Laplace"` | $1/(4\pi r)$ |
-| 3 | `"Laplace-Dx"`, `"Laplace-Dy"`, `"Laplace-Dz"` | its derivative in the target's $x$, $y$, $z$, orders 1 to 12 |
+| 3 | `"Laplace-Dx"`, `"Laplace-Dy"`, `"Laplace-Dz"` | its derivative in the target's $x$, $y$, $z$, orders 1 to 14 |
 | 2 | `"Laplace"` | $-\tfrac{1}{2\pi} \log r$ |
 | 2 | `"Laplace-Dx"`, `"Laplace-Dy"` | its derivative in the target's $x$, $y$ |
 | 3 | `"Biharmonic"` | $-r/(8\pi)$ |

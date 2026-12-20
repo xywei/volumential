@@ -14,7 +14,7 @@ Laplace:
   kernels ({doc}`windowed-rke-tables`). Registered with
   `build_method = ExternalAssembly`.
 - **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace
-  with Laplace-Dx, -Dy and -Dz (orders 1 to 12), 2D Laplace with Laplace-Dx
+  with Laplace-Dx, -Dy and -Dz (orders 1 to 14), 2D Laplace with Laplace-Dx
   and Laplace-Dy, and 2D and 3D Biharmonic tables from a dimension-reducing
   identity in the Legendre basis, host code without OpenCL
   ({doc}`identity-tables`). The manager's automatic builder

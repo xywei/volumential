@@ -678,11 +678,11 @@ def test_gradient_table_scale_is_the_size_of_the_entries(q):
 def test_orders_above_the_limit_are_refused_before_any_work(tmp_path):
     from volumential.tables.cache import NearFieldInteractionTableManager
 
-    assert dict(IDENTITY_ORDER_LIMITS) == {(3, name): 12 for name in KERNELS}
+    assert dict(IDENTITY_ORDER_LIMITS) == {(3, name): 14 for name in KERNELS}
     with pytest.raises(TypeError):
         IDENTITY_ORDER_LIMITS[3, "Laplace-Dx"] = 16  # type: ignore[index]
     for name in KERNELS:
-        assert max_identity_order(3, name) == 12
+        assert max_identity_order(3, name) == 14
         assert max_identity_order(3, name, IdentityBuildConfig(max_q_order=8)) == 8
     assert max_identity_order(3, "Laplace") == 16
     assert max_identity_order(2, "Laplace-Dx") == 16
@@ -693,11 +693,11 @@ def test_orders_above_the_limit_are_refused_before_any_work(tmp_path):
         for name in KERNELS:
             # 17 is above the configuration's max_q_order (16) too: the
             # gradients' own limit, with its advice, is named first
-            for q in (13, 16, 17):
+            for q in (15, 16, 17):
                 t0 = time.perf_counter()
-                with pytest.raises(NotImplementedError, match="up to order 12"):
+                with pytest.raises(NotImplementedError, match="up to order 14"):
                     build_identity_table(3, name, q)
-                with pytest.raises(NotImplementedError, match="up to order 12"):
+                with pytest.raises(NotImplementedError, match="up to order 14"):
                     build_identity_table(3, name, q, config=lifted)
                 with pytest.raises(NotImplementedError, match="Duffy"):
                     identity_cardinal_rows(np.ones((1, 3)), q, kernel_type=name)
@@ -731,7 +731,8 @@ def test_other_kernels_are_still_not_built():
             max_identity_order(dim, kernel_type)
 
 
-@pytest.mark.parametrize("q", [3, pytest.param(12, marks=FULL)])
+@pytest.mark.parametrize("q", [3, pytest.param(12, marks=FULL),
+                               pytest.param(14, marks=FULL)])
 def test_threshold_is_a_quarter_of_the_potentials(q):
     region = AxisAlignedBox(1.0)
     config = IdentityBuildConfig()
@@ -769,16 +770,25 @@ def test_capped_switch_moves_large_growth_rows_off_the_identity():
 def test_every_row_has_a_route_up_to_the_order_limit():
     # a quarter of the potential's threshold moves rows to the quadrature
     # routes; next to the corners of the box those need many nodes, and no row
-    # of any case may be left without a route at a supported order
+    # of any case may be left without a route at a supported order; up to
+    # order 13 every row has one within the node budget, at order 14 eight
+    # rows next to the corners use more nodes
     region = AxisAlignedBox(1.0)
-    for q in range(1, 13):
+    for q in range(1, 15):
         xi = region.to_reference(_skeleton(q)._get_case_target_points()
                                  .reshape(3, -1).T)
         setup = routes.make_route_setup(
             q, InverseDistanceChannel(target_derivative=0), region,
-            IdentityBuildConfig())
-        plan = routes.plan_routes(xi, setup, region)
-        assert np.all(np.isfinite(plan.cost[np.arange(xi.shape[0]), plan.route]))
+            IdentityBuildConfig(max_q_order=16))
+        beyond = 0
+        for start in range(0, xi.shape[0], 20000):
+            chunk = xi[start:start + 20000]
+            plan = routes.plan_routes(chunk, setup, region)
+            assert np.all(np.isfinite(
+                plan.cost[np.arange(chunk.shape[0]), plan.route]))
+            assert plan.beyond_budget is not None
+            beyond += int(np.sum(plan.beyond_budget))
+        assert beyond == (8 if q == 14 else 0), q
 
 
 @FULL
@@ -836,7 +846,7 @@ def test_whole_tables_match_high_precision_references():
 
 
 @FULL
-def test_rows_of_the_highest_supported_order_match_high_precision_references():
+def test_rows_at_order_12_match_high_precision_references():
     q = 12
     refs = _references(q)
     for kernel_type in KERNELS:

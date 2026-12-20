@@ -107,13 +107,44 @@ A Gauss axis needs $m_k$ nodes. The count comes from the Bernstein ellipse
 $\rho(z_k)$ through the integrand's nearest complex singularity
 (Trefethen, *SIAM Review* 50, 2008), with
 $z_k = |\xi_k| + i\, \mathrm{dist}((\xi_l, \xi_m), [-1, 1]^2)$. S is
-admissible when its $m_k$ is at most the row node cap ($8q + 32$ by default),
-and T when all three are. Among the admissible routes the builder takes the
-one with the least counted cost. A row with no admissible route, or a
-semi-analytic face that would need more nodes than the face cap ($32q$), is
-refused with {class}`~volumential.tables.identity.routes.IdentityRouteError`. The
+admissible when its $m_k$ is at most the row node cap, and T when all three
+are; a semi-analytic face may use at most the face node cap. Among the
+admissible routes the builder takes the one with the least counted cost.
+
+The caps are a budget, not a limit. Every row is first planned within
+$8q + 32$ nodes per row axis and $32q$ per semi-analytic face. A row with
+no admissible route within that budget is planned again with the caps
+raised to `node_ceiling` (2,048 by default), and takes the cheapest route
+admissible there. A row that has a route within the budget therefore takes
+exactly the route, node counts and arithmetic it took when the budget was a
+hard cap, and only the rows that need more nodes use more. The rows that
+do are next to the box. The nearest targets of the finer 2:1 neighbours
+across a corner lie about $1.35/q^2$ outside the corner in the reference
+frame (0.0069 at order 14, 0.0053 at 16), and the Gauss count their slabs
+need grows faster than the budget's $8q$: 152 nodes at order 14, 183 at 16
+and 284 at 23 for a 3D gradient row. The budget stays the first choice so
+that every row with a route within it keeps that route and its bits; the
+ceiling only guards against a runaway count. A row
+with no admissible route within the ceiling is refused with
+{class}`~volumential.tables.identity.routes.IdentityRouteError`, which names
+the target, its node counts and the faces its slabs would need. Caps set
+explicitly in the configuration are hard limits with no second plan. The
 builder has no fallback, and nothing is stored or registered after a
 refusal.
+
+Rows beyond the budget need Gauss rules with more nodes than NumPy's
+`leggauss` serves accurately. Its nodes are within half a unit in the last
+place at every count measured (8 to 8,192), but its weights lose relative
+accuracy at the nodes next to the ends of the interval as the count grows:
+$1.4\times10^{-11}$ at 128 nodes, $1.1\times10^{-10}$ at 512 and
+$6\times10^{-8}$ at 2,048, against 40-digit rules. Up to 512 nodes, which
+covers every count of every table supported up to order 16, the builder
+keeps `leggauss` and its bits. Above 512 it computes the rule itself:
+Tricomi's initial nodes, Newton's method on the three-term recurrence, the
+last step and the weights $2/((1 - x^2) P_m'(x)^2)$ with the recurrence in
+double-double arithmetic. Those rules are within half a unit in the last
+place in the nodes and 3.1 in the weights at every count measured from 8 to
+4,096, at a cost of $O(m^2)$ once per count (4.2 s at 4,096 nodes).
 
 The threshold is set from an error target $\varepsilon$ (by default
 $10^{-11}$ of the table scale):
@@ -296,23 +327,31 @@ each route, and the six targets nearest the box in every case
 ({doc}`../benchmarks/identity-laplace3d-gradient`). These are measurements
 on selected rows, not a bound over whole tables. A build at order 8 took
 5.6 s against 5.2 s with the potential's threshold (one first call each).
-An eighth of the
-threshold leaves rows next to a corner of the box at order 12 with no
-admissible route, since their Gauss
-node counts exceed the row cap; with a quarter every row of every case has
-a route up to order 13. The gradient vanishes at the centre, so a gradient
+With a quarter every row of every case has a route within the node budget
+up to order 13; from order 14 the rows next to the box's corners use more
+nodes (8 rows of all cases at orders 14 and 15, 392 at 16, 14,408 at 24),
+and every row has a route within the ceiling up to order 24. An eighth or a
+sixteenth of the threshold, measured at orders 13 to 20, lowers the worst
+row at orders 13 to 17 and 19 but raises it at orders 18 and 20, so the
+quarter is kept at every order. The gradient vanishes at the centre, so a gradient
 table's scale, which only the certificate records, is the largest entry of
 its rows at the box's nodes and at the 26 points of $\{-1, 0, 1\}^3$ other
 than the centre.
 
 **The order limit.** The 3D gradient tables are built, measured and tested
-at orders 1 to 12, and the builder refuses higher orders with
+at orders 1 to 14, and the builder refuses higher orders with
 `NotImplementedError` before any work
-({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`). With
-the quarter threshold, rows of orders 13 to 16 measured at most
-$3.2\times10^{-12}$, but at orders 14 to 16 a few rows next to the box's
-corners have no route, and whole tables above order 10 were not built
-within the memory the measurements allowed. The table manager's automatic
+({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`). The
+limit is the highest order up to which every order has a route for every
+row and its hardest rows measured within $5\times10^{-12}$ of the table
+scale: $3.2\times10^{-12}$ at order 13 and $2.7\times10^{-12}$ at 14,
+against $5.5\times10^{-12}$ at 15 and $1.0\times10^{-11}$ at 16, on
+identity rows near the threshold and on slab rows next to a corner
+({doc}`../benchmarks/identity-attained-order`). A whole gradient table
+also needs memory of the order of all its $139 q^6$ entries to enumerate
+its stored representatives, 5.5 GiB at order 11 and more than 8 GiB at
+order 12 (see the memory section below), so at orders 13 and 14 rows are
+what a machine of that size computes. The table manager's automatic
 builder keeps Duffy quadrature for these tables
 ({data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`);
 `builder="identity"` or
@@ -420,6 +459,32 @@ above, and the volume identity has the coefficient $2 + 2m + |\alpha|$ and
 the moments of $|u - \xi|^{2m}$ as source. Both channels carry their
 exponent as a field, `power`, and accept only the first rung.
 
+## Memory, and where whole tables stop
+
+The rows themselves need little memory: a row holds $q^3$ values and its
+plan a few arrays of its Gauss nodes, a few hundred MiB for thousands of
+rows at order 24. A whole table is bounded instead by the arrays over its
+entries. The 3D gradient tables enumerate their stored representatives by
+mapping every one of the $139 q^6$ entries through the symmetries that keep
+the derivative's axis, and keep a canonical id and a sign-carrying scale
+per entry, 16 bytes; at order 10 the enumeration is 2.9 of the build's
+3.1 GiB, at order 11 the build peaks at 5.5 GiB, and at order 12 the
+enumeration alone passes 8 GiB. The 3D potential tables enumerate only
+their stored entries, by a loop over the cases in Python, and keep 32 bytes
+per stored entry; the build then groups the entries by row with
+whole-table index arrays, about 100 bytes per stored entry at its peak (4.6
+GiB at order 16, 6.6 GiB at order 17). The enumeration loop is also most of
+a first call at high order (264 of 312 s at order 16 on a Haswell-class
+host). The measurements are in {doc}`../benchmarks/identity-attained-order`.
+
+Building whole tables beyond these orders needs three changes, none of them
+made in this release: an enumeration of the gradients' representatives
+that holds memory of the order of the stored entries, computed case by
+case from the symmetry group rather than by mapping all entries; a
+vectorised or per-case enumeration for the potentials; and a builder that
+plans, evaluates and stores the rows case by case, so that no array over
+all stored entries or all entries is held at once.
+
 ## How the package is organised
 
 The code separates the three things a table depends on:
@@ -466,7 +531,7 @@ The region's `dim` selects the 2D or 3D path.
 
 This release builds, on uncut boxes, the 3D Laplace potential table and
 its target-gradient tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`, up to
-order 12), the 2D Laplace potential and target-gradient tables (`Laplace`,
+order 14), the 2D Laplace potential and target-gradient tables (`Laplace`,
 `Laplace-Dx`, `Laplace-Dy`), and the 3D and 2D biharmonic potential tables
 (`Biharmonic`), and nothing else. The interface is shaped for these
 extensions:
@@ -530,11 +595,24 @@ reflection symmetries, and the absence of floating-point warnings at the
 box's edges and corners. Whole tables are compared with Duffy-built ones at
 orders 1 and 2, every entry is read back through the table's symmetry
 reconstruction with its sign, and the tests check the level law, the cache
-round trip, the threshold, a route for every row up to order 12, every 2:1
-orbit class, the refusals above order 12, and the table manager keeping
+round trip, the threshold, a route for every row up to order 14, every 2:1
+orbit class, the refusals above order 14, and the table manager keeping
 Duffy as the automatic builder. Rows are compared with stored references at
-orders 3, 5, 8 and 12. At order 8 whole tables are built, and their values
+orders 3, 5, 8 and 12, and at orders 13 and 14 with the extended reference
+file. At order 8 whole tables are built, and their values
 at the 156 table entries the reference file lists, read back through the
 symmetry reconstruction, are compared with the references; the other
 entries are not compared. The references are generated in extended
 precision by `test/reference_data/generate_identity_laplace3d_gradient_references.py`.
+
+`test/test_identity_tables_node_budget.py` covers the node budget and the
+ceiling. It checks the settings, that every row with a route within the
+budget keeps its route, node counts and bits (on every row of every case at
+order 3 in 3D and 5 in 2D by default; at every order up to 10 in 3D, 8 for
+the gradients, and 16 in 2D in the full-accuracy tier), that rows next to a corner which need more nodes than
+the budget are planned beyond it and meet the bars against the stored
+references and the closed-form cube potential and gradient (at order 3 with
+the threshold capped at 1, and the eight such rows of the 3D gradients at
+order 14), that blocked tensor rows equal unblocked ones, the refusal above
+the ceiling with the counts it needs, explicit caps as hard limits, and the
+Gauss rules against 40-digit rules on both sides of the 512-node switch.

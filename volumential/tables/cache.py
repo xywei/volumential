@@ -1344,7 +1344,8 @@ class NearFieldInteractionTableManager:
             ``use_symmetry=True``.  Any other request builds by Duffy
             quadrature.  The 3D ``"Laplace-Dx"`` / ``"-Dy"`` / ``"-Dz"``
             tables build by Duffy quadrature under ``"auto"`` and by the
-            identity under ``"identity"`` (up to order 12).  ``"identity"``
+            identity under ``"identity"`` (up to order 14; a whole table
+            above order 11 needs more than 8 GiB of memory).  ``"identity"``
             builds the table of the ``kernel_type``'s own kernel and refuses
             a ``sumpy_knl`` that is another kernel, and kernel arguments,
             with :exc:`ValueError`.

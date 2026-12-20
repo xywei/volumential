@@ -30,9 +30,18 @@ write unless they agree within ``--acceptance`` of the order's scale of each
 component (the largest reference magnitude of that component at that order),
 and stores the largest difference as the entry's error estimate.
 
+With ``--set extended`` it writes
+``identity_laplace3d_gradient_references_extended.csv`` instead: the same
+selection at the orders :data:`EXTENDED_ORDERS` (a seeded stream of its
+own), and every mode of the rows at :data:`NEAR_CORNER_POINTS`, just outside
+a corner of the box, at order :data:`NEAR_CORNER_ORDER`.  The rows next to a
+corner are those whose Gauss quadrature needs the most nodes.
+
 Not collected by pytest.  Run::
 
     python test/reference_data/generate_identity_laplace3d_gradient_references.py
+    python test/reference_data/generate_identity_laplace3d_gradient_references.py \
+        --set extended
 """
 
 from __future__ import annotations
@@ -68,6 +77,19 @@ SURFACE_POINTS = (
     (1.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.3, 0.6, 1.0),  # face points
     (1.0, 1.0, 0.5), (0.0, 0.25, 0.0),  # edge points
     (1.0, 1.0, 1.0), (0.0, 1.0, 0.0),  # corners
+)
+
+#: Orders of the extended file, above the base file's: the orders the
+#: identity builder supports above 12.
+EXTENDED_ORDERS = (13, 14)
+
+#: Points just outside the corner ``(0, 0, 0)`` of the unit box whose rows
+#: are stored with every mode at :data:`NEAR_CORNER_ORDER`, with
+#: ``case_index = -2``, in the extended file.
+NEAR_CORNER_ORDER = 3
+NEAR_CORNER_POINTS = (
+    (-1e-3, -1e-3, -1e-3),
+    (-1e-4, -1e-4, -1e-4),
 )
 
 
@@ -369,24 +391,43 @@ def resolutions(q: int, x: np.ndarray):
     return (p, 1.0), (p + 8, 1.5)
 
 
+def near_corner_picks(q: int):
+    """Every mode of the rows at :data:`NEAR_CORNER_POINTS`, at order *q*."""
+    nodes, _, _ = table_geometry(q)
+    modes = [tuple(int(v) for v in md) for md in np.ndindex(q, q, q)]
+    picks = [(-2, -1, np.array(point), modes, "near-corner", [0, 0, 0])
+             for point in NEAR_CORNER_POINTS]
+    return nodes, picks
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--orders", default=",".join(map(str, ORDERS)))
+    parser.add_argument("--set", choices=("base", "extended"), default="base")
+    parser.add_argument("--orders", default=None)
     parser.add_argument("--processes", type=int, default=4)
     parser.add_argument("--acceptance", type=float, default=1e-16)
     parser.add_argument("--volumential-commit", default=None,
                         help="commit to record when run outside a git checkout")
-    parser.add_argument("--output", default=str(pathlib.Path(__file__).with_name(
-        "identity_laplace3d_gradient_references.csv")))
+    parser.add_argument("--output", default=None)
     args = parser.parse_args()
     if np.finfo(LD).eps > 1.1e-19:
         print("this generator needs 80-bit extended precision (np.longdouble)")
         return 2
+    extended = args.set == "extended"
+    default_orders = EXTENDED_ORDERS if extended else ORDERS
+    if args.orders is None:
+        args.orders = ",".join(map(str, default_orders))
+    if args.output is None:
+        name = ("identity_laplace3d_gradient_references_extended.csv" if extended
+                else "identity_laplace3d_gradient_references.csv")
+        args.output = str(pathlib.Path(__file__).with_name(name))
     rng = np.random.default_rng(SEED)
     orders = [int(v) for v in args.orders.split(",")]
     jobs, meta = [], []
-    for q in orders:
-        nodes, picks = select(q, rng)
+    blocks = [(q, *select(q, rng)) for q in orders]
+    if extended:
+        blocks.insert(0, (NEAR_CORNER_ORDER, *near_corner_picks(NEAR_CORNER_ORDER)))
+    for q, nodes, picks in blocks:
         for case, tgt, x, modes, name, cv in picks:
             jobs.append((q, nodes, x, *resolutions(q, x)))
             meta.append((q, case, tgt, x, modes, name, cv))
@@ -438,6 +479,11 @@ def main() -> int:
         "# of each component's scale (its largest |value| at that order); "
         f"worst {worst:.2e}.",
         "# case_index -1: a point of the box's surface (no table entry).",
+        *(["# case_index -2: a point next to the corner (0, 0, 0) of the box, "
+           "every mode",
+           f"# (no table entry). Set {args.set}, orders "
+           f"{', '.join(map(str, sorted({q for q, *_ in meta})))}."]
+          if extended else []),
         f"# generator sha256 {digest}",
         f"# volumential commit (table geometry) {commit}",
         f"# numpy {np.__version__}, python {sys.version.split()[0]}, "
