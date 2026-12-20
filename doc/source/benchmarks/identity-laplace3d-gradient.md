@@ -54,7 +54,11 @@ repository:
   the potential's threshold and once from the plan with a quarter of it
   (orders 1 to 13), 12 to 60 rows per order and selection;
 - at orders 3, 4 and 5, every row that a stored entry of the three tables
-  needs (594, 1,408 and 2,750 rows).
+  needs (594, 1,408 and 2,750 rows);
+- at every order from 1 to 12, the six targets nearest the source box in
+  every one of the 139 cases, ranked by the distance from the box and then
+  by the distance to its boundary (834 targets per order, one per case at
+  order 1).
 
 Their two resolutions agree within $1.1\times10^{-18}$ of the table scale.
 
@@ -63,8 +67,7 @@ Their two resolutions agree within $1.1\times10^{-18}$ of the table scale.
 The largest error of the identity rows over the table scale, on the
 hardest rows of both selections, for the three components. "Quarter" is the
 builder as shipped, whose route threshold is a quarter of the potential's;
-"potential's" is the same builder with the potential's threshold, the first
-version.
+"potential's" is the same builder with the potential's own threshold.
 
 | Order | Table scale | Quarter (shipped) | Potential's threshold |
 |---:|---:|---:|---:|
@@ -91,7 +94,33 @@ selection only: with a quarter of the threshold, 8, 8 and 392 of the rows of
 all 139 cases next to the box's corners have no admissible route there, so
 no plan of all rows exists to select from. On every row a stored entry needs
 at orders 3, 4 and 5 the shipped builder is within $2.8\times10^{-14}$,
-$1.9\times10^{-13}$ and $4.6\times10^{-13}$ of the table scale. The tests
+$1.9\times10^{-13}$ and $4.6\times10^{-13}$ of the table scale.
+
+The figures in the table above are maxima over the selected rows, not over
+whole tables, and a selection can miss the worst row. On the six targets
+nearest the box in every case, the largest error of the three components
+over the table scale is:
+
+| Order | Six nearest targets in every case |
+|---:|---:|
+| 1 | 1.7e-16 |
+| 2 | 2.2e-14 |
+| 3 | 2.4e-14 |
+| 4 | 1.0e-13 |
+| 5 | 9.8e-14 |
+| 6 | 2.5e-13 |
+| 7 | 4.8e-13 |
+| 8 | 4.8e-13 |
+| 9 | 1.4e-12 |
+| 10 | 1.3e-12 |
+| 11 | 1.8e-12 |
+| 12 | 2.7e-12 |
+
+At orders 2, 4, 5, 6, 8 and 12 these rows are worse than the hardest-row
+selections, by up to a factor 2.7 (order 2); at order 12 the worst,
+$2.7\times10^{-12}$, is at finer 2:1 targets next to a corner of the source
+box. Every row measured at orders 1 to 12 is within $2.8\times10^{-12}$ of
+the table scale. The tests
 assert $5\times10^{-12}$ for rows and whole tables against the stored
 references, where the 3D Laplace and biharmonic tests assert $10^{-12}$.
 

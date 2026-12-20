@@ -289,9 +289,14 @@ faces took the recurrence. A gradient therefore uses a quarter of its
 potential's threshold, and at least one, for both the route and the end
 faces (`GRADIENT_THRESHOLD_DIVISOR` in
 {mod}`volumential.tables.identity.gradients`): 25 at orders up to 8, 12.5
-at order 10 and 6.8 at order 12. The measured loss is then at most
-$1.8\times10^{-12}$ at every order from 1 to 12, for a build at order 8
-that took 5.6 s against 5.2 s (one first call each). An eighth of the
+at order 10 and 6.8 at order 12. Every row measured at orders 1 to 12 is
+then within $2.8\times10^{-12}$ of the table scale ($2.7\times10^{-12}$ at
+order 12, at 2:1 targets next to a corner of the box): the hardest rows of
+each route, and the six targets nearest the box in every case
+({doc}`../benchmarks/identity-laplace3d-gradient`). These are measurements
+on selected rows, not a bound over whole tables. A build at order 8 took
+5.6 s against 5.2 s with the potential's threshold (one first call each).
+An eighth of the
 threshold leaves rows next to a corner of the box at order 12 with no
 admissible route, since their Gauss
 node counts exceed the row cap; with a quarter every row of every case has
@@ -527,6 +532,6 @@ orders 1 and 2, every entry is read back through the table's symmetry
 reconstruction with its sign, and the tests check the level law, the cache
 round trip, the threshold, a route for every row up to order 12, every 2:1
 orbit class, the refusals above order 12, and the table manager keeping
-Duffy as the automatic builder. Rows and whole tables are compared with
-stored references at orders 3, 5, 8 and 12, generated in extended precision
-by `test/reference_data/generate_identity_laplace3d_gradient_references.py`.
+Duffy as the automatic builder. Rows are compared with stored references at
+orders 3, 5, 8 and 12, and whole tables at order 8, the references generated
+in extended precision by `test/reference_data/generate_identity_laplace3d_gradient_references.py`.
