@@ -222,18 +222,14 @@ def _require_supported(dim: Any, kernel_type: Any) -> None:
         )
 
 
-def _require_q_order(q_order: Any, config: IdentityBuildConfig) -> int:
+def _require_q_order(q_order: Any) -> int:
+    """*q_order* as an ``int``, if it is a positive integer."""
     try:
         q = int(q_order)
     except (TypeError, ValueError):
         q = 0
     if isinstance(q_order, bool) or q != q_order or q < 1:
         raise ValueError(f"q_order must be a positive integer, got {q_order!r}")
-    if q > config.max_q_order:
-        raise ValueError(
-            f"q_order {q} exceeds max_q_order {config.max_q_order} of the "
-            "identity builder configuration"
-        )
     return q
 
 
@@ -256,8 +252,16 @@ def max_identity_order(
     return min(int(config.max_q_order), limit)
 
 
-def _require_order_supported(dim: int, kernel_type: str, q: int) -> None:
-    """Refuse an order above the pair's limit, before anything is computed."""
+def _require_order_supported(
+    dim: int, kernel_type: str, q: int, config: IdentityBuildConfig
+) -> None:
+    """Refuse an order the builder does not build, before anything is computed.
+
+    The pair's limit comes first: above it the table is not built at any
+    configuration, and the refusal says how to build it instead.  An order
+    within that limit but above the configuration's ``max_q_order`` is
+    refused next.
+    """
     limit = _ORDER_LIMITS.get((dim, kernel_type))
     if limit is not None and q > limit:
         raise NotImplementedError(
@@ -265,6 +269,11 @@ def _require_order_supported(dim: int, kernel_type: str, q: int) -> None:
             f"{limit}, got q_order {q}: higher orders of this table are not "
             "validated; build it by Duffy quadrature (builder='duffy', or the "
             "table manager's automatic builder)"
+        )
+    if q > config.max_q_order:
+        raise ValueError(
+            f"q_order {q} exceeds max_q_order {config.max_q_order} of the "
+            "identity builder configuration"
         )
 
 
@@ -412,14 +421,14 @@ def identity_cardinal_rows(
     :raises IdentityRouteError: if some target has no admissible route.
     """
     config = IdentityBuildConfig() if config is None else config
-    q = _require_q_order(q_order, config)
+    q = _require_q_order(q_order)
     pts = np.asarray(targets, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] not in (2, 3):
         raise ValueError(
             f"targets must have shape (T, 2) or (T, 3), got {pts.shape}")
     dim = int(pts.shape[1])
     _require_supported(dim, kernel_type)
-    _require_order_supported(dim, kernel_type, q)
+    _require_order_supported(dim, kernel_type, q, config)
     if not np.all(np.isfinite(pts)):
         raise ValueError("targets must be finite")
     region = AxisAlignedBox(
@@ -518,8 +527,8 @@ def build_identity_table(
     t_start = time.perf_counter()
     _require_supported(dim, kernel_type)
     config = IdentityBuildConfig() if config is None else config
-    q = _require_q_order(q_order, config)
-    _require_order_supported(dim, kernel_type, q)
+    q = _require_q_order(q_order)
+    _require_order_supported(dim, kernel_type, q, config)
     level = _require_level(source_box_level)
     extent = _require_extent("root_extent", root_extent) * 0.5**level
     region = AxisAlignedBox(extent, dim=dim)
@@ -665,8 +674,8 @@ def register_identity_table(
     """
     _require_supported(dim, kernel_type)
     config = IdentityBuildConfig() if config is None else config
-    _require_order_supported(dim, kernel_type,
-                             _require_q_order(q_order, config))
+    _require_order_supported(dim, kernel_type, _require_q_order(q_order),
+                             config)
     if manager._read_only:
         raise RuntimeError(
             "register_identity_table is not supported in read-only mode")
