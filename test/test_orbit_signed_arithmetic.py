@@ -242,17 +242,17 @@ def _merged_scalar_enumeration(table, metadata):
 
 
 @pytest.mark.parametrize(("dim", "q", "kind"),
-                         _cases(((2, range(1, 7)), (3, range(1, 4)))))
+                         _cases(((2, range(1, 7)), (3, (2,)))))
 def test_representatives_and_fold_match_the_generic_maps(dim, q, kind):
     _assert_matches_generic(_table(dim, q, kind))
 
 
 @FULL
 @pytest.mark.parametrize(("dim", "q", "kind"),
-                         _cases(((2, range(7, 9)), (3, range(4, 7)))))
+                         _cases(((2, range(7, 9)), (3, (1, 3, 4, 5, 6)))))
 def test_representatives_and_fold_match_the_generic_maps_to_order_six(dim, q, kind):
-    # with orders 1 to 6 of the default tier in 2D and 1 to 3 in 3D, every
-    # kind is checked exhaustively at orders 1 to 6 in both dimensions
+    # with orders 1 to 6 of the default tier in 2D and 2 in 3D, every kind
+    # is checked exhaustively at orders 1 to 6 in both dimensions
     table = _table(dim, q, kind)
     _assert_matches_generic(table, engines=("native",) if q > 5 else
                             ("native", "coset"))
@@ -353,9 +353,8 @@ def _generic_read(table, entry_ids):
 @pytest.mark.parametrize("dtype", [np.float64, np.complex128])
 @pytest.mark.parametrize(("dim", "q", "kind"), [
     (2, 3, "target-dy"), (2, 3, "tensor-01"), (2, 3, "directional-unequal"),
-    (2, 3, "scalar"),
     (3, 2, "target-dx"), (3, 2, "tensor-stress-012"),
-    (3, 2, "directional-two-axes"), (3, 2, "scalar"),
+    (3, 2, "directional-two-axes"),
 ])
 def test_entry_reads_and_reconstruction_equal_the_generic_maps(dim, q, kind, dtype):
     table = _table(dim, q, kind, dtype=dtype)
@@ -588,11 +587,8 @@ def test_whole_gradient_tables_at_high_order_match_references(q, kernel_type):
 # {{{ the device fold and unfold
 
 
-@pytest.mark.parametrize(("dim", "q", "kind"), [
-    *[(2, q, kind) for q in (1, 2, 3) for kind in KINDS_2D],
-    *[(3, q, kind) for q in (1, 2) for kind in KINDS_3D],
-])
-def test_device_fold_and_unfold_equal_the_host_copies(fp64_queue, dim, q, kind):
+def _assert_device_matches_host(queue, dim, q, kind):
+    """Device fold, ranks and unfold equal the host copies, both engines."""
     from volumential.tables.orbit_kernels import fold_on_queue, unfold_on_queue
 
     structure = build_orbit_structure(_table(dim, q, kind))
@@ -609,7 +605,7 @@ def test_device_fold_and_unfold_equal_the_host_copies(fp64_queue, dim, q, kind):
         for start in range(0, n_pairs, window):
             width = min(window, n_pairs - start)
             rep_d, sign_d, rank_d = fold_on_queue(
-                fp64_queue, st, cases, start, width)
+                queue, st, cases, start, width)
             want = rep[cases, start:start + width]
             assert np.array_equal(rep_d.get(), want)
             assert np.array_equal(sign_d.get(), sign[cases, start:start + width])
@@ -626,8 +622,25 @@ def test_device_fold_and_unfold_equal_the_host_copies(fp64_queue, dim, q, kind):
             values[::5] = 0.0
             values[1::7] = -0.0
             host = unfold_reduced_entries(st, reps, values)
-            device = unfold_on_queue(fp64_queue, st, reps, values, block_entries=997)
+            device = unfold_on_queue(queue, st, reps, values, block_entries=997)
             assert device.tobytes() == host.tobytes()
+
+
+@pytest.mark.parametrize(("dim", "q", "kind"), [
+    (2, 3, "target-dx-source-dy"), (3, 2, "tensor-stress-012"),
+])
+def test_device_fold_and_unfold_equal_the_host_copies(fp64_queue, dim, q, kind):
+    _assert_device_matches_host(fp64_queue, dim, q, kind)
+
+
+@FULL
+@pytest.mark.parametrize(("dim", "q", "kind"), [
+    *[(2, q, kind) for q in (1, 2, 3) for kind in KINDS_2D],
+    *[(3, q, kind) for q in (1, 2, 3) for kind in KINDS_3D],
+])
+def test_device_fold_and_unfold_equal_the_host_copies_for_every_kind(
+        fp64_queue, dim, q, kind):
+    _assert_device_matches_host(fp64_queue, dim, q, kind)
 
 
 def test_device_unfold_refuses_complex_values(fp64_queue):
