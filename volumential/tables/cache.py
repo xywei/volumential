@@ -6,14 +6,19 @@ import io
 import json
 import logging
 import numbers
+import os
 import sqlite3
+import struct
 import time
 import zipfile
+import zlib
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, is_dataclass
 from urllib.parse import quote
 
 import numpy as np
+from numpy.lib import format as _np_format
 
 from volumential.tables import table as _table_mod
 from volumential.kernels.free_space import (
@@ -232,15 +237,150 @@ def _build_table_payload_dict(table):
     return arrays
 
 
-def _serialize_table_payload(table, *, _payload=None):
+_ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
+_ZIP_EOCD_MAGIC = b"PK\x05\x06"
+_NPY_MAGIC_PREFIX = b"\x93NUMPY"
+_PARALLEL_DECOMPRESS_MIN_BYTES = 64 * 1024
+
+
+def _serialize_table_payload(table, *, _payload=None, compressed=False):
     buf = io.BytesIO()
-    np.savez(buf, **(_build_table_payload_dict(table) if _payload is None else _payload))
+    arrays = _build_table_payload_dict(table) if _payload is None else _payload
+    if compressed:
+        np.savez_compressed(buf, **arrays)
+    else:
+        np.savez(buf, **arrays)
     return buf.getvalue()
 
 
-def _deserialize_table_payload(blob):
-    with np.load(io.BytesIO(blob), allow_pickle=False) as archive:
-        return {name: archive[name] for name in archive.files}
+def _resolve_decompress_workers(n_tasks, total_bytes, max_workers):
+    if max_workers is not None:
+        workers = int(max_workers)
+        if workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {workers}")
+        return min(workers, max(int(n_tasks), 1))
+    if n_tasks <= 1 or total_bytes < _PARALLEL_DECOMPRESS_MIN_BYTES:
+        return 1
+    return min(int(n_tasks), os.cpu_count() or 1, 16)
+
+
+def _decode_zip_member(mv, blob, info):
+    """Decompress and decode one ``.npy`` ZIP archive member thread-safely."""
+    name = info.filename[:-4] if info.filename.endswith(".npy") else info.filename
+    raw = None
+    if (
+        not (info.flag_bits & 0x1)
+        and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+        and info.header_offset >= 0
+        and info.header_offset + 30 <= len(mv)
+        and mv[info.header_offset : info.header_offset + 4] == _ZIP_LOCAL_HEADER_MAGIC
+    ):
+        fname_len, extra_len = struct.unpack_from("<HH", mv, info.header_offset + 26)
+        data_start = info.header_offset + 30 + fname_len + extra_len
+        data_end = data_start + info.compress_size
+        if data_end <= len(mv):
+            if (
+                info.compress_type == zipfile.ZIP_STORED
+                and info.compress_size == info.file_size
+            ):
+                raw_slice = mv[data_start:data_end]
+                if (zlib.crc32(raw_slice) & 0xFFFFFFFF) != info.CRC:
+                    raise zipfile.BadZipFile(f"Bad CRC-32 for file {info.filename!r}")
+                raw = raw_slice
+            elif info.compress_type == zipfile.ZIP_DEFLATED:
+                comp_slice = mv[data_start:data_end]
+                try:
+                    raw_bytes = zlib.decompress(comp_slice, -zlib.MAX_WBITS)
+                except zlib.error as exc:
+                    raise zipfile.BadZipFile(
+                        f"Corrupt deflate stream for file {info.filename!r}"
+                    ) from exc
+                if (
+                    len(raw_bytes) != info.file_size
+                    or (zlib.crc32(raw_bytes) & 0xFFFFFFFF) != info.CRC
+                ):
+                    raise zipfile.BadZipFile(f"Bad CRC-32 for file {info.filename!r}")
+                raw = raw_bytes
+
+    if raw is None:
+        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+            raw = zf.read(info.filename)
+
+    arr = _np_format.read_array(io.BytesIO(raw), allow_pickle=False)
+    return name, arr
+
+
+def _deserialize_table_payload(blob, *, max_workers=None):
+    """Deserialize an SQLite ``.npz`` payload BLOB with parallel thread decompression.
+
+    Extracts ZIP members concurrently via :class:`~concurrent.futures.ThreadPoolExecutor`
+    using GIL-releasing ``zlib`` decompression and CRC-32 verification while
+    preserving exact compatibility with :func:`numpy.load`.
+    """
+    mv = memoryview(blob).cast("B")
+    with zipfile.ZipFile(io.BytesIO(mv), "r") as zf:
+        infos = zf.infolist()
+    if not infos:
+        return {}
+
+    total_bytes = sum(max(int(i.compress_size), int(i.file_size)) for i in infos)
+    workers = _resolve_decompress_workers(len(infos), total_bytes, max_workers)
+    if workers <= 1:
+        return dict(_decode_zip_member(mv, blob, info) for info in infos)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        decoded = list(ex.map(lambda info: _decode_zip_member(mv, blob, info), infos))
+    return dict(decoded)
+
+
+def _decompress_single_orbit_blob(blob):
+    """Decompress one ``.npz``, raw ``.npy``, or ``zlib``-compressed orbit blob."""
+    mv = memoryview(blob).cast("B")
+    prefix = bytes(mv[:6])
+    if prefix.startswith((_ZIP_LOCAL_HEADER_MAGIC, _ZIP_EOCD_MAGIC)):
+        return _deserialize_table_payload(blob, max_workers=1)
+    if prefix.startswith(_NPY_MAGIC_PREFIX):
+        return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
+    try:
+        raw = zlib.decompress(mv)
+    except zlib.error as exc:
+        raise ValueError("orbit blob is neither a valid .npz/.npy nor zlib stream") from exc
+    if raw.startswith((_ZIP_LOCAL_HEADER_MAGIC, _ZIP_EOCD_MAGIC)):
+        return _deserialize_table_payload(raw, max_workers=1)
+    return _np_format.read_array(io.BytesIO(raw), allow_pickle=False)
+
+
+def decompress_orbit_blobs(blobs, *, max_workers=None):
+    """Decompress and unpack SQLite/orbit blobs in parallel via ``ThreadPoolExecutor``.
+
+    Accepts either a mapping ``{key: blob}`` or a sequence ``[blob, ...]`` where
+    each blob is a ``zlib``-compressed ``.npy`` buffer, an uncompressed ``.npy``
+    buffer, or a ``.npz`` (ZIP) archive. Returns a matching ``dict`` or ``list``
+    with bit-exact parity against sequential ``max_workers=1`` execution.
+    """
+    is_mapping = isinstance(blobs, Mapping)
+    if is_mapping:
+        keys = list(blobs.keys())
+        items = [blobs[k] for k in keys]
+    else:
+        keys = None
+        items = list(blobs)
+
+    if not items:
+        return {} if is_mapping else []
+
+    total_bytes = sum(len(memoryview(b).cast("B")) for b in items)
+    workers = _resolve_decompress_workers(len(items), total_bytes, max_workers)
+    if workers <= 1:
+        decoded = [_decompress_single_orbit_blob(b) for b in items]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            decoded = list(ex.map(_decompress_single_orbit_blob, items))
+
+    if is_mapping:
+        assert keys is not None
+        return dict(zip(keys, decoded, strict=True))
+    return decoded
 
 
 def _payload_checksum_arrays(payload):
@@ -1184,6 +1324,66 @@ class NearFieldInteractionTableManager:
             self._coerce_table_request(table_request), **request_kwargs
         )
 
+    def load_saved_tables_parallel(
+        self, table_requests, *, max_workers=None, builder="auto", **kwargs
+    ):
+        """Load multiple cached SQLite tables with parallel blob decompression.
+
+        Fetches all SQLite rows sequentially on the calling thread to respect
+        SQLite connection thread-affinity, then decompresses and unpacks all
+        payload blobs concurrently using
+        :class:`~concurrent.futures.ThreadPoolExecutor`.
+        """
+        reqs = [self._coerce_table_request(r) for r in table_requests]
+        if not reqs:
+            return []
+
+        builder = _validate_builder(builder)
+        request_kwargs = dict(kwargs)
+        table_dtype = self._resolve_table_dtype(request_kwargs)
+
+        fetched = []
+        for req in reqs:
+            record, loaded_kwargs = self._load_record_with_kwargs(req)
+            kernel_bundle, payload_blob = self._prepare_saved_record(
+                req, record, loaded_kwargs, builder, request_kwargs
+            )
+            fetched.append((req, record, loaded_kwargs, kernel_bundle, payload_blob))
+
+        blobs = [item[4] for item in fetched]
+        total_bytes = sum(len(memoryview(b).cast("B")) for b in blobs)
+        workers = _resolve_decompress_workers(len(blobs), total_bytes, max_workers)
+
+        def _unpack_one(blob):
+            try:
+                return _deserialize_table_payload(
+                    blob, max_workers=1 if workers > 1 else max_workers
+                )
+            except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile) as exc:
+                raise KeyError("table cache payload is corrupted") from exc
+
+        if workers <= 1:
+            payloads = [_unpack_one(b) for b in blobs]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                payloads = list(ex.map(_unpack_one, blobs))
+
+        tables = []
+        for (req, record, loaded_kwargs, kernel_bundle, _blob), payload in zip(
+            fetched, payloads, strict=True
+        ):
+            table = self._materialize_saved_table(
+                req,
+                record,
+                loaded_kwargs,
+                payload,
+                kernel_bundle,
+                table_dtype,
+                request_kwargs,
+            )
+            tables.append(table)
+        return tables
+
     def compute_and_update_table(
         self,
         dim,
@@ -1218,11 +1418,8 @@ class NearFieldInteractionTableManager:
 
     # {{{ load, build, and external registration internals
 
-    def _load_saved_table_for_request(self, req, builder="auto", **kwargs):
-        t_start = time.perf_counter()
-        builder = _validate_builder(builder)
-        record, loaded_kwargs = self._load_record_with_kwargs(req)
-        t_fetch = time.perf_counter()
+    def _prepare_saved_record(self, req, record, loaded_kwargs, builder, kwargs):
+        """Validate SQLite metadata headers and resolve the kernel bundle."""
         if record is None:
             raise KeyError("missing table record")
 
@@ -1244,13 +1441,14 @@ class NearFieldInteractionTableManager:
         payload_blob = record["payload"]
         if not payload_blob:
             raise KeyError("table cache payload is missing")
+        return kernel_bundle, payload_blob
 
-        table_dtype = self._resolve_table_dtype(kwargs)
-        t_deser_start = time.perf_counter()
+    def _materialize_saved_table(
+        self, req, record, loaded_kwargs, payload, kernel_bundle, table_dtype, kwargs
+    ):
+        """Construct and validate a :class:`NearFieldInteractionTable` from *payload*."""
+        stored_build_method = record["build_method"]
         try:
-            payload = _deserialize_table_payload(payload_blob)
-            t_deser_end = time.perf_counter()
-
             unsafe = _unsafe_payload_dtype(payload, table_dtype)
             if unsafe is not None:
                 raise KeyError(
@@ -1455,6 +1653,34 @@ class NearFieldInteractionTableManager:
 
         _refuse_unverified_build_routing(table, req, stored_build_method)
         table.is_built = True
+        return table
+
+    def _load_saved_table_for_request(self, req, builder="auto", **kwargs):
+        t_start = time.perf_counter()
+        builder = _validate_builder(builder)
+        record, loaded_kwargs = self._load_record_with_kwargs(req)
+        t_fetch = time.perf_counter()
+        kernel_bundle, payload_blob = self._prepare_saved_record(
+            req, record, loaded_kwargs, builder, kwargs
+        )
+
+        table_dtype = self._resolve_table_dtype(kwargs)
+        t_deser_start = time.perf_counter()
+        try:
+            payload = _deserialize_table_payload(payload_blob)
+        except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile) as exc:
+            raise KeyError("table cache payload is corrupted") from exc
+        t_deser_end = time.perf_counter()
+
+        table = self._materialize_saved_table(
+            req,
+            record,
+            loaded_kwargs,
+            payload,
+            kernel_bundle,
+            table_dtype,
+            kwargs,
+        )
 
         t_end = time.perf_counter()
         self.last_load_timings = {
