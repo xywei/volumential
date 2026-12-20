@@ -1154,6 +1154,35 @@ class NearFieldInteractionTableManager:
 
     # {{{ public cache interface
 
+    def _require_identity_kernel(self, req, kwargs):
+        """Refuse kernel options that an identity-built table does not follow.
+
+        The identity builder builds the table of *req*'s own kernel, the one
+        :meth:`get_sumpy_kernel` gives for its ``kernel_type``, without kernel
+        arguments.  A ``sumpy_knl`` that is another kernel, or kernel
+        arguments, describe another table: they are refused here, on the
+        build and on the load of an identity-built record, never ignored.
+        """
+        sumpy_knl = kwargs.get("sumpy_knl")
+        if sumpy_knl is not None:
+            own = self.get_sumpy_kernel(req.dim, req.kernel_type)
+            if not (type(sumpy_knl) is type(own) and sumpy_knl == own):
+                raise ValueError(
+                    f"builder='identity' builds the table of {own}, the kernel "
+                    f"of kernel_type={req.kernel_type!r}; sumpy_knl={sumpy_knl} "
+                    "is another kernel"
+                )
+        kernel_extra = kwargs.get("kernel_extra_kwargs")
+        if kernel_extra is not None:
+            if not isinstance(kernel_extra, Mapping):
+                raise TypeError("kernel_extra_kwargs must be a mapping")
+            given = sorted(str(k) for k, v in kernel_extra.items() if v is not None)
+            if given:
+                raise ValueError(
+                    "builder='identity' builds tables without kernel arguments; "
+                    f"got kernel_extra_kwargs for {', '.join(given)}"
+                )
+
     def _should_use_identity_builder(self, req, builder, kwargs):
         """Return ``True`` if *req* should build via :mod:`volumential.tables.identity`."""
         from volumential.tables.identity import (
@@ -1193,6 +1222,7 @@ class NearFieldInteractionTableManager:
                     f"builder='identity' produces float64 tables, which cannot be "
                     f"safely cast to {table_dtype!r}"
                 )
+            self._require_identity_kernel(req, kwargs)
             return True
 
         # builder == "auto": the automatic pairs, up to their order limit
@@ -1435,8 +1465,10 @@ class NearFieldInteractionTableManager:
             and stored_build_method not in _ACCEPTED_BUILD_METHODS
         ):
             raise KeyError(f"unsupported cached build_method {stored_build_method!r}")
-        if builder == "identity" and loaded_kwargs.get("provenance_method") != "identity":
-            raise KeyError("cached table was not built with identity builder")
+        if builder == "identity":
+            if loaded_kwargs.get("provenance_method") != "identity":
+                raise KeyError("cached table was not built with identity builder")
+            self._require_identity_kernel(req, kwargs)
         if builder == "duffy" and stored_build_method != _TABLE_BUILD_METHOD:
             raise KeyError("cached table was not built with duffy builder")
 
