@@ -533,5 +533,19 @@ def test_a_duffy_build_does_not_replace_the_record_auto_serves(ctx_factory, tmp_
         _, recomputed = mgr.get_table(2, "Laplace", 1)
         assert recomputed is False
 
+        # a record that automatic requests cannot load is not kept: the Duffy
+        # table replaces it, and the next automatic request replaces that
+        mgr.datafile.execute(
+            "UPDATE nearfield_cache SET payload=? WHERE kernel_type='Laplace' AND q_order=1",
+            (b"not a table payload",),
+        )
+        mgr.datafile.commit()
+        mgr.get_table(2, "Laplace", 1, queue=queue, builder="duffy", build_config=cfg)
+        assert _slot_record(mgr, 2, "Laplace", 1)[0] == "DuffyRadial"
+        table, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is True
+        assert getattr(table, "provenance_method", None) == "identity"
+        assert _slot_record(mgr, 2, "Laplace", 1) == identity_record
+
 # }}}
 

@@ -23,7 +23,8 @@ Tables and numerics
   Duffy quadrature. A table built by Duffy quadrature (`builder="duffy"`, a
   `build_config`, or `compute_and_update_table`) is returned but no longer
   stored over a record another builder made, in a slot that the automatic
-  builder builds by another builder for a request without options.
+  builder builds by another builder for a request without options, while
+  such a request loads that record.
   **What changes for existing callers:** a cache holding Duffy records for
   the automatic identity pairs (2D and 3D Laplace, 2D Laplace-Dx and
   Laplace-Dy, 2D and 3D Biharmonic) has each replaced by an identity build

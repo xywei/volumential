@@ -1289,18 +1289,28 @@ class NearFieldInteractionTableManager:
     def _keeps_record_from_duffy_build(self, req):
         """Return ``True`` if a Duffy build must not replace the record in *req*'s slot.
 
-        That is a record another builder made (``ExternalAssembly``) in a slot
-        that the automatic builder builds by another builder for a request
-        without options.  Automatic requests are served that record; a Duffy
-        record in its place would be served to them by a read-only cache, and
-        rebuilt by the next of them otherwise.
+        That is a record another builder made (``ExternalAssembly``), in a
+        slot that the automatic builder builds by another builder for a
+        request without options, which such a request loads.  Automatic
+        requests are served that record; a Duffy record in its place would
+        be served to them by a read-only cache, and rebuilt by the next of
+        them otherwise.  A record they cannot load is not kept.
         """
         exists, build_method = self._record_build_method(req)
-        return (
+        if not (
             exists
             and build_method == EXTERNAL_TABLE_BUILD_METHOD
             and self._auto_builds_off_duffy(req, {})
-        )
+        ):
+            return False
+        load_timings = self.last_load_timings
+        try:
+            self._load_saved_table_for_request(req)
+        except (KeyError, AssertionError):
+            return False
+        finally:
+            self.last_load_timings = load_timings
+        return True
 
     def get_table(
         self,
@@ -1357,11 +1367,11 @@ class NearFieldInteractionTableManager:
         the Duffy ``build_config`` cached with the record only when the
         rebuild builds by Duffy quadrature.  A table built by Duffy
         quadrature (``builder="duffy"``, or a ``build_config``) is returned
-        but not stored when the slot holds a record another builder made
-        and ``"auto"`` builds the slot by another builder for a request
-        without options: that record stays the one automatic requests are
-        served.  Keep such Duffy tables in a cache file of their own to
-        reuse them.
+        but not stored when the slot holds a record another builder made,
+        ``"auto"`` builds the slot by another builder for a request without
+        options, and such a request loads that record: it stays the one
+        automatic requests are served.  Keep such Duffy tables in a cache
+        file of their own to reuse them.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.get_table_from_request(
