@@ -67,8 +67,9 @@ REFERENCE_CSV = (pathlib.Path(__file__).parent / "reference_data"
                  / "identity_laplace3d_gradient_references.csv")
 
 #: Every stored or computed entry is within this of its component's table
-#: scale (:func:`_table_scale`).
-REFERENCE_BAR = 1e-11
+#: scale (:func:`_table_scale`); the largest loss measured at orders 1 to 12
+#: is 1.8e-12.
+REFERENCE_BAR = 5e-12
 
 FULL = pytest.mark.full_accuracy
 
