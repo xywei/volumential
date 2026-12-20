@@ -483,6 +483,93 @@ def _physical_nodes(q: int, extent: float) -> np.ndarray:
     return 0.5 * extent * (nodes_1d + 1.0)
 
 
+class _RowIndex:
+    """The rows of a table's stored entries, grouped without whole-table keys.
+
+    A row is a (case, target point) pair; the build evaluates each row once
+    and keeps the modes its stored entries read.  The rows are listed case by
+    case and, within a case, by ascending target, which is the sorted order
+    of the keys ``case q^d + target``.  Per stored entry only its position
+    within its case's slice of the ascending ids is kept (4 bytes), grouped
+    by row; everything else is per case or per row.
+    """
+
+    def __init__(self, ids: np.ndarray, n_q: int, n_cases: int) -> None:
+        self.n_q = np.int64(n_q)
+        n_pairs = self.n_q * self.n_q
+        bounds = np.searchsorted(
+            ids, np.arange(n_cases + 1, dtype=np.int64) * n_pairs)
+        self.order = np.empty(ids.size, dtype=np.int32)
+        cases, targets, counts = [], [], []
+        for c in range(n_cases):
+            lo, hi = int(bounds[c]), int(bounds[c + 1])
+            if lo == hi:
+                continue
+            tgt = ids[lo:hi] % self.n_q
+            self.order[lo:hi] = np.argsort(tgt, kind="stable")
+            uniq, cnt = np.unique(tgt, return_counts=True)
+            cases.append(np.full(uniq.size, c, dtype=np.int64))
+            targets.append(uniq.astype(np.int64))
+            counts.append(cnt.astype(np.int64))
+        self.row_case = (np.concatenate(cases) if cases
+                         else np.empty(0, dtype=np.int64))
+        self.row_target = (np.concatenate(targets) if targets
+                           else np.empty(0, dtype=np.int64))
+        cnt_all = (np.concatenate(counts) if counts
+                   else np.empty(0, dtype=np.int64))
+        self.starts = np.zeros(cnt_all.size + 1, dtype=np.int64)
+        np.cumsum(cnt_all, out=self.starts[1:])
+        self.case_start = bounds[:-1].astype(np.int64)
+        self.n_rows = int(self.row_case.size)
+
+    def positions(self, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Positions of the stored entries of rows *idx*, and each one's row slot."""
+        lo = self.starts[idx]
+        hi = self.starts[idx + 1]
+        counts = hi - lo
+        local = np.repeat(np.arange(idx.size, dtype=np.int64), counts)
+        within = np.arange(int(counts.sum()), dtype=np.int64) - np.repeat(
+            np.cumsum(counts) - counts, counts)
+        flat = np.repeat(lo, counts) + within
+        pos = self.case_start[self.row_case[idx]][local] + self.order[flat]
+        return pos, local
+
+
+class _PhysicalTerms:
+    """:func:`_to_physical`'s terms, computed once and applied chunk by chunk.
+
+    Each value goes through the same floating-point operations as in
+    :func:`_to_physical` (the log term added, then one multiplication by the
+    length scale per power), so a table built chunk by chunk has the same
+    bits.
+    """
+
+    def __init__(self, channel: Any, region: AxisAlignedBox, setup: RouteSetup,
+                 xi: np.ndarray) -> None:
+        self.w = region.length_scale
+        self.power = channel.dim + channel.degree
+        self.mode_shift: np.ndarray | None = None
+        self.row_term: np.ndarray | None = None
+        self.factor = 0.0
+        if getattr(channel, "has_log_term", False):
+            self.factor = channel.scale * math.log(self.w)
+            if isinstance(channel, LogDistanceChannel):
+                self.mode_shift = mode_integrals(setup.change_of_basis).ravel()
+            else:
+                term = channel.log_term(xi, setup.change_of_basis)
+                self.row_term = term.reshape(term.shape[0] * term.shape[1],
+                                             term.shape[2])
+
+    def apply(self, values: np.ndarray, modes: np.ndarray,
+              rows: np.ndarray) -> None:
+        """Turn reference-frame *values* of (*modes*, *rows*) physical, in place."""
+        if self.mode_shift is not None:
+            values += self.factor * self.mode_shift[modes]
+        elif self.row_term is not None:
+            values += self.factor * self.row_term[modes, rows]
+        _scale_by_length(values, self.w, self.power)
+
+
 def build_identity_table(
     dim: int,
     kernel_type: str,
@@ -565,22 +652,16 @@ def build_identity_table(
     setup = _route_setup(q, channel, region, config, nodes)
     t_setup = time.perf_counter()
 
-    ids = np.asarray(table._get_invariant_entry_info()["entry_ids"], dtype=np.int64)
+    ids = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
+    if ids.size > 1 and not np.all(ids[:-1] < ids[1:]):
+        # the scalar groups list their representatives in compact order; the
+        # table stores them ascending, as set_reduced_table_data sorts them
+        ids = np.sort(ids)
     t_ids = time.perf_counter()
-    nq = np.int64(q**dim)
-    case = ids // (nq * nq)
-    mode = ((ids // nq) % nq).astype(np.int64)
-    row_key = case * nq + ids % nq
-    row_keys, row_of_entry = np.unique(row_key, return_inverse=True)
-    del case, row_key
-    row_of_entry = row_of_entry.astype(np.int64).ravel()
-    order = np.argsort(row_of_entry, kind="stable")
-    starts = np.concatenate([[0], np.cumsum(np.bincount(row_of_entry,
-                                                        minlength=row_keys.size))])
+    rows_index = _RowIndex(ids, q**dim, int(table.n_cases))
     all_targets = table._get_case_target_points()  # (dim, n_cases, q^dim)
-    row_case = row_keys // nq
-    row_target = row_keys % nq
-    xi = region.to_reference(all_targets[:, row_case, row_target].T)
+    xi = region.to_reference(
+        all_targets[:, rows_index.row_case, rows_index.row_target].T)
     if dim == 2:
         plan = plan_planar_routes(xi, setup)
     else:
@@ -588,22 +669,23 @@ def build_identity_table(
     t_plan = time.perf_counter()
 
     values = np.empty(ids.size)
+    physical = _PhysicalTerms(channel, region, setup, xi)
     scatter_seconds = 0.0
 
     def scatter(idx: np.ndarray, rows: np.ndarray) -> None:
         nonlocal scatter_seconds
         t0 = time.perf_counter()
-        local = np.full(row_keys.size, -1, dtype=np.int64)
-        local[idx] = np.arange(idx.size)
-        pos = np.concatenate([order[starts[g]:starts[g + 1]] for g in idx])
-        values[pos] = rows[local[row_of_entry[pos]], mode[pos]]
+        pos, local = rows_index.positions(idx)
+        mode = (ids[pos] // rows_index.n_q) % rows_index.n_q
+        chunk = rows[local, mode]
+        physical.apply(chunk, mode, idx[local])
+        values[pos] = chunk
         scatter_seconds += time.perf_counter() - t0
 
     if dim == 2:
         stats = evaluate_planar_rows(xi, setup, plan, channel, region, scatter)
     else:
         stats = evaluate_rows(xi, setup, plan, channel, region, scatter)
-    _to_physical(values, mode, channel, region, setup, xi=xi, rows=row_of_entry)
     t_rows = time.perf_counter()
 
     if not np.all(np.isfinite(values)):
@@ -627,8 +709,8 @@ def build_identity_table(
         source_box_extent=extent,
         source_box_level=level,
         n_representatives=int(ids.size),
-        n_rows=int(row_keys.size),
-        n_entries_computed=int(row_keys.size) * q**dim,
+        n_rows=rows_index.n_rows,
+        n_entries_computed=rows_index.n_rows * q**dim,
         rows_by_route={name: int(stats[f"rows_{name}"]) for name in ROUTE_NAMES},
         route_threshold=setup.threshold,
         route_threshold_uncapped=setup.threshold_uncapped,
