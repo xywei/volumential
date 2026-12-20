@@ -155,32 +155,25 @@ above), so above order 16 what stops them is the cost of a whole table, not
 accuracy or routability. The default `max_q_order` is not changed by this
 release.
 
-**Memory of the enumeration.** A whole 3D gradient table enumerates its
-stored entries over all $139 q^6$ table entries: 16 bytes per entry are
-kept (a canonical id and a scale) and more are held while it runs. At order
-11 that took 5.0 GiB, and the whole build 5.5 GiB; at order 12 the
-enumeration alone passed 8 GiB, the limit of these measurements, and was
-stopped. The 3D Laplace and biharmonic tables enumerate their stored
-entries only, but the build then holds several arrays per stored entry;
-at order 16 the 3D Laplace build peaked at 4.6 GiB: 1.8 GiB resident after
-the enumeration (1.5 GiB of it the cached arrays, 32 bytes per stored entry),
-and the rest whole-table index arrays that group the entries by row (each
-of 8 bytes per stored entry) while the rows are planned. At order 17 the
-build took 6.6 GiB, about 98 bytes per stored entry over the interpreter's
-own 0.2 GiB; at order 18, with about 99 million stored entries, the same
-would need about 9 GiB. A
-later stage that builds larger tables needs an enumeration of the 3D
-gradients' representatives that holds memory of the order of the stored
-entries, case by case, rather than of all $139 q^6$ entries; a vectorised
-or per-case enumeration for the scalar tables, whose Python loop is most of
-a first call (264 of 312 s at order 16 below); and a builder that fills and
-stores the values case by case, so that no array over all stored entries
-is held at once. This release changes none of them.
+**Memory of the enumeration, before this change.** A whole 3D gradient
+table enumerated its stored entries over all $139 q^6$ table entries: 16
+bytes per entry were kept (a canonical id and a scale) and more were held
+while it ran. At order 11 that took 5.0 GiB, and the whole build 5.5 GiB;
+at order 12 the enumeration alone passed 8 GiB, the limit of these
+measurements, and was stopped. The 3D Laplace and biharmonic tables
+enumerated their stored entries only, by a Python loop that was most of a
+first call (264 of 312 s at order 16), and the build then held several
+whole-table index arrays per stored entry: 4.6 GiB at order 16 and 6.6 GiB
+at order 17, about 98 bytes per stored entry. The closed-form enumeration
+and the per-case build remove all three; see
+{ref}`identity-attained-order-memory` for the same rows after it.
 
 ## Build time and memory
 
-Whole tables, each in a fresh process limited to 8 GiB and 4 threads: the
-enumeration of the stored entries first (which the table class caches per
+Whole tables with the enumeration of the previous release (the same rows
+with the closed-form enumeration are in
+{ref}`identity-attained-order-memory`), each in a fresh process limited to
+8 GiB and 4 threads: the enumeration of the stored entries first (which the table class caches per
 process), then a first and a second build. "First call" is the enumeration
 plus the first build, as a first call in a session pays both; "warm" is the
 second build.
@@ -244,11 +237,63 @@ plan and rows time (28.9 s against 16.1 s for `Laplace-Dx` at order 11,
 | 3D `Biharmonic` | 20 | 193 |
 | 3D `Biharmonic` | 24 | 558 |
 
-These exclude the enumeration of the stored entries, which grows as $q^6$
-(264 s at order 16 and 399 s at 17 for the 3D Laplace table, so about
-1,000 s at order 20 by that rate), and its memory, which is what stops
-whole tables in these measurements. The rows alone stay under ten minutes
-up to order 24.
+These exclude the enumeration of the stored entries, which grew as $q^6$
+with the previous release's loop (264 s at order 16 and 399 s at 17 for
+the 3D Laplace table) and takes 5.9 s and 8.4 s with the closed form
+({ref}`identity-attained-order-memory`). The rows alone stay under ten
+minutes up to order 24.
+
+(identity-attained-order-memory)=
+## Memory and time with the closed-form enumeration
+
+The stored representatives of every table are now listed from the symmetry
+group in closed form, case by case, and the build groups them by row
+without whole-table index arrays
+({doc}`../design-notes/orbit-canonicalization`,
+{doc}`../design-notes/identity-tables`). Table values are unchanged: every
+stored id and value of the tables compared below is bitwise equal before
+and after. Both columns were measured for this page, each row in a fresh
+process limited to 8 GiB and 4 threads on one host of the Haswell Xeon class;
+"before" is the code of the previous release. "Enumeration" is the listing
+of the stored ids alone, in its own process; "first call" is a first build
+in a fresh process, enumeration included; "warm" is a second build in the
+same process.
+
+| Pair | Order | Stored entries | Enumeration (s), before / after | Its peak (MiB), before / after | First call (s), before / after | Its peak (MiB), before / after | Warm (s), before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 3D `Laplace-Dx` | 8 | 2,294,272 | 1.21 / 0.27 | 910 / 238 | 5.45 / 4.20 | 932 / 252 | 4.21 / 3.80 |
+| 3D `Laplace-Dx` | 9 | 4,655,136 | 2.55 / 0.51 | 1,641 / 281 | 9.15 / 6.71 | 1,721 / 304 | 6.62 / 6.10 |
+| 3D `Laplace-Dx` | 10 | 8,728,750 | 5.22 / 0.96 | 2,954 / 403 | 15.4 / 11.3 | 3,145 / 390 | 10.1 / 10.1 |
+| 3D `Laplace-Dx` | 11 | 15,475,696 | 11.0 / 1.80 | 5,092 / 488 | 26.5 / 17.5 | 5,512 / 528 | 15.9 / 15.4 |
+| 3D `Laplace-Dx` | 12 | 26,026,272 | stopped at 8 GiB / 3.14 | > 8,192 / 674 | stopped at 8 GiB / 26.5 | > 8,192 / 738 | – / 22.9 |
+| 3D `Laplace-Dx` | 13 | 42,099,136 | – / 5.36 | – / 884 | – / 38.2 | – / 1,059 | – / 33.0 |
+| 3D `Laplace-Dx` | 14 | 65,571,310 | – / 8.21 | – / 1,302 | – / 56.3 | – / 1,574 | – / 48.0 |
+| 3D `Laplace-Dy` | 14 | 65,571,310 | – / 8.29 | – / 1,347 | – / 55.2 | – / 1,578 | – / 46.6 |
+| 3D `Laplace-Dz` | 14 | 65,571,310 | – / 8.24 | – / 1,400 | – / 60.6 | – / 1,585 | – / 49.2 |
+| 3D `Laplace` | 14 | 21,962,976 | 104 / 2.50 | 869 / 722 | 129 / 25.5 | 2,224 / 845 | 23.3 / 22.6 |
+| 3D `Laplace` | 16 | 48,854,656 | 228 / 5.85 | 1,704 / 1,232 | 280 / 48.7 | 4,731 / 1,633 | 45.3 / 41.9 |
+| 3D `Laplace` | 17 | 70,290,490 | 331 / 8.39 | 2,362 / 1,703 | 399 / 65.2 | 6,710 / 2,217 | 60.6 / 56.0 |
+
+The `-Dy` and `-Dz` tables at orders 12 and 13 took the same time and
+memory as `-Dx` (26 and 38 s, 0.74 and 1.06 GiB). Read back through the
+closed-form fold at every reference entry that is an entry of the table
+(155 to 158 per order), the whole gradient tables agree with the
+high-precision references within $1.5\times10^{-12}$, $1.0\times10^{-12}$
+and $1.4\times10^{-12}$ of the table scale at orders 12, 13 and 14 (worst
+of the three components; the bar is $5\times10^{-12}$), and within
+$1.8\times10^{-13}$ at orders 3, 5 and 8; these ran on the Ivy Bridge host
+class, where a whole table at order 14 took 66 s and 1.6 GiB. The warm builds, which
+plan and evaluate the rows and pay no enumeration, are unchanged within the
+host's noise; the first calls lose the enumeration's cost. Every whole
+table of every supported order now fits in 8 GiB: the largest, a 3D
+gradient table at order 14, peaks at 1.5 GiB, 22 to 24 bytes per stored
+entry over the interpreter's 0.2 GiB (about 30 for the 3D potential). At
+order 14 the full table, $139 q^6$ double-precision values, would be 8.4 GB
+against 0.5 GB of stored values, so it is a full table, not the build,
+that a computation must not form; the List 1 evaluator still indexes the
+stored values through a map over all entries (12 bytes per entry for a
+derivative table, by the code), and applying List 1 from the stored values
+is left to a later change.
 
 ## Gauss-Legendre rules
 

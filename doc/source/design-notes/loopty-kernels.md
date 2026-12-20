@@ -1,8 +1,8 @@
 # Architecture and portable Loopty 0.8 kernels
 
-*Enforced by `test/test_architecture_and_loopty.py`. All 46 runtime OpenCL
+*Enforced by `test/test_architecture_and_loopty.py`. All 51 runtime OpenCL
 kernels in Volumential are written as top-level polymorphic `loopty 0.8`
-`@kernel` definitions across six modules, paired with statically checked CPU
+`@kernel` definitions across seven modules, paired with statically checked CPU
 and GPU `Schedule` builders.*
 
 ## Six-layer acyclic architecture
@@ -47,7 +47,7 @@ OpenCL device on every pull request:
 3. **Complete Loopty obligation discharge**
    (`test_all_volumential_loopty_kernels_discharged`): verifies with
    `IslOracle` that every top-level `@kernel` and every CPU/GPU `Schedule`
-   across all six kernel modules has **zero `REFUTED` facts** and every
+   across all seven kernel modules has **zero `REFUTED` facts** and every
    obligation is `DECIDED`, plus an exhaustiveness check so newly added
    `@kernel` definitions cannot bypass the gate.
 
@@ -152,9 +152,9 @@ The inverse scatter (`scatter_add_leaf_particles_kernel`) declares
 proves that parallel scatter across leaves and quadrature modes is race-free
 without atomics.
 
-## Complete 46-kernel catalog
+## Complete 51-kernel catalog
 
-Every `@kernel` in `volumential/` belongs to one of six modules and is
+Every `@kernel` in `volumential/` belongs to one of seven modules and is
 explained alongside its mathematics in the linked page:
 
 | Module | Layer | Kernels | Key `loopty 0.8` patterns | Computation explained in |
@@ -162,7 +162,8 @@ explained alongside its mathematics in the linked page:
 | `volumential._runtime.tensor_ops` | `0` | 7 | `DType`, `Const[bool]`, `Distinct`, `reduce_sum`, CPU/GPU `Schedule` | This page (`contract_axis_kernel`, `gather_leaf_particles_weighted_kernel`, plus `pack_int_to_inexact_kernel`, `gather_boxes_kernel`, `scatter_boxes_kernel`, `gather_leaf_particles_kernel`, `scatter_add_leaf_particles_kernel`) |
 | {mod}`volumential.mesh.interpolation` | `2` | 6 | `Const[int]` (`dim`), `Ragged["near"]`/`Ragged["lsrc"]`, `Scratch`, `reduce_min`, `Distinct` | {doc}`../user-guide/pytential-interop` (`volume_interp_pair`, `volume_interp_reduce`, `from_meshmode_resampling`, `from_meshmode_map`, `from_meshmode_basis`, `simplex_lookup`) |
 | {mod}`volumential.tables.list1` | `3` | 6 | `Scratch` contracted to `private` memory (CPU), count-free `Ragged["pairs"]` CSR (GPU), `Distinct` | {doc}`orbit-canonicalization` (`list1_canon_csr_cpu_staged`, `list1_canon_csr_gpu`, `list1_box_disp_mass`, `list1_add_disp`, `list1_add_ext`, `list1_zero_targets`) |
+| {mod}`volumential.tables.orbit_kernels` | `3` | 5 | `reduce_sum`/`reduce_min` over `Fin[n_dim]` and padded visiting lists, index arrays typed `Fin[n_cases]`/`Fin[n_g]`/`Fin[n_red]`, CPU/GPU `Schedule` | {doc}`orbit-canonicalization` (`orbit_axis_codes_kernel`, `orbit_fold_product_kernel`, `orbit_fold_coset_kernel`, `orbit_rank_to_position_kernel`, `orbit_unfold_kernel`) |
 | {mod}`volumential.fmm.list4` | `4A` | 1 | `Ragged["pairs"]` CSR, octant `perms`/`signs`, `Distinct` | {doc}`../user-guide/near-field-anatomy` (`list4_geometry_apply`) |
 | {mod}`volumential.fmm.pde_conforming.kernels` | `4A` | 10 | `Ragged["nnz"]` parity-blocked CSR, `Ragged["pairs"]` compressed List 1, octant butterfly scatter, zero-copy strided L2P | {doc}`pde-conforming-fmm` (`pde_parity_matvec*`, `pde_octant_butterfly_scatter`, `pde_compressed_list1_csr`, `pde_compressed_list1_add_disp`, `pde_direct_add_l2p`, `pde_extract_modes`, `pde_box_disp_mass`, `pde_gather_scale_slice`) |
 | {mod}`volumential.dmk.ops` | `4B` | 16 | `Ragged["pairs"]` scalar/dyadic PW translation, 3-point directional shifts, separable Box-DMK SOG sweeps, fused leaf Laplacian | {doc}`../user-guide/dmk-solver` (`pw_axis_shift*`, `pw_colleague_translate_{2,3}d_kernel`, `box_dmk_sog_*`, `box_dmk_csr_sog_*`, `box_dmk_laplacian_{2,3}d_*`, `box_dmk_scaled_add_kernel`, `split_optional_index_kernel`) |
-| **Total** | | **46** | **0 `REFUTED` obligations across all CPU & GPU schedules** | Verified by `test/test_architecture_and_loopty.py` |
+| **Total** | | **51** | **0 `REFUTED` obligations across all CPU & GPU schedules** | Verified by `test/test_architecture_and_loopty.py` |

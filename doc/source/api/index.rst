@@ -72,6 +72,9 @@ Module map
   singular-channel quadrature, and certificates.
 * :mod:`volumential.tables.orbits` — enumeration of 2:1 balanced List 1
   interaction cases and vectorized arithmetic ORBIT canonicalization.
+* :mod:`volumential.tables.orbit_kernels` — Loopty kernels that fold table
+  entries onto their orbit representatives (with signs and compact ranks)
+  and unfold reduced tables, a block of cases at a time.
 * :mod:`volumential.tables.list1` — portable device-resident Loopty
   canonical-orbit List 1 evaluator, scaling-policy dispatch, and fused
   point-quadrature correction.

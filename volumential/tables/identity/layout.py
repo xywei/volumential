@@ -595,11 +595,13 @@ def build_identity_table(
     A 3D gradient table (``"Laplace-Dx"``, ``-Dy``, ``-Dz``) is invariant only
     under the symmetries of the box that keep its axis, with a sign where
     they reverse it, so it stores about three times as many representatives
-    as the potential's; Volumential's enumeration of them takes memory of the
-    order of the full table (16 bytes kept per entry, ``139 q^6`` entries,
-    and more while it runs): a whole table at order 11 peaked at 5.5 GiB,
-    and order 12 needs more than 8 GiB.  A 3D potential table holds about
-    100 bytes per stored entry while it is built (6.6 GiB at order 17).
+    as the potential's.  The stored entries are listed from the symmetry
+    group in closed form, case by case
+    (:func:`~volumential.tables.orbits.enumerate_orbit_representatives`),
+    and grouped by row without arrays over the whole table, so a build
+    holds about 22 to 24 bytes per stored entry for a 3D gradient table
+    (1.5 GiB at its order limit, 14) and about 30 for a 3D potential table
+    (2.2 GiB at order 17), measured on a Haswell-class host.
 
     :arg dim: spatial dimension, 2 or 3.
     :arg kernel_type: ``"Laplace"``, ``"Laplace-Dx"``, ``"Laplace-Dy"``,

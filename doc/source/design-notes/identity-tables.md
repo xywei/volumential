@@ -347,11 +347,11 @@ row and its hardest rows measured within $5\times10^{-12}$ of the table
 scale: $3.2\times10^{-12}$ at order 13 and $2.7\times10^{-12}$ at 14,
 against $5.5\times10^{-12}$ at 15 and $1.0\times10^{-11}$ at 16, on
 identity rows near the threshold and on slab rows next to a corner
-({doc}`../benchmarks/identity-attained-order`). A whole gradient table
-also needs memory of the order of all its $139 q^6$ entries to enumerate
-its stored representatives, 5.5 GiB at order 11 and more than 8 GiB at
-order 12 (see the memory section below), so at orders 13 and 14 rows are
-what a machine of that size computes. The table manager's automatic
+({doc}`../benchmarks/identity-attained-order`). Whole gradient tables are
+built at every supported order: their stored representatives are listed in
+closed form from the symmetry group
+({doc}`orbit-canonicalization`), and a whole table at order 14 peaks at
+1.5 GiB (see the memory section below). The table manager's automatic
 builder keeps Duffy quadrature for these tables
 ({data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`);
 `builder="identity"` or
@@ -464,26 +464,35 @@ exponent as a field, `power`, and accept only the first rung.
 The rows themselves need little memory: a row holds $q^3$ values and its
 plan a few arrays of its Gauss nodes, a few hundred MiB for thousands of
 rows at order 24. A whole table is bounded instead by the arrays over its
-entries. The 3D gradient tables enumerate their stored representatives by
-mapping every one of the $139 q^6$ entries through the symmetries that keep
-the derivative's axis, and keep a canonical id and a sign-carrying scale
-per entry, 16 bytes; at order 10 the enumeration is 2.9 of the build's
-3.1 GiB, at order 11 the build peaks at 5.5 GiB, and at order 12 the
-enumeration alone passes 8 GiB. The 3D potential tables enumerate only
-their stored entries, by a loop over the cases in Python, and keep 32 bytes
-per stored entry; the build then groups the entries by row with
-whole-table index arrays, about 100 bytes per stored entry at its peak (4.6
-GiB at order 16, 6.6 GiB at order 17). The enumeration loop is also most of
-a first call at high order (264 of 312 s at order 16 on a Haswell-class
-host). The measurements are in {doc}`../benchmarks/identity-attained-order`.
+entries, and the build holds none over all $139 q^6$ of them. The stored
+representatives come from the symmetry group in closed form, case by case
+({func}`~volumential.tables.orbits.enumerate_orbit_representatives` for the
+derivative tables, a vectorised per-case listing for the scalar ones), 8
+bytes per stored entry; the build groups them by row with per-case
+searches, keeping one 4-byte index per stored entry, and evaluates and
+scatters the values one plan chunk at a time. At its peak a build holds
+22 to 24 bytes per stored entry for the 3D gradients and about 30 for the 3D
+potential, over the interpreter's own 0.2 GiB: 0.5 GiB for a whole
+gradient table at order 11 (5.4 GiB before), 1.5 GiB at order 14 (order 12
+passed 8 GiB before), and 2.2 GiB for the potential at order 17 (6.6 GiB
+before). The enumeration is no longer most of a first call: 8.4 s of 65 s
+for the potential at order 17 (331 of 399 s before). The measurements are
+in {doc}`../benchmarks/identity-attained-order`.
 
-Building whole tables beyond these orders needs three changes, none of them
-made in this release: an enumeration of the gradients' representatives
-that holds memory of the order of the stored entries, computed case by
-case from the symmetry group rather than by mapping all entries; a
-vectorised or per-case enumeration for the potentials; and a builder that
-plans, evaluates and stores the rows case by case, so that no array over
-all stored entries or all entries is held at once.
+What binds next is not the build. The full table, $139 q^6$ values, is 8.4
+GB at order 14 in double precision, against 0.5 GB for the stored ones, so
+anything that forms it (a call of
+{meth}`~volumential.tables.table.NearFieldInteractionTable.reconstruct_full_table_from_symmetry`,
+or the List 1 evaluator, which still indexes the stored values through a
+map over all entries, 12 bytes per entry for a derivative table) needs that
+much more; applying List 1 from the stored values directly is left to a
+later change. The cache also binds: it stores a whole table as one payload
+of 16 bytes per stored entry (its ids and values), 0.42 GB for a gradient
+table at order 12 and 0.67 GB at 13, but 1.05 GB at order 14, above
+SQLite's default limit of $10^9$ bytes on a value, so
+{func}`~volumential.tables.identity.layout.register_identity_table` of a
+whole gradient table at order 14 fails with SQLite's "string or blob too
+big"; the table built in memory is unaffected.
 
 ## How the package is organised
 

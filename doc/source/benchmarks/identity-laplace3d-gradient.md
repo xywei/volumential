@@ -218,8 +218,10 @@ jobs were limited to 8 GB: the peak memory grows with the stored entries, by
 about 360 bytes per entry at order 10 over the 184 MiB of the order-2 build.
 A later study on the same host class built order 11 (30.1 s first call,
 16.6 s warm, 5,604 MiB peak) and found order 12 to pass 8 GiB in the
-enumeration of the stored entries, which holds two 8-byte arrays over all
-$139 q^6$ entries of the table ({doc}`identity-attained-order`). The rows of all 139 cases,
+enumeration of the stored entries, which then held two 8-byte arrays over
+all $139 q^6$ entries of the table. The enumeration now lists the stored
+entries in closed form, and whole tables of orders 12 to 14 are built in
+at most 1.5 GiB ({ref}`identity-attained-order-memory`). The rows of all 139 cases,
 computed in chunks of 4,096 targets without a table, took 32.7 s at order 8
 (71,168 rows, peak 240 MiB), 157 s at order 11 (185,009 rows, 309 MiB) and
 252 s at order 12 (240,192 rows, 343 MiB); every row had a route.
