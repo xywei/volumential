@@ -584,4 +584,66 @@ def test_whole_gradient_tables_at_high_order_match_references(q, kernel_type):
 
 # }}}
 
+
+# {{{ the device fold and unfold
+
+
+@pytest.mark.parametrize(("dim", "q", "kind"), [
+    *[(2, q, kind) for q in (1, 2, 3) for kind in KINDS_2D],
+    *[(3, q, kind) for q in (1, 2) for kind in KINDS_3D],
+])
+def test_device_fold_and_unfold_equal_the_host_copies(fp64_queue, dim, q, kind):
+    from volumential.tables.orbit_kernels import fold_on_queue, unfold_on_queue
+
+    structure = build_orbit_structure(_table(dim, q, kind))
+    assert structure is not None
+    rng = np.random.default_rng(dim * 100 + q)
+    for st in (structure, dataclasses.replace(structure, engine="coset")):
+        n_cases, n_pairs = st.n_cases, st.n_pairs
+        rep, sign = canonicalize_entries(
+            st, np.arange(n_cases * n_pairs, dtype=np.int64))
+        rep = rep.reshape(n_cases, n_pairs)
+        sign = sign.reshape(n_cases, n_pairs)
+        cases = np.arange(n_cases)[::-1].copy()
+        window = max(1, n_pairs // 3)
+        for start in range(0, n_pairs, window):
+            width = min(window, n_pairs - start)
+            rep_d, sign_d, rank_d = fold_on_queue(
+                fp64_queue, st, cases, start, width)
+            want = rep[cases, start:start + width]
+            assert np.array_equal(rep_d.get(), want)
+            assert np.array_equal(sign_d.get(), sign[cases, start:start + width])
+            if st.engine == "product":
+                assert rank_d is not None
+                assert np.array_equal(
+                    rank_d.get().ravel(), orbit_compact_ranks(st, want.ravel()))
+            else:
+                assert rank_d is None
+
+        reps = enumerate_orbit_representatives(st)
+        for dtype in (np.float64, np.float32):
+            values = rng.standard_normal(reps.size).astype(dtype)
+            values[::5] = 0.0
+            values[1::7] = -0.0
+            host = unfold_reduced_entries(st, reps, values)
+            device = unfold_on_queue(fp64_queue, st, reps, values, block_entries=997)
+            assert device.tobytes() == host.tobytes()
+
+
+def test_device_unfold_refuses_complex_values(fp64_queue):
+    from volumential.tables.orbit_kernels import unfold_on_queue
+
+    structure = build_orbit_structure(_table(2, 2, "target-dx"))
+    assert structure is not None
+    reps = enumerate_orbit_representatives(structure)
+    with pytest.raises(TypeError, match="real values"):
+        unfold_on_queue(fp64_queue, structure, reps,
+                        np.ones(reps.size, dtype=np.complex128))
+    with pytest.raises(ValueError, match="window"):
+        from volumential.tables.orbit_kernels import fold_on_queue
+
+        fold_on_queue(fp64_queue, structure, [0], structure.n_pairs - 1, 2)
+
+# }}}
+
 # vim: fdm=marker

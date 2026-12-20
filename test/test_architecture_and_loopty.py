@@ -38,7 +38,7 @@ from volumential.mesh import (
     _tree_kernels as mesh_tree_kernels,
     interpolation as mesh_interp,
 )
-from volumential.tables import list1 as tables_list1
+from volumential.tables import list1 as tables_list1, orbit_kernels
 
 
 _VOLUMENTIAL_ROOT = Path(volumential.__file__).resolve().parent
@@ -65,6 +65,7 @@ _ALLOWED_RAW_LOOPY_FILES = frozenset({"volumential/tables/table.py"})
 _KERNEL_MODULES = (
     "volumential._runtime.tensor_ops",
     "volumential.tables.list1",
+    "volumential.tables.orbit_kernels",
     "volumential.mesh.interpolation",
     "volumential.mesh._tree_kernels",
     "volumential.fmm.list4",
@@ -288,6 +289,50 @@ def _assert_all_obligations_decided(
                 assert fact.status is Status.ASSUMED, f"{kern.term.name}: {fact}"
             else:
                 assert fact.status is Status.DECIDED, f"{kern.term.name}: {fact}"
+
+
+def _orbit_kernel_schedules():
+    """The orbit fold and unfold kernels with their CPU and GPU schedules."""
+    return (
+        (
+            orbit_kernels.orbit_axis_codes_kernel,
+            orbit_kernels.orbit_axis_codes_schedule,
+        ),
+        (
+            orbit_kernels.orbit_fold_product_kernel,
+            orbit_kernels.orbit_fold_product_schedule,
+        ),
+        (
+            orbit_kernels.orbit_fold_coset_kernel,
+            orbit_kernels.orbit_fold_coset_schedule,
+        ),
+        (
+            orbit_kernels.orbit_rank_to_position_kernel,
+            orbit_kernels.orbit_rank_to_position_schedule,
+        ),
+        (
+            orbit_kernels.orbit_unfold_kernel,
+            orbit_kernels.orbit_unfold_schedule,
+        ),
+    )
+
+
+def _check_orbit_kernels(oracle: IslOracle, checked: set[str]) -> None:
+    """Discharge the index-map obligations of the orbit fold and unfold kernels."""
+    for kern, sched_fn in _orbit_kernel_schedules():
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [sched_fn("cpu"), sched_fn("gpu", 16), sched_fn("gpu", 64)],
+            checked,
+        )
+
+
+def test_orbit_fold_kernels_discharged() -> None:
+    """The orbit fold and unfold kernels decide every bounds and writer fact."""
+    checked: set[str] = set()
+    _check_orbit_kernels(IslOracle(), checked)
+    assert checked == {k.term.name for k, _ in _orbit_kernel_schedules()}
 
 
 def test_all_volumential_loopty_kernels_discharged() -> None:
@@ -962,6 +1007,9 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             checked,
             base_name=tables_list1.list1_canon_local_gpu.term.name,
         )
+
+    # 3b. Layer 3: volumential.tables.orbit_kernels (5 kernels)
+    _check_orbit_kernels(oracle, checked)
 
     # 4. Layer 4A: volumential.fmm.list4 (1 kernel)
     _assert_all_obligations_decided(
