@@ -11,6 +11,29 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#337](https://github.com/xywei/volumential/pull/337): stop a table
+  built by Duffy quadrature from standing in for the automatic builder's.
+  For a request that `builder="auto"` builds by the identity builder, a
+  writable cache no longer serves a stored record that Duffy quadrature
+  built: `get_table` rebuilds it once by the identity builder, replaces it
+  and logs a `WARNING` naming the slot, and a read-only cache serves it with
+  a `RuntimeWarning` naming the slot. A rebuild of a stored record, after a
+  load that fails or on `force_recompute`, re-applies the Duffy
+  `build_config` cached with the record only when the rebuild builds by
+  Duffy quadrature. A table built by Duffy quadrature (`builder="duffy"`, a
+  `build_config`, or `compute_and_update_table`) is returned but no longer
+  stored over a record another builder made, in a slot that the automatic
+  builder builds by another builder for a request without options.
+  **What changes for existing callers:** a cache holding Duffy records for
+  the automatic identity pairs (2D and 3D Laplace, 2D Laplace-Dx and
+  Laplace-Dy, 2D and 3D Biharmonic) has each replaced by an identity build
+  on its first automatic request. A Duffy request for a slot that holds the
+  identity-built record builds its table on every call instead of storing
+  it; keep explicit Duffy tables in a cache file of their own to reuse them.
+  Every explicit request returns the same table as before, the cache schema
+  stays 5.0, the automatic pairs are unchanged, and slots that the automatic
+  builder builds by Duffy quadrature behave as before
+  ({ref}`cached-records-under-auto`).
 : [#335](https://github.com/xywei/volumential/pull/335) — extend
   {mod}`volumential.tables.identity` to the 3D Laplace target-gradient
   tables `Laplace-Dx`, `Laplace-Dy` and `Laplace-Dz` at orders 1 to 12, by
