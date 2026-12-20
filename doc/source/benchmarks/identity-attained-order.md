@@ -66,7 +66,7 @@ six modes per row (the nodes nearest to and farthest from the target, and
 four seeded ones). The references come from the integrators of the
 repository's reference generators (`test/reference_data/`), in 80-bit
 extended precision, each at two resolutions that agree within
-$10^{-20}$ of the table scale. They are not stored in the repository, except
+$3\times10^{-18}$ of the table scale. They are not stored in the repository, except
 those of the extended reference file below.
 
 The worst row over the table scale, per order, from the hardest rows of
@@ -248,8 +248,9 @@ The {download}`results <identity-attained-order.csv>` per pair and order are
 alongside this page: rows of all cases, rows beyond the budget, rows
 without a route, the largest node counts, the threshold and whether its
 cap or its floor binds, the planning time of all rows, and, where measured,
-the number of hardest rows and their worst error with its route. The 3D
-gradient components share one line per order.
+the number of hardest rows, their worst error with its route, and the
+largest difference between the references' two resolutions, all over the
+table scale. The 3D gradient components share one line per order.
 
 ## Environment
 
