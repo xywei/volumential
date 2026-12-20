@@ -8,7 +8,6 @@ builders consumed by near-field table marshalling and List 1 evaluators.
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -801,10 +800,17 @@ def enumerate_scalar_arithmetic_representatives(table, metadata) -> np.ndarray:
 
     The result is indexed by compact entry id, so ``entry_ids[i]`` is the
     ``case_id * n_pairs + source_mode_id * n_q_points + target_point_id``
-    address that compact slot ``i`` stands for.
+    address that compact slot ``i`` stands for: canonical cases in the
+    metadata's order, within a case the product over the axis groups (the
+    last group fastest) of each group's sorted per-axis codes ``s q + t`` in
+    lexicographic order.  Built case by case with array operations, so memory
+    is the output and one case's temporaries.
     """
-    pair_count = int(table.quad_order) * int(table.quad_order)
+    q_order = int(table.quad_order)
+    pair_count = q_order * q_order
     folded_pair_count = (pair_count + 1) // 2
+    dim = int(table.dim)
+    weights = np.array([q_order ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
     canonical_case_ids = np.asarray(metadata["canonical_case_ids"], dtype=np.int32)
     case_axis_sign = np.asarray(metadata["case_axis_sign"], dtype=np.int8)
     case_axis_group = np.asarray(metadata["case_axis_group"], dtype=np.uint8)
@@ -813,36 +819,34 @@ def enumerate_scalar_arithmetic_representatives(table, metadata) -> np.ndarray:
     entry_ids = np.empty(int(metadata["n_compact_entries"]), dtype=np.int64)
     for case_rank, case_id_raw in enumerate(canonical_case_ids.tolist()):
         case_id = int(case_id_raw)
-        group_options = []
         case_groups = case_axis_group[case_id]
         case_signs = case_axis_sign[case_id]
+        group_axes = []
+        group_tuples = []
         for group_id in range(int(np.max(case_groups)) + 1):
             axes = np.flatnonzero(case_groups == group_id).astype(int).tolist()
             alphabet_size = (
                 folded_pair_count if np.any(case_signs[axes] == 0) else pair_count
             )
-            options = itertools.combinations_with_replacement(
-                range(alphabet_size), len(axes)
-            )
-            group_options.append((axes, tuple(options)))
+            group_axes.append(axes)
+            group_tuples.append(_multisets(alphabet_size, len(axes)))
 
-        out = int(case_value_offsets[case_rank])
-        for combo_by_group in itertools.product(*(opts for _, opts in group_options)):
-            source_axes = [0] * int(table.dim)
-            target_axes = [0] * int(table.dim)
-            for (axes, _), values in zip(group_options, combo_by_group, strict=True):
-                for axis, pair_code in zip(axes, values, strict=True):
-                    source_axes[axis] = int(pair_code) // int(table.quad_order)
-                    target_axes[axis] = int(pair_code) % int(table.quad_order)
+        grids = np.meshgrid(
+            *[np.arange(len(tup)) for tup in group_tuples], indexing="ij"
+        )
+        n_values = int(np.prod([len(tup) for tup in group_tuples]))
+        code = np.zeros((n_values, dim), dtype=np.int64)
+        for axes, tup, grid in zip(group_axes, group_tuples, grids, strict=True):
+            picked = tup[grid.ravel()]
+            for k, axis in enumerate(axes):
+                code[:, axis] = picked[:, k]
 
-            source_mode_id = _encode_mode_axes(source_axes, table.quad_order)
-            target_point_id = _encode_mode_axes(target_axes, table.quad_order)
-            entry_ids[out] = (
-                int(case_id) * int(table.n_pairs)
-                + source_mode_id * int(table.n_q_points)
-                + target_point_id
-            )
-            out += 1
+        start = int(case_value_offsets[case_rank])
+        entry_ids[start:start + n_values] = (
+            np.int64(case_id) * np.int64(table.n_pairs)
+            + ((code // q_order) @ weights) * np.int64(table.n_q_points)
+            + (code % q_order) @ weights
+        )
 
     return entry_ids
 
