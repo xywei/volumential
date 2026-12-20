@@ -236,7 +236,7 @@ class InverseDistanceChannel:
 
     @property
     def degree(self) -> int:
-        """Degree of homogeneity: ``-1``, or ``-2`` for a derivative."""
+        """The degree of homogeneity, ``-1`` (``-2`` for a derivative)."""
         return -1 if self.target_derivative is None else -2
 
     @property
