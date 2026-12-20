@@ -162,6 +162,9 @@ class IdentityBuildConfig:
         that a row beyond the budget may use, a positive integer; a row that
         needs more is refused, naming the counts it needs.  It also bounds
         the budget.  It does not apply where the caps are set explicitly.
+        The default, 2048, is the smallest power of two at least four times
+        the largest count a row of a supported kernel was measured to need
+        at orders up to 24 (329 nodes, on a face of a 3D gradient row).
     """
 
     route_threshold_cap: float = 100.0
@@ -170,7 +173,7 @@ class IdentityBuildConfig:
     row_node_cap: int | None = None
     face_node_cap: int | None = None
     max_q_order: int = 16
-    node_ceiling: int = 4096
+    node_ceiling: int = 2048
 
     def __post_init__(self) -> None:
         """Validate the settings."""
