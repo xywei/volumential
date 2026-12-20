@@ -136,6 +136,7 @@ identity-laplace3d
 identity-laplace2d
 identity-biharmonic
 identity-laplace3d-gradient
+identity-attained-order
 ```
 
 {doc}`near-field-feasibility` compares interpolation and matrix factorization
@@ -163,6 +164,12 @@ tables.
 {doc}`identity-laplace3d-gradient` does the same for the 3D Laplace gradient
 tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`), and records how their
 route threshold and supported orders were chosen.
+
+{doc}`identity-attained-order` measures how far in order every identity
+table goes once rows may use more Gauss nodes than the node budget: rows
+without a route, the hardest rows' error against high-precision references,
+build time and memory, and which limit binds, at orders up to 24 in 3D and
+32 in 2D.
 
 {doc}`native-volume` measures uniform and graded native Laplace volume solves,
 including memory and accuracy as quadrature, expansion order, and target radius vary.

@@ -15,8 +15,9 @@ over a scale: against references, the table scale the certificate records
 (the largest entry of the unit-box rows at the box's nodes and at the 26
 points of its boundary in $\{0, 1/2, 1\}^3$); between two tables, the
 largest stored entry of the Duffy table at its default orders. The identity
-builds these tables at orders 1 to 12 and refuses higher orders; rows of
-orders 13 to 16 were measured with that limit lifted, to show where it lies.
+builds these tables at orders 1 to 14 and refuses higher orders; rows of
+orders 15 to 24 were measured with that limit lifted, to show where it lies
+({doc}`identity-attained-order`).
 
 ## References
 
@@ -84,15 +85,18 @@ builder as shipped, whose route threshold is a quarter of the potential's;
 | 11 | 0.02103 | 1.8e-12 | 1.5e-11 |
 | 12 | 0.01898 | 1.6e-12 | 5.6e-12 |
 | 13 | 0.01740 | 3.2e-12 | 2.6e-12 |
-| 14 | 0.01605 | 2.1e-12 | 5.9e-12 |
-| 15 | 0.01498 | 1.4e-12 | 1.4e-11 |
-| 16 | 0.01391 | 1.0e-12 | 1.0e-11 |
+| 14 | 0.01605 | 2.7e-12 | 5.9e-12 |
+| 15 | 0.01498 | 5.5e-12 | 1.4e-11 |
+| 16 | 0.01391 | 1.0e-11 | 1.0e-11 |
 
 The "potential's threshold" column is measured on the selection made with
-that threshold only. At orders 14 to 16 the "quarter" column covers that
-selection only: with a quarter of the threshold, 8, 8 and 392 of the rows of
-all 139 cases next to the box's corners have no admissible route there, so
-no plan of all rows exists to select from. On every row a stored entry needs
+that threshold only. At orders 13 to 16 the "quarter" column also covers
+the hardest rows of the quarter's own plan of all rows, among them the rows
+next to the box's corners that need more Gauss nodes than the node budget
+(8, 8 and 392 of the rows of all 139 cases at orders 14, 15 and 16), which
+earlier releases refused; see {doc}`identity-attained-order` for orders 13
+to 24. Orders 15 and 16 exceed the bar of $5\times10^{-12}$, which is why
+the builder stops at order 14. On every row a stored entry needs
 at orders 3, 4 and 5 the shipped builder is within $2.8\times10^{-14}$,
 $1.9\times10^{-13}$ and $4.6\times10^{-13}$ of the table scale.
 
@@ -141,13 +145,17 @@ threshold for the gradient removes both:
 |---|---:|---:|---|
 | the potential's | 1.5e-11 | 5.24 | none at orders 1 to 16 |
 | a quarter | 2.1e-12 | 5.62 | none up to order 13 |
-| an eighth | 1.1e-12 | not measured | 8 at order 12 |
+| an eighth | 1.1e-12 | not measured | 8 at order 12, with the earlier row cap |
 | a sixteenth | 1.1e-12 | 6.02 | not measured |
 | the potential's, end faces by recurrence only at growth 1 | 6.8e-12 | not measured | not measured |
 
-The builder ships a quarter (`GRADIENT_THRESHOLD_DIVISOR = 4`): an eighth
-leaves rows next to a corner of the box at order 12 with no admissible
-route, because their Gauss node counts (131) exceed the row cap (128). The
+The builder ships a quarter (`GRADIENT_THRESHOLD_DIVISOR = 4`). With the
+row cap of earlier releases (128 nodes at order 12) an eighth left rows next
+to a corner of the box at order 12 with no admissible route, because their
+Gauss node counts (131) exceeded it; rows may now use more nodes than the
+budget, and an eighth and a sixteenth were measured again at orders 13 to
+20 ({doc}`identity-attained-order`): they lower the worst row at some
+orders and raise it at others, so the quarter stays at every order. The
 order-8 builds of this table were single first calls of `Laplace-Dx` in
 one session.
 
@@ -208,7 +216,10 @@ rows of all cases.
 Whole tables of orders 11 and 12 were not built in these measurements, whose
 jobs were limited to 8 GB: the peak memory grows with the stored entries, by
 about 360 bytes per entry at order 10 over the 184 MiB of the order-2 build.
-Where that memory goes was not measured. The rows of all 139 cases,
+A later study on the same host class built order 11 (30.1 s first call,
+16.6 s warm, 5,604 MiB peak) and found order 12 to pass 8 GiB in the
+enumeration of the stored entries, which holds two 8-byte arrays over all
+$139 q^6$ entries of the table ({doc}`identity-attained-order`). The rows of all 139 cases,
 computed in chunks of 4,096 targets without a table, took 32.7 s at order 8
 (71,168 rows, peak 240 MiB), 157 s at order 11 (185,009 rows, 309 MiB) and
 252 s at order 12 (240,192 rows, 343 MiB); every row had a route.
@@ -221,7 +232,9 @@ which the table class caches per process; a Duffy build performs the same
 enumeration. The identity build needs no OpenCL runtime. The full
 {download}`timing results <identity-laplace3d-gradient-timings.csv>` and
 {download}`accuracy results <identity-laplace3d-gradient-accuracy.csv>` are
-alongside this page.
+alongside this page; the accuracy rows at orders 13 to 24 are those of
+{doc}`identity-attained-order`, measured with the default node budget and
+ceiling.
 
 ## Environment
 

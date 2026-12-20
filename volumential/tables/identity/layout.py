@@ -509,7 +509,10 @@ def build_identity_table(
     under the symmetries of the box that keep its axis, with a sign where
     they reverse it, so it stores about three times as many representatives
     as the potential's; Volumential's enumeration of them takes memory of the
-    order of the full table (about 17 bytes per entry, ``139 q^6`` entries).
+    order of the full table (16 bytes kept per entry, ``139 q^6`` entries,
+    and more while it runs): a whole table at order 11 peaked at 5.5 GiB,
+    and order 12 needs more than 8 GiB.  A 3D potential table holds about
+    100 bytes per stored entry while it is built (6.6 GiB at order 17).
 
     :arg dim: spatial dimension, 2 or 3.
     :arg kernel_type: ``"Laplace"``, ``"Laplace-Dx"``, ``"Laplace-Dy"``,
