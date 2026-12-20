@@ -10,6 +10,7 @@ import os
 import sqlite3
 import struct
 import time
+import warnings
 import zipfile
 import zlib
 from collections.abc import Mapping
@@ -196,6 +197,18 @@ def _validate_builder(builder):
             f"Unknown builder {builder!r}; expected one of {_VALID_BUILDERS}"
         )
     return builder
+
+
+def _is_duffy_build_method(build_method):
+    """Return ``True`` for the ``build_method`` of a record Duffy quadrature built."""
+    return build_method is None or build_method == _TABLE_BUILD_METHOD
+
+
+def _describe_slot(req):
+    return (
+        f"(dim={req.dim}, kernel={req.kernel_type!r}, q={req.q_order}, "
+        f"level={req.source_box_level})"
+    )
 
 
 def _sqlite_uri(filename, mode):
@@ -789,12 +802,18 @@ class NearFieldInteractionTableManager:
         return (req.dim, req.kernel_type, req.q_order, req.source_box_level)
 
     def _record_exists(self, req):
+        return self._record_build_method(req)[0]
+
+    def _record_build_method(self, req):
+        """Return ``(exists, build_method)`` of the record in *req*'s slot."""
         row = self.datafile.execute(
-            "SELECT 1 FROM nearfield_cache WHERE dim=? AND kernel_type=? "
+            "SELECT build_method FROM nearfield_cache WHERE dim=? AND kernel_type=? "
             "AND q_order=? AND source_box_level=?",
             self._slot_key(req),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return False, None
+        return True, row["build_method"]
 
     def _load_record_with_kwargs(self, req):
         conn = self.datafile
@@ -970,6 +989,20 @@ class NearFieldInteractionTableManager:
         updated = dict(kwargs)
         updated["build_config"] = cfg
         return updated
+
+    def _rebuild_kwargs(self, req, builder, kwargs):
+        """Request options for rebuilding the stored record of *req*'s slot.
+
+        A table that Duffy quadrature rebuilds keeps the Duffy build
+        configuration cached with the record it replaces, unless the request
+        gives its own.  A table that another builder builds takes the request
+        as given: the cached configuration would send it to Duffy quadrature.
+        """
+        if builder == "identity" or (
+            builder == "auto" and self._auto_builds_off_duffy(req, kwargs)
+        ):
+            return kwargs
+        return self._kwargs_with_cached_build_config(req, kwargs)
 
     def _attach_runtime_table_metadata(self, table, req, request_kwargs):
         for attr, val in (
@@ -1247,6 +1280,38 @@ class NearFieldInteractionTableManager:
             return False
         return True
 
+    def _auto_builds_off_duffy(self, req, kwargs):
+        """Return ``True`` if ``builder="auto"`` builds *req* with *kwargs*
+        by a builder other than Duffy quadrature (today: the identity builder).
+        """
+        return self._should_use_identity_builder(req, "auto", kwargs)
+
+    def _keeps_record_from_duffy_build(self, req):
+        """Return ``True`` if a Duffy build must not replace the record in *req*'s slot.
+
+        That is a record another builder made (``ExternalAssembly``), in a
+        slot that the automatic builder builds by another builder for a
+        request without options, which such a request loads.  Automatic
+        requests are served that record; a Duffy record in its place would
+        be served to them by a read-only cache, and rebuilt by the next of
+        them otherwise.  A record they cannot load is not kept.
+        """
+        exists, build_method = self._record_build_method(req)
+        if not (
+            exists
+            and build_method == EXTERNAL_TABLE_BUILD_METHOD
+            and self._auto_builds_off_duffy(req, {})
+        ):
+            return False
+        load_timings = self.last_load_timings
+        try:
+            self._load_saved_table_for_request(req)
+        except (KeyError, AssertionError):
+            return False
+        finally:
+            self.last_load_timings = load_timings
+        return True
+
     def get_table(
         self,
         dim,
@@ -1289,6 +1354,24 @@ class NearFieldInteractionTableManager:
         tuple[NearFieldInteractionTable, bool]
             ``(table, is_recomputed)`` where *is_recomputed* is ``True``
             when the table was freshly built.
+
+        Notes
+        -----
+        The cache keeps one record per slot ``(dim, kernel_type, q_order,
+        source_box_level)``.  Under ``"auto"``, a stored record that Duffy
+        quadrature built, for a request that ``"auto"`` builds by the
+        identity builder, is rebuilt once by the identity builder and
+        replaced when the cache is writable, and served with a
+        :exc:`RuntimeWarning` when it is read-only.  A rebuild of a stored
+        record (after a load that fails, or on *force_recompute*) re-applies
+        the Duffy ``build_config`` cached with the record only when the
+        rebuild builds by Duffy quadrature.  A table built by Duffy
+        quadrature (``builder="duffy"``, or a ``build_config``) is returned
+        but not stored when the slot holds a record another builder made,
+        ``"auto"`` builds the slot by another builder for a request without
+        options, and such a request loads that record: it stays the one
+        automatic requests are served.  Keep such Duffy tables in a cache
+        file of their own to reuse them.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.get_table_from_request(
@@ -1310,8 +1393,27 @@ class NearFieldInteractionTableManager:
         req = self._coerce_table_request(table_request)
         is_recomputed = False
 
-        record_exists = self._record_exists(req)
-        if record_exists and not force_recompute:
+        record_exists, stored_build_method = self._record_build_method(req)
+        auto_off_duffy = builder == "auto" and self._auto_builds_off_duffy(
+            req, request_kwargs
+        )
+        # a record that Duffy quadrature built, in a slot the automatic
+        # builder now builds by another builder, is rebuilt once
+        replace_duffy_record = (
+            auto_off_duffy
+            and record_exists
+            and not force_recompute
+            and not self._read_only
+            and _is_duffy_build_method(stored_build_method)
+        )
+        if replace_duffy_record:
+            logger.warning(
+                "Replacing the cached table %s, built by Duffy quadrature, by "
+                "the automatic builder's identity build",
+                _describe_slot(req),
+            )
+
+        if record_exists and not force_recompute and not replace_duffy_record:
             try:
                 table = self._load_saved_table_for_request(
                     req, builder=builder, **request_kwargs
@@ -1320,14 +1422,28 @@ class NearFieldInteractionTableManager:
                 if self._read_only:
                     raise RuntimeError("Cached table data is unavailable in read-only mode.") from exc
                 is_recomputed = True
-                kw = (
-                    request_kwargs
-                    if builder == "identity"
-                    else self._kwargs_with_cached_build_config(req, request_kwargs)
-                )
                 table = self._compute_and_update_table_for_request(
-                    req, queue=queue, builder=builder, **kw
+                    req,
+                    queue=queue,
+                    builder=builder,
+                    **self._rebuild_kwargs(req, builder, request_kwargs),
                 )
+            else:
+                if (
+                    self._read_only
+                    and auto_off_duffy
+                    and _is_duffy_build_method(table.build_method)
+                ):
+                    warnings.warn(
+                        f"The read-only table cache {self.filename} holds a "
+                        f"table {_describe_slot(req)} built by Duffy "
+                        "quadrature, which the automatic builder builds by the "
+                        "identity builder; serving the cached Duffy table. "
+                        "Open the cache writable to replace it once, or pass "
+                        "builder='duffy' to ask for the Duffy table.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
         else:
             if self._read_only:
                 msg = (
@@ -1338,8 +1454,8 @@ class NearFieldInteractionTableManager:
                 raise RuntimeError(msg)
             is_recomputed = True
             kw = (
-                self._kwargs_with_cached_build_config(req, request_kwargs)
-                if (record_exists and builder != "identity")
+                self._rebuild_kwargs(req, builder, request_kwargs)
+                if record_exists
                 else request_kwargs
             )
             table = self._compute_and_update_table_for_request(
@@ -1438,7 +1554,12 @@ class NearFieldInteractionTableManager:
         builder="auto",
         **kwargs,
     ):
-        """Build a near-field table and store it in the SQLite cache."""
+        """Build a near-field table and store it in the SQLite cache.
+
+        A table built by Duffy quadrature is not stored over a record that
+        the automatic builder serves in its place (see the notes of
+        :meth:`get_table`); it is returned all the same.
+        """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.compute_and_update_table_for_request(
             req, cl_ctx=cl_ctx, queue=queue, builder=builder, **kwargs
@@ -1818,33 +1939,48 @@ class NearFieldInteractionTableManager:
         t_build_end = time.perf_counter()
         assert table.is_built
 
-        t_serialize_start = time.perf_counter()
-        payload_blob = _serialize_table_payload(table)
-        t_serialize_end = time.perf_counter()
-
-        base, shift = self._case_encoding_params(table)
-        record_values = (
-            req.dim, req.kernel_type, req.q_order, req.source_box_level,
-            int(table.n_q_points), int(table.quad_order), int(table.n_pairs),
-            float(extent), req.source_box_level, base, shift,
-            _TABLE_BUILD_METHOD, kernel_bundle.kernel_scale_type, payload_blob,
-        )
         cache_kwargs = self._kwargs_for_cache_storage(kwargs)
         if _uses_screened_derivative_table(kernel_bundle.sumpy_kernel):
             cache_kwargs["screened_derivative_version"] = 1
         if _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel):
             cache_kwargs["tensor_symmetry_version"] = 1
 
-        t_write_start = time.perf_counter()
-        self._write_cache_entry(req, record_values, cache_kwargs)
-        t_write_end = time.perf_counter()
+        if self._keeps_record_from_duffy_build(req):
+            # the table is returned, not stored: the slot keeps the record
+            # that automatic requests are served
+            logger.info(
+                "Built the table %s by Duffy quadrature without storing it: "
+                "the cache keeps the slot's record, which another builder "
+                "made and the automatic builder serves",
+                _describe_slot(req),
+            )
+            payload_bytes = 0
+            t_serialize_start = t_serialize_end = time.perf_counter()
+            t_write_start = t_write_end = t_serialize_end
+        else:
+            t_serialize_start = time.perf_counter()
+            payload_blob = _serialize_table_payload(table)
+            t_serialize_end = time.perf_counter()
+            payload_bytes = len(payload_blob)
+
+            base, shift = self._case_encoding_params(table)
+            record_values = (
+                req.dim, req.kernel_type, req.q_order, req.source_box_level,
+                int(table.n_q_points), int(table.quad_order), int(table.n_pairs),
+                float(extent), req.source_box_level, base, shift,
+                _TABLE_BUILD_METHOD, kernel_bundle.kernel_scale_type, payload_blob,
+            )
+
+            t_write_start = time.perf_counter()
+            self._write_cache_entry(req, record_values, cache_kwargs)
+            t_write_end = time.perf_counter()
 
         self.last_compute_timings = {
             "table_build_s": t_build_end - t_build_start,
             "payload_serialize_s": t_serialize_end - t_serialize_start,
             "db_write_commit_s": t_write_end - t_write_start,
             "total_s": t_write_end - t_build_start,
-            "payload_bytes": len(payload_blob),
+            "payload_bytes": payload_bytes,
             "builder": "duffy",
         }
         table.source_box_level = req.source_box_level

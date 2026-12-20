@@ -113,6 +113,43 @@ they are at most `256 * eps` of the largest real magnitude (as for 2D Yukawa
 evaluated through a complex Hankel form); genuinely complex kernels (such as 2D
 Helmholtz) built into a real table raise `RuntimeError`.
 
+(cached-records-under-auto)=
+## Stored records under the automatic builder
+
+The manager's cache keeps one record per slot,
+`(dim, kernel_type, q_order, source_box_level)`, whichever builder made it.
+For a request that the automatic builder builds by the identity builder (the
+conditions above), `get_table` treats the record in the slot as follows.
+
+- A record that Duffy quadrature built (`build_method = "DuffyRadial"`), as
+  an older cache, a request with a `build_config` or a `builder="duffy"`
+  request can leave it, is not served by a writable manager. `get_table`
+  rebuilds the table once by the identity builder, replaces the record, logs
+  a `WARNING` naming the slot, and serves the identity-built record from then
+  on. A read-only manager serves the Duffy record with a `RuntimeWarning`
+  naming the slot; open the cache writable once to replace it.
+- When a stored record fails to load, or `force_recompute=True` is passed,
+  the rebuild takes the request as given. The Duffy `build_config` cached
+  with the record is re-applied only to a rebuild by Duffy quadrature (a
+  request the automatic builder builds by Duffy, or `builder="duffy"`).
+- A table built by Duffy quadrature (with `builder="duffy"`, with a
+  `build_config` under the automatic builder, or by
+  `compute_and_update_table`) is returned but not stored when the slot holds
+  a record another builder made (`build_method = "ExternalAssembly"`), the
+  automatic builder builds the slot by another builder for a request without
+  options, and such a request loads that record. That record stays the one
+  automatic requests are served, so a later Duffy request for the slot builds
+  its table again; a record they cannot load (a corrupted payload, say) is
+  replaced as before. To reuse Duffy tables beside the automatic ones, keep
+  them in a cache file of their own, as the test suite does.
+
+Requests that the automatic builder builds by Duffy quadrature (the 3D
+gradients, `"Constant"`, the screened kernels, any request with a
+`sumpy_knl`) are served the record in the slot whatever built it, as before,
+and a Duffy build still replaces the record of a slot that the automatic
+builder builds by Duffy quadrature. `load_saved_table` never rebuilds: under
+the automatic builder it loads the record in the slot as it is.
+
 ## Related
 
 - {doc}`windowed-rke-tables` — fast separable windowed RKE assembly for

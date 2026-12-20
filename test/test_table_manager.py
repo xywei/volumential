@@ -345,3 +345,207 @@ def test_legacy_auto_tune_build_config_json_compat(tmp_path):
         resolved = mgr._kwargs_with_cached_build_config(req, {})
         assert resolved.get("build_config") == cfg
 
+
+# {{{ stored records under the automatic builder
+
+# The automatic builder takes 2D "Laplace" to the identity builder and 2D
+# "Constant" to Duffy quadrature; order 1 keeps every build here cheap.
+
+
+def _slot_record(mgr, dim, kernel_type, q_order, source_box_level=0):
+    """``(build_method, provenance_method, build_config_json)`` of a stored record."""
+    key = (dim, kernel_type, q_order, source_box_level)
+    row = mgr.datafile.execute(
+        "SELECT build_method FROM nearfield_cache WHERE dim=? AND kernel_type=? "
+        "AND q_order=? AND source_box_level=?",
+        key,
+    ).fetchone()
+    if row is None:
+        return None
+    kwargs = dict(
+        mgr.datafile.execute(
+            "SELECT key, value_text FROM nearfield_cache_kwargs WHERE dim=? "
+            "AND kernel_type=? AND q_order=? AND source_box_level=?",
+            key,
+        ).fetchall()
+    )
+    return (
+        row[0],
+        kwargs.get("provenance_method"),
+        kwargs.get("build_config_json"),
+    )
+
+
+def test_auto_replaces_a_duffy_record_once_where_it_builds_by_identity(
+    ctx_factory, tmp_path
+):
+    queue = cl.CommandQueue(ctx_factory())
+    db = tmp_path / "cache.sqlite"
+    cfg = _fast_cfg()
+
+    with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
+        # the record an explicit Duffy build, or an older cache, leaves in the slot
+        duffy, _ = mgr.get_table(2, "Laplace", 1, queue=queue, builder="duffy", build_config=cfg)
+        assert duffy.build_method == "DuffyRadial"
+        assert _slot_record(mgr, 2, "Laplace", 1)[0] == "DuffyRadial"
+
+        table, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is True
+        assert getattr(table, "provenance_method", None) == "identity"
+        assert _slot_record(mgr, 2, "Laplace", 1)[:2] == (
+            EXTERNAL_TABLE_BUILD_METHOD,
+            "identity",
+        )
+
+        # once: the identity-built record is served from then on
+        again, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is False
+        assert getattr(again, "provenance_method", None) == "identity"
+        np.testing.assert_array_equal(again.data, table.data)
+
+        # a pair the automatic builder builds by Duffy keeps its Duffy record
+        mgr.get_table(2, "Constant", 1, queue=queue, build_config=cfg)
+        const, recomputed = mgr.get_table(2, "Constant", 1)
+        assert recomputed is False
+        assert const.build_method == "DuffyRadial"
+
+
+def test_a_read_only_cache_serves_a_duffy_record_with_a_warning(ctx_factory, tmp_path):
+    import warnings
+
+    queue = cl.CommandQueue(ctx_factory())
+    db = tmp_path / "cache.sqlite"
+    cfg = _fast_cfg()
+
+    with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
+        mgr.get_table(2, "Laplace", 1, queue=queue, build_config=cfg)
+        mgr.get_table(2, "Constant", 1, queue=queue, build_config=cfg)
+
+    with NearFieldInteractionTableManager(
+        str(db), root_extent=1.0, read_only=True, progress_bar=False
+    ) as ro_mgr:
+        with pytest.warns(RuntimeWarning, match="Duffy quadrature"):
+            table, recomputed = ro_mgr.get_table(2, "Laplace", 1)
+        assert recomputed is False
+        assert table.build_method == "DuffyRadial"
+
+        # no warning where the request asks for Duffy, or the automatic
+        # builder builds the pair by Duffy itself
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            table, _ = ro_mgr.get_table(2, "Laplace", 1, build_config=cfg)
+            assert table.build_method == "DuffyRadial"
+            table, _ = ro_mgr.get_table(2, "Laplace", 1, builder="duffy")
+            assert table.build_method == "DuffyRadial"
+            table, _ = ro_mgr.get_table(2, "Constant", 1)
+            assert table.build_method == "DuffyRadial"
+
+
+def test_a_rebuild_under_auto_does_not_reapply_a_cached_duffy_config(
+    ctx_factory, tmp_path
+):
+    queue = cl.CommandQueue(ctx_factory())
+    db = tmp_path / "cache.sqlite"
+    cfg = _fast_cfg()
+
+    with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
+        # a Duffy record whose payload fails to load
+        mgr.get_table(2, "Laplace", 1, queue=queue, build_config=cfg)
+        assert _slot_record(mgr, 2, "Laplace", 1)[2] is not None
+        mgr.datafile.execute(
+            "UPDATE nearfield_cache SET payload=? WHERE kernel_type='Laplace' AND q_order=1",
+            (b"not a table payload",),
+        )
+        mgr.datafile.commit()
+
+        table, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is True
+        assert getattr(table, "provenance_method", None) == "identity"
+        assert _slot_record(mgr, 2, "Laplace", 1) == (
+            EXTERNAL_TABLE_BUILD_METHOD,
+            "identity",
+            None,
+        )
+
+        # force_recompute rebuilds the same way
+        mgr.get_table(2, "Laplace", 2, queue=queue, build_config=cfg)
+        table, recomputed = mgr.get_table(2, "Laplace", 2, force_recompute=True)
+        assert recomputed is True
+        assert getattr(table, "provenance_method", None) == "identity"
+        assert _slot_record(mgr, 2, "Laplace", 2)[:2] == (
+            EXTERNAL_TABLE_BUILD_METHOD,
+            "identity",
+        )
+
+        # a pair the automatic builder builds by Duffy is rebuilt with the
+        # cached Duffy configuration, as before
+        mgr.get_table(2, "Constant", 1, queue=queue, build_config=cfg)
+        stored_cfg = _slot_record(mgr, 2, "Constant", 1)[2]
+        table, recomputed = mgr.get_table(
+            2, "Constant", 1, queue=queue, force_recompute=True
+        )
+        assert recomputed is True
+        assert table.build_method == "DuffyRadial"
+        assert _slot_record(mgr, 2, "Constant", 1) == ("DuffyRadial", None, stored_cfg)
+
+
+def test_a_duffy_build_does_not_replace_the_record_auto_serves(ctx_factory, tmp_path):
+    queue = cl.CommandQueue(ctx_factory())
+    db = tmp_path / "cache.sqlite"
+    cfg = _fast_cfg()
+    identity_record = (EXTERNAL_TABLE_BUILD_METHOD, "identity", None)
+
+    with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
+        identity, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is True
+        assert _slot_record(mgr, 2, "Laplace", 1) == identity_record
+
+        # the explicit request gets its Duffy table, and the slot keeps the
+        # identity-built record
+        duffy, recomputed = mgr.get_table(
+            2, "Laplace", 1, queue=queue, builder="duffy", build_config=cfg
+        )
+        assert recomputed is True
+        assert duffy.build_method == "DuffyRadial"
+        assert _slot_record(mgr, 2, "Laplace", 1) == identity_record
+
+        served, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is False
+        np.testing.assert_array_equal(served.data, identity.data)
+
+        # so a later explicit request builds its table again
+        duffy2, recomputed = mgr.get_table(
+            2, "Laplace", 1, queue=queue, builder="duffy", build_config=cfg
+        )
+        assert recomputed is True
+        np.testing.assert_allclose(duffy2.data, duffy.data, rtol=1e-13, atol=0)
+
+        # the same for the other ways to ask for a Duffy table
+        for call, kwargs in (
+            (mgr.get_table, {"build_config": cfg}),
+            (mgr.compute_and_update_table, {"builder": "duffy", "build_config": cfg}),
+        ):
+            table = call(2, "Laplace", 1, queue=queue, **kwargs)
+            table = table[0] if isinstance(table, tuple) else table
+            assert table.build_method == "DuffyRadial"
+            assert _slot_record(mgr, 2, "Laplace", 1) == identity_record
+
+        _, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is False
+
+        # a record that automatic requests cannot load is not kept: the Duffy
+        # table replaces it, and the next automatic request replaces that
+        mgr.datafile.execute(
+            "UPDATE nearfield_cache SET payload=? WHERE kernel_type='Laplace' AND q_order=1",
+            (b"not a table payload",),
+        )
+        mgr.datafile.commit()
+        mgr.get_table(2, "Laplace", 1, queue=queue, builder="duffy", build_config=cfg)
+        assert _slot_record(mgr, 2, "Laplace", 1)[0] == "DuffyRadial"
+        table, recomputed = mgr.get_table(2, "Laplace", 1)
+        assert recomputed is True
+        assert getattr(table, "provenance_method", None) == "identity"
+        assert _slot_record(mgr, 2, "Laplace", 1) == identity_record
+
+# }}}
+

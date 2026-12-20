@@ -151,13 +151,16 @@ Alternatively, hand the table to the source directly:
 the root extent of the source's box tree, which is what the manager path
 would have requested.
 
-One existing behaviour of the cache applies here too. A later request for the
-same slot that passes a `build_config` is not served from the record, which
-stores none. A writable manager rebuilds the slot by Duffy quadrature and
-replaces the record once that build and the cache write succeed; a read-only
-manager raises `RuntimeError`. To keep an identity-built table, request it
-without a `build_config`. Registration itself needs a writable manager: a
-read-only one raises `RuntimeError` before anything is built.
+A later request for the same slot that passes a `build_config` is not served
+from the record, which stores none: a writable manager builds that request's
+table by Duffy quadrature, and a read-only one raises `RuntimeError`. Where
+the automatic builder builds the slot by the identity, the Duffy table is
+returned and the record stays; for the 3D gradients, which the automatic
+builder builds by Duffy quadrature, the Duffy table replaces the record once
+that build and the cache write succeed, so request them without a
+`build_config` to keep the identity-built tables
+({ref}`cached-records-under-auto`). Registration itself needs a writable
+manager: a read-only one raises `RuntimeError` before anything is built.
 
 ### The biharmonic in a solve: one table per level
 

@@ -157,13 +157,13 @@ def shared_table_cache(tmp_path_factory):
     most once across the entire test session.
 
     A request that names a ``builder`` other than ``"auto"`` gets a cache
-    file of its own.  The manager keeps one record per table slot; it serves
-    an automatic request whatever record is there, and a request without a
-    ``build_config`` whatever Duffy configuration built the record.  In a
-    shared file a ``builder="duffy"`` rebuild would replace the
-    identity-built record that the automatic requests of other tests load,
-    and a ``builder="duffy"`` comparison table could be one that another
-    test built with a coarser ``build_config``.
+    file of its own.  The manager keeps one record per table slot, and it
+    serves a request without a ``build_config`` whatever Duffy configuration
+    built the record.  In a shared file a ``builder="duffy"`` comparison
+    table could be one that another test built with a coarser
+    ``build_config``, and one for a slot that holds the identity-built record
+    the automatic requests of other tests load would not be stored, so every
+    worker would build it again.
     """
     import os
 
