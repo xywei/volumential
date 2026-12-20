@@ -273,8 +273,9 @@ def test_gradient_rows_beyond_the_budget_match_references(kernel_type, which):
     assert np.max(np.abs(rows.sum(axis=1) - sums)) < GRADIENT_BAR * scale
 
 
-def test_potential_rows_beyond_the_budget_sum_to_the_cube_potential():
-    pts = _near_targets()
+@pytest.mark.parametrize("which", [0, pytest.param(1, marks=FULL)])
+def test_potential_rows_beyond_the_budget_sum_to_the_cube_potential(which):
+    pts = _near_targets()[which:which + 1]
     rows = identity_cardinal_rows(pts, NEAR_ORDER, config=TIGHT)
     assert np.all(np.isfinite(rows))
     scale = _setup(3, "Laplace", NEAR_ORDER)[0].table_scale
