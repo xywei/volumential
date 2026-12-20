@@ -63,7 +63,6 @@ import pyopencl.array as cla
 
 from volumential._runtime.device import attach_event, to_host
 from volumential._runtime.precision import (
-    PrecisionMode,
     device_supports_fp16,
     per_box_unscale_device,
     resolve_precision,
@@ -1110,7 +1109,7 @@ def make_box_dmk_solver(
     n_proxy: int | None = None,
     transform: str = "auto",
     dtype: np.dtype | type = np.float64,
-    precision: PrecisionMode | None = None,
+    precision: str | None = None,
     return_work_dtype: bool = False,
     trace_precision: bool = False,
     max_workspace_bytes: int | None = None,

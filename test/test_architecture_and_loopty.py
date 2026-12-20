@@ -447,6 +447,10 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             tensor_ops.per_box_unpack_fp16_kernel,
             tensor_ops.per_box_unpack_fp16_schedule,
         ),
+        (
+            tensor_ops.gather_unpack_fp16_boxes_kernel,
+            tensor_ops.gather_unpack_fp16_boxes_schedule,
+        ),
     ):
         _assert_all_obligations_decided(
             oracle,
@@ -1959,15 +1963,51 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
         )
 
     # 9. Per-box rescaled IEEE-754 binary16 pack/unpack GPU schedules
-    for sched_fp16, max_loc, min_occ, max_bar in (
-        (tensor_ops.per_box_absmax_schedule("gpu"), 6144, 30.0, 1),
-        (tensor_ops.per_box_quantize_fp16_schedule("gpu", 64, 1), 0, 50.0, 0),
-        (tensor_ops.per_box_unpack_fp16_schedule("gpu", 64, 1), 0, 50.0, 0),
+    for sched_fp16, hints_fp16, max_loc, min_occ, max_bar in (
+        (
+            tensor_ops.per_box_absmax_schedule("gpu"),
+            {"nb": 1024, "n_q": 512},
+            6144,
+            30.0,
+            1,
+        ),
+        (
+            tensor_ops.per_box_quantize_fp16_schedule("gpu", 64, 1),
+            {"nb": 1024, "n_q": 512},
+            0,
+            50.0,
+            0,
+        ),
+        (
+            tensor_ops.per_box_unpack_fp16_schedule("gpu", 64, 1),
+            {"nb": 1024, "n_q": 512},
+            0,
+            50.0,
+            0,
+        ),
+        (
+            tensor_ops.gather_unpack_fp16_boxes_schedule(
+                "gpu", 64, 1, accumulate=False
+            ),
+            {"n_src": 1024, "n_sel": 512, "n_ch": 1, "n_q": 512},
+            0,
+            50.0,
+            0,
+        ),
+        (
+            tensor_ops.gather_unpack_fp16_boxes_schedule(
+                "gpu", 64, 1, accumulate=True
+            ),
+            {"n_src": 1024, "n_sel": 512, "n_ch": 1, "n_q": 512},
+            0,
+            50.0,
+            0,
+        ),
     ):
         rep_fp16 = assert_perf_budget(
             sched_fp16,
             device="generic_gpu",
-            shape_hints={"nb": 1024, "n_q": 512},
+            shape_hints=hints_fp16,
             max_local_bytes=max_loc,
             max_private_bytes=64,
             min_occupancy_pct=min_occ,

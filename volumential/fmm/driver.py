@@ -1197,7 +1197,41 @@ def make_volume_fmm_wrangler(
             isinstance(val, (complex, np.complexfloating))
             for val in kernel_kwargs.values()
         )
-        resolved_dtype = np.dtype(np.complex128 if is_complex else np.float64)
+        use_fp32_wrangler = False
+        if backend == "sumpy" and pde_conforming is not None:
+            pde_prec = (
+                pde_conforming.get("precision")
+                if isinstance(pde_conforming, Mapping)
+                else getattr(pde_conforming, "precision", None)
+            )
+            if pde_prec == "fp32":
+                use_fp32_wrangler = True
+            elif pde_prec == "auto":
+                from volumential._runtime.precision import (
+                    device_supports_fp16,
+                    resolve_precision,
+                )
+
+                pde_tol = (
+                    pde_conforming.get("precision_tol")
+                    if isinstance(pde_conforming, Mapping)
+                    else getattr(pde_conforming, "precision_tol", None)
+                )
+                eff_eps = (
+                    float(pde_tol)
+                    if pde_tol is not None
+                    else (1e-5 if int(quad_order) <= 4 else 1e-9)
+                )
+                rep = resolve_precision(
+                    "auto",
+                    eps=eff_eps,
+                    has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+                )
+                use_fp32_wrangler = rep.resolved == "fp32"
+        if use_fp32_wrangler:
+            resolved_dtype = np.dtype(np.complex64 if is_complex else np.float32)
+        else:
+            resolved_dtype = np.dtype(np.complex128 if is_complex else np.float64)
     else:
         resolved_dtype = np.dtype(dtype)
 

@@ -43,7 +43,6 @@ from volumential._runtime.device import (
     to_host,
 )
 from volumential._runtime.precision import (
-    PrecisionMode,
     PrecisionReport,
     PrecisionStageError,
     PrecisionTrace,
@@ -54,8 +53,10 @@ from volumential._runtime.precision import (
     resolve_precision,
 )
 from volumential._runtime.tensor_ops import (
+    attach_transposed_2d_cache,
     gather_boxes,
     gather_leaf_particles,
+    gather_unpack_fp16_boxes,
     scatter_add_leaf_particles,
     scatter_boxes,
     tensor_contract_nd,
@@ -919,7 +920,7 @@ class DMKBoxTreeSolver:
         exclude_self: bool = True,
         volume_projection: bool = False,
         dtype: np.dtype | type = np.float64,
-        precision: PrecisionMode | None = None,
+        precision: str | None = None,
         return_work_dtype: bool = False,
         trace_precision: bool = False,
         max_workspace_bytes: int | None = None,
@@ -1229,8 +1230,12 @@ class DMKBoxTreeSolver:
         else:
             m_p2proxy = np.ascontiguousarray(m_proxy2p_base, dtype=self.real_dtype)
 
-        m_p2proxy_dev = cla.to_device(queue, m_p2proxy)
-        m_proxy2p_dev = cla.to_device(queue, m_proxy2p)
+        m_p2proxy_dev = attach_transposed_2d_cache(
+            queue, cla.to_device(queue, m_p2proxy), host_mat=m_p2proxy
+        )
+        m_proxy2p_dev = attach_transposed_2d_cache(
+            queue, cla.to_device(queue, m_proxy2p), host_mat=m_proxy2p
+        )
         self.p2proxy_mats_dev = tuple([m_p2proxy_dev] * self.dim)
         self.proxy2p_mats_dev = tuple([m_proxy2p_dev] * self.dim)
 
@@ -1247,34 +1252,41 @@ class DMKBoxTreeSolver:
             )  # (n_proxy, n_proxy)
             m_refine_1d_host.append(mat_r_f64)
             m_coarsen_1d_host.append(np.ascontiguousarray(mat_r_f64.T))
-            m_refine_1d.append(
-                cla.to_device(queue, np.ascontiguousarray(mat_r_f64, dtype=self.real_dtype))
+            mat_r_dev = cla.to_device(
+                queue, np.ascontiguousarray(mat_r_f64, dtype=self.real_dtype)
             )
-            m_coarsen_1d.append(
-                cla.to_device(
-                    queue, np.ascontiguousarray(mat_r_f64.T, dtype=self.real_dtype)
-                )
+            mat_c_dev = cla.to_device(
+                queue, np.ascontiguousarray(mat_r_f64.T, dtype=self.real_dtype)
             )
+            attach_transposed_2d_cache(queue, mat_r_dev, host_mat=mat_r_f64)
+            attach_transposed_2d_cache(queue, mat_c_dev, host_mat=mat_r_f64.T)
+            m_refine_1d.append(mat_r_dev)
+            m_coarsen_1d.append(mat_c_dev)
 
         # Fused 1D leaf-to-parent (M_coarsen @ M_p2proxy) and parent-to-leaf
         # (M_proxy2p @ M_refine) matrices used to stream finest-level leaves
         # directly into non-leaf parents without storing leaf proxy buffers.
         m_p2proxy_f64 = m_p2proxy.astype(np.float64, copy=False)
         m_proxy2p_f64 = m_proxy2p.astype(np.float64, copy=False)
-        m_l2p_1d = [
-            cla.to_device(
-                queue,
-                np.ascontiguousarray(m_coarsen_1d_host[s] @ m_p2proxy_f64, dtype=self.real_dtype),
+        m_l2p_1d = []
+        m_p2l_1d = []
+        for s in (0, 1):
+            l2p_h = np.ascontiguousarray(
+                m_coarsen_1d_host[s] @ m_p2proxy_f64, dtype=self.real_dtype
             )
-            for s in (0, 1)
-        ]
-        m_p2l_1d = [
-            cla.to_device(
-                queue,
-                np.ascontiguousarray(m_proxy2p_f64 @ m_refine_1d_host[s], dtype=self.real_dtype),
+            p2l_h = np.ascontiguousarray(
+                m_proxy2p_f64 @ m_refine_1d_host[s], dtype=self.real_dtype
             )
-            for s in (0, 1)
-        ]
+            m_l2p_1d.append(
+                attach_transposed_2d_cache(
+                    queue, cla.to_device(queue, l2p_h), host_mat=l2p_h
+                )
+            )
+            m_p2l_1d.append(
+                attach_transposed_2d_cache(
+                    queue, cla.to_device(queue, p2l_h), host_mat=p2l_h
+                )
+            )
 
         # Per-octant tuple of dim 1D matrices for Parent2Child, Proxy2Parent,
         # and fused Leaf2Parent / Parent2Leaf streaming.
@@ -2083,6 +2095,17 @@ class DMKBoxTreeSolver:
                 wait_for=wait_for,
                 allocator=allocator,
             )
+        if len(shards) == 1 and len(scale_shards) == 1:
+            return gather_unpack_fp16_boxes(
+                self.queue,
+                shards[0],
+                scale_shards[0],
+                slots_dev,
+                accumulate=False,
+                transform=transform,
+                wait_for=wait_for,
+                allocator=allocator,
+            )
         bits_dev, evt_b = self._gather_raw_shards(
             shards,
             slots_dev,
@@ -2140,20 +2163,6 @@ class DMKBoxTreeSolver:
         n_ch = int(src_dev.shape[1])
         tail = tuple(int(s) for s in src_dev.shape[2:])
         if accumulate:
-            old_bits, evt_b = self._gather_raw_shards(
-                shards,
-                slots_dev,
-                transform=transform,
-                wait_for=wait_for,
-                allocator=allocator,
-            )
-            old_scales, evt_s = self._gather_raw_shards(
-                scale_shards,
-                slots_dev,
-                transform=transform,
-                wait_for=wait_for,
-                allocator=allocator,
-            )
             combined = cla.empty(
                 self.queue,
                 src_dev.shape,
@@ -2166,17 +2175,44 @@ class DMKBoxTreeSolver:
                 src_dev.data,
                 wait_for=wait_for or None,
             )
-            _, evt_acc = per_box_unscale_device(
-                self.queue,
-                old_bits.reshape(n_sel * n_ch, *tail),
-                old_scales.reshape(n_sel * n_ch),
-                out_dev=combined.reshape(n_sel * n_ch, *tail),
-                accumulate=True,
-                transform=transform,
-                wait_for=[evt_b, evt_s, evt_cp],
-                allocator=allocator,
-            )
-            del old_bits, old_scales
+            if len(shards) == 1 and len(scale_shards) == 1:
+                _, evt_acc = gather_unpack_fp16_boxes(
+                    self.queue,
+                    shards[0],
+                    scale_shards[0],
+                    slots_dev,
+                    out_dev=combined,
+                    accumulate=True,
+                    transform=transform,
+                    wait_for=[*wait_for, evt_cp],
+                    allocator=allocator,
+                )
+            else:
+                old_bits, evt_b = self._gather_raw_shards(
+                    shards,
+                    slots_dev,
+                    transform=transform,
+                    wait_for=wait_for,
+                    allocator=allocator,
+                )
+                old_scales, evt_s = self._gather_raw_shards(
+                    scale_shards,
+                    slots_dev,
+                    transform=transform,
+                    wait_for=wait_for,
+                    allocator=allocator,
+                )
+                _, evt_acc = per_box_unscale_device(
+                    self.queue,
+                    old_bits.reshape(n_sel * n_ch, *tail),
+                    old_scales.reshape(n_sel * n_ch),
+                    out_dev=combined.reshape(n_sel * n_ch, *tail),
+                    accumulate=True,
+                    transform=transform,
+                    wait_for=[evt_b, evt_s, evt_cp],
+                    allocator=allocator,
+                )
+                del old_bits, old_scales
             pack_src = combined
             pack_wait = [evt_acc]
         else:
@@ -2315,22 +2351,34 @@ class DMKBoxTreeSolver:
         sym_dev = cla.to_device(queue, np.ascontiguousarray(sym_weighted, dtype=sym_dtype))
 
         phase_full = np.outer(k_1d, 0.5 * b0 * proxy_nodes)
-        m_p2pw_dev = cla.to_device(
-            queue, np.ascontiguousarray(np.exp(-1j * phase_full), dtype=self.complex_dtype)
+        m_p2pw_h = np.ascontiguousarray(
+            np.exp(-1j * phase_full), dtype=self.complex_dtype
         )
-        m_pw2p_dev = cla.to_device(
-            queue, np.ascontiguousarray(np.exp(+1j * phase_full).T, dtype=self.complex_dtype)
+        m_pw2p_h = np.ascontiguousarray(
+            np.exp(+1j * phase_full).T, dtype=self.complex_dtype
+        )
+        m_p2pw_dev = attach_transposed_2d_cache(
+            queue, cla.to_device(queue, m_p2pw_h), host_mat=m_p2pw_h
+        )
+        m_pw2p_dev = attach_transposed_2d_cache(
+            queue, cla.to_device(queue, m_pw2p_h), host_mat=m_pw2p_h
         )
         if k_last is k_1d:
             m_p2pw_last_dev = m_p2pw_dev
             m_pw2p_last_dev = m_pw2p_dev
         else:
             phase_last = np.outer(k_last, 0.5 * b0 * proxy_nodes)
-            m_p2pw_last_dev = cla.to_device(
-                queue, np.ascontiguousarray(np.exp(-1j * phase_last), dtype=self.complex_dtype)
+            m_p2pw_l_h = np.ascontiguousarray(
+                np.exp(-1j * phase_last), dtype=self.complex_dtype
             )
-            m_pw2p_last_dev = cla.to_device(
-                queue, np.ascontiguousarray(np.exp(+1j * phase_last).T, dtype=self.complex_dtype)
+            m_pw2p_l_h = np.ascontiguousarray(
+                np.exp(+1j * phase_last).T, dtype=self.complex_dtype
+            )
+            m_p2pw_last_dev = attach_transposed_2d_cache(
+                queue, cla.to_device(queue, m_p2pw_l_h), host_mat=m_p2pw_l_h
+            )
+            m_pw2p_last_dev = attach_transposed_2d_cache(
+                queue, cla.to_device(queue, m_pw2p_l_h), host_mat=m_pw2p_l_h
             )
 
         shift_one_full = cla.to_device(
@@ -2400,22 +2448,34 @@ class DMKBoxTreeSolver:
         sym_dev = cla.to_device(queue, np.ascontiguousarray(sym_weighted, dtype=sym_dtype))
 
         phase_full = np.outer(k_1d, 0.5 * b_ell * proxy_nodes)
-        m_p2pw_dev = cla.to_device(
-            queue, np.ascontiguousarray(np.exp(-1j * phase_full), dtype=self.complex_dtype)
+        m_p2pw_h = np.ascontiguousarray(
+            np.exp(-1j * phase_full), dtype=self.complex_dtype
         )
-        m_pw2p_dev = cla.to_device(
-            queue, np.ascontiguousarray(np.exp(+1j * phase_full).T, dtype=self.complex_dtype)
+        m_pw2p_h = np.ascontiguousarray(
+            np.exp(+1j * phase_full).T, dtype=self.complex_dtype
+        )
+        m_p2pw_dev = attach_transposed_2d_cache(
+            queue, cla.to_device(queue, m_p2pw_h), host_mat=m_p2pw_h
+        )
+        m_pw2p_dev = attach_transposed_2d_cache(
+            queue, cla.to_device(queue, m_pw2p_h), host_mat=m_pw2p_h
         )
         if k_last is k_1d:
             m_p2pw_last_dev = m_p2pw_dev
             m_pw2p_last_dev = m_pw2p_dev
         else:
             phase_last = np.outer(k_last, 0.5 * b_ell * proxy_nodes)
-            m_p2pw_last_dev = cla.to_device(
-                queue, np.ascontiguousarray(np.exp(-1j * phase_last), dtype=self.complex_dtype)
+            m_p2pw_l_h = np.ascontiguousarray(
+                np.exp(-1j * phase_last), dtype=self.complex_dtype
             )
-            m_pw2p_last_dev = cla.to_device(
-                queue, np.ascontiguousarray(np.exp(+1j * phase_last).T, dtype=self.complex_dtype)
+            m_pw2p_l_h = np.ascontiguousarray(
+                np.exp(+1j * phase_last).T, dtype=self.complex_dtype
+            )
+            m_p2pw_last_dev = attach_transposed_2d_cache(
+                queue, cla.to_device(queue, m_p2pw_l_h), host_mat=m_p2pw_l_h
+            )
+            m_pw2p_last_dev = attach_transposed_2d_cache(
+                queue, cla.to_device(queue, m_pw2p_l_h), host_mat=m_pw2p_l_h
             )
 
         # 3 shift codes {-1, 0, +1} -> exp(+i * k * b_ell * delta)
@@ -3057,33 +3117,16 @@ class DMKBoxTreeSolver:
             wait_evt: cl.Event,
         ) -> tuple[cla.Array, cl.Event]:
             """Gather and unpack a leaf chunk from per-box FP16 storage to FP32."""
-            b_sub, ev_b = gather_boxes(
+            f_out, ev_u = gather_unpack_fp16_boxes(
                 queue,
                 bits_src,
-                pos_slice,
-                transform=tf,
-                wait_for=[wait_evt],
-                allocator=alloc,
-            )
-            s_sub, ev_s = gather_boxes(
-                queue,
                 scales_src,
                 pos_slice,
+                accumulate=False,
                 transform=tf,
                 wait_for=[wait_evt],
                 allocator=alloc,
             )
-            n_sub = int(b_sub.shape[0])
-            f_sub, ev_u = per_box_unscale_device(
-                queue,
-                b_sub.reshape(n_sub * self.n_in, self.n_q),
-                s_sub.reshape(n_sub * self.n_in),
-                transform=tf,
-                wait_for=[ev_b, ev_s],
-                allocator=alloc,
-            )
-            del b_sub, s_sub
-            f_out = f_sub.reshape(n_sub, self.n_in, self.n_q)
             if weights_tree_dev is not None:
                 w_sub, ev_w = gather_leaf_particles(
                     queue,
@@ -3094,7 +3137,8 @@ class DMKBoxTreeSolver:
                     wait_for=[ev_u],
                     allocator=alloc,
                 )
-                ev_w.wait()
+                f_out.add_event(ev_u)
+                w_sub.add_event(ev_w)
                 if self.n_in == 1:
                     f_out *= w_sub
                 else:

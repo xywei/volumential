@@ -39,6 +39,7 @@ from volumential._runtime import (
     tensor_contract_nd,
 )
 from volumential._runtime.device import resolve_transform_kind
+from volumential._runtime.tensor_ops import attach_transposed_2d_cache
 from volumential._runtime.precision import (
     PrecisionReport,
     device_supports_fp16,
@@ -2038,15 +2039,20 @@ class BasePDEConformingEngine:
             if np.array_equal(tgt_gidx_c, box_gidx_c)
             else cla.to_device(queue, tgt_gidx_c)
         )
-        self._c1d_dev = tuple(
-            [cla.to_device(queue, C_gl_to_cheb_1d.astype(self.dtype))] * dim
+        c1d_h = np.ascontiguousarray(C_gl_to_cheb_1d, dtype=self.dtype)
+        c1d_dev = attach_transposed_2d_cache(
+            queue, cla.to_device(queue, c1d_h), host_mat=c1d_h
         )
+        self._c1d_dev = tuple([c1d_dev] * dim)
         C_gl_to_cheb_weighted_1d = np.ascontiguousarray(
             C_gl_to_cheb_1d / w_1d[None, :], dtype=self.dtype
         )
-        self._c1d_weighted_dev = tuple(
-            [cla.to_device(queue, C_gl_to_cheb_weighted_1d)] * dim
+        c1d_w_dev = attach_transposed_2d_cache(
+            queue,
+            cla.to_device(queue, C_gl_to_cheb_weighted_1d),
+            host_mat=C_gl_to_cheb_weighted_1d,
         )
+        self._c1d_weighted_dev = tuple([c1d_w_dev] * dim)
         self._mode_flat_idx_dev = cla.to_device(queue, mode_flat_idx)
         self._p_act_parity = (
             _pack_parity_matrix(queue, np.ascontiguousarray(P_act, dtype=self.dtype))
