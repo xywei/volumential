@@ -200,13 +200,13 @@ def _sampled_indices(m, count):
 
 def test_node_ceiling_setting_and_the_budget():
     config = IdentityBuildConfig()
-    assert config.node_ceiling == 4096
+    assert config.node_ceiling == 2048
     for q in range(1, 17):
         # the budget's numbers are those of the caps before the ceiling
         assert config.row_cap(q) == 8 * q + 32
         assert config.face_cap(q) == 32 * q
-        assert config.row_limit(q) == 4096
-        assert config.face_limit(q) == 4096
+        assert config.row_limit(q) == 2048
+        assert config.face_limit(q) == 2048
     explicit = IdentityBuildConfig(row_node_cap=50, face_node_cap=70)
     assert (explicit.row_cap(12), explicit.row_limit(12)) == (50, 50)
     assert (explicit.face_cap(12), explicit.face_limit(12)) == (70, 70)
@@ -220,9 +220,9 @@ def test_node_ceiling_setting_and_the_budget():
             IdentityBuildConfig(node_ceiling=bad)  # type: ignore[arg-type]
     setup, _ = _setup(3, "Laplace", 3)
     assert (setup.row_node_cap, setup.face_node_cap) == (56, 96)
-    assert (setup.row_limit(), setup.face_limit()) == (4096, 4096)
+    assert (setup.row_limit(), setup.face_limit()) == (2048, 2048)
     assert (setup.widened().row_node_cap, setup.widened().face_node_cap) == (
-        4096, 4096)
+        2048, 2048)
 
 
 # }}}
@@ -280,6 +280,43 @@ def test_potential_rows_beyond_the_budget_sum_to_the_cube_potential():
     scale = _setup(3, "Laplace", NEAR_ORDER)[0].table_scale
     want = _box_potential(pts)
     assert np.max(np.abs(rows.sum(axis=1) - want)) < POTENTIAL_BAR * scale
+
+
+@FULL
+@pytest.mark.parametrize("q", [13, 14])
+def test_gradient_rows_at_orders_13_and_14_match_references(q):
+    # the orders the node budget used to refuse rows of (8 at order 14)
+    refs = _extended_references(q)
+    assert len(refs) >= 100
+    keys = sorted({r["point"] for r in refs})
+    index = {key: i for i, key in enumerate(keys)}
+    for kernel_type in GRADIENTS:
+        rows = identity_cardinal_rows(np.array(keys), q, kernel_type=kernel_type)
+        got = np.array([rows[index[r["point"]], r["mode"]] for r in refs])
+        want = np.array([r[COLUMNS[kernel_type]] for r in refs])
+        scale = _setup(3, kernel_type, q)[0].table_scale
+        assert np.max(np.abs(got - want)) < GRADIENT_BAR * scale, kernel_type
+
+
+@FULL
+def test_gradient_rows_beyond_the_budget_at_order_14():
+    q = 14
+    region = AxisAlignedBox(1.0)
+    pts = _skeleton(3, q)._get_case_target_points().reshape(3, -1).T
+    corner = np.all(np.minimum(np.abs(pts), np.abs(pts - 1.0)) < 0.01, axis=1)
+    pts = pts[corner]
+    xi = region.to_reference(pts)
+    for axis, kernel_type in enumerate(GRADIENTS):
+        setup, _ = _setup(3, kernel_type, q)
+        plan = routes.plan_routes(xi, setup, region)
+        assert plan.beyond_budget is not None
+        beyond = pts[plan.beyond_budget]
+        assert beyond.shape[0] == 8, kernel_type
+        assert np.all(_route_nodes(plan)[plan.beyond_budget] > 8 * q + 32)
+        rows = identity_cardinal_rows(beyond, q, kernel_type=kernel_type)
+        sums = _cube_gradient(beyond, axis)
+        assert np.max(np.abs(rows.sum(axis=1) - sums)) < (
+            GRADIENT_BAR * setup.table_scale), kernel_type
 
 
 @pytest.mark.parametrize(("kernel_type", "delta"), [
