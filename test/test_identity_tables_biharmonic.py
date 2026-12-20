@@ -356,6 +356,80 @@ def test_face_moments_of_r_recurrence_matches_semianalytic():
     assert np.max(np.abs(got - want)) < 1e-13 * np.max(np.abs(want))
 
 
+def test_segment_moments_of_r_with_the_target_on_the_segment():
+    # a target on the segment, ends included, gave NaN: the closed form
+    # divided a vanishing distance by a diverging moment of 1/r
+    import mpmath as mp
+
+    n = 16
+    channel = DistancePowerChannel()
+    axial = np.array([-1.0, -0.6, 0.0, 0.3, 1.0])
+    e, _ = channel.segment_moments(np.zeros(axial.size), axial, n)
+    assert np.all(np.isfinite(e))
+    with mp.workdps(30):
+        for i, et in enumerate(axial):
+            pts = sorted({mp.mpf(-1), mp.mpf(1), mp.mpf(float(et))})
+            want = np.array([float(mp.quad(
+                lambda v, b=b, et=et: mp.legendre(b, v) * abs(v - mp.mpf(et)),
+                pts)) for b in range(n)])
+            scale = float(np.max(np.abs(want)))
+            assert np.max(np.abs(e[:, i] - want)) < 1e-14 * scale, et
+    # and the moments are continuous onto the segment
+    near, _ = channel.segment_moments(np.full(axial.size, 1e-20), axial, n)
+    assert np.max(np.abs(near - e)) < 1e-13
+
+
+def _vertex_face_moments(n, power):
+    """``int_[-1,1]^2 P_b0 P_b1 r^power`` from the vertex ``(1, 1)``, polar.
+
+    In polar coordinates about the vertex the integrand times ``rho`` is a
+    polynomial in ``rho`` for ``power = -1`` and ``1``; Gauss in ``rho`` is
+    exact, Gauss in the angle on the two halves of the quarter converges
+    geometrically.
+    """
+    u, wu = np.polynomial.legendre.leggauss(80)
+    g, wg = np.polynomial.legendre.leggauss(n + power + 3)
+    out = np.zeros((n, n))
+    for lo, hi in ((0.0, math.pi / 4), (math.pi / 4, math.pi / 2)):
+        theta = lo + (hi - lo) * (u + 1) / 2
+        wt = wu * (hi - lo) / 2
+        c, s = np.cos(theta), np.sin(theta)
+        top = 2.0 / np.maximum(c, s)
+        rho = top[:, None] * (g[None, :] + 1) / 2
+        wr = top[:, None] * wg[None, :] / 2 * rho ** (power + 1)
+        p0 = legendre.legendre_values(1.0 - rho * c[:, None], n)
+        p1 = legendre.legendre_values(1.0 - rho * s[:, None], n)
+        out += np.einsum("t,atr,btr,tr->ab", wt, p0, p1, wr)
+    return out
+
+
+def test_face_moments_with_the_target_on_an_edge_of_the_face():
+    # a target in the face's plane on an edge or a vertex of the face gave
+    # NaN: the edge through it has weight zero and a divergent 1/r moment
+    n = 6
+    h0 = np.zeros(4)
+    e0 = np.array([1.0, 1.0, -1.0, 0.2])
+    e1 = np.array([0.0, 1.0, 0.4, -0.3])
+    for channel, power in ((DistancePowerChannel(), 1),
+                           (InverseDistanceChannel(), -1)):
+        on = channel.face_moments_recurrence(h0, e0, e1, n)
+        assert np.all(np.isfinite(on)), power
+        near = channel.face_moments_recurrence(h0 + 1e-12, e0, e1, n)
+        scale = np.max(np.abs(near), axis=(0, 1))
+        assert np.all(np.max(np.abs(on - near), axis=(0, 1)) < 1e-9 * scale), power
+        want = _vertex_face_moments(n, power)
+        assert np.max(np.abs(on[:, :, 1] - want)) < 1e-13 * np.max(np.abs(want))
+    # the semi-analytic r face, with a Gauss line through the target
+    channel = DistancePowerChannel()
+    rec = channel.face_moments_recurrence(h0, e0, e1, n)
+    semi = channel.face_moments_semianalytic(h0[:1], e0[:1], e1[:1], n, 1, 81)
+    assert np.all(np.isfinite(semi))
+    # the line integral of r has a v^2 log|v| term at the line through the
+    # target, which limits Gauss to an algebraic rate there
+    assert np.max(np.abs(semi[:, :, 0] - rec[:, :, 0])) < 1e-6 * np.max(
+        np.abs(rec[:, :, 0]))
+
+
 def _mp_power_log_moment(b, h, eta):
     import mpmath as mp
 
@@ -913,7 +987,7 @@ def test_no_targets_give_an_empty_row_block(dim):
 
 def test_other_kernels_are_still_not_built():
     for dim, kernel_type in ((3, "Biharmonic-Dx"), (2, "Yukawa"), (3, "Helmholtz"),
-                             (3, "Laplace-Dz"), (2, "Cahn-Hilliard")):
+                             (3, "Biharmonic-Dz"), (2, "Cahn-Hilliard")):
         with pytest.raises(NotImplementedError, match="supported"):
             build_identity_table(dim, kernel_type, 3)
     with pytest.raises(NotImplementedError):

@@ -135,6 +135,7 @@ complete-3d-windowed
 identity-laplace3d
 identity-laplace2d
 identity-biharmonic
+identity-laplace3d-gradient
 ```
 
 {doc}`near-field-feasibility` compares interpolation and matrix factorization
@@ -158,6 +159,10 @@ gradient tables (`Laplace`, `Laplace-Dx`, `Laplace-Dy`).
 
 {doc}`identity-biharmonic` does the same for the 3D and 2D biharmonic
 tables.
+
+{doc}`identity-laplace3d-gradient` does the same for the 3D Laplace gradient
+tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`), and records how their
+route threshold and supported orders were chosen.
 
 {doc}`native-volume` measures uniform and graded native Laplace volume solves,
 including memory and accuracy as quadrature, expansion order, and target radius vary.

@@ -14,7 +14,9 @@ one axis (slabs) or in all of them (tensor), whichever is cheaper; a row
 for which neither is admissible is refused.  In 2D the faces are the edges of
 a square, which have closed forms, and the logarithm adds one rank-one term
 to the identity.  The biharmonic kernels (``r`` in 3D, ``r^2 log r`` in 2D)
-are the first rung of the polyharmonic ladder on the same recurrences.
+are the first rung of the polyharmonic ladder on the same recurrences.  The
+target gradients of the Laplace potential follow from the same moments by
+one integration by parts.
 
 The package is split along the three things a table depends on, so that later
 kernels and source regions are added without reshaping it:
@@ -22,7 +24,7 @@ kernels and source regions are added without reshaping it:
 * :mod:`~volumential.tables.identity.region`: the geometry of the source
   region (an axis-aligned box, in 2D or 3D, in this release);
 * :mod:`~volumential.tables.identity.channels`: the homogeneous kernel being
-  integrated in 3D (``1/r`` in this release);
+  integrated in 3D (``1/r`` and its target gradient in this release);
 * :mod:`~volumential.tables.identity.log_channel`: the 2D kernel
   ``log r`` and its target gradient, with the edge closed form and the 2D
   Euler identity;
@@ -33,8 +35,10 @@ kernels and source regions are added without reshaping it:
   the public entry points.
 
 :mod:`~volumential.tables.identity.routes` chooses a route per row in 3D,
-:mod:`~volumential.tables.identity.planar_routes` in 2D, and
-:mod:`~volumential.tables.identity.legendre` holds the 1D Legendre tools.
+:mod:`~volumential.tables.identity.planar_routes` in 2D,
+:mod:`~volumential.tables.identity.gradients` holds what a 3D gradient row
+adds to the potential's, and :mod:`~volumential.tables.identity.legendre`
+holds the 1D Legendre tools.
 """
 
 from volumential.tables.identity.channels import (
@@ -42,11 +46,14 @@ from volumential.tables.identity.channels import (
     InverseDistanceChannel,
 )
 from volumential.tables.identity.layout import (
+    AUTOMATIC_IDENTITY_KERNELS,
     IDENTITY_GENERATOR_REVISION,
+    IDENTITY_ORDER_LIMITS,
     SUPPORTED_IDENTITY_KERNELS,
     IdentityBuildCertificate,
     build_identity_table,
     identity_cardinal_rows,
+    max_identity_order,
     register_identity_table,
 )
 from volumential.tables.identity.log_channel import (
@@ -69,7 +76,9 @@ from volumential.tables.identity.routes import (
 
 
 __all__ = [
+    "AUTOMATIC_IDENTITY_KERNELS",
     "IDENTITY_GENERATOR_REVISION",
+    "IDENTITY_ORDER_LIMITS",
     "SUPPORTED_IDENTITY_KERNELS",
     "AxisAlignedBox",
     "DistancePowerChannel",
@@ -85,5 +94,6 @@ __all__ = [
     "SourceRegion",
     "build_identity_table",
     "identity_cardinal_rows",
+    "max_identity_order",
     "register_identity_table",
 ]

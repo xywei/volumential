@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Protocol, runtime_checkable
 
@@ -192,8 +193,13 @@ def _volume_levels(n: int) -> tuple[dict[str, np.ndarray], ...]:
 # }}}
 
 
+@dataclass(frozen=True)
 class InverseDistanceChannel:
     """The channel ``1/r`` in 3D, scaled to the Laplace kernel ``1/(4 pi r)``.
+
+    :attr target_derivative: ``None`` for the potential; ``0``, ``1`` or
+        ``2`` for its derivative with respect to that target coordinate (the
+        kernels ``Laplace-Dx``, ``Laplace-Dy`` and ``Laplace-Dz``).
 
     Segment moments use the closed form (Heine's expansion of ``1/|x - y|`` in
     prolate spheroidal harmonics, integrated against ``P_b``; see Hobson,
@@ -208,7 +214,20 @@ class InverseDistanceChannel:
     or forward where the target is so close to the segment that the
     recurrence barely grows.  The distance moments ``e_b = int P_b r`` that
     the faces need are a banded combination of the ``f_b``.
+
+    A derivative channel shares the segment and face moments of ``1/r``; its
+    volume moments are the target derivatives of the potential's, by one
+    integration by parts (:meth:`volume_moments`).
     """
+
+    target_derivative: int | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a derivative axis other than 0, 1 and 2."""
+        axis = self.target_derivative
+        if axis is not None and (isinstance(axis, bool) or axis not in (0, 1, 2)):
+            raise ValueError(
+                f"target_derivative must be None, 0, 1 or 2, got {axis!r}")
 
     @property
     def dim(self) -> int:
@@ -217,8 +236,8 @@ class InverseDistanceChannel:
 
     @property
     def degree(self) -> int:
-        """Degree of homogeneity (``-1``)."""
-        return -1
+        """The degree of homogeneity, ``-1`` (``-2`` for a derivative)."""
+        return -1 if self.target_derivative is None else -2
 
     @property
     def scale(self) -> float:
@@ -229,14 +248,30 @@ class InverseDistanceChannel:
     def center_potential(self) -> float:
         """``int_{[-1,1]^3} du / (4 pi |u|) = 3 ln(2 + sqrt 3) / pi - 1/2``.
 
-        The classical closed form for a cube at its centre.
+        The classical closed form for a cube at its centre; a gradient
+        vanishes there by symmetry.
         """
+        if self.target_derivative is not None:
+            return 0.0
         return self.scale * 8.0 * (-math.pi / 4.0
                                    + 1.5 * math.log(2.0 + math.sqrt(3.0)))
 
     def kernel(self, r2: np.ndarray) -> np.ndarray:
-        """``1 / r`` at squared distances *r2*."""
+        """``1 / r`` at squared distances *r2*.
+
+        Also for a derivative channel, whose moments are those of ``1/r``;
+        its own kernel is :meth:`gradient_kernel`.
+        """
         return 1.0 / np.sqrt(r2)
+
+    def gradient_kernel(self, r2: np.ndarray, offset: np.ndarray) -> np.ndarray:
+        """``d/d xi_k (1 / |u - xi|) = (u_k - xi_k) / r^3``.
+
+        :arg r2: squared distances ``|u - xi|^2``.
+        :arg offset: ``u_k - xi_k``, source minus target along the derivative
+            axis ``k``, broadcastable against *r2*.
+        """
+        return offset / (r2 * np.sqrt(r2))
 
     # {{{ segments
 
@@ -326,7 +361,7 @@ class InverseDistanceChannel:
         face_values: Sequence[np.ndarray | None],
         n: int,
     ) -> np.ndarray:
-        """Volume moments by the Legendre Euler identity.
+        r"""Volume moments by the Legendre Euler identity.
 
         :arg xi: targets of shape ``(T, 3)`` in the reference frame.
         :arg faces: the box faces, as
@@ -337,9 +372,36 @@ class InverseDistanceChannel:
             for a face whose plane contains the target (its weight is zero).
         :returns: ``J`` of shape ``(n^3, T)``, flat index
             ``a0 n^2 + a1 n + a2``.
+
+        For a derivative channel along axis ``k`` the result is ``D_k J``,
+        the target derivative of the potential's moments.  Moving
+        ``d/d xi_k = -d/d u_k`` onto the polynomial gives
+
+        .. math::
+
+            D_k J_\alpha = S^{(k)}_\alpha - \Phi^{(k,+)}_{\alpha \setminus k}
+                + (-1)^{\alpha_k} \Phi^{(k,-)}_{\alpha \setminus k},
+
+        ``S^(k)`` the moments of ``P'_{alpha_k}`` (the running sums of the
+        volume recurrence) and ``Phi^(k, +-)`` the face moments of the faces
+        ``u_k = +-1``.  Those two faces enter with weight one, also where
+        their plane holds the target (there their weight in ``J`` is zero),
+        so their values must be given; the other faces enter only ``J``.
         """
-        return _euler_volume_moments(xi, faces, face_values, n,
-                                     float(self.dim + self.degree))
+        if self.target_derivative is None:
+            return _euler_volume_moments(xi, faces, face_values, n,
+                                         float(self.dim + self.degree))
+        k = self.target_derivative
+        sides: list[np.ndarray | None] = [None, None]
+        for face, vals in zip(faces, face_values, strict=True):
+            if face.normal_axis == k:
+                sides[0 if face.side > 0 else 1] = vals
+        plus, minus = sides
+        if plus is None or minus is None:
+            raise ValueError("a gradient needs both faces normal to its axis")
+        # the potential's moments, coefficient d + deg of 1/r
+        big_j = _euler_volume_moments(xi, faces, face_values, n, 2.0)
+        return _gradient_of_volume_moments(big_j, k, plus, minus, n)
 
     # }}}
 
@@ -373,8 +435,9 @@ def _face_recurrence(
     e_edge = e_edge.reshape(n, 4, nf)
     e0p, e0m, e1p, e1m = (e_edge[:, i] for i in range(4))
     w0p, w0m, w1p, w1m = 1.0 - e0, 1.0 + e0, 1.0 - e1, 1.0 + e1
-    f00 = (w0p * f_edge[0, 0] + w0m * f_edge[0, 1] + w1p * f_edge[0, 2]
-           + w1m * f_edge[0, 3] - _height_times_solid_angle(h, e0, e1))
+    f00 = (_edge_term(w0p, f_edge[0, 0]) + _edge_term(w0m, f_edge[0, 1])
+           + _edge_term(w1p, f_edge[0, 2]) + _edge_term(w1m, f_edge[0, 3])
+           - _height_times_solid_angle(h, e0, e1))
 
     pad = n * n
     big_f = np.zeros((pad + 1, nf))
@@ -426,6 +489,18 @@ def _face_recurrence(
     return big_f[:pad].reshape(n, n, nf), big_r[:pad].reshape(n, n, nf)
 
 
+def _edge_term(weight: np.ndarray, moment: np.ndarray) -> np.ndarray:
+    """``weight * moment``, exactly zero where the weight is exactly zero.
+
+    The weight of an edge is the target's in-face distance from the edge's
+    line; it is zero for a target in the face's plane on that line, where the
+    edge's ``1/r`` moment diverges like ``log`` of that distance and the
+    product tends to zero.  Elsewhere the plain product, bit for bit.
+    """
+    with np.errstate(invalid="ignore"):
+        return np.where(weight == 0.0, 0.0, weight * moment)
+
+
 def _euler_volume_moments(
     xi: np.ndarray,
     faces: Sequence[PlanarFace],
@@ -471,6 +546,39 @@ def _euler_volume_moments(
     return big_j[:pad]
 
 
+def _gradient_of_volume_moments(
+    big_j: np.ndarray, k: int, plus: np.ndarray, minus: np.ndarray, n: int
+) -> np.ndarray:
+    """``D_k J`` from the volume moments ``J`` and the faces normal to ``k``.
+
+    ``S^(k)_alpha = S^(k)_{alpha - 2 e_k} + (2 alpha_k - 1) J_{alpha - e_k}``
+    is the moment of ``P'_{alpha_k}``, the running sum of the volume
+    recurrence, formed again here from ``J`` with the same operations.
+
+    :arg big_j: ``J`` of shape ``(n^3, T)``, flat index ``a0 n^2 + a1 n + a2``.
+    :arg plus: moments ``(n^2, T)`` of the face ``u_k = +1``, flat index
+        ``b0 n + b1`` along its in-face axes in increasing order.
+    :arg minus: the same for the face ``u_k = -1``.
+    :returns: ``D_k J`` of shape ``(n^3, T)``.
+    """
+    n_t = big_j.shape[1]
+    cube = big_j.reshape(n, n, n, n_t)
+    run = np.zeros_like(cube)
+    j_axis = np.moveaxis(cube, k, 0)
+    s_axis = np.moveaxis(run, k, 0)  # a view: filling it fills run
+    for a in range(1, n):
+        below = s_axis[a - 2] if a >= 2 else 0.0
+        s_axis[a] = below + (2 * a - 1) * j_axis[a - 1]
+    sign = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    shape = [1, 1, 1, 1]
+    shape[k] = n
+    face_shape = [n, n, n, n_t]
+    face_shape[k] = 1
+    out = (run - plus.reshape(face_shape)
+           + sign.reshape(shape) * minus.reshape(face_shape))
+    return out.reshape(n**3, n_t)
+
+
 def _segment_moments(
     dist2: np.ndarray,
     axial: np.ndarray,
@@ -504,20 +612,58 @@ def _segment_moments(
             - _log_lambda_minus_one_inside(
                 d2[tiny], eta[tiny], rp[tiny], rm[tiny])
         )
-    q = _legendre_q(lam, lam_m1, q0, n_moments, switch_n)
-    p = legendre_values(mu, n_moments)
-    f = 2.0 * p * q
-    if not n_distance:
-        return f, None
-    e = np.empty((n_distance, d2.size))
-    e[0] = 0.5 * ((1.0 - eta) * rp + (1.0 + eta) * rm + d2 * f[0])
-    mm = np.empty((n_distance + 1, d2.size))
-    mm[0] = f[1] - eta * f[0]
-    for k in range(1, n_distance + 1):
-        mm[k] = ((k + 1) * f[k + 1] + k * f[k - 1]) / (2 * k + 1) - eta * f[k]
-    for b in range(1, n_distance):
-        e[b] = (mm[b - 1] - mm[b + 1]) / (2 * b + 1)
+    # a target on the segment (lambda = 1) has divergent moments of 1/r,
+    # which its callers weight by zero, and distance moments replaced below:
+    # the recurrences need not warn about the undefined values they make there
+    with np.errstate(invalid="ignore"):
+        q = _legendre_q(lam, lam_m1, q0, n_moments, switch_n)
+        p = legendre_values(mu, n_moments)
+        f = 2.0 * p * q
+        if not n_distance:
+            return f, None
+        e = np.empty((n_distance, d2.size))
+        e[0] = 0.5 * ((1.0 - eta) * rp + (1.0 + eta) * rm + d2 * f[0])
+        mm = np.empty((n_distance + 1, d2.size))
+        mm[0] = f[1] - eta * f[0]
+        for k in range(1, n_distance + 1):
+            mm[k] = ((k + 1) * f[k + 1] + k * f[k - 1]) / (2 * k + 1) - eta * f[k]
+        for b in range(1, n_distance):
+            e[b] = (mm[b - 1] - mm[b + 1]) / (2 * b + 1)
+    on = np.flatnonzero((d2 == 0.0) & (np.abs(eta) <= 1.0))
+    if on.size:
+        # a target on the segment, end-points included: the moments of 1/r
+        # diverge there and the combination above is not defined, but the
+        # distance moments are finite and have a closed form
+        e[:, on] = _distance_moments_on_segment(eta[on], n_distance)
     return f, e
+
+
+def _distance_moments_on_segment(eta: np.ndarray, n: int) -> np.ndarray:
+    """``e_b = int_{-1}^{1} P_b(w) |w - eta| dw`` for ``b < n``, ``|eta| <= 1``.
+
+    Splitting at ``eta``, ``e_b = 2 int_eta^1 P_b (w - eta) dw - int_{-1}^{1}
+    P_b (w - eta) dw``; the first integral is ``int_eta^1 I_b`` with ``I_b(x)
+    = int_x^1 P_b = (P_{b-1}(x) - P_{b+1}(x)) / (2 b + 1)`` (``1 - x`` for
+    ``b = 0``), the second is ``-2 eta`` at ``b = 0``, ``2/3`` at ``b = 1`` and
+    zero above.  Everything is a combination of Legendre values at ``eta``,
+    which the forward recurrence gives stably on ``[-1, 1]``.
+
+    :returns: an array of shape ``(n, N)``.
+    """
+    p = legendre_values(eta, n + 2)
+    tail = np.empty((n + 1, eta.size))  # I_k(eta), k <= n
+    tail[0] = 1.0 - eta
+    for k in range(1, n + 1):
+        tail[k] = (p[k - 1] - p[k + 1]) / (2 * k + 1)
+    out = np.empty((n, eta.size))
+    if n == 0:
+        return out
+    out[0] = 1.0 + eta * eta
+    for b in range(1, n):
+        out[b] = 2.0 * (tail[b - 1] - tail[b + 1]) / (2 * b + 1)
+    if n > 1:
+        out[1] -= 2.0 / 3.0
+    return out
 
 
 def _lambda_minus_one(

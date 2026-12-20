@@ -11,6 +11,26 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#335](https://github.com/xywei/volumential/pull/335) — extend
+  {mod}`volumential.tables.identity` to the 3D Laplace target-gradient
+  tables `Laplace-Dx`, `Laplace-Dy` and `Laplace-Dz` at orders 1 to 12, by
+  one integration by parts that reuses the potential's edge, face and volume
+  moments, on a quarter of the potential's route threshold. Higher orders
+  are refused with `NotImplementedError` before any work. Against
+  independent extended-precision references every row measured is within
+  2.8e-12 of the table scale, where Duffy at its default orders is 6.3e-4
+  off at order 8; warm, the build is 35 times faster than Duffy at order 3
+  and 110 times at order 8, without OpenCL. Also fixes two NaNs of the
+  identity moments with the target on a segment or on a face's edge.
+  **What changes for existing callers:** `builder="identity"` now refuses,
+  with `ValueError`, a `sumpy_knl` that is not the `kernel_type`'s own
+  kernel, and kernel arguments, for every identity table, on the build and
+  on the load of a cached table; before, it ignored them and returned the
+  table of the `kernel_type`'s own kernel. Nothing else: Duffy quadrature
+  stays the default and the reference for these tables (the automatic
+  builder keeps them on Duffy; `builder="identity"` asks for the identity),
+  the level law is unchanged, and every merged identity table is bitwise
+  unchanged ({doc}`benchmarks/identity-laplace3d-gradient`).
 : [#312](https://github.com/xywei/volumential/pull/312) — extend
   {mod}`volumential.tables.identity` to the `Biharmonic` tables in 3D
   (`-r/(8 pi)`) and 2D (`r^2 log r/(8 pi)`), as the first rung of a

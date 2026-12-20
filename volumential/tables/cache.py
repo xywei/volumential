@@ -1154,11 +1154,41 @@ class NearFieldInteractionTableManager:
 
     # {{{ public cache interface
 
+    def _require_identity_kernel(self, req, kwargs):
+        """Refuse kernel options that an identity-built table does not follow.
+
+        The identity builder builds the table of *req*'s own kernel, the one
+        :meth:`get_sumpy_kernel` gives for its ``kernel_type``, without kernel
+        arguments.  A ``sumpy_knl`` that is another kernel, or kernel
+        arguments, describe another table: they are refused here, on the
+        build and on the load of an identity-built record, never ignored.
+        """
+        sumpy_knl = kwargs.get("sumpy_knl")
+        if sumpy_knl is not None:
+            own = self.get_sumpy_kernel(req.dim, req.kernel_type)
+            if not (type(sumpy_knl) is type(own) and sumpy_knl == own):
+                raise ValueError(
+                    f"builder='identity' builds the table of {own}, the kernel "
+                    f"of kernel_type={req.kernel_type!r}; sumpy_knl={sumpy_knl} "
+                    "is another kernel"
+                )
+        kernel_extra = kwargs.get("kernel_extra_kwargs")
+        if kernel_extra is not None:
+            if not isinstance(kernel_extra, Mapping):
+                raise TypeError("kernel_extra_kwargs must be a mapping")
+            given = sorted(str(k) for k, v in kernel_extra.items() if v is not None)
+            if given:
+                raise ValueError(
+                    "builder='identity' builds tables without kernel arguments; "
+                    f"got kernel_extra_kwargs for {', '.join(given)}"
+                )
+
     def _should_use_identity_builder(self, req, builder, kwargs):
         """Return ``True`` if *req* should build via :mod:`volumential.tables.identity`."""
         from volumential.tables.identity import (
+            AUTOMATIC_IDENTITY_KERNELS,
             SUPPORTED_IDENTITY_KERNELS,
-            IdentityBuildConfig,
+            max_identity_order,
         )
 
         builder = _validate_builder(builder)
@@ -1175,11 +1205,6 @@ class NearFieldInteractionTableManager:
         table_dtype = self._resolve_table_dtype(kwargs)
         dtype_ok = bool(np.can_cast(np.float64, table_dtype, casting="safe"))
         supported = (req.dim, req.kernel_type) in SUPPORTED_IDENTITY_KERNELS
-        max_q = (
-            IdentityBuildConfig().max_q_order
-            if identity_cfg is None
-            else identity_cfg.max_q_order
-        )
 
         if builder == "identity":
             if has_duffy_cfg:
@@ -1197,10 +1222,14 @@ class NearFieldInteractionTableManager:
                     f"builder='identity' produces float64 tables, which cannot be "
                     f"safely cast to {table_dtype!r}"
                 )
+            self._require_identity_kernel(req, kwargs)
             return True
 
-        # builder == "auto"
-        if not supported or has_duffy_cfg or not dtype_ok or req.q_order > max_q:
+        # builder == "auto": the automatic pairs, up to their order limit
+        if (req.dim, req.kernel_type) not in AUTOMATIC_IDENTITY_KERNELS:
+            return False
+        max_q = max_identity_order(req.dim, req.kernel_type, identity_cfg)
+        if has_duffy_cfg or not dtype_ok or req.q_order > max_q:
             return False
         if (
             "sumpy_knl" in kwargs
@@ -1237,9 +1266,23 @@ class NearFieldInteractionTableManager:
             Table builder routing policy: ``"auto"`` (default), ``"identity"``,
             or ``"duffy"``.  Under ``"auto"``, supported homogeneous kernels
             (2D/3D ``"Laplace"`` and ``"Biharmonic"``, plus 2D ``"Laplace-Dx"``
-            / ``"Laplace-Dy"``) build via the OpenCL-free
-            :mod:`volumential.tables.identity` builder whenever no custom
-            ``build_config`` or Duffy-specific override is supplied.
+            / ``"Laplace-Dy"``; the pairs of
+            ``volumential.tables.identity.AUTOMATIC_IDENTITY_KERNELS``) build
+            via the OpenCL-free :mod:`volumential.tables.identity` builder
+            when the request is one it builds: an order up to the identity
+            configuration's ``max_q_order`` (16 by default), a table dtype
+            that float64 casts to safely (``float64``, ``complex128``), no
+            ``build_config`` or other Duffy option, no ``sumpy_knl``,
+            kernel arguments or other request option besides ``dtype`` and
+            ``identity_config``, and no manager table option besides
+            ``progress_bar``, ``queue``, ``cl_ctx``, ``verbose`` and
+            ``use_symmetry=True``.  Any other request builds by Duffy
+            quadrature.  The 3D ``"Laplace-Dx"`` / ``"-Dy"`` / ``"-Dz"``
+            tables build by Duffy quadrature under ``"auto"`` and by the
+            identity under ``"identity"`` (up to order 12).  ``"identity"``
+            builds the table of the ``kernel_type``'s own kernel and refuses
+            a ``sumpy_knl`` that is another kernel, and kernel arguments,
+            with :exc:`ValueError`.
 
         Returns
         -------
@@ -1432,8 +1475,10 @@ class NearFieldInteractionTableManager:
             and stored_build_method not in _ACCEPTED_BUILD_METHODS
         ):
             raise KeyError(f"unsupported cached build_method {stored_build_method!r}")
-        if builder == "identity" and loaded_kwargs.get("provenance_method") != "identity":
-            raise KeyError("cached table was not built with identity builder")
+        if builder == "identity":
+            if loaded_kwargs.get("provenance_method") != "identity":
+                raise KeyError("cached table was not built with identity builder")
+            self._require_identity_kernel(req, kwargs)
         if builder == "duffy" and stored_build_method != _TABLE_BUILD_METHOD:
             raise KeyError("cached table was not built with duffy builder")
 
