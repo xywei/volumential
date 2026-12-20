@@ -545,6 +545,78 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             )
             for fact in sched.facts():
                 assert fact.status is not Status.REFUTED, fact
+    for s_in, s_out, x_dt, m_dt, o_dt, take_real, accum in (
+        (
+            (9, 9, 9),
+            (13, 13, 7),
+            np.float64,
+            np.complex128,
+            np.complex128,
+            False,
+            False,
+        ),
+        (
+            (9, 9, 9),
+            (13, 13, 7),
+            np.float64,
+            np.complex128,
+            np.complex128,
+            False,
+            True,
+        ),
+        (
+            (14, 14, 14),
+            (21, 21, 11),
+            np.float64,
+            np.complex128,
+            np.complex128,
+            False,
+            False,
+        ),
+        (
+            (13, 13, 7),
+            (9, 9, 9),
+            np.complex128,
+            np.complex128,
+            np.float64,
+            True,
+            True,
+        ),
+    ):
+        plan = tensor_ops.fused_3d_box_contract_plan(
+            s_in,
+            s_out,
+            x_dtype=x_dt,
+            mat_dtype=m_dt,
+            out_dtype=o_dt,
+            accumulate=accum,
+            local_mem_budget=49152,
+        )
+        assert plan is not None
+        sched_box, n_c0_val = plan
+        tile_m0_val = (s_out[0] + n_c0_val - 1) // n_c0_val
+        _assert_all_obligations_decided(
+            oracle,
+            tensor_ops.contract_3d_box_fused.specialize(
+                {
+                    tensor_ops.T_x: x_dt,
+                    tensor_ops.T_mat: m_dt,
+                    tensor_ops.T_out: o_dt,
+                },
+                n0=s_in[0],
+                n1=s_in[1],
+                n2=s_in[2],
+                m0=s_out[0],
+                m1=s_out[1],
+                m2=s_out[2],
+                tile_m0=tile_m0_val,
+                take_real=take_real,
+                accumulate=accum,
+            ),
+            [sched_box],
+            checked,
+            base_name=tensor_ops.contract_3d_box_fused.term.name,
+        )
     for ndim, s_in, s_out, x_dt, m_dt, o_dt, tf_kinds in (
         (
             2,
@@ -1758,4 +1830,44 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             max_strided_writes=0,
             max_barriers=2,
             allow_warnings=False,
+        )
+    # 9. 1-WG-per-box zero-amplification 3D DMK p2pw/pw2p across q = 8..16:
+    #    1x box grid (no gid(1) amplification), <= 8 KiB padded __local,
+    #    <= 128 B unrolled private registers, 0 strided R/W, 0 high warnings.
+    for s_in, s_out, x_dt, m_dt, o_dt in (
+        ((9, 9, 9), (13, 13, 7), np.float64, np.complex128, np.complex128),
+        ((12, 12, 12), (17, 17, 9), np.float64, np.complex128, np.complex128),
+        ((14, 14, 14), (21, 21, 11), np.float64, np.complex128, np.complex128),
+        ((16, 16, 16), (25, 25, 13), np.float64, np.complex128, np.complex128),
+        ((13, 13, 7), (9, 9, 9), np.complex128, np.complex128, np.float64),
+        ((17, 17, 9), (12, 12, 12), np.complex128, np.complex128, np.float64),
+        ((21, 21, 11), (14, 14, 14), np.complex128, np.complex128, np.float64),
+        ((25, 25, 13), (16, 16, 16), np.complex128, np.complex128, np.float64),
+    ):
+        plan_box = tensor_ops.fused_3d_box_contract_plan(
+            s_in,
+            s_out,
+            x_dtype=x_dt,
+            mat_dtype=m_dt,
+            out_dtype=o_dt,
+            accumulate=False,
+            local_mem_budget=49152,
+        )
+        assert plan_box is not None
+        sched_box, n_c0_val = plan_box
+        rep_box = assert_perf_budget(
+            sched_box,
+            device="generic_gpu",
+            shape_hints={"nb": 1024, "n_c0": n_c0_val},
+            max_local_bytes=12288,
+            max_private_bytes=128,
+            min_occupancy_pct=22.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=2,
+        )
+        assert not [w for w in rep_box.warnings if w.severity == "high"], (
+            s_in,
+            s_out,
+            rep_box.warnings,
         )

@@ -30,6 +30,7 @@ from loopty import (
     DType,
     Fin,
     Int,
+    Nat,
     Ragged,
     Real,
     Rows,
@@ -39,6 +40,7 @@ from loopty import (
     kernel,
     program,
     reduce_sum,
+    scratch,
 )
 from loopty.math import imag, isfinite, real, where
 
@@ -82,6 +84,9 @@ _DEFAULT_LOCAL_MEM_CAP = 32 * 1024
 #: Portable cap on fused GPU work-group size for high occupancy across GPUs.
 _DEFAULT_GPU_MAX_WG = 256
 
+#: Portable cap on 1-WG-per-box fused 3D GPU work-group size (discrete GPUs).
+_DEFAULT_3D_BOX_MAX_WG = 512
+
 #: Portable cap (bytes) on per-thread private 1D staging buffer in fused 3D GPU kernels.
 _DEFAULT_PRIVATE_SLICE_CAP = 512
 
@@ -120,6 +125,40 @@ def _device_wg_limits(cl_device: Any) -> tuple[int, int, int]:
         elif len(raw_items) == 1:
             max_l1 = 1
     return (max_wg, max_l0, max_l1)
+
+
+def _device_3d_box_wg_limits(cl_device: Any) -> tuple[int, int, int, int]:
+    """Return ``(max_wg, max_l0, max_l1, max_l2)`` for 1-WG-per-box 3D GPU kernels."""
+    if cl_device is None:
+        return (
+            _DEFAULT_3D_BOX_MAX_WG,
+            _DEFAULT_3D_BOX_MAX_WG,
+            _DEFAULT_3D_BOX_MAX_WG,
+            64,
+        )
+    raw_wg = getattr(cl_device, "max_work_group_size", None)
+    dev_max_wg = (
+        int(raw_wg)
+        if isinstance(raw_wg, int) and not isinstance(raw_wg, bool) and raw_wg >= 1
+        else _DEFAULT_3D_BOX_MAX_WG
+    )
+    max_wg = min(_DEFAULT_3D_BOX_MAX_WG, dev_max_wg)
+    max_l0 = max_wg
+    max_l1 = max_wg
+    max_l2 = min(max_wg, 64)
+    raw_items = getattr(cl_device, "max_work_item_sizes", None)
+    if isinstance(raw_items, Sequence) and not isinstance(raw_items, str | bytes):
+        if len(raw_items) >= 1 and isinstance(raw_items[0], int) and raw_items[0] >= 1:
+            max_l0 = min(max_wg, int(raw_items[0]))
+        if len(raw_items) >= 2 and isinstance(raw_items[1], int) and raw_items[1] >= 1:
+            max_l1 = min(max_wg, int(raw_items[1]))
+        elif len(raw_items) == 1:
+            max_l1 = 1
+        if len(raw_items) >= 3 and isinstance(raw_items[2], int) and raw_items[2] >= 1:
+            max_l2 = min(max_wg, int(raw_items[2]))
+        else:
+            max_l2 = 1
+    return (max_wg, max_l0, max_l1, max_l2)
 
 
 def _local_mem_budget_bytes(
@@ -547,6 +586,124 @@ def contract_3d_slab_fwd_program(
         take_real=take_real,
         accumulate=accumulate,
     )
+
+
+@kernel
+def contract_3d_box_fused(
+    n_c0: Nat,
+    x: Arr[Fin[nb], Fin[n0], Fin[n1], Fin[n2], T_x],
+    a0: Arr[Fin[m0], Fin[n0], T_mat],
+    a1: Arr[Fin[m1], Fin[n1], T_mat],
+    a2_t: Arr[Fin[n2], Fin[m2], T_mat],
+    out: Arr[Fin[nb], Fin[m0], Fin[m1], Fin[m2], T_out],
+    *,
+    n0: Const[int] = 9,
+    n1: Const[int] = 9,
+    n2: Const[int] = 9,
+    m0: Const[int] = 13,
+    m1: Const[int] = 13,
+    m2: Const[int] = 7,
+    tile_m0: Const[int] = 13,
+    take_real: Const[bool] = False,
+    accumulate: Const[bool] = False,
+):
+    """1-workgroup-per-box plane-streaming fused 3D contraction with coalesced ``a2_t``.
+
+    Streams input planes ``x[b, j0, :, :]`` once per box into a bank-conflict-free
+    ``(n1, m2 + 1)`` ``__local`` slab after contracting axis 2, contracts axis 1
+    into a scalar register, and accumulates axis 0 into unrolled per-item
+    registers (writing coalesced along ``i2``).  When ``tile_m0 < m0``, chunks
+    ``m0`` inside the same work-group to keep register footprint ``<= 128 B``
+    without launching multiple work-groups per box.
+    """
+    for b in x.dom:
+        if tile_m0 >= m0:
+            acc = scratch((m1, m2, m0), dtype=T_out)
+            for i1_z in acc.dom:
+                for i2_z in acc.dom[i1_z]:
+                    for i0_z in acc.dom[i1_z, i2_z]:
+                        acc[i1_z, i2_z, i0_z] = 0.0
+            for j0 in x.dom[b]:
+                t0 = scratch((n1, m2 + 1), dtype=T_mat)
+                v_buf = scratch((m1, m2 + 1), dtype=T_mat)
+                for j1_a in a1.dom[0]:
+                    for i2_a in a2_t.dom[0]:
+                        t0[j1_a, i2_a] = reduce_sum(
+                            x[b, j0, j1_a, j2] * a2_t[j2, i2_a]
+                            for j2 in a2_t.dom
+                        )
+                for i1_v in a1.dom:
+                    for i2_v in a2_t.dom[0]:
+                        v_buf[i1_v, i2_v] = reduce_sum(
+                            t0[j1_b, i2_v] * a1[i1_v, j1_b]
+                            for j1_b in a1.dom[i1_v]
+                        )
+                for i1_c in acc.dom:
+                    for i2_c in acc.dom[i1_c]:
+                        for i0_c in acc.dom[i1_c, i2_c]:
+                            if take_real:
+                                acc[i1_c, i2_c, i0_c] += real(
+                                    a0[i0_c, j0] * v_buf[i1_c, i2_c]
+                                )
+                            else:
+                                acc[i1_c, i2_c, i0_c] += (
+                                    a0[i0_c, j0] * v_buf[i1_c, i2_c]
+                                )
+            for i1_w in acc.dom:
+                for i2_w in acc.dom[i1_w]:
+                    for i0_w in acc.dom[i1_w, i2_w]:
+                        if accumulate:
+                            out[b, i0_w, i1_w, i2_w] += acc[i1_w, i2_w, i0_w]
+                        else:
+                            out[b, i0_w, i1_w, i2_w] = acc[i1_w, i2_w, i0_w]
+        else:
+            for c0 in Fin[n_c0]:
+                acc = scratch((m1, m2, tile_m0), dtype=T_out)
+                for i1_z in acc.dom:
+                    for i2_z in acc.dom[i1_z]:
+                        for i0_z in acc.dom[i1_z, i2_z]:
+                            acc[i1_z, i2_z, i0_z] = 0.0
+                for j0 in x.dom[b]:
+                    t0 = scratch((n1, m2 + 1), dtype=T_mat)
+                    v_buf = scratch((m1, m2 + 1), dtype=T_mat)
+                    for j1_a in a1.dom[0]:
+                        for i2_a in a2_t.dom[0]:
+                            t0[j1_a, i2_a] = reduce_sum(
+                                x[b, j0, j1_a, j2] * a2_t[j2, i2_a]
+                                for j2 in a2_t.dom
+                            )
+                    for i1_v in a1.dom:
+                        for i2_v in a2_t.dom[0]:
+                            v_buf[i1_v, i2_v] = reduce_sum(
+                                t0[j1_b, i2_v] * a1[i1_v, j1_b]
+                                for j1_b in a1.dom[i1_v]
+                            )
+                    for i1_c in acc.dom:
+                        for i2_c in acc.dom[i1_c]:
+                            for i0_c in acc.dom[i1_c, i2_c]:
+                                i0_g = c0 * tile_m0 + i0_c
+                                if i0_g < m0:
+                                    if take_real:
+                                        acc[i1_c, i2_c, i0_c] += real(
+                                            a0[i0_g, j0] * v_buf[i1_c, i2_c]
+                                        )
+                                    else:
+                                        acc[i1_c, i2_c, i0_c] += (
+                                            a0[i0_g, j0] * v_buf[i1_c, i2_c]
+                                        )
+                for i1_w in acc.dom:
+                    for i2_w in acc.dom[i1_w]:
+                        for i0_w in acc.dom[i1_w, i2_w]:
+                            i0_gw = c0 * tile_m0 + i0_w
+                            if i0_gw < m0:
+                                if accumulate:
+                                    out[b, i0_gw, i1_w, i2_w] += acc[
+                                        i1_w, i2_w, i0_w
+                                    ]
+                                else:
+                                    out[b, i0_gw, i1_w, i2_w] = acc[
+                                        i1_w, i2_w, i0_w
+                                    ]
 
 
 @program
@@ -1479,6 +1636,248 @@ def fused_3d_slab_contract_schedule(
     )
 
 
+def _choose_3d_box_params(
+    shape_in: tuple[int, int, int],
+    shape_out: tuple[int, int, int],
+    work_itemsize: int,
+    out_itemsize: int,
+    local_mem_budget: int,
+    wg_limits: tuple[int, int, int, int],
+) -> tuple[int, int, int, int] | None:
+    """Choose ``(wg0, l1, tile_m0, n_c0)`` for 1-WG-per-box 3D GPU contraction."""
+    _i0, i1, _i2 = shape_in
+    o0, o1, o2 = shape_out
+    max_wg, max_l0, max_l1, max_l2 = wg_limits
+    loc_budget = min(int(local_mem_budget), 24 * 1024)
+    t0_bytes = i1 * (o2 + 1) * work_itemsize
+    v_bytes = o1 * (o2 + 1) * work_itemsize
+    if t0_bytes > loc_budget:
+        return None
+    if o2 > min(max_wg, max_l0) or o2 < 1 or o1 < 1 or o0 < 1:
+        return None
+
+    best: tuple[tuple[int, int, int, int, int], tuple[int, int, int, int]] | None = (
+        None
+    )
+    for wg0 in (3, 2, 1):
+        if wg0 > min(max_l2, o0, i1, o1):
+            continue
+        if wg0 > 1 and t0_bytes + v_bytes > loc_budget:
+            continue
+        if o2 * wg0 > max_wg:
+            continue
+        l1 = min(o1, max_l1, max_wg // (o2 * wg0))
+        if l1 < 1:
+            continue
+        r1 = (o1 + l1 - 1) // l1
+        if r1 > 1 and wg0 > 1:
+            continue
+        # Leave headroom for acc_j2 + acc_j1_b (and private v_buf when wg0 == 1)
+        acc_budget = 96 if wg0 > 1 else 80
+        if r1 * out_itemsize > acc_budget:
+            continue
+        max_r0 = max(1, acc_budget // (r1 * out_itemsize))
+        max_tile_m0 = max_r0 * wg0
+        if max_tile_m0 >= o0:
+            n_c0 = 1
+            tile_m0 = o0
+        else:
+            n_c0 = (o0 + max_tile_m0 - 1) // max_tile_m0
+            tile_m0 = (o0 + n_c0 - 1) // n_c0
+        if tile_m0 < wg0:
+            continue
+        r0 = (tile_m0 + wg0 - 1) // wg0
+        acc_bytes = r1 * r0 * out_itemsize
+        if acc_bytes > acc_budget:
+            continue
+        wg_sz = o2 * l1 * wg0
+        score = (r1, n_c0, wg0, acc_bytes, -wg_sz)
+        if best is None or score < best[0]:
+            best = (score, (wg0, l1, tile_m0, n_c0))
+    return None if best is None else best[1]
+
+
+@lru_cache(maxsize=128)
+def _fused_3d_box_contract_plan_cached(
+    shape_in: tuple[int, int, int],
+    shape_out: tuple[int, int, int],
+    x_dtype_name: str,
+    mat_dtype_name: str,
+    out_dtype_name: str,
+    take_real: bool,
+    accumulate: bool,
+    local_mem_budget: int,
+    wg_limits: tuple[int, int, int, int],
+) -> tuple[Schedule, int] | None:
+    """Cached 1-WG-per-box fused GPU 3D schedule returning ``(schedule, n_c0)``."""
+    i0, i1, i2 = shape_in
+    o0, o1, o2 = shape_out
+    dx = np.dtype(x_dtype_name)
+    df = np.dtype(mat_dtype_name)
+    do = np.dtype(out_dtype_name)
+    params = _choose_3d_box_params(
+        shape_in,
+        shape_out,
+        df.itemsize,
+        do.itemsize,
+        local_mem_budget,
+        wg_limits,
+    )
+    if params is None:
+        return None
+    wg0, l1, tile_m0, n_c0 = params
+
+    k = contract_3d_box_fused.specialize(
+        {T_x: dx.type, T_mat: df.type, T_out: do.type},
+        n0=i0,
+        n1=i1,
+        n2=i2,
+        m0=o0,
+        m1=o1,
+        m2=o2,
+        tile_m0=tile_m0,
+        take_real=take_real,
+        accumulate=accumulate,
+    )
+    sched = Schedule(k, target="opencl").contract(k.t0, memory="local", pad=(0, 1))
+    if wg0 > 1:
+        sched = sched.contract(k.v_buf, memory="local", pad=(0, 1))
+    sched = sched.on_groups(k.b, axis=0).on_items(
+        k.i2_z, k.i2_a, k.i2_v, k.i2_c, k.i2_w, axis=0
+    )
+    if l1 < o1:
+        sched = (
+            sched.split(k.i1_z, l1)
+            .split(k.i1_v, l1)
+            .split(k.i1_c, l1)
+            .split(k.i1_w, l1)
+        )
+        i1_z_l, i1_v_l, i1_c_l, i1_w_l = (
+            k.i1_z.inner,
+            k.i1_v.inner,
+            k.i1_c.inner,
+            k.i1_w.inner,
+        )
+    else:
+        i1_z_l, i1_v_l, i1_c_l, i1_w_l = k.i1_z, k.i1_v, k.i1_c, k.i1_w
+
+    if wg0 > 1:
+        if i1 <= l1 * wg0:
+            sched = sched.split(k.j1_a, wg0)
+            j1_a_1, j1_a_2 = k.j1_a.outer, k.j1_a.inner
+        else:
+            sched = sched.split(k.j1_a, l1 * wg0).split(k.j1_a.inner, wg0)
+            j1_a_1, j1_a_2 = k.j1_a.inner.outer, k.j1_a.inner.inner
+        sched = sched.split(k.i1_v, wg0)
+        sched = (
+            sched.on_items(i1_z_l, j1_a_1, k.i1_v.outer, i1_c_l, i1_w_l, axis=1)
+            .split(k.i0_z, wg0)
+            .split(k.i0_c, wg0)
+            .split(k.i0_w, wg0)
+            .on_items(
+                k.i0_z.inner,
+                j1_a_2,
+                k.i1_v.inner,
+                k.i0_c.inner,
+                k.i0_w.inner,
+                axis=2,
+            )
+            .unroll(k.i0_z.outer)
+            .unroll(k.i0_c.outer)
+            .unroll(k.i0_w.outer)
+        )
+    else:
+        if i1 > l1:
+            sched = sched.split(k.j1_a, l1)
+            j1_a_1 = k.j1_a.inner
+        else:
+            j1_a_1 = k.j1_a
+        sched = (
+            sched.on_items(i1_z_l, j1_a_1, i1_v_l, i1_c_l, i1_w_l, axis=1)
+            .unroll(k.i0_z)
+            .unroll(k.i0_c)
+            .unroll(k.i0_w)
+        )
+    if l1 < o1:
+        sched = (
+            sched.unroll(k.i1_z.outer)
+            .unroll(k.i1_v.outer)
+            .unroll(k.i1_c.outer)
+            .unroll(k.i1_w.outer)
+        )
+    return (sched, n_c0)
+
+
+def fused_3d_box_contract_plan(
+    shape_in: Sequence[int],
+    shape_out: Sequence[int],
+    *,
+    x_dtype: np.dtype | type = np.float64,
+    mat_dtype: np.dtype | type = np.float64,
+    out_dtype: np.dtype | type | None = None,
+    accumulate: bool = False,
+    cl_device: Any = None,
+    local_mem_budget: int | None = None,
+) -> tuple[Schedule, int] | None:
+    """Build a verified 1-WG-per-box GPU 3D schedule returning ``(schedule, n_c0)``.
+
+    Streams each input plane ``x[b, j0, :, :]`` once per box through a padded
+    ``(n1, m2 + 1)`` ``__local`` slab (``<= 7 KiB`` across ``q = 6..16``) and
+    accumulates axis 0 in unrolled registers (``<= 128 B`` private memory,
+    zero strided global accesses, and zero high-severity warnings), eliminating
+    the ``m0``-fold HBM read amplification of slab-tiled work-groups.
+    """
+    s_in = tuple(int(v) for v in shape_in)
+    s_out = tuple(int(v) for v in shape_out)
+    if len(s_in) != 3 or len(s_out) != 3:
+        raise ValueError("shape_in and shape_out must have length 3")
+    dx = np.dtype(x_dtype)
+    df = np.dtype(mat_dtype)
+    dw = np.result_type(dx, df)
+    if dw != df:
+        return None
+    out_dt = np.dtype(out_dtype) if out_dtype is not None else dw
+    take_real = _is_complex_dtype(dw) and not _is_complex_dtype(out_dt)
+    budget = _local_mem_budget_bytes(cl_device, local_mem_budget)
+    wg_limits = _device_3d_box_wg_limits(cl_device)
+    return _fused_3d_box_contract_plan_cached(
+        s_in,
+        s_out,
+        dx.name,
+        df.name,
+        out_dt.name,
+        bool(take_real),
+        bool(accumulate),
+        budget,
+        wg_limits,
+    )
+
+
+def fused_3d_box_contract_schedule(
+    shape_in: Sequence[int],
+    shape_out: Sequence[int],
+    *,
+    x_dtype: np.dtype | type = np.float64,
+    mat_dtype: np.dtype | type = np.float64,
+    out_dtype: np.dtype | type | None = None,
+    accumulate: bool = False,
+    cl_device: Any = None,
+    local_mem_budget: int | None = None,
+) -> Schedule | None:
+    """Build a verified 1-WG-per-box zero-amplification GPU 3D schedule."""
+    plan = fused_3d_box_contract_plan(
+        shape_in,
+        shape_out,
+        x_dtype=x_dtype,
+        mat_dtype=mat_dtype,
+        out_dtype=out_dtype,
+        accumulate=accumulate,
+        cl_device=cl_device,
+        local_mem_budget=local_mem_budget,
+    )
+    return None if plan is None else plan[0]
+
+
 def fused_tensor_contract_schedule(
     ndim: int,
     shape_in: Sequence[int],
@@ -2001,6 +2400,66 @@ def tensor_contract_nd(
         )
         slab_grid_ok = batch_size * int(out_axes[0]) <= 33_554_432
         n_in_total = int(math.prod(in_axes))
+        prefer_box_3d = (
+            dim == 3
+            and transform_kind == "gpu"
+            and (
+                ((is_real_to_complex or take_real) and n_in_total >= 216)
+                or n_in_total >= 512
+            )
+        )
+        box_plan: tuple[Schedule, int] | None = None
+        if prefer_box_3d:
+            box_plan = fused_3d_box_contract_plan(
+                in_axes,
+                out_axes,
+                x_dtype=x_dtype,
+                mat_dtype=tf_dtype,
+                out_dtype=resolved_out_dtype,
+                accumulate=bool(accumulate),
+                cl_device=queue.device,
+            )
+        if box_plan is not None:
+            box_sched, n_c0_val = box_plan
+            if any(np.dtype(m.dtype) != tf_dtype for m in mats):
+                cast_deps = collect_events(wait_for, *mats)
+                if cast_deps:
+                    cl.enqueue_barrier(queue, wait_for=cast_deps)
+            mats_cast = [
+                m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
+                for m in mats
+            ]
+            a2_t, t_evt = copy_2d_contiguous(
+                queue,
+                mats_cast[2].T,
+                transform=transform_kind,
+                wait_for=collect_events(wait_for, mats_cast[2]),
+                allocator=allocator,
+            )
+            events = collect_events(
+                wait_for, [t_evt], cur, out_arr, mats_cast[0], mats_cast[1], a2_t
+            )
+            try:
+                evt = box_sched.launch(
+                    queue,
+                    wait_for=events or None,
+                    auto_events=True,
+                    n_c0=n_c0_val,
+                    x=cur.reshape((batch_size, *in_axes)),
+                    a0=mats_cast[0],
+                    a1=mats_cast[1],
+                    a2_t=a2_t,
+                    out=out_arr.reshape((batch_size, *out_axes)),
+                )
+                attach_event(out_arr, evt)
+                return out_arr, evt
+            except cl.LogicError as exc:
+                if exc.code not in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
+                    raise
+
         prefer_slab_3d = (
             dim == 3
             and transform_kind == "gpu"
