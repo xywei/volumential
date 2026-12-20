@@ -846,7 +846,7 @@ def test_whole_tables_match_high_precision_references():
 
 
 @FULL
-def test_rows_of_the_highest_supported_order_match_high_precision_references():
+def test_rows_at_order_12_match_high_precision_references():
     q = 12
     refs = _references(q)
     for kernel_type in KERNELS:
