@@ -439,6 +439,14 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             tensor_ops.permute_leaf_factored_kernel,
             tensor_ops.permute_leaf_factored_schedule,
         ),
+        (
+            tensor_ops.per_box_quantize_fp16_kernel,
+            tensor_ops.per_box_quantize_fp16_schedule,
+        ),
+        (
+            tensor_ops.per_box_unpack_fp16_kernel,
+            tensor_ops.per_box_unpack_fp16_schedule,
+        ),
     ):
         _assert_all_obligations_decided(
             oracle,
@@ -451,6 +459,15 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             ],
             checked,
         )
+    _assert_all_obligations_decided(
+        oracle,
+        tensor_ops.per_box_absmax_tiled_kernel,
+        [
+            tensor_ops.per_box_absmax_schedule("cpu"),
+            tensor_ops.per_box_absmax_schedule("gpu"),
+        ],
+        checked,
+    )
     for kern, sched_fn in (
         (
             tensor_ops.invert_permutation_kernel,
@@ -1870,4 +1887,64 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             s_in,
             s_out,
             rep_box.warnings,
+        )
+
+    # 8. Precision-adaptive FP32/Complex64 1-WG-per-box 3D contractions
+    #    (2x wider register/shared-memory capacity: n_c0=1 through q=12!).
+    for s_in, s_out, x_dt, m_dt, o_dt, exp_nc0 in (
+        ((8, 8, 8), (13, 13, 7), np.float32, np.complex64, np.complex64, 1),
+        ((13, 13, 7), (8, 8, 8), np.complex64, np.complex64, np.float32, 1),
+        ((12, 12, 12), (19, 19, 10), np.float32, np.complex64, np.complex64, 1),
+        ((19, 19, 10), (12, 12, 12), np.complex64, np.complex64, np.float32, 1),
+        ((16, 16, 16), (25, 25, 13), np.float32, np.complex64, np.complex64, 3),
+        ((25, 25, 13), (16, 16, 16), np.complex64, np.complex64, np.float32, 1),
+    ):
+        plan_f32 = tensor_ops.fused_3d_box_contract_plan(
+            s_in,
+            s_out,
+            x_dtype=x_dt,
+            mat_dtype=m_dt,
+            out_dtype=o_dt,
+            accumulate=False,
+            local_mem_budget=49152,
+        )
+        assert plan_f32 is not None
+        sched_f32, nc0_f32 = plan_f32
+        assert nc0_f32 <= exp_nc0, (s_in, s_out, nc0_f32, exp_nc0)
+        rep_f32 = assert_perf_budget(
+            sched_f32,
+            device="generic_gpu",
+            shape_hints={"nb": 1024, "n_c0": nc0_f32},
+            max_local_bytes=8192,
+            max_private_bytes=128,
+            min_occupancy_pct=24.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=2,
+        )
+        assert not [w for w in rep_f32.warnings if w.severity == "high"], (
+            s_in,
+            s_out,
+            rep_f32.warnings,
+        )
+
+    # 9. Per-box rescaled IEEE-754 binary16 pack/unpack GPU schedules
+    for sched_fp16, max_loc, min_occ, max_bar in (
+        (tensor_ops.per_box_absmax_schedule("gpu"), 6144, 30.0, 1),
+        (tensor_ops.per_box_quantize_fp16_schedule("gpu", 64, 1), 0, 50.0, 0),
+        (tensor_ops.per_box_unpack_fp16_schedule("gpu", 64, 1), 0, 50.0, 0),
+    ):
+        rep_fp16 = assert_perf_budget(
+            sched_fp16,
+            device="generic_gpu",
+            shape_hints={"nb": 1024, "n_q": 512},
+            max_local_bytes=max_loc,
+            max_private_bytes=64,
+            min_occupancy_pct=min_occ,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=max_bar,
+        )
+        assert not [w for w in rep_fp16.warnings if w.severity == "high"], (
+            rep_fp16.warnings
         )

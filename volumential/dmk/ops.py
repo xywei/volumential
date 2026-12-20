@@ -232,12 +232,12 @@ def pw_axis_shift_kernel(
                         + where(
                             has_minus[b] != 0,
                             shift_minus[k_ax] * pw_in[nbr_minus[b], bo, k_ax, r],
-                            0.0,
+                            np.float32(0.0),
                         )
                         + where(
                             has_plus[b] != 0,
                             shift_plus[k_ax] * pw_in[nbr_plus[b], bo, k_ax, r],
-                            0.0,
+                            np.float32(0.0),
                         )
                     )
 
@@ -264,12 +264,12 @@ def pw_axis_shift_slice_kernel(
                         + where(
                             has_minus[b] != 0,
                             shift_minus[k_ax] * pw_in[nbr_minus[b], bo, k_ax, r],
-                            0.0,
+                            np.float32(0.0),
                         )
                         + where(
                             has_plus[b] != 0,
                             shift_plus[k_ax] * pw_in[nbr_plus[b], bo, k_ax, r],
-                            0.0,
+                            np.float32(0.0),
                         )
                     )
 
@@ -306,7 +306,7 @@ def pw_axis_shift_symbol_kernel(
                                 * pw_in[nbr_minus[b], ci, o, k_ax]
                                 for ci in symbol.dom[co]
                             ),
-                            0.0,
+                            np.float32(0.0),
                         )
                         + where(
                             has_plus[b] != 0,
@@ -316,7 +316,7 @@ def pw_axis_shift_symbol_kernel(
                                 * pw_in[nbr_plus[b], ci, o, k_ax]
                                 for ci in symbol.dom[co]
                             ),
-                            0.0,
+                            np.float32(0.0),
                         )
                     )
                     if accumulate:
@@ -348,12 +348,12 @@ def box_dmk_sog_sweep_first_kernel(
                             + where(
                                 has_minus[bt] != 0,
                                 am[m, i, p] * x_in[nbr_minus[bt], o, p, r],
-                                0.0,
+                                np.float32(0.0),
                             )
                             + where(
                                 has_plus[bt] != 0,
                                 ap[m, i, p] * x_in[nbr_plus[bt], o, p, r],
-                                0.0,
+                                np.float32(0.0),
                             )
                             for p in a0.dom[m, i]
                         )
@@ -382,12 +382,12 @@ def box_dmk_sog_sweep_mid_kernel(
                             + where(
                                 has_minus[bt] != 0,
                                 am[m, i, p] * x_in[m, nbr_minus[bt], o, p, r],
-                                0.0,
+                                np.float32(0.0),
                             )
                             + where(
                                 has_plus[bt] != 0,
                                 ap[m, i, p] * x_in[m, nbr_plus[bt], o, p, r],
-                                0.0,
+                                np.float32(0.0),
                             )
                             for p in a0.dom[m, i]
                         )
@@ -419,12 +419,12 @@ def box_dmk_sog_reduce_kernel(
                         + where(
                             has_minus[bt] != 0,
                             am[m, i, p] * x_in[m, nbr_minus[bt], o, p],
-                            0.0,
+                            np.float32(0.0),
                         )
                         + where(
                             has_plus[bt] != 0,
                             ap[m, i, p] * x_in[m, nbr_plus[bt], o, p],
-                            0.0,
+                            np.float32(0.0),
                         )
                     )
                     for m in c_weights.dom

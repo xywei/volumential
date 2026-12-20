@@ -8,6 +8,15 @@ selection, native Loopty DMK / Box-DMK solvers, and optional Flatiron
 
 from __future__ import annotations
 
+from volumential._runtime.precision import (
+    PrecisionMode,
+    PrecisionReport,
+    PrecisionStageError,
+    PrecisionTrace,
+    per_box_rescale,
+    per_box_unscale,
+    resolve_precision,
+)
 from volumential.dmk.box_dmk import (
     BoxDMKLocalEvaluator,
     SOGDecomposition,
@@ -81,6 +90,10 @@ __all__ = [
     "LaplaceDMKKernel",
     "MaxwellDMKKernel",
     "PersistentPDMKTree",
+    "PrecisionMode",
+    "PrecisionReport",
+    "PrecisionStageError",
+    "PrecisionTrace",
     "PyDMKParticleSolver",
     "PyDMKVolumeSolver",
     "SOGDecomposition",
@@ -101,8 +114,11 @@ __all__ = [
     "make_flatiron_bdmk_solver",
     "make_pydmk_volume_solver",
     "make_volume_dmk_solver",
+    "per_box_rescale",
+    "per_box_unscale",
     "pw_colleague_translate",
     "pw_directional_colleague_translate",
+    "resolve_precision",
     "select_dmk_parameters",
     "tensor_contract_nd",
 ]
