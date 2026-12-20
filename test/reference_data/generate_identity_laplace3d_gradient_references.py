@@ -79,8 +79,9 @@ SURFACE_POINTS = (
     (1.0, 1.0, 1.0), (0.0, 1.0, 0.0),  # corners
 )
 
-#: Orders of the extended file, above the base file's.
-EXTENDED_ORDERS = (14, 16)
+#: Orders of the extended file, above the base file's: the orders the
+#: identity builder supports above 12.
+EXTENDED_ORDERS = (13, 14)
 
 #: Points just outside the corner ``(0, 0, 0)`` of the unit box whose rows
 #: are stored with every mode at :data:`NEAR_CORNER_ORDER`, with
