@@ -247,7 +247,7 @@ def plan_planar_routes(xi: np.ndarray, setup: RouteSetup) -> RoutePlan:
         raise ValueError(f"expected targets of shape (T, 2), got {x.shape}")
     n = setup.q_order
     cost = _planar_costs(x, setup, setup.row_node_cap)
-    refused = ~np.isfinite(cost).any(axis=1)
+    refused = np.asarray(~np.isfinite(cost).any(axis=1))
     beyond = np.zeros(x.shape[0], dtype=bool)
     limit = setup.row_limit()
     if np.any(refused) and limit > setup.row_node_cap:

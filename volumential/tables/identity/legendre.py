@@ -151,7 +151,7 @@ def _dd_scale(
     ah: np.ndarray, al: np.ndarray, b: float
 ) -> tuple[np.ndarray, np.ndarray]:
     """Product of a double-double number and a double."""
-    p, e = _two_prod(ah, np.float64(b))
+    p, e = _two_prod(ah, np.asarray(b, dtype=np.float64))
     return _quick_two_sum(p, e + al * b)
 
 
@@ -170,7 +170,7 @@ def _dd_divide(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Quotient of a double-double number by a double."""
     q1 = ah / b
-    p, e = _two_prod(q1, np.float64(b))
+    p, e = _two_prod(q1, np.asarray(b, dtype=np.float64))
     s, f = _two_sum(ah, -p)
     q2 = ((s - e) + f + al) / b
     return _quick_two_sum(q1, q2)

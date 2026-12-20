@@ -605,7 +605,7 @@ def plan_routes(
     """
     x = np.asarray(xi, dtype=np.float64)
     plan = _plan_within(x, setup, region)
-    refused = ~np.isfinite(plan.cost).any(axis=1)
+    refused = np.asarray(~np.isfinite(plan.cost).any(axis=1))
     beyond = np.zeros(x.shape[0], dtype=bool)
     wide = setup.widened()
     if np.any(refused) and (wide.row_node_cap > setup.row_node_cap
