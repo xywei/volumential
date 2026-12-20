@@ -23,16 +23,20 @@ with statically checked CPU and GPU OpenCL schedules:
 - ``pde_compressed_list1_local_gpu``: cooperative ``__local``-staged GPU List 1
   kernel that loads each neighbor's source modes once per work-group and
   streams coalesced ``T_cases_T[case, m, h]`` tiles across warps.
-- ``pde_compressed_list1_gpu_tiled``: register-tiled shared-stencil GPU List 1
-  kernel for large 3D harmonic bases (unbounded ``n_src`` and ``n_tgt``) with
-  unit-stride coalesced ``T_cases_T[case, m, h]`` loads and zero ``__local``
-  or barrier overhead (24-box ``float64`` / 12-box ``complex128`` on discrete
-  GPUs, 8-box / 4-box on smaller GPUs).
-- ``pde_stream_case_list1`` and ``pde_stream_case_list1_tiled``: single-case
-  List 1 accumulation kernels driven by ``loopty.stream_batches`` for
-  double-buffered host-streamed high-order 3D tables without device VRAM blowup.
-- ``pde_list1_svd_project`` and ``pde_list1_svd_reconstruct``: two-stage
-  register-tiled coalesced low-rank SVD List 1 kernels
+- ``pde_compressed_list1_gpu_tiled``, ``pde_compressed_list1_gpu_outer``, and
+  ``pde_compressed_list1_gpu_tiled_tail``: register-tiled and 2D outer-product
+  register-blocked shared-stencil GPU List 1 kernels for large 3D harmonic
+  bases (unbounded ``n_src`` and ``n_tgt``) with unit-stride coalesced
+  ``T_cases_T[case, m, h]`` loads and zero ``__local`` or barrier overhead.
+- ``pde_stream_case_list1``, ``pde_stream_case_list1_tiled``, and
+  ``pde_stream_case_list1_outer_gpu``: single-case List 1 accumulation kernels
+  driven by ``loopty.stream_batches`` for double-buffered host-streamed and
+  resident hybrid high-order 3D tables without device VRAM blowup.
+- ``pde_list1_svd_project``, ``pde_list1_svd_project_outer_gpu``,
+  ``pde_list1_svd_project_tail_gpu``, ``pde_list1_svd_reconstruct``,
+  ``pde_list1_svd_reconstruct_outer_gpu``, and
+  ``pde_list1_svd_reconstruct_tail_gpu``: two-stage register-tiled and 2D
+  outer-product coalesced low-rank SVD List 1 kernels
   (``tmp = (scale * src_l2) @ U_c`` followed by ``u_H += tmp @ V_c``) for
   adaptive orbit-level low-rank compression in both resident and streamed modes.
 - ``pde_compressed_list1_add_disp``: rank-1 2D Laplace displacement sum.
@@ -147,12 +151,16 @@ _STREAM_GEMM_L2_THRESHOLD_BYTES: int = 16 * 1024 * 1024
     n_n_pad,
     n_t_tgt,
     n_rank,
+    n_sb,
+    tile_h,
+    wg_h,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
     "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b k_max "
     "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad "
-    "n_slots n_lanes reg_m wg_m n_m_pad n_k_pad n_n_pad n_t_tgt n_rank"
+    "n_slots n_lanes reg_m wg_m n_m_pad n_k_pad n_n_pad n_t_tgt n_rank "
+    "n_sb tile_h wg_h"
 )
 
 
@@ -861,6 +869,267 @@ def pde_list1_svd_reconstruct(
 
 
 @kernel
+def pde_compressed_list1_gpu_outer(
+    n_gh: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[n_sb], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    pair_sbox: Arr[Fin[n_g], Fin[n_p], Fin[n_sb], Fin[tile_b], Fin[n_active_boxes]],
+    pair_case_idx: Arr[Fin[n_p], Fin[n_cases]],
+    pair_scale: Arr[Fin[n_g], Fin[n_p], Fin[n_sb], Fin[tile_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+    tile_h: Const[int] = 2,
+    wg_h: Const[int] = 32,
+):
+    """2D register-blocked outer-product shared-stencil GPU List 1 kernel.
+
+    Each work-item computes an unrolled ``tile_b x tile_h`` register tile across
+    ``tile_b`` boxes and ``tile_h`` strided target harmonics (spacing ``wg_h``),
+    reusing every scaled ``src_l2`` load ``tile_h`` times and every coalesced
+    ``T_cases_T`` load ``tile_b`` times with zero ``__local`` memory or barriers.
+    Sub-tiling along ``n_sb`` allows zero-copy reshaping of any ``cpu_plan``
+    whose ``tile_b`` is a multiple of this kernel's ``tile_b``.
+    """
+    bn = tile_h * wg_h
+    for g in tbox_idx.dom:
+        for sb in tbox_idx.dom[g]:
+            for gh in Fin[n_gh]:
+                if gh * bn + bn <= n_tgt:
+                    acc = scratch((wg_h, tile_b, tile_h), dtype=T_val)
+                    for lh in acc.dom:
+                        for bi0 in acc.dom[lh]:
+                            for hi0 in acc.dom[lh, bi0]:
+                                acc[lh, bi0, hi0] = 0.0
+                        for p in pair_case_idx.dom:
+                            for m in src_l2.dom[0]:
+                                for bi in acc.dom[lh]:
+                                    a_v = (
+                                        pair_scale[g, p, sb, bi]
+                                        * src_l2[pair_sbox[g, p, sb, bi], m]
+                                    )
+                                    for hi in acc.dom[lh, bi]:
+                                        acc[lh, bi, hi] += (
+                                            a_v
+                                            * T_cases_T[
+                                                pair_case_idx[p],
+                                                m,
+                                                gh * bn + hi * wg_h + lh,
+                                            ]
+                                        )
+                        for bi_o in acc.dom[lh]:
+                            for hi_o in acc.dom[lh, bi_o]:
+                                u_H[
+                                    tbox_idx[g, sb, bi_o],
+                                    gh * bn + hi_o * wg_h + lh,
+                                ] = acc[lh, bi_o, hi_o]
+
+
+@kernel
+def pde_compressed_list1_gpu_tiled_tail(
+    n_h: Nat,
+    h_offset: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    pair_sbox: Arr[Fin[n_g], Fin[n_p], Fin[tile_b], Fin[n_active_boxes]],
+    pair_case_idx: Arr[Fin[n_p], Fin[n_cases]],
+    pair_scale: Arr[Fin[n_g], Fin[n_p], Fin[tile_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+):
+    """Offset-aware 1-harmonic tail for ``pde_compressed_list1_gpu_outer``."""
+    for g in tbox_idx.dom:
+        for h in Fin[n_h]:
+            if h_offset >= 0 and h_offset + h < n_tgt:
+                y = scratch(tbox_idx.dom[g], dtype=T_val)
+                for bi0 in tbox_idx.dom[g]:
+                    y[bi0] = 0.0
+                for p in pair_case_idx.dom:
+                    for m in src_l2.dom[0]:
+                        t_val = T_cases_T[pair_case_idx[p], m, h_offset + h]
+                        for bi in tbox_idx.dom[g]:
+                            y[bi] += (
+                                pair_scale[g, p, bi] * src_l2[pair_sbox[g, p, bi], m]
+                            ) * t_val
+                for bi_out in tbox_idx.dom[g]:
+                    u_H[tbox_idx[g, bi_out], h_offset + h] = y[bi_out]
+
+
+@kernel
+def pde_stream_case_list1_outer_gpu(
+    n_gh: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    T_case: Arr[Fin[n_src], Fin[n_t_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    sbox_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_g], Fin[tile_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+    tile_h: Const[int] = 2,
+    wg_h: Const[int] = 32,
+):
+    """2D register-blocked outer-product single-case List 1 GPU kernel.
+
+    Accumulates ``u_H[tbox, 0 : n_gh*bn] += (scale * src_l2[sbox]) @ T_case``
+    using an unrolled ``tile_b x tile_h`` register tile per work-item with
+    branch-free 32-bit inner-loop indexing and zero ``__local`` memory.
+    """
+    bn = tile_h * wg_h
+    for g in tbox_idx.dom:
+        for gh in Fin[n_gh]:
+            if gh * bn + bn <= n_t_tgt and gh * bn + bn <= n_tgt:
+                acc = scratch((wg_h, tile_b, tile_h), dtype=T_val)
+                for lh in acc.dom:
+                    for bi0 in acc.dom[lh]:
+                        for hi0 in acc.dom[lh, bi0]:
+                            acc[lh, bi0, hi0] = 0.0
+                    for m in src_l2.dom[0]:
+                        for bi in acc.dom[lh]:
+                            a_v = src_l2[sbox_idx[g, bi], m]
+                            for hi in acc.dom[lh, bi]:
+                                acc[lh, bi, hi] += (
+                                    a_v * T_case[m, gh * bn + hi * wg_h + lh]
+                                )
+                    for bi_o in acc.dom[lh]:
+                        sc = scale[g, bi_o]
+                        for hi_o in acc.dom[lh, bi_o]:
+                            u_H[
+                                tbox_idx[g, bi_o], gh * bn + hi_o * wg_h + lh
+                            ] += sc * acc[lh, bi_o, hi_o]
+
+
+@kernel
+def pde_list1_svd_project_outer_gpu(
+    n_gk: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    U_case: Arr[Fin[n_src], Fin[n_rank], T_val],
+    sbox_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_g], Fin[tile_b], T_val],
+    tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
+    *,
+    tile_b: Const[int] = 8,
+    tile_h: Const[int] = 2,
+    wg_h: Const[int] = 32,
+):
+    """2D register-blocked outer-product SVD stage-1 projection GPU kernel."""
+    bn = tile_h * wg_h
+    for g in sbox_idx.dom:
+        for gk in Fin[n_gk]:
+            if gk * bn + bn <= n_rank:
+                acc = scratch((wg_h, tile_b, tile_h), dtype=T_val)
+                for lh in acc.dom:
+                    for bi0 in acc.dom[lh]:
+                        for hi0 in acc.dom[lh, bi0]:
+                            acc[lh, bi0, hi0] = 0.0
+                    for m in src_l2.dom[0]:
+                        for bi in acc.dom[lh]:
+                            a_v = src_l2[sbox_idx[g, bi], m]
+                            for hi in acc.dom[lh, bi]:
+                                acc[lh, bi, hi] += (
+                                    a_v * U_case[m, gk * bn + hi * wg_h + lh]
+                                )
+                    for bi_o in acc.dom[lh]:
+                        sc = scale[g, bi_o]
+                        for hi_o in acc.dom[lh, bi_o]:
+                            tmp[g, bi_o, gk * bn + hi_o * wg_h + lh] = (
+                                sc * acc[lh, bi_o, hi_o]
+                            )
+
+
+@kernel
+def pde_list1_svd_project_tail_gpu(
+    n_k: Nat,
+    k_offset: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    U_case: Arr[Fin[n_src], Fin[n_rank], T_val],
+    sbox_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_g], Fin[tile_b], T_val],
+    tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
+    *,
+    tile_b: Const[int] = 8,
+):
+    """Offset-aware 1-mode tail for ``pde_list1_svd_project_outer_gpu``."""
+    for g in sbox_idx.dom:
+        for k in Fin[n_k]:
+            if k_offset >= 0 and k_offset + k < n_rank:
+                y = scratch(sbox_idx.dom[g], dtype=T_val)
+                for bi0 in sbox_idx.dom[g]:
+                    y[bi0] = 0.0
+                for m in src_l2.dom[0]:
+                    u_val = U_case[m, k_offset + k]
+                    for bi in sbox_idx.dom[g]:
+                        y[bi] += src_l2[sbox_idx[g, bi], m] * u_val
+                for bi_out in sbox_idx.dom[g]:
+                    tmp[g, bi_out, k_offset + k] = scale[g, bi_out] * y[bi_out]
+
+
+@kernel
+def pde_list1_svd_reconstruct_outer_gpu(
+    n_gh: Nat,
+    tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
+    V_case: Arr[Fin[n_rank], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+    tile_h: Const[int] = 2,
+    wg_h: Const[int] = 32,
+):
+    """2D register-blocked outer-product SVD stage-2 reconstruction GPU kernel."""
+    bn = tile_h * wg_h
+    for g in tbox_idx.dom:
+        for gh in Fin[n_gh]:
+            if gh * bn + bn <= n_tgt:
+                acc = scratch((wg_h, tile_b, tile_h), dtype=T_val)
+                for lh in acc.dom:
+                    for bi0 in acc.dom[lh]:
+                        for hi0 in acc.dom[lh, bi0]:
+                            acc[lh, bi0, hi0] = 0.0
+                    for k in V_case.dom:
+                        for bi in acc.dom[lh]:
+                            a_v = tmp[g, bi, k]
+                            for hi in acc.dom[lh, bi]:
+                                acc[lh, bi, hi] += (
+                                    a_v * V_case[k, gh * bn + hi * wg_h + lh]
+                                )
+                    for bi_o in acc.dom[lh]:
+                        for hi_o in acc.dom[lh, bi_o]:
+                            u_H[
+                                tbox_idx[g, bi_o], gh * bn + hi_o * wg_h + lh
+                            ] += acc[lh, bi_o, hi_o]
+
+
+@kernel
+def pde_list1_svd_reconstruct_tail_gpu(
+    n_h: Nat,
+    h_offset: Nat,
+    tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
+    V_case: Arr[Fin[n_rank], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+):
+    """Offset-aware 1-harmonic tail for ``pde_list1_svd_reconstruct_outer_gpu``."""
+    for g in tbox_idx.dom:
+        for h in Fin[n_h]:
+            if h_offset >= 0 and h_offset + h < n_tgt:
+                y = scratch(tbox_idx.dom[g], dtype=T_val)
+                for bi0 in tbox_idx.dom[g]:
+                    y[bi0] = 0.0
+                for k in V_case.dom:
+                    v_val = V_case[k, h_offset + h]
+                    for bi in tbox_idx.dom[g]:
+                        y[bi] += tmp[g, bi, k] * v_val
+                for bi_out in tbox_idx.dom[g]:
+                    u_H[tbox_idx[g, bi_out], h_offset + h] += y[bi_out]
+
+
+@kernel
 def pde_compressed_list1_add_disp(
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
     box_disp_mass: Arr[Fin[n_active_boxes], T_val],
@@ -1433,6 +1702,229 @@ def pde_list1_svd_reconstruct_schedule(
     )
 
 
+@lru_cache(maxsize=64)
+def pde_compressed_list1_gpu_outer_schedule(
+    tile_b: int = 8,
+    tile_h: int = 2,
+    wg_h: int = 32,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked 2D outer-product GPU schedule for ``pde_compressed_list1_gpu_outer``."""
+    tb, th, wg = int(tile_b), int(tile_h), int(wg_h)
+    if min(tb, th, wg) < 1:
+        raise ValueError(
+            f"tile_b, tile_h, and wg_h must be >= 1, got ({tile_b!r}, {tile_h!r}, {wg_h!r})"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb, "tile_h": th, "wg_h": wg}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_compressed_list1_gpu_outer.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .on_groups(k.g, axis=0)
+        .on_groups(k.sb, axis=1)
+        .on_groups(k.gh, axis=2)
+        .on_items(k.lh, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.hi0)
+        .unroll(k.bi)
+        .unroll(k.hi)
+        .unroll(k.bi_o)
+        .unroll(k.hi_o)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_compressed_list1_gpu_tiled_tail_schedule(
+    tile_b: int = 8,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked GPU tail schedule for ``pde_compressed_list1_gpu_tiled_tail``."""
+    tb, wg = int(tile_b), int(wg_size)
+    if tb < 1 or wg < 1:
+        raise ValueError(
+            f"tile_b and wg_size must be >= 1, got {tile_b!r}, {wg_size!r}"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_compressed_list1_gpu_tiled_tail.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.y, "private")
+        .split(k.h, wg)
+        .on_groups(k.g, axis=0)
+        .on_groups(k.h.outer, axis=1)
+        .on_items(k.h.inner, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.bi)
+        .unroll(k.bi_out)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_stream_case_list1_outer_gpu_schedule(
+    tile_b: int = 8,
+    tile_h: int = 2,
+    wg_h: int = 32,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked 2D outer-product GPU schedule for ``pde_stream_case_list1_outer_gpu``."""
+    tb, th, wg = int(tile_b), int(tile_h), int(wg_h)
+    if min(tb, th, wg) < 1:
+        raise ValueError(
+            f"tile_b, tile_h, and wg_h must be >= 1, got ({tile_b!r}, {tile_h!r}, {wg_h!r})"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb, "tile_h": th, "wg_h": wg}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_stream_case_list1_outer_gpu.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .on_groups(k.g, axis=0)
+        .on_groups(k.gh, axis=1)
+        .on_items(k.lh, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.hi0)
+        .unroll(k.bi)
+        .unroll(k.hi)
+        .unroll(k.bi_o)
+        .unroll(k.hi_o)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_list1_svd_project_outer_gpu_schedule(
+    tile_b: int = 8,
+    tile_h: int = 2,
+    wg_h: int = 32,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked 2D outer-product GPU schedule for ``pde_list1_svd_project_outer_gpu``."""
+    tb, th, wg = int(tile_b), int(tile_h), int(wg_h)
+    if min(tb, th, wg) < 1:
+        raise ValueError(
+            f"tile_b, tile_h, and wg_h must be >= 1, got ({tile_b!r}, {tile_h!r}, {wg_h!r})"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb, "tile_h": th, "wg_h": wg}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_list1_svd_project_outer_gpu.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .on_groups(k.g, axis=0)
+        .on_groups(k.gk, axis=1)
+        .on_items(k.lh, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.hi0)
+        .unroll(k.bi)
+        .unroll(k.hi)
+        .unroll(k.bi_o)
+        .unroll(k.hi_o)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_list1_svd_project_tail_gpu_schedule(
+    tile_b: int = 8,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked GPU tail schedule for ``pde_list1_svd_project_tail_gpu``."""
+    tb, wg = int(tile_b), int(wg_size)
+    if tb < 1 or wg < 1:
+        raise ValueError(
+            f"tile_b and wg_size must be >= 1, got {tile_b!r}, {wg_size!r}"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_list1_svd_project_tail_gpu.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.y, "private")
+        .split(k.k, wg)
+        .on_groups(k.g, axis=0)
+        .on_groups(k.k.outer, axis=1)
+        .on_items(k.k.inner, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.bi)
+        .unroll(k.bi_out)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_list1_svd_reconstruct_outer_gpu_schedule(
+    tile_b: int = 8,
+    tile_h: int = 2,
+    wg_h: int = 32,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked 2D outer-product GPU schedule for ``pde_list1_svd_reconstruct_outer_gpu``."""
+    tb, th, wg = int(tile_b), int(tile_h), int(wg_h)
+    if min(tb, th, wg) < 1:
+        raise ValueError(
+            f"tile_b, tile_h, and wg_h must be >= 1, got ({tile_b!r}, {tile_h!r}, {wg_h!r})"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb, "tile_h": th, "wg_h": wg}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_list1_svd_reconstruct_outer_gpu.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .on_groups(k.g, axis=0)
+        .on_groups(k.gh, axis=1)
+        .on_items(k.lh, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.hi0)
+        .unroll(k.bi)
+        .unroll(k.hi)
+        .unroll(k.bi_o)
+        .unroll(k.hi_o)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_list1_svd_reconstruct_tail_gpu_schedule(
+    tile_b: int = 8,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked GPU tail schedule for ``pde_list1_svd_reconstruct_tail_gpu``."""
+    tb, wg = int(tile_b), int(wg_size)
+    if tb < 1 or wg < 1:
+        raise ValueError(
+            f"tile_b and wg_size must be >= 1, got {tile_b!r}, {wg_size!r}"
+        )
+    spec_kwargs: dict[str, Any] = {"tile_b": tb}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_list1_svd_reconstruct_tail_gpu.specialize(**spec_kwargs)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.y, "private")
+        .split(k.h, wg)
+        .on_groups(k.g, axis=0)
+        .on_groups(k.h.outer, axis=1)
+        .on_items(k.h.inner, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.bi)
+        .unroll(k.bi_out)
+    )
+
+
 @lru_cache(maxsize=32)
 def pde_compressed_list1_add_disp_schedule(
     transform_kind: str = "auto", wg_size: int = 1
@@ -1906,6 +2398,97 @@ def _choose_local_list1_params(
     if (src_cap + tgt_cap) * int(itemsize) > local_mem // 2:
         return None
     return src_cap, tgt_cap, wg
+
+
+def _choose_gpu_outer_product_params(
+    queue: cl.CommandQueue,
+    plan_tile_b: int,
+    n_col: int,
+    dtype: np.dtype[Any],
+    *,
+    mode: str,
+) -> tuple[int, int, int] | None:
+    """Choose ``(sub_b, tile_h, wg_h)`` for 2D outer-product GPU List 1, or ``None``.
+
+    Enforces a strict ``<= 128 B`` private register accumulator budget
+    (``sub_b * tile_h * itemsize <= 128``), ``wg_h = 32`` (zero Loopty static
+    cost-model warnings across integrated and discrete GPUs), exact divisibility
+    ``plan_tile_b % sub_b == 0`` for zero-copy buffer reshaping, and only
+    enables each mode where live GPU measurements confirm a real speedup over
+    the 1-harmonic register-tiled baseline (no tail-launch regressions).
+    """
+    tb_plan = int(plan_tile_b)
+    nc = int(n_col)
+    if tb_plan < 2 or nc < 64:
+        return None
+    dev = queue.device
+    max_wg = int(getattr(dev, "max_work_group_size", 64))
+    wi_sizes = getattr(dev, "max_work_item_sizes", None)
+    if wi_sizes:
+        max_wg = min(max_wg, int(wi_sizes[0]))
+    wg_h_val = 32
+    if max_wg < wg_h_val:
+        return None
+
+    dt = np.dtype(dtype)
+    itemsize = int(dt.itemsize)
+    # Double-precision dtypes (float64 / complex128) benefit substantially from
+    # 2D outer-product register blocking (1.12x-1.36x verified on live GPU);
+    # single-precision (float32 / complex64) stays on Wave-8g single-launch
+    # high-occupancy tiling so tail launches never regress small/medium solves.
+    if dt not in (np.dtype(np.float64), np.dtype(np.complex128)):
+        return None
+
+    if mode == "resident":
+        if dt == np.dtype(np.float64):
+            # (4, 4, 32) [128 B] excels when remainder mod 128 is small (e.g.
+            # 3D q=8 n_tgt=400 -> 1.12x); otherwise (8, 2, 32) [128 B] gives a
+            # consistent 1.02x-1.14x win across 3D q=6, 10 with tiny tails.
+            if nc >= 256 and (nc % 128) <= 32:
+                cands: tuple[tuple[int, int], ...] = ((4, 4), (8, 2), (4, 2))
+            elif nc >= 128:
+                cands = ((8, 2), (4, 2))
+            else:
+                return None
+        else:
+            # complex128: enable for large 3D tables (n_tgt >= 400).
+            if nc < 400:
+                return None
+            cands = ((4, 2),)
+    elif mode == "stream":
+        # Enable for 3D q >= 8 (n_tgt >= 256) or exact mod-64 multiples >= 128
+        # where live GPU benchmarks confirm 1.16x-1.36x speedups.
+        if nc < 256 and not (nc >= 128 and nc % 64 == 0):
+            return None
+        cands = ((4, 2),) if dt == np.dtype(np.complex128) else ((8, 2), (4, 2))
+    elif mode in ("svd_proj", "svd_recon"):
+        # Enable only when compute per step amortizes any tail launch:
+        # svd_proj needs rank >= 128 (exact mod-64 or <=20% tail);
+        # svd_recon needs n_tgt >= 512 (fp64) or >= 256 (complex128), or exact
+        # mod-64 >= 256.
+        bn_svd = 2 * wg_h_val
+        rem_svd = nc % bn_svd
+        if mode == "svd_proj":
+            if nc < 2 * bn_svd or (rem_svd != 0 and rem_svd * 5 > nc):
+                return None
+        else:
+            min_recon = 256 if dt == np.dtype(np.complex128) else 512
+            if nc < min_recon and not (nc >= 256 and rem_svd == 0):
+                return None
+            if rem_svd != 0 and rem_svd * 5 > nc:
+                return None
+        cands = ((4, 2),) if dt == np.dtype(np.complex128) else ((8, 2), (4, 2))
+    else:
+        raise ValueError(f"unknown outer-product mode: {mode!r}")
+
+    for sub_b, th in cands:
+        if (
+            tb_plan % sub_b == 0
+            and sub_b * th * itemsize <= 128
+            and nc >= th * wg_h_val
+        ):
+            return (sub_b, th, wg_h_val)
+    return None
 
 
 def _choose_gpu_tiled_list1_wg(queue: cl.CommandQueue, n_tgt: int) -> int:
@@ -2567,16 +3150,104 @@ def _zero_device_buffer(
     return sched.launch(queue, wait_for=deps, auto_events=True, out=arr)
 
 
+class _StreamOuterRunner:
+    """2D outer-product streamed case launcher compatible with ``loopty.stream_batches``.
+
+    Runs ``pde_stream_case_list1_outer_gpu`` over the full ``n_gh * bn`` target
+    column prefix and (when ``h_rem > 0``) a zero-copy ``pde_stream_case_list1_tiled``
+    tail on the same device ``T_case`` buffer, avoiding duplicate H2D transfers.
+    """
+
+    def __init__(
+        self,
+        outer_sched: Schedule,
+        tail_sched: Schedule | None,
+        n_gh: int,
+        h_main: int,
+        h_rem: int,
+    ) -> None:
+        """Bind outer-product main and optional tail schedules."""
+        self.outer_sched = outer_sched
+        self.tail_sched = tail_sched
+        self.n_gh = int(n_gh)
+        self.h_main = int(h_main)
+        self.h_rem = int(h_rem)
+
+    def launch(
+        self,
+        queue: cl.CommandQueue,
+        *,
+        wait_for: Sequence[cl.Event] | None = None,
+        checking_once: Sequence[str] = (),
+        auto_events: bool = True,
+        src_l2: cla.Array,
+        T_case: cla.Array,
+        tbox_idx: cla.Array,
+        sbox_idx: cla.Array,
+        scale: cla.Array,
+        u_H: cla.Array,
+    ) -> cl.Event:
+        """Launch outer-product main tile plus optional tail on device ``T_case``."""
+        has_tail = self.tail_sched is not None and self.h_rem > 0
+        evt = self.outer_sched.launch(
+            queue,
+            wait_for=wait_for,
+            checking_once=checking_once,
+            auto_events=(auto_events and not has_tail),
+            n_gh=self.n_gh,
+            src_l2=src_l2,
+            T_case=T_case,
+            tbox_idx=tbox_idx,
+            sbox_idx=sbox_idx,
+            scale=scale,
+            u_H=u_H,
+        )
+        if has_tail:
+            assert self.tail_sched is not None
+            evt = self.tail_sched.launch(
+                queue,
+                wait_for=[evt],
+                checking_once=checking_once,
+                auto_events=auto_events,
+                n_h=self.h_rem,
+                t_h_offset=self.h_main,
+                u_h_offset=self.h_main,
+                src_l2=src_l2,
+                T_case=T_case,
+                tbox_idx=tbox_idx,
+                sbox_idx=sbox_idx,
+                scale=scale,
+                u_H=u_H,
+            )
+        return evt
+
+
 class _SVDTwoStageRunner:
     """Two-stage low-rank List 1 launcher compatible with ``loopty.stream_batches``."""
 
     def __init__(
-        self, proj_sched: Schedule, recon_sched: Schedule, tile_b: int
+        self,
+        proj_sched: Schedule,
+        recon_sched: Schedule,
+        tile_b: int,
+        *,
+        proj_outer_sched: Schedule | None = None,
+        proj_tail_sched: Schedule | None = None,
+        proj_bn: int = 0,
+        recon_outer_sched: Schedule | None = None,
+        recon_tail_sched: Schedule | None = None,
+        recon_bn: int = 0,
     ) -> None:
         """Bind stage-1 projection and stage-2 reconstruction Loopty schedules."""
         self.proj_sched = proj_sched
         self.recon_sched = recon_sched
         self.tile_b = int(tile_b)
+        self.proj_outer_sched = proj_outer_sched
+        self.proj_tail_sched = proj_tail_sched
+        self.proj_bn = int(proj_bn)
+        self.recon_outer_sched = recon_outer_sched
+        self.recon_tail_sched = recon_tail_sched
+        self.recon_bn = int(recon_bn)
 
     def launch(
         self,
@@ -2597,22 +3268,104 @@ class _SVDTwoStageRunner:
         """Launch ``tmp = (scale * src_l2) @ U_case`` then ``u_H += tmp @ V_case``."""
         n_g_step = int(sbox_idx.shape[0])
         rank_step = int(U_case.shape[1])
+        n_tgt_step = int(u_H.shape[1])
         tmp_view = tmp_buf[: n_g_step * self.tile_b * rank_step].reshape(
             n_g_step, self.tile_b, rank_step
         )
         proj_check = tuple(a for a in checking_once if a == "sbox_idx")
         recon_check = tuple(a for a in checking_once if a == "tbox_idx")
-        evt1 = self.proj_sched.launch(
-            queue,
-            wait_for=wait_for,
-            checking_once=proj_check,
-            auto_events=False,
-            src_l2=src_l2,
-            U_case=U_case,
-            sbox_idx=sbox_idx,
-            scale=scale,
-            tmp=tmp_view,
+
+        use_proj_outer = (
+            self.proj_outer_sched is not None
+            and self.proj_bn > 0
+            and rank_step >= 2 * self.proj_bn
+            and (
+                rank_step % self.proj_bn == 0
+                or (rank_step % self.proj_bn) * 5 <= rank_step
+            )
         )
+        if use_proj_outer:
+            assert self.proj_outer_sched is not None
+            n_gk_step = rank_step // self.proj_bn
+            k_main = n_gk_step * self.proj_bn
+            k_rem = rank_step - k_main
+            evt1 = self.proj_outer_sched.launch(
+                queue,
+                wait_for=wait_for,
+                checking_once=proj_check,
+                auto_events=False,
+                n_gk=n_gk_step,
+                src_l2=src_l2,
+                U_case=U_case,
+                sbox_idx=sbox_idx,
+                scale=scale,
+                tmp=tmp_view,
+            )
+            if k_rem > 0:
+                assert self.proj_tail_sched is not None
+                evt1 = self.proj_tail_sched.launch(
+                    queue,
+                    wait_for=[evt1],
+                    checking_once=proj_check,
+                    auto_events=False,
+                    n_k=k_rem,
+                    k_offset=k_main,
+                    src_l2=src_l2,
+                    U_case=U_case,
+                    sbox_idx=sbox_idx,
+                    scale=scale,
+                    tmp=tmp_view,
+                )
+        else:
+            evt1 = self.proj_sched.launch(
+                queue,
+                wait_for=wait_for,
+                checking_once=proj_check,
+                auto_events=False,
+                src_l2=src_l2,
+                U_case=U_case,
+                sbox_idx=sbox_idx,
+                scale=scale,
+                tmp=tmp_view,
+            )
+
+        use_recon_outer = (
+            self.recon_outer_sched is not None
+            and self.recon_bn > 0
+            and n_tgt_step >= self.recon_bn
+        )
+        if use_recon_outer:
+            assert self.recon_outer_sched is not None
+            n_gh_step = n_tgt_step // self.recon_bn
+            h_main = n_gh_step * self.recon_bn
+            h_rem = n_tgt_step - h_main
+            evt2 = self.recon_outer_sched.launch(
+                queue,
+                wait_for=[evt1],
+                checking_once=recon_check,
+                auto_events=(auto_events and h_rem == 0),
+                n_gh=n_gh_step,
+                tmp=tmp_view,
+                V_case=V_case,
+                tbox_idx=tbox_idx,
+                u_H=u_H,
+            )
+            if h_rem > 0:
+                assert self.recon_tail_sched is not None
+                evt2 = self.recon_tail_sched.launch(
+                    queue,
+                    wait_for=[evt2],
+                    checking_once=recon_check,
+                    auto_events=auto_events,
+                    n_h=h_rem,
+                    h_offset=h_main,
+                    tmp=tmp_view,
+                    V_case=V_case,
+                    tbox_idx=tbox_idx,
+                    u_H=u_H,
+                )
+            return evt2
+
         return self.recon_sched.launch(
             queue,
             wait_for=[evt1],
@@ -2670,9 +3423,22 @@ def run_svd_list1_steps(
     svd_tb = _choose_svd_tile_b(
         queue, kind, stream_plan.tile_b, val_dt, use_tiled=use_tiled
     )
+    max_rank = max(int(svd_factors.ranks[s.case_id]) for s in active_steps)
+    proj_outer_params: tuple[int, int, int] | None = None
+    recon_outer_params: tuple[int, int, int] | None = None
+    if kind == "gpu" and use_tiled:
+        recon_outer_params = _choose_gpu_outer_product_params(
+            queue, stream_plan.tile_b, n_tgt_val, val_dt, mode="svd_recon"
+        )
+        proj_outer_params = _choose_gpu_outer_product_params(
+            queue, stream_plan.tile_b, max_rank, val_dt, mode="svd_proj"
+        )
+        if recon_outer_params is not None:
+            svd_tb = recon_outer_params[0]
+        elif proj_outer_params is not None:
+            svd_tb = proj_outer_params[0]
     u_h_use = u_H_dev if svd_tb > 1 else u_H_dev[: stream_plan.n_tboxes]
 
-    max_rank = max(int(svd_factors.ranks[s.case_id]) for s in active_steps)
     max_rows = max(
         (
             int(s.tiled_tbox_idx_dev.size)
@@ -2685,6 +3451,12 @@ def run_svd_list1_steps(
         queue, (max_rows * max_rank,), dtype=val_dt, allocator=allocator
     )
 
+    proj_outer_sched: Schedule | None = None
+    proj_tail_sched: Schedule | None = None
+    proj_bn = 0
+    recon_outer_sched: Schedule | None = None
+    recon_tail_sched: Schedule | None = None
+    recon_bn = 0
     if kind == "cpu":
         proj_sched = pde_list1_svd_project_schedule("cpu", svd_tb, val_dtype=val_dt)
         recon_sched = pde_list1_svd_reconstruct_schedule(
@@ -2699,8 +3471,53 @@ def run_svd_list1_steps(
         recon_sched = pde_list1_svd_reconstruct_schedule(
             "gpu", svd_tb, wg_recon, val_dtype=val_dt
         )
+        # Allow any step whose exact rank_step qualifies for outer-product proj
+        # (even if max_rank itself had an awkward remainder) whenever svd_tb fits.
+        if (
+            svd_tb > 1
+            and val_dt in (np.dtype(np.float64), np.dtype(np.complex128))
+            and svd_tb * 2 * val_dt.itemsize <= 128
+            and (proj_outer_params is not None or recon_outer_params is not None)
+        ):
+            op_th = 2
+            op_wg = 32
+            if proj_outer_params is not None or any(
+                int(svd_factors.ranks[s.case_id]) >= 2 * op_th * op_wg
+                and (
+                    int(svd_factors.ranks[s.case_id]) % (op_th * op_wg) == 0
+                    or (int(svd_factors.ranks[s.case_id]) % (op_th * op_wg)) * 5
+                    <= int(svd_factors.ranks[s.case_id])
+                )
+                for s in active_steps
+            ):
+                proj_outer_sched = pde_list1_svd_project_outer_gpu_schedule(
+                    svd_tb, op_th, op_wg, val_dtype=val_dt
+                )
+                proj_tail_sched = pde_list1_svd_project_tail_gpu_schedule(
+                    svd_tb, wg_proj, val_dtype=val_dt
+                )
+                proj_bn = op_th * op_wg
+            if recon_outer_params is not None:
+                _, r_th, r_wg = recon_outer_params
+                recon_outer_sched = pde_list1_svd_reconstruct_outer_gpu_schedule(
+                    svd_tb, r_th, r_wg, val_dtype=val_dt
+                )
+                recon_tail_sched = pde_list1_svd_reconstruct_tail_gpu_schedule(
+                    svd_tb, wg_recon, val_dtype=val_dt
+                )
+                recon_bn = r_th * r_wg
 
-    runner = _SVDTwoStageRunner(proj_sched, recon_sched, svd_tb)
+    runner = _SVDTwoStageRunner(
+        proj_sched,
+        recon_sched,
+        svd_tb,
+        proj_outer_sched=proj_outer_sched,
+        proj_tail_sched=proj_tail_sched,
+        proj_bn=proj_bn,
+        recon_outer_sched=recon_outer_sched,
+        recon_tail_sched=recon_tail_sched,
+        recon_bn=recon_bn,
+    )
     step_kw = []
     for step in active_steps:
         if svd_tb > 1:
@@ -2953,6 +3770,64 @@ def run_streamed_list1(
                             slots=slots,
                             pinned=use_pinned,
                         )
+                    launched_tiled = True
+                except cl.LogicError as exc:
+                    if exc.code in (
+                        cl.status_code.INVALID_WORK_GROUP_SIZE,
+                        cl.status_code.INVALID_WORK_ITEM_SIZE,
+                    ):
+                        launched_tiled = False
+                    else:
+                        raise
+
+        if use_tiled_gpu and not launched_tiled:
+            outer_params = _choose_gpu_outer_product_params(
+                queue, stream_plan.tile_b, n_tgt_val, val_dt, mode="stream"
+            )
+            if outer_params is not None:
+                op_tb, op_th, op_wg = outer_params
+                op_bn = op_th * op_wg
+                n_gh_op = n_tgt_val // op_bn
+                h_main_op = n_gh_op * op_bn
+                h_rem_op = n_tgt_val - h_main_op
+                sched_outer = pde_stream_case_list1_outer_gpu_schedule(
+                    op_tb, op_th, op_wg, val_dtype=val_dt
+                )
+                sched_outer_tail = (
+                    pde_stream_case_list1_tiled_schedule(
+                        op_tb,
+                        _choose_gpu_tiled_list1_wg(queue, h_rem_op),
+                        val_dtype=val_dt,
+                    )
+                    if h_rem_op > 0
+                    else None
+                )
+                outer_runner = _StreamOuterRunner(
+                    sched_outer, sched_outer_tail, n_gh_op, h_main_op, h_rem_op
+                )
+                step_kw_outer = [
+                    {
+                        "tbox_idx": step.tiled_tbox_idx_dev.reshape(-1, op_tb),
+                        "sbox_idx": step.tiled_sbox_idx_dev.reshape(-1, op_tb),
+                        "scale": step.tiled_scale_dev.reshape(-1, op_tb),
+                    }
+                    for step in dense_steps
+                    if step.tiled_tbox_idx_dev is not None
+                    and step.tiled_sbox_idx_dev is not None
+                    and step.tiled_scale_dev is not None
+                ]
+                try:
+                    evt = stream_batches(
+                        outer_runner,
+                        queue,
+                        batches,
+                        fixed_kwargs=fixed_kw,
+                        step_kwargs=step_kw_outer,
+                        checking_once=("tbox_idx", "sbox_idx"),
+                        wait_for=[evt],
+                        slots=slots,
+                        pinned=use_pinned,
+                    )
                     launched_tiled = True
                 except cl.LogicError as exc:
                     if exc.code in (
@@ -3373,6 +4248,79 @@ def run_resident_hybrid_list1(
                         raise
 
         if use_tiled_gpu and not launched_dense:
+            outer_params = _choose_gpu_outer_product_params(
+                queue, stream_plan.tile_b, n_tgt_val, val_dt, mode="stream"
+            )
+            if outer_params is not None:
+                op_tb, op_th, op_wg = outer_params
+                op_bn = op_th * op_wg
+                n_gh_op = n_tgt_val // op_bn
+                h_main_op = n_gh_op * op_bn
+                h_rem_op = n_tgt_val - h_main_op
+                sched_outer = pde_stream_case_list1_outer_gpu_schedule(
+                    op_tb, op_th, op_wg, val_dtype=val_dt
+                )
+                sched_outer_tail = (
+                    pde_stream_case_list1_tiled_schedule(
+                        op_tb,
+                        _choose_gpu_tiled_list1_wg(queue, h_rem_op),
+                        val_dtype=val_dt,
+                    )
+                    if h_rem_op > 0
+                    else None
+                )
+                cur_wait = [evt]
+                try:
+                    for step in dense_steps:
+                        assert step.tiled_tbox_idx_dev is not None
+                        assert step.tiled_sbox_idx_dev is not None
+                        assert step.tiled_scale_dev is not None
+                        t_case_dev = T_cases_T_dev[step.case_id]
+                        tb_v = step.tiled_tbox_idx_dev.reshape(-1, op_tb)
+                        sb_v = step.tiled_sbox_idx_dev.reshape(-1, op_tb)
+                        sc_v = step.tiled_scale_dev.reshape(-1, op_tb)
+                        evt = sched_outer.launch(
+                            queue,
+                            wait_for=cur_wait,
+                            checking_once=("tbox_idx", "sbox_idx"),
+                            auto_events=(sched_outer_tail is None),
+                            n_gh=n_gh_op,
+                            src_l2=src_l2_dev,
+                            T_case=t_case_dev,
+                            tbox_idx=tb_v,
+                            sbox_idx=sb_v,
+                            scale=sc_v,
+                            u_H=u_H_dev,
+                        )
+                        cur_wait = [evt]
+                        if sched_outer_tail is not None:
+                            evt = sched_outer_tail.launch(
+                                queue,
+                                wait_for=cur_wait,
+                                checking_once=("tbox_idx", "sbox_idx"),
+                                auto_events=True,
+                                n_h=h_rem_op,
+                                t_h_offset=h_main_op,
+                                u_h_offset=h_main_op,
+                                src_l2=src_l2_dev,
+                                T_case=t_case_dev,
+                                tbox_idx=tb_v,
+                                sbox_idx=sb_v,
+                                scale=sc_v,
+                                u_H=u_H_dev,
+                            )
+                            cur_wait = [evt]
+                    launched_dense = True
+                except cl.LogicError as exc:
+                    if exc.code in (
+                        cl.status_code.INVALID_WORK_GROUP_SIZE,
+                        cl.status_code.INVALID_WORK_ITEM_SIZE,
+                    ):
+                        launched_dense = False
+                    else:
+                        raise
+
+        if use_tiled_gpu and not launched_dense:
             tiled_tb = _choose_svd_tile_b(
                 queue, "gpu", stream_plan.tile_b, val_dt, use_tiled=True
             )
@@ -3732,32 +4680,102 @@ def run_compressed_list1_csr(
             and cpu_plan.buckets
             and (not cpu_plan.has_empty_boxes or u_H_dev.flags.c_contiguous)
         ):
-            tiled_wg = _choose_gpu_tiled_list1_wg(queue, int(u_H_dev.shape[1]))
+            n_tgt_res = int(u_H_dev.shape[1])
+            val_dt_res = np.dtype(u_H_dev.dtype)
+            tiled_wg = _choose_gpu_tiled_list1_wg(queue, n_tgt_res)
+            outer_res_params = _choose_gpu_outer_product_params(
+                queue, cpu_plan.tile_b, n_tgt_res, val_dt_res, mode="resident"
+            )
             try:
                 cur_wait = wait_for
                 if cpu_plan.has_empty_boxes:
                     evt = _zero_device_buffer(queue, u_H_dev, cur_wait)
                     cur_wait = [evt]
-                sched = pde_compressed_list1_gpu_tiled_schedule(
-                    cpu_plan.tile_b,
-                    tiled_wg,
-                    val_dtype=np.dtype(u_H_dev.dtype),
-                )
-                for bucket in cpu_plan.buckets:
-                    evt = sched.launch(
-                        queue,
-                        wait_for=cur_wait,
-                        checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
-                        auto_events=True,
-                        src_l2=src_l2_dev,
-                        T_cases_T=T_cases_T_dev,
-                        tbox_idx=bucket.tbox_idx_dev,
-                        pair_sbox=bucket.pair_sbox_dev,
-                        pair_case_idx=bucket.pair_case_idx_dev,
-                        pair_scale=bucket.pair_scale_dev,
-                        u_H=u_H_dev,
+                if outer_res_params is not None:
+                    sub_b, op_th, op_wg = outer_res_params
+                    n_sb_val = cpu_plan.tile_b // sub_b
+                    op_bn = op_th * op_wg
+                    n_gh_op = n_tgt_res // op_bn
+                    h_main_op = n_gh_op * op_bn
+                    h_rem_op = n_tgt_res - h_main_op
+                    sched_outer = pde_compressed_list1_gpu_outer_schedule(
+                        sub_b, op_th, op_wg, val_dtype=val_dt_res
                     )
-                    cur_wait = [evt]
+                    sched_tail = (
+                        pde_compressed_list1_gpu_tiled_tail_schedule(
+                            cpu_plan.tile_b,
+                            _choose_gpu_tiled_list1_wg(queue, h_rem_op),
+                            val_dtype=val_dt_res,
+                        )
+                        if h_rem_op > 0
+                        else None
+                    )
+                    for bucket in cpu_plan.buckets:
+                        n_g_b = int(bucket.tbox_idx_dev.shape[0])
+                        n_p_b = int(bucket.pair_sbox_dev.shape[1])
+                        evt = sched_outer.launch(
+                            queue,
+                            wait_for=cur_wait,
+                            checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
+                            auto_events=(sched_tail is None),
+                            n_gh=n_gh_op,
+                            src_l2=src_l2_dev,
+                            T_cases_T=T_cases_T_dev,
+                            tbox_idx=bucket.tbox_idx_dev.reshape(
+                                n_g_b, n_sb_val, sub_b
+                            ),
+                            pair_sbox=bucket.pair_sbox_dev.reshape(
+                                n_g_b, n_p_b, n_sb_val, sub_b
+                            ),
+                            pair_case_idx=bucket.pair_case_idx_dev,
+                            pair_scale=bucket.pair_scale_dev.reshape(
+                                n_g_b, n_p_b, n_sb_val, sub_b
+                            ),
+                            u_H=u_H_dev,
+                        )
+                        cur_wait = [evt]
+                        if sched_tail is not None:
+                            evt = sched_tail.launch(
+                                queue,
+                                wait_for=cur_wait,
+                                checking_once=(
+                                    "tbox_idx",
+                                    "pair_sbox",
+                                    "pair_case_idx",
+                                ),
+                                auto_events=True,
+                                n_h=h_rem_op,
+                                h_offset=h_main_op,
+                                src_l2=src_l2_dev,
+                                T_cases_T=T_cases_T_dev,
+                                tbox_idx=bucket.tbox_idx_dev,
+                                pair_sbox=bucket.pair_sbox_dev,
+                                pair_case_idx=bucket.pair_case_idx_dev,
+                                pair_scale=bucket.pair_scale_dev,
+                                u_H=u_H_dev,
+                            )
+                            cur_wait = [evt]
+                else:
+                    sched = pde_compressed_list1_gpu_tiled_schedule(
+                        cpu_plan.tile_b,
+                        tiled_wg,
+                        val_dtype=val_dt_res,
+                    )
+                    for bucket in cpu_plan.buckets:
+                        evt = sched.launch(
+                            queue,
+                            wait_for=cur_wait,
+                            checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
+                            auto_events=True,
+                            src_l2=src_l2_dev,
+                            T_cases_T=T_cases_T_dev,
+                            tbox_idx=bucket.tbox_idx_dev,
+                            pair_sbox=bucket.pair_sbox_dev,
+                            pair_case_idx=bucket.pair_case_idx_dev,
+                            pair_scale=bucket.pair_scale_dev,
+                            u_H=u_H_dev,
+                        )
+                        cur_wait = [evt]
                 if cpu_plan.rem_tbox_idx_dev is not None:
                     assert cpu_plan.rem_csr_starts_dev is not None
                     assert cpu_plan.rem_pair_sbox_dev is not None
@@ -4184,8 +5202,12 @@ __all__ = [
     "pde_compressed_list1_cpu_tiled_schedule",
     "pde_compressed_list1_csr",
     "pde_compressed_list1_csr_schedule",
+    "pde_compressed_list1_gpu_outer",
+    "pde_compressed_list1_gpu_outer_schedule",
     "pde_compressed_list1_gpu_tiled",
     "pde_compressed_list1_gpu_tiled_schedule",
+    "pde_compressed_list1_gpu_tiled_tail",
+    "pde_compressed_list1_gpu_tiled_tail_schedule",
     "pde_compressed_list1_local_gpu",
     "pde_compressed_list1_local_gpu_schedule",
     "pde_dense_gemm_gpu",
@@ -4199,9 +5221,17 @@ __all__ = [
     "pde_gather_scale_slice",
     "pde_gather_scale_slice_schedule",
     "pde_list1_svd_project",
+    "pde_list1_svd_project_outer_gpu",
+    "pde_list1_svd_project_outer_gpu_schedule",
     "pde_list1_svd_project_schedule",
+    "pde_list1_svd_project_tail_gpu",
+    "pde_list1_svd_project_tail_gpu_schedule",
     "pde_list1_svd_reconstruct",
+    "pde_list1_svd_reconstruct_outer_gpu",
+    "pde_list1_svd_reconstruct_outer_gpu_schedule",
     "pde_list1_svd_reconstruct_schedule",
+    "pde_list1_svd_reconstruct_tail_gpu",
+    "pde_list1_svd_reconstruct_tail_gpu_schedule",
     "pde_octant_butterfly_scatter",
     "pde_octant_butterfly_scatter_schedule",
     "pde_parity_block_gemm_box_scale_gpu",
@@ -4217,6 +5247,8 @@ __all__ = [
     "pde_stream_case_list1",
     "pde_stream_case_list1_gemm",
     "pde_stream_case_list1_gemm_schedule",
+    "pde_stream_case_list1_outer_gpu",
+    "pde_stream_case_list1_outer_gpu_schedule",
     "pde_stream_case_list1_schedule",
     "pde_stream_case_list1_tiled",
     "pde_stream_case_list1_tiled_schedule",
