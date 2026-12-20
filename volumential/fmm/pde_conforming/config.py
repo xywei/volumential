@@ -58,6 +58,14 @@ class PDEConformingConfig:
         case-by-case via double-buffered async H2D transfers
         (``loopty.stream_batches``) instead of residing in device VRAM
         (default ``128 * 1024 * 1024``, i.e. 128 MiB).
+    :arg list1_svd_tol: Relative singular-value truncation tolerance for
+        adaptive orbit-level low-rank SVD compression of 3D List 1 interaction
+        matrices (auto-enabled for 3D ``q >= 8``). Set to ``None`` to keep all
+        List 1 cases dense (default ``1e-12``).
+    :arg list1_svd_rank_ratio: Maximum factor-size ratio
+        ``r_c * (n_src + n_tgt) / (n_src * n_tgt)`` below which a non-self
+        3D List 1 case is stored and evaluated in low-rank factored form
+        ``U_c @ V_c`` instead of dense form (default ``0.65``).
     """
 
     enabled: bool = True
@@ -69,6 +77,8 @@ class PDEConformingConfig:
     transform: str = "auto"
     verify_reuse_encoded_src: bool = True
     list1_stream_threshold_bytes: int = 128 * 1024 * 1024
+    list1_svd_tol: float | None = 1e-12
+    list1_svd_rank_ratio: float = 0.65
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -102,6 +112,33 @@ class PDEConformingConfig:
             raise ValueError(
                 "list1_stream_threshold_bytes must be non-negative, "
                 f"got {self.list1_stream_threshold_bytes!r}"
+            )
+        if self.list1_svd_tol is not None:
+            if isinstance(self.list1_svd_tol, (bool, np.bool_)) or not isinstance(
+                self.list1_svd_tol, (int, float, np.integer, np.floating)
+            ):
+                raise TypeError(
+                    "list1_svd_tol must be a float in (0, 1) or None, "
+                    f"got {type(self.list1_svd_tol).__name__}"
+                )
+            tol_val = float(self.list1_svd_tol)
+            if not math.isfinite(tol_val) or tol_val <= 0.0 or tol_val >= 1.0:
+                raise ValueError(
+                    "list1_svd_tol must be finite and in (0, 1), "
+                    f"got {self.list1_svd_tol!r}"
+                )
+        if isinstance(self.list1_svd_rank_ratio, (bool, np.bool_)) or not isinstance(
+            self.list1_svd_rank_ratio, (int, float, np.integer, np.floating)
+        ):
+            raise TypeError(
+                "list1_svd_rank_ratio must be a float in (0, 1], "
+                f"got {type(self.list1_svd_rank_ratio).__name__}"
+            )
+        ratio_val = float(self.list1_svd_rank_ratio)
+        if not math.isfinite(ratio_val) or ratio_val <= 0.0 or ratio_val > 1.0:
+            raise ValueError(
+                "list1_svd_rank_ratio must be finite and in (0, 1], "
+                f"got {self.list1_svd_rank_ratio!r}"
             )
 
 

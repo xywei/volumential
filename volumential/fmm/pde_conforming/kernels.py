@@ -31,6 +31,10 @@ with statically checked CPU and GPU OpenCL schedules:
 - ``pde_stream_case_list1`` and ``pde_stream_case_list1_tiled``: single-case
   List 1 accumulation kernels driven by ``loopty.stream_batches`` for
   double-buffered host-streamed high-order 3D tables without device VRAM blowup.
+- ``pde_list1_svd_project`` and ``pde_list1_svd_reconstruct``: two-stage
+  register-tiled coalesced low-rank SVD List 1 kernels
+  (``tmp = (scale * src_l2) @ U_c`` followed by ``u_H += tmp @ V_c``) for
+  adaptive orbit-level low-rank compression in both resident and streamed modes.
 - ``pde_compressed_list1_add_disp``: rank-1 2D Laplace displacement sum.
 - ``pde_direct_add_l2p`` and ``pde_gather_scale_slice``: zero-copy strided
   local-expansion prefix accumulation and tail gathering.
@@ -38,7 +42,7 @@ with statically checked CPU and GPU OpenCL schedules:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -133,12 +137,13 @@ T_val = DType("T_val", default=Real, kind="inexact")
     n_k_pad,
     n_n_pad,
     n_t_tgt,
+    n_rank,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
     "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b k_max "
     "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad "
-    "n_slots n_lanes reg_m wg_m n_m_pad n_k_pad n_n_pad n_t_tgt"
+    "n_slots n_lanes reg_m wg_m n_m_pad n_k_pad n_n_pad n_t_tgt n_rank"
 )
 
 
@@ -800,6 +805,53 @@ def pde_dense_gemm_gpu(
 
 
 @kernel
+def pde_list1_svd_project(
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
+    U_case: Arr[Fin[n_src], Fin[n_rank], T_val],
+    sbox_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_g], Fin[tile_b], T_val],
+    tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
+    *,
+    tile_b: Const[int] = 8,
+):
+    """Register-tiled coalesced SVD stage-1 projection ``tmp = (scale * src_l2) @ U_case``."""
+    for g in sbox_idx.dom:
+        for k in U_case.dom[0]:
+            y = scratch(sbox_idx.dom[g], dtype=T_val)
+            for bi0 in sbox_idx.dom[g]:
+                y[bi0] = 0.0
+            for m in src_l2.dom[0]:
+                u_val = U_case[m, k]
+                for bi in sbox_idx.dom[g]:
+                    y[bi] += src_l2[sbox_idx[g, bi], m] * u_val
+            for bi_out in sbox_idx.dom[g]:
+                tmp[g, bi_out, k] = scale[g, bi_out] * y[bi_out]
+
+
+@kernel
+def pde_list1_svd_reconstruct(
+    tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
+    V_case: Arr[Fin[n_rank], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
+    u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+    *,
+    tile_b: Const[int] = 8,
+):
+    """Register-tiled coalesced SVD stage-2 accumulation ``u_H[tbox] += tmp @ V_case``."""
+    for g in tbox_idx.dom:
+        for h in u_H.dom[0]:
+            y = scratch(tbox_idx.dom[g], dtype=T_val)
+            for bi0 in tbox_idx.dom[g]:
+                y[bi0] = 0.0
+            for k in V_case.dom:
+                v_val = V_case[k, h]
+                for bi in tbox_idx.dom[g]:
+                    y[bi] += tmp[g, bi, k] * v_val
+            for bi_out in tbox_idx.dom[g]:
+                u_H[tbox_idx[g, bi_out], h] += y[bi_out]
+
+
+@kernel
 def pde_compressed_list1_add_disp(
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
     box_disp_mass: Arr[Fin[n_active_boxes], T_val],
@@ -1290,6 +1342,88 @@ def pde_dense_gemm_gpu_schedule(
     )
 
 
+@lru_cache(maxsize=64)
+def pde_list1_svd_project_schedule(
+    transform_kind: str = "gpu",
+    tile_b: int = 8,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked CPU/GPU register-unrolled schedule for ``pde_list1_svd_project``."""
+    tb = int(tile_b)
+    if tb < 1:
+        raise ValueError(f"tile_b must be >= 1, got {tile_b!r}")
+    spec_kwargs: dict[str, Any] = {"tile_b": tb}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_list1_svd_project.specialize(**spec_kwargs)
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .set_memory(k.y, "private")
+            .on_groups(k.g)
+            .unroll(k.bi0)
+            .unroll(k.bi)
+            .unroll(k.bi_out)
+        )
+    wg = int(wg_size)
+    if wg < 1:
+        raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.y, "private")
+        .split(k.k, wg)
+        .on_groups(k.g, axis=0)
+        .on_groups(k.k.outer, axis=1)
+        .on_items(k.k.inner, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.bi)
+        .unroll(k.bi_out)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_list1_svd_reconstruct_schedule(
+    transform_kind: str = "gpu",
+    tile_b: int = 8,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked CPU/GPU register-unrolled schedule for ``pde_list1_svd_reconstruct``."""
+    tb = int(tile_b)
+    if tb < 1:
+        raise ValueError(f"tile_b must be >= 1, got {tile_b!r}")
+    spec_kwargs: dict[str, Any] = {"tile_b": tb}
+    if val_dtype is not None:
+        spec_kwargs["T_val"] = np.dtype(val_dtype)
+    k = pde_list1_svd_reconstruct.specialize(**spec_kwargs)
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .set_memory(k.y, "private")
+            .on_groups(k.g)
+            .unroll(k.bi0)
+            .unroll(k.bi)
+            .unroll(k.bi_out)
+        )
+    wg = int(wg_size)
+    if wg < 1:
+        raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.y, "private")
+        .split(k.h, wg)
+        .on_groups(k.g, axis=0)
+        .on_groups(k.h.outer, axis=1)
+        .on_items(k.h.inner, axis=0)
+        .unroll(k.bi0)
+        .unroll(k.bi)
+        .unroll(k.bi_out)
+    )
+
+
 @lru_cache(maxsize=32)
 def pde_compressed_list1_add_disp_schedule(
     transform_kind: str = "auto", wg_size: int = 1
@@ -1406,6 +1540,52 @@ class PDEList1StreamPlan:
     _tbox_buf: cla.Array | None = None
     _sbox_buf: cla.Array | None = None
     _scale_buf: cla.Array | None = None
+
+
+@dataclass(frozen=True)
+class PDEList1SVDFactors:
+    """Low-rank SVD factors ``T_case ≈ U_c @ V_c`` for compressed List 1 cases.
+
+    Stores per-case factors ``U_c (n_src, r_c)`` and ``V_c (r_c, n_tgt)`` on
+    host (for ``loopty.stream_batches``) or on device (for resident execution),
+    along with per-case ranks and dense-vs-factored accounting metadata.
+    """
+
+    ranks: dict[int, int]
+    factors_host: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+    factors_dev: dict[int, tuple[cla.Array, cla.Array]] | None = None
+    dense_case_ids: frozenset[int] = frozenset()
+    n_src: int = 0
+    n_tgt: int = 0
+    total_dense_bytes: int = 0
+    total_effective_bytes: int = 0
+
+
+def _choose_svd_tile_b(
+    queue: cl.CommandQueue,
+    transform_kind: str,
+    plan_tile_b: int,
+    dtype: np.dtype[Any],
+    *,
+    use_tiled: bool,
+) -> int:
+    """Choose a zero-spill register tile width dividing *plan_tile_b* for SVD kernels."""
+    if not use_tiled or int(plan_tile_b) <= 1:
+        return 1
+    tb_plan = int(plan_tile_b)
+    if transform_kind == "cpu":
+        candidates: tuple[int, ...] = (4, 2, 1)
+    else:
+        max_wg = int(getattr(queue.device, "max_work_group_size", 64))
+        is_complex = np.dtype(dtype).kind == "c"
+        if is_complex:
+            candidates = (8, 4, 2, 1) if max_wg >= 512 else (4, 2, 1)
+        else:
+            candidates = (16, 12, 8, 4, 2, 1) if max_wg >= 512 else (8, 4, 2, 1)
+    for cand in candidates:
+        if tb_plan % cand == 0:
+            return cand
+    return 1
 
 
 def _choose_gpu_gemm_list1_params(
@@ -2325,13 +2505,221 @@ def _zero_device_buffer(
     return sched.launch(queue, wait_for=deps, auto_events=True, out=arr)
 
 
+class _SVDTwoStageRunner:
+    """Two-stage low-rank List 1 launcher compatible with ``loopty.stream_batches``."""
+
+    def __init__(
+        self, proj_sched: Schedule, recon_sched: Schedule, tile_b: int
+    ) -> None:
+        """Bind stage-1 projection and stage-2 reconstruction Loopty schedules."""
+        self.proj_sched = proj_sched
+        self.recon_sched = recon_sched
+        self.tile_b = int(tile_b)
+
+    def launch(
+        self,
+        queue: cl.CommandQueue,
+        *,
+        wait_for: Sequence[cl.Event] | None = None,
+        checking_once: Sequence[str] = (),
+        auto_events: bool = True,
+        src_l2: cla.Array,
+        U_case: cla.Array,
+        V_case: cla.Array,
+        sbox_idx: cla.Array,
+        scale: cla.Array,
+        tbox_idx: cla.Array,
+        u_H: cla.Array,
+        tmp_buf: cla.Array,
+    ) -> cl.Event:
+        """Launch ``tmp = (scale * src_l2) @ U_case`` then ``u_H += tmp @ V_case``."""
+        n_g_step = int(sbox_idx.shape[0])
+        rank_step = int(U_case.shape[1])
+        tmp_view = tmp_buf[: n_g_step * self.tile_b * rank_step].reshape(
+            n_g_step, self.tile_b, rank_step
+        )
+        proj_check = tuple(a for a in checking_once if a == "sbox_idx")
+        recon_check = tuple(a for a in checking_once if a == "tbox_idx")
+        evt1 = self.proj_sched.launch(
+            queue,
+            wait_for=wait_for,
+            checking_once=proj_check,
+            auto_events=False,
+            src_l2=src_l2,
+            U_case=U_case,
+            sbox_idx=sbox_idx,
+            scale=scale,
+            tmp=tmp_view,
+        )
+        return self.recon_sched.launch(
+            queue,
+            wait_for=[evt1],
+            checking_once=recon_check,
+            auto_events=auto_events,
+            tmp=tmp_view,
+            V_case=V_case,
+            tbox_idx=tbox_idx,
+            u_H=u_H,
+        )
+
+
+def run_svd_list1_steps(
+    queue: cl.CommandQueue,
+    src_l2_dev: cla.Array,
+    svd_factors: PDEList1SVDFactors,
+    stream_plan: PDEList1StreamPlan,
+    steps: Sequence[PDEList1StreamStep],
+    u_H_dev: cla.Array,
+    *,
+    transform: str = "auto",
+    slots: int = 2,
+    allocator: Any = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Accumulate low-rank SVD List 1 *steps* into ``u_H_dev`` (resident or streamed).
+
+    Uses a single reusable device buffer ``tmp_buf`` sized to the maximum
+    single-step ``(n_rows * r_c)`` across *steps*, executing the two coalesced
+    register-unrolled kernels ``pde_list1_svd_project`` and
+    ``pde_list1_svd_reconstruct``.  When ``svd_factors.factors_dev`` is
+    populated, launches directly on resident device factors with zero H2D
+    traffic; otherwise streams ``(U_c, V_c)`` host pairs via
+    ``loopty.stream_batches``.
+    """
+    active_steps = tuple(
+        step for step in steps if int(svd_factors.ranks.get(step.case_id, 0)) > 0
+    )
+    if not active_steps or u_H_dev.size == 0:
+        deps = collect_events(wait_for, src_l2_dev, u_H_dev)
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
+        u_H_dev.add_event(evt)
+        return evt
+
+    val_dt = np.dtype(u_H_dev.dtype)
+    n_tgt_val = int(u_H_dev.shape[1])
+    kind, _wg = resolve_transform_kind(queue, transform)
+    use_pinned = bool(queue.device.type & cl.device_type.GPU)
+
+    use_tiled = (
+        stream_plan.tile_b > 1
+        and all(step.tiled_tbox_idx_dev is not None for step in active_steps)
+        and int(u_H_dev.shape[0]) >= stream_plan.n_tboxes + stream_plan.pad_rows
+    )
+    svd_tb = _choose_svd_tile_b(
+        queue, kind, stream_plan.tile_b, val_dt, use_tiled=use_tiled
+    )
+    u_h_use = u_H_dev if svd_tb > 1 else u_H_dev[: stream_plan.n_tboxes]
+
+    max_rank = max(int(svd_factors.ranks[s.case_id]) for s in active_steps)
+    max_rows = max(
+        (
+            int(s.tiled_tbox_idx_dev.size)
+            if (svd_tb > 1 and s.tiled_tbox_idx_dev is not None)
+            else int(s.n_pairs)
+        )
+        for s in active_steps
+    )
+    tmp_buf = cla.empty(
+        queue, (max_rows * max_rank,), dtype=val_dt, allocator=allocator
+    )
+
+    if kind == "cpu":
+        proj_sched = pde_list1_svd_project_schedule("cpu", svd_tb, val_dtype=val_dt)
+        recon_sched = pde_list1_svd_reconstruct_schedule(
+            "cpu", svd_tb, val_dtype=val_dt
+        )
+    else:
+        wg_proj = _choose_gpu_tiled_list1_wg(queue, max_rank)
+        wg_recon = _choose_gpu_tiled_list1_wg(queue, n_tgt_val)
+        proj_sched = pde_list1_svd_project_schedule(
+            "gpu", svd_tb, wg_proj, val_dtype=val_dt
+        )
+        recon_sched = pde_list1_svd_reconstruct_schedule(
+            "gpu", svd_tb, wg_recon, val_dtype=val_dt
+        )
+
+    runner = _SVDTwoStageRunner(proj_sched, recon_sched, svd_tb)
+    step_kw = []
+    for step in active_steps:
+        if svd_tb > 1:
+            assert step.tiled_tbox_idx_dev is not None
+            assert step.tiled_sbox_idx_dev is not None
+            assert step.tiled_scale_dev is not None
+            step_kw.append(
+                {
+                    "tbox_idx": step.tiled_tbox_idx_dev.reshape(-1, svd_tb),
+                    "sbox_idx": step.tiled_sbox_idx_dev.reshape(-1, svd_tb),
+                    "scale": step.tiled_scale_dev.reshape(-1, svd_tb),
+                }
+            )
+        else:
+            step_kw.append(
+                {
+                    "tbox_idx": step.tbox_idx_dev.reshape(step.n_pairs, 1),
+                    "sbox_idx": step.sbox_idx_dev.reshape(step.n_pairs, 1),
+                    "scale": step.scale_dev.reshape(step.n_pairs, 1),
+                }
+            )
+
+    if svd_factors.factors_dev is not None:
+        cur_wait: Sequence[cl.Event] | None = wait_for
+        evt: cl.Event | None = None
+        last_idx = len(active_steps) - 1
+        for i, (step, skw) in enumerate(zip(active_steps, step_kw, strict=True)):
+            u_dev, v_dev = svd_factors.factors_dev[step.case_id]
+            evt = runner.launch(
+                queue,
+                wait_for=cur_wait,
+                checking_once=("sbox_idx", "tbox_idx"),
+                auto_events=(i == last_idx),
+                src_l2=src_l2_dev,
+                U_case=u_dev,
+                V_case=v_dev,
+                u_H=u_h_use,
+                tmp_buf=tmp_buf,
+                **skw,
+            )
+            cur_wait = [evt]
+        assert evt is not None
+    else:
+        assert svd_factors.factors_host is not None
+        batches = [
+            {
+                "U_case": svd_factors.factors_host[step.case_id][0],
+                "V_case": svd_factors.factors_host[step.case_id][1],
+            }
+            for step in active_steps
+        ]
+        evt = stream_batches(
+            runner,
+            queue,
+            batches,
+            fixed_kwargs={
+                "src_l2": src_l2_dev,
+                "u_H": u_h_use,
+                "tmp_buf": tmp_buf,
+            },
+            step_kwargs=step_kw,
+            checking_once=("sbox_idx", "tbox_idx"),
+            wait_for=wait_for,
+            slots=slots,
+            pinned=use_pinned,
+        )
+
+    tmp_buf.add_event(evt)
+    u_H_dev.add_event(evt)
+    del tmp_buf
+    return evt
+
+
 def run_streamed_list1(
     queue: cl.CommandQueue,
     src_l2_dev: cla.Array,
-    T_cases_T_host: np.ndarray,
+    T_cases_T_host: np.ndarray | Mapping[int, np.ndarray] | None,
     stream_plan: PDEList1StreamPlan,
     u_H_dev: cla.Array,
     *,
+    svd_factors: PDEList1SVDFactors | None = None,
     box_disp_mass_dev: cla.Array | None = None,
     csr_starts_dev: cla.Array | None = None,
     pair_sbox_dev: cla.Array | None = None,
@@ -2339,16 +2727,20 @@ def run_streamed_list1(
     transform: str = "auto",
     slots: int = 2,
     force_gemm: bool = False,
+    allocator: Any = None,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Execute double-buffered host-streamed compressed List 1 via ``loopty.stream_batches``.
 
-    Zeroes ``u_H_dev`` first, then streams each active case matrix
-    ``T_cases_T_host[c]`` across conflict-free ``Distinct`` rounds using
-    ``slots`` reusable ping-pong device buffers without uploading the full
-    ``T_cases_T`` tensor to device VRAM.  On GPUs with large 3D harmonic bases
-    (or when *force_gemm* is ``True``), dispatches to the 2D ``__local``
-    K-tiled register-blocked ``pde_stream_case_list1_gemm`` kernel.
+    Zeroes ``u_H_dev`` first, then streams each active dense case matrix
+    ``T_cases_T_host[c]`` and any low-rank SVD factor pairs ``(U_c, V_c)``
+    across conflict-free ``Distinct`` rounds using ``slots`` reusable
+    ping-pong device buffers without uploading the full ``T_cases_T`` tensor
+    to device VRAM.  On GPUs with large 3D harmonic bases (or when *force_gemm*
+    is ``True``), dispatches dense cases to the 2D ``__local`` K-tiled
+    register-blocked ``pde_stream_case_list1_gemm`` kernel and low-rank cases
+    to the two-stage ``pde_list1_svd_project`` / ``pde_list1_svd_reconstruct``
+    kernels.
     """
     if u_H_dev.size == 0:
         deps = collect_events(
@@ -2365,117 +2757,176 @@ def run_streamed_list1(
     if not stream_plan.steps:
         return evt
 
+    svd_ranks = svd_factors.ranks if svd_factors is not None else {}
+    dense_steps = tuple(
+        step for step in stream_plan.steps if step.case_id not in svd_ranks
+    )
+    svd_steps = tuple(
+        step for step in stream_plan.steps if step.case_id in svd_ranks
+    )
+
     val_dt = np.dtype(u_H_dev.dtype)
     n_src_val = int(src_l2_dev.shape[1])
     n_tgt_val = int(u_H_dev.shape[1])
     kind, wg = resolve_transform_kind(queue, transform)
     use_pinned = bool(queue.device.type & cl.device_type.GPU)
-    batches = [{"T_case": T_cases_T_host[step.case_id]} for step in stream_plan.steps]
-    fixed_kw = {"src_l2": src_l2_dev, "u_H": u_H_dev}
 
-    use_tiled_gpu = (
-        kind == "gpu"
-        and stream_plan.tile_b > 1
-        and all(step.tiled_tbox_idx_dev is not None for step in stream_plan.steps)
-        and int(u_H_dev.shape[0]) >= stream_plan.n_tboxes + stream_plan.pad_rows
-    )
+    if dense_steps:
+        assert T_cases_T_host is not None
+        batches = [
+            {"T_case": T_cases_T_host[step.case_id]} for step in dense_steps
+        ]
+        fixed_kw = {"src_l2": src_l2_dev, "u_H": u_H_dev}
 
-    launched_tiled = False
-    if use_tiled_gpu:
-        gemm_params = _choose_gpu_gemm_list1_params(
-            queue,
-            n_src_val,
-            n_tgt_val,
-            val_dt,
-            allow_small_gpu=bool(force_gemm),
+        use_tiled_gpu = (
+            kind == "gpu"
+            and stream_plan.tile_b > 1
+            and all(step.tiled_tbox_idx_dev is not None for step in dense_steps)
+            and int(u_H_dev.shape[0]) >= stream_plan.n_tboxes + stream_plan.pad_rows
         )
-        if (
-            gemm_params is not None
-            and stream_plan.tile_b == gemm_params[0] * gemm_params[1]
-        ):
-            rm, wm, rn, wn, bk = gemm_params
-            bn = rn * wn
-            n_gh_val = n_tgt_val // bn
-            n_gk_val = n_src_val // bk
-            n_krem_val = n_src_val % bk
-            sched_gemm = pde_stream_case_list1_gemm_schedule(
-                rm, wm, rn, wn, bk, val_dtype=val_dt
+
+        launched_tiled = False
+        if use_tiled_gpu:
+            gemm_params = _choose_gpu_gemm_list1_params(
+                queue,
+                n_src_val,
+                n_tgt_val,
+                val_dt,
+                allow_small_gpu=bool(force_gemm),
             )
-            step_kw_gemm = []
-            for step in stream_plan.steps:
-                assert step.tiled_tbox_idx_dev is not None
-                assert step.tiled_sbox_idx_dev is not None
-                assert step.tiled_scale_dev is not None
-                n_g_s = int(step.tiled_tbox_idx_dev.shape[0])
-                step_kw_gemm.append(
-                    {
-                        "n_gh": n_gh_val,
-                        "n_gk": n_gk_val,
-                        "n_krem": n_krem_val,
-                        "tbox_idx": step.tiled_tbox_idx_dev.reshape(n_g_s, rm, wm),
-                        "sbox_idx": step.tiled_sbox_idx_dev.reshape(n_g_s, rm, wm),
-                        "scale": step.tiled_scale_dev.reshape(n_g_s, rm, wm),
-                    }
+            if (
+                gemm_params is not None
+                and stream_plan.tile_b == gemm_params[0] * gemm_params[1]
+            ):
+                rm, wm, rn, wn, bk = gemm_params
+                bn = rn * wn
+                n_gh_val = n_tgt_val // bn
+                n_gk_val = n_src_val // bk
+                n_krem_val = n_src_val % bk
+                sched_gemm = pde_stream_case_list1_gemm_schedule(
+                    rm, wm, rn, wn, bk, val_dtype=val_dt
                 )
-            try:
-                if n_gh_val > 0:
-                    evt = stream_batches(
-                        sched_gemm,
-                        queue,
-                        batches,
-                        fixed_kwargs=fixed_kw,
-                        step_kwargs=step_kw_gemm,
-                        checking_once=("tbox_idx", "sbox_idx"),
-                        wait_for=[evt],
-                        slots=slots,
-                        pinned=use_pinned,
-                    )
-                h_main = n_gh_val * bn
-                n_hrem = n_tgt_val - h_main
-                if n_hrem > 0:
-                    tail_tb = 8 if stream_plan.tile_b % 8 == 0 else stream_plan.tile_b
-                    tail_wg = _choose_gpu_tiled_list1_wg(queue, n_hrem)
-                    sched_tail = pde_stream_case_list1_tiled_schedule(
-                        tail_tb, tail_wg, val_dtype=val_dt
-                    )
-                    batches_tail = [
+                step_kw_gemm = []
+                for step in dense_steps:
+                    assert step.tiled_tbox_idx_dev is not None
+                    assert step.tiled_sbox_idx_dev is not None
+                    assert step.tiled_scale_dev is not None
+                    n_g_s = int(step.tiled_tbox_idx_dev.shape[0])
+                    step_kw_gemm.append(
                         {
-                            "T_case": np.ascontiguousarray(
-                                T_cases_T_host[step.case_id, :, h_main:]
-                            )
+                            "n_gh": n_gh_val,
+                            "n_gk": n_gk_val,
+                            "n_krem": n_krem_val,
+                            "tbox_idx": step.tiled_tbox_idx_dev.reshape(n_g_s, rm, wm),
+                            "sbox_idx": step.tiled_sbox_idx_dev.reshape(n_g_s, rm, wm),
+                            "scale": step.tiled_scale_dev.reshape(n_g_s, rm, wm),
                         }
-                        for step in stream_plan.steps
-                    ]
-                    step_kw_tail = []
-                    for step in stream_plan.steps:
-                        assert step.tiled_tbox_idx_dev is not None
-                        assert step.tiled_sbox_idx_dev is not None
-                        assert step.tiled_scale_dev is not None
-                        step_kw_tail.append(
-                            {
-                                "n_h": n_hrem,
-                                "t_h_offset": 0,
-                                "u_h_offset": h_main,
-                                "tbox_idx": step.tiled_tbox_idx_dev.reshape(
-                                    -1, tail_tb
-                                ),
-                                "sbox_idx": step.tiled_sbox_idx_dev.reshape(
-                                    -1, tail_tb
-                                ),
-                                "scale": step.tiled_scale_dev.reshape(-1, tail_tb),
-                            }
-                        )
-                    evt = stream_batches(
-                        sched_tail,
-                        queue,
-                        batches_tail,
-                        fixed_kwargs=fixed_kw,
-                        step_kwargs=step_kw_tail,
-                        checking_once=("tbox_idx", "sbox_idx"),
-                        wait_for=[evt],
-                        slots=slots,
-                        pinned=use_pinned,
                     )
+                try:
+                    if n_gh_val > 0:
+                        evt = stream_batches(
+                            sched_gemm,
+                            queue,
+                            batches,
+                            fixed_kwargs=fixed_kw,
+                            step_kwargs=step_kw_gemm,
+                            checking_once=("tbox_idx", "sbox_idx"),
+                            wait_for=[evt],
+                            slots=slots,
+                            pinned=use_pinned,
+                        )
+                    h_main = n_gh_val * bn
+                    n_hrem = n_tgt_val - h_main
+                    if n_hrem > 0:
+                        tail_tb = (
+                            8 if stream_plan.tile_b % 8 == 0 else stream_plan.tile_b
+                        )
+                        tail_wg = _choose_gpu_tiled_list1_wg(queue, n_hrem)
+                        sched_tail = pde_stream_case_list1_tiled_schedule(
+                            tail_tb, tail_wg, val_dtype=val_dt
+                        )
+                        batches_tail = [
+                            {
+                                "T_case": np.ascontiguousarray(
+                                    T_cases_T_host[step.case_id][:, h_main:]
+                                )
+                            }
+                            for step in dense_steps
+                        ]
+                        step_kw_tail = []
+                        for step in dense_steps:
+                            assert step.tiled_tbox_idx_dev is not None
+                            assert step.tiled_sbox_idx_dev is not None
+                            assert step.tiled_scale_dev is not None
+                            step_kw_tail.append(
+                                {
+                                    "n_h": n_hrem,
+                                    "t_h_offset": 0,
+                                    "u_h_offset": h_main,
+                                    "tbox_idx": step.tiled_tbox_idx_dev.reshape(
+                                        -1, tail_tb
+                                    ),
+                                    "sbox_idx": step.tiled_sbox_idx_dev.reshape(
+                                        -1, tail_tb
+                                    ),
+                                    "scale": step.tiled_scale_dev.reshape(-1, tail_tb),
+                                }
+                            )
+                        evt = stream_batches(
+                            sched_tail,
+                            queue,
+                            batches_tail,
+                            fixed_kwargs=fixed_kw,
+                            step_kwargs=step_kw_tail,
+                            checking_once=("tbox_idx", "sbox_idx"),
+                            wait_for=[evt],
+                            slots=slots,
+                            pinned=use_pinned,
+                        )
+                    launched_tiled = True
+                except cl.LogicError as exc:
+                    if exc.code in (
+                        cl.status_code.INVALID_WORK_GROUP_SIZE,
+                        cl.status_code.INVALID_WORK_ITEM_SIZE,
+                    ):
+                        launched_tiled = False
+                    else:
+                        raise
+
+        if use_tiled_gpu and not launched_tiled:
+            tiled_tb = _choose_svd_tile_b(
+                queue, "gpu", stream_plan.tile_b, val_dt, use_tiled=True
+            )
+            tiled_wg = _choose_gpu_tiled_list1_wg(queue, n_tgt_val)
+            sched_tiled = pde_stream_case_list1_tiled_schedule(
+                tiled_tb, tiled_wg, val_dtype=val_dt
+            )
+            step_kw_tiled = [
+                {
+                    "n_h": n_tgt_val,
+                    "t_h_offset": 0,
+                    "u_h_offset": 0,
+                    "tbox_idx": step.tiled_tbox_idx_dev.reshape(-1, tiled_tb),
+                    "sbox_idx": step.tiled_sbox_idx_dev.reshape(-1, tiled_tb),
+                    "scale": step.tiled_scale_dev.reshape(-1, tiled_tb),
+                }
+                for step in dense_steps
+                if step.tiled_tbox_idx_dev is not None
+                and step.tiled_sbox_idx_dev is not None
+                and step.tiled_scale_dev is not None
+            ]
+            try:
+                evt = stream_batches(
+                    sched_tiled,
+                    queue,
+                    batches,
+                    fixed_kwargs=fixed_kw,
+                    step_kwargs=step_kw_tiled,
+                    checking_once=("tbox_idx", "sbox_idx"),
+                    wait_for=[evt],
+                    slots=slots,
+                    pinned=use_pinned,
+                )
                 launched_tiled = True
             except cl.LogicError as exc:
                 if exc.code in (
@@ -2486,75 +2937,53 @@ def run_streamed_list1(
                 else:
                     raise
 
-    if use_tiled_gpu and not launched_tiled:
-        tiled_wg = _choose_gpu_tiled_list1_wg(queue, n_tgt_val)
-        sched_tiled = pde_stream_case_list1_tiled_schedule(
-            stream_plan.tile_b, tiled_wg, val_dtype=val_dt
-        )
-        step_kw_tiled = [
-            {
-                "n_h": n_tgt_val,
-                "t_h_offset": 0,
-                "u_h_offset": 0,
-                "tbox_idx": step.tiled_tbox_idx_dev,
-                "sbox_idx": step.tiled_sbox_idx_dev,
-                "scale": step.tiled_scale_dev,
-            }
-            for step in stream_plan.steps
-        ]
-        try:
+        if not launched_tiled:
+            u_h_flat = u_H_dev[: stream_plan.n_tboxes]
+            fixed_flat = {"src_l2": src_l2_dev, "u_H": u_h_flat}
+            if kind == "cpu":
+                sched_flat = specialize_schedule(
+                    pde_stream_case_list1_schedule("cpu"), ("T_val", val_dt)
+                )
+            else:
+                max_b = max(step.n_pairs for step in dense_steps)
+                in_wg, out_wg = choose_gpu_2d_wg(queue, wg, n_tgt_val, max_b)
+                sched_flat = specialize_schedule(
+                    pde_stream_case_list1_schedule("gpu", in_wg, out_wg),
+                    ("T_val", val_dt),
+                )
+            step_kw_flat = [
+                {
+                    "tbox_idx": step.tbox_idx_dev,
+                    "sbox_idx": step.sbox_idx_dev,
+                    "scale": step.scale_dev,
+                }
+                for step in dense_steps
+            ]
             evt = stream_batches(
-                sched_tiled,
+                sched_flat,
                 queue,
                 batches,
-                fixed_kwargs=fixed_kw,
-                step_kwargs=step_kw_tiled,
+                fixed_kwargs=fixed_flat,
+                step_kwargs=step_kw_flat,
                 checking_once=("tbox_idx", "sbox_idx"),
                 wait_for=[evt],
                 slots=slots,
                 pinned=use_pinned,
             )
-            launched_tiled = True
-        except cl.LogicError as exc:
-            if exc.code in (
-                cl.status_code.INVALID_WORK_GROUP_SIZE,
-                cl.status_code.INVALID_WORK_ITEM_SIZE,
-            ):
-                launched_tiled = False
-            else:
-                raise
 
-    if not launched_tiled:
-        u_h_flat = u_H_dev[: stream_plan.n_tboxes]
-        fixed_flat = {"src_l2": src_l2_dev, "u_H": u_h_flat}
-        if kind == "cpu":
-            sched_flat = specialize_schedule(
-                pde_stream_case_list1_schedule("cpu"), ("T_val", val_dt)
-            )
-        else:
-            max_b = max(step.n_pairs for step in stream_plan.steps)
-            in_wg, out_wg = choose_gpu_2d_wg(queue, wg, n_tgt_val, max_b)
-            sched_flat = specialize_schedule(
-                pde_stream_case_list1_schedule("gpu", in_wg, out_wg), ("T_val", val_dt)
-            )
-        step_kw_flat = [
-            {
-                "tbox_idx": step.tbox_idx_dev,
-                "sbox_idx": step.sbox_idx_dev,
-                "scale": step.scale_dev,
-            }
-            for step in stream_plan.steps
-        ]
-        evt = stream_batches(
-            sched_flat,
+    if svd_steps:
+        assert svd_factors is not None
+        evt = run_svd_list1_steps(
             queue,
-            batches,
-            fixed_kwargs=fixed_flat,
-            step_kwargs=step_kw_flat,
-            checking_once=("tbox_idx", "sbox_idx"),
-            wait_for=[evt],
+            src_l2_dev,
+            svd_factors,
+            stream_plan,
+            svd_steps,
+            u_H_dev,
+            transform=transform,
             slots=slots,
-            pinned=use_pinned,
+            allocator=allocator,
+            wait_for=[evt],
         )
 
     u_H_dev.add_event(evt)
@@ -2706,6 +3135,257 @@ def run_resident_case_list1_gpu(
         disp_sched = specialize_schedule(
             select_1d_schedule(
                 pde_compressed_list1_add_disp_schedule, queue, "gpu"
+            ),
+            ("T_val", val_dt),
+        )
+        evt = disp_sched.launch(
+            queue,
+            wait_for=[evt],
+            checking_once=("pair_sbox",),
+            auto_events=True,
+            pair_sbox=pair_sbox,
+            box_disp_mass=box_disp_mass_dev,
+            u_H_col0=u_H_dev[: stream_plan.n_tboxes, 0],
+        )
+        u_H_dev.add_event(evt)
+
+    return evt
+
+
+def run_resident_hybrid_list1(
+    queue: cl.CommandQueue,
+    src_l2_dev: cla.Array,
+    T_cases_T_dev: cla.Array | Mapping[int, cla.Array] | None,
+    stream_plan: PDEList1StreamPlan,
+    u_H_dev: cla.Array,
+    *,
+    svd_factors: PDEList1SVDFactors | None = None,
+    box_disp_mass_dev: cla.Array | None = None,
+    csr_starts_dev: cla.Array | None = None,
+    pair_sbox_dev: cla.Array | None = None,
+    n_pairs: int = 0,
+    transform: str = "auto",
+    force_gemm: bool = False,
+    allocator: Any = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Execute resident device-table hybrid (dense + low-rank SVD) List 1 on CPU or GPU.
+
+    Zeroes ``u_H_dev`` once, runs dense steps directly on resident device
+    ``T_cases_T_dev[case_id]`` (using 2D ``__local`` case-GEMM, register-tiled
+    GPU, or CPU ``expand_reduction`` schedules with zero H2D transfers), then
+    accumulates low-rank SVD steps via ``pde_list1_svd_project`` and
+    ``pde_list1_svd_reconstruct`` on resident ``svd_factors.factors_dev``.
+    """
+    if u_H_dev.size == 0:
+        deps = collect_events(
+            wait_for,
+            src_l2_dev,
+            box_disp_mass_dev,
+            u_H_dev,
+        )
+        evt = cl.enqueue_marker(queue, wait_for=deps or None)
+        u_H_dev.add_event(evt)
+        return evt
+
+    evt = _zero_device_buffer(queue, u_H_dev, wait_for, transform=transform)
+    if not stream_plan.steps:
+        return evt
+
+    svd_ranks = svd_factors.ranks if svd_factors is not None else {}
+    dense_steps = tuple(
+        step for step in stream_plan.steps if step.case_id not in svd_ranks
+    )
+    svd_steps = tuple(
+        step for step in stream_plan.steps if step.case_id in svd_ranks
+    )
+
+    val_dt = np.dtype(u_H_dev.dtype)
+    n_src_val = int(src_l2_dev.shape[1])
+    n_tgt_val = int(u_H_dev.shape[1])
+    kind, wg = resolve_transform_kind(queue, transform)
+
+    if dense_steps:
+        assert T_cases_T_dev is not None
+        use_tiled_gpu = (
+            kind == "gpu"
+            and stream_plan.tile_b > 1
+            and all(step.tiled_tbox_idx_dev is not None for step in dense_steps)
+            and int(u_H_dev.shape[0]) >= stream_plan.n_tboxes + stream_plan.pad_rows
+        )
+        launched_dense = False
+        if use_tiled_gpu:
+            gemm_params = _choose_gpu_gemm_list1_params(
+                queue,
+                n_src_val,
+                n_tgt_val,
+                val_dt,
+                allow_small_gpu=bool(force_gemm),
+            )
+            if (
+                gemm_params is not None
+                and stream_plan.tile_b == gemm_params[0] * gemm_params[1]
+            ):
+                rm, wm, rn, wn, bk = gemm_params
+                bn = rn * wn
+                n_gh_val = n_tgt_val // bn
+                n_gk_val = n_src_val // bk
+                n_krem_val = n_src_val % bk
+                sched_gemm = pde_stream_case_list1_gemm_schedule(
+                    rm, wm, rn, wn, bk, val_dtype=val_dt
+                )
+                h_main = n_gh_val * bn
+                n_hrem = n_tgt_val - h_main
+                sched_tail: Schedule | None = None
+                tail_tb = 8 if stream_plan.tile_b % 8 == 0 else stream_plan.tile_b
+                if n_hrem > 0:
+                    tail_wg = _choose_gpu_tiled_list1_wg(queue, n_hrem)
+                    sched_tail = pde_stream_case_list1_tiled_schedule(
+                        tail_tb, tail_wg, val_dtype=val_dt
+                    )
+                cur_wait: Sequence[cl.Event] = [evt]
+                try:
+                    for step in dense_steps:
+                        assert step.tiled_tbox_idx_dev is not None
+                        assert step.tiled_sbox_idx_dev is not None
+                        assert step.tiled_scale_dev is not None
+                        t_case_dev = T_cases_T_dev[step.case_id]
+                        n_g_s = int(step.tiled_tbox_idx_dev.shape[0])
+                        if n_gh_val > 0:
+                            evt = sched_gemm.launch(
+                                queue,
+                                wait_for=cur_wait,
+                                checking_once=("tbox_idx", "sbox_idx"),
+                                auto_events=True,
+                                n_gh=n_gh_val,
+                                n_gk=n_gk_val,
+                                n_krem=n_krem_val,
+                                src_l2=src_l2_dev,
+                                T_case=t_case_dev,
+                                tbox_idx=step.tiled_tbox_idx_dev.reshape(n_g_s, rm, wm),
+                                sbox_idx=step.tiled_sbox_idx_dev.reshape(n_g_s, rm, wm),
+                                scale=step.tiled_scale_dev.reshape(n_g_s, rm, wm),
+                                u_H=u_H_dev,
+                            )
+                            cur_wait = [evt]
+                        if sched_tail is not None:
+                            evt = sched_tail.launch(
+                                queue,
+                                wait_for=cur_wait,
+                                checking_once=("tbox_idx", "sbox_idx"),
+                                auto_events=True,
+                                n_h=n_hrem,
+                                t_h_offset=h_main,
+                                u_h_offset=h_main,
+                                src_l2=src_l2_dev,
+                                T_case=t_case_dev,
+                                tbox_idx=step.tiled_tbox_idx_dev.reshape(-1, tail_tb),
+                                sbox_idx=step.tiled_sbox_idx_dev.reshape(-1, tail_tb),
+                                scale=step.tiled_scale_dev.reshape(-1, tail_tb),
+                                u_H=u_H_dev,
+                            )
+                            cur_wait = [evt]
+                    launched_dense = True
+                except cl.LogicError as exc:
+                    if exc.code in (
+                        cl.status_code.INVALID_WORK_GROUP_SIZE,
+                        cl.status_code.INVALID_WORK_ITEM_SIZE,
+                    ):
+                        launched_dense = False
+                    else:
+                        raise
+
+        if use_tiled_gpu and not launched_dense:
+            tiled_tb = _choose_svd_tile_b(
+                queue, "gpu", stream_plan.tile_b, val_dt, use_tiled=True
+            )
+            tiled_wg = _choose_gpu_tiled_list1_wg(queue, n_tgt_val)
+            sched_tiled = pde_stream_case_list1_tiled_schedule(
+                tiled_tb, tiled_wg, val_dtype=val_dt
+            )
+            cur_wait = [evt]
+            try:
+                for step in dense_steps:
+                    assert step.tiled_tbox_idx_dev is not None
+                    assert step.tiled_sbox_idx_dev is not None
+                    assert step.tiled_scale_dev is not None
+                    evt = sched_tiled.launch(
+                        queue,
+                        wait_for=cur_wait,
+                        checking_once=("tbox_idx", "sbox_idx"),
+                        auto_events=True,
+                        n_h=n_tgt_val,
+                        t_h_offset=0,
+                        u_h_offset=0,
+                        src_l2=src_l2_dev,
+                        T_case=T_cases_T_dev[step.case_id],
+                        tbox_idx=step.tiled_tbox_idx_dev.reshape(-1, tiled_tb),
+                        sbox_idx=step.tiled_sbox_idx_dev.reshape(-1, tiled_tb),
+                        scale=step.tiled_scale_dev.reshape(-1, tiled_tb),
+                        u_H=u_H_dev,
+                    )
+                    cur_wait = [evt]
+                launched_dense = True
+            except cl.LogicError as exc:
+                if exc.code in (
+                    cl.status_code.INVALID_WORK_GROUP_SIZE,
+                    cl.status_code.INVALID_WORK_ITEM_SIZE,
+                ):
+                    launched_dense = False
+                else:
+                    raise
+
+        if not launched_dense:
+            u_h_flat = u_H_dev[: stream_plan.n_tboxes]
+            if kind == "cpu":
+                sched_flat = specialize_schedule(
+                    pde_stream_case_list1_schedule("cpu"), ("T_val", val_dt)
+                )
+            else:
+                max_b = max(step.n_pairs for step in dense_steps)
+                in_wg, out_wg = choose_gpu_2d_wg(queue, wg, n_tgt_val, max_b)
+                sched_flat = specialize_schedule(
+                    pde_stream_case_list1_schedule("gpu", in_wg, out_wg),
+                    ("T_val", val_dt),
+                )
+            cur_wait = [evt]
+            for step in dense_steps:
+                evt = sched_flat.launch(
+                    queue,
+                    wait_for=cur_wait,
+                    checking_once=("tbox_idx", "sbox_idx"),
+                    auto_events=True,
+                    src_l2=src_l2_dev,
+                    T_case=T_cases_T_dev[step.case_id],
+                    tbox_idx=step.tbox_idx_dev,
+                    sbox_idx=step.sbox_idx_dev,
+                    scale=step.scale_dev,
+                    u_H=u_h_flat,
+                )
+                cur_wait = [evt]
+
+    if svd_steps:
+        assert svd_factors is not None
+        evt = run_svd_list1_steps(
+            queue,
+            src_l2_dev,
+            svd_factors,
+            stream_plan,
+            svd_steps,
+            u_H_dev,
+            transform=transform,
+            allocator=allocator,
+            wait_for=[evt],
+        )
+
+    u_H_dev.add_event(evt)
+
+    if box_disp_mass_dev is not None and n_pairs > 0:
+        assert csr_starts_dev is not None and pair_sbox_dev is not None
+        pair_sbox = Rows(pair_sbox_dev[:n_pairs], offsets=csr_starts_dev)
+        disp_sched = specialize_schedule(
+            select_1d_schedule(
+                pde_compressed_list1_add_disp_schedule, queue, transform
             ),
             ("T_val", val_dt),
         )
@@ -3174,6 +3854,7 @@ __all__ = [
     "PDEList1CPUTileBucket",
     "PDEList1GPUBucket",
     "PDEList1GPUPlan",
+    "PDEList1SVDFactors",
     "PDEList1StreamPlan",
     "PDEList1StreamStep",
     "build_pde_list1_cpu_plan",
@@ -3202,6 +3883,10 @@ __all__ = [
     "pde_extract_modes_schedule",
     "pde_gather_scale_slice",
     "pde_gather_scale_slice_schedule",
+    "pde_list1_svd_project",
+    "pde_list1_svd_project_schedule",
+    "pde_list1_svd_reconstruct",
+    "pde_list1_svd_reconstruct_schedule",
     "pde_octant_butterfly_scatter",
     "pde_octant_butterfly_scatter_schedule",
     "pde_parity_block_gemm_box_scale_gpu",
@@ -3233,6 +3918,8 @@ __all__ = [
     "run_octant_butterfly_scatter",
     "run_parity_matvec",
     "run_resident_case_list1_gpu",
+    "run_resident_hybrid_list1",
     "run_streamed_list1",
+    "run_svd_list1_steps",
     "run_verify_canonical_weights",
 ]
