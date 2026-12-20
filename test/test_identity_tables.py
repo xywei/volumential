@@ -16,7 +16,8 @@ tests check
   which shares nothing with the identity builder);
 * the layout: every full entry id read back through Volumential's own
   symmetry reconstruction, the level and extent scaling, the cache round
-  trip with provenance;
+  trip with provenance, the table manager's identity route refusing a kernel
+  other than the table's own (for every supported table);
 * the route switch: the small-order threshold cap, coverage of every 2:1
   orbit class, and strict refusal when a row has no admissible route.
 """
@@ -32,6 +33,7 @@ import numpy as np
 import pytest
 
 from volumential.tables.identity import (
+    SUPPORTED_IDENTITY_KERNELS,
     AxisAlignedBox,
     HomogeneousChannel,
     IdentityBuildConfig,
@@ -667,6 +669,46 @@ def test_a_build_config_request_is_not_served_from_an_identity_record(tmp_path):
         assert not recomputed and table.provenance_method == "identity"
         with pytest.raises(RuntimeError, match="read-only"):
             ro.get_table(3, "Laplace", q, build_config=DuffyBuildConfig())
+
+
+@pytest.mark.parametrize(("dim", "kernel_type"), SUPPORTED_IDENTITY_KERNELS)
+def test_the_identity_route_refuses_another_kernel(tmp_path, dim, kernel_type):
+    # builder="identity" builds the table of kernel_type's own kernel, without
+    # kernel arguments; another sumpy_knl, or kernel arguments, describe
+    # another table and are refused, on the build and on the load of an
+    # identity-built record, never ignored
+    from volumential.tables.cache import NearFieldInteractionTableManager
+
+    path = str(tmp_path / "nft.sqlite")
+    q = 1
+    with NearFieldInteractionTableManager(path, root_extent=1.0,
+                                          progress_bar=False) as mgr:
+        own = mgr.get_sumpy_kernel(dim, kernel_type)
+        others = [{"sumpy_knl": mgr.get_sumpy_kernel(d, k)}
+                  for d, k in SUPPORTED_IDENTITY_KERNELS
+                  if d == dim and k != kernel_type]
+        refused = [*others, {"kernel_extra_kwargs": {"k": 1.0}}]
+        for kwargs in refused:
+            for call in (mgr.get_table, mgr.compute_and_update_table):
+                with pytest.raises(ValueError, match="builder='identity'"):
+                    call(dim, kernel_type, q, builder="identity", **kwargs)
+        with pytest.raises(KeyError):
+            mgr.load_saved_table(dim, kernel_type, q)
+
+        # its own kernel (an equal object, not the same one) is accepted
+        table, recomputed = mgr.get_table(dim, kernel_type, q, builder="identity",
+                                          sumpy_knl=own, kernel_extra_kwargs={})
+        assert recomputed and table.provenance_method == "identity"
+        assert table.integral_knl == own
+        for kwargs in refused:
+            with pytest.raises(ValueError, match="builder='identity'"):
+                mgr.get_table(dim, kernel_type, q, builder="identity", **kwargs)
+            with pytest.raises(ValueError, match="builder='identity'"):
+                mgr.load_saved_table(dim, kernel_type, q, builder="identity",
+                                     **kwargs)
+        loaded, recomputed = mgr.get_table(dim, kernel_type, q,
+                                           builder="identity", sumpy_knl=own)
+        assert not recomputed and loaded.integral_knl == own
 
 
 def test_certificate_and_provenance_are_consistent():
