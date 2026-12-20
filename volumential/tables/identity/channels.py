@@ -373,8 +373,9 @@ def _face_recurrence(
     e_edge = e_edge.reshape(n, 4, nf)
     e0p, e0m, e1p, e1m = (e_edge[:, i] for i in range(4))
     w0p, w0m, w1p, w1m = 1.0 - e0, 1.0 + e0, 1.0 - e1, 1.0 + e1
-    f00 = (w0p * f_edge[0, 0] + w0m * f_edge[0, 1] + w1p * f_edge[0, 2]
-           + w1m * f_edge[0, 3] - _height_times_solid_angle(h, e0, e1))
+    f00 = (_edge_term(w0p, f_edge[0, 0]) + _edge_term(w0m, f_edge[0, 1])
+           + _edge_term(w1p, f_edge[0, 2]) + _edge_term(w1m, f_edge[0, 3])
+           - _height_times_solid_angle(h, e0, e1))
 
     pad = n * n
     big_f = np.zeros((pad + 1, nf))
@@ -424,6 +425,18 @@ def _face_recurrence(
                - (s1[lev["m1"]] - e1 * s1[idx]))
         big_r[idx] = val / float(3 + b0[0] + b1[0])
     return big_f[:pad].reshape(n, n, nf), big_r[:pad].reshape(n, n, nf)
+
+
+def _edge_term(weight: np.ndarray, moment: np.ndarray) -> np.ndarray:
+    """``weight * moment``, exactly zero where the weight is exactly zero.
+
+    The weight of an edge is the target's in-face distance from the edge's
+    line; it is zero for a target in the face's plane on that line, where the
+    edge's ``1/r`` moment diverges like ``log`` of that distance and the
+    product tends to zero.  Elsewhere the plain product, bit for bit.
+    """
+    with np.errstate(invalid="ignore"):
+        return np.where(weight == 0.0, 0.0, weight * moment)
 
 
 def _euler_volume_moments(
