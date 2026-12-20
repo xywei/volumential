@@ -987,7 +987,7 @@ def test_no_targets_give_an_empty_row_block(dim):
 
 def test_other_kernels_are_still_not_built():
     for dim, kernel_type in ((3, "Biharmonic-Dx"), (2, "Yukawa"), (3, "Helmholtz"),
-                             (3, "Laplace-Dz"), (2, "Cahn-Hilliard")):
+                             (3, "Biharmonic-Dz"), (2, "Cahn-Hilliard")):
         with pytest.raises(NotImplementedError, match="supported"):
             build_identity_table(dim, kernel_type, 3)
     with pytest.raises(NotImplementedError):
