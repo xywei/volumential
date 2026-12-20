@@ -356,6 +356,29 @@ def test_face_moments_of_r_recurrence_matches_semianalytic():
     assert np.max(np.abs(got - want)) < 1e-13 * np.max(np.abs(want))
 
 
+def test_segment_moments_of_r_with_the_target_on_the_segment():
+    # a target on the segment, ends included, gave NaN: the closed form
+    # divided a vanishing distance by a diverging moment of 1/r
+    import mpmath as mp
+
+    n = 16
+    channel = DistancePowerChannel()
+    axial = np.array([-1.0, -0.6, 0.0, 0.3, 1.0])
+    e, _ = channel.segment_moments(np.zeros(axial.size), axial, n)
+    assert np.all(np.isfinite(e))
+    with mp.workdps(30):
+        for i, et in enumerate(axial):
+            pts = sorted({mp.mpf(-1), mp.mpf(1), mp.mpf(float(et))})
+            want = np.array([float(mp.quad(
+                lambda v, b=b, et=et: mp.legendre(b, v) * abs(v - mp.mpf(et)),
+                pts)) for b in range(n)])
+            scale = float(np.max(np.abs(want)))
+            assert np.max(np.abs(e[:, i] - want)) < 1e-14 * scale, et
+    # and the moments are continuous onto the segment
+    near, _ = channel.segment_moments(np.full(axial.size, 1e-20), axial, n)
+    assert np.max(np.abs(near - e)) < 1e-13
+
+
 def _mp_power_log_moment(b, h, eta):
     import mpmath as mp
 
