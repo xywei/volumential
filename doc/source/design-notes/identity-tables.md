@@ -4,14 +4,15 @@ A near-field table entry is the integral of one cardinal source mode against
 the kernel over the source box, evaluated at one target point of one List 1
 case. {mod}`volumential.tables.table` computes every stored entry by its own
 Duffy quadrature. This page describes the second builder,
-{mod}`volumential.tables.identity`. It builds the 3D Laplace table, the
-2D Laplace table with its two target-gradient tables, and the 3D and 2D
-biharmonic tables, from exact recurrences: a dimension-reducing identity turns the volume integrals into
+{mod}`volumential.tables.identity`. It builds the 3D and 2D Laplace tables
+with their target-gradient tables, and the 3D and 2D biharmonic tables, from
+exact recurrences: a dimension-reducing identity turns the volume integrals into
 face integrals, and those into edge integrals, which have a closed form.
 Targets far from the box go to Gauss quadrature instead. Both builders fill
 the same symmetry representatives in the same layout, so a table from either
 one works anywhere a near-field table is used. The 3D method comes first
-below; [the two-dimensional identity](#the-two-dimensional-identity) and
+below; [the two-dimensional identity](#the-two-dimensional-identity),
+[the 3D gradients](#target-gradients-in-three-dimensions) and
 [the biharmonic tables](#polyharmonic-channels-the-biharmonic-tables) follow
 it.
 
@@ -231,6 +232,89 @@ at most 100 at every order up to 16, since the uncapped threshold stays
 above 100 there (328 at $q = 16$). The measured accuracy is in
 {doc}`../benchmarks/identity-laplace2d`.
 
+## Target gradients in three dimensions
+
+The 3D gradient tables `Laplace-Dx`, `Laplace-Dy` and `Laplace-Dz` hold the
+derivatives of the potential rows in the target's coordinates. Since
+$\partial_{\xi_k} G(|u - \xi|) = -\partial_{u_k} G(|u - \xi|)$, one
+integration by parts in $u_k$ moves the derivative onto the polynomial, as
+in 2D:
+
+$$
+\frac{\partial J_\alpha}{\partial \xi_k}
+= S^{(k)}_\alpha - \Phi^{(k,+)}_{\alpha \setminus k}
+  + (-1)^{\alpha_k}\, \Phi^{(k,-)}_{\alpha \setminus k},
+$$
+
+where $S^{(k)}_\alpha$, the moment of $P'_{\alpha_k}$, is the running sum
+$S^{(k)}_\alpha = S^{(k)}_{\alpha - 2e_k} + (2\alpha_k - 1) J_{\alpha - e_k}$
+that the volume recurrence already forms, and $\Phi^{(k,\pm)}$ are the
+$1/r$ moments of the two faces $u_k = \pm 1$ in their own two axes. The
+gradient needs no new closed form: it reuses the edge, face and volume
+moments of the potential. The two faces normal to the derivative's axis
+enter with weight one, where the potential weights every face by its
+height. So they are computed also where their plane holds the target, a
+case the potential skips; there the face recurrence has growth one when the
+target lies in the closed face, and otherwise the face is semi-analytic.
+Their edges may then hold the target, which is why the edge and face
+moments have finite limits there.
+
+Each route differentiates in its own basis. V rows take the Legendre
+derivative above, then the change of basis. Slab rows take the potential's
+slab row and differentiate it in the cardinal basis: $l_a'$ has degree
+$q - 2$, so $l_a' = \sum_c l_a'(x_c)\, l_c$ exactly, and
+
+$$
+G_i = \sum_c l_{i_k}'(x_c)\, V_{i;\, i_k \to c}
+  - l_{i_k}(1)\, \Phi^{+}_{i \setminus k} + l_{i_k}(-1)\, \Phi^{-}_{i \setminus k},
+$$
+
+with the differentiation matrix in barycentric form (Berrut and Trefethen,
+*SIAM Review* 46, 2004) and the two end faces solved at the slab's nodes of
+the other axes. T rows take Gauss quadrature of the derivative kernel
+$(u_k - \xi_k)/r^3$. A gradient has degree $-2$, so a table of width $B$
+is $B/b_0$ times the table of width $b_0$, Volumential's level law for
+target derivatives ({mod}`volumential.kernels.symmetry`); the stored
+representatives are those of the 16 symmetries of the cube that map the
+derivative's axis to itself, with the sign the reflection of that axis
+carries, as for Duffy-built gradient tables.
+
+**The threshold.** A gradient row differentiates the rounding of the
+recurrences that make it, and its two end faces carry their recurrence
+rounding at weight one where the potential damps it by the face's height.
+With the potential's threshold, the rows lost up to $1.5\times10^{-11}$ of
+the table scale at orders 10 to 12 against the high-precision references:
+on V rows near the threshold, next to the box, and on slab rows whose end
+faces took the recurrence. A gradient therefore uses a quarter of its
+potential's threshold, and at least one, for both the route and the end
+faces (`GRADIENT_THRESHOLD_DIVISOR` in
+{mod}`volumential.tables.identity.gradients`): 25 at orders up to 8, 12.5
+at order 10 and 6.8 at order 12. The measured loss is then at most
+$1.8\times10^{-12}$ at every order from 1 to 12, for a build at order 8
+that took 5.6 s against 5.2 s (one first call each). An eighth of the
+threshold leaves rows next to a corner of the box at order 12 with no
+admissible route, since their Gauss
+node counts exceed the row cap; with a quarter every row of every case has
+a route up to order 13. The gradient vanishes at the centre, so a gradient
+table's scale, which only the certificate records, is the largest entry of
+its rows at the box's nodes and at the 26 points of $\{-1, 0, 1\}^3$ other
+than the centre.
+
+**The order limit.** The 3D gradient tables are built, measured and tested
+at orders 1 to 12, and the builder refuses higher orders with
+`NotImplementedError` before any work
+({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`). With
+the quarter threshold, rows of orders 13 to 16 measured at most
+$3.2\times10^{-12}$, but at orders 14 to 16 a few rows next to the box's
+corners have no route, and whole tables above order 10 were not built
+within the memory the measurements allowed. The table manager's automatic
+builder keeps Duffy quadrature for these tables
+({data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`);
+`builder="identity"` or
+{func}`~volumential.tables.identity.layout.register_identity_table` asks
+for the identity. The measurements are in
+{doc}`../benchmarks/identity-laplace3d-gradient`.
+
 ## Polyharmonic channels: the biharmonic tables
 
 The biharmonic Green's functions are powers of the distance, up to a
@@ -345,8 +429,12 @@ The code separates the three things a table depends on:
   {class}`~volumential.tables.identity.channels.HomogeneousChannel` protocol (its
   degree, its segment, face and volume moments).
   {class}`~volumential.tables.identity.channels.InverseDistanceChannel`, $1/r$ in 3D,
-  is the one implementation. The coefficient $2 + |\alpha|$ above is
+  is the one implementation, or with `target_derivative=0`, `1` or `2` its
+  gradient. The coefficient $2 + |\alpha|$ above is
   $d + \deg G + |\alpha|$.
+- {mod}`volumential.tables.identity.gradients`: the pieces only a 3D
+  gradient needs (the cardinal differentiation, the end faces' rule, the
+  derivative kernel, the threshold divisor).
 - {mod}`volumential.tables.identity.log_channel`: the 2D kernel through the
   {class}`~volumential.tables.identity.log_channel.PlanarChannel` protocol
   (its edge moments and their derivatives, and its volume moments).
@@ -371,21 +459,23 @@ The region's `dim` selects the 2D or 3D path.
 
 ## Scope of this release
 
-This release builds, on uncut boxes, the 3D Laplace potential table, the
-2D Laplace potential and target-gradient tables (`Laplace`, `Laplace-Dx`,
-`Laplace-Dy`), and the 3D and 2D biharmonic potential tables (`Biharmonic`),
-and nothing else. The interface is shaped for these extensions:
+This release builds, on uncut boxes, the 3D Laplace potential table and
+its target-gradient tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`, up to
+order 12), the 2D Laplace potential and target-gradient tables (`Laplace`,
+`Laplace-Dx`, `Laplace-Dy`), and the 3D and 2D biharmonic potential tables
+(`Biharmonic`), and nothing else. The interface is shaped for these
+extensions:
 
-- 3D target gradients, from the 3D moments by the same integration by parts;
-- the biharmonic's target derivatives and the higher polyharmonic rungs,
-  $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, from which other kernels'
-  tables are assembled;
+- second derivatives, the biharmonic's target derivatives and the higher
+  polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, from which
+  other kernels' tables are assembled;
 - other source regions: a box clipped by a plane, for cut cells.
 
 None of them is implemented, and
 {func}`~volumential.tables.identity.layout.build_identity_table` refuses every other
-`(dim, kernel_type)`. Duffy quadrature remains the default builder and the
-reference.
+`(dim, kernel_type)`. Duffy quadrature remains the reference, and the table
+manager's automatic builder for every other kernel and for the 3D
+gradients.
 
 ## What is tested
 
@@ -426,3 +516,17 @@ with stored references at orders 3 to 16, generated in extended precision by
 `test/reference_data/generate_identity_biharmonic3d_references.py` and
 `generate_identity_biharmonic2d_references.py`. Measurements are in
 {doc}`../benchmarks/identity-biharmonic`.
+
+`test/test_identity_tables_gradient3d.py` covers the 3D gradient tables. It
+checks the cardinal differentiation matrix, the three routes against each
+other, rows against finite differences of the potential rows and their sums
+against the closed-form gradient of a homogeneous cube, the axis and
+reflection symmetries, and the absence of floating-point warnings at the
+box's edges and corners. Whole tables are compared with Duffy-built ones at
+orders 1 and 2, every entry is read back through the table's symmetry
+reconstruction with its sign, and the tests check the level law, the cache
+round trip, the threshold, a route for every row up to order 12, every 2:1
+orbit class, the refusals above order 12, and the table manager keeping
+Duffy as the automatic builder. Rows and whole tables are compared with
+stored references at orders 3, 5, 8 and 12, generated in extended precision
+by `test/reference_data/generate_identity_laplace3d_gradient_references.py`.

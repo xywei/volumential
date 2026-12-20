@@ -2,7 +2,8 @@
 
 {mod}`volumential.tables.identity` builds near-field tables from recurrences
 of a dimension-reducing identity, with Gauss quadrature for targets far from
-the source box: the 3D Laplace table, the 2D Laplace table with its
+the source box: the 3D Laplace table with its target-gradient tables
+`Laplace-Dx`, `Laplace-Dy` and `Laplace-Dz`, the 2D Laplace table with its
 target-gradient tables `Laplace-Dx` and `Laplace-Dy`, and the 3D and 2D
 biharmonic tables. It fills the same
 stored entries as the default Duffy build, to within Duffy's own quadrature
@@ -11,9 +12,20 @@ error, without OpenCL. In 3D it is much faster, especially at high order; see
 low order, up to about five times faster at order 16, and far more accurate
 than Duffy at its default quadrature orders; see
 {doc}`../benchmarks/identity-laplace2d`. For the biharmonic see
-{doc}`../benchmarks/identity-biharmonic`. {doc}`../design-notes/identity-tables`
-explains the method. Duffy quadrature stays the default builder: nothing
-changes unless you call this module.
+{doc}`../benchmarks/identity-biharmonic`, and for the 3D gradients
+{doc}`../benchmarks/identity-laplace3d-gradient`.
+{doc}`../design-notes/identity-tables` explains the method.
+
+The table manager's automatic builder (`builder="auto"`, the default of
+{meth}`~volumential.tables.cache.NearFieldInteractionTableManager.get_table`)
+builds the pairs of
+{data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS` (the
+3D and 2D Laplace and biharmonic tables and the 2D gradients) by this
+module, unless the request carries a Duffy configuration or other Duffy
+options. The 3D gradient tables stay on Duffy quadrature under the
+automatic builder; `builder="identity"` or
+{func}`~volumential.tables.identity.layout.register_identity_table` builds
+them by the identity. Duffy quadrature remains the reference.
 
 ## Building a table
 
@@ -43,6 +55,21 @@ computes and that the 2D level scaling uses. The gradient tables are the
 derivatives in the target's $x$ and $y$ of $-\tfrac{1}{2\pi} \log r$, with
 the displacement taken from source to target, as for the `Laplace-Dx` and
 `Laplace-Dy` kernels of the table manager.
+
+In 3D the gradient tables are `"Laplace-Dx"`, `"Laplace-Dy"` and
+`"Laplace-Dz"`, the derivatives of $1/(4\pi r)$ in the target's
+coordinates, as for the table manager's kernels of those names, up to
+order 12:
+
+```python
+dz_table, certificate = build_identity_table(3, "Laplace-Dz", 8)
+```
+
+Above order 12 the call raises `NotImplementedError` before any work; build
+those tables by Duffy quadrature, which is what the table manager's
+automatic builder does for them. A gradient table scales with one power of
+the box width, so one level-0 table serves every level, as for a Duffy-built
+gradient table.
 
 The biharmonic tables are `"Biharmonic"` in either dimension, the tables of
 {class}`sumpy.kernel.BiharmonicKernel`: $-r/(8\pi)$ in 3D and
@@ -82,6 +109,19 @@ the solve uses:
 with NearFieldInteractionTableManager("nft2d.sqlite", root_extent=1.0) as mgr:
     for kernel_type in ("Laplace", "Laplace-Dx", "Laplace-Dy"):
         register_identity_table(mgr, 2, kernel_type, 8)
+```
+
+For the 3D gradients this is the way to have the identity's tables served,
+since the automatic builder builds them by Duffy quadrature; a registered
+record is served to any later request for its slot without a
+`build_config`:
+
+```python
+with NearFieldInteractionTableManager("nft3d.sqlite", root_extent=1.0) as mgr:
+    for kernel_type in ("Laplace", "Laplace-Dx", "Laplace-Dy", "Laplace-Dz"):
+        register_identity_table(mgr, 3, kernel_type, 8)
+    dx_table, recomputed = mgr.get_table(3, "Laplace-Dx", 8)
+    assert not recomputed and dx_table.provenance_method == "identity"
 ```
 
 The 2D Laplace tables use Volumential's exact level scaling (one level-0
@@ -151,12 +191,16 @@ from volumential.tables.identity import identity_cardinal_rows
 rows = identity_cardinal_rows(np.array([[1.3, 0.5, 0.5]]), 4)  # shape (1, 64)
 rows_2d = identity_cardinal_rows(np.array([[1.3, 0.5]]), 4,
                                  kernel_type="Laplace-Dy")  # shape (1, 16)
+dx_rows = identity_cardinal_rows(np.array([[1.3, 0.5, 0.5]]), 4,
+                                 kernel_type="Laplace-Dx")  # shape (1, 64)
 ```
 
 Entry `[t, a0 q^2 + a1 q + a2]` is the integral over $[0, b]^3$ of the
 product of the cardinal functions $l_{a_0}, l_{a_1}, l_{a_2}$ against
 $1/(4\pi |x_t - y|)$ (against $-|x_t - y|/(8\pi)$ with
-`kernel_type="Biharmonic"`), in the mode order of
+`kernel_type="Biharmonic"`, and its derivative in the target's $x$, $y$
+or $z$ with `"Laplace-Dx"`, `"Laplace-Dy"` or `"Laplace-Dz"`), in the mode
+order of
 {class}`~volumential.tables.table.NearFieldInteractionTable`. The dimension
 is the targets' own, and in 2D entry `[t, a0 q + a1]` is the integral over
 $[0, b]^2$ against the kernel `kernel_type` names (`"Laplace"` by default).
@@ -190,29 +234,36 @@ times.
   every edge has a closed form, so `face_node_cap` does not apply.
 - `max_q_order` (16): the highest order accepted, a positive integer. The
   tests cover orders 1 to 16; a higher value is accepted at the caller's
-  discretion, and rows without an admissible route are still refused.
+  discretion, and rows without an admissible route are still refused. The
+  3D gradient tables have their own limit, 12
+  ({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`), which
+  no setting raises; {func}`~volumential.tables.identity.layout.max_identity_order`
+  gives the order limit of a pair under a configuration.
 
 A row with no admissible route raises
 {class}`~volumential.tables.identity.routes.IdentityRouteError`, which names the
 target, its growth indicator and node counts. The builder has no fallback,
 and nothing is returned or registered. Raising the caps admits more rows to
-the quadrature routes. With the defaults no row is refused at any order
-from 1 to 16, in 2D or 3D, for any of the supported tables.
+the quadrature routes. With the defaults no row is refused at any supported
+order, in 2D or 3D, for any of the supported tables.
 
 ## Supported range
 
-This release builds, on uncut source boxes at orders 1 to 16:
+This release builds, on uncut source boxes at orders 1 to 16 (1 to 12 for
+the 3D gradients):
 
 | `dim` | `kernel_type` | table |
 |---:|---|---|
 | 3 | `"Laplace"` | $1/(4\pi r)$ |
+| 3 | `"Laplace-Dx"`, `"Laplace-Dy"`, `"Laplace-Dz"` | its derivative in the target's $x$, $y$, $z$, orders 1 to 12 |
 | 2 | `"Laplace"` | $-\tfrac{1}{2\pi} \log r$ |
 | 2 | `"Laplace-Dx"`, `"Laplace-Dy"` | its derivative in the target's $x$, $y$ |
 | 3 | `"Biharmonic"` | $-r/(8\pi)$ |
 | 2 | `"Biharmonic"` | $r^2 \log r/(8\pi)$ |
 
 Every other `(dim, kernel_type)` raises `NotImplementedError`; the list is
-{data}`~volumential.tables.identity.layout.SUPPORTED_IDENTITY_KERNELS`. 3D
-gradients, the biharmonic's derivatives, other kernels and cut cells are
+{data}`~volumential.tables.identity.layout.SUPPORTED_IDENTITY_KERNELS`.
+Second derivatives, the biharmonic's derivatives, other kernels and cut
+cells are
 later work, listed in the design note's scope section. For them Duffy quadrature ({doc}`table-build-routing`)
 and the windowed channels ({doc}`windowed-rke-tables`) remain the builders.

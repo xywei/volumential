@@ -13,12 +13,19 @@ Laplace:
   recommended builder for parameterized Helmholtz, Yukawa, and complex damped
   kernels ({doc}`windowed-rke-tables`). Registered with
   `build_method = ExternalAssembly`.
-- **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace,
-  2D Laplace, Laplace-Dx and Laplace-Dy, and 2D and 3D Biharmonic tables from
-  a dimension-reducing identity in the Legendre basis, host code without OpenCL
-  ({doc}`identity-tables`). Not chosen automatically: call
-  {func}`~volumential.tables.identity.layout.register_identity_table` to put one in
-  the cache. Registered with `build_method = ExternalAssembly` and
+- **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace
+  with Laplace-Dx, -Dy and -Dz (orders 1 to 12), 2D Laplace with Laplace-Dx
+  and Laplace-Dy, and 2D and 3D Biharmonic tables from a dimension-reducing
+  identity in the Legendre basis, host code without OpenCL
+  ({doc}`identity-tables`). The manager's automatic builder
+  (`get_table(..., builder="auto")`, the default) takes the pairs of
+  {data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS` to
+  it when the request carries no Duffy configuration or other Duffy option;
+  the 3D gradients are built by it only on request, with
+  `builder="identity"` or
+  {func}`~volumential.tables.identity.layout.register_identity_table`, and
+  stay on Duffy quadrature otherwise. `builder="duffy"` always builds by
+  Duffy quadrature. Registered with `build_method = ExternalAssembly` and
   `provenance_method = "identity"`.
 
 Behind the batched Duffy kernel sits a slower scalar per-entry builder. Which
