@@ -3863,35 +3863,69 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 pot_tail_dev = cla.zeros(
                     queue, (ntargets,), dtype=self._expn_dtype, allocator=alloc
                 )
-                for tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv in (
-                    extra_tail_by_lev.values()
-                ):
-                    n_lv = int(tgt_pos_lv.size)
-                    y_oct_t = cla.empty(
+                if self.is_homogeneous:
+                    y_oct_t = cla.zeros(
                         queue,
-                        (n_lv, om_e.n_par * om_e.n_oct),
+                        (plan.n_tboxes, om_e.n_par * om_e.n_oct),
                         dtype=self._expn_dtype,
                         allocator=alloc,
                     )
-                    evt = self._run_parity_matvec(
-                        tail_in,
-                        tail_pmat,
-                        y_oct_t,
-                        n_boxes=n_lv,
-                        accumulate=False,
-                        wait_for=[evt],
-                    )
+                    for tail_in, tail_pmat, tgt_pos_lv, _ in (
+                        extra_tail_by_lev.values()
+                    ):
+                        n_lv = int(tgt_pos_lv.size)
+                        evt = self._run_parity_matvec(
+                            tail_in,
+                            tail_pmat,
+                            y_oct_t,
+                            n_boxes=n_lv,
+                            src_idx_dev=self._box_range_dev[:n_lv],
+                            dst_idx_dev=tgt_pos_lv,
+                            accumulate=True,
+                            wait_for=[evt],
+                        )
                     evt = run_octant_butterfly_scatter(
                         queue,
                         y_oct_t,
                         om_e,
-                        tgt_gidx_lv,
+                        self._tgt_gidx_c_dev,
                         pot_tail_dev,
                         accumulate=True,
                         transform=tf,
                         wait_for=[evt],
                     )
                     del y_oct_t
+                else:
+                    for tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv in (
+                        extra_tail_by_lev.values()
+                    ):
+                        assert tgt_gidx_lv is not None
+                        n_lv = int(tgt_pos_lv.size)
+                        y_oct_t = cla.empty(
+                            queue,
+                            (n_lv, om_e.n_par * om_e.n_oct),
+                            dtype=self._expn_dtype,
+                            allocator=alloc,
+                        )
+                        evt = self._run_parity_matvec(
+                            tail_in,
+                            tail_pmat,
+                            y_oct_t,
+                            n_boxes=n_lv,
+                            accumulate=False,
+                            wait_for=[evt],
+                        )
+                        evt = run_octant_butterfly_scatter(
+                            queue,
+                            y_oct_t,
+                            om_e,
+                            tgt_gidx_lv,
+                            pot_tail_dev,
+                            accumulate=True,
+                            transform=tf,
+                            wait_for=[evt],
+                        )
+                        del y_oct_t
                 pot_tail_dev.add_event(evt)
                 pot_total_h = pot_total_h + pot_tail_dev.get(queue=queue)
                 del pot_tail_dev

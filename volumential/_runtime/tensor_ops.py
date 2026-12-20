@@ -1194,7 +1194,7 @@ def _fused_tensor_contract_schedule_cached(
             and wg0 <= min(max_wg, max_l0)
             and wg1 <= max_l1
             and wg0 * wg1 <= max_wg
-            and t1_bytes <= _DEFAULT_PRIVATE_SLICE_CAP
+            and i0 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
         )
         if can_private_t1:
             prog = contract_3d_rev_program.specialize(
@@ -1331,7 +1331,7 @@ def _fused_tensor_contract_schedule_cached(
         and wg0_p <= min(max_wg, max_l0)
         and wg1_p <= max_l1
         and wg0_p * wg1_p <= max_wg
-        and t1_bytes <= _DEFAULT_PRIVATE_SLICE_CAP
+        and i2 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
     ):
         prog = contract_3d_fwd_program.specialize(
             {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},

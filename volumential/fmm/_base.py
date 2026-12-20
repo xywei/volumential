@@ -360,6 +360,7 @@ class _FPNDWranglerBase(
         self._pde_defer_list1_decode = False
         self._pde_driver_pass_active = False
         self._driver_skip_empty_stage_alloc = False
+        self._last_stage_zero = False
         if self.pde_conforming is not None:
             ok, reason = engine_cls.check_compatibility(self)
             if ok:
