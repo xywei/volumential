@@ -6,8 +6,8 @@ Provides:
 
 - :func:`resolve_precision`: maps ``precision in {"auto", "fp64", "fp32",
   "fp16", "mixed"}`` and a target tolerance ``eps`` to a concrete
-  :class:`PrecisionReport` (integrating with ``lanky.precision`` and
-  ``loopty.precision`` when installed, with deterministic built-in rules).
+  :class:`PrecisionReport` (integrating with ``loopty.precision`` when
+  installed, with deterministic built-in rules).
 - :func:`per_box_rescale` and :func:`per_box_unscale`: host per-box rescaled
   IEEE-754 ``float16`` storage with ``float32`` scales that prevents FP16
   overflow and underflow across arbitrary finite dynamic ranges.
@@ -77,8 +77,8 @@ class PrecisionReport:
     eps:
         Optional target accuracy tolerance used when resolving ``"auto"``.
     source:
-        Origin of the precision selection (``"explicit"``, ``"lanky"``,
-        ``"loopty"``, or ``"builtin_rule"``).
+        Origin of the precision selection (``"explicit"``, ``"loopty"``,
+        or ``"builtin_rule"``).
     """
 
     requested: PrecisionMode
@@ -138,7 +138,7 @@ def device_supports_fp16(cl_device: Any) -> bool:
 
 
 def _normalize_external_precision_name(raw: Any) -> ResolvedPrecisionMode | None:
-    """Normalize a precision label from ``lanky`` or ``loopty`` if recognized."""
+    """Normalize a precision label from ``loopty.precision`` if recognized."""
     if raw is None:
         return None
     if isinstance(raw, dict):
@@ -173,10 +173,10 @@ def _normalize_external_precision_name(raw: Any) -> ResolvedPrecisionMode | None
 def _try_external_auto_precision(
     eps: float, *, has_fp16: bool
 ) -> tuple[ResolvedPrecisionMode, str] | None:
-    """Query optional ``lanky.precision`` / ``loopty.precision`` if installed."""
+    """Query optional ``loopty.precision`` if installed."""
     candidates: tuple[tuple[str, str, str], ...] = (
-        ("lanky.precision", "select_minimal_precision", "lanky"),
         ("loopty.precision", "recommend_precision", "loopty"),
+        ("loopty.precision", "select_minimal_precision", "loopty"),
     )
     for mod_name, fn_name, tag in candidates:
         try:
