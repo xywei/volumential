@@ -685,7 +685,12 @@ def test_decompress_orbit_blobs_parallel_parity_and_speedup() -> None:
     assert np.array_equal(mixed_par["npz"]["orbit"], raw_arrays[0])
     assert np.array_equal(mixed_par["zlib_npy"], mixed_seq["zlib_npy"])
 
-    if workers >= 2:
+    # The wall-clock comparison means something only on cores the test has to
+    # itself.  Under pytest-xdist the other workers keep every core busy, and
+    # the twelve blobs take a few hundredths of a second either way, so the
+    # two timings differ by noise (0.024 s against 0.023 s in one CI run).
+    shares_cores = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")) > 1
+    if workers >= 2 and not shares_cores:
         assert t_par < t_seq, (
             f"Expected parallel decompression ({t_par:.3f}s) "
             f"to beat sequential ({t_seq:.3f}s)"
