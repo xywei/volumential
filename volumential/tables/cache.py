@@ -339,7 +339,8 @@ def _read_npy_member(raw):
     The same array as ``numpy.lib.format.read_array(io.BytesIO(raw),
     allow_pickle=False)``: the header is parsed from its first bytes and the
     data copied once, straight from *raw* into the array.  Headers of other
-    versions, and object dtypes (which that call refuses), are left to it.
+    versions, object dtypes (which that call refuses) and zero-width dtypes
+    (which hold no data to copy) are left to it.
     """
     mv = memoryview(raw).cast("B")
     header = io.BytesIO(mv[:min(len(mv), 1 << 18)])
@@ -351,7 +352,7 @@ def _read_npy_member(raw):
     else:
         return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
     shape, fortran_order, dtype = read_header(header)
-    if dtype.hasobject:
+    if dtype.hasobject or dtype.itemsize == 0:
         return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
     count = 1
     for extent in shape:
