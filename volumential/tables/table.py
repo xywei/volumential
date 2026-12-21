@@ -2835,8 +2835,9 @@ def _pack_level_tables(
     """Verify availability across levels and stack table values + normalizers.
 
     Row ``r`` of each level is the stored value at ``layout_entry_ids[r]``
-    times ``layout_entry_scales[r]``, zero where the id is negative; the
-    layout is read *chunk* rows at a time.
+    times ``layout_entry_scales[r]`` cast to *table_value_dtype*, zero where
+    the id is negative; the layout is read *chunk* rows at a time, so the
+    scales may be given in a narrower dtype (``int8`` signs).
     """
     n_layout = len(layout_entry_ids)
     step = max(1, int(chunk))
@@ -2880,7 +2881,10 @@ def _pack_level_tables(
                 if hasattr(table, "get_entry_data_for_full_indices")
                 else table.data[ids]
             )
-            table_data[lev, a:b][mask] = vals * layout_entry_scales[a:b][mask]
+            scales = np.asarray(
+                layout_entry_scales[a:b][mask], dtype=table_value_dtype
+            )
+            table_data[lev, a:b][mask] = vals * scales
         mode_nmlz[lev, :] = table.mode_normalizers
         ext_nmlz[lev, :] = table.kernel_exterior_normalizers
     return table_data, mode_nmlz, ext_nmlz
@@ -2948,8 +2952,9 @@ def _prepare_table_data_and_entry_map(table_levels):
             layout_entry_ids = np.asarray(
                 fast_reconstruction_info["layout_entry_ids"], dtype=np.int64
             )
+            # the signs are cast to the value dtype a window at a time
             layout_entry_scales = np.asarray(
-                fast_reconstruction_info["layout_entry_scales"], dtype=table_value_dtype
+                fast_reconstruction_info["layout_entry_scales"]
             )
             table_data_combined, mode_nmlz_combined, exterior_mode_nmlz_combined = (
                 _pack_level_tables(
@@ -3104,14 +3109,13 @@ def _prepare_from_entry_map(table_levels, entry_map, table_value_dtype):
             "entry_map": entry_map,
         }
         layout_entry_ids = np.asarray(kept_entry_ids, dtype=np.int64)
-        layout_entry_scales = np.ones(len(layout_entry_ids), dtype=table_value_dtype)
+        layout_entry_scales = np.ones(len(layout_entry_ids), dtype=np.int8)
     else:
         layout_entry_ids = np.asarray(
             reconstruction_info["layout_entry_ids"], dtype=np.int64
         )
-        layout_entry_scales = np.asarray(
-            reconstruction_info["layout_entry_scales"], dtype=table_value_dtype
-        )
+        # int8 signs, cast to the value dtype a window at a time
+        layout_entry_scales = np.asarray(reconstruction_info["layout_entry_scales"])
 
     table_data_combined, mode_nmlz_combined, exterior_mode_nmlz_combined = (
         _pack_level_tables(

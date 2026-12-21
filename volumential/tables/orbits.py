@@ -995,6 +995,30 @@ def _window_rows(n_q: int, window: int) -> int:
     return max(1, int(window) // max(1, int(n_q)))
 
 
+def _distinct_count(ids: np.ndarray, *, chunk: int = ORBIT_BLOCK_WINDOW_ENTRIES) -> int:
+    """``len(np.unique(ids))``, holding at most one sorted copy of *ids*.
+
+    Strictly ascending ids are counted without a copy; otherwise one sorted
+    copy is compared with itself shifted by one, *chunk* entries at a time.
+    """
+    ids = np.asarray(ids).ravel()
+    n = int(ids.size)
+    if n <= 1:
+        return n
+    step = max(1, int(chunk))
+    if all(
+        np.all(ids[start:start + step] > ids[start - 1:start + step - 1])
+        for start in range(1, n, step)
+    ):
+        return n
+    ordered = np.sort(ids)
+    return 1 + sum(
+        int(np.count_nonzero(
+            ordered[start:start + step] != ordered[start - 1:start + step - 1]))
+        for start in range(1, n, step)
+    )
+
+
 def _representative_reader(table, table_entry_ids, table_entry_scales):
     """``read(case_id, s0, s1) -> (rep, sign)`` over source rows ``s0:s1`` of a case.
 
@@ -1195,8 +1219,13 @@ def _build_arithmetic_orbit_reconstruction(
         if np.any(axis_sign_power) or direction_sign_axis >= 0
         else "scalar-arithmetic-orbit"
     )
-    used_layout_entry_ids = layout_entry_ids[layout_entry_ids >= 0]
-    distinct_layout_entry_count = len(np.unique(used_layout_entry_ids))
+    unused_layout_entry_count = int(np.count_nonzero(layout_entry_ids < 0))
+    used_layout_entry_ids = (
+        layout_entry_ids[layout_entry_ids >= 0]
+        if unused_layout_entry_count
+        else layout_entry_ids
+    )
+    distinct_layout_entry_count = _distinct_count(used_layout_entry_ids)
 
     return {
         "kind": kind,
@@ -1221,7 +1250,7 @@ def _build_arithmetic_orbit_reconstruction(
         "duplicate_layout_entry_count": int(
             len(used_layout_entry_ids) - distinct_layout_entry_count
         ),
-        "unused_layout_entry_count": int(np.count_nonzero(layout_entry_ids < 0)),
+        "unused_layout_entry_count": unused_layout_entry_count,
         "sign_convention_conflict_count": int(sign_convention_conflict_count),
     }
 
@@ -1273,7 +1302,7 @@ def _build_fast_scalar_arithmetic_orbit_reconstruction(table):
         metadata_arrays += (axis_direction_signs,)
 
     n_case_orbits = int(metadata_arrays[5].size - 1)
-    distinct_layout_entry_count = len(np.unique(layout_entry_ids))
+    distinct_layout_entry_count = _distinct_count(layout_entry_ids)
     return {
         "kind": "scalar-arithmetic-orbit",
         "case_orbit_ranks": metadata_arrays[0],
