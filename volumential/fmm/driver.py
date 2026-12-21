@@ -1142,6 +1142,9 @@ def make_volume_fmm_wrangler(
     kernel_extra_kwargs: Mapping[str, Any] | None = None,
     source_extra_kwargs: Mapping[str, Any] | None = None,
     pde_conforming: Any = "auto",
+    precision: str | None = None,
+    precision_tol: float | None = None,
+    precision_policy: Any = None,
     exclude_self: bool = True,
     traversal_mode: Literal[
         "boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"
@@ -1193,6 +1196,16 @@ def make_volume_fmm_wrangler(
         Optional mapping of source-side kernel parameters.
     pde_conforming:
         PDE-conforming leaf acceleration setting (default ``"auto"``).
+    precision:
+        Optional precision mode (``"auto"``, ``"fp64"``, ``"fp32"``, ``"fp16"``,
+        ``"fp16_mixed"``, or ``"mixed"``). Propagated into *pde_conforming* and
+        used to infer *dtype* when ``dtype is None``.
+    precision_tol:
+        Optional target accuracy tolerance for ``precision="auto"``. When
+        specified without *precision*, selects ``precision="auto"``.
+    precision_policy:
+        Optional :class:`~volumential._runtime.precision.PrecisionPolicy`
+        governing auto tolerance thresholds and dynamic-range fallback.
     exclude_self:
         Whether to exclude coincident self interactions in direct P2P
         (default ``True``).
@@ -1301,48 +1314,112 @@ def make_volume_fmm_wrangler(
         dict(source_extra_kwargs) if source_extra_kwargs is not None else {}
     )
 
-    if dtype is None:
-        is_complex = any(
-            getattr(knl, "is_complex_valued", False) for knl in tknls
-        ) or any(
-            isinstance(val, (complex, np.complexfloating))
-            for val in kernel_kwargs.values()
-        )
-        use_fp32_wrangler = False
-        if backend == "sumpy" and pde_conforming is not None:
-            pde_prec = (
-                pde_conforming.get("precision")
-                if isinstance(pde_conforming, Mapping)
-                else getattr(pde_conforming, "precision", None)
-            )
-            if pde_prec == "fp32":
-                use_fp32_wrangler = True
-            elif pde_prec == "auto":
-                from volumential._runtime.precision import (
-                    device_supports_fp16,
-                    resolve_precision,
-                )
+    # Merge explicit precision / precision_tol / precision_policy arguments into
+    # pde_conforming configuration when enabled.
+    from dataclasses import replace as _dc_replace
 
-                pde_tol = (
-                    pde_conforming.get("precision_tol")
-                    if isinstance(pde_conforming, Mapping)
-                    else getattr(pde_conforming, "precision_tol", None)
-                )
-                eff_eps = (
-                    float(pde_tol)
-                    if pde_tol is not None
-                    else (1e-5 if int(quad_order) <= 4 else 1e-9)
-                )
-                rep = resolve_precision(
-                    "auto",
-                    eps=eff_eps,
-                    has_fp16=device_supports_fp16(getattr(queue, "device", None)),
-                )
-                use_fp32_wrangler = rep.resolved == "fp32"
+    from volumential._runtime.precision import (
+        device_supports_fp16,
+        resolve_precision,
+    )
+
+    if precision is not None or precision_tol is not None or precision_policy is not None:
+        eff_req_prec = precision if precision is not None else "auto"
+        # Validate eagerly before touching pde_conforming config
+        resolve_precision(
+            eff_req_prec,
+            eps=float(precision_tol) if precision_tol is not None else None,
+            has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+            policy=precision_policy,
+        )
+        if pde_conforming is True or pde_conforming == "auto":
+            from volumential.fmm.pde_conforming.config import PDEConformingConfig
+
+            pde_conforming = PDEConformingConfig(
+                precision=eff_req_prec,
+                precision_tol=precision_tol,
+                precision_policy=precision_policy,
+            )
+        elif isinstance(pde_conforming, Mapping):
+            merged = dict(pde_conforming)
+            if precision is not None or "precision" not in merged:
+                merged["precision"] = eff_req_prec
+            if precision_tol is not None:
+                merged["precision_tol"] = precision_tol
+            if precision_policy is not None:
+                merged["precision_policy"] = precision_policy
+            pde_conforming = merged
+        elif pde_conforming is not None and pde_conforming is not False:
+            from volumential.fmm.pde_conforming.config import PDEConformingConfig
+
+            if isinstance(pde_conforming, PDEConformingConfig):
+                upd: dict[str, Any] = {}
+                if precision is not None or (
+                    precision_tol is not None and pde_conforming.precision == "fp64"
+                ):
+                    upd["precision"] = eff_req_prec
+                if precision_tol is not None:
+                    upd["precision_tol"] = precision_tol
+                if precision_policy is not None:
+                    upd["precision_policy"] = precision_policy
+                if upd:
+                    pde_conforming = _dc_replace(pde_conforming, **upd)
+
+    is_complex_knl = any(
+        getattr(knl, "is_complex_valued", False) for knl in tknls
+    ) or any(
+        isinstance(val, (complex, np.complexfloating))
+        for val in kernel_kwargs.values()
+    )
+
+    eff_pde_prec = (
+        pde_conforming.get("precision")
+        if isinstance(pde_conforming, Mapping)
+        else getattr(pde_conforming, "precision", None)
+    )
+    eff_pde_tol = (
+        pde_conforming.get("precision_tol")
+        if isinstance(pde_conforming, Mapping)
+        else getattr(pde_conforming, "precision_tol", None)
+    )
+    eff_pde_pol = (
+        pde_conforming.get("precision_policy")
+        if isinstance(pde_conforming, Mapping)
+        else getattr(pde_conforming, "precision_policy", None)
+    )
+    active_prec = eff_pde_prec if eff_pde_prec is not None else precision
+    active_tol = eff_pde_tol if eff_pde_tol is not None else precision_tol
+    active_pol = eff_pde_pol if eff_pde_pol is not None else precision_policy
+
+    wrangler_prec_report = None
+    if active_prec is not None:
+        eff_eps = (
+            float(active_tol)
+            if active_tol is not None
+            else (1e-5 if int(quad_order) <= 4 else 1e-9)
+        )
+        wrangler_prec_report = resolve_precision(
+            active_prec,
+            eps=eff_eps,
+            has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+            is_complex=is_complex_knl,
+            policy=active_pol,
+        )
+
+    if dtype is None:
+        use_fp32_wrangler = (
+            backend == "sumpy"
+            and wrangler_prec_report is not None
+            and wrangler_prec_report.resolved in ("fp32", "fp16")
+        )
         if use_fp32_wrangler:
-            resolved_dtype = np.dtype(np.complex64 if is_complex else np.float32)
+            resolved_dtype = np.dtype(
+                np.complex64 if is_complex_knl else np.float32
+            )
         else:
-            resolved_dtype = np.dtype(np.complex128 if is_complex else np.float64)
+            resolved_dtype = np.dtype(
+                np.complex128 if is_complex_knl else np.float64
+            )
     else:
         resolved_dtype = np.dtype(dtype)
 
@@ -1395,7 +1472,7 @@ def make_volume_fmm_wrangler(
             extra["translation_classes_data"] = (
                 traversal.build_translation_classes_data(queue=queue)
             )
-        return FPNDSumpyExpansionWrangler(
+        wrangler_sumpy = FPNDSumpyExpansionWrangler(
             tree_indep=tree_indep,
             queue=queue,
             traversal=traversal,
@@ -1409,6 +1486,9 @@ def make_volume_fmm_wrangler(
             pde_conforming=pde_conforming,
             **extra,
         )
+        if wrangler_prec_report is not None:
+            wrangler_sumpy.precision_report = wrangler_prec_report
+        return wrangler_sumpy
 
     from volumential.fmm.fmmlib import (
         FPNDFMMLibExpansionWrangler,
@@ -1422,7 +1502,7 @@ def make_volume_fmm_wrangler(
         tknls,
         exclude_self=exclude_self,
     )
-    return FPNDFMMLibExpansionWrangler(
+    wrangler_fmmlib = FPNDFMMLibExpansionWrangler(
         tree_indep=tree_indep_fmmlib,
         queue=queue,
         tree=traversal.tree,
@@ -1436,6 +1516,9 @@ def make_volume_fmm_wrangler(
         pde_conforming=pde_conforming,
         **extra,
     )
+    if wrangler_prec_report is not None:
+        wrangler_fmmlib.precision_report = wrangler_prec_report
+    return wrangler_fmmlib
 
 
 __all__ = [

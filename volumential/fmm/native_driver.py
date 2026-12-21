@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -1090,6 +1090,8 @@ def build_native_fmm_plan(
     ooc_config: SubtreeStreamConfig | None = None,
     dofs_per_box: int | None = None,
     m2l_chunk_boxes: int | None = None,
+    precision: str | None = None,
+    precision_tol: float | None = None,
 ) -> NativeFMMPlan:
     """Build a :class:`NativeFMMPlan` from a tree or :class:`NativeTraversalAdapter`.
 
@@ -1122,6 +1124,12 @@ def build_native_fmm_plan(
     m2l_chunk_boxes:
         Maximum target boxes per streaming List-2 M2L batch in
         ``"implicit_morton"`` / ``"dual_tree"`` mode.
+    precision:
+        Optional precision mode (``"auto"``, ``"fp64"``, ``"fp32"``, ``"fp16"``,
+        ``"fp16_mixed"``, or ``"mixed"``) used to size out-of-core streaming
+        buffers when ``out_of_core=True``.
+    precision_tol:
+        Optional accuracy tolerance used with ``precision="auto"``.
     """
     validate_traversal_mode(traversal_mode, allow_boxtree=False)
     t0 = time.perf_counter()
@@ -1185,11 +1193,20 @@ def build_native_fmm_plan(
                 dofs_per_box = max(1, int(nsrc) // n_leaves)
             else:
                 dofs_per_box = 1
+        ooc_prec_bytes = 8
+        if precision is not None or precision_tol is not None:
+            from volumential._runtime.precision import resolve_precision
+
+            rep_ooc = resolve_precision(
+                precision if precision is not None else "auto",
+                eps=float(precision_tol) if precision_tol is not None else None,
+            )
+            ooc_prec_bytes = 4 if rep_ooc.resolved in ("fp32", "fp16") else 8
         resolved_ooc_cfg, ooc_plan = _plan_auto_ooc_stream(
             geom,
             plan,
             dofs_per_box=dofs_per_box,
-            precision_bytes=8,
+            precision_bytes=ooc_prec_bytes,
             max_vram_bytes=max_vram_bytes,
             ooc_config=ooc_config,
         )
@@ -2027,17 +2044,26 @@ def _execute_list1_out_of_core_field(
         or ooc_plan.dofs_per_box != real_dofs_per_box
         or ooc_plan.config.precision_bytes != prec_bytes
     ):
+        adapted_ooc_cfg: SubtreeStreamConfig | None = None
+        if (
+            native_plan.ooc_config is not None
+            and native_plan.ooc_plan is not None
+            and native_plan.ooc_plan.dofs_per_box == real_dofs_per_box
+        ):
+            adapted_ooc_cfg = replace(
+                native_plan.ooc_config, precision_bytes=prec_bytes
+            )
         _, ooc_plan = _plan_auto_ooc_stream(
             geom,
             plan,
             dofs_per_box=real_dofs_per_box,
             precision_bytes=prec_bytes,
-            ooc_config=native_plan.ooc_config
-            if native_plan.ooc_config is not None
-            and native_plan.ooc_config.precision_bytes == prec_bytes
-            and native_plan.ooc_plan is not None
-            and native_plan.ooc_plan.dofs_per_box == real_dofs_per_box
-            else None,
+            max_vram_bytes=(
+                adapted_ooc_cfg.max_vram_bytes
+                if adapted_ooc_cfg is not None
+                else None
+            ),
+            ooc_config=adapted_ooc_cfg,
         )
 
     # Pre-bucket List-1 pairs by chunk (disjoint owned targets).
@@ -2785,6 +2811,14 @@ def drive_native_fmm(
         timing_data.update(recorder.summarize())
     if memory_stats is not None:
         _populate_memory_stats(memory_stats, native_plan)
+        pde_eng = getattr(wrangler, "_pde_conforming_engine", None)
+        prec_trace = getattr(pde_eng, "precision_trace", None)
+        if prec_trace is not None:
+            memory_stats["precision"] = prec_trace.summary()
+        else:
+            w_rep = getattr(wrangler, "precision_report", None)
+            if w_rep is not None:
+                memory_stats["precision"] = w_rep.to_dict()
     logger.info("native fmm complete")
     return result
 

@@ -40,7 +40,10 @@ from volumential._runtime import (
 )
 from volumential._runtime.device import resolve_transform_kind
 from volumential._runtime.precision import (
+    DEFAULT_PRECISION_POLICY,
+    PrecisionPolicy,
     PrecisionReport,
+    PrecisionTrace,
     device_supports_fp16,
     per_box_rescale,
     per_box_rescale_device,
@@ -661,9 +664,38 @@ class BasePDEConformingEngine:
         self.fallback_reason: str | None = None
         self.precision_report: PrecisionReport | None = None
         self.precision_mode: str = "fp64"
+        self._precision_policy: PrecisionPolicy = (
+            DEFAULT_PRECISION_POLICY
+            if config.precision_policy is None
+            else config.precision_policy
+        )
+        self._last_safety_margin: float | None = None
+        self._last_precision_fallback_reason: str | None = None
+        self.fp64_table_dense_bytes: int = 0
         self._pending_h_accum: list[Any] | None = None
         self._cached_src_raw: Any = None
         self._cached_src_act: Any = None
+
+    @property
+    def precision_trace(self) -> PrecisionTrace | None:
+        """Return lightweight precision observability trace once setup completes."""
+        if self.precision_report is None:
+            return None
+        fp64_bytes = (
+            self.fp64_table_dense_bytes
+            if self.fp64_table_dense_bytes > 0
+            else getattr(self, "table_dense_bytes", None)
+        )
+        return PrecisionTrace(
+            report=self.precision_report,
+            table_bytes=getattr(self, "table_bytes", None),
+            fp64_table_bytes=fp64_bytes,
+            dynamic_range_safety_margin=self._last_safety_margin,
+            fallback_reason=(
+                self._last_precision_fallback_reason
+                or self.precision_report.fallback_reason
+            ),
+        )
 
     def ensure_ready(self) -> bool:
         """Run the engine setup once; return ``False`` if it fell back.
@@ -812,6 +844,7 @@ class BasePDEConformingEngine:
             has_fp16=device_supports_fp16(getattr(queue, "device", None)),
             dtype=wrangler_dtype if cfg.precision == "fp64" else None,
             is_complex=is_cplx,
+            policy=self._precision_policy,
         )
         resolved_mode = base_report.resolved
         if wrangler_dtype in (np.dtype(np.float32), np.dtype(np.complex64)) and resolved_mode == "fp64":
@@ -848,6 +881,8 @@ class BasePDEConformingEngine:
             stage_dtypes=pde_stages,
             eps=base_report.eps,
             source=base_report.source,
+            dynamic_range_safety_margin=base_report.dynamic_range_safety_margin,
+            fallback_reason=base_report.fallback_reason,
         )
         self.precision_mode = resolved_mode
         self.wrangler_dtype = wrangler_dtype
@@ -1756,6 +1791,9 @@ class BasePDEConformingEngine:
         self.plan = compact_plan0
         self.table_bytes = total_table_bytes
         self.table_dense_bytes = total_table_dense_bytes
+        fp64_item = 16 if self.wrangler_dtype.kind == "c" else 8
+        work_item = max(1, int(self.dtype.itemsize))
+        self.fp64_table_dense_bytes = int(total_table_dense_bytes * (fp64_item // work_item))
         self.table_device_bytes = total_table_device_bytes
         self.uses_orbit_resident_list1 = any(st.orbit_tables is not None for st in target_states)
         self.uses_streamed_list1 = any(
@@ -1910,20 +1948,49 @@ class BasePDEConformingEngine:
             allocator=alloc,
         )
         if self._use_fp16_storage and n_act > 0:
+            self._last_precision_fallback_reason = None
             if np.dtype(f_flat.dtype) == np.dtype(np.float32):
-                f_f32, wait_f = f_flat, [evt]
+                bits_f, sc_f, evt = per_box_rescale_device(
+                    queue, f_flat.reshape(n_act, self.n_q), transform=tf, wait_for=[evt], allocator=alloc
+                )
+                del f_flat
+                f_flat, evt = per_box_unscale_device(
+                    queue, bits_f, sc_f, transform=tf, wait_for=[evt], allocator=alloc
+                )
+                del bits_f, sc_f
             else:
                 evt.wait()
-                f_f32 = f_flat.with_queue(queue).astype(np.float32, queue=queue)
-                wait_f = list(getattr(f_f32, "events", ())) or None
-            bits_f, sc_f, evt = per_box_rescale_device(
-                queue, f_f32.reshape(n_act, self.n_q), transform=tf, wait_for=wait_f, allocator=alloc
-            )
-            del f_flat, f_f32
-            f_flat, evt = per_box_unscale_device(
-                queue, bits_f, sc_f, transform=tf, wait_for=[evt], allocator=alloc
-            )
-            del bits_f, sc_f
+                f_host = f_flat.get(queue=queue)
+                dr = self._precision_policy.check_dynamic_range(
+                    f_host.reshape(n_act, self.n_q), per_box=True
+                )
+                self._last_safety_margin = dr.safety_margin
+                if not dr.fp16_safe and self._precision_policy.allow_fallback:
+                    self._last_precision_fallback_reason = (
+                        dr.reason or "fp16_dynamic_range_exceeded"
+                    )
+                    if not dr.fp32_safe:
+                        raise OverflowError(
+                            f"PDE-conforming FP16/FP32 leaf input failed dynamic-range "
+                            f"check ({dr.reason}; max_abs={dr.max_abs:.3e}); "
+                            "re-run with precision='fp64' or rescale input density"
+                        )
+                    f_flat = cla.to_device(
+                        queue, np.ascontiguousarray(f_host.astype(np.float32))
+                    )
+                    evt = cl.enqueue_marker(queue)
+                else:
+                    f_f32 = cla.to_device(
+                        queue, np.ascontiguousarray(f_host.astype(np.float32))
+                    )
+                    bits_f, sc_f, evt = per_box_rescale_device(
+                        queue, f_f32.reshape(n_act, self.n_q), transform=tf, allocator=alloc
+                    )
+                    del f_flat, f_f32
+                    f_flat, evt = per_box_unscale_device(
+                        queue, bits_f, sc_f, transform=tf, wait_for=[evt], allocator=alloc
+                    )
+                    del bits_f, sc_f
         elif self._use_fp16_complex_leaf and n_act > 0:
             evt.wait()
             f_h = f_flat.get(queue=queue).reshape(n_act, self.n_q)

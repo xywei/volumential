@@ -30,6 +30,8 @@ from volumential._runtime.device import (
     to_host,
 )
 from volumential._runtime.precision import (
+    DEFAULT_PRECISION_POLICY,
+    PrecisionPolicy,
     PrecisionReport,
     PrecisionStageError,
     PrecisionTrace,
@@ -987,6 +989,7 @@ class DMKBoxTreeSolver:
         volume_projection: bool = False,
         dtype: np.dtype | type = np.float64,
         precision: str | None = None,
+        precision_policy: PrecisionPolicy | None = None,
         return_work_dtype: bool = False,
         trace_precision: bool = False,
         max_workspace_bytes: int | None = None,
@@ -1002,8 +1005,13 @@ class DMKBoxTreeSolver:
         self.volume_projection = bool(volume_projection)
         self.return_work_dtype = bool(return_work_dtype)
         self.trace_precision = bool(trace_precision)
+        self.precision_policy: PrecisionPolicy = (
+            DEFAULT_PRECISION_POLICY if precision_policy is None else precision_policy
+        )
         self.last_precision_trace: PrecisionTrace | None = None
+        self._last_safety_margin: float | None = None
         self._fp64_trace_ref_solver: DMKBoxTreeSolver | None = None
+        self._fp32_fallback_solver: DMKBoxTreeSolver | None = None
         self._user_max_workspace_bytes = max_workspace_bytes
 
         if max_workspace_bytes is None:
@@ -1040,6 +1048,7 @@ class DMKBoxTreeSolver:
             has_fp16=device_supports_fp16(getattr(queue, "device", None)),
             dtype=legacy_dt,
             is_complex=self.is_complex,
+            policy=self.precision_policy,
         )
         self.precision_mode = self.precision_report.resolved
         self.real_dtype = self.precision_report.work_real_dtype
@@ -1590,6 +1599,27 @@ class DMKBoxTreeSolver:
                 total += sum(a.nbytes for a in scales)
         return int(total)
 
+    @property
+    def fp64_proxy_memory_bytes(self) -> int:
+        """Equivalent FP64 persistent proxy buffer bytes for VRAM-savings accounting."""
+        fp64_item = 16 if self.is_complex else 8
+        n_elem_q = sum(int(a.size) for a in self._proxy_q_shards)
+        n_elem_u = sum(int(a.size) for a in self._proxy_u_shards)
+        return int((n_elem_q + n_elem_u) * fp64_item)
+
+    @property
+    def precision_trace(self) -> PrecisionTrace:
+        """Lightweight precision observability trace (or last recorded full trace)."""
+        if self.last_precision_trace is not None:
+            return self.last_precision_trace
+        return PrecisionTrace(
+            report=self.precision_report,
+            table_bytes=self.proxy_memory_bytes,
+            fp64_table_bytes=self.fp64_proxy_memory_bytes,
+            dynamic_range_safety_margin=self._last_safety_margin,
+            fallback_reason=self.precision_report.fallback_reason,
+        )
+
     def _estimate_persistent_device_bytes(self, raw_diff_plans: list[_LevelPWPlan]) -> int:
         """Return persistent device footprint (bytes) allocated by this solver."""
         total = self.proxy_memory_bytes + int(self.leaf_boxes_dev.nbytes)
@@ -1901,6 +1931,30 @@ class DMKBoxTreeSolver:
         )
         evt.wait()
         return gathered.get(queue=self.queue)
+
+    def _get_fp32_fallback_solver(self) -> DMKBoxTreeSolver:
+        """Lazily build and cache an FP32 solver for dynamic-range fallback."""
+        if self._fp32_fallback_solver is not None:
+            return self._fp32_fallback_solver
+        fb_local = self.local_evaluator
+        if (
+            fb_local is not None
+            and type(fb_local).__name__ == "BoxDMKLocalEvaluator"
+            and getattr(fb_local, "real_dtype", np.dtype(np.float32)) != np.dtype(np.float32)
+        ):
+            fb_local = type(fb_local)(
+                self.queue, self.tree, self.kernel, self.plan, trav=self.trav,
+                q_order=self.q_order, transform=getattr(fb_local, "transform", "auto"), dtype=np.float32,
+            )
+        self._fp32_fallback_solver = DMKBoxTreeSolver(
+            self.queue, self.tree, self.kernel, self.plan, trav=self.trav,
+            q_order=self.q_order, n_proxy=self.n_proxy, transform=self.transform,
+            local_evaluator=fb_local, exclude_self=self.exclude_self,
+            volume_projection=self.volume_projection, precision="fp32",
+            precision_policy=self.precision_policy,
+            max_workspace_bytes=self._user_max_workspace_bytes,
+        )
+        return self._fp32_fallback_solver
 
     def _get_fp64_trace_ref_solver(self) -> DMKBoxTreeSolver:
         """Lazily build and cache an FP64 reference solver for ``trace_precision``."""
@@ -2902,6 +2956,66 @@ class DMKBoxTreeSolver:
             is_1d_input = True
             q_in = q_in.reshape(1, self.n_pts)
 
+        # Runtime dynamic-range / overflow safety guard for host inputs in narrow modes
+        if (
+            not isinstance(q_in, cla.Array)
+            and self.precision_mode in ("fp16", "fp32", "mixed")
+            and _stage_snapshots is None
+        ):
+            dr = self.precision_policy.check_dynamic_range(q_in, per_box=True)
+            self._last_safety_margin = dr.safety_margin
+            if self.precision_policy.allow_fallback:
+                need_fp64 = (not dr.fp32_safe) and dr.reason != "nonfinite_values"
+                need_fp32 = (
+                    self.precision_mode == "fp16"
+                    and not dr.fp16_safe
+                    and dr.fp32_safe
+                )
+                if need_fp64 or need_fp32:
+                    fb_mode = "fp64" if need_fp64 else "fp32"
+                    fb_solver = (
+                        self._get_fp64_trace_ref_solver()
+                        if need_fp64
+                        else self._get_fp32_fallback_solver()
+                    )
+                    fb_rep = resolve_precision(
+                        fb_mode,
+                        eps=self.precision_report.eps,
+                        has_fp16=False,
+                        is_complex=self.is_complex,
+                        policy=self.precision_policy,
+                    )
+                    fb_report = PrecisionReport(
+                        requested=self.precision_report.requested,
+                        resolved=fb_rep.resolved,
+                        work_real_dtype=fb_rep.work_real_dtype,
+                        work_complex_dtype=fb_rep.work_complex_dtype,
+                        storage_dtype=fb_rep.storage_dtype,
+                        vram_ratio_vs_fp64=fb_rep.vram_ratio_vs_fp64,
+                        stage_dtypes=fb_rep.stage_dtypes,
+                        eps=self.precision_report.eps,
+                        source="fallback_dynamic_range",
+                        dynamic_range_safety_margin=dr.safety_margin,
+                        fallback_reason=dr.reason,
+                    )
+                    self.last_precision_trace = PrecisionTrace(
+                        report=fb_report,
+                        table_bytes=fb_solver.proxy_memory_bytes,
+                        fp64_table_bytes=self.fp64_proxy_memory_bytes,
+                        dynamic_range_safety_margin=dr.safety_margin,
+                        fallback_reason=dr.reason,
+                    )
+                    return fb_solver.evaluate(
+                        charges,
+                        q_weights=q_weights,
+                        in_tree_order=in_tree_order,
+                        include_local=include_local,
+                        transform=tf,
+                        return_device=return_device,
+                        return_work_dtype=eff_return_work,
+                        trace_precision=False,
+                    )
+
         in_is_narrow = in_dtype_orig in (np.dtype(np.float16), np.dtype(np.float32), np.dtype(np.complex64))
         if self.precision_mode == "fp64" or eff_return_work:
             out_ret_dtype = self.proxy_dtype
@@ -3069,4 +3183,11 @@ class DMKBoxTreeSolver:
             for name in stage_dtype_map
             if name in snaps and name in ref_snaps
         ]
-        self.last_precision_trace = PrecisionTrace(report=self.precision_report, stages=entries)
+        self.last_precision_trace = PrecisionTrace(
+            report=self.precision_report,
+            stages=entries,
+            table_bytes=self.proxy_memory_bytes,
+            fp64_table_bytes=self.fp64_proxy_memory_bytes,
+            dynamic_range_safety_margin=self._last_safety_margin,
+            fallback_reason=self.precision_report.fallback_reason,
+        )
