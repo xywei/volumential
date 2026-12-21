@@ -329,8 +329,43 @@ def _decode_zip_member(mv, blob, info):
         with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
             raw = zf.read(info.filename)
 
-    arr = _np_format.read_array(io.BytesIO(raw), allow_pickle=False)
-    return name, arr
+    return name, _read_npy_member(raw)
+
+
+def _read_npy_member(raw):
+    """The array of one ``.npy`` member, read without a copy of the member's bytes.
+
+    The same array as ``numpy.lib.format.read_array(io.BytesIO(raw),
+    allow_pickle=False)``: the header is parsed from its first bytes and the
+    data copied once, straight from *raw* into the array.  Headers of other
+    versions, and object dtypes (which that call refuses), are left to it.
+    """
+    mv = memoryview(raw).cast("B")
+    header = io.BytesIO(mv[:min(len(mv), 1 << 18)])
+    version = _np_format.read_magic(header)
+    if version == (1, 0):
+        read_header = _np_format.read_array_header_1_0
+    elif version == (2, 0):
+        read_header = _np_format.read_array_header_2_0
+    else:
+        return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
+    shape, fortran_order, dtype = read_header(header)
+    if dtype.hasobject:
+        return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
+    count = 1
+    for extent in shape:
+        count *= int(extent)
+    offset = header.tell()
+    if len(mv) - offset < count * dtype.itemsize:
+        raise ValueError("npy member is shorter than its header states")
+    data = (
+        np.frombuffer(mv, dtype=dtype, count=count, offset=offset).copy()
+        if count
+        else np.ndarray(0, dtype=dtype)
+    )
+    if fortran_order:
+        return data.reshape(shape[::-1]).transpose()
+    return data.reshape(shape)
 
 
 def _deserialize_table_payload(blob, *, max_workers=None):
