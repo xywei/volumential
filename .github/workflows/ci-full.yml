@@ -173,12 +173,14 @@ jobs:
           # environment the tests run in: a work-group that needs 1 MiB of
           # worker stack, once without it as a control (which reports whether
           # it is still needed), once with it in the Python the tests run in.
-          python .github/scripts/check_pocl_worker_stack.py control
+          # The control's pid keeps its crash report out of the last step's.
+          python .github/scripts/check_pocl_worker_stack.py control \
+            "$RUNNER_TEMP/control-pid"
           # Crash reports from here on belong to this run (see the last step).
           touch "$RUNNER_TEMP/tests-started"
           if ! MACOS_THREAD_STACK_REPORT=1 "$RUNNER_TEMP/python" \
               .github/scripts/check_pocl_worker_stack.py; then
-            echo "::error::PoCL's worker threads lack the stack a large work-group needs; see .github/scripts/macos_thread_stack.c"
+            echo "::error::the PoCL worker-stack check failed (output above); if it crashed, PoCL's workers lack the stack a large work-group needs, see .github/scripts/macos_thread_stack.c"
             exit 1
           fi
 
@@ -191,20 +193,14 @@ jobs:
       # faulthandler prints the Python threads only, so when a native thread
       # crashes (a PoCL worker, as above) the log shows the main thread and
       # nothing of the one that crashed.  macOS keeps a report of it.
-      # Only reports written after the tests started, so that a crash of
-      # another process cannot pass for the test run's.
+      # Only reports written after the tests started, and not the control's,
+      # so that a crash of another process cannot pass for the test run's.
+      # The script prints and copies the same reports.
       - name: Native crash reports
         if: failure()
         run: |
-          started="$RUNNER_TEMP/tests-started"
-          if [ ! -e "$started" ]; then
-            echo "the tests did not start; no crash reports to show"
-            exit 0
-          fi
-          python3 .github/scripts/macos_crash_reports.py "$(stat -f %m "$started")"
-          mkdir -p crash-reports
-          find ~/Library/Logs/DiagnosticReports -name 'python*.ips' \
-            -newer "$started" -exec cp {} crash-reports/ \; || true
+          python3 .github/scripts/macos_crash_reports.py \
+            "$RUNNER_TEMP/tests-started" crash-reports "$RUNNER_TEMP/control-pid"
       - name: Upload native crash reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

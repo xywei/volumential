@@ -216,7 +216,8 @@ worker's stack. It runs once without the interposer, as a control that
 crashes while the interposer is needed and posts a notice once it is not,
 and once with it, in the Python the tests run in; the job fails if that run
 does. When the test run fails, a last step prints the crashed thread from
-the macOS crash reports written since the tests started.
+the macOS crash reports written since the tests started, the control's left
+out, and uploads the same reports.
 
 The full-accuracy job runs on a GitHub-hosted CPU runner, on the PoCL CPU that
 `PYOPENCL_CTX=portable:0` selects: the marked tests build their context from

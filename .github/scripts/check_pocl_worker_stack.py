@@ -1,7 +1,7 @@
 """Check that PoCL's CPU workers have the stack a large work-group needs.
 
 usage:
-    python check_pocl_worker_stack.py control
+    python check_pocl_worker_stack.py control [PID_FILE]
     $PY_EXE check_pocl_worker_stack.py
 
 The kernel below keeps 8 KiB of private data per work-item across a barrier,
@@ -11,7 +11,9 @@ stack of the worker thread that runs the group.  On macOS PoCL's workers get
 
 ``control`` runs the kernel in a child process with the default stack and
 reports whether it still crashes, that is, whether the interposer is still
-needed; it never fails.  Without an argument, run under the wrapper that
+needed; it never fails.  It writes the child's pid to PID_FILE, if given, so
+that the crash report of the control can be told from the test run's.
+Without an argument, run under the wrapper that
 loads the interposer, it runs the kernel in this process and fails (or
 crashes) if the workers' stacks are too small, and it fails if
 DYLD_INSERT_LIBRARIES reached this process's environment, which every
@@ -21,8 +23,10 @@ subprocess would inherit.  PYOPENCL_CTX selects the device.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -65,26 +69,39 @@ def run_kernel() -> None:
         raise SystemExit("big_private computed wrong values")
 
 
-def control() -> None:
+def control(pid_file: str | None) -> None:
     env = {k: v for k, v in os.environ.items() if k != "DYLD_INSERT_LIBRARIES"}
+    child = subprocess.Popen(
+        [sys.executable, __file__, "kernel"], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if pid_file:
+        # So that macos_crash_reports.py can leave this crash out.
+        Path(pid_file).write_text(f"{child.pid}\n")
     try:
-        result = subprocess.run(
-            [sys.executable, __file__, "kernel"], env=env,
-            capture_output=True, text=True, check=False, timeout=600)
+        _, stderr = child.communicate(timeout=600)
     except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate()
         print("control: the 1 MiB work-group hung with the default thread "
               "stack; the interposer is still needed")
         return
-    if result.returncode == 0:
+    if child.returncode == 0:
         print("::notice::control: a 1 MiB work-group ran on PoCL's workers "
               "with the default thread stack; the thread-stack interposer "
               "may no longer be needed")
-    else:
-        fault = next((line for line in result.stderr.splitlines()
-                      if line.startswith("Fatal Python error")), "")
+    elif child.returncode < 0:
+        try:
+            name = signal.Signals(-child.returncode).name
+        except ValueError:
+            name = f"signal {-child.returncode}"
         print(f"control: with the default thread stack the 1 MiB work-group "
-              f"crashed (exit {result.returncode}) {fault}".rstrip()
-              + "; as expected, the interposer is still needed")
+              f"crashed ({name}); as expected, the interposer is still needed")
+    else:
+        # An error, not a crash: it says nothing about the stack.
+        tail = "\n".join(stderr.splitlines()[-20:])
+        print(f"::warning::control: the kernel failed without crashing "
+              f"(exit {child.returncode}), so the control is void; its "
+              f"output:\n{tail}")
 
 
 def main() -> None:
@@ -92,7 +109,7 @@ def main() -> None:
     if arg == "kernel":
         run_kernel()
     elif arg == "control":
-        control()
+        control(sys.argv[2] if len(sys.argv) > 2 else None)
     elif not arg:
         if "DYLD_INSERT_LIBRARIES" in os.environ:
             raise SystemExit("DYLD_INSERT_LIBRARIES is in Python's environment, "
