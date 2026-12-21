@@ -11,6 +11,28 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#345](https://github.com/xywei/volumential/pull/345): apply List 1 from
+  a symmetry-reduced table without any array over the whole table. The
+  payload preparation reads each entry's stored position and sign through
+  the closed-form fold
+  ({class}`~volumential.tables.orbits.ReducedEntryMap`,
+  {func}`~volumential.tables.orbits.reduced_entry_map`), a window of whole
+  source rows of one case at a time, and forms only the dense
+  canonical-orbit blocks it multiplies by; the table cache stores a payload
+  above {data}`~volumential.tables.cache.PAYLOAD_CHUNK_BYTES` (256 MiB) in
+  chunks checked by length and CRC-32, so a whole 3D gradient table at
+  order 14 (a 1.05 GB payload, above SQLite's $10^9$-byte value limit)
+  registers, loads and applies List 1 within 8 GiB. The payload arrays,
+  the blocks, the PDE-conforming compressed operators and the List 1
+  outputs are bitwise those of the release before wherever it runs; List 1
+  of a 3D gradient table at order 10 takes 13.8 s and 0.9 GiB (27.9 s and
+  4.9 GiB before), and it now runs at orders 11 to 14, where it needed more
+  than 8 GiB before ({doc}`benchmarks/identity-attained-order`). **What
+  changes for existing callers:** nothing in a table, a route, a default
+  or an order limit, and the cache schema stays 5.0; an existing cache
+  keeps working, but a release before this one treats a chunked record as
+  corrupt, rebuilding it when the cache is writable and refusing it when
+  read-only ({doc}`user-guide/identity-tables`).
 : [#344](https://github.com/xywei/volumential/pull/344): list the orbit
   representatives of a table with a signed symmetry group (axis, source
   and directional derivatives, tensor components) in closed form, and fold
