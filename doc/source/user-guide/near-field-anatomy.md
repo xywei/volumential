@@ -89,10 +89,10 @@ axis, and the local expansion is formed from those nodes
 ({mod}`volumential.fmm.list4`). That brings the error of these
 pairs below that of the other far pairs. The wranglers' `list4_upsampling` sets
 the factor 1.5, and `1` gives point quadrature at the box's own nodes. The
-default is 1.5 in 2-D, where the finer rule added 1.7 to 4% to the near-field
-time on a CPU device, and 1 in 3-D, where it added 1.5 to 45%, and 10% or more
-on six of the ten trees and orders measured; pass `list4_upsampling=1.5` to
-turn it on there.
+default is 1.5 in both 2-D and 3-D; in 3-D, binary64 scalar Laplace wranglers
+automatically enable the :math:`B_3`-canonical precomputed geometry-group P2L
+path (`list4_precompute="auto"`), keeping both first-call and warm-solve
+overhead negligible.
 
 What it changes in the total error depends on how much of the tree is grading.
 The max error against the exact solution, for 2-D Laplace at FMM order 25 and
@@ -114,45 +114,39 @@ The first tree is the one of the graded-tree test; there the List 4 pairs were
 the choice of the rule and its cost are in
 [#204](https://github.com/xywei/volumential/pull/204).
 
-### List 4 upsampling and reuse on a fixed 3-D tree
+### List 4 upsampling and precomputed 3-D geometry groups
 
 Upsampling uses 1D sum-factorized contractions along each axis
 ({mod}`volumential.fmm.list4`, $O(d q_f q^d)$ work on host BLAS
 or on-device `actx.einsum` without host round-trips).
 
-For repeated binary64 Laplace solves with the sumpy backend, pass
-`list4_upsampling=1.5, list4_precompute=True` to the wrangler to enable the
-precomputed geometry-matrix path ({mod}`volumential.fmm.list4`).
-The first call uses sumpy's P2L operator to evaluate unit sources on the finer
-rule, then composes those coefficients with the quadrature interpolation
-matrix — one matrix per target level, source level, and center displacement.
-Later calls on the same traversal apply the cached matrices directly to the
-current source strengths.
+For binary64 scalar 3-D Laplace solves with the sumpy backend,
+`list4_precompute="auto"` (the default) automatically enables the precomputed
+geometry-group path ({mod}`volumential.fmm.list4`); pass
+`list4_precompute=False` to force direct upsampled P2L or `list4_upsampling=1`
+to restore point quadrature.
 
-Each cached geometry requires roughly eight bytes times the number of local
-coefficients times the number of coarse nodes, plus the gather and target
-indices. Include the first-call setup time when measuring single solves and
-record warm times separately for repeated solves. The 3-D default is point
-quadrature.
-
-#### 3D dimensionless octant-reflection List 4 P2L
+#### 3D dimensionless $B_3$-canonical List 4 P2L
 
 For 3D Laplace `VolumeTaylorLocalExpansionBase` expansions with
 `use_rscale=True`, {func}`~volumential.fmm.list4.build_geometry_groups` does
-not evaluate a separate P2L matrix for every physical displacement and level.
+not invoke sumpy's OpenCL P2L kernel for every physical displacement and level.
 On a 2:1 balanced 3D stencil, a coarser List 4 source box of width $h$ lies at
 normalized center displacement $|\mathbf{c}_t - \mathbf{c}_s| / h \in \{1/4, 3/4, 5/4\}^3$
 outside the $2^3$ touching List 1 core, giving $3^3 - 2^3 = 19$ positive-octant
-geometries ($19 \times 8 = 152$ physical displacements per graded level, e.g.
-304 geometry/level pairs across two graded levels).
+geometries ($19 \times 8 = 152$ physical displacements per graded level).
 
-Exploiting **octant reflection symmetry** (8 reflections via coarse-node
-permutations `perms` and Taylor parity `signs`) and Laplace $1/h$ scale
-homogeneity collapses all physical geometry/level pairs across the entire tree
-into at most **19 canonical positive-octant unit-box P2L maps** cached once and
-scaled by $1/h$ per level. {func}`~volumential.fmm.list4.apply_geometry_groups`
+Exploiting full **$B_3$ cube symmetry** (8 octant reflections via coarse-node
+permutations `perms` and Taylor parity `signs`, combined with 6 axis
+permutations reducing the 19 positive-octant geometries to **6 canonical
+orbits**) and Laplace $1/h$ scale homogeneity evaluates only 6 dimensionless
+unit-box P2L maps via the exact 3D Laplace Taylor recurrence, contracts once
+along the three tensor axes with the 1-D Gauss upsampling matrix, caches the
+dimensionless bank per `(q_order, fine_order, order)`, and scales each level's
+bank by `(level_rscale / h)**deg / h`. {func}`~volumential.fmm.list4.apply_geometry_groups`
 then launches one checked Loopty 0.8 kernel per target level over count-free
-`Ragged["pairs"]` CSR rows (see {doc}`../design-notes/loopty-kernels`):
+`Ragged["pairs"]` CSR rows directly from the coarse $q^3$ source strengths
+(zero runtime interpolation to fine nodes; see {doc}`../design-notes/loopty-kernels`):
 
 ```{literalinclude} ../../../volumential/fmm/list4.py
 :language: python
@@ -166,13 +160,12 @@ then launches one checked Loopty 0.8 kernel per target level over count-free
 :caption: volumential/fmm/list4.py — list4_geometry_schedule
 ```
 
-On the ten graded trees measured at FMM order 15, the cached finer rule had a
-lower warm P2L time than point quadrature on both the CPU and GPU tested.
-After batching the matrix construction, recovering the setup cost took an
-estimated 16 to 50 solves on the same tree on CPU (1 to 9 solves on GPU).
-Rebuilding the traversal starts a new amortization period. See the
-[CPU and GPU measurements](https://github.com/xywei/volumential/issues/205)
-for timings by tree and quadrature order.
+Because the 6-orbit dimensionless unit-box bank is computed analytically in
+milliseconds and cached per `(q_order, fine_order, order)` independently of
+the tree, both first-call and warm-solve List 4 P2L times stay below or
+within a few percent of point quadrature on all ten graded 3-D trees of
+[#205](https://github.com/xywei/volumential/issues/205), allowing
+`list4_upsampling=1.5` to be enabled by default in 3-D as well.
 
 ## Where symmetry enters
 
