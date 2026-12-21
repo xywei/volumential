@@ -323,6 +323,29 @@ def test_the_row_fold_equals_the_fold_of_the_ids(dim, q, kinds):
                 assert _same(sign, want[1]), (kind, case_id, s0)
 
 
+def test_distinct_counts_equal_numpy_unique():
+    rng = np.random.default_rng(5)
+    cases = [np.arange(0), np.arange(1), np.arange(10, 40, 3),
+             rng.integers(0, 50, 1000), np.sort(rng.integers(0, 50, 1000)),
+             np.full(17, 4)]
+    for ids in cases:
+        for chunk in (1, 7, 1 << 20):
+            assert (orbits._distinct_count(ids.astype(np.int64), chunk=chunk)
+                    == len(np.unique(ids)))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128, np.float32])
+def test_packing_casts_narrow_signs_as_a_whole_cast_would(dtype):
+    tables = _levels(2, 3, "target-dx", dtype)
+    ids, _ = tables[0].get_reduced_table_data()
+    rng = np.random.default_rng(9)
+    layout = np.where(rng.random(ids.size) < 0.1, -1, ids).astype(np.int64)
+    signs = rng.choice(np.array([-1, 1], dtype=np.int8), ids.size)
+    narrow = _pack_level_tables(tables, layout, signs, np.dtype(dtype), chunk=7)
+    wide = _pack_level_tables(tables, layout, signs.astype(dtype), np.dtype(dtype))
+    assert all(_same(a, b) for a, b in zip(narrow, wide, strict=True))
+
+
 def test_reduced_entry_map_reads_every_entry_as_the_unfold():
     table = _reduced_table(3, 2, "target-dx")
     emap = orbits.reduced_entry_map(table)
