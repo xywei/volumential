@@ -16,28 +16,28 @@ import zlib
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, is_dataclass
+from functools import lru_cache
 from urllib.parse import quote
 
 import numpy as np
 from numpy.lib import format as _np_format
 
-from volumential.tables import table as _table_mod
 from volumential.kernels.free_space import (
     CahnHilliardKernel,
     ConstantKernel,
     _CahnHilliardLaplacianKernel,
-    _compute_cahn_hilliard_lambdas,
     _extract_cahn_hilliard_coefficients,
     _uses_screened_derivative_table,
     _uses_tensor_component_symmetry,
 )
+from volumential.tables import table as _table_mod
+from volumential.tables.orbits import _cached_list1_gallery, _make_case_encoder
 from volumential.tables.table import (
     DUFFY_BUILD_ROUTINGS,
     EXTERNAL_TABLE_BUILD_METHOD,
     DuffyBuildConfig,
     NearFieldInteractionTable,
     _duffy_fallback_is_disabled,
-    _real_points,
     _require_integrable_duffy_kernel,
 )
 
@@ -49,54 +49,31 @@ _VALID_BUILDERS = ("auto", "identity", "duffy")
 _IDENTITY_BENIGN_TABLE_KWARGS = frozenset({"progress_bar", "queue", "cl_ctx", "verbose"})
 TABLE_CACHE_SCHEMA_VERSION = "5.0"
 
-#: Largest serialized table payload, in bytes, the cache stores as one SQLite
-#: value.  A larger payload is stored in chunks of at most this many bytes
-#: (and never more than half the connection's ``SQLITE_LIMIT_LENGTH``, the
-#: largest value SQLite accepts, 1e9 bytes by default), with a small manifest
-#: in the record's ``payload`` column; reading reassembles it and checks its
-#: length and CRC-32 before the record's own checksum is checked as usual.
-#: The serialized bytes, and so every stored array and checksum, are the same
-#: either way.
+#: Largest serialized table payload, in bytes, stored as one SQLite value.
+#: Larger payloads are stored in chunks of at most this size (and at most half
+#: ``SQLITE_LIMIT_LENGTH``) with a CRC-32 manifest in ``payload``.
 PAYLOAD_CHUNK_BYTES = 1 << 28
 _PAYLOAD_MANIFEST_MAGIC = b"VLPCHNK1"
 
-_PAYLOAD_OWNED_ATTRIBUTES = frozenset({
-    "build_routing",
-    "build_fallback_reason",
-    "builder_revision",
-})
-_DTYPE_CONSTRAINED_PAYLOAD_ARRAYS = (
-    "mode_normalizers",
-    "kernel_exterior_normalizers",
+_PAYLOAD_OWNED_ATTRIBUTES = frozenset(
+    {"build_routing", "build_fallback_reason", "builder_revision"}
 )
+_DTYPE_CONSTRAINED_PAYLOAD_ARRAYS = ("mode_normalizers", "kernel_exterior_normalizers")
 _CHECKSUMMED_RECORD_FIELDS = (
-    "n_q_points",
-    "quad_order",
-    "n_pairs",
-    "source_box_extent",
-    "case_encoding_base",
-    "case_encoding_shift",
-    "build_method",
-    "kernel_type_cached",
+    "n_q_points", "quad_order", "n_pairs", "source_box_extent",
+    "case_encoding_base", "case_encoding_shift", "build_method", "kernel_type_cached",
 )
 _SUPPORTED_KERNELS = (
-    "Biharmonic",
-    "Laplace",
-    "Laplace-Dx",
-    "Laplace-Dy",
-    "Laplace-Dz",
-    "Constant",
-    "Yukawa",
-    "Yukawa-Dx",
-    "Yukawa-Dy",
-    "Yukawa-Dz",
-    "Cahn-Hilliard",
-    "Cahn-Hilliard-Laplacian",
-    "Cahn-Hilliard-Dx",
-    "Cahn-Hilliard-Dy",
-    "Cahn-Hilliard-Laplacian-Dx",
-    "Cahn-Hilliard-Laplacian-Dy",
+    "Biharmonic", "Laplace", "Laplace-Dx", "Laplace-Dy", "Laplace-Dz",
+    "Constant", "Yukawa", "Yukawa-Dx", "Yukawa-Dy", "Yukawa-Dz",
+    "Cahn-Hilliard", "Cahn-Hilliard-Laplacian", "Cahn-Hilliard-Dx",
+    "Cahn-Hilliard-Dy", "Cahn-Hilliard-Laplacian-Dx", "Cahn-Hilliard-Laplacian-Dy",
 )
+_SLOT_WHERE = "dim=? AND kernel_type=? AND q_order=? AND source_box_level=?"
+_ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
+_ZIP_EOCD_MAGIC = b"PK\x05\x06"
+_NPY_MAGIC_PREFIX = b"\x93NUMPY"
+_PARALLEL_DECOMPRESS_MIN_BYTES = 4 * 1024 * 1024
 
 
 # {{{ request / spec dataclasses
@@ -112,10 +89,10 @@ class KernelSpec:
     @classmethod
     def from_args(cls, dim, kernel_type):
         """Normalize raw *dim* and *kernel_type* arguments."""
-        dim_int = int(dim)
-        if dim_int <= 0:
-            raise ValueError(f"dim must be positive, got {dim_int}")
-        return cls(dim=dim_int, kernel_type=str(kernel_type))
+        d = int(dim)
+        if d <= 0:
+            raise ValueError(f"dim must be positive, got {d}")
+        return cls(dim=d, kernel_type=str(kernel_type))
 
 
 @dataclass(frozen=True)
@@ -128,15 +105,12 @@ class TableDiscretization:
     @classmethod
     def from_args(cls, q_order, source_box_level=0):
         """Normalize raw *q_order* and *source_box_level* arguments."""
-        q_order_int = int(q_order)
-        level_int = int(source_box_level)
-        if q_order_int <= 0:
-            raise ValueError(f"q_order must be positive, got {q_order_int}")
-        if level_int < 0:
-            raise ValueError(
-                f"source_box_level must be non-negative, got {level_int}"
-            )
-        return cls(q_order=q_order_int, source_box_level=level_int)
+        q, lev = int(q_order), int(source_box_level)
+        if q <= 0:
+            raise ValueError(f"q_order must be positive, got {q}")
+        if lev < 0:
+            raise ValueError(f"source_box_level must be non-negative, got {lev}")
+        return cls(q_order=q, source_box_level=lev)
 
 
 @dataclass(frozen=True)
@@ -198,57 +172,45 @@ class UnverifiedBuildRoutingError(RuntimeError):
 # }}}
 
 
-# {{{ serialization and checksums
+# {{{ serialization, decompression, and checksums
 
 
 def _validate_builder(builder):
-    """Validate and return the table-builder routing mode."""
     if builder not in _VALID_BUILDERS:
-        raise ValueError(
-            f"Unknown builder {builder!r}; expected one of {_VALID_BUILDERS}"
-        )
+        raise ValueError(f"Unknown builder {builder!r}; expected one of {_VALID_BUILDERS}")
     return builder
 
 
 def _is_duffy_build_method(build_method):
-    """Return ``True`` for the ``build_method`` of a record Duffy quadrature built."""
     return build_method is None or build_method == _TABLE_BUILD_METHOD
 
 
 def _describe_slot(req):
-    return (
-        f"(dim={req.dim}, kernel={req.kernel_type!r}, q={req.q_order}, "
-        f"level={req.source_box_level})"
-    )
+    return f"(dim={req.dim}, kernel={req.kernel_type!r}, q={req.q_order}, level={req.source_box_level})"
 
 
 def _sqlite_uri(filename, mode):
-    quoted = quote(str(filename), safe="/\\:")
-    return f"file:{quoted}?mode={mode}"
+    return f"file:{quote(str(filename), safe='/\\:')}?mode={mode}"
 
 
 def _build_table_payload_dict(table):
+    is_red = bool(getattr(table, "table_data_is_symmetry_reduced", False))
     arrays = {
         "q_points": np.asarray(table.q_points),
         "mode_normalizers": np.asarray(table.mode_normalizers),
         "kernel_exterior_normalizers": np.asarray(table.kernel_exterior_normalizers),
         "interaction_case_vecs": np.asarray(table.interaction_case_vecs),
         "case_indices": np.asarray(table.case_indices),
-        "table_data_is_symmetry_reduced": np.array(
-            [1 if getattr(table, "table_data_is_symmetry_reduced", False) else 0],
-            dtype=np.int8,
-        ),
+        "table_data_is_symmetry_reduced": np.array([1 if is_red else 0], dtype=np.int8),
     }
     if getattr(table, "symmetry_source_direction", None) is not None:
         arrays["symmetry_source_direction"] = np.asarray(
             table.symmetry_source_direction, dtype=np.float64
         )
-    if getattr(table, "table_data_is_symmetry_reduced", False) and hasattr(
-        table, "get_reduced_table_data"
-    ):
-        reduced_ids, reduced_vals = table.get_reduced_table_data()
-        arrays["reduced_entry_ids"] = np.asarray(reduced_ids, dtype=np.int64)
-        arrays["reduced_data"] = np.asarray(reduced_vals)
+    if is_red and hasattr(table, "get_reduced_table_data"):
+        rids, rvals = table.get_reduced_table_data()
+        arrays["reduced_entry_ids"] = np.asarray(rids, dtype=np.int64)
+        arrays["reduced_data"] = np.asarray(rvals)
     else:
         arrays["data"] = np.asarray(table.data)
 
@@ -261,103 +223,56 @@ def _build_table_payload_dict(table):
     return arrays
 
 
-_ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
-_ZIP_EOCD_MAGIC = b"PK\x05\x06"
-_NPY_MAGIC_PREFIX = b"\x93NUMPY"
-_PARALLEL_DECOMPRESS_MIN_BYTES = 64 * 1024
-
-
 def _serialize_table_payload(table, *, _payload=None, compressed=False):
     buf = io.BytesIO()
     arrays = _build_table_payload_dict(table) if _payload is None else _payload
-    if compressed:
-        np.savez_compressed(buf, **arrays)
-    else:
-        np.savez(buf, **arrays)
+    (np.savez_compressed if compressed else np.savez)(buf, **arrays)
     return buf.getvalue()
 
 
 def _resolve_decompress_workers(n_tasks, total_bytes, max_workers):
     if max_workers is not None:
-        workers = int(max_workers)
-        if workers < 1:
-            raise ValueError(f"max_workers must be >= 1, got {workers}")
-        return min(workers, max(int(n_tasks), 1))
+        w = int(max_workers)
+        if w < 1:
+            raise ValueError(f"max_workers must be >= 1, got {w}")
+        return min(w, max(int(n_tasks), 1))
     if n_tasks <= 1 or total_bytes < _PARALLEL_DECOMPRESS_MIN_BYTES:
         return 1
     return min(int(n_tasks), os.cpu_count() or 1, 16)
 
 
-def _decode_zip_member(mv, blob, info):
-    """Decompress and decode one ``.npy`` ZIP archive member thread-safely."""
-    name = info.filename[:-4] if info.filename.endswith(".npy") else info.filename
-    raw = None
-    if (
-        not (info.flag_bits & 0x1)
-        and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-        and info.header_offset >= 0
-        and info.header_offset + 30 <= len(mv)
-        and mv[info.header_offset : info.header_offset + 4] == _ZIP_LOCAL_HEADER_MAGIC
-    ):
-        fname_len, extra_len = struct.unpack_from("<HH", mv, info.header_offset + 26)
-        data_start = info.header_offset + 30 + fname_len + extra_len
-        data_end = data_start + info.compress_size
-        if data_end <= len(mv):
-            if (
-                info.compress_type == zipfile.ZIP_STORED
-                and info.compress_size == info.file_size
-            ):
-                raw_slice = mv[data_start:data_end]
-                if (zlib.crc32(raw_slice) & 0xFFFFFFFF) != info.CRC:
-                    raise zipfile.BadZipFile(f"Bad CRC-32 for file {info.filename!r}")
-                raw = raw_slice
-            elif info.compress_type == zipfile.ZIP_DEFLATED:
-                comp_slice = mv[data_start:data_end]
-                try:
-                    raw_bytes = zlib.decompress(comp_slice, -zlib.MAX_WBITS)
-                except zlib.error as exc:
-                    raise zipfile.BadZipFile(
-                        f"Corrupt deflate stream for file {info.filename!r}"
-                    ) from exc
-                if (
-                    len(raw_bytes) != info.file_size
-                    or (zlib.crc32(raw_bytes) & 0xFFFFFFFF) != info.CRC
-                ):
-                    raise zipfile.BadZipFile(f"Bad CRC-32 for file {info.filename!r}")
-                raw = raw_bytes
-
-    if raw is None:
-        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
-            raw = zf.read(info.filename)
-
-    return name, _read_npy_member(raw)
+@lru_cache(maxsize=256)
+def _parse_npy_header_cached(version: tuple[int, int], header_bytes: bytes):
+    """Parse a v1.0/v2.0 ``.npy`` header once per distinct header byte string."""
+    buf = io.BytesIO(header_bytes)
+    reader = _np_format.read_array_header_1_0 if version == (1, 0) else _np_format.read_array_header_2_0
+    return reader(buf)
 
 
 def _read_npy_member(raw):
-    """The array of one ``.npy`` member, read without a copy of the member's bytes.
-
-    The same array as ``numpy.lib.format.read_array(io.BytesIO(raw),
-    allow_pickle=False)``: the header is parsed from its first bytes and the
-    data copied once, straight from *raw* into the array.  Headers of other
-    versions, object dtypes (which that call refuses) and zero-width dtypes
-    (which hold no data to copy) are left to it.
-    """
+    """Read one ``.npy`` member without copying its buffer twice."""
     mv = memoryview(raw).cast("B")
-    header = io.BytesIO(mv[:min(len(mv), 1 << 18)])
-    version = _np_format.read_magic(header)
-    if version == (1, 0):
-        read_header = _np_format.read_array_header_1_0
-    elif version == (2, 0):
-        read_header = _np_format.read_array_header_2_0
+    if len(mv) < 10 or bytes(mv[:6]) != _NPY_MAGIC_PREFIX:
+        return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
+    ver = (int(mv[6]), int(mv[7]))
+    if ver == (1, 0):
+        hdr_len = struct.unpack_from("<H", mv, 8)[0]
+        offset = 10 + hdr_len
+    elif ver == (2, 0):
+        if len(mv) < 12:
+            return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
+        hdr_len = struct.unpack_from("<I", mv, 8)[0]
+        offset = 12 + hdr_len
     else:
         return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
-    shape, fortran_order, dtype = read_header(header)
+    if offset > len(mv):
+        return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
+    shape, fortran, dtype = _parse_npy_header_cached(ver, bytes(mv[8:offset]))
     if dtype.hasobject or dtype.itemsize == 0:
         return _np_format.read_array(io.BytesIO(mv), allow_pickle=False)
     count = 1
-    for extent in shape:
-        count *= int(extent)
-    offset = header.tell()
+    for ext in shape:
+        count *= int(ext)
     if len(mv) - offset < count * dtype.itemsize:
         raise ValueError("npy member is shorter than its header states")
     data = (
@@ -365,36 +280,60 @@ def _read_npy_member(raw):
         if count
         else np.ndarray(0, dtype=dtype)
     )
-    if fortran_order:
-        return data.reshape(shape[::-1]).transpose()
-    return data.reshape(shape)
+    return data.reshape(shape[::-1]).transpose() if fortran else data.reshape(shape)
+
+
+def _decode_zip_member(mv, blob, info):
+    """Decompress and decode one ``.npy`` ZIP archive member thread-safely."""
+    name = info.filename[:-4] if info.filename.endswith(".npy") else info.filename
+    raw = None
+    off = info.header_offset
+    if (
+        not (info.flag_bits & 0x1)
+        and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+        and off >= 0
+        and off + 30 <= len(mv)
+        and mv[off : off + 4] == _ZIP_LOCAL_HEADER_MAGIC
+    ):
+        fn_len, ex_len = struct.unpack_from("<HH", mv, off + 26)
+        start = off + 30 + fn_len + ex_len
+        end = start + info.compress_size
+        if end <= len(mv):
+            if info.compress_type == zipfile.ZIP_STORED and info.compress_size == info.file_size:
+                raw_slice = mv[start:end]
+                if (zlib.crc32(raw_slice) & 0xFFFFFFFF) != info.CRC:
+                    raise zipfile.BadZipFile(f"Bad CRC-32 for file {info.filename!r}")
+                raw = raw_slice
+            elif info.compress_type == zipfile.ZIP_DEFLATED:
+                try:
+                    raw_bytes = zlib.decompress(mv[start:end], -zlib.MAX_WBITS)
+                except zlib.error as exc:
+                    raise zipfile.BadZipFile(f"Corrupt deflate stream for file {info.filename!r}") from exc
+                if len(raw_bytes) != info.file_size or (zlib.crc32(raw_bytes) & 0xFFFFFFFF) != info.CRC:
+                    raise zipfile.BadZipFile(f"Bad CRC-32 for file {info.filename!r}")
+                raw = raw_bytes
+    if raw is None:
+        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+            raw = zf.read(info.filename)
+    return name, _read_npy_member(raw)
 
 
 def _deserialize_table_payload(blob, *, max_workers=None):
-    """Deserialize an SQLite ``.npz`` payload BLOB with parallel thread decompression.
-
-    Extracts ZIP members concurrently via :class:`~concurrent.futures.ThreadPoolExecutor`
-    using GIL-releasing ``zlib`` decompression and CRC-32 verification while
-    preserving exact compatibility with :func:`numpy.load`.
-    """
+    """Deserialize an SQLite ``.npz`` payload BLOB (parallelized above 4 MiB)."""
     mv = memoryview(blob).cast("B")
     with zipfile.ZipFile(io.BytesIO(mv), "r") as zf:
         infos = zf.infolist()
     if not infos:
         return {}
-
-    total_bytes = sum(max(int(i.compress_size), int(i.file_size)) for i in infos)
-    workers = _resolve_decompress_workers(len(infos), total_bytes, max_workers)
+    total = sum(max(int(i.compress_size), int(i.file_size)) for i in infos)
+    workers = _resolve_decompress_workers(len(infos), total, max_workers)
     if workers <= 1:
         return dict(_decode_zip_member(mv, blob, info) for info in infos)
-
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        decoded = list(ex.map(lambda info: _decode_zip_member(mv, blob, info), infos))
-    return dict(decoded)
+        return dict(ex.map(lambda info: _decode_zip_member(mv, blob, info), infos))
 
 
 def _decompress_single_orbit_blob(blob):
-    """Decompress one ``.npz``, raw ``.npy``, or ``zlib``-compressed orbit blob."""
     mv = memoryview(blob).cast("B")
     prefix = bytes(mv[:6])
     if prefix.startswith((_ZIP_LOCAL_HEADER_MAGIC, _ZIP_EOCD_MAGIC)):
@@ -413,42 +352,27 @@ def _decompress_single_orbit_blob(blob):
 def decompress_orbit_blobs(blobs, *, max_workers=None):
     """Decompress and unpack SQLite/orbit blobs in parallel via ``ThreadPoolExecutor``.
 
-    Accepts either a mapping ``{key: blob}`` or a sequence ``[blob, ...]`` where
-    each blob is a ``zlib``-compressed ``.npy`` buffer, an uncompressed ``.npy``
-    buffer, or a ``.npz`` (ZIP) archive. Returns a matching ``dict`` or ``list``
-    with bit-exact parity against sequential ``max_workers=1`` execution.
+    Accepts either a mapping ``{key: blob}`` or a sequence ``[blob, ...]`` and
+    returns a matching ``dict`` or ``list`` with bit-exact parity against
+    sequential ``max_workers=1`` execution.
     """
-    is_mapping = isinstance(blobs, Mapping)
-    if is_mapping:
-        keys = list(blobs.keys())
-        items = [blobs[k] for k in keys]
-    else:
-        keys = None
-        items = list(blobs)
-
+    is_map = isinstance(blobs, Mapping)
+    keys = list(blobs.keys()) if is_map else None
+    items = [blobs[k] for k in keys] if is_map else list(blobs)
     if not items:
-        return {} if is_mapping else []
-
-    total_bytes = sum(len(memoryview(b).cast("B")) for b in items)
-    workers = _resolve_decompress_workers(len(items), total_bytes, max_workers)
+        return {} if is_map else []
+    total = sum(len(memoryview(b).cast("B")) for b in items)
+    workers = _resolve_decompress_workers(len(items), total, max_workers)
     if workers <= 1:
         decoded = [_decompress_single_orbit_blob(b) for b in items]
     else:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             decoded = list(ex.map(_decompress_single_orbit_blob, items))
-
-    if is_mapping:
-        assert keys is not None
-        return dict(zip(keys, decoded, strict=True))
-    return decoded
+    return dict(zip(keys, decoded, strict=True)) if is_map else decoded
 
 
 def _is_payload_manifest(blob):
-    """Whether a record's ``payload`` value is the manifest of a chunked payload."""
-    if blob is None:
-        return False
-    head = memoryview(blob).cast("B")[:len(_PAYLOAD_MANIFEST_MAGIC)]
-    return bytes(head) == _PAYLOAD_MANIFEST_MAGIC
+    return blob is not None and bytes(memoryview(blob).cast("B")[: len(_PAYLOAD_MANIFEST_MAGIC)]) == _PAYLOAD_MANIFEST_MAGIC
 
 
 def _payload_checksum_arrays(payload):
@@ -461,18 +385,16 @@ def _payload_checksum_arrays(payload):
 
 
 def _external_payload_checksum(payload):
-    """SHA-256 content digest over all numerical arrays in *payload*."""
     h = hashlib.sha256()
     for name in sorted(payload):
         arr = np.ascontiguousarray(payload[name])
         if arr.dtype.kind == "U":
-            encoded = b"\x00".join(str(s).encode("utf-8") for s in arr.ravel())
             h.update(f"{name}:U:{arr.shape}:".encode("ascii"))
-            h.update(encoded)
+            h.update(b"\x00".join(str(s).encode("utf-8") for s in arr.ravel()))
         else:
             arr = arr.astype(arr.dtype.newbyteorder("<"), copy=False)
             h.update(f"{name}:{arr.dtype.str}:{arr.shape}:".encode("ascii"))
-            h.update(arr.tobytes(order="C"))
+            h.update(memoryview(arr).cast("B"))
         h.update(b"\x01")
     return h.hexdigest()
 
@@ -493,9 +415,8 @@ def _to_stable_jsonable(value):
     return value
 
 
-def _external_registration_checksum(payload, table_request, cache_kwargs, record_fields):
-    """Content + identity SHA-256 digest binding an externally registered table."""
-    filtered_kwargs = {}
+def _external_registration_checksum(payload, req, cache_kwargs, record_fields):
+    filtered = {}
     for k, v in cache_kwargs.items():
         if k == "external_payload_checksum" or v is None:
             continue
@@ -503,16 +424,14 @@ def _external_registration_checksum(payload, table_request, cache_kwargs, record
             _serialize_scalar(v)
         except TypeError:
             continue
-        filtered_kwargs[k] = v
+        filtered[k] = v
     identity = {
         "slot": {
-            "dim": int(table_request.dim),
-            "kernel_type": str(table_request.kernel_type),
-            "q_order": int(table_request.q_order),
-            "source_box_level": int(table_request.source_box_level),
+            "dim": int(req.dim), "kernel_type": str(req.kernel_type),
+            "q_order": int(req.q_order), "source_box_level": int(req.source_box_level),
         },
         "record": {k: record_fields[k] for k in _CHECKSUMMED_RECORD_FIELDS},
-        "kwargs": _to_stable_jsonable(filtered_kwargs),
+        "kwargs": _to_stable_jsonable(filtered),
     }
     h = hashlib.sha256()
     h.update(_external_payload_checksum(payload).encode("ascii"))
@@ -522,15 +441,13 @@ def _external_registration_checksum(payload, table_request, cache_kwargs, record
 
 
 def _unsafe_payload_dtype(payload, target_dtype):
-    """Return ``(name, dtype)`` if any payload array loses precision on cast."""
     target = np.dtype(target_dtype)
     data_key = "reduced_data" if "reduced_data" in payload else "data"
     for name in (data_key, *_DTYPE_CONSTRAINED_PAYLOAD_ARRAYS):
-        if name not in payload:
-            continue
-        arr_dtype = np.asarray(payload[name]).dtype
-        if not np.can_cast(arr_dtype, target, casting="safe"):
-            return name, arr_dtype
+        if name in payload:
+            arr_dt = np.asarray(payload[name]).dtype
+            if not np.can_cast(arr_dt, target, casting="safe"):
+                return name, arr_dt
     return None
 
 
@@ -577,25 +494,21 @@ def _coerce_sqlite_int(value, field_name="value"):
         return int(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         raw = bytes(value)
-        if len(raw) == 4:
-            return int(np.frombuffer(raw, dtype=np.int32)[0])
-        if len(raw) == 8:
-            return int(np.frombuffer(raw, dtype=np.int64)[0])
+        if len(raw) in (4, 8):
+            return int(np.frombuffer(raw, dtype=np.int32 if len(raw) == 4 else np.int64)[0])
     raise TypeError(f"cannot coerce SQLite {field_name}={value!r} to int")
 
 
 def _direct_build_routing(table):
-    """Return the recorded direct-build routing for *table*, or ``'unknown'``."""
     routing = getattr(table, "build_routing", None)
     return "unknown" if routing is None else str(routing)
 
 
 def _direct_build_fallback_reason(table):
-    """Return the recorded scalar-fallback reason for *table*, if any."""
     return getattr(table, "build_fallback_reason", None)
 
 
-def _refuse_unverified_build_routing(table, table_request, build_method=None):
+def _refuse_unverified_build_routing(table, req, build_method=None):
     if not _duffy_fallback_is_disabled() or build_method == EXTERNAL_TABLE_BUILD_METHOD:
         return
     routing = _direct_build_routing(table)
@@ -604,9 +517,8 @@ def _refuse_unverified_build_routing(table, table_request, build_method=None):
     reason = _direct_build_fallback_reason(table) if routing == "scalar-fallback" else None
     detail = f"routing={routing!r}" + (f" ({reason})" if reason else "")
     raise UnverifiedBuildRoutingError(
-        f"cached table (dim={table_request.dim}, kernel={table_request.kernel_type}, "
-        f"q={table_request.q_order}, level={table_request.source_box_level}) rejected "
-        f"under VOLUMENTIAL_DUFFY_NO_FALLBACK: {detail}"
+        f"cached table (dim={req.dim}, kernel={req.kernel_type}, q={req.q_order}, "
+        f"level={req.source_box_level}) rejected under VOLUMENTIAL_DUFFY_NO_FALLBACK: {detail}"
     )
 
 
@@ -621,12 +533,8 @@ class _LazySumpyKernelCallable:
 
     def __call__(self, *coords):
         if self._fn is None:
-            from volumential.tables.table import sumpy_kernel_to_lambda
-
-            self._fn = sumpy_kernel_to_lambda(
-                self._sumpy_knl,
-                fallback_dim=self._dim,
-                parameter_values=self._parameter_values,
+            self._fn = _table_mod.sumpy_kernel_to_lambda(
+                self._sumpy_knl, fallback_dim=self._dim, parameter_values=self._parameter_values
             )
         return self._fn(*coords)
 
@@ -636,23 +544,21 @@ class _LazySumpyKernelCallable:
 
 class NearFieldInteractionTableManager:
     """Manages SQLite-cached construction, lookup, and external registration of
-    :class:`~volumential.tables.table.NearFieldInteractionTable`
-    objects.
+    :class:`~volumential.tables.table.NearFieldInteractionTable` objects.
 
     Tables are keyed by ``(dim, kernel_type, q_order, source_box_level)`` inside
     a single SQLite file and stored in their compact symmetry-reduced ORBIT
     representation.
     """
 
+    _LEGACY_REMOVED_BUILD_CONFIG_KEYS = frozenset({
+        "auto_tune", "auto_tune_tol", "auto_tune_max_regular_order", "auto_tune_max_radial_order",
+    })
+
     def __init__(
-        self,
-        dataset_filename="nft.sqlite",
-        root_extent=1,
-        dtype=np.float64,
-        read_only="auto",
-        **kwargs,
+        self, dataset_filename="nft.sqlite", root_extent=1, dtype=np.float64,
+        read_only="auto", **kwargs,
     ):
-        """Open or initialize the SQLite table cache at *dataset_filename*."""
         self.dtype = dtype
         self.filename = dataset_filename
         self.root_extent = root_extent
@@ -670,16 +576,13 @@ class NearFieldInteractionTableManager:
             except sqlite3.OperationalError:
                 self._read_only = True
                 conn = sqlite3.connect(_sqlite_uri(self.filename, "ro"), uri=True)
-        elif read_only:
-            self._read_only = True
-            conn = sqlite3.connect(_sqlite_uri(self.filename, "ro"), uri=True)
         else:
-            self._read_only = False
-            conn = sqlite3.connect(_sqlite_uri(self.filename, "rwc"), uri=True)
+            self._read_only = bool(read_only)
+            conn = sqlite3.connect(_sqlite_uri(self.filename, "ro" if self._read_only else "rwc"), uri=True)
 
         self.datafile = conn
         self.datafile.row_factory = sqlite3.Row
-        self._configure_connection(self.datafile)
+        self._configure_connection(conn)
         self._init_schema()
         self._initialize_root_extent()
 
@@ -695,87 +598,26 @@ class NearFieldInteractionTableManager:
             logger.warning("Failed to apply SQLite tuning pragmas")
 
     def _create_tables(self):
-        self.datafile.execute(
-            """
-            CREATE TABLE IF NOT EXISTS nearfield_cache (
-                dim INTEGER NOT NULL,
-                kernel_type TEXT NOT NULL,
-                q_order INTEGER NOT NULL,
-                source_box_level INTEGER NOT NULL,
-                n_q_points INTEGER NOT NULL,
-                quad_order INTEGER NOT NULL,
-                n_pairs INTEGER NOT NULL,
-                source_box_extent REAL NOT NULL,
-                source_box_level_stored INTEGER NOT NULL,
-                case_encoding_base INTEGER,
-                case_encoding_shift INTEGER,
-                build_method TEXT,
-                kernel_type_cached TEXT,
-                payload BLOB,
-                PRIMARY KEY (dim, kernel_type, q_order, source_box_level)
-            )
-            """
-        )
-        self.datafile.execute(
-            """
-            CREATE TABLE IF NOT EXISTS nearfield_cache_kwargs (
-                dim INTEGER NOT NULL,
-                kernel_type TEXT NOT NULL,
-                q_order INTEGER NOT NULL,
-                source_box_level INTEGER NOT NULL,
-                key TEXT NOT NULL,
-                value_type TEXT NOT NULL,
-                value_text TEXT NOT NULL,
-                PRIMARY KEY (dim, kernel_type, q_order, source_box_level, key),
-                FOREIGN KEY (dim, kernel_type, q_order, source_box_level)
-                    REFERENCES nearfield_cache (
-                        dim, kernel_type, q_order, source_box_level
-                    ) ON DELETE CASCADE
-            )
-            """
-        )
-        self.datafile.execute(
-            """
-            CREATE TABLE IF NOT EXISTS nearfield_cache_payload_chunks (
-                dim INTEGER NOT NULL,
-                kernel_type TEXT NOT NULL,
-                q_order INTEGER NOT NULL,
-                source_box_level INTEGER NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                data BLOB NOT NULL,
-                PRIMARY KEY (dim, kernel_type, q_order, source_box_level, chunk_index),
-                FOREIGN KEY (dim, kernel_type, q_order, source_box_level)
-                    REFERENCES nearfield_cache (
-                        dim, kernel_type, q_order, source_box_level
-                    ) ON DELETE CASCADE
-            )
-            """
-        )
-        self.datafile.execute(
-            """
-            CREATE TABLE IF NOT EXISTS nearfield_cache_meta (
-                key TEXT PRIMARY KEY,
-                value_type TEXT NOT NULL,
-                value_text TEXT NOT NULL
-            )
-            """
-        )
+        slot_cols = "dim INTEGER NOT NULL, kernel_type TEXT NOT NULL, q_order INTEGER NOT NULL, source_box_level INTEGER NOT NULL"
+        slot_fk = "FOREIGN KEY (dim, kernel_type, q_order, source_box_level) REFERENCES nearfield_cache (dim, kernel_type, q_order, source_box_level) ON DELETE CASCADE"
+        for ddl in (
+            f"CREATE TABLE IF NOT EXISTS nearfield_cache ({slot_cols}, n_q_points INTEGER NOT NULL, quad_order INTEGER NOT NULL, n_pairs INTEGER NOT NULL, source_box_extent REAL NOT NULL, source_box_level_stored INTEGER NOT NULL, case_encoding_base INTEGER, case_encoding_shift INTEGER, build_method TEXT, kernel_type_cached TEXT, payload BLOB, PRIMARY KEY (dim, kernel_type, q_order, source_box_level))",
+            f"CREATE TABLE IF NOT EXISTS nearfield_cache_kwargs ({slot_cols}, key TEXT NOT NULL, value_type TEXT NOT NULL, value_text TEXT NOT NULL, PRIMARY KEY (dim, kernel_type, q_order, source_box_level, key), {slot_fk})",
+            f"CREATE TABLE IF NOT EXISTS nearfield_cache_payload_chunks ({slot_cols}, chunk_index INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dim, kernel_type, q_order, source_box_level, chunk_index), {slot_fk})",
+            "CREATE TABLE IF NOT EXISTS nearfield_cache_meta (key TEXT PRIMARY KEY, value_type TEXT NOT NULL, value_text TEXT NOT NULL)",
+        ):
+            self.datafile.execute(ddl)
 
-    def _table_exists(self, table_name):
-        row = self.datafile.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (table_name,),
-        ).fetchone()
-        return row is not None
+    def _table_exists(self, name):
+        return (
+            self.datafile.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+            is not None
+        )
 
     def _inspect_schema(self):
         has_cache = self._table_exists("nearfield_cache")
         has_meta = self._table_exists("nearfield_cache_meta")
-        cols = (
-            {row["name"] for row in self.datafile.execute("PRAGMA table_info(nearfield_cache)")}
-            if has_cache
-            else set()
-        )
+        cols = {r["name"] for r in self.datafile.execute("PRAGMA table_info(nearfield_cache)")} if has_cache else set()
         ver = self._get_meta_value("schema_version") if has_meta else None
         return has_cache, has_meta, cols, ver
 
@@ -786,8 +628,7 @@ class NearFieldInteractionTableManager:
                 raise RuntimeError(f"Table cache {self.filename} is missing required schema tables.")
             if "payload" not in cols or ver != TABLE_CACHE_SCHEMA_VERSION:
                 raise RuntimeError(
-                    f"Table cache {self.filename} has incompatible schema "
-                    f"{ver!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r})."
+                    f"Table cache {self.filename} has incompatible schema {ver!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r})."
                 )
             self.cache_schema_version = ver
             return
@@ -801,12 +642,8 @@ class NearFieldInteractionTableManager:
                 self.cache_schema_version = TABLE_CACHE_SCHEMA_VERSION
                 self.datafile.commit()
                 return
-            row_count = (
-                self.datafile.execute("SELECT COUNT(*) FROM nearfield_cache").fetchone()[0]
-                if has_cache
-                else 0
-            )
-            if "payload" in cols and (ver == TABLE_CACHE_SCHEMA_VERSION or (ver is None and row_count == 0)):
+            rcnt = self.datafile.execute("SELECT COUNT(*) FROM nearfield_cache").fetchone()[0] if has_cache else 0
+            if "payload" in cols and (ver == TABLE_CACHE_SCHEMA_VERSION or (ver is None and rcnt == 0)):
                 self._create_tables()
                 if ver is None:
                     self._store_meta_value("schema_version", TABLE_CACHE_SCHEMA_VERSION)
@@ -815,10 +652,9 @@ class NearFieldInteractionTableManager:
                 return
             self.datafile.rollback()
             raise RuntimeError(
-                f"Table cache {self.filename} has incompatible or missing schema "
-                f"version {ver!r} (expected {TABLE_CACHE_SCHEMA_VERSION!r}). "
-                "Existing cache contents were preserved; remove the legacy file or "
-                "open a fresh cache path."
+                f"Table cache {self.filename} has incompatible or missing schema version {ver!r} "
+                f"(expected {TABLE_CACHE_SCHEMA_VERSION!r}). Existing cache contents were preserved; "
+                "remove the legacy file or open a fresh cache path."
             )
         except Exception:
             if self.datafile.in_transaction:
@@ -827,20 +663,16 @@ class NearFieldInteractionTableManager:
 
     def _get_meta_value(self, key):
         row = self.datafile.execute(
-            "SELECT value_type, value_text FROM nearfield_cache_meta WHERE key=?",
-            (key,),
+            "SELECT value_type, value_text FROM nearfield_cache_meta WHERE key=?", (key,)
         ).fetchone()
-        if row is None:
-            return None
-        return _deserialize_scalar(row["value_type"], row["value_text"])
+        return None if row is None else _deserialize_scalar(row["value_type"], row["value_text"])
 
     def _store_meta_value(self, key, value):
-        value_type, value_text = _serialize_scalar(value)
+        vt, vx = _serialize_scalar(value)
         self.datafile.execute(
-            "INSERT INTO nearfield_cache_meta (key, value_type, value_text) "
-            "VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
-            "value_type=excluded.value_type, value_text=excluded.value_text",
-            (key, value_type, value_text),
+            "INSERT INTO nearfield_cache_meta (key, value_type, value_text) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value_type=excluded.value_type, value_text=excluded.value_text",
+            (key, vt, vx),
         )
 
     def _initialize_root_extent(self):
@@ -877,15 +709,10 @@ class NearFieldInteractionTableManager:
         return self._record_build_method(req)[0]
 
     def _record_build_method(self, req):
-        """Return ``(exists, build_method)`` of the record in *req*'s slot."""
         row = self.datafile.execute(
-            "SELECT build_method FROM nearfield_cache WHERE dim=? AND kernel_type=? "
-            "AND q_order=? AND source_box_level=?",
-            self._slot_key(req),
+            f"SELECT build_method FROM nearfield_cache WHERE {_SLOT_WHERE}", self._slot_key(req)
         ).fetchone()
-        if row is None:
-            return False, None
-        return True, row["build_method"]
+        return (False, None) if row is None else (True, row["build_method"])
 
     def _load_record_with_kwargs(self, req):
         conn = self.datafile
@@ -894,20 +721,11 @@ class NearFieldInteractionTableManager:
             conn.execute("BEGIN")
         try:
             key = self._slot_key(req)
-            record = conn.execute(
-                "SELECT * FROM nearfield_cache WHERE dim=? AND kernel_type=? "
-                "AND q_order=? AND source_box_level=?",
-                key,
-            ).fetchone()
+            record = conn.execute(f"SELECT * FROM nearfield_cache WHERE {_SLOT_WHERE}", key).fetchone()
             rows = conn.execute(
-                "SELECT key, value_type, value_text FROM nearfield_cache_kwargs "
-                "WHERE dim=? AND kernel_type=? AND q_order=? AND source_box_level=?",
-                key,
+                f"SELECT key, value_type, value_text FROM nearfield_cache_kwargs WHERE {_SLOT_WHERE}", key
             ).fetchall()
-            loaded_kwargs = {
-                r["key"]: _deserialize_scalar(r["value_type"], r["value_text"])
-                for r in rows
-            }
+            loaded_kwargs = {r["key"]: _deserialize_scalar(r["value_type"], r["value_text"]) for r in rows}
             if record is not None and _is_payload_manifest(record["payload"]):
                 record = dict(record)
                 record["payload"] = self._read_payload_chunks(key, record["payload"])
@@ -917,54 +735,38 @@ class NearFieldInteractionTableManager:
         return record, loaded_kwargs
 
     def _payload_chunk_bytes(self):
-        """Bytes per stored payload chunk for this connection."""
-        limit = self.datafile.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
-        return max(1, min(int(PAYLOAD_CHUNK_BYTES), int(limit) // 2))
+        return max(1, min(int(PAYLOAD_CHUNK_BYTES), int(self.datafile.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)) // 2))
 
     def _read_payload_chunks(self, key, manifest_blob):
-        """Reassemble a chunked payload, or ``None`` if it is incomplete or altered."""
         try:
-            manifest = json.loads(
-                bytes(manifest_blob[len(_PAYLOAD_MANIFEST_MAGIC):]).decode("utf-8")
-            )
-            n_chunks = int(manifest["n_chunks"])
-            total = int(manifest["total_bytes"])
-            if not self._table_exists("nearfield_cache_payload_chunks"):
+            manifest = json.loads(bytes(manifest_blob[len(_PAYLOAD_MANIFEST_MAGIC) :]).decode("utf-8"))
+            n_chunks, total = int(manifest["n_chunks"]), int(manifest["total_bytes"])
+            if n_chunks < 1 or not self._table_exists("nearfield_cache_payload_chunks"):
                 return None
-            # the stored chunks must add up to the manifest's size before a
-            # buffer of that size is allocated (SQLite reads a BLOB's length
-            # without its content)
             stored = self.datafile.execute(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) "
-                "FROM nearfield_cache_payload_chunks WHERE dim=? "
-                "AND kernel_type=? AND q_order=? AND source_box_level=? "
-                "AND chunk_index >= 0 AND chunk_index < ?",
+                f"SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM nearfield_cache_payload_chunks "
+                f"WHERE {_SLOT_WHERE} AND chunk_index >= 0 AND chunk_index < ?",
                 (*key, n_chunks),
             ).fetchone()
-            if n_chunks < 1 or stored[0] != n_chunks or stored[1] != total:
+            if stored[0] != n_chunks or stored[1] != total:
                 return None
             payload = bytearray(total)
             offset = 0
-            for index in range(n_chunks):
+            for idx in range(n_chunks):
                 row = self.datafile.execute(
-                    "SELECT data FROM nearfield_cache_payload_chunks WHERE dim=? "
-                    "AND kernel_type=? AND q_order=? AND source_box_level=? "
-                    "AND chunk_index=?",
-                    (*key, index),
+                    f"SELECT data FROM nearfield_cache_payload_chunks WHERE {_SLOT_WHERE} AND chunk_index=?",
+                    (*key, idx),
                 ).fetchone()
                 if row is None:
                     return None
                 data = memoryview(row["data"]).cast("B")
                 if offset + len(data) > total:
                     return None
-                payload[offset:offset + len(data)] = data
+                payload[offset : offset + len(data)] = data
                 offset += len(data)
-            if offset != total:
+            if offset != total or (zlib.crc32(payload) & 0xFFFFFFFF) != int(manifest["crc32"]):
                 return None
-            if (zlib.crc32(payload) & 0xFFFFFFFF) != int(manifest["crc32"]):
-                return None
-        except (KeyError, TypeError, ValueError, OverflowError,
-                UnicodeDecodeError):
+        except (KeyError, TypeError, ValueError, OverflowError, UnicodeDecodeError):
             return None
         return payload
 
@@ -975,20 +777,17 @@ class NearFieldInteractionTableManager:
         chunks = None
         if payload is not None and len(payload) > chunk_bytes:
             view = memoryview(payload).cast("B")
-            chunks = [
-                view[start:start + chunk_bytes]
-                for start in range(0, len(view), chunk_bytes)
-            ]
+            chunks = [view[s : s + chunk_bytes] for s in range(0, len(view), chunk_bytes)]
             manifest = _PAYLOAD_MANIFEST_MAGIC + json.dumps(
                 {
-                    "n_chunks": len(chunks),
-                    "total_bytes": len(view),
-                    "chunk_bytes": chunk_bytes,
-                    "crc32": zlib.crc32(view) & 0xFFFFFFFF,
+                    "n_chunks": len(chunks), "total_bytes": len(view),
+                    "chunk_bytes": chunk_bytes, "crc32": zlib.crc32(view) & 0xFFFFFFFF,
                 },
                 sort_keys=True,
             ).encode("utf-8")
             record_values = (*record_values[:-1], manifest)
+
+        key = self._slot_key(req)
         had_tx = conn.in_transaction
         conn.execute("SAVEPOINT table_cache_entry")
         try:
@@ -1002,10 +801,8 @@ class NearFieldInteractionTableManager:
                     build_method, kernel_type_cached, payload
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dim, kernel_type, q_order, source_box_level) DO UPDATE SET
-                    n_q_points=excluded.n_q_points,
-                    quad_order=excluded.quad_order,
-                    n_pairs=excluded.n_pairs,
-                    source_box_extent=excluded.source_box_extent,
+                    n_q_points=excluded.n_q_points, quad_order=excluded.quad_order,
+                    n_pairs=excluded.n_pairs, source_box_extent=excluded.source_box_extent,
                     source_box_level_stored=excluded.source_box_level_stored,
                     case_encoding_base=excluded.case_encoding_base,
                     case_encoding_shift=excluded.case_encoding_shift,
@@ -1015,34 +812,23 @@ class NearFieldInteractionTableManager:
                 """,
                 record_values,
             )
-            # an update in place does not cascade: a slot never keeps the
-            # chunks of the payload it had before
-            conn.execute(
-                "DELETE FROM nearfield_cache_payload_chunks WHERE dim=? "
-                "AND kernel_type=? AND q_order=? AND source_box_level=?",
-                self._slot_key(req),
-            )
-            for index, data in enumerate(chunks or ()):
+            conn.execute(f"DELETE FROM nearfield_cache_payload_chunks WHERE {_SLOT_WHERE}", key)
+            for idx, data in enumerate(chunks or ()):
                 conn.execute(
                     "INSERT INTO nearfield_cache_payload_chunks "
-                    "(dim, kernel_type, q_order, source_box_level, chunk_index, data) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (*self._slot_key(req), index, data),
+                    "(dim, kernel_type, q_order, source_box_level, chunk_index, data) VALUES (?, ?, ?, ?, ?, ?)",
+                    (*key, idx, data),
                 )
-            conn.execute(
-                "DELETE FROM nearfield_cache_kwargs WHERE dim=? AND kernel_type=? "
-                "AND q_order=? AND source_box_level=?",
-                self._slot_key(req),
-            )
+            conn.execute(f"DELETE FROM nearfield_cache_kwargs WHERE {_SLOT_WHERE}", key)
             rows = []
-            for key, value in cache_kwargs.items():
-                if value is None:
+            for k, v in cache_kwargs.items():
+                if v is None:
                     continue
                 try:
-                    vtype, vtext = _serialize_scalar(value)
+                    vt, vx = _serialize_scalar(v)
                 except TypeError:
                     continue
-                rows.append((*self._slot_key(req), key, vtype, str(vtext)))
+                rows.append((*key, k, vt, str(vx)))
             if rows:
                 conn.executemany(
                     "INSERT INTO nearfield_cache_kwargs "
@@ -1071,34 +857,18 @@ class NearFieldInteractionTableManager:
         if not isinstance(table_request, TableRequest):
             raise TypeError("table_request must be a TableRequest")
         return TableRequest.from_args(
-            dim=table_request.dim,
-            kernel_type=table_request.kernel_type,
-            q_order=table_request.q_order,
-            source_box_level=table_request.source_box_level,
+            table_request.dim, table_request.kernel_type,
+            table_request.q_order, table_request.source_box_level,
         )
-
-    _LEGACY_REMOVED_BUILD_CONFIG_KEYS = frozenset(
-        {
-            "auto_tune",
-            "auto_tune_tol",
-            "auto_tune_max_regular_order",
-            "auto_tune_max_radial_order",
-        }
-    )
 
     @classmethod
     def _decode_build_config(cls, cfg_json):
         if not cfg_json:
             return None
-        decoded = json.loads(cfg_json)
-        if not isinstance(decoded, dict):
+        dec = json.loads(cfg_json)
+        if not isinstance(dec, dict):
             raise TypeError("stored build_config_json must decode to a dict")
-        filtered = {
-            k: v
-            for k, v in decoded.items()
-            if k not in cls._LEGACY_REMOVED_BUILD_CONFIG_KEYS
-        }
-        return DuffyBuildConfig(**filtered)
+        return DuffyBuildConfig(**{k: v for k, v in dec.items() if k not in cls._LEGACY_REMOVED_BUILD_CONFIG_KEYS})
 
     @staticmethod
     def _build_config_json(kwargs):
@@ -1114,24 +884,22 @@ class NearFieldInteractionTableManager:
         return np.dtype(self.dtype if req_dtype is None else req_dtype).type
 
     def _kwargs_for_cache_storage(self, kwargs):
-        cache_kwargs = dict(kwargs)
-        cache_kwargs.pop("dtype", None)
-        kernel_extra = cache_kwargs.pop("kernel_extra_kwargs", None)
-        if kernel_extra is not None:
-            if not isinstance(kernel_extra, Mapping):
+        ckw = dict(kwargs)
+        ckw.pop("dtype", None)
+        kextra = ckw.pop("kernel_extra_kwargs", None)
+        if kextra is not None:
+            if not isinstance(kextra, Mapping):
                 raise TypeError("kernel_extra_kwargs must be a mapping")
-            for k, v in kernel_extra.items():
-                cache_kwargs[f"kernel_arg:{k}"] = v
-        sym_dir = _normalize_symmetry_source_direction(
-            cache_kwargs.pop("symmetry_source_direction", None)
-        )
+            for k, v in kextra.items():
+                ckw[f"kernel_arg:{k}"] = v
+        sym_dir = _normalize_symmetry_source_direction(ckw.pop("symmetry_source_direction", None))
         if sym_dir is not None:
-            cache_kwargs["symmetry_source_direction_json"] = json.dumps(sym_dir)
+            ckw["symmetry_source_direction_json"] = json.dumps(sym_dir)
         cfg_json = self._build_config_json(kwargs)
         if cfg_json is not None:
-            cache_kwargs["build_config_json"] = cfg_json
-            cache_kwargs.pop("build_config", None)
-        return cache_kwargs
+            ckw["build_config_json"] = cfg_json
+            ckw.pop("build_config", None)
+        return ckw
 
     def _kwargs_with_cached_build_config(self, req, kwargs):
         if "build_config" in kwargs:
@@ -1146,37 +914,22 @@ class NearFieldInteractionTableManager:
             return kwargs
         if cfg is None:
             return kwargs
-        updated = dict(kwargs)
-        updated["build_config"] = cfg
-        return updated
+        return {**kwargs, "build_config": cfg}
 
     def _rebuild_kwargs(self, req, builder, kwargs):
-        """Request options for rebuilding the stored record of *req*'s slot.
-
-        A table that Duffy quadrature rebuilds keeps the Duffy build
-        configuration cached with the record it replaces, unless the request
-        gives its own.  A table that another builder builds takes the request
-        as given: the cached configuration would send it to Duffy quadrature.
-        """
-        if builder == "identity" or (
-            builder == "auto" and self._auto_builds_off_duffy(req, kwargs)
-        ):
+        if builder == "identity" or (builder == "auto" and self._auto_builds_off_duffy(req, kwargs)):
             return kwargs
         return self._kwargs_with_cached_build_config(req, kwargs)
 
     def _attach_runtime_table_metadata(self, table, req, request_kwargs):
-        for attr, val in (
-            ("_table_cache_filename", self.filename),
-            ("_table_cache_root_extent", float(self.root_extent)),
-            ("_table_cache_request_dim", int(req.dim)),
-            ("_table_cache_request_kernel_type", str(req.kernel_type)),
-            ("_table_cache_request_q_order", int(req.q_order)),
-            ("_table_cache_request_source_box_level", int(req.source_box_level)),
-        ):
-            try:
-                setattr(table, attr, val)
-            except (AttributeError, TypeError):
-                pass
+        meta = {
+            "_table_cache_filename": self.filename,
+            "_table_cache_root_extent": float(self.root_extent),
+            "_table_cache_request_dim": int(req.dim),
+            "_table_cache_request_kernel_type": str(req.kernel_type),
+            "_table_cache_request_q_order": int(req.q_order),
+            "_table_cache_request_source_box_level": int(req.source_box_level),
+        }
         cfg = request_kwargs.get("build_config")
         if cfg is None and isinstance(getattr(table, "build_config_json", None), str):
             try:
@@ -1184,16 +937,18 @@ class NearFieldInteractionTableManager:
             except Exception:
                 cfg = None
         if cfg is not None:
+            meta["_table_cache_build_config"] = cfg
+        for attr, val in meta.items():
             try:
-                setattr(table, "_table_cache_build_config", cfg)
+                setattr(table, attr, val)
             except (AttributeError, TypeError):
                 pass
 
     def _extract_kernel_parameter_values(self, sumpy_knl, kwargs):
         if sumpy_knl is None:
             return {}
-        kernel_extra = kwargs.get("kernel_extra_kwargs")
-        if kernel_extra is not None and not isinstance(kernel_extra, Mapping):
+        kextra = kwargs.get("kernel_extra_kwargs")
+        if kextra is not None and not isinstance(kextra, Mapping):
             raise TypeError("kernel_extra_kwargs must be a mapping")
         base = sumpy_knl.get_base_kernel() if hasattr(sumpy_knl, "get_base_kernel") else sumpy_knl
         params = {}
@@ -1201,14 +956,9 @@ class NearFieldInteractionTableManager:
             pname = getattr(base, attr, None)
             if not isinstance(pname, str) or not pname:
                 continue
-            if kernel_extra is not None and pname in kernel_extra:
-                val = kernel_extra[pname]
-            else:
-                val = kwargs.get(pname)
+            val = kextra[pname] if (kextra is not None and pname in kextra) else kwargs.get(pname)
             if val is None:
-                raise TypeError(
-                    f"missing kernel parameter {pname!r} for {sumpy_knl.__class__.__name__}"
-                )
+                raise TypeError(f"missing kernel parameter {pname!r} for {sumpy_knl.__class__.__name__}")
             try:
                 complex(val)
             except Exception as exc:
@@ -1227,91 +977,70 @@ class NearFieldInteractionTableManager:
         return bool(np.isclose(np.complex64(lc), np.complex64(rc), rtol=64 * eps32, atol=64 * eps32))
 
     def _resolve_kernel_bundle(self, req, kwargs, require_sumpy_kernel):
-        ch_kwargs = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
+        ch_kw = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
         if "sumpy_knl" in kwargs:
-            if ch_kwargs:
+            if ch_kw:
                 raise TypeError("cannot mix sumpy_knl with Cahn-Hilliard coefficients b/c")
-            sumpy_knl = kwargs["sumpy_knl"]
+            sknl = kwargs["sumpy_knl"]
         else:
             try:
-                sumpy_knl = self.get_sumpy_kernel(req.dim, req.kernel_type, **ch_kwargs)
+                sknl = self.get_sumpy_kernel(req.dim, req.kernel_type, **ch_kw)
             except NotImplementedError:
-                sumpy_knl = None
-
+                sknl = None
         scale_type = self.get_kernel_function_type(req.dim, req.kernel_type)
-        if require_sumpy_kernel and sumpy_knl is None:
+        if require_sumpy_kernel and sknl is None:
             raise RuntimeError(
-                f"DuffyRadial table builder requires a sumpy kernel; "
-                f"kernel_type={req.kernel_type!r} is unsupported."
+                f"DuffyRadial table builder requires a sumpy kernel; kernel_type={req.kernel_type!r} is unsupported."
             )
-
-        kernel_func = None
-        if sumpy_knl is not None:
-            params = self._extract_kernel_parameter_values(sumpy_knl, kwargs)
-            kernel_func = _LazySumpyKernelCallable(sumpy_knl, req.dim, params)
-
-        return TableKernelBundle(
-            kernel_func=kernel_func,
-            kernel_scale_type=scale_type,
-            sumpy_kernel=sumpy_knl,
+        kfunc = (
+            _LazySumpyKernelCallable(sknl, req.dim, self._extract_kernel_parameter_values(sknl, kwargs))
+            if sknl is not None
+            else None
         )
+        return TableKernelBundle(kernel_func=kfunc, kernel_scale_type=scale_type, sumpy_kernel=sknl)
 
     def get_kernel_function(self, dim, kernel_type, **kwargs):
         """Return a numerical kernel callable derived from a sumpy kernel."""
-        allowed = {"sumpy_knl", "b", "c", "approx_at_origin"}
-        unknown = sorted(set(kwargs) - allowed)
+        unknown = sorted(set(kwargs) - {"sumpy_knl", "b", "c", "approx_at_origin"})
         if unknown:
             raise TypeError(f"unsupported kwargs for get_kernel_function: {', '.join(unknown)}")
-        ch_kwargs = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
-        sumpy_knl = kwargs.get("sumpy_knl")
-        if sumpy_knl is not None and ch_kwargs:
+        ch_kw = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
+        sknl = kwargs.get("sumpy_knl")
+        if sknl is not None and ch_kw:
             raise TypeError("get_kernel_function cannot mix sumpy_knl with b/c")
-        if sumpy_knl is None:
-            sumpy_knl = self.get_sumpy_kernel(dim, kernel_type, **ch_kwargs)
-        if sumpy_knl is None:
+        if sknl is None:
+            sknl = self.get_sumpy_kernel(dim, kernel_type, **ch_kw)
+        if sknl is None:
             raise RuntimeError(f"kernel_type={kernel_type!r} has no sumpy kernel")
-        return _table_mod.sumpy_kernel_to_lambda(sumpy_knl)
+        return _table_mod.sumpy_kernel_to_lambda(sknl)
 
     def get_sumpy_kernel(self, dim, kernel_type, **kwargs):
         """Return the symbolic :mod:`sumpy` kernel for *(dim, kernel_type)*."""
-        allowed = {"b", "c", "approx_at_origin"}
-        unknown = sorted(set(kwargs) - allowed)
+        unknown = sorted(set(kwargs) - {"b", "c", "approx_at_origin"})
         if unknown:
             raise TypeError(f"unsupported kwargs for get_sumpy_kernel: {', '.join(unknown)}")
-        ch_kwargs = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
-        if ch_kwargs and not kernel_type.startswith("Cahn-Hilliard"):
+        ch_kw = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
+        if ch_kw and not kernel_type.startswith("Cahn-Hilliard"):
             raise TypeError("Cahn-Hilliard coefficients b/c require a Cahn-Hilliard kernel_type")
 
-        if kernel_type == "Laplace":
-            from sumpy.kernel import LaplaceKernel
-
-            return LaplaceKernel(dim)
-        if kernel_type == "Biharmonic":
-            from sumpy.kernel import BiharmonicKernel
-
-            return BiharmonicKernel(dim)
         if kernel_type == "Constant":
             return ConstantKernel(dim)
-        if kernel_type == "Yukawa":
-            from sumpy.kernel import YukawaKernel
+        if kernel_type in ("Laplace", "Biharmonic", "Yukawa"):
+            from sumpy.kernel import BiharmonicKernel, LaplaceKernel, YukawaKernel
 
-            return YukawaKernel(dim)
+            return {"Laplace": LaplaceKernel, "Biharmonic": BiharmonicKernel, "Yukawa": YukawaKernel}[kernel_type](dim)
 
         base_name, _, suffix = kernel_type.rpartition("-")
-        if base_name in (
-            "Laplace", "Yukawa", "Cahn-Hilliard", "Cahn-Hilliard-Laplacian"
-        ) and suffix in ("Dx", "Dy", "Dz"):
+        if base_name in ("Laplace", "Yukawa", "Cahn-Hilliard", "Cahn-Hilliard-Laplacian") and suffix in ("Dx", "Dy", "Dz"):
             from sumpy.kernel import AxisTargetDerivative
 
             axis = ("Dx", "Dy", "Dz").index(suffix)
             if axis >= dim:
                 raise ValueError(f"{kernel_type} requires dimension at least {axis + 1}")
-            return AxisTargetDerivative(
-                axis, self.get_sumpy_kernel(dim, base_name, **kwargs)
-            )
+            return AxisTargetDerivative(axis, self.get_sumpy_kernel(dim, base_name, **kwargs))
 
         if kernel_type.startswith("Cahn-Hilliard"):
-            coeffs = _extract_cahn_hilliard_coefficients(ch_kwargs, "get_sumpy_kernel")
+            coeffs = _extract_cahn_hilliard_coefficients(ch_kw, "get_sumpy_kernel")
             if coeffs is None:
                 from sumpy.kernel import FactorizedBiharmonicKernel
 
@@ -1348,36 +1077,26 @@ class NearFieldInteractionTableManager:
     # {{{ public cache interface
 
     def _require_identity_kernel(self, req, kwargs):
-        """Refuse kernel options that an identity-built table does not follow.
-
-        The identity builder builds the table of *req*'s own kernel, the one
-        :meth:`get_sumpy_kernel` gives for its ``kernel_type``, without kernel
-        arguments.  A ``sumpy_knl`` that is another kernel, or kernel
-        arguments, describe another table: they are refused here, on the
-        build and on the load of an identity-built record, never ignored.
-        """
-        sumpy_knl = kwargs.get("sumpy_knl")
-        if sumpy_knl is not None:
+        sknl = kwargs.get("sumpy_knl")
+        if sknl is not None:
             own = self.get_sumpy_kernel(req.dim, req.kernel_type)
-            if not (type(sumpy_knl) is type(own) and sumpy_knl == own):
+            if not (type(sknl) is type(own) and sknl == own):
                 raise ValueError(
-                    f"builder='identity' builds the table of {own}, the kernel "
-                    f"of kernel_type={req.kernel_type!r}; sumpy_knl={sumpy_knl} "
-                    "is another kernel"
+                    f"builder='identity' builds the table of {own}, the kernel of "
+                    f"kernel_type={req.kernel_type!r}; sumpy_knl={sknl} is another kernel"
                 )
-        kernel_extra = kwargs.get("kernel_extra_kwargs")
-        if kernel_extra is not None:
-            if not isinstance(kernel_extra, Mapping):
+        kextra = kwargs.get("kernel_extra_kwargs")
+        if kextra is not None:
+            if not isinstance(kextra, Mapping):
                 raise TypeError("kernel_extra_kwargs must be a mapping")
-            given = sorted(str(k) for k, v in kernel_extra.items() if v is not None)
+            given = sorted(str(k) for k, v in kextra.items() if v is not None)
             if given:
                 raise ValueError(
-                    "builder='identity' builds tables without kernel arguments; "
+                    f"builder='identity' builds tables without kernel arguments; "
                     f"got kernel_extra_kwargs for {', '.join(given)}"
                 )
 
     def _should_use_identity_builder(self, req, builder, kwargs):
-        """Return ``True`` if *req* should build via :mod:`volumential.tables.identity`."""
         from volumential.tables.identity import (
             AUTOMATIC_IDENTITY_KERNELS,
             SUPPORTED_IDENTITY_KERNELS,
@@ -1385,153 +1104,72 @@ class NearFieldInteractionTableManager:
         )
 
         builder = _validate_builder(builder)
-        has_duffy_cfg = (
-            kwargs.get("build_config") is not None
-            or kwargs.get("duffy_config") is not None
-        )
-        identity_cfg = kwargs.get("identity_config")
+        has_duffy = kwargs.get("build_config") is not None or kwargs.get("duffy_config") is not None
+        id_cfg = kwargs.get("identity_config")
         if builder == "duffy":
-            if identity_cfg is not None:
+            if id_cfg is not None:
                 raise TypeError("identity_config cannot be used with builder='duffy'")
             return False
 
         table_dtype = self._resolve_table_dtype(kwargs)
         dtype_ok = bool(np.can_cast(np.float64, table_dtype, casting="safe"))
-        supported = (req.dim, req.kernel_type) in SUPPORTED_IDENTITY_KERNELS
-
         if builder == "identity":
-            if has_duffy_cfg:
+            if has_duffy:
                 raise ValueError("cannot combine builder='identity' with build_config")
-            if not supported:
-                supported_str = ", ".join(
-                    f"({d}, {k!r})" for d, k in SUPPORTED_IDENTITY_KERNELS
-                )
+            if (req.dim, req.kernel_type) not in SUPPORTED_IDENTITY_KERNELS:
+                s = ", ".join(f"({d}, {k!r})" for d, k in SUPPORTED_IDENTITY_KERNELS)
                 raise NotImplementedError(
                     f"builder='identity' does not support dim={req.dim!r}, "
-                    f"kernel_type={req.kernel_type!r}; supported: {supported_str}"
+                    f"kernel_type={req.kernel_type!r}; supported: {s}"
                 )
             if not dtype_ok:
                 raise ValueError(
-                    f"builder='identity' produces float64 tables, which cannot be "
-                    f"safely cast to {table_dtype!r}"
+                    f"builder='identity' produces float64 tables, which cannot be safely cast to {table_dtype!r}"
                 )
             self._require_identity_kernel(req, kwargs)
             return True
 
-        # builder == "auto": the automatic pairs, up to their order limit
         if (req.dim, req.kernel_type) not in AUTOMATIC_IDENTITY_KERNELS:
             return False
-        max_q = max_identity_order(req.dim, req.kernel_type, identity_cfg)
-        if has_duffy_cfg or not dtype_ok or req.q_order > max_q:
-            return False
         if (
-            "sumpy_knl" in kwargs
+            has_duffy
+            or not dtype_ok
+            or req.q_order > max_identity_order(req.dim, req.kernel_type, id_cfg)
+            or "sumpy_knl" in kwargs
             or kwargs.get("kernel_extra_kwargs") is not None
             or kwargs.get("symmetry_source_direction") is not None
+            or bool(set(kwargs) - {"dtype", "identity_config"})
         ):
             return False
-        if set(kwargs) - {"dtype", "identity_config"}:
-            return False
-        for k, v in self.table_extra_kwargs.items():
-            if k in _IDENTITY_BENIGN_TABLE_KWARGS:
-                continue
-            if k == "use_symmetry" and bool(v):
-                continue
-            return False
-        return True
+        return all(
+            k in _IDENTITY_BENIGN_TABLE_KWARGS or (k == "use_symmetry" and bool(v))
+            for k, v in self.table_extra_kwargs.items()
+        )
 
     def _auto_builds_off_duffy(self, req, kwargs):
-        """Return ``True`` if ``builder="auto"`` builds *req* with *kwargs*
-        by a builder other than Duffy quadrature (today: the identity builder).
-        """
         return self._should_use_identity_builder(req, "auto", kwargs)
 
     def _keeps_record_from_duffy_build(self, req):
-        """Return ``True`` if a Duffy build must not replace the record in *req*'s slot.
-
-        That is a record another builder made (``ExternalAssembly``), in a
-        slot that the automatic builder builds by another builder for a
-        request without options, which such a request loads.  Automatic
-        requests are served that record; a Duffy record in its place would
-        be served to them by a read-only cache, and rebuilt by the next of
-        them otherwise.  A record they cannot load is not kept.
-        """
-        exists, build_method = self._record_build_method(req)
-        if not (
-            exists
-            and build_method == EXTERNAL_TABLE_BUILD_METHOD
-            and self._auto_builds_off_duffy(req, {})
-        ):
+        exists, bmethod = self._record_build_method(req)
+        if not (exists and bmethod == EXTERNAL_TABLE_BUILD_METHOD and self._auto_builds_off_duffy(req, {})):
             return False
-        load_timings = self.last_load_timings
+        saved_timings = self.last_load_timings
         try:
             self._load_saved_table_for_request(req)
         except (KeyError, AssertionError):
             return False
         finally:
-            self.last_load_timings = load_timings
+            self.last_load_timings = saved_timings
         return True
 
     def get_table(
-        self,
-        dim,
-        kernel_type,
-        q_order,
-        source_box_level=0,
-        force_recompute=False,
-        queue=None,
-        builder="auto",
-        **kwargs,
+        self, dim, kernel_type, q_order, source_box_level=0,
+        force_recompute=False, queue=None, builder="auto", **kwargs,
     ):
         """Fetch a cached near-field table or build and cache it on demand.
 
-        Parameters
-        ----------
-        builder:
-            Table builder routing policy: ``"auto"`` (default), ``"identity"``,
-            or ``"duffy"``.  Under ``"auto"``, supported homogeneous kernels
-            (2D/3D ``"Laplace"`` and ``"Biharmonic"``, plus 2D ``"Laplace-Dx"``
-            / ``"Laplace-Dy"``; the pairs of
-            ``volumential.tables.identity.AUTOMATIC_IDENTITY_KERNELS``) build
-            via the OpenCL-free :mod:`volumential.tables.identity` builder
-            when the request is one it builds: an order up to the identity
-            configuration's ``max_q_order`` (16 by default), a table dtype
-            that float64 casts to safely (``float64``, ``complex128``), no
-            ``build_config`` or other Duffy option, no ``sumpy_knl``,
-            kernel arguments or other request option besides ``dtype`` and
-            ``identity_config``, and no manager table option besides
-            ``progress_bar``, ``queue``, ``cl_ctx``, ``verbose`` and
-            ``use_symmetry=True``.  Any other request builds by Duffy
-            quadrature.  The 3D ``"Laplace-Dx"`` / ``"-Dy"`` / ``"-Dz"``
-            tables build by Duffy quadrature under ``"auto"`` and by the
-            identity under ``"identity"`` (up to order 14).  ``"identity"``
-            builds the table of the ``kernel_type``'s own kernel and refuses
-            a ``sumpy_knl`` that is another kernel, and kernel arguments,
-            with :exc:`ValueError`.
-
-        Returns
-        -------
-        tuple[NearFieldInteractionTable, bool]
-            ``(table, is_recomputed)`` where *is_recomputed* is ``True``
-            when the table was freshly built.
-
-        Notes
-        -----
-        The cache keeps one record per slot ``(dim, kernel_type, q_order,
-        source_box_level)``.  Under ``"auto"``, a stored record that Duffy
-        quadrature built, for a request that ``"auto"`` builds by the
-        identity builder, is rebuilt once by the identity builder and
-        replaced when the cache is writable, and served with a
-        :exc:`RuntimeWarning` when it is read-only.  A rebuild of a stored
-        record (after a load that fails, or on *force_recompute*) re-applies
-        the Duffy ``build_config`` cached with the record only when the
-        rebuild builds by Duffy quadrature.  A table built by Duffy
-        quadrature (``builder="duffy"``, or a ``build_config``) is returned
-        but not stored when the slot holds a record another builder made,
-        ``"auto"`` builds the slot by another builder for a request without
-        options, and such a request loads that record: it stays the one
-        automatic requests are served.  Keep such Duffy tables in a cache
-        file of their own to reuse them.
+        Supports ``builder`` in ``("auto", "identity", "duffy")`` and returns
+        ``(table, is_recomputed)``.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.get_table_from_request(
@@ -1539,88 +1177,56 @@ class NearFieldInteractionTableManager:
         )
 
     def get_table_from_request(
-        self,
-        table_request,
-        force_recompute=False,
-        queue=None,
-        builder="auto",
-        **kwargs,
+        self, table_request, force_recompute=False, queue=None, builder="auto", **kwargs
     ):
         """Fetch or build the table identified by *table_request*."""
         t0 = time.perf_counter()
         builder = _validate_builder(builder)
-        request_kwargs = dict(kwargs)
+        rkw = dict(kwargs)
         req = self._coerce_table_request(table_request)
         is_recomputed = False
 
-        record_exists, stored_build_method = self._record_build_method(req)
-        auto_off_duffy = builder == "auto" and self._auto_builds_off_duffy(
-            req, request_kwargs
+        exists, stored_bm = self._record_build_method(req)
+        auto_off_duffy = builder == "auto" and self._auto_builds_off_duffy(req, rkw)
+        replace_duffy = (
+            auto_off_duffy and exists and not force_recompute
+            and not self._read_only and _is_duffy_build_method(stored_bm)
         )
-        # a record that Duffy quadrature built, in a slot the automatic
-        # builder now builds by another builder, is rebuilt once
-        replace_duffy_record = (
-            auto_off_duffy
-            and record_exists
-            and not force_recompute
-            and not self._read_only
-            and _is_duffy_build_method(stored_build_method)
-        )
-        if replace_duffy_record:
+        if replace_duffy:
             logger.warning(
-                "Replacing the cached table %s, built by Duffy quadrature, by "
-                "the automatic builder's identity build",
+                "Replacing the cached table %s, built by Duffy quadrature, by the automatic builder's identity build",
                 _describe_slot(req),
             )
 
-        if record_exists and not force_recompute and not replace_duffy_record:
+        if exists and not force_recompute and not replace_duffy:
             try:
-                table = self._load_saved_table_for_request(
-                    req, builder=builder, **request_kwargs
-                )
+                table = self._load_saved_table_for_request(req, builder=builder, **rkw)
             except KeyError as exc:
                 if self._read_only:
                     raise RuntimeError("Cached table data is unavailable in read-only mode.") from exc
                 is_recomputed = True
                 table = self._compute_and_update_table_for_request(
-                    req,
-                    queue=queue,
-                    builder=builder,
-                    **self._rebuild_kwargs(req, builder, request_kwargs),
+                    req, queue=queue, builder=builder, **self._rebuild_kwargs(req, builder, rkw)
                 )
             else:
-                if (
-                    self._read_only
-                    and auto_off_duffy
-                    and _is_duffy_build_method(table.build_method)
-                ):
+                if self._read_only and auto_off_duffy and _is_duffy_build_method(table.build_method):
                     warnings.warn(
-                        f"The read-only table cache {self.filename} holds a "
-                        f"table {_describe_slot(req)} built by Duffy "
-                        "quadrature, which the automatic builder builds by the "
-                        "identity builder; serving the cached Duffy table. "
-                        "Open the cache writable to replace it once, or pass "
-                        "builder='duffy' to ask for the Duffy table.",
-                        RuntimeWarning,
-                        stacklevel=2,
+                        f"The read-only table cache {self.filename} holds a table {_describe_slot(req)} "
+                        "built by Duffy quadrature, which the automatic builder builds by the identity "
+                        "builder; serving the cached Duffy table. Open the cache writable to replace it "
+                        "once, or pass builder='duffy' to ask for the Duffy table.",
+                        RuntimeWarning, stacklevel=2,
                     )
         else:
             if self._read_only:
-                msg = (
+                raise RuntimeError(
                     "force_recompute is not supported in read-only mode"
-                    if record_exists
+                    if exists
                     else f"Table cache miss in read-only mode for {req}."
                 )
-                raise RuntimeError(msg)
             is_recomputed = True
-            kw = (
-                self._rebuild_kwargs(req, builder, request_kwargs)
-                if record_exists
-                else request_kwargs
-            )
-            table = self._compute_and_update_table_for_request(
-                req, queue=queue, builder=builder, **kw
-            )
+            kw = self._rebuild_kwargs(req, builder, rkw) if exists else rkw
+            table = self._compute_and_update_table_for_request(req, queue=queue, builder=builder, **kw)
 
         self.last_get_table_timings = {
             "total_s": time.perf_counter() - t0,
@@ -1628,114 +1234,71 @@ class NearFieldInteractionTableManager:
             "compute": self.last_compute_timings if is_recomputed else None,
             "load": self.last_load_timings if not is_recomputed else None,
         }
-        self._attach_runtime_table_metadata(table, req, request_kwargs)
+        self._attach_runtime_table_metadata(table, req, rkw)
         return table, is_recomputed
 
     def load_saved_table(self, dim, kernel_type, q_order, source_box_level=0, **kwargs):
         """Load an existing cached table without triggering a rebuild."""
-        req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
-        return self.load_saved_table_from_request(req, **kwargs)
+        return self.load_saved_table_from_request(
+            TableRequest.from_args(dim, kernel_type, q_order, source_box_level), **kwargs
+        )
 
     def load_saved_table_from_request(self, table_request, **kwargs):
         """Load an existing cached table identified by *table_request*."""
-        request_kwargs = dict(kwargs)
-        return self._load_saved_table_for_request(
-            self._coerce_table_request(table_request), **request_kwargs
-        )
+        return self._load_saved_table_for_request(self._coerce_table_request(table_request), **dict(kwargs))
 
-    def load_saved_tables_parallel(
-        self, table_requests, *, max_workers=None, builder="auto", **kwargs
-    ):
-        """Load multiple cached SQLite tables with parallel blob decompression.
-
-        Fetches all SQLite rows sequentially on the calling thread to respect
-        SQLite connection thread-affinity, then decompresses and unpacks all
-        payload blobs concurrently using
-        :class:`~concurrent.futures.ThreadPoolExecutor`.
-        """
+    def load_saved_tables_parallel(self, table_requests, *, max_workers=None, builder="auto", **kwargs):
+        """Load multiple cached SQLite tables with parallel blob decompression."""
         reqs = [self._coerce_table_request(r) for r in table_requests]
         if not reqs:
             return []
-
         builder = _validate_builder(builder)
-        request_kwargs = dict(kwargs)
-        table_dtype = self._resolve_table_dtype(request_kwargs)
+        rkw = dict(kwargs)
+        table_dtype = self._resolve_table_dtype(rkw)
 
         fetched = []
         for req in reqs:
-            record, loaded_kwargs = self._load_record_with_kwargs(req)
-            kernel_bundle, payload_blob = self._prepare_saved_record(
-                req, record, loaded_kwargs, builder, request_kwargs
-            )
-            fetched.append((req, record, loaded_kwargs, kernel_bundle, payload_blob))
+            rec, lkw = self._load_record_with_kwargs(req)
+            bundle, blob = self._prepare_saved_record(req, rec, lkw, builder, rkw)
+            fetched.append((req, rec, lkw, bundle, blob))
 
-        blobs = [item[4] for item in fetched]
-        total_bytes = sum(len(memoryview(b).cast("B")) for b in blobs)
-        workers = _resolve_decompress_workers(len(blobs), total_bytes, max_workers)
+        blobs = [f[4] for f in fetched]
+        workers = _resolve_decompress_workers(len(blobs), sum(len(memoryview(b).cast("B")) for b in blobs), max_workers)
 
-        def _unpack_one(blob):
+        def _unpack(blob):
             try:
-                return _deserialize_table_payload(
-                    blob, max_workers=1 if workers > 1 else max_workers
-                )
+                return _deserialize_table_payload(blob, max_workers=1 if workers > 1 else max_workers)
             except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile) as exc:
                 raise KeyError("table cache payload is corrupted") from exc
 
         if workers <= 1:
-            payloads = [_unpack_one(b) for b in blobs]
+            payloads = [_unpack(b) for b in blobs]
         else:
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                payloads = list(ex.map(_unpack_one, blobs))
+                payloads = list(ex.map(_unpack, blobs))
 
-        tables = []
-        for (req, record, loaded_kwargs, kernel_bundle, _blob), payload in zip(
-            fetched, payloads, strict=True
-        ):
-            table = self._materialize_saved_table(
-                req,
-                record,
-                loaded_kwargs,
-                payload,
-                kernel_bundle,
-                table_dtype,
-                request_kwargs,
-            )
-            tables.append(table)
-        return tables
+        return [
+            self._materialize_saved_table(req, rec, lkw, pl, bundle, table_dtype, rkw)
+            for (req, rec, lkw, bundle, _), pl in zip(fetched, payloads, strict=True)
+        ]
 
     def compute_and_update_table(
-        self,
-        dim,
-        kernel_type,
-        q_order,
-        source_box_level=0,
-        cl_ctx=None,
-        queue=None,
-        builder="auto",
-        **kwargs,
+        self, dim, kernel_type, q_order, source_box_level=0,
+        cl_ctx=None, queue=None, builder="auto", **kwargs,
     ):
-        """Build a near-field table and store it in the SQLite cache.
-
-        A table built by Duffy quadrature is not stored over a record that
-        the automatic builder serves in its place (see the notes of
-        :meth:`get_table`); it is returned all the same.
-        """
-        req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
+        """Build a near-field table and store it in the SQLite cache."""
         return self.compute_and_update_table_for_request(
-            req, cl_ctx=cl_ctx, queue=queue, builder=builder, **kwargs
+            TableRequest.from_args(dim, kernel_type, q_order, source_box_level),
+            cl_ctx=cl_ctx, queue=queue, builder=builder, **kwargs,
         )
 
     def compute_and_update_table_for_request(
         self, table_request, cl_ctx=None, queue=None, builder="auto", **kwargs
     ):
         """Build and cache the table identified by *table_request*."""
-        request_kwargs = dict(kwargs)
         return self._compute_and_update_table_for_request(
             self._coerce_table_request(table_request),
-            cl_ctx=cl_ctx,
-            queue=queue,
-            builder=builder,
-            **request_kwargs,
+            cl_ctx=cl_ctx, queue=queue, builder=builder, **dict(kwargs),
         )
 
     # }}}
@@ -1743,53 +1306,54 @@ class NearFieldInteractionTableManager:
     # {{{ load, build, and external registration internals
 
     def _prepare_saved_record(self, req, record, loaded_kwargs, builder, kwargs):
-        """Validate SQLite metadata headers and resolve the kernel bundle."""
         if record is None:
             raise KeyError("missing table record")
-
         if req.dim != record["dim"] or req.q_order != record["quad_order"]:
             raise AssertionError("cache record discretization mismatch")
-
-        stored_build_method = record["build_method"]
-        if (
-            stored_build_method is not None
-            and stored_build_method not in _ACCEPTED_BUILD_METHODS
-        ):
-            raise KeyError(f"unsupported cached build_method {stored_build_method!r}")
+        bm = record["build_method"]
+        if bm is not None and bm not in _ACCEPTED_BUILD_METHODS:
+            raise KeyError(f"unsupported cached build_method {bm!r}")
         if builder == "identity":
             if loaded_kwargs.get("provenance_method") != "identity":
                 raise KeyError("cached table was not built with identity builder")
             self._require_identity_kernel(req, kwargs)
-        if builder == "duffy" and stored_build_method != _TABLE_BUILD_METHOD:
+        if builder == "duffy" and bm != _TABLE_BUILD_METHOD:
             raise KeyError("cached table was not built with duffy builder")
-
-        kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
-        payload_blob = record["payload"]
-        if payload_blob is None and isinstance(record, dict):
+        bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
+        blob = record["payload"]
+        if blob is None and isinstance(record, dict):
             raise KeyError("table cache payload is corrupted")
-        if not payload_blob:
+        if not blob:
             raise KeyError("table cache payload is missing")
-        return kernel_bundle, payload_blob
+        return bundle, blob
 
-    def _materialize_saved_table(
-        self, req, record, loaded_kwargs, payload, kernel_bundle, table_dtype, kwargs
-    ):
-        """Construct and validate a :class:`NearFieldInteractionTable` from *payload*."""
-        stored_build_method = record["build_method"]
+    def _populate_table_from_payload(self, req, record, payload, kernel_bundle, table_dtype):
+        unsafe = _unsafe_payload_dtype(payload, table_dtype)
+        if unsafe is not None:
+            raise KeyError(
+                f"cached table {unsafe[0]} dtype {unsafe[1]!s} cannot be safely cast to {table_dtype!s}"
+            )
+        base = _coerce_sqlite_int(record["case_encoding_base"], "case_encoding_base")
+        shift = _coerce_sqlite_int(record["case_encoding_shift"], "case_encoding_shift")
+        case_encode = _make_case_encoder(base, shift)
+        expected_vecs, _, expected_ci = _cached_list1_gallery(req.dim)
+        expected_n_cases = len(expected_vecs)
+
         try:
-            unsafe = _unsafe_payload_dtype(payload, table_dtype)
-            if unsafe is not None:
+            gallery_arr = np.asarray(payload["interaction_case_vecs"])
+            if gallery_arr.shape != (expected_n_cases, req.dim):
                 raise KeyError(
-                    f"cached table {unsafe[0]} dtype {unsafe[1]!s} cannot be "
-                    f"safely cast to {table_dtype!s}"
+                    f"cached interaction_case_vecs shape {gallery_arr.shape} "
+                    f"does not match expected {(expected_n_cases, req.dim)}"
                 )
-
+            ci_arr = np.asarray(payload["case_indices"])
+            if ci_arr.shape != expected_ci.shape:
+                raise ValueError("cached case_indices shape mismatch")
             extra = dict(self.table_extra_kwargs)
             extra.pop("precomputed_q_points", None)
+            extra["progress_bar"] = False
             table = NearFieldInteractionTable(
-                quad_order=req.q_order,
-                dim=req.dim,
-                dtype=table_dtype,
+                quad_order=req.q_order, dim=req.dim, dtype=table_dtype,
                 build_method=_TABLE_BUILD_METHOD,
                 kernel_func=kernel_bundle.kernel_func,
                 kernel_type=kernel_bundle.kernel_scale_type,
@@ -1797,6 +1361,7 @@ class NearFieldInteractionTableManager:
                 derive_kernel_func=False,
                 source_box_extent=self._source_box_extent_for_level(req.source_box_level),
                 precomputed_q_points=payload["q_points"],
+                _precomputed_gallery=(gallery_arr.tolist(), case_encode, ci_arr.astype(int, copy=True)),
                 **extra,
             )
             assert abs(table.source_box_extent - record["source_box_extent"]) < 1e-15
@@ -1805,35 +1370,22 @@ class NearFieldInteractionTableManager:
             if "data" in payload:
                 table.data[:] = payload["data"]
             elif "reduced_entry_ids" in payload and "reduced_data" in payload:
-                table.set_reduced_table_data(
-                    payload["reduced_entry_ids"], payload["reduced_data"]
-                )
+                table.set_reduced_table_data(payload["reduced_entry_ids"], payload["reduced_data"])
             else:
                 raise KeyError("payload is missing table data arrays")
 
             table.mode_normalizers[:] = payload["mode_normalizers"]
             table.kernel_exterior_normalizers[:] = payload["kernel_exterior_normalizers"]
-            gallery_arr = np.asarray(payload["interaction_case_vecs"])
-            if gallery_arr.shape != (table.n_cases, table.dim):
-                raise KeyError(
-                    f"cached interaction_case_vecs shape {gallery_arr.shape} "
-                    f"does not match expected {(table.n_cases, table.dim)}"
-                )
-            table.interaction_case_vecs = [list(vec) for vec in gallery_arr]
-            table.case_indices[:] = payload["case_indices"]
             table.symmetry_source_direction = (
                 np.asarray(payload["symmetry_source_direction"], dtype=np.float64)
                 if "symmetry_source_direction" in payload
                 else None
             )
             if "table_data_is_symmetry_reduced" in payload:
-                table.table_data_is_symmetry_reduced = bool(
-                    payload["table_data_is_symmetry_reduced"][0]
-                )
-            if "build_routing" in payload:
-                table.build_routing = str(payload["build_routing"][0])
-            if "build_fallback_reason" in payload:
-                table.build_fallback_reason = str(payload["build_fallback_reason"][0])
+                table.table_data_is_symmetry_reduced = bool(payload["table_data_is_symmetry_reduced"][0])
+            for attr in ("build_routing", "build_fallback_reason"):
+                if attr in payload:
+                    setattr(table, attr, str(payload[attr][0]))
             if "builder_revision" in payload:
                 table.builder_revision = int(payload["builder_revision"].item())
         except KeyError:
@@ -1841,334 +1393,227 @@ class NearFieldInteractionTableManager:
         except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile) as exc:
             raise KeyError("table cache payload is corrupted") from exc
 
-        base = _coerce_sqlite_int(record["case_encoding_base"], "case_encoding_base")
-        shift = _coerce_sqlite_int(record["case_encoding_shift"], "case_encoding_shift")
-
-        def case_encode(case_vec):
-            table_id = 0
-            for comp in case_vec:
-                table_id = table_id * base + (comp + shift)
-            return int(table_id)
-
-        table.case_encode = case_encode
+        bm = record["build_method"]
         table.source_box_level = req.source_box_level
         table.case_encoding_base = base
         table.case_encoding_shift = shift
-        table.build_method = (
-            stored_build_method
-            if stored_build_method in _ACCEPTED_BUILD_METHODS
-            else _TABLE_BUILD_METHOD
-        )
+        table.build_method = bm if bm in _ACCEPTED_BUILD_METHODS else _TABLE_BUILD_METHOD
         table.kernel_type_cached = record["kernel_type_cached"]
+        return table
 
-        if stored_build_method != EXTERNAL_TABLE_BUILD_METHOD:
-            _require_integrable_duffy_kernel(kernel_bundle.sumpy_kernel)
-            if (
-                _uses_screened_derivative_table(kernel_bundle.sumpy_kernel)
-                and loaded_kwargs.get("screened_derivative_version") != 1
-            ):
+    def _validate_loaded_table_metadata(self, req, record, loaded_kwargs, payload, kernel_bundle, table, kwargs):
+        bm = record["build_method"]
+        sknl = kernel_bundle.sumpy_kernel
+        if bm != EXTERNAL_TABLE_BUILD_METHOD:
+            _require_integrable_duffy_kernel(sknl)
+            if _uses_screened_derivative_table(sknl) and loaded_kwargs.get("screened_derivative_version") != 1:
                 raise KeyError("cached 2D screened derivative predates corrected build")
-            if (
-                _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel)
-                and loaded_kwargs.get("tensor_symmetry_version") != 1
-            ):
-                raise KeyError(
-                    "cached tensor-component table predates corrected symmetry rules; rebuild required"
-                )
+            if _uses_tensor_component_symmetry(sknl) and loaded_kwargs.get("tensor_symmetry_version") != 1:
+                raise KeyError("cached tensor-component table predates corrected symmetry rules; rebuild required")
 
         if (
             "reduced_entry_ids" in payload
-            and _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel)
+            and _uses_tensor_component_symmetry(sknl)
+            and not table.has_entry_data_for_full_indices(table._get_invariant_entry_ids())
         ):
-            required_ids = table._get_invariant_entry_ids()
-            if not table.has_entry_data_for_full_indices(required_ids):
-                raise KeyError(
-                    "cached compact tensor-component table is missing required orbit "
-                    "representatives; rebuild required"
-                )
+            raise KeyError("cached compact tensor-component table is missing required orbit representatives; rebuild required")
 
-        stored_checksum = loaded_kwargs.get("external_payload_checksum")
-        if stored_checksum is None and stored_build_method == EXTERNAL_TABLE_BUILD_METHOD:
+        stored_ck = loaded_kwargs.get("external_payload_checksum")
+        if stored_ck is None and bm == EXTERNAL_TABLE_BUILD_METHOD:
             raise KeyError("externally registered table is missing its payload checksum")
-        if stored_checksum is not None:
+        if stored_ck is not None:
             computed = _external_registration_checksum(
-                payload,
-                req,
-                loaded_kwargs,
-                {name: record[name] for name in _CHECKSUMMED_RECORD_FIELDS},
+                payload, req, loaded_kwargs, {n: record[n] for n in _CHECKSUMMED_RECORD_FIELDS}
             )
-            if computed != stored_checksum:
+            if computed != stored_ck:
                 raise KeyError("externally registered table payload failed checksum")
 
-        req_sym_dir = _normalize_symmetry_source_direction(
-            kwargs.get("symmetry_source_direction")
-        )
+        req_sym = _normalize_symmetry_source_direction(kwargs.get("symmetry_source_direction"))
         loaded_sym_json = loaded_kwargs.get("symmetry_source_direction_json")
-        loaded_sym_dir = None
+        loaded_sym = None
         if loaded_sym_json is not None:
             try:
-                loaded_sym_dir = _normalize_symmetry_source_direction(
-                    json.loads(loaded_sym_json)
-                )
+                loaded_sym = _normalize_symmetry_source_direction(json.loads(loaded_sym_json))
             except Exception as exc:
                 raise KeyError("malformed symmetry_source_direction metadata") from exc
-        if req_sym_dir != loaded_sym_dir:
+        if req_sym != loaded_sym:
             raise KeyError("cached symmetry_source_direction mismatch")
 
         req_cfg_json = self._build_config_json(kwargs)
-        if req_cfg_json is not None:
-            loaded_cfg_json = loaded_kwargs.get("build_config_json")
-            if loaded_cfg_json != req_cfg_json:
-                try:
-                    loaded_cfg = self._decode_build_config(loaded_cfg_json)
-                    normalized_loaded = (
-                        self._build_config_json({"build_config": loaded_cfg})
-                        if loaded_cfg is not None
-                        else None
-                    )
-                except Exception:
-                    normalized_loaded = None
-                if normalized_loaded != req_cfg_json:
-                    raise KeyError("cached build_config mismatch")
+        if req_cfg_json is not None and loaded_kwargs.get("build_config_json") != req_cfg_json:
+            try:
+                cfg = self._decode_build_config(loaded_kwargs.get("build_config_json"))
+                norm = self._build_config_json({"build_config": cfg}) if cfg is not None else None
+            except Exception:
+                norm = None
+            if norm != req_cfg_json:
+                raise KeyError("cached build_config mismatch")
 
-        for pname, pvalue in self._extract_kernel_parameter_values(
-            kernel_bundle.sumpy_kernel, kwargs
-        ).items():
-            loaded_val = loaded_kwargs.get(
-                f"kernel_arg:{pname}", loaded_kwargs.get(pname)
-            )
-            if loaded_val is None or not self._kernel_parameter_values_match(loaded_val, pvalue):
+        for pname, pval in self._extract_kernel_parameter_values(sknl, kwargs).items():
+            lval = loaded_kwargs.get(f"kernel_arg:{pname}", loaded_kwargs.get(pname))
+            if lval is None or not self._kernel_parameter_values_match(lval, pval):
                 raise KeyError(f"cached kernel parameter {pname!r} mismatch")
 
-        req_kernel_extra = kwargs.get("kernel_extra_kwargs")
-        if req_kernel_extra is not None:
-            if not isinstance(req_kernel_extra, Mapping):
+        req_kextra = kwargs.get("kernel_extra_kwargs")
+        if req_kextra is not None:
+            if not isinstance(req_kextra, Mapping):
                 raise TypeError("kernel_extra_kwargs must be a mapping")
-            for kname, kval in req_kernel_extra.items():
+            for kname, kval in req_kextra.items():
                 if kval is None:
                     continue
-                loaded_val = loaded_kwargs.get(
-                    f"kernel_arg:{kname}", loaded_kwargs.get(kname)
-                )
-                if loaded_val is None:
-                    raise KeyError(f"cached kernel argument {kname!r} mismatch")
-                if isinstance(kval, numbers.Number) and not isinstance(kval, bool):
-                    if not self._kernel_parameter_values_match(loaded_val, kval):
-                        raise KeyError(f"cached kernel argument {kname!r} mismatch")
-                elif loaded_val != kval:
+                lval = loaded_kwargs.get(f"kernel_arg:{kname}", loaded_kwargs.get(kname))
+                if lval is None or (
+                    not self._kernel_parameter_values_match(lval, kval)
+                    if (isinstance(kval, numbers.Number) and not isinstance(kval, bool))
+                    else lval != kval
+                ):
                     raise KeyError(f"cached kernel argument {kname!r} mismatch")
 
-        base_knl = (
-            kernel_bundle.sumpy_kernel.get_base_kernel()
-            if kernel_bundle.sumpy_kernel is not None
-            and hasattr(kernel_bundle.sumpy_kernel, "get_base_kernel")
-            else kernel_bundle.sumpy_kernel
-        )
+        base_knl = sknl.get_base_kernel() if sknl is not None and hasattr(sknl, "get_base_kernel") else sknl
         if isinstance(base_knl, CahnHilliardKernel):
             for ch_key in ("b", "c", "approx_at_origin"):
-                req_present = ch_key in kwargs and kwargs[ch_key] is not None
-                loaded_present = ch_key in loaded_kwargs and loaded_kwargs[ch_key] is not None
-                if req_present != loaded_present:
-                    raise KeyError(f"cached Cahn-Hilliard coefficient {ch_key!r} mismatch")
-                if req_present and not self._kernel_parameter_values_match(
-                    loaded_kwargs[ch_key], kwargs[ch_key]
-                ):
+                rp = kwargs.get(ch_key) is not None
+                lp_ = loaded_kwargs.get(ch_key) is not None
+                if rp != lp_ or (rp and not self._kernel_parameter_values_match(loaded_kwargs[ch_key], kwargs[ch_key])):
                     raise KeyError(f"cached Cahn-Hilliard coefficient {ch_key!r} mismatch")
 
+    def _materialize_saved_table(
+        self, req, record, loaded_kwargs, payload, kernel_bundle, table_dtype, kwargs
+    ):
+        table = self._populate_table_from_payload(req, record, payload, kernel_bundle, table_dtype)
+        self._validate_loaded_table_metadata(req, record, loaded_kwargs, payload, kernel_bundle, table, kwargs)
         for k, v in loaded_kwargs.items():
             if k not in _PAYLOAD_OWNED_ATTRIBUTES and not k.startswith("kernel_arg:"):
                 setattr(table, k, v)
-
-        _refuse_unverified_build_routing(table, req, stored_build_method)
+        _refuse_unverified_build_routing(table, req, record["build_method"])
         table.is_built = True
         return table
 
     def _load_saved_table_for_request(self, req, builder="auto", **kwargs):
-        t_start = time.perf_counter()
+        t0 = time.perf_counter()
         builder = _validate_builder(builder)
         record, loaded_kwargs = self._load_record_with_kwargs(req)
         t_fetch = time.perf_counter()
-        kernel_bundle, payload_blob = self._prepare_saved_record(
-            req, record, loaded_kwargs, builder, kwargs
-        )
-
+        bundle, blob = self._prepare_saved_record(req, record, loaded_kwargs, builder, kwargs)
         table_dtype = self._resolve_table_dtype(kwargs)
-        t_deser_start = time.perf_counter()
+        t_d0 = time.perf_counter()
         try:
-            payload = _deserialize_table_payload(payload_blob)
+            payload = _deserialize_table_payload(blob)
         except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile) as exc:
             raise KeyError("table cache payload is corrupted") from exc
-        t_deser_end = time.perf_counter()
-
-        table = self._materialize_saved_table(
-            req,
-            record,
-            loaded_kwargs,
-            payload,
-            kernel_bundle,
-            table_dtype,
-            kwargs,
-        )
-
-        t_end = time.perf_counter()
+        t_d1 = time.perf_counter()
+        table = self._materialize_saved_table(req, record, loaded_kwargs, payload, bundle, table_dtype, kwargs)
         self.last_load_timings = {
-            "record_fetch_s": t_fetch - t_start,
-            "payload_deserialize_s": t_deser_end - t_deser_start,
-            "total_s": t_end - t_start,
+            "record_fetch_s": t_fetch - t0,
+            "payload_deserialize_s": t_d1 - t_d0,
+            "total_s": time.perf_counter() - t0,
             "used_payload": True,
-            "payload_bytes": len(payload_blob),
+            "payload_bytes": len(blob),
         }
         return table
 
     @staticmethod
     def _case_encoding_params(table):
-        comps = [c for vec in table.interaction_case_vecs for c in vec]
-        cmin, cmax = min(comps), max(comps)
-        return int(cmax - cmin + 1), int(-cmin)
+        arr = np.asarray(table.interaction_case_vecs)
+        cmin, cmax = int(arr.min()), int(arr.max())
+        return cmax - cmin + 1, -cmin
 
-    def _compute_and_update_table_for_request(
-        self, req, cl_ctx=None, queue=None, builder="auto", **kwargs
-    ):
+    def _compute_and_update_table_for_request(self, req, cl_ctx=None, queue=None, builder="auto", **kwargs):
         if self._should_use_identity_builder(req, builder, kwargs):
             from volumential.tables.identity import build_identity_table
 
-            identity_cfg = kwargs.get("identity_config")
             table_dtype = self._resolve_table_dtype(kwargs)
-            t_build_start = time.perf_counter()
-            table, certificate = build_identity_table(
-                req.dim,
-                req.kernel_type,
-                req.q_order,
+            t0 = time.perf_counter()
+            table, cert = build_identity_table(
+                req.dim, req.kernel_type, req.q_order,
                 source_box_level=req.source_box_level,
                 root_extent=float(self.root_extent),
-                config=identity_cfg,
+                config=kwargs.get("identity_config"),
             )
-            t_build_end = time.perf_counter()
-            base, shift = self._case_encoding_params(table)
-            table.case_encoding_base = base
-            table.case_encoding_shift = shift
-
-            t_reg_start = time.perf_counter()
+            t_b = time.perf_counter()
+            table.case_encoding_base, table.case_encoding_shift = self._case_encoding_params(table)
+            t_r0 = time.perf_counter()
             self.register_external_table(
-                req.dim,
-                req.kernel_type,
-                req.q_order,
-                table,
-                source_box_level=req.source_box_level,
-                provenance=certificate.as_provenance(),
-                dtype=table_dtype,
+                req.dim, req.kernel_type, req.q_order, table,
+                source_box_level=req.source_box_level, provenance=cert.as_provenance(), dtype=table_dtype,
             )
-            t_reg_end = time.perf_counter()
+            t_r1 = time.perf_counter()
             if np.dtype(table.dtype) != np.dtype(table_dtype):
                 table = self._load_saved_table_for_request(req, dtype=table_dtype)
             self.last_compute_timings = {
-                "table_build_s": t_build_end - t_build_start,
-                "payload_serialize_s": 0.0,
-                "db_write_commit_s": t_reg_end - t_reg_start,
-                "total_s": t_reg_end - t_build_start,
-                "payload_bytes": int(
-                    (self.last_register_timings or {}).get("payload_bytes", 0)
-                ),
+                "table_build_s": t_b - t0, "payload_serialize_s": 0.0,
+                "db_write_commit_s": t_r1 - t_r0, "total_s": t_r1 - t0,
+                "payload_bytes": int((self.last_register_timings or {}).get("payload_bytes", 0)),
                 "builder": "identity",
             }
             return table
 
-        kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=True)
+        bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=True)
         table_dtype = self._resolve_table_dtype(kwargs)
-        table_init_kwargs = dict(self.table_extra_kwargs)
-        build_kwargs = dict(kwargs)
-        build_kwargs.pop("dtype", None)
-        sym_dir = build_kwargs.pop("symmetry_source_direction", None)
+        init_kw = dict(self.table_extra_kwargs)
+        build_kw = dict(kwargs)
+        build_kw.pop("dtype", None)
+        sym_dir = build_kw.pop("symmetry_source_direction", None)
         if sym_dir is not None:
-            table_init_kwargs["symmetry_source_direction"] = sym_dir
+            init_kw["symmetry_source_direction"] = sym_dir
 
         extent = self._source_box_extent_for_level(req.source_box_level)
         table = NearFieldInteractionTable(
-            dim=req.dim,
-            quad_order=req.q_order,
-            dtype=table_dtype,
-            kernel_func=kernel_bundle.kernel_func,
-            kernel_type=kernel_bundle.kernel_scale_type,
-            sumpy_kernel=kernel_bundle.sumpy_kernel,
-            derive_kernel_func=False,
-            build_method=_TABLE_BUILD_METHOD,
-            source_box_extent=extent,
-            **table_init_kwargs,
+            dim=req.dim, quad_order=req.q_order, dtype=table_dtype,
+            kernel_func=bundle.kernel_func, kernel_type=bundle.kernel_scale_type,
+            sumpy_kernel=bundle.sumpy_kernel, derive_kernel_func=False,
+            build_method=_TABLE_BUILD_METHOD, source_box_extent=extent, **init_kw,
         )
-
-        t_build_start = time.perf_counter()
-        table.build_table(cl_ctx=cl_ctx, queue=queue, **build_kwargs)
-        t_build_end = time.perf_counter()
+        t_b0 = time.perf_counter()
+        table.build_table(cl_ctx=cl_ctx, queue=queue, **build_kw)
+        t_b1 = time.perf_counter()
         assert table.is_built
 
-        cache_kwargs = self._kwargs_for_cache_storage(kwargs)
-        if _uses_screened_derivative_table(kernel_bundle.sumpy_kernel):
-            cache_kwargs["screened_derivative_version"] = 1
-        if _uses_tensor_component_symmetry(kernel_bundle.sumpy_kernel):
-            cache_kwargs["tensor_symmetry_version"] = 1
+        ckw = self._kwargs_for_cache_storage(kwargs)
+        if _uses_screened_derivative_table(bundle.sumpy_kernel):
+            ckw["screened_derivative_version"] = 1
+        if _uses_tensor_component_symmetry(bundle.sumpy_kernel):
+            ckw["tensor_symmetry_version"] = 1
 
         if self._keeps_record_from_duffy_build(req):
-            # the table is returned, not stored: the slot keeps the record
-            # that automatic requests are served
             logger.info(
-                "Built the table %s by Duffy quadrature without storing it: "
-                "the cache keeps the slot's record, which another builder "
-                "made and the automatic builder serves",
+                "Built the table %s by Duffy quadrature without storing it: keeping automatic builder's record",
                 _describe_slot(req),
             )
             payload_bytes = 0
-            t_serialize_start = t_serialize_end = time.perf_counter()
-            t_write_start = t_write_end = t_serialize_end
+            t_s0 = t_s1 = t_w0 = t_w1 = time.perf_counter()
         else:
-            t_serialize_start = time.perf_counter()
-            payload_blob = _serialize_table_payload(table)
-            t_serialize_end = time.perf_counter()
-            payload_bytes = len(payload_blob)
-
+            t_s0 = time.perf_counter()
+            blob = _serialize_table_payload(table)
+            t_s1 = time.perf_counter()
+            payload_bytes = len(blob)
             base, shift = self._case_encoding_params(table)
-            record_values = (
+            rec_vals = (
                 req.dim, req.kernel_type, req.q_order, req.source_box_level,
                 int(table.n_q_points), int(table.quad_order), int(table.n_pairs),
                 float(extent), req.source_box_level, base, shift,
-                _TABLE_BUILD_METHOD, kernel_bundle.kernel_scale_type, payload_blob,
+                _TABLE_BUILD_METHOD, bundle.kernel_scale_type, blob,
             )
-
-            t_write_start = time.perf_counter()
-            self._write_cache_entry(req, record_values, cache_kwargs)
-            t_write_end = time.perf_counter()
+            t_w0 = time.perf_counter()
+            self._write_cache_entry(req, rec_vals, ckw)
+            t_w1 = time.perf_counter()
 
         self.last_compute_timings = {
-            "table_build_s": t_build_end - t_build_start,
-            "payload_serialize_s": t_serialize_end - t_serialize_start,
-            "db_write_commit_s": t_write_end - t_write_start,
-            "total_s": t_write_end - t_build_start,
-            "payload_bytes": payload_bytes,
-            "builder": "duffy",
+            "table_build_s": t_b1 - t_b0, "payload_serialize_s": t_s1 - t_s0,
+            "db_write_commit_s": t_w1 - t_w0, "total_s": t_w1 - t_b0,
+            "payload_bytes": payload_bytes, "builder": "duffy",
         }
         table.source_box_level = req.source_box_level
-        table.kernel_type_cached = kernel_bundle.kernel_scale_type
+        table.kernel_type_cached = bundle.kernel_scale_type
         return table
 
     def register_external_table(
-        self,
-        dim,
-        kernel_type,
-        q_order,
-        table,
-        source_box_level=0,
-        provenance=None,
-        **kwargs,
+        self, dim, kernel_type, q_order, table, source_box_level=0, provenance=None, **kwargs
     ):
-        """Register an externally assembled table (e.g. windowed RKE) in the cache.
-
-        Verifies discretization, extent, dtype safety, and finiteness of all
-        numerical arrays, then stores the compact payload with a SHA-256 content
-        and identity checksum.
-        """
+        """Register an externally assembled table (e.g. windowed RKE or identity) in the cache."""
         if self._read_only:
             raise RuntimeError("register_external_table is not supported in read-only mode")
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
-
         if not isinstance(table, NearFieldInteractionTable):
             raise TypeError("register_external_table requires a NearFieldInteractionTable")
         if not bool(getattr(table, "is_built", False)):
@@ -2176,82 +1621,66 @@ class NearFieldInteractionTableManager:
         if int(table.dim) != req.dim or int(table.quad_order) != req.q_order:
             raise ValueError("table discretization does not match request")
 
-        expected_extent = self._source_box_extent_for_level(req.source_box_level)
-        if not abs(float(table.source_box_extent) - expected_extent) < 1e-13 * max(
-            1.0, expected_extent
-        ):
+        exp_ext = self._source_box_extent_for_level(req.source_box_level)
+        if not abs(float(table.source_box_extent) - exp_ext) < 1e-13 * max(1.0, exp_ext):
             raise ValueError(
-                f"table source_box_extent {float(table.source_box_extent):g} "
-                f"does not match expected {expected_extent:g}"
+                f"table source_box_extent {float(table.source_box_extent):g} does not match expected {exp_ext:g}"
             )
-        expected_nq = req.q_order**req.dim
-        if int(table.n_q_points) != expected_nq or int(table.n_pairs) != expected_nq**2:
+        exp_nq = req.q_order**req.dim
+        if int(table.n_q_points) != exp_nq or int(table.n_pairs) != exp_nq**2:
             raise ValueError("table mode/pair counts do not match request")
-        gallery_arr = np.asarray(table.interaction_case_vecs)
-        if gallery_arr.shape != (int(table.n_cases), req.dim):
+        garr = np.asarray(table.interaction_case_vecs)
+        if garr.shape != (int(table.n_cases), req.dim):
             raise ValueError(
-                f"table interaction_case_vecs shape {gallery_arr.shape} "
-                f"does not match expected {(int(table.n_cases), req.dim)}"
+                f"table interaction_case_vecs shape {garr.shape} does not match expected {(int(table.n_cases), req.dim)}"
             )
 
-        kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
-        self._extract_kernel_parameter_values(kernel_bundle.sumpy_kernel, kwargs)
-
+        bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
+        self._extract_kernel_parameter_values(bundle.sumpy_kernel, kwargs)
         table_dtype = self._resolve_table_dtype(kwargs)
+
         t0 = time.perf_counter()
         payload = _build_table_payload_dict(table)
         unsafe = _unsafe_payload_dtype(payload, table_dtype)
         if unsafe is not None:
             raise ValueError(
-                f"table {unsafe[0]} dtype {unsafe[1]!s} cannot be safely represented "
-                f"by manager dtype {table_dtype!r}"
+                f"table {unsafe[0]} dtype {unsafe[1]!s} cannot be safely represented by manager dtype {table_dtype!r}"
             )
-        _, values = _payload_checksum_arrays(payload)
-        if np.asarray(values).size == 0:
+        if np.asarray(_payload_checksum_arrays(payload)[1]).size == 0:
             raise ValueError("cannot register a table with no entry data")
         for name in sorted(payload):
             arr = np.asarray(payload[name])
             if arr.dtype.kind in "fc" and not np.all(np.isfinite(arr)):
                 raise ValueError(f"cannot register a table with non-finite values in '{name}'")
-        payload_blob = _serialize_table_payload(table, _payload=payload)
+        blob = _serialize_table_payload(table, _payload=payload)
 
         base, shift = self._case_encoding_params(table)
-        record_values = (
-            req.dim, req.kernel_type, req.q_order, req.source_box_level,
-            int(table.n_q_points), int(table.quad_order), int(table.n_pairs),
-            float(expected_extent), req.source_box_level, base, shift,
-            EXTERNAL_TABLE_BUILD_METHOD, kernel_bundle.kernel_scale_type, payload_blob,
-        )
-        cache_kwargs = self._kwargs_for_cache_storage(kwargs)
-        cache_kwargs.setdefault("table_provenance", "external_assembly")
+        rec_fields = {
+            "n_q_points": int(table.n_q_points), "quad_order": int(table.quad_order),
+            "n_pairs": int(table.n_pairs), "source_box_extent": float(exp_ext),
+            "case_encoding_base": base, "case_encoding_shift": shift,
+            "build_method": EXTERNAL_TABLE_BUILD_METHOD,
+            "kernel_type_cached": bundle.kernel_scale_type,
+        }
+        ckw = self._kwargs_for_cache_storage(kwargs)
+        ckw.setdefault("table_provenance", "external_assembly")
         if provenance is not None:
             if not isinstance(provenance, dict):
                 raise TypeError("provenance must be a dict of scalars")
             for k, v in provenance.items():
                 if v is not None:
                     _serialize_scalar(v)
-                    cache_kwargs[f"provenance_{k}"] = v
+                    ckw[f"provenance_{k}"] = v
+        ckw["external_payload_checksum"] = _external_registration_checksum(payload, req, ckw, rec_fields)
 
-        cache_kwargs["external_payload_checksum"] = _external_registration_checksum(
-            payload,
-            req,
-            cache_kwargs,
-            {
-                "n_q_points": int(table.n_q_points),
-                "quad_order": int(table.quad_order),
-                "n_pairs": int(table.n_pairs),
-                "source_box_extent": float(expected_extent),
-                "case_encoding_base": base,
-                "case_encoding_shift": shift,
-                "build_method": EXTERNAL_TABLE_BUILD_METHOD,
-                "kernel_type_cached": kernel_bundle.kernel_scale_type,
-            },
+        rec_vals = (
+            req.dim, req.kernel_type, req.q_order, req.source_box_level,
+            rec_fields["n_q_points"], rec_fields["quad_order"], rec_fields["n_pairs"],
+            rec_fields["source_box_extent"], req.source_box_level, base, shift,
+            EXTERNAL_TABLE_BUILD_METHOD, bundle.kernel_scale_type, blob,
         )
-        self._write_cache_entry(req, record_values, cache_kwargs)
-        self.last_register_timings = {
-            "total_s": time.perf_counter() - t0,
-            "payload_bytes": len(payload_blob),
-        }
+        self._write_cache_entry(req, rec_vals, ckw)
+        self.last_register_timings = {"total_s": time.perf_counter() - t0, "payload_bytes": len(blob)}
         return req
 
     # }}}

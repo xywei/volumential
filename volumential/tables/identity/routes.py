@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -476,6 +477,67 @@ def _end_faces_admissible(xi: np.ndarray, setup: RouteSetup) -> np.ndarray:
 # {{{ setup and plan
 
 
+def _resolve_nodes_and_basis(
+    q_order: int, nodes: np.ndarray | None
+) -> tuple[int, np.ndarray, np.ndarray, float]:
+    """Validate cardinal nodes and compute their Legendre change of basis."""
+    n = int(q_order)
+    pts = (
+        np.polynomial.legendre.leggauss(n)[0]
+        if nodes is None
+        else np.asarray(nodes, dtype=np.float64)
+    )
+    if pts.shape != (n,):
+        raise ValueError(f"expected {n} nodes, got shape {pts.shape}")
+    c = cardinal_change_of_basis(pts)
+    return n, pts, c, change_of_basis_amplification(c)
+
+
+def _provisional_route_setup(
+    n: int,
+    nodes: np.ndarray,
+    c: np.ndarray,
+    amp: float,
+    center_potential: float,
+    config: IdentityBuildConfig,
+) -> RouteSetup:
+    """Build a provisional :class:`RouteSetup` with threshold 1 for scale probes."""
+    return RouteSetup(
+        q_order=n,
+        nodes=nodes,
+        change_of_basis=c,
+        amplification=amp,
+        center_potential=center_potential,
+        table_scale=float("nan"),
+        threshold_uncapped=1.0,
+        threshold=1.0,
+        row_node_cap=config.row_cap(n),
+        face_node_cap=config.face_cap(n),
+        quadrature_tolerance=config.quadrature_tolerance,
+        row_node_limit=config.row_limit(n),
+        face_node_limit=config.face_limit(n),
+    )
+
+
+def _build_eval_stats(
+    route: np.ndarray, counters: _Counters, **timings: float
+) -> dict[str, float | int]:
+    """Assemble route counts, face/node counters, and timings for a certificate."""
+    stats: dict[str, float | int] = {
+        f"rows_{name}": int(np.sum(route == code))
+        for code, name in enumerate(ROUTE_NAMES)
+    }
+    stats.update(
+        faces_recurrence=counters.faces_recurrence,
+        faces_semianalytic=counters.faces_semianalytic,
+        faces_skipped=counters.faces_skipped,
+        max_face_nodes=counters.max_face_nodes,
+        max_row_nodes=counters.max_row_nodes,
+        **timings,
+    )
+    return stats
+
+
 def make_route_setup(
     q_order: int,
     channel: HomogeneousChannel,
@@ -508,56 +570,43 @@ def make_route_setup(
     :arg nodes: the cardinal nodes in the reference frame; the Gauss-Legendre
         nodes of order *q_order* by default.
     """
-    n = int(q_order)
-    if nodes is None:
-        nodes = np.polynomial.legendre.leggauss(n)[0]
-    nodes = np.asarray(nodes, dtype=np.float64)
-    if nodes.shape != (n,):
-        raise ValueError(f"expected {n} nodes, got shape {nodes.shape}")
-    c = cardinal_change_of_basis(nodes)
-    amp = change_of_basis_amplification(c)
+    n, pts, c, amp = _resolve_nodes_and_basis(q_order, nodes)
     axis = target_derivative_of(channel)
     if axis is not None:
-        value = make_route_setup(n, value_channel(channel), region, config,
-                                 nodes=nodes)
+        value = make_route_setup(
+            n, value_channel(channel), region, config, nodes=pts
+        )
         return _gradient_route_setup(value, axis, channel, region)
     j_center = channel.center_potential
-    provisional = RouteSetup(
-        q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
-        center_potential=j_center, table_scale=float("nan"),
-        threshold_uncapped=1.0, threshold=1.0,
-        row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
-        quadrature_tolerance=config.quadrature_tolerance,
-        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
+    provisional = _provisional_route_setup(n, pts, c, amp, j_center, config)
+    mid = int(np.argmin(np.abs(pts)))
+    center_target = pts[[mid, mid, mid]][None, :]
+    row = _rows_identity(
+        center_target,
+        provisional,
+        channel,
+        region,
+        _Counters(),
+        all_semianalytic=True,
     )
-    mid = int(np.argmin(np.abs(nodes)))
-    center_target = nodes[[mid, mid, mid]][None, :]
-    row = _rows_identity(center_target, provisional, channel, region,
-                         _Counters(), all_semianalytic=True)
     largest = float(np.max(np.abs(row)))
     if channel.degree > 0:
         far = np.full((1, 3), _FAR_CORNER)
         counts = _row_node_counts(far, n, config.quadrature_tolerance)[0]
-        far_row = _rows_tensor(far, (int(counts[0]), int(counts[1]),
-                                     int(counts[2])),
-                               provisional, channel, _Counters())
+        far_row = _rows_tensor(
+            far, (int(counts[0]), int(counts[1]), int(counts[2])),
+            provisional, channel, _Counters(),
+        )
         largest = max(largest, float(np.max(np.abs(far_row))))
-    # entries of the unit box: one reference unit is half a box width
     unit = 0.5 ** (channel.dim + channel.degree)
     table_scale = unit * largest
-    # the magnitude: a kernel with a negative normalization (the 3D
-    # biharmonic's) has a negative centre potential
     kappa = unit * abs(j_center) / table_scale
-    uncapped = max(1.0, config.error_target
-                   / (_UNIT_ROUNDOFF * amp**3 * kappa))
-    tau = min(config.route_threshold_cap, uncapped)
-    return RouteSetup(
-        q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
-        center_potential=j_center, table_scale=table_scale,
-        threshold_uncapped=uncapped, threshold=tau,
-        row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
-        quadrature_tolerance=config.quadrature_tolerance,
-        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
+    uncapped = max(1.0, config.error_target / (_UNIT_ROUNDOFF * amp**3 * kappa))
+    return replace(
+        provisional,
+        table_scale=table_scale,
+        threshold_uncapped=uncapped,
+        threshold=min(config.route_threshold_cap, uncapped),
     )
 
 
@@ -915,45 +964,17 @@ def _rows_tensor(
     one block of axis-0 nodes at a time, so that its kernel values never
     take more than a few million numbers per row.
     """
-    if max(counts) > setup.row_node_cap:
-        return _rows_tensor_blocked(xi, counts, setup, channel, counters)
     nodes = [gauss_rule(m)[0] for m in counts]
     weights = [_cardinal_weights(setup, m) for m in counts]
-    d0 = (nodes[0][None, :] - xi[:, 0:1]) ** 2
-    d1 = (nodes[1][None, :] - xi[:, 1:2]) ** 2
-    d2 = (nodes[2][None, :] - xi[:, 2:3]) ** 2
-    r2 = d0[:, :, None, None] + d1[:, None, :, None] + d2[:, None, None, :]
-    axis = setup.target_derivative
-    if axis is None:
-        kern = channel.kernel(r2)  # (T, m0, m1, m2)
-    else:
-        shape = [xi.shape[0], 1, 1, 1]
-        shape[1 + axis] = counts[axis]
-        offset = (nodes[axis][None, :] - xi[:, axis:axis + 1]).reshape(shape)
-        kern = tensor_gradient_kernel(channel, r2, offset)
-    rows = np.einsum("tijk,ck->tijc", kern, weights[2])
-    rows = np.einsum("tijc,bj->tibc", rows, weights[1])
-    rows = np.einsum("tibc,ai->abct", rows, weights[0])
-    counters.max_row_nodes = max(counters.max_row_nodes, *counts)
-    return channel.scale * rows
-
-
-def _rows_tensor_blocked(
-    xi: np.ndarray,
-    counts: tuple[int, int, int],
-    setup: RouteSetup,
-    channel: HomogeneousChannel,
-    counters: _Counters,
-) -> np.ndarray:
-    """Route T summed over blocks of axis-0 nodes: rows ``(q, q, q, T)``."""
-    nodes = [gauss_rule(m)[0] for m in counts]
-    weights = [_cardinal_weights(setup, m) for m in counts]
-    n = setup.q_order
     axis = setup.target_derivative
     d1 = (nodes[1][None, :] - xi[:, 1:2]) ** 2
     d2 = (nodes[2][None, :] - xi[:, 2:3]) ** 2
-    rows = np.zeros((n, n, n, xi.shape[0]))
-    block = max(1, 4_000_000 // (counts[1] * counts[2]))
+    block = (
+        max(1, 4_000_000 // (counts[1] * counts[2]))
+        if max(counts) > setup.row_node_cap
+        else counts[0]
+    )
+    rows: np.ndarray | None = None
     for start in range(0, counts[0], block):
         sl = slice(start, min(counts[0], start + block))
         u0 = nodes[0][sl]
@@ -965,11 +986,13 @@ def _rows_tensor_blocked(
             shape = [xi.shape[0], 1, 1, 1]
             shape[1 + axis] = r2.shape[1 + axis]
             axis_nodes = u0 if axis == 0 else nodes[axis]
-            offset = (axis_nodes[None, :] - xi[:, axis:axis + 1]).reshape(shape)
+            offset = (axis_nodes[None, :] - xi[:, axis : axis + 1]).reshape(shape)
             kern = tensor_gradient_kernel(channel, r2, offset)
         part = np.einsum("tijk,ck->tijc", kern, weights[2])
         part = np.einsum("tijc,bj->tibc", part, weights[1])
-        rows += np.einsum("tibc,ai->abct", part, weights[0][:, sl])
+        contrib = np.einsum("tibc,ai->abct", part, weights[0][:, sl])
+        rows = contrib if rows is None else rows + contrib
+    assert rows is not None
     counters.max_row_nodes = max(counters.max_row_nodes, *counts)
     return channel.scale * rows
 
@@ -993,22 +1016,18 @@ def evaluate_rows(
         units).
     :returns: counters for the build certificate.
     """
-    import time
-
     x = np.asarray(xi, dtype=np.float64)
-    n = setup.q_order
-    nq = n**3
+    nq = setup.q_order**3
     counters = _Counters()
     route = plan.route
 
     def emit(idx: np.ndarray, rows: np.ndarray) -> None:
-        values = np.ascontiguousarray(np.moveaxis(rows.reshape(nq, -1), 0, 1))
-        on_rows(idx, values)
+        on_rows(idx, np.ascontiguousarray(np.moveaxis(rows.reshape(nq, -1), 0, 1)))
 
     t0 = time.perf_counter()
     iv = np.flatnonzero(route == 0)
     for start in range(0, iv.size, identity_chunk):
-        ii = iv[start:start + identity_chunk]
+        ii = iv[start : start + identity_chunk]
         emit(ii, _rows_identity(x[ii], setup, channel, region, counters))
     t1 = time.perf_counter()
     for k in range(3):
@@ -1020,7 +1039,7 @@ def evaluate_rows(
             sel = ik[mk == m]
             per = max(1, 6000 // int(m))
             for start in range(0, sel.size, per):
-                ii = sel[start:start + per]
+                ii = sel[start : start + per]
                 emit(ii, _rows_slab(x[ii], k, int(m), setup, channel, counters))
     t2 = time.perf_counter()
     it = np.flatnonzero(route == 4)
@@ -1033,24 +1052,16 @@ def evaluate_rows(
             counts = (int(key[0]), int(key[1]), int(key[2]))
             per = max(1, 4_000_000 // (counts[0] * counts[1] * counts[2]))
             for start in range(0, sel.size, per):
-                ii = sel[start:start + per]
+                ii = sel[start : start + per]
                 emit(ii, _rows_tensor(x[ii], counts, setup, channel, counters))
     t3 = time.perf_counter()
-    stats: dict[str, float | int] = {
-        f"rows_{name}": int(np.sum(route == code))
-        for code, name in enumerate(ROUTE_NAMES)
-    }
-    stats.update(
-        faces_recurrence=counters.faces_recurrence,
-        faces_semianalytic=counters.faces_semianalytic,
-        faces_skipped=counters.faces_skipped,
-        max_face_nodes=counters.max_face_nodes,
-        max_row_nodes=counters.max_row_nodes,
+    return _build_eval_stats(
+        route,
+        counters,
         seconds_identity=t1 - t0,
         seconds_slab=t2 - t1,
         seconds_tensor=t3 - t2,
     )
-    return stats
 
 
 # }}}

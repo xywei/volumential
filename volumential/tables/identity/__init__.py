@@ -41,39 +41,34 @@ adds to the potential's, and :mod:`~volumential.tables.identity.legendre`
 holds the 1D Legendre tools.
 """
 
-from volumential.tables.identity.channels import (
-    HomogeneousChannel,
-    InverseDistanceChannel,
-)
-from volumential.tables.identity.layout import (
-    AUTOMATIC_IDENTITY_KERNELS,
-    IDENTITY_GENERATOR_REVISION,
-    IDENTITY_ORDER_LIMITS,
-    SUPPORTED_IDENTITY_KERNELS,
-    IdentityBuildCertificate,
-    build_identity_table,
-    identity_cardinal_rows,
-    max_identity_order,
-    register_identity_table,
-)
-from volumential.tables.identity.log_channel import (
-    LogDistanceChannel,
-    PlanarChannel,
-)
-from volumential.tables.identity.polyharmonic import (
-    DistancePowerChannel,
-    DistancePowerLogChannel,
-)
-from volumential.tables.identity.region import (
-    AxisAlignedBox,
-    PlanarFace,
-    SourceRegion,
-)
-from volumential.tables.identity.routes import (
-    IdentityBuildConfig,
-    IdentityRouteError,
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+
+_EXPORTS: dict[str, tuple[str, ...]] = {
+    "channels": ("HomogeneousChannel", "InverseDistanceChannel"),
+    "layout": (
+        "AUTOMATIC_IDENTITY_KERNELS", "IDENTITY_GENERATOR_REVISION",
+        "IDENTITY_ORDER_LIMITS", "SUPPORTED_IDENTITY_KERNELS",
+        "IdentityBuildCertificate", "build_identity_table",
+        "identity_cardinal_rows", "max_identity_order",
+        "register_identity_table",
+    ),
+    "log_channel": ("LogDistanceChannel", "PlanarChannel"),
+    "polyharmonic": ("DistancePowerChannel", "DistancePowerLogChannel"),
+    "region": ("AxisAlignedBox", "PlanarFace", "SourceRegion"),
+    "routes": ("IdentityBuildConfig", "IdentityRouteError"),
+}
+
+_SUBMODULES = frozenset(
+    (*_EXPORTS, "gradients", "legendre", "planar_routes")
 )
 
+_EXPORT_MAP: dict[str, str] = {
+    name: mod for mod, names in _EXPORTS.items() for name in names
+}
 
 __all__ = [
     "AUTOMATIC_IDENTITY_KERNELS",
@@ -97,3 +92,20 @@ __all__ = [
     "max_identity_order",
     "register_identity_table",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    mod = _EXPORT_MAP.get(name)
+    if mod is not None:
+        val = getattr(importlib.import_module(f"{__name__}.{mod}"), name)
+        globals()[name] = val
+        return val
+    if name in _SUBMODULES:
+        module = importlib.import_module(f"{__name__}.{name}")
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | set(_SUBMODULES))

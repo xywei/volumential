@@ -572,6 +572,9 @@ def fold_on_queue(
     cases_dev = _dev(queue, cases)
     case_min_dev = _dev(queue, tables.case_min)
     axis_stride_dev = _dev(queue, tables.axis_stride)
+    common = {
+        "case_ids": cases_dev, "q": q, "n_q": n_q, "pair_start": np.int64(start),
+    }
     if product:
         dim = int(structure.dim)
         codes = cla.empty(queue, (*shape, dim), dtype=np.int64)
@@ -579,68 +582,40 @@ def fold_on_queue(
         negs = cla.empty(queue, (*shape, dim), dtype=np.int64)
         group_dev = _dev(queue, tables.group)
         orbit_axis_codes_schedule(transform_kind).launch(
-            queue,
-            auto_events=True,
-            case_ids=cases_dev,
+            queue, auto_events=True, **common,
             source_stride=_dev(queue, tables.source_stride),
             orientation=_dev(queue, tables.orientation),
-            group=group_dev,
-            axis_tau=_dev(queue, tables.axis_tau),
-            axis_stride=axis_stride_dev,
-            codes=codes,
-            slots=slots,
-            negs=negs,
-            q=q,
-            n_q=n_q,
-            pair_start=np.int64(start),
+            group=group_dev, axis_tau=_dev(queue, tables.axis_tau),
+            axis_stride=axis_stride_dev, codes=codes, slots=slots, negs=negs,
         )
         orbit_fold_product_schedule(transform_kind).launch(
-            queue,
-            auto_events=True,
-            case_ids=cases_dev,
-            case_min=case_min_dev,
-            group=group_dev,
+            queue, auto_events=True, **common,
+            case_min=case_min_dev, group=group_dev,
             slot_stride=_dev(queue, tables.slot_stride),
             group_size=_dev(queue, tables.group_size),
             alphabet=_dev(queue, tables.alphabet),
             radix=_dev(queue, tables.radix),
             rank_offset=_dev(queue, tables.rank_offset),
-            codes=codes,
-            slots=slots,
-            negs=negs,
-            rep_ids=rep_dev,
-            signs=sign_dev,
-            ranks=rank_dev,
-            q=q,
-            n_q=n_q,
+            codes=codes, slots=slots, negs=negs,
+            rep_ids=rep_dev, signs=sign_dev, ranks=rank_dev,
             n_pairs=np.int64(n_pairs),
-            pair_start=np.int64(start),
         )
         return rep_dev, sign_dev, rank_dev
 
     offsets = structure.coset_offsets
-    width = int(tables.visit_width)
-    visits = np.empty((cases.size, width), dtype=np.int64)
+    visits = np.empty((cases.size, int(tables.visit_width)), dtype=np.int64)
     for row, cid in enumerate(cases.tolist()):
         visit = structure.coset_transforms[int(offsets[cid]):int(offsets[cid + 1])]
         visits[row, :visit.size] = visit
         visits[row, visit.size:] = visit[-1]
     orbit_fold_coset_schedule(transform_kind).launch(
-        queue,
-        auto_events=True,
-        case_ids=cases_dev,
-        case_min=case_min_dev,
-        coset=_dev(queue, visits),
+        queue, auto_events=True, **common,
+        case_min=case_min_dev, coset=_dev(queue, visits),
         transform_stride=_dev(queue, tables.transform_stride),
         transform_flip=_dev(queue, tables.transform_flip),
         transform_odd=_dev(queue, tables.transform_odd),
-        axis_stride=axis_stride_dev,
-        rep_ids=rep_dev,
-        signs=sign_dev,
-        q=q,
-        n_q=n_q,
+        axis_stride=axis_stride_dev, rep_ids=rep_dev, signs=sign_dev,
         n_pairs=np.int64(n_pairs),
-        pair_start=np.int64(start),
     )
     return rep_dev, sign_dev, None
 
