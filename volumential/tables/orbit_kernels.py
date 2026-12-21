@@ -43,6 +43,7 @@ from typing import Any
 import numpy as np
 from loopty import (
     Arr,
+    Const,
     DType,
     Fin,
     Real,
@@ -51,13 +52,18 @@ from loopty import (
     kernel,
     reduce_min,
     reduce_sum,
+    scratch,
 )
 from loopty.math import where
 
 import pyopencl as cl
 import pyopencl.array as cla
 
-from volumential._runtime.schedule import parallel_1d, parallel_2d
+from volumential._runtime.schedule import (
+    parallel_1d,
+    parallel_2d,
+    specialize_schedule,
+)
 from volumential.tables.orbits import (
     OrbitStructure,
     _case_code_groups,
@@ -70,8 +76,8 @@ from volumential.tables.orbits import (
 
 T_val = DType("T_val", default=Real, kind="inexact")
 
-n_c, n_p, n_cases, n_dim, n_g, n_w, n_ent, n_red = dims(
-    "n_c n_p n_cases n_dim n_g n_w n_ent n_red"
+n_c, n_p, n_cases, n_dim, n_g, n_w, n_ent, n_red, n_boxes, q_ord = dims(
+    "n_c n_p n_cases n_dim n_g n_w n_ent n_red n_boxes q_ord"
 )
 
 #: Entries a launcher folds per launch by default.
@@ -118,6 +124,74 @@ def _comb_small(n: Any, k: Any) -> Any:
         k == 1,
         n,
         where(k == 2, (n * (n - 1)) // 2, (n * (n - 1) * (n - 2)) // 6),
+    )
+
+
+def _b2_reflect_read(
+    arr: Any, sm: Any, q_dim: Any, i0: Any, i1: Any
+) -> Any:
+    """Branchless 2D axis-reflection read of *arr* for 2-bit sign mask *sm*."""
+    r0 = q_dim - 1 - i0
+    r1 = q_dim - 1 - i1
+    return where(
+        sm < 2,
+        where(sm == 0, arr[i0, i1], arr[r0, i1]),
+        where(sm == 2, arr[i0, r1], arr[r0, r1]),
+    )
+
+
+def _b2_perm_read(arr: Any, sw: Any, i0: Any, i1: Any) -> Any:
+    """Branchless 2D axis-swap read of *arr* for 1-bit permutation *sw*."""
+    return where(sw == 0, arr[i0, i1], arr[i1, i0])
+
+
+def _b3_reflect_read(
+    arr: Any, sm: Any, q_dim: Any, i0: Any, i1: Any, i2: Any
+) -> Any:
+    """Branchless 3D axis-reflection read of *arr* for 3-bit sign mask *sm*."""
+    r0 = q_dim - 1 - i0
+    r1 = q_dim - 1 - i1
+    r2 = q_dim - 1 - i2
+    return where(
+        sm < 4,
+        where(
+            sm < 2,
+            where(sm == 0, arr[i0, i1, i2], arr[r0, i1, i2]),
+            where(sm == 2, arr[i0, r1, i2], arr[r0, r1, i2]),
+        ),
+        where(
+            sm < 6,
+            where(sm == 4, arr[i0, i1, r2], arr[r0, i1, r2]),
+            where(sm == 6, arr[i0, r1, r2], arr[r0, r1, r2]),
+        ),
+    )
+
+
+def _b3_perm_read(
+    arr: Any,
+    pidx: Any,
+    i0: Any,
+    i1: Any,
+    i2: Any,
+    *,
+    inverse: bool = False,
+) -> Any:
+    """Branchless 3D axis-permutation read of *arr* for 3-bit *pidx* in 0..5.
+
+    With ``inverse=False`` computes ``out[c0, c1, c2] = in[inv_p(c)]`` so
+    ``out[p(r)] = in[r]``; with ``inverse=True`` computes
+    ``out[r0, r1, r2] = in[p(r)]``.
+    """
+    v3 = arr[i1, i2, i0] if inverse else arr[i2, i0, i1]
+    v4 = arr[i2, i0, i1] if inverse else arr[i1, i2, i0]
+    return where(
+        pidx < 3,
+        where(
+            pidx == 0,
+            arr[i0, i1, i2],
+            where(pidx == 1, arr[i0, i2, i1], arr[i1, i0, i2]),
+        ),
+        where(pidx == 3, v3, where(pidx == 4, v4, arr[i2, i1, i0])),
     )
 
 
@@ -747,6 +821,233 @@ def unfold_on_queue(
                 base = cid * n_pairs + p0
                 out[base:base + width] = got[k]
     return out
+
+
+# }}}
+
+
+# {{{ Implicit B_d (B_2 / B_3) box-mode transform kernels
+
+
+@kernel
+def b2_transform_box_modes_kernel(
+    x: Arr[Fin[n_boxes], Fin[q_ord], Fin[q_ord], T_val],
+    b_codes: Arr[Fin[n_boxes], np.uint8],
+    scales: Arr[Fin[n_boxes], np.float64],
+    out: Arr[Fin[n_boxes], Fin[q_ord], Fin[q_ord], T_val],
+    *,
+    inverse: Const[bool] = False,
+):
+    """Apply 3-bit :math:`B_2` ``b_code`` and covariant scale to 2D box tensors.
+
+    Zero ``case_fwd_perm`` lookup tables: decodes reflection bits and axis swap
+    on the fly. When ``inverse=False`` computes
+    ``out[b, g(i)] = scales[b] * x[b, i]``; when ``inverse=True`` computes
+    ``out[b, i] = scales[b] * x[b, g(i)]``.
+    """
+    for b in out.dom:
+        tmp = scratch((q_ord, q_ord), dtype=T_val)
+        code = b_codes[b]
+        sw = code % 2
+        sm = code // 2
+        sc = scales[b]
+        if inverse:
+            for r0, r1 in out.dom[b]:
+                tmp[r0, r1] = _b2_perm_read(x[b], sw, r0, r1)
+            for i0, i1 in out.dom[b]:
+                out[b, i0, i1] = sc * _b2_reflect_read(tmp, sm, q_ord, i0, i1)
+        else:
+            for r0, r1 in out.dom[b]:
+                tmp[r0, r1] = sc * _b2_reflect_read(x[b], sm, q_ord, r0, r1)
+            for c0, c1 in out.dom[b]:
+                out[b, c0, c1] = _b2_perm_read(tmp, sw, c0, c1)
+
+
+@kernel
+def b3_transform_box_modes_kernel(
+    x: Arr[Fin[n_boxes], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+    b_codes: Arr[Fin[n_boxes], np.uint8],
+    scales: Arr[Fin[n_boxes], np.float64],
+    out: Arr[Fin[n_boxes], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+    *,
+    inverse: Const[bool] = False,
+):
+    """Apply 6-bit :math:`B_3` ``b_code`` and covariant scale to 3D box tensors.
+
+    Zero ``case_fwd_perm`` lookup tables: decodes 3 reflection sign bits and
+    3 permutation index bits on the fly. When ``inverse=False`` computes
+    ``out[b, g(i)] = scales[b] * x[b, i]``; when ``inverse=True`` computes
+    ``out[b, i] = scales[b] * x[b, g(i)]``.
+    """
+    for b in out.dom:
+        tmp = scratch((q_ord, q_ord, q_ord), dtype=T_val)
+        code = b_codes[b]
+        pidx = code % 8
+        sm = code // 8
+        sc = scales[b]
+        if inverse:
+            for r0, r1, r2 in out.dom[b]:
+                tmp[r0, r1, r2] = _b3_perm_read(
+                    x[b], pidx, r0, r1, r2, inverse=True
+                )
+            for i0, i1, i2 in out.dom[b]:
+                out[b, i0, i1, i2] = sc * _b3_reflect_read(
+                    tmp, sm, q_ord, i0, i1, i2
+                )
+        else:
+            for r0, r1, r2 in out.dom[b]:
+                tmp[r0, r1, r2] = sc * _b3_reflect_read(
+                    x[b], sm, q_ord, r0, r1, r2
+                )
+            for c0, c1, c2 in out.dom[b]:
+                out[b, c0, c1, c2] = _b3_perm_read(
+                    tmp, pidx, c0, c1, c2, inverse=False
+                )
+
+
+@lru_cache(maxsize=64)
+def b2_transform_box_modes_schedule(
+    q_order: int,
+    transform_kind: str = "cpu",
+    wg_size: int = 32,
+    *,
+    inverse: bool = False,
+    val_dtype: np.dtype | type = np.float64,
+) -> Schedule:
+    """Checked OpenCL schedule of ``b2_transform_box_modes_kernel``."""
+    q_val = int(q_order)
+    if q_val < 1:
+        raise ValueError(f"q_order must be >= 1, got {q_order!r}")
+    dt = np.dtype(val_dtype)
+    k = b2_transform_box_modes_kernel.specialize(
+        T_val=dt, inverse=bool(inverse)
+    )
+    sched = (
+        Schedule(k, target="opencl")
+        .assume(k.q_ord == q_val)
+        .set_memory(k.tmp, "private")
+    )
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return sched.split(k.b, wg).on_groups(k.b.outer).on_items(k.b.inner)
+    return sched.on_groups(k.b)
+
+
+@lru_cache(maxsize=64)
+def b3_transform_box_modes_schedule(
+    q_order: int,
+    transform_kind: str = "cpu",
+    wg_size: int = 32,
+    *,
+    inverse: bool = False,
+    val_dtype: np.dtype | type = np.float64,
+) -> Schedule:
+    """Checked OpenCL schedule of ``b3_transform_box_modes_kernel``."""
+    q_val = int(q_order)
+    if q_val < 1:
+        raise ValueError(f"q_order must be >= 1, got {q_order!r}")
+    dt = np.dtype(val_dtype)
+    k = b3_transform_box_modes_kernel.specialize(
+        T_val=dt, inverse=bool(inverse)
+    )
+    sched = (
+        Schedule(k, target="opencl")
+        .assume(k.q_ord == q_val)
+        .set_memory(k.tmp, "private")
+    )
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return sched.split(k.b, wg).on_groups(k.b.outer).on_items(k.b.inner)
+    return sched.on_groups(k.b)
+
+
+def apply_bd_box_modes_on_queue(
+    queue: cl.CommandQueue,
+    x_boxes: np.ndarray | cla.Array,
+    b_codes: np.ndarray | cla.Array,
+    dim: int,
+    *,
+    scales: np.ndarray | cla.Array | None = None,
+    inverse: bool = False,
+    transform_kind: str = "cpu",
+    wg_size: int = 32,
+) -> cla.Array:
+    """Apply 1-byte :math:`B_d` ``b_codes`` to a batch of box tensors on *queue*.
+
+    :arg x_boxes: Array of shape ``(n_boxes, q, q)`` (2D) or
+        ``(n_boxes, q, q, q)`` (3D), or flattened ``(n_boxes, q**dim)``.
+    :arg b_codes: ``uint8`` array of shape ``(n_boxes,)``.
+    :arg dim: Spatial dimension, 2 or 3.
+    :arg scales: Optional ``float64`` per-box scaling / covariant sign array.
+    :arg inverse: If ``True``, apply :math:`g^{-1}` instead of :math:`g`.
+    :returns: Device array of the same shape and dtype as *x_boxes*.
+    """
+    d = int(dim)
+    if d not in (2, 3):
+        raise ValueError(
+            f"apply_bd_box_modes_on_queue requires dim 2 or 3, got {dim!r}"
+        )
+    x_dev = (
+        x_boxes
+        if isinstance(x_boxes, cla.Array)
+        else cla.to_device(queue, np.ascontiguousarray(x_boxes))
+    )
+    orig_shape = x_dev.shape
+    n_b = int(orig_shape[0])
+    if len(orig_shape) == 2:
+        n_q_val = int(orig_shape[1])
+        q_val = round(n_q_val ** (1.0 / d))
+        if q_val**d != n_q_val:
+            raise ValueError(f"cannot reshape axis of size {n_q_val} to q**{d}")
+        x_nd = x_dev.reshape((n_b, *([q_val] * d)))
+    elif len(orig_shape) == d + 1:
+        q_val = int(orig_shape[1])
+        if any(int(s) != q_val for s in orig_shape[1:]):
+            raise ValueError(f"box axes must be cubic, got shape {orig_shape}")
+        x_nd = x_dev
+    else:
+        raise ValueError(f"unexpected x_boxes shape {orig_shape} for dim={d}")
+
+    codes_dev = (
+        b_codes
+        if isinstance(b_codes, cla.Array)
+        else cla.to_device(queue, np.ascontiguousarray(b_codes, dtype=np.uint8))
+    )
+    if scales is None:
+        scales_dev = cla.to_device(queue, np.ones(n_b, dtype=np.float64))
+    elif isinstance(scales, cla.Array):
+        scales_dev = scales
+    else:
+        scales_dev = cla.to_device(
+            queue, np.ascontiguousarray(scales, dtype=np.float64)
+        )
+
+    out_nd = cla.empty(queue, x_nd.shape, dtype=x_nd.dtype)
+    if n_b == 0:
+        return out_nd.reshape(orig_shape)
+    sched_fn = (
+        b2_transform_box_modes_schedule
+        if d == 2
+        else b3_transform_box_modes_schedule
+    )
+    sched = specialize_schedule(
+        sched_fn(
+            q_val,
+            transform_kind,
+            wg_size,
+            inverse=bool(inverse),
+            val_dtype=x_nd.dtype,
+        )
+    )
+    sched.launch(
+        queue,
+        auto_events=True,
+        x=x_nd,
+        b_codes=codes_dev,
+        scales=scales_dev,
+        out=out_nd,
+    )
+    return out_nd.reshape(orig_shape)
 
 
 # }}}

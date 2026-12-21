@@ -1007,9 +1007,71 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             checked,
             base_name=tables_list1.list1_canon_local_gpu.term.name,
         )
+        for transp in (False, True):
+            _assert_all_obligations_decided(
+                oracle,
+                tables_list1.list1_implicit_b2_csr.specialize(
+                    T_coef=np.float64,
+                    T_mat=np.float64,
+                    T_res=np.float64,
+                    accumulate=accum,
+                    transposed=transp,
+                ),
+                [
+                    tables_list1.list1_implicit_b2_csr_schedule(
+                        4, "cpu", accumulate=accum, transposed=transp
+                    ),
+                    tables_list1.list1_implicit_b2_csr_schedule(
+                        4, "gpu", 32, accumulate=accum, transposed=transp
+                    ),
+                ],
+                checked,
+                base_name=tables_list1.list1_implicit_b2_csr.term.name,
+            )
+            _assert_all_obligations_decided(
+                oracle,
+                tables_list1.list1_implicit_b3_csr.specialize(
+                    T_coef=np.float64,
+                    T_mat=np.float64,
+                    T_res=np.float64,
+                    accumulate=accum,
+                    transposed=transp,
+                ),
+                [
+                    tables_list1.list1_implicit_b3_csr_schedule(
+                        4, "cpu", accumulate=accum, transposed=transp
+                    ),
+                    tables_list1.list1_implicit_b3_csr_schedule(
+                        4, "gpu", 32, accumulate=accum, transposed=transp
+                    ),
+                ],
+                checked,
+                base_name=tables_list1.list1_implicit_b3_csr.term.name,
+            )
 
-    # 3b. Layer 3: volumential.tables.orbit_kernels (5 kernels)
+    # 3b. Layer 3: volumential.tables.orbit_kernels (7 kernels)
     _check_orbit_kernels(oracle, checked)
+    for inv in (False, True):
+        for kern, sched_fn in (
+            (
+                orbit_kernels.b2_transform_box_modes_kernel,
+                orbit_kernels.b2_transform_box_modes_schedule,
+            ),
+            (
+                orbit_kernels.b3_transform_box_modes_kernel,
+                orbit_kernels.b3_transform_box_modes_schedule,
+            ),
+        ):
+            _assert_all_obligations_decided(
+                oracle,
+                kern.specialize(T_val=np.float64, inverse=inv),
+                [
+                    sched_fn(4, "cpu", inverse=inv),
+                    sched_fn(4, "gpu", 32, inverse=inv),
+                ],
+                checked,
+                base_name=kern.term.name,
+            )
 
     # 4. Layer 4A: volumential.fmm.list4 (1 kernel)
     _assert_all_obligations_decided(
