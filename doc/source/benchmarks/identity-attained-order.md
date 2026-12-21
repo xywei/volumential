@@ -285,9 +285,12 @@ $1.8\times10^{-13}$ at orders 3, 5 and 8; these ran on the Ivy Bridge host
 class, where a whole table at order 14 took 66 s and 1.6 GiB. The warm builds, which
 plan and evaluate the rows and pay no enumeration, are unchanged within the
 host's noise; the first calls lose the enumeration's cost. Every whole
-table of every supported order now fits in 8 GiB: the largest, a 3D
-gradient table at order 14, peaks at 1.5 GiB, 22 to 24 bytes per stored
-entry over the interpreter's 0.2 GiB (about 30 for the 3D potential). At
+table of every supported order now fits in 8 GiB: a 3D gradient table
+peaks at 1.5 GiB at its limit, order 14, 22 to 24 bytes per stored entry
+over the interpreter's 0.2 GiB, and the 3D potential at 1.6 GiB at order
+16, about 30 bytes per stored entry; a whole 3D biharmonic table at order
+16, built once on the Ivy Bridge host class with its peak sampled every
+5 s, peaked at 1.6 GiB as well (3.2 GiB before), in 64 s (310 s before). At
 order 14 the full table, $139 q^6$ double-precision values, would be 8.4 GB
 against 0.5 GB of stored values, so it is a full table, not the build,
 that a computation must not form; the List 1 evaluator still indexes the
