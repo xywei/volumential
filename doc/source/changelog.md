@@ -11,6 +11,28 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#344](https://github.com/xywei/volumential/pull/344): list the orbit
+  representatives of a table with a signed symmetry group (axis, source
+  and directional derivatives, tensor components) in closed form, and fold
+  and unfold its entries without any array over the whole table
+  ({func}`~volumential.tables.orbits.build_orbit_structure`,
+  {func}`~volumential.tables.orbits.enumerate_orbit_representatives`,
+  {func}`~volumential.tables.orbits.canonicalize_entries`,
+  {func}`~volumential.tables.orbits.unfold_reduced_entries`); the scalar
+  enumeration is vectorized, the identity build groups its rows without
+  whole-table index arrays, and the fold and unfold also run as Loopty
+  kernels on an OpenCL queue
+  ({func}`~volumential.tables.orbit_kernels.fold_on_queue`,
+  {func}`~volumential.tables.orbit_kernels.unfold_on_queue`). The ids,
+  their order and the signs equal the generic canonicalization's, and
+  every table is bitwise unchanged. A whole 3D gradient table now builds at
+  orders 12 to 14 in about 1.5 GiB (order 12 needed more than 8 GiB
+  before), within $1.5\times10^{-12}$ of the table scale against
+  extended-precision references
+  ({doc}`benchmarks/identity-attained-order`). **What changes for existing
+  callers:** nothing in a table, a route, a default or an order limit; a
+  whole gradient table at order 14 is too large for one value of the
+  SQLite cache, and List 1 still maps every entry of a signed table.
 : [#338](https://github.com/xywei/volumential/pull/338): let
   {mod}`volumential.tables.identity` plan a row with more Gauss nodes than
   the node budget when it has no route within it. Every row is planned
