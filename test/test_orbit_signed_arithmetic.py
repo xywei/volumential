@@ -447,12 +447,28 @@ def _corrupted_maps(table, how):
     return rmaps
 
 
-def test_a_character_that_is_not_a_homomorphism_raises(monkeypatch):
+def test_a_character_that_is_not_a_homomorphism_is_left_to_the_generic_maps(
+        monkeypatch):
     table = _table(3, 2, "target-dx")
     rmaps = _corrupted_maps(table, "character")
     monkeypatch.setattr(table, "_get_orbit_reconstruction_maps", lambda: rmaps)
-    with pytest.raises(RuntimeError, match="homomorphism"):
-        build_orbit_structure(table)
+    assert build_orbit_structure(table) is None
+
+
+def test_a_direction_near_the_symmetry_tolerance_is_left_to_the_generic_maps():
+    # the symmetry test compares directions with an absolute tolerance, so a
+    # direction this short admits transforms whose signs do not compose
+    from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel
+
+    table = NearFieldInteractionTable(
+        quad_order=2, dim=2,
+        sumpy_kernel=DirectionalSourceDerivative(LaplaceKernel(2), "d"),
+        derive_kernel_func=False, progress_bar=False,
+        symmetry_source_direction=np.array([6e-9, 4e-9]))
+    assert build_orbit_structure(table) is None
+    generic = table._get_orbit_canonical_info()
+    assert np.array_equal(table._get_invariant_entry_ids(), generic["entry_ids"])
+    assert table._get_invariant_entry_info() is generic
 
 
 def test_maps_that_disagree_with_their_signatures_raise(monkeypatch):
