@@ -8,70 +8,109 @@ selection, native Loopty DMK / Box-DMK solvers, and optional Flatiron
 
 from __future__ import annotations
 
-from volumential._runtime.precision import (
-    PrecisionMode,
-    PrecisionReport,
-    PrecisionStageError,
-    PrecisionTrace,
-    per_box_rescale,
-    per_box_unscale,
-    resolve_precision,
-)
-from volumential.dmk.box_dmk import (
-    BoxDMKLocalEvaluator,
-    SOGDecomposition,
-    build_1d_gaussian_box_matrices,
-    build_1d_second_derivative_matrix,
-    build_sog_decomposition,
-    make_box_dmk_solver,
-)
-from volumential.dmk.flatiron_bdmk import (
-    BDMK_KERNEL_IDS,
-    BDMK_SUMPY_SCALES,
-    BDMKResult,
-    BDMKTreeLayout,
-    FlatironBoxDMKSolver,
-    boxtree_to_bdmk_tree,
-    load_boxdmk_library,
-    make_flatiron_bdmk_solver,
-)
-from volumential.dmk.kernels import (
-    DMKKernel,
-    HelmholtzDMKKernel,
-    LaplaceDMKKernel,
-    MaxwellDMKKernel,
-    StokesDMKKernel,
-    YukawaDMKKernel,
-)
-from volumential.dmk.ops import (
-    box_dmk_apply_laplacian_tail,
-    box_dmk_csr_sog,
-    box_dmk_directional_sog,
-    contract_axis,
-    pw_colleague_translate,
-    pw_directional_colleague_translate,
-    tensor_contract_nd,
-)
-from volumential.dmk.pydmk_backend import (
-    PYDMK_KERNEL_IDS,
-    DMKComparisonResult,
-    PersistentPDMKTree,
-    PyDMKParticleSolver,
-    PyDMKVolumeSolver,
-    compare_with_pydmk,
-    make_pydmk_volume_solver,
-)
-from volumential.dmk.solver import DMKBoxTreeSolver
-from volumential.dmk.splitting import (
-    DMKLevelSpec,
-    DMKPlanSpec,
-    select_dmk_parameters,
-)
-from volumential.dmk.volume_list1 import (
-    VolumeDMKList1Evaluator,
-    make_volume_dmk_solver,
+import importlib
+from typing import Any
+
+
+_EXPORT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "volumential._runtime.precision",
+        (
+            "PrecisionMode",
+            "PrecisionReport",
+            "PrecisionStageError",
+            "PrecisionTrace",
+            "per_box_rescale",
+            "per_box_unscale",
+            "resolve_precision",
+        ),
+    ),
+    (
+        "volumential.dmk.box_dmk",
+        (
+            "BoxDMKLocalEvaluator",
+            "SOGDecomposition",
+            "build_1d_gaussian_box_matrices",
+            "build_1d_second_derivative_matrix",
+            "build_sog_decomposition",
+            "make_box_dmk_solver",
+        ),
+    ),
+    (
+        "volumential.dmk.flatiron_bdmk",
+        (
+            "BDMK_KERNEL_IDS",
+            "BDMK_SUMPY_SCALES",
+            "BDMKResult",
+            "BDMKTreeLayout",
+            "FlatironBoxDMKSolver",
+            "boxtree_to_bdmk_tree",
+            "load_boxdmk_library",
+            "make_flatiron_bdmk_solver",
+        ),
+    ),
+    (
+        "volumential.dmk.kernels",
+        (
+            "DMKKernel",
+            "HelmholtzDMKKernel",
+            "LaplaceDMKKernel",
+            "MaxwellDMKKernel",
+            "StokesDMKKernel",
+            "YukawaDMKKernel",
+        ),
+    ),
+    (
+        "volumential.dmk.ops",
+        (
+            "box_dmk_apply_laplacian_tail",
+            "box_dmk_csr_sog",
+            "box_dmk_directional_sog",
+            "contract_axis",
+            "pw_colleague_translate",
+            "pw_directional_colleague_translate",
+            "tensor_contract_nd",
+        ),
+    ),
+    (
+        "volumential.dmk.pydmk_backend",
+        (
+            "PYDMK_KERNEL_IDS",
+            "DMKComparisonResult",
+            "PersistentPDMKTree",
+            "PyDMKParticleSolver",
+            "PyDMKVolumeSolver",
+            "compare_with_pydmk",
+            "make_pydmk_volume_solver",
+        ),
+    ),
+    ("volumential.dmk.solver", ("DMKBoxTreeSolver",)),
+    (
+        "volumential.dmk.splitting",
+        ("DMKLevelSpec", "DMKPlanSpec", "select_dmk_parameters"),
+    ),
+    (
+        "volumential.dmk.volume_list1",
+        ("VolumeDMKList1Evaluator", "make_volume_dmk_solver"),
+    ),
 )
 
+_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "box_dmk",
+        "flatiron_bdmk",
+        "kernels",
+        "ops",
+        "pydmk_backend",
+        "solver",
+        "splitting",
+        "volume_list1",
+    }
+)
+
+_EXPORTS: dict[str, str] = {
+    name: mod_name for mod_name, names in _EXPORT_GROUPS for name in names
+}
 
 __all__ = [
     "BDMK_KERNEL_IDS",
@@ -122,3 +161,22 @@ __all__ = [
     "select_dmk_parameters",
     "tensor_contract_nd",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily import public DMK symbols and submodules on first access."""
+    mod_name = _EXPORTS.get(name)
+    if mod_name is not None:
+        val = getattr(importlib.import_module(mod_name), name)
+        globals()[name] = val
+        return val
+    if name in _SUBMODULES:
+        mod = importlib.import_module(f"volumential.dmk.{name}")
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Return all public exports and submodule names."""
+    return sorted(set(globals()) | set(__all__) | _SUBMODULES)
