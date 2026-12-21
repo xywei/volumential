@@ -408,57 +408,27 @@ def make_bhfmm2d_scalar_adapter(
 
         if use_nd2:
             try:
-                res = bhfmm2d_fn(
-                    eps=eps,
-                    sources=src_f,
-                    charges=bh_charges,
-                    pg=pg,
-                    nd=2,
-                )
+                res = bhfmm2d_fn(eps=eps, sources=src_f, charges=bh_charges, pg=pg, nd=2)
             except AssertionError as exc:
                 raise NotImplementedError(legacy_msg) from exc
             pot = _extract_pot_array(res)
             if pot.shape != (2, n):
-                raise ValueError(
-                    f"bhfmm2d(nd=2) returned pot with shape {pot.shape}, "
-                    f"expected {(2, n)}"
-                )
-            v0 = np.asarray(pot[0], dtype=np.complex128)
-            v1 = np.asarray(pot[1], dtype=np.complex128)
+                raise ValueError(f"bhfmm2d(nd=2) returned pot with shape {pot.shape}, expected {(2, n)}")
+            v0, v1 = np.asarray(pot[0], dtype=np.complex128), np.asarray(pot[1], dtype=np.complex128)
         else:
-            try:
-                res0 = bhfmm2d_fn(
-                    eps=eps,
-                    sources=src_f,
-                    charges=np.asfortranarray(bh_charges[0], dtype=np.complex128),
-                    pg=pg,
-                )
-                res1 = bhfmm2d_fn(
-                    eps=eps,
-                    sources=src_f,
-                    charges=np.asfortranarray(bh_charges[1], dtype=np.complex128),
-                    pg=pg,
-                )
-            except AssertionError as exc:
-                raise NotImplementedError(legacy_msg) from exc
-            pot0 = _extract_pot_array(res0)
-            if pot0.ndim == 2 and pot0.shape[0] == 1:
-                pot0 = pot0[0]
-            if pot0.shape != (n,):
-                raise ValueError(
-                    f"bhfmm2d(nd=1) returned pot with shape {pot0.shape}, "
-                    f"expected {(n,)}"
-                )
-            pot1 = _extract_pot_array(res1)
-            if pot1.ndim == 2 and pot1.shape[0] == 1:
-                pot1 = pot1[0]
-            if pot1.shape != (n,):
-                raise ValueError(
-                    f"bhfmm2d(nd=1) returned pot with shape {pot1.shape}, "
-                    f"expected {(n,)}"
-                )
-            v0 = np.asarray(pot0, dtype=np.complex128)
-            v1 = np.asarray(pot1, dtype=np.complex128)
+            def _eval_nd1(ch: np.ndarray) -> np.ndarray:
+                try:
+                    res = bhfmm2d_fn(eps=eps, sources=src_f, charges=np.asfortranarray(ch, dtype=np.complex128), pg=pg)
+                except AssertionError as exc:
+                    raise NotImplementedError(legacy_msg) from exc
+                p = _extract_pot_array(res)
+                if p.ndim == 2 and p.shape[0] == 1:
+                    p = p[0]
+                if p.shape != (n,):
+                    raise ValueError(f"bhfmm2d(nd=1) returned pot with shape {p.shape}, expected {(n,)}")
+                return np.asarray(p, dtype=np.complex128)
+
+            v0, v1 = _eval_nd1(bh_charges[0]), _eval_nd1(bh_charges[1])
 
         # Upstream bhfmm2d evaluates 2 * c1 * log|z_i - z_j|; multiplying by 0.5
         # recovers sum_{j != i} q_j |x_i - x_j|^2 log|x_i - x_j|.

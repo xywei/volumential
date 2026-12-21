@@ -21,63 +21,146 @@ and geometry groups (:mod:`volumential.fmm.list4`), and concrete FMM backends:
   :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`).
 """
 
-from volumential._runtime.device import (
-    SumpyTimingFuture,
-    inverse_id_map,
-    level_to_rscale,
-)
-from volumential.fmm._base import NearFieldPayloadCacheMixin
-from volumential.fmm.driver import (
-    BoxIndexArray,
-    ExpansionWranglerInterface,
-    FMMArray,
-    StageResult,
-    TreeIndependentDataForWranglerInterface,
-    WranglerProtocol,
-    drive_volume_fmm,
-    make_volume_fmm_wrangler,
-)
-from volumential.fmm.flatiron import (
-    FlatironFMMVolumeSolver,
-    make_bhfmm2d_scalar_adapter,
-    make_finufft_smooth_backend,
-    make_flatiron_fmm_solver,
-)
-from volumential.fmm.fmmlib import (
-    FMMLibBatchedStagesMixin,
-    FPNDFMMLibExpansionWrangler,
-    FPNDFMMLibTreeIndependentDataForWrangler,
-)
-from volumential.fmm.list4 import (
-    LIST4_UPSAMPLING,
-    List4UpsampledSources,
-    List4UpsamplingMixin,
-    apply_geometry_groups,
-    build_geometry_groups,
-    build_list4_upsampled_sources,
-    default_list4_upsampling,
-    list4_geometry_apply,
-    list4_geometry_schedule,
-    list4_upsampled_q_order,
-    list4_upsampling_matrix,
-    normalize_list4_upsampling,
-)
-from volumential.fmm.pde_conforming import (
-    BasePDEConformingEngine,
-    FMMLibPDEConformingEngine,
-    PDEConformingBoxcodeEngine,
-    PDEConformingConfig,
-    normalize_pde_conforming_config,
-    select_chebyshev_mode_indices,
-)
-from volumential.fmm.sumpy import (
-    FPNDExpansionWrangler,
-    FPNDSumpyExpansionWrangler,
-    FPNDSumpyTreeIndependentDataForWrangler,
-    FPNDTreeIndependentDataForWrangler,
-)
-from volumential.tables.list1 import FusedPointQuadList1Correction
+from __future__ import annotations
 
+import importlib
+from typing import Any
+
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # _runtime.device
+    "SumpyTimingFuture": ("volumential._runtime.device", "SumpyTimingFuture"),
+    "inverse_id_map": ("volumential._runtime.device", "inverse_id_map"),
+    "level_to_rscale": ("volumential._runtime.device", "level_to_rscale"),
+    # fmm._base
+    "NearFieldPayloadCacheMixin": (
+        "volumential.fmm._base",
+        "NearFieldPayloadCacheMixin",
+    ),
+    # fmm.driver
+    "BoxIndexArray": ("volumential.fmm.driver", "BoxIndexArray"),
+    "ExpansionWranglerInterface": (
+        "volumential.fmm.driver",
+        "ExpansionWranglerInterface",
+    ),
+    "FMMArray": ("volumential.fmm.driver", "FMMArray"),
+    "StageResult": ("volumential.fmm.driver", "StageResult"),
+    "TreeIndependentDataForWranglerInterface": (
+        "volumential.fmm.driver",
+        "TreeIndependentDataForWranglerInterface",
+    ),
+    "WranglerProtocol": ("volumential.fmm.driver", "WranglerProtocol"),
+    "drive_volume_fmm": ("volumential.fmm.driver", "drive_volume_fmm"),
+    "make_volume_fmm_wrangler": (
+        "volumential.fmm.driver",
+        "make_volume_fmm_wrangler",
+    ),
+    # fmm.flatiron
+    "FlatironFMMVolumeSolver": (
+        "volumential.fmm.flatiron",
+        "FlatironFMMVolumeSolver",
+    ),
+    "make_bhfmm2d_scalar_adapter": (
+        "volumential.fmm.flatiron",
+        "make_bhfmm2d_scalar_adapter",
+    ),
+    "make_finufft_smooth_backend": (
+        "volumential.fmm.flatiron",
+        "make_finufft_smooth_backend",
+    ),
+    "make_flatiron_fmm_solver": (
+        "volumential.fmm.flatiron",
+        "make_flatiron_fmm_solver",
+    ),
+    # fmm.fmmlib
+    "FMMLibBatchedStagesMixin": (
+        "volumential.fmm.fmmlib",
+        "FMMLibBatchedStagesMixin",
+    ),
+    "FPNDFMMLibExpansionWrangler": (
+        "volumential.fmm.fmmlib",
+        "FPNDFMMLibExpansionWrangler",
+    ),
+    "FPNDFMMLibTreeIndependentDataForWrangler": (
+        "volumential.fmm.fmmlib",
+        "FPNDFMMLibTreeIndependentDataForWrangler",
+    ),
+    # fmm.list4
+    "LIST4_UPSAMPLING": ("volumential.fmm.list4", "LIST4_UPSAMPLING"),
+    "List4UpsampledSources": ("volumential.fmm.list4", "List4UpsampledSources"),
+    "List4UpsamplingMixin": ("volumential.fmm.list4", "List4UpsamplingMixin"),
+    "apply_geometry_groups": ("volumential.fmm.list4", "apply_geometry_groups"),
+    "build_geometry_groups": ("volumential.fmm.list4", "build_geometry_groups"),
+    "build_list4_upsampled_sources": (
+        "volumential.fmm.list4",
+        "build_list4_upsampled_sources",
+    ),
+    "default_list4_upsampling": (
+        "volumential.fmm.list4",
+        "default_list4_upsampling",
+    ),
+    "list4_geometry_apply": ("volumential.fmm.list4", "list4_geometry_apply"),
+    "list4_geometry_schedule": (
+        "volumential.fmm.list4",
+        "list4_geometry_schedule",
+    ),
+    "list4_upsampled_q_order": (
+        "volumential.fmm.list4",
+        "list4_upsampled_q_order",
+    ),
+    "list4_upsampling_matrix": (
+        "volumential.fmm.list4",
+        "list4_upsampling_matrix",
+    ),
+    "normalize_list4_upsampling": (
+        "volumential.fmm.list4",
+        "normalize_list4_upsampling",
+    ),
+    # fmm.pde_conforming
+    "BasePDEConformingEngine": (
+        "volumential.fmm.pde_conforming.engine",
+        "BasePDEConformingEngine",
+    ),
+    "FMMLibPDEConformingEngine": (
+        "volumential.fmm.pde_conforming.engine",
+        "FMMLibPDEConformingEngine",
+    ),
+    "PDEConformingBoxcodeEngine": (
+        "volumential.fmm.pde_conforming.engine",
+        "PDEConformingBoxcodeEngine",
+    ),
+    "PDEConformingConfig": (
+        "volumential.fmm.pde_conforming.config",
+        "PDEConformingConfig",
+    ),
+    "normalize_pde_conforming_config": (
+        "volumential.fmm.pde_conforming.config",
+        "normalize_pde_conforming_config",
+    ),
+    "select_chebyshev_mode_indices": (
+        "volumential.fmm.pde_conforming.basis",
+        "select_chebyshev_mode_indices",
+    ),
+    # fmm.sumpy
+    "FPNDExpansionWrangler": ("volumential.fmm.sumpy", "FPNDExpansionWrangler"),
+    "FPNDSumpyExpansionWrangler": (
+        "volumential.fmm.sumpy",
+        "FPNDSumpyExpansionWrangler",
+    ),
+    "FPNDSumpyTreeIndependentDataForWrangler": (
+        "volumential.fmm.sumpy",
+        "FPNDSumpyTreeIndependentDataForWrangler",
+    ),
+    "FPNDTreeIndependentDataForWrangler": (
+        "volumential.fmm.sumpy",
+        "FPNDTreeIndependentDataForWrangler",
+    ),
+    # tables.list1
+    "FusedPointQuadList1Correction": (
+        "volumential.tables.list1",
+        "FusedPointQuadList1Correction",
+    ),
+}
 
 __all__ = [
     "LIST4_UPSAMPLING",
@@ -123,3 +206,19 @@ __all__ = [
     "normalize_pde_conforming_config",
     "select_chebyshev_mode_indices",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve public :mod:`volumential.fmm` exports (PEP 562)."""
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    val = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    """Return module attributes including lazily exported symbols."""
+    return sorted({*globals(), *__all__})

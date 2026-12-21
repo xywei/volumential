@@ -824,51 +824,72 @@ class FPNDSumpyExpansionWrangler(
             bytes_per_box = max(n_preproc, n_postproc, 1) * preproc_itemsize
             level_work_bytes = n_level_boxes * bytes_per_box
 
-            if level_work_bytes <= budget_bytes:
-                preproc_level = actx.np.zeros(
-                    (n_level_boxes, n_preproc), dtype=preproc_dtype
-                )
-                preprocess_mpole_kernel(
+            def _run_m2l_block(
+                src_mpoles: Any,
+                n_src_boxes: int,
+                n_tgt_boxes: int,
+                src_base: int,
+                tgt_base: int,
+                tgt_boxes_arg: Any,
+                src_starts_arg: Any,
+                src_lists_arg: Any,
+                m2l_extra_kw: dict[str, Any],
+                preproc_wait: list[Any] | None = None,
+                *,
+                _n_preproc: int = n_preproc,
+                _n_postproc: int = n_postproc,
+                _pre_knl: Any = preprocess_mpole_kernel,
+                _m2l_knl: Any = m2l,
+                _rscale: Any = rscale,
+            ) -> Any:
+                preproc = actx.np.zeros((n_src_boxes, _n_preproc), dtype=preproc_dtype)
+                pp_kw = {"wait_for": preproc_wait} if preproc_wait else {}
+                _pre_knl(
                     actx,
-                    src_expansions=source_mpoles_view,
-                    preprocessed_src_expansions=preproc_level,
-                    src_rscale=rscale,
+                    src_expansions=src_mpoles,
+                    preprocessed_src_expansions=preproc,
+                    src_rscale=_rscale,
+                    **pp_kw,
                     **self.kernel_extra_kwargs,
                 )
+                preproc_fft = self.run_opencl_fft(actx, preproc, inverse=False) if use_fft else preproc
                 if use_fft:
-                    preproc_fft = self.run_opencl_fft(
-                        actx, preproc_level, inverse=False
-                    )
-                    del preproc_level
-                else:
-                    preproc_fft = preproc_level
-
-                work_level = actx.np.zeros(
-                    (n_level_boxes, n_postproc), dtype=preproc_dtype
-                )
-                m2l(
+                    del preproc
+                work = actx.np.zeros((n_tgt_boxes, _n_postproc), dtype=preproc_dtype)
+                _m2l_knl(
                     actx,
                     src_expansions=preproc_fft,
-                    src_base_ibox=int(src_base_ibox),
-                    tgt_expansions=work_level,
-                    tgt_base_ibox=int(tgt_base_ibox),
-                    target_boxes=target_or_target_parent_boxes[start:stop],
-                    src_box_starts=starts[start : stop + 1],
-                    src_box_lists=lists,
+                    src_base_ibox=src_base,
+                    tgt_expansions=work,
+                    tgt_base_ibox=tgt_base,
+                    target_boxes=tgt_boxes_arg,
+                    src_box_starts=src_starts_arg,
+                    src_box_lists=src_lists_arg,
                     centers=self.tree.box_centers,
-                    src_rscale=rscale,
-                    tgt_rscale=rscale,
-                    **precompute_kwargs,
+                    src_rscale=_rscale,
+                    tgt_rscale=_rscale,
+                    **m2l_extra_kw,
                     **self.kernel_extra_kwargs,
                 )
                 del preproc_fft
+                if not use_fft:
+                    return work
+                local_ifft = self.run_opencl_fft(actx, work, inverse=True)
+                del work
+                return local_ifft
 
-                if use_fft:
-                    local_ifft = self.run_opencl_fft(actx, work_level, inverse=True)
-                    del work_level
-                else:
-                    local_ifft = work_level
-
+            if level_work_bytes <= budget_bytes:
+                local_ifft = _run_m2l_block(
+                    source_mpoles_view,
+                    n_level_boxes,
+                    n_level_boxes,
+                    int(src_base_ibox),
+                    int(tgt_base_ibox),
+                    target_or_target_parent_boxes[start:stop],
+                    starts[start : stop + 1],
+                    lists,
+                    precompute_kwargs,
+                )
                 postprocess_local_kernel(
                     actx,
                     tgt_expansions=target_locals_view,
@@ -886,13 +907,8 @@ class FPNDSumpyExpansionWrangler(
             chunk_tgt = min(n_lev_tgts, 1 << (max_tgt.bit_length() - 1))
             cap_step = max(1, chunk_tgt // 4)
 
-            starts_lev_host = np.asarray(
-                actx.to_numpy(starts[start : stop + 1]), dtype=np.int64
-            )
-            tgt_boxes_lev_host = np.asarray(
-                actx.to_numpy(target_or_target_parent_boxes[start:stop]),
-                dtype=np.int64,
-            )
+            starts_lev_host = np.asarray(actx.to_numpy(starts[start : stop + 1]), dtype=np.int64)
+            tgt_boxes_lev_host = np.asarray(actx.to_numpy(target_or_target_parent_boxes[start:stop]), dtype=np.int64)
             src_box_dtype = np.dtype(lists.dtype)
             tgt_box_dtype = np.dtype(target_or_target_parent_boxes.dtype)
             starts_dtype = np.dtype(starts.dtype)
@@ -901,152 +917,70 @@ class FPNDSumpyExpansionWrangler(
 
             seen = np.zeros(n_level_boxes, dtype=np.bool_)
             remap = np.empty(n_level_boxes, dtype=src_box_dtype)
-            local_tgt_boxes_full = actx.from_numpy(
-                np.arange(chunk_tgt, dtype=tgt_box_dtype)
-            )
+            local_tgt_boxes_full = actx.from_numpy(np.arange(chunk_tgt, dtype=tgt_box_dtype))
             tr_lists_all = precompute_kwargs["m2l_translation_classes_lists"]
-            chunk_precompute = {
-                k: v
-                for k, v in precompute_kwargs.items()
-                if k != "m2l_translation_classes_lists"
-            }
+            chunk_precompute = {k: v for k, v in precompute_kwargs.items() if k != "m2l_translation_classes_lists"}
 
             for rel_c_start in range(0, n_lev_tgts, chunk_tgt):
                 rel_c_stop = min(rel_c_start + chunk_tgt, n_lev_tgts)
                 n_chunk_tgt = rel_c_stop - rel_c_start
-                edge_start = int(starts_lev_host[rel_c_start])
-                edge_stop = int(starts_lev_host[rel_c_stop])
+                edge_start, edge_stop = int(starts_lev_host[rel_c_start]), int(starts_lev_host[rel_c_stop])
                 if edge_start == edge_stop:
                     continue
 
-                lists_chunk_host = np.asarray(
-                    actx.to_numpy(lists[edge_start:edge_stop]), dtype=np.int64
-                )
-                rel_src_edges = lists_chunk_host - int(src_base_ibox)
+                rel_src_edges = np.asarray(actx.to_numpy(lists[edge_start:edge_stop]), dtype=np.int64) - int(src_base_ibox)
                 seen[rel_src_edges] = True
                 uniq_rel_src = np.flatnonzero(seen)
                 seen[uniq_rel_src] = False
                 n_uniq_src = int(uniq_rel_src.size)
                 remap[uniq_rel_src] = np.arange(n_uniq_src, dtype=src_box_dtype)
 
-                remapped_lists_dev = actx.from_numpy(
-                    np.ascontiguousarray(remap[rel_src_edges], dtype=src_box_dtype)
-                )
+                remapped_lists_dev = actx.from_numpy(np.ascontiguousarray(remap[rel_src_edges], dtype=src_box_dtype))
                 chunk_starts_dev = actx.from_numpy(
-                    np.ascontiguousarray(
-                        starts_lev_host[rel_c_start : rel_c_stop + 1] - edge_start,
-                        dtype=starts_dtype,
-                    )
+                    np.ascontiguousarray(starts_lev_host[rel_c_start : rel_c_stop + 1] - edge_start, dtype=starts_dtype)
                 )
-
-                src_cap = (
-                    ((n_uniq_src + cap_step - 1) // cap_step) * cap_step
-                    if use_fft
-                    else n_uniq_src
-                )
-                src_mpoles_chunk = actx.np.zeros(
-                    (src_cap, ncoeff_src), dtype=self.dtype
-                )
-                uniq_rel_src_dev = cl.array.to_device(
-                    queue, np.ascontiguousarray(uniq_rel_src, dtype=np.int32)
-                )
-                _, g_evt = gather_boxes(
-                    queue,
-                    source_mpoles_view,
-                    uniq_rel_src_dev,
-                    out_dev=src_mpoles_chunk[:n_uniq_src],
-                )
+                src_cap = (((n_uniq_src + cap_step - 1) // cap_step) * cap_step) if use_fft else n_uniq_src
+                src_mpoles_chunk = actx.np.zeros((src_cap, ncoeff_src), dtype=self.dtype)
+                uniq_rel_src_dev = cl.array.to_device(queue, np.ascontiguousarray(uniq_rel_src, dtype=np.int32))
+                _, g_evt = gather_boxes(queue, source_mpoles_view, uniq_rel_src_dev, out_dev=src_mpoles_chunk[:n_uniq_src])
                 del uniq_rel_src_dev
 
-                preproc_chunk = actx.np.zeros(
-                    (src_cap, n_preproc), dtype=preproc_dtype
+                local_ifft = _run_m2l_block(
+                    src_mpoles_chunk,
+                    src_cap,
+                    n_chunk_tgt,
+                    0,
+                    0,
+                    local_tgt_boxes_full[:n_chunk_tgt],
+                    chunk_starts_dev,
+                    remapped_lists_dev,
+                    {**chunk_precompute, "m2l_translation_classes_lists": tr_lists_all[edge_start:edge_stop]},
+                    preproc_wait=[g_evt],
                 )
-                preprocess_mpole_kernel(
-                    actx,
-                    src_expansions=src_mpoles_chunk,
-                    preprocessed_src_expansions=preproc_chunk,
-                    src_rscale=rscale,
-                    wait_for=[g_evt],
-                    **self.kernel_extra_kwargs,
-                )
-                del src_mpoles_chunk
+                del src_mpoles_chunk, remapped_lists_dev, chunk_starts_dev
 
-                if use_fft:
-                    preproc_fft = self.run_opencl_fft(
-                        actx, preproc_chunk, inverse=False
-                    )
-                    del preproc_chunk
-                else:
-                    preproc_fft = preproc_chunk
-
-                work_chunk = actx.np.zeros(
-                    (n_chunk_tgt, n_postproc), dtype=preproc_dtype
-                )
-                m2l(
-                    actx,
-                    src_expansions=preproc_fft,
-                    src_base_ibox=0,
-                    tgt_expansions=work_chunk,
-                    tgt_base_ibox=0,
-                    target_boxes=local_tgt_boxes_full[:n_chunk_tgt],
-                    src_box_starts=chunk_starts_dev,
-                    src_box_lists=remapped_lists_dev,
-                    centers=self.tree.box_centers,
-                    src_rscale=rscale,
-                    tgt_rscale=rscale,
-                    m2l_translation_classes_lists=tr_lists_all[edge_start:edge_stop],
-                    **chunk_precompute,
-                    **self.kernel_extra_kwargs,
-                )
-                del preproc_fft, remapped_lists_dev, chunk_starts_dev
-
-                if use_fft:
-                    local_ifft = self.run_opencl_fft(actx, work_chunk, inverse=True)
-                    del work_chunk
-                else:
-                    local_ifft = work_chunk
-
-                tgt_rel_host = tgt_boxes_lev_host[rel_c_start:rel_c_stop] - int(
-                    tgt_base_ibox
-                )
+                tgt_rel_host = tgt_boxes_lev_host[rel_c_start:rel_c_stop] - int(tgt_base_ibox)
                 is_contiguous = (
                     int(tgt_rel_host[-1]) - int(tgt_rel_host[0]) + 1 == n_chunk_tgt
                     and bool(np.all(np.diff(tgt_rel_host) == 1))
                 )
-                if is_contiguous:
-                    t0 = int(tgt_rel_host[0])
-                    tgt_slice = target_locals_view[t0 : t0 + n_chunk_tgt]
-                    postprocess_local_kernel(
-                        actx,
-                        tgt_expansions=tgt_slice,
-                        tgt_expansions_before_postprocessing=local_ifft,
-                        src_rscale=rscale,
-                        tgt_rscale=rscale,
-                        **self.kernel_extra_kwargs,
-                    )
-                else:
-                    tgt_locals_chunk = actx.np.zeros(
-                        (n_chunk_tgt, ncoeff_tgt), dtype=self.dtype
-                    )
-                    postprocess_local_kernel(
-                        actx,
-                        tgt_expansions=tgt_locals_chunk,
-                        tgt_expansions_before_postprocessing=local_ifft,
-                        src_rscale=rscale,
-                        tgt_rscale=rscale,
-                        **self.kernel_extra_kwargs,
-                    )
-                    tgt_rel_dev = cl.array.to_device(
-                        queue, np.ascontiguousarray(tgt_rel_host, dtype=np.int32)
-                    )
-                    scatter_boxes(
-                        queue,
-                        tgt_locals_chunk,
-                        tgt_rel_dev,
-                        target_locals_view,
-                        accumulate=False,
-                    )
-                    del tgt_locals_chunk, tgt_rel_dev
+                tgt_out = (
+                    target_locals_view[int(tgt_rel_host[0]) : int(tgt_rel_host[0]) + n_chunk_tgt]
+                    if is_contiguous
+                    else actx.np.zeros((n_chunk_tgt, ncoeff_tgt), dtype=self.dtype)
+                )
+                postprocess_local_kernel(
+                    actx,
+                    tgt_expansions=tgt_out,
+                    tgt_expansions_before_postprocessing=local_ifft,
+                    src_rscale=rscale,
+                    tgt_rscale=rscale,
+                    **self.kernel_extra_kwargs,
+                )
+                if not is_contiguous:
+                    tgt_rel_dev = cl.array.to_device(queue, np.ascontiguousarray(tgt_rel_host, dtype=np.int32))
+                    scatter_boxes(queue, tgt_out, tgt_rel_dev, target_locals_view, accumulate=False)
+                    del tgt_out, tgt_rel_dev
                 del local_ifft
 
         return local_exps
