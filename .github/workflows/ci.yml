@@ -52,7 +52,8 @@ jobs:
             exit 0
           fi
 
-          gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' \
+          gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)' \
             > changed-files.txt
           cat changed-files.txt
 

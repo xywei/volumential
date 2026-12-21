@@ -18,7 +18,9 @@
 #   wave  the files that match WAVE_GLOBS: the kernel performance suites.
 #   rest  every other file in test/, so that a new test file runs here unless
 #         it matches a glob above, minus test_architecture_and_loopty.py, which
-#         the "Loopty & Architecture Check" job of CI runs on every push.
+#         the "Loopty & Architecture Check" job of CI runs on every push
+#         (PYTEST_SHARD_ARCH_TESTS=1 keeps it in this shard: CI Full's
+#         dependency-heads job sets it, since that job has other pins).
 #
 # A glob that matches no file is an error, not an empty shard.
 #
@@ -89,7 +91,13 @@ case "$shard" in
   dmk) add_matches "${DMK_GLOBS[@]}" ;;
   wave) add_matches "${WAVE_GLOBS[@]}" ;;
   rest)
-    targets=(. --ignore=test_architecture_and_loopty.py)
+    targets=(.)
+    # CI runs the architecture file in its own job, against the pinned
+    # dependencies.  A caller with other dependencies (CI Full's heads job)
+    # sets PYTEST_SHARD_ARCH_TESTS=1 to run it here, once, against those.
+    if [ "${PYTEST_SHARD_ARCH_TESTS:-0}" != 1 ]; then
+      targets+=(--ignore=test_architecture_and_loopty.py)
+    fi
     for glob in "${DMK_GLOBS[@]}" "${WAVE_GLOBS[@]}"; do
       targets+=("--ignore-glob=$glob")
     done

@@ -332,7 +332,10 @@ jobs:
 
       - name: Run pytest shard (guarded)
         shell: micromamba-shell {0}
-        # The step of Testing (Linux) in CI.
+        # The step of Testing (Linux) in CI, plus the architecture file in
+        # the rest shard: CI's Loopty job runs it against the pins only.
+        env:
+          PYTEST_SHARD_ARCH_TESTS: "1"
         run: bash .github/scripts/run_pytest_shard.sh "${{ matrix.shard }}"
 
       - name: Report executed cases
