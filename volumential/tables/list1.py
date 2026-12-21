@@ -1448,8 +1448,16 @@ def execute_list1_loopy(
     )
     ctx = queue.context
 
-    box_gather_idx = plan.box_gather_idx_i32_dev or plan.box_gather_idx_dev
-    target_gather_idx = plan.target_gather_idx_i32_dev or plan.target_gather_idx_dev
+    box_gather_idx = (
+        plan.box_gather_idx_i32_dev
+        if plan.box_gather_idx_i32_dev is not None
+        else plan.box_gather_idx_dev
+    )
+    target_gather_idx = (
+        plan.target_gather_idx_i32_dev
+        if plan.target_gather_idx_i32_dev is not None
+        else plan.target_gather_idx_dev
+    )
     pair_sbox_rows = plan.pair_sbox_rows_dev if plan.pair_sbox_rows_dev is not None else plan.pair_sbox_dev[: plan.n_pairs]
     pair_mat_id_rows = plan.pair_mat_id_rows_dev if plan.pair_mat_id_rows_dev is not None else plan.pair_mat_id_dev[: plan.n_pairs]
     pair_case_rows = plan.pair_case_rows_dev if plan.pair_case_rows_dev is not None else plan.pair_case_dev[: plan.n_pairs]
