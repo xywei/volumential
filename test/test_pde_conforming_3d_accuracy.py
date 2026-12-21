@@ -381,6 +381,10 @@ def test_muted_bubble_stripping_rejects_ill_conditioned_pivots(monkeypatch):
         return piv
 
     monkeypatch.setattr(pde_basis, "_degree_priority_pivots", greedy)
+    # The decomposition is memoized: a test that built this basis earlier in
+    # the same process would otherwise hand back its result, and the patched
+    # pivots would never run.
+    pde_basis._strip_muted_bubbles_basis_cached.cache_clear()
     q = 10
     xi, _, _, _ = _build_1d_gl_to_cheb(q)
     grids = np.meshgrid(xi, xi, xi, indexing="ij")

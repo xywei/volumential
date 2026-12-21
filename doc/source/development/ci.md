@@ -17,12 +17,13 @@ gets **none** of these checks. See
 
 | Job | What it does |
 | --- | --- |
+| Changed paths | on a pull request, lists the changed files through the GitHub API and says whether any lies outside `doc/source/` and the top-level Markdown files; the four jobs that install and run the package (type checking, the Loopty gates, the test suite, the example smokes) need it and skip a documentation-only pull request. On pushes, the schedule and manual runs it lets everything run |
 | Typos | `crate-ci/typos` over `.github/workflows`, `.github/scripts`, `volumential/`, `README.md`, `DEVELOPMENT.md`, and `pyproject.toml`, configured by `.typos.toml` |
 | Ruff | full `ruff check` against `ruff.toml`, plus `ruff check --select E9,F63,F7,F82 volumential/ test/ examples/` |
 | Lock | `uv lock --check`: `uv.lock` records the commits `pyproject.toml` pins the Git dependencies to, and the versions it resolved, for `pyproject.toml` as it stands |
 | Type checking | `basedpyright -p pyproject.toml --level error` |
-| Loopty & Architecture Check | `pytest -vv test/test_architecture_and_loopty.py` — enforces Loopty obligation, no-raw-loopy, and 6-layer package import boundaries |
-| Testing (Linux) | the default pytest suite, on four `pytest-xdist` workers, under a micromamba environment, installing `.[test,fmmlib]`, so the Git dependencies at the commits `pyproject.toml` pins, `pyfmmlib` built from its pin among them, with a wrapper timeout and a diagnostics artifact (`linux-pytest.log`, `pytest.xml`, `validation-cases.csv` via `.github/scripts/validation_report.py`) uploaded on every outcome |
+| Loopty & Architecture Check | `pytest -vv test/test_architecture_and_loopty.py` and the source scan of `volumential/dmk/` in `test/test_dmk_loopy.py` — enforces Loopty obligation, no-raw-loopy, and 6-layer package import boundaries |
+| Testing (Linux, dmk), (Linux, wave) and (Linux, rest) | the default pytest suite in three shards on three runners, each on four `pytest-xdist` workers, run by `.github/scripts/run_pytest_shard.sh` under a micromamba environment, installing `.[test,fmmlib]`, so the Git dependencies at the commits `pyproject.toml` pins, `pyfmmlib` built from its pin among them, with a wrapper timeout, a memory guard, and a diagnostics artifact (`linux-pytest.log`, `memory.log`, `pytest.xml`, `validation-cases.csv` via `.github/scripts/validation_report.py`) uploaded on every outcome |
 | Examples (Smoke) | five examples under `VOLUMENTIAL_EXAMPLE_SMOKE=1` — `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py`, `helmholtz3d.py`, and `dmk_multikernel.py` — under `set -euo pipefail`; the two Laplace examples run through `doc/tools/render_gallery.py`, and the upload of their figures and manifest as a `gallery-laplace2d-*` artifact is attempted on every outcome, so the artifact exists whenever the renderer wrote files, even if a later example fails (see {doc}`gallery-assets`) |
 | Documentation | this site: `sphinx-build -W --keep-going -n -b html`, then the two coverage reports (`-b coverage` and `interrogate`), then `-b linkcheck` last. The built HTML is uploaded as a `docs-html-*` artifact and the reports as `docs-coverage-*`; the job installs `.[test,doc]` |
 
@@ -32,13 +33,43 @@ The documentation job needs no device, but it does import `volumential`, so it
 uses the same micromamba environment as the rest: `pyopencl` and `loopy` have
 to be importable.
 
-The pytest step of `Testing (Linux)` runs under `timeout 900`, and a run that
-reaches it fails, whatever pull request it belongs to. The suite runs under
-`pytest-xdist` with four workers, one per core of the runner:
-`CISUPPORT_PARALLEL_PYTEST=xdist` makes `ci-support` pass `-n 4`, and the log
-shows `created: 4/4 workers` before the first test. Until
-[#194](https://github.com/xywei/volumential/issues/194) the variable read
-`yes`, which `ci-support` does not know. It printed
+A new push to a pull request cancels the `CI` run it supersedes. On `main` a
+run that has started is never cancelled, so every push there gets a verdict; a
+push that lands while a run is in progress waits for it, and a later push
+replaces the waiting run rather than the running one. `CI Full` queues the
+same way.
+
+The suite runs in three shards, each on a runner of its own:
+`.github/scripts/run_pytest_shard.sh dmk` runs the DMK solvers and their
+kernels (`test_dmk_*.py` and the other files its `DMK_GLOBS` names), `wave`
+runs the kernel performance suites (`test_wave*.py`), and `rest` runs every
+other file in `test/`, so a new test file runs there unless it matches one of
+those globs. The `rest` shard leaves out `test_architecture_and_loopty.py`,
+which the Loopty & Architecture Check job already runs. A GitHub-hosted runner
+has four vCPUs and 16 GiB, and the whole suite on four xdist workers peaked at
+13.1 to 14.2 GiB on it in December 2026: every worker keeps what the tests it
+ran compiled and allocated, so the peak grows with the share of the suite each
+worker runs, and neither `--dist loadfile` nor a fixed glibc `mmap` threshold
+changed it measurably. The DMK and `test_wave*.py` files, as one shard, still
+peaked at 13.7 GiB, 0.4 GiB short of the memory guard below, so they run as
+two. The `rest` shard, with the most test time, sets the wall time. The
+shards' matrix has `fail-fast: false`, so each reports all of its tests
+whatever the others do. Test times vary by up to 1.7 times between the CPU
+models the hosted runners draw; the script prints the model in the log and in
+the job summary.
+
+Each shard runs pytest under `timeout 1800` with `SIGINT`, so a shard that
+overruns still writes its JUnit file and the summary of what ran, and a run
+that reaches the limit fails, whatever pull request it belongs to. It runs
+four xdist workers, one per core of the runner, each with one PoCL thread and
+one OpenMP thread so that they do not oversubscribe the cores; the log shows
+`created: 4/4 workers` before the first test, and the `slowest 25 durations`
+near the end show where the time goes. The script calls pytest directly
+rather than through `ci-support`, which until December 2026 the job
+downloaded on every run. There the scheme was the variable
+`CISUPPORT_PARALLEL_PYTEST`, and until
+[#194](https://github.com/xywei/volumential/issues/194) it read `yes`, which
+`ci-support` does not know. It printed
 `unrecognized scheme in CISUPPORT_PARALLEL_PYTEST` and ran the suite in one
 process. In 2026-09 that serial step took from 437 to 772 s, depending on the
 runner. The two 3D assembled-vs-direct batched RKE cases, 190 to 231 s of the slowest
@@ -46,9 +77,30 @@ runs, then moved to the full-accuracy tier, which `CI Full` runs
 ([#186](https://github.com/xywei/volumential/issues/186)), and the serial
 suite took 475 and 559 s on the next two pushes to `main`. Under xdist it took
 215 to 288 s in the first three runs of the pull request that turned it on, 288 s on
-a runner of the same CPU model as the 559 s run. The `slowest 10 durations` near
-the end of the log show where the time goes; under xdist they are the times of
-single tests, and the workers run four of them at once.
+a runner of the same CPU model as the 559 s run. Under xdist the durations are
+the times of single tests, and the workers run four of them at once.
+
+A runner that runs out of memory takes the whole job with it: the log stops
+mid-test with *The runner has received a shutdown signal* or *The hosted
+runner lost communication with the server*, and no JUnit file, summary or
+artifact is left. From 2026-12-18 to 2026-12-21 every run of the job ended
+that way, about four fifths of the way through the suite, and the cause was
+one test, not the size of the suite: a monkeypatched `pyopencl` `Array.get`
+that failed an `assert`, whose report pytest builds by calling `repr` on the
+array, which calls the patched `get` again. Under `-vv` the nested reports
+have no size limit and grew until the machine ran out of memory. Two guards
+keep the next such test from hiding the rest of the suite:
+
+- The script passes `-v`, not `-vv`. At `-v` pytest still prints the start and
+  the outcome of every test, which is what locates a crash in the log, but
+  caps the size of each repr in an assertion report.
+- `.github/scripts/memory_guard.sh` runs beside pytest. It samples the
+  runner's memory every second into `memory.log`, which the diagnostics
+  artifact carries, and writes the peak to the job summary. When less than
+  1.5 GiB is left, it kills the python process with the largest resident set.
+  Under xdist that is a worker: xdist reports it as crashed, naming the test
+  it was running, starts a replacement, and the rest of the suite runs and
+  reports.
 
 Two details of these jobs are load-bearing rather than incidental, and both
 were added in [#151](https://github.com/xywei/volumential/issues/151):
@@ -133,7 +185,7 @@ move.
 | --- | --- |
 | Testing (macOS) | the suite on macOS; installs `pyopencl` with `--no-binary pyopencl`, because PyPI's macOS wheel links Apple's OpenCL framework, which cannot load PoCL, while a build from the sdist links the conda environment's ICD loader, as conda-forge's own does |
 | Full Accuracy Tests | scheduled or manual only — collects **and** runs the `full_accuracy` marker on the PoCL CPU, and fails if any of it skips |
-| Testing (Linux, dependency heads) | scheduled or manual only — moves the Git pins, `pyfmmlib`'s included, to the heads of their repositories and runs the `Testing (Linux)` suite there |
+| Testing (Linux, dependency heads) | scheduled or manual only — moves the Git pins, `pyfmmlib`'s included, to the heads of their repositories and runs the `Testing (Linux)` suite there, in the same three shards |
 | Examples | the maintained examples at full settings, with a cached Laplace 3D table |
 
 The full-accuracy job runs on a GitHub-hosted CPU runner, on the PoCL CPU that
@@ -160,8 +212,8 @@ copy of `pyproject.toml` to the commits `git ls-remote` reports for each
 repository's default branch — every pin, `pyfmmlib`'s in the `fmmlib` extra
 included, so the job builds `pyfmmlib`'s head — then installs
 `.[test,fmmlib]`, makes the checks of `Testing (Linux)` on the `pyfmmlib` it
-built, and runs the pull-request suite under the settings and timeout of
-`Testing (Linux)`. The
+built, and runs the pull-request suite with the script, the shards and the
+timeout of `Testing (Linux)`. The
 job summary lists each pin it moved, with a compare link, and the list is in
 its diagnostics artifact too. A red run means upstream has moved in a way the
 next bump will have to deal with; the pins on `main`, and every other job,

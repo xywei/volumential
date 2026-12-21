@@ -440,21 +440,36 @@ def test_list1_scaling_policies_and_source_kernel_derivation():
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
-def test_nonfinite_device_check_reads_only_scalar(fp64_queue, dtype, monkeypatch):
+def test_nonfinite_device_check_reads_back_a_bounded_reduction(
+    fp64_queue, dtype, monkeypatch
+):
+    # The check reduces on the device and reads back one count per device
+    # block, at most a few hundred values, never the values it checks.
+    #
+    # The sizes are recorded here and asserted after the checks, not inside
+    # the patched ``get``: a failing ``assert`` there makes pytest's report
+    # call ``repr`` on the array, pyopencl's ``repr`` calls ``get`` -- the
+    # patched one, which fails again -- and at ``-vv`` (unlimited reprs) the
+    # nested reports grow until the process exhausts the machine's memory.
     orig_get = cl.array.Array.get
+    readback_sizes = []
 
-    def _scalar_get(array, *args, **kwargs):
-        assert array.size == 1
+    def _recording_get(array, *args, **kwargs):
+        readback_sizes.append(int(array.size))
         return orig_get(array, *args, **kwargs)
 
-    monkeypatch.setattr(cl.array.Array, "get", _scalar_get)
-    data = np.ones(257, dtype=dtype)
+    monkeypatch.setattr(cl.array.Array, "get", _recording_get)
+    n_checked = 4096
+    data = np.ones(n_checked + 1, dtype=dtype)
     for invalid in (None, np.inf, -np.inf, np.nan):
         if invalid is not None:
             data[-1] = complex(1, invalid) if data.dtype.kind == "c" else invalid
         dev = cl.array.to_device(fp64_queue, data)
         assert volume_fmm._contains_nonfinite(dev[1:]) == (invalid is not None)
     assert not volume_fmm._contains_nonfinite(dev[:0])
+
+    assert readback_sizes, "the check read nothing back from the device"
+    assert max(readback_sizes) <= n_checked // 8, readback_sizes
 
 
 def test_driver_superposition_permutation_guards_and_stage_order(monkeypatch):

@@ -1210,11 +1210,12 @@ def _ensure_interpolation_target_coverage(multiplicity, queue):
             else ((1 << 63) - 1)
         )
         n_missing = count_out_of_range(queue, multiplicity, 1, hi)
+    elif multiplicity is None or int(np.size(multiplicity)) == 0:
+        # Nothing to check, and no host copy for it.
+        n_missing = 0
     else:
-        host = None if multiplicity is None else to_host(queue, multiplicity)
-        n_missing = (
-            0 if (host is None or host.size == 0) else int(np.count_nonzero(host <= 0))
-        )
+        host = to_host(queue, multiplicity)
+        n_missing = int(np.count_nonzero(host <= 0))
     if n_missing > 0:
         raise ValueError(
             "interpolation did not cover all targets "

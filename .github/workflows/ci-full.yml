@@ -6,9 +6,12 @@ on:
     - cron: '17 3 * * 0'
   workflow_dispatch:
 
+# Every run here is on main or a manual one: a run that has started is never
+# cancelled, so each reaches a verdict; a push that lands while one is in
+# progress waits, and a later push replaces the waiting run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,6 +25,7 @@ jobs:
   pytest_mac:
     name: Testing (macOS)
     runs-on: macos-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
@@ -247,10 +251,15 @@ jobs:
   # before anyone bumps.  It changes nothing in the repository; the moves it
   # tested are in the job summary.
   pytest_heads:
-    name: Testing (Linux, dependency heads)
+    name: Testing (Linux, dependency heads, ${{ matrix.shard }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 45
+    # The three shards of Testing (Linux) in CI.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [dmk, wave, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -290,6 +299,7 @@ jobs:
           # The same install and checks as in Testing (Linux) of CI, from the
           # moved pins, pyfmmlib's among them.
           uv pip install --system --editable ".[test,fmmlib]"
+          uv pip install --system pytest-xdist pytest-github-actions-annotate-failures
 
           python -c "from pyfmmlib import \
               h2dformmp_imany, h3dformmp_imany, l2dformmp_imany, l3dformmp_imany"
@@ -320,39 +330,13 @@ jobs:
           print(f"pyfmmlib {dist.version}, built from {pinned}, with OpenMP")
           PYEOF
 
-      - name: Run pytest suite (guarded)
+      - name: Run pytest shard (guarded)
         shell: micromamba-shell {0}
-        run: |
-          set -euxo pipefail
-
-          # The settings of the same step in Testing (Linux) of CI.
-          export PY_EXE=python
-          export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
-          export PYTHONFAULTHANDLER=1
-          export PYTEST_FLAGS="--junitxml=$GITHUB_WORKSPACE/pytest.xml -vv -o faulthandler_timeout=300"
-          export CISUPPORT_PARALLEL_PYTEST=xdist
-          export CISUPPORT_PYTEST_NRUNNERS=2
-          export POCL_MAX_PTHREAD_COUNT=2
-          export OMP_NUM_THREADS=2
-          export OPENBLAS_NUM_THREADS=1
-          export MALLOC_ARENA_MAX=2
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_LEAF_PAIR_TOTAL=50000000000
-
-          curl -L -O https://tiker.net/ci-support-v0
-
-          set +e
-          timeout --signal=SIGINT --kill-after=120 2100 bash -c 'source ./ci-support-v0; test_py_project' \
-            2>&1 | tee linux-pytest.log
-          test_status=${PIPESTATUS[0]}
-          set -e
-
-          if [ "$test_status" -eq 124 ]; then
-            echo "::error::Linux pytest wrapper timed out after 2100s"
-          fi
-
-          exit "$test_status"
+        # The step of Testing (Linux) in CI, plus the architecture file in
+        # the rest shard: CI's Loopty job runs it against the pins only.
+        env:
+          PYTEST_SHARD_ARCH_TESTS: "1"
+        run: bash .github/scripts/run_pytest_shard.sh "${{ matrix.shard }}"
 
       - name: Report executed cases
         if: always()
@@ -362,10 +346,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: testing-heads-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          name: testing-heads-${{ matrix.shard }}-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             dependency-heads.txt
             linux-pytest.log
+            memory.log
             pytest.xml
             validation-cases.csv
           if-no-files-found: warn

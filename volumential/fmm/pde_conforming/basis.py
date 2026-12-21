@@ -1154,7 +1154,7 @@ def _verify_octant_reconstruction(
     scale = max(float(np.max(np.abs(mat_full))), 1.0)
     err = float(np.max(np.abs(recon - mat_full))) / scale
     if err > verify_tol:
-        raise RuntimeError(f"{label} (rel err={err:.2e})")
+        raise RuntimeError(f"{label} (rel err={err:.2e}, tolerance {verify_tol:.2e})")
 
 
 def _fold_modal_to_octant_matrix(
@@ -1187,6 +1187,38 @@ def _fold_modal_to_octant_matrix(
         "Modal-to-nodal matrix violated expected 2^d parity symmetry",
     )
     return M_oct
+
+
+def _residual_fold_tol(
+    residual: np.ndarray,
+    minuend: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    base_tol: float = 1e-11,
+) -> float:
+    """Return the parity tolerance of ``residual = minuend - a @ b`` for
+    :func:`_fold_modal_to_octant_matrix`, relative to the residual's scale.
+
+    The fold measures asymmetry relative to ``max(max|matrix|, 1)``, and
+    *base_tol* is what it allows a matrix that is evaluated directly. A
+    residual is far smaller than the matrices it is the difference of, and it
+    inherits their asymmetry: *minuend*'s, which *base_tol* bounds relative to
+    *minuend*'s own scale, and the rounding of the product. By the standard
+    bound each entry of ``fl(a @ b)`` is within ``gamma * (|a| @ |b|)`` of the
+    exact one, with ``gamma = m u / (1 - m u)`` for ``m`` the inner dimension
+    plus two (complex products) and ``u`` the unit roundoff. The rows that the
+    parity symmetry pairs are rounded independently, depending on the BLAS
+    kernel the CPU dispatches to, so their difference can reach twice that.
+    """
+    if not (residual.size and a.size and b.size):
+        return base_tol
+    m = a.shape[-1] + 2
+    u = float(np.finfo(np.result_type(a.dtype, b.dtype)).eps) / 2
+    gamma = m * u / (1.0 - m * u)
+    allowed = base_tol * max(float(np.max(np.abs(minuend))), 1.0)
+    allowed += 2.0 * gamma * float(np.max(np.abs(a) @ np.abs(b)))
+    return max(base_tol, allowed / max(float(np.max(np.abs(residual))), 1.0))
 
 
 def _fold_general_to_octant_matrix(

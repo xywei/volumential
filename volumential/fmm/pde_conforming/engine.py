@@ -69,6 +69,7 @@ from volumential.fmm.pde_conforming.basis import (
     _node_projection_lebesgue,
     _pack_parity_matrix,
     _required_harm_deg,
+    _residual_fold_tol,
     _sparsify_projected_matrix,
     _strip_muted_bubbles_basis,
     build_bd_equivariant_target_basis,
@@ -937,10 +938,11 @@ class BasePDEConformingEngine:
         dtype: np.dtype,
         *,
         oct_meta: _OctantButterflyMeta | None = None,
+        verify_tol: float = 1e-11,
     ) -> _ParitySparseMatrixDev:
         """Fold *mat* into positive-octant parity sectors and pack to device."""
         om = self._oct_meta if oct_meta is None else oct_meta
-        m_oct = _fold_modal_to_octant_matrix(mat, col_parities, om)
+        m_oct = _fold_modal_to_octant_matrix(mat, col_parities, om, verify_tol=verify_tol)
         return _pack_parity_matrix(
             self.wrangler.queue, m_oct.astype(dtype), tol=0.0, n_par_blocks=om.n_par
         )
@@ -2603,7 +2605,13 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                         m_rem[:, :n_copy] -= v_lv @ d_k
                         if float(np.max(np.abs(m_rem))) > 1e-14 * max(float(np.max(np.abs(v_k_all))), 1.0):
                             rem_par = [_mode_parity(mi) ^ pk.tgt_parity_flip for mi in loc_ids]
-                            tail_oct_dev = self._fold_and_pack_octant(m_rem, rem_par, far_dt)
+                            # A residual: its parity is checked against the
+                            # rounding of what it is the difference of, not
+                            # against its own, smaller scale.
+                            tail_oct_dev = self._fold_and_pack_octant(
+                                m_rem, rem_par, far_dt,
+                                verify_tol=_residual_fold_tol(m_rem, v_k_all, v_lv, d_k),
+                            )
                             tail_sc_dev = cla.to_device(queue, np.ones(n_loc, dtype=far_dt))
                 l2p_by_lev[lv] = {
                     "is_direct_add": False,
