@@ -1683,4 +1683,158 @@ class NearFieldInteractionTableManager:
         self.last_register_timings = {"total_s": time.perf_counter() - t0, "payload_bytes": len(blob)}
         return req
 
+    def get_covariant_derivative_table_set(
+        self,
+        dim,
+        base_kernel_type,
+        q_order,
+        *,
+        order=1,
+        symmetric=True,
+        source_box_level=0,
+        component_kernel_types=None,
+        component_kernel_factory=None,
+        force_recompute=False,
+        queue=None,
+        builder="auto",
+        **kwargs,
+    ):
+        """Fetch or build only the canonical :math:`B_d` component tables in SQLite.
+
+        For first-order gradients (``order=1``), caches only the ``Dx`` slot
+        (e.g. ``"Laplace-Dx"`` instead of ``Dx/Dy/Dz``), cutting cache storage
+        and Duffy build work by ``dim``-fold. For second-order symmetric
+        derivatives or tensors (``order=2``), caches only the two canonical
+        slots ``(0, 0)`` and ``(0, 1)``.
+
+        :returns: ``(table_set, any_recomputed)`` where ``table_set`` is a
+            :class:`~volumential.tables.table.CovariantDerivativeTableSet`.
+        """
+        from volumential.tables.orbits import CovariantDerivativeOrbitSpec
+        from volumential.tables.table import CovariantDerivativeTableSet
+
+        d = int(dim)
+        ord_i = int(order)
+        spec = CovariantDerivativeOrbitSpec(dim=d, order=ord_i, symmetric=bool(symmetric))
+        axis_names = ("x", "y", "z")
+
+        def _default_ktype(comp):
+            if ord_i == 0:
+                return str(base_kernel_type)
+            if ord_i == 1:
+                return f"{base_kernel_type}-D{axis_names[comp[0]]}"
+            suffix = "".join(axis_names[a] for a in comp)
+            return f"{base_kernel_type}-D{suffix}"
+
+        t0 = time.perf_counter()
+        canonical_tables = {}
+        component_kernels = {}
+        per_comp_s = {}
+        per_comp_reps = {}
+        any_recomputed = False
+
+        for comp in spec.canonical_components:
+            ktype = (
+                component_kernel_types[comp]
+                if component_kernel_types is not None and comp in component_kernel_types
+                else _default_ktype(comp)
+            )
+            call_kw = dict(kwargs)
+            if component_kernel_factory is not None:
+                call_kw["sumpy_knl"] = component_kernel_factory(comp)
+            tc0 = time.perf_counter()
+            tbl, recomp = self.get_table(
+                d,
+                ktype,
+                int(q_order),
+                source_box_level=int(source_box_level),
+                force_recompute=force_recompute,
+                queue=queue,
+                builder=builder,
+                **call_kw,
+            )
+            per_comp_s[comp] = time.perf_counter() - tc0
+            per_comp_reps[comp] = len(tbl.get_reduced_entry_ids())
+            canonical_tables[comp] = tbl
+            component_kernels[comp] = tbl.integral_knl
+            any_recomputed = any_recomputed or bool(recomp)
+
+        for comp in spec.full_components:
+            if comp not in component_kernels:
+                if component_kernel_factory is not None:
+                    component_kernels[comp] = component_kernel_factory(comp)
+                else:
+                    ktype = (
+                        component_kernel_types[comp]
+                        if component_kernel_types is not None and comp in component_kernel_types
+                        else _default_ktype(comp)
+                    )
+                    try:
+                        component_kernels[comp] = self.get_sumpy_kernel(d, ktype)
+                    except NotImplementedError:
+                        component_kernels[comp] = None
+
+        table_set = CovariantDerivativeTableSet(
+            spec=spec,
+            canonical_tables=canonical_tables,
+            component_kernels=component_kernels,
+            build_timings={
+                "total_s": time.perf_counter() - t0,
+                "per_canonical_component_s": per_comp_s,
+                "per_canonical_component_reps": per_comp_reps,
+                "n_canonical_components": len(spec.canonical_components),
+                "n_total_components": len(spec.components),
+                "n_full_components": len(spec.full_components),
+                "compression_factor": spec.compression_factor(),
+                "full_matrix_compression_factor": spec.compression_factor(full_matrix=True),
+            },
+        )
+        return table_set, any_recomputed
+
+    def reconstruct_covariant_table_from_cache(
+        self,
+        dim,
+        base_kernel_type,
+        component,
+        q_order,
+        *,
+        symmetric=True,
+        source_box_level=0,
+        component_kernel_types=None,
+        component_kernel_factory=None,
+        symmetry_reduced=True,
+        force_recompute=False,
+        queue=None,
+        builder="auto",
+        **kwargs,
+    ):
+        """Reconstruct a component table from its canonical cached :math:`B_d` partner.
+
+        Loads or builds ONLY the canonical component slot (e.g. ``Laplace-Dx``
+        when requesting ``component=(1,)`` or ``(2,)``) and reconstructs the
+        requested component table via covariant :math:`B_d` symmetry without
+        running Duffy quadrature for the non-canonical component.
+
+        :returns: ``(table, canonical_recomputed)``.
+        """
+        comp = tuple(int(a) for a in component)
+        table_set, recomp = self.get_covariant_derivative_table_set(
+            dim,
+            base_kernel_type,
+            q_order,
+            order=len(comp),
+            symmetric=symmetric,
+            source_box_level=source_box_level,
+            component_kernel_types=component_kernel_types,
+            component_kernel_factory=component_kernel_factory,
+            force_recompute=force_recompute,
+            queue=queue,
+            builder=builder,
+            **kwargs,
+        )
+        tbl = table_set.reconstruct_component_table(
+            comp, symmetry_reduced=symmetry_reduced
+        )
+        return tbl, recomp
+
     # }}}
