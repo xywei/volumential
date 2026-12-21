@@ -272,12 +272,21 @@ jobs:
           path: doc/build/coverage/
           if-no-files-found: warn
 
+  # The default suite, in two shards on two runners: with four xdist workers
+  # on one 4-vCPU / 16 GiB runner the whole suite peaks at 13 to 14.5 GiB.
+  # .github/scripts/run_pytest_shard.sh says which files each shard runs; a
+  # new test file lands in "rest" unless it matches a DMK glob there.
   pytest:
-    name: Testing (Linux)
+    name: Testing (Linux, ${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      # Each shard reports all of its tests whatever the other one does.
+      fail-fast: false
+      matrix:
+        shard: [dmk, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
@@ -317,6 +326,7 @@ jobs:
           # wheel; the test steps point its ICD loader at the environment's
           # PoCL (OCL_ICD_VENDORS).
           uv pip install --system --editable ".[test,fmmlib]"
+          uv pip install --system pytest-xdist pytest-github-actions-annotate-failures
 
           python -V
           python -m pip --version
@@ -356,83 +366,27 @@ jobs:
           print(f"pyfmmlib {dist.version}, built from {pinned}, with OpenMP")
           PYEOF
 
-      - name: Run pytest suite (guarded)
+      - name: Run pytest shard (guarded)
         shell: micromamba-shell {0}
-        run: |
-          set -euxo pipefail
-
-          export PY_EXE=python
-          # PyPI's pyopencl wheel brings its own ICD loader, which reads
-          # /etc/OpenCL/vendors unless told otherwise; the PoCL this job
-          # tests on is the conda environment's.
-          export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
-          export PYTHONFAULTHANDLER=1
-          # ``-v``, not ``-vv``: at ``-vv`` pytest's assertion reports repr
-          # objects without a size limit, and a report whose repr fails the
-          # same assertion again grows without bound.  That took the runner
-          # down on every run from 2026-12-18 to 2026-12-21 (see the
-          # nonfinite-check test in test/test_volume_fmm.py).  ``-v`` keeps
-          # one line per test, start and outcome, which is what locates a
-          # crash in the log.  ci-support passes ``--durations=10`` first;
-          # the later ``--durations=25`` wins.
-          export PYTEST_FLAGS="--junitxml=$GITHUB_WORKSPACE/pytest.xml -v --durations=25 -o faulthandler_timeout=300"
-          # ci-support knows two schemes: "xdist" (or empty), which passes
-          # ``-n 4`` (``-n $CISUPPORT_PYTEST_NRUNNERS`` when that is set), and
-          # "no".  Anything else -- "yes" was here until #194 -- only prints
-          # "unrecognized scheme" and runs the suite in one process.
-          #
-          # Four xdist workers, one per vCPU of the ubuntu-latest runner, and
-          # one PoCL and OpenMP thread each, so the workers do not
-          # oversubscribe the cores.  Much of the suite's time is kernel
-          # generation and compilation, which is single-threaded, so workers
-          # buy more than threads.  The memory guard below reports the peak
-          # in the job summary.
-          export CISUPPORT_PARALLEL_PYTEST=xdist
-          export CISUPPORT_PYTEST_NRUNNERS=4
-          export POCL_MAX_PTHREAD_COUNT=1
-          export OMP_NUM_THREADS=1
-          export OPENBLAS_NUM_THREADS=1
-          export MALLOC_ARENA_MAX=2
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_LEAF_PAIR_TOTAL=50000000000
-
-          curl -L -O https://tiker.net/ci-support-v0
-
-          # Kills the largest python process when less than 1.5 GiB is left,
-          # so that a runaway test costs one crashed xdist worker, reported
-          # by name, rather than the runner; see the script.
-          bash .github/scripts/memory_guard.sh "$GITHUB_WORKSPACE/memory.log" 1536 1 &
-          guard_pid=$!
-
-          # SIGINT, not SIGTERM: pytest stops, still writes the JUnit file
-          # and the summary of what ran, and the report step reads it.
-          set +e
-          timeout --signal=SIGINT --kill-after=120 2700 bash -c 'source ./ci-support-v0; test_py_project' \
-            2>&1 | tee linux-pytest.log
-          test_status=${PIPESTATUS[0]}
-          set -e
-
-          kill "$guard_pid" 2>/dev/null || true
-          wait "$guard_pid" 2>/dev/null || true
-
-          if [ "$test_status" -eq 124 ]; then
-            echo "::error::Linux pytest wrapper timed out after 2700s"
-          fi
-
-          exit "$test_status"
+        run: bash .github/scripts/run_pytest_shard.sh "${{ matrix.shard }}"
 
       - name: Report executed cases
         if: always()
-        run: >-
-          python3 .github/scripts/validation_report.py pytest.xml validation-cases.csv
-          "$GITHUB_STEP_SUMMARY" --require-suite test.test_component_validation_matrix
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          args=(pytest.xml validation-cases.csv "$GITHUB_STEP_SUMMARY")
+          # The component validation matrix is in the rest shard.
+          if [ "$SHARD" = rest ]; then
+            args+=(--require-suite test.test_component_validation_matrix)
+          fi
+          python3 .github/scripts/validation_report.py "${args[@]}"
 
       - name: Upload Linux diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: testing-linux-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          name: testing-linux-${{ matrix.shard }}-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             linux-pytest.log
             memory.log

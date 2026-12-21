@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Run one shard of the default pytest suite on a GitHub-hosted Linux runner:
+# the step of "Testing (Linux)" in CI and of "Testing (Linux, dependency
+# heads)" in CI Full.  Run it from the repository root, inside the job's
+# micromamba environment, after installing ".[test,fmmlib]", pytest-xdist and
+# pytest-github-actions-annotate-failures.
+#
+# usage: run_pytest_shard.sh dmk|rest
+#
+# The suite runs in two shards, each on a runner of its own, because one
+# 4-vCPU / 16 GiB runner cannot hold it: every xdist worker keeps what the
+# tests it ran compiled and allocated, and with four workers taking the whole
+# suite the runner peaked at 13.1 to 14.2 GiB.  Each shard has four workers,
+# one per vCPU, so each worker runs an eighth of the suite.
+#
+#   dmk   the files that match DMK_GLOBS below: the DMK solvers and their
+#         kernels, and the kernel performance suites (test_wave*.py).
+#   rest  every other file in test/, so that a new test file runs here unless
+#         it matches a DMK glob, minus test_architecture_and_loopty.py, which
+#         the "Loopty & Architecture Check" job of CI runs on every push.
+#
+# A DMK glob that matches no file is an error, not an empty shard.
+#
+# Writes linux-pytest.log (the console output), pytest.xml (JUnit) and
+# memory.log (see memory_guard.sh) to the working directory.  The exit status
+# is pytest's, or 124 when the wrapper timeout fired.
+
+set -euo pipefail
+
+shard=${1:?usage: run_pytest_shard.sh dmk|rest}
+out_dir=$PWD
+# Wrapper timeout, in seconds.  SIGINT rather than SIGTERM: pytest stops,
+# still writes the JUnit file and prints the summary of what ran.
+timeout_s=${PYTEST_SHARD_TIMEOUT:-1800}
+
+DMK_GLOBS=(
+  'test_box_dmk.py'
+  'test_dmk_*.py'
+  'test_flatiron_bdmk.py'
+  'test_precision_adaptive_dmk.py'
+  'test_pydmk_backend.py'
+  'test_round2_dmk_fused.py'
+  'test_wave*.py'
+)
+
+# PyPI's pyopencl wheel brings its own ICD loader, which reads
+# /etc/OpenCL/vendors unless told otherwise; the PoCL the tests run on is the
+# conda environment's.
+export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
+export PYTHONFAULTHANDLER=1
+# One PoCL and one OpenMP thread per xdist worker, so that the four workers
+# do not oversubscribe the four vCPUs.  Much of the suite's time is kernel
+# generation and compilation, which is single-threaded, so workers buy more
+# than threads.
+export POCL_MAX_PTHREAD_COUNT=1
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MALLOC_ARENA_MAX=2
+export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
+export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
+export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_LEAF_PAIR_TOTAL=50000000000
+
+cd test
+targets=()
+case "$shard" in
+  dmk)
+    for glob in "${DMK_GLOBS[@]}"; do
+      matches=$(compgen -G "$glob") || {
+        echo "::error::no test file matches the DMK shard glob $glob"
+        exit 2
+      }
+      mapfile -t -O "${#targets[@]}" targets <<< "$matches"
+    done
+    ;;
+  rest)
+    targets=(. --ignore=test_architecture_and_loopty.py)
+    for glob in "${DMK_GLOBS[@]}"; do
+      targets+=("--ignore-glob=$glob")
+    done
+    ;;
+  *)
+    echo "::error::unknown shard '$shard'; expected dmk or rest"
+    exit 2
+    ;;
+esac
+
+# Kills the largest python process when less than 1.5 GiB is left, so that a
+# runaway test costs one crashed xdist worker, reported by name, rather than
+# the runner; see the script.
+bash "$out_dir/.github/scripts/memory_guard.sh" "$out_dir/memory.log" 1536 1 &
+guard_pid=$!
+
+# -v, not -vv: at -vv pytest's assertion reports repr objects without a size
+# limit, and a report whose repr fails the same assertion again grows without
+# bound, which took the runner down on every run from 2026-12-18 to
+# 2026-12-21.  -v still prints the start and the outcome of every test, which
+# is what locates a crash in the log.
+set +e
+timeout --signal=SIGINT --kill-after=120 "$timeout_s" \
+  python -m pytest -n 4 -v --durations=25 -r wxsfE -o xfail_strict=True \
+    -o faulthandler_timeout=300 --junitxml="$out_dir/pytest.xml" \
+    "${targets[@]}" 2>&1 | tee "$out_dir/linux-pytest.log"
+status=${PIPESTATUS[0]}
+set -e
+
+kill "$guard_pid" 2>/dev/null || true
+wait "$guard_pid" 2>/dev/null || true
+
+if [ "$status" -eq 124 ]; then
+  echo "::error::the $shard shard timed out after ${timeout_s}s"
+fi
+exit "$status"

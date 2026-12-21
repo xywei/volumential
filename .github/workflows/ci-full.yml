@@ -251,10 +251,15 @@ jobs:
   # before anyone bumps.  It changes nothing in the repository; the moves it
   # tested are in the job summary.
   pytest_heads:
-    name: Testing (Linux, dependency heads)
+    name: Testing (Linux, dependency heads, ${{ matrix.shard }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 45
+    # The two shards of Testing (Linux) in CI.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [dmk, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -294,6 +299,7 @@ jobs:
           # The same install and checks as in Testing (Linux) of CI, from the
           # moved pins, pyfmmlib's among them.
           uv pip install --system --editable ".[test,fmmlib]"
+          uv pip install --system pytest-xdist pytest-github-actions-annotate-failures
 
           python -c "from pyfmmlib import \
               h2dformmp_imany, h3dformmp_imany, l2dformmp_imany, l3dformmp_imany"
@@ -324,46 +330,10 @@ jobs:
           print(f"pyfmmlib {dist.version}, built from {pinned}, with OpenMP")
           PYEOF
 
-      - name: Run pytest suite (guarded)
+      - name: Run pytest shard (guarded)
         shell: micromamba-shell {0}
-        run: |
-          set -euxo pipefail
-
-          # The settings of the same step in Testing (Linux) of CI; the
-          # comments there say why.
-          export PY_EXE=python
-          export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
-          export PYTHONFAULTHANDLER=1
-          export PYTEST_FLAGS="--junitxml=$GITHUB_WORKSPACE/pytest.xml -v --durations=25 -o faulthandler_timeout=300"
-          export CISUPPORT_PARALLEL_PYTEST=xdist
-          export CISUPPORT_PYTEST_NRUNNERS=4
-          export POCL_MAX_PTHREAD_COUNT=1
-          export OMP_NUM_THREADS=1
-          export OPENBLAS_NUM_THREADS=1
-          export MALLOC_ARENA_MAX=2
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
-          export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_LEAF_PAIR_TOTAL=50000000000
-
-          curl -L -O https://tiker.net/ci-support-v0
-
-          bash .github/scripts/memory_guard.sh "$GITHUB_WORKSPACE/memory.log" 1536 1 &
-          guard_pid=$!
-
-          set +e
-          timeout --signal=SIGINT --kill-after=120 2700 bash -c 'source ./ci-support-v0; test_py_project' \
-            2>&1 | tee linux-pytest.log
-          test_status=${PIPESTATUS[0]}
-          set -e
-
-          kill "$guard_pid" 2>/dev/null || true
-          wait "$guard_pid" 2>/dev/null || true
-
-          if [ "$test_status" -eq 124 ]; then
-            echo "::error::Linux pytest wrapper timed out after 2700s"
-          fi
-
-          exit "$test_status"
+        # The step of Testing (Linux) in CI.
+        run: bash .github/scripts/run_pytest_shard.sh "${{ matrix.shard }}"
 
       - name: Report executed cases
         if: always()
@@ -373,7 +343,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: testing-heads-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          name: testing-heads-${{ matrix.shard }}-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             dependency-heads.txt
             linux-pytest.log
