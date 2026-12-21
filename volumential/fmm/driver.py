@@ -649,11 +649,21 @@ def drive_volume_fmm(
     reorder_potentials: bool = True,
     *,
     extent_aware: bool = False,
+    traversal_mode: Literal[
+        "boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"
+    ] = "boxtree",
+    out_of_core: bool = False,
+    ooc_config: Any = None,
+    max_vram_bytes: int | None = None,
+    memory_stats: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> FMMArray:
     """Evaluate a volume potential via the two-pass FMM plus table-driven List 1.
 
-    :arg traversal: A :mod:`boxtree` FMM traversal.
+    :arg traversal: A :mod:`boxtree` FMM traversal, a
+        :class:`~volumential.fmm.native_driver.NativeTraversalAdapter`, a
+        :class:`~volumential.fmm.native_driver.NativeFMMPlan`, or a particle
+        tree when ``traversal_mode != "boxtree"``.
     :arg expansion_wrangler: A :class:`WranglerProtocol` /
         :class:`ExpansionWranglerInterface` implementation.
     :arg src_weights: Source density multiplied by quadrature weights (far field).
@@ -663,7 +673,60 @@ def drive_volume_fmm(
     :arg reorder_sources: Reorder inputs from user order to tree order.
     :arg reorder_potentials: Reorder outputs from tree order back to user order.
     :arg extent_aware: Evaluate separated extent-based close lists via P2P.
+    :arg traversal_mode: Traversal strategy: ``"boxtree"`` (default,
+        backwards-compatible), ``"auto"``, ``"implicit_morton"``,
+        ``"dual_tree"``, or ``"explicit_csr"``. Any native mode dispatches to
+        :func:`~volumential.fmm.native_driver.drive_native_fmm`.
+    :arg out_of_core: Stream List 1 through Morton subtree halos via
+        :func:`~volumential.fmm.native_driver.drive_native_fmm`.
+    :arg ooc_config: Optional ``SubtreeStreamConfig`` for out-of-core streaming.
+    :arg max_vram_bytes: Optional VRAM budget in bytes for native mode.
+    :arg memory_stats: Optional dict populated with native VRAM accounting.
     """
+    from volumential.fmm.native_driver import (
+        NativeFMMPlan,
+        NativeTraversalAdapter,
+        drive_native_fmm,
+        validate_traversal_mode,
+    )
+
+    validate_traversal_mode(traversal_mode, allow_boxtree=True)
+    is_native_input = isinstance(traversal, (NativeFMMPlan, NativeTraversalAdapter))
+    if not direct_evaluation and (
+        traversal_mode != "boxtree" or is_native_input or out_of_core or ooc_config is not None
+    ):
+        eff_mode = (
+            traversal.requested_mode
+            if (traversal_mode == "boxtree" and is_native_input)
+            else ("auto" if traversal_mode == "boxtree" else traversal_mode)
+        )
+        native_kw = dict(kwargs)
+        native_kw.pop("auto_interpolate_targets", None)
+        if "allow_list1_p2p_fallback" in native_kw:
+            raise TypeError(
+                "drive_volume_fmm no longer accepts allow_list1_p2p_fallback; "
+                "non-finite list1 table results now raise an error"
+            )
+        return drive_native_fmm(
+            traversal,
+            expansion_wrangler,
+            src_weights,
+            src_func,
+            traversal_mode=eff_mode,
+            out_of_core=out_of_core,
+            ooc_config=ooc_config,
+            max_vram_bytes=max_vram_bytes,
+            timing_data=timing_data,
+            memory_stats=memory_stats,
+            reorder_sources=reorder_sources,
+            reorder_potentials=reorder_potentials,
+            list1_only=bool(native_kw.pop("list1_only", False)),
+            exclude_list1=bool(native_kw.pop("exclude_list1", False)),
+            check_finite=bool(native_kw.pop("check_finite", False)),
+            canonical_src_weights=bool(native_kw.pop("canonical_src_weights", False)),
+            **native_kw,
+        )
+
     wrangler: Any = expansion_wrangler
     assert isinstance(wrangler, (ExpansionWranglerInterface, WranglerProtocol))
     recorder = TimingRecorder()
@@ -1080,6 +1143,11 @@ def make_volume_fmm_wrangler(
     source_extra_kwargs: Mapping[str, Any] | None = None,
     pde_conforming: Any = "auto",
     exclude_self: bool = True,
+    traversal_mode: Literal[
+        "boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"
+    ] = "boxtree",
+    max_vram_bytes: int | None = None,
+    n_rhs_hint: int = 1,
     **wrangler_kwargs: Any,
 ) -> FPNDSumpyExpansionWrangler | FPNDFMMLibExpansionWrangler:
     """Assemble a volume FMM expansion wrangler for the ``sumpy`` or ``fmmlib`` backend.
@@ -1093,7 +1161,10 @@ def make_volume_fmm_wrangler(
     queue:
         OpenCL command queue used by the wrangler.
     traversal:
-        :mod:`boxtree` FMM traversal info (with ``traversal.tree``).
+        :mod:`boxtree` FMM traversal info (with ``traversal.tree``), a
+        :class:`~volumential.fmm.native_driver.NativeTraversalAdapter`, a
+        :class:`~volumential.fmm.native_driver.NativeFMMPlan`, or a particle
+        tree when ``traversal_mode != "boxtree"``.
     target_kernels:
         Single ``sumpy.kernel.Kernel`` or sequence of target kernels sharing
         a common base kernel.
@@ -1125,6 +1196,17 @@ def make_volume_fmm_wrangler(
     exclude_self:
         Whether to exclude coincident self interactions in direct P2P
         (default ``True``).
+    traversal_mode:
+        Traversal strategy: ``"boxtree"`` (default, backwards-compatible),
+        ``"auto"``, ``"implicit_morton"``, ``"dual_tree"``, or
+        ``"explicit_csr"``. When set to a native mode (or when *traversal* is
+        a :class:`~volumential.fmm.native_driver.NativeTraversalAdapter` /
+        :class:`~volumential.fmm.native_driver.NativeFMMPlan`), builds a
+        zero-``boxtree.traversal`` adapter and native translation classes.
+    max_vram_bytes:
+        Optional interaction-list VRAM budget in bytes for native mode.
+    n_rhs_hint:
+        Expected multi-RHS reuse count for ``traversal_mode="auto"``.
     **wrangler_kwargs:
         Additional keyword arguments forwarded to the tree-independent data
         container (``source_kernels``, ``use_rscale``, ``strength_usage``) or
@@ -1133,11 +1215,40 @@ def make_volume_fmm_wrangler(
     Returns
     -------
     FPNDSumpyExpansionWrangler | FPNDFMMLibExpansionWrangler
-        Configured expansion wrangler ready for :func:`drive_volume_fmm`.
+        Configured expansion wrangler ready for :func:`drive_volume_fmm` or
+        :func:`~volumential.fmm.native_driver.drive_native_fmm`.
     """
     from pytools import single_valued
     from sumpy.expansion import DefaultExpansionFactory
     from sumpy.kernel import Kernel
+
+    from volumential.fmm.native_driver import (
+        NativeFMMPlan,
+        NativeTraversalAdapter,
+        build_native_traversal,
+        validate_traversal_mode,
+    )
+
+    validate_traversal_mode(traversal_mode, allow_boxtree=True)
+    if isinstance(traversal, NativeFMMPlan):
+        traversal = traversal.traversal
+    if traversal_mode != "boxtree":
+        if not isinstance(traversal, NativeTraversalAdapter) or (
+            traversal.requested_mode != traversal_mode
+        ):
+            base_tree = getattr(traversal, "tree", traversal)
+            traversal = build_native_traversal(
+                base_tree,
+                traversal_mode=traversal_mode,
+                queue=queue,
+                n_rhs_hint=n_rhs_hint,
+                max_vram_bytes=max_vram_bytes,
+            )
+    if isinstance(traversal, NativeTraversalAdapter):
+        if backend == "sumpy" and traversal.queue is None:
+            traversal = traversal.to_device(queue)
+        elif backend == "fmmlib" and traversal.queue is not None:
+            traversal = traversal.get(queue)
 
     if backend not in ("sumpy", "fmmlib"):
         raise ValueError(
@@ -1277,6 +1388,13 @@ def make_volume_fmm_wrangler(
             self_extra = {
                 "target_to_source": np.arange(tree.ntargets, dtype=np.int32)
             }
+        if (
+            isinstance(traversal, NativeTraversalAdapter)
+            and "translation_classes_data" not in extra
+        ):
+            extra["translation_classes_data"] = (
+                traversal.build_translation_classes_data(queue=queue)
+            )
         return FPNDSumpyExpansionWrangler(
             tree_indep=tree_indep,
             queue=queue,

@@ -164,6 +164,72 @@ class _TargetKernelState:
     T_cases_fp16_scales: dict[int, cla.Array | np.ndarray] | None = None
 
 
+def _resolve_list1_traversal_arrays(
+    trav: Any,
+    tree: Any,
+    queue: cl.CommandQueue,
+    traversal_mode: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, cla.Array]:
+    """Extract List 1 CSR arrays from *trav* or native :mod:`volumential._runtime.traversal`.
+
+    When *trav* is a :class:`~volumential.fmm.native_driver.NativeTraversalAdapter`
+    (or when *traversal_mode* requests a native mode), List 1 pairs are queried
+    directly from :class:`~volumential._runtime.traversal.TraversalPlan` without
+    touching ``boxtree.traversal`` or materializing persistent CSR on the adapter.
+    """
+    from volumential._runtime.traversal import (
+        NativeTreeGeometry,
+        _pairs_to_csr,
+        build_traversal_plan,
+    )
+    from volumential.fmm.native_driver import NativeTraversalAdapter
+
+    if isinstance(trav, NativeTraversalAdapter):
+        tboxes_host = np.ascontiguousarray(
+            trav._structural_host["target_boxes"], dtype=np.int32
+        )
+        l1_t, l1_s = trav.plan.query_list1_pairs(queue=None)
+        _, nstarts_host, nlists_host = _pairs_to_csr(tboxes_host, l1_t, l1_s)
+        nstarts_host = np.ascontiguousarray(nstarts_host, dtype=np.int64)
+        nlists_host = np.ascontiguousarray(nlists_host, dtype=np.int32)
+        nlists_dev = cla.to_device(queue, nlists_host)
+        return tboxes_host, nstarts_host, nlists_host, nlists_dev
+
+    if traversal_mode != "boxtree":
+        geom = NativeTreeGeometry.from_boxtree(tree, queue=queue)
+        plan = build_traversal_plan(geom, mode=traversal_mode, queue=None)
+        tboxes_raw = trav.target_boxes
+        tboxes_host = np.ascontiguousarray(
+            tboxes_raw.get(queue) if hasattr(tboxes_raw, "get") else np.asarray(tboxes_raw),
+            dtype=np.int32,
+        )
+        l1_t, l1_s = plan.query_list1_pairs(queue=None)
+        _, nstarts_host, nlists_host = _pairs_to_csr(tboxes_host, l1_t, l1_s)
+        nstarts_host = np.ascontiguousarray(nstarts_host, dtype=np.int64)
+        nlists_host = np.ascontiguousarray(nlists_host, dtype=np.int32)
+        nlists_dev = cla.to_device(queue, nlists_host)
+        return tboxes_host, nstarts_host, nlists_host, nlists_dev
+
+    tboxes_raw = trav.target_boxes
+    nstarts_raw = trav.neighbor_source_boxes_starts
+    nlists_raw = trav.neighbor_source_boxes_lists
+    tboxes_host = np.ascontiguousarray(
+        tboxes_raw.get(queue) if hasattr(tboxes_raw, "get") else np.asarray(tboxes_raw),
+        dtype=np.int32,
+    )
+    nstarts_host = np.ascontiguousarray(
+        nstarts_raw.get(queue) if hasattr(nstarts_raw, "get") else np.asarray(nstarts_raw),
+        dtype=np.int64,
+    )
+    if isinstance(nlists_raw, cla.Array):
+        nlists_host = np.ascontiguousarray(nlists_raw.get(queue), dtype=np.int32)
+        nlists_dev = nlists_raw
+    else:
+        nlists_host = np.ascontiguousarray(np.asarray(nlists_raw), dtype=np.int32)
+        nlists_dev = cla.to_device(queue, nlists_host)
+    return tboxes_host, nstarts_host, nlists_host, nlists_dev
+
+
 def _gauss_probe(
     rng: np.random.Generator, shape: tuple[int, int], is_cplx: bool, work_dt: Any
 ) -> np.ndarray:
@@ -2152,6 +2218,9 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 base_knl, pts_c_unit, b_l, rs_l,
             )
 
+        trav_tboxes_host, trav_nstarts_host, trav_nlists_host, nlists_dev = (
+            _resolve_list1_traversal_arrays(trav, tree, queue, cfg.traversal_mode)
+        )
         common = self._setup_common(
             device_tree=tree,
             root_extent=float(tree.root_extent),
@@ -2164,10 +2233,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             box_levels_host=tree.box_levels.get(queue).astype(np.int32),
             box_starts_tgt_host=tree.box_target_starts.get(queue),
             box_starts_src_host=tree.box_source_starts.get(queue),
-            trav_tboxes_host=trav.target_boxes.get(queue),
-            trav_nstarts_host=trav.neighbor_source_boxes_starts.get(queue),
-            trav_nlists_host=trav.neighbor_source_boxes_lists.get(queue),
-            nlists_dev=trav.neighbor_source_boxes_lists,
+            trav_tboxes_host=trav_tboxes_host,
+            trav_nstarts_host=trav_nstarts_host,
+            trav_nlists_host=trav_nlists_host,
+            nlists_dev=nlists_dev,
             probe_conforming_basis=_probe_basis,
             engine_name="PDEConformingBoxcodeEngine",
         )
@@ -2737,7 +2806,11 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         if self._setup_done:
             return
         w, queue, host_tree, host_trav = self.wrangler, self.wrangler.queue, self.wrangler.tree, self.wrangler.traversal
-        trav_nlists_host = np.asarray(host_trav.neighbor_source_boxes_lists, dtype=np.int32)
+        trav_tboxes_host, trav_nstarts_host, trav_nlists_host, nlists_dev = (
+            _resolve_list1_traversal_arrays(
+                host_trav, host_tree, queue, self.config.traversal_mode
+            )
+        )
 
         def _probe_basis(
             loc_H: Any, base_knl: Any, pts_c_unit: np.ndarray, _deg_H: int, _n_tgt_H: int, b_l: float | None, lv: int | None
@@ -2759,10 +2832,10 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             box_levels_host=np.asarray(host_tree.box_levels, dtype=np.int32),
             box_starts_tgt_host=np.asarray(host_tree.box_target_starts, dtype=np.int64),
             box_starts_src_host=np.asarray(host_tree.box_source_starts, dtype=np.int64),
-            trav_tboxes_host=np.asarray(host_trav.target_boxes, dtype=np.int32),
-            trav_nstarts_host=np.asarray(host_trav.neighbor_source_boxes_starts, dtype=np.int64),
+            trav_tboxes_host=trav_tboxes_host,
+            trav_nstarts_host=trav_nstarts_host,
             trav_nlists_host=trav_nlists_host,
-            nlists_dev=cla.to_device(queue, np.ascontiguousarray(trav_nlists_host)),
+            nlists_dev=nlists_dev,
             probe_conforming_basis=_probe_basis,
             engine_name="FMMLibPDEConformingEngine",
         )

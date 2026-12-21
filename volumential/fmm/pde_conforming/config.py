@@ -5,11 +5,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from volumential._runtime.precision import VALID_PRECISION_MODES
+
+#: Valid traversal modes accepted by :class:`PDEConformingConfig`.
+_VALID_TRAVERSAL_MODES: frozenset[str] = frozenset(
+    {"boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"}
+)
 
 
 def _validate_nonneg_int(val: Any, name: str, *, allow_none: bool = False) -> None:
@@ -65,6 +70,9 @@ class PDEConformingConfig:
     :arg precision_tol: Target accuracy tolerance for ``precision="auto"``.
     :arg return_work_dtype: Keep outputs in narrow work dtype for ``fp32``/``fp16``.
     :arg list1_stream_gemm_threshold_bytes: L2 cache threshold for streamed GEMM path.
+    :arg traversal_mode: Traversal strategy for List 1 setup: ``"boxtree"``
+        (default, backwards-compatible), ``"auto"``, ``"implicit_morton"``,
+        ``"dual_tree"``, or ``"explicit_csr"``.
     """
 
     enabled: bool = True
@@ -84,6 +92,9 @@ class PDEConformingConfig:
     precision_tol: float | None = None
     return_work_dtype: bool = False
     list1_stream_gemm_threshold_bytes: int = 16 * 1024 * 1024
+    traversal_mode: Literal[
+        "boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"
+    ] = "boxtree"
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -105,6 +116,14 @@ class PDEConformingConfig:
         if not isinstance(self.return_work_dtype, bool):
             raise TypeError(f"return_work_dtype must be a bool, got {type(self.return_work_dtype).__name__}")
         _validate_nonneg_int(self.list1_stream_gemm_threshold_bytes, "list1_stream_gemm_threshold_bytes")
+        if (
+            not isinstance(self.traversal_mode, str)
+            or self.traversal_mode not in _VALID_TRAVERSAL_MODES
+        ):
+            raise ValueError(
+                f"unknown traversal_mode={self.traversal_mode!r}; expected one of "
+                f"{sorted(_VALID_TRAVERSAL_MODES)}"
+            )
 
 
 def normalize_pde_conforming_config(
