@@ -2,46 +2,9 @@
 """Volume-integral List 1 bridge for :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
 
 Connects Volumential's precomputed symmetry-reduced
-:class:`~volumential.tables.table.NearFieldInteractionTable`
-tables (single-level scale-invariant tables or per-level / windowed RKE tables)
-to :class:`~volumential.dmk.solver.DMKBoxTreeSolver` via the portable transformed
+:class:`~volumential.tables.table.NearFieldInteractionTable` tables to
+:class:`~volumential.dmk.solver.DMKBoxTreeSolver` via the portable transformed
 Loopy canonical-orbit kernel in :mod:`volumential.tables.list1`.
-
-For a volume potential
-
-.. math::
-
-    u(\\mathbf{x}) = \\int_\\Omega G(\\mathbf{x} - \\mathbf{y}) f(\\mathbf{y})
-        \\, d\\mathbf{y},
-
-the DMK smooth multilevel pass evaluates
-
-.. math::
-
-    u_{\\mathrm{smooth}}(\\mathbf{x}_t)
-    = \\sum_{B_s \\notin \\mathrm{List1}(B_t)} \\sum_{s \\in B_s}
-        G(\\mathbf{x}_t - \\mathbf{y}_s) w_s f_s
-    + \\sum_{B_s \\in \\mathrm{List1}(B_t)} \\sum_{s \\in B_s}
-        W_{\\sigma_{\\max(\\ell_t, \\ell_s)}}(\\mathbf{x}_t - \\mathbf{y}_s)
-        w_s f_s.
-
-On every List 1 pair :math:`(B_t, B_s)`, :class:`VolumeDMKList1Evaluator`
-fuses the exact volume-quadrature table :math:`T^{(G)}` with the smooth
-subtraction :math:`-W_\\sigma` into canonical-orbit matrices
-
-.. math::
-
-    \\tilde{M}^{\\mathrm{DMK}}_{\\ell_s, c_0}[s, t]
-    = \\frac{T^{(G)}_{\\ell_s, c_0}[s, t]}{w_s}
-      - W_{\\sigma_{\\max(\\ell_t, \\ell_s)}}(\\mathbf{x}_t - \\mathbf{y}_s),
-
-and accumulates :math:`\\sum_s \\tilde{M}^{\\mathrm{DMK}}[s, t] (w_s f_s)`
-directly into ``out_pot_dev`` on the OpenCL device in a single transformed
-Loopy kernel launch (CPU or GPU).  Because Gauss-Legendre quadrature weights
-and isotropic smooth kernels :math:`W_\\sigma` share the full hyperoctahedral
-symmetry of :math:`T^{(G)}`, the fused correction preserves the exact
-canonical-orbit structure of Volumential's near-field tables while cancelling
-the discrete quadrature error of :math:`W_\\sigma` on List 1 identically.
 """
 
 from __future__ import annotations
@@ -78,8 +41,7 @@ from volumential.tables.table import (
 
 
 def _validate_table_kernel_match(
-    tables: list[NearFieldInteractionTable],
-    dmk_kernel: DMKKernel,
+    tables: list[NearFieldInteractionTable], dmk_kernel: DMKKernel
 ) -> None:
     """Verify every table in *tables* represents the same operator as *dmk_kernel*."""
     expected_family: str | None = None
@@ -87,25 +49,19 @@ def _validate_table_kernel_match(
     if isinstance(dmk_kernel, LaplaceDMKKernel):
         expected_family = "Laplace"
     elif isinstance(dmk_kernel, YukawaDMKKernel):
-        expected_family = "Yukawa"
-        expected_param = ("lam", float(dmk_kernel.lam))
+        expected_family, expected_param = "Yukawa", ("lam", float(dmk_kernel.lam))
     elif isinstance(dmk_kernel, HelmholtzDMKKernel):
-        expected_family = "Helmholtz"
-        expected_param = ("k", float(dmk_kernel.k))
+        expected_family, expected_param = "Helmholtz", ("k", float(dmk_kernel.k))
 
     for idx, tbl in enumerate(tables):
         tbl_dtype = np.dtype(getattr(tbl, "dtype", np.float64))
-        if dmk_kernel.is_complex and tbl_dtype.kind != "c":
+        if dmk_kernel.is_complex != (tbl_dtype.kind == "c"):
+            kind_str = "complex" if tbl_dtype.kind == "c" else "real"
+            want_str = "complex" if dmk_kernel.is_complex else "real"
             raise ValueError(
-                f"near_field_table[{idx}] has real dtype {tbl_dtype} for "
-                f"complex kernel {type(dmk_kernel).__name__}"
+                f"near_field_table[{idx}] has {kind_str} dtype {tbl_dtype} for "
+                f"{want_str} kernel {type(dmk_kernel).__name__}"
             )
-        if not dmk_kernel.is_complex and tbl_dtype.kind == "c":
-            raise ValueError(
-                f"near_field_table[{idx}] has complex dtype {tbl_dtype} for "
-                f"real kernel {type(dmk_kernel).__name__}"
-            )
-
         if expected_family is None:
             continue
 
@@ -120,7 +76,6 @@ def _validate_table_kernel_match(
                 f"near_field_table[{idx}] kernel family {tbl_family!r} does not "
                 f"match {type(dmk_kernel).__name__} (expected {expected_family!r})"
             )
-
         if expected_param is not None:
             pname, pval = expected_param
             if pname not in tbl_params:
@@ -141,45 +96,7 @@ class VolumeDMKList1Evaluator:
     :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
 
     Precomputes fused canonical-orbit matrices ``T^(G) / w - W_sigma`` for every
-    active source leaf level and uploads them once to the OpenCL device.  During
-    :meth:`~volumential.dmk.solver.DMKBoxTreeSolver.evaluate`, calling this object
-    executes a single transformed Loopy canonical-orbit pass (CPU or GPU) that
-    replaces the smooth DMK point sum on List 1 with the exact precomputed volume
-    integral.
-
-    Parameters
-    ----------
-    queue:
-        PyOpenCL command queue.
-    tree:
-        Device :class:`boxtree.Tree` whose leaf boxes coincide with the volume
-        quadrature cells.
-    trav:
-        :class:`boxtree.traversal.FMMTraversalInfo` for *tree*.
-    dmk_kernel:
-        Scalar isotropic :class:`~volumential.dmk.kernels.DMKKernel` (e.g.,
-        :class:`~volumential.dmk.kernels.LaplaceDMKKernel`,
-        :class:`~volumential.dmk.kernels.YukawaDMKKernel`, or
-        :class:`~volumential.dmk.kernels.HelmholtzDMKKernel`).
-    plan:
-        :class:`~volumential.dmk.splitting.DMKPlanSpec` matching the parent
-        :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
-    near_field_table:
-        Single built
-        :class:`~volumential.tables.table.NearFieldInteractionTable`
-        (scale-invariant Laplace, or uniform-level parameterized kernel) or
-        coarsest-first list of per-level tables.
-    quad_order:
-        Optional quadrature order per axis; inferred from *near_field_table*
-        when omitted.
-    potential_kind:
-        ``1`` (default) for standard volume potentials or ``2`` for exterior-
-        normalized potentials.
-    transform:
-        Loopy transform kind: ``"auto"`` (inherit solver's active transform),
-        ``"cpu"``, or ``"gpu"``.
-    case_encoding_bias:
-        Rounding bias matching Volumential's List 1 case encoder.
+    active source leaf level and uploads them once to the OpenCL device.
     """
 
     def __init__(
@@ -189,9 +106,7 @@ class VolumeDMKList1Evaluator:
         trav: Any,
         dmk_kernel: DMKKernel,
         plan: Any,
-        near_field_table: (
-            NearFieldInteractionTable | Sequence[NearFieldInteractionTable]
-        ),
+        near_field_table: NearFieldInteractionTable | Sequence[NearFieldInteractionTable],
         *,
         quad_order: int | None = None,
         potential_kind: int = 1,
@@ -201,34 +116,23 @@ class VolumeDMKList1Evaluator:
         if dmk_kernel.n_in != 1 or dmk_kernel.n_out != 1:
             raise ValueError(
                 "VolumeDMKList1Evaluator currently supports scalar isotropic DMK "
-                f"kernels (n_in=1, n_out=1); got n_in={dmk_kernel.n_in}, "
-                f"n_out={dmk_kernel.n_out}"
+                f"kernels (n_in=1, n_out=1); got n_in={dmk_kernel.n_in}, n_out={dmk_kernel.n_out}"
             )
         if not hasattr(dmk_kernel, "eval_smooth"):
-            raise TypeError(
-                f"{type(dmk_kernel).__name__} must implement eval_smooth(dx, sigma)"
-            )
+            raise TypeError(f"{type(dmk_kernel).__name__} must implement eval_smooth(dx, sigma)")
         if potential_kind not in (1, 2):
-            raise ValueError(
-                f"potential_kind must be 1 or 2, got {potential_kind!r}"
-            )
+            raise ValueError(f"potential_kind must be 1 or 2, got {potential_kind!r}")
         if transform not in ("auto", "cpu", "gpu"):
-            raise ValueError(
-                f"unknown transform={transform!r}; expected 'auto', 'cpu', or 'gpu'"
-            )
+            raise ValueError(f"unknown transform={transform!r}; expected 'auto', 'cpu', or 'gpu'")
 
         tables, tbl_dim, q_order, table0_extent = _validate_near_field_tables(
-            near_field_table,
-            quad_order=quad_order,
-            potential_kind=potential_kind,
+            near_field_table, quad_order=quad_order, potential_kind=potential_kind,
             caller="VolumeDMKList1Evaluator",
         )
         table0 = tables[0]
         dim = int(dmk_kernel.dim)
         if tbl_dim != dim:
-            raise ValueError(
-                f"near_field_table dim ({tbl_dim}) != dmk_kernel dim ({dim})"
-            )
+            raise ValueError(f"near_field_table dim ({tbl_dim}) != dmk_kernel dim ({dim})")
         _validate_table_kernel_match(tables, dmk_kernel)
 
         self.queue = queue
@@ -238,74 +142,47 @@ class VolumeDMKList1Evaluator:
         self.potential_kind = int(potential_kind)
         self.transform = transform
         self.dmk_kernel = dmk_kernel
-        self.eval_dtype = np.dtype(
-            np.complex128 if dmk_kernel.is_complex else np.float64
-        )
+        self.eval_dtype = np.dtype(np.complex128 if dmk_kernel.is_complex else np.float64)
 
-        # Unpack canonical orbits from the precomputed tables
         raw_orbit = _unpack_raw_orbit_matrices(tables, self.eval_dtype)
         canon_cases = raw_orbit.canon_cases
         assert canon_cases is not None
 
-        # Extract tree/traversal arrays on host once at setup
         root_extent = float(tree.root_extent)
         th = _extract_list1_tree_host(queue, tree, trav)
-        max_tree_lev = th["max_tree_lev"]
-        min_src_lev = th["min_src_lev"]
-        max_src_lev = th["max_src_lev"]
-
-        table_starting_level = int(
-            round(math.log2(root_extent / table0_extent))
-        )
+        max_tree_lev, min_src_lev, max_src_lev = th["max_tree_lev"], th["min_src_lev"], th["max_src_lev"]
+        table_starting_level = int(round(math.log2(root_extent / table0_extent)))
         sigma_levels = [
             _resolve_plan_sigma(plan, lev, root_extent * (0.5**lev))
             for lev in range(max_tree_lev + 1)
         ]
 
-        # Canonical reference source & target coordinates at table0_extent
-        y_s_ref = np.asarray(table0.q_points, dtype=np.float64)  # (n_q, dim)
-        case_target_pts_ref = np.asarray(
-            table0._get_case_target_points(), dtype=np.float64
-        )  # (dim, n_cases, n_q)
+        y_s_ref = np.asarray(table0.q_points, dtype=np.float64)
+        case_target_pts_ref = np.asarray(table0._get_case_target_points(), dtype=np.float64)
 
-        # Level offset Delta_ell = ell_t - ell_s for every canonical orbit
         n_orbits = int(len(canon_cases))
-        orbit_delta_lev = np.empty(n_orbits, dtype=np.int32)
+        orbit_delta_lev = np.zeros(n_orbits, dtype=np.int32)
         for o_idx, c0_raw in enumerate(canon_cases.tolist()):
             cvec = np.asarray(table0.interaction_case_vecs[int(c0_raw)], dtype=np.float64)
-            if int(np.max(np.abs(cvec))) == 0:
-                new_size = 1.0
-            else:
+            if int(np.max(np.abs(cvec))) > 0:
                 new_size = float(np.max(np.abs(cvec) - 2.0) / 2.0)
-            if abs(new_size - 0.5) < 1e-9:
-                orbit_delta_lev[o_idx] = 1
-            elif abs(new_size - 2.0) < 1e-9:
-                orbit_delta_lev[o_idx] = -1
-            else:
-                orbit_delta_lev[o_idx] = 0
+                if abs(new_size - 0.5) < 1e-9:
+                    orbit_delta_lev[o_idx] = 1
+                elif abs(new_size - 2.0) < 1e-9:
+                    orbit_delta_lev[o_idx] = -1
 
-        # Build fused DMK canonical matrices per active source leaf level
         n_active_levs = max_src_lev - min_src_lev + 1
-        fused_mats = np.empty(
-            (n_active_levs, n_orbits, self.n_q, self.n_q), dtype=self.eval_dtype
-        )
-        fused_mode_nmlz = np.empty(
-            (n_active_levs, self.n_q), dtype=self.eval_dtype
-        )
-        fused_ext_nmlz = np.zeros(
-            (n_active_levs, self.n_q), dtype=self.eval_dtype
-        )
+        fused_mats = np.empty((n_active_levs, n_orbits, self.n_q, self.n_q), dtype=self.eval_dtype)
+        fused_mode_nmlz = np.empty((n_active_levs, self.n_q), dtype=self.eval_dtype)
+        fused_ext_nmlz = np.zeros((n_active_levs, self.n_q), dtype=self.eval_dtype)
 
         is_laplace = isinstance(dmk_kernel, LaplaceDMKKernel)
-        # Exact tensor-product Gauss-Legendre weights on the unit box [-0.5, 0.5]^dim
-        # matching table0.q_points (indexing="ij"). NearFieldInteractionTable only
-        # populates mode_normalizers in 2D, so computing from leggauss works in 2D/3D.
-        _, gl_w = np.polynomial.legendre.leggauss(q_order)
-        w_1d_unit = 0.5 * gl_w
-        w_unit = np.prod(
-            np.stack(np.meshgrid(*([w_1d_unit] * dim), indexing="ij"), axis=0),
-            axis=0,
-        ).ravel().astype(np.float64)
+        w_1d_unit = 0.5 * np.polynomial.legendre.leggauss(q_order)[1]
+        w_unit = (
+            np.prod(np.stack(np.meshgrid(*([w_1d_unit] * dim), indexing="ij"), axis=0), axis=0)
+            .ravel()
+            .astype(np.float64)
+        )
         w_table0_ref = (table0_extent**dim) * w_unit
 
         for lev_idx, ell_s in enumerate(range(min_src_lev, max_src_lev + 1)):
@@ -317,87 +194,49 @@ class VolumeDMKList1Evaluator:
                 t_idx = ell_s - table_starting_level
                 if t_idx < 0 or t_idx >= len(tables):
                     raise ValueError(
-                        f"near_field_table covers levels "
-                        f"[{table_starting_level}, {table_starting_level + len(tables) - 1}], "
-                        f"missing active leaf level {ell_s}"
+                        f"near_field_table covers levels [{table_starting_level}, "
+                        f"{table_starting_level + len(tables) - 1}], missing active leaf level {ell_s}"
                     )
                 if abs(float(tables[t_idx].source_box_extent) - b_s) > 1e-12 * b_s:
                     raise ValueError(
-                        f"near_field_table[{t_idx}] extent "
-                        f"{tables[t_idx].source_box_extent} != box extent {b_s}"
+                        f"near_field_table[{t_idx}] extent {tables[t_idx].source_box_extent} != box extent {b_s}"
                     )
-                t_g = raw_orbit.canonical_matrices[t_idx].astype(
-                    self.eval_dtype, copy=True
-                )
-                ext_s = raw_orbit.exterior_mode_nmlz[t_idx].astype(
-                    self.eval_dtype, copy=True
-                )
+                t_g = raw_orbit.canonical_matrices[t_idx].astype(self.eval_dtype, copy=True)
+                ext_s = raw_orbit.exterior_mode_nmlz[t_idx].astype(self.eval_dtype, copy=True)
+            elif is_laplace:
+                t_g = raw_orbit.canonical_matrices[0].astype(self.eval_dtype, copy=True) * (ratio**2)
+                if dim == 2 and ratio != 1.0:
+                    t_g = t_g + ((-0.5 / math.pi) * (ratio**2) * math.log(ratio)) * w_table0_ref[None, :, None]
+                ext_s = raw_orbit.exterior_mode_nmlz[0].astype(self.eval_dtype, copy=True) * (ratio**2)
             else:
-                if is_laplace:
-                    t_g = raw_orbit.canonical_matrices[0].astype(
-                        self.eval_dtype, copy=True
-                    ) * (ratio**2)
-                    if dim == 2 and ratio != 1.0:
-                        disp = (-0.5 / math.pi) * (ratio**2) * math.log(ratio)
-                        t_g = t_g + disp * w_table0_ref[None, :, None]
-                    ext_s = raw_orbit.exterior_mode_nmlz[0].astype(
-                        self.eval_dtype, copy=True
-                    ) * (ratio**2)
-                else:
-                    if abs(ratio - 1.0) > 1e-12:
-                        raise ValueError(
-                            f"Single near_field_table for {type(dmk_kernel).__name__} "
-                            f"was built at source_box_extent={table0_extent}, which "
-                            f"does not match active leaf extent {b_s} (level {ell_s}). "
-                            "Pass a per-level list of tables covering all leaf levels."
-                        )
-                    t_g = raw_orbit.canonical_matrices[0].astype(
-                        self.eval_dtype, copy=True
+                if abs(ratio - 1.0) > 1e-12:
+                    raise ValueError(
+                        f"Single near_field_table for {type(dmk_kernel).__name__} was built at "
+                        f"source_box_extent={table0_extent}, which does not match active leaf extent "
+                        f"{b_s} (level {ell_s}). Pass a per-level list of tables covering all leaf levels."
                     )
-                    ext_s = raw_orbit.exterior_mode_nmlz[0].astype(
-                        self.eval_dtype, copy=True
-                    )
+                t_g = raw_orbit.canonical_matrices[0].astype(self.eval_dtype, copy=True)
+                ext_s = raw_orbit.exterior_mode_nmlz[0].astype(self.eval_dtype, copy=True)
 
             fused_mode_nmlz[lev_idx] = w_s.astype(self.eval_dtype)
             if self.potential_kind == 2:
                 fused_ext_nmlz[lev_idx] = ext_s / w_s
 
             for o_idx, c0_raw in enumerate(canon_cases.tolist()):
-                c0 = int(c0_raw)
-                # (n_q, dim) target nodes for canonical case c0 at table0_extent
-                x_t_ref = case_target_pts_ref[:, c0, :].T
-                # Displacements (dim, s, t) scaled to level ell_s
-                dx_st = (
-                    ratio * (x_t_ref[None, :, :] - y_s_ref[:, None, :])
-                ).transpose(2, 0, 1)
-                ell_max = min(
-                    ell_s + max(int(orbit_delta_lev[o_idx]), 0), max_tree_lev
-                )
-                sigma = sigma_levels[ell_max]
+                x_t_ref = case_target_pts_ref[:, int(c0_raw), :].T
+                dx_st = (ratio * (x_t_ref[None, :, :] - y_s_ref[:, None, :])).transpose(2, 0, 1)
+                sigma = sigma_levels[min(ell_s + max(int(orbit_delta_lev[o_idx]), 0), max_tree_lev)]
                 w_smooth = np.asarray(
-                    dmk_kernel.eval_smooth(
-                        np.ascontiguousarray(dx_st.reshape(dim, -1)), sigma
-                    ),
+                    dmk_kernel.eval_smooth(np.ascontiguousarray(dx_st.reshape(dim, -1)), sigma),
                     dtype=self.eval_dtype,
                 ).reshape(self.n_q, self.n_q)
                 fused_mats[lev_idx, o_idx] = t_g[o_idx] / w_s[:, None] - w_smooth
 
-        self.orbit_data, self.orbit_dev, self.list1_plan = (
-            _finalize_fused_list1_orbit_plan(
-                queue,
-                tree,
-                raw_orbit,
-                th,
-                fused_mats=fused_mats,
-                fused_mode_nmlz=fused_mode_nmlz,
-                fused_ext_nmlz=fused_ext_nmlz,
-                n_q=self.n_q,
-                dim=dim,
-                root_extent=root_extent,
-                potential_kind=self.potential_kind,
-                case_encoding_bias=case_encoding_bias,
-                caller="VolumeDMKList1Evaluator",
-            )
+        self.orbit_data, self.orbit_dev, self.list1_plan = _finalize_fused_list1_orbit_plan(
+            queue, tree, raw_orbit, th,
+            fused_mats=fused_mats, fused_mode_nmlz=fused_mode_nmlz, fused_ext_nmlz=fused_ext_nmlz,
+            n_q=self.n_q, dim=dim, root_extent=root_extent, potential_kind=self.potential_kind,
+            case_encoding_bias=case_encoding_bias, caller="VolumeDMKList1Evaluator",
         )
 
     def __call__(
@@ -409,24 +248,12 @@ class VolumeDMKList1Evaluator:
     ) -> cl.Event:
         """Accumulate the fused List 1 volume correction into *out_pot_dev* on device."""
         active_tf = getattr(solver, "_active_transform", None)
-        tf = (
-            self.transform
-            if self.transform != "auto"
-            else (solver.transform if active_tf is None else active_tf)
-        )
+        tf = self.transform if self.transform != "auto" else (solver.transform if active_tf is None else active_tf)
         n_pts = int(solver.n_pts)
-        q_1d = weighted_charges_dev.reshape(n_pts)
-        out_1d = out_pot_dev.reshape(n_pts)
         _, evt = execute_list1_loopy(
-            wrangler=self,
-            queue=queue,
-            orbit_data=self.orbit_data,
-            orbit_dev=self.orbit_dev,
-            plan=self.list1_plan,
-            mode_coefs=q_1d,
-            out_pot=out_1d,
-            transform=tf,
-            accumulate=True,
+            wrangler=self, queue=queue, orbit_data=self.orbit_data, orbit_dev=self.orbit_dev,
+            plan=self.list1_plan, mode_coefs=weighted_charges_dev.reshape(n_pts),
+            out_pot=out_pot_dev.reshape(n_pts), transform=tf, accumulate=True,
         )
         if evt not in out_pot_dev.events:
             out_pot_dev.add_event(evt)
@@ -438,9 +265,7 @@ def make_volume_dmk_solver(
     tree: Any,
     trav: Any,
     dmk_kernel: DMKKernel,
-    near_field_table: (
-        NearFieldInteractionTable | Sequence[NearFieldInteractionTable]
-    ),
+    near_field_table: NearFieldInteractionTable | Sequence[NearFieldInteractionTable],
     *,
     eps: float = 1e-9,
     plan: DMKPlanSpec | None = None,
@@ -451,84 +276,17 @@ def make_volume_dmk_solver(
     case_encoding_bias: float = 1e-4,
     max_workspace_bytes: int | None = None,
 ) -> DMKBoxTreeSolver:
-    """Build a volume-integral :class:`~volumential.dmk.solver.DMKBoxTreeSolver`
-    wired to *near_field_table*.
-
-    Selects multilevel DMK parameters via
-    :func:`~volumential.dmk.splitting.select_dmk_parameters` when *plan* is not
-    supplied, attaches a :class:`VolumeDMKList1Evaluator`, and returns a
-    ready-to-evaluate :class:`~volumential.dmk.solver.DMKBoxTreeSolver`.
-
-    Parameters
-    ----------
-    queue:
-        PyOpenCL command queue.
-    tree:
-        Device :class:`boxtree.Tree` built from the volume mesh.
-    trav:
-        :class:`boxtree.traversal.FMMTraversalInfo` for *tree*.
-    dmk_kernel:
-        Scalar isotropic :class:`~volumential.dmk.kernels.DMKKernel`.
-    near_field_table:
-        Single built
-        :class:`~volumential.tables.table.NearFieldInteractionTable`
-        or coarsest-first list of per-level tables.
-    eps:
-        Target DMK tolerance used when *plan* is ``None``.
-    plan:
-        Optional pre-selected :class:`~volumential.dmk.splitting.DMKPlanSpec`.
-    quad_order:
-        Optional quadrature order per axis; inferred from *near_field_table*.
-    potential_kind:
-        ``1`` (default) for standard volume potentials or ``2`` for exterior-
-        normalized potentials.
-    transform:
-        Loopy transform kind (``"auto"``, ``"cpu"``, or ``"gpu"``).
-    dtype:
-        Base real precision (``np.float64`` or ``np.float32``).
-    case_encoding_bias:
-        Rounding bias for Volumential's List 1 case encoder.
-    max_workspace_bytes:
-        Soft cap (bytes, default 256 MiB) for temporary leaf-streaming chunks
-        and plane-wave slab/chunk buffers on device.
-
-    Returns
-    -------
-    DMKBoxTreeSolver
-        Configured volume-potential DMK solver.
-    """
+    """Build a volume-integral :class:`~volumential.dmk.solver.DMKBoxTreeSolver` wired to *near_field_table*."""
     tables = _normalize_table_list(near_field_table)
     q_order = int(tables[0].quad_order) if quad_order is None else int(quad_order)
     if plan is None:
         max_lev = int(np.max(tree.box_levels.get(queue)))
-        plan = select_dmk_parameters(
-            dmk_kernel.dim,
-            dmk_kernel,
-            float(tree.root_extent),
-            max_lev,
-            eps=eps,
-        )
+        plan = select_dmk_parameters(dmk_kernel.dim, dmk_kernel, float(tree.root_extent), max_lev, eps=eps)
     local_eval = VolumeDMKList1Evaluator(
-        queue,
-        tree,
-        trav,
-        dmk_kernel,
-        plan,
-        tables,
-        quad_order=q_order,
-        potential_kind=potential_kind,
-        transform="auto",
-        case_encoding_bias=case_encoding_bias,
+        queue, tree, trav, dmk_kernel, plan, tables, quad_order=q_order,
+        potential_kind=potential_kind, transform="auto", case_encoding_bias=case_encoding_bias,
     )
     return DMKBoxTreeSolver(
-        queue,
-        tree,
-        dmk_kernel,
-        plan,
-        trav=trav,
-        q_order=q_order,
-        dtype=dtype,
-        transform=transform,
-        local_evaluator=local_eval,
-        max_workspace_bytes=max_workspace_bytes,
+        queue, tree, dmk_kernel, plan, trav=trav, q_order=q_order, dtype=dtype,
+        transform=transform, local_evaluator=local_eval, max_workspace_bytes=max_workspace_bytes,
     )
