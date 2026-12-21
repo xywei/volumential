@@ -183,10 +183,41 @@ move.
 
 | Job | What it does |
 | --- | --- |
-| Testing (macOS) | the suite on macOS; installs `pyopencl` with `--no-binary pyopencl`, because PyPI's macOS wheel links Apple's OpenCL framework, which cannot load PoCL, while a build from the sdist links the conda environment's ICD loader, as conda-forge's own does |
+| Testing (macOS) | the suite on macOS, serially and without coverage (with it, the suite took 81 of the job's 90 minutes); installs `pyopencl` with `--no-binary pyopencl`, because PyPI's macOS wheel links Apple's OpenCL framework, which cannot load PoCL, while a build from the sdist links the conda environment's ICD loader, as conda-forge's own does; gives PoCL's worker threads the 8 MiB stack they get on Linux (below) |
 | Full Accuracy Tests | scheduled or manual only — collects **and** runs the `full_accuracy` marker on the PoCL CPU, and fails if any of it skips |
 | Testing (Linux, dependency heads) | scheduled or manual only — moves the Git pins, `pyfmmlib`'s included, to the heads of their repositories and runs the `Testing (Linux)` suite there, in the same three shards |
 | Examples | the maintained examples at full settings, with a cached Laplace 3D table |
+
+PoCL's CPU driver runs each work-group on a worker thread that it starts with
+default attributes. macOS gives such a thread a 512 KiB stack, whatever
+`ulimit -s` says; Linux gives it 8 MiB. A work-group function keeps one copy
+of each private array per work-item on that stack. sumpy uses its own loopy
+FFT, because PoCL 7 miscompiles VkFFT, and that FFT keeps two complex arrays
+of the transform length per work-item, with 32 work-items to a group. At
+length 1323, in the 3D far field at order 16, that is 1.3 MiB. From
+2026-12-13, when the far field went back to sumpy's translations, to
+2026-12-21, `Testing (macOS)` died on every run that reached those tests. The
+worker ran past the end of its stack, and the process died with
+`Fatal Python error: Bus error` (now and then a segmentation fault, an
+illegal instruction or an abort, from what the overrun wrote before it
+reached the guard page). faulthandler printed only the main thread, labelled
+`Thread` rather than `Current thread`, because the thread that crashed runs no
+Python. So the job builds `.github/scripts/macos_thread_stack.c`, a
+`pthread_create` interposer that gives threads started with default
+attributes 8 MiB, and starts the test run's Python with it in
+`DYLD_INSERT_LIBRARIES`. The variable goes to Python alone, which ci-support
+starts through a `PY_EXE` wrapper, and the library removes it from Python's
+environment when it loads. On the runner, dyld honours the variable in
+Apple's own tools too, and stops them, as arm64e processes, when they cannot
+load an arm64 library. Before the tests,
+`.github/scripts/check_pocl_worker_stack.py` runs a kernel whose work-group
+keeps 1 MiB of private data across a barrier, which PoCL holds on the
+worker's stack. It runs once without the interposer, as a control that
+crashes while the interposer is needed and posts a notice once it is not,
+and once with it, in the Python the tests run in; the job fails if that run
+does. When the test run fails, a last step prints the crashed thread from
+the macOS crash reports written since the tests started, the control's left
+out, and uploads the same reports.
 
 The full-accuracy job runs on a GitHub-hosted CPU runner, on the PoCL CPU that
 `PYOPENCL_CTX=portable:0` selects: the marked tests build their context from
