@@ -270,7 +270,7 @@ class FPNDSumpyExpansionWrangler(
         translation_classes_data=None,
         preprocessed_mpole_dtype=None,
         list4_upsampling=None,
-        list4_precompute=False,
+        list4_precompute="auto",
         pde_conforming="auto",
         m2l_max_work_bytes=None,
     ):
@@ -318,23 +318,32 @@ class FPNDSumpyExpansionWrangler(
         )
 
         self._init_list4_upsampling(list4_upsampling, self.tree.dimensions)
-        if list4_precompute:
-            from sumpy.kernel import LaplaceKernel
+        from sumpy.kernel import LaplaceKernel
 
-            kernels = self.tree_indep.expansion_source_kernels
-            if (
-                self.tree.dimensions != 3
-                or self.dtype != np.float64
-                or self.list4_upsampled_q_order <= self.quad_order
-                or kernels is None
-                or len(kernels) != 1
-                or type(kernels[0]) is not LaplaceKernel
-                or self.source_extra_kwargs
-            ):
+        kernels = self.tree_indep.expansion_source_kernels
+        can_precompute = (
+            self.tree.dimensions == 3
+            and self.dtype == np.float64
+            and self.list4_upsampled_q_order > self.quad_order
+            and kernels is not None
+            and len(kernels) == 1
+            and type(kernels[0]) is LaplaceKernel
+            and not self.source_extra_kwargs
+        )
+        if list4_precompute in (None, "auto"):
+            self.list4_precompute = can_precompute
+        elif isinstance(list4_precompute, bool):
+            if list4_precompute and not can_precompute:
                 raise ValueError(
                     "list4_precompute needs an upsampled scalar binary64 3D "
                     "Laplace source"
                 )
+            self.list4_precompute = list4_precompute
+        else:
+            raise ValueError(
+                "list4_precompute must be a bool, None, or 'auto', "
+                f"not {list4_precompute!r}"
+            )
 
         self._init_nearfield_and_list4(
             near_field_table=near_field_table,
@@ -1071,7 +1080,10 @@ class FPNDSumpyExpansionWrangler(
             )
 
         upsampled = self._get_list4_upsampled_sources(
-            lists, lambda ary: ary.get(self.queue), gather_coordinates
+            lists,
+            lambda ary: ary.get(self.queue),
+            gather_coordinates,
+            compute_fine_sources=not self.list4_precompute,
         )
         if upsampled is None:
             local_exps = SumpyExpansionWrangler.form_locals(

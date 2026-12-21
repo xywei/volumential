@@ -208,7 +208,7 @@ target, with `-1` retaining every source. Pass a NumPy integer vector in
 user order, or a device integer vector in tree order. This also supports
 permuted and partially overlapping populations with different counts.
 The direct sum uses the supplied target positions without interpolation.
-On a graded tree in 2-D the far field forms the
+On a graded tree the far field forms the
 List 4 locals from upsampled sources by default
 ({ref}`graded-tree-list4`), so there it matches this point sum to the FMM's
 accuracy only with `list4_upsampling=1` on the wrangler. It is

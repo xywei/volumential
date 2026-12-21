@@ -143,6 +143,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "volumential.fmm.list4",
         "build_list4_upsampled_sources",
     ),
+    "clear_list4_canonical_cache": (
+        "volumential.fmm.list4",
+        "clear_list4_canonical_cache",
+    ),
     "default_list4_upsampling": (
         "volumential.fmm.list4",
         "default_list4_upsampling",

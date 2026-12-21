@@ -53,11 +53,12 @@ def test_upsampled_q_order(q_order, factor, expected):
 
 
 def test_normalize_list4_upsampling():
-    # on by default below 3D, where it is cheap; opt-in in 3D
+    # on by default in all dimensions (1D, 2D, and 3D via B_3 precomputed P2L)
     assert normalize_list4_upsampling(None, 1) == LIST4_UPSAMPLING
     assert normalize_list4_upsampling(None, 2) == LIST4_UPSAMPLING
-    assert normalize_list4_upsampling(None, 3) == 1.0
+    assert normalize_list4_upsampling(None, 3) == LIST4_UPSAMPLING
     assert normalize_list4_upsampling(1, 2) == 1.0
+    assert normalize_list4_upsampling(1, 3) == 1.0
     assert normalize_list4_upsampling(np.float32(2.5), 3) == 2.5
     for bad in (True, "1.5", [1.5]):
         with pytest.raises(TypeError):
@@ -456,8 +457,9 @@ LIST4_CASES = [
 
 
 def _upsampled_kwargs(dim):
-    # The upsampling is on by default in 2D only; 3D asks for it.
-    return {} if dim < 3 else {"list4_upsampling": LIST4_UPSAMPLING}
+    # Upsampling is on by default in both 2D and 3D.
+    _ = dim
+    return {}
 
 
 def _check_list4_far_field(dim, q_order, bounds, *, far_field, make_wrangler,
@@ -478,8 +480,6 @@ def _check_list4_far_field(dim, q_order, bounds, *, far_field, make_wrangler,
     assert wrangler.list4_upsampled_q_order == list4_upsampled_q_order(
         q_order, LIST4_UPSAMPLING
     )
-    if dim == 3:
-        assert make_wrangler().list4_upsampling == 1
 
     plain = far_field(make_wrangler(list4_upsampling=1))
     plain_error = np.max(np.abs(plain - exact)) / scale
@@ -578,17 +578,22 @@ def test_geometry_maps_reuse_the_rule_with_new_strengths(
     queue, _, _, tree, trav, make_wrangler = _sumpy_list4_setup(
         fp64_queue.context, 3, 2, order, domain=(0.31, 3.06)
     )
-    direct = make_wrangler(list4_upsampling=1.5)
-    cached = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
+    direct = make_wrangler(list4_upsampling=1.5, list4_precompute=False)
+    cached = make_wrangler()
+    assert cached.list4_upsampling == LIST4_UPSAMPLING
+    assert cached.list4_precompute is True
 
-    calls = []
-    original = list4._unit_columns
+    unit_calls = []
+    original_unit = list4._unit_columns
 
     def count_columns(wrangler, level, nodes, center, **kwargs):
-        calls.append(nodes.shape[1])
-        return original(wrangler, level, nodes, center, **kwargs)
+        unit_calls.append(nodes.shape[1])
+        return original_unit(wrangler, level, nodes, center, **kwargs)
 
     monkeypatch.setattr(list4, "_unit_columns", count_columns)
+
+    list4.clear_list4_canonical_cache()
+    info_before = list4._b3_canonical_laplace3d_bank.cache_info()
 
     rng = np.random.default_rng(387)
     previous = None
@@ -607,21 +612,28 @@ def test_geometry_maps_reuse_the_rule_with_new_strengths(
             *args, obj_array_1d([cl.array.to_device(queue, padded)[1::2]])
         )
         np.testing.assert_allclose(
-            actual.get(), expected.get(), rtol=2e-12, atol=2e-12
+            actual.get(), expected.get(), rtol=1e-13, atol=1e-13
         )
         if previous is not None:
             assert previous is cached._list4_geometry_cache
         previous = cached._list4_geometry_cache
-        assert sum(calls) == 19 * 3**3  # 19 canonical maps, 27 fine nodes each
+        # B_3 analytical recurrence never needs sumpy's OpenCL P2L kernel.
+        assert unit_calls == []
 
-    # A second wrangler shares the context and traversal with a fresh matrix bank.
-    before = list(calls)
-    fresh = make_wrangler(list4_upsampling=1.5, list4_precompute=True)
+    info_after_first = list4._b3_canonical_laplace3d_bank.cache_info()
+    assert info_after_first.misses == info_before.misses + 1
+
+    # A second wrangler reuses the cached dimensionless B_3 canonical bank with
+    # zero extra misses and exact parity.
+    fresh = make_wrangler()
     fresh_actual, _ = fresh.form_locals(*args, obj_array_1d([strength]))
     np.testing.assert_allclose(
-        fresh_actual.get(), expected.get(), rtol=2e-12, atol=2e-12
+        fresh_actual.get(), expected.get(), rtol=1e-13, atol=1e-13
     )
-    assert calls == before + before
+    info_after_fresh = list4._b3_canonical_laplace3d_bank.cache_info()
+    assert info_after_fresh.misses == info_after_first.misses
+    assert info_after_fresh.hits > info_after_first.hits
+    assert unit_calls == []
 
     if order == 2:
         # Exercise the physical-coordinate fallback with a fresh unscaled tree_indep.
@@ -651,6 +663,7 @@ def test_geometry_maps_reuse_the_rule_with_new_strengths(
             fmm_level_to_order=lambda k, ka, t, lev: order,
             quad_order=2,
             list4_upsampling=1.5,
+            list4_precompute=False,
         )
         cached_unscaled = FPNDExpansionWrangler(
             tree_indep=ti_unscaled,
@@ -670,7 +683,126 @@ def test_geometry_maps_reuse_the_rule_with_new_strengths(
             *args, obj_array_1d([strength])
         )
         np.testing.assert_allclose(
-            fallback_actual.get(), expected_unscaled.get(), rtol=2e-12, atol=2e-12
+            fallback_actual.get(), expected_unscaled.get(), rtol=1e-13, atol=1e-13
+        )
+        assert len(unit_calls) > 0
+
+
+def test_b3_list4_full_taylor_arbitrary_offsets_and_helmholtz_auto(fp64_queue):
+    """Verify full VolumeTaylor, arbitrary non-2:1 offsets, and 3D Helmholtz auto."""
+    from sumpy.expansion import DefaultExpansionFactory
+    from sumpy.expansion.local import VolumeTaylorLocalExpansion
+    from sumpy.kernel import HelmholtzKernel, LaplaceKernel
+
+    from volumential.fmm import (
+        FPNDExpansionWrangler,
+        FPNDTreeIndependentDataForWrangler,
+        list4,
+    )
+
+    ctx, queue = fp64_queue.context, fp64_queue
+    q_order, order = 3, 5
+    _, _, tree, trav = _split_twice_geometry(ctx, queue, 3, q_order, domain=(-0.3, 1.1))
+    args = (
+        trav.level_start_target_or_target_parent_box_nrs,
+        trav.target_or_target_parent_boxes,
+        trav.from_sep_bigger_starts,
+        trav.from_sep_bigger_lists,
+    )
+    rng = np.random.default_rng(77)
+    strength = cl.array.to_device(queue, rng.standard_normal(tree.nsources))
+
+    # 1) Full VolumeTaylorLocalExpansion (non-PDE-conforming) exact parity
+    knl_lap = LaplaceKernel(3)
+    ef = DefaultExpansionFactory()
+    ti_full = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(ef.get_multipole_expansion_class(knl_lap), knl_lap),
+        partial(VolumeTaylorLocalExpansion, knl_lap),
+        [knl_lap],
+        exclude_self=True,
+    )
+    wr_dir = FPNDExpansionWrangler(
+        tree_indep=ti_full, queue=queue, traversal=trav,
+        near_field_table=[_fake_table(q_order)], dtype=np.float64,
+        fmm_level_to_order=lambda k, ka, t, lev: order, quad_order=q_order,
+        list4_upsampling=1.5, list4_precompute=False,
+    )
+    wr_b3 = FPNDExpansionWrangler(
+        tree_indep=ti_full, queue=queue, traversal=trav,
+        near_field_table=[_fake_table(q_order)], dtype=np.float64,
+        fmm_level_to_order=lambda k, ka, t, lev: order, quad_order=q_order,
+    )
+    assert wr_b3.list4_precompute is True
+    ref_full, _ = wr_dir.form_locals(*args, obj_array_1d([strength]))
+    got_full, _ = wr_b3.form_locals(*args, obj_array_1d([strength]))
+    np.testing.assert_allclose(got_full.get(), ref_full.get(), rtol=1e-13, atol=1e-13)
+
+    # 2) Arbitrary non-2:1 positive-octant displacements match sumpy P2L
+    expn = ti_full.local_expansion(order)
+    cids = tuple(tuple(int(v) for v in mi) for mi in expn.get_coefficient_identifiers())
+    fine_q = list4_upsampled_q_order(q_order, LIST4_UPSAMPLING)
+    arb_xyz = np.array([[0.375, 1.125, 1.625], [2.25, 0.125, 0.875]], dtype=np.float64)
+    unit_maps = list4._eval_laplace3d_unit_maps_arbitrary(
+        arb_xyz, cids, q_order, fine_q, order
+    )
+    fine_ref, dense_mat = list4_upsampling_matrix(q_order, fine_q, 3)
+    fine_ref = 0.5 * fine_ref
+    nfine = fine_q**3
+    nodes = np.tile(fine_ref, (1, len(arb_xyz)))
+    tgts = np.repeat(arb_xyz.T, nfine, axis=1)
+    raw_ref = list4._unit_columns(wr_dir, 0, nodes, tgts, rscale=1.0)
+    ref_maps = list4._compose_columns(raw_ref, len(arb_xyz), nfine, len(expn), dense_mat)
+    np.testing.assert_allclose(unit_maps, ref_maps, rtol=1e-13, atol=1e-13)
+
+    # 3) 3D Helmholtz with default list4_upsampling=None & list4_precompute="auto"
+    knl_h = HelmholtzKernel(3)
+    ti_h = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(ef.get_multipole_expansion_class(knl_h), knl_h),
+        partial(ef.get_local_expansion_class(knl_h), knl_h),
+        [knl_h],
+        exclude_self=True,
+    )
+    wr_h_auto = FPNDExpansionWrangler(
+        tree_indep=ti_h, queue=queue, traversal=trav,
+        near_field_table=[_fake_table(q_order)], dtype=np.complex128,
+        fmm_level_to_order=lambda k, ka, t, lev: 4, quad_order=q_order,
+        kernel_extra_kwargs={"k": 1.5},
+    )
+    assert wr_h_auto.list4_upsampling == LIST4_UPSAMPLING
+    assert wr_h_auto.list4_precompute is False
+    wr_h_exp = FPNDExpansionWrangler(
+        tree_indep=ti_h, queue=queue, traversal=trav,
+        near_field_table=[_fake_table(q_order)], dtype=np.complex128,
+        fmm_level_to_order=lambda k, ka, t, lev: 4, quad_order=q_order,
+        kernel_extra_kwargs={"k": 1.5}, list4_upsampling=1.5, list4_precompute=False,
+    )
+    w_c = cl.array.to_device(
+        queue,
+        (rng.standard_normal(tree.nsources) + 1j * rng.standard_normal(tree.nsources)).astype(
+            np.complex128
+        ),
+    )
+    h_auto, _ = wr_h_auto.form_locals(*args, obj_array_1d([w_c]))
+    h_exp, _ = wr_h_exp.form_locals(*args, obj_array_1d([w_c]))
+    np.testing.assert_allclose(h_auto.get(), h_exp.get(), rtol=1e-13, atol=1e-13)
+
+    # Explicit list4_precompute=True on Helmholtz must still raise ValueError,
+    # and invalid list4_precompute string must raise ValueError.
+    with pytest.raises(ValueError, match="list4_precompute"):
+        FPNDExpansionWrangler(
+            tree_indep=ti_h, queue=queue, traversal=trav,
+            near_field_table=[_fake_table(q_order)], dtype=np.complex128,
+            fmm_level_to_order=lambda k, ka, t, lev: 4, quad_order=q_order,
+            kernel_extra_kwargs={"k": 1.5}, list4_precompute=True,
+        )
+    with pytest.raises(ValueError, match="list4_precompute"):
+        FPNDExpansionWrangler(
+            tree_indep=ti_full, queue=queue, traversal=trav,
+            near_field_table=[_fake_table(q_order)], dtype=np.float64,
+            fmm_level_to_order=lambda k, ka, t, lev: order, quad_order=q_order,
+            list4_precompute="bogus",
         )
 
 
