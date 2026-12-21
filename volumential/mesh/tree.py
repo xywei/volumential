@@ -99,11 +99,8 @@ def _box_keys_from_geometry(tob) -> list[tuple[int, tuple[int, ...]]]:
 
 
 def _leaf_keys_from_tob(tob) -> set[tuple[int, tuple[int, ...]]]:
-    geo = _geometry_grid_indices(tob)
-    return {
-        (int(geo.levels[i]), tuple(int(v) for v in geo.grid_indices[i]))
-        for i in _leaf_boxes_numpy(tob)
-    }
+    keys = _box_keys_from_geometry(tob)
+    return {keys[int(i)] for i in _leaf_boxes_numpy(tob)}
 
 
 def _compute_box_flags(box_child_ids):
@@ -121,34 +118,20 @@ def _compute_box_flags(box_child_ids):
 
 
 def _make_tree_of_boxes(
-    template_tob,
-    *,
-    box_centers,
-    box_parent_ids,
-    box_child_ids,
-    box_levels,
-    level_start_box_nrs,
+    template_tob, *, box_centers, box_parent_ids, box_child_ids, box_levels, level_start_box_nrs
 ):
     """Build a :class:`boxtree.tree.TreeOfBoxes` inheriting metadata from *template_tob*."""
     from boxtree.tree import TreeOfBoxes
 
     return TreeOfBoxes(
-        box_centers=box_centers,
-        root_extent=template_tob.root_extent,
-        box_parent_ids=box_parent_ids,
-        box_child_ids=box_child_ids,
-        box_levels=box_levels,
-        box_flags=np.asarray(
-            _compute_box_flags(box_child_ids), dtype=box_flags_enum.dtype
-        ),
-        level_start_box_nrs=level_start_box_nrs,
-        box_id_dtype=template_tob.box_id_dtype,
-        box_level_dtype=template_tob.box_level_dtype,
-        coord_dtype=template_tob.coord_dtype,
+        box_centers=box_centers, root_extent=template_tob.root_extent,
+        box_parent_ids=box_parent_ids, box_child_ids=box_child_ids, box_levels=box_levels,
+        box_flags=np.asarray(_compute_box_flags(box_child_ids), dtype=box_flags_enum.dtype),
+        level_start_box_nrs=level_start_box_nrs, box_id_dtype=template_tob.box_id_dtype,
+        box_level_dtype=template_tob.box_level_dtype, coord_dtype=template_tob.coord_dtype,
         sources_have_extent=template_tob.sources_have_extent,
         targets_have_extent=template_tob.targets_have_extent,
-        extent_norm=template_tob.extent_norm,
-        stick_out_factor=template_tob.stick_out_factor,
+        extent_norm=template_tob.extent_norm, stick_out_factor=template_tob.stick_out_factor,
         _is_pruned=template_tob._is_pruned,
     )
 
@@ -265,43 +248,38 @@ def _enforce_level_restriction(tob, *, _already_rebuilt: bool = False):
     worklist: deque[tuple[int, tuple[int, ...]]] = deque()
     required_level_by_cell: dict[tuple[int, tuple[int, ...]], int] = {}
 
-    def add_requirement(cell_level: int, cell_index, min_level: int) -> None:
-        if min_level <= 0 or not _in_bounds_grid_index(cell_level, cell_index):
+    def _enqueue_neighbors(lv: int, idx: tuple[int, ...]) -> None:
+        if lv <= 1:
             return
-        key = (int(cell_level), tuple(int(v) for v in cell_index))
-        old = required_level_by_cell.get(key)
-        if old is None or min_level > old:
-            required_level_by_cell[key] = int(min_level)
-            worklist.append(key)
+        for offset in neighbor_offsets:
+            nbr = tuple(idx[ax] + offset[ax] for ax in range(dim))
+            if not _in_bounds_grid_index(lv, nbr):
+                continue
+            key = (lv, nbr)
+            old = required_level_by_cell.get(key)
+            if old is None or lv - 1 > old:
+                required_level_by_cell[key] = lv - 1
+                worklist.append(key)
 
     for leaf_level, leaf_index in leaf_keys:
-        if leaf_level > 1:
-            for offset in neighbor_offsets:
-                add_requirement(
-                    leaf_level,
-                    tuple(leaf_index[ax] + offset[ax] for ax in range(dim)),
-                    leaf_level - 1,
-                )
+        _enqueue_neighbors(leaf_level, leaf_index)
 
     while worklist:
         cell_level, cell_index = worklist.popleft()
         required_level = required_level_by_cell[(cell_level, cell_index)]
         covering_leaf = _covering_leaf_key(leaf_keys, cell_level, cell_index)
-        if covering_leaf is None:
+        if covering_leaf is None or covering_leaf[0] >= required_level:
             continue
 
         leaf_level, leaf_index = covering_leaf
-        if leaf_level >= required_level:
-            continue
-
         child_level = leaf_level + 1
         leaf_keys.remove(covering_leaf)
         leaf_index_arr = np.asarray(leaf_index, dtype=np.int64)
-        new_children = []
-        for child_bits in child_slot_bits:
-            child_key = (child_level, tuple((2 * leaf_index_arr + child_bits).tolist()))
-            leaf_keys.add(child_key)
-            new_children.append(child_key)
+        new_children = [
+            (child_level, tuple((2 * leaf_index_arr + bits).tolist()))
+            for bits in child_slot_bits
+        ]
+        leaf_keys.update(new_children)
 
         split_count += 1
         if max_nboxes is not None and tob.nboxes + split_count * nchildren > max_nboxes:
@@ -310,14 +288,8 @@ def _enforce_level_restriction(tob, *, _already_rebuilt: bool = False):
             )
 
         worklist.append((cell_level, cell_index))
-        if child_level > 1:
-            for new_level, new_index in new_children:
-                for offset in neighbor_offsets:
-                    add_requirement(
-                        new_level,
-                        tuple(new_index[ax] + offset[ax] for ax in range(dim)),
-                        new_level - 1,
-                    )
+        for new_level, new_index in new_children:
+            _enqueue_neighbors(new_level, new_index)
 
     if leaf_keys == original_leaf_keys:
         return tob
@@ -575,24 +547,22 @@ def _build_uniform_tree_of_boxes(
         )
 
         if lv > 0:
-            p_side = 1 << (lv - 1)
-            p_start = int(level_starts[lv - 1])
-            p_flat = np.zeros(n_lv, dtype=np.int64)
+            p_side, p_flat = 1 << (lv - 1), np.zeros(n_lv, dtype=np.int64)
             for ax in range(dim):
                 p_flat = p_flat * p_side + (coords[ax] >> 1)
-            box_parent_ids[s0:s1] = (p_start + p_flat).astype(template.box_id_dtype)
+            box_parent_ids[s0:s1] = (int(level_starts[lv - 1]) + p_flat).astype(
+                template.box_id_dtype
+            )
 
         if lv + 1 < nlevels:
             c_side = 1 << (lv + 1)
-            c_start = int(level_starts[lv + 1])
             base_c = np.zeros(n_lv, dtype=np.int64)
-            for ax in range(dim):
-                base_c = base_c * c_side + (coords[ax] << 1)
             slot_offsets = np.zeros(nchildren, dtype=np.int64)
             for ax in range(dim):
+                base_c = base_c * c_side + (coords[ax] << 1)
                 slot_offsets = slot_offsets * c_side + slot_bits[:, ax]
             box_child_ids[:, s0:s1] = (
-                c_start + base_c[None, :] + slot_offsets[:, None]
+                int(level_starts[lv + 1]) + base_c[None, :] + slot_offsets[:, None]
             ).astype(template.box_id_dtype)
 
     return _make_tree_of_boxes(
@@ -715,23 +685,26 @@ class BoxTree:
     def _build_device_views(self, tob):
         assert self.queue is not None
         box_levels = np.asarray(tob.box_levels, dtype=self.box_level_dtype)
-        box_centers = np.asarray(tob.box_centers, dtype=self.coord_dtype)
-        active_boxes = np.asarray(tob.leaf_boxes, dtype=self.box_id_dtype)
-
-        box_levels_dev = cl.array.to_device(self.queue, box_levels)
-        box_centers_dev = cl.array.to_device(self.queue, box_centers)
-        active_boxes_dev = cl.array.to_device(self.queue, active_boxes)
-
         nlevels = int(box_levels.max()) + 1 if box_levels.size else 0
         level_boxes_dev = obj_array_1d(
             [
                 cl.array.to_device(
-                    self.queue, np.where(box_levels == lv)[0].astype(self.box_id_dtype)
+                    self.queue,
+                    np.where(box_levels == lv)[0].astype(self.box_id_dtype),
                 )
                 for lv in range(nlevels)
             ]
         )
-        return box_levels_dev, box_centers_dev, active_boxes_dev, level_boxes_dev
+        return (
+            cl.array.to_device(self.queue, box_levels),
+            cl.array.to_device(
+                self.queue, np.asarray(tob.box_centers, dtype=self.coord_dtype)
+            ),
+            cl.array.to_device(
+                self.queue, np.asarray(tob.leaf_boxes, dtype=self.box_id_dtype)
+            ),
+            level_boxes_dev,
+        )
 
     def _upload_device_views(self) -> None:
         assert self.queue is not None and self._tree is not None
@@ -813,14 +786,11 @@ class BoxTree:
     def copy(self) -> BoxTree:
         """Return an independent deep copy of this :class:`BoxTree`."""
         cloned = BoxTree()
-        cloned.queue = self.queue
-        cloned.root_vertex = (
-            None if self.root_vertex is None else self.root_vertex.copy()
+        cloned.queue, cloned.root_extent = self.queue, self.root_extent
+        cloned.root_vertex = None if self.root_vertex is None else self.root_vertex.copy()
+        cloned.box_id_dtype, cloned.box_level_dtype, cloned.coord_dtype = (
+            self.box_id_dtype, self.box_level_dtype, self.coord_dtype
         )
-        cloned.root_extent = self.root_extent
-        cloned.box_id_dtype = self.box_id_dtype
-        cloned.box_level_dtype = self.box_level_dtype
-        cloned.coord_dtype = self.coord_dtype
         if self._tree is not None:
             tob = self._tree
             lstart = getattr(tob, "level_start_box_nrs", None)
@@ -830,9 +800,7 @@ class BoxTree:
                 box_parent_ids=np.asarray(tob.box_parent_ids).copy(),
                 box_child_ids=np.asarray(tob.box_child_ids).copy(),
                 box_levels=np.asarray(tob.box_levels).copy(),
-                level_start_box_nrs=(
-                    None if lstart is None else np.asarray(lstart).copy()
-                ),
+                level_start_box_nrs=None if lstart is None else np.asarray(lstart).copy(),
             )
             if self.queue is not None:
                 cloned._upload_device_views()
@@ -861,37 +829,26 @@ class BoxTree:
         leaf_boxes = self.leaf_boxes
         n_leaves = len(leaf_boxes)
 
-        if isinstance(refine_mask, cl.array.Array):
-            refine_mask = refine_mask.get()
-        refine_arr = np.asarray(refine_mask, dtype=bool)
-        if refine_arr.ndim != 1 or refine_arr.shape[0] != n_leaves:
-            raise ValueError(
-                f"refine_mask must be a 1D array of length {n_leaves}, "
-                f"got shape {refine_arr.shape}"
-            )
-
-        refine_flags = np.zeros(self.nboxes, dtype=bool)
-        refine_flags[leaf_boxes[refine_arr]] = True
-
-        coarsen_flags = np.zeros(self.nboxes, dtype=bool)
-        if coarsen_mask is not None:
-            if isinstance(coarsen_mask, cl.array.Array):
-                coarsen_mask = coarsen_mask.get()
-            coarsen_arr = np.asarray(coarsen_mask, dtype=bool)
-            if coarsen_arr.ndim != 1 or coarsen_arr.shape[0] != n_leaves:
+        def _expand_mask(mask: np.ndarray | None, name: str) -> np.ndarray:
+            flags = np.zeros(self.nboxes, dtype=bool)
+            if mask is None:
+                return flags
+            if isinstance(mask, cl.array.Array):
+                mask = mask.get()
+            arr = np.asarray(mask, dtype=bool)
+            if arr.ndim != 1 or arr.shape[0] != n_leaves:
                 raise ValueError(
-                    f"coarsen_mask must be a 1D array of length {n_leaves}, "
-                    f"got shape {coarsen_arr.shape}"
+                    f"{name} must be a 1D array of length {n_leaves}, got shape {arr.shape}"
                 )
-            coarsen_flags[leaf_boxes[coarsen_arr]] = True
+            flags[leaf_boxes[arr]] = True
+            return flags
 
+        refine_flags = _expand_mask(refine_mask, "refine_mask")
+        coarsen_flags = _expand_mask(coarsen_mask, "coarsen_mask")
         if not np.any(refine_flags) and not np.any(coarsen_flags):
             return
-
         self.refine_and_coarsen(
-            refine_flags,
-            coarsen_flags,
-            error_on_ignored_flags=error_on_ignored_flags,
+            refine_flags, coarsen_flags, error_on_ignored_flags=error_on_ignored_flags
         )
 
     def get_box_extent(self, ibox) -> tuple[np.ndarray, np.ndarray]:
@@ -1231,77 +1188,47 @@ def build_particle_tree_from_box_tree(
         old_child_ids_host=np.asarray(tob.box_child_ids),
         old_centers_host=np.asarray(tob.box_centers),
         old_levels_host=np.asarray(tob.box_levels, dtype=box_level_dtype),
-        box_order_old_host=box_order_old,
-        old_to_new_host=old_to_new,
-        edge_children_host=edge_children,
-        edge_parents_host=edge_parents,
+        box_order_old_host=box_order_old, old_to_new_host=old_to_new,
+        edge_children_host=edge_children, edge_parents_host=edge_parents,
         bfs_level_starts_host=bfs_level_starts,
         old_leaf_boxes_host=np.asarray(tob.leaf_boxes, dtype=np.int64),
         q_points_host=np.asarray(q_points_host, dtype=coord_dtype),
         root_extent=float(box_tree.root_extent),
-        box_id_dtype=box_id_dtype,
-        box_level_dtype=box_level_dtype,
-        coord_dtype=coord_dtype,
-        flag_dtype=np.dtype(box_flags_enum.dtype),
-        leaf_flag=leaf_flag,
-        parent_flag=parent_flag,
+        box_id_dtype=box_id_dtype, box_level_dtype=box_level_dtype,
+        coord_dtype=coord_dtype, flag_dtype=np.dtype(box_flags_enum.dtype),
+        leaf_flag=leaf_flag, parent_flag=parent_flag,
         target_extent_factor=float(target_extent_factor),
     )
 
     aligned_nboxes = int(dev["aligned_nboxes"])
     zeros_bbox = obj_array_1d(
-        [
-            cl.array.zeros(actx.queue, (aligned_nboxes,), dtype=coord_dtype)
-            for _ in range(dim)
-        ]
+        [cl.array.zeros(actx.queue, (aligned_nboxes,), dtype=coord_dtype) for _ in range(dim)]
     )
     sources = obj_array_1d(dev["sources"])
-    target_radii = dev["target_radii"]
-    target_min = dev["target_min"] if target_extent_factor else zeros_bbox
-    target_max = dev["target_max"] if target_extent_factor else zeros_bbox
-
-    starts_dev = dev["box_starts"]
-    nonchild_dev = dev["box_nonchild"]
-    cumul_dev = dev["box_cumul"]
-
+    starts_dev, nonchild_dev, cumul_dev = dev["box_starts"], dev["box_nonchild"], dev["box_cumul"]
     return actx.freeze(
         Tree(
-            root_extent=box_tree.root_extent,
-            box_centers=dev["box_centers"],
-            box_parent_ids=dev["box_parent_ids"],
-            box_child_ids=dev["box_child_ids"],
-            box_levels=dev["box_levels"],
-            box_flags=dev["box_flags"],
+            root_extent=box_tree.root_extent, box_centers=dev["box_centers"],
+            box_parent_ids=dev["box_parent_ids"], box_child_ids=dev["box_child_ids"],
+            box_levels=dev["box_levels"], box_flags=dev["box_flags"],
             level_start_box_nrs=actx.from_numpy(level_start_box_nrs),
-            box_id_dtype=box_id_dtype,
-            box_level_dtype=box_level_dtype,
-            coord_dtype=coord_dtype,
-            sources_have_extent=False,
-            targets_have_extent=bool(target_extent_factor),
+            box_id_dtype=box_id_dtype, box_level_dtype=box_level_dtype, coord_dtype=coord_dtype,
+            sources_have_extent=False, targets_have_extent=bool(target_extent_factor),
             extent_norm="linf" if target_extent_factor else None,
-            stick_out_factor=2 * target_extent_factor,
-            sources_are_targets=True,
-            particle_id_dtype=box_id_dtype,
-            sources=sources,
-            source_radii=None,
-            targets=sources,
-            target_radii=target_radii,
+            stick_out_factor=2 * target_extent_factor, sources_are_targets=True,
+            particle_id_dtype=box_id_dtype, sources=sources, source_radii=None,
+            targets=sources, target_radii=dev["target_radii"],
             bounding_box=(
                 np.asarray(box_tree.root_vertex, dtype=coord_dtype),
                 np.asarray(box_tree.root_vertex + box_tree.root_extent, dtype=coord_dtype),
             ),
-            user_source_ids=dev["user_source_ids"],
-            sorted_target_ids=dev["sorted_target_ids"],
-            box_source_starts=starts_dev,
-            box_source_counts_nonchild=nonchild_dev,
-            box_source_counts_cumul=cumul_dev,
-            box_target_starts=starts_dev,
-            box_target_counts_nonchild=nonchild_dev,
-            box_target_counts_cumul=cumul_dev,
-            box_source_bounding_box_min=zeros_bbox,
-            box_source_bounding_box_max=zeros_bbox,
-            box_target_bounding_box_min=target_min,
-            box_target_bounding_box_max=target_max,
+            user_source_ids=dev["user_source_ids"], sorted_target_ids=dev["sorted_target_ids"],
+            box_source_starts=starts_dev, box_source_counts_nonchild=nonchild_dev,
+            box_source_counts_cumul=cumul_dev, box_target_starts=starts_dev,
+            box_target_counts_nonchild=nonchild_dev, box_target_counts_cumul=cumul_dev,
+            box_source_bounding_box_min=zeros_bbox, box_source_bounding_box_max=zeros_bbox,
+            box_target_bounding_box_min=dev["target_min"] if target_extent_factor else zeros_bbox,
+            box_target_bounding_box_max=dev["target_max"] if target_extent_factor else zeros_bbox,
             _is_pruned=tob._is_pruned,
         )
     )

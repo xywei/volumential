@@ -15,6 +15,9 @@ This module owns everything that the whole suite relies on:
   enough that every test that needs it shares one build.
 """
 
+import gc
+from collections import OrderedDict
+
 import pytest
 from filelock import FileLock
 
@@ -23,7 +26,11 @@ from pyopencl.tools import (  # noqa: F401
     pytest_generate_tests_for_pyopencl as pytest_generate_tests,
 )
 
-from volumential.tables.cache import NearFieldInteractionTableManager as NFTManager
+
+# Bounded in-memory table caches registered by ``shared_table_cache`` so module
+# teardown can evict heavy near-field tables while SQLite keeps fast reloads.
+_MAX_IN_MEMORY_TABLES = 6
+_REGISTERED_MEM_CACHES: list[OrderedDict] = []
 
 
 try:
@@ -169,9 +176,14 @@ def shared_table_cache(tmp_path_factory):
 
     import numpy as np
 
+    from volumential.tables.cache import (
+        NearFieldInteractionTableManager as NFTManager,
+    )
+
     basetemp = tmp_path_factory.getbasetemp()
     root_tmp_dir = basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
-    mem_cache = {}
+    mem_cache: OrderedDict = OrderedDict()
+    _REGISTERED_MEM_CACHES.append(mem_cache)
     default_queue = None
 
     def _get(
@@ -197,6 +209,7 @@ def shared_table_cache(tmp_path_factory):
             tuple(sorted((k, repr(v)) for k, v in kwargs.items())),
         )
         if key in mem_cache:
+            mem_cache.move_to_end(key)
             return mem_cache[key]
 
         if queue is None:
@@ -224,9 +237,26 @@ def shared_table_cache(tmp_path_factory):
                     **kwargs,
                 )
         mem_cache[key] = table
+        while len(mem_cache) > _MAX_IN_MEMORY_TABLES:
+            mem_cache.popitem(last=False)
         return table
 
     return _get
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _reclaim_module_memory():
+    """Evict heavy in-memory table caches and trigger GC between test modules.
+
+    Prevents unbounded RSS accumulation across large Linux CI runs while
+    leaving SQLite-backed near-field table files and compiled OpenCL kernels
+    intact for fast reuse.
+    """
+    yield
+    for cache in _REGISTERED_MEM_CACHES:
+        while len(cache) > 2:
+            cache.popitem(last=False)
+    gc.collect()
 
 
 @pytest.fixture(scope="session")

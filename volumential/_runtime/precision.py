@@ -23,17 +23,14 @@ from __future__ import annotations
 import importlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 
-from volumential._runtime.tensor_ops import (
-    per_box_pack_fp16,
-    per_box_unpack_fp16,
-)
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
 
 
 PrecisionMode = Literal["auto", "fp64", "fp32", "fp16", "mixed"]
@@ -198,75 +195,42 @@ def _try_external_auto_precision(
     return None
 
 
+_PRECISION_SPECS: dict[
+    ResolvedPrecisionMode, tuple[np.dtype, np.dtype, np.dtype, float]
+] = {
+    "fp64": (np.dtype("f8"), np.dtype("c16"), np.dtype("f8"), 1.0),
+    "fp32": (np.dtype("f4"), np.dtype("c8"), np.dtype("f4"), 0.5),
+    "fp16": (np.dtype("f4"), np.dtype("c8"), np.dtype("f2"), 0.25),
+    "mixed": (np.dtype("f4"), np.dtype("c8"), np.dtype("f4"), 0.55),
+}
+
+
 def _build_stage_dtypes(
     resolved: ResolvedPrecisionMode, *, is_complex: bool
 ) -> dict[str, str]:
     """Build the canonical per-stage dtype map for *resolved*."""
     if resolved == "fp64":
-        real_s = "float64"
-        cplx_s = "complex128"
-        proxy_s = cplx_s if is_complex else real_s
-        return {
-            "geometry": "float64",
-            "tables": "float64",
-            "storage": proxy_s,
-            "p2proxy": proxy_s,
-            "upward": proxy_s,
-            "p2pw": cplx_s,
-            "pw_translate": cplx_s,
-            "pw2p": cplx_s,
-            "downward": proxy_s,
-            "proxy2p": proxy_s,
-            "local": proxy_s,
-            "output_accum": proxy_s,
-        }
-    if resolved == "fp32":
-        real_s = "float32"
-        cplx_s = "complex64"
-        proxy_s = cplx_s if is_complex else real_s
-        return {
-            "geometry": "float64",
-            "tables": "float64",
-            "storage": proxy_s,
-            "p2proxy": proxy_s,
-            "upward": proxy_s,
-            "p2pw": cplx_s,
-            "pw_translate": cplx_s,
-            "pw2p": cplx_s,
-            "downward": proxy_s,
-            "proxy2p": proxy_s,
-            "local": proxy_s,
-            "output_accum": proxy_s,
-        }
-    if resolved == "fp16":
-        work_s = "complex64" if is_complex else "float32"
-        return {
-            "geometry": "float64",
-            "tables": "float64",
-            "storage": "float16",
-            "p2proxy": work_s,
-            "upward": work_s,
-            "p2pw": "complex64",
-            "pw_translate": "complex64",
-            "pw2p": "complex64",
-            "downward": work_s,
-            "proxy2p": work_s,
-            "local": work_s,
-            "output_accum": work_s,
-        }
-    # resolved == "mixed": bulk far-field / plane-wave stages in FP32/Complex64,
-    # near-field local residual & output accumulation in FP64/Complex128.
-    far_s = "complex64" if is_complex else "float32"
-    near_s = "complex128" if is_complex else "float64"
+        far_s = near_s = "complex128" if is_complex else "float64"
+        pw_s, storage_s = "complex128", far_s
+    elif resolved == "fp32":
+        far_s = near_s = "complex64" if is_complex else "float32"
+        pw_s, storage_s = "complex64", far_s
+    elif resolved == "fp16":
+        far_s = near_s = "complex64" if is_complex else "float32"
+        pw_s, storage_s = "complex64", "float16"
+    else:
+        far_s = "complex64" if is_complex else "float32"
+        near_s = "complex128" if is_complex else "float64"
+        pw_s, storage_s = "complex64", far_s
     return {
         "geometry": "float64",
         "tables": "float64",
-        "storage": far_s,
+        "storage": storage_s,
         "p2proxy": far_s,
         "upward": far_s,
-        "p2pw": "complex64",
-        "pw_translate": "complex64",
-        "pw2p": "complex64",
+        "p2pw": pw_s,
+        "pw_translate": pw_s,
+        "pw2p": pw_s,
         "downward": far_s,
         "proxy2p": far_s,
         "local": near_s,
@@ -348,27 +312,7 @@ def resolve_precision(
     else:
         resolved = req_mode
 
-    if resolved == "fp64":
-        work_real = np.dtype(np.float64)
-        work_cplx = np.dtype(np.complex128)
-        stor_dt = np.dtype(np.float64)
-        vram_ratio = 1.0
-    elif resolved == "fp32":
-        work_real = np.dtype(np.float32)
-        work_cplx = np.dtype(np.complex64)
-        stor_dt = np.dtype(np.float32)
-        vram_ratio = 0.5
-    elif resolved == "fp16":
-        work_real = np.dtype(np.float32)
-        work_cplx = np.dtype(np.complex64)
-        stor_dt = np.dtype(np.float16)
-        vram_ratio = 0.25
-    else:
-        # mixed
-        work_real = np.dtype(np.float32)
-        work_cplx = np.dtype(np.complex64)
-        stor_dt = np.dtype(np.float32)
-        vram_ratio = 0.55
+    work_real, work_cplx, stor_dt, vram_ratio = _PRECISION_SPECS[resolved]
 
     return PrecisionReport(
         requested=req_mode,
@@ -460,6 +404,8 @@ def per_box_rescale_device(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cla.Array, cl.Event]:
     """Per-box rescale a device box array into binary16 ``uint16`` storage."""
+    from volumential._runtime.tensor_ops import per_box_pack_fp16
+
     return per_box_pack_fp16(
         queue,
         x_dev,
@@ -483,6 +429,8 @@ def per_box_unscale_device(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Unpack per-box binary16 ``uint16`` device storage back to ``float32``."""
+    from volumential._runtime.tensor_ops import per_box_unpack_fp16
+
     return per_box_unpack_fp16(
         queue,
         bits_dev,

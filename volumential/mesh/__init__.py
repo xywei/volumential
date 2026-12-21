@@ -7,71 +7,18 @@ contains zero imports from :mod:`volumential.tables`,
 :mod:`volumential.extensions`.
 """
 
-from volumential.mesh.interpolation import (
-    ElementsToSourcesLookup,
-    ElementsToSourcesLookupBuilder,
-    LeavesToNodesLookup,
-    LeavesToNodesLookupBuilder,
-    compute_barycentric_lagrange_params,
-    from_meshmode_basis,
-    from_meshmode_basis_schedule,
-    from_meshmode_map,
-    from_meshmode_map_schedule,
-    from_meshmode_resampling,
-    from_meshmode_resampling_schedule,
-    interpolate_from_meshmode,
-    interpolate_to_meshmode,
-    interpolate_volume_potential,
-    simplex_lookup,
-    simplex_lookup_schedule,
-    volume_interp_pair,
-    volume_interp_pair_schedule,
-    volume_interp_reduce,
-    volume_interp_reduce_schedule,
-)
-from volumential.mesh.lagrange import (
-    barycentric_lagrange_weights,
-    evaluate_lagrange_basis_1d,
-    evaluate_lagrange_basis_1d_all,
-)
-from volumential.mesh.meshgen import (
-    MeshGen1D,
-    MeshGen2D,
-    MeshGen3D,
-    MeshGenBase,
-    _array_layout_cache_token,
-    _compute_box_local_ids,
-    _validate_table_box_particle_layout,
-    _validate_table_box_particle_layout_cached,
-    build_geometry_info,
-    make_uniform_cubic_grid,
-)
-from volumential.mesh.tree import (
-    BoxTree,
-    QuadratureOnBoxTree,
-    adapt_boxtree,
-    build_particle_tree_from_box_tree,
-)
+from __future__ import annotations
+
+import importlib
+from typing import Any
 
 
-__all__ = [
-    "BoxTree",
+_INTERPOLATION_EXPORTS = (
     "ElementsToSourcesLookup",
     "ElementsToSourcesLookupBuilder",
     "LeavesToNodesLookup",
     "LeavesToNodesLookupBuilder",
-    "MeshGen1D",
-    "MeshGen2D",
-    "MeshGen3D",
-    "MeshGenBase",
-    "QuadratureOnBoxTree",
-    "adapt_boxtree",
-    "barycentric_lagrange_weights",
-    "build_geometry_info",
-    "build_particle_tree_from_box_tree",
     "compute_barycentric_lagrange_params",
-    "evaluate_lagrange_basis_1d",
-    "evaluate_lagrange_basis_1d_all",
     "from_meshmode_basis",
     "from_meshmode_basis_schedule",
     "from_meshmode_map",
@@ -81,11 +28,60 @@ __all__ = [
     "interpolate_from_meshmode",
     "interpolate_to_meshmode",
     "interpolate_volume_potential",
-    "make_uniform_cubic_grid",
     "simplex_lookup",
     "simplex_lookup_schedule",
     "volume_interp_pair",
     "volume_interp_pair_schedule",
     "volume_interp_reduce",
     "volume_interp_reduce_schedule",
-]
+)
+
+_LAGRANGE_EXPORTS = (
+    "barycentric_lagrange_weights",
+    "evaluate_lagrange_basis_1d",
+    "evaluate_lagrange_basis_1d_all",
+)
+
+_MESHGEN_EXPORTS = (
+    "MeshGen1D",
+    "MeshGen2D",
+    "MeshGen3D",
+    "MeshGenBase",
+    "_array_layout_cache_token",
+    "_compute_box_local_ids",
+    "_validate_table_box_particle_layout",
+    "_validate_table_box_particle_layout_cached",
+    "build_geometry_info",
+    "make_uniform_cubic_grid",
+)
+
+_TREE_EXPORTS = (
+    "BoxTree",
+    "QuadratureOnBoxTree",
+    "adapt_boxtree",
+    "build_particle_tree_from_box_tree",
+)
+
+_LAZY_ATTRS: dict[str, str] = {
+    **dict.fromkeys(_INTERPOLATION_EXPORTS, "volumential.mesh.interpolation"),
+    **dict.fromkeys(_LAGRANGE_EXPORTS, "volumential.mesh.lagrange"),
+    **dict.fromkeys(_MESHGEN_EXPORTS, "volumential.mesh.meshgen"),
+    **dict.fromkeys(_TREE_EXPORTS, "volumential.mesh.tree"),
+}
+
+__all__ = sorted(n for n in _LAZY_ATTRS if not n.startswith("_"))  # noqa: PLE0605
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve Layer-2 mesh package exports."""
+    mod_name = _LAZY_ATTRS.get(name)
+    if mod_name is not None:
+        val = getattr(importlib.import_module(mod_name), name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Return sorted module attributes including lazy re-exports."""
+    return sorted(set(globals()) | set(__all__))

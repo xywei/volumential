@@ -50,6 +50,13 @@ _PRECISION_TO_DTYPE: dict[int, np.dtype[Any]] = {
 }
 
 
+def _require_int(val: Any, name: str, min_val: int = 1) -> int:
+    """Validate that *val* is a non-bool integer ``>= min_val``."""
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        raise ValueError(f"{name} must be an integer >= {min_val}, got {val!r}")
+    return val
+
+
 # {{{ Exceptions, configuration, and synthetic scale-projection geometry
 
 
@@ -94,32 +101,16 @@ class SubtreeStreamConfig:
     min_boxes_per_chunk: int = 1
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.max_vram_bytes, bool)
-            or not isinstance(self.max_vram_bytes, int)
-            or self.max_vram_bytes <= 0
-        ):
-            raise ValueError(
-                f"max_vram_bytes must be a positive int, got {self.max_vram_bytes!r}"
-            )
+        _require_int(self.max_vram_bytes, "max_vram_bytes", 1)
         if self.n_ring_slots not in (2, 3):
             raise ValueError(
                 f"n_ring_slots must be 2 or 3, got {self.n_ring_slots!r}"
             )
         if self.precision_bytes not in _PRECISION_TO_DTYPE:
             raise ValueError(
-                "precision_bytes must be 2, 4, or 8, "
-                f"got {self.precision_bytes!r}"
+                f"precision_bytes must be 2, 4, or 8, got {self.precision_bytes!r}"
             )
-        if (
-            isinstance(self.min_boxes_per_chunk, bool)
-            or not isinstance(self.min_boxes_per_chunk, int)
-            or self.min_boxes_per_chunk < 1
-        ):
-            raise ValueError(
-                "min_boxes_per_chunk must be an integer >= 1, "
-                f"got {self.min_boxes_per_chunk!r}"
-            )
+        _require_int(self.min_boxes_per_chunk, "min_boxes_per_chunk", 1)
         if self.memmap_dir is not None and not isinstance(
             self.memmap_dir, str | Path
         ):
@@ -153,26 +144,17 @@ class SyntheticTreeGeometry:
     def __post_init__(self) -> None:
         if self.dim not in (2, 3):
             raise ValueError(f"unsupported dim={self.dim!r}; expected 2 or 3")
-        if (
-            isinstance(self.n_leaves, bool)
-            or not isinstance(self.n_leaves, int)
-            or self.n_leaves < 1
-        ):
-            raise ValueError(
-                f"n_leaves must be a positive int, got {self.n_leaves!r}"
-            )
+        _require_int(self.n_leaves, "n_leaves", 1)
         n_ch = 1 << self.dim
         if self.n_levels is None:
             depth = max(0, math.ceil(math.log(max(1, self.n_leaves), n_ch)))
             object.__setattr__(self, "n_levels", depth + 1)
         elif self.n_levels < 1:
-            raise ValueError(
-                f"n_levels must be >= 1, got {self.n_levels!r}"
-            )
+            raise ValueError(f"n_levels must be >= 1, got {self.n_levels!r}")
         if self.n_boxes is None:
-            # Uniform tree geometric sum bounded below by n_leaves.
-            approx_internal = (self.n_leaves - 1) // (n_ch - 1)
-            object.__setattr__(self, "n_boxes", self.n_leaves + approx_internal)
+            object.__setattr__(
+                self, "n_boxes", self.n_leaves + (self.n_leaves - 1) // (n_ch - 1)
+            )
         elif self.n_boxes < self.n_leaves:
             raise ValueError(
                 f"n_boxes ({self.n_boxes}) must be >= n_leaves ({self.n_leaves})"
@@ -253,27 +235,11 @@ class SubtreeChunkPlan:
 
 def _select_halo_array(spec: SubtreeHaloSpec, scope: HaloScope) -> np.ndarray:
     """Return the halo box ID array corresponding to ``scope``."""
-    if scope == "list1":
-        return spec.list1_halo_boxes
-    if scope == "list2":
-        return spec.list2_halo_boxes
-    if scope == "list3":
-        return spec.list3_halo_boxes
-    if scope == "list4":
-        return spec.list4_halo_boxes
-    return spec.all_halo_boxes
+    return getattr(spec, f"{scope}_halo_boxes")
 
 
 def _estimate_overlap_efficiency(n_chunks: int, n_ring_slots: int) -> float:
-    """Estimate steady-state pipeline overlap efficiency in ``[0.0, 1.0]``.
-
-    For a 3-stage pipeline (``H2D || Compute || D2H``) processing ``C`` equal
-    chunks:
-    - With ``n_ring_slots == 3``, startup and drain cost 2 bubbles out of
-      ``2 * C`` hideable stage-slots, yielding ``(C - 1) / C``.
-    - With ``n_ring_slots == 2`` (double buffering), at most one transfer
-      stage overlaps compute at a time, yielding ``0.5 * (C - 1) / C``.
-    """
+    """Estimate steady-state pipeline overlap efficiency in ``[0.0, 1.0]``."""
     if n_chunks <= 1 or n_ring_slots <= 1:
         return 0.0
     factor = 1.0 if n_ring_slots >= 3 else 0.5
@@ -284,25 +250,14 @@ def _morton_brick_sides(dim: int, count: int) -> tuple[int, ...]:
     """Return balanced power-of-two-like Morton brick side lengths for *count*."""
     if count <= 1:
         return (1,) * dim
-    bits = max(1, (count - 1).bit_length())
-    base, rem = divmod(bits, dim)
-    sides = [1 << (base + (1 if axis < rem else 0)) for axis in range(dim)]
-    return tuple(sides)
+    base, rem = divmod(max(1, (count - 1).bit_length()), dim)
+    return tuple(1 << (base + (1 if axis < rem else 0)) for axis in range(dim))
 
 
 def _analytic_morton_halo_boxes(
-    dim: int,
-    n_leaves: int,
-    chunk_boxes: int,
-    halo_scope: HaloScope,
+    dim: int, n_leaves: int, chunk_boxes: int, halo_scope: HaloScope
 ) -> int:
-    """Upper bound on external Morton surface halo boxes for a uniform tree.
-
-    For a contiguous Morton subtree of ``chunk_boxes`` leaves inside a
-    ``dim``-dimensional grid of ``n_leaves`` leaves:
-    - List 1 touches a 1-box shell (reach ``r = 1``).
-    - Lists 2-4 / ``"all"`` touch at most a 3-box shell (reach ``r = 3``).
-    """
+    """Upper bound on external Morton surface halo boxes for a uniform tree."""
     if chunk_boxes <= 0 or chunk_boxes >= n_leaves:
         return 0
     reach = 1 if halo_scope == "list1" else 3
@@ -311,35 +266,129 @@ def _analytic_morton_halo_boxes(
     brick_vol = math.prod(sides)
     expanded_vol = math.prod(min(domain_side, s + 2 * reach) for s in sides)
     shell = max(0, expanded_vol - brick_vol)
-    # Non-power-of-two chunks can straddle one extra Morton boundary face.
     if brick_vol != chunk_boxes:
         shell = math.ceil(shell * 1.15)
     return min(n_leaves - chunk_boxes, shell)
 
 
 def _leaf_chunks_to_box_ranges(
-    leaf_positions: np.ndarray,
-    n_boxes: int,
-    boxes_per_chunk: int,
+    leaf_positions: np.ndarray, n_boxes: int, boxes_per_chunk: int
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """Map Morton leaf chunk ranges to disjoint full-box ranges covering all boxes.
-
-    Every returned box range ``(b0, b1)`` is contiguous in DFS Morton box
-    order, partitions ``[0, n_boxes)`` exactly, and contains the exact leaf
-    slice ``leaf_positions[l0:l1]``.
-    """
+    """Map Morton leaf chunk ranges to disjoint full-box ranges."""
     n_leaves = int(leaf_positions.shape[0])
     leaf_ranges: list[tuple[int, int]] = []
     box_ranges: list[tuple[int, int]] = []
     cursor_box = 0
     for l0 in range(0, n_leaves, boxes_per_chunk):
         l1 = min(n_leaves, l0 + boxes_per_chunk)
-        b0 = cursor_box
         b1 = n_boxes if l1 == n_leaves else int(leaf_positions[l1])
         leaf_ranges.append((l0, l1))
-        box_ranges.append((b0, b1))
+        box_ranges.append((cursor_box, b1))
         cursor_box = b1
     return leaf_ranges, box_ranges
+
+
+def _prepare_stream_budget(
+    config: SubtreeStreamConfig,
+    n_leaves: int,
+    dofs_per_box: int,
+    operator_bytes: int,
+    n_input_fields: int,
+    n_output_fields: int,
+) -> tuple[int, int, int, int, int]:
+    """Compute budget tuple ``(chunk_bpb, halo_bpb, full_bytes, usable, max_b)``."""
+    bytes_per_box = dofs_per_box * config.precision_bytes
+    chunk_bpb = (n_input_fields + n_output_fields) * bytes_per_box
+    halo_bpb = n_input_fields * bytes_per_box
+    full_problem_bytes = n_leaves * chunk_bpb
+    usable_vram = config.max_vram_bytes - operator_bytes
+    if usable_vram <= 0:
+        raise VRAMBudgetExceeded(
+            f"operator_bytes ({operator_bytes}) leaves no VRAM inside "
+            f"max_vram_bytes ({config.max_vram_bytes})"
+        )
+    max_boxes_upper = min(
+        n_leaves, (usable_vram // config.n_ring_slots) // chunk_bpb
+    )
+    if max_boxes_upper < config.min_boxes_per_chunk:
+        raise VRAMBudgetExceeded(
+            f"max_vram_bytes={config.max_vram_bytes} (operator={operator_bytes}, "
+            f"n_ring_slots={config.n_ring_slots}) cannot fit even "
+            f"min_boxes_per_chunk={config.min_boxes_per_chunk} boxes "
+            f"({chunk_bpb} bytes/box)"
+        )
+    return chunk_bpb, halo_bpb, full_problem_bytes, usable_vram, max_boxes_upper
+
+
+def _shrink_chunk_candidate(
+    cand: int,
+    req_bytes: int,
+    operator_bytes: int,
+    usable_vram: int,
+    min_boxes: int,
+    *,
+    preserve_pow2: bool = False,
+) -> int:
+    """Step down chunk-size candidate after a budget miss."""
+    scale = usable_vram / float(max(1, req_bytes - operator_bytes))
+    next_cand = min(cand - 1, max(min_boxes, math.floor(cand * scale * 0.95)))
+    if preserve_pow2 and cand > 1:
+        pow2_between = 1 << ((cand - 1).bit_length() - 1)
+        if next_cand < pow2_between < cand and pow2_between >= min_boxes:
+            return pow2_between
+    return next_cand
+
+
+def _finalize_chunk_plan(
+    config: SubtreeStreamConfig,
+    chunks: list[SubtreeChunkSpec],
+    *,
+    n_leaves: int,
+    max_chunk: int,
+    max_halo: int,
+    total_halo: int,
+    chunk_bpb: int,
+    halo_bpb: int,
+    full_problem_bytes: int,
+    dofs_per_box: int,
+    operator_bytes: int,
+    halo_scope: HaloScope,
+    morton_leaf_order: np.ndarray | None,
+    traversal_plan: TraversalPlan | None,
+    n_input_fields: int,
+    n_output_fields: int,
+    is_synthetic: bool,
+) -> SubtreeChunkPlan:
+    """Assemble ``StreamMemoryReport`` and ``SubtreeChunkPlan`` with cap check."""
+    n_chunks = len(chunks)
+    active_slots = min(config.n_ring_slots, max(1, n_chunks))
+    slot_bytes = max_chunk * chunk_bpb + max_halo * halo_bpb
+    peak_vram = active_slots * slot_bytes + operator_bytes
+    assert peak_vram <= config.max_vram_bytes
+    est_overlap = _estimate_overlap_efficiency(n_chunks, config.n_ring_slots)
+    report = StreamMemoryReport(
+        n_chunks,
+        max_chunk,
+        max_halo,
+        peak_vram,
+        full_problem_bytes,
+        float(full_problem_bytes) / float(max(1, peak_vram)),
+        float(total_halo) / float(max(1, n_leaves)),
+        est_overlap,
+    )
+    return SubtreeChunkPlan(
+        config,
+        tuple(chunks),
+        report,
+        dofs_per_box,
+        operator_bytes,
+        halo_scope,
+        morton_leaf_order,
+        traversal_plan,
+        n_input_fields,
+        n_output_fields,
+        is_synthetic,
+    )
 
 
 def _plan_synthetic_stream(
@@ -354,48 +403,30 @@ def _plan_synthetic_stream(
 ) -> SubtreeChunkPlan:
     """Analytically plan Morton chunks for a ``SyntheticTreeGeometry``."""
     n_leaves = geom.n_leaves
-    bytes_per_box = dofs_per_box * config.precision_bytes
-    chunk_bpb = (n_input_fields + n_output_fields) * bytes_per_box
-    halo_bpb = n_input_fields * bytes_per_box
-    full_problem_bytes = n_leaves * chunk_bpb
-
-    usable_vram = config.max_vram_bytes - operator_bytes
-    if usable_vram <= 0:
-        raise VRAMBudgetExceeded(
-            f"operator_bytes ({operator_bytes}) leaves no VRAM inside "
-            f"max_vram_bytes ({config.max_vram_bytes})"
+    chunk_bpb, halo_bpb, full_problem_bytes, usable_vram, max_boxes_upper = (
+        _prepare_stream_budget(
+            config,
+            n_leaves,
+            dofs_per_box,
+            operator_bytes,
+            n_input_fields,
+            n_output_fields,
         )
-
-    slot_budget = usable_vram // config.n_ring_slots
-    max_boxes_upper = min(n_leaves, slot_budget // chunk_bpb)
-    if max_boxes_upper < config.min_boxes_per_chunk:
-        raise VRAMBudgetExceeded(
-            f"max_vram_bytes={config.max_vram_bytes} (operator={operator_bytes}, "
-            f"n_ring_slots={config.n_ring_slots}) cannot fit even "
-            f"min_boxes_per_chunk={config.min_boxes_per_chunk} boxes "
-            f"({chunk_bpb} bytes/box)"
-        )
-
-    # Check single-chunk fit first.
-    if config.n_ring_slots * full_problem_bytes + operator_bytes <= (
-        config.max_vram_bytes
-    ):
+    )
+    if config.n_ring_slots * full_problem_bytes <= usable_vram:
         chosen_boxes = n_leaves
     else:
-        # Prefer power-of-two Morton subtrees when they fit cleanly so
-        # surface-to-volume halo overhead is minimized.
-        cand = max_boxes_upper
-        pow2_cand = 1 << (cand.bit_length() - 1)
-        if pow2_cand >= config.min_boxes_per_chunk:
-            cand = pow2_cand
-
+        pow2_cand = 1 << (max_boxes_upper.bit_length() - 1)
+        cand = (
+            pow2_cand
+            if pow2_cand >= config.min_boxes_per_chunk
+            else max_boxes_upper
+        )
         chosen_boxes = -1
         while cand >= config.min_boxes_per_chunk:
-            halo_est = _analytic_morton_halo_boxes(
-                geom.dim, n_leaves, cand, halo_scope
-            )
+            h_est = _analytic_morton_halo_boxes(geom.dim, n_leaves, cand, halo_scope)
             req = (
-                config.n_ring_slots * (cand * chunk_bpb + halo_est * halo_bpb)
+                config.n_ring_slots * (cand * chunk_bpb + h_est * halo_bpb)
                 + operator_bytes
             )
             if req <= config.max_vram_bytes:
@@ -403,17 +434,9 @@ def _plan_synthetic_stream(
                 break
             if cand == config.min_boxes_per_chunk:
                 break
-            ring_need = max(1, req - operator_bytes)
-            scale = usable_vram / float(ring_need)
-            next_cand = min(
-                cand - 1,
-                max(
-                    config.min_boxes_per_chunk,
-                    math.floor(cand * scale * 0.95),
-                ),
+            cand = _shrink_chunk_candidate(
+                cand, req, operator_bytes, usable_vram, config.min_boxes_per_chunk
             )
-            cand = next_cand
-
         if chosen_boxes < config.min_boxes_per_chunk:
             raise VRAMBudgetExceeded(
                 f"max_vram_bytes={config.max_vram_bytes} cannot accommodate "
@@ -423,9 +446,7 @@ def _plan_synthetic_stream(
 
     empty_ids = np.empty(0, dtype=np.int32)
     chunks_list: list[SubtreeChunkSpec] = []
-    total_halo = 0
-    max_chunk = 0
-    max_halo = 0
+    total_halo = max_chunk = max_halo = 0
     n_chunks_est = math.ceil(n_leaves / chosen_boxes)
     for cid, start in enumerate(range(0, n_leaves, chosen_boxes)):
         end = min(n_leaves, start + chosen_boxes)
@@ -437,51 +458,34 @@ def _plan_synthetic_stream(
                 geom.dim, n_leaves, owned_cnt, halo_scope
             )
         )
-        c_bytes = owned_cnt * chunk_bpb
-        h_bytes = halo_cnt * halo_bpb
-        max_chunk = max(max_chunk, owned_cnt)
-        max_halo = max(max_halo, halo_cnt)
+        max_chunk, max_halo = max(max_chunk, owned_cnt), max(max_halo, halo_cnt)
         total_halo += halo_cnt
         chunks_list.append(
             SubtreeChunkSpec(
-                chunk_index=cid,
-                start=start,
-                end=end,
-                box_start=start,
-                box_end=end,
-                owned_boxes=empty_ids,
-                halo_boxes=empty_ids,
-                halo_spec=None,
-                n_owned=owned_cnt,
-                n_halo=halo_cnt,
-                chunk_bytes=c_bytes,
-                halo_bytes=h_bytes,
+                cid,
+                start,
+                end,
+                start,
+                end,
+                empty_ids,
+                empty_ids,
+                None,
+                owned_cnt,
+                halo_cnt,
+                owned_cnt * chunk_bpb,
+                halo_cnt * halo_bpb,
             )
         )
-
-    n_chunks = len(chunks_list)
-    active_slots = min(config.n_ring_slots, max(1, n_chunks))
-    peak_vram = (
-        active_slots * (max_chunk * chunk_bpb + max_halo * halo_bpb)
-        + operator_bytes
-    )
-    assert peak_vram <= config.max_vram_bytes
-    report = StreamMemoryReport(
-        n_chunks=n_chunks,
-        max_chunk_boxes=max_chunk,
-        max_halo_boxes=max_halo,
-        peak_vram_bytes=peak_vram,
+    return _finalize_chunk_plan(
+        config,
+        chunks_list,
+        n_leaves=n_leaves,
+        max_chunk=max_chunk,
+        max_halo=max_halo,
+        total_halo=total_halo,
+        chunk_bpb=chunk_bpb,
+        halo_bpb=halo_bpb,
         full_problem_bytes=full_problem_bytes,
-        vram_reduction_ratio=float(full_problem_bytes) / float(max(1, peak_vram)),
-        halo_overhead_ratio=float(total_halo) / float(max(1, n_leaves)),
-        estimated_overlap_efficiency=_estimate_overlap_efficiency(
-            n_chunks, config.n_ring_slots
-        ),
-    )
-    return SubtreeChunkPlan(
-        config=config,
-        chunks=tuple(chunks_list),
-        memory_report=report,
         dofs_per_box=dofs_per_box,
         operator_bytes=operator_bytes,
         halo_scope=halo_scope,
@@ -519,22 +523,8 @@ def plan_subtree_stream(
     ``NativeTreeGeometry`` inputs (or closed-form Morton brick halo bounds
     for ``SyntheticTreeGeometry``).
     """
-    if (
-        isinstance(dofs_per_box, bool)
-        or not isinstance(dofs_per_box, int)
-        or dofs_per_box < 1
-    ):
-        raise ValueError(
-            f"dofs_per_box must be an integer >= 1, got {dofs_per_box!r}"
-        )
-    if (
-        isinstance(operator_bytes, bool)
-        or not isinstance(operator_bytes, int)
-        or operator_bytes < 0
-    ):
-        raise ValueError(
-            f"operator_bytes must be an integer >= 0, got {operator_bytes!r}"
-        )
+    _require_int(dofs_per_box, "dofs_per_box", 1)
+    _require_int(operator_bytes, "operator_bytes", 0)
     if n_input_fields < 1 or n_output_fields < 1:
         raise ValueError(
             "n_input_fields and n_output_fields must be >= 1, got "
@@ -542,19 +532,15 @@ def plan_subtree_stream(
         )
     if halo_scope not in _VALID_HALO_SCOPES:
         raise ValueError(
-            f"unsupported halo_scope={halo_scope!r}; expected one of "
-            f"{sorted(_VALID_HALO_SCOPES)}"
+            f"unsupported halo_scope={halo_scope!r}; "
+            f"expected one of {sorted(_VALID_HALO_SCOPES)}"
         )
 
     if isinstance(geom, SyntheticTreeGeometry):
         return _plan_synthetic_stream(
-            geom,
-            config=config,
-            dofs_per_box=dofs_per_box,
-            operator_bytes=operator_bytes,
-            n_input_fields=n_input_fields,
-            n_output_fields=n_output_fields,
-            halo_scope=halo_scope,
+            geom, config=config, dofs_per_box=dofs_per_box,
+            operator_bytes=operator_bytes, n_input_fields=n_input_fields,
+            n_output_fields=n_output_fields, halo_scope=halo_scope,
         )
 
     active_plan = (
@@ -569,49 +555,27 @@ def plan_subtree_stream(
     )
     n_leaves = int(morton_leaf_order.shape[0])
 
-    bytes_per_box = dofs_per_box * config.precision_bytes
-    chunk_bpb = (n_input_fields + n_output_fields) * bytes_per_box
-    halo_bpb = n_input_fields * bytes_per_box
-    full_problem_bytes = n_leaves * chunk_bpb
-
-    usable_vram = config.max_vram_bytes - operator_bytes
-    if usable_vram <= 0:
-        raise VRAMBudgetExceeded(
-            f"operator_bytes ({operator_bytes}) leaves no VRAM inside "
-            f"max_vram_bytes ({config.max_vram_bytes})"
+    chunk_bpb, halo_bpb, full_problem_bytes, usable_vram, max_boxes_upper = (
+        _prepare_stream_budget(
+            config,
+            n_leaves,
+            dofs_per_box,
+            operator_bytes,
+            n_input_fields,
+            n_output_fields,
         )
-    slot_budget = usable_vram // config.n_ring_slots
-    max_boxes_upper = min(n_leaves, slot_budget // chunk_bpb)
-    if max_boxes_upper < config.min_boxes_per_chunk:
-        raise VRAMBudgetExceeded(
-            f"max_vram_bytes={config.max_vram_bytes} (operator={operator_bytes}, "
-            f"n_ring_slots={config.n_ring_slots}) cannot fit even "
-            f"min_boxes_per_chunk={config.min_boxes_per_chunk} boxes "
-            f"({chunk_bpb} bytes/box)"
-        )
+    )
 
-    def _query_scope_pairs() -> tuple[np.ndarray, np.ndarray]:
-        if halo_scope == "list1":
-            return active_plan.query_list1_pairs(queue=None)
-        if halo_scope == "list2":
-            return active_plan.query_list2_pairs(queue=None)
-        if halo_scope == "list3":
-            return active_plan.query_list3_pairs(queue=None)
-        if halo_scope == "list4":
-            return active_plan.query_list4_pairs(queue=None)
-        parts = [
-            active_plan.query_list1_pairs(queue=None),
-            active_plan.query_list2_pairs(queue=None),
-            active_plan.query_list3_pairs(queue=None),
-            active_plan.query_list4_pairs(queue=None),
-        ]
-        ts = [t for t, _ in parts if t.size > 0]
-        ss = [s for _, s in parts if s.size > 0]
-        if not ts:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
-        return np.concatenate(ts), np.concatenate(ss)
-
-    scope_t, scope_s = _query_scope_pairs()
+    scopes = (
+        ("list1", "list2", "list3", "list4")
+        if halo_scope == "all"
+        else (halo_scope,)
+    )
+    parts = [getattr(active_plan, f"query_{sc}_pairs")(queue=None) for sc in scopes]
+    ts = [t for t, _ in parts if t.size > 0]
+    ss = [s for _, s in parts if s.size > 0]
+    scope_t = np.concatenate(ts) if ts else np.empty(0, dtype=np.int32)
+    scope_s = np.concatenate(ss) if ss else np.empty(0, dtype=np.int32)
     n_boxes = geom.n_boxes
 
     def _exact_req_bytes(
@@ -622,27 +586,20 @@ def plan_subtree_stream(
         )
         n_c = len(box_ranges)
         max_c = max(l1 - l0 for l0, l1 in leaf_ranges)
-        if n_c == 1 or scope_t.size == 0:
-            max_h = 0
-        else:
+        max_h = 0
+        if n_c > 1 and scope_t.size > 0:
             chunk_of_box = np.empty(n_boxes, dtype=np.int32)
             for cid, (b0, b1) in enumerate(box_ranges):
                 chunk_of_box[morton_order[b0:b1]] = cid
-            tc = chunk_of_box[scope_t]
-            sc = chunk_of_box[scope_s]
+            tc, sc = chunk_of_box[scope_t], chunk_of_box[scope_s]
             ext = tc != sc
             if np.any(ext):
-                keys = (
-                    tc[ext].astype(np.int64) * np.int64(n_boxes)
-                    + scope_s[ext].astype(np.int64)
+                nb64 = np.int64(n_boxes)
+                keys = tc[ext].astype(np.int64) * nb64 + scope_s[ext].astype(
+                    np.int64
                 )
-                u_keys = np.unique(keys)
-                counts = np.bincount(
-                    u_keys // np.int64(n_boxes), minlength=n_c
-                )
+                counts = np.bincount(np.unique(keys) // nb64, minlength=n_c)
                 max_h = int(np.max(counts))
-            else:
-                max_h = 0
         req_bytes = (
             config.n_ring_slots * (max_c * chunk_bpb + max_h * halo_bpb)
             + operator_bytes
@@ -650,37 +607,18 @@ def plan_subtree_stream(
         return leaf_ranges, box_ranges, max_c, max_h, req_bytes
 
     cand = max_boxes_upper
-    chosen_meta: (
-        tuple[list[tuple[int, int]], list[tuple[int, int]], int, int, int]
-        | None
-    ) = None
-
+    chosen_meta = None
     while cand >= config.min_boxes_per_chunk:
         attempt = _exact_req_bytes(cand)
-        req_bytes = attempt[4]
-        if req_bytes <= config.max_vram_bytes:
+        if attempt[4] <= config.max_vram_bytes:
             chosen_meta = attempt
             break
         if cand == config.min_boxes_per_chunk:
             break
-        ring_need = max(1, req_bytes - operator_bytes)
-        scale = usable_vram / float(ring_need)
-        next_cand = min(
-            cand - 1,
-            max(
-                config.min_boxes_per_chunk,
-                math.floor(cand * scale * 0.95),
-            ),
+        cand = _shrink_chunk_candidate(
+            cand, attempt[4], operator_bytes, usable_vram,
+            config.min_boxes_per_chunk, preserve_pow2=True,
         )
-        # Never skip past an exact power-of-two Morton subtree strictly
-        # between next_cand and cand, as power-of-two subtrees minimize halo.
-        pow2_between = 1 << ((cand - 1).bit_length() - 1) if cand > 1 else 0
-        if next_cand < pow2_between < cand and (
-            pow2_between >= config.min_boxes_per_chunk
-        ):
-            cand = pow2_between
-        else:
-            cand = next_cand
 
     if chosen_meta is None:
         raise VRAMBudgetExceeded(
@@ -689,13 +627,9 @@ def plan_subtree_stream(
             f"{halo_scope} surface halo and operator_bytes={operator_bytes}"
         )
 
-    leaf_ranges, box_ranges, max_chunk, max_halo, _ = chosen_meta
+    leaf_ranges, box_ranges, _, _, _ = chosen_meta
     halo_specs = extract_subtree_halos(
-        geom,
-        box_ranges,
-        plan=active_plan,
-        ordering="morton",
-        queue=None,
+        geom, box_ranges, plan=active_plan, ordering="morton", queue=None
     )
     max_chunk = max(int(s.owned_leaves.shape[0]) for s in halo_specs)
     max_halo = max(
@@ -707,55 +641,29 @@ def plan_subtree_stream(
     for cid, ((l0, l1), (b0, b1), h_spec) in enumerate(
         zip(leaf_ranges, box_ranges, halo_specs, strict=True)
     ):
-        owned_ids = np.ascontiguousarray(
-            morton_leaf_order[l0:l1], dtype=np.int32
-        )
+        owned_ids = np.ascontiguousarray(morton_leaf_order[l0:l1], dtype=np.int32)
         halo_ids = np.ascontiguousarray(
             _select_halo_array(h_spec, halo_scope), dtype=np.int32
         )
-        n_owned = int(owned_ids.shape[0])
-        n_halo = int(halo_ids.shape[0])
+        n_owned, n_halo = int(owned_ids.shape[0]), int(halo_ids.shape[0])
         total_halo += n_halo
         chunks_list.append(
             SubtreeChunkSpec(
-                chunk_index=cid,
-                start=l0,
-                end=l1,
-                box_start=b0,
-                box_end=b1,
-                owned_boxes=owned_ids,
-                halo_boxes=halo_ids,
-                halo_spec=h_spec,
-                n_owned=n_owned,
-                n_halo=n_halo,
-                chunk_bytes=n_owned * chunk_bpb,
-                halo_bytes=n_halo * halo_bpb,
+                cid, l0, l1, b0, b1, owned_ids, halo_ids, h_spec,
+                n_owned, n_halo, n_owned * chunk_bpb, n_halo * halo_bpb,
             )
         )
 
-    n_chunks = len(chunks_list)
-    active_slots = min(config.n_ring_slots, max(1, n_chunks))
-    peak_vram = (
-        active_slots * (max_chunk * chunk_bpb + max_halo * halo_bpb)
-        + operator_bytes
-    )
-    assert peak_vram <= config.max_vram_bytes
-    report = StreamMemoryReport(
-        n_chunks=n_chunks,
-        max_chunk_boxes=max_chunk,
-        max_halo_boxes=max_halo,
-        peak_vram_bytes=peak_vram,
+    return _finalize_chunk_plan(
+        config,
+        chunks_list,
+        n_leaves=n_leaves,
+        max_chunk=max_chunk,
+        max_halo=max_halo,
+        total_halo=total_halo,
+        chunk_bpb=chunk_bpb,
+        halo_bpb=halo_bpb,
         full_problem_bytes=full_problem_bytes,
-        vram_reduction_ratio=float(full_problem_bytes) / float(max(1, peak_vram)),
-        halo_overhead_ratio=float(total_halo) / float(max(1, n_leaves)),
-        estimated_overlap_efficiency=_estimate_overlap_efficiency(
-            n_chunks, config.n_ring_slots
-        ),
-    )
-    return SubtreeChunkPlan(
-        config=config,
-        chunks=tuple(chunks_list),
-        memory_report=report,
         dofs_per_box=dofs_per_box,
         operator_bytes=operator_bytes,
         halo_scope=halo_scope,
@@ -787,14 +695,8 @@ class TrackedDeviceAllocator:
         *,
         operator_bytes: int = 0,
     ) -> None:
-        if max_vram_bytes <= 0:
-            raise ValueError(
-                f"max_vram_bytes must be > 0, got {max_vram_bytes!r}"
-            )
-        if operator_bytes < 0:
-            raise ValueError(
-                f"operator_bytes must be >= 0, got {operator_bytes!r}"
-            )
+        _require_int(max_vram_bytes, "max_vram_bytes", 1)
+        _require_int(operator_bytes, "operator_bytes", 0)
         if operator_bytes > max_vram_bytes:
             raise VRAMBudgetExceeded(
                 f"operator_bytes ({operator_bytes}) exceeds "
@@ -1032,15 +934,109 @@ def _allocate_output_array(
     return np.zeros(shape, dtype=dtype), False
 
 
+def _commit_to_output(
+    out_arr: np.ndarray, selector: np.ndarray | slice, arr: np.ndarray
+) -> None:
+    """Write chunk output *arr* into *out_arr[selector]*."""
+    if isinstance(selector, slice):
+        np.copyto(out_arr[selector], arr)
+    else:
+        out_arr[selector] = arr
+
+
+def _make_run_stats(
+    *,
+    n_chunks: int,
+    active_slots: int,
+    total_h2d: int,
+    total_d2h: int,
+    peak_bytes: int,
+    max_vram_bytes: int,
+    wall_ms: float,
+    h2d_ms: float,
+    compute_ms: float,
+    d2h_ms: float,
+    backend: Literal["opencl", "cpu"],
+    used_loopty_ooc: bool,
+    device_profiling_used: bool,
+    memmap_used: bool,
+    achieved_effective_gbs: float | None = None,
+    overlap_efficiency: float | None = None,
+) -> StreamRunStats:
+    """Build ``StreamRunStats`` with derived bandwidth & overlap metrics."""
+    return StreamRunStats(
+        n_chunks=n_chunks,
+        n_ring_slots_used=active_slots,
+        total_h2d_bytes=total_h2d,
+        total_d2h_bytes=total_d2h,
+        peak_allocated_device_bytes=peak_bytes,
+        max_vram_bytes=max_vram_bytes,
+        wall_ms=wall_ms,
+        h2d_ms=h2d_ms,
+        compute_ms=compute_ms,
+        d2h_ms=d2h_ms,
+        achieved_effective_gbs=(
+            _compute_effective_gbs(total_h2d, total_d2h, wall_ms)
+            if achieved_effective_gbs is None
+            else achieved_effective_gbs
+        ),
+        overlap_efficiency=(
+            _compute_runtime_overlap(
+                wall_ms, h2d_ms, compute_ms, d2h_ms, active_slots
+            )
+            if overlap_efficiency is None
+            else overlap_efficiency
+        ),
+        backend=backend,
+        used_loopty_ooc=used_loopty_ooc,
+        device_profiling_used=device_profiling_used,
+        memmap_used=memmap_used,
+    )
+
+
+def _allocate_ring_slots(
+    plan: SubtreeChunkPlan,
+    *,
+    context: Any | None = None,
+) -> tuple[TrackedDeviceAllocator, list[RingSlot], int]:
+    """Allocate host or OpenCL ring slots under ``TrackedDeviceAllocator``."""
+    config = plan.config
+    bpb = plan.dofs_per_box * config.precision_bytes
+    max_src = plan.memory_report.max_chunk_boxes * bpb
+    max_halo = plan.memory_report.max_halo_boxes * bpb
+    allocator = TrackedDeviceAllocator(
+        config.max_vram_bytes, operator_bytes=plan.operator_bytes
+    )
+    if context is not None:
+        import pyopencl as cl
+
+        ro, rw = cl.mem_flags.READ_ONLY, cl.mem_flags.READ_WRITE
+
+        def _alloc(n: int, write: bool = False) -> Any:
+            return allocator.allocate_opencl_buffer(context, n, rw if write else ro)
+    else:
+        def _alloc(n: int, write: bool = False) -> Any:
+            return allocator.allocate_host_slot(n)
+
+    slots = [
+        RingSlot(
+            slot_id=s,
+            src_buf=_alloc(max_src),
+            halo_buf=_alloc(max_halo),
+            out_buf=_alloc(max_src, True),
+            src_nbytes=max_src,
+            halo_nbytes=max_halo,
+            out_nbytes=max_src,
+        )
+        for s in range(plan.active_ring_slots)
+    ]
+    return allocator, slots, bpb
+
+
 class _LooptyRunnerAdapter:
     """Adapter exposing ``eval_chunk`` through ``loopty.out_of_core`` hooks."""
 
-    def __init__(
-        self,
-        eval_chunk: Callable[..., Any],
-        *,
-        is_opencl: bool,
-    ) -> None:
+    def __init__(self, eval_chunk: Callable[..., Any], *, is_opencl: bool) -> None:
         self._eval_chunk = eval_chunk
         self.target = "opencl" if is_opencl else "cpu"
 
@@ -1058,16 +1054,13 @@ class _LooptyRunnerAdapter:
         import pyopencl as cl
 
         ev = self._eval_chunk(
-            chunk_spec,
-            src_dev,
-            halo_src_dev,
-            out_dev,
-            queue,
-            wait_for,
+            chunk_spec, src_dev, halo_src_dev, out_dev, queue, wait_for
         )
-        if ev is not None:
-            return ev
-        return cl.enqueue_marker(queue, wait_for=wait_for or None)
+        return (
+            ev
+            if ev is not None
+            else cl.enqueue_marker(queue, wait_for=wait_for or None)
+        )
 
     def __call__(
         self,
@@ -1078,14 +1071,7 @@ class _LooptyRunnerAdapter:
         chunk_spec: SubtreeChunkSpec,
     ) -> None:
         """Invoke ``eval_chunk`` on the deterministic CPU/NumPy backend."""
-        self._eval_chunk(
-            chunk_spec,
-            src_dev,
-            halo_src_dev,
-            out_dev,
-            None,
-            None,
-        )
+        self._eval_chunk(chunk_spec, src_dev, halo_src_dev, out_dev, None, None)
 
 
 class OutOfCoreSubtreeDriver:
@@ -1124,32 +1110,24 @@ class OutOfCoreSubtreeDriver:
         self.plan = plan
         self.profile = bool(profile)
         self.prefer_loopty_ooc = bool(prefer_loopty_ooc)
-        self._compute_queue: Any = None
-        self._h2d_queue: Any = None
-        self._d2h_queue: Any = None
-        self._context: Any = None
-        self._device: Any = None
+        self._compute_queue = self._h2d_queue = self._d2h_queue = None
+        self._context = self._device = None
         self._last_stats: StreamRunStats | None = None
         self._allocator = TrackedDeviceAllocator(
-            plan.config.max_vram_bytes,
-            operator_bytes=plan.operator_bytes,
+            plan.config.max_vram_bytes, operator_bytes=plan.operator_bytes
         )
 
         if queue is not None:
             import pyopencl as cl
 
+            props = (
+                cl.command_queue_properties.PROFILING_ENABLE if self.profile else 0
+            )
             if hasattr(queue, "context") and hasattr(queue, "device"):
                 self._compute_queue = queue
-                self._context = queue.context
-                self._device = queue.device
+                self._context, self._device = queue.context, queue.device
             elif hasattr(queue, "devices"):
-                self._context = queue
-                self._device = queue.devices[0]
-                props = (
-                    cl.command_queue_properties.PROFILING_ENABLE
-                    if self.profile
-                    else 0
-                )
+                self._context, self._device = queue, queue.devices[0]
                 self._compute_queue = cl.CommandQueue(
                     self._context, device=self._device, properties=props
                 )
@@ -1166,11 +1144,6 @@ class OutOfCoreSubtreeDriver:
                             f"{label} must share the same OpenCL context as queue"
                         )
                     return q_arg
-                props = (
-                    cl.command_queue_properties.PROFILING_ENABLE
-                    if self.profile
-                    else 0
-                )
                 return cl.CommandQueue(
                     self._context, device=self._device, properties=props
                 )
@@ -1209,9 +1182,7 @@ class OutOfCoreSubtreeDriver:
         return self._last_stats
 
     def _resolve_array_layout(
-        self,
-        src_values: np.ndarray,
-        out_values: np.ndarray | None,
+        self, src_values: np.ndarray, out_values: np.ndarray | None
     ) -> tuple[np.ndarray | None, tuple[int, ...], np.ndarray, bool]:
         """Validate host arrays and resolve box-ID -> row mapping."""
         if src_values.ndim < 1:
@@ -1221,9 +1192,9 @@ class OutOfCoreSubtreeDriver:
         config = self.plan.config
         if src_values.dtype.itemsize != config.precision_bytes:
             raise ValueError(
-                f"src_values dtype {src_values.dtype} (itemsize="
-                f"{src_values.dtype.itemsize}) does not match "
-                f"config.precision_bytes={config.precision_bytes}"
+                f"src_values dtype {src_values.dtype} "
+                f"(itemsize={src_values.dtype.itemsize}) "
+                f"does not match config.precision_bytes={config.precision_bytes}"
             )
         dof_shape = tuple(int(d) for d in src_values.shape[1:])
         actual_dofs = math.prod(dof_shape) if dof_shape else 1
@@ -1241,9 +1212,7 @@ class OutOfCoreSubtreeDriver:
         elif n_rows == geom.n_leaves:
             assert geom.leaf_box_ids is not None
             box_to_row = np.full(geom.n_boxes, -1, dtype=np.intp)
-            box_to_row[geom.leaf_box_ids] = np.arange(
-                geom.n_leaves, dtype=np.intp
-            )
+            box_to_row[geom.leaf_box_ids] = np.arange(geom.n_leaves, dtype=np.intp)
         else:
             raise ValueError(
                 f"src_values axis-0 length ({n_rows}) must match "
@@ -1269,31 +1238,19 @@ class OutOfCoreSubtreeDriver:
                 )
             out_arr = out_values
             memmap_used = memmap_used or isinstance(out_values, np.memmap)
-
         return box_to_row, dof_shape, out_arr, memmap_used
 
     def _verify_disjoint_coverage(
-        self,
-        selectors: list[np.ndarray | slice],
-        n_rows: int,
+        self, selectors: list[np.ndarray | slice], n_rows: int
     ) -> None:
         """Verify chunk output selectors are pairwise disjoint with no overlaps."""
         seen = np.zeros(n_rows, dtype=np.int8)
         for ch, sel in zip(self.plan.chunks, selectors, strict=True):
-            if isinstance(sel, slice):
-                sub = seen[sel]
-                if np.any(sub != 0):
-                    raise ValueError(
-                        f"overlapping output write range in chunk {ch.chunk_index}"
-                    )
-                seen[sel] = 1
-            else:
-                if np.any(seen[sel] != 0):
-                    raise ValueError(
-                        f"overlapping output write indices in chunk "
-                        f"{ch.chunk_index}"
-                    )
-                seen[sel] = 1
+            if np.any(seen[sel] != 0):
+                raise ValueError(
+                    f"overlapping output write range in chunk {ch.chunk_index}"
+                )
+            seen[sel] = 1
 
     def _run_via_loopty_ooc(
         self,
@@ -1313,9 +1270,7 @@ class OutOfCoreSubtreeDriver:
         active_slots = self.plan.active_ring_slots
         chunk_specs = [
             loopty_ooc.ChunkSpec(
-                chunk_id=ch.chunk_index,
-                write_start=ch.start,
-                write_end=ch.end,
+                chunk_id=ch.chunk_index, write_start=ch.start, write_end=ch.end
             )
             for ch in self.plan.chunks
         ]
@@ -1327,40 +1282,30 @@ class OutOfCoreSubtreeDriver:
                 chunk_specs, total_leaves, owner="volumential_ooc"
             ),
         )
-        runner = _LooptyRunnerAdapter(
-            eval_chunk, is_opencl=(self.backend == "opencl")
-        )
-        ring_cap = config.max_vram_bytes - self.plan.operator_bytes
         stream = loopty_ooc.OutOfCoreStream(
-            runner,
+            _LooptyRunnerAdapter(eval_chunk, is_opencl=(self.backend == "opencl")),
             backend=self.backend,
             queue=self._compute_queue,
             h2d_queue=self._h2d_queue,
             d2h_queue=self._d2h_queue,
             ring_depth=active_slots,
-            max_vram_bytes=ring_cap,
+            max_vram_bytes=config.max_vram_bytes - self.plan.operator_bytes,
             profile=self.profile,
         )
 
         def _load_inputs(l_chunk: Any) -> dict[str, np.ndarray]:
             cid = int(l_chunk.chunk_id)
             return {
-                "src_dev": _gather_host_contiguous(
-                    src_values, owned_selectors[cid]
-                ),
+                "src_dev": _gather_host_contiguous(src_values, owned_selectors[cid]),
                 "halo_src_dev": _gather_host_contiguous(
                     src_values, halo_selectors[cid]
                 ),
             }
 
         def _commit_output(l_chunk: Any, host_map: dict[str, np.ndarray]) -> None:
-            cid = int(l_chunk.chunk_id)
-            sel = owned_selectors[cid]
-            arr = host_map["out_dev"]
-            if isinstance(sel, slice):
-                np.copyto(out_arr[sel], arr)
-            else:
-                out_arr[sel] = arr
+            _commit_to_output(
+                out_arr, owned_selectors[int(l_chunk.chunk_id)], host_map["out_dev"]
+            )
 
         try:
             looc_stats = stream.run(
@@ -1383,12 +1328,12 @@ class OutOfCoreSubtreeDriver:
                 f"loopty.out_of_core peak VRAM ({peak_total} B) exceeded "
                 f"max_vram_bytes ({config.max_vram_bytes} B)"
             )
-        return StreamRunStats(
+        return _make_run_stats(
             n_chunks=int(looc_stats.n_chunks),
-            n_ring_slots_used=active_slots,
-            total_h2d_bytes=int(looc_stats.total_h2d_bytes),
-            total_d2h_bytes=int(looc_stats.total_d2h_bytes),
-            peak_allocated_device_bytes=peak_total,
+            active_slots=active_slots,
+            total_h2d=int(looc_stats.total_h2d_bytes),
+            total_d2h=int(looc_stats.total_d2h_bytes),
+            peak_bytes=peak_total,
             max_vram_bytes=config.max_vram_bytes,
             wall_ms=float(looc_stats.wall_ms),
             h2d_ms=float(looc_stats.h2d_ms),
@@ -1415,112 +1360,68 @@ class OutOfCoreSubtreeDriver:
     ) -> StreamRunStats:
         """Run deterministic fixed-ring out-of-core streaming on CPU/NumPy."""
         plan = self.plan
-        config = plan.config
         active_slots = plan.active_ring_slots
-        bytes_per_box = plan.dofs_per_box * config.precision_bytes
-        max_src_bytes = plan.memory_report.max_chunk_boxes * bytes_per_box
-        max_halo_bytes = plan.memory_report.max_halo_boxes * bytes_per_box
-        max_out_bytes = plan.memory_report.max_chunk_boxes * bytes_per_box
-
-        allocator = TrackedDeviceAllocator(
-            config.max_vram_bytes, operator_bytes=plan.operator_bytes
-        )
+        allocator, slots, bytes_per_box = _allocate_ring_slots(plan, context=None)
         self._allocator = allocator
 
-        slots: list[RingSlot] = []
-        for s in range(active_slots):
-            slots.append(
-                RingSlot(
-                    slot_id=s,
-                    src_buf=allocator.allocate_host_slot(max_src_bytes),
-                    halo_buf=allocator.allocate_host_slot(max_halo_bytes),
-                    out_buf=allocator.allocate_host_slot(max_out_bytes),
-                    src_nbytes=max_src_bytes,
-                    halo_nbytes=max_halo_bytes,
-                    out_nbytes=max_out_bytes,
-                )
-            )
-
-        total_h2d = 0
-        total_d2h = 0
-        h2d_ms = 0.0
-        compute_ms = 0.0
-        d2h_ms = 0.0
+        total_h2d = total_d2h = 0
+        h2d_ms = compute_ms = d2h_ms = 0.0
         t_wall_start = time.perf_counter()
 
         for c_idx, ch in enumerate(plan.chunks):
             slot = slots[c_idx % active_slots]
 
-            # Stage 1: H2D (gather chunk + halo into fixed slot buffers)
             t0 = time.perf_counter()
+            dt = src_values.dtype
             host_src = _gather_host_contiguous(src_values, owned_selectors[c_idx])
             host_halo = _gather_host_contiguous(src_values, halo_selectors[c_idx])
             src_view = (
-                slot.src_buf[: host_src.nbytes]
-                .view(src_values.dtype)
-                .reshape(host_src.shape)
+                slot.src_buf[: host_src.nbytes].view(dt).reshape(host_src.shape)
             )
             if host_src.nbytes > 0:
                 np.copyto(src_view, host_src)
                 total_h2d += host_src.nbytes
-
             if host_halo.nbytes > 0:
                 halo_view = (
                     slot.halo_buf[: host_halo.nbytes]
-                    .view(src_values.dtype)
+                    .view(dt)
                     .reshape(host_halo.shape)
                 )
                 np.copyto(halo_view, host_halo)
                 total_h2d += host_halo.nbytes
             else:
-                halo_view = np.empty((0, *dof_shape), dtype=src_values.dtype)
+                halo_view = np.empty((0, *dof_shape), dtype=dt)
             h2d_ms += (time.perf_counter() - t0) * 1.0e3
 
-            # Stage 2: Compute on fixed slot views
             t1 = time.perf_counter()
-            out_shape = (ch.n_owned, *dof_shape)
             out_nbytes = ch.n_owned * bytes_per_box
             out_view = (
-                slot.out_buf[:out_nbytes]
-                .view(src_values.dtype)
-                .reshape(out_shape)
+                slot.out_buf[:out_nbytes].view(dt).reshape((ch.n_owned, *dof_shape))
             )
             if zero_outputs and out_nbytes > 0:
                 out_view.fill(0)
             eval_chunk(ch, src_view, halo_view, out_view, None, None)
             compute_ms += (time.perf_counter() - t1) * 1.0e3
 
-            # Stage 3: D2H (commit disjoint output back to host / memmap)
             t2 = time.perf_counter()
-            sel = owned_selectors[c_idx]
-            if isinstance(sel, slice):
-                np.copyto(out_arr[sel], out_view)
-            else:
-                out_arr[sel] = out_view
+            _commit_to_output(out_arr, owned_selectors[c_idx], out_view)
             total_d2h += out_nbytes
             d2h_ms += (time.perf_counter() - t2) * 1.0e3
 
         if isinstance(out_arr, np.memmap):
             out_arr.flush()
 
-        wall_ms = (time.perf_counter() - t_wall_start) * 1.0e3
-        return StreamRunStats(
+        return _make_run_stats(
             n_chunks=plan.n_chunks,
-            n_ring_slots_used=active_slots,
-            total_h2d_bytes=total_h2d,
-            total_d2h_bytes=total_d2h,
-            peak_allocated_device_bytes=allocator.peak_bytes,
-            max_vram_bytes=config.max_vram_bytes,
-            wall_ms=wall_ms,
+            active_slots=active_slots,
+            total_h2d=total_h2d,
+            total_d2h=total_d2h,
+            peak_bytes=allocator.peak_bytes,
+            max_vram_bytes=plan.config.max_vram_bytes,
+            wall_ms=(time.perf_counter() - t_wall_start) * 1.0e3,
             h2d_ms=h2d_ms,
             compute_ms=compute_ms,
             d2h_ms=d2h_ms,
-            achieved_effective_gbs=_compute_effective_gbs(
-                total_h2d, total_d2h, wall_ms
-            ),
-            overlap_efficiency=_compute_runtime_overlap(
-                wall_ms, h2d_ms, compute_ms, d2h_ms, active_slots
-            ),
             backend="cpu",
             used_loopty_ooc=False,
             device_profiling_used=False,
@@ -1544,71 +1445,28 @@ class OutOfCoreSubtreeDriver:
         import pyopencl.array as cla
 
         plan = self.plan
-        config = plan.config
         active_slots = plan.active_ring_slots
-        bytes_per_box = plan.dofs_per_box * config.precision_bytes
-        max_src_bytes = plan.memory_report.max_chunk_boxes * bytes_per_box
-        max_halo_bytes = plan.memory_report.max_halo_boxes * bytes_per_box
-        max_out_bytes = plan.memory_report.max_chunk_boxes * bytes_per_box
-
-        allocator = TrackedDeviceAllocator(
-            config.max_vram_bytes, operator_bytes=plan.operator_bytes
+        allocator, slots, bytes_per_box = _allocate_ring_slots(
+            plan, context=self._context
         )
         self._allocator = allocator
-
-        slots: list[RingSlot] = []
-        for s in range(active_slots):
-            src_buf = allocator.allocate_opencl_buffer(
-                self._context, max_src_bytes, cl.mem_flags.READ_ONLY
-            )
-            halo_buf = allocator.allocate_opencl_buffer(
-                self._context, max_halo_bytes, cl.mem_flags.READ_ONLY
-            )
-            out_buf = allocator.allocate_opencl_buffer(
-                self._context, max_out_bytes, cl.mem_flags.READ_WRITE
-            )
-            slots.append(
-                RingSlot(
-                    slot_id=s,
-                    src_buf=src_buf,
-                    halo_buf=halo_buf,
-                    out_buf=out_buf,
-                    src_nbytes=max_src_bytes,
-                    halo_nbytes=max_halo_bytes,
-                    out_nbytes=max_out_bytes,
-                )
-            )
 
         init_wait = [ev for ev in (wait_for or ()) if ev is not None]
         all_h2d_evs: list[Any] = []
         all_compute_evs: list[Any] = []
         all_d2h_evs: list[Any] = []
-        total_h2d = 0
-        total_d2h = 0
-        host_h2d_ms = 0.0
-        host_compute_ms = 0.0
-        host_d2h_ms = 0.0
+        total_h2d = total_d2h = 0
+        host_h2d_ms = host_compute_ms = host_d2h_ms = 0.0
         prev_compute_ev: Any = None
 
         def _retire_slot(slot: RingSlot) -> None:
-            """Wait for slot's D2H to finish before releasing/reusing slot."""
-            pending_evs = [
-                ev
-                for ev in (
-                    *slot.h2d_events,
-                    slot.compute_event,
-                    slot.d2h_event,
-                )
-                if ev is not None
-            ]
+            evs = (*slot.h2d_events, slot.compute_event, slot.d2h_event)
+            pending_evs = [ev for ev in evs if ev is not None]
             if pending_evs:
                 cl.wait_for_events(pending_evs)
             if slot.pending_commit is not None:
                 stage_arr, dst_sel = slot.pending_commit
-                if isinstance(dst_sel, slice):
-                    np.copyto(out_arr[dst_sel], stage_arr)
-                else:
-                    out_arr[dst_sel] = stage_arr
+                _commit_to_output(out_arr, dst_sel, stage_arr)
                 slot.pending_commit = None
             slot.in_flight_host_refs.clear()
             slot.h2d_events.clear()
@@ -1617,9 +1475,6 @@ class OutOfCoreSubtreeDriver:
 
         for c_idx, ch in enumerate(plan.chunks):
             slot = slots[c_idx % active_slots]
-
-            # Retire previous occupant of this ring slot ONLY after its
-            # ev_d2h completes so slot buffers & host staging refs stay safe.
             if c_idx >= active_slots:
                 _retire_slot(slot)
 
@@ -1627,40 +1482,24 @@ class OutOfCoreSubtreeDriver:
             t_h0 = time.perf_counter()
             host_src = _gather_host_contiguous(src_values, owned_selectors[c_idx])
             host_halo = _gather_host_contiguous(src_values, halo_selectors[c_idx])
-
-            h2d_wait: list[Any] = []
-            if slot.d2h_event is not None:
-                h2d_wait.append(slot.d2h_event)
-            elif c_idx == 0 and init_wait:
-                h2d_wait.extend(init_wait)
-
+            h2d_wait = (
+                [slot.d2h_event] if slot.d2h_event is not None
+                else (list(init_wait) if c_idx == 0 and init_wait else [])
+            )
             step_h2d_evs: list[Any] = []
-            if host_src.nbytes > 0:
-                ev_src = cl.enqueue_copy(
-                    self._h2d_queue,
-                    slot.src_buf,
-                    host_src.ravel(),
-                    is_blocking=False,
-                    wait_for=h2d_wait or None,
-                )
-                step_h2d_evs.append(ev_src)
-                all_h2d_evs.append(ev_src)
-                slot.in_flight_host_refs.append(host_src)
-                total_h2d += host_src.nbytes
-
-            if host_halo.nbytes > 0:
-                ev_halo = cl.enqueue_copy(
-                    self._h2d_queue,
-                    slot.halo_buf,
-                    host_halo.ravel(),
-                    is_blocking=False,
-                    wait_for=h2d_wait or None,
-                )
-                step_h2d_evs.append(ev_halo)
-                all_h2d_evs.append(ev_halo)
-                slot.in_flight_host_refs.append(host_halo)
-                total_h2d += host_halo.nbytes
-
+            for host_buf, dev_buf in (
+                (host_src, slot.src_buf),
+                (host_halo, slot.halo_buf),
+            ):
+                if host_buf.nbytes > 0:
+                    ev = cl.enqueue_copy(
+                        self._h2d_queue, dev_buf, host_buf.ravel(),
+                        is_blocking=False, wait_for=h2d_wait or None,
+                    )
+                    step_h2d_evs.append(ev)
+                    all_h2d_evs.append(ev)
+                    slot.in_flight_host_refs.append(host_buf)
+                    total_h2d += host_buf.nbytes
             if step_h2d_evs:
                 self._h2d_queue.flush()
             slot.h2d_events = step_h2d_evs
@@ -1676,53 +1515,36 @@ class OutOfCoreSubtreeDriver:
             elif c_idx == 0 and init_wait and not step_h2d_evs:
                 compute_wait.extend(init_wait)
 
+            out_shape = (ch.n_owned, *dof_shape)
+            out_nbytes = ch.n_owned * bytes_per_box
             src_dev = cla.Array(
-                self._compute_queue,
-                shape=host_src.shape,
-                dtype=src_values.dtype,
+                self._compute_queue, host_src.shape, src_values.dtype,
                 data=slot.src_buf if host_src.nbytes > 0 else None,
             )
             halo_dev = cla.Array(
-                self._compute_queue,
-                shape=host_halo.shape,
-                dtype=src_values.dtype,
+                self._compute_queue, host_halo.shape, src_values.dtype,
                 data=slot.halo_buf if host_halo.nbytes > 0 else None,
             )
-            out_shape = (ch.n_owned, *dof_shape)
-            out_nbytes = ch.n_owned * bytes_per_box
             out_dev = cla.Array(
-                self._compute_queue,
-                shape=out_shape,
-                dtype=src_values.dtype,
+                self._compute_queue, out_shape, src_values.dtype,
                 data=slot.out_buf if out_nbytes > 0 else None,
             )
-
             if zero_outputs and out_nbytes > 0:
-                fill_ev = cl.enqueue_fill_buffer(
-                    self._compute_queue,
-                    slot.out_buf,
-                    np.uint8(0),
-                    0,
-                    out_nbytes,
-                    wait_for=compute_wait or None,
-                )
-                compute_wait = [fill_ev]
-
+                compute_wait = [
+                    cl.enqueue_fill_buffer(
+                        self._compute_queue, slot.out_buf, np.uint8(0),
+                        0, out_nbytes, wait_for=compute_wait or None,
+                    )
+                ]
             ev_compute = eval_chunk(
-                ch,
-                src_dev,
-                halo_dev,
-                out_dev,
-                self._compute_queue,
-                compute_wait,
+                ch, src_dev, halo_dev, out_dev, self._compute_queue, compute_wait
             )
             if ev_compute is None:
                 ev_compute = cl.enqueue_marker(
                     self._compute_queue, wait_for=compute_wait or None
                 )
             self._compute_queue.flush()
-            slot.compute_event = ev_compute
-            prev_compute_ev = ev_compute
+            slot.compute_event = prev_compute_ev = ev_compute
             all_compute_evs.append(ev_compute)
             host_compute_ms += (time.perf_counter() - t_c0) * 1.0e3
 
@@ -1737,19 +1559,15 @@ class OutOfCoreSubtreeDriver:
                 and bool(out_arr[dst_sel].flags["W"])
             )
             if direct_dma:
-                dma_dst = out_arr[dst_sel]
-                slot.pending_commit = None
+                dma_dst, slot.pending_commit = out_arr[dst_sel], None
             else:
                 dma_dst = np.empty(out_shape, dtype=src_values.dtype)
                 slot.pending_commit = (dma_dst, dst_sel)
 
             if out_nbytes > 0:
                 ev_d2h = cl.enqueue_copy(
-                    self._d2h_queue,
-                    dma_dst.ravel(),
-                    slot.out_buf,
-                    is_blocking=False,
-                    wait_for=[ev_compute],
+                    self._d2h_queue, dma_dst.ravel(), slot.out_buf,
+                    is_blocking=False, wait_for=[ev_compute],
                 )
                 self._d2h_queue.flush()
                 slot.d2h_event = ev_d2h
@@ -1760,52 +1578,38 @@ class OutOfCoreSubtreeDriver:
                 slot.d2h_event = ev_compute
             host_d2h_ms += (time.perf_counter() - t_d0) * 1.0e3
 
-        # Drain remaining in-flight ring slots in chunk order.
-        tail_start = max(0, plan.n_chunks - active_slots)
-        for c_tail in range(tail_start, plan.n_chunks):
+        for c_tail in range(max(0, plan.n_chunks - active_slots), plan.n_chunks):
             _retire_slot(slots[c_tail % active_slots])
-
         if isinstance(out_arr, np.memmap):
             out_arr.flush()
 
         wall_ms = (time.perf_counter() - t_wall_start) * 1.0e3
-
-        # Prefer OpenCL device profiling counters when enabled & available.
-        dev_h2d = [_event_elapsed_ms(ev) for ev in all_h2d_evs]
-        dev_comp = [_event_elapsed_ms(ev) for ev in all_compute_evs]
-        dev_d2h = [_event_elapsed_ms(ev) for ev in all_d2h_evs]
-        prof_ok = (
-            self.profile
-            and all(v is not None for v in dev_comp)
-            and all(v is not None for v in dev_h2d)
-            and all(v is not None for v in dev_d2h)
+        dev_times = (
+            [_event_elapsed_ms(ev) for ev in all_h2d_evs],
+            [_event_elapsed_ms(ev) for ev in all_compute_evs],
+            [_event_elapsed_ms(ev) for ev in all_d2h_evs],
+        )
+        prof_ok = self.profile and all(
+            all(v is not None for v in ts) for ts in dev_times
         )
         if prof_ok:
-            h2d_ms = float(sum(v for v in dev_h2d if v is not None))
-            compute_ms = float(sum(v for v in dev_comp if v is not None))
-            d2h_ms = float(sum(v for v in dev_d2h if v is not None))
+            h2d_ms, compute_ms, d2h_ms = (
+                float(sum(v for v in ts if v is not None)) for ts in dev_times
+            )
         else:
-            h2d_ms = host_h2d_ms
-            compute_ms = host_compute_ms
-            d2h_ms = host_d2h_ms
+            h2d_ms, compute_ms, d2h_ms = host_h2d_ms, host_compute_ms, host_d2h_ms
 
-        return StreamRunStats(
+        return _make_run_stats(
             n_chunks=plan.n_chunks,
-            n_ring_slots_used=active_slots,
-            total_h2d_bytes=total_h2d,
-            total_d2h_bytes=total_d2h,
-            peak_allocated_device_bytes=allocator.peak_bytes,
-            max_vram_bytes=config.max_vram_bytes,
+            active_slots=active_slots,
+            total_h2d=total_h2d,
+            total_d2h=total_d2h,
+            peak_bytes=allocator.peak_bytes,
+            max_vram_bytes=plan.config.max_vram_bytes,
             wall_ms=wall_ms,
             h2d_ms=h2d_ms,
             compute_ms=compute_ms,
             d2h_ms=d2h_ms,
-            achieved_effective_gbs=_compute_effective_gbs(
-                total_h2d, total_d2h, wall_ms
-            ),
-            overlap_efficiency=_compute_runtime_overlap(
-                wall_ms, h2d_ms, compute_ms, d2h_ms, active_slots
-            ),
             backend="opencl",
             used_loopty_ooc=False,
             device_profiling_used=bool(prof_ok),
@@ -1843,8 +1647,8 @@ class OutOfCoreSubtreeDriver:
         wait_for:
             Optional initial OpenCL events to wait on before chunk 0.
         """
-        box_to_row, dof_shape, out_arr, memmap_used = (
-            self._resolve_array_layout(src_values, out_values)
+        box_to_row, dof_shape, out_arr, memmap_used = self._resolve_array_layout(
+            src_values, out_values
         )
         owned_selectors = [
             _box_ids_to_array_selector(ch.owned_boxes, box_to_row)
@@ -1854,50 +1658,21 @@ class OutOfCoreSubtreeDriver:
             _box_ids_to_array_selector(ch.halo_boxes, box_to_row)
             for ch in self.plan.chunks
         ]
-        self._verify_disjoint_coverage(
-            owned_selectors, int(src_values.shape[0])
-        )
+        self._verify_disjoint_coverage(owned_selectors, int(src_values.shape[0]))
 
-        loopty_ooc = (
-            _try_import_loopty_ooc() if self.prefer_loopty_ooc else None
+        loopty_ooc = _try_import_loopty_ooc() if self.prefer_loopty_ooc else None
+        common = (
+            src_values, out_arr, eval_chunk, owned_selectors, halo_selectors,
+            dof_shape, zero_outputs,
         )
         if loopty_ooc is not None:
             stats = self._run_via_loopty_ooc(
-                loopty_ooc,
-                src_values,
-                out_arr,
-                eval_chunk,
-                owned_selectors,
-                halo_selectors,
-                dof_shape,
-                zero_outputs,
-                wait_for,
-                memmap_used,
+                loopty_ooc, *common, wait_for, memmap_used
             )
         elif self.backend == "opencl":
-            stats = self._run_builtin_opencl(
-                src_values,
-                out_arr,
-                eval_chunk,
-                owned_selectors,
-                halo_selectors,
-                dof_shape,
-                zero_outputs,
-                wait_for,
-                memmap_used,
-            )
+            stats = self._run_builtin_opencl(*common, wait_for, memmap_used)
         else:
-            stats = self._run_builtin_cpu(
-                src_values,
-                out_arr,
-                eval_chunk,
-                owned_selectors,
-                halo_selectors,
-                dof_shape,
-                zero_outputs,
-                memmap_used,
-            )
-
+            stats = self._run_builtin_cpu(*common, memmap_used)
         self._last_stats = stats
         return out_arr, stats
 
@@ -1928,85 +1703,59 @@ class List1ChunkContext:
     n_halo: int
 
 
-def _build_chunk_list1_contexts(
-    plan: SubtreeChunkPlan,
-) -> list[List1ChunkContext]:
+def _build_chunk_list1_contexts(plan: SubtreeChunkPlan) -> list[List1ChunkContext]:
     """Extract exact disjoint per-chunk List-1 pair contexts."""
     assert plan.traversal_plan is not None
     active_plan = plan.traversal_plan
     geom = active_plan.geometry
-
     all_t, all_s = active_plan.query_list1_pairs(queue=None)
     chunk_of_box = np.full(geom.n_boxes, -1, dtype=np.int32)
     for ch in plan.chunks:
         chunk_of_box[ch.owned_boxes] = ch.chunk_index
 
-    n_chunks = plan.n_chunks
+    offsets = np.zeros(plan.n_chunks + 1, dtype=np.intp)
     if all_t.size > 0:
         pair_chunks = chunk_of_box[all_t]
         order = np.argsort(pair_chunks, kind="stable")
-        sorted_t = all_t[order]
-        sorted_s = all_s[order]
-        counts = np.bincount(pair_chunks, minlength=n_chunks)
-        offsets = np.zeros(n_chunks + 1, dtype=np.intp)
-        np.cumsum(counts, out=offsets[1:])
+        sorted_t, sorted_s = all_t[order], all_s[order]
+        np.cumsum(np.bincount(pair_chunks, minlength=plan.n_chunks), out=offsets[1:])
     else:
-        sorted_t = np.empty(0, dtype=np.int32)
-        sorted_s = np.empty(0, dtype=np.int32)
-        offsets = np.zeros(n_chunks + 1, dtype=np.intp)
+        sorted_t = sorted_s = np.empty(0, dtype=np.int32)
 
     local_of_box = np.full(geom.n_boxes, -1, dtype=np.int32)
     contexts: list[List1ChunkContext] = []
-
     for ch in plan.chunks:
-        cid = ch.chunk_index
-        owned = ch.owned_boxes
-        halo = ch.halo_boxes
-        n_owned = ch.n_owned
-        n_halo = ch.n_halo
-
-        p0 = int(offsets[cid])
-        p1 = int(offsets[cid + 1])
+        cid, owned, halo, n_owned, n_halo = (
+            ch.chunk_index, ch.owned_boxes, ch.halo_boxes, ch.n_owned, ch.n_halo
+        )
+        p0, p1 = int(offsets[cid]), int(offsets[cid + 1])
         t_boxes = np.ascontiguousarray(sorted_t[p0:p1], dtype=np.int32)
         s_boxes = np.ascontiguousarray(sorted_s[p0:p1], dtype=np.int32)
 
-        # Map global box IDs to chunk-local indices [0, n_owned + n_halo).
         local_of_box[owned] = np.arange(n_owned, dtype=np.int32)
         if n_halo > 0:
-            local_of_box[halo] = np.arange(
-                n_owned, n_owned + n_halo, dtype=np.int32
-            )
+            local_of_box[halo] = np.arange(n_owned, n_owned + n_halo, dtype=np.int32)
 
         local_t = np.ascontiguousarray(local_of_box[t_boxes], dtype=np.int32)
         local_s = np.ascontiguousarray(local_of_box[s_boxes], dtype=np.int32)
-        if (t_boxes.size > 0) and (
-            np.any(local_t < 0)
-            or np.any(local_t >= n_owned)
-            or np.any(local_s < 0)
+        if t_boxes.size > 0 and (
+            np.any(local_t < 0) or np.any(local_t >= n_owned) or np.any(local_s < 0)
         ):
             raise RuntimeError(
-                f"chunk {cid}: List-1 pair references box outside "
-                "owned union halo"
+                f"chunk {cid}: List-1 pair references box outside owned union halo"
             )
 
-        # Reset modified entries so stale mappings can never leak across chunks.
         local_of_box[owned] = -1
         if n_halo > 0:
             local_of_box[halo] = -1
 
         contexts.append(
             List1ChunkContext(
-                chunk_spec=ch,
-                geometry=geom,
-                pair_target_boxes=t_boxes,
-                pair_source_boxes=s_boxes,
-                pair_local_targets=local_t,
-                pair_local_sources=local_s,
-                n_owned=n_owned,
-                n_halo=n_halo,
+                chunk_spec=ch, geometry=geom, pair_target_boxes=t_boxes,
+                pair_source_boxes=s_boxes, pair_local_targets=local_t,
+                pair_local_sources=local_s, n_owned=n_owned, n_halo=n_halo,
             )
         )
-
     return contexts
 
 
@@ -2068,16 +1817,10 @@ def stream_list1_out_of_core(
             f"src_values must be at least 1D, got shape {src_values.shape!r}"
         )
     dof_shape = tuple(int(d) for d in src_values.shape[1:])
-    dofs_per_box = math.prod(dof_shape) if dof_shape else 1
-
     plan = plan_subtree_stream(
-        geom,
-        config=config,
-        dofs_per_box=dofs_per_box,
-        operator_bytes=operator_bytes,
-        halo_scope="list1",
-        traversal_plan=traversal_plan,
-        queue=queue,
+        geom, config=config, dofs_per_box=math.prod(dof_shape) if dof_shape else 1,
+        operator_bytes=operator_bytes, halo_scope="list1",
+        traversal_plan=traversal_plan, queue=queue,
     )
     list1_contexts = _build_chunk_list1_contexts(plan)
     n_pos = _count_positional_params(interaction_fn)
@@ -2093,27 +1836,23 @@ def stream_list1_out_of_core(
     ) -> Any:
         ctx = list1_contexts[chunk_spec.chunk_index]
         if is_device_chunk_fn:
-            return interaction_fn(
-                ctx, src_dev, halo_src_dev, out_dev, q, wait_for
-            )
+            return interaction_fn(ctx, src_dev, halo_src_dev, out_dev, q, wait_for)
 
-        # Pairwise host interaction helper path (works on both CPU and OpenCL).
         if q is not None:
             import pyopencl as cl
 
             if wait_for:
                 cl.wait_for_events(list(wait_for))
-            src_host = src_dev.get(queue=q) if src_dev.size > 0 else np.empty(
-                src_dev.shape, dtype=src_dev.dtype
+            src_host = (
+                src_dev.get(queue=q) if src_dev.size > 0
+                else np.empty(src_dev.shape, dtype=src_dev.dtype)
             )
             halo_host = (
-                halo_src_dev.get(queue=q)
-                if halo_src_dev.size > 0
+                halo_src_dev.get(queue=q) if halo_src_dev.size > 0
                 else np.empty(halo_src_dev.shape, dtype=halo_src_dev.dtype)
             )
         else:
-            src_host = src_dev
-            halo_host = halo_src_dev
+            src_host, halo_host = src_dev, halo_src_dev
 
         combined = (
             np.concatenate([src_host, halo_host], axis=0)
@@ -2122,50 +1861,36 @@ def stream_list1_out_of_core(
         )
         out_host = np.zeros(out_dev.shape, dtype=out_dev.dtype)
         if ctx.pair_target_boxes.size > 0:
-            pair_src = combined[ctx.pair_local_sources]
-            if n_pos == 4:
-                contrib = np.asarray(
-                    interaction_fn(
-                        geom,
-                        ctx.pair_target_boxes,
-                        ctx.pair_source_boxes,
-                        pair_src,
-                    ),
-                    dtype=out_dev.dtype,
-                )
-            else:
-                contrib = np.asarray(
-                    interaction_fn(
-                        ctx.pair_target_boxes,
-                        ctx.pair_source_boxes,
-                        pair_src,
-                    ),
-                    dtype=out_dev.dtype,
-                )
-            np.add.at(out_host, ctx.pair_local_targets, contrib)
+            args = (
+                ctx.pair_target_boxes,
+                ctx.pair_source_boxes,
+                combined[ctx.pair_local_sources],
+            )
+            raw = (
+                interaction_fn(geom, *args)
+                if n_pos == 4
+                else interaction_fn(*args)
+            )
+            np.add.at(
+                out_host,
+                ctx.pair_local_targets,
+                np.asarray(raw, dtype=out_dev.dtype),
+            )
 
         if q is not None:
             import pyopencl as cl
 
             if out_host.nbytes == 0:
                 return cl.enqueue_marker(q)
-            return cl.enqueue_copy(
-                q, out_dev.data, out_host, is_blocking=False
-            )
+            return cl.enqueue_copy(q, out_dev.data, out_host, is_blocking=False)
         np.copyto(out_dev, out_host)
         return None
 
     driver = OutOfCoreSubtreeDriver(
-        plan,
-        queue=queue,
-        profile=profile,
-        prefer_loopty_ooc=prefer_loopty_ooc,
+        plan, queue=queue, profile=profile, prefer_loopty_ooc=prefer_loopty_ooc
     )
     out_arr, stats = driver.execute(
-        src_values,
-        _eval_chunk,
-        out_values=out_values,
-        zero_outputs=True,
+        src_values, _eval_chunk, out_values=out_values, zero_outputs=True
     )
     return out_arr, plan, stats
 
