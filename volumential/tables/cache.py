@@ -53,7 +53,8 @@ TABLE_CACHE_SCHEMA_VERSION = "5.0"
 #: value.  A larger payload is stored in chunks of at most this many bytes
 #: (and never more than half the connection's ``SQLITE_LIMIT_LENGTH``, the
 #: largest value SQLite accepts, 1e9 bytes by default), with a small manifest
-#: in the record's ``payload`` column; reading reassembles and verifies it.
+#: in the record's ``payload`` column; reading reassembles it and checks its
+#: length and CRC-32 before the record's own checksum is checked as usual.
 #: The serialized bytes, and so every stored array and checksum, are the same
 #: either way.
 PAYLOAD_CHUNK_BYTES = 1 << 28
@@ -947,7 +948,7 @@ class NearFieldInteractionTableManager:
                 offset += len(data)
             if offset != total:
                 return None
-            if hashlib.sha256(payload).hexdigest() != manifest["sha256"]:
+            if (zlib.crc32(payload) & 0xFFFFFFFF) != int(manifest["crc32"]):
                 return None
         except (KeyError, TypeError, ValueError, UnicodeDecodeError):
             return None
@@ -969,7 +970,7 @@ class NearFieldInteractionTableManager:
                     "n_chunks": len(chunks),
                     "total_bytes": len(view),
                     "chunk_bytes": chunk_bytes,
-                    "sha256": hashlib.sha256(view).hexdigest(),
+                    "crc32": zlib.crc32(view) & 0xFFFFFFFF,
                 },
                 sort_keys=True,
             ).encode("utf-8")
