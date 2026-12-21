@@ -563,6 +563,31 @@ def test_npy_members_read_as_numpy_reads_them():
         cache_mod._read_npy_member(memoryview(buf.getvalue()))
 
 
+def test_npy_members_of_zero_width_dtypes_read_as_numpy_reads_them():
+    import io
+
+    from numpy.lib import format as npy_format
+
+    for arr in (np.empty(3, dtype="V0"), np.empty((2, 3), dtype="V0"),
+                np.empty(0, dtype="V0")):
+        for version in ((1, 0), (2, 0), (3, 0)):
+            buf = io.BytesIO()
+            npy_format.write_array(buf, arr, version=version)
+            raw = buf.getvalue()
+            want = npy_format.read_array(io.BytesIO(raw), allow_pickle=False)
+            got = cache_mod._read_npy_member(memoryview(raw))
+            assert got.dtype == want.dtype and got.shape == want.shape
+
+    # the same members inside an archive, as a cached payload holds them
+    buf = io.BytesIO()
+    np.savez(buf, empty=np.empty(3, dtype="V0"), values=np.arange(4.0))
+    (got,) = cache_mod.decompress_orbit_blobs([buf.getvalue()])
+    with np.load(io.BytesIO(buf.getvalue())) as want:
+        assert got["empty"].dtype == want["empty"].dtype
+        assert got["empty"].shape == want["empty"].shape == (3,)
+        assert _same(got["values"], want["values"])
+
+
 def test_an_existing_cache_without_the_chunk_table_keeps_working(tmp_path):
     path = str(tmp_path / "nft.sqlite")
     with NearFieldInteractionTableManager(path, root_extent=1.0,
