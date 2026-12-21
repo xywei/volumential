@@ -309,6 +309,34 @@ Diagnostics
   ({doc}`user-guide/volume-fmm-workflow`).
 
 Infrastructure
+: [#346](https://github.com/xywei/volumential/pull/346) — make
+  `Testing (Linux)` run the whole suite and report it. From 2026-12-18 the
+  runner shut down about four fifths of the way through every run, and the
+  rest of the suite, the JUnit file and the artifacts were lost. The cause
+  was one test, whose monkeypatched `Array.get` failed an `assert` whose
+  report calls `get` again, without bound at `-vv`; it now records the sizes
+  it reads back and asserts on them afterwards. The suite runs in three
+  shards on three runners (`.github/scripts/run_pytest_shard.sh`), each on
+  four xdist workers with one PoCL thread each, at `-v`, with
+  `--durations=25`, beside a memory guard
+  (`.github/scripts/memory_guard.sh`) that turns a runaway test into one
+  crashed worker, reported by name. A documentation-only pull
+  request skips the type-check, Loopty, test and smoke jobs; runs on `main`
+  are no longer cancelled by the next push; every job has a timeout
+  ({doc}`development/ci`). Running the whole suite again surfaced two
+  failures it had been hiding, both fixed: the PDE-conforming setup checked
+  the parity symmetry of a residual matrix against the residual's own scale,
+  so the rounding of the product it subtracts failed the check at order 10
+  on CPUs whose BLAS uses AVX-512, and a test compared the wall times of a
+  parallel and a sequential decompression while other xdist workers held
+  every core. Two failures that #349 and #351 brought are fixed too:
+  `_ensure_interpolation_target_coverage` again returns without a host copy
+  for an empty multiplicity, and a muted-bubble test clears the memoized
+  decomposition before it patches the pivots. The DMK raw-loopy gate, which
+  failed on a manual `WeakKeyDictionary` until #348, now also runs in the
+  Loopty & Architecture Check job. **What changes for existing callers:** the PDE-conforming setup
+  no longer raises `RuntimeError` on the residual parity check where only
+  rounding breaks the symmetry; nothing else.
 : [#257](https://github.com/xywei/volumential/pull/257) — key the kernel
   cache on the code that generates the kernels, and make Volumential's cache
   switches work. `KERNEL_VERSION` now carries a hash of the content of the
