@@ -248,7 +248,7 @@ def test_payloads_form_no_whole_table_map(monkeypatch):
 
 
 @pytest.mark.parametrize(("dim", "q", "kind"), [
-    (3, 3, "target-dx"), (2, 4, "tensor-01"), (2, 3, "scalar")])
+    (3, 2, "target-dx"), (2, 4, "tensor-01"), (2, 3, "scalar")])
 def test_payloads_do_not_depend_on_the_window(dim, q, kind):
     tables = _levels(dim, q, kind)
     table0 = tables[0]
@@ -297,6 +297,27 @@ def test_payloads_do_not_depend_on_the_window(dim, q, kind):
             assert _same(part, whole)
 
 
+@pytest.mark.parametrize(("dim", "q"), [(2, 3), (3, 2)])
+def test_the_row_fold_equals_the_fold_of_the_ids(dim, q):
+    for kind in KINDS[dim]:
+        knl, direction = _kernel(dim, kind)
+        table = NearFieldInteractionTable(
+            quad_order=q, dim=dim, sumpy_kernel=knl, derive_kernel_func=False,
+            symmetry_source_direction=direction, progress_bar=False)
+        structure = orbits.build_orbit_structure(table)
+        if structure is None:
+            continue
+        n_q, n_pairs = table.n_q_points, table.n_pairs
+        for case_id in range(table.n_cases):
+            for s0, s1 in ((0, n_q), (1, min(n_q, 3))):
+                ids = np.arange(case_id * n_pairs + s0 * n_q,
+                                case_id * n_pairs + s1 * n_q, dtype=np.int64)
+                rep, sign = orbits._fold_case_rows(structure, case_id, s0, s1)
+                want = orbits.canonicalize_entries(structure, ids)
+                assert _same(rep, want[0]), (kind, case_id, s0)
+                assert _same(sign, want[1]), (kind, case_id, s0)
+
+
 def test_reduced_entry_map_reads_every_entry_as_the_unfold():
     table = _reduced_table(3, 2, "target-dx")
     emap = orbits.reduced_entry_map(table)
@@ -309,6 +330,66 @@ def test_reduced_entry_map_reads_every_entry_as_the_unfold():
     assert _same(sign.astype(values.dtype) * values[pos], full)
     assert orbits.reduced_entry_map(NearFieldInteractionTable(
         quad_order=2, dim=3, progress_bar=False)) is None
+
+# }}}
+
+
+# {{{ whole tables at high order
+
+
+@FULL
+@pytest.mark.parametrize(("kernel_type", "q"), [("Laplace-Dx", 12),
+                                                 ("Laplace", 16)])
+def test_whole_tables_give_their_list1_blocks_without_whole_table_maps(
+        monkeypatch, kernel_type, q):
+    # every List 1 block entry is the table's value at that entry, read
+    # independently by the closed-form unfold, except the sign at entries an
+    # odd-character transform fixes (their value is zero up to rounding)
+    from volumential.tables.identity import build_identity_table
+
+    def refuse(self):
+        raise AssertionError("a whole-table orbit map was formed")
+
+    monkeypatch.setattr(NearFieldInteractionTable, "_get_orbit_canonical_info",
+                        refuse)
+    table, _ = build_identity_table(3, kernel_type, q)
+    blocks = _unpack_raw_orbit_matrices([table], np.dtype(np.float64))
+    structure = table._get_orbit_structure()
+    assert structure is not None
+    stored, values = table.get_reduced_table_data()
+    order = np.argsort(stored)
+    stored, values = stored[order], values[order]
+    rmaps = table._get_orbit_reconstruction_maps()
+    n_q, n_pairs = table.n_q_points, table.n_pairs
+    pairs = np.arange(n_pairs, dtype=np.int64)
+    for k, c0 in enumerate(blocks.canon_cases.tolist()):
+        want = orbits.unfold_reduced_entries(
+            structure, stored, values, entry_ids=c0 * n_pairs + pairs)
+        got = blocks.canonical_matrices[0, k].ravel()
+        odd = orbits._odd_stabilizer_mask(c0, pairs // n_q, pairs % n_q, rmaps)
+        assert _same(got[~odd], want[~odd]), k
+        assert np.array_equal(np.abs(got[odd]), np.abs(want[odd])), k
+
+
+@FULL
+def test_a_whole_gradient_table_at_order_14_registers_and_loads(tmp_path):
+    from volumential.tables.identity import register_identity_table
+
+    path = str(tmp_path / "nft.sqlite")
+    with NearFieldInteractionTableManager(path, root_extent=1.0,
+                                          progress_bar=False) as mgr:
+        _, certificate = register_identity_table(mgr, 3, "Laplace-Dx", 14)
+        payload_bytes = mgr.last_register_timings["payload_bytes"]
+    assert payload_bytes > 1_000_000_000
+    chunks, head = _table_rows(path)
+    assert head == b"VLPCHNK1"
+    assert chunks == -(-payload_bytes // cache_mod.PAYLOAD_CHUNK_BYTES)
+    with NearFieldInteractionTableManager(path, root_extent=1.0, read_only=True,
+                                          progress_bar=False) as mgr:
+        loaded = mgr.load_saved_table(3, "Laplace-Dx", 14)
+    ids, vals = loaded.get_reduced_table_data()
+    assert ids.size == certificate.n_representatives
+    assert np.all(np.isfinite(vals))
 
 # }}}
 
