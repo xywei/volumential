@@ -508,6 +508,38 @@ def test_a_damaged_chunked_payload_is_rebuilt_or_refused(tmp_path):
     assert _table_rows(path)[0] == 0
 
 
+def test_npy_members_read_as_numpy_reads_them():
+    import io
+
+    from numpy.lib import format as npy_format
+
+    rng = np.random.default_rng(4)
+    arrays = [rng.standard_normal(7), rng.standard_normal(5).astype(">f4"),
+              (rng.standard_normal(6) + 1j).astype(np.complex128),
+              np.arange(12, dtype=np.int64).reshape(3, 4),
+              np.asfortranarray(rng.standard_normal((3, 5))),
+              np.array(["identity"]), np.array(3.5), np.empty(0),
+              np.empty((0, 4), dtype=np.int32)]
+    for arr in arrays:
+        for version in ((1, 0), (2, 0), (3, 0)):
+            buf = io.BytesIO()
+            npy_format.write_array(buf, arr, version=version)
+            raw = buf.getvalue()
+            want = npy_format.read_array(io.BytesIO(raw), allow_pickle=False)
+            got = cache_mod._read_npy_member(memoryview(raw))
+            assert got.dtype == want.dtype and got.shape == want.shape
+            assert got.flags.f_contiguous == want.flags.f_contiguous
+            assert got.flags.writeable
+            assert got.tobytes(order="A") == want.tobytes(order="A")
+            with pytest.raises(ValueError):
+                cache_mod._read_npy_member(memoryview(raw)[:-1] if arr.size
+                                           else memoryview(raw)[:8])
+    buf = io.BytesIO()
+    npy_format.write_array(buf, np.array([{}], dtype=object), allow_pickle=True)
+    with pytest.raises(ValueError):
+        cache_mod._read_npy_member(memoryview(buf.getvalue()))
+
+
 def test_an_existing_cache_without_the_chunk_table_keeps_working(tmp_path):
     path = str(tmp_path / "nft.sqlite")
     with NearFieldInteractionTableManager(path, root_extent=1.0,
