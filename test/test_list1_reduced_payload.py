@@ -508,6 +508,29 @@ def test_a_damaged_chunked_payload_is_rebuilt_or_refused(tmp_path):
     assert _table_rows(path)[0] == 0
 
 
+@pytest.mark.parametrize("chunk_index", [0, -1])
+def test_an_altered_chunk_is_refused(tmp_path, chunk_index):
+    path = str(tmp_path / "nft.sqlite")
+    with NearFieldInteractionTableManager(path, root_extent=1.0,
+                                          progress_bar=False) as mgr:
+        mgr.datafile.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
+        mgr.get_table(2, "Laplace", 4)
+    con = sqlite3.connect(path)
+    index, data = con.execute(
+        "SELECT chunk_index, data FROM nearfield_cache_payload_chunks "
+        "ORDER BY chunk_index").fetchall()[chunk_index]
+    data = bytearray(data)
+    data[len(data) // 2] ^= 0x01
+    con.execute("UPDATE nearfield_cache_payload_chunks SET data=? "
+                "WHERE chunk_index=?", (bytes(data), index))
+    con.commit()
+    con.close()
+    with (NearFieldInteractionTableManager(path, root_extent=1.0, read_only=True,
+                                           progress_bar=False) as mgr,
+          pytest.raises(KeyError, match="corrupted")):
+        mgr.load_saved_table(2, "Laplace", 4)
+
+
 def test_npy_members_read_as_numpy_reads_them():
     import io
 
