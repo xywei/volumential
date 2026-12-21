@@ -9,6 +9,7 @@ May import from ``volumential._runtime``, :mod:`volumential.kernels`, and
 """
 
 from volumential.tables.cache import (
+    PAYLOAD_CHUNK_BYTES,
     TABLE_CACHE_SCHEMA_VERSION,
     KernelSpec,
     NearFieldInteractionTableManager,
@@ -108,6 +109,7 @@ __all__ = [
     "DUFFY_BUILD_ROUTINGS",
     "EXTERNAL_TABLE_BUILD_METHOD",
     "ORBIT_BLOCK_WINDOW_ENTRIES",
+    "PAYLOAD_CHUNK_BYTES",
     "TABLE_CACHE_SCHEMA_VERSION",
     "WINDOW_COVERAGE_RELATIVE_TOLERANCE",
     "DuffyBuildConfig",

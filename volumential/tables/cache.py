@@ -49,6 +49,16 @@ _VALID_BUILDERS = ("auto", "identity", "duffy")
 _IDENTITY_BENIGN_TABLE_KWARGS = frozenset({"progress_bar", "queue", "cl_ctx", "verbose"})
 TABLE_CACHE_SCHEMA_VERSION = "5.0"
 
+#: Largest serialized table payload, in bytes, the cache stores as one SQLite
+#: value.  A larger payload is stored in chunks of at most this many bytes
+#: (and never more than half the connection's ``SQLITE_LIMIT_LENGTH``, the
+#: largest value SQLite accepts, 1e9 bytes by default), with a small manifest
+#: in the record's ``payload`` column; reading reassembles and verifies it.
+#: The serialized bytes, and so every stored array and checksum, are the same
+#: either way.
+PAYLOAD_CHUNK_BYTES = 1 << 28
+_PAYLOAD_MANIFEST_MAGIC = b"VLPCHNK1"
+
 _PAYLOAD_OWNED_ATTRIBUTES = frozenset({
     "build_routing",
     "build_fallback_reason",
@@ -396,6 +406,14 @@ def decompress_orbit_blobs(blobs, *, max_workers=None):
     return decoded
 
 
+def _is_payload_manifest(blob):
+    """Whether a record's ``payload`` value is the manifest of a chunked payload."""
+    if blob is None:
+        return False
+    head = memoryview(blob).cast("B")[:len(_PAYLOAD_MANIFEST_MAGIC)]
+    return bytes(head) == _PAYLOAD_MANIFEST_MAGIC
+
+
 def _payload_checksum_arrays(payload):
     if "reduced_entry_ids" in payload and "reduced_data" in payload:
         return payload["reduced_entry_ids"], payload["reduced_data"]
@@ -681,6 +699,23 @@ class NearFieldInteractionTableManager:
         )
         self.datafile.execute(
             """
+            CREATE TABLE IF NOT EXISTS nearfield_cache_payload_chunks (
+                dim INTEGER NOT NULL,
+                kernel_type TEXT NOT NULL,
+                q_order INTEGER NOT NULL,
+                source_box_level INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (dim, kernel_type, q_order, source_box_level, chunk_index),
+                FOREIGN KEY (dim, kernel_type, q_order, source_box_level)
+                    REFERENCES nearfield_cache (
+                        dim, kernel_type, q_order, source_box_level
+                    ) ON DELETE CASCADE
+            )
+            """
+        )
+        self.datafile.execute(
+            """
             CREATE TABLE IF NOT EXISTS nearfield_cache_meta (
                 key TEXT PRIMARY KEY,
                 value_type TEXT NOT NULL,
@@ -836,13 +871,74 @@ class NearFieldInteractionTableManager:
                 r["key"]: _deserialize_scalar(r["value_type"], r["value_text"])
                 for r in rows
             }
+            if record is not None and _is_payload_manifest(record["payload"]):
+                record = dict(record)
+                record["payload"] = self._read_payload_chunks(key, record["payload"])
         finally:
             if started and conn.in_transaction:
                 conn.execute("ROLLBACK")
         return record, loaded_kwargs
 
+    def _payload_chunk_bytes(self):
+        """Bytes per stored payload chunk for this connection."""
+        limit = self.datafile.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        return max(1, min(int(PAYLOAD_CHUNK_BYTES), int(limit) // 2))
+
+    def _read_payload_chunks(self, key, manifest_blob):
+        """Reassemble a chunked payload, or ``None`` if it is incomplete or altered."""
+        try:
+            manifest = json.loads(
+                bytes(manifest_blob[len(_PAYLOAD_MANIFEST_MAGIC):]).decode("utf-8")
+            )
+            n_chunks = int(manifest["n_chunks"])
+            total = int(manifest["total_bytes"])
+            if not self._table_exists("nearfield_cache_payload_chunks"):
+                return None
+            payload = bytearray(total)
+            offset = 0
+            for index in range(n_chunks):
+                row = self.datafile.execute(
+                    "SELECT data FROM nearfield_cache_payload_chunks WHERE dim=? "
+                    "AND kernel_type=? AND q_order=? AND source_box_level=? "
+                    "AND chunk_index=?",
+                    (*key, index),
+                ).fetchone()
+                if row is None:
+                    return None
+                data = memoryview(row["data"]).cast("B")
+                if offset + len(data) > total:
+                    return None
+                payload[offset:offset + len(data)] = data
+                offset += len(data)
+            if offset != total:
+                return None
+            if hashlib.sha256(payload).hexdigest() != manifest["sha256"]:
+                return None
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+            return None
+        return payload
+
     def _write_cache_entry(self, req, record_values, cache_kwargs):
         conn = self.datafile
+        payload = record_values[-1]
+        chunk_bytes = self._payload_chunk_bytes()
+        chunks = None
+        if payload is not None and len(payload) > chunk_bytes:
+            view = memoryview(payload).cast("B")
+            chunks = [
+                view[start:start + chunk_bytes]
+                for start in range(0, len(view), chunk_bytes)
+            ]
+            manifest = _PAYLOAD_MANIFEST_MAGIC + json.dumps(
+                {
+                    "n_chunks": len(chunks),
+                    "total_bytes": len(view),
+                    "chunk_bytes": chunk_bytes,
+                    "sha256": hashlib.sha256(view).hexdigest(),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+            record_values = (*record_values[:-1], manifest)
         had_tx = conn.in_transaction
         conn.execute("SAVEPOINT table_cache_entry")
         try:
@@ -869,6 +965,20 @@ class NearFieldInteractionTableManager:
                 """,
                 record_values,
             )
+            # an update in place does not cascade: a slot never keeps the
+            # chunks of the payload it had before
+            conn.execute(
+                "DELETE FROM nearfield_cache_payload_chunks WHERE dim=? "
+                "AND kernel_type=? AND q_order=? AND source_box_level=?",
+                self._slot_key(req),
+            )
+            for index, data in enumerate(chunks or ()):
+                conn.execute(
+                    "INSERT INTO nearfield_cache_payload_chunks "
+                    "(dim, kernel_type, q_order, source_box_level, chunk_index, data) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (*self._slot_key(req), index, data),
+                )
             conn.execute(
                 "DELETE FROM nearfield_cache_kwargs WHERE dim=? AND kernel_type=? "
                 "AND q_order=? AND source_box_level=?",
@@ -1605,6 +1715,8 @@ class NearFieldInteractionTableManager:
 
         kernel_bundle = self._resolve_kernel_bundle(req, kwargs, require_sumpy_kernel=False)
         payload_blob = record["payload"]
+        if payload_blob is None and isinstance(record, dict):
+            raise KeyError("table cache payload is corrupted")
         if not payload_blob:
             raise KeyError("table cache payload is missing")
         return kernel_bundle, payload_blob
