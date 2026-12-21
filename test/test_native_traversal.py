@@ -669,4 +669,73 @@ def test_auto_selection_and_memory_report() -> None:
     assert mean_l1_morton < 0.4 * mean_l1_raw
 
 
+def test_auto_cost_model_selects_dual_tree_on_clustered_balanced_trees() -> None:
+    """Cost-model auto selector blends morton, dual_tree, and explicit_csr."""
+    # 1) Uniform 3D tree -> implicit_morton (single RHS), explicit_csr (multi-RHS)
+    u3 = build_uniform_tree_geometry(3, 4)
+    p_u1 = build_traversal_plan(u3, mode="auto", n_rhs_hint=1)
+    assert p_u1.resolved_mode == "implicit_morton"
+    assert p_u1.memory_report.leaf_level_span == 0
+    assert p_u1.memory_report.spatial_occupancy == pytest.approx(1.0)
+    costs_u1 = dict(p_u1.memory_report.mode_cost_estimates)
+    assert costs_u1["implicit_morton"] == min(costs_u1.values())
+
+    p_u12 = build_traversal_plan(u3, mode="auto", n_rhs_hint=12)
+    assert p_u12.resolved_mode == "explicit_csr"
+    costs_u12 = dict(p_u12.memory_report.mode_cost_estimates)
+    assert costs_u12["explicit_csr"] == min(costs_u12.values())
+
+    # 2) Deeply adaptive / clustered 2:1-balanced 3D tree -> dual_tree for R=1
+    clustered = build_adaptive_tree_geometry(
+        3,
+        max_level=6,
+        balanced=True,
+        refine_centers=np.array([[0.05, 0.05, 0.05]], dtype=np.float64),
+        refine_radius=0.04,
+    )
+    p_cl = build_traversal_plan(clustered, mode="auto", n_rhs_hint=1)
+    rep_cl = p_cl.memory_report
+    assert rep_cl.is_2to1_balanced
+    assert rep_cl.leaf_level_span >= 3
+    assert rep_cl.spatial_occupancy < 0.4
+    assert p_cl.resolved_mode == "dual_tree"
+    costs_cl = dict(rep_cl.mode_cost_estimates)
+    assert costs_cl["dual_tree"] < costs_cl["implicit_morton"]
+
+    # Exact parity across all 3 concrete modes on the clustered 2:1 tree!
+    p_cl_morton = build_traversal_plan(clustered, mode="implicit_morton")
+    p_cl_csr = build_traversal_plan(clustered, mode="explicit_csr")
+    for q_name in (
+        "query_list1_pairs",
+        "query_list2_pairs",
+        "query_list3_pairs",
+        "query_list4_pairs",
+    ):
+        ref = _pair_set(*getattr(p_cl_morton, q_name)())
+        assert _pair_set(*getattr(p_cl, q_name)()) == ref, q_name
+        assert _pair_set(*getattr(p_cl_csr, q_name)()) == ref, q_name
+
+    # Tight VRAM cap on multi-RHS clustered tree falls back to dual_tree with
+    # max_vram_bytes documented in selection_reason.
+    p_cl_cap = build_traversal_plan(
+        clustered,
+        mode="auto",
+        n_rhs_hint=20,
+        max_vram_bytes=rep_cl.morton_hash_bytes,
+    )
+    assert p_cl_cap.resolved_mode == "dual_tree"
+    assert "max_vram_bytes" in p_cl_cap.memory_report.selection_reason
+
+    # 3) Deeply unbalanced small tree: dual_tree for R=1, explicit_csr for high R
+    unbal = build_adaptive_tree_geometry(3, max_level=4, balanced=False)
+    p_un1 = build_traversal_plan(unbal, mode="auto", n_rhs_hint=1)
+    assert not p_un1.memory_report.is_2to1_balanced
+    assert p_un1.resolved_mode == "dual_tree"
+    costs_un1 = dict(p_un1.memory_report.mode_cost_estimates)
+    assert np.isinf(costs_un1["implicit_morton"])
+
+    p_un20 = build_traversal_plan(unbal, mode="auto", n_rhs_hint=20)
+    assert p_un20.resolved_mode == "explicit_csr"
+
+
 # }}}

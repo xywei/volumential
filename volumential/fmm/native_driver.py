@@ -509,6 +509,9 @@ class NativeFMMMemoryReport:
     peak_stage_csr_bytes: int
     explicit_csr_bytes: int
     vram_reduction_vs_explicit: float
+    selection_reason: str = ""
+    leaf_level_span: int = 0
+    spatial_occupancy: float = 1.0
 
 
 class NativeTraversalAdapter:
@@ -972,6 +975,9 @@ class NativeFMMPlan:
             peak_stage_csr_bytes=int(self.last_peak_stage_csr_bytes),
             explicit_csr_bytes=explicit_b,
             vram_reduction_vs_explicit=float(explicit_b) / float(max(1, resident)),
+            selection_reason=t_rep.selection_reason,
+            leaf_level_span=int(t_rep.leaf_level_span),
+            spatial_occupancy=float(t_rep.spatial_occupancy),
         )
 
     def build_translation_classes_data(

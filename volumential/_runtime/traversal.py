@@ -1614,6 +1614,9 @@ class TraversalMemoryReport:
     explicit_list2_csr_bytes: int
     explicit_total_csr_bytes: int
     vram_reduction_ratio: float
+    leaf_level_span: int = 0
+    spatial_occupancy: float = 1.0
+    mode_cost_estimates: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1882,23 +1885,57 @@ def _run_dual_tree_traversal(
             ft = to_host(queue, out_t_dev).astype(np.int32, copy=False)
             fs = to_host(queue, out_s_dev).astype(np.int32, copy=False)
         else:
-            next_t = np.empty(n_out, dtype=np.int32)
-            next_s = np.empty(n_out, dtype=np.int32)
-            for idx_p in range(desc_t.shape[0]):
-                t_b, s_b = int(desc_t[idx_p]), int(desc_s[idx_p])
-                act_p = int(desc_act[idx_p])
-                p0, p1 = int(offsets[idx_p]), int(offsets[idx_p + 1])
-                if act_p == 5:
-                    next_t[p0:p1] = packed_ch[t_b, : p1 - p0]
-                    next_s[p0:p1] = s_b
-                elif act_p == 6:
-                    next_t[p0:p1] = t_b
-                    next_s[p0:p1] = packed_ch[s_b, : p1 - p0]
-                else:
-                    ct_b, cs_b = int(ch_counts[t_b]), int(ch_counts[s_b])
-                    next_t[p0:p1] = np.repeat(packed_ch[t_b, :ct_b], cs_b)
-                    next_s[p0:p1] = np.tile(packed_ch[s_b, :cs_b], ct_b)
-            ft, fs = next_t, next_s
+            t_parts: list[np.ndarray] = []
+            s_parts: list[np.ndarray] = []
+
+            m5 = desc_act == 5
+            if np.any(m5):
+                t5, s5 = desc_t[m5], desc_s[m5]
+                c5 = ch_counts[t5].astype(np.int64, copy=False)
+                tot5 = int(c5.sum())
+                if tot5 > 0:
+                    cum5 = np.cumsum(c5)
+                    pos5 = np.arange(tot5, dtype=np.int64) - np.repeat(cum5 - c5, c5)
+                    t_parts.append(packed_ch[np.repeat(t5, c5), pos5])
+                    s_parts.append(np.repeat(s5, c5))
+
+            m6 = desc_act == 6
+            if np.any(m6):
+                t6, s6 = desc_t[m6], desc_s[m6]
+                c6 = ch_counts[s6].astype(np.int64, copy=False)
+                tot6 = int(c6.sum())
+                if tot6 > 0:
+                    cum6 = np.cumsum(c6)
+                    pos6 = np.arange(tot6, dtype=np.int64) - np.repeat(cum6 - c6, c6)
+                    t_parts.append(np.repeat(t6, c6))
+                    s_parts.append(packed_ch[np.repeat(s6, c6), pos6])
+
+            m7 = desc_act == 7
+            if np.any(m7):
+                t7, s7 = desc_t[m7], desc_s[m7]
+                ct7 = ch_counts[t7].astype(np.int64, copy=False)
+                cs7 = ch_counts[s7].astype(np.int64, copy=False)
+                cnt7 = ct7 * cs7
+                tot7 = int(cnt7.sum())
+                if tot7 > 0:
+                    cum7 = np.cumsum(cnt7)
+                    k7 = np.arange(tot7, dtype=np.int64) - np.repeat(
+                        cum7 - cnt7, cnt7
+                    )
+                    cs7_rep = np.repeat(cs7, cnt7)
+                    t_parts.append(
+                        packed_ch[np.repeat(t7, cnt7), div_lut[cs7_rep, k7]]
+                    )
+                    s_parts.append(
+                        packed_ch[np.repeat(s7, cnt7), mod_lut[cs7_rep, k7]]
+                    )
+
+            if len(t_parts) == 1:
+                ft = np.ascontiguousarray(t_parts[0], dtype=np.int32)
+                fs = np.ascontiguousarray(s_parts[0], dtype=np.int32)
+            else:
+                ft = np.concatenate(t_parts).astype(np.int32, copy=False)
+                fs = np.concatenate(s_parts).astype(np.int32, copy=False)
 
     def _cat(idx: int) -> tuple[np.ndarray, np.ndarray]:
         if not list_t[idx]:
@@ -1938,6 +1975,9 @@ def _normalize_chunks(
             )
         out.append((start, stop))
     return out
+
+
+_USE_PLAN_QUEUE: Any = object()
 
 
 class TraversalPlan:
@@ -2011,7 +2051,7 @@ class TraversalPlan:
         return list1_case_specs_for_dim(self.geometry.dim)
 
     def _get_dtt_lists(
-        self, queue: Any | None = None
+        self, queue: Any = _USE_PLAN_QUEUE
     ) -> tuple[
         tuple[np.ndarray, np.ndarray],
         tuple[np.ndarray, np.ndarray],
@@ -2020,7 +2060,7 @@ class TraversalPlan:
     ]:
         """Run or return cached zero-CSR dual-tree traversal lists."""
         if self._dtt_cache is None:
-            q = self.queue if queue is None else queue
+            q = self.queue if queue is _USE_PLAN_QUEUE else queue
             self._dtt_cache = _run_dual_tree_traversal(
                 self.geometry, queue=q, transform=self.transform
             )
@@ -2031,7 +2071,7 @@ class TraversalPlan:
         case_id: int,
         leaf_ids: np.ndarray | None = None,
         *,
-        queue: Any | None = None,
+        queue: Any = _USE_PLAN_QUEUE,
     ) -> CaseInteractionPairs:
         """Probe and compact a single List-1 stencil case via Morton hash."""
         specs = self.list1_case_specs()
@@ -2042,7 +2082,7 @@ class TraversalPlan:
         dlev, offset = specs[case_id]
         geom = self.geometry
         dim = geom.dim
-        q = self.queue if queue is None else queue
+        q = self.queue if queue is _USE_PLAN_QUEUE else queue
         assert geom.leaf_box_ids is not None
         l_ids = (
             geom.leaf_box_ids
@@ -2183,7 +2223,7 @@ class TraversalPlan:
         self,
         case_id: int,
         *,
-        queue: Any | None = None,
+        queue: Any = _USE_PLAN_QUEUE,
     ) -> CaseInteractionPairs:
         """Return dense contiguous ``(tbox, sbox)`` pairs for one List-1 case.
 
@@ -2204,7 +2244,7 @@ class TraversalPlan:
         self,
         *,
         skip_empty: bool = False,
-        queue: Any | None = None,
+        queue: Any = _USE_PLAN_QUEUE,
     ) -> Iterator[CaseInteractionPairs]:
         """Yield ``CaseInteractionPairs`` one List-1 stencil case at a time."""
         for cid in range(len(self.list1_case_specs())):
@@ -2216,7 +2256,7 @@ class TraversalPlan:
     def query_list1_pairs(
         self,
         *,
-        queue: Any | None = None,
+        queue: Any = _USE_PLAN_QUEUE,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all List-1 near-field leaf-leaf pairs as ``(tboxes, sboxes)``."""
         if self.explicit_csr is not None:
@@ -2239,7 +2279,7 @@ class TraversalPlan:
         self,
         query_boxes: np.ndarray,
         *,
-        queue: Any | None = None,
+        queue: Any = _USE_PLAN_QUEUE,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Query List-2 same-level cousins for *query_boxes* via Morton hash."""
         qb = np.ascontiguousarray(query_boxes, dtype=np.int32)
@@ -2249,7 +2289,7 @@ class TraversalPlan:
         geom = self.geometry
         dim = geom.dim
         n_slots = 27 if dim == 2 else 189
-        q = self.queue if queue is None else queue
+        q = self.queue if queue is _USE_PLAN_QUEUE else queue
 
         if q is not None:
             bufs = self.morton_table._device_buffers(geom, q)
@@ -2359,7 +2399,7 @@ class TraversalPlan:
     def query_list2_pairs(
         self,
         *,
-        queue: Any | None = None,
+        queue: Any = _USE_PLAN_QUEUE,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all List-2 same-level M2L pairs as ``(tboxes, sboxes)``."""
         if self.explicit_csr is not None:
@@ -2451,7 +2491,7 @@ class TraversalPlan:
         )
 
     def query_list3_pairs(
-        self, *, queue: Any | None = None
+        self, *, queue: Any = _USE_PLAN_QUEUE
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all List-3 (leaf target, finer well-separated source) pairs."""
         if self.explicit_csr is not None:
@@ -2463,7 +2503,7 @@ class TraversalPlan:
         return self._query_list3_morton_for_leaves(self.geometry.leaf_box_ids)
 
     def query_list4_pairs(
-        self, *, queue: Any | None = None
+        self, *, queue: Any = _USE_PLAN_QUEUE
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all List-4 (finer target, coarser well-separated leaf) pairs."""
         if self.explicit_csr is not None:
@@ -2504,13 +2544,14 @@ def _build_explicit_csr_from_plan(
         "implicit_morton" if is_balanced else "dual_tree", "csr build helper",
         morton_table.nbytes, 12 * geom.n_leaves, 0, 0, 0, 1.0,
     )
+    build_q = None if geom.n_boxes < 32_768 else queue
     if is_balanced:
         helper = TraversalPlan(
             geom, "implicit_morton", "implicit_morton", morton_table, dummy_report,
-            queue=queue, transform=transform,
+            queue=build_q, transform=transform,
         )
         case_pairs = tuple(
-            helper.compact_list1_case(cid, queue=queue)
+            helper.compact_list1_case(cid, queue=build_q)
             for cid in range(len(list1_case_specs_for_dim(geom.dim)))
         )
         non_empty = [c for c in case_pairs if c.n_pairs > 0]
@@ -2525,12 +2566,12 @@ def _build_explicit_csr_from_plan(
             if non_empty
             else empty
         )
-        l2_t, l2_s = helper.query_list2_pairs(queue=queue)
-        l3_t, l3_s = helper.query_list3_pairs(queue=queue)
-        l4_t, l4_s = helper.query_list4_pairs(queue=queue)
+        l2_t, l2_s = helper.query_list2_pairs(queue=build_q)
+        l3_t, l3_s = helper.query_list3_pairs(queue=build_q)
+        l4_t, l4_s = helper.query_list4_pairs(queue=build_q)
     else:
         (l1_t, l1_s), (l2_t, l2_s), (l3_t, l3_s), (l4_t, l4_s) = (
-            _run_dual_tree_traversal(geom, queue=queue, transform=transform)
+            _run_dual_tree_traversal(geom, queue=build_q, transform=transform)
         )
         case_pairs = ()
 
@@ -2541,6 +2582,136 @@ def _build_explicit_csr_from_plan(
     return ExplicitCSRLists(
         l1_tgt, l1_st, l1_ls, case_pairs, l2_tgt, l2_st, l2_ls,
         l3_tgt, l3_st, l3_ls, l4_tgt, l4_st, l4_ls,
+    )
+
+
+_EXPLICIT_CSR_SOFT_CAP_BYTES = 64 * 1024 * 1024
+_EXPLICIT_CSR_MAX_BOXES = 65_536
+
+
+def _tree_topology_metrics(geom: NativeTreeGeometry) -> tuple[int, float]:
+    """Return ``(leaf_level_span, spatial_occupancy)`` describing adaptivity.
+
+    ``leaf_level_span`` is ``max_leaf_level - min_leaf_level`` (``0`` for a
+    uniform tree). ``spatial_occupancy`` is the box-count-weighted mean fill
+    fraction ``n_boxes(lev) / 2**(dim * lev)`` over levels ``lev >= 2``
+    (``1.0`` for uniform trees, approaching ``0`` for sparse clustered trees).
+    """
+    min_ll, max_ll = geom._leaf_level_bounds
+    leaf_level_span = max(0, int(max_ll) - int(min_ll))
+    if geom.n_levels <= 2:
+        return leaf_level_span, 1.0
+    counts = np.bincount(geom.box_levels, minlength=geom.n_levels)
+    total_w = 0.0
+    weighted_occ = 0.0
+    for lev in range(2, geom.n_levels):
+        cnt = int(counts[lev])
+        if cnt <= 0:
+            continue
+        cap_lev = float(1 << (geom.dim * lev))
+        occ = min(1.0, float(cnt) / cap_lev)
+        weighted_occ += float(cnt) * occ
+        total_w += float(cnt)
+    spatial_occupancy = (weighted_occ / total_w) if total_w > 0.0 else 1.0
+    return leaf_level_span, float(spatial_occupancy)
+
+
+def _estimate_traversal_mode_costs(
+    geom: NativeTreeGeometry,
+    *,
+    is_balanced: bool,
+    leaf_level_span: int,
+    spatial_occupancy: float,
+    est_total_csr: int,
+    n_rhs_hint: int,
+    max_vram_bytes: int | None,
+) -> tuple[dict[ResolvedTraversalMode, float], bool]:
+    """Estimate normalized multi-RHS traversal cost for each native mode.
+
+    Returns ``(costs, csr_blocked_by_vram)`` where lower cost is faster and
+    ``math.inf`` denotes an infeasible mode.
+    """
+    r_hint = max(1, int(n_rhs_hint))
+    dim = geom.dim
+    n_boxes = max(1, geom.n_boxes)
+    n_leaves = max(1, geom.n_leaves)
+    _, max_ll = geom._leaf_level_bounds
+    same_l1 = 3**dim
+    l2_slots = (6**dim) - same_l1
+    n_l1_cases = len(list1_case_specs_for_dim(dim))
+    dense_grid_max_lev = 9 if dim == 2 else 6
+
+    # 1) implicit_morton (valid only for strictly 2:1-balanced trees)
+    if not is_balanced:
+        c_morton_per_rhs = math.inf
+        cost_morton = math.inf
+    elif leaf_level_span == 0:
+        # Uniform tree: only 3^d same-level List-1 cases + direct level-grid.
+        grid_factor = 0.35 if max_ll <= dense_grid_max_lev else 0.9
+        c_morton_per_rhs = (
+            float(n_leaves * same_l1) * grid_factor
+            + float(n_boxes * l2_slots) * 0.25
+        )
+        cost_morton = float(r_hint) * c_morton_per_rhs
+    else:
+        # Adaptive 2:1 tree: probes all 28 (2D) / 109 (3D) List-1 cases plus
+        # List 2/3/4 hash slots; sparse/clustered trees incur empty-probe waste.
+        hash_penalty = 1.0 if max_ll <= dense_grid_max_lev else 2.2
+        sparsity_penalty = 1.0 + 3.5 * max(0.0, 0.55 - spatial_occupancy) * max(
+            1, leaf_level_span
+        )
+        c_morton_per_rhs = (
+            hash_penalty
+            * sparsity_penalty
+            * (
+                float(n_leaves * n_l1_cases) * 0.65
+                + float(n_boxes * l2_slots) * 0.45
+            )
+        )
+        cost_morton = float(r_hint) * c_morton_per_rhs
+
+    # 2) dual_tree (valid for all trees; skips empty space on sparse/clustered)
+    dtt_work_factor = (0.35 + 0.65 * spatial_occupancy) * (
+        1.0 + 0.06 * float(leaf_level_span)
+    )
+    c_dtt_pass = dtt_work_factor * (
+        float(n_leaves * same_l1) * 2.4 + float(n_boxes * l2_slots) * 0.85
+    )
+    # Dual-tree caches its frontier lists on the plan across repeated RHS on
+    # the same tree, while paying per-RHS level slicing.
+    cost_dtt = c_dtt_pass + float(r_hint - 1) * (0.30 * c_dtt_pass)
+
+    # 3) explicit_csr (amortizes build across multi-RHS when within VRAM cap)
+    vram_cap = (
+        int(max_vram_bytes)
+        if max_vram_bytes is not None
+        else _EXPLICIT_CSR_SOFT_CAP_BYTES
+    )
+    csr_blocked_by_vram = (
+        max_vram_bytes is not None and est_total_csr > int(max_vram_bytes)
+    )
+    csr_eligible = (
+        n_boxes <= _EXPLICIT_CSR_MAX_BOXES and est_total_csr <= vram_cap
+    )
+    if csr_eligible:
+        base_build = c_morton_per_rhs if is_balanced else c_dtt_pass
+        # Materializing + sorting all 4 CSR lists amortizes over repeated RHS;
+        # each subsequent solve then pays near-zero CSR lookup overhead.
+        c_csr_build = 2.6 * min(base_build, c_dtt_pass)
+        c_csr_apply = 0.06 * (
+            float(n_leaves * same_l1) + float(n_boxes * l2_slots) * 0.25
+        )
+        cost_csr = c_csr_build + float(r_hint) * c_csr_apply
+    else:
+        cost_csr = math.inf
+
+    return (
+        {
+            "implicit_morton": float(cost_morton),
+            "dual_tree": float(cost_dtt),
+            "explicit_csr": float(cost_csr),
+        },
+        csr_blocked_by_vram,
     )
 
 
@@ -2569,8 +2740,8 @@ def build_traversal_plan(
         Loopty schedule transform hint (``"auto"``, ``"cpu"``, or ``"gpu"``).
     n_rhs_hint:
         Expected number of right-hand sides / matvecs reusing this traversal.
-        Small 2:1-balanced trees with ``n_rhs_hint > 4`` select
-        ``"explicit_csr"`` in ``"auto"`` mode when within *max_vram_bytes*.
+        Used by the ``"auto"`` cost model to amortize ``"explicit_csr"`` setup
+        over repeated applies when within *max_vram_bytes*.
     max_vram_bytes:
         Optional VRAM budget in bytes used by ``"auto"`` mode.
     """
@@ -2581,6 +2752,7 @@ def build_traversal_plan(
         geom, queue=queue, transform=transform
     )
     is_balanced, max_jump = _check_balance_and_max_jump(geom, morton_table)
+    leaf_level_span, spatial_occupancy = _tree_topology_metrics(geom)
 
     est_l1_bytes = 4 * (geom.n_leaves * (3**geom.dim) + geom.n_leaves + 1)
     est_l2_bytes = 4 * (
@@ -2588,6 +2760,16 @@ def build_traversal_plan(
     )
     est_total_csr = est_l1_bytes + est_l2_bytes
     per_case_peak = 12 * geom.n_leaves
+
+    costs, csr_blocked_by_vram = _estimate_traversal_mode_costs(
+        geom,
+        is_balanced=is_balanced,
+        leaf_level_span=leaf_level_span,
+        spatial_occupancy=spatial_occupancy,
+        est_total_csr=est_total_csr,
+        n_rhs_hint=n_rhs_hint,
+        max_vram_bytes=max_vram_bytes,
+    )
 
     resolved: ResolvedTraversalMode
     if mode == "implicit_morton":
@@ -2607,31 +2789,49 @@ def build_traversal_plan(
             "explicit_csr",
             "explicitly requested Morton-built explicit_csr mode",
         )
-    elif not is_balanced:
-        resolved = "dual_tree"
-        reason = (
-            f"deeply unbalanced tree (max_level_jump={max_jump} >= 2) "
-            f"requires dual_tree traversal"
-        )
-    elif (
-        geom.n_boxes <= 65_536
-        and n_rhs_hint > 4
-        and (max_vram_bytes is None or est_total_csr <= max_vram_bytes)
-    ):
-        resolved = "explicit_csr"
-        reason = (
-            f"small 2:1-balanced tree (n_boxes={geom.n_boxes} <= 65536) "
-            f"with multi-RHS reuse (n_rhs_hint={n_rhs_hint} > 4)"
-        )
     else:
-        resolved = "implicit_morton"
-        reason = (
-            f"explicit CSR ({est_total_csr} B) exceeds max_vram_bytes "
-            f"({max_vram_bytes} B); using zero-CSR implicit_morton"
-            if max_vram_bytes is not None and est_total_csr > max_vram_bytes
-            else "2:1-balanced tree using zero-CSR implicit_morton hash "
-            "+ per-case compactor"
+        # Cost-model-driven auto selection across implicit_morton, dual_tree,
+        # and explicit_csr respecting 2:1 balance and max_vram_bytes.
+        resolved = min(
+            ("implicit_morton", "dual_tree", "explicit_csr"),
+            key=lambda m: costs[m],
         )
+        if not is_balanced and resolved == "dual_tree":
+            reason = (
+                f"deeply unbalanced tree (max_level_jump={max_jump} >= 2) "
+                f"requires dual_tree traversal"
+            )
+        elif resolved == "explicit_csr":
+            reason = (
+                f"cost model selected explicit_csr (n_boxes={geom.n_boxes}, "
+                f"n_rhs_hint={n_rhs_hint}, csr={est_total_csr} B)"
+            )
+        elif resolved == "dual_tree":
+            if csr_blocked_by_vram:
+                reason = (
+                    f"explicit CSR ({est_total_csr} B) exceeds max_vram_bytes "
+                    f"({max_vram_bytes} B); cost model selected dual_tree "
+                    f"(leaf_level_span={leaf_level_span}, "
+                    f"occupancy={spatial_occupancy:.3f})"
+                )
+            else:
+                reason = (
+                    f"deeply adaptive/clustered tree "
+                    f"(leaf_level_span={leaf_level_span}, "
+                    f"occupancy={spatial_occupancy:.3f}); "
+                    f"cost model selected dual_tree"
+                )
+        elif csr_blocked_by_vram:
+            reason = (
+                f"explicit CSR ({est_total_csr} B) exceeds max_vram_bytes "
+                f"({max_vram_bytes} B); using zero-CSR implicit_morton"
+            )
+        else:
+            reason = (
+                f"2:1-balanced tree (leaf_level_span={leaf_level_span}, "
+                f"occupancy={spatial_occupancy:.3f}) using zero-CSR "
+                f"implicit_morton hash + per-case compactor"
+            )
 
     explicit_csr: ExplicitCSRLists | None = None
     l1_bytes, l2_bytes, total_csr_bytes = est_l1_bytes, est_l2_bytes, est_total_csr
@@ -2652,6 +2852,9 @@ def build_traversal_plan(
         total_csr_bytes = explicit_csr.nbytes
 
     denom = max(1, morton_table.nbytes + per_case_peak)
+    cost_items = tuple(
+        (m, costs[m]) for m in ("implicit_morton", "dual_tree", "explicit_csr")
+    )
     report = TraversalMemoryReport(
         geom.n_boxes,
         geom.n_leaves,
@@ -2666,6 +2869,9 @@ def build_traversal_plan(
         l2_bytes,
         total_csr_bytes,
         float(total_csr_bytes) / float(denom),
+        leaf_level_span=leaf_level_span,
+        spatial_occupancy=spatial_occupancy,
+        mode_cost_estimates=cost_items,
     )
     return TraversalPlan(
         geom, mode, resolved, morton_table, report,
