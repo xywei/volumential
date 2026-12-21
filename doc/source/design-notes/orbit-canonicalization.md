@@ -68,8 +68,10 @@ by a character $\chi(g) = \pm 1$ under each kept element. For those tables
 {func}`~volumential.tables.orbits.build_orbit_structure` reduces $G$ to
 per-case data, after checking that the transforms the table lists are exactly
 the maps their signatures induce, that they are closed under composition and
-that $\chi$ is a homomorphism (a table that fails the first or the last check
-raises; one that fails closure keeps the dense maps). An element
+that $\chi$ is a homomorphism (a table that fails the first check raises;
+one that fails closure, or whose characters do not compose, keeps the dense
+maps, as before: a direction whose components are near the absolute tolerance
+of the table's symmetry test can give such characters). An element
 $g = (\sigma, \pi)$ reflects input axis $j$ when $\sigma_j = -1$ and moves
 input axis $\pi_i$ to output axis $i$; on a mode digit it acts by
 $(g a)_i = \phi(\sigma_{\pi_i}, a_{\pi_i})$ with $\phi(-1, x) = q - 1 - x$,

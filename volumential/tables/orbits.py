@@ -1361,12 +1361,14 @@ def build_orbit_structure(table: Any) -> OrbitStructure | None:
     costs nothing near the table's size.
 
     :returns: an :class:`OrbitStructure`, or ``None`` when the table is not
-        2D or 3D, or when its transforms are not closed under composition
-        (a nearly symmetric direction can admit such a set); the generic
-        canonicalization serves those tables.
-    :raises RuntimeError: if the transforms are inconsistent with a group
-        action (an element missing its inverse's character, say), which
-        would make any closed form wrong.
+        2D or 3D, when its transforms are not closed under composition (a
+        nearly symmetric direction can admit such a set), or when their
+        characters are not a homomorphism (a direction whose components are
+        near the absolute tolerance of the table's symmetry test can give
+        such characters); the generic canonicalization serves those tables,
+        as it did before.
+    :raises RuntimeError: if a transform's mode or case map is not the one
+        its signature induces, which would make any closed form wrong.
     """
     dim = int(table.dim)
     if dim not in (2, 3):
@@ -1403,7 +1405,8 @@ def build_orbit_structure(table: Any) -> OrbitStructure | None:
     if not _transform_maps_are_closed(mode_maps, case_maps):
         return None
 
-    # The character is a homomorphism on a closed set of signatures.
+    # The character must be a homomorphism on a closed set of signatures;
+    # where it is not, the generic maps serve the table.
     index_of = {
         (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g])): g
         for g in range(n_g)
@@ -1425,7 +1428,7 @@ def build_orbit_structure(table: Any) -> OrbitStructure | None:
                 signatures_closed = False
                 continue
             if int(characters[k]) != int(characters[g]) * int(characters[h]):
-                raise RuntimeError("orbit transform characters are not a homomorphism")
+                return None
 
     identity_row = n_g
     all_signs = np.vstack([signs, np.ones((1, dim), dtype=np.int8)])
