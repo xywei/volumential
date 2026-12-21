@@ -368,28 +368,18 @@ def _validate_table_box_particle_layout(
             return
 
     box_counts = tree.box_target_counts_nonchild.get(queue)
-
-    if hasattr(target_boxes, "get"):
-        target_box_ids = target_boxes.get(queue)
-    else:
-        target_box_ids = np.asarray(target_boxes)
-
-    if hasattr(source_boxes, "get"):
-        source_box_ids = source_boxes.get(queue)
-    else:
-        source_box_ids = np.asarray(source_boxes)
-
-    target_counts = box_counts[target_box_ids]
-    source_counts = box_counts[source_box_ids]
-
-    target_ok = np.all(target_counts == n_q)
-    source_ok = np.all(source_counts == n_q)
-    if target_ok and source_ok:
+    target_box_ids = (
+        target_boxes.get(queue) if hasattr(target_boxes, "get") else np.asarray(target_boxes)
+    )
+    source_box_ids = (
+        source_boxes.get(queue) if hasattr(source_boxes, "get") else np.asarray(source_boxes)
+    )
+    target_counts, source_counts = box_counts[target_box_ids], box_counts[source_box_ids]
+    if np.all(target_counts == n_q) and np.all(source_counts == n_q):
         return
 
     bad_target = np.unique(target_counts[target_counts != n_q])
     bad_source = np.unique(source_counts[source_counts != n_q])
-
     raise ValueError(
         "table-based near-field evaluation requires exactly "
         f"{n_q} quadrature points per active source/target box; "
@@ -413,31 +403,16 @@ def _validate_table_box_particle_layout_cached(
     validate unconditionally.
     """
     if validation_cache is None:
-        _validate_table_box_particle_layout(
-            queue,
-            tree,
-            target_boxes,
-            source_boxes,
-            n_q_points,
-        )
+        _validate_table_box_particle_layout(queue, tree, target_boxes, source_boxes, n_q_points)
         return
-
     cache_key = (
         _array_layout_cache_token(target_boxes),
         _array_layout_cache_token(source_boxes),
         int(n_q_points),
     )
-    if cache_key in validation_cache:
-        return
-
-    _validate_table_box_particle_layout(
-        queue,
-        tree,
-        target_boxes,
-        source_boxes,
-        n_q_points,
-    )
-    validation_cache.add(cache_key)
+    if cache_key not in validation_cache:
+        _validate_table_box_particle_layout(queue, tree, target_boxes, source_boxes, n_q_points)
+        validation_cache.add(cache_key)
 
 
 # }}}

@@ -303,90 +303,47 @@ def tree_level_accumulate_bbox_kernel(
 # {{{ Checked OpenCL schedules
 
 
-@lru_cache(maxsize=16)
-def tree_remap_boxes_schedule(transform_kind: str, wg_size: int = 128) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_remap_boxes_kernel``."""
-    k = tree_remap_boxes_kernel
-    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
+def _make_1d_sched(kern: Any, loop: Any):
+    """Return a cached 1D checked OpenCL ``Schedule`` builder for *kern*."""
+
+    @lru_cache(maxsize=16)
+    def _sched(transform_kind: str, wg_size: int = 128) -> Schedule:
+        return parallel_1d(kern, loop, transform_kind, wg_size, allow_auto=False)
+
+    return _sched
 
 
-@lru_cache(maxsize=16)
-def tree_fill_parent_ids_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_fill_parent_ids_kernel``."""
-    k = tree_fill_parent_ids_kernel
-    return parallel_1d(k, k.e, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_level_accumulate_counts_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build an OpenCL schedule for ``tree_level_accumulate_counts_kernel``."""
-    k = tree_level_accumulate_counts_kernel
-    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_level_propagate_dfs_starts_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build an OpenCL schedule for ``tree_level_propagate_dfs_starts_kernel``."""
-    k = tree_level_propagate_dfs_starts_kernel
-    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_scale_box_ranges_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_scale_box_ranges_kernel``."""
-    k = tree_scale_box_ranges_kernel
-    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_scatter_leaf_order_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_scatter_leaf_order_kernel``."""
-    k = tree_scatter_leaf_order_kernel
-    return parallel_1d(k, k.old_leaf, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_build_leaf_perms_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_build_leaf_perms_kernel``."""
-    k = tree_build_leaf_perms_kernel
-    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_reorder_leaf_axis_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_reorder_leaf_axis_kernel``."""
-    k = tree_reorder_leaf_axis_kernel
-    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_leaf_radii_schedule(transform_kind: str, wg_size: int = 128) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_leaf_radii_kernel``."""
-    k = tree_leaf_radii_kernel
-    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def tree_leaf_axis_bbox_schedule(
-    transform_kind: str, wg_size: int = 128
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``tree_leaf_axis_bbox_kernel``."""
-    k = tree_leaf_axis_bbox_kernel
-    return parallel_1d(k, k.leaf, transform_kind, wg_size, allow_auto=False)
+tree_remap_boxes_schedule = _make_1d_sched(
+    tree_remap_boxes_kernel, tree_remap_boxes_kernel.b
+)
+tree_fill_parent_ids_schedule = _make_1d_sched(
+    tree_fill_parent_ids_kernel, tree_fill_parent_ids_kernel.e
+)
+tree_level_accumulate_counts_schedule = _make_1d_sched(
+    tree_level_accumulate_counts_kernel, tree_level_accumulate_counts_kernel.i
+)
+tree_level_propagate_dfs_starts_schedule = _make_1d_sched(
+    tree_level_propagate_dfs_starts_kernel,
+    tree_level_propagate_dfs_starts_kernel.i,
+)
+tree_scale_box_ranges_schedule = _make_1d_sched(
+    tree_scale_box_ranges_kernel, tree_scale_box_ranges_kernel.b
+)
+tree_scatter_leaf_order_schedule = _make_1d_sched(
+    tree_scatter_leaf_order_kernel, tree_scatter_leaf_order_kernel.old_leaf
+)
+tree_build_leaf_perms_schedule = _make_1d_sched(
+    tree_build_leaf_perms_kernel, tree_build_leaf_perms_kernel.leaf
+)
+tree_reorder_leaf_axis_schedule = _make_1d_sched(
+    tree_reorder_leaf_axis_kernel, tree_reorder_leaf_axis_kernel.leaf
+)
+tree_leaf_radii_schedule = _make_1d_sched(
+    tree_leaf_radii_kernel, tree_leaf_radii_kernel.leaf
+)
+tree_leaf_axis_bbox_schedule = _make_1d_sched(
+    tree_leaf_axis_bbox_kernel, tree_leaf_axis_bbox_kernel.leaf
+)
 
 
 @lru_cache(maxsize=16)
@@ -512,22 +469,14 @@ def build_particle_tree_arrays_device(
         cl.enqueue_barrier(queue, wait_for=[wait])
         return arr_dev.with_queue(queue).astype(target_dtype, queue=queue)
 
-    # Upload compact inputs once
-    old_child_ids_dev = cla.to_device(
-        queue, np.ascontiguousarray(old_child_ids_host, dtype=fin_dtype)
-    )
-    old_centers_dev = cla.to_device(
-        queue, np.ascontiguousarray(old_centers_host, dtype=coord_dtype)
-    )
-    old_levels_dev = cla.to_device(
-        queue, np.ascontiguousarray(old_levels_host, dtype=box_level_dtype)
-    )
-    box_order_old_dev = cla.to_device(
-        queue, np.ascontiguousarray(box_order_old_host, dtype=fin_dtype)
-    )
-    old_to_new_dev = cla.to_device(
-        queue, np.ascontiguousarray(old_to_new_host, dtype=fin_dtype)
-    )
+    def _upload(arr: np.ndarray, dt: np.dtype) -> cla.Array:
+        return cla.to_device(queue, np.ascontiguousarray(arr, dtype=dt))
+
+    old_child_ids_dev = _upload(old_child_ids_host, fin_dtype)
+    old_centers_dev = _upload(old_centers_host, coord_dtype)
+    old_levels_dev = _upload(old_levels_host, box_level_dtype)
+    box_order_old_dev = _upload(box_order_old_host, fin_dtype)
+    old_to_new_dev = _upload(old_to_new_host, fin_dtype)
 
     # 1. Remap child IDs, centers, levels, flags, and leaf/nonchild counts
     new_child_ids_unpadded = cla.empty(queue, (n_children, n_boxes), dtype=fin_dtype)
@@ -539,41 +488,26 @@ def build_particle_tree_arrays_device(
     box_nonchild_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
 
     evt = tree_remap_boxes_schedule(tf, wg_size).launch(
-        queue,
-        wait_for=None,
-        auto_events=False,
-        old_child_ids=old_child_ids_dev,
-        old_centers=old_centers_dev,
-        old_levels=old_levels_dev,
-        box_order_old=box_order_old_dev,
-        old_to_new=old_to_new_dev,
-        new_child_ids=new_child_ids_unpadded,
-        new_child_ids_t=child_ids_t_dev,
-        new_centers=new_centers_unpadded,
-        new_levels=new_levels_dev,
-        box_flags=box_flags_dev,
-        subtree_leaves=subtree_leaves_dev,
-        box_nonchild=box_nonchild_dev,
-        n_q_points=int(n_q_points),
-        leaf_flag=int(leaf_flag),
+        queue, wait_for=None, auto_events=False,
+        old_child_ids=old_child_ids_dev, old_centers=old_centers_dev,
+        old_levels=old_levels_dev, box_order_old=box_order_old_dev,
+        old_to_new=old_to_new_dev, new_child_ids=new_child_ids_unpadded,
+        new_child_ids_t=child_ids_t_dev, new_centers=new_centers_unpadded,
+        new_levels=new_levels_dev, box_flags=box_flags_dev,
+        subtree_leaves=subtree_leaves_dev, box_nonchild=box_nonchild_dev,
+        n_q_points=int(n_q_points), leaf_flag=int(leaf_flag),
         parent_flag=int(parent_flag),
     )
 
     # 2. Fill box_parent_ids in parallel
     box_parent_ids_dev = cla.zeros(queue, (n_boxes,), dtype=fin_dtype)
     if edge_children_host.size > 0:
-        edge_children_dev = cla.to_device(
-            queue, np.ascontiguousarray(edge_children_host, dtype=fin_dtype)
-        )
-        edge_parents_dev = cla.to_device(
-            queue, np.ascontiguousarray(edge_parents_host, dtype=fin_dtype)
-        )
         evt = tree_fill_parent_ids_schedule(tf, wg_size).launch(
             queue,
             wait_for=collect_events([evt], box_parent_ids_dev) or None,
             auto_events=False,
-            edge_children=edge_children_dev,
-            edge_parents=edge_parents_dev,
+            edge_children=_upload(edge_children_host, fin_dtype),
+            edge_parents=_upload(edge_parents_host, fin_dtype),
             box_parent_ids=box_parent_ids_dev,
         )
 
@@ -584,28 +518,19 @@ def build_particle_tree_arrays_device(
         accum_sched = tree_level_accumulate_counts_schedule(tf, wg_size)
         for lev in range(n_bfs_levels - 2, -1, -1):
             l0 = int(bfs_level_starts_host[lev])
-            l1 = int(bfs_level_starts_host[lev + 1])
-            n_lev = l1 - l0
+            n_lev = int(bfs_level_starts_host[lev + 1]) - l0
             if n_lev <= 0:
                 continue
             out_lev = cla.empty(queue, (n_lev,), dtype=cnt_dtype)
             evt = accum_sched.launch(
-                queue,
-                wait_for=[evt],
-                checking_once=("child_ids_level",),
-                auto_events=False,
-                child_ids_level=child_ids_t_dev[l0:l1],
-                subtree_leaves_in=subtree_leaves_dev,
-                subtree_leaves_out=out_lev,
+                queue, wait_for=[evt], checking_once=("child_ids_level",),
+                auto_events=False, child_ids_level=child_ids_t_dev[l0 : l0 + n_lev],
+                subtree_leaves_in=subtree_leaves_dev, subtree_leaves_out=out_lev,
             )
             evt = cl.enqueue_copy(
-                queue,
-                subtree_leaves_dev.data,
-                out_lev.data,
-                dst_offset=l0 * cnt_itemsize,
-                src_offset=0,
-                byte_count=n_lev * cnt_itemsize,
-                wait_for=[evt],
+                queue, subtree_leaves_dev.data, out_lev.data,
+                dst_offset=l0 * cnt_itemsize, src_offset=0,
+                byte_count=n_lev * cnt_itemsize, wait_for=[evt],
             )
 
     # 4. Top-down per-level exact DFS leaf-start propagation
@@ -618,67 +543,47 @@ def build_particle_tree_arrays_device(
         prop_sched = tree_level_propagate_dfs_starts_schedule(tf, wg_size)
         for lev in range(1, n_bfs_levels):
             l0 = int(bfs_level_starts_host[lev])
-            l1 = int(bfs_level_starts_host[lev + 1])
-            n_lev = l1 - l0
+            n_lev = int(bfs_level_starts_host[lev + 1]) - l0
             if n_lev <= 0:
                 continue
+            l1 = l0 + n_lev
             out_lev = cla.empty(queue, (n_lev,), dtype=cnt_dtype)
             evt = prop_sched.launch(
-                queue,
-                wait_for=[evt],
+                queue, wait_for=[evt],
                 checking_once=("child_ids_t", "level_box_ids", "parent_ids_level"),
-                auto_events=False,
-                level_box_ids=all_box_ids_dev[l0:l1],
+                auto_events=False, level_box_ids=all_box_ids_dev[l0:l1],
                 parent_ids_level=box_parent_ids_dev[l0:l1],
-                child_ids_t=child_ids_t_dev,
-                subtree_leaves=subtree_leaves_dev,
-                box_leaf_start_in=box_leaf_start_dev,
-                box_leaf_start_out=out_lev,
+                child_ids_t=child_ids_t_dev, subtree_leaves=subtree_leaves_dev,
+                box_leaf_start_in=box_leaf_start_dev, box_leaf_start_out=out_lev,
             )
             evt = cl.enqueue_copy(
-                queue,
-                box_leaf_start_dev.data,
-                out_lev.data,
-                dst_offset=l0 * cnt_itemsize,
-                src_offset=0,
-                byte_count=n_lev * cnt_itemsize,
-                wait_for=[evt],
+                queue, box_leaf_start_dev.data, out_lev.data,
+                dst_offset=l0 * cnt_itemsize, src_offset=0,
+                byte_count=n_lev * cnt_itemsize, wait_for=[evt],
             )
 
     # 5. Convert leaf starts/counts into particle starts/cumul
     box_starts_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
     box_cumul_dev = cla.empty(queue, (n_boxes,), dtype=cnt_dtype)
     evt = tree_scale_box_ranges_schedule(tf, wg_size).launch(
-        queue,
-        wait_for=[evt],
-        auto_events=False,
-        box_leaf_start=box_leaf_start_dev,
-        subtree_leaves=subtree_leaves_dev,
-        box_starts=box_starts_dev,
-        box_cumul=box_cumul_dev,
+        queue, wait_for=[evt], auto_events=False,
+        box_leaf_start=box_leaf_start_dev, subtree_leaves=subtree_leaves_dev,
+        box_starts=box_starts_dev, box_cumul=box_cumul_dev,
         n_q_points=np.int64(n_q_points),
     )
 
     # 6. Invert leaf DFS permutation and reorder quadrature points on device
-    leaf_new_box_ids_host = np.ascontiguousarray(
-        old_to_new_host[old_leaf_boxes_host], dtype=fin_dtype
-    )
-    leaf_new_box_ids_dev = cla.to_device(queue, leaf_new_box_ids_host)
+    leaf_new_box_ids_dev = _upload(old_to_new_host[old_leaf_boxes_host], fin_dtype)
     leaf_dfs_pos_2d, evt = gather_boxes(
-        queue,
-        box_leaf_start_dev.reshape(n_boxes, 1),
-        leaf_new_box_ids_dev,
-        transform=tf,
-        wait_for=[evt],
+        queue, box_leaf_start_dev.reshape(n_boxes, 1), leaf_new_box_ids_dev,
+        transform=tf, wait_for=[evt],
     )
     leaf_dfs_pos_dev = _cast_dev(leaf_dfs_pos_2d.reshape(n_leaves), fin_dtype, evt)
     dfs_to_old_leaf_i64 = cla.empty(queue, (n_leaves,), dtype=cnt_dtype)
     dfs_leaf_box_ids_dev = cla.empty(queue, (n_leaves,), dtype=fin_dtype)
     evt = tree_scatter_leaf_order_schedule(tf, wg_size).launch(
-        queue,
-        wait_for=collect_events([evt], leaf_dfs_pos_dev) or None,
-        auto_events=False,
-        leaf_dfs_pos=leaf_dfs_pos_dev,
+        queue, wait_for=collect_events([evt], leaf_dfs_pos_dev) or None,
+        auto_events=False, leaf_dfs_pos=leaf_dfs_pos_dev,
         leaf_new_box_ids=leaf_new_box_ids_dev,
         dfs_to_old_leaf=dfs_to_old_leaf_i64,
         dfs_leaf_box_ids=dfs_leaf_box_ids_dev,
@@ -688,144 +593,97 @@ def build_particle_tree_arrays_device(
     particle_perm_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=cnt_dtype)
     inv_particle_perm_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=cnt_dtype)
     evt = tree_build_leaf_perms_schedule(tf, wg_size).launch(
-        queue,
-        wait_for=collect_events([evt], dfs_to_old_leaf_dev) or None,
-        auto_events=False,
-        dfs_to_old_leaf=dfs_to_old_leaf_dev,
-        leaf_dfs_pos=leaf_dfs_pos_dev,
-        particle_perm=particle_perm_2d,
-        inv_particle_perm=inv_particle_perm_2d,
-        n_q_val=np.int64(n_q_points),
+        queue, wait_for=collect_events([evt], dfs_to_old_leaf_dev) or None,
+        auto_events=False, dfs_to_old_leaf=dfs_to_old_leaf_dev,
+        leaf_dfs_pos=leaf_dfs_pos_dev, particle_perm=particle_perm_2d,
+        inv_particle_perm=inv_particle_perm_2d, n_q_val=np.int64(n_q_points),
     )
 
-    # Reorder each coordinate axis independently as a 2D (n_leaves, n_q_points)
-    # buffer so flat OpenCL indexing stays <= n_pts (avoiding 3*N > 2^31-1
-    # int32 wraparound) and peak device upload/buffer memory is cut ~3x.
     reorder_axis_sched = tree_reorder_leaf_axis_schedule(tf, wg_size)
     source_axes_2d: list[cla.Array] = []
     for ax in range(dim):
-        q_ax_dev = cla.to_device(
-            queue,
-            np.ascontiguousarray(q_points_host[:, ax], dtype=coord_dtype).reshape(
-                n_leaves, n_q_points
-            ),
+        q_ax = _upload(
+            q_points_host[:, ax].reshape(n_leaves, n_q_points), coord_dtype
         )
         reordered_ax = cla.empty(queue, (n_leaves, n_q_points), dtype=coord_dtype)
         evt = reorder_axis_sched.launch(
             queue,
-            wait_for=collect_events([evt], q_ax_dev, dfs_to_old_leaf_dev) or None,
-            checking_once=("dfs_to_old_leaf",),
-            auto_events=False,
-            q_points_ax=q_ax_dev,
-            dfs_to_old_leaf=dfs_to_old_leaf_dev,
+            wait_for=collect_events([evt], q_ax, dfs_to_old_leaf_dev) or None,
+            checking_once=("dfs_to_old_leaf",), auto_events=False,
+            q_points_ax=q_ax, dfs_to_old_leaf=dfs_to_old_leaf_dev,
             reordered_ax=reordered_ax,
         )
         attach_event(reordered_ax, evt)
         source_axes_2d.append(reordered_ax)
-        del q_ax_dev
+        del q_ax
 
     # 7. Optional bottom-up bounding boxes and target radii
-    target_radii_dev: cla.Array | None = None
-    target_min_dev: cla.Array | None = None
-    target_max_dev: cla.Array | None = None
+    target_radii_dev = target_min_dev = target_max_dev = None
     if target_extent_factor:
-        old_lv_f64 = np.asarray(old_levels_host, dtype=np.float64)
-        box_radii_host = (
-            float(target_extent_factor)
-            * float(root_extent)
-            * np.exp2(-old_lv_f64[box_order_old_host])
-        ).astype(coord_dtype)
-        box_radii_dev = cla.to_device(queue, np.ascontiguousarray(box_radii_host))
+        old_lv = np.asarray(old_levels_host, dtype=np.float64)[box_order_old_host]
+        box_radii_dev = _upload(
+            float(target_extent_factor) * float(root_extent) * np.exp2(-old_lv),
+            coord_dtype,
+        )
         target_radii_2d = cla.empty(queue, (n_leaves, n_q_points), dtype=coord_dtype)
         evt = tree_leaf_radii_schedule(tf, wg_size).launch(
-            queue,
-            wait_for=collect_events([evt], box_radii_dev) or None,
-            auto_events=False,
-            dfs_leaf_box_ids=dfs_leaf_box_ids_dev,
-            box_radii_by_box=box_radii_dev,
-            target_radii=target_radii_2d,
+            queue, wait_for=collect_events([evt], box_radii_dev) or None,
+            auto_events=False, dfs_leaf_box_ids=dfs_leaf_box_ids_dev,
+            box_radii_by_box=box_radii_dev, target_radii=target_radii_2d,
         )
-        lower_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
-        upper_unpadded = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
+        lo_unpad = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
+        hi_unpad = cla.zeros(queue, (dim, n_boxes), dtype=coord_dtype)
         leaf_bbox_sched = tree_leaf_axis_bbox_schedule(tf, wg_size)
         for ax in range(dim):
+            deps = collect_events([evt], source_axes_2d[ax], lo_unpad, hi_unpad)
             evt = leaf_bbox_sched.launch(
-                queue,
-                wait_for=collect_events(
-                    [evt], source_axes_2d[ax], lower_unpadded, upper_unpadded
-                )
-                or None,
-                checking_once=("dfs_leaf_box_ids",),
-                auto_events=False,
-                reordered_ax=source_axes_2d[ax],
+                queue, wait_for=deps or None, checking_once=("dfs_leaf_box_ids",),
+                auto_events=False, reordered_ax=source_axes_2d[ax],
                 dfs_leaf_box_ids=dfs_leaf_box_ids_dev,
                 box_radii_by_box=box_radii_dev,
-                lower_ax=lower_unpadded[ax],
-                upper_ax=upper_unpadded[ax],
+                lower_ax=lo_unpad[ax], upper_ax=hi_unpad[ax],
             )
         coord_itemsize = int(coord_dtype.itemsize)
         if n_bfs_levels > 1:
             bbox_sched = tree_level_accumulate_bbox_schedule(tf, wg_size)
             big_pos = float(np.finfo(coord_dtype).max)
-            big_neg = -big_pos
             for lev in range(n_bfs_levels - 2, -1, -1):
                 l0 = int(bfs_level_starts_host[lev])
-                l1 = int(bfs_level_starts_host[lev + 1])
-                n_lev = l1 - l0
+                n_lev = int(bfs_level_starts_host[lev + 1]) - l0
                 if n_lev <= 0:
                     continue
+                l1 = l0 + n_lev
                 lo_lev = cla.empty(queue, (dim, n_lev), dtype=coord_dtype)
                 hi_lev = cla.empty(queue, (dim, n_lev), dtype=coord_dtype)
                 evt = bbox_sched.launch(
-                    queue,
-                    wait_for=[evt],
+                    queue, wait_for=[evt],
                     checking_once=("child_ids_level", "level_box_ids"),
-                    auto_events=False,
-                    child_ids_level=child_ids_t_dev[l0:l1],
-                    level_box_ids=all_box_ids_dev[l0:l1],
-                    lower_in=lower_unpadded,
-                    upper_in=upper_unpadded,
-                    lower_out=lo_lev,
-                    upper_out=hi_lev,
-                    big_pos=big_pos,
-                    big_neg=big_neg,
+                    auto_events=False, child_ids_level=child_ids_t_dev[l0:l1],
+                    level_box_ids=all_box_ids_dev[l0:l1], lower_in=lo_unpad,
+                    upper_in=hi_unpad, lower_out=lo_lev, upper_out=hi_lev,
+                    big_pos=big_pos, big_neg=-big_pos,
                 )
-                copy_evts: list[cl.Event] = []
-                for ax in range(dim):
-                    copy_evts.append(
-                        cl.enqueue_copy(
-                            queue,
-                            lower_unpadded.data,
-                            lo_lev.data,
-                            dst_offset=(ax * n_boxes + l0) * coord_itemsize,
-                            src_offset=(ax * n_lev) * coord_itemsize,
-                            byte_count=n_lev * coord_itemsize,
-                            wait_for=[evt],
-                        )
+                copy_evts = [
+                    cl.enqueue_copy(
+                        queue, dst.data, src.data,
+                        dst_offset=(ax * n_boxes + l0) * coord_itemsize,
+                        src_offset=(ax * n_lev) * coord_itemsize,
+                        byte_count=n_lev * coord_itemsize, wait_for=[evt],
                     )
-                    copy_evts.append(
-                        cl.enqueue_copy(
-                            queue,
-                            upper_unpadded.data,
-                            hi_lev.data,
-                            dst_offset=(ax * n_boxes + l0) * coord_itemsize,
-                            src_offset=(ax * n_lev) * coord_itemsize,
-                            byte_count=n_lev * coord_itemsize,
-                            wait_for=[evt],
-                        )
-                    )
+                    for ax in range(dim)
+                    for dst, src in ((lo_unpad, lo_lev), (hi_unpad, hi_lev))
+                ]
                 evt = cl.enqueue_marker(queue, wait_for=copy_evts)
 
         target_radii_dev = target_radii_2d.reshape(n_pts)
         attach_event(target_radii_dev, evt)
         target_min_dev, evt = _pad_2d_axis1_device(
-            queue, lower_unpadded, aligned_nboxes, wait_for=[evt]
+            queue, lo_unpad, aligned_nboxes, wait_for=[evt]
         )
         target_max_dev, evt = _pad_2d_axis1_device(
-            queue, upper_unpadded, aligned_nboxes, wait_for=[evt]
+            queue, hi_unpad, aligned_nboxes, wait_for=[evt]
         )
 
-    # Pad 2D box arrays to aligned_nboxes; per-axis source arrays are already 1D.
     box_centers_dev, evt = _pad_2d_axis1_device(
         queue, new_centers_unpadded, aligned_nboxes, wait_for=[evt]
     )
@@ -834,11 +692,8 @@ def build_particle_tree_arrays_device(
         queue, new_child_ids_cast, aligned_nboxes, wait_for=[evt]
     )
     source_axes_dev = [ax_2d.reshape(n_pts) for ax_2d in source_axes_2d]
-    for ax_1d in source_axes_dev:
-        attach_event(ax_1d, evt)
-
-    attach_event(new_levels_dev, evt)
-    attach_event(box_flags_dev, evt)
+    for arr_ev in (*source_axes_dev, new_levels_dev, box_flags_dev):
+        attach_event(arr_ev, evt)
 
     return {
         "box_centers": box_centers_dev,

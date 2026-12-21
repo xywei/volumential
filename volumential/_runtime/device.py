@@ -115,15 +115,10 @@ def ensure_contiguous_device(
 
 def arrays_overlap(a: cla.Array, b: cla.Array) -> bool:
     """Return ``True`` if two device arrays alias overlapping byte ranges."""
-    if a.nbytes == 0 or b.nbytes == 0:
+    if a.nbytes == 0 or b.nbytes == 0 or a.base_data != b.base_data:
         return False
-    if a.base_data != b.base_data:
-        return False
-    a_lo = int(a.offset)
-    a_hi = a_lo + int(a.nbytes)
-    b_lo = int(b.offset)
-    b_hi = b_lo + int(b.nbytes)
-    return a_lo < b_hi and b_lo < a_hi
+    a_lo, b_lo = int(a.offset), int(b.offset)
+    return a_lo < b_lo + int(b.nbytes) and b_lo < a_lo + int(a.nbytes)
 
 
 def _array_layout_cache_token(ary: Any, queue: cl.CommandQueue | None = None) -> tuple:
@@ -292,25 +287,19 @@ def select_fp64_device(cl_module: Any = cl) -> Any:
     except cl_module.LogicError as exc:
         raise RuntimeError(f"OpenCL platforms unavailable: {exc}") from exc
 
-    native_gpu_platforms = [
-        platform
-        for platform in platforms
-        if "portable computing language" not in platform.name.lower()
+    native_platforms = [
+        p for p in platforms if "portable computing language" not in p.name.lower()
     ]
-    for platform in native_gpu_platforms:
-        for dev in platform.get_devices():
-            if dev.type & cl_module.device_type.GPU and device_supports_fp64(dev):
-                return dev
-
-    for platform in platforms:
-        for dev in platform.get_devices():
-            if dev.type & cl_module.device_type.GPU and device_supports_fp64(dev):
-                return dev
-
-    for platform in platforms:
-        for dev in platform.get_devices():
-            if dev.type & cl_module.device_type.CPU and device_supports_fp64(dev):
-                return dev
+    search_order = (
+        (native_platforms, cl_module.device_type.GPU),
+        (platforms, cl_module.device_type.GPU),
+        (platforms, cl_module.device_type.CPU),
+    )
+    for plat_list, dev_type in search_order:
+        for platform in plat_list:
+            for dev in platform.get_devices():
+                if dev.type & dev_type and device_supports_fp64(dev):
+                    return dev
 
     raise RuntimeError("No OpenCL GPU/CPU device with fp64 support found")
 
@@ -392,36 +381,31 @@ def tree_order_self_map(tree: Any, mapping: Any, queue: cl.CommandQueue) -> cla.
     A device array already uses tree ordering. A value of ``-1`` includes every
     source for that target.
     """
-    if isinstance(mapping, cla.Array):
-        if mapping.shape != (tree.ntargets,) or mapping.dtype.kind not in "iu":
-            raise ValueError(
-                "target_to_source must be an integer vector with one entry per target"
-            )
-        if int(mapping.size) > 0:
-            from volumential._runtime.tensor_ops import count_out_of_range
-
-            lo = 0 if mapping.dtype.kind == "u" else -1
-            if count_out_of_range(queue, mapping, lo, int(tree.nsources)) > 0:
-                raise ValueError(
-                    "target_to_source entries must be -1 or a valid source index"
-                )
-        return mapping
-
-    values = np.asarray(mapping)
-    if values.shape != (tree.ntargets,) or values.dtype.kind not in "iu":
+    is_dev = isinstance(mapping, cla.Array)
+    arr = mapping if is_dev else np.asarray(mapping)
+    if arr.shape != (tree.ntargets,) or arr.dtype.kind not in "iu":
         raise ValueError(
             "target_to_source must be an integer vector with one entry per target"
         )
-    if np.any(values < -1) or np.any(values >= tree.nsources):
+    if is_dev:
+        if int(arr.size) > 0:
+            from volumential._runtime.tensor_ops import count_out_of_range
+
+            lo = 0 if arr.dtype.kind == "u" else -1
+            if count_out_of_range(queue, arr, lo, int(tree.nsources)) > 0:
+                raise ValueError(
+                    "target_to_source entries must be -1 or a valid source index"
+                )
+        return arr
+    if np.any(arr < -1) or np.any(arr >= tree.nsources):
         raise ValueError(
             "target_to_source entries must be -1 or a valid source index"
         )
-
     user_to_tree_source = inverse_id_map(queue, tree.user_source_ids.get(queue))
     sorted_targets = tree.sorted_target_ids.get(queue)
     result = np.full(tree.ntargets, -1, dtype=tree.user_source_ids.dtype)
-    matched = values != -1
-    result[sorted_targets[matched]] = user_to_tree_source[values[matched]]
+    matched = arr != -1
+    result[sorted_targets[matched]] = user_to_tree_source[arr[matched]]
     return cla.to_device(queue, result)
 
 

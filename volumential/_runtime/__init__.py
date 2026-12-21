@@ -6,92 +6,47 @@ examples import shared OpenCL array/timing/device utilities and Loopty
 tensor primitives from this package.
 """
 
-from volumential._runtime.device import (
-    DEFAULT_GPU_WG_SIZE,
-    SumpyTimingFuture,
-    _array_layout_cache_token,
-    _queue_from_array_like,
-    _resolve_queue,
-    arrays_overlap,
-    attach_event,
-    collect_events,
-    create_fp64_context,
-    device_supports_fp64,
-    direct_self_map,
-    ensure_contiguous_device,
-    inverse_id_map,
-    level_to_rscale,
-    make_stage_timer,
-    require_cl_array,
-    resolve_transform_kind,
-    select_fp64_device,
-    to_device,
-    to_host,
-    tree_order_self_map,
-)
-from volumential._runtime.schedule import (
-    compute_degree_bucket_edges,
-    iter_csr_degree_buckets,
-    next_pow2_at_least,
-    parallel_1d,
-    parallel_2d,
-    select_1d_schedule,
-    select_2d_schedule,
-)
-from volumential._runtime.tensor_ops import (
-    contains_nonfinite,
-    contract_axis,
-    contract_axis_kernel,
-    contract_axis_schedule,
-    copy_2d_contiguous,
-    copy_2d_contiguous_kernel,
-    copy_2d_contiguous_schedule,
-    count_indexed_mismatch,
-    count_indexed_mismatch_kernel,
-    count_indexed_mismatch_schedule,
-    count_nonfinite_kernel,
-    count_nonfinite_schedule,
-    count_out_of_range,
-    count_out_of_range_kernel,
-    count_out_of_range_schedule,
-    expand_csr_row_ids,
-    expand_csr_row_ids_kernel,
-    expand_csr_row_ids_schedule,
-    gather_boxes,
-    gather_boxes_kernel,
-    gather_boxes_schedule,
-    gather_leaf_particles,
-    gather_leaf_particles_kernel,
-    gather_leaf_particles_schedule,
-    gather_leaf_particles_weighted_kernel,
-    invert_permutation,
-    invert_permutation_kernel,
-    invert_permutation_schedule,
-    modulo_int,
-    modulo_int_kernel,
-    modulo_int_schedule,
-    permute_leaf_dofs,
-    permute_leaf_factored_kernel,
-    permute_leaf_factored_schedule,
-    permute_leaf_local_kernel,
-    permute_leaf_local_schedule,
-    scatter_add_leaf_particles,
-    scatter_add_leaf_particles_kernel,
-    scatter_add_leaf_particles_schedule,
-    scatter_boxes,
-    scatter_boxes_kernel,
-    scatter_boxes_schedule,
-    tensor_contract_nd,
-)
+from __future__ import annotations
+
+import importlib
+from typing import Any
 
 
-__all__ = [
+_DEVICE_EXPORTS = (
     "DEFAULT_GPU_WG_SIZE",
     "SumpyTimingFuture",
+    "_array_layout_cache_token",
+    "_queue_from_array_like",
+    "_resolve_queue",
     "arrays_overlap",
     "attach_event",
     "collect_events",
+    "create_fp64_context",
+    "device_supports_fp64",
+    "direct_self_map",
+    "ensure_contiguous_device",
+    "inverse_id_map",
+    "level_to_rscale",
+    "make_stage_timer",
+    "require_cl_array",
+    "resolve_transform_kind",
+    "select_fp64_device",
+    "to_device",
+    "to_host",
+    "tree_order_self_map",
+)
+
+_SCHEDULE_EXPORTS = (
     "compute_degree_bucket_edges",
+    "iter_csr_degree_buckets",
+    "next_pow2_at_least",
+    "parallel_1d",
+    "parallel_2d",
+    "select_1d_schedule",
+    "select_2d_schedule",
+)
+
+_TENSOR_OPS_EXPORTS = (
     "contains_nonfinite",
     "contract_axis",
     "contract_axis_kernel",
@@ -107,10 +62,6 @@ __all__ = [
     "count_out_of_range",
     "count_out_of_range_kernel",
     "count_out_of_range_schedule",
-    "create_fp64_context",
-    "device_supports_fp64",
-    "direct_self_map",
-    "ensure_contiguous_device",
     "expand_csr_row_ids",
     "expand_csr_row_ids_kernel",
     "expand_csr_row_ids_schedule",
@@ -121,37 +72,45 @@ __all__ = [
     "gather_leaf_particles_kernel",
     "gather_leaf_particles_schedule",
     "gather_leaf_particles_weighted_kernel",
-    "inverse_id_map",
     "invert_permutation",
     "invert_permutation_kernel",
     "invert_permutation_schedule",
-    "iter_csr_degree_buckets",
-    "level_to_rscale",
-    "make_stage_timer",
     "modulo_int",
     "modulo_int_kernel",
     "modulo_int_schedule",
-    "next_pow2_at_least",
-    "parallel_1d",
-    "parallel_2d",
     "permute_leaf_dofs",
     "permute_leaf_factored_kernel",
     "permute_leaf_factored_schedule",
     "permute_leaf_local_kernel",
     "permute_leaf_local_schedule",
-    "require_cl_array",
-    "resolve_transform_kind",
     "scatter_add_leaf_particles",
     "scatter_add_leaf_particles_kernel",
     "scatter_add_leaf_particles_schedule",
     "scatter_boxes",
     "scatter_boxes_kernel",
     "scatter_boxes_schedule",
-    "select_1d_schedule",
-    "select_2d_schedule",
-    "select_fp64_device",
     "tensor_contract_nd",
-    "to_device",
-    "to_host",
-    "tree_order_self_map",
-]
+)
+
+_LAZY_ATTRS: dict[str, str] = {
+    **dict.fromkeys(_DEVICE_EXPORTS, "volumential._runtime.device"),
+    **dict.fromkeys(_SCHEDULE_EXPORTS, "volumential._runtime.schedule"),
+    **dict.fromkeys(_TENSOR_OPS_EXPORTS, "volumential._runtime.tensor_ops"),
+}
+
+__all__ = sorted(n for n in _LAZY_ATTRS if not n.startswith("_"))  # noqa: PLE0605
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve Layer-0 runtime exports."""
+    mod_name = _LAZY_ATTRS.get(name)
+    if mod_name is not None:
+        val = getattr(importlib.import_module(mod_name), name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Return sorted module attributes including lazy re-exports."""
+    return sorted(set(globals()) | set(__all__))

@@ -118,62 +118,43 @@ def _prev_pow2(val: int) -> int:
     return 1 << (val.bit_length() - 1)
 
 
-def _device_wg_limits(cl_device: Any) -> tuple[int, int, int]:
-    """Return portable ``(max_wg, max_l0, max_l1)`` clamped to *cl_device* limits."""
+def _query_device_wg_limits(
+    cl_device: Any, default_max_wg: int, n_axes: int
+) -> tuple[int, ...]:
+    """Return ``(max_wg, max_l0, ...)`` clamped to *cl_device* limits."""
+    defaults = (default_max_wg, default_max_wg, default_max_wg, 64)[: n_axes + 1]
     if cl_device is None:
-        return (_DEFAULT_GPU_MAX_WG, _DEFAULT_GPU_MAX_WG, _DEFAULT_GPU_MAX_WG)
+        return defaults
     raw_wg = getattr(cl_device, "max_work_group_size", None)
     dev_max_wg = (
         int(raw_wg)
         if isinstance(raw_wg, int) and not isinstance(raw_wg, bool) and raw_wg >= 1
-        else _DEFAULT_GPU_MAX_WG
+        else default_max_wg
     )
-    max_wg = min(_DEFAULT_GPU_MAX_WG, dev_max_wg)
-    max_l0 = max_wg
-    max_l1 = max_wg
+    max_wg = min(default_max_wg, dev_max_wg)
+    axis_caps = [min(max_wg, defaults[i + 1]) for i in range(n_axes)]
     raw_items = getattr(cl_device, "max_work_item_sizes", None)
     if isinstance(raw_items, Sequence) and not isinstance(raw_items, str | bytes):
-        if len(raw_items) >= 1 and isinstance(raw_items[0], int) and raw_items[0] >= 1:
-            max_l0 = min(max_wg, int(raw_items[0]))
-        if len(raw_items) >= 2 and isinstance(raw_items[1], int) and raw_items[1] >= 1:
-            max_l1 = min(max_wg, int(raw_items[1]))
-        elif len(raw_items) == 1:
-            max_l1 = 1
-    return (max_wg, max_l0, max_l1)
+        for ax in range(n_axes):
+            if ax < len(raw_items):
+                v = raw_items[ax]
+                if isinstance(v, int) and v >= 1:
+                    axis_caps[ax] = min(max_wg, int(v))
+            elif ax > 0:
+                axis_caps[ax] = 1
+    return (max_wg, *axis_caps)
+
+
+def _device_wg_limits(cl_device: Any) -> tuple[int, int, int]:
+    """Return portable ``(max_wg, max_l0, max_l1)`` clamped to *cl_device* limits."""
+    a, b, c = _query_device_wg_limits(cl_device, _DEFAULT_GPU_MAX_WG, 2)
+    return (a, b, c)
 
 
 def _device_3d_box_wg_limits(cl_device: Any) -> tuple[int, int, int, int]:
     """Return ``(max_wg, max_l0, max_l1, max_l2)`` for 1-WG-per-box 3D GPU kernels."""
-    if cl_device is None:
-        return (
-            _DEFAULT_3D_BOX_MAX_WG,
-            _DEFAULT_3D_BOX_MAX_WG,
-            _DEFAULT_3D_BOX_MAX_WG,
-            64,
-        )
-    raw_wg = getattr(cl_device, "max_work_group_size", None)
-    dev_max_wg = (
-        int(raw_wg)
-        if isinstance(raw_wg, int) and not isinstance(raw_wg, bool) and raw_wg >= 1
-        else _DEFAULT_3D_BOX_MAX_WG
-    )
-    max_wg = min(_DEFAULT_3D_BOX_MAX_WG, dev_max_wg)
-    max_l0 = max_wg
-    max_l1 = max_wg
-    max_l2 = min(max_wg, 64)
-    raw_items = getattr(cl_device, "max_work_item_sizes", None)
-    if isinstance(raw_items, Sequence) and not isinstance(raw_items, str | bytes):
-        if len(raw_items) >= 1 and isinstance(raw_items[0], int) and raw_items[0] >= 1:
-            max_l0 = min(max_wg, int(raw_items[0]))
-        if len(raw_items) >= 2 and isinstance(raw_items[1], int) and raw_items[1] >= 1:
-            max_l1 = min(max_wg, int(raw_items[1]))
-        elif len(raw_items) == 1:
-            max_l1 = 1
-        if len(raw_items) >= 3 and isinstance(raw_items[2], int) and raw_items[2] >= 1:
-            max_l2 = min(max_wg, int(raw_items[2]))
-        else:
-            max_l2 = 1
-    return (max_wg, max_l0, max_l1, max_l2)
+    a, b, c, d = _query_device_wg_limits(cl_device, _DEFAULT_3D_BOX_MAX_WG, 3)
+    return (a, b, c, d)
 
 
 def _local_mem_budget_bytes(
@@ -189,71 +170,58 @@ def _local_mem_budget_bytes(
     return _DEFAULT_LOCAL_MEM_CAP
 
 
+def _contract_axis_flops(
+    in_axes: Sequence[int], out_axes: Sequence[int]
+) -> tuple[int, int]:
+    """Return ``(fwd_flops, rev_flops)`` for 2D or 3D separable contractions."""
+    if len(in_axes) == 2:
+        i0, i1 = int(in_axes[0]), int(in_axes[1])
+        o0, o1 = int(out_axes[0]), int(out_axes[1])
+        return o0 * i0 * i1 + o0 * o1 * i1, i0 * i1 * o1 + o0 * i0 * o1
+    i0, i1, i2 = int(in_axes[0]), int(in_axes[1]), int(in_axes[2])
+    o0, o1, o2 = int(out_axes[0]), int(out_axes[1]), int(out_axes[2])
+    return (
+        o0 * i0 * i1 * i2 + o0 * o1 * i1 * i2 + o0 * o1 * o2 * i2,
+        i0 * i1 * o2 * i2 + i0 * o1 * o2 * i1 + o0 * o1 * o2 * i0,
+    )
+
+
 def _choose_contract_order(
     in_axes: Sequence[int], out_axes: Sequence[int]
 ) -> str:
-    """Choose ``'fwd'`` or ``'rev'`` contraction axis order minimizing FLOPs and scratchpad.
-
-    For 2D ``(n0, n1) -> (m0, m1)``, compares forward ``0 -> 1`` against reverse
-    ``1 -> 0``.  For 3D ``(n0, n1, n2) -> (m0, m1, m2)``, compares forward
-    ``0 -> 1 -> 2`` against reverse ``2 -> 1 -> 0`` (contracting the Hermitian
-    half-spectrum axis first in ``s4_p2pw`` reduces both FLOPs and ``__local``
-    scratchpad footprint dramatically).
-    """
+    """Choose ``'fwd'`` or ``'rev'`` contraction axis order minimizing FLOPs and scratchpad."""
     ndim = len(in_axes)
+    if ndim not in (2, 3):
+        return "fwd"
+    fwd_flops, rev_flops = _contract_axis_flops(in_axes, out_axes)
     if ndim == 2:
-        i0, i1 = int(in_axes[0]), int(in_axes[1])
-        o0, o1 = int(out_axes[0]), int(out_axes[1])
-        fwd_cost = (o0 * i1, o0 * i0 * i1 + o0 * o1 * i1)
-        rev_cost = (i0 * o1, i0 * i1 * o1 + o0 * i0 * o1)
+        fwd_cost = (int(out_axes[0]) * int(in_axes[1]), fwd_flops)
+        rev_cost = (int(in_axes[0]) * int(out_axes[1]), rev_flops)
         return "rev" if rev_cost < fwd_cost else "fwd"
-    if ndim == 3:
-        i0, i1, i2 = int(in_axes[0]), int(in_axes[1]), int(in_axes[2])
-        o0, o1, o2 = int(out_axes[0]), int(out_axes[1]), int(out_axes[2])
-        fwd_flops = o0 * i0 * i1 * i2 + o0 * o1 * i1 * i2 + o0 * o1 * o2 * i2
-        rev_flops = i0 * i1 * o2 * i2 + i0 * o1 * o2 * i1 + o0 * o1 * o2 * i0
-        if rev_flops < fwd_flops:
-            return "rev"
-        if fwd_flops < rev_flops:
-            return "fwd"
-        # Tie-break: reverse 2->1->0 uses only t0 in __local (t1 in private) with
-        # 1 barrier and coalesced writes on axis 2 when t0_rev <= t0_fwd.
-        return "rev" if (i0 * i1 * o2) <= (o0 * i1 * i2) else "fwd"
-    return "fwd"
+    if rev_flops != fwd_flops:
+        return "rev" if rev_flops < fwd_flops else "fwd"
+    i0, i1, i2 = int(in_axes[0]), int(in_axes[1]), int(in_axes[2])
+    o0, o2 = int(out_axes[0]), int(out_axes[2])
+    return "rev" if (i0 * i1 * o2) <= (o0 * i1 * i2) else "fwd"
 
 
 def _choose_multistage_contract_order(
     in_axes: Sequence[int], out_axes: Sequence[int]
 ) -> str:
-    """Choose ``'fwd'`` or ``'rev'`` axis order for multi-stage :func:`contract_axis`.
-
-    Minimizes total FLOPs first; on FLOP ties (e.g. isotropic 3D contractions
-    such as DMK ``s6_eval`` ``(p, p, p) -> (q, q, q)``), schedules the last-axis
-    (``inner_size == 1``) sweep on the smaller outer-slice count so shrinking
-    contractions run ``0 -> 1 -> 2`` (``q^2`` last-axis rows instead of ``p^2``).
-    """
+    """Choose ``'fwd'`` or ``'rev'`` axis order for multi-stage :func:`contract_axis`."""
     ndim = len(in_axes)
+    if ndim not in (2, 3):
+        return "fwd"
+    fwd_flops, rev_flops = _contract_axis_flops(in_axes, out_axes)
+    if rev_flops != fwd_flops:
+        return "rev" if rev_flops < fwd_flops else "fwd"
     if ndim == 2:
-        i0, i1 = int(in_axes[0]), int(in_axes[1])
-        o0, o1 = int(out_axes[0]), int(out_axes[1])
-        fwd_flops = o0 * i0 * i1 + o0 * o1 * i1
-        rev_flops = i0 * i1 * o1 + o0 * i0 * o1
-        if rev_flops < fwd_flops:
-            return "rev"
-        if fwd_flops < rev_flops:
-            return "fwd"
-        return "fwd" if o0 <= i0 else "rev"
-    if ndim == 3:
-        i0, i1, i2 = int(in_axes[0]), int(in_axes[1]), int(in_axes[2])
-        o0, o1, o2 = int(out_axes[0]), int(out_axes[1]), int(out_axes[2])
-        fwd_flops = o0 * i0 * i1 * i2 + o0 * o1 * i1 * i2 + o0 * o1 * o2 * i2
-        rev_flops = i0 * i1 * o2 * i2 + i0 * o1 * o2 * i1 + o0 * o1 * o2 * i0
-        if rev_flops < fwd_flops:
-            return "rev"
-        if fwd_flops < rev_flops:
-            return "fwd"
-        return "fwd" if (o0 * o1) <= (i0 * i1) else "rev"
-    return "fwd"
+        return "fwd" if int(out_axes[0]) <= int(in_axes[0]) else "rev"
+    return (
+        "fwd"
+        if (int(out_axes[0]) * int(out_axes[1])) <= (int(in_axes[0]) * int(in_axes[1]))
+        else "rev"
+    )
 
 
 # {{{ Top-level loopty 0.9/0.10 @kernel and @program definitions
@@ -269,6 +237,11 @@ def pack_int_to_inexact_kernel(
         out[i] = src[i]
 
 
+def _maybe_real(val, take_real):
+    """Pure tracing helper returning ``real(val)`` when *take_real* is true."""
+    return real(val) if take_real else val
+
+
 @kernel
 def contract_axis_kernel(
     x: Arr[Fin[outer], Fin[n_in], Fin[inner], T_x],
@@ -282,23 +255,14 @@ def contract_axis_kernel(
     for b in out.dom:
         for o in out.dom[b]:
             for r in out.dom[b, o]:
-                if take_real:
-                    if accumulate:
-                        out[b, o, r] += real(
-                            reduce_sum(mat[o, p] * x[b, p, r] for p in mat.dom[o])
-                        )
-                    else:
-                        out[b, o, r] = real(
-                            reduce_sum(mat[o, p] * x[b, p, r] for p in mat.dom[o])
-                        )
-                elif accumulate:
-                    out[b, o, r] += reduce_sum(
-                        mat[o, p] * x[b, p, r] for p in mat.dom[o]
-                    )
+                val = _maybe_real(
+                    reduce_sum(mat[o, p] * x[b, p, r] for p in mat.dom[o]),
+                    take_real,
+                )
+                if accumulate:
+                    out[b, o, r] += val
                 else:
-                    out[b, o, r] = reduce_sum(
-                        mat[o, p] * x[b, p, r] for p in mat.dom[o]
-                    )
+                    out[b, o, r] = val
 
 
 @kernel
@@ -327,23 +291,14 @@ def contract_last_axis_gpu_kernel(
         for ps in x.dom[b]:
             x_loc[b, ps] = x[b, ps]
         for o in out.dom[b]:
-            if take_real:
-                if accumulate:
-                    out[b, o] += real(
-                        reduce_sum(mat_t[p, o] * x_loc[b, p] for p in mat_t.dom)
-                    )
-                else:
-                    out[b, o] = real(
-                        reduce_sum(mat_t[p, o] * x_loc[b, p] for p in mat_t.dom)
-                    )
-            elif accumulate:
-                out[b, o] += reduce_sum(
-                    mat_t[p, o] * x_loc[b, p] for p in mat_t.dom
-                )
+            val = _maybe_real(
+                reduce_sum(mat_t[p, o] * x_loc[b, p] for p in mat_t.dom),
+                take_real,
+            )
+            if accumulate:
+                out[b, o] += val
             else:
-                out[b, o] = reduce_sum(
-                    mat_t[p, o] * x_loc[b, p] for p in mat_t.dom
-                )
+                out[b, o] = val
 
 
 # --- Fused 2D separable tensor contraction stages (forward 0->1 & reverse 1->0) ---
@@ -378,13 +333,10 @@ def contract_2d_s1_fwd(
 ):
     """Stage 1 of forward 2D fused contraction (contracts axis 1: ``n1 -> m1``)."""
     for b, i0, i1 in out.dom:
-        val = reduce_sum(t0[b, i0, j1] * a1[i1, j1] for j1 in a1.dom[0])
-        if take_real:
-            if accumulate:
-                out[b, i0, i1] += real(val)
-            else:
-                out[b, i0, i1] = real(val)
-        elif accumulate:
+        val = _maybe_real(
+            reduce_sum(t0[b, i0, j1] * a1[i1, j1] for j1 in a1.dom[0]), take_real
+        )
+        if accumulate:
             out[b, i0, i1] += val
         else:
             out[b, i0, i1] = val
@@ -441,13 +393,10 @@ def contract_2d_s1_rev(
 ):
     """Stage 1 of reverse 2D fused contraction (contracts axis 0: ``n0 -> m0``)."""
     for b, i0, i1 in out.dom:
-        val = reduce_sum(t0[b, j0, i1] * a0[i0, j0] for j0 in a0.dom[0])
-        if take_real:
-            if accumulate:
-                out[b, i0, i1] += real(val)
-            else:
-                out[b, i0, i1] = real(val)
-        elif accumulate:
+        val = _maybe_real(
+            reduce_sum(t0[b, j0, i1] * a0[i0, j0] for j0 in a0.dom[0]), take_real
+        )
+        if accumulate:
             out[b, i0, i1] += val
         else:
             out[b, i0, i1] = val
@@ -529,13 +478,11 @@ def contract_3d_s2_fwd(
 ):
     """Stage 2 of forward 3D fused contraction (contracts axis 2: ``n2 -> m2``)."""
     for b, i0, i1, i2 in out.dom:
-        val = reduce_sum(t1[b, i0, i1, j2] * a2[i2, j2] for j2 in a2.dom[0])
-        if take_real:
-            if accumulate:
-                out[b, i0, i1, i2] += real(val)
-            else:
-                out[b, i0, i1, i2] = real(val)
-        elif accumulate:
+        val = _maybe_real(
+            reduce_sum(t1[b, i0, i1, j2] * a2[i2, j2] for j2 in a2.dom[0]),
+            take_real,
+        )
+        if accumulate:
             out[b, i0, i1, i2] += val
         else:
             out[b, i0, i1, i2] = val
@@ -556,13 +503,11 @@ def contract_3d_s2_fwd_t(
 ):
     """Stage 2 of slab-fused forward 3D contraction using transposed ``a2_t (n2, m2)``."""
     for b, i0, i1, i2 in out.dom:
-        val = reduce_sum(t1[b, i0, i1, j2] * a2_t[j2, i2] for j2 in a2_t.dom)
-        if take_real:
-            if accumulate:
-                out[b, i0, i1, i2] += real(val)
-            else:
-                out[b, i0, i1, i2] = real(val)
-        elif accumulate:
+        val = _maybe_real(
+            reduce_sum(t1[b, i0, i1, j2] * a2_t[j2, i2] for j2 in a2_t.dom),
+            take_real,
+        )
+        if accumulate:
             out[b, i0, i1, i2] += val
         else:
             out[b, i0, i1, i2] = val
@@ -661,14 +606,10 @@ def contract_3d_box_fused(
                     for i1_c in acc.dom[bi_c]:
                         for i2_c in acc.dom[bi_c, i1_c]:
                             for i0_c in acc.dom[bi_c, i1_c, i2_c]:
-                                if take_real:
-                                    acc[bi_c, i1_c, i2_c, i0_c] += real(
-                                        a0[i0_c, j0] * v_buf[bi_c, i1_c, i2_c]
-                                    )
-                                else:
-                                    acc[bi_c, i1_c, i2_c, i0_c] += (
-                                        a0[i0_c, j0] * v_buf[bi_c, i1_c, i2_c]
-                                    )
+                                acc[bi_c, i1_c, i2_c, i0_c] += _maybe_real(
+                                    a0[i0_c, j0] * v_buf[bi_c, i1_c, i2_c],
+                                    take_real,
+                                )
             for bi_w in acc.dom:
                 for i1_w in acc.dom[bi_w]:
                     for i2_w in acc.dom[bi_w, i1_w]:
@@ -707,14 +648,9 @@ def contract_3d_box_fused(
                     for i1_c in acc.dom:
                         for i2_c in acc.dom[i1_c]:
                             for i0_c in acc.dom[i1_c, i2_c]:
-                                if take_real:
-                                    acc[i1_c, i2_c, i0_c] += real(
-                                        a0[i0_c, j0] * v_buf[i1_c, i2_c]
-                                    )
-                                else:
-                                    acc[i1_c, i2_c, i0_c] += (
-                                        a0[i0_c, j0] * v_buf[i1_c, i2_c]
-                                    )
+                                acc[i1_c, i2_c, i0_c] += _maybe_real(
+                                    a0[i0_c, j0] * v_buf[i1_c, i2_c], take_real
+                                )
                 for i1_w in acc.dom:
                     for i2_w in acc.dom[i1_w]:
                         for i0_w in acc.dom[i1_w, i2_w]:
@@ -751,14 +687,10 @@ def contract_3d_box_fused(
                                     for i0_c in acc.dom[i1_c, i2_c]:
                                         i0_g = c0 * tile_m0 + i0_c
                                         if i0_g < m0:
-                                            if take_real:
-                                                acc[i1_c, i2_c, i0_c] += real(
-                                                    a0[i0_g, j0] * v_buf[i1_c, i2_c]
-                                                )
-                                            else:
-                                                acc[i1_c, i2_c, i0_c] += (
-                                                    a0[i0_g, j0] * v_buf[i1_c, i2_c]
-                                                )
+                                            acc[i1_c, i2_c, i0_c] += _maybe_real(
+                                                a0[i0_g, j0] * v_buf[i1_c, i2_c],
+                                                take_real,
+                                            )
                         for i1_w in acc.dom:
                             for i2_w in acc.dom[i1_w]:
                                 for i0_w in acc.dom[i1_w, i2_w]:
@@ -860,13 +792,11 @@ def contract_3d_s2_rev(
 ):
     """Stage 2 of reverse 3D fused contraction (contracts axis 0: ``n0 -> m0``)."""
     for b, i0, i1, i2 in out.dom:
-        val = reduce_sum(t1[b, j0, i1, i2] * a0[i0, j0] for j0 in a0.dom[0])
-        if take_real:
-            if accumulate:
-                out[b, i0, i1, i2] += real(val)
-            else:
-                out[b, i0, i1, i2] = real(val)
-        elif accumulate:
+        val = _maybe_real(
+            reduce_sum(t1[b, j0, i1, i2] * a0[i0, j0] for j0 in a0.dom[0]),
+            take_real,
+        )
+        if accumulate:
             out[b, i0, i1, i2] += val
         else:
             out[b, i0, i1, i2] = val
@@ -1187,6 +1117,21 @@ def per_box_quantize_fp16_kernel(
             out_bits[b, j] = rint(sign_f + code_f)
 
 
+def _decode_fp16_bits(bits, scale):
+    """Pure tracing helper decoding IEEE-754 binary16 ``uint16`` bits with *scale*."""
+    sign = rshift(bits, np.uint16(15))
+    exp_u = let(bit_and(rshift(bits, np.uint16(10)), np.uint16(31)))
+    mant_u = bit_and(bits, np.uint16(1023))
+    mag = where(
+        exp_u > np.uint16(0),
+        (np.float32(1.0) + mant_u * np.float32(1.0 / 1024.0))
+        * exp2(exp_u - np.float32(15.0)),
+        mant_u * np.float32(1.0 / 16777216.0),
+    )
+    signed_s = where(sign != np.uint16(0), np.float32(0.0) - scale, scale)
+    return mag * signed_s
+
+
 @kernel
 def per_box_unpack_fp16_kernel(
     in_bits: Arr[Fin[nb], Fin[n_q], np.uint16],
@@ -1199,22 +1144,11 @@ def per_box_unpack_fp16_kernel(
     for b in y.dom:
         s = scales[b]
         for j in y.dom[b]:
-            sign = rshift(in_bits[b, j], np.uint16(15))
-            exp_u = let(
-                bit_and(rshift(in_bits[b, j], np.uint16(10)), np.uint16(31))
-            )
-            mant_u = bit_and(in_bits[b, j], np.uint16(1023))
-            mag = where(
-                exp_u > np.uint16(0),
-                (np.float32(1.0) + mant_u * np.float32(1.0 / 1024.0))
-                * exp2(exp_u - np.float32(15.0)),
-                mant_u * np.float32(1.0 / 16777216.0),
-            )
-            signed_s = where(sign != np.uint16(0), np.float32(0.0) - s, s)
+            val = _decode_fp16_bits(in_bits[b, j], s)
             if accumulate:
-                y[b, j] += mag * signed_s
+                y[b, j] += val
             else:
-                y[b, j] = mag * signed_s
+                y[b, j] = val
 
 
 @kernel
@@ -1232,21 +1166,11 @@ def gather_unpack_fp16_boxes_kernel(
         for c in y.dom[i]:
             s = scales[src_b, c]
             for j in y.dom[i, c]:
-                bits = in_bits[src_b, c, j]
-                sign = rshift(bits, np.uint16(15))
-                exp_u = let(bit_and(rshift(bits, np.uint16(10)), np.uint16(31)))
-                mant_u = bit_and(bits, np.uint16(1023))
-                mag = where(
-                    exp_u > np.uint16(0),
-                    (np.float32(1.0) + mant_u * np.float32(1.0 / 1024.0))
-                    * exp2(exp_u - np.float32(15.0)),
-                    mant_u * np.float32(1.0 / 16777216.0),
-                )
-                signed_s = where(sign != np.uint16(0), np.float32(0.0) - s, s)
+                val = _decode_fp16_bits(in_bits[src_b, c, j], s)
                 if accumulate:
-                    y[i, c, j] += mag * signed_s
+                    y[i, c, j] += val
                 else:
-                    y[i, c, j] = mag * signed_s
+                    y[i, c, j] = val
 
 
 # }}}
@@ -1255,20 +1179,35 @@ def gather_unpack_fp16_boxes_kernel(
 # {{{ Checked OpenCL schedules (loopty 0.9 parallel_for + fuse_stages)
 
 
-@lru_cache(maxsize=16)
-def _pack_int_to_inexact_schedule(
-    transform_kind: str = "cpu", wg_size: int = 64
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``pack_int_to_inexact_kernel``."""
-    return parallel_1d(
-        pack_int_to_inexact_kernel,
-        pack_int_to_inexact_kernel.i,
-        transform_kind,
-        wg_size,
-        allow_auto=False,
-    )
+def _make_1d_sched(kern: Any, loop: Any, doc: str, *, default_tf: str = "cpu", default_wg: int = 64):
+    """Return a cached 1D checked OpenCL ``Schedule`` builder for *kern*."""
+
+    @lru_cache(maxsize=16)
+    def _sched(transform_kind: str = default_tf, wg_size: int = default_wg) -> Schedule:
+        return parallel_1d(kern, loop, transform_kind, wg_size, allow_auto=False)
+
+    _sched.__doc__ = doc
+    return _sched
 
 
+def _make_2d_sched(kern: Any, outer: Any, inner: Any, doc: str, *, extra_group: Any = None):
+    """Return a cached 2D checked OpenCL ``Schedule`` builder for *kern*."""
+
+    @lru_cache(maxsize=64)
+    def _sched(transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1) -> Schedule:
+        return parallel_2d(
+            kern, outer, inner, transform_kind, wg_size, outer_wg_size,
+            extra_group_loop=extra_group, allow_auto=False,
+        )
+
+    _sched.__doc__ = doc
+    return _sched
+
+
+_pack_int_to_inexact_schedule = _make_1d_sched(
+    pack_int_to_inexact_kernel, pack_int_to_inexact_kernel.i,
+    "Build a checked OpenCL schedule for ``pack_int_to_inexact_kernel``.",
+)
 @lru_cache(maxsize=64)
 def contract_axis_schedule(
     transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
@@ -1276,26 +1215,13 @@ def contract_axis_schedule(
     """Build a checked OpenCL schedule for ``contract_axis_kernel``."""
     k = contract_axis_kernel
     return parallel_2d(
-        k,
-        k.b,
-        k.r,
-        transform_kind,
-        wg_size,
-        outer_wg_size,
-        extra_group_loop=k.o,
-        allow_auto=False,
+        k, k.b, k.r, transform_kind, wg_size, outer_wg_size,
+        extra_group_loop=k.o, allow_auto=False,
     )
-
-
-@lru_cache(maxsize=64)
-def transpose_2d_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``transpose_2d_kernel``."""
-    k = transpose_2d_kernel
-    return parallel_2d(
-        k, k.j, k.i, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
+transpose_2d_schedule = _make_2d_sched(
+    transpose_2d_kernel, transpose_2d_kernel.j, transpose_2d_kernel.i,
+    "Build a checked OpenCL schedule for ``transpose_2d_kernel``.",
+)
 
 
 @lru_cache(maxsize=64)
@@ -1356,6 +1282,92 @@ def _choose_last_axis_gpu_params(
     return cap, wc, tb
 
 
+def _specialize_contract_program(
+    prog_fn: Any,
+    tx_t: type,
+    tf_t: type,
+    tw_t: type,
+    tout_t: type,
+    shape_in: tuple[int, ...],
+    shape_out: tuple[int, ...],
+    take_real: bool,
+    accumulate: bool,
+) -> Any:
+    """Specialize a 2D or 3D contraction ``@program`` for concrete shapes and dtypes."""
+    kw: dict[str, Any] = {
+        "n0": shape_in[0],
+        "n1": shape_in[1],
+        "m0": shape_out[0],
+        "m1": shape_out[1],
+        "take_real": take_real,
+        "accumulate": accumulate,
+    }
+    if len(shape_in) == 3:
+        kw["n2"] = shape_in[2]
+        kw["m2"] = shape_out[2]
+    return prog_fn.specialize(
+        {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t}, **kw
+    )
+
+
+def _fuse_stages_gpu_local(
+    prog: Any,
+    batch_loops: tuple[Any, ...],
+    shared_arrs: tuple[Any, ...],
+    wg0: int,
+    wg1: int,
+    wg_limits: tuple[int, int, int],
+    axis1_loops: tuple[Any, ...] | None = None,
+) -> Schedule:
+    """Fuse stages with ``__local`` intermediates and optional 2D item mapping."""
+    max_wg, max_l0, max_l1 = wg_limits
+    if wg0 <= min(max_wg, max_l0):
+        sched = Schedule(prog, target="opencl").fuse_stages(
+            batch_loops,
+            shared=shared_arrs,
+            memory="local",
+            group_axis=0,
+            alias_shared=True,
+        )
+        if (
+            axis1_loops is not None
+            and wg1 > 1
+            and wg0 * wg1 <= max_wg
+            and wg1 <= max_l1
+        ):
+            sched = sched.on_items(*axis1_loops, axis=1)
+        return sched
+    ls = _prev_pow2(min(max_wg, max_l0, 64))
+    return Schedule(prog, target="opencl").fuse_stages(
+        batch_loops,
+        shared=shared_arrs,
+        memory="local",
+        group_axis=0,
+        local_size=ls,
+        alias_shared=True,
+    )
+
+
+def _fuse_3d_explicit(
+    prog: Any,
+    stages: tuple[Any, Any, Any],
+    t1_memory: str,
+    axis0_loops: tuple[Any, Any, Any],
+    axis1_loops: tuple[Any, Any, Any],
+) -> Schedule:
+    """Build an explicit 3-stage fused GPU schedule with ``t0`` in ``__local``."""
+    s0, s1, s2 = stages
+    return (
+        Schedule(prog, target="opencl")
+        .fuse(s0.b, s1.b, s2.b)
+        .contract(prog.t0, memory="local")
+        .contract(prog.t1, memory=t1_memory)
+        .on_groups(s0.b, axis=0)
+        .on_items(*axis0_loops, axis=0)
+        .on_items(*axis1_loops, axis=1)
+    )
+
+
 @lru_cache(maxsize=128)
 def _fused_tensor_contract_schedule_cached(
     ndim: int,
@@ -1372,277 +1384,70 @@ def _fused_tensor_contract_schedule_cached(
     local_mem_budget: int,
     wg_limits: tuple[int, int, int],
 ) -> Schedule | None:
-    """Build and cache a single-kernel fused ``__local``/private schedule if within budget.
-
-    Returns ``None`` when intermediates exceed *local_mem_budget* so the caller
-    falls back cleanly to multi-stage :func:`contract_axis` in optimal axis order.
-    """
-    tx_t = np.dtype(tx_name).type
-    tf_t = np.dtype(tf_name).type
-    tw_t = np.dtype(tw_name).type
-    tout_t = np.dtype(tout_name).type
+    """Build and cache a single-kernel fused ``__local``/private schedule if within budget."""
+    tx_t, tf_t, tw_t, tout_t = (
+        np.dtype(nm).type for nm in (tx_name, tf_name, tw_name, tout_name)
+    )
     work_itemsize = np.dtype(tw_name).itemsize
     max_wg, max_l0, max_l1 = wg_limits
+
+    def _spec(prog_fn: Any) -> Any:
+        return _specialize_contract_program(
+            prog_fn, tx_t, tf_t, tw_t, tout_t, shape_in, shape_out, take_real, accumulate
+        )
 
     if ndim == 2:
         i0, i1 = shape_in
         o0, o1 = shape_out
-        if order == "rev":
-            t0_bytes = i0 * o1 * work_itemsize
-            if t0_bytes > local_mem_budget:
-                return None
-            prog = contract_2d_rev_program.specialize(
-                {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-                n0=i0,
-                n1=i1,
-                m0=o0,
-                m1=o1,
-                take_real=take_real,
-                accumulate=accumulate,
-            )
-            s0, s1 = prog.contract_2d_s0_rev, prog.contract_2d_s1_rev
-            if transform_kind == "cpu":
-                return Schedule(prog, target="opencl").fuse_stages(
-                    (s0.b, s1.b),
-                    shared=(prog.t0,),
-                    memory="private",
-                    group_axis=0,
-                )
-            wg0 = o1
-            wg1 = max(i0, o0)
-            if wg0 <= min(max_wg, max_l0):
-                sched = Schedule(prog, target="opencl").fuse_stages(
-                    (s0.b, s1.b),
-                    shared=(prog.t0,),
-                    memory="local",
-                    group_axis=0,
-                    alias_shared=True,
-                )
-                if wg1 > 1 and wg0 * wg1 <= max_wg and wg1 <= max_l1:
-                    sched = sched.on_items(s0.j0, s1.i0, axis=1)
-                return sched
-            ls = _prev_pow2(min(max_wg, max_l0, 64))
-            return Schedule(prog, target="opencl").fuse_stages(
-                (s0.b, s1.b),
-                shared=(prog.t0,),
-                memory="local",
-                group_axis=0,
-                local_size=ls,
-                alias_shared=True,
-            )
-
-        t0_bytes = o0 * i1 * work_itemsize
+        is_rev = order == "rev"
+        t0_bytes = (i0 * o1 if is_rev else o0 * i1) * work_itemsize
         if t0_bytes > local_mem_budget:
             return None
-        prog = contract_2d_fwd_program.specialize(
-            {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-            n0=i0,
-            n1=i1,
-            m0=o0,
-            m1=o1,
-            take_real=take_real,
-            accumulate=accumulate,
+        prog = _spec(contract_2d_rev_program if is_rev else contract_2d_fwd_program)
+        s0, s1 = (
+            (prog.contract_2d_s0_rev, prog.contract_2d_s1_rev)
+            if is_rev
+            else (prog.contract_2d_s0_fwd, prog.contract_2d_s1_fwd)
         )
-        s0, s1 = prog.contract_2d_s0_fwd, prog.contract_2d_s1_fwd
         if transform_kind == "cpu":
             return Schedule(prog, target="opencl").fuse_stages(
-                (s0.b, s1.b),
-                shared=(prog.t0,),
-                memory="private",
-                group_axis=0,
+                (s0.b, s1.b), shared=(prog.t0,), memory="private", group_axis=0
             )
-        wg0 = max(i1, o1)
-        wg1 = o0
-        if wg0 <= min(max_wg, max_l0):
-            sched = Schedule(prog, target="opencl").fuse_stages(
-                (s0.b, s1.b),
-                shared=(prog.t0,),
-                memory="local",
-                group_axis=0,
-                alias_shared=True,
-            )
-            if wg1 > 1 and wg0 * wg1 <= max_wg and wg1 <= max_l1:
-                sched = sched.on_items(s0.i0, s1.i0, axis=1)
-            return sched
-        ls = _prev_pow2(min(max_wg, max_l0, 64))
-        return Schedule(prog, target="opencl").fuse_stages(
-            (s0.b, s1.b),
-            shared=(prog.t0,),
-            memory="local",
-            group_axis=0,
-            local_size=ls,
-            alias_shared=True,
+        wg0, wg1 = (o1, max(i0, o0)) if is_rev else (max(i1, o1), o0)
+        ax1 = (s0.j0, s1.i0) if is_rev else (s0.i0, s1.i0)
+        return _fuse_stages_gpu_local(
+            prog, (s0.b, s1.b), (prog.t0,), wg0, wg1, wg_limits, ax1
         )
 
     # ndim == 3
     i0, i1, i2 = shape_in
     o0, o1, o2 = shape_out
     if transform_kind == "gpu":
-        # On 3D GPUs, fused __local contractions win 1.9x-2.75x when expanding
-        # (s1_p2proxy) or halving complex spectrum (s4_p2pw) and on small
-        # tensors (n_in < 512), whereas take_real=True (s4_pw2p) and large
-        # shrinking/square contractions (n_in >= 512, n_in >= n_out, e.g.
-        # s6_eval at p >= 9) run faster via 3 coalesced axis sweeps due to
-        # lower register pressure.
-        n_in_total = i0 * i1 * i2
-        n_out_total = o0 * o1 * o2
-        is_real_to_complex = (
-            not _is_complex_dtype(tx_t) and _is_complex_dtype(tout_t)
-        )
+        n_in_total, n_out_total = i0 * i1 * i2, o0 * o1 * o2
+        is_r2c = not _is_complex_dtype(tx_t) and _is_complex_dtype(tout_t)
         if take_real or (
-            not is_real_to_complex
-            and n_in_total >= 512
-            and n_in_total >= n_out_total
+            not is_r2c and n_in_total >= 512 and n_in_total >= n_out_total
         ):
             return None
-    if order == "rev":
-        t0_bytes = i0 * i1 * o2 * work_itemsize
-        t1_bytes = i0 * o1 * o2 * work_itemsize
-        if transform_kind == "cpu":
-            if t0_bytes + t1_bytes > local_mem_budget:
-                return None
-            prog = contract_3d_rev_program.specialize(
-                {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-                n0=i0,
-                n1=i1,
-                n2=i2,
-                m0=o0,
-                m1=o1,
-                m2=o2,
-                take_real=take_real,
-                accumulate=accumulate,
-            )
-            s0 = prog.contract_3d_s0_rev
-            s1 = prog.contract_3d_s1_rev
-            s2 = prog.contract_3d_s2_rev
-            return Schedule(prog, target="opencl").fuse_stages(
-                (s0.b, s1.b, s2.b),
-                shared=(prog.t0, prog.t1),
-                memory="private",
-                group_axis=0,
-            )
 
-        # GPU reverse 2 -> 1 -> 0:
-        # Fast path 1: __local t0 + __local t1 (ONLY 1 barrier — t1 is accessed
-        # per work-item (i2, i1) so Loopty proves no second barrier is needed —
-        # and ZERO __private register spill!).
-        wg0 = o2
-        wg1 = max(i1, o1)
-        can_local_t0_t1 = (
-            t0_bytes + t1_bytes <= local_mem_budget
-            and wg0 <= min(max_wg, max_l0)
-            and wg1 <= max_l1
-            and wg0 * wg1 <= max_wg
-        )
-        if can_local_t0_t1:
-            prog = contract_3d_rev_program.specialize(
-                {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-                n0=i0,
-                n1=i1,
-                n2=i2,
-                m0=o0,
-                m1=o1,
-                m2=o2,
-                take_real=take_real,
-                accumulate=accumulate,
-            )
-            s0 = prog.contract_3d_s0_rev
-            s1 = prog.contract_3d_s1_rev
-            s2 = prog.contract_3d_s2_rev
-            return (
-                Schedule(prog, target="opencl")
-                .fuse(s0.b, s1.b, s2.b)
-                .contract(prog.t0, memory="local")
-                .contract(prog.t1, memory="local")
-                .on_groups(s0.b, axis=0)
-                .on_items(s0.i2, s1.i2, s2.i2, axis=0)
-                .on_items(s0.j1, s1.i1, s2.i1, axis=1)
-            )
-        can_private_t1 = (
-            t0_bytes <= local_mem_budget
-            and wg0 <= min(max_wg, max_l0)
-            and wg1 <= max_l1
-            and wg0 * wg1 <= max_wg
-            and i0 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
-        )
-        if can_private_t1:
-            prog = contract_3d_rev_program.specialize(
-                {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-                n0=i0,
-                n1=i1,
-                n2=i2,
-                m0=o0,
-                m1=o1,
-                m2=o2,
-                take_real=take_real,
-                accumulate=accumulate,
-            )
-            s0 = prog.contract_3d_s0_rev
-            s1 = prog.contract_3d_s1_rev
-            s2 = prog.contract_3d_s2_rev
-            return (
-                Schedule(prog, target="opencl")
-                .fuse(s0.b, s1.b, s2.b)
-                .contract(prog.t0, memory="local")
-                .contract(prog.t1, memory="private")
-                .on_groups(s0.b, axis=0)
-                .on_items(s0.i2, s1.i2, s2.i2, axis=0)
-                .on_items(s0.j1, s1.i1, s2.i1, axis=1)
-            )
-        if t0_bytes + t1_bytes > local_mem_budget:
-            return None
-        prog = contract_3d_rev_program.specialize(
-            {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-            n0=i0,
-            n1=i1,
-            n2=i2,
-            m0=o0,
-            m1=o1,
-            m2=o2,
-            take_real=take_real,
-            accumulate=accumulate,
-        )
-        s0 = prog.contract_3d_s0_rev
-        s1 = prog.contract_3d_s1_rev
-        s2 = prog.contract_3d_s2_rev
-        if wg0 <= min(max_wg, max_l0):
-            return Schedule(prog, target="opencl").fuse_stages(
-                (s0.b, s1.b, s2.b),
-                shared=(prog.t0, prog.t1),
-                memory="local",
-                group_axis=0,
-                alias_shared=True,
-            )
-        ls = _prev_pow2(min(max_wg, max_l0, 64))
-        return Schedule(prog, target="opencl").fuse_stages(
-            (s0.b, s1.b, s2.b),
-            shared=(prog.t0, prog.t1),
-            memory="local",
-            group_axis=0,
-            local_size=ls,
-            alias_shared=True,
-        )
+    is_rev = order == "rev"
+    t0_bytes = (i0 * i1 * o2 if is_rev else o0 * i1 * i2) * work_itemsize
+    t1_bytes = (i0 * o1 * o2 if is_rev else o0 * o1 * i2) * work_itemsize
+    fits_both = t0_bytes + t1_bytes <= local_mem_budget
+    if transform_kind == "cpu" and not fits_both:
+        return None
 
-    # GPU/CPU forward 0 -> 1 -> 2 (optimal for s4_pw2p: (n_pw, n_pw, nh) -> (p, p, p))
-    t0_bytes = o0 * i1 * i2 * work_itemsize
-    t1_bytes = o0 * o1 * i2 * work_itemsize
+    def _build_3d() -> tuple[Any, Any, Any, Any]:
+        p = _spec(contract_3d_rev_program if is_rev else contract_3d_fwd_program)
+        s = (
+            (p.contract_3d_s0_rev, p.contract_3d_s1_rev, p.contract_3d_s2_rev)
+            if is_rev
+            else (p.contract_3d_s0_fwd, p.contract_3d_s1_fwd, p.contract_3d_s2_fwd)
+        )
+        return p, s[0], s[1], s[2]
+
     if transform_kind == "cpu":
-        if t0_bytes + t1_bytes > local_mem_budget:
-            return None
-        prog = contract_3d_fwd_program.specialize(
-            {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-            n0=i0,
-            n1=i1,
-            n2=i2,
-            m0=o0,
-            m1=o1,
-            m2=o2,
-            take_real=take_real,
-            accumulate=accumulate,
-        )
-        s0 = prog.contract_3d_s0_fwd
-        s1 = prog.contract_3d_s1_fwd
-        s2 = prog.contract_3d_s2_fwd
+        prog, s0, s1, s2 = _build_3d()
         return Schedule(prog, target="opencl").fuse_stages(
             (s0.b, s1.b, s2.b),
             shared=(prog.t0, prog.t1),
@@ -1650,51 +1455,43 @@ def _fused_tensor_contract_schedule_cached(
             group_axis=0,
         )
 
-    # GPU forward 0 -> 1 -> 2:
-    # Prefer fully coalesced (l.0 = j2/i2, l.1 = j1/i1) when t0+t1 fits in budget
-    # (e.g. s4_pw2p p=9, n_pw=13, nh=7 -> 22.2 KiB <= 24 KiB <= 32 KiB).
-    if t0_bytes + t1_bytes <= local_mem_budget:
-        prog = contract_3d_fwd_program.specialize(
-            {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-            n0=i0,
-            n1=i1,
-            n2=i2,
-            m0=o0,
-            m1=o1,
-            m2=o2,
-            take_real=take_real,
-            accumulate=accumulate,
-        )
-        s0 = prog.contract_3d_s0_fwd
-        s1 = prog.contract_3d_s1_fwd
-        s2 = prog.contract_3d_s2_fwd
-        wg0 = max(i2, o2)
-        wg1 = max(i1, o1)
-        if wg0 <= min(max_wg, max_l0):
-            sched = Schedule(prog, target="opencl").fuse_stages(
-                (s0.b, s1.b, s2.b),
-                shared=(prog.t0, prog.t1),
-                memory="local",
-                group_axis=0,
-                alias_shared=True,
+    if is_rev:
+        wg0, wg1 = o2, max(i1, o1)
+        fits_2d = wg0 <= min(max_wg, max_l0) and wg1 <= max_l1 and wg0 * wg1 <= max_wg
+        if fits_2d and (
+            fits_both
+            or (
+                t0_bytes <= local_mem_budget
+                and i0 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
             )
-            if wg1 > 1 and wg0 * wg1 <= max_wg and wg1 <= max_l1:
-                sched = sched.on_items(s0.j1, s1.i1, s2.i1, axis=1)
-            return sched
-        ls = _prev_pow2(min(max_wg, max_l0, 64))
-        return Schedule(prog, target="opencl").fuse_stages(
-            (s0.b, s1.b, s2.b),
-            shared=(prog.t0, prog.t1),
-            memory="local",
-            group_axis=0,
-            local_size=ls,
-            alias_shared=True,
+        ):
+            prog, s0, s1, s2 = _build_3d()
+            return _fuse_3d_explicit(
+                prog,
+                (s0, s1, s2),
+                "local" if fits_both else "private",
+                (s0.i2, s1.i2, s2.i2),
+                (s0.j1, s1.i1, s2.i1),
+            )
+        if not fits_both:
+            return None
+        prog, s0, s1, s2 = _build_3d()
+        return _fuse_stages_gpu_local(
+            prog, (s0.b, s1.b, s2.b), (prog.t0, prog.t1), wg0, wg1, wg_limits
         )
 
-    # Larger modes (e.g. eps=1e-9: 17x17x9 -> 12^3 where t0=29.4 KiB <= 32 KiB):
-    # put t0 in __local and t1 in private (1 barrier, i0 on l.1, j2/i1 on l.0).
-    wg0_p = max(i2, o1)
-    wg1_p = o0
+    if fits_both:
+        prog, s0, s1, s2 = _build_3d()
+        return _fuse_stages_gpu_local(
+            prog,
+            (s0.b, s1.b, s2.b),
+            (prog.t0, prog.t1),
+            max(i2, o2),
+            max(i1, o1),
+            wg_limits,
+            (s0.j1, s1.i1, s2.i1),
+        )
+    wg0_p, wg1_p = max(i2, o1), o0
     if (
         t0_bytes <= local_mem_budget
         and wg0_p <= min(max_wg, max_l0)
@@ -1702,28 +1499,9 @@ def _fused_tensor_contract_schedule_cached(
         and wg0_p * wg1_p <= max_wg
         and i2 * work_itemsize <= _DEFAULT_PRIVATE_SLICE_CAP
     ):
-        prog = contract_3d_fwd_program.specialize(
-            {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-            n0=i0,
-            n1=i1,
-            n2=i2,
-            m0=o0,
-            m1=o1,
-            m2=o2,
-            take_real=take_real,
-            accumulate=accumulate,
-        )
-        s0 = prog.contract_3d_s0_fwd
-        s1 = prog.contract_3d_s1_fwd
-        s2 = prog.contract_3d_s2_fwd
-        return (
-            Schedule(prog, target="opencl")
-            .fuse(s0.b, s1.b, s2.b)
-            .contract(prog.t0, memory="local")
-            .contract(prog.t1, memory="private")
-            .on_groups(s0.b, axis=0)
-            .on_items(s0.j2, s1.i1, s2.i1, axis=0)
-            .on_items(s0.i0, s1.i0, s2.i0, axis=1)
+        prog, s0, s1, s2 = _build_3d()
+        return _fuse_3d_explicit(
+            prog, (s0, s1, s2), "private", (s0.j2, s1.i1, s2.i1), (s0.i0, s1.i0, s2.i0)
         )
     return None
 
@@ -1742,12 +1520,12 @@ def _fused_3d_slab_contract_schedule_cached(
     wg_limits: tuple[int, int, int],
 ) -> Schedule | None:
     """Cached ``(b, i0)``-slab fused GPU 3D schedule keeping ``t0, t1`` in ``__local``."""
-    i0, i1, i2 = shape_in
-    o0, o1, o2 = shape_out
-    tx_t = np.dtype(x_dtype_name).type
-    tf_t = np.dtype(mat_dtype_name).type
-    tw_t = np.dtype(work_dtype_name).type
-    tout_t = np.dtype(out_dtype_name).type
+    _i0, i1, i2 = shape_in
+    _o0, o1, o2 = shape_out
+    tx_t, tf_t, tw_t, tout_t = (
+        np.dtype(nm).type
+        for nm in (x_dtype_name, mat_dtype_name, work_dtype_name, out_dtype_name)
+    )
     work_itemsize = np.dtype(work_dtype_name).itemsize
 
     slab_budget = min(int(local_mem_budget), 24 * 1024)
@@ -1761,49 +1539,55 @@ def _fused_3d_slab_contract_schedule_cached(
     if wg0 > min(max_wg, max_l0):
         return None
 
-    prog = contract_3d_slab_fwd_program.specialize(
-        {T_x: tx_t, T_mat: tf_t, T_work: tw_t, T_out: tout_t},
-        n0=i0,
-        n1=i1,
-        n2=i2,
-        m0=o0,
-        m1=o1,
-        m2=o2,
-        take_real=take_real,
-        accumulate=accumulate,
+    prog = _specialize_contract_program(
+        contract_3d_slab_fwd_program,
+        tx_t, tf_t, tw_t, tout_t, shape_in, shape_out, take_real, accumulate,
     )
-    s0 = prog.contract_3d_s0_fwd
-    s1 = prog.contract_3d_s1_fwd
-    s2 = prog.contract_3d_s2_fwd_t
-    if wg0 * wg1 <= max_wg and wg1 <= max_l1:
-        return (
-            Schedule(prog, target="opencl")
-            .fuse(s0.b, s1.b, s2.b)
-            .fuse(s0.i0, s1.i0, s2.i0)
-            .contract(prog.t0, memory="local")
-            .contract(prog.t1, memory="local")
-            .on_groups(s0.b, axis=0)
-            .on_groups(s0.i0, axis=1)
-            .on_items(s0.j2, s1.j2, s2.i2, axis=0)
-            .on_items(s0.j1, s1.i1, s2.i1, axis=1)
-        )
-    l1 = min(max_l1, max_wg // wg0)
-    if l1 < 1:
-        return None
-    return (
+    s0, s1, s2 = prog.contract_3d_s0_fwd, prog.contract_3d_s1_fwd, prog.contract_3d_s2_fwd_t
+    base = (
         Schedule(prog, target="opencl")
         .fuse(s0.b, s1.b, s2.b)
         .fuse(s0.i0, s1.i0, s2.i0)
         .contract(prog.t0, memory="local")
         .contract(prog.t1, memory="local")
-        .split(s0.j1, l1)
-        .split(s1.i1, l1)
-        .split(s2.i1, l1)
-        .on_groups(s0.b, axis=0)
+    )
+    if wg0 * wg1 <= max_wg and wg1 <= max_l1:
+        y0, y1, y2 = s0.j1, s1.i1, s2.i1
+    else:
+        l1 = min(max_l1, max_wg // wg0)
+        if l1 < 1:
+            return None
+        base = base.split(s0.j1, l1).split(s1.i1, l1).split(s2.i1, l1)
+        y0, y1, y2 = s0.j1.inner, s1.i1.inner, s2.i1.inner
+    return (
+        base.on_groups(s0.b, axis=0)
         .on_groups(s0.i0, axis=1)
         .on_items(s0.j2, s1.j2, s2.i2, axis=0)
-        .on_items(s0.j1.inner, s1.i1.inner, s2.i1.inner, axis=1)
+        .on_items(y0, y1, y2, axis=1)
     )
+
+
+def _prepare_fused_contract_args(
+    ndim: int,
+    shape_in: Sequence[int],
+    shape_out: Sequence[int],
+    x_dtype: np.dtype | type,
+    mat_dtype: np.dtype | type,
+    out_dtype: np.dtype | type | None,
+    cl_device: Any,
+    local_mem_budget: int | None,
+) -> tuple[tuple[int, ...], tuple[int, ...], np.dtype, np.dtype, np.dtype, np.dtype, bool, int]:
+    """Validate shapes and resolve dtypes/budget for fused contraction schedule builders."""
+    s_in = tuple(int(v) for v in shape_in)
+    s_out = tuple(int(v) for v in shape_out)
+    if len(s_in) != ndim or len(s_out) != ndim:
+        raise ValueError(f"shape_in and shape_out must have length {ndim}")
+    dx, df = np.dtype(x_dtype), np.dtype(mat_dtype)
+    dw = np.result_type(dx, df)
+    out_dt = np.dtype(out_dtype) if out_dtype is not None else dw
+    take_real = _is_complex_dtype(dw) and not _is_complex_dtype(out_dt)
+    budget = _local_mem_budget_bytes(cl_device, local_mem_budget)
+    return s_in, s_out, dx, df, dw, out_dt, bool(take_real), budget
 
 
 def fused_3d_slab_contract_schedule(
@@ -1823,28 +1607,13 @@ def fused_3d_slab_contract_schedule(
     high-order ``q >= 8`` tensor contractions while maintaining ``>= 50%``
     occupancy, 2 barriers total, and zero strided global accesses.
     """
-    s_in = tuple(int(v) for v in shape_in)
-    s_out = tuple(int(v) for v in shape_out)
-    if len(s_in) != 3 or len(s_out) != 3:
-        raise ValueError("shape_in and shape_out must have length 3")
-    dx = np.dtype(x_dtype)
-    df = np.dtype(mat_dtype)
-    dw = np.result_type(dx, df)
-    out_dt = np.dtype(out_dtype) if out_dtype is not None else dw
-    take_real = _is_complex_dtype(dw) and not _is_complex_dtype(out_dt)
-    budget = _local_mem_budget_bytes(cl_device, local_mem_budget)
-    wg_limits = _device_wg_limits(cl_device)
+    s_in, s_out, dx, df, dw, out_dt, take_real, budget = _prepare_fused_contract_args(
+        3, shape_in, shape_out, x_dtype, mat_dtype, out_dtype, cl_device, local_mem_budget
+    )
     return _fused_3d_slab_contract_schedule_cached(
-        s_in,
-        s_out,
-        dx.name,
-        df.name,
-        dw.name,
-        out_dt.name,
-        bool(take_real),
-        bool(accumulate),
-        budget,
-        wg_limits,
+        (s_in[0], s_in[1], s_in[2]), (s_out[0], s_out[1], s_out[2]),
+        dx.name, df.name, dw.name, out_dt.name,
+        take_real, bool(accumulate), budget, _device_wg_limits(cl_device),
     )
 
 
@@ -1984,81 +1753,46 @@ def _fused_3d_box_contract_plan_cached(
     """Cached fused GPU 3D schedule returning ``(schedule, n_c0, boxes_per_wg)``."""
     i0, i1, i2 = shape_in
     o0, o1, o2 = shape_out
-    dx = np.dtype(x_dtype_name)
-    df = np.dtype(mat_dtype_name)
-    do = np.dtype(out_dtype_name)
+    dx, df, do = np.dtype(x_dtype_name), np.dtype(mat_dtype_name), np.dtype(out_dtype_name)
     params = _choose_3d_box_params(
-        shape_in,
-        shape_out,
-        df.itemsize,
-        do.itemsize,
-        local_mem_budget,
-        wg_limits,
+        shape_in, shape_out, df.itemsize, do.itemsize, local_mem_budget, wg_limits
     )
     if params is None:
         return None
     wg0, l1, tile_m0, n_c0 = params
     bpw = _choose_3d_box_bpw(
-        shape_in,
-        shape_out,
-        df.itemsize,
-        do.itemsize,
-        local_mem_budget,
-        wg_limits,
-        params,
-        requested_bpw=requested_bpw,
+        shape_in, shape_out, df.itemsize, do.itemsize, local_mem_budget, wg_limits,
+        params, requested_bpw=requested_bpw,
     )
-
     k = contract_3d_box_fused.specialize(
         {T_x: dx.type, T_mat: df.type, T_out: do.type},
-        boxes_per_wg=bpw,
-        n0=i0,
-        n1=i1,
-        n2=i2,
-        m0=o0,
-        m1=o1,
-        m2=o2,
-        tile_m0=tile_m0,
-        take_real=take_real,
-        accumulate=accumulate,
+        boxes_per_wg=bpw, n0=i0, n1=i1, n2=i2, m0=o0, m1=o1, m2=o2,
+        tile_m0=tile_m0, take_real=take_real, accumulate=accumulate,
     )
-    t0_pad = (0, 0, 1) if bpw > 1 else (0, 1)
-    sched = Schedule(k, target="opencl").contract(k.t0, memory="local", pad=t0_pad)
+    sched = Schedule(k, target="opencl").contract(
+        k.t0, memory="local", pad=(0, 0, 1) if bpw > 1 else (0, 1)
+    )
     if wg0 > 1 and bpw == 1:
         sched = sched.contract(k.v_buf, memory="local", pad=(0, 1))
-    sched = sched.on_groups(k.b, axis=0).on_items(
-        k.i2_z, k.i2_a, k.i2_v, k.i2_c, k.i2_w, axis=0
-    )
+    sched = sched.on_groups(k.b, axis=0).on_items(k.i2_z, k.i2_a, k.i2_v, k.i2_c, k.i2_w, axis=0)
     if bpw > 1:
+        j1_a_1 = k.j1_a
         if i1 > o1:
-            sched = sched.split(k.j1_a, o1)
-            j1_a_1 = k.j1_a.inner
-        else:
-            j1_a_1 = k.j1_a
+            sched, j1_a_1 = sched.split(k.j1_a, o1), k.j1_a.inner
         sched = (
             sched.on_items(k.i1_z, j1_a_1, k.i1_v, k.i1_c, k.i1_w, axis=1)
             .on_items(k.bi_z, k.bi_a, k.bi_v, k.bi_c, k.bi_w, axis=2)
-            .unroll(k.i0_z)
-            .unroll(k.i0_c)
-            .unroll(k.i0_w)
+            .unroll(k.i0_z).unroll(k.i0_c).unroll(k.i0_w)
         )
         return (sched, n_c0, bpw)
 
+    i1_loops = (k.i1_z, k.i1_v, k.i1_c, k.i1_w)
     if l1 < o1:
-        sched = (
-            sched.split(k.i1_z, l1)
-            .split(k.i1_v, l1)
-            .split(k.i1_c, l1)
-            .split(k.i1_w, l1)
-        )
-        i1_z_l, i1_v_l, i1_c_l, i1_w_l = (
-            k.i1_z.inner,
-            k.i1_v.inner,
-            k.i1_c.inner,
-            k.i1_w.inner,
-        )
+        for lp in i1_loops:
+            sched = sched.split(lp, l1)
+        i1_z_l, i1_v_l, i1_c_l, i1_w_l = (lp.inner for lp in i1_loops)
     else:
-        i1_z_l, i1_v_l, i1_c_l, i1_w_l = k.i1_z, k.i1_v, k.i1_c, k.i1_w
+        i1_z_l, i1_v_l, i1_c_l, i1_w_l = i1_loops
 
     if wg0 > 1:
         if i1 <= l1 * wg0:
@@ -2067,43 +1801,24 @@ def _fused_3d_box_contract_plan_cached(
         else:
             sched = sched.split(k.j1_a, l1 * wg0).split(k.j1_a.inner, wg0)
             j1_a_1, j1_a_2 = k.j1_a.inner.outer, k.j1_a.inner.inner
-        sched = sched.split(k.i1_v, wg0)
         sched = (
-            sched.on_items(i1_z_l, j1_a_1, k.i1_v.outer, i1_c_l, i1_w_l, axis=1)
-            .split(k.i0_z, wg0)
-            .split(k.i0_c, wg0)
-            .split(k.i0_w, wg0)
-            .on_items(
-                k.i0_z.inner,
-                j1_a_2,
-                k.i1_v.inner,
-                k.i0_c.inner,
-                k.i0_w.inner,
-                axis=2,
-            )
-            .unroll(k.i0_z.outer)
-            .unroll(k.i0_c.outer)
-            .unroll(k.i0_w.outer)
+            sched.split(k.i1_v, wg0)
+            .on_items(i1_z_l, j1_a_1, k.i1_v.outer, i1_c_l, i1_w_l, axis=1)
+            .split(k.i0_z, wg0).split(k.i0_c, wg0).split(k.i0_w, wg0)
+            .on_items(k.i0_z.inner, j1_a_2, k.i1_v.inner, k.i0_c.inner, k.i0_w.inner, axis=2)
+            .unroll(k.i0_z.outer).unroll(k.i0_c.outer).unroll(k.i0_w.outer)
         )
     else:
+        j1_a_1 = k.j1_a
         if i1 > l1:
-            sched = sched.split(k.j1_a, l1)
-            j1_a_1 = k.j1_a.inner
-        else:
-            j1_a_1 = k.j1_a
+            sched, j1_a_1 = sched.split(k.j1_a, l1), k.j1_a.inner
         sched = (
             sched.on_items(i1_z_l, j1_a_1, i1_v_l, i1_c_l, i1_w_l, axis=1)
-            .unroll(k.i0_z)
-            .unroll(k.i0_c)
-            .unroll(k.i0_w)
+            .unroll(k.i0_z).unroll(k.i0_c).unroll(k.i0_w)
         )
     if l1 < o1:
-        sched = (
-            sched.unroll(k.i1_z.outer)
-            .unroll(k.i1_v.outer)
-            .unroll(k.i1_c.outer)
-            .unroll(k.i1_w.outer)
-        )
+        for lp in i1_loops:
+            sched = sched.unroll(lp.outer)
     return (sched, n_c0, 1)
 
 
@@ -2125,33 +1840,16 @@ def fused_3d_box_contract_spec(
     shapes to minimize GPU warp-tail waste while keeping ``__local <= 12 KiB``,
     ``__private <= 128 B``, and zero high-severity cost-model warnings.
     """
-    s_in = tuple(int(v) for v in shape_in)
-    s_out = tuple(int(v) for v in shape_out)
-    if len(s_in) != 3 or len(s_out) != 3:
-        raise ValueError("shape_in and shape_out must have length 3")
-    dx = np.dtype(x_dtype)
-    df = np.dtype(mat_dtype)
-    dw = np.result_type(dx, df)
+    s_in, s_out, dx, df, dw, out_dt, take_real, budget = _prepare_fused_contract_args(
+        3, shape_in, shape_out, x_dtype, mat_dtype, out_dtype, cl_device, local_mem_budget
+    )
     if dw != df:
         return None
-    out_dt = np.dtype(out_dtype) if out_dtype is not None else dw
-    take_real = _is_complex_dtype(dw) and not _is_complex_dtype(out_dt)
-    budget = _local_mem_budget_bytes(cl_device, local_mem_budget)
-    wg_limits = _device_3d_box_wg_limits(cl_device)
-    req_bpw: int | str = (
-        "auto" if boxes_per_wg == "auto" else max(1, int(boxes_per_wg))
-    )
+    req_bpw: int | str = "auto" if boxes_per_wg == "auto" else max(1, int(boxes_per_wg))
     return _fused_3d_box_contract_plan_cached(
-        s_in,
-        s_out,
-        dx.name,
-        df.name,
-        out_dt.name,
-        bool(take_real),
-        bool(accumulate),
-        budget,
-        wg_limits,
-        req_bpw,
+        (s_in[0], s_in[1], s_in[2]), (s_out[0], s_out[1], s_out[2]),
+        dx.name, df.name, out_dt.name, take_real, bool(accumulate),
+        budget, _device_3d_box_wg_limits(cl_device), req_bpw,
     )
 
 
@@ -2176,15 +1874,9 @@ def fused_3d_box_contract_plan(
     the ``m0``-fold HBM read amplification of slab-tiled work-groups.
     """
     spec = fused_3d_box_contract_spec(
-        shape_in,
-        shape_out,
-        x_dtype=x_dtype,
-        mat_dtype=mat_dtype,
-        out_dtype=out_dtype,
-        accumulate=accumulate,
-        cl_device=cl_device,
-        local_mem_budget=local_mem_budget,
-        boxes_per_wg=boxes_per_wg,
+        shape_in, shape_out, x_dtype=x_dtype, mat_dtype=mat_dtype,
+        out_dtype=out_dtype, accumulate=accumulate, cl_device=cl_device,
+        local_mem_budget=local_mem_budget, boxes_per_wg=boxes_per_wg,
     )
     return None if spec is None else (spec[0], spec[1])
 
@@ -2202,13 +1894,8 @@ def fused_3d_box_contract_schedule(
 ) -> Schedule | None:
     """Build a verified 1-WG-per-box zero-amplification GPU 3D schedule."""
     plan = fused_3d_box_contract_plan(
-        shape_in,
-        shape_out,
-        x_dtype=x_dtype,
-        mat_dtype=mat_dtype,
-        out_dtype=out_dtype,
-        accumulate=accumulate,
-        cl_device=cl_device,
+        shape_in, shape_out, x_dtype=x_dtype, mat_dtype=mat_dtype,
+        out_dtype=out_dtype, accumulate=accumulate, cl_device=cl_device,
         local_mem_budget=local_mem_budget,
     )
     return None if plan is None else plan[0]
@@ -2235,170 +1922,81 @@ def fused_tensor_contract_schedule(
     """
     if ndim not in (2, 3):
         raise ValueError(f"fused_tensor_contract_schedule supports ndim in (2, 3), got {ndim!r}")
-    s_in = tuple(int(v) for v in shape_in)
-    s_out = tuple(int(v) for v in shape_out)
-    if len(s_in) != ndim or len(s_out) != ndim:
-        raise ValueError("shape_in and shape_out must have length ndim")
     if transform_kind not in ("cpu", "gpu"):
-        raise ValueError(
-            f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'"
-        )
-    dx = np.dtype(x_dtype)
-    df = np.dtype(mat_dtype)
-    dw = np.result_type(dx, df)
-    out_dt = np.dtype(out_dtype) if out_dtype is not None else dw
-    take_real = _is_complex_dtype(dw) and not _is_complex_dtype(out_dt)
-    resolved_order = (
-        _choose_contract_order(s_in, s_out) if order == "auto" else order
+        raise ValueError(f"unknown transform_kind={transform_kind!r}; expected 'cpu' or 'gpu'")
+    s_in, s_out, dx, df, dw, out_dt, take_real, budget = _prepare_fused_contract_args(
+        ndim, shape_in, shape_out, x_dtype, mat_dtype, out_dtype, cl_device, local_mem_budget
     )
+    resolved_order = _choose_contract_order(s_in, s_out) if order == "auto" else order
     if resolved_order not in ("fwd", "rev"):
         raise ValueError(f"order must be 'auto', 'fwd', or 'rev', got {order!r}")
-    budget = _local_mem_budget_bytes(cl_device, local_mem_budget)
-    wg_limits = _device_wg_limits(cl_device)
     return _fused_tensor_contract_schedule_cached(
-        ndim,
-        s_in,
-        s_out,
-        dx.name,
-        df.name,
-        dw.name,
-        out_dt.name,
-        bool(take_real),
-        bool(accumulate),
-        transform_kind,
-        resolved_order,
-        budget,
-        wg_limits,
+        ndim, s_in, s_out, dx.name, df.name, dw.name, out_dt.name,
+        take_real, bool(accumulate), transform_kind, resolved_order,
+        budget, _device_wg_limits(cl_device),
     )
 
 
-@lru_cache(maxsize=64)
-def gather_boxes_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``gather_boxes_kernel``."""
-    k = gather_boxes_kernel
-    return parallel_2d(
-        k, k.i, k.s, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
-
-
-@lru_cache(maxsize=64)
-def scatter_boxes_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``scatter_boxes_kernel``."""
-    k = scatter_boxes_kernel
-    return parallel_2d(
-        k, k.i, k.s, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
+gather_boxes_schedule = _make_2d_sched(
+    gather_boxes_kernel, gather_boxes_kernel.i, gather_boxes_kernel.s,
+    "Build a checked OpenCL schedule for ``gather_boxes_kernel``.",
+)
+scatter_boxes_schedule = _make_2d_sched(
+    scatter_boxes_kernel, scatter_boxes_kernel.i, scatter_boxes_kernel.s,
+    "Build a checked OpenCL schedule for ``scatter_boxes_kernel``.",
+)
 
 
 @lru_cache(maxsize=64)
 def gather_leaf_particles_schedule(
-    transform_kind: str,
-    wg_size: int = 1,
-    *,
-    weighted: bool = False,
-    outer_wg_size: int = 1,
+    transform_kind: str, wg_size: int = 1, *, weighted: bool = False, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for leaf-particle gather kernels."""
-    k = (
-        gather_leaf_particles_weighted_kernel
-        if weighted
-        else gather_leaf_particles_kernel
-    )
-    return parallel_2d(
-        k, k.leaf, k.m, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
+    k = gather_leaf_particles_weighted_kernel if weighted else gather_leaf_particles_kernel
+    return parallel_2d(k, k.leaf, k.m, transform_kind, wg_size, outer_wg_size, allow_auto=False)
 
 
-@lru_cache(maxsize=64)
-def scatter_add_leaf_particles_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``scatter_add_leaf_particles_kernel``."""
-    k = scatter_add_leaf_particles_kernel
-    return parallel_2d(
-        k, k.leaf, k.m, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
-
-
-@lru_cache(maxsize=64)
-def copy_2d_contiguous_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``copy_2d_contiguous_kernel``."""
-    k = copy_2d_contiguous_kernel
-    return parallel_2d(
-        k, k.i, k.j, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
-
-
-@lru_cache(maxsize=16)
-def invert_permutation_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
-    """Build a checked OpenCL schedule for ``invert_permutation_kernel``."""
-    k = invert_permutation_kernel
-    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def count_out_of_range_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
-    """Build a checked OpenCL schedule for ``count_out_of_range_kernel``."""
-    k = count_out_of_range_kernel
-    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def count_indexed_mismatch_schedule(
-    transform_kind: str = "cpu", wg_size: int = 64
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``count_indexed_mismatch_kernel``."""
-    k = count_indexed_mismatch_kernel
-    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def count_nonfinite_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
-    """Build a checked OpenCL schedule for ``count_nonfinite_kernel``."""
-    k = count_nonfinite_kernel
-    return parallel_1d(k, k.b, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def modulo_int_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
-    """Build a checked OpenCL schedule for ``modulo_int_kernel``."""
-    k = modulo_int_kernel
-    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=16)
-def expand_csr_row_ids_schedule(transform_kind: str = "cpu", wg_size: int = 64) -> Schedule:
-    """Build a checked OpenCL schedule for ``expand_csr_row_ids_kernel``."""
-    k = expand_csr_row_ids_kernel
-    return parallel_1d(k, k.r, transform_kind, wg_size, allow_auto=False)
-
-
-@lru_cache(maxsize=64)
-def permute_leaf_local_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``permute_leaf_local_kernel``."""
-    k = permute_leaf_local_kernel
-    return parallel_2d(
-        k, k.leaf, k.q, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
-
-
-@lru_cache(maxsize=64)
-def permute_leaf_factored_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``permute_leaf_factored_kernel``."""
-    k = permute_leaf_factored_kernel
-    return parallel_2d(
-        k, k.leaf, k.q, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
+scatter_add_leaf_particles_schedule = _make_2d_sched(
+    scatter_add_leaf_particles_kernel, scatter_add_leaf_particles_kernel.leaf,
+    scatter_add_leaf_particles_kernel.m,
+    "Build a checked OpenCL schedule for ``scatter_add_leaf_particles_kernel``.",
+)
+copy_2d_contiguous_schedule = _make_2d_sched(
+    copy_2d_contiguous_kernel, copy_2d_contiguous_kernel.i, copy_2d_contiguous_kernel.j,
+    "Build a checked OpenCL schedule for ``copy_2d_contiguous_kernel``.",
+)
+invert_permutation_schedule = _make_1d_sched(
+    invert_permutation_kernel, invert_permutation_kernel.i,
+    "Build a checked OpenCL schedule for ``invert_permutation_kernel``.",
+)
+count_out_of_range_schedule = _make_1d_sched(
+    count_out_of_range_kernel, count_out_of_range_kernel.b,
+    "Build a checked OpenCL schedule for ``count_out_of_range_kernel``.",
+)
+count_indexed_mismatch_schedule = _make_1d_sched(
+    count_indexed_mismatch_kernel, count_indexed_mismatch_kernel.b,
+    "Build a checked OpenCL schedule for ``count_indexed_mismatch_kernel``.",
+)
+count_nonfinite_schedule = _make_1d_sched(
+    count_nonfinite_kernel, count_nonfinite_kernel.b,
+    "Build a checked OpenCL schedule for ``count_nonfinite_kernel``.",
+)
+modulo_int_schedule = _make_1d_sched(
+    modulo_int_kernel, modulo_int_kernel.i,
+    "Build a checked OpenCL schedule for ``modulo_int_kernel``.",
+)
+expand_csr_row_ids_schedule = _make_1d_sched(
+    expand_csr_row_ids_kernel, expand_csr_row_ids_kernel.r,
+    "Build a checked OpenCL schedule for ``expand_csr_row_ids_kernel``.",
+)
+permute_leaf_local_schedule = _make_2d_sched(
+    permute_leaf_local_kernel, permute_leaf_local_kernel.leaf, permute_leaf_local_kernel.q,
+    "Build a checked OpenCL schedule for ``permute_leaf_local_kernel``.",
+)
+permute_leaf_factored_schedule = _make_2d_sched(
+    permute_leaf_factored_kernel, permute_leaf_factored_kernel.leaf, permute_leaf_factored_kernel.q,
+    "Build a checked OpenCL schedule for ``permute_leaf_factored_kernel``.",
+)
 
 
 # }}}
@@ -2419,28 +2017,144 @@ def _launch_with_wg_fallback(
     **kwargs: Any,
 ) -> cl.Event:
     """Launch *sched_fn* via ``Schedule.launch(..., auto_events=True)`` with WG fallback."""
+    launch_kw: dict[str, Any] = {
+        "wait_for": wait_for or None, "checking_once": checking_once,
+        "auto_events": True, **kwargs,
+    }
     try:
-        sched = sched_fn(transform_kind, *wg_args)
-        return sched.launch(
-            queue,
-            wait_for=wait_for or None,
-            checking_once=checking_once,
-            auto_events=True,
-            **kwargs,
-        )
+        return sched_fn(transform_kind, *wg_args).launch(queue, **launch_kw)
     except cl.LogicError as exc:
-        if (
-            transform_kind == "gpu"
-            and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
-        ):
-            return sched_fn("cpu", *cpu_args).launch(
-                queue,
-                wait_for=wait_for or None,
-                checking_once=checking_once,
-                auto_events=True,
-                **kwargs,
-            )
+        if transform_kind == "gpu" and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
+            return sched_fn("cpu", *cpu_args).launch(queue, **launch_kw)
         raise
+
+
+def _resolve_out_array(
+    queue: cl.CommandQueue,
+    out_dev: cla.Array | None,
+    shape: tuple[int, ...],
+    dtype: np.dtype | type,
+    *,
+    allocator: Any | None = None,
+    accumulate: bool = False,
+    require_dtype: bool = False,
+    require_contig: bool = True,
+    name: str = "out_dev",
+) -> cla.Array:
+    """Validate an existing C-contiguous device output array or allocate a fresh one."""
+    expected_dt = np.dtype(dtype)
+    if out_dev is None:
+        if accumulate:
+            raise ValueError(f"accumulate=True requires {name} to be provided")
+        return cla.empty(queue, shape, dtype=expected_dt, allocator=allocator)
+    if require_contig and (
+        not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous
+    ):
+        raise ValueError(f"{name} must be a C-contiguous pyopencl.array.Array")
+    if out_dev.shape != shape:
+        raise ValueError(f"{name} shape {out_dev.shape} does not match {shape}")
+    if require_dtype and np.dtype(out_dev.dtype) != expected_dt:
+        raise ValueError(f"{name} dtype {out_dev.dtype} does not match {expected_dt}")
+    return out_dev
+
+
+def _launch_1d(
+    sched_fn: Any,
+    queue: cl.CommandQueue,
+    transform: str,
+    wait_for: Sequence[cl.Event] | None,
+    out_arr: cla.Array,
+    *,
+    extra_arrays: Sequence[cla.Array | None] = (),
+    checking_once: tuple[str, ...] = (),
+    **kwargs: Any,
+) -> tuple[cla.Array, cl.Event]:
+    """Resolve 1D WG size, launch *sched_fn* with fallback, attach event, and return."""
+    events = collect_events(wait_for, out_arr, *extra_arrays)
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    evt = _launch_with_wg_fallback(
+        sched_fn, queue, transform_kind, (wg_size,), (1,),
+        wait_for=events, checking_once=checking_once, **kwargs,
+    )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
+def _launch_2d(
+    sched_fn: Any,
+    queue: cl.CommandQueue,
+    transform: str,
+    inner_n: int,
+    outer_n: int,
+    wait_for: Sequence[cl.Event] | None,
+    out_arr: cla.Array,
+    *,
+    extra_arrays: Sequence[cla.Array | None] = (),
+    checking_once: tuple[str, ...] = (),
+    **kwargs: Any,
+) -> tuple[cla.Array, cl.Event]:
+    """Resolve 2D WG size, launch *sched_fn* with fallback, attach event, and return."""
+    events = collect_events(wait_for, out_arr, *extra_arrays)
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    wg = choose_gpu_2d_wg(queue, wg_size, inner_n, outer_n) if transform_kind == "gpu" else (1, 1)
+    evt = _launch_with_wg_fallback(
+        sched_fn, queue, transform_kind, wg, (1, 1),
+        wait_for=events, checking_once=checking_once, **kwargs,
+    )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
+def _is_wg_logic_error(exc: cl.LogicError) -> bool:
+    """Return ``True`` if *exc* is an OpenCL work-group/work-item size error."""
+    return exc.code in (
+        cl.status_code.INVALID_WORK_GROUP_SIZE,
+        cl.status_code.INVALID_WORK_ITEM_SIZE,
+    )
+
+
+def _cast_mats_for_fused(
+    queue: cl.CommandQueue,
+    mats: Sequence[cla.Array],
+    tf_dtype: np.dtype,
+    wait_for: Sequence[cl.Event] | None,
+) -> list[cla.Array]:
+    """Promote factor matrices to common *tf_dtype* on *queue* when needed."""
+    if any(np.dtype(m.dtype) != tf_dtype for m in mats):
+        cast_deps = collect_events(wait_for, *mats)
+        if cast_deps:
+            cl.enqueue_barrier(queue, wait_for=cast_deps)
+    return [
+        m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
+        for m in mats
+    ]
+
+
+def _get_or_transpose_a2(
+    queue: cl.CommandQueue,
+    m2_arr: cla.Array,
+    tf_dtype: np.dtype,
+    transform_kind: str,
+    wait_for: Sequence[cl.Event] | None,
+    allocator: Any | None,
+) -> tuple[cla.Array, cl.Event | None]:
+    """Return cached C-contiguous transpose of *m2_arr* or compute it on device."""
+    cached_t = getattr(m2_arr, "_vol_cached_t_dev", None)
+    if (
+        isinstance(cached_t, cla.Array)
+        and cached_t.flags.c_contiguous
+        and cached_t.shape == (m2_arr.shape[1], m2_arr.shape[0])
+        and np.dtype(cached_t.dtype) == tf_dtype
+        and cached_t.context == queue.context
+    ):
+        return cached_t, None
+    return copy_2d_contiguous(
+        queue,
+        m2_arr.T,
+        transform=transform_kind,
+        wait_for=collect_events(wait_for, m2_arr),
+        allocator=allocator,
+    )
 
 
 def pack_int_to_inexact(
@@ -2452,21 +2166,11 @@ def pack_int_to_inexact(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cla.Array:
     """Pack and promote a possibly strided 1D integer device array on device."""
-    target_dtype = np.dtype(dtype)
-    deps = collect_events(wait_for, src_dev)
-    out = cla.empty(queue, (int(src_dev.size),), dtype=target_dtype)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    evt = _launch_with_wg_fallback(
-        _pack_int_to_inexact_schedule,
-        queue,
-        transform_kind,
-        (wg_size,),
-        (1,),
-        wait_for=deps,
-        src=src_dev,
-        out=out,
+    out = cla.empty(queue, (int(src_dev.size),), dtype=np.dtype(dtype))
+    out, _ = _launch_1d(
+        _pack_int_to_inexact_schedule, queue, transform, wait_for, out,
+        extra_arrays=(src_dev,), src=src_dev, out=out,
     )
-    attach_event(out, evt)
     return out
 
 
@@ -2504,10 +2208,9 @@ def contract_axis(
     :arg wait_for: optional OpenCL events to wait for.
     :returns: ``(out_dev, event)``.
     """
-    outer_size = int(outer_size)
-    n_in = int(n_in)
-    n_out = int(n_out)
-    inner_size = int(inner_size)
+    outer_size, n_in, n_out, inner_size = (
+        int(outer_size), int(n_in), int(n_out), int(inner_size)
+    )
     if outer_size < 0 or n_in < 0 or n_out < 0 or inner_size < 0:
         raise ValueError(
             "contraction dimensions must be non-negative; got "
@@ -2526,8 +2229,8 @@ def contract_axis(
             f"outer*n_in*inner = {outer_size}*{n_in}*{inner_size}"
         )
 
-    x_dtype = np.dtype(x_arr.dtype)
-    mat_dtype = np.dtype(mat_arr.dtype)
+    x_dtype, mat_dtype = np.dtype(x_arr.dtype), np.dtype(mat_arr.dtype)
+    work_dtype = np.result_type(x_dtype, mat_dtype)
     if out_dev is not None:
         if not isinstance(out_dev, cla.Array):
             raise TypeError("out_dev must be a pyopencl.array.Array")
@@ -2538,41 +2241,25 @@ def contract_axis(
                 f"out_dev size {out_dev.size} does not match "
                 f"outer*n_out*inner = {outer_size}*{n_out}*{inner_size}"
             )
-        resolved_out_dtype = np.dtype(out_dev.dtype)
-        out_arr = out_dev
+        resolved_out_dtype, out_arr = np.dtype(out_dev.dtype), out_dev
     else:
-        if accumulate:
-            raise ValueError("accumulate=True requires out_dev to be provided")
-        resolved_out_dtype = (
-            np.dtype(out_dtype)
-            if out_dtype is not None
-            else np.result_type(x_dtype, mat_dtype)
-        )
-        out_arr = cla.empty(
-            queue,
-            (outer_size, n_out, inner_size),
-            dtype=resolved_out_dtype,
-            allocator=allocator,
+        resolved_out_dtype = np.dtype(out_dtype) if out_dtype is not None else work_dtype
+        out_arr = _resolve_out_array(
+            queue, None, (outer_size, n_out, inner_size), resolved_out_dtype,
+            allocator=allocator, accumulate=accumulate,
         )
 
     events = collect_events(wait_for, x_arr, mat_arr, out_arr)
-    if outer_size == 0 or n_out == 0 or inner_size == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
-        attach_event(out_arr, evt)
-        return out_arr, evt
-    if n_in == 0:
-        if not accumulate:
+    if outer_size == 0 or n_out == 0 or inner_size == 0 or n_in == 0:
+        if n_in == 0 and not accumulate and outer_size > 0 and n_out > 0 and inner_size > 0:
             out_arr.fill(0, queue=queue, wait_for=events or None)
             events = collect_events(None, out_arr)
         evt = cl.enqueue_marker(queue, wait_for=events or None)
         attach_event(out_arr, evt)
         return out_arr, evt
 
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    work_dtype = np.result_type(x_dtype, mat_dtype)
-    take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(
-        resolved_out_dtype
-    )
+    transform_kind, _wg_size = resolve_transform_kind(queue, transform)
+    take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(resolved_out_dtype)
 
     if transform_kind == "gpu" and inner_size == 1:
         last_params = _choose_last_axis_gpu_params(
@@ -2580,21 +2267,11 @@ def contract_axis(
         )
         if last_params is not None:
             cap, wc, tb = last_params
-            mat_t_arr = cla.empty(
-                queue, (n_in, n_out), dtype=mat_dtype, allocator=allocator
+            mat_t_arr = cla.empty(queue, (n_in, n_out), dtype=mat_dtype, allocator=allocator)
+            mat_t_arr, _ = _launch_2d(
+                transpose_2d_schedule, queue, "gpu", n_out, n_in, wait_for, mat_t_arr,
+                extra_arrays=(mat_arr,), src=mat_arr, dst=mat_t_arr,
             )
-            t_in_wg, t_out_wg = choose_gpu_2d_wg(queue, wg_size, n_out, n_in)
-            t_evt = _launch_with_wg_fallback(
-                transpose_2d_schedule,
-                queue,
-                "gpu",
-                (t_in_wg, t_out_wg),
-                (1, 1),
-                wait_for=collect_events(wait_for, mat_arr),
-                src=mat_arr,
-                dst=mat_t_arr,
-            )
-            attach_event(mat_t_arr, t_evt)
             try:
                 evt = contract_last_axis_gpu_schedule(cap, wc, tb).launch(
                     queue,
@@ -2609,33 +2286,99 @@ def contract_axis(
                 attach_event(out_arr, evt)
                 return out_arr, evt
             except cl.LogicError as exc:
-                if exc.code not in (
-                    cl.status_code.INVALID_WORK_GROUP_SIZE,
-                    cl.status_code.INVALID_WORK_ITEM_SIZE,
-                ):
+                if not _is_wg_logic_error(exc):
                     raise
 
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, inner_size, outer_size)
-        if transform_kind == "gpu"
-        else (1, 1)
-    )
-
-    evt = _launch_with_wg_fallback(
-        contract_axis_schedule,
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
+    return _launch_2d(
+        contract_axis_schedule, queue, transform, inner_size, outer_size, wait_for, out_arr,
+        extra_arrays=(x_arr, mat_arr),
         x=x_arr.reshape(outer_size, n_in, inner_size),
         mat=mat_arr,
         out=out_arr.reshape(outer_size, n_out, inner_size),
         take_real=take_real,
         accumulate=bool(accumulate),
     )
-    attach_event(out_arr, evt)
-    return out_arr, evt
+
+
+def _try_launch_fused_3d_box(
+    queue: cl.CommandQueue,
+    cur: cla.Array,
+    mats: Sequence[cla.Array],
+    out_arr: cla.Array,
+    batch_size: int,
+    in_axes: tuple[int, ...],
+    out_axes: tuple[int, ...],
+    x_dtype: np.dtype,
+    tf_dtype: np.dtype,
+    resolved_out_dtype: np.dtype,
+    accumulate: bool,
+    transform_kind: str,
+    wait_for: Sequence[cl.Event] | None,
+    allocator: Any | None,
+) -> cl.Event | None:
+    """Attempt 1-WG-per-box (or multi-box packed) fused GPU 3D contraction."""
+    spec_kw: dict[str, Any] = {
+        "x_dtype": x_dtype,
+        "mat_dtype": tf_dtype,
+        "out_dtype": resolved_out_dtype,
+        "accumulate": bool(accumulate),
+        "cl_device": queue.device,
+    }
+    box_spec = fused_3d_box_contract_spec(in_axes, out_axes, boxes_per_wg="auto", **spec_kw)
+    if box_spec is None:
+        return None
+    box_sched, _n_c0, bpw = box_spec
+    mats_cast = _cast_mats_for_fused(queue, mats, tf_dtype, wait_for)
+    a2_t, t_evt = _get_or_transpose_a2(
+        queue, mats_cast[2], tf_dtype, transform_kind, wait_for, allocator
+    )
+    events = collect_events(
+        wait_for, [t_evt] if t_evt is not None else None,
+        cur, out_arr, mats_cast[0], mats_cast[1], a2_t,
+    )
+    try:
+        cur_4d = cur.reshape((batch_size, *in_axes))
+        out_4d = out_arr.reshape((batch_size, *out_axes))
+        common: dict[str, Any] = {
+            "a0": mats_cast[0],
+            "a1": mats_cast[1],
+            "a2_t": a2_t,
+            "auto_events": True,
+        }
+        if bpw > 1 and batch_size >= bpw:
+            nb_bulk = (batch_size // bpw) * bpw
+            nb_rem = batch_size - nb_bulk
+            evt = box_sched.launch(
+                queue, wait_for=events or None,
+                x=cur_4d[:nb_bulk].reshape((nb_bulk // bpw, bpw, *in_axes)),
+                out=out_4d[:nb_bulk].reshape((nb_bulk // bpw, bpw, *out_axes)),
+                **common,
+            )
+            if nb_rem > 0:
+                rem_spec = fused_3d_box_contract_spec(in_axes, out_axes, boxes_per_wg=1, **spec_kw)
+                assert rem_spec is not None
+                evt = rem_spec[0].launch(
+                    queue, wait_for=[evt],
+                    x=cur_4d[nb_bulk:].reshape((nb_rem, 1, *in_axes)),
+                    out=out_4d[nb_bulk:].reshape((nb_rem, 1, *out_axes)),
+                    **common,
+                )
+            return evt
+        launch_sched = box_sched
+        if bpw > 1:
+            one_spec = fused_3d_box_contract_spec(in_axes, out_axes, boxes_per_wg=1, **spec_kw)
+            assert one_spec is not None
+            launch_sched = one_spec[0]
+        return launch_sched.launch(
+            queue, wait_for=events or None,
+            x=cur_4d.reshape((batch_size, 1, *in_axes)),
+            out=out_4d.reshape((batch_size, 1, *out_axes)),
+            **common,
+        )
+    except cl.LogicError as exc:
+        if not _is_wg_logic_error(exc):
+            raise
+        return None
 
 
 def tensor_contract_nd(
@@ -2673,9 +2416,7 @@ def tensor_contract_nd(
 
     cur = ensure_contiguous_device(queue, x_dev)
     if cur.ndim < dim:
-        raise ValueError(
-            f"x_dev ndim={cur.ndim} is smaller than len(mats_dev)={dim}"
-        )
+        raise ValueError(f"x_dev ndim={cur.ndim} is smaller than len(mats_dev)={dim}")
 
     batch_shape = cur.shape[:-dim]
     in_axes = tuple(int(s) for s in cur.shape[-dim:])
@@ -2685,353 +2426,128 @@ def tensor_contract_nd(
             raise ValueError(f"mats_dev[{ax}] must be 2D, got shape {mat.shape}")
         if mat.shape[1] != in_axes[ax]:
             raise ValueError(
-                f"axis {ax} mismatch: x_dev has {in_axes[ax]}, "
-                f"mats_dev[{ax}] has shape {mat.shape}"
+                f"axis {ax} mismatch: x_dev has {in_axes[ax]}, mats_dev[{ax}] has shape {mat.shape}"
             )
         out_axes_list.append(int(mat.shape[0]))
     out_axes = tuple(out_axes_list)
 
     final_shape = (*batch_shape, *out_axes)
     if out_dev is not None and out_dev.shape != final_shape:
-        raise ValueError(
-            f"out_dev shape {out_dev.shape} does not match expected {final_shape}"
-        )
+        raise ValueError(f"out_dev shape {out_dev.shape} does not match expected {final_shape}")
 
     batch_size = int(math.prod(batch_shape)) if batch_shape else 1
     order = _choose_contract_order(in_axes, out_axes) if dim in (2, 3) else "fwd"
 
     # Fused single-kernel fast path for 2D & 3D contractions within portable budget.
-    if (
-        dim in (2, 3)
-        and batch_size > 0
-        and all(v > 0 for v in in_axes)
-        and all(v > 0 for v in out_axes)
-    ):
+    if dim in (2, 3) and batch_size > 0 and all(v > 0 for v in (*in_axes, *out_axes)):
         tf_dtype = np.result_type(*(np.dtype(m.dtype) for m in mats))
         x_dtype = np.dtype(cur.dtype)
         work_dtype = np.result_type(x_dtype, tf_dtype)
-        if out_dev is not None:
-            if not isinstance(out_dev, cla.Array):
-                raise TypeError("out_dev must be a pyopencl.array.Array")
-            if not out_dev.flags.c_contiguous:
-                raise ValueError("out_dev must be C-contiguous")
-            resolved_out_dtype = np.dtype(out_dev.dtype)
-            out_arr = out_dev
-        else:
-            if accumulate:
-                raise ValueError("accumulate=True requires out_dev to be provided")
-            resolved_out_dtype = (
-                np.dtype(out_dtype) if out_dtype is not None else work_dtype
-            )
-            out_arr = cla.empty(
-                queue, final_shape, dtype=resolved_out_dtype, allocator=allocator
-            )
+        if out_dev is not None and not isinstance(out_dev, cla.Array):
+            raise TypeError("out_dev must be a pyopencl.array.Array")
+        resolved_out_dtype = (
+            np.dtype(out_dev.dtype) if out_dev is not None
+            else (np.dtype(out_dtype) if out_dtype is not None else work_dtype)
+        )
+        out_arr = _resolve_out_array(
+            queue, out_dev, final_shape, resolved_out_dtype,
+            allocator=allocator, accumulate=accumulate,
+        )
 
         transform_kind, _ = resolve_transform_kind(queue, transform)
-        is_real_to_complex = not _is_complex_dtype(x_dtype) and _is_complex_dtype(
-            resolved_out_dtype
-        )
-        take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(
-            resolved_out_dtype
-        )
+        is_r2c = not _is_complex_dtype(x_dtype) and _is_complex_dtype(resolved_out_dtype)
+        take_real = _is_complex_dtype(work_dtype) and not _is_complex_dtype(resolved_out_dtype)
         slab_grid_ok = batch_size * int(out_axes[0]) <= 33_554_432
-        n_in_total = int(math.prod(in_axes))
-        n_out_total = int(math.prod(out_axes))
-        prefer_box_3d = (
-            dim == 3
-            and transform_kind == "gpu"
-            and max(n_in_total, n_out_total) >= 216
-        )
-        box_spec: tuple[Schedule, int, int] | None = None
-        if prefer_box_3d:
-            box_spec = fused_3d_box_contract_spec(
-                in_axes,
-                out_axes,
-                x_dtype=x_dtype,
-                mat_dtype=tf_dtype,
-                out_dtype=resolved_out_dtype,
-                accumulate=bool(accumulate),
-                cl_device=queue.device,
-                boxes_per_wg="auto",
+        n_in_total, n_out_total = int(math.prod(in_axes)), int(math.prod(out_axes))
+
+        if dim == 3 and transform_kind == "gpu" and max(n_in_total, n_out_total) >= 216:
+            evt = _try_launch_fused_3d_box(
+                queue, cur, mats, out_arr, batch_size, in_axes, out_axes,
+                x_dtype, tf_dtype, resolved_out_dtype, bool(accumulate),
+                transform_kind, wait_for, allocator,
             )
-        if box_spec is not None:
-            box_sched, _n_c0_val, bpw_val = box_spec
-            if any(np.dtype(m.dtype) != tf_dtype for m in mats):
-                cast_deps = collect_events(wait_for, *mats)
-                if cast_deps:
-                    cl.enqueue_barrier(queue, wait_for=cast_deps)
-            mats_cast = [
-                m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
-                for m in mats
-            ]
-            m2_arr = mats_cast[2]
-            cached_t = getattr(m2_arr, "_vol_cached_t_dev", None)
-            if (
-                isinstance(cached_t, cla.Array)
-                and cached_t.flags.c_contiguous
-                and cached_t.shape == (m2_arr.shape[1], m2_arr.shape[0])
-                and np.dtype(cached_t.dtype) == tf_dtype
-                and cached_t.context == queue.context
-            ):
-                a2_t = cached_t
-                t_evt = None
-            else:
-                a2_t, t_evt = copy_2d_contiguous(
-                    queue,
-                    m2_arr.T,
-                    transform=transform_kind,
-                    wait_for=collect_events(wait_for, m2_arr),
-                    allocator=allocator,
-                )
-            events = collect_events(
-                wait_for,
-                [t_evt] if t_evt is not None else None,
-                cur,
-                out_arr,
-                mats_cast[0],
-                mats_cast[1],
-                a2_t,
-            )
-            try:
-                cur_4d = cur.reshape((batch_size, *in_axes))
-                out_4d = out_arr.reshape((batch_size, *out_axes))
-                if bpw_val > 1 and batch_size >= bpw_val:
-                    nb_bulk = (batch_size // bpw_val) * bpw_val
-                    nb_rem = batch_size - nb_bulk
-                    evt = box_sched.launch(
-                        queue,
-                        wait_for=events or None,
-                        auto_events=True,
-                        x=cur_4d[:nb_bulk].reshape((nb_bulk // bpw_val, bpw_val, *in_axes)),
-                        a0=mats_cast[0],
-                        a1=mats_cast[1],
-                        a2_t=a2_t,
-                        out=out_4d[:nb_bulk].reshape(
-                            (nb_bulk // bpw_val, bpw_val, *out_axes)
-                        ),
-                    )
-                    if nb_rem > 0:
-                        rem_spec = fused_3d_box_contract_spec(
-                            in_axes,
-                            out_axes,
-                            x_dtype=x_dtype,
-                            mat_dtype=tf_dtype,
-                            out_dtype=resolved_out_dtype,
-                            accumulate=bool(accumulate),
-                            cl_device=queue.device,
-                            boxes_per_wg=1,
-                        )
-                        assert rem_spec is not None
-                        evt = rem_spec[0].launch(
-                            queue,
-                            wait_for=[evt],
-                            auto_events=True,
-                            x=cur_4d[nb_bulk:].reshape((nb_rem, 1, *in_axes)),
-                            a0=mats_cast[0],
-                            a1=mats_cast[1],
-                            a2_t=a2_t,
-                            out=out_4d[nb_bulk:].reshape((nb_rem, 1, *out_axes)),
-                        )
-                else:
-                    launch_sched = box_sched
-                    if bpw_val > 1:
-                        one_spec = fused_3d_box_contract_spec(
-                            in_axes,
-                            out_axes,
-                            x_dtype=x_dtype,
-                            mat_dtype=tf_dtype,
-                            out_dtype=resolved_out_dtype,
-                            accumulate=bool(accumulate),
-                            cl_device=queue.device,
-                            boxes_per_wg=1,
-                        )
-                        assert one_spec is not None
-                        launch_sched = one_spec[0]
-                    evt = launch_sched.launch(
-                        queue,
-                        wait_for=events or None,
-                        auto_events=True,
-                        x=cur_4d.reshape((batch_size, 1, *in_axes)),
-                        a0=mats_cast[0],
-                        a1=mats_cast[1],
-                        a2_t=a2_t,
-                        out=out_4d.reshape((batch_size, 1, *out_axes)),
-                    )
+            if evt is not None:
                 attach_event(out_arr, evt)
                 return out_arr, evt
-            except cl.LogicError as exc:
-                if exc.code not in (
-                    cl.status_code.INVALID_WORK_GROUP_SIZE,
-                    cl.status_code.INVALID_WORK_ITEM_SIZE,
-                ):
-                    raise
 
+        sched_kw: dict[str, Any] = {
+            "x_dtype": x_dtype,
+            "mat_dtype": tf_dtype,
+            "out_dtype": resolved_out_dtype,
+            "accumulate": bool(accumulate),
+            "cl_device": queue.device,
+        }
         prefer_slab_3d = (
-            dim == 3
-            and transform_kind == "gpu"
-            and slab_grid_ok
-            and (
-                n_in_total >= 512
-                or ((is_real_to_complex or take_real) and n_in_total >= 343)
-            )
+            dim == 3 and transform_kind == "gpu" and slab_grid_ok
+            and (n_in_total >= 512 or ((is_r2c or take_real) and n_in_total >= 343))
         )
-        slab_sched: Schedule | None = None
-        if prefer_slab_3d:
-            slab_sched = fused_3d_slab_contract_schedule(
-                in_axes,
-                out_axes,
-                x_dtype=x_dtype,
-                mat_dtype=tf_dtype,
-                out_dtype=resolved_out_dtype,
-                accumulate=bool(accumulate),
-                cl_device=queue.device,
+        slab_sched = (
+            fused_3d_slab_contract_schedule(in_axes, out_axes, **sched_kw)
+            if prefer_slab_3d
+            else None
+        )
+        sched = (
+            fused_tensor_contract_schedule(
+                dim, in_axes, out_axes, transform_kind=transform_kind, order=order, **sched_kw
             )
-        sched: Schedule | None = None
-        if slab_sched is None:
-            sched = fused_tensor_contract_schedule(
-                dim,
-                in_axes,
-                out_axes,
-                x_dtype=x_dtype,
-                mat_dtype=tf_dtype,
-                out_dtype=resolved_out_dtype,
-                accumulate=bool(accumulate),
-                transform_kind=transform_kind,
-                cl_device=queue.device,
-                order=order,
-            )
+            if slab_sched is None
+            else None
+        )
         if (
-            slab_sched is None
-            and sched is None
-            and dim == 3
-            and transform_kind == "gpu"
-            and slab_grid_ok
-            and n_in_total >= 343
+            slab_sched is None and sched is None and dim == 3
+            and transform_kind == "gpu" and slab_grid_ok and n_in_total >= 343
         ):
-            slab_sched = fused_3d_slab_contract_schedule(
-                in_axes,
-                out_axes,
-                x_dtype=x_dtype,
-                mat_dtype=tf_dtype,
-                out_dtype=resolved_out_dtype,
-                accumulate=bool(accumulate),
-                cl_device=queue.device,
-            )
+            slab_sched = fused_3d_slab_contract_schedule(in_axes, out_axes, **sched_kw)
 
         if slab_sched is not None:
-            if any(np.dtype(m.dtype) != tf_dtype for m in mats):
-                cast_deps = collect_events(wait_for, *mats)
-                if cast_deps:
-                    cl.enqueue_barrier(queue, wait_for=cast_deps)
-            mats_cast = [
-                m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
-                for m in mats
-            ]
-            m2_arr = mats_cast[2]
-            cached_t = getattr(m2_arr, "_vol_cached_t_dev", None)
-            if (
-                isinstance(cached_t, cla.Array)
-                and cached_t.flags.c_contiguous
-                and cached_t.shape == (m2_arr.shape[1], m2_arr.shape[0])
-                and np.dtype(cached_t.dtype) == tf_dtype
-                and cached_t.context == queue.context
-            ):
-                a2_t = cached_t
-                t_evt = None
-            else:
-                a2_t, t_evt = copy_2d_contiguous(
-                    queue,
-                    m2_arr.T,
-                    transform=transform_kind,
-                    wait_for=collect_events(wait_for, m2_arr),
-                    allocator=allocator,
-                )
+            mats_cast = _cast_mats_for_fused(queue, mats, tf_dtype, wait_for)
+            a2_t, t_evt = _get_or_transpose_a2(
+                queue, mats_cast[2], tf_dtype, transform_kind, wait_for, allocator
+            )
             events = collect_events(
-                wait_for,
-                [t_evt] if t_evt is not None else None,
-                cur,
-                out_arr,
-                mats_cast[0],
-                mats_cast[1],
-                a2_t,
+                wait_for, [t_evt] if t_evt is not None else None,
+                cur, out_arr, mats_cast[0], mats_cast[1], a2_t,
             )
             try:
                 evt = slab_sched.launch(
-                    queue,
-                    wait_for=events or None,
-                    auto_events=True,
+                    queue, wait_for=events or None, auto_events=True,
                     x=cur.reshape((batch_size, *in_axes)),
-                    a0=mats_cast[0],
-                    a1=mats_cast[1],
-                    a2_t=a2_t,
+                    a0=mats_cast[0], a1=mats_cast[1], a2_t=a2_t,
                     out=out_arr.reshape((batch_size, *out_axes)),
                 )
                 attach_event(out_arr, evt)
                 return out_arr, evt
             except cl.LogicError as exc:
-                if exc.code not in (
-                    cl.status_code.INVALID_WORK_GROUP_SIZE,
-                    cl.status_code.INVALID_WORK_ITEM_SIZE,
-                ):
+                if not _is_wg_logic_error(exc):
                     raise
 
         if sched is not None:
-            if any(np.dtype(m.dtype) != tf_dtype for m in mats):
-                cast_deps = collect_events(wait_for, *mats)
-                if cast_deps:
-                    cl.enqueue_barrier(queue, wait_for=cast_deps)
-            mats_cast = [
-                m if np.dtype(m.dtype) == tf_dtype else m.astype(tf_dtype, queue=queue)
-                for m in mats
-            ]
+            mats_cast = _cast_mats_for_fused(queue, mats, tf_dtype, wait_for)
             call_kw: dict[str, Any] = {
                 "x": cur.reshape((batch_size, *in_axes)),
                 "out": out_arr.reshape((batch_size, *out_axes)),
+                **{f"a{ax_i}": m_arr for ax_i, m_arr in enumerate(mats_cast)},
             }
-            for ax_i, m_arr in enumerate(mats_cast):
-                call_kw[f"a{ax_i}"] = m_arr
             events = collect_events(wait_for, cur, out_arr, *mats_cast)
             try:
-                evt = sched.launch(
-                    queue, wait_for=events or None, auto_events=True, **call_kw
-                )
+                evt = sched.launch(queue, wait_for=events or None, auto_events=True, **call_kw)
             except cl.LogicError as exc:
-                if (
-                    transform_kind == "gpu"
-                    and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE
-                ):
+                if transform_kind == "gpu" and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
                     cpu_sched = fused_tensor_contract_schedule(
-                        dim,
-                        in_axes,
-                        out_axes,
-                        x_dtype=x_dtype,
-                        mat_dtype=tf_dtype,
-                        out_dtype=resolved_out_dtype,
-                        accumulate=bool(accumulate),
-                        transform_kind="cpu",
-                        cl_device=queue.device,
-                        order=order,
+                        dim, in_axes, out_axes, transform_kind="cpu", order=order, **sched_kw
                     )
-                    if cpu_sched is not None:
-                        evt = cpu_sched.launch(
-                            queue,
-                            wait_for=events or None,
-                            auto_events=True,
-                            **call_kw,
-                        )
-                    else:
+                    if cpu_sched is None:
                         raise
+                    evt = cpu_sched.launch(
+                        queue, wait_for=events or None, auto_events=True, **call_kw
+                    )
                 else:
                     raise
             attach_event(out_arr, evt)
             return out_arr, evt
 
     # Multi-stage fallback (1D, >3D, empty axes, or oversized modes) in optimal order.
-    ms_order = (
-        _choose_multistage_contract_order(in_axes, out_axes)
-        if dim in (2, 3)
-        else "fwd"
-    )
+    ms_order = _choose_multistage_contract_order(in_axes, out_axes) if dim in (2, 3) else "fwd"
     cur_axes = list(in_axes)
     cur_wait: Sequence[cl.Event] | None = wait_for
     last_evt: cl.Event | None = None
@@ -3040,45 +2556,23 @@ def tensor_contract_nd(
     for step_idx, ax in enumerate(ax_seq):
         is_last = step_idx == dim - 1
         outer_size = batch_size * int(math.prod(cur_axes[:ax]))
-        ax_in = cur_axes[ax]
-        ax_out = out_axes[ax]
+        ax_in, ax_out = cur_axes[ax], out_axes[ax]
         inner_size = int(math.prod(cur_axes[ax + 1 :]))
         next_axes = [*cur_axes[:ax], ax_out, *cur_axes[ax + 1 :]]
-        next_shape = (*batch_shape, *next_axes)
-
-        if is_last:
-            target_out = out_dev
-            target_dtype = out_dtype
-            use_accum = accumulate
-        else:
-            target_out = None
-            target_dtype = np.result_type(cur.dtype, mats[ax].dtype)
-            use_accum = False
-
+        target_out = out_dev if is_last else None
         res_flat, last_evt = contract_axis(
-            queue,
-            cur,
-            mats[ax],
-            outer_size,
-            ax_in,
-            ax_out,
-            inner_size,
+            queue, cur, mats[ax], outer_size, ax_in, ax_out, inner_size,
             out_dev=target_out,
-            out_dtype=target_dtype,
-            accumulate=use_accum,
-            transform=transform,
-            wait_for=cur_wait,
-            allocator=allocator,
+            out_dtype=out_dtype if is_last else np.result_type(cur.dtype, mats[ax].dtype),
+            accumulate=accumulate if is_last else False,
+            transform=transform, wait_for=cur_wait, allocator=allocator,
         )
-        cur = (
-            res_flat
-            if is_last and target_out is not None
-            else res_flat.reshape(next_shape)
-        )
-        if not (is_last and target_out is not None):
+        if is_last and target_out is not None:
+            cur = res_flat
+        else:
+            cur = res_flat.reshape((*batch_shape, *next_axes))
             attach_event(cur, last_evt)
-        cur_axes = next_axes
-        cur_wait = [last_evt]
+        cur_axes, cur_wait = next_axes, [last_evt]
 
     assert last_evt is not None
     return cur, last_evt
@@ -3099,45 +2593,20 @@ def gather_boxes(
     idx_arr = ensure_contiguous_device(queue, indices_dev, wait_for=wait_for)
     if idx_arr.ndim != 1:
         raise ValueError(f"indices_dev must be 1D, got shape {idx_arr.shape}")
-
-    n_src_val = int(src_arr.shape[0])
-    tail_shape = src_arr.shape[1:]
+    n_src_val, tail_shape = int(src_arr.shape[0]), src_arr.shape[1:]
     stride_val = int(math.prod(tail_shape)) if tail_shape else 1
     n_sel_val = int(idx_arr.size)
-    dtype = np.dtype(src_arr.dtype)
-
-    if out_dev is None:
-        out_arr = cla.empty(
-            queue, (n_sel_val, *tail_shape), dtype=dtype, allocator=allocator
-        )
-    else:
-        if out_dev.shape != (n_sel_val, *tail_shape):
-            raise ValueError(
-                f"out_dev shape {out_dev.shape} does not match {(n_sel_val, *tail_shape)}"
-            )
-        out_arr = out_dev
-
-    events = collect_events(wait_for, src_arr, idx_arr, out_arr)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, stride_val, n_sel_val)
-        if transform_kind == "gpu"
-        else (1, 1)
+    out_arr = _resolve_out_array(
+        queue, out_dev, (n_sel_val, *tail_shape), src_arr.dtype,
+        allocator=allocator, require_contig=False,
     )
-    evt = _launch_with_wg_fallback(
-        gather_boxes_schedule,
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
-        checking_once=("indices",),
+    return _launch_2d(
+        gather_boxes_schedule, queue, transform, stride_val, n_sel_val, wait_for, out_arr,
+        extra_arrays=(src_arr, idx_arr), checking_once=("indices",),
         src=src_arr.reshape(n_src_val, stride_val),
         indices=idx_arr,
         out=out_arr.reshape(n_sel_val, stride_val),
     )
-    attach_event(out_arr, evt)
-    return out_arr, evt
 
 
 def scatter_boxes(
@@ -3163,36 +2632,18 @@ def scatter_boxes(
         raise ValueError("indices_dev length must match src_dev.shape[0]")
     if src_arr.shape[1:] != out_dev.shape[1:]:
         raise ValueError("src_dev and out_dev must share identical trailing shapes")
-
-    n_dst_val = int(out_dev.shape[0])
-    n_sel_val = int(idx_arr.size)
-    stride_val = int(math.prod(src_arr.shape[1:])) if src_arr.ndim > 1 else 1
-    dtype = np.dtype(out_dev.dtype)
-    if np.dtype(src_arr.dtype) != dtype:
+    if np.dtype(src_arr.dtype) != np.dtype(out_dev.dtype):
         raise ValueError("src_dev and out_dev must share identical dtype")
-
-    events = collect_events(wait_for, src_arr, idx_arr, out_dev)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, stride_val, n_sel_val)
-        if transform_kind == "gpu"
-        else (1, 1)
-    )
-    evt = _launch_with_wg_fallback(
-        scatter_boxes_schedule,
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
-        checking_once=("indices",),
+    n_dst_val, n_sel_val = int(out_dev.shape[0]), int(idx_arr.size)
+    stride_val = int(math.prod(src_arr.shape[1:])) if src_arr.ndim > 1 else 1
+    return _launch_2d(
+        scatter_boxes_schedule, queue, transform, stride_val, n_sel_val, wait_for, out_dev,
+        extra_arrays=(src_arr, idx_arr), checking_once=("indices",),
         src=src_arr.reshape(n_sel_val, stride_val),
         indices=idx_arr,
         out=out_dev.reshape(n_dst_val, stride_val),
         accumulate=bool(accumulate),
     )
-    attach_event(out_dev, evt)
-    return out_dev, evt
 
 
 def gather_leaf_particles(
@@ -3215,23 +2666,13 @@ def gather_leaf_particles(
     """
     val_arr = ensure_contiguous_device(queue, values_dev)
     idx_arr = ensure_contiguous_device(queue, gather_idx_dev, wait_for=wait_for)
-    w_arr = (
-        ensure_contiguous_device(queue, weights_dev)
-        if weights_dev is not None
-        else None
-    )
-
+    w_arr = ensure_contiguous_device(queue, weights_dev) if weights_dev is not None else None
     if val_arr.ndim != 2:
-        raise ValueError(
-            f"values_dev must have shape (n_ch, n_pts), got {val_arr.shape}"
-        )
+        raise ValueError(f"values_dev must have shape (n_ch, n_pts), got {val_arr.shape}")
     if idx_arr.ndim != 2:
-        raise ValueError(
-            f"gather_idx_dev must have shape (n_leaves, n_q), got {idx_arr.shape}"
-        )
+        raise ValueError(f"gather_idx_dev must have shape (n_leaves, n_q), got {idx_arr.shape}")
 
-    n_ch_val = int(val_arr.shape[0])
-    n_pts_val = int(val_arr.shape[1])
+    n_ch_val, n_pts_val = int(val_arr.shape[0]), int(val_arr.shape[1])
     n_leaves_val, n_q_val = int(idx_arr.shape[0]), int(idx_arr.shape[1])
     max_i32 = (1 << 31) - 1
     if n_ch_val * n_pts_val > max_i32 or n_leaves_val * n_ch_val * n_q_val > max_i32:
@@ -3239,58 +2680,22 @@ def gather_leaf_particles(
             f"gather_leaf_particles flat element count exceeds int32 OpenCL indexing "
             f"limit ({max_i32}): values={val_arr.shape}, out={(n_leaves_val, n_ch_val, n_q_val)}"
         )
-    val_dtype = np.dtype(val_arr.dtype)
-    w_dtype = np.dtype(w_arr.dtype) if w_arr is not None else None
-
-    if out_dev is None:
-        out_dtype = (
-            np.result_type(val_dtype, w_dtype) if w_dtype is not None else val_dtype
-        )
-        out_arr = cla.empty(
-            queue, (n_leaves_val, n_ch_val, n_q_val), dtype=out_dtype, allocator=allocator
-        )
-    else:
-        if out_dev.shape != (n_leaves_val, n_ch_val, n_q_val):
-            raise ValueError(
-                f"out_dev shape {out_dev.shape} does not match "
-                f"{(n_leaves_val, n_ch_val, n_q_val)}"
-            )
-        out_arr = out_dev
-
-    events = collect_events(wait_for, val_arr, idx_arr, w_arr, out_arr)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
-        if transform_kind == "gpu"
-        else (1, 1)
+    out_dt = np.result_type(val_arr.dtype, w_arr.dtype) if w_arr is not None else val_arr.dtype
+    out_arr = _resolve_out_array(
+        queue, out_dev, (n_leaves_val, n_ch_val, n_q_val), out_dt,
+        allocator=allocator, require_contig=False,
     )
     weighted = w_arr is not None
-
-    def _sched_fn(kind: str, in_wg: int, out_wg: int) -> Schedule:
-        return gather_leaf_particles_schedule(
-            kind, in_wg, weighted=weighted, outer_wg_size=out_wg
-        )
-
-    call_kw: dict[str, Any] = {
-        "values": val_arr,
-        "gather_idx": idx_arr,
-        "out": out_arr,
-    }
+    call_kw: dict[str, Any] = {"values": val_arr, "gather_idx": idx_arr, "out": out_arr}
     if weighted:
         call_kw["weights"] = w_arr
-
-    evt = _launch_with_wg_fallback(
-        _sched_fn,
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
-        checking_once=("gather_idx",),
-        **call_kw,
+    return _launch_2d(
+        lambda kind, iwg, owg: gather_leaf_particles_schedule(
+            kind, iwg, weighted=weighted, outer_wg_size=owg
+        ),
+        queue, transform, n_q_val, n_leaves_val, wait_for, out_arr,
+        extra_arrays=(val_arr, idx_arr, w_arr), checking_once=("gather_idx",), **call_kw,
     )
-    attach_event(out_arr, evt)
-    return out_arr, evt
 
 
 def scatter_add_leaf_particles(
@@ -3312,14 +2717,11 @@ def scatter_add_leaf_particles(
     if not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous:
         raise ValueError("out_dev must be a C-contiguous pyopencl.array.Array")
     if box_arr.ndim != 3:
-        raise ValueError(
-            f"box_values_dev must have shape (n_leaves, n_ch, n_q), got {box_arr.shape}"
-        )
+        raise ValueError(f"box_values_dev must have shape (n_leaves, n_ch, n_q), got {box_arr.shape}")
     if idx_arr.ndim != 2 or idx_arr.shape != (box_arr.shape[0], box_arr.shape[2]):
         raise ValueError("gather_idx_dev shape must match (n_leaves, n_q)")
     if out_dev.ndim != 2 or out_dev.shape[0] != box_arr.shape[1]:
         raise ValueError("out_dev must have shape (n_ch, n_pts)")
-
     n_leaves_val, n_ch_val, n_q_val = (int(s) for s in box_arr.shape)
     max_i32 = (1 << 31) - 1
     if int(out_dev.size) > max_i32 or n_leaves_val * n_ch_val * n_q_val > max_i32:
@@ -3327,28 +2729,11 @@ def scatter_add_leaf_particles(
             f"scatter_add_leaf_particles flat element count exceeds int32 OpenCL "
             f"indexing limit ({max_i32}): box_values={box_arr.shape}, out={out_dev.shape}"
         )
-    events = collect_events(wait_for, box_arr, idx_arr, out_dev)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
-        if transform_kind == "gpu"
-        else (1, 1)
+    return _launch_2d(
+        scatter_add_leaf_particles_schedule, queue, transform, n_q_val, n_leaves_val,
+        wait_for, out_dev, extra_arrays=(box_arr, idx_arr), checking_once=("gather_idx",),
+        box_values=box_arr, gather_idx=idx_arr, out=out_dev, accumulate=bool(accumulate),
     )
-    evt = _launch_with_wg_fallback(
-        scatter_add_leaf_particles_schedule,
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
-        checking_once=("gather_idx",),
-        box_values=box_arr,
-        gather_idx=idx_arr,
-        out=out_dev,
-        accumulate=bool(accumulate),
-    )
-    attach_event(out_dev, evt)
-    return out_dev, evt
 
 
 def _chunk_offsets(
@@ -3360,8 +2745,7 @@ def _chunk_offsets(
         raise OverflowError(
             f"device reduction size {n_total} exceeds int32 CSR offset limit ({(1 << 31) - 1})"
         )
-    max_blocks = 256 if transform_kind == "gpu" else 64
-    n_blks = max(1, min(n_total, max_blocks))
+    n_blks = max(1, min(n_total, 256 if transform_kind == "gpu" else 64))
     offsets_h = np.linspace(0, n_total, n_blks + 1, dtype=np.int64).astype(np.int32)
     return n_blks, cla.to_device(queue, offsets_h)
 
@@ -3379,38 +2763,11 @@ def copy_2d_contiguous(
     if not isinstance(src_dev, cla.Array) or src_dev.ndim != 2:
         raise ValueError("copy_2d_contiguous requires a 2D pyopencl.array.Array")
     nr, nc = int(src_dev.shape[0]), int(src_dev.shape[1])
-    if out_dev is None:
-        out_arr = cla.empty(
-            queue, (nr, nc), dtype=src_dev.dtype, allocator=allocator
-        )
-    else:
-        if not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous:
-            raise ValueError("out_dev must be a C-contiguous pyopencl.array.Array")
-        if out_dev.shape != (nr, nc):
-            raise ValueError(
-                f"out_dev shape {out_dev.shape} does not match {(nr, nc)}"
-            )
-        out_arr = out_dev
-
-    events = collect_events(wait_for, src_dev, out_arr)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, nc, nr)
-        if transform_kind == "gpu"
-        else (1, 1)
+    out_arr = _resolve_out_array(queue, out_dev, (nr, nc), src_dev.dtype, allocator=allocator)
+    return _launch_2d(
+        copy_2d_contiguous_schedule, queue, transform, nc, nr, wait_for, out_arr,
+        extra_arrays=(src_dev,), src=src_dev, out=out_arr,
     )
-    evt = _launch_with_wg_fallback(
-        copy_2d_contiguous_schedule,
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
-        src=src_dev,
-        out=out_arr,
-    )
-    attach_event(out_arr, evt)
-    return out_arr, evt
 
 
 def invert_permutation(
@@ -3424,26 +2781,14 @@ def invert_permutation(
     """Invert a 1D device permutation ``inv_ids[mapped_ids[i]] = i`` on device."""
     src_arr = ensure_contiguous_device(queue, mapped_ids_dev, wait_for=wait_for)
     if src_arr.ndim != 1:
-        raise ValueError(
-            f"mapped_ids_dev must be 1D, got shape {src_arr.shape}"
-        )
+        raise ValueError(f"mapped_ids_dev must be 1D, got shape {src_arr.shape}")
     out_arr = cla.empty(
         queue, (int(src_arr.size),), dtype=np.dtype(src_arr.dtype), allocator=allocator
     )
-    events = collect_events(wait_for, src_arr, out_arr)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    evt = _launch_with_wg_fallback(
-        invert_permutation_schedule,
-        queue,
-        transform_kind,
-        (wg_size,),
-        (1,),
-        wait_for=events,
-        mapped_ids=src_arr,
-        inv_ids=out_arr,
+    return _launch_1d(
+        invert_permutation_schedule, queue, transform, wait_for, out_arr,
+        extra_arrays=(src_arr,), mapped_ids=src_arr, inv_ids=out_arr,
     )
-    attach_event(out_arr, evt)
-    return out_arr, evt
 
 
 def _run_block_count(
@@ -3463,15 +2808,9 @@ def _run_block_count(
     block_counts = cla.empty(queue, (n_blks,), dtype=np.int64)
     events = collect_events(wait_for, flat, offsets_dev, block_counts, *extra_arrays)
     evt = _launch_with_wg_fallback(
-        sched_fn,
-        queue,
-        transform_kind,
-        (wg_size,),
-        (1,),
-        wait_for=events,
-        out=block_counts,
-        **{ragged_arg: Rows(flat, offsets=offsets_dev)},
-        **kwargs,
+        sched_fn, queue, transform_kind, (wg_size,), (1,),
+        wait_for=events, out=block_counts,
+        **{ragged_arg: Rows(flat, offsets=offsets_dev)}, **kwargs,
     )
     attach_event(block_counts, evt)
     return int(np.sum(block_counts.get(queue)))
@@ -3491,14 +2830,8 @@ def count_out_of_range(
     if int(arr.size) == 0:
         return 0
     return _run_block_count(
-        count_out_of_range_schedule,
-        queue,
-        "vals",
-        arr.ravel(),
-        transform=transform,
-        wait_for=wait_for,
-        lo=np.int64(lo),
-        hi=np.int64(hi),
+        count_out_of_range_schedule, queue, "vals", arr.ravel(),
+        transform=transform, wait_for=wait_for, lo=np.int64(lo), hi=np.int64(hi),
     )
 
 
@@ -3517,15 +2850,9 @@ def count_indexed_mismatch(
     if int(idxs.size) == 0:
         return 0
     return _run_block_count(
-        count_indexed_mismatch_schedule,
-        queue,
-        "indices",
-        idxs,
-        transform=transform,
-        wait_for=wait_for,
-        extra_arrays=(vals,),
-        values=vals,
-        expected=np.int64(expected),
+        count_indexed_mismatch_schedule, queue, "indices", idxs,
+        transform=transform, wait_for=wait_for, extra_arrays=(vals,),
+        values=vals, expected=np.int64(expected),
     )
 
 
@@ -3540,18 +2867,10 @@ def contains_nonfinite(
     if int(values_dev.size) == 0 or values_dev.dtype.kind not in "fc":
         return False
     arr = ensure_contiguous_device(queue, values_dev, wait_for=wait_for)
-    return (
-        _run_block_count(
-            count_nonfinite_schedule,
-            queue,
-            "vals",
-            arr.ravel(),
-            transform=transform,
-            wait_for=wait_for,
-            is_complex=bool(arr.dtype.kind == "c"),
-        )
-        > 0
-    )
+    return _run_block_count(
+        count_nonfinite_schedule, queue, "vals", arr.ravel(),
+        transform=transform, wait_for=wait_for, is_complex=bool(arr.dtype.kind == "c"),
+    ) > 0
 
 
 def modulo_int(
@@ -3569,8 +2888,7 @@ def modulo_int(
     if divisor_int <= 0:
         raise ValueError(f"divisor must be positive, got {divisor!r}")
     src_arr = ensure_contiguous_device(queue, ids_dev, wait_for=wait_for).ravel()
-    n_val = int(src_arr.size)
-    target_dtype = np.dtype(out_dtype)
+    n_val, target_dtype = int(src_arr.size), np.dtype(out_dtype)
     events = collect_events(wait_for, src_arr)
     if n_val == 0:
         out_empty = cla.empty(queue, (0,), dtype=target_dtype, allocator=allocator)
@@ -3583,31 +2901,19 @@ def modulo_int(
         raise TypeError(f"ids_dev must have integer dtype, got {src_dtype}")
     if divisor_int > int(np.iinfo(src_dtype).max):
         if divisor_int > int(np.iinfo(np.int64).max):
-            raise ValueError(
-                f"divisor {divisor_int} exceeds maximum supported int64 range"
-            )
+            raise ValueError(f"divisor {divisor_int} exceeds maximum supported int64 range")
         if events:
             cl.enqueue_barrier(queue, wait_for=events)
         src_arr = src_arr.with_queue(queue).astype(np.int64, queue=queue)
         src_dtype = np.dtype(np.int64)
         events = collect_events(events, src_arr)
 
-    divisor_scalar = src_dtype.type(divisor_int)
     work_arr = cla.empty(queue, (n_val,), dtype=src_dtype, allocator=allocator)
-    events = collect_events(events, work_arr)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    evt = _launch_with_wg_fallback(
-        modulo_int_schedule,
-        queue,
-        transform_kind,
-        (wg_size,),
-        (1,),
-        wait_for=events,
-        ids=src_arr,
-        divisor=divisor_scalar,
-        out=work_arr,
+    work_arr, evt = _launch_1d(
+        modulo_int_schedule, queue, transform, events, work_arr,
+        extra_arrays=(src_arr,), ids=src_arr,
+        divisor=src_dtype.type(divisor_int), out=work_arr,
     )
-    attach_event(work_arr, evt)
     if np.dtype(work_arr.dtype) != target_dtype:
         out_arr = work_arr.astype(target_dtype, queue=queue)
         evt = cl.enqueue_marker(queue, wait_for=collect_events([evt], out_arr) or None)
@@ -3627,30 +2933,18 @@ def expand_csr_row_ids(
 ) -> tuple[cla.Array, cl.Event]:
     """Expand CSR *starts_dev* of length ``n_rows + 1`` into per-entry row IDs on device."""
     starts_arr = ensure_contiguous_device(queue, starts_dev, wait_for=wait_for).ravel()
-    n_rows_val = max(0, int(starts_arr.size) - 1)
-    n_entries = int(n_entries)
+    n_rows_val, n_entries = max(0, int(starts_arr.size) - 1), int(n_entries)
     out_arr = cla.empty(queue, (n_entries,), dtype=np.int32, allocator=allocator)
-    events = collect_events(wait_for, starts_arr, out_arr)
     if n_rows_val == 0 or n_entries == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        evt = cl.enqueue_marker(queue, wait_for=collect_events(wait_for, starts_arr, out_arr) or None)
         attach_event(out_arr, evt)
         return out_arr, evt
-
     row_ids_dev = cla.arange(queue, n_rows_val, dtype=np.int32)
-    events = collect_events(events, row_ids_dev)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    evt = _launch_with_wg_fallback(
-        expand_csr_row_ids_schedule,
-        queue,
-        transform_kind,
-        (wg_size,),
-        (1,),
-        wait_for=events,
-        row_ids=row_ids_dev,
-        out=Rows(out_arr, offsets=starts_arr),
+    return _launch_1d(
+        expand_csr_row_ids_schedule, queue, transform, wait_for, out_arr,
+        extra_arrays=(starts_arr, row_ids_dev),
+        row_ids=row_ids_dev, out=Rows(out_arr, offsets=starts_arr),
     )
-    attach_event(out_arr, evt)
-    return out_arr, evt
 
 
 def permute_leaf_dofs(
@@ -3667,76 +2961,31 @@ def permute_leaf_dofs(
     """Permute ``(n_leaves, n_q)`` leaf DOFs using a compact ``local_perm`` (and optional ``leaf_map``)."""
     src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
     if src_arr.ndim != 2:
-        raise ValueError(
-            f"src_dev must have shape (n_leaves, n_q), got {src_arr.shape}"
-        )
+        raise ValueError(f"src_dev must have shape (n_leaves, n_q), got {src_arr.shape}")
     n_leaves_val, n_q_val = int(src_arr.shape[0]), int(src_arr.shape[1])
-    local_arr = ensure_contiguous_device(
-        queue, local_perm_dev, wait_for=wait_for
-    ).ravel()
+    local_arr = ensure_contiguous_device(queue, local_perm_dev, wait_for=wait_for).ravel()
     if int(local_arr.size) != n_q_val:
-        raise ValueError(
-            f"local_perm_dev size {local_arr.size} does not match n_q={n_q_val}"
-        )
-    leaf_arr: cla.Array | None = None
-    if leaf_map_dev is not None:
-        leaf_arr = ensure_contiguous_device(
-            queue, leaf_map_dev, wait_for=wait_for
-        ).ravel()
-        if int(leaf_arr.size) != n_leaves_val:
-            raise ValueError(
-                f"leaf_map_dev size {leaf_arr.size} does not match n_leaves={n_leaves_val}"
-            )
-
-    if out_dev is None:
-        out_arr = cla.empty(
-            queue, (n_leaves_val, n_q_val), dtype=src_arr.dtype, allocator=allocator
-        )
-    else:
-        if not isinstance(out_dev, cla.Array) or not out_dev.flags.c_contiguous:
-            raise ValueError("out_dev must be a C-contiguous pyopencl.array.Array")
-        if out_dev.shape != (n_leaves_val, n_q_val):
-            raise ValueError(
-                f"out_dev shape {out_dev.shape} does not match {(n_leaves_val, n_q_val)}"
-            )
-        out_arr = out_dev
-
-    events = collect_events(wait_for, src_arr, local_arr, leaf_arr, out_arr)
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, n_q_val, n_leaves_val)
-        if transform_kind == "gpu"
-        else (1, 1)
+        raise ValueError(f"local_perm_dev size {local_arr.size} does not match n_q={n_q_val}")
+    leaf_arr = (
+        ensure_contiguous_device(queue, leaf_map_dev, wait_for=wait_for).ravel()
+        if leaf_map_dev is not None
+        else None
     )
+    if leaf_arr is not None and int(leaf_arr.size) != n_leaves_val:
+        raise ValueError(f"leaf_map_dev size {leaf_arr.size} does not match n_leaves={n_leaves_val}")
+    out_arr = _resolve_out_array(
+        queue, out_dev, (n_leaves_val, n_q_val), src_arr.dtype, allocator=allocator
+    )
+    call_kw: dict[str, Any] = {"src": src_arr, "local_perm": local_arr, "out": out_arr}
     if leaf_arr is None:
-        evt = _launch_with_wg_fallback(
-            permute_leaf_local_schedule,
-            queue,
-            transform_kind,
-            (inner_wg, outer_wg),
-            (1, 1),
-            wait_for=events,
-            checking_once=("local_perm",),
-            src=src_arr,
-            local_perm=local_arr,
-            out=out_arr,
-        )
+        sched_fn, check_once = permute_leaf_local_schedule, ("local_perm",)
     else:
-        evt = _launch_with_wg_fallback(
-            permute_leaf_factored_schedule,
-            queue,
-            transform_kind,
-            (inner_wg, outer_wg),
-            (1, 1),
-            wait_for=events,
-            checking_once=("leaf_map", "local_perm"),
-            src=src_arr,
-            leaf_map=leaf_arr,
-            local_perm=local_arr,
-            out=out_arr,
-        )
-    attach_event(out_arr, evt)
-    return out_arr, evt
+        sched_fn, check_once = permute_leaf_factored_schedule, ("leaf_map", "local_perm")
+        call_kw["leaf_map"] = leaf_arr
+    return _launch_2d(
+        sched_fn, queue, transform, n_q_val, n_leaves_val, wait_for, out_arr,
+        extra_arrays=(src_arr, local_arr, leaf_arr), checking_once=check_once, **call_kw,
+    )
 
 
 @lru_cache(maxsize=32)
@@ -3760,15 +3009,11 @@ def per_box_absmax_schedule(
     )
 
 
-@lru_cache(maxsize=32)
-def per_box_quantize_fp16_schedule(
-    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
-) -> Schedule:
-    """Build a checked OpenCL schedule for ``per_box_quantize_fp16_kernel``."""
-    k = per_box_quantize_fp16_kernel
-    return parallel_2d(
-        k, k.b, k.j, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
+per_box_quantize_fp16_schedule = _make_2d_sched(
+    per_box_quantize_fp16_kernel, per_box_quantize_fp16_kernel.b,
+    per_box_quantize_fp16_kernel.j,
+    "Build a checked OpenCL schedule for ``per_box_quantize_fp16_kernel``.",
+)
 
 
 @lru_cache(maxsize=32)
@@ -3781,9 +3026,7 @@ def per_box_unpack_fp16_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``per_box_unpack_fp16_kernel``."""
     k = per_box_unpack_fp16_kernel.specialize(accumulate=bool(accumulate))
-    return parallel_2d(
-        k, k.b, k.j, transform_kind, wg_size, outer_wg_size, allow_auto=False
-    )
+    return parallel_2d(k, k.b, k.j, transform_kind, wg_size, outer_wg_size, allow_auto=False)
 
 
 @lru_cache(maxsize=32)
@@ -3797,14 +3040,8 @@ def gather_unpack_fp16_boxes_schedule(
     """Build a checked OpenCL schedule for ``gather_unpack_fp16_boxes_kernel``."""
     k = gather_unpack_fp16_boxes_kernel.specialize(accumulate=bool(accumulate))
     return parallel_2d(
-        k,
-        k.i,
-        k.j,
-        transform_kind,
-        wg_size,
-        outer_wg_size,
-        extra_group_loop=k.c,
-        allow_auto=False,
+        k, k.i, k.j, transform_kind, wg_size, outer_wg_size,
+        extra_group_loop=k.c, allow_auto=False,
     )
 
 
@@ -3825,8 +3062,7 @@ def attach_transposed_2d_cache(
         raise ValueError("attach_transposed_2d_cache requires a 2D pyopencl Array")
     if host_mat is not None:
         t_dev = cla.to_device(
-            queue,
-            np.ascontiguousarray(np.asarray(host_mat, dtype=mat_dev.dtype).T),
+            queue, np.ascontiguousarray(np.asarray(host_mat, dtype=mat_dev.dtype).T)
         )
     else:
         t_dev, ev = copy_2d_contiguous(queue, mat_dev.T, transform="auto")
@@ -3855,8 +3091,7 @@ def per_box_pack_fp16(
     x_arr = ensure_contiguous_device(queue, x_dev, wait_for=wait_for)
     if x_arr.ndim < 2:
         raise ValueError(
-            f"x_dev must have shape (n_boxes, *box_shape) with ndim >= 2, "
-            f"got {x_arr.shape}"
+            f"x_dev must have shape (n_boxes, *box_shape) with ndim >= 2, got {x_arr.shape}"
         )
     if np.dtype(x_arr.dtype) != np.dtype(np.float32):
         x_arr = x_arr.with_queue(queue).astype(np.float32, queue=queue)
@@ -3864,39 +3099,14 @@ def per_box_pack_fp16(
     box_shape = tuple(int(s) for s in x_arr.shape[1:])
     n_elem = int(math.prod(box_shape))
 
-    if out_bits_dev is None:
-        bits_arr = cla.empty(
-            queue, (n_boxes, *box_shape), dtype=np.uint16, allocator=allocator
-        )
-    else:
-        if (
-            not isinstance(out_bits_dev, cla.Array)
-            or not out_bits_dev.flags.c_contiguous
-            or np.dtype(out_bits_dev.dtype) != np.dtype(np.uint16)
-            or out_bits_dev.shape != (n_boxes, *box_shape)
-        ):
-            raise ValueError(
-                "out_bits_dev must be a C-contiguous uint16 pyopencl.array.Array "
-                f"of shape {(n_boxes, *box_shape)}"
-            )
-        bits_arr = out_bits_dev
-
-    if scales_dev is None:
-        sc_arr = cla.empty(
-            queue, (n_boxes,), dtype=np.float32, allocator=allocator
-        )
-    else:
-        if (
-            not isinstance(scales_dev, cla.Array)
-            or not scales_dev.flags.c_contiguous
-            or np.dtype(scales_dev.dtype) != np.dtype(np.float32)
-            or scales_dev.shape != (n_boxes,)
-        ):
-            raise ValueError(
-                "scales_dev must be a C-contiguous float32 pyopencl.array.Array "
-                f"of shape {(n_boxes,)}"
-            )
-        sc_arr = scales_dev
+    bits_arr = _resolve_out_array(
+        queue, out_bits_dev, (n_boxes, *box_shape), np.uint16,
+        allocator=allocator, require_dtype=True, name="out_bits_dev",
+    )
+    sc_arr = _resolve_out_array(
+        queue, scales_dev, (n_boxes,), np.float32,
+        allocator=allocator, require_dtype=True, name="scales_dev",
+    )
 
     events = collect_events(wait_for, x_arr, bits_arr, sc_arr)
     if n_boxes == 0 or n_elem == 0:
@@ -3908,41 +3118,23 @@ def per_box_pack_fp16(
         attach_event(sc_arr, evt)
         return bits_arr, sc_arr, evt
 
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    x_2d = x_arr.reshape(n_boxes, n_elem)
-    bits_2d = bits_arr.reshape(n_boxes, n_elem)
-
-    if transform_kind == "gpu":
-        sched_max = per_box_absmax_schedule("gpu", tile_w=16, n_sub=4)
-        try:
-            evt_max = sched_max.launch(
-                queue, x=x_2d, scales=sc_arr, wait_for=events or None
-            )
-        except cl.RuntimeError:
-            sched_max = per_box_absmax_schedule("cpu", tile_w=16, n_sub=4)
-            evt_max = sched_max.launch(
-                queue, x=x_2d, scales=sc_arr, wait_for=events or None
-            )
-        inner_wg, outer_wg = choose_gpu_2d_wg(queue, wg_size, n_elem, n_boxes)
-    else:
-        sched_max = per_box_absmax_schedule("cpu", tile_w=16, n_sub=4)
-        evt_max = sched_max.launch(
+    transform_kind, _ = resolve_transform_kind(queue, transform)
+    x_2d, bits_2d = x_arr.reshape(n_boxes, n_elem), bits_arr.reshape(n_boxes, n_elem)
+    try:
+        evt_max = per_box_absmax_schedule(transform_kind, tile_w=16, n_sub=4).launch(
             queue, x=x_2d, scales=sc_arr, wait_for=events or None
         )
-        inner_wg, outer_wg = (1, 1)
+    except cl.RuntimeError:
+        if transform_kind != "gpu":
+            raise
+        evt_max = per_box_absmax_schedule("cpu", tile_w=16, n_sub=4).launch(
+            queue, x=x_2d, scales=sc_arr, wait_for=events or None
+        )
 
-    evt = _launch_with_wg_fallback(
-        per_box_quantize_fp16_schedule,
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=[evt_max],
-        x=x_2d,
-        scales=sc_arr,
-        out_bits=bits_2d,
+    bits_arr, evt = _launch_2d(
+        per_box_quantize_fp16_schedule, queue, transform_kind, n_elem, n_boxes,
+        [evt_max], bits_arr, x=x_2d, scales=sc_arr, out_bits=bits_2d,
     )
-    attach_event(bits_arr, evt)
     attach_event(sc_arr, evt)
     return bits_arr, sc_arr, evt
 
@@ -3970,58 +3162,29 @@ def per_box_unpack_fp16(
     box_shape = tuple(int(s) for s in bits_arr.shape[1:])
     n_elem = int(math.prod(box_shape))
     if int(sc_arr.size) != n_boxes:
-        raise ValueError(
-            f"scales_dev size {sc_arr.size} does not match n_boxes={n_boxes}"
-        )
+        raise ValueError(f"scales_dev size {sc_arr.size} does not match n_boxes={n_boxes}")
     if np.dtype(sc_arr.dtype) != np.dtype(np.float32):
         sc_arr = sc_arr.with_queue(queue).astype(np.float32, queue=queue)
 
-    if out_dev is None:
-        if accumulate:
-            raise ValueError("accumulate=True requires an explicit out_dev")
-        out_arr = cla.empty(
-            queue, (n_boxes, *box_shape), dtype=np.float32, allocator=allocator
-        )
-    else:
-        if (
-            not isinstance(out_dev, cla.Array)
-            or not out_dev.flags.c_contiguous
-            or np.dtype(out_dev.dtype) != np.dtype(np.float32)
-            or out_dev.shape != (n_boxes, *box_shape)
-        ):
-            raise ValueError(
-                "out_dev must be a C-contiguous float32 pyopencl.array.Array "
-                f"of shape {(n_boxes, *box_shape)}"
-            )
-        out_arr = out_dev
-
-    events = collect_events(wait_for, bits_arr, sc_arr, out_arr)
+    out_arr = _resolve_out_array(
+        queue, out_dev, (n_boxes, *box_shape), np.float32,
+        allocator=allocator, accumulate=accumulate, require_dtype=True,
+    )
     if n_boxes == 0 or n_elem == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        evt = cl.enqueue_marker(
+            queue, wait_for=collect_events(wait_for, bits_arr, sc_arr, out_arr) or None
+        )
         attach_event(out_arr, evt)
         return out_arr, evt
 
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, n_elem, n_boxes)
-        if transform_kind == "gpu"
-        else (1, 1)
-    )
-    evt = _launch_with_wg_fallback(
-        lambda tk, iwg, owg: per_box_unpack_fp16_schedule(
-            tk, iwg, owg, accumulate=accumulate
-        ),
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
+    return _launch_2d(
+        lambda tk, iwg, owg: per_box_unpack_fp16_schedule(tk, iwg, owg, accumulate=accumulate),
+        queue, transform, n_elem, n_boxes, wait_for, out_arr,
+        extra_arrays=(bits_arr, sc_arr),
         in_bits=bits_arr.reshape(n_boxes, n_elem),
         scales=sc_arr,
         y=out_arr.reshape(n_boxes, n_elem),
     )
-    attach_event(out_arr, evt)
-    return out_arr, evt
 
 
 def gather_unpack_fp16_boxes(
@@ -4067,61 +3230,29 @@ def gather_unpack_fp16_boxes(
     if idx_arr.dtype != np.int32:
         idx_arr = idx_arr.astype(np.int32, queue=queue)
 
-    n_src_val = int(in_bits_dev.shape[0])
-    n_ch_val = int(in_bits_dev.shape[1])
+    n_src_val, n_ch_val = int(in_bits_dev.shape[0]), int(in_bits_dev.shape[1])
     box_shape = tuple(int(s) for s in in_bits_dev.shape[2:])
-    n_elem = int(math.prod(box_shape))
-    n_sel_val = int(idx_arr.size)
-    out_shape = (n_sel_val, n_ch_val, *box_shape)
-
-    if out_dev is None:
-        if accumulate:
-            raise ValueError("accumulate=True requires an explicit out_dev")
-        out_arr = cla.empty(
-            queue, out_shape, dtype=np.float32, allocator=allocator
-        )
-    else:
-        if (
-            not isinstance(out_dev, cla.Array)
-            or not out_dev.flags.c_contiguous
-            or np.dtype(out_dev.dtype) != np.dtype(np.float32)
-            or out_dev.shape != out_shape
-        ):
-            raise ValueError(
-                "out_dev must be a C-contiguous float32 pyopencl Array of shape "
-                f"{out_shape}"
-            )
-        out_arr = out_dev
-
-    events = collect_events(wait_for, in_bits_dev, scales_dev, idx_arr, out_arr)
+    n_elem, n_sel_val = int(math.prod(box_shape)), int(idx_arr.size)
+    out_arr = _resolve_out_array(
+        queue, out_dev, (n_sel_val, n_ch_val, *box_shape), np.float32,
+        allocator=allocator, accumulate=accumulate, require_dtype=True,
+    )
     if n_sel_val == 0 or n_ch_val == 0 or n_elem == 0:
-        evt = cl.enqueue_marker(queue, wait_for=events or None)
+        evt = cl.enqueue_marker(
+            queue, wait_for=collect_events(wait_for, in_bits_dev, scales_dev, idx_arr, out_arr) or None
+        )
         attach_event(out_arr, evt)
         return out_arr, evt
 
-    transform_kind, wg_size = resolve_transform_kind(queue, transform)
-    inner_wg, outer_wg = (
-        choose_gpu_2d_wg(queue, wg_size, n_elem, n_sel_val)
-        if transform_kind == "gpu"
-        else (1, 1)
-    )
-    evt = _launch_with_wg_fallback(
-        lambda tk, iwg, owg: gather_unpack_fp16_boxes_schedule(
-            tk, iwg, owg, accumulate=accumulate
-        ),
-        queue,
-        transform_kind,
-        (inner_wg, outer_wg),
-        (1, 1),
-        wait_for=events,
-        checking_once=("indices",),
+    return _launch_2d(
+        lambda tk, iwg, owg: gather_unpack_fp16_boxes_schedule(tk, iwg, owg, accumulate=accumulate),
+        queue, transform, n_elem, n_sel_val, wait_for, out_arr,
+        extra_arrays=(in_bits_dev, scales_dev, idx_arr), checking_once=("indices",),
         in_bits=in_bits_dev.reshape(n_src_val, n_ch_val, n_elem),
         scales=scales_dev,
         indices=idx_arr,
         y=out_arr.reshape(n_sel_val, n_ch_val, n_elem),
     )
-    attach_event(out_arr, evt)
-    return out_arr, evt
 
 
 # }}}
