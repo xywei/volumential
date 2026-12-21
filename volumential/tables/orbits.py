@@ -1006,16 +1006,13 @@ def _distinct_count(ids: np.ndarray, *, chunk: int = ORBIT_BLOCK_WINDOW_ENTRIES)
     if n <= 1:
         return n
     step = max(1, int(chunk))
-    if all(
-        np.all(ids[start:start + step] > ids[start - 1:start + step - 1])
-        for start in range(1, n, step)
-    ):
+    bounds = [(start, min(n, start + step)) for start in range(1, n, step)]
+    if all(np.all(ids[a:b] > ids[a - 1:b - 1]) for a, b in bounds):
         return n
     ordered = np.sort(ids)
     return 1 + sum(
-        int(np.count_nonzero(
-            ordered[start:start + step] != ordered[start - 1:start + step - 1]))
-        for start in range(1, n, step)
+        int(np.count_nonzero(ordered[a:b] != ordered[a - 1:b - 1]))
+        for a, b in bounds
     )
 
 
