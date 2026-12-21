@@ -325,7 +325,9 @@ Infrastructure
   control, and with it, in the Python the tests run in; the job fails if
   the second run does. When the test run fails, a
   last step prints the crashed native thread from the macOS crash report,
-  which faulthandler cannot show ({doc}`development/ci`). **What changes for
+  which faulthandler cannot show ({doc}`development/ci`). The job no longer
+  measures coverage: nothing read the report, and with it the serial suite
+  took 81 of the job's 90 minutes. **What changes for
   existing callers:** nothing in the package. On macOS, a 3D Sumpy FMM at
   high order on PoCL's CPU device crashes the same way outside CI.
   `POCL_DEVICES=basic` avoids it: that device runs kernels on the calling

@@ -146,7 +146,9 @@ jobs:
           export LANG=en_US.UTF-8
           export PYOPENCL_CTX="portable:0"
 
-          export PYTEST_FLAGS="--cov=volumential"
+          # No coverage: nothing reads the report, and with it the serial
+          # suite took 81 of the job's 90 minutes on the 3-core runner.
+          export PYTEST_FLAGS=""
           export CISUPPORT_PARALLEL_PYTEST=no
           export CI_TEST_CONDA_PREFIX="$CONDA_PREFIX"
           export CPATH="${CI_TEST_CONDA_PREFIX}/include${CPATH:+:${CPATH}}"
