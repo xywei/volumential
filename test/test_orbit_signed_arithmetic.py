@@ -643,6 +643,50 @@ def test_device_fold_and_unfold_equal_the_host_copies_for_every_kind(
     _assert_device_matches_host(fp64_queue, dim, q, kind)
 
 
+def _first_non_representative(structure, reps):
+    """The smallest full-table id that is not its own representative."""
+    ids = np.arange(structure.n_cases * structure.n_pairs, dtype=np.int64)
+    rep, _ = canonicalize_entries(structure, ids)
+    return int(ids[rep != ids][0])
+
+
+@pytest.mark.parametrize(("dim", "q", "kind"), [
+    (2, 3, "target-dx"), (3, 2, "target-dx"), (2, 3, "scalar"),
+])
+def test_device_unfold_takes_the_representatives_and_nothing_else(
+        fp64_queue, dim, q, kind):
+    from volumential.tables.orbit_kernels import unfold_on_queue
+
+    structure = build_orbit_structure(_table(dim, q, kind))
+    assert structure is not None
+    for st in (structure, dataclasses.replace(structure, engine="coset")):
+        reps = enumerate_orbit_representatives(st)
+        other = _first_non_representative(st, reps)
+        swapped_first = np.sort(np.concatenate([[other], reps[1:]]))
+        swapped_last = np.sort(np.concatenate([reps[:-1], [other]]))
+        missing = reps[:-1].copy()
+        for stored in (swapped_first, swapped_last, missing):
+            values = np.ones(stored.size)
+            with pytest.raises(RuntimeError, match="representatives"):
+                unfold_reduced_entries(st, stored, values)
+            with pytest.raises(RuntimeError, match="representatives"):
+                unfold_on_queue(fp64_queue, st, stored, values,
+                                block_entries=997)
+
+        # the host copy ignores stored ids that no entry reads; the device
+        # gather is typed by the representatives' count and refuses them
+        superset = np.sort(np.concatenate([reps, [other]]))
+        values = np.ones(superset.size)
+        unfold_reduced_entries(st, superset, values)
+        with pytest.raises(RuntimeError, match="representatives"):
+            unfold_on_queue(fp64_queue, st, superset, values,
+                            block_entries=997)
+        repeated = np.sort(np.concatenate([reps, reps[:1]]))
+        with pytest.raises(ValueError, match="ascending"):
+            unfold_on_queue(fp64_queue, st, repeated,
+                            np.ones(repeated.size), block_entries=997)
+
+
 def test_device_unfold_refuses_complex_values(fp64_queue):
     from volumential.tables.orbit_kernels import unfold_on_queue
 
