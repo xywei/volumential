@@ -510,6 +510,7 @@ def test_3d_vram_reduction_bytes(
     ot_d: OrbitResidentProjectedTables = fix_dense["orbit_tables"]
     assert ot_d.n_comp_cases == 139
     assert ot_d.n_orbits_total == 10
+    assert ot_d.orbit_device_bytes == ot_d.orbit_table_bytes > 0
     assert ot_d.vram_reduction_ratio >= min_dense_ratio, (
         f"3D q={q} dense ratio {ot_d.vram_reduction_ratio:.2f}x "
         f"< {min_dense_ratio}x "
@@ -520,6 +521,7 @@ def test_3d_vram_reduction_bytes(
         queue, dim=3, q=q, knl=knl, out_dtype=np.float64, svd_tol=1e-12
     )
     ot_s: OrbitResidentProjectedTables = fix_svd["orbit_tables"]
+    assert ot_s.orbit_device_bytes == ot_s.orbit_table_bytes > 0
     assert ot_s.vram_reduction_ratio >= min_svd_ratio, (
         f"3D q={q} orbit+SVD ratio {ot_s.vram_reduction_ratio:.2f}x "
         f"< {min_svd_ratio}x "
@@ -801,6 +803,7 @@ def test_orbit_resident_config_and_end_to_end_engine_parity(tmp_path) -> None:
 
     assert engs3["auto"].n_comp_cases > 27
     assert engs3["auto"].uses_orbit_resident_list1 is True
+    assert engs3["auto"].table_device_bytes == engs3["auto"].table_bytes > 0
     assert engs3[False].uses_orbit_resident_list1 is False
     ratio_3d = float(engs3[False].table_device_bytes) / float(
         max(engs3["auto"].table_device_bytes, 1)

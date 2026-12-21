@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 
+from volumential._runtime.device import _WeakCacheSet
 from volumential.fmm.driver import ExpansionWranglerInterface
 from volumential.fmm.list4 import List4UpsamplingMixin
 from volumential.tables.list1 import (
@@ -43,7 +44,7 @@ class NearFieldPayloadCacheMixin:
     def _init_nearfield_caches(self, list1_extra_kwargs=None) -> None:
         """Initialize List 1 layout-validation and table-payload LRU caches."""
         self.list1_extra_kwargs = dict(list1_extra_kwargs) if list1_extra_kwargs else {}
-        self._table_layout_validation_cache: set[Any] = set()
+        self._table_layout_validation_cache: set[Any] = _WeakCacheSet()
         self._nearfield_device_payload_cache: OrderedDict[Any, dict[str, Any]] = (
             OrderedDict()
         )

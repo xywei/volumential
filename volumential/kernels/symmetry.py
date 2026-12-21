@@ -20,7 +20,11 @@ import pyopencl as cl
 import pyopencl.array
 from sumpy.kernel import AxisSourceDerivative, DirectionalSourceDerivative
 
-from volumential._runtime.device import _array_layout_cache_token, to_host
+from volumential._runtime.device import (
+    _array_layout_cache_token,
+    _weak_set_add,
+    to_host,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -308,7 +312,9 @@ def check_single_table_source_levels(
         ]
         for k in stale:
             validation_cache.discard(k)
-        validation_cache.add(cache_key)
+        _weak_set_add(
+            validation_cache, cache_key, (neighbor_source_boxes_lists, box_levels)
+        )
 
 
 def warn_case_encoding_drift(

@@ -23,6 +23,7 @@ from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import (
     _array_layout_cache_token,  # noqa: F401
+    _weak_set_add,
     create_fp64_context,
 )
 from volumential._runtime.tensor_ops import count_indexed_mismatch, modulo_int
@@ -412,7 +413,7 @@ def _validate_table_box_particle_layout_cached(
     )
     if cache_key not in validation_cache:
         _validate_table_box_particle_layout(queue, tree, target_boxes, source_boxes, n_q_points)
-        validation_cache.add(cache_key)
+        _weak_set_add(validation_cache, cache_key, (target_boxes, source_boxes))
 
 
 # }}}

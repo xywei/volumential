@@ -2210,7 +2210,7 @@ def _execute_list1_out_of_core_field(
             if out_chunk_r.nbytes == 0:
                 return cl.enqueue_marker(q_comp)
             return cl.enqueue_copy(
-                q_comp, out_dev.data, out_chunk_r, is_blocking=False
+                q_comp, out_dev.data, out_chunk_r, is_blocking=True
             )
         np.copyto(out_dev, out_chunk_r)
         return None

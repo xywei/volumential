@@ -1667,16 +1667,18 @@ def build_orbit_resident_projected_tables(
     post_mat_bytes = 0
     for mat_p in tgt_perm_mats_list:
         if mat_p is not None:
-            thresh = 1e-13 * max(float(np.max(np.abs(mat_p))), 1.0)
-            post_mat_bytes += int(np.count_nonzero(np.abs(mat_p) > thresh)) * (
-                int(out_dt.itemsize) + 4
-            )
+            n_out = int(mat_p.shape[0])
+            if mat_p.size:
+                col_thresh = 1e-13 * np.max(np.abs(mat_p), axis=0)
+                nnz = int(np.count_nonzero(np.abs(mat_p) > col_thresh[None, :]))
+            else:
+                nnz = 0
+            post_mat_bytes += nnz * (int(out_dt.itemsize) + 4) + (n_out + 1) * 4
     orbit_table_bytes = (
         sum(int(a.nbytes) for a in t_orbits_host.values())
         + sum(int(u.nbytes + v.nbytes) for u, v in svd_orbits_host.values())
         + sum(int(a.nbytes) for a in fp16_bits_host.values())
         + sum(int(a.nbytes) for a in fp16_scales_host.values())
-        + int(case_orbit_id.nbytes + case_b_code_u8.nbytes + case_tgt_tf_id.nbytes)
         + int(src_par_u8.nbytes + tgt_par_u8.nbytes + src_perm_gather.nbytes)
         + post_mat_bytes
     )
