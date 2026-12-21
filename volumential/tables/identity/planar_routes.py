@@ -47,14 +47,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
 
-from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 from volumential.tables.identity.legendre import (
-    cardinal_change_of_basis,
-    change_of_basis_amplification,
     gauss_node_count,
     gauss_rule,
     legendre_growth,
@@ -71,8 +69,12 @@ from volumential.tables.identity.routes import (
     IdentityRouteError,
     RoutePlan,
     RouteSetup,
+    _build_eval_stats,
+    _cardinal_weights,
     _Counters,
     _edge_cost,
+    _provisional_route_setup,
+    _resolve_nodes_and_basis,
     _to_cardinal,
 )
 
@@ -173,33 +175,23 @@ def make_planar_route_setup(
         nodes of order *q_order* by default.
     """
     _require_square(region)
-    n = int(q_order)
-    if nodes is None:
-        nodes = np.polynomial.legendre.leggauss(n)[0]
-    nodes = np.asarray(nodes, dtype=np.float64)
-    if nodes.shape != (n,):
-        raise ValueError(f"expected {n} nodes, got shape {nodes.shape}")
-    c = cardinal_change_of_basis(nodes)
-    amp = change_of_basis_amplification(c)
-    provisional = RouteSetup(
-        q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
-        center_potential=channel.center_potential, table_scale=float("nan"),
-        threshold_uncapped=1.0, threshold=1.0,
-        row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
-        quadrature_tolerance=config.quadrature_tolerance,
-        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
+    n, pts, c, amp = _resolve_nodes_and_basis(q_order, nodes)
+    provisional = _provisional_route_setup(
+        n, pts, c, amp, channel.center_potential, config
     )
-    mid = int(np.argmin(np.abs(nodes)))
-    center_target = nodes[[mid, mid]][None, :]
+    mid = int(np.argmin(np.abs(pts)))
+    center_target = pts[[mid, mid]][None, :]
     value = _value_channel(channel)
-    value_row = _rows_identity(center_target, provisional, value, region,
-                               _Counters())
+    value_row = _rows_identity(
+        center_target, provisional, value, region, _Counters()
+    )
     value_targets = center_target
     if value.degree > 0:
         far = np.full((1, 2), _FAR_CORNER)
         counts = _strip_node_counts(far, n, config.quadrature_tolerance)[0]
-        far_row = _rows_tensor(far, (int(counts[0]), int(counts[1])),
-                               provisional, value, _Counters())
+        far_row = _rows_tensor(
+            far, (int(counts[0]), int(counts[1])), provisional, value, _Counters()
+        )
         value_row = np.concatenate([value_row, far_row], axis=-1)
         value_targets = np.concatenate([center_target, far])
     kappa = abs(value.center_potential) / float(np.max(np.abs(value_row)))
@@ -208,26 +200,26 @@ def make_planar_route_setup(
 
     row_targets = center_target
     if channel.target_derivative is None:
-        row = value_row
-        row_targets = value_targets
+        row, row_targets = value_row, value_targets
     else:
-        grid = np.stack(np.meshgrid(nodes, nodes, indexing="ij"), axis=-1)
-        rim = np.array([[a, b] for a in (-1.0, 0.0, 1.0) for b in (-1.0, 0.0, 1.0)
-                        if (a, b) != (0.0, 0.0)])
+        grid = np.stack(np.meshgrid(pts, pts, indexing="ij"), axis=-1)
+        rim = np.array([
+            [a, b]
+            for a in (-1.0, 0.0, 1.0)
+            for b in (-1.0, 0.0, 1.0)
+            if (a, b) != (0.0, 0.0)
+        ])
         targets = np.concatenate([grid.reshape(-1, 2), rim])
         row = _rows_identity(targets, provisional, channel, region, _Counters())
-    # the unit box: one reference unit is half a box width
     half = 0.5
     if channel.has_log_term:
         row = row + channel.scale * np.log(half) * channel.log_term(row_targets, c)
     table_scale = half ** (channel.dim + channel.degree) * float(np.max(np.abs(row)))
-    return RouteSetup(
-        q_order=n, nodes=nodes, change_of_basis=c, amplification=amp,
-        center_potential=channel.center_potential, table_scale=table_scale,
-        threshold_uncapped=uncapped, threshold=tau,
-        row_node_cap=config.row_cap(n), face_node_cap=config.face_cap(n),
-        quadrature_tolerance=config.quadrature_tolerance,
-        row_node_limit=config.row_limit(n), face_node_limit=config.face_limit(n),
+    return replace(
+        provisional,
+        table_scale=table_scale,
+        threshold_uncapped=uncapped,
+        threshold=tau,
     )
 
 
@@ -325,12 +317,6 @@ def _rows_identity(
     vol = channel.volume_moments(xi, region.faces(), edges, n)
     vol = vol.reshape(n, n, xi.shape[0])
     return channel.scale * _to_cardinal(vol, (0, 1), setup.change_of_basis)
-
-
-def _cardinal_weights(setup: RouteSetup, m: int) -> np.ndarray:
-    """``w_s l_c(u_s)`` at the ``m`` Gauss nodes: shape ``(q, m)``."""
-    u, w = gauss_rule(m)
-    return evaluate_lagrange_basis_1d_all(setup.nodes, u) * w[None, :]
 
 
 def _rows_strip(
@@ -452,21 +438,13 @@ def evaluate_planar_rows(
                 ii = sel[start:start + per]
                 emit(ii, _rows_tensor(x[ii], counts, setup, channel, counters))
     t3 = time.perf_counter()
-    stats: dict[str, Any] = {
-        f"rows_{name}": int(np.sum(route == code))
-        for code, name in enumerate(ROUTE_NAMES)
-    }
-    stats.update(
-        faces_recurrence=0,
-        faces_semianalytic=0,
-        faces_skipped=counters.faces_skipped,
-        max_face_nodes=0,
-        max_row_nodes=counters.max_row_nodes,
+    return _build_eval_stats(
+        route,
+        counters,
         seconds_identity=t1 - t0,
         seconds_strip=t2 - t1,
         seconds_tensor=t3 - t2,
     )
-    return stats
 
 
 # }}}

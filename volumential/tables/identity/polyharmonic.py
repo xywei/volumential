@@ -70,11 +70,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from volumential.tables.identity.channels import (
+    _banded_mul_shift,
     _euler_volume_moments,
     _face_recurrence,
     _segment_moments,
+    _semianalytic_face_moments,
 )
-from volumential.tables.identity.legendre import gauss_rule, legendre_values
 from volumential.tables.identity.log_channel import (
     _KERNEL_PLAIN_MAX,
     _KERNEL_PLAIN_MIN,
@@ -211,22 +212,9 @@ class DistancePowerChannel:
 
         :returns: ``R`` of shape ``(n, n, N)``.
         """
-        h = np.asarray(height, dtype=np.float64).ravel()
-        e0 = np.asarray(eta0, dtype=np.float64).ravel()
-        e1 = np.asarray(eta1, dtype=np.float64).ravel()
-        nf = h.size
-        nodes, weights = gauss_rule(n_nodes)
-        wp = weights[None, :] * legendre_values(nodes, n)  # (n, m)
-        e_gauss, e_line = (e0, e1) if gauss_axis == 0 else (e1, e0)
-        d2 = (h * h)[None, :] + (nodes[:, None] - e_gauss[None, :]) ** 2
-        axial = np.broadcast_to(e_line[None, :], (n_nodes, nf))
-        _, e = _segment_moments(d2, axial, n + 2, n, n)
-        assert e is not None
-        e = e.reshape(n, n_nodes, nf)  # (b_line, s, N)
-        out = np.einsum("gs,lsn->gln", wp, e)  # (b_gauss, b_line, N)
-        if gauss_axis == 0:
-            return out
-        return np.ascontiguousarray(np.transpose(out, (1, 0, 2)))
+        return _semianalytic_face_moments(
+            height, eta0, eta1, n, gauss_axis, n_nodes, want_distance=True
+        )
 
     def volume_moments(
         self,
@@ -457,12 +445,7 @@ def _power_log_segment_moments(
     if n == 0 or h.size == 0:
         return out
     g0 = _log_segment_moments(h, eta, n + 2)
-    # N_k = int P_k (v - eta) log r, from v P_k = ((k+1) P_{k+1} + k P_{k-1})
-    # / (2k + 1)
-    nk = np.empty((n + 1, h.size))
-    nk[0] = g0[1] - eta * g0[0]
-    for k in range(1, n + 1):
-        nk[k] = ((k + 1) * g0[k + 1] + k * g0[k - 1]) / (2 * k + 1) - eta * g0[k]
+    nk = _banded_mul_shift(g0, eta, n + 1)
     h2 = h * h
     bracket = ((1.0 - eta) * _plain_power_log(h2 + (1.0 - eta) ** 2)
                + (1.0 + eta) * _plain_power_log(h2 + (1.0 + eta) ** 2))

@@ -334,21 +334,9 @@ class InverseDistanceChannel:
 
         :returns: ``F`` of shape ``(n, n, N)``.
         """
-        h = np.asarray(height, dtype=np.float64).ravel()
-        e0 = np.asarray(eta0, dtype=np.float64).ravel()
-        e1 = np.asarray(eta1, dtype=np.float64).ravel()
-        nf = h.size
-        nodes, weights = gauss_rule(n_nodes)
-        wp = weights[None, :] * legendre_values(nodes, n)  # (n, m)
-        e_gauss, e_line = (e0, e1) if gauss_axis == 0 else (e1, e0)
-        d2 = (h * h)[None, :] + (nodes[:, None] - e_gauss[None, :]) ** 2
-        axial = np.broadcast_to(e_line[None, :], (n_nodes, nf))
-        f, _ = _segment_moments(d2, axial, n, 0, n)
-        f = f.reshape(n, n_nodes, nf)  # (b_line, s, N)
-        out = np.einsum("gs,lsn->gln", wp, f)  # (b_gauss, b_line, N)
-        if gauss_axis == 0:
-            return out
-        return np.ascontiguousarray(np.transpose(out, (1, 0, 2)))
+        return _semianalytic_face_moments(
+            height, eta0, eta1, n, gauss_axis, n_nodes, want_distance=False
+        )
 
     # }}}
 
@@ -409,6 +397,51 @@ class InverseDistanceChannel:
 # {{{ helpers of the closed form
 
 
+def _semianalytic_face_moments(
+    height: np.ndarray,
+    eta0: np.ndarray,
+    eta1: np.ndarray,
+    n: int,
+    gauss_axis: int,
+    n_nodes: int,
+    *,
+    want_distance: bool = False,
+) -> np.ndarray:
+    """Semi-analytic face moments of ``1/r`` or ``r``, shape ``(n, n, N)``."""
+    h = np.asarray(height, dtype=np.float64).ravel()
+    e0 = np.asarray(eta0, dtype=np.float64).ravel()
+    e1 = np.asarray(eta1, dtype=np.float64).ravel()
+    nf = h.size
+    nodes, weights = gauss_rule(n_nodes)
+    wp = weights[None, :] * legendre_values(nodes, n)  # (n, m)
+    e_gauss, e_line = (e0, e1) if gauss_axis == 0 else (e1, e0)
+    d2 = (h * h)[None, :] + (nodes[:, None] - e_gauss[None, :]) ** 2
+    axial = np.broadcast_to(e_line[None, :], (n_nodes, nf))
+    if want_distance:
+        _, seg = _segment_moments(d2, axial, n + 2, n, n)
+        assert seg is not None
+    else:
+        seg, _ = _segment_moments(d2, axial, n, 0, n)
+    out = np.einsum("gs,lsn->gln", wp, seg.reshape(n, n_nodes, nf))
+    if gauss_axis == 0:
+        return out
+    return np.ascontiguousarray(np.transpose(out, (1, 0, 2)))
+
+
+def _banded_mul_shift(
+    moments: np.ndarray, eta: np.ndarray, n_out: int
+) -> np.ndarray:
+    """``int P_k (v - eta) k(r)`` from ``int P_b k(r)`` (three-term recurrence)."""
+    out = np.empty((n_out, eta.size))
+    out[0] = moments[1] - eta * moments[0]
+    for k in range(1, n_out):
+        out[k] = (
+            ((k + 1) * moments[k + 1] + k * moments[k - 1]) / (2 * k + 1)
+            - eta * moments[k]
+        )
+    return out
+
+
 def _face_recurrence(
     height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray, n: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -449,37 +482,36 @@ def _face_recurrence(
         if idx.size == 1 and idx[0] == 0:
             big_f[0] = f00
         else:
-            sel = lev["along0"]
-            if sel.size:
-                g = b0[sel]
-                sign = np.where((g - 1) % 2 == 0, 1.0, -1.0)[:, None]
-                edge = e0p[b1[sel]] - sign * e0m[b1[sel]]
-                c1 = (2 * g - 1).astype(np.float64)[:, None]
-                c0 = (g - 1).astype(np.float64)[:, None]
-                val = (c1 * (e0 * big_f[lev["m0"][sel]] + edge
-                             - s0[lev["m0"][sel]])
-                       - c0 * big_f[lev["mm0"][sel]])
-                big_f[idx[sel]] = val / g.astype(np.float64)[:, None]
-            sel = lev["along1"]
-            if sel.size:
-                g = b1[sel]
-                sign = np.where((g - 1) % 2 == 0, 1.0, -1.0)[:, None]
-                edge = e1p[b0[sel]] - sign * e1m[b0[sel]]
-                c1 = (2 * g - 1).astype(np.float64)[:, None]
-                c0 = (g - 1).astype(np.float64)[:, None]
-                val = (c1 * (e1 * big_f[lev["m1"][sel]] + edge
-                             - s1[lev["m1"][sel]])
-                       - c0 * big_f[lev["mm1"][sel]])
-                big_f[idx[sel]] = val / g.astype(np.float64)[:, None]
+            for sel, b_cur, b_oth, e_cur, ep, em, s_cur, m_key, mm_key in (
+                (lev["along0"], b0, b1, e0, e0p, e0m, s0, "m0", "mm0"),
+                (lev["along1"], b1, b0, e1, e1p, e1m, s1, "m1", "mm1"),
+            ):
+                if sel.size:
+                    g = b_cur[sel]
+                    sign = np.where((g - 1) % 2 == 0, 1.0, -1.0)[:, None]
+                    edge = ep[b_oth[sel]] - sign * em[b_oth[sel]]
+                    c1 = (2 * g - 1).astype(np.float64)[:, None]
+                    c0 = (g - 1).astype(np.float64)[:, None]
+                    val = (
+                        c1 * (
+                            e_cur * big_f[lev[m_key][sel]]
+                            + edge
+                            - s_cur[lev[m_key][sel]]
+                        )
+                        - c0 * big_f[lev[mm_key][sel]]
+                    )
+                    big_f[idx[sel]] = val / g.astype(np.float64)[:, None]
             # running sums of the derivative moments, from R one level down
-            k0 = np.flatnonzero(b0 >= 1)
-            if k0.size:
-                c = (2 * b0[k0] - 1).astype(np.float64)[:, None]
-                s0[idx[k0]] = s0[lev["mm0"][k0]] + c * big_r[lev["m0"][k0]]
-            k1 = np.flatnonzero(b1 >= 1)
-            if k1.size:
-                c = (2 * b1[k1] - 1).astype(np.float64)[:, None]
-                s1[idx[k1]] = s1[lev["mm1"][k1]] + c * big_r[lev["m1"][k1]]
+            for b_cur, s_cur, m_key, mm_key in (
+                (b0, s0, "m0", "mm0"),
+                (b1, s1, "m1", "mm1"),
+            ):
+                k_sel = np.flatnonzero(b_cur >= 1)
+                if k_sel.size:
+                    c = (2 * b_cur[k_sel] - 1).astype(np.float64)[:, None]
+                    s_cur[idx[k_sel]] = (
+                        s_cur[lev[mm_key][k_sel]] + c * big_r[lev[m_key][k_sel]]
+                    )
         bd = (w0p * e0p[b1] + lev["s0"] * (w0m * e0m[b1])
               + w1p * e1p[b0] + lev["s1"] * (w1m * e1m[b0]))
         val = (bd + h2 * big_f[idx]
@@ -623,10 +655,7 @@ def _segment_moments(
             return f, None
         e = np.empty((n_distance, d2.size))
         e[0] = 0.5 * ((1.0 - eta) * rp + (1.0 + eta) * rm + d2 * f[0])
-        mm = np.empty((n_distance + 1, d2.size))
-        mm[0] = f[1] - eta * f[0]
-        for k in range(1, n_distance + 1):
-            mm[k] = ((k + 1) * f[k + 1] + k * f[k - 1]) / (2 * k + 1) - eta * f[k]
+        mm = _banded_mul_shift(f, eta, n_distance + 1)
         for b in range(1, n_distance):
             e[b] = (mm[b - 1] - mm[b + 1]) / (2 * b + 1)
     on = np.flatnonzero((d2 == 0.0) & (np.abs(eta) <= 1.0))

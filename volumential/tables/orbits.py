@@ -11,13 +11,16 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import permutations, product
 from typing import Any, NamedTuple
 
 import numpy as np
 
 
-# {{{ TreeBox class
+# {{{ List 1 geometric gallery
+
+
 class TreeBox:
     """A minimalistic tree box used only to enumerate the gallery.
 
@@ -29,37 +32,24 @@ class TreeBox:
     ) -> None:
         self.center = center
         self.radius = radius
-
         self.children: list[TreeBox] = []
-
         if child_nlevels:
             child_radius = radius // 2
             assert child_radius
-
-            dimensions = len(center)
-
-            for i in range(2**dimensions):
+            dim = len(center)
+            for i in range(1 << dim):
                 child_center = center.copy()
-                for idim in range(dimensions):
-                    # 1 if that dimension bit is set, 0 if not
-                    dim_indicator = int(bool(i & 1 << idim))
-                    child_center[idim] += (2 * dim_indicator - 1) * child_radius
-
-                self.children.append(
-                    TreeBox(child_center, child_radius, child_nlevels - 1)
-                )
+                for d in range(dim):
+                    child_center[d] += (2 * int(bool(i & (1 << d))) - 1) * child_radius
+                self.children.append(TreeBox(child_center, child_radius, child_nlevels - 1))
 
     def draw(self) -> None:
         """Draw the box outline with :mod:`matplotlib` (2D boxes only)."""
         lx, ly = self.center - self.radius * 0.95
         hx, hy = self.center + self.radius * 0.95
-
         import matplotlib.pyplot as plt
 
         plt.plot([lx, lx, hx, hx, lx], [ly, hy, hy, ly, ly])
-
-
-# }}} End TreeBox class
 
 
 def build_tree(dimensions: int) -> TreeBox:
@@ -70,14 +60,12 @@ def build_tree(dimensions: int) -> TreeBox:
     Courtesy of: Andreas Klockner
     """
     nlevels = 4
-    root_radius = 2 ** (nlevels - 1)
-    root = TreeBox(
-        center=np.array(dimensions * [root_radius], np.int64),
+    root_radius = 1 << (nlevels - 1)
+    return TreeBox(
+        center=np.full(dimensions, root_radius, dtype=np.int64),
         radius=root_radius,
         child_nlevels=nlevels - 1,
     )
-
-    return root
 
 
 def generate_boxes_on_level(box: TreeBox, ilevel: int) -> Iterator[TreeBox]:
@@ -98,7 +86,6 @@ def generate_boxes(box: TreeBox) -> Iterator[TreeBox]:
     Courtesy of: Andreas Klockner
     """
     yield box
-
     for child in box.children:
         yield from generate_boxes(child)
 
@@ -122,39 +109,36 @@ def generate_interactions(dimensions: int) -> list[tuple[TreeBox, TreeBox]]:
     Courtesy of: Andreas Klockner
     """
     root = build_tree(dimensions)
-    root_radius = root.radius
-
-    min_cutoff = root_radius >> 2
-    max_cutoff = 2 * root_radius - min_cutoff
-
+    min_cutoff = root.radius >> 2
+    max_cutoff = 2 * root.radius - min_cutoff
     target_boxes = [
-        box
-        for box in generate_boxes_on_level(root, 2)
-        if np.min(box.center) > min_cutoff and np.max(box.center) < max_cutoff
+        b
+        for b in generate_boxes_on_level(root, 2)
+        if int(np.min(b.center)) > min_cutoff and int(np.max(b.center)) < max_cutoff
     ]
-
-    return [
-        (tbox, sbox)
-        for tbox in target_boxes
-        for sbox in generate_boxes(root)
-        if linf_dist(tbox, sbox) == 0
-    ]
+    source_boxes = list(generate_boxes(root))
+    if not target_boxes or not source_boxes:
+        return []
+    t_c = np.stack([b.center for b in target_boxes])
+    s_c = np.stack([b.center for b in source_boxes])
+    t_r = np.array([b.radius for b in target_boxes], dtype=np.int64)
+    s_r = np.array([b.radius for b in source_boxes], dtype=np.int64)
+    gap = np.max(
+        np.abs(t_c[:, None, :] - s_c[None, :, :]) - (t_r[:, None, None] + s_r[None, :, None]),
+        axis=2,
+    )
+    ti, si = np.nonzero(gap == 0)
+    return [(target_boxes[i], source_boxes[j]) for i, j in zip(ti.tolist(), si.tolist(), strict=True)]
 
 
 def postprocess_interactions(
     near_neighbor_interactions: Sequence[tuple[TreeBox, TreeBox]],
 ) -> list[tuple[int, ...]]:
     """Reduce touching box pairs to the sorted set of distinct case vectors."""
-    unique_interaction_vectors = set()
-
-    for tbox, sbox in near_neighbor_interactions:
-        unique_interaction_vectors.add(tuple(tbox.center - sbox.center))
-
-    # Add interactions within the same box
+    unique_vecs = {tuple((t.center - s.center).tolist()) for t, s in near_neighbor_interactions}
     tb0, _ = near_neighbor_interactions[0]
-    unique_interaction_vectors.add(tuple(tb0.center - tb0.center))
-
-    return sorted(unique_interaction_vectors)
+    unique_vecs.add((0,) * len(tb0.center))
+    return sorted(unique_vecs)
 
 
 class List1Gallery(NamedTuple):
@@ -163,13 +147,54 @@ class List1Gallery(NamedTuple):
     #: Sorted list of distinct case vectors, each a tuple of integers in units
     #: of a quarter of the target box width.
     vec_list: list[tuple[int, ...]]
-
     #: Maps a case vector to its index into :attr:`case_indices`.
     case_encode: Callable[[Sequence[int]], int]
-
     #: Lookup table from encoded case vector to case id, ``-1`` where no case
     #: vector maps to that slot.
     case_indices: np.ndarray
+
+
+def _make_case_encoder(base: int, shift: int) -> Callable[[Sequence[int]], int]:
+    """Build a base-*base* case-vector encoder carrying ``_base``/``_shift``."""
+
+    def case_encode(case_vec: Sequence[int]) -> int:
+        table_id = 0
+        for comp in case_vec:
+            table_id = table_id * base + (int(comp) + shift)
+        return int(table_id)
+
+    case_encode._base = int(base)  # type: ignore[attr-defined]
+    case_encode._shift = int(shift)  # type: ignore[attr-defined]
+    return case_encode
+
+
+def _encode_case_vecs(table: Any, vecs: np.ndarray) -> np.ndarray:
+    """Vectorized encoding of ``(N, dim)`` case vectors via *table*'s encoder."""
+    enc = table.case_encode
+    base = getattr(enc, "_base", None)
+    shift = getattr(enc, "_shift", None)
+    if base is not None and shift is not None:
+        dim = vecs.shape[1]
+        weights = np.array([base ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
+        return (vecs.astype(np.int64, copy=False) + shift) @ weights
+    return np.array([enc(v.tolist()) for v in vecs], dtype=np.int64)
+
+
+@lru_cache(maxsize=8)
+def _cached_list1_gallery(
+    dim: int,
+) -> tuple[tuple[tuple[int, ...], ...], Callable[[Sequence[int]], int], np.ndarray]:
+    vec_tuple = tuple(postprocess_interactions(generate_interactions(dim)))
+    comps = [c for v in vec_tuple for c in v]
+    cmin, cmax = min(comps), max(comps)
+    base = cmax - cmin + 1
+    shift = -cmin
+    case_encode = _make_case_encoder(base, shift)
+    case_indices = -np.ones(base**dim, dtype=int)
+    for case_id, vec in enumerate(vec_tuple):
+        case_indices[case_encode(vec)] = case_id
+    case_indices.setflags(write=False)
+    return vec_tuple, case_encode, case_indices
 
 
 def generate_list1_gallery(dim: int) -> List1Gallery:
@@ -179,37 +204,11 @@ def generate_list1_gallery(dim: int) -> List1Gallery:
     The returned value is a :class:`List1Gallery`, which unpacks as the
     ``(vec_list, case_encode, case_indices)`` triple it has always been.
     """
-    # contains each sourcebox.center-to-targetbox.center vector
-    # source box is 4x4 to make all involved lengths to be integers
-    vec_list = postprocess_interactions(generate_interactions(dim))
-
-    distinct_numbers = set()
-    for vec in vec_list:
-        for cvc in vec:
-            distinct_numbers.add(cvc)
-
-    # contains a lookup table for case indices
-    base = len(range(min(distinct_numbers), max(distinct_numbers) + 1))
-    case_indices = -np.ones(base**dim, dtype=int)
-    shift = -min(distinct_numbers)
-
-    def case_encode(case_vec: Sequence[int]) -> int:
-        table_id = 0
-        for cvc in case_vec:
-            table_id = table_id * base + (cvc + shift)
-        return int(table_id)
-
-    case_id = 0
-    for vec in vec_list:
-        case_indices[case_encode(vec)] = case_id
-        case_id += 1
-
-    assert len(vec_list) == case_id
-
-    return List1Gallery(vec_list, case_encode, case_indices)
+    vec_tuple, case_encode, case_indices = _cached_list1_gallery(int(dim))
+    return List1Gallery(list(vec_tuple), case_encode, case_indices.copy())
 
 
-# vim: ft=pyopencl:fdm=marker
+# }}}
 
 
 # {{{ Arithmetic ORBIT addressing
@@ -218,18 +217,18 @@ def generate_list1_gallery(dim: int) -> List1Gallery:
 def _encode_mode_axes(axes: Sequence[int], q_order: int) -> int:
     """Pack per-axis mode indices into a single base-*q_order* mode id."""
     result = 0
-    for axis_value in axes:
-        result = result * int(q_order) + int(axis_value)
+    for val in axes:
+        result = result * int(q_order) + int(val)
     return int(result)
 
 
 def _decode_mode_axes(mode_id: int, q_order: int, dim: int) -> list[int]:
     """Unpack a base-*q_order* mode id into its *dim* per-axis indices."""
     axes = [0] * int(dim)
-    residual = int(mode_id)
-    for iaxis in range(int(dim) - 1, -1, -1):
-        axes[iaxis] = residual % int(q_order)
-        residual //= int(q_order)
+    rem = int(mode_id)
+    for ax in range(int(dim) - 1, -1, -1):
+        axes[ax] = rem % int(q_order)
+        rem //= int(q_order)
     return axes
 
 
@@ -239,75 +238,81 @@ def _case_arithmetic_axis_descriptors(
     axis_groups=None,
     direction_signs=None,
 ):
-    case_vec = [int(val) for val in case_vec]
-    dim = len(case_vec)
-    axis_group_specs = tuple(
-        tuple(int(axis) for axis in group)
-        for group in ((tuple(range(dim)),) if axis_groups is None else axis_groups)
+    cvec = [int(v) for v in case_vec]
+    dim = len(cvec)
+    group_specs = (
+        (tuple(range(dim)),)
+        if axis_groups is None
+        else tuple(tuple(int(ax) for ax in g) for g in axis_groups)
     )
-    direction_signs = (
-        np.zeros(dim, dtype=np.int8)
+    dir_signs = (
+        (0,) * dim
         if direction_signs is None
-        else np.asarray(direction_signs, dtype=np.int8)
+        else tuple(int(x) for x in direction_signs)
     )
+    axis_perm = [0] * dim
+    axis_signs = [0] * dim
+    axis_group_ids = [0] * dim
+    next_grp = 0
 
-    axis_perm = np.empty(dim, dtype=np.uint8)
-    axis_signs = np.empty(dim, dtype=np.int8)
-    axis_group_ids = np.empty(dim, dtype=np.uint8)
-    next_runtime_group = 0
-
-    active_group_specs, inactive_group_specs = [], []
-    for group in axis_group_specs:
-        out_axes = tuple(sorted(group))
-        n_active = sum(direction_signs[ax] != 0 for ax in out_axes)
-        if n_active:
-            if n_active != len(out_axes):
+    active_specs, inactive_specs = [], []
+    for g in group_specs:
+        out_axes = tuple(sorted(g))
+        n_act = sum(1 for ax in out_axes if dir_signs[ax] != 0)
+        if n_act:
+            if n_act != len(out_axes):
                 raise ValueError("directional arithmetic groups cannot mix active axes")
-            active_group_specs.append(out_axes)
+            active_specs.append(out_axes)
         else:
-            inactive_group_specs.append(out_axes)
+            inactive_specs.append(out_axes)
 
-    if active_group_specs:
-        sorted_active = tuple(sorted(ax for g in active_group_specs for ax in g))
-        perm_opts = [tuple(permutations(g)) for g in active_group_specs]
+    if active_specs:
+        sorted_active = tuple(sorted(ax for g in active_specs for ax in g))
+        perm_opts = [tuple(permutations(g)) for g in active_specs]
 
-        def _candidate(line_sign, permuted_groups):
-            perm_map, sign_map = {}, {}
-            for out_axes, perm_axes in zip(active_group_specs, permuted_groups, strict=True):
-                for oa, ia in zip(out_axes, perm_axes, strict=True):
-                    perm_map[oa] = ia
-                    sign_map[oa] = line_sign * int(direction_signs[oa]) * int(direction_signs[ia])
+        def _candidate(line_sign, permuted):
+            pmap, smap = {}, {}
+            for out_ax, p_ax in zip(active_specs, permuted, strict=True):
+                for oa, ia in zip(out_ax, p_ax, strict=True):
+                    pmap[oa] = ia
+                    smap[oa] = line_sign * dir_signs[oa] * dir_signs[ia]
             key = (
-                tuple(case_vec[perm_map[ax]] * sign_map[ax] for ax in sorted_active),
-                tuple(perm_map[ax] for ax in sorted_active),
+                tuple(cvec[pmap[a]] * smap[a] for a in sorted_active),
+                tuple(pmap[a] for a in sorted_active),
             )
-            return key, perm_map, sign_map
+            return key, pmap, smap
 
         _, best_perm, best_sign = min(
             (_candidate(ls, pg) for ls in (-1, 1) for pg in product(*perm_opts)),
-            key=lambda cand: cand[0],
+            key=lambda c: c[0],
         )
         for oa in sorted_active:
             axis_perm[oa] = best_perm[oa]
             axis_signs[oa] = best_sign[oa]
-            axis_group_ids[oa] = next_runtime_group
-            next_runtime_group += 1
+            axis_group_ids[oa] = next_grp
+            next_grp += 1
 
-    for out_axes in inactive_group_specs:
-        free_order = sorted(out_axes, key=lambda ax: (-abs(case_vec[ax]), ax))
+    for out_axes in inactive_specs:
         last_abs = None
-        cur_group = next_runtime_group - 1
-        for oa, ia in zip(out_axes, free_order, strict=True):
-            val = case_vec[ia]
-            if last_abs != abs(val):
-                cur_group += 1
-                last_abs = abs(val)
+        cur_grp = next_grp - 1
+        for oa, ia in zip(
+            out_axes, sorted(out_axes, key=lambda ax: (-abs(cvec[ax]), ax)), strict=True
+        ):
+            val = cvec[ia]
+            aval = -val if val < 0 else val
+            if last_abs != aval:
+                cur_grp += 1
+                last_abs = aval
             axis_perm[oa] = ia
-            axis_signs[oa] = -int(np.sign(val))
-            axis_group_ids[oa] = cur_group
-        next_runtime_group = cur_group + 1
+            axis_signs[oa] = -1 if val > 0 else (1 if val < 0 else 0)
+            axis_group_ids[oa] = cur_grp
+        next_grp = cur_grp + 1
 
-    return axis_perm, axis_signs, axis_group_ids
+    return (
+        np.array(axis_perm, dtype=np.uint8),
+        np.array(axis_signs, dtype=np.int8),
+        np.array(axis_group_ids, dtype=np.uint8),
+    )
 
 
 def _canonical_case_from_axis_descriptors(case_vec, axis_perm, axis_sign):
@@ -319,14 +324,14 @@ def _canonical_case_from_axis_descriptors(case_vec, axis_perm, axis_sign):
 
 def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
     dim = int(table.dim)
-    fixed_axes = set()
+    fixed_axes: set[int] = set()
     axis_sign_power = np.zeros(dim, dtype=np.uint8)
     direction_signs = np.zeros(dim, dtype=np.int8)
     direction_sign_axis = -1
     direction_abs_group = np.full(dim, -1, dtype=np.int16)
     direction_sign_power = np.uint8(0)
     direction_vector = None
-    has_directional_source = False
+    has_dir = False
 
     kernel = table.integral_knl
     while kernel is not None:
@@ -345,19 +350,19 @@ def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
             if src_dir.shape != (dim,):
                 return None
             direction_sign_power ^= np.uint8(1)
-            if has_directional_source:
+            if has_dir:
                 if not np.allclose(src_dir, direction_vector):
                     return None
             else:
-                active_axes = tuple(
+                active = tuple(
                     int(ax)
                     for ax in np.flatnonzero(np.abs(src_dir) > 100 * np.finfo(np.float64).eps)
                 )
-                if not active_axes:
+                if not active:
                     return None
-                direction_signs[list(active_axes)] = np.sign(src_dir[list(active_axes)]).astype(np.int8)
-                abs_groups = []
-                for ax in active_axes:
+                direction_signs[list(active)] = np.sign(src_dir[list(active)]).astype(np.int8)
+                abs_groups: list[float] = []
+                for ax in active:
                     aval = abs(float(src_dir[ax]))
                     for gid, gabs in enumerate(abs_groups):
                         if np.isclose(aval, gabs):
@@ -366,14 +371,13 @@ def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
                     else:
                         direction_abs_group[ax] = len(abs_groups)
                         abs_groups.append(aval)
-                direction_sign_axis = active_axes[0]
+                direction_sign_axis = active[0]
                 direction_vector = src_dir.copy()
-                has_directional_source = True
+                has_dir = True
         elif not hasattr(kernel, "inner_kernel"):
             break
         kernel = getattr(kernel, "inner_kernel", None)
 
-    # Partition axes by direction_abs_group (active >= 0 first, then inactive -1)
     unique_gids = [int(g) for g in sorted(np.unique(direction_abs_group)) if g >= 0] + [-1]
     axis_groups_list = []
     for gid in unique_gids:
@@ -382,18 +386,17 @@ def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
         free = tuple(ax for ax in g_axes if ax not in fixed_axes)
         if free:
             axis_groups_list.append(free)
-    axis_groups = tuple(axis_groups_list)
 
     expected = set()
-    for sign_tuple in product((-1, 1), repeat=dim):
-        for perm_tuple in permutations(range(dim)):
-            if any(perm_tuple[ax] != ax for ax in fixed_axes):
+    for st in product((-1, 1), repeat=dim):
+        for pt in permutations(range(dim)):
+            if any(pt[ax] != ax for ax in fixed_axes):
                 continue
             line_sign = 1
-            if has_directional_source:
+            if has_dir:
                 line_sign = None
                 valid = True
-                for oa, ia in enumerate(perm_tuple):
+                for oa, ia in enumerate(pt):
                     od, id_ = int(direction_signs[oa]), int(direction_signs[ia])
                     if od == 0 or id_ == 0:
                         if od != id_:
@@ -403,7 +406,7 @@ def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
                     if int(direction_abs_group[oa]) != int(direction_abs_group[ia]):
                         valid = False
                         break
-                    cand = sign_tuple[ia] * od * id_
+                    cand = st[ia] * od * id_
                     if line_sign is None:
                         line_sign = cand
                     elif cand != line_sign:
@@ -411,12 +414,11 @@ def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
                         break
                 if not valid or line_sign is None:
                     continue
-
             t_sign = line_sign if direction_sign_power else 1
             for ax in range(dim):
                 if axis_sign_power[ax]:
-                    t_sign *= sign_tuple[ax]
-            expected.add((sign_tuple, perm_tuple, int(t_sign)))
+                    t_sign *= st[ax]
+            expected.add((st, pt, int(t_sign)))
 
     signatures = reconstruction_maps.get("transform_signatures")
     if signatures is None:
@@ -433,7 +435,7 @@ def _kernel_axis_preserving_arithmetic_symmetry(table, reconstruction_maps):
         return None
 
     return {
-        "axis_groups": axis_groups,
+        "axis_groups": tuple(axis_groups_list),
         "axis_sign_power": axis_sign_power,
         "axis_direction_signs": direction_signs,
         "direction_sign_axis": int(direction_sign_axis if direction_sign_power else -1),
@@ -454,53 +456,35 @@ def _canonicalize_arithmetic_entry_axes(
     q_order,
     dim,
 ):
-    if axis_sign_power is None:
-        axis_sign_power = np.zeros(int(dim), dtype=np.uint8)
-    if axis_direction_signs is None:
-        axis_direction_signs = np.zeros(int(dim), dtype=np.int8)
+    dim = int(dim)
+    q = int(q_order)
+    sign_pow = np.zeros(dim, dtype=np.uint8) if axis_sign_power is None else axis_sign_power
+    dir_sgn = np.zeros(dim, dtype=np.int8) if axis_direction_signs is None else axis_direction_signs
+    s_raw = _decode_mode_axes(source_mode_id, q, dim)
+    t_raw = _decode_mode_axes(target_point_id, q, dim)
 
-    source_axes_raw = _decode_mode_axes(source_mode_id, q_order, dim)
-    target_axes_raw = _decode_mode_axes(target_point_id, q_order, dim)
-
-    source_axes = []
-    target_axes = []
-    groups = []
-    axis_signs = []
+    s_out, t_out, groups, a_signs = [], [], [], []
     entry_sign = 1
-    for out_axis in range(int(dim)):
-        in_axis = int(case_axis_perm[case_id, out_axis])
-        axis_sign = int(case_axis_sign[case_id, out_axis])
-        source_axis = source_axes_raw[in_axis]
-        target_axis = target_axes_raw[in_axis]
-        applied_axis_sign = 1
-
-        if axis_sign < 0:
-            source_axis = int(q_order) - 1 - source_axis
-            target_axis = int(q_order) - 1 - target_axis
-            applied_axis_sign = -1
-        elif axis_sign == 0:
-            flipped_source = int(q_order) - 1 - source_axis
-            flipped_target = int(q_order) - 1 - target_axis
-            if (flipped_source, flipped_target) < (source_axis, target_axis):
-                source_axis = flipped_source
-                target_axis = flipped_target
-                applied_axis_sign = -1
-
-        if int(axis_sign_power[in_axis]):
-            entry_sign *= applied_axis_sign
-        if int(direction_sign_axis) == out_axis:
-            entry_sign *= (
-                applied_axis_sign
-                * int(axis_direction_signs[in_axis])
-                * int(axis_direction_signs[out_axis])
-            )
-
-        source_axes.append(source_axis)
-        target_axes.append(target_axis)
-        groups.append(int(case_axis_group[case_id, out_axis]))
-        axis_signs.append(axis_sign)
-
-    return source_axes, target_axes, groups, axis_signs, entry_sign
+    for out_ax in range(dim):
+        in_ax = int(case_axis_perm[case_id, out_ax])
+        a_sgn = int(case_axis_sign[case_id, out_ax])
+        sa, ta = s_raw[in_ax], t_raw[in_ax]
+        applied = 1
+        if a_sgn < 0:
+            sa, ta, applied = q - 1 - sa, q - 1 - ta, -1
+        elif a_sgn == 0:
+            sf, tf = q - 1 - sa, q - 1 - ta
+            if (sf, tf) < (sa, ta):
+                sa, ta, applied = sf, tf, -1
+        if int(sign_pow[in_ax]):
+            entry_sign *= applied
+        if int(direction_sign_axis) == out_ax:
+            entry_sign *= applied * int(dir_sgn[in_ax]) * int(dir_sgn[out_ax])
+        s_out.append(sa)
+        t_out.append(ta)
+        groups.append(int(case_axis_group[case_id, out_ax]))
+        a_signs.append(a_sgn)
+    return s_out, t_out, groups, a_signs, entry_sign
 
 
 def _evaluate_arithmetic_orbit_entry(
@@ -518,95 +502,47 @@ def _evaluate_arithmetic_orbit_entry(
     q_order,
     dim,
 ):
-    source_axes, target_axes, groups, _, entry_sign = (
-        _canonicalize_arithmetic_entry_axes(
-            case_id,
-            source_mode_id,
-            target_point_id,
-            case_axis_perm=case_axis_perm,
-            case_axis_sign=case_axis_sign,
-            case_axis_group=case_axis_group,
-            axis_sign_power=axis_sign_power,
-            axis_direction_signs=axis_direction_signs,
-            direction_sign_axis=direction_sign_axis,
-            q_order=q_order,
-            dim=dim,
-        )
+    s_axes, t_axes, groups, _, entry_sign = _canonicalize_arithmetic_entry_axes(
+        case_id, source_mode_id, target_point_id,
+        case_axis_perm=case_axis_perm, case_axis_sign=case_axis_sign,
+        case_axis_group=case_axis_group, axis_sign_power=axis_sign_power,
+        axis_direction_signs=axis_direction_signs,
+        direction_sign_axis=direction_sign_axis, q_order=q_order, dim=dim,
     )
-
-    def compare_swap(iaxis, jaxis):
-        if groups[iaxis] != groups[jaxis]:
-            return
-        if (source_axes[jaxis], target_axes[jaxis]) < (
-            source_axes[iaxis],
-            target_axes[iaxis],
-        ):
-            source_axes[iaxis], source_axes[jaxis] = (
-                source_axes[jaxis],
-                source_axes[iaxis],
-            )
-            target_axes[iaxis], target_axes[jaxis] = (
-                target_axes[jaxis],
-                target_axes[iaxis],
-            )
-
-    if int(dim) == 2:
-        compare_swap(0, 1)
-    elif int(dim) == 3:
-        compare_swap(0, 1)
-        compare_swap(1, 2)
-        compare_swap(0, 1)
-        compare_swap(0, 2)
-    else:
+    if int(dim) not in (2, 3):
         raise NotImplementedError("scalar arithmetic ORBIT supports dim 2 or 3")
-
-    canonical_source = _encode_mode_axes(source_axes, q_order)
-    canonical_target = _encode_mode_axes(target_axes, q_order)
-    n_q_points = int(q_order) ** int(dim)
+    network = ((0, 1),) if int(dim) == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))
+    for i, j in network:
+        if groups[i] == groups[j] and (s_axes[j], t_axes[j]) < (s_axes[i], t_axes[i]):
+            s_axes[i], s_axes[j] = s_axes[j], s_axes[i]
+            t_axes[i], t_axes[j] = t_axes[j], t_axes[i]
+    n_q = int(q_order) ** int(dim)
     entry_id = (
-        int(case_orbit_ranks[case_id]) * n_q_points * n_q_points
-        + canonical_source * n_q_points
-        + canonical_target
+        int(case_orbit_ranks[case_id]) * n_q * n_q
+        + _encode_mode_axes(s_axes, q_order) * n_q
+        + _encode_mode_axes(t_axes, q_order)
     )
     return int(entry_id), int(entry_sign)
 
 
 def _rank_multiset(values: Sequence[int], alphabet_size: int) -> int:
     """Rank a sorted multiset of symbols in colex order over the alphabet."""
-    values = [int(value) for value in values]
-    alphabet_size = int(alphabet_size)
-    rank = 0
-    min_allowed = 0
-    nvalues = len(values)
-
-    for i, value in enumerate(values):
-        remaining = nvalues - i - 1
-        for candidate in range(min_allowed, value):
-            rank += math.comb(alphabet_size - candidate + remaining - 1, remaining)
-        min_allowed = value
-
-    return int(rank)
+    arr = np.asarray(values, dtype=np.int64)[None, :]
+    return int(_lex_multiset_rank(arr, int(alphabet_size))[0]) if arr.size else 0
 
 
 def _compact_arithmetic_case_value_count(case_axis_sign, case_axis_group, q_order):
-    case_axis_sign = np.asarray(case_axis_sign, dtype=np.int8)
-    case_axis_group = np.asarray(case_axis_group, dtype=np.int64)
-    pair_count = int(q_order) * int(q_order)
-    folded_pair_count = (pair_count + 1) // 2
-    value_count = 1
-
-    for group_id in range(int(np.max(case_axis_group)) + 1):
-        axes = np.flatnonzero(case_axis_group == group_id)
-        if len(axes) == 0:
-            continue
-        alphabet_size = (
-            folded_pair_count
-            if np.any(case_axis_sign[axes] == 0)
-            else pair_count
-        )
-        value_count *= math.comb(int(alphabet_size) + len(axes) - 1, len(axes))
-
-    return int(value_count)
+    signs = np.asarray(case_axis_sign, dtype=np.int8)
+    groups = np.asarray(case_axis_group, dtype=np.int64)
+    q2 = int(q_order) ** 2
+    folded = (q2 + 1) // 2
+    count = 1
+    for gid in range(int(np.max(groups)) + 1):
+        axes = np.flatnonzero(groups == gid)
+        if axes.size:
+            alpha = folded if np.any(signs[axes] == 0) else q2
+            count *= math.comb(alpha + int(axes.size) - 1, int(axes.size))
+    return int(count)
 
 
 def _evaluate_compact_arithmetic_orbit_entry(
@@ -625,77 +561,37 @@ def _evaluate_compact_arithmetic_orbit_entry(
     q_order,
     dim,
 ):
-    source_axes, target_axes, groups, axis_signs, entry_sign = (
-        _canonicalize_arithmetic_entry_axes(
-            case_id,
-            source_mode_id,
-            target_point_id,
-            case_axis_perm=case_axis_perm,
-            case_axis_sign=case_axis_sign,
-            case_axis_group=case_axis_group,
-            axis_sign_power=axis_sign_power,
-            axis_direction_signs=axis_direction_signs,
-            direction_sign_axis=direction_sign_axis,
-            q_order=q_order,
-            dim=dim,
-        )
+    dim_i = int(dim)
+    s_raw = np.asarray(_decode_mode_axes(source_mode_id, q_order, dim_i), dtype=np.int32).reshape(1, 1, dim_i)
+    t_raw = np.asarray(_decode_mode_axes(target_point_id, q_order, dim_i), dtype=np.int32).reshape(1, 1, dim_i)
+    ids, signs = evaluate_case_compact_arithmetic_entries(
+        int(case_id),
+        s_raw=s_raw,
+        t_raw=t_raw,
+        case_orbit_ranks=np.asarray(case_orbit_ranks),
+        case_value_offsets=np.asarray(case_value_offsets),
+        case_axis_perm=np.asarray(case_axis_perm),
+        case_axis_sign=np.asarray(case_axis_sign),
+        case_axis_group=np.asarray(case_axis_group),
+        axis_sign_power=np.zeros(dim_i, dtype=np.uint8) if axis_sign_power is None else np.asarray(axis_sign_power),
+        axis_direction_signs=np.zeros(dim_i, dtype=np.int8) if axis_direction_signs is None else np.asarray(axis_direction_signs),
+        direction_sign_axis=int(direction_sign_axis),
+        q_order=int(q_order),
+        dim=dim_i,
     )
-
-    pair_codes = [
-        int(source_axis) * int(q_order) + int(target_axis)
-        for source_axis, target_axis in zip(source_axes, target_axes, strict=True)
-    ]
-    pair_count = int(q_order) * int(q_order)
-    folded_pair_count = (pair_count + 1) // 2
-
-    group_ranks = []
-    group_value_counts = []
-    for group_id in range(max(groups) + 1):
-        axes = [axis for axis, group in enumerate(groups) if group == group_id]
-        if not axes:
-            group_ranks.append(0)
-            group_value_counts.append(1)
-            continue
-
-        alphabet_size = (
-            folded_pair_count
-            if any(axis_signs[axis] == 0 for axis in axes)
-            else pair_count
-        )
-        group_values = sorted(pair_codes[axis] for axis in axes)
-        group_ranks.append(_rank_multiset(group_values, alphabet_size))
-        group_value_counts.append(
-            math.comb(int(alphabet_size) + len(axes) - 1, len(axes))
-        )
-
-    compact_pair_rank = 0
-    for group_rank, group_value_count in zip(
-        group_ranks,
-        group_value_counts,
-        strict=True,
-    ):
-        compact_pair_rank = compact_pair_rank * int(group_value_count) + int(group_rank)
-
-    case_rank = int(case_orbit_ranks[case_id])
-    return int(case_value_offsets[case_rank]) + compact_pair_rank, int(entry_sign)
+    return int(ids[0, 0]), int(signs[0, 0])
 
 
 def _entry_has_odd_reconstruction_stabilizer(
-    case_id,
-    source_mode_id,
-    target_point_id,
-    reconstruction_maps,
+    case_id, source_mode_id, target_point_id, reconstruction_maps
 ):
-    tcm = np.asarray(reconstruction_maps["transform_case_map"])
-    tqm = np.asarray(reconstruction_maps["transform_qpoint_map"])
-    ts = np.asarray(reconstruction_maps["transform_signs"])
     return bool(
-        np.any(
-            (ts < 0)
-            & (tcm[:, int(case_id)] == int(case_id))
-            & (tqm[:, int(source_mode_id)] == int(source_mode_id))
-            & (tqm[:, int(target_point_id)] == int(target_point_id))
-        )
+        _odd_stabilizer_mask(
+            case_id,
+            np.array([int(source_mode_id)], dtype=np.int64),
+            np.array([int(target_point_id)], dtype=np.int64),
+            reconstruction_maps,
+        )[0]
     )
 
 
@@ -713,86 +609,96 @@ def build_arithmetic_case_metadata(
         case orbit count or the compact entry count overflows the index dtypes
         the generated kernel uses.
     """
+    dim = int(table.dim)
     if arithmetic_symmetry is None:
         axis_groups = None
-        axis_sign_power = np.zeros(int(table.dim), dtype=np.uint8)
-        axis_direction_signs = np.zeros(int(table.dim), dtype=np.int8)
+        axis_sign_power = np.zeros(dim, dtype=np.uint8)
+        axis_direction_signs = np.zeros(dim, dtype=np.int8)
         direction_sign_axis = -1
     else:
         axis_groups = arithmetic_symmetry["axis_groups"]
-        axis_sign_power = np.asarray(
-            arithmetic_symmetry["axis_sign_power"], dtype=np.uint8
-        )
-        axis_direction_signs = np.asarray(
-            arithmetic_symmetry["axis_direction_signs"], dtype=np.int8
-        )
+        axis_sign_power = np.asarray(arithmetic_symmetry["axis_sign_power"], dtype=np.uint8)
+        axis_direction_signs = np.asarray(arithmetic_symmetry["axis_direction_signs"], dtype=np.int8)
         direction_sign_axis = int(arithmetic_symmetry["direction_sign_axis"])
 
     case_vecs = np.asarray(table.interaction_case_vecs, dtype=np.int32)
-    canonical_case_ids = np.empty(table.n_cases, dtype=np.int32)
-    case_axis_perm = np.empty((table.n_cases, table.dim), dtype=np.uint8)
-    case_axis_sign = np.empty((table.n_cases, table.dim), dtype=np.int8)
-    case_axis_group = np.empty((table.n_cases, table.dim), dtype=np.uint8)
+    n_cases = int(table.n_cases)
+    case_axis_perm = np.empty((n_cases, dim), dtype=np.uint8)
+    case_axis_sign = np.empty((n_cases, dim), dtype=np.int8)
+    case_axis_group = np.empty((n_cases, dim), dtype=np.uint8)
+    canonical_vecs = np.empty((n_cases, dim), dtype=np.int64)
 
-    for case_id, case_vec in enumerate(case_vecs):
-        axis_perm, axis_sign, axis_group = _case_arithmetic_axis_descriptors(
-            case_vec,
-            axis_groups=axis_groups,
-            direction_signs=axis_direction_signs,
+    for cid, cvec in enumerate(case_vecs):
+        perm, sgn, grp = _case_arithmetic_axis_descriptors(
+            cvec, axis_groups=axis_groups, direction_signs=axis_direction_signs
         )
-        canonical_vec = _canonical_case_from_axis_descriptors(
-            case_vec,
-            axis_perm,
-            axis_sign,
-        )
-        canonical_case_ids[case_id] = int(
-            table.case_indices[table.case_encode(canonical_vec)]
-        )
-        case_axis_perm[case_id, :] = axis_perm
-        case_axis_sign[case_id, :] = axis_sign
-        case_axis_group[case_id, :] = axis_group
+        case_axis_perm[cid] = perm
+        case_axis_sign[cid] = sgn
+        case_axis_group[cid] = grp
+        canonical_vecs[cid] = np.where(sgn == 0, 0, cvec[perm] * sgn)
 
-    unique_canonical_case_ids = np.unique(canonical_case_ids)
-    if len(unique_canonical_case_ids) > np.iinfo(np.uint16).max:
+    canonical_case_ids = table.case_indices[_encode_case_vecs(table, canonical_vecs)].astype(np.int32)
+    unique_canon, case_orbit_ranks_i = np.unique(canonical_case_ids, return_inverse=True)
+    if len(unique_canon) > np.iinfo(np.uint16).max:
         return None
+    case_orbit_ranks = case_orbit_ranks_i.astype(np.uint16)
 
-    canonical_case_rank_by_id = {
-        int(case_id): rank for rank, case_id in enumerate(unique_canonical_case_ids)
-    }
-    case_orbit_ranks = np.empty(table.n_cases, dtype=np.uint16)
-    for case_id in range(table.n_cases):
-        case_orbit_ranks[case_id] = canonical_case_rank_by_id[
-            int(canonical_case_ids[case_id])
-        ]
-
-    case_value_counts = np.empty(len(unique_canonical_case_ids), dtype=np.int64)
-    for case_rank, canonical_case_id in enumerate(unique_canonical_case_ids):
-        case_value_counts[case_rank] = _compact_arithmetic_case_value_count(
-            case_axis_sign[canonical_case_id],
-            case_axis_group[canonical_case_id],
-            table.quad_order,
-        )
-
-    case_value_offsets_i64 = np.zeros(
-        len(unique_canonical_case_ids) + 1, dtype=np.int64
+    case_counts = np.array(
+        [
+            _compact_arithmetic_case_value_count(
+                case_axis_sign[cid], case_axis_group[cid], table.quad_order
+            )
+            for cid in unique_canon.tolist()
+        ],
+        dtype=np.int64,
     )
-    case_value_offsets_i64[1:] = np.cumsum(case_value_counts, dtype=np.int64)
-    if case_value_offsets_i64[-1] > np.iinfo(np.int32).max:
+    offsets_i64 = np.zeros(len(unique_canon) + 1, dtype=np.int64)
+    offsets_i64[1:] = np.cumsum(case_counts, dtype=np.int64)
+    if offsets_i64[-1] > np.iinfo(np.int32).max:
         return None
 
     return {
-        "canonical_case_ids": unique_canonical_case_ids.astype(np.int32),
+        "canonical_case_ids": unique_canon.astype(np.int32),
         "case_orbit_ranks": case_orbit_ranks,
         "case_axis_perm": case_axis_perm,
         "case_axis_sign": case_axis_sign,
         "case_axis_group": case_axis_group,
-        "case_value_offsets": case_value_offsets_i64.astype(np.int32),
-        "case_value_offsets_i64": case_value_offsets_i64,
+        "case_value_offsets": offsets_i64.astype(np.int32),
+        "case_value_offsets_i64": offsets_i64,
         "axis_sign_power": axis_sign_power,
         "axis_direction_signs": axis_direction_signs,
         "direction_sign_axis": int(direction_sign_axis),
-        "n_compact_entries": int(case_value_offsets_i64[-1]),
+        "n_compact_entries": int(offsets_i64[-1]),
     }
+
+
+def _grouped_case_entry_ids(
+    case_id: int,
+    q_order: int,
+    n_q: int,
+    n_pairs: int,
+    weights: np.ndarray,
+    groups: Sequence[tuple[list[int], int]],
+) -> np.ndarray:
+    """Compute flat full-table entry ids for one canonical case via 1D group sums."""
+    contribs = []
+    for axes, alpha in groups:
+        tup = _multisets(alpha, len(axes))
+        w = weights[axes]
+        contribs.append(((tup // q_order) @ w) * np.int64(n_q) + ((tup % q_order) @ w))
+    base = np.int64(case_id) * np.int64(n_pairs)
+    c0 = contribs[0] + base
+    if len(contribs) == 1:
+        return c0
+    if len(contribs) == 2:
+        return np.add.outer(c0, contribs[1]).ravel()
+    if len(contribs) == 3:
+        c01 = np.add.outer(c0, contribs[1])
+        return (c01[:, :, None] + contribs[2][None, None, :]).ravel()
+    out = c0
+    for c in contribs[1:]:
+        out = out[..., None] + c
+    return out.ravel()
 
 
 def enumerate_scalar_arithmetic_representatives(table, metadata) -> np.ndarray:
@@ -806,59 +712,47 @@ def enumerate_scalar_arithmetic_representatives(table, metadata) -> np.ndarray:
     lexicographic order.  Built case by case with array operations, so memory
     is the output and one case's temporaries.
     """
-    q_order = int(table.quad_order)
-    pair_count = q_order * q_order
-    folded_pair_count = (pair_count + 1) // 2
+    q = int(table.quad_order)
+    q2 = q * q
+    folded = (q2 + 1) // 2
     dim = int(table.dim)
-    weights = np.array([q_order ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
-    canonical_case_ids = np.asarray(metadata["canonical_case_ids"], dtype=np.int32)
-    case_axis_sign = np.asarray(metadata["case_axis_sign"], dtype=np.int8)
-    case_axis_group = np.asarray(metadata["case_axis_group"], dtype=np.uint8)
-    case_value_offsets = np.asarray(metadata["case_value_offsets_i64"], dtype=np.int64)
+    weights = np.array([q ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
+    canon_ids = np.asarray(metadata["canonical_case_ids"], dtype=np.int32)
+    case_sign = np.asarray(metadata["case_axis_sign"], dtype=np.int8)
+    case_grp = np.asarray(metadata["case_axis_group"], dtype=np.uint8)
+    offsets = np.asarray(metadata["case_value_offsets_i64"], dtype=np.int64)
 
     entry_ids = np.empty(int(metadata["n_compact_entries"]), dtype=np.int64)
-    for case_rank, case_id_raw in enumerate(canonical_case_ids.tolist()):
-        case_id = int(case_id_raw)
-        case_groups = case_axis_group[case_id]
-        case_signs = case_axis_sign[case_id]
-        group_axes = []
-        group_tuples = []
-        for group_id in range(int(np.max(case_groups)) + 1):
-            axes = np.flatnonzero(case_groups == group_id).astype(int).tolist()
-            alphabet_size = (
-                folded_pair_count if np.any(case_signs[axes] == 0) else pair_count
-            )
-            group_axes.append(axes)
-            group_tuples.append(_multisets(alphabet_size, len(axes)))
-
-        grids = np.meshgrid(
-            *[np.arange(len(tup)) for tup in group_tuples], indexing="ij"
+    for rank, cid_raw in enumerate(canon_ids.tolist()):
+        cid = int(cid_raw)
+        c_grp, c_sgn = case_grp[cid], case_sign[cid]
+        groups = []
+        for gid in range(int(np.max(c_grp)) + 1):
+            axes = np.flatnonzero(c_grp == gid).astype(int).tolist()
+            alpha = folded if np.any(c_sgn[axes] == 0) else q2
+            groups.append((axes, alpha))
+        start = int(offsets[rank])
+        vals = _grouped_case_entry_ids(
+            cid, q, int(table.n_q_points), int(table.n_pairs), weights, groups
         )
-        n_values = int(np.prod([len(tup) for tup in group_tuples]))
-        code = np.zeros((n_values, dim), dtype=np.int64)
-        for axes, tup, grid in zip(group_axes, group_tuples, grids, strict=True):
-            picked = tup[grid.ravel()]
-            for k, axis in enumerate(axes):
-                code[:, axis] = picked[:, k]
-
-        start = int(case_value_offsets[case_rank])
-        entry_ids[start:start + n_values] = (
-            np.int64(case_id) * np.int64(table.n_pairs)
-            + ((code // q_order) @ weights) * np.int64(table.n_q_points)
-            + (code % q_order) @ weights
-        )
-
+        entry_ids[start : start + vals.size] = vals
     return entry_ids
 
 
-def decode_mode_axes_all(n_q: int, q_order: int, dim: int) -> np.ndarray:
-    """Decode every mode id ``0..n_q-1`` into a ``(n_q, dim)`` int32 axis grid."""
+@lru_cache(maxsize=32)
+def _decode_mode_axes_cached(n_q: int, q_order: int, dim: int) -> np.ndarray:
     axes = np.empty((n_q, dim), dtype=np.int32)
     rem = np.arange(n_q, dtype=np.int64)
     for ax in range(dim - 1, -1, -1):
         axes[:, ax] = rem % q_order
         rem //= q_order
+    axes.setflags(write=False)
     return axes
+
+
+def decode_mode_axes_all(n_q: int, q_order: int, dim: int) -> np.ndarray:
+    """Decode every mode id ``0..n_q-1`` into a ``(n_q, dim)`` int32 axis grid."""
+    return _decode_mode_axes_cached(int(n_q), int(q_order), int(dim)).copy()
 
 
 def evaluate_case_compact_arithmetic_entries(
@@ -887,11 +781,9 @@ def evaluate_case_compact_arithmetic_entries(
     ``_evaluate_compact_arithmetic_orbit_entry`` element-for-element.
     """
     shape = (int(s_raw.shape[0]), int(t_raw.shape[1]))
-    perm = case_axis_perm[case_id]
-    sgn = case_axis_sign[case_id]
-    grp = case_axis_group[case_id]
+    perm, sgn, grp = case_axis_perm[case_id], case_axis_sign[case_id], case_axis_group[case_id]
     pair_count = q_order * q_order
-    folded_pair_count = (pair_count + 1) // 2
+    folded = (pair_count + 1) // 2
 
     pair_codes: list[np.ndarray] = []
     entry_sign = np.ones(shape, dtype=np.int8)
@@ -900,31 +792,21 @@ def evaluate_case_compact_arithmetic_entries(
         ax_sgn = int(sgn[out_ax])
         sa = np.broadcast_to(s_raw[:, :, in_ax], shape)
         ta = np.broadcast_to(t_raw[:, :, in_ax], shape)
-
         if ax_sgn < 0:
-            sa = (q_order - 1) - sa
-            ta = (q_order - 1) - ta
+            sa, ta = (q_order - 1) - sa, (q_order - 1) - ta
             applied: np.int8 | np.ndarray = np.int8(-1)
         elif ax_sgn == 0:
-            sf = (q_order - 1) - sa
-            tf = (q_order - 1) - ta
+            sf, tf = (q_order - 1) - sa, (q_order - 1) - ta
             flip = (sf < sa) | ((sf == sa) & (tf < ta))
-            sa = np.where(flip, sf, sa)
-            ta = np.where(flip, tf, ta)
+            sa, ta = np.where(flip, sf, sa), np.where(flip, tf, ta)
             applied = np.where(flip, np.int8(-1), np.int8(1))
         else:
             applied = np.int8(1)
-
         if int(axis_sign_power[in_ax]):
             entry_sign = (entry_sign * applied).astype(np.int8, copy=False)
         if direction_sign_axis == out_ax:
-            factor = int(axis_direction_signs[in_ax]) * int(
-                axis_direction_signs[out_ax]
-            )
-            entry_sign = (entry_sign * applied * np.int8(factor)).astype(
-                np.int8, copy=False
-            )
-
+            factor = int(axis_direction_signs[in_ax]) * int(axis_direction_signs[out_ax])
+            entry_sign = (entry_sign * applied * np.int8(factor)).astype(np.int8, copy=False)
         pair_codes.append((sa * q_order + ta).astype(np.int64))
 
     compact_rank = np.zeros(shape, dtype=np.int64)
@@ -932,27 +814,17 @@ def evaluate_case_compact_arithmetic_entries(
         g_axes = [ax for ax in range(dim) if int(grp[ax]) == g_id]
         if not g_axes:
             continue
-        alpha = (
-            folded_pair_count
-            if any(int(sgn[ax]) == 0 for ax in g_axes)
-            else pair_count
-        )
+        alpha = folded if any(int(sgn[ax]) == 0 for ax in g_axes) else pair_count
         k = len(g_axes)
         if k == 1:
-            g_cnt = alpha
-            g_rank = pair_codes[g_axes[0]]
+            g_cnt, g_rank = alpha, pair_codes[g_axes[0]]
         elif k == 2:
             p0, p1 = pair_codes[g_axes[0]], pair_codes[g_axes[1]]
-            lo = np.minimum(p0, p1)
-            hi = np.maximum(p0, p1)
+            lo, hi = np.minimum(p0, p1), np.maximum(p0, p1)
             g_cnt = (alpha * (alpha + 1)) // 2
             g_rank = g_cnt - ((alpha - lo) * (alpha - lo + 1)) // 2 + (hi - lo)
         elif k == 3:
-            p0, p1, p2 = (
-                pair_codes[g_axes[0]],
-                pair_codes[g_axes[1]],
-                pair_codes[g_axes[2]],
-            )
+            p0, p1, p2 = pair_codes[g_axes[0]], pair_codes[g_axes[1]], pair_codes[g_axes[2]]
             lo = np.minimum(np.minimum(p0, p1), p2)
             hi = np.maximum(np.maximum(p0, p1), p2)
             mid = p0 + p1 + p2 - lo - hi
@@ -968,11 +840,10 @@ def evaluate_case_compact_arithmetic_entries(
             raise NotImplementedError("arithmetic ORBIT supports dim 2 or 3")
         compact_rank = compact_rank * g_cnt + g_rank
 
-    entry_ids = int(case_value_offsets[int(case_orbit_ranks[case_id])]) + compact_rank
-    return entry_ids, entry_sign
+    return int(case_value_offsets[int(case_orbit_ranks[case_id])]) + compact_rank, entry_sign
 
 
-# }}} Arithmetic ORBIT addressing
+# }}}
 
 
 # {{{ Arithmetic ORBIT table reconstruction
@@ -982,7 +853,6 @@ _ARITHMETIC_RECONSTRUCTION_KINDS = {
     "scalar-arithmetic-orbit",
     "signed-arithmetic-orbit",
 }
-
 
 #: Table entries a List 1 payload visits at once while it lays out, packs and
 #: unpacks a symmetry-reduced table: a window of whole source-mode rows of
@@ -996,71 +866,44 @@ def _window_rows(n_q: int, window: int) -> int:
 
 
 def _distinct_count(ids: np.ndarray, *, chunk: int = ORBIT_BLOCK_WINDOW_ENTRIES) -> int:
-    """``len(np.unique(ids))``, holding at most one sorted copy of *ids*.
-
-    Strictly ascending ids are counted without a copy; otherwise one sorted
-    copy is compared with itself shifted by one, *chunk* entries at a time.
-    """
+    """``len(np.unique(ids))``, holding at most one sorted copy of *ids*."""
     ids = np.asarray(ids).ravel()
     n = int(ids.size)
     if n <= 1:
         return n
     step = max(1, int(chunk))
     bounds = [(start, min(n, start + step)) for start in range(1, n, step)]
-    if all(np.all(ids[a:b] > ids[a - 1:b - 1]) for a, b in bounds):
+    if all(np.all(ids[a:b] > ids[a - 1 : b - 1]) for a, b in bounds):
         return n
     ordered = np.sort(ids)
     return 1 + sum(
-        int(np.count_nonzero(ordered[a:b] != ordered[a - 1:b - 1]))
-        for a, b in bounds
+        int(np.count_nonzero(ordered[a:b] != ordered[a - 1 : b - 1])) for a, b in bounds
     )
 
 
 def _representative_reader(table, table_entry_ids, table_entry_scales):
-    """``read(case_id, s0, s1) -> (rep, sign)`` over source rows ``s0:s1`` of a case.
-
-    The representative and sign of every entry ``(case_id, s, t)`` with
-    ``s0 <= s < s1``, flattened row-major: by the closed-form fold of the
-    table's orbit structure when it has one, otherwise from the generic
-    canonicalization's maps, or from caller-given per-entry arrays (the
-    position of each entry's representative among the generic
-    representatives, and its scale).
-    """
-    n_pairs = int(table.n_pairs)
-    n_q = int(table.n_q_points)
+    """``read(case_id, s0, s1) -> (rep, sign)`` over source rows ``s0:s1`` of a case."""
+    n_pairs, n_q = int(table.n_pairs), int(table.n_q_points)
     if table_entry_ids is not None:
-        representative_entry_ids = np.asarray(
-            table._get_orbit_canonical_info()["entry_ids"], dtype=np.int64
-        )
+        rep_ids = np.asarray(table._get_orbit_canonical_info()["entry_ids"], dtype=np.int64)
         positions = np.asarray(table_entry_ids, dtype=np.int32)
-        expected_scales = np.real(np.asarray(table_entry_scales)).astype(np.int8)
+        scales = np.real(np.asarray(table_entry_scales)).astype(np.int8)
+        return lambda cid, s0, s1: (
+            rep_ids[positions[cid * n_pairs + s0 * n_q : cid * n_pairs + s1 * n_q]],
+            scales[cid * n_pairs + s0 * n_q : cid * n_pairs + s1 * n_q],
+        )
 
-        def read_given(case_id: int, s0: int, s1: int):
-            lo = case_id * n_pairs + s0 * n_q
-            hi = case_id * n_pairs + s1 * n_q
-            return representative_entry_ids[positions[lo:hi]], expected_scales[lo:hi]
-
-        return read_given
-
-    structure = (
-        table._get_orbit_structure() if hasattr(table, "_get_orbit_structure") else None
-    )
+    structure = table._get_orbit_structure() if hasattr(table, "_get_orbit_structure") else None
     if structure is not None:
-        def read_folded(case_id: int, s0: int, s1: int):
-            return _fold_case_rows(structure, case_id, s0, s1)
+        return lambda cid, s0, s1: _fold_case_rows(structure, cid, s0, s1)
 
-        return read_folded
-
-    orbit_info = table._get_orbit_canonical_info()
-    canonical_entry_ids = np.asarray(orbit_info["canonical_entry_ids"], dtype=np.int64)
-    canonical_signs = np.real(np.asarray(orbit_info["canonical_scales"])).astype(np.int8)
-
-    def read_generic(case_id: int, s0: int, s1: int):
-        lo = case_id * n_pairs + s0 * n_q
-        hi = case_id * n_pairs + s1 * n_q
-        return canonical_entry_ids[lo:hi], canonical_signs[lo:hi]
-
-    return read_generic
+    info = table._get_orbit_canonical_info()
+    c_ids = np.asarray(info["canonical_entry_ids"], dtype=np.int64)
+    c_sgn = np.real(np.asarray(info["canonical_scales"])).astype(np.int8)
+    return lambda cid, s0, s1: (
+        c_ids[cid * n_pairs + s0 * n_q : cid * n_pairs + s1 * n_q],
+        c_sgn[cid * n_pairs + s0 * n_q : cid * n_pairs + s1 * n_q],
+    )
 
 
 def _odd_stabilizer_mask(case_id, source_ids, target_ids, reconstruction_maps):
@@ -1079,150 +922,37 @@ def _odd_stabilizer_mask(case_id, source_ids, target_ids, reconstruction_maps):
     )
 
 
-def _build_arithmetic_orbit_reconstruction(
-    table,
-    table_entry_ids=None,
-    table_entry_scales=None,
+def _pack_arithmetic_reconstruction_dict(
     *,
-    window: int = ORBIT_BLOCK_WINDOW_ENTRIES,
-):
-    """The compact arithmetic layout of a symmetry-reduced *table*, or ``None``.
+    kind: str,
+    meta: dict[str, Any],
+    layout_entry_ids: np.ndarray,
+    layout_entry_scales: np.ndarray,
+    n_pairs: int,
+    representative_entry_count: int,
+    sign_convention_conflict_count: int,
+) -> dict[str, Any]:
+    """Assemble the standardized arithmetic ORBIT reconstruction payload dict."""
+    case_orbit_ranks = np.asarray(meta["case_orbit_ranks"], dtype=np.uint16)
+    case_axis_perm = np.asarray(meta["case_axis_perm"], dtype=np.uint8)
+    case_axis_sign = np.asarray(meta["case_axis_sign"], dtype=np.int8)
+    case_axis_group = np.asarray(meta["case_axis_group"], dtype=np.uint8)
+    axis_sign_power = np.asarray(meta["axis_sign_power"], dtype=np.uint8)
+    case_value_offsets = np.asarray(meta["case_value_offsets"], dtype=np.int32)
+    axis_direction_signs = np.asarray(meta["axis_direction_signs"], dtype=np.int8)
+    direction_sign_axis = int(meta["direction_sign_axis"])
 
-    Row ``r`` of the layout stores, with its sign, the representative of the
-    first entry (smallest case, then smallest pair) whose compact arithmetic
-    address is ``r``; every other entry with that address must have the same
-    representative, and the same sign unless an odd-character transform fixes
-    it.  The entries are visited a window of source rows of one case at a
-    time, cases and windows ascending, and their representatives and signs
-    come from the table's closed-form orbit structure, so no array over the
-    whole table is formed; the generic canonicalization serves a table
-    without one.  *table_entry_ids* and *table_entry_scales*, when given, are
-    per-entry arrays (positions among the generic representatives, and
-    scales) read instead.
-
-    :returns: ``None`` when the table's symmetry has no compact arithmetic
-        form; otherwise the layout and its per-case descriptors.
-    :raises RuntimeError: if the layout is inconsistent with the
-        representatives or their signs.
-    """
-    if not hasattr(table, "_get_orbit_reconstruction_maps"):
-        return None
-    if not bool(getattr(table, "table_data_is_symmetry_reduced", False)):
-        return None
-    if table.dim not in (2, 3):
-        return None
-
-    reconstruction_maps = table._get_orbit_reconstruction_maps()
-    arithmetic_symmetry = _kernel_axis_preserving_arithmetic_symmetry(
-        table,
-        reconstruction_maps,
-    )
-    if arithmetic_symmetry is None:
-        return None
-
-    if table.n_q_points > np.iinfo(np.uint16).max:
-        return None
-
-    meta = build_arithmetic_case_metadata(table, arithmetic_symmetry)
-    if meta is None:
-        return None
-
-    case_orbit_ranks = meta["case_orbit_ranks"]
-    case_axis_perm = meta["case_axis_perm"]
-    case_axis_sign = meta["case_axis_sign"]
-    case_axis_group = meta["case_axis_group"]
-    case_value_offsets = meta["case_value_offsets"]
-    axis_sign_power = meta["axis_sign_power"]
-    axis_direction_signs = meta["axis_direction_signs"]
-    direction_sign_axis = meta["direction_sign_axis"]
-    unique_canonical_case_ids = meta["canonical_case_ids"]
-    n_compact_entries = meta["n_compact_entries"]
-    layout_entry_ids = np.full(n_compact_entries, -1, dtype=np.int64)
-    layout_entry_scales = np.ones(n_compact_entries, dtype=np.int8)
-    sign_convention_conflict_count = 0
-    read = _representative_reader(table, table_entry_ids, table_entry_scales)
-    if table_entry_ids is None and hasattr(table, "_get_invariant_entry_ids"):
-        representative_entry_count = len(table._get_invariant_entry_ids())
-    else:
-        representative_entry_count = len(table._get_orbit_canonical_info()["entry_ids"])
-
-    q_order = int(table.quad_order)
-    dim = int(table.dim)
-    n_q = int(table.n_q_points)
-    axes_raw = decode_mode_axes_all(n_q, q_order, dim)
-    t_raw = axes_raw[None, :, :]
-    rows_per_window = _window_rows(n_q, window)
-
-    for case_id in range(int(table.n_cases)):
-        for s0 in range(0, n_q, rows_per_window):
-            s1 = min(n_q, s0 + rows_per_window)
-            rows_2d, signs_2d = evaluate_case_compact_arithmetic_entries(
-                case_id,
-                s_raw=axes_raw[s0:s1, None, :],
-                t_raw=t_raw,
-                case_orbit_ranks=case_orbit_ranks,
-                case_value_offsets=case_value_offsets,
-                case_axis_perm=case_axis_perm,
-                case_axis_sign=case_axis_sign,
-                case_axis_group=case_axis_group,
-                axis_sign_power=axis_sign_power,
-                axis_direction_signs=axis_direction_signs,
-                direction_sign_axis=int(direction_sign_axis),
-                q_order=q_order,
-                dim=dim,
-            )
-            rows = rows_2d.ravel()
-            rep_ids, rep_signs = read(case_id, s0, s1)
-            lscales = (rep_signs * signs_2d.ravel()).astype(np.int8, copy=False)
-
-            # A row takes its first writer: the smallest case, then the
-            # smallest pair.  Cases and windows go in ascending order, so a
-            # row first met in this window takes this window's smallest pair.
-            if np.any(layout_entry_ids[rows] < 0):
-                uniq_rows, first_idx = np.unique(rows, return_index=True)
-                new_mask = layout_entry_ids[uniq_rows] < 0
-                new_rows = uniq_rows[new_mask]
-                new_first = first_idx[new_mask]
-                layout_entry_ids[new_rows] = rep_ids[new_first]
-                layout_entry_scales[new_rows] = lscales[new_first]
-
-            if np.any(layout_entry_ids[rows] != rep_ids):
-                raise RuntimeError("arithmetic ORBIT row layout is inconsistent")
-
-            mismatch = np.flatnonzero(layout_entry_scales[rows] != lscales)
-            if mismatch.size > 0:
-                pair_ids = mismatch + s0 * n_q
-                odd = _odd_stabilizer_mask(
-                    case_id, pair_ids // n_q, pair_ids % n_q, reconstruction_maps
-                )
-                if not np.all(odd):
-                    raise RuntimeError(
-                        "arithmetic ORBIT row sign layout is inconsistent"
-                    )
-                sign_convention_conflict_count += int(mismatch.size)
-
-    metadata_arrays = (
-        case_orbit_ranks,
-        case_axis_perm,
-        case_axis_sign,
-        case_axis_group,
-        axis_sign_power,
-        case_value_offsets,
+    meta_arrays = (
+        case_orbit_ranks, case_axis_perm, case_axis_sign,
+        case_axis_group, axis_sign_power, case_value_offsets,
     )
     if direction_sign_axis >= 0:
-        metadata_arrays += (axis_direction_signs,)
-    kind = (
-        "signed-arithmetic-orbit"
-        if np.any(axis_sign_power) or direction_sign_axis >= 0
-        else "scalar-arithmetic-orbit"
-    )
-    unused_layout_entry_count = int(np.count_nonzero(layout_entry_ids < 0))
-    used_layout_entry_ids = (
-        layout_entry_ids[layout_entry_ids >= 0]
-        if unused_layout_entry_count
-        else layout_entry_ids
-    )
-    distinct_layout_entry_count = _distinct_count(used_layout_entry_ids)
+        meta_arrays += (axis_direction_signs,)
+
+    n_case_orbits = int(case_value_offsets.size - 1)
+    unused = int(np.count_nonzero(layout_entry_ids < 0))
+    used_ids = layout_entry_ids[layout_entry_ids >= 0] if unused else layout_entry_ids
+    distinct = _distinct_count(used_ids)
 
     return {
         "kind": kind,
@@ -1233,99 +963,147 @@ def _build_arithmetic_orbit_reconstruction(
         "case_value_offsets": case_value_offsets,
         "axis_sign_power": axis_sign_power,
         "axis_direction_signs": axis_direction_signs,
-        "direction_sign_axis": int(direction_sign_axis),
+        "direction_sign_axis": direction_sign_axis,
         "layout_entry_ids": layout_entry_ids,
         "layout_entry_scales": layout_entry_scales,
-        "n_case_orbits": len(unique_canonical_case_ids),
-        "metadata_bytes": int(sum(arr.nbytes for arr in metadata_arrays)),
-        "dense_arithmetic_layout_entry_count": int(
-            len(unique_canonical_case_ids) * table.n_pairs
-        ),
-        "compact_value_entry_count": int(n_compact_entries),
+        "n_case_orbits": n_case_orbits,
+        "metadata_bytes": int(sum(arr.nbytes for arr in meta_arrays)),
+        "dense_arithmetic_layout_entry_count": int(n_case_orbits * n_pairs),
+        "compact_value_entry_count": len(layout_entry_ids),
         "representative_entry_count": int(representative_entry_count),
-        "distinct_layout_entry_count": distinct_layout_entry_count,
-        "duplicate_layout_entry_count": int(
-            len(used_layout_entry_ids) - distinct_layout_entry_count
-        ),
-        "unused_layout_entry_count": unused_layout_entry_count,
+        "distinct_layout_entry_count": distinct,
+        "duplicate_layout_entry_count": int(len(used_ids) - distinct),
+        "unused_layout_entry_count": unused,
         "sign_convention_conflict_count": int(sign_convention_conflict_count),
     }
+
+
+def _build_arithmetic_orbit_reconstruction(
+    table,
+    table_entry_ids=None,
+    table_entry_scales=None,
+    *,
+    window: int = ORBIT_BLOCK_WINDOW_ENTRIES,
+):
+    """The compact arithmetic layout of a symmetry-reduced *table*, or ``None``."""
+    if (
+        not hasattr(table, "_get_orbit_reconstruction_maps")
+        or not bool(getattr(table, "table_data_is_symmetry_reduced", False))
+        or table.dim not in (2, 3)
+        or table.n_q_points > np.iinfo(np.uint16).max
+    ):
+        return None
+    rmaps = table._get_orbit_reconstruction_maps()
+    sym = _kernel_axis_preserving_arithmetic_symmetry(table, rmaps)
+    if sym is None:
+        return None
+    meta = build_arithmetic_case_metadata(table, sym)
+    if meta is None:
+        return None
+
+    n_compact = meta["n_compact_entries"]
+    layout_ids = np.full(n_compact, -1, dtype=np.int64)
+    layout_scales = np.ones(n_compact, dtype=np.int8)
+    conflicts = 0
+    read = _representative_reader(table, table_entry_ids, table_entry_scales)
+    rep_count = (
+        len(table._get_invariant_entry_ids())
+        if table_entry_ids is None and hasattr(table, "_get_invariant_entry_ids")
+        else len(table._get_orbit_canonical_info()["entry_ids"])
+    )
+
+    q, dim, n_q = int(table.quad_order), int(table.dim), int(table.n_q_points)
+    axes_raw = _decode_mode_axes_cached(n_q, q, dim)
+    t_raw = axes_raw[None, :, :]
+    step = _window_rows(n_q, window)
+
+    for cid in range(int(table.n_cases)):
+        for s0 in range(0, n_q, step):
+            s1 = min(n_q, s0 + step)
+            rows_2d, signs_2d = evaluate_case_compact_arithmetic_entries(
+                cid,
+                s_raw=axes_raw[s0:s1, None, :],
+                t_raw=t_raw,
+                case_orbit_ranks=meta["case_orbit_ranks"],
+                case_value_offsets=meta["case_value_offsets"],
+                case_axis_perm=meta["case_axis_perm"],
+                case_axis_sign=meta["case_axis_sign"],
+                case_axis_group=meta["case_axis_group"],
+                axis_sign_power=meta["axis_sign_power"],
+                axis_direction_signs=meta["axis_direction_signs"],
+                direction_sign_axis=int(meta["direction_sign_axis"]),
+                q_order=q,
+                dim=dim,
+            )
+            rows = rows_2d.ravel()
+            rep_ids, rep_signs = read(cid, s0, s1)
+            lscales = (rep_signs * signs_2d.ravel()).astype(np.int8, copy=False)
+
+            if np.any(layout_ids[rows] < 0):
+                uniq_r, first_idx = np.unique(rows, return_index=True)
+                new_m = layout_ids[uniq_r] < 0
+                layout_ids[uniq_r[new_m]] = rep_ids[first_idx[new_m]]
+                layout_scales[uniq_r[new_m]] = lscales[first_idx[new_m]]
+
+            if np.any(layout_ids[rows] != rep_ids):
+                raise RuntimeError("arithmetic ORBIT row layout is inconsistent")
+
+            mismatch = np.flatnonzero(layout_scales[rows] != lscales)
+            if mismatch.size > 0:
+                pair_ids = mismatch + s0 * n_q
+                if not np.all(_odd_stabilizer_mask(cid, pair_ids // n_q, pair_ids % n_q, rmaps)):
+                    raise RuntimeError("arithmetic ORBIT row sign layout is inconsistent")
+                conflicts += int(mismatch.size)
+
+    kind = (
+        "signed-arithmetic-orbit"
+        if np.any(meta["axis_sign_power"]) or int(meta["direction_sign_axis"]) >= 0
+        else "scalar-arithmetic-orbit"
+    )
+    return _pack_arithmetic_reconstruction_dict(
+        kind=kind,
+        meta=meta,
+        layout_entry_ids=layout_ids,
+        layout_entry_scales=layout_scales,
+        n_pairs=int(table.n_pairs),
+        representative_entry_count=rep_count,
+        sign_convention_conflict_count=conflicts,
+    )
 
 
 _build_scalar_arithmetic_orbit_reconstruction = _build_arithmetic_orbit_reconstruction
 
 
 def _build_fast_scalar_arithmetic_orbit_reconstruction(table):
-    """The compact layout of a scalar-symmetric reduced *table*, or ``None``.
-
-    The layout is the table's own compact representative ids with unit
-    signs; only the ids and the per-case descriptors are read, not the
-    per-entry index arrays that come with them elsewhere.
-    """
+    """The compact layout of a scalar-symmetric reduced *table*, or ``None``."""
     if not bool(getattr(table, "table_data_is_symmetry_reduced", False)):
         return None
     if hasattr(table, "_get_scalar_arithmetic_entry_ids"):
         scalar = table._get_scalar_arithmetic_entry_ids()
         if scalar is None:
             return None
-        entry_ids, metadata = scalar
+        entry_ids, meta = scalar
     elif hasattr(table, "_get_scalar_arithmetic_invariant_entry_info"):
-        invariant_info = table._get_scalar_arithmetic_invariant_entry_info()
-        if invariant_info is None:
+        info = table._get_scalar_arithmetic_invariant_entry_info()
+        if info is None or info.get("arithmetic_metadata") is None:
             return None
-        metadata = invariant_info.get("arithmetic_metadata")
-        if metadata is None:
-            return None
-        entry_ids = invariant_info["entry_ids"]
+        entry_ids, meta = info["entry_ids"], info["arithmetic_metadata"]
     else:
         return None
 
-    layout_entry_ids = np.asarray(entry_ids, dtype=np.int64)
-    layout_entry_scales = np.ones(len(layout_entry_ids), dtype=np.int8)
-    axis_direction_signs = np.asarray(
-        metadata["axis_direction_signs"], dtype=np.int8
+    layout_ids = np.asarray(entry_ids, dtype=np.int64)
+    return _pack_arithmetic_reconstruction_dict(
+        kind="scalar-arithmetic-orbit",
+        meta=meta,
+        layout_entry_ids=layout_ids,
+        layout_entry_scales=np.ones(len(layout_ids), dtype=np.int8),
+        n_pairs=int(table.n_pairs),
+        representative_entry_count=len(layout_ids),
+        sign_convention_conflict_count=0,
     )
-    direction_sign_axis = int(metadata["direction_sign_axis"])
 
-    metadata_arrays = (
-        np.asarray(metadata["case_orbit_ranks"], dtype=np.uint16),
-        np.asarray(metadata["case_axis_perm"], dtype=np.uint8),
-        np.asarray(metadata["case_axis_sign"], dtype=np.int8),
-        np.asarray(metadata["case_axis_group"], dtype=np.uint8),
-        np.asarray(metadata["axis_sign_power"], dtype=np.uint8),
-        np.asarray(metadata["case_value_offsets"], dtype=np.int32),
-    )
-    if direction_sign_axis >= 0:
-        metadata_arrays += (axis_direction_signs,)
 
-    n_case_orbits = int(metadata_arrays[5].size - 1)
-    distinct_layout_entry_count = _distinct_count(layout_entry_ids)
-    return {
-        "kind": "scalar-arithmetic-orbit",
-        "case_orbit_ranks": metadata_arrays[0],
-        "case_axis_perm": metadata_arrays[1],
-        "case_axis_sign": metadata_arrays[2],
-        "case_axis_group": metadata_arrays[3],
-        "case_value_offsets": metadata_arrays[5],
-        "axis_sign_power": metadata_arrays[4],
-        "axis_direction_signs": axis_direction_signs,
-        "direction_sign_axis": direction_sign_axis,
-        "layout_entry_ids": layout_entry_ids,
-        "layout_entry_scales": layout_entry_scales,
-        "n_case_orbits": n_case_orbits,
-        "metadata_bytes": int(sum(arr.nbytes for arr in metadata_arrays)),
-        "dense_arithmetic_layout_entry_count": int(
-            n_case_orbits * table.n_pairs
-        ),
-        "compact_value_entry_count": len(layout_entry_ids),
-        "representative_entry_count": len(layout_entry_ids),
-        "distinct_layout_entry_count": distinct_layout_entry_count,
-        "duplicate_layout_entry_count": int(
-            len(layout_entry_ids) - distinct_layout_entry_count
-        ),
-        "unused_layout_entry_count": 0,
-        "sign_convention_conflict_count": 0,
-    }
+# }}}
 
 
 # {{{ Signed arithmetic orbits
@@ -1408,75 +1186,95 @@ class OrbitStructure:
         return self.n_q_points**2
 
 
-def _transform_maps_are_closed(
-    mode_maps: np.ndarray, case_maps: np.ndarray
-) -> bool:
-    """Whether the transforms are closed under composition as maps.
+def _signed_perm_composition_indices(
+    signs: np.ndarray, perms: np.ndarray
+) -> np.ndarray:
+    """Return ``(n_g, n_g)`` table of composition indices ``k`` for ``g o h``, or ``-1``."""
+    n_g, dim = signs.shape
+    p_weights = np.array([dim ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
+    s_weights = np.array([1 << (dim - 1 - i) for i in range(dim)], dtype=np.int64)
+    p_stride = dim**dim
 
-    The same test as the generic canonicalization, which decides there
-    whether the representatives are the fixed points of canonical cases.
-    """
-    signatures = {
-        (
-            np.asarray(m, dtype=np.int32).tobytes(),
-            np.asarray(c, dtype=np.int32).tobytes(),
-        )
-        for m, c in zip(mode_maps, case_maps, strict=True)
-    }
-    return all(
-        (
-            np.asarray(m1, dtype=np.int32)[m2].tobytes(),
-            np.asarray(c1, dtype=np.int32)[c2].tobytes(),
-        )
-        in signatures
-        for m1, c1 in zip(mode_maps, case_maps, strict=True)
-        for m2, c2 in zip(mode_maps, case_maps, strict=True)
+    def _encode(s: np.ndarray, p: np.ndarray) -> np.ndarray:
+        return (((s < 0).astype(np.int64) @ s_weights) * p_stride) + (p.astype(np.int64) @ p_weights)
+
+    code_to_idx = np.full((1 << dim) * p_stride, -1, dtype=np.int32)
+    code_to_idx[_encode(signs, perms)] = np.arange(n_g, dtype=np.int32)
+
+    inv_perms = np.argsort(perms, axis=1)
+    comp_p = np.take_along_axis(
+        np.broadcast_to(perms[None, :, :], (n_g, n_g, dim)),
+        perms[:, None, :],
+        axis=2,
     )
+    comp_s = (
+        np.take_along_axis(
+            np.broadcast_to(signs[:, None, :], (n_g, n_g, dim)),
+            inv_perms[None, :, :],
+            axis=2,
+        )
+        * signs[None, :, :]
+    )
+    return code_to_idx[_encode(comp_s, comp_p)]
+
+
+def _transform_maps_are_closed(
+    mode_maps: np.ndarray,
+    case_maps: np.ndarray,
+    *,
+    signatures: Sequence[tuple[tuple[int, ...], tuple[int, ...]]] | None = None,
+) -> bool:
+    """Whether the transforms are closed under composition as maps."""
+    if signatures is not None:
+        n_g = len(signatures)
+        if n_g == 0:
+            return True
+        dim = len(signatures[0][0])
+        signs = np.array([s[0] for s in signatures], dtype=np.int8).reshape(n_g, dim)
+        perms = np.array([s[1] for s in signatures], dtype=np.int8).reshape(n_g, dim)
+        if np.all(_signed_perm_composition_indices(signs, perms) >= 0):
+            return True
+
+    m_arr = np.ascontiguousarray(mode_maps, dtype=np.int32)
+    c_arr = np.ascontiguousarray(case_maps, dtype=np.int32)
+    sigs = {(m_arr[i].tobytes(), c_arr[i].tobytes()) for i in range(len(m_arr))}
+    for i in range(len(m_arr)):
+        mi, ci = m_arr[i], c_arr[i]
+        for j in range(len(m_arr)):
+            if (mi[m_arr[j]].tobytes(), ci[c_arr[j]].tobytes()) not in sigs:
+                return False
+    return True
 
 
 def _product_group_axes(
     signs: np.ndarray, perms: np.ndarray, characters: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """The fixed axes and odd axes of a product-type group, else ``None``.
-
-    The group must be every reflection combined with every permutation that
-    fixes the axes ``F`` all its elements fix, and its character the product
-    of the reflections of a set ``O`` within ``F``.
-    """
+    """The fixed axes and odd axes of a product-type group, else ``None``."""
     n_g, dim = signs.shape
     fixed = np.all(perms == np.arange(dim)[None, :], axis=0)
     free = [ax for ax in range(dim) if not fixed[ax]]
-    expected = set()
-    for sign_tuple in product((-1, 1), repeat=dim):
-        for perm_free in permutations(free):
-            perm = list(range(dim))
-            for ax, img in zip(free, perm_free, strict=True):
-                perm[ax] = img
-            expected.add((sign_tuple, tuple(perm)))
-    actual = {
-        (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g]))
-        for g in range(n_g)
-    }
-    if actual != expected or len(actual) != n_g:
+    expected_size = (1 << dim) * math.factorial(len(free))
+    if n_g != expected_size:
         return None
-
-    identity_perm = tuple(range(dim))
     char_of = {
-        (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g])): int(
-            characters[g]
-        )
+        (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g])): int(characters[g])
         for g in range(n_g)
     }
-    odd = np.zeros(dim, dtype=bool)
-    for ax in range(dim):
-        flip = tuple(-1 if b == ax else 1 for b in range(dim))
-        odd[ax] = char_of[(flip, identity_perm)] < 0
+    if len(char_of) != n_g:
+        return None
+    id_perm = tuple(range(dim))
+    odd = np.array(
+        [char_of.get((tuple(-1 if b == ax else 1 for b in range(dim)), id_perm), 0) < 0 for ax in range(dim)],
+        dtype=bool,
+    )
     if np.any(odd & ~fixed):
         return None
-    for g in range(n_g):
-        expected_char = int(np.prod(np.where(odd, signs[g], 1)))
-        if expected_char != int(characters[g]):
+    for ax in range(dim):
+        if (tuple(-1 if b == ax else 1 for b in range(dim)), id_perm) not in char_of:
             return None
+    expected_chars = np.prod(np.where(odd[None, :], signs, 1), axis=1)
+    if not np.array_equal(expected_chars, characters):
+        return None
     return fixed, odd
 
 
@@ -1512,68 +1310,57 @@ def build_orbit_structure(table: Any) -> OrbitStructure | None:
     signs = np.array([sig[0] for sig in signatures], dtype=np.int8).reshape(n_g, dim)
     perms = np.array([sig[1] for sig in signatures], dtype=np.int8).reshape(n_g, dim)
 
-    # The maps must be the ones the signatures induce, or no digit formula
-    # reproduces them.
-    axes = decode_mode_axes_all(table.n_q_points, q, dim)
+    axes = _decode_mode_axes_cached(table.n_q_points, q, dim)
+    axes_flip = (q - 1) - axes
     weights = np.array([q ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
     case_vecs = np.asarray(table.interaction_case_vecs, dtype=np.int64)
+    enc = table.case_encode
+    enc_base = getattr(enc, "_base", None)
+    enc_shift = getattr(enc, "_shift", None)
+    enc_weights = (
+        np.array([enc_base ** (dim - 1 - i) for i in range(dim)], dtype=np.int64)
+        if enc_base is not None and enc_shift is not None
+        else None
+    )
+    ci = table.case_indices
     for g in range(n_g):
-        src = axes[:, perms[g]].astype(np.int64)
-        flip = signs[g][perms[g]] < 0
-        src[:, flip] = q - 1 - src[:, flip]
+        p = perms[g]
+        s_p = signs[g][p]
+        src = axes[:, p].copy()
+        neg = s_p < 0
+        if np.any(neg):
+            src[:, neg] = axes_flip[:, p[neg]]
         if not np.array_equal(src @ weights, mode_maps[g]):
             raise RuntimeError("orbit transform mode map disagrees with its signature")
-        images = case_vecs[:, perms[g]] * signs[g][perms[g]][None, :]
-        image_ids = np.array(
-            [table.case_indices[table.case_encode(v.tolist())] for v in images],
-            dtype=np.int64,
+        images = case_vecs[:, p] * s_p[None, :]
+        encoded = (
+            (images + enc_shift) @ enc_weights
+            if enc_weights is not None
+            else _encode_case_vecs(table, images)
         )
-        if not np.array_equal(image_ids, case_maps[g]):
+        if not np.array_equal(ci[encoded], case_maps[g]):
             raise RuntimeError("orbit transform case map disagrees with its signature")
-    if not _transform_maps_are_closed(mode_maps, case_maps):
-        return None
 
-    # The character must be a homomorphism on a closed set of signatures;
-    # where it is not, the generic maps serve the table.
-    index_of = {
-        (tuple(int(v) for v in signs[g]), tuple(int(v) for v in perms[g])): g
-        for g in range(n_g)
-    }
-    signatures_closed = True
-    for g in range(n_g):
-        for h in range(n_g):
-            # (g h)(a)[i] = (g (h a))[i]: input axis perms[h][perms[g][i]].
-            comp_perm = tuple(int(perms[h][perms[g][i]]) for i in range(dim))
-            comp_sign = [0] * dim
-            for i in range(dim):
-                j = int(perms[g][i])
-                comp_sign[int(perms[h][j])] = int(signs[g][j]) * int(
-                    signs[h][int(perms[h][j])]
-                )
-            key = (tuple(comp_sign), comp_perm)
-            k = index_of.get(key)
-            if k is None:
-                signatures_closed = False
-                continue
-            if int(characters[k]) != int(characters[g]) * int(characters[h]):
-                return None
+    comp_idx = _signed_perm_composition_indices(signs, perms)
+    signatures_closed = bool(np.all(comp_idx >= 0))
+    if not signatures_closed and not _transform_maps_are_closed(mode_maps, case_maps):
+        return None
+    valid = comp_idx >= 0
+    if np.any(characters[comp_idx[valid]] != (characters[:, None] * characters[None, :])[valid]):
+        return None
 
     identity_row = n_g
     all_signs = np.vstack([signs, np.ones((1, dim), dtype=np.int8)])
     all_perms = np.vstack([perms, np.arange(dim, dtype=np.int8)[None, :]])
     all_chars = np.concatenate([characters, np.ones(1, dtype=np.int8)])
 
-    case_min = np.empty(n_cases, dtype=np.int64)
+    case_min = np.minimum(np.arange(n_cases, dtype=np.int64), np.min(case_maps, axis=0))
     coset_lists: list[np.ndarray] = []
     for cid in range(n_cases):
-        images = case_maps[:, cid]
-        c_min = min(cid, int(np.min(images)))
-        case_min[cid] = c_min
-        matching = np.flatnonzero(images == c_min).astype(np.int32)
+        c_min = int(case_min[cid])
+        matching = np.flatnonzero(case_maps[:, cid] == c_min).astype(np.int32)
         if c_min == cid:
-            matching = np.concatenate(
-                [np.array([identity_row], dtype=np.int32), matching]
-            )
+            matching = np.concatenate([np.array([identity_row], dtype=np.int32), matching])
         coset_lists.append(matching)
     coset_offsets = np.zeros(n_cases + 1, dtype=np.int64)
     coset_offsets[1:] = np.cumsum([len(m) for m in coset_lists])
@@ -1584,36 +1371,27 @@ def build_orbit_structure(table: Any) -> OrbitStructure | None:
     group = np.empty((n_cases, dim), dtype=np.int8)
     axis_tau = np.ones((n_cases, dim), dtype=np.int8)
 
-    product_axes = (
-        _product_group_axes(signs, perms, characters) if signatures_closed else None
-    )
+    product_axes = _product_group_axes(signs, perms, characters) if signatures_closed else None
     engine = "coset" if product_axes is None else "product"
     if product_axes is not None:
         fixed, odd = product_axes
+        fixed_idx = np.flatnonzero(fixed)
         for cid in range(n_cases):
             g0 = int(coset_lists[cid][0])
-            c = case_vecs[cid]
-            c_canon = case_vecs[int(case_min[cid])]
+            c, c_canon = case_vecs[cid], case_vecs[int(case_min[cid])]
             labels: dict[int, int] = {}
             for i in range(dim):
-                j = int(all_perms[g0][i])
+                j = int(all_perms[g0, i])
                 source_axis[cid, i] = j
-                orientation[cid, i] = 0 if c[j] == 0 else int(all_signs[g0][j])
+                orientation[cid, i] = 0 if c[j] == 0 else int(all_signs[g0, j])
                 if fixed[i]:
                     group[cid, i] = i
                 else:
-                    key = int(c_canon[i])
-                    if key not in labels:
-                        labels[key] = i
-                    group[cid, i] = labels[key]
+                    group[cid, i] = labels.setdefault(int(c_canon[i]), i)
             for ax in range(dim):
                 if odd[ax]:
                     axis_tau[cid, ax] = 0 if c[ax] == 0 else -int(np.sign(c[ax]))
-            # Fixed axes keep their input axis, and a canonical case is
-            # non-positive with equal magnitudes in a group.
-            if not np.all(c_canon <= 0) or np.any(
-                source_axis[cid][fixed] != np.flatnonzero(fixed)
-            ):
+            if not np.all(c_canon <= 0) or np.any(source_axis[cid][fixed] != fixed_idx):
                 raise RuntimeError("product orbit structure disagrees with its group")
     else:
         source_axis[:] = np.arange(dim, dtype=np.int8)[None, :]
@@ -1621,29 +1399,18 @@ def build_orbit_structure(table: Any) -> OrbitStructure | None:
         group[:] = np.arange(dim, dtype=np.int8)[None, :]
 
     return OrbitStructure(
-        dim=dim,
-        q_order=q,
-        n_cases=n_cases,
-        engine=engine,
-        case_min=case_min,
-        transform_signs=all_signs,
-        transform_perms=all_perms,
-        transform_characters=all_chars,
-        coset_offsets=coset_offsets,
-        coset_transforms=coset_transforms,
-        case_source_axis=source_axis,
-        case_orientation=orientation,
-        case_group=group,
-        case_axis_tau=axis_tau,
+        dim=dim, q_order=q, n_cases=n_cases, engine=engine, case_min=case_min,
+        transform_signs=all_signs, transform_perms=all_perms,
+        transform_characters=all_chars, coset_offsets=coset_offsets,
+        coset_transforms=coset_transforms, case_source_axis=source_axis,
+        case_orientation=orientation, case_group=group, case_axis_tau=axis_tau,
     )
 
 
 def _digit_weights(structure: OrbitStructure) -> np.ndarray:
     """``q**(dim - 1 - i)``, the weight of axis ``i`` in a mode id."""
     q = int(structure.q_order)
-    return np.array(
-        [q ** (structure.dim - 1 - i) for i in range(structure.dim)], dtype=np.int64
-    )
+    return np.array([q ** (structure.dim - 1 - i) for i in range(structure.dim)], dtype=np.int64)
 
 
 def _split_entries(
@@ -1651,16 +1418,18 @@ def _split_entries(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Case ids and per-axis source and target digits of *entry_ids*."""
     q = np.int64(structure.q_order)
-    n_q = np.int64(structure.n_q_points)
-    n_pairs = np.int64(structure.n_pairs)
+    n_q, n_pairs = np.int64(structure.n_q_points), np.int64(structure.n_pairs)
     case = entry_ids // n_pairs
     pair = entry_ids - case * n_pairs
     src = pair // n_q
     tgt = pair - src * n_q
     weights = _digit_weights(structure)
-    s_dig = (src[:, None] // weights[None, :]) % q
-    t_dig = (tgt[:, None] // weights[None, :]) % q
-    return case, s_dig, t_dig, weights
+    return (
+        case,
+        (src[:, None] // weights[None, :]) % q,
+        (tgt[:, None] // weights[None, :]) % q,
+        weights,
+    )
 
 
 def _fold_product(
@@ -1674,27 +1443,21 @@ def _fold_product(
     orient = structure.case_orientation[case]
     s = np.take_along_axis(s_dig, src_axis, axis=1)
     t = np.take_along_axis(t_dig, src_axis, axis=1)
-    s_flip = q - 1 - s
-    t_flip = q - 1 - t
-    flip = (orient < 0) | (
-        (orient == 0) & ((s_flip < s) | ((s_flip == s) & (t_flip < t)))
-    )
-    s = np.where(flip, s_flip, s)
-    t = np.where(flip, t_flip, t)
-    code = s * q + t
+    s_fl, t_fl = q - 1 - s, q - 1 - t
+    flip = (orient < 0) | ((orient == 0) & ((s_fl < s) | ((s_fl == s) & (t_fl < t))))
+    code = np.where(flip, s_fl, s) * q + np.where(flip, t_fl, t)
     grp = structure.case_group[case]
-    network = ((0, 1),) if dim == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))
-    for i, j in network:
+    for i, j in (((0, 1),) if dim == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))):
         swap = (grp[:, i] == grp[:, j]) & (code[:, j] < code[:, i])
-        lo = np.where(swap, code[:, j], code[:, i])
-        hi = np.where(swap, code[:, i], code[:, j])
-        code[:, i] = lo
-        code[:, j] = hi
-    s_new = (code // q) @ weights
-    t_new = (code % q) @ weights
-    n_q = np.int64(structure.n_q_points)
-    rep = structure.case_min[case] * np.int64(structure.n_pairs) + s_new * n_q + t_new
-
+        code[:, i], code[:, j] = (
+            np.where(swap, code[:, j], code[:, i]),
+            np.where(swap, code[:, i], code[:, j]),
+        )
+    rep = (
+        structure.case_min[case] * np.int64(structure.n_pairs)
+        + ((code // q) @ weights) * np.int64(structure.n_q_points)
+        + (code % q) @ weights
+    )
     sign = np.ones(entry_ids.shape[0], dtype=np.int8)
     tau = structure.case_axis_tau[case]
     for ax in range(dim):
@@ -1708,44 +1471,28 @@ def _fold_product(
     return rep, sign
 
 
-def _apply_transform(
-    structure: OrbitStructure,
-    g: int,
-    s_dig: np.ndarray,
-    t_dig: np.ndarray,
-    weights: np.ndarray,
-) -> np.ndarray:
-    """Pair ids of the images of digit rows under transform *g*."""
-    q = np.int64(structure.q_order)
-    perm = structure.transform_perms[g].astype(np.intp)
-    flip = structure.transform_signs[g][perm] < 0
-    s = s_dig[:, perm]
-    t = t_dig[:, perm]
-    s = np.where(flip[None, :], q - 1 - s, s)
-    t = np.where(flip[None, :], q - 1 - t, t)
-    return (s @ weights) * np.int64(structure.n_q_points) + (t @ weights)
-
-
 def _fold_coset_case(
     structure: OrbitStructure, cid: int, entry_ids: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """The coset engine's fold of entries that all lie in case *cid*."""
     _, s_dig, t_dig, weights = _split_entries(structure, entry_ids)
-    n_pairs = np.int64(structure.n_pairs)
-    c_min = int(structure.case_min[cid])
+    q = np.int64(structure.q_order)
+    n_q, n_pairs = np.int64(structure.n_q_points), np.int64(structure.n_pairs)
     visit = structure.coset_transforms[
-        structure.coset_offsets[cid]:structure.coset_offsets[cid + 1]
+        structure.coset_offsets[cid] : structure.coset_offsets[cid + 1]
     ]
     best = np.full(entry_ids.shape[0], n_pairs, dtype=np.int64)
     best_sign = np.ones(entry_ids.shape[0], dtype=np.int8)
     for g in visit.tolist():
-        mapped = _apply_transform(structure, int(g), s_dig, t_dig, weights)
+        perm = structure.transform_perms[g].astype(np.intp)
+        flip = structure.transform_signs[g][perm] < 0
+        s = np.where(flip[None, :], q - 1 - s_dig[:, perm], s_dig[:, perm])
+        t = np.where(flip[None, :], q - 1 - t_dig[:, perm], t_dig[:, perm])
+        mapped = (s @ weights) * n_q + (t @ weights)
         better = mapped < best
         best = np.where(better, mapped, best)
-        best_sign = np.where(
-            better, structure.transform_characters[int(g)], best_sign
-        ).astype(np.int8)
-    return np.int64(c_min) * n_pairs + best, best_sign
+        best_sign = np.where(better, structure.transform_characters[g], best_sign).astype(np.int8)
+    return np.int64(structure.case_min[cid]) * n_pairs + best, best_sign
 
 
 def canonicalize_entries(
@@ -1773,7 +1520,7 @@ def canonicalize_entries(
     step = max(1, int(chunk))
     n_pairs = np.int64(structure.n_pairs)
     for start in range(0, ids.size, step):
-        part = ids[start:start + step]
+        part = ids[start : start + step]
         if structure.engine == "product":
             r, sg = _fold_product(structure, part)
         else:
@@ -1783,71 +1530,47 @@ def canonicalize_entries(
             for cid in np.unique(case).tolist():
                 sel = np.flatnonzero(case == cid)
                 r[sel], sg[sel] = _fold_coset_case(structure, int(cid), part[sel])
-        rep[start:start + step] = r
-        sign[start:start + step] = sg
+        rep[start : start + step] = r
+        sign[start : start + step] = sg
     return rep.reshape(shape), sign.reshape(shape)
 
 
 def _fold_case_rows(
     structure: OrbitStructure, case_id: int, s0: int, s1: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The fold of every entry ``(case_id, s, t)`` with ``s0 <= s < s1``.
-
-    Equal to :func:`canonicalize_entries` at those entries, flattened
-    row-major.  With the product engine and one case, the flip of each
-    output axis depends only on the source and target digits of its input
-    axis, so it is read from a ``q x q`` table per axis, and the digits of
-    the rows and of the targets are decoded once instead of per entry.
-    """
-    n_q = int(structure.n_q_points)
-    n_pairs = np.int64(structure.n_pairs)
+    """The fold of every entry ``(case_id, s, t)`` with ``s0 <= s < s1``."""
+    n_q, n_pairs = int(structure.n_q_points), np.int64(structure.n_pairs)
     cid = int(case_id)
     if structure.engine != "product":
-        ids = np.arange(
-            cid * n_pairs + s0 * n_q, cid * n_pairs + s1 * n_q, dtype=np.int64
-        )
+        ids = np.arange(cid * n_pairs + s0 * n_q, cid * n_pairs + s1 * n_q, dtype=np.int64)
         return canonicalize_entries(structure, ids, chunk=ids.size)
 
-    q = int(structure.q_order)
-    dim = int(structure.dim)
+    q, dim = int(structure.q_order), int(structure.dim)
     weights = _digit_weights(structure)
-    digits = (np.arange(n_q, dtype=np.int64)[:, None] // weights[None, :]) % q
+    digits = _decode_mode_axes_cached(n_q, q, dim)
     s_dig = digits[s0:s1]
 
     d = np.arange(q, dtype=np.int64)
     s_tab, t_tab = d[:, None], d[None, :]
     s_fl, t_fl = q - 1 - s_tab, q - 1 - t_tab
-    # (q - 1 - s, q - 1 - t) < (s, t), lexicographically.
     flip_smaller = (s_fl < s_tab) | ((s_fl == s_tab) & (t_fl < t_tab))
-    # (s, t) < (q - 1 - s, q - 1 - t), lexicographically.
     less = (s_tab < s_fl) | ((s_tab == s_fl) & (t_tab < t_fl))
+    plain_code, flip_code = (s_tab * q + t_tab).astype(np.int32), (s_fl * q + t_fl).astype(np.int32)
 
     codes = []
     for i in range(dim):
         j = int(structure.case_source_axis[cid, i])
         orient = int(structure.case_orientation[cid, i])
-        if orient < 0:
-            flip = np.ones((q, q), dtype=bool)
-        elif orient == 0:
-            flip = flip_smaller
-        else:
-            flip = np.zeros((q, q), dtype=bool)
-        code_tab = np.where(flip, s_fl * q + t_fl, s_tab * q + t_tab).astype(np.int32)
+        code_tab = flip_code if orient < 0 else (np.where(flip_smaller, flip_code, plain_code) if orient == 0 else plain_code)
         codes.append(code_tab[s_dig[:, j]][:, digits[:, j]])
 
     grp = structure.case_group[cid]
-    network = ((0, 1),) if dim == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))
-    for i, j in network:
+    for i, j in (((0, 1),) if dim == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))):
         if grp[i] == grp[j]:
-            codes[i], codes[j] = (
-                np.minimum(codes[i], codes[j]),
-                np.maximum(codes[i], codes[j]),
-            )
+            codes[i], codes[j] = np.minimum(codes[i], codes[j]), np.maximum(codes[i], codes[j])
 
     all_codes = np.arange(q * q, dtype=np.int64)
-    rep = np.full(
-        (s1 - s0, n_q), np.int64(structure.case_min[cid]) * n_pairs, dtype=np.int64
-    )
+    rep = np.full((s1 - s0, n_q), np.int64(structure.case_min[cid]) * n_pairs, dtype=np.int64)
     for i in range(dim):
         w = weights[i]
         rep += ((all_codes // q) * w * n_q + (all_codes % q) * w)[codes[i]]
@@ -1857,10 +1580,8 @@ def _fold_case_rows(
         tau = int(structure.case_axis_tau[cid, ax])
         if tau == 1:
             continue
-        factor = np.where(less, 1, -1) if tau == 0 else np.full((q, q), tau)
-        sign = (sign * factor.astype(np.int8)[s_dig[:, ax]][:, digits[:, ax]]).astype(
-            np.int8
-        )
+        factor = np.where(less, np.int8(1), np.int8(-1)) if tau == 0 else np.full((q, q), tau, dtype=np.int8)
+        sign = (sign * factor[s_dig[:, ax]][:, digits[:, ax]]).astype(np.int8)
     own = (
         np.int64(cid) * n_pairs
         + np.arange(s0, s1, dtype=np.int64)[:, None] * n_q
@@ -1870,22 +1591,32 @@ def _fold_case_rows(
     return rep.ravel(), sign.ravel()
 
 
+@lru_cache(maxsize=64)
 def _multisets(alphabet: int, size: int) -> np.ndarray:
     """All sorted ``size``-tuples over ``range(alphabet)``, in lexicographic order."""
     if size == 0:
-        return np.zeros((1, 0), dtype=np.int64)
-    if size == 1:
-        return np.arange(alphabet, dtype=np.int64)[:, None]
-    if size == 2:
+        out = np.zeros((1, 0), dtype=np.int64)
+    elif size == 1:
+        out = np.arange(alphabet, dtype=np.int64)[:, None]
+    elif size == 2:
         i, j = np.triu_indices(alphabet)
-        return np.stack([i, j], axis=1).astype(np.int64)
-    if size == 3:
-        r = np.arange(alphabet)
-        mask = (r[:, None, None] <= r[None, :, None]) & (
-            r[None, :, None] <= r[None, None, :]
-        )
-        return np.stack(np.nonzero(mask), axis=1).astype(np.int64)
-    raise NotImplementedError("orbit multisets support at most three axes")
+        out = np.stack((i, j), axis=1).astype(np.int64)
+    elif size == 3:
+        i2, j2 = np.triu_indices(alphabet)
+        counts = alphabet - j2
+        total = int(counts.sum())
+        if total == 0:
+            out = np.zeros((0, 3), dtype=np.int64)
+        else:
+            starts = np.cumsum(counts) - counts
+            ii = np.repeat(i2, counts)
+            jj = np.repeat(j2, counts)
+            kk = jj + (np.arange(total, dtype=np.int64) - np.repeat(starts, counts))
+            out = np.stack((ii, jj, kk), axis=1)
+    else:
+        raise NotImplementedError("orbit multisets support at most three axes")
+    out.setflags(write=False)
+    return out
 
 
 def _case_code_groups(
@@ -1896,31 +1627,24 @@ def _case_code_groups(
     groups: dict[int, list[int]] = {}
     for i in range(structure.dim):
         groups.setdefault(int(structure.case_group[cid, i]), []).append(i)
-    out = []
-    for label in sorted(groups):
-        axes = groups[label]
-        folded = any(int(structure.case_orientation[cid, i]) == 0 for i in axes)
-        out.append((axes, (q2 + 1) // 2 if folded else q2))
-    return out
+    return [
+        (
+            groups[lbl],
+            (q2 + 1) // 2 if any(int(structure.case_orientation[cid, i]) == 0 for i in groups[lbl]) else q2,
+        )
+        for lbl in sorted(groups)
+    ]
 
 
 def _product_case_representatives(structure: OrbitStructure, cid: int) -> np.ndarray:
     """The sorted representative ids of canonical case *cid* (product engine)."""
-    q = np.int64(structure.q_order)
-    weights = _digit_weights(structure)
-    groups = _case_code_groups(structure, cid)
-    tuples = [_multisets(alphabet, len(axes)) for axes, alphabet in groups]
-    grids = np.meshgrid(*[np.arange(len(t)) for t in tuples], indexing="ij")
-    n = int(np.prod([len(t) for t in tuples]))
-    code = np.empty((n, structure.dim), dtype=np.int64)
-    for (axes, _), tup, grid in zip(groups, tuples, grids, strict=True):
-        picked = tup[grid.ravel()]
-        for k, ax in enumerate(axes):
-            code[:, ax] = picked[:, k]
-    ids = (
-        np.int64(cid) * np.int64(structure.n_pairs)
-        + ((code // q) @ weights) * np.int64(structure.n_q_points)
-        + (code % q) @ weights
+    ids = _grouped_case_entry_ids(
+        cid,
+        int(structure.q_order),
+        int(structure.n_q_points),
+        int(structure.n_pairs),
+        _digit_weights(structure),
+        _case_code_groups(structure, cid),
     )
     ids.sort()
     return ids
@@ -1932,7 +1656,7 @@ def _coset_case_representatives(
     """The sorted representative ids of canonical case *cid* (coset engine)."""
     n_pairs = int(structure.n_pairs)
     base = np.int64(cid) * np.int64(n_pairs)
-    kept: list[np.ndarray] = []
+    kept = []
     for start in range(0, n_pairs, chunk):
         ids = base + np.arange(start, min(n_pairs, start + chunk), dtype=np.int64)
         rep, _ = _fold_coset_case(structure, cid, ids)
@@ -1953,15 +1677,14 @@ def enumerate_orbit_representatives(
     table is formed: memory is the output (8 bytes per representative) and
     one case's or one chunk's temporaries.
     """
-    parts = []
     step = max(1, int(chunk))
-    for cid in range(int(structure.n_cases)):
-        if int(structure.case_min[cid]) != cid:
-            continue
-        if structure.engine == "product":
-            parts.append(_product_case_representatives(structure, cid))
-        else:
-            parts.append(_coset_case_representatives(structure, cid, step))
+    parts = [
+        _product_case_representatives(structure, cid)
+        if structure.engine == "product"
+        else _coset_case_representatives(structure, cid, step)
+        for cid in range(int(structure.n_cases))
+        if int(structure.case_min[cid]) == cid
+    ]
     return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
 
 
@@ -1980,22 +1703,17 @@ def orbit_compact_ranks(structure: OrbitStructure, rep_ids: np.ndarray) -> np.nd
     if structure.engine != "product":
         raise ValueError("compact orbit ranks exist only for the product engine")
     ids = np.asarray(rep_ids, dtype=np.int64)
-    q = np.int64(structure.q_order)
     case, s_dig, t_dig, _ = _split_entries(structure, ids)
-    code = s_dig * q + t_dig
-    offsets, value_counts = _compact_case_offsets(structure)
+    code = s_dig * np.int64(structure.q_order) + t_dig
+    offsets, _ = _compact_case_offsets(structure)
     ranks = offsets[case].copy()
     for cid in np.unique(case).tolist():
         sel = np.flatnonzero(case == cid)
-        groups = _case_code_groups(structure, int(cid))
         rank = np.zeros(sel.size, dtype=np.int64)
-        for axes, alphabet in groups:
-            values = np.sort(code[sel][:, axes], axis=1)
-            rank = rank * _comb(alphabet + len(axes) - 1, len(axes)) + _lex_multiset_rank(
-                values, alphabet
-            )
+        for axes, alpha in _case_code_groups(structure, int(cid)):
+            vals = np.sort(code[sel][:, axes], axis=1)
+            rank = rank * _comb(alpha + len(axes) - 1, len(axes)) + _lex_multiset_rank(vals, alpha)
         ranks[sel] += rank
-    del value_counts
     return ranks
 
 
@@ -2013,23 +1731,14 @@ def _comb_array(n: np.ndarray, k: int) -> np.ndarray:
 
 
 def _lex_multiset_rank(values: np.ndarray, alphabet: int) -> np.ndarray:
-    """Lexicographic rank of each sorted row of *values* among sorted tuples.
-
-    With ``r = k - 1 - m`` the number of entries after position ``m``, the
-    tuples below a row are counted position by position: those that agree
-    before ``m`` and put a smaller value ``x`` at ``m`` number
-    ``sum_{x = v[m-1]}^{v[m]-1} C(alphabet - x + r - 1, r)``, which telescopes
-    to ``C(alphabet - v[m-1] + r, r + 1) - C(alphabet - v[m] + r, r + 1)``.
-    """
+    """Lexicographic rank of each sorted row of *values* among sorted tuples."""
     k = values.shape[1]
     rank = np.zeros(values.shape[0], dtype=np.int64)
     prev = np.zeros(values.shape[0], dtype=np.int64)
     for m in range(k):
         r = k - 1 - m
         cur = values[:, m]
-        rank += _comb_array(alphabet - prev + r, r + 1) - _comb_array(
-            alphabet - cur + r, r + 1
-        )
+        rank += _comb_array(alphabet - prev + r, r + 1) - _comb_array(alphabet - cur + r, r + 1)
         prev = cur
     return rank
 
@@ -2038,15 +1747,24 @@ def _compact_case_offsets(structure: OrbitStructure) -> tuple[np.ndarray, np.nda
     """Per case, the compact rank of its first representative, and the counts."""
     counts = np.zeros(structure.n_cases, dtype=np.int64)
     for cid in range(structure.n_cases):
-        if int(structure.case_min[cid]) != cid:
-            continue
-        n = 1
-        for axes, alphabet in _case_code_groups(structure, cid):
-            n *= _comb(alphabet + len(axes) - 1, len(axes))
-        counts[cid] = n
+        if int(structure.case_min[cid]) == cid:
+            counts[cid] = math.prod(
+                _comb(alpha + len(axes) - 1, len(axes))
+                for axes, alpha in _case_code_groups(structure, cid)
+            )
     offsets = np.zeros(structure.n_cases, dtype=np.int64)
     offsets[1:] = np.cumsum(counts)[:-1]
     return offsets, counts
+
+
+def _lookup_stored_positions(stored: np.ndarray, rep: np.ndarray) -> np.ndarray:
+    """Resolve sorted representative positions or raise if any is missing."""
+    pos = np.searchsorted(stored, rep)
+    if np.any(pos >= stored.size) or not np.array_equal(
+        stored[np.minimum(pos, max(stored.size - 1, 0))], rep
+    ):
+        raise RuntimeError("orbit canonical IDs are not present in representatives")
+    return pos
 
 
 def unfold_reduced_entries(
@@ -2070,31 +1788,28 @@ def unfold_reduced_entries(
     """
     stored = np.asarray(stored_ids, dtype=np.int64)
     vals = np.asarray(values)
-    n_full = int(structure.n_cases) * int(structure.n_pairs)
-    n_out = n_full if entry_ids is None else int(np.asarray(entry_ids).size)
+    n_out = (
+        int(structure.n_cases) * int(structure.n_pairs)
+        if entry_ids is None
+        else int(np.asarray(entry_ids).size)
+    )
     if out is None:
         out = np.empty(n_out, dtype=vals.dtype)
     ids_all = None if entry_ids is None else np.asarray(entry_ids, dtype=np.int64).ravel()
     step = max(1, int(chunk))
     for start in range(0, n_out, step):
         stop = min(n_out, start + step)
-        ids = (
-            np.arange(start, stop, dtype=np.int64)
-            if ids_all is None
-            else ids_all[start:stop]
-        )
+        ids = np.arange(start, stop, dtype=np.int64) if ids_all is None else ids_all[start:stop]
         rep, sign = canonicalize_entries(structure, ids, chunk=step)
-        pos = np.searchsorted(stored, rep)
-        if np.any(pos >= stored.size) or not np.array_equal(stored[pos], rep):
-            raise RuntimeError("orbit canonical IDs are not present in representatives")
+        pos = _lookup_stored_positions(stored, rep)
         out[start:stop] = sign.astype(vals.dtype) * vals[pos]
     return out
 
 
-# }}} Signed arithmetic orbits
+# }}}
 
 
-# {{{ reading reduced values by full-table entry
+# {{{ Reading reduced values by full-table entry
 
 
 @dataclass(frozen=True)
@@ -2133,12 +1848,7 @@ class ReducedEntryMap:
         :raises RuntimeError: if a representative is not stored.
         """
         rep, sign = canonicalize_entries(self.structure, entry_ids, chunk=chunk)
-        pos = np.searchsorted(self.stored_ids, rep)
-        if np.any(pos >= self.stored_ids.size) or not np.array_equal(
-            self.stored_ids[np.minimum(pos, self.stored_ids.size - 1)], rep
-        ):
-            raise RuntimeError("orbit canonical IDs are not present in representatives")
-        return pos, sign
+        return _lookup_stored_positions(self.stored_ids, rep), sign
 
 
 def reduced_entry_map(table: Any) -> ReducedEntryMap | None:
@@ -2150,9 +1860,9 @@ def reduced_entry_map(table: Any) -> ReducedEntryMap | None:
     The stored ids are the representatives of the structure, the ids the
     table stores (:func:`enumerate_orbit_representatives`), ascending.
     """
-    if not bool(getattr(table, "table_data_is_symmetry_reduced", False)):
-        return None
-    if not hasattr(table, "_get_orbit_structure"):
+    if not bool(getattr(table, "table_data_is_symmetry_reduced", False)) or not hasattr(
+        table, "_get_orbit_structure"
+    ):
         return None
     structure = table._get_orbit_structure()
     if structure is None:
@@ -2164,6 +1874,3 @@ def reduced_entry_map(table: Any) -> ReducedEntryMap | None:
 
 
 # }}}
-
-
-# vim: filetype=pyopencl:foldmethod=marker

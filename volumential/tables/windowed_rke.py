@@ -39,8 +39,6 @@ _AssemblyResult = tuple["NearFieldInteractionTable", dict[str, Any]]
 
 _EULER_GAMMA = 0.57721566490153286060651209008240243104215933593992
 _EXPINT_CF_MAX_ITERATIONS = 500
-_O1_EXTENT_MIN = 1.0e-4
-_O1_EXTENT_MAX = 1.0e4
 _REAL_TABLE_IMAG_REL_TOL = 1.0e-12
 _CHANNEL_CACHE_FORMAT_VERSION = 2
 
@@ -95,12 +93,17 @@ def _require_finite_positive(name: str, value: Any) -> float:
     return fval
 
 
-def _require_o1_box_extent(box_extent: float) -> None:
-    if not _O1_EXTENT_MIN <= float(box_extent) <= _O1_EXTENT_MAX:
-        raise ValueError(
-            f"source-box extent {float(box_extent):g} is outside the supported "
-            "O(1) range for certified float64 recombination"
-        )
+def _require_finite_nonzero_zeta(zeta: complex) -> complex:
+    z = complex(zeta)
+    if not (np.isfinite(z.real) and np.isfinite(z.imag)) or z == 0.0:
+        raise ValueError("zeta must be finite and nonzero")
+    return z
+
+
+def _box_extent(root_extent: float, source_box_level: int) -> float:
+    return _require_finite_positive(
+        "box_extent", float(root_extent) * 0.5**source_box_level
+    )
 
 
 def _basis_l1_norms_1d(q_order: int, extent: float) -> np.ndarray:
@@ -279,9 +282,7 @@ def windowed_remainder_profile(
     dim = _require_dimension(dim)
     p_star = _require_integer("p_star", p_star, minimum=1)
     t_w = _require_finite_positive("window_scale", window_scale)
-    zeta = complex(zeta)
-    if not (np.isfinite(zeta.real) and np.isfinite(zeta.imag)) or zeta == 0.0:
-        raise ValueError("zeta must be finite and nonzero")
+    zeta = _require_finite_nonzero_zeta(zeta)
 
     prefactor = 1.0 / (2.0 * np.pi) if dim == 2 else 1.0 / (4.0 * np.pi)
     coefficients = _windowed_coefficients(zeta * t_w, p_star)
@@ -353,20 +354,25 @@ def _windowed_channel_skeleton(
     return tbl
 
 
-def _reduced_entry_groups(table: NearFieldInteractionTable):
-    entry_ids = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
-    n_pairs = np.int64(table.n_pairs)
-    n_q = np.int64(table.n_q_points)
-    cases = (entry_ids // n_pairs).astype(np.int64)
-    rem = entry_ids % n_pairs
+def _reduced_entry_groups(
+    table: NearFieldInteractionTable, entry_ids: np.ndarray | None = None
+) -> tuple[np.ndarray, dict[tuple[int, int], list[tuple[int, int]]]]:
+    ids = (
+        np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
+        if entry_ids is None
+        else np.asarray(entry_ids, dtype=np.int64)
+    )
+    n_pairs, n_q = np.int64(table.n_pairs), np.int64(table.n_q_points)
+    cases = (ids // n_pairs).astype(np.int64)
+    rem = ids % n_pairs
     smodes = (rem // n_q).astype(np.int64)
     tpts = (rem % n_q).astype(np.int64)
     groups: dict[tuple[int, int], list[tuple[int, int]]] = {}
-    for pos in range(len(entry_ids)):
+    for pos in range(len(ids)):
         groups.setdefault((int(cases[pos]), int(tpts[pos])), []).append(
             (pos, int(smodes[pos]))
         )
-    return entry_ids, groups
+    return ids, groups
 
 
 def _channel_family_cache_path(
@@ -593,19 +599,8 @@ def _smooth_remainder_entry_values(
     if entry_ids.size == 0:
         return np.zeros(0, dtype=np.complex128)
 
-    n_pairs = np.int64(table.n_pairs)
-    n_q = np.int64(table.n_q_points)
-    cases = (entry_ids // n_pairs).astype(np.int64)
-    rem = entry_ids % n_pairs
-    smodes = (rem // n_q).astype(np.int64)
-    tpts = (rem % n_q).astype(np.int64)
+    _, groups = _reduced_entry_groups(table, entry_ids)
     mode_axes = np.asarray(table._get_all_mode_axes(), dtype=np.int64)
-
-    groups: dict[tuple[int, int], list[tuple[int, int]]] = {}
-    for pos in range(len(entry_ids)):
-        groups.setdefault((int(cases[pos]), int(tpts[pos])), []).append(
-            (pos, int(smodes[pos]))
-        )
 
     keys = list(groups.keys())
     targets = np.asarray(
@@ -780,9 +775,7 @@ def damped_kernel_radial(dim: int, zeta: complex) -> _RadialProfile:
     import scipy.special as sps
 
     dim = _require_dimension(dim)
-    zeta = complex(zeta)
-    if not (np.isfinite(zeta.real) and np.isfinite(zeta.imag)) or zeta == 0.0:
-        raise ValueError("zeta must be finite and nonzero")
+    zeta = _require_finite_nonzero_zeta(zeta)
     decay = _selected_decay_root(zeta)
     if dim == 2:
         return lambda r: sps.kv(0, decay * np.asarray(r, dtype=np.complex128)) / (2.0 * np.pi)
@@ -814,13 +807,8 @@ def _assemble_windowed_unit(
         smooth_quad_order = _require_integer("smooth_quad_order", smooth_quad_order, minimum=1)
     window_theta = _require_finite_positive("window_theta", window_theta)
     max_condition = _require_finite_positive("max_condition", max_condition)
-    zeta_unit = complex(zeta_unit)
-    if not (np.isfinite(zeta_unit.real) and np.isfinite(zeta_unit.imag)) or zeta_unit == 0.0:
-        raise ValueError("zeta must be finite and nonzero")
-
-    box_extent = _require_finite_positive(
-        "box_extent", float(root_extent) * 0.5**source_box_level
-    )
+    zeta_unit = _require_finite_nonzero_zeta(zeta_unit)
+    box_extent = _box_extent(root_extent, source_box_level)
     window_scale = (box_extent / window_theta) ** 2
     theta_abs = float(np.sqrt(abs(zeta_unit)))
     if theta_abs > window_theta * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
@@ -951,10 +939,7 @@ def assemble_windowed_parameterized_table(
     source_box_level = _require_integer("source_box_level", source_box_level, minimum=0)
     window_theta = _require_finite_positive("window_theta", window_theta)
     parameter = _require_finite_positive("parameter", parameter)
-    box_extent = _require_finite_positive(
-        "box_extent", float(root_extent) * 0.5**source_box_level
-    )
-    theta = parameter * box_extent
+    theta = parameter * _box_extent(root_extent, source_box_level)
     if theta > window_theta * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
         raise RKEWindowCoverageError(
             f"local parameter theta = {theta:g} exceeds window_theta = {window_theta:g}"
@@ -969,9 +954,8 @@ def assemble_windowed_parameterized_table(
         phys_zeta = complex(float("inf") if kernel_type == "Yukawa" else float("-inf"))
     table, cert = _assemble_windowed_unit(
         cache_path, dim, q_order, zeta_unit, unit_kernel_radial,
-        physical_zeta=phys_zeta,
-        source_box_level=source_box_level, root_extent=root_extent,
-        window_theta=window_theta, p_star=p_star,
+        physical_zeta=phys_zeta, source_box_level=source_box_level,
+        root_extent=root_extent, window_theta=window_theta, p_star=p_star,
         smooth_quad_order=smooth_quad_order, max_condition=max_condition,
         force_channel_recompute=force_channel_recompute,
         heat_order=heat_order, result_dtype=result_dtype,
@@ -980,9 +964,7 @@ def assemble_windowed_parameterized_table(
     table._table_kernel_parameters = {
         "k" if kernel_type == "Helmholtz" else "lam": float(parameter)
     }
-    cert["kernel_type"] = kernel_type
-    cert["parameter"] = parameter
-    cert["theta"] = theta
+    cert.update(kernel_type=kernel_type, parameter=parameter, theta=theta)
     return table, cert
 
 
@@ -1004,25 +986,18 @@ def assemble_windowed_damped_table(
     """Assemble a certified fixed-parameter table at a complex squared frequency ``zeta``."""
     dim = _require_dimension(dim)
     source_box_level = _require_integer("source_box_level", source_box_level, minimum=0)
-    zeta_c = complex(zeta)
-    if not (np.isfinite(zeta_c.real) and np.isfinite(zeta_c.imag)) or zeta_c == 0.0:
-        raise ValueError("zeta must be finite and nonzero")
-    box_extent = _require_finite_positive(
-        "box_extent", float(root_extent) * 0.5**source_box_level
-    )
+    zeta_c = _require_finite_nonzero_zeta(zeta)
+    box_extent = _box_extent(root_extent, source_box_level)
     zeta_unit = zeta_c * (box_extent * box_extent)
-    unit_kernel_radial = damped_kernel_radial(dim, zeta_unit)
     table, cert = _assemble_windowed_unit(
-        cache_path, dim, q_order, zeta_unit, unit_kernel_radial,
-        physical_zeta=zeta_c,
-        source_box_level=source_box_level, root_extent=root_extent,
-        window_theta=window_theta, p_star=p_star,
+        cache_path, dim, q_order, zeta_unit, damped_kernel_radial(dim, zeta_unit),
+        physical_zeta=zeta_c, source_box_level=source_box_level,
+        root_extent=root_extent, window_theta=window_theta, p_star=p_star,
         smooth_quad_order=smooth_quad_order, max_condition=max_condition,
         force_channel_recompute=force_channel_recompute,
         heat_order=heat_order, result_dtype=np.complex128,
     )
-    cert["kernel_type"] = "Damped"
-    cert["zeta_phase_fraction"] = float(np.angle(complex(zeta)) / np.pi)
+    cert.update(kernel_type="Damped", zeta_phase_fraction=float(np.angle(zeta_c) / np.pi))
     return table, cert
 
 
@@ -1173,6 +1148,23 @@ def _heat_s_grid(distances, theta, order):
     return s, w, order * (len(cuts) - 1)
 
 
+def _validate_separable_args(
+    dim, q_order, source_box_extent, window_theta, p_star, quadrature_order
+) -> tuple[int, int, int, int, float, float]:
+    dim, q = _require_dim_q_order(dim, q_order)
+    p = _require_integer("p_star", p_star, minimum=1)
+    order = _require_integer("quadrature_order", quadrature_order, minimum=1)
+    h, theta = float(source_box_extent), float(window_theta)
+    if not (np.isfinite(h) and h > 0.0 and np.isfinite(theta) and theta > 0.0):
+        raise ValueError("require finite positive source_box_extent and window_theta")
+    ratio = h / theta
+    if not np.isfinite(ratio) or ratio > 1.0e150:
+        raise ValueError(
+            "source_box_extent / window_theta is too large to represent window scale t_w"
+        )
+    return dim, q, p, order, h, theta
+
+
 def separable_windowed_channel_entries(
     target,
     *,
@@ -1188,17 +1180,9 @@ def separable_windowed_channel_entries(
 
     Works for arbitrary ``q_order >= 1`` and ``window_theta > 0``.
     """
-    dim, q = _require_dim_q_order(dim, q_order)
-    p = _require_integer("p_star", p_star, minimum=1)
-    order = _require_integer("quadrature_order", quadrature_order, minimum=1)
-    h, theta = float(source_box_extent), float(window_theta)
-    if not (np.isfinite(h) and h > 0.0 and np.isfinite(theta) and theta > 0.0):
-        raise ValueError("require finite positive source_box_extent and window_theta")
-    ratio = h / theta
-    if not np.isfinite(ratio) or ratio > 1.0e150:
-        raise ValueError(
-            "source_box_extent / window_theta is too large to represent window scale t_w"
-        )
+    dim, q, p, order, h, theta = _validate_separable_args(
+        dim, q_order, source_box_extent, window_theta, p_star, quadrature_order
+    )
     x = np.asarray(target, dtype=float) / h
     if x.shape != (dim,) or not np.all(np.isfinite(x)):
         raise ValueError(f"target must be a finite length-{dim} coordinate")
@@ -1222,12 +1206,9 @@ def separable_windowed_channel_entries(
         _gaussian_cardinals(nodes, coord, v, interval, bary_w=bary_w)
         for coord, interval in zip(x, bounds, strict=True)
     ]
-    if dim == 2:
-        result = np.einsum("ms,is,js->mij", channels, *factors)
-    else:
-        result = np.einsum("ms,is,js,ks->mijk", channels, *factors)
+    subscripts = "ms,is,js->mij" if dim == 2 else "ms,is,js,ks->mijk"
     factor = (h / theta) ** 2 * (1.0 if dim == 2 else 1.0 / sqrt(np.pi))
-    return factor * result, n_heat
+    return factor * np.einsum(subscripts, channels, *factors), n_heat
 
 
 def separable_windowed_channel_family_batch(
@@ -1250,17 +1231,9 @@ def separable_windowed_channel_family_batch(
     :arg targets: array of physical target coordinates of shape ``(n_targets, dim)``.
     :returns: array of shape ``(n_targets, p_star, q_order, ..., q_order)``.
     """
-    dim, q = _require_dim_q_order(dim, q_order)
-    p = _require_integer("p_star", p_star, minimum=1)
-    order = _require_integer("quadrature_order", quadrature_order, minimum=1)
-    h, theta = float(source_box_extent), float(window_theta)
-    if not (np.isfinite(h) and h > 0.0 and np.isfinite(theta) and theta > 0.0):
-        raise ValueError("require finite positive source_box_extent and window_theta")
-    ratio = h / theta
-    if not np.isfinite(ratio) or ratio > 1.0e150:
-        raise ValueError(
-            "source_box_extent / window_theta is too large to represent window scale t_w"
-        )
+    dim, q, p, order, h, theta = _validate_separable_args(
+        dim, q_order, source_box_extent, window_theta, p_star, quadrature_order
+    )
 
     pts = np.asarray(targets, dtype=np.float64) / h
     if pts.ndim != 2 or pts.shape[1] != dim:
