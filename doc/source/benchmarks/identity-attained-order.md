@@ -303,8 +303,13 @@ fold ({ref}`identity-attained-order-end-to-end`).
 
 A table is used through the cache and the List 1 evaluator, so this section
 measures those around the build: registering a whole identity-built table
-in an empty cache (the build, then the cache write), loading it in a fresh
-process, and one List 1 apply from the loaded table. The List 1 payload now reads the
+in an empty cache, loading it in a fresh process, and one List 1 apply from
+the loaded table. The table is built first in the registering process, and
+the build is timed apart and left out: the Register column times only the
+`register_external_table` call on the built table (the payload preparation
+and the cache write), and the peak beside it is the high-water mark over
+that call, with the built table already in memory (builds are measured in
+the table above). The List 1 payload now reads the
 stored values through the closed-form fold a window of rows at a time
 ({doc}`../design-notes/orbit-canonicalization`), and the cache stores a
 payload above 256 MiB in chunks
