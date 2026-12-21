@@ -209,10 +209,14 @@ attributes 8 MiB, and starts the test run's Python with it in
 starts through a `PY_EXE` wrapper, and the library removes it from Python's
 environment when it loads. On the runner, dyld honours the variable in
 Apple's own tools too, and stops them, as arm64e processes, when they cannot
-load an arm64 library. The step that builds the interposer fails the job
-before the tests if it no longer reaches PoCL's workers or if it leaks into
-Python's environment. When the test run fails, a last step prints the
-crashed thread from the macOS crash report.
+load an arm64 library. Before the tests,
+`.github/scripts/check_pocl_worker_stack.py` runs a kernel whose work-group
+keeps 1 MiB of private data across a barrier, which PoCL holds on the
+worker's stack. It runs once without the interposer, as a control that
+crashes while the interposer is needed and posts a notice once it is not,
+and once with it, in the Python the tests run in; the job fails if that run
+does. When the test run fails, a last step prints the crashed thread from
+the macOS crash reports written since the tests started.
 
 The full-accuracy job runs on a GitHub-hosted CPU runner, on the PoCL CPU that
 `PYOPENCL_CTX=portable:0` selects: the marked tests build their context from

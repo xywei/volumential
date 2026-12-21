@@ -320,9 +320,10 @@ Infrastructure
   attributes, and on macOS that means a 512 KiB stack, where Linux gives
   8 MiB. The job now starts the test run's Python with a `pthread_create`
   interposer, `.github/scripts/macos_thread_stack.c`, that gives threads
-  started with default attributes 8 MiB. A step before the tests fails the
-  job if the interposer no longer reaches PoCL's workers or leaks into
-  Python's subprocesses. When the test run fails, a
+  started with default attributes 8 MiB. Before the tests, a kernel whose
+  work-group needs 1 MiB of worker stack runs without the interposer, as a
+  control, and with it, in the Python the tests run in; the job fails if
+  the second run does. When the test run fails, a
   last step prints the crashed native thread from the macOS crash report,
   which faulthandler cannot show ({doc}`development/ci`). **What changes for
   existing callers:** nothing in the package. On macOS, a 3D Sumpy FMM at
