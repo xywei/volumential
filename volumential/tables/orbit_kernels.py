@@ -63,6 +63,7 @@ from volumential.tables.orbits import (
     _case_code_groups,
     _comb,
     _compact_case_offsets,
+    canonicalize_entries,
     orbit_compact_ranks,
 )
 
@@ -644,6 +645,41 @@ def fold_on_queue(
     return rep_dev, sign_dev, None
 
 
+def _check_stored_representatives(
+    structure: OrbitStructure, stored: np.ndarray
+) -> None:
+    """Check that every stored id is its own representative, ascending.
+
+    :raises ValueError: if *stored* is not strictly ascending.
+    :raises RuntimeError: if an id of *stored* is not a representative.
+    """
+    if np.any(stored[1:] <= stored[:-1]):
+        raise ValueError("stored orbit IDs must be strictly ascending")
+    rep, _ = canonicalize_entries(structure, stored)
+    if not np.array_equal(rep, stored):
+        raise RuntimeError("stored orbit IDs are not all representatives")
+
+
+def _positions_by_compact_rank(
+    structure: OrbitStructure, stored: np.ndarray
+) -> np.ndarray:
+    """Position in *stored* of every representative, indexed by compact rank.
+
+    *stored* holds representatives only (see
+    ``_check_stored_representatives``).
+
+    :raises RuntimeError: if a representative is not among *stored*.
+    """
+    _, counts = _compact_case_offsets(structure)
+    pos_of_rank = np.full(int(counts.sum()), -1, dtype=np.int64)
+    pos_of_rank[orbit_compact_ranks(structure, stored)] = np.arange(
+        stored.size, dtype=np.int64
+    )
+    if np.any(pos_of_rank < 0):
+        raise RuntimeError("orbit canonical IDs are not present in representatives")
+    return pos_of_rank
+
+
 def unfold_on_queue(
     queue: cl.CommandQueue,
     structure: OrbitStructure,
@@ -668,12 +704,20 @@ def unfold_on_queue(
         by the sign as a complex number, which can give a zero part the
         other sign than a real multiplication does, so the host copy stays
         the reference for complex tables.
-    :raises RuntimeError: if a representative is not among *stored_ids*.
+    :arg stored_ids: the representatives, ascending, as
+        :func:`~volumential.tables.orbits.enumerate_orbit_representatives`
+        lists them.  Unlike the host copy, which ignores stored ids that no
+        entry reads, the device gather is typed by the number of
+        representatives, so it takes them and nothing else.
+    :raises ValueError: if *stored_ids* is not strictly ascending.
+    :raises RuntimeError: if an id of *stored_ids* is not a representative,
+        or a representative is not among them.
     """
     vals = np.ascontiguousarray(values)
     if np.issubdtype(vals.dtype, np.complexfloating):
         raise TypeError("the device unfold takes real values; use the host copy")
     stored = np.ascontiguousarray(stored_ids, dtype=np.int64)
+    _check_stored_representatives(structure, stored)
     n_pairs = int(structure.n_pairs)
     n_cases = int(structure.n_cases)
     out = np.empty(n_cases * n_pairs, dtype=vals.dtype)
@@ -684,10 +728,7 @@ def unfold_on_queue(
     values_dev = cla.to_device(queue, vals)
     pos_of_rank_dev = None
     if structure.engine == "product":
-        ranks = orbit_compact_ranks(structure, stored)
-        pos_of_rank = np.empty(stored.size, dtype=np.int64)
-        pos_of_rank[ranks] = np.arange(stored.size, dtype=np.int64)
-        pos_of_rank_dev = _dev(queue, pos_of_rank)
+        pos_of_rank_dev = _dev(queue, _positions_by_compact_rank(structure, stored))
     for c0 in range(0, n_cases, per_case):
         cases = np.arange(c0, min(n_cases, c0 + per_case), dtype=np.int64)
         for p0 in range(0, n_pairs, window):
