@@ -297,9 +297,14 @@ def test_payloads_do_not_depend_on_the_window(dim, q, kind):
             assert _same(part, whole)
 
 
-@pytest.mark.parametrize(("dim", "q"), [(2, 3), (3, 2)])
-def test_the_row_fold_equals_the_fold_of_the_ids(dim, q):
-    for kind in KINDS[dim]:
+@pytest.mark.parametrize(("dim", "q", "kinds"), [
+    (2, 3, KINDS[2]),
+    (3, 2, ("scalar", "target-dx", "target-dx-source-dy", "tensor-stress-012")),
+    pytest.param(3, 2, KINDS[3], marks=FULL),
+    pytest.param(3, 3, KINDS[3], marks=FULL),
+])
+def test_the_row_fold_equals_the_fold_of_the_ids(dim, q, kinds):
+    for kind in kinds:
         knl, direction = _kernel(dim, kind)
         table = NearFieldInteractionTable(
             quad_order=q, dim=dim, sumpy_kernel=knl, derive_kernel_func=False,
