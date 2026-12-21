@@ -568,56 +568,109 @@ class List1CanonicalCSRPlan:
     )
 
 
+def _arithmetic_block_window(
+    c0: int,
+    s0: int,
+    s1: int,
+    recon: dict[str, Any],
+    q_order: int,
+    dim: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compact rows and signs of source rows ``s0:s1`` of canonical case *c0*."""
+    from volumential.tables.orbits import (
+        decode_mode_axes_all,
+        evaluate_case_compact_arithmetic_entries,
+    )
+
+    axes_raw = decode_mode_axes_all(q_order**dim, q_order, dim)
+    return evaluate_case_compact_arithmetic_entries(
+        int(c0),
+        s_raw=axes_raw[s0:s1, None, :],
+        t_raw=axes_raw[None, :, :],
+        case_orbit_ranks=recon["case_orbit_ranks"],
+        case_value_offsets=recon["case_value_offsets"],
+        case_axis_perm=recon["case_axis_perm"],
+        case_axis_sign=recon["case_axis_sign"],
+        case_axis_group=recon["case_axis_group"],
+        axis_sign_power=recon["axis_sign_power"],
+        axis_direction_signs=recon["axis_direction_signs"],
+        direction_sign_axis=int(recon["direction_sign_axis"]),
+        q_order=q_order,
+        dim=dim,
+    )
+
+
+def _dense_block_window(
+    c0: int,
+    s0: int,
+    s1: int,
+    table_entry_ids: np.ndarray,
+    table_entry_scales: np.ndarray,
+    symmetry_maps: dict[str, np.ndarray],
+    n_q: int,
+    scale_dtype: np.dtype,
+    entry_map: Any,
+    *,
+    ones_dtype: np.dtype,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Value positions, scales and validity of source rows ``s0:s1`` of case *c0*.
+
+    Each source mode ``s`` is moved by the transform the online symmetry
+    maps choose for it, and the entry it lands on is read either from the
+    per-entry arrays or, when *entry_map* is given, through the closed-form
+    fold (sign cast to *scale_dtype*, as the per-entry scales are); the
+    scale is then multiplied by the transform's sign.
+    """
+    mode_qpoint_map = symmetry_maps["mode_qpoint_map"]
+    mode_case_map = symmetry_maps["mode_case_map"]
+    mode_case_scale = symmetry_maps.get("mode_case_scale")
+    if mode_case_scale is None:
+        mode_case_scale = np.ones((n_q, mode_case_map.shape[1]), dtype=ones_dtype)
+
+    s_idx = np.arange(s0, s1, dtype=np.int64)[:, None]
+    t_idx = np.arange(n_q, dtype=np.int64)[None, :]
+    s_sym = mode_qpoint_map[s_idx, s_idx]
+    t_sym = mode_qpoint_map[s_idx, t_idx]
+    pair_sym = s_sym * n_q + t_sym
+    c_sym = mode_case_map[s_idx, c0]
+    m_sign = mode_case_scale[s_idx, c0]
+    full_id = c_sym.astype(np.int64) * (n_q * n_q) + pair_sym
+    if entry_map is None:
+        eid = table_entry_ids[full_id]
+        esign = table_entry_scales[full_id] * m_sign
+        return eid, esign, eid >= 0
+    pos, sign = entry_map.positions_and_signs(full_id)
+    esign = sign.astype(scale_dtype) * m_sign
+    return pos, esign, np.ones(pos.shape, dtype=bool)
+
+
 def _unpack_arithmetic_canonical_matrices(
     table_data: np.ndarray,
     canon_cases: np.ndarray,
     recon: dict[str, Any],
     q_order: int,
     dim: int,
+    *,
+    window: int | None = None,
 ) -> np.ndarray:
-    """Vectorized unpacking of canonical case matrices from arithmetic ORBIT data."""
-    from volumential.tables.orbits import (
-        decode_mode_axes_all,
-        evaluate_case_compact_arithmetic_entries,
-    )
+    """Unpack canonical case matrices from arithmetic ORBIT data, a window of rows at a time."""
+    from volumential.tables.orbits import ORBIT_BLOCK_WINDOW_ENTRIES, _window_rows
 
     n_tables = table_data.shape[0]
     n_q = q_order**dim
     n_orbits = len(canon_cases)
     out = np.empty((n_tables, n_orbits, n_q, n_q), dtype=table_data.dtype)
-
-    axes_raw = decode_mode_axes_all(n_q, q_order, dim)
-    s_raw = axes_raw[:, None, :]  # (n_q, 1, dim)
-    t_raw = axes_raw[None, :, :]  # (1, n_q, dim)
-
-    case_orbit_ranks = recon["case_orbit_ranks"]
-    case_axis_perm = recon["case_axis_perm"]
-    case_axis_sign = recon["case_axis_sign"]
-    case_axis_group = recon["case_axis_group"]
-    case_value_offsets = recon["case_value_offsets"]
-    axis_sign_power = recon["axis_sign_power"]
-    axis_direction_signs = recon["axis_direction_signs"]
-    direction_sign_axis = int(recon["direction_sign_axis"])
+    rows = _window_rows(n_q, ORBIT_BLOCK_WINDOW_ENTRIES if window is None else window)
 
     for o_idx, c0_raw in enumerate(canon_cases.tolist()):
-        entry_id, entry_sign = evaluate_case_compact_arithmetic_entries(
-            int(c0_raw),
-            s_raw=s_raw,
-            t_raw=t_raw,
-            case_orbit_ranks=case_orbit_ranks,
-            case_value_offsets=case_value_offsets,
-            case_axis_perm=case_axis_perm,
-            case_axis_sign=case_axis_sign,
-            case_axis_group=case_axis_group,
-            axis_sign_power=axis_sign_power,
-            axis_direction_signs=axis_direction_signs,
-            direction_sign_axis=direction_sign_axis,
-            q_order=q_order,
-            dim=dim,
-        )
-        out[:, o_idx, :, :] = table_data[:, entry_id] * entry_sign[None, :, :]
+        for s0 in range(0, n_q, rows):
+            s1 = min(n_q, s0 + rows)
+            entry_id, entry_sign = _arithmetic_block_window(
+                int(c0_raw), s0, s1, recon, q_order, dim
+            )
+            out[:, o_idx, s0:s1, :] = table_data[:, entry_id] * entry_sign[None, :, :]
 
-    return np.ascontiguousarray(out)
+    return out
 
 
 def _unpack_dense_canonical_matrices(
@@ -627,40 +680,40 @@ def _unpack_dense_canonical_matrices(
     table_entry_scales: np.ndarray,
     symmetry_maps: dict[str, np.ndarray],
     n_q: int,
+    *,
+    entry_map: Any = None,
+    window: int | None = None,
 ) -> np.ndarray:
-    """Vectorized unpacking of canonical case matrices from dense ORBIT maps."""
+    """Unpack canonical case matrices from dense ORBIT maps, a window of rows at a time.
+
+    The per-entry arrays *table_entry_ids* and *table_entry_scales* are
+    read, or, when *entry_map* (a
+    :class:`~volumential.tables.orbits.ReducedEntryMap`) is given, the
+    closed-form fold, with the sign in the dtype of *table_entry_scales*.
+    """
+    from volumential.tables.orbits import ORBIT_BLOCK_WINDOW_ENTRIES, _window_rows
+
     n_tables = table_data.shape[0]
     n_orbits = len(canon_cases)
-    mode_qpoint_map = symmetry_maps["mode_qpoint_map"]
-    mode_case_map = symmetry_maps["mode_case_map"]
-    mode_case_scale = symmetry_maps.get("mode_case_scale")
-    if mode_case_scale is None:
-        mode_case_scale = np.ones(
-            (n_q, mode_case_map.shape[1]), dtype=table_data.dtype
-        )
-
-    s_idx = np.arange(n_q, dtype=np.int64)[:, None]  # (n_q, 1)
-    t_idx = np.arange(n_q, dtype=np.int64)[None, :]  # (1, n_q)
-    s_sym = mode_qpoint_map[s_idx, s_idx]  # (n_q, 1)
-    t_sym = mode_qpoint_map[s_idx, t_idx]  # (n_q, n_q)
-    pair_sym = s_sym * n_q + t_sym  # (n_q, n_q)
+    rows = _window_rows(n_q, ORBIT_BLOCK_WINDOW_ENTRIES if window is None else window)
+    scale_dtype = np.asarray(table_entry_scales).dtype
 
     out = np.empty((n_tables, n_orbits, n_q, n_q), dtype=table_data.dtype)
     for o_idx, c0_raw in enumerate(canon_cases.tolist()):
-        c0 = int(c0_raw)
-        c_sym = mode_case_map[s_idx, c0]  # (n_q, 1)
-        m_sign = mode_case_scale[s_idx, c0]  # (n_q, 1)
-        full_id = c_sym * (n_q * n_q) + pair_sym
-        eid = table_entry_ids[full_id]
-        esign = table_entry_scales[full_id] * m_sign
-        valid = eid >= 0
-        safe_eid = np.where(valid, eid, 0)
-        vals = table_data[:, safe_eid] * esign[None, :, :]
-        if not np.all(valid):
-            vals = np.where(valid[None, :, :], vals, 0)
-        out[:, o_idx, :, :] = vals
+        for s0 in range(0, n_q, rows):
+            s1 = min(n_q, s0 + rows)
+            eid, esign, valid = _dense_block_window(
+                int(c0_raw), s0, s1, table_entry_ids, table_entry_scales,
+                symmetry_maps, n_q, scale_dtype, entry_map,
+                ones_dtype=table_data.dtype,
+            )
+            safe_eid = np.where(valid, eid, 0)
+            vals = table_data[:, safe_eid] * esign[None, :, :]
+            if not np.all(valid):
+                vals = np.where(valid[None, :, :], vals, 0)
+            out[:, o_idx, s0:s1, :] = vals
 
-    return np.ascontiguousarray(out)
+    return out
 
 
 def build_grouped_orbit_metadata(
@@ -719,66 +772,55 @@ def unpack_single_orbit_matrix(
     table_entry_scales: np.ndarray,
     symmetry_maps: dict[str, np.ndarray] | None,
 ) -> np.ndarray:
-    """Unpack one ``(n_q, n_q)`` canonical orbit matrix for ``(tlev, oid)`` on demand."""
+    """Unpack one ``(n_q, n_q)`` canonical orbit matrix for ``(tlev, oid)`` on demand.
+
+    Rows are filled a window at a time; a dense reconstruction that carries
+    an ``"entry_map"`` reads the reduced values through it instead of
+    through *table_entry_ids* and *table_entry_scales*.
+    """
+    from volumential.tables.orbits import ORBIT_BLOCK_WINDOW_ENTRIES, _window_rows
+
     n_q = int(orbit_meta.n_q_points)
     q_order = int(orbit_meta.quad_order)
     dim = int(orbit_meta.dim)
     c0 = int(orbit_meta.canon_cases[int(oid)])
     row_data = table_data_combined[int(tlev)]
     kind = reconstruction_info["kind"]
+    rows = _window_rows(n_q, ORBIT_BLOCK_WINDOW_ENTRIES)
 
     if kind in ("scalar-arithmetic-orbit", "signed-arithmetic-orbit"):
-        from volumential.tables.orbits import (
-            decode_mode_axes_all,
-            evaluate_case_compact_arithmetic_entries,
-        )
-
-        axes_raw = decode_mode_axes_all(n_q, q_order, dim)
-        entry_id, entry_sign = evaluate_case_compact_arithmetic_entries(
-            c0,
-            s_raw=axes_raw[:, None, :],
-            t_raw=axes_raw[None, :, :],
-            case_orbit_ranks=reconstruction_info["case_orbit_ranks"],
-            case_value_offsets=reconstruction_info["case_value_offsets"],
-            case_axis_perm=reconstruction_info["case_axis_perm"],
-            case_axis_sign=reconstruction_info["case_axis_sign"],
-            case_axis_group=reconstruction_info["case_axis_group"],
-            axis_sign_power=reconstruction_info["axis_sign_power"],
-            axis_direction_signs=reconstruction_info["axis_direction_signs"],
-            direction_sign_axis=int(reconstruction_info["direction_sign_axis"]),
-            q_order=q_order,
-            dim=dim,
-        )
-        mat = row_data[entry_id]
-        mat *= entry_sign
-        return np.ascontiguousarray(mat)
+        mat = np.empty((n_q, n_q), dtype=row_data.dtype)
+        for s0 in range(0, n_q, rows):
+            s1 = min(n_q, s0 + rows)
+            entry_id, entry_sign = _arithmetic_block_window(
+                c0, s0, s1, reconstruction_info, q_order, dim
+            )
+            part = row_data[entry_id]
+            part *= entry_sign
+            mat[s0:s1] = part
+        return mat
 
     assert symmetry_maps is not None
-    mode_qpoint_map = symmetry_maps["mode_qpoint_map"]
-    mode_case_map = symmetry_maps["mode_case_map"]
-    mode_case_scale = symmetry_maps.get("mode_case_scale")
-    if mode_case_scale is None:
-        mode_case_scale = np.ones(
-            (n_q, mode_case_map.shape[1]), dtype=row_data.dtype
+    entry_map = reconstruction_info.get("entry_map")
+    scale_dtype = np.asarray(table_entry_scales).dtype
+    out: np.ndarray | None = None
+    for s0 in range(0, n_q, rows):
+        s1 = min(n_q, s0 + rows)
+        eid, esign, valid = _dense_block_window(
+            c0, s0, s1, table_entry_ids, table_entry_scales, symmetry_maps,
+            n_q, scale_dtype, entry_map, ones_dtype=row_data.dtype,
         )
-
-    s_idx = np.arange(n_q, dtype=np.int64)[:, None]
-    t_idx = np.arange(n_q, dtype=np.int64)[None, :]
-    s_sym = mode_qpoint_map[s_idx, s_idx]
-    t_sym = mode_qpoint_map[s_idx, t_idx]
-    pair_sym = s_sym * n_q + t_sym
-
-    c_sym = mode_case_map[s_idx, c0]
-    m_sign = mode_case_scale[s_idx, c0]
-    full_id = c_sym * (n_q * n_q) + pair_sym
-    eid = table_entry_ids[full_id]
-    esign = table_entry_scales[full_id] * m_sign
-    valid = eid >= 0
-    safe_eid = np.where(valid, eid, 0)
-    vals = row_data[safe_eid] * esign
-    if not np.all(valid):
-        vals = np.where(valid, vals, 0)
-    return np.ascontiguousarray(vals)
+        safe_eid = np.where(valid, eid, 0)
+        vals = row_data[safe_eid] * esign
+        if not np.all(valid):
+            vals = np.where(valid, vals, 0)
+        if s0 == 0 and s1 == n_q:
+            return np.ascontiguousarray(vals)
+        if out is None:
+            out = np.empty((n_q, n_q), dtype=vals.dtype)
+        out[s0:s1] = vals
+    assert out is not None
+    return out
 
 
 def build_grouped_orbit_matrices(
@@ -815,6 +857,7 @@ def build_grouped_orbit_matrices(
             table_entry_scales,
             symmetry_maps,
             meta.n_q_points,
+            entry_map=reconstruction_info.get("entry_map"),
         )
 
     return GroupedOrbitMatrices(

@@ -61,8 +61,10 @@ from volumential.tables.mixed import (
 )
 from volumential.tables.orbit_kernels import fold_on_queue, unfold_on_queue
 from volumential.tables.orbits import (
+    ORBIT_BLOCK_WINDOW_ENTRIES,
     List1Gallery,
     OrbitStructure,
+    ReducedEntryMap,
     TreeBox,
     build_arithmetic_case_metadata,
     build_orbit_structure,
@@ -73,6 +75,7 @@ from volumential.tables.orbits import (
     evaluate_case_compact_arithmetic_entries,
     generate_list1_gallery,
     orbit_compact_ranks,
+    reduced_entry_map,
     unfold_reduced_entries,
 )
 from volumential.tables.table import (
@@ -104,6 +107,7 @@ from volumential.tables.windowed_rke import (
 __all__ = [
     "DUFFY_BUILD_ROUTINGS",
     "EXTERNAL_TABLE_BUILD_METHOD",
+    "ORBIT_BLOCK_WINDOW_ENTRIES",
     "TABLE_CACHE_SCHEMA_VERSION",
     "WINDOW_COVERAGE_RELATIVE_TOLERANCE",
     "DuffyBuildConfig",
@@ -122,6 +126,7 @@ __all__ = [
     "RKEAssemblyError",
     "RKEWindowConditioningError",
     "RKEWindowCoverageError",
+    "ReducedEntryMap",
     "TableDiscretization",
     "TableKernelBundle",
     "TableRequest",
@@ -167,6 +172,7 @@ __all__ = [
     "mixed_laplace_table",
     "normalize_near_field_tables",
     "orbit_compact_ranks",
+    "reduced_entry_map",
     "register_identity_table",
     "separable_windowed_channel_entries",
     "separable_windowed_channel_family_batch",

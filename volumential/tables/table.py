@@ -20,8 +20,10 @@ import hashlib
 from collections.abc import Mapping, Sequence
 import volumential.tables.orbits as gallery
 from volumential.tables.orbits import (
+    ORBIT_BLOCK_WINDOW_ENTRIES,
     _build_fast_scalar_arithmetic_orbit_reconstruction,
     _build_scalar_arithmetic_orbit_reconstruction,
+    reduced_entry_map,
 )
 import volumential.tables.duffy as squad
 from volumential.mesh.lagrange import (
@@ -2803,32 +2805,64 @@ def validate_near_field_tables(
     return root_extent, starting_level
 
 
-def _has_entries(table, entry_ids) -> bool:
-    if hasattr(table, "has_entry_data_for_full_indices"):
-        return bool(table.has_entry_data_for_full_indices(entry_ids))
-    return bool(np.all(np.isfinite(table.data[entry_ids])))
+def _has_entries(table, entry_ids, *, chunk=ORBIT_BLOCK_WINDOW_ENTRIES) -> bool:
+    """Whether *table* stores a finite value at every id of *entry_ids*.
+
+    Checked *chunk* ids at a time, so the check holds one chunk's
+    temporaries whatever the number of ids.
+    """
+    entry_ids = np.asarray(entry_ids)
+    step = max(1, int(chunk))
+    for start in range(0, max(1, entry_ids.size), step):
+        part = entry_ids[start:start + step]
+        if hasattr(table, "has_entry_data_for_full_indices"):
+            ok = bool(table.has_entry_data_for_full_indices(part))
+        else:
+            ok = bool(np.all(np.isfinite(table.data[part])))
+        if not ok:
+            return False
+    return True
 
 
 def _pack_level_tables(
-    table_levels, layout_entry_ids, layout_entry_scales, table_value_dtype
+    table_levels,
+    layout_entry_ids,
+    layout_entry_scales,
+    table_value_dtype,
+    *,
+    chunk=ORBIT_BLOCK_WINDOW_ENTRIES,
 ):
-    """Verify availability across levels and stack table values + normalizers."""
-    used_mask = layout_entry_ids >= 0
-    used_ids = layout_entry_ids[used_mask]
-    used_scales = layout_entry_scales[used_mask]
-    if len(used_ids) == 0:
+    """Verify availability across levels and stack table values + normalizers.
+
+    Row ``r`` of each level is the stored value at ``layout_entry_ids[r]``
+    times ``layout_entry_scales[r]``, zero where the id is negative; the
+    layout is read *chunk* rows at a time.
+    """
+    n_layout = len(layout_entry_ids)
+    step = max(1, int(chunk))
+    windows = [(start, min(n_layout, start + step)) for start in range(0, n_layout, step)]
+
+    def used(start, stop):
+        ids = layout_entry_ids[start:stop]
+        mask = ids >= 0
+        return mask, ids[mask]
+
+    if not any(np.any(layout_entry_ids[a:b] >= 0) for a, b in windows):
         raise RuntimeError("near-field reconstruction layout contains no entries")
-    if not _has_entries(table_levels[0], used_ids):
-        raise RuntimeError("near-field reconstruction layout references missing data")
-    for table in table_levels[1:]:
-        if not _has_entries(table, used_ids):
-            raise RuntimeError(
-                "near-field levels disagree on reconstruction layout availability"
-            )
+    for lev, table in enumerate(table_levels):
+        for a, b in windows:
+            _, ids = used(a, b)
+            if ids.size and not _has_entries(table, ids, chunk=step):
+                raise RuntimeError(
+                    "near-field reconstruction layout references missing data"
+                    if lev == 0
+                    else "near-field levels disagree on reconstruction layout "
+                    "availability"
+                )
 
     table0 = table_levels[0]
     n_lev = len(table_levels)
-    table_data = np.zeros((n_lev, len(layout_entry_ids)), dtype=table_value_dtype)
+    table_data = np.zeros((n_lev, n_layout), dtype=table_value_dtype)
     mode_nmlz = np.zeros(
         (n_lev, len(table0.mode_normalizers)), dtype=table0.mode_normalizers.dtype
     )
@@ -2837,12 +2871,16 @@ def _pack_level_tables(
         dtype=table0.kernel_exterior_normalizers.dtype,
     )
     for lev, table in enumerate(table_levels):
-        vals = (
-            table.get_entry_data_for_full_indices(used_ids)
-            if hasattr(table, "get_entry_data_for_full_indices")
-            else table.data[used_ids]
-        )
-        table_data[lev, used_mask] = vals * used_scales
+        for a, b in windows:
+            mask, ids = used(a, b)
+            if not ids.size:
+                continue
+            vals = (
+                table.get_entry_data_for_full_indices(ids)
+                if hasattr(table, "get_entry_data_for_full_indices")
+                else table.data[ids]
+            )
+            table_data[lev, a:b][mask] = vals * layout_entry_scales[a:b][mask]
         mode_nmlz[lev, :] = table.mode_normalizers
         ext_nmlz[lev, :] = table.kernel_exterior_normalizers
     return table_data, mode_nmlz, ext_nmlz
@@ -2926,6 +2964,10 @@ def _prepare_table_data_and_entry_map(table_levels):
                 np.empty(0, dtype=table_value_dtype),
                 fast_reconstruction_info,
             )
+
+        entry_map = reduced_entry_map(table0)
+        if entry_map is not None:
+            return _prepare_from_entry_map(table_levels, entry_map, table_value_dtype)
 
         table_entry_scales = np.ones(n_full_entries, dtype=table_value_dtype)
         orbit_info = (
@@ -3027,6 +3069,61 @@ def _prepare_table_data_and_entry_map(table_levels):
         exterior_mode_nmlz_combined,
         table_entry_ids,
         table_entry_scales,
+        reconstruction_info,
+    )
+
+
+def _prepare_from_entry_map(table_levels, entry_map, table_value_dtype):
+    """The List 1 payload of reduced tables whose symmetry has an orbit structure.
+
+    The same arrays as the generic preparation, but read through the
+    closed-form fold of *entry_map* a window at a time instead of through
+    per-entry arrays over the whole table: the returned per-entry id and
+    scale arrays are empty, and a dense reconstruction carries *entry_map*
+    under ``"entry_map"`` for the unpacking to read.
+    """
+    table0 = table_levels[0]
+    kept_entry_ids = entry_map.stored_ids
+    if len(kept_entry_ids) == 0:
+        raise RuntimeError("near-field table contains no canonical entries")
+    if not _has_entries(table0, kept_entry_ids):
+        raise RuntimeError(
+            "near-field table is missing finite values for canonical entries"
+        )
+    for table in table_levels[1:]:
+        if not _has_entries(table, kept_entry_ids):
+            raise RuntimeError(
+                "near-field levels disagree on canonical entry availability"
+            )
+
+    reconstruction_info = _build_scalar_arithmetic_orbit_reconstruction(table0)
+    if reconstruction_info is None:
+        reconstruction_info = {
+            "kind": "dense",
+            "metadata_bytes": int(kept_entry_ids.nbytes),
+            "entry_map": entry_map,
+        }
+        layout_entry_ids = np.asarray(kept_entry_ids, dtype=np.int64)
+        layout_entry_scales = np.ones(len(layout_entry_ids), dtype=table_value_dtype)
+    else:
+        layout_entry_ids = np.asarray(
+            reconstruction_info["layout_entry_ids"], dtype=np.int64
+        )
+        layout_entry_scales = np.asarray(
+            reconstruction_info["layout_entry_scales"], dtype=table_value_dtype
+        )
+
+    table_data_combined, mode_nmlz_combined, exterior_mode_nmlz_combined = (
+        _pack_level_tables(
+            table_levels, layout_entry_ids, layout_entry_scales, table_value_dtype
+        )
+    )
+    return (
+        table_data_combined,
+        mode_nmlz_combined,
+        exterior_mode_nmlz_combined,
+        np.empty(0, dtype=np.int32),
+        np.empty(0, dtype=table_value_dtype),
         reconstruction_info,
     )
 
