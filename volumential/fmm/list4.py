@@ -930,9 +930,9 @@ def _b3_canonical_laplace3d_bank(
                 (c, b, a),
             )
         )
-    needed_mis = sorted(needed_set)
-    mi_to_row = {mi: idx for idx, mi in enumerate(needed_mis)}
-    n_needed = len(needed_mis)
+    needed_indices = sorted(needed_set)
+    mi_to_row = {mi: idx for idx, mi in enumerate(needed_indices)}
+    n_needed = len(needed_indices)
 
     # Unpack symmetric unique-point values into full (n_needed, 6, fq, fq, fq).
     full = np.empty(
@@ -967,7 +967,7 @@ def _b3_canonical_laplace3d_bank(
         ((2, 1, 0), (tc, tb, ta)),
     )
 
-    for row_idx, (i, j, k) in enumerate(needed_mis):
+    for row_idx, (i, j, k) in enumerate(needed_indices):
         deg = i + j + k
         fac = facts[i] * facts[j] * facts[k]
         val = layers[deg][i][j] * fac
