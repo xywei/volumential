@@ -16,13 +16,18 @@ _EXPORT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "volumential._runtime.precision",
         (
+            "DEFAULT_PRECISION_POLICY",
+            "DynamicRangeCheck",
             "PrecisionMode",
+            "PrecisionPolicy",
             "PrecisionReport",
             "PrecisionStageError",
+            "PrecisionTier",
             "PrecisionTrace",
             "per_box_rescale",
             "per_box_unscale",
             "resolve_precision",
+            "select_precision",
         ),
     ),
     (
@@ -115,6 +120,7 @@ _EXPORTS: dict[str, str] = {
 __all__ = [
     "BDMK_KERNEL_IDS",
     "BDMK_SUMPY_SCALES",
+    "DEFAULT_PRECISION_POLICY",
     "PYDMK_KERNEL_IDS",
     "BDMKResult",
     "BDMKTreeLayout",
@@ -124,14 +130,17 @@ __all__ = [
     "DMKKernel",
     "DMKLevelSpec",
     "DMKPlanSpec",
+    "DynamicRangeCheck",
     "FlatironBoxDMKSolver",
     "HelmholtzDMKKernel",
     "LaplaceDMKKernel",
     "MaxwellDMKKernel",
     "PersistentPDMKTree",
     "PrecisionMode",
+    "PrecisionPolicy",
     "PrecisionReport",
     "PrecisionStageError",
+    "PrecisionTier",
     "PrecisionTrace",
     "PyDMKParticleSolver",
     "PyDMKVolumeSolver",
@@ -159,6 +168,7 @@ __all__ = [
     "pw_directional_colleague_translate",
     "resolve_precision",
     "select_dmk_parameters",
+    "select_precision",
     "tensor_contract_nd",
 ]
 

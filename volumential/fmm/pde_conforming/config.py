@@ -9,7 +9,10 @@ from typing import Any, Literal
 
 import numpy as np
 
-from volumential._runtime.precision import VALID_PRECISION_MODES
+from volumential._runtime.precision import (
+    VALID_PRECISION_MODES,
+    PrecisionPolicy,
+)
 
 #: Valid traversal modes accepted by :class:`PDEConformingConfig`.
 _VALID_TRAVERSAL_MODES: frozenset[str] = frozenset(
@@ -66,8 +69,11 @@ class PDEConformingConfig:
     :arg list1_stream_threshold_bytes: Host-stream List 1 tables above this size.
     :arg list1_svd_tol: Relative truncation tolerance for Wave-8a orbit SVD, or ``None``.
     :arg list1_svd_rank_ratio: Max low-rank-to-dense ratio to accept SVD compression.
-    :arg precision: Leaf precision policy (``"fp64"``, ``"fp32"``, ``"fp16"``, ``"mixed"``, ``"auto"``).
+    :arg precision: Leaf precision policy (``"fp64"``, ``"fp32"``, ``"fp16"``,
+        ``"fp16_mixed"``, ``"mixed"``, ``"auto"``).
     :arg precision_tol: Target accuracy tolerance for ``precision="auto"``.
+    :arg precision_policy: Optional :class:`~volumential._runtime.precision.PrecisionPolicy`
+        overriding auto thresholds and dynamic-range fallback bounds.
     :arg return_work_dtype: Keep outputs in narrow work dtype for ``fp32``/``fp16``.
     :arg list1_stream_gemm_threshold_bytes: L2 cache threshold for streamed GEMM path.
     :arg traversal_mode: Traversal strategy for List 1 setup: ``"boxtree"``
@@ -96,6 +102,7 @@ class PDEConformingConfig:
     list1_svd_rank_ratio: float = 0.65
     precision: str = "fp64"
     precision_tol: float | None = None
+    precision_policy: PrecisionPolicy | None = None
     return_work_dtype: bool = False
     list1_stream_gemm_threshold_bytes: int = 16 * 1024 * 1024
     traversal_mode: Literal[
@@ -120,6 +127,13 @@ class PDEConformingConfig:
                 f"unknown precision={self.precision!r}; expected one of {sorted(VALID_PRECISION_MODES)}"
             )
         _validate_float_range(self.precision_tol, "precision_tol", allow_none=True)
+        if self.precision_policy is not None and not isinstance(
+            self.precision_policy, PrecisionPolicy
+        ):
+            raise TypeError(
+                f"precision_policy must be a PrecisionPolicy or None, "
+                f"got {type(self.precision_policy).__name__}"
+            )
         if not isinstance(self.return_work_dtype, bool):
             raise TypeError(f"return_work_dtype must be a bool, got {type(self.return_work_dtype).__name__}")
         _validate_nonneg_int(self.list1_stream_gemm_threshold_bytes, "list1_stream_gemm_threshold_bytes")

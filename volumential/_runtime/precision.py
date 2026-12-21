@@ -1,26 +1,35 @@
 # SPDX-License-Identifier: MIT
-"""Shared precision-adaptive resolver, telemetry, and per-box FP16 rescaling.
+"""Shared precision-adaptive policy, telemetry, and per-box FP16 rescaling.
 
 Layer 0 runtime helper shared across DMK and FMM solvers in ``volumential``.
 Provides:
 
+- :class:`PrecisionPolicy`, :class:`DynamicRangeCheck`, and
+  :func:`select_precision`: tolerance-driven precision selection mapping
+  requested tolerances to verified storage and compute dtypes
+  (``tol < 1e-6 -> fp64``, ``1e-6 <= tol < 1e-3 -> fp32``,
+  ``tol >= 1e-3 -> fp16_mixed`` with FP32 accumulation), complete with
+  dynamic-range / overflow safety guards and automatic fallback to FP32 or
+  FP64 when values exceed the FP16 safe envelope.
 - :func:`resolve_precision`: maps ``precision in {"auto", "fp64", "fp32",
-  "fp16", "mixed"}`` and a target tolerance ``eps`` to a concrete
-  :class:`PrecisionReport` (integrating with ``loopty.precision`` when
-  installed, with deterministic built-in rules).
+  "fp16", "fp16_mixed", "mixed"}`` and a target tolerance ``eps`` to a
+  concrete :class:`PrecisionReport` (integrating with ``loopty.precision``
+  when installed, with deterministic built-in rules).
 - :func:`per_box_rescale` and :func:`per_box_unscale`: host per-box rescaled
   IEEE-754 ``float16`` storage with ``float32`` scales that prevents FP16
   overflow and underflow across arbitrary finite dynamic ranges.
 - :func:`per_box_rescale_device` and :func:`per_box_unscale_device`:
   device-resident Loopty kernels storing bit-exact IEEE-754 binary16
   ``uint16`` values (2 bytes/element) alongside per-box ``float32`` scales.
-- :class:`PrecisionTrace` and :func:`compute_stage_rel_l2`: optional
-  stage-by-stage accuracy diagnostics against an FP64 reference pass.
+- :class:`PrecisionTrace` and :func:`compute_stage_rel_l2`: lightweight
+  precision observability and optional stage-by-stage accuracy diagnostics
+  against an FP64 reference pass.
 """
 
 from __future__ import annotations
 
 import importlib
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -33,19 +42,398 @@ if TYPE_CHECKING:
     import pyopencl.array as cla
 
 
-PrecisionMode = Literal["auto", "fp64", "fp32", "fp16", "mixed"]
+PrecisionMode = Literal["auto", "fp64", "fp32", "fp16", "fp16_mixed", "mixed"]
 ResolvedPrecisionMode = Literal["fp64", "fp32", "fp16", "mixed"]
+PrecisionTier = Literal["fp64", "fp32", "fp16_mixed", "mixed"]
 
 #: Valid user-facing precision mode strings.
 VALID_PRECISION_MODES: frozenset[str] = frozenset(
-    {"auto", "fp64", "fp32", "fp16", "mixed"}
+    {"auto", "fp64", "fp32", "fp16", "fp16_mixed", "mixed"}
 )
 
 #: Threshold below which ``precision="auto"`` selects FP64.
 AUTO_FP64_MAX_EPS: float = 1e-6
 
-#: Threshold below which ``precision="auto"`` selects FP32 (at or above -> FP16).
+#: Threshold below which ``precision="auto"`` selects FP32 (else FP16-mixed).
 AUTO_FP32_MAX_EPS: float = 1e-3
+
+#: Largest finite IEEE-754 binary16 normal value.
+FP16_MAX_NORMAL: float = 65504.0
+
+#: Smallest positive IEEE-754 binary16 normal value (:math:`2^{-14}`).
+FP16_MIN_NORMAL: float = 6.103515625e-5
+
+#: Largest finite IEEE-754 binary32 normal value.
+FP32_MAX_NORMAL: float = float(np.finfo(np.float32).max)
+
+#: Smallest positive IEEE-754 binary32 normal value.
+FP32_MIN_NORMAL: float = float(np.finfo(np.float32).tiny)
+
+
+@dataclass(frozen=True)
+class DynamicRangeCheck:
+    """Result of evaluating numerical dynamic range against FP16/FP32 envelopes.
+
+    Attributes
+    ----------
+    max_abs:
+        Maximum observed magnitude (``0.0`` for all-zero/empty inputs).
+    min_nonzero_abs:
+        Smallest positive magnitude (or smallest nonzero box scale for per-box
+        checks; ``0.0`` when all values are zero).
+    dynamic_range:
+        Observed ratio ``max_abs / min_nonzero_abs`` (``1.0`` for constant or
+        all-zero inputs).
+    fp16_safe:
+        Whether the data lies strictly inside the policy's FP16 safe envelope.
+    fp32_safe:
+        Whether the data lies strictly inside the policy's FP32 safe envelope.
+    safety_margin:
+        Dimensionless safety margin relative to the tightest FP16 constraint
+        (``>= 1.0`` means inside the safe envelope; ``< 1.0`` triggers safe
+        fallback).
+    reason:
+        Short diagnostic tag when ``fp16_safe`` is ``False``, else ``None``.
+    """
+
+    max_abs: float
+    min_nonzero_abs: float
+    dynamic_range: float
+    fp16_safe: bool
+    fp32_safe: bool
+    safety_margin: float
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class PrecisionPolicy:
+    """Tolerance-driven precision selection policy with FP16 overflow guards.
+
+    Maps a target relative tolerance ``tol`` to one of three verified accuracy
+    tiers:
+
+    - ``tol < fp64_max_tol`` (default ``1e-6``): ``fp64`` (10--14 digits)
+    - ``fp64_max_tol <= tol < fp32_max_tol`` (default ``1e-3``): ``fp32``
+      (5--6 digits; FP32 storage and compute)
+    - ``tol >= fp32_max_tol``: ``fp16_mixed`` (2--3 digits; IEEE-754 FP16
+      table/near-field storage with FP32 accumulation and automatic dynamic
+      range/overflow fallback)
+
+    Attributes
+    ----------
+    fp64_max_tol:
+        Strict upper tolerance bound for automatic ``fp64`` selection.
+    fp32_max_tol:
+        Strict upper tolerance bound for automatic ``fp32`` selection;
+        tolerances at or above this threshold select ``fp16_mixed``.
+    fp16_max_abs:
+        Safe unscaled magnitude ceiling for direct FP16 values (defaults to
+        ``32768.0``, half of ``FP16_MAX_NORMAL``).
+    fp16_min_normal:
+        Safe positive normal floor for direct unscaled FP16 values.
+    fp16_max_dynamic_range:
+        Maximum safe dynamic range ratio ``max_abs / min_nonzero_abs`` for
+        FP16 storage before falling back to FP32.
+    fp32_scale_max_abs:
+        Safe ceiling for per-box ``float32`` scale factors (well below
+        ``FP32_MAX_NORMAL``) to avoid overflow in rescaled FP16 or FP32.
+    fp32_scale_min_abs:
+        Safe positive floor for per-box ``float32`` scale factors (well above
+        ``FP32_MIN_NORMAL``) to avoid underflow to zero.
+    use_per_box_rescaling:
+        Whether FP16 storage uses per-box ``float32`` rescaling (``True`` by
+        default in Volumential's DMK and PDE-conforming solvers).
+    allow_fallback:
+        Whether exceeding the safe envelope automatically promotes FP16 to
+        FP32 (or FP32 to FP64 on FP32 scale overflow/underflow).
+    """
+
+    fp64_max_tol: float = AUTO_FP64_MAX_EPS
+    fp32_max_tol: float = AUTO_FP32_MAX_EPS
+    fp16_max_abs: float = 32768.0
+    fp16_min_normal: float = FP16_MIN_NORMAL
+    fp16_max_dynamic_range: float = 1e4
+    fp32_scale_max_abs: float = 1e34
+    fp32_scale_min_abs: float = 1e-34
+    use_per_box_rescaling: bool = True
+    allow_fallback: bool = True
+
+    def __post_init__(self) -> None:
+        """Validate policy thresholds and envelope bounds."""
+        for name in (
+            "fp64_max_tol",
+            "fp32_max_tol",
+            "fp16_max_abs",
+            "fp16_min_normal",
+            "fp16_max_dynamic_range",
+            "fp32_scale_max_abs",
+            "fp32_scale_min_abs",
+        ):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} must be positive and finite, got {val!r}")
+        if self.fp64_max_tol > self.fp32_max_tol:
+            raise ValueError(
+                f"fp64_max_tol ({self.fp64_max_tol}) must be <= "
+                f"fp32_max_tol ({self.fp32_max_tol})"
+            )
+        if self.fp16_max_abs > FP16_MAX_NORMAL:
+            raise ValueError(
+                f"fp16_max_abs ({self.fp16_max_abs}) exceeds "
+                f"FP16_MAX_NORMAL ({FP16_MAX_NORMAL})"
+            )
+        if self.fp32_scale_max_abs > FP32_MAX_NORMAL:
+            raise ValueError(
+                f"fp32_scale_max_abs ({self.fp32_scale_max_abs}) exceeds "
+                f"FP32_MAX_NORMAL ({FP32_MAX_NORMAL})"
+            )
+
+    def check_dynamic_range(
+        self,
+        values: np.ndarray | None = None,
+        *,
+        max_abs: float | None = None,
+        min_nonzero_abs: float | None = None,
+        dynamic_range: float | None = None,
+        per_box: bool | None = None,
+    ) -> DynamicRangeCheck:
+        """Evaluate whether *values* or scalar bounds fit the FP16/FP32 envelope.
+
+        Parameters
+        ----------
+        values:
+            Optional NumPy array of box or field values to inspect.
+        max_abs:
+            Optional precomputed maximum magnitude.
+        min_nonzero_abs:
+            Optional precomputed minimum nonzero magnitude.
+        dynamic_range:
+            Optional precomputed dynamic range ratio ``max_abs / min_nonzero_abs``.
+        per_box:
+            Override :attr:`use_per_box_rescaling` for this check.
+
+        Returns
+        -------
+        DynamicRangeCheck
+            Safety verdict, dimensionless safety margin, and fallback reason.
+        """
+        use_box = self.use_per_box_rescaling if per_box is None else bool(per_box)
+
+        obs_max = 0.0
+        obs_min_scale = 0.0
+        obs_min_nz = 0.0
+        check_dyn_ratio = False
+        obs_dyn = 1.0
+
+        if values is not None:
+            arr = np.asarray(values)
+            if arr.size == 0:
+                return DynamicRangeCheck(
+                    max_abs=0.0,
+                    min_nonzero_abs=0.0,
+                    dynamic_range=1.0,
+                    fp16_safe=True,
+                    fp32_safe=True,
+                    safety_margin=float("inf"),
+                    reason=None,
+                )
+            if np.iscomplexobj(arr):
+                finite_ok = bool(
+                    np.all(np.isfinite(np.real(arr)))
+                    and np.all(np.isfinite(np.imag(arr)))
+                )
+                if not finite_ok:
+                    return DynamicRangeCheck(
+                        max_abs=float("inf"),
+                        min_nonzero_abs=0.0,
+                        dynamic_range=float("inf"),
+                        fp16_safe=False,
+                        fp32_safe=False,
+                        safety_margin=0.0,
+                        reason="nonfinite_values",
+                    )
+                abs_arr = np.abs(arr)
+            else:
+                if not np.all(np.isfinite(arr)):
+                    return DynamicRangeCheck(
+                        max_abs=float("inf"),
+                        min_nonzero_abs=0.0,
+                        dynamic_range=float("inf"),
+                        fp16_safe=False,
+                        fp32_safe=False,
+                        safety_margin=0.0,
+                        reason="nonfinite_values",
+                    )
+                abs_arr = np.abs(arr)
+
+            obs_max = float(np.max(abs_arr))
+            if obs_max == 0.0:
+                return DynamicRangeCheck(
+                    max_abs=0.0,
+                    min_nonzero_abs=0.0,
+                    dynamic_range=1.0,
+                    fp16_safe=True,
+                    fp32_safe=True,
+                    safety_margin=float("inf"),
+                    reason=None,
+                )
+
+            if use_box and abs_arr.ndim >= 2:
+                box_max = np.max(abs_arr.reshape(abs_arr.shape[0], -1), axis=1)
+                nz_boxes = box_max[box_max > 0.0]
+                obs_min_scale = float(np.min(nz_boxes)) if nz_boxes.size else obs_max
+                obs_min_nz = obs_min_scale
+                obs_dyn = obs_max / obs_min_scale if obs_min_scale > 0.0 else 1.0
+            else:
+                nz = abs_arr[abs_arr > 0.0]
+                obs_min_nz = float(np.min(nz)) if nz.size else obs_max
+                obs_min_scale = obs_max if use_box else obs_min_nz
+                obs_dyn = obs_max / obs_min_nz if obs_min_nz > 0.0 else 1.0
+                if not use_box:
+                    check_dyn_ratio = True
+
+        if max_abs is not None:
+            m_val = float(max_abs)
+            if not math.isfinite(m_val) or m_val < 0.0:
+                return DynamicRangeCheck(
+                    max_abs=float("inf"),
+                    min_nonzero_abs=0.0,
+                    dynamic_range=float("inf"),
+                    fp16_safe=False,
+                    fp32_safe=False,
+                    safety_margin=0.0,
+                    reason="nonfinite_values",
+                )
+            obs_max = max(obs_max, m_val)
+            if obs_min_scale == 0.0 and m_val > 0.0:
+                obs_min_scale = m_val
+
+        if min_nonzero_abs is not None:
+            mn_val = float(min_nonzero_abs)
+            if not math.isfinite(mn_val) or mn_val < 0.0:
+                return DynamicRangeCheck(
+                    max_abs=obs_max,
+                    min_nonzero_abs=0.0,
+                    dynamic_range=float("inf"),
+                    fp16_safe=False,
+                    fp32_safe=False,
+                    safety_margin=0.0,
+                    reason="nonfinite_values",
+                )
+            if mn_val > 0.0:
+                obs_min_nz = mn_val if obs_min_nz == 0.0 else min(obs_min_nz, mn_val)
+                obs_min_scale = (
+                    mn_val if obs_min_scale == 0.0 else min(obs_min_scale, mn_val)
+                )
+                if obs_max > 0.0:
+                    obs_dyn = max(obs_dyn, obs_max / obs_min_nz)
+                    check_dyn_ratio = True
+
+        if dynamic_range is not None:
+            dr_val = float(dynamic_range)
+            if not math.isfinite(dr_val) or dr_val < 0.0:
+                return DynamicRangeCheck(
+                    max_abs=obs_max,
+                    min_nonzero_abs=obs_min_nz,
+                    dynamic_range=float("inf"),
+                    fp16_safe=False,
+                    fp32_safe=True,
+                    safety_margin=0.0,
+                    reason="fp16_dynamic_range_exceeded",
+                )
+            obs_dyn = max(obs_dyn, dr_val)
+            check_dyn_ratio = True
+
+        if obs_max == 0.0 and not check_dyn_ratio:
+            return DynamicRangeCheck(
+                max_abs=0.0,
+                min_nonzero_abs=0.0,
+                dynamic_range=1.0,
+                fp16_safe=True,
+                fp32_safe=True,
+                safety_margin=float("inf"),
+                reason=None,
+            )
+
+        m_f32_hi = (
+            self.fp32_scale_max_abs / obs_max if obs_max > 0.0 else float("inf")
+        )
+        m_f32_lo = (
+            obs_min_scale / self.fp32_scale_min_abs
+            if obs_min_scale > 0.0
+            else float("inf")
+        )
+        fp32_safe = (m_f32_hi >= 1.0) and (m_f32_lo >= 1.0)
+
+        if not use_box and obs_max > 0.0:
+            m_f16_hi = self.fp16_max_abs / obs_max
+            m_f16_lo = obs_max / self.fp16_min_normal
+        else:
+            m_f16_hi = m_f32_hi
+            m_f16_lo = m_f32_lo
+
+        m_dyn = (
+            self.fp16_max_dynamic_range / obs_dyn
+            if (check_dyn_ratio and obs_dyn > 0.0)
+            else float("inf")
+        )
+
+        safety_margin = min(m_f32_hi, m_f32_lo, m_f16_hi, m_f16_lo, m_dyn)
+        reason: str | None = None
+        if m_f32_hi < 1.0:
+            reason = "fp32_scale_overflow"
+        elif m_f32_lo < 1.0:
+            reason = "fp32_scale_underflow"
+        elif not use_box and m_f16_hi < 1.0:
+            reason = "fp16_unscaled_overflow"
+        elif not use_box and m_f16_lo < 1.0:
+            reason = "fp16_unscaled_underflow"
+        elif m_dyn < 1.0:
+            reason = "fp16_dynamic_range_exceeded"
+
+        fp16_safe = fp32_safe and (reason is None)
+        return DynamicRangeCheck(
+            max_abs=obs_max,
+            min_nonzero_abs=obs_min_nz,
+            dynamic_range=obs_dyn,
+            fp16_safe=fp16_safe,
+            fp32_safe=fp32_safe,
+            safety_margin=safety_margin,
+            reason=reason,
+        )
+
+    def select(
+        self,
+        tol: float | None = None,
+        *,
+        precision: PrecisionMode | str | None = "auto",
+        has_fp16: bool = True,
+        dtype: np.dtype | type | None = None,
+        is_complex: bool = False,
+        values: np.ndarray | None = None,
+        max_abs: float | None = None,
+        min_nonzero_abs: float | None = None,
+        dynamic_range: float | None = None,
+        per_box: bool | None = None,
+    ) -> PrecisionReport:
+        """Select a verified :class:`PrecisionReport` using this policy."""
+        return resolve_precision(
+            precision,
+            eps=tol,
+            has_fp16=has_fp16,
+            dtype=dtype,
+            is_complex=is_complex,
+            policy=self,
+            values=values,
+            max_abs=max_abs,
+            min_nonzero_abs=min_nonzero_abs,
+            dynamic_range=dynamic_range,
+            per_box=per_box,
+        )
+
+
+#: Default repository-wide tolerance-driven precision policy.
+DEFAULT_PRECISION_POLICY: PrecisionPolicy = PrecisionPolicy()
 
 
 @dataclass(frozen=True)
@@ -56,7 +444,7 @@ class PrecisionReport:
     ----------
     requested:
         User-requested precision mode (``"auto"``, ``"fp64"``, ``"fp32"``,
-        ``"fp16"``, or ``"mixed"``).
+        ``"fp16"``, ``"fp16_mixed"``, or ``"mixed"``).
     resolved:
         Concrete runtime precision mode (``"fp64"``, ``"fp32"``, ``"fp16"``,
         or ``"mixed"``).
@@ -65,8 +453,8 @@ class PrecisionReport:
     work_complex_dtype:
         Primary complex working dtype (``complex128`` or ``complex64``).
     storage_dtype:
-        Persistent box/proxy storage dtype (``float64``, ``float32``, or
-        ``float16`` for per-box rescaled 2-byte storage).
+        Persistent box/proxy/table storage dtype (``float64``, ``float32``,
+        or ``float16`` for per-box rescaled 2-byte storage).
     vram_ratio_vs_fp64:
         Estimated ratio of persistent expansion/storage VRAM relative to FP64.
     stage_dtypes:
@@ -75,7 +463,15 @@ class PrecisionReport:
         Optional target accuracy tolerance used when resolving ``"auto"``.
     source:
         Origin of the precision selection (``"explicit"``, ``"loopty"``,
-        or ``"builtin_rule"``).
+        ``"builtin_rule"``, ``"fallback_no_fp16"``, or
+        ``"fallback_dynamic_range"``).
+    dynamic_range_safety_margin:
+        Optional dimensionless margin relative to the FP16/FP32 safe envelope
+        (``>= 1.0`` inside envelope; ``< 1.0`` when fallback triggered).
+    fallback_reason:
+        Optional explanation if precision was promoted automatically (for
+        example ``"fp16_dynamic_range_exceeded"``, ``"fp32_scale_overflow"``,
+        or ``"device_no_fp16"``).
     """
 
     requested: PrecisionMode
@@ -87,6 +483,65 @@ class PrecisionReport:
     stage_dtypes: dict[str, str]
     eps: float | None = None
     source: str = "explicit"
+    dynamic_range_safety_margin: float | None = None
+    fallback_reason: str | None = None
+
+    @property
+    def tier(self) -> PrecisionTier:
+        """Canonical user-facing precision tier (``"fp16_mixed"`` for FP16+FP32)."""
+        if self.resolved == "fp16":
+            return "fp16_mixed"
+        return self.resolved
+
+    @property
+    def requested_tol(self) -> float | None:
+        """Target tolerance associated with this precision selection."""
+        return self.eps
+
+    @property
+    def vram_savings_vs_fp64(self) -> float:
+        """Estimated fractional VRAM reduction vs FP64 (``1 - ratio``)."""
+        return max(0.0, 1.0 - float(self.vram_ratio_vs_fp64))
+
+    @property
+    def table_dtype(self) -> str:
+        """Active storage dtype name for near-field tables and persistent proxies."""
+        return self.stage_dtypes.get("storage", self.storage_dtype.name)
+
+    @property
+    def near_field_dtype(self) -> str:
+        """Active compute/accumulation dtype name for near-field List 1 stages."""
+        return self.stage_dtypes.get(
+            "list1", self.stage_dtypes.get("local", self.work_real_dtype.name)
+        )
+
+    @property
+    def far_field_dtype(self) -> str:
+        """Active compute dtype name for far-field / plane-wave stages."""
+        return self.stage_dtypes.get(
+            "p2m", self.stage_dtypes.get("upward", self.work_real_dtype.name)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of this precision report."""
+        return {
+            "requested": self.requested,
+            "resolved": self.resolved,
+            "tier": self.tier,
+            "requested_tol": self.eps,
+            "work_real_dtype": self.work_real_dtype.name,
+            "work_complex_dtype": self.work_complex_dtype.name,
+            "storage_dtype": self.storage_dtype.name,
+            "table_dtype": self.table_dtype,
+            "near_field_dtype": self.near_field_dtype,
+            "far_field_dtype": self.far_field_dtype,
+            "vram_ratio_vs_fp64": float(self.vram_ratio_vs_fp64),
+            "vram_savings_vs_fp64": self.vram_savings_vs_fp64,
+            "dynamic_range_safety_margin": self.dynamic_range_safety_margin,
+            "fallback_reason": self.fallback_reason,
+            "source": self.source,
+            "stage_dtypes": dict(self.stage_dtypes),
+        }
 
 
 @dataclass(frozen=True)
@@ -102,10 +557,71 @@ class PrecisionStageError:
 
 @dataclass
 class PrecisionTrace:
-    """Stage-by-stage error telemetry recorded when ``trace_precision=True``."""
+    """Lightweight precision observability and optional stage error telemetry.
+
+    Exposes selected precision tier, requested tolerance, table / near-field /
+    far-field dtypes, measured or estimated VRAM savings versus FP64,
+    dynamic-range safety margin, any automatic fallback reason, and optional
+    per-stage accuracy comparisons against FP64 when ``trace_precision=True``.
+    """
 
     report: PrecisionReport
     stages: list[PrecisionStageError] = field(default_factory=list)
+    table_bytes: int | None = None
+    fp64_table_bytes: int | None = None
+    dynamic_range_safety_margin: float | None = None
+    fallback_reason: str | None = None
+
+    @property
+    def tier(self) -> PrecisionTier:
+        """Selected tier (``fp64``, ``fp32``, ``fp16_mixed``, or ``mixed``)."""
+        return self.report.tier
+
+    @property
+    def requested_tol(self) -> float | None:
+        """Requested accuracy tolerance, if any."""
+        return self.report.eps
+
+    @property
+    def table_dtype(self) -> str:
+        """Storage dtype used for persistent tables or proxy buffers."""
+        return self.report.table_dtype
+
+    @property
+    def near_field_dtype(self) -> str:
+        """Compute/accumulation dtype used for near-field List 1 evaluation."""
+        return self.report.near_field_dtype
+
+    @property
+    def far_field_dtype(self) -> str:
+        """Compute dtype used for far-field stages."""
+        return self.report.far_field_dtype
+
+    @property
+    def vram_savings_vs_fp64(self) -> float:
+        """Fractional VRAM savings vs FP64 (exact when byte counts are set)."""
+        if (
+            self.table_bytes is not None
+            and self.fp64_table_bytes is not None
+            and self.fp64_table_bytes > 0
+        ):
+            ratio = float(self.table_bytes) / float(self.fp64_table_bytes)
+            return max(0.0, 1.0 - ratio)
+        return self.report.vram_savings_vs_fp64
+
+    @property
+    def effective_safety_margin(self) -> float | None:
+        """Observed dynamic-range safety margin (trace override or report value)."""
+        if self.dynamic_range_safety_margin is not None:
+            return self.dynamic_range_safety_margin
+        return self.report.dynamic_range_safety_margin
+
+    @property
+    def effective_fallback_reason(self) -> str | None:
+        """Automatic fallback reason, if a precision fallback occurred."""
+        if self.fallback_reason is not None:
+            return self.fallback_reason
+        return self.report.fallback_reason
 
     def as_dict(self) -> dict[str, dict[str, Any]]:
         """Return a JSON-friendly dictionary keyed by stage name."""
@@ -117,6 +633,25 @@ class PrecisionTrace:
                 "ref_l2_norm": st.ref_l2_norm,
             }
             for st in self.stages
+        }
+
+    def summary(self) -> dict[str, Any]:
+        """Return a complete JSON-serializable precision observability summary."""
+        return {
+            "tier": self.tier,
+            "requested": self.report.requested,
+            "resolved": self.report.resolved,
+            "requested_tol": self.requested_tol,
+            "table_dtype": self.table_dtype,
+            "near_field_dtype": self.near_field_dtype,
+            "far_field_dtype": self.far_field_dtype,
+            "table_bytes": self.table_bytes,
+            "fp64_table_bytes": self.fp64_table_bytes,
+            "vram_savings_vs_fp64": self.vram_savings_vs_fp64,
+            "dynamic_range_safety_margin": self.effective_safety_margin,
+            "fallback_reason": self.effective_fallback_reason,
+            "source": self.report.source,
+            "stages": self.as_dict(),
         }
 
 
@@ -159,6 +694,7 @@ def _normalize_external_precision_name(raw: Any) -> ResolvedPrecisionMode | None
         "single": "fp32",
         "binary32": "fp32",
         "fp16": "fp16",
+        "fp16_mixed": "fp16",
         "float16": "fp16",
         "half": "fp16",
         "binary16": "fp16",
@@ -239,12 +775,18 @@ def _build_stage_dtypes(
 
 
 def resolve_precision(
-    precision: PrecisionMode | None = "fp64",
+    precision: PrecisionMode | str | None = "fp64",
     *,
     eps: float | None = None,
     has_fp16: bool = True,
     dtype: np.dtype | type | None = None,
     is_complex: bool = False,
+    policy: PrecisionPolicy | None = None,
+    values: np.ndarray | None = None,
+    max_abs: float | None = None,
+    min_nonzero_abs: float | None = None,
+    dynamic_range: float | None = None,
+    per_box: bool | None = None,
 ) -> PrecisionReport:
     """Resolve a precision mode into a concrete :class:`PrecisionReport`.
 
@@ -252,13 +794,15 @@ def resolve_precision(
     ----------
     precision:
         Requested mode: ``"fp64"`` (default), ``"fp32"``, ``"fp16"``,
-        ``"mixed"``, ``"auto"``, or ``None`` (which infers ``"fp32"`` when
-        *dtype* is ``np.float32`` and ``"fp64"`` otherwise).
+        ``"fp16_mixed"``, ``"mixed"``, ``"auto"``, or ``None`` (which infers
+        ``"fp32"`` when *dtype* is ``np.float32`` / ``np.complex64`` and
+        ``"fp64"`` otherwise).
     eps:
         Target accuracy tolerance used when ``precision="auto"``:
         ``eps < 1e-6 -> "fp64"``, ``1e-6 <= eps < 1e-3 -> "fp32"``,
-        ``eps >= 1e-3 -> "fp16"`` (falls back to ``"fp32"`` if
-        ``has_fp16=False``).
+        ``eps >= 1e-3 -> "fp16"`` (tier ``"fp16_mixed"``; falls back to
+        ``"fp32"`` if ``has_fp16=False`` or dynamic range exceeds the FP16
+        safe envelope).
     has_fp16:
         Whether FP16 storage is enabled on the target device.
     dtype:
@@ -266,14 +810,33 @@ def resolve_precision(
         honored when ``precision is None``.
     is_complex:
         Whether the PDE kernel itself is complex-valued.
+    policy:
+        Optional :class:`PrecisionPolicy` overriding tolerance thresholds and
+        dynamic-range / overflow guard bounds.
+    values:
+        Optional array whose dynamic range is verified against the policy's
+        FP16/FP32 safe envelope.
+    max_abs:
+        Optional precomputed maximum magnitude for dynamic-range guarding.
+    min_nonzero_abs:
+        Optional precomputed minimum nonzero magnitude for dynamic-range guarding.
+    dynamic_range:
+        Optional precomputed dynamic range ratio ``max_abs / min_nonzero_abs``.
+    per_box:
+        Override :attr:`PrecisionPolicy.use_per_box_rescaling` for the guard.
 
     Returns
     -------
     PrecisionReport
-        Resolved working/storage dtypes, VRAM ratio, and per-stage dtype map.
+        Resolved working/storage dtypes, VRAM ratio, per-stage dtype map,
+        dynamic-range safety margin, and any automatic fallback reason.
     """
+    pol = DEFAULT_PRECISION_POLICY if policy is None else policy
     if precision is None:
-        if dtype is not None and np.dtype(dtype) == np.dtype(np.float32):
+        if dtype is not None and np.dtype(dtype) in (
+            np.dtype(np.float32),
+            np.dtype(np.complex64),
+        ):
             req_mode: PrecisionMode = "fp32"
         else:
             req_mode = "fp64"
@@ -286,6 +849,7 @@ def resolve_precision(
         req_mode = precision  # type: ignore[assignment]
 
     source = "explicit"
+    fallback_reason: str | None = None
     if req_mode == "auto":
         if eps is None:
             resolved: ResolvedPrecisionMode = "fp64"
@@ -294,23 +858,67 @@ def resolve_precision(
             eps_val = float(eps)
             if not np.isfinite(eps_val) or eps_val <= 0.0:
                 raise ValueError(f"eps must be positive and finite, got {eps!r}")
-            ext = _try_external_auto_precision(eps_val, has_fp16=has_fp16)
+            ext = (
+                _try_external_auto_precision(eps_val, has_fp16=has_fp16)
+                if policy is None
+                else None
+            )
             if ext is not None:
                 resolved, source = ext
-            elif eps_val < AUTO_FP64_MAX_EPS:
+                if (
+                    resolved == "fp32"
+                    and not has_fp16
+                    and eps_val >= pol.fp32_max_tol
+                ):
+                    fallback_reason = "device_no_fp16"
+            elif eps_val < pol.fp64_max_tol:
                 resolved = "fp64"
                 source = "builtin_rule"
-            elif eps_val < AUTO_FP32_MAX_EPS:
+            elif eps_val < pol.fp32_max_tol:
                 resolved = "fp32"
                 source = "builtin_rule"
-            else:
-                resolved = "fp16" if has_fp16 else "fp32"
+            elif has_fp16:
+                resolved = "fp16"
                 source = "builtin_rule"
-    elif req_mode == "fp16" and not has_fp16:
-        resolved = "fp32"
-        source = "fallback_no_fp16"
+            else:
+                resolved = "fp32"
+                source = "builtin_rule"
+                fallback_reason = "device_no_fp16"
+    elif req_mode in ("fp16", "fp16_mixed"):
+        if has_fp16:
+            resolved = "fp16"
+        else:
+            resolved = "fp32"
+            source = "fallback_no_fp16"
+            fallback_reason = "device_no_fp16"
     else:
         resolved = req_mode
+
+    safety_margin: float | None = None
+    has_range_inputs = (
+        values is not None
+        or max_abs is not None
+        or min_nonzero_abs is not None
+        or dynamic_range is not None
+    )
+    if has_range_inputs:
+        dr_check = pol.check_dynamic_range(
+            values,
+            max_abs=max_abs,
+            min_nonzero_abs=min_nonzero_abs,
+            dynamic_range=dynamic_range,
+            per_box=per_box,
+        )
+        safety_margin = dr_check.safety_margin
+        if pol.allow_fallback:
+            if resolved == "fp16" and not dr_check.fp16_safe:
+                resolved = "fp32" if dr_check.fp32_safe else "fp64"
+                source = "fallback_dynamic_range"
+                fallback_reason = dr_check.reason or "fp16_dynamic_range_exceeded"
+            elif resolved in ("fp32", "mixed") and not dr_check.fp32_safe:
+                resolved = "fp64"
+                source = "fallback_dynamic_range"
+                fallback_reason = dr_check.reason or "fp32_scale_overflow"
 
     work_real, work_cplx, stor_dt, vram_ratio = _PRECISION_SPECS[resolved]
 
@@ -324,6 +932,77 @@ def resolve_precision(
         stage_dtypes=_build_stage_dtypes(resolved, is_complex=is_complex),
         eps=None if eps is None else float(eps),
         source=source,
+        dynamic_range_safety_margin=safety_margin,
+        fallback_reason=fallback_reason,
+    )
+
+
+def select_precision(
+    tol: float | None = None,
+    *,
+    precision: PrecisionMode | str | None = "auto",
+    policy: PrecisionPolicy | None = None,
+    has_fp16: bool = True,
+    dtype: np.dtype | type | None = None,
+    is_complex: bool = False,
+    values: np.ndarray | None = None,
+    max_abs: float | None = None,
+    min_nonzero_abs: float | None = None,
+    dynamic_range: float | None = None,
+    per_box: bool | None = None,
+) -> PrecisionReport:
+    """Select verified precision dtypes for target accuracy tolerance *tol*.
+
+    Convenience entry point to :class:`PrecisionPolicy` / :func:`resolve_precision`
+    defaulting to ``precision="auto"`` so callers can simply pass a target
+    tolerance (for example ``select_precision(1e-5)`` or
+    ``select_precision(1e-2, values=rho)``).
+
+    Parameters
+    ----------
+    tol:
+        Target relative error tolerance (``tol < 1e-6 -> fp64``,
+        ``1e-6 <= tol < 1e-3 -> fp32``, ``tol >= 1e-3 -> fp16_mixed``).
+    precision:
+        Requested mode (default ``"auto"``).
+    policy:
+        Optional :class:`PrecisionPolicy` instance (defaults to
+        :data:`DEFAULT_PRECISION_POLICY`).
+    has_fp16:
+        Whether FP16 storage is available on the target device.
+    dtype:
+        Optional legacy fallback dtype when ``precision is None``.
+    is_complex:
+        Whether the target operator is complex-valued.
+    values:
+        Optional array inspected by the dynamic-range / overflow guard.
+    max_abs:
+        Optional precomputed maximum magnitude.
+    min_nonzero_abs:
+        Optional precomputed minimum nonzero magnitude.
+    dynamic_range:
+        Optional precomputed dynamic range ratio ``max_abs / min_nonzero_abs``.
+    per_box:
+        Override :attr:`PrecisionPolicy.use_per_box_rescaling` for this call.
+
+    Returns
+    -------
+    PrecisionReport
+        Resolved precision report with ``tier``, dtypes, VRAM savings,
+        safety margin, and fallback diagnostics.
+    """
+    pol = DEFAULT_PRECISION_POLICY if policy is None else policy
+    return pol.select(
+        tol,
+        precision=precision,
+        has_fp16=has_fp16,
+        dtype=dtype,
+        is_complex=is_complex,
+        values=values,
+        max_abs=max_abs,
+        min_nonzero_abs=min_nonzero_abs,
+        dynamic_range=dynamic_range,
+        per_box=per_box,
     )
 
 
@@ -462,10 +1141,18 @@ def compute_stage_rel_l2(
 __all__ = [
     "AUTO_FP32_MAX_EPS",
     "AUTO_FP64_MAX_EPS",
+    "DEFAULT_PRECISION_POLICY",
+    "FP16_MAX_NORMAL",
+    "FP16_MIN_NORMAL",
+    "FP32_MAX_NORMAL",
+    "FP32_MIN_NORMAL",
     "VALID_PRECISION_MODES",
+    "DynamicRangeCheck",
     "PrecisionMode",
+    "PrecisionPolicy",
     "PrecisionReport",
     "PrecisionStageError",
+    "PrecisionTier",
     "PrecisionTrace",
     "ResolvedPrecisionMode",
     "compute_stage_rel_l2",
@@ -475,4 +1162,5 @@ __all__ = [
     "per_box_unscale",
     "per_box_unscale_device",
     "resolve_precision",
+    "select_precision",
 ]

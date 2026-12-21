@@ -18,6 +18,11 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
 
+from volumential._runtime.precision import (
+    PrecisionPolicy,
+    device_supports_fp16,
+    resolve_precision,
+)
 from volumential.dmk.kernels import (
     DMKKernel,
     HelmholtzDMKKernel,
@@ -112,6 +117,7 @@ class VolumeDMKList1Evaluator:
         potential_kind: int = 1,
         transform: str = "auto",
         case_encoding_bias: float = 1e-4,
+        dtype: np.dtype | type | None = None,
     ) -> None:
         if dmk_kernel.n_in != 1 or dmk_kernel.n_out != 1:
             raise ValueError(
@@ -142,9 +148,24 @@ class VolumeDMKList1Evaluator:
         self.potential_kind = int(potential_kind)
         self.transform = transform
         self.dmk_kernel = dmk_kernel
-        self.eval_dtype = np.dtype(np.complex128 if dmk_kernel.is_complex else np.float64)
+        build_dtype = np.dtype(np.complex128 if dmk_kernel.is_complex else np.float64)
+        if dtype is None:
+            self.eval_dtype = build_dtype
+        else:
+            req_dt = np.dtype(dtype)
+            if dmk_kernel.is_complex:
+                if req_dt in (np.dtype(np.float32), np.dtype(np.complex64)):
+                    self.eval_dtype = np.dtype(np.complex64)
+                elif req_dt in (np.dtype(np.float64), np.dtype(np.complex128)):
+                    self.eval_dtype = np.dtype(np.complex128)
+                else:
+                    raise ValueError(f"unsupported complex dtype={dtype!r}")
+            elif req_dt in (np.dtype(np.float32), np.dtype(np.float64)):
+                self.eval_dtype = req_dt
+            else:
+                raise ValueError(f"unsupported real dtype={dtype!r}")
 
-        raw_orbit = _unpack_raw_orbit_matrices(tables, self.eval_dtype)
+        raw_orbit = _unpack_raw_orbit_matrices(tables, build_dtype)
         canon_cases = raw_orbit.canon_cases
         assert canon_cases is not None
 
@@ -172,9 +193,9 @@ class VolumeDMKList1Evaluator:
                     orbit_delta_lev[o_idx] = -1
 
         n_active_levs = max_src_lev - min_src_lev + 1
-        fused_mats = np.empty((n_active_levs, n_orbits, self.n_q, self.n_q), dtype=self.eval_dtype)
-        fused_mode_nmlz = np.empty((n_active_levs, self.n_q), dtype=self.eval_dtype)
-        fused_ext_nmlz = np.zeros((n_active_levs, self.n_q), dtype=self.eval_dtype)
+        fused_mats = np.empty((n_active_levs, n_orbits, self.n_q, self.n_q), dtype=build_dtype)
+        fused_mode_nmlz = np.empty((n_active_levs, self.n_q), dtype=build_dtype)
+        fused_ext_nmlz = np.zeros((n_active_levs, self.n_q), dtype=build_dtype)
 
         is_laplace = isinstance(dmk_kernel, LaplaceDMKKernel)
         w_1d_unit = 0.5 * np.polynomial.legendre.leggauss(q_order)[1]
@@ -201,13 +222,13 @@ class VolumeDMKList1Evaluator:
                     raise ValueError(
                         f"near_field_table[{t_idx}] extent {tables[t_idx].source_box_extent} != box extent {b_s}"
                     )
-                t_g = raw_orbit.canonical_matrices[t_idx].astype(self.eval_dtype, copy=True)
-                ext_s = raw_orbit.exterior_mode_nmlz[t_idx].astype(self.eval_dtype, copy=True)
+                t_g = raw_orbit.canonical_matrices[t_idx].astype(build_dtype, copy=True)
+                ext_s = raw_orbit.exterior_mode_nmlz[t_idx].astype(build_dtype, copy=True)
             elif is_laplace:
-                t_g = raw_orbit.canonical_matrices[0].astype(self.eval_dtype, copy=True) * (ratio**2)
+                t_g = raw_orbit.canonical_matrices[0].astype(build_dtype, copy=True) * (ratio**2)
                 if dim == 2 and ratio != 1.0:
                     t_g = t_g + ((-0.5 / math.pi) * (ratio**2) * math.log(ratio)) * w_table0_ref[None, :, None]
-                ext_s = raw_orbit.exterior_mode_nmlz[0].astype(self.eval_dtype, copy=True) * (ratio**2)
+                ext_s = raw_orbit.exterior_mode_nmlz[0].astype(build_dtype, copy=True) * (ratio**2)
             else:
                 if abs(ratio - 1.0) > 1e-12:
                     raise ValueError(
@@ -215,10 +236,10 @@ class VolumeDMKList1Evaluator:
                         f"source_box_extent={table0_extent}, which does not match active leaf extent "
                         f"{b_s} (level {ell_s}). Pass a per-level list of tables covering all leaf levels."
                     )
-                t_g = raw_orbit.canonical_matrices[0].astype(self.eval_dtype, copy=True)
-                ext_s = raw_orbit.exterior_mode_nmlz[0].astype(self.eval_dtype, copy=True)
+                t_g = raw_orbit.canonical_matrices[0].astype(build_dtype, copy=True)
+                ext_s = raw_orbit.exterior_mode_nmlz[0].astype(build_dtype, copy=True)
 
-            fused_mode_nmlz[lev_idx] = w_s.astype(self.eval_dtype)
+            fused_mode_nmlz[lev_idx] = w_s.astype(build_dtype)
             if self.potential_kind == 2:
                 fused_ext_nmlz[lev_idx] = ext_s / w_s
 
@@ -228,9 +249,14 @@ class VolumeDMKList1Evaluator:
                 sigma = sigma_levels[min(ell_s + max(int(orbit_delta_lev[o_idx]), 0), max_tree_lev)]
                 w_smooth = np.asarray(
                     dmk_kernel.eval_smooth(np.ascontiguousarray(dx_st.reshape(dim, -1)), sigma),
-                    dtype=self.eval_dtype,
+                    dtype=build_dtype,
                 ).reshape(self.n_q, self.n_q)
                 fused_mats[lev_idx, o_idx] = t_g[o_idx] / w_s[:, None] - w_smooth
+
+        if self.eval_dtype != build_dtype:
+            fused_mats = np.ascontiguousarray(fused_mats.astype(self.eval_dtype))
+            fused_mode_nmlz = np.ascontiguousarray(fused_mode_nmlz.astype(self.eval_dtype))
+            fused_ext_nmlz = np.ascontiguousarray(fused_ext_nmlz.astype(self.eval_dtype))
 
         self.orbit_data, self.orbit_dev, self.list1_plan = _finalize_fused_list1_orbit_plan(
             queue, tree, raw_orbit, th,
@@ -273,6 +299,10 @@ def make_volume_dmk_solver(
     potential_kind: int = 1,
     transform: str = "auto",
     dtype: Any = np.float64,
+    precision: str | None = None,
+    precision_policy: PrecisionPolicy | None = None,
+    return_work_dtype: bool = False,
+    trace_precision: bool = False,
     case_encoding_bias: float = 1e-4,
     max_workspace_bytes: int | None = None,
 ) -> DMKBoxTreeSolver:
@@ -282,11 +312,27 @@ def make_volume_dmk_solver(
     if plan is None:
         max_lev = int(np.max(tree.box_levels.get(queue)))
         plan = select_dmk_parameters(dmk_kernel.dim, dmk_kernel, float(tree.root_extent), max_lev, eps=eps)
+    prec_report = resolve_precision(
+        precision,
+        eps=float(getattr(plan, "eps", eps)),
+        has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+        dtype=dtype if precision is None else None,
+        is_complex=bool(dmk_kernel.is_complex),
+        policy=precision_policy,
+    )
+    local_dtype = (
+        (np.complex128 if dmk_kernel.is_complex else np.float64)
+        if prec_report.resolved in ("fp64", "mixed")
+        else (np.complex64 if dmk_kernel.is_complex else np.float32)
+    )
     local_eval = VolumeDMKList1Evaluator(
         queue, tree, trav, dmk_kernel, plan, tables, quad_order=q_order,
         potential_kind=potential_kind, transform="auto", case_encoding_bias=case_encoding_bias,
+        dtype=local_dtype,
     )
     return DMKBoxTreeSolver(
         queue, tree, dmk_kernel, plan, trav=trav, q_order=q_order, dtype=dtype,
+        precision=precision, precision_policy=precision_policy,
+        return_work_dtype=return_work_dtype, trace_precision=trace_precision,
         transform=transform, local_evaluator=local_eval, max_workspace_bytes=max_workspace_bytes,
     )

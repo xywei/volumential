@@ -92,8 +92,36 @@ _TENSOR_OPS_EXPORTS = (
     "tensor_contract_nd",
 )
 
+_PRECISION_EXPORTS = (
+    "AUTO_FP32_MAX_EPS",
+    "AUTO_FP64_MAX_EPS",
+    "DEFAULT_PRECISION_POLICY",
+    "FP16_MAX_NORMAL",
+    "FP16_MIN_NORMAL",
+    "FP32_MAX_NORMAL",
+    "FP32_MIN_NORMAL",
+    "VALID_PRECISION_MODES",
+    "DynamicRangeCheck",
+    "PrecisionMode",
+    "PrecisionPolicy",
+    "PrecisionReport",
+    "PrecisionStageError",
+    "PrecisionTier",
+    "PrecisionTrace",
+    "ResolvedPrecisionMode",
+    "compute_stage_rel_l2",
+    "device_supports_fp16",
+    "per_box_rescale",
+    "per_box_rescale_device",
+    "per_box_unscale",
+    "per_box_unscale_device",
+    "resolve_precision",
+    "select_precision",
+)
+
 _LAZY_ATTRS: dict[str, str] = {
     **dict.fromkeys(_DEVICE_EXPORTS, "volumential._runtime.device"),
+    **dict.fromkeys(_PRECISION_EXPORTS, "volumential._runtime.precision"),
     **dict.fromkeys(_SCHEDULE_EXPORTS, "volumential._runtime.schedule"),
     **dict.fromkeys(_TENSOR_OPS_EXPORTS, "volumential._runtime.tensor_ops"),
 }

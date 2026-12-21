@@ -25,6 +25,7 @@ import pyopencl.array as cla
 
 from volumential._runtime.device import attach_event, to_host
 from volumential._runtime.precision import (
+    PrecisionPolicy,
     device_supports_fp16,
     per_box_unscale_device,
     resolve_precision,
@@ -717,6 +718,7 @@ def make_box_dmk_solver(
     transform: str = "auto",
     dtype: np.dtype | type = np.float64,
     precision: str | None = None,
+    precision_policy: PrecisionPolicy | None = None,
     return_work_dtype: bool = False,
     trace_precision: bool = False,
     max_workspace_bytes: int | None = None,
@@ -741,6 +743,7 @@ def make_box_dmk_solver(
         has_fp16=device_supports_fp16(getattr(queue, "device", None)),
         dtype=dtype if precision is None else None,
         is_complex=bool(dmk_kernel.is_complex),
+        policy=precision_policy,
     )
     local_eval = BoxDMKLocalEvaluator(
         queue, tree, dmk_kernel, plan, trav=trav, q_order=q_order, transform="auto",
@@ -749,6 +752,7 @@ def make_box_dmk_solver(
     return DMKBoxTreeSolver(
         queue, tree, dmk_kernel, plan, trav=trav, q_order=q_order, n_proxy=n_proxy,
         transform=transform, local_evaluator=local_eval, volume_projection=True,
-        dtype=dtype, precision=precision, return_work_dtype=return_work_dtype,
+        dtype=dtype, precision=precision, precision_policy=precision_policy,
+        return_work_dtype=return_work_dtype,
         trace_precision=trace_precision, max_workspace_bytes=max_workspace_bytes,
     )

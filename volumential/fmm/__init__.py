@@ -36,6 +36,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SumpyTimingFuture": ("volumential._runtime.device", "SumpyTimingFuture"),
     "inverse_id_map": ("volumential._runtime.device", "inverse_id_map"),
     "level_to_rscale": ("volumential._runtime.device", "level_to_rscale"),
+    # _runtime.precision
+    "DEFAULT_PRECISION_POLICY": (
+        "volumential._runtime.precision",
+        "DEFAULT_PRECISION_POLICY",
+    ),
+    "DynamicRangeCheck": ("volumential._runtime.precision", "DynamicRangeCheck"),
+    "PrecisionPolicy": ("volumential._runtime.precision", "PrecisionPolicy"),
+    "PrecisionReport": ("volumential._runtime.precision", "PrecisionReport"),
+    "PrecisionTrace": ("volumential._runtime.precision", "PrecisionTrace"),
+    "resolve_precision": ("volumential._runtime.precision", "resolve_precision"),
+    "select_precision": ("volumential._runtime.precision", "select_precision"),
     # fmm._base
     "NearFieldPayloadCacheMixin": (
         "volumential.fmm._base",
@@ -215,11 +226,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "DEFAULT_PRECISION_POLICY",
     "LIST4_UPSAMPLING",
     "VALID_FMM_TRAVERSAL_MODES",
     "VALID_NATIVE_TRAVERSAL_MODES",
     "BasePDEConformingEngine",
     "BoxIndexArray",
+    "DynamicRangeCheck",
     "ExpansionWranglerInterface",
     "FMMArray",
     "FMMLibBatchedStagesMixin",
@@ -244,6 +257,9 @@ __all__ = [
     "NearFieldPayloadCacheMixin",
     "PDEConformingBoxcodeEngine",
     "PDEConformingConfig",
+    "PrecisionPolicy",
+    "PrecisionReport",
+    "PrecisionTrace",
     "StageResult",
     "SumpyTimingFuture",
     "TreeIndependentDataForWranglerInterface",
@@ -268,7 +284,9 @@ __all__ = [
     "make_volume_fmm_wrangler",
     "normalize_list4_upsampling",
     "normalize_pde_conforming_config",
+    "resolve_precision",
     "select_chebyshev_mode_indices",
+    "select_precision",
     "validate_traversal_mode",
 ]
 
