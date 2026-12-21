@@ -931,6 +931,18 @@ class NearFieldInteractionTableManager:
             total = int(manifest["total_bytes"])
             if not self._table_exists("nearfield_cache_payload_chunks"):
                 return None
+            # the stored chunks must add up to the manifest's size before a
+            # buffer of that size is allocated (SQLite reads a BLOB's length
+            # without its content)
+            stored = self.datafile.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) "
+                "FROM nearfield_cache_payload_chunks WHERE dim=? "
+                "AND kernel_type=? AND q_order=? AND source_box_level=? "
+                "AND chunk_index >= 0 AND chunk_index < ?",
+                (*key, n_chunks),
+            ).fetchone()
+            if n_chunks < 1 or stored[0] != n_chunks or stored[1] != total:
+                return None
             payload = bytearray(total)
             offset = 0
             for index in range(n_chunks):
@@ -951,7 +963,8 @@ class NearFieldInteractionTableManager:
                 return None
             if (zlib.crc32(payload) & 0xFFFFFFFF) != int(manifest["crc32"]):
                 return None
-        except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        except (KeyError, TypeError, ValueError, OverflowError,
+                UnicodeDecodeError):
             return None
         return payload
 
