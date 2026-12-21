@@ -17,6 +17,8 @@ and FMMLib PDE-conforming leaf engines:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import product
 import math
 from typing import Any
 
@@ -36,38 +38,18 @@ def select_chebyshev_mode_indices(
     :arg q_order: Number of Gauss--Legendre nodes per axis.
     :arg truncation: One of ``"max"``, ``"euclidean"``, or ``"total"``.
     """
-    r2 = (q_order - 1) ** 2
-    modes: list[tuple[int, ...]] = []
-    if dim == 2:
-        for i in range(q_order):
-            for j in range(q_order):
-                if truncation == "max":
-                    keep = True
-                elif truncation == "euclidean":
-                    keep = (i * i + j * j) <= r2
-                elif truncation == "total":
-                    keep = (i + j) <= (q_order - 1)
-                else:
-                    raise ValueError(f"unknown truncation={truncation!r}")
-                if keep:
-                    modes.append((i, j))
-    elif dim == 3:
-        for i in range(q_order):
-            for j in range(q_order):
-                for k in range(q_order):
-                    if truncation == "max":
-                        keep = True
-                    elif truncation == "euclidean":
-                        keep = (i * i + j * j + k * k) <= r2
-                    elif truncation == "total":
-                        keep = (i + j + k) <= (q_order - 1)
-                    else:
-                        raise ValueError(f"unknown truncation={truncation!r}")
-                    if keep:
-                        modes.append((i, j, k))
-    else:
+    if dim not in (2, 3):
         raise NotImplementedError(f"dim={dim} not supported")
-    return modes
+    if truncation not in ("max", "euclidean", "total"):
+        raise ValueError(f"unknown truncation={truncation!r}")
+    r = q_order - 1
+    r2 = r * r
+    all_mi = product(range(q_order), repeat=dim)
+    if truncation == "max":
+        return list(all_mi)
+    if truncation == "euclidean":
+        return [mi for mi in all_mi if sum(c * c for c in mi) <= r2]
+    return [mi for mi in all_mi if sum(mi) <= r]
 
 
 def _mode_parity(mi: tuple[int, ...]) -> int:
@@ -79,27 +61,127 @@ def _mode_parity(mi: tuple[int, ...]) -> int:
     return p
 
 
+@lru_cache(maxsize=64)
+def _cheb_to_monomial_1d(max_deg: int) -> np.ndarray:
+    """Return ``(max_deg+1, max_deg+1)`` matrix converting Chebyshev ``T_k`` to monomials."""
+    mat = np.zeros((max_deg + 1, max_deg + 1), dtype=np.float64)
+    mat[0, 0] = 1.0
+    if max_deg >= 1:
+        mat[1, 1] = 1.0
+    for k in range(2, max_deg + 1):
+        mat[1 : k + 1, k] = 2.0 * mat[:k, k - 1]
+        mat[: k - 1, k] -= mat[: k - 1, k - 2]
+    mat.setflags(write=False)
+    return mat
+
+
+@lru_cache(maxsize=64)
+def _build_1d_gl_to_cheb_cached(
+    q: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Cached read-only 1D Gauss--Legendre-to-Chebyshev matrices on ``[-1/2, 1/2]``."""
+    t_gl, w_std = leggauss(q)
+    xi = np.ascontiguousarray(0.5 * t_gl)
+    w1 = np.ascontiguousarray(0.5 * w_std)
+    v_cheb = np.ascontiguousarray(chebvander(t_gl, q - 1))
+    c_mat = np.ascontiguousarray(np.linalg.inv(v_cheb))
+    for arr in (xi, w1, v_cheb, c_mat):
+        arr.setflags(write=False)
+    return xi, w1, v_cheb, c_mat
+
+
 def _build_1d_gl_to_cheb(
     q: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return ``(xi_unit, w_unit_1d, V_cheb_at_gl, C_gl_to_cheb)`` on ``[-1/2, 1/2]``."""
-    t_gl, w_std = leggauss(q)
-    xi = 0.5 * t_gl
-    w1 = 0.5 * w_std
-    v_cheb = chebvander(t_gl, q - 1)
-    c_mat = np.linalg.inv(v_cheb)
-    return xi, w1, np.ascontiguousarray(v_cheb), np.ascontiguousarray(c_mat)
+    xi, w1, v_cheb, c_mat = _build_1d_gl_to_cheb_cached(int(q))
+    return xi.copy(), w1.copy(), v_cheb.copy(), c_mat.copy()
+
+
+@lru_cache(maxsize=256)
+def _homogeneous_monomial_layer_data(
+    dim: int, deg: int
+) -> tuple[
+    list[tuple[int, ...]],
+    np.ndarray,
+    np.ndarray,
+    dict[tuple[int, ...], int],
+    tuple[np.ndarray, ...],
+]:
+    """Cached ``(layer_tuples, exps, parities, idx_map, idx_by_parity)`` for ``(dim, deg)``."""
+    if dim == 2:
+        lay = [(a, deg - a) for a in range(deg + 1)]
+    else:
+        lay = [
+            (a, b, deg - a - b)
+            for a in range(deg + 1)
+            for b in range(deg - a + 1)
+        ]
+    exps = np.asarray(lay, dtype=np.int32)
+    weights = np.array([1 << ax for ax in range(dim)], dtype=np.int32)
+    par = ((exps & 1) @ weights).astype(np.int32)
+    by_par = tuple(np.flatnonzero(par == p) for p in range(1 << dim))
+    for arr in (exps, par, *by_par):
+        arr.setflags(write=False)
+    idx_map = {e: i for i, e in enumerate(lay)}
+    return lay, exps, par, idx_map, by_par
 
 
 def _homogeneous_monomial_layer(dim: int, deg: int) -> list[tuple[int, ...]]:
     """Return all *dim*-dimensional monomial multi-indices of total degree *deg*."""
-    if dim == 2:
-        return [(a, deg - a) for a in range(deg + 1)]
-    return [
-        (a, b, deg - a - b)
-        for a in range(deg + 1)
-        for b in range(deg - a + 1)
-    ]
+    return list(_homogeneous_monomial_layer_data(dim, deg)[0])
+
+
+@lru_cache(maxsize=256)
+def _laplacian_parity_blocks(
+    dim: int, deg: int
+) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Cached parity-block minimum-norm right-inverses of ``-Delta`` on ``(dim, deg)``.
+
+    Every parity sector ``L_p`` of ``-Delta: P_{deg+2}^{(p)} -> P_{deg}^{(p)}``
+    has full row rank, so normal-equations ``L_p^T (L_p L_p^T)^{-1}`` (with thin
+    QR fallback at extreme degrees) matches ``np.linalg.pinv(L_p)`` to machine
+    precision (~``1e-16``) at >300x the speed of dense SVD.
+    """
+    _, exps_f, _, _, f_by_par = _homogeneous_monomial_layer_data(dim, deg)
+    _, exps_u, _, _, u_by_par = _homogeneous_monomial_layer_data(dim, deg + 2)
+    n_f = int(exps_f.shape[0])
+    sectors: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for p in range(1 << dim):
+        r_idx = f_by_par[p]
+        c_idx = u_by_par[p]
+        if r_idx.size == 0:
+            continue
+        inv_r = np.empty(n_f, dtype=np.int32)
+        inv_r[r_idx] = np.arange(r_idx.size, dtype=np.int32)
+        e_u = exps_u[c_idx]
+        L_p = np.zeros((r_idx.size, c_idx.size), dtype=np.float64)
+        for ax in range(dim):
+            a_ax = e_u[:, ax]
+            mask = a_ax >= 2
+            if not np.any(mask):
+                continue
+            j_loc = np.flatnonzero(mask)
+            b_exps = e_u[mask].copy()
+            b_exps[:, ax] -= 2
+            if dim == 2:
+                f_glob = b_exps[:, 0]
+            else:
+                ba = b_exps[:, 0]
+                f_glob = ba * (deg + 1) - (ba * (ba - 1)) // 2 + b_exps[:, 1]
+            a_f = a_ax[mask].astype(np.float64)
+            L_p[inv_r[f_glob], j_loc] += -4.0 * a_f * (a_f - 1.0)
+        try:
+            if deg <= 40:
+                s_p = np.ascontiguousarray(np.linalg.solve(L_p @ L_p.T, L_p).T)
+            else:
+                q_m, r_m = np.linalg.qr(L_p.T, mode="reduced")
+                s_p = np.ascontiguousarray(np.linalg.solve(r_m, q_m.T).T)
+        except np.linalg.LinAlgError:
+            s_p = np.ascontiguousarray(np.linalg.pinv(L_p, rcond=1e-14))
+        s_p.setflags(write=False)
+        sectors[p] = (r_idx, c_idx, s_p)
+    return sectors
 
 
 def _add_deriv_axes(alpha: tuple[int, ...], *axes: int) -> tuple[int, ...]:
@@ -114,25 +196,7 @@ _MAX_3D_SECOND_ORDER_HARM_DEG = 28
 
 
 def _required_harm_deg(dim: int, q: int, pde_order: int) -> int | None:
-    """Return the 3D target-degree rule, or ``None`` where none is established.
-
-    Only 3D second-order PDEs have a rule: :math:`p = \\min(3q - 5, 28)` for
-    ``q >= 3``. On the self box, any polynomial particular solution :math:`u_p`
-    of the full tensor Chebyshev interpolant has total degree up to
-    :math:`3(q - 1) + 2`, so the assembled List 1 remainder :math:`u - u_p`
-    carries smooth homogeneous-solution content up to about that degree,
-    which :math:`\\mathcal{H}_p` has to resolve at the nodes (see
-    ``doc/source/design-notes/pde-conforming-fmm.md``). From ``q = 4`` to 10
-    ``3q - 5`` stays well conditioned and matches the plain tables' accuracy;
-    above degree 28, 3D harmonic Taylor monomials lose binary64 conditioning
-    (e.g. ``p = 31`` at ``q = 12`` exceeds the ``1e-8`` projector residual
-    tolerance), so capping at ``p = 28`` keeps ``q = 12, 14, 16`` full-rank
-    with equilibrated residual ``< 3e-10`` and fast basis setup. At ``q = 3``
-    it gives ``p = 4``, the largest degree the 27 nodes accept, whose node
-    error was measured at 1.0 to 1.9 times the plain tables'; for that reason
-    ``pde_conforming="auto"`` runs the plain tables at ``q = 3`` in 3D, and
-    this degree applies only to an explicit request.
-    """
+    """Return the 3D target-degree rule ``min(3*q - 5, 28)``, or ``None``."""
     if dim == 3 and pde_order == 2 and q >= 3:
         return min(3 * q - 5, _MAX_3D_SECOND_ORDER_HARM_DEG)
     return None
@@ -146,25 +210,18 @@ def _default_harm_deg(dim: int, q: int, pde_order: int) -> int:
     if pde_order == 2:
         if q >= 4:
             return (2 * q - 1) if q >= 6 else (2 * q - 3)
-        if q == 3:
-            return 3
-        return 1
-    # 4th-order PDEs: unaliased full-rank degree bound on q^d GL grids.
+        return 3 if q == 3 else 1
     if q >= 5:
         return (2 * q - 5) if dim == 2 else min(2 * q - 5, q + 2)
     return max(q - 1, 1)
 
 
 _PROJECTOR_RANK_RTOL = 1e-12
-
-#: Largest max-row-sum norm of the active-mode projector ``P_act`` that muted
-#: stripping accepts; degree-priority pivots give at most about 10 up to q = 14.
 _MAX_P_ACT_NORM = 1e3
 
 
 def _grid_reflection_perms(q: int, dim: int) -> list[np.ndarray]:
-    """Return the node permutations of the *dim* axis reflections of the
-    lexicographically ordered :math:`q^d` tensor grid (axis 0 slowest)."""
+    """Return the node permutations of the *dim* axis reflections of the :math:`q^d` grid."""
     idx = np.arange(q**dim).reshape((q,) * dim)
     return [np.ascontiguousarray(np.flip(idx, axis=a).ravel()) for a in range(dim)]
 
@@ -172,15 +229,10 @@ def _grid_reflection_perms(q: int, dim: int) -> list[np.ndarray]:
 def _restrict_rows_to_parity(
     rows: np.ndarray, parity: int, perms: list[np.ndarray]
 ) -> np.ndarray:
-    """Return ``rows @ Pi_parity``: each row made exactly even or odd under every
-    grid reflection, one axis at a time (signs and sums are exact, so the
-    result's symmetry is exact, not merely to rounding)."""
+    """Return ``rows @ Pi_parity`` with exact symmetry under every axis reflection."""
     out = rows
     for ax, perm in enumerate(perms):
-        if (parity >> ax) & 1:
-            out = 0.5 * (out - out[:, perm])
-        else:
-            out = 0.5 * (out + out[:, perm])
+        out = 0.5 * (out - out[:, perm]) if ((parity >> ax) & 1) else 0.5 * (out + out[:, perm])
     return out
 
 
@@ -193,32 +245,7 @@ def _build_equilibrated_projector(
     *,
     col_parities: list[int] | None = None,
 ) -> np.ndarray:
-    """Compute the column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``.
-
-    ``V_H P_H`` is the :math:`W`-orthogonal projection of nodal values onto the
-    range of ``V_H`` (:math:`W` the Gauss--Legendre weights). The construction
-    is rank-revealing: from degree :math:`2q - 2` on (``q <= 6``; later for
-    larger ``q``) some homogeneous solutions vanish at every node of the
-    :math:`q^d` grid, so ``V_H`` loses rank there. Columns that are exactly zero
-    at the nodes, and singular directions of the column-equilibrated matrix
-    below ``_PROJECTOR_RANK_RTOL`` times the largest, are dropped; the nodal
-    projection is then unique and exact on everything the nodes can resolve.
-    Columns are not cut by norm otherwise: Sumpy's Taylor basis scales like
-    :math:`\\hat{x}^\\alpha / \\alpha!`, so genuine high-degree columns
-    are many orders of magnitude smaller than low-degree ones.
-    When ``V_H`` has full rank this is the plain left inverse,
-    ``P_H V_H = I``.
-
-    With *col_parities* (the axis-parity bitmask of every column, as from
-    :func:`_mode_parity`), the projector is built separately in each of the
-    :math:`2^d` parity sectors, with one rank cut relative to the largest
-    singular value overall, and every row is restricted exactly to its
-    column's parity. ``P_H`` is then block-diagonal by parity and
-    ``V_H P_H`` commutes with the grid reflections to rounding. Without it, a
-    single truncated SVD mixes the sectors through near-null directions and
-    breaks that symmetry at about machine epsilon over the smallest kept
-    relative singular value (about ``1e-9`` at ``q = 8``, ``p = 19``).
-    """
+    """Compute the column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``."""
     n_q, n_tgt_H = V_H.shape
     sw = np.sqrt(w_c_unit)
     V_H_w = V_H * sw[:, None]
@@ -237,23 +264,21 @@ def _build_equilibrated_projector(
             raise ValueError("col_parities does not match V_H or the q^d grid")
         perms = _grid_reflection_perms(q, dim)
         par_arr = np.asarray(col_parities, dtype=np.int64)
-        sectors = [
-            (int(p), np.flatnonzero(par_arr == p)) for p in np.unique(par_arr)
-        ]
-        # The sector construction is only valid for columns of pure parity.
-        sign = np.ones((len(perms), n_tgt_H))
-        for ax in range(len(perms)):
-            sign[ax] = np.where((par_arr >> ax) & 1, -1.0, 1.0)
+        sectors = [(int(p), np.flatnonzero(par_arr == p)) for p in np.unique(par_arr)]
         for ax, perm in enumerate(perms):
-            mism = np.max(np.abs(V_eq[perm, :] - sign[ax][None, :] * V_eq))
+            sign_ax = np.where((par_arr >> ax) & 1, -1.0, 1.0)
+            mism = np.max(np.abs(V_eq[perm, :] - sign_ax[None, :] * V_eq))
             if mism > 1e-12:
                 raise ValueError(
                     f"Basis H_{deg_H} columns do not have the stated parities "
                     f"on the {q}^{dim} grid (mismatch {mism:.2e})"
                 )
 
-    svds = [(p, cols, *np.linalg.svd(V_eq[:, cols], full_matrices=False))
-            for p, cols in sectors if cols.size]
+    svds = [
+        (p, cols, *np.linalg.svd(V_eq[:, cols], full_matrices=False))
+        for p, cols in sectors
+        if cols.size
+    ]
     s_max = max(float(s_h[0]) for _, _, _, s_h, _ in svds)
     P_H = np.zeros((n_tgt_H, n_q), dtype=np.result_type(V_eq.dtype, np.float64))
     rank = 0
@@ -267,16 +292,14 @@ def _build_equilibrated_projector(
             rows = _restrict_rows_to_parity(rows, p, perms)
         P_H[cols] = rows
 
-    err_eq = np.inf
-    if rank == n_tgt_H:
-        err_eq = np.max(
+    err_eq = (
+        np.max(
             np.abs((col_sc[:, None] * (P_H @ V_H - np.eye(n_tgt_H))) / col_sc[None, :])
         )
+        if rank == n_tgt_H
+        else np.inf
+    )
     if not err_eq < 1e-11:
-        # Rank-deficient or ill-conditioned: only V_H P_H is ever used, so check
-        # that the nodal projection reproduces the range, column by column
-        # relative to each column's size; directions near the rank tolerance
-        # leave residuals of about that relative size.
         err_eq = np.max(
             np.abs((V_H @ (P_H @ V_H) - V_H) * sw[:, None]) / col_sc[None, :]
         )
@@ -288,13 +311,7 @@ def _build_equilibrated_projector(
 def _mask_cross_parity(
     mat: np.ndarray, row_parities: list[int], col_parities: list[int]
 ) -> np.ndarray:
-    """Zero the entries of *mat* whose row and column parities differ.
-
-    For a parity block-diagonal ``P_H`` these entries are exactly zero in exact
-    arithmetic; in floating point a product ``P_H @ M`` leaves rounding of
-    the size of ``P_H``'s entries there, which would break the exact parity of
-    ``V_H (P_H @ M)``.
-    """
+    """Zero entries of *mat* whose row and column parities differ."""
     rp = np.asarray(row_parities, dtype=np.int64)
     cp = np.asarray(col_parities, dtype=np.int64)
     return np.where(rp[:, None] == cp[None, :], mat, 0)
@@ -310,13 +327,7 @@ def _eval_conforming_taylor_basis_numpy(
     col_indices: list[int] | None = None,
     out_dtype: np.dtype[Any] | None = None,
 ) -> np.ndarray | None:
-    """Evaluate a Sumpy ``LinearPDEConformingVolumeTaylorLocalExpansion`` directly in NumPy.
-
-    Avoids multi-minute SymPy/Loopy codegen of ``E2PFromSingleBox`` at high 3D
-    harmonic degrees (``deg_H >= 20``) while matching it to machine precision
-    (``< 1e-15``) for undifferentiated scalar base kernels. Returns ``None``
-    when the expansion or target kernel requires the general ``E2P`` fallback.
-    """
+    """Evaluate a Sumpy ``LinearPDEConformingVolumeTaylorLocalExpansion`` in NumPy."""
     import sumpy.expansion.local as sel
     import sumpy.symbolic as sym
 
@@ -324,7 +335,6 @@ def _eval_conforming_taylor_basis_numpy(
         return None
     if out_knl != out_knl.get_base_kernel():
         return None
-
     dim = int(out_knl.dim)
     if pts_scaled.shape[0] != dim:
         return None
@@ -332,21 +342,20 @@ def _eval_conforming_taylor_basis_numpy(
     kkw = kernel_extra_kwargs or {}
     bvec = sym.make_sym_vector("b", dim)
     post = out_knl.postprocess_at_target(sym.Integer(1), bvec)
-    bvec_syms = set(bvec)
-    if getattr(post, "free_symbols", set()) & bvec_syms:
+    if getattr(post, "free_symbols", set()) & set(bvec):
         return None
 
-    is_cplx = bool(out_knl.is_complex_valued) or any(
-        isinstance(v, complex) for v in kkw.values()
+    is_cplx = (
+        bool(out_knl.is_complex_valued)
+        or any(isinstance(v, complex) for v in kkw.values())
+        or (out_dtype is not None and np.dtype(out_dtype).kind == "c")
     )
-    if out_dtype is not None and np.dtype(out_dtype).kind == "c":
-        is_cplx = True
     work_dt = np.complex128 if is_cplx else np.float64
     subs: dict[Any, Any] = {}
     for k, v in kkw.items():
-        k_str = str(k)
-        subs[sym.Symbol(k_str)] = v
-        subs[sym.Symbol(f"_spatial_constant_{k_str}")] = v
+        ks = str(k)
+        subs[sym.Symbol(ks)] = v
+        subs[sym.Symbol(f"_spatial_constant_{ks}")] = v
 
     def _eval_scalar(expr: Any) -> float | complex:
         if subs and hasattr(expr, "subs"):
@@ -363,7 +372,7 @@ def _eval_conforming_taylor_basis_numpy(
     rs = float(rscale) if getattr(loc_exp, "use_rscale", True) else 1.0
     wr = loc_exp.expansion_terms_wrangler
     proj = wr.get_projection_matrix(sym.sympify(rs))
-    full_ids = list(wr.get_full_coefficient_identifiers())
+    full_ids = np.asarray(wr.get_full_coefficient_identifiers(), dtype=np.int32)
     n_full, n_stored = proj.shape
 
     proj_mat = np.zeros((n_full, n_stored), dtype=work_dt)
@@ -381,32 +390,301 @@ def _eval_conforming_taylor_basis_numpy(
 
     pts_rs = pts_scaled / rs
     max_d = int(loc_exp.order)
+    inv_fact = np.array(
+        [1.0 / math.factorial(k) for k in range(max_d + 1)], dtype=np.float64
+    )
     pows = [
-        [pts_rs[ax] ** k / math.factorial(k) for k in range(max_d + 1)]
+        np.vstack([pts_rs[ax] ** k * inv_fact[k] for k in range(max_d + 1)])
         for ax in range(dim)
     ]
-    n_q = int(pts_scaled.shape[1])
-    monomials = np.empty((n_q, n_full), dtype=np.float64)
-    for j, mi in enumerate(full_ids):
-        col = pows[0][mi[0]]
-        for ax in range(1, dim):
-            col = col * pows[ax][mi[ax]]
-        monomials[:, j] = col
-
-    res = scale_val * (monomials @ proj_mat)
-    return np.ascontiguousarray(res, dtype=work_dt)
+    monomials = pows[0][full_ids[:, 0]]
+    for ax in range(1, dim):
+        monomials = monomials * pows[ax][full_ids[:, ax]]
+    return np.ascontiguousarray(scale_val * (monomials.T @ proj_mat), dtype=work_dt)
 
 
 def _node_projection_lebesgue(V_H: np.ndarray, P_H: np.ndarray) -> float:
-    """Return the max-norm Lebesgue constant of the nodal projection ``V_H P_H``.
-
-    For any nodal field :math:`r`,
-    :math:`\\|(I - V_H P_H) r\\|_\\infty \\le (1 + \\Lambda)
-    \\min_{h \\in \\mathcal{H}_p} \\|r - h\\|_\\infty` at the nodes, so
-    :math:`\\Lambda` bounds how much the compression can amplify the part of
-    the assembled remainder that :math:`\\mathcal{H}_p` cannot represent.
-    """
+    """Return the max-norm Lebesgue constant of the nodal projection ``V_H P_H``."""
     return float(np.max(np.sum(np.abs(V_H @ P_H), axis=1)))
+
+
+def _pts_cache_key(pts_unit: np.ndarray) -> tuple[tuple[int, ...], str, bytes]:
+    """Build a deterministic hashable key for a small quadrature-node array."""
+    arr = np.ascontiguousarray(pts_unit, dtype=np.float64)
+    return arr.shape, arr.dtype.str, arr.tobytes()
+
+
+@lru_cache(maxsize=64)
+def _octant_host_tables(
+    dim: int, q: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cached host ``(oct_flat_idx, node_oct_idx, node_par_signs)`` for a ``q^d`` grid."""
+    q_h = (q + 1) // 2
+    offset = q - q_h
+    n_par = 1 << dim
+    n_q = q**dim
+
+    oct_grids = np.meshgrid(
+        *([np.arange(offset, q, dtype=np.int64)] * dim), indexing="ij"
+    )
+    oct_flat = np.ascontiguousarray(
+        sum(oct_grids[a].ravel() * (q ** (dim - 1 - a)) for a in range(dim)),
+        dtype=np.int64,
+    )
+
+    full_grids = np.meshgrid(*([np.arange(q, dtype=np.int64)] * dim), indexing="ij")
+    node_oct = np.zeros(n_q, dtype=np.int32)
+    node_smask = np.zeros(n_q, dtype=np.int32)
+    for a in range(dim):
+        ia = full_grids[a].ravel()
+        mirrored = np.maximum(ia, q - 1 - ia) - offset
+        node_oct += (mirrored * (q_h ** (dim - 1 - a))).astype(np.int32)
+        node_smask |= np.where(ia < offset, 1 << a, 0).astype(np.int32)
+
+    p_vec = np.arange(n_par, dtype=np.int32)[None, :]
+    bits = node_smask[:, None] & p_vec
+    pop = (bits & 1) + ((bits >> 1) & 1) + ((bits >> 2) & 1)
+    par_signs = np.ascontiguousarray(np.where((pop & 1) == 0, 1.0, -1.0))
+    for arr in (oct_flat, node_oct, par_signs):
+        arr.setflags(write=False)
+    return oct_flat, node_oct, par_signs
+
+
+def _detect_symmetric_tensor_octant(
+    pts_unit: np.ndarray, dim: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return ``(oct_flat, node_oct, par_signs)`` if *pts_unit* is a reflection-symmetric ``q^d`` grid."""
+    n_q = int(pts_unit.shape[1])
+    q = int(round(n_q ** (1.0 / dim)))
+    if q < 2 or q**dim != n_q:
+        return None
+    oct_flat, node_oct, par_signs = _octant_host_tables(dim, q)
+    pts_oct = pts_unit[:, oct_flat]
+    for ax in range(dim):
+        if not np.allclose(
+            pts_unit[ax], par_signs[:, 1 << ax] * pts_oct[ax, node_oct], atol=1e-14, rtol=0.0
+        ):
+            return None
+    return oct_flat, node_oct, par_signs
+
+
+@lru_cache(maxsize=64)
+def _build_particular_solver_derivatives_cached(
+    dim: int,
+    modes_key: tuple[tuple[int, ...], ...],
+    pts_key: tuple[tuple[int, ...], str, bytes],
+    sigma_hat: float | complex,
+    alphas_key: tuple[tuple[int, ...], ...],
+    max_neumann_terms: int,
+    pde_kind: str,
+    tensor_comps: tuple[int, ...],
+    mu: float | complex | None,
+    nu: float | complex | None,
+) -> tuple[tuple[tuple[int, ...], np.ndarray], ...]:
+    """Cached parity-blocked core of :func:`_build_particular_solver_derivatives`."""
+    pts_shape, pts_dt, pts_bytes = pts_key
+    pts_unit = np.frombuffer(pts_bytes, dtype=np.dtype(pts_dt)).reshape(pts_shape)
+    n_src = len(modes_key)
+    n_q = pts_unit.shape[1]
+    n_par = 1 << dim
+    is_complex = any(
+        isinstance(v, complex) and v.imag != 0.0 for v in (sigma_hat, mu, nu)
+    )
+    work_dtype = np.complex128 if is_complex else np.float64
+
+    modes_arr = np.asarray(modes_key, dtype=np.int32)
+    max_1d = int(np.max(modes_arr))
+    cheb_to_mon_1d = _cheb_to_monomial_1d(max_1d)
+    weights = np.array([1 << ax for ax in range(dim)], dtype=np.int32)
+    mode_par = ((modes_arr & 1) @ weights).astype(np.int32)
+    cols_by_par = [np.flatnonzero(mode_par == p) for p in range(n_par)]
+
+    # Expand each parity sector independently: 2^d x smaller columns throughout!
+    max_src_deg = int(np.max(np.sum(modes_arr, axis=1)))
+    f_by_par_deg: list[dict[int, np.ndarray]] = [{} for _ in range(n_par)]
+    for p in range(n_par):
+        cols_p = cols_by_par[p]
+        if cols_p.size == 0:
+            continue
+        m_p = modes_arr[cols_p]
+        p_axes = [cheb_to_mon_1d[:, m_p[:, ax]] for ax in range(dim)]
+        for d in range(max_src_deg + 1):
+            _, exps_d, _, _, by_par_d = _homogeneous_monomial_layer_data(dim, d)
+            r_idx = by_par_d[p]
+            if r_idx.size == 0:
+                continue
+            e_p = exps_d[r_idx]
+            in_b = np.all(e_p <= max_1d, axis=1)
+            if not np.any(in_b):
+                continue
+            e_sub = e_p[in_b]
+            vals = p_axes[0][e_sub[:, 0]]
+            for ax in range(1, dim):
+                vals = vals * p_axes[ax][e_sub[:, ax]]
+            if np.any(vals):
+                blk = np.zeros((r_idx.size, cols_p.size), dtype=work_dtype)
+                blk[in_b, :] = vals
+                f_by_par_deg[p][d] = blk
+
+    use_neumann = sigma_hat != 0.0 and pde_kind in (
+        "laplace",
+        "helmholtz",
+        "yukawa",
+        "brinkmanlet",
+    )
+    n_terms = max_neumann_terms if use_neumann else 1
+    u1_by_par_deg: list[dict[int, np.ndarray]] = [{} for _ in range(n_par)]
+    for p in range(n_par):
+        cur = f_by_par_deg[p]
+        if not cur:
+            continue
+        u1_p = u1_by_par_deg[p]
+        last_max = 0.0
+        for j in range(n_terms):
+            nxt: dict[int, np.ndarray] = {}
+            max_nrm = 0.0
+            for d, C_p in cur.items():
+                _, _, S_p = _laplacian_parity_blocks(dim, d)[p]
+                U_p = S_p @ C_p
+                if j > 0:
+                    U_p = (-sigma_hat) * U_p
+                nrm = float(np.max(np.abs(U_p))) if U_p.size else 0.0
+                if nrm > max_nrm:
+                    max_nrm = nrm
+                d_u = d + 2
+                nxt[d_u] = U_p if d_u not in nxt else (nxt[d_u] + U_p)
+                u1_p[d_u] = U_p.copy() if d_u not in u1_p else (u1_p[d_u] + U_p)
+            cur = nxt
+            last_max = max_nrm
+            if use_neumann and max_nrm < 1e-16:
+                break
+        if use_neumann and last_max > 1e-10:
+            raise RuntimeError(
+                f"Neumann particular solver did not converge for sigma_hat={sigma_hat!r} "
+                f"(tail={last_max:.2e}); box size exceeds supported wave-resolution limit."
+            )
+
+    needs_u2 = pde_kind in (
+        "biharmonic",
+        "stokeslet",
+        "elasticity",
+        "stresslet",
+        "brinkmanlet",
+    )
+    u2_by_par_deg: list[dict[int, np.ndarray]] = [{} for _ in range(n_par)]
+    if needs_u2:
+        for p in range(n_par):
+            for d, C_p in u1_by_par_deg[p].items():
+                _, _, S_p = _laplacian_parity_blocks(dim, d)[p]
+                U2_p = S_p @ C_p
+                d_u2 = d + 2
+                u2_p = u2_by_par_deg[p]
+                u2_p[d_u2] = U2_p if d_u2 not in u2_p else (u2_p[d_u2] + U2_p)
+
+    max_u_deg = max(
+        (max(d_map.keys(), default=0) for d_map in (*u1_by_par_deg, *u2_by_par_deg)),
+        default=0,
+    )
+    sym_oct = _detect_symmetric_tensor_octant(pts_unit, dim)
+    if sym_oct is not None:
+        oct_flat, node_oct, par_signs = sym_oct
+        t_eval = 2.0 * pts_unit[:, oct_flat]
+    else:
+        oct_flat = node_oct = par_signs = None
+        t_eval = 2.0 * pts_unit
+    pows = [
+        np.vstack([t_eval[ax] ** k for k in range(max_u_deg + 1)])
+        for ax in range(dim)
+    ]
+
+    # Single-broadcast parity-blocked (and octant-folded on GL grids) evaluation
+    def _eval_monomial_deriv(
+        u_by_par: list[dict[int, np.ndarray]], d_alpha: tuple[int, ...]
+    ) -> np.ndarray:
+        d_ord = sum(d_alpha)
+        alpha_arr = np.asarray(d_alpha, dtype=np.int32)
+        alpha_par = _mode_parity(d_alpha)
+        mat = np.zeros((n_q, n_src), dtype=work_dtype)
+        for p in range(n_par):
+            cols_p = cols_by_par[p]
+            u_p = u_by_par[p]
+            if cols_p.size == 0 or not u_p:
+                continue
+            v_blocks: list[np.ndarray] = []
+            c_blocks: list[np.ndarray] = []
+            for d, C_p in u_p.items():
+                if d < d_ord:
+                    continue
+                _, exps_d, _, _, by_par_d = _homogeneous_monomial_layer_data(dim, d)
+                e_p = exps_d[by_par_d[p]]
+                mask = np.all(e_p >= alpha_arr[None, :], axis=1)
+                if not np.any(mask):
+                    continue
+                e_keep = e_p[mask]
+                rem = e_keep - alpha_arr[None, :]
+                fac = np.ones(e_keep.shape[0], dtype=np.float64)
+                for ax in range(dim):
+                    da = d_alpha[ax]
+                    if da > 0:
+                        ea = e_keep[:, ax].astype(np.float64)
+                        for m_idx in range(da):
+                            fac *= 2.0 * (ea - m_idx)
+                v_d = pows[0][rem[:, 0]]
+                for ax in range(1, dim):
+                    v_d = v_d * pows[ax][rem[:, ax]]
+                v_blocks.append(v_d)
+                c_blocks.append(fac[:, None] * C_p[mask, :])
+            if not v_blocks:
+                continue
+            v_all = np.vstack(v_blocks)  # (n_mon_p, n_eval)
+            c_all = np.vstack(c_blocks)  # (n_mon_p, n_src_p)
+            sub_eval = v_all.T @ c_all  # (n_eval, n_src_p)
+            if sym_oct is not None:
+                assert node_oct is not None and par_signs is not None
+                p_out = p ^ alpha_par
+                mat[:, cols_p] = par_signs[:, p_out : p_out + 1] * sub_eval[node_oct, :]
+            else:
+                mat[:, cols_p] = sub_eval
+        return mat
+
+    out_items: list[tuple[tuple[int, ...], np.ndarray]] = []
+    for d_alpha in alphas_key:
+        if pde_kind in ("laplace", "helmholtz", "yukawa"):
+            mat = _eval_monomial_deriv(u1_by_par_deg, d_alpha)
+        elif pde_kind == "biharmonic":
+            mat = _eval_monomial_deriv(u2_by_par_deg, d_alpha)
+        elif pde_kind in ("stokeslet", "brinkmanlet"):
+            assert mu is not None and len(tensor_comps) == 2
+            ic, jc = tensor_comps
+            mat = _eval_monomial_deriv(u2_by_par_deg, _add_deriv_axes(d_alpha, ic, jc))
+            if ic == jc:
+                mat = mat + _eval_monomial_deriv(u1_by_par_deg, d_alpha)
+            mat = (-1.0 / mu) * mat
+        elif pde_kind == "elasticity":
+            assert mu is not None and nu is not None and len(tensor_comps) == 2
+            ic, jc = tensor_comps
+            mat = (-1.0 / (2.0 * mu * (1.0 - nu))) * _eval_monomial_deriv(
+                u2_by_par_deg, _add_deriv_axes(d_alpha, ic, jc)
+            )
+            if ic == jc:
+                mat = mat + (-1.0 / mu) * _eval_monomial_deriv(u1_by_par_deg, d_alpha)
+        elif pde_kind == "stresslet":
+            assert len(tensor_comps) == 3
+            ic, jc, kc = tensor_comps
+            mat = (-2.0) * _eval_monomial_deriv(
+                u2_by_par_deg, _add_deriv_axes(d_alpha, ic, jc, kc)
+            )
+            for a_i, b_i, c_i in ((ic, jc, kc), (ic, kc, jc), (jc, kc, ic)):
+                if a_i == b_i:
+                    mat = mat - _eval_monomial_deriv(
+                        u1_by_par_deg, _add_deriv_axes(d_alpha, c_i)
+                    )
+        else:
+            raise ValueError(f"unsupported pde_kind={pde_kind!r}")
+        arr = np.ascontiguousarray(mat)
+        arr.setflags(write=False)
+        out_items.append((d_alpha, arr))
+    return tuple(out_items)
 
 
 def _build_particular_solver_derivatives(
@@ -422,244 +700,23 @@ def _build_particular_solver_derivatives(
     mu: float | complex | None = None,
     nu: float | complex | None = None,
 ) -> dict[tuple[int, ...], np.ndarray]:
-    """Build exact :math:`O_h`-symmetric particular-solution matrices
-    ``S_up[alpha] (n_q, n_src)`` evaluating :math:`\\partial_{\\hat{x}}^{\\alpha} \\hat{u}_p`
-    at *pts_unit* in :math:`[-1/2, 1/2]^d` for every Chebyshev source mode
-    :math:`T_m(2\\hat{x})` in *modes_src*.
-
-    Supports:
-    - Second-order scalar PDEs (``laplace``, ``helmholtz``, ``yukawa``):
-      :math:`\\hat{u}_p = S_{\\text{neu}}(\\hat{\\sigma}) f` solving
-      :math:`(-\\Delta_{\\text{unit}} + \\hat{\\sigma}) \\hat{u}_p = f`.
-    - ``biharmonic``: :math:`\\hat{u}_p = S_{\\text{lap}}^2 f` solving
-      :math:`\\Delta^2 \\hat{u}_p = f`.
-    - ``stokeslet`` ``(i, j)``:
-      :math:`\\hat{u}_{p,ij} = -\\mu^{-1}(\\delta_{ij} S_{\\text{lap}} + \\partial_i\\partial_j S_{\\text{lap}}^2) f`.
-    - ``elasticity`` ``(i, j)``:
-      :math:`\\hat{u}_{p,ij} = -\\mu^{-1}\\delta_{ij} S_{\\text{lap}} f - [2\\mu(1-\\nu)]^{-1}\\partial_i\\partial_j S_{\\text{lap}}^2 f`.
-    - ``stresslet`` ``(i, j, k)``:
-      :math:`\\hat{u}_{p,ijk} = -(\\delta_{ij}\\partial_k + \\delta_{ik}\\partial_j + \\delta_{jk}\\partial_i) S_{\\text{lap}} f - 2\\partial_i\\partial_j\\partial_k S_{\\text{lap}}^2 f`.
-    - ``brinkmanlet`` ``(i, j)``:
-      :math:`\\hat{u}_{p,ij} = -\\mu^{-1}(\\delta_{ij} S_{\\text{neu}}(\\hat{\\sigma}) + \\partial_i\\partial_j S_{\\text{lap}} S_{\\text{neu}}(\\hat{\\sigma})) f`.
-    """
-    if deriv_alphas is None:
-        deriv_alphas = [(0,) * dim]
-    unique_alphas = list(dict.fromkeys(deriv_alphas))
-    n_src = len(modes_src)
-    n_q = pts_unit.shape[1]
-    is_complex = any(
-        isinstance(v, complex) and v.imag != 0.0 for v in (sigma_hat, mu, nu)
+    """Build exact :math:`O_h`-symmetric particular-solution matrices ``S_up[alpha]``."""
+    unique_alphas = tuple(
+        dict.fromkeys([(0,) * dim] if deriv_alphas is None else deriv_alphas)
     )
-    work_dtype = np.complex128 if is_complex else np.float64
-
-    max_1d = max(max(m) for m in modes_src)
-    cheb_to_mon_1d = np.zeros((max_1d + 1, max_1d + 1), dtype=np.float64)
-    for k in range(max_1d + 1):
-        c_k = np.zeros(k + 1)
-        c_k[k] = 1.0
-        poly = np.polynomial.chebyshev.cheb2poly(c_k)
-        cheb_to_mon_1d[: len(poly), k] = poly
-
-    layer_cache: dict[int, list[tuple[int, ...]]] = {}
-    layer_idx_cache: dict[int, dict[tuple[int, ...], int]] = {}
-
-    def get_layer(deg: int) -> list[tuple[int, ...]]:
-        lay = layer_cache.get(deg)
-        if lay is None:
-            lay = _homogeneous_monomial_layer(dim, deg)
-            layer_cache[deg] = lay
-            layer_idx_cache[deg] = {e: i for i, e in enumerate(lay)}
-        return lay
-
-    f_by_deg: dict[int, np.ndarray] = {}
-    for col, m in enumerate(modes_src):
-        if dim == 2:
-            p0, p1 = cheb_to_mon_1d[:, m[0]], cheb_to_mon_1d[:, m[1]]
-            for a0 in np.flatnonzero(p0):
-                for a1 in np.flatnonzero(p1):
-                    d = int(a0 + a1)
-                    lay = get_layer(d)
-                    blk = f_by_deg.get(d)
-                    if blk is None:
-                        blk = np.zeros((len(lay), n_src), dtype=work_dtype)
-                        f_by_deg[d] = blk
-                    blk[layer_idx_cache[d][(int(a0), int(a1))], col] += p0[a0] * p1[a1]
-        else:
-            p0 = cheb_to_mon_1d[:, m[0]]
-            p1 = cheb_to_mon_1d[:, m[1]]
-            p2 = cheb_to_mon_1d[:, m[2]]
-            for a0 in np.flatnonzero(p0):
-                for a1 in np.flatnonzero(p1):
-                    for a2 in np.flatnonzero(p2):
-                        d = int(a0 + a1 + a2)
-                        lay = get_layer(d)
-                        blk = f_by_deg.get(d)
-                        if blk is None:
-                            blk = np.zeros((len(lay), n_src), dtype=work_dtype)
-                            f_by_deg[d] = blk
-                        blk[layer_idx_cache[d][(int(a0), int(a1), int(a2))], col] += (
-                            p0[a0] * p1[a1] * p2[a2]
-                        )
-
-    n_par = 1 << dim
-    s_block_cache: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
-
-    def apply_s_lap(deg: int, C: np.ndarray) -> np.ndarray:
-        lay_u = get_layer(deg + 2)
-        sectors = s_block_cache.get(deg)
-        if sectors is None:
-            lay_f = get_layer(deg)
-            idx_f = layer_idx_cache[deg]
-            f_par = np.array([_mode_parity(e) for e in lay_f], dtype=np.int32)
-            u_par = np.array([_mode_parity(e) for e in lay_u], dtype=np.int32)
-            sectors = []
-            for p in range(n_par):
-                r_idx = np.flatnonzero(f_par == p)
-                c_idx = np.flatnonzero(u_par == p)
-                if r_idx.size == 0:
-                    continue
-                r_map = {int(r): i for i, r in enumerate(r_idx)}
-                L_p = np.zeros((r_idx.size, c_idx.size), dtype=np.float64)
-                for j_loc, j_glob in enumerate(c_idx.tolist()):
-                    alpha = lay_u[j_glob]
-                    for ax in range(dim):
-                        a = alpha[ax]
-                        if a >= 2:
-                            beta = list(alpha)
-                            beta[ax] = a - 2
-                            i_glob = idx_f[tuple(beta)]
-                            L_p[r_map[i_glob], j_loc] += -4.0 * a * (a - 1)
-                S_p = np.linalg.pinv(L_p, rcond=1e-14)
-                sectors.append((r_idx, c_idx, S_p))
-            s_block_cache[deg] = sectors
-
-        out = np.zeros((len(lay_u), C.shape[1]), dtype=C.dtype)
-        for r_idx, c_idx, S_p in sectors:
-            out[c_idx, :] = S_p @ C[r_idx, :]
-        return out
-
-    u1_by_deg: dict[int, np.ndarray] = {}
-    use_neumann = sigma_hat != 0.0 and pde_kind in (
-        "laplace",
-        "helmholtz",
-        "yukawa",
-        "brinkmanlet",
+    cached = _build_particular_solver_derivatives_cached(
+        int(dim),
+        tuple(modes_src),
+        _pts_cache_key(pts_unit),
+        sigma_hat,
+        unique_alphas,
+        int(max_neumann_terms),
+        str(pde_kind),
+        tuple(tensor_comps),
+        mu,
+        nu,
     )
-    n_terms = max_neumann_terms if use_neumann else 1
-    cur = f_by_deg
-    last_max = 0.0
-    for j in range(n_terms):
-        nxt: dict[int, np.ndarray] = {}
-        max_nrm = 0.0
-        for d, C in cur.items():
-            U = apply_s_lap(d, C)
-            if j > 0:
-                U = (-sigma_hat) * U
-            nrm = float(np.max(np.abs(U))) if U.size else 0.0
-            if nrm > max_nrm:
-                max_nrm = nrm
-            d_u = d + 2
-            nxt[d_u] = U if d_u not in nxt else (nxt[d_u] + U)
-            u1_by_deg[d_u] = U.copy() if d_u not in u1_by_deg else (u1_by_deg[d_u] + U)
-        cur = nxt
-        last_max = max_nrm
-        if use_neumann and max_nrm < 1e-16:
-            break
-
-    if use_neumann and last_max > 1e-10:
-        raise RuntimeError(
-            f"Neumann particular solver did not converge for sigma_hat={sigma_hat!r} "
-            f"(tail={last_max:.2e}); box size exceeds supported wave-resolution limit."
-        )
-
-    needs_u2 = pde_kind in (
-        "biharmonic",
-        "stokeslet",
-        "elasticity",
-        "stresslet",
-        "brinkmanlet",
-    )
-    u2_by_deg: dict[int, np.ndarray] = {}
-    if needs_u2:
-        for d, C in u1_by_deg.items():
-            U2 = apply_s_lap(d, C)
-            d_u2 = d + 2
-            u2_by_deg[d_u2] = U2 if d_u2 not in u2_by_deg else (u2_by_deg[d_u2] + U2)
-
-    t = 2.0 * pts_unit
-    max_u_deg = max(
-        max(u1_by_deg.keys(), default=0),
-        max(u2_by_deg.keys(), default=0),
-    )
-    pows = [np.vstack([t[ax] ** k for k in range(max_u_deg + 1)]) for ax in range(dim)]
-
-    def _eval_monomial_deriv(
-        u_dict: dict[int, np.ndarray], d_alpha: tuple[int, ...]
-    ) -> np.ndarray:
-        d_ord = sum(d_alpha)
-        mat = np.zeros((n_q, n_src), dtype=work_dtype)
-        for d, C in u_dict.items():
-            if d < d_ord:
-                continue
-            lay = get_layer(d)
-            keep_rows: list[int] = []
-            vals_list: list[np.ndarray] = []
-            for r, e in enumerate(lay):
-                if any(e[ax] < d_alpha[ax] for ax in range(dim)):
-                    continue
-                fac = 1.0
-                for ax in range(dim):
-                    for m_idx in range(d_alpha[ax]):
-                        fac *= 2.0 * (e[ax] - m_idx)
-                v = np.full(n_q, fac, dtype=np.float64)
-                for ax in range(dim):
-                    rem = e[ax] - d_alpha[ax]
-                    if rem > 0:
-                        v *= pows[ax][rem]
-                keep_rows.append(r)
-                vals_list.append(v)
-            if keep_rows:
-                V_d = np.column_stack(vals_list)
-                mat += V_d @ C[keep_rows, :]
-        return mat
-
-    results: dict[tuple[int, ...], np.ndarray] = {}
-    for d_alpha in unique_alphas:
-        if pde_kind in ("laplace", "helmholtz", "yukawa"):
-            mat = _eval_monomial_deriv(u1_by_deg, d_alpha)
-        elif pde_kind == "biharmonic":
-            mat = _eval_monomial_deriv(u2_by_deg, d_alpha)
-        elif pde_kind in ("stokeslet", "brinkmanlet"):
-            assert mu is not None and len(tensor_comps) == 2
-            ic, jc = tensor_comps
-            mat = _eval_monomial_deriv(u2_by_deg, _add_deriv_axes(d_alpha, ic, jc))
-            if ic == jc:
-                mat = mat + _eval_monomial_deriv(u1_by_deg, d_alpha)
-            mat = (-1.0 / mu) * mat
-        elif pde_kind == "elasticity":
-            assert mu is not None and nu is not None and len(tensor_comps) == 2
-            ic, jc = tensor_comps
-            mat = (-1.0 / (2.0 * mu * (1.0 - nu))) * _eval_monomial_deriv(
-                u2_by_deg, _add_deriv_axes(d_alpha, ic, jc)
-            )
-            if ic == jc:
-                mat = mat + (-1.0 / mu) * _eval_monomial_deriv(u1_by_deg, d_alpha)
-        elif pde_kind == "stresslet":
-            assert len(tensor_comps) == 3
-            ic, jc, kc = tensor_comps
-            mat = (-2.0) * _eval_monomial_deriv(
-                u2_by_deg, _add_deriv_axes(d_alpha, ic, jc, kc)
-            )
-            if ic == jc:
-                mat = mat - _eval_monomial_deriv(u1_by_deg, _add_deriv_axes(d_alpha, kc))
-            if ic == kc:
-                mat = mat - _eval_monomial_deriv(u1_by_deg, _add_deriv_axes(d_alpha, jc))
-            if jc == kc:
-                mat = mat - _eval_monomial_deriv(u1_by_deg, _add_deriv_axes(d_alpha, ic))
-        else:
-            raise ValueError(f"unsupported pde_kind={pde_kind!r}")
-        results[d_alpha] = np.ascontiguousarray(mat)
-    return results
+    return {a: arr.copy() for a, arr in cached}
 
 
 def _build_exact_oh_symmetric_particular_solver_cheb(
@@ -676,19 +733,7 @@ def _build_exact_oh_symmetric_particular_solver_cheb(
 def _degree_priority_pivots(
     M_norm: np.ndarray, order: list[int], k: int, tau: float = 0.5
 ) -> list[int]:
-    """Choose *k* pivot rows of *M_norm* by pivoted Gram--Schmidt with degree priority.
-
-    At each step every candidate row in *order* is deflated against the pivots
-    chosen so far; among the rows whose residual norm is at least *tau* times
-    the largest, the first one in *order* (highest Chebyshev degree first) is
-    taken. ``tau = 1`` is column-pivoted QR on ``M_norm.T``; ``tau -> 0`` is the
-    greedy highest-degree choice, whose pivot blocks become ill-conditioned
-    (``||P_act||`` of order ``1e8`` at ``q = 10`` and ``1e16`` at ``q = 14``).
-    With ``tau = 1/2`` each pivot keeps at least half of the largest available
-    residual, so the pivot block stays well conditioned (``||P_act||`` of 4
-    at ``q = 10`` and 10 at ``q = 14``) while the muted set stays among the
-    high modes.
-    """
+    """Choose *k* pivot rows of *M_norm* by pivoted Gram--Schmidt with degree priority."""
     if not order:
         return []
     cand = np.asarray(order, dtype=np.int64)
@@ -710,36 +755,24 @@ def _degree_priority_pivots(
     return piv
 
 
-def _strip_muted_bubbles_basis(
+@lru_cache(maxsize=64)
+def _strip_muted_bubbles_basis_cached(
     dim: int,
-    modes_src: list[tuple[int, ...]],
-    pts_unit: np.ndarray,
-    *,
-    sigma_hat: float | complex = 0.0,
-    deriv_alphas: list[tuple[int, ...]] | None = None,
-    pde_kind: str = "laplace",
-    tensor_comps: tuple[int, ...] = (),
-    mu: float | complex | None = None,
-    nu: float | complex | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[tuple[int, ...], np.ndarray]]:
-    """Build exact parity-preserving oblique active/muted decomposition stripping
-    interior vanishing bubbles that lie inside *modes_src*.
-
-    - Second-order PDEs (``laplace``, ``helmholtz``, ``yukawa``):
-      :math:`(-\\Delta + \\hat{\\sigma})(\\Phi^2 w)` (active for ``max_d >= 4``).
-    - Fourth-order PDEs (``biharmonic``, ``stokeslet``, ``elasticity``,
-      ``stresslet``, ``brinkmanlet``):
-      :math:`(-\\Delta)(-\\Delta + \\hat{\\sigma})(\\Phi^4 w)` (active for
-      ``max_d >= 8``).
-
-    Returns ``(P_act, R_act, P_mut, U_mut_by_alpha)`` satisfying
-    ``R_act @ P_act + M_mut @ P_mut == I``, where ``U_mut_by_alpha[alpha]``
-    evaluates :math:`\\partial_{\\hat{x}}^{\\alpha} u_{\\text{mut}}` at *pts_unit*.
-    """
-    if deriv_alphas is None:
-        deriv_alphas = [(0,) * dim]
-    unique_alphas = list(dict.fromkeys(deriv_alphas))
-    n_src = len(modes_src)
+    modes_key: tuple[tuple[int, ...], ...],
+    pts_key: tuple[tuple[int, ...], str, bytes],
+    sigma_hat: float | complex,
+    alphas_key: tuple[tuple[int, ...], ...],
+    pde_kind: str,
+    tensor_comps: tuple[int, ...],
+    mu: float | complex | None,
+    nu: float | complex | None,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, tuple[tuple[tuple[int, ...], np.ndarray], ...]
+]:
+    """Cached core implementation of :func:`_strip_muted_bubbles_basis`."""
+    pts_shape, pts_dt, pts_bytes = pts_key
+    pts_unit = np.frombuffer(pts_bytes, dtype=np.dtype(pts_dt)).reshape(pts_shape)
+    n_src = len(modes_key)
     n_q = pts_unit.shape[1]
     is_complex = any(
         isinstance(v, complex) and v.imag != 0.0 for v in (sigma_hat, mu, nu)
@@ -753,19 +786,34 @@ def _strip_muted_bubbles_basis(
         "brinkmanlet",
     )
     min_deg = 8 if is_fourth_order else 4
-    mode_to_col = {m: i for i, m in enumerate(modes_src)}
-    max_d = max(max(m) for m in modes_src)
-    if max_d < min_deg:
-        eye = np.eye(n_src, dtype=work_dtype)
-        return (
-            eye,
-            eye,
-            np.zeros((0, n_src), dtype=work_dtype),
-            {a: np.zeros((n_q, 0), dtype=work_dtype) for a in unique_alphas},
-        )
+    max_d = max(max(m) for m in modes_key)
 
-    d1 = np.zeros((max_d + 1, max_d + 1), dtype=np.float64)
-    for n in range(1, max_d + 1):
+    def _freeze_empty() -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        tuple[tuple[tuple[int, ...], np.ndarray], ...],
+    ]:
+        eye = np.eye(n_src, dtype=work_dtype)
+        p_mut = np.zeros((0, n_src), dtype=work_dtype)
+        u_empty = np.zeros((n_q, 0), dtype=work_dtype)
+        for arr in (eye, p_mut, u_empty):
+            arr.setflags(write=False)
+        return eye, eye, p_mut, tuple((a, u_empty) for a in alphas_key)
+
+    if max_d < min_deg:
+        return _freeze_empty()
+
+    grid_sz = max_d + 1
+    strides = np.array([grid_sz ** (dim - 1 - a) for a in range(dim)], dtype=np.int64)
+    modes_arr = np.asarray(modes_key, dtype=np.int64)
+    mode_flat = (modes_arr @ strides).astype(np.int64)
+    valid_grid = np.zeros(grid_sz**dim, dtype=bool)
+    valid_grid[mode_flat] = True
+    invalid_flat = np.flatnonzero(~valid_grid)
+
+    d1 = np.zeros((grid_sz, grid_sz), dtype=np.float64)
+    for n in range(1, grid_sz):
         for k in range(n - 1, -1, -2):
             d1[k, n] = 2.0 * n * (0.5 if k == 0 else 1.0)
     d2 = 4.0 * (d1 @ d1)
@@ -776,211 +824,179 @@ def _strip_muted_bubbles_basis(
         if is_fourth_order
         else np.array([1.0, 0.0, -2.0, 0.0, 1.0])
     )
+    c2m = _cheb_to_monomial_1d(max_d)
+    m2c = np.linalg.inv(c2m)
     max_w = max_d - min_deg
-    bubble_poly_1d: list[np.ndarray] = []
-    bubble_cheb_1d: list[np.ndarray] = []
-    for k_w in range(max_w + 1):
-        poly_w = np.zeros(k_w + 1)
-        poly_w[k_w] = 1.0
-        pw = np.polynomial.chebyshev.cheb2poly(poly_w)
-        pb = np.polynomial.polynomial.polymul(pw, phi_pow_poly)
-        bubble_poly_1d.append(pb)
-        c = np.polynomial.chebyshev.poly2cheb(pb)
-        out = np.zeros(max_d + 1)
-        out[: len(c)] = c
-        bubble_cheb_1d.append(out)
+    n_w = max_w + 1
+    bub_poly_mat = np.zeros((grid_sz, n_w), dtype=np.float64)
+    for k_w in range(n_w):
+        pb = np.convolve(c2m[: k_w + 1, k_w], phi_pow_poly)
+        bub_poly_mat[: len(pb), k_w] = pb
+    b_cheb = np.ascontiguousarray((m2c @ bub_poly_mat).T)  # (n_w, grid_sz)
+    d2b_cheb = np.ascontiguousarray(b_cheb @ d2.T)
+    d4b_cheb = np.ascontiguousarray(b_cheb @ d4.T) if d4 is not None else None
+
+    def _tensor_rows(mats: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        clean = [np.where(np.abs(m) > 1e-14, m, 0.0) for m in mats]
+        nz = [np.abs(m) > 1e-14 for m in mats]
+        if dim == 2:
+            vals = (clean[0][:, None, :, None] * clean[1][None, :, None, :]).reshape(
+                n_w**2, grid_sz**2
+            )
+            mask = (nz[0][:, None, :, None] & nz[1][None, :, None, :]).reshape(
+                n_w**2, grid_sz**2
+            )
+        else:
+            vals = (
+                clean[0][:, None, None, :, None, None]
+                * clean[1][None, :, None, None, :, None]
+                * clean[2][None, None, :, None, None, :]
+            ).reshape(n_w**3, grid_sz**3)
+            mask = (
+                nz[0][:, None, None, :, None, None]
+                & nz[1][None, :, None, None, :, None]
+                & nz[2][None, None, :, None, None, :]
+            ).reshape(n_w**3, grid_sz**3)
+        return vals, mask
+
+    n_bub = n_w**dim
+    m_all = np.zeros((n_bub, n_src), dtype=work_dtype)
+    valid_bub = np.ones(n_bub, dtype=bool)
+    terms: list[tuple[list[np.ndarray], float | complex]] = []
+    if not is_fourth_order:
+        for diff_ax in range(dim):
+            terms.append(([d2b_cheb if a == diff_ax else b_cheb for a in range(dim)], -1.0))
+        if sigma_hat != 0.0:
+            terms.append(([b_cheb] * dim, sigma_hat))
+    else:
+        assert d4b_cheb is not None
+        for ax in range(dim):
+            terms.append(([d4b_cheb if a == ax else b_cheb for a in range(dim)], 1.0))
+        for ax1 in range(dim):
+            for ax2 in range(ax1 + 1, dim):
+                terms.append(
+                    ([d2b_cheb if a in (ax1, ax2) else b_cheb for a in range(dim)], 2.0)
+                )
+        if sigma_hat != 0.0:
+            for diff_ax in range(dim):
+                terms.append(
+                    ([d2b_cheb if a == diff_ax else b_cheb for a in range(dim)], -sigma_hat)
+                )
+
+    for mats, scale in terms:
+        t_vals, t_mask = _tensor_rows(mats)
+        if invalid_flat.size > 0:
+            valid_bub &= ~np.any(t_mask[:, invalid_flat], axis=1)
+        m_all += scale * t_vals[:, mode_flat]
+
+    valid_bub &= np.linalg.norm(m_all, axis=1) > 1e-12
+    valid_idx = np.flatnonzero(valid_bub)
+    if valid_idx.size == 0:
+        return _freeze_empty()
+
+    w_all = np.array(list(product(range(n_w), repeat=dim)), dtype=np.int32)
+    w_valid = w_all[valid_idx]
+    m_valid = m_all[valid_idx]
 
     extra_deriv_pad = (
         3
         if pde_kind == "stresslet"
         else (2 if pde_kind in ("stokeslet", "elasticity", "brinkmanlet") else 0)
     )
-    max_da_1d = max((max(a) for a in unique_alphas), default=0) + extra_deriv_pad
+    max_da_1d = max((max(a) for a in alphas_key), default=0) + extra_deriv_pad
     t = 2.0 * pts_unit
-    bub_eval_1d: dict[tuple[int, int, int], np.ndarray] = {}
-    for ax in range(dim):
-        for k_w in range(max_w + 1):
-            p_cur = bubble_poly_1d[k_w]
-            for d_ord in range(max_da_1d + 1):
-                bub_eval_1d[(ax, k_w, d_ord)] = (
-                    2.0**d_ord
-                ) * np.polynomial.polynomial.polyval(t[ax], p_cur)
-                p_cur = np.polynomial.polynomial.polyder(p_cur)
+    t_pows = [
+        np.vstack([t[ax] ** k for k in range(grid_sz)]) for ax in range(dim)
+    ]
+    deriv_polys: list[np.ndarray] = []
+    p_cur = bub_poly_mat.copy()
+    for d_ord in range(max_da_1d + 1):
+        deriv_polys.append((2.0**d_ord) * p_cur)
+        p_next = np.zeros_like(p_cur)
+        if grid_sz > 1:
+            p_next[:-1, :] = p_cur[1:, :] * np.arange(1, grid_sz, dtype=np.float64)[:, None]
+        p_cur = p_next
+    bub_eval_1d: dict[tuple[int, int], np.ndarray] = {
+        (ax, d_ord): deriv_polys[d_ord].T @ t_pows[ax]
+        for ax in range(dim)
+        for d_ord in range(max_da_1d + 1)
+    }
 
-    def _eval_bub_deriv(w_deg: tuple[int, ...], alpha: tuple[int, ...]) -> np.ndarray:
-        u_val = np.ones(n_q, dtype=np.float64)
-        for a in range(dim):
-            u_val *= bub_eval_1d[(a, w_deg[a], alpha[a])]
+    def _eval_bub_deriv_batch(alpha: tuple[int, ...]) -> np.ndarray:
+        u_val = bub_eval_1d[(0, alpha[0])][w_valid[:, 0]].copy()
+        for a in range(1, dim):
+            u_val *= bub_eval_1d[(a, alpha[a])][w_valid[:, a]]
         return u_val
 
-    def _eval_bub_lap(w_deg: tuple[int, ...], alpha: tuple[int, ...]) -> np.ndarray:
-        out_val = np.zeros(n_q, dtype=np.float64)
+    def _eval_bub_lap_batch(alpha: tuple[int, ...]) -> np.ndarray:
+        out_val = np.zeros((w_valid.shape[0], n_q), dtype=np.float64)
         for ax in range(dim):
-            out_val += _eval_bub_deriv(w_deg, _add_deriv_axes(alpha, ax, ax))
+            out_val += _eval_bub_deriv_batch(_add_deriv_axes(alpha, ax, ax))
         return out_val
 
-    w_candidates: list[tuple[int, ...]] = []
-    if dim == 2:
-        for a0 in range(max_w + 1):
-            for a1 in range(max_w + 1):
-                w_candidates.append((a0, a1))
-    else:
-        for a0 in range(max_w + 1):
-            for a1 in range(max_w + 1):
-                for a2 in range(max_w + 1):
-                    w_candidates.append((a0, a1, a2))
+    u_valid_by_alpha: dict[tuple[int, ...], np.ndarray] = {}
+    for d_alpha in alphas_key:
+        if not is_fourth_order or pde_kind == "biharmonic":
+            u_val = _eval_bub_deriv_batch(d_alpha)
+        elif pde_kind in ("stokeslet", "brinkmanlet"):
+            assert mu is not None and len(tensor_comps) == 2
+            ic, jc = tensor_comps
+            u_val = -_eval_bub_deriv_batch(_add_deriv_axes(d_alpha, ic, jc))
+            if ic == jc:
+                u_val = u_val + _eval_bub_lap_batch(d_alpha)
+            u_val = (1.0 / mu) * u_val
+        elif pde_kind == "elasticity":
+            assert mu is not None and nu is not None and len(tensor_comps) == 2
+            ic, jc = tensor_comps
+            u_val = (-1.0 / (2.0 * mu * (1.0 - nu))) * _eval_bub_deriv_batch(
+                _add_deriv_axes(d_alpha, ic, jc)
+            )
+            if ic == jc:
+                u_val = u_val + (1.0 / mu) * _eval_bub_lap_batch(d_alpha)
+        elif pde_kind == "stresslet":
+            assert len(tensor_comps) == 3
+            ic, jc, kc = tensor_comps
+            u_val = (-2.0) * _eval_bub_deriv_batch(
+                _add_deriv_axes(d_alpha, ic, jc, kc)
+            )
+            for a_i, b_i, c_i in ((ic, jc, kc), (ic, kc, jc), (jc, kc, ic)):
+                if a_i == b_i:
+                    u_val = u_val + _eval_bub_lap_batch(_add_deriv_axes(d_alpha, c_i))
+        else:
+            raise ValueError(f"unsupported pde_kind={pde_kind!r}")
+        u_valid_by_alpha[d_alpha] = u_val.astype(work_dtype, copy=False)
 
     n_par = 1 << dim
-    mut_by_par: list[list[tuple[np.ndarray, dict[tuple[int, ...], np.ndarray]]]] = [
-        [] for _ in range(n_par)
-    ]
-
-    def _add_tensor_term(
-        vec: np.ndarray, vecs_ax: list[np.ndarray], scale: float | complex
-    ) -> bool:
-        nz = [np.flatnonzero(np.abs(v) > 1e-14) for v in vecs_ax]
-        if dim == 2:
-            for i0 in nz[0]:
-                for i1 in nz[1]:
-                    c_id = mode_to_col.get((int(i0), int(i1)))
-                    if c_id is None:
-                        return False
-                    vec[c_id] += scale * vecs_ax[0][i0] * vecs_ax[1][i1]
-        else:
-            for i0 in nz[0]:
-                for i1 in nz[1]:
-                    for i2 in nz[2]:
-                        c_id = mode_to_col.get((int(i0), int(i1), int(i2)))
-                        if c_id is None:
-                            return False
-                        vec[c_id] += (
-                            scale * vecs_ax[0][i0] * vecs_ax[1][i1] * vecs_ax[2][i2]
-                        )
-        return True
-
-    for w_deg in w_candidates:
-        b1 = [bubble_cheb_1d[k] for k in w_deg]
-        db1 = [d2 @ v for v in b1]
-        vec = np.zeros(n_src, dtype=work_dtype)
-        valid = True
-        if not is_fourth_order:
-            for diff_ax in range(dim):
-                vecs_ax = [db1[a] if a == diff_ax else b1[a] for a in range(dim)]
-                if not _add_tensor_term(vec, vecs_ax, -1.0):
-                    valid = False
-                    break
-            if valid and sigma_hat != 0.0:
-                if not _add_tensor_term(vec, b1, sigma_hat):
-                    valid = False
-        else:
-            assert d4 is not None
-            d4b1 = [d4 @ v for v in b1]
-            for ax in range(dim):
-                vecs_ax = [d4b1[a] if a == ax else b1[a] for a in range(dim)]
-                if not _add_tensor_term(vec, vecs_ax, 1.0):
-                    valid = False
-                    break
-            if valid:
-                for ax1 in range(dim):
-                    for ax2 in range(ax1 + 1, dim):
-                        vecs_ax = [
-                            db1[a] if a in (ax1, ax2) else b1[a] for a in range(dim)
-                        ]
-                        if not _add_tensor_term(vec, vecs_ax, 2.0):
-                            valid = False
-                            break
-                    if not valid:
-                        break
-            if valid and sigma_hat != 0.0:
-                for diff_ax in range(dim):
-                    vecs_ax = [db1[a] if a == diff_ax else b1[a] for a in range(dim)]
-                    if not _add_tensor_term(vec, vecs_ax, -sigma_hat):
-                        valid = False
-                        break
-
-        if valid and np.linalg.norm(vec) > 1e-12:
-            u_map: dict[tuple[int, ...], np.ndarray] = {}
-            for d_alpha in unique_alphas:
-                if not is_fourth_order or pde_kind == "biharmonic":
-                    u_val = _eval_bub_deriv(w_deg, d_alpha).astype(
-                        work_dtype, copy=False
-                    )
-                elif pde_kind in ("stokeslet", "brinkmanlet"):
-                    assert mu is not None and len(tensor_comps) == 2
-                    ic, jc = tensor_comps
-                    u_val = -_eval_bub_deriv(w_deg, _add_deriv_axes(d_alpha, ic, jc))
-                    if ic == jc:
-                        u_val = u_val + _eval_bub_lap(w_deg, d_alpha)
-                    u_val = ((1.0 / mu) * u_val).astype(work_dtype, copy=False)
-                elif pde_kind == "elasticity":
-                    assert mu is not None and nu is not None and len(tensor_comps) == 2
-                    ic, jc = tensor_comps
-                    u_val = (-1.0 / (2.0 * mu * (1.0 - nu))) * _eval_bub_deriv(
-                        w_deg, _add_deriv_axes(d_alpha, ic, jc)
-                    )
-                    if ic == jc:
-                        u_val = u_val + (1.0 / mu) * _eval_bub_lap(w_deg, d_alpha)
-                    u_val = u_val.astype(work_dtype, copy=False)
-                elif pde_kind == "stresslet":
-                    assert len(tensor_comps) == 3
-                    ic, jc, kc = tensor_comps
-                    u_val = (-2.0) * _eval_bub_deriv(
-                        w_deg, _add_deriv_axes(d_alpha, ic, jc, kc)
-                    )
-                    if ic == jc:
-                        u_val = u_val + _eval_bub_lap(
-                            w_deg, _add_deriv_axes(d_alpha, kc)
-                        )
-                    if ic == kc:
-                        u_val = u_val + _eval_bub_lap(
-                            w_deg, _add_deriv_axes(d_alpha, jc)
-                        )
-                    if jc == kc:
-                        u_val = u_val + _eval_bub_lap(
-                            w_deg, _add_deriv_axes(d_alpha, ic)
-                        )
-                    u_val = u_val.astype(work_dtype, copy=False)
-                else:
-                    raise ValueError(f"unsupported pde_kind={pde_kind!r}")
-                u_map[d_alpha] = u_val
-            mut_by_par[_mode_parity(w_deg)].append((vec, u_map))
-
-    if not any(mut_by_par):
-        eye = np.eye(n_src, dtype=work_dtype)
-        return (
-            eye,
-            eye,
-            np.zeros((0, n_src), dtype=work_dtype),
-            {a: np.zeros((n_q, 0), dtype=work_dtype) for a in unique_alphas},
-        )
-
-    mode_par = [_mode_parity(m) for m in modes_src]
+    par_weights = np.array([1 << ax for ax in range(dim)], dtype=np.int32)
+    w_par = ((w_valid & 1) @ par_weights).astype(np.int32)
+    mode_par = ((modes_arr & 1) @ par_weights).astype(np.int32)
     piv_global: list[int] = []
     act_global: list[int] = []
-    M_mut_all: list[np.ndarray] = []
-    U_mut_all: dict[tuple[int, ...], list[np.ndarray]] = {a: [] for a in unique_alphas}
+    u_row_order: list[np.ndarray] = []
+    # Invert each parity sector's pivot block independently (2^d^3 x fewer FLOPs!)
+    sector_blocks: list[tuple[list[int], list[int], np.ndarray, np.ndarray]] = []
+    resid = 0.0
 
     for p in range(n_par):
-        p_idx = [i for i, mp in enumerate(mode_par) if mp == p]
-        p_mut = mut_by_par[p]
-        if not p_mut:
+        p_idx = np.flatnonzero(mode_par == p).tolist()
+        p_brows = np.flatnonzero(w_par == p)
+        if p_brows.size == 0:
             act_global.extend(p_idx)
             continue
-        M_sub = np.column_stack([v[p_idx] for v, _ in p_mut])
+        M_sub = np.ascontiguousarray(m_valid[np.ix_(p_brows, p_idx)].T)
         k_p = M_sub.shape[1]
         sec_order = sorted(
             range(len(p_idx)),
             key=lambda r: (
-                -sum(c * c for c in modes_src[p_idx[r]]),
-                -sum(modes_src[p_idx[r]]),
-                -max(modes_src[p_idx[r]]),
+                -sum(c * c for c in modes_key[p_idx[r]]),
+                -sum(modes_key[p_idx[r]]),
+                -max(modes_key[p_idx[r]]),
             ),
         )
         col_sc = np.maximum(np.linalg.norm(M_sub, axis=0), 1e-30)
-        M_norm = M_sub / col_sc[None, :]
         piv_local = _degree_priority_pivots(
-            M_norm,
-            [r for r in sec_order if sum(modes_src[p_idx[r]]) >= min_deg],
+            M_sub / col_sc[None, :],
+            [r for r in sec_order if sum(modes_key[p_idx[r]]) >= min_deg],
             k_p,
         )
         if len(piv_local) != k_p:
@@ -988,55 +1004,95 @@ def _strip_muted_bubbles_basis(
                 f"Failed to locate {k_p} linearly independent muted-bubble pivots"
             )
         piv_set = set(piv_local)
-        for r in piv_local:
-            piv_global.append(p_idx[r])
-        for r in range(len(p_idx)):
-            if r not in piv_set:
-                act_global.append(p_idx[r])
-        for v, u_map in p_mut:
-            M_mut_all.append(v)
-            for a in unique_alphas:
-                U_mut_all[a].append(u_map[a])
+        act_local = [r for r in range(len(p_idx)) if r not in piv_set]
+        piv_g = [p_idx[r] for r in piv_local]
+        act_g = [p_idx[r] for r in act_local]
+        B_p = np.linalg.inv(M_sub[piv_local, :])
+        m_act_b = M_sub[act_local, :] @ B_p
+        r_piv = float(np.max(np.abs(M_sub[piv_local, :] @ B_p - np.eye(k_p))))
+        resid = max(resid, r_piv)
+        sector_blocks.append((piv_g, act_g, B_p, m_act_b))
+        piv_global.extend(piv_g)
+        act_global.extend(act_g)
+        u_row_order.append(p_brows)
 
-    act_global.sort()
-    n_act = len(act_global)
-    n_mut = len(piv_global)
-    M_mut = np.column_stack(M_mut_all)
-    U_mut_by_alpha = {
-        a: np.ascontiguousarray(np.column_stack(U_mut_all[a]), dtype=work_dtype)
-        for a in unique_alphas
-    }
-
-    B = np.linalg.inv(M_mut[piv_global, :])
-    P_mut = np.zeros((n_mut, n_src), dtype=work_dtype)
-    P_mut[:, piv_global] = B
-
-    R_act = np.zeros((n_src, n_act), dtype=work_dtype)
-    R_act[act_global, np.arange(n_act)] = 1.0
-
-    P_act = np.zeros((n_act, n_src), dtype=work_dtype)
-    P_act[np.arange(n_act), act_global] = 1.0
-    P_act[:, piv_global] = -(M_mut[act_global, :] @ B)
-
-    # Absolute checks on purpose: a well-conditioned split meets them by orders
-    # of magnitude (identity residual below 1e-12 up to q = 14), while badly
-    # conditioned pivots (||P_act|| of 1e8 and more) are what they must catch.
-    resid = float(np.max(np.abs(R_act @ P_act + M_mut @ P_mut - np.eye(n_src))))
     if resid >= 1e-10:
         raise RuntimeError(
             f"Oblique muted-bubble projector identity check failed (residual {resid:.2e})"
         )
+
+    act_global.sort()
+    act_pos = {g: i for i, g in enumerate(act_global)}
+    n_act, n_mut = len(act_global), len(piv_global)
+
+    P_mut = np.zeros((n_mut, n_src), dtype=work_dtype)
+    R_act = np.zeros((n_src, n_act), dtype=work_dtype)
+    R_act[act_global, np.arange(n_act)] = 1.0
+    P_act = np.zeros((n_act, n_src), dtype=work_dtype)
+    P_act[np.arange(n_act), act_global] = 1.0
+
+    mut_off = 0
+    for piv_g, act_g, B_p, m_act_b in sector_blocks:
+        k_p = len(piv_g)
+        P_mut[mut_off : mut_off + k_p, piv_g] = B_p
+        if act_g:
+            a_rows = [act_pos[g] for g in act_g]
+            P_act[np.ix_(a_rows, piv_g)] = -m_act_b
+        mut_off += k_p
+
     p_act_norm = float(np.max(np.sum(np.abs(P_act), axis=1)))
     if p_act_norm > _MAX_P_ACT_NORM:
         raise RuntimeError(
             "Oblique muted-bubble projector is ill-conditioned "
             f"(||P_act||_inf = {p_act_norm:.2e} > {_MAX_P_ACT_NORM:g})"
         )
+
+    P_act = np.ascontiguousarray(P_act)
+    R_act = np.ascontiguousarray(R_act)
+    P_mut = np.ascontiguousarray(P_mut)
+    row_perm = np.concatenate(u_row_order)
+    u_items: list[tuple[tuple[int, ...], np.ndarray]] = []
+    for a in alphas_key:
+        arr = np.ascontiguousarray(u_valid_by_alpha[a][row_perm].T, dtype=work_dtype)
+        arr.setflags(write=False)
+        u_items.append((a, arr))
+    for arr in (P_act, R_act, P_mut):
+        arr.setflags(write=False)
+    return P_act, R_act, P_mut, tuple(u_items)
+
+
+def _strip_muted_bubbles_basis(
+    dim: int,
+    modes_src: list[tuple[int, ...]],
+    pts_unit: np.ndarray,
+    *,
+    sigma_hat: float | complex = 0.0,
+    deriv_alphas: list[tuple[int, ...]] | None = None,
+    pde_kind: str = "laplace",
+    tensor_comps: tuple[int, ...] = (),
+    mu: float | complex | None = None,
+    nu: float | complex | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[tuple[int, ...], np.ndarray]]:
+    """Build exact parity-preserving oblique active/muted bubble decomposition."""
+    unique_alphas = tuple(
+        dict.fromkeys([(0,) * dim] if deriv_alphas is None else deriv_alphas)
+    )
+    P_act, R_act, P_mut, u_items = _strip_muted_bubbles_basis_cached(
+        int(dim),
+        tuple(modes_src),
+        _pts_cache_key(pts_unit),
+        sigma_hat,
+        unique_alphas,
+        str(pde_kind),
+        tuple(tensor_comps),
+        mu,
+        nu,
+    )
     return (
-        np.ascontiguousarray(P_act),
-        np.ascontiguousarray(R_act),
-        np.ascontiguousarray(P_mut),
-        U_mut_by_alpha,
+        P_act.copy(),
+        R_act.copy(),
+        P_mut.copy(),
+        {a: arr.copy() for a, arr in u_items},
     )
 
 
@@ -1058,36 +1114,10 @@ def _build_octant_butterfly_meta(
     queue: cl.CommandQueue, dim: int, q: int, dtype: np.dtype
 ) -> _OctantButterflyMeta:
     """Build exact even/odd octant folding metadata for both even and odd *q*."""
-    q_h = (q + 1) // 2
-    offset = q - q_h
+    oct_flat, node_oct_c, par_signs_f64 = _octant_host_tables(int(dim), int(q))
     n_par = 1 << dim
-    n_oct = q_h**dim
-    n_q = q**dim
-
-    oct_ranges = [np.arange(offset, q, dtype=np.int64)] * dim
-    oct_grids = np.meshgrid(*oct_ranges, indexing="ij")
-    strides = [q ** (dim - 1 - a) for a in range(dim)]
-    oct_flat = np.zeros(n_oct, dtype=np.int64)
-    for a in range(dim):
-        oct_flat += oct_grids[a].ravel() * strides[a]
-
-    oct_strides = [q_h ** (dim - 1 - a) for a in range(dim)]
-    full_grids = np.meshgrid(*([np.arange(q, dtype=np.int64)] * dim), indexing="ij")
-    node_oct = np.zeros(n_q, dtype=np.int32)
-    node_smask = np.zeros(n_q, dtype=np.int32)
-    for a in range(dim):
-        ia = full_grids[a].ravel()
-        mirrored = np.maximum(ia, q - 1 - ia) - offset
-        node_oct += (mirrored * oct_strides[a]).astype(np.int32)
-        node_smask |= np.where(ia < offset, 1 << a, 0).astype(np.int32)
-
-    par_signs_f64 = np.empty((n_q, n_par), dtype=np.float64)
-    for p in range(n_par):
-        bits = node_smask & p
-        pop = (bits & 1) + ((bits >> 1) & 1) + ((bits >> 2) & 1)
-        par_signs_f64[:, p] = np.where((pop & 1) == 0, 1.0, -1.0)
-
-    node_oct_c = np.ascontiguousarray(node_oct, dtype=np.int32)
+    n_oct = int(oct_flat.size)
+    n_q = int(node_oct_c.size)
     par_signs_dev = cla.to_device(
         queue, np.ascontiguousarray(par_signs_f64, dtype=dtype)
     )
@@ -1095,12 +1125,35 @@ def _build_octant_butterfly_meta(
         n_par=n_par,
         n_oct=n_oct,
         n_q=n_q,
-        oct_flat_idx=oct_flat,
-        node_oct_idx_host=node_oct_c,
-        node_par_signs_host=par_signs_f64,
-        node_oct_idx_dev=cla.to_device(queue, node_oct_c),
+        oct_flat_idx=oct_flat.copy(),
+        node_oct_idx_host=node_oct_c.copy(),
+        node_par_signs_host=par_signs_f64.copy(),
+        node_oct_idx_dev=cla.to_device(queue, np.ascontiguousarray(node_oct_c)),
         node_par_signs_dev=par_signs_dev,
     )
+
+
+def _verify_octant_reconstruction(
+    mat_full: np.ndarray,
+    m_oct: np.ndarray,
+    oct_meta: _OctantButterflyMeta,
+    verify_tol: float,
+    label: str,
+) -> None:
+    """Verify exact reconstruction of *mat_full* from its octant parity sectors *m_oct*."""
+    if not mat_full.size:
+        return
+    node_oct = oct_meta.node_oct_idx_host
+    par_signs = oct_meta.node_par_signs_host
+    n_oct = oct_meta.n_oct
+    recon = sum(
+        par_signs[:, p : p + 1] * m_oct[p * n_oct + node_oct, :]
+        for p in range(oct_meta.n_par)
+    )
+    scale = max(float(np.max(np.abs(mat_full))), 1.0)
+    err = float(np.max(np.abs(recon - mat_full))) / scale
+    if err > verify_tol:
+        raise RuntimeError(f"{label} (rel err={err:.2e})")
 
 
 def _fold_modal_to_octant_matrix(
@@ -1110,36 +1163,28 @@ def _fold_modal_to_octant_matrix(
     *,
     verify_tol: float = 1e-11,
 ) -> np.ndarray:
-    """Pack a real or complex modal-to-nodal matrix ``(n_q, n_in)`` with column
-    parities into a ``2^d``-way parity-separated positive-octant matrix
-    ``(n_par * n_oct, n_in)``.
-    """
+    """Pack a modal-to-nodal matrix ``(n_q, n_in)`` into ``(n_par * n_oct, n_in)``."""
     n_q, n_in = mat_full.shape
     n_par, n_oct = oct_meta.n_par, oct_meta.n_oct
     if n_q != oct_meta.n_q or len(col_parities) != n_in:
         raise ValueError(
             "Matrix shape does not match octant metadata or column parities"
         )
-
     work_dtype = np.complex128 if np.iscomplexobj(mat_full) else np.float64
     M_oct = np.zeros((n_par * n_oct, n_in), dtype=work_dtype)
     oct_rows = mat_full[oct_meta.oct_flat_idx, :]
+    par_arr = np.asarray(col_parities, dtype=np.int32)
     for p in range(n_par):
-        cols_p = [j for j, cp in enumerate(col_parities) if cp == p]
-        if cols_p:
+        cols_p = np.flatnonzero(par_arr == p)
+        if cols_p.size:
             M_oct[p * n_oct : (p + 1) * n_oct, cols_p] = oct_rows[:, cols_p]
-
-    node_oct = oct_meta.node_oct_idx_host
-    par_signs = oct_meta.node_par_signs_host
-    recon = np.zeros_like(mat_full, dtype=work_dtype)
-    for p in range(n_par):
-        recon += par_signs[:, p : p + 1] * M_oct[p * n_oct + node_oct, :]
-    scale = max(float(np.max(np.abs(mat_full))) if mat_full.size else 1.0, 1.0)
-    err = float(np.max(np.abs(recon - mat_full))) / scale if mat_full.size else 0.0
-    if err > verify_tol:
-        raise RuntimeError(
-            f"Modal-to-nodal matrix violated expected 2^d parity symmetry (rel err={err:.2e})"
-        )
+    _verify_octant_reconstruction(
+        mat_full,
+        M_oct,
+        oct_meta,
+        verify_tol,
+        "Modal-to-nodal matrix violated expected 2^d parity symmetry",
+    )
     return M_oct
 
 
@@ -1149,15 +1194,7 @@ def _fold_general_to_octant_matrix(
     *,
     verify_tol: float = 1e-11,
 ) -> np.ndarray:
-    """Fold an arbitrary ``(n_q, n_in)`` nodal matrix into positive-octant
-    parity sectors ``(n_par * n_oct, n_in)`` via the exact :math:`2^d`
-    Walsh--Hadamard reflection transform.
-
-    Unlike :func:`_fold_modal_to_octant_matrix`, this helper makes no
-    assumption that each input column belongs to a single Cartesian parity
-    sector, so it handles complex spherical/cylindrical FMMLib expansions
-    (such as :math:`(x + iy)^n` or :math:`r^n Y_n^m`) identically.
-    """
+    """Fold an arbitrary ``(n_q, n_in)`` nodal matrix into positive-octant parity sectors."""
     n_q, n_in = mat_full.shape
     n_par, n_oct = oct_meta.n_par, oct_meta.n_oct
     if n_q != oct_meta.n_q:
@@ -1171,40 +1208,32 @@ def _fold_general_to_octant_matrix(
 
     for oi in range(n_oct):
         orbit_nodes = np.flatnonzero(node_oct == oi)
-        orbit_size = int(orbit_nodes.size)
-        if orbit_size == 0:
+        if orbit_nodes.size == 0:
             continue
-        active_mask = 0
-        for ax in range(dim):
-            if np.any(par_signs[orbit_nodes, 1 << ax] < 0):
-                active_mask |= 1 << ax
-        inv_size = 1.0 / float(orbit_size)
-        for p in range(n_par):
-            if (p & ~active_mask) != 0:
-                continue
-            m_oct[p * n_oct + oi, :] = inv_size * (
-                par_signs[orbit_nodes, p] @ mat_full[orbit_nodes, :]
-            )
-
-    recon = np.zeros_like(mat_full, dtype=work_dtype)
-    for p in range(n_par):
-        recon += par_signs[:, p : p + 1] * m_oct[p * n_oct + node_oct, :]
-    scale = max(float(np.max(np.abs(mat_full))) if mat_full.size else 1.0, 1.0)
-    err = float(np.max(np.abs(recon - mat_full))) / scale if mat_full.size else 0.0
-    if err > verify_tol:
-        raise RuntimeError(
-            f"General octant parity decomposition failed verification (rel err={err:.2e})"
+        active_mask = sum(
+            (1 << ax) for ax in range(dim) if np.any(par_signs[orbit_nodes, 1 << ax] < 0)
         )
+        inv_size = 1.0 / float(orbit_nodes.size)
+        for p in range(n_par):
+            if (p & ~active_mask) == 0:
+                m_oct[p * n_oct + oi, :] = inv_size * (
+                    par_signs[orbit_nodes, p] @ mat_full[orbit_nodes, :]
+                )
+    _verify_octant_reconstruction(
+        mat_full,
+        m_oct,
+        oct_meta,
+        verify_tol,
+        "General octant parity decomposition failed verification",
+    )
     return m_oct
 
 
 def _fmmlib_expansion_degrees(dim: int, eqn_letter: str, nterms: int) -> np.ndarray:
     """Return per-flattened-coefficient harmonic degree array for Laplace FMMLib."""
-    if dim == 2 and eqn_letter == "l":
+    if eqn_letter == "l" and dim == 2:
         return np.arange(nterms + 1, dtype=np.int32)
-    if dim == 3 and eqn_letter == "l":
-        # Boxtree stores 3D expansions transposed as (2*nterms+1, nterms+1)
-        # where axis 1 is harmonic degree n in [0, nterms].
+    if eqn_letter == "l" and dim == 3:
         return np.broadcast_to(
             np.arange(nterms + 1, dtype=np.int32)[None, :],
             (2 * nterms + 1, nterms + 1),
@@ -1216,15 +1245,7 @@ def _fmmlib_expansion_degrees(dim: int, eqn_letter: str, nterms: int) -> np.ndar
 
 @dataclass(frozen=True)
 class _ParitySparseMatrixDev:
-    """Compact CSR representation of a structurally sparse parity-blocked matrix.
-
-    When *n_par_blocks* is known (e.g. octant-folded ``V_H_oct``, ``S_up_oct``,
-    and ``tail_oct`` matrices whose rows partition into ``n_par_blocks``
-    contiguous sectors of ``n_block_rows`` rows each), optional transposed
-    block-dense arrays ``block_mat_t_dev (n_par_blocks, k_max, n_block_rows)``
-    and ``block_col_idx_dev (n_par_blocks, k_max)`` are also populated for
-    coalesced register-tiled GPU block-GEMM execution.
-    """
+    """Compact CSR representation of a structurally sparse parity-blocked matrix."""
 
     n_out: int
     n_in: int
@@ -1245,15 +1266,7 @@ def _sparsify_projected_matrix(
     *,
     tol: float = 1e-13,
 ) -> np.ndarray:
-    """Zero entries of *d_mat* whose equilibrated nodal contribution is below *tol*.
-
-    For a modal projection :math:`D = P_H V_{\\text{loc}}` onto a Taylor basis
-    :math:`V_H` whose column norms span many orders of magnitude (e.g.
-    :math:`1/k!`), raw column-max thresholding of :math:`D` can drop genuine
-    low-degree entries due to amplified roundoff noise in high-degree rows.
-    Weighting row :math:`r` by :math:`\\|\\sqrt{w}\\,V_H[:, r]\\|_2` measures
-    the actual nodal :math:`L^2_w` contribution of each entry before pruning.
-    """
+    """Zero entries of *d_mat* whose equilibrated nodal contribution is below *tol*."""
     if d_mat.size == 0 or tol <= 0.0:
         return np.ascontiguousarray(d_mat)
     row_scales = np.linalg.norm(v_basis * np.sqrt(w_quad)[:, None], axis=0)
@@ -1269,34 +1282,21 @@ def _pack_parity_matrix(
     tol: float = 1e-13,
     n_par_blocks: int | None = None,
 ) -> _ParitySparseMatrixDev:
-    """Pack a real or complex parity-blocked matrix into device CSR.
-
-    Uses per-column relative thresholding so high-degree Taylor columns whose
-    entries scale as :math:`1/k!` are never erroneously dropped. Empty matrices
-    produce exact zero-length value/column buffers with ``row_starts[-1] == 0``
-    for count-free ragged CSR execution. When *n_par_blocks* divides ``n_out``
-    with at least 4 rows per block, also packs transposed parity-sector dense
-    blocks for coalesced GPU block-GEMM execution.
-    """
+    """Pack a real or complex parity-blocked matrix into device CSR and optional dense blocks."""
     n_out, n_in = mat.shape
     if mat.size:
         col_thresh = tol * np.max(np.abs(mat), axis=0)
         nz_mask = (mat != 0) if tol == 0.0 else (np.abs(mat) > col_thresh[None, :])
     else:
         nz_mask = np.zeros((n_out, n_in), dtype=bool)
-    vals: list[Any] = []
-    cols: list[int] = []
+    nz_r, nz_c = np.nonzero(nz_mask)
     starts = np.empty(n_out + 1, dtype=np.int32)
     starts[0] = 0
-    for r in range(n_out):
-        nz = np.flatnonzero(nz_mask[r])
-        for c in nz.tolist():
-            vals.append(mat[r, c])
-            cols.append(int(c))
-        starts[r + 1] = len(vals)
+    np.cumsum(np.sum(nz_mask, axis=1, dtype=np.int32), out=starts[1:])
+    vals_arr = np.ascontiguousarray(mat[nz_r, nz_c], dtype=mat.dtype)
+    cols_arr = np.ascontiguousarray(nz_c, dtype=np.int32)
 
-    blk_par = 0
-    blk_rows = 0
+    blk_par, blk_rows = 0, 0
     block_mat_t_dev: cla.Array | None = None
     block_col_idx_dev: cla.Array | None = None
     if (
@@ -1319,24 +1319,23 @@ def _pack_parity_matrix(
                 mat_t = np.zeros((n_par_blocks, k_max, r_per), dtype=mat.dtype)
                 cidx = np.zeros((n_par_blocks, k_max), dtype=np.int32)
                 for s, cols_s in enumerate(sector_cols):
-                    n_c = int(cols_s.size)
-                    if n_c > 0:
-                        cidx[s, :n_c] = cols_s
-                        blk_slice = mat[s * r_per : (s + 1) * r_per, cols_s]
-                        mask_slice = nz_mask[s * r_per : (s + 1) * r_per, cols_s]
-                        mat_t[s, :n_c, :] = np.where(mask_slice, blk_slice, 0).T
-                blk_par = int(n_par_blocks)
-                blk_rows = int(r_per)
+                    if cols_s.size > 0:
+                        cidx[s, : cols_s.size] = cols_s
+                        sl = slice(s * r_per, (s + 1) * r_per)
+                        mat_t[s, : cols_s.size, :] = np.where(
+                            nz_mask[sl, cols_s], mat[sl, cols_s], 0
+                        ).T
+                blk_par, blk_rows = int(n_par_blocks), int(r_per)
                 block_mat_t_dev = cla.to_device(queue, np.ascontiguousarray(mat_t))
                 block_col_idx_dev = cla.to_device(queue, np.ascontiguousarray(cidx))
 
     return _ParitySparseMatrixDev(
         n_out=n_out,
         n_in=n_in,
-        n_nnz=len(vals),
-        mat_vals_dev=cla.to_device(queue, np.asarray(vals, dtype=mat.dtype)),
+        n_nnz=int(vals_arr.size),
+        mat_vals_dev=cla.to_device(queue, vals_arr),
         row_starts_dev=cla.to_device(queue, starts),
-        col_idx_dev=cla.to_device(queue, np.asarray(cols, dtype=np.int32)),
+        col_idx_dev=cla.to_device(queue, cols_arr),
         n_par_blocks=blk_par,
         n_block_rows=blk_rows,
         block_mat_t_dev=block_mat_t_dev,

@@ -10,40 +10,63 @@ the unified Sumpy/FMMLib PDE-conforming engines:
 - :mod:`volumential.fmm.pde_conforming.engine`
 """
 
-from volumential.fmm.pde_conforming.basis import select_chebyshev_mode_indices
-from volumential.fmm.pde_conforming.config import (
-    PDEConformingConfig,
-    normalize_pde_conforming_config,
-)
-from volumential.fmm.pde_conforming.engine import (
-    BasePDEConformingEngine,
-    FMMLibPDEConformingEngine,
-    PDEConformingBoxcodeEngine,
-)
-from volumential.fmm.pde_conforming.kernels import (
-    pde_box_disp_mass,
-    pde_box_disp_mass_schedule,
-    pde_compressed_list1_add_disp,
-    pde_compressed_list1_add_disp_schedule,
-    pde_compressed_list1_csr,
-    pde_compressed_list1_csr_schedule,
-    pde_compressed_list1_local_gpu,
-    pde_compressed_list1_local_gpu_schedule,
-    pde_direct_add_l2p,
-    pde_direct_add_l2p_schedule,
-    pde_extract_modes,
-    pde_extract_modes_schedule,
-    pde_gather_scale_slice,
-    pde_gather_scale_slice_schedule,
-    pde_octant_butterfly_scatter,
-    pde_octant_butterfly_scatter_schedule,
-    pde_parity_matvec,
-    pde_parity_matvec_box_scale,
-    pde_parity_matvec_box_scale_schedule,
-    pde_parity_matvec_out_scale,
-    pde_parity_matvec_out_scale_schedule,
-    pde_parity_matvec_schedule,
-)
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "select_chebyshev_mode_indices": (
+        "volumential.fmm.pde_conforming.basis",
+        "select_chebyshev_mode_indices",
+    ),
+    "PDEConformingConfig": (
+        "volumential.fmm.pde_conforming.config",
+        "PDEConformingConfig",
+    ),
+    "normalize_pde_conforming_config": (
+        "volumential.fmm.pde_conforming.config",
+        "normalize_pde_conforming_config",
+    ),
+    "BasePDEConformingEngine": (
+        "volumential.fmm.pde_conforming.engine",
+        "BasePDEConformingEngine",
+    ),
+    "FMMLibPDEConformingEngine": (
+        "volumential.fmm.pde_conforming.engine",
+        "FMMLibPDEConformingEngine",
+    ),
+    "PDEConformingBoxcodeEngine": (
+        "volumential.fmm.pde_conforming.engine",
+        "PDEConformingBoxcodeEngine",
+    ),
+}
+
+for _kname in (
+    "pde_box_disp_mass",
+    "pde_box_disp_mass_schedule",
+    "pde_compressed_list1_add_disp",
+    "pde_compressed_list1_add_disp_schedule",
+    "pde_compressed_list1_csr",
+    "pde_compressed_list1_csr_schedule",
+    "pde_compressed_list1_local_gpu",
+    "pde_compressed_list1_local_gpu_schedule",
+    "pde_direct_add_l2p",
+    "pde_direct_add_l2p_schedule",
+    "pde_extract_modes",
+    "pde_extract_modes_schedule",
+    "pde_gather_scale_slice",
+    "pde_gather_scale_slice_schedule",
+    "pde_octant_butterfly_scatter",
+    "pde_octant_butterfly_scatter_schedule",
+    "pde_parity_matvec",
+    "pde_parity_matvec_box_scale",
+    "pde_parity_matvec_box_scale_schedule",
+    "pde_parity_matvec_out_scale",
+    "pde_parity_matvec_out_scale_schedule",
+    "pde_parity_matvec_schedule",
+):
+    _LAZY_EXPORTS[_kname] = ("volumential.fmm.pde_conforming.kernels", _kname)
 
 __all__ = [
     "BasePDEConformingEngine",
@@ -75,3 +98,19 @@ __all__ = [
     "pde_parity_matvec_schedule",
     "select_chebyshev_mode_indices",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve public ``volumential.fmm.pde_conforming`` exports."""
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    val = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    """Return module attributes including lazily exported symbols."""
+    return sorted({*globals(), *__all__})

@@ -736,6 +736,13 @@ class FPNDFMMLibExpansionWrangler(
 
     # --- Upward pass ---
 
+    def _pde_matches_traversal(self, *pairs: tuple[Any, Any]) -> bool:
+        return (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and all(self._matches_traversal_array(a, b) for a, b in pairs)
+        )
+
     def form_multipoles(
         self,
         level_start_source_box_nrs: BoxIndexArray,
@@ -743,17 +750,11 @@ class FPNDFMMLibExpansionWrangler(
         src_weights: FMMArray,
     ) -> StageResult:
         """P2M via PDE-conforming modal P2M or the batched pyfmmlib path."""
-        if (
-            self._pde_conforming_active()
-            and self._pde_conforming_engine is not None
-            and self._matches_traversal_array(
-                level_start_source_box_nrs,
-                self.traversal.level_start_source_box_nrs,
-            )
-            and self._matches_traversal_array(
-                source_boxes, self.traversal.source_boxes
-            )
+        if self._pde_matches_traversal(
+            (level_start_source_box_nrs, self.traversal.level_start_source_box_nrs),
+            (source_boxes, self.traversal.source_boxes),
         ):
+            assert self._pde_conforming_engine is not None
             return self._pde_conforming_engine.form_multipoles(
                 level_start_source_box_nrs, source_boxes, src_weights
             )
@@ -847,21 +848,12 @@ class FPNDFMMLibExpansionWrangler(
         mode_coefs: FMMArray,
     ) -> StageResult:
         """Near-field stage: PDE-conforming compressed List 1 or table-based pass."""
-        if (
-            self._pde_conforming_active()
-            and self._pde_conforming_engine is not None
-            and self._matches_traversal_array(
-                target_boxes, self.traversal.target_boxes
-            )
-            and self._matches_traversal_array(
-                neighbor_source_boxes_starts,
-                self.traversal.neighbor_source_boxes_starts,
-            )
-            and self._matches_traversal_array(
-                neighbor_source_boxes_lists,
-                self.traversal.neighbor_source_boxes_lists,
-            )
+        if self._pde_matches_traversal(
+            (target_boxes, self.traversal.target_boxes),
+            (neighbor_source_boxes_starts, self.traversal.neighbor_source_boxes_starts),
+            (neighbor_source_boxes_lists, self.traversal.neighbor_source_boxes_lists),
         ):
+            assert self._pde_conforming_engine is not None
             return self._pde_conforming_engine.eval_direct(
                 mode_coefs, defer_decode=bool(self._pde_defer_list1_decode)
             )
@@ -1032,17 +1024,11 @@ class FPNDFMMLibExpansionWrangler(
         local_exps: FMMArray,
     ) -> StageResult:
         """L2P via PDE-conforming modal L2P or the batched GEMM path."""
-        if (
-            self._pde_conforming_active()
-            and self._pde_conforming_engine is not None
-            and self._matches_traversal_array(
-                level_start_target_box_nrs,
-                self.traversal.level_start_target_box_nrs,
-            )
-            and self._matches_traversal_array(
-                target_boxes, self.traversal.target_boxes
-            )
+        if self._pde_matches_traversal(
+            (level_start_target_box_nrs, self.traversal.level_start_target_box_nrs),
+            (target_boxes, self.traversal.target_boxes),
         ):
+            assert self._pde_conforming_engine is not None
             return self._pde_conforming_engine.eval_locals(
                 level_start_target_box_nrs, target_boxes, local_exps
             )
