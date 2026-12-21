@@ -508,6 +508,42 @@ def test_a_damaged_chunked_payload_is_rebuilt_or_refused(tmp_path):
     assert _table_rows(path)[0] == 0
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("total_bytes", 10**20), ("total_bytes", -1), ("n_chunks", 10**20),
+    ("n_chunks", 0)])
+def test_a_manifest_of_an_impossible_size_is_rebuilt_or_refused(tmp_path, field,
+                                                                value):
+    import json
+
+    path = str(tmp_path / "nft.sqlite")
+    with NearFieldInteractionTableManager(path, root_extent=1.0,
+                                          progress_bar=False) as mgr:
+        mgr.datafile.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
+        table, _ = mgr.get_table(2, "Laplace", 4)
+    con = sqlite3.connect(path)
+    blob = bytes(con.execute("SELECT payload FROM nearfield_cache").fetchone()[0])
+    manifest = json.loads(blob[8:])
+    manifest[field] = value
+    con.execute("UPDATE nearfield_cache SET payload=?",
+                (blob[:8] + json.dumps(manifest).encode(),))
+    con.commit()
+    con.close()
+
+    # no buffer of the stated size is allocated: the record reads as corrupt
+    with NearFieldInteractionTableManager(path, root_extent=1.0, read_only=True,
+                                          progress_bar=False) as mgr:
+        with pytest.raises(KeyError, match="corrupted"):
+            mgr.load_saved_table(2, "Laplace", 4)
+        with pytest.raises(RuntimeError, match="read-only"):
+            mgr.get_table(2, "Laplace", 4)
+    with NearFieldInteractionTableManager(path, root_extent=1.0,
+                                          progress_bar=False) as mgr:
+        rebuilt, _ = mgr.get_table(2, "Laplace", 4)
+    assert all(_same(a, b) for a, b in
+               zip(_arrays(rebuilt), _arrays(table), strict=True))
+    assert _table_rows(path)[0] == 0
+
+
 @pytest.mark.parametrize("chunk_index", [0, -1])
 def test_an_altered_chunk_is_refused(tmp_path, chunk_index):
     path = str(tmp_path / "nft.sqlite")
