@@ -71,16 +71,21 @@ Module map
   kernel expansion (RKE) table assembly with unit-box caching, separable
   singular-channel quadrature, and certificates.
 * :mod:`volumential.tables.orbits` — enumeration of 2:1 balanced List 1
-  interaction cases and vectorized arithmetic ORBIT canonicalization.
+  interaction cases, vectorized arithmetic ORBIT canonicalization, and
+  :class:`~volumential.tables.orbits.ReducedEntryMap`, which reads any full
+  table entry as a stored position and a sign by the closed-form fold.
 * :mod:`volumential.tables.orbit_kernels` — Loopty kernels that fold table
   entries onto their orbit representatives (with signs and compact ranks)
   and unfold reduced tables, a block of cases at a time.
 * :mod:`volumential.tables.list1` — portable device-resident Loopty
-  canonical-orbit List 1 evaluator, scaling-policy dispatch, and fused
+  canonical-orbit List 1 evaluator (its blocks read from symmetry-reduced
+  tables a window of rows at a time), scaling-policy dispatch, and fused
   point-quadrature correction.
 * :mod:`volumential.tables.mixed` — distributional 2D mixed source/target
   derivative Laplace and screened table builders and validators.
-* :mod:`volumential.tables.cache` — SQLite v5.0 WAL table cache and
+* :mod:`volumential.tables.cache` — SQLite v5.0 WAL table cache (payloads
+  above :data:`~volumential.tables.cache.PAYLOAD_CHUNK_BYTES` stored in
+  chunks) and
   :class:`volumential.tables.cache.NearFieldInteractionTableManager`.
 
 5. FMM driver, wranglers, and runtime evaluators

@@ -293,10 +293,114 @@ over the interpreter's 0.2 GiB, and the 3D potential at 1.6 GiB at order
 5 s, peaked at 1.6 GiB as well (3.2 GiB before), in 64 s (310 s before). At
 order 14 the full table, $139 q^6$ double-precision values, would be 8.4 GB
 against 0.5 GB of stored values, so it is a full table, not the build,
-that a computation must not form; the List 1 evaluator still indexes the
+that a computation must not form. The List 1 evaluator then indexed the
 stored values through a map over all entries (12 bytes per entry for a
-derivative table, by the code), and applying List 1 from the stored values
-is left to a later change.
+derivative table, by the code); it now reads them through the closed-form
+fold ({ref}`identity-attained-order-end-to-end`).
+
+(identity-attained-order-end-to-end)=
+## End to end: register, load and one List 1 apply
+
+A table is used through the cache and the List 1 evaluator, so this section
+measures those around the build: registering a whole identity-built table
+in an empty cache (the build, then the cache write), loading it in a fresh
+process, and one List 1 apply from the loaded table. The List 1 payload now reads the
+stored values through the closed-form fold a window of rows at a time
+({doc}`../design-notes/orbit-canonicalization`), and the cache stores a
+payload above 256 MiB in chunks
+({doc}`../user-guide/identity-tables`). Before and after were measured for
+this page on one host of the Haswell Xeon class, each row in a fresh process
+limited to 8 GiB and 4 threads, on the PoCL CPU device; "before" is the code
+of the previous release. Peaks are the process's high-water mark over the
+phase. "List 1 alone" is
+`eval_direct` of a {class}`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`
+with `pde_conforming=None` on a uniform two-level mesh of the table's order
+(8 leaves), which prepares the payload, unpacks and uploads every canonical
+block and evaluates; "default wrangler" is the same call with the default
+PDE-conforming leaf engine, whose setup prepares the same payload and
+unpacks the single blocks it compresses. The `Laplace` rows at orders 17
+and 18, above that table's limit of 16, were built with the limit raised for
+this measurement only.
+
+| Pair | Order | Payload (MB) | Chunks | Register (s), before / after | Its peak (MiB), before / after | Load (s), before / after | Its peak (MiB), before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 3D `Laplace-Dx` | 8 | 37 | 0 | 1.3 / 0.9 | 375 / 375 | 0.3 / 0.2 | 286 / 272 |
+| 3D `Laplace-Dx` | 9 | 75 | 0 | 2.1 / 1.6 | 555 / 556 | 0.5 / 0.4 | 395 / 363 |
+| 3D `Laplace-Dx` | 10 | 140 | 0 | 3.5 / 3.0 | 872 / 872 | 0.8 / 0.7 | 581 / 523 |
+| 3D `Laplace-Dx` | 11 | 248 | 0 | 6.6 / 5.4 | 1,344 / 1,345 | 1.4 / 1.3 | 890 / 788 |
+| 3D `Laplace-Dx` | 12 | 417 | 2 | 9.5 / 8.9 | 1,990 / 1,708 | 2.4 / 2.6 | 1,351 / 1,200 |
+| 3D `Laplace-Dx` | 13 | 674 | 3 | 17.8 / 17.1 | 2,974 / 2,201 | 3.7 / 4.1 | 2,108 / 1,788 |
+| 3D `Laplace-Dx` | 14 | 1,049 | 4 | refused / 31.6 | – / 2,920 | refused / 6.3 | – / 2,684 |
+| 3D `Laplace-Dy` | 14 | 1,049 | 4 | – / 20.4 | – / 2,919 | – / 6.4 | – / 2,684 |
+| 3D `Laplace-Dz` | 14 | 1,049 | 4 | – / 20.9 | – / 2,919 | – / 6.4 | – / 2,683 |
+| 3D `Laplace` | 12 | 140 | 0 | 3.8 / 2.9 | 940 / 941 | 0.8 / 0.7 | 582 / 523 |
+| 3D `Laplace` | 14 | 352 | 2 | 8.3 / 7.3 | 1,913 / 1,754 | 2.0 / 2.2 | 1,175 / 1,041 |
+| 3D `Laplace` | 16 | 782 | 3 | 16.0 / 16.0 | 3,765 / 2,785 | 4.3 / 4.8 | 2,412 / 2,046 |
+| 3D `Laplace` | 17 | 1,125 | 5 | – / 22.2 | – / 3,608 | – / 6.8 | – / 2,864 |
+| 3D `Laplace` | 18 | 1,583 | 6 | – / 37.2 | – / 4,785 | – / 9.6 | – / 3,956 |
+
+| Pair | Order | List 1 alone (s), before / after | Its peak (MiB), before / after | Default wrangler (s), before / after | Its peak (MiB), before / after | Outputs equal |
+|---|---:|---:|---:|---:|---:|---|
+| 3D `Laplace-Dx` | 8 | 6.8 / 4.2 | 1,660 / 559 | 20.4 / 6.6 | 1,904 / 621 | List 1 alone: bitwise; default: bitwise |
+| 3D `Laplace-Dx` | 9 | 16.6 / 7.5 | 2,871 / 686 | 19.9 / 10.6 | 2,880 / 740 | List 1 alone: bitwise; default: bitwise |
+| 3D `Laplace-Dx` | 10 | 27.9 / 13.8 | 5,056 / 935 | 34.1 / 17.7 | 5,059 / 1,106 | List 1 alone: bitwise; default: bitwise |
+| 3D `Laplace-Dx` | 11 | stopped at 8 GiB / 26.7 | > 8,192 / 1,542 | stopped at 8 GiB / 33.5 | > 8,192 / 1,318 | – |
+| 3D `Laplace-Dx` | 12 | – / 39.5 | – / 1,986 | stopped at 8 GiB / 48.2 | > 8,192 / 1,781 | – |
+| 3D `Laplace-Dx` | 13 | – / 66.7 | – / 2,918 | stopped at 8 GiB / 76.9 | > 8,192 / 2,518 | – |
+| 3D `Laplace-Dx` | 14 | refused / 96.8 | – / 4,308 | refused / refused | – / – | – |
+| 3D `Laplace-Dy` | 14 | – / 104 | – / 4,306 | – / refused | – / – | – |
+| 3D `Laplace-Dz` | 14 | – / 113 | – / 4,305 | – / 127 | – / 3,616 | – |
+| 3D `Laplace` | 12 | 12.6 / 6.3 | 1,758 / 1,177 | 23.3 / 13.5 | 1,648 / 1,273 | List 1 alone: bitwise; default: bitwise |
+| 3D `Laplace` | 14 | 33.1 / 13.7 | 3,357 / 2,286 | 47.8 / 27.8 | 3,230 / 2,260 | List 1 alone: bitwise; default: bitwise |
+| 3D `Laplace` | 16 | 78.9 / 33.1 | 7,052 / 4,617 | 105 / 60.1 | 6,139 / 4,331 | List 1 alone: bitwise; default: bitwise |
+| 3D `Laplace` | 17 | – / 43.3 | – / 6,414 | – / 86.1 | – / 5,985 | – |
+| 3D `Laplace` | 18 | – / stopped at 8 GiB | – / > 8,192 | – / refused | – / – | – |
+
+A dash marks a row not run: the previous release cannot read a chunked
+record, and its List 1 apply had already stopped at 8 GiB at order 11.
+"Refused": before, the cache could not store the table; after, for the
+default wrangler, its leaf engine's setup refuses the table (see below).
+
+Where the previous release runs, every output of both applies is bitwise
+the same. It stops at 8 GiB from order 11 of a gradient table, where its
+maps over all $139 q^6$ entries take it past the limit, and cannot store a
+gradient table at order 14, whose 1.05 GB payload is above SQLite's limit of $10^9$ bytes on
+one value. Now every whole gradient table registers, loads and runs List 1
+at every supported order inside 8 GiB (the default wrangler's leaf engine
+refuses two of the three at order 14, below): at order 14 the payload is stored in
+four chunks, the load peaks at 2.6 GiB and List 1 alone at 4.2 GiB, in
+97 to 113 s, most of it the payload preparation (90 to 106 s), which still
+checks the compact layout and its signs at every entry of the table. For the
+potential at its limit, 16, List 1 alone peaks at 4.5 GiB (6.9 GiB before)
+and, beyond it, at 6.3 GiB at order 17; at order 18 it exceeds 8 GiB. The
+loads of chunked payloads are within 0.5 s of the single-value loads before
+(the reassembly copy and a CRC-32), and lighter.
+
+Where the previous release cannot run, the List 1 blocks are checked
+against the closed-form unfold of the stored values at every entry of every
+canonical block, for whole tables at gradient order 12 and potential order
+16 (`test/test_list1_reduced_payload.py`, full tier), the stored values
+are those measured against the high-precision references above, and the
+evaluation is the same code that is bitwise equal to the previous release
+at every lower order.
+
+What binds next:
+
+- **The PDE-conforming setup at order 14.** The default wrangler refuses the
+  `Laplace-Dx` and `Laplace-Dy` tables at order 14 (and the potential at
+  18): its check that the modal-to-nodal matrix has the expected parity
+  symmetry finds $1.1\times10^{-11}$ and $1.6\times10^{-11}$ against a
+  tolerance of $10^{-11}$; `Laplace-Dz` passes. That is a tolerance of the
+  leaf engine, not memory, and is unchanged here.
+- **The dense blocks.** List 1 multiplies by one dense block per canonical
+  case and level, $8 L O q^{2d}$ bytes for $O$ canonical cases (16 for a
+  3D gradient, 10 for the potential), held on the host and on the device:
+  1.9 GB at gradient order 14 and 3.9 GB at potential order 17, which is
+  what takes the potential past 8 GiB at order 18.
+- **The payload preparation's time**, which grows with the $139 q^6$ entries
+  it checks.
+
+The rows are in {download}`identity-end-to-end.csv <identity-end-to-end.csv>`.
 
 ## Gauss-Legendre rules
 

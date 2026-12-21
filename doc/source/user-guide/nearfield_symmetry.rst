@@ -25,9 +25,14 @@ At a glance
 - Derivative kernels use sign-aware orbit metadata so runtime lookup applies
   exact parity factors when reconstructing an entry from its canonical
   representative.
-- SQLite cache schema ``5.0`` uses a 3-table WAL layout storing compact
+- SQLite cache schema ``5.0`` uses a WAL layout storing compact
   compressed ``.npz`` payloads (``reduced_entry_ids`` and ``reduced_data``
-  with no NaN sentinels) and fails fast on incompatible legacy schemas.
+  with no NaN sentinels), splits payloads above 256 MiB into chunks, and
+  fails fast on incompatible legacy schemas.
+- List 1 reads the stored values of a symmetry-reduced table through the
+  closed-form fold, a window of rows at a time, with no array over the
+  whole table; only the dense canonical-orbit blocks it multiplies by are
+  formed.
 
 The closed-form arithmetic addressing is explained in
 :doc:`../design-notes/orbit-canonicalization`; this page covers storage and
@@ -61,6 +66,18 @@ Orbit canonicalization
 
 Runtime consumer: portable Loopty canonical-orbit CSR
 -----------------------------------------------------
+
+The evaluator needs, from a symmetry-reduced table, one dense block per
+canonical case and level. :func:`~volumential.tables.orbits.reduced_entry_map`
+gives a table with an orbit structure a
+:class:`~volumential.tables.orbits.ReducedEntryMap`, which reads any full
+entry as the position of its stored value and a sign by the closed-form
+fold; the payload preparation and the block unpacking read through it, or
+through the compact arithmetic layout, a window of
+:data:`~volumential.tables.orbits.ORBIT_BLOCK_WINDOW_ENTRIES` entries at a
+time, so no array over all :math:`n_{\rm cases} q^{2d}` entries is formed.
+The blocks are bitwise those of the per-entry maps they replace (see
+:doc:`../design-notes/orbit-canonicalization`).
 
 Both :class:`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`
 and :class:`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`
@@ -108,8 +125,11 @@ SQLite cache schema 5.0
 
 - :class:`volumential.tables.cache.NearFieldInteractionTableManager` uses
   SQLite schema ``5.0`` in WAL mode with atomic ``BEGIN IMMEDIATE`` writes
-  across three tables (metadata, table catalog, and compressed ``.npz``
-  payload blobs).
+  across its tables (metadata, table catalog and compressed ``.npz``
+  payload blobs, keyword rows, and the chunks of payloads larger than
+  :data:`~volumential.tables.cache.PAYLOAD_CHUNK_BYTES`, whose record holds
+  a short manifest instead; see :doc:`identity-tables` for the rule and
+  for caches written before chunking).
 - Symmetry-reduced tables persist only ``reduced_entry_ids`` and compact
   ``reduced_data`` with no NaN sentinels.
 - Opening a database from an older incompatible schema fails fast with an

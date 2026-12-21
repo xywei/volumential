@@ -90,10 +90,16 @@ entries. A whole table at order 14 took about a minute and peaked at
 1.5 GiB on a Haswell-class host with 4 threads, and at orders 12 to 14 the
 whole tables agree with the high-precision references within the
 $5\times10^{-12}$ bar of the table scale
-({ref}`identity-attained-order-memory`). The table cache cannot store a
-whole gradient table at order 14: its payload, 1.05 GB, is above SQLite's
-default limit of $10^9$ bytes on a value, so `register_identity_table`
-raises there; orders up to 13 register.
+({ref}`identity-attained-order-memory`). The table cache stores them at
+every accepted order: a payload above 256 MiB is stored in chunks (see
+[large payloads](#large-payloads-and-older-caches)), so the 1.05 GB payload
+of a whole gradient table at order 14, above SQLite's default limit of
+$10^9$ bytes on a value, registers and loads, and List 1 applies from it
+within 8 GiB ({ref}`identity-attained-order-end-to-end`). At order 14 the
+default wrangler's PDE-conforming leaf engine refuses the `Laplace-Dx` and
+`Laplace-Dy` tables (its parity check of the modal-to-nodal matrix is just
+above its tolerance); a wrangler made with `pde_conforming=None` applies
+List 1 from them.
 [Rows at chosen targets](#rows-at-arbitrary-targets) stay cheap at any
 supported order.
 
@@ -177,6 +183,29 @@ that build and the cache write succeed, so request them without a
 `build_config` to keep the identity-built tables
 ({ref}`cached-records-under-auto`). Registration itself needs a writable
 manager: a read-only one raises `RuntimeError` before anything is built.
+
+### Large payloads and older caches
+
+A record's payload (the stored ids and values, compressed) is one SQLite
+value up to {data}`~volumential.tables.cache.PAYLOAD_CHUNK_BYTES` (256 MiB,
+or half the connection's value limit if that is smaller). A larger one is
+split into chunks of that size, stored in their own table of the same
+database within the same write, and the record's payload holds a short
+manifest (chunk count, total size and a CRC-32 of the whole payload). A
+load reassembles the chunks and checks the manifest's size and CRC-32 and
+then the record's checksum, as for any payload; a missing or damaged chunk is a
+corrupt record, which a writable manager rebuilds and a read-only one
+refuses. The record's key, its provenance, its checksum and the schema
+version (5.0) are unchanged: chunking is below them.
+
+An existing cache keeps working: its records are single values and load as
+before, and a writable manager adds the empty chunk table when it opens the
+database. A release before this one opens a cache with chunked records but
+cannot read those records: it treats them as corrupt, so a writable manager
+rebuilds such a record as a single value (leaving its chunks in place until
+this release next writes that record, which removes them) and a read-only
+one refuses it. Records of at most 256 MiB are written as single values,
+as before, and every release reads them.
 
 ### The biharmonic in a solve: one table per level
 
