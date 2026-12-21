@@ -5,21 +5,22 @@
 # micromamba environment, after installing ".[test,fmmlib]", pytest-xdist and
 # pytest-github-actions-annotate-failures.
 #
-# usage: run_pytest_shard.sh dmk|rest
+# usage: run_pytest_shard.sh dmk|wave|rest
 #
-# The suite runs in two shards, each on a runner of its own, because one
-# 4-vCPU / 16 GiB runner cannot hold it: every xdist worker keeps what the
-# tests it ran compiled and allocated, and with four workers taking the whole
-# suite the runner peaked at 13.1 to 14.2 GiB.  Each shard has four workers,
-# one per vCPU, so each worker runs an eighth of the suite.
+# The suite runs in three shards, each on a runner of its own with four
+# xdist workers, one per vCPU, because one 4-vCPU / 16 GiB runner cannot hold
+# it: every worker keeps what the tests it ran compiled and allocated.  With
+# four workers taking the whole suite the runner peaked at 13.1 to 14.2 GiB;
+# the DMK and test_wave*.py files together, as one shard, at 13.7 GiB.
 #
 #   dmk   the files that match DMK_GLOBS below: the DMK solvers and their
-#         kernels, and the kernel performance suites (test_wave*.py).
+#         kernels.
+#   wave  the files that match WAVE_GLOBS: the kernel performance suites.
 #   rest  every other file in test/, so that a new test file runs here unless
-#         it matches a DMK glob, minus test_architecture_and_loopty.py, which
+#         it matches a glob above, minus test_architecture_and_loopty.py, which
 #         the "Loopty & Architecture Check" job of CI runs on every push.
 #
-# A DMK glob that matches no file is an error, not an empty shard.
+# A glob that matches no file is an error, not an empty shard.
 #
 # Writes linux-pytest.log (the console output), pytest.xml (JUnit) and
 # memory.log (see memory_guard.sh) to the working directory.  The exit status
@@ -27,7 +28,7 @@
 
 set -euo pipefail
 
-shard=${1:?usage: run_pytest_shard.sh dmk|rest}
+shard=${1:?usage: run_pytest_shard.sh dmk|wave|rest}
 out_dir=$PWD
 # Wrapper timeout, in seconds.  SIGINT rather than SIGTERM: pytest stops,
 # still writes the JUnit file and prints the summary of what ran.
@@ -40,6 +41,8 @@ DMK_GLOBS=(
   'test_precision_adaptive_dmk.py'
   'test_pydmk_backend.py'
   'test_round2_dmk_fused.py'
+)
+WAVE_GLOBS=(
   'test_wave*.py'
 )
 
@@ -60,26 +63,39 @@ export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
 export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES=500000
 export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_LEAF_PAIR_TOTAL=50000000000
 
+# Test times differ by up to 1.7x between the CPU models the hosted
+# runners draw, so the log and the job summary name it.
+# (nproc --all: plain nproc honours OMP_NUM_THREADS, set to 1 above.)
+cpu=$(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo)
+cpu="${cpu:-unknown}, $(nproc --all) vCPUs"
+echo "runner CPU: $cpu"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  echo "Runner CPU: $cpu" >> "$GITHUB_STEP_SUMMARY"
+fi
+
 cd test
 targets=()
+add_matches() {
+  local glob matches
+  for glob in "$@"; do
+    matches=$(compgen -G "$glob") || {
+      echo "::error::no test file matches the $shard shard glob $glob"
+      exit 2
+    }
+    mapfile -t -O "${#targets[@]}" targets <<< "$matches"
+  done
+}
 case "$shard" in
-  dmk)
-    for glob in "${DMK_GLOBS[@]}"; do
-      matches=$(compgen -G "$glob") || {
-        echo "::error::no test file matches the DMK shard glob $glob"
-        exit 2
-      }
-      mapfile -t -O "${#targets[@]}" targets <<< "$matches"
-    done
-    ;;
+  dmk) add_matches "${DMK_GLOBS[@]}" ;;
+  wave) add_matches "${WAVE_GLOBS[@]}" ;;
   rest)
     targets=(. --ignore=test_architecture_and_loopty.py)
-    for glob in "${DMK_GLOBS[@]}"; do
+    for glob in "${DMK_GLOBS[@]}" "${WAVE_GLOBS[@]}"; do
       targets+=("--ignore-glob=$glob")
     done
     ;;
   *)
-    echo "::error::unknown shard '$shard'; expected dmk or rest"
+    echo "::error::unknown shard '$shard'; expected dmk, wave or rest"
     exit 2
     ;;
 esac

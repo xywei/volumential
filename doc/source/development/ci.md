@@ -23,7 +23,7 @@ gets **none** of these checks. See
 | Lock | `uv lock --check`: `uv.lock` records the commits `pyproject.toml` pins the Git dependencies to, and the versions it resolved, for `pyproject.toml` as it stands |
 | Type checking | `basedpyright -p pyproject.toml --level error` |
 | Loopty & Architecture Check | `pytest -vv test/test_architecture_and_loopty.py` and the source scan of `volumential/dmk/` in `test/test_dmk_loopy.py` — enforces Loopty obligation, no-raw-loopy, and 6-layer package import boundaries |
-| Testing (Linux, dmk) and (Linux, rest) | the default pytest suite in two shards on two runners, each on four `pytest-xdist` workers, run by `.github/scripts/run_pytest_shard.sh` under a micromamba environment, installing `.[test,fmmlib]`, so the Git dependencies at the commits `pyproject.toml` pins, `pyfmmlib` built from its pin among them, with a wrapper timeout, a memory guard, and a diagnostics artifact (`linux-pytest.log`, `memory.log`, `pytest.xml`, `validation-cases.csv` via `.github/scripts/validation_report.py`) uploaded on every outcome |
+| Testing (Linux, dmk), (Linux, wave) and (Linux, rest) | the default pytest suite in three shards on three runners, each on four `pytest-xdist` workers, run by `.github/scripts/run_pytest_shard.sh` under a micromamba environment, installing `.[test,fmmlib]`, so the Git dependencies at the commits `pyproject.toml` pins, `pyfmmlib` built from its pin among them, with a wrapper timeout, a memory guard, and a diagnostics artifact (`linux-pytest.log`, `memory.log`, `pytest.xml`, `validation-cases.csv` via `.github/scripts/validation_report.py`) uploaded on every outcome |
 | Examples (Smoke) | five examples under `VOLUMENTIAL_EXAMPLE_SMOKE=1` — `laplace2d.py`, `laplace2d_adaptive.py`, `helmholtz2d.py`, `helmholtz3d.py`, and `dmk_multikernel.py` — under `set -euo pipefail`; the two Laplace examples run through `doc/tools/render_gallery.py`, and the upload of their figures and manifest as a `gallery-laplace2d-*` artifact is attempted on every outcome, so the artifact exists whenever the renderer wrote files, even if a later example fails (see {doc}`gallery-assets`) |
 | Documentation | this site: `sphinx-build -W --keep-going -n -b html`, then the two coverage reports (`-b coverage` and `interrogate`), then `-b linkcheck` last. The built HTML is uploaded as a `docs-html-*` artifact and the reports as `docs-coverage-*`; the job installs `.[test,doc]` |
 
@@ -39,20 +39,24 @@ push that lands while a run is in progress waits for it, and a later push
 replaces the waiting run rather than the running one. `CI Full` queues the
 same way.
 
-The suite runs in two shards, each on a runner of its own:
+The suite runs in three shards, each on a runner of its own:
 `.github/scripts/run_pytest_shard.sh dmk` runs the DMK solvers and their
-kernels and the kernel performance suites (`test_dmk_*.py`, `test_wave*.py`
-and the other files its `DMK_GLOBS` names), and `rest` runs every other file
-in `test/`, so a new test file runs there unless it matches a DMK glob. The
-`rest` shard leaves out `test_architecture_and_loopty.py`, which the Loopty &
-Architecture Check job already runs. A GitHub-hosted runner has four vCPUs and
-16 GiB, and the whole suite on four xdist workers peaked at 13.1 to 14.2 GiB on
-it in December 2026: every worker keeps what the tests it ran compiled and
-allocated, so the peak grows with the share of the suite each worker runs, and
-neither `--dist loadfile` nor a fixed glibc `mmap` threshold changed it
-measurably. Two shards halve each worker's share and the wall time; the
+kernels (`test_dmk_*.py` and the other files its `DMK_GLOBS` names), `wave`
+runs the kernel performance suites (`test_wave*.py`), and `rest` runs every
+other file in `test/`, so a new test file runs there unless it matches one of
+those globs. The `rest` shard leaves out `test_architecture_and_loopty.py`,
+which the Loopty & Architecture Check job already runs. A GitHub-hosted runner
+has four vCPUs and 16 GiB, and the whole suite on four xdist workers peaked at
+13.1 to 14.2 GiB on it in December 2026: every worker keeps what the tests it
+ran compiled and allocated, so the peak grows with the share of the suite each
+worker runs, and neither `--dist loadfile` nor a fixed glibc `mmap` threshold
+changed it measurably. The DMK and `test_wave*.py` files, as one shard, still
+peaked at 13.7 GiB, 0.4 GiB short of the memory guard below, so they run as
+two. The `rest` shard, with the most test time, sets the wall time. The
 shards' matrix has `fail-fast: false`, so each reports all of its tests
-whatever the other does.
+whatever the others do. Test times vary by up to 1.7 times between the CPU
+models the hosted runners draw; the script prints the model in the log and in
+the job summary.
 
 Each shard runs pytest under `timeout 1800` with `SIGINT`, so a shard that
 overruns still writes its JUnit file and the summary of what ran, and a run
@@ -181,7 +185,7 @@ move.
 | --- | --- |
 | Testing (macOS) | the suite on macOS; installs `pyopencl` with `--no-binary pyopencl`, because PyPI's macOS wheel links Apple's OpenCL framework, which cannot load PoCL, while a build from the sdist links the conda environment's ICD loader, as conda-forge's own does |
 | Full Accuracy Tests | scheduled or manual only — collects **and** runs the `full_accuracy` marker on the PoCL CPU, and fails if any of it skips |
-| Testing (Linux, dependency heads) | scheduled or manual only — moves the Git pins, `pyfmmlib`'s included, to the heads of their repositories and runs the `Testing (Linux)` suite there, in the same two shards |
+| Testing (Linux, dependency heads) | scheduled or manual only — moves the Git pins, `pyfmmlib`'s included, to the heads of their repositories and runs the `Testing (Linux)` suite there, in the same three shards |
 | Examples | the maintained examples at full settings, with a cached Laplace 3D table |
 
 The full-accuracy job runs on a GitHub-hosted CPU runner, on the PoCL CPU that
