@@ -30,9 +30,14 @@ Tables and numerics
   than 8 GiB before ({doc}`benchmarks/identity-attained-order`). **What
   changes for existing callers:** nothing in a table, a route, a default
   or an order limit, and the cache schema stays 5.0; an existing cache
-  keeps working, but a release before this one treats a chunked record as
-  corrupt, rebuilding it when the cache is writable and refusing it when
-  read-only ({doc}`user-guide/identity-tables`).
+  keeps working, but a record whose payload is above 256 MiB is now
+  written in chunks, and an older install sharing the cache cannot read
+  it: a release before this one treats it as corrupt, rebuilding it when
+  the cache is writable and the payload fits in one SQLite value (below
+  $10^9$ bytes: whole 3D gradient tables at orders 12 and 13, the
+  potential at 14 to 16) and raising otherwise, at a read-only cache or a
+  larger payload
+  ({doc}`user-guide/identity-tables`).
 : [#344](https://github.com/xywei/volumential/pull/344): list the orbit
   representatives of a table with a signed symmetry group (axis, source
   and directional derivatives, tensor components) in closed form, and fold

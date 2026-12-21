@@ -200,17 +200,19 @@ version (5.0) are unchanged: chunking is below them.
 
 An existing cache keeps working: its records are single values and load as
 before, and a writable manager adds the empty chunk table when it opens the
-database. A release before this one opens a cache with chunked records but
-cannot read those records: it treats them as corrupt, so a writable manager
-rebuilds such a record as a single value (leaving its chunks in place until
-this release next writes that record, which removes them) and a read-only
-one refuses it. Records of at most 256 MiB are written as single values,
-as before, and every release reads them. A cache shared with an older
-install should expect this for records between 256 MiB and $10^9$ bytes,
-which the older release could store as single values itself (whole
-gradient tables at orders 12 and 13, the potential at orders 14 to 16):
-this release writes them in chunks, so the older one rebuilds or refuses
-them.
+database. A payload of at most 256 MiB is written as a single value, as
+before, and every release reads it. A record whose payload is above
+256 MiB is written by this release in chunks, and an older install sharing
+the cache cannot read it: a release before this one opens the cache but
+treats that record as corrupt. A writable older manager then rebuilds the record and writes it as
+one value, which works only if the payload is below that release's limit on
+one SQLite value ($10^9$ bytes by default): whole gradient tables at orders
+12 and 13 and the potential at orders 14 to 16. The rebuild leaves the
+chunks in place until this release next writes that record, which removes
+them. A payload above that limit, such as a whole gradient table at order
+14, the older release cannot store at all, so its rebuild raises when it
+writes the record (SQLite's "string or blob too big"). A read-only older
+manager refuses every chunked record: `get_table` raises `RuntimeError`.
 
 ### The biharmonic in a solve: one table per level
 
