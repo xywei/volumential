@@ -78,10 +78,10 @@ static int stack_sized_pthread_create(pthread_t *thread,
   pthread_attr_t sized;
   if (pthread_attr_init(&sized) != 0)
     return pthread_create(thread, NULL, start, arg);
-  int err = pthread_attr_setstacksize(&sized, STACK_SIZE);
-  err = pthread_create(thread, err == 0 ? &sized : NULL, start, arg);
+  int sized_ok = pthread_attr_setstacksize(&sized, STACK_SIZE) == 0;
+  int err = pthread_create(thread, sized_ok ? &sized : NULL, start, arg);
   pthread_attr_destroy(&sized);
-  if (err == 0)
+  if (err == 0 && sized_ok)
     report(__builtin_return_address(0));
   return err;
 }

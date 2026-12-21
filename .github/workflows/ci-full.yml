@@ -121,9 +121,8 @@ jobs:
       # The workers ran off their stacks, and this job died with "Fatal
       # Python error: Bus error" on every run from 2026-12-13 to 2026-12-21.
       # The interposer gives those threads the stack they get on Linux; see
-      # .github/scripts/macos_thread_stack.c.  The checks fail this step,
-      # before the tests, if it no longer reaches PoCL's workers or if it
-      # leaks out of Python.
+      # .github/scripts/macos_thread_stack.c.  Main Script checks, in the
+      # environment the tests run in, that it takes effect.
       - name: Give PoCL's worker threads the Linux stack size
         shell: micromamba-shell {0}
         run: |
@@ -139,16 +138,6 @@ jobs:
           printf '#!/bin/sh\nDYLD_INSERT_LIBRARIES=%q exec %q "$@"\n' \
             "$lib" "$(command -v python)" > "$RUNNER_TEMP/python"
           chmod +x "$RUNNER_TEMP/python"
-          # PoCL starts its workers when it sets up the device.
-          report=$(MACOS_THREAD_STACK_REPORT=1 "$RUNNER_TEMP/python" -c \
-            "import pyopencl as cl; [p.get_devices() for p in cl.get_platforms()]" 2>&1)
-          echo "$report"
-          if ! grep -q "threads from .*pocl" <<< "$report"; then
-            echo "::error::the thread-stack interposer did not reach PoCL's worker threads"
-            exit 1
-          fi
-          "$RUNNER_TEMP/python" -c \
-            "import os, subprocess; assert 'DYLD_INSERT_LIBRARIES' not in os.environ; subprocess.run(['/bin/date'], check=True)"
       - name: Main Script
         shell: micromamba-shell {0}
         run: |
@@ -178,6 +167,19 @@ jobs:
           # build and the flag does nothing.
           uv pip install --system --no-binary pyopencl --editable ".[test]"
 
+          # The interposer of the step before, checked here, in the
+          # environment the tests run in: a work-group that needs 1 MiB of
+          # worker stack, once without it as a control (which reports whether
+          # it is still needed), once with it in the Python the tests run in.
+          python .github/scripts/check_pocl_worker_stack.py control
+          # Crash reports from here on belong to this run (see the last step).
+          touch "$RUNNER_TEMP/tests-started"
+          if ! MACOS_THREAD_STACK_REPORT=1 "$RUNNER_TEMP/python" \
+              .github/scripts/check_pocl_worker_stack.py; then
+            echo "::error::PoCL's worker threads lack the stack a large work-group needs; see .github/scripts/macos_thread_stack.c"
+            exit 1
+          fi
+
           curl -L -O https://tiker.net/ci-support-v0
           . ./ci-support-v0
 
@@ -187,13 +189,20 @@ jobs:
       # faulthandler prints the Python threads only, so when a native thread
       # crashes (a PoCL worker, as above) the log shows the main thread and
       # nothing of the one that crashed.  macOS keeps a report of it.
+      # Only reports written after the tests started, so that a crash of
+      # another process cannot pass for the test run's.
       - name: Native crash reports
         if: failure()
         run: |
-          python3 .github/scripts/macos_crash_reports.py
+          started="$RUNNER_TEMP/tests-started"
+          if [ ! -e "$started" ]; then
+            echo "the tests did not start; no crash reports to show"
+            exit 0
+          fi
+          python3 .github/scripts/macos_crash_reports.py "$(stat -f %m "$started")"
           mkdir -p crash-reports
           find ~/Library/Logs/DiagnosticReports -name 'python*.ips' \
-            -exec cp {} crash-reports/ \; || true
+            -newer "$started" -exec cp {} crash-reports/ \; || true
       - name: Upload native crash reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
