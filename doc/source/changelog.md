@@ -309,6 +309,26 @@ Diagnostics
   ({doc}`user-guide/volume-fmm-workflow`).
 
 Infrastructure
+: [#355](https://github.com/xywei/volumential/pull/355) — make
+  `Testing (macOS)` in `CI Full` run the suite again. From 2026-12-13 every
+  run died with `Fatal Python error: Bus error`, or now and then another
+  native fault. The crashed thread was a PoCL CPU worker running sumpy's
+  loopy FFT, which sumpy uses because PoCL 7 miscompiles VkFFT. The FFT keeps
+  two complex arrays of the transform length per work-item, 32 work-items to
+  a group, so at length 1323, in the 3D far field at order 16, one work-group
+  needs 1.3 MiB of stack. PoCL starts its workers with default thread
+  attributes, and on macOS that means a 512 KiB stack, where Linux gives
+  8 MiB. The job now starts the test run's Python with a `pthread_create`
+  interposer, `.github/scripts/macos_thread_stack.c`, that gives threads
+  started with default attributes 8 MiB. A step before the tests fails the
+  job if the interposer no longer reaches PoCL's workers or leaks into
+  Python's subprocesses. When the test run fails, a
+  last step prints the crashed native thread from the macOS crash report,
+  which faulthandler cannot show ({doc}`development/ci`). **What changes for
+  existing callers:** nothing in the package. On macOS, a 3D Sumpy FMM at
+  high order on PoCL's CPU device crashes the same way outside CI.
+  `POCL_DEVICES=basic` avoids it: that device runs kernels on the calling
+  thread, with one compute unit.
 : [#346](https://github.com/xywei/volumential/pull/346) — make
   `Testing (Linux)` run the whole suite and report it. From 2026-12-18 the
   runner shut down about four fifths of the way through every run, and the
