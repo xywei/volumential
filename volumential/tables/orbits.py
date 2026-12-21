@@ -1026,12 +1026,7 @@ def _representative_reader(table, table_entry_ids, table_entry_scales):
     )
     if structure is not None:
         def read_folded(case_id: int, s0: int, s1: int):
-            ids = np.arange(
-                case_id * n_pairs + s0 * n_q,
-                case_id * n_pairs + s1 * n_q,
-                dtype=np.int64,
-            )
-            return canonicalize_entries(structure, ids, chunk=ids.size)
+            return _fold_case_rows(structure, case_id, s0, s1)
 
         return read_folded
 
@@ -1765,6 +1760,88 @@ def canonicalize_entries(
         rep[start:start + step] = r
         sign[start:start + step] = sg
     return rep.reshape(shape), sign.reshape(shape)
+
+
+def _fold_case_rows(
+    structure: OrbitStructure, case_id: int, s0: int, s1: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The fold of every entry ``(case_id, s, t)`` with ``s0 <= s < s1``.
+
+    Equal to :func:`canonicalize_entries` at those entries, flattened
+    row-major.  With the product engine and one case, the flip of each
+    output axis depends only on the source and target digits of its input
+    axis, so it is read from a ``q x q`` table per axis, and the digits of
+    the rows and of the targets are decoded once instead of per entry.
+    """
+    n_q = int(structure.n_q_points)
+    n_pairs = np.int64(structure.n_pairs)
+    cid = int(case_id)
+    if structure.engine != "product":
+        ids = np.arange(
+            cid * n_pairs + s0 * n_q, cid * n_pairs + s1 * n_q, dtype=np.int64
+        )
+        return canonicalize_entries(structure, ids, chunk=ids.size)
+
+    q = int(structure.q_order)
+    dim = int(structure.dim)
+    weights = _digit_weights(structure)
+    digits = (np.arange(n_q, dtype=np.int64)[:, None] // weights[None, :]) % q
+    s_dig = digits[s0:s1]
+
+    d = np.arange(q, dtype=np.int64)
+    s_tab, t_tab = d[:, None], d[None, :]
+    s_fl, t_fl = q - 1 - s_tab, q - 1 - t_tab
+    # (q - 1 - s, q - 1 - t) < (s, t), lexicographically.
+    flip_smaller = (s_fl < s_tab) | ((s_fl == s_tab) & (t_fl < t_tab))
+    # (s, t) < (q - 1 - s, q - 1 - t), lexicographically.
+    less = (s_tab < s_fl) | ((s_tab == s_fl) & (t_tab < t_fl))
+
+    codes = []
+    for i in range(dim):
+        j = int(structure.case_source_axis[cid, i])
+        orient = int(structure.case_orientation[cid, i])
+        if orient < 0:
+            flip = np.ones((q, q), dtype=bool)
+        elif orient == 0:
+            flip = flip_smaller
+        else:
+            flip = np.zeros((q, q), dtype=bool)
+        code_tab = np.where(flip, s_fl * q + t_fl, s_tab * q + t_tab).astype(np.int32)
+        codes.append(code_tab[s_dig[:, j]][:, digits[:, j]])
+
+    grp = structure.case_group[cid]
+    network = ((0, 1),) if dim == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))
+    for i, j in network:
+        if grp[i] == grp[j]:
+            codes[i], codes[j] = (
+                np.minimum(codes[i], codes[j]),
+                np.maximum(codes[i], codes[j]),
+            )
+
+    all_codes = np.arange(q * q, dtype=np.int64)
+    rep = np.full(
+        (s1 - s0, n_q), np.int64(structure.case_min[cid]) * n_pairs, dtype=np.int64
+    )
+    for i in range(dim):
+        w = weights[i]
+        rep += ((all_codes // q) * w * n_q + (all_codes % q) * w)[codes[i]]
+
+    sign = np.ones((s1 - s0, n_q), dtype=np.int8)
+    for ax in range(dim):
+        tau = int(structure.case_axis_tau[cid, ax])
+        if tau == 1:
+            continue
+        factor = np.where(less, 1, -1) if tau == 0 else np.full((q, q), tau)
+        sign = (sign * factor.astype(np.int8)[s_dig[:, ax]][:, digits[:, ax]]).astype(
+            np.int8
+        )
+    own = (
+        np.int64(cid) * n_pairs
+        + np.arange(s0, s1, dtype=np.int64)[:, None] * n_q
+        + np.arange(n_q, dtype=np.int64)[None, :]
+    )
+    sign[rep == own] = 1
+    return rep.ravel(), sign.ravel()
 
 
 def _multisets(alphabet: int, size: int) -> np.ndarray:
