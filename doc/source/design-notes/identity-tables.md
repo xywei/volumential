@@ -486,7 +486,7 @@ anything that forms it (a call of
 needs that much more. The List 1 evaluator does not: it reads the stored
 values through the closed-form fold a window of rows at a time, and forms
 only the dense blocks it multiplies by, one per canonical case and level
-(0.96 GB for a gradient table at order 14, held on the host and on the
+(0.96 GB per level for a gradient table at order 14, held on the host and on the
 device; see {doc}`orbit-canonicalization`). The cache stores a payload
 above 256 MiB in chunks, so a whole gradient table at order 14, whose
 payload of 16 bytes per stored entry (1.05 GB) is above SQLite's default

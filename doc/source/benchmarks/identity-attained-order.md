@@ -365,10 +365,11 @@ Where the previous release runs, every output of both applies is bitwise
 the same. It stops at 8 GiB from order 11 of a gradient table, where its
 maps over all $139 q^6$ entries take it past the limit, and cannot store a
 gradient table at order 14, whose 1.05 GB payload is above SQLite's limit of $10^9$ bytes on
-one value. Now every whole gradient table registers, loads and runs List 1
-at every supported order inside 8 GiB (the default wrangler's leaf engine
-refuses two of the three at order 14, below): at order 14 the payload is stored in
-four chunks, the load peaks at 2.6 GiB and List 1 alone at 4.2 GiB, in
+one value. Now the whole `Laplace-Dx` table registers, loads and runs List 1
+inside 8 GiB at every order measured, 8 to 14, and so do the `Laplace-Dy`
+and `Laplace-Dz` tables at order 14, the only order measured for them (the
+default wrangler's leaf engine refuses two of the three at order 14,
+below): at order 14 the payload is stored in four chunks, the load peaks at 2.6 GiB and List 1 alone at 4.2 GiB, in
 97 to 113 s, most of it the payload preparation (90 to 106 s), which still
 checks the compact layout and its signs at every entry of the table. For the
 potential at its limit, 16, List 1 alone peaks at 4.5 GiB (6.9 GiB before)
@@ -376,13 +377,17 @@ and, beyond it, at 6.3 GiB at order 17; at order 18 it exceeds 8 GiB. The
 loads of chunked payloads are within 0.5 s of the single-value loads before
 (the reassembly copy and a CRC-32), and lighter.
 
-Where the previous release cannot run, the List 1 blocks are checked
-against the closed-form unfold of the stored values at every entry of every
-canonical block, for whole tables at gradient order 12 and potential order
-16 (`test/test_list1_reduced_payload.py`, full tier), the stored values
-are those measured against the high-precision references above, and the
+Above the orders the previous release reaches, the List 1 blocks of a whole
+gradient table at order 12 are checked against the closed-form unfold of
+the stored values at every entry of every canonical block, as are those of
+the potential at order 16 (`test/test_list1_reduced_payload.py`, full
+tier). No test checks the values of the blocks at gradient orders 13 and
+14. There the evidence is indirect: the stored values are those measured
+against the high-precision references above, the order 14
+payload registers in chunks and loads with its record's checksum verified
+(same file, full tier), and the
 evaluation is the same code that is bitwise equal to the previous release
-at every lower order.
+at every order it runs.
 
 What binds next:
 
@@ -395,8 +400,9 @@ What binds next:
 - **The dense blocks.** List 1 multiplies by one dense block per canonical
   case and level, $8 L O q^{2d}$ bytes for $O$ canonical cases (16 for a
   3D gradient, 10 for the potential), held on the host and on the device:
-  1.9 GB at gradient order 14 and 3.9 GB at potential order 17, which is
-  what takes the potential past 8 GiB at order 18.
+  for the two levels of this mesh, 1.9 GB at gradient order 14 and 3.9 GB
+  at potential order 17, which is what takes the potential past 8 GiB at
+  order 18.
 - **The payload preparation's time**, which grows with the $139 q^6$ entries
   it checks.
 

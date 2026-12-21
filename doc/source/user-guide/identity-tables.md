@@ -205,7 +205,12 @@ cannot read those records: it treats them as corrupt, so a writable manager
 rebuilds such a record as a single value (leaving its chunks in place until
 this release next writes that record, which removes them) and a read-only
 one refuses it. Records of at most 256 MiB are written as single values,
-as before, and every release reads them.
+as before, and every release reads them. A cache shared with an older
+install should expect this for records between 256 MiB and $10^9$ bytes,
+which the older release could store as single values itself (whole
+gradient tables at orders 12 and 13, the potential at orders 14 to 16):
+this release writes them in chunks, so the older one rebuilds or refuses
+them.
 
 ### The biharmonic in a solve: one table per level
 
