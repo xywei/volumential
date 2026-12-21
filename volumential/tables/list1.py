@@ -878,6 +878,33 @@ def build_grouped_orbit_matrices(
     )
 
 
+def _to_device_transposed(queue: cl.CommandQueue, cm_flat: np.ndarray) -> cla.Array:
+    """Upload ``(n_mats, n, n)`` matrices transposed, a window of matrices at a time.
+
+    The same device array as uploading ``swapaxes(cm_flat, -1, -2)`` made
+    contiguous, without that whole-array host copy: each window is
+    transposed into a host buffer of at most
+    :data:`~volumential.tables.orbits.ORBIT_BLOCK_WINDOW_ENTRIES` entries
+    (one matrix at least) and copied to its place.
+    """
+    from volumential.tables.orbits import ORBIT_BLOCK_WINDOW_ENTRIES
+
+    n_mats = int(cm_flat.shape[0])
+    per_mat = int(cm_flat.shape[1]) * int(cm_flat.shape[2])
+    out = cla.empty(queue, cm_flat.shape, cm_flat.dtype)
+    if n_mats == 0 or per_mat == 0:
+        return out
+    step = max(1, ORBIT_BLOCK_WINDOW_ENTRIES // per_mat)
+    for start in range(0, n_mats, step):
+        stop = min(n_mats, start + step)
+        part = np.ascontiguousarray(np.swapaxes(cm_flat[start:stop], -1, -2))
+        cl.enqueue_copy(
+            queue, out.data, part,
+            dst_offset=start * per_mat * cm_flat.dtype.itemsize,
+        )
+    return out
+
+
 def upload_grouped_orbit_matrices(
     queue: cl.CommandQueue,
     orbit_data: GroupedOrbitMatrices,
@@ -900,9 +927,8 @@ def upload_grouped_orbit_matrices(
         canon_mats_dev: cla.Array | None = cla.to_device(queue, cm_flat)
         canon_mats_T_dev: cla.Array | None = None
     else:
-        cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
         canon_mats_dev = None
-        canon_mats_T_dev = cla.to_device(queue, cm_T_flat)
+        canon_mats_T_dev = _to_device_transposed(queue, cm_flat)
     return GroupedOrbitDeviceData(
         canon_mats_T_dev=canon_mats_T_dev,
         case_inv_perm_dev=cla.to_device(queue, orbit_data.case_inv_perm),
@@ -940,8 +966,7 @@ def _resolve_orbit_mats_dev(
         cm_flat = np.ascontiguousarray(
             orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
         )
-        cm_T_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
-        buf = cla.to_device(queue, cm_T_flat)
+        buf = _to_device_transposed(queue, cm_flat)
         orbit_dev._lazy_alt_mats["T"] = buf
         return buf
 
