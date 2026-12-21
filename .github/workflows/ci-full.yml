@@ -6,9 +6,12 @@ on:
     - cron: '17 3 * * 0'
   workflow_dispatch:
 
+# Every run here is on main or a manual one: a run that has started is never
+# cancelled, so each reaches a verdict; a push that lands while one is in
+# progress waits, and a later push replaces the waiting run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,6 +25,7 @@ jobs:
   pytest_mac:
     name: Testing (macOS)
     runs-on: macos-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
@@ -325,15 +329,16 @@ jobs:
         run: |
           set -euxo pipefail
 
-          # The settings of the same step in Testing (Linux) of CI.
+          # The settings of the same step in Testing (Linux) of CI; the
+          # comments there say why.
           export PY_EXE=python
           export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
           export PYTHONFAULTHANDLER=1
-          export PYTEST_FLAGS="--junitxml=$GITHUB_WORKSPACE/pytest.xml -vv -o faulthandler_timeout=300"
+          export PYTEST_FLAGS="--junitxml=$GITHUB_WORKSPACE/pytest.xml -v --durations=25 -o faulthandler_timeout=300"
           export CISUPPORT_PARALLEL_PYTEST=xdist
-          export CISUPPORT_PYTEST_NRUNNERS=2
-          export POCL_MAX_PTHREAD_COUNT=2
-          export OMP_NUM_THREADS=2
+          export CISUPPORT_PYTEST_NRUNNERS=4
+          export POCL_MAX_PTHREAD_COUNT=1
+          export OMP_NUM_THREADS=1
           export OPENBLAS_NUM_THREADS=1
           export MALLOC_ARENA_MAX=2
           export VOLUMENTIAL_LEVEL_RESTRICTION_MAX_PAIR_CHECKS=20000000
@@ -342,14 +347,20 @@ jobs:
 
           curl -L -O https://tiker.net/ci-support-v0
 
+          bash .github/scripts/memory_guard.sh "$GITHUB_WORKSPACE/memory.log" 1536 1 &
+          guard_pid=$!
+
           set +e
-          timeout --signal=SIGINT --kill-after=120 2100 bash -c 'source ./ci-support-v0; test_py_project' \
+          timeout --signal=SIGINT --kill-after=120 2700 bash -c 'source ./ci-support-v0; test_py_project' \
             2>&1 | tee linux-pytest.log
           test_status=${PIPESTATUS[0]}
           set -e
 
+          kill "$guard_pid" 2>/dev/null || true
+          wait "$guard_pid" 2>/dev/null || true
+
           if [ "$test_status" -eq 124 ]; then
-            echo "::error::Linux pytest wrapper timed out after 2100s"
+            echo "::error::Linux pytest wrapper timed out after 2700s"
           fi
 
           exit "$test_status"
@@ -366,6 +377,7 @@ jobs:
           path: |
             dependency-heads.txt
             linux-pytest.log
+            memory.log
             pytest.xml
             validation-cases.csv
           if-no-files-found: warn
