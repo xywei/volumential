@@ -45,6 +45,19 @@ Orbit canonicalization
   entries (``1.22 MB`` of ``int32`` IDs and ``float64`` scales), whereas the
   compact arithmetic layout stores ``2,510`` representative rows and
   ``1,576`` bytes of per-case descriptors.
+- Every other closed symmetry group (axis and mixed derivatives, source
+  derivatives, Stokes tensor components, directional derivatives) is reduced
+  to per-case data by
+  :func:`~volumential.tables.orbits.build_orbit_structure`: representatives
+  (:func:`~volumential.tables.orbits.enumerate_orbit_representatives`), the
+  fold of any entries to their representatives and signs
+  (:func:`~volumential.tables.orbits.canonicalize_entries`) and the unfold
+  of a reduced table
+  (:func:`~volumential.tables.orbits.unfold_reduced_entries`) then need no
+  array over the whole table and agree bit for bit with the dense maps.
+  The same fold and unfold run as Loopty kernels on an OpenCL queue
+  (:func:`~volumential.tables.orbit_kernels.fold_on_queue`,
+  :func:`~volumential.tables.orbit_kernels.unfold_on_queue`).
 
 Runtime consumer: portable Loopty canonical-orbit CSR
 -----------------------------------------------------

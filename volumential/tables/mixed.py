@@ -422,7 +422,7 @@ def _mixed_table(
         boundary.reshape(gradient.shape).transpose(0, 2, 1)
         - directional.T @ gradient
     ).ravel()
-    ids = table._get_invariant_entry_info()["entry_ids"]
+    ids = table._get_invariant_entry_ids()
     table.set_reduced_table_data(ids, full[ids])
     table.mode_normalizers[:] = gradient_table.mode_normalizers
     table.is_built = True

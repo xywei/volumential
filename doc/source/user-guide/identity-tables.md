@@ -83,15 +83,19 @@ Above order 14 the call raises `NotImplementedError` before any work; build
 those tables by Duffy quadrature, which is what the table manager's
 automatic builder does for them.
 
-Orders 12 to 14 are accepted, and every row there has a route and meets the
-accuracy bar, but a whole gradient table at those orders needs more memory
-than a machine of 8 GiB has: the enumeration of its stored entries holds
-arrays over all $139 q^6$ table entries. The order-11 table peaked at
-5.5 GiB, and at order 12 the enumeration alone passed 8 GiB; no whole table
-above order 11 has been built in the measurements
-({ref}`identity-attained-order-limits`). Below order 12 the memory is
-modest, and at any supported order so are
-[rows at chosen targets](#rows-at-arbitrary-targets).
+Whole gradient tables are built at every accepted order, 1 to 14: their
+stored representatives are listed from the symmetry group in closed form,
+case by case, so the build holds no array over all $139 q^6$ table
+entries. A whole table at order 14 took about a minute and peaked at
+1.5 GiB on a Haswell-class host with 4 threads, and at orders 12 to 14 the
+whole tables agree with the high-precision references within the
+$5\times10^{-12}$ bar of the table scale
+({ref}`identity-attained-order-memory`). The table cache cannot store a
+whole gradient table at order 14: its payload, 1.05 GB, is above SQLite's
+default limit of $10^9$ bytes on a value, so `register_identity_table`
+raises there; orders up to 13 register.
+[Rows at chosen targets](#rows-at-arbitrary-targets) stay cheap at any
+supported order.
 
 A gradient table scales with one power of
 the box width, so one level-0 table serves every level, as for a Duffy-built
@@ -303,8 +307,7 @@ order 20 have them too, and the 2D tables have none up to order 32
 ## Supported range
 
 This release builds, on uncut source boxes at orders 1 to 16 (1 to 14 for
-the 3D gradients, whose whole tables above order 11 need more than 8 GiB of
-memory):
+the 3D gradients):
 
 | `dim` | `kernel_type` | table |
 |---:|---|---|

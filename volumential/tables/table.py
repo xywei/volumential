@@ -29,8 +29,13 @@ from volumential.mesh.lagrange import (
     evaluate_lagrange_basis_1d,
 )
 from volumential.tables.orbits import (
+    OrbitStructure,
     build_arithmetic_case_metadata,
+    build_orbit_structure,
+    canonicalize_entries,
+    enumerate_orbit_representatives,
     enumerate_scalar_arithmetic_representatives,
+    unfold_reduced_entries,
 )
 
 
@@ -41,6 +46,7 @@ _TABLE_BUILD_METHOD = "DuffyRadial"
 _DUFFY_PROGRESS_STAGES = 3
 _ARITHMETIC_INVARIANT_CACHE = {}
 _ORBIT_CANONICAL_CACHE = {}
+_ORBIT_STRUCTURE_CACHE = {}
 _FUSED_DUFFY_TUNIT_CACHE = {}
 
 #: Environment variable that turns the batched-to-scalar DuffyRadial fallback
@@ -743,6 +749,12 @@ class NearFieldInteractionTable:
 
         if self.table_data_is_symmetry_reduced:
             full_entry_id = case_id * self.n_pairs + pair_id
+            structure = self._get_orbit_structure()
+            if structure is not None:
+                rep, _ = canonicalize_entries(
+                    structure, np.array([full_entry_id], dtype=np.int64)
+                )
+                return int(rep[0])
             orbit_info = self._get_orbit_canonical_info()
             return int(orbit_info["canonical_entry_ids"][full_entry_id])
 
@@ -839,6 +851,14 @@ class NearFieldInteractionTable:
             if self._data is None:
                 raise RuntimeError("table data has not been built")
             return self._data[entry_id]
+
+        structure = self._get_orbit_structure()
+        if structure is not None:
+            rep, sign = canonicalize_entries(
+                structure, np.array([int(entry_id)], dtype=np.int64)
+            )
+            canonical_value = self.get_entry_data_for_full_indices([int(rep[0])])[0]
+            return self.dtype(sign[0]) * canonical_value
 
         orbit_info = self._get_orbit_canonical_info()
         canonical_entry_ids = orbit_info["canonical_entry_ids"]
@@ -1028,13 +1048,19 @@ class NearFieldInteractionTable:
             ),
         )
 
-    def _get_scalar_arithmetic_invariant_entry_info(self):
+    def _get_scalar_arithmetic_entry_ids(self):
+        """``(entry_ids, metadata)`` of the scalar arithmetic orbits, or ``None``.
+
+        The ids are in compact order (see
+        :func:`~volumential.tables.orbits.enumerate_scalar_arithmetic_representatives`);
+        cached per table and per process, 8 bytes per representative.
+        """
         if self.dim not in (2, 3):
             return None
         if _kernel_requires_identity_online_symmetry_maps(self.integral_knl):
             return None
 
-        cache_key = ("scalar-arithmetic", self._orbit_cache_key())
+        cache_key = ("scalar-arithmetic-ids", self._orbit_cache_key())
         cached = self._orbit_info_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -1048,10 +1074,19 @@ class NearFieldInteractionTable:
         if metadata is None:
             return None
 
-        entry_ids = enumerate_scalar_arithmetic_representatives(self, metadata)
+        entry_ids = np.ascontiguousarray(
+            enumerate_scalar_arithmetic_representatives(self, metadata),
+            dtype=np.int64,
+        )
+        result = (entry_ids, metadata)
+        _ARITHMETIC_INVARIANT_CACHE[cache_key] = result
+        self._orbit_info_cache[cache_key] = result
+        return result
+
+    def _entry_index_arrays(self, entry_ids):
+        """Case, target, source-mode and per-axis mode arrays of *entry_ids*."""
         n_q_points_i64 = np.int64(self.n_q_points)
         n_pairs_i64 = np.int64(self.n_pairs)
-
         source_mode_indices = (
             (entry_ids % n_pairs_i64) // n_q_points_i64
         ).astype(np.int32)
@@ -1060,6 +1095,28 @@ class NearFieldInteractionTable:
         mode_axes = np.ascontiguousarray(
             self._get_all_mode_axes()[source_mode_indices], dtype=np.int32
         )
+        return {
+            "case_indices": case_indices,
+            "target_point_indices": target_point_indices,
+            "source_mode_indices": source_mode_indices,
+            "mode_axes": mode_axes,
+        }
+
+    def _get_scalar_arithmetic_invariant_entry_info(self):
+        cache_key = ("scalar-arithmetic", self._orbit_cache_key())
+        cached = self._orbit_info_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        cached = _ARITHMETIC_INVARIANT_CACHE.get(cache_key)
+        if cached is not None:
+            self._orbit_info_cache[cache_key] = cached
+            return cached
+
+        scalar = self._get_scalar_arithmetic_entry_ids()
+        if scalar is None:
+            return None
+        entry_ids, metadata = scalar
 
         metadata_payload = {
             key: value
@@ -1068,29 +1125,104 @@ class NearFieldInteractionTable:
         }
         result = {
             "kind": "scalar-arithmetic-orbit",
-            "entry_ids": np.ascontiguousarray(entry_ids, dtype=np.int64),
-            "case_indices": case_indices,
-            "target_point_indices": target_point_indices,
-            "source_mode_indices": source_mode_indices,
-            "mode_axes": mode_axes,
+            "entry_ids": entry_ids,
+            **self._entry_index_arrays(entry_ids),
             "arithmetic_metadata": metadata_payload,
         }
         _ARITHMETIC_INVARIANT_CACHE[cache_key] = result
         self._orbit_info_cache[cache_key] = result
         return result
 
+    def _get_orbit_structure(self) -> OrbitStructure | None:
+        """The table's entry symmetry reduced to per-case data, or ``None``.
+
+        See :func:`~volumential.tables.orbits.build_orbit_structure`; ``None``
+        means the generic canonicalization serves this table.
+        """
+        cache_key = ("orbit-structure", self._orbit_cache_key())
+        if cache_key in self._orbit_info_cache:
+            return self._orbit_info_cache[cache_key]
+        if cache_key in _ORBIT_STRUCTURE_CACHE:
+            structure = _ORBIT_STRUCTURE_CACHE[cache_key]
+        else:
+            structure = build_orbit_structure(self)
+            _ORBIT_STRUCTURE_CACHE[cache_key] = structure
+        self._orbit_info_cache[cache_key] = structure
+        return structure
+
+    def _get_signed_arithmetic_entry_ids(self):
+        """Ascending representative ids by the orbit structure, or ``None``."""
+        structure = self._get_orbit_structure()
+        if structure is None:
+            return None
+
+        cache_key = ("signed-arithmetic-ids", self._orbit_cache_key())
+        cached = self._orbit_info_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        cached = _ARITHMETIC_INVARIANT_CACHE.get(cache_key)
+        if cached is None:
+            cached = np.ascontiguousarray(
+                enumerate_orbit_representatives(structure), dtype=np.int64
+            )
+            _ARITHMETIC_INVARIANT_CACHE[cache_key] = cached
+        self._orbit_info_cache[cache_key] = cached
+        return cached
+
+    def _get_invariant_entry_ids(self):
+        """The full-table ids of the entries a symmetry-reduced table stores.
+
+        The same array as ``_get_invariant_entry_info()["entry_ids"]``,
+        without the per-entry index arrays that come with it, and without
+        forming any array over the whole table: the scalar groups in compact
+        order, every other closed group ascending by the orbit structure, and
+        the generic canonicalization only for transform sets that are not
+        closed.
+        """
+        scalar = self._get_scalar_arithmetic_entry_ids()
+        if scalar is not None:
+            return scalar[0]
+        signed = self._get_signed_arithmetic_entry_ids()
+        if signed is not None:
+            return signed
+        return np.asarray(
+            self._get_orbit_canonical_info()["entry_ids"], dtype=np.int64
+        )
+
     def _get_invariant_entry_info(self):
         fast_info = self._get_scalar_arithmetic_invariant_entry_info()
         if fast_info is not None:
             return fast_info
-        return self._get_orbit_canonical_info()
+
+        signed = self._get_signed_arithmetic_entry_ids()
+        if signed is None:
+            return self._get_orbit_canonical_info()
+
+        cache_key = ("signed-arithmetic", self._orbit_cache_key())
+        cached = self._orbit_info_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        cached = _ARITHMETIC_INVARIANT_CACHE.get(cache_key)
+        if cached is None:
+            cached = {
+                "kind": "signed-arithmetic-orbit",
+                "entry_ids": signed,
+                **self._entry_index_arrays(signed),
+            }
+            _ARITHMETIC_INVARIANT_CACHE[cache_key] = cached
+        self._orbit_info_cache[cache_key] = cached
+        return cached
 
     def reconstruct_full_table_from_symmetry(self, canonical_data=None):
         """Reconstruct full table data from orbit-canonical representatives."""
-        orbit_info = self._get_orbit_canonical_info()
-        entry_ids = np.asarray(orbit_info["entry_ids"], dtype=np.int64)
-        canonical_entry_ids = np.asarray(orbit_info["canonical_entry_ids"], dtype=np.int64)
-        canonical_scales = np.asarray(orbit_info["canonical_scales"], dtype=self.dtype)
+        structure = self._get_orbit_structure()
+        orbit_info = None
+        if structure is None:
+            orbit_info = self._get_orbit_canonical_info()
+            entry_ids = np.asarray(orbit_info["entry_ids"], dtype=np.int64)
+        else:
+            entry_ids = np.sort(self._get_invariant_entry_ids())
 
         if canonical_data is None:
             representative_values = self.get_entry_data_for_full_indices(entry_ids)
@@ -1108,6 +1240,16 @@ class NearFieldInteractionTable:
                     f"{len(entry_ids)}, got {canonical_data.shape[0]}"
                 )
 
+        if orbit_info is None:
+            assert structure is not None
+            return unfold_reduced_entries(
+                structure,
+                entry_ids,
+                np.asarray(representative_values, dtype=self.dtype),
+            )
+
+        canonical_entry_ids = np.asarray(orbit_info["canonical_entry_ids"], dtype=np.int64)
+        canonical_scales = np.asarray(orbit_info["canonical_scales"], dtype=self.dtype)
         representative_positions = np.searchsorted(entry_ids, canonical_entry_ids)
         if np.any(representative_positions >= len(entry_ids)) or not np.array_equal(
             entry_ids[representative_positions], canonical_entry_ids

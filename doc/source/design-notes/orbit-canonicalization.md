@@ -37,8 +37,8 @@ differentiation axis.
 **Dense.** Build the full orbit structure once — a map from every full entry id
 to its canonical representative, plus a per-entry sign from signed union-find —
 and store the representatives. This is straightforward, it is the
-construction-time oracle, and it remains the fallback for any symmetry group
-the arithmetic path does not cover.
+construction-time oracle, and it remains the fallback for 1D tables and for a set
+of transforms that is not closed under composition.
 
 Its cost is the map itself. It is $O(n_{\rm cases} q^{2d})$ integers that have
 to be built at construction time and, in the naive online scheme, *shipped to
@@ -59,6 +59,78 @@ nothing.
 every compact orbit representative, which is what lets a symmetry-reduced Duffy
 build fill a compact `table.data` array directly instead of building a dense
 buffer and discarding most of it.
+
+## Signed subgroups in closed form
+
+The scalar descriptors cover the full group. A derivative or tensor kernel
+keeps a subgroup $G$ of the hyperoctahedral group, and its table value changes
+by a character $\chi(g) = \pm 1$ under each kept element. For those tables
+{func}`~volumential.tables.orbits.build_orbit_structure` reduces $G$ to
+per-case data, after checking that the transforms the table lists are exactly
+the maps their signatures induce, that they are closed under composition and
+that $\chi$ is a homomorphism (a table that fails the first check raises;
+one that fails closure, or whose characters do not compose, keeps the dense
+maps, as before: a direction whose components are near the absolute tolerance
+of the table's symmetry test can give such characters). An element
+$g = (\sigma, \pi)$ reflects input axis $j$ when $\sigma_j = -1$ and moves
+input axis $\pi_i$ to output axis $i$; on a mode digit it acts by
+$(g a)_i = \phi(\sigma_{\pi_i}, a_{\pi_i})$ with $\phi(-1, x) = q - 1 - x$,
+and on a case vector by $(g c)_i = \sigma_{\pi_i} c_{\pi_i}$. The stored
+representative of an entry is the image with the smallest case id and, among
+the elements that reach that case, the smallest pair id; its sign is the
+character of the first such element in the dense path's visiting order.
+Two engines evaluate that rule without any array over the whole table.
+
+**Product groups.** When $G$ is all reflections times the permutations that
+fix a set $F$ of axes, and $\chi$ is the product of $\sigma_j$ over a set
+$O \subseteq F$ of odd axes (axis derivatives and their chains, source
+derivatives, Stokes tensor components, the scalar group with $F = O =
+\emptyset$), the rule has a closed form. Write each output axis's digits as
+the code $s q + t$ of its source and target digit. Axes whose case component
+is zero are folded to the orientation with the smaller code; then codes are
+sorted within each group of axes that carry equal canonical case values
+(each fixed axis is a group of its own). The sign is $+1$ on an entry that is
+its own representative, and otherwise the product over the odd axes of
+$-\operatorname{sign}(c_a)$, or, where $c_a = 0$, of $+1$ when the axis's
+digits lie strictly below their reflection in lexicographic order and $-1$
+otherwise. The representatives of a canonical case are the multisets of
+codes per group (alphabet $q^2$, or $\lceil q^2 / 2 \rceil$ for a folded
+group), listed directly; a representative's rank in that compact order is
+the mixed radix of the lexicographic multiset ranks of its groups, which the
+hockey-stick identity telescopes to two binomial coefficients per axis.
+
+**Coset lists.** Any other closed group (a directional derivative along a
+direction with more than one nonzero component, or a group that fails the
+product check) visits, per case, the few elements that map the case to its
+canonical case and keeps the smallest image, the identity first on a
+canonical case, exactly as the dense path does.
+
+The representatives, their order and the signs are the dense path's bit for
+bit: `test/test_orbit_signed_arithmetic.py` compares them exhaustively at
+orders 1 to 6 in 2D and 3D for every kind of group, with both engines. Table
+values, routes and order limits are unchanged; what changes is the memory a
+build of a derivative table needs (see
+{doc}`identity-tables`).
+
+### Fold and unfold as Loopty kernels
+
+{mod}`volumential.tables.orbit_kernels` evaluates the same maps on an OpenCL
+queue, a block of cases and a window of their pairs at a time.
+`orbit_axis_codes_kernel` computes each output axis's oriented code, its slot
+within its group and whether the axis contributes a reflection;
+`orbit_fold_product_kernel` places the codes by slot and writes the
+representative, the sign and the compact rank; `orbit_fold_coset_kernel`
+takes the minimum over the padded visiting list of a packed key (image,
+position in the list, odd character), so the first element reaching the
+smallest image wins; `orbit_rank_to_position_kernel` maps compact ranks to
+stored positions and `orbit_unfold_kernel` gathers
+`out[e] = sign(e) * values[pos(e)]`. Every index is a loop variable or an
+entry of an index array whose type bounds it, and the Loopty gate in
+`test/test_architecture_and_loopty.py` decides all of their obligations on
+CPU and GPU schedules. The device unfold takes real values only: numpy
+multiplies a complex value by the sign as a complex number, which can give a
+zero part the other sign than a real multiplication, so complex tables use
+the host copy, which is the reference.
 
 ## What makes it safe
 

@@ -354,8 +354,7 @@ def _windowed_channel_skeleton(
 
 
 def _reduced_entry_groups(table: NearFieldInteractionTable):
-    info = table._get_invariant_entry_info()
-    entry_ids = np.asarray(info["entry_ids"], dtype=np.int64)
+    entry_ids = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
     n_pairs = np.int64(table.n_pairs)
     n_q = np.int64(table.n_q_points)
     cases = (entry_ids // n_pairs).astype(np.int64)
