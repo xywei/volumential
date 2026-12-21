@@ -73,6 +73,12 @@ class PDEConformingConfig:
     :arg traversal_mode: Traversal strategy for List 1 setup: ``"boxtree"``
         (default, backwards-compatible), ``"auto"``, ``"implicit_morton"``,
         ``"dual_tree"``, or ``"explicit_csr"``.
+    :arg orbit_resident_tables: Keep only compact canonical :math:`B_d` (or
+        :math:`\\mathbb{Z}_2^d`) orbit tables resident on device instead of
+        expanding all interaction cases (up to 139 in 3D). ``"auto"`` enables
+        orbit-resident tables automatically in 3D when adaptive/multi-level
+        trees exceed 27 unique cases; ``True`` forces orbit-resident tables in
+        2D and 3D; ``False`` always expands per-case tables.
     """
 
     enabled: bool = True
@@ -95,6 +101,7 @@ class PDEConformingConfig:
     traversal_mode: Literal[
         "boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"
     ] = "boxtree"
+    orbit_resident_tables: bool | Literal["auto"] = "auto"
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -123,6 +130,13 @@ class PDEConformingConfig:
             raise ValueError(
                 f"unknown traversal_mode={self.traversal_mode!r}; expected one of "
                 f"{sorted(_VALID_TRAVERSAL_MODES)}"
+            )
+        if (
+            not isinstance(self.orbit_resident_tables, bool)
+            and self.orbit_resident_tables != "auto"
+        ):
+            raise ValueError(
+                f"orbit_resident_tables must be a bool or 'auto', got {self.orbit_resident_tables!r}"
             )
 
 

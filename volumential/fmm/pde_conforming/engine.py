@@ -48,6 +48,10 @@ from volumential._runtime.precision import (
     resolve_precision,
 )
 from volumential._runtime.tensor_ops import attach_transposed_2d_cache
+from volumential.fmm.pde_conforming._projected_cache import (
+    OrbitResidentProjectedTables,
+    build_orbit_resident_projected_tables,
+)
 from volumential.fmm.pde_conforming.basis import (
     _OctantButterflyMeta,
     _ParitySparseMatrixDev,
@@ -67,6 +71,7 @@ from volumential.fmm.pde_conforming.basis import (
     _required_harm_deg,
     _sparsify_projected_matrix,
     _strip_muted_bubbles_basis,
+    build_bd_equivariant_target_basis,
     select_chebyshev_mode_indices,
 )
 from volumential.fmm.pde_conforming.config import (
@@ -77,12 +82,14 @@ from volumential.fmm.pde_conforming.config import (
 from volumential.fmm.pde_conforming.kernels import (
     PDEList1CPUPlan,
     PDEList1GPUPlan,
+    PDEList1OrbitPlan,
     PDEList1StreamPlan,
     PDEList1SVDFactors,
     _choose_gpu_gemm_list1_params,
     _choose_gpu_stream_tile_b,
     build_pde_list1_cpu_plan,
     build_pde_list1_gpu_plan,
+    build_pde_list1_orbit_plan,
     build_pde_list1_stream_plan,
     pad_2d_host_for_gemm,
     run_box_disp_mass,
@@ -93,6 +100,7 @@ from volumential.fmm.pde_conforming.kernels import (
     run_fp16_case_list1,
     run_gather_scale_slice,
     run_octant_butterfly_scatter,
+    run_orbit_resident_list1,
     run_parity_matvec,
     run_resident_case_list1_gpu,
     run_resident_hybrid_list1,
@@ -162,6 +170,8 @@ class _TargetKernelState:
     svd_factors: PDEList1SVDFactors | None = None
     T_cases_fp16_bits: dict[int, cla.Array | np.ndarray] | None = None
     T_cases_fp16_scales: dict[int, cla.Array | np.ndarray] | None = None
+    orbit_tables: OrbitResidentProjectedTables | None = None
+    orbit_plan: PDEList1OrbitPlan | None = None
 
 
 def _resolve_list1_traversal_arrays(
@@ -1000,6 +1010,7 @@ class BasePDEConformingEngine:
         raw_entry: tuple[list[Any], Any, Callable[[int, int], np.ndarray], Any, List1CanonicalCSRPlan, bool],
         *,
         dim: int,
+        q: int,
         n_q: int,
         n_src: int,
         n_tgt_H: int,
@@ -1023,6 +1034,11 @@ class BasePDEConformingEngine:
         S_up_unit_by_alpha: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]],
         S_up_lev_by_alpha: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray]],
         use_svd_attempt: bool,
+        use_orbit_resident: bool = False,
+        modes_src_act: Sequence[tuple[int, ...]] | None = None,
+        tgt_parities: Sequence[int] | None = None,
+        tgt_perm_mats_unit: Sequence[np.ndarray | None] | None = None,
+        tgt_perm_mats_by_lev: dict[int, Sequence[np.ndarray | None]] | None = None,
     ) -> tuple[_TargetKernelState, int, int, int]:
         """Build compressed List 1 and ``S_up`` state for a single target kernel."""
         queue = self.wrangler.queue
@@ -1097,6 +1113,105 @@ class BasePDEConformingEngine:
             keys_by_orbit.setdefault((tlev, int(orbit_meta.case_to_orbit[cid])), []).append((idx_k, tgt_lv, cid))
 
         tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
+
+        disp_w_src_dev: cla.Array | None = None
+        disp_source_factor_dev: cla.Array | None = None
+        if plan.disp_source_factor_dev is not None:
+            assert V_H_base_unit is not None
+            v0 = complex(V_H_base_unit[0, 0]) if self.dtype.kind == "c" else float(V_H_base_unit[0, 0])
+            if not np.allclose(V_H_base_unit[:, 0], v0, rtol=1e-12, atol=1e-13):
+                raise RuntimeError("Expected mode 0 of Sumpy LinearPDEConforming basis to be constant")
+            int_v_src = (inv_scale_factor * (tbl_ext0**dim) / v0) * (w_c_unit @ V_src)
+            disp_w_src_dev = cla.to_device(queue, np.ascontiguousarray(int_v_src, dtype=self.dtype))
+            disp_source_factor_dev = cla.to_device(
+                queue, plan.disp_source_factor_dev.get(queue=queue).astype(self.dtype)
+            )
+
+        pair_scale_cast = np.ascontiguousarray(pair_scale_host[: plan.n_pairs].astype(self.dtype))
+
+        if use_orbit_resident:
+            assert modes_src_act is not None and tgt_parities is not None
+            orbit_tables = build_orbit_resident_projected_tables(
+                dim=dim,
+                q=q,
+                keys_by_orbit=keys_by_orbit,
+                unpack_orbit_matrix=unpack_orbit_matrix,
+                orbit_meta=orbit_meta,
+                c_to_tbl=c_to_tbl,
+                v_src=V_src,
+                modes_src_act=modes_src_act,
+                p_tgt_unit=P_H_base_unit,
+                p_tgt_by_lev=P_H_base_by_lev,
+                tgt_parities=tgt_parities,
+                tgt_perm_mats_unit=tgt_perm_mats_unit,
+                tgt_perm_mats_by_lev=tgt_perm_mats_by_lev or {},
+                is_homogeneous=is_homogeneous,
+                self_cids=self_cids,
+                tables=tables,
+                s_up_unit_by_alpha=S_up_unit_by_alpha,
+                s_up_lev_by_alpha=S_up_lev_by_alpha,
+                d_alpha=d_alpha,
+                d_sgn=d_sgn,
+                up_pow=up_pow,
+                inv_scale_factor=inv_scale_factor,
+                out_dtype=self.dtype,
+                n_comp_cases=n_comp_cases,
+                svd_tol=cfg.list1_svd_tol if use_svd_attempt else None,
+                svd_rank_ratio=cfg.list1_svd_rank_ratio,
+                use_fp16_storage=self._use_fp16_storage,
+                queue=queue,
+            )
+            tile_b_orb = (
+                _choose_gpu_stream_tile_b(
+                    queue,
+                    n_tgt_H,
+                    self.dtype,
+                    n_src=n_src,
+                    gemm_threshold_bytes=cfg.list1_stream_gemm_threshold_bytes,
+                )
+                if tf_kind == "gpu"
+                else 4
+            )
+            orbit_plan = build_pde_list1_orbit_plan(
+                queue,
+                csr_starts_host,
+                plan.pair_sbox_dev.get(queue=queue)[: plan.n_pairs],
+                pair_comp_cid,
+                pair_scale_cast,
+                orbit_tables,
+                tile_b=tile_b_orb,
+            )
+            keep_csr_orb = disp_w_src_dev is not None
+            compact_plan_orb = _PDEList1Plan(
+                n_active_boxes=plan.n_active_boxes,
+                n_tboxes=plan.n_tboxes,
+                n_pairs=plan.n_pairs,
+                csr_starts_dev=plan.csr_starts_dev if keep_csr_orb else None,
+                pair_sbox_dev=plan.pair_sbox_dev if keep_csr_orb else None,
+            )
+            return (
+                _TargetKernelState(
+                    parsed=pk,
+                    plan=compact_plan_orb,
+                    n_comp_cases=n_comp_cases,
+                    T_cases_T_dev=None,
+                    T_cases_T_host=None,
+                    pair_cid_dev=None,
+                    pair_scale_dev=None,
+                    disp_w_src_dev=disp_w_src_dev,
+                    disp_source_factor_dev=disp_source_factor_dev,
+                    S_up_oct_unit=S_up_oct_unit,
+                    tbox_up_scale_dev=tbox_up_scale_dev,
+                    S_up_oct_by_lev=S_up_oct_by_lev,
+                    l2p_by_lev={},
+                    orbit_tables=orbit_tables,
+                    orbit_plan=orbit_plan,
+                ),
+                orbit_tables.orbit_table_bytes,
+                orbit_tables.dense_expanded_bytes,
+                orbit_tables.orbit_device_bytes,
+            )
+
         use_gpu_orbit_gemm = (
             tf_kind == "gpu"
             and bool(int(queue.device.type) & int(cl.device_type.GPU))
@@ -1150,20 +1265,6 @@ class BasePDEConformingEngine:
         table_dense_bytes_k = n_comp_cases * case_dense_bytes
         svd_bytes_k = sum(int(u.nbytes + v.nbytes) for u, v in svd_factors_host.values())
 
-        disp_w_src_dev: cla.Array | None = None
-        disp_source_factor_dev: cla.Array | None = None
-        if plan.disp_source_factor_dev is not None:
-            assert V_H_base_unit is not None
-            v0 = complex(V_H_base_unit[0, 0]) if self.dtype.kind == "c" else float(V_H_base_unit[0, 0])
-            if not np.allclose(V_H_base_unit[:, 0], v0, rtol=1e-12, atol=1e-13):
-                raise RuntimeError("Expected mode 0 of Sumpy LinearPDEConforming basis to be constant")
-            int_v_src = (inv_scale_factor * (tbl_ext0**dim) / v0) * (w_c_unit @ V_src)
-            disp_w_src_dev = cla.to_device(queue, np.ascontiguousarray(int_v_src, dtype=self.dtype))
-            disp_source_factor_dev = cla.to_device(
-                queue, plan.disp_source_factor_dev.get(queue=queue).astype(self.dtype)
-            )
-
-        pair_scale_cast = np.ascontiguousarray(pair_scale_host[: plan.n_pairs].astype(self.dtype))
         gpu_plan: PDEList1GPUPlan | None = None
         cpu_plan: PDEList1CPUPlan | None = None
         stream_plan: PDEList1StreamPlan | None = None
@@ -1463,6 +1564,30 @@ class BasePDEConformingEngine:
         V_src_raw = np.column_stack([np.prod([V_axes[a][:, m[a]] for a in range(dim)], axis=0) for m in modes_src])
         V_src = np.ascontiguousarray(V_src_raw @ R_act)
 
+        # Determine whether active source modes form a pure column selection for orbit-resident B_d tables
+        nnz_per_col = np.sum(np.abs(R_act) > 1e-14, axis=0)
+        is_pure_src_sel = bool(
+            np.all(nnz_per_col == 1) and np.allclose(R_act[np.abs(R_act) > 1e-14], 1.0)
+        )
+        modes_src_act: list[tuple[int, ...]] | None = None
+        if is_pure_src_sel:
+            modes_src_act = [
+                modes_src[int(np.flatnonzero(np.abs(R_act[:, col_i]) > 1e-14)[0])]
+                for col_i in range(n_src)
+            ]
+
+        use_orbit_resident = False
+        if is_pure_src_sel and cfg.orbit_resident_tables is not False:
+            if cfg.orbit_resident_tables is True:
+                use_orbit_resident = True
+            elif dim == 3 and int(cfg.list1_stream_threshold_bytes) >= 1024:
+                max_uniq_cases = 0
+                for _, _, _, _, raw_plan, _ in per_knl_raw:
+                    if raw_plan.n_pairs > 0:
+                        cids_p = raw_plan.pair_case_dev.get(queue=queue)[: raw_plan.n_pairs]
+                        max_uniq_cases = max(max_uniq_cases, int(np.unique(cids_p).size))
+                use_orbit_resident = max_uniq_cases > 27
+
         # Build undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
         deg_H = _default_harm_deg(dim, q, ref0.pde_order) if cfg.harm_deg is None else int(cfg.harm_deg)
         required_hd = _required_harm_deg(dim, q, ref0.pde_order)
@@ -1510,27 +1635,71 @@ class BasePDEConformingEngine:
         V_H_oct_by_lev_dev: dict[int, _ParitySparseMatrixDev] = {}
         S_up_unit_by_alpha: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
         S_up_lev_by_alpha: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray]] = {}
+        tgt_par_eff: list[int] = list(h_par)
+        tgt_perm_mats_unit: Sequence[np.ndarray | None] | None = None
+        tgt_perm_mats_by_lev: dict[int, Sequence[np.ndarray | None]] = {}
+        m_h_to_q_unit: np.ndarray | None = None
+        m_h_to_q_by_lev: dict[int, np.ndarray] = {}
 
-        if is_homogeneous:
-            V_H_base_unit, P_H_base_unit, V_H_oct_unit_dev = _make_vh_entry(None, None)
-            S_up_unit_by_alpha = _make_sup_map(0.0)
-        else:
-            for lv in active_tgt_levels:
-                b_l = float(root_extent) * (0.5**lv)
-                V_H_base_by_lev[lv], P_H_base_by_lev[lv], V_H_oct_by_lev_dev[lv] = _make_vh_entry(b_l, lv)
-                for d_a, pair in _make_sup_map((b_l * b_l) * sigma).items():
-                    S_up_lev_by_alpha[(lv, d_a)] = pair
+        if use_orbit_resident:
+            if is_homogeneous:
+                v_raw_u = probe_conforming_basis(loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, None, None)
+                bd_u = build_bd_equivariant_target_basis(v_raw_u, w_c_unit, q, dim, h_par)
+                self._check_node_projection(bd_u.Q_H, bd_u.P_Q, deg_H)
+                n_tgt_H = bd_u.n_orth
+                tgt_par_eff = list(bd_u.q_par)
+                V_H_base_unit, P_H_base_unit = bd_u.Q_H, bd_u.P_Q
+                V_H_oct_unit_dev = self._fold_and_pack_octant(bd_u.Q_H, tgt_par_eff, self.dtype, oct_meta=oct_meta)
+                tgt_perm_mats_unit = bd_u.A_Q_by_perm
+                m_h_to_q_unit = bd_u.M_H_to_Q
+                S_up_unit_by_alpha = _make_sup_map(0.0)
+            else:
+                bd_by_lev = {}
+                for lv in active_tgt_levels:
+                    b_l = float(root_extent) * (0.5**lv)
+                    v_raw_lv = probe_conforming_basis(loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, b_l, lv)
+                    bd_by_lev[lv] = build_bd_equivariant_target_basis(v_raw_lv, w_c_unit, q, dim, h_par)
+                par_sigs = {(bd_lv.n_orth, bd_lv.q_par) for bd_lv in bd_by_lev.values()}
+                if len(par_sigs) <= 1 and bd_by_lev:
+                    rep_bd = next(iter(bd_by_lev.values()))
+                    n_tgt_H = rep_bd.n_orth
+                    tgt_par_eff = list(rep_bd.q_par)
+                    for lv in active_tgt_levels:
+                        b_l = float(root_extent) * (0.5**lv)
+                        bd_lv = bd_by_lev[lv]
+                        self._check_node_projection(bd_lv.Q_H, bd_lv.P_Q, deg_H)
+                        V_H_base_by_lev[lv], P_H_base_by_lev[lv] = bd_lv.Q_H, bd_lv.P_Q
+                        V_H_oct_by_lev_dev[lv] = self._fold_and_pack_octant(
+                            bd_lv.Q_H, tgt_par_eff, self.dtype, oct_meta=oct_meta
+                        )
+                        tgt_perm_mats_by_lev[lv] = bd_lv.A_Q_by_perm
+                        m_h_to_q_by_lev[lv] = bd_lv.M_H_to_Q
+                        for d_a, pair in _make_sup_map((b_l * b_l) * sigma).items():
+                            S_up_lev_by_alpha[(lv, d_a)] = pair
+                else:
+                    use_orbit_resident = False
+
+        if not use_orbit_resident:
+            if is_homogeneous:
+                V_H_base_unit, P_H_base_unit, V_H_oct_unit_dev = _make_vh_entry(None, None)
+                S_up_unit_by_alpha = _make_sup_map(0.0)
+            else:
+                for lv in active_tgt_levels:
+                    b_l = float(root_extent) * (0.5**lv)
+                    V_H_base_by_lev[lv], P_H_base_by_lev[lv], V_H_oct_by_lev_dev[lv] = _make_vh_entry(b_l, lv)
+                    for d_a, pair in _make_sup_map((b_l * b_l) * sigma).items():
+                        S_up_lev_by_alpha[(lv, d_a)] = pair
 
         sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)
         use_svd_attempt = dim == 3 and q >= 8 and cfg.list1_svd_tol is not None
         R_H_base_unit = (
             np.ascontiguousarray(np.linalg.qr(V_H_base_unit, mode="r"))
-            if (use_svd_attempt and is_homogeneous and V_H_base_unit is not None)
+            if (use_svd_attempt and not use_orbit_resident and is_homogeneous and V_H_base_unit is not None)
             else None
         )
         R_H_base_by_lev = (
             {lv: np.ascontiguousarray(np.linalg.qr(v_lv, mode="r")) for lv, v_lv in V_H_base_by_lev.items()}
-            if (use_svd_attempt and not is_homogeneous)
+            if (use_svd_attempt and not use_orbit_resident and not is_homogeneous)
             else {}
         )
 
@@ -1541,6 +1710,7 @@ class BasePDEConformingEngine:
                 pk,
                 raw_entry,
                 dim=dim,
+                q=q,
                 n_q=n_q,
                 n_src=n_src,
                 n_tgt_H=n_tgt_H,
@@ -1564,6 +1734,11 @@ class BasePDEConformingEngine:
                 S_up_unit_by_alpha=S_up_unit_by_alpha,
                 S_up_lev_by_alpha=S_up_lev_by_alpha,
                 use_svd_attempt=use_svd_attempt,
+                use_orbit_resident=use_orbit_resident,
+                modes_src_act=modes_src_act,
+                tgt_parities=tgt_par_eff,
+                tgt_perm_mats_unit=tgt_perm_mats_unit,
+                tgt_perm_mats_by_lev=tgt_perm_mats_by_lev,
             )
             target_states.append(st)
             total_table_bytes += tb_k
@@ -1580,14 +1755,29 @@ class BasePDEConformingEngine:
         self.table_bytes = total_table_bytes
         self.table_dense_bytes = total_table_dense_bytes
         self.table_device_bytes = total_table_device_bytes
+        self.uses_orbit_resident_list1 = any(st.orbit_tables is not None for st in target_states)
         self.uses_streamed_list1 = any(
             st.T_cases_T_host is not None
             or (st.svd_factors is not None and st.svd_factors.factors_host is not None)
             or (st.T_cases_fp16_bits is not None and any(isinstance(v, np.ndarray) for v in st.T_cases_fp16_bits.values()))
             for st in target_states
         )
-        self.uses_svd_list1 = any(st.svd_factors is not None and bool(st.svd_factors.ranks) for st in target_states)
-        self.svd_case_ranks = dict(target_states[0].svd_factors.ranks) if target_states[0].svd_factors is not None else {}
+        self.uses_svd_list1 = any(
+            (st.svd_factors is not None and bool(st.svd_factors.ranks))
+            or (st.orbit_tables is not None and st.orbit_tables.uses_svd)
+            for st in target_states
+        )
+        st0 = target_states[0]
+        if st0.orbit_tables is not None and st0.orbit_tables.uses_svd:
+            self.svd_case_ranks = {
+                cid: int(st0.orbit_tables.svd_orbit_ranks[int(st0.orbit_tables.case_orbit_id[cid])])
+                for cid in range(st0.n_comp_cases)
+                if int(st0.orbit_tables.case_orbit_id[cid]) in st0.orbit_tables.svd_orbit_ranks
+            }
+        elif st0.svd_factors is not None:
+            self.svd_case_ranks = dict(st0.svd_factors.ranks)
+        else:
+            self.svd_case_ranks = {}
 
         self._target_states = target_states
         self._parsed_tgts = parsed_tgts
@@ -1646,6 +1836,9 @@ class BasePDEConformingEngine:
             "w_c_unit": w_c_unit,
             "V_src": V_src,
             "h_ids": h_ids,
+            "tgt_par": tgt_par_eff,
+            "m_h_to_q_unit": m_h_to_q_unit,
+            "m_h_to_q_by_lev": m_h_to_q_by_lev,
             "V_H_base_unit": V_H_base_unit,
             "P_H_base_unit": P_H_base_unit,
             "V_H_base_by_lev": V_H_base_by_lev,
@@ -1976,7 +2169,22 @@ class BasePDEConformingEngine:
             "n_pairs": plan.n_pairs,
             "wait_for": [evt],
         }
-        if st.stream_plan is not None:
+        if st.orbit_tables is not None and st.orbit_plan is not None:
+            u_H_full = cla.empty(
+                queue, (plan.n_tboxes + st.orbit_plan.pad_rows, self.n_tgt_H), dtype=self.dtype, allocator=alloc
+            )
+            evt = run_orbit_resident_list1(
+                queue,
+                src_act_dev,
+                st.orbit_tables,
+                st.orbit_plan,
+                u_H_full,
+                transform=tf,
+                allocator=alloc,
+                **common_disp_kw,
+            )
+            u_H = u_H_full[: plan.n_tboxes]
+        elif st.stream_plan is not None:
             u_H_full = cla.empty(
                 queue, (plan.n_tboxes + st.stream_plan.pad_rows, self.n_tgt_H), dtype=self.dtype, allocator=alloc
             )
@@ -2243,10 +2451,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
         pts_c_unit, w_c_unit, V_src = common["pts_c_unit"], common["w_c_unit"], common["V_src"]
         h_ids = common["h_ids"]
-        h_par = [_mode_parity(mi) for mi in h_ids]
+        h_par_raw = [_mode_parity(mi) for mi in h_ids]
+        h_par = list(common["tgt_par"])
+        n_raw_H = len(h_ids)
+        m_h_to_q_unit = common["m_h_to_q_unit"]
+        m_h_to_q_by_lev = common["m_h_to_q_by_lev"]
         V_H_base_unit, P_H_base_unit = common["V_H_base_unit"], common["P_H_base_unit"]
         V_H_base_by_lev, P_H_base_by_lev = common["V_H_base_by_lev"], common["P_H_base_by_lev"]
-        deg_H, n_tgt_H, far_dt = self.harm_deg, self.n_tgt_H, self.far_dtype
+        deg_H, far_dt = self.harm_deg, self.far_dtype
 
         # Probe P2M once per distinct order (homogeneous) or per active source level (inhomogeneous)
         self._p2m_by_order: dict[int, tuple[list[tuple[_ParitySparseMatrixDev, int]], np.ndarray, bool]] = {}
@@ -2309,26 +2521,46 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 rs_l = float(w.level_to_rscale(lv)) if bool(getattr(loc_exp, "use_rscale", True)) else 1.0
 
                 if t_ord == 0 and (self.is_homogeneous or ord_lv >= deg_H):
-                    n_copy = min(n_loc, n_tgt_H)
+                    n_copy = min(n_loc, n_raw_H)
                     if loc_ids[:n_copy] != h_ids[:n_copy]:
                         raise RuntimeError("Sumpy local expansion prefix does not match LinearPDEConforming basis")
-                    tail_cols = list(range(n_tgt_H, n_loc))
+                    tail_cols = list(range(n_raw_H, n_loc))
                     if self.is_homogeneous:
                         if ord_lv not in unit_cache:
-                            unit_cache[ord_lv] = {"tail_oct": _build_tail_oct(loc_exp, out_knl, 1.0, 1.0, tail_cols, 0, loc_ids)}
+                            entry_u: dict[str, Any] = {
+                                "tail_oct": _build_tail_oct(loc_exp, out_knl, 1.0, 1.0, tail_cols, 0, loc_ids)
+                            }
+                            if self.uses_orbit_resident_list1:
+                                assert m_h_to_q_unit is not None
+                                d_mq = _mask_cross_parity(
+                                    m_h_to_q_unit[:, :n_copy], h_par, h_par_raw[:n_copy]
+                                )
+                                entry_u["D_pmat"] = _pack_parity_matrix(
+                                    queue, d_mq.astype(far_dt, copy=False), tol=0.0
+                                )
+                            unit_cache[ord_lv] = entry_u
                         tail_oct_dev = unit_cache[ord_lv]["tail_oct"]
+                        d_pmat_0 = unit_cache[ord_lv].get("D_pmat")
                         h_sc = ((b_l / rs_l) ** loc_degs[:n_copy]).astype(far_dt)
-                        tail_sc = ((b_l / rs_l) ** loc_degs[n_tgt_H:]).astype(far_dt)
+                        tail_sc = ((b_l / rs_l) ** loc_degs[n_raw_H:]).astype(far_dt)
                     else:
                         tail_oct_dev = _build_tail_oct(loc_exp, out_knl, b_l, rs_l, tail_cols, 0, loc_ids)
+                        d_pmat_0 = None
+                        if self.uses_orbit_resident_list1:
+                            d_mq = _mask_cross_parity(
+                                m_h_to_q_by_lev[lv][:, :n_copy], h_par, h_par_raw[:n_copy]
+                            )
+                            d_pmat_0 = _pack_parity_matrix(
+                                queue, d_mq.astype(far_dt, copy=False), tol=0.0
+                            )
                         h_sc = np.ones(n_copy, dtype=far_dt)
-                        tail_sc = np.ones(max(n_loc - n_tgt_H, 0), dtype=far_dt)
+                        tail_sc = np.ones(max(n_loc - n_raw_H, 0), dtype=far_dt)
                     l2p_by_lev[lv] = {
-                        "is_direct_add": True,
+                        "is_direct_add": not self.uses_orbit_resident_list1,
                         "n_copy": n_copy,
                         "h_scale_dev": cla.to_device(queue, h_sc),
-                        "D_pmat": None,
-                        "tail_offset": n_tgt_H,
+                        "D_pmat": d_pmat_0,
+                        "tail_offset": n_raw_H,
                         "tail_oct_pmat": tail_oct_dev,
                         "tail_scale_dev": cla.to_device(queue, tail_sc) if tail_oct_dev is not None else None,
                     }

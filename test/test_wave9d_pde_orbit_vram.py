@@ -624,3 +624,193 @@ def test_orbit_kernels_loopty_obligations_and_gpu_perf_budget() -> None:
             max_barriers=0,
         )
         assert not [w for w in rep.warnings if w.severity == "high"], rep.warnings
+
+
+def test_orbit_resident_config_and_end_to_end_engine_parity(tmp_path) -> None:
+    """Verify config validation and end-to-end PDEConformingBoxcodeEngine parity."""
+    import sumpy.expansion.multipole as sem
+
+    from volumential.fmm.driver import drive_volume_fmm
+    from volumential.fmm.pde_conforming.config import PDEConformingConfig
+    from volumential.fmm.sumpy import (
+        FPNDSumpyExpansionWrangler,
+        FPNDSumpyTreeIndependentDataForWrangler,
+    )
+    from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
+    from volumential.tables.cache import NearFieldInteractionTableManager
+    from volumential.tables.table import DuffyBuildConfig
+
+    assert PDEConformingConfig().orbit_resident_tables == "auto"
+    assert (
+        PDEConformingConfig(orbit_resident_tables=True).orbit_resident_tables is True
+    )
+    assert (
+        PDEConformingConfig(orbit_resident_tables=False).orbit_resident_tables
+        is False
+    )
+    with pytest.raises(ValueError, match="orbit_resident_tables"):
+        PDEConformingConfig(orbit_resident_tables="invalid")  # type: ignore[arg-type]
+
+    queue = _make_cl_queue()
+    ctx = queue.context
+
+    # 1. 2D adaptive Laplace + gradient derivative (orbit_resident_tables True/False)
+    mesh2 = MeshGen2D(4, 2, a=-1.0, b=1.0, queue=queue)
+    ctrs2 = mesh2.get_cell_centers()
+    mesh2.update_mesh(
+        -np.linalg.norm(ctrs2, axis=1),
+        top_fraction_of_cells=0.25,
+        bottom_fraction_of_cells=0.0,
+    )
+    q_pts2, q_w2, _tree2, trav2 = build_geometry_info(
+        ctx, queue, 2, 4, mesh2, a=-1.0, b=1.0
+    )
+    pts2 = np.stack([q_pts2[d].get(queue) for d in range(2)], axis=0)
+    f2 = np.ascontiguousarray(
+        np.exp(-12.0 * np.sum(pts2**2, axis=0)), dtype=np.float64
+    )
+    sw2 = cla.to_device(
+        queue, np.ascontiguousarray(f2 * q_w2.get(queue), dtype=np.float64)
+    )
+    mc2 = cla.to_device(queue, f2)
+
+    tm2 = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_wave9d_2d.sqlite"), root_extent=2.0, queue=queue
+    )
+    dcfg2 = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=12, radial_quad_order=25
+    )
+    tbl2_lap, _ = tm2.get_table(
+        2, "Laplace", q_order=4, queue=queue, build_config=dcfg2
+    )
+    knl2 = sk.LaplaceKernel(2)
+    knl2_dx = sk.AxisTargetDerivative(0, knl2)
+    tbl2_dx, _ = tm2.get_table(
+        2,
+        "Laplace",
+        q_order=4,
+        source_kernels=[knl2_dx],
+        queue=queue,
+        build_config=dcfg2,
+    )
+    ti2 = FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        multipole_expansion_factory=lambda o, use_rscale=True: (
+            sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
+                knl2, o, use_rscale=use_rscale
+            )
+        ),
+        local_expansion_factory=lambda o, use_rscale=True: (
+            sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+                knl2, o, use_rscale=use_rscale
+            )
+        ),
+        target_kernels=[knl2, knl2_dx],
+    )
+    pots2 = {}
+    engs2 = {}
+    for flag in (False, True):
+        w2 = FPNDSumpyExpansionWrangler(
+            ti2,
+            queue,
+            trav2,
+            np.float64,
+            lambda *_: 6,
+            {repr(knl2): tbl2_lap, repr(knl2_dx): tbl2_dx},
+            4,
+            pde_conforming=PDEConformingConfig(
+                enabled=True, orbit_resident_tables=flag
+            ),
+        )
+        eng = w2._pde_conforming_engine
+        assert eng is not None and eng.ensure_ready()
+        assert eng.uses_orbit_resident_list1 is flag
+        res = drive_volume_fmm(trav2, w2, sw2, mc2)
+        pots2[flag] = [arr.get(queue=queue) for arr in res]
+        engs2[flag] = eng
+    for comp in range(2):
+        rel2 = float(
+            np.linalg.norm(pots2[True][comp] - pots2[False][comp])
+            / max(np.linalg.norm(pots2[False][comp]), 1e-30)
+        )
+        assert rel2 < 1e-12, f"2D adaptive engine comp={comp} rel_err={rel2:.3e}"
+    assert engs2[True].table_device_bytes < engs2[False].table_device_bytes
+
+    # 2. 3D adaptive Laplace: "auto" activates and slashes VRAM (< 1e-12 parity)
+    mesh3 = MeshGen3D(4, 2, a=-1.0, b=1.0, queue=queue)
+    ctrs3 = mesh3.get_cell_centers()
+    mesh3.update_mesh(
+        -np.linalg.norm(ctrs3 - np.array([[0.25, 0.15, 0.05]]), axis=1),
+        top_fraction_of_cells=0.15,
+        bottom_fraction_of_cells=0.0,
+    )
+    q_pts3, q_w3, _tree3, trav3 = build_geometry_info(
+        ctx, queue, 3, 4, mesh3, a=-1.0, b=1.0
+    )
+    pts3 = np.stack([q_pts3[d].get(queue) for d in range(3)], axis=0)
+    f3 = np.ascontiguousarray(
+        np.exp(-10.0 * np.sum(pts3**2, axis=0)), dtype=np.float64
+    )
+    sw3 = cla.to_device(
+        queue, np.ascontiguousarray(f3 * q_w3.get(queue), dtype=np.float64)
+    )
+    mc3 = cla.to_device(queue, f3)
+
+    tm3 = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_wave9d_3d.sqlite"), root_extent=2.0, queue=queue
+    )
+    dcfg3 = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    )
+    tbl3, _ = tm3.get_table(3, "Laplace", q_order=4, queue=queue, build_config=dcfg3)
+    knl3 = sk.LaplaceKernel(3)
+    ti3 = FPNDSumpyTreeIndependentDataForWrangler(
+        ctx,
+        multipole_expansion_factory=lambda o, use_rscale=True: (
+            sem.LinearPDEConformingVolumeTaylorMultipoleExpansion(
+                knl3, o, use_rscale=use_rscale
+            )
+        ),
+        local_expansion_factory=lambda o, use_rscale=True: (
+            sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+                knl3, o, use_rscale=use_rscale
+            )
+        ),
+        target_kernels=[knl3],
+    )
+    pots3 = {}
+    engs3 = {}
+    for mode in (False, "auto"):
+        w3 = FPNDSumpyExpansionWrangler(
+            ti3,
+            queue,
+            trav3,
+            np.float64,
+            lambda *_: 4,
+            {repr(knl3): tbl3},
+            4,
+            pde_conforming=PDEConformingConfig(
+                enabled=True, orbit_resident_tables=mode
+            ),
+        )
+        eng = w3._pde_conforming_engine
+        assert eng is not None and eng.ensure_ready()
+        res = drive_volume_fmm(trav3, w3, sw3, mc3)[0].get(queue=queue)
+        pots3[mode] = res
+        engs3[mode] = eng
+
+    assert engs3["auto"].n_comp_cases > 27
+    assert engs3["auto"].uses_orbit_resident_list1 is True
+    assert engs3[False].uses_orbit_resident_list1 is False
+    ratio_3d = float(engs3[False].table_device_bytes) / float(
+        max(engs3["auto"].table_device_bytes, 1)
+    )
+    assert ratio_3d >= 5.0, (
+        f"Expected >= 5x 3D adaptive VRAM reduction, got {ratio_3d:.2f}x "
+        f"({engs3[False].table_device_bytes} vs {engs3['auto'].table_device_bytes})"
+    )
+    rel3 = float(
+        np.linalg.norm(pots3["auto"] - pots3[False])
+        / max(np.linalg.norm(pots3[False]), 1e-30)
+    )
+    assert rel3 < 1e-12, f"3D adaptive auto engine rel_err={rel3:.3e}"

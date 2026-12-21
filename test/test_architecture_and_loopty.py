@@ -1375,6 +1375,73 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             base_name=kern.term.name,
         )
     for kern, sched_fn in (
+        (
+            pde_kernels.pde_orbit_list1_csr,
+            pde_kernels.pde_orbit_list1_csr_schedule,
+        ),
+        (
+            pde_kernels.pde_orbit_list1_flat,
+            pde_kernels.pde_orbit_list1_flat_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [
+                sched_fn("cpu"),
+                sched_fn("gpu", 32, 1),
+                sched_fn("gpu", 16, 4),
+            ],
+            checked,
+        )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_orbit_list1_tiled.specialize(tile_b=8),
+        [
+            pde_kernels.pde_orbit_list1_tiled_schedule("cpu", 4),
+            pde_kernels.pde_orbit_list1_tiled_schedule("gpu", 8, 64),
+            pde_kernels.pde_orbit_list1_tiled_schedule("gpu", 4, 32),
+        ],
+        checked,
+        base_name=pde_kernels.pde_orbit_list1_tiled.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_orbit_list1_outer_gpu.specialize(
+            tile_b=8, tile_h=2, wg_h=32, T_val=np.float64
+        ),
+        [
+            pde_kernels.pde_orbit_list1_outer_gpu_schedule(
+                8, 2, 32, val_dtype=np.float64
+            ),
+            pde_kernels.pde_orbit_list1_outer_gpu_schedule(
+                4, 2, 32, val_dtype=np.complex128
+            ),
+        ],
+        checked,
+        base_name=pde_kernels.pde_orbit_list1_outer_gpu.term.name,
+    )
+    for kern, sched_fn in (
+        (
+            pde_kernels.pde_orbit_list1_svd_project,
+            pde_kernels.pde_orbit_list1_svd_project_schedule,
+        ),
+        (
+            pde_kernels.pde_orbit_list1_svd_reconstruct,
+            pde_kernels.pde_orbit_list1_svd_reconstruct_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern.specialize(tile_b=8),
+            [
+                sched_fn("cpu", 4),
+                sched_fn("gpu", 8, 64),
+            ],
+            checked,
+            base_name=kern.term.name,
+        )
+    for kern, sched_fn in (
         (pde_kernels.pde_parity_matvec, pde_kernels.pde_parity_matvec_schedule),
         (
             pde_kernels.pde_parity_matvec_out_scale,
@@ -2315,4 +2382,37 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
         assert not [w for w in rep_op.warnings if w.severity == "high"], (
             sched_op,
             rep_op.warnings,
+        )
+
+    # 12. Wave-9d Part 2 orbit-resident PDE List 1 GPU schedules
+    for sched_orb in (
+        pde_kernels.pde_orbit_list1_tiled_schedule(
+            "gpu", 8, 64, val_dtype=np.float64
+        ),
+        pde_kernels.pde_orbit_list1_outer_gpu_schedule(
+            8, 2, 32, val_dtype=np.float64
+        ),
+        pde_kernels.pde_orbit_list1_outer_gpu_schedule(
+            4, 2, 32, val_dtype=np.complex128
+        ),
+        pde_kernels.pde_orbit_list1_svd_project_schedule(
+            "gpu", 8, 64, val_dtype=np.float64
+        ),
+        pde_kernels.pde_orbit_list1_svd_reconstruct_schedule(
+            "gpu", 8, 64, val_dtype=np.float64
+        ),
+    ):
+        rep_orb = assert_perf_budget(
+            sched_orb,
+            device="generic_gpu",
+            max_local_bytes=0,
+            max_private_bytes=128,
+            min_occupancy_pct=25.0,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            max_barriers=0,
+        )
+        assert not [w for w in rep_orb.warnings if w.severity == "high"], (
+            sched_orb,
+            rep_orb.warnings,
         )
