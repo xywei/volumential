@@ -2,7 +2,11 @@
 """Layer-4A volume FMM driver, expansion wranglers, and PDE-conforming acceleration.
 
 Provides the unified two-pass volume FMM driver
-(:func:`~volumential.fmm.driver.drive_volume_fmm`),
+(:func:`~volumential.fmm.driver.drive_volume_fmm`), the zero-``boxtree.traversal``
+native FMM driver (:mod:`volumential.fmm.native_driver`,
+:func:`~volumential.fmm.native_driver.drive_native_fmm`,
+:class:`~volumential.fmm.native_driver.NativeFMMPlan`, and
+:class:`~volumential.fmm.native_driver.NativeTraversalAdapter`),
 the wrangler protocol (:class:`~volumential.fmm.driver.WranglerProtocol` and
 :class:`~volumential.fmm.driver.ExpansionWranglerInterface`), List 4 upsampling
 and geometry groups (:mod:`volumential.fmm.list4`), and concrete FMM backends:
@@ -54,6 +58,50 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "make_volume_fmm_wrangler": (
         "volumential.fmm.driver",
         "make_volume_fmm_wrangler",
+    ),
+    # fmm.native_driver
+    "FMMTraversalMode": ("volumential.fmm.native_driver", "FMMTraversalMode"),
+    "NativeFMMMemoryReport": (
+        "volumential.fmm.native_driver",
+        "NativeFMMMemoryReport",
+    ),
+    "NativeFMMPlan": ("volumential.fmm.native_driver", "NativeFMMPlan"),
+    "NativeSepSmallerLevelInfo": (
+        "volumential.fmm.native_driver",
+        "NativeSepSmallerLevelInfo",
+    ),
+    "NativeTranslationClassesInfo": (
+        "volumential.fmm.native_driver",
+        "NativeTranslationClassesInfo",
+    ),
+    "NativeTraversalAdapter": (
+        "volumential.fmm.native_driver",
+        "NativeTraversalAdapter",
+    ),
+    "NativeTraversalMode": (
+        "volumential.fmm.native_driver",
+        "NativeTraversalMode",
+    ),
+    "VALID_FMM_TRAVERSAL_MODES": (
+        "volumential.fmm.native_driver",
+        "VALID_FMM_TRAVERSAL_MODES",
+    ),
+    "VALID_NATIVE_TRAVERSAL_MODES": (
+        "volumential.fmm.native_driver",
+        "VALID_NATIVE_TRAVERSAL_MODES",
+    ),
+    "build_native_fmm_plan": (
+        "volumential.fmm.native_driver",
+        "build_native_fmm_plan",
+    ),
+    "build_native_traversal": (
+        "volumential.fmm.native_driver",
+        "build_native_traversal",
+    ),
+    "drive_native_fmm": ("volumential.fmm.native_driver", "drive_native_fmm"),
+    "validate_traversal_mode": (
+        "volumential.fmm.native_driver",
+        "validate_traversal_mode",
     ),
     # fmm.flatiron
     "FlatironFMMVolumeSolver": (
@@ -164,12 +212,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 __all__ = [
     "LIST4_UPSAMPLING",
+    "VALID_FMM_TRAVERSAL_MODES",
+    "VALID_NATIVE_TRAVERSAL_MODES",
     "BasePDEConformingEngine",
     "BoxIndexArray",
     "ExpansionWranglerInterface",
     "FMMArray",
     "FMMLibBatchedStagesMixin",
     "FMMLibPDEConformingEngine",
+    "FMMTraversalMode",
     "FPNDExpansionWrangler",
     "FPNDFMMLibExpansionWrangler",
     "FPNDFMMLibTreeIndependentDataForWrangler",
@@ -180,6 +231,12 @@ __all__ = [
     "FusedPointQuadList1Correction",
     "List4UpsampledSources",
     "List4UpsamplingMixin",
+    "NativeFMMMemoryReport",
+    "NativeFMMPlan",
+    "NativeSepSmallerLevelInfo",
+    "NativeTranslationClassesInfo",
+    "NativeTraversalAdapter",
+    "NativeTraversalMode",
     "NearFieldPayloadCacheMixin",
     "PDEConformingBoxcodeEngine",
     "PDEConformingConfig",
@@ -190,7 +247,10 @@ __all__ = [
     "apply_geometry_groups",
     "build_geometry_groups",
     "build_list4_upsampled_sources",
+    "build_native_fmm_plan",
+    "build_native_traversal",
     "default_list4_upsampling",
+    "drive_native_fmm",
     "drive_volume_fmm",
     "inverse_id_map",
     "level_to_rscale",
@@ -205,6 +265,7 @@ __all__ = [
     "normalize_list4_upsampling",
     "normalize_pde_conforming_config",
     "select_chebyshev_mode_indices",
+    "validate_traversal_mode",
 ]
 
 
