@@ -877,13 +877,16 @@ def evaluate_case_compact_arithmetic_entries(
     q_order: int,
     dim: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized compact arithmetic ORBIT mapping for all ``(n_q, n_q)`` pairs of *case_id*.
+    """Vectorized compact arithmetic ORBIT mapping for the pairs of *case_id*.
 
-    Returns ``(entry_ids, entry_signs)`` of shape ``(n_q, n_q)`` with dtypes
-    ``int64`` and ``int8``, matching ``_evaluate_compact_arithmetic_orbit_entry``
-    element-for-element.
+    *s_raw* holds the source-mode digits as ``(n_s, 1, dim)`` and *t_raw* the
+    target-point digits as ``(1, n_t, dim)``: every mode and point gives the
+    whole ``(n_q, n_q)`` block, and a slice of the source modes gives a
+    window of its rows.  Returns ``(entry_ids, entry_signs)`` of shape
+    ``(n_s, n_t)`` with dtypes ``int64`` and ``int8``, matching
+    ``_evaluate_compact_arithmetic_orbit_entry`` element-for-element.
     """
-    n_q = int(s_raw.shape[0])
+    shape = (int(s_raw.shape[0]), int(t_raw.shape[1]))
     perm = case_axis_perm[case_id]
     sgn = case_axis_sign[case_id]
     grp = case_axis_group[case_id]
@@ -891,12 +894,12 @@ def evaluate_case_compact_arithmetic_entries(
     folded_pair_count = (pair_count + 1) // 2
 
     pair_codes: list[np.ndarray] = []
-    entry_sign = np.ones((n_q, n_q), dtype=np.int8)
+    entry_sign = np.ones(shape, dtype=np.int8)
     for out_ax in range(dim):
         in_ax = int(perm[out_ax])
         ax_sgn = int(sgn[out_ax])
-        sa = np.broadcast_to(s_raw[:, :, in_ax], (n_q, n_q))
-        ta = np.broadcast_to(t_raw[:, :, in_ax], (n_q, n_q))
+        sa = np.broadcast_to(s_raw[:, :, in_ax], shape)
+        ta = np.broadcast_to(t_raw[:, :, in_ax], shape)
 
         if ax_sgn < 0:
             sa = (q_order - 1) - sa
@@ -924,7 +927,7 @@ def evaluate_case_compact_arithmetic_entries(
 
         pair_codes.append((sa * q_order + ta).astype(np.int64))
 
-    compact_rank = np.zeros((n_q, n_q), dtype=np.int64)
+    compact_rank = np.zeros(shape, dtype=np.int64)
     for g_id in range(int(np.max(grp)) + 1):
         g_axes = [ax for ax in range(dim) if int(grp[ax]) == g_id]
         if not g_axes:
@@ -981,11 +984,127 @@ _ARITHMETIC_RECONSTRUCTION_KINDS = {
 }
 
 
+#: Table entries a List 1 payload visits at once while it lays out, packs and
+#: unpacks a symmetry-reduced table: a window of whole source-mode rows of
+#: one case (at least one row).
+ORBIT_BLOCK_WINDOW_ENTRIES = 1 << 20
+
+
+def _window_rows(n_q: int, window: int) -> int:
+    """Source-mode rows per window of at most *window* entries (at least one)."""
+    return max(1, int(window) // max(1, int(n_q)))
+
+
+def _distinct_count(ids: np.ndarray, *, chunk: int = ORBIT_BLOCK_WINDOW_ENTRIES) -> int:
+    """``len(np.unique(ids))``, holding at most one sorted copy of *ids*.
+
+    Strictly ascending ids are counted without a copy; otherwise one sorted
+    copy is compared with itself shifted by one, *chunk* entries at a time.
+    """
+    ids = np.asarray(ids).ravel()
+    n = int(ids.size)
+    if n <= 1:
+        return n
+    step = max(1, int(chunk))
+    bounds = [(start, min(n, start + step)) for start in range(1, n, step)]
+    if all(np.all(ids[a:b] > ids[a - 1:b - 1]) for a, b in bounds):
+        return n
+    ordered = np.sort(ids)
+    return 1 + sum(
+        int(np.count_nonzero(ordered[a:b] != ordered[a - 1:b - 1]))
+        for a, b in bounds
+    )
+
+
+def _representative_reader(table, table_entry_ids, table_entry_scales):
+    """``read(case_id, s0, s1) -> (rep, sign)`` over source rows ``s0:s1`` of a case.
+
+    The representative and sign of every entry ``(case_id, s, t)`` with
+    ``s0 <= s < s1``, flattened row-major: by the closed-form fold of the
+    table's orbit structure when it has one, otherwise from the generic
+    canonicalization's maps, or from caller-given per-entry arrays (the
+    position of each entry's representative among the generic
+    representatives, and its scale).
+    """
+    n_pairs = int(table.n_pairs)
+    n_q = int(table.n_q_points)
+    if table_entry_ids is not None:
+        representative_entry_ids = np.asarray(
+            table._get_orbit_canonical_info()["entry_ids"], dtype=np.int64
+        )
+        positions = np.asarray(table_entry_ids, dtype=np.int32)
+        expected_scales = np.real(np.asarray(table_entry_scales)).astype(np.int8)
+
+        def read_given(case_id: int, s0: int, s1: int):
+            lo = case_id * n_pairs + s0 * n_q
+            hi = case_id * n_pairs + s1 * n_q
+            return representative_entry_ids[positions[lo:hi]], expected_scales[lo:hi]
+
+        return read_given
+
+    structure = (
+        table._get_orbit_structure() if hasattr(table, "_get_orbit_structure") else None
+    )
+    if structure is not None:
+        def read_folded(case_id: int, s0: int, s1: int):
+            return _fold_case_rows(structure, case_id, s0, s1)
+
+        return read_folded
+
+    orbit_info = table._get_orbit_canonical_info()
+    canonical_entry_ids = np.asarray(orbit_info["canonical_entry_ids"], dtype=np.int64)
+    canonical_signs = np.real(np.asarray(orbit_info["canonical_scales"])).astype(np.int8)
+
+    def read_generic(case_id: int, s0: int, s1: int):
+        lo = case_id * n_pairs + s0 * n_q
+        hi = case_id * n_pairs + s1 * n_q
+        return canonical_entry_ids[lo:hi], canonical_signs[lo:hi]
+
+    return read_generic
+
+
+def _odd_stabilizer_mask(case_id, source_ids, target_ids, reconstruction_maps):
+    """Whether an odd-character transform fixes each entry ``(case_id, s, t)``."""
+    tcm = np.asarray(reconstruction_maps["transform_case_map"])
+    tqm = np.asarray(reconstruction_maps["transform_qpoint_map"])
+    ts = np.asarray(reconstruction_maps["transform_signs"])
+    candidates = np.flatnonzero((ts < 0) & (tcm[:, int(case_id)] == int(case_id)))
+    if candidates.size == 0:
+        return np.zeros(len(source_ids), dtype=bool)
+    qmaps = tqm[candidates]
+    return np.any(
+        (qmaps[:, source_ids] == source_ids[None, :])
+        & (qmaps[:, target_ids] == target_ids[None, :]),
+        axis=0,
+    )
+
+
 def _build_arithmetic_orbit_reconstruction(
     table,
-    table_entry_ids,
-    table_entry_scales,
+    table_entry_ids=None,
+    table_entry_scales=None,
+    *,
+    window: int = ORBIT_BLOCK_WINDOW_ENTRIES,
 ):
+    """The compact arithmetic layout of a symmetry-reduced *table*, or ``None``.
+
+    Row ``r`` of the layout stores, with its sign, the representative of the
+    first entry (smallest case, then smallest pair) whose compact arithmetic
+    address is ``r``; every other entry with that address must have the same
+    representative, and the same sign unless an odd-character transform fixes
+    it.  The entries are visited a window of source rows of one case at a
+    time, cases and windows ascending, and their representatives and signs
+    come from the table's closed-form orbit structure, so no array over the
+    whole table is formed; the generic canonicalization serves a table
+    without one.  *table_entry_ids* and *table_entry_scales*, when given, are
+    per-entry arrays (positions among the generic representatives, and
+    scales) read instead.
+
+    :returns: ``None`` when the table's symmetry has no compact arithmetic
+        form; otherwise the layout and its per-case descriptors.
+    :raises RuntimeError: if the layout is inconsistent with the
+        representatives or their signs.
+    """
     if not hasattr(table, "_get_orbit_reconstruction_maps"):
         return None
     if not bool(getattr(table, "table_data_is_symmetry_reduced", False)):
@@ -1021,73 +1140,66 @@ def _build_arithmetic_orbit_reconstruction(
     layout_entry_ids = np.full(n_compact_entries, -1, dtype=np.int64)
     layout_entry_scales = np.ones(n_compact_entries, dtype=np.int8)
     sign_convention_conflict_count = 0
-    representative_entry_ids = np.asarray(
-        table._get_orbit_canonical_info()["entry_ids"], dtype=np.int64
-    )
-    table_entry_ids = np.asarray(table_entry_ids, dtype=np.int32)
-    expected_scales = np.real(np.asarray(table_entry_scales)).astype(np.int8)
+    read = _representative_reader(table, table_entry_ids, table_entry_scales)
+    if table_entry_ids is None and hasattr(table, "_get_invariant_entry_ids"):
+        representative_entry_count = len(table._get_invariant_entry_ids())
+    else:
+        representative_entry_count = len(table._get_orbit_canonical_info()["entry_ids"])
 
     q_order = int(table.quad_order)
     dim = int(table.dim)
     n_q = int(table.n_q_points)
-    n_pairs = int(table.n_pairs)
     axes_raw = decode_mode_axes_all(n_q, q_order, dim)
-    s_raw = axes_raw[:, None, :]
     t_raw = axes_raw[None, :, :]
+    rows_per_window = _window_rows(n_q, window)
 
     for case_id in range(int(table.n_cases)):
-        rows_2d, signs_2d = evaluate_case_compact_arithmetic_entries(
-            case_id,
-            s_raw=s_raw,
-            t_raw=t_raw,
-            case_orbit_ranks=case_orbit_ranks,
-            case_value_offsets=case_value_offsets,
-            case_axis_perm=case_axis_perm,
-            case_axis_sign=case_axis_sign,
-            case_axis_group=case_axis_group,
-            axis_sign_power=axis_sign_power,
-            axis_direction_signs=axis_direction_signs,
-            direction_sign_axis=int(direction_sign_axis),
-            q_order=q_order,
-            dim=dim,
-        )
-        rows = rows_2d.ravel()
-        signs = signs_2d.ravel()
+        for s0 in range(0, n_q, rows_per_window):
+            s1 = min(n_q, s0 + rows_per_window)
+            rows_2d, signs_2d = evaluate_case_compact_arithmetic_entries(
+                case_id,
+                s_raw=axes_raw[s0:s1, None, :],
+                t_raw=t_raw,
+                case_orbit_ranks=case_orbit_ranks,
+                case_value_offsets=case_value_offsets,
+                case_axis_perm=case_axis_perm,
+                case_axis_sign=case_axis_sign,
+                case_axis_group=case_axis_group,
+                axis_sign_power=axis_sign_power,
+                axis_direction_signs=axis_direction_signs,
+                direction_sign_axis=int(direction_sign_axis),
+                q_order=q_order,
+                dim=dim,
+            )
+            rows = rows_2d.ravel()
+            rep_ids, rep_signs = read(case_id, s0, s1)
+            lscales = (rep_signs * signs_2d.ravel()).astype(np.int8, copy=False)
 
-        base_full = case_id * n_pairs
-        rep_ids = representative_entry_ids[
-            table_entry_ids[base_full : base_full + n_pairs]
-        ]
-        lscales = (
-            expected_scales[base_full : base_full + n_pairs] * signs
-        ).astype(np.int8, copy=False)
+            # A row takes its first writer: the smallest case, then the
+            # smallest pair.  Cases and windows go in ascending order, so a
+            # row first met in this window takes this window's smallest pair.
+            if np.any(layout_entry_ids[rows] < 0):
+                uniq_rows, first_idx = np.unique(rows, return_index=True)
+                new_mask = layout_entry_ids[uniq_rows] < 0
+                new_rows = uniq_rows[new_mask]
+                new_first = first_idx[new_mask]
+                layout_entry_ids[new_rows] = rep_ids[new_first]
+                layout_entry_scales[new_rows] = lscales[new_first]
 
-        # Populate unseen compact rows using the smallest pair_id (first writer)
-        uniq_rows, first_idx = np.unique(rows, return_index=True)
-        new_mask = layout_entry_ids[uniq_rows] < 0
-        if np.any(new_mask):
-            new_rows = uniq_rows[new_mask]
-            new_first = first_idx[new_mask]
-            layout_entry_ids[new_rows] = rep_ids[new_first]
-            layout_entry_scales[new_rows] = lscales[new_first]
+            if np.any(layout_entry_ids[rows] != rep_ids):
+                raise RuntimeError("arithmetic ORBIT row layout is inconsistent")
 
-        if np.any(layout_entry_ids[rows] != rep_ids):
-            raise RuntimeError("arithmetic ORBIT row layout is inconsistent")
-
-        mismatch_pids = np.flatnonzero(layout_entry_scales[rows] != lscales)
-        if mismatch_pids.size > 0:
-            for pid in mismatch_pids.tolist():
-                source_mode_id = pid // n_q
-                target_point_id = pid % n_q
-                if _entry_has_odd_reconstruction_stabilizer(
-                    case_id,
-                    source_mode_id,
-                    target_point_id,
-                    reconstruction_maps,
-                ):
-                    sign_convention_conflict_count += 1
-                    continue
-                raise RuntimeError("arithmetic ORBIT row sign layout is inconsistent")
+            mismatch = np.flatnonzero(layout_entry_scales[rows] != lscales)
+            if mismatch.size > 0:
+                pair_ids = mismatch + s0 * n_q
+                odd = _odd_stabilizer_mask(
+                    case_id, pair_ids // n_q, pair_ids % n_q, reconstruction_maps
+                )
+                if not np.all(odd):
+                    raise RuntimeError(
+                        "arithmetic ORBIT row sign layout is inconsistent"
+                    )
+                sign_convention_conflict_count += int(mismatch.size)
 
     metadata_arrays = (
         case_orbit_ranks,
@@ -1104,8 +1216,13 @@ def _build_arithmetic_orbit_reconstruction(
         if np.any(axis_sign_power) or direction_sign_axis >= 0
         else "scalar-arithmetic-orbit"
     )
-    used_layout_entry_ids = layout_entry_ids[layout_entry_ids >= 0]
-    distinct_layout_entry_count = len(np.unique(used_layout_entry_ids))
+    unused_layout_entry_count = int(np.count_nonzero(layout_entry_ids < 0))
+    used_layout_entry_ids = (
+        layout_entry_ids[layout_entry_ids >= 0]
+        if unused_layout_entry_count
+        else layout_entry_ids
+    )
+    distinct_layout_entry_count = _distinct_count(used_layout_entry_ids)
 
     return {
         "kind": kind,
@@ -1125,12 +1242,12 @@ def _build_arithmetic_orbit_reconstruction(
             len(unique_canonical_case_ids) * table.n_pairs
         ),
         "compact_value_entry_count": int(n_compact_entries),
-        "representative_entry_count": len(representative_entry_ids),
+        "representative_entry_count": int(representative_entry_count),
         "distinct_layout_entry_count": distinct_layout_entry_count,
         "duplicate_layout_entry_count": int(
             len(used_layout_entry_ids) - distinct_layout_entry_count
         ),
-        "unused_layout_entry_count": int(np.count_nonzero(layout_entry_ids < 0)),
+        "unused_layout_entry_count": unused_layout_entry_count,
         "sign_convention_conflict_count": int(sign_convention_conflict_count),
     }
 
@@ -1139,20 +1256,31 @@ _build_scalar_arithmetic_orbit_reconstruction = _build_arithmetic_orbit_reconstr
 
 
 def _build_fast_scalar_arithmetic_orbit_reconstruction(table):
-    if not hasattr(table, "_get_scalar_arithmetic_invariant_entry_info"):
-        return None
+    """The compact layout of a scalar-symmetric reduced *table*, or ``None``.
+
+    The layout is the table's own compact representative ids with unit
+    signs; only the ids and the per-case descriptors are read, not the
+    per-entry index arrays that come with them elsewhere.
+    """
     if not bool(getattr(table, "table_data_is_symmetry_reduced", False)):
         return None
-
-    invariant_info = table._get_scalar_arithmetic_invariant_entry_info()
-    if invariant_info is None:
+    if hasattr(table, "_get_scalar_arithmetic_entry_ids"):
+        scalar = table._get_scalar_arithmetic_entry_ids()
+        if scalar is None:
+            return None
+        entry_ids, metadata = scalar
+    elif hasattr(table, "_get_scalar_arithmetic_invariant_entry_info"):
+        invariant_info = table._get_scalar_arithmetic_invariant_entry_info()
+        if invariant_info is None:
+            return None
+        metadata = invariant_info.get("arithmetic_metadata")
+        if metadata is None:
+            return None
+        entry_ids = invariant_info["entry_ids"]
+    else:
         return None
 
-    metadata = invariant_info.get("arithmetic_metadata")
-    if metadata is None:
-        return None
-
-    layout_entry_ids = np.asarray(invariant_info["entry_ids"], dtype=np.int64)
+    layout_entry_ids = np.asarray(entry_ids, dtype=np.int64)
     layout_entry_scales = np.ones(len(layout_entry_ids), dtype=np.int8)
     axis_direction_signs = np.asarray(
         metadata["axis_direction_signs"], dtype=np.int8
@@ -1171,7 +1299,7 @@ def _build_fast_scalar_arithmetic_orbit_reconstruction(table):
         metadata_arrays += (axis_direction_signs,)
 
     n_case_orbits = int(metadata_arrays[5].size - 1)
-    distinct_layout_entry_count = len(np.unique(layout_entry_ids))
+    distinct_layout_entry_count = _distinct_count(layout_entry_ids)
     return {
         "kind": "scalar-arithmetic-orbit",
         "case_orbit_ranks": metadata_arrays[0],
@@ -1660,6 +1788,88 @@ def canonicalize_entries(
     return rep.reshape(shape), sign.reshape(shape)
 
 
+def _fold_case_rows(
+    structure: OrbitStructure, case_id: int, s0: int, s1: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The fold of every entry ``(case_id, s, t)`` with ``s0 <= s < s1``.
+
+    Equal to :func:`canonicalize_entries` at those entries, flattened
+    row-major.  With the product engine and one case, the flip of each
+    output axis depends only on the source and target digits of its input
+    axis, so it is read from a ``q x q`` table per axis, and the digits of
+    the rows and of the targets are decoded once instead of per entry.
+    """
+    n_q = int(structure.n_q_points)
+    n_pairs = np.int64(structure.n_pairs)
+    cid = int(case_id)
+    if structure.engine != "product":
+        ids = np.arange(
+            cid * n_pairs + s0 * n_q, cid * n_pairs + s1 * n_q, dtype=np.int64
+        )
+        return canonicalize_entries(structure, ids, chunk=ids.size)
+
+    q = int(structure.q_order)
+    dim = int(structure.dim)
+    weights = _digit_weights(structure)
+    digits = (np.arange(n_q, dtype=np.int64)[:, None] // weights[None, :]) % q
+    s_dig = digits[s0:s1]
+
+    d = np.arange(q, dtype=np.int64)
+    s_tab, t_tab = d[:, None], d[None, :]
+    s_fl, t_fl = q - 1 - s_tab, q - 1 - t_tab
+    # (q - 1 - s, q - 1 - t) < (s, t), lexicographically.
+    flip_smaller = (s_fl < s_tab) | ((s_fl == s_tab) & (t_fl < t_tab))
+    # (s, t) < (q - 1 - s, q - 1 - t), lexicographically.
+    less = (s_tab < s_fl) | ((s_tab == s_fl) & (t_tab < t_fl))
+
+    codes = []
+    for i in range(dim):
+        j = int(structure.case_source_axis[cid, i])
+        orient = int(structure.case_orientation[cid, i])
+        if orient < 0:
+            flip = np.ones((q, q), dtype=bool)
+        elif orient == 0:
+            flip = flip_smaller
+        else:
+            flip = np.zeros((q, q), dtype=bool)
+        code_tab = np.where(flip, s_fl * q + t_fl, s_tab * q + t_tab).astype(np.int32)
+        codes.append(code_tab[s_dig[:, j]][:, digits[:, j]])
+
+    grp = structure.case_group[cid]
+    network = ((0, 1),) if dim == 2 else ((0, 1), (1, 2), (0, 1), (0, 2))
+    for i, j in network:
+        if grp[i] == grp[j]:
+            codes[i], codes[j] = (
+                np.minimum(codes[i], codes[j]),
+                np.maximum(codes[i], codes[j]),
+            )
+
+    all_codes = np.arange(q * q, dtype=np.int64)
+    rep = np.full(
+        (s1 - s0, n_q), np.int64(structure.case_min[cid]) * n_pairs, dtype=np.int64
+    )
+    for i in range(dim):
+        w = weights[i]
+        rep += ((all_codes // q) * w * n_q + (all_codes % q) * w)[codes[i]]
+
+    sign = np.ones((s1 - s0, n_q), dtype=np.int8)
+    for ax in range(dim):
+        tau = int(structure.case_axis_tau[cid, ax])
+        if tau == 1:
+            continue
+        factor = np.where(less, 1, -1) if tau == 0 else np.full((q, q), tau)
+        sign = (sign * factor.astype(np.int8)[s_dig[:, ax]][:, digits[:, ax]]).astype(
+            np.int8
+        )
+    own = (
+        np.int64(cid) * n_pairs
+        + np.arange(s0, s1, dtype=np.int64)[:, None] * n_q
+        + np.arange(n_q, dtype=np.int64)[None, :]
+    )
+    sign[rep == own] = 1
+    return rep.ravel(), sign.ravel()
+
+
 def _multisets(alphabet: int, size: int) -> np.ndarray:
     """All sorted ``size``-tuples over ``range(alphabet)``, in lexicographic order."""
     if size == 0:
@@ -1882,6 +2092,78 @@ def unfold_reduced_entries(
 
 
 # }}} Signed arithmetic orbits
+
+
+# {{{ reading reduced values by full-table entry
+
+
+@dataclass(frozen=True)
+class ReducedEntryMap:
+    """Where a symmetry-reduced table keeps the value of any full-table entry.
+
+    The value of entry ``e`` is ``sign(e)`` times the stored value at
+    position ``pos(e)`` among :attr:`stored_ids`, with ``rep(e)`` and
+    ``sign(e)`` the closed-form fold of :attr:`structure`
+    (:func:`canonicalize_entries`) and ``pos(e)`` the place of ``rep(e)``
+    in the ascending stored ids.  It replaces the per-entry arrays a
+    List 1 payload would otherwise form over every entry (a position and a
+    scale for each of ``n_cases * n_pairs`` entries): entries are mapped
+    only as they are read, a window at a time.  Build one with
+    :func:`reduced_entry_map`.
+    """
+
+    #: The table's orbit structure.
+    structure: OrbitStructure
+    #: Full-table ids of the stored representatives, ascending.
+    stored_ids: np.ndarray
+
+    @property
+    def n_full_entries(self) -> int:
+        """Entries of the full table, ``n_cases * n_pairs``."""
+        return int(self.structure.n_cases) * int(self.structure.n_pairs)
+
+    def positions_and_signs(
+        self, entry_ids: np.ndarray, *, chunk: int = ORBIT_CHUNK_ENTRIES
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Stored positions and signs of *entry_ids*.
+
+        :returns: ``(pos, sign)``, ``int64`` and ``int8`` arrays of the shape
+            of *entry_ids*, so that the value of ``entry_ids[i]`` is
+            ``sign[i] * values[pos[i]]``.
+        :raises RuntimeError: if a representative is not stored.
+        """
+        rep, sign = canonicalize_entries(self.structure, entry_ids, chunk=chunk)
+        pos = np.searchsorted(self.stored_ids, rep)
+        if np.any(pos >= self.stored_ids.size) or not np.array_equal(
+            self.stored_ids[np.minimum(pos, self.stored_ids.size - 1)], rep
+        ):
+            raise RuntimeError("orbit canonical IDs are not present in representatives")
+        return pos, sign
+
+
+def reduced_entry_map(table: Any) -> ReducedEntryMap | None:
+    """The :class:`ReducedEntryMap` of a symmetry-reduced *table*, or ``None``.
+
+    ``None`` when the table does not store orbit representatives or its
+    symmetry has no orbit structure (a transform set that is not closed, a
+    table that is not 2D or 3D); the generic canonicalization serves those.
+    The stored ids are the representatives of the structure, the ids the
+    table stores (:func:`enumerate_orbit_representatives`), ascending.
+    """
+    if not bool(getattr(table, "table_data_is_symmetry_reduced", False)):
+        return None
+    if not hasattr(table, "_get_orbit_structure"):
+        return None
+    structure = table._get_orbit_structure()
+    if structure is None:
+        return None
+    stored = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
+    if stored.size > 1 and not np.all(stored[:-1] < stored[1:]):
+        stored = np.sort(stored)
+    return ReducedEntryMap(structure=structure, stored_ids=stored)
+
+
+# }}}
 
 
 # vim: filetype=pyopencl:foldmethod=marker

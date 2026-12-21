@@ -132,14 +132,77 @@ multiplies a complex value by the sign as a complex number, which can give a
 zero part the other sign than a real multiplication, so complex tables use
 the host copy, which is the reference.
 
+## List 1 from the reduced table
+
+The List 1 evaluator multiplies by one dense $q^d \times q^d$ block per
+canonical case and level; every other case reaches its block through a
+permutation of source and target modes and a sign (see the kernels below).
+So all it needs from a symmetry-reduced table is, for each entry of the
+canonical cases, where its value is stored and with which sign. Before, the
+payload preparation read both from arrays over all $n_{\rm cases} q^{2d}$
+entries (a 4-byte position and a scale per entry, and the generic
+canonicalization's maps behind them); now, for every table with an orbit
+structure ({class}`~volumential.tables.orbits.ReducedEntryMap`,
+{func}`~volumential.tables.orbits.reduced_entry_map`), it reads them through
+the closed-form fold, a window of whole source rows of one case at a time
+({data}`~volumential.tables.orbits.ORBIT_BLOCK_WINDOW_ENTRIES` entries), so
+it holds no array over the whole table.
+
+Within one case and a window of source rows, the product engine's fold
+needs no per-entry division: each output axis's oriented code depends only
+on the source and target digit of its input axis, so it is read from a
+$q \times q$ table per axis, indexed by the digits of the window's rows and
+of all targets, decoded once; the codes are then sorted within their groups
+and the representative and the sign assembled as above.
+
+**The compact arithmetic layout.** For the scalar group, axis derivatives
+and their chains, and directional derivatives, the evaluator stores one value per compact
+arithmetic address (the rank computed from the per-case descriptors), and
+the stored value of an address is the representative of
+its first entry, the smallest case and then the smallest pair. Visiting the
+cases in ascending order and each case's rows in ascending windows, a row
+first met in a window takes its smallest pair in that window, which is the
+same first writer. Every other entry with that address must have the same
+representative, and the same sign unless a transform of odd character fixes
+the entry (its value is then zero, and the first writer's sign is kept);
+both are checked at every entry, as before, now against the closed-form fold
+instead of the per-entry arrays.
+
+**The dense composition.** A table whose group has no compact arithmetic
+form (the Stokes velocity and stress components) keeps the online symmetry maps over source
+modes, $O(q^{2d})$ entries: each source mode is moved by the transform those
+maps choose, the entry it lands on is folded in closed form to its stored
+position and sign, and the sign is cast to the table's dtype and multiplied
+by the transform's sign, the same two multiplications in the same order as
+before, so the blocks are bitwise equal, signed zeros of complex values
+included.
+
+The blocks themselves stay dense: they are the operator the kernels
+multiply by, $8 L O q^{2d}$ bytes for $O$ canonical cases and $L$ levels in
+double precision ($O / n_{\rm cases}$ of a full table: 16 of 139 cases for a
+3D gradient, 10 for the 3D potential), held on the host and on the device.
+The CPU layout uploads them window by window into the transposed device
+buffer instead of forming a transposed host copy first. Full (unreduced)
+tables, tables without an orbit structure, and callers that pass per-entry
+arrays keep the generic path, unchanged.
+
+The payload's arrays, its blocks, every single-orbit block (the input of the
+PDE-conforming compression) and the List 1 apply outputs are bitwise equal
+to those of the release before for every kind of group, value dtype and
+evaluation dtype: `test/test_list1_reduced_payload.py` compares them with a
+verbatim copy of the previous code. What changes is the memory and time of
+preparing them (see {ref}`identity-attained-order-end-to-end`).
+
 ## What makes it safe
 
 The arithmetic path is a closed-form claim about a group action, so it is
 checked against the oracle rather than trusted. Payload preparation validates
-the generated representative ids and the generated signs against
-`table_entry_ids` and `table_entry_scales` — the dense construction-time
-metadata — before the generated descriptor is used. A disagreement is a build
-failure, not a silent fall back to dense.
+the generated compact layout and its signs at every entry of the table
+against the representative and sign of that entry, read from the closed-form
+fold for a table with an orbit structure, or from the dense
+construction-time metadata (`table_entry_ids`, `table_entry_scales`)
+otherwise, before the generated descriptor is used. A disagreement is a
+build failure, not a silent fall back to dense.
 
 Derivative kernels are the case where signs matter: the orbit metadata is
 sign-aware, and the runtime lookup applies a per-entry sign factor when

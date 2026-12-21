@@ -482,17 +482,21 @@ in {doc}`../benchmarks/identity-attained-order`.
 What binds next is not the build. The full table, $139 q^6$ values, is 8.4
 GB at order 14 in double precision, against 0.5 GB for the stored ones, so
 anything that forms it (a call of
-{meth}`~volumential.tables.table.NearFieldInteractionTable.reconstruct_full_table_from_symmetry`,
-or the List 1 evaluator, which still indexes the stored values through a
-map over all entries, 12 bytes per entry for a derivative table) needs that
-much more; applying List 1 from the stored values directly is left to a
-later change. The cache also binds: it stores a whole table as one payload
-of 16 bytes per stored entry (its ids and values), 0.42 GB for a gradient
-table at order 12 and 0.67 GB at 13, but 1.05 GB at order 14, above
-SQLite's default limit of $10^9$ bytes on a value, so
-{func}`~volumential.tables.identity.layout.register_identity_table` of a
-whole gradient table at order 14 fails with SQLite's "string or blob too
-big"; the table built in memory is unaffected.
+{meth}`~volumential.tables.table.NearFieldInteractionTable.reconstruct_full_table_from_symmetry`)
+needs that much more. The List 1 evaluator does not: it reads the stored
+values through the closed-form fold a window of rows at a time, and forms
+only the dense blocks it multiplies by, one per canonical case and level
+(0.96 GB per level for a gradient table at order 14, held on the host and on the
+device; see {doc}`orbit-canonicalization`). The cache stores a payload
+above 256 MiB in chunks, so a whole gradient table at order 14, whose
+payload of 16 bytes per stored entry (1.05 GB) is above SQLite's default
+limit of $10^9$ bytes on a value, registers and loads. End to end, register,
+load and List 1 of a whole gradient table at order 14 each fit within 4.3 GiB;
+what binds next there is the PDE-conforming leaf engine's parity check,
+which refuses two of the three gradient tables at order 14, and the time
+of the payload preparation (about 90 to 106 s at order 14 on a Haswell-class
+host with 4 threads), which checks every entry of the table
+({ref}`identity-attained-order-end-to-end`).
 
 ## How the package is organised
 

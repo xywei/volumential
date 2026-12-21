@@ -242,20 +242,20 @@ def _merged_scalar_enumeration(table, metadata):
 
 
 @pytest.mark.parametrize(("dim", "q", "kind"),
-                         _cases(((2, range(1, 7)), (3, (2,)))))
+                         _cases(((2, range(1, 4)), (3, (2,)))))
 def test_representatives_and_fold_match_the_generic_maps(dim, q, kind):
     _assert_matches_generic(_table(dim, q, kind))
 
 
 @FULL
 @pytest.mark.parametrize(("dim", "q", "kind"),
-                         _cases(((2, range(7, 9)), (3, (1, 3, 4, 5, 6)))))
+                         _cases(((2, range(4, 9)), (3, (1, 3, 4, 5, 6)))))
 def test_representatives_and_fold_match_the_generic_maps_to_order_six(dim, q, kind):
-    # with orders 1 to 6 of the default tier in 2D and 2 in 3D, every kind
+    # with orders 1 to 3 of the default tier in 2D and 2 in 3D, every kind
     # is checked exhaustively at orders 1 to 6 in both dimensions
     table = _table(dim, q, kind)
-    _assert_matches_generic(table, engines=("native",) if q > 5 else
-                            ("native", "coset"))
+    _assert_matches_generic(table, engines=("native",) if q > 6 - (dim == 3)
+                            else ("native", "coset"))
     from volumential.tables import table as table_module
 
     table_module._ORBIT_CANONICAL_CACHE.pop(table._orbit_cache_key(), None)
@@ -350,7 +350,8 @@ def _generic_read(table, entry_ids):
     return scales * table.get_entry_data_for_full_indices(canonical)
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("dtype", [np.float64,
+                                   pytest.param(np.complex128, marks=FULL)])
 @pytest.mark.parametrize(("dim", "q", "kind"), [
     (2, 3, "target-dy"), (2, 3, "tensor-01"), (2, 3, "directional-unequal"),
     (3, 2, "target-dx"), (3, 2, "tensor-stress-012"),
@@ -640,13 +641,6 @@ def _assert_device_matches_host(queue, dim, q, kind):
             host = unfold_reduced_entries(st, reps, values)
             device = unfold_on_queue(queue, st, reps, values, block_entries=997)
             assert device.tobytes() == host.tobytes()
-
-
-@pytest.mark.parametrize(("dim", "q", "kind"), [
-    (2, 3, "target-dx-source-dy"), (3, 2, "tensor-stress-012"),
-])
-def test_device_fold_and_unfold_equal_the_host_copies(fp64_queue, dim, q, kind):
-    _assert_device_matches_host(fp64_queue, dim, q, kind)
 
 
 @FULL

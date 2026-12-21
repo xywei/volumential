@@ -103,6 +103,13 @@ class NearFieldPayloadCacheMixin:
             reconstruction_info,
         ) = _prepare_table_data_and_entry_map(near_field_tables)
 
+        # The packed values carry the layout; unpacking reads only the
+        # per-case descriptors, so the layout arrays are not kept.
+        reconstruction_info = {
+            key: value
+            for key, value in reconstruction_info.items()
+            if key not in ("layout_entry_ids", "layout_entry_scales")
+        }
         reconstruction_kind = reconstruction_info["kind"]
         dense_id_bytes = int(table_entry_ids.nbytes)
         dense_scale_bytes = int(

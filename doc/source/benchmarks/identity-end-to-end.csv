@@ -1,0 +1,15 @@
+kernel,q_order,payload_bytes,chunks,register_s_before,register_s_after,register_peak_mib_before,register_peak_mib_after,register_status_before,register_status_after,load_s_before,load_s_after,load_peak_mib_before,load_peak_mib_after,load_status_before,load_status_after,list1_s_before,list1_s_after,list1_peak_mib_before,list1_peak_mib_after,list1_status_before,list1_status_after,default_s_before,default_s_after,default_peak_mib_before,default_peak_mib_after,default_status_before,default_status_after,outputs_equal
+Laplace-Dx,8,36751909,0,1.3,0.85,375,375,ok,ok,0.25,0.24,286,272,ok,ok,6.8,4.2,1660,559,ok,ok,20.4,6.6,1904,621,ok,ok,List 1 alone: bitwise; default: bitwise
+Laplace-Dx,9,74534413,0,2.08,1.56,555,556,ok,ok,0.46,0.42,395,363,ok,ok,16.56,7.51,2871,686,ok,ok,19.94,10.56,2880,740,ok,ok,List 1 alone: bitwise; default: bitwise
+Laplace-Dx,10,139723077,0,3.54,2.96,872,872,ok,ok,0.81,0.75,581,523,ok,ok,27.87,13.76,5056,935,ok,ok,34.07,17.66,5059,1106,ok,ok,List 1 alone: bitwise; default: bitwise
+Laplace-Dx,11,247687453,0,6.61,5.41,1344,1345,ok,ok,1.43,1.31,890,788,ok,ok,,26.74,,1542,stopped at the 8 GiB limit,ok,,33.49,,1318,stopped at the 8 GiB limit,ok,
+Laplace-Dx,12,416512549,2,9.53,8.86,1990,1708,ok,ok,2.35,2.55,1351,1200,ok,ok,,39.49,,1986,not run,ok,,48.18,,1781,stopped at the 8 GiB limit,ok,
+Laplace-Dx,13,673697133,3,17.84,17.13,2974,2201,ok,ok,3.74,4.14,2108,1788,ok,ok,,66.69,,2918,not run,ok,,76.94,,2518,stopped at the 8 GiB limit,ok,
+Laplace-Dx,14,1049273797,4,,31.61,,2920,refused,ok,,6.33,,2684,refused,ok,,96.79,,4308,refused,ok,,,,,refused,refused by the PDE-conforming setup's parity check,
+Laplace-Dy,14,1049273797,4,,20.45,,2919,not run,ok,,6.35,,2684,not run,ok,,104.28,,4306,not run,ok,,,,,not run,refused by the PDE-conforming setup's parity check,
+Laplace-Dz,14,1049273797,4,,20.91,,2919,not run,ok,,6.36,,2683,not run,ok,,113.19,,4305,not run,ok,,127.29,,3616,not run,ok,
+Laplace,12,139814053,0,3.78,2.92,940,941,ok,ok,0.8,0.74,582,523,ok,ok,12.55,6.34,1758,1177,ok,ok,23.29,13.52,1648,1273,ok,ok,List 1 alone: bitwise; default: bitwise
+Laplace,14,351540453,2,8.27,7.32,1913,1754,ok,ok,1.99,2.2,1175,1041,ok,ok,33.12,13.69,3357,2286,ok,ok,47.84,27.79,3230,2260,ok,ok,List 1 alone: bitwise; default: bitwise
+Laplace,16,781861413,3,15.97,15.96,3765,2785,ok,ok,4.29,4.77,2412,2046,ok,ok,78.89,33.09,7052,4617,ok,ok,105.02,60.08,6139,4331,ok,ok,List 1 alone: bitwise; default: bitwise
+Laplace,17,1124867437,5,,22.21,,3608,not run,ok,,6.84,,2864,not run,ok,,43.3,,6414,not run,ok,,86.09,,5985,not run,ok,
+Laplace,18,1583090533,6,,37.18,,4785,not run,ok,,9.65,,3956,not run,ok,,,,,not run,stopped at the 8 GiB limit,,,,,not run,refused by the PDE-conforming setup's parity check,
