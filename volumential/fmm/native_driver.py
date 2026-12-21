@@ -2045,7 +2045,11 @@ def _execute_list1_out_of_core_field(
         or ooc_plan.config.precision_bytes != prec_bytes
     ):
         adapted_ooc_cfg: SubtreeStreamConfig | None = None
-        if native_plan.ooc_config is not None:
+        if (
+            native_plan.ooc_config is not None
+            and native_plan.ooc_plan is not None
+            and native_plan.ooc_plan.dofs_per_box == real_dofs_per_box
+        ):
             adapted_ooc_cfg = replace(
                 native_plan.ooc_config, precision_bytes=prec_bytes
             )
