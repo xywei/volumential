@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any
 
@@ -143,6 +145,112 @@ def _array_layout_cache_token(ary: Any, queue: cl.CommandQueue | None = None) ->
                 ary.dtype.str,
             )
     return ("py", id(ary))
+
+
+class _WeakCacheDict(OrderedDict):
+    """Weak-referenceable :class:`collections.OrderedDict` for ABA-safe caches."""
+
+
+class _WeakCacheSet(set):
+    """Weak-referenceable :class:`set` for ABA-safe validation caches."""
+
+
+def _weak_cache_get(cache: OrderedDict[Any, Any], key: Any) -> tuple[bool, Any]:
+    """Look up *key* in an ABA-safe weak-tracked *cache*.
+
+    Returns ``(True, value)`` when all tracked arrays for *key* are still alive,
+    otherwise evicts any stale entry and returns ``(False, None)``.
+    """
+    entry = cache.get(key)
+    if entry is None:
+        return False, None
+    value, refs = entry
+    if all(r() is not None for r in refs):
+        cache.move_to_end(key)
+        return True, value
+    cache.pop(key, None)
+    return False, None
+
+
+def _weak_cache_put(
+    cache: OrderedDict[Any, Any],
+    key: Any,
+    value: Any,
+    arrays: Sequence[Any],
+    *,
+    maxsize: int | None = None,
+) -> bool:
+    """Store *value* under *key* and auto-evict when any array in *arrays* dies.
+
+    Prevents ``cl_mem`` ``int_ptr`` / Python ``id`` ABA reuse collisions when
+    transient device buffers (e.g. out-of-core chunk CSR arrays) are freed and
+    their addresses are immediately recycled by the allocator. If any array in
+    *arrays* is not weak-referenceable, skips caching and returns ``False``.
+    """
+    if isinstance(cache, _WeakCacheDict):
+        cache_ref = weakref.ref(cache)
+
+        def _evict(_dead: Any, _cref: Any = cache_ref, _k: Any = key) -> None:
+            c = _cref()
+            if c is not None:
+                c.pop(_k, None)
+    else:
+
+        def _evict(_dead: Any, _c: Any = cache, _k: Any = key) -> None:
+            _c.pop(_k, None)
+
+    refs = []
+    for ary in arrays:
+        try:
+            refs.append(weakref.ref(ary, _evict))
+        except TypeError:
+            return False
+    cache[key] = (value, tuple(refs))
+    cache.move_to_end(key)
+    if maxsize is not None:
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+    return True
+
+
+def _discard_from_weak_set(cache_ref: Any, key: Any) -> None:
+    """Discard *key* from a weak-referenced validation set if still alive."""
+    c = cache_ref()
+    if c is not None:
+        c.discard(key)
+
+
+def _weak_set_add(
+    cache: set[Any] | None,
+    key: Any,
+    arrays: Sequence[Any],
+) -> bool:
+    """Add *key* to validation *cache* with automatic eviction on array GC."""
+    if cache is None:
+        return False
+    if isinstance(cache, _WeakCacheSet):
+        cache_ref = weakref.ref(cache)
+        finalizers = []
+        for ary in arrays:
+            try:
+                finalizers.append(
+                    weakref.finalize(ary, _discard_from_weak_set, cache_ref, key)
+                )
+            except TypeError:
+                for fin in finalizers:
+                    fin.detach()
+                return False
+    else:
+        finalizers = []
+        for ary in arrays:
+            try:
+                finalizers.append(weakref.finalize(ary, cache.discard, key))
+            except TypeError:
+                for fin in finalizers:
+                    fin.detach()
+                return False
+    cache.add(key)
+    return True
 
 
 # }}}

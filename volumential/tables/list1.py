@@ -38,7 +38,11 @@ import numpy as np
 import pyopencl as cl
 import pyopencl.array as cla
 from volumential._runtime.device import (
+    _WeakCacheDict,
     _array_layout_cache_token,
+    _weak_cache_get,
+    _weak_cache_put,
+    _weak_set_add,
     choose_gpu_2d_wg,
     collect_events,
     resolve_transform_kind,
@@ -1750,7 +1754,7 @@ def apply_list1_tables(
                     + " are not covered."
                 )
             if val_cache is not None:
-                val_cache.add(min_lev_key)
+                _weak_set_add(val_cache, min_lev_key, (target_boxes,))
 
     symmetry_source_direction = _extract_symmetry_source_direction(
         out_kernel,
@@ -1828,7 +1832,7 @@ def apply_list1_tables(
 
     list1_buf_cache = getattr(wrangler, "_list1_tree_buf_cache", None)
     if list1_buf_cache is None:
-        list1_buf_cache = {}
+        list1_buf_cache = _WeakCacheDict()
         wrangler._list1_tree_buf_cache = list1_buf_cache
 
     local_ids_key = (
@@ -1836,10 +1840,15 @@ def apply_list1_tables(
         _array_layout_cache_token(tree.sorted_target_ids, queue),
         int(table0.n_q_points),
     )
-    particle_local_ids = list1_buf_cache.get(local_ids_key)
-    if particle_local_ids is None:
+    hit_lids, particle_local_ids = _weak_cache_get(list1_buf_cache, local_ids_key)
+    if not hit_lids:
         particle_local_ids = _compute_box_local_ids(queue, tree, table0.n_q_points)
-        list1_buf_cache[local_ids_key] = particle_local_ids
+        _weak_cache_put(
+            list1_buf_cache,
+            local_ids_key,
+            particle_local_ids,
+            (tree.sorted_target_ids,),
+        )
 
     _validate_table_box_particle_layout_cached(
         queue,
@@ -1856,14 +1865,19 @@ def apply_list1_tables(
         _array_layout_cache_token(tree.box_target_counts_nonchild, queue),
         int(aligned_nboxes),
     )
-    counts_nonchild_dev = list1_buf_cache.get(counts_key)
-    if counts_nonchild_dev is None:
+    hit_cnt, counts_nonchild_dev = _weak_cache_get(list1_buf_cache, counts_key)
+    if not hit_cnt:
         counts_host = np.zeros(aligned_nboxes, dtype=np.int32)
         counts_host[: len(tree.box_target_counts_nonchild)] = (
             tree.box_target_counts_nonchild.get(queue)
         )
         counts_nonchild_dev = cla.to_device(queue, counts_host)
-        list1_buf_cache[counts_key] = counts_nonchild_dev
+        _weak_cache_put(
+            list1_buf_cache,
+            counts_key,
+            counts_nonchild_dev,
+            (tree.box_target_counts_nonchild,),
+        )
 
     orbit_data = payload["get_grouped_orbit_matrices"]()
     orbit_dev = payload.get("canon_orbit_dev")
@@ -1871,9 +1885,9 @@ def apply_list1_tables(
         orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
         payload["canon_orbit_owner"] = orbit_data
         payload["canon_orbit_dev"] = orbit_dev
-        payload["list1_loopy_plans"] = OrderedDict()
+        payload["list1_loopy_plans"] = _WeakCacheDict()
 
-    plan_cache: OrderedDict = payload.setdefault("list1_loopy_plans", OrderedDict())
+    plan_cache = payload.setdefault("list1_loopy_plans", _WeakCacheDict())
     plan_key = (
         _array_layout_cache_token(target_boxes, queue),
         _array_layout_cache_token(neighbor_source_boxes_starts, queue),
@@ -1887,10 +1901,8 @@ def apply_list1_tables(
         policy.mode == "per_level_tables",
         int(wrangler.potential_kind),
     )
-    if plan_key in plan_cache:
-        plan = plan_cache[plan_key]
-        plan_cache.move_to_end(plan_key)
-    else:
+    hit_plan, plan = _weak_cache_get(plan_cache, plan_key)
+    if not hit_plan:
         plan = build_list1_loopy_plan(
             queue=queue,
             orbit_data=orbit_data,
@@ -1916,9 +1928,18 @@ def apply_list1_tables(
                 "List 1 canonical-orbit evaluation requires full quadrature "
                 "boxes (0 or n_q particles per active box)."
             )
-        plan_cache[plan_key] = plan
-        while len(plan_cache) > 8:
-            plan_cache.popitem(last=False)
+        _weak_cache_put(
+            plan_cache,
+            plan_key,
+            plan,
+            (
+                target_boxes,
+                neighbor_source_boxes_starts,
+                neighbor_source_boxes_lists,
+                tree.box_target_starts,
+            ),
+            maxsize=8,
+        )
 
     return execute_list1_loopy(
         wrangler=wrangler,

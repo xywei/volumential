@@ -60,4 +60,44 @@ def test_runtime_and_wranglers_import_cleanly_in_a_fresh_process():
         )
 
 
+def test_weak_cache_evicts_on_array_gc_preventing_aba_collision(ctx_factory):
+    """Weak-tracked caches evict entries when device arrays die (no cl_mem ABA)."""
+    import gc
+
+    from volumential._runtime.device import (
+        _array_layout_cache_token,
+        _weak_cache_get,
+        _weak_cache_put,
+        _weak_set_add,
+        _WeakCacheDict,
+        _WeakCacheSet,
+    )
+
+    queue = cl.CommandQueue(ctx_factory())
+    shared_buf = cl.Buffer(queue.context, cl.mem_flags.READ_WRITE, size=16)
+
+    cache = _WeakCacheDict()
+    val_set = _WeakCacheSet()
+
+    ary1 = cla.Array(queue, (4,), np.int32, data=shared_buf)
+    key1 = _array_layout_cache_token(ary1, queue)
+    assert _weak_cache_put(cache, key1, "chunk0_plan", (ary1,)) is True
+    assert _weak_set_add(val_set, key1, (ary1,)) is True
+    assert _weak_cache_get(cache, key1) == (True, "chunk0_plan")
+    assert key1 in val_set
+
+    # Drop ary1; the underlying cl_mem handle is recycled into ary2 with the
+    # exact same layout token (simulating allocator/tcache cl_mem pointer reuse).
+    del ary1
+    gc.collect()
+    assert key1 not in cache
+    assert key1 not in val_set
+
+    ary2 = cla.Array(queue, (4,), np.int32, data=shared_buf)
+    key2 = _array_layout_cache_token(ary2, queue)
+    assert key2 == key1
+    assert _weak_cache_get(cache, key2) == (False, None)
+    assert key2 not in val_set
+
+
 # vim: filetype=pyopencl:foldmethod=marker

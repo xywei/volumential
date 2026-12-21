@@ -449,7 +449,15 @@ def test_end_to_end_streamed_vs_resident_and_lean_invariants(
         assert eng_str is not None and eng_str.ensure_ready()
         assert eng_str.uses_streamed_list1 is True
         assert eng_str.table_device_bytes == 0
-        assert eng_str.table_bytes == eng_res.table_bytes
+        if eng_res.uses_orbit_resident_list1:
+            assert (
+                eng_res.table_bytes
+                < eng_res.table_dense_bytes
+                <= eng_str.table_bytes
+            )
+            assert eng_str.table_bytes == eng_str.table_dense_bytes
+        else:
+            assert eng_str.table_bytes == eng_res.table_bytes
         for st in eng_str._target_states:
             assert st.T_cases_T_dev is None
             assert st.T_cases_T_host is not None

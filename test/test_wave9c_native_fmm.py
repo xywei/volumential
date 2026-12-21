@@ -762,3 +762,88 @@ def test_traversal_mode_validation() -> None:
     plan = build_traversal_plan(geom, mode="implicit_morton")
     with pytest.raises(ValueError, match="unknown traversal_mode"):
         build_native_fmm_plan(plan, traversal_mode="boxtree")  # type: ignore[arg-type]
+
+
+def test_list1_plan_cache_immune_to_cl_mem_aba_reuse(tmp_path: Path) -> None:
+    """Identical ``cl_mem`` pointers across transient chunks must not collide.
+
+    Deterministic regression test for out-of-core List 1 ``plan_cache`` ABA:
+    when chunk 0's transient ``target_boxes`` / CSR device arrays are freed and
+    chunk 1 recycles the exact same ``cl_mem`` buffer handles with identical
+    shapes, chunk 1 must rebuild its plan rather than reusing chunk 0's plan.
+    """
+    import gc
+
+    ctx, queue = _cl_ctx_queue()
+    dim, q, level = 2, 3, 2
+    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=False)
+    q_pts, _q_w, _tree, bt_trav = build_geometry_info(
+        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
+    )
+    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
+    tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    knl = sk.LaplaceKernel(dim)
+    f_np = _smooth_density(dim, pts_np)
+    f_dev = cla.to_device(queue, np.ascontiguousarray(f_np, dtype=np.float64))
+
+    wrangler = make_volume_fmm_wrangler(
+        queue,
+        bt_trav,
+        knl,
+        tbl,
+        quad_order=q,
+        fmm_order=6,
+        pde_conforming=False,
+        traversal_mode="boxtree",
+    )
+    ref_pot, _ = wrangler.eval_direct(
+        bt_trav.target_boxes,
+        bt_trav.neighbor_source_boxes_starts,
+        bt_trav.neighbor_source_boxes_lists,
+        f_dev,
+    )
+    ref_np = ref_pot[0].get(queue)
+
+    all_t = bt_trav.target_boxes.get(queue)
+    all_st = bt_trav.neighbor_source_boxes_starts.get(queue)
+    all_ls = bt_trav.neighbor_source_boxes_lists.get(queue)
+    mid = all_t.size // 2
+    chunks = []
+    for sl in (slice(0, mid), slice(mid, all_t.size)):
+        tb_h = np.ascontiguousarray(all_t[sl], dtype=np.int32)
+        st_sub = all_st[sl.start : sl.stop + 1]
+        ls_h = np.ascontiguousarray(all_ls[st_sub[0] : st_sub[-1]], dtype=np.int32)
+        st_h = np.ascontiguousarray(st_sub - st_sub[0], dtype=np.int32)
+        chunks.append((tb_h, st_h, ls_h))
+
+    assert chunks[0][0].shape == chunks[1][0].shape
+    assert chunks[0][1].shape == chunks[1][1].shape
+    assert chunks[0][2].shape == chunks[1][2].shape
+
+    # Pre-allocate shared cl.Buffers so chunk 0 and chunk 1 produce identical
+    # _array_layout_cache_token int_ptr tuples once chunk 0's Arrays are freed.
+    tb_buf = cl.Buffer(ctx, cl.mem_flags.READ_WRITE, size=chunks[0][0].nbytes)
+    st_buf = cl.Buffer(ctx, cl.mem_flags.READ_WRITE, size=chunks[0][1].nbytes)
+    ls_buf = cl.Buffer(ctx, cl.mem_flags.READ_WRITE, size=chunks[0][2].nbytes)
+
+    combined = np.zeros_like(ref_np)
+    for tb_h, st_h, ls_h in chunks:
+        cl.enqueue_copy(queue, tb_buf, tb_h, is_blocking=True)
+        cl.enqueue_copy(queue, st_buf, st_h, is_blocking=True)
+        cl.enqueue_copy(queue, ls_buf, ls_h, is_blocking=True)
+        tb_dev = cla.Array(queue, tb_h.shape, tb_h.dtype, data=tb_buf)
+        st_dev = cla.Array(queue, st_h.shape, st_h.dtype, data=st_buf)
+        ls_dev = cla.Array(queue, ls_h.shape, ls_h.dtype, data=ls_buf)
+        chunk_pot, _ = wrangler.eval_direct(tb_dev, st_dev, ls_dev, f_dev)
+        combined += chunk_pot[0].get(queue)
+        del tb_dev, st_dev, ls_dev
+        gc.collect()
+
+    err = _rel_l2(combined, ref_np)
+    assert err < 1e-13, f"List 1 plan_cache ABA reuse mismatch: rel_l2={err:.3e}"
+    for payload in wrangler._nearfield_device_payload_cache.values():
+        plans = payload.get("list1_loopy_plans")
+        if plans is not None:
+            # Only the live traversal plan (if still alive) may remain; dead
+            # chunk plans must have been evicted immediately on GC.
+            assert len(plans) <= 1

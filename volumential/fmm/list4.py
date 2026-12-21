@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import weakref
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -417,8 +418,12 @@ class List4UpsamplingMixin:
             log = logger.warning
             key = (_lists_cache_key(lists), fine_q_order)
             cache = self._list4_upsampling_cache
-            if cache is not None and cache[0] == key:
-                _, upsampled, reason = cache
+            if (
+                cache is not None
+                and cache[0] == key
+                and (cache[3] is None or cache[3]() is not None)
+            ):
+                _, upsampled, reason, _ = cache
             else:
                 tree = self.tree
                 upsampled, reason = build_list4_upsampled_sources(
@@ -439,7 +444,20 @@ class List4UpsamplingMixin:
                     q_order=self.quad_order,
                     fine_q_order=fine_q_order,
                 )
-                self._list4_upsampling_cache = (key, upsampled, reason)
+                if isinstance(lists, np.ndarray):
+                    self._list4_upsampling_cache = (key, upsampled, reason, None)
+                else:
+                    try:
+                        lists_ref = weakref.ref(lists)
+                    except TypeError:
+                        self._list4_upsampling_cache = None
+                    else:
+                        self._list4_upsampling_cache = (
+                            key,
+                            upsampled,
+                            reason,
+                            lists_ref,
+                        )
 
         if upsampled is not None and len(upsampled.source_boxes) == 0:
             return None
