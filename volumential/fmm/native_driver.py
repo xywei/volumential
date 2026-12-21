@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -2044,17 +2044,22 @@ def _execute_list1_out_of_core_field(
         or ooc_plan.dofs_per_box != real_dofs_per_box
         or ooc_plan.config.precision_bytes != prec_bytes
     ):
+        adapted_ooc_cfg: SubtreeStreamConfig | None = None
+        if native_plan.ooc_config is not None:
+            adapted_ooc_cfg = replace(
+                native_plan.ooc_config, precision_bytes=prec_bytes
+            )
         _, ooc_plan = _plan_auto_ooc_stream(
             geom,
             plan,
             dofs_per_box=real_dofs_per_box,
             precision_bytes=prec_bytes,
-            ooc_config=native_plan.ooc_config
-            if native_plan.ooc_config is not None
-            and native_plan.ooc_config.precision_bytes == prec_bytes
-            and native_plan.ooc_plan is not None
-            and native_plan.ooc_plan.dofs_per_box == real_dofs_per_box
-            else None,
+            max_vram_bytes=(
+                adapted_ooc_cfg.max_vram_bytes
+                if adapted_ooc_cfg is not None
+                else None
+            ),
+            ooc_config=adapted_ooc_cfg,
         )
 
     # Pre-bucket List-1 pairs by chunk (disjoint owned targets).

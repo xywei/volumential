@@ -1969,6 +1969,12 @@ class BasePDEConformingEngine:
                     self._last_precision_fallback_reason = (
                         dr.reason or "fp16_dynamic_range_exceeded"
                     )
+                    if not dr.fp32_safe:
+                        raise OverflowError(
+                            f"PDE-conforming FP16/FP32 leaf input failed dynamic-range "
+                            f"check ({dr.reason}; max_abs={dr.max_abs:.3e}); "
+                            "re-run with precision='fp64' or rescale input density"
+                        )
                     f_flat = cla.to_device(
                         queue, np.ascontiguousarray(f_host.astype(np.float32))
                     )
