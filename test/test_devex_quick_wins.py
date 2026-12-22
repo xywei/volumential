@@ -296,7 +296,7 @@ def test_volume_potential_source_reads_older_biharmonic_gradient_records(
     with NearFieldInteractionTableManager(
         str(path), root_extent=1.0, progress_bar=False
     ) as mgr:
-        # the slot earlier releases stored this kernel's Duffy table in
+        # the slot earlier versions stored this kernel's Duffy table in
         mgr.get_table(
             2,
             repr(knl),
@@ -309,7 +309,7 @@ def test_volume_potential_source_reads_older_biharmonic_gradient_records(
     with NearFieldInteractionTableManager(
         str(path), root_extent=1.0, read_only=True, progress_bar=False
     ) as mgr:
-        with pytest.warns(RuntimeWarning, match="earlier release"):
+        with pytest.warns(RuntimeWarning, match="earlier version"):
             table = source(mgr)._get_table_for_kernel(knl, {}, fp64_queue)
         assert table.build_method == "DuffyRadial"
     with NearFieldInteractionTableManager(

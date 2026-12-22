@@ -1715,7 +1715,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             return False
         warnings.warn(
             f"The read-only table cache {mgr.filename} holds no table {name!r} "
-            f"at level {level}; serving the one an earlier release stored as "
+            f"at level {level}; serving the one an earlier version stored as "
             f"{older_name!r}, built by Duffy quadrature. Open the cache writable "
             "to build the new one.",
             RuntimeWarning, stacklevel=2,
