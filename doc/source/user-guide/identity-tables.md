@@ -14,7 +14,9 @@ than Duffy at its default quadrature orders; see
 {doc}`../benchmarks/identity-laplace2d`. For the biharmonic see
 {doc}`../benchmarks/identity-biharmonic`, and for the 3D gradients
 {doc}`../benchmarks/identity-laplace3d-gradient`.
-{doc}`../design-notes/identity-tables` explains the method.
+{doc}`../design-notes/identity-tables` explains the method. Laplace source
+derivatives and Biot–Savart tables are assembled from these tables
+({ref}`requests-auto-builds-by-recipe`).
 
 The table manager's automatic builder (`builder="auto"`, the default of
 {meth}`~volumential.tables.cache.NearFieldInteractionTableManager.get_table`)

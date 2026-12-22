@@ -555,8 +555,9 @@ extensions:
 None of them is implemented, and
 {func}`~volumential.tables.identity.layout.build_identity_table` refuses every other
 `(dim, kernel_type)`. Duffy quadrature remains the reference, and the table
-manager's automatic builder for every other kernel and for the orders above
-a pair's limit.
+manager's automatic builder for every other kernel, except those assembled
+from these tables ({ref}`requests-auto-builds-by-recipe`), and for the orders
+above a pair's limit.
 
 ## What is tested
 

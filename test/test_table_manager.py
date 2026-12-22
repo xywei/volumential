@@ -14,7 +14,7 @@ from volumential.tables.table import (
     DuffyBuildConfig,
     NearFieldInteractionTable,
 )
-from volumential.kernels.free_space import CahnHilliardKernel, ConstantKernel
+from volumential.kernels.free_space import CahnHilliardKernel, ConstantKernel, radial_basis
 from volumential.tables.cache import (
     EXTERNAL_TABLE_BUILD_METHOD,
     TABLE_CACHE_SCHEMA_VERSION,
@@ -348,8 +348,9 @@ def test_legacy_auto_tune_build_config_json_compat(tmp_path):
 
 # {{{ stored records under the automatic builder
 
-# The automatic builder takes 2D "Laplace" to the identity builder and 2D
-# "Constant" to Duffy quadrature; order 1 keeps every build here cheap.
+# The automatic builder takes 2D "Laplace" to the identity builder and the 2D
+# Gaussian to Duffy quadrature; order 1 keeps every build here cheap.
+_GAUSSIAN = {"sumpy_knl": radial_basis(2, "gaussian")}
 
 
 def _slot_record(mgr, dim, kernel_type, q_order, source_box_level=0):
@@ -409,10 +410,10 @@ def test_auto_replaces_a_duffy_record_once_where_it_builds_by_identity(
         np.testing.assert_array_equal(again.data, table.data)
 
         # a pair the automatic builder builds by Duffy keeps its Duffy record
-        mgr.get_table(2, "Constant", 1, queue=queue, build_config=cfg)
-        const, recomputed = mgr.get_table(2, "Constant", 1)
+        mgr.get_table(2, "Gaussian", 1, queue=queue, build_config=cfg, **_GAUSSIAN)
+        gaussian, recomputed = mgr.get_table(2, "Gaussian", 1, **_GAUSSIAN)
         assert recomputed is False
-        assert const.build_method == "DuffyRadial"
+        assert gaussian.build_method == "DuffyRadial"
 
 
 def test_a_read_only_cache_serves_a_duffy_record_with_a_warning(ctx_factory, tmp_path):
@@ -424,7 +425,7 @@ def test_a_read_only_cache_serves_a_duffy_record_with_a_warning(ctx_factory, tmp
 
     with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
         mgr.get_table(2, "Laplace", 1, queue=queue, build_config=cfg)
-        mgr.get_table(2, "Constant", 1, queue=queue, build_config=cfg)
+        mgr.get_table(2, "Gaussian", 1, queue=queue, build_config=cfg, **_GAUSSIAN)
 
     with NearFieldInteractionTableManager(
         str(db), root_extent=1.0, read_only=True, progress_bar=False
@@ -442,7 +443,7 @@ def test_a_read_only_cache_serves_a_duffy_record_with_a_warning(ctx_factory, tmp
             assert table.build_method == "DuffyRadial"
             table, _ = ro_mgr.get_table(2, "Laplace", 1, builder="duffy")
             assert table.build_method == "DuffyRadial"
-            table, _ = ro_mgr.get_table(2, "Constant", 1)
+            table, _ = ro_mgr.get_table(2, "Gaussian", 1, **_GAUSSIAN)
             assert table.build_method == "DuffyRadial"
 
 
@@ -484,14 +485,14 @@ def test_a_rebuild_under_auto_does_not_reapply_a_cached_duffy_config(
 
         # a pair the automatic builder builds by Duffy is rebuilt with the
         # cached Duffy configuration, as before
-        mgr.get_table(2, "Constant", 1, queue=queue, build_config=cfg)
-        stored_cfg = _slot_record(mgr, 2, "Constant", 1)[2]
+        mgr.get_table(2, "Gaussian", 1, queue=queue, build_config=cfg, **_GAUSSIAN)
+        stored_cfg = _slot_record(mgr, 2, "Gaussian", 1)[2]
         table, recomputed = mgr.get_table(
-            2, "Constant", 1, queue=queue, force_recompute=True
+            2, "Gaussian", 1, queue=queue, force_recompute=True, **_GAUSSIAN
         )
         assert recomputed is True
         assert table.build_method == "DuffyRadial"
-        assert _slot_record(mgr, 2, "Constant", 1) == ("DuffyRadial", None, stored_cfg)
+        assert _slot_record(mgr, 2, "Gaussian", 1) == ("DuffyRadial", None, stored_cfg)
 
 
 def test_a_duffy_build_does_not_replace_the_record_auto_serves(ctx_factory, tmp_path):

@@ -11,6 +11,33 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#361](https://github.com/xywei/volumential/pull/361): assemble more
+  tables from tables the identity builder makes, instead of by Duffy
+  quadrature. The new module {mod}`volumential.tables.recipes` writes a
+  kernel as a sum of coefficients times base kernels. It covers the Laplace
+  source derivatives along an axis (2D and 3D), the Laplace directional
+  source derivative along a constant vector (2D and 3D), the Biot-Savart
+  components, and `Constant`, whose entries are products of Gauss weights.
+  `builder="auto"` uses it at every order where the identity builder makes
+  the base tables: 1 to 16 in 2D, 1 to 14 in 3D, any order for `Constant`.
+  `Laplace-SrcDx`, `Laplace-SrcDy` and `Laplace-SrcDz` are now names the
+  table manager knows. At order 8 a 3D source-derivative table takes about 6
+  seconds to build instead of minutes.
+  **What changes for existing callers:** these tables, requested without a
+  `build_config`, change by the error of Duffy quadrature. A cache holding
+  Duffy records of them has each replaced once on its first automatic
+  request, with a `WARNING` naming the slot; a read-only cache serves such a
+  record with a `RuntimeWarning`. The base tables are stored in the cache as
+  well, so it grows by one table for each axis used. A Duffy request for a
+  slot that holds a recipe's record builds its table on every call and does
+  not replace the record. An older install sharing the cache cannot load the
+  double-precision record for a `float32` or `complex64` request, nor a
+  directional derivative's record for a request that gives the direction only
+  as a kernel argument: it rebuilds the table by Duffy quadrature, or raises
+  if the cache is read-only; give the two installs a cache file each. Pass `builder="duffy"` or a `build_config` to keep
+  Duffy quadrature. The cache schema stays 5.0
+  ({ref}`requests-auto-builds-by-recipe`).
+
 : [#360](https://github.com/xywei/volumential/pull/360): let the table
   manager's automatic builder build the 3D Laplace gradient tables
   (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`) by the identity builder at

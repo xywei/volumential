@@ -24,8 +24,10 @@ Wrapper Types
    * - ``AxisSourceDerivative``
      - Cartesian derivative with respect to the source coordinate.
      - Axis index.
-     - Supported by Duffy near-field tables and wranglers whose backend
-       accepts source-derivative kernels.
+     - Supported by near-field tables (for Laplace assembled from the target
+       derivative's table, see :ref:`requests-auto-builds-by-recipe`; Duffy
+       otherwise) and wranglers whose backend accepts source-derivative
+       kernels.
    * - ``DirectionalSourceDerivative``
      - Source derivative projected onto a user-provided direction vector.
      - Direction argument name and runtime vector.
@@ -76,7 +78,8 @@ Current Support Matrix
    * - Table-manager named-kernel API
      - Laplace and selected Yukawa aliases
      - Supported for documented named derivative aliases.
-     - Not all source-derivative wrappers are exposed as named aliases.
+     - ``Laplace-SrcDx``, ``Laplace-SrcDy`` and ``Laplace-SrcDz``; pass other
+       source-derivative wrappers as ``sumpy_knl``.
      - Prefer explicit :mod:`sumpy.kernel` wrappers for mixed derivatives.
      - Table-manager tests cover parameter validation, cache-key behavior, and
        unsupported alias errors.
