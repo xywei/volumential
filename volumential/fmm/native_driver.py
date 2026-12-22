@@ -1298,6 +1298,28 @@ def _is_sumpy_preprocessed_m2l(wrangler: Any) -> bool:
 # }}}
 
 
+def _m2l_work_layout(
+    wrangler: Any, n_postproc: int
+) -> tuple[int, np.dtype[Any], dict[str, Any], dict[str, Any]]:
+    """Return the M2L work array's width and dtype, and what they imply.
+
+    A raw Sumpy wrangler may transform real data real-to-complex.  The M2L
+    kernel then works on ``n // 2 + 1`` complex entries per box instead of
+    ``n``, and the inverse transform must be told ``n``.  The last two results
+    are the keyword arguments of ``tree_indep.m2l`` and of the inverse
+    ``run_opencl_fft`` for that; a Sumpy without real transforms gets none.
+    """
+    dtype = np.dtype(wrangler.preprocessed_mpole_dtype)
+    if not getattr(wrangler, "m2l_use_real_fft", False):
+        return n_postproc, dtype, {}, {}
+    return (
+        n_postproc // 2 + 1,
+        np.result_type(dtype, np.complex64),
+        {"m2l_use_real_fft": True},
+        {"n": n_postproc},
+    )
+
+
 # {{{ Native Stage Executors (List 1 OOC/stream, List 2 M2L, List 3, List 4)
 
 
@@ -1386,16 +1408,7 @@ def _execute_native_m2l_sumpy_preprocessed(
     local_exps = wrangler.local_expansion_zeros(actx)
     tr_classes = wrangler.m2l_translation_class_level_start_box_nrs()
     use_fft = bool(wrangler.tree_indep.m2l_translation.use_fft)
-    # A raw sumpy wrangler may transform real data real-to-complex: the M2L
-    # kernel then works on n // 2 + 1 complex entries per box, not on n.
-    use_real_fft = bool(getattr(wrangler, "m2l_use_real_fft", False))
-    m2l_kwargs = {"m2l_use_real_fft": True} if use_real_fft else {}
     preproc_dtype = np.dtype(wrangler.preprocessed_mpole_dtype)
-    work_dtype = (
-        np.result_type(preproc_dtype, np.complex64)
-        if use_real_fft
-        else preproc_dtype
-    )
     preproc_itemsize = int(preproc_dtype.itemsize)
     budget_bytes = (
         wrangler._resolve_m2l_max_work_bytes()
@@ -1430,8 +1443,9 @@ def _execute_native_m2l_sumpy_preprocessed(
             n_postproc = int(
                 m2l_trans.postprocess_local_nexprs(local_expn, mpole_expn)
             )
-            n_work = n_postproc // 2 + 1 if use_real_fft else n_postproc
-            ifft_kwargs = {"n": n_postproc} if use_real_fft else {}
+            n_work, work_dtype, m2l_kwargs, ifft_kwargs = _m2l_work_layout(
+                wrangler, n_postproc
+            )
 
             precompute_kwargs: dict[str, Any] = {}
             wrangler._add_m2l_precompute_kwargs(precompute_kwargs, lev)
@@ -3147,6 +3161,9 @@ def _execute_native_m2l_batch(
                 n_postproc = int(
                     m2l_trans.postprocess_local_nexprs(local_expn, mpole_expn)
                 )
+                n_work, work_dtype, m2l_kwargs, ifft_kwargs = _m2l_work_layout(
+                    wrangler, n_postproc
+                )
 
                 precompute_kwargs: dict[str, Any] = {}
                 wrangler._add_m2l_precompute_kwargs(precompute_kwargs, lev)
@@ -3163,7 +3180,10 @@ def _execute_native_m2l_batch(
                     wrangler.tree_indep.m2l_preprocess_mpole_kernel(order, order)
                 )
                 m2l_knl = wrangler.tree_indep.m2l(
-                    order, order, wrangler.supports_translation_classes
+                    order,
+                    order,
+                    wrangler.supports_translation_classes,
+                    **m2l_kwargs,
                 )
                 postprocess_local_kernel = (
                     wrangler.tree_indep.m2l_postprocess_local_kernel(order, order)
@@ -3272,7 +3292,7 @@ def _execute_native_m2l_batch(
                             np.arange(n_chunk_tgt, dtype=np.int32)
                         )
                         work = actx.np.zeros(
-                            (n_chunk_tgt, n_postproc), dtype=preproc_dtype
+                            (n_chunk_tgt, n_work), dtype=work_dtype
                         )
                         m2l_knl(
                             actx,
@@ -3291,7 +3311,9 @@ def _execute_native_m2l_batch(
                             **wrangler.kernel_extra_kwargs,
                         )
                         local_ifft = (
-                            wrangler.run_opencl_fft(actx, work, inverse=True)
+                            wrangler.run_opencl_fft(
+                                actx, work, inverse=True, **ifft_kwargs
+                            )
                             if use_fft
                             else work
                         )
