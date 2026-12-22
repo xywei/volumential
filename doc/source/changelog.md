@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: [#NNN](https://github.com/xywei/volumential/pull/NNN): let the table
+: [#364](https://github.com/xywei/volumential/pull/364): let the table
   manager's automatic builder assemble Helmholtz and Yukawa potentials, in 2D
   and 3D, from windowed channels instead of building them by Duffy
   quadrature. This covers `"Yukawa"` with a `lam`, a `HelmholtzKernel` or
