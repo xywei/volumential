@@ -779,6 +779,8 @@ def test_recipe_tables_of_other_dtypes_are_casts(tmp_path, dtype):
     [
         ("Laplace-SrcDx", {}),
         ("Constant", {}),
+        # the name a volume potential source asks by
+        (repr(_source(2, 0)), {"sumpy_knl": _source(2, 0)}),
         (
             "mine",
             {
@@ -801,7 +803,7 @@ def test_duffy_records_and_requests(
         )
         assert duffy.build_method == "DuffyRadial"
         assert _slot(mgr, 2, kernel_type, 1)[0] == "DuffyRadial"
-    if kernel_type != "mine":
+    if "kernel_extra_kwargs" not in kwargs:
         with _manager(tmp_path, read_only=True) as mgr:
             with pytest.warns(RuntimeWarning, match="Duffy quadrature"):
                 served, _ = mgr.get_table(2, kernel_type, 1, **kwargs)
@@ -844,22 +846,69 @@ def test_a_registered_base_table_is_neither_used_nor_replaced(tmp_path):
         assert _slot(mgr, 2, "Laplace-Dx", 2)[1]["provenance_method"] == "by-hand"
 
 
-def test_volume_potential_source_takes_source_derivatives_by_name(
+def test_a_base_registered_after_the_check_is_not_used(tmp_path, monkeypatch):
+    foreign, _ = build_identity_table(2, "Laplace-Dx", 2)
+    ids, values = foreign.get_reduced_table_data()
+    foreign.set_reduced_table_data(ids, 2.0 * values)
+    with _manager(tmp_path) as mgr:
+        check = mgr._record_build_method
+
+        def register_after_check(req):
+            found = check(req)
+            if req.kernel_type == "Laplace-Dx" and not found[0]:
+                mgr.register_external_table(
+                    2, "Laplace-Dx", 2, foreign, provenance={"method": "by-hand"}
+                )
+                monkeypatch.undo()
+            return found
+
+        monkeypatch.setattr(mgr, "_record_build_method", register_after_check)
+        table, _ = mgr.get_table(2, "Laplace-SrcDx", 2)
+        np.testing.assert_array_equal(table.get_reduced_table_data()[1], -values)
+        assert table.provenance_base0_method == "identity"
+        assert _slot(mgr, 2, "Laplace-Dx", 2)[1]["provenance_method"] == "by-hand"
+
+
+def test_a_recipe_record_is_refused_to_a_kernel_without_a_recipe(
+    fp64_queue, tmp_path
+):
+    mixed = AxisTargetDerivative(0, _source(2, 0))
+    assert find_recipe(mixed) is None
+    with _manager(tmp_path) as mgr:
+        mgr.get_table(2, "mine", 1, sumpy_knl=_source(2, 0))
+        with pytest.raises(KeyError, match="another kernel"):
+            mgr.load_saved_table(2, "mine", 1, sumpy_knl=mixed)
+        # a rebuild, which Duffy quadrature refuses for this kernel
+        with pytest.raises(ValueError, match="mixed source/target derivatives"):
+            mgr.get_table(2, "mine", 1, queue=fp64_queue, sumpy_knl=mixed)
+        # the kernel it was assembled for, and a request by name, still load it
+        for kwargs in ({"sumpy_knl": _source(2, 0)}, {}):
+            table = mgr.load_saved_table(2, "mine", 1, **kwargs)
+            assert table.provenance_method == "recipe"
+    with (
+        _manager(tmp_path, read_only=True) as mgr,
+        pytest.raises((KeyError, RuntimeError)),
+    ):
+        mgr.get_table(2, "mine", 1, sumpy_knl=mixed)
+
+
+def test_volume_potential_source_gets_source_derivatives_by_recipe(
     fp64_queue, tmp_path
 ):
     from volumential import VolumePotentialSource, create_array_context
 
-    path = tmp_path / "source.sqlite"
     source = VolumePotentialSource.from_box(
         create_array_context(fp64_queue),
         q_order=2,
         nlevels=2,
         dim=2,
-        table_cache_path=path,
+        table_cache_path=tmp_path / "source.sqlite",
     )
-    table = source._get_table_for_kernel(_source(2, 1), {}, fp64_queue)
+    knl = _source(2, 1)
+    table = source._get_table_for_kernel(knl, {}, fp64_queue)
     assert table.provenance_method == "recipe"
-    assert _slot(source.table_manager, 2, "Laplace-SrcDy", 2) is not None
+    # the slot such a source has always used, which an older cache may hold
+    assert _slot(source.table_manager, 2, repr(knl), 2) is not None
 
 
 # }}}

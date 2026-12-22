@@ -99,7 +99,8 @@ table, _ = manager.get_table(
 The direction may also come as the kernel argument a Duffy build needs
 (`kernel_extra_kwargs={"n": ...}`, or components `n0`, `n1`, ...); if several
 are given they must be equal. The record stores the direction, and a request
-for another one rebuilds the table.
+for another one rebuilds the table. So does a request whose `sumpy_knl` is not
+the kernel the record was assembled for.
 
 The automatic builder uses a recipe when the identity builder makes every
 base table at the requested order. The dtype, `identity_config` and manager
@@ -244,8 +245,8 @@ For a request that the automatic builder builds by the identity builder
 Requests that the automatic builder builds by Duffy quadrature (the
 screened kernels, an order above the identity's limit, a `sumpy_knl` that
 is not the pair's own kernel) are served the record in the slot whatever
-built it, as before,
-and a Duffy build still replaces the record of a slot that the automatic
+built it, as before (except that a record assembled by a recipe is refused to a
+`sumpy_knl` it is not for), and a Duffy build still replaces the record of a slot that the automatic
 builder builds by Duffy quadrature. `load_saved_table` never rebuilds: under
 the automatic builder it loads the record in the slot as it is.
 

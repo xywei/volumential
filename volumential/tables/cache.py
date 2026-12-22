@@ -1487,18 +1487,27 @@ class NearFieldInteractionTableManager:
 
         A recipe's record stores its direction under that name however the
         request that built it spelled it.  Other records take *kwargs* as is.
-        A record assembled by another recipe than the request's is refused.
+        A recipe's record is refused to a request for any kernel but the one
+        it was assembled for, whether or not that kernel has a recipe.
         """
         if loaded_kwargs.get("provenance_method") != "recipe":
             return kwargs
+        from volumential.tables.recipes import (
+            find_recipe,
+            source_direction_argument_names,
+            source_direction_from_options,
+        )
+
         recipe = self._recipe_for_request(req, builder, kwargs)
         if recipe is None:
-            return kwargs
-        if loaded_kwargs.get("provenance_terms") != recipe.expression:
-            raise KeyError("cached table was assembled by another recipe")
+            sknl = kwargs.get("sumpy_knl")
+            if sknl is None:  # the slot's name is all the request gives
+                return kwargs
+            recipe = find_recipe(sknl, source_direction=source_direction_from_options(sknl, kwargs))
+        if recipe is None or loaded_kwargs.get("provenance_terms") != recipe.expression:
+            raise KeyError("cached table was assembled for another kernel")
         if recipe.source_direction is None:
             return kwargs
-        from volumential.tables.recipes import source_direction_argument_names
 
         names = {"kernel_extra_kwargs", *source_direction_argument_names(kwargs["sumpy_knl"])}
         out = {k: v for k, v in kwargs.items() if k not in names}
@@ -1705,22 +1714,30 @@ class NearFieldInteractionTableManager:
         return cmax - cmin + 1, -cmin
 
     def _recipe_base_table(self, base_req, identity_config, force_recompute):
-        """The identity-built float64 table of a recipe's base, from the cache if it holds one."""
+        """The identity-built float64 table of a recipe's base, from the cache if it holds one.
+
+        A table the user registered in the base's slot is neither used nor
+        replaced.  The table served is checked as well as the record, since
+        another writer of the cache may register one in between.
+        """
         exists, build_method = self._record_build_method(base_req)
+        registered = False
         if exists and not _is_duffy_build_method(build_method):
             _, loaded_kwargs = self._load_record_with_kwargs(base_req)
-            if loaded_kwargs.get("provenance_method") != "identity":
-                # a table the user registered: neither used nor replaced
-                from volumential.tables.identity import build_identity_table
+            registered = loaded_kwargs.get("provenance_method") != "identity"
+        if not registered:
+            table, _ = self.get_table_from_request(
+                base_req, force_recompute=force_recompute, builder="auto",
+                dtype=np.float64, identity_config=identity_config,
+            )
+            if getattr(table, "provenance_method", None) == "identity":
+                return table
+        from volumential.tables.identity import build_identity_table
 
-                return build_identity_table(
-                    base_req.dim, base_req.kernel_type, base_req.q_order,
-                    source_box_level=base_req.source_box_level,
-                    root_extent=float(self.root_extent), config=identity_config,
-                )[0]
-        return self.get_table_from_request(
-            base_req, force_recompute=force_recompute, builder="auto",
-            dtype=np.float64, identity_config=identity_config,
+        return build_identity_table(
+            base_req.dim, base_req.kernel_type, base_req.q_order,
+            source_box_level=base_req.source_box_level,
+            root_extent=float(self.root_extent), config=identity_config,
         )[0]
 
     def _assemble_and_store_recipe_table(self, req, recipe, force_recompute, kwargs):
