@@ -502,6 +502,13 @@ Infrastructure
   do not change.
 
 Maintenance
+: [#374](https://github.com/xywei/volumential/pull/374): work with a sumpy
+  that runs its FFT M2L with real-to-complex transforms, which it does for
+  real data when its FFT backend is VkFFT. The M2L of
+  {class}`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler` keeps complex
+  transforms, and the native driver follows the setting of a raw sumpy
+  wrangler. Nothing changes with the pinned sumpy.
+
 : [#262](https://github.com/xywei/volumential/pull/262) — remove duplicated
   host code. `volumential.tables.orbits` imports its eight
   index-arithmetic helpers from {mod}`volumential.tables.orbits` instead of
