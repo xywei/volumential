@@ -67,7 +67,7 @@ from volumential.mesh.tree import (
     _tree_of_boxes_from_leaf_keys,
     build_particle_tree_from_box_tree,
 )
-from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.tables.cache import NearFieldInteractionTableManager, TableRequest
 from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
 
 
@@ -1696,6 +1696,32 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         tables = [fetch_level(lev) for lev in range(min_lev, max_lev + 1)]
         return tables[0] if len(tables) == 1 else tables
 
+    def _holds_only_older_name(
+        self, dim: int, name: str, older_name: str, level: int
+    ) -> bool:
+        """Whether a read-only cache has a table under *older_name* but not *name*.
+
+        Warns if so: such a cache cannot be given the table *name* stands for.
+        """
+        mgr = self.table_manager
+        if not mgr._read_only:
+            return False
+        has_name, has_older = (
+            mgr._record_exists(
+                TableRequest.from_args(dim, kernel_type, self._q_order, level))
+            for kernel_type in (name, older_name)
+        )
+        if has_name or not has_older:
+            return False
+        warnings.warn(
+            f"The read-only table cache {mgr.filename} holds no table {name!r} "
+            f"at level {level}; serving the one an earlier release stored as "
+            f"{older_name!r}, built by Duffy quadrature. Open the cache writable "
+            "to build the new one.",
+            RuntimeWarning, stacklevel=2,
+        )
+        return True
+
     def _get_table_for_kernel(
         self,
         knl: Kernel,
@@ -1743,13 +1769,22 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 dim, kernel_name, self._q_order, source_box_level=0,
                 queue=queue, **table_kwargs,
             )
-        elif family == "Biharmonic" and deriv_tag is None:
-            result_tbl = self._get_level_tables(
-                lambda lev: self.table_manager.get_table(
-                    dim, "Biharmonic", self._q_order, source_box_level=lev,
-                    queue=queue, **table_kwargs,
+        elif family == "Biharmonic" and deriv_tag in (None, "Dx", "Dy", "Dz"):
+            # the source derivatives have a recipe under the generic name below
+            kernel_name = family if deriv_tag is None else f"{family}-{deriv_tag}"
+            older_name = _generic_table_cache_name(knl, scalar_args)
+
+            def _fetch_biharmonic(lev: int) -> NearFieldInteractionTable:
+                name, own = kernel_name, {}
+                if deriv_tag is not None and self._holds_only_older_name(
+                        dim, kernel_name, older_name, lev):
+                    name, own = older_name, {"sumpy_knl": knl}
+                return self.table_manager.get_table(
+                    dim, name, self._q_order, source_box_level=lev,
+                    queue=queue, **own, **table_kwargs,
                 )[0]
-            )
+
+            result_tbl = self._get_level_tables(_fetch_biharmonic)
         elif family in ("Helmholtz", "Yukawa") and deriv_tag is None:
             base_knl = knl.get_base_kernel()
             param_name = (

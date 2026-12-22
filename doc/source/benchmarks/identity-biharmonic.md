@@ -11,6 +11,8 @@ as the Laplace table of that order), whose counts are listed below. Errors
 are the largest absolute difference over a scale at that order: on the
 reference entries the largest magnitude among that order's entries, as in
 the tests; between two tables the largest entry of the Duffy table.
+The tables of the first derivatives are measured in a section of their own,
+[below](#target-gradients).
 
 ## References
 
@@ -170,6 +172,112 @@ process per kernel making two builds, the peak resident set was 1,149 MiB
 5,481 MiB at order 16. Peak resident set varies between processes: these
 figures are 13% and 16% above those of the timing processes in the table
 above.
+
+## Target gradients
+
+The first derivatives of the two potentials, `Biharmonic-Dx` and
+`Biharmonic-Dy` in 2D and those and `Biharmonic-Dz` in 3D, are built by the
+same builder ({doc}`../design-notes/identity-tables`). They have references
+and timings of their own. A derivative has no more than half the symmetry of
+its potential, so its table stores about three times the entries in 3D and
+twice in 2D.
+
+### Gradient references
+
+`test/reference_data/identity_biharmonic3d_gradient_references.csv` holds 867
+targets and modes and `identity_biharmonic2d_gradient_references.csv` 634, at
+orders 3, 5, 8, 12 and 16, each with every component. They include points on
+the surface of the box and, in 3D, points next to one of its corners, which
+are not table entries. The methods are those of the potential's references,
+applied to the derivative kernel: rays from the target for a target in the
+closed box, a tree of tensor Gauss leaves for one outside, in 80-bit extended
+precision. Two resolutions agree within $2.2\times10^{-18}$ (3D) and
+$1.1\times10^{-18}$ (2D) of the scale. The generator is
+`test/reference_data/generate_identity_biharmonic_gradient_references.py`.
+The test suite also checks the rows at orders up to 5 against an integration by
+parts of the potential's rows, with the face integrals by Gauss quadrature in
+the test, and at order 3 against finite differences.
+
+### Gradient accuracy
+
+"Table" is the largest error of the `Biharmonic-Dx` table on the reference
+entries, over the table's largest entry, for both builders at their default
+settings. "Hardest rows" is a wider search on the identity's side: at each
+order, 139 to 778 targets in 3D and 33 to 234 in 2D, every mode and every
+component, each against the reference method. It takes the rows of each route
+with the largest growth and the most nodes, the 60 identity rows nearest the
+threshold, the four targets nearest the box in every List 1 case, and seeded
+random ones. Its scale is the table scale the builder uses, which is up to
+1.2 times the table's largest entry from order 3 on.
+
+| Dim | Order | Identity, hardest rows | Identity, table | Duffy 20/61, table |
+|---:|---:|---:|---:|---:|
+| 3 | 3 | 2.0e-14 | 1.6e-14 | 2.3e-11 |
+| 3 | 5 | 5.5e-14 | 1.3e-14 | 1.7e-08 |
+| 3 | 8 | 3.0e-13 | 1.6e-13 | 3.6e-06 |
+| 3 | 12 | 6.0e-13 | 4.8e-13 | not measured |
+| 3 | 14 | 8.7e-13 | not measured | not measured |
+| 3 | 16 | 1.5e-12 | 1.9e-13 | not measured |
+| 2 | 3 | 8.5e-15 | 6.1e-15 | 3.4e-13 |
+| 2 | 5 | 3.5e-15 | 1.9e-15 | 2.0e-10 |
+| 2 | 8 | 5.3e-15 | 1.2e-15 | 1.2e-08 |
+| 2 | 12 | 1.1e-14 | 3.7e-15 | 4.8e-05 |
+| 2 | 16 | 2.6e-14 | 6.8e-15 | 1.1e-02 |
+
+The largest error of the search in 3D is on an identity (V) row at every
+order. Slab rows stay within $1.1\times10^{-13}$. These are
+measurements on selected rows, not a bound over whole tables.
+
+**No order limit below 16.** The 3D Laplace gradients stop at order 14, where
+differentiating the slab rows loses digits. The first version of these tables
+did the same and lost $6.8\times10^{-12}$ of the scale at order 13 and
+$1.6\times10^{-11}$ at order 16, above the bar of $5\times10^{-12}$. The
+biharmonic's derivative needs no differentiation there: its slices are moments
+of $1/r$ times an offset. With that, every order from 1 to 16 is within
+$1.5\times10^{-12}$ in 3D and $2.6\times10^{-14}$ in 2D, and 16 is the
+largest order the builder's configuration accepts. Every row of every case has
+a route. In 3D, 8 rows of all cases exceed the node budget at order 14, 368 at
+15 and 392 at 16, and are built within the node ceiling.
+
+Entry by entry over the stored entries, the identity and Duffy tables of
+`Biharmonic-Dx` differ by $8.2\times10^{-14}$ at order 1 and
+$5.2\times10^{-13}$ at order 2 in 3D, and by $1.1\times10^{-15}$ and
+$2.7\times10^{-14}$ in 2D. From order 3 on the difference is Duffy's error in
+the table above: $2.6\times10^{-11}$, $2.0\times10^{-8}$ and
+$6.5\times10^{-6}$ at orders 3, 5 and 8 in 3D.
+
+### Gradient build time and memory
+
+One `Biharmonic-Dx` table through the table manager, each row a fresh process
+that builds the table repeatedly: the first build and the median of the
+others.
+
+| Dim | Order | Stored entries | Identity, first (s) | Identity, others (s) | Identity peak RSS (MiB) | Duffy 20/61, first (s) | Duffy 20/61, second (s) | Duffy peak RSS (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3 | 3 | 6,816 | 0.068 | 0.039 | 158 | 1.57 | 1.37 | 491 |
+| 3 | 5 | 139,408 | 0.25 | 0.22 | 173 | 16.2 | 14.6 | 829 |
+| 3 | 8 | 2,294,272 | 1.14 | 1.00 | 406 | 184 | 179 | 1,203 |
+| 3 | 12 | 26,026,272 | 6.45 | 6.32 | 1,930 | not measured | not measured | not measured |
+| 3 | 16 | 146,022,400 | 36.3 | 37.5 | 6,522 | not measured | not measured | not measured |
+| 2 | 3 | 682 | 0.031 | 0.007 | 156 | 0.093 | 0.005 | 379 |
+| 2 | 5 | 5,194 | 0.041 | 0.012 | 154 | 1.15 | 0.015 | 728 |
+| 2 | 8 | 33,792 | 0.053 | 0.023 | 158 | 1.38 | 0.050 | 732 |
+| 2 | 12 | 171,072 | 0.086 | 0.050 | 174 | 1.57 | 0.20 | 742 |
+| 2 | 16 | 540,672 | 0.15 | 0.099 | 219 | 1.78 | 0.50 | 788 |
+
+At order 8 in 3D the build takes 1 second instead of 3 minutes, and a third of
+the memory. A source derivative costs one gradient table and a change of sign:
+`Biharmonic-SrcDx` at order 8 in 3D took 1.6 s with an empty cache, of which
+1.5 s built `Biharmonic-Dx`. In 2D Duffy's second build at orders 3 and 5 is as
+fast as the identity's, and the gain is accuracy. A cached 3D table of order 16
+is a file of 2.3 GB; writing it added 7 s and reading it back took 3 s.
+
+The runs used the machine class, thread cap and PoCL device of the section
+below, on a host shared with other work, so times may vary by tens of per cent.
+The {download}`gradient timings <identity-biharmonic-gradient-timings.csv>`
+have every order measured and the rows of each route, and the
+{download}`gradient accuracy <identity-biharmonic-gradient-accuracy.csv>` every
+component of the search.
 
 ## Environment
 

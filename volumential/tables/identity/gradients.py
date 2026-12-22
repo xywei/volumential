@@ -3,8 +3,9 @@ r"""Target gradients of the 3D identity rows.
 
 A gradient table of the 3D Laplace kernel, ``Laplace-Dx``, ``-Dy`` or
 ``-Dz``, holds ``d/d x_k`` of the potential rows: ``int_B l_i(y) d_k G(x -
-y) dy`` with ``G = 1/(4 pi r)``.  Since ``d/d x_k G(x - y) = -d/d y_k G(x -
-y)``, one integration by parts moves the derivative onto the source mode:
+y) dy`` with ``G = 1/(4 pi r)``; the biharmonic's, ``Biharmonic-Dx`` and so
+on, have ``G = -r / (8 pi)``.  Since ``d/d x_k G(x - y) = -d/d y_k G(x - y)``,
+one integration by parts moves the derivative onto the source mode:
 
 .. math::
 
@@ -20,7 +21,8 @@ basis:
 * on slab (``S``) rows, in the cardinal basis: ``l_a'`` has degree ``q - 2``,
   so ``l_a' = sum_c l_a'(x_c) l_c`` exactly and the first term is the
   cardinal differentiation matrix applied to the potential's row
-  (:func:`gradient_from_value_rows`);
+  (:func:`gradient_from_value_rows`); the biharmonic's slab rows multiply
+  instead (below);
 * on tensor (``T``) rows, by Gauss quadrature of the derivative kernel.
 
 The two faces normal to ``k`` enter with weight one, also where their plane
@@ -31,11 +33,24 @@ A gradient row differentiates what the potential's recurrences compute, and
 their rounding with it, and its two end faces carry their recurrence
 rounding at weight one where the potential damps it by the face's height.
 So a gradient admits the recurrences on a tighter threshold than its
-potential: :data:`GRADIENT_THRESHOLD_DIVISOR` times smaller.  This module
-holds the pieces that only the gradient needs; the route module calls them.
+potential: :data:`GRADIENT_THRESHOLD_DIVISOR` times smaller.
+
+The biharmonic's derivative kernel is ``d_k r = -(u_k - xi_k) / r``, a linear
+factor times the ``1/r`` kernel, whose face moments the builder has.  Its slab
+rows take those: each slice's moments are multiplied by the offset, a number
+where ``k`` is the Gauss axis and a three-term combination of neighbouring
+degrees where it is not (:func:`offset_face_moments`).  Nothing is
+differentiated.  Differentiating the slab rows of ``r`` instead lost up to
+6.8e-12, 9.7e-12 and 1.6e-11 of the table scale at orders 13, 14 and 16.
+
+This module holds the pieces that only the gradient needs; the route module
+calls them.
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any, cast
 
 import numpy as np
 
@@ -43,10 +58,7 @@ from volumential.mesh.lagrange import (
     barycentric_lagrange_weights,
     evaluate_lagrange_basis_1d_all,
 )
-from volumential.tables.identity.channels import (
-    HomogeneousChannel,
-    InverseDistanceChannel,
-)
+from volumential.tables.identity.channels import HomogeneousChannel
 from volumential.tables.identity.legendre import legendre_growth
 
 
@@ -57,6 +69,8 @@ __all__ = [
     "gradient_face_rule",
     "gradient_from_value_rows",
     "gradient_threshold",
+    "offset_channel_of",
+    "offset_face_moments",
     "target_derivative_of",
     "tensor_gradient_kernel",
     "value_channel",
@@ -73,7 +87,7 @@ __all__ = [
 #: selected rows, not a bound over whole tables.  An eighth or a sixteenth
 #: was measured at orders 13 to 20 too: it lowers the worst at orders 13 to
 #: 17 and 19 but raises it at 18 and 20, so the quarter is kept at every
-#: order.
+#: order.  The biharmonic's gradients use the same divisor.
 GRADIENT_THRESHOLD_DIVISOR = 4.0
 
 
@@ -84,16 +98,45 @@ def gradient_threshold(threshold: float) -> float:
 
 def target_derivative_of(channel: HomogeneousChannel) -> int | None:
     """The target axis *channel* differentiates along, or ``None``."""
-    if isinstance(channel, InverseDistanceChannel):
-        return channel.target_derivative
-    return None
+    return getattr(channel, "target_derivative", None)
 
 
 def value_channel(channel: HomogeneousChannel) -> HomogeneousChannel:
     """The potential channel whose moments *channel*'s are computed from."""
     if target_derivative_of(channel) is None:
         return channel
-    return InverseDistanceChannel()
+    return cast("HomogeneousChannel",
+                replace(cast("Any", channel), target_derivative=None))
+
+
+def offset_channel_of(channel: HomogeneousChannel) -> HomogeneousChannel | None:
+    """The channel ``k`` with *channel*'s kernel ``-(u_k - xi_k) k(r)``, if any."""
+    return getattr(channel, "offset_channel", None)
+
+
+def offset_face_moments(
+    moments: np.ndarray, axis: int | None, value: np.ndarray, n: int
+) -> np.ndarray:
+    """Moments of ``-offset`` times a kernel from the kernel's own face moments.
+
+    :arg moments: ``int P_b0(v0) P_b1(v1) k(r) dv``, of shape ``(m, m, N)``.
+    :arg axis: the in-face axis the offset runs along, or ``None`` where it
+        is constant on each face.
+    :arg value: per face, the constant offset (*axis* ``None``) or the
+        target's coordinate ``eta`` along *axis*, the offset being
+        ``v_axis - eta``.
+    :arg n: moments wanted per axis; needs ``m >= n``, and ``m > n`` along an
+        axis.
+    :returns: an array of shape ``(n, n, N)``.
+    """
+    if axis is None:
+        return -value * moments[:n, :n]
+    f = np.moveaxis(moments, axis, 0)[:, :n]
+    b = np.arange(n, dtype=np.float64)[:, None, None]
+    below = np.concatenate([np.zeros_like(f[:1]), f[:n - 1]])
+    # v P_b = ((b + 1) P_{b+1} + b P_{b-1}) / (2 b + 1)
+    out = value * f[:n] - ((b + 1.0) * f[1:n + 1] + b * below) / (2.0 * b + 1.0)
+    return np.moveaxis(out, 0, axis)
 
 
 def cardinal_derivative_matrix(nodes: np.ndarray) -> np.ndarray:
@@ -199,7 +242,6 @@ def tensor_gradient_kernel(
     :arg offset: source minus target along the derivative axis.
     :raises TypeError: for a channel without a target derivative.
     """
-    if not isinstance(channel, InverseDistanceChannel) or (
-            channel.target_derivative is None):
+    if target_derivative_of(channel) is None:
         raise TypeError("the channel has no target derivative")
-    return channel.gradient_kernel(r2, offset)
+    return cast("Any", channel).gradient_kernel(r2, offset)

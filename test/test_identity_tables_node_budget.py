@@ -400,7 +400,7 @@ def _check_rows_keep_their_routes(dim, kernel_type, q):
 @pytest.mark.parametrize(("dim", "kernel_type"), SUPPORTED_IDENTITY_KERNELS)
 def test_rows_within_the_budget_keep_their_routes_at_every_order(dim, kernel_type):
     top = 10 if dim == 3 else 16
-    if kernel_type.startswith("Laplace-D") and dim == 3:
+    if "-D" in kernel_type and dim == 3:
         top = 8
     for q in range(1, top + 1):
         _check_rows_keep_their_routes(dim, kernel_type, q)

@@ -263,9 +263,6 @@ def test_only_the_first_rung_is_built():
             DistancePowerChannel(scale=bad)
         with pytest.raises(ValueError, match="scale"):
             DistancePowerLogChannel(scale=bad)
-    with pytest.raises(NotImplementedError):
-        DistancePowerLogChannel().segment_gradient_moments(
-            np.array([0.5]), np.array([0.1]), 3, along=True)
     with pytest.raises(ValueError, match="distance moments"):
         DistancePowerChannel().segment_moments(np.array([0.5]), np.array([0.1]),
                                                4, 2)
@@ -996,8 +993,9 @@ def test_no_targets_give_an_empty_row_block(dim):
 
 
 def test_other_kernels_are_still_not_built():
-    for dim, kernel_type in ((3, "Biharmonic-Dx"), (2, "Yukawa"), (3, "Helmholtz"),
-                             (3, "Biharmonic-Dz"), (2, "Cahn-Hilliard")):
+    for dim, kernel_type in ((3, "Biharmonic-SrcDx"), (2, "Yukawa"),
+                             (3, "Helmholtz"), (2, "Biharmonic-Dz"),
+                             (2, "Cahn-Hilliard")):
         with pytest.raises(NotImplementedError, match="supported"):
             build_identity_table(dim, kernel_type, 3)
     with pytest.raises(NotImplementedError):

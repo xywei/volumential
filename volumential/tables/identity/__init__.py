@@ -15,8 +15,8 @@ for which neither is admissible is refused.  In 2D the faces are the edges of
 a square, which have closed forms, and the logarithm adds one rank-one term
 to the identity.  The biharmonic kernels (``r`` in 3D, ``r^2 log r`` in 2D)
 are the first rung of the polyharmonic ladder on the same recurrences.  The
-target gradients of the Laplace potential follow from the same moments by
-one integration by parts.
+target gradients of these potentials follow from the same moments by one
+integration by parts.
 
 The package is split along the three things a table depends on, so that later
 kernels and source regions are added without reshaping it:
@@ -29,7 +29,7 @@ kernels and source regions are added without reshaping it:
   ``log r`` and its target gradient, with the edge closed form and the 2D
   Euler identity;
 * :mod:`~volumential.tables.identity.polyharmonic`: the biharmonic channels,
-  ``r`` in 3D and ``r^2 log r`` in 2D;
+  ``r`` in 3D and ``r^2 log r`` in 2D, and their target gradients;
 * :mod:`~volumential.tables.identity.layout`: the conversion to
   :class:`~volumential.tables.table.NearFieldInteractionTable`'s layout and
   the public entry points.

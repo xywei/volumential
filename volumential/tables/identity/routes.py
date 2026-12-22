@@ -52,7 +52,10 @@ derivative of the potential's moments, on ``S_k`` rows the cardinal
 differentiation of the potential's slab row, on ``T`` rows Gauss quadrature
 of the derivative kernel.  The two faces normal to the derivative axis enter
 those rows with weight one, so ``V`` and ``S_k`` are admissible only where
-those faces are too.
+those faces are too.  The biharmonic's slab rows differentiate nothing: its
+derivative kernel is ``-(u_k - xi_k) / r``, the ``1/r`` kernel times a linear
+factor, so they take the ``1/r`` face moments, one degree more of them where
+the factor varies in the slices, and need no end faces.
 """
 
 from __future__ import annotations
@@ -74,6 +77,8 @@ from volumential.tables.identity.gradients import (
     gradient_face_rule,
     gradient_from_value_rows,
     gradient_threshold,
+    offset_channel_of,
+    offset_face_moments,
     target_derivative_of,
     tensor_gradient_kernel,
     value_channel,
@@ -263,6 +268,9 @@ class RouteSetup:
     :attr target_derivative: the target axis a 3D gradient table
         differentiates along, or ``None`` for the potential (the 2D routes
         read the axis from their channel and leave this ``None``).
+    :attr slab_order: moments per in-face axis of a slab's slices; ``None``
+        means *q_order*.  One more for a gradient whose slab rows multiply
+        the slices' moments by the offset along the derivative axis.
     :attr row_node_limit: most Gauss nodes per axis of a row that has no
         admissible route within the budget; ``None`` means *row_node_cap*,
         that is, no second plan.
@@ -282,6 +290,7 @@ class RouteSetup:
     face_node_cap: int
     quadrature_tolerance: float
     target_derivative: int | None = None
+    slab_order: int | None = None
     row_node_limit: int | None = None
     face_node_limit: int | None = None
 
@@ -435,7 +444,7 @@ def _slab_slices_admissible(
     slice by the recurrence where its growth is within the threshold, else
     semi-analytic within the face cap.
     """
-    n = setup.q_order
+    n = setup.slab_order or setup.q_order
     ok = np.zeros(xi.shape[0], dtype=bool)
     mk = counts.astype(np.int64)
     for m in np.unique(mk):
@@ -453,11 +462,12 @@ def _end_faces_admissible(xi: np.ndarray, setup: RouteSetup) -> np.ndarray:
 
     A gradient's slab row needs those two faces with weight one, solved by
     the slab rule (:func:`~volumential.tables.identity.gradients.
-    gradient_face_rule`), or semi-analytically within the face cap.
+    gradient_face_rule`), or semi-analytically within the face cap.  A
+    gradient with its own :attr:`RouteSetup.slab_order` does not use them.
     """
     axis = setup.target_derivative
     ok = np.ones(xi.shape[0], dtype=bool)
-    if axis is None:
+    if axis is None or setup.slab_order is not None:
         return ok
     n = setup.q_order
     others = [j for j in range(3) if j != axis]
@@ -565,7 +575,9 @@ def make_route_setup(
     scale, which only the certificate records, is the largest entry of its
     rows at every node of the box and at the 26 points of ``{-1, 0, 1}^3``
     other than the centre (face centres, edge midpoints, corners), taken by
-    their planned routes: the gradient vanishes at the centre.
+    their planned routes: the gradient vanishes at the centre.  Where the
+    potential grows with the distance, the far corner and the far point
+    along the derivative axis join them.
 
     :arg nodes: the cardinal nodes in the reference frame; the Gauss-Legendre
         nodes of order *q_order* by default.
@@ -617,15 +629,20 @@ def _gradient_route_setup(
     region: SourceRegion,
 ) -> RouteSetup:
     """The setup of a gradient channel from its potential's setup."""
-    nodes = value.nodes
+    nodes, n = value.nodes, value.q_order
     setup = replace(
         value, center_potential=channel.center_potential, target_derivative=axis,
         threshold_uncapped=gradient_threshold(value.threshold_uncapped),
-        threshold=gradient_threshold(value.threshold))
+        threshold=gradient_threshold(value.threshold),
+        slab_order=None if offset_channel_of(channel) is None else n + 1)
     grid = np.stack(np.meshgrid(nodes, nodes, nodes, indexing="ij"), axis=-1)
     rim = np.array([p for p in itertools.product((-1.0, 0.0, 1.0), repeat=3)
                     if p != (0.0, 0.0, 0.0)])
     targets = np.concatenate([grid.reshape(-1, 3), rim])
+    if value_channel(channel).degree > 0:
+        far = np.full((2, 3), _FAR_CORNER)
+        far[1] = np.where(np.arange(3) == axis, _FAR_CORNER, 0.0)
+        targets = np.concatenate([targets, far])
     largest = [0.0]
 
     def keep(_idx: np.ndarray, rows: np.ndarray) -> None:
@@ -675,10 +692,10 @@ def _slab_face_need(
     x: np.ndarray, k: int, m: int, setup: RouteSetup
 ) -> float:
     """Most semi-analytic face nodes a slice of slab *k* of the row *x* needs."""
+    n = setup.slab_order or setup.q_order
     h, e0, e1 = _slab_slices(x[None, :], k, m)
-    rec = _slab_face_growth(h, e0, e1, setup.q_order) <= setup.threshold
-    _, m_face = _semianalytic_choice(h, e0, e1, setup.q_order,
-                                     setup.quadrature_tolerance)
+    rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
+    _, m_face = _semianalytic_choice(h, e0, e1, n, setup.quadrature_tolerance)
     need = m_face[~rec]
     return float(need.max()) if need.size else 0.0
 
@@ -803,9 +820,13 @@ def _solve_faces(
     setup: RouteSetup,
     channel: HomogeneousChannel,
     counters: _Counters,
+    n_moments: int | None = None,
 ) -> np.ndarray:
-    """Face moments ``(n, n, N)`` of many face problems, by the chosen method."""
-    n = setup.q_order
+    """Face moments ``(n, n, N)`` of many face problems, by the chosen method.
+
+    ``n`` is *n_moments*, by default the setup's order.
+    """
+    n = setup.q_order if n_moments is None else n_moments
     n_faces = h.size
     out = np.empty((n, n, n_faces))
     rec = np.flatnonzero(recurrence)
@@ -911,17 +932,28 @@ def _rows_slab(
     """Route S_k with *m* Gauss nodes: rows ``(q, q, q, T)``, cardinal."""
     n = setup.q_order
     n_rows = xi.shape[0]
+    axis = setup.target_derivative
+    offset = offset_channel_of(channel)
     h, e0, e1 = _slab_slices(xi, k, m)
-    rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
-    moments = _solve_faces(h, e0, e1, rec, setup, channel, counters)
+    if offset is None:
+        rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
+        moments = _solve_faces(h, e0, e1, rec, setup, channel, counters)
+    else:
+        assert axis is not None
+        # the slice's place of the derivative axis; none if normal to it
+        place = None if axis == k else axis - (axis > k)
+        order = n + (place is not None)
+        rec = _slab_face_growth(h, e0, e1, order) <= setup.threshold
+        moments = offset_face_moments(
+            _solve_faces(h, e0, e1, rec, setup, offset, counters, order),
+            place, h if place is None else (e0, e1)[place], n)
     moments = moments.reshape(n, n, m, n_rows)
     partial = np.einsum("cs,abst->cabt", _cardinal_weights(setup, m), moments)
     rows = _to_cardinal(partial, (1, 2), setup.change_of_basis)
     perm = {0: (0, 1, 2, 3), 1: (1, 0, 2, 3), 2: (1, 2, 0, 3)}[k]
     counters.max_row_nodes = max(counters.max_row_nodes, m)
     out = channel.scale * np.transpose(rows, perm)
-    axis = setup.target_derivative
-    if axis is None:
+    if axis is None or offset is not None:
         return out
     return _slab_gradient(out, xi, axis, setup, channel, counters)
 

@@ -748,7 +748,7 @@ def test_orders_above_the_limit_are_refused_before_any_work(tmp_path):
 
 
 def test_other_kernels_are_still_not_built():
-    for dim, kernel_type in ((3, "Biharmonic-Dx"), (3, "Yukawa-Dx"),
+    for dim, kernel_type in ((3, "Biharmonic-SrcDx"), (3, "Yukawa-Dx"),
                              (3, "Laplace-SrcDx"), (2, "Laplace-Dz"),
                              (3, "Helmholtz")):
         with pytest.raises(NotImplementedError, match="supported"):

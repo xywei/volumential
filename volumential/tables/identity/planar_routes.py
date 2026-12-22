@@ -48,7 +48,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -57,7 +57,7 @@ from volumential.tables.identity.legendre import (
     gauss_rule,
     legendre_growth,
 )
-from volumential.tables.identity.log_channel import LogDistanceChannel, PlanarChannel
+from volumential.tables.identity.log_channel import PlanarChannel
 from volumential.tables.identity.region import SourceRegion
 from volumential.tables.identity.routes import (
     _FAR_CORNER,
@@ -144,7 +144,8 @@ def _value_channel(channel: PlanarChannel) -> PlanarChannel:
     """The potential channel whose moments *channel*'s are computed from."""
     if channel.target_derivative is None:
         return channel
-    return LogDistanceChannel()
+    return cast("PlanarChannel",
+                replace(cast("Any", channel), target_derivative=None))
 
 
 def make_planar_route_setup(
@@ -169,7 +170,8 @@ def make_planar_route_setup(
     for the unit box (``b = 1``), with its log term (if any); for a
     gradient, which vanishes at the centre, the largest entry of the rows at
     every node of the box and at its corners and edge midpoints (at
-    ``q = 1`` the centre is the only node).
+    ``q = 1`` the centre is the only node), and at the same far corner where
+    the potential grows with the distance.
 
     :arg nodes: the cardinal nodes in the reference frame; the Gauss-Legendre
         nodes of order *q_order* by default.
@@ -186,9 +188,9 @@ def make_planar_route_setup(
         center_target, provisional, value, region, _Counters()
     )
     value_targets = center_target
+    far = np.full((1, 2), _FAR_CORNER)
+    counts = _strip_node_counts(far, n, config.quadrature_tolerance)[0]
     if value.degree > 0:
-        far = np.full((1, 2), _FAR_CORNER)
-        counts = _strip_node_counts(far, n, config.quadrature_tolerance)[0]
         far_row = _rows_tensor(
             far, (int(counts[0]), int(counts[1])), provisional, value, _Counters()
         )
@@ -198,7 +200,6 @@ def make_planar_route_setup(
     uncapped = max(1.0, config.error_target / (_UNIT_ROUNDOFF * amp**2 * kappa))
     tau = min(config.route_threshold_cap, uncapped)
 
-    row_targets = center_target
     if channel.target_derivative is None:
         row, row_targets = value_row, value_targets
     else:
@@ -211,6 +212,13 @@ def make_planar_route_setup(
         ])
         targets = np.concatenate([grid.reshape(-1, 2), rim])
         row = _rows_identity(targets, provisional, channel, region, _Counters())
+        row_targets = targets
+        if value.degree > 0:
+            far_row = _rows_tensor(
+                far, (int(counts[0]), int(counts[1])), provisional, channel,
+                _Counters())
+            row = np.concatenate([row, far_row], axis=-1)
+            row_targets = np.concatenate([targets, far])
     half = 0.5
     if channel.has_log_term:
         row = row + channel.scale * np.log(half) * channel.log_term(row_targets, c)

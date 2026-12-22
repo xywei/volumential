@@ -148,6 +148,8 @@ def test_default_table_cache_dir_xdg_and_fallback(fp64_queue, tmp_path, monkeypa
         (3, "Laplace", 1.0, 0),
         (3, "Laplace-Dz", 2.0, 0),
         (3, "Biharmonic", 2.0, 1),
+        (2, "Biharmonic-Dy", 1.0, 1),
+        (3, "Biharmonic-Dx", 2.0, 1),
     ],
 )
 def test_table_manager_auto_routes_to_identity_without_opencl(
@@ -243,6 +245,86 @@ def test_volume_potential_source_biharmonic_uses_canonical_cache_key(
             "SELECT kernel_type FROM nearfield_cache WHERE dim=?", (dim,)
         ).fetchall()
         assert [r[0] for r in row] == ["Biharmonic"]
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_volume_potential_source_biharmonic_gradients_use_identity_tables(
+    fp64_queue, tmp_path, monkeypatch, dim
+):
+    """VolumePotentialSource gets a biharmonic gradient table per level."""
+    actx = create_array_context(fp64_queue)
+    names = [f"Biharmonic-D{a}" for a in "xyz"[:dim]]
+    vol_src = VolumePotentialSource.from_box(
+        actx,
+        q_order=2,
+        nlevels=2,
+        dim=dim,
+        table_cache_path=tmp_path / "biharmonic_gradients.sqlite",
+    )
+    # an adaptive tree's leaves span levels; the uniform tree has one
+    levels = [1, 2]
+    monkeypatch.setattr(vol_src, "_active_leaf_level_range", lambda: (1, 2))
+    for axis in range(dim):
+        knl = AxisTargetDerivative(axis, BiharmonicKernel(dim))
+        tables = vol_src._get_table_for_kernel(knl, {}, fp64_queue)
+        assert [tbl.source_box_level for tbl in tables] == levels
+        for tbl in tables:
+            assert tbl.provenance_method == "identity"
+            assert tbl.integral_knl == knl
+    rows = vol_src.table_manager.datafile.execute(
+        "SELECT kernel_type, source_box_level FROM nearfield_cache"
+    ).fetchall()
+    want = sorted((name, level) for name in names for level in levels)
+    assert sorted(map(tuple, rows)) == want
+
+
+def test_volume_potential_source_reads_older_biharmonic_gradient_records(
+    fp64_queue, tmp_path
+):
+    """A read-only cache written before these names existed is still served."""
+    actx = create_array_context(fp64_queue)
+    path = tmp_path / "older.sqlite"
+    knl = AxisTargetDerivative(0, BiharmonicKernel(2))
+    config = DuffyBuildConfig(regular_quad_order=6, radial_quad_order=21)
+    level = 1
+
+    def source(manager):
+        return VolumePotentialSource.from_box(
+            actx, q_order=1, nlevels=2, dim=2, table_manager=manager
+        )
+
+    with NearFieldInteractionTableManager(
+        str(path), root_extent=1.0, progress_bar=False
+    ) as mgr:
+        # the slot earlier releases stored this kernel's Duffy table in
+        mgr.get_table(
+            2,
+            repr(knl),
+            1,
+            source_box_level=level,
+            sumpy_knl=knl,
+            queue=fp64_queue,
+            build_config=config,
+        )
+    with NearFieldInteractionTableManager(
+        str(path), root_extent=1.0, read_only=True, progress_bar=False
+    ) as mgr:
+        with pytest.warns(RuntimeWarning, match="earlier release"):
+            table = source(mgr)._get_table_for_kernel(knl, {}, fp64_queue)
+        assert table.build_method == "DuffyRadial"
+    with NearFieldInteractionTableManager(
+        str(path), root_extent=1.0, progress_bar=False
+    ) as mgr, warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        table = source(mgr)._get_table_for_kernel(knl, {}, fp64_queue)
+        assert table.provenance_method == "identity"
+    # with the new record there, a read-only cache serves it
+    with NearFieldInteractionTableManager(
+        str(path), root_extent=1.0, read_only=True, progress_bar=False
+    ) as mgr, warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        table = source(mgr)._get_table_for_kernel(knl, {}, fp64_queue)
+        assert table.provenance_method == "identity"
 
 
 def test_volume_potential_source_3d_gradients_use_identity_tables(

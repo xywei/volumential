@@ -846,12 +846,13 @@ def test_tensor_rows_keep_their_node_counts():
 
 def test_inputs_are_validated():
     # 2D Laplace and its target gradient, the 3D target gradient and the
-    # biharmonic in 2D and 3D are built (test_identity_tables_2d,
-    # test_identity_tables_gradient3d, test_identity_tables_biharmonic)
+    # biharmonic with its gradients in 2D and 3D are built (test_identity_tables_2d,
+    # test_identity_tables_gradient3d, test_identity_tables_biharmonic,
+    # test_identity_tables_biharmonic_gradients)
     with pytest.raises(NotImplementedError, match="supported"):
         build_identity_table(2, "Yukawa", 3)
     with pytest.raises(NotImplementedError, match="supported"):
-        build_identity_table(3, "Biharmonic-Dx", 3)
+        build_identity_table(3, "Biharmonic-SrcDx", 3)
     with pytest.raises(NotImplementedError):
         build_identity_table(3, "Yukawa", 3)
     with pytest.raises(ValueError):

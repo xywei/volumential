@@ -11,6 +11,33 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#NNN](https://github.com/xywei/volumential/pull/NNN): build the first
+  derivatives of the biharmonic potential by the identity builder, in 2D
+  (`Biharmonic-Dx`, `Biharmonic-Dy`) and 3D (those and `Biharmonic-Dz`), and
+  its source derivatives from them. `builder="auto"` does this at orders 1 to
+  16. The table manager now knows these names and `Biharmonic-SrcDx`,
+  `Biharmonic-SrcDy` and `Biharmonic-SrcDz`. A directional source derivative
+  along a constant vector is assembled the same way, from a `sumpy_knl`.
+  {class}`~volumential.source.VolumePotentialSource` uses these tables, one
+  per source box level. The rows are within 1.5e-12 (3D) and 3e-14 (2D) of the
+  table's largest entry on the hardest rows of every order measured. At order
+  8 a 3D table takes about 1 second to build instead of 3 minutes, and 0.4 GB
+  instead of 1.2 GB ({doc}`benchmarks/identity-biharmonic`).
+  **What changes for existing callers:** these tables, requested without a
+  `build_config`, change by the error of Duffy quadrature at its default
+  orders (2e-8 of the largest entry at order 5 and 4e-6 at order 8, in 3D). A
+  Duffy record of a source derivative is replaced once, on its first automatic
+  request, with a `WARNING`; a read-only cache serves it with a
+  `RuntimeWarning`. `VolumePotentialSource` stored the target derivatives in a
+  slot named by the kernel's `repr`, and now asks for `Biharmonic-Dx` and so
+  on: a writable cache builds the new tables beside the old records, and a
+  read-only cache with only an old record serves it with a `RuntimeWarning`.
+  The source derivatives also store their base tables, so the cache grows by
+  one table for each axis and level used. Pass `builder="duffy"` or a
+  `build_config` to keep Duffy quadrature. The cache schema stays 5.0
+  ({ref}`requests-auto-builds-by-identity`,
+  {ref}`requests-auto-builds-by-recipe`).
+
 : [#364](https://github.com/xywei/volumential/pull/364): let the table
   manager's automatic builder assemble Helmholtz and Yukawa potentials, in 2D
   and 3D, from windowed channels instead of building them by Duffy

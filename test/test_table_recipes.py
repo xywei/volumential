@@ -16,6 +16,7 @@ import pytest
 from sumpy.kernel import (
     AxisSourceDerivative,
     AxisTargetDerivative,
+    BiharmonicKernel,
     DirectionalSourceDerivative,
     HelmholtzKernel,
     LaplaceKernel,
@@ -50,12 +51,15 @@ AXES = "xyz"
 EPS = np.finfo(np.float64).eps
 
 
-def _source(dim, axis):
-    return AxisSourceDerivative(axis, LaplaceKernel(dim))
+BASES = {"Laplace": LaplaceKernel, "Biharmonic": BiharmonicKernel}
 
 
-def _directional(dim, name="n"):
-    return DirectionalSourceDerivative(LaplaceKernel(dim), name)
+def _source(dim, axis, family="Laplace"):
+    return AxisSourceDerivative(axis, BASES[family](dim))
+
+
+def _directional(dim, name="n", family="Laplace"):
+    return DirectionalSourceDerivative(BASES[family](dim), name)
 
 
 def _full(table):
@@ -94,9 +98,13 @@ def _slot(mgr, dim, kernel_type, q_order):
 
 @pytest.mark.parametrize(("dim", "axis"), [(2, 0), (2, 1), (3, 0), (3, 1), (3, 2)])
 @pytest.mark.parametrize("q", [1, 2, 3])
-def test_source_derivative_is_minus_the_target_derivative_bitwise(dim, axis, q):
-    base, _ = build_identity_table(dim, f"Laplace-D{AXES[axis]}", q)
-    table, provenance = build_recipe_table(_source(dim, axis), q)
+@pytest.mark.parametrize("family", BASES)
+def test_source_derivative_is_minus_the_target_derivative_bitwise(
+    dim, axis, q, family
+):
+    name = f"{family}-D{AXES[axis]}"
+    base, _ = build_identity_table(dim, name, q)
+    table, provenance = build_recipe_table(_source(dim, axis, family), q)
     ids, values = table.get_reduced_table_data()
     base_ids, base_values = base.get_reduced_table_data()
     np.testing.assert_array_equal(ids, base_ids)
@@ -104,7 +112,7 @@ def test_source_derivative_is_minus_the_target_derivative_bitwise(dim, axis, q):
     np.testing.assert_array_equal(_full(table), -_full(base))
     np.testing.assert_array_equal(table.mode_normalizers, base.mode_normalizers)
     assert table.build_method == EXTERNAL_TABLE_BUILD_METHOD
-    assert provenance["base0_kernel_type"] == f"Laplace-D{AXES[axis]}"
+    assert provenance["base0_kernel_type"] == name
 
 
 @pytest.mark.parametrize(
@@ -119,14 +127,15 @@ def test_source_derivative_is_minus_the_target_derivative_bitwise(dim, axis, q):
         (2.0, 0.0, 2.0),
     ],
 )
-def test_directional_derivative_is_the_sum_of_its_axes(direction):
+@pytest.mark.parametrize("family", BASES)
+def test_directional_derivative_is_the_sum_of_its_axes(direction, family):
     dim, q = len(direction), 2 if len(direction) == 3 else 3
     axes = [
-        _full(build_identity_table(dim, f"Laplace-D{AXES[a]}", q)[0])
+        _full(build_identity_table(dim, f"{family}-D{AXES[a]}", q)[0])
         for a in range(dim)
     ]
     table, provenance = build_recipe_table(
-        _directional(dim), q, source_direction=direction
+        _directional(dim, family=family), q, source_direction=direction
     )
     want = -sum(n * t for n, t in zip(direction, axes, strict=True))
     scale = max(np.max(np.abs(t)) for t in axes) * np.max(np.abs(direction))
@@ -136,7 +145,7 @@ def test_directional_derivative_is_the_sum_of_its_axes(direction):
     # at the stored entries the bases are the same numbers
     ids, values = table.get_reduced_table_data()
     np.testing.assert_allclose(values, want[ids], rtol=0, atol=8 * EPS * scale)
-    assert provenance["terms"].count("Laplace-D") == np.count_nonzero(direction)
+    assert provenance["terms"].count(f"{family}-D") == np.count_nonzero(direction)
     np.testing.assert_array_equal(table.symmetry_source_direction, direction)
 
 
@@ -247,6 +256,8 @@ def test_only_the_exact_kernels_have_a_recipe():
     for knl in (
         lap3,
         AxisTargetDerivative(0, lap3),
+        AxisTargetDerivative(0, BiharmonicKernel(3)),
+        AxisSourceDerivative(0, _source(2, 1, "Biharmonic")),
         AxisSourceDerivative(0, YukawaKernel(3)),
         AxisSourceDerivative(0, AxisSourceDerivative(1, lap3)),
         AxisTargetDerivative(0, _source(3, 0)),
@@ -318,6 +329,18 @@ def test_a_source_direction_is_read_from_every_spelling():
         pytest.param(_source(2, 0), None, id="source-2d"),
         pytest.param(_directional(3), (0.3, 0.4, -1.2), id="directional-3d"),
         pytest.param(_directional(2), (0.6, -0.8), id="directional-2d"),
+        pytest.param(_source(3, 2, "Biharmonic"), None, id="biharmonic-3d"),
+        pytest.param(_source(2, 0, "Biharmonic"), None, id="biharmonic-2d"),
+        pytest.param(
+            _directional(3, family="Biharmonic"),
+            (0.3, 0.4, -1.2),
+            id="biharmonic-directional-3d",
+        ),
+        pytest.param(
+            _directional(2, family="Biharmonic"),
+            (0.6, -0.8),
+            id="biharmonic-directional-2d",
+        ),
         pytest.param(biot_savart(0, 1), None, id="biot-savart-plus"),
         pytest.param(biot_savart(0, 2), None, id="biot-savart-minus"),
         pytest.param(ConstantKernel(3), None, id="constant-3d"),
@@ -435,6 +458,36 @@ _CONFIG = IdentityBuildConfig(max_q_order=4)
                 {},
             ),
             (
+                "biharmonic-source",
+                "biharmonic-source-derivative",
+                3,
+                "Biharmonic-SrcDz",
+                16,
+                {},
+                {},
+            ),
+            (
+                "biharmonic-source-any-name",
+                "biharmonic-source-derivative",
+                2,
+                "mine",
+                3,
+                {"sumpy_knl": _source(2, 1, "Biharmonic")},
+                {},
+            ),
+            (
+                "biharmonic-directional",
+                "biharmonic-directional-source-derivative",
+                3,
+                "mine",
+                3,
+                {
+                    "sumpy_knl": _directional(3, family="Biharmonic"),
+                    "symmetry_source_direction": _VEC,
+                },
+                {},
+            ),
+            (
                 "biot-savart",
                 "biot-savart",
                 3,
@@ -509,6 +562,35 @@ _CONFIG = IdentityBuildConfig(max_q_order=4)
             # one disqualifier each
             ("source-above-limit", None, 3, "Laplace-SrcDx", 15, {}, {}),
             ("source-2d-above-limit", None, 2, "Laplace-SrcDx", 17, {}, {}),
+            ("biharmonic-above-limit", None, 3, "Biharmonic-SrcDx", 17, {}, {}),
+            ("biharmonic-axis-out-of-range", None, 2, "Biharmonic-SrcDz", 3, {}, {}),
+            (
+                "biharmonic-other-family",
+                None,
+                3,
+                "Biharmonic-SrcDx",
+                3,
+                {"sumpy_knl": _source(3, 0)},
+                {},
+            ),
+            (
+                "biharmonic-build-config",
+                None,
+                3,
+                "Biharmonic-SrcDx",
+                3,
+                {"build_config": _fast_cfg()},
+                {},
+            ),
+            (
+                "biharmonic-no-direction",
+                None,
+                2,
+                "mine",
+                3,
+                {"sumpy_knl": _directional(2, family="Biharmonic")},
+                {},
+            ),
             (
                 "biot-savart-above-limit",
                 None,
@@ -753,6 +835,29 @@ def test_a_record_of_another_recipe_in_the_slot_is_replaced(tmp_path):
         np.testing.assert_array_equal(other.data, -first.data)
 
 
+def test_a_biharmonic_source_derivative_is_built_per_level(tmp_path):
+    # no level law: each level's table comes from that level's base
+    with _manager(tmp_path) as mgr:
+        for level in (0, 2):
+            table, recomputed = mgr.get_table(
+                2, "Biharmonic-SrcDy", 2, source_box_level=level
+            )
+            assert recomputed is True
+            base, _ = build_identity_table(
+                2, "Biharmonic-Dy", 2, source_box_level=level
+            )
+            assert table.source_box_extent == 0.5**level
+            np.testing.assert_array_equal(
+                table.get_reduced_table_data()[1], -base.get_reduced_table_data()[1]
+            )
+            stored = mgr.datafile.execute(
+                "SELECT COUNT(*) FROM nearfield_cache "
+                "WHERE kernel_type='Biharmonic-Dy' AND source_box_level=?",
+                (level,),
+            ).fetchone()
+            assert stored[0] == 1
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.complex128])
 def test_recipe_tables_of_other_dtypes_are_casts(tmp_path, dtype):
     ref, _ = build_recipe_table(_source(2, 0), 3)
@@ -778,6 +883,7 @@ def test_recipe_tables_of_other_dtypes_are_casts(tmp_path, dtype):
     ("kernel_type", "kwargs"),
     [
         ("Laplace-SrcDx", {}),
+        ("Biharmonic-SrcDx", {}),
         ("Constant", {}),
         # the name a volume potential source asks by
         (repr(_source(2, 0)), {"sumpy_knl": _source(2, 0)}),
@@ -894,8 +1000,9 @@ def test_a_recipe_record_is_refused_to_a_kernel_without_a_recipe(
         mgr.get_table(2, "mine", 1, sumpy_knl=mixed)
 
 
+@pytest.mark.parametrize("family", BASES)
 def test_volume_potential_source_gets_source_derivatives_by_recipe(
-    fp64_queue, tmp_path
+    fp64_queue, tmp_path, family
 ):
     from volumential import VolumePotentialSource, create_array_context
 
@@ -906,9 +1013,10 @@ def test_volume_potential_source_gets_source_derivatives_by_recipe(
         dim=2,
         table_cache_path=tmp_path / "source.sqlite",
     )
-    knl = _source(2, 1)
+    knl = _source(2, 1, family)
     table = source._get_table_for_kernel(knl, {}, fp64_queue)
     assert table.provenance_method == "recipe"
+    assert table.provenance_base0_kernel_type == f"{family}-Dy"
     # the slot such a source has always used, which an older cache may hold
     assert _slot(source.table_manager, 2, repr(knl), 2) is not None
 
