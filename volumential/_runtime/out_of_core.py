@@ -58,7 +58,7 @@ _DISCRETE_GPU_MIN_WORKING_SET_BYTES = 8 * 1024 * 1024
 _DISCRETE_GPU_MIN_CHUNK_BYTES = 512 * 1024
 _DISCRETE_GPU_MIN_CHUNK_BOXES = 64
 _DISCRETE_GPU_MIN_TARGET_CHUNKS = 16
-_DISCRETE_GPU_MAX_TARGET_CHUNKS = 32
+_DISCRETE_GPU_MAX_TARGET_CHUNKS = 256
 _DISCRETE_GPU_DEFAULT_L2_BYTES = 2 * 1024 * 1024
 
 
@@ -121,6 +121,19 @@ def _device_l2_cache_bytes(device: Any | None) -> int:
     return _DISCRETE_GPU_DEFAULT_L2_BYTES
 
 
+def _device_max_mem_alloc_bytes(device: Any | None) -> int | None:
+    """Return single-buffer ``CL_DEVICE_MAX_MEM_ALLOC_SIZE`` limit, or ``None``."""
+    if device is None:
+        return None
+    try:
+        val = int(getattr(device, "max_mem_alloc_size", 0) or 0)
+        if val > 0:
+            return val
+    except Exception:
+        pass
+    return None
+
+
 def _choose_initial_chunk_boxes(
     *,
     n_leaves: int,
@@ -159,7 +172,9 @@ def _choose_initial_chunk_boxes(
         return max_boxes_upper
 
     l2_bytes = _device_l2_cache_bytes(device)
-    target_chunk_bytes = min(8 * 1024 * 1024, max(2 * 1024 * 1024, 4 * l2_bytes))
+    target_chunk_bytes = min(
+        64 * 1024 * 1024, max(8 * 1024 * 1024, 4 * l2_bytes)
+    )
     raw_chunks = math.ceil(full_problem_bytes / float(target_chunk_bytes))
     desired_chunks = max(
         _DISCRETE_GPU_MIN_TARGET_CHUNKS,
@@ -397,8 +412,9 @@ def _analytic_morton_halo_boxes(
     reach = 1 if halo_scope == "list1" else 3
     domain_side = max(1, round(n_leaves ** (1.0 / dim)))
     sides = _morton_brick_sides(dim, chunk_boxes)
-    brick_vol = math.prod(sides)
-    expanded_vol = math.prod(min(domain_side, s + 2 * reach) for s in sides)
+    clamped = tuple(min(domain_side, s) for s in sides)
+    brick_vol = math.prod(clamped)
+    expanded_vol = math.prod(min(domain_side, s + 2 * reach) for s in clamped)
     shell = max(0, expanded_vol - brick_vol)
     if brick_vol != chunk_boxes:
         shell = math.ceil(shell * 1.15)
@@ -429,6 +445,8 @@ def _prepare_stream_budget(
     operator_bytes: int,
     n_input_fields: int,
     n_output_fields: int,
+    *,
+    max_single_alloc_bytes: int | None = None,
 ) -> tuple[int, int, int, int, int]:
     """Compute budget tuple ``(chunk_bpb, halo_bpb, full_bytes, usable, max_b)``."""
     bytes_per_box = dofs_per_box * config.precision_bytes
@@ -444,10 +462,16 @@ def _prepare_stream_budget(
     max_boxes_upper = min(
         n_leaves, (usable_vram // config.n_ring_slots) // chunk_bpb
     )
+    if max_single_alloc_bytes is not None and max_single_alloc_bytes > 0:
+        max_field_bpb = max(n_input_fields, n_output_fields) * bytes_per_box
+        max_boxes_upper = min(
+            max_boxes_upper, max_single_alloc_bytes // max_field_bpb
+        )
     if max_boxes_upper < config.min_boxes_per_chunk:
         raise VRAMBudgetExceeded(
             f"max_vram_bytes={config.max_vram_bytes} (operator={operator_bytes}, "
-            f"n_ring_slots={config.n_ring_slots}) cannot fit even "
+            f"n_ring_slots={config.n_ring_slots}, "
+            f"max_single_alloc={max_single_alloc_bytes}) cannot fit even "
             f"min_boxes_per_chunk={config.min_boxes_per_chunk} boxes "
             f"({chunk_bpb} bytes/box)"
         )
@@ -539,6 +563,8 @@ def _plan_synthetic_stream(
 ) -> SubtreeChunkPlan:
     """Analytically plan Morton chunks for a ``SyntheticTreeGeometry``."""
     n_leaves = geom.n_leaves
+    device = _resolve_opencl_device(queue)
+    max_single_alloc = _device_max_mem_alloc_bytes(device)
     chunk_bpb, halo_bpb, full_problem_bytes, usable_vram, max_boxes_upper = (
         _prepare_stream_budget(
             config,
@@ -547,11 +573,19 @@ def _plan_synthetic_stream(
             operator_bytes,
             n_input_fields,
             n_output_fields,
+            max_single_alloc_bytes=max_single_alloc,
         )
+    )
+    single_field_bpb = max(n_input_fields, n_output_fields) * (
+        dofs_per_box * config.precision_bytes
     )
     if (
         target_chunks is None
         and config.n_ring_slots * full_problem_bytes <= usable_vram
+        and (
+            max_single_alloc is None
+            or n_leaves * single_field_bpb <= max_single_alloc
+        )
     ):
         chosen_boxes = n_leaves
     else:
@@ -574,17 +608,37 @@ def _plan_synthetic_stream(
         chosen_boxes = -1
         while cand >= config.min_boxes_per_chunk:
             h_est = _analytic_morton_halo_boxes(geom.dim, n_leaves, cand, halo_scope)
+            rem = n_leaves % cand
+            if rem > 0 and cand < n_leaves:
+                h_est = max(
+                    h_est,
+                    _analytic_morton_halo_boxes(geom.dim, n_leaves, rem, halo_scope),
+                )
             req = (
                 config.n_ring_slots * (cand * chunk_bpb + h_est * halo_bpb)
                 + operator_bytes
             )
-            if req <= config.max_vram_bytes:
+            single_ok = max_single_alloc is None or (
+                cand * single_field_bpb <= max_single_alloc
+                and h_est * halo_bpb <= max_single_alloc
+            )
+            if req <= config.max_vram_bytes and single_ok:
                 chosen_boxes = cand
                 break
             if cand == config.min_boxes_per_chunk:
                 break
+            eff_req = req
+            if max_single_alloc is not None and h_est * halo_bpb > max_single_alloc:
+                halo_ratio = (h_est * halo_bpb) / float(max_single_alloc)
+                eff_req = max(
+                    eff_req, operator_bytes + math.ceil(usable_vram * halo_ratio)
+                )
             cand = _shrink_chunk_candidate(
-                cand, req, operator_bytes, usable_vram, config.min_boxes_per_chunk
+                cand,
+                eff_req,
+                operator_bytes,
+                usable_vram,
+                config.min_boxes_per_chunk,
             )
         if chosen_boxes < config.min_boxes_per_chunk:
             raise VRAMBudgetExceeded(
@@ -714,6 +768,8 @@ def plan_subtree_stream(
     )
     n_leaves = int(morton_leaf_order.shape[0])
 
+    device = _resolve_opencl_device(queue)
+    max_single_alloc = _device_max_mem_alloc_bytes(device)
     chunk_bpb, halo_bpb, full_problem_bytes, usable_vram, max_boxes_upper = (
         _prepare_stream_budget(
             config,
@@ -722,7 +778,11 @@ def plan_subtree_stream(
             operator_bytes,
             n_input_fields,
             n_output_fields,
+            max_single_alloc_bytes=max_single_alloc,
         )
+    )
+    single_field_bpb = max(n_input_fields, n_output_fields) * (
+        dofs_per_box * config.precision_bytes
     )
 
     scopes = (
@@ -730,11 +790,18 @@ def plan_subtree_stream(
         if halo_scope == "all"
         else (halo_scope,)
     )
-    parts = [getattr(active_plan, f"query_{sc}_pairs")(queue=None) for sc in scopes]
-    ts = [t for t, _ in parts if t.size > 0]
-    ss = [s for _, s in parts if s.size > 0]
-    scope_t = np.concatenate(ts) if ts else np.empty(0, dtype=np.int32)
-    scope_s = np.concatenate(ss) if ss else np.empty(0, dtype=np.int32)
+    pairs_by_scope = {
+        sc: getattr(active_plan, f"query_{sc}_pairs")(queue=None) for sc in scopes
+    }
+    ts = [t for t, _ in pairs_by_scope.values() if t.size > 0]
+    ss = [s for _, s in pairs_by_scope.values() if s.size > 0]
+    if len(ts) == 1:
+        scope_t, scope_s = ts[0], ss[0]
+    elif ts:
+        scope_t, scope_s = np.concatenate(ts), np.concatenate(ss)
+    else:
+        scope_t = np.empty(0, dtype=np.int32)
+        scope_s = np.empty(0, dtype=np.int32)
     n_boxes = geom.n_boxes
 
     def _exact_req_bytes(
@@ -778,13 +845,23 @@ def plan_subtree_stream(
     chosen_meta = None
     while cand >= config.min_boxes_per_chunk:
         attempt = _exact_req_bytes(cand)
-        if attempt[4] <= config.max_vram_bytes:
+        single_ok = max_single_alloc is None or (
+            attempt[2] * single_field_bpb <= max_single_alloc
+            and attempt[3] * halo_bpb <= max_single_alloc
+        )
+        if attempt[4] <= config.max_vram_bytes and single_ok:
             chosen_meta = attempt
             break
         if cand == config.min_boxes_per_chunk:
             break
+        eff_req = attempt[4]
+        if max_single_alloc is not None and attempt[3] * halo_bpb > max_single_alloc:
+            halo_ratio = (attempt[3] * halo_bpb) / float(max_single_alloc)
+            eff_req = max(
+                eff_req, operator_bytes + math.ceil(usable_vram * halo_ratio)
+            )
         cand = _shrink_chunk_candidate(
-            cand, attempt[4], operator_bytes, usable_vram,
+            cand, eff_req, operator_bytes, usable_vram,
             config.min_boxes_per_chunk, preserve_pow2=True,
         )
 
@@ -797,7 +874,13 @@ def plan_subtree_stream(
 
     leaf_ranges, box_ranges, _, _, _ = chosen_meta
     halo_specs = extract_subtree_halos(
-        geom, box_ranges, plan=active_plan, ordering="morton", queue=None
+        geom,
+        box_ranges,
+        plan=active_plan,
+        ordering="morton",
+        queue=None,
+        scopes=scopes,
+        precomputed_pairs=pairs_by_scope,
     )
     max_chunk = max(int(s.owned_leaves.shape[0]) for s in halo_specs)
     max_halo = max(
@@ -1107,9 +1190,10 @@ def _allocate_output_array(
         )
         base_dir.mkdir(parents=True, exist_ok=True)
         mm_path = base_dir / f"volumential_ooc_out_{uuid.uuid4().hex}.dat"
+        # A freshly created mode='w+' memmap file is OS-guaranteed zero-filled;
+        # avoid eager mm[...] = 0 + flush() which faults the entire multi-GiB
+        # file into host page cache before streaming even starts.
         mm = np.memmap(mm_path, dtype=dtype, mode="w+", shape=shape)
-        mm[...] = 0
-        mm.flush()
         return mm, True
     return np.zeros(shape, dtype=dtype), False
 
@@ -2428,12 +2512,19 @@ class List1ChunkContext:
     n_halo: int
 
 
-def _build_chunk_list1_contexts(plan: SubtreeChunkPlan) -> list[List1ChunkContext]:
+def _build_chunk_list1_contexts(
+    plan: SubtreeChunkPlan,
+    *,
+    list1_pairs: tuple[np.ndarray, np.ndarray] | None = None,
+) -> list[List1ChunkContext]:
     """Extract exact disjoint per-chunk List-1 pair contexts."""
     assert plan.traversal_plan is not None
     active_plan = plan.traversal_plan
     geom = active_plan.geometry
-    all_t, all_s = active_plan.query_list1_pairs(queue=None)
+    if list1_pairs is not None:
+        all_t, all_s = list1_pairs
+    else:
+        all_t, all_s = active_plan.query_list1_pairs(queue=None)
     chunk_of_box = np.full(geom.n_boxes, -1, dtype=np.int32)
     for ch in plan.chunks:
         chunk_of_box[ch.owned_boxes] = ch.chunk_index

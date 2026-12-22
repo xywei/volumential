@@ -405,7 +405,11 @@ def _build_list3_by_level_host(
         uniq_tboxes = np.ascontiguousarray(
             target_boxes_host[uniq_pos_i32], dtype=np.int32
         )
-        starts = np.zeros(uniq_pos_i32.size + 1, dtype=np.int32)
+        total_l3 = int(counts.sum())
+        st_dtype: Any = (
+            np.int32 if total_l3 <= np.iinfo(np.int32).max else np.int64
+        )
+        starts = np.zeros(uniq_pos_i32.size + 1, dtype=st_dtype)
         np.cumsum(counts, out=starts[1:])
 
         tboxes_by_lev.append(uniq_tboxes)
@@ -2033,11 +2037,28 @@ def _execute_list1_out_of_core_field(
     real_dofs_per_box = n_q * (2 if is_complex else 1)
 
     # Pack leaf values into (n_leaves, real_dofs_per_box) real view.
-    src_box_idx = (
-        box_src_starts[leaf_ids, None].astype(np.intp)
-        + np.arange(n_q, dtype=np.intp)[None, :]
+    # Fast zero-allocation slice when leaf source starts are contiguous in
+    # tree order (avoiding an O(n_leaves * n_q) int64 index table).
+    leaf_src_starts = box_src_starts[leaf_ids].astype(np.intp, copy=False)
+    src_is_contiguous = bool(
+        n_leaves > 0
+        and field_host.ndim == 1
+        and (
+            n_leaves == 1
+            or np.all(np.diff(leaf_src_starts) == n_q)
+        )
     )
-    src_leaves = np.ascontiguousarray(field_host[src_box_idx])
+    if src_is_contiguous:
+        s0 = int(leaf_src_starts[0])
+        src_leaves = np.ascontiguousarray(
+            field_host[s0 : s0 + n_leaves * n_q].reshape(n_leaves, n_q)
+        )
+    else:
+        src_box_idx = (
+            leaf_src_starts[:, None]
+            + np.arange(n_q, dtype=np.intp)[None, :]
+        )
+        src_leaves = np.ascontiguousarray(field_host[src_box_idx])
     if is_complex:
         src_stream = np.ascontiguousarray(
             src_leaves.view(real_dtype).reshape(n_leaves, real_dofs_per_box)
@@ -2313,11 +2334,23 @@ def _execute_list1_out_of_core_field(
             out_stream_arr, dtype=out_dtypes[0]
         ).reshape(n_leaves, n_q)
     full_pot_host = np.zeros(int(tree.ntargets), dtype=out_dtypes[0])
-    tgt_box_idx = (
-        box_tgt_starts[leaf_ids, None].astype(np.intp)
-        + np.arange(n_q, dtype=np.intp)[None, :]
+    leaf_tgt_starts = box_tgt_starts[leaf_ids].astype(np.intp, copy=False)
+    tgt_is_contiguous = bool(
+        n_leaves > 0
+        and (
+            n_leaves == 1
+            or np.all(np.diff(leaf_tgt_starts) == n_q)
+        )
     )
-    full_pot_host[tgt_box_idx] = out_leaves
+    if tgt_is_contiguous:
+        t0 = int(leaf_tgt_starts[0])
+        full_pot_host[t0 : t0 + n_leaves * n_q] = out_leaves.ravel()
+    else:
+        tgt_box_idx = (
+            leaf_tgt_starts[:, None]
+            + np.arange(n_q, dtype=np.intp)[None, :]
+        )
+        full_pot_host[tgt_box_idx] = out_leaves
     full_pot: Any = (
         cla.to_device(queue, full_pot_host)
         if out_on_dev[0] and queue is not None
