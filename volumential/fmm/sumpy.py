@@ -49,7 +49,7 @@ from volumential.kernels.symmetry import (
     _derive_source_kernels_from_target_kernels,
     _target_kernels_include_source_derivatives,
 )
-from volumential.tables.list1 import apply_list1_tables
+from volumential.tables.list1 import apply_list1_tables, apply_list1_tables_batch
 
 logger = logging.getLogger(__name__)
 _SUMPY_BASE_RUN_OPENCL_FFT = SumpyExpansionWrangler.run_opencl_fft
@@ -1041,6 +1041,76 @@ class FPNDSumpyExpansionWrangler(
                 neighbor_source_boxes_starts,
                 neighbor_source_boxes_lists,
                 mode_coefs,
+            )
+        return pot, self._stage_timing(timing_start)
+
+    def eval_direct_batch(
+        self,
+        target_boxes: BoxIndexArray,
+        neighbor_source_boxes_starts: BoxIndexArray,
+        neighbor_source_boxes_lists: BoxIndexArray,
+        mode_coefs_batch: Any,
+        *,
+        rhs_axis: int = 0,
+    ) -> StageResult:
+        """Batched multi-RHS List 1 stage via PDE-conforming or table GEMM kernels."""
+        if (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and target_boxes is self.traversal.target_boxes
+            and neighbor_source_boxes_starts
+            is self.traversal.neighbor_source_boxes_starts
+            and neighbor_source_boxes_lists
+            is self.traversal.neighbor_source_boxes_lists
+        ):
+            return self._pde_conforming_engine.eval_direct_batch(
+                mode_coefs_batch,
+                defer_decode=bool(self._pde_defer_list1_decode),
+                rhs_axis=rhs_axis,
+            )
+        timing_start = self._start_stage_timing()
+        is_trailing = rhs_axis in (1, -1)
+        is_dev = isinstance(mode_coefs_batch, cl.array.Array)
+        shape = mode_coefs_batch.shape
+        n_rhs = int(shape[1] if is_trailing else shape[0])
+        ntargets = int(self.tree.ntargets)
+        out_shape = (ntargets, n_rhs) if is_trailing else (n_rhs, ntargets)
+        pot_arrs = [
+            cl.array.zeros(self.queue, out_shape, dtype=self.dtype)
+            if is_dev
+            else np.zeros(out_shape, dtype=self.dtype)
+            for _ in self.tree_indep.target_kernels
+        ]
+        pot = obj_array_1d(pot_arrs)
+        repr_cache = getattr(self, "_kernel_repr_cache", None)
+        for i, out_knl in enumerate(self.tree_indep.target_kernels):
+            kname = (
+                repr(out_knl)
+                if repr_cache is None
+                else repr_cache.setdefault(out_knl, repr(out_knl))
+            )
+            near_field_tables = self.near_field_table[kname]
+            table_root_extent = near_field_tables[0].source_box_extent
+            table_starting_level = int(
+                np.round(
+                    np.log(self.tree.root_extent / table_root_extent) / np.log(2)
+                )
+            )
+            pot[i], _ = apply_list1_tables_batch(
+                self,
+                queue=self.queue,
+                tree=self.tree,
+                out_pot_batch=pot[i],
+                out_kernel=out_knl,
+                near_field_tables=near_field_tables,
+                list1_extra_kwargs=self.list1_extra_kwargs,
+                table_root_extent=table_root_extent,
+                table_starting_level=table_starting_level,
+                target_boxes=target_boxes,
+                neighbor_source_boxes_starts=neighbor_source_boxes_starts,
+                neighbor_source_boxes_lists=neighbor_source_boxes_lists,
+                mode_coefs_batch=mode_coefs_batch,
+                rhs_axis=rhs_axis,
             )
         return pot, self._stage_timing(timing_start)
 
