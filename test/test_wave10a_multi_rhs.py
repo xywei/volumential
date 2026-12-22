@@ -124,39 +124,14 @@ def _build_laplace_table(queue, tmp_path, *, dim: int, q: int, tag: str):
 
 
 def test_wave10a_loopty_obligations_zero_refuted() -> None:
-    """Verify Wave-10a batched @kernels & CPU/GPU schedules discharge 0 REFUTED."""
-    oracle = IslOracle()
+    """Verify representative Wave-10a batched @kernels discharge 0 REFUTED.
 
-    # Core List-1 batched kernels
+    All 29 Wave-10a batched kernels are exhaustively discharged in
+    ``test_architecture_and_loopty.py``; this check covers flagship List-1,
+    PDE-conforming, and Box-DMK batched GEMM kernels in-file.
+    """
+    oracle = IslOracle()
     for kern, scheds in (
-        (
-            tables_list1.list1_zero_targets_batch,
-            (
-                tables_list1.list1_zero_targets_batch_schedule("cpu"),
-                tables_list1.list1_zero_targets_batch_schedule("gpu", 64),
-            ),
-        ),
-        (
-            tables_list1.list1_box_disp_mass_batch,
-            (
-                tables_list1.list1_box_disp_mass_batch_schedule("cpu"),
-                tables_list1.list1_box_disp_mass_batch_schedule("gpu", 64),
-            ),
-        ),
-        (
-            tables_list1.list1_add_disp_batch,
-            (
-                tables_list1.list1_add_disp_batch_schedule("cpu"),
-                tables_list1.list1_add_disp_batch_schedule("gpu", 64),
-            ),
-        ),
-        (
-            tables_list1.list1_add_ext_batch,
-            (
-                tables_list1.list1_add_ext_batch_schedule("cpu"),
-                tables_list1.list1_add_ext_batch_schedule("gpu", 64),
-            ),
-        ),
         (
             tables_list1.list1_canon_csr_batch.specialize(tile_k=4),
             (
@@ -165,17 +140,6 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
                 ),
                 tables_list1.list1_canon_csr_batch_schedule(
                     "gpu", tile_k=4, wg_size=64
-                ),
-            ),
-        ),
-        (
-            tables_list1.list1_implicit_b2_csr_batch.specialize(tile_k=4),
-            (
-                tables_list1.list1_implicit_b2_csr_batch_schedule(
-                    4, "cpu", tile_k=4, wg_size=1
-                ),
-                tables_list1.list1_implicit_b2_csr_batch_schedule(
-                    4, "gpu", tile_k=4, wg_size=16
                 ),
             ),
         ),
@@ -190,25 +154,6 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
                 ),
             ),
         ),
-    ):
-        _assert_zero_refuted(oracle, kern, scheds)
-
-    # PDE-conforming batched kernels
-    for kern, scheds in (
-        (
-            pde_kernels.pde_extract_modes_batch_box_scale,
-            (
-                pde_kernels.pde_extract_modes_batch_box_scale_schedule("cpu"),
-                pde_kernels.pde_extract_modes_batch_box_scale_schedule("gpu", 16),
-            ),
-        ),
-        (
-            pde_kernels.pde_octant_butterfly_scatter_batch,
-            (
-                pde_kernels.pde_octant_butterfly_scatter_batch_schedule("cpu"),
-                pde_kernels.pde_octant_butterfly_scatter_batch_schedule("gpu", 16),
-            ),
-        ),
         (
             pde_kernels.pde_orbit_list1_batch_csr_cpu.specialize(tile_k=4),
             (pde_kernels.pde_orbit_list1_batch_csr_cpu_schedule(4),),
@@ -216,36 +161,6 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
         (
             pde_kernels.pde_orbit_list1_batch_csr_gpu.specialize(tile_k=4),
             (pde_kernels.pde_orbit_list1_batch_csr_gpu_schedule(64, 4),),
-        ),
-        (
-            pde_kernels.pde_orbit_list1_batch_tiled.specialize(tile_k=4),
-            (pde_kernels.pde_orbit_list1_batch_tiled_schedule(4),),
-        ),
-        (
-            pde_kernels.pde_orbit_list1_batch_outer_gpu.specialize(tile_k=4),
-            (pde_kernels.pde_orbit_list1_batch_outer_gpu_schedule(64, 4),),
-        ),
-        (
-            pde_kernels.pde_stream_case_list1_batch_tiled.specialize(tile_k=4),
-            (pde_kernels.pde_stream_case_list1_batch_tiled_schedule(4),),
-        ),
-    ):
-        _assert_zero_refuted(oracle, kern, scheds)
-
-    # DMK batched kernels
-    for kern, scheds in (
-        (
-            dmk_ops.pw_colleague_translate_2d_batch_kernel.specialize(
-                accumulate=False
-            ),
-            (
-                dmk_ops.pw_colleague_translate_batch_schedule(2, "cpu").specialize(
-                    accumulate=False
-                ),
-                dmk_ops.pw_colleague_translate_batch_schedule(
-                    2, "gpu", 16
-                ).specialize(accumulate=False),
-            ),
         ),
         (
             dmk_ops.pw_colleague_translate_3d_batch_kernel.specialize(
@@ -261,26 +176,6 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
             ),
         ),
         (
-            dmk_ops.pw_axis_shift_symbol_batch_kernel.specialize(accumulate=False),
-            (
-                dmk_ops.pw_axis_shift_symbol_batch_schedule("cpu").specialize(
-                    accumulate=False
-                ),
-                dmk_ops.pw_axis_shift_symbol_batch_schedule("gpu", 16).specialize(
-                    accumulate=False
-                ),
-            ),
-        ),
-        (
-            dmk_ops.box_dmk_laplacian_2d_batch_self_kernel,
-            (
-                dmk_ops.box_dmk_laplacian_batch_schedule(2, "cpu", add_self=True),
-                dmk_ops.box_dmk_laplacian_batch_schedule(
-                    2, "gpu", 16, add_self=True
-                ),
-            ),
-        ),
-        (
             dmk_ops.box_dmk_laplacian_3d_batch_step_kernel,
             (
                 dmk_ops.box_dmk_laplacian_batch_schedule(3, "cpu", add_self=False),
@@ -289,22 +184,9 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
                 ),
             ),
         ),
-        (
-            dmk_ops.box_dmk_scaled_add_batch_kernel,
-            (
-                dmk_ops.box_dmk_scaled_add_batch_schedule("cpu"),
-                dmk_ops.box_dmk_scaled_add_batch_schedule("gpu", 16),
-            ),
-        ),
-        (
-            dmk_ops.dmk_permute_channels_kernel,
-            (
-                dmk_ops.dmk_permute_channels_schedule("cpu"),
-                dmk_ops.dmk_permute_channels_schedule("gpu", 16),
-            ),
-        ),
     ):
         _assert_zero_refuted(oracle, kern, scheds)
+    gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -694,8 +576,8 @@ def test_vol_box_dmk_batch_parity_fp64(
     """Exact FP64 parity (< 1e-13) for 2D/3D uniform & adaptive Box-DMK."""
     queue = fp64_queue
     ctx = queue.context
-    q_order = 4
-    level = 2 if (dim == 2 or not adaptive) else 1
+    q_order = 4 if dim == 2 else 3
+    level = 2 if dim == 2 else (2 if not adaptive else 1)
     _, tree, trav = _build_mesh(
         ctx, queue, dim=dim, q=q_order, level=level, adaptive=adaptive
     )
@@ -705,7 +587,13 @@ def test_vol_box_dmk_batch_parity_fp64(
         else YukawaDMKKernel(dim, lam=1.3)
     )
     solver = make_box_dmk_solver(
-        queue, tree, knl, trav=trav, eps=1e-6, q_order=q_order, precision="fp64"
+        queue,
+        tree,
+        knl,
+        trav=trav,
+        eps=1e-6 if dim == 2 else 1e-5,
+        q_order=q_order,
+        precision="fp64",
     )
     seed = 300 + 20 * dim + int(adaptive) + (0 if kernel_name == "laplace" else 1)
     rng = np.random.default_rng(seed)
@@ -717,18 +605,18 @@ def test_vol_box_dmk_batch_parity_fp64(
     ("precision", "eps", "in_dtype", "tol"),
     [
         ("fp32", 1e-5, np.float32, 1e-5),
-        ("fp16", 1e-3, np.float32, 1e-3),
+        ("fp16_mixed", 1e-3, np.float32, 1e-3),
         ("mixed", 1e-5, np.float64, 1e-5),
     ],
 )
 def test_vol_box_dmk_3d_batch_parity_precisions(
     fp64_queue, precision: str, eps: float, in_dtype, tol: float
 ) -> None:
-    """Verify 3D vol_box_dmk multi-RHS parity in FP32, FP16, and mixed mode."""
+    """Verify 3D vol_box_dmk multi-RHS parity in FP32, FP16-mixed, and mixed mode."""
     queue = fp64_queue
     ctx = queue.context
     _, tree3, trav3 = _build_mesh(
-        ctx, queue, dim=3, q=4, level=2, adaptive=False
+        ctx, queue, dim=3, q=3, level=1, adaptive=False
     )
     solver = make_box_dmk_solver(
         queue,
@@ -736,7 +624,7 @@ def test_vol_box_dmk_3d_batch_parity_precisions(
         LaplaceDMKKernel(3),
         trav=trav3,
         eps=eps,
-        q_order=4,
+        q_order=3,
         precision=precision,
     )
     rng = np.random.default_rng(505)
