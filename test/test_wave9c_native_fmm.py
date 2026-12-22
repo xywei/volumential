@@ -847,3 +847,97 @@ def test_list1_plan_cache_immune_to_cl_mem_aba_reuse(tmp_path: Path) -> None:
             # Only the live traversal plan (if still alive) may remain; dead
             # chunk plans must have been evicted immediately on GC.
             assert len(plans) <= 1
+
+
+def test_native_fmm_ooc_reuses_driver_across_mutated_densities(
+    tmp_path: Path,
+) -> None:
+    """``drive_native_fmm(out_of_core=True)`` reuses OOC driver with zero ABA."""
+    ctx, queue = _cl_ctx_queue()
+    dim, q, level = 2, 3, 3
+    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=False)
+    q_pts, q_w, tree, _ = build_geometry_info(
+        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
+    )
+    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
+    w_np = q_w.get(queue)
+    tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    knl = sk.LaplaceKernel(dim)
+
+    f1_np = _smooth_density(dim, pts_np)
+    f2_np = np.ascontiguousarray(
+        f1_np * (-1.7) + 0.35 * np.exp(-8.0 * np.sum((pts_np - 0.15) ** 2, axis=0)),
+        dtype=np.float64,
+    )
+    f1_dev = cla.to_device(queue, np.ascontiguousarray(f1_np, dtype=np.float64))
+    w1_dev = cla.to_device(
+        queue, np.ascontiguousarray(f1_np * w_np, dtype=np.float64)
+    )
+    f2_dev = cla.to_device(queue, np.ascontiguousarray(f2_np, dtype=np.float64))
+    w2_dev = cla.to_device(
+        queue, np.ascontiguousarray(f2_np * w_np, dtype=np.float64)
+    )
+
+    plan_res = build_native_fmm_plan(
+        tree, traversal_mode="implicit_morton", queue=queue, out_of_core=False
+    )
+    w_res = make_volume_fmm_wrangler(
+        queue,
+        plan_res,
+        knl,
+        tbl,
+        quad_order=q,
+        fmm_order=8,
+        pde_conforming=False,
+        traversal_mode="implicit_morton",
+    )
+    ref1 = drive_native_fmm(
+        plan_res, w_res, w1_dev, f1_dev, traversal_mode="implicit_morton"
+    )[0].get(queue)
+    ref2 = drive_native_fmm(
+        plan_res, w_res, w2_dev, f2_dev, traversal_mode="implicit_morton"
+    )[0].get(queue)
+
+    plan_ooc = build_native_fmm_plan(
+        tree, traversal_mode="implicit_morton", queue=queue, out_of_core=True
+    )
+    w_ooc = make_volume_fmm_wrangler(
+        queue,
+        plan_ooc,
+        knl,
+        tbl,
+        quad_order=q,
+        fmm_order=8,
+        pde_conforming=False,
+        traversal_mode="implicit_morton",
+    )
+    mem1: dict[str, Any] = {}
+    out1 = drive_native_fmm(
+        plan_ooc,
+        w_ooc,
+        w1_dev,
+        f1_dev,
+        traversal_mode="implicit_morton",
+        out_of_core=True,
+        memory_stats=mem1,
+    )[0].get(queue)
+    assert len(plan_ooc._ooc_runtime_cache) == 1
+    first_drv = next(iter(plan_ooc._ooc_runtime_cache.values()))[2]
+
+    mem2: dict[str, Any] = {}
+    out2 = drive_native_fmm(
+        plan_ooc,
+        w_ooc,
+        w2_dev,
+        f2_dev,
+        traversal_mode="implicit_morton",
+        out_of_core=True,
+        memory_stats=mem2,
+    )[0].get(queue)
+    assert len(plan_ooc._ooc_runtime_cache) == 1
+    second_drv = next(iter(plan_ooc._ooc_runtime_cache.values()))[2]
+    assert second_drv is first_drv
+    assert mem1["ooc_stats"].zero_outputs_used is False
+    assert mem2["ooc_stats"].zero_outputs_used is False
+    assert _rel_l2(out1, ref1) < 1e-12
+    assert _rel_l2(out2, ref2) < 1e-12

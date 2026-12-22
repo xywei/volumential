@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -946,6 +946,14 @@ class NativeFMMPlan:
     setup_time_s: float = 0.0
     last_peak_stage_csr_bytes: int = 0
     last_ooc_stats: StreamRunStats | None = None
+    _ooc_runtime_cache: dict[
+        tuple[int, int, int],
+        tuple[
+            SubtreeChunkPlan,
+            list[tuple[np.ndarray, np.ndarray]],
+            OutOfCoreSubtreeDriver,
+        ],
+    ] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def requested_mode(self) -> TraversalMode:
@@ -1018,6 +1026,7 @@ def _plan_auto_ooc_stream(
     precision_bytes: int,
     max_vram_bytes: int | None = None,
     ooc_config: SubtreeStreamConfig | None = None,
+    queue: cl.CommandQueue | None = None,
 ) -> tuple[SubtreeStreamConfig, SubtreeChunkPlan]:
     """Build a feasible :class:`SubtreeChunkPlan` for OOC List 1 streaming."""
     n_leaves = geom.n_leaves
@@ -1036,7 +1045,7 @@ def _plan_auto_ooc_stream(
             dofs_per_box=dofs_per_box,
             halo_scope="list1",
             traversal_plan=plan,
-            queue=None,
+            queue=queue,
         )
 
     if max_vram_bytes is not None:
@@ -1051,7 +1060,7 @@ def _plan_auto_ooc_stream(
             dofs_per_box=dofs_per_box,
             halo_scope="list1",
             traversal_plan=plan,
-            queue=None,
+            queue=queue,
         )
 
     # Auto multi-chunk budget: for any c < n_leaves, 2*c + halo <= n_leaves + c,
@@ -1074,7 +1083,7 @@ def _plan_auto_ooc_stream(
         dofs_per_box=dofs_per_box,
         halo_scope="list1",
         traversal_plan=plan,
-        queue=None,
+        queue=queue,
     )
 
 
@@ -1209,6 +1218,7 @@ def build_native_fmm_plan(
             precision_bytes=ooc_prec_bytes,
             max_vram_bytes=max_vram_bytes,
             ooc_config=ooc_config,
+            queue=queue,
         )
 
     elapsed = time.perf_counter() - t0
@@ -2037,59 +2047,87 @@ def _execute_list1_out_of_core_field(
             src_leaves.astype(real_dtype, copy=False).reshape(n_leaves, n_q)
         )
 
-    # Build/adapt SubtreeChunkPlan matching exact real_dtype & dofs_per_box.
-    ooc_plan = native_plan.ooc_plan
+    # Reuse cached OOC chunk plan, pre-bucketed List-1 pairs, and ring driver
+    # on NativeFMMPlan across repeated drive_native_fmm calls (ABA-safe via
+    # live compute_queue identity check).
+    ooc_cache_key = (real_dofs_per_box, prec_bytes, id(queue))
+    cached_entry = native_plan._ooc_runtime_cache.get(ooc_cache_key)
     if (
-        ooc_plan is None
-        or ooc_plan.dofs_per_box != real_dofs_per_box
-        or ooc_plan.config.precision_bytes != prec_bytes
+        cached_entry is not None
+        and cached_entry[2].compute_queue is queue
     ):
-        adapted_ooc_cfg: SubtreeStreamConfig | None = None
-        if (
-            native_plan.ooc_config is not None
-            and native_plan.ooc_plan is not None
-            and native_plan.ooc_plan.dofs_per_box == real_dofs_per_box
-        ):
-            adapted_ooc_cfg = replace(
-                native_plan.ooc_config, precision_bytes=prec_bytes
-            )
-        _, ooc_plan = _plan_auto_ooc_stream(
-            geom,
-            plan,
-            dofs_per_box=real_dofs_per_box,
-            precision_bytes=prec_bytes,
-            max_vram_bytes=(
-                adapted_ooc_cfg.max_vram_bytes
-                if adapted_ooc_cfg is not None
-                else None
-            ),
-            ooc_config=adapted_ooc_cfg,
-        )
-
-    # Pre-bucket List-1 pairs by chunk (disjoint owned targets).
-    all_t, all_s = plan.query_list1_pairs(queue=None)
-    chunk_of_box = np.full(geom.n_boxes, -1, dtype=np.int32)
-    for ch in ooc_plan.chunks:
-        chunk_of_box[ch.owned_boxes] = ch.chunk_index
-    chunk_pairs: list[tuple[np.ndarray, np.ndarray]] = []
-    if all_t.size > 0:
-        p_ch = chunk_of_box[all_t]
-        order = np.argsort(p_ch, kind="stable")
-        st_t, st_s = all_t[order], all_s[order]
-        cnts = np.bincount(p_ch, minlength=ooc_plan.n_chunks)
-        offs = np.zeros(ooc_plan.n_chunks + 1, dtype=np.intp)
-        np.cumsum(cnts, out=offs[1:])
-        for cid in range(ooc_plan.n_chunks):
-            p0, p1 = int(offs[cid]), int(offs[cid + 1])
-            chunk_pairs.append(
-                (
-                    np.ascontiguousarray(st_t[p0:p1], dtype=np.int32),
-                    np.ascontiguousarray(st_s[p0:p1], dtype=np.int32),
-                )
-            )
+        ooc_plan, chunk_pairs, ooc_driver = cached_entry
     else:
-        empty_i32 = np.empty(0, dtype=np.int32)
-        chunk_pairs = [(empty_i32, empty_i32) for _ in range(ooc_plan.n_chunks)]
+        ooc_plan = native_plan.ooc_plan
+        if (
+            ooc_plan is None
+            or ooc_plan.dofs_per_box != real_dofs_per_box
+            or ooc_plan.config.precision_bytes != prec_bytes
+        ):
+            adapted_ooc_cfg: SubtreeStreamConfig | None = None
+            if (
+                native_plan.ooc_config is not None
+                and native_plan.ooc_plan is not None
+                and native_plan.ooc_plan.dofs_per_box == real_dofs_per_box
+            ):
+                adapted_ooc_cfg = replace(
+                    native_plan.ooc_config, precision_bytes=prec_bytes
+                )
+            _, ooc_plan = _plan_auto_ooc_stream(
+                geom,
+                plan,
+                dofs_per_box=real_dofs_per_box,
+                precision_bytes=prec_bytes,
+                max_vram_bytes=(
+                    adapted_ooc_cfg.max_vram_bytes
+                    if adapted_ooc_cfg is not None
+                    else None
+                ),
+                ooc_config=adapted_ooc_cfg,
+                queue=queue,
+            )
+
+        # Pre-bucket List-1 pairs by chunk (disjoint owned targets).
+        all_t, all_s = plan.query_list1_pairs(queue=None)
+        chunk_of_box = np.full(geom.n_boxes, -1, dtype=np.int32)
+        for ch in ooc_plan.chunks:
+            chunk_of_box[ch.owned_boxes] = ch.chunk_index
+        chunk_pairs = []
+        if all_t.size > 0:
+            p_ch = chunk_of_box[all_t]
+            order = np.argsort(p_ch, kind="stable")
+            st_t, st_s = all_t[order], all_s[order]
+            cnts = np.bincount(p_ch, minlength=ooc_plan.n_chunks)
+            offs = np.zeros(ooc_plan.n_chunks + 1, dtype=np.intp)
+            np.cumsum(cnts, out=offs[1:])
+            for cid in range(ooc_plan.n_chunks):
+                p0, p1 = int(offs[cid]), int(offs[cid + 1])
+                chunk_pairs.append(
+                    (
+                        np.ascontiguousarray(st_t[p0:p1], dtype=np.int32),
+                        np.ascontiguousarray(st_s[p0:p1], dtype=np.int32),
+                    )
+                )
+        else:
+            empty_i32 = np.empty(0, dtype=np.int32)
+            chunk_pairs = [
+                (empty_i32, empty_i32) for _ in range(ooc_plan.n_chunks)
+            ]
+
+        ooc_driver = OutOfCoreSubtreeDriver(
+            ooc_plan,
+            queue=queue,
+            prefer_loopty_ooc=False,
+        )
+        if len(native_plan._ooc_runtime_cache) >= 4:
+            old_key = next(iter(native_plan._ooc_runtime_cache))
+            _, _, old_drv = native_plan._ooc_runtime_cache.pop(old_key)
+            old_drv.close()
+        native_plan._ooc_runtime_cache[ooc_cache_key] = (
+            ooc_plan,
+            chunk_pairs,
+            ooc_driver,
+        )
 
     # Probe output kernel count & dtype from wrangler.output_zeros().
     proto_pot = (
@@ -2247,13 +2285,8 @@ def _execute_list1_out_of_core_field(
         np.copyto(out_dev, out_chunk_r)
         return None
 
-    ooc_driver = OutOfCoreSubtreeDriver(
-        ooc_plan,
-        queue=queue,
-        prefer_loopty_ooc=False,
-    )
     out_stream_arr, stats = ooc_driver.execute(
-        src_stream, _eval_chunk, zero_outputs=True
+        src_stream, _eval_chunk, zero_outputs=False
     )
 
     if multi_out_host is not None:
