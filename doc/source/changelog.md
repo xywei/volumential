@@ -11,6 +11,34 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#360](https://github.com/xywei/volumential/pull/360): let the table
+  manager's automatic builder build the 3D Laplace gradient tables
+  (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`) by the identity builder at
+  orders 1 to 14, and take to it more requests for a table it already
+  builds. {data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`
+  is now every pair the identity builds. For these pairs `builder="auto"`
+  also accepts a `sumpy_knl` equal to the `kernel_type`'s own kernel, empty
+  `kernel_extra_kwargs`, options given as `None`, and the table dtypes
+  `float32` and `complex64`: such a table is built and stored in double
+  precision and rounded when it is built or loaded, with
+  `builder="identity"` as well, which refused those dtypes before. The
+  tables are bitwise those of `builder="identity"`; at order 8 a gradient
+  table takes seconds instead of minutes to build
+  ({doc}`benchmarks/identity-laplace3d-gradient`).
+  **What changes for existing callers:** a 3D gradient table requested
+  without a `build_config` changes by the error of Duffy quadrature at its
+  default orders (1.4e-8 of the largest entry at order 3, 6.3e-4 at order
+  8). A cache holding Duffy records of these three tables, or of a
+  `float32` or `complex64` table of any automatic pair, has each replaced
+  once by an identity build on its first automatic request, with a
+  `WARNING` naming the slot; a read-only cache serves the Duffy record with
+  a `RuntimeWarning`. A Duffy request for a slot that holds the
+  identity-built record builds its table on every call and no longer
+  replaces that record. Pass `builder="duffy"` or a `build_config` to keep
+  Duffy quadrature, which also stays the automatic builder of the gradients
+  above order 14 and of every other kernel. The cache schema stays 5.0
+  ({ref}`requests-auto-builds-by-identity`,
+  {ref}`cached-records-under-auto`).
 : [#345](https://github.com/xywei/volumential/pull/345): apply List 1 from
   a symmetry-reduced table without any array over the whole table. The
   payload preparation reads each entry's stored position and sign through

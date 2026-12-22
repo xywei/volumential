@@ -376,8 +376,11 @@ def _slot_record(mgr, dim, kernel_type, q_order, source_box_level=0):
     )
 
 
+@pytest.mark.parametrize(
+    ("dim", "kernel_type"), [(2, "Laplace"), (3, "Laplace-Dx")]
+)
 def test_auto_replaces_a_duffy_record_once_where_it_builds_by_identity(
-    ctx_factory, tmp_path
+    ctx_factory, tmp_path, dim, kernel_type
 ):
     queue = cl.CommandQueue(ctx_factory())
     db = tmp_path / "cache.sqlite"
@@ -385,20 +388,22 @@ def test_auto_replaces_a_duffy_record_once_where_it_builds_by_identity(
 
     with NearFieldInteractionTableManager(str(db), root_extent=1.0, progress_bar=False) as mgr:
         # the record an explicit Duffy build, or an older cache, leaves in the slot
-        duffy, _ = mgr.get_table(2, "Laplace", 1, queue=queue, builder="duffy", build_config=cfg)
+        duffy, _ = mgr.get_table(
+            dim, kernel_type, 1, queue=queue, builder="duffy", build_config=cfg
+        )
         assert duffy.build_method == "DuffyRadial"
-        assert _slot_record(mgr, 2, "Laplace", 1)[0] == "DuffyRadial"
+        assert _slot_record(mgr, dim, kernel_type, 1)[0] == "DuffyRadial"
 
-        table, recomputed = mgr.get_table(2, "Laplace", 1)
+        table, recomputed = mgr.get_table(dim, kernel_type, 1)
         assert recomputed is True
         assert getattr(table, "provenance_method", None) == "identity"
-        assert _slot_record(mgr, 2, "Laplace", 1)[:2] == (
+        assert _slot_record(mgr, dim, kernel_type, 1)[:2] == (
             EXTERNAL_TABLE_BUILD_METHOD,
             "identity",
         )
 
         # once: the identity-built record is served from then on
-        again, recomputed = mgr.get_table(2, "Laplace", 1)
+        again, recomputed = mgr.get_table(dim, kernel_type, 1)
         assert recomputed is False
         assert getattr(again, "provenance_method", None) == "identity"
         np.testing.assert_array_equal(again.data, table.data)
@@ -549,3 +554,177 @@ def test_a_duffy_build_does_not_replace_the_record_auto_serves(ctx_factory, tmp_
 
 # }}}
 
+
+# {{{ requests the automatic builder takes to the identity builder
+
+
+def _same(dim, kernel_type):
+    """A new object equal to the sumpy kernel of ``(dim, kernel_type)``."""
+    base = LaplaceKernel(dim)
+    axis = {"Laplace": None, "Laplace-Dx": 0, "Laplace-Dz": 2}[kernel_type]
+    return base if axis is None else AxisTargetDerivative(axis, base)
+
+
+@pytest.mark.parametrize(
+    ("by_identity", "dim", "kernel_type", "q_order", "request_kwargs", "manager_kwargs"),
+    [
+        pytest.param(*row[1:], id=row[0])
+        for row in [
+            # requests for the named pair's own table
+            ("named", True, 3, "Laplace-Dx", 3, {}, {}),
+            ("order-limit", True, 3, "Laplace-Dx", 14, {}, {}),
+            ("own-kernel", True, 3, "Laplace-Dz", 3, {"sumpy_knl": _same(3, "Laplace-Dz")}, {}),
+            ("own-kernel-2d", True, 2, "Laplace", 3, {"sumpy_knl": _same(2, "Laplace")}, {}),
+            ("no-kernel-arguments", True, 3, "Laplace", 3, {"kernel_extra_kwargs": {}}, {}),
+            (
+                "options-given-as-none", True, 3, "Laplace", 3,
+                {
+                    "build_config": None, "sumpy_knl": None, "kernel_extra_kwargs": None,
+                    "symmetry_source_direction": None, "identity_config": None, "dtype": None,
+                },
+                {},
+            ),
+            ("complex128", True, 3, "Laplace-Dx", 3, {"dtype": np.complex128}, {}),
+            ("float32", True, 3, "Laplace-Dx", 3, {"dtype": np.float32}, {}),
+            ("complex64", True, 2, "Laplace", 3, {"dtype": np.complex64}, {}),
+            ("float32-manager", True, 3, "Laplace", 3, {}, {"dtype": np.float32}),
+            ("benign-table-options", True, 3, "Laplace", 3, {}, {"use_symmetry": True, "verbose": False}),
+            # one disqualifier each
+            ("other-pair", False, 2, "Constant", 3, {}, {}),
+            ("above-gradient-limit", False, 3, "Laplace-Dx", 15, {}, {}),
+            ("above-max-q-order", False, 3, "Laplace", 17, {}, {}),
+            ("build-config", False, 3, "Laplace-Dx", 3, {"build_config": _fast_cfg()}, {}),
+            ("other-axis", False, 3, "Laplace-Dx", 3, {"sumpy_knl": _same(3, "Laplace-Dz")}, {}),
+            ("other-dimension", False, 3, "Laplace", 3, {"sumpy_knl": _same(2, "Laplace")}, {}),
+            ("other-family", False, 3, "Laplace", 3, {"sumpy_knl": YukawaKernel(3)}, {}),
+            ("kernel-arguments", False, 3, "Laplace", 3, {"kernel_extra_kwargs": {"k": 1.0}}, {}),
+            (
+                "symmetry-direction", False, 3, "Laplace", 3,
+                {"symmetry_source_direction": [1.0, 0.0, 0.0]}, {},
+            ),
+            ("other-request-option", False, 3, "Laplace", 3, {"mp_dps": 30}, {}),
+            ("float16", False, 3, "Laplace", 3, {"dtype": np.float16}, {}),
+            ("no-symmetry-reduction", False, 3, "Laplace", 3, {}, {"use_symmetry": False}),
+            (
+                "other-table-option", False, 3, "Laplace", 3, {},
+                {"symmetry_source_direction": [1.0, 0.0, 0.0]},
+            ),
+        ]
+    ],
+)
+def test_automatic_builder_routing_matrix(
+    tmp_path, by_identity, dim, kernel_type, q_order, request_kwargs, manager_kwargs
+):
+    with NearFieldInteractionTableManager(
+        str(tmp_path / "cache.sqlite"), root_extent=1.0, progress_bar=False, **manager_kwargs
+    ) as mgr:
+        req = TableRequest.from_args(dim, kernel_type, q_order)
+        assert mgr._should_use_identity_builder(req, "auto", request_kwargs) is by_identity
+        # an explicit Duffy request is never rerouted
+        explicit = {k: v for k, v in request_kwargs.items() if k != "identity_config"}
+        assert not mgr._should_use_identity_builder(req, "duffy", explicit)
+
+
+@pytest.mark.parametrize(
+    ("dim", "kernel_type"), [(2, "Laplace"), (3, "Laplace"), (3, "Laplace-Dx")]
+)
+def test_auto_builds_the_pairs_own_kernel_like_the_named_request(tmp_path, dim, kernel_type):
+    knl = _same(dim, kernel_type)
+    tables = {}
+    for name, kwargs in (("named", {}), ("kernel", {"sumpy_knl": knl, "kernel_extra_kwargs": {}})):
+        # no queue: a Duffy build of either would take the scalar route
+        with NearFieldInteractionTableManager(
+            str(tmp_path / f"{name}.sqlite"), root_extent=1.0, progress_bar=False
+        ) as mgr:
+            table, recomputed = mgr.get_table(dim, kernel_type, 2, **kwargs)
+            assert recomputed is True
+            assert table.provenance_method == "identity"
+            assert table.integral_knl == knl
+            # the record serves both spellings of the request
+            for again in ({}, {"sumpy_knl": knl}, {"build_config": None, "sumpy_knl": None}):
+                loaded, recomputed = mgr.get_table(dim, kernel_type, 2, **again)
+                assert recomputed is False
+                assert loaded.integral_knl == knl
+                np.testing.assert_array_equal(loaded.data, table.data)
+        tables[name] = table
+    for got, want in zip(
+        tables["kernel"].get_reduced_table_data(),
+        tables["named"].get_reduced_table_data(),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("builder", ["auto", "identity"])
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.complex128])
+def test_identity_tables_of_other_dtypes_are_casts_of_the_float64_table(
+    tmp_path, dtype, builder
+):
+    from volumential.tables.identity import build_identity_table, register_identity_table
+
+    dim, kernel_type, q = 3, "Laplace-Dx", 2
+    ref, _ = build_identity_table(dim, kernel_type, q)
+    ids, values = ref.get_reduced_table_data()
+
+    def check(table):
+        got_ids, got = table.get_reduced_table_data()
+        assert table.provenance_method == "identity"
+        assert got.dtype == np.dtype(dtype)
+        np.testing.assert_array_equal(got_ids, ids)
+        np.testing.assert_array_equal(got, values.astype(dtype))
+
+    path = str(tmp_path / "request.sqlite")
+    with NearFieldInteractionTableManager(path, root_extent=1.0, progress_bar=False) as mgr:
+        table, recomputed = mgr.get_table(dim, kernel_type, q, builder=builder, dtype=dtype)
+        assert recomputed is True
+        check(table)
+        table, recomputed = mgr.get_table(dim, kernel_type, q, builder=builder, dtype=dtype)
+        assert recomputed is False
+        check(table)
+        # the record keeps double precision, so it serves a later float64
+        # request with the bits of the build
+        table, recomputed = mgr.get_table(dim, kernel_type, q, builder=builder)
+        assert recomputed is False
+        assert table.dtype == np.float64
+        np.testing.assert_array_equal(table.get_reduced_table_data()[1], values)
+
+    # a manager of that dtype casts the same record, writable or not, in a
+    # parallel load and after an explicit registration
+    for read_only in (False, True):
+        with NearFieldInteractionTableManager(
+            path, root_extent=1.0, dtype=dtype, read_only=read_only, progress_bar=False
+        ) as mgr:
+            table, recomputed = mgr.get_table(dim, kernel_type, q, builder=builder)
+            assert recomputed is False
+            check(table)
+            (table,) = mgr.load_saved_tables_parallel(
+                [TableRequest.from_args(dim, kernel_type, q)], builder=builder
+            )
+            check(table)
+    with NearFieldInteractionTableManager(
+        str(tmp_path / "registered.sqlite"), root_extent=1.0, dtype=dtype, progress_bar=False
+    ) as mgr:
+        register_identity_table(mgr, dim, kernel_type, q)
+        table, recomputed = mgr.get_table(dim, kernel_type, q, builder=builder)
+        assert recomputed is False
+        check(table)
+
+
+def test_a_float64_record_is_cast_only_for_a_request_the_identity_builds(tmp_path):
+    with NearFieldInteractionTableManager(
+        str(tmp_path / "cache.sqlite"), root_extent=1.0, progress_bar=False
+    ) as mgr:
+        mgr.get_table(3, "Laplace", 1)
+        mgr.load_saved_table(3, "Laplace", 1, dtype=np.float32)
+        for kwargs in (
+            # another kernel's table, or a dtype the identity does not cast to
+            {"dtype": np.float32, "sumpy_knl": _same(3, "Laplace-Dx")},
+            {"dtype": np.float16},
+        ):
+            with pytest.raises(KeyError, match="cannot be safely cast"):
+                mgr.load_saved_table(3, "Laplace", 1, **kwargs)
+        with pytest.raises(ValueError, match="are not cast to"):
+            mgr.get_table(3, "Laplace", 2, builder="identity", dtype=np.float16)
+
+
+# }}}

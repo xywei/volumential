@@ -94,10 +94,9 @@ SUPPORTED_IDENTITY_KERNELS = (
 )
 
 #: The pairs the table manager's automatic builder (``builder="auto"``) takes
-#: to the identity builder.  The 3D gradients are built only on request
-#: (``builder="identity"`` or :func:`register_identity_table`); Duffy
-#: quadrature stays their automatic builder.
-AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS[:6]
+#: to the identity builder: every supported one, up to the order
+#: :func:`max_identity_order` gives.
+AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS
 
 _ORDER_LIMITS: dict[tuple[int, str], int] = {
     (3, "Laplace-Dx"): 14,
@@ -758,11 +757,14 @@ def register_identity_table(
     by Duffy quadrature.  The certificate's scalar summary is stored as the
     record's provenance (``provenance_method == "identity"`` and so on).
 
+    The record holds float64 values whatever the manager's dtype.
+
     A later request for the same slot that passes a ``build_config`` is not
-    served from this record, which stores none: a writable manager rebuilds
-    that slot by Duffy quadrature and replaces the record once that build and
-    the cache write succeed, as for any cached table; a read-only manager
-    raises :exc:`RuntimeError`.
+    served from this record, which stores none: a writable manager builds
+    that request's table by Duffy quadrature and returns it, and the record
+    stays where the automatic builder builds the slot by the identity (see
+    :data:`AUTOMATIC_IDENTITY_KERNELS`); a read-only manager raises
+    :exc:`RuntimeError`.
 
     :returns: the cache request of the registered slot and the certificate.
     :raises RuntimeError: if *manager* is read-only, before anything is built.
@@ -786,5 +788,6 @@ def register_identity_table(
         dim, kernel_type, q_order, table,
         source_box_level=source_box_level,
         provenance=certificate.as_provenance(),
+        dtype=np.result_type(np.float64, manager.dtype).type,
     )
     return request, certificate

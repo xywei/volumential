@@ -352,11 +352,9 @@ built at every supported order: their stored representatives are listed in
 closed form from the symmetry group
 ({doc}`orbit-canonicalization`), and a whole table at order 14 peaks at
 1.5 GiB (see the memory section below). The table manager's automatic
-builder keeps Duffy quadrature for these tables
-({data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`);
-`builder="identity"` or
-{func}`~volumential.tables.identity.layout.register_identity_table` asks
-for the identity. The measurements are in
+builder takes these tables to the identity up to that order
+({data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`)
+and to Duffy quadrature above it. The measurements are in
 {doc}`../benchmarks/identity-laplace3d-gradient`.
 
 ## Polyharmonic channels: the biharmonic tables
@@ -557,8 +555,8 @@ extensions:
 None of them is implemented, and
 {func}`~volumential.tables.identity.layout.build_identity_table` refuses every other
 `(dim, kernel_type)`. Duffy quadrature remains the reference, and the table
-manager's automatic builder for every other kernel and for the 3D
-gradients.
+manager's automatic builder for every other kernel and for the orders above
+a pair's limit.
 
 ## What is tested
 
@@ -609,8 +607,9 @@ box's edges and corners. Whole tables are compared with Duffy-built ones at
 orders 1 and 2, every entry is read back through the table's symmetry
 reconstruction with its sign, and the tests check the level law, the cache
 round trip, the threshold, a route for every row up to order 14, every 2:1
-orbit class, the refusals above order 14, and the table manager keeping
-Duffy as the automatic builder. Rows are compared with stored references at
+orbit class, the refusals above order 14, and that the table manager's
+automatic builder builds these tables up to order 14 with the same bits (at
+orders 1 to 3 by default, at every order in the full-accuracy tier). Rows are compared with stored references at
 orders 3, 5, 8 and 12, and at orders 13 and 14 with the extended reference
 file. At order 8 whole tables are built, and their values
 at the 156 table entries the reference file lists, read back through the

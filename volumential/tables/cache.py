@@ -47,6 +47,12 @@ _TABLE_BUILD_METHOD = "DuffyRadial"
 _ACCEPTED_BUILD_METHODS = (_TABLE_BUILD_METHOD, EXTERNAL_TABLE_BUILD_METHOD)
 _VALID_BUILDERS = ("auto", "identity", "duffy")
 _IDENTITY_BENIGN_TABLE_KWARGS = frozenset({"progress_bar", "queue", "cl_ctx", "verbose"})
+#: Request options the automatic builder accepts for an identity build; the
+#: kernel options only where they describe the ``kernel_type``'s own kernel.
+_IDENTITY_AUTO_REQUEST_KWARGS = frozenset({"dtype", "identity_config", "sumpy_knl", "kernel_extra_kwargs"})
+#: Table dtypes narrower than the identity builder's float64: such a request
+#: is built and stored in float64 and cast when the table is materialized.
+_IDENTITY_CAST_DTYPES = (np.float32, np.complex64)
 TABLE_CACHE_SCHEMA_VERSION = "5.0"
 
 #: Largest serialized table payload, in bytes, stored as one SQLite value.
@@ -978,7 +984,7 @@ class NearFieldInteractionTableManager:
 
     def _resolve_kernel_bundle(self, req, kwargs, require_sumpy_kernel):
         ch_kw = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
-        if "sumpy_knl" in kwargs:
+        if kwargs.get("sumpy_knl") is not None:
             if ch_kw:
                 raise TypeError("cannot mix sumpy_knl with Cahn-Hilliard coefficients b/c")
             sknl = kwargs["sumpy_knl"]
@@ -1096,6 +1102,14 @@ class NearFieldInteractionTableManager:
                     f"got kernel_extra_kwargs for {', '.join(given)}"
                 )
 
+    def _requests_own_kernel(self, req, kwargs):
+        """Whether the kernel options of *kwargs* describe the ``kernel_type``'s own kernel."""
+        try:
+            self._require_identity_kernel(req, kwargs)
+        except (TypeError, ValueError):
+            return False
+        return True
+
     def _should_use_identity_builder(self, req, builder, kwargs):
         from volumential.tables.identity import (
             AUTOMATIC_IDENTITY_KERNELS,
@@ -1112,7 +1126,9 @@ class NearFieldInteractionTableManager:
             return False
 
         table_dtype = self._resolve_table_dtype(kwargs)
-        dtype_ok = bool(np.can_cast(np.float64, table_dtype, casting="safe"))
+        dtype_ok = table_dtype in _IDENTITY_CAST_DTYPES or bool(
+            np.can_cast(np.float64, table_dtype, casting="safe")
+        )
         if builder == "identity":
             if has_duffy:
                 raise ValueError("cannot combine builder='identity' with build_config")
@@ -1124,21 +1140,20 @@ class NearFieldInteractionTableManager:
                 )
             if not dtype_ok:
                 raise ValueError(
-                    f"builder='identity' produces float64 tables, which cannot be safely cast to {table_dtype!r}"
+                    f"builder='identity' produces float64 tables, which are not cast to {table_dtype!r}"
                 )
             self._require_identity_kernel(req, kwargs)
             return True
 
         if (req.dim, req.kernel_type) not in AUTOMATIC_IDENTITY_KERNELS:
             return False
+        # an option given as None is not given
+        given = {k for k, v in kwargs.items() if v is not None}
         if (
-            has_duffy
-            or not dtype_ok
+            not dtype_ok
             or req.q_order > max_identity_order(req.dim, req.kernel_type, id_cfg)
-            or "sumpy_knl" in kwargs
-            or kwargs.get("kernel_extra_kwargs") is not None
-            or kwargs.get("symmetry_source_direction") is not None
-            or bool(set(kwargs) - {"dtype", "identity_config"})
+            or bool(given - _IDENTITY_AUTO_REQUEST_KWARGS)
+            or not self._requests_own_kernel(req, kwargs)
         ):
             return False
         return all(
@@ -1169,7 +1184,11 @@ class NearFieldInteractionTableManager:
         """Fetch a cached near-field table or build and cache it on demand.
 
         Supports ``builder`` in ``("auto", "identity", "duffy")`` and returns
-        ``(table, is_recomputed)``.
+        ``(table, is_recomputed)``.  ``"auto"`` builds the pairs of
+        :data:`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`
+        by the identity builder where it builds the request, and everything
+        else by Duffy quadrature.  An identity-built record holds float64
+        values; a ``float32`` or ``complex64`` request gets them cast.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.get_table_from_request(
@@ -1278,7 +1297,7 @@ class NearFieldInteractionTableManager:
                 payloads = list(ex.map(_unpack, blobs))
 
         return [
-            self._materialize_saved_table(req, rec, lkw, pl, bundle, table_dtype, rkw)
+            self._materialize_saved_table(req, rec, lkw, pl, bundle, table_dtype, builder, rkw)
             for (req, rec, lkw, bundle, _), pl in zip(fetched, payloads, strict=True)
         ]
 
@@ -1327,8 +1346,22 @@ class NearFieldInteractionTableManager:
             raise KeyError("table cache payload is missing")
         return bundle, blob
 
-    def _populate_table_from_payload(self, req, record, payload, kernel_bundle, table_dtype):
-        unsafe = _unsafe_payload_dtype(payload, table_dtype)
+    def _casts_identity_record(self, req, loaded_kwargs, builder, kwargs):
+        """Whether a float64 identity-built record is cast to the narrower dtype requested.
+
+        Only for a request the identity builder takes: the record holds the
+        table that request would build.
+        """
+        return (
+            loaded_kwargs.get("provenance_method") == "identity"
+            and self._resolve_table_dtype(kwargs) in _IDENTITY_CAST_DTYPES
+            and self._should_use_identity_builder(req, builder, kwargs)
+        )
+
+    def _populate_table_from_payload(
+        self, req, record, payload, kernel_bundle, table_dtype, allow_cast=False
+    ):
+        unsafe = None if allow_cast else _unsafe_payload_dtype(payload, table_dtype)
         if unsafe is not None:
             raise KeyError(
                 f"cached table {unsafe[0]} dtype {unsafe[1]!s} cannot be safely cast to {table_dtype!s}"
@@ -1478,9 +1511,12 @@ class NearFieldInteractionTableManager:
                     raise KeyError(f"cached Cahn-Hilliard coefficient {ch_key!r} mismatch")
 
     def _materialize_saved_table(
-        self, req, record, loaded_kwargs, payload, kernel_bundle, table_dtype, kwargs
+        self, req, record, loaded_kwargs, payload, kernel_bundle, table_dtype, builder, kwargs
     ):
-        table = self._populate_table_from_payload(req, record, payload, kernel_bundle, table_dtype)
+        table = self._populate_table_from_payload(
+            req, record, payload, kernel_bundle, table_dtype,
+            allow_cast=self._casts_identity_record(req, loaded_kwargs, builder, kwargs),
+        )
         self._validate_loaded_table_metadata(req, record, loaded_kwargs, payload, kernel_bundle, table, kwargs)
         for k, v in loaded_kwargs.items():
             if k not in _PAYLOAD_OWNED_ATTRIBUTES and not k.startswith("kernel_arg:"):
@@ -1502,7 +1538,7 @@ class NearFieldInteractionTableManager:
         except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile) as exc:
             raise KeyError("table cache payload is corrupted") from exc
         t_d1 = time.perf_counter()
-        table = self._materialize_saved_table(req, record, loaded_kwargs, payload, bundle, table_dtype, kwargs)
+        table = self._materialize_saved_table(req, record, loaded_kwargs, payload, bundle, table_dtype, builder, kwargs)
         self.last_load_timings = {
             "record_fetch_s": t_fetch - t0,
             "payload_deserialize_s": t_d1 - t_d0,
@@ -1535,11 +1571,15 @@ class NearFieldInteractionTableManager:
             t_r0 = time.perf_counter()
             self.register_external_table(
                 req.dim, req.kernel_type, req.q_order, table,
-                source_box_level=req.source_box_level, provenance=cert.as_provenance(), dtype=table_dtype,
+                source_box_level=req.source_box_level, provenance=cert.as_provenance(),
+                # the record keeps the build's double precision whatever dtype is asked for
+                dtype=np.result_type(np.float64, table_dtype).type,
             )
             t_r1 = time.perf_counter()
             if np.dtype(table.dtype) != np.dtype(table_dtype):
-                table = self._load_saved_table_for_request(req, dtype=table_dtype)
+                table = self._load_saved_table_for_request(
+                    req, builder="identity", dtype=table_dtype, identity_config=kwargs.get("identity_config")
+                )
             self.last_compute_timings = {
                 "table_build_s": t_b - t0, "payload_serialize_s": 0.0,
                 "db_write_commit_s": t_r1 - t_r0, "total_s": t_r1 - t0,
