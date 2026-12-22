@@ -10,6 +10,12 @@ from typing import Any, Literal
 
 import numpy as np
 
+from volumential._runtime.native_c_backend import (
+    CPUBackend,
+    NativeCUnavailableError,
+    native_c_available,
+    normalize_cpu_backend,
+)
 from volumential._runtime.precision import (
     VALID_PRECISION_MODES,
     PrecisionPolicy,
@@ -97,6 +103,11 @@ class PDEConformingConfig:
         orbit-resident tables automatically in 3D when adaptive/multi-level
         trees exceed 27 unique cases; ``True`` forces orbit-resident tables in
         2D and 3D; ``False`` always expands per-case tables.
+    :arg backend: Execution backend for CPU List 1 evaluation: ``"opencl"``
+        (default) or ``"loopty-c"`` (compiled Loopty Native-C AVX-512 kernels
+        bypassing PoCL OpenCL).
+    :arg use_native_c: Convenience boolean selecting ``backend="loopty-c"``
+        when ``backend`` is left at its default.
     """
 
     enabled: bool = True
@@ -124,6 +135,15 @@ class PDEConformingConfig:
         "boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"
     ] = "boxtree"
     orbit_resident_tables: bool | Literal["auto"] = "auto"
+    backend: Literal["opencl", "loopty-c"] = "opencl"
+    use_native_c: bool = False
+
+    @property
+    def effective_backend(self) -> CPUBackend:
+        """Resolved CPU execution backend (``'opencl'`` or ``'loopty-c'``)."""
+        if self.backend == "loopty-c" or self.use_native_c:
+            return "loopty-c"
+        return "opencl"
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -203,6 +223,19 @@ class PDEConformingConfig:
         ):
             raise ValueError(
                 f"orbit_resident_tables must be a bool or 'auto', got {self.orbit_resident_tables!r}"
+            )
+        if not isinstance(self.use_native_c, bool):
+            raise TypeError(
+                f"use_native_c must be a bool, got {type(self.use_native_c).__name__}"
+            )
+        resolved_backend = normalize_cpu_backend(
+            None if (self.use_native_c and self.backend == "opencl") else self.backend,
+            use_native_c=self.use_native_c,
+        )
+        if resolved_backend == "loopty-c" and not native_c_available():
+            raise NativeCUnavailableError(
+                "PDEConformingConfig(backend='loopty-c') requires a working C99 compiler; "
+                "install gcc/clang or use backend='opencl'."
             )
 
 

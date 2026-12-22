@@ -30,6 +30,11 @@ from volumential._runtime.device import (
     resolve_transform_kind,
     to_host,
 )
+from volumential._runtime.native_c_backend import (
+    NativeCUnavailableError,
+    native_c_available,
+    normalize_cpu_backend,
+)
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     PrecisionPolicy,
@@ -1075,7 +1080,15 @@ class DMKBoxTreeSolver:
         return_work_dtype: bool = False,
         trace_precision: bool = False,
         max_workspace_bytes: int | None = None,
+        backend: str | None = None,
+        use_native_c: bool = False,
     ) -> None:
+        self.backend = normalize_cpu_backend(backend, use_native_c=use_native_c)
+        if self.backend == "loopty-c" and not native_c_available():
+            raise NativeCUnavailableError(
+                "DMKBoxTreeSolver(backend='loopty-c') requires a working C99 compiler; "
+                "install gcc/clang or use backend='opencl'."
+            )
         self.queue = queue
         self.tree = tree
         self.trav = trav
@@ -2090,6 +2103,7 @@ class DMKBoxTreeSolver:
             volume_projection=self.volume_projection, precision="fp32",
             precision_policy=self.precision_policy,
             max_workspace_bytes=self._user_max_workspace_bytes,
+            backend=self.backend,
         )
         return self._fp32_fallback_solver
 
@@ -2113,6 +2127,7 @@ class DMKBoxTreeSolver:
             local_evaluator=ref_local, exclude_self=self.exclude_self,
             volume_projection=self.volume_projection, precision="fp64",
             max_workspace_bytes=self._user_max_workspace_bytes,
+            backend=self.backend,
         )
         return self._fp64_trace_ref_solver
 
@@ -3982,6 +3997,20 @@ class DMKBoxTreeSolver:
         _stage_snapshots: dict[str, np.ndarray] | None = None,
     ) -> cla.Array | np.ndarray:
         """Evaluate the DMK potential for input *charges*."""
+        if self.backend == "loopty-c":
+            from volumential.dmk._native_c import eval_dmk_solver_native_c
+
+            return eval_dmk_solver_native_c(
+                self,
+                charges,
+                q_weights=q_weights,
+                in_tree_order=in_tree_order,
+                include_local=include_local,
+                return_device=return_device,
+                return_work_dtype=return_work_dtype,
+                trace_precision=trace_precision,
+                _stage_snapshots=_stage_snapshots,
+            )
         tf = self.transform if transform is None else transform
         queue = self.queue
         alloc = self._mem_pool

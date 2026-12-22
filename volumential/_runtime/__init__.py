@@ -119,8 +119,37 @@ _PRECISION_EXPORTS = (
     "select_precision",
 )
 
+_NATIVE_C_EXPORTS = (
+    "VALID_CPU_BACKENDS",
+    "CPUBackend",
+    "CompilerCapabilities",
+    "NativeCKernel",
+    "NativeCUnavailableError",
+    "cached_native_c_kernel",
+    "clear_native_c_cache",
+    "compile_native_c_schedule",
+    "contract_axis_native_c",
+    "contract_axis_native_c_schedule",
+    "copy_2d_contiguous_native_c",
+    "find_c_compiler",
+    "gather_boxes_native_c",
+    "gather_leaf_particles_native_c",
+    "gather_unpack_fp16_boxes_native_c",
+    "native_c_available",
+    "native_c_cache_dir",
+    "normalize_cpu_backend",
+    "per_box_rescale_native_c",
+    "per_box_unscale_native_c",
+    "probe_c_compiler",
+    "scatter_add_leaf_particles_native_c",
+    "scatter_boxes_native_c",
+    "tensor_contract_nd_native_c",
+    "transpose_2d_native_c",
+)
+
 _LAZY_ATTRS: dict[str, str] = {
     **dict.fromkeys(_DEVICE_EXPORTS, "volumential._runtime.device"),
+    **dict.fromkeys(_NATIVE_C_EXPORTS, "volumential._runtime.native_c_backend"),
     **dict.fromkeys(_PRECISION_EXPORTS, "volumential._runtime.precision"),
     **dict.fromkeys(_SCHEDULE_EXPORTS, "volumential._runtime.schedule"),
     **dict.fromkeys(_TENSOR_OPS_EXPORTS, "volumential._runtime.tensor_ops"),
