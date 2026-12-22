@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -69,7 +70,7 @@ from loopty import (
 )
 from loopty.math import bit_and, exp2, rshift, where
 from numpy.polynomial.legendre import leggauss
-from scipy.special import j0, jv, lpmv, roots_legendre, spherical_in, spherical_kn
+from scipy.special import j0, jv, lpmv, roots_legendre, spherical_in
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -2010,6 +2011,22 @@ def _build_exp_m2l_quadrature_cached(
             np.ascontiguousarray(decay * np.sin(phase), dtype=np.float64)
         )
 
+    for arr in (
+        s_nodes,
+        k_tan,
+        weights,
+        *ring_of_mode,
+        *ring_starts,
+        *s_mode,
+        *k_u,
+        *k_v,
+        *alpha_ax,
+        *w_mode,
+        *shift_re_list,
+        *shift_im_list,
+    ):
+        arr.setflags(write=False)
+
     return ExpM2LQuadratureRule(
         tol=tol,
         kappa_b=gamma,
@@ -2150,6 +2167,50 @@ def eval_real_spherical_harmonics(
     return out, r
 
 
+def _scaled_spherical_in_ratio(n: int, gr: np.ndarray) -> np.ndarray:
+    """Compute :math:`(2n+1)!!\\, i_n(x) / x^n` stably for all :math:`x \\ge 0`.
+
+    Avoids ``gamma**n`` underflow for small positive screening parameters by
+    using the exact ascending power series for ``x <= 1e-2`` and ``scipy``
+    ``spherical_in`` for ``x > 1e-2``.
+    """
+    x = np.asarray(gr, dtype=np.float64)
+    out = np.empty_like(x)
+    small = x <= 1.0e-2
+    if np.any(small):
+        xs = x[small]
+        x2 = xs * xs
+        a1 = 1.0 / float(2 * (2 * n + 3))
+        a2 = a1 / float(4 * (2 * n + 5))
+        a3 = a2 / float(6 * (2 * n + 7))
+        out[small] = 1.0 + x2 * (a1 + x2 * (a2 + x2 * a3))
+    large = ~small
+    if np.any(large):
+        xl = x[large]
+        df = 1.0
+        for j in range(1, n + 1):
+            df *= float(2 * j + 1)
+        out[large] = df * spherical_in(n, xl) / np.power(xl, n)
+    return out
+
+
+def _scaled_spherical_kn_ratio(n: int, gr: np.ndarray) -> np.ndarray:
+    """Compute :math:`\\frac{2}{\\pi} \\frac{x^{n+1}}{(2n-1)!!} k_n(x)` stably.
+
+    Uses the exact finite polynomial representation
+    :math:`e^{-x} \\sum_{k=0}^n c_{n,k} x^k` with :math:`c_{n,0} = 1` and
+    :math:`c_{n,k} = c_{n,k-1} \\frac{2(n-k+1)}{k(2n-k+1)}`, which is exact and
+    free of overflow or underflow for every :math:`x \\ge 0`.
+    """
+    x = np.asarray(gr, dtype=np.float64)
+    poly = np.ones_like(x)
+    term = np.ones_like(x)
+    for k in range(1, n + 1):
+        term = term * x * (float(2 * (n - k + 1)) / float(k * (2 * n - k + 1)))
+        poly = poly + term
+    return np.exp(-x) * poly
+
+
 def eval_regular_solid_harmonics(
     order: int,
     x: np.ndarray,
@@ -2180,16 +2241,13 @@ def eval_regular_solid_harmonics(
         return out
 
     gr = gamma * r
-    df = 1.0
-    g_pow = 1.0
+    rn = np.ones_like(r)
     for n in range(p + 1):
-        if n > 0:
-            df *= float(2 * n + 1)
-            g_pow *= gamma
-        hat_in = (df / g_pow) * spherical_in(n, gr)
+        hat_in = rn * _scaled_spherical_in_ratio(n, gr)
         out[..., n * n : (n + 1) ** 2] = (
             s_vals[..., n * n : (n + 1) ** 2] * hat_in[..., None]
         )
+        rn = rn * r
     return out
 
 
@@ -2213,8 +2271,8 @@ def eval_singular_solid_harmonics(
     gamma = float(kappa_b)
     s_vals, r = eval_real_spherical_harmonics(p, x, y, z)
     out = np.empty_like(s_vals)
+    inv_r = 1.0 / r
     if gamma == 0.0:
-        inv_r = 1.0 / r
         rp = inv_r.copy()
         for n in range(p + 1):
             out[..., n * n : (n + 1) ** 2] = (
@@ -2224,16 +2282,13 @@ def eval_singular_solid_harmonics(
         return out
 
     gr = gamma * r
-    df = 1.0
-    g_pow = gamma
+    rp = inv_r.copy()
     for n in range(p + 1):
-        if n > 0:
-            df *= float(2 * n - 1)
-            g_pow *= gamma
-        hat_kn = (2.0 / math.pi) * (g_pow / df) * spherical_kn(n, gr)
+        hat_kn = rp * _scaled_spherical_kn_ratio(n, gr)
         out[..., n * n : (n + 1) ** 2] = (
             s_vals[..., n * n : (n + 1) ** 2] * hat_kn[..., None]
         )
+        rp = rp * inv_r
     return out
 
 
@@ -2334,14 +2389,12 @@ def _build_octant_m2m_cached(order: int, kappa_b_child_key: float) -> np.ndarray
     s_c, _ = eval_real_spherical_harmonics(p, xc, yc, zc)
 
     scale_c = np.empty((p + 1) ** 2, dtype=np.float64)
-    df = 1.0
-    g_pow = 1.0
+    gamma_arr = np.asarray([gamma_c], dtype=np.float64)
     for n in range(p + 1):
-        if n > 0:
-            df *= float(2 * n + 1)
-            g_pow *= gamma_c
         hat_in1 = (
-            1.0 if gamma_c == 0.0 else (df / g_pow) * float(spherical_in(n, gamma_c))
+            1.0
+            if gamma_c == 0.0
+            else float(_scaled_spherical_in_ratio(n, gamma_arr)[0])
         )
         scale_c[n * n : (n + 1) ** 2] = (2 * n + 1) / (4.0 * math.pi * hat_in1)
 
@@ -5008,29 +5061,46 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         self.kernel = kernel
         self.kernel_extra_kwargs = kkw
 
-        # Infer kappa from config or kernel_extra_kwargs
+        # Infer kernel type and Yukawa screening parameter kappa
         knl_name = type(kernel).__name__.lower()
-        if "yukawa" in knl_name or self.config.kernel_type == "yukawa":
-            kap = float(kkw.get("lam", self.config.kappa))
+        if "yukawa" in knl_name or (
+            kernel is None and self.config.kernel_type == "yukawa"
+        ):
+            lam_name = str(getattr(kernel, "yukawa_lambda_name", "lam"))
+            if lam_name in kkw:
+                kap = float(kkw[lam_name])
+            elif "lam" in kkw:
+                kap = float(kkw["lam"])
+            else:
+                kap = float(self.config.kappa)
             if kap <= 0.0:
                 raise ValueError(
-                    f"Yukawa ExpM2L requires positive kappa/lam, got {kap!r}"
+                    f"Yukawa ExpM2L requires positive {lam_name}/kappa, got {kap!r}"
                 )
+            kkw.setdefault(lam_name, kap)
             self.kernel_type: Literal["laplace", "yukawa"] = "yukawa"
             self.kappa: float = kap
-        else:
+        elif "laplace" in knl_name:
             self.kernel_type = "laplace"
             self.kappa = 0.0
+        else:
+            raise ValueError(
+                "ExpM2LFarFieldEngine supports only 3D Laplace and Yukawa "
+                f"kernels, got {type(kernel).__name__}"
+            )
 
         self.tree_indep = _ExpM2LTreeIndepProxy([self.kernel])
 
-        # Build or bind Wave-9c NativeFMMPlan (zero boxtree.traversal!)
-        self.native_plan: NativeFMMPlan = build_native_fmm_plan(
-            tree_or_plan,
-            traversal_mode=cast(Any, self.config.traversal_mode),
-            queue=self.queue,
-            transform=self.config.transform,
-        )
+        # Reuse supplied NativeFMMPlan (preserving OOC streaming) or build one
+        if isinstance(tree_or_plan, NativeFMMPlan):
+            self.native_plan: NativeFMMPlan = tree_or_plan
+        else:
+            self.native_plan = build_native_fmm_plan(
+                tree_or_plan,
+                traversal_mode=cast(Any, self.config.traversal_mode),
+                queue=self.queue,
+                transform=self.config.transform,
+            )
         self.traversal: NativeTraversalAdapter = self.native_plan.traversal
         self.tree: Any = self.traversal.tree
         self.geometry: NativeTreeGeometry = self.native_plan.geometry
@@ -5487,6 +5557,16 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
 
     # --- Upward Pass: P2M + M2M ---
 
+    def validate_source_fields(
+        self, n_fields: int, *, list1_only: bool = False
+    ) -> None:
+        """Validate source-field count for scalar Laplace/Yukawa solves."""
+        if not list1_only and int(n_fields) != 1:
+            raise ValueError(
+                "ExpM2LFarFieldEngine supports a single scalar source field "
+                f"for full FMM solves, got n_fields={n_fields}"
+            )
+
     def form_multipoles(
         self,
         level_start_source_box_nrs: BoxIndexArray,
@@ -5494,6 +5574,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         src_weights: FMMArray,
     ) -> StageResult:
         """P2M: form real spherical-harmonic multipoles at all source leaf levels."""
+        self.validate_source_fields(len(src_weights), list1_only=False)
         if (
             self._pde_conforming_active()
             and self._pde_conforming_engine is not None
@@ -5513,6 +5594,29 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         sboxes = np.asarray(to_host(self.queue, source_boxes), dtype=np.int32)
         src_w0 = src_weights[0].with_queue(self.queue)
         if np.dtype(src_w0.dtype) != self.work_dtype:
+            if (
+                self.work_dtype == np.dtype(np.float32)
+                and src_w0.size > 0
+                and np.dtype(src_w0.dtype).itemsize > 4
+            ):
+                lo_v = float(
+                    np.asarray(
+                        to_host(self.queue, cla.min(src_w0, queue=self.queue))
+                    ).item()
+                )
+                hi_v = float(
+                    np.asarray(
+                        to_host(self.queue, cla.max(src_w0, queue=self.queue))
+                    ).item()
+                )
+                max_abs = max(abs(lo_v), abs(hi_v))
+                if not math.isfinite(max_abs) or max_abs > float(
+                    np.finfo(np.float32).max
+                ):
+                    raise OverflowError(
+                        "Source weights exceed float32 dynamic range before "
+                        f"casting to {self.work_dtype} (max_abs={max_abs:.3e})"
+                    )
             src_w0 = src_w0.astype(self.work_dtype, queue=self.queue)
 
         evt = t0
@@ -6728,17 +6832,26 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             expected_length=int(self.tree.nsources),
             field_name="src_func",
         )
+        self.validate_source_fields(len(sw), list1_only=False)
         _, sw, sf, _ = self.prepare_driver_inputs(adapter, sw, sf, self.queue)
         if reorder_sources:
             for i in range(len(sw)):
                 sw[i] = self.reorder_sources(sw[i])
                 sf[i] = self.reorder_sources(sf[i])
 
+        env_cf = os.environ.get("VOLUMENTIAL_CHECK_FINITE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        eff_check_finite = bool(check_finite) or env_cf
+
         with self.fmm_pass_context(
             direct_evaluation=False,
             list1_only=False,
             n_fields=len(sw),
-            check_finite=check_finite,
+            check_finite=eff_check_finite or bool(self.native_plan.out_of_core),
             canonical_src_weights=canonical_src_weights,
         ):
             mpole_exps, fut = self.form_multipoles(
@@ -6760,7 +6873,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 actx=None,
                 queue=self.queue,
                 boxtree_style=False,
-                check_finite=check_finite,
+                check_finite=eff_check_finite,
                 exclude_list1=exclude_list1,
                 list1_only=False,
             )
