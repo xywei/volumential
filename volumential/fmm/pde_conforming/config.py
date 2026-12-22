@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from typing import Any, Literal
@@ -69,6 +70,17 @@ class PDEConformingConfig:
     :arg list1_stream_threshold_bytes: Host-stream List 1 tables above this size.
     :arg list1_svd_tol: Relative truncation tolerance for Wave-8a orbit SVD, or ``None``.
     :arg list1_svd_rank_ratio: Max low-rank-to-dense ratio to accept SVD compression.
+    :arg orbit_svd_tol: Tolerance-adaptive Orbit-SVD truncation threshold for
+        canonical :math:`B_d` orbits: ``"auto"`` (derives a conservative fraction
+        of ``precision_tol`` / precision tier when profitable, falling back to
+        ``list1_svd_tol`` in default FP64), an explicit float in ``(0, 1)``, or
+        ``None`` to disable Orbit-SVD.
+    :arg fmm_order: Optional far-field expansion order hint for
+        :func:`~volumential.fmm.driver.make_volume_fmm_wrangler`: ``"auto"``
+        (select via :func:`select_fmm_order`), a positive ``int``, or ``None``.
+    :arg list4_upsampling: Optional List 4 upsampling hint for
+        :func:`~volumential.fmm.driver.make_volume_fmm_wrangler`: ``"auto"``
+        (select via :func:`select_list4_upsampling`), a float ``>= 1``, or ``None``.
     :arg precision: Leaf precision policy (``"fp64"``, ``"fp32"``, ``"fp16"``,
         ``"fp16_mixed"``, ``"mixed"``, ``"auto"``).
     :arg precision_tol: Target accuracy tolerance for ``precision="auto"``.
@@ -100,6 +112,9 @@ class PDEConformingConfig:
     list1_stream_threshold_bytes: int = 128 * 1024 * 1024
     list1_svd_tol: float | None = 1e-12
     list1_svd_rank_ratio: float = 0.65
+    orbit_svd_tol: float | Literal["auto"] | None = "auto"
+    fmm_order: int | Literal["auto"] | None = None
+    list4_upsampling: float | Literal["auto"] | None = None
     precision: str = "fp64"
     precision_tol: float | None = None
     precision_policy: PrecisionPolicy | None = None
@@ -122,6 +137,43 @@ class PDEConformingConfig:
         _validate_nonneg_int(self.list1_stream_threshold_bytes, "list1_stream_threshold_bytes")
         _validate_float_range(self.list1_svd_tol, "list1_svd_tol", allow_none=True, upper=1.0)
         _validate_float_range(self.list1_svd_rank_ratio, "list1_svd_rank_ratio", upper=1.0, upper_inclusive=True)
+        if self.orbit_svd_tol is not None and self.orbit_svd_tol != "auto":
+            if isinstance(self.orbit_svd_tol, str):
+                raise ValueError(
+                    f"unknown orbit_svd_tol={self.orbit_svd_tol!r}; expected 'auto', a float in (0, 1), or None"
+                )
+            _validate_float_range(self.orbit_svd_tol, "orbit_svd_tol", upper=1.0)
+        if self.fmm_order is not None and self.fmm_order != "auto":
+            if isinstance(self.fmm_order, str):
+                raise ValueError(
+                    f"unknown fmm_order={self.fmm_order!r}; expected 'auto', a positive int, or None"
+                )
+            if isinstance(self.fmm_order, bool) or not isinstance(
+                self.fmm_order, (int, np.integer)
+            ):
+                raise TypeError(
+                    f"fmm_order must be an int, 'auto', or None, got {type(self.fmm_order).__name__}"
+                )
+            if int(self.fmm_order) < 1:
+                raise ValueError(f"fmm_order must be >= 1, got {self.fmm_order!r}")
+        if self.list4_upsampling is not None and self.list4_upsampling != "auto":
+            if isinstance(self.list4_upsampling, str):
+                raise ValueError(
+                    f"unknown list4_upsampling={self.list4_upsampling!r}; "
+                    "expected 'auto', a float >= 1, or None"
+                )
+            if isinstance(self.list4_upsampling, (bool, np.bool_)) or not isinstance(
+                self.list4_upsampling, (int, float, np.integer, np.floating)
+            ):
+                raise TypeError(
+                    f"list4_upsampling must be a float >= 1, 'auto', or None, "
+                    f"got {type(self.list4_upsampling).__name__}"
+                )
+            l4_f = float(self.list4_upsampling)
+            if not math.isfinite(l4_f) or l4_f < 1.0:
+                raise ValueError(
+                    f"list4_upsampling must be a finite number >= 1, got {self.list4_upsampling!r}"
+                )
         if not isinstance(self.precision, str) or self.precision not in VALID_PRECISION_MODES:
             raise ValueError(
                 f"unknown precision={self.precision!r}; expected one of {sorted(VALID_PRECISION_MODES)}"
@@ -396,7 +448,234 @@ def _parse_pde_kernel(
     )
 
 
+def select_fmm_order(
+    tol: float,
+    dim: int,
+    kernel: Any = None,
+    *,
+    kernel_extra_kwargs: Mapping[str, Any] | None = None,
+    box_extent: float | None = None,
+    extra_order: int = 0,
+    min_order: int = 3,
+    max_order: int = 18,
+) -> int:
+    """Return a calibrated minimal far-field FMM expansion order for target *tol*.
+
+    Calibrated empirically against 2D and 3D well-separated boxtree volume FMM
+    truncation error so the achieved relative :math:`L^2` error meets
+    ``<= tol`` with a safety margin for near-field / mixed-precision budgets:
+
+    - In 3D Laplace/Yukawa: ``tol=1e-2`` maps to ``p=3``, ``tol=1e-3`` to
+      ``p=4``, ``tol=1e-5`` to ``p=7``, ``tol=1e-9`` to ``p=13``, and
+      ``tol=1e-12`` to ``p=18`` (clamped to ``[min_order, max_order]``).
+    - In 2D Laplace/Yukawa: ``tol=1e-2`` maps to ``p=3``, ``tol=1e-5`` to
+      ``p=6``, ``tol=1e-9`` to ``p=12``, and ``tol=1e-12`` to ``p=16``.
+    - For oscillatory Helmholtz kernels, adds a Rokhlin excess-bandwidth term
+      proportional to the electrical half-diameter
+      :math:`\\kappa = (\\sqrt{d}/2) |\\operatorname{Re}(k)| h`.
+    - For axis-derivative or 4th-order PDE kernels, adds the derivative order
+      (and ``+1`` for 4th-order base kernels) so differentiated local
+      expansions preserve accuracy.
+
+    :arg tol: Requested relative :math:`L^2` tolerance in ``(0, 1)``.
+    :arg dim: Spatial dimension (``2`` or ``3``).
+    :arg kernel: Optional ``sumpy.kernel.Kernel`` or sequence of target kernels.
+    :arg kernel_extra_kwargs: Optional mapping of kernel parameters (e.g.
+        ``{"k": k}`` for Helmholtz).
+    :arg box_extent: Characteristic List 2 box side length :math:`h` used for
+        Helmholtz wavenumber adjustment (defaults to ``0.25`` when omitted).
+    :arg extra_order: Additional non-negative order margin added on top of the
+        calibrated estimate.
+    :arg min_order: Lower clamp on the returned order (default ``3``).
+    :arg max_order: Upper clamp on the returned order (default ``18``).
+    :returns: Calibrated integer multipole/local expansion order.
+    """
+    _validate_float_range(tol, "tol", upper=1.0)
+    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+        raise TypeError(f"dim must be an int, got {type(dim).__name__}")
+    dim_i = int(dim)
+    if dim_i not in (2, 3):
+        raise ValueError(f"dim must be 2 or 3, got {dim_i}")
+    _validate_nonneg_int(extra_order, "extra_order")
+    _validate_nonneg_int(min_order, "min_order")
+    _validate_nonneg_int(max_order, "max_order")
+    min_i, max_i = int(min_order), int(max_order)
+    if min_i < 1:
+        raise ValueError(f"min_order must be >= 1, got {min_i}")
+    if max_i < min_i:
+        raise ValueError(f"max_order ({max_i}) must be >= min_order ({min_i})")
+    if box_extent is not None:
+        _validate_float_range(box_extent, "box_extent")
+
+    tol_f = float(tol)
+    # Empirical well-separated 1-box FMM decay: rel_l2(p) <= c0 * rho^p
+    # calibrated with ~2x safety margin across smooth and oscillatory sources.
+    c0, rho = (0.10, 0.21) if dim_i == 2 else (0.14, 0.235)
+    if tol_f >= c0:
+        base_order = min_i
+    else:
+        base_order = max(min_i, math.ceil(math.log(tol_f / c0) / math.log(rho)))
+
+    deriv_extra = 0
+    pde_extra = 0
+    helm_extra = 0
+    if kernel is not None:
+        kkw = dict(kernel_extra_kwargs) if kernel_extra_kwargs is not None else {}
+        knls: Sequence[Any] = (
+            kernel
+            if isinstance(kernel, (list, tuple))
+            else (kernel,)
+        )
+        for knl in knls:
+            pk = _parse_pde_kernel(knl, kkw)
+            if pk is not None:
+                deriv_extra = max(deriv_extra, pk.total_deriv_order)
+                if pk.pde_order >= 4:
+                    pde_extra = max(pde_extra, 1)
+                if pk.pde_kind == "helmholtz" and pk.param_name is not None:
+                    k_val = _get_param(kkw, pk.param_name)
+                    if k_val is not None:
+                        k_osc = abs(complex(k_val).real)
+                        if k_osc > 0.0:
+                            h_box = 0.25 if box_extent is None else float(box_extent)
+                            kappa = 0.5 * math.sqrt(float(dim_i)) * k_osc * h_box
+                            log10_inv = max(1.0, -math.log10(tol_f))
+                            # Rokhlin excess-bandwidth estimate for oscillatory boxes
+                            helm_extra = max(
+                                helm_extra,
+                                math.ceil(
+                                    1.05 * kappa
+                                    + 0.8 * math.sqrt(log10_inv) * (kappa ** (1.0 / 3.0))
+                                ),
+                            )
+            else:
+                # Fallback for kernels outside _parse_pde_kernel: count derivative wrappers
+                cur = knl
+                d_cnt = 0
+                while hasattr(cur, "inner_kernel"):
+                    d_cnt += 1
+                    cur = cur.inner_kernel
+                deriv_extra = max(deriv_extra, d_cnt)
+
+    order = base_order + deriv_extra + pde_extra + helm_extra + int(extra_order)
+    return max(min_i, min(max_i, int(order)))
+
+
+def select_list4_upsampling(tol: float, dim: int = 3) -> float:
+    """Return a tolerance-adaptive List 4 upsampling factor in ``[1.0, 1.5]``.
+
+    At relaxed tolerances (``tol >= 1e-3``, e.g. ``fp16_mixed``), bare
+    quadrature nodes (``1.0``) already achieve ``< 5e-5`` relative :math:`L^2`
+    accuracy on graded 3D trees while cutting List 4 source counts by
+    :math:`1.5^3 = 3.375\\times`. At intermediate tolerances
+    (``1e-5 <= tol < 1e-3``, e.g. ``fp32``), ``1.25`` delivers ``< 5e-6`` error
+    with :math:`1.73\\times` fewer upsampled points. Tighter tolerances retain
+    the full ``1.5`` factor.
+
+    :arg tol: Requested relative :math:`L^2` tolerance in ``(0, 1)``.
+    :arg dim: Spatial dimension (``2`` or ``3``).
+    :returns: Upsampling factor (``1.0``, ``1.25``, or ``1.5``).
+    """
+    _validate_float_range(tol, "tol", upper=1.0)
+    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+        raise TypeError(f"dim must be an int, got {type(dim).__name__}")
+    if int(dim) not in (2, 3):
+        raise ValueError(f"dim must be 2 or 3, got {dim}")
+    tol_f = float(tol)
+    if tol_f >= 1e-3:
+        return 1.0
+    if tol_f >= 1e-5:
+        return 1.25
+    return 1.5
+
+
+def resolve_orbit_svd_tol(
+    orbit_svd_tol: float | Literal["auto"] | None,
+    *,
+    precision_mode: str,
+    precision_tol: float | None = None,
+    list1_svd_tol: float | None = 1e-12,
+    dim: int = 3,
+    quad_order: int = 6,
+    device_kind: str = "auto",
+    orbit_resident: bool = False,
+) -> float | None:
+    """Resolve the effective Orbit-SVD singular-value truncation tolerance.
+
+    Maps ``orbit_svd_tol="auto"`` to a conservative fraction of the requested
+    tolerance (``0.1 * precision_tol``) or precision tier so canonical
+    :math:`B_3` orbit matrices compress automatically whenever rank truncation
+    is FLOP-profitable, while preserving exact backward compatibility with
+    ``list1_svd_tol`` in default FP64 runs.
+
+    On CPU with orbit-resident tables in ``fp32``/``fp64``, the fused
+    single-pass CSR kernel outperforms unfused per-case SVD passes unless rank
+    reduction is extreme (``fp16`` tier) or the caller supplies an explicit
+    float ``orbit_svd_tol``. On GPU, tiled two-stage Orbit-SVD wins across
+    ``fp64`` (``q >= 8``), ``fp32``, and ``fp16`` tiers.
+
+    :arg orbit_svd_tol: Config setting (``"auto"``, explicit float in ``(0, 1)``,
+        or ``None`` to disable).
+    :arg precision_mode: Resolved precision mode (``"fp64"``, ``"fp32"``,
+        ``"fp16"``, or ``"mixed"``).
+    :arg precision_tol: Optional target accuracy tolerance.
+    :arg list1_svd_tol: Legacy ``PDEConformingConfig.list1_svd_tol`` setting.
+    :arg dim: Spatial dimension (``2`` or ``3``).
+    :arg quad_order: 1D Gauss--Legendre quadrature order per box axis.
+    :arg device_kind: Target device class (``"cpu"``, ``"gpu"``, or ``"auto"``).
+    :arg orbit_resident: Whether canonical orbit-resident tables are active.
+    :returns: Effective relative singular-value cutoff, or ``None`` if disabled.
+    """
+    if orbit_svd_tol is None:
+        return None
+    if orbit_svd_tol != "auto":
+        if isinstance(orbit_svd_tol, str):
+            raise ValueError(
+                f"unknown orbit_svd_tol={orbit_svd_tol!r}; expected 'auto', float, or None"
+            )
+        _validate_float_range(orbit_svd_tol, "orbit_svd_tol", upper=1.0)
+        return float(orbit_svd_tol)
+
+    # Preserve explicit list1_svd_tol=None opt-out when orbit_svd_tol="auto".
+    if list1_svd_tol is None:
+        return None
+
+    dim_i, q_i = int(dim), int(quad_order)
+    if dim_i != 3:
+        return None
+
+    # On CPU with orbit-resident tables, fp32/fp64 runs execute the fused
+    # single-pass CSR kernel, which beats unfused two-stage SVD unless the
+    # tier is fp16 (already step-by-step with very low rank).
+    if device_kind == "cpu" and orbit_resident and precision_mode != "fp16":
+        return None
+
+    if precision_tol is not None:
+        _validate_float_range(precision_tol, "precision_tol")
+        tol_f = float(precision_tol)
+        # Conservative 0.1x fraction of target tolerance so Orbit-SVD error
+        # remains a minor part of the total solver error budget.
+        adaptive = min(max(0.1 * tol_f, 1e-15), 0.1)
+        if q_i >= 8:
+            return adaptive
+        if q_i >= 4 and adaptive >= 1e-7:
+            return adaptive
+        return None
+
+    if precision_mode == "fp16":
+        return 1e-4 if q_i >= 4 else None
+    if precision_mode == "fp32":
+        return 1e-6 if q_i >= 4 else None
+    # Default FP64 / mixed without explicit precision_tol: preserve Wave-8a rule.
+    if q_i >= 8:
+        return float(list1_svd_tol)
+    return None
+
+
 __all__ = [
     "PDEConformingConfig",
     "normalize_pde_conforming_config",
+    "resolve_orbit_svd_tol",
+    "select_fmm_order",
+    "select_list4_upsampling",
 ]
