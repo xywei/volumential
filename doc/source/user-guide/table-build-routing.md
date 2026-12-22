@@ -52,7 +52,9 @@ table. An option given as `None` counts as not given.
 The identity builder computes in double precision and the cache record keeps
 it. A `float32` or `complex64` request, with `builder="auto"` or
 `builder="identity"`, gets the stored values rounded to its dtype when the
-table is built or loaded, so one record serves requests of every dtype.
+table is built or loaded, so one record serves requests of every dtype. An
+entry outside the narrower dtype's range (at an extreme `root_extent`) raises
+an error instead of becoming infinite.
 
 The name matters: a generic `kernel_type` such as `repr(knl)` with a
 `sumpy_knl` is a slot of its own and is built by Duffy quadrature even where
@@ -152,8 +154,10 @@ For a request that the automatic builder builds by the identity builder
   request can leave it, is not served by a writable manager. `get_table`
   rebuilds the table once by the identity builder, replaces the record, logs
   a `WARNING` naming the slot, and serves the identity-built record from then
-  on. A read-only manager serves the Duffy record with a `RuntimeWarning`
-  naming the slot; open the cache writable once to replace it.
+  on. A read-only manager serves a Duffy record it can load with a
+  `RuntimeWarning` naming the slot; open the cache writable once to replace
+  it. It cannot load a `float64` Duffy record for a `float32` or `complex64`
+  request, and raises `RuntimeError`, as before.
 - When a stored record fails to load, or `force_recompute=True` is passed,
   the rebuild takes the request as given. The Duffy `build_config` cached
   with the record is re-applied only to a rebuild by Duffy quadrature (a

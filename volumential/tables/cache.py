@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SQLite-backed caching and registration for near-field interaction tables."""
 
+import copy
 import hashlib
 import io
 import json
@@ -455,6 +456,26 @@ def _unsafe_payload_dtype(payload, target_dtype):
             if not np.can_cast(arr_dt, target, casting="safe"):
                 return name, arr_dt
     return None
+
+
+def _table_exceeds_dtype_range(table):
+    """Whether a reduced table cast from float64 holds values its dtype cannot represent."""
+    return not np.all(np.isfinite(table.get_reduced_table_data()[1]))
+
+
+def _identity_table_as_dtype(table, table_dtype):
+    """The just-built identity *table* (float64) with its values cast to *table_dtype*."""
+    out = copy.copy(table)
+    out.dtype = np.dtype(table_dtype).type
+    out._orbit_info_cache = {}  # holds signs of the table's dtype
+    out.q_points = np.asarray(table.q_points, dtype=out._get_geom_dtype())
+    out.mode_normalizers = table.mode_normalizers.astype(out.dtype)
+    out.kernel_exterior_normalizers = table.kernel_exterior_normalizers.astype(out.dtype)
+    with np.errstate(over="ignore"):
+        out.set_reduced_table_data(*table.get_reduced_table_data())
+    if _table_exceeds_dtype_range(out):
+        raise ValueError(f"the table's entries exceed the range of dtype {np.dtype(table_dtype)!s}")
+    return out
 
 
 def _normalize_symmetry_source_direction(direction):
@@ -1400,12 +1421,15 @@ class NearFieldInteractionTableManager:
             assert abs(table.source_box_extent - record["source_box_extent"]) < 1e-15
             assert req.source_box_level == record["source_box_level_stored"]
 
-            if "data" in payload:
-                table.data[:] = payload["data"]
-            elif "reduced_entry_ids" in payload and "reduced_data" in payload:
-                table.set_reduced_table_data(payload["reduced_entry_ids"], payload["reduced_data"])
-            else:
-                raise KeyError("payload is missing table data arrays")
+            with np.errstate(over="ignore" if allow_cast else "warn"):
+                if "data" in payload:
+                    table.data[:] = payload["data"]
+                elif "reduced_entry_ids" in payload and "reduced_data" in payload:
+                    table.set_reduced_table_data(payload["reduced_entry_ids"], payload["reduced_data"])
+                else:
+                    raise KeyError("payload is missing table data arrays")
+            if allow_cast and _table_exceeds_dtype_range(table):
+                raise KeyError(f"cached table entries exceed the range of {np.dtype(table_dtype)!s}")
 
             table.mode_normalizers[:] = payload["mode_normalizers"]
             table.kernel_exterior_normalizers[:] = payload["kernel_exterior_normalizers"]
@@ -1577,9 +1601,7 @@ class NearFieldInteractionTableManager:
             )
             t_r1 = time.perf_counter()
             if np.dtype(table.dtype) != np.dtype(table_dtype):
-                table = self._load_saved_table_for_request(
-                    req, builder="identity", dtype=table_dtype, identity_config=kwargs.get("identity_config")
-                )
+                table = _identity_table_as_dtype(table, table_dtype)
             self.last_compute_timings = {
                 "table_build_s": t_b - t0, "payload_serialize_s": 0.0,
                 "db_write_commit_s": t_r1 - t_r0, "total_s": t_r1 - t0,

@@ -31,10 +31,14 @@ Tables and numerics
   8). A cache holding Duffy records of these three tables, or of a
   `float32` or `complex64` table of any automatic pair, has each replaced
   once by an identity build on its first automatic request, with a
-  `WARNING` naming the slot; a read-only cache serves the Duffy record with
-  a `RuntimeWarning`. A Duffy request for a slot that holds the
-  identity-built record builds its table on every call and no longer
-  replaces that record. Pass `builder="duffy"` or a `build_config` to keep
+  `WARNING` naming the slot; a read-only cache serves a Duffy record it can
+  load with a `RuntimeWarning`. In a writable cache, a Duffy request for a
+  slot that holds the identity-built record builds its table on every call
+  and no longer replaces that record, where the manager's own automatic
+  requests load it; a read-only cache still refuses such a request. An
+  older install sharing the cache cannot load the double-precision record
+  for a `float32` or `complex64` request: it rebuilds the table by Duffy
+  quadrature, or raises if the cache is read-only. Pass `builder="duffy"` or a `build_config` to keep
   Duffy quadrature, which also stays the automatic builder of the gradients
   above order 14 and of every other kernel. The cache schema stays 5.0
   ({ref}`requests-auto-builds-by-identity`,

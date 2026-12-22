@@ -757,7 +757,10 @@ def register_identity_table(
     by Duffy quadrature.  The certificate's scalar summary is stored as the
     record's provenance (``provenance_method == "identity"`` and so on).
 
-    The record holds float64 values whatever the manager's dtype.
+    The record holds float64 values.  A ``float32`` or ``complex64`` manager
+    takes it where its automatic builder builds the slot by the identity, and
+    so casts the record on load; otherwise the registration is refused, since
+    that manager could not load the record.
 
     A later request for the same slot that passes a ``build_config`` is not
     served from this record, which stores none: a writable manager builds
@@ -770,7 +773,10 @@ def register_identity_table(
     :raises RuntimeError: if *manager* is read-only, before anything is built.
     :raises NotImplementedError: for an unsupported pair or an order above
         its limit, before anything is built or registered.
+    :raises ValueError: if *manager* could not load the record in its dtype.
     """
+    from volumential.tables.cache import TableRequest
+
     _require_supported(dim, kernel_type)
     config = IdentityBuildConfig() if config is None else config
     _require_order_supported(dim, kernel_type, _require_q_order(q_order),
@@ -784,10 +790,15 @@ def register_identity_table(
         root_extent=float(manager.root_extent),
         config=config,
     )
+    dtype = manager.dtype
+    if manager._auto_builds_off_duffy(
+            TableRequest.from_args(dim, kernel_type, q_order, source_box_level), {}):
+        # the manager's lookups cast the float64 record to its dtype
+        dtype = np.result_type(np.float64, dtype).type
     request = manager.register_external_table(
         dim, kernel_type, q_order, table,
         source_box_level=source_box_level,
         provenance=certificate.as_provenance(),
-        dtype=np.result_type(np.float64, manager.dtype).type,
+        dtype=dtype,
     )
     return request, certificate

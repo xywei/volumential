@@ -710,7 +710,23 @@ def test_identity_tables_of_other_dtypes_are_casts_of_the_float64_table(
         check(table)
 
 
+def test_an_identity_table_beyond_the_range_of_float32_is_refused(tmp_path):
+    with NearFieldInteractionTableManager(
+        str(tmp_path / "cache.sqlite"), root_extent=1e30, progress_bar=False
+    ) as mgr:
+        # the potential's entries scale with the box area, about 1e59 here
+        with pytest.raises(ValueError, match="exceed the range of dtype float32"):
+            mgr.get_table(3, "Laplace", 1, dtype=np.float32)
+        table, recomputed = mgr.get_table(3, "Laplace", 1)
+        assert recomputed is False
+        assert np.all(np.isfinite(table.get_reduced_table_data()[1]))
+        with pytest.raises(KeyError, match="exceed the range of float32"):
+            mgr.load_saved_table(3, "Laplace", 1, dtype=np.float32)
+
+
 def test_a_float64_record_is_cast_only_for_a_request_the_identity_builds(tmp_path):
+    from volumential.tables.identity import register_identity_table
+
     with NearFieldInteractionTableManager(
         str(tmp_path / "cache.sqlite"), root_extent=1.0, progress_bar=False
     ) as mgr:
@@ -723,6 +739,14 @@ def test_a_float64_record_is_cast_only_for_a_request_the_identity_builds(tmp_pat
         ):
             with pytest.raises(KeyError, match="cannot be safely cast"):
                 mgr.load_saved_table(3, "Laplace", 1, **kwargs)
+        # a manager whose lookups do not cast the record cannot register it
+        with NearFieldInteractionTableManager(
+            str(tmp_path / "other.sqlite"), root_extent=1.0, dtype=np.float32,
+            use_symmetry=False, progress_bar=False,
+        ) as other:
+            with pytest.raises(ValueError, match="cannot be safely represented"):
+                register_identity_table(other, 3, "Laplace", 1)
+            assert _slot_record(other, 3, "Laplace", 1) is None
         with pytest.raises(ValueError, match="are not cast to"):
             mgr.get_table(3, "Laplace", 2, builder="identity", dtype=np.float16)
 
