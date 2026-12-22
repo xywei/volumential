@@ -597,6 +597,8 @@ def resolve_orbit_svd_tol(
     list1_svd_tol: float | None = 1e-12,
     dim: int = 3,
     quad_order: int = 6,
+    device_kind: str = "auto",
+    orbit_resident: bool = False,
 ) -> float | None:
     """Resolve the effective Orbit-SVD singular-value truncation tolerance.
 
@@ -606,6 +608,12 @@ def resolve_orbit_svd_tol(
     is FLOP-profitable, while preserving exact backward compatibility with
     ``list1_svd_tol`` in default FP64 runs.
 
+    On CPU with orbit-resident tables in ``fp32``/``fp64``, the fused
+    single-pass CSR kernel outperforms unfused per-case SVD passes unless rank
+    reduction is extreme (``fp16`` tier) or the caller supplies an explicit
+    float ``orbit_svd_tol``. On GPU, tiled two-stage Orbit-SVD wins across
+    ``fp64`` (``q >= 8``), ``fp32``, and ``fp16`` tiers.
+
     :arg orbit_svd_tol: Config setting (``"auto"``, explicit float in ``(0, 1)``,
         or ``None`` to disable).
     :arg precision_mode: Resolved precision mode (``"fp64"``, ``"fp32"``,
@@ -614,6 +622,8 @@ def resolve_orbit_svd_tol(
     :arg list1_svd_tol: Legacy ``PDEConformingConfig.list1_svd_tol`` setting.
     :arg dim: Spatial dimension (``2`` or ``3``).
     :arg quad_order: 1D Gauss--Legendre quadrature order per box axis.
+    :arg device_kind: Target device class (``"cpu"``, ``"gpu"``, or ``"auto"``).
+    :arg orbit_resident: Whether canonical orbit-resident tables are active.
     :returns: Effective relative singular-value cutoff, or ``None`` if disabled.
     """
     if orbit_svd_tol is None:
@@ -632,6 +642,12 @@ def resolve_orbit_svd_tol(
 
     dim_i, q_i = int(dim), int(quad_order)
     if dim_i != 3:
+        return None
+
+    # On CPU with orbit-resident tables, fp32/fp64 runs execute the fused
+    # single-pass CSR kernel, which beats unfused two-stage SVD unless the
+    # tier is fp16 (already step-by-step with very low rank).
+    if device_kind == "cpu" and orbit_resident and precision_mode != "fp16":
         return None
 
     if precision_tol is not None:

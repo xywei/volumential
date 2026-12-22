@@ -203,6 +203,44 @@ def test_select_list4_upsampling_and_resolve_orbit_svd_tol() -> None:
         )
         is None
     )
+    # Device-aware gating: CPU orbit-resident keeps fused CSR in fp32/fp64,
+    # activates Orbit-SVD in fp16; GPU activates across all tiers.
+    assert (
+        resolve_orbit_svd_tol(
+            "auto",
+            precision_mode="fp32",
+            precision_tol=1e-5,
+            dim=3,
+            quad_order=6,
+            device_kind="cpu",
+            orbit_resident=True,
+        )
+        is None
+    )
+    assert (
+        resolve_orbit_svd_tol(
+            "auto",
+            precision_mode="fp16",
+            precision_tol=1e-2,
+            dim=3,
+            quad_order=6,
+            device_kind="cpu",
+            orbit_resident=True,
+        )
+        == pytest.approx(1e-3)
+    )
+    assert (
+        resolve_orbit_svd_tol(
+            "auto",
+            precision_mode="fp32",
+            precision_tol=1e-5,
+            dim=3,
+            quad_order=6,
+            device_kind="gpu",
+            orbit_resident=True,
+        )
+        == pytest.approx(1e-6)
+    )
 
 
 def test_pde_conforming_config_wave10c_validation() -> None:
@@ -489,10 +527,10 @@ def test_3d_laplace_q6_orbit_svd_compression_and_accuracy(
     assert eng_ref.uses_svd_list1 is False
     pot_ref = drive_volume_fmm(trav, w_ref, sw64, sf64)[0].get(queue=queue)
 
-    # tol=1e-5 (FP32) and tol=1e-2 (FP16-mixed): adaptive order, list4, Orbit-SVD
-    for tol, exp_order, exp_l4, min_svd_orbits in (
-        (1e-5, 7, 1.25, 6),
-        (1e-2, 3, 1.0, 9),
+    # tol=1e-5 (FP32 explicit Orbit-SVD) and tol=1e-2 (FP16-mixed auto Orbit-SVD)
+    for tol, exp_order, exp_l4, req_svd_tol, min_svd_orbits in (
+        (1e-5, 7, 1.25, 1e-6, 6),
+        (1e-2, 3, 1.0, "auto", 9),
     ):
         w = make_volume_fmm_wrangler(
             queue,
@@ -503,7 +541,10 @@ def test_3d_laplace_q6_orbit_svd_compression_and_accuracy(
             fmm_order="auto",
             precision="auto",
             precision_tol=tol,
-            pde_conforming=PDEConformingConfig(orbit_resident_tables="auto"),
+            pde_conforming=PDEConformingConfig(
+                orbit_resident_tables="auto",
+                orbit_svd_tol=req_svd_tol,  # type: ignore[arg-type]
+            ),
         )
         assert getattr(w, "selected_fmm_order", None) == exp_order
         assert w.list4_upsampling == exp_l4

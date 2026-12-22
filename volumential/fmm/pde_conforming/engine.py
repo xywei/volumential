@@ -1730,6 +1730,7 @@ class BasePDEConformingEngine:
                         S_up_lev_by_alpha[(lv, d_a)] = pair
 
         sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)
+        tf_kind_svd = resolve_transform_kind(queue, cfg.transform)[0]
         eff_svd_tol = resolve_orbit_svd_tol(
             cfg.orbit_svd_tol,
             precision_mode=self.precision_mode,
@@ -1737,6 +1738,8 @@ class BasePDEConformingEngine:
             list1_svd_tol=cfg.list1_svd_tol,
             dim=dim,
             quad_order=q,
+            device_kind=tf_kind_svd,
+            orbit_resident=use_orbit_resident,
         )
         self.resolved_orbit_svd_tol: float | None = eff_svd_tol
         use_svd_attempt = eff_svd_tol is not None
