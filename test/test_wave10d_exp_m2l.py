@@ -17,6 +17,9 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -61,6 +64,25 @@ def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
     """Create a cached non-interactive OpenCL context and command queue."""
     ctx = cl.create_some_context(interactive=False)
     return ctx, cl.CommandQueue(ctx)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_exp_m2l_module_caches():
+    """Release OpenCL context, Loopty compiled caches, and heap arenas on teardown.
+
+    Keeps pytest-xdist worker RSS low before subsequent heavy test modules run
+    on memory-constrained CI runners.
+    """
+    yield
+    _cl_ctx_queue.cache_clear()
+    em._COMPILED_CACHE.clear()
+    for obj in vars(em).values():
+        cache_clear = getattr(obj, "cache_clear", None)
+        if callable(cache_clear):
+            cache_clear()
+    gc.collect()
+    with contextlib.suppress(OSError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 def _rel_l2(actual: np.ndarray, ref: np.ndarray) -> float:
