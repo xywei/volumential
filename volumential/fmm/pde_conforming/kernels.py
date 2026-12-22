@@ -2586,8 +2586,14 @@ def run_parity_matvec(
                 box_scale_dev = box_scale_dev[n_full:]
             n_boxes_val = int(src_idx_dev.size)
 
-    mat_vals = Rows(pmat.mat_vals_dev, offsets=pmat.row_starts_dev)
-    col_idx = Rows(pmat.col_idx_dev, offsets=pmat.row_starts_dev)
+    rows_pair = getattr(pmat, "_cached_csr_rows", None)
+    if rows_pair is None:
+        rows_pair = (
+            Rows(pmat.mat_vals_dev, offsets=pmat.row_starts_dev),
+            Rows(pmat.col_idx_dev, offsets=pmat.row_starts_dev),
+        )
+        object.__setattr__(pmat, "_cached_csr_rows", rows_pair)
+    mat_vals, col_idx = rows_pair
     spec_args: list[tuple[str, Any]] = [("T_val", val_dt), ("T_out", out_dt)]
     extra_kw: dict[str, Any] = {}
     if box_scale_dev is not None:

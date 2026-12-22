@@ -627,14 +627,15 @@ def _apply_extent_close_lists(
     wrangler: Any,
     src_weights: Any,
     potentials: Any,
-    recorder: TimingRecorder,
+    recorder: TimingRecorder | None,
 ) -> Any:
     for size, starts, lists in close_lists:
         correction, fut = wrangler.eval_direct_p2p(
             traversal.target_boxes, starts, lists, src_weights
         )
         potentials = _add_obj_arrays(potentials, correction)
-        recorder.add(f"close_p2p_{size}", fut)
+        if recorder is not None:
+            recorder.add(f"close_p2p_{size}", fut)
     return potentials
 
 
@@ -729,7 +730,7 @@ def drive_volume_fmm(
 
     wrangler: Any = expansion_wrangler
     assert isinstance(wrangler, (ExpansionWranglerInterface, WranglerProtocol))
-    recorder = TimingRecorder()
+    recorder = TimingRecorder() if timing_data is not None else None
     logger.info("start fmm")
 
     expected_src = None
@@ -870,250 +871,272 @@ def drive_volume_fmm(
         else nullcontext()
     )
 
-    with pass_ctx:
-        if not direct_evaluation and not list1_only:
-            mpole_exps, fut = wrangler.form_multipoles(
-                traversal.level_start_source_box_nrs,
-                traversal.source_boxes,
-                src_weights,
-            )
-            recorder.add("form_multipoles", fut)
-            mpole_exps, fut = wrangler.coarsen_multipoles(
-                traversal.level_start_source_parent_box_nrs,
-                traversal.source_parent_boxes,
+    has_timing_flag = hasattr(wrangler, "_driver_collect_timings")
+    prev_collect_timings = (
+        getattr(wrangler, "_driver_collect_timings", True)
+        if has_timing_flag
+        else True
+    )
+    if has_timing_flag:
+        wrangler._driver_collect_timings = timing_data is not None
+
+    try:
+        with pass_ctx:
+            if not direct_evaluation and not list1_only:
+                mpole_exps, fut = wrangler.form_multipoles(
+                    traversal.level_start_source_box_nrs,
+                    traversal.source_boxes,
+                    src_weights,
+                )
+                if recorder is not None:
+                    recorder.add("form_multipoles", fut)
+                mpole_exps, fut = wrangler.coarsen_multipoles(
+                    traversal.level_start_source_parent_box_nrs,
+                    traversal.source_parent_boxes,
+                    mpole_exps,
+                )
+                if recorder is not None:
+                    recorder.add("coarsen_multipoles", fut)
+
+            if direct_evaluation:
+                if ns > 1:
+                    raise NotImplementedError(
+                        "direct_evaluation=True with multiple source fields is not supported"
+                    )
+                tree_indep = getattr(wrangler, "tree_indep", None)
+                if tree_indep is None or not hasattr(tree_indep, "target_kernels"):
+                    raise NotImplementedError(
+                        "direct_evaluation=True requires a wrangler with "
+                        f"tree_indep.target_kernels (got {type(wrangler).__name__})"
+                    )
+
+                from sumpy import P2P
+                from volumential._runtime.device import _resolve_queue, direct_self_map
+
+                setup_actx = getattr(tree_indep, "_setup_actx", None)
+                if setup_actx is not None:
+                    p2p_actx = setup_actx
+                    p2p_queue = getattr(setup_actx, "queue", None)
+                    if p2p_queue is None:
+                        p2p_queue = _resolve_queue(queue, traversal, tree_indep)
+                else:
+                    p2p_queue = _resolve_queue(queue, traversal, tree_indep)
+                    if not isinstance(p2p_queue, cl.CommandQueue):
+                        raise TypeError(
+                            "direct_evaluation=True requires a pyopencl.CommandQueue "
+                            f"or tree_indep._setup_actx (got {type(p2p_queue).__name__})"
+                        )
+                    from sumpy.array_context import PyOpenCLArrayContext
+
+                    p2p_actx = PyOpenCLArrayContext(p2p_queue)
+
+                self_extra = getattr(wrangler, "self_extra_kwargs", None) or {}
+                t2s = (
+                    direct_self_map(
+                        traversal.tree,
+                        self_extra,
+                        p2p_queue,
+                    )
+                    if getattr(tree_indep, "exclude_self", False)
+                    else None
+                )
+                if (
+                    t2s is not None
+                    and isinstance(p2p_queue, cl.CommandQueue)
+                    and not isinstance(t2s, cl.array.Array)
+                ):
+                    t2s = cl.array.to_device(p2p_queue, np.ascontiguousarray(t2s))
+
+                p2p = P2P(
+                    tree_indep.target_kernels,
+                    t2s is not None,
+                    value_dtypes=[wrangler.dtype] * len(tree_indep.target_kernels),
+                )
+                p2p_kwargs: dict[str, Any] = {}
+                for attr in ("source_extra_kwargs", "kernel_extra_kwargs"):
+                    extra = getattr(wrangler, attr, None)
+                    if extra is not None:
+                        p2p_kwargs.update(extra)
+                if t2s is not None:
+                    p2p_kwargs["target_to_source"] = t2s
+
+                p2p_targets = traversal.tree.targets
+                p2p_sources = traversal.tree.sources
+                p2p_weights = src_weights[0]
+                if isinstance(p2p_queue, cl.CommandQueue):
+                    if not isinstance(p2p_targets[0], cl.array.Array):
+                        p2p_targets = obj_array_1d(
+                            [
+                                cl.array.to_device(p2p_queue, np.ascontiguousarray(ax))
+                                for ax in p2p_targets
+                            ]
+                        )
+                    if not isinstance(p2p_sources[0], cl.array.Array):
+                        p2p_sources = obj_array_1d(
+                            [
+                                cl.array.to_device(p2p_queue, np.ascontiguousarray(ax))
+                                for ax in p2p_sources
+                            ]
+                        )
+                    if not isinstance(p2p_weights, cl.array.Array):
+                        p2p_weights = cl.array.to_device(
+                            p2p_queue, np.ascontiguousarray(p2p_weights)
+                        )
+
+                p2p_out = p2p(
+                    p2p_actx,
+                    p2p_targets,
+                    p2p_sources,
+                    (p2p_weights,),
+                    **p2p_kwargs,
+                )
+                wrap_fn = getattr(wrangler, "wrap_direct_p2p_output", None)
+                if wrap_fn is not None:
+                    potentials = wrap_fn(p2p_out)
+                else:
+                    potentials = (
+                        p2p_out[0] if len(p2p_out) == 1 else obj_array_1d(list(p2p_out))
+                    )
+                result = (
+                    wrangler.reorder_potentials(potentials)
+                    if reorder_potentials
+                    else potentials
+                )
+                return wrangler.finalize_potentials(result)
+
+            # List 1 near-field direct evaluation
+            if kwargs.get("exclude_list1") and not list1_only:
+                potentials = wrangler.output_zeros()
+            else:
+                futs = []
+                potentials = None
+                for idx_s, field in enumerate(src_func):
+                    fpots, fut = wrangler.eval_direct(
+                        traversal.target_boxes,
+                        traversal.neighbor_source_boxes_starts,
+                        traversal.neighbor_source_boxes_lists,
+                        field,
+                    )
+                    if check_finite and _contains_nonfinite(fpots):
+                        raise RuntimeError(
+                            f"table-based list1 evaluation produced non-finite values for field {idx_s}; "
+                            "check near-field table data integrity"
+                        )
+                    if recorder is not None:
+                        futs.append(fut)
+                    potentials = (
+                        fpots if potentials is None else _add_obj_arrays(potentials, fpots)
+                    )
+                assert potentials is not None
+                if recorder is not None:
+                    recorder.add("eval_direct", _CombinedTimingFuture(futs))
+            # src_func is never read after eval_direct; drop reordered copy promptly.
+            src_func = None
+
+            if list1_only:
+                result = (
+                    wrangler.reorder_potentials(potentials)
+                    if reorder_potentials
+                    else potentials
+                )
+                result = wrangler.finalize_potentials(result)
+                if timing_data is not None and recorder is not None:
+                    timing_data.update(recorder.summarize())
+                logger.warning("only list 1 results are returned")
+                return result
+
+            # If List 4 and extent close lists are both empty on an FPND wrangler,
+            # drop reordered src_weights before M2L to reduce peak device VRAM.
+            bigger_lists = getattr(traversal, "from_sep_bigger_lists", None)
+            if (
+                getattr(wrangler, "_driver_skip_empty_stage_alloc", False)
+                and bigger_lists is not None
+                and len(bigger_lists) == 0
+                and not close_lists
+            ):
+                src_weights = None
+
+            # Far-field downward pass (Lists 2, 3, 4, L2L, L2P)
+            local_exps, fut = wrangler.multipole_to_local(
+                traversal.level_start_target_or_target_parent_box_nrs,
+                traversal.target_or_target_parent_boxes,
+                traversal.from_sep_siblings_starts,
+                traversal.from_sep_siblings_lists,
                 mpole_exps,
             )
-            recorder.add("coarsen_multipoles", fut)
+            if recorder is not None:
+                recorder.add("multipole_to_local", fut)
 
-        if direct_evaluation:
-            if ns > 1:
-                raise NotImplementedError(
-                    "direct_evaluation=True with multiple source fields is not supported"
-                )
-            tree_indep = getattr(wrangler, "tree_indep", None)
-            if tree_indep is None or not hasattr(tree_indep, "target_kernels"):
-                raise NotImplementedError(
-                    "direct_evaluation=True requires a wrangler with "
-                    f"tree_indep.target_kernels (got {type(wrangler).__name__})"
-                )
-
-            from sumpy import P2P
-            from volumential._runtime.device import _resolve_queue, direct_self_map
-
-            setup_actx = getattr(tree_indep, "_setup_actx", None)
-            if setup_actx is not None:
-                p2p_actx = setup_actx
-                p2p_queue = getattr(setup_actx, "queue", None)
-                if p2p_queue is None:
-                    p2p_queue = _resolve_queue(queue, traversal, tree_indep)
-            else:
-                p2p_queue = _resolve_queue(queue, traversal, tree_indep)
-                if not isinstance(p2p_queue, cl.CommandQueue):
-                    raise TypeError(
-                        "direct_evaluation=True requires a pyopencl.CommandQueue "
-                        f"or tree_indep._setup_actx (got {type(p2p_queue).__name__})"
-                    )
-                from sumpy.array_context import PyOpenCLArrayContext
-
-                p2p_actx = PyOpenCLArrayContext(p2p_queue)
-
-            self_extra = getattr(wrangler, "self_extra_kwargs", None) or {}
-            t2s = (
-                direct_self_map(
-                    traversal.tree,
-                    self_extra,
-                    p2p_queue,
-                )
-                if getattr(tree_indep, "exclude_self", False)
-                else None
+            mpole_res, fut = wrangler.eval_multipoles(
+                traversal.target_boxes_sep_smaller_by_source_level,
+                traversal.from_sep_smaller_by_level,
+                mpole_exps,
             )
-            if (
-                t2s is not None
-                and isinstance(p2p_queue, cl.CommandQueue)
-                and not isinstance(t2s, cl.array.Array)
-            ):
-                t2s = cl.array.to_device(p2p_queue, np.ascontiguousarray(t2s))
+            del mpole_exps
+            if recorder is not None:
+                recorder.add("eval_multipoles", fut)
+            if not _consume_stage_zero(wrangler):
+                potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
+            del mpole_res
 
-            p2p = P2P(
-                tree_indep.target_kernels,
-                t2s is not None,
-                value_dtypes=[wrangler.dtype] * len(tree_indep.target_kernels),
+            local_res, fut = wrangler.form_locals(
+                traversal.level_start_target_or_target_parent_box_nrs,
+                traversal.target_or_target_parent_boxes,
+                traversal.from_sep_bigger_starts,
+                traversal.from_sep_bigger_lists,
+                src_weights,
             )
-            p2p_kwargs: dict[str, Any] = {}
-            for attr in ("source_extra_kwargs", "kernel_extra_kwargs"):
-                extra = getattr(wrangler, attr, None)
-                if extra is not None:
-                    p2p_kwargs.update(extra)
-            if t2s is not None:
-                p2p_kwargs["target_to_source"] = t2s
+            if recorder is not None:
+                recorder.add("form_locals", fut)
+            if not _consume_stage_zero(wrangler):
+                if (
+                    isinstance(local_exps, cl.array.Array)
+                    and isinstance(local_res, cl.array.Array)
+                    and local_exps.dtype == np.result_type(local_exps.dtype, local_res.dtype)
+                    and local_exps.shape == local_res.shape
+                ):
+                    local_exps += local_res
+                else:
+                    local_exps = local_exps + local_res
+            del local_res
 
-            p2p_targets = traversal.tree.targets
-            p2p_sources = traversal.tree.sources
-            p2p_weights = src_weights[0]
-            if isinstance(p2p_queue, cl.CommandQueue):
-                if not isinstance(p2p_targets[0], cl.array.Array):
-                    p2p_targets = obj_array_1d(
-                        [
-                            cl.array.to_device(p2p_queue, np.ascontiguousarray(ax))
-                            for ax in p2p_targets
-                        ]
-                    )
-                if not isinstance(p2p_sources[0], cl.array.Array):
-                    p2p_sources = obj_array_1d(
-                        [
-                            cl.array.to_device(p2p_queue, np.ascontiguousarray(ax))
-                            for ax in p2p_sources
-                        ]
-                    )
-                if not isinstance(p2p_weights, cl.array.Array):
-                    p2p_weights = cl.array.to_device(
-                        p2p_queue, np.ascontiguousarray(p2p_weights)
-                    )
-
-            p2p_out = p2p(
-                p2p_actx,
-                p2p_targets,
-                p2p_sources,
-                (p2p_weights,),
-                **p2p_kwargs,
+            potentials = _apply_extent_close_lists(
+                traversal, close_lists, wrangler, src_weights, potentials, recorder
             )
-            wrap_fn = getattr(wrangler, "wrap_direct_p2p_output", None)
-            if wrap_fn is not None:
-                potentials = wrap_fn(p2p_out)
-            else:
-                potentials = (
-                    p2p_out[0] if len(p2p_out) == 1 else obj_array_1d(list(p2p_out))
-                )
-            result = (
-                wrangler.reorder_potentials(potentials)
-                if reorder_potentials
-                else potentials
-            )
-            return wrangler.finalize_potentials(result)
-
-        # List 1 near-field direct evaluation
-        if kwargs.get("exclude_list1") and not list1_only:
-            potentials = wrangler.output_zeros()
-        else:
-            futs = []
-            potentials = None
-            for idx_s, field in enumerate(src_func):
-                fpots, fut = wrangler.eval_direct(
-                    traversal.target_boxes,
-                    traversal.neighbor_source_boxes_starts,
-                    traversal.neighbor_source_boxes_lists,
-                    field,
-                )
-                if check_finite and _contains_nonfinite(fpots):
-                    raise RuntimeError(
-                        f"table-based list1 evaluation produced non-finite values for field {idx_s}; "
-                        "check near-field table data integrity"
-                    )
-                futs.append(fut)
-                potentials = (
-                    fpots if potentials is None else _add_obj_arrays(potentials, fpots)
-                )
-            assert potentials is not None
-            recorder.add("eval_direct", _CombinedTimingFuture(futs))
-        # src_func is never read after eval_direct; drop reordered copy promptly.
-        src_func = None
-
-        if list1_only:
-            result = (
-                wrangler.reorder_potentials(potentials)
-                if reorder_potentials
-                else potentials
-            )
-            result = wrangler.finalize_potentials(result)
-            if timing_data is not None:
-                timing_data.update(recorder.summarize())
-            logger.warning("only list 1 results are returned")
-            return result
-
-        # If List 4 and extent close lists are both empty on an FPND wrangler,
-        # drop reordered src_weights before M2L to reduce peak device VRAM.
-        bigger_lists = getattr(traversal, "from_sep_bigger_lists", None)
-        if (
-            getattr(wrangler, "_driver_skip_empty_stage_alloc", False)
-            and bigger_lists is not None
-            and len(bigger_lists) == 0
-            and not close_lists
-        ):
             src_weights = None
 
-        # Far-field downward pass (Lists 2, 3, 4, L2L, L2P)
-        local_exps, fut = wrangler.multipole_to_local(
-            traversal.level_start_target_or_target_parent_box_nrs,
-            traversal.target_or_target_parent_boxes,
-            traversal.from_sep_siblings_starts,
-            traversal.from_sep_siblings_lists,
-            mpole_exps,
-        )
-        recorder.add("multipole_to_local", fut)
-
-        mpole_res, fut = wrangler.eval_multipoles(
-            traversal.target_boxes_sep_smaller_by_source_level,
-            traversal.from_sep_smaller_by_level,
-            mpole_exps,
-        )
-        del mpole_exps
-        recorder.add("eval_multipoles", fut)
-        if not _consume_stage_zero(wrangler):
-            potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
-        del mpole_res
-
-        local_res, fut = wrangler.form_locals(
-            traversal.level_start_target_or_target_parent_box_nrs,
-            traversal.target_or_target_parent_boxes,
-            traversal.from_sep_bigger_starts,
-            traversal.from_sep_bigger_lists,
-            src_weights,
-        )
-        recorder.add("form_locals", fut)
-        if not _consume_stage_zero(wrangler):
-            if (
-                isinstance(local_exps, cl.array.Array)
-                and isinstance(local_res, cl.array.Array)
-                and local_exps.dtype == np.result_type(local_exps.dtype, local_res.dtype)
-                and local_exps.shape == local_res.shape
-            ):
-                local_exps += local_res
-            else:
-                local_exps = local_exps + local_res
-        del local_res
-
-        potentials = _apply_extent_close_lists(
-            traversal, close_lists, wrangler, src_weights, potentials, recorder
-        )
-        src_weights = None
-
-        local_exps, fut = wrangler.refine_locals(
-            traversal.level_start_target_or_target_parent_box_nrs,
-            traversal.target_or_target_parent_boxes,
-            local_exps,
-        )
-        recorder.add("refine_locals", fut)
-
-        acc_inplace = (
-            hasattr(wrangler, "_pde_accumulate_pot")
-            and getattr(wrangler, "_pde_driver_pass_active", False)
-        )
-        if acc_inplace:
-            wrangler._pde_accumulate_pot = potentials
-        try:
-            local_res, fut = wrangler.eval_locals(
-                traversal.level_start_target_box_nrs,
-                traversal.target_boxes,
+            local_exps, fut = wrangler.refine_locals(
+                traversal.level_start_target_or_target_parent_box_nrs,
+                traversal.target_or_target_parent_boxes,
                 local_exps,
             )
-        finally:
+            if recorder is not None:
+                recorder.add("refine_locals", fut)
+
+            acc_inplace = (
+                hasattr(wrangler, "_pde_accumulate_pot")
+                and getattr(wrangler, "_pde_driver_pass_active", False)
+            )
             if acc_inplace:
-                wrangler._pde_accumulate_pot = None
-        del local_exps
-        recorder.add("eval_locals", fut)
-        if local_res is not potentials:
-            potentials = _add_obj_arrays(potentials, local_res, inplace=True)
-        del local_res
+                wrangler._pde_accumulate_pot = potentials
+            try:
+                local_res, fut = wrangler.eval_locals(
+                    traversal.level_start_target_box_nrs,
+                    traversal.target_boxes,
+                    local_exps,
+                )
+            finally:
+                if acc_inplace:
+                    wrangler._pde_accumulate_pot = None
+            del local_exps
+            if recorder is not None:
+                recorder.add("eval_locals", fut)
+            if local_res is not potentials:
+                potentials = _add_obj_arrays(potentials, local_res, inplace=True)
+            del local_res
+    finally:
+        if has_timing_flag:
+            wrangler._driver_collect_timings = prev_collect_timings
 
     result = (
         wrangler.reorder_potentials(potentials) if reorder_potentials else potentials
@@ -1121,7 +1144,7 @@ def drive_volume_fmm(
     if reorder_potentials:
         del potentials
     result = wrangler.finalize_potentials(result)
-    if timing_data is not None:
+    if timing_data is not None and recorder is not None:
         timing_data.update(recorder.summarize())
     logger.info("fmm complete")
     return result
