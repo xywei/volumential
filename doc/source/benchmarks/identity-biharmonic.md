@@ -283,7 +283,7 @@ component of the search.
 
 The second target derivatives of the two potentials, `Biharmonic-Dxx`,
 `Biharmonic-Dxy` and so on, are bases for the tables of other kernels
-({ref}`identity-tables-second-derivatives`). Each component has a table of its
+({ref}`design note <identity-tables-second-derivatives>`). Each component has a table of its
 own.
 
 ### Second-derivative references
