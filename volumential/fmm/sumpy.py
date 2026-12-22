@@ -25,6 +25,7 @@ from sumpy.fmm import (
     SumpyExpansionWrangler,
     SumpyTreeIndependentDataForWrangler,
 )
+from sumpy.tools import to_complex_dtype
 
 from volumential._runtime.device import (
     SumpyTimingFuture,
@@ -399,6 +400,18 @@ class FPNDSumpyExpansionWrangler(
             preprocessed_mpole_dtype=preprocessed_mpole_dtype,
         )
 
+        # A sumpy whose FFT M2L can transform real data real-to-complex turns
+        # that on by itself and then ignores preprocessed_mpole_dtype.  This
+        # class's M2L keeps full complex transforms: its buffers hold as many
+        # complex entries after the forward FFT as before it.
+        if getattr(self, "m2l_use_real_fft", False):
+            self.m2l_use_real_fft = False
+            self.preprocessed_mpole_dtype = (
+                to_complex_dtype(self.dtype)
+                if preprocessed_mpole_dtype is None
+                else np.dtype(preprocessed_mpole_dtype)
+            )
+
         self.queue = queue
         if "target_to_source" in self.self_extra_kwargs:
             self.self_extra_kwargs = dict(self.self_extra_kwargs)
@@ -681,8 +694,13 @@ class FPNDSumpyExpansionWrangler(
         input_vec,
         inverse: bool = False,
         wait_for=None,
+        n: int | None = None,
     ):
         """Run OpenCL FFT using cached compiled executors and Python ``int`` shapes.
+
+        The transforms are complex-to-complex.  *n*, the output length newer
+        :mod:`sumpy` passes for its complex-to-real inverse, must therefore be
+        the length of *input_vec*'s last axis.
 
         Loopy's generated FFT invoker computes ``itemsize * Nbatch0 * n_fft``
         using the element type of ``input_vec.shape``; when ``shape`` holds
@@ -694,6 +712,11 @@ class FPNDSumpyExpansionWrangler(
         ``(context, n_fft, n_batch_dims, dtype, inverse)`` rather than calling
         ``TranslationUnit.__call__`` uncached on every FMM pass.
         """
+        if n is not None and n != input_vec.shape[-1]:
+            raise ValueError(
+                f"complex FFT of length {input_vec.shape[-1]} cannot return "
+                f"length {n}"
+            )
         if any(type(dim) is not int for dim in input_vec.shape):
             input_vec = input_vec.reshape(
                 tuple(int(dim) for dim in input_vec.shape)

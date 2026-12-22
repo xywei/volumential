@@ -394,6 +394,64 @@ def test_point_fmm_parity_vs_boxtree_drive_fmm(
         )
 
 
+@pytest.mark.parametrize("kernel_kind", ["laplace", "helmholtz"])
+@pytest.mark.parametrize(
+    ("chunk_boxes", "work_bytes"), [(1 << 20, None), (1 << 20, 1), (8, None)]
+)
+def test_native_m2l_buffers_match_sumpy_fft(
+    kernel_kind: str, chunk_boxes: int, work_bytes: int | None
+) -> None:
+    """Native M2L on a raw Sumpy wrangler agrees for whole levels and chunks.
+
+    Sumpy decides whether real data go through real-to-complex FFTs; the
+    driver allocates the work arrays, in each of its three paths.
+    """
+    ctx, queue = _cl_ctx_queue()
+    dim, q = 2, 2
+    mesh = _build_mesh(queue, dim=dim, q=q, level=4, adaptive=False)
+    q_pts, q_w, tree, bt_trav = build_geometry_info(
+        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
+    )
+    is_helm = kernel_kind == "helmholtz"
+    knl = sk.HelmholtzKernel(dim) if is_helm else sk.LaplaceKernel(dim)
+    dtype = np.complex128 if is_helm else np.float64
+    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
+    f_np = _smooth_density(dim, pts_np, complex_val=is_helm)
+    weights = cla.to_device(
+        queue, np.ascontiguousarray(f_np * q_w.get(queue), dtype=dtype)
+    )
+    kwargs: dict[str, Any] = {
+        "order": 6,
+        "dtype": dtype,
+        "kernel_extra_kwargs": {"k": 1.5} if is_helm else {},
+    }
+
+    ref = boxtree.fmm.drive_fmm(
+        PyOpenCLArrayContext(queue),
+        _make_sumpy_point_wrangler(queue, bt_trav, knl, **kwargs),
+        [weights],
+    )
+    plan = build_native_fmm_plan(
+        tree,
+        traversal_mode="implicit_morton",
+        queue=queue,
+        m2l_chunk_boxes=chunk_boxes,
+    )
+    wrangler: Any = _make_sumpy_point_wrangler(
+        queue,
+        plan.traversal,
+        knl,
+        translation_classes_data=plan.build_translation_classes_data(queue=queue),
+        **kwargs,
+    )
+    if work_bytes is not None:
+        wrangler._resolve_m2l_max_work_bytes = lambda: work_bytes
+    out = drive_native_fmm(
+        plan, wrangler, weights, traversal_mode="implicit_morton"
+    )
+    assert _rel_l2(out[0].get(queue), ref[0].get(queue)) < 1e-12
+
+
 # }}}
 
 

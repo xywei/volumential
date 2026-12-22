@@ -1365,7 +1365,16 @@ def _execute_native_m2l_sumpy_preprocessed(
     local_exps = wrangler.local_expansion_zeros(actx)
     tr_classes = wrangler.m2l_translation_class_level_start_box_nrs()
     use_fft = bool(wrangler.tree_indep.m2l_translation.use_fft)
+    # A raw sumpy wrangler may transform real data real-to-complex: the M2L
+    # kernel then works on n // 2 + 1 complex entries per box, not on n.
+    use_real_fft = bool(getattr(wrangler, "m2l_use_real_fft", False))
+    m2l_kwargs = {"m2l_use_real_fft": True} if use_real_fft else {}
     preproc_dtype = np.dtype(wrangler.preprocessed_mpole_dtype)
+    work_dtype = (
+        np.result_type(preproc_dtype, np.complex64)
+        if use_real_fft
+        else preproc_dtype
+    )
     preproc_itemsize = int(preproc_dtype.itemsize)
     budget_bytes = (
         wrangler._resolve_m2l_max_work_bytes()
@@ -1400,6 +1409,8 @@ def _execute_native_m2l_sumpy_preprocessed(
             n_postproc = int(
                 m2l_trans.postprocess_local_nexprs(local_expn, mpole_expn)
             )
+            n_work = n_postproc // 2 + 1 if use_real_fft else n_postproc
+            ifft_kwargs = {"n": n_postproc} if use_real_fft else {}
 
             precompute_kwargs: dict[str, Any] = {}
             wrangler._add_m2l_precompute_kwargs(precompute_kwargs, lev)
@@ -1414,7 +1425,10 @@ def _execute_native_m2l_sumpy_preprocessed(
                 wrangler.tree_indep.m2l_preprocess_mpole_kernel(order, order)
             )
             m2l_knl = wrangler.tree_indep.m2l(
-                order, order, wrangler.supports_translation_classes
+                order,
+                order,
+                wrangler.supports_translation_classes,
+                **m2l_kwargs,
             )
             postprocess_local_kernel = (
                 wrangler.tree_indep.m2l_postprocess_local_kernel(order, order)
@@ -1508,7 +1522,7 @@ def _execute_native_m2l_sumpy_preprocessed(
                     peak_csr_bytes = max(peak_csr_bytes, chunk_csr_bytes)
 
                     work = actx.np.zeros(
-                        (n_level_boxes, n_postproc), dtype=preproc_dtype
+                        (n_level_boxes, n_work), dtype=work_dtype
                     )
                     m2l_knl(
                         actx,
@@ -1528,7 +1542,9 @@ def _execute_native_m2l_sumpy_preprocessed(
                     )
                     del ls_dev, tgt_dev, st_dev, tc_dev
                     local_ifft = (
-                        wrangler.run_opencl_fft(actx, work, inverse=True)
+                        wrangler.run_opencl_fft(
+                            actx, work, inverse=True, **ifft_kwargs
+                        )
                         if use_fft
                         else work
                     )
@@ -1603,7 +1619,7 @@ def _execute_native_m2l_sumpy_preprocessed(
                 )
                 peak_csr_bytes = max(peak_csr_bytes, chunk_csr_bytes)
 
-                work = actx.np.zeros((n_chunk_tgt, n_postproc), dtype=preproc_dtype)
+                work = actx.np.zeros((n_chunk_tgt, n_work), dtype=work_dtype)
                 m2l_knl(
                     actx,
                     src_expansions=src_exp_arg,
@@ -1624,7 +1640,9 @@ def _execute_native_m2l_sumpy_preprocessed(
                 if tmp_src_buf is not None:
                     del tmp_src_buf
                 local_ifft = (
-                    wrangler.run_opencl_fft(actx, work, inverse=True)
+                    wrangler.run_opencl_fft(
+                        actx, work, inverse=True, **ifft_kwargs
+                    )
                     if use_fft
                     else work
                 )
