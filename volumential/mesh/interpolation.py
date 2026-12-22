@@ -854,6 +854,7 @@ class ElementsToSourcesLookupBuilder:
                     tf, wg_size = resolve_transform_kind(queue)
                     simplex_lookup_schedule(self.dim, tf, wg_size).launch(
                         queue, auto_events=True,
+                        checking_once=("mesh_vertex_indices", "leaf_sources", "leaf_cands"),
                         mesh_vertices=to_device(queue, np.ascontiguousarray(self.discr.mesh.vertices, dtype=coord_dtype)),
                         mesh_vertex_indices=to_device(queue, np.ascontiguousarray(self.discr.mesh.groups[0].vertex_indices, dtype=np.int32)),
                         source_points=_stack_axis_arrays_device(queue, self.tree.sources, coord_dtype),
@@ -986,6 +987,11 @@ def _from_meshmode_source_barycentric_coords(
     from_meshmode_map_schedule(dim, tf, wg_size).launch(
         queue,
         auto_events=True,
+        checking_once=(
+            "source_element_indices",
+            "sources_in_element_lists",
+            "mesh_vertex_indices",
+        ),
         source_element_indices=source_element_indices_dev,
         sources_in_element_lists=sources_in_element_lists_dev,
         mesh_vertex_indices=vidx_dev,
@@ -1127,6 +1133,7 @@ def interpolate_from_meshmode(actx, dof_vec, elements_to_sources_lookup, order="
             evt = resamp_sched.launch(
                 queue,
                 auto_events=True,
+                checking_once=("source_element_indices", "sources_in_element_lists"),
                 rsplm=rsplm,
                 dof_by_el=dof_by_el[iv],
                 source_element_indices=src_el_dev,
@@ -1396,7 +1403,8 @@ def _build_box_mode_to_source_ids(
     tbox_slot_idx_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int32)
     tf, wg_size = resolve_transform_kind(queue)
     build_tbox_slot_idx_schedule(tf, wg_size).launch(
-        queue, auto_events=True, target_boxes=target_boxes_dev, box_starts=box_starts_dev,
+        queue, auto_events=True, checking_once=("target_boxes",),
+        target_boxes=target_boxes_dev, box_starts=box_starts_dev,
         box_counts=box_counts_dev, n_sources=np.int32(n_sources), mode_offsets=mode_offsets_dev,
         tbox_valid=tbox_valid_dev, tbox_slot_idx=tbox_slot_idx_dev,
     )
@@ -1404,7 +1412,8 @@ def _build_box_mode_to_source_ids(
     box_mode_ids_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
     box_unmatched_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
     box_mode_match_schedule(dim, tf, wg_size).launch(
-        queue, auto_events=True, target_boxes=target_boxes_dev, box_centers=box_centers_dev,
+        queue, auto_events=True, checking_once=("target_boxes", "tbox_slot_idx"),
+        target_boxes=target_boxes_dev, box_centers=box_centers_dev,
         box_levels=box_levels_dev, src_coords=src_coords_dev, tbox_valid=tbox_valid_dev,
         tbox_slot_idx=tbox_slot_idx_dev, interp_points_1d=interp_pts_dev,
         root_extent=np.float64(tree.root_extent), tol=np.float64(tol),
@@ -1418,7 +1427,7 @@ def _build_box_mode_to_source_ids(
     box_mode_counts_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
     inv_src_slot_dev = cla.empty(queue, (n_tboxes, expected_modes), dtype=np.int64)
     box_mode_invert_schedule(tf, wg_size).launch(
-        queue, auto_events=True, tbox_valid=tbox_valid_dev,
+        queue, auto_events=True, checking_once=("box_mode_ids",), tbox_valid=tbox_valid_dev,
         box_mode_ids=box_mode_ids_dev.astype(np.int32, queue=queue),
         tbox_slot_idx=tbox_slot_idx_dev, box_mode_counts=box_mode_counts_dev,
         inv_src_slot=inv_src_slot_dev,
@@ -1596,7 +1605,8 @@ def interpolate_volume_potential(
         if perm_tbl is not None:
             remapped_dev = cla.empty(queue, (n_boxes, n_box_modes_expected), dtype=np.int32)
             remap_sched.launch(
-                queue, auto_events=True, box_valid=box_valid_dev, in_idx=box_pot_idx_dev,
+                queue, auto_events=True, checking_once=("in_idx",),
+                box_valid=box_valid_dev, in_idx=box_pot_idx_dev,
                 table=to_device(queue, perm_tbl, dtype=np.int32, contiguous=True),
                 out_idx=remapped_dev,
             )
@@ -1615,6 +1625,7 @@ def interpolate_volume_potential(
     )
     volume_interp_pair_schedule(dim, tf, wg_size).launch(
         queue, auto_events=True,
+        checking_once=("box_pot_idx", "mode_axis", "pair_tpid", "pair_box"),
         target_coords=_stack_axis_arrays_device(queue, target_points, coord_dtype),
         box_centers=_prepare_box_centers_device(queue, tree.box_centers, dim, n_boxes, coord_dtype),
         box_extents=box_extents_dev, box_valid=box_valid_dev, box_pot_idx=box_pot_idx_dev,
@@ -1627,6 +1638,7 @@ def interpolate_volume_potential(
     multiplicity = cla.empty(queue, n_points, dtype=np.int32)
     volume_interp_reduce_schedule(tf, wg_size).launch(
         queue, auto_events=True,
+        checking_once=("pair_val", "pair_valid"),
         pair_val=Rows(pair_val_dev, offsets=starts_i32_dev),
         pair_valid=Rows(pair_valid_dev, offsets=starts_i32_dev),
         p_out=p_out, multiplicity=multiplicity,
