@@ -118,6 +118,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "volumential.fmm.native_driver",
         "validate_traversal_mode",
     ),
+    # fmm.exp_m2l
+    "CONE_NAMES": ("volumential.fmm.exp_m2l", "CONE_NAMES"),
+    "ExpM2LConfig": ("volumential.fmm.exp_m2l", "ExpM2LConfig"),
+    "ExpM2LFarFieldEngine": ("volumential.fmm.exp_m2l", "ExpM2LFarFieldEngine"),
+    "ExpM2LPDEConformingEngine": (
+        "volumential.fmm.exp_m2l",
+        "ExpM2LPDEConformingEngine",
+    ),
+    "ExpM2LQuadratureRule": ("volumential.fmm.exp_m2l", "ExpM2LQuadratureRule"),
+    "M2EE2LOperators": ("volumential.fmm.exp_m2l", "M2EE2LOperators"),
+    "build_exp_m2l_quadrature": (
+        "volumential.fmm.exp_m2l",
+        "build_exp_m2l_quadrature",
+    ),
+    "classify_list2_offset": ("volumential.fmm.exp_m2l", "classify_list2_offset"),
+    "make_exp_m2l_solver": ("volumential.fmm.exp_m2l", "make_exp_m2l_solver"),
+    "select_exp_m2l_order": ("volumential.fmm.exp_m2l", "select_exp_m2l_order"),
     # fmm.flatiron
     "FlatironFMMVolumeSolver": (
         "volumential.fmm.flatiron",
@@ -230,6 +247,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "CONE_NAMES",
     "DEFAULT_PRECISION_POLICY",
     "LIST4_UPSAMPLING",
     "VALID_FMM_TRAVERSAL_MODES",
@@ -237,6 +255,10 @@ __all__ = [
     "BasePDEConformingEngine",
     "BoxIndexArray",
     "DynamicRangeCheck",
+    "ExpM2LConfig",
+    "ExpM2LFarFieldEngine",
+    "ExpM2LPDEConformingEngine",
+    "ExpM2LQuadratureRule",
     "ExpansionWranglerInterface",
     "FMMArray",
     "FMMLibBatchedStagesMixin",
@@ -252,6 +274,7 @@ __all__ = [
     "FusedPointQuadList1Correction",
     "List4UpsampledSources",
     "List4UpsamplingMixin",
+    "M2EE2LOperators",
     "NativeFMMMemoryReport",
     "NativeFMMPlan",
     "NativeSepSmallerLevelInfo",
@@ -269,10 +292,12 @@ __all__ = [
     "TreeIndependentDataForWranglerInterface",
     "WranglerProtocol",
     "apply_geometry_groups",
+    "build_exp_m2l_quadrature",
     "build_geometry_groups",
     "build_list4_upsampled_sources",
     "build_native_fmm_plan",
     "build_native_traversal",
+    "classify_list2_offset",
     "default_list4_upsampling",
     "drive_native_fmm",
     "drive_native_fmm_batch",
@@ -284,6 +309,7 @@ __all__ = [
     "list4_upsampled_q_order",
     "list4_upsampling_matrix",
     "make_bhfmm2d_scalar_adapter",
+    "make_exp_m2l_solver",
     "make_finufft_smooth_backend",
     "make_flatiron_fmm_solver",
     "make_volume_fmm_wrangler",
@@ -291,6 +317,7 @@ __all__ = [
     "normalize_pde_conforming_config",
     "resolve_precision",
     "select_chebyshev_mode_indices",
+    "select_exp_m2l_order",
     "select_precision",
     "validate_traversal_mode",
 ]
