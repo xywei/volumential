@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: [#NNN](https://github.com/xywei/volumential/pull/NNN): build the first
+: [#368](https://github.com/xywei/volumential/pull/368): build the first
   derivatives of the biharmonic potential by the identity builder, in 2D
   (`Biharmonic-Dx`, `Biharmonic-Dy`) and 3D (those and `Biharmonic-Dz`), and
   its source derivatives from them. `builder="auto"` does this at orders 1 to
