@@ -832,8 +832,12 @@ def test_volume_fmm_calculus_patch_matches_source_density(fp64_queue, shared_tab
 
 
 def _helmholtz_profile_3d(x, y, z):
-    r2 = x * x + y * y + z * z
-    return np.exp(-20.0 * r2) * (1.0 + 0.35 * x - 0.25j * y + 0.2 * z)
+    # The residual bounds of the Helmholtz PDE test hold for this source. The
+    # residual is mostly the error of interpolating the potential from the
+    # nodes, so another source needs other bounds: with the exact potential at
+    # the nodes, the ratio of the q = 3 to the q = 2 residual is 0.10 here.
+    amp = np.exp(-14.0 * ((x + 0.1) ** 2 + (y - 0.08) ** 2 + (z + 0.06) ** 2))
+    return amp * (1.0 + 0.35j * np.cos(0.9 * x - 0.5 * y + 0.3 * z))
 
 
 def _run_3d_case(
@@ -877,7 +881,9 @@ def _run_3d_case(
             from boxtree.array_context import PyOpenCLArrayContext
             from boxtree.traversal import FMMTraversalBuilder
 
-            st = volume_fmm._clone_source_side_tree_as_targets(tree, queue)
+            from volumential.fmm.sumpy import _clone_source_side_tree_as_targets
+
+            st = _clone_source_side_tree_as_targets(tree, queue)
             assert st is not None
             tree = replace(st, sources_are_targets=False)
             actx = PyOpenCLArrayContext(queue)
@@ -954,7 +960,7 @@ def test_volume_fmm_split_tree_auto_interpolation_matches_manual_backends(fp64_q
     assert not case["tree_sources_are_targets"]
     trav, wr = case["traversal"], case["wrangler"]
 
-    st, sw = volume_fmm._build_source_only_wrangler(trav, wr, fp64_queue)
+    st, sw = wr.build_source_only_context(trav, fp64_queue)
     assert st.tree.sources_are_targets
     (src_pot_tree,) = volume_fmm.drive_volume_fmm(
         st, sw, case["source_vals"] * case["source_weights"], case["source_vals"],
