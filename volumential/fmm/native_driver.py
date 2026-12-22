@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -953,7 +953,7 @@ class NativeFMMPlan:
             list[tuple[np.ndarray, np.ndarray]],
             OutOfCoreSubtreeDriver,
         ],
-    ] = field(default_factory=dict, repr=False, compare=False)
+    ] = dataclass_field(default_factory=dict, repr=False, compare=False)
 
     @property
     def requested_mode(self) -> TraversalMode:
