@@ -7,8 +7,8 @@ This module is the package entry point.  It owns
 - the re-exported top-level names and subpackages listed in ``__all__``
   (:mod:`~volumential.kernels`, :mod:`~volumential.mesh`,
   :mod:`~volumential.tables`, :mod:`~volumential.fmm`,
-  :mod:`~volumential.dmk`, :mod:`~volumential.source`,
-  :mod:`~volumential.extensions`), and
+  :mod:`~volumential.dmk`, :mod:`~volumential.solvers`,
+  :mod:`~volumential.source`, :mod:`~volumential.extensions`), and
 - the package version metadata (``VERSION``, ``VERSION_TEXT``,
   ``volumential_version``).
 """
@@ -20,7 +20,7 @@ from typing import Any
 
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"dmk", "extensions", "fmm", "kernels", "mesh", "source", "tables"}
+    {"dmk", "extensions", "fmm", "kernels", "mesh", "solvers", "source", "tables"}
 )
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
@@ -55,6 +55,23 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "volumential.tables.cache",
         "NearFieldInteractionTableManager",
     ),
+    "MixedPrecisionSolveResult": (
+        "volumential.solvers.mixed_precision",
+        "MixedPrecisionSolveResult",
+    ),
+    "fgmres": ("volumential.solvers.mixed_precision", "fgmres"),
+    "mixed_precision_fgmres": (
+        "volumential.solvers.mixed_precision",
+        "mixed_precision_fgmres",
+    ),
+    "mixed_precision_iterative_refinement": (
+        "volumential.solvers.mixed_precision",
+        "mixed_precision_iterative_refinement",
+    ),
+    "solve_volume_ie_mixed_precision": (
+        "volumential.solvers.mixed_precision",
+        "solve_volume_ie_mixed_precision",
+    ),
 }
 
 __all__ = [
@@ -65,6 +82,7 @@ __all__ = [
     "MeshGen1D",
     "MeshGen2D",
     "MeshGen3D",
+    "MixedPrecisionSolveResult",
     "NearFieldInteractionTable",
     "NearFieldInteractionTableManager",
     "PrecisionPolicy",
@@ -78,12 +96,17 @@ __all__ = [
     "dmk",
     "drive_volume_fmm",
     "extensions",
+    "fgmres",
     "fmm",
     "interpolate_volume_potential",
     "kernels",
     "mesh",
+    "mixed_precision_fgmres",
+    "mixed_precision_iterative_refinement",
     "resolve_precision",
     "select_precision",
+    "solve_volume_ie_mixed_precision",
+    "solvers",
     "source",
     "tables",
     "volumential_version",

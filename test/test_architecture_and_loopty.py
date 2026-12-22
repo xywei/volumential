@@ -55,6 +55,7 @@ _LAYER_MAP: dict[str, tuple[int, str]] = {
     "tables": (3, "tables"),
     "fmm": (4, "fmm"),
     "dmk": (4, "dmk"),
+    "solvers": (5, "solvers"),
     "source": (5, "source"),
     "extensions": (5, "extensions"),
 }
