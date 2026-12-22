@@ -4210,12 +4210,13 @@ def pde_octant_butterfly_scatter_batch(
     node_par_signs: Arr[Fin[n_q], Fin[n_par], T_val],
     tgt_gidx: Arr[Fin[n_boxes], Fin[n_q], Distinct[Fin[n_pts]]],
     pot: Arr[Fin[n_rhs], Fin[n_pts], T_out],
+    n_rhs: Nat,
     *,
     accumulate: Const[bool] = False,
 ):
     """Reconstruct ``q^d`` GL values from positive-octant sectors across ``n_rhs`` RHSs."""
     for b in tgt_gidx.dom:
-        for k in pot.dom:
+        for k in y_oct.dom[b]:
             for t in tgt_gidx.dom[b]:
                 val = reduce_sum(
                     node_par_signs[t, s] * y_oct[b, k, s, node_oct_idx[t]]
@@ -5028,6 +5029,7 @@ def run_octant_butterfly_scatter_batch(
         node_par_signs=par_signs_dev,
         tgt_gidx=tgt_gidx_dev,
         pot=pot_dev,
+        n_rhs=n_k_val,
     )
 
 

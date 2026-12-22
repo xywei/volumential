@@ -1149,7 +1149,7 @@ def build_native_fmm_plan(
 
     if isinstance(tree_or_adapter, NativeFMMPlan):
         if (
-            tree_or_adapter.requested_mode == traversal_mode
+            traversal_mode in ("auto", tree_or_adapter.requested_mode)
             and bool(tree_or_adapter.out_of_core) == bool(out_of_core)
             and ooc_config is None
             and m2l_chunk_boxes is None
@@ -1333,6 +1333,25 @@ def _query_list2_for_level(
     return t_lev, s_lev, dtt_l2_cache
 
 
+def _invalidate_m2l_tc_caches(wrangler: Any) -> None:
+    """Clear memoized M2L translation-class caches on *wrangler* after a TC swap."""
+    inst_dict = getattr(wrangler, "__dict__", None)
+    if isinstance(inst_dict, dict):
+        for attr in list(inst_dict.keys()):
+            if attr in (
+                "translation_classes_data",
+                "supports_translation_classes",
+            ):
+                continue
+            if (
+                "translation_class" in attr
+                or "multipole_to_local_precompute" in attr
+            ):
+                inst_dict.pop(attr, None)
+    if hasattr(wrangler, "_m2l_level_plan_cache"):
+        wrangler._m2l_level_plan_cache = None
+
+
 def _execute_native_m2l_sumpy_preprocessed(
     native_plan: NativeFMMPlan,
     wrangler: Any,
@@ -1359,8 +1378,10 @@ def _execute_native_m2l_sumpy_preprocessed(
         orig_tc = wrangler.translation_classes_data
 
     native_tc = adapter.build_translation_classes_data(queue=queue)
-    if not isinstance(orig_tc, NativeTranslationClassesInfo):
+    swapped_non_native = not isinstance(orig_tc, NativeTranslationClassesInfo)
+    if swapped_non_native:
         wrangler.translation_classes_data = native_tc
+        _invalidate_m2l_tc_caches(wrangler)
 
     local_exps = wrangler.local_expansion_zeros(actx)
     tr_classes = wrangler.m2l_translation_class_level_start_box_nrs()
@@ -1666,8 +1687,9 @@ def _execute_native_m2l_sumpy_preprocessed(
             if preproc_level is not None:
                 del preproc_level
     finally:
-        if not isinstance(orig_tc, NativeTranslationClassesInfo):
+        if swapped_non_native:
             wrangler.translation_classes_data = orig_tc
+            _invalidate_m2l_tc_caches(wrangler)
 
     end_marker = cl.enqueue_marker(queue)
     return (
@@ -1692,25 +1714,32 @@ def _execute_native_m2l(
 
     # Explicit CSR mode: pass prebuilt native CSR directly in one call.
     if plan.resolved_mode == "explicit_csr":
-        if (
-            getattr(wrangler, "supports_translation_classes", False)
-            and getattr(wrangler, "translation_classes_data", None) is None
-        ):
-            wrangler.translation_classes_data = (
-                adapter.build_translation_classes_data(queue=queue)
-            )
+        orig_tc = getattr(wrangler, "translation_classes_data", None)
+        swapped_tc = False
+        if getattr(wrangler, "supports_translation_classes", False):
+            native_tc = adapter.build_translation_classes_data(queue=queue)
+            if orig_tc is not native_tc:
+                wrangler.translation_classes_data = native_tc
+                swapped_tc = True
+                if not isinstance(orig_tc, NativeTranslationClassesInfo):
+                    _invalidate_m2l_tc_caches(wrangler)
         st, ls = adapter._ensure_l2_csr()
-        res, fut = _call_stage(
-            wrangler,
-            "multipole_to_local",
-            adapter.level_start_target_or_target_parent_box_nrs,
-            adapter.target_or_target_parent_boxes,
-            st,
-            ls,
-            mpole_exps,
-            actx=actx,
-            boxtree_style=boxtree_style,
-        )
+        try:
+            res, fut = _call_stage(
+                wrangler,
+                "multipole_to_local",
+                adapter.level_start_target_or_target_parent_box_nrs,
+                adapter.target_or_target_parent_boxes,
+                st,
+                ls,
+                mpole_exps,
+                actx=actx,
+                boxtree_style=boxtree_style,
+            )
+        finally:
+            if swapped_tc and not isinstance(orig_tc, NativeTranslationClassesInfo):
+                wrangler.translation_classes_data = orig_tc
+                _invalidate_m2l_tc_caches(wrangler)
         return res, fut, _array_nbytes(st) + _array_nbytes(ls)
 
     # Sumpy preprocessed/FFT M2L in implicit_morton / dual_tree mode:
@@ -2934,6 +2963,52 @@ def _normalize_batch_field_2d(
     return kn, False, is_trailing
 
 
+def _stack_batch_rows(
+    rows: list[Any],
+    queue: cl.CommandQueue | None,
+) -> Any:
+    """Stack 1D rows into a contiguous ``(K, N)`` array without host copies."""
+    n_rhs = len(rows)
+    r0 = rows[0]
+    if isinstance(r0, cla.Array):
+        assert queue is not None
+        n_col = int(r0.size)
+        row_bytes = int(r0.nbytes)
+        out_dev = cla.empty(queue, (n_rhs, n_col), dtype=r0.dtype)
+        for k_i, r_k in enumerate(rows):
+            wait = list(getattr(r_k, "events", ())) or None
+            ev = cl.enqueue_copy(
+                queue,
+                out_dev.base_data,
+                r_k.base_data,
+                dst_offset=int(out_dev.offset) + k_i * row_bytes,
+                src_offset=int(r_k.offset),
+                byte_count=row_bytes,
+                wait_for=wait,
+            )
+            out_dev.add_event(ev)
+        return out_dev
+    return np.ascontiguousarray(np.stack([np.asarray(r) for r in rows], axis=0))
+
+
+def _apply_batch_rows(
+    arr_kn: Any,
+    fn: Any,
+    queue: cl.CommandQueue | None,
+) -> Any:
+    """Apply a per-RHS 1D callable *fn* to every row of a ``(K, N)`` array."""
+    n_rhs = int(arr_kn.shape[0])
+    if n_rhs == 0:
+        return arr_kn
+    is_dev = isinstance(arr_kn, cla.Array)
+    if is_dev:
+        assert queue is not None
+        rows = [fn(arr_kn[k].copy(queue=queue)) for k in range(n_rhs)]
+        return _stack_batch_rows(rows, queue)
+    rows_h = [np.asarray(fn(np.ascontiguousarray(arr_kn[k]))) for k in range(n_rhs)]
+    return np.ascontiguousarray(np.stack(rows_h, axis=0))
+
+
 def _reorder_batch_rows(
     wrangler: Any,
     arr_kn: Any,
@@ -2941,16 +3016,8 @@ def _reorder_batch_rows(
     queue: cl.CommandQueue | None,
 ) -> Any:
     """Reorder every RHS row of a ``(K, N)`` array using *wrangler*."""
-    n_rhs = int(arr_kn.shape[0])
     fn = getattr(wrangler, method_name)
-    is_dev = isinstance(arr_kn, cla.Array)
-    if is_dev:
-        assert queue is not None
-        rows = [fn(arr_kn[k].copy(queue=queue)) for k in range(n_rhs)]
-        stacked = np.stack([_to_host_np(r, queue) for r in rows], axis=0)
-        return cla.to_device(queue, np.ascontiguousarray(stacked))
-    rows_h = [np.asarray(fn(np.ascontiguousarray(arr_kn[k]))) for k in range(n_rhs)]
-    return np.ascontiguousarray(np.stack(rows_h, axis=0))
+    return _apply_batch_rows(arr_kn, fn, queue)
 
 
 def _execute_native_m2l_batch(
@@ -2969,35 +3036,40 @@ def _execute_native_m2l_batch(
     adapter = native_plan.traversal
     plan = native_plan.traversal_plan
 
-    # Ensure translation classes and explicit CSR (if applicable) are built ONCE.
-    if (
-        getattr(wrangler, "supports_translation_classes", False)
-        and getattr(wrangler, "translation_classes_data", None) is None
-    ):
-        wrangler.translation_classes_data = adapter.build_translation_classes_data(
-            queue=queue
-        )
-
     if plan.resolved_mode == "explicit_csr":
+        orig_tc = getattr(wrangler, "translation_classes_data", None)
+        swapped_tc = False
+        if getattr(wrangler, "supports_translation_classes", False):
+            native_tc = adapter.build_translation_classes_data(queue=queue)
+            if orig_tc is not native_tc:
+                wrangler.translation_classes_data = native_tc
+                swapped_tc = True
+                if not isinstance(orig_tc, NativeTranslationClassesInfo):
+                    _invalidate_m2l_tc_caches(wrangler)
         st, ls = adapter._ensure_l2_csr()
         l2_bytes = _array_nbytes(st) + _array_nbytes(ls)
         locals_list: list[Any] = []
         futs: list[Any] = []
-        for mp in mpole_exps_list:
-            loc, fut = _call_stage(
-                wrangler,
-                "multipole_to_local",
-                adapter.level_start_target_or_target_parent_box_nrs,
-                adapter.target_or_target_parent_boxes,
-                st,
-                ls,
-                mp,
-                actx=actx,
-                boxtree_style=boxtree_style,
-            )
-            locals_list.append(loc)
-            if fut is not None:
-                futs.append(fut)
+        try:
+            for mp in mpole_exps_list:
+                loc, fut = _call_stage(
+                    wrangler,
+                    "multipole_to_local",
+                    adapter.level_start_target_or_target_parent_box_nrs,
+                    adapter.target_or_target_parent_boxes,
+                    st,
+                    ls,
+                    mp,
+                    actx=actx,
+                    boxtree_style=boxtree_style,
+                )
+                locals_list.append(loc)
+                if fut is not None:
+                    futs.append(fut)
+        finally:
+            if swapped_tc and not isinstance(orig_tc, NativeTranslationClassesInfo):
+                wrangler.translation_classes_data = orig_tc
+                _invalidate_m2l_tc_caches(wrangler)
         return locals_list, (_CombinedTimingFuture(futs) if futs else None), l2_bytes
 
     # Zero-CSR / streaming mode: amortize List-2 pair queries & translation-class
@@ -3015,8 +3087,10 @@ def _execute_native_m2l_batch(
         totp_all = adapter._structural_host["target_or_target_parent_boxes"]
         orig_tc = getattr(wrangler, "translation_classes_data", None)
         native_tc = adapter.build_translation_classes_data(queue=queue)
-        if not isinstance(orig_tc, NativeTranslationClassesInfo):
+        swapped_non_native_b = not isinstance(orig_tc, NativeTranslationClassesInfo)
+        if swapped_non_native_b:
             wrangler.translation_classes_data = native_tc
+            _invalidate_m2l_tc_caches(wrangler)
 
         locals_list = [wrangler.local_expansion_zeros(actx) for _ in range(n_rhs)]
         tr_classes = wrangler.m2l_translation_class_level_start_box_nrs()
@@ -3165,10 +3239,10 @@ def _execute_native_m2l_batch(
                         preproc_level = preproc_tmp
 
                     for (
-                        c0,
-                        c1,
+                        _c0,
+                        _c1,
                         tgt_chunk,
-                        tgt_dev,
+                        _tgt_dev,
                         st_dev,
                         ls_dev,
                         tc_dev,
@@ -3176,87 +3250,75 @@ def _execute_native_m2l_batch(
                     ) in chunks_meta:
                         n_chunk_tgt = int(tgt_chunk.size)
                         tgt_rel_h = tgt_chunk - int(tgt_base_ibox)
-                        if c0 == 0 and c1 == n_lev_tgts:
-                            postproc_tmp = actx.np.zeros(
-                                (n_level_boxes, n_postproc), dtype=preproc_dtype
-                            )
-                            m2l_knl(
-                                actx,
-                                src_expansions=preproc_level,
-                                src_base_ibox=src_base_ibox,
-                                tgt_base_ibox=tgt_base_ibox,
-                                ntarget_boxes=n_chunk_tgt,
-                                target_boxes=tgt_dev,
-                                src_box_starts=st_dev,
-                                src_box_lists=ls_dev,
-                                tgt_expansions=postproc_tmp,
-                                src_rscale=rscale,
-                                m2l_translation_classes_lists=tc_dev,
-                                **chunk_precompute,
-                                **wrangler.kernel_extra_kwargs,
-                            )
-                            if use_fft:
-                                postproc_tmp = wrangler.run_opencl_fft(
-                                    actx, postproc_tmp, inverse=True
-                                )
-                            postprocess_local_kernel(
-                                actx,
-                                tgt_expansions=target_locals_view,
-                                preprocessed_tgt_expansions=postproc_tmp,
-                                src_rscale=rscale,
-                                **wrangler.kernel_extra_kwargs,
-                            )
-                            del postproc_tmp
+                        local_tgt_dev = actx.from_numpy(
+                            np.arange(n_chunk_tgt, dtype=np.int32)
+                        )
+                        work = actx.np.zeros(
+                            (n_chunk_tgt, n_postproc), dtype=preproc_dtype
+                        )
+                        m2l_knl(
+                            actx,
+                            src_expansions=preproc_level,
+                            src_base_ibox=src_base_ibox,
+                            tgt_expansions=work,
+                            tgt_base_ibox=0,
+                            target_boxes=local_tgt_dev,
+                            src_box_starts=st_dev,
+                            src_box_lists=ls_dev,
+                            centers=wrangler.tree.box_centers,
+                            src_rscale=rscale,
+                            tgt_rscale=rscale,
+                            m2l_translation_classes_lists=tc_dev,
+                            **chunk_precompute,
+                            **wrangler.kernel_extra_kwargs,
+                        )
+                        local_ifft = (
+                            wrangler.run_opencl_fft(actx, work, inverse=True)
+                            if use_fft
+                            else work
+                        )
+                        if use_fft:
+                            del work
+                        is_contiguous = (
+                            int(tgt_rel_h[-1]) - int(tgt_rel_h[0]) + 1 == n_chunk_tgt
+                            and bool(np.all(np.diff(tgt_rel_h) == 1))
+                        )
+                        if is_contiguous:
+                            t0_idx = int(tgt_rel_h[0])
+                            t1_idx = t0_idx + n_chunk_tgt
+                            tgt_out = target_locals_view[t0_idx:t1_idx]
                         else:
-                            postproc_chunk = actx.np.zeros(
-                                (n_chunk_tgt, n_postproc), dtype=preproc_dtype
-                            )
-                            chunk_ids = actx.from_numpy(
-                                np.arange(n_chunk_tgt, dtype=np.int32)
-                            )
-                            m2l_knl(
-                                actx,
-                                src_expansions=preproc_level,
-                                src_base_ibox=src_base_ibox,
-                                tgt_base_ibox=0,
-                                ntarget_boxes=n_chunk_tgt,
-                                target_boxes=chunk_ids,
-                                src_box_starts=st_dev,
-                                src_box_lists=ls_dev,
-                                tgt_expansions=postproc_chunk,
-                                src_rscale=rscale,
-                                m2l_translation_classes_lists=tc_dev,
-                                **chunk_precompute,
-                                **wrangler.kernel_extra_kwargs,
-                            )
-                            if use_fft:
-                                postproc_chunk = wrangler.run_opencl_fft(
-                                    actx, postproc_chunk, inverse=True
-                                )
-                            local_chunk = actx.np.zeros(
+                            tgt_out = actx.np.zeros(
                                 (n_chunk_tgt, int(target_locals_view.shape[1])),
                                 dtype=target_locals_view.dtype,
                             )
-                            postprocess_local_kernel(
-                                actx,
-                                tgt_expansions=local_chunk,
-                                preprocessed_tgt_expansions=postproc_chunk,
-                                src_rscale=rscale,
-                                **wrangler.kernel_extra_kwargs,
+                        postprocess_local_kernel(
+                            actx,
+                            tgt_expansions=tgt_out,
+                            tgt_expansions_before_postprocessing=local_ifft,
+                            src_rscale=rscale,
+                            tgt_rscale=rscale,
+                            **wrangler.kernel_extra_kwargs,
+                        )
+                        if not is_contiguous:
+                            tgt_rel_i32 = np.ascontiguousarray(
+                                tgt_rel_h, dtype=np.int32
                             )
-                            del postproc_chunk
+                            tgt_rel_dev = cla.to_device(queue, tgt_rel_i32)
                             scatter_boxes(
                                 queue,
-                                local_chunk,
-                                cla.to_device(queue, tgt_rel_h.astype(np.int32)),
+                                tgt_out,
+                                tgt_rel_dev,
                                 target_locals_view,
-                                accumulate=True,
+                                accumulate=False,
                             )
-                            del local_chunk
+                            del tgt_out, tgt_rel_dev
+                        del local_ifft
                     del preproc_level
         finally:
-            if not isinstance(orig_tc, NativeTranslationClassesInfo):
+            if swapped_non_native_b:
                 wrangler.translation_classes_data = orig_tc
+                _invalidate_m2l_tc_caches(wrangler)
 
         end_marker = cl.enqueue_marker(queue)
         return (
@@ -3608,13 +3670,39 @@ def drive_native_fmm_batch(
 
     def _finalize_batch_result(pot_obj_kn: Any) -> Any:
         pot_obj = _as_obj_array(pot_obj_kn)
-        out_fields = []
-        for p_item in pot_obj:
-            p_cur = p_item
-            if reorder_potentials:
-                p_cur = _reorder_batch_rows(
-                    wrangler, p_cur, "reorder_potentials", queue
+        n_out = len(pot_obj)
+        cur_fields = [
+            _reorder_batch_rows(wrangler, p_item, "reorder_potentials", queue)
+            if reorder_potentials
+            else p_item
+            for p_item in pot_obj
+        ]
+        finalize_fn = getattr(wrangler, "finalize_potentials", None)
+        if finalize_fn is not None and n_rhs_val > 0:
+            fin_per_field: list[list[Any]] = [[] for _ in range(n_out)]
+            for k_i in range(n_rhs_val):
+                row_obj = obj_array_1d(
+                    [
+                        f[k_i].copy(queue=queue)
+                        if (isinstance(f, cla.Array) and queue is not None)
+                        else np.ascontiguousarray(f[k_i])
+                        for f in cur_fields
+                    ]
                 )
+                fin_k = _as_obj_array(
+                    finalize_fn(actx, row_obj)
+                    if boxtree_style
+                    else finalize_fn(row_obj)
+                )
+                for o_i in range(n_out):
+                    fin_per_field[o_i].append(fin_k[o_i])
+            cur_fields = [
+                _stack_batch_rows(fin_per_field[o_i], queue)
+                for o_i in range(n_out)
+            ]
+        out_fields = []
+        for p_field in cur_fields:
+            p_cur = p_field
             if is_trailing:
                 host_nk = np.ascontiguousarray(_to_host_np(p_cur, queue).T)
                 keep_dev = (

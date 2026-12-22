@@ -1929,10 +1929,16 @@ class BasePDEConformingEngine:
 
     def _get_box_range(self, n: int) -> cla.Array:
         """Return cached ``arange(n, dtype=int32)`` slice on device."""
-        sl = self._box_range_slices.get(n)
+        n_int = int(n)
+        sl = self._box_range_slices.get(n_int)
         if sl is None:
-            sl = self._box_range_dev[:n]
-            self._box_range_slices[n] = sl
+            if n_int > int(self._box_range_dev.size):
+                self._box_range_dev = cla.to_device(
+                    self.wrangler.queue, np.arange(n_int, dtype=np.int32)
+                )
+                self._box_range_slices.clear()
+            sl = self._box_range_dev[:n_int]
+            self._box_range_slices[n_int] = sl
         return sl
 
     def _build_l2p_level_box_cache(
@@ -3834,7 +3840,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                         mp_h[dst_ids_h] += mp_batch_h[:, k_i, :]
                     else:
                         mp_h[dst_ids_h] = mp_batch_h[:, k_i, :]
-                    cl.enqueue_copy(queue, mp_view.data, np.ascontiguousarray(mp_h))
+                    mp_view.set(np.ascontiguousarray(mp_h), queue=queue)
                 evt = cl.enqueue_marker(queue)
             evt_last = evt
 

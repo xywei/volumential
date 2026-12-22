@@ -41,9 +41,13 @@ from volumential.dmk.kernels import (
 )
 from volumential.dmk.ops import (
     box_dmk_apply_laplacian_tail,
+    box_dmk_apply_laplacian_tail_batch,
     box_dmk_csr_sog,
+    box_dmk_csr_sog_batch,
     box_dmk_directional_sog,
+    box_dmk_directional_sog_batch,
     box_dmk_sog_self,
+    box_dmk_sog_self_batch,
     dmk_fill_contiguous_leaf_weights,
 )
 from volumential.dmk.solver import (
@@ -408,6 +412,7 @@ class BoxDMKLocalEvaluator:
 
     _accepts_bare_density: bool = True
     _accepts_fp16_leaves: bool = True
+    _supports_batch: bool = True
 
     def __init__(
         self,
@@ -708,6 +713,184 @@ class BoxDMKLocalEvaluator:
             solver.leaf_gather_idx_dev, out_pot_dev, accumulate=True, transform=tf, wait_for=[evt],
         )
         del u_leaf_nd
+        attach_event(out_pot_dev, evt)
+        self._last_event = evt
+        return out_pot_dev
+
+    def evaluate_batch(
+        self,
+        solver: DMKBoxTreeSolver,
+        weighted_charges_dev: cla.Array,
+        out_pot_dev: cla.Array,
+        queue: cl.CommandQueue,
+        *,
+        is_bare_density: bool = False,
+        f_leaf_fp16: tuple[cla.Array, cla.Array] | None = None,
+        weights_tree_dev: cla.Array | None = None,
+        wait_for: Sequence[cl.Event] | None = None,
+    ) -> cla.Array:
+        """Evaluate batched multi-RHS Box-DMK List 1 local residual into *out_pot_dev*."""
+        n_rhs = int(weighted_charges_dev.shape[0])
+        if n_rhs == 1:
+            return self(
+                solver,
+                weighted_charges_dev,
+                out_pot_dev,
+                queue,
+                is_bare_density=is_bare_density,
+                f_leaf_fp16=f_leaf_fp16,
+                weights_tree_dev=weights_tree_dev,
+                wait_for=wait_for,
+            )
+
+        tf = getattr(solver, "_active_transform", solver.transform) if self.transform == "auto" else self.transform
+        alloc = getattr(solver, "_mem_pool", None)
+        max_batch = int(getattr(solver, "max_workspace_bytes", 256 << 20))
+        q_shape = (self.q_order,) * self.dim
+        item_b = self.real_dtype.itemsize
+
+        if self.use_directional:
+            bytes_per_rhs_mode = max(1, 2 * self.n_leaves * self.n_q * item_b)
+        else:
+            n_pairs = max(1, int(self._pair_sbox_dev.size))
+            bytes_per_rhs_mode = max(1, 2 * n_pairs * self.n_q * item_b)
+        k_chunk = max(1, min(n_rhs, max_batch // bytes_per_rhs_mode))
+
+        if f_leaf_fp16 is not None:
+            bits_dev, scales_dev = f_leaf_fp16
+            f_all_2d, evt = per_box_unscale_device(
+                queue,
+                bits_dev.reshape(self.n_leaves * n_rhs, self.n_q),
+                scales_dev.reshape(self.n_leaves * n_rhs),
+                transform=tf,
+                wait_for=wait_for,
+                allocator=alloc,
+            )
+            f_all_nd: cla.Array | None = f_all_2d.reshape(self.n_leaves, n_rhs, *q_shape)
+            if not is_bare_density and weights_tree_dev is not None:
+                w_ratio_leaf, evt = gather_leaf_particles(
+                    queue,
+                    weights_tree_dev.reshape(1, solver.n_pts),
+                    solver.leaf_gather_idx_dev,
+                    weights_dev=self._get_inv_gl_weights_tree_dev(solver, queue),
+                    transform=tf,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                evt.wait()
+                w_np = w_ratio_leaf.get(queue=queue).reshape(self.n_leaves, 1, *q_shape)
+                f_np = f_all_nd.get(queue=queue) * w_np
+                f_all_nd = cla.to_device(queue, np.ascontiguousarray(f_np, dtype=self.real_dtype), allocator=alloc)
+                evt = cl.enqueue_marker(queue, wait_for=getattr(f_all_nd, "events", None) or None)
+                del w_ratio_leaf
+            # Run full batch when FP16 leaves are already unpacked in (n_leaves, n_rhs, *q_shape)
+            k_chunk = n_rhs
+            src_charges_dev: cla.Array | None = None
+            inv_w_tree_dev: cla.Array | None = None
+        else:
+            f_all_nd = None
+            inv_w_tree_dev = None if is_bare_density else self._get_inv_gl_weights_tree_dev(solver, queue)
+            src_charges_dev = (
+                weighted_charges_dev
+                if np.dtype(weighted_charges_dev.dtype) == self.real_dtype
+                else weighted_charges_dev.with_queue(queue).astype(self.real_dtype, queue=queue)
+            )
+            evt = cl.enqueue_marker(queue, wait_for=list(wait_for) if wait_for else None)
+
+        for k0 in range(0, n_rhs, k_chunk):
+            k1 = min(n_rhs, k0 + k_chunk)
+            kc = k1 - k0
+            if f_all_nd is not None:
+                f_leaf_nd = f_all_nd
+            else:
+                assert src_charges_dev is not None
+                f_leaf_flat, evt = gather_leaf_particles(
+                    queue,
+                    src_charges_dev[k0:k1],
+                    solver.leaf_gather_idx_dev,
+                    weights_dev=inv_w_tree_dev,
+                    transform=tf,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                f_leaf_nd = f_leaf_flat.reshape(self.n_leaves, kc, *q_shape)
+                del f_leaf_flat
+
+            if self.use_directional:
+                u_leaf_nd: cla.Array | None = None
+                if self._n_self_modes > 0:
+                    assert self._self_a0_dev is not None and self._self_c_weights_dev is not None
+                    u_leaf_nd, evt = box_dmk_sog_self_batch(
+                        queue,
+                        f_leaf_nd,
+                        self._self_a0_dev,
+                        self._self_c_weights_dev,
+                        max_batch_bytes=max_batch,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+                if self._n_nbr_modes > 0 or u_leaf_nd is None:
+                    u_leaf_nd, evt = box_dmk_directional_sog_batch(
+                        queue,
+                        f_leaf_nd,
+                        self._a0_dev,
+                        self._am_dev,
+                        self._ap_dev,
+                        self._c_weights_dev,
+                        self._nbr_minus_dev,
+                        self._nbr_plus_dev,
+                        has_minus_dev=self._has_minus_dev,
+                        has_plus_dev=self._has_plus_dev,
+                        out_leaf_dev=u_leaf_nd,
+                        accumulate=(u_leaf_nd is not None),
+                        max_batch_bytes=max_batch,
+                        transform=tf,
+                        wait_for=[evt],
+                        allocator=alloc,
+                    )
+            else:
+                u_leaf_nd, evt = box_dmk_csr_sog_batch(
+                    queue,
+                    f_leaf_nd,
+                    self._mats_1d_dev,
+                    self._lev_weights_dev,
+                    self._csr_starts_dev,
+                    self._pair_sbox_dev,
+                    self._pair_lev_dev,
+                    self._pair_mat_ids_dev,
+                    pair_ids_dev=self._pair_ids_dev,
+                    max_batch_bytes=max_batch,
+                    transform=tf,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+
+            u_leaf_nd, evt = box_dmk_apply_laplacian_tail_batch(
+                queue,
+                f_leaf_nd,
+                self._d2_dev,
+                self._inv_h2_dev,
+                self._tail_gammas_dev,
+                u_leaf_nd,
+                transform=tf,
+                wait_for=[evt],
+                allocator=alloc,
+            )
+            del f_leaf_nd
+
+            _, evt = scatter_add_leaf_particles(
+                queue,
+                u_leaf_nd.reshape(self.n_leaves, kc, self.n_q),
+                solver.leaf_gather_idx_dev,
+                out_pot_dev[k0:k1],
+                accumulate=True,
+                transform=tf,
+                wait_for=[evt],
+            )
+            del u_leaf_nd
+
+        del f_all_nd
         attach_event(out_pot_dev, evt)
         self._last_event = evt
         return out_pot_dev

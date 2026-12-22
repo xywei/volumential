@@ -1111,10 +1111,10 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 ),
                 [
                     tables_list1.list1_canon_csr_batch_schedule(
-                        "cpu", 4, accumulate=accum, transposed=transp
+                        "cpu", 1, 4, accumulate=accum, transposed=transp
                     ),
                     tables_list1.list1_canon_csr_batch_schedule(
-                        "gpu", 4, 32, accumulate=accum, transposed=transp
+                        "gpu", 32, 4, accumulate=accum, transposed=transp
                     ),
                 ],
                 checked,
@@ -1126,8 +1126,8 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             T_coef=np.float64, T_mat=np.float64, T_res=np.float64, tile_k=4
         ),
         [
-            tables_list1.list1_implicit_b2_csr_batch_schedule(4, "cpu", 4),
-            tables_list1.list1_implicit_b2_csr_batch_schedule(4, "gpu", 4, 32),
+            tables_list1.list1_implicit_b2_csr_batch_schedule(4, "cpu", 1, 4),
+            tables_list1.list1_implicit_b2_csr_batch_schedule(4, "gpu", 16, 4),
         ],
         checked,
         base_name=tables_list1.list1_implicit_b2_csr_batch.term.name,
@@ -1138,8 +1138,8 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
             T_coef=np.float64, T_mat=np.float64, T_res=np.float64, tile_k=4
         ),
         [
-            tables_list1.list1_implicit_b3_csr_batch_schedule(4, "cpu", 4),
-            tables_list1.list1_implicit_b3_csr_batch_schedule(4, "gpu", 4, 32),
+            tables_list1.list1_implicit_b3_csr_batch_schedule(2, "cpu", 1, 4),
+            tables_list1.list1_implicit_b3_csr_batch_schedule(2, "gpu", 8, 4),
         ],
         checked,
         base_name=tables_list1.list1_implicit_b3_csr_batch.term.name,
@@ -1925,8 +1925,123 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 dmk_ops.dmk_fill_contiguous_leaf_weights_schedule("gpu", 4, 4),
             ),
         ),
+        (
+            dmk_ops.box_dmk_laplacian_2d_batch_self_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_batch_schedule(2, "cpu", add_self=True),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    2, "gpu", 16, add_self=True
+                ),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    2, "gpu", 4, add_self=True, outer_wg_size=4
+                ),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_laplacian_2d_batch_step_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_batch_schedule(2, "cpu", add_self=False),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    2, "gpu", 16, add_self=False
+                ),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    2, "gpu", 4, add_self=False, outer_wg_size=4
+                ),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_laplacian_3d_batch_self_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_batch_schedule(3, "cpu", add_self=True),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    3, "gpu", 16, add_self=True
+                ),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    3, "gpu", 4, add_self=True, outer_wg_size=4
+                ),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_laplacian_3d_batch_step_kernel,
+            (
+                dmk_ops.box_dmk_laplacian_batch_schedule(3, "cpu", add_self=False),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    3, "gpu", 16, add_self=False
+                ),
+                dmk_ops.box_dmk_laplacian_batch_schedule(
+                    3, "gpu", 4, add_self=False, outer_wg_size=4
+                ),
+            ),
+        ),
+        (
+            dmk_ops.box_dmk_scaled_add_batch_kernel,
+            (
+                dmk_ops.box_dmk_scaled_add_batch_schedule("cpu"),
+                dmk_ops.box_dmk_scaled_add_batch_schedule("gpu", 16),
+                dmk_ops.box_dmk_scaled_add_batch_schedule("gpu", 4, 4),
+            ),
+        ),
+        (
+            dmk_ops.dmk_permute_channels_kernel,
+            (
+                dmk_ops.dmk_permute_channels_schedule("cpu"),
+                dmk_ops.dmk_permute_channels_schedule("gpu", 16),
+            ),
+        ),
     ):
         _assert_all_obligations_decided(oracle, kern, scheds, checked)
+    for accum in (False, True):
+        for kern, scheds in (
+            (
+                dmk_ops.pw_colleague_translate_2d_batch_kernel,
+                (
+                    dmk_ops.pw_colleague_translate_batch_schedule(
+                        2, "cpu"
+                    ).specialize(accumulate=accum),
+                    dmk_ops.pw_colleague_translate_batch_schedule(
+                        2, "gpu", 16
+                    ).specialize(accumulate=accum),
+                    dmk_ops.pw_colleague_translate_batch_schedule(
+                        2, "gpu", 4, 4
+                    ).specialize(accumulate=accum),
+                ),
+            ),
+            (
+                dmk_ops.pw_colleague_translate_3d_batch_kernel,
+                (
+                    dmk_ops.pw_colleague_translate_batch_schedule(
+                        3, "cpu"
+                    ).specialize(accumulate=accum),
+                    dmk_ops.pw_colleague_translate_batch_schedule(
+                        3, "gpu", 16
+                    ).specialize(accumulate=accum),
+                    dmk_ops.pw_colleague_translate_batch_schedule(
+                        3, "gpu", 4, 4
+                    ).specialize(accumulate=accum),
+                ),
+            ),
+            (
+                dmk_ops.pw_axis_shift_symbol_batch_kernel,
+                (
+                    dmk_ops.pw_axis_shift_symbol_batch_schedule("cpu").specialize(
+                        accumulate=accum
+                    ),
+                    dmk_ops.pw_axis_shift_symbol_batch_schedule(
+                        "gpu", 16
+                    ).specialize(accumulate=accum),
+                    dmk_ops.pw_axis_shift_symbol_batch_schedule(
+                        "gpu", 4, 4
+                    ).specialize(accumulate=accum),
+                ),
+            ),
+        ):
+            _assert_all_obligations_decided(
+                oracle,
+                kern.specialize(accumulate=accum),
+                scheds,
+                checked,
+                base_name=kern.term.name,
+            )
 
     # Exhaustiveness check: every @kernel in the 6 kernel modules must be covered.
     discovered: set[str] = set()

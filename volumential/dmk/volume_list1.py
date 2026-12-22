@@ -36,6 +36,7 @@ from volumential.tables.list1 import (
     _finalize_fused_list1_orbit_plan,
     _validate_near_field_tables,
     execute_list1_loopy,
+    execute_list1_loopy_batch,
 )
 from volumential.tables.table import (
     NearFieldInteractionTable,
@@ -103,6 +104,8 @@ class VolumeDMKList1Evaluator:
     Precomputes fused canonical-orbit matrices ``T^(G) / w - W_sigma`` for every
     active source leaf level and uploads them once to the OpenCL device.
     """
+
+    _supports_batch: bool = True
 
     def __init__(
         self,
@@ -280,6 +283,35 @@ class VolumeDMKList1Evaluator:
             wrangler=self, queue=queue, orbit_data=self.orbit_data, orbit_dev=self.orbit_dev,
             plan=self.list1_plan, mode_coefs=weighted_charges_dev.reshape(n_pts),
             out_pot=out_pot_dev.reshape(n_pts), transform=tf, accumulate=True,
+        )
+        if evt not in out_pot_dev.events:
+            out_pot_dev.add_event(evt)
+        return evt
+
+    def evaluate_batch(
+        self,
+        solver: DMKBoxTreeSolver,
+        weighted_charges_dev: cla.Array,
+        out_pot_dev: cla.Array,
+        queue: cl.CommandQueue,
+        *,
+        wait_for: Sequence[cl.Event] | None = None,
+    ) -> cl.Event:
+        """Accumulate batched multi-RHS fused List 1 volume correction into *out_pot_dev*."""
+        _ = wait_for
+        active_tf = getattr(solver, "_active_transform", None)
+        tf = self.transform if self.transform != "auto" else (solver.transform if active_tf is None else active_tf)
+        _, evt = execute_list1_loopy_batch(
+            wrangler=self,
+            queue=queue,
+            orbit_data=self.orbit_data,
+            orbit_dev=self.orbit_dev,
+            plan=self.list1_plan,
+            mode_coefs=weighted_charges_dev,
+            out_pot=out_pot_dev,
+            rhs_axis=0,
+            transform=tf,
+            accumulate=True,
         )
         if evt not in out_pot_dev.events:
             out_pot_dev.add_event(evt)

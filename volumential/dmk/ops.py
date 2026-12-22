@@ -92,6 +92,7 @@ n_ch_outer, n_ax, n_inner, n_outer = dims("n_ch_outer n_ax n_inner n_outer")
 n_m, q_ord, n_q, n_cases, n_pairs, n_levs = dims(
     "n_m q_ord n_q n_cases n_pairs n_levs"
 )
+n_rhs, n_ch, n_pts = dims("n_rhs n_ch n_pts")
 pairs = Ragged("pairs")
 
 #: Maximum per-box L1/L2 private scratchpad budget (bytes) for fused CPU SOG self.
@@ -837,6 +838,276 @@ def dmk_fill_contiguous_leaf_weights_kernel(
             out_weights_2d[b, k] = sc * w_raw_order[k]
 
 
+@kernel
+def pw_colleague_translate_2d_batch_kernel(
+    src_pw: Arr[Fin[n_src], Fin[n_rhs], Fin[n_in], Fin[nk0], Fin[nk1], T_src],
+    symbol: Arr[Fin[n_out], Fin[n_in], Fin[nk0], Fin[nk1], T_sym],
+    shift0: Arr[Fin[n_sc0], Fin[nk0], T_shift],
+    shift1: Arr[Fin[n_sc1], Fin[nk1], T_shift],
+    pair_sbox: Arr[Fin[n_tgt], pairs, Fin[n_src]],
+    pair_sid0: Arr[Fin[n_tgt], pairs, Fin[n_sc0]],
+    pair_sid1: Arr[Fin[n_tgt], pairs, Fin[n_sc1]],
+    out_pw: Arr[Fin[n_tgt], Fin[n_rhs], Fin[n_out], Fin[nk0], Fin[nk1], T_out],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Batched multi-RHS 2D CSR colleague plane-wave translation sharing symbol and shifts."""
+    for bt in out_pw.dom:
+        for r in out_pw.dom[bt]:
+            for co in out_pw.dom[bt, r]:
+                for k0 in out_pw.dom[bt, r, co]:
+                    for k1 in out_pw.dom[bt, r, co, k0]:
+                        val = reduce_sum(
+                            symbol[co, ci, k0, k1]
+                            * reduce_sum(
+                                shift0[pair_sid0[bt, p], k0]
+                                * shift1[pair_sid1[bt, p], k1]
+                                * src_pw[pair_sbox[bt, p], r, ci, k0, k1]
+                                for p in pair_sbox.dom[bt]
+                            )
+                            for ci in symbol.dom[co]
+                        )
+                        if accumulate:
+                            out_pw[bt, r, co, k0, k1] += val
+                        else:
+                            out_pw[bt, r, co, k0, k1] = val
+
+
+@kernel
+def pw_colleague_translate_3d_batch_kernel(
+    src_pw: Arr[Fin[n_src], Fin[n_rhs], Fin[n_in], Fin[nk0], Fin[nk1], Fin[nk2], T_src],
+    symbol: Arr[Fin[n_out], Fin[n_in], Fin[nk0], Fin[nk1], Fin[nk2], T_sym],
+    shift0: Arr[Fin[n_sc0], Fin[nk0], T_shift],
+    shift1: Arr[Fin[n_sc1], Fin[nk1], T_shift],
+    shift2: Arr[Fin[n_sc2], Fin[nk2], T_shift],
+    pair_sbox: Arr[Fin[n_tgt], pairs, Fin[n_src]],
+    pair_sid0: Arr[Fin[n_tgt], pairs, Fin[n_sc0]],
+    pair_sid1: Arr[Fin[n_tgt], pairs, Fin[n_sc1]],
+    pair_sid2: Arr[Fin[n_tgt], pairs, Fin[n_sc2]],
+    out_pw: Arr[Fin[n_tgt], Fin[n_rhs], Fin[n_out], Fin[nk0], Fin[nk1], Fin[nk2], T_out],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Batched multi-RHS 3D CSR colleague plane-wave translation sharing symbol and shifts."""
+    for bt in out_pw.dom:
+        for r in out_pw.dom[bt]:
+            for co in out_pw.dom[bt, r]:
+                for k0 in out_pw.dom[bt, r, co]:
+                    for k1 in out_pw.dom[bt, r, co, k0]:
+                        for k2 in out_pw.dom[bt, r, co, k0, k1]:
+                            val = reduce_sum(
+                                symbol[co, ci, k0, k1, k2]
+                                * reduce_sum(
+                                    shift0[pair_sid0[bt, p], k0]
+                                    * shift1[pair_sid1[bt, p], k1]
+                                    * shift2[pair_sid2[bt, p], k2]
+                                    * src_pw[pair_sbox[bt, p], r, ci, k0, k1, k2]
+                                    for p in pair_sbox.dom[bt]
+                                )
+                                for ci in symbol.dom[co]
+                            )
+                            if accumulate:
+                                out_pw[bt, r, co, k0, k1, k2] += val
+                            else:
+                                out_pw[bt, r, co, k0, k1, k2] = val
+
+
+@kernel
+def pw_axis_shift_symbol_batch_kernel(
+    pw_in: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_in], Fin[n_outer], Fin[n_ax], T_src],
+    symbol: Arr[Fin[n_out], Fin[n_in], Fin[n_outer], Fin[n_ax], T_sym],
+    pw_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_out], Fin[n_outer], Fin[n_ax], T_out],
+    shift_minus: Arr[Fin[n_ax], T_shift],
+    shift_plus: Arr[Fin[n_ax], T_shift],
+    nbr_minus: Arr[Fin[n_boxes], Fin[n_boxes]],
+    has_minus: Arr[Fin[n_boxes], np.int32],
+    nbr_plus: Arr[Fin[n_boxes], Fin[n_boxes]],
+    has_plus: Arr[Fin[n_boxes], np.int32],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Batched multi-RHS final-axis directional shift fused with shared Fourier symbol."""
+    for b in pw_out.dom:
+        for r in pw_out.dom[b]:
+            for co in pw_out.dom[b, r]:
+                for o in pw_out.dom[b, r, co]:
+                    for k_ax in pw_out.dom[b, r, co, o]:
+                        val = reduce_sum(
+                            symbol[co, ci, o, k_ax]
+                            * (
+                                pw_in[b, r, ci, o, k_ax]
+                                + where(
+                                    has_minus[b] != 0,
+                                    shift_minus[k_ax]
+                                    * pw_in[nbr_minus[b], r, ci, o, k_ax],
+                                    np.float32(0.0),
+                                )
+                                + where(
+                                    has_plus[b] != 0,
+                                    shift_plus[k_ax]
+                                    * pw_in[nbr_plus[b], r, ci, o, k_ax],
+                                    np.float32(0.0),
+                                )
+                            )
+                            for ci in symbol.dom[co]
+                        )
+                        if accumulate:
+                            pw_out[b, r, co, o, k_ax] += val
+                        else:
+                            pw_out[b, r, co, o, k_ax] = val
+
+
+@kernel
+def box_dmk_laplacian_2d_batch_self_kernel(
+    x_in: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], T_val],
+    d2: Arr[Fin[q_ord], Fin[q_ord], T_val],
+    inv_h2: Arr[Fin[n_boxes], T_val],
+    gamma_lap: Arr[Fin[n_boxes], T_val],
+    gamma_self: Arr[Fin[n_boxes], T_val],
+    lap_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], T_val],
+    u_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], T_val],
+):
+    """Batched multi-RHS 2D leaf Laplacian step with fused zeroth-order self term."""
+    for bt in lap_out.dom:
+        for r in lap_out.dom[bt]:
+            for i0 in lap_out.dom[bt, r]:
+                for i1 in lap_out.dom[bt, r, i0]:
+                    lap = inv_h2[bt] * (
+                        reduce_sum(
+                            d2[i0, p0] * x_in[bt, r, p0, i1] for p0 in d2.dom[i0]
+                        )
+                        + reduce_sum(
+                            d2[i1, p1] * x_in[bt, r, i0, p1] for p1 in d2.dom[i1]
+                        )
+                    )
+                    lap_out[bt, r, i0, i1] = lap
+                    u_out[bt, r, i0, i1] += (
+                        gamma_self[bt] * x_in[bt, r, i0, i1]
+                        + gamma_lap[bt] * lap
+                    )
+
+
+@kernel
+def box_dmk_laplacian_2d_batch_step_kernel(
+    x_in: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], T_val],
+    d2: Arr[Fin[q_ord], Fin[q_ord], T_val],
+    inv_h2: Arr[Fin[n_boxes], T_val],
+    gamma_lap: Arr[Fin[n_boxes], T_val],
+    lap_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], T_val],
+    u_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], T_val],
+):
+    """Batched multi-RHS 2D leaf Laplacian step accumulating ``gamma_lap * Delta x``."""
+    for bt in lap_out.dom:
+        for r in lap_out.dom[bt]:
+            for i0 in lap_out.dom[bt, r]:
+                for i1 in lap_out.dom[bt, r, i0]:
+                    lap = inv_h2[bt] * (
+                        reduce_sum(
+                            d2[i0, p0] * x_in[bt, r, p0, i1] for p0 in d2.dom[i0]
+                        )
+                        + reduce_sum(
+                            d2[i1, p1] * x_in[bt, r, i0, p1] for p1 in d2.dom[i1]
+                        )
+                    )
+                    lap_out[bt, r, i0, i1] = lap
+                    u_out[bt, r, i0, i1] += gamma_lap[bt] * lap
+
+
+@kernel
+def box_dmk_laplacian_3d_batch_self_kernel(
+    x_in: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+    d2: Arr[Fin[q_ord], Fin[q_ord], T_val],
+    inv_h2: Arr[Fin[n_boxes], T_val],
+    gamma_lap: Arr[Fin[n_boxes], T_val],
+    gamma_self: Arr[Fin[n_boxes], T_val],
+    lap_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+    u_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+):
+    """Batched multi-RHS 3D leaf Laplacian step with fused zeroth-order self term."""
+    for bt in lap_out.dom:
+        for r in lap_out.dom[bt]:
+            for i0 in lap_out.dom[bt, r]:
+                for i1 in lap_out.dom[bt, r, i0]:
+                    for i2 in lap_out.dom[bt, r, i0, i1]:
+                        lap = inv_h2[bt] * (
+                            reduce_sum(
+                                d2[i0, p0] * x_in[bt, r, p0, i1, i2]
+                                for p0 in d2.dom[i0]
+                            )
+                            + reduce_sum(
+                                d2[i1, p1] * x_in[bt, r, i0, p1, i2]
+                                for p1 in d2.dom[i1]
+                            )
+                            + reduce_sum(
+                                d2[i2, p2] * x_in[bt, r, i0, i1, p2]
+                                for p2 in d2.dom[i2]
+                            )
+                        )
+                        lap_out[bt, r, i0, i1, i2] = lap
+                        u_out[bt, r, i0, i1, i2] += (
+                            gamma_self[bt] * x_in[bt, r, i0, i1, i2]
+                            + gamma_lap[bt] * lap
+                        )
+
+
+@kernel
+def box_dmk_laplacian_3d_batch_step_kernel(
+    x_in: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+    d2: Arr[Fin[q_ord], Fin[q_ord], T_val],
+    inv_h2: Arr[Fin[n_boxes], T_val],
+    gamma_lap: Arr[Fin[n_boxes], T_val],
+    lap_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+    u_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val],
+):
+    """Batched multi-RHS 3D leaf Laplacian step accumulating ``gamma_lap * Delta x``."""
+    for bt in lap_out.dom:
+        for r in lap_out.dom[bt]:
+            for i0 in lap_out.dom[bt, r]:
+                for i1 in lap_out.dom[bt, r, i0]:
+                    for i2 in lap_out.dom[bt, r, i0, i1]:
+                        lap = inv_h2[bt] * (
+                            reduce_sum(
+                                d2[i0, p0] * x_in[bt, r, p0, i1, i2]
+                                for p0 in d2.dom[i0]
+                            )
+                            + reduce_sum(
+                                d2[i1, p1] * x_in[bt, r, i0, p1, i2]
+                                for p1 in d2.dom[i1]
+                            )
+                            + reduce_sum(
+                                d2[i2, p2] * x_in[bt, r, i0, i1, p2]
+                                for p2 in d2.dom[i2]
+                            )
+                        )
+                        lap_out[bt, r, i0, i1, i2] = lap
+                        u_out[bt, r, i0, i1, i2] += gamma_lap[bt] * lap
+
+
+@kernel
+def box_dmk_scaled_add_batch_kernel(
+    x_in: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_q], T_val],
+    gamma0: Arr[Fin[n_boxes], T_val],
+    u_out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_q], T_val],
+):
+    """Batched leaf-wise scaled density ``u_out[bt, r, ni] += gamma0[bt] * x_in[bt, r, ni]``."""
+    for bt in u_out.dom:
+        for r in u_out.dom[bt]:
+            for ni in u_out.dom[bt, r]:
+                u_out[bt, r, ni] += gamma0[bt] * x_in[bt, r, ni]
+
+
+@kernel
+def dmk_permute_channels_kernel(
+    src: Arr[Fin[n_ch], Fin[n_pts], T_val],
+    perm: Arr[Fin[n_pts], Fin[n_pts]],
+    out: Arr[Fin[n_ch], Fin[n_pts], T_val],
+):
+    """Permute ``(n_ch, n_pts)`` along axis 1: ``out[c, i] = src[c, perm[i]]``."""
+    for c in out.dom:
+        for i in out.dom[c]:
+            out[c, i] = src[c, perm[i]]
+
+
 # }}}
 
 
@@ -1179,6 +1450,101 @@ def dmk_fill_contiguous_leaf_weights_schedule(
     return parallel_2d(k, k.b, k.k, transform_kind, wg_size, outer_wg_size, allow_auto=False)
 
 
+@lru_cache(maxsize=64)
+def pw_colleague_translate_batch_schedule(
+    dim: int, transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for 2D/3D ``pw_colleague_translate_*_batch_kernel``."""
+    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
+    if dim == 2:
+        k = pw_colleague_translate_2d_batch_kernel
+        if transform_kind == "gpu":
+            return _gpu_3d_group_schedule(k, k.bt, k.r, k.k0, k.k1, wg, out_wg)
+        return (
+            Schedule(k, target="opencl")
+            .on_groups(k.bt, axis=1)
+            .on_groups(k.k0, axis=0)
+        )
+    if dim == 3:
+        k = pw_colleague_translate_3d_batch_kernel
+        if transform_kind == "gpu":
+            return _gpu_3d_group_schedule(k, k.bt, k.r, k.k0, k.k2, wg, out_wg)
+        return (
+            Schedule(k, target="opencl")
+            .on_groups(k.bt, axis=1)
+            .on_groups(k.k0, axis=0)
+        )
+    raise ValueError(f"pw_colleague_translate_batch supports dim=2 or 3, got {dim}")
+
+
+@lru_cache(maxsize=64)
+def pw_axis_shift_symbol_batch_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pw_axis_shift_symbol_batch_kernel``."""
+    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
+    k = pw_axis_shift_symbol_batch_kernel
+    if transform_kind == "gpu":
+        return _gpu_3d_group_schedule(k, k.b, k.r, k.o, k.k_ax, wg, out_wg)
+    return Schedule(k, target="opencl").on_groups(k.b)
+
+
+@lru_cache(maxsize=64)
+def box_dmk_laplacian_batch_schedule(
+    dim: int, transform_kind: str, wg_size: int = 1, *, add_self: bool = False, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_dmk_laplacian_{2d,3d}_batch_*_kernel``."""
+    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
+    if dim == 2:
+        k = box_dmk_laplacian_2d_batch_self_kernel if add_self else box_dmk_laplacian_2d_batch_step_kernel
+        if transform_kind == "gpu":
+            return _gpu_3d_group_schedule(k, k.bt, k.r, k.i0, k.i1, wg, out_wg)
+        return Schedule(k, target="opencl").on_groups(k.bt)
+    if dim == 3:
+        k = box_dmk_laplacian_3d_batch_self_kernel if add_self else box_dmk_laplacian_3d_batch_step_kernel
+        if transform_kind == "gpu":
+            return _gpu_3d_group_schedule(k, k.bt, k.r, k.i0, k.i2, wg, out_wg)
+        return Schedule(k, target="opencl").on_groups(k.bt)
+    raise ValueError(f"box_dmk_apply_laplacian_tail_batch supports dim=2 or 3, got {dim}")
+
+
+@lru_cache(maxsize=64)
+def box_dmk_scaled_add_batch_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``box_dmk_scaled_add_batch_kernel``."""
+    wg, out_wg = _validate_transform(transform_kind, wg_size, outer_wg_size)
+    k = box_dmk_scaled_add_batch_kernel
+    if transform_kind == "gpu":
+        return parallel_2d(
+            k, k.bt, k.ni, "gpu", wg, out_wg, extra_group_loop=k.r, allow_auto=False
+        )
+    return Schedule(k, target="opencl").on_groups(k.bt)
+
+
+@lru_cache(maxsize=64)
+def dmk_permute_channels_schedule(
+    transform_kind: str, wg_size: int = 64
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``dmk_permute_channels_kernel``."""
+    wg, _ = _validate_transform(transform_kind, wg_size)
+    k = dmk_permute_channels_kernel
+    if transform_kind == "gpu":
+        return (
+            Schedule(k, target="opencl")
+            .split(k.i, wg)
+            .on_groups(k.c, axis=1)
+            .on_groups(k.i.outer, axis=0)
+            .on_items(k.i.inner, axis=0)
+        )
+    return (
+        Schedule(k, target="opencl")
+        .split(k.i, 256)
+        .on_groups(k.c, axis=1)
+        .on_groups(k.i.outer, axis=0)
+    )
+
+
 # }}}
 
 
@@ -1200,6 +1566,61 @@ def _validate_leaf_cube(
         raise ValueError(f"f_leaf_dev must have cubic q_shape with q >= 1, got {q_shape}")
     q = q_shape[0]
     return dim, n_leaves, q_shape, q, q**dim, np.dtype(f_arr.dtype)
+
+
+def _validate_leaf_cube_batch(
+    f_arr: cla.Array,
+) -> tuple[int, int, int, tuple[int, ...], int, int, np.dtype]:
+    """Validate ``(n_leaves, n_rhs, *q_shape)`` leaf batch tensor."""
+    if f_arr.ndim not in (4, 5):
+        raise ValueError(
+            f"f_leaf_dev must have shape (n_leaves, n_rhs, *q_shape) in 2D or 3D, got {f_arr.shape}"
+        )
+    dim = f_arr.ndim - 2
+    n_leaves = int(f_arr.shape[0])
+    n_rhs_val = int(f_arr.shape[1])
+    q_shape = tuple(int(s) for s in f_arr.shape[2:])
+    if len(set(q_shape)) != 1 or q_shape[0] < 1:
+        raise ValueError(f"f_leaf_dev must have cubic q_shape with q >= 1, got {q_shape}")
+    q = q_shape[0]
+    return dim, n_leaves, n_rhs_val, q_shape, q, q**dim, np.dtype(f_arr.dtype)
+
+
+def _validate_pw_src_sym_batch(
+    queue: cl.CommandQueue,
+    src_pw_dev: cla.Array | np.ndarray,
+    symbol_dev: cla.Array | np.ndarray,
+    wait_for: Sequence[cl.Event] | None,
+) -> tuple[cla.Array, cla.Array, int, int, int, int, tuple[int, ...], int]:
+    """Validate and upload batched multi-RHS PW source and symbol arrays."""
+    src_arr = ensure_contiguous_device(queue, src_pw_dev, wait_for=wait_for)
+    sym_arr = ensure_contiguous_device(queue, symbol_dev, wait_for=wait_for)
+    if src_arr.ndim not in (5, 6):
+        raise ValueError(
+            f"src_pw_dev must have shape (n_src, n_rhs, n_in, *pw_shape) in 2D or 3D, got {src_arr.shape}"
+        )
+    dim = src_arr.ndim - 3
+    n_rhs_val = int(src_arr.shape[1])
+    n_in_val = int(src_arr.shape[2])
+    pw_shape = tuple(int(s) for s in src_arr.shape[3:])
+    if (
+        sym_arr.ndim != dim + 2
+        or int(sym_arr.shape[1]) != n_in_val
+        or tuple(int(s) for s in sym_arr.shape[2:]) != pw_shape
+    ):
+        raise ValueError(
+            f"symbol_dev shape {sym_arr.shape} incompatible with (n_out, n_in={n_in_val}, *pw_shape={pw_shape})"
+        )
+    return (
+        src_arr,
+        sym_arr,
+        dim,
+        n_rhs_val,
+        n_in_val,
+        int(sym_arr.shape[0]),
+        pw_shape,
+        int(math.prod(pw_shape)),
+    )
 
 
 def _validate_pw_src_sym(
@@ -1448,6 +1869,7 @@ def _run_chunked_sog_sweeps(
     wg_size: int,
     events: list[cl.Event],
     allocator: Any | None,
+    n_rhs_val: int = 1,
     am_arr: cla.Array | None = None,
     ap_arr: cla.Array | None = None,
     nb_m_safe: list[cla.Array] | None = None,
@@ -1457,11 +1879,16 @@ def _run_chunked_sog_sweeps(
 ) -> tuple[cla.Array, cl.Event]:
     """Run chunked directional or self-only Box-DMK SOG sweeps + final reduction."""
     is_dir = am_arr is not None
-    bytes_per_m = max(1, n_leaves_val * n_q_val * val_dtype.itemsize)
+    bytes_per_m = max(1, n_leaves_val * n_rhs_val * n_q_val * val_dtype.itemsize)
     m_chunk = max(1, min(n_m_val, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
-    buf_a = cla.empty(queue, (m_chunk, n_leaves_val, *q_shape), dtype=val_dtype, allocator=allocator)
+    buf_shape = (
+        (m_chunk, n_leaves_val, *q_shape)
+        if n_rhs_val == 1
+        else (m_chunk, n_leaves_val, n_rhs_val, *q_shape)
+    )
+    buf_a = cla.empty(queue, buf_shape, dtype=val_dtype, allocator=allocator)
     buf_b = (
-        cla.empty(queue, (m_chunk, n_leaves_val, *q_shape), dtype=val_dtype, allocator=allocator)
+        cla.empty(queue, buf_shape, dtype=val_dtype, allocator=allocator)
         if dim > 2
         else None
     )
@@ -1497,7 +1924,7 @@ def _run_chunked_sog_sweeps(
 
         for ax in range(dim - 1):
             is_first = ax == 0
-            n_outer_val, n_inner_val = q**ax, q ** (dim - 1 - ax)
+            n_outer_val, n_inner_val = n_rhs_val * (q**ax), q ** (dim - 1 - ax)
             dst = (buf_a if ax % 2 == 0 else buf_b)[:mc]
             assert dst is not None
             x_in_view = (
@@ -1538,7 +1965,7 @@ def _run_chunked_sog_sweeps(
             cur = dst
             events = [last_evt]
 
-        n_outer_last = q ** (dim - 1)
+        n_outer_last = n_rhs_val * (q ** (dim - 1))
         kw_r: dict[str, Any] = {
             "x_in": cur.reshape(mc, n_leaves_val, n_outer_last, q),
             "a0": a0_t_arr[m_start:m_end],
@@ -2341,23 +2768,688 @@ def dmk_fill_contiguous_leaf_weights(
     return out_flat, evt
 
 
+def pw_colleague_translate_batch(
+    queue: cl.CommandQueue,
+    src_pw_dev: cla.Array | np.ndarray,
+    symbol_dev: cla.Array | np.ndarray,
+    shifts_1d_dev: cla.Array | Sequence[cla.Array | np.ndarray],
+    csr_starts_dev: cla.Array | np.ndarray,
+    pair_sbox_dev: cla.Array | np.ndarray,
+    pair_shift_ids_dev: cla.Array | np.ndarray | Sequence[cla.Array | np.ndarray],
+    out_pw_dev: cla.Array | None = None,
+    *,
+    accumulate: bool = False,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Evaluate batched multi-RHS CSR colleague plane-wave translation on device."""
+    src_arr, sym_arr, dim, n_rhs_val, _, n_out_val, pw_shape, n_k = _validate_pw_src_sym_batch(
+        queue, src_pw_dev, symbol_dev, wait_for
+    )
+    starts_arr = ensure_contiguous_device(queue, csr_starts_dev, wait_for=wait_for)
+    sbox_arr = ensure_contiguous_device(queue, pair_sbox_dev, wait_for=wait_for)
+    if starts_arr.ndim != 1 or starts_arr.size < 1:
+        raise ValueError(f"csr_starts_dev must be 1D with length >= 1, got {starts_arr.shape}")
+    n_tgt_boxes = int(starts_arr.size) - 1
+
+    if isinstance(shifts_1d_dev, (cla.Array, np.ndarray)):
+        shifts_stacked = ensure_contiguous_device(queue, shifts_1d_dev, wait_for=wait_for)
+        if shifts_stacked.ndim != 3 or int(shifts_stacked.shape[0]) != dim:
+            raise ValueError(
+                f"stacked shifts_1d_dev must have shape (dim={dim}, n_codes, n_pw), got {shifts_stacked.shape}"
+            )
+        shift_list = [shifts_stacked[a] for a in range(dim)]
+    else:
+        shift_list = [ensure_contiguous_device(queue, s, wait_for=wait_for) for s in shifts_1d_dev]
+        if len(shift_list) != dim:
+            raise ValueError(f"expected {dim} shift tables, got {len(shift_list)}")
+
+    shift_dtype = np.dtype(shift_list[0].dtype)
+    for ax, sh in enumerate(shift_list):
+        if sh.ndim != 2 or int(sh.shape[1]) != pw_shape[ax]:
+            raise ValueError(
+                f"shift table for axis {ax} has shape {sh.shape}, expected (*, {pw_shape[ax]})"
+            )
+        if np.dtype(sh.dtype) != shift_dtype:
+            raise ValueError("all per-axis shift tables must have identical dtype")
+
+    n_pairs_val = int(sbox_arr.size)
+    sids_1d, sid_events = _prepare_pair_shift_ids(
+        queue, pair_shift_ids_dev, dim=dim, n_pairs_val=n_pairs_val, wait_for=wait_for
+    )
+    out_dtype = np.result_type(src_arr.dtype, sym_arr.dtype, shift_dtype)
+    out_arr = _resolve_out_buffer(
+        queue,
+        out_pw_dev,
+        (n_tgt_boxes, n_rhs_val, n_out_val, *pw_shape),
+        out_dtype,
+        accumulate=accumulate,
+        allocator=allocator,
+        name="out_pw_dev",
+    )
+    assert out_arr is not None
+
+    events = collect_events(
+        sid_events, src_arr, sym_arr, starts_arr, sbox_arr, out_arr, *shift_list, *sids_1d
+    )
+    if n_tgt_boxes == 0 or n_rhs_val == 0 or n_k == 0 or n_out_val == 0:
+        return _finish_empty_out(queue, out_arr, events, fill_zero=False)
+    if n_pairs_val == 0:
+        return _finish_empty_out(queue, out_arr, events, fill_zero=not accumulate)
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    check_args = ("pair_sbox", *(f"pair_sid{a}" for a in range(dim)))
+    kwargs: dict[str, Any] = {
+        "src_pw": src_arr,
+        "symbol": sym_arr,
+        "pair_sbox": Rows(sbox_arr, offsets=starts_arr),
+        "out_pw": out_arr,
+        "accumulate": bool(accumulate),
+        **{f"shift{a}": shift_list[a] for a in range(dim)},
+        **{f"pair_sid{a}": Rows(sids_1d[a], offsets=starts_arr) for a in range(dim)},
+    }
+    evt = _launch_2d(
+        lambda kind, iw, ow: pw_colleague_translate_batch_schedule(dim, kind, iw, ow),
+        queue,
+        transform_kind,
+        wg_size,
+        pw_shape[-1],
+        n_tgt_boxes,
+        wait_for=events,
+        checking_once=check_args,
+        **kwargs,
+    )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
+def pw_directional_colleague_translate_batch(
+    queue: cl.CommandQueue,
+    src_pw_dev: cla.Array | np.ndarray,
+    symbol_dev: cla.Array | np.ndarray,
+    shifts_minus_dev: Sequence[cla.Array | np.ndarray],
+    shifts_plus_dev: Sequence[cla.Array | np.ndarray],
+    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
+    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    *,
+    has_minus_dev: Sequence[cla.Array | np.ndarray] | None = None,
+    has_plus_dev: Sequence[cla.Array | np.ndarray] | None = None,
+    inner_slice: tuple[int, int] | None = None,
+    nbr_self_0_dev: cla.Array | np.ndarray | None = None,
+    out_pw_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Batched multi-RHS factored 1D directional plane-wave colleague translation."""
+    src_arr, sym_arr, dim, n_rhs_val, n_in_val, n_out_val, pw_shape, n_k = (
+        _validate_pw_src_sym_batch(queue, src_pw_dev, symbol_dev, wait_for)
+    )
+    n_in_b = int(src_arr.shape[0])
+    if n_in_val < 1 or n_out_val < 1:
+        raise ValueError(
+            f"pw_directional_colleague_translate_batch requires positive channel counts; "
+            f"got n_in={n_in_val}, n_out={n_out_val}"
+        )
+
+    if inner_slice is not None:
+        inner_offset, n_out_b = int(inner_slice[0]), int(inner_slice[1])
+        if inner_offset < 0 or n_out_b < 0 or inner_offset + n_out_b > n_in_b:
+            raise ValueError(f"inner_slice={inner_slice!r} out of range for n_in_boxes={n_in_b}")
+    else:
+        inner_offset, n_out_b = 0, n_in_b
+
+    sh_m = [ensure_contiguous_device(queue, s, wait_for=wait_for) for s in shifts_minus_dev]
+    sh_p = [ensure_contiguous_device(queue, s, wait_for=wait_for) for s in shifts_plus_dev]
+    if len(sh_m) != dim or len(sh_p) != dim:
+        raise ValueError(f"expected {dim} shift arrays")
+    shift_dtype = np.dtype(sh_m[0].dtype)
+    for ax in range(dim):
+        if sh_m[ax].shape != (pw_shape[ax],) or sh_p[ax].shape != (pw_shape[ax],):
+            raise ValueError(f"axis {ax} shift arrays must have shape ({pw_shape[ax]},)")
+        if np.dtype(sh_m[ax].dtype) != shift_dtype or np.dtype(sh_p[ax].dtype) != shift_dtype:
+            raise ValueError("all shift arrays must share the same dtype")
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    nb_m_safe, has_m, ev_m = _prepare_directional_neighbors(
+        queue, nbr_minus_dev, has_minus_dev, dim=dim, n_boxes_val=n_out_b,
+        transform_kind=transform_kind, wg_size=wg_size, wait_for=wait_for, allocator=allocator,
+    )
+    nb_p_safe, has_p, ev_p = _prepare_directional_neighbors(
+        queue, nbr_plus_dev, has_plus_dev, dim=dim, n_boxes_val=n_out_b,
+        transform_kind=transform_kind, wg_size=wg_size, wait_for=wait_for, allocator=allocator,
+    )
+
+    nbr_self_0: cla.Array | None = None
+    if inner_slice is not None:
+        if nbr_self_0_dev is not None:
+            nbr_self_0 = ensure_contiguous_device(queue, nbr_self_0_dev, wait_for=wait_for)
+            if nbr_self_0.shape != (n_out_b,):
+                raise ValueError(f"nbr_self_0_dev shape {nbr_self_0.shape} != ({n_out_b},)")
+        else:
+            nbr_self_0 = cla.to_device(
+                queue, np.arange(inner_offset, inner_offset + n_out_b, dtype=np.int32), allocator=allocator
+            )
+
+    expected_out_shape = (n_out_b, n_rhs_val, n_out_val, *pw_shape)
+    out_dtype = np.result_type(src_arr.dtype, sym_arr.dtype, shift_dtype)
+    out_arr = _resolve_out_buffer(
+        queue,
+        out_pw_dev,
+        expected_out_shape,
+        out_dtype,
+        accumulate=accumulate,
+        allocator=allocator,
+        name="out_pw_dev",
+        alias_arrays=(
+            sym_arr, *sh_m, *sh_p, *nb_m_safe, *nb_p_safe, *has_m, *has_p,
+            *nbr_minus_dev, *nbr_plus_dev,
+        ),
+        allocate_now=False,
+    )
+
+    events = collect_events(
+        [*ev_m, *ev_p], src_arr, sym_arr, out_arr, nbr_self_0,
+        *sh_m, *sh_p, *nb_m_safe, *nb_p_safe, *has_m, *has_p,
+    )
+    if n_out_b == 0 or n_rhs_val == 0 or n_k == 0:
+        if out_arr is None:
+            out_arr = cla.empty(queue, expected_out_shape, dtype=out_dtype, allocator=allocator)
+        return _finish_empty_out(queue, out_arr, events, fill_zero=False)
+
+    cur = src_arr
+    mid_dtype = np.result_type(src_arr.dtype, shift_dtype)
+    for ax in range(dim - 1):
+        n_outer_val = int(math.prod(pw_shape[:ax])) if ax > 0 else 1
+        n_ax_val = pw_shape[ax]
+        n_inner_val = int(math.prod(pw_shape[ax + 1 :]))
+        n_ch_outer_val = n_rhs_val * n_in_val * n_outer_val
+        use_slice = ax == 0 and inner_slice is not None
+        nxt = cla.empty(queue, (n_out_b, n_rhs_val, n_in_val, *pw_shape), dtype=mid_dtype, allocator=allocator)
+        in_boxes = n_in_b if use_slice else n_out_b
+        kw: dict[str, Any] = {
+            "pw_in": cur.reshape(in_boxes, n_ch_outer_val, n_ax_val, n_inner_val),
+            "pw_out": nxt.reshape(n_out_b, n_ch_outer_val, n_ax_val, n_inner_val),
+            "shift_minus": sh_m[ax],
+            "shift_plus": sh_p[ax],
+            "nbr_minus": nb_m_safe[ax],
+            "has_minus": has_m[ax],
+            "nbr_plus": nb_p_safe[ax],
+            "has_plus": has_p[ax],
+        }
+        if use_slice:
+            assert nbr_self_0 is not None
+            kw["nbr_self"] = nbr_self_0
+        evt = _launch_2d(
+            pw_axis_shift_slice_schedule if use_slice else pw_axis_shift_schedule,
+            queue,
+            transform_kind,
+            wg_size,
+            n_inner_val,
+            n_out_b,
+            wait_for=events,
+            checking_once=("nbr_self", "nbr_minus", "nbr_plus") if use_slice else ("nbr_minus", "nbr_plus"),
+            **kw,
+        )
+        cur = nxt
+        events = [evt]
+
+    if out_arr is None:
+        out_arr = cla.empty(queue, expected_out_shape, dtype=out_dtype, allocator=allocator)
+    last_ax = dim - 1
+    n_outer_last, n_ax_last = int(math.prod(pw_shape[:-1])), pw_shape[last_ax]
+    evt = _launch_2d(
+        pw_axis_shift_symbol_batch_schedule,
+        queue,
+        transform_kind,
+        wg_size,
+        n_ax_last,
+        n_out_b,
+        wait_for=events,
+        checking_once=("nbr_minus", "nbr_plus"),
+        pw_in=cur.reshape(n_out_b, n_rhs_val, n_in_val, n_outer_last, n_ax_last),
+        symbol=sym_arr.reshape(n_out_val, n_in_val, n_outer_last, n_ax_last),
+        pw_out=out_arr.reshape(n_out_b, n_rhs_val, n_out_val, n_outer_last, n_ax_last),
+        shift_minus=sh_m[last_ax],
+        shift_plus=sh_p[last_ax],
+        nbr_minus=nb_m_safe[last_ax],
+        has_minus=has_m[last_ax],
+        nbr_plus=nb_p_safe[last_ax],
+        has_plus=has_p[last_ax],
+        accumulate=bool(accumulate),
+    )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
+def box_dmk_sog_self_batch(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    a0_dev: cla.Array | np.ndarray,
+    c_weights_dev: cla.Array | np.ndarray,
+    *,
+    out_leaf_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    max_batch_bytes: int = 128 << 20,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Evaluate batched multi-RHS self-only Box-DMK SOG on ``(n_leaves, n_rhs, *q_shape)``."""
+    f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
+    _, n_leaves_val, n_rhs_val, q_shape, _, _, val_dtype = _validate_leaf_cube_batch(f_arr)
+    out_arr = _resolve_out_buffer(
+        queue,
+        out_leaf_dev,
+        f_arr.shape,
+        val_dtype,
+        accumulate=accumulate,
+        allocator=allocator,
+        name="out_leaf_dev",
+        check_dtype=True,
+        alias_arrays=(f_arr,),
+    )
+    assert out_arr is not None
+    if n_leaves_val == 0 or n_rhs_val == 0:
+        return _finish_empty_out(
+            queue, out_arr, collect_events(wait_for, f_arr, out_arr), fill_zero=False
+        )
+    _, evt = box_dmk_sog_self(
+        queue,
+        f_arr.reshape(n_leaves_val * n_rhs_val, *q_shape),
+        a0_dev,
+        c_weights_dev,
+        out_leaf_dev=out_arr.reshape(n_leaves_val * n_rhs_val, *q_shape),
+        accumulate=accumulate,
+        max_batch_bytes=max_batch_bytes,
+        transform=transform,
+        wait_for=wait_for,
+        allocator=allocator,
+    )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
+def box_dmk_directional_sog_batch(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    a0_dev: cla.Array | np.ndarray,
+    am_dev: cla.Array | np.ndarray,
+    ap_dev: cla.Array | np.ndarray,
+    c_weights_dev: cla.Array | np.ndarray,
+    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
+    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    *,
+    has_minus_dev: Sequence[cla.Array | np.ndarray] | None = None,
+    has_plus_dev: Sequence[cla.Array | np.ndarray] | None = None,
+    out_leaf_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    max_batch_bytes: int = 128 << 20,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Evaluate batched multi-RHS directional Box-DMK SOG on ``(n_leaves, n_rhs, *q_shape)``."""
+    f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
+    a0_arr = ensure_contiguous_device(queue, a0_dev, wait_for=wait_for)
+    am_arr = ensure_contiguous_device(queue, am_dev, wait_for=wait_for)
+    ap_arr = ensure_contiguous_device(queue, ap_dev, wait_for=wait_for)
+    cw_arr = ensure_contiguous_device(queue, c_weights_dev, wait_for=wait_for)
+
+    dim, n_leaves_val, n_rhs_val, q_shape, q, n_q_val, val_dtype = _validate_leaf_cube_batch(f_arr)
+    if a0_arr.ndim != 3 or a0_arr.shape[1:] != (q, q):
+        raise ValueError(f"a0_dev must have shape (M, {q}, {q}), got {a0_arr.shape}")
+    n_m_val = int(a0_arr.shape[0])
+    if am_arr.shape != (n_m_val, q, q) or ap_arr.shape != (n_m_val, q, q):
+        raise ValueError("a0_dev, am_dev, and ap_dev must share shape (M, q, q)")
+    if cw_arr.shape != (n_m_val,):
+        raise ValueError(f"c_weights_dev must have shape ({n_m_val},), got {cw_arr.shape}")
+    if any(np.dtype(a.dtype) != val_dtype for a in (a0_arr, am_arr, ap_arr, cw_arr)):
+        raise ValueError("all floating-point inputs to box_dmk_directional_sog_batch must share dtype")
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    nb_m_safe, has_m, ev_m = _prepare_directional_neighbors(
+        queue, nbr_minus_dev, has_minus_dev, dim=dim, n_boxes_val=n_leaves_val,
+        transform_kind=transform_kind, wg_size=wg_size, wait_for=wait_for, allocator=allocator,
+    )
+    nb_p_safe, has_p, ev_p = _prepare_directional_neighbors(
+        queue, nbr_plus_dev, has_plus_dev, dim=dim, n_boxes_val=n_leaves_val,
+        transform_kind=transform_kind, wg_size=wg_size, wait_for=wait_for, allocator=allocator,
+    )
+    out_arr = _resolve_out_buffer(
+        queue,
+        out_leaf_dev,
+        f_arr.shape,
+        val_dtype,
+        accumulate=accumulate,
+        allocator=allocator,
+        name="out_leaf_dev",
+        check_dtype=True,
+        alias_arrays=(
+            f_arr, a0_arr, am_arr, ap_arr, cw_arr,
+            *nb_m_safe, *nb_p_safe, *has_m, *has_p, *nbr_minus_dev, *nbr_plus_dev,
+        ),
+    )
+    assert out_arr is not None
+
+    events = collect_events(
+        [*ev_m, *ev_p], f_arr, a0_arr, am_arr, ap_arr, cw_arr, out_arr,
+        *nb_m_safe, *nb_p_safe, *has_m, *has_p,
+    )
+    if n_leaves_val == 0 or n_rhs_val == 0 or n_m_val == 0:
+        return _finish_empty_out(
+            queue, out_arr, events, fill_zero=not accumulate and n_leaves_val > 0 and n_rhs_val > 0
+        )
+
+    return _run_chunked_sog_sweeps(
+        queue, f_arr, a0_arr, cw_arr, out_arr,
+        dim=dim, n_leaves_val=n_leaves_val, q_shape=q_shape, q=q, n_q_val=n_q_val,
+        n_m_val=n_m_val, val_dtype=val_dtype, accumulate=accumulate,
+        max_batch_bytes=max_batch_bytes, transform_kind=transform_kind, wg_size=wg_size,
+        events=events, allocator=allocator, n_rhs_val=n_rhs_val,
+        am_arr=am_arr, ap_arr=ap_arr,
+        nb_m_safe=nb_m_safe, has_m=has_m, nb_p_safe=nb_p_safe, has_p=has_p,
+    )
+
+
+def box_dmk_csr_sog_batch(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    mats_1d_dev: cla.Array | np.ndarray,
+    lev_weights_dev: cla.Array | np.ndarray,
+    csr_starts_dev: cla.Array | np.ndarray,
+    pair_sbox_dev: cla.Array | np.ndarray,
+    pair_lev_dev: cla.Array | np.ndarray,
+    pair_mat_ids_dev: cla.Array | np.ndarray,
+    *,
+    pair_ids_dev: cla.Array | None = None,
+    out_leaf_dev: cla.Array | None = None,
+    accumulate: bool = False,
+    max_batch_bytes: int = 128 << 20,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Evaluate batched multi-RHS adaptive 2:1 CSR Box-DMK SOG on ``(n_leaves, n_rhs, *q_shape)``."""
+    f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
+    mats_arr = ensure_contiguous_device(queue, mats_1d_dev, wait_for=wait_for)
+    lw_arr = ensure_contiguous_device(queue, lev_weights_dev, wait_for=wait_for)
+    starts_arr = ensure_contiguous_device(queue, csr_starts_dev, wait_for=wait_for)
+    sbox_arr = ensure_contiguous_device(queue, pair_sbox_dev, wait_for=wait_for)
+    plev_arr = ensure_contiguous_device(queue, pair_lev_dev, wait_for=wait_for)
+    pmids_arr = ensure_contiguous_device(queue, pair_mat_ids_dev, wait_for=wait_for)
+
+    dim, n_leaves_val, n_rhs_val, q_shape, q, n_q_val, val_dtype = _validate_leaf_cube_batch(f_arr)
+    if mats_arr.ndim != 4 or mats_arr.shape[2:] != (q, q):
+        raise ValueError(f"mats_1d_dev must have shape (M, n_cases, {q}, {q}), got {mats_arr.shape}")
+    n_m_val = int(mats_arr.shape[0])
+    if lw_arr.ndim != 2 or int(lw_arr.shape[0]) != n_m_val:
+        raise ValueError(f"lev_weights_dev must have shape ({n_m_val}, n_levs), got {lw_arr.shape}")
+    if starts_arr.shape != (n_leaves_val + 1,):
+        raise ValueError(f"csr_starts_dev must have shape ({n_leaves_val + 1},), got {starts_arr.shape}")
+    n_pairs_val = int(sbox_arr.shape[0])
+    if plev_arr.shape != (n_pairs_val,) or pmids_arr.shape != (dim, n_pairs_val):
+        raise ValueError(
+            f"pair_lev_dev ({plev_arr.shape}) or pair_mat_ids_dev ({pmids_arr.shape}) "
+            f"incompatible with dim={dim}, n_pairs={n_pairs_val}"
+        )
+    if np.dtype(mats_arr.dtype) != val_dtype or np.dtype(lw_arr.dtype) != val_dtype:
+        raise ValueError("floating-point inputs to box_dmk_csr_sog_batch must share dtype")
+
+    out_arr = _resolve_out_buffer(
+        queue,
+        out_leaf_dev,
+        f_arr.shape,
+        val_dtype,
+        accumulate=accumulate,
+        allocator=allocator,
+        name="out_leaf_dev",
+        check_dtype=True,
+        alias_arrays=(f_arr, mats_arr, lw_arr, starts_arr, sbox_arr, plev_arr, pmids_arr),
+    )
+    assert out_arr is not None
+    events = collect_events(
+        wait_for, f_arr, mats_arr, lw_arr, starts_arr, sbox_arr, plev_arr, pmids_arr, out_arr
+    )
+    if n_leaves_val == 0 or n_rhs_val == 0 or n_pairs_val == 0 or n_m_val == 0:
+        return _finish_empty_out(
+            queue, out_arr, events, fill_zero=not accumulate and n_leaves_val > 0 and n_rhs_val > 0
+        )
+
+    if pair_ids_dev is not None:
+        pids_arr = ensure_contiguous_device(queue, pair_ids_dev, wait_for=wait_for)
+        if pids_arr.shape != (n_pairs_val,):
+            raise ValueError(f"pair_ids_dev must have shape ({n_pairs_val},), got {pids_arr.shape}")
+    else:
+        pids_arr = cla.arange(queue, n_pairs_val, dtype=np.int32)
+    events = collect_events(events, pids_arr)
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    bytes_per_m = max(1, n_pairs_val * n_rhs_val * n_q_val * val_dtype.itemsize)
+    m_chunk = max(1, min(n_m_val, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
+    buf_a = cla.empty(queue, (m_chunk, n_pairs_val, n_rhs_val, *q_shape), dtype=val_dtype, allocator=allocator)
+    buf_b = cla.empty(queue, (m_chunk, n_pairs_val, n_rhs_val, *q_shape), dtype=val_dtype, allocator=allocator)
+    pmids_ax = [pmids_arr[ax] for ax in range(dim)]
+
+    last_evt: cl.Event | None = None
+    for m_start in range(0, n_m_val, m_chunk):
+        m_end = min(n_m_val, m_start + m_chunk)
+        mc = m_end - m_start
+        mats_sub, lw_sub = mats_arr[m_start:m_end], lw_arr[m_start:m_end]
+        cur: cla.Array = f_arr
+
+        for ax in range(dim):
+            is_first = ax == 0
+            n_outer_val, n_inner_val = n_rhs_val * (q**ax), q ** (dim - 1 - ax)
+            dst = (buf_a if ax % 2 == 0 else buf_b)[:mc]
+            kw: dict[str, Any] = {
+                "mats_1d": mats_sub,
+                "pair_mat_id": pmids_ax[ax],
+                "x_out": dst.reshape(mc, n_pairs_val, n_outer_val, q, n_inner_val),
+                "x_in": (
+                    cur.reshape(n_leaves_val, n_outer_val, q, n_inner_val)
+                    if is_first
+                    else cur.reshape(mc, n_pairs_val, n_outer_val, q, n_inner_val)
+                ),
+            }
+            if is_first:
+                kw["pair_sbox"] = sbox_arr
+            last_evt = _launch_2d(
+                lambda kind, iw, ow, _first=is_first: box_dmk_csr_sog_axis_schedule(
+                    kind, iw, is_first=_first, outer_wg_size=ow
+                ),
+                queue,
+                transform_kind,
+                wg_size,
+                n_inner_val,
+                n_pairs_val,
+                wait_for=events,
+                checking_once=("pair_mat_id", "pair_sbox") if is_first else ("pair_mat_id",),
+                **kw,
+            )
+            cur = dst
+            events = [last_evt]
+
+        last_evt = _launch_2d(
+            box_dmk_csr_sog_reduce_schedule,
+            queue,
+            transform_kind,
+            wg_size,
+            n_rhs_val * n_q_val,
+            n_leaves_val,
+            wait_for=events,
+            checking_once=("pair_ids", "pair_lev"),
+            n_m=mc,
+            pair_vals=cur.reshape(mc, n_pairs_val, n_rhs_val * n_q_val),
+            lev_weights=lw_sub,
+            pair_ids=Rows(pids_arr, offsets=starts_arr),
+            pair_lev=Rows(plev_arr, offsets=starts_arr),
+            x_out=out_arr.reshape(n_leaves_val, n_rhs_val * n_q_val),
+            accumulate=bool(accumulate) or (m_start > 0),
+        )
+        events = [last_evt]
+
+    assert last_evt is not None
+    attach_event(out_arr, last_evt)
+    return out_arr, last_evt
+
+
+def box_dmk_apply_laplacian_tail_batch(
+    queue: cl.CommandQueue,
+    f_leaf_dev: cla.Array | np.ndarray,
+    d2_dev: cla.Array | np.ndarray,
+    inv_h2_dev: cla.Array | np.ndarray,
+    tail_gammas_dev: Sequence[cla.Array | np.ndarray],
+    u_leaf_dev: cla.Array,
+    *,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Accumulate batched multi-RHS heat-semigroup tail on ``(n_leaves, n_rhs, *q_shape)``."""
+    f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
+    d2_arr = ensure_contiguous_device(queue, d2_dev, wait_for=wait_for)
+    ih2_arr = ensure_contiguous_device(queue, inv_h2_dev, wait_for=wait_for)
+    gammas = [ensure_contiguous_device(queue, g, wait_for=wait_for) for g in tail_gammas_dev]
+
+    dim, n_leaves_val, n_rhs_val, _, q, n_q_val, val_dtype = _validate_leaf_cube_batch(f_arr)
+    if d2_arr.shape != (q, q) or ih2_arr.shape != (n_leaves_val,):
+        raise ValueError("d2_dev or inv_h2_dev shape mismatch")
+    if not isinstance(u_leaf_dev, cla.Array) or not u_leaf_dev.flags.c_contiguous:
+        raise ValueError("u_leaf_dev must be a C-contiguous pyopencl.array.Array")
+    if u_leaf_dev.shape != f_arr.shape or np.dtype(u_leaf_dev.dtype) != val_dtype:
+        raise ValueError("u_leaf_dev shape/dtype must match f_leaf_dev")
+
+    events = collect_events(wait_for, f_arr, d2_arr, ih2_arr, u_leaf_dev, *gammas)
+    if n_leaves_val == 0 or n_rhs_val == 0 or len(gammas) == 0:
+        return _finish_empty_out(queue, u_leaf_dev, events, fill_zero=False)
+
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    if len(gammas) == 1:
+        evt = _launch_2d(
+            box_dmk_scaled_add_batch_schedule,
+            queue,
+            transform_kind,
+            wg_size,
+            n_q_val,
+            n_leaves_val,
+            wait_for=events,
+            x_in=f_arr.reshape(n_leaves_val, n_rhs_val, n_q_val),
+            gamma0=gammas[0],
+            u_out=u_leaf_dev.reshape(n_leaves_val, n_rhs_val, n_q_val),
+        )
+        attach_event(u_leaf_dev, evt)
+        return u_leaf_dev, evt
+
+    buf_a = cla.empty(queue, f_arr.shape, dtype=val_dtype, allocator=allocator)
+    buf_b = cla.empty(queue, f_arr.shape, dtype=val_dtype, allocator=allocator) if len(gammas) > 2 else None
+    cur = f_arr
+    last_evt: cl.Event | None = None
+    for step in range(1, len(gammas)):
+        add_self = step == 1
+        dst = buf_a if (step % 2 == 1) else buf_b
+        assert dst is not None
+        kw_lap: dict[str, Any] = {
+            "x_in": cur,
+            "d2": d2_arr,
+            "inv_h2": ih2_arr,
+            "gamma_lap": gammas[step],
+            "lap_out": dst,
+            "u_out": u_leaf_dev,
+        }
+        if add_self:
+            kw_lap["gamma_self"] = gammas[0]
+        last_evt = _launch_2d(
+            lambda kind, iw, ow, _self=add_self: box_dmk_laplacian_batch_schedule(
+                dim, kind, iw, add_self=_self, outer_wg_size=ow
+            ),
+            queue,
+            transform_kind,
+            wg_size,
+            q,
+            n_leaves_val,
+            wait_for=events,
+            **kw_lap,
+        )
+        cur = dst
+        events = [last_evt]
+
+    assert last_evt is not None
+    attach_event(u_leaf_dev, last_evt)
+    return u_leaf_dev, last_evt
+
+
+def dmk_permute_channels(
+    queue: cl.CommandQueue,
+    src_dev: cla.Array,
+    perm_dev: cla.Array,
+    *,
+    out_dev: cla.Array | None = None,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+    allocator: Any | None = None,
+) -> tuple[cla.Array, cl.Event]:
+    """Permute ``(n_ch, n_pts)`` along axis 1 on device in one launch."""
+    src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
+    perm_arr = ensure_contiguous_device(queue, perm_dev, wait_for=wait_for)
+    if src_arr.ndim != 2 or perm_arr.ndim != 1 or int(src_arr.shape[1]) != int(perm_arr.shape[0]):
+        raise ValueError(
+            f"src_dev shape {src_arr.shape} incompatible with perm_dev shape {perm_arr.shape}"
+        )
+    out_arr = (
+        out_dev
+        if out_dev is not None
+        else cla.empty(queue, src_arr.shape, dtype=src_arr.dtype, allocator=allocator)
+    )
+    events = collect_events(wait_for, src_arr, perm_arr, out_arr)
+    if src_arr.size == 0:
+        return _finish_empty_out(queue, out_arr, events, fill_zero=False)
+    transform_kind, wg_size = resolve_transform_kind(queue, transform)
+    evt = _launch_with_wg_fallback(
+        dmk_permute_channels_schedule,
+        queue,
+        transform_kind,
+        (wg_size,),
+        (1,),
+        wait_for=events,
+        checking_once=("perm",),
+        src=src_arr,
+        perm=perm_arr,
+        out=out_arr,
+    )
+    attach_event(out_arr, evt)
+    return out_arr, evt
+
+
 # }}}
 
 
 __all__ = [
     "box_dmk_apply_laplacian_tail",
+    "box_dmk_apply_laplacian_tail_batch",
     "box_dmk_csr_sog",
     "box_dmk_csr_sog_axis_first_kernel",
     "box_dmk_csr_sog_axis_mid_kernel",
     "box_dmk_csr_sog_axis_schedule",
+    "box_dmk_csr_sog_batch",
     "box_dmk_csr_sog_reduce_kernel",
     "box_dmk_csr_sog_reduce_schedule",
     "box_dmk_directional_sog",
+    "box_dmk_directional_sog_batch",
+    "box_dmk_laplacian_2d_batch_self_kernel",
+    "box_dmk_laplacian_2d_batch_step_kernel",
     "box_dmk_laplacian_2d_self_kernel",
     "box_dmk_laplacian_2d_step_kernel",
+    "box_dmk_laplacian_3d_batch_self_kernel",
+    "box_dmk_laplacian_3d_batch_step_kernel",
     "box_dmk_laplacian_3d_self_kernel",
     "box_dmk_laplacian_3d_step_kernel",
+    "box_dmk_laplacian_batch_schedule",
     "box_dmk_laplacian_schedule",
+    "box_dmk_scaled_add_batch_kernel",
+    "box_dmk_scaled_add_batch_schedule",
     "box_dmk_scaled_add_kernel",
     "box_dmk_scaled_add_schedule",
     "box_dmk_sog_reduce_kernel",
@@ -2365,6 +3457,7 @@ __all__ = [
     "box_dmk_sog_self",
     "box_dmk_sog_self_2d_fused_kernel",
     "box_dmk_sog_self_3d_fused_kernel",
+    "box_dmk_sog_self_batch",
     "box_dmk_sog_self_fused_schedule",
     "box_dmk_sog_self_reduce_kernel",
     "box_dmk_sog_self_reduce_schedule",
@@ -2381,6 +3474,9 @@ __all__ = [
     "dmk_fill_uniform_leaf_gather",
     "dmk_fill_uniform_leaf_gather_kernel",
     "dmk_fill_uniform_leaf_gather_schedule",
+    "dmk_permute_channels",
+    "dmk_permute_channels_kernel",
+    "dmk_permute_channels_schedule",
     "dmk_verify_uniform_leaf_axis",
     "dmk_verify_uniform_leaf_axis_kernel",
     "dmk_verify_uniform_leaf_axis_schedule",
@@ -2390,13 +3486,20 @@ __all__ = [
     "pw_axis_shift_schedule",
     "pw_axis_shift_slice_kernel",
     "pw_axis_shift_slice_schedule",
+    "pw_axis_shift_symbol_batch_kernel",
+    "pw_axis_shift_symbol_batch_schedule",
     "pw_axis_shift_symbol_kernel",
     "pw_axis_shift_symbol_schedule",
     "pw_colleague_translate",
+    "pw_colleague_translate_2d_batch_kernel",
     "pw_colleague_translate_2d_kernel",
+    "pw_colleague_translate_3d_batch_kernel",
     "pw_colleague_translate_3d_kernel",
+    "pw_colleague_translate_batch",
+    "pw_colleague_translate_batch_schedule",
     "pw_colleague_translate_schedule",
     "pw_directional_colleague_translate",
+    "pw_directional_colleague_translate_batch",
     "resolve_transform_kind",
     "scale_sog_mats_kernel",
     "scale_sog_mats_schedule",
