@@ -22,6 +22,7 @@ from volumential._runtime.out_of_core import (
     TrackedDeviceAllocator,
     VRAMBudgetExceeded,
     _build_chunk_list1_contexts,
+    clear_stream_cache,
     plan_subtree_stream,
     stream_list1_out_of_core,
 )
@@ -697,7 +698,11 @@ def test_live_opencl_three_queue_ring_streaming(
 
 def test_opencl_driver_creates_three_distinct_queues() -> None:
     """``OutOfCoreSubtreeDriver`` allocates distinct H2D, compute, D2H queues."""
-    found = _find_opencl_device("Portable") or _find_opencl_device("Intel")
+    found = (
+        _find_opencl_device("NVIDIA")
+        or _find_opencl_device("Portable")
+        or _find_opencl_device("Intel")
+    )
     if found is None:
         pytest.skip("No OpenCL device available")
     ctx, _ = found
@@ -850,6 +855,325 @@ def test_scale_projection_2b_dofs_141gib_and_32gib() -> None:
     assert rep_32_all.n_chunks >= 4
     assert rep_32_all.peak_vram_bytes <= cfg_32.max_vram_bytes
     assert rep_32_all.halo_overhead_ratio < 0.35
+
+
+# }}}
+
+
+# {{{ Wave-9f streaming roofline optimizations: cache, L2 sizing, pinned, zero-fill
+
+
+def test_stream_list1_cached_plan_driver_reuse_and_mutated_density_parity() -> None:
+    """Cached plan/driver reuse gives exact parity on identical & mutated inputs."""
+    import gc
+    import weakref
+
+    clear_stream_cache()
+    geom = build_uniform_tree_geometry(3, n_levels=4)
+    dofs_per_box = 16
+    rng = np.random.default_rng(20261222)
+    src1 = np.ascontiguousarray(
+        rng.standard_normal((geom.n_leaves, dofs_per_box)), dtype=np.float64
+    )
+    src2 = np.ascontiguousarray(
+        rng.standard_normal((geom.n_leaves, dofs_per_box)) * 3.1 - 0.9,
+        dtype=np.float64,
+    )
+    ref1 = _reference_list1_eval(geom, src1)
+    ref2 = _reference_list1_eval(geom, src2)
+
+    full_bytes = 2 * geom.n_leaves * dofs_per_box * 8
+    cfg = SubtreeStreamConfig(
+        max_vram_bytes=int(0.35 * full_bytes),
+        n_ring_slots=3,
+        precision_bytes=8,
+    )
+
+    # 1. Repeated calls on same geom/config automatically reuse plan & driver.
+    out1, plan1, stats1 = stream_list1_out_of_core(
+        geom, src1, _pairwise_list1_fn, config=cfg
+    )
+    out2, plan2, stats2 = stream_list1_out_of_core(
+        geom, src2, _pairwise_list1_fn, config=cfg
+    )
+    assert plan2 is plan1
+    assert stats1.zero_outputs_used is False
+    assert stats2.zero_outputs_used is False
+    assert float(np.linalg.norm(out1 - ref1) / np.linalg.norm(ref1)) < 1e-14
+    assert float(np.linalg.norm(out2 - ref2) / np.linalg.norm(ref2)) < 1e-14
+
+    # 2. In-place mutation of the exact same input array produces zero stale data.
+    src_mut = src1.copy()
+    out_m1, plan_m1, _ = stream_list1_out_of_core(
+        geom, src_mut, _pairwise_list1_fn, config=cfg
+    )
+    assert plan_m1 is plan1
+    assert np.allclose(out_m1, ref1, rtol=1e-14, atol=1e-14)
+    src_mut[:] = src2
+    out_m2, plan_m2, _ = stream_list1_out_of_core(
+        geom, src_mut, _pairwise_list1_fn, config=cfg
+    )
+    assert plan_m2 is plan1
+    assert float(np.linalg.norm(out_m2 - ref2) / np.linalg.norm(ref2)) < 1e-14
+
+    # 3. Explicit plan= and driver= reuse & mismatch validation.
+    with OutOfCoreSubtreeDriver(plan1) as explicit_drv:
+        out_exp, plan_exp, _ = stream_list1_out_of_core(
+            geom, src2, _pairwise_list1_fn, config=cfg, driver=explicit_drv
+        )
+        assert plan_exp is plan1
+        assert np.allclose(out_exp, ref2, rtol=1e-14, atol=1e-14)
+        other_plan = plan_subtree_stream(
+            geom, config=cfg, dofs_per_box=dofs_per_box, target_chunks=8
+        )
+        with pytest.raises(ValueError, match=r"does not match driver\.plan"):
+            stream_list1_out_of_core(
+                geom,
+                src2,
+                _pairwise_list1_fn,
+                config=cfg,
+                plan=other_plan,
+                driver=explicit_drv,
+            )
+
+    # 4. Weakref eviction prevents ABA collisions after geometry GC.
+    geom_tmp = build_uniform_tree_geometry(2, n_levels=4)
+    g_ref = weakref.ref(geom_tmp)
+    src_tmp = rng.standard_normal((geom_tmp.n_leaves, 8)).astype(np.float64)
+    cfg_tmp = SubtreeStreamConfig(
+        max_vram_bytes=int(0.45 * 2 * geom_tmp.n_leaves * 8 * 8),
+        n_ring_slots=3,
+        precision_bytes=8,
+    )
+    out_tmp, plan_tmp, _ = stream_list1_out_of_core(
+        geom_tmp, src_tmp, _pairwise_list1_fn, config=cfg_tmp
+    )
+    assert np.allclose(
+        out_tmp, _reference_list1_eval(geom_tmp, src_tmp), rtol=1e-14, atol=1e-14
+    )
+    del geom_tmp, plan_tmp, out_tmp
+    gc.collect()
+    assert g_ref() is None
+    clear_stream_cache()
+
+
+def test_l2_friendly_chunk_sizing_discrete_gpu_vs_cpu_and_cap_enforcement() -> None:
+    """Discrete GPUs pick L2-friendly 16-32 chunks; CPUs avoid over-fragmenting."""
+
+    class _MockDevice:
+        def __init__(
+            self,
+            *,
+            dev_type: int,
+            unified: bool,
+            l2_bytes: int = 1536 * 1024,
+        ) -> None:
+            self.type = dev_type
+            self.host_unified_memory = unified
+            self.global_mem_cache_size = l2_bytes
+            self.global_mem_size = 11 * 1024**3
+
+    class _MockQueue:
+        def __init__(self, device: _MockDevice) -> None:
+            self.device = device
+
+    gpu_q = _MockQueue(
+        _MockDevice(dev_type=int(cl.device_type.GPU), unified=False)
+    )
+    cpu_q = _MockQueue(
+        _MockDevice(dev_type=int(cl.device_type.CPU), unified=True)
+    )
+
+    # 1. Synthetic 256 MiB 3D L6 q=8 problem at 128 MiB cap:
+    # discrete GPU picks 32 chunks (~32 MiB peak <= 128 MiB cap), while CPU
+    # keeps 8 large chunks to minimize host-copy / halo overhead.
+    geom_256 = SyntheticTreeGeometry(dim=3, n_leaves=32768)
+    cfg_128 = SubtreeStreamConfig(
+        max_vram_bytes=128 * 1024 * 1024, n_ring_slots=3, precision_bytes=8
+    )
+    plan_gpu = plan_subtree_stream(
+        geom_256, config=cfg_128, dofs_per_box=512, queue=gpu_q
+    )
+    plan_cpu = plan_subtree_stream(
+        geom_256, config=cfg_128, dofs_per_box=512, queue=cpu_q
+    )
+    assert 16 <= plan_gpu.n_chunks <= 32
+    assert plan_gpu.n_chunks > plan_cpu.n_chunks
+    assert plan_cpu.n_chunks == 8
+    assert plan_gpu.memory_report.peak_vram_bytes <= cfg_128.max_vram_bytes
+    assert plan_cpu.memory_report.peak_vram_bytes <= cfg_128.max_vram_bytes
+
+    # 2. Explicit target_chunks override is respected while enforcing VRAM cap.
+    plan_override = plan_subtree_stream(
+        geom_256,
+        config=cfg_128,
+        dofs_per_box=512,
+        queue=gpu_q,
+        target_chunks=8,
+    )
+    assert plan_override.n_chunks == 8
+    assert plan_override.memory_report.peak_vram_bytes <= cfg_128.max_vram_bytes
+
+    # 3. Concrete 3D L5 tree (16 MiB working set, 8 MiB cap): GPU targets >= 16
+    # chunks while CPU stays at <= 8 chunks, both strictly under cap.
+    geom_l5 = build_uniform_tree_geometry(3, n_levels=5)  # 4096 leaves
+    dofs_l5 = 256  # 16 MiB full problem
+    cfg_l5 = SubtreeStreamConfig(
+        max_vram_bytes=8 * 1024 * 1024, n_ring_slots=3, precision_bytes=8
+    )
+    p_l5_gpu = plan_subtree_stream(
+        geom_l5, config=cfg_l5, dofs_per_box=dofs_l5, queue=gpu_q
+    )
+    p_l5_cpu = plan_subtree_stream(
+        geom_l5, config=cfg_l5, dofs_per_box=dofs_l5, queue=cpu_q
+    )
+    assert 16 <= p_l5_gpu.n_chunks <= 32
+    assert p_l5_gpu.n_chunks > p_l5_cpu.n_chunks
+    assert p_l5_gpu.memory_report.peak_vram_bytes <= cfg_l5.max_vram_bytes
+    assert p_l5_cpu.memory_report.peak_vram_bytes <= cfg_l5.max_vram_bytes
+
+    # 4. Tiny tree (< 8 MiB working set): discrete GPU does NOT over-fragment.
+    geom_tiny = build_uniform_tree_geometry(3, n_levels=4)  # 512 leaves (~128 KiB)
+    cfg_tiny = SubtreeStreamConfig(
+        max_vram_bytes=int(0.5 * 2 * 512 * 16 * 8), n_ring_slots=3, precision_bytes=8
+    )
+    p_tiny_gpu = plan_subtree_stream(
+        geom_tiny, config=cfg_tiny, dofs_per_box=16, queue=gpu_q
+    )
+    p_tiny_cpu = plan_subtree_stream(
+        geom_tiny, config=cfg_tiny, dofs_per_box=16, queue=cpu_q
+    )
+    assert p_tiny_gpu.n_chunks == p_tiny_cpu.n_chunks
+    assert p_tiny_gpu.memory_report.peak_vram_bytes <= cfg_tiny.max_vram_bytes
+
+
+def test_pinned_staging_lifecycle_and_zero_outputs_safety() -> None:
+    """Pinned staging cleans up cleanly; overwrite & accumulate paths stay exact."""
+    found = (
+        _find_opencl_device("NVIDIA")
+        or _find_opencl_device("Portable")
+        or _find_opencl_device("Intel")
+    )
+    if found is None:
+        pytest.skip("No OpenCL device available")
+    ctx, supports_fp64 = found
+    dt = np.dtype(np.float64 if supports_fp64 else np.float32)
+    tol = 1e-13 if dt == np.dtype(np.float64) else 1e-5
+
+    q_comp = cl.CommandQueue(
+        ctx, properties=cl.command_queue_properties.PROFILING_ENABLE
+    )
+    geom = build_uniform_tree_geometry(3, n_levels=4)
+    dofs_per_box = 16
+    rng = np.random.default_rng(7771)
+    src1 = rng.standard_normal((geom.n_leaves, dofs_per_box)).astype(dt)
+    src2 = (rng.standard_normal((geom.n_leaves, dofs_per_box)) * 1.7 + 0.3).astype(
+        dt
+    )
+    ref1 = _reference_list1_eval(geom, src1)
+    ref2 = _reference_list1_eval(geom, src2)
+
+    full_bytes = 2 * geom.n_leaves * dofs_per_box * dt.itemsize
+    cfg = SubtreeStreamConfig(
+        max_vram_bytes=int(0.25 * full_bytes),
+        n_ring_slots=3,
+        precision_bytes=dt.itemsize,
+    )
+    plan = plan_subtree_stream(geom, config=cfg, dofs_per_box=dofs_per_box)
+    ctxs = _build_chunk_list1_contexts(plan)
+    eval_cl, _ = _make_opencl_list1_evaluator(ctx, dt)
+
+    def _overwrite_chunk(
+        ch: SubtreeChunkSpec,
+        s_dev: Any,
+        h_dev: Any,
+        o_dev: Any,
+        q: Any,
+        wf: Any,
+    ) -> Any:
+        return eval_cl(ctxs[ch.chunk_index], s_dev, h_dev, o_dev, q, wf)
+
+    _overwrite_chunk.overwrites_output = True  # type: ignore[attr-defined]
+
+    # 1. Test pinned_staging=True/False with overwrite kernel (zero_outputs=False)
+    # even when out_values is pre-filled with NaN/garbage and across repeated runs.
+    for pinned_flag in (True, False):
+        with OutOfCoreSubtreeDriver(
+            plan,
+            queue=q_comp,
+            profile=True,
+            pinned_staging=pinned_flag,
+        ) as drv:
+            assert drv.pinned_staging is pinned_flag
+            out_pre = np.full_like(src1, np.nan)
+            out1, st1 = drv.execute(src1, _overwrite_chunk, out_values=out_pre)
+            assert out1 is out_pre
+            assert st1.zero_outputs_used is False
+            assert st1.peak_allocated_device_bytes <= cfg.max_vram_bytes
+            assert float(np.linalg.norm(out1 - ref1) / np.linalg.norm(ref1)) < tol
+
+            # Second run with mutated input reuses the exact ring & pinned slots.
+            out2, st2 = drv.execute(src2, _overwrite_chunk)
+            assert st2.zero_outputs_used is False
+            assert float(np.linalg.norm(out2 - ref2) / np.linalg.norm(ref2)) < tol
+
+        # Verify clean unmap & idempotent close (zero leaked pinned refs).
+        assert drv.is_closed is True
+        assert len(drv._pinned_cleanup_refs) == 0
+        drv.close()
+
+    # 2. Test accumulative OpenCL kernel (out_buf[i] += src_buf[i]) with default
+    # zero_outputs=None (must safely zero-fill!) across repeated runs & ring reuse.
+    ctype = "double" if dt == np.dtype(np.float64) else "float"
+    pragma = (
+        "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
+        if ctype == "double"
+        else ""
+    )
+    acc_prg = cl.Program(
+        ctx,
+        f"""
+        {pragma}
+        __kernel void add_src(
+            __global const {ctype} *s, __global {ctype} *o, int n
+        ) {{
+            int i = get_global_id(0);
+            if (i < n) o[i] += s[i];
+        }}
+        """,
+    ).build()
+    acc_knl = cl.Kernel(acc_prg, "add_src")
+
+    def _accum_chunk(
+        _ch: SubtreeChunkSpec,
+        s_dev: Any,
+        _h_dev: Any,
+        o_dev: Any,
+        q: Any,
+        wf: Any,
+    ) -> Any:
+        n = int(o_dev.size)
+        return acc_knl(
+            q,
+            (n,),
+            None,
+            s_dev.data,
+            o_dev.data,
+            np.int32(n),
+            wait_for=list(wf) if wf else None,
+        )
+
+    with OutOfCoreSubtreeDriver(plan, queue=q_comp, pinned_staging=False) as drv_acc:
+        # Pre-filled non-zero output must be zeroed before accumulative kernel runs!
+        out_dirty = np.full_like(src1, 123.45)
+        res_a1, st_a1 = drv_acc.execute(src1, _accum_chunk, out_values=out_dirty)
+        assert st_a1.zero_outputs_used is True
+        assert np.allclose(res_a1, src1, rtol=tol, atol=tol)
+
+        # Second call reuses the exact ring slots; must NOT add src1 + src2!
+        res_a2, st_a2 = drv_acc.execute(src2, _accum_chunk)
+        assert st_a2.zero_outputs_used is True
+        assert np.allclose(res_a2, src2, rtol=tol, atol=tol)
 
 
 # }}}

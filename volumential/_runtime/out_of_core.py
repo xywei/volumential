@@ -22,9 +22,13 @@ from __future__ import annotations
 import inspect
 import math
 import tempfile
+import threading
 import time
 import uuid
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -48,6 +52,133 @@ _PRECISION_TO_DTYPE: dict[int, np.dtype[Any]] = {
     4: np.dtype(np.float32),
     8: np.dtype(np.float64),
 }
+
+# Discrete-GPU L2-friendly and pipeline-deep auto-chunking bounds.
+_DISCRETE_GPU_MIN_WORKING_SET_BYTES = 8 * 1024 * 1024
+_DISCRETE_GPU_MIN_CHUNK_BYTES = 512 * 1024
+_DISCRETE_GPU_MIN_CHUNK_BOXES = 64
+_DISCRETE_GPU_MIN_TARGET_CHUNKS = 16
+_DISCRETE_GPU_MAX_TARGET_CHUNKS = 32
+_DISCRETE_GPU_DEFAULT_L2_BYTES = 2 * 1024 * 1024
+
+
+def _resolve_opencl_device(queue_or_ctx: Any | None) -> Any | None:
+    """Return the OpenCL ``Device`` for a command queue, context, or device."""
+    if queue_or_ctx is None:
+        return None
+    dev = getattr(queue_or_ctx, "device", None)
+    if dev is not None:
+        return dev
+    devs = getattr(queue_or_ctx, "devices", None)
+    if devs:
+        return devs[0]
+    if hasattr(queue_or_ctx, "type") and hasattr(queue_or_ctx, "global_mem_size"):
+        return queue_or_ctx
+    return None
+
+
+def _is_discrete_gpu_device(device: Any | None) -> bool:
+    """Return ``True`` when *device* is an OpenCL discrete (non-unified) GPU."""
+    if device is None:
+        return False
+    try:
+        import pyopencl as cl
+
+        dev_type = int(getattr(device, "type", 0))
+        is_gpu = bool(dev_type & int(cl.device_type.GPU))
+        if not is_gpu:
+            return False
+        return not bool(getattr(device, "host_unified_memory", False))
+    except Exception:
+        return False
+
+
+def _is_cpu_opencl_device(device: Any | None) -> bool:
+    """Return ``True`` when *device* is an OpenCL CPU device (shared DRAM)."""
+    if device is None:
+        return False
+    try:
+        import pyopencl as cl
+
+        dev_type = int(getattr(device, "type", 0))
+        return bool(dev_type & int(cl.device_type.CPU)) and not bool(
+            dev_type & int(cl.device_type.GPU)
+        )
+    except Exception:
+        return False
+
+
+def _device_l2_cache_bytes(device: Any | None) -> int:
+    """Return device global L2 cache size in bytes (with a safe fallback)."""
+    if device is None:
+        return _DISCRETE_GPU_DEFAULT_L2_BYTES
+    try:
+        val = int(getattr(device, "global_mem_cache_size", 0) or 0)
+        if val > 0:
+            return val
+    except Exception:
+        pass
+    return _DISCRETE_GPU_DEFAULT_L2_BYTES
+
+
+def _choose_initial_chunk_boxes(
+    *,
+    n_leaves: int,
+    max_boxes_upper: int,
+    min_boxes_per_chunk: int,
+    chunk_bpb: int,
+    full_problem_bytes: int,
+    n_ring_slots: int,
+    target_chunks: int | None,
+    queue: Any | None,
+) -> int:
+    """Select initial chunk size in leaf boxes before exact VRAM cap check.
+
+    When *target_chunks* is explicitly supplied, targets approximately
+    *target_chunks* chunks while strictly respecting ``max_boxes_upper`` and
+    ``min_boxes_per_chunk``.
+
+    Otherwise, on discrete GPUs with multi-slot streaming active and a
+    working set above the minimum threshold, chooses an L2-friendly,
+    pipeline-deep Morton subtree size (typically 16--32 chunks) to maximize
+    L2 cache reuse and 3-queue ``H2D || Compute || D2H`` overlap while never
+    over-fragmenting tiny trees or shared-DRAM CPU runs.
+    """
+    if target_chunks is not None:
+        _require_int(target_chunks, "target_chunks", 1)
+        desired = max(min_boxes_per_chunk, math.ceil(n_leaves / target_chunks))
+        return min(max_boxes_upper, desired)
+
+    device = _resolve_opencl_device(queue)
+    if (
+        not _is_discrete_gpu_device(device)
+        or n_ring_slots < 2
+        or max_boxes_upper >= n_leaves
+        or full_problem_bytes < _DISCRETE_GPU_MIN_WORKING_SET_BYTES
+    ):
+        return max_boxes_upper
+
+    l2_bytes = _device_l2_cache_bytes(device)
+    target_chunk_bytes = min(8 * 1024 * 1024, max(2 * 1024 * 1024, 4 * l2_bytes))
+    raw_chunks = math.ceil(full_problem_bytes / float(target_chunk_bytes))
+    desired_chunks = max(
+        _DISCRETE_GPU_MIN_TARGET_CHUNKS,
+        min(_DISCRETE_GPU_MAX_TARGET_CHUNKS, raw_chunks),
+    )
+    min_boxes_floor = max(
+        min_boxes_per_chunk,
+        _DISCRETE_GPU_MIN_CHUNK_BOXES,
+        math.ceil(_DISCRETE_GPU_MIN_CHUNK_BYTES / float(max(1, chunk_bpb))),
+    )
+    raw_boxes = max(min_boxes_floor, math.ceil(n_leaves / float(desired_chunks)))
+    if raw_boxes > min_boxes_floor and raw_boxes > 1:
+        pow2 = 1 << (raw_boxes.bit_length() - 1)
+        if (
+            pow2 >= min_boxes_floor
+            and math.ceil(n_leaves / float(pow2)) <= _DISCRETE_GPU_MAX_TARGET_CHUNKS
+        ):
+            raw_boxes = pow2
+    return min(max_boxes_upper, raw_boxes)
 
 
 def _require_int(val: Any, name: str, min_val: int = 1) -> int:
@@ -214,6 +345,9 @@ class SubtreeChunkPlan:
     n_input_fields: int = 1
     n_output_fields: int = 1
     is_synthetic: bool = False
+    _runtime_cache: dict[str, Any] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @property
     def n_chunks(self) -> int:
@@ -400,6 +534,8 @@ def _plan_synthetic_stream(
     n_input_fields: int,
     n_output_fields: int,
     halo_scope: HaloScope,
+    target_chunks: int | None = None,
+    queue: Any | None = None,
 ) -> SubtreeChunkPlan:
     """Analytically plan Morton chunks for a ``SyntheticTreeGeometry``."""
     n_leaves = geom.n_leaves
@@ -413,14 +549,27 @@ def _plan_synthetic_stream(
             n_output_fields,
         )
     )
-    if config.n_ring_slots * full_problem_bytes <= usable_vram:
+    if (
+        target_chunks is None
+        and config.n_ring_slots * full_problem_bytes <= usable_vram
+    ):
         chosen_boxes = n_leaves
     else:
-        pow2_cand = 1 << (max_boxes_upper.bit_length() - 1)
+        init_upper = _choose_initial_chunk_boxes(
+            n_leaves=n_leaves,
+            max_boxes_upper=max_boxes_upper,
+            min_boxes_per_chunk=config.min_boxes_per_chunk,
+            chunk_bpb=chunk_bpb,
+            full_problem_bytes=full_problem_bytes,
+            n_ring_slots=config.n_ring_slots,
+            target_chunks=target_chunks,
+            queue=queue,
+        )
+        pow2_cand = 1 << (init_upper.bit_length() - 1)
         cand = (
             pow2_cand
-            if pow2_cand >= config.min_boxes_per_chunk
-            else max_boxes_upper
+            if target_chunks is None and pow2_cand >= config.min_boxes_per_chunk
+            else init_upper
         )
         chosen_boxes = -1
         while cand >= config.min_boxes_per_chunk:
@@ -508,6 +657,7 @@ def plan_subtree_stream(
     halo_scope: HaloScope = "list1",
     traversal_plan: TraversalPlan | None = None,
     queue: Any | None = None,
+    target_chunks: int | None = None,
 ) -> SubtreeChunkPlan:
     """Partition leaf boxes in Morton order into VRAM-bounded streaming chunks.
 
@@ -522,9 +672,17 @@ def plan_subtree_stream(
     ``extract_subtree_halos(geom, box_ranges, ...)`` for concrete
     ``NativeTreeGeometry`` inputs (or closed-form Morton brick halo bounds
     for ``SyntheticTreeGeometry``).
+
+    When ``target_chunks`` is omitted and ``queue`` targets a discrete GPU,
+    selects an L2-friendly, pipeline-deep chunk count (typically ``16-32``
+    chunks for multi-MiB working sets) while strictly preserving
+    ``peak_vram_bytes <= config.max_vram_bytes``. On CPU / shared-DRAM
+    devices, keeps larger chunks to minimize host-copy and halo overhead.
     """
     _require_int(dofs_per_box, "dofs_per_box", 1)
     _require_int(operator_bytes, "operator_bytes", 0)
+    if target_chunks is not None:
+        _require_int(target_chunks, "target_chunks", 1)
     if n_input_fields < 1 or n_output_fields < 1:
         raise ValueError(
             "n_input_fields and n_output_fields must be >= 1, got "
@@ -541,6 +699,7 @@ def plan_subtree_stream(
             geom, config=config, dofs_per_box=dofs_per_box,
             operator_bytes=operator_bytes, n_input_fields=n_input_fields,
             n_output_fields=n_output_fields, halo_scope=halo_scope,
+            target_chunks=target_chunks, queue=queue,
         )
 
     active_plan = (
@@ -606,7 +765,16 @@ def plan_subtree_stream(
         )
         return leaf_ranges, box_ranges, max_c, max_h, req_bytes
 
-    cand = max_boxes_upper
+    cand = _choose_initial_chunk_boxes(
+        n_leaves=n_leaves,
+        max_boxes_upper=max_boxes_upper,
+        min_boxes_per_chunk=config.min_boxes_per_chunk,
+        chunk_bpb=chunk_bpb,
+        full_problem_bytes=full_problem_bytes,
+        n_ring_slots=config.n_ring_slots,
+        target_chunks=target_chunks,
+        queue=queue,
+    )
     chosen_meta = None
     while cand >= config.min_boxes_per_chunk:
         attempt = _exact_req_bytes(cand)
@@ -788,7 +956,17 @@ class RingSlot:
     compute_event: Any = None
     d2h_event: Any = None
     in_flight_host_refs: list[Any] = field(default_factory=list)
+    in_flight_d2h_refs: list[Any] = field(default_factory=list)
     pending_commit: tuple[np.ndarray, np.ndarray | slice] | None = None
+    pinned_src_buf: Any = None
+    pinned_src_mapped: np.ndarray | None = None
+    pinned_halo_buf: Any = None
+    pinned_halo_mapped: np.ndarray | None = None
+    pinned_out_buf: Any = None
+    pinned_out_mapped: np.ndarray | None = None
+    host_src_stage: np.ndarray | None = None
+    host_halo_stage: np.ndarray | None = None
+    host_out_stage: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -811,6 +989,8 @@ class StreamRunStats:
     used_loopty_ooc: bool
     device_profiling_used: bool
     memmap_used: bool
+    pinned_staging_used: bool = False
+    zero_outputs_used: bool = True
 
 
 def _compute_runtime_overlap(
@@ -944,6 +1124,46 @@ def _commit_to_output(
         out_arr[selector] = arr
 
 
+def _fill_staging_view(
+    arr: np.ndarray,
+    selector: np.ndarray | slice,
+    dst_view: np.ndarray,
+) -> None:
+    """Copy ``arr[selector]`` directly into pre-allocated *dst_view*."""
+    if dst_view.size == 0:
+        return
+    if isinstance(selector, slice):
+        np.copyto(dst_view, arr[selector])
+    else:
+        np.take(arr, selector, axis=0, out=dst_view)
+
+
+def _unmap_pinned_array(mapped: np.ndarray | None, queue: Any | None) -> None:
+    """Safely release a PyOpenCL mapped host buffer view."""
+    if mapped is None:
+        return
+    base = getattr(mapped, "base", None)
+    release_fn = getattr(base, "release", None)
+    if callable(release_fn):
+        try:
+            if queue is not None:
+                release_fn(queue=queue)
+            else:
+                release_fn()
+        except Exception:
+            with suppress(Exception):
+                release_fn()
+
+
+def _release_pinned_cleanup_list(
+    pinned_refs: list[tuple[Any, np.ndarray]],
+) -> None:
+    """Unmap and clear a list of ``(queue, mapped_array)`` pinned views."""
+    while pinned_refs:
+        q, mapped = pinned_refs.pop()
+        _unmap_pinned_array(mapped, q)
+
+
 def _make_run_stats(
     *,
     n_chunks: int,
@@ -960,6 +1180,8 @@ def _make_run_stats(
     used_loopty_ooc: bool,
     device_profiling_used: bool,
     memmap_used: bool,
+    pinned_staging_used: bool = False,
+    zero_outputs_used: bool = True,
     achieved_effective_gbs: float | None = None,
     overlap_efficiency: float | None = None,
 ) -> StreamRunStats:
@@ -991,6 +1213,8 @@ def _make_run_stats(
         used_loopty_ooc=used_loopty_ooc,
         device_profiling_used=device_profiling_used,
         memmap_used=memmap_used,
+        pinned_staging_used=pinned_staging_used,
+        zero_outputs_used=zero_outputs_used,
     )
 
 
@@ -998,7 +1222,11 @@ def _allocate_ring_slots(
     plan: SubtreeChunkPlan,
     *,
     context: Any | None = None,
-) -> tuple[TrackedDeviceAllocator, list[RingSlot], int]:
+    h2d_queue: Any | None = None,
+    d2h_queue: Any | None = None,
+    pinned_staging: bool = False,
+    pinned_cleanup_refs: list[tuple[Any, np.ndarray]] | None = None,
+) -> tuple[TrackedDeviceAllocator, list[RingSlot], int, bool]:
     """Allocate host or OpenCL ring slots under ``TrackedDeviceAllocator``."""
     config = plan.config
     bpb = plan.dofs_per_box * config.precision_bytes
@@ -1030,7 +1258,94 @@ def _allocate_ring_slots(
         )
         for s in range(plan.active_ring_slots)
     ]
-    return allocator, slots, bpb
+
+    pinned_active = False
+    if (
+        context is not None
+        and pinned_staging
+        and h2d_queue is not None
+        and d2h_queue is not None
+    ):
+        import pyopencl as cl
+
+        mf = cl.mem_flags
+        mp = cl.map_flags
+        local_refs: list[tuple[Any, np.ndarray]] = []
+        try:
+            for slot in slots:
+                if max_src > 0:
+                    ps_buf = cl.Buffer(
+                        context, mf.READ_ONLY | mf.ALLOC_HOST_PTR, size=max_src
+                    )
+                    ps_map, _ = cl.enqueue_map_buffer(
+                        h2d_queue,
+                        ps_buf,
+                        mp.WRITE,
+                        0,
+                        (max_src,),
+                        np.dtype(np.uint8),
+                        is_blocking=True,
+                    )
+                    slot.pinned_src_buf = ps_buf
+                    slot.pinned_src_mapped = ps_map
+                    local_refs.append((h2d_queue, ps_map))
+
+                    po_buf = cl.Buffer(
+                        context, mf.WRITE_ONLY | mf.ALLOC_HOST_PTR, size=max_src
+                    )
+                    po_map, _ = cl.enqueue_map_buffer(
+                        d2h_queue,
+                        po_buf,
+                        mp.READ,
+                        0,
+                        (max_src,),
+                        np.dtype(np.uint8),
+                        is_blocking=True,
+                    )
+                    slot.pinned_out_buf = po_buf
+                    slot.pinned_out_mapped = po_map
+                    local_refs.append((d2h_queue, po_map))
+
+                if max_halo > 0:
+                    ph_buf = cl.Buffer(
+                        context, mf.READ_ONLY | mf.ALLOC_HOST_PTR, size=max_halo
+                    )
+                    ph_map, _ = cl.enqueue_map_buffer(
+                        h2d_queue,
+                        ph_buf,
+                        mp.WRITE,
+                        0,
+                        (max_halo,),
+                        np.dtype(np.uint8),
+                        is_blocking=True,
+                    )
+                    slot.pinned_halo_buf = ph_buf
+                    slot.pinned_halo_mapped = ph_map
+                    local_refs.append((h2d_queue, ph_map))
+
+            pinned_active = True
+            if pinned_cleanup_refs is not None:
+                pinned_cleanup_refs.extend(local_refs)
+        except Exception:
+            _release_pinned_cleanup_list(local_refs)
+            for slot in slots:
+                slot.pinned_src_buf = None
+                slot.pinned_src_mapped = None
+                slot.pinned_halo_buf = None
+                slot.pinned_halo_mapped = None
+                slot.pinned_out_buf = None
+                slot.pinned_out_mapped = None
+            pinned_active = False
+
+    if context is not None and not pinned_active:
+        for slot in slots:
+            if max_src > 0:
+                slot.host_src_stage = np.empty(max_src, dtype=np.uint8)
+                slot.host_out_stage = np.empty(max_src, dtype=np.uint8)
+            if max_halo > 0:
+                slot.host_halo_stage = np.empty(max_halo, dtype=np.uint8)
+
+    return allocator, slots, bpb, pinned_active
 
 
 class _LooptyRunnerAdapter:
@@ -1100,7 +1415,8 @@ class OutOfCoreSubtreeDriver:
         h2d_queue: Any | None = None,
         d2h_queue: Any | None = None,
         profile: bool = False,
-        prefer_loopty_ooc: bool = True,
+        prefer_loopty_ooc: bool = False,
+        pinned_staging: bool | None = None,
     ) -> None:
         if plan.is_synthetic:
             raise ValueError(
@@ -1110,17 +1426,42 @@ class OutOfCoreSubtreeDriver:
         self.plan = plan
         self.profile = bool(profile)
         self.prefer_loopty_ooc = bool(prefer_loopty_ooc)
-        self._compute_queue = self._h2d_queue = self._d2h_queue = None
-        self._context = self._device = None
+        self._compute_queue: Any = None
+        self._h2d_queue: Any = None
+        self._d2h_queue: Any = None
+        self._context: Any = None
+        self._device: Any = None
         self._last_stats: StreamRunStats | None = None
         self._allocator = TrackedDeviceAllocator(
             plan.config.max_vram_bytes, operator_bytes=plan.operator_bytes
         )
+        self._selector_cache: dict[
+            int,
+            tuple[
+                np.ndarray | None,
+                list[np.ndarray | slice],
+                list[np.ndarray | slice],
+            ],
+        ] = {}
+        self._cl_slots: list[RingSlot] | None = None
+        self._cl_allocator: TrackedDeviceAllocator | None = None
+        self._cl_bpb: int = 0
+        self._cpu_slots: list[RingSlot] | None = None
+        self._cpu_allocator: TrackedDeviceAllocator | None = None
+        self._cpu_bpb: int = 0
+        self._loopty_partition: Any = None
+        self._loopty_stream: Any = None
+        self._loopty_adapter: _LooptyRunnerAdapter | None = None
+        self._pinned_cleanup_refs: list[tuple[Any, np.ndarray]] = []
+        self._finalizer = weakref.finalize(
+            self, _release_pinned_cleanup_list, self._pinned_cleanup_refs
+        )
+        self._closed = False
 
         if queue is not None:
             import pyopencl as cl
 
-            props = (
+            props: Any = (
                 cl.command_queue_properties.PROFILING_ENABLE if self.profile else 0
             )
             if hasattr(queue, "context") and hasattr(queue, "device"):
@@ -1150,6 +1491,18 @@ class OutOfCoreSubtreeDriver:
 
             self._h2d_queue = _make_aux(h2d_queue, "h2d_queue")
             self._d2h_queue = _make_aux(d2h_queue, "d2h_queue")
+
+        self._is_discrete_gpu = _is_discrete_gpu_device(self._device)
+        self._is_cpu_opencl = _is_cpu_opencl_device(self._device)
+        if pinned_staging is None:
+            self._use_pinned_staging = bool(
+                self._compute_queue is not None and self._is_discrete_gpu
+            )
+        else:
+            self._use_pinned_staging = bool(
+                pinned_staging and self._compute_queue is not None
+            )
+        self._pinned_active = False
 
     @property
     def backend(self) -> Literal["opencl", "cpu"]:
@@ -1181,10 +1534,149 @@ class OutOfCoreSubtreeDriver:
         """Return runtime statistics from the most recent ``execute`` call."""
         return self._last_stats
 
+    @property
+    def pinned_staging(self) -> bool:
+        """Return ``True`` if ``CL_MEM_ALLOC_HOST_PTR`` staging is enabled."""
+        return self._use_pinned_staging
+
+    @property
+    def is_closed(self) -> bool:
+        """Return ``True`` after ``close()`` has released cached ring resources."""
+        return self._closed
+
+    def close(self) -> None:
+        """Release cached OpenCL ring buffers and unmap any pinned staging views."""
+        if self._closed:
+            return
+        self._closed = True
+        _release_pinned_cleanup_list(self._pinned_cleanup_refs)
+        if self._cl_slots is not None:
+            for slot in self._cl_slots:
+                slot.in_flight_host_refs.clear()
+                slot.in_flight_d2h_refs.clear()
+                slot.h2d_events.clear()
+                slot.compute_event = None
+                slot.d2h_event = None
+                slot.pending_commit = None
+                slot.pinned_src_buf = None
+                slot.pinned_src_mapped = None
+                slot.pinned_halo_buf = None
+                slot.pinned_halo_mapped = None
+                slot.pinned_out_buf = None
+                slot.pinned_out_mapped = None
+                slot.host_src_stage = None
+                slot.host_halo_stage = None
+                slot.host_out_stage = None
+                slot.src_buf = None
+                slot.halo_buf = None
+                slot.out_buf = None
+            self._cl_slots = None
+        self._cl_allocator = None
+        self._cpu_slots = None
+        self._cpu_allocator = None
+        self._loopty_stream = None
+        self._loopty_adapter = None
+        self._loopty_partition = None
+        self._pinned_active = False
+
+    def __enter__(self) -> OutOfCoreSubtreeDriver:
+        """Enter context-manager scope returning this driver."""
+        return self
+
+    def __exit__(self, *_exc_info: Any) -> None:
+        """Exit context-manager scope and release cached ring resources."""
+        self.close()
+
+    def _get_cached_selectors(
+        self, n_rows: int
+    ) -> tuple[
+        np.ndarray | None,
+        list[np.ndarray | slice],
+        list[np.ndarray | slice],
+    ]:
+        """Return cached ``(box_to_row, owned_selectors, halo_selectors)``."""
+        cached = self._selector_cache.get(n_rows)
+        if cached is not None:
+            return cached
+        assert self.plan.traversal_plan is not None
+        geom = self.plan.traversal_plan.geometry
+        if n_rows == geom.n_boxes:
+            box_to_row: np.ndarray | None = None
+        elif n_rows == geom.n_leaves:
+            assert geom.leaf_box_ids is not None
+            box_to_row = np.full(geom.n_boxes, -1, dtype=np.intp)
+            box_to_row[geom.leaf_box_ids] = np.arange(geom.n_leaves, dtype=np.intp)
+        else:
+            raise ValueError(
+                f"src_values axis-0 length ({n_rows}) must match "
+                f"geom.n_leaves ({geom.n_leaves}) or geom.n_boxes ({geom.n_boxes})"
+            )
+        owned_selectors = [
+            _box_ids_to_array_selector(ch.owned_boxes, box_to_row)
+            for ch in self.plan.chunks
+        ]
+        halo_selectors = [
+            _box_ids_to_array_selector(ch.halo_boxes, box_to_row)
+            for ch in self.plan.chunks
+        ]
+        self._verify_disjoint_coverage(owned_selectors, n_rows)
+        entry = (box_to_row, owned_selectors, halo_selectors)
+        self._selector_cache[n_rows] = entry
+        return entry
+
+    def _ensure_opencl_ring(
+        self,
+    ) -> tuple[TrackedDeviceAllocator, list[RingSlot], int, bool]:
+        """Lazily allocate and reuse OpenCL device and pinned staging ring slots."""
+        if self._closed:
+            self._closed = False
+        if self._cl_slots is not None and self._cl_allocator is not None:
+            return (
+                self._cl_allocator,
+                self._cl_slots,
+                self._cl_bpb,
+                self._pinned_active,
+            )
+        allocator, slots, bpb, pinned_active = _allocate_ring_slots(
+            self.plan,
+            context=self._context,
+            h2d_queue=self._h2d_queue,
+            d2h_queue=self._d2h_queue,
+            pinned_staging=self._use_pinned_staging,
+            pinned_cleanup_refs=self._pinned_cleanup_refs,
+        )
+        self._cl_allocator = allocator
+        self._cl_slots = slots
+        self._cl_bpb = bpb
+        self._pinned_active = pinned_active
+        self._allocator = allocator
+        return allocator, slots, bpb, pinned_active
+
+    def _ensure_cpu_ring(
+        self,
+    ) -> tuple[TrackedDeviceAllocator, list[RingSlot], int]:
+        """Lazily allocate and reuse host CPU ring slots."""
+        if self._closed:
+            self._closed = False
+        if self._cpu_slots is not None and self._cpu_allocator is not None:
+            return self._cpu_allocator, self._cpu_slots, self._cpu_bpb
+        allocator, slots, bpb, _ = _allocate_ring_slots(self.plan, context=None)
+        self._cpu_allocator = allocator
+        self._cpu_slots = slots
+        self._cpu_bpb = bpb
+        self._allocator = allocator
+        return allocator, slots, bpb
+
     def _resolve_array_layout(
         self, src_values: np.ndarray, out_values: np.ndarray | None
-    ) -> tuple[np.ndarray | None, tuple[int, ...], np.ndarray, bool]:
-        """Validate host arrays and resolve box-ID -> row mapping."""
+    ) -> tuple[
+        list[np.ndarray | slice],
+        list[np.ndarray | slice],
+        tuple[int, ...],
+        np.ndarray,
+        bool,
+    ]:
+        """Validate host arrays and resolve cached box-ID -> row selectors."""
         if src_values.ndim < 1:
             raise ValueError(
                 f"src_values must be at least 1D, got shape {src_values.shape!r}"
@@ -1204,20 +1696,8 @@ class OutOfCoreSubtreeDriver:
                 f"plan.dofs_per_box ({self.plan.dofs_per_box})"
             )
 
-        assert self.plan.traversal_plan is not None
-        geom = self.plan.traversal_plan.geometry
         n_rows = int(src_values.shape[0])
-        if n_rows == geom.n_boxes:
-            box_to_row: np.ndarray | None = None
-        elif n_rows == geom.n_leaves:
-            assert geom.leaf_box_ids is not None
-            box_to_row = np.full(geom.n_boxes, -1, dtype=np.intp)
-            box_to_row[geom.leaf_box_ids] = np.arange(geom.n_leaves, dtype=np.intp)
-        else:
-            raise ValueError(
-                f"src_values axis-0 length ({n_rows}) must match "
-                f"geom.n_leaves ({geom.n_leaves}) or geom.n_boxes ({geom.n_boxes})"
-            )
+        _, owned_selectors, halo_selectors = self._get_cached_selectors(n_rows)
 
         memmap_used = isinstance(src_values, np.memmap)
         if out_values is None:
@@ -1238,7 +1718,7 @@ class OutOfCoreSubtreeDriver:
                 )
             out_arr = out_values
             memmap_used = memmap_used or isinstance(out_values, np.memmap)
-        return box_to_row, dof_shape, out_arr, memmap_used
+        return owned_selectors, halo_selectors, dof_shape, out_arr, memmap_used
 
     def _verify_disjoint_coverage(
         self, selectors: list[np.ndarray | slice], n_rows: int
@@ -1268,30 +1748,41 @@ class OutOfCoreSubtreeDriver:
         """Execute streaming via ``loopty.out_of_core.OutOfCoreStream``."""
         config = self.plan.config
         active_slots = self.plan.active_ring_slots
-        chunk_specs = [
-            loopty_ooc.ChunkSpec(
-                chunk_id=ch.chunk_index, write_start=ch.start, write_end=ch.end
+        if self._loopty_partition is None:
+            chunk_specs = [
+                loopty_ooc.ChunkSpec(
+                    chunk_id=ch.chunk_index, write_start=ch.start, write_end=ch.end
+                )
+                for ch in self.plan.chunks
+            ]
+            total_leaves = sum(ch.n_owned for ch in self.plan.chunks)
+            self._loopty_partition = loopty_ooc.ChunkPartition(
+                chunks=tuple(chunk_specs),
+                total_size=total_leaves,
+                fact=loopty_ooc.verify_partition(
+                    chunk_specs, total_leaves, owner="volumential_ooc"
+                ),
             )
-            for ch in self.plan.chunks
-        ]
-        total_leaves = sum(ch.n_owned for ch in self.plan.chunks)
-        partition = loopty_ooc.ChunkPartition(
-            chunks=tuple(chunk_specs),
-            total_size=total_leaves,
-            fact=loopty_ooc.verify_partition(
-                chunk_specs, total_leaves, owner="volumential_ooc"
-            ),
-        )
-        stream = loopty_ooc.OutOfCoreStream(
-            _LooptyRunnerAdapter(eval_chunk, is_opencl=(self.backend == "opencl")),
-            backend=self.backend,
-            queue=self._compute_queue,
-            h2d_queue=self._h2d_queue,
-            d2h_queue=self._d2h_queue,
-            ring_depth=active_slots,
-            max_vram_bytes=config.max_vram_bytes - self.plan.operator_bytes,
-            profile=self.profile,
-        )
+        partition = self._loopty_partition
+
+        if self._loopty_stream is None or self._loopty_adapter is None:
+            self._loopty_adapter = _LooptyRunnerAdapter(
+                eval_chunk, is_opencl=(self.backend == "opencl")
+            )
+            self._loopty_stream = loopty_ooc.OutOfCoreStream(
+                self._loopty_adapter,
+                backend=self.backend,
+                queue=self._compute_queue,
+                h2d_queue=self._h2d_queue,
+                d2h_queue=self._d2h_queue,
+                ring_depth=active_slots,
+                max_vram_bytes=config.max_vram_bytes - self.plan.operator_bytes,
+                pinned=self._use_pinned_staging,
+                profile=self.profile,
+            )
+        else:
+            self._loopty_adapter._eval_chunk = eval_chunk
+        stream = self._loopty_stream
 
         def _load_inputs(l_chunk: Any) -> dict[str, np.ndarray]:
             cid = int(l_chunk.chunk_id)
@@ -1302,21 +1793,36 @@ class OutOfCoreSubtreeDriver:
                 ),
             }
 
+        # Use direct output array mapping when selectors match Morton slices.
+        direct_out_aligned = (
+            not isinstance(out_arr, np.memmap)
+            and out_arr.flags.c_contiguous
+            and bool(out_arr.flags["W"])
+            and all(
+                isinstance(sel, slice) and sel == slice(ch.start, ch.end)
+                for sel, ch in zip(owned_selectors, self.plan.chunks, strict=True)
+            )
+        )
+
         def _commit_output(l_chunk: Any, host_map: dict[str, np.ndarray]) -> None:
             _commit_to_output(
                 out_arr, owned_selectors[int(l_chunk.chunk_id)], host_map["out_dev"]
             )
 
+        run_kwargs: dict[str, Any] = {
+            "inputs": _load_inputs,
+            "step_kwargs": [{"chunk_spec": ch} for ch in self.plan.chunks],
+            "zero_outputs": zero_outputs,
+            "wait_for": wait_for or (),
+        }
+        if direct_out_aligned:
+            run_kwargs["outputs"] = {"out_dev": out_arr}
+        else:
+            run_kwargs["output_specs"] = {"out_dev": (dof_shape, src_values.dtype)}
+            run_kwargs["output_sink"] = _commit_output
+
         try:
-            looc_stats = stream.run(
-                partition,
-                inputs=_load_inputs,
-                output_specs={"out_dev": (dof_shape, src_values.dtype)},
-                output_sink=_commit_output,
-                step_kwargs=[{"chunk_spec": ch} for ch in self.plan.chunks],
-                zero_outputs=zero_outputs,
-                wait_for=wait_for or (),
-            )
+            looc_stats = stream.run(partition, **run_kwargs)
         except loopty_ooc.VRAMBudgetExceeded as exc:
             raise VRAMBudgetExceeded(str(exc)) from exc
         if isinstance(out_arr, np.memmap):
@@ -1345,6 +1851,10 @@ class OutOfCoreSubtreeDriver:
             used_loopty_ooc=True,
             device_profiling_used=bool(self.profile and self.backend == "opencl"),
             memmap_used=memmap_used,
+            pinned_staging_used=bool(
+                self.backend == "opencl" and self._use_pinned_staging
+            ),
+            zero_outputs_used=zero_outputs,
         )
 
     def _run_builtin_cpu(
@@ -1361,8 +1871,8 @@ class OutOfCoreSubtreeDriver:
         """Run deterministic fixed-ring out-of-core streaming on CPU/NumPy."""
         plan = self.plan
         active_slots = plan.active_ring_slots
-        allocator, slots, bytes_per_box = _allocate_ring_slots(plan, context=None)
-        self._allocator = allocator
+        allocator, slots, bytes_per_box = self._ensure_cpu_ring()
+        dt = src_values.dtype
 
         total_h2d = total_d2h = 0
         h2d_ms = compute_ms = d2h_ms = 0.0
@@ -1372,23 +1882,22 @@ class OutOfCoreSubtreeDriver:
             slot = slots[c_idx % active_slots]
 
             t0 = time.perf_counter()
-            dt = src_values.dtype
-            host_src = _gather_host_contiguous(src_values, owned_selectors[c_idx])
-            host_halo = _gather_host_contiguous(src_values, halo_selectors[c_idx])
-            src_view = (
-                slot.src_buf[: host_src.nbytes].view(dt).reshape(host_src.shape)
-            )
-            if host_src.nbytes > 0:
-                np.copyto(src_view, host_src)
-                total_h2d += host_src.nbytes
-            if host_halo.nbytes > 0:
+            src_shape = (ch.n_owned, *dof_shape)
+            src_nbytes = ch.n_owned * bytes_per_box
+            src_view = slot.src_buf[:src_nbytes].view(dt).reshape(src_shape)
+            if src_nbytes > 0:
+                _fill_staging_view(src_values, owned_selectors[c_idx], src_view)
+                total_h2d += src_nbytes
+
+            halo_nbytes = ch.n_halo * bytes_per_box
+            if halo_nbytes > 0:
                 halo_view = (
-                    slot.halo_buf[: host_halo.nbytes]
+                    slot.halo_buf[:halo_nbytes]
                     .view(dt)
-                    .reshape(host_halo.shape)
+                    .reshape((ch.n_halo, *dof_shape))
                 )
-                np.copyto(halo_view, host_halo)
-                total_h2d += host_halo.nbytes
+                _fill_staging_view(src_values, halo_selectors[c_idx], halo_view)
+                total_h2d += halo_nbytes
             else:
                 halo_view = np.empty((0, *dof_shape), dtype=dt)
             h2d_ms += (time.perf_counter() - t0) * 1.0e3
@@ -1426,6 +1935,8 @@ class OutOfCoreSubtreeDriver:
             used_loopty_ooc=False,
             device_profiling_used=False,
             memmap_used=memmap_used,
+            pinned_staging_used=False,
+            zero_outputs_used=zero_outputs,
         )
 
     def _run_builtin_opencl(
@@ -1444,12 +1955,36 @@ class OutOfCoreSubtreeDriver:
         import pyopencl as cl
         import pyopencl.array as cla
 
+        assert self._context is not None
+        assert self._compute_queue is not None
+        assert self._h2d_queue is not None
+        assert self._d2h_queue is not None
+        ctx: Any = self._context
+        q_compute: Any = self._compute_queue
+        q_h2d: Any = self._h2d_queue
+        q_d2h: Any = self._d2h_queue
+        _ = (ctx, q_compute, q_h2d, q_d2h)
+
         plan = self.plan
         active_slots = plan.active_ring_slots
-        allocator, slots, bytes_per_box = _allocate_ring_slots(
-            plan, context=self._context
+        allocator, slots, bytes_per_box, pinned_active = self._ensure_opencl_ring()
+        dt = src_values.dtype
+
+        for slot in slots:
+            slot.h2d_events.clear()
+            slot.compute_event = None
+            slot.d2h_event = None
+            slot.in_flight_host_refs.clear()
+            slot.in_flight_d2h_refs.clear()
+            slot.pending_commit = None
+
+        can_zero_copy_cpu = bool(
+            self._is_cpu_opencl
+            and not pinned_active
+            and not isinstance(src_values, np.memmap)
+            and not isinstance(out_arr, np.memmap)
+            and not np.shares_memory(src_values, out_arr)
         )
-        self._allocator = allocator
 
         init_wait = [ev for ev in (wait_for or ()) if ev is not None]
         all_h2d_evs: list[Any] = []
@@ -1459,83 +1994,231 @@ class OutOfCoreSubtreeDriver:
         host_h2d_ms = host_compute_ms = host_d2h_ms = 0.0
         prev_compute_ev: Any = None
 
-        def _retire_slot(slot: RingSlot) -> None:
-            evs = (*slot.h2d_events, slot.compute_event, slot.d2h_event)
-            pending_evs = [ev for ev in evs if ev is not None]
-            if pending_evs:
-                cl.wait_for_events(pending_evs)
+        def _commit_slot_d2h(slot: RingSlot) -> None:
+            if slot.d2h_event is not None:
+                cl.wait_for_events([slot.d2h_event])
             if slot.pending_commit is not None:
                 stage_arr, dst_sel = slot.pending_commit
                 _commit_to_output(out_arr, dst_sel, stage_arr)
                 slot.pending_commit = None
-            slot.in_flight_host_refs.clear()
-            slot.h2d_events.clear()
+            slot.in_flight_d2h_refs.clear()
 
         t_wall_start = time.perf_counter()
 
         for c_idx, ch in enumerate(plan.chunks):
             slot = slots[c_idx % active_slots]
-            if c_idx >= active_slots:
-                _retire_slot(slot)
 
-            # Stage 1: Async H2D on q_h2d
+            # Stage 1: Async H2D on q_h2d (only waits for previous H2D/Compute on
+            # this slot, NEVER stalling on previous D2H so H2D || D2H overlaps!).
             t_h0 = time.perf_counter()
-            host_src = _gather_host_contiguous(src_values, owned_selectors[c_idx])
-            host_halo = _gather_host_contiguous(src_values, halo_selectors[c_idx])
-            h2d_wait = (
-                [slot.d2h_event] if slot.d2h_event is not None
+            if c_idx >= active_slots:
+                if can_zero_copy_cpu:
+                    prev_evs = [
+                        ev
+                        for ev in (*slot.h2d_events, slot.compute_event)
+                        if ev is not None
+                    ]
+                    if prev_evs:
+                        cl.wait_for_events(prev_evs)
+                elif slot.h2d_events:
+                    cl.wait_for_events(slot.h2d_events)
+                slot.in_flight_host_refs.clear()
+                slot.h2d_events.clear()
+
+            h2d_wait: list[Any] = (
+                [slot.compute_event]
+                if c_idx >= active_slots and slot.compute_event is not None
                 else (list(init_wait) if c_idx == 0 and init_wait else [])
             )
+
+            owned_sel = owned_selectors[c_idx]
+            halo_sel = halo_selectors[c_idx]
+            src_shape = (ch.n_owned, *dof_shape)
+            halo_shape = (ch.n_halo, *dof_shape)
+            src_nbytes = ch.n_owned * bytes_per_box
+            halo_nbytes = ch.n_halo * bytes_per_box
+
             step_h2d_evs: list[Any] = []
-            for host_buf, dev_buf in (
-                (host_src, slot.src_buf),
-                (host_halo, slot.halo_buf),
-            ):
-                if host_buf.nbytes > 0:
+            src_dev_buf: Any = slot.src_buf if src_nbytes > 0 else None
+            halo_dev_buf: Any = slot.halo_buf if halo_nbytes > 0 else None
+
+            if pinned_active:
+                if src_nbytes > 0 and slot.pinned_src_mapped is not None:
+                    p_src = slot.pinned_src_mapped[:src_nbytes]
+                    _fill_staging_view(
+                        src_values, owned_sel, p_src.view(dt).reshape(src_shape)
+                    )
                     ev = cl.enqueue_copy(
-                        self._h2d_queue, dev_buf, host_buf.ravel(),
-                        is_blocking=False, wait_for=h2d_wait or None,
+                        self._h2d_queue,
+                        slot.src_buf,
+                        p_src,
+                        is_blocking=False,
+                        wait_for=h2d_wait or None,
                     )
                     step_h2d_evs.append(ev)
                     all_h2d_evs.append(ev)
-                    slot.in_flight_host_refs.append(host_buf)
-                    total_h2d += host_buf.nbytes
+                    total_h2d += src_nbytes
+                if halo_nbytes > 0 and slot.pinned_halo_mapped is not None:
+                    p_halo = slot.pinned_halo_mapped[:halo_nbytes]
+                    _fill_staging_view(
+                        src_values, halo_sel, p_halo.view(dt).reshape(halo_shape)
+                    )
+                    ev = cl.enqueue_copy(
+                        self._h2d_queue,
+                        slot.halo_buf,
+                        p_halo,
+                        is_blocking=False,
+                        wait_for=h2d_wait or None,
+                    )
+                    step_h2d_evs.append(ev)
+                    all_h2d_evs.append(ev)
+                    total_h2d += halo_nbytes
+            elif can_zero_copy_cpu:
+                # Shared-DRAM CPU OpenCL: avoid host->device memcpy by wrapping
+                # contiguous source slices and reusable halo staging directly.
+                ro_host = cl.mem_flags.READ_ONLY | cl.mem_flags.USE_HOST_PTR
+                if src_nbytes > 0:
+                    if (
+                        isinstance(owned_sel, slice)
+                        and src_values[owned_sel].flags.c_contiguous
+                    ):
+                        host_src = src_values[owned_sel]
+                    else:
+                        assert slot.host_src_stage is not None
+                        host_src = (
+                            slot.host_src_stage[:src_nbytes]
+                            .view(dt)
+                            .reshape(src_shape)
+                        )
+                        _fill_staging_view(src_values, owned_sel, host_src)
+                    src_dev_buf = cl.Buffer(self._context, ro_host, hostbuf=host_src)
+                    slot.in_flight_host_refs.extend((host_src, src_dev_buf))
+                    total_h2d += src_nbytes
+                if halo_nbytes > 0:
+                    assert slot.host_halo_stage is not None
+                    host_halo = (
+                        slot.host_halo_stage[:halo_nbytes]
+                        .view(dt)
+                        .reshape(halo_shape)
+                    )
+                    _fill_staging_view(src_values, halo_sel, host_halo)
+                    halo_dev_buf = cl.Buffer(
+                        self._context, ro_host, hostbuf=host_halo
+                    )
+                    slot.in_flight_host_refs.extend((host_halo, halo_dev_buf))
+                    total_h2d += halo_nbytes
+                ev = cl.enqueue_marker(self._h2d_queue, wait_for=h2d_wait or None)
+                step_h2d_evs.append(ev)
+            else:
+                if src_nbytes > 0:
+                    if (
+                        isinstance(owned_sel, slice)
+                        and not isinstance(src_values, np.memmap)
+                        and src_values[owned_sel].flags.c_contiguous
+                    ):
+                        host_src = src_values[owned_sel]
+                        src_bytes_arg = host_src.ravel()
+                        slot.in_flight_host_refs.append(host_src)
+                    else:
+                        assert slot.host_src_stage is not None
+                        src_bytes_arg = slot.host_src_stage[:src_nbytes]
+                        _fill_staging_view(
+                            src_values,
+                            owned_sel,
+                            src_bytes_arg.view(dt).reshape(src_shape),
+                        )
+                    ev = cl.enqueue_copy(
+                        self._h2d_queue,
+                        slot.src_buf,
+                        src_bytes_arg,
+                        is_blocking=False,
+                        wait_for=h2d_wait or None,
+                    )
+                    step_h2d_evs.append(ev)
+                    all_h2d_evs.append(ev)
+                    total_h2d += src_nbytes
+                if halo_nbytes > 0:
+                    assert slot.host_halo_stage is not None
+                    halo_bytes_arg = slot.host_halo_stage[:halo_nbytes]
+                    _fill_staging_view(
+                        src_values,
+                        halo_sel,
+                        halo_bytes_arg.view(dt).reshape(halo_shape),
+                    )
+                    ev = cl.enqueue_copy(
+                        self._h2d_queue,
+                        slot.halo_buf,
+                        halo_bytes_arg,
+                        is_blocking=False,
+                        wait_for=h2d_wait or None,
+                    )
+                    step_h2d_evs.append(ev)
+                    all_h2d_evs.append(ev)
+                    total_h2d += halo_nbytes
+
             if step_h2d_evs:
                 self._h2d_queue.flush()
             slot.h2d_events = step_h2d_evs
             host_h2d_ms += (time.perf_counter() - t_h0) * 1.0e3
 
-            # Stage 2: Async Compute on q_compute waiting on ev_h2d
+            # Stage 2: Async Compute on q_compute waiting on H2D[c] & D2H[c - R]
             t_c0 = time.perf_counter()
-            compute_wait: list[Any] = list(step_h2d_evs)
-            if prev_compute_ev is not None:
-                compute_wait.append(prev_compute_ev)
-            if slot.d2h_event is not None:
-                compute_wait.append(slot.d2h_event)
-            elif c_idx == 0 and init_wait and not step_h2d_evs:
-                compute_wait.extend(init_wait)
-
             out_shape = (ch.n_owned, *dof_shape)
             out_nbytes = ch.n_owned * bytes_per_box
+            dst_sel = owned_sel
+            direct_dma = (
+                isinstance(dst_sel, slice)
+                and isinstance(out_arr, np.ndarray)
+                and not isinstance(out_arr, np.memmap)
+                and out_arr[dst_sel].flags.c_contiguous
+                and bool(out_arr[dst_sel].flags["W"])
+            )
+            use_zero_copy_out = bool(
+                can_zero_copy_cpu and direct_dma and out_nbytes > 0
+            )
+            if use_zero_copy_out:
+                out_slice_ref = out_arr[dst_sel]
+                out_dev_buf: Any = cl.Buffer(
+                    self._context,
+                    cl.mem_flags.READ_WRITE | cl.mem_flags.USE_HOST_PTR,
+                    hostbuf=out_slice_ref,
+                )
+            else:
+                out_slice_ref = None
+                out_dev_buf = slot.out_buf if out_nbytes > 0 else None
+
+            out_ready_wait: list[Any] = []
+            if prev_compute_ev is not None:
+                out_ready_wait.append(prev_compute_ev)
+            if c_idx >= active_slots and slot.d2h_event is not None:
+                out_ready_wait.append(slot.d2h_event)
+            elif c_idx == 0 and init_wait and not step_h2d_evs:
+                out_ready_wait.extend(init_wait)
+
+            compute_wait: list[Any] = list(step_h2d_evs)
+            if zero_outputs and out_nbytes > 0 and out_dev_buf is not None:
+                # Zero-fill only depends on prior D2H/Compute, so it overlaps H2D[c].
+                ev_fill = cl.enqueue_fill_buffer(
+                    self._compute_queue,
+                    out_dev_buf,
+                    np.uint8(0),
+                    0,
+                    out_nbytes,
+                    wait_for=out_ready_wait or None,
+                )
+                compute_wait.append(ev_fill)
+            else:
+                compute_wait.extend(out_ready_wait)
+
             src_dev = cla.Array(
-                self._compute_queue, host_src.shape, src_values.dtype,
-                data=slot.src_buf if host_src.nbytes > 0 else None,
+                self._compute_queue, src_shape, dt, data=src_dev_buf
             )
             halo_dev = cla.Array(
-                self._compute_queue, host_halo.shape, src_values.dtype,
-                data=slot.halo_buf if host_halo.nbytes > 0 else None,
+                self._compute_queue, halo_shape, dt, data=halo_dev_buf
             )
             out_dev = cla.Array(
-                self._compute_queue, out_shape, src_values.dtype,
-                data=slot.out_buf if out_nbytes > 0 else None,
+                self._compute_queue, out_shape, dt, data=out_dev_buf
             )
-            if zero_outputs and out_nbytes > 0:
-                compute_wait = [
-                    cl.enqueue_fill_buffer(
-                        self._compute_queue, slot.out_buf, np.uint8(0),
-                        0, out_nbytes, wait_for=compute_wait or None,
-                    )
-                ]
             ev_compute = eval_chunk(
                 ch, src_dev, halo_dev, out_dev, self._compute_queue, compute_wait
             )
@@ -1550,54 +2233,94 @@ class OutOfCoreSubtreeDriver:
 
             # Stage 3: Async D2H on q_d2h waiting on ev_compute
             t_d0 = time.perf_counter()
-            dst_sel = owned_selectors[c_idx]
-            direct_dma = (
-                isinstance(dst_sel, slice)
-                and isinstance(out_arr, np.ndarray)
-                and not isinstance(out_arr, np.memmap)
-                and out_arr[dst_sel].flags.c_contiguous
-                and bool(out_arr[dst_sel].flags["W"])
-            )
-            if direct_dma:
-                dma_dst, slot.pending_commit = out_arr[dst_sel], None
-            else:
-                dma_dst = np.empty(out_shape, dtype=src_values.dtype)
-                slot.pending_commit = (dma_dst, dst_sel)
+            if c_idx >= active_slots:
+                _commit_slot_d2h(slot)
 
             if out_nbytes > 0:
-                ev_d2h = cl.enqueue_copy(
-                    self._d2h_queue, dma_dst.ravel(), slot.out_buf,
-                    is_blocking=False, wait_for=[ev_compute],
-                )
-                self._d2h_queue.flush()
-                slot.d2h_event = ev_d2h
-                slot.in_flight_host_refs.append(dma_dst)
-                all_d2h_evs.append(ev_d2h)
-                total_d2h += out_nbytes
+                if use_zero_copy_out:
+                    ev_d2h = cl.enqueue_marker(
+                        self._d2h_queue, wait_for=[ev_compute]
+                    )
+                    self._d2h_queue.flush()
+                    slot.d2h_event = ev_d2h
+                    slot.pending_commit = None
+                    slot.in_flight_d2h_refs.extend((out_slice_ref, out_dev_buf))
+                    total_d2h += out_nbytes
+                elif pinned_active and slot.pinned_out_mapped is not None:
+                    p_out = slot.pinned_out_mapped[:out_nbytes]
+                    ev_d2h = cl.enqueue_copy(
+                        self._d2h_queue,
+                        p_out,
+                        slot.out_buf,
+                        is_blocking=False,
+                        wait_for=[ev_compute],
+                    )
+                    self._d2h_queue.flush()
+                    slot.d2h_event = ev_d2h
+                    slot.pending_commit = (
+                        p_out.view(dt).reshape(out_shape),
+                        dst_sel,
+                    )
+                    all_d2h_evs.append(ev_d2h)
+                    total_d2h += out_nbytes
+                else:
+                    if direct_dma:
+                        dma_dst = out_arr[dst_sel]
+                        dma_arg = dma_dst.ravel()
+                        slot.pending_commit = None
+                        slot.in_flight_d2h_refs.append(dma_dst)
+                    else:
+                        assert slot.host_out_stage is not None
+                        dma_arg = slot.host_out_stage[:out_nbytes]
+                        slot.pending_commit = (
+                            dma_arg.view(dt).reshape(out_shape),
+                            dst_sel,
+                        )
+                    ev_d2h = cl.enqueue_copy(
+                        self._d2h_queue,
+                        dma_arg,
+                        slot.out_buf,
+                        is_blocking=False,
+                        wait_for=[ev_compute],
+                    )
+                    self._d2h_queue.flush()
+                    slot.d2h_event = ev_d2h
+                    all_d2h_evs.append(ev_d2h)
+                    total_d2h += out_nbytes
             else:
                 slot.d2h_event = ev_compute
+                slot.pending_commit = None
             host_d2h_ms += (time.perf_counter() - t_d0) * 1.0e3
 
         for c_tail in range(max(0, plan.n_chunks - active_slots), plan.n_chunks):
-            _retire_slot(slots[c_tail % active_slots])
+            tail_slot = slots[c_tail % active_slots]
+            _commit_slot_d2h(tail_slot)
+            tail_evs = [
+                ev
+                for ev in (*tail_slot.h2d_events, tail_slot.compute_event)
+                if ev is not None
+            ]
+            if tail_evs:
+                cl.wait_for_events(tail_evs)
+            tail_slot.in_flight_host_refs.clear()
+            tail_slot.h2d_events.clear()
         if isinstance(out_arr, np.memmap):
             out_arr.flush()
 
         wall_ms = (time.perf_counter() - t_wall_start) * 1.0e3
-        dev_times = (
-            [_event_elapsed_ms(ev) for ev in all_h2d_evs],
-            [_event_elapsed_ms(ev) for ev in all_compute_evs],
-            [_event_elapsed_ms(ev) for ev in all_d2h_evs],
-        )
-        prof_ok = self.profile and all(
-            all(v is not None for v in ts) for ts in dev_times
-        )
-        if prof_ok:
-            h2d_ms, compute_ms, d2h_ms = (
-                float(sum(v for v in ts if v is not None)) for ts in dev_times
-            )
-        else:
-            h2d_ms, compute_ms, d2h_ms = host_h2d_ms, host_compute_ms, host_d2h_ms
+
+        def _stage_prof_ms(evs: list[Any], fallback: float) -> tuple[float, bool]:
+            if not self.profile or not evs:
+                return fallback, False
+            ts = [_event_elapsed_ms(ev) for ev in evs]
+            if all(v is not None for v in ts):
+                return float(sum(v for v in ts if v is not None)), True
+            return fallback, False
+
+        h2d_ms, h2d_prof = _stage_prof_ms(all_h2d_evs, host_h2d_ms)
+        compute_ms, comp_prof = _stage_prof_ms(all_compute_evs, host_compute_ms)
+        d2h_ms, d2h_prof = _stage_prof_ms(all_d2h_evs, host_d2h_ms)
+        prof_ok = bool(comp_prof or (h2d_prof and d2h_prof))
 
         return _make_run_stats(
             n_chunks=plan.n_chunks,
@@ -1612,8 +2335,10 @@ class OutOfCoreSubtreeDriver:
             d2h_ms=d2h_ms,
             backend="opencl",
             used_loopty_ooc=False,
-            device_profiling_used=bool(prof_ok),
+            device_profiling_used=prof_ok,
             memmap_used=memmap_used,
+            pinned_staging_used=pinned_active,
+            zero_outputs_used=zero_outputs,
         )
 
     def execute(
@@ -1622,7 +2347,7 @@ class OutOfCoreSubtreeDriver:
         eval_chunk: Callable[..., Any],
         *,
         out_values: np.ndarray | None = None,
-        zero_outputs: bool = True,
+        zero_outputs: bool | None = None,
         wait_for: Sequence[Any] | None = None,
     ) -> tuple[np.ndarray, StreamRunStats]:
         """Stream all chunks through the fixed-VRAM ring and return outputs.
@@ -1643,27 +2368,27 @@ class OutOfCoreSubtreeDriver:
             ``config.use_memmap`` is ``True``).
         zero_outputs:
             When ``True``, zero each slot's ``out_dev`` buffer before
-            invoking ``eval_chunk``.
+            invoking ``eval_chunk``. When ``False``, skip redundant zero-fills
+            (safe when ``eval_chunk`` completely overwrites ``out_dev``). When
+            ``None`` (default), skips zero-fills only if ``eval_chunk`` sets
+            ``overwrites_output = True`` and otherwise zero-fills safely.
         wait_for:
             Optional initial OpenCL events to wait on before chunk 0.
         """
-        box_to_row, dof_shape, out_arr, memmap_used = self._resolve_array_layout(
-            src_values, out_values
+        owned_selectors, halo_selectors, dof_shape, out_arr, memmap_used = (
+            self._resolve_array_layout(src_values, out_values)
         )
-        owned_selectors = [
-            _box_ids_to_array_selector(ch.owned_boxes, box_to_row)
-            for ch in self.plan.chunks
-        ]
-        halo_selectors = [
-            _box_ids_to_array_selector(ch.halo_boxes, box_to_row)
-            for ch in self.plan.chunks
-        ]
-        self._verify_disjoint_coverage(owned_selectors, int(src_values.shape[0]))
+        if zero_outputs is None:
+            resolved_zero = not bool(
+                getattr(eval_chunk, "overwrites_output", False)
+            )
+        else:
+            resolved_zero = bool(zero_outputs)
 
         loopty_ooc = _try_import_loopty_ooc() if self.prefer_loopty_ooc else None
         common = (
             src_values, out_arr, eval_chunk, owned_selectors, halo_selectors,
-            dof_shape, zero_outputs,
+            dof_shape, resolved_zero,
         )
         if loopty_ooc is not None:
             stats = self._run_via_loopty_ooc(
@@ -1777,6 +2502,282 @@ def _count_positional_params(fn: Callable[..., Any]) -> int | None:
     return count
 
 
+@dataclass
+class _CachedList1Bundle:
+    """Cached plan, List-1 chunk contexts, and ring driver for a geometry."""
+
+    plan: SubtreeChunkPlan
+    list1_contexts: tuple[List1ChunkContext, ...]
+    driver: OutOfCoreSubtreeDriver
+    tplan_ref: weakref.ReferenceType[TraversalPlan] | None
+    queue_is_context: bool
+
+
+_STREAM_CACHE_LOCK = threading.RLock()
+_MAX_PER_GEOM_STREAM_CACHE = 4
+_MAX_GLOBAL_STREAM_CACHE = 16
+# Global LRU indexes hold ONLY weakrefs to geometries/plans so dropping a user
+# geometry or plan immediately frees cached plans, contexts, and device rings
+# (100% immune to id() ABA reuse and zero reference retention at module scope).
+_GLOBAL_STREAM_LRU: OrderedDict[
+    tuple[int, tuple[Any, ...]],
+    tuple[weakref.ReferenceType[NativeTreeGeometry], tuple[Any, ...]],
+] = OrderedDict()
+_GLOBAL_PLAN_LRU: OrderedDict[
+    tuple[int, tuple[Any, ...]],
+    tuple[weakref.ReferenceType[SubtreeChunkPlan], tuple[Any, ...]],
+] = OrderedDict()
+
+
+def _get_geom_cache(
+    geom: NativeTreeGeometry, *, create: bool = False
+) -> OrderedDict[tuple[Any, ...], _CachedList1Bundle] | None:
+    """Return the per-geometry bounded streaming cache stored on *geom*."""
+    cache = getattr(geom, "_ooc_stream_cache", None)
+    if cache is None and create:
+        cache = OrderedDict()
+        geom._ooc_stream_cache = cache  # type: ignore[attr-defined]
+    return cache
+
+
+def _queue_cache_token(queue: Any | None) -> tuple[bool, int]:
+    """Return a hashable token identifying an OpenCL queue/context or ``None``."""
+    if queue is None:
+        return (False, 0)
+    is_ctx = hasattr(queue, "devices") and not hasattr(queue, "device")
+    ptr = getattr(queue, "int_ptr", None)
+    return (is_ctx, int(ptr) if ptr is not None else id(queue))
+
+
+def _driver_matches_queue(
+    driver: OutOfCoreSubtreeDriver, queue: Any | None, *, queue_is_context: bool
+) -> bool:
+    """Verify *driver* is bound to the exact live *queue* object (ABA-safe)."""
+    if queue is None:
+        return driver.compute_queue is None
+    if queue_is_context:
+        return driver._context is queue
+    return driver.compute_queue is queue
+
+
+def clear_stream_cache() -> None:
+    """Close and evict all internally cached out-of-core streaming drivers."""
+    with _STREAM_CACHE_LOCK:
+        for gref, subkey in list(_GLOBAL_STREAM_LRU.values()):
+            geom = gref()
+            if geom is not None:
+                per_geom = _get_geom_cache(geom, create=False)
+                if per_geom is not None:
+                    bundle = per_geom.pop(subkey, None)
+                    if bundle is not None:
+                        bundle.driver.close()
+        _GLOBAL_STREAM_LRU.clear()
+
+        for pref, subkey in list(_GLOBAL_PLAN_LRU.values()):
+            plan = pref()
+            if plan is not None:
+                per_plan = plan._runtime_cache.get("drivers")
+                if isinstance(per_plan, OrderedDict):
+                    drv = per_plan.pop(subkey, None)
+                    if drv is not None:
+                        drv.close()
+                plan._runtime_cache.pop("list1_contexts", None)
+        _GLOBAL_PLAN_LRU.clear()
+
+
+def _get_or_build_plan_list1_contexts(
+    plan: SubtreeChunkPlan, *, use_cache: bool
+) -> tuple[List1ChunkContext, ...]:
+    """Return cached or freshly extracted per-chunk List-1 contexts for *plan*."""
+    if not use_cache:
+        return tuple(_build_chunk_list1_contexts(plan))
+    with _STREAM_CACHE_LOCK:
+        cached = plan._runtime_cache.get("list1_contexts")
+        if cached is not None:
+            return cached
+    built = tuple(_build_chunk_list1_contexts(plan))
+    with _STREAM_CACHE_LOCK:
+        plan._runtime_cache["list1_contexts"] = built
+    return built
+
+
+def _get_or_build_plan_driver(
+    plan: SubtreeChunkPlan,
+    *,
+    queue: Any | None,
+    profile: bool,
+    prefer_loopty_ooc: bool,
+    pinned_staging: bool | None,
+    use_cache: bool,
+) -> OutOfCoreSubtreeDriver:
+    """Return a cached or newly constructed ``OutOfCoreSubtreeDriver`` for *plan*."""
+    if not use_cache:
+        return OutOfCoreSubtreeDriver(
+            plan,
+            queue=queue,
+            profile=profile,
+            prefer_loopty_ooc=prefer_loopty_ooc,
+            pinned_staging=pinned_staging,
+        )
+    q_is_ctx, q_tok = _queue_cache_token(queue)
+    subkey = (
+        q_is_ctx,
+        q_tok,
+        bool(profile),
+        bool(prefer_loopty_ooc),
+        pinned_staging,
+    )
+    plan_id = id(plan)
+    global_key = (plan_id, subkey)
+    with _STREAM_CACHE_LOCK:
+        per_plan = plan._runtime_cache.get("drivers")
+        if isinstance(per_plan, OrderedDict) and subkey in per_plan:
+            drv = per_plan[subkey]
+            if not drv.is_closed and _driver_matches_queue(
+                drv, queue, queue_is_context=q_is_ctx
+            ):
+                per_plan.move_to_end(subkey)
+                if global_key in _GLOBAL_PLAN_LRU:
+                    _GLOBAL_PLAN_LRU.move_to_end(global_key)
+                return drv
+            per_plan.pop(subkey).close()
+            _GLOBAL_PLAN_LRU.pop(global_key, None)
+
+    drv = OutOfCoreSubtreeDriver(
+        plan,
+        queue=queue,
+        profile=profile,
+        prefer_loopty_ooc=prefer_loopty_ooc,
+        pinned_staging=pinned_staging,
+    )
+    with _STREAM_CACHE_LOCK:
+        per_plan = plan._runtime_cache.get("drivers")
+        if not isinstance(per_plan, OrderedDict):
+            per_plan = OrderedDict()
+            plan._runtime_cache["drivers"] = per_plan
+        per_plan[subkey] = drv
+        per_plan.move_to_end(subkey)
+        _GLOBAL_PLAN_LRU[global_key] = (weakref.ref(plan), subkey)
+        _GLOBAL_PLAN_LRU.move_to_end(global_key)
+
+        while len(per_plan) > _MAX_PER_GEOM_STREAM_CACHE:
+            ev_subkey, evicted = per_plan.popitem(last=False)
+            evicted.close()
+            _GLOBAL_PLAN_LRU.pop((plan_id, ev_subkey), None)
+
+        while len(_GLOBAL_PLAN_LRU) > _MAX_GLOBAL_STREAM_CACHE:
+            _, (ev_pref, ev_subkey) = _GLOBAL_PLAN_LRU.popitem(last=False)
+            ev_plan = ev_pref()
+            if ev_plan is not None:
+                ev_map = ev_plan._runtime_cache.get("drivers")
+                if isinstance(ev_map, OrderedDict) and ev_subkey in ev_map:
+                    ev_map.pop(ev_subkey).close()
+    return drv
+
+
+def _get_or_build_list1_bundle(
+    geom: NativeTreeGeometry,
+    *,
+    config: SubtreeStreamConfig,
+    dofs_per_box: int,
+    operator_bytes: int,
+    traversal_plan: TraversalPlan | None,
+    queue: Any | None,
+    target_chunks: int | None,
+    profile: bool,
+    prefer_loopty_ooc: bool,
+    pinned_staging: bool | None,
+) -> _CachedList1Bundle:
+    """Return a cached or newly built ``(plan, contexts, driver)`` bundle."""
+    q_is_ctx, q_tok = _queue_cache_token(queue)
+    tplan_tok = id(traversal_plan) if traversal_plan is not None else 0
+    subkey = (
+        config,
+        int(dofs_per_box),
+        int(operator_bytes),
+        target_chunks,
+        tplan_tok,
+        q_is_ctx,
+        q_tok,
+        bool(profile),
+        bool(prefer_loopty_ooc),
+        pinned_staging,
+    )
+    geom_id = id(geom)
+    global_key = (geom_id, subkey)
+
+    with _STREAM_CACHE_LOCK:
+        per_geom = _get_geom_cache(geom, create=False)
+        if per_geom is not None and subkey in per_geom:
+            bundle = per_geom[subkey]
+            tplan_ok = (
+                traversal_plan is None
+                if bundle.tplan_ref is None
+                else (bundle.tplan_ref() is traversal_plan)
+            )
+            queue_ok = _driver_matches_queue(
+                bundle.driver, queue, queue_is_context=bundle.queue_is_context
+            )
+            if not bundle.driver.is_closed and tplan_ok and queue_ok:
+                per_geom.move_to_end(subkey)
+                if global_key in _GLOBAL_STREAM_LRU:
+                    _GLOBAL_STREAM_LRU.move_to_end(global_key)
+                return bundle
+            per_geom.pop(subkey).driver.close()
+            _GLOBAL_STREAM_LRU.pop(global_key, None)
+
+    plan = plan_subtree_stream(
+        geom,
+        config=config,
+        dofs_per_box=dofs_per_box,
+        operator_bytes=operator_bytes,
+        halo_scope="list1",
+        traversal_plan=traversal_plan,
+        queue=queue,
+        target_chunks=target_chunks,
+    )
+    contexts = tuple(_build_chunk_list1_contexts(plan))
+    driver = OutOfCoreSubtreeDriver(
+        plan,
+        queue=queue,
+        profile=profile,
+        prefer_loopty_ooc=prefer_loopty_ooc,
+        pinned_staging=pinned_staging,
+    )
+    bundle = _CachedList1Bundle(
+        plan=plan,
+        list1_contexts=contexts,
+        driver=driver,
+        tplan_ref=(
+            weakref.ref(traversal_plan) if traversal_plan is not None else None
+        ),
+        queue_is_context=q_is_ctx,
+    )
+
+    with _STREAM_CACHE_LOCK:
+        per_geom = _get_geom_cache(geom, create=True)
+        assert per_geom is not None
+        per_geom[subkey] = bundle
+        per_geom.move_to_end(subkey)
+        _GLOBAL_STREAM_LRU[global_key] = (weakref.ref(geom), subkey)
+        _GLOBAL_STREAM_LRU.move_to_end(global_key)
+
+        while len(per_geom) > _MAX_PER_GEOM_STREAM_CACHE:
+            ev_subkey, ev_bundle = per_geom.popitem(last=False)
+            ev_bundle.driver.close()
+            _GLOBAL_STREAM_LRU.pop((geom_id, ev_subkey), None)
+
+        while len(_GLOBAL_STREAM_LRU) > _MAX_GLOBAL_STREAM_CACHE:
+            _, (ev_gref, ev_subkey) = _GLOBAL_STREAM_LRU.popitem(last=False)
+            ev_geom = ev_gref()
+            if ev_geom is not None:
+                ev_map = _get_geom_cache(ev_geom, create=False)
+                if ev_map is not None and ev_subkey in ev_map:
+                    ev_map.pop(ev_subkey).driver.close()
+
+    return bundle
+
+
 def stream_list1_out_of_core(
     geom: NativeTreeGeometry,
     src_values: np.ndarray,
@@ -1787,14 +2788,28 @@ def stream_list1_out_of_core(
     out_values: np.ndarray | None = None,
     operator_bytes: int = 0,
     traversal_plan: TraversalPlan | None = None,
+    plan: SubtreeChunkPlan | None = None,
+    driver: OutOfCoreSubtreeDriver | None = None,
+    list1_contexts: Sequence[List1ChunkContext] | None = None,
+    target_chunks: int | None = None,
+    zero_outputs: bool | None = None,
+    pinned_staging: bool | None = None,
+    use_cache: bool = True,
     profile: bool = False,
-    prefer_loopty_ooc: bool = True,
+    prefer_loopty_ooc: bool = False,
 ) -> tuple[np.ndarray, SubtreeChunkPlan, StreamRunStats]:
     """Evaluate a List-1 near-field volume operator out-of-core via Morton halos.
 
     Partitions leaf boxes in DFS Morton order into VRAM-bounded chunks,
     extracts exact List-1 surface halos via ``extract_subtree_halos``, and
     streams chunks through ``OutOfCoreSubtreeDriver``.
+
+    Repeated calls with the same ``geom``, ``config``, and ``queue`` automatically
+    reuse the pre-built ``SubtreeChunkPlan``, per-chunk ``List1ChunkContext``
+    descriptors, and pre-allocated ``OutOfCoreSubtreeDriver`` ring buffers via
+    a bounded weakref-keyed cache (immune to ``id()`` ABA reuse). Callers may
+    also pass an explicit pre-built ``plan=`` or ``driver=`` directly, or set
+    ``use_cache=False`` to bypass caching.
 
     ``interaction_fn`` may use either of two signatures:
 
@@ -1803,7 +2818,10 @@ def stream_list1_out_of_core(
            interaction_fn(list1_ctx, src_dev, halo_src_dev, out_dev, queue, wait_for)
 
        Writes chunk results into ``out_dev`` in-place and optionally returns
-       an OpenCL ``Event`` chained directly into D2H.
+       an OpenCL ``Event`` chained directly into D2H. Pass
+       ``zero_outputs=False`` (or set ``interaction_fn.overwrites_output = True``)
+       when the kernel completely overwrites ``out_dev`` to skip redundant
+       device zero-fills.
     2. **Pairwise host interaction kernel (3 or 4 positional arguments)**::
 
            interaction_fn(pair_t_boxes, pair_s_boxes, pair_src_values)
@@ -1817,14 +2835,96 @@ def stream_list1_out_of_core(
             f"src_values must be at least 1D, got shape {src_values.shape!r}"
         )
     dof_shape = tuple(int(d) for d in src_values.shape[1:])
-    plan = plan_subtree_stream(
-        geom, config=config, dofs_per_box=math.prod(dof_shape) if dof_shape else 1,
-        operator_bytes=operator_bytes, halo_scope="list1",
-        traversal_plan=traversal_plan, queue=queue,
-    )
-    list1_contexts = _build_chunk_list1_contexts(plan)
+    dofs_per_box = math.prod(dof_shape) if dof_shape else 1
+
+    owns_transient_driver = False
+    if driver is not None:
+        if plan is not None and driver.plan is not plan:
+            raise ValueError(
+                "explicit plan does not match driver.plan in "
+                "stream_list1_out_of_core"
+            )
+        active_plan = driver.plan
+        active_driver = driver
+        active_contexts: Sequence[List1ChunkContext] = (
+            tuple(list1_contexts)
+            if list1_contexts is not None
+            else _get_or_build_plan_list1_contexts(active_plan, use_cache=use_cache)
+        )
+    elif plan is not None:
+        active_plan = plan
+        active_contexts = (
+            tuple(list1_contexts)
+            if list1_contexts is not None
+            else _get_or_build_plan_list1_contexts(active_plan, use_cache=use_cache)
+        )
+        active_driver = _get_or_build_plan_driver(
+            active_plan,
+            queue=queue,
+            profile=profile,
+            prefer_loopty_ooc=prefer_loopty_ooc,
+            pinned_staging=pinned_staging,
+            use_cache=use_cache,
+        )
+        owns_transient_driver = not use_cache
+    elif use_cache:
+        bundle = _get_or_build_list1_bundle(
+            geom,
+            config=config,
+            dofs_per_box=dofs_per_box,
+            operator_bytes=operator_bytes,
+            traversal_plan=traversal_plan,
+            queue=queue,
+            target_chunks=target_chunks,
+            profile=profile,
+            prefer_loopty_ooc=prefer_loopty_ooc,
+            pinned_staging=pinned_staging,
+        )
+        active_plan = bundle.plan
+        active_contexts = (
+            tuple(list1_contexts)
+            if list1_contexts is not None
+            else bundle.list1_contexts
+        )
+        active_driver = bundle.driver
+    else:
+        active_plan = plan_subtree_stream(
+            geom,
+            config=config,
+            dofs_per_box=dofs_per_box,
+            operator_bytes=operator_bytes,
+            halo_scope="list1",
+            traversal_plan=traversal_plan,
+            queue=queue,
+            target_chunks=target_chunks,
+        )
+        active_contexts = (
+            tuple(list1_contexts)
+            if list1_contexts is not None
+            else tuple(_build_chunk_list1_contexts(active_plan))
+        )
+        active_driver = OutOfCoreSubtreeDriver(
+            active_plan,
+            queue=queue,
+            profile=profile,
+            prefer_loopty_ooc=prefer_loopty_ooc,
+            pinned_staging=pinned_staging,
+        )
+        owns_transient_driver = True
+
     n_pos = _count_positional_params(interaction_fn)
     is_device_chunk_fn = n_pos is None or n_pos >= 6
+
+    if zero_outputs is None:
+        if not is_device_chunk_fn:
+            # Pairwise host wrapper always writes a full fresh out_host array.
+            resolved_zero_outputs = False
+        else:
+            resolved_zero_outputs = not bool(
+                getattr(interaction_fn, "overwrites_output", False)
+            )
+    else:
+        resolved_zero_outputs = bool(zero_outputs)
 
     def _eval_chunk(
         chunk_spec: SubtreeChunkSpec,
@@ -1834,7 +2934,7 @@ def stream_list1_out_of_core(
         q: Any,
         wait_for: Any,
     ) -> Any:
-        ctx = list1_contexts[chunk_spec.chunk_index]
+        ctx = active_contexts[chunk_spec.chunk_index]
         if is_device_chunk_fn:
             return interaction_fn(ctx, src_dev, halo_src_dev, out_dev, q, wait_for)
 
@@ -1886,13 +2986,17 @@ def stream_list1_out_of_core(
         np.copyto(out_dev, out_host)
         return None
 
-    driver = OutOfCoreSubtreeDriver(
-        plan, queue=queue, profile=profile, prefer_loopty_ooc=prefer_loopty_ooc
-    )
-    out_arr, stats = driver.execute(
-        src_values, _eval_chunk, out_values=out_values, zero_outputs=True
-    )
-    return out_arr, plan, stats
+    try:
+        out_arr, stats = active_driver.execute(
+            src_values,
+            _eval_chunk,
+            out_values=out_values,
+            zero_outputs=resolved_zero_outputs,
+        )
+    finally:
+        if owns_transient_driver:
+            active_driver.close()
+    return out_arr, active_plan, stats
 
 
 # }}}
@@ -1912,6 +3016,7 @@ __all__ = [
     "TrackedDeviceAllocator",
     "VRAMBudgetExceeded",
     "VRAMBudgetExceededError",
+    "clear_stream_cache",
     "plan_subtree_stream",
     "stream_list1_out_of_core",
 ]
