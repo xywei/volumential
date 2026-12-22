@@ -43,10 +43,10 @@ from loopty import (
     Real,
     Rows,
     Schedule,
-    Scratch,
     kernel,
     reduce_min,
     reduce_sum,
+    scratch,
 )
 from loopty.math import abs as labs, exp2, ipow, where
 from meshmode.array_context import (
@@ -325,13 +325,13 @@ def volume_interp_pair(
     pair_box: Arr[Fin[n_pairs], Fin[n_boxes]],  # noqa: F821
     pair_val: Arr[Fin[n_pairs], T_out],  # noqa: F821
     pair_valid: Arr[Fin[n_pairs], np.int32],  # noqa: F821
-    tplt: Scratch[Fin[n_pairs], Fin[dim], np.float64],  # noqa: F821
-    denom: Scratch[Fin[n_pairs], Fin[dim], np.float64],  # noqa: F821
-    has_exact: Scratch[Fin[n_pairs], Fin[dim], np.float64],  # noqa: F821
     *,
     dim: Const[int] = 2,
 ):
     """Evaluate tensor-product barycentric Lagrange interpolation per ``(target, box)`` pair."""
+    tplt = scratch((pair_val.dom, dim), np.float64)
+    denom = scratch((pair_val.dom, dim), np.float64)
+    has_exact = scratch((pair_val.dom, dim), np.float64)
     for ipair in pair_val.dom:
         tpid = pair_tpid[ipair]
         bid = pair_box[ipair]
@@ -459,14 +459,14 @@ def box_mode_match(
     tol: np.float64,
     box_mode_ids: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
     box_unmatched: Arr[Fin[n_tboxes], Fin[n_modes], np.int64],  # noqa: F821
-    tplt_buf: Scratch[Fin[n_tboxes], Fin[n_modes], Fin[dim], np.float64],  # noqa: F821
-    min_d_buf: Scratch[Fin[n_tboxes], Fin[n_modes], Fin[dim], np.float64],  # noqa: F821
-    best_r_buf: Scratch[Fin[n_tboxes], Fin[n_modes], Fin[dim], np.int64],  # noqa: F821
     *,
     dim: Const[int] = 2,
 ):
     """Match each box particle to its nearest tensor-product interpolation mode on device."""
     q_order = interp_points_1d.dom.size
+    tplt_buf = scratch((tbox_valid.dom, box_mode_ids.dom[0], dim), np.float64)
+    min_d_buf = scratch((tbox_valid.dom, box_mode_ids.dom[0], dim), np.float64)
+    best_r_buf = scratch((tbox_valid.dom, box_mode_ids.dom[0], dim), np.int64)
     for ib in tbox_valid.dom:
         bid = target_boxes[ib]
         valid = tbox_valid[ib] != 0

@@ -994,7 +994,7 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
         _assert_all_obligations_decided(
             oracle,
             tables_list1.list1_canon_local_gpu.specialize(
-                T_work=np.float64, accumulate=accum
+                work_dtype="float64", accumulate=accum
             ),
             [
                 tables_list1.list1_canon_local_gpu_schedule(

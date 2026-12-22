@@ -211,7 +211,7 @@ Execution then runs entirely on device via two checked `loopty 0.8` kernels in
 1. `volume_interp_pair` maps each `(target, box)` pair to local reference
    coordinates in $[0, 1]^d$ and evaluates tensor-product barycentric Lagrange
    interpolation over the box's $q^d$ Gauss–Legendre nodes using private
-   `Scratch` arrays for the per-axis denominators and exact-node guards.
+   `scratch(...)` arrays for the per-axis denominators and exact-node guards.
 2. `volume_interp_reduce` reduces over each target's `Ragged["near"]` candidate
    list, averaging all valid box hits (`multiplicity[tpid]`) and casting to the
    requested output dtype:
