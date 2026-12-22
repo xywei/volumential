@@ -340,6 +340,21 @@ def test_extract_subtree_halos_scopes_and_precomputed_exact_parity(
         assert ss.list4_halo_boxes.size == 0
         assert np.array_equal(ps.all_halo_boxes, fs.list1_halo_boxes)
 
+    # Verify single partial chunk with precomputed_pairs still finds external halos.
+    partial_chunk = [(0, max(1, n_b // 2))]
+    p_full = extract_subtree_halos(
+        geom, partial_chunk, plan=tplan, ordering="morton", scopes=("list1",)
+    )
+    p_pre = extract_subtree_halos(
+        geom,
+        partial_chunk,
+        plan=tplan,
+        ordering="morton",
+        scopes=("list1",),
+        precomputed_pairs={"list1": l1_pairs},
+    )
+    assert np.array_equal(p_pre[0].list1_halo_boxes, p_full[0].list1_halo_boxes)
+
     with pytest.raises(ValueError, match="unsupported halo scopes"):
         extract_subtree_halos(geom, chunks, plan=tplan, scopes=("list99",))
 

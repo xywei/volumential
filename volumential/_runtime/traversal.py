@@ -2933,7 +2933,7 @@ def _extract_disjoint_halos_from_pairs(
 ) -> list[np.ndarray]:
     """Extract sorted unique external source halos per chunk in one O(nnz) pass."""
     empty = np.empty(0, dtype=np.int32)
-    if t_ids.size == 0 or n_chunks <= 1:
+    if t_ids.size == 0 or n_chunks == 0:
         return [empty] * n_chunks
     tc = chunk_of_box[t_ids]
     sc = chunk_of_box[s_ids]
