@@ -1036,7 +1036,10 @@ def test_volume_fmm_3d_laplace_derivative_invariants(fp64_queue, shared_table_ca
     q_order, nlevels, base = 2, 3, LaplaceKernel(3)
     t_scalar = shared_table_cache(3, "Laplace", q_order, queue=fp64_queue)
     t_dx = shared_table_cache(3, "Laplace-Dx", q_order, nlevels, queue=fp64_queue)
-    t_sdx = shared_table_cache(3, "Laplace-SrcDx", q_order, nlevels, queue=fp64_queue)
+    # not a name the table manager registers: the request brings its kernel
+    t_sdx = shared_table_cache(
+        3, "Laplace-SrcDx", q_order, nlevels, queue=fp64_queue, sumpy_knl=AxisSourceDerivative(0, base)
+    )
 
     # 1) Source vs target derivative antisymmetry (full & far)
     c_tgt = _run_3d_case(fp64_queue, t_dx, q_order=q_order, nlevels=nlevels, fmm_order=10, out_knl=AxisTargetDerivative(0, base), alpha=20.0)

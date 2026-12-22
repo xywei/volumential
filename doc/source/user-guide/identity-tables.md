@@ -19,24 +19,24 @@ than Duffy at its default quadrature orders; see
 The table manager's automatic builder (`builder="auto"`, the default of
 {meth}`~volumential.tables.cache.NearFieldInteractionTableManager.get_table`)
 builds the pairs of
-{data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS` (the
-3D and 2D Laplace and biharmonic tables and the 2D gradients) by this
-module when the request is one it builds:
+{data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`, all
+the tables above, by this module when the request is one it builds:
 
-- an order up to the configuration's `max_q_order` (16 by default; see
-  {func}`~volumential.tables.identity.layout.max_identity_order`);
-- a table dtype that float64 casts to safely (`float64`, `complex128`);
-- no Duffy configuration (`build_config`), no `sumpy_knl`, no kernel
-  arguments, and no other request option besides `dtype` and
-  `identity_config`;
+- an order up to
+  {func}`~volumential.tables.identity.layout.max_identity_order`: the
+  configuration's `max_q_order` (16 by default), and 14 for the 3D
+  gradients;
+- a table dtype of `float64` or `complex128`, or of `float32` or
+  `complex64`, whose tables are the double-precision ones rounded;
+- no `sumpy_knl` other than the `kernel_type`'s own kernel, no kernel
+  arguments, no Duffy configuration (`build_config`), and no other request
+  option besides `dtype` and `identity_config`;
 - no table option on the manager besides `progress_bar`, `queue`, `cl_ctx`,
   `verbose` and `use_symmetry=True`.
 
 Any other request, an order-17 Laplace table for instance, is built by
-Duffy quadrature. The 3D gradient tables stay on Duffy quadrature under the
-automatic builder; `builder="identity"` or
-{func}`~volumential.tables.identity.layout.register_identity_table` builds
-them by the identity. `builder="identity"` builds the table of the
+Duffy quadrature; {ref}`requests-auto-builds-by-identity` lists the cases.
+`builder="identity"` builds the table of the
 `kernel_type`'s own kernel, without kernel arguments: it refuses a
 `sumpy_knl` that is another kernel, or kernel arguments, with `ValueError`.
 Duffy quadrature remains the reference.
@@ -147,10 +147,7 @@ with NearFieldInteractionTableManager("nft2d.sqlite", root_extent=1.0) as mgr:
         register_identity_table(mgr, 2, kernel_type, 8)
 ```
 
-For the 3D gradients this is the way to have the identity's tables served,
-since the automatic builder builds them by Duffy quadrature; a registered
-record is served to any later request for its slot without a
-`build_config`:
+In 3D the same goes for the potential and its gradients:
 
 ```python
 with NearFieldInteractionTableManager("nft3d.sqlite", root_extent=1.0) as mgr:
@@ -175,13 +172,8 @@ would have requested.
 
 A later request for the same slot that passes a `build_config` is not served
 from the record, which stores none: a writable manager builds that request's
-table by Duffy quadrature, and a read-only one raises `RuntimeError`. Where
-the automatic builder builds the slot by the identity, the Duffy table is
-returned and the record stays; for the 3D gradients, which the automatic
-builder builds by Duffy quadrature, the Duffy table replaces the record once
-that build and the cache write succeed, so request them without a
-`build_config` to keep the identity-built tables
-({ref}`cached-records-under-auto`). Registration itself needs a writable
+table by Duffy quadrature and returns it, and the record stays
+({ref}`cached-records-under-auto`); a read-only one raises `RuntimeError`. Registration itself needs a writable
 manager: a read-only one raises `RuntimeError` before anything is built.
 
 ### Large payloads and older caches
@@ -243,10 +235,9 @@ with NearFieldInteractionTableManager("bh.sqlite", root_extent=1.0) as mgr:
         register_identity_table(mgr, 3, "Biharmonic", 6, source_box_level=level)
 ```
 
-{class}`~volumential.source.VolumePotentialSource` does not make those
-requests: it asks its manager for a biharmonic table under the kernel's
-`repr`, which these records do not match, so it does not load them. Pass
-the tables directly, as above, for that solve.
+{class}`~volumential.source.VolumePotentialSource` makes those requests, one
+per level of its active leaves, so it loads the registered records, and its
+manager builds by the identity any level the cache does not hold.
 
 ## Rows at arbitrary targets
 

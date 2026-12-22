@@ -16,7 +16,12 @@ import pytest
 import pyopencl.array as cla
 from meshmode.dof_array import DOFArray
 from pytential import bind, sym
-from sumpy.kernel import BiharmonicKernel, LaplaceKernel, YukawaKernel
+from sumpy.kernel import (
+    AxisTargetDerivative,
+    BiharmonicKernel,
+    LaplaceKernel,
+    YukawaKernel,
+)
 
 from volumential import (
     DuffyBuildConfig,
@@ -141,6 +146,7 @@ def test_default_table_cache_dir_xdg_and_fallback(fp64_queue, tmp_path, monkeypa
         (2, "Laplace-Dx", 2.0, 0),
         (2, "Biharmonic", 1.0, 1),
         (3, "Laplace", 1.0, 0),
+        (3, "Laplace-Dz", 2.0, 0),
         (3, "Biharmonic", 2.0, 1),
     ],
 )
@@ -237,6 +243,33 @@ def test_volume_potential_source_biharmonic_uses_canonical_cache_key(
             "SELECT kernel_type FROM nearfield_cache WHERE dim=?", (dim,)
         ).fetchall()
         assert [r[0] for r in row] == ["Biharmonic"]
+
+
+def test_volume_potential_source_3d_gradients_use_identity_tables(
+    fp64_queue, tmp_path
+):
+    """VolumePotentialSource gets the 3D Laplace gradient tables by the identity."""
+    actx = create_array_context(fp64_queue)
+    kwargs = {"q_order": 2, "nlevels": 2, "dim": 3}
+    vol_src = VolumePotentialSource.from_box(
+        actx, table_cache_path=tmp_path / "gradient_source.sqlite", **kwargs
+    )
+    for axis in range(3):
+        knl = AxisTargetDerivative(axis, LaplaceKernel(3))
+        tbl = vol_src._get_table_for_kernel(knl, {}, fp64_queue)
+        assert getattr(tbl, "provenance_method", None) == "identity"
+        assert tbl.integral_knl == knl
+
+    # a source with a build_config asks for Duffy quadrature
+    duffy_src = VolumePotentialSource.from_box(
+        actx, table_cache_path=tmp_path / "gradient_source_duffy.sqlite",
+        build_config=DuffyBuildConfig(regular_quad_order=6, radial_quad_order=21),
+        **kwargs,
+    )
+    tbl = duffy_src._get_table_for_kernel(
+        AxisTargetDerivative(0, LaplaceKernel(3)), {}, fp64_queue
+    )
+    assert tbl.build_method == "DuffyRadial"
 
 
 # }}}

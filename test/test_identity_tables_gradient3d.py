@@ -21,9 +21,9 @@ kernel on tensor rows.  These tests check
   the derivative axis carries), the axis and reflection symmetries, the level
   law, the cache round trip with provenance;
 * the support matrix: the order limit and the strict refusals above it, the
-  table manager's automatic builder keeping Duffy quadrature for these
-  kernels, the route switch and the refusal of a row without an admissible
-  route.
+  table manager's automatic builder taking these kernels to the identity up
+  to that limit, with the same bits, the route switch and the refusal of a
+  row without an admissible route.
 """
 
 from __future__ import annotations
@@ -622,24 +622,50 @@ def test_register_and_reload_through_the_manager(tmp_path):
         register_identity_table(ro, 3, "Laplace-Dx", q)
 
 
-def test_the_automatic_builder_keeps_duffy_for_the_3d_gradients(tmp_path):
+def test_the_automatic_builder_takes_the_3d_gradients_up_to_their_limit(tmp_path):
     from volumential.tables.cache import (
         NearFieldInteractionTableManager,
         TableRequest,
     )
 
-    assert set(AUTOMATIC_IDENTITY_KERNELS) == set(SUPPORTED_IDENTITY_KERNELS) - {
-        (3, name) for name in KERNELS}
+    assert set(AUTOMATIC_IDENTITY_KERNELS) == set(SUPPORTED_IDENTITY_KERNELS)
     path = str(tmp_path / "nft.sqlite")
     with NearFieldInteractionTableManager(path, root_extent=1.0,
                                           progress_bar=False) as mgr:
-        for q in (1, 3, 12, 13):
+        for q in (1, 3, 12, 14, 15, 16):
             for name in KERNELS:
                 req = TableRequest.from_args(3, name, q)
-                assert not mgr._should_use_identity_builder(req, "auto", {})
-                assert mgr._should_use_identity_builder(req, "identity", {})
+                # above the gradients' limit Duffy quadrature builds them
+                assert mgr._should_use_identity_builder(req, "auto", {}) == (
+                    q <= max_identity_order(3, name))
             req = TableRequest.from_args(3, "Laplace", q)
             assert mgr._should_use_identity_builder(req, "auto", {})
+
+
+@pytest.mark.parametrize("q", [
+    1, 2, 3, *(pytest.param(q, marks=FULL) for q in range(4, 15))])
+def test_automatic_tables_are_bitwise_the_identity_builders(tmp_path, q):
+    from volumential.tables.cache import NearFieldInteractionTableManager
+
+    # at the two largest orders one component stands for the three: whole
+    # tables there take about a minute and 1.5 GiB each
+    for kernel_type in KERNELS if q <= 12 else KERNELS[:1]:
+        tables = {}
+        for builder in ("auto", "identity"):
+            path = tmp_path / f"{kernel_type}-{builder}.sqlite"
+            with NearFieldInteractionTableManager(
+                    str(path), root_extent=1.0, progress_bar=False) as mgr:
+                # no queue: neither builder needs OpenCL
+                tables[builder], recomputed = mgr.get_table(
+                    3, kernel_type, q, builder=builder)
+                assert recomputed
+                assert mgr.last_compute_timings["builder"] == "identity"
+            path.unlink()
+        ids_a, vals_a = tables["auto"].get_reduced_table_data()
+        ids_i, vals_i = tables["identity"].get_reduced_table_data()
+        assert tables["auto"].provenance_method == "identity"
+        np.testing.assert_array_equal(ids_a, ids_i)
+        np.testing.assert_array_equal(vals_a, vals_i)
 
 
 def test_certificate_and_provenance_are_consistent():
