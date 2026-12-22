@@ -117,13 +117,16 @@ _STREAM_GEMM_L2_THRESHOLD_BYTES: int = 16 * 1024 * 1024
     tile_h,
     wg_h,
     n_orbits,
+    n_rhs,
+    n_kg,
+    tile_k,
 ) = dims(
     "n_boxes n_q n_modes n_src n_x_boxes n_in n_out n_out_boxes "
     "n_par n_oct n_pts n_active_boxes n_cases n_tgt n_tboxes n_b "
     "max_pairs n_loc_boxes n_copy n_lev_boxes n_slice n_g n_p tile_b k_max "
     "n_h_tiles n_m_tiles reg_b wg_y reg_h wg_x tile_m n_src_pad n_tgt_pad "
     "n_slots n_lanes reg_m wg_m n_m_pad n_k_pad n_n_pad n_t_tgt n_rank "
-    "n_sb tile_h wg_h n_orbits"
+    "n_sb tile_h wg_h n_orbits n_rhs n_kg tile_k"
 )
 
 
@@ -4182,6 +4185,1494 @@ def run_gather_scale_slice(
 # }}}
 
 
+# {{{ Batched multi-RHS PDE-conforming Loopty GEMM kernels, schedules & runners
+
+
+@kernel
+def pde_extract_modes_batch_box_scale(
+    x: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_q], T_val],
+    mode_idx: Arr[Fin[n_modes], Fin[n_q]],
+    box_scale: Arr[Fin[n_boxes], T_val],
+    out: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_modes], T_val],
+):
+    """Gather selected Chebyshev modes across ``n_rhs`` RHSs with per-box scaling."""
+    for b in out.dom:
+        for k in out.dom[b]:
+            sc = box_scale[b]
+            for m in out.dom[b, k]:
+                out[b, k, m] = sc * x[b, k, mode_idx[m]]
+
+
+@kernel
+def pde_octant_butterfly_scatter_batch(
+    y_oct: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_par], Fin[n_oct], T_val],
+    node_oct_idx: Arr[Fin[n_q], Fin[n_oct]],
+    node_par_signs: Arr[Fin[n_q], Fin[n_par], T_val],
+    tgt_gidx: Arr[Fin[n_boxes], Fin[n_q], Distinct[Fin[n_pts]]],
+    pot: Arr[Fin[n_rhs], Fin[n_pts], T_out],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Reconstruct ``q^d`` GL values from positive-octant sectors across ``n_rhs`` RHSs."""
+    for b in tgt_gidx.dom:
+        for k in pot.dom:
+            for t in tgt_gidx.dom[b]:
+                val = reduce_sum(
+                    node_par_signs[t, s] * y_oct[b, k, s, node_oct_idx[t]]
+                    for s in y_oct.dom[0, 0]
+                )
+                if accumulate:
+                    pot[k, tgt_gidx[b, t]] += val
+                else:
+                    pot[k, tgt_gidx[b, t]] = val
+
+
+@kernel
+def pde_box_disp_mass_batch(
+    src_act: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_src], T_val],
+    disp_w_src: Arr[Fin[n_src], T_val],
+    box_scale: Arr[Fin[n_boxes], T_val],
+    out: Arr[Fin[n_boxes], Fin[n_rhs], T_val],
+):
+    """Compute per-box 2D Laplace rank-1 displacement masses for ``n_rhs`` RHSs."""
+    for b in out.dom:
+        sc = box_scale[b]
+        for k in out.dom[b]:
+            out[b, k] = sc * reduce_sum(
+                disp_w_src[m] * src_act[b, k, m] for m in disp_w_src.dom
+            )
+
+
+@kernel
+def pde_compressed_list1_add_disp_batch(
+    pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
+    box_disp_mass: Arr[Fin[n_active_boxes], Fin[n_rhs], T_val],
+    u_H_col0: Arr[Fin[n_tboxes], Fin[n_rhs], T_val],
+):
+    """Add per-pair 2D Laplace rank-1 displacement masses into ``u_H[:, :, 0]``."""
+    for ti in u_H_col0.dom:
+        for k in u_H_col0.dom[ti]:
+            u_H_col0[ti, k] += reduce_sum(
+                box_disp_mass[pair_sbox[ti, p], k] for p in pair_sbox.dom[ti]
+            )
+
+
+@kernel
+def pde_direct_add_l2p_batch(
+    local_exps: Arr[Fin[n_rhs], Fin[n_loc_boxes], Fin[n_copy], T_in],
+    tgt_pos: Arr[Fin[n_lev_boxes], Distinct[Fin[n_tboxes]]],
+    loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
+    h_scale: Arr[Fin[n_copy], T_scale],
+    u_H: Arr[Fin[n_tboxes], Fin[n_rhs], Fin[n_copy], T_out],
+):
+    """Add ``rscale``-scaled local-expansion prefix into batched ``u_H``."""
+    for b in tgt_pos.dom:
+        for k in local_exps.dom:
+            for h in h_scale.dom:
+                u_H[tgt_pos[b], k, h] += h_scale[h] * local_exps[k, loc_idx[b], h]
+
+
+@kernel
+def pde_gather_scale_slice_batch(
+    local_exps: Arr[Fin[n_rhs], Fin[n_loc_boxes], Fin[n_slice], T_in],
+    loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
+    slice_scale: Arr[Fin[n_slice], T_scale],
+    slice_out: Arr[Fin[n_lev_boxes], Fin[n_rhs], Fin[n_slice], T_out],
+):
+    """Gather and scale a column slice of batched local expansions into ``(n_lev, K, n_slice)``."""
+    for b in loc_idx.dom:
+        for k in local_exps.dom:
+            for j in slice_scale.dom:
+                slice_out[b, k, j] = slice_scale[j] * local_exps[k, loc_idx[b], j]
+
+
+@kernel
+def pde_orbit_list1_batch_csr_cpu(
+    n_kg: Nat,
+    k_offset: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
+    T_orbits: Arr[Fin[n_orbits], Fin[n_src], Fin[n_tgt], T_val],
+    src_perm: Arr[Fin[n_src], Fin[n_src]],
+    src_par: Arr[Fin[n_src], np.uint8],
+    tgt_par: Arr[Fin[n_tgt], np.uint8],
+    pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
+    pair_oid: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_orbits]],
+    pair_bcode: Arr[Fin[n_tboxes], Ragged("pairs"), np.uint8],
+    pair_scale: Arr[Fin[n_tboxes], Ragged("pairs"), T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_rhs], Fin[n_tgt], T_val],
+    *,
+    tile_k: Const[int] = 4,
+):
+    """CPU AVX-512 unit-stride orbit-resident List 1 CSR GEMM over ``tile_k`` RHSs.
+
+    Accumulates into pre-zeroed ``u_H``, loading each row slice of
+    ``T_orbits[oid, m, h]`` once with unit stride over ``h`` and updating
+    ``tile_k`` contiguous L1-resident right-hand sides.
+    """
+    for ti in pair_sbox.dom:
+        for kg in Fin[n_kg]:
+            if k_offset >= 0 and k_offset + kg * tile_k + tile_k <= n_rhs:
+                for p in pair_sbox.dom[ti]:
+                    sbox = pair_sbox[ti, p]
+                    oid = pair_oid[ti, p]
+                    bc = pair_bcode[ti, p]
+                    sc = pair_scale[ti, p]
+                    for m in src_perm.dom:
+                        m_src = src_perm[m]
+                        s_sgn = sc * _bd_parity_sign_expr(bc, src_par[m])
+                        a = scratch((tile_k,), dtype=T_val)
+                        for ka in a.dom:
+                            a[ka] = s_sgn * src_l2[
+                                sbox, k_offset + kg * tile_k + ka, m_src
+                            ]
+                        for h in u_H.dom[0, 0]:
+                            t_v = (
+                                _bd_parity_sign_expr(bc, tgt_par[h])
+                                * T_orbits[oid, m, h]
+                            )
+                            for ki in a.dom:
+                                u_H[ti, k_offset + kg * tile_k + ki, h] += a[ki] * t_v
+
+
+@kernel
+def pde_orbit_list1_batch_csr_gpu(
+    n_kg: Nat,
+    k_offset: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
+    T_orbits: Arr[Fin[n_orbits], Fin[n_src], Fin[n_tgt], T_val],
+    src_perm: Arr[Fin[n_src], Fin[n_src]],
+    src_par: Arr[Fin[n_src], np.uint8],
+    tgt_par: Arr[Fin[n_tgt], np.uint8],
+    pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
+    pair_oid: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_orbits]],
+    pair_bcode: Arr[Fin[n_tboxes], Ragged("pairs"), np.uint8],
+    pair_scale: Arr[Fin[n_tboxes], Ragged("pairs"), T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_rhs], Fin[n_tgt], T_val],
+    *,
+    tile_k: Const[int] = 4,
+):
+    """GPU register-tiled orbit-resident List 1 CSR GEMM over ``tile_k`` RHSs.
+
+    Holds ``tile_k`` accumulators in private registers across all CSR neighbors
+    and writes ``u_H`` once per target harmonic, reusing every coalesced
+    ``T_orbits[oid, m, h]`` load ``tile_k`` times.
+    """
+    for ti in pair_sbox.dom:
+        for kg in Fin[n_kg]:
+            if k_offset >= 0 and k_offset + kg * tile_k + tile_k <= n_rhs:
+                for h in u_H.dom[0, 0]:
+                    acc = scratch((tile_k,), dtype=T_val)
+                    for k0 in acc.dom:
+                        acc[k0] = 0.0
+                    for p in pair_sbox.dom[ti]:
+                        sbox = pair_sbox[ti, p]
+                        oid = pair_oid[ti, p]
+                        bc = pair_bcode[ti, p]
+                        t_sgn = pair_scale[ti, p] * _bd_parity_sign_expr(bc, tgt_par[h])
+                        for m in src_perm.dom:
+                            m_src = src_perm[m]
+                            w_v = (
+                                t_sgn * _bd_parity_sign_expr(bc, src_par[m])
+                            ) * T_orbits[oid, m, h]
+                            for ki in acc.dom:
+                                acc[ki] += (
+                                    src_l2[sbox, k_offset + kg * tile_k + ki, m_src]
+                                    * w_v
+                                )
+                    for ko in acc.dom:
+                        u_H[ti, k_offset + kg * tile_k + ko, h] = acc[ko]
+
+
+@kernel
+def pde_orbit_list1_batch_tiled(
+    n_h: Nat,
+    h_offset: Nat,
+    n_kg: Nat,
+    k_offset: Nat,
+    b_code: np.uint8,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
+    T_orb: Arr[Fin[n_src], Fin[n_tgt], T_val],
+    src_perm: Arr[Fin[n_src], Fin[n_src]],
+    src_par: Arr[Fin[n_src], np.uint8],
+    tgt_par: Arr[Fin[n_tgt], np.uint8],
+    tbox_idx: Arr[Fin[n_b], Distinct[Fin[n_tboxes]]],
+    sbox_idx: Arr[Fin[n_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_rhs], Fin[n_tgt], T_val],
+    *,
+    tile_k: Const[int] = 4,
+):
+    """Step-based orbit-resident batched GEMM kernel sharing ``T_orb`` across ``tile_k`` RHSs."""
+    for b in tbox_idx.dom:
+        for kg in Fin[n_kg]:
+            if k_offset >= 0 and k_offset + kg * tile_k + tile_k <= n_rhs:
+                for h in Fin[n_h]:
+                    if h_offset >= 0 and h_offset + h < n_tgt:
+                        acc = scratch((tile_k,), dtype=T_val)
+                        for k0 in acc.dom:
+                            acc[k0] = 0.0
+                        sbox = sbox_idx[b]
+                        for m in src_perm.dom:
+                            m_src = src_perm[m]
+                            t_v = (
+                                _bd_parity_sign_expr(b_code, src_par[m])
+                                * T_orb[m, h_offset + h]
+                            )
+                            for ki in acc.dom:
+                                acc[ki] += (
+                                    src_l2[sbox, k_offset + kg * tile_k + ki, m_src]
+                                    * t_v
+                                )
+                        t_sgn = scale[b] * _bd_parity_sign_expr(
+                            b_code, tgt_par[h_offset + h]
+                        )
+                        tbox = tbox_idx[b]
+                        for ko in acc.dom:
+                            u_H[tbox, k_offset + kg * tile_k + ko, h_offset + h] += (
+                                t_sgn * acc[ko]
+                            )
+
+
+@kernel
+def pde_orbit_list1_batch_outer_gpu(
+    n_gh: Nat,
+    n_kg: Nat,
+    k_offset: Nat,
+    b_code: np.uint8,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
+    T_orb: Arr[Fin[n_src], Fin[n_tgt], T_val],
+    src_perm: Arr[Fin[n_src], Fin[n_src]],
+    src_par: Arr[Fin[n_src], np.uint8],
+    tgt_par: Arr[Fin[n_tgt], np.uint8],
+    tbox_idx: Arr[Fin[n_b], Distinct[Fin[n_tboxes]]],
+    sbox_idx: Arr[Fin[n_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_rhs], Fin[n_tgt], T_val],
+    *,
+    tile_k: Const[int] = 4,
+    tile_h: Const[int] = 2,
+    wg_h: Const[int] = 32,
+):
+    """2D register-blocked outer-product GPU orbit-resident GEMM over ``tile_k`` RHSs."""
+    bn = tile_h * wg_h
+    for b in tbox_idx.dom:
+        for kg in Fin[n_kg]:
+            for gh in Fin[n_gh]:
+                if (
+                    k_offset >= 0
+                    and k_offset + kg * tile_k + tile_k <= n_rhs
+                    and gh * bn + bn <= n_tgt
+                ):
+                    acc = scratch((wg_h, tile_k, tile_h), dtype=T_val)
+                    sbox = sbox_idx[b]
+                    tbox = tbox_idx[b]
+                    sc = scale[b]
+                    for lh in acc.dom:
+                        for ki0 in acc.dom[lh]:
+                            for hi0 in acc.dom[lh, ki0]:
+                                acc[lh, ki0, hi0] = 0.0
+                        for m in src_perm.dom:
+                            m_src = src_perm[m]
+                            s_sgn = _bd_parity_sign_expr(b_code, src_par[m])
+                            for ki in acc.dom[lh]:
+                                a_v = s_sgn * src_l2[
+                                    sbox, k_offset + kg * tile_k + ki, m_src
+                                ]
+                                for hi in acc.dom[lh, ki]:
+                                    acc[lh, ki, hi] += (
+                                        a_v * T_orb[m, gh * bn + hi * wg_h + lh]
+                                    )
+                        for ki_o in acc.dom[lh]:
+                            for hi_o in acc.dom[lh, ki_o]:
+                                h_idx = gh * bn + hi_o * wg_h + lh
+                                u_H[
+                                    tbox, k_offset + kg * tile_k + ki_o, h_idx
+                                ] += (
+                                    sc * _bd_parity_sign_expr(b_code, tgt_par[h_idx])
+                                ) * acc[lh, ki_o, hi_o]
+
+
+@kernel
+def pde_orbit_list1_batch_svd_project(
+    n_kg: Nat,
+    k_offset: Nat,
+    b_code: np.uint8,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
+    U_orb: Arr[Fin[n_src], Fin[n_rank], T_val],
+    src_perm: Arr[Fin[n_src], Fin[n_src]],
+    src_par: Arr[Fin[n_src], np.uint8],
+    sbox_idx: Arr[Fin[n_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_b], T_val],
+    tmp: Arr[Fin[n_b], Fin[n_rhs], Fin[n_rank], T_val],
+    *,
+    tile_k: Const[int] = 4,
+):
+    """Batched orbit-resident SVD stage-1 projection sharing ``U_orb`` across ``tile_k`` RHSs."""
+    for b in sbox_idx.dom:
+        for kg in Fin[n_kg]:
+            if k_offset >= 0 and k_offset + kg * tile_k + tile_k <= n_rhs:
+                for r in U_orb.dom[0]:
+                    acc = scratch((tile_k,), dtype=T_val)
+                    for k0 in acc.dom:
+                        acc[k0] = 0.0
+                    sbox = sbox_idx[b]
+                    for m in src_perm.dom:
+                        u_v = _bd_parity_sign_expr(b_code, src_par[m]) * U_orb[m, r]
+                        m_src = src_perm[m]
+                        for ki in acc.dom:
+                            acc[ki] += (
+                                src_l2[sbox, k_offset + kg * tile_k + ki, m_src] * u_v
+                            )
+                    sc = scale[b]
+                    for ko in acc.dom:
+                        tmp[b, k_offset + kg * tile_k + ko, r] = sc * acc[ko]
+
+
+@kernel
+def pde_orbit_list1_batch_svd_reconstruct(
+    n_kg: Nat,
+    k_offset: Nat,
+    b_code: np.uint8,
+    tmp: Arr[Fin[n_b], Fin[n_rhs], Fin[n_rank], T_val],
+    V_orb: Arr[Fin[n_rank], Fin[n_tgt], T_val],
+    tgt_par: Arr[Fin[n_tgt], np.uint8],
+    tbox_idx: Arr[Fin[n_b], Distinct[Fin[n_tboxes]]],
+    u_H: Arr[Fin[n_tboxes], Fin[n_rhs], Fin[n_tgt], T_val],
+    *,
+    tile_k: Const[int] = 4,
+):
+    """Batched orbit-resident SVD stage-2 reconstruction sharing ``V_orb`` across ``tile_k`` RHSs."""
+    for b in tbox_idx.dom:
+        for kg in Fin[n_kg]:
+            if k_offset >= 0 and k_offset + kg * tile_k + tile_k <= n_rhs:
+                for h in u_H.dom[0, 0]:
+                    acc = scratch((tile_k,), dtype=T_val)
+                    for k0 in acc.dom:
+                        acc[k0] = 0.0
+                    for r in V_orb.dom:
+                        v_v = V_orb[r, h]
+                        for ki in acc.dom:
+                            acc[ki] += tmp[b, k_offset + kg * tile_k + ki, r] * v_v
+                    t_sgn = _bd_parity_sign_expr(b_code, tgt_par[h])
+                    tbox = tbox_idx[b]
+                    for ko in acc.dom:
+                        u_H[tbox, k_offset + kg * tile_k + ko, h] += t_sgn * acc[ko]
+
+
+@kernel
+def pde_stream_case_list1_batch_tiled(
+    n_kg: Nat,
+    k_offset: Nat,
+    src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
+    T_case: Arr[Fin[n_src], Fin[n_tgt], T_val],
+    tbox_idx: Arr[Fin[n_b], Distinct[Fin[n_tboxes]]],
+    sbox_idx: Arr[Fin[n_b], Fin[n_active_boxes]],
+    scale: Arr[Fin[n_b], T_val],
+    u_H: Arr[Fin[n_tboxes], Fin[n_rhs], Fin[n_tgt], T_val],
+    *,
+    tile_k: Const[int] = 4,
+):
+    """Batched dense case-matrix List 1 GEMM sharing ``T_case`` across ``tile_k`` RHSs."""
+    for b in tbox_idx.dom:
+        for kg in Fin[n_kg]:
+            if k_offset >= 0 and k_offset + kg * tile_k + tile_k <= n_rhs:
+                for h in u_H.dom[0, 0]:
+                    acc = scratch((tile_k,), dtype=T_val)
+                    for k0 in acc.dom:
+                        acc[k0] = 0.0
+                    sbox = sbox_idx[b]
+                    for m in src_l2.dom[0, 0]:
+                        t_v = T_case[m, h]
+                        for ki in acc.dom:
+                            acc[ki] += (
+                                src_l2[sbox, k_offset + kg * tile_k + ki, m] * t_v
+                            )
+                    sc = scale[b]
+                    tbox = tbox_idx[b]
+                    for ko in acc.dom:
+                        u_H[tbox, k_offset + kg * tile_k + ko, h] += sc * acc[ko]
+
+
+@lru_cache(maxsize=64)
+def pde_extract_modes_batch_box_scale_schedule(
+    transform_kind: str = "cpu", wg_size: int = 32
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_extract_modes_batch_box_scale``."""
+    k = pde_extract_modes_batch_box_scale
+    sched = Schedule(k, target="opencl")
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.m, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.k, axis=1)
+            .on_groups(k.m.outer, axis=2)
+            .on_items(k.m.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.k, axis=1)
+
+
+@lru_cache(maxsize=64)
+def pde_octant_butterfly_scatter_batch_schedule(
+    transform_kind: str = "cpu", wg_size: int = 32
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_octant_butterfly_scatter_batch``."""
+    k = pde_octant_butterfly_scatter_batch
+    sched = Schedule(k, target="opencl")
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.t, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.k, axis=1)
+            .on_groups(k.t.outer, axis=2)
+            .on_items(k.t.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.k, axis=1)
+
+
+@lru_cache(maxsize=32)
+def pde_box_disp_mass_batch_schedule(
+    transform_kind: str = "cpu", wg_size: int = 32
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_box_disp_mass_batch``."""
+    k = pde_box_disp_mass_batch
+    sched = Schedule(k, target="opencl")
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.b, wg)
+            .on_groups(k.b.outer, axis=0)
+            .on_groups(k.k, axis=1)
+            .on_items(k.b.inner, axis=0)
+        )
+    return sched.on_groups(k.b)
+
+
+@lru_cache(maxsize=32)
+def pde_compressed_list1_add_disp_batch_schedule(
+    transform_kind: str = "cpu", wg_size: int = 32
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_compressed_list1_add_disp_batch``."""
+    k = pde_compressed_list1_add_disp_batch
+    sched = Schedule(k, target="opencl")
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.ti, wg)
+            .on_groups(k.ti.outer, axis=0)
+            .on_groups(k.k, axis=1)
+            .on_items(k.ti.inner, axis=0)
+        )
+    return sched.on_groups(k.ti)
+
+
+@lru_cache(maxsize=64)
+def pde_direct_add_l2p_batch_schedule(
+    transform_kind: str = "cpu", wg_size: int = 32
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_direct_add_l2p_batch``."""
+    k = pde_direct_add_l2p_batch
+    sched = Schedule(k, target="opencl")
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.h, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.k, axis=1)
+            .on_groups(k.h.outer, axis=2)
+            .on_items(k.h.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.k, axis=1)
+
+
+@lru_cache(maxsize=64)
+def pde_gather_scale_slice_batch_schedule(
+    transform_kind: str = "cpu", wg_size: int = 32
+) -> Schedule:
+    """Build a checked OpenCL schedule for ``pde_gather_scale_slice_batch``."""
+    k = pde_gather_scale_slice_batch
+    sched = Schedule(k, target="opencl")
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.j, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.k, axis=1)
+            .on_groups(k.j.outer, axis=2)
+            .on_items(k.j.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.k, axis=1)
+
+
+@lru_cache(maxsize=64)
+def pde_orbit_list1_batch_csr_cpu_schedule(
+    tile_k: int = 4,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked CPU AVX-512 schedule for ``pde_orbit_list1_batch_csr_cpu``."""
+    tk = int(tile_k)
+    if tk < 1:
+        raise ValueError(f"tile_k must be >= 1, got {tile_k!r}")
+    spec: dict[str, Any] = {"tile_k": tk}
+    if val_dtype is not None:
+        spec["T_val"] = np.dtype(val_dtype)
+    k = pde_orbit_list1_batch_csr_cpu.specialize(**spec)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.a, "private")
+        .on_groups(k.ti, axis=0)
+        .on_groups(k.kg, axis=1)
+        .unroll(k.ka)
+        .unroll(k.ki)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_orbit_list1_batch_csr_gpu_schedule(
+    tile_k: int = 4,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked GPU register-tiled schedule for ``pde_orbit_list1_batch_csr_gpu``."""
+    tk, wg = int(tile_k), max(1, int(wg_size))
+    if tk < 1:
+        raise ValueError(f"tile_k must be >= 1, got {tile_k!r}")
+    spec: dict[str, Any] = {"tile_k": tk}
+    if val_dtype is not None:
+        spec["T_val"] = np.dtype(val_dtype)
+    k = pde_orbit_list1_batch_csr_gpu.specialize(**spec)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .split(k.h, wg)
+        .on_groups(k.ti, axis=0)
+        .on_groups(k.kg, axis=1)
+        .on_groups(k.h.outer, axis=2)
+        .on_items(k.h.inner, axis=0)
+        .unroll(k.k0)
+        .unroll(k.ki)
+        .unroll(k.ko)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_orbit_list1_batch_tiled_schedule(
+    transform_kind: str = "gpu",
+    tile_k: int = 4,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked CPU/GPU schedule for ``pde_orbit_list1_batch_tiled``."""
+    tk = int(tile_k)
+    if tk < 1:
+        raise ValueError(f"tile_k must be >= 1, got {tile_k!r}")
+    spec: dict[str, Any] = {"tile_k": tk}
+    if val_dtype is not None:
+        spec["T_val"] = np.dtype(val_dtype)
+    k = pde_orbit_list1_batch_tiled.specialize(**spec)
+    sched = (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .unroll(k.k0)
+        .unroll(k.ki)
+        .unroll(k.ko)
+    )
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.h, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.kg, axis=1)
+            .on_groups(k.h.outer, axis=2)
+            .on_items(k.h.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.kg, axis=1)
+
+
+@lru_cache(maxsize=64)
+def pde_orbit_list1_batch_outer_gpu_schedule(
+    tile_k: int = 4,
+    tile_h: int = 2,
+    wg_h: int = 32,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked 2D outer-product GPU schedule for ``pde_orbit_list1_batch_outer_gpu``."""
+    tk, th, wg = int(tile_k), int(tile_h), int(wg_h)
+    if min(tk, th, wg) < 1:
+        raise ValueError(
+            f"tile_k, tile_h, wg_h must be >= 1, got {(tile_k, tile_h, wg_h)!r}"
+        )
+    spec: dict[str, Any] = {"tile_k": tk, "tile_h": th, "wg_h": wg}
+    if val_dtype is not None:
+        spec["T_val"] = np.dtype(val_dtype)
+    k = pde_orbit_list1_batch_outer_gpu.specialize(**spec)
+    return (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .on_groups(k.b, axis=0)
+        .on_groups(k.kg, axis=1)
+        .on_groups(k.gh, axis=2)
+        .on_items(k.lh, axis=0)
+        .unroll(k.ki0)
+        .unroll(k.hi0)
+        .unroll(k.ki)
+        .unroll(k.hi)
+        .unroll(k.ki_o)
+        .unroll(k.hi_o)
+    )
+
+
+@lru_cache(maxsize=64)
+def pde_orbit_list1_batch_svd_project_schedule(
+    transform_kind: str = "gpu",
+    tile_k: int = 4,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked CPU/GPU schedule for ``pde_orbit_list1_batch_svd_project``."""
+    tk = int(tile_k)
+    if tk < 1:
+        raise ValueError(f"tile_k must be >= 1, got {tile_k!r}")
+    spec: dict[str, Any] = {"tile_k": tk}
+    if val_dtype is not None:
+        spec["T_val"] = np.dtype(val_dtype)
+    k = pde_orbit_list1_batch_svd_project.specialize(**spec)
+    sched = (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .unroll(k.k0)
+        .unroll(k.ki)
+        .unroll(k.ko)
+    )
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.r, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.kg, axis=1)
+            .on_groups(k.r.outer, axis=2)
+            .on_items(k.r.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.kg, axis=1)
+
+
+@lru_cache(maxsize=64)
+def pde_orbit_list1_batch_svd_reconstruct_schedule(
+    transform_kind: str = "gpu",
+    tile_k: int = 4,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked CPU/GPU schedule for ``pde_orbit_list1_batch_svd_reconstruct``."""
+    tk = int(tile_k)
+    if tk < 1:
+        raise ValueError(f"tile_k must be >= 1, got {tile_k!r}")
+    spec: dict[str, Any] = {"tile_k": tk}
+    if val_dtype is not None:
+        spec["T_val"] = np.dtype(val_dtype)
+    k = pde_orbit_list1_batch_svd_reconstruct.specialize(**spec)
+    sched = (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .unroll(k.k0)
+        .unroll(k.ki)
+        .unroll(k.ko)
+    )
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.h, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.kg, axis=1)
+            .on_groups(k.h.outer, axis=2)
+            .on_items(k.h.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.kg, axis=1)
+
+
+@lru_cache(maxsize=64)
+def pde_stream_case_list1_batch_tiled_schedule(
+    transform_kind: str = "gpu",
+    tile_k: int = 4,
+    wg_size: int = 64,
+    *,
+    val_dtype: np.dtype[Any] | type | None = None,
+) -> Schedule:
+    """Build a checked CPU/GPU schedule for ``pde_stream_case_list1_batch_tiled``."""
+    tk = int(tile_k)
+    if tk < 1:
+        raise ValueError(f"tile_k must be >= 1, got {tile_k!r}")
+    spec: dict[str, Any] = {"tile_k": tk}
+    if val_dtype is not None:
+        spec["T_val"] = np.dtype(val_dtype)
+    k = pde_stream_case_list1_batch_tiled.specialize(**spec)
+    sched = (
+        Schedule(k, target="opencl")
+        .set_memory(k.acc, "private")
+        .unroll(k.k0)
+        .unroll(k.ki)
+        .unroll(k.ko)
+    )
+    if transform_kind == "gpu":
+        wg = max(1, int(wg_size))
+        return (
+            sched.split(k.h, wg)
+            .on_groups(k.b, axis=0)
+            .on_groups(k.kg, axis=1)
+            .on_groups(k.h.outer, axis=2)
+            .on_items(k.h.inner, axis=0)
+        )
+    return sched.on_groups(k.b, axis=0).on_groups(k.kg, axis=1)
+
+
+def _choose_pde_batch_tile_k(n_rhs_val: int, kind: str, val_dt: np.dtype[Any]) -> int:
+    """Select register-blocking ``tile_k`` for batched PDE-conforming GEMMs."""
+    is_wide = val_dt.itemsize >= 16
+    if kind == "cpu":
+        if n_rhs_val >= 8 and not is_wide:
+            return 8
+        if n_rhs_val >= 4:
+            return 4
+        if n_rhs_val >= 2:
+            return 2
+        return 1
+    if n_rhs_val >= 8 and not is_wide:
+        return 8
+    if n_rhs_val >= 4:
+        return 4
+    if n_rhs_val >= 2:
+        return 2
+    return 1
+
+
+def run_extract_modes_batch(
+    queue: cl.CommandQueue,
+    x_dev: cla.Array,
+    mode_idx_dev: cla.Array,
+    out_dev: cla.Array,
+    *,
+    box_scale_dev: cla.Array | None = None,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Extract Chebyshev modes for ``(n_boxes, K, n_q)`` tensors on *queue*."""
+    n_b_val, n_k_val, n_q_val = map(int, x_dev.shape)
+    n_m_val = int(out_dev.shape[2])
+    if box_scale_dev is None:
+        return run_extract_modes(
+            queue,
+            x_dev.reshape(n_b_val * n_k_val, n_q_val),
+            mode_idx_dev,
+            out_dev.reshape(n_b_val * n_k_val, n_m_val),
+            box_scale_dev=None,
+            transform=transform,
+            wait_for=wait_for,
+        )
+    kind, wg = resolve_transform_kind(queue, transform)
+    wg_use = min(64, max(1, int(wg))) if kind == "gpu" else 1
+    sched = specialize_schedule(
+        pde_extract_modes_batch_box_scale_schedule(kind, wg_use),
+        ("T_val", np.dtype(out_dev.dtype)),
+    )
+    return sched.launch(
+        queue,
+        wait_for=wait_for,
+        checking_once=("mode_idx",),
+        auto_events=True,
+        x=x_dev,
+        mode_idx=mode_idx_dev,
+        box_scale=box_scale_dev,
+        out=out_dev,
+    )
+
+
+def run_octant_butterfly_scatter_batch(
+    queue: cl.CommandQueue,
+    y_oct_dev: cla.Array,
+    oct_meta: _OctantButterflyMeta,
+    tgt_gidx_dev: cla.Array,
+    pot_dev: cla.Array,
+    *,
+    accumulate: bool,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Launch ``pde_octant_butterfly_scatter_batch`` for ``(n_boxes, K, n_par*n_oct)``."""
+    n_b_val, n_k_val = int(y_oct_dev.shape[0]), int(y_oct_dev.shape[1])
+    val_dt, out_dt = np.dtype(y_oct_dev.dtype), np.dtype(pot_dev.dtype)
+    par_signs_dev = oct_meta.node_par_signs_dev
+    if np.dtype(par_signs_dev.dtype) != val_dt:
+        par_signs_dev = par_signs_dev.with_queue(queue).astype(val_dt, queue=queue)
+    kind, wg = resolve_transform_kind(queue, transform)
+    wg_use = min(64, max(1, int(wg))) if kind == "gpu" else 1
+    sched = specialize_schedule(
+        pde_octant_butterfly_scatter_batch_schedule(kind, wg_use),
+        ("T_val", val_dt),
+        ("T_out", out_dt),
+        ("accumulate", bool(accumulate)),
+    )
+    return sched.launch(
+        queue,
+        wait_for=wait_for,
+        checking_once=("node_oct_idx", "tgt_gidx"),
+        auto_events=True,
+        y_oct=y_oct_dev.reshape(n_b_val, n_k_val, oct_meta.n_par, oct_meta.n_oct),
+        node_oct_idx=oct_meta.node_oct_idx_dev,
+        node_par_signs=par_signs_dev,
+        tgt_gidx=tgt_gidx_dev,
+        pot=pot_dev,
+    )
+
+
+def run_box_disp_mass_batch(
+    queue: cl.CommandQueue,
+    src_act_dev: cla.Array,
+    disp_w_src_dev: cla.Array,
+    box_scale_dev: cla.Array,
+    out_dev: cla.Array,
+    *,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Launch ``pde_box_disp_mass_batch`` on *queue*."""
+    kind, wg = resolve_transform_kind(queue, transform)
+    wg_use = min(64, max(1, int(wg))) if kind == "gpu" else 1
+    sched = specialize_schedule(
+        pde_box_disp_mass_batch_schedule(kind, wg_use),
+        ("T_val", np.dtype(out_dev.dtype)),
+    )
+    return sched.launch(
+        queue,
+        wait_for=wait_for,
+        auto_events=True,
+        src_act=src_act_dev,
+        disp_w_src=disp_w_src_dev,
+        box_scale=box_scale_dev,
+        out=out_dev,
+    )
+
+
+def _maybe_add_disp_mass_batch(
+    queue: cl.CommandQueue,
+    u_H_dev: cla.Array,
+    n_tboxes_val: int,
+    box_disp_mass_dev: cla.Array | None,
+    csr_starts_dev: cla.Array | None,
+    pair_sbox_dev: cla.Array | None,
+    n_pairs: int,
+    transform: str,
+    evt: cl.Event,
+) -> cl.Event:
+    if (
+        box_disp_mass_dev is None
+        or n_tboxes_val <= 0
+        or n_pairs <= 0
+        or csr_starts_dev is None
+        or pair_sbox_dev is None
+    ):
+        return evt
+    kind, wg = resolve_transform_kind(queue, transform)
+    wg_use = min(64, max(1, int(wg))) if kind == "gpu" else 1
+    sched = specialize_schedule(
+        pde_compressed_list1_add_disp_batch_schedule(kind, wg_use),
+        ("T_val", np.dtype(u_H_dev.dtype)),
+    )
+    return sched.launch(
+        queue,
+        wait_for=[evt],
+        checking_once=("pair_sbox",),
+        auto_events=True,
+        pair_sbox=Rows(pair_sbox_dev[:n_pairs], offsets=csr_starts_dev),
+        box_disp_mass=box_disp_mass_dev,
+        u_H_col0=u_H_dev[:n_tboxes_val, :, 0],
+    )
+
+
+def run_direct_add_l2p_batch(
+    queue: cl.CommandQueue,
+    local_exps_dev: cla.Array,
+    tgt_pos_dev: cla.Array,
+    loc_idx_dev: cla.Array,
+    h_scale_dev: cla.Array,
+    u_H_dev: cla.Array,
+    *,
+    n_copy: int,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Launch ``pde_direct_add_l2p_batch`` on *queue*."""
+    kind, wg = resolve_transform_kind(queue, transform)
+    wg_use = min(64, max(1, int(wg))) if kind == "gpu" else 1
+    sched = specialize_schedule(
+        pde_direct_add_l2p_batch_schedule(kind, wg_use),
+        ("T_in", np.dtype(local_exps_dev.dtype)),
+        ("T_scale", np.dtype(h_scale_dev.dtype)),
+        ("T_out", np.dtype(u_H_dev.dtype)),
+    )
+    evt = sched.launch(
+        queue,
+        wait_for=wait_for,
+        checking_once=("tgt_pos", "loc_idx"),
+        auto_events=True,
+        local_exps=local_exps_dev[:, :, :n_copy],
+        tgt_pos=tgt_pos_dev,
+        loc_idx=loc_idx_dev,
+        h_scale=h_scale_dev,
+        u_H=u_H_dev[:, :, :n_copy],
+    )
+    u_H_dev.add_event(evt)
+    return evt
+
+
+def run_gather_scale_slice_batch(
+    queue: cl.CommandQueue,
+    local_exps_dev: cla.Array,
+    loc_idx_dev: cla.Array,
+    slice_scale_dev: cla.Array,
+    slice_out_dev: cla.Array,
+    *,
+    slice_offset: int,
+    n_slice: int,
+    transform: str = "auto",
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Launch ``pde_gather_scale_slice_batch`` on *queue*."""
+    kind, wg = resolve_transform_kind(queue, transform)
+    wg_use = min(64, max(1, int(wg))) if kind == "gpu" else 1
+    sched = specialize_schedule(
+        pde_gather_scale_slice_batch_schedule(kind, wg_use),
+        ("T_in", np.dtype(local_exps_dev.dtype)),
+        ("T_scale", np.dtype(slice_scale_dev.dtype)),
+        ("T_out", np.dtype(slice_out_dev.dtype)),
+    )
+    return sched.launch(
+        queue,
+        wait_for=wait_for,
+        checking_once=("loc_idx",),
+        auto_events=True,
+        local_exps=local_exps_dev[:, :, slice_offset : slice_offset + n_slice],
+        loc_idx=loc_idx_dev,
+        slice_scale=slice_scale_dev,
+        slice_out=slice_out_dev,
+    )
+
+
+def _launch_pde_tiled_k(
+    queue: cl.CommandQueue,
+    n_rhs_val: int,
+    tile_k_main: int,
+    sched_factory: Callable[[int], Schedule],
+    wait_for: Sequence[cl.Event] | None,
+    check_once: tuple[str, ...],
+    kwargs: dict[str, Any],
+) -> cl.Event:
+    """Launch a ``tile_k``-blocked batched PDE-conforming kernel with exact tail."""
+    n_main = n_rhs_val // tile_k_main
+    rem = n_rhs_val - n_main * tile_k_main
+    cur_wait = wait_for
+    evt: cl.Event | None = None
+    if n_main > 0:
+        evt = sched_factory(tile_k_main).launch(
+            queue,
+            wait_for=cur_wait,
+            checking_once=check_once,
+            auto_events=(rem == 0),
+            n_kg=n_main,
+            k_offset=0,
+            **kwargs,
+        )
+        cur_wait = [evt]
+    if rem > 0:
+        evt = sched_factory(1).launch(
+            queue,
+            wait_for=cur_wait,
+            checking_once=check_once,
+            auto_events=True,
+            n_kg=rem,
+            k_offset=n_main * tile_k_main,
+            **kwargs,
+        )
+    assert evt is not None
+    return evt
+
+
+def run_orbit_resident_list1_batch(
+    queue: cl.CommandQueue,
+    src_l2_dev: cla.Array,
+    orbit_tables: Any,
+    orbit_plan: PDEList1OrbitPlan,
+    u_H_dev: cla.Array,
+    *,
+    box_disp_mass_dev: cla.Array | None = None,
+    csr_starts_dev: cla.Array | None = None,
+    pair_sbox_dev: cla.Array | None = None,
+    n_pairs: int = 0,
+    transform: str = "auto",
+    allocator: Any = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Execute batched multi-RHS orbit-resident List 1 via Loopty GEMM kernels.
+
+    Operates on ``src_l2_dev (n_active_boxes, K, n_src)`` and writes
+    ``u_H_dev (n_tboxes, K, n_tgt)``, sharing every canonical orbit table load,
+    CSR metadata load, and target-$S_d$ post-transform across all ``K`` RHSs.
+    """
+    if u_H_dev.size == 0:
+        return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
+
+    val_dt = np.dtype(u_H_dev.dtype)
+    n_rhs_val = int(src_l2_dev.shape[1])
+    n_src_val = int(src_l2_dev.shape[2])
+    n_tgt_val = int(u_H_dev.shape[2])
+    n_tb = orbit_plan.n_tboxes
+    kind, wg = resolve_transform_kind(queue, transform)
+    tile_k_main = _choose_pde_batch_tile_k(n_rhs_val, kind, val_dt)
+    wg_h = min(64, max(1, int(wg))) if kind == "gpu" else 1
+
+    src_par_dev = orbit_tables.src_mode_parity_dev
+    tgt_par_dev = orbit_tables.tgt_mode_parity_dev
+    src_gather_dev = orbit_tables.src_perm_gather_dev
+    assert src_par_dev is not None and tgt_par_dev is not None and src_gather_dev is not None
+
+    src_perm_rows = (
+        orbit_tables.src_perm_rows_dev
+        if getattr(orbit_tables, "src_perm_rows_dev", ())
+        else tuple(src_gather_dev[p_i] for p_i in range(int(src_gather_dev.shape[0])))
+    )
+
+    # Fast path 1: Low-launch CSR orbit-resident batched GEMM (only <= 6 launches total!)
+    t_orbs_packed = getattr(orbit_tables, "T_orbits_packed_dev", None)
+    if (
+        orbit_plan.csr_groups
+        and t_orbs_packed is not None
+        and not orbit_tables.uses_svd
+        and not orbit_tables.uses_fp16
+    ):
+        u_out = u_H_dev[:n_tb]
+        has_id_grp = any(g.tgt_transform_id == 0 for g in orbit_plan.csr_groups)
+        has_non_id = any(g.tgt_transform_id != 0 for g in orbit_plan.csr_groups)
+        cur_wait: Sequence[cl.Event] | None = wait_for
+        evt_c: cl.Event | None = None
+        if not has_id_grp or kind == "cpu":
+            evt_c = _zero_device_buffer(queue, u_out, cur_wait, transform=transform)
+            cur_wait = [evt_c]
+
+        u_pi_csr: cla.Array | None = None
+        box_range_batch: cla.Array | None = None
+        if has_non_id:
+            u_pi_csr = cla.empty(
+                queue, (n_tb, n_rhs_val, n_tgt_val), dtype=val_dt, allocator=allocator
+            )
+            box_range_batch = cla.to_device(
+                queue, np.arange(n_tb * n_rhs_val, dtype=np.int32)
+            )
+
+        def _csr_sched(tk: int) -> Schedule:
+            if kind == "cpu":
+                return pde_orbit_list1_batch_csr_cpu_schedule(tk, val_dtype=val_dt)
+            return pde_orbit_list1_batch_csr_gpu_schedule(tk, wg_h, val_dtype=val_dt)
+
+        for grp in orbit_plan.csr_groups:
+            target_buf = u_out if grp.tgt_transform_id == 0 else u_pi_csr
+            assert target_buf is not None
+            if kind == "cpu" and grp.tgt_transform_id != 0:
+                evt_c = _zero_device_buffer(
+                    queue, target_buf, cur_wait, transform=transform
+                )
+                cur_wait = [evt_c]
+            evt_c = _launch_pde_tiled_k(
+                queue,
+                n_rhs_val,
+                tile_k_main,
+                _csr_sched,
+                cur_wait,
+                ("src_perm", "pair_sbox", "pair_oid", "pair_bcode", "pair_scale"),
+                {
+                    "src_l2": src_l2_dev,
+                    "T_orbits": t_orbs_packed,
+                    "src_perm": src_perm_rows[grp.perm_idx],
+                    "src_par": src_par_dev,
+                    "tgt_par": tgt_par_dev,
+                    "pair_sbox": grp.pair_sbox_rows,
+                    "pair_oid": grp.pair_oid_rows,
+                    "pair_bcode": grp.pair_bcode_rows,
+                    "pair_scale": grp.pair_scale_rows,
+                    "u_H": target_buf,
+                },
+            )
+            if grp.tgt_transform_id != 0:
+                assert box_range_batch is not None
+                pmat = orbit_tables.tgt_perm_mats_dev[grp.tgt_transform_id]
+                assert pmat is not None
+                evt_c = run_parity_matvec(
+                    queue,
+                    target_buf.reshape(n_tb * n_rhs_val, n_tgt_val),
+                    pmat,
+                    u_out.reshape(n_tb * n_rhs_val, n_tgt_val),
+                    src_idx_dev=box_range_batch,
+                    dst_idx_dev=box_range_batch,
+                    accumulate=True,
+                    transform=transform,
+                    wait_for=[evt_c],
+                )
+            cur_wait = [evt_c]
+
+        assert evt_c is not None
+        if u_pi_csr is not None:
+            u_pi_csr.add_event(evt_c)
+            del u_pi_csr
+        return _maybe_add_disp_mass_batch(
+            queue,
+            u_H_dev,
+            n_tb,
+            box_disp_mass_dev,
+            csr_starts_dev,
+            pair_sbox_dev,
+            n_pairs,
+            transform,
+            evt_c,
+        )
+
+    # Fast path 2: Step-based batched orbit GEMM (FP16 unpacked, SVD, or non-CSR plans)
+    u_out = u_H_dev[:n_tb]
+    evt = _zero_device_buffer(queue, u_out, wait_for, transform=transform)
+    if not orbit_plan.steps_by_tgt_tf:
+        return evt
+
+    svd_ranks = orbit_tables.svd_orbit_ranks
+    svd_orbs_dev = orbit_tables.svd_orbits_dev
+    t_orbs_dev = orbit_tables.T_orbits_dev
+    fp16_bits_dev = orbit_tables.T_orbits_fp16_bits_dev
+    fp16_scales_dev = orbit_tables.T_orbits_fp16_scales_dev
+
+    fp16_unpack_buf: cla.Array | None = None
+    fp16_unpack_sched: Any = None
+    last_unpacked_oid: int | None = None
+
+    svd_tmp_buf: cla.Array | None = None
+    if svd_ranks and svd_orbs_dev:
+        max_rank = max(svd_ranks.values())
+        if max_rank > 0:
+            max_p = max(
+                int(s.n_pairs)
+                for _, grp in orbit_plan.steps_by_tgt_tf
+                for s in grp
+                if s.orbit_id in svd_ranks
+            )
+            svd_tmp_buf = cla.empty(
+                queue, (max_p * n_rhs_val * max_rank,), dtype=val_dt, allocator=allocator
+            )
+
+    has_non_id_tf = any(tf_id != 0 for tf_id, _ in orbit_plan.steps_by_tgt_tf)
+    u_pi_dev: cla.Array | None = None
+    box_range_batch_s: cla.Array | None = None
+    if has_non_id_tf:
+        u_pi_dev = cla.empty(
+            queue, (n_tb, n_rhs_val, n_tgt_val), dtype=val_dt, allocator=allocator
+        )
+        box_range_batch_s = cla.to_device(
+            queue, np.arange(n_tb * n_rhs_val, dtype=np.int32)
+        )
+
+    use_outer_gpu = kind == "gpu" and n_tgt_val >= 64 and wg >= 32
+    op_th, op_wg = 2, 32
+    op_bn = op_th * op_wg
+    n_gh_op = n_tgt_val // op_bn if use_outer_gpu else 0
+    h_main_op = n_gh_op * op_bn
+    h_rem_op = n_tgt_val - h_main_op
+
+    def _get_dense_orbit_dev(oid: int, cur_evt: cl.Event) -> tuple[cla.Array, cl.Event]:
+        nonlocal fp16_unpack_buf, fp16_unpack_sched, last_unpacked_oid
+        if t_orbs_dev is not None and oid in t_orbs_dev:
+            return t_orbs_dev[oid], cur_evt
+        assert fp16_bits_dev is not None and fp16_scales_dev is not None
+        if fp16_unpack_buf is None:
+            fp16_unpack_buf = cla.empty(
+                queue, (n_src_val, n_tgt_val), dtype=np.float32, allocator=allocator
+            )
+            fp16_unpack_sched = select_2d_schedule(
+                pde_unpack_fp16_col_scaled_schedule,
+                queue,
+                transform,
+                n_tgt_val,
+                n_src_val,
+            )
+        if last_unpacked_oid != oid:
+            cur_evt = fp16_unpack_sched.launch(
+                queue,
+                wait_for=[cur_evt],
+                auto_events=True,
+                in_bits=fp16_bits_dev[oid],
+                col_scales=fp16_scales_dev[oid],
+                out=fp16_unpack_buf,
+            )
+            last_unpacked_oid = oid
+        return fp16_unpack_buf, cur_evt
+
+    for tf_id, steps in orbit_plan.steps_by_tgt_tf:
+        if tf_id == 0:
+            u_accum = u_out
+        else:
+            assert u_pi_dev is not None
+            evt = _zero_device_buffer(queue, u_pi_dev, [evt], transform=transform)
+            u_accum = u_pi_dev
+
+        for step in steps:
+            oid = step.orbit_id
+            bc_u8 = np.uint8(step.b_code)
+            src_perm_row = src_perm_rows[step.perm_idx]
+
+            if oid in svd_ranks:
+                rank_o = int(svd_ranks[oid])
+                if rank_o <= 0:
+                    continue
+                assert svd_orbs_dev is not None and svd_tmp_buf is not None
+                u_orb_dev, v_orb_dev = svd_orbs_dev[oid]
+                tmp_view = svd_tmp_buf[: step.n_pairs * n_rhs_val * rank_o].reshape(
+                    step.n_pairs, n_rhs_val, rank_o
+                )
+                evt = _launch_pde_tiled_k(
+                    queue,
+                    n_rhs_val,
+                    tile_k_main,
+                    lambda tk: pde_orbit_list1_batch_svd_project_schedule(
+                        kind, tk, wg_h, val_dtype=val_dt
+                    ),
+                    [evt],
+                    ("src_perm", "sbox_idx"),
+                    {
+                        "b_code": bc_u8,
+                        "src_l2": src_l2_dev,
+                        "U_orb": u_orb_dev,
+                        "src_perm": src_perm_row,
+                        "src_par": src_par_dev,
+                        "sbox_idx": step.sbox_idx_dev,
+                        "scale": step.scale_dev,
+                        "tmp": tmp_view,
+                    },
+                )
+                evt = _launch_pde_tiled_k(
+                    queue,
+                    n_rhs_val,
+                    tile_k_main,
+                    lambda tk: pde_orbit_list1_batch_svd_reconstruct_schedule(
+                        kind, tk, wg_h, val_dtype=val_dt
+                    ),
+                    [evt],
+                    ("tbox_idx",),
+                    {
+                        "b_code": bc_u8,
+                        "tmp": tmp_view,
+                        "V_orb": v_orb_dev,
+                        "tgt_par": tgt_par_dev,
+                        "tbox_idx": step.tbox_idx_dev,
+                        "u_H": u_accum,
+                    },
+                )
+                continue
+
+            t_orb_dev, evt = _get_dense_orbit_dev(oid, evt)
+            if use_outer_gpu and n_gh_op > 0:
+                evt = _launch_pde_tiled_k(
+                    queue,
+                    n_rhs_val,
+                    tile_k_main,
+                    lambda tk: pde_orbit_list1_batch_outer_gpu_schedule(
+                        tk, op_th, op_wg, val_dtype=val_dt
+                    ),
+                    [evt],
+                    ("src_perm", "tbox_idx", "sbox_idx"),
+                    {
+                        "n_gh": n_gh_op,
+                        "b_code": bc_u8,
+                        "src_l2": src_l2_dev,
+                        "T_orb": t_orb_dev,
+                        "src_perm": src_perm_row,
+                        "src_par": src_par_dev,
+                        "tgt_par": tgt_par_dev,
+                        "tbox_idx": step.tbox_idx_dev,
+                        "sbox_idx": step.sbox_idx_dev,
+                        "scale": step.scale_dev,
+                        "u_H": u_accum,
+                    },
+                )
+                if h_rem_op > 0:
+                    evt = _launch_pde_tiled_k(
+                        queue,
+                        n_rhs_val,
+                        tile_k_main,
+                        lambda tk: pde_orbit_list1_batch_tiled_schedule(
+                            "gpu", tk, wg_h, val_dtype=val_dt
+                        ),
+                        [evt],
+                        ("src_perm", "tbox_idx", "sbox_idx"),
+                        {
+                            "n_h": h_rem_op,
+                            "h_offset": h_main_op,
+                            "b_code": bc_u8,
+                            "src_l2": src_l2_dev,
+                            "T_orb": t_orb_dev,
+                            "src_perm": src_perm_row,
+                            "src_par": src_par_dev,
+                            "tgt_par": tgt_par_dev,
+                            "tbox_idx": step.tbox_idx_dev,
+                            "sbox_idx": step.sbox_idx_dev,
+                            "scale": step.scale_dev,
+                            "u_H": u_accum,
+                        },
+                    )
+            else:
+                evt = _launch_pde_tiled_k(
+                    queue,
+                    n_rhs_val,
+                    tile_k_main,
+                    lambda tk: pde_orbit_list1_batch_tiled_schedule(
+                        kind, tk, wg_h, val_dtype=val_dt
+                    ),
+                    [evt],
+                    ("src_perm", "tbox_idx", "sbox_idx"),
+                    {
+                        "n_h": n_tgt_val,
+                        "h_offset": 0,
+                        "b_code": bc_u8,
+                        "src_l2": src_l2_dev,
+                        "T_orb": t_orb_dev,
+                        "src_perm": src_perm_row,
+                        "src_par": src_par_dev,
+                        "tgt_par": tgt_par_dev,
+                        "tbox_idx": step.tbox_idx_dev,
+                        "sbox_idx": step.sbox_idx_dev,
+                        "scale": step.scale_dev,
+                        "u_H": u_accum,
+                    },
+                )
+
+        if tf_id != 0:
+            assert u_pi_dev is not None and box_range_batch_s is not None
+            pmat = orbit_tables.tgt_perm_mats_dev[tf_id]
+            assert pmat is not None
+            evt = run_parity_matvec(
+                queue,
+                u_pi_dev.reshape(n_tb * n_rhs_val, n_tgt_val),
+                pmat,
+                u_out.reshape(n_tb * n_rhs_val, n_tgt_val),
+                src_idx_dev=box_range_batch_s,
+                dst_idx_dev=box_range_batch_s,
+                accumulate=True,
+                transform=transform,
+                wait_for=[evt],
+            )
+
+    if u_pi_dev is not None:
+        u_pi_dev.add_event(evt)
+        del u_pi_dev
+    if svd_tmp_buf is not None:
+        svd_tmp_buf.add_event(evt)
+        del svd_tmp_buf
+    if fp16_unpack_buf is not None:
+        fp16_unpack_buf.add_event(evt)
+        del fp16_unpack_buf
+
+    return _maybe_add_disp_mass_batch(
+        queue,
+        u_H_dev,
+        n_tb,
+        box_disp_mass_dev,
+        csr_starts_dev,
+        pair_sbox_dev,
+        n_pairs,
+        transform,
+        evt,
+    )
+
+
+def run_case_list1_batch(
+    queue: cl.CommandQueue,
+    src_l2_dev: cla.Array,
+    T_cases_T_dev: cla.Array | Mapping[int, cla.Array] | None,
+    T_cases_T_host: Mapping[int, np.ndarray] | None,
+    stream_plan: PDEList1StreamPlan,
+    u_H_dev: cla.Array,
+    *,
+    box_disp_mass_dev: cla.Array | None = None,
+    csr_starts_dev: cla.Array | None = None,
+    pair_sbox_dev: cla.Array | None = None,
+    n_pairs: int = 0,
+    transform: str = "auto",
+    allocator: Any = None,
+    wait_for: Sequence[cl.Event] | None = None,
+) -> cl.Event:
+    """Execute batched multi-RHS dense case-grouped List 1 sharing ``T_case`` across ``K`` RHSs."""
+    if u_H_dev.size == 0:
+        return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
+    val_dt = np.dtype(u_H_dev.dtype)
+    n_rhs_val = int(src_l2_dev.shape[1])
+    n_tb = stream_plan.n_tboxes
+    u_out = u_H_dev[:n_tb]
+    evt = _zero_device_buffer(queue, u_out, wait_for, transform=transform)
+    kind, wg = resolve_transform_kind(queue, transform)
+    tile_k_main = _choose_pde_batch_tile_k(n_rhs_val, kind, val_dt)
+    wg_h = min(64, max(1, int(wg))) if kind == "gpu" else 1
+
+    for step in stream_plan.steps:
+        cid = step.case_id
+        t_case_dev: cla.Array
+        uploaded = False
+        if isinstance(T_cases_T_dev, cla.Array) or (
+            T_cases_T_dev is not None and cid in T_cases_T_dev
+        ):
+            t_case_dev = T_cases_T_dev[cid]
+        else:
+            assert T_cases_T_host is not None
+            t_case_dev = cla.to_device(
+                queue, np.ascontiguousarray(T_cases_T_host[cid], dtype=val_dt), allocator=allocator
+            )
+            uploaded = True
+        evt = _launch_pde_tiled_k(
+            queue,
+            n_rhs_val,
+            tile_k_main,
+            lambda tk: pde_stream_case_list1_batch_tiled_schedule(
+                kind, tk, wg_h, val_dtype=val_dt
+            ),
+            [evt],
+            ("tbox_idx", "sbox_idx"),
+            {
+                "src_l2": src_l2_dev,
+                "T_case": t_case_dev,
+                "tbox_idx": step.tbox_idx_dev,
+                "sbox_idx": step.sbox_idx_dev,
+                "scale": step.scale_dev,
+                "u_H": u_out,
+            },
+        )
+        if uploaded:
+            t_case_dev.add_event(evt)
+            del t_case_dev
+
+    return _maybe_add_disp_mass_batch(
+        queue,
+        u_H_dev,
+        n_tb,
+        box_disp_mass_dev,
+        csr_starts_dev,
+        pair_sbox_dev,
+        n_pairs,
+        transform,
+        evt,
+    )
+
+
+# }}}
+
+
 __all__ = [
     "PDEList1CPUPlan",
     "PDEList1CPUTileBucket",
@@ -4199,8 +5690,12 @@ __all__ = [
     "build_pde_list1_stream_plan",
     "pad_2d_host_for_gemm",
     "pde_box_disp_mass",
+    "pde_box_disp_mass_batch",
+    "pde_box_disp_mass_batch_schedule",
     "pde_box_disp_mass_schedule",
     "pde_compressed_list1_add_disp",
+    "pde_compressed_list1_add_disp_batch",
+    "pde_compressed_list1_add_disp_batch_schedule",
     "pde_compressed_list1_add_disp_schedule",
     "pde_compressed_list1_cpu_tiled",
     "pde_compressed_list1_cpu_tiled_schedule",
@@ -4217,12 +5712,18 @@ __all__ = [
     "pde_dense_gemm_gpu",
     "pde_dense_gemm_gpu_schedule",
     "pde_direct_add_l2p",
+    "pde_direct_add_l2p_batch",
+    "pde_direct_add_l2p_batch_schedule",
     "pde_direct_add_l2p_schedule",
     "pde_extract_modes",
+    "pde_extract_modes_batch_box_scale",
+    "pde_extract_modes_batch_box_scale_schedule",
     "pde_extract_modes_box_scale",
     "pde_extract_modes_box_scale_schedule",
     "pde_extract_modes_schedule",
     "pde_gather_scale_slice",
+    "pde_gather_scale_slice_batch",
+    "pde_gather_scale_slice_batch_schedule",
     "pde_gather_scale_slice_schedule",
     "pde_list1_svd_project",
     "pde_list1_svd_project_outer_gpu",
@@ -4237,7 +5738,21 @@ __all__ = [
     "pde_list1_svd_reconstruct_tail_gpu",
     "pde_list1_svd_reconstruct_tail_gpu_schedule",
     "pde_octant_butterfly_scatter",
+    "pde_octant_butterfly_scatter_batch",
+    "pde_octant_butterfly_scatter_batch_schedule",
     "pde_octant_butterfly_scatter_schedule",
+    "pde_orbit_list1_batch_csr_cpu",
+    "pde_orbit_list1_batch_csr_cpu_schedule",
+    "pde_orbit_list1_batch_csr_gpu",
+    "pde_orbit_list1_batch_csr_gpu_schedule",
+    "pde_orbit_list1_batch_outer_gpu",
+    "pde_orbit_list1_batch_outer_gpu_schedule",
+    "pde_orbit_list1_batch_svd_project",
+    "pde_orbit_list1_batch_svd_project_schedule",
+    "pde_orbit_list1_batch_svd_reconstruct",
+    "pde_orbit_list1_batch_svd_reconstruct_schedule",
+    "pde_orbit_list1_batch_tiled",
+    "pde_orbit_list1_batch_tiled_schedule",
     "pde_orbit_list1_csr",
     "pde_orbit_list1_csr_schedule",
     "pde_orbit_list1_flat",
@@ -4261,6 +5776,8 @@ __all__ = [
     "pde_parity_matvec_out_scale_schedule",
     "pde_parity_matvec_schedule",
     "pde_stream_case_list1",
+    "pde_stream_case_list1_batch_tiled",
+    "pde_stream_case_list1_batch_tiled_schedule",
     "pde_stream_case_list1_gemm",
     "pde_stream_case_list1_gemm_schedule",
     "pde_stream_case_list1_outer_gpu",
@@ -4275,14 +5792,21 @@ __all__ = [
     "pde_zero_2d",
     "pde_zero_2d_schedule",
     "run_box_disp_mass",
+    "run_box_disp_mass_batch",
+    "run_case_list1_batch",
     "run_compressed_list1_csr",
     "run_dense_gemm_gpu",
     "run_direct_add_l2p",
+    "run_direct_add_l2p_batch",
     "run_extract_modes",
+    "run_extract_modes_batch",
     "run_fp16_case_list1",
     "run_gather_scale_slice",
+    "run_gather_scale_slice_batch",
     "run_octant_butterfly_scatter",
+    "run_octant_butterfly_scatter_batch",
     "run_orbit_resident_list1",
+    "run_orbit_resident_list1_batch",
     "run_parity_matvec",
     "run_resident_case_list1_gpu",
     "run_resident_hybrid_list1",

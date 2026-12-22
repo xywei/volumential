@@ -110,6 +110,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "build_native_traversal",
     ),
     "drive_native_fmm": ("volumential.fmm.native_driver", "drive_native_fmm"),
+    "drive_native_fmm_batch": (
+        "volumential.fmm.native_driver",
+        "drive_native_fmm_batch",
+    ),
     "validate_traversal_mode": (
         "volumential.fmm.native_driver",
         "validate_traversal_mode",
@@ -271,6 +275,7 @@ __all__ = [
     "build_native_traversal",
     "default_list4_upsampling",
     "drive_native_fmm",
+    "drive_native_fmm_batch",
     "drive_volume_fmm",
     "inverse_id_map",
     "level_to_rscale",

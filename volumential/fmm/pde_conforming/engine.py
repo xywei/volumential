@@ -98,14 +98,21 @@ from volumential.fmm.pde_conforming.kernels import (
     build_pde_list1_stream_plan,
     pad_2d_host_for_gemm,
     run_box_disp_mass,
+    run_box_disp_mass_batch,
+    run_case_list1_batch,
     run_compressed_list1_csr,
     run_dense_gemm_gpu,
     run_direct_add_l2p,
+    run_direct_add_l2p_batch,
     run_extract_modes,
+    run_extract_modes_batch,
     run_fp16_case_list1,
     run_gather_scale_slice,
+    run_gather_scale_slice_batch,
     run_octant_butterfly_scatter,
+    run_octant_butterfly_scatter_batch,
     run_orbit_resident_list1,
+    run_orbit_resident_list1_batch,
     run_parity_matvec,
     run_resident_case_list1_gpu,
     run_resident_hybrid_list1,
@@ -676,6 +683,11 @@ class BasePDEConformingEngine:
         self._pending_h_accum: list[Any] | None = None
         self._cached_src_raw: Any = None
         self._cached_src_act: Any = None
+        self._pending_h_accum_batch: list[Any] | None = None
+        self._cached_src_raw_batch: Any = None
+        self._cached_src_act_batch: Any = None
+        self._batch_idx_cache: dict[tuple[Any, ...], cla.Array] = {}
+        self._batch_scale_cache: dict[tuple[Any, ...], cla.Array] = {}
 
     @property
     def precision_trace(self) -> PrecisionTrace | None:
@@ -2336,7 +2348,616 @@ class BasePDEConformingEngine:
         self._pending_h_accum = None
         self._cached_src_raw = None
         self._cached_src_act = None
+        self._pending_h_accum_batch = None
+        self._cached_src_raw_batch = None
+        self._cached_src_act_batch = None
         self._mem_pool.free_held()
+
+    def _get_batch_box_indices(
+        self, base_idx_dev: cla.Array | None, n_boxes: int, n_rhs: int
+    ) -> cla.Array:
+        """Expand box index map ``base_idx`` to interleaved ``(b, k) -> base_idx[b]*K + k``."""
+        if base_idx_dev is None:
+            return self._get_box_range(n_boxes * n_rhs)
+        key = (id(base_idx_dev), int(n_boxes), int(n_rhs))
+        cached = self._batch_idx_cache.get(key)
+        if cached is not None:
+            return cached
+        queue = self.wrangler.queue
+        base_h = base_idx_dev.get(queue=queue).astype(np.int32, copy=False)
+        expanded = (
+            base_h[:, None] * np.int32(n_rhs)
+            + np.arange(n_rhs, dtype=np.int32)[None, :]
+        ).ravel()
+        arr_dev = cla.to_device(queue, np.ascontiguousarray(expanded, dtype=np.int32))
+        self._batch_idx_cache[key] = arr_dev
+        return arr_dev
+
+    def _get_batch_box_scales(
+        self, base_scale_dev: cla.Array, n_rhs: int
+    ) -> cla.Array:
+        """Repeat per-box scale vector across ``n_rhs`` contiguous RHS slots."""
+        key = (id(base_scale_dev), int(n_rhs))
+        cached = self._batch_scale_cache.get(key)
+        if cached is not None:
+            return cached
+        queue = self.wrangler.queue
+        rep = np.repeat(base_scale_dev.get(queue=queue), int(n_rhs))
+        arr_dev = cla.to_device(queue, np.ascontiguousarray(rep))
+        self._batch_scale_cache[key] = arr_dev
+        return arr_dev
+
+    def _normalize_batch_rhs_input(
+        self, arr: Any, *, rhs_axis: int
+    ) -> tuple[cla.Array, bool, bool]:
+        """Normalize a 2D multi-RHS density array to contiguous ``(K, n_pts)`` on device."""
+        if rhs_axis not in (0, 1, -1):
+            raise ValueError(f"rhs_axis must be 0 or -1 (or 1), got {rhs_axis!r}")
+        queue = self.wrangler.queue
+        is_dev = isinstance(arr, cla.Array)
+        is_trailing = rhs_axis in (1, -1)
+        if is_dev:
+            if arr.ndim != 2:
+                raise ValueError(
+                    f"multi-RHS input must be 2D of shape (K, N) or (N, K), got {arr.shape}"
+                )
+            if is_trailing:
+                host = np.ascontiguousarray(arr.get(queue=queue).T)
+                return cla.to_device(queue, host), True, True
+            arr_q = arr.with_queue(queue)
+            if arr_q.flags.c_contiguous:
+                return arr_q, True, False
+            return (
+                cla.to_device(queue, np.ascontiguousarray(arr_q.get(queue=queue))),
+                True,
+                False,
+            )
+        host_np = np.asarray(arr)
+        if host_np.ndim != 2:
+            raise ValueError(
+                f"multi-RHS input must be 2D of shape (K, N) or (N, K), got {host_np.shape}"
+            )
+        host_kn = np.ascontiguousarray(host_np.T if is_trailing else host_np)
+        return cla.to_device(queue, host_kn), False, is_trailing
+
+    def _encode_src_modes_batch(
+        self, values_kn_dev: cla.Array, *, is_weighted: bool
+    ) -> tuple[cla.Array, cla.Array, cl.Event]:
+        """Batched separable :math:`O(K q^{d+1})` Chebyshev encode returning ``(n_act, K, n_src)``."""
+        queue = self.wrangler.queue
+        tf = self.config.transform
+        alloc = self._mem_pool
+        n_rhs = int(values_kn_dev.shape[0])
+        n_act = self.plan.n_active_boxes
+
+        f_flat, evt = gather_leaf_particles(
+            queue,
+            values_kn_dev,
+            self._box_gidx_c_dev,
+            weights_dev=None,
+            transform=tf,
+            allocator=alloc,
+        )
+        # f_flat has shape (n_act, n_rhs, n_q)
+        n_total = n_act * n_rhs
+        if self._use_fp16_storage and n_total > 0:
+            self._last_precision_fallback_reason = None
+            if np.dtype(f_flat.dtype) == np.dtype(np.float32):
+                bits_f, sc_f, evt = per_box_rescale_device(
+                    queue,
+                    f_flat.reshape(n_total, self.n_q),
+                    transform=tf,
+                    wait_for=[evt],
+                    allocator=alloc,
+                )
+                del f_flat
+                f_flat, evt = per_box_unscale_device(
+                    queue, bits_f, sc_f, transform=tf, wait_for=[evt], allocator=alloc
+                )
+                del bits_f, sc_f
+            else:
+                evt.wait()
+                f_host = f_flat.get(queue=queue)
+                dr = self._precision_policy.check_dynamic_range(
+                    f_host.reshape(n_total, self.n_q), per_box=True
+                )
+                self._last_safety_margin = dr.safety_margin
+                if not dr.fp16_safe and self._precision_policy.allow_fallback:
+                    self._last_precision_fallback_reason = (
+                        dr.reason or "fp16_dynamic_range_exceeded"
+                    )
+                    if not dr.fp32_safe:
+                        raise OverflowError(
+                            f"PDE-conforming FP16/FP32 leaf input failed dynamic-range "
+                            f"check ({dr.reason}; max_abs={dr.max_abs:.3e})"
+                        )
+                    f_flat = cla.to_device(
+                        queue, np.ascontiguousarray(f_host.astype(np.float32))
+                    )
+                    evt = cl.enqueue_marker(queue)
+                else:
+                    f_f32 = cla.to_device(
+                        queue, np.ascontiguousarray(f_host.astype(np.float32))
+                    )
+                    bits_f, sc_f, evt = per_box_rescale_device(
+                        queue,
+                        f_f32.reshape(n_total, self.n_q),
+                        transform=tf,
+                        allocator=alloc,
+                    )
+                    del f_flat, f_f32
+                    f_flat, evt = per_box_unscale_device(
+                        queue, bits_f, sc_f, transform=tf, wait_for=[evt], allocator=alloc
+                    )
+                    del bits_f, sc_f
+        elif self._use_fp16_complex_leaf and n_total > 0:
+            evt.wait()
+            f_h = f_flat.get(queue=queue).reshape(n_total, self.n_q)
+            del f_flat
+            recs: list[np.ndarray] = []
+            for part in (f_h.real, f_h.imag):
+                bits_p, sc_p, ev_p = per_box_rescale_device(
+                    queue,
+                    np.ascontiguousarray(part, dtype=np.float32),
+                    transform=tf,
+                    allocator=alloc,
+                )
+                rec_p, ev_p = per_box_unscale_device(
+                    queue, bits_p, sc_p, transform=tf, wait_for=[ev_p], allocator=alloc
+                )
+                ev_p.wait()
+                recs.append(rec_p.get(queue=queue))
+                del bits_p, sc_p, rec_p
+            f_flat = cla.to_device(
+                queue,
+                np.ascontiguousarray(
+                    (recs[0] + 1j * recs[1]).astype(np.complex64, copy=False)
+                ),
+            )
+            evt = cl.enqueue_marker(queue)
+        elif np.dtype(f_flat.dtype) != self.dtype:
+            evt.wait()
+            f_flat = f_flat.with_queue(queue).astype(self.dtype, queue=queue)
+            evt = cl.enqueue_marker(
+                queue, wait_for=getattr(f_flat, "events", None) or None
+            )
+
+        f_nd = f_flat.reshape(n_total, *((self.q,) * self.dim))
+        cheb_nd, evt = tensor_contract_nd(
+            queue,
+            f_nd,
+            self._c1d_weighted_dev if is_weighted else self._c1d_dev,
+            transform=tf,
+            wait_for=[evt],
+            allocator=alloc,
+        )
+        del f_flat, f_nd
+
+        src_raw = cla.empty(
+            queue, (n_act, n_rhs, self.n_src_raw), dtype=self.dtype, allocator=alloc
+        )
+        evt = run_extract_modes_batch(
+            queue,
+            cheb_nd.reshape(n_act, n_rhs, self.n_q),
+            self._mode_flat_idx_dev,
+            src_raw,
+            box_scale_dev=(self._act_inv_vol_dev if is_weighted else None),
+            transform=tf,
+            wait_for=[evt],
+        )
+        del cheb_nd
+        if self._p_act_parity is None:
+            return src_raw, src_raw, evt
+
+        src_act = cla.empty(
+            queue, (n_act, n_rhs, self.n_src), dtype=self.dtype, allocator=alloc
+        )
+        evt = self._run_parity_matvec(
+            src_raw.reshape(n_total, self.n_src_raw),
+            self._p_act_parity,
+            src_act.reshape(n_total, self.n_src),
+            n_boxes=n_total,
+            accumulate=False,
+            wait_for=[evt],
+        )
+        return src_raw, src_act, evt
+
+    def _decode_u_H_to_pot_batch(
+        self,
+        u_H_batch: cla.Array,
+        pot_kn_dev: cla.Array,
+        *,
+        accumulate: bool,
+        extra_tail_by_lev: dict[
+            int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None]
+        ]
+        | None,
+        wait_for: list[cl.Event],
+    ) -> cl.Event:
+        """Decode batched ``u_H (n_tboxes, K, n_tgt_H)`` into ``pot_kn_dev (K, n_pts)``."""
+        queue, alloc, om, plan, tf = (
+            self.wrangler.queue,
+            self._mem_pool,
+            self._oct_meta,
+            self.plan,
+            self.config.transform,
+        )
+        n_rhs = int(u_H_batch.shape[1])
+        evt = (
+            wait_for[0]
+            if len(wait_for) == 1
+            else cl.enqueue_marker(queue, wait_for=wait_for)
+        )
+
+        if self.is_homogeneous:
+            assert self._V_H_oct_unit_dev is not None
+            n_tot = plan.n_tboxes * n_rhs
+            y_oct_h = cla.empty(
+                queue,
+                (plan.n_tboxes, n_rhs, om.n_par * om.n_oct),
+                dtype=self.dtype,
+                allocator=alloc,
+            )
+            evt = self._run_parity_matvec(
+                u_H_batch.reshape(n_tot, self.n_tgt_H),
+                self._V_H_oct_unit_dev,
+                y_oct_h.reshape(n_tot, om.n_par * om.n_oct),
+                n_boxes=n_tot,
+                accumulate=False,
+                wait_for=[evt],
+            )
+            if extra_tail_by_lev:
+                for tail_in, tail_pmat, tgt_pos_dev, _ in extra_tail_by_lev.values():
+                    n_lv = int(tgt_pos_dev.size)
+                    n_lv_k = n_lv * n_rhs
+                    evt = self._run_parity_matvec(
+                        tail_in.reshape(n_lv_k, tail_pmat.n_in),
+                        tail_pmat,
+                        y_oct_h.reshape(n_tot, om.n_par * om.n_oct),
+                        n_boxes=n_lv_k,
+                        src_idx_dev=self._get_box_range(n_lv_k),
+                        dst_idx_dev=self._get_batch_box_indices(
+                            tgt_pos_dev, n_lv, n_rhs
+                        ),
+                        accumulate=True,
+                        wait_for=[evt],
+                    )
+            evt = run_octant_butterfly_scatter_batch(
+                queue,
+                y_oct_h,
+                om,
+                self._tgt_gidx_c_dev,
+                pot_kn_dev,
+                accumulate=accumulate,
+                transform=tf,
+                wait_for=[evt],
+            )
+            del y_oct_h
+            return evt
+
+        n_tot = plan.n_tboxes * n_rhs
+        for lv in self._active_tgt_levels:
+            if extra_tail_by_lev and lv in extra_tail_by_lev:
+                tail_in, tail_pmat, tgt_pos_lv, tgt_gidx_lv = extra_tail_by_lev[lv]
+            else:
+                tail_in, tail_pmat = None, None
+                tgt_pos_lv, tgt_gidx_lv = (
+                    self._tgt_pos_by_lev_dev[lv],
+                    self._tgt_gidx_by_lev_dev[lv],
+                )
+            n_lv = int(tgt_pos_lv.size)
+            n_lv_k = n_lv * n_rhs
+            y_oct_lv = cla.empty(
+                queue,
+                (n_lv, n_rhs, om.n_par * om.n_oct),
+                dtype=self.dtype,
+                allocator=alloc,
+            )
+            evt = self._run_parity_matvec(
+                u_H_batch.reshape(n_tot, self.n_tgt_H),
+                self._V_H_oct_by_lev_dev[lv],
+                y_oct_lv.reshape(n_lv_k, om.n_par * om.n_oct),
+                n_boxes=n_lv_k,
+                src_idx_dev=self._get_batch_box_indices(tgt_pos_lv, n_lv, n_rhs),
+                dst_idx_dev=self._get_box_range(n_lv_k),
+                accumulate=False,
+                wait_for=[evt],
+            )
+            if tail_in is not None and tail_pmat is not None:
+                evt = self._run_parity_matvec(
+                    tail_in.reshape(n_lv_k, tail_pmat.n_in),
+                    tail_pmat,
+                    y_oct_lv.reshape(n_lv_k, om.n_par * om.n_oct),
+                    n_boxes=n_lv_k,
+                    accumulate=True,
+                    wait_for=[evt],
+                )
+            assert tgt_gidx_lv is not None
+            evt = run_octant_butterfly_scatter_batch(
+                queue,
+                y_oct_lv,
+                om,
+                tgt_gidx_lv,
+                pot_kn_dev,
+                accumulate=accumulate,
+                transform=tf,
+                wait_for=[evt],
+            )
+            del y_oct_lv
+        return evt
+
+    def _eval_direct_target_batch(
+        self,
+        st: _TargetKernelState,
+        src_raw_batch: cla.Array,
+        src_act_batch: cla.Array,
+        pot_kn_dev: cla.Array,
+        *,
+        defer_decode: bool,
+        evt: cl.Event,
+    ) -> tuple[cla.Array | None, cl.Event]:
+        """Evaluate batched online ``u_p`` + orbit-resident/case List 1 for one target kernel."""
+        queue, alloc, om, plan, tf = (
+            self.wrangler.queue,
+            self._mem_pool,
+            self._oct_meta,
+            st.plan,
+            self.config.transform,
+        )
+        n_rhs = int(src_act_batch.shape[1])
+        n_act_tot = plan.n_active_boxes * n_rhs
+
+        if self.is_homogeneous:
+            assert st.S_up_oct_unit is not None
+            n_tb_k = plan.n_tboxes * n_rhs
+            y_oct_up = cla.empty(
+                queue,
+                (plan.n_tboxes, n_rhs, om.n_par * om.n_oct),
+                dtype=self.dtype,
+                allocator=alloc,
+            )
+            evt = self._run_parity_matvec(
+                src_raw_batch.reshape(n_act_tot, self.n_src_raw),
+                st.S_up_oct_unit,
+                y_oct_up.reshape(n_tb_k, om.n_par * om.n_oct),
+                n_boxes=n_tb_k,
+                src_idx_dev=self._get_batch_box_indices(
+                    self._tbox_active_dev, plan.n_tboxes, n_rhs
+                ),
+                dst_idx_dev=self._get_box_range(n_tb_k),
+                box_scale_dev=(
+                    self._get_batch_box_scales(st.tbox_up_scale_dev, n_rhs)
+                    if st.tbox_up_scale_dev is not None
+                    else None
+                ),
+                accumulate=False,
+                wait_for=[evt],
+            )
+            evt = run_octant_butterfly_scatter_batch(
+                queue,
+                y_oct_up,
+                om,
+                self._tgt_gidx_c_dev,
+                pot_kn_dev,
+                accumulate=False,
+                transform=tf,
+                wait_for=[evt],
+            )
+            del y_oct_up
+        else:
+            for lv in self._active_tgt_levels:
+                tgt_act_lv, tgt_gidx_lv = (
+                    self._tgt_act_by_lev_dev[lv],
+                    self._tgt_gidx_by_lev_dev[lv],
+                )
+                n_lv = int(tgt_act_lv.size)
+                n_lv_k = n_lv * n_rhs
+                y_oct_up = cla.empty(
+                    queue,
+                    (n_lv, n_rhs, om.n_par * om.n_oct),
+                    dtype=self.dtype,
+                    allocator=alloc,
+                )
+                evt = self._run_parity_matvec(
+                    src_raw_batch.reshape(n_act_tot, self.n_src_raw),
+                    st.S_up_oct_by_lev[lv],
+                    y_oct_up.reshape(n_lv_k, om.n_par * om.n_oct),
+                    n_boxes=n_lv_k,
+                    src_idx_dev=self._get_batch_box_indices(tgt_act_lv, n_lv, n_rhs),
+                    dst_idx_dev=self._get_box_range(n_lv_k),
+                    accumulate=False,
+                    wait_for=[evt],
+                )
+                evt = run_octant_butterfly_scatter_batch(
+                    queue,
+                    y_oct_up,
+                    om,
+                    tgt_gidx_lv,
+                    pot_kn_dev,
+                    accumulate=False,
+                    transform=tf,
+                    wait_for=[evt],
+                )
+                del y_oct_up
+
+        box_disp_mass: cla.Array | None = None
+        if st.disp_w_src_dev is not None:
+            assert st.disp_source_factor_dev is not None
+            box_disp_mass = cla.empty(
+                queue, (plan.n_active_boxes, n_rhs), dtype=self.dtype, allocator=alloc
+            )
+            evt = run_box_disp_mass_batch(
+                queue,
+                src_act_batch,
+                st.disp_w_src_dev,
+                st.disp_source_factor_dev,
+                box_disp_mass,
+                transform=tf,
+                wait_for=[evt],
+            )
+
+        common_disp_kw = {
+            "box_disp_mass_dev": box_disp_mass,
+            "csr_starts_dev": plan.csr_starts_dev,
+            "pair_sbox_dev": plan.pair_sbox_dev,
+            "n_pairs": plan.n_pairs,
+            "wait_for": [evt],
+        }
+        u_H = cla.empty(
+            queue, (plan.n_tboxes, n_rhs, self.n_tgt_H), dtype=self.dtype, allocator=alloc
+        )
+        if st.orbit_tables is not None and st.orbit_plan is not None:
+            evt = run_orbit_resident_list1_batch(
+                queue,
+                src_act_batch,
+                st.orbit_tables,
+                st.orbit_plan,
+                u_H,
+                transform=tf,
+                allocator=alloc,
+                **common_disp_kw,
+            )
+        elif (
+            st.stream_plan is not None
+            and st.T_cases_fp16_bits is None
+            and st.svd_factors is None
+        ):
+            evt = run_case_list1_batch(
+                queue,
+                src_act_batch,
+                st.T_cases_T_dev,
+                st.T_cases_T_host,
+                st.stream_plan,
+                u_H,
+                transform=tf,
+                allocator=alloc,
+                **common_disp_kw,
+            )
+        else:
+            # Fallback for non-orbit FP16/SVD/CSR plans: preserve exact parity per RHS.
+            evt.wait()
+            src_act_h = src_act_batch.get(queue=queue)
+            u_H_h = np.empty((plan.n_tboxes, n_rhs, self.n_tgt_H), dtype=self.dtype)
+            disp_h = (
+                box_disp_mass.get(queue=queue) if box_disp_mass is not None else None
+            )
+            for k_i in range(n_rhs):
+                s_k = cla.to_device(
+                    queue, np.ascontiguousarray(src_act_h[:, k_i, :]), allocator=alloc
+                )
+                d_k = (
+                    cla.to_device(
+                        queue, np.ascontiguousarray(disp_h[:, k_i]), allocator=alloc
+                    )
+                    if disp_h is not None
+                    else None
+                )
+                disp_kw_k = {
+                    "box_disp_mass_dev": d_k,
+                    "csr_starts_dev": plan.csr_starts_dev,
+                    "pair_sbox_dev": plan.pair_sbox_dev,
+                    "n_pairs": plan.n_pairs,
+                    "wait_for": None,
+                }
+                if st.stream_plan is not None:
+                    u_k_full = cla.empty(
+                        queue,
+                        (plan.n_tboxes + st.stream_plan.pad_rows, self.n_tgt_H),
+                        dtype=self.dtype,
+                        allocator=alloc,
+                    )
+                    if (
+                        st.T_cases_fp16_bits is not None
+                        and st.T_cases_fp16_scales is not None
+                    ):
+                        ev_k = run_fp16_case_list1(
+                            queue,
+                            s_k,
+                            st.T_cases_fp16_bits,
+                            st.T_cases_fp16_scales,
+                            st.stream_plan,
+                            u_k_full,
+                            svd_factors=st.svd_factors,
+                            transform=tf,
+                            allocator=alloc,
+                            **disp_kw_k,
+                        )
+                    elif st.T_cases_T_host is not None or (
+                        st.svd_factors is not None
+                        and st.svd_factors.factors_host is not None
+                    ):
+                        ev_k = run_streamed_list1(
+                            queue,
+                            s_k,
+                            st.T_cases_T_host,
+                            st.stream_plan,
+                            u_k_full,
+                            svd_factors=st.svd_factors,
+                            transform=tf,
+                            gemm_threshold_bytes=self.config.list1_stream_gemm_threshold_bytes,
+                            allocator=alloc,
+                            **disp_kw_k,
+                        )
+                    else:
+                        ev_k = run_resident_hybrid_list1(
+                            queue,
+                            s_k,
+                            st.T_cases_T_dev,
+                            st.stream_plan,
+                            u_k_full,
+                            svd_factors=st.svd_factors,
+                            transform=tf,
+                            gemm_threshold_bytes=self.config.list1_stream_gemm_threshold_bytes,
+                            allocator=alloc,
+                            **disp_kw_k,
+                        )
+                    u_k = u_k_full[: plan.n_tboxes]
+                else:
+                    assert isinstance(st.T_cases_T_dev, cla.Array)
+                    assert (
+                        plan.csr_starts_dev is not None
+                        and plan.pair_sbox_dev is not None
+                    )
+                    assert st.pair_cid_dev is not None and st.pair_scale_dev is not None
+                    u_k = cla.empty(
+                        queue,
+                        (plan.n_tboxes, self.n_tgt_H),
+                        dtype=self.dtype,
+                        allocator=alloc,
+                    )
+                    ev_k = run_compressed_list1_csr(
+                        queue,
+                        s_k,
+                        st.T_cases_T_dev,
+                        plan.csr_starts_dev,
+                        plan.pair_sbox_dev,
+                        st.pair_cid_dev,
+                        st.pair_scale_dev,
+                        u_k,
+                        n_pairs=plan.n_pairs,
+                        box_disp_mass_dev=d_k,
+                        gpu_plan=st.gpu_plan,
+                        cpu_plan=st.cpu_plan,
+                        transform=tf,
+                    )
+                ev_k.wait()
+                u_H_h[:, k_i, :] = u_k.get(queue=queue)
+                del s_k, u_k, d_k
+            cl.enqueue_copy(queue, u_H.data, np.ascontiguousarray(u_H_h))
+            evt = cl.enqueue_marker(queue)
+
+        if box_disp_mass is not None:
+            del box_disp_mass
+
+        if defer_decode:
+            u_H.add_event(evt)
+            return u_H, evt
+
+        evt = self._decode_u_H_to_pot_batch(
+            u_H, pot_kn_dev, accumulate=True, extra_tail_by_lev=None, wait_for=[evt]
+        )
+        del u_H
+        return None, evt
 
 
 class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
@@ -2975,6 +3596,435 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         self._mem_pool.free_held()
         return pot, w._stage_timing(timing_start)
 
+    def _alloc_batch_output_zeros(self, n_rhs: int) -> Any:
+        """Allocate zero-initialized ``(n_rhs, ntargets)`` device outputs per target kernel."""
+        w = self.wrangler
+        queue = w.queue
+        ntargets = int(w.tree.ntargets)
+        arrs = [
+            cla.zeros(queue, (n_rhs, ntargets), dtype=w.dtype)
+            for _ in self._target_states
+        ]
+        return obj_array_1d(arrs)
+
+    def eval_direct_batch(
+        self,
+        mode_coefs_batch: Any,
+        *,
+        defer_decode: bool = False,
+        rhs_axis: int = 0,
+    ) -> tuple[Any, Any]:
+        """Evaluate near-field List 1 across ``K`` simultaneous source densities via GEMM.
+
+        Accepts ``mode_coefs_batch`` of shape ``(K, n_pts)`` (``rhs_axis=0``) or
+        ``(n_pts, K)`` (``rhs_axis=-1``) and shares Chebyshev encoding,
+        particular-solution projection, canonical orbit table loads, and octant
+        butterfly decoding across all ``K`` right-hand sides.
+        """
+        self._ensure_setup()
+        w = self.wrangler
+        timing_start = w._start_stage_timing()
+        queue = w.queue
+
+        f_kn_dev, in_is_dev, is_trailing = self._normalize_batch_rhs_input(
+            mode_coefs_batch, rhs_axis=rhs_axis
+        )
+        n_rhs = int(f_kn_dev.shape[0])
+
+        can_reuse = (
+            self.config.reuse_encoded_src
+            and getattr(w, "_pde_driver_pass_active", False)
+            and self._cached_src_act_batch is not None
+            and self._cached_src_raw_batch is not None
+            and int(self._cached_src_act_batch.shape[1]) == n_rhs
+        )
+        c_raw, c_act = self._cached_src_raw_batch, self._cached_src_act_batch
+        self._cached_src_raw_batch = self._cached_src_act_batch = None
+        if can_reuse:
+            assert c_raw is not None and c_act is not None
+            src_raw_batch, src_act_batch = c_raw, c_act
+            reuse_evts = list(
+                dict.fromkeys(
+                    (
+                        *getattr(src_raw_batch, "events", ()),
+                        *getattr(src_act_batch, "events", ()),
+                    )
+                )
+            )
+            evt = (
+                reuse_evts[0]
+                if len(reuse_evts) == 1
+                else cl.enqueue_marker(queue, wait_for=reuse_evts)
+            )
+        else:
+            src_raw_batch, src_act_batch, evt = self._encode_src_modes_batch(
+                f_kn_dev, is_weighted=False
+            )
+
+        pot_kn = self._alloc_batch_output_zeros(n_rhs)
+        pending_list: list[Any] = []
+        for k_idx, st in enumerate(self._target_states):
+            u_H, evt = self._eval_direct_target_batch(
+                st,
+                src_raw_batch,
+                src_act_batch,
+                pot_kn[k_idx],
+                defer_decode=defer_decode,
+                evt=evt,
+            )
+            if u_H is not None:
+                pending_list.append(u_H)
+            pot_kn[k_idx].add_event(evt)
+
+        if src_raw_batch is not src_act_batch:
+            del src_raw_batch
+        del src_act_batch
+        self._mem_pool.free_held()
+        self._pending_h_accum_batch = pending_list if defer_decode else None
+
+        if is_trailing:
+            evt.wait()
+            out_arrs = []
+            for p_k in pot_kn:
+                host_nk = np.ascontiguousarray(p_k.get(queue=queue).T)
+                out_arrs.append(cla.to_device(queue, host_nk) if in_is_dev else host_nk)
+            pot_out = obj_array_1d(out_arrs)
+        elif not in_is_dev:
+            evt.wait()
+            pot_out = obj_array_1d([p_k.get(queue=queue) for p_k in pot_kn])
+        else:
+            pot_out = pot_kn
+        return pot_out, w._stage_timing(timing_start)
+
+    def form_multipoles_batch(
+        self,
+        level_start_source_box_nrs: Any,
+        source_boxes: Any,
+        src_weights_batch: Any,
+        *,
+        rhs_axis: int = 0,
+    ) -> tuple[list[Any], Any]:
+        """Form Sumpy multipole expansions across ``K`` simultaneous RHSs via batched P2M."""
+        self._ensure_setup()
+        w = self.wrangler
+        timing_start = w._start_stage_timing()
+        queue, actx = w.queue, w._actx
+
+        if self._p2m_level_starts_host is None:
+            self._p2m_level_starts_host = actx.to_numpy(level_start_source_box_nrs)
+            self._p2m_src_boxes_host = actx.to_numpy(source_boxes)
+        level_starts, src_boxes_host = (
+            self._p2m_level_starts_host,
+            self._p2m_src_boxes_host,
+        )
+        assert src_boxes_host is not None
+
+        # Normalize list of source-weight fields (one (K, N) array per source strength).
+        if (
+            isinstance(src_weights_batch, np.ndarray)
+            and src_weights_batch.dtype == object
+        ) or isinstance(src_weights_batch, (list, tuple)):
+            field_list = list(src_weights_batch)
+        else:
+            field_list = [src_weights_batch]
+
+        self._cached_src_raw_batch = self._cached_src_act_batch = None
+        encoded_by_u: dict[int, tuple[cla.Array, cla.Array, cl.Event]] = {}
+        n_rhs = 0
+        for u_idx in dict.fromkeys(self._strength_usage):
+            src_wu_kn, _, _ = self._normalize_batch_rhs_input(
+                field_list[u_idx], rhs_axis=rhs_axis
+            )
+            n_rhs = int(src_wu_kn.shape[0])
+            s_raw, s_act, s_evt = self._encode_src_modes_batch(
+                src_wu_kn, is_weighted=True
+            )
+            encoded_by_u[u_idx] = (s_raw, s_act, s_evt)
+            if (
+                len(self._parsed_srcs) == 1
+                and self.config.reuse_encoded_src
+                and getattr(w, "_pde_driver_pass_active", False)
+            ):
+                s_raw.add_event(s_evt)
+                s_act.add_event(s_evt)
+                self._cached_src_raw_batch, self._cached_src_act_batch = s_raw, s_act
+
+        mpoles_list = [w.multipole_expansion_zeros(actx) for _ in range(n_rhs)]
+        if n_rhs == 0:
+            return mpoles_list, w._stage_timing(timing_start)
+
+        evt_last: cl.Event | None = None
+        for s_idx, u_idx in enumerate(self._strength_usage):
+            _, src_act_batch, s_evt = encoded_by_u[u_idx]
+            if np.dtype(src_act_batch.dtype) != self.far_dtype:
+                s_evt.wait()
+                src_act_far = src_act_batch.with_queue(queue).astype(
+                    self.far_dtype, queue=queue
+                )
+                s_evt = cl.enqueue_marker(
+                    queue, wait_for=list(getattr(src_act_far, "events", ())) or None
+                )
+            else:
+                src_act_far = src_act_batch
+            evt = (
+                s_evt
+                if evt_last is None
+                else cl.enqueue_marker(queue, wait_for=[evt_last, s_evt])
+            )
+            n_act_tot = self.plan.n_active_boxes * n_rhs
+            for lev in range(w.tree.nlevels):
+                start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
+                if start == stop:
+                    continue
+                n_lv = stop - start
+                src_lev_start_ibox, _ = w.multipole_expansions_view(mpoles_list[0], lev)
+                cache_key = (lev, s_idx)
+                if self.is_homogeneous:
+                    pmats_ord, mp_degs, mp_use_rscale = self._p2m_by_order[
+                        int(w.level_orders[lev])
+                    ]
+                    pmat, src_d_ord = pmats_ord[s_idx]
+                else:
+                    pmat = self._p2m_by_lev[lev][s_idx]
+                if cache_key not in self._p2m_level_cache:
+                    lev_boxes = src_boxes_host[start:stop].astype(np.int32)
+                    act_ids = self._box_to_active[lev_boxes].astype(np.int32)
+                    dst_ids = (lev_boxes - int(src_lev_start_ibox)).astype(np.int32)
+                    if self.is_homogeneous:
+                        b_l = float(w.tree.root_extent) * (0.5**lev)
+                        rs_l = float(w.level_to_rscale(lev)) if mp_use_rscale else 1.0
+                        out_sc_dev = cla.to_device(
+                            queue,
+                            (
+                                (b_l ** (self.dim - src_d_ord))
+                                * ((b_l / rs_l) ** mp_degs)
+                            ).astype(self.far_dtype),
+                        )
+                    else:
+                        out_sc_dev = None
+                    self._p2m_level_cache[cache_key] = (
+                        cla.to_device(queue, act_ids),
+                        cla.to_device(queue, dst_ids),
+                        out_sc_dev,
+                    )
+                act_ids_dev, dst_ids_dev, out_sc_dev = self._p2m_level_cache[cache_key]
+                n_lv_k = n_lv * n_rhs
+                mp_batch_dev = cla.empty(
+                    queue, (n_lv, n_rhs, pmat.n_out), dtype=self.far_dtype, allocator=self._mem_pool
+                )
+                evt = self._run_parity_matvec(
+                    src_act_far.reshape(n_act_tot, self.n_src),
+                    pmat,
+                    mp_batch_dev.reshape(n_lv_k, pmat.n_out),
+                    n_boxes=n_lv_k,
+                    src_idx_dev=self._get_batch_box_indices(act_ids_dev, n_lv, n_rhs),
+                    dst_idx_dev=self._get_box_range(n_lv_k),
+                    out_scale_dev=out_sc_dev,
+                    accumulate=False,
+                    wait_for=[evt],
+                )
+                evt.wait()
+                mp_batch_h = mp_batch_dev.get(queue=queue)
+                dst_ids_h = dst_ids_dev.get(queue=queue)
+                del mp_batch_dev
+                for k_i in range(n_rhs):
+                    _, mp_view = w.multipole_expansions_view(mpoles_list[k_i], lev)
+                    mp_h = mp_view.get(queue=queue)
+                    if s_idx > 0:
+                        mp_h[dst_ids_h] += mp_batch_h[:, k_i, :]
+                    else:
+                        mp_h[dst_ids_h] = mp_batch_h[:, k_i, :]
+                    cl.enqueue_copy(queue, mp_view.data, np.ascontiguousarray(mp_h))
+                evt = cl.enqueue_marker(queue)
+            evt_last = evt
+
+        return mpoles_list, w._stage_timing(timing_start)
+
+    def eval_locals_batch(
+        self,
+        level_start_target_box_nrs: Any,
+        target_boxes: Any,
+        local_exps_list: Sequence[Any],
+        *,
+        out_pot_batch: Any = None,
+    ) -> tuple[Any, Any]:
+        """Fuse batched Sumpy local expansions into :math:`\\mathcal{H}_p` and decode once."""
+        self._ensure_setup()
+        w = self.wrangler
+        timing_start = w._start_stage_timing()
+        queue, actx, alloc, plan, tf = (
+            w.queue,
+            w._actx,
+            self._mem_pool,
+            self.plan,
+            self.config.transform,
+        )
+        n_rhs = len(local_exps_list)
+
+        if self._l2p_level_starts_host is None:
+            self._l2p_level_starts_host = actx.to_numpy(level_start_target_box_nrs)
+            self._l2p_tgt_boxes_host = actx.to_numpy(target_boxes)
+        level_starts, tboxes_host = (
+            self._l2p_level_starts_host,
+            self._l2p_tgt_boxes_host,
+        )
+        assert tboxes_host is not None
+
+        lev_views = []
+        for lev in range(w.tree.nlevels):
+            start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
+            if start == stop:
+                continue
+            tgt_lev_start_ibox, _loc0 = w.local_expansions_view(local_exps_list[0], lev)
+            if lev not in self._l2p_box_cache:
+                self._l2p_box_cache[lev] = self._build_l2p_level_box_cache(
+                    tboxes_host[start:stop],
+                    int(tgt_lev_start_ibox),
+                    loc_ids_on_device=True,
+                )
+            tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev = self._l2p_box_cache[lev]
+            if int(tgt_pos_dev.size) > 0:
+                stacked_h = np.stack(
+                    [
+                        w.local_expansions_view(le, lev)[1].get(queue=queue)
+                        for le in local_exps_list
+                    ],
+                    axis=0,
+                )
+                loc_stacked_dev = cla.to_device(
+                    queue, np.ascontiguousarray(stacked_h), allocator=alloc
+                )
+                lev_views.append(
+                    (lev, loc_stacked_dev, tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev)
+                )
+
+        pending_in = self._pending_h_accum_batch
+        self._pending_h_accum_batch = None
+        accumulate_pot = out_pot_batch is not None
+        pot_kn = (
+            out_pot_batch if accumulate_pot else self._alloc_batch_output_zeros(n_rhs)
+        )
+
+        n_tot = plan.n_tboxes * n_rhs
+        for k_idx, st in enumerate(self._target_states):
+            u_H = (
+                pending_in[k_idx]
+                if pending_in is not None
+                else cla.zeros(
+                    queue,
+                    (plan.n_tboxes, n_rhs, self.n_tgt_H),
+                    dtype=self.dtype,
+                    allocator=alloc,
+                )
+            )
+            u_H_evts = list(getattr(u_H, "events", ()))
+            evt = (
+                u_H_evts[0]
+                if len(u_H_evts) == 1
+                else cl.enqueue_marker(queue, wait_for=u_H_evts)
+            )
+            extra_tail_by_lev: dict[
+                int,
+                tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None],
+            ] = {}
+
+            for lev, loc_stacked_dev, tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev in lev_views:
+                info = st.l2p_by_lev[lev]
+                n_lv, n_copy = int(tgt_pos_dev.size), int(info["n_copy"])
+                n_lv_k = n_lv * n_rhs
+                wait_loc = [evt, *getattr(loc_stacked_dev, "events", ())]
+
+                if info["is_direct_add"]:
+                    evt = run_direct_add_l2p_batch(
+                        queue,
+                        loc_stacked_dev,
+                        tgt_pos_dev,
+                        loc_ids_dev,
+                        info["h_scale_dev"],
+                        u_H,
+                        n_copy=n_copy,
+                        transform=tf,
+                        wait_for=wait_loc,
+                    )
+                else:
+                    loc_in = cla.empty(
+                        queue,
+                        (n_lv, n_rhs, n_copy),
+                        dtype=self.far_dtype,
+                        allocator=alloc,
+                    )
+                    evt = run_gather_scale_slice_batch(
+                        queue,
+                        loc_stacked_dev,
+                        loc_ids_dev,
+                        info["h_scale_dev"],
+                        loc_in,
+                        slice_offset=0,
+                        n_slice=n_copy,
+                        transform=tf,
+                        wait_for=wait_loc,
+                    )
+                    evt = self._run_parity_matvec(
+                        loc_in.reshape(n_lv_k, n_copy),
+                        info["D_pmat"],
+                        u_H.reshape(n_tot, self.n_tgt_H),
+                        n_boxes=n_lv_k,
+                        src_idx_dev=self._get_box_range(n_lv_k),
+                        dst_idx_dev=self._get_batch_box_indices(
+                            tgt_pos_dev, n_lv, n_rhs
+                        ),
+                        accumulate=True,
+                        wait_for=[evt],
+                    )
+                    del loc_in
+
+                tail_pmat, tail_sc_dev = info["tail_oct_pmat"], info["tail_scale_dev"]
+                if tail_pmat is not None and tail_sc_dev is not None:
+                    n_tail = tail_pmat.n_in
+                    tail_in = cla.empty(
+                        queue,
+                        (n_lv, n_rhs, n_tail),
+                        dtype=self.far_dtype,
+                        allocator=alloc,
+                    )
+                    evt = run_gather_scale_slice_batch(
+                        queue,
+                        loc_stacked_dev,
+                        loc_ids_dev,
+                        tail_sc_dev,
+                        tail_in,
+                        slice_offset=int(info["tail_offset"]),
+                        n_slice=n_tail,
+                        transform=tf,
+                        wait_for=[evt, *getattr(loc_stacked_dev, "events", ())],
+                    )
+                    extra_tail_by_lev[lev] = (
+                        tail_in,
+                        tail_pmat,
+                        tgt_pos_dev,
+                        tgt_gidx_lv_dev,
+                    )
+
+            decode_wait = [
+                evt,
+                *(getattr(pot_kn[k_idx], "events", ()) if accumulate_pot else ()),
+            ]
+            evt = self._decode_u_H_to_pot_batch(
+                u_H,
+                pot_kn[k_idx],
+                accumulate=accumulate_pot,
+                extra_tail_by_lev=extra_tail_by_lev or None,
+                wait_for=decode_wait,
+            )
+            del u_H
+            extra_tail_by_lev.clear()
+            pot_kn[k_idx].add_event(evt)
+
+        lev_views.clear()
+        del pending_in
+        self._mem_pool.free_held()
+        return pot_kn, w._stage_timing(timing_start)
+
 
 class FMMLibPDEConformingEngine(BasePDEConformingEngine):
     """Self-contained leaf-stage accelerator attached to an
@@ -3479,6 +4529,91 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self._pending_h_accum_im = pending_im_list if defer_decode else None
         result = host_pots[0] if len(host_pots) == 1 else obj_array_1d(host_pots)
         return result, SumpyTimingFuture(queue, [], markers=(t0, cl.enqueue_marker(queue, wait_for=[evt])))
+
+    def eval_direct_batch(
+        self,
+        mode_coefs_batch: Any,
+        *,
+        defer_decode: bool = False,
+        rhs_axis: int = 0,
+    ) -> tuple[Any, SumpyTimingFuture]:
+        """Evaluate near-field List 1 across ``K`` simultaneous RHSs for FMMLib wrangler."""
+        self._ensure_setup()
+        w, queue, alloc = self.wrangler, self.wrangler.queue, self._mem_pool
+        t0 = cl.enqueue_marker(queue)
+
+        f_kn_dev, _, is_trailing = self._normalize_batch_rhs_input(
+            mode_coefs_batch, rhs_axis=rhs_axis
+        )
+        n_rhs = int(f_kn_dev.shape[0])
+        ntargets = int(w.tree.ntargets)
+        if self.plan.n_tboxes == 0 or n_rhs == 0:
+            shape = (ntargets, n_rhs) if is_trailing else (n_rhs, ntargets)
+            zeros = [np.zeros(shape, dtype=self._expn_dtype) for _ in self._target_states]
+            res = zeros[0] if len(zeros) == 1 else obj_array_1d(zeros)
+            return res, SumpyTimingFuture(queue, [], markers=(t0, cl.enqueue_marker(queue)))
+
+        f_h = f_kn_dev.get(queue=queue)
+        if self._is_real_pde and np.iscomplexobj(f_h):
+            f_re_dev = cla.to_device(queue, np.ascontiguousarray(f_h.real, dtype=self.dtype))
+            f_im_dev: cla.Array | None = cla.to_device(
+                queue, np.ascontiguousarray(f_h.imag, dtype=self.dtype)
+            )
+        else:
+            f_re_dev = cla.to_device(queue, np.ascontiguousarray(f_h, dtype=self.dtype))
+            f_im_dev = None
+
+        src_raw_dev, src_act_dev, evt = self._encode_src_modes_batch(
+            f_re_dev, is_weighted=False
+        )
+        src_raw_im_dev = src_act_im_dev = None
+        if f_im_dev is not None:
+            src_raw_im_dev, src_act_im_dev, evt_im = self._encode_src_modes_batch(
+                f_im_dev, is_weighted=False
+            )
+            evt = cl.enqueue_marker(queue, wait_for=[evt, evt_im])
+
+        host_pots: list[np.ndarray] = []
+        for st in self._target_states:
+            pot_dev = cla.zeros(queue, (n_rhs, ntargets), dtype=self.dtype, allocator=alloc)
+            _, evt = self._eval_direct_target_batch(
+                st, src_raw_dev, src_act_dev, pot_dev, defer_decode=defer_decode, evt=evt
+            )
+            pot_dev.add_event(evt)
+            pot_re_h = pot_dev.get(queue=queue)
+            del pot_dev
+
+            if src_raw_im_dev is not None and src_act_im_dev is not None:
+                pot_im_dev = cla.zeros(
+                    queue, (n_rhs, ntargets), dtype=self.dtype, allocator=alloc
+                )
+                _, evt = self._eval_direct_target_batch(
+                    st,
+                    src_raw_im_dev,
+                    src_act_im_dev,
+                    pot_im_dev,
+                    defer_decode=defer_decode,
+                    evt=evt,
+                )
+                pot_im_dev.add_event(evt)
+                pot_kn_h = (pot_re_h + 1j * pot_im_dev.get(queue=queue)).astype(
+                    self._expn_dtype
+                )
+                del pot_im_dev
+            else:
+                pot_kn_h = pot_re_h.astype(self._expn_dtype, copy=False)
+            host_pots.append(
+                np.ascontiguousarray(pot_kn_h.T) if is_trailing else pot_kn_h
+            )
+
+        for arr in (src_raw_dev, src_act_dev, src_raw_im_dev, src_act_im_dev):
+            if arr is not None:
+                del arr
+
+        result = host_pots[0] if len(host_pots) == 1 else obj_array_1d(host_pots)
+        return result, SumpyTimingFuture(
+            queue, [], markers=(t0, cl.enqueue_marker(queue, wait_for=[evt]))
+        )
 
     def eval_locals(
         self, level_start_target_box_nrs: Any, target_boxes: Any, local_exps: Any

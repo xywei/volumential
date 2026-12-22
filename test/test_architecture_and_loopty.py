@@ -1050,6 +1050,101 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 base_name=tables_list1.list1_implicit_b3_csr.term.name,
             )
 
+    # 3a-batch. Layer 3: Wave-10a batched multi-RHS List 1 GEMM kernels (7 kernels)
+    _assert_all_obligations_decided(
+        oracle,
+        tables_list1.list1_zero_targets_batch,
+        [
+            tables_list1.list1_zero_targets_batch_schedule("cpu"),
+            tables_list1.list1_zero_targets_batch_schedule("gpu", 32),
+        ],
+        checked,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        tables_list1.list1_box_disp_mass_batch,
+        [
+            tables_list1.list1_box_disp_mass_batch_schedule("cpu"),
+            tables_list1.list1_box_disp_mass_batch_schedule("gpu", 32),
+        ],
+        checked,
+    )
+    for accum in (False, True):
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_add_disp_batch.specialize(accumulate=accum),
+            [
+                tables_list1.list1_add_disp_batch_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                tables_list1.list1_add_disp_batch_schedule("gpu", 32).specialize(
+                    accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tables_list1.list1_add_disp_batch.term.name,
+        )
+        _assert_all_obligations_decided(
+            oracle,
+            tables_list1.list1_add_ext_batch.specialize(accumulate=accum),
+            [
+                tables_list1.list1_add_ext_batch_schedule("cpu").specialize(
+                    accumulate=accum
+                ),
+                tables_list1.list1_add_ext_batch_schedule("gpu", 32).specialize(
+                    accumulate=accum
+                ),
+            ],
+            checked,
+            base_name=tables_list1.list1_add_ext_batch.term.name,
+        )
+        for transp in (False, True):
+            _assert_all_obligations_decided(
+                oracle,
+                tables_list1.list1_canon_csr_batch.specialize(
+                    T_coef=np.float64,
+                    T_mat=np.float64,
+                    T_res=np.float64,
+                    tile_k=4,
+                    accumulate=accum,
+                    transposed=transp,
+                ),
+                [
+                    tables_list1.list1_canon_csr_batch_schedule(
+                        "cpu", 4, accumulate=accum, transposed=transp
+                    ),
+                    tables_list1.list1_canon_csr_batch_schedule(
+                        "gpu", 4, 32, accumulate=accum, transposed=transp
+                    ),
+                ],
+                checked,
+                base_name=tables_list1.list1_canon_csr_batch.term.name,
+            )
+    _assert_all_obligations_decided(
+        oracle,
+        tables_list1.list1_implicit_b2_csr_batch.specialize(
+            T_coef=np.float64, T_mat=np.float64, T_res=np.float64, tile_k=4
+        ),
+        [
+            tables_list1.list1_implicit_b2_csr_batch_schedule(4, "cpu", 4),
+            tables_list1.list1_implicit_b2_csr_batch_schedule(4, "gpu", 4, 32),
+        ],
+        checked,
+        base_name=tables_list1.list1_implicit_b2_csr_batch.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        tables_list1.list1_implicit_b3_csr_batch.specialize(
+            T_coef=np.float64, T_mat=np.float64, T_res=np.float64, tile_k=4
+        ),
+        [
+            tables_list1.list1_implicit_b3_csr_batch_schedule(4, "cpu", 4),
+            tables_list1.list1_implicit_b3_csr_batch_schedule(4, "gpu", 4, 32),
+        ],
+        checked,
+        base_name=tables_list1.list1_implicit_b3_csr_batch.term.name,
+    )
+
     # 3b. Layer 3: volumential.tables.orbit_kernels (7 kernels)
     _check_orbit_kernels(oracle, checked)
     for inv in (False, True):
@@ -1465,6 +1560,118 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 checked,
                 base_name=kern.term.name,
             )
+
+    # 5b. Layer 4A: Wave-10a batched multi-RHS PDE-conforming GEMM kernels (13)
+    for kern, sched_fn in (
+        (
+            pde_kernels.pde_extract_modes_batch_box_scale,
+            pde_kernels.pde_extract_modes_batch_box_scale_schedule,
+        ),
+        (
+            pde_kernels.pde_box_disp_mass_batch,
+            pde_kernels.pde_box_disp_mass_batch_schedule,
+        ),
+        (
+            pde_kernels.pde_compressed_list1_add_disp_batch,
+            pde_kernels.pde_compressed_list1_add_disp_batch_schedule,
+        ),
+        (
+            pde_kernels.pde_direct_add_l2p_batch,
+            pde_kernels.pde_direct_add_l2p_batch_schedule,
+        ),
+        (
+            pde_kernels.pde_gather_scale_slice_batch,
+            pde_kernels.pde_gather_scale_slice_batch_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern,
+            [sched_fn("cpu"), sched_fn("gpu", 32)],
+            checked,
+        )
+    for accum in (False, True):
+        _assert_all_obligations_decided(
+            oracle,
+            pde_kernels.pde_octant_butterfly_scatter_batch.specialize(
+                accumulate=accum
+            ),
+            [
+                pde_kernels.pde_octant_butterfly_scatter_batch_schedule(
+                    "cpu"
+                ).specialize(accumulate=accum),
+                pde_kernels.pde_octant_butterfly_scatter_batch_schedule(
+                    "gpu", 32
+                ).specialize(accumulate=accum),
+            ],
+            checked,
+            base_name=pde_kernels.pde_octant_butterfly_scatter_batch.term.name,
+        )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_orbit_list1_batch_csr_cpu.specialize(tile_k=4),
+        [
+            pde_kernels.pde_orbit_list1_batch_csr_cpu_schedule(4),
+            pde_kernels.pde_orbit_list1_batch_csr_cpu_schedule(
+                8, val_dtype=np.float32
+            ),
+        ],
+        checked,
+        base_name=pde_kernels.pde_orbit_list1_batch_csr_cpu.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_orbit_list1_batch_csr_gpu.specialize(tile_k=4),
+        [
+            pde_kernels.pde_orbit_list1_batch_csr_gpu_schedule(4, 64),
+            pde_kernels.pde_orbit_list1_batch_csr_gpu_schedule(
+                8, 64, val_dtype=np.float32
+            ),
+        ],
+        checked,
+        base_name=pde_kernels.pde_orbit_list1_batch_csr_gpu.term.name,
+    )
+    _assert_all_obligations_decided(
+        oracle,
+        pde_kernels.pde_orbit_list1_batch_outer_gpu.specialize(
+            tile_k=4, tile_h=2, wg_h=32, T_val=np.float64
+        ),
+        [
+            pde_kernels.pde_orbit_list1_batch_outer_gpu_schedule(
+                4, 2, 32, val_dtype=np.float64
+            ),
+            pde_kernels.pde_orbit_list1_batch_outer_gpu_schedule(
+                8, 2, 32, val_dtype=np.float32
+            ),
+        ],
+        checked,
+        base_name=pde_kernels.pde_orbit_list1_batch_outer_gpu.term.name,
+    )
+    for kern, sched_fn in (
+        (
+            pde_kernels.pde_orbit_list1_batch_tiled,
+            pde_kernels.pde_orbit_list1_batch_tiled_schedule,
+        ),
+        (
+            pde_kernels.pde_orbit_list1_batch_svd_project,
+            pde_kernels.pde_orbit_list1_batch_svd_project_schedule,
+        ),
+        (
+            pde_kernels.pde_orbit_list1_batch_svd_reconstruct,
+            pde_kernels.pde_orbit_list1_batch_svd_reconstruct_schedule,
+        ),
+        (
+            pde_kernels.pde_stream_case_list1_batch_tiled,
+            pde_kernels.pde_stream_case_list1_batch_tiled_schedule,
+        ),
+    ):
+        _assert_all_obligations_decided(
+            oracle,
+            kern.specialize(tile_k=4),
+            [sched_fn("cpu", 4), sched_fn("gpu", 4, 64)],
+            checked,
+            base_name=kern.term.name,
+        )
 
     # 6. Layer 4B: volumential.dmk.ops
     _assert_all_obligations_decided(
