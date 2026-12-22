@@ -91,7 +91,14 @@ _KERNEL_PLAIN_MAX = 1e150
 
 @runtime_checkable
 class PlanarChannel(Protocol):
-    """A 2D kernel and the Legendre moments of it on the reference square."""
+    """A 2D kernel and the Legendre moments of it on the reference square.
+
+    A kernel whose line moments depend on the line's orientation, as those of
+    :class:`~volumential.tables.identity.second_derivatives.PowerLogHessianChannel`
+    do, has ``edge_moments(height, axial, n, normal_axis)`` in place of the two
+    segment methods, and names the potential whose route threshold it takes as
+    its ``threshold_channel``.
+    """
 
     @property
     def dim(self) -> int:

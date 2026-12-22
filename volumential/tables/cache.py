@@ -86,6 +86,13 @@ _RECIPE_KERNELS = (
     "Constant", "Laplace-SrcDx", "Laplace-SrcDy", "Laplace-SrcDz",
     "Biharmonic-SrcDx", "Biharmonic-SrcDy", "Biharmonic-SrcDz",
 )
+#: Bases of recipes, stored and served by name but not offered as kernels: the
+#: biharmonic's second target derivatives, the axes in increasing order.
+_INTERNAL_KERNELS = (
+    "Biharmonic-Dxx", "Biharmonic-Dxy", "Biharmonic-Dxz",
+    "Biharmonic-Dyy", "Biharmonic-Dyz", "Biharmonic-Dzz",
+)
+_REGISTERED_KERNELS = _SUPPORTED_KERNELS + _INTERNAL_KERNELS
 _SLOT_WHERE = "dim=? AND kernel_type=? AND q_order=? AND source_box_level=?"
 _ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
 _ZIP_EOCD_MAGIC = b"PK\x05\x06"
@@ -1103,6 +1110,17 @@ class NearFieldInteractionTableManager:
                 raise ValueError(f"{kernel_type} requires dimension at least {axis + 1}")
             return AxisTargetDerivative(axis, self.get_sumpy_kernel(dim, base_name, **kwargs))
 
+        if kernel_type in _INTERNAL_KERNELS:
+            from sumpy.kernel import AxisTargetDerivative
+
+            axes = ["xyz".index(axis) for axis in suffix[1:]]
+            if max(axes) >= dim:
+                raise ValueError(f"{kernel_type} requires dimension at least {max(axes) + 1}")
+            sknl = self.get_sumpy_kernel(dim, base_name)
+            for axis in reversed(axes):
+                sknl = AxisTargetDerivative(axis, sknl)
+            return sknl
+
         if kernel_type.startswith("Cahn-Hilliard"):
             coeffs = _extract_cahn_hilliard_coefficients(ch_kw, "get_sumpy_kernel")
             if coeffs is None:
@@ -1171,6 +1189,7 @@ class NearFieldInteractionTableManager:
     def _should_use_identity_builder(self, req, builder, kwargs):
         from volumential.tables.identity import (
             AUTOMATIC_IDENTITY_KERNELS,
+            INTERNAL_IDENTITY_KERNELS,
             SUPPORTED_IDENTITY_KERNELS,
             max_identity_order,
         )
@@ -1188,7 +1207,7 @@ class NearFieldInteractionTableManager:
         if builder == "identity":
             if has_duffy:
                 raise ValueError("cannot combine builder='identity' with build_config")
-            if (req.dim, req.kernel_type) not in SUPPORTED_IDENTITY_KERNELS:
+            if (req.dim, req.kernel_type) not in SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS:
                 s = ", ".join(f"({d}, {k!r})" for d, k in SUPPORTED_IDENTITY_KERNELS)
                 raise NotImplementedError(
                     f"builder='identity' does not support dim={req.dim!r}, "
@@ -1201,7 +1220,7 @@ class NearFieldInteractionTableManager:
             self._require_identity_kernel(req, kwargs)
             return True
 
-        if (req.dim, req.kernel_type) not in AUTOMATIC_IDENTITY_KERNELS:
+        if (req.dim, req.kernel_type) not in AUTOMATIC_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS:
             return False
         # an option given as None is not given
         given = {k for k, v in kwargs.items() if v is not None}
@@ -1235,7 +1254,7 @@ class NearFieldInteractionTableManager:
         go by.
         """
         sknl = kwargs.get("sumpy_knl")
-        if req.kernel_type not in _SUPPORTED_KERNELS:
+        if req.kernel_type not in _REGISTERED_KERNELS:
             return sknl
         if req.kernel_type not in _RECIPE_KERNELS:
             return None
@@ -1290,7 +1309,7 @@ class NearFieldInteractionTableManager:
     def _windowed_kernel(self, req, kwargs):
         """The kernel of a request that may have a windowed table, else *None*."""
         sknl = kwargs.get("sumpy_knl")
-        if req.kernel_type in _SUPPORTED_KERNELS:
+        if req.kernel_type in _REGISTERED_KERNELS:
             if req.kernel_type != "Yukawa":
                 return None
             from sumpy.kernel import YukawaKernel

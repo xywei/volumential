@@ -36,6 +36,7 @@ import numpy as np
 import pytest
 
 from volumential.tables.identity import (
+    INTERNAL_IDENTITY_KERNELS,
     SUPPORTED_IDENTITY_KERNELS,
     AxisAlignedBox,
     IdentityBuildConfig,
@@ -397,7 +398,8 @@ def _check_rows_keep_their_routes(dim, kernel_type, q):
 
 
 @FULL
-@pytest.mark.parametrize(("dim", "kernel_type"), SUPPORTED_IDENTITY_KERNELS)
+@pytest.mark.parametrize(
+    ("dim", "kernel_type"), SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS)
 def test_rows_within_the_budget_keep_their_routes_at_every_order(dim, kernel_type):
     top = 10 if dim == 3 else 16
     if "-D" in kernel_type and dim == 3:

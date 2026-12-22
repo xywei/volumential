@@ -16,7 +16,10 @@ The public entry points of :mod:`volumential.tables.identity`:
 The kernels are the Laplace and biharmonic potentials and their target
 gradients in 2D and 3D (:data:`SUPPORTED_IDENTITY_KERNELS`); a pair in
 :data:`IDENTITY_ORDER_LIMITS` up to the order given there, every other one up
-to the configuration's ``max_q_order``.
+to the configuration's ``max_q_order``.  The same entry points build the second
+target derivatives of the biharmonic potentials
+(:data:`INTERNAL_IDENTITY_KERNELS`), which are bases for the tables of other
+kernels.
 """
 
 from __future__ import annotations
@@ -54,6 +57,10 @@ from volumential.tables.identity.routes import (
     make_route_setup,
     plan_routes,
 )
+from volumential.tables.identity.second_derivatives import (
+    DistanceHessianChannel,
+    PowerLogHessianChannel,
+)
 
 
 if TYPE_CHECKING:
@@ -68,6 +75,7 @@ __all__ = [
     "AUTOMATIC_IDENTITY_KERNELS",
     "IDENTITY_GENERATOR_REVISION",
     "IDENTITY_ORDER_LIMITS",
+    "INTERNAL_IDENTITY_KERNELS",
     "SUPPORTED_IDENTITY_KERNELS",
     "IdentityBuildCertificate",
     "build_identity_table",
@@ -79,7 +87,7 @@ __all__ = [
 #: Revision of the generator; recorded in every certificate and provenance.
 IDENTITY_GENERATOR_REVISION = 1
 
-#: The ``(dim, kernel_type)`` pairs this release builds.
+#: The ``(dim, kernel_type)`` pairs this release builds for a user's kernel.
 SUPPORTED_IDENTITY_KERNELS = (
     (3, "Laplace"),
     (2, "Laplace"),
@@ -101,6 +109,25 @@ SUPPORTED_IDENTITY_KERNELS = (
 #: to the identity builder: every supported one, up to the order
 #: :func:`max_identity_order` gives.
 AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS
+
+#: Pairs built as bases of other tables: the second target derivatives of the
+#: biharmonic potential, named by the pair of axes in increasing order (the
+#: other order is the same kernel and has no name).  The builder and the table
+#: manager take them by name, as they take the pairs above; no kernel a volume
+#: potential is evaluated for is routed to them.
+INTERNAL_IDENTITY_KERNELS = (
+    (3, "Biharmonic-Dxx"),
+    (3, "Biharmonic-Dxy"),
+    (3, "Biharmonic-Dxz"),
+    (3, "Biharmonic-Dyy"),
+    (3, "Biharmonic-Dyz"),
+    (3, "Biharmonic-Dzz"),
+    (2, "Biharmonic-Dxx"),
+    (2, "Biharmonic-Dxy"),
+    (2, "Biharmonic-Dyy"),
+)
+
+_ALL_KERNELS = SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS
 
 _ORDER_LIMITS: dict[tuple[int, str], int] = {
     (3, "Laplace-Dx"): 14,
@@ -124,13 +151,11 @@ _KERNEL_SCALE_TYPES: dict[tuple[int, str], str] = {
     (2, "Laplace"): "log",
 }
 
-_TARGET_DERIVATIVE_AXES = {"": None, "Dx": 0, "Dy": 1, "Dz": 2}
 
-
-def _family_and_axis(kernel_type: str) -> tuple[str, int | None]:
-    """``"Laplace-Dy"`` as ``("Laplace", 1)``; axis *None* for a potential."""
-    family, _, suffix = kernel_type.partition("-")
-    return family, _TARGET_DERIVATIVE_AXES[suffix]
+def _family_and_axes(kernel_type: str) -> tuple[str, tuple[int, ...]]:
+    """``"Biharmonic-Dxy"`` as ``("Biharmonic", (0, 1))``; ``()`` for a potential."""
+    family, _, suffix = kernel_type.partition("-D")
+    return family, tuple("xyz".index(axis) for axis in suffix)
 
 
 @dataclass(frozen=True)
@@ -223,7 +248,7 @@ class IdentityBuildCertificate:
 
 
 def _require_supported(dim: Any, kernel_type: Any) -> None:
-    if (dim, kernel_type) not in SUPPORTED_IDENTITY_KERNELS:
+    if (dim, kernel_type) not in _ALL_KERNELS:
         supported = ", ".join(f"({d}, {k!r})" for d, k in SUPPORTED_IDENTITY_KERNELS)
         raise NotImplementedError(
             f"the identity builder does not support dim={dim!r}, "
@@ -309,7 +334,12 @@ def _require_extent(name: str, value: Any) -> float:
 
 def _channel_for(dim: int, kernel_type: str) -> Any:
     """The channel that computes the table of ``(dim, kernel_type)``."""
-    family, axis = _family_and_axis(kernel_type)
+    family, axes = _family_and_axes(kernel_type)
+    if len(axes) == 2:
+        if dim == 3:
+            return DistanceHessianChannel(axes, scale=_BIHARMONIC_SCALE_3D)
+        return PowerLogHessianChannel(axes, scale=_BIHARMONIC_SCALE_2D)
+    axis = axes[0] if axes else None
     if family == "Biharmonic":
         if dim == 3:
             return DistancePowerChannel(power=1, scale=_BIHARMONIC_SCALE_3D,
@@ -325,9 +355,11 @@ def _sumpy_kernel_for(dim: int, kernel_type: str) -> Any:
     """The sumpy kernel the table manager attaches to ``(dim, kernel_type)``."""
     from sumpy.kernel import AxisTargetDerivative, BiharmonicKernel, LaplaceKernel
 
-    family, axis = _family_and_axis(kernel_type)
-    base = BiharmonicKernel(dim) if family == "Biharmonic" else LaplaceKernel(dim)
-    return base if axis is None else AxisTargetDerivative(axis, base)
+    family, axes = _family_and_axes(kernel_type)
+    kernel = BiharmonicKernel(dim) if family == "Biharmonic" else LaplaceKernel(dim)
+    for axis in reversed(axes):
+        kernel = AxisTargetDerivative(axis, kernel)
+    return kernel
 
 
 def _route_setup(
@@ -416,7 +448,9 @@ def identity_cardinal_rows(
     ``-r / (8 pi)`` in 3D and ``r^2 log r / (8 pi)`` in 2D, as
     :class:`sumpy.kernel.BiharmonicKernel` has it, and for
     ``"Biharmonic-Dx"``, ``"Biharmonic-Dy"`` and ``"Biharmonic-Dz"`` (3D only)
-    the derivative of that in the target's coordinate.
+    the derivative of that in the target's coordinate.  Two axes, in increasing
+    order, name a second derivative of it, as in ``"Biharmonic-Dxy"``
+    (:data:`INTERNAL_IDENTITY_KERNELS`).
 
     :arg targets: target points of shape ``(T, d)``, ``d`` 2 or 3, in the same
         frame, anywhere: inside the box, outside it, or on its faces, edges
@@ -609,7 +643,9 @@ def build_identity_table(
     :arg dim: spatial dimension, 2 or 3.
     :arg kernel_type: ``"Laplace"`` or ``"Biharmonic"``, or either with
         ``-Dx``, ``-Dy`` or, in 3D, ``-Dz`` appended
-        (:data:`SUPPORTED_IDENTITY_KERNELS`).
+        (:data:`SUPPORTED_IDENTITY_KERNELS`); or a second derivative of
+        ``"Biharmonic"``, such as ``"Biharmonic-Dxy"``, as a base for another
+        kernel's table (:data:`INTERNAL_IDENTITY_KERNELS`).
     :arg q_order: nodes per axis, from 1 to :func:`max_identity_order`.
     :arg source_box_level: the table is for boxes of width
         ``root_extent * 2**(-source_box_level)``.
