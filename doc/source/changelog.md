@@ -11,6 +11,40 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#364](https://github.com/xywei/volumential/pull/364): let the table
+  manager's automatic builder assemble Helmholtz and Yukawa potentials, in 2D
+  and 3D, from windowed channels instead of building them by Duffy
+  quadrature. This covers `"Yukawa"` with a `lam`, a `HelmholtzKernel` or
+  `YukawaKernel` given as `sumpy_knl` under any unregistered name, a complex
+  wavenumber with a positive imaginary part, and the diagonal Maxwell vector
+  potential. It applies up to order 8, and while the wavenumber or screening
+  parameter times the box width is at most 16. Beyond that the manager
+  builds by Duffy quadrature with a `RuntimeWarning` that names the limit. In
+  3D a table takes about 3 seconds instead of 21 at order 6, and 7 seconds
+  instead of 85 to 100 at order 8. Peak memory is about the same at order 6
+  and about 120 MB higher at order 8. {class}`~volumential.source.VolumePotentialSource` now takes a
+  complex wavenumber with a positive imaginary part, which raised
+  `ValueError` before.
+  **What changes for existing callers:** these tables, requested without a
+  `build_config`, change by the error of Duffy quadrature at its default
+  orders (about 1e-8 of the largest entry at order 4 and 3e-6 at order 6, in
+  3D with a parameter of 5). Each parameter value has a record of its own, such as
+  `"Yukawa[lam=5.0]"`, so a parameter sweep keeps all its tables and the
+  cache file grows by one record for each value. The channels are stored
+  beside the cache in `<cache file>.windowed/`. The first automatic request
+  for a table that the cache holds as a Duffy record assembles it once, with
+  a `WARNING`, and leaves the Duffy record for `builder="duffy"`; a
+  read-only cache serves the Duffy record with a `RuntimeWarning`. A cached
+  table is now served only for exactly the wavenumber or screening parameter
+  it was built for, whatever the builder; values that agreed to about 1e-5
+  counted as equal before. A record of a Maxwell vector potential component now
+  holds its wave number; automatic requests do not use an older one without it,
+  and with a read-only cache they raise instead. Above order 8,
+  `VolumePotentialSource` warns that its Helmholtz and Yukawa tables are
+  outside the measured range. Pass `builder="duffy"` or a `build_config` to
+  keep Duffy quadrature. The cache schema stays 5.0
+  ({ref}`requests-auto-builds-by-windowed-rke`).
+
 : [#361](https://github.com/xywei/volumential/pull/361): assemble more
   tables from tables the identity builder makes, instead of by Duffy
   quadrature. The new module {mod}`volumential.tables.recipes` writes a

@@ -368,6 +368,11 @@ def _parse_pde_kernel(
     if any(c < 0 or c >= dim for c in tensor_comps):
         return None
 
+    # The square of a purely imaginary parameter is real; the bases then work in
+    # real arithmetic.
+    if isinstance(sigma, complex) and sigma.imag == 0.0:
+        sigma = sigma.real
+
     alpha = [0] * dim
     for ax in (*tgt_axes, *src_axes):
         alpha[ax] += 1

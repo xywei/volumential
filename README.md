@@ -21,9 +21,8 @@ over uniform and 2:1-balanced adaptive box trees on OpenCL CPUs and GPUs:
 - **Precomputed, symmetry-reduced near-field tables** (target-grouped Duffy
   quadrature and fast separable windowed RKE assembly for Helmholtz, Yukawa,
   and complex damped waves) stored in compact SQLite v5.0 caches.
-- **Broad PDE support**: Laplace, Helmholtz (real wavenumber in
-  `VolumePotentialSource`; complex damped wavenumbers via low-level windowed
-  RKE tables), Yukawa, Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart,
+- **Broad PDE support**: Laplace, Helmholtz (real or complex damped
+  wavenumber), Yukawa, Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart,
   Maxwell, 2D Cahn–Hilliard, RBFs, and the fractional Laplacian, plus arbitrary
   `sumpy` kernels via `VolumePotentialSource`.
 

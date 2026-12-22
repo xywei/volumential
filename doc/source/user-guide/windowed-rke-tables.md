@@ -4,7 +4,8 @@
 # Windowed RKE tables for Helmholtz, Yukawa, and damped kernels
 
 Parameterized near-field tables for 2D and 3D outgoing Helmholtz, Yukawa
-(modified Helmholtz), and complex damped kernels are assembled directly through
+(modified Helmholtz), and complex damped kernels are assembled by the table
+manager when you ask it for them, or directly through
 {func}`volumential.tables.windowed_rke.assemble_windowed_parameterized_table`
 and {func}`volumential.tables.windowed_rke.assemble_windowed_damped_table`.
 
@@ -26,6 +27,25 @@ orbit layout as a Duffy table, it works identically with both
 `FPNDSumpyExpansionWrangler` and `FPNDFMMLibExpansionWrangler`.
 
 ## Quick usage
+
+The table manager's automatic builder uses this assembly for Helmholtz and
+Yukawa potentials up to order 8 and stores the result
+({ref}`requests-auto-builds-by-windowed-rke`):
+
+```python
+table, _ = manager.get_table(
+    3, "Yukawa", q_order=6, source_box_level=2, kernel_extra_kwargs={"lam": 5.0})
+```
+
+{class}`~volumential.source.VolumePotentialSource` assembles these tables
+itself for Helmholtz and Yukawa kernels. It takes a complex wavenumber with a
+positive imaginary part (`HelmholtzKernel(dim, allow_evanescent=True)`), and
+raises `RKEWindowCoverageError` where the wavenumber or screening parameter
+times the largest box width exceeds 16: refine the mesh there. Above order 8
+it assembles the table with a `RuntimeWarning`, because there are no
+reference values to compare it with.
+
+To choose the split yourself, call the assembly functions:
 
 ```python
 from volumential.tables.windowed_rke import (
@@ -59,7 +79,7 @@ damped_table, damped_cert = assemble_windowed_damped_table(
 )
 ```
 
-To persist the assembled table in the SQLite cache for later reload through
+To keep a table assembled this way in the SQLite cache for later reload through
 {class}`volumential.tables.cache.NearFieldInteractionTableManager`, register
 it with `manager.register_external_table(...)`.
 

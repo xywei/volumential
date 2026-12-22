@@ -10,6 +10,7 @@ import numbers
 import os
 import sqlite3
 import struct
+import tempfile
 import time
 import warnings
 import zipfile
@@ -30,6 +31,7 @@ from volumential.kernels.free_space import (
     _extract_cahn_hilliard_coefficients,
     _uses_screened_derivative_table,
     _uses_tensor_component_symmetry,
+    maxwell_wave_number,
 )
 from volumential.tables import table as _table_mod
 from volumential.tables.orbits import _cached_list1_gallery, _make_case_encoder
@@ -173,6 +175,19 @@ class TableKernelBundle:
     kernel_func: object
     kernel_scale_type: object
     sumpy_kernel: object
+
+
+#: Record entry with the wave number of a Maxwell vector potential component.
+_MAXWELL_WAVE_NUMBER_KEY = "maxwell_wave_number"
+
+
+@dataclass(frozen=True)
+class _WindowedRequest:
+    """A request the automatic builder assembles from windowed channels."""
+
+    table: object  # the WindowedTable
+    kernel: object  # the sumpy kernel asked for
+    options: dict  # the request's options, with the parameter as a number
 
 
 class UnverifiedBuildRoutingError(RuntimeError):
@@ -467,7 +482,7 @@ def _table_exceeds_dtype_range(table):
 
 
 def _float64_table_as_dtype(table, table_dtype):
-    """The just-built *table* (float64) with its values cast to *table_dtype*."""
+    """The just-built double precision *table* with its values cast to *table_dtype*."""
     out = copy.copy(table)
     out.dtype = np.dtype(table_dtype).type
     out._orbit_info_cache = {}  # holds signs of the table's dtype
@@ -929,6 +944,10 @@ class NearFieldInteractionTableManager:
         if cfg_json is not None:
             ckw["build_config_json"] = cfg_json
             ckw.pop("build_config", None)
+        # a Maxwell component carries its wave number itself
+        wave_number = maxwell_wave_number(kwargs.get("sumpy_knl"))
+        if wave_number is not None:
+            ckw[_MAXWELL_WAVE_NUMBER_KEY] = wave_number
         return ckw
 
     def _kwargs_with_cached_build_config(self, req, kwargs):
@@ -1261,11 +1280,164 @@ class NearFieldInteractionTableManager:
                 return None
         return recipe
 
+    def _windowed_kernel(self, req, kwargs):
+        """The kernel of a request that may have a windowed table, else *None*."""
+        sknl = kwargs.get("sumpy_knl")
+        if req.kernel_type in _SUPPORTED_KERNELS:
+            if req.kernel_type != "Yukawa":
+                return None
+            from sumpy.kernel import YukawaKernel
+
+            if sknl is None:
+                sknl = self.get_sumpy_kernel(req.dim, "Yukawa") if req.dim in (2, 3) else None
+            elif type(sknl) is not YukawaKernel:
+                return None
+        return sknl if getattr(sknl, "dim", None) == req.dim else None
+
+    def _windowed_request(self, req, builder, kwargs):
+        """``(request, reason)`` of a request the automatic builder may assemble from windowed channels.
+
+        *request* is a :class:`_WindowedRequest` if it does.  Otherwise it is
+        *None*, and *reason* says which limit a request for a Helmholtz or
+        Yukawa table exceeds; it is *None* for any other request.
+        """
+        if _validate_builder(builder) != "auto":
+            return None, None
+        kernel = self._windowed_kernel(req, kwargs)
+        if kernel is None:
+            return None, None
+        from volumential.tables.windowed_rke import (
+            find_windowed_table,
+            kernel_parameter_name,
+            scalar_kernel_parameter,
+        )
+
+        kextra = kwargs.get("kernel_extra_kwargs")
+        if kextra is not None and not isinstance(kextra, Mapping):
+            return None, None
+        name = kernel_parameter_name(kernel)
+        # an option given as None is not given
+        given = {k: v for k, v in kwargs.items() if v is not None}
+        given_args = {k: v for k, v in (kextra or {}).items() if v is not None}
+        values = [] if name is None else [src[name] for src in (given_args, given) if name in src]
+        if (
+            set(given) - {"dtype", "sumpy_knl", "kernel_extra_kwargs", name}
+            or set(given_args) - {name}
+            or len({scalar_kernel_parameter(v) for v in values}) > 1
+            or not self._has_only_benign_table_options()
+        ):
+            return None, None
+        table = find_windowed_table(kernel, values[0] if values else None)
+        if table is None:
+            return None, None
+        dtype = self._resolve_table_dtype(kwargs)
+        if not (
+            np.can_cast(table.value_dtype, dtype, casting="safe")
+            or (dtype in _IDENTITY_CAST_DTYPES
+                and np.can_cast(table.value_dtype, dtype, casting="same_kind"))
+        ):
+            return None, None
+        reason = table.limit_exceeded(
+            req.q_order, self._source_box_extent_for_level(req.source_box_level))
+        if reason is not None:
+            return None, reason
+        options = {"dtype": kwargs.get("dtype"), "sumpy_knl": kernel}
+        if name is not None:
+            options["kernel_extra_kwargs"] = {name: table.parameter}
+        return _WindowedRequest(table=table, kernel=kernel, options=options), None
+
+    @staticmethod
+    def _recorded_kernel_parameter(loaded_kwargs, name):
+        """The value a record holds for its kernel's parameter *name*, or *None*.
+
+        For a Maxwell component, which has no such argument, *name* is *None*.
+        """
+        if name is not None:
+            for key in (f"kernel_arg:{name}", name):
+                if loaded_kwargs.get(key) is not None:
+                    return loaded_kwargs[key]
+        elif loaded_kwargs.get(_MAXWELL_WAVE_NUMBER_KEY) is not None:
+            return loaded_kwargs[_MAXWELL_WAVE_NUMBER_KEY]
+        # the automatic builder's record, whatever the parameter's name
+        from volumential.tables.windowed_rke import WINDOWED_PROVENANCE_METHOD
+
+        if loaded_kwargs.get("provenance_method") == WINDOWED_PROVENANCE_METHOD:
+            return loaded_kwargs.get("provenance_parameter")
+        return None
+
+    def _slot_holds_windowed_table(self, req, windowed):
+        """The build method of *req*'s record if it is for *windowed*'s parameter, else *None*.
+
+        The values are compared exactly.  A record that does not hold the
+        value, as older ones of a Maxwell component do not, does not count.
+        """
+        exists, build_method = self._record_build_method(req)
+        if not exists:
+            return None
+        build_method = build_method or _TABLE_BUILD_METHOD
+        from volumential.tables.windowed_rke import (
+            kernel_parameter_name,
+            scalar_kernel_parameter,
+        )
+
+        name = kernel_parameter_name(windowed.kernel)
+        rows = self.datafile.execute(
+            f"SELECT key, value_type, value_text FROM nearfield_cache_kwargs WHERE {_SLOT_WHERE} "
+            "AND key IN (?, ?, ?, 'provenance_method', 'provenance_parameter')",
+            (*self._slot_key(req), f"kernel_arg:{name}", str(name), _MAXWELL_WAVE_NUMBER_KEY),
+        ).fetchall()
+        recorded = self._recorded_kernel_parameter(
+            {r["key"]: _deserialize_scalar(r["value_type"], r["value_text"]) for r in rows}, name
+        )
+        same = scalar_kernel_parameter(recorded) == windowed.table.parameter
+        return build_method if same else None
+
+    def _windowed_slot(self, req, windowed, *, replace_duffy):
+        """``(slot, superseded)``: the slot a windowed request reads and writes.
+
+        It is the one of its parameter value, unless the slot the request
+        names holds a table for the same value that the user registered, or
+        one built by Duffy quadrature that is not to be replaced
+        (*replace_duffy* is false) while the parameter's own slot is empty.
+        *superseded* says that such a Duffy record is there and is replaced.
+        """
+        slot = TableRequest.from_args(
+            req.dim, windowed.table.cache_name, req.q_order, req.source_box_level)
+        if slot == req:
+            return slot, False
+        build_method = self._slot_holds_windowed_table(req, windowed)
+        if build_method == EXTERNAL_TABLE_BUILD_METHOD:
+            return req, False
+        if _is_duffy_build_method(build_method) and build_method and not self._record_exists(slot):
+            return (slot, True) if replace_duffy else (req, False)
+        return slot, False
+
+    def _slot_and_options(self, req, builder, kwargs, *, replace_duffy=False):
+        """``(slot, options, superseded)`` for a request, as :meth:`_windowed_slot` gives them."""
+        windowed, _ = self._windowed_request(req, builder, kwargs)
+        if windowed is None:
+            return req, kwargs, False
+        slot, superseded = self._windowed_slot(req, windowed, replace_duffy=replace_duffy)
+        return slot, dict(windowed.options), superseded
+
+    def _warn_of_duffy_fallback(self, req, builder, kwargs):
+        """Warn that a Helmholtz or Yukawa table goes to Duffy quadrature because of a limit."""
+        _, reason = self._windowed_request(req, builder, kwargs)
+        if reason is not None:
+            warnings.warn(
+                f"building the table {_describe_slot(req)} by Duffy quadrature, not from "
+                f"windowed channels: {reason}. Pass builder='duffy' to ask for the Duffy "
+                "table without this warning.",
+                RuntimeWarning, stacklevel=3,
+            )
+
     def _automatic_build_method(self, req, kwargs):
-        """``"identity"`` or ``"recipe"`` where ``builder="auto"`` builds by it, else *None*."""
+        """``"identity"``, ``"recipe"`` or ``"windowed"`` where ``builder="auto"`` builds by it, else *None*."""
         if self._should_use_identity_builder(req, "auto", kwargs):
             return "identity"
-        return None if self._recipe_for_request(req, "auto", kwargs) is None else "recipe"
+        if self._recipe_for_request(req, "auto", kwargs) is not None:
+            return "recipe"
+        return None if self._windowed_request(req, "auto", kwargs)[0] is None else "windowed"
 
     def _auto_builds_off_duffy(self, req, kwargs):
         return self._automatic_build_method(req, kwargs) is not None
@@ -1279,10 +1451,13 @@ class NearFieldInteractionTableManager:
             # a slot whose name alone does not say what its kernel is
             from volumential.tables.recipes import source_direction_argument_names
 
+            from volumential.tables.windowed_rke import kernel_parameter_name
+
             sknl = kwargs.get("sumpy_knl")
             kernel_options = (
                 "sumpy_knl", "kernel_extra_kwargs", "symmetry_source_direction",
                 *source_direction_argument_names(sknl),
+                kernel_parameter_name(self._windowed_kernel(req, kwargs)),
             )
             request = {k: kwargs[k] for k in kernel_options if k in kwargs}
             if not self._auto_builds_off_duffy(req, request):
@@ -1307,9 +1482,14 @@ class NearFieldInteractionTableManager:
         :data:`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`
         by the identity builder where it builds the request, assembles the
         kernels of :mod:`~volumential.tables.recipes` from identity-built
-        tables, which it caches as well, and builds everything else by Duffy
-        quadrature.  A record of the first two kinds holds float64 values; a
-        ``float32`` or ``complex64`` request gets them cast.
+        tables, which it caches as well, assembles Helmholtz and Yukawa
+        potentials from windowed channels
+        (:mod:`~volumential.tables.windowed_rke`), one record for each
+        parameter value, and builds everything else by Duffy quadrature.  It
+        warns where a Helmholtz or Yukawa potential is outside the windowed
+        builder's limits.  A record of the first three kinds holds double
+        precision values; a ``float32`` or ``complex64`` request gets them
+        cast.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.get_table_from_request(
@@ -1325,6 +1505,9 @@ class NearFieldInteractionTableManager:
         rkw = dict(kwargs)
         req = self._coerce_table_request(table_request)
         is_recomputed = False
+        asked = (req, builder, rkw)
+        req, rkw, superseded = self._slot_and_options(
+            req, builder, rkw, replace_duffy=not self._read_only)
 
         exists, stored_bm = self._record_build_method(req)
         auto_method = self._automatic_build_method(req, rkw) if builder == "auto" else None
@@ -1335,7 +1518,13 @@ class NearFieldInteractionTableManager:
         if replace_duffy:
             logger.warning(
                 "Replacing the cached table %s, built by Duffy quadrature, by the automatic builder's %s build",
-                _describe_slot(req), auto_method,
+                _describe_slot(asked[0]), auto_method,
+            )
+        elif superseded:
+            logger.warning(
+                "Replacing the cached table %s, built by Duffy quadrature, by the automatic builder's %s build "
+                "for automatic requests, stored as %r; the Duffy record stays for builder='duffy'",
+                _describe_slot(asked[0]), auto_method, req.kernel_type,
             )
 
         if exists and not force_recompute and not replace_duffy:
@@ -1345,6 +1534,7 @@ class NearFieldInteractionTableManager:
                 if self._read_only:
                     raise RuntimeError("Cached table data is unavailable in read-only mode.") from exc
                 is_recomputed = True
+                self._warn_of_duffy_fallback(*asked)
                 table = self._compute_and_update_table_for_request(
                     req, queue=queue, builder=builder, **self._rebuild_kwargs(req, builder, rkw)
                 )
@@ -1365,6 +1555,7 @@ class NearFieldInteractionTableManager:
                     else f"Table cache miss in read-only mode for {req}."
                 )
             is_recomputed = True
+            self._warn_of_duffy_fallback(*asked)
             kw = self._rebuild_kwargs(req, builder, rkw) if exists else rkw
             table = self._compute_and_update_table_for_request(
                 req, queue=queue, builder=builder, force_recompute=force_recompute, **kw
@@ -1387,7 +1578,11 @@ class NearFieldInteractionTableManager:
 
     def load_saved_table_from_request(self, table_request, **kwargs):
         """Load an existing cached table identified by *table_request*."""
-        return self._load_saved_table_for_request(self._coerce_table_request(table_request), **dict(kwargs))
+        kwargs = dict(kwargs)
+        builder = kwargs.pop("builder", "auto")
+        req, options, _ = self._slot_and_options(
+            self._coerce_table_request(table_request), builder, kwargs)
+        return self._load_saved_table_for_request(req, builder=builder, **options)
 
     def load_saved_tables_parallel(self, table_requests, *, max_workers=None, builder="auto", **kwargs):
         """Load multiple cached SQLite tables with parallel blob decompression."""
@@ -1399,10 +1594,11 @@ class NearFieldInteractionTableManager:
         table_dtype = self._resolve_table_dtype(rkw)
 
         fetched = []
-        for req in reqs:
+        for asked in reqs:
+            req, options, _ = self._slot_and_options(asked, builder, rkw)
             rec, lkw = self._load_record_with_kwargs(req)
-            bundle, blob = self._prepare_saved_record(req, rec, lkw, builder, rkw)
-            fetched.append((req, rec, lkw, bundle, blob))
+            bundle, blob = self._prepare_saved_record(req, rec, lkw, builder, options)
+            fetched.append((req, rec, lkw, bundle, blob, options))
 
         blobs = [f[4] for f in fetched]
         workers = _resolve_decompress_workers(len(blobs), sum(len(memoryview(b).cast("B")) for b in blobs), max_workers)
@@ -1420,8 +1616,8 @@ class NearFieldInteractionTableManager:
                 payloads = list(ex.map(_unpack, blobs))
 
         return [
-            self._materialize_saved_table(req, rec, lkw, pl, bundle, table_dtype, builder, rkw)
-            for (req, rec, lkw, bundle, _), pl in zip(fetched, payloads, strict=True)
+            self._materialize_saved_table(req, rec, lkw, pl, bundle, table_dtype, builder, options)
+            for (req, rec, lkw, bundle, _, options), pl in zip(fetched, payloads, strict=True)
         ]
 
     def compute_and_update_table(
@@ -1435,12 +1631,16 @@ class NearFieldInteractionTableManager:
         )
 
     def compute_and_update_table_for_request(
-        self, table_request, cl_ctx=None, queue=None, builder="auto", **kwargs
+        self, table_request, cl_ctx=None, queue=None, builder="auto",
+        force_recompute=False, **kwargs,
     ):
         """Build and cache the table identified by *table_request*."""
+        req = self._coerce_table_request(table_request)
+        self._warn_of_duffy_fallback(req, builder, kwargs)
+        req, options, _ = self._slot_and_options(req, builder, dict(kwargs), replace_duffy=True)
         return self._compute_and_update_table_for_request(
-            self._coerce_table_request(table_request),
-            cl_ctx=cl_ctx, queue=queue, builder=builder, **dict(kwargs),
+            req, cl_ctx=cl_ctx, queue=queue, builder=builder,
+            force_recompute=force_recompute, **options,
         )
 
     # }}}
@@ -1470,9 +1670,9 @@ class NearFieldInteractionTableManager:
         return bundle, blob
 
     def _casts_float64_record(self, req, loaded_kwargs, builder, kwargs):
-        """Whether a float64 record is cast to the narrower dtype requested.
+        """Whether a double precision record is cast to the narrower dtype requested.
 
-        Only for an identity-built or recipe-assembled record and a request
+        Only for a record of one of the automatic builders and a request
         that builder takes: the record holds the table that request would build.
         """
         if self._resolve_table_dtype(kwargs) not in _IDENTITY_CAST_DTYPES:
@@ -1480,7 +1680,14 @@ class NearFieldInteractionTableManager:
         method = loaded_kwargs.get("provenance_method")
         if method == "identity":
             return self._should_use_identity_builder(req, builder, kwargs)
-        return method == "recipe" and self._recipe_for_request(req, builder, kwargs) is not None
+        if method == "recipe":
+            return self._recipe_for_request(req, builder, kwargs) is not None
+        from volumential.tables.windowed_rke import WINDOWED_PROVENANCE_METHOD
+
+        return (
+            method == WINDOWED_PROVENANCE_METHOD
+            and self._windowed_request(req, builder, kwargs)[0] is not None
+        )
 
     def _kwargs_in_recipe_terms(self, req, loaded_kwargs, builder, kwargs):
         """*kwargs* with any source direction given as ``symmetry_source_direction``.
@@ -1643,17 +1850,26 @@ class NearFieldInteractionTableManager:
             if norm != req_cfg_json:
                 raise KeyError("cached build_config mismatch")
 
-        for pname, pval in self._extract_kernel_parameter_values(sknl, kwargs).items():
-            lval = loaded_kwargs.get(f"kernel_arg:{pname}", loaded_kwargs.get(pname))
-            if lval is None or not self._kernel_parameter_values_match(lval, pval):
+        from volumential.tables.windowed_rke import scalar_kernel_parameter
+
+        kernel_parameters = self._extract_kernel_parameter_values(sknl, kwargs)
+        for pname, pval in kernel_parameters.items():
+            # exactly: another parameter value is another table
+            lval = scalar_kernel_parameter(self._recorded_kernel_parameter(loaded_kwargs, pname))
+            if lval is None or lval != scalar_kernel_parameter(pval):
                 raise KeyError(f"cached kernel parameter {pname!r} mismatch")
+        self._require_windowed_parameter(req, loaded_kwargs, kwargs)
+        wave_number = scalar_kernel_parameter(maxwell_wave_number(kwargs.get("sumpy_knl")))
+        recorded = scalar_kernel_parameter(loaded_kwargs.get(_MAXWELL_WAVE_NUMBER_KEY))
+        if wave_number is not None and recorded is not None and recorded != wave_number:
+            raise KeyError("cached table was built for another wave number")
 
         req_kextra = kwargs.get("kernel_extra_kwargs")
         if req_kextra is not None:
             if not isinstance(req_kextra, Mapping):
                 raise TypeError("kernel_extra_kwargs must be a mapping")
             for kname, kval in req_kextra.items():
-                if kval is None:
+                if kval is None or kname in kernel_parameters:
                     continue
                 lval = loaded_kwargs.get(f"kernel_arg:{kname}", loaded_kwargs.get(kname))
                 if lval is None or (
@@ -1670,6 +1886,21 @@ class NearFieldInteractionTableManager:
                 lp_ = loaded_kwargs.get(ch_key) is not None
                 if rp != lp_ or (rp and not self._kernel_parameter_values_match(loaded_kwargs[ch_key], kwargs[ch_key])):
                     raise KeyError(f"cached Cahn-Hilliard coefficient {ch_key!r} mismatch")
+
+    def _require_windowed_parameter(self, req, loaded_kwargs, kwargs):
+        """Refuse the record of a parameter value's slot to a kernel that carries another value."""
+        windowed, _ = self._windowed_request(req, "auto", kwargs)
+        if windowed is None or req.kernel_type != windowed.table.cache_name:
+            return
+        from volumential.tables.windowed_rke import (
+            kernel_parameter_name,
+            scalar_kernel_parameter,
+        )
+
+        recorded = self._recorded_kernel_parameter(
+            loaded_kwargs, kernel_parameter_name(windowed.kernel))
+        if scalar_kernel_parameter(recorded) != windowed.table.parameter:
+            raise KeyError("cached table was built for another parameter value")
 
     def _materialize_saved_table(
         self, req, record, loaded_kwargs, payload, kernel_bundle, table_dtype, builder, kwargs
@@ -1783,12 +2014,51 @@ class NearFieldInteractionTableManager:
         }
         return table
 
+    def _build_and_store_windowed_table(self, req, windowed, force_recompute):
+        from volumential.tables.windowed_rke import build_windowed_table
+
+        options = windowed.options
+        table_dtype = self._resolve_table_dtype(options)
+        t0 = time.perf_counter()
+        with tempfile.TemporaryDirectory() as scratch:
+            in_memory = str(self.filename) in ("", ":memory:")
+            table, provenance = build_windowed_table(
+                os.path.join(scratch, "channels") if in_memory else self.filename,
+                windowed.table, req.q_order, kernel=windowed.kernel,
+                source_box_level=req.source_box_level, root_extent=float(self.root_extent),
+                force_channel_recompute=force_recompute,
+            )
+        t_b = time.perf_counter()
+        table.case_encoding_base, table.case_encoding_shift = self._case_encoding_params(table)
+        table.kernel_func = self._resolve_kernel_bundle(
+            req, options, require_sumpy_kernel=True).kernel_func
+        self.register_external_table(
+            req.dim, req.kernel_type, req.q_order, table,
+            source_box_level=req.source_box_level, provenance=provenance,
+            # the record keeps double precision whatever dtype is asked for
+            **{**options, "dtype": np.result_type(table.dtype, table_dtype).type},
+        )
+        t_r = time.perf_counter()
+        if np.dtype(table.dtype) != np.dtype(table_dtype):
+            table = _float64_table_as_dtype(table, table_dtype)
+        self.last_compute_timings = {
+            "table_build_s": t_b - t0, "payload_serialize_s": 0.0,
+            "db_write_commit_s": t_r - t_b, "total_s": t_r - t0,
+            "payload_bytes": int((self.last_register_timings or {}).get("payload_bytes", 0)),
+            "builder": "windowed",
+        }
+        return table
+
     def _compute_and_update_table_for_request(
         self, req, cl_ctx=None, queue=None, builder="auto", force_recompute=False, **kwargs
     ):
         recipe = self._recipe_for_request(req, builder, kwargs)
         if recipe is not None:
             return self._assemble_and_store_recipe_table(req, recipe, force_recompute, kwargs)
+
+        windowed, _ = self._windowed_request(req, builder, kwargs)
+        if windowed is not None:
+            return self._build_and_store_windowed_table(req, windowed, force_recompute)
 
         if self._should_use_identity_builder(req, builder, kwargs):
             from volumential.tables.identity import build_identity_table

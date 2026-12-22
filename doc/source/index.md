@@ -77,9 +77,8 @@ symbolic {mod}`pytential` interface
   (`backend="dmk"`), table-free Box-DMK (`backend="box_dmk"`), and optional
   Flatiron `dmk` / `BoxDMK` bridges.
 
-Supported kernels include Laplace, Helmholtz (real wavenumber in
-`VolumePotentialSource`; complex damped wavenumbers via low-level windowed RKE
-tables), Yukawa, Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell,
+Supported kernels include Laplace, Helmholtz (real or complex damped
+wavenumber), Yukawa, Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell,
 2D Cahn–Hilliard, RBFs, and the fractional Laplacian (plus arbitrary `sumpy`
 kernels via `VolumePotentialSource`), with potential and derivative outputs on
 uniform and 2:1-balanced adaptive trees in 2D and 3D.
