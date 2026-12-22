@@ -1156,8 +1156,12 @@ def assemble_windowed_table(
             raise ValueError(
                 "windowed tables need a real screening parameter, or a wavenumber "
                 f"whose imaginary part is not negative; got {spec}")
-        return assemble_windowed_damped_table(
+        table, cert = assemble_windowed_damped_table(
             cache_path, spec.dim, q_order, -(spec.parameter * spec.parameter), **options)
+        # as the real route does; a backend may check them
+        setattr(table, "_table_cache_request_kernel_type", spec.family)  # noqa: B010
+        setattr(table, "_table_kernel_parameters", {"k": spec.parameter})  # noqa: B010
+        return table, cert
     return assemble_windowed_parameterized_table(
         cache_path, spec.dim, spec.family, q_order, spec.parameter, **options)
 

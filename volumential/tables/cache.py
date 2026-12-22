@@ -31,6 +31,7 @@ from volumential.kernels.free_space import (
     _extract_cahn_hilliard_coefficients,
     _uses_screened_derivative_table,
     _uses_tensor_component_symmetry,
+    maxwell_wave_number,
 )
 from volumential.tables import table as _table_mod
 from volumential.tables.orbits import _cached_list1_gallery, _make_case_encoder
@@ -174,6 +175,10 @@ class TableKernelBundle:
     kernel_func: object
     kernel_scale_type: object
     sumpy_kernel: object
+
+
+#: Record entry with the wave number of a Maxwell vector potential component.
+_MAXWELL_WAVE_NUMBER_KEY = "maxwell_wave_number"
 
 
 @dataclass(frozen=True)
@@ -939,6 +944,10 @@ class NearFieldInteractionTableManager:
         if cfg_json is not None:
             ckw["build_config_json"] = cfg_json
             ckw.pop("build_config", None)
+        # a Maxwell component carries its wave number itself
+        wave_number = maxwell_wave_number(kwargs.get("sumpy_knl"))
+        if wave_number is not None:
+            ckw[_MAXWELL_WAVE_NUMBER_KEY] = wave_number
         return ckw
 
     def _kwargs_with_cached_build_config(self, req, kwargs):
@@ -1339,11 +1348,16 @@ class NearFieldInteractionTableManager:
 
     @staticmethod
     def _recorded_kernel_parameter(loaded_kwargs, name):
-        """The value a record holds for its kernel's parameter *name*, or *None*."""
+        """The value a record holds for its kernel's parameter *name*, or *None*.
+
+        For a Maxwell component, which has no such argument, *name* is *None*.
+        """
         if name is not None:
             for key in (f"kernel_arg:{name}", name):
                 if loaded_kwargs.get(key) is not None:
                     return loaded_kwargs[key]
+        elif loaded_kwargs.get(_MAXWELL_WAVE_NUMBER_KEY) is not None:
+            return loaded_kwargs[_MAXWELL_WAVE_NUMBER_KEY]
         # the automatic builder's record, whatever the parameter's name
         from volumential.tables.windowed_rke import WINDOWED_PROVENANCE_METHOD
 
@@ -1354,8 +1368,8 @@ class NearFieldInteractionTableManager:
     def _slot_holds_windowed_table(self, req, windowed):
         """The build method of *req*'s record if it is for *windowed*'s parameter, else *None*.
 
-        The values are compared exactly.  A Maxwell component's ``kernel_type``
-        is taken at its word: the component has no parameter to compare.
+        The values are compared exactly.  A record that does not hold the
+        value, as older ones of a Maxwell component do not, does not count.
         """
         exists, build_method = self._record_build_method(req)
         if not exists:
@@ -1369,14 +1383,12 @@ class NearFieldInteractionTableManager:
         name = kernel_parameter_name(windowed.kernel)
         rows = self.datafile.execute(
             f"SELECT key, value_type, value_text FROM nearfield_cache_kwargs WHERE {_SLOT_WHERE} "
-            "AND key IN (?, ?, 'provenance_method', 'provenance_parameter')",
-            (*self._slot_key(req), f"kernel_arg:{name}", str(name)),
+            "AND key IN (?, ?, ?, 'provenance_method', 'provenance_parameter')",
+            (*self._slot_key(req), f"kernel_arg:{name}", str(name), _MAXWELL_WAVE_NUMBER_KEY),
         ).fetchall()
         recorded = self._recorded_kernel_parameter(
             {r["key"]: _deserialize_scalar(r["value_type"], r["value_text"]) for r in rows}, name
         )
-        if name is None and recorded is None:
-            return build_method
         same = scalar_kernel_parameter(recorded) == windowed.table.parameter
         return build_method if same else None
 
@@ -1847,6 +1859,10 @@ class NearFieldInteractionTableManager:
             if lval is None or lval != scalar_kernel_parameter(pval):
                 raise KeyError(f"cached kernel parameter {pname!r} mismatch")
         self._require_windowed_parameter(req, loaded_kwargs, kwargs)
+        wave_number = scalar_kernel_parameter(maxwell_wave_number(kwargs.get("sumpy_knl")))
+        recorded = scalar_kernel_parameter(loaded_kwargs.get(_MAXWELL_WAVE_NUMBER_KEY))
+        if wave_number is not None and recorded is not None and recorded != wave_number:
+            raise KeyError("cached table was built for another wave number")
 
         req_kextra = kwargs.get("kernel_extra_kwargs")
         if req_kextra is not None:

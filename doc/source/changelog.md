@@ -37,7 +37,9 @@ Tables and numerics
   read-only cache serves the Duffy record with a `RuntimeWarning`. A cached
   table is now served only for exactly the wavenumber or screening parameter
   it was built for, whatever the builder; values that agreed to about 1e-5
-  counted as equal before. Above order 8,
+  counted as equal before. A record of a Maxwell vector potential component now
+  holds its wave number; automatic requests do not use an older one without it,
+  and with a read-only cache they raise instead. Above order 8,
   `VolumePotentialSource` warns that its Helmholtz and Yukawa tables are
   outside the measured range. Pass `builder="duffy"` or a `build_config` to
   keep Duffy quadrature. The cache schema stays 5.0

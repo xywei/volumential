@@ -136,14 +136,19 @@ windowed channels ({doc}`windowed-rke-tables`), in 2D and 3D. Give the
 parameter as a kernel argument:
 
 ```python
+import numpy as np
 from sumpy.kernel import HelmholtzKernel
 
 screened, _ = manager.get_table(
     3, "Yukawa", q_order=6, source_box_level=2, kernel_extra_kwargs={"lam": 5.0})
 wave, _ = manager.get_table(
     3, "my-helmholtz", q_order=6, source_box_level=2,
-    sumpy_knl=HelmholtzKernel(3), kernel_extra_kwargs={"k": 5.0})
+    sumpy_knl=HelmholtzKernel(3), kernel_extra_kwargs={"k": 5.0},
+    dtype=np.complex128)
 ```
+
+A Helmholtz table is complex, so its request (or the manager) needs a complex
+`dtype`.
 
 | request | built by |
 |---|---|
@@ -171,7 +176,7 @@ The table for each parameter value is a record of its own, stored under a
 `"Helmholtz[k=5.0]"` or `"Helmholtz[k=(5+1j)]"`. So a sweep over parameters
 keeps every table, and all requests for one potential share a record whatever
 name they use. Values are compared exactly: 5.0 and the next larger float are
-two tables. Tables built by Duffy quadrature stay in the slot of the name the
+two tables. Do not use such a name for a table of your own. Tables built by Duffy quadrature stay in the slot of the name the
 request used, as before, and hold one parameter value at a time.
 
 The channels depend on the dimension and the order only. They are stored
@@ -306,6 +311,9 @@ its parameter value, and the slot the request names is looked at too:
 - If it holds a table for the same value that you registered with
   `register_external_table`, that table is served. `force_recompute=True`
   replaces it, and a Duffy build does not.
+- A record that does not say which parameter value it is for is not used.
+  Tables of a Maxwell component stored by an earlier version are such
+  records.
 - A Duffy build never touches the automatic record, and the other way round.
 
 Requests that the automatic builder builds by Duffy quadrature (an order

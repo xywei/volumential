@@ -37,7 +37,11 @@ from volumential.kernels.free_space import (
     radial_basis,
 )
 from volumential.tables.cache import NearFieldInteractionTableManager, TableRequest
-from volumential.tables.table import EXTERNAL_TABLE_BUILD_METHOD, DuffyBuildConfig
+from volumential.tables.table import (
+    EXTERNAL_TABLE_BUILD_METHOD,
+    DuffyBuildConfig,
+    _extract_table_kernel_provenance,
+)
 from volumential.tables.windowed_rke import (
     RKEWindowCoverageError,
     WindowedTable,
@@ -604,6 +608,41 @@ def test_a_record_under_the_wrong_parameter_name_is_refused(tmp_path):
         assert recomputed and table.provenance_parameter == 3.0
 
 
+def test_a_maxwell_record_serves_its_own_wave_number_only(ctx_factory, tmp_path):
+    queue = cl.CommandQueue(ctx_factory())
+    path = tmp_path / "cache.sqlite"
+
+    def request(k):
+        kernel = maxwell_vector_potential(0, 0, wave_number=k)
+        return {"sumpy_knl": kernel, "queue": queue, **COMPLEX}
+
+    with _manager(path) as mgr:
+        first, _ = mgr.get_table(3, "m", 1, builder="duffy", **request(2.0))
+    with _manager(path, read_only=True) as mgr:
+        with pytest.warns(RuntimeWarning, match="built by Duffy quadrature"):
+            table, _ = mgr.get_table(3, "m", 1, **request(2.0))
+        np.testing.assert_array_equal(_values(table), _values(first))
+        for builder in ("auto", "duffy"):
+            with pytest.raises((KeyError, RuntimeError)):
+                mgr.get_table(3, "m", 1, builder=builder, **request(3.0))
+            options = {k: v for k, v in request(3.0).items() if k != "queue"}
+            with pytest.raises(KeyError):
+                mgr.load_saved_table(3, "m", 1, builder=builder, **options)
+    with _manager(path) as mgr:
+        other, recomputed = mgr.get_table(
+            3, "m", 1, builder="duffy", **request(3.0)
+        )
+        assert recomputed and np.any(_values(other) != _values(first))
+        # a record of an earlier version does not hold the wave number
+        mgr.datafile.execute(
+            "DELETE FROM nearfield_cache_kwargs WHERE key = 'maxwell_wave_number'"
+        )
+        mgr.datafile.commit()
+        for k in (3.0, 2.0):
+            table, recomputed = mgr.get_table(3, "m", 1, **request(k))
+            assert recomputed and table.provenance_parameter == k
+
+
 def test_equivalent_requests_share_one_record(tmp_path):
     k = 2.0 + 0.5j
     maxwell = maxwell_vector_potential(2, 2, wave_number=k)
@@ -1081,7 +1120,13 @@ def test_volume_potential_source_limits(fp64_queue, tmp_path):
         return source._get_table_for_kernel(kernel, arguments, fp64_queue)
 
     # one leaf of width 1: the parameter is theta
-    assert table(helmholtz, k=9.6 + 12.8j).dtype == np.complex128
+    damped = table(helmholtz, k=9.6 + 12.8j)
+    assert damped.dtype == np.complex128
+    # what the Flatiron backend checks before it takes a table
+    assert _extract_table_kernel_provenance(damped) == (
+        "Helmholtz",
+        {"k": 9.6 + 12.8j},
+    )
     for kernel, arguments in (
         (YukawaKernel(2), {"lam": 16.1}),
         (helmholtz, {"k": 16.1}),
