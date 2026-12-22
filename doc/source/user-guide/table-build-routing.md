@@ -1,7 +1,6 @@
 # Near-field table build routing
 
-Near-field tables are produced by two primary builders, and a third for
-the Laplace and biharmonic tables:
+Near-field tables come from these builders:
 
 - **Target-grouped active-orthant batched Duffy**
   ({mod}`volumential.tables.table`) — OpenCL kernel for
@@ -10,9 +9,11 @@ the Laplace and biharmonic tables:
   quadrature nodes and kernel evaluations are reused across all $q^d$ source
   modes and skipped over inactive orthants.
 - **Fast separable windowed RKE** ({mod}`volumential.tables.windowed_rke`) —
-  recommended builder for parameterized Helmholtz, Yukawa, and complex damped
-  kernels ({doc}`windowed-rke-tables`). Registered with
-  `build_method = ExternalAssembly`.
+  Helmholtz and Yukawa potentials, complex wavenumbers included
+  ({doc}`windowed-rke-tables`). The automatic builder uses it for these
+  tables up to order 8 ({ref}`requests-auto-builds-by-windowed-rke`).
+  Registered with `build_method = ExternalAssembly`; the automatic builder's
+  records have `provenance_method = "windowed_rke"`.
 - **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace
   with Laplace-Dx, -Dy and -Dz (orders 1 to 14), 2D Laplace with Laplace-Dx
   and Laplace-Dy, and 2D and 3D Biharmonic tables from a dimension-reducing
@@ -127,6 +128,56 @@ provenance. `builder="identity"` still refuses these kernels.
 {func}`~volumential.tables.recipes.build_recipe_table` builds such a table
 without a cache.
 
+(requests-auto-builds-by-windowed-rke)=
+## Requests the automatic builder assembles from windowed channels
+
+`builder="auto"` assembles the table of a Helmholtz or Yukawa potential from
+windowed channels ({doc}`windowed-rke-tables`), in 2D and 3D. Give the
+parameter as a kernel argument:
+
+```python
+from sumpy.kernel import HelmholtzKernel
+
+screened, _ = manager.get_table(
+    3, "Yukawa", q_order=6, source_box_level=2, kernel_extra_kwargs={"lam": 5.0})
+wave, _ = manager.get_table(
+    3, "my-helmholtz", q_order=6, source_box_level=2,
+    sumpy_knl=HelmholtzKernel(3), kernel_extra_kwargs={"k": 5.0})
+```
+
+| request | built by |
+|---|---|
+| `"Yukawa"`, or any other name with `sumpy_knl` a `YukawaKernel`, and a positive `lam` | windowed channels |
+| any name with `sumpy_knl` a `HelmholtzKernel` and a positive `k` | windowed channels |
+| the same with a complex `k` whose imaginary part is positive (`HelmholtzKernel(dim, allow_evanescent=True)`) | windowed channels, damped assembly |
+| any name with `sumpy_knl` a diagonal {func}`~volumential.kernels.free_space.maxwell_vector_potential` | windowed channels: it is the 3D Helmholtz potential |
+| an order above 8 | Duffy, with a `RuntimeWarning` |
+| `abs(k)` or `lam` times the source box width above 16 | Duffy, with a `RuntimeWarning` |
+| a `k` or `lam` of zero, negative, not finite, or below about 1e-154 over the box width; a complex `lam`; a `k` with a negative imaginary part | Duffy, with a `RuntimeWarning` |
+| `dtype` (of the request or the manager) `complex128` or `complex64`, and `float64` or `float32` for Yukawa | windowed channels |
+| any other `dtype` | Duffy |
+| `builder="duffy"`, a `build_config`, or any other request option | Duffy |
+| another registered name with one of these kernels, or a derivative, subclass or other scaling of them | Duffy |
+
+The warning names the limit that was exceeded. The limits are the range in
+which these tables were compared with references: there the largest error was
+about 1e-11 of the table's largest entry, close to
+`abs(k) * box width = 16`, and about 4e-12 below 12. A Duffy
+table at its default quadrature orders is much less accurate at order 8, and
+at a high wavenumber, so set a `build_config` when you see the warning.
+
+The table for each parameter value is a record of its own, stored under a
+`kernel_type` that spells the value, such as `"Yukawa[lam=5.0]"`,
+`"Helmholtz[k=5.0]"` or `"Helmholtz[k=(5+1j)]"`. So a sweep over parameters
+keeps every table, and all requests for one potential share a record whatever
+name they use. Values are compared exactly: 5.0 and the next larger float are
+two tables. Tables built by Duffy quadrature stay in the slot of the name the
+request used, as before, and hold one parameter value at a time.
+
+The channels depend on the dimension and the order only. They are stored
+beside the cache in `<cache file>.windowed/` and serve every parameter value
+and box level.
+
 ## Duffy routings
 
 Behind the batched Duffy kernel sits a slower scalar per-entry builder. Which
@@ -216,6 +267,7 @@ The manager's cache keeps one record per slot,
 For a request that the automatic builder builds by the identity builder
 ({ref}`requests-auto-builds-by-identity`) or by a recipe
 ({ref}`requests-auto-builds-by-recipe`), `get_table` treats the record in the slot as follows.
+Helmholtz and Yukawa potentials have slots of their own, described after the list.
 
 - A record that Duffy quadrature built (`build_method = "DuffyRadial"`), as
   an older cache, a request with a `build_config` or a `builder="duffy"`
@@ -242,8 +294,22 @@ For a request that the automatic builder builds by the identity builder
   replaced as before. To reuse Duffy tables beside the automatic ones, keep
   them in a cache file of their own, as the test suite does.
 
-Requests that the automatic builder builds by Duffy quadrature (the
-screened kernels, an order above the identity's limit, a `sumpy_knl` that
+For a table assembled from windowed channels
+({ref}`requests-auto-builds-by-windowed-rke`) the record is in the slot of
+its parameter value, and the slot the request names is looked at too:
+
+- If that slot holds a Duffy table for the same parameter value, a writable
+  manager assembles the windowed table once, logs a `WARNING`, and serves it
+  from then on. The Duffy record is kept, for `builder="duffy"`. A read-only
+  manager serves the Duffy record with a `RuntimeWarning` while the
+  parameter's own slot is empty.
+- If it holds a table for the same value that you registered with
+  `register_external_table`, that table is served. `force_recompute=True`
+  replaces it, and a Duffy build does not.
+- A Duffy build never touches the automatic record, and the other way round.
+
+Requests that the automatic builder builds by Duffy quadrature (an order
+above the limits, a `sumpy_knl` that
 is not the pair's own kernel) are served the record in the slot whatever
 built it, as before (except that a record assembled by a recipe is refused to a
 `sumpy_knl` it is not for), and a Duffy build still replaces the record of a slot that the automatic

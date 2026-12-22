@@ -173,6 +173,26 @@ def maxwell_vector_potential(i, j, *, wave_number):
     return _Component(3, expr, 1 / (4 * pi), (), True)
 
 
+def maxwell_wave_number(kernel):
+    """The wave number of a diagonal :func:`maxwell_vector_potential`, or *None* for another kernel.
+
+    Read off the exponent and confirmed by comparing *kernel* with the
+    component built from it.
+    """
+    if type(kernel) is not _Component or kernel.dim != 3 or kernel.tensor_axes:
+        return None
+    try:
+        # exp(1j k r) / r, where the product 1j * k is exact
+        (exponent,) = kernel.expression.numerator.parameters
+        rate = complex(exponent.children[0])
+        wave_number = complex(rate.imag, -rate.real)
+        if kernel == maxwell_vector_potential(0, 0, wave_number=wave_number):
+            return wave_number
+    except (AttributeError, TypeError, ValueError, IndexError):
+        pass
+    return None
+
+
 def maxwell_curl(i, j, *, wave_number):
     """3D component of curl_x (G_k e_j) away from the point source."""
     axis, sign = _cross_axis(i, j)

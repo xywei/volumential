@@ -132,9 +132,10 @@ storage format and runtime reconstruction, and
 {doc}`../design-notes/orbit-canonicalization` for why the arithmetic variant
 exists.
 
-Fixed-parameter Helmholtz and Yukawa tables can also be *assembled* from a
+Helmholtz and Yukawa potential tables are *assembled* from a
 parameter-independent channel family instead of being built by quadrature per
-parameter; that is {mod}`volumential.tables.windowed_rke` and
+parameter, up to order 8 and while the parameter times the box width is at
+most 16; that is {mod}`volumential.tables.windowed_rke` and
 {doc}`../design-notes/windowed-channels`.
 
 ### 4. A wrangler
@@ -293,9 +294,9 @@ derivatives, and {doc}`fractional-laplacian` for the cell-constant fractional
 operator.
 
 For parameterized kernels (Helmholtz, Yukawa, and complex damped waves),
-preassemble certified per-level tables with fast separable windowed RKE
-channels ({doc}`windowed-rke-tables`), which work identically with both the
-`sumpy` and `pyfmmlib` wranglers.
+get one table per source box level from the table manager
+({ref}`requests-auto-builds-by-windowed-rke`). They work identically with
+both the `sumpy` and `pyfmmlib` wranglers.
 
 ## Where the time goes
 

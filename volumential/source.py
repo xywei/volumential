@@ -155,6 +155,26 @@ def _extract_real_kernel_param(
     return float(val)
 
 
+def _extract_windowed_parameter(
+    scalar_args: Mapping[str, Any], param_name: str, family: str
+) -> float | complex:
+    """The parameter of a windowed table: real, or a wavenumber with ``Im k > 0``."""
+    err_prefix = f"Windowed RKE {family} table assembly"
+    val = scalar_args.get(param_name)
+    if (
+        family == "Helmholtz"
+        and isinstance(val, (complex, np.complexfloating))
+        and abs(val.imag) > 1e-14 * max(1.0, abs(val.real))
+    ):
+        if val.imag < 0.0:
+            raise ValueError(
+                f"{err_prefix} requires a wavenumber {param_name} whose imaginary "
+                f"part is not negative, got {val!r}"
+            )
+        return complex(val)
+    return _extract_real_kernel_param(scalar_args, param_name, err_prefix)
+
+
 def _default_table_cache_dir() -> str:
     """Return a writable user-scoped directory for default SQLite table caches.
 
@@ -1737,19 +1757,27 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 if family == "Helmholtz"
                 else base_knl.yukawa_lambda_name
             )
-            param_float = _extract_real_kernel_param(
-                scalar_args, param_name, f"Windowed RKE {family} table assembly"
-            )
             from volumential.tables.windowed_rke import (
-                assemble_windowed_parameterized_table,
+                MAX_AUTOMATIC_WINDOWED_ORDER,
+                WindowedTable,
+                assemble_windowed_table,
             )
 
+            parameter = _extract_windowed_parameter(scalar_args, param_name, family)
+            if self._q_order > MAX_AUTOMATIC_WINDOWED_ORDER:
+                warnings.warn(
+                    f"assembling a windowed {family} table at order "
+                    f"{self._q_order}; these tables are measured against "
+                    f"references up to order {MAX_AUTOMATIC_WINDOWED_ORDER} only",
+                    RuntimeWarning, stacklevel=2,
+                )
             rke_cache = self._table_cache_path or os.path.join(
                 _default_table_cache_dir(), "volumential_source_windowed_rke.sqlite"
             )
+            windowed = WindowedTable(dim, family, parameter)
             result_tbl = self._get_level_tables(
-                lambda lev: assemble_windowed_parameterized_table(
-                    rke_cache, dim, family, self._q_order, param_float,
+                lambda lev: assemble_windowed_table(
+                    rke_cache, windowed, self._q_order,
                     source_box_level=lev,
                     root_extent=float(self._boxtree.root_extent),
                 )[0]

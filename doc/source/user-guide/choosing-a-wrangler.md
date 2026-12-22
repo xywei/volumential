@@ -32,9 +32,7 @@ coincide**, whatever the kernel or dimension. `_compute_box_local_ids` raises
 distinct target array. Every "FMMLib" cell below therefore reads "sumpy" for
 a distinct-target traversal; see the caveats. **Both backends consume
 identical near-field tables** — including parameterized Helmholtz and Yukawa
-tables assembled via
-{func}`volumential.tables.windowed_rke.assemble_windowed_parameterized_table`
-(see {doc}`windowed-rke-tables`).
+tables (see {doc}`windowed-rke-tables`).
 
 | kernel and dimension | CPU OpenCL device | fp64 GPU |
 | --- | --- | --- |
@@ -45,9 +43,8 @@ tables assembled via
 | any kernel sumpy can differentiate but `pyfmmlib` does not implement | sumpy — it is the only option | **sumpy** |
 
 List 1 applies whatever near-field table it is given, unchanged; for
-parameterized kernels (Helmholtz and Yukawa), assemble per-level tables with
-{func}`volumential.tables.windowed_rke.assemble_windowed_parameterized_table`
-(see {doc}`windowed-rke-tables` and {doc}`table-build-routing`).
+parameterized kernels (Helmholtz and Yukawa), get one table per level from
+the table manager (see {doc}`windowed-rke-tables` and {doc}`table-build-routing`).
 
 On both CPU and GPU devices, both wranglers evaluate List 1 via the
 device-resident Loopty canonical-orbit evaluator
