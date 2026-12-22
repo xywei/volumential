@@ -2102,7 +2102,11 @@ class BasePDEConformingEngine:
     ) -> cl.Event:
         """Decode ``u_H (n_tboxes, n_tgt_H)`` (plus optional per-level tail) into ``pot_dev``."""
         queue, alloc, om, plan = self.wrangler.queue, self._mem_pool, self._oct_meta, self.plan
-        evt = cl.enqueue_marker(queue, wait_for=wait_for)
+        evt = (
+            wait_for[0]
+            if len(wait_for) == 1
+            else cl.enqueue_marker(queue, wait_for=wait_for)
+        )
 
         if self.is_homogeneous:
             assert self._V_H_oct_unit_dev is not None
@@ -2156,7 +2160,11 @@ class BasePDEConformingEngine:
     ) -> cl.Event:
         """Decode standalone per-level octant tail contributions into *pot_dev*."""
         queue, alloc, plan = self.wrangler.queue, self._mem_pool, self.plan
-        evt = cl.enqueue_marker(queue, wait_for=wait_for)
+        evt = (
+            wait_for[0]
+            if len(wait_for) == 1
+            else cl.enqueue_marker(queue, wait_for=wait_for)
+        )
         if self.is_homogeneous:
             y_oct_t = cla.zeros(queue, (plan.n_tboxes, oct_meta.n_par * oct_meta.n_oct), dtype=dtype, allocator=alloc)
             for tail_in, tail_pmat, tgt_pos_lv, _ in extra_tail_by_lev.values():
@@ -2750,7 +2758,11 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 else:
                     far_src_by_u[u_idx] = (src_act_dev, s_evt)
             src_act_far, s_evt = far_src_by_u[u_idx]
-            evt = cl.enqueue_marker(queue, wait_for=[s_evt] if evt_last is None else [evt_last, s_evt])
+            evt = (
+                s_evt
+                if evt_last is None
+                else cl.enqueue_marker(queue, wait_for=[evt_last, s_evt])
+            )
             for lev in range(w.tree.nlevels):
                 start, stop = int(level_starts[lev]), int(level_starts[lev + 1])
                 if start == stop:
@@ -2820,8 +2832,15 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         if can_reuse:
             assert cached_raw is not None and cached_act is not None
             src_raw_dev, src_act_dev = cached_raw, cached_act
-            evt = cl.enqueue_marker(
-                queue, wait_for=list(getattr(src_raw_dev, "events", ())) + list(getattr(src_act_dev, "events", ()))
+            reuse_evts = list(
+                dict.fromkeys(
+                    (*getattr(src_raw_dev, "events", ()), *getattr(src_act_dev, "events", ()))
+                )
+            )
+            evt = (
+                reuse_evts[0]
+                if len(reuse_evts) == 1
+                else cl.enqueue_marker(queue, wait_for=reuse_evts)
             )
         else:
             src_raw_dev, src_act_dev, evt = self._encode_src_modes(f_dev, is_weighted=False)
@@ -2883,7 +2902,12 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 if pending_in is not None
                 else cla.zeros(queue, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc)
             )
-            evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
+            u_H_evts = list(getattr(u_H, "events", ()))
+            evt = (
+                u_H_evts[0]
+                if len(u_H_evts) == 1
+                else cl.enqueue_marker(queue, wait_for=u_H_evts)
+            )
             extra_tail_by_lev = {}
 
             for lev, loc_view, tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev in lev_views:
@@ -3478,7 +3502,12 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 if (not self._is_real_pde and pending_in is not None)
                 else cla.zeros(queue, (plan.n_tboxes, self.n_tgt_H), dtype=self._expn_dtype, allocator=alloc)
             )
-            evt = cl.enqueue_marker(queue, wait_for=list(getattr(u_H, "events", ())))
+            u_H_evts = list(getattr(u_H, "events", ()))
+            evt = (
+                u_H_evts[0]
+                if len(u_H_evts) == 1
+                else cl.enqueue_marker(queue, wait_for=u_H_evts)
+            )
             extra_tail_by_lev = {}
             keep_alive: list[cla.Array] = []
 

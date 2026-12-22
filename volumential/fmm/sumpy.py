@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import replace
 import inspect
 import logging
+import os
 from typing import Any
 
 import numpy as np
@@ -51,6 +52,7 @@ from volumential.kernels.symmetry import (
 from volumential.tables.list1 import apply_list1_tables
 
 logger = logging.getLogger(__name__)
+_SUMPY_BASE_RUN_OPENCL_FFT = SumpyExpansionWrangler.run_opencl_fft
 
 
 def _clone_source_side_tree_as_targets(tree: Any, queue: cl.CommandQueue):
@@ -155,6 +157,109 @@ class FPNDSumpyTreeIndependentDataForWrangler(
         self.expansion_source_kernels = expansion_source_kernels
         self._owns_private_queue = owns_private_queue
         self._context_clones: dict[int, tuple[cl.Context, Any]] = {}
+        self._fft_backend_cache: dict[tuple[Any, ...], Any] = {}
+        self._loopy_fft_executor_cache: dict[tuple[Any, ...], Any] = {}
+        self._vkfft_app_cache: dict[tuple[Any, ...], Any] = {}
+
+    def _resolve_fft_backend(self, queue: cl.CommandQueue) -> Any:
+        """Resolve and cache the :mod:`sumpy` FFT backend for *queue*."""
+        explicit = getattr(self, "fft_backend", None)
+        if explicit is not None:
+            return explicit
+        env_val = os.environ.get("SUMPY_FFT_BACKEND") or ""
+        key = (
+            queue.context,
+            queue.device,
+            int(getattr(queue, "properties", 0)),
+            env_val,
+        )
+        backend = self._fft_backend_cache.get(key)
+        if backend is None:
+            from sumpy.tools import _get_fft_backend
+
+            backend = _get_fft_backend(queue)
+            self._fft_backend_cache[key] = backend
+        return backend
+
+    def loopy_fft_executor(
+        self,
+        actx: Any,
+        n_fft: int,
+        n_batch_dims: int,
+        dtype: np.dtype[Any],
+        inverse: bool,
+    ) -> Any:
+        """Return a cached compiled :mod:`loopy` FFT executor for *actx*.
+
+        Because ``sumpy.tools.loopy_fft`` parameterizes batch axes as runtime
+        loop bounds, a single compiled executor is shared across all FMM levels
+        and chunk sizes with the same ``(n_fft, n_batch_dims, dtype, inverse)``,
+        avoiding ``loopy.diagnostic.DirectCallUncachedWarning`` and
+        per-solve OpenCL program rebuilds.
+        """
+        np_dtype = np.dtype(dtype)
+        key = (
+            actx.context,
+            int(n_fft),
+            int(n_batch_dims),
+            np_dtype,
+            bool(inverse),
+        )
+        executor = self._loopy_fft_executor_cache.get(key)
+        if executor is None:
+            from sumpy.tools import loopy_fft
+
+            t_unit = loopy_fft(
+                int(n_fft),
+                n_batch_dims=int(n_batch_dims),
+                inverse=bool(inverse),
+                complex_dtype=np_dtype.type,
+            )
+            if hasattr(actx, "transform_loopy_program"):
+                t_unit = actx.transform_loopy_program(t_unit)
+            executor = t_unit.executor(actx.context)
+            self._loopy_fft_executor_cache[key] = executor
+        return executor
+
+    def vkfft_app(
+        self,
+        actx: Any,
+        shape: tuple[int, ...],
+        dtype: np.dtype[Any],
+        inverse: bool,
+        backend: Any,
+    ) -> Any:
+        """Return a cached VkFFT app for ``(shape, dtype, inverse)`` on *actx*."""
+        np_dtype = np.dtype(dtype)
+        key = (actx.context, actx.queue, shape, np_dtype, bool(inverse), backend)
+        app = self._vkfft_app_cache.get(key)
+        if app is None:
+            from sumpy.tools import get_opencl_fft_app
+
+            sig = inspect.signature(get_opencl_fft_app)
+            if "backend" in sig.parameters:
+                app = get_opencl_fft_app(
+                    actx,
+                    shape=shape,
+                    dtype=np_dtype,
+                    inverse=bool(inverse),
+                    backend=backend,
+                )
+            else:
+                app = get_opencl_fft_app(actx, shape, np_dtype, bool(inverse))
+            self._vkfft_app_cache[key] = app
+        return app
+
+    @memoize_method
+    def m2l_preproc_postproc_nexprs(self, order: int) -> tuple[int, int]:
+        """Return cached ``(n_preproc, n_postproc)`` M2L buffer widths for *order*."""
+        mpole_expn = self.multipole_expansion(order)
+        local_expn = self.local_expansion(order)
+        m2l_trans = local_expn.m2l_translation
+        return (
+            int(m2l_trans.preprocess_multipole_nexprs(local_expn, mpole_expn)),
+            int(m2l_trans.postprocess_local_nexprs(local_expn, mpole_expn)),
+        )
 
     def _for_queue(self, queue):
         setup_queue = getattr(self._setup_actx, "queue", None)
@@ -306,6 +411,11 @@ class FPNDSumpyExpansionWrangler(
         self._list4_upsampled_device = None
         self._list4_geometry_cache = None
         self._kernel_repr_cache: dict[Any, str] = {}
+        self._host_level_starts_cache: dict[str, tuple[Any, np.ndarray]] = {}
+        self._m2l_level_plan_cache: Any = None
+        self._m2m_level_plan_cache: Any = None
+        self._l2l_level_plan_cache: Any = None
+        self._driver_collect_timings: bool = True
         self._last_stage_zero = False
         self._pde_accumulate_pot: Any = None
         self.list4_precompute = list4_precompute
@@ -550,21 +660,93 @@ class FPNDSumpyExpansionWrangler(
 
     m2l_work_array_zeros = m2l_preproc_mpole_expansion_zeros
 
-    def run_opencl_fft(self, actx, input_vec, *args, **kwargs):
-        """Run Sumpy's OpenCL FFT with pure Python ``int`` shape dimensions.
+    def _host_level_starts(self, key: str, ary: Any) -> np.ndarray:
+        """Return cached host ``int64`` level-start offsets for *ary*.
+
+        Avoids blocking device-to-host ``actx.to_numpy`` round-trips on every
+        warm FMM solve when passed the same frozen traversal array.
+        """
+        if isinstance(ary, np.ndarray):
+            return np.asarray(ary, dtype=np.int64)
+        cached = self._host_level_starts_cache.get(key)
+        if cached is not None and cached[0] is ary:
+            return cached[1]
+        host = np.asarray(self._actx.to_numpy(ary), dtype=np.int64)
+        self._host_level_starts_cache[key] = (ary, host)
+        return host
+
+    def run_opencl_fft(
+        self,
+        actx,
+        input_vec,
+        inverse: bool = False,
+        wait_for=None,
+    ):
+        """Run OpenCL FFT using cached compiled executors and Python ``int`` shapes.
 
         Loopy's generated FFT invoker computes ``itemsize * Nbatch0 * n_fft``
         using the element type of ``input_vec.shape``; when ``shape`` holds
         ``np.int32`` scalars from ``box_id_dtype``, buffers >= 2 GiB overflow
         32-bit signed arithmetic and fail in ``DeferredAllocator``.
+
+        When the :mod:`loopy` FFT backend is active, dispatches through a
+        cached :meth:`loopy.TranslationUnit.executor` keyed by
+        ``(context, n_fft, n_batch_dims, dtype, inverse)`` rather than calling
+        ``TranslationUnit.__call__`` uncached on every FMM pass.
         """
         if any(type(dim) is not int for dim in input_vec.shape):
             input_vec = input_vec.reshape(
                 tuple(int(dim) for dim in input_vec.shape)
             )
-        return SumpyExpansionWrangler.run_opencl_fft(
-            self, actx, input_vec, *args, **kwargs
+        if SumpyExpansionWrangler.run_opencl_fft is not _SUMPY_BASE_RUN_OPENCL_FFT:
+            return SumpyExpansionWrangler.run_opencl_fft(
+                self, actx, input_vec, inverse=bool(inverse), wait_for=wait_for
+            )
+        from sumpy.tools import get_native_event
+
+        resolve_fn = getattr(self.tree_indep, "_resolve_fft_backend", None)
+        if resolve_fn is None:
+            return SumpyExpansionWrangler.run_opencl_fft(
+                self, actx, input_vec, inverse=bool(inverse), wait_for=wait_for
+            )
+        backend = resolve_fn(actx.queue)
+        if getattr(backend, "name", "").lower() == "loopy":
+            executor = self.tree_indep.loopy_fft_executor(
+                actx,
+                n_fft=int(input_vec.shape[-1]),
+                n_batch_dims=len(input_vec.shape) - 1,
+                dtype=np.dtype(input_vec.dtype),
+                inverse=bool(inverse),
+            )
+            exec_kwargs: dict[str, Any] = {"y": input_vec}
+            if wait_for:
+                exec_kwargs["wait_for"] = wait_for
+            allocator = getattr(actx, "allocator", None)
+            if allocator is not None:
+                exec_kwargs["allocator"] = allocator
+            evt, output_dict = executor(actx.queue, **exec_kwargs)
+            result = output_dict["x"]
+            native_evt = get_native_event(evt)
+            input_vec.add_event(native_evt)
+            result.add_event(native_evt)
+            return result
+
+        from sumpy.tools import run_opencl_fft as _sumpy_run_opencl_fft
+
+        app = self.tree_indep.vkfft_app(
+            actx,
+            shape=tuple(int(d) for d in input_vec.shape),
+            dtype=np.dtype(input_vec.dtype),
+            inverse=bool(inverse),
+            backend=backend,
         )
+        evt, result = _sumpy_run_opencl_fft(
+            actx, app, input_vec, inverse=bool(inverse), wait_for=wait_for
+        )
+        native_evt = get_native_event(evt)
+        input_vec.add_event(native_evt)
+        result.add_event(native_evt)
+        return result
 
     def multipole_expansion_zeros(self, actx=None) -> FMMArray:
         """Return zeroed multipole-expansion storage."""
@@ -607,9 +789,13 @@ class FPNDSumpyExpansionWrangler(
         )
 
     def _start_stage_timing(self):
+        if not getattr(self, "_driver_collect_timings", True):
+            return None
         return cl.enqueue_marker(self.queue)
 
-    def _stage_timing(self, start_marker) -> SumpyTimingFuture:
+    def _stage_timing(self, start_marker) -> SumpyTimingFuture | None:
+        if start_marker is None:
+            return None
         end_marker = cl.enqueue_marker(self.queue)
         return SumpyTimingFuture(
             self.queue, [], markers=(start_marker, end_marker)
@@ -620,6 +806,42 @@ class FPNDSumpyExpansionWrangler(
         return method(self, self._actx, *args), self._stage_timing(timing_start)
 
     # --- Upward pass ---
+
+    def _form_multipoles_sumpy_cached(
+        self,
+        actx: Any,
+        level_start_source_box_nrs: BoxIndexArray,
+        source_boxes: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> FMMArray:
+        """Run Sumpy P2M with cached host level starts (no per-solve host sync)."""
+        mpoles = self.multipole_expansion_zeros(actx)
+        level_starts = self._host_level_starts(
+            "p2m_level_starts", level_start_source_box_nrs
+        )
+        kwargs = dict(self.extra_kwargs)
+        kwargs.update(self.box_source_list_kwargs())
+        for lev in range(self.tree.nlevels):
+            start = int(level_starts[lev])
+            stop = int(level_starts[lev + 1])
+            if start == stop:
+                continue
+            p2m = self.tree_indep.p2m(self.level_orders[lev])
+            level_start_ibox, mpoles_view = self.multipole_expansions_view(
+                mpoles, lev
+            )
+            mpoles_res = p2m(
+                actx,
+                source_boxes=source_boxes[start:stop],
+                centers=self.tree.box_centers,
+                strengths=src_weights,
+                tgt_expansions=mpoles_view,
+                tgt_base_ibox=level_start_ibox,
+                rscale=self.level_to_rscale(lev),
+                **kwargs,
+            )
+            assert mpoles_res is mpoles_view
+        return mpoles
 
     def form_multipoles(
         self,
@@ -639,11 +861,89 @@ class FPNDSumpyExpansionWrangler(
                 level_start_source_box_nrs, source_boxes, src_weights
             )
         return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.form_multipoles,
+            FPNDSumpyExpansionWrangler._form_multipoles_sumpy_cached,
             level_start_source_box_nrs,
             source_boxes,
             src_weights,
         )
+
+    def _coarsen_multipoles_cached(
+        self,
+        actx: Any,
+        level_start_source_parent_box_nrs: BoxIndexArray,
+        source_parent_boxes: BoxIndexArray,
+        mpoles: FMMArray,
+    ) -> FMMArray:
+        """Run Sumpy M2M with cached host level starts and per-level slices."""
+        cache = self._m2m_level_plan_cache
+        if (
+            cache is None
+            or cache[0] is not level_start_source_parent_box_nrs
+            or cache[1] is not source_parent_boxes
+        ):
+            level_starts = self._host_level_starts(
+                "m2m_level_starts", level_start_source_parent_box_nrs
+            )
+            plan: list[tuple[int, int, Any, Any, float, float]] = []
+            for source_level in range(self.tree.nlevels - 1, 2, -1):
+                target_level = source_level - 1
+                start = int(level_starts[target_level])
+                stop = int(level_starts[target_level + 1])
+                if start == stop:
+                    continue
+                m2m = self.tree_indep.m2m(
+                    self.level_orders[source_level],
+                    self.level_orders[target_level],
+                )
+                plan.append(
+                    (
+                        source_level,
+                        target_level,
+                        m2m,
+                        source_parent_boxes[start:stop],
+                        self.level_to_rscale(source_level),
+                        self.level_to_rscale(target_level),
+                    )
+                )
+            cache = (
+                level_start_source_parent_box_nrs,
+                source_parent_boxes,
+                plan,
+            )
+            self._m2m_level_plan_cache = cache
+
+        box_child_ids = self.tree.box_child_ids
+        box_centers = self.tree.box_centers
+        kernel_extra = self.kernel_extra_kwargs
+        for (
+            source_level,
+            target_level,
+            m2m,
+            tgt_boxes_slice,
+            src_rscale,
+            tgt_rscale,
+        ) in cache[2]:
+            source_level_start_ibox, source_mpoles_view = (
+                self.multipole_expansions_view(mpoles, source_level)
+            )
+            target_level_start_ibox, target_mpoles_view = (
+                self.multipole_expansions_view(mpoles, target_level)
+            )
+            mpoles_res = m2m(
+                actx,
+                src_expansions=source_mpoles_view,
+                src_base_ibox=source_level_start_ibox,
+                tgt_expansions=target_mpoles_view,
+                tgt_base_ibox=target_level_start_ibox,
+                target_boxes=tgt_boxes_slice,
+                box_child_ids=box_child_ids,
+                centers=box_centers,
+                src_rscale=src_rscale,
+                tgt_rscale=tgt_rscale,
+                **kernel_extra,
+            )
+            assert mpoles_res is target_mpoles_view
+        return mpoles
 
     def coarsen_multipoles(
         self,
@@ -653,7 +953,7 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """M2M: accumulate child multipole expansions into their parents."""
         return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.coarsen_multipoles,
+            FPNDSumpyExpansionWrangler._coarsen_multipoles_cached,
             level_start_source_parent_box_nrs,
             source_parent_boxes,
             mpoles,
@@ -773,65 +1073,135 @@ class FPNDSumpyExpansionWrangler(
         chunks with compact per-chunk unique source gathers.
         """
         local_exps = self.local_expansion_zeros(actx)
-        level_start_target_box_nrs = actx.to_numpy(
-            level_start_target_or_target_parent_box_nrs
-        )
-        tr_classes = self.m2l_translation_class_level_start_box_nrs()
         use_fft = bool(self.tree_indep.m2l_translation.use_fft)
         preproc_dtype = np.dtype(self.preprocessed_mpole_dtype)
         preproc_itemsize = int(preproc_dtype.itemsize)
         budget_bytes = self._resolve_m2l_max_work_bytes()
         queue = actx.queue
 
-        for lev in range(self.tree.nlevels):
-            start = int(level_start_target_box_nrs[lev])
-            stop = int(level_start_target_box_nrs[lev + 1])
-            if start == stop or tr_classes[lev] == tr_classes[lev + 1]:
-                continue
-
-            box_start = int(self.tree_level_start_box_nrs[lev])
-            box_stop = int(self.tree_level_start_box_nrs[lev + 1])
-            n_level_boxes = box_stop - box_start
-            if n_level_boxes <= 0:
-                continue
-
-            order = self.level_orders[lev]
-            mpole_expn = self.tree_indep.multipole_expansion(order)
-            local_expn = self.tree_indep.local_expansion(order)
-            m2l_trans = local_expn.m2l_translation
-            n_preproc = int(
-                m2l_trans.preprocess_multipole_nexprs(local_expn, mpole_expn)
+        plan_cache = self._m2l_level_plan_cache
+        if (
+            plan_cache is None
+            or plan_cache[0] is not level_start_target_or_target_parent_box_nrs
+            or plan_cache[1] is not target_or_target_parent_boxes
+            or plan_cache[2] is not starts
+            or plan_cache[3] != budget_bytes
+            or plan_cache[4] is not self.translation_classes_data
+        ):
+            level_start_target_box_nrs = self._host_level_starts(
+                "m2l_level_starts",
+                level_start_target_or_target_parent_box_nrs,
             )
-            n_postproc = int(
-                m2l_trans.postprocess_local_nexprs(local_expn, mpole_expn)
-            )
+            tr_classes = self.m2l_translation_class_level_start_box_nrs()
+            level_plans: list[dict[str, Any]] = []
+            for lev in range(self.tree.nlevels):
+                start = int(level_start_target_box_nrs[lev])
+                stop = int(level_start_target_box_nrs[lev + 1])
+                if start == stop or tr_classes[lev] == tr_classes[lev + 1]:
+                    continue
 
-            precompute_kwargs: dict[str, Any] = {}
-            self._add_m2l_precompute_kwargs(precompute_kwargs, lev)
-            if (
-                "m2l_translation_classes_dependent_data" in precompute_kwargs
-                and precompute_kwargs["m2l_translation_classes_dependent_data"].size
-                == 0
-            ):
-                continue
+                box_start = int(self.tree_level_start_box_nrs[lev])
+                box_stop = int(self.tree_level_start_box_nrs[lev + 1])
+                n_level_boxes = box_stop - box_start
+                if n_level_boxes <= 0:
+                    continue
 
-            preprocess_mpole_kernel = self.tree_indep.m2l_preprocess_mpole_kernel(
-                order, order
+                order = self.level_orders[lev]
+                nexprs_fn = getattr(
+                    self.tree_indep, "m2l_preproc_postproc_nexprs", None
+                )
+                if nexprs_fn is not None:
+                    n_preproc, n_postproc = nexprs_fn(order)
+                else:
+                    mpole_expn = self.tree_indep.multipole_expansion(order)
+                    local_expn = self.tree_indep.local_expansion(order)
+                    m2l_trans = local_expn.m2l_translation
+                    n_preproc = int(
+                        m2l_trans.preprocess_multipole_nexprs(
+                            local_expn, mpole_expn
+                        )
+                    )
+                    n_postproc = int(
+                        m2l_trans.postprocess_local_nexprs(
+                            local_expn, mpole_expn
+                        )
+                    )
+
+                precompute_kwargs: dict[str, Any] = {}
+                self._add_m2l_precompute_kwargs(precompute_kwargs, lev)
+                if (
+                    "m2l_translation_classes_dependent_data" in precompute_kwargs
+                    and precompute_kwargs[
+                        "m2l_translation_classes_dependent_data"
+                    ].size
+                    == 0
+                ):
+                    continue
+
+                bytes_per_box = max(n_preproc, n_postproc, 1) * preproc_itemsize
+                level_work_bytes = n_level_boxes * bytes_per_box
+                level_plans.append(
+                    {
+                        "lev": lev,
+                        "start": start,
+                        "stop": stop,
+                        "n_level_boxes": n_level_boxes,
+                        "n_preproc": n_preproc,
+                        "n_postproc": n_postproc,
+                        "bytes_per_box": bytes_per_box,
+                        "level_work_bytes": level_work_bytes,
+                        "precompute_kwargs": precompute_kwargs,
+                        "preprocess_mpole_kernel": (
+                            self.tree_indep.m2l_preprocess_mpole_kernel(
+                                order, order
+                            )
+                        ),
+                        "m2l": self.tree_indep.m2l(
+                            order, order, self.supports_translation_classes
+                        ),
+                        "postprocess_local_kernel": (
+                            self.tree_indep.m2l_postprocess_local_kernel(
+                                order, order
+                            )
+                        ),
+                        "rscale": self.level_to_rscale(lev),
+                        "tgt_boxes_slice": target_or_target_parent_boxes[
+                            start:stop
+                        ],
+                        "starts_slice": starts[start : stop + 1],
+                    }
+                )
+            plan_cache = (
+                level_start_target_or_target_parent_box_nrs,
+                target_or_target_parent_boxes,
+                starts,
+                budget_bytes,
+                self.translation_classes_data,
+                level_plans,
             )
-            m2l = self.tree_indep.m2l(order, order, self.supports_translation_classes)
-            postprocess_local_kernel = self.tree_indep.m2l_postprocess_local_kernel(
-                order, order
-            )
+            self._m2l_level_plan_cache = plan_cache
+
+        for lp_entry in plan_cache[5]:
+            lev = lp_entry["lev"]
+            start = lp_entry["start"]
+            stop = lp_entry["stop"]
+            n_level_boxes = lp_entry["n_level_boxes"]
+            n_preproc = lp_entry["n_preproc"]
+            n_postproc = lp_entry["n_postproc"]
+            bytes_per_box = lp_entry["bytes_per_box"]
+            level_work_bytes = lp_entry["level_work_bytes"]
+            precompute_kwargs = lp_entry["precompute_kwargs"]
+            preprocess_mpole_kernel = lp_entry["preprocess_mpole_kernel"]
+            m2l = lp_entry["m2l"]
+            postprocess_local_kernel = lp_entry["postprocess_local_kernel"]
+            rscale = lp_entry["rscale"]
+
             src_base_ibox, source_mpoles_view = self.multipole_expansions_view(
                 mpole_exps, lev
             )
             tgt_base_ibox, target_locals_view = self.local_expansions_view(
                 local_exps, lev
             )
-            rscale = self.level_to_rscale(lev)
-
-            bytes_per_box = max(n_preproc, n_postproc, 1) * preproc_itemsize
-            level_work_bytes = n_level_boxes * bytes_per_box
 
             def _run_m2l_block(
                 src_mpoles: Any,
@@ -894,8 +1264,8 @@ class FPNDSumpyExpansionWrangler(
                     n_level_boxes,
                     int(src_base_ibox),
                     int(tgt_base_ibox),
-                    target_or_target_parent_boxes[start:stop],
-                    starts[start : stop + 1],
+                    lp_entry["tgt_boxes_slice"],
+                    lp_entry["starts_slice"],
                     lists,
                     precompute_kwargs,
                 )
@@ -1160,8 +1530,9 @@ class FPNDSumpyExpansionWrangler(
 
         actx = self._actx
         local_exps = self.local_expansion_zeros(actx)
-        level_starts = actx.to_numpy(
-            level_start_target_or_target_parent_box_nrs
+        level_starts = self._host_level_starts(
+            "p2l_level_starts",
+            level_start_target_or_target_parent_box_nrs,
         )
         kwargs = dict(self.extra_kwargs)
         kwargs.update(source_kwargs)
@@ -1190,6 +1561,85 @@ class FPNDSumpyExpansionWrangler(
 
         return local_exps, self._stage_timing(timing_start)
 
+    def _refine_locals_cached(
+        self,
+        actx: Any,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        local_exps: FMMArray,
+    ) -> FMMArray:
+        """Run Sumpy L2L with cached host level starts and per-level slices."""
+        cache = self._l2l_level_plan_cache
+        if (
+            cache is None
+            or cache[0] is not level_start_target_or_target_parent_box_nrs
+            or cache[1] is not target_or_target_parent_boxes
+        ):
+            level_starts = self._host_level_starts(
+                "l2l_level_starts",
+                level_start_target_or_target_parent_box_nrs,
+            )
+            plan: list[tuple[int, int, Any, Any, float, float]] = []
+            for target_lev in range(1, self.tree.nlevels):
+                start = int(level_starts[target_lev])
+                stop = int(level_starts[target_lev + 1])
+                if start == stop:
+                    continue
+                source_lev = target_lev - 1
+                l2l = self.tree_indep.l2l(
+                    self.level_orders[source_lev],
+                    self.level_orders[target_lev],
+                )
+                plan.append(
+                    (
+                        source_lev,
+                        target_lev,
+                        l2l,
+                        target_or_target_parent_boxes[start:stop],
+                        self.level_to_rscale(source_lev),
+                        self.level_to_rscale(target_lev),
+                    )
+                )
+            cache = (
+                level_start_target_or_target_parent_box_nrs,
+                target_or_target_parent_boxes,
+                plan,
+            )
+            self._l2l_level_plan_cache = cache
+
+        box_parent_ids = self.tree.box_parent_ids
+        box_centers = self.tree.box_centers
+        kernel_extra = self.kernel_extra_kwargs
+        for (
+            source_lev,
+            target_lev,
+            l2l,
+            tgt_boxes_slice,
+            src_rscale,
+            tgt_rscale,
+        ) in cache[2]:
+            source_level_start_ibox, source_local_exps_view = (
+                self.local_expansions_view(local_exps, source_lev)
+            )
+            target_level_start_ibox, target_local_exps_view = (
+                self.local_expansions_view(local_exps, target_lev)
+            )
+            local_exps_res = l2l(
+                actx,
+                src_expansions=source_local_exps_view,
+                src_base_ibox=source_level_start_ibox,
+                tgt_expansions=target_local_exps_view,
+                tgt_base_ibox=target_level_start_ibox,
+                target_boxes=tgt_boxes_slice,
+                box_parent_ids=box_parent_ids,
+                centers=box_centers,
+                src_rscale=src_rscale,
+                tgt_rscale=tgt_rscale,
+                **kernel_extra,
+            )
+            assert local_exps_res is target_local_exps_view
+        return local_exps
+
     def refine_locals(
         self,
         level_start_target_or_target_parent_box_nrs: BoxIndexArray,
@@ -1198,11 +1648,48 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """L2L: push each parent's local expansion down to its children."""
         return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.refine_locals,
+            FPNDSumpyExpansionWrangler._refine_locals_cached,
             level_start_target_or_target_parent_box_nrs,
             target_or_target_parent_boxes,
             local_exps,
         )
+
+    def _eval_locals_sumpy_cached(
+        self,
+        actx: Any,
+        level_start_target_box_nrs: BoxIndexArray,
+        target_boxes: BoxIndexArray,
+        local_exps: FMMArray,
+    ) -> FMMArray:
+        """Run Sumpy L2P with cached host level starts (no per-solve host sync)."""
+        pot = self.output_zeros(actx)
+        level_starts = self._host_level_starts(
+            "l2p_level_starts", level_start_target_box_nrs
+        )
+        kwargs = dict(self.kernel_extra_kwargs)
+        kwargs.update(self.box_target_list_kwargs())
+        for lev in range(self.tree.nlevels):
+            start = int(level_starts[lev])
+            stop = int(level_starts[lev + 1])
+            if start == stop:
+                continue
+            l2p = self.tree_indep.l2p(self.level_orders[lev])
+            source_level_start_ibox, source_local_exps_view = (
+                self.local_expansions_view(local_exps, lev)
+            )
+            pot_res = l2p(
+                actx,
+                src_expansions=source_local_exps_view,
+                src_base_ibox=source_level_start_ibox,
+                target_boxes=target_boxes[start:stop],
+                centers=self.tree.box_centers,
+                result=pot,
+                rscale=self.level_to_rscale(lev),
+                **kwargs,
+            )
+            for pot_i, pot_res_i in zip(pot, pot_res, strict=True):
+                assert pot_i is pot_res_i
+        return pot
 
     def eval_locals(
         self,
@@ -1227,7 +1714,7 @@ class FPNDSumpyExpansionWrangler(
                 out_pot=out_pot,
             )
         return self._timed_sumpy_stage(
-            SumpyExpansionWrangler.eval_locals,
+            FPNDSumpyExpansionWrangler._eval_locals_sumpy_cached,
             level_start_target_box_nrs,
             target_boxes,
             local_exps,
