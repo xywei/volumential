@@ -325,6 +325,47 @@ def test_volume_potential_source_reads_older_biharmonic_gradient_records(
         warnings.simplefilter("error", RuntimeWarning)
         table = source(mgr)._get_table_for_kernel(knl, {}, fp64_queue)
         assert table.provenance_method == "identity"
+    # but not to a source whose build_config asks for the older record
+    with NearFieldInteractionTableManager(
+        str(path), root_extent=1.0, read_only=True, progress_bar=False
+    ) as mgr:
+        configured = VolumePotentialSource.from_box(
+            actx, q_order=1, nlevels=2, dim=2, table_manager=mgr,
+            build_config=config,
+        )
+        with pytest.warns(RuntimeWarning, match="earlier version"):
+            table = configured._get_table_for_kernel(knl, {}, fp64_queue)
+        assert table.build_method == "DuffyRadial"
+
+
+def test_volume_potential_source_biharmonic_gradients_keep_double_precision(
+    fp64_queue, tmp_path
+):
+    """A double precision source gets float64 tables from a float32 manager."""
+    actx = create_array_context(fp64_queue)
+    path = tmp_path / "single.sqlite"
+    knl = AxisTargetDerivative(0, BiharmonicKernel(2))
+    config = DuffyBuildConfig(regular_quad_order=6, radial_quad_order=21)
+    with NearFieldInteractionTableManager(
+        str(path), root_extent=1.0, progress_bar=False
+    ) as mgr:
+        mgr.get_table(
+            2, repr(knl), 1, source_box_level=1, sumpy_knl=knl,
+            queue=fp64_queue, build_config=config,
+        )
+    # the older float64 record first, then the table built under the new name
+    for read_only in (True, False):
+        with NearFieldInteractionTableManager(
+            str(path), root_extent=1.0, read_only=read_only, progress_bar=False,
+            dtype=np.float32,
+        ) as mgr, warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            src = VolumePotentialSource.from_box(
+                actx, q_order=1, nlevels=2, dim=2, table_manager=mgr
+            )
+            table = src._get_table_for_kernel(knl, {}, fp64_queue)
+        assert table.data.dtype == np.float64
+        assert (table.build_method == "DuffyRadial") == read_only
 
 
 def test_volume_potential_source_3d_gradients_use_identity_tables(

@@ -305,10 +305,10 @@ Helmholtz and Yukawa potentials have slots of their own, described after the lis
 
 {class}`~volumential.source.VolumePotentialSource` asks for the biharmonic's
 target derivatives by name, `"Biharmonic-Dx"` and so on, one table per level.
-Earlier releases stored them, built by Duffy quadrature, in a slot named by the
+Earlier versions stored them, built by Duffy quadrature, in a slot named by the
 kernel's `repr`. A writable cache builds the new tables beside those records,
-which are then unused. A read-only cache that holds only the older record is
-served it, with a `RuntimeWarning`.
+which are then unused. A read-only cache in which only the older record fits
+the request serves that one, with a `RuntimeWarning`.
 
 For a table assembled from windowed channels
 ({ref}`requests-auto-builds-by-windowed-rke`) the record is in the slot of
