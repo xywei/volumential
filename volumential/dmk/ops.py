@@ -62,6 +62,7 @@ from volumential._runtime.device import (
     resolve_transform_kind,
 )
 from volumential._runtime.schedule import parallel_1d, parallel_2d
+from volumential.dmk.fast_ops import transpose_3d_batch
 from volumential._runtime.tensor_ops import (
     _device_3d_box_wg_limits,
     _launch_with_wg_fallback,
@@ -175,11 +176,13 @@ def pw_colleague_translate_2d_kernel(
                 for k1 in out_pw.dom[bt, co, k0]:
                     val = reduce_sum(
                         symbol[co, ci, k0, k1]
-                        * shift0[pair_sid0[bt, p], k0]
-                        * shift1[pair_sid1[bt, p], k1]
-                        * src_pw[pair_sbox[bt, p], ci, k0, k1]
+                        * reduce_sum(
+                            shift0[pair_sid0[bt, p], k0]
+                            * shift1[pair_sid1[bt, p], k1]
+                            * src_pw[pair_sbox[bt, p], ci, k0, k1]
+                            for p in pair_sbox.dom[bt]
+                        )
                         for ci in symbol.dom[co]
-                        for p in pair_sbox.dom[bt]
                     )
                     if accumulate:
                         out_pw[bt, co, k0, k1] += val
@@ -210,12 +213,14 @@ def pw_colleague_translate_3d_kernel(
                     for k2 in out_pw.dom[bt, co, k0, k1]:
                         val = reduce_sum(
                             symbol[co, ci, k0, k1, k2]
-                            * shift0[pair_sid0[bt, p], k0]
-                            * shift1[pair_sid1[bt, p], k1]
-                            * shift2[pair_sid2[bt, p], k2]
-                            * src_pw[pair_sbox[bt, p], ci, k0, k1, k2]
+                            * reduce_sum(
+                                shift0[pair_sid0[bt, p], k0]
+                                * shift1[pair_sid1[bt, p], k1]
+                                * shift2[pair_sid2[bt, p], k2]
+                                * src_pw[pair_sbox[bt, p], ci, k0, k1, k2]
+                                for p in pair_sbox.dom[bt]
+                            )
                             for ci in symbol.dom[co]
-                            for p in pair_sbox.dom[bt]
                         )
                         if accumulate:
                             out_pw[bt, co, k0, k1, k2] += val
@@ -305,31 +310,22 @@ def pw_axis_shift_symbol_kernel(
         for co in pw_out.dom[b]:
             for o in pw_out.dom[b, co]:
                 for k_ax in pw_out.dom[b, co, o]:
-                    val = (
-                        reduce_sum(
-                            symbol[co, ci, o, k_ax] * pw_in[b, ci, o, k_ax]
-                            for ci in symbol.dom[co]
+                    val = reduce_sum(
+                        symbol[co, ci, o, k_ax]
+                        * (
+                            pw_in[b, ci, o, k_ax]
+                            + where(
+                                has_minus[b] != 0,
+                                shift_minus[k_ax] * pw_in[nbr_minus[b], ci, o, k_ax],
+                                np.float32(0.0),
+                            )
+                            + where(
+                                has_plus[b] != 0,
+                                shift_plus[k_ax] * pw_in[nbr_plus[b], ci, o, k_ax],
+                                np.float32(0.0),
+                            )
                         )
-                        + where(
-                            has_minus[b] != 0,
-                            shift_minus[k_ax]
-                            * reduce_sum(
-                                symbol[co, ci, o, k_ax]
-                                * pw_in[nbr_minus[b], ci, o, k_ax]
-                                for ci in symbol.dom[co]
-                            ),
-                            np.float32(0.0),
-                        )
-                        + where(
-                            has_plus[b] != 0,
-                            shift_plus[k_ax]
-                            * reduce_sum(
-                                symbol[co, ci, o, k_ax]
-                                * pw_in[nbr_plus[b], ci, o, k_ax]
-                                for ci in symbol.dom[co]
-                            ),
-                            np.float32(0.0),
-                        )
+                        for ci in symbol.dom[co]
                     )
                     if accumulate:
                         pw_out[b, co, o, k_ax] += val
@@ -964,9 +960,8 @@ def pw_colleague_translate_schedule(
             return _gpu_3d_group_schedule(k, k.bt, k.k0, k.k1, k.k2, wg, out_wg)
         return (
             Schedule(k, target="opencl")
-            .on_groups(k.bt, axis=2)
-            .on_groups(k.k0, axis=1)
-            .on_groups(k.k1, axis=0)
+            .on_groups(k.bt, axis=1)
+            .on_groups(k.k0, axis=0)
         )
     raise ValueError(f"pw_colleague_translate supports dim=2 or 3, got {dim}")
 
@@ -1077,6 +1072,12 @@ def box_dmk_sog_reduce_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_sog_reduce_kernel``."""
     k = box_dmk_sog_reduce_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .expand_reduction(k.x_out, over=k.i)
+            .on_groups(k.bt)
+        )
     return parallel_2d(
         k, k.bt, k.i, transform_kind, wg_size, outer_wg_size, extra_group_loop=k.o, allow_auto=False
     )
@@ -1088,6 +1089,12 @@ def box_dmk_sog_self_reduce_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_sog_self_reduce_kernel``."""
     k = box_dmk_sog_self_reduce_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .expand_reduction(k.x_out, over=k.i)
+            .on_groups(k.bt)
+        )
     return parallel_2d(
         k, k.bt, k.i, transform_kind, wg_size, outer_wg_size, extra_group_loop=k.o, allow_auto=False
     )
@@ -1108,6 +1115,12 @@ def box_dmk_csr_sog_reduce_schedule(
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_csr_sog_reduce_kernel``."""
     k = box_dmk_csr_sog_reduce_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .expand_reduction(k.x_out, over=k.ni)
+            .on_groups(k.bt)
+        )
     return parallel_2d(k, k.bt, k.ni, transform_kind, wg_size, outer_wg_size, allow_auto=False)
 
 
@@ -1453,12 +1466,26 @@ def _run_chunked_sog_sweeps(
         else None
     )
 
-    def _transpose_dev(arr: cla.Array) -> cla.Array:
-        return cla.to_device(queue, np.ascontiguousarray(arr.get(queue=queue).transpose(0, 2, 1)))
+    def _get_or_transpose_dev(arr: cla.Array) -> tuple[cla.Array, cl.Event | None]:
+        cached_t = getattr(arr, "_vol_cached_t3d_dev", None)
+        if (
+            isinstance(cached_t, cla.Array)
+            and cached_t.flags.c_contiguous
+            and cached_t.shape == (arr.shape[0], arr.shape[2], arr.shape[1])
+            and np.dtype(cached_t.dtype) == np.dtype(arr.dtype)
+            and cached_t.context == queue.context
+        ):
+            return cached_t, None
+        return transpose_3d_batch(
+            queue, arr, transform=transform_kind, wait_for=events, allocator=allocator
+        )
 
-    a0_t_arr = _transpose_dev(a0_arr)
-    am_t_arr = _transpose_dev(am_arr) if am_arr is not None else None
-    ap_t_arr = _transpose_dev(ap_arr) if ap_arr is not None else None
+    a0_t_arr, ev_t0 = _get_or_transpose_dev(a0_arr)
+    am_t_arr, ev_tm = _get_or_transpose_dev(am_arr) if am_arr is not None else (None, None)
+    ap_t_arr, ev_tp = _get_or_transpose_dev(ap_arr) if ap_arr is not None else (None, None)
+    tr_evts = [ev for ev in (ev_t0, ev_tm, ev_tp) if ev is not None]
+    if tr_evts:
+        events = [*events, *tr_evts]
     sweep_sched = box_dmk_sog_sweep_schedule if is_dir else box_dmk_sog_self_sweep_schedule
     reduce_sched = box_dmk_sog_reduce_schedule if is_dir else box_dmk_sog_self_reduce_schedule
 
@@ -1957,22 +1984,35 @@ def box_dmk_sog_self(
                     chosen_wg0 = cand_wg0
                     break
         if chosen_wg0 is not None:
-            a0_t_flat = cla.empty(queue, (n_m_val, q * q), dtype=val_dtype, allocator=allocator)
-            tr_evt = _launch_2d(
-                permute_leaf_local_schedule, queue, "gpu", wg_size, q * q, n_m_val,
-                wait_for=events, checking_once=("local_perm",),
-                src=a0_arr.reshape(n_m_val, q * q),
-                local_perm=_get_sog_transpose_perm_dev(queue, q),
-                out=a0_t_flat,
-            )
+            cached_t = getattr(a0_arr, "_vol_cached_t3d_dev", None)
+            if (
+                isinstance(cached_t, cla.Array)
+                and cached_t.flags.c_contiguous
+                and cached_t.shape == (n_m_val, q, q)
+                and np.dtype(cached_t.dtype) == val_dtype
+                and cached_t.context == queue.context
+            ):
+                a0_t_3d = cached_t
+                tr_wait = events or None
+            else:
+                a0_t_flat = cla.empty(queue, (n_m_val, q * q), dtype=val_dtype, allocator=allocator)
+                tr_evt = _launch_2d(
+                    permute_leaf_local_schedule, queue, "gpu", wg_size, q * q, n_m_val,
+                    wait_for=events, checking_once=("local_perm",),
+                    src=a0_arr.reshape(n_m_val, q * q),
+                    local_perm=_get_sog_transpose_perm_dev(queue, q),
+                    out=a0_t_flat,
+                )
+                a0_t_3d = a0_t_flat.reshape(n_m_val, q, q)
+                tr_wait = [tr_evt]
             sched_gpu = box_dmk_sog_self_fused_schedule(
                 3, q, accumulate=bool(accumulate), transform_kind="gpu",
                 transposed_a0=True, wg0=chosen_wg0,
             )
             try:
                 evt = sched_gpu.launch(
-                    queue, wait_for=[tr_evt], auto_events=True,
-                    x_in=f_arr, a0=a0_t_flat.reshape(n_m_val, q, q), c_weights=cw_arr, x_out=out_arr,
+                    queue, wait_for=tr_wait, auto_events=True,
+                    x_in=f_arr, a0=a0_t_3d, c_weights=cw_arr, x_out=out_arr,
                 )
                 attach_event(out_arr, evt)
                 return out_arr, evt
