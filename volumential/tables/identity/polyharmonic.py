@@ -50,6 +50,25 @@ total degrees up to 2.  The same polynomial is what a change of length adds:
 one box size is not a multiple of another's
 (:meth:`DistancePowerLogChannel.log_term`).
 
+**Target gradients.**  A channel with ``target_derivative=k`` gives the
+derivative of its potential in the target's coordinate ``k``, from the same
+moments.  In 3D it is that of the ``1/r`` channel with the face and volume
+moments of ``r`` in place of those of ``1/r`` (see
+:mod:`volumential.tables.identity.gradients`); ``d_k r`` is homogeneous of
+degree 0.  In 2D the volume moments follow by the same integration by parts
+as for ``log r``, and the edge moments have closed-form derivatives.  With
+``h`` the line's coordinate minus the target's, ``d_eta`` along the line and
+``d_xi`` across it,
+
+.. math::
+
+    \partial_\eta \int P_b\, r^2 \log r = -(2 N_b + p_b), \qquad
+    \partial_\xi \int P_b\, r^2 \log r
+        = -2 h\, (g_b + \delta_{b, 0}).
+
+The 2D derivative kernel is ``(xi - u)_k (2 log r + 1)``, of degree 1 up to a
+log term: a change of length ``lam`` adds ``log(lam)`` times ``d_k r^2``.
+
 **The next rungs** (not built in this release) reuse these steps: in 3D the
 edge moments of ``r^s`` follow from those of ``r^(s - 2)`` by the same banded
 combination, the face recurrence gains the source ``s h^2 R^(s - 2)`` and
@@ -70,17 +89,20 @@ from dataclasses import dataclass
 import numpy as np
 
 from volumential.tables.identity.channels import (
+    InverseDistanceChannel,
     _banded_mul_shift,
-    _euler_volume_moments,
     _face_recurrence,
     _segment_moments,
     _semianalytic_face_moments,
+    _volume_moments,
 )
 from volumential.tables.identity.log_channel import (
     _KERNEL_PLAIN_MAX,
     _KERNEL_PLAIN_MIN,
+    LogDistanceChannel,
     _log_segment_moments,
     _planar_euler_volume,
+    _planar_gradient,
     _square_levels,
 )
 from volumential.tables.identity.region import PlanarFace
@@ -111,6 +133,12 @@ def _require_scale(scale: object) -> None:
         raise ValueError(f"scale must be finite and nonzero, got {scale!r}")
 
 
+def _require_axis(axis: object, dim: int) -> None:
+    if axis is not None and (isinstance(axis, bool) or axis not in range(dim)):
+        raise ValueError(
+            f"target_derivative must be None or an axis below {dim}, got {axis!r}")
+
+
 # {{{ 3D: the channel r
 
 
@@ -121,18 +149,24 @@ class DistancePowerChannel:
     :attr power: the exponent; only 1 (the kernel ``r``) in this release.
     :attr scale: the normalization; ``-1 / (8 pi)``, that of
         ``BiharmonicKernel(3)``, by default.
+    :attr target_derivative: ``None`` for the potential; ``0``, ``1`` or
+        ``2`` for its derivative with respect to that target coordinate (the
+        kernels ``Biharmonic-Dx``, ``Biharmonic-Dy`` and ``Biharmonic-Dz``).
 
-    Implements
+    The segment and face moments of a derivative channel are the potential's;
+    only :meth:`volume_moments` differs.  Implements
     :class:`~volumential.tables.identity.channels.HomogeneousChannel`.
     """
 
     power: int = 1
     scale: float = _BIHARMONIC_SCALE_3D
+    target_derivative: int | None = None
 
     def __post_init__(self) -> None:
         """Reject a rung other than the first and a degenerate scale."""
         _require_rung(self.power, 1, "DistancePowerChannel")
         _require_scale(self.scale)
+        _require_axis(self.target_derivative, 3)
 
     @property
     def dim(self) -> int:
@@ -141,23 +175,47 @@ class DistancePowerChannel:
 
     @property
     def degree(self) -> int:
-        """Degree of homogeneity, the exponent (1)."""
-        return int(self.power)
+        """Degree of homogeneity, the exponent (1) or one less for a derivative."""
+        return int(self.power) - (self.target_derivative is not None)
 
     @property
     def center_potential(self) -> float:
         """``scale * int_{[-1,1]^3} |u| du``.
 
         Eight times the mean distance of the unit cube's points from a
-        vertex, ``sqrt(3) / 4 + ln(2 + sqrt 3) / 2 - pi / 24``.
+        vertex, ``sqrt(3) / 4 + ln(2 + sqrt 3) / 2 - pi / 24``.  A gradient
+        vanishes there by symmetry.
         """
+        if self.target_derivative is not None:
+            return 0.0
         mean = (0.25 * math.sqrt(3.0) + 0.5 * math.log(2.0 + math.sqrt(3.0))
                 - math.pi / 24.0)
         return self.scale * 8.0 * mean
 
     def kernel(self, r2: np.ndarray) -> np.ndarray:
-        """``r`` at squared distances *r2*."""
+        """``r`` at squared distances *r2*.
+
+        Also for a derivative channel, whose moments are those of ``r``; its
+        own kernel is :meth:`gradient_kernel`.
+        """
         return np.sqrt(np.asarray(r2, dtype=np.float64))
+
+    def gradient_kernel(self, r2: np.ndarray, offset: np.ndarray) -> np.ndarray:
+        """``d/d xi_k |u - xi| = -(u_k - xi_k) / r``.
+
+        :arg r2: squared distances ``|u - xi|^2``, positive.
+        :arg offset: ``u_k - xi_k``, source minus target along the derivative
+            axis ``k``, broadcastable against *r2*.
+        """
+        return -offset / np.sqrt(r2)
+
+    @property
+    def offset_channel(self) -> InverseDistanceChannel | None:
+        """The channel ``1/r`` for a derivative: ``d_k r = -(u_k - xi_k) / r``.
+
+        See :func:`volumential.tables.identity.gradients.offset_face_moments`.
+        """
+        return None if self.target_derivative is None else InverseDistanceChannel()
 
     def segment_moments(
         self,
@@ -225,6 +283,9 @@ class DistancePowerChannel:
     ) -> np.ndarray:
         """Volume moments by the Euler identity, coefficient ``4 + |alpha|``.
 
+        For a derivative channel, their derivative in the target's
+        coordinate, as for
+        :class:`~volumential.tables.identity.channels.InverseDistanceChannel`.
         Arguments as for the protocol's ``volume_moments`` (see
         :class:`~volumential.tables.identity.channels.HomogeneousChannel`),
         with the face moments of ``r``.
@@ -232,8 +293,10 @@ class DistancePowerChannel:
         :returns: ``J`` of shape ``(n^3, T)``, flat index
             ``a0 n^2 + a1 n + a2``.
         """
-        return _euler_volume_moments(xi, faces, face_values, n,
-                                     float(self.dim + self.degree))
+        # d + deg of the potential r^power, also for a derivative
+        return _volume_moments(xi, faces, face_values, n,
+                               float(self.dim + int(self.power)),
+                               self.target_derivative)
 
 
 # }}}
@@ -256,18 +319,23 @@ class DistancePowerLogChannel:
         release.
     :attr scale: the normalization; ``1 / (8 pi)``, that of
         ``BiharmonicKernel(2)``, by default.
+    :attr target_derivative: ``None`` for the potential; ``0`` or ``1`` for
+        its derivative with respect to that target coordinate (the kernels
+        ``Biharmonic-Dx`` and ``Biharmonic-Dy``).
 
-    Implements :class:`~volumential.tables.identity.log_channel.PlanarChannel`
-    for the potential only: it has no target-derivative channel.
+    Implements :class:`~volumential.tables.identity.log_channel.PlanarChannel`.
+    A derivative channel shares :meth:`segment_moments` with the potential.
     """
 
     power: int = 2
     scale: float = _BIHARMONIC_SCALE_2D
+    target_derivative: int | None = None
 
     def __post_init__(self) -> None:
         """Reject a rung other than the first and a degenerate scale."""
         _require_rung(self.power, 2, "DistancePowerLogChannel")
         _require_scale(self.scale)
+        _require_axis(self.target_derivative, 2)
 
     @property
     def dim(self) -> int:
@@ -276,31 +344,32 @@ class DistancePowerLogChannel:
 
     @property
     def degree(self) -> int:
-        """Degree of homogeneity up to the log term, the exponent (2)."""
-        return int(self.power)
+        """Degree up to the log term, 2 or one less for a derivative."""
+        return int(self.power) - (self.target_derivative is not None)
 
     @property
     def has_log_term(self) -> bool:
-        """``True``: a change of length adds ``log(lam)`` times ``r^2``."""
+        """``True``: a change of length adds ``log(lam)`` times :meth:`log_term`."""
         return True
-
-    @property
-    def target_derivative(self) -> int | None:
-        """``None``: the channel is the potential."""
-        return None
 
     @property
     def center_potential(self) -> float:
         """``scale * int_{[-1,1]^2} r^2 log r du``.
 
         ``int_{[-1,1]^2} r^2 log r du = (4/3) ln 2 + pi/3 - 20/9``, from the
-        polar form of the integral over the square.
+        polar form of the integral over the square.  A gradient vanishes there
+        by symmetry.
         """
+        if self.target_derivative is not None:
+            return 0.0
         return self.scale * (4.0 / 3.0 * math.log(2.0) + math.pi / 3.0
                              - 20.0 / 9.0)
 
     def kernel(self, d0: np.ndarray, d1: np.ndarray) -> np.ndarray:
-        """``r^2 log r`` at offsets ``d = u - xi``.
+        """``r^2 log r``, or its derivative in ``xi_k``, at offsets ``d = u - xi``.
+
+        The derivative is ``-d_k (2 log r + 1)``, and 0 at the origin.  For
+        the potential:
 
         Finite wherever the result is representable: an offset whose larger
         component ``m`` lies outside ``[1e-150, 1e150]`` is evaluated from the
@@ -311,6 +380,11 @@ class DistancePowerLogChannel:
         """
         d0 = np.asarray(d0, dtype=np.float64)
         d1 = np.asarray(d1, dtype=np.float64)
+        if self.target_derivative is not None:
+            with np.errstate(divide="ignore"):
+                log_r = LogDistanceChannel().kernel(d0, d1)
+            log_r = np.where(np.isneginf(log_r), 0.0, log_r)  # the origin
+            return -(d0 if self.target_derivative == 0 else d1) * (2.0 * log_r + 1.0)
         big = np.maximum(np.abs(d0), np.abs(d1))
         rescale = np.isfinite(big) & (
             (big > _KERNEL_PLAIN_MAX) | ((big < _KERNEL_PLAIN_MIN) & (big > 0.0)))
@@ -348,12 +422,31 @@ class DistancePowerLogChannel:
     def segment_gradient_moments(
         self, height: np.ndarray, axial: np.ndarray, n: int, along: bool
     ) -> np.ndarray:
-        """Not built: the biharmonic derivative channels are not in this release.
+        """Target derivatives of :meth:`segment_moments`, in closed form.
 
-        :raises NotImplementedError: always.
+        See the module.  No edge moment is differentiated numerically.
+
+        :arg height: the line's coordinate minus each target's, across it.
+        :arg axial: each target's coordinate along the line.
+        :arg along: differentiate in the target's coordinate along the line
+            or across it.
+        :returns: an array of shape ``(n, N)``, finite for every finite
+            target.
         """
-        raise NotImplementedError(
-            "target derivatives of the r^2 log r channel are not built")
+        h = np.asarray(height, dtype=np.float64).ravel()
+        eta = np.asarray(axial, dtype=np.float64).ravel()
+        if n == 0 or h.size == 0:
+            return np.empty((n, h.size))
+        if not along:
+            g = _log_segment_moments(h, eta, n)
+            g[0] += 1.0
+            return -2.0 * h * g
+        out = -2.0 * _banded_mul_shift(_log_segment_moments(h, eta, n + 1), eta, n)
+        # int P_k (v - eta): -2 eta at k = 0, 2/3 at k = 1
+        out[0] += 2.0 * eta
+        if n > 1:
+            out[1] -= 2.0 / 3.0
+        return out
 
     def volume_moments(
         self,
@@ -363,6 +456,8 @@ class DistancePowerLogChannel:
         n: int,
     ) -> np.ndarray:
         """Volume moments by the 2D Euler identity, coefficient ``4 + |alpha|``.
+
+        For a derivative channel, their derivative in the target's coordinate.
 
         :arg xi: targets of shape ``(T, 2)`` in the reference frame.
         :arg faces: the four edges of the square, as
@@ -377,16 +472,21 @@ class DistancePowerLogChannel:
         levels = _square_levels(n)
         source = {total: poly[levels[total]["idx"]]
                   for total in range(min(3, len(levels)))}
-        big_l, _, _ = _planar_euler_volume(x, faces, edge_values, n,
-                                           float(self.dim + self.degree), source)
-        return big_l
+        # d + deg of the potential, also for a derivative
+        big_l, s, raw = _planar_euler_volume(
+            x, faces, edge_values, n, float(self.dim + int(self.power)), source)
+        if self.target_derivative is None:
+            return big_l
+        return _planar_gradient(s, raw, self.target_derivative, n)
 
     def log_term(self, xi: np.ndarray, change_of_basis: np.ndarray) -> np.ndarray:
         """``int_B l_i0(u0) l_i1(u1) |u - xi|^2 du`` for the cardinal modes.
 
         ``(lam r)^2 log(lam r) = lam^2 (r^2 log r + log(lam) r^2)``.  Taken
         from the Legendre form, exact at every order (Gauss quadrature at
-        the nodes is exact for it from ``q = 2`` only).
+        the nodes is exact for it from ``q = 2`` only).  For a derivative
+        channel, its derivative in ``xi_k``, ``int_B l_i0 l_i1 2 (xi_k - u_k)
+        du``.
 
         :arg xi: targets of shape ``(T, 2)`` in the reference frame.
         :arg change_of_basis: ``c`` with ``l_j = sum_k c[j, k] P_k``.
@@ -397,6 +497,15 @@ class DistancePowerLogChannel:
         q = c.shape[0]
         top = min(q, 3)
         mean = 2.0 * c[:, 0]  # int l_j
+        axis = self.target_derivative
+        if axis is not None:
+            # int P_0 2 (x - u) du = 4 x, int P_1 2 (x - u) du = -4/3
+            line = 4.0 * np.multiply.outer(c[:, 0], x[:, axis])
+            if q > 1:
+                line -= 4.0 / 3.0 * c[:, 1:2]
+            if axis == 0:
+                return line[:, None, :] * mean[None, :, None]
+            return mean[:, None, None] * line[None, :, :]
         per_axis = []
         for k in range(2):
             m2 = _segment_distance2_moments(x[:, k], top)  # (top, T)

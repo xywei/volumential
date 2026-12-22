@@ -5,7 +5,7 @@ the kernel over the source box, evaluated at one target point of one List 1
 case. {mod}`volumential.tables.table` computes every stored entry by its own
 Duffy quadrature. This page describes the second builder,
 {mod}`volumential.tables.identity`. It builds the 3D and 2D Laplace tables
-with their target-gradient tables, and the 3D and 2D biharmonic tables, from
+and biharmonic tables with their target-gradient tables, from
 exact recurrences: a dimension-reducing identity turns the volume integrals into
 face integrals, and those into edge integrals, which have a closed form.
 Targets far from the box go to Gauss quadrature instead. Both builders fill
@@ -448,6 +448,46 @@ order 16, so the cap binds at every order, and the 2D routes are those of
 the 2D Laplace table. The Laplace setups are unchanged, and the Laplace
 tables are bitwise the same as before.
 
+**The target gradients** are built from the same moments. In 3D,
+$\partial_{\xi_k} r = -(u_k - \xi_k)/r$ is homogeneous of degree 0, and
+
+- V rows take the integration by parts of
+  [the Laplace gradients](#target-gradients-in-three-dimensions) with the
+  face and volume moments of $r$ in place of those of $1/r$;
+- slab rows multiply instead of differentiating. The derivative kernel is the
+  $1/r$ kernel times the offset $-(u_k - \xi_k)$, and the $1/r$ face moments
+  are what the slices of the Laplace table use. Where $k$ is the Gauss axis
+  the offset is a number in each slice. Otherwise
+  $u P_b = \bigl((b+1) P_{b+1} + b P_{b-1}\bigr)/(2b+1)$ gives the product's
+  moments from the slice's, computed to one degree more. The end faces are not
+  needed. The planner counts the extra degree
+  (`RouteSetup.slab_order`);
+- T rows take Gauss quadrature of the derivative kernel.
+
+The slab rows were first differentiated as the Laplace gradient's are, and
+lost up to $6.8\times10^{-12}$ of the table scale at order 13 and
+$1.6\times10^{-11}$ at order 16. Multiplying, they are within
+$1.1\times10^{-13}$ at every order to 16. The identity rows are now the least accurate,
+$1.5\times10^{-12}$ at order 16, so these tables need no order limit below
+the configuration's 16. They use the same quarter of the potential's
+threshold as the Laplace gradients.
+
+In 2D the volume moments follow by the same integration by parts, and the
+edge moments have derivatives in closed form,
+
+$$
+\partial_\eta \int P_b\, r^2 \log r = -(2 N_b + p_b), \qquad
+\partial_\xi \int P_b\, r^2 \log r = -2h\, (g_b + \delta_{b,0}),
+$$
+
+along the edge and across it. No edge moment is differentiated numerically,
+and the rows keep the potential's accuracy
+($2.6\times10^{-14}$ at order 16). The change of length adds the derivative of
+the polynomial above:
+$s^3 \bigl[T + \tfrac{1}{8\pi} \log s \int l_i(y)\, 2 (x - y)_k\,
+dy\bigr]$. In 3D the factor is $s^3$ alone. Volumential still takes one table
+per level for them.
+
 **The next rungs** are not built. They reuse these steps: in 3D the edge
 moments of $r^s$ follow from those of $r^{s-2}$ by the same banded
 combination, the face recurrence gains the source $s\, h^2 R^{(s-2)}$, and the
@@ -515,7 +555,8 @@ The code separates the three things a table depends on:
   $d + \deg G + |\alpha|$.
 - {mod}`volumential.tables.identity.gradients`: the pieces only a 3D
   gradient needs (the cardinal differentiation, the end faces' rule, the
-  derivative kernel, the threshold divisor).
+  offset multiplication of the biharmonic's slab rows, the derivative kernel,
+  the threshold divisor).
 - {mod}`volumential.tables.identity.log_channel`: the 2D kernel through the
   {class}`~volumential.tables.identity.log_channel.PlanarChannel` protocol
   (its edge moments and their derivatives, and its volume moments).
@@ -525,7 +566,8 @@ The code separates the three things a table depends on:
   {class}`~volumential.tables.identity.polyharmonic.DistancePowerChannel`
   ($r$, a 3D channel) and
   {class}`~volumential.tables.identity.polyharmonic.DistancePowerLogChannel`
-  ($r^2 \log r$, a 2D channel, potential only). A 2D channel with a log term
+  ($r^2 \log r$, a 2D channel), each with `target_derivative` for its
+  gradient. A 2D channel with a log term
   supplies what a change of length adds to its kernel
   ({meth}`~volumential.tables.identity.log_channel.PlanarChannel.log_term`):
   the mode integrals for $\log r$, the moments of $|u - \xi|^2$ for
@@ -543,12 +585,12 @@ The region's `dim` selects the 2D or 3D path.
 This release builds, on uncut boxes, the 3D Laplace potential table and
 its target-gradient tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`, up to
 order 14), the 2D Laplace potential and target-gradient tables (`Laplace`,
-`Laplace-Dx`, `Laplace-Dy`), and the 3D and 2D biharmonic potential tables
-(`Biharmonic`), and nothing else. The interface is shaped for these
+`Laplace-Dx`, `Laplace-Dy`), and the 3D and 2D biharmonic potential and
+target-gradient tables (`Biharmonic`, `Biharmonic-Dx` and so on), and nothing
+else. The interface is shaped for these
 extensions:
 
-- second derivatives, the biharmonic's target derivatives and the higher
-  polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, from which
+- second derivatives and the higher polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, from which
   other kernels' tables are assembled;
 - other source regions: a box clipped by a plane, for cut cells.
 
@@ -598,6 +640,15 @@ with stored references at orders 3 to 16, generated in extended precision by
 `test/reference_data/generate_identity_biharmonic3d_references.py` and
 `generate_identity_biharmonic2d_references.py`. Measurements are in
 {doc}`../benchmarks/identity-biharmonic`.
+
+`test/test_identity_tables_biharmonic_gradients.py` covers the biharmonic
+gradients in both dimensions: the edge derivatives against adaptive
+quadrature, the offset multiplication against Gauss quadrature, the routes
+against each other, and the rows against stored references at orders 3 to 16
+(`test/reference_data/generate_identity_biharmonic_gradient_references.py`).
+A second check at orders up to 5 integrates by parts with face integrals of
+its own. Whole tables are compared with Duffy-built ones at orders 1 and 2 and
+read back entry by entry.
 
 `test/test_identity_tables_gradient3d.py` covers the 3D gradient tables. It
 checks the cardinal differentiation matrix, the three routes against each

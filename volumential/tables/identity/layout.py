@@ -13,11 +13,10 @@ The public entry points of :mod:`volumential.tables.identity`:
   :class:`~volumential.tables.cache.NearFieldInteractionTableManager` through
   the external-assembly route, so that a later solve loads it from the cache.
 
-The kernels are the Laplace potential and its target gradient in 2D and 3D
-and the biharmonic potential in 2D and 3D
-(:data:`SUPPORTED_IDENTITY_KERNELS`); the 3D gradient up to the order
-:data:`IDENTITY_ORDER_LIMITS` gives, every other kernel up to the
-configuration's ``max_q_order``.
+The kernels are the Laplace and biharmonic potentials and their target
+gradients in 2D and 3D (:data:`SUPPORTED_IDENTITY_KERNELS`); a pair in
+:data:`IDENTITY_ORDER_LIMITS` up to the order given there, every other one up
+to the configuration's ``max_q_order``.
 """
 
 from __future__ import annotations
@@ -91,6 +90,11 @@ SUPPORTED_IDENTITY_KERNELS = (
     (3, "Laplace-Dx"),
     (3, "Laplace-Dy"),
     (3, "Laplace-Dz"),
+    (3, "Biharmonic-Dx"),
+    (3, "Biharmonic-Dy"),
+    (3, "Biharmonic-Dz"),
+    (2, "Biharmonic-Dx"),
+    (2, "Biharmonic-Dy"),
 )
 
 #: The pairs the table manager's automatic builder (``builder="auto"``) takes
@@ -113,22 +117,20 @@ _ORDER_LIMITS: dict[tuple[int, str], int] = {
 IDENTITY_ORDER_LIMITS: Mapping[tuple[int, str], int] = MappingProxyType(
     _ORDER_LIMITS)
 
-#: The table's ``kernel_type`` (its scaling class) per supported pair, as the
-#: table manager's ``get_kernel_function_type`` gives it.
-_KERNEL_SCALE_TYPES: dict[tuple[int, str], str | None] = {
+#: The table's ``kernel_type`` (its scaling class) for the supported pairs that
+#: have one, as the table manager's ``get_kernel_function_type`` gives it.
+_KERNEL_SCALE_TYPES: dict[tuple[int, str], str] = {
     (3, "Laplace"): "inv_power",
     (2, "Laplace"): "log",
-    (2, "Laplace-Dx"): None,
-    (2, "Laplace-Dy"): None,
-    (3, "Biharmonic"): None,
-    (2, "Biharmonic"): None,
-    (3, "Laplace-Dx"): None,
-    (3, "Laplace-Dy"): None,
-    (3, "Laplace-Dz"): None,
 }
 
-_TARGET_DERIVATIVE_AXES = {"Laplace": None, "Laplace-Dx": 0, "Laplace-Dy": 1,
-                           "Laplace-Dz": 2}
+_TARGET_DERIVATIVE_AXES = {"": None, "Dx": 0, "Dy": 1, "Dz": 2}
+
+
+def _family_and_axis(kernel_type: str) -> tuple[str, int | None]:
+    """``"Laplace-Dy"`` as ``("Laplace", 1)``; axis *None* for a potential."""
+    family, _, suffix = kernel_type.partition("-")
+    return family, _TARGET_DERIVATIVE_AXES[suffix]
 
 
 @dataclass(frozen=True)
@@ -307,11 +309,13 @@ def _require_extent(name: str, value: Any) -> float:
 
 def _channel_for(dim: int, kernel_type: str) -> Any:
     """The channel that computes the table of ``(dim, kernel_type)``."""
-    if kernel_type == "Biharmonic":
+    family, axis = _family_and_axis(kernel_type)
+    if family == "Biharmonic":
         if dim == 3:
-            return DistancePowerChannel(power=1, scale=_BIHARMONIC_SCALE_3D)
-        return DistancePowerLogChannel(power=2, scale=_BIHARMONIC_SCALE_2D)
-    axis = _TARGET_DERIVATIVE_AXES[kernel_type]
+            return DistancePowerChannel(power=1, scale=_BIHARMONIC_SCALE_3D,
+                                        target_derivative=axis)
+        return DistancePowerLogChannel(power=2, scale=_BIHARMONIC_SCALE_2D,
+                                       target_derivative=axis)
     if dim == 3:
         return InverseDistanceChannel(target_derivative=axis)
     return LogDistanceChannel(target_derivative=axis)
@@ -321,12 +325,9 @@ def _sumpy_kernel_for(dim: int, kernel_type: str) -> Any:
     """The sumpy kernel the table manager attaches to ``(dim, kernel_type)``."""
     from sumpy.kernel import AxisTargetDerivative, BiharmonicKernel, LaplaceKernel
 
-    if kernel_type == "Biharmonic":
-        return BiharmonicKernel(dim)
-    axis = _TARGET_DERIVATIVE_AXES[kernel_type]
-    if axis is None:
-        return LaplaceKernel(dim)
-    return AxisTargetDerivative(axis, LaplaceKernel(dim))
+    family, axis = _family_and_axis(kernel_type)
+    base = BiharmonicKernel(dim) if family == "Biharmonic" else LaplaceKernel(dim)
+    return base if axis is None else AxisTargetDerivative(axis, base)
 
 
 def _route_setup(
@@ -368,10 +369,11 @@ def _to_physical(
     channel with a log term also gains ``scale * log(w)`` times its
     :meth:`~volumential.tables.identity.log_channel.PlanarChannel.log_term`:
     the mode integrals over the reference square for ``log r``, the same for
-    every target, or the moments of ``|u - xi|^2`` for ``r^2 log r``, which
-    depend on the target.  *modes* indexes the mode of each value (``None``
-    for whole rows, ``values`` of shape ``(T, q^2)``); *xi* are the targets
-    of the rows in the reference frame and *rows* the row of each value.
+    every target, or the moments of ``|u - xi|^2`` for ``r^2 log r`` and of
+    its derivative for a derivative of that, which depend on the target.
+    *modes* indexes the mode of each value (``None`` for whole rows,
+    ``values`` of shape ``(T, q^2)``); *xi* are the targets of the rows in the
+    reference frame and *rows* the row of each value.
     """
     w = region.length_scale
     if getattr(channel, "has_log_term", False):
@@ -412,7 +414,9 @@ def identity_cardinal_rows(
     for ``"Laplace-Dx"``, ``"Laplace-Dy"`` and ``"Laplace-Dz"`` (3D only),
     up to the order :func:`max_identity_order` gives.  For ``"Biharmonic"`` it is
     ``-r / (8 pi)`` in 3D and ``r^2 log r / (8 pi)`` in 2D, as
-    :class:`sumpy.kernel.BiharmonicKernel` has it.
+    :class:`sumpy.kernel.BiharmonicKernel` has it, and for
+    ``"Biharmonic-Dx"``, ``"Biharmonic-Dy"`` and ``"Biharmonic-Dz"`` (3D only)
+    the derivative of that in the target's coordinate.
 
     :arg targets: target points of shape ``(T, d)``, ``d`` 2 or 3, in the same
         frame, anywhere: inside the box, outside it, or on its faces, edges
@@ -587,11 +591,11 @@ def build_identity_table(
     ``mode_normalizers`` a Duffy build computes, which the 2D Laplace level
     scaling uses.
 
-    The biharmonic tables have no single-table level law in Volumential's
-    List 1 path: a solve uses one table per source box level, so build (or
-    register) one per level it needs.
+    The biharmonic tables, gradients included, have no single-table level law
+    in Volumential's List 1 path: a solve uses one table per source box level,
+    so build (or register) one per level it needs.
 
-    A 3D gradient table (``"Laplace-Dx"``, ``-Dy``, ``-Dz``) is invariant only
+    A 3D gradient table (``-Dx``, ``-Dy``, ``-Dz``) is invariant only
     under the symmetries of the box that keep its axis, with a sign where
     they reverse it, so it stores about three times as many representatives
     as the potential's.  The stored entries are listed from the symmetry
@@ -603,9 +607,8 @@ def build_identity_table(
     (2.2 GiB at order 17), measured on a Haswell-class host.
 
     :arg dim: spatial dimension, 2 or 3.
-    :arg kernel_type: ``"Laplace"``, ``"Laplace-Dx"``, ``"Laplace-Dy"``,
-        ``"Laplace-Dz"`` or ``"Biharmonic"`` in 3D; ``"Laplace"``,
-        ``"Laplace-Dx"``, ``"Laplace-Dy"`` or ``"Biharmonic"`` in 2D
+    :arg kernel_type: ``"Laplace"`` or ``"Biharmonic"``, or either with
+        ``-Dx``, ``-Dy`` or, in 3D, ``-Dz`` appended
         (:data:`SUPPORTED_IDENTITY_KERNELS`).
     :arg q_order: nodes per axis, from 1 to :func:`max_identity_order`.
     :arg source_box_level: the table is for boxes of width
@@ -632,7 +635,7 @@ def build_identity_table(
     extent = _require_extent("root_extent", root_extent) * 0.5**level
     region = AxisAlignedBox(extent, dim=dim)
     channel = _channel_for(dim, kernel_type)
-    scale_type = _KERNEL_SCALE_TYPES[dim, kernel_type]
+    scale_type = _KERNEL_SCALE_TYPES.get((dim, kernel_type))
 
     table_kwargs: dict[str, Any] = {
         "quad_order": q,

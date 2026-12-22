@@ -7,14 +7,16 @@ composite table is that combination of the base tables' entries, evaluated at
 the composite kernel's own symmetry representatives.  Nothing is integrated.
 
 Recipes in this module, with ``d`` the target minus the source and ``T[Da]``
-the table of the Laplace target derivative along axis ``a``:
+the table of the target derivative along axis ``a``:
 
-* Laplace source derivative along axis ``a`` (2D and 3D): ``-T[Da]``;
-* Laplace directional source derivative along a constant vector ``n`` (2D and
-  3D): ``-sum_a n[a] T[Da]``, *n* used as given, not normalized;
+* Laplace or biharmonic source derivative along axis ``a`` (2D and 3D):
+  ``-T[Da]``;
+* Laplace or biharmonic directional source derivative along a constant vector
+  ``n`` (2D and 3D): ``-sum_a n[a] T[Da]``, *n* used as given, not
+  normalized;
 * Biot-Savart component ``(i, j)`` (3D): with ``(e_j x d)_i = s d[k]``, the
-  kernel is ``s d[k] / (4 pi r^3)`` and the table ``-s T[Dk]``; the diagonal
-  components are zero;
+  kernel is ``s d[k] / (4 pi r^3)`` and the table ``-s T[Dk]`` with ``T`` the
+  Laplace tables; the diagonal components are zero;
 * the constant kernel (1D, 2D and 3D): the integrals of the source modes.
 
 A base is named by its ``kernel_type`` in the table manager.  The base
@@ -63,7 +65,7 @@ RECIPE_REVISION = 1
 #: The base whose entries are the integrals of the source modes.
 MOMENT_BASE = "Constant"
 
-_TARGET_DERIVATIVES = ("Laplace-Dx", "Laplace-Dy", "Laplace-Dz")
+_TARGET_DERIVATIVE_SUFFIXES = ("Dx", "Dy", "Dz")
 
 #: Entries combined at a time where a base table has other representatives.
 _CHUNK_ENTRIES = 1 << 20
@@ -117,14 +119,20 @@ class KernelRecipe:
 # {{{ source directions
 
 
-def _directional_laplace(kernel: Any) -> bool:
-    from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel
+def _derivative_family(kernel: Any, wrapper: type) -> str | None:
+    """``"Laplace"`` or ``"Biharmonic"`` for *wrapper* around it, else *None*."""
+    from sumpy.kernel import BiharmonicKernel, LaplaceKernel
 
-    return (
-        type(kernel) is DirectionalSourceDerivative
-        and type(kernel.inner_kernel) is LaplaceKernel
-        and kernel.dim in (2, 3)
-    )
+    if type(kernel) is not wrapper or kernel.dim not in (2, 3):
+        return None
+    inner = type(kernel.inner_kernel)
+    return {LaplaceKernel: "Laplace", BiharmonicKernel: "Biharmonic"}.get(inner)
+
+
+def _directional_family(kernel: Any) -> str | None:
+    from sumpy.kernel import DirectionalSourceDerivative
+
+    return _derivative_family(kernel, DirectionalSourceDerivative)
 
 
 def source_direction_argument_names(kernel: Any) -> tuple[str, ...]:
@@ -133,7 +141,7 @@ def source_direction_argument_names(kernel: Any) -> tuple[str, ...]:
     The vector's name, then one name per component, the two spellings a
     Duffy build accepts.  Empty for a kernel whose recipe has no direction.
     """
-    if not _directional_laplace(kernel):
+    if _directional_family(kernel) is None:
         return ()
     name = str(kernel.dir_vec_name)
     return (name, *(f"{name}{axis}" for axis in range(kernel.dim)))
@@ -217,34 +225,35 @@ def source_direction_from_options(
 # {{{ recipes
 
 
-def _laplace_source_derivative(kernel: Any, direction: Any) -> KernelRecipe | None:
-    from sumpy.kernel import AxisSourceDerivative, LaplaceKernel
+def _target_derivative(family: str, axis: int) -> str:
+    return f"{family}-{_TARGET_DERIVATIVE_SUFFIXES[axis]}"
 
-    if direction is not None or not (
-        type(kernel) is AxisSourceDerivative
-        and type(kernel.inner_kernel) is LaplaceKernel
-        and kernel.dim in (2, 3)
-        and 0 <= kernel.axis < kernel.dim
-    ):
+
+def _source_derivative(kernel: Any, direction: Any) -> KernelRecipe | None:
+    from sumpy.kernel import AxisSourceDerivative
+
+    family = _derivative_family(kernel, AxisSourceDerivative)
+    if direction is not None or family is None or not 0 <= kernel.axis < kernel.dim:
         return None
     # d/dy_a G(x - y) = -(d_a G)(x - y)
     return KernelRecipe(
-        "laplace-source-derivative", int(kernel.dim),
-        (RecipeTerm(-1.0, _TARGET_DERIVATIVES[kernel.axis]),),
+        f"{family.lower()}-source-derivative", int(kernel.dim),
+        (RecipeTerm(-1.0, _target_derivative(family, kernel.axis)),),
     )
 
 
-def _laplace_directional_source_derivative(
+def _directional_source_derivative(
     kernel: Any, direction: Any
 ) -> KernelRecipe | None:
-    if direction is None or not _directional_laplace(kernel):
+    family = _directional_family(kernel)
+    if direction is None or family is None:
         return None
     vec = _as_direction(direction, kernel.dim)
     if vec is None or not any(vec) or not _table_symmetry_is_exact(vec):
         return None
     return KernelRecipe(
-        "laplace-directional-source-derivative", int(kernel.dim),
-        tuple(RecipeTerm(-n, _TARGET_DERIVATIVES[axis])
+        f"{family.lower()}-directional-source-derivative", int(kernel.dim),
+        tuple(RecipeTerm(-n, _target_derivative(family, axis))
               for axis, n in enumerate(vec) if n != 0.0),
         source_direction=vec,
     )
@@ -258,7 +267,7 @@ def _biot_savart_components() -> tuple[tuple[Any, tuple[RecipeTerm, ...]], ...]:
     for i, j in product(range(3), repeat=2):
         axis, sign = _cross_axis(i, j)
         # d_k (1 / r) = -d[k] / r^3
-        term = RecipeTerm(-float(sign), _TARGET_DERIVATIVES[axis])
+        term = RecipeTerm(-float(sign), _target_derivative("Laplace", axis))
         out.append((biot_savart(i, j), (term,) if sign else ()))
     return tuple(out)
 
@@ -284,8 +293,8 @@ def _constant(kernel: Any, direction: Any) -> KernelRecipe | None:
 
 
 _RECIPE_FINDERS: tuple[Callable[[Any, Any], KernelRecipe | None], ...] = (
-    _laplace_source_derivative,
-    _laplace_directional_source_derivative,
+    _source_derivative,
+    _directional_source_derivative,
     _biot_savart,
     _constant,
 )

@@ -24,7 +24,7 @@ Wrapper Types
    * - ``AxisSourceDerivative``
      - Cartesian derivative with respect to the source coordinate.
      - Axis index.
-     - Supported by near-field tables (for Laplace assembled from the target
+     - Supported by near-field tables (for Laplace and the biharmonic assembled from the target
        derivative's table, see :ref:`requests-auto-builds-by-recipe`; Duffy
        otherwise) and wranglers whose backend accepts source-derivative
        kernels.
@@ -56,6 +56,15 @@ Current Support Matrix
      - Regression tests cover orbit reconstruction, sign metadata, mixed
        full/reduced-table guards, and derivative payload reconstruction.
    * - Near-field table generation
+     - Biharmonic 2D/3D
+     - Supported for axis derivatives, one table per source box level.
+     - Supported for axis derivatives and fixed directional source derivatives,
+       one table per source box level.
+     - Not covered by a test.
+     - Regression and full-accuracy tests compare the target derivatives with
+       high-precision references and with Duffy tables, and the source
+       derivatives with those.
+   * - Near-field table generation
      - Helmholtz/Yukawa (windowed RKE & Duffy)
      - Supported via Duffy tables and regularized mixed 2D screened tables
        (:mod:`volumential.extensions.mixed_laplace`).
@@ -76,10 +85,10 @@ Current Support Matrix
      - Regression and full-accuracy tests cover scalar, target-derivative,
        source-derivative, and mixed-derivative paths.
    * - Table-manager named-kernel API
-     - Laplace and selected Yukawa aliases
+     - Laplace, biharmonic and selected Yukawa aliases
      - Supported for documented named derivative aliases.
-     - ``Laplace-SrcDx``, ``Laplace-SrcDy`` and ``Laplace-SrcDz``; pass other
-       source-derivative wrappers as ``sumpy_knl``.
+     - ``Laplace-SrcDx``, ``Laplace-SrcDy`` and ``Laplace-SrcDz``, and the same
+       for ``Biharmonic``; pass other source-derivative wrappers as ``sumpy_knl``.
      - Prefer explicit :mod:`sumpy.kernel` wrappers for mixed derivatives.
      - Table-manager tests cover parameter validation, cache-key behavior, and
        unsupported alias errors.

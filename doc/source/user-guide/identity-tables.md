@@ -5,7 +5,7 @@ of a dimension-reducing identity, with Gauss quadrature for targets far from
 the source box: the 3D Laplace table with its target-gradient tables
 `Laplace-Dx`, `Laplace-Dy` and `Laplace-Dz`, the 2D Laplace table with its
 target-gradient tables `Laplace-Dx` and `Laplace-Dy`, and the 3D and 2D
-biharmonic tables. It fills the same
+biharmonic tables with their target-gradient tables. It fills the same
 stored entries as the default Duffy build, to within Duffy's own quadrature
 error, without OpenCL. In 3D it is much faster, especially at high order; see
 {doc}`../benchmarks/identity-laplace3d`. In 2D it is about as fast as Duffy at
@@ -14,8 +14,8 @@ than Duffy at its default quadrature orders; see
 {doc}`../benchmarks/identity-laplace2d`. For the biharmonic see
 {doc}`../benchmarks/identity-biharmonic`, and for the 3D gradients
 {doc}`../benchmarks/identity-laplace3d-gradient`.
-{doc}`../design-notes/identity-tables` explains the method. Laplace source
-derivatives and Biot–Savart tables are assembled from these tables
+{doc}`../design-notes/identity-tables` explains the method. Laplace and
+biharmonic source derivatives and Biot–Savart tables are assembled from these tables
 ({ref}`requests-auto-builds-by-recipe`).
 
 The table manager's automatic builder (`builder="auto"`, the default of
@@ -27,7 +27,7 @@ the tables above, by this module when the request is one it builds:
 - an order up to
   {func}`~volumential.tables.identity.layout.max_identity_order`: the
   configuration's `max_q_order` (16 by default), and 14 for the 3D
-  gradients;
+  Laplace gradients;
 - a table dtype of `float64` or `complex128`, or of `float32` or
   `complex64`, whose tables are the double-precision ones rounded;
 - no `sumpy_knl` other than the `kernel_type`'s own kernel, no kernel
@@ -116,6 +116,13 @@ $r^2 \log r/(8\pi)$ in 2D.
 ```python
 table_3d, _ = build_identity_table(3, "Biharmonic", 6, source_box_level=4)
 table_2d, _ = build_identity_table(2, "Biharmonic", 6, source_box_level=4)
+```
+
+Their derivatives in the target's coordinates are `"Biharmonic-Dx"`,
+`"Biharmonic-Dy"` and, in 3D, `"Biharmonic-Dz"`, at orders 1 to 16:
+
+```python
+dx_table, _ = build_identity_table(3, "Biharmonic-Dx", 6, source_box_level=4)
 ```
 
 Unlike the Laplace tables, a biharmonic table serves one box width only; see
@@ -237,6 +244,9 @@ with NearFieldInteractionTableManager("bh.sqlite", root_extent=1.0) as mgr:
         register_identity_table(mgr, 3, "Biharmonic", 6, source_box_level=level)
 ```
 
+The gradients work the same way, under their own names and keyed by
+`repr(AxisTargetDerivative(axis, BiharmonicKernel(3)))`.
+
 {class}`~volumential.source.VolumePotentialSource` makes those requests, one
 per level of its active leaves, so it loads the registered records, and its
 manager builds by the identity any level the cache does not hold.
@@ -260,8 +270,8 @@ dx_rows = identity_cardinal_rows(np.array([[1.3, 0.5, 0.5]]), 4,
 Entry `[t, a0 q^2 + a1 q + a2]` is the integral over $[0, b]^3$ of the
 product of the cardinal functions $l_{a_0}, l_{a_1}, l_{a_2}$ against
 $1/(4\pi |x_t - y|)$ (against $-|x_t - y|/(8\pi)$ with
-`kernel_type="Biharmonic"`, and its derivative in the target's $x$, $y$
-or $z$ with `"Laplace-Dx"`, `"Laplace-Dy"` or `"Laplace-Dz"`), in the mode
+`kernel_type="Biharmonic"`, and the derivative in the target's $x$, $y$
+or $z$ with `-Dx`, `-Dy` or `-Dz` appended to either name), in the mode
 order of
 {class}`~volumential.tables.table.NearFieldInteractionTable`. The dimension
 is the targets' own, and in 2D entry `[t, a0 q + a1]` is the integral over
@@ -310,7 +320,7 @@ times.
   within $10^{-12}$ of the table scale up to order 24, and those of the 2D
   tables up to order 32; what limits those tables there is the memory and
   time of a whole table ({doc}`../benchmarks/identity-attained-order`). The
-  3D gradient tables have their own limit, 14
+  3D Laplace gradient tables have their own limit, 14
   ({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`), which
   no setting raises: above it they are refused with `NotImplementedError`,
   which points to Duffy quadrature, whatever `max_q_order` is, and an order
@@ -327,8 +337,9 @@ With the defaults no row is refused at any supported order, in 2D or 3D,
 for any of the supported tables. The certificate's `rows_beyond_budget`
 counts the rows that used more nodes than the budget. They are rows next
 to a corner of the box: in the supported range only the 3D gradient tables
-at order 14 have them (8 rows over all cases; the certificate counts the
-stored rows among them); with `max_q_order`
+from order 14 have them (8 rows over all cases at order 14; 368 at 15 and 392
+at 16 for the biharmonic's; the certificate counts the stored rows among
+them); with `max_q_order`
 raised, the 3D biharmonic from order 18 and the 3D Laplace potential from
 order 20 have them too, and the 2D tables have none up to order 32
 ({doc}`../benchmarks/identity-attained-order`).
@@ -336,7 +347,7 @@ order 20 have them too, and the 2D tables have none up to order 32
 ## Supported range
 
 This release builds, on uncut source boxes at orders 1 to 16 (1 to 14 for
-the 3D gradients):
+the 3D Laplace gradients):
 
 | `dim` | `kernel_type` | table |
 |---:|---|---|
@@ -345,11 +356,12 @@ the 3D gradients):
 | 2 | `"Laplace"` | $-\tfrac{1}{2\pi} \log r$ |
 | 2 | `"Laplace-Dx"`, `"Laplace-Dy"` | its derivative in the target's $x$, $y$ |
 | 3 | `"Biharmonic"` | $-r/(8\pi)$ |
+| 3 | `"Biharmonic-Dx"`, `"Biharmonic-Dy"`, `"Biharmonic-Dz"` | its derivative in the target's $x$, $y$, $z$ |
 | 2 | `"Biharmonic"` | $r^2 \log r/(8\pi)$ |
+| 2 | `"Biharmonic-Dx"`, `"Biharmonic-Dy"` | its derivative in the target's $x$, $y$ |
 
 Every other `(dim, kernel_type)` raises `NotImplementedError`; the list is
 {data}`~volumential.tables.identity.layout.SUPPORTED_IDENTITY_KERNELS`.
-Second derivatives, the biharmonic's derivatives, other kernels and cut
-cells are
-later work, listed in the design note's scope section. For them Duffy quadrature ({doc}`table-build-routing`)
+Second derivatives, other kernels and cut cells are later work, listed in the
+design note's scope section. For them Duffy quadrature ({doc}`table-build-routing`)
 and the windowed channels ({doc}`windowed-rke-tables`) remain the builders.

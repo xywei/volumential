@@ -16,19 +16,19 @@ Near-field tables come from these builders:
   records have `provenance_method = "windowed_rke"`.
 - **Identity recurrences** ({mod}`volumential.tables.identity`) — 3D Laplace
   with Laplace-Dx, -Dy and -Dz (orders 1 to 14), 2D Laplace with Laplace-Dx
-  and Laplace-Dy, and 2D and 3D Biharmonic tables from a dimension-reducing
-  identity in the Legendre basis, host code without OpenCL
+  and Laplace-Dy, and 2D and 3D Biharmonic with Biharmonic-Dx, -Dy and (3D)
+  -Dz, from a dimension-reducing identity in the Legendre basis, host code without OpenCL
   ({doc}`identity-tables`). The manager's automatic builder
   (`get_table(..., builder="auto")`, the default) takes the pairs of
   {data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS` to
   it, every pair the module builds, when the request is one it builds
   ({ref}`requests-auto-builds-by-identity`). Any other request, an order-17
-  Laplace table or an order-15 3D gradient table for instance, goes to Duffy
+  Laplace table or an order-15 3D Laplace gradient table for instance, goes to Duffy
   quadrature. `builder="duffy"` always builds by Duffy quadrature. Registered with `build_method = ExternalAssembly` and
   `provenance_method = "identity"`.
 - **Recipes** ({mod}`volumential.tables.recipes`) — tables that are linear
   combinations of the identity-built ones, assembled without quadrature:
-  Laplace source derivatives, Biot–Savart components and the constant kernel
+  Laplace and biharmonic source derivatives, Biot–Savart components and the constant kernel
   ({ref}`requests-auto-builds-by-recipe`). The automatic builder uses them.
   Registered with `build_method = ExternalAssembly` and
   `provenance_method = "recipe"`.
@@ -43,7 +43,7 @@ table. An option given as `None` counts as not given.
 
 | request | built by |
 |---|---|
-| an order up to {func}`~volumential.tables.identity.layout.max_identity_order` (16 by default, 14 for the 3D gradients) | identity |
+| an order up to {func}`~volumential.tables.identity.layout.max_identity_order` (16 by default, 14 for the 3D Laplace gradients) | identity |
 | a higher order | Duffy |
 | `sumpy_knl` equal to the `kernel_type`'s own kernel | identity |
 | any other `sumpy_knl` | Duffy |
@@ -72,20 +72,24 @@ a recipe, below, are recognized under any name.)
 ## Requests the automatic builder assembles by a recipe
 
 A recipe writes a table as a sum of coefficients times other tables. With
-$T_a$ the table of the Laplace target derivative along axis $a$:
+$T_a$ the table of the target derivative along axis $a$, of the Laplace kernel
+(also for Biot–Savart) or of the biharmonic:
 
 | kernel | dimensions | table | orders under auto |
 |---|---|---|---|
 | Laplace source derivative (`"Laplace-SrcDx"`, `"Laplace-SrcDy"`, `"Laplace-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 16 in 2D, 1 to 14 in 3D |
 | Laplace directional source derivative along a constant vector $n$ | 2, 3 | $-\sum_a n_a T_a$ | as above |
+| Biharmonic source derivative (`"Biharmonic-SrcDx"`, `"Biharmonic-SrcDy"`, `"Biharmonic-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 16 |
+| Biharmonic directional source derivative along a constant vector $n$ | 2, 3 | $-\sum_a n_a T_a$ | 1 to 16 |
 | {func}`~volumential.kernels.free_space.biot_savart` | 3 | plus or minus one $T_a$; zero on the diagonal | 1 to 14 |
 | `"Constant"` | 1, 2, 3 | integrals of the source modes, products of Gauss weights | any |
 
 A single term with coefficient 1 or -1 copies the other table bit for bit.
 The vector $n$ is used as given, not normalized.
 
-Only `"Constant"` and the three `Laplace-SrcD*` names are registered. Pass any
-other kernel as `sumpy_knl`, under a `kernel_type` of your choice:
+Only `"Constant"` and the `Laplace-SrcD*` and `Biharmonic-SrcD*` names are
+registered. The biharmonic tables are built per source box level
+(`source_box_level`), as its potential is. Pass any other kernel as `sumpy_knl`, under a `kernel_type` of your choice:
 
 ```python
 from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel
@@ -298,6 +302,13 @@ Helmholtz and Yukawa potentials have slots of their own, described after the lis
   its table again; a record they cannot load (a corrupted payload, say) is
   replaced as before. To reuse Duffy tables beside the automatic ones, keep
   them in a cache file of their own, as the test suite does.
+
+{class}`~volumential.source.VolumePotentialSource` asks for the biharmonic's
+target derivatives by name, `"Biharmonic-Dx"` and so on, one table per level.
+Earlier versions stored them, built by Duffy quadrature, in a slot named by the
+kernel's `repr`. A writable cache builds the new tables beside those records,
+which are then unused. A read-only cache in which only the older record fits
+the request serves that one, with a `RuntimeWarning`.
 
 For a table assembled from windowed channels
 ({ref}`requests-auto-builds-by-windowed-rke`) the record is in the slot of

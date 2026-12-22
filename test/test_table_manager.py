@@ -6,7 +6,7 @@ import sqlite3
 import numpy as np
 import pyopencl as cl
 import pytest
-from sumpy.kernel import AxisTargetDerivative, HelmholtzKernel, LaplaceKernel, YukawaKernel
+from sumpy.kernel import AxisTargetDerivative, BiharmonicKernel, HelmholtzKernel, LaplaceKernel, YukawaKernel
 
 import volumential.tables.table as npt
 from volumential.tables.table import (
@@ -378,7 +378,7 @@ def _slot_record(mgr, dim, kernel_type, q_order, source_box_level=0):
 
 
 @pytest.mark.parametrize(
-    ("dim", "kernel_type"), [(2, "Laplace"), (3, "Laplace-Dx")]
+    ("dim", "kernel_type"), [(2, "Laplace"), (3, "Laplace-Dx"), (2, "Biharmonic-Dx"), (3, "Biharmonic-Dy")],
 )
 def test_auto_replaces_a_duffy_record_once_where_it_builds_by_identity(
     ctx_factory, tmp_path, dim, kernel_type
@@ -561,8 +561,9 @@ def test_a_duffy_build_does_not_replace_the_record_auto_serves(ctx_factory, tmp_
 
 def _same(dim, kernel_type):
     """A new object equal to the sumpy kernel of ``(dim, kernel_type)``."""
-    base = LaplaceKernel(dim)
-    axis = {"Laplace": None, "Laplace-Dx": 0, "Laplace-Dz": 2}[kernel_type]
+    family, _, suffix = kernel_type.partition("-")
+    base = {"Laplace": LaplaceKernel, "Biharmonic": BiharmonicKernel}[family](dim)
+    axis = {"": None, "Dx": 0, "Dy": 1, "Dz": 2}[suffix]
     return base if axis is None else AxisTargetDerivative(axis, base)
 
 
@@ -585,6 +586,13 @@ def _same(dim, kernel_type):
                 },
                 {},
             ),
+            ("biharmonic", True, 3, "Biharmonic-Dx", 16, {}, {}),
+            ("biharmonic-2d", True, 2, "Biharmonic-Dy", 16, {}, {}),
+            (
+                "biharmonic-own-kernel", True, 3, "Biharmonic-Dz", 3,
+                {"sumpy_knl": _same(3, "Biharmonic-Dz")}, {},
+            ),
+            ("biharmonic-float32", True, 2, "Biharmonic-Dx", 3, {"dtype": np.float32}, {}),
             ("complex128", True, 3, "Laplace-Dx", 3, {"dtype": np.complex128}, {}),
             ("float32", True, 3, "Laplace-Dx", 3, {"dtype": np.float32}, {}),
             ("complex64", True, 2, "Laplace", 3, {"dtype": np.complex64}, {}),
@@ -593,6 +601,17 @@ def _same(dim, kernel_type):
             # one disqualifier each
             ("other-pair", False, 2, "Constant", 3, {}, {}),
             ("above-gradient-limit", False, 3, "Laplace-Dx", 15, {}, {}),
+            ("above-biharmonic-limit", False, 3, "Biharmonic-Dx", 17, {}, {}),
+            ("biharmonic-no-such-axis", False, 2, "Biharmonic-Dz", 3, {}, {}),
+            ("biharmonic-build-config", False, 3, "Biharmonic-Dx", 3, {"build_config": _fast_cfg()}, {}),
+            (
+                "biharmonic-other-axis", False, 3, "Biharmonic-Dx", 3,
+                {"sumpy_knl": _same(3, "Biharmonic-Dy")}, {},
+            ),
+            (
+                "biharmonic-other-family", False, 3, "Biharmonic-Dx", 3,
+                {"sumpy_knl": _same(3, "Laplace-Dx")}, {},
+            ),
             ("above-max-q-order", False, 3, "Laplace", 17, {}, {}),
             ("build-config", False, 3, "Laplace-Dx", 3, {"build_config": _fast_cfg()}, {}),
             ("other-axis", False, 3, "Laplace-Dx", 3, {"sumpy_knl": _same(3, "Laplace-Dz")}, {}),
@@ -627,7 +646,7 @@ def test_automatic_builder_routing_matrix(
 
 
 @pytest.mark.parametrize(
-    ("dim", "kernel_type"), [(2, "Laplace"), (3, "Laplace"), (3, "Laplace-Dx")]
+    ("dim", "kernel_type"), [(2, "Laplace"), (3, "Laplace"), (3, "Laplace-Dx"), (2, "Biharmonic-Dy"), (3, "Biharmonic-Dx")],
 )
 def test_auto_builds_the_pairs_own_kernel_like_the_named_request(tmp_path, dim, kernel_type):
     knl = _same(dim, kernel_type)
@@ -657,13 +676,22 @@ def test_auto_builds_the_pairs_own_kernel_like_the_named_request(tmp_path, dim, 
 
 
 @pytest.mark.parametrize("builder", ["auto", "identity"])
-@pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.complex128])
+@pytest.mark.parametrize(
+    ("dim", "kernel_type", "dtype"),
+    [
+        (3, "Laplace-Dx", np.float32),
+        (3, "Laplace-Dx", np.complex64),
+        (3, "Laplace-Dx", np.complex128),
+        (3, "Biharmonic-Dz", np.float32),
+        (2, "Biharmonic-Dy", np.float32),
+    ],
+)
 def test_identity_tables_of_other_dtypes_are_casts_of_the_float64_table(
-    tmp_path, dtype, builder
+    tmp_path, dim, kernel_type, dtype, builder
 ):
     from volumential.tables.identity import build_identity_table, register_identity_table
 
-    dim, kernel_type, q = 3, "Laplace-Dx", 2
+    q = 2
     ref, _ = build_identity_table(dim, kernel_type, q)
     ids, values = ref.get_reduced_table_data()
 

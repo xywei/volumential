@@ -73,14 +73,19 @@ _CHECKSUMMED_RECORD_FIELDS = (
     "case_encoding_base", "case_encoding_shift", "build_method", "kernel_type_cached",
 )
 _SUPPORTED_KERNELS = (
-    "Biharmonic", "Laplace", "Laplace-Dx", "Laplace-Dy", "Laplace-Dz",
+    "Laplace", "Laplace-Dx", "Laplace-Dy", "Laplace-Dz",
     "Laplace-SrcDx", "Laplace-SrcDy", "Laplace-SrcDz",
+    "Biharmonic", "Biharmonic-Dx", "Biharmonic-Dy", "Biharmonic-Dz",
+    "Biharmonic-SrcDx", "Biharmonic-SrcDy", "Biharmonic-SrcDz",
     "Constant", "Yukawa", "Yukawa-Dx", "Yukawa-Dy", "Yukawa-Dz",
     "Cahn-Hilliard", "Cahn-Hilliard-Laplacian", "Cahn-Hilliard-Dx",
     "Cahn-Hilliard-Dy", "Cahn-Hilliard-Laplacian-Dx", "Cahn-Hilliard-Laplacian-Dy",
 )
 #: The names above whose tables :mod:`volumential.tables.recipes` assembles.
-_RECIPE_KERNELS = ("Constant", "Laplace-SrcDx", "Laplace-SrcDy", "Laplace-SrcDz")
+_RECIPE_KERNELS = (
+    "Constant", "Laplace-SrcDx", "Laplace-SrcDy", "Laplace-SrcDz",
+    "Biharmonic-SrcDx", "Biharmonic-SrcDy", "Biharmonic-SrcDz",
+)
 _SLOT_WHERE = "dim=? AND kernel_type=? AND q_order=? AND source_box_level=?"
 _ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
 _ZIP_EOCD_MAGIC = b"PK\x05\x06"
@@ -1080,7 +1085,7 @@ class NearFieldInteractionTableManager:
             return {"Laplace": LaplaceKernel, "Biharmonic": BiharmonicKernel, "Yukawa": YukawaKernel}[kernel_type](dim)
 
         base_name, _, suffix = kernel_type.rpartition("-")
-        if base_name == "Laplace" and suffix in ("SrcDx", "SrcDy", "SrcDz"):
+        if base_name in ("Laplace", "Biharmonic") and suffix in ("SrcDx", "SrcDy", "SrcDz"):
             from sumpy.kernel import AxisSourceDerivative
 
             axis = ("SrcDx", "SrcDy", "SrcDz").index(suffix)
@@ -1088,7 +1093,9 @@ class NearFieldInteractionTableManager:
                 raise ValueError(f"{kernel_type} requires dimension at least {axis + 1}")
             return AxisSourceDerivative(axis, self.get_sumpy_kernel(dim, base_name))
 
-        if base_name in ("Laplace", "Yukawa", "Cahn-Hilliard", "Cahn-Hilliard-Laplacian") and suffix in ("Dx", "Dy", "Dz"):
+        if suffix in ("Dx", "Dy", "Dz") and base_name in (
+            "Laplace", "Biharmonic", "Yukawa", "Cahn-Hilliard", "Cahn-Hilliard-Laplacian",
+        ):
             from sumpy.kernel import AxisTargetDerivative
 
             axis = ("Dx", "Dy", "Dz").index(suffix)

@@ -376,20 +376,9 @@ class InverseDistanceChannel:
         their plane holds the target (there their weight in ``J`` is zero),
         so their values must be given; the other faces enter only ``J``.
         """
-        if self.target_derivative is None:
-            return _euler_volume_moments(xi, faces, face_values, n,
-                                         float(self.dim + self.degree))
-        k = self.target_derivative
-        sides: list[np.ndarray | None] = [None, None]
-        for face, vals in zip(faces, face_values, strict=True):
-            if face.normal_axis == k:
-                sides[0 if face.side > 0 else 1] = vals
-        plus, minus = sides
-        if plus is None or minus is None:
-            raise ValueError("a gradient needs both faces normal to its axis")
-        # the potential's moments, coefficient d + deg of 1/r
-        big_j = _euler_volume_moments(xi, faces, face_values, n, 2.0)
-        return _gradient_of_volume_moments(big_j, k, plus, minus, n)
+        # coefficient d + deg of the potential 1/r, also for a derivative
+        return _volume_moments(xi, faces, face_values, n, 2.0,
+                               self.target_derivative)
 
     # }}}
 
@@ -576,6 +565,31 @@ def _euler_volume_moments(
             acc -= s[k][lev[f"m{k}"]] - x[:, k] * s[k][idx]
         big_j[idx] = acc / (coeff_base + total)
     return big_j[:pad]
+
+
+def _volume_moments(
+    xi: np.ndarray,
+    faces: Sequence[PlanarFace],
+    face_values: Sequence[np.ndarray | None],
+    n: int,
+    coeff_base: float,
+    target_derivative: int | None,
+) -> np.ndarray:
+    """The potential's volume moments, or their derivative along a target axis.
+
+    :arg coeff_base: ``d + deg`` of the potential, not of its derivative.
+    """
+    big_j = _euler_volume_moments(xi, faces, face_values, n, coeff_base)
+    if target_derivative is None:
+        return big_j
+    sides: list[np.ndarray | None] = [None, None]
+    for face, vals in zip(faces, face_values, strict=True):
+        if face.normal_axis == target_derivative:
+            sides[0 if face.side > 0 else 1] = vals
+    plus, minus = sides
+    if plus is None or minus is None:
+        raise ValueError("a gradient needs both faces normal to its axis")
+    return _gradient_of_volume_moments(big_j, target_derivative, plus, minus, n)
 
 
 def _gradient_of_volume_moments(

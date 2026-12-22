@@ -340,16 +340,9 @@ class LogDistanceChannel:
         # the integral of P_0 over the square, 4: the logarithm's term
         big_l, s, raw = _planar_euler_volume(x, faces, edge_values, n, 2.0,
                                              {0: 4.0})
-        k = self.target_derivative
-        if k is None:
+        if self.target_derivative is None:
             return big_l
-        plus, minus = raw[k]
-        if plus is None or minus is None:
-            raise ValueError("a gradient needs both edges normal to its axis")
-        alphas = np.array(list(np.ndindex(n, n)), dtype=np.int64).reshape(-1, 2)
-        other = alphas[:, 1 - k]
-        sign = np.where(alphas[:, k] % 2 == 0, 1.0, -1.0)[:, None]
-        return s[k][:n * n] - plus[other] + sign * minus[other]
+        return _planar_gradient(s, raw, self.target_derivative, n)
 
     def log_term(self, xi: np.ndarray, change_of_basis: np.ndarray) -> np.ndarray:
         """The mode integrals over ``[-1, 1]^2``, the same for every target.
@@ -423,6 +416,23 @@ def _planar_euler_volume(
             acc -= source[total]
         big_l[idx] = acc / (base + total)
     return big_l[:pad], s, raw
+
+
+def _planar_gradient(
+    s: list[np.ndarray], raw: list[list[np.ndarray | None]], k: int, n: int
+) -> np.ndarray:
+    """``D_k L`` from what :func:`_planar_euler_volume` returns, ``(n^2, T)``.
+
+    ``D_k L_alpha = S^(k)_alpha - g^(k,+) + (-1)^alpha_k g^(k,-)``, for the
+    moments of any kernel of the distance (see the module).
+    """
+    plus, minus = raw[k]
+    if plus is None or minus is None:
+        raise ValueError("a gradient needs both edges normal to its axis")
+    alphas = np.array(list(np.ndindex(n, n)), dtype=np.int64).reshape(-1, 2)
+    other = alphas[:, 1 - k]
+    sign = np.where(alphas[:, k] % 2 == 0, 1.0, -1.0)[:, None]
+    return s[k][:n * n] - plus[other] + sign * minus[other]
 
 
 # }}}

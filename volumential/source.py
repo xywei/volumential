@@ -67,7 +67,7 @@ from volumential.mesh.tree import (
     _tree_of_boxes_from_leaf_keys,
     build_particle_tree_from_box_tree,
 )
-from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.tables.cache import NearFieldInteractionTableManager, TableRequest
 from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
 
 
@@ -1743,13 +1743,43 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 dim, kernel_name, self._q_order, source_box_level=0,
                 queue=queue, **table_kwargs,
             )
-        elif family == "Biharmonic" and deriv_tag is None:
-            result_tbl = self._get_level_tables(
-                lambda lev: self.table_manager.get_table(
-                    dim, "Biharmonic", self._q_order, source_box_level=lev,
-                    queue=queue, **table_kwargs,
-                )[0]
-            )
+        elif family == "Biharmonic" and deriv_tag in (None, "Dx", "Dy", "Dz"):
+            # the source derivatives have a recipe under the generic name below
+            kernel_name = family if deriv_tag is None else f"{family}-{deriv_tag}"
+            if deriv_tag is not None:
+                table_kwargs["dtype"] = np.result_type(
+                    self.table_manager.dtype, self.real_dtype)
+
+            def _fetch_biharmonic(lev: int) -> NearFieldInteractionTable:
+                mgr = self.table_manager
+
+                def fetch(name: str, **own: Any) -> NearFieldInteractionTable:
+                    return mgr.get_table(
+                        dim, name, self._q_order, source_box_level=lev,
+                        queue=queue, **own, **table_kwargs,
+                    )[0]
+
+                try:
+                    return fetch(kernel_name)
+                except RuntimeError:
+                    # A read-only cache without a table that fits the request:
+                    # an earlier version stored the derivatives under repr(knl).
+                    older_name = _generic_table_cache_name(knl, scalar_args)
+                    if deriv_tag is None or not mgr._read_only or (
+                        not mgr._record_exists(TableRequest.from_args(
+                            dim, older_name, self._q_order, lev))):
+                        raise
+                    warnings.warn(
+                        f"The read-only table cache {mgr.filename} holds no table "
+                        f"{kernel_name!r} at level {lev} that fits this request; "
+                        "serving the one an earlier version stored as "
+                        f"{older_name!r}, built by Duffy quadrature. Open the "
+                        "cache writable to build the new one.",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                    return fetch(older_name, sumpy_knl=knl)
+
+            result_tbl = self._get_level_tables(_fetch_biharmonic)
         elif family in ("Helmholtz", "Yukawa") and deriv_tag is None:
             base_knl = knl.get_base_kernel()
             param_name = (
