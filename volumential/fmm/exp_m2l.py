@@ -2073,7 +2073,7 @@ def build_exp_m2l_quadrature(
     gamma = float(kappa_b)
     if not math.isfinite(gamma) or gamma < 0.0:
         raise ValueError(f"kappa_b must be non-negative and finite, got {kappa_b!r}")
-    gamma_key = 0.0 if gamma == 0.0 else round(gamma, 10)
+    gamma_key = 0.0 if gamma == 0.0 else float(f"{gamma:.12g}")
     return _build_exp_m2l_quadrature_cached(tol_f, gamma_key)
 
 
@@ -2415,7 +2415,7 @@ def build_octant_m2m_matrix(order: int, *, kappa_b_child: float = 0.0) -> np.nda
     """
     gamma = float(kappa_b_child)
     return _build_octant_m2m_cached(
-        int(order), 0.0 if gamma == 0.0 else round(gamma, 10)
+        int(order), 0.0 if gamma == 0.0 else float(f"{gamma:.12g}")
     )
 
 
@@ -3817,7 +3817,7 @@ def _upload_level_m2l_ops(
     """Build or retrieve cached device-resident M2E/E2E/E2L operators for one level.
     """
     gamma = float(kappa) * float(box_extent)
-    gamma_key = 0.0 if gamma == 0.0 else round(gamma, 10)
+    gamma_key = 0.0 if gamma == 0.0 else float(f"{gamma:.12g}")
     key = (int(order), gamma_key, float(tol), np.dtype(work_dtype).str)
     cached = cache.get(key)
     if cached is not None:
@@ -5108,6 +5108,11 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             raise ValueError(
                 "ExpM2LFarFieldEngine supports 3D trees only, "
                 f"got dim={self.geometry.dim}"
+            )
+        if not getattr(self.tree, "sources_are_targets", False):
+            raise ValueError(
+                "ExpM2LFarFieldEngine requires tree.sources_are_targets=True; "
+                "non-collocated source and target trees are not supported"
             )
         self.nlevels: int = int(self.traversal.nlevels)
         self.nboxes: int = int(self.geometry.n_boxes)
@@ -6793,6 +6798,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 src_weights,
                 src_func,
                 traversal_mode=self.native_plan.requested_mode,
+                out_of_core=self.native_plan.out_of_core,
                 timing_data=timing_data,
                 memory_stats=memory_stats,
                 reorder_sources=reorder_sources,
@@ -6832,6 +6838,11 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             expected_length=int(self.tree.nsources),
             field_name="src_func",
         )
+        if len(sw) != len(sf):
+            raise ValueError(
+                f"src_weights ({len(sw)} fields) and src_func ({len(sf)} fields) "
+                "must have the same number of fields"
+            )
         self.validate_source_fields(len(sw), list1_only=False)
         _, sw, sf, _ = self.prepare_driver_inputs(adapter, sw, sf, self.queue)
         if reorder_sources:
@@ -6866,7 +6877,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             )
             recorder.add("coarsen_multipoles", fut)
 
-            potentials, fut, _, _ = _execute_native_list1(
+            potentials, fut, _, ooc_stats = _execute_native_list1(
                 self.native_plan,
                 self,
                 sf,
@@ -6877,6 +6888,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 exclude_list1=exclude_list1,
                 list1_only=False,
             )
+            self.native_plan.last_ooc_stats = ooc_stats
             if fut is not None:
                 recorder.add("eval_direct", fut)
 

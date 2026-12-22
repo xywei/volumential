@@ -66,6 +66,13 @@ def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
     return ctx, cl.CommandQueue(ctx)
 
 
+@pytest.fixture(autouse=True)
+def _gc_after_each_test():
+    """Collect short-lived solver buffers after each test to curb peak RSS."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _release_exp_m2l_module_caches():
     """Release OpenCL context, Loopty compiled caches, and heap arenas on teardown.
