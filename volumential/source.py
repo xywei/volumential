@@ -1717,7 +1717,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         )
         result_tbl: Any
 
-        if family == "Laplace" and deriv_tag in (None, "Dx", "Dy", "Dz"):
+        if family == "Laplace":
             kernel_name = family if deriv_tag is None else f"{family}-{deriv_tag}"
             result_tbl, _ = self.table_manager.get_table(
                 dim, kernel_name, self._q_order, source_box_level=0,

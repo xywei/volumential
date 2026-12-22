@@ -67,6 +67,9 @@ Module map
   dimension-reducing identity in the Legendre basis (source region, channel,
   and table layout kept apart),
   with slab and tensor Gauss routes for far targets and a build certificate.
+* :mod:`volumential.tables.recipes` — near-field tables assembled as linear
+  combinations of other tables: Laplace source derivatives, Biot-Savart and
+  the constant kernel.
 * :mod:`volumential.tables.windowed_rke` — fast separable windowed reduced
   kernel expansion (RKE) table assembly with unit-box caching, separable
   singular-channel quadrature, and certificates.

@@ -25,6 +25,12 @@ the Laplace and biharmonic tables:
   Laplace table or an order-15 3D gradient table for instance, goes to Duffy
   quadrature. `builder="duffy"` always builds by Duffy quadrature. Registered with `build_method = ExternalAssembly` and
   `provenance_method = "identity"`.
+- **Recipes** ({mod}`volumential.tables.recipes`) — tables that are linear
+  combinations of the identity-built ones, assembled without quadrature:
+  Laplace source derivatives, Biot–Savart components and the constant kernel
+  ({ref}`requests-auto-builds-by-recipe`). The automatic builder uses them.
+  Registered with `build_method = ExternalAssembly` and
+  `provenance_method = "recipe"`.
 
 (requests-auto-builds-by-identity)=
 ## Requests the automatic builder takes to the identity
@@ -58,7 +64,67 @@ an error instead of becoming infinite.
 
 The name matters: a generic `kernel_type` such as `repr(knl)` with a
 `sumpy_knl` is a slot of its own and is built by Duffy quadrature even where
-the kernel is one of the pairs'. Ask for the pair by its name.
+the kernel is one of the pairs'. Ask for the pair by its name. (Kernels with
+a recipe, below, are recognized under any name.)
+
+(requests-auto-builds-by-recipe)=
+## Requests the automatic builder assembles by a recipe
+
+A recipe writes a table as a sum of coefficients times other tables. With
+$T_a$ the table of the Laplace target derivative along axis $a$:
+
+| kernel | dimensions | table | orders under auto |
+|---|---|---|---|
+| Laplace source derivative (`"Laplace-SrcDx"`, `"Laplace-SrcDy"`, `"Laplace-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 16 in 2D, 1 to 14 in 3D |
+| Laplace directional source derivative along a constant vector $n$ | 2, 3 | $-\sum_a n_a T_a$ | as above |
+| {func}`~volumential.kernels.free_space.biot_savart` | 3 | plus or minus one $T_a$; zero on the diagonal | 1 to 14 |
+| `"Constant"` | 1, 2, 3 | integrals of the source modes, products of Gauss weights | any |
+
+A single term with coefficient 1 or -1 copies the other table bit for bit.
+The vector $n$ is used as given, not normalized.
+
+Only `"Constant"` and the three `Laplace-SrcD*` names are registered. Pass any
+other kernel as `sumpy_knl`, under a `kernel_type` of your choice:
+
+```python
+from sumpy.kernel import DirectionalSourceDerivative, LaplaceKernel
+
+kernel = DirectionalSourceDerivative(LaplaceKernel(3), "n")
+table, _ = manager.get_table(
+    3, "my-dipole", q_order=6, sumpy_knl=kernel,
+    symmetry_source_direction=[0.0, 0.6, 0.8],
+)
+```
+
+The direction may also come as the kernel argument a Duffy build needs
+(`kernel_extra_kwargs={"n": ...}`, or components `n0`, `n1`, ...); if several
+are given they must be equal. The record stores the direction, and a request
+for another one rebuilds the table.
+
+The automatic builder uses a recipe when the identity builder makes every
+base table at the requested order. The dtype, `identity_config` and manager
+options are treated as for the identity builder. These go to Duffy
+quadrature:
+
+- an order above the limits in the table;
+- `builder="duffy"`, a `build_config`, or any other request option;
+- a registered name with a `sumpy_knl` that is not its own kernel;
+- a kernel that only resembles one above: a subclass, another scaling, or a
+  further derivative;
+- a directional derivative without a direction, with the zero vector, or
+  with one that is symmetric only approximately (two components, or a
+  component and zero, that differ by more than rounding but less than a
+  relative $10^{-5}$ or an absolute $10^{-8}$).
+
+The base tables are fetched from the cache, or built and stored there, so a
+first request for `"Laplace-SrcDx"` also leaves a `"Laplace-Dx"` record. A
+base slot holding a table you registered yourself is neither used nor
+replaced. `force_recompute=True` rebuilds the bases too. The record's
+provenance names the recipe and, under `provenance_base0_`,
+`provenance_base1_` and so on, each base, its coefficient and its own
+provenance. `builder="identity"` still refuses these kernels.
+{func}`~volumential.tables.recipes.build_recipe_table` builds such a table
+without a cache.
 
 ## Duffy routings
 
@@ -147,13 +213,14 @@ Helmholtz) built into a real table raise `RuntimeError`.
 The manager's cache keeps one record per slot,
 `(dim, kernel_type, q_order, source_box_level)`, whichever builder made it.
 For a request that the automatic builder builds by the identity builder
-({ref}`requests-auto-builds-by-identity`), `get_table` treats the record in the slot as follows.
+({ref}`requests-auto-builds-by-identity`) or by a recipe
+({ref}`requests-auto-builds-by-recipe`), `get_table` treats the record in the slot as follows.
 
 - A record that Duffy quadrature built (`build_method = "DuffyRadial"`), as
   an older cache, a request with a `build_config` or a `builder="duffy"`
   request can leave it, is not served by a writable manager. `get_table`
-  rebuilds the table once by the identity builder, replaces the record, logs
-  a `WARNING` naming the slot, and serves the identity-built record from then
+  rebuilds the table once by that builder, replaces the record, logs
+  a `WARNING` naming the slot, and serves the new record from then
   on. A read-only manager serves a Duffy record it can load with a
   `RuntimeWarning` naming the slot; open the cache writable once to replace
   it. It cannot load a `float64` Duffy record for a `float32` or `complex64`
@@ -167,14 +234,15 @@ For a request that the automatic builder builds by the identity builder
   `compute_and_update_table`) is returned but not stored when the slot holds
   a record another builder made (`build_method = "ExternalAssembly"`), the
   automatic builder builds the slot by another builder for a request without
-  options, and such a request loads that record. That record stays the one
+  options (or with only the kernel options of this one, where the name alone
+  does not give the kernel), and such a request loads that record. That record stays the one
   automatic requests are served, so a later Duffy request for the slot builds
   its table again; a record they cannot load (a corrupted payload, say) is
   replaced as before. To reuse Duffy tables beside the automatic ones, keep
   them in a cache file of their own, as the test suite does.
 
-Requests that the automatic builder builds by Duffy quadrature (`"Constant"`,
-the screened kernels, an order above the identity's limit, a `sumpy_knl` that
+Requests that the automatic builder builds by Duffy quadrature (the
+screened kernels, an order above the identity's limit, a `sumpy_knl` that
 is not the pair's own kernel) are served the record in the slot whatever
 built it, as before,
 and a Duffy build still replaces the record of a slot that the automatic

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Layer-3 near-field interaction tables, Duffy quadrature, identity-built
-tables, orbits, caching, and List 1.
+tables, recipes, orbits, caching, and List 1.
 
 May import from ``volumential._runtime``, :mod:`volumential.kernels`, and
 :mod:`volumential.mesh`; contains zero imports from
@@ -71,6 +71,10 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
         "orbit_compact_ranks", "reconstruct_derivative_case",
         "reduced_entry_map", "unfold_reduced_entries",
     ),
+    "recipes": (
+        "KernelRecipe", "RecipeTerm", "assemble_recipe_table",
+        "build_recipe_table", "find_recipe",
+    ),
     "table": (
         "DUFFY_BUILD_ROUTINGS", "EXTERNAL_TABLE_BUILD_METHOD",
         "CovariantDerivativeTableSet", "DuffyBuildConfig",
@@ -116,6 +120,7 @@ __all__ = [
     "IdentityBuildConfig",
     "IdentityRouteError",
     "ImplicitBdOrbitDeviceData",
+    "KernelRecipe",
     "KernelSpec",
     "List1CanonicalCSRPlan",
     "List1Gallery",
@@ -126,6 +131,7 @@ __all__ = [
     "RKEAssemblyError",
     "RKEWindowConditioningError",
     "RKEWindowCoverageError",
+    "RecipeTerm",
     "ReducedEntryMap",
     "TableDiscretization",
     "TableKernelBundle",
@@ -136,6 +142,7 @@ __all__ = [
     "apply_bd_box_modes_on_queue",
     "apply_list1_tables",
     "assemble_mixed_screened_tables_for_wrangler",
+    "assemble_recipe_table",
     "assemble_windowed_damped_table",
     "assemble_windowed_parameterized_table",
     "b2_transform_box_modes_kernel",
@@ -162,6 +169,7 @@ __all__ = [
     "build_list1_loopy_plan",
     "build_mixed_screened_table",
     "build_orbit_structure",
+    "build_recipe_table",
     "canonical_orbit_index_from_vec",
     "canonicalize_entries",
     "damped_kernel_radial",
@@ -173,6 +181,7 @@ __all__ = [
     "evaluate_case_compact_arithmetic_entries",
     "execute_list1_implicit_bd",
     "execute_list1_loopy",
+    "find_recipe",
     "fold_on_queue",
     "fractional_cell_constant_table",
     "generate_list1_gallery",

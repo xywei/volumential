@@ -72,10 +72,13 @@ _CHECKSUMMED_RECORD_FIELDS = (
 )
 _SUPPORTED_KERNELS = (
     "Biharmonic", "Laplace", "Laplace-Dx", "Laplace-Dy", "Laplace-Dz",
+    "Laplace-SrcDx", "Laplace-SrcDy", "Laplace-SrcDz",
     "Constant", "Yukawa", "Yukawa-Dx", "Yukawa-Dy", "Yukawa-Dz",
     "Cahn-Hilliard", "Cahn-Hilliard-Laplacian", "Cahn-Hilliard-Dx",
     "Cahn-Hilliard-Dy", "Cahn-Hilliard-Laplacian-Dx", "Cahn-Hilliard-Laplacian-Dy",
 )
+#: The names above whose tables :mod:`volumential.tables.recipes` assembles.
+_RECIPE_KERNELS = ("Constant", "Laplace-SrcDx", "Laplace-SrcDy", "Laplace-SrcDz")
 _SLOT_WHERE = "dim=? AND kernel_type=? AND q_order=? AND source_box_level=?"
 _ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
 _ZIP_EOCD_MAGIC = b"PK\x05\x06"
@@ -463,8 +466,8 @@ def _table_exceeds_dtype_range(table):
     return not np.all(np.isfinite(table.get_reduced_table_data()[1]))
 
 
-def _identity_table_as_dtype(table, table_dtype):
-    """The just-built identity *table* (float64) with its values cast to *table_dtype*."""
+def _float64_table_as_dtype(table, table_dtype):
+    """The just-built *table* (float64) with its values cast to *table_dtype*."""
     out = copy.copy(table)
     out.dtype = np.dtype(table_dtype).type
     out._orbit_info_cache = {}  # holds signs of the table's dtype
@@ -1058,6 +1061,14 @@ class NearFieldInteractionTableManager:
             return {"Laplace": LaplaceKernel, "Biharmonic": BiharmonicKernel, "Yukawa": YukawaKernel}[kernel_type](dim)
 
         base_name, _, suffix = kernel_type.rpartition("-")
+        if base_name == "Laplace" and suffix in ("SrcDx", "SrcDy", "SrcDz"):
+            from sumpy.kernel import AxisSourceDerivative
+
+            axis = ("SrcDx", "SrcDy", "SrcDz").index(suffix)
+            if axis >= dim:
+                raise ValueError(f"{kernel_type} requires dimension at least {axis + 1}")
+            return AxisSourceDerivative(axis, self.get_sumpy_kernel(dim, base_name))
+
         if base_name in ("Laplace", "Yukawa", "Cahn-Hilliard", "Cahn-Hilliard-Laplacian") and suffix in ("Dx", "Dy", "Dz"):
             from sumpy.kernel import AxisTargetDerivative
 
@@ -1147,9 +1158,7 @@ class NearFieldInteractionTableManager:
             return False
 
         table_dtype = self._resolve_table_dtype(kwargs)
-        dtype_ok = table_dtype in _IDENTITY_CAST_DTYPES or bool(
-            np.can_cast(np.float64, table_dtype, casting="safe")
-        )
+        dtype_ok = self._builds_in_float64_for(table_dtype)
         if builder == "identity":
             if has_duffy:
                 raise ValueError("cannot combine builder='identity' with build_config")
@@ -1177,21 +1186,110 @@ class NearFieldInteractionTableManager:
             or not self._requests_own_kernel(req, kwargs)
         ):
             return False
+        return self._has_only_benign_table_options()
+
+    @staticmethod
+    def _builds_in_float64_for(table_dtype):
+        """Whether a float64 build serves a table of *table_dtype*, as it is or cast."""
+        return table_dtype in _IDENTITY_CAST_DTYPES or bool(
+            np.can_cast(np.float64, table_dtype, casting="safe")
+        )
+
+    def _has_only_benign_table_options(self):
         return all(
             k in _IDENTITY_BENIGN_TABLE_KWARGS or (k == "use_symmetry" and bool(v))
             for k, v in self.table_extra_kwargs.items()
         )
 
-    def _auto_builds_off_duffy(self, req, kwargs):
-        return self._should_use_identity_builder(req, "auto", kwargs)
+    def _recipe_kernel(self, req, kwargs):
+        """The kernel of a request that may have a recipe, else *None*.
 
-    def _keeps_record_from_duffy_build(self, req):
+        A registered ``kernel_type`` names its kernel, which a ``sumpy_knl``
+        must equal; for any other name the ``sumpy_knl`` is all there is to
+        go by.
+        """
+        sknl = kwargs.get("sumpy_knl")
+        if req.kernel_type not in _SUPPORTED_KERNELS:
+            return sknl
+        if req.kernel_type not in _RECIPE_KERNELS:
+            return None
+        try:
+            own = self.get_sumpy_kernel(req.dim, req.kernel_type)
+        except ValueError:  # an axis the dimension does not have
+            return None
+        return own if sknl is None or (type(sknl) is type(own) and sknl == own) else None
+
+    def _recipe_for_request(self, req, builder, kwargs):
+        """The recipe the automatic builder assembles the request's table by, or *None*.
+
+        Only where the identity builder makes every base table at the
+        requested order and the request has no option a recipe does not take.
+        """
+        if _validate_builder(builder) != "auto":
+            return None
+        from volumential.tables.recipes import (
+            find_recipe,
+            source_direction_argument_names,
+            source_direction_from_options,
+        )
+
+        kernel = self._recipe_kernel(req, kwargs)
+        if kernel is None or getattr(kernel, "dim", None) != req.dim:
+            return None
+        kextra = kwargs.get("kernel_extra_kwargs")
+        if kextra is not None and not isinstance(kextra, Mapping):
+            return None
+        names = source_direction_argument_names(kernel)
+        direction_options = {"symmetry_source_direction", *names} if names else set()
+        # an option given as None is not given
+        given = {k for k, v in kwargs.items() if v is not None}
+        given_kernel_args = {k for k, v in (kextra or {}).items() if v is not None}
+        if (
+            given - _IDENTITY_AUTO_REQUEST_KWARGS - direction_options
+            or given_kernel_args - set(names)
+            or not self._builds_in_float64_for(self._resolve_table_dtype(kwargs))
+            or not self._has_only_benign_table_options()
+        ):
+            return None
+        recipe = find_recipe(kernel, source_direction=source_direction_from_options(kernel, kwargs))
+        if recipe is None:
+            return None
+        base_options = {"dtype": np.float64, "identity_config": kwargs.get("identity_config")}
+        for base in recipe.base_tables:
+            base_req = TableRequest.from_args(req.dim, base, req.q_order, req.source_box_level)
+            if not self._should_use_identity_builder(base_req, "auto", base_options):
+                return None
+        return recipe
+
+    def _automatic_build_method(self, req, kwargs):
+        """``"identity"`` or ``"recipe"`` where ``builder="auto"`` builds by it, else *None*."""
+        if self._should_use_identity_builder(req, "auto", kwargs):
+            return "identity"
+        return None if self._recipe_for_request(req, "auto", kwargs) is None else "recipe"
+
+    def _auto_builds_off_duffy(self, req, kwargs):
+        return self._automatic_build_method(req, kwargs) is not None
+
+    def _keeps_record_from_duffy_build(self, req, kwargs):
         exists, bmethod = self._record_build_method(req)
-        if not (exists and bmethod == EXTERNAL_TABLE_BUILD_METHOD and self._auto_builds_off_duffy(req, {})):
+        if not (exists and bmethod == EXTERNAL_TABLE_BUILD_METHOD):
             return False
+        request = {}
+        if not self._auto_builds_off_duffy(req, request):
+            # a slot whose name alone does not say what its kernel is
+            from volumential.tables.recipes import source_direction_argument_names
+
+            sknl = kwargs.get("sumpy_knl")
+            kernel_options = (
+                "sumpy_knl", "kernel_extra_kwargs", "symmetry_source_direction",
+                *source_direction_argument_names(sknl),
+            )
+            request = {k: kwargs[k] for k in kernel_options if k in kwargs}
+            if not self._auto_builds_off_duffy(req, request):
+                return False
         saved_timings = self.last_load_timings
         try:
-            self._load_saved_table_for_request(req)
+            self._load_saved_table_for_request(req, **request)
         except (KeyError, AssertionError):
             return False
         finally:
@@ -1207,9 +1305,11 @@ class NearFieldInteractionTableManager:
         Supports ``builder`` in ``("auto", "identity", "duffy")`` and returns
         ``(table, is_recomputed)``.  ``"auto"`` builds the pairs of
         :data:`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`
-        by the identity builder where it builds the request, and everything
-        else by Duffy quadrature.  An identity-built record holds float64
-        values; a ``float32`` or ``complex64`` request gets them cast.
+        by the identity builder where it builds the request, assembles the
+        kernels of :mod:`~volumential.tables.recipes` from identity-built
+        tables, which it caches as well, and builds everything else by Duffy
+        quadrature.  A record of the first two kinds holds float64 values; a
+        ``float32`` or ``complex64`` request gets them cast.
         """
         req = TableRequest.from_args(dim, kernel_type, q_order, source_box_level)
         return self.get_table_from_request(
@@ -1227,15 +1327,15 @@ class NearFieldInteractionTableManager:
         is_recomputed = False
 
         exists, stored_bm = self._record_build_method(req)
-        auto_off_duffy = builder == "auto" and self._auto_builds_off_duffy(req, rkw)
+        auto_method = self._automatic_build_method(req, rkw) if builder == "auto" else None
         replace_duffy = (
-            auto_off_duffy and exists and not force_recompute
+            auto_method is not None and exists and not force_recompute
             and not self._read_only and _is_duffy_build_method(stored_bm)
         )
         if replace_duffy:
             logger.warning(
-                "Replacing the cached table %s, built by Duffy quadrature, by the automatic builder's identity build",
-                _describe_slot(req),
+                "Replacing the cached table %s, built by Duffy quadrature, by the automatic builder's %s build",
+                _describe_slot(req), auto_method,
             )
 
         if exists and not force_recompute and not replace_duffy:
@@ -1249,10 +1349,10 @@ class NearFieldInteractionTableManager:
                     req, queue=queue, builder=builder, **self._rebuild_kwargs(req, builder, rkw)
                 )
             else:
-                if self._read_only and auto_off_duffy and _is_duffy_build_method(table.build_method):
+                if self._read_only and auto_method is not None and _is_duffy_build_method(table.build_method):
                     warnings.warn(
                         f"The read-only table cache {self.filename} holds a table {_describe_slot(req)} "
-                        "built by Duffy quadrature, which the automatic builder builds by the identity "
+                        f"built by Duffy quadrature, which the automatic builder builds by the {auto_method} "
                         "builder; serving the cached Duffy table. Open the cache writable to replace it "
                         "once, or pass builder='duffy' to ask for the Duffy table.",
                         RuntimeWarning, stacklevel=2,
@@ -1266,7 +1366,9 @@ class NearFieldInteractionTableManager:
                 )
             is_recomputed = True
             kw = self._rebuild_kwargs(req, builder, rkw) if exists else rkw
-            table = self._compute_and_update_table_for_request(req, queue=queue, builder=builder, **kw)
+            table = self._compute_and_update_table_for_request(
+                req, queue=queue, builder=builder, force_recompute=force_recompute, **kw
+            )
 
         self.last_get_table_timings = {
             "total_s": time.perf_counter() - t0,
@@ -1367,17 +1469,40 @@ class NearFieldInteractionTableManager:
             raise KeyError("table cache payload is missing")
         return bundle, blob
 
-    def _casts_identity_record(self, req, loaded_kwargs, builder, kwargs):
-        """Whether a float64 identity-built record is cast to the narrower dtype requested.
+    def _casts_float64_record(self, req, loaded_kwargs, builder, kwargs):
+        """Whether a float64 record is cast to the narrower dtype requested.
 
-        Only for a request the identity builder takes: the record holds the
-        table that request would build.
+        Only for an identity-built or recipe-assembled record and a request
+        that builder takes: the record holds the table that request would build.
         """
-        return (
-            loaded_kwargs.get("provenance_method") == "identity"
-            and self._resolve_table_dtype(kwargs) in _IDENTITY_CAST_DTYPES
-            and self._should_use_identity_builder(req, builder, kwargs)
-        )
+        if self._resolve_table_dtype(kwargs) not in _IDENTITY_CAST_DTYPES:
+            return False
+        method = loaded_kwargs.get("provenance_method")
+        if method == "identity":
+            return self._should_use_identity_builder(req, builder, kwargs)
+        return method == "recipe" and self._recipe_for_request(req, builder, kwargs) is not None
+
+    def _kwargs_in_recipe_terms(self, req, loaded_kwargs, builder, kwargs):
+        """*kwargs* with any source direction given as ``symmetry_source_direction``.
+
+        A recipe's record stores its direction under that name however the
+        request that built it spelled it.  Other records take *kwargs* as is.
+        A record assembled by another recipe than the request's is refused.
+        """
+        if loaded_kwargs.get("provenance_method") != "recipe":
+            return kwargs
+        recipe = self._recipe_for_request(req, builder, kwargs)
+        if recipe is None:
+            return kwargs
+        if loaded_kwargs.get("provenance_terms") != recipe.expression:
+            raise KeyError("cached table was assembled by another recipe")
+        if recipe.source_direction is None:
+            return kwargs
+        from volumential.tables.recipes import source_direction_argument_names
+
+        names = {"kernel_extra_kwargs", *source_direction_argument_names(kwargs["sumpy_knl"])}
+        out = {k: v for k, v in kwargs.items() if k not in names}
+        return {**out, "symmetry_source_direction": recipe.source_direction}
 
     def _populate_table_from_payload(
         self, req, record, payload, kernel_bundle, table_dtype, allow_cast=False
@@ -1539,8 +1664,9 @@ class NearFieldInteractionTableManager:
     ):
         table = self._populate_table_from_payload(
             req, record, payload, kernel_bundle, table_dtype,
-            allow_cast=self._casts_identity_record(req, loaded_kwargs, builder, kwargs),
+            allow_cast=self._casts_float64_record(req, loaded_kwargs, builder, kwargs),
         )
+        kwargs = self._kwargs_in_recipe_terms(req, loaded_kwargs, builder, kwargs)
         self._validate_loaded_table_metadata(req, record, loaded_kwargs, payload, kernel_bundle, table, kwargs)
         for k, v in loaded_kwargs.items():
             if k not in _PAYLOAD_OWNED_ATTRIBUTES and not k.startswith("kernel_arg:"):
@@ -1578,7 +1704,72 @@ class NearFieldInteractionTableManager:
         cmin, cmax = int(arr.min()), int(arr.max())
         return cmax - cmin + 1, -cmin
 
-    def _compute_and_update_table_for_request(self, req, cl_ctx=None, queue=None, builder="auto", **kwargs):
+    def _recipe_base_table(self, base_req, identity_config, force_recompute):
+        """The identity-built float64 table of a recipe's base, from the cache if it holds one."""
+        exists, build_method = self._record_build_method(base_req)
+        if exists and not _is_duffy_build_method(build_method):
+            _, loaded_kwargs = self._load_record_with_kwargs(base_req)
+            if loaded_kwargs.get("provenance_method") != "identity":
+                # a table the user registered: neither used nor replaced
+                from volumential.tables.identity import build_identity_table
+
+                return build_identity_table(
+                    base_req.dim, base_req.kernel_type, base_req.q_order,
+                    source_box_level=base_req.source_box_level,
+                    root_extent=float(self.root_extent), config=identity_config,
+                )[0]
+        return self.get_table_from_request(
+            base_req, force_recompute=force_recompute, builder="auto",
+            dtype=np.float64, identity_config=identity_config,
+        )[0]
+
+    def _assemble_and_store_recipe_table(self, req, recipe, force_recompute, kwargs):
+        from volumential.tables.recipes import assemble_recipe_table
+
+        table_dtype = self._resolve_table_dtype(kwargs)
+        kernel = self._recipe_kernel(req, kwargs)
+        t0 = time.perf_counter()
+        bases = {
+            base: self._recipe_base_table(
+                TableRequest.from_args(req.dim, base, req.q_order, req.source_box_level),
+                kwargs.get("identity_config"), force_recompute,
+            )
+            for base in recipe.base_tables
+        }
+        t_a = time.perf_counter()
+        table, provenance = assemble_recipe_table(
+            recipe, kernel, req.q_order, bases,
+            source_box_level=req.source_box_level, root_extent=float(self.root_extent),
+            kernel_scale_type=self.get_kernel_function_type(req.dim, req.kernel_type),
+        )
+        t_b = time.perf_counter()
+        table.case_encoding_base, table.case_encoding_shift = self._case_encoding_params(table)
+        self.register_external_table(
+            req.dim, req.kernel_type, req.q_order, table,
+            source_box_level=req.source_box_level, provenance=provenance,
+            sumpy_knl=kernel, symmetry_source_direction=recipe.source_direction,
+            # the record keeps double precision whatever dtype is asked for
+            dtype=np.result_type(np.float64, table_dtype).type,
+        )
+        t_r = time.perf_counter()
+        if np.dtype(table.dtype) != np.dtype(table_dtype):
+            table = _float64_table_as_dtype(table, table_dtype)
+        self.last_compute_timings = {
+            "table_build_s": t_b - t0, "base_tables_s": t_a - t0,
+            "payload_serialize_s": 0.0, "db_write_commit_s": t_r - t_b,
+            "total_s": t_r - t0,
+            "payload_bytes": int((self.last_register_timings or {}).get("payload_bytes", 0)),
+            "builder": "recipe",
+        }
+        return table
+
+    def _compute_and_update_table_for_request(
+        self, req, cl_ctx=None, queue=None, builder="auto", force_recompute=False, **kwargs
+    ):
+        recipe = self._recipe_for_request(req, builder, kwargs)
+        if recipe is not None:
+            return self._assemble_and_store_recipe_table(req, recipe, force_recompute, kwargs)
+
         if self._should_use_identity_builder(req, builder, kwargs):
             from volumential.tables.identity import build_identity_table
 
@@ -1601,7 +1792,7 @@ class NearFieldInteractionTableManager:
             )
             t_r1 = time.perf_counter()
             if np.dtype(table.dtype) != np.dtype(table_dtype):
-                table = _identity_table_as_dtype(table, table_dtype)
+                table = _float64_table_as_dtype(table, table_dtype)
             self.last_compute_timings = {
                 "table_build_s": t_b - t0, "payload_serialize_s": 0.0,
                 "db_write_commit_s": t_r1 - t_r0, "total_s": t_r1 - t0,
@@ -1637,7 +1828,7 @@ class NearFieldInteractionTableManager:
         if _uses_tensor_component_symmetry(bundle.sumpy_kernel):
             ckw["tensor_symmetry_version"] = 1
 
-        if self._keeps_record_from_duffy_build(req):
+        if self._keeps_record_from_duffy_build(req, kwargs):
             logger.info(
                 "Built the table %s by Duffy quadrature without storing it: keeping automatic builder's record",
                 _describe_slot(req),
