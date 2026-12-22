@@ -28,7 +28,6 @@ from loopty import (
     Real,
     Rows,
     Schedule,
-    Scratch,
     dims,
     kernel,
     let,
@@ -458,10 +457,10 @@ def pde_compressed_list1_local_gpu(
     pair_sbox: Arr[Fin[n_b], Fin[max_pairs], Fin[n_active_boxes]],
     pair_case_idx: Arr[Fin[n_b], Fin[max_pairs], Fin[n_cases]],
     pair_scale: Arr[Fin[n_b], Fin[max_pairs], T_val],
-    x_loc: Scratch[Fin[n_b], Fin[max_pairs], Fin[n_src], T_val],
     u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
 ):
     """Cooperative ``__local``-staged GPU List 1 kernel with coalesced ``T_cases_T``."""
+    x_loc = scratch((pair_sbox.dom, pair_sbox.dom[0], src_l2.dom[0]), dtype=T_val)
     for bi in tbox_idx.dom:
         y_loc = scratch(u_H.dom[0], dtype=T_val)
         for h0 in u_H.dom[0]:

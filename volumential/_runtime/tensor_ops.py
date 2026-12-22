@@ -34,7 +34,6 @@ from loopty import (
     Real,
     Rows,
     Schedule,
-    Scratch,
     dims,
     kernel,
     let,
@@ -280,13 +279,13 @@ def transpose_2d_kernel(
 def contract_last_axis_gpu_kernel(
     x: Arr[Fin[outer], Fin[n_in], T_x],
     mat_t: Arr[Fin[n_in], Fin[n_out], T_mat],
-    x_loc: Scratch[Fin[outer], Fin[n_in], T_x],
     out: Arr[Fin[outer], Fin[n_out], T_out],
     *,
     take_real: Const[bool] = False,
     accumulate: Const[bool] = False,
 ):
     """Cooperative ``__local``-staged coalesced GPU contraction for ``inner_size == 1``."""
+    x_loc = scratch((out.dom, mat_t.dom), dtype=T_x)
     for b in out.dom:
         for ps in x.dom[b]:
             x_loc[b, ps] = x[b, ps]
@@ -1046,34 +1045,38 @@ def per_box_absmax_tiled_kernel(
     """Compute per-box ``float32`` absmax scales via a coalesced ``__local`` tile."""
     tile_b = tile_w * n_sub
     n_bt = (nb + tile_b - 1) // tile_b
-    tile_max: Scratch[
-        Fin[n_bt], Fin[n_sub], Fin[tile_w], Fin[tile_w], np.float32
-    ] = scratch((n_bt, n_sub, tile_w, tile_w), np.float32)
+    n_full = n_q // tile_w
+    tile_max = scratch((n_bt, n_sub, tile_w, tile_w), np.float32)
     for bt in tile_max.dom:
         for sub in tile_max.dom[bt]:
             for bi in tile_max.dom[bt, sub]:
                 for lane in tile_max.dom[bt, sub, bi]:
                     b_idx = bt * tile_b + sub * tile_w + bi
-                    if b_idx < nb and lane < n_q:
-                        n_k = (n_q - 1 - lane) // tile_w + 1
-                        tile_max[bt, sub, bi, lane] = reduce_max(
-                            l_abs(x[b_idx, k * tile_w + lane]) for k in Fin[n_k]
-                        )
+                    if b_idx < nb:
+                        if n_full > 0:
+                            full_m = reduce_max(
+                                l_abs(x[b_idx, k * tile_w + lane])
+                                for k in Fin[n_full]
+                            )
+                            if n_full * tile_w + lane < n_q:
+                                tail_m = l_abs(x[b_idx, n_full * tile_w + lane])
+                                tile_max[bt, sub, bi, lane] = where(
+                                    tail_m > full_m, tail_m, full_m
+                                )
+                            else:
+                                tile_max[bt, sub, bi, lane] = full_m
+                        elif lane < n_q:
+                            tile_max[bt, sub, bi, lane] = l_abs(x[b_idx, lane])
+                        else:
+                            tile_max[bt, sub, bi, lane] = np.float32(0.0)
         for sub_o in tile_max.dom[bt]:
             for bo in tile_max.dom[bt, sub_o]:
                 b_out = bt * tile_b + sub_o * tile_w + bo
                 if b_out < nb:
-                    if n_q >= tile_w:
-                        scales[b_out] = reduce_max(
-                            tile_max[bt, sub_o, bo, t]
-                            for t in tile_max.dom[bt, sub_o, bo]
-                        )
-                    elif n_q > 0:
-                        scales[b_out] = reduce_max(
-                            tile_max[bt, sub_o, bo, t2] for t2 in Fin[n_q]
-                        )
-                    else:
-                        scales[b_out] = np.float32(0.0)
+                    scales[b_out] = reduce_max(
+                        tile_max[bt, sub_o, bo, t]
+                        for t in tile_max.dom[bt, sub_o, bo]
+                    )
 
 
 @kernel

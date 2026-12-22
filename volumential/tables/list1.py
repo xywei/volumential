@@ -94,7 +94,6 @@ from loopty import (
     Real,
     Rows,
     Schedule,
-    Scratch,
     dims,
     kernel,
     reduce_sum,
@@ -223,12 +222,12 @@ def list1_canon_csr_cpu_staged(
     pair_mat_id: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_mats]],
     pair_case: Arr[Fin[n_tboxes], Fin[pairs], Fin[n_cases]],
     pair_scale: Arr[Fin[n_tboxes], Fin[pairs], np.float64],
-    x_s: Scratch[Fin[n_tboxes], Fin[max_pairs], Fin[n_q], T_work],
     y_t: Arr[Fin[n_tboxes], Fin[n_q], T_work],
     *,
     accumulate: Const[bool] = True,
 ):
     """Accumulate canonical-orbit List 1 CSR pairs into contiguous ``y_t`` and scatter once."""
+    x_s = scratch((target_gather_idx.dom, max_pairs, case_inv_perm.dom[0]), dtype=T_work)
     for ti in target_gather_idx.dom:
         for t0 in target_gather_idx.dom[ti]:
             y_t[ti, t0] = 0.0
@@ -326,13 +325,16 @@ def list1_canon_local_gpu(
     pair_mat_id: Arr[Fin[n_b], Fin[max_pairs], Fin[n_mats]],
     pair_case: Arr[Fin[n_b], Fin[max_pairs], Fin[n_cases]],
     pair_scale: Arr[Fin[n_b], Fin[max_pairs], np.float64],
-    x_loc: Scratch[Fin[n_b], Fin[max_pairs], Fin[n_q], T_work],
     *,
+    work_dtype: Const[str] = "float64",
     accumulate: Const[bool] = False,
 ):
     """Cooperative ``__local``-staged GPU List 1 kernel with coalesced ``canon_mats``."""
+    x_loc = scratch(
+        (pair_sbox.dom, pair_sbox.dom[0], case_inv_perm.dom[0]), dtype=work_dtype
+    )
     for bi in target_gather_idx.dom:
-        y_loc = scratch(target_gather_idx.dom[bi], dtype=T_work)
+        y_loc = scratch(target_gather_idx.dom[bi], dtype=work_dtype)
         for t0 in target_gather_idx.dom[bi]:
             y_loc[t0] = 0.0
         for p in pair_sbox.dom[bi]:
@@ -461,7 +463,9 @@ def list1_canon_local_gpu_schedule(
             f"n_q_cap and wg_size must be >= 1, got {n_q_cap!r}, {wg_size!r}"
         )
     w_dt = np.dtype(work_dtype)
-    k = list1_canon_local_gpu.specialize(T_work=w_dt, accumulate=bool(accumulate))
+    k = list1_canon_local_gpu.specialize(
+        work_dtype=w_dt.name, accumulate=bool(accumulate)
+    )
     return (
         Schedule(k, target="opencl")
         .assume(k.n_q <= nq_cap)

@@ -258,7 +258,7 @@ schedules (see {doc}`loopty-kernels` for the annotation vocabulary).
 ### CPU staged kernel (`list1_canon_csr_cpu_staged`)
 
 On OpenCL CPUs, `list1_canon_csr_cpu_staged` gathers and scales each pair's
-source modes once into a `Scratch` window `x_s` that
+source modes once into a body-local `scratch(...)` window `x_s` that
 `list1_canon_csr_cpu_staged_schedule` contracts into private register/L1 memory
 (`.contract(kern.x_s, lambda ti, p, s: s, memory="private")`), reusing the
 gathered source vector across all $q^d$ target nodes in the target box:
