@@ -17,6 +17,8 @@ Covers batched multi-RHS (``K`` simultaneous source densities) across:
 
 from __future__ import annotations
 
+import gc
+
 import numpy as np
 import pytest
 from lanky.ledger import Status
@@ -158,22 +160,34 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
         (
             tables_list1.list1_canon_csr_batch.specialize(tile_k=4),
             (
-                tables_list1.list1_canon_csr_batch_schedule("cpu", 1, 4),
-                tables_list1.list1_canon_csr_batch_schedule("gpu", 64, 4),
+                tables_list1.list1_canon_csr_batch_schedule(
+                    "cpu", tile_k=4, wg_size=1
+                ),
+                tables_list1.list1_canon_csr_batch_schedule(
+                    "gpu", tile_k=4, wg_size=64
+                ),
             ),
         ),
         (
             tables_list1.list1_implicit_b2_csr_batch.specialize(tile_k=4),
             (
-                tables_list1.list1_implicit_b2_csr_batch_schedule(4, "cpu", 1, 4),
-                tables_list1.list1_implicit_b2_csr_batch_schedule(4, "gpu", 16, 4),
+                tables_list1.list1_implicit_b2_csr_batch_schedule(
+                    4, "cpu", tile_k=4, wg_size=1
+                ),
+                tables_list1.list1_implicit_b2_csr_batch_schedule(
+                    4, "gpu", tile_k=4, wg_size=16
+                ),
             ),
         ),
         (
             tables_list1.list1_implicit_b3_csr_batch.specialize(tile_k=4),
             (
-                tables_list1.list1_implicit_b3_csr_batch_schedule(2, "cpu", 1, 4),
-                tables_list1.list1_implicit_b3_csr_batch_schedule(2, "gpu", 8, 4),
+                tables_list1.list1_implicit_b3_csr_batch_schedule(
+                    2, "cpu", tile_k=4, wg_size=1
+                ),
+                tables_list1.list1_implicit_b3_csr_batch_schedule(
+                    2, "gpu", tile_k=4, wg_size=8
+                ),
             ),
         ),
     ):
@@ -667,6 +681,8 @@ def _assert_dmk_batch_parity(
         out_dev,
     ):
         assert np.linalg.norm(cand - refs) / denom < tol
+    solver.free_workspace()
+    gc.collect()
 
 
 @pytest.mark.parametrize("dim", [2, 3])
