@@ -876,8 +876,10 @@ def test_a_recipe_record_is_refused_to_a_kernel_without_a_recipe(
     assert find_recipe(mixed) is None
     with _manager(tmp_path) as mgr:
         mgr.get_table(2, "mine", 1, sumpy_knl=_source(2, 0))
-        with pytest.raises(KeyError, match="another kernel"):
-            mgr.load_saved_table(2, "mine", 1, sumpy_knl=mixed)
+        # the 3D derivative has the same recipe, for tables of its own dimension
+        for other in (mixed, _source(3, 0)):
+            with pytest.raises(KeyError, match="another kernel"):
+                mgr.load_saved_table(2, "mine", 1, sumpy_knl=other)
         # a rebuild, which Duffy quadrature refuses for this kernel
         with pytest.raises(ValueError, match="mixed source/target derivatives"):
             mgr.get_table(2, "mine", 1, queue=fp64_queue, sumpy_knl=mixed)

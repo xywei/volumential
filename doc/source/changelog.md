@@ -31,9 +31,10 @@ Tables and numerics
   well, so it grows by one table for each axis used. A Duffy request for a
   slot that holds a recipe's record builds its table on every call and does
   not replace the record. An older install sharing the cache cannot load the
-  double-precision record for a `float32` or `complex64` request: it rebuilds
-  the table by Duffy quadrature, or raises if the cache is read-only; give
-  the two installs a cache file each. Pass `builder="duffy"` or a `build_config` to keep
+  double-precision record for a `float32` or `complex64` request, nor a
+  directional derivative's record for a request that gives the direction only
+  as a kernel argument: it rebuilds the table by Duffy quadrature, or raises
+  if the cache is read-only; give the two installs a cache file each. Pass `builder="duffy"` or a `build_config` to keep
   Duffy quadrature. The cache schema stays 5.0
   ({ref}`requests-auto-builds-by-recipe`).
 

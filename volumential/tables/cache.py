@@ -1504,7 +1504,10 @@ class NearFieldInteractionTableManager:
             if sknl is None:  # the slot's name is all the request gives
                 return kwargs
             recipe = find_recipe(sknl, source_direction=source_direction_from_options(sknl, kwargs))
-        if recipe is None or loaded_kwargs.get("provenance_terms") != recipe.expression:
+        if (
+            recipe is None or recipe.dim != req.dim
+            or loaded_kwargs.get("provenance_terms") != recipe.expression
+        ):
             raise KeyError("cached table was assembled for another kernel")
         if recipe.source_direction is None:
             return kwargs
