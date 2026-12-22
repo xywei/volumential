@@ -28,6 +28,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "volumential.fmm.pde_conforming.config",
         "normalize_pde_conforming_config",
     ),
+    "resolve_orbit_svd_tol": (
+        "volumential.fmm.pde_conforming.config",
+        "resolve_orbit_svd_tol",
+    ),
+    "select_fmm_order": (
+        "volumential.fmm.pde_conforming.config",
+        "select_fmm_order",
+    ),
+    "select_list4_upsampling": (
+        "volumential.fmm.pde_conforming.config",
+        "select_list4_upsampling",
+    ),
     "BasePDEConformingEngine": (
         "volumential.fmm.pde_conforming.engine",
         "BasePDEConformingEngine",
@@ -96,7 +108,10 @@ __all__ = [
     "pde_parity_matvec_out_scale",
     "pde_parity_matvec_out_scale_schedule",
     "pde_parity_matvec_schedule",
+    "resolve_orbit_svd_tol",
     "select_chebyshev_mode_indices",
+    "select_fmm_order",
+    "select_list4_upsampling",
 ]
 
 

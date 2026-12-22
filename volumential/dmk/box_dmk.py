@@ -517,8 +517,16 @@ class BoxDMKLocalEvaluator:
                 self_mask = np.zeros(0, dtype=bool)
             self_ids, nbr_ids = np.flatnonzero(self_mask), np.flatnonzero(~self_mask)
             self._n_self_modes, self._n_nbr_modes = int(self_ids.size), int(nbr_ids.size)
+            def _upload_3d_with_t_cache(arr_3d: np.ndarray) -> cla.Array:
+                arr_c = np.ascontiguousarray(arr_3d, dtype=real_dtype)
+                dev = cla.to_device(queue, arr_c)
+                dev._vol_cached_t3d_dev = cla.to_device(
+                    queue, np.ascontiguousarray(arr_c.transpose(0, 2, 1))
+                )
+                return dev
+
             self._self_a0_dev = (
-                cla.to_device(queue, np.ascontiguousarray(mats_host[self_ids, 1], dtype=real_dtype))
+                _upload_3d_with_t_cache(mats_host[self_ids, 1])
                 if self._n_self_modes > 0
                 else None
             )
@@ -527,9 +535,9 @@ class BoxDMKLocalEvaluator:
                 if self._n_self_modes > 0
                 else None
             )
-            self._a0_dev = cla.to_device(queue, np.ascontiguousarray(mats_host[nbr_ids, 1], dtype=real_dtype))
-            self._am_dev = cla.to_device(queue, np.ascontiguousarray(mats_host[nbr_ids, 2], dtype=real_dtype))
-            self._ap_dev = cla.to_device(queue, np.ascontiguousarray(mats_host[nbr_ids, 0], dtype=real_dtype))
+            self._a0_dev = _upload_3d_with_t_cache(mats_host[nbr_ids, 1])
+            self._am_dev = _upload_3d_with_t_cache(mats_host[nbr_ids, 2])
+            self._ap_dev = _upload_3d_with_t_cache(mats_host[nbr_ids, 0])
             self._c_weights_dev = cla.to_device(queue, np.ascontiguousarray(c_uni[nbr_ids], dtype=real_dtype))
             self._nbr_minus_dev, self._has_minus_dev = _upload_split_neighbors(queue, nm_list)
             self._nbr_plus_dev, self._has_plus_dev = _upload_split_neighbors(queue, np_list)

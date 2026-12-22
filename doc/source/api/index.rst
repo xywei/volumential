@@ -173,7 +173,22 @@ Module map
     sweeps, and precomputed heat-semigroup asymptotic tail corrections for
     2D/3D Laplace and Yukawa.
 
-7. Pytential interoperability
+7. Mixed-precision Krylov and integral-equation solvers
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* :mod:`volumential.solvers` — mixed-precision Flexible GMRES (FGMRES) and
+  iterative refinement for second-kind volume integral equations:
+
+  * :mod:`volumential.solvers.mixed_precision` —
+    :func:`~volumential.solvers.mixed_precision.fgmres` (host and
+    GPU-resident :class:`pyopencl.array.Array` Krylov bases with DGKS
+    reorthogonalization),
+    :func:`~volumential.solvers.mixed_precision.mixed_precision_fgmres`,
+    :func:`~volumential.solvers.mixed_precision.mixed_precision_iterative_refinement`,
+    :func:`~volumential.solvers.mixed_precision.solve_volume_ie_mixed_precision`,
+    and :class:`~volumential.solvers.mixed_precision.MixedPrecisionSolveResult`.
+
+8. Pytential interoperability
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 * :mod:`volumential.source` — first-class :mod:`pytential` volume-potential
@@ -186,7 +201,7 @@ Module map
   preprocessor (:class:`~volumential.source.VolumePotentialPreprocessor`), and
   symbolic helper (:func:`~volumential.source.V`).
 
-8. Layer-0 runtime utilities
+9. Layer-0 runtime utilities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 * ``volumential._runtime`` — private Layer-0 OpenCL device/context/timing

@@ -1157,7 +1157,7 @@ def make_volume_fmm_wrangler(
     near_field_table: Any,
     quad_order: int,
     *,
-    fmm_order: int | None = None,
+    fmm_order: int | Literal["auto"] | None = None,
     fmm_level_to_order: Callable[..., int] | None = None,
     backend: Literal["sumpy", "fmmlib"] = "sumpy",
     dtype: Any = None,
@@ -1168,6 +1168,7 @@ def make_volume_fmm_wrangler(
     precision: str | None = None,
     precision_tol: float | None = None,
     precision_policy: Any = None,
+    list4_upsampling: float | Literal["auto"] | None = None,
     exclude_self: bool = True,
     traversal_mode: Literal[
         "boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"
@@ -1200,8 +1201,11 @@ def make_volume_fmm_wrangler(
     quad_order:
         1D Gauss-Legendre quadrature order per box axis (``>= 1``).
     fmm_order:
-        Optional constant multipole/local expansion order (mutually exclusive
-        with *fmm_level_to_order*).
+        Optional constant multipole/local expansion order, or ``"auto"`` to
+        calibrate via :func:`~volumential.fmm.pde_conforming.config.select_fmm_order`
+        (mutually exclusive with *fmm_level_to_order*). When omitted and
+        ``precision="auto"`` or *precision_tol* is supplied, automatically
+        calibrates the far-field order from the target tolerance.
     fmm_level_to_order:
         Optional callable ``(kernel, kernel_args, tree, level) -> int``.
     backend:
@@ -1229,6 +1233,11 @@ def make_volume_fmm_wrangler(
     precision_policy:
         Optional :class:`~volumential._runtime.precision.PrecisionPolicy`
         governing auto tolerance thresholds and dynamic-range fallback.
+    list4_upsampling:
+        Optional List 4 upsampling factor (``>= 1``, where ``1`` disables
+        upsampling), or ``"auto"`` to select via
+        :func:`~volumential.fmm.pde_conforming.config.select_list4_upsampling`
+        from the active accuracy tolerance.
     exclude_self:
         Whether to exclude coincident self interactions in direct P2P
         (default ``True``).
@@ -1312,24 +1321,6 @@ def make_volume_fmm_wrangler(
             "target_kernels must share a single base kernel"
         ) from exc
 
-    if fmm_level_to_order is not None:
-        level_to_order = fmm_level_to_order
-    else:
-        const_order = (
-            int(fmm_order)
-            if fmm_order is not None
-            else min(16, max(10, 2 * int(quad_order) + 4))
-        )
-
-        def level_to_order(
-            kernel: Any,
-            kernel_args: Any,
-            tree: Any,
-            level: int,
-            _order: int = const_order,
-        ) -> int:
-            return _order
-
     kernel_kwargs = (
         dict(kernel_extra_kwargs) if kernel_extra_kwargs is not None else {}
     )
@@ -1344,6 +1335,10 @@ def make_volume_fmm_wrangler(
     from volumential._runtime.precision import (
         device_supports_fp16,
         resolve_precision,
+    )
+    from volumential.fmm.pde_conforming.config import (
+        select_fmm_order,
+        select_list4_upsampling,
     )
 
     if precision is not None or precision_tol is not None or precision_policy is not None:
@@ -1410,6 +1405,16 @@ def make_volume_fmm_wrangler(
         if isinstance(pde_conforming, Mapping)
         else getattr(pde_conforming, "precision_policy", None)
     )
+    eff_pde_fmm_order = (
+        pde_conforming.get("fmm_order")
+        if isinstance(pde_conforming, Mapping)
+        else getattr(pde_conforming, "fmm_order", None)
+    )
+    eff_pde_list4 = (
+        pde_conforming.get("list4_upsampling")
+        if isinstance(pde_conforming, Mapping)
+        else getattr(pde_conforming, "list4_upsampling", None)
+    )
     active_prec = eff_pde_prec if eff_pde_prec is not None else precision
     active_tol = eff_pde_tol if eff_pde_tol is not None else precision_tol
     active_pol = eff_pde_pol if eff_pde_pol is not None else precision_policy
@@ -1428,6 +1433,82 @@ def make_volume_fmm_wrangler(
             is_complex=is_complex_knl,
             policy=active_pol,
         )
+
+    # Resolve far-field expansion order (explicit int, callable, or tolerance-adaptive).
+    tree_ref = getattr(traversal, "tree", None)
+    dim_ref = int(
+        getattr(fmm_kernel, "dim", getattr(tree_ref, "dimensions", 3))
+    )
+    root_ext_ref = getattr(tree_ref, "root_extent", None)
+    req_fmm_order = fmm_order if fmm_order is not None else eff_pde_fmm_order
+    auto_fmm_order_active = False
+    resolved_const_order: int | None = None
+
+    if fmm_level_to_order is not None:
+        level_to_order = fmm_level_to_order
+    else:
+        if req_fmm_order == "auto" or (
+            req_fmm_order is None
+            and (
+                precision == "auto"
+                or precision_tol is not None
+                or eff_pde_prec == "auto"
+                or eff_pde_tol is not None
+            )
+        ):
+            auto_fmm_order_active = True
+            if active_tol is not None:
+                order_tol = float(active_tol)
+            elif wrangler_prec_report is not None:
+                tier_tol_map = {
+                    "fp16": 1e-2,
+                    "fp32": 1e-5,
+                    "mixed": 1e-5,
+                    "fp64": 1e-5 if int(quad_order) <= 4 else 1e-9,
+                }
+                order_tol = tier_tol_map.get(
+                    wrangler_prec_report.resolved,
+                    1e-5 if int(quad_order) <= 4 else 1e-9,
+                )
+            else:
+                order_tol = 1e-5 if int(quad_order) <= 4 else 1e-9
+            box_ext_l2 = (
+                0.25 * float(root_ext_ref) if root_ext_ref is not None else None
+            )
+            const_order = select_fmm_order(
+                order_tol,
+                dim_ref,
+                tknls,
+                kernel_extra_kwargs=kernel_kwargs,
+                box_extent=box_ext_l2,
+            )
+        elif req_fmm_order is not None:
+            if isinstance(req_fmm_order, str):
+                raise ValueError(
+                    f"unknown fmm_order={req_fmm_order!r}; expected 'auto', a positive int, or None"
+                )
+            if isinstance(req_fmm_order, bool) or not isinstance(
+                req_fmm_order, (int, np.integer)
+            ):
+                raise TypeError(
+                    f"fmm_order must be an int, 'auto', or None, got {type(req_fmm_order).__name__}"
+                )
+            const_order = int(req_fmm_order)
+            if const_order < 1:
+                raise ValueError(f"fmm_order must be >= 1, got {const_order}")
+        else:
+            const_order = min(16, max(10, 2 * int(quad_order) + 4))
+
+        resolved_const_order = const_order
+
+        def level_to_order(
+            kernel: Any,
+            kernel_args: Any,
+            tree: Any,
+            level: int,
+            _order: int = const_order,
+        ) -> int:
+            return _order
 
     if dtype is None:
         use_fp32_wrangler = (
@@ -1457,6 +1538,41 @@ def make_volume_fmm_wrangler(
     local_factory = partial(local_cls, fmm_kernel)
 
     extra = dict(wrangler_kwargs)
+    req_list4 = (
+        list4_upsampling if list4_upsampling is not None else eff_pde_list4
+    )
+    if req_list4 == "auto" or (
+        req_list4 is None
+        and auto_fmm_order_active
+        and active_tol is not None
+    ):
+        l4_tol = (
+            float(active_tol)
+            if active_tol is not None
+            else (
+                1e-2
+                if (
+                    wrangler_prec_report is not None
+                    and wrangler_prec_report.resolved == "fp16"
+                )
+                else (
+                    1e-5
+                    if (
+                        wrangler_prec_report is not None
+                        and wrangler_prec_report.resolved in ("fp32", "mixed")
+                    )
+                    else 1e-9
+                )
+            )
+        )
+        extra["list4_upsampling"] = select_list4_upsampling(l4_tol, dim=dim_ref)
+    elif req_list4 is not None:
+        if isinstance(req_list4, str):
+            raise ValueError(
+                f"unknown list4_upsampling={req_list4!r}; expected 'auto', a float >= 1, or None"
+            )
+        extra["list4_upsampling"] = req_list4
+
     if backend == "sumpy":
         from volumential.fmm.sumpy import (
             FPNDSumpyExpansionWrangler,
@@ -1511,6 +1627,8 @@ def make_volume_fmm_wrangler(
         )
         if wrangler_prec_report is not None:
             wrangler_sumpy.precision_report = wrangler_prec_report
+        if resolved_const_order is not None:
+            wrangler_sumpy.selected_fmm_order = resolved_const_order
         return wrangler_sumpy
 
     from volumential.fmm.fmmlib import (
@@ -1541,6 +1659,8 @@ def make_volume_fmm_wrangler(
     )
     if wrangler_prec_report is not None:
         wrangler_fmmlib.precision_report = wrangler_prec_report
+    if resolved_const_order is not None:
+        wrangler_fmmlib.selected_fmm_order = resolved_const_order
     return wrangler_fmmlib
 
 

@@ -17,6 +17,7 @@ derivative_support
 fractional-laplacian
 free-space-components
 dmk-solver
+mixed-precision-solvers
 pytential-interop
 supported-kernels
 ```
@@ -45,6 +46,10 @@ visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
 - {doc}`dmk-solver` introduces Dual-Space Multilevel Kernel-Splitting (DMK),
   table-free Box-DMK, and optional Flatiron `dmk` / `BoxDMK` bridges across
   Laplace, Yukawa, Stokes, Helmholtz, and 3D Maxwell.
+- {doc}`mixed-precision-solvers` shows how to solve second-kind volume integral
+  equations to full `FP64` accuracy using mixed-precision Flexible GMRES
+  (FGMRES) and iterative refinement with `fp32` / `fp16_mixed` inner DMK or
+  PDE-conforming FMM preconditioners.
 - {doc}`pytential-interop` explains how to use
   {class}`~volumential.source.VolumePotentialSource`,
   {func}`~volumential.source.V`,
