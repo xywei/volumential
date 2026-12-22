@@ -1124,6 +1124,31 @@ def _permute_refl_mask_out(refl_in: int, pi: Sequence[int]) -> int:
     return out
 
 
+def is_orbit_svd_profitable(
+    n_src: int,
+    n_tgt: int,
+    rank: int,
+    *,
+    rank_ratio: float = 0.65,
+) -> bool:
+    """Return ``True`` when factored SVD matmul beats dense FLOPs.
+
+    Checks the strict FLOP-profitability inequality
+    ``rank * (n_src + n_tgt) < rank_ratio * (n_src * n_tgt)`` so high-rank
+    orbits remain dense instead of paying two-stage matmul and launch overhead.
+
+    :arg n_src: Number of active source Chebyshev modes.
+    :arg n_tgt: Number of target harmonic/conforming modes.
+    :arg rank: Truncated singular-value rank ``r``.
+    :arg rank_ratio: Maximum ratio of factored to dense FLOPs (default ``0.65``).
+    :returns: ``True`` if factored SVD application is FLOP-profitable.
+    """
+    ns, nt, r = int(n_src), int(n_tgt), int(rank)
+    if ns <= 0 or nt <= 0 or r < 0:
+        return False
+    return float(r * (ns + nt)) < float(rank_ratio) * float(ns * nt)
+
+
 def _svd_compress_orbit_matrix(
     t_orb: np.ndarray,
     *,
@@ -1133,20 +1158,21 @@ def _svd_compress_orbit_matrix(
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Return ``(U_orb, V_orb)`` if *t_orb* compresses below *svd_rank_ratio*."""
     n_src, n_tgt = int(t_orb.shape[0]), int(t_orb.shape[1])
-    denom = n_src + n_tgt
-    if denom <= 0 or t_orb.size == 0:
+    if n_src <= 0 or n_tgt <= 0 or t_orb.size == 0:
         return None
-    r_max = math.ceil(float(svd_rank_ratio) * float(n_src * n_tgt) / denom) - 1
-    if r_max <= 0:
+    if not is_orbit_svd_profitable(n_src, n_tgt, 1, rank_ratio=svd_rank_ratio):
         return None
-    u_m, s_v, vh_m = np.linalg.svd(t_orb, full_matrices=False)
+    work_dt = np.complex128 if np.iscomplexobj(t_orb) else np.float64
+    u_m, s_v, vh_m = np.linalg.svd(
+        np.asarray(t_orb, dtype=work_dt), full_matrices=False
+    )
     if s_v.size == 0 or float(s_v[0]) == 0.0:
         return (
             np.zeros((n_src, 0), dtype=out_dtype),
             np.zeros((0, n_tgt), dtype=out_dtype),
         )
     r_val = int(np.sum(s_v > float(svd_tol) * float(s_v[0])))
-    if r_val > r_max:
+    if not is_orbit_svd_profitable(n_src, n_tgt, r_val, rank_ratio=svd_rank_ratio):
         return None
     u_orb = np.ascontiguousarray(
         (u_m[:, :r_val] * s_v[None, :r_val]).astype(out_dtype, copy=False)
@@ -1723,6 +1749,7 @@ __all__ = [
     "default_projected_cache_dir",
     "get_or_build_projected_table",
     "get_use_projected_cache",
+    "is_orbit_svd_profitable",
     "load_projected_table",
     "make_projected_table_key",
     "parallel_unpack_orbits",

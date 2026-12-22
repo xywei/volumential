@@ -82,6 +82,7 @@ from volumential.fmm.pde_conforming.config import (
     PDEConformingConfig,
     _ParsedPDEKernel,
     _parse_pde_kernel,
+    resolve_orbit_svd_tol,
 )
 from volumential.fmm.pde_conforming.kernels import (
     PDEList1CPUPlan,
@@ -1071,6 +1072,7 @@ class BasePDEConformingEngine:
         S_up_unit_by_alpha: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]],
         S_up_lev_by_alpha: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray]],
         use_svd_attempt: bool,
+        svd_tol: float | None = None,
         use_orbit_resident: bool = False,
         modes_src_act: Sequence[tuple[int, ...]] | None = None,
         tgt_parities: Sequence[int] | None = None,
@@ -1193,7 +1195,7 @@ class BasePDEConformingEngine:
                 inv_scale_factor=inv_scale_factor,
                 out_dtype=self.dtype,
                 n_comp_cases=n_comp_cases,
-                svd_tol=cfg.list1_svd_tol if use_svd_attempt else None,
+                svd_tol=svd_tol if use_svd_attempt else None,
                 svd_rank_ratio=cfg.list1_svd_rank_ratio,
                 use_fp16_storage=self._use_fp16_storage,
                 queue=queue,
@@ -1285,7 +1287,7 @@ class BasePDEConformingEngine:
             sw_tbl=sw_tbl if use_svd_attempt else None,
             R_H_base_unit=R_H_base_unit if use_svd_attempt else None,
             R_H_base_by_lev=R_H_base_by_lev if use_svd_attempt else None,
-            svd_tol=cfg.list1_svd_tol if use_svd_attempt else None,
+            svd_tol=svd_tol if use_svd_attempt else None,
             svd_rank_ratio=cfg.list1_svd_rank_ratio,
             svd_factors_out=svd_factors_host if use_svd_attempt else None,
             dense_cases_out=dense_cases_host if use_svd_attempt else None,
@@ -1728,7 +1730,16 @@ class BasePDEConformingEngine:
                         S_up_lev_by_alpha[(lv, d_a)] = pair
 
         sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)
-        use_svd_attempt = dim == 3 and q >= 8 and cfg.list1_svd_tol is not None
+        eff_svd_tol = resolve_orbit_svd_tol(
+            cfg.orbit_svd_tol,
+            precision_mode=self.precision_mode,
+            precision_tol=cfg.precision_tol,
+            list1_svd_tol=cfg.list1_svd_tol,
+            dim=dim,
+            quad_order=q,
+        )
+        self.resolved_orbit_svd_tol: float | None = eff_svd_tol
+        use_svd_attempt = eff_svd_tol is not None
         R_H_base_unit = (
             np.ascontiguousarray(np.linalg.qr(V_H_base_unit, mode="r"))
             if (use_svd_attempt and not use_orbit_resident and is_homogeneous and V_H_base_unit is not None)
@@ -1771,6 +1782,7 @@ class BasePDEConformingEngine:
                 S_up_unit_by_alpha=S_up_unit_by_alpha,
                 S_up_lev_by_alpha=S_up_lev_by_alpha,
                 use_svd_attempt=use_svd_attempt,
+                svd_tol=eff_svd_tol,
                 use_orbit_resident=use_orbit_resident,
                 modes_src_act=modes_src_act,
                 tgt_parities=tgt_par_eff,
@@ -1809,14 +1821,17 @@ class BasePDEConformingEngine:
         )
         st0 = target_states[0]
         if st0.orbit_tables is not None and st0.orbit_tables.uses_svd:
+            self.orbit_svd_ranks: dict[int, int] = dict(st0.orbit_tables.svd_orbit_ranks)
             self.svd_case_ranks = {
                 cid: int(st0.orbit_tables.svd_orbit_ranks[int(st0.orbit_tables.case_orbit_id[cid])])
                 for cid in range(st0.n_comp_cases)
                 if int(st0.orbit_tables.case_orbit_id[cid]) in st0.orbit_tables.svd_orbit_ranks
             }
         elif st0.svd_factors is not None:
+            self.orbit_svd_ranks = {}
             self.svd_case_ranks = dict(st0.svd_factors.ranks)
         else:
+            self.orbit_svd_ranks = {}
             self.svd_case_ranks = {}
 
         self._target_states = target_states
