@@ -175,7 +175,7 @@ class DistancePowerChannel:
 
     @property
     def degree(self) -> int:
-        """Degree of homogeneity: the exponent (1), one less for a derivative."""
+        """Degree of homogeneity, the exponent (1) or one less for a derivative."""
         return int(self.power) - (self.target_derivative is not None)
 
     @property
@@ -344,7 +344,7 @@ class DistancePowerLogChannel:
 
     @property
     def degree(self) -> int:
-        """Degree up to the log term: the exponent (2), one less for a derivative."""
+        """Degree up to the log term, the exponent (2) or one less for a derivative."""
         return int(self.power) - (self.target_derivative is not None)
 
     @property
