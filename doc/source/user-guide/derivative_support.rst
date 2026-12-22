@@ -57,7 +57,9 @@ Current Support Matrix
        full/reduced-table guards, and derivative payload reconstruction.
    * - Near-field table generation
      - Biharmonic 2D/3D
-     - Supported for axis derivatives, one table per source box level.
+     - Supported for axis derivatives, one table per source box level. Second
+       axis derivatives have tables of their own (``Biharmonic-Dxy`` and so on)
+       as bases for other kernels' tables; volume potentials do not use them.
      - Supported for axis derivatives and fixed directional source derivatives,
        one table per source box level.
      - Not covered by a test.

@@ -397,7 +397,7 @@ class PowerLogHessianChannel:
 
     @property
     def has_log_term(self) -> bool:
-        """Whether a change of length adds a term: for ``j = k``."""
+        """Whether a change of length adds a term, as it does for ``j = k``."""
         return self.is_diagonal
 
     @property

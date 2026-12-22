@@ -11,6 +11,22 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#375](https://github.com/xywei/volumential/pull/375): build the second
+  target derivatives of the biharmonic potential by the identity builder, in 2D
+  (`Biharmonic-Dxx`, `Biharmonic-Dxy`, `Biharmonic-Dyy`) and 3D (those and
+  `Biharmonic-Dxz`, `Biharmonic-Dyz`, `Biharmonic-Dzz`), at orders 1 to 16.
+  They are bases for the tables of other kernels, such as the Stokeslet's.
+  {func}`~volumential.tables.identity.layout.build_identity_table` and the table
+  manager take them by name; the names are not listed among the supported
+  kernels, and no volume potential uses them yet. The hardest rows found
+  are within 2.1e-13 (3D) and 3.9e-14 (2D) of the reference integrals, relative
+  to the builder's table scale ({doc}`benchmarks/identity-biharmonic`).
+  **What changes for existing callers:** these names now belong to these
+  kernels. A request for one of them without a `sumpy_knl` raised an error
+  before. One with this kernel as `sumpy_knl` and no `build_config` is now
+  built by the identity instead of Duffy quadrature. Existing tables are
+  bitwise the same as before, and the cache schema stays 5.0.
+
 : [#368](https://github.com/xywei/volumential/pull/368): build the first
   derivatives of the biharmonic potential by the identity builder, in 2D
   (`Biharmonic-Dx`, `Biharmonic-Dy`) and 3D (those and `Biharmonic-Dz`), and
