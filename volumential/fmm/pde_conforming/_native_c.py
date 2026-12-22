@@ -1033,7 +1033,7 @@ def run_compressed_list1_csr_native_c(
         src_l2=np.ascontiguousarray(src_l2, dtype=u_h.dtype),
         T_cases_T=np.ascontiguousarray(t_cases_t, dtype=u_h.dtype),
         pair_sbox=Rows(sbox_i32, offsets=starts_i32),
-        pair_cid=Rows(
+        pair_case_idx=Rows(
             np.ascontiguousarray(pair_cid[:n_pairs], dtype=np.int32),
             offsets=starts_i32,
         ),

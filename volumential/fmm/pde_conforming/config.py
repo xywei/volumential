@@ -232,6 +232,7 @@ class PDEConformingConfig:
             None if (self.use_native_c and self.backend == "opencl") else self.backend,
             use_native_c=self.use_native_c,
         )
+        object.__setattr__(self, "backend", resolved_backend)
         if resolved_backend == "loopty-c" and not native_c_available():
             raise NativeCUnavailableError(
                 "PDEConformingConfig(backend='loopty-c') requires a working C99 compiler; "

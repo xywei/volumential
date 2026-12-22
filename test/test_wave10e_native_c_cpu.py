@@ -16,6 +16,8 @@ Covers:
 
 from __future__ import annotations
 
+import gc
+
 import numpy as np
 import pytest
 from lanky.ledger import Status
@@ -497,6 +499,8 @@ def test_vol_box_dmk_native_c_parity_and_zero_pocl_launches(
                 f"expected 0 PoCL/OpenCL kernel launches, saw {launches}"
             )
             np.testing.assert_allclose(u_nc_warm, u_nc, rtol=1e-14, atol=1e-14)
+        del s_cl, s_nc
+        gc.collect()
 
 
 @pytest.mark.parametrize(
@@ -604,3 +608,5 @@ def test_pde_conforming_orbit_list1_native_c_parity_and_zero_pocl_launches(
     u_wrap = u_wrap_dev[: fix["n_tboxes"]].get(queue=queue)
     rel_w = float(np.linalg.norm(u_wrap - u_cl) / np.linalg.norm(u_cl))
     assert rel_w < tol
+    del fix, orbit_plan, src_dev, u_cl_dev, u_wrap_dev
+    gc.collect()

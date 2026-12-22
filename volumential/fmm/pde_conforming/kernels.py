@@ -3760,7 +3760,11 @@ def run_orbit_resident_list1(
                 pair_sbox=sbox_h,
                 n_pairs=n_pairs,
             )
-            cp_evt = cl.enqueue_copy(queue, u_H_dev.data, u_h)
+            if not u_H_dev.flags.c_contiguous:
+                raise ValueError("native-c orbit output must be C-contiguous")
+            cp_evt = cl.enqueue_copy(
+                queue, u_H_dev.base_data, u_h, dst_offset=int(u_H_dev.offset)
+            )
             u_H_dev.add_event(cp_evt)
             return cp_evt
 

@@ -1804,8 +1804,15 @@ def _coerce_to_tree_host(
     if host.shape != expected_shape:
         raise ValueError(f"{name} has shape {host.shape}, expected {expected_shape}")
     if not in_tree_order:
+        # Promote float16 (unsupported as a C99 pointer dtype) before native gather,
+        # preserving the wider local dtype when mixed precision is active.
+        perm_dt = (
+            (local_dtype if local_dtype is not None else target_dtype)
+            if np.dtype(host.dtype) == np.dtype(np.float16)
+            else host.dtype
+        )
         if flatten_1d:
-            host_2d = np.ascontiguousarray(host.reshape(1, -1))
+            host_2d = np.ascontiguousarray(host.reshape(1, -1), dtype=perm_dt)
             perm_buf = st.scratch.get(
                 f"in_perm_{name}", (1, st.user_source_ids.size), host_2d.dtype
             )
@@ -1813,7 +1820,7 @@ def _coerce_to_tree_host(
                 host_2d, st.user_source_ids, out=perm_buf
             ).ravel()
         else:
-            host_2d = np.ascontiguousarray(host)
+            host_2d = np.ascontiguousarray(host, dtype=perm_dt)
             perm_buf = st.scratch.get(
                 f"in_perm_{name}",
                 (int(host_2d.shape[0]), st.user_source_ids.size),

@@ -317,6 +317,23 @@ def native_c_available(explicit_cc: str | None = None) -> bool:
     return probe_c_compiler(explicit_cc) is not None
 
 
+@lru_cache(maxsize=1)
+def _host_cpu_fingerprint() -> str:
+    """Return a short hash of host CPU ISA features for native cache isolation."""
+    parts: list[str] = [platform.machine() or "unknown"]
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        with contextlib.suppress(OSError):
+            raw = cpuinfo.read_text(encoding="utf-8", errors="ignore")
+            for line in raw.splitlines():
+                lower = line.lower()
+                if lower.startswith(("flags", "features")):
+                    _, _, vals = line.partition(":")
+                    parts.append(" ".join(sorted(vals.split())))
+                    break
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
 def native_c_cache_dir() -> Path:
     """Return the persistent shared-library cache directory for C kernels."""
     override = os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")
@@ -778,9 +795,14 @@ def compile_native_c_schedule(
     if cached is not None:
         return cached
 
+    cpu_tag = (
+        _host_cpu_fingerprint()
+        if (native and caps.supports_march_native)
+        else "generic"
+    )
     key_blob = (
         f"{source_hash}|{caps.compiler}|{caps.version_tag}|"
-        f"{' '.join(flags_tuple)}|{caps.machine}"
+        f"{' '.join(flags_tuple)}|{caps.machine}|{cpu_tag}"
     )
     full_key_hash = hashlib.sha256(key_blob.encode()).hexdigest()[:24]
     safe_prefix = re.sub(r"[^A-Za-z0-9_]+", "_", func_name)[:48]
@@ -964,6 +986,8 @@ def contract_axis_native_c(
             )
         eff_out_dt = np.dtype(out_arr.dtype)
     else:
+        if accumulate:
+            raise ValueError("accumulate=True requires an explicit out array")
         if out_dtype is not None:
             eff_out_dt = np.dtype(out_dtype)
         else:
@@ -1177,18 +1201,18 @@ def scatter_boxes_native_c(
 
 @lru_cache(maxsize=32)
 def _gather_leaf_particles_native_c_kernel(
-    val_dt_str: str, weighted: bool, w_dt_str: str
+    val_dt_str: str, weighted: bool, w_dt_str: str, out_dt_str: str
 ) -> NativeCKernel:
     if weighted:
         k = gather_leaf_particles_weighted_kernel.specialize(
             T_x=np.dtype(val_dt_str),
             T_w=np.dtype(w_dt_str),
-            T_out=np.dtype(val_dt_str),
+            T_out=np.dtype(out_dt_str),
         )
     else:
         k = gather_leaf_particles_kernel.specialize(
             T_x=np.dtype(val_dt_str),
-            T_out=np.dtype(val_dt_str),
+            T_out=np.dtype(out_dt_str),
         )
     sched = Schedule(k, target="c").parallel(k.out.leaf).with_host_isa()
     return compile_native_c_schedule(sched)
@@ -1204,24 +1228,36 @@ def gather_leaf_particles_native_c(
     """Gather (and optionally weight) tree-ordered leaf particles."""
     src_arr = np.ascontiguousarray(src)
     gidx = np.ascontiguousarray(gather_idx, dtype=np.int32)
+    w_arr = np.ascontiguousarray(weights) if weights is not None else None
     n_ch = int(src_arr.shape[0])
     n_leaves, n_q = int(gidx.shape[0]), int(gidx.shape[1])
+    expected_shape = (n_leaves, n_ch, n_q)
+    default_out_dt = (
+        np.result_type(src_arr.dtype, w_arr.dtype)
+        if w_arr is not None
+        else src_arr.dtype
+    )
     if out is None:
-        out_arr = np.empty((n_leaves, n_ch, n_q), dtype=src_arr.dtype)
+        out_arr = np.empty(expected_shape, dtype=default_out_dt)
     else:
         out_arr = out
+        if out_arr.shape != expected_shape:
+            raise ValueError(
+                f"out shape {out_arr.shape} != expected {expected_shape}"
+            )
         if not out_arr.flags.c_contiguous:
             raise ValueError("out must be C-contiguous")
     if out_arr.size == 0:
         return out_arr
-    if weights is not None:
-        w_arr = np.ascontiguousarray(weights)
+    if w_arr is not None:
         knl = _gather_leaf_particles_native_c_kernel(
-            src_arr.dtype.str, True, w_arr.dtype.str
+            src_arr.dtype.str, True, w_arr.dtype.str, out_arr.dtype.str
         )
         knl(values=src_arr, weights=w_arr, gather_idx=gidx, out=out_arr)
     else:
-        knl = _gather_leaf_particles_native_c_kernel(src_arr.dtype.str, False, "")
+        knl = _gather_leaf_particles_native_c_kernel(
+            src_arr.dtype.str, False, "", out_arr.dtype.str
+        )
         knl(values=src_arr, gather_idx=gidx, out=out_arr)
     return out_arr
 
@@ -1312,9 +1348,15 @@ def per_box_unscale_native_c(
     b_arr = np.ascontiguousarray(bits, dtype=np.uint16)
     s_arr = np.ascontiguousarray(scales, dtype=np.float32)
     if out is None:
+        if accumulate:
+            raise ValueError("accumulate=True requires an explicit out array")
         out_arr = np.empty(b_arr.shape, dtype=np.float32)
     else:
         out_arr = out
+        if out_arr.shape != b_arr.shape:
+            raise ValueError(
+                f"out shape {out_arr.shape} != expected {b_arr.shape}"
+            )
         if not out_arr.flags.c_contiguous or out_arr.dtype != np.float32:
             raise ValueError("out must be a C-contiguous float32 ndarray")
     if out_arr.size > 0:
@@ -1339,10 +1381,17 @@ def gather_unpack_fp16_boxes_native_c(
     n_sel = int(idx_arr.shape[0])
     n_ch = int(b_arr.shape[1])
     n_q = int(b_arr.shape[2])
+    expected_shape = (n_sel, n_ch, n_q)
     if out is None:
-        out_arr = np.empty((n_sel, n_ch, n_q), dtype=np.float32)
+        if accumulate:
+            raise ValueError("accumulate=True requires an explicit out array")
+        out_arr = np.empty(expected_shape, dtype=np.float32)
     else:
         out_arr = out
+        if out_arr.shape != expected_shape:
+            raise ValueError(
+                f"out shape {out_arr.shape} != expected {expected_shape}"
+            )
         if not out_arr.flags.c_contiguous or out_arr.dtype != np.float32:
             raise ValueError("out must be a C-contiguous float32 ndarray")
     if out_arr.size > 0:
@@ -1364,7 +1413,19 @@ def copy_2d_contiguous_native_c(
 ) -> np.ndarray:
     """Copy a 2D array into a C-contiguous output buffer using Native-C."""
     src_arr = np.ascontiguousarray(src)
-    out_arr = np.empty_like(src_arr) if out is None else out
+    if out is None:
+        out_arr = np.empty_like(src_arr)
+    else:
+        out_arr = out
+        if out_arr.shape != src_arr.shape:
+            raise ValueError(
+                f"out shape {out_arr.shape} != expected {src_arr.shape}"
+            )
+        if not out_arr.flags.c_contiguous or out_arr.dtype != src_arr.dtype:
+            raise ValueError(
+                f"out must be C-contiguous {src_arr.dtype}, "
+                f"got dtype={out_arr.dtype}"
+            )
     if out_arr.size > 0:
         _copy_2d_contiguous_native_c_kernel(src_arr.dtype.str)(
             src=src_arr, out=out_arr
@@ -1385,9 +1446,20 @@ def transpose_2d_native_c(
     """Transpose a 2D factor matrix ``dst[j, i] = src[i, j]`` using Native-C."""
     src_arr = np.ascontiguousarray(src)
     nrows_val, ncols_val = src_arr.shape
-    out_arr = (
-        np.empty((ncols_val, nrows_val), dtype=src_arr.dtype) if out is None else out
-    )
+    expected_shape = (ncols_val, nrows_val)
+    if out is None:
+        out_arr = np.empty(expected_shape, dtype=src_arr.dtype)
+    else:
+        out_arr = out
+        if out_arr.shape != expected_shape:
+            raise ValueError(
+                f"out shape {out_arr.shape} != expected {expected_shape}"
+            )
+        if not out_arr.flags.c_contiguous or out_arr.dtype != src_arr.dtype:
+            raise ValueError(
+                f"out must be C-contiguous {src_arr.dtype}, "
+                f"got dtype={out_arr.dtype}"
+            )
     if out_arr.size > 0:
         _transpose_2d_native_c_kernel(src_arr.dtype.str)(src=src_arr, dst=out_arr)
     return out_arr
@@ -1494,9 +1566,20 @@ def gather_channels_1d_native_c(
     idx_arr = np.ascontiguousarray(indices, dtype=np.int32)
     n_ch = int(src_arr.shape[0])
     n_out = int(idx_arr.shape[0])
-    out_arr = (
-        np.empty((n_ch, n_out), dtype=src_arr.dtype) if out is None else out
-    )
+    expected_shape = (n_ch, n_out)
+    if out is None:
+        out_arr = np.empty(expected_shape, dtype=src_arr.dtype)
+    else:
+        out_arr = out
+        if out_arr.shape != expected_shape:
+            raise ValueError(
+                f"out shape {out_arr.shape} != expected {expected_shape}"
+            )
+        if not out_arr.flags.c_contiguous or out_arr.dtype != src_arr.dtype:
+            raise ValueError(
+                f"out must be C-contiguous {src_arr.dtype}, "
+                f"got dtype={out_arr.dtype}"
+            )
     if out_arr.size > 0:
         _gather_channels_1d_native_c_kernel(src_arr.dtype.str)(
             src=src_arr, indices=idx_arr, out=out_arr
