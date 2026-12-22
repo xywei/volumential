@@ -20,7 +20,6 @@ from __future__ import annotations
 import gc
 
 import numpy as np
-import pytest
 from lanky.ledger import Status
 from loopty import IslOracle, facts_for
 
@@ -194,164 +193,163 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("adaptive", [False, True])
-def test_pde_conforming_and_native_fmm_batch_parity_laplace(
-    fp64_queue, tmp_path, dim: int, adaptive: bool
-) -> None:
-    """Exact FP64 parity for 2D/3D uniform & adaptive Laplace pde_conforming."""
-    queue = fp64_queue
-    ctx = queue.context
-    q_order = 4
-    level = 2 if (dim == 2 or not adaptive) else 1
-    w_np, tree, trav = _build_mesh(
-        ctx, queue, dim=dim, q=q_order, level=level, adaptive=adaptive
-    )
-    tbl = _build_laplace_table(
-        queue, tmp_path, dim=dim, q=q_order, tag=f"pde_{int(adaptive)}"
-    )
-    n_pts = int(tree.nsources)
-    rng = np.random.default_rng(100 + 10 * dim + int(adaptive))
-    n_rhs = 5
-    rhos = rng.standard_normal((n_rhs, n_pts))
-    sws = rhos * w_np[None, :]
-
-    ti = _make_sumpy_tree_indep(ctx, sk.LaplaceKernel(dim), conforming=True)
-    p_fmm = 6 if dim == 2 else 4
-    l2o = lambda k, o, t, lev: p_fmm  # noqa: E731
-    wrangler = FPNDSumpyExpansionWrangler(
-        ti,
-        queue,
-        trav,
-        np.float64,
-        l2o,
-        tbl,
-        q_order,
-        list1_extra_kwargs={"infer_kernel_scaling": True},
-        pde_conforming=PDEConformingConfig(orbit_resident_tables=True),
-    )
-
-    refs = np.stack(
-        [
-            drive_native_fmm(
-                trav,
-                wrangler,
-                cla.to_device(queue, np.ascontiguousarray(sws[k])),
-                cla.to_device(queue, np.ascontiguousarray(rhos[k])),
-                traversal_mode="explicit_csr",
-            )[0].get(queue=queue)
-            for k in range(n_rhs)
-        ],
-        axis=0,
-    )
-    out_lead = drive_native_fmm_batch(
-        trav,
-        wrangler,
-        cla.to_device(queue, np.ascontiguousarray(sws)),
-        cla.to_device(queue, np.ascontiguousarray(rhos)),
-        rhs_axis=0,
-        traversal_mode="explicit_csr",
-    ).get(queue=queue)
-    out_trail = drive_native_fmm_batch(
-        trav,
-        wrangler,
-        cla.to_device(queue, np.ascontiguousarray(sws.T)),
-        cla.to_device(queue, np.ascontiguousarray(rhos.T)),
-        rhs_axis=-1,
-        traversal_mode="explicit_csr",
-    ).get(queue=queue).T
-
-    denom = max(float(np.linalg.norm(refs)), 1e-15)
-    assert np.linalg.norm(out_lead - refs) / denom < 1e-13
-    assert np.linalg.norm(out_trail - refs) / denom < 1e-13
-
-    # Verify implicit_morton batched M2L & List-1 parity on 2D adaptive too
-    if dim == 2 and adaptive:
-        refs_im = np.stack(
-            [
-                drive_native_fmm(
-                    trav,
-                    wrangler,
-                    cla.to_device(queue, np.ascontiguousarray(sws[k])),
-                    cla.to_device(queue, np.ascontiguousarray(rhos[k])),
-                    traversal_mode="implicit_morton",
-                )[0].get(queue=queue)
-                for k in range(n_rhs)
-            ],
-            axis=0,
-        )
-        out_im = drive_native_fmm_batch(
-            trav,
-            wrangler,
-            cla.to_device(queue, np.ascontiguousarray(sws)),
-            cla.to_device(queue, np.ascontiguousarray(rhos)),
-            traversal_mode="implicit_morton",
-        ).get(queue=queue)
-        dim_norm = max(float(np.linalg.norm(refs_im)), 1e-15)
-        assert np.linalg.norm(out_im - refs_im) / dim_norm < 1e-13
-
-    # Verify plain List-1 & out_of_core=True streaming compatibility
-    if dim == 2 and not adaptive:
-        w_plain = FPNDSumpyExpansionWrangler(
-            ti,
-            queue,
-            trav,
-            np.float64,
-            l2o,
-            tbl,
-            q_order,
-            list1_extra_kwargs={"infer_kernel_scaling": True},
-            pde_conforming=False,
-        )
-        refs_p = np.stack(
-            [
-                drive_native_fmm(
-                    trav,
-                    w_plain,
-                    cla.to_device(queue, np.ascontiguousarray(sws[k])),
-                    cla.to_device(queue, np.ascontiguousarray(rhos[k])),
-                )[0].get(queue=queue)
-                for k in range(n_rhs)
-            ],
-            axis=0,
-        )
-        out_p = drive_native_fmm_batch(
-            trav,
-            w_plain,
-            cla.to_device(queue, np.ascontiguousarray(sws)),
-            cla.to_device(queue, np.ascontiguousarray(rhos)),
-        ).get(queue=queue)
-        out_ooc = drive_native_fmm_batch(
-            trav,
-            w_plain,
-            cla.to_device(queue, np.ascontiguousarray(sws)),
-            cla.to_device(queue, np.ascontiguousarray(rhos)),
-            out_of_core=True,
-        ).get(queue=queue)
-        dp = max(float(np.linalg.norm(refs_p)), 1e-15)
-        assert np.linalg.norm(out_p - refs_p) / dp < 1e-13
-        assert np.linalg.norm(out_ooc - refs_p) / dp < 1e-13
-        # Verify wrangler TC caches remain consistent when switching back
-        # to drive_volume_fmm after implicit_morton / explicit_csr passes.
-        ref_vol0 = drive_volume_fmm(
-            trav,
-            w_plain,
-            cla.to_device(queue, np.ascontiguousarray(sws[0])),
-            cla.to_device(queue, np.ascontiguousarray(rhos[0])),
-        )[0].get(queue=queue)
-        assert (
-            np.linalg.norm(out_p[0] - ref_vol0)
-            / max(float(np.linalg.norm(ref_vol0)), 1e-15)
-            < 1e-13
-        )
-
-
-def test_pde_conforming_batch_parity_fp32_and_helmholtz(
+def test_pde_conforming_and_native_fmm_batch_parity(
     fp64_queue, tmp_path
 ) -> None:
-    """Verify FP32 3D Laplace (< 1e-5) and complex 2D Helmholtz (< 1e-13)."""
+    """Exact parity for 2D/3D uniform & adaptive Laplace, FP32, and Helmholtz."""
     queue = fp64_queue
     ctx = queue.context
+
+    for dim in (2, 3):
+        for adaptive in (False, True):
+            q_order = 4
+            level = 2 if (dim == 2 or not adaptive) else 1
+            w_np, tree, trav = _build_mesh(
+                ctx, queue, dim=dim, q=q_order, level=level, adaptive=adaptive
+            )
+            tbl = _build_laplace_table(
+                queue, tmp_path, dim=dim, q=q_order, tag=f"pde_{int(adaptive)}"
+            )
+            n_pts = int(tree.nsources)
+            rng = np.random.default_rng(100 + 10 * dim + int(adaptive))
+            n_rhs = 5
+            rhos = rng.standard_normal((n_rhs, n_pts))
+            sws = rhos * w_np[None, :]
+
+            ti = _make_sumpy_tree_indep(ctx, sk.LaplaceKernel(dim), conforming=True)
+            p_fmm = 6 if dim == 2 else 4
+            l2o = lambda k, o, t, lev, _p=p_fmm: _p  # noqa: E731
+            wrangler = FPNDSumpyExpansionWrangler(
+                ti,
+                queue,
+                trav,
+                np.float64,
+                l2o,
+                tbl,
+                q_order,
+                list1_extra_kwargs={"infer_kernel_scaling": True},
+                pde_conforming=PDEConformingConfig(orbit_resident_tables=True),
+            )
+
+            refs = np.stack(
+                [
+                    drive_native_fmm(
+                        trav,
+                        wrangler,
+                        cla.to_device(queue, np.ascontiguousarray(sws[k])),
+                        cla.to_device(queue, np.ascontiguousarray(rhos[k])),
+                        traversal_mode="explicit_csr",
+                    )[0].get(queue=queue)
+                    for k in range(n_rhs)
+                ],
+                axis=0,
+            )
+            out_lead = drive_native_fmm_batch(
+                trav,
+                wrangler,
+                cla.to_device(queue, np.ascontiguousarray(sws)),
+                cla.to_device(queue, np.ascontiguousarray(rhos)),
+                rhs_axis=0,
+                traversal_mode="explicit_csr",
+            ).get(queue=queue)
+            out_trail = (
+                drive_native_fmm_batch(
+                    trav,
+                    wrangler,
+                    cla.to_device(queue, np.ascontiguousarray(sws.T)),
+                    cla.to_device(queue, np.ascontiguousarray(rhos.T)),
+                    rhs_axis=-1,
+                    traversal_mode="explicit_csr",
+                )
+                .get(queue=queue)
+                .T
+            )
+
+            denom = max(float(np.linalg.norm(refs)), 1e-15)
+            assert np.linalg.norm(out_lead - refs) / denom < 1e-13
+            assert np.linalg.norm(out_trail - refs) / denom < 1e-13
+
+            # Verify implicit_morton batched M2L & List-1 parity on 2D adaptive too
+            if dim == 2 and adaptive:
+                refs_im = np.stack(
+                    [
+                        drive_native_fmm(
+                            trav,
+                            wrangler,
+                            cla.to_device(queue, np.ascontiguousarray(sws[k])),
+                            cla.to_device(queue, np.ascontiguousarray(rhos[k])),
+                            traversal_mode="implicit_morton",
+                        )[0].get(queue=queue)
+                        for k in range(n_rhs)
+                    ],
+                    axis=0,
+                )
+                out_im = drive_native_fmm_batch(
+                    trav,
+                    wrangler,
+                    cla.to_device(queue, np.ascontiguousarray(sws)),
+                    cla.to_device(queue, np.ascontiguousarray(rhos)),
+                    traversal_mode="implicit_morton",
+                ).get(queue=queue)
+                dim_norm = max(float(np.linalg.norm(refs_im)), 1e-15)
+                assert np.linalg.norm(out_im - refs_im) / dim_norm < 1e-13
+
+            # Verify plain List-1 & out_of_core=True streaming compatibility
+            if dim == 2 and not adaptive:
+                w_plain = FPNDSumpyExpansionWrangler(
+                    ti,
+                    queue,
+                    trav,
+                    np.float64,
+                    l2o,
+                    tbl,
+                    q_order,
+                    list1_extra_kwargs={"infer_kernel_scaling": True},
+                    pde_conforming=False,
+                )
+                refs_p = np.stack(
+                    [
+                        drive_native_fmm(
+                            trav,
+                            w_plain,
+                            cla.to_device(queue, np.ascontiguousarray(sws[k])),
+                            cla.to_device(queue, np.ascontiguousarray(rhos[k])),
+                        )[0].get(queue=queue)
+                        for k in range(n_rhs)
+                    ],
+                    axis=0,
+                )
+                out_p = drive_native_fmm_batch(
+                    trav,
+                    w_plain,
+                    cla.to_device(queue, np.ascontiguousarray(sws)),
+                    cla.to_device(queue, np.ascontiguousarray(rhos)),
+                ).get(queue=queue)
+                out_ooc = drive_native_fmm_batch(
+                    trav,
+                    w_plain,
+                    cla.to_device(queue, np.ascontiguousarray(sws)),
+                    cla.to_device(queue, np.ascontiguousarray(rhos)),
+                    out_of_core=True,
+                ).get(queue=queue)
+                dp = max(float(np.linalg.norm(refs_p)), 1e-15)
+                assert np.linalg.norm(out_p - refs_p) / dp < 1e-13
+                assert np.linalg.norm(out_ooc - refs_p) / dp < 1e-13
+                # Verify wrangler TC caches remain consistent when switching back
+                # to drive_volume_fmm after implicit_morton / explicit_csr passes.
+                ref_vol0 = drive_volume_fmm(
+                    trav,
+                    w_plain,
+                    cla.to_device(queue, np.ascontiguousarray(sws[0])),
+                    cla.to_device(queue, np.ascontiguousarray(rhos[0])),
+                )[0].get(queue=queue)
+                assert (
+                    np.linalg.norm(out_p[0] - ref_vol0)
+                    / max(float(np.linalg.norm(ref_vol0)), 1e-15)
+                    < 1e-13
+                )
+            gc.collect()
+
     rng = np.random.default_rng(777)
 
     # 3D FP32 Laplace
@@ -393,6 +391,7 @@ def test_pde_conforming_batch_parity_fp32_and_helmholtz(
     ).get(queue=queue)
     denom3 = max(float(np.linalg.norm(refs3)), 1e-15)
     assert np.linalg.norm(out3 - refs3) / denom3 < 1e-5
+    gc.collect()
 
     # 2D complex Helmholtz
     w2, tree2, trav2 = _build_mesh(
@@ -456,6 +455,7 @@ def test_pde_conforming_batch_parity_fp32_and_helmholtz(
     ).get(queue=queue)
     denom2 = max(float(np.linalg.norm(refs2)), 1e-15)
     assert np.linalg.norm(out2 - refs2) / denom2 < 1e-13
+    gc.collect()
 
 
 def test_list1_implicit_bd_batch_parity(fp64_queue, tmp_path) -> None:
@@ -567,142 +567,143 @@ def _assert_dmk_batch_parity(
     gc.collect()
 
 
-@pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize("kernel_name", ["laplace", "yukawa"])
-def test_vol_box_dmk_batch_parity_fp64(
-    fp64_queue, dim: int, adaptive: bool, kernel_name: str
-) -> None:
-    """Exact FP64 parity (< 1e-13) for 2D/3D uniform & adaptive Box-DMK."""
+def test_vol_box_dmk_batch_parity(fp64_queue) -> None:
+    """Verify Box-DMK multi-RHS parity across 2D/3D, kernels, precisions, Stokes."""
     queue = fp64_queue
     ctx = queue.context
-    q_order = 4 if dim == 2 else 3
-    level = 2 if dim == 2 else (2 if not adaptive else 1)
-    _, tree, trav = _build_mesh(
-        ctx, queue, dim=dim, q=q_order, level=level, adaptive=adaptive
-    )
-    knl = (
-        LaplaceDMKKernel(dim)
-        if kernel_name == "laplace"
-        else YukawaDMKKernel(dim, lam=1.3)
-    )
-    solver = make_box_dmk_solver(
-        queue,
-        tree,
-        knl,
-        trav=trav,
-        eps=1e-6 if dim == 2 else 1e-5,
-        q_order=q_order,
-        precision="fp64",
-    )
-    seed = 300 + 20 * dim + int(adaptive) + (0 if kernel_name == "laplace" else 1)
-    rng = np.random.default_rng(seed)
-    rhos = rng.standard_normal((5, int(tree.nsources)))
-    _assert_dmk_batch_parity(solver, rhos, tol=1e-13)
 
+    # 1. FP64 (< 1e-13) across 2D/3D, uniform/adaptive, Laplace & Yukawa
+    for dim in (2, 3):
+        for adaptive in (False, True):
+            q_order = 4 if dim == 2 else 3
+            level = 2 if dim == 2 else (2 if not adaptive else 1)
+            _, tree, trav = _build_mesh(
+                ctx, queue, dim=dim, q=q_order, level=level, adaptive=adaptive
+            )
+            for kernel_name in ("laplace", "yukawa"):
+                knl = (
+                    LaplaceDMKKernel(dim)
+                    if kernel_name == "laplace"
+                    else YukawaDMKKernel(dim, lam=1.3)
+                )
+                solver = make_box_dmk_solver(
+                    queue,
+                    tree,
+                    knl,
+                    trav=trav,
+                    eps=1e-6 if dim == 2 else 1e-5,
+                    q_order=q_order,
+                    precision="fp64",
+                )
+                seed = (
+                    300
+                    + 20 * dim
+                    + int(adaptive)
+                    + (0 if kernel_name == "laplace" else 1)
+                )
+                rng = np.random.default_rng(seed)
+                rhos = rng.standard_normal((5, int(tree.nsources)))
+                _assert_dmk_batch_parity(solver, rhos, tol=1e-13)
 
-@pytest.mark.parametrize(
-    ("precision", "eps", "in_dtype", "tol"),
-    [
-        ("fp32", 1e-5, np.float32, 1e-5),
-        ("fp16_mixed", 1e-3, np.float32, 1e-3),
-        ("mixed", 1e-5, np.float64, 1e-5),
-    ],
-)
-def test_vol_box_dmk_3d_batch_parity_precisions(
-    fp64_queue, precision: str, eps: float, in_dtype, tol: float
-) -> None:
-    """Verify 3D vol_box_dmk multi-RHS parity in FP32, FP16-mixed, and mixed mode."""
-    queue = fp64_queue
-    ctx = queue.context
+    # 2. 3D FP32 (< 1e-5), FP16-mixed (< 1e-3), and mixed (< 1e-5)
     _, tree3, trav3 = _build_mesh(
         ctx, queue, dim=3, q=3, level=1, adaptive=False
     )
-    solver = make_box_dmk_solver(
-        queue,
-        tree3,
-        LaplaceDMKKernel(3),
-        trav=trav3,
-        eps=eps,
-        q_order=3,
-        precision=precision,
-    )
-    rng = np.random.default_rng(505)
-    rhos = rng.standard_normal((5, int(tree3.nsources))).astype(in_dtype)
-    _assert_dmk_batch_parity(solver, rhos, tol=tol)
+    for precision, eps, in_dtype, tol in (
+        ("fp32", 1e-5, np.float32, 1e-5),
+        ("fp16_mixed", 1e-3, np.float32, 1e-3),
+        ("mixed", 1e-5, np.float64, 1e-5),
+    ):
+        solver = make_box_dmk_solver(
+            queue,
+            tree3,
+            LaplaceDMKKernel(3),
+            trav=trav3,
+            eps=eps,
+            q_order=3,
+            precision=precision,
+        )
+        rng = np.random.default_rng(505)
+        rhos = rng.standard_normal((5, int(tree3.nsources))).astype(in_dtype)
+        _assert_dmk_batch_parity(solver, rhos, tol=tol)
 
-
-def test_dmk_vector_stokes_batch_parity(fp64_queue) -> None:
-    """Verify multi-RHS batching on vector StokesDMKKernel (n_in=2, n_out=2)."""
-    queue = fp64_queue
-    ctx = queue.context
+    # 3. Vector StokesDMKKernel (n_in=2, n_out=2)
     _, tree2, trav2 = _build_mesh(
         ctx, queue, dim=2, q=3, level=2, adaptive=False
     )
-    knl = StokesDMKKernel(2)
-    plan = select_dmk_parameters(
-        2, knl, eps=1e-6, root_extent=float(tree2.root_extent), nlevels=3
+    knl_s = StokesDMKKernel(2)
+    plan_s = select_dmk_parameters(
+        2, knl_s, eps=1e-6, root_extent=float(tree2.root_extent), nlevels=3
     )
-    solver = DMKBoxTreeSolver(
-        queue, tree2, knl, plan, trav=trav2, q_order=3, precision="fp64"
+    solver_s = DMKBoxTreeSolver(
+        queue, tree2, knl_s, plan_s, trav=trav2, q_order=3, precision="fp64"
     )
+    rng_s = np.random.default_rng(808)
+    n_rhs_s = 4
+    rhos_s = rng_s.standard_normal((n_rhs_s, 2, int(tree2.nsources)))
+    refs_s = np.stack([solver_s.evaluate(rhos_s[k]) for k in range(n_rhs_s)], axis=0)
+    out0 = solver_s.solve_batch(rhos_s, rhs_axis=0)
+    rhos_tr = np.ascontiguousarray(np.moveaxis(rhos_s, 0, -1))
+    out1 = np.moveaxis(solver_s.solve_batch(rhos_tr, rhs_axis=-1), -1, 0)
+    out_call = solver_s(rhos_s)
+    denom_s = max(float(np.linalg.norm(refs_s)), 1e-15)
+    assert out0.shape == refs_s.shape
+    assert np.linalg.norm(out0 - refs_s) / denom_s < 1e-13
+    assert np.linalg.norm(out1 - refs_s) / denom_s < 1e-13
+    assert np.linalg.norm(out_call - refs_s) / denom_s < 1e-13
+    solver_s.free_workspace()
+    gc.collect()
 
-    rng = np.random.default_rng(808)
-    n_rhs = 4
-    rhos = rng.standard_normal((n_rhs, 2, int(tree2.nsources)))
-    refs = np.stack([solver.evaluate(rhos[k]) for k in range(n_rhs)], axis=0)
-    out0 = solver.solve_batch(rhos, rhs_axis=0)
-    rhos_tr = np.ascontiguousarray(np.moveaxis(rhos, 0, -1))
-    out1 = np.moveaxis(solver.solve_batch(rhos_tr, rhs_axis=-1), -1, 0)
-    out_call = solver(rhos)
-    denom = max(float(np.linalg.norm(refs)), 1e-15)
-    assert out0.shape == refs.shape
-    assert np.linalg.norm(out0 - refs) / denom < 1e-13
-    assert np.linalg.norm(out1 - refs) / denom < 1e-13
-    assert np.linalg.norm(out_call - refs) / denom < 1e-13
 
-
-@pytest.mark.parametrize("transform", ["cpu", "gpu"])
-def test_dmk_batch_ops_unit_parity(fp64_queue, transform: str) -> None:
+def test_dmk_batch_ops_unit_parity(fp64_queue) -> None:
     """Unit parity tests for batched PW and permute ops on CPU & GPU schedules."""
     queue = fp64_queue
     rng = np.random.default_rng(909)
     n_rhs = 4
 
-    # 1. dmk_permute_channels
-    src = rng.standard_normal((n_rhs, 37))
-    perm = rng.permutation(37).astype(np.int32)
-    out_p, evt = dmk_ops.dmk_permute_channels(
-        queue,
-        cla.to_device(queue, src),
-        cla.to_device(queue, perm),
-        transform=transform,
-    )
-    evt.wait()
-    np.testing.assert_allclose(
-        out_p.get(queue=queue), src[:, perm], rtol=0.0, atol=0.0
-    )
-
-    # 2. pw_directional_colleague_translate_batch (3D)
-    n_b, nk0, nk1, nk2 = 8, 5, 5, 3
-    sh = (n_b, n_rhs, 1, nk0, nk1, nk2)
-    src_pw = rng.standard_normal(sh) + 1j * rng.standard_normal(sh)
-    sym = rng.standard_normal((1, 1, nk0, nk1, nk2))
-    sh_m = [np.exp(-1j * rng.uniform(size=n)) for n in (nk0, nk1, nk2)]
-    sh_p = [np.exp(+1j * rng.uniform(size=n)) for n in (nk0, nk1, nk2)]
-    nbr_m = [np.array([-1, 0, -1, 2, -1, 4, -1, 6], dtype=np.int32)] * 3
-    nbr_p = [np.array([1, -1, 3, -1, 5, -1, 7, -1], dtype=np.int32)] * 3
-
-    out_pw, evt = dmk_ops.pw_directional_colleague_translate_batch(
-        queue, src_pw, sym, sh_m, sh_p, nbr_m, nbr_p, transform=transform
-    )
-    evt.wait()
-    out_pw_h = out_pw.get(queue=queue)
-    for k in range(n_rhs):
-        ref_k, ev_k = dmk_ops.pw_directional_colleague_translate(
-            queue, src_pw[:, k], sym, sh_m, sh_p, nbr_m, nbr_p, transform=transform
+    for transform in ("cpu", "gpu"):
+        # 1. dmk_permute_channels
+        src = rng.standard_normal((n_rhs, 37))
+        perm = rng.permutation(37).astype(np.int32)
+        out_p, evt = dmk_ops.dmk_permute_channels(
+            queue,
+            cla.to_device(queue, src),
+            cla.to_device(queue, perm),
+            transform=transform,
         )
-        ev_k.wait()
+        evt.wait()
         np.testing.assert_allclose(
-            out_pw_h[:, k], ref_k.get(queue=queue), rtol=1e-13, atol=1e-13
+            out_p.get(queue=queue), src[:, perm], rtol=0.0, atol=0.0
         )
+
+        # 2. pw_directional_colleague_translate_batch (3D)
+        n_b, nk0, nk1, nk2 = 8, 5, 5, 3
+        sh = (n_b, n_rhs, 1, nk0, nk1, nk2)
+        src_pw = rng.standard_normal(sh) + 1j * rng.standard_normal(sh)
+        sym = rng.standard_normal((1, 1, nk0, nk1, nk2))
+        sh_m = [np.exp(-1j * rng.uniform(size=n)) for n in (nk0, nk1, nk2)]
+        sh_p = [np.exp(+1j * rng.uniform(size=n)) for n in (nk0, nk1, nk2)]
+        nbr_m = [np.array([-1, 0, -1, 2, -1, 4, -1, 6], dtype=np.int32)] * 3
+        nbr_p = [np.array([1, -1, 3, -1, 5, -1, 7, -1], dtype=np.int32)] * 3
+
+        out_pw, evt = dmk_ops.pw_directional_colleague_translate_batch(
+            queue, src_pw, sym, sh_m, sh_p, nbr_m, nbr_p, transform=transform
+        )
+        evt.wait()
+        out_pw_h = out_pw.get(queue=queue)
+        for k in range(n_rhs):
+            ref_k, ev_k = dmk_ops.pw_directional_colleague_translate(
+                queue,
+                src_pw[:, k],
+                sym,
+                sh_m,
+                sh_p,
+                nbr_m,
+                nbr_p,
+                transform=transform,
+            )
+            ev_k.wait()
+            np.testing.assert_allclose(
+                out_pw_h[:, k], ref_k.get(queue=queue), rtol=1e-13, atol=1e-13
+            )
+    gc.collect()
