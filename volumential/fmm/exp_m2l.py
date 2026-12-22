@@ -1807,7 +1807,7 @@ def _build_yukawa_radial_rule(
     """Compute verified radial quadrature ``(s_nodes, k_tan_nodes, weights)`` for
     Yukawa.
     """
-    gam = float(kappa_b)
+    gamma = float(kappa_b)
     rmax = 4.0 * math.sqrt(2.0)
     bdy_z = np.concatenate(
         [
@@ -1826,11 +1826,11 @@ def _build_yukawa_radial_rule(
         ]
     )
     bdy_r = np.sqrt(bdy_z * bdy_z + bdy_rho * bdy_rho)
-    exact = np.exp(-gam * bdy_r) / bdy_r
+    exact = np.exp(-gamma * bdy_r) / bdy_r
 
     t_max = math.log(12.0 / tol) + 3.0
-    # Split [0, t_max] into 2 panels (finer near t=0 when gam is large)
-    t_split = min(0.5 * t_max, max(1.0, 4.0 / max(gam, 1.0)))
+    # Split [0, t_max] into 2 panels (finer near t=0 when gamma is large)
+    t_split = min(0.5 * t_max, max(1.0, 4.0 / max(gamma, 1.0)))
 
     for n_tot in range(10, 128, 2):
         n1 = max(4, n_tot // 3)
@@ -1843,8 +1843,8 @@ def _build_yukawa_radial_rule(
         wt2 = 0.5 * (t_max - t_split) * w2
         t_nodes = np.concatenate([t1, t2])
         w_nodes = np.concatenate([wt1, wt2])
-        s_nodes = t_nodes + gam
-        k_tan = np.sqrt(np.maximum(t_nodes * (t_nodes + 2.0 * gam), 0.0))
+        s_nodes = t_nodes + gamma
+        k_tan = np.sqrt(np.maximum(t_nodes * (t_nodes + 2.0 * gamma), 0.0))
         approx = (
             np.exp(-bdy_z[:, None] * s_nodes[None, :])
             * j0(bdy_rho[:, None] * k_tan[None, :])
@@ -1867,8 +1867,8 @@ def _build_yukawa_radial_rule(
         ]
     )
     w_nodes = np.concatenate([0.5 * t_split * w1, 0.5 * (t_max - t_split) * w2])
-    s_nodes = t_nodes + gam
-    k_tan = np.sqrt(np.maximum(t_nodes * (t_nodes + 2.0 * gam), 0.0))
+    s_nodes = t_nodes + gamma
+    k_tan = np.sqrt(np.maximum(t_nodes * (t_nodes + 2.0 * gamma), 0.0))
     return (
         np.ascontiguousarray(s_nodes, dtype=np.float64),
         np.ascontiguousarray(k_tan, dtype=np.float64),
@@ -1885,11 +1885,11 @@ def _pick_azimuthal_rings_yukawa(
     rho_max: float,
 ) -> np.ndarray:
     """Select minimal half-circle trapezoidal ring counts ``H_k`` for Yukawa."""
-    gam = float(kappa_b)
+    gamma = float(kappa_b)
     n_lam = int(s_nodes.size)
     rgrid = np.linspace(0.2, rho_max, 28)
     r3 = np.sqrt(1.0 + rgrid * rgrid)
-    inv_exact = r3 * np.exp(gam * r3)
+    inv_exact = r3 * np.exp(gamma * r3)
     hs = np.empty(n_lam, dtype=np.int32)
     thresh = 0.25 * tol / math.sqrt(max(n_lam, 1))
     for i in range(n_lam):
@@ -1921,9 +1921,9 @@ def _build_exp_m2l_quadrature_cached(
 ) -> ExpM2LQuadratureRule:
     """Cached implementation of :func:`build_exp_m2l_quadrature`."""
     tol = float(tol_key)
-    gam = float(kappa_b_key)
+    gamma = float(kappa_b_key)
 
-    if gam == 0.0:
+    if gamma == 0.0:
         exp_k = math.ceil(-math.log10(tol) - 1e-12)
         exp_k = max(2, min(12, exp_k))
         lam_t, w_t, hz_t, hy_t, hx_t = _PRECOMPUTED_LAPLACE_GGQ[exp_k]
@@ -1936,16 +1936,16 @@ def _build_exp_m2l_quadrature_cached(
             np.asarray(hx_t, dtype=np.int32),
         )
     else:
-        s_nodes, k_tan, weights = _build_yukawa_radial_rule(tol, gam)
+        s_nodes, k_tan, weights = _build_yukawa_radial_rule(tol, gamma)
         h_by_ax = (
             _pick_azimuthal_rings_yukawa(
-                s_nodes, k_tan, weights, tol, gam, 4.0 * math.sqrt(2.0)
+                s_nodes, k_tan, weights, tol, gamma, 4.0 * math.sqrt(2.0)
             ),
             _pick_azimuthal_rings_yukawa(
-                s_nodes, k_tan, weights, tol, gam, math.sqrt(20.0)
+                s_nodes, k_tan, weights, tol, gamma, math.sqrt(20.0)
             ),
             _pick_azimuthal_rings_yukawa(
-                s_nodes, k_tan, weights, tol, gam, 2.0 * math.sqrt(2.0)
+                s_nodes, k_tan, weights, tol, gamma, 2.0 * math.sqrt(2.0)
             ),
         )
 
@@ -2012,7 +2012,7 @@ def _build_exp_m2l_quadrature_cached(
 
     return ExpM2LQuadratureRule(
         tol=tol,
-        kappa_b=gam,
+        kappa_b=gamma,
         n_lam=n_lam,
         s_nodes=s_nodes,
         k_tan_nodes=k_tan,
@@ -2053,11 +2053,11 @@ def build_exp_m2l_quadrature(
     tol_f = float(tol)
     if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
         raise ValueError(f"tol must lie in (0, 0.1], got {tol!r}")
-    gam = float(kappa_b)
-    if not math.isfinite(gam) or gam < 0.0:
+    gamma = float(kappa_b)
+    if not math.isfinite(gamma) or gamma < 0.0:
         raise ValueError(f"kappa_b must be non-negative and finite, got {kappa_b!r}")
-    gam_key = 0.0 if gam == 0.0 else round(gam, 10)
-    return _build_exp_m2l_quadrature_cached(tol_f, gam_key)
+    gamma_key = 0.0 if gamma == 0.0 else round(gamma, 10)
+    return _build_exp_m2l_quadrature_cached(tol_f, gamma_key)
 
 
 def select_exp_m2l_order(tol: float, *, kappa_b: float = 0.0) -> int:
@@ -2167,10 +2167,10 @@ def eval_regular_solid_harmonics(
     which reduces smoothly to :math:`r^n S_n^m` as :math:`\\gamma \\to 0`.
     """
     p = int(order)
-    gam = float(kappa_b)
+    gamma = float(kappa_b)
     s_vals, r = eval_real_spherical_harmonics(p, x, y, z)
     out = np.empty_like(s_vals)
-    if gam == 0.0:
+    if gamma == 0.0:
         rn = np.ones_like(r)
         for n in range(p + 1):
             out[..., n * n : (n + 1) ** 2] = (
@@ -2179,13 +2179,13 @@ def eval_regular_solid_harmonics(
             rn = rn * r
         return out
 
-    gr = gam * r
+    gr = gamma * r
     df = 1.0
     g_pow = 1.0
     for n in range(p + 1):
         if n > 0:
             df *= float(2 * n + 1)
-            g_pow *= gam
+            g_pow *= gamma
         hat_in = (df / g_pow) * spherical_in(n, gr)
         out[..., n * n : (n + 1) ** 2] = (
             s_vals[..., n * n : (n + 1) ** 2] * hat_in[..., None]
@@ -2210,10 +2210,10 @@ def eval_singular_solid_harmonics(
     for :math:`|\\mathbf{x}_s| < |\\mathbf{x}_t|`.
     """
     p = int(order)
-    gam = float(kappa_b)
+    gamma = float(kappa_b)
     s_vals, r = eval_real_spherical_harmonics(p, x, y, z)
     out = np.empty_like(s_vals)
-    if gam == 0.0:
+    if gamma == 0.0:
         inv_r = 1.0 / r
         rp = inv_r.copy()
         for n in range(p + 1):
@@ -2223,13 +2223,13 @@ def eval_singular_solid_harmonics(
             rp = rp * inv_r
         return out
 
-    gr = gam * r
+    gr = gamma * r
     df = 1.0
-    g_pow = gam
+    g_pow = gamma
     for n in range(p + 1):
         if n > 0:
             df *= float(2 * n - 1)
-            g_pow *= gam
+            g_pow *= gamma
         hat_kn = (2.0 / math.pi) * (g_pow / df) * spherical_kn(n, gr)
         out[..., n * n : (n + 1) ** 2] = (
             s_vals[..., n * n : (n + 1) ** 2] * hat_kn[..., None]
@@ -2317,8 +2317,8 @@ def _pack_wigner_block_diag(
 def _build_octant_m2m_cached(order: int, kappa_b_child_key: float) -> np.ndarray:
     """Cached canonical ``(+,+,+)`` child-to-parent M2M matrix."""
     p = int(order)
-    gam_c = float(kappa_b_child_key)
-    n_th = p + 6 if gam_c > 0.0 else p + 2
+    gamma_c = float(kappa_b_child_key)
+    n_th = p + 6 if gamma_c > 0.0 else p + 2
     n_ph = 2 * n_th + 1
     u_gl, w_gl = roots_legendre(n_th)
     ph = 2.0 * math.pi * np.arange(n_ph, dtype=np.float64) / n_ph
@@ -2330,7 +2330,7 @@ def _build_octant_m2m_cached(order: int, kappa_b_child_key: float) -> np.ndarray
     xc, yc, zc = ss * np.cos(pp), ss * np.sin(pp), uu
     xp, yp, zp = 0.5 * xc + 0.25, 0.5 * yc + 0.25, 0.5 * zc + 0.25
 
-    r_p = eval_regular_solid_harmonics(p, xp, yp, zp, kappa_b=2.0 * gam_c)
+    r_p = eval_regular_solid_harmonics(p, xp, yp, zp, kappa_b=2.0 * gamma_c)
     s_c, _ = eval_real_spherical_harmonics(p, xc, yc, zc)
 
     scale_c = np.empty((p + 1) ** 2, dtype=np.float64)
@@ -2339,14 +2339,14 @@ def _build_octant_m2m_cached(order: int, kappa_b_child_key: float) -> np.ndarray
     for n in range(p + 1):
         if n > 0:
             df *= float(2 * n + 1)
-            g_pow *= gam_c
+            g_pow *= gamma_c
         hat_in1 = (
-            1.0 if gam_c == 0.0 else (df / g_pow) * float(spherical_in(n, gam_c))
+            1.0 if gamma_c == 0.0 else (df / g_pow) * float(spherical_in(n, gamma_c))
         )
         scale_c[n * n : (n + 1) ** 2] = (2 * n + 1) / (4.0 * math.pi * hat_in1)
 
     t_mat = (r_p.T * ww[None, :]) @ s_c * scale_c[None, :]
-    if gam_c == 0.0:
+    if gamma_c == 0.0:
         # Strictly zero tiny floating-point noise above the degree triangle
         for n_p in range(p + 1):
             t_mat[n_p * n_p : (n_p + 1) ** 2, (n_p + 1) ** 2 :] = 0.0
@@ -2360,9 +2360,9 @@ def build_octant_m2m_matrix(order: int, *, kappa_b_child: float = 0.0) -> np.nda
     The exact child-to-parent L2L matrix is :math:`(T_{\\text{M2M}}^{(0)})^T`.
     All 8 child octants are obtained via exact 3D Walsh--Hadamard parity signs.
     """
-    gam = float(kappa_b_child)
+    gamma = float(kappa_b_child)
     return _build_octant_m2m_cached(
-        int(order), 0.0 if gam == 0.0 else round(gam, 10)
+        int(order), 0.0 if gamma == 0.0 else round(gamma, 10)
     )
 
 
@@ -2381,9 +2381,9 @@ def _scaled_hyperbolic_pnm_table(
     0`.
     """
     p = int(order)
-    gam = float(kappa_b)
+    gamma = float(kappa_b)
     n_lam = int(s_nodes.size)
-    k_tan = np.sqrt(np.maximum(s_nodes * s_nodes - gam * gam, 0.0))
+    k_tan = np.sqrt(np.maximum(s_nodes * s_nodes - gamma * gamma, 0.0))
     c_tbl = np.zeros((p + 1, p + 1, n_lam), dtype=np.float64)
 
     for k in range(p + 1):
@@ -2400,7 +2400,9 @@ def _scaled_hyperbolic_pnm_table(
             p_prev2, p_prev1 = p_prev1, p_cur
             for n in range(k + 2, p + 1):
                 c2 = (
-                    float(n + k - 1) * (gam * gam) / float((2 * n - 1) * (2 * n - 3))
+                    float(n + k - 1)
+                    * (gamma * gamma)
+                    / float((2 * n - 1) * (2 * n - 3))
                 )
                 p_cur = (s_nodes * p_prev1 - c2 * p_prev2) / float(n - k)
                 norm_nk = math.sqrt(
@@ -3761,9 +3763,9 @@ def _upload_level_m2l_ops(
 ) -> _LevelM2LDeviceOps:
     """Build or retrieve cached device-resident M2E/E2E/E2L operators for one level.
     """
-    gam = float(kappa) * float(box_extent)
-    gam_key = 0.0 if gam == 0.0 else round(gam, 10)
-    key = (int(order), gam_key, float(tol), np.dtype(work_dtype).str)
+    gamma = float(kappa) * float(box_extent)
+    gamma_key = 0.0 if gamma == 0.0 else round(gamma, 10)
+    key = (int(order), gamma_key, float(tol), np.dtype(work_dtype).str)
     cached = cache.get(key)
     if cached is not None:
         return _LevelM2LDeviceOps(
@@ -3772,7 +3774,7 @@ def _upload_level_m2l_ops(
             n_ch=cached.n_ch,
             n_lam=cached.n_lam,
             box_extent=float(box_extent),
-            kappa_b=gam,
+            kappa_b=gamma,
             rule=cached.rule,
             w_z2y_dev=cached.w_z2y_dev,
             w_z2x_dev=cached.w_z2x_dev,
@@ -3800,7 +3802,7 @@ def _upload_level_m2l_ops(
         )
 
     dt = np.dtype(work_dtype)
-    rule = build_exp_m2l_quadrature(tol, kappa_b=gam)
+    rule = build_exp_m2l_quadrature(tol, kappa_b=gamma)
     ops_h = build_m2e_e2l_operators(order, rule)
     w_z2y, w_z2x, w_y2z, w_x2z = build_wigner_axis_rotations(order)
     w_z2y_v, w_col_h = _pack_wigner_block_diag(order, w_z2y)
@@ -3833,7 +3835,7 @@ def _upload_level_m2l_ops(
         n_ch=ops_h.n_ch,
         n_lam=ops_h.n_lam,
         box_extent=float(box_extent),
-        kappa_b=gam,
+        kappa_b=gamma,
         rule=rule,
         w_z2y_dev=_up(w_z2y_v),
         w_z2x_dev=_up(w_z2x_v),
@@ -4577,9 +4579,9 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
         else:
             for lv in self._active_src_levels:
                 b_l = float(tree.root_extent) * (0.5**lv)
-                gam_l = float(w.kappa) * b_l
+                gamma_l = float(w.kappa) * b_l
                 r_lv = eval_regular_solid_harmonics(
-                    p_ord, x_u, y_u, z_u, kappa_b=gam_l
+                    p_ord, x_u, y_u, z_u, kappa_b=gamma_l
                 )
                 p2m_lv = np.ascontiguousarray(
                     ((b_l**3) * (r_lv.T * w_c_unit[None, :])) @ v_src, dtype=far_dt
@@ -4593,12 +4595,14 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
         unit_l2p_entry: dict[str, Any] | None = None
         for lv in self._active_tgt_levels:
             b_l = float(tree.root_extent) * (0.5**lv)
-            gam_l = 0.0 if self.is_homogeneous else float(w.kappa) * b_l
+            gamma_l = 0.0 if self.is_homogeneous else float(w.kappa) * b_l
             if self.is_homogeneous and unit_l2p_entry is not None:
                 l2p_by_lev[lv] = unit_l2p_entry
                 continue
 
-            v_loc = eval_regular_solid_harmonics(p_ord, x_u, y_u, z_u, kappa_b=gam_l)
+            v_loc = eval_regular_solid_harmonics(
+                p_ord, x_u, y_u, z_u, kappa_b=gamma_l
+            )
             p_h = p_h_unit if self.is_homogeneous else p_h_by_lev[lv]
             v_h = v_h_unit if self.is_homogeneous else v_h_by_lev[lv]
             assert p_h is not None and v_h is not None
@@ -5336,9 +5340,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 axis=0,
             )
             b_l = self._root_extent * (0.5**lev)
-            gam_l = self.kappa * b_l
+            gamma_l = self.kappa * b_l
             r_mat = eval_regular_solid_harmonics(
-                self.order, grid[0], grid[1], grid[2], kappa_b=gam_l
+                self.order, grid[0], grid[1], grid[2], kappa_b=gamma_l
             )  # (n_q, n_sh)
             self._p2m_mat_cache[lev] = cla.to_device(
                 self.queue, np.ascontiguousarray(r_mat.T, dtype=self.work_dtype)
@@ -6146,7 +6150,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         pair_case = np.empty(lists_h.size, dtype=np.int32)
         pair_scale = np.empty(lists_h.size, dtype=self.work_dtype)
         b_s = self._root_extent * (0.5**src_lev)
-        gam_s = self.kappa * b_s
+        gamma_s = self.kappa * b_s
 
         for ti in range(int(tboxes_lv.size)):
             tb = int(tboxes_lv[ti])
@@ -6181,7 +6185,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     dy_p = 0.5 * off_y + (b_t / b_s) * grid_t[1]
                     dz_p = 0.5 * off_z + (b_t / b_s) * grid_t[2]
                     k_mat = eval_singular_solid_harmonics(
-                        self.order, dx_p, dy_p, dz_p, kappa_b=gam_s
+                        self.order, dx_p, dy_p, dz_p, kappa_b=gamma_s
                     )  # (n_q, n_sh)
                     case_mats.append(
                         np.ascontiguousarray(k_mat, dtype=self.work_dtype)
@@ -6379,7 +6383,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 rows_lv = active_t_rows[sub_idx]
                 tb_lv = totp_h[rows_lv]
                 b_t = self._root_extent * (0.5**tlev)
-                gam_t = self.kappa * b_t
+                gamma_t = self.kappa * b_t
                 lev_start = int(self._level_start_box_nrs[tlev])
 
                 st_lv = np.zeros(int(tb_lv.size) + 1, dtype=np.int32)
@@ -6416,7 +6420,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                             dy_p = 0.5 * off_y + (b_s / b_t) * fine_unit[1]
                             dz_p = 0.5 * off_z + (b_s / b_t) * fine_unit[2]
                             k_fine = eval_singular_solid_harmonics(
-                                self.order, dx_p, dy_p, dz_p, kappa_b=gam_t
+                                self.order, dx_p, dy_p, dz_p, kappa_b=gamma_t
                             )
                             p2l_mat = k_fine.T @ up_mat
                             case_mats.append(
