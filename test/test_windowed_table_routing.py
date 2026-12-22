@@ -849,8 +849,9 @@ def test_a_corrupted_record_and_force_recompute_rebuild(tmp_path):
             )
             assert recomputed and _is_windowed(table)
             np.testing.assert_array_equal(_values(table), _values(first))
-        table = mgr.compute_and_update_table(2, "Yukawa", 2, lam=3.0)
-        assert _is_windowed(table) and table.provenance_parameter == 3.0
+        for options in ({}, {"force_recompute": False}, {"force_recompute": True}):
+            table = mgr.compute_and_update_table(2, "Yukawa", 2, lam=3.0, **options)
+            assert _is_windowed(table) and table.provenance_parameter == 3.0
         assert set(_records(mgr)) == {"Yukawa[lam=2.0]", "Yukawa[lam=3.0]"}
 
 

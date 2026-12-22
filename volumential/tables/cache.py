@@ -1619,14 +1619,16 @@ class NearFieldInteractionTableManager:
         )
 
     def compute_and_update_table_for_request(
-        self, table_request, cl_ctx=None, queue=None, builder="auto", **kwargs
+        self, table_request, cl_ctx=None, queue=None, builder="auto",
+        force_recompute=False, **kwargs,
     ):
         """Build and cache the table identified by *table_request*."""
         req = self._coerce_table_request(table_request)
         self._warn_of_duffy_fallback(req, builder, kwargs)
         req, options, _ = self._slot_and_options(req, builder, dict(kwargs), replace_duffy=True)
         return self._compute_and_update_table_for_request(
-            req, cl_ctx=cl_ctx, queue=queue, builder=builder, **options,
+            req, cl_ctx=cl_ctx, queue=queue, builder=builder,
+            force_recompute=force_recompute, **options,
         )
 
     # }}}
