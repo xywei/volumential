@@ -16,7 +16,10 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import gc
+import sys
 
 import numpy as np
 import pytest
@@ -90,6 +93,31 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _trim_native_c_memory() -> None:
+    """Release cached Native-C schedules/kernels and trim glibc heap arenas."""
+    clear_native_c_cache(remove_disk=False)
+    for mod_name in (
+        "volumential.dmk._native_c",
+        "volumential.fmm.pde_conforming._native_c",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            for obj in vars(mod).values():
+                cache_clear = getattr(obj, "cache_clear", None)
+                if callable(cache_clear):
+                    cache_clear()
+    gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_native_c_caches_after_module():
+    """Keep xdist worker RSS low after Wave-10e tests finish."""
+    yield
+    _trim_native_c_memory()
+
+
 def _assert_zero_refuted(sched: Schedule) -> None:
     """Assert *sched* is buildable and has 0 REFUTED ISL facts."""
     ok, reason = sched.buildable
@@ -100,38 +128,36 @@ def _assert_zero_refuted(sched: Schedule) -> None:
 
 def test_native_c_schedules_isl_discharged() -> None:
     """Verify 0 REFUTED ISL facts for Layer-0, DMK, and PDE-conforming schedules."""
-    schedules: list[Schedule] = []
-
     # Layer-0 tensor contractions & box ops
     for dt in (np.float64, np.float32, np.complex128):
         for acc in (False, True):
-            schedules.append(
+            _assert_zero_refuted(
                 contract_axis_native_c_schedule(dt, dt, dt, accumulate=acc)
             )
-    schedules.append(
+    _assert_zero_refuted(
         contract_axis_native_c_schedule(
             np.complex128, np.complex128, np.float64, take_real=True
         )
     )
     kg = gather_boxes_kernel.specialize(T_any=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kg, target="c").parallel(kg.out.i).simd(kg.out.s).with_host_isa()
     )
     ks = scatter_boxes_kernel.specialize(T_any=np.float64, accumulate=True)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(ks, target="c").parallel(ks.i).simd(ks.s).with_host_isa()
     )
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(per_box_quantize_fp16_kernel, target="c")
         .parallel(per_box_quantize_fp16_kernel.out_bits.b)
         .with_host_isa()
     )
     ku = per_box_unpack_fp16_kernel.specialize(accumulate=False)
-    schedules.append(Schedule(ku, target="c").parallel(ku.y.b).with_host_isa())
+    _assert_zero_refuted(Schedule(ku, target="c").parallel(ku.y.b).with_host_isa())
     kz = ncb.zero_u64_kernel
-    schedules.append(Schedule(kz, target="c").parallel(kz.out.i).with_host_isa())
+    _assert_zero_refuted(Schedule(kz, target="c").parallel(kz.out.i).with_host_isa())
     kgc = ncb.gather_channels_1d_kernel.specialize(T_gather=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kgc, target="c").parallel(kgc.out.i).with_host_isa()
     )
 
@@ -139,7 +165,9 @@ def test_native_c_schedules_isl_discharged() -> None:
     k_ax21 = p2pw_sym_ax21_fused_cpu_kernel.specialize(
         T_val=np.float64, n_p=8, n_pe=4, n_po=4, n_nh=6, n_full=11
     )
-    schedules.append(Schedule(k_ax21, target="c").parallel(k_ax21.b).with_host_isa())
+    _assert_zero_refuted(
+        Schedule(k_ax21, target="c").parallel(k_ax21.b).with_host_isa()
+    )
     k_ax0 = p2pw_sym_ax0_prefold_cpu_kernel.specialize(
         T_val=np.float64,
         T_cplx=np.complex128,
@@ -149,7 +177,9 @@ def test_native_c_schedules_isl_discharged() -> None:
         n_nh=6,
         n_full=11,
     )
-    schedules.append(Schedule(k_ax0, target="c").parallel(k_ax0.b).with_host_isa())
+    _assert_zero_refuted(
+        Schedule(k_ax0, target="c").parallel(k_ax0.b).with_host_isa()
+    )
     k_inv0 = pw2p_sym_ax0_prefold_cpu_kernel.specialize(
         T_val=np.float64,
         T_cplx=np.complex128,
@@ -159,16 +189,18 @@ def test_native_c_schedules_isl_discharged() -> None:
         n_nh=6,
         n_full=11,
     )
-    schedules.append(Schedule(k_inv0, target="c").parallel(k_inv0.b).with_host_isa())
+    _assert_zero_refuted(
+        Schedule(k_inv0, target="c").parallel(k_inv0.b).with_host_isa()
+    )
     k_inv12 = pw2p_sym_ax12_fused_cpu_kernel.specialize(
         T_val=np.float64, n_p=8, n_pe=4, n_po=4, n_nh=6, n_full=11, accumulate=False
     )
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(k_inv12, target="c").parallel(k_inv12.b).with_host_isa()
     )
 
     km = dmk_real_contract_mid_cpu_kernel.specialize(T_val=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(km, target="c")
         .expand_reduction(km.out, over=km.out.r)
         .parallel(km.out.b)
@@ -176,7 +208,7 @@ def test_native_c_schedules_isl_discharged() -> None:
         .with_host_isa()
     )
     kl = dmk_real_contract_last_cpu_kernel.specialize(T_val=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kl, target="c")
         .expand_reduction(kl.out, over=kl.out.m)
         .parallel(kl.out.b)
@@ -187,7 +219,7 @@ def test_native_c_schedules_isl_discharged() -> None:
     kpw = pw_axis_shift_kernel.specialize(
         T_src=np.complex128, T_shift=np.complex128, T_out=np.complex128
     )
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kpw, target="c").parallel(kpw.pw_out.b).with_host_isa()
     )
     kpws = pw_axis_shift_symbol_kernel.specialize(
@@ -197,16 +229,18 @@ def test_native_c_schedules_isl_discharged() -> None:
         T_out=np.complex128,
         accumulate=False,
     )
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kpws, target="c").parallel(kpws.pw_out.b).with_host_isa()
     )
 
     kself = box_dmk_sog_self_3d_fused_kernel.specialize(
         T_val=np.float64, q_ord=6, accumulate=False, transposed_a0=False
     )
-    schedules.append(Schedule(kself, target="c").parallel(kself.bt).with_host_isa())
+    _assert_zero_refuted(
+        Schedule(kself, target="c").parallel(kself.bt).with_host_isa()
+    )
     ksf = box_dmk_sog_sweep_first_kernel.specialize(T_val=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(ksf, target="c")
         .expand_reduction(ksf.x_out)
         .interchange(ksf.x_out.m, ksf.x_out.bt)
@@ -215,7 +249,7 @@ def test_native_c_schedules_isl_discharged() -> None:
         .with_host_isa()
     )
     ksr = box_dmk_sog_reduce_kernel.specialize(T_val=np.float64, accumulate=False)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(ksr, target="c")
         .expand_reduction(ksr.x_out, over=ksr.x_out.i)
         .parallel(ksr.x_out.bt)
@@ -223,7 +257,7 @@ def test_native_c_schedules_isl_discharged() -> None:
         .with_host_isa()
     )
     kcf = box_dmk_csr_sog_axis_first_kernel.specialize(T_val=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kcf, target="c")
         .expand_reduction(kcf.x_out)
         .interchange(kcf.x_out.m, kcf.x_out.p_idx)
@@ -234,7 +268,7 @@ def test_native_c_schedules_isl_discharged() -> None:
     kcr = box_dmk_csr_sog_reduce_kernel.specialize(
         T_val=np.float64, accumulate=False
     )
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kcr, target="c")
         .expand_reduction(kcr.x_out, over=kcr.x_out.ni)
         .parallel(kcr.x_out.bt)
@@ -242,13 +276,13 @@ def test_native_c_schedules_isl_discharged() -> None:
         .with_host_isa()
     )
     klap = box_dmk_laplacian_3d_self_kernel.specialize(T_val=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(klap, target="c").parallel(klap.lap_out.bt).with_host_isa()
     )
 
     # PDE-conforming orbit List-1 kernels
     koc = pde_kernels.pde_orbit_list1_csr.specialize(T_val=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(koc, target="c")
         .expand_reduction(koc.u_H)
         .parallel(koc.ti)
@@ -256,7 +290,7 @@ def test_native_c_schedules_isl_discharged() -> None:
         .with_host_isa()
     )
     kof = pde_kernels.pde_orbit_list1_flat.specialize(T_val=np.float32)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kof, target="c")
         .expand_reduction(kof.u_H)
         .parallel(kof.b)
@@ -266,18 +300,18 @@ def test_native_c_schedules_isl_discharged() -> None:
     kpm = pde_kernels.pde_parity_matvec.specialize(
         T_val=np.float64, T_out=np.float64, accumulate=True
     )
-    schedules.append(Schedule(kpm, target="c").parallel(kpm.b).with_host_isa())
+    _assert_zero_refuted(Schedule(kpm, target="c").parallel(kpm.b).with_host_isa())
 
     from volumential.fmm.pde_conforming import _native_c as pde_nc
 
     kpk = pde_nc.pde_orbit_pack_src_c.specialize(T_val_c=np.float64)
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kpk, target="c").parallel(kpk.x_packed.p).with_host_isa()
     )
     kgm = pde_nc.pde_orbit_gemm_scatter_c.specialize(
         T_val_c=np.float64, tile_b=6, tile_h=16
     )
-    schedules.append(
+    _assert_zero_refuted(
         Schedule(kgm, target="c")
         .parallel(kgm.g)
         .unroll(kgm.bi)
@@ -285,10 +319,8 @@ def test_native_c_schedules_isl_discharged() -> None:
         .with_host_isa()
     )
     ktl = pde_nc.pde_orbit_gemm_scatter_tail_c.specialize(T_val_c=np.float64)
-    schedules.append(Schedule(ktl, target="c").parallel(ktl.p).with_host_isa())
-
-    for sched in schedules:
-        _assert_zero_refuted(sched)
+    _assert_zero_refuted(Schedule(ktl, target="c").parallel(ktl.p).with_host_isa())
+    gc.collect()
 
 
 def test_backend_config_caching_and_unavailable_fallback(
@@ -406,82 +438,179 @@ def test_layer0_tensor_and_fp16_parity(fp64_queue) -> None:
     np.testing.assert_allclose(gu, xr.reshape(12, 2, 32)[sel], rtol=1e-6, atol=1e-6)
 
 
-@pytest.mark.parametrize(
-    ("dim", "level", "q_ord", "adaptive", "kern_kind", "precisions"),
-    [
+def test_vol_box_dmk_native_c_parity_and_zero_pocl_launches(
+    fp64_queue,
+    monkeypatch,
+) -> None:
+    """Verify 2D/3D uniform & adaptive vol_box_dmk parity and 0 OpenCL launches."""
+    cases = [
         (2, 2, 6, False, "laplace", ("fp64", "fp32", "fp16_mixed")),
         (2, 2, 4, True, "laplace", ("fp64", "fp32")),
         (3, 2, 4, False, "laplace", ("fp64", "fp32", "fp16_mixed")),
         (3, 1, 4, True, "laplace", ("fp64",)),
         (3, 2, 4, False, "yukawa", ("fp64",)),
-    ],
-)
-def test_vol_box_dmk_native_c_parity_and_zero_pocl_launches(
-    fp64_queue,
-    monkeypatch,
-    dim: int,
-    level: int,
-    q_ord: int,
-    adaptive: bool,
-    kern_kind: str,
-    precisions: tuple[str, ...],
-) -> None:
-    """Verify 2D/3D uniform & adaptive vol_box_dmk parity and 0 OpenCL launches."""
+    ]
     queue = fp64_queue
     ctx = queue.context
-    cls = MeshGen2D if dim == 2 else MeshGen3D
-    mesh = cls(q_ord, level, a=-0.5, b=0.5, queue=queue)
-    if adaptive:
-        centers = mesh.get_cell_centers()
-        dist = np.linalg.norm(centers, axis=1)
-        mesh.update_mesh(
-            -dist, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
-        )
-    pts = mesh.get_q_points()
-    r2 = np.sum(pts * pts, axis=1)
-    f = np.exp(-30.0 * r2)
-    _, _, tree, trav = build_geometry_info(
-        ctx, queue, dim, q_ord, mesh, a=-0.5, b=0.5
-    )
-    knl = (
-        LaplaceDMKKernel(dim)
-        if kern_kind == "laplace"
-        else YukawaDMKKernel(dim, lam=1.5)
-    )
-    eps = 1e-6 if dim == 2 else 1e-4
     tols = {"fp64": 1e-13, "fp32": 1e-6, "fp16_mixed": 1e-3}
 
-    for prec in precisions:
-        tol = tols[prec]
-        s_cl = make_box_dmk_solver(
-            queue,
-            tree,
-            knl,
-            trav=trav,
-            q_order=q_ord,
-            eps=eps,
-            precision=prec,
-            transform="cpu",
-        )
-        s_nc = make_box_dmk_solver(
-            queue,
-            tree,
-            knl,
-            trav=trav,
-            q_order=q_ord,
-            eps=eps,
-            precision=prec,
-            backend="loopty-c",
-        )
-        u_cl = np.asarray(s_cl.evaluate(f))
-        # Warm once to populate host mirror cache, then verify 0 OpenCL launches
-        u_nc = np.asarray(s_nc.evaluate(f))
-        rel = float(np.linalg.norm(u_nc - u_cl) / np.linalg.norm(u_cl))
-        assert rel < tol, (
-            f"{kern_kind} {dim}D adapt={adaptive} prec={prec}: rel={rel:.3e}"
-        )
+    try:
+        for dim, level, q_ord, adaptive, kern_kind, precisions in cases:
+            cls = MeshGen2D if dim == 2 else MeshGen3D
+            mesh = cls(q_ord, level, a=-0.5, b=0.5, queue=queue)
+            if adaptive:
+                centers = mesh.get_cell_centers()
+                dist = np.linalg.norm(centers, axis=1)
+                mesh.update_mesh(
+                    -dist, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
+                )
+            pts = mesh.get_q_points()
+            r2 = np.sum(pts * pts, axis=1)
+            f = np.exp(-30.0 * r2)
+            _, _, tree, trav = build_geometry_info(
+                ctx, queue, dim, q_ord, mesh, a=-0.5, b=0.5
+            )
+            knl = (
+                LaplaceDMKKernel(dim)
+                if kern_kind == "laplace"
+                else YukawaDMKKernel(dim, lam=1.5)
+            )
+            eps = 1e-6 if dim == 2 else 1e-4
 
-        if prec == "fp64":
+            for prec in precisions:
+                tol = tols[prec]
+                s_cl = make_box_dmk_solver(
+                    queue,
+                    tree,
+                    knl,
+                    trav=trav,
+                    q_order=q_ord,
+                    eps=eps,
+                    precision=prec,
+                    transform="cpu",
+                )
+                s_nc = make_box_dmk_solver(
+                    queue,
+                    tree,
+                    knl,
+                    trav=trav,
+                    q_order=q_ord,
+                    eps=eps,
+                    precision=prec,
+                    backend="loopty-c",
+                )
+                u_cl = np.asarray(s_cl.evaluate(f))
+                # Warm once to populate host mirror cache, then verify 0 OpenCL
+                u_nc = np.asarray(s_nc.evaluate(f))
+                rel = float(np.linalg.norm(u_nc - u_cl) / np.linalg.norm(u_cl))
+                assert rel < tol, (
+                    f"{kern_kind} {dim}D adapt={adaptive} prec={prec}: rel={rel:.3e}"
+                )
+
+                if prec == "fp64":
+                    launches = 0
+                    orig_launch = Schedule.launch
+
+                    def _counting_launch(
+                        self_sched, *args, _orig=orig_launch, **kwargs
+                    ):
+                        nonlocal launches
+                        launches += 1
+                        return _orig(self_sched, *args, **kwargs)
+
+                    monkeypatch.setattr(Schedule, "launch", _counting_launch)
+                    try:
+                        u_nc_warm = np.asarray(s_nc.evaluate(f))
+                    finally:
+                        monkeypatch.setattr(Schedule, "launch", orig_launch)
+                    assert launches == 0, (
+                        f"expected 0 PoCL/OpenCL kernel launches, saw {launches}"
+                    )
+                    np.testing.assert_allclose(
+                        u_nc_warm, u_nc, rtol=1e-14, atol=1e-14
+                    )
+                del s_cl, s_nc
+                gc.collect()
+            del mesh, tree, trav
+            gc.collect()
+    finally:
+        _trim_native_c_memory()
+
+
+def test_pde_conforming_orbit_list1_native_c_parity_and_zero_pocl_launches(
+    fp64_queue,
+    monkeypatch,
+) -> None:
+    """Verify orbit-resident List 1 Native-C parity and 0 OpenCL launches."""
+    try:
+        from test_wave9d_pde_orbit_vram import _build_problem_fixture
+    except ModuleNotFoundError:
+        from test.test_wave9d_pde_orbit_vram import _build_problem_fixture
+
+    cases = [
+        (2, 4, np.float64, None, False, 1e-13),
+        (3, 4, np.float64, None, False, 1e-13),
+        (3, 4, np.float32, None, False, 1e-6),
+        (3, 4, np.float64, 1e-6, False, 1e-13),
+        (3, 4, np.float32, None, True, 1e-5),
+    ]
+    queue = fp64_queue
+    try:
+        for dim, q, dt, svd_tol, use_fp16, tol in cases:
+            fix = _build_problem_fixture(
+                queue,
+                dim=dim,
+                q=q,
+                knl=LaplaceKernel(dim),
+                out_dtype=dt,
+                svd_tol=svd_tol,
+                use_fp16_storage=use_fp16,
+                n_tboxes=16,
+            )
+            orbit_plan = pde_kernels.build_pde_list1_orbit_plan(
+                queue,
+                fix["csr_starts"],
+                fix["pair_sbox"],
+                fix["pair_cids"],
+                fix["pair_scale"],
+                fix["orbit_tables"],
+                tile_b=4,
+            )
+            src_dev = cla.to_device(queue, fix["src_l2"])
+            u_cl_dev = cla.empty(
+                queue,
+                (fix["n_tboxes"] + orbit_plan.pad_rows, fix["n_tgt"]),
+                dtype=dt,
+            )
+            evt = pde_kernels.run_orbit_resident_list1(
+                queue,
+                src_dev,
+                fix["orbit_tables"],
+                orbit_plan,
+                u_cl_dev,
+                transform="cpu",
+            )
+            evt.wait()
+            u_cl = u_cl_dev[: fix["n_tboxes"]].get(queue=queue)
+
+            # 1. Direct host Native-C path (zero OpenCL launches on warm apply)
+            u_nc_full = np.empty(
+                (fix["n_tboxes"] + orbit_plan.pad_rows, fix["n_tgt"]), dtype=dt
+            )
+            run_orbit_resident_list1_native_c(
+                fix["src_l2"],
+                fix["orbit_tables"],
+                orbit_plan,
+                u_nc_full,
+                queue=queue,
+            )
+            u_nc = u_nc_full[: fix["n_tboxes"]]
+            rel = float(np.linalg.norm(u_nc - u_cl) / np.linalg.norm(u_cl))
+            assert rel < tol, (
+                f"pde_orbit {dim}D q={q} dt={dt} svd={svd_tol} "
+                f"fp16={use_fp16}: rel={rel:.3e}"
+            )
+
             launches = 0
             orig_launch = Schedule.launch
 
@@ -492,121 +621,36 @@ def test_vol_box_dmk_native_c_parity_and_zero_pocl_launches(
 
             monkeypatch.setattr(Schedule, "launch", _counting_launch)
             try:
-                u_nc_warm = np.asarray(s_nc.evaluate(f))
+                u_nc_warm = np.empty_like(u_nc_full)
+                run_orbit_resident_list1_native_c(
+                    fix["src_l2"],
+                    fix["orbit_tables"],
+                    orbit_plan,
+                    u_nc_warm,
+                    queue=queue,
+                )
             finally:
                 monkeypatch.setattr(Schedule, "launch", orig_launch)
-            assert launches == 0, (
-                f"expected 0 PoCL/OpenCL kernel launches, saw {launches}"
+            assert launches == 0, f"expected 0 PoCL/OpenCL launches, saw {launches}"
+            np.testing.assert_allclose(
+                u_nc_warm[: fix["n_tboxes"]], u_nc, rtol=1e-14, atol=1e-14
             )
-            np.testing.assert_allclose(u_nc_warm, u_nc, rtol=1e-14, atol=1e-14)
-        del s_cl, s_nc
-        gc.collect()
 
-
-@pytest.mark.parametrize(
-    ("dim", "q", "dt", "svd_tol", "use_fp16", "tol"),
-    [
-        (2, 4, np.float64, None, False, 1e-13),
-        (3, 4, np.float64, None, False, 1e-13),
-        (3, 4, np.float32, None, False, 1e-6),
-        (3, 4, np.float64, 1e-6, False, 1e-13),
-        (3, 4, np.float32, None, True, 1e-5),
-    ],
-)
-def test_pde_conforming_orbit_list1_native_c_parity_and_zero_pocl_launches(
-    fp64_queue,
-    monkeypatch,
-    dim: int,
-    q: int,
-    dt: type,
-    svd_tol: float | None,
-    use_fp16: bool,
-    tol: float,
-) -> None:
-    """Verify orbit-resident List 1 Native-C parity and 0 OpenCL launches."""
-    try:
-        from test_wave9d_pde_orbit_vram import _build_problem_fixture
-    except ModuleNotFoundError:
-        from test.test_wave9d_pde_orbit_vram import _build_problem_fixture
-
-    queue = fp64_queue
-    fix = _build_problem_fixture(
-        queue,
-        dim=dim,
-        q=q,
-        knl=LaplaceKernel(dim),
-        out_dtype=dt,
-        svd_tol=svd_tol,
-        use_fp16_storage=use_fp16,
-        n_tboxes=16,
-    )
-    orbit_plan = pde_kernels.build_pde_list1_orbit_plan(
-        queue,
-        fix["csr_starts"],
-        fix["pair_sbox"],
-        fix["pair_cids"],
-        fix["pair_scale"],
-        fix["orbit_tables"],
-        tile_b=4,
-    )
-    src_dev = cla.to_device(queue, fix["src_l2"])
-    u_cl_dev = cla.empty(
-        queue, (fix["n_tboxes"] + orbit_plan.pad_rows, fix["n_tgt"]), dtype=dt
-    )
-    evt = pde_kernels.run_orbit_resident_list1(
-        queue, src_dev, fix["orbit_tables"], orbit_plan, u_cl_dev, transform="cpu"
-    )
-    evt.wait()
-    u_cl = u_cl_dev[: fix["n_tboxes"]].get(queue=queue)
-
-    # 1. Direct host Native-C path (zero OpenCL launches on warm apply)
-    u_nc_full = np.empty(
-        (fix["n_tboxes"] + orbit_plan.pad_rows, fix["n_tgt"]), dtype=dt
-    )
-    run_orbit_resident_list1_native_c(
-        fix["src_l2"], fix["orbit_tables"], orbit_plan, u_nc_full, queue=queue
-    )
-    u_nc = u_nc_full[: fix["n_tboxes"]]
-    rel = float(np.linalg.norm(u_nc - u_cl) / np.linalg.norm(u_cl))
-    assert rel < tol, (
-        f"pde_orbit {dim}D q={q} dt={dt} svd={svd_tol} "
-        f"fp16={use_fp16}: rel={rel:.3e}"
-    )
-
-    launches = 0
-    orig_launch = Schedule.launch
-
-    def _counting_launch(self_sched, *args, **kwargs):
-        nonlocal launches
-        launches += 1
-        return orig_launch(self_sched, *args, **kwargs)
-
-    monkeypatch.setattr(Schedule, "launch", _counting_launch)
-    try:
-        u_nc_warm = np.empty_like(u_nc_full)
-        run_orbit_resident_list1_native_c(
-            fix["src_l2"], fix["orbit_tables"], orbit_plan, u_nc_warm, queue=queue
-        )
+            # 2. Wrapper opt-in wiring: run_orbit_resident_list1(..., backend=...)
+            u_wrap_dev = cla.empty_like(u_cl_dev)
+            evt_w = pde_kernels.run_orbit_resident_list1(
+                queue,
+                src_dev,
+                fix["orbit_tables"],
+                orbit_plan,
+                u_wrap_dev,
+                backend="loopty-c",
+            )
+            evt_w.wait()
+            u_wrap = u_wrap_dev[: fix["n_tboxes"]].get(queue=queue)
+            rel_w = float(np.linalg.norm(u_wrap - u_cl) / np.linalg.norm(u_cl))
+            assert rel_w < tol
+            del fix, orbit_plan, src_dev, u_cl_dev, u_wrap_dev
+            gc.collect()
     finally:
-        monkeypatch.setattr(Schedule, "launch", orig_launch)
-    assert launches == 0, f"expected 0 PoCL/OpenCL launches, saw {launches}"
-    np.testing.assert_allclose(
-        u_nc_warm[: fix["n_tboxes"]], u_nc, rtol=1e-14, atol=1e-14
-    )
-
-    # 2. Wrapper opt-in wiring: run_orbit_resident_list1(..., backend="loopty-c")
-    u_wrap_dev = cla.empty_like(u_cl_dev)
-    evt_w = pde_kernels.run_orbit_resident_list1(
-        queue,
-        src_dev,
-        fix["orbit_tables"],
-        orbit_plan,
-        u_wrap_dev,
-        backend="loopty-c",
-    )
-    evt_w.wait()
-    u_wrap = u_wrap_dev[: fix["n_tboxes"]].get(queue=queue)
-    rel_w = float(np.linalg.norm(u_wrap - u_cl) / np.linalg.norm(u_cl))
-    assert rel_w < tol
-    del fix, orbit_plan, src_dev, u_cl_dev, u_wrap_dev
-    gc.collect()
+        _trim_native_c_memory()
