@@ -638,18 +638,19 @@ def test_volume_potential_solve(
         (min(i, j), max(i, j)) for i in components for j in range(dim)})
 
 
-def test_a_source_shares_the_table_of_the_transposed_component(fp64_queue, tmp_path):
+def test_a_source_shares_the_table_of_the_transposed_component(
+        fp64_queue, tmp_path, monkeypatch):
     from volumential import VolumePotentialSource, create_array_context
     from volumential.source import _generic_table_cache_name
 
-    def make_source():
+    def make_source(name):
         return VolumePotentialSource.from_box(
             create_array_context(fp64_queue), q_order=2, nlevels=2, dim=2,
-            table_cache_path=tmp_path / "nft.sqlite")
+            table_cache_path=tmp_path / f"{name}.sqlite")
 
     k01, k10, arguments = Stokeslet(2, 0, 1), Stokeslet(2, 1, 0), {"mu": 1.7}
     n01, n10 = (_generic_table_cache_name(k, arguments) for k in (k01, k10))
-    source = make_source()
+    source = make_source("new")
     upper = source._get_table_for_kernel(k01, arguments, fp64_queue)
     assert source._get_table_for_kernel(k10, arguments, fp64_queue) is upper
     assert n10 not in _kernel_types(source.table_manager)
@@ -658,14 +659,21 @@ def test_a_source_shares_the_table_of_the_transposed_component(fp64_queue, tmp_p
     assert other is not upper
 
     # an earlier version stored the lower component under its own name
-    mgr = source.table_manager
-    mgr.datafile.execute("PRAGMA foreign_keys=OFF")
-    for table in ("nearfield_cache_kwargs", "nearfield_cache"):
-        mgr.datafile.execute(
-            f"UPDATE {table} SET kernel_type=? WHERE kernel_type=?", (n10, n01))
-    mgr.datafile.commit()
-    source = make_source()
-    source._get_table_for_kernel(k10, arguments, fp64_queue)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "volumential.tables.recipes.ordered_tensor_component", lambda knl: knl)
+        make_source("old")._get_table_for_kernel(k10, arguments, fp64_queue)
+
+    def no_build(*args, **kwargs):
+        raise AssertionError("the stored record was not loaded")
+
+    source = make_source("old")
+    assert _kernel_types(source.table_manager) >= {n10}
+    monkeypatch.setattr(
+        type(source.table_manager),
+        "_compute_and_update_table_for_request", no_build)
+    lower = source._get_table_for_kernel(k10, arguments, fp64_queue)
+    assert source._get_table_for_kernel(k01, arguments, fp64_queue) is lower
     assert n01 not in _kernel_types(source.table_manager)
 
 

@@ -361,8 +361,11 @@ these names too.
 
 {class}`~volumential.source.VolumePotentialSource` used to store the tables of
 the Stokeslet's components $(i, j)$ and $(j, i)$, and of the Kelvin
-displacement's, as two records. If a cache holds only the record under the name of the component with $i > j$,
-that slot is used for both.
+displacement's, as two records. A request for a component with $i > j$ still
+uses the record under its own name when the cache holds no other, and that
+source then uses it for both orders. A request for the component with $i < j$
+does not look for the other one's record: it builds the table, or fails on a
+read-only cache, as before.
 
 {class}`~volumential.source.VolumePotentialSource` asks for the biharmonic's
 target derivatives by name, `"Biharmonic-Dx"` and so on, one table per level.
