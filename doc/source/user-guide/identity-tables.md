@@ -125,23 +125,25 @@ Their derivatives in the target's coordinates are `"Biharmonic-Dx"`,
 dx_table, _ = build_identity_table(3, "Biharmonic-Dx", 6, source_box_level=4)
 ```
 
-Its second derivatives are built too, as bases for the tables of other
-kernels rather than as kernels of their own. A name lists two axes in
-increasing order: `"Biharmonic-Dxx"`, `"Biharmonic-Dxy"` and
+Its second and third derivatives are built too, as bases for the tables of
+other kernels rather than as kernels of their own. A name lists two or three
+axes in increasing order: `"Biharmonic-Dxx"`, `"Biharmonic-Dxy"` and
 `"Biharmonic-Dyy"`, and in 3D also `"Biharmonic-Dxz"`, `"Biharmonic-Dyz"` and
-`"Biharmonic-Dzz"`.
+`"Biharmonic-Dzz"`; `"Biharmonic-Dxxx"`, `"Biharmonic-Dxxy"` and so on, and in 3D
+`"Biharmonic-Dxyz"` among them.
 
 ```python
 dxy_table, _ = build_identity_table(3, "Biharmonic-Dxy", 6, source_box_level=4)
+dxxz_table, _ = build_identity_table(3, "Biharmonic-Dxxz", 6, source_box_level=4)
 ```
 
 The table manager builds and stores them under these names
 (`mgr.get_table(3, "Biharmonic-Dxy", 6, source_box_level=4)`), and assembles
-the tables of the Stokeslet and of the Kelvin displacement from them
+the tables of the Stokeslet, of the Kelvin displacement, of their first
+derivatives and of the stresses from them
 ({ref}`requests-auto-builds-by-recipe`). A
-{class}`~volumential.source.VolumePotentialSource` for a second derivative of
-the biharmonic does not use them yet: its table is still built by Duffy
-quadrature.
+{class}`~volumential.source.VolumePotentialSource` for a second or third
+derivative of the biharmonic uses them as well.
 
 Unlike the Laplace tables, a biharmonic table serves one box width only; see
 [the biharmonic in a solve](#the-biharmonic-in-a-solve-one-table-per-level).
@@ -378,7 +380,7 @@ the 3D Laplace gradients):
 | 2 | `"Biharmonic"` | $r^2 \log r/(8\pi)$ |
 | 2 | `"Biharmonic-Dx"`, `"Biharmonic-Dy"` | its derivative in the target's $x$, $y$ |
 
-and, as bases for other kernels' tables, the second derivatives of the
+and, as bases for other kernels' tables, the second and third derivatives of the
 biharmonic
 ({data}`~volumential.tables.identity.layout.INTERNAL_IDENTITY_KERNELS`):
 
@@ -386,10 +388,12 @@ biharmonic
 |---:|---|
 | 3 | `"Biharmonic-Dxx"`, `"Biharmonic-Dxy"`, `"Biharmonic-Dxz"`, `"Biharmonic-Dyy"`, `"Biharmonic-Dyz"`, `"Biharmonic-Dzz"` |
 | 2 | `"Biharmonic-Dxx"`, `"Biharmonic-Dxy"`, `"Biharmonic-Dyy"` |
+| 3 | `"Biharmonic-Dxxx"`, `"Biharmonic-Dxxy"`, `"Biharmonic-Dxxz"`, `"Biharmonic-Dxyy"`, `"Biharmonic-Dxyz"`, `"Biharmonic-Dxzz"`, `"Biharmonic-Dyyy"`, `"Biharmonic-Dyyz"`, `"Biharmonic-Dyzz"`, `"Biharmonic-Dzzz"` |
+| 2 | `"Biharmonic-Dxxx"`, `"Biharmonic-Dxxy"`, `"Biharmonic-Dxyy"`, `"Biharmonic-Dyyy"` |
 
 Every other `(dim, kernel_type)` raises `NotImplementedError`; the list of the
 first table is
 {data}`~volumential.tables.identity.layout.SUPPORTED_IDENTITY_KERNELS`.
-Other second derivatives, other kernels and cut cells are later work, listed in
+The second derivatives of the Laplace kernel, other kernels and cut cells are later work, listed in
 the design note's scope section. For them Duffy quadrature ({doc}`table-build-routing`)
 and the windowed channels ({doc}`windowed-rke-tables`) remain the builders.

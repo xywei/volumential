@@ -63,7 +63,8 @@ of its own and is planned on the full threshold of the potential whose volume
 recurrence it shares, ``1/r`` in 3D and ``log r`` in 2D.  Its face moments
 depend on the face's orientation.  They take the semi-analytic rule wherever
 that is within the budget of nodes, and the recurrence only for a face too
-close to the target for it.
+close to the target for it.  A third derivative
+(:mod:`volumential.tables.identity.third_derivatives`) is planned the same way.
 """
 
 from __future__ import annotations
@@ -281,8 +282,8 @@ class RouteSetup:
         the slices' moments by the offset along the derivative axis.
     :attr closed_face_nodes: a face takes the semi-analytic rule wherever that
         needs at most this many nodes, and only otherwise the recurrence,
-        where it is stable; ``None`` (every table but the second derivatives)
-        means the recurrence wherever it is stable.
+        where it is stable; ``None`` (every table but the second and third
+        derivatives) means the recurrence wherever it is stable.
     :attr row_node_limit: most Gauss nodes per axis of a row that has no
         admissible route within the budget; ``None`` means *row_node_cap*,
         that is, no second plan.

@@ -87,10 +87,13 @@ _RECIPE_KERNELS = (
     "Biharmonic-SrcDx", "Biharmonic-SrcDy", "Biharmonic-SrcDz",
 )
 #: Bases of recipes, stored and served by name but not offered as kernels: the
-#: biharmonic's second target derivatives, the axes in increasing order.
+#: biharmonic's second and third target derivatives, the axes in increasing order.
 _INTERNAL_KERNELS = (
     "Biharmonic-Dxx", "Biharmonic-Dxy", "Biharmonic-Dxz",
     "Biharmonic-Dyy", "Biharmonic-Dyz", "Biharmonic-Dzz",
+    "Biharmonic-Dxxx", "Biharmonic-Dxxy", "Biharmonic-Dxxz", "Biharmonic-Dxyy",
+    "Biharmonic-Dxyz", "Biharmonic-Dxzz", "Biharmonic-Dyyy", "Biharmonic-Dyyz",
+    "Biharmonic-Dyzz", "Biharmonic-Dzzz",
 )
 _REGISTERED_KERNELS = _SUPPORTED_KERNELS + _INTERNAL_KERNELS
 _SLOT_WHERE = "dim=? AND kernel_type=? AND q_order=? AND source_box_level=?"
@@ -1529,7 +1532,7 @@ class NearFieldInteractionTableManager:
         :data:`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`
         by the identity builder where it builds the request, assembles the
         kernels of :mod:`~volumential.tables.recipes` (source derivatives, the
-        Stokeslet, the Kelvin displacement and others) from identity-built
+        Stokeslet, the Kelvin displacement, their stresses and others) from identity-built
         tables, which it caches as well, assembles Helmholtz and Yukawa
         potentials from windowed channels
         (:mod:`~volumential.tables.windowed_rke`), one record for each
@@ -1717,6 +1720,24 @@ class NearFieldInteractionTableManager:
             raise KeyError("table cache payload is missing")
         return bundle, blob
 
+    def _refuse_identity_record_of_another_kernel(self, req, kwargs):
+        """Refuse an identity-built record to a ``sumpy_knl`` other than its kernel.
+
+        The slot's name says which kernel the record is of, and a caller may use
+        that name for a kernel of their own.
+        """
+        from volumential.tables.identity import (
+            INTERNAL_IDENTITY_KERNELS,
+            SUPPORTED_IDENTITY_KERNELS,
+        )
+
+        sknl = kwargs.get("sumpy_knl")
+        if sknl is None or (req.dim, req.kernel_type) not in (
+                SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS):
+            return
+        if sknl != self.get_sumpy_kernel(req.dim, req.kernel_type):
+            raise KeyError("cached table was built by the identity for another kernel")
+
     def _casts_float64_record(self, req, loaded_kwargs, builder, kwargs):
         """Whether a double precision record is cast to the narrower dtype requested.
 
@@ -1853,6 +1874,8 @@ class NearFieldInteractionTableManager:
     def _validate_loaded_table_metadata(self, req, record, loaded_kwargs, payload, kernel_bundle, table, kwargs):
         bm = record["build_method"]
         sknl = kernel_bundle.sumpy_kernel
+        if loaded_kwargs.get("provenance_method") == "identity":
+            self._refuse_identity_record_of_another_kernel(req, kwargs)
         if bm != EXTERNAL_TABLE_BUILD_METHOD:
             _require_integrable_duffy_kernel(sknl)
             if _uses_screened_derivative_table(sknl) and loaded_kwargs.get("screened_derivative_version") != 1:

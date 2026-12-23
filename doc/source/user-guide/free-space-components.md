@@ -27,10 +27,11 @@ the weights can have either sign and each exponent must be positive.
 
 Pass the symbolic object to the table manager and use its representation as
 the kernel name so that different material parameters and component indices
-have distinct cache entries. The tables of `stokes_velocity` and
-`kelvin_displacement` are assembled without quadrature up to order 16
-({ref}`requests-auto-builds-by-recipe`); those of the stresses are built by
-Duffy quadrature, which uses `queue`.
+have distinct cache entries. The tables of `stokes_velocity`,
+`kelvin_displacement`, `stokes_stress` and `kelvin_stress` are assembled without
+quadrature, up to order 16, or 14 for the 3D stresses with a repeated index
+({ref}`requests-auto-builds-by-recipe`). Those of the kernels without a
+recipe are built by Duffy quadrature, which uses `queue`.
 
 ```python
 from volumential.kernels.free_space import stokes_velocity

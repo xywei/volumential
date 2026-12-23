@@ -413,9 +413,145 @@ Duffy's error at its default orders. A mixed component needs the memory of its
 base. Storing it in the cache takes about twice that, so at order 16 expect
 about 12 GiB through the table manager, which was not run.
 
+## Third derivatives
+
+The third target derivatives, `Biharmonic-Dxxx`, `Biharmonic-Dxxy` and so on, are
+bases for the tables of the stresses and of the displacements' first derivatives
+({ref}`design note <identity-tables-third-derivatives>`).
+
+### Third-derivative references
+
+`test/reference_data/stress3d_references.csv` holds 867 targets and modes and
+`stress2d_references.csv` 634, at orders 3, 5, 8, 12 and 16, with the integrals of
+$d_k / r^d$ and $d_i d_j d_k / r^{d+2}$ for every index. The third derivatives
+and the stresses are combinations of these. The targets, the modes and
+the methods are those of the second-derivative references. Two resolutions agree
+within $1.4\times10^{-18}$ (3D) and $4.2\times10^{-18}$ (2D) of the scale. The
+generator is `test/reference_data/generate_stress_references.py`.
+
+The test suite adds two checks that share nothing with the references: the traces,
+which are the Laplace gradient's rows, and an integration by parts of the second
+derivatives' rows. Both include targets inside the box.
+
+### Third-derivative accuracy
+
+The columns are those of the second derivatives' table above, over all components for
+the hardest rows, and over `Biharmonic-Dxxx`, `Biharmonic-Dxxy` and, in 3D,
+`Biharmonic-Dxyz` for the tables. The search takes 24 to 68 targets per order,
+every mode. It includes the targets nearest a face from inside.
+
+| Dim | Order | Identity, hardest rows | Identity, table | Duffy 20/61, table |
+|---:|---:|---:|---:|---:|
+| 3 | 3 | 1.8e-14 | 4.7e-14 | 1.2e-06 |
+| 3 | 5 | 1.8e-14 | 1.2e-13 | 7.6e-04 |
+| 3 | 8 | 2.1e-13 | 6.5e-13 | not measured |
+| 3 | 12 | 6.4e-13 | 1.8e-12 | not measured |
+| 3 | 14 | 2.4e-13 | not measured | not measured |
+| 3 | 16 | 3.2e-13 | not measured | not measured |
+| 2 | 3 | 8.0e-15 | 9.8e-15 | 4.6e-08 |
+| 2 | 5 | 1.0e-14 | 4.2e-15 | 2.2e-05 |
+| 2 | 8 | 3.7e-15 | 7.3e-15 | 4.5e-03 |
+| 2 | 12 | 1.8e-14 | 1.7e-14 | 4.6e-02 |
+| 2 | 16 | 2.0e-14 | 4.1e-14 | not measured |
+
+The largest table error is relative to the largest sampled entry, the largest row error to
+the table scale, which is larger. In 3D the largest error of the search is on an identity (V)
+row at every order, and the slab and tensor rows stay within
+$5.5\times10^{-14}$. These are measurements on selected rows, not a bound over whole
+tables. Every order from 1 to 16 is within $6.5\times10^{-13}$ in 3D and
+$2.8\times10^{-14}$ in 2D, so no order below 16 needs a limit, and every row of
+every case has a route.
+
+Against Duffy at its default orders, the stored entries differ by at most
+$2.6\times10^{-12}$ and $1.5\times10^{-9}$ of the largest entry at orders 1 and
+2 in 3D, and by $6.1\times10^{-13}$ and $8.8\times10^{-10}$ in 2D. With angular
+order 40 and radial order 121 these become $6.3\times10^{-13}$ and
+$2.4\times10^{-12}$ in 3D, and $6.0\times10^{-15}$ and $1.1\times10^{-13}$
+in 2D.
+
+### Third-derivative build time and memory
+
+One table by `build_identity_table`, measured as for the second derivatives, on the
+same class of machine. The first build includes half a second of imports here. Order
+16 in 3D was built once.
+
+| Dim | Order | Stored entries, `Dxxx` | `Dxxy` | Identity `Dxxx`, first / others (s) | `Dxxy` (s) | Peak RSS, `Dxxx` / `Dxxy` (MiB) | Duffy 20/61 `Dxxx`, first / second (s) | Duffy peak RSS (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3 | 3 | 6,816 | 12,950 | 1.22 / 0.648 | 1.4 / 0.827 | 167 / 167 | 9.66 / 6.14 | 719 |
+| 3 | 5 | 139,408 | 273,622 | 2.44 / 1.86 | 2.71 / 2.12 | 178 / 184 | 53.6 / 50.1 | 734 |
+| 3 | 8 | 2,294,272 | 4,554,752 | 8.73 / 7.75 | 10.8 / 9.77 | 272 / 336 | not measured | not measured |
+| 3 | 12 | 26,026,272 | 51,881,472 | 45 / 42.6 | 62.5 / 59.9 | 966 / 1,650 | not measured | not measured |
+| 3 | 14 | 65,571,310 | 130,825,688 | 93.7 / 90.2 | 134 / 126 | 2,066 / 3,868 | not measured | not measured |
+| 3 | 16 | 146,022,400 | 291,504,128 | 192 | 288 | 3,239 / 6,047 | not measured | not measured |
+| 2 | 3 | 682 | 682 | 0.568 / 0.021 | 0.556 / 0.02 | 155 / 155 | 3.27 / 0.023 | 660 |
+| 2 | 5 | 5,194 | 5,194 | 0.592 / 0.042 | 0.613 / 0.043 | 156 / 156 | 3.5 / 0.069 | 660 |
+| 2 | 8 | 33,792 | 33,792 | 0.689 / 0.084 | 0.641 / 0.086 | 157 / 157 | 3.59 / 0.212 | 663 |
+| 2 | 12 | 171,072 | 171,072 | 0.754 / 0.185 | 0.74 / 0.177 | 163 / 163 | 4.4 / 0.675 | 676 |
+| 2 | 16 | 540,672 | 540,672 | 0.946 / 0.345 | 0.935 / 0.344 | 182 / 182 | not measured | not measured |
+
+`Biharmonic-Dxyz` stores as many entries as `Biharmonic-Dxxy` and takes the same time.
+The {download}`third-derivative timings
+<identity-biharmonic-third-derivative-timings.csv>` and
+{download}`accuracy <identity-biharmonic-third-derivative-accuracy.csv>` have
+every order and component measured.
+
+(identity-biharmonic-stresses)=
+## Stress and displacement-derivative tables
+
+These are assembled from the third derivatives and the Laplace gradients
+({ref}`requests-auto-builds-by-recipe`). The error is the largest over the
+components, over viscosities from 0.01 to 40 and Poisson's ratios from -0.9 to
+0.499999, relative to the component's largest reference value at that
+order. "Table" reads each entry from the built table, and "rows" combines the
+bases' rows.
+
+| Dim | Order | Entries | By | Stresslet | Kelvin stress | Stokeslet derivative | Kelvin displacement derivative |
+|---:|---:|---:|---|---:|---:|---:|---:|
+| 2 | 3 | 118 | table | 1.8e-14 | 1.8e-14 | 4.2e-14 | 2.0e-14 |
+| 2 | 5 | 120 | table | 2.8e-14 | 2.8e-14 | 4.4e-14 | 2.9e-14 |
+| 2 | 8 | 118 | table | 2.0e-14 | 2.0e-14 | 3.0e-14 | 2.1e-14 |
+| 2 | 12 | 120 | table | 5.9e-14 | 5.8e-14 | 9.2e-14 | 6.2e-14 |
+| 2 | 16 | 119 | table | 6.9e-14 | 7.2e-14 | 9.1e-14 | 7.1e-14 |
+| 3 | 3 | 152 | table | 1.7e-13 | 1.7e-13 | 3.0e-13 | 1.8e-13 |
+| 3 | 5 | 155 | table | 3.2e-13 | 3.2e-13 | 8.3e-13 | 3.5e-13 |
+| 3 | 8 | 156 | table | 2.3e-12 | 2.3e-12 | 3.7e-12 | 2.5e-12 |
+| 3 | 12 | 153 | rows | 1.0e-11 | 1.1e-11 | 1.3e-11 | 8.8e-12 |
+| 3 | 16 | 156 | rows | 1.6e-12 | 1.9e-12 | 1.9e-12 | 1.9e-12 |
+
+The 3D Laplace gradient rows have the larger share of these errors; their own is up to
+$1.6\times10^{-12}$ of their table scale at order 12
+({doc}`identity-laplace3d-gradient`), and a stress's largest entry is smaller than
+that scale. The row for order 16 in 3D has only the components that need no Laplace
+gradient. Order 14 has no references. These entries are samples, not a bound
+over whole tables.
+
+Build time and peak memory of one 3D stresslet component, in the form of the
+Stokeslet's table above.
+
+| Order | Component | Stored entries | Recipe (s) | Peak RSS (MiB) | Manager (s) | Peak RSS (MiB) | Duffy 20/61 (s) | Largest difference from Duffy |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 5 | xxx | 139,408 | 3.50 / 3.24 | 174 | 3.56 / 3.32 | 183 | 51.77 | 1.9e-05 |
+| 5 | xxy | 273,622 | 3.85 / 3.54 | 242 | 4.14 / 3.79 | 250 | not measured | 5.8e-05 |
+| 5 | xyz | 273,622 | 2.47 / 2.27 | 179 | 2.66 / 2.36 | 190 | 77.21 | 4.3e-04 |
+| 8 | xxx | 2,294,272 | 14.69 / 13.85 | 250 | 16.23 / 15.30 | 418 | not measured | not measured |
+| 8 | xxy | 4,554,752 | 19.78 / 18.26 | 542 | 19.83 / 20.15 | 690 | not measured | not measured |
+| 8 | xyz | 4,554,752 | 12.09 / 11.41 | 298 | 13.64 / 12.86 | 593 | not measured | not measured |
+| 12 | xxx | 26,026,272 | 81.07 / 78.31 | 919 | 92.71 / 86.76 | 1,931 | not measured | not measured |
+| 12 | xxy | 51,881,472 | 118.63 / 120.61 | 1,637 | 149.33 / 144.98 | 2,702 | not measured | not measured |
+| 12 | xyz | 51,881,472 | 65.66 / 63.11 | 1,246 | 89.31 / 83.12 | 2,503 | not measured | not measured |
+| 14 | xxx | 65,571,310 | 158.39 | 2,032 | 199.41 | 3,438 | not measured | not measured |
+| 14 | xyz | 130,825,688 | 137.12 | 2,861 | not measured | not measured | not measured | not measured |
+| 16 | xyz | 291,504,128 | 290.93 | 6,047 | not measured | not measured | not measured | not measured |
+
+The difference from Duffy is Duffy's error at its default orders, as the reference
+entries show. A component's memory is that of its larger base. At order 16 through
+the table manager the note on the Stokeslet's memory above applies, and it was not
+run. The {download}`accuracy results <identity-biharmonic-stress-accuracy.csv>`
+name the worst component of each family.
+
 ## Environment
 
-The runs of every section but the last two used one host of the Zen 5 EPYC CPU class (AVX-512, hardware FMA),
+The runs of every section but the last four used one host of the Zen 5 EPYC CPU class (AVX-512, hardware FMA),
 with OpenMP, OpenBLAS and PoCL each capped at 4 threads. The Duffy builds ran
 on the PoCL 7.0 CPU device (LLVM 19.1.7), selected explicitly with no GPU
 visible to the process, and every one recorded `batched` routing. The

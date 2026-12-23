@@ -24,6 +24,17 @@ the table of the target derivative along axis ``a``:
 * Kelvin displacement component ``(i, j)`` (2D plane strain and 3D): with
   ``a = 1 / (2 (1 - nu))``, ``-(delta_ij T + a T[Dij]) / mu``, plus
   ``a delta_ij M / (8 pi mu)`` in 2D; at ``nu = 1/2`` the Stokeslet;
+* their first derivatives (2D and 3D): the target derivative along axis ``k``
+  is ``-(delta_ij T[Dk] + a T[Dijk]) / mu`` with ``T[Dijk]`` the table of the
+  biharmonic's third derivative, and the source derivative is minus that;
+* stresslet component ``(i, j, k)`` (2D and 3D):
+  ``-2 T[Dijk] - delta_ij T[Dk] - delta_ik T[Dj] - delta_jk T[Di]``;
+* Kelvin stress component ``(i, j)`` for the force ``k`` (2D plane strain and
+  3D): ``-2 a T[Dijk] - 2 a nu delta_ij T[Dk] - delta_ik T[Dj] - delta_jk
+  T[Di]``; at ``nu = 1/2`` the stresslet;
+* second and third derivatives of the biharmonic kernel along axes, each in the
+  target or the source (2D and 3D): plus or minus the table of the target
+  derivative along the same axes in increasing order;
 * the constant kernel (1D, 2D and 3D): the integrals of the source modes.
 
 A base is named by its ``kernel_type`` in the table manager.  The base
@@ -41,7 +52,7 @@ list it in ``_RECIPE_FINDERS``.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache, reduce
 from itertools import permutations, product
@@ -235,7 +246,7 @@ def source_direction_from_options(
 # }}}
 
 
-# {{{ Stokeslet and Kelvin components
+# {{{ Stokeslet, Kelvin and stress components
 
 
 @dataclass(frozen=True)
@@ -293,34 +304,229 @@ def _tensor_component(kernel: Any) -> _TensorComponent | None:
         int(kernel.dim), kernel.tensor_axes, values=constants)
 
 
-def ordered_tensor_component(kernel: Any) -> Any:
-    """Component ``(min(i, j), max(i, j))`` for a Stokeslet or Kelvin *kernel*.
+def _differentiated_component(
+    kernel: Any
+) -> tuple[int, int, _TensorComponent] | None:
+    """``(sign, axis, component)`` of a first derivative of a tensor component.
 
-    Both tensors are symmetric, so it is the same function and has the same
-    table.  Any other kernel is returned as it is.
+    The kernel is *sign* times the target derivative along *axis* of the
+    Stokeslet or Kelvin displacement component.
     """
-    component = _tensor_component(kernel)
-    if component is None or component.axes[0] <= component.axes[1]:
+    from sumpy.kernel import AxisSourceDerivative, AxisTargetDerivative
+
+    sign = {AxisTargetDerivative: 1, AxisSourceDerivative: -1}.get(type(kernel))
+    if sign is None:
+        return None
+    component = _tensor_component(kernel.inner_kernel)
+    if component is None or kernel.axis not in range(component.dim):
+        return None
+    return sign, int(kernel.axis), component
+
+
+@dataclass(frozen=True)
+class _StressComponent:
+    """A component of the stresslet, or of the Kelvin stress.
+
+    It is ``sign / (4 (dim - 1) pi (1 - nu))`` times ``(1 - 2 nu) (delta_jk d_i +
+    delta_ik d_j - delta_ij d_k) / r^dim + cubic d_i d_j d_k / r^(dim + 2)``,
+    with ``nu = 1/2`` for the stresslet and *cubic* equal to *dim* but in a sumpy
+    version noted in :func:`_sumpy_stress_constants`.
+    """
+
+    family: str
+    dim: int
+    axes: tuple[int, int, int]
+    #: the viscosity's (shear modulus') and Poisson's ratio's argument names; the
+    #: first is an argument of sumpy's kernels that their value does not depend on
+    argument_names: tuple[str, ...] = ()
+    #: Poisson's ratio where the kernel has it built in
+    value: float | None = None
+    sign: int = 1
+    cubic: int = 0
+
+
+@lru_cache(maxsize=64)
+def _sumpy_stress_constants(
+    kernel_class: type, dim: int, axes: tuple[int, int, int]
+) -> tuple[int, int] | None:
+    """*sign* and *cubic* of :class:`_StressComponent` for sumpy's elastic stress.
+
+    Read off the kernel's values: sumpy has changed the overall sign, and some
+    versions have 3 for *cubic* in 2D, where the stress of the displacement has
+    2.  *None* where neither fits.
+    """
+    from volumential.tables.table import sumpy_kernel_to_lambda
+
+    kernel = kernel_class(dim, *axes)
+    points = np.array([[0.7, -0.4, 0.55], [-0.35, -0.8, 0.6], [0.5, 0.9, 0.25]])
+    points = points[:, :dim]
+    r = np.sqrt(np.sum(points**2, axis=1))
+    i, j, k = axes
+    linear = ((j == k) * points[:, i] + (i == k) * points[:, j]
+              - (i == j) * points[:, k]) / r**dim
+    cube = np.prod(points[:, list(axes)], axis=1) / r**(dim + 2)
+    fits = set(product((1, -1), {dim, 3}))
+    for nu in (0.3, 0.125):
+        got = np.array([
+            float(sumpy_kernel_to_lambda(kernel, parameter_values={
+                kernel.viscosity_mu_name: 1.75, kernel.poisson_ratio_name: nu})(*x))
+            for x in points])
+        scale = 1.0 / (4.0 * (dim - 1) * math.pi * (1.0 - nu))
+        fits = {(sign, cubic) for sign, cubic in fits if np.allclose(
+            got, sign * scale * ((1.0 - 2.0 * nu) * linear + cubic * cube),
+            rtol=1e-12, atol=0.0)}
+    return fits.pop() if len(fits) == 1 else None
+
+
+def _stress_component(kernel: Any) -> _StressComponent | None:
+    """What stress component *kernel* is, or *None* if it is of neither tensor."""
+    from volumential.kernels.free_space import (
+        _is_component,
+        kelvin_stress_constants,
+        stokes_stress,
+    )
+
+    for sumpy_name, family in (("Stresslet", "stresslet"),
+                               ("ElasticityStress", "kelvin-stress")):
+        kernel_class = _sumpy_component_class(sumpy_name)
+        if kernel_class is None or type(kernel) is not kernel_class:
+            continue
+        dim, axes = kernel.dim, (kernel.icomp, kernel.jcomp, kernel.kcomp)
+        names = [kernel.viscosity_mu_name]
+        if family != "stresslet":
+            names.append(kernel.poisson_ratio_name)
+        if (dim not in (2, 3) or any(a not in range(dim) for a in axes)
+                or len(set(names)) < len(names)
+                or kernel != kernel_class(dim, *axes, *names)):
+            return None
+        axes = (int(axes[0]), int(axes[1]), int(axes[2]))
+        argument_names = tuple(map(str, names))
+        if family == "stresslet":
+            return _StressComponent(
+                family, int(dim), axes, argument_names, value=0.5, cubic=int(dim))
+        constants = _sumpy_stress_constants(kernel_class, int(dim), axes)
+        if constants is None:
+            return None
+        return _StressComponent(family, int(dim), axes, argument_names,
+                                sign=constants[0], cubic=constants[1])
+    if not _is_component(kernel, 3):
+        return None
+    dim, axes = int(kernel.dim), kernel.tensor_axes
+    if kernel == stokes_stress(dim, *axes):
+        return _StressComponent("stresslet", dim, axes, value=0.5, cubic=dim)
+    constants = kelvin_stress_constants(kernel)
+    if constants is None:
+        return None
+    return _StressComponent(
+        "kelvin-stress", dim, axes, value=(1.0 - constants[0]) / 2.0, cubic=dim)
+
+
+def _biharmonic_derivative(kernel: Any) -> tuple[int, int, tuple[int, ...]] | None:
+    """``(dim, sign, axes)`` of a second or third derivative of the biharmonic.
+
+    The kernel is *sign* times the target derivative along *axes*, outermost
+    first.
+    """
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        BiharmonicKernel,
+    )
+
+    signs = {AxisTargetDerivative: 1, AxisSourceDerivative: -1}
+    sign, axes, inner = 1, [], kernel
+    while type(inner) in signs:
+        sign *= signs[type(inner)]
+        axes.append(inner.axis)
+        inner = inner.inner_kernel
+    if (type(inner) is not BiharmonicKernel or inner.dim not in (2, 3)
+            or len(axes) not in (2, 3)
+            or any(axis not in range(inner.dim) for axis in axes)):
+        return None
+    return int(inner.dim), sign, tuple(map(int, axes))
+
+
+def _ordered_stress_component(kernel: Any, component: _StressComponent) -> Any:
+    from volumential.kernels.free_space import stokes_stress, swap_stress_axes
+
+    i, j, k = component.axes
+    # the stresslet is symmetric in all three, the Kelvin stress in the first two
+    axes = (tuple(sorted(component.axes)) if component.family == "stresslet"
+            else (min(i, j), max(i, j), k))
+    if axes == component.axes:
         return kernel
-    j, i = component.axes
-    if component.values is None:
-        return type(kernel)(component.dim, i, j, *component.argument_names)
-    from volumential.kernels.free_space import displacement_component
+    if component.argument_names:
+        return type(kernel)(component.dim, *axes, *component.argument_names)
+    if component.family == "stresslet":
+        return stokes_stress(component.dim, *axes)
+    return swap_stress_axes(kernel, axes)
 
-    return displacement_component(component.dim, i, j, *component.values)
 
+def ordered_tensor_component(kernel: Any) -> Any:
+    """The component equal to *kernel* whose axes are in increasing order.
 
-def recipe_argument_names(kernel: Any) -> tuple[str, ...]:
-    """The kernel arguments whose values a recipe for *kernel* depends on.
-
-    Those of :func:`source_direction_argument_names`, or the viscosity and
-    Poisson's ratio of a sumpy Stokeslet or elasticity component.  Empty for
-    any other kernel.
+    The Stokeslet and the Kelvin displacement are symmetric, so component ``(j,
+    i)`` is the same function as ``(i, j)`` and has the same table, and so are
+    their derivatives.  The stresslet is symmetric in its three axes, and the
+    Kelvin stress in the first two.  The target derivatives of the biharmonic
+    kernel along two or three axes do not depend on their order.  Any other
+    kernel is returned as it is.
     """
     component = _tensor_component(kernel)
     if component is not None:
-        return component.argument_names
-    return source_direction_argument_names(kernel)
+        if component.axes[0] <= component.axes[1]:
+            return kernel
+        j, i = component.axes
+        if component.values is None:
+            return type(kernel)(component.dim, i, j, *component.argument_names)
+        from volumential.kernels.free_space import displacement_component
+
+        return displacement_component(component.dim, i, j, *component.values)
+    if _differentiated_component(kernel) is not None:
+        inner = ordered_tensor_component(kernel.inner_kernel)
+        return (kernel if inner is kernel.inner_kernel
+                else type(kernel)(kernel.axis, inner))
+    stress = _stress_component(kernel)
+    if stress is not None:
+        return _ordered_stress_component(kernel, stress)
+    derivative = _biharmonic_derivative(kernel)
+    if derivative is not None:
+        dim, _, axes = derivative
+        if kernel == _biharmonic_target_derivative(dim, axes):
+            return _biharmonic_target_derivative(dim, sorted(axes))
+    return kernel
+
+
+def _biharmonic_target_derivative(dim: int, axes: Sequence[int]) -> Any:
+    from sumpy.kernel import AxisTargetDerivative, BiharmonicKernel
+
+    kernel = BiharmonicKernel(dim)
+    for axis in reversed(axes):
+        kernel = AxisTargetDerivative(axis, kernel)
+    return kernel
+
+
+def _material_argument_names(kernel: Any) -> tuple[str, ...]:
+    """The argument names of a tensor or stress component, or of a derivative."""
+    component: _TensorComponent | _StressComponent | None = _tensor_component(kernel)
+    if component is None:
+        differentiated = _differentiated_component(kernel)
+        component = (_stress_component(kernel) if differentiated is None
+                     else differentiated[2])
+    return () if component is None else component.argument_names
+
+
+def recipe_argument_names(kernel: Any) -> tuple[str, ...]:
+    """The kernel arguments that a recipe for *kernel* accounts for.
+
+    Those of :func:`source_direction_argument_names`, or the viscosity and
+    Poisson's ratio of a sumpy component of the Stokeslet, the elastic
+    displacement, one of their first derivatives, or a stress.  The stresses
+    have a viscosity argument on which they do not depend.  Empty for any other
+    kernel.
+    """
+    return (_material_argument_names(kernel)
+            or source_direction_argument_names(kernel))
 
 
 def kernel_arguments_from_options(
@@ -336,12 +542,11 @@ def kernel_arguments_from_options(
     """
     from volumential.tables.windowed_rke import scalar_kernel_parameter
 
-    component = _tensor_component(kernel)
     extra = options.get("kernel_extra_kwargs") or {}
-    if component is None or not isinstance(extra, Mapping):
+    if not isinstance(extra, Mapping):
         return {}
     out = {}
-    for name in component.argument_names:
+    for name in _material_argument_names(kernel):
         given = {scalar_kernel_parameter(source[name]) for source in (options, extra)
                  if source.get(name) is not None}
         value = given.pop() if len(given) == 1 else None
@@ -418,12 +623,13 @@ def _biot_savart(
     return None
 
 
-def _stokeslet_or_kelvin(
-    kernel: Any, direction: Any, arguments: Mapping[str, float]
-) -> KernelRecipe | None:
-    component = _tensor_component(kernel)
-    if direction is not None or component is None:
-        return None
+def _displacement_constants(
+    component: _TensorComponent, arguments: Mapping[str, float]
+) -> tuple[tuple[float, ...], float, float] | None:
+    """*component*'s constants, ``mu`` and ``a = 1 / (2 (1 - nu))``.
+
+    *None* where one is not given or the kernel is singular.
+    """
     if component.values is not None:
         values = component.values
     elif all(name in arguments for name in component.argument_names):
@@ -433,6 +639,33 @@ def _stokeslet_or_kelvin(
     mu, nu = values if len(values) == 2 else (values[0], 0.5)
     if not (math.isfinite(mu) and math.isfinite(nu)) or mu == 0.0 or nu == 1.0:
         return None
+    return values, mu, 1.0 / (2.0 * (1.0 - nu))
+
+
+def _biharmonic_name(axes: tuple[int, ...]) -> str:
+    return "Biharmonic-D" + "".join("xyz"[axis] for axis in sorted(axes))
+
+
+def _recipe_of_terms(
+    name: str, dim: int, terms: list[RecipeTerm],
+    parameters: tuple[tuple[str, float], ...],
+) -> KernelRecipe | None:
+    """The recipe, or *None* if a coefficient overflows or underflows."""
+    if not all(math.isfinite(t.coefficient) and t.coefficient for t in terms):
+        return None
+    return KernelRecipe(name, dim, tuple(terms), parameters=parameters)
+
+
+def _stokeslet_or_kelvin(
+    kernel: Any, direction: Any, arguments: Mapping[str, float]
+) -> KernelRecipe | None:
+    component = _tensor_component(kernel)
+    if direction is not None or component is None:
+        return None
+    constants = _displacement_constants(component, arguments)
+    if constants is None:
+        return None
+    values, mu, a = constants
 
     # With G the biharmonic and L the Laplace kernel, in 3D
     #   d_i d_j G = -(delta_ij / r - d_i d_j / r^3) / (8 pi),  L = 1 / (4 pi r),
@@ -443,20 +676,93 @@ def _stokeslet_or_kelvin(
     # 1 in 2D.  Pointwise, the terms are at most 3 times the 3D kernel.  Taking
     # delta_ij L from the Laplace table, not from the trace of the d_i d_i G,
     # needs one table with full symmetry instead of all diagonal ones.
-    a = 1.0 / (2.0 * (1.0 - nu))
-    i, j = sorted(component.axes)
-    second = "Biharmonic-D" + "xyz"[i] + "xyz"[j]
-    terms = [RecipeTerm(-a / mu, second)]
+    i, j = component.axes
+    terms = [RecipeTerm(-a / mu, _biharmonic_name((i, j)))]
     if i == j:
         terms.append(RecipeTerm(-1.0 / mu, "Laplace"))
         if component.dim == 2:
             terms.append(RecipeTerm(a / (8.0 * math.pi * mu), MOMENT_BASE))
-    if not all(math.isfinite(t.coefficient) and t.coefficient for t in terms):
+    return _recipe_of_terms(component.family, component.dim, terms,
+                            tuple(zip(("mu", "nu"), values, strict=False)))
+
+
+def _displacement_derivative(
+    kernel: Any, direction: Any, arguments: Mapping[str, float]
+) -> KernelRecipe | None:
+    found = _differentiated_component(kernel)
+    if direction is not None or found is None:
         return None
-    return KernelRecipe(
-        component.family, component.dim, tuple(terms),
-        parameters=tuple(zip(("mu", "nu"), values, strict=False)),
-    )
+    sign, axis, component = found
+    constants = _displacement_constants(component, arguments)
+    if constants is None:
+        return None
+    values, mu, a = constants
+    # the derivative of the terms above, where the constant drops out
+    i, j = component.axes
+    terms = [RecipeTerm(-sign * a / mu, _biharmonic_name((i, j, axis)))]
+    if i == j:
+        terms.append(RecipeTerm(-sign / mu, _target_derivative("Laplace", axis)))
+    which = "target" if sign > 0 else "source"
+    return _recipe_of_terms(
+        f"{component.family}-{which}-derivative", component.dim, terms,
+        tuple(zip(("mu", "nu"), values, strict=False)))
+
+
+def _stress(
+    kernel: Any, direction: Any, arguments: Mapping[str, float]
+) -> KernelRecipe | None:
+    component = _stress_component(kernel)
+    if direction is not None or component is None:
+        return None
+    nu = component.value
+    if nu is None:
+        nu = arguments.get(component.argument_names[1])
+    if nu is None or not math.isfinite(nu) or nu == 1.0:
+        return None
+
+    # With d the target minus the source, G the biharmonic and L the Laplace
+    # kernel, in 3D
+    #   d_i d_j d_k G = ((delta d)_ijk / r^3 - 3 d_i d_j d_k / r^5) / (8 pi),
+    #   d_k L = -d_k / (4 pi r^3),
+    # and in 2D
+    #   d_i d_j d_k G = ((delta d)_ijk / r^2 - 2 d_i d_j d_k / r^4) / (4 pi),
+    #   d_k L = -d_k / (2 pi r^2),
+    # with (delta d)_ijk = delta_ij d_k + delta_ik d_j + delta_jk d_i.  So the
+    # stresslet S_ijk = dim d_i d_j d_k / (2 (dim - 1) pi r^(dim + 2)) is -2 d_i
+    # d_j d_k G - (delta_ij d_k + delta_ik d_j + delta_jk d_i) L, and the Kelvin
+    # stress is a (cubic / dim) S_ijk minus a (1 - 2 nu) times
+    # (delta_jk d_i + delta_ik d_j - delta_ij d_k) L.
+    a = 1.0 / (2.0 * (1.0 - nu))
+    dim, sign = component.dim, component.sign
+    if component.cubic == dim:
+        t, mixed, pressure = a, 1.0, 2.0 * a * nu
+    else:
+        t = a * component.cubic / dim
+        mixed, pressure = t + a * (1.0 - 2.0 * nu), t - a * (1.0 - 2.0 * nu)
+    i, j, k = component.axes
+    gradient = dict.fromkeys(range(dim), 0.0)
+    for one, two, axis, weight in ((i, j, k, pressure), (i, k, j, mixed),
+                                   (j, k, i, mixed)):
+        if one == two:
+            gradient[axis] -= sign * weight
+    terms = [RecipeTerm(-2.0 * sign * t, _biharmonic_name(component.axes))]
+    # the pairs of equal axes leave the same axis, so there is at most one
+    terms += [RecipeTerm(weight, _target_derivative("Laplace", axis))
+              for axis, weight in gradient.items() if weight]
+    return _recipe_of_terms(
+        component.family, dim, terms,
+        () if component.family == "stresslet" else (("nu", float(nu)),))
+
+
+def _biharmonic_axis_derivatives(
+    kernel: Any, direction: Any, arguments: Mapping[str, float]
+) -> KernelRecipe | None:
+    found = _biharmonic_derivative(kernel)
+    if direction is not None or found is None:
+        return None
+    dim, sign, axes = found
+    return KernelRecipe("biharmonic-derivative", dim,
+                        (RecipeTerm(float(sign), _biharmonic_name(axes)),))
 
 
 def _constant(
@@ -477,6 +783,9 @@ _RECIPE_FINDERS: tuple[
     _directional_source_derivative,
     _biot_savart,
     _stokeslet_or_kelvin,
+    _displacement_derivative,
+    _stress,
+    _biharmonic_axis_derivatives,
     _constant,
 )
 
@@ -498,9 +807,10 @@ def find_recipe(
         takes for a more symmetric one (components that differ from each
         other, or from zero, by a relative 1e-14 to about 1e-5).
     :arg kernel_arguments: the viscosity and Poisson's ratio of a sumpy
-        Stokeslet or elasticity component, by the kernel's argument names;
-        such a kernel has no recipe without them, nor for zero viscosity or a
-        Poisson's ratio of 1, where it is singular.
+        Stokeslet or elasticity component, of its derivative or of a stress, by
+        the kernel's argument names; such a kernel has no recipe without those
+        it depends on, nor for zero viscosity or a Poisson's ratio of 1, where
+        it is singular.
     """
     for finder in _RECIPE_FINDERS:
         recipe = finder(kernel, source_direction, kernel_arguments or {})
