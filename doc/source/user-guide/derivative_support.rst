@@ -58,11 +58,13 @@ Current Support Matrix
    * - Near-field table generation
      - Biharmonic 2D/3D
      - Supported for axis derivatives, one table per source box level. Second
-       axis derivatives have tables of their own (``Biharmonic-Dxy`` and so on)
-       as bases for other kernels' tables; volume potentials do not use them.
+       and third axis derivatives have tables of their own (``Biharmonic-Dxy``,
+       ``Biharmonic-Dxxy`` and so on), which volume potentials use and other
+       kernels' tables are assembled from.
      - Supported for axis derivatives and fixed directional source derivatives,
        one table per source box level.
-     - Not covered by a test.
+     - Two or three axis derivatives, each in the target or the source, have
+       tables; no end-to-end test covers a mixed one.
      - Regression and full-accuracy tests compare the target derivatives with
        high-precision references and with Duffy tables, and the source
        derivatives with those.

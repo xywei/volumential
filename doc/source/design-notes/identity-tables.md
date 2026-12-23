@@ -557,6 +557,51 @@ builder and the table manager take them, and
 {mod}`volumential.tables.recipes` assembles the Stokeslet and the Kelvin
 displacement from them.
 
+(identity-tables-third-derivatives)=
+**The third derivatives** `Biharmonic-Dxxx`, `Biharmonic-Dxxy` and so on are the
+bases for the stresses. With
+$t_{ijk} = \delta_{ij} d_k + \delta_{ik} d_j + \delta_{jk} d_i$,
+
+$$
+\partial_i \partial_j \partial_k r
+= \frac{t_{ijk}}{r^3} - \frac{3 d_i d_j d_k}{r^5} \;\text{ (3D)}, \qquad
+\partial_i \partial_j \partial_k (r^2 \log r)
+= -\frac{2 t_{ijk}}{r^2} + \frac{4 d_i d_j d_k}{r^4} \;\text{ (2D)}.
+$$
+
+They grow like $1/r^2$ in 3D and $1/r$ in 2D, and are still integrable. The table
+of a derivative of $B$ is the derivative of $B$'s potential, and here that
+derivative may be taken under the integral. The second derivatives grow like
+$1/r$ and $\log r$, so their integral over a sphere of radius $\epsilon$ around
+the target, which is what a contact term would come from, is of size $\epsilon$ in
+3D and $\epsilon |\log \epsilon|$ in 2D and vanishes with $\epsilon$. The
+entries are ordinary integrals for targets inside the source box too. A fourth
+derivative would leave a contact term.
+
+The construction is that of the second derivatives. The kernels are homogeneous,
+of degree $-2$ and $-1$, and in 2D the log term is gone, so the volume recurrence
+has the coefficient $1 + |\alpha|$ in both dimensions and no source term:
+
+- *Lines (3D)* need the moments of $d_l/r^3$ and $\delta^2/r^3$, as before, and
+  of $\delta^2 d_l/r^5$ and $\delta^4/r^5$, which follow by differentiating
+  $\int P_b/r = 2 P_b(\mu) Q_b(\lambda)$ in the target's coordinates
+  ({mod}`volumential.tables.identity.third_derivatives` lists them). All are of
+  size one on the segment, whatever $\delta$.
+- *Faces (3D)* too close to the target for the semi-analytic rule take an integration by
+  parts of the second derivatives' face moments along an in-face axis. The purely
+  normal component has none. It follows from the trace, $2h/r^3$, whose
+  moments come from a three-term recurrence that starts at the solid angle of the
+  face.
+- *Edges (2D)* combine $Q_b(z)$ and $|h|\, Q_b'(z)$.
+
+A change of length by $s$ gives $s\,T$ in both dimensions. The largest errors
+found at orders 1 to 16 are 6.5e-13 of the table scale in 3D and
+2.8e-14 in 2D, so these tables need no order limit
+below the configuration's 16 ({doc}`../benchmarks/identity-biharmonic`). A
+reflection of an axis changes the sign once for each time the axis occurs. The
+component with three different axes also has the symmetry of exchanging them,
+which the storage does not use; it would cut that table to about a sixth.
+
 (identity-tables-stokeslet-kelvin)=
 **The Stokeslet and the Kelvin displacement.** With $B$ the biharmonic kernel
 ($-r/(8\pi)$ or $r^2 \log r/(8\pi)$), $L$ the Laplace kernel and
@@ -584,6 +629,49 @@ taken one at a time. An off-diagonal component has one base and needs no more
 memory than it; a diagonal one also holds the Laplace table
 ({ref}`identity-biharmonic-stokeslet-kelvin`). The exchange of the two axes maps an off-diagonal component to itself and is
 not used by the storage, which would halve these tables.
+
+(identity-tables-stresses)=
+**The stresses and the first derivatives.** Differentiating the formula for
+$K_{ij}$ removes the constant,
+
+$$
+\partial_k K_{ij}
+= -\frac{1}{\mu} \bigl( \delta_{ij}\, \partial_k L
+  + a\, \partial_i \partial_j \partial_k B \bigr),
+$$
+
+and the derivative in the source is minus that. Solving the formulas for the
+third derivatives of $B$ for $d_i d_j d_k / r^{d+2}$, with
+$\partial_k L = -d_k / (2(d-1)\pi r^d)$, gives the stresslet
+$S_{ijk} = \dfrac{d}{2(d-1)\pi} \dfrac{d_i d_j d_k}{r^{d+2}}$ and the Kelvin
+stress $\Sigma_{ijk}$ of the displacement for the force $k$, with the same coefficients in 2D
+and 3D:
+
+$$
+S_{ijk} &= -2\, \partial_i \partial_j \partial_k B
+  - \delta_{ij}\, \partial_k L - \delta_{ik}\, \partial_j L
+  - \delta_{jk}\, \partial_i L, \\
+\Sigma_{ijk} &= -2a\, \partial_i \partial_j \partial_k B
+  - 2a\nu\, \delta_{ij}\, \partial_k L - \delta_{ik}\, \partial_j L
+  - \delta_{jk}\, \partial_i L .
+$$
+
+At $\nu = 1/2$ they agree. Neither depends on $\mu$. The Laplace terms need its
+first derivatives only: its second derivatives, which have a contact term, do not
+appear. The equal indices of a component all leave the same axis over, so a
+component has one Laplace gradient at most and two bases at most. The
+trace gives $\partial_k L = -\sum_l \partial_l \partial_l \partial_k B$, which
+would replace that table by $d$ third derivatives; the recipes do not use it.
+
+These kernels vanish in some directions, and there the terms cancel completely,
+so the cancellation is stated against the kernel's largest value at the same
+distance. The terms' magnitudes add up to at most 3.1 times that in 2D and 1.8 times in 3D, for
+the stresslet and for $-0.9 \le \nu < 1/2$ in the other two families.
+
+In 3D the Laplace gradient tables stop at order 14, for accuracy
+({doc}`../benchmarks/identity-laplace3d-gradient`), and the components that need
+one stop with them. The others go to 16: those of the stresses with three different
+axes and the derivatives of $K_{ij}$ with $i \ne j$.
 
 **The next rungs** are not built. They reuse these steps: in 3D the edge
 moments of $r^s$ follow from those of $r^{s-2}$ by the same banded
@@ -672,6 +760,8 @@ The code separates the three things a table depends on:
 - {mod}`volumential.tables.identity.second_derivatives`: the second
   derivatives of the two biharmonic kernels, which depend on the direction.
   Each channel supplies its face or edge moments per orientation.
+- {mod}`volumential.tables.identity.third_derivatives`: their third
+  derivatives, built on the second.
 - {mod}`volumential.tables.identity.layout`: the conversion to the table's
   layout and the public entry points.
 
@@ -687,12 +777,11 @@ its target-gradient tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`, up to
 order 14), the 2D Laplace potential and target-gradient tables (`Laplace`,
 `Laplace-Dx`, `Laplace-Dy`), and the 3D and 2D biharmonic potential and
 target-gradient tables (`Biharmonic`, `Biharmonic-Dx` and so on), with the
-biharmonic's second derivatives as internal bases, and nothing
+biharmonic's second and third derivatives as internal bases, and nothing
 else. Recipes assemble other kernels' tables from these. The interface is shaped for these
 extensions:
 
 - the higher polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D;
-- third derivatives of the biharmonic, for the stresses;
 - other source regions: a box clipped by a plane, for cut cells.
 
 None of them is implemented, and
@@ -762,6 +851,18 @@ order tested their trace is the Laplace row: $\Delta r = 2/r$, and
 $\Delta (r^2 \log r) = 4 \log r + 4$. Whole tables are compared with
 Duffy-built ones at orders 1 and 2 and read back entry by entry with their
 signs, and one test assembles the Laplace table from the diagonal ones.
+
+`test/test_identity_tables_biharmonic_third_derivatives.py` does the same for the
+third derivatives, against the integrals of $d_k/r^d$ and $d_i d_j d_k/r^{d+2}$
+that `test/reference_data/generate_stress_references.py` computes. The
+integration by parts splits off each of the three derivatives in turn, for targets
+inside the box and outside, and the traces are the Laplace gradient's rows. Both
+would show a missing contact term.
+`test/test_stress_tables.py` covers the recipes: the formulas above
+symbolically in $\mu$ and $\nu$ for every component, the cancellation, the tables
+against the same references and against Duffy quadrature, the elastic stress against
+the one formed from the displacement's derivative tables, the records, and solves
+for a stress component with a known solution in 2D and 3D.
 
 `test/test_identity_tables_gradient3d.py` covers the 3D gradient tables. It
 checks the cardinal differentiation matrix, the three routes against each
