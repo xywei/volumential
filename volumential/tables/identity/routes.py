@@ -282,8 +282,8 @@ class RouteSetup:
         the slices' moments by the offset along the derivative axis.
     :attr closed_face_nodes: a face takes the semi-analytic rule wherever that
         needs at most this many nodes, and only otherwise the recurrence,
-        where it is stable; ``None`` (every table but the second and third
-        derivatives) means the recurrence wherever it is stable.
+        where it is stable; ``None`` (a table whose recurrences do not
+        differentiate) means the recurrence wherever it is stable.
     :attr row_node_limit: most Gauss nodes per axis of a row that has no
         admissible route within the budget; ``None`` means *row_node_cap*,
         that is, no second plan.
@@ -618,8 +618,14 @@ def make_route_setup(
         value = make_route_setup(n, potential, region, config, nodes=pts)
         setup = replace(
             value, center_potential=channel.center_potential,
-            closed_face_nodes=config.face_cap(n))
-        return _with_scale_of_rows(setup, channel, region, _box_targets(pts))
+            closed_face_nodes=(config.face_cap(n) if getattr(
+                channel, "prefers_closed_faces", True) else None))
+        targets = _box_targets(pts)
+        if channel.degree >= 0:
+            # the largest values are far from the box
+            targets = np.concatenate(
+                [targets, _FAR_CORNER * np.eye(3), np.full((1, 3), _FAR_CORNER)])
+        return _with_scale_of_rows(setup, channel, region, targets)
     if axis is not None:
         value = make_route_setup(
             n, value_channel(channel), region, config, nodes=pts
