@@ -238,4 +238,25 @@ def test_new_members_match_the_recipes(nu):
         assert np.abs(got - want).max() < 1e-13 * np.abs(want).max()
 
 
+@needs_compiler
+def test_a_new_kernel_makes_a_table(tmp_path):
+    """The Stokeslet's table from its terms, against the assembled one."""
+    from volumential.kernels.free_space import stokes_velocity
+    from volumential.tables.cache import NearFieldInteractionTableManager
+
+    q = 3
+    sumpy_kernel = stokes_velocity(3, 0, 1, mu=1.3)
+    got, _ = build_family_table(
+        power(1).diff(0).diff(1) / (8 * math.pi * 1.3), sumpy_kernel, q)
+    with NearFieldInteractionTableManager(
+            str(tmp_path / "tables.sqlite"), root_extent=1.0,
+            progress_bar=False) as manager:
+        want, _ = manager.get_table(3, "stokeslet", q, sumpy_knl=sumpy_kernel)
+    want_ids, want_values = want.get_reduced_table_data()
+    got_ids, got_values = got.get_reduced_table_data()
+    np.testing.assert_array_equal(got_ids, want_ids)
+    scale = np.abs(want_values).max()
+    assert np.abs(got_values - want_values).max() < 1e-12 * scale
+
+
 # }}}
