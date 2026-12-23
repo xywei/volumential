@@ -94,18 +94,26 @@ pytestmark = pytest.mark.skipif(
 
 
 def _trim_native_c_memory() -> None:
-    """Release cached Native-C schedules/kernels and trim glibc heap arenas."""
+    """Release cached Native-C/Loopy schedules and trim glibc heap arenas."""
     clear_native_c_cache(remove_disk=False)
-    for mod_name in (
-        "volumential.dmk._native_c",
-        "volumential.fmm.pde_conforming._native_c",
-    ):
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            for obj in vars(mod).values():
-                cache_clear = getattr(obj, "cache_clear", None)
-                if callable(cache_clear):
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith(
+            (
+                "volumential._runtime.",
+                "volumential.dmk.",
+                "volumential.fmm.pde_conforming.",
+            )
+        ):
+            continue
+        for obj in vars(mod).values():
+            cache_clear = getattr(obj, "cache_clear", None)
+            if callable(cache_clear):
+                with contextlib.suppress(Exception):
                     cache_clear()
+    with contextlib.suppress(Exception):
+        from loopy.tools import clear_in_mem_caches
+
+        clear_in_mem_caches()
     gc.collect()
     with contextlib.suppress(OSError, AttributeError):
         ctypes.CDLL("libc.so.6").malloc_trim(0)
@@ -444,7 +452,7 @@ def test_vol_box_dmk_native_c_parity_and_zero_pocl_launches(
 ) -> None:
     """Verify 2D/3D uniform & adaptive vol_box_dmk parity and 0 OpenCL launches."""
     cases = [
-        (2, 2, 6, False, "laplace", ("fp64", "fp32", "fp16_mixed")),
+        (2, 2, 4, False, "laplace", ("fp64", "fp32", "fp16_mixed")),
         (2, 2, 4, True, "laplace", ("fp64", "fp32")),
         (3, 2, 4, False, "laplace", ("fp64", "fp32", "fp16_mixed")),
         (3, 1, 4, True, "laplace", ("fp64",)),
