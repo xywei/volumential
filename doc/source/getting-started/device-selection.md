@@ -114,6 +114,122 @@ target arrays. Pass `targets=None` to `TreeBuilder` to build a genuinely
 coincident tree instead (which {class}`~volumential.source.VolumePotentialSource`
 does automatically).
 
+## Native-C CPU execution (`backend="loopty-c"`)
+
+On multi-core CPUs (for example, a `64-core AVX-512 CPU`), executing OpenCL
+kernels through PoCL incurs OpenCL runtime dispatch overhead, `cl_mem` buffer
+copies, and work-group wrapper penalties.  Volumential provides a zero-copy
+**Native-C CPU execution backend** (`backend="loopty-c"`, or the convenience
+flag `use_native_c=True`) that compiles statically verified {mod}`loopty` C99
+schedules (`Schedule(..., target="c")`) directly into cached shared libraries
+with `cc -O3 -march=native -fopenmp` and invokes them over host NumPy buffers
+via `ctypes`.
+
+Select the compiler explicitly with `VOLUMENTIAL_CC` (or `CC`) if needed;
+otherwise Volumential probes `gcc`, `clang`, and `cc` automatically and raises
+a clear error if no working C99 compiler is found.  Control OpenMP parallelism
+with `OMP_NUM_THREADS`.
+
+Pass `backend="loopty-c"` (or `use_native_c=True`) directly to DMK/Box-DMK
+solvers or PDE-conforming FMM configurations:
+
+```python
+from volumential.dmk import LaplaceDMKKernel, make_box_dmk_solver
+from volumential.fmm import PDEConformingConfig
+
+# Table-free Box-DMK running directly in compiled native C99 + OpenMP
+solver = make_box_dmk_solver(
+    queue,
+    tree,
+    LaplaceDMKKernel(3),
+    eps=1e-7,
+    q_order=4,
+    backend="loopty-c",
+)
+
+# PDE-conforming List 1 canonical-orbit kernels on Native-C AVX-512 CPU
+pde_cfg = PDEConformingConfig(backend="loopty-c")
+```
+
+Keep `backend="opencl"` (the default) whenever targeting a discrete GPU.
+
+## Out-of-core and billion-DOF streaming
+
+Large 3D volume problems (hundreds of millions to billions of DOFs) can easily
+exceed the memory of a single discrete GPU — such as an `11 GiB Kepler FP64 GPU`
+or a `12 GiB Volta GPU`.  Volumential's Layer-0 out-of-core Morton subtree
+streaming engine partitions leaf boxes in DFS Morton order into VRAM-bounded
+chunks, extracts exact List-1 surface halos, and overlaps PCIe transfers with
+device compute across a 3-queue triple-buffered ring (`H2D || Compute || D2H`)
+under a configured `max_vram_bytes` streaming budget (with optional
+`numpy.memmap` host backing to cap host RAM alongside GPU VRAM).  Note that
+`max_vram_bytes` bounds allocations tracked by the streaming ring allocator —
+not total GPU memory — so reserve device VRAM headroom for buffers allocated
+outside the streaming ring (such as device-resident source/output fields or
+persistent expansion tables), especially for billion-DOF workloads.
+
+### High-level native FMM streaming (`out_of_core=True`)
+
+Enable out-of-core List 1 streaming directly through
+{func}`~volumential.fmm.native_driver.build_native_fmm_plan`,
+{func}`~volumential.fmm.native_driver.drive_native_fmm`,
+{func}`~volumential.fmm.native_driver.drive_native_fmm_batch`, or
+{func}`~volumential.fmm.driver.drive_volume_fmm`.  Pass `out_of_core=True` to
+the driver call as well so it reuses the planned streaming path instead of
+rebuilding a non-streaming plan; for uniform complex-valued fields, also pass
+`dofs_per_box=2 * n_q` (where `n_q` is the number of quadrature nodes per leaf)
+to `build_native_fmm_plan` so the plan matches execution and retains the
+configured `max_vram_bytes` budget:
+
+```python
+from volumential.fmm import build_native_fmm_plan, drive_native_fmm
+
+plan = build_native_fmm_plan(
+    tree,
+    queue=queue,
+    out_of_core=True,
+    max_vram_bytes=4 * 1024**3,  # 4 GiB budget for tracked streaming ring buffers
+    # dofs_per_box=2 * n_q,      # pass for complex fields to retain max_vram_bytes
+)
+pot = drive_native_fmm(
+    plan, wrangler, src_weights, src_func, out_of_core=True
+)
+```
+
+### Low-level List 1 chunk streaming (`stream_list1_out_of_core`)
+
+For custom List-1 operators, billion-DOF planning, or explicit host `memmap`
+configuration, invoke `volumential._runtime.out_of_core.stream_list1_out_of_core`
+directly with a `SubtreeStreamConfig`:
+
+```python
+from volumential._runtime.out_of_core import (
+    SubtreeStreamConfig,
+    stream_list1_out_of_core,
+)
+
+stream_cfg = SubtreeStreamConfig(
+    max_vram_bytes=4 * 1024**3,  # streaming budget across tracked ring & halo slots
+    n_ring_slots=3,              # triple-buffered H2D || Compute || D2H ring
+    precision_bytes=8,           # 8 (FP64), 4 (FP32), or 2 (FP16)
+    use_memmap=True,             # optional disk-backed output to bound host RAM
+)
+
+out_values, chunk_plan, stats = stream_list1_out_of_core(
+    geom,
+    src_values,
+    interaction_fn,
+    config=stream_cfg,
+    queue=queue,
+)
+```
+
+Repeated calls with the same `(geom, config, queue)` automatically reuse the
+cached `SubtreeChunkPlan`, per-chunk `List1ChunkContext` descriptors, and
+pre-allocated ring buffers.  For sizing chunks and peak VRAM on multi-billion-DOF
+uniform trees without materializing $O(N_{\text{boxes}})$ coordinate arrays in
+host RAM, pass a `SyntheticTreeGeometry` to `plan_subtree_stream`.
+
 ## Which device for which work
 
 Table builds, channel-family assembly, and the `pyfmmlib` far field are
