@@ -66,6 +66,19 @@ def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
     return ctx, cl.CommandQueue(ctx)
 
 
+def _release_all_exp_m2l_caches() -> None:
+    """Release OpenCL context, Loopty compiled caches, and heap arenas."""
+    _cl_ctx_queue.cache_clear()
+    em._COMPILED_CACHE.clear()
+    for obj in vars(em).values():
+        cache_clear = getattr(obj, "cache_clear", None)
+        if callable(cache_clear):
+            cache_clear()
+    gc.collect()
+    with contextlib.suppress(OSError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
 @pytest.fixture(autouse=True)
 def _gc_after_each_test():
     """Collect short-lived solver buffers after each test to curb peak RSS."""
@@ -81,15 +94,7 @@ def _release_exp_m2l_module_caches():
     on memory-constrained CI runners.
     """
     yield
-    _cl_ctx_queue.cache_clear()
-    em._COMPILED_CACHE.clear()
-    for obj in vars(em).values():
-        cache_clear = getattr(obj, "cache_clear", None)
-        if callable(cache_clear):
-            cache_clear()
-    gc.collect()
-    with contextlib.suppress(OSError):
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    _release_all_exp_m2l_caches()
 
 
 def _rel_l2(actual: np.ndarray, ref: np.ndarray) -> float:
@@ -530,7 +535,7 @@ def test_loopty_gpu_schedules_perf_budget() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_uniform_3d_laplace_convergence_ladder_and_merge_parity(
+def _run_uniform_3d_laplace_convergence_ladder_and_merge_parity(
     tmp_path: Path,
 ) -> None:
     """Multi-level 3D uniform Laplace (L=4, q=2): 1e-3..1e-12 ladder & merge parity.
@@ -608,7 +613,7 @@ def test_uniform_3d_laplace_convergence_ladder_and_merge_parity(
         assert _rel_l2(pot_full, ref_full) < bound
 
 
-def test_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
+def _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
     tmp_path: Path,
 ) -> None:
     """Coupling ExpM2L with Wave-9d B3 orbit-resident pde_conforming & native driver.
@@ -686,7 +691,7 @@ def test_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
         assert _rel_l2(pot_full, pot_solve) < max(bound, 5e-5)
 
 
-def test_adaptive_2to1_3d_laplace_end_to_end(tmp_path: Path) -> None:
+def _run_adaptive_2to1_3d_laplace_end_to_end(tmp_path: Path) -> None:
     """Adaptive 2:1 3D Laplace (L=3->4, q=2): List-2 + List-3 + List-4 across
     fp64/32/16.
     """
@@ -773,8 +778,7 @@ def test_adaptive_2to1_3d_laplace_end_to_end(tmp_path: Path) -> None:
     assert np.all(np.isfinite(pot_up))
 
 
-@pytest.mark.parametrize("adaptive", [False, True])
-def test_uniform_and_adaptive_3d_yukawa_end_to_end(adaptive: bool) -> None:
+def _run_3d_yukawa_end_to_end(adaptive: bool) -> None:
     """3D Yukawa (kappa=2.0) uniform (L=4) & adaptive (L=3->4) across fp64/32/16."""
     _, queue = _cl_ctx_queue()
     actx = PyOpenCLArrayContext(queue)
@@ -851,3 +855,27 @@ def test_uniform_and_adaptive_3d_yukawa_end_to_end(adaptive: bool) -> None:
         )
         pot_lo = _unwrap_pot(queue, s_lo.solve(w_dev, f_dev, exclude_list1=True))
         assert _rel_l2(pot_lo, ref_far) < bound
+
+
+def test_exp_m2l_3d_laplace_and_yukawa_end_to_end_suite(tmp_path: Path) -> None:
+    """Run all OpenCL 3D ExpM2L end-to-end checks on a single worker context.
+
+    Keeping all OpenCL-compiling end-to-end tests in one test item prevents
+    ``pytest-xdist`` from compiling PoCL/Loopty kernels on all 4 CI workers
+    simultaneously, avoiding redundant LLVM JIT memory pressure while still
+    exercising uniform/adaptive 2:1 Laplace and Yukawa across ``fp64``,
+    ``fp32``, ``fp16_mixed``, merge-shift parity, Wave-9c ``drive_native_fmm``,
+    and Wave-9d ``B_3`` orbit-resident ``pde_conforming``.
+    """
+    try:
+        _run_uniform_3d_laplace_convergence_ladder_and_merge_parity(tmp_path)
+        gc.collect()
+        _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(tmp_path)
+        gc.collect()
+        _run_adaptive_2to1_3d_laplace_end_to_end(tmp_path)
+        gc.collect()
+        _run_3d_yukawa_end_to_end(False)
+        gc.collect()
+        _run_3d_yukawa_end_to_end(True)
+    finally:
+        _release_all_exp_m2l_caches()
