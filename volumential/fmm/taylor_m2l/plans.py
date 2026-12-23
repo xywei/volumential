@@ -459,9 +459,7 @@ def upload_monomial_level_ops(
         ring_rev_idx_devs.append(
             cla.to_device(queue, np.ascontiguousarray(rev_dense))
         )
-        ring_valid_devs.append(
-            cla.to_device(queue, np.ascontiguousarray(val_dense))
-        )
+        ring_valid_devs.append(cla.to_device(queue, np.ascontiguousarray(val_dense)))
         e2t_rc_devs.append(
             cla.to_device(queue, np.ascontiguousarray(r_coeff.ravel(), dtype=dt))
         )
@@ -529,9 +527,7 @@ def upload_monomial_level_ops(
         f2c_col_dev=cla.to_device(
             queue, np.ascontiguousarray(ops.f2c_col, dtype=np.int32)
         ),
-        lam_pows_dev=cla.to_device(
-            queue, np.ascontiguousarray(lam_pows, dtype=dt)
-        ),
+        lam_pows_dev=cla.to_device(queue, np.ascontiguousarray(lam_pows, dtype=dt)),
         s_rho_dev=cla.to_device(queue, np.ascontiguousarray(ops.s_rho, dtype=dt)),
         ch_bits_lsb_dev=cla.to_device(queue, np.ascontiguousarray(ch_bits_lsb)),
         m_bits_lsb_dev=cla.to_device(queue, np.ascontiguousarray(m_bits_lsb)),
@@ -1384,30 +1380,22 @@ class DyadicTraversalPlan1D:
             spatial_occupancy=1.0,
         )
 
-    def query_list1_pairs(
-        self, queue: Any = None
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def query_list1_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-1 pairs."""
         _ = queue
         return self._l1
 
-    def query_list2_pairs(
-        self, queue: Any = None
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def query_list2_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-2 pairs."""
         _ = queue
         return self._l2
 
-    def query_list3_pairs(
-        self, queue: Any = None
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def query_list3_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-3 pairs."""
         _ = queue
         return self._l3
 
-    def query_list4_pairs(
-        self, queue: Any = None
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def query_list4_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-4 pairs."""
         _ = queue
         return self._l4
@@ -1684,9 +1672,7 @@ def build_1d_dyadic_plan(
                 l4_t.append(tb)
                 l4_s.append(sb)
 
-    def _pair_arrs(
-        ts: list[int], ss: list[int]
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def _pair_arrs(ts: list[int], ss: list[int]) -> tuple[np.ndarray, np.ndarray]:
         return (
             np.asarray(ts, dtype=np.int32),
             np.asarray(ss, dtype=np.int32),
@@ -1704,9 +1690,7 @@ def build_1d_dyadic_plan(
         parent_box_ids=parent_box_ids,
     )
     leaf_lvs = box_levels[leaf_ids]
-    leaf_span = (
-        int(np.max(leaf_lvs) - np.min(leaf_lvs)) if leaf_lvs.size > 0 else 0
-    )
+    leaf_span = int(np.max(leaf_lvs) - np.min(leaf_lvs)) if leaf_lvs.size > 0 else 0
     tplan = DyadicTraversalPlan1D(
         _pair_arrs(l1_t, l1_s),
         _pair_arrs(l2_t, l2_s),
@@ -1756,8 +1740,13 @@ def build_1d_dyadic_plan(
         level_start_target_box_nrs=cla.to_device(queue, ls_leaf),
         target_boxes=cla.to_device(queue, leaf_ids),
         _structural_host={
+            "level_start_source_box_nrs": ls_leaf,
+            "source_boxes": leaf_ids,
+            "level_start_source_parent_box_nrs": ls_nonleaf,
+            "source_parent_boxes": nonleaf_ids,
             "level_start_target_or_target_parent_box_nrs": ls_all,
             "target_or_target_parent_boxes": all_ids,
+            "level_start_target_box_nrs": ls_leaf,
             "target_boxes": leaf_ids,
         },
     )

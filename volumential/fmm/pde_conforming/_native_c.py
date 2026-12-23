@@ -41,6 +41,8 @@ from volumential.fmm.pde_conforming.kernels import (
     pde_box_disp_mass,
     pde_compressed_list1_add_disp,
     pde_compressed_list1_csr,
+    pde_extract_modes,
+    pde_extract_modes_box_scale,
     pde_octant_butterfly_scatter,
     pde_orbit_list1_csr,
     pde_orbit_list1_flat,
@@ -131,8 +133,7 @@ def pde_orbit_gemm_scatter_tail_c(
         for h in Fin[n_h]:
             if h_offset >= 0 and h_offset + h < _n_tgt_c:
                 u_h[tbox_idx[p], h_offset + h] += reduce_sum(
-                    (x_packed[p, m] * t_orb[m, h_offset + h])
-                    * tgt_sgn[h_offset + h]
+                    (x_packed[p, m] * t_orb[m, h_offset + h]) * tgt_sgn[h_offset + h]
                     for m in t_orb.dom
                 )
 
@@ -291,6 +292,18 @@ def _add_disp_knl(val_dt_str: str) -> NativeCKernel:
     )
 
 
+@lru_cache(maxsize=16)
+def _extract_modes_knl(val_dt_str: str, with_box_scale: bool) -> NativeCKernel:
+    dt = np.dtype(val_dt_str)
+    if with_box_scale:
+        k = pde_extract_modes_box_scale.specialize(T_val=dt)
+    else:
+        k = pde_extract_modes.specialize(T_val=dt)
+    return compile_native_c_schedule(
+        Schedule(k, target="c").parallel(k.out.b).with_host_isa()
+    )
+
+
 # }}}
 
 
@@ -433,9 +446,7 @@ class _OrbitTablesHostMirror:
         self._src_sgn_lut_by_dt: dict[str, np.ndarray] = {}
         self._tgt_sgn_lut_by_dt: dict[str, np.ndarray] = {}
 
-    def get_sign_luts(
-        self, dtype: np.dtype[Any]
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def get_sign_luts(self, dtype: np.dtype[Any]) -> tuple[np.ndarray, np.ndarray]:
         """Return cached ``(src_sgn_lut, tgt_sgn_lut)`` of shape ``(8, n)``."""
         key = np.dtype(dtype).str
         src_lut = self._src_sgn_lut_by_dt.get(key)
@@ -522,9 +533,7 @@ class _OrbitPlanHostMirror:
             for tf_id, steps in orbit_plan.steps_by_tgt_tf
         )
         if not self.steps_by_tgt_tf and self.csr_groups:
-            self.steps_by_tgt_tf = _build_gemm_steps_from_csr_groups(
-                self.csr_groups
-            )
+            self.steps_by_tgt_tf = _build_gemm_steps_from_csr_groups(self.csr_groups)
 
 
 def _build_gemm_steps_from_csr_groups(
@@ -536,9 +545,7 @@ def _build_gemm_steps_from_csr_groups(
         if grp.n_pairs <= 0:
             continue
         counts = np.diff(grp.csr_starts)
-        tboxes = np.repeat(
-            np.arange(counts.size, dtype=np.int32), counts
-        )
+        tboxes = np.repeat(np.arange(counts.size, dtype=np.int32), counts)
         sboxes = grp.pair_sbox[: grp.n_pairs]
         oids = grp.pair_oid[: grp.n_pairs]
         bcodes = (grp.pair_bcode[: grp.n_pairs] & np.uint8(7)).astype(np.uint8)
@@ -634,6 +641,51 @@ def _get_orbit_plan_host(queue: Any, orbit_plan: Any) -> _OrbitPlanHostMirror:
 
 
 # {{{ Public Native-C operators for pde_conforming
+
+
+def run_extract_modes_native_c(
+    x: np.ndarray,
+    mode_idx: np.ndarray,
+    out: np.ndarray,
+    *,
+    box_scale: np.ndarray | None = None,
+) -> np.ndarray:
+    """Execute ``pde_extract_modes[_box_scale]`` on host NumPy arrays in Native-C."""
+    if out.size == 0:
+        return out
+    dt = np.dtype(out.dtype)
+    x_arr = np.ascontiguousarray(x, dtype=dt)
+    midx = np.ascontiguousarray(mode_idx, dtype=np.int32)
+    if box_scale is not None:
+        knl = _extract_modes_knl(dt.str, True)
+        knl(
+            x=x_arr,
+            mode_idx=midx,
+            box_scale=np.ascontiguousarray(box_scale, dtype=dt),
+            out=out,
+        )
+    else:
+        knl = _extract_modes_knl(dt.str, False)
+        knl(x=x_arr, mode_idx=midx, out=out)
+    return out
+
+
+def run_verify_canonical_weights_native_c(
+    src_w: np.ndarray,
+    src_f: np.ndarray,
+    box_gidx: np.ndarray,
+    inv_w_unit: np.ndarray,
+    inv_box_vol: np.ndarray,
+) -> tuple[float, float]:
+    """Compute ``(max_abs_diff, max_abs_ref)`` for canonical weights on host."""
+    if box_gidx.size == 0:
+        return 0.0, 0.0
+    w_leaf = np.asarray(src_w)[box_gidx]
+    f_leaf = np.asarray(src_f)[box_gidx]
+    unweighted = w_leaf * (inv_box_vol[:, None] * inv_w_unit[None, :])
+    diff_max = float(np.max(np.abs(unweighted - f_leaf)))
+    ref_max = float(np.max(np.abs(f_leaf)))
+    return diff_max, ref_max
 
 
 def run_parity_matvec_native_c(
@@ -842,14 +894,10 @@ def run_orbit_resident_list1_native_c(
                 for s in grp
                 if s.orbit_id in ot.svd_ranks
             )
-            svd_tmp_buf = op.scratch.get(
-                "svd_tmp", (max_rows * max_rank,), val_dt
-            )
+            svd_tmp_buf = op.scratch.get("svd_tmp", (max_rows * max_rank,), val_dt)
 
     has_non_id_tf = any(tf_id != 0 for tf_id, _ in op.steps_by_tgt_tf)
-    u_pi = (
-        op.scratch.get("u_pi", u_h.shape, val_dt) if has_non_id_tf else None
-    )
+    u_pi = op.scratch.get("u_pi", u_h.shape, val_dt) if has_non_id_tf else None
     fp16_unpack_buf: np.ndarray | None = None
     last_unpacked_oid: int | None = None
 
@@ -952,9 +1000,7 @@ def run_orbit_resident_list1_native_c(
                     ),
                     t_orb=t_orb,
                     tgt_sgn=t_sgn,
-                    tbox_idx=step.tbox_idx[:p_main].reshape(
-                        n_full_g, tile_b_gemm
-                    ),
+                    tbox_idx=step.tbox_idx[:p_main].reshape(n_full_g, tile_b_gemm),
                     u_h=u_view,
                 )
                 if h_rem_gemm > 0:
@@ -1055,7 +1101,9 @@ def run_compressed_list1_csr_native_c(
 __all__ = [
     "run_box_disp_mass_native_c",
     "run_compressed_list1_csr_native_c",
+    "run_extract_modes_native_c",
     "run_octant_butterfly_scatter_native_c",
     "run_orbit_resident_list1_native_c",
     "run_parity_matvec_native_c",
+    "run_verify_canonical_weights_native_c",
 ]
