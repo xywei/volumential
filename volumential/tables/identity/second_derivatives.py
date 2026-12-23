@@ -322,10 +322,11 @@ class DistanceHessianChannel:
         d = (d0, d1, d2)
         j, k = self.component
         r = np.sqrt(r2)
+        # offsets over r first: r^3 overflows long before r^2 does
         if j == k:
-            a, b = (d[i] for i in range(3) if i != j)
-            return (a * a + b * b) / (r2 * r)
-        return -d[j] * d[k] / (r2 * r)
+            a, b = (d[i] / r for i in range(3) if i != j)
+            return (a * a + b * b) / r
+        return -(d[j] / r) * (d[k] / r) / r
 
     def face_channel(self, normal_axis: int) -> _FaceHessian:
         """The face moments' channel on the faces normal to *normal_axis*."""

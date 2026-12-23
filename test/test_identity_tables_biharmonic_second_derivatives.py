@@ -193,6 +193,11 @@ def test_channels(dim):
         ej, ek = step * np.eye(dim)[j], step * np.eye(dim)[k]
         if dim == 3:
             got = channel.displacement_kernel(*u.T, np.sum(u * u, axis=1))
+            # where r^3 is not representable
+            for big in (1e-120, 1e120):
+                far = channel.displacement_kernel(
+                    *(big * u.T), np.sum((big * u)**2, axis=1))
+                np.testing.assert_allclose(far * big, got, rtol=1e-13, atol=1e-15)
         else:
             assert channel.has_log_term is (j == k)
             got = channel.kernel(*u.T)

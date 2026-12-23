@@ -382,8 +382,8 @@ biharmonic
 
 | `dim` | `kernel_type` |
 |---:|---|
-| 3 | `"Biharmonic-Dxx"`, `"-Dxy"`, `"-Dxz"`, `"-Dyy"`, `"-Dyz"`, `"-Dzz"` |
-| 2 | `"Biharmonic-Dxx"`, `"-Dxy"`, `"-Dyy"` |
+| 3 | `"Biharmonic-Dxx"`, `"Biharmonic-Dxy"`, `"Biharmonic-Dxz"`, `"Biharmonic-Dyy"`, `"Biharmonic-Dyz"`, `"Biharmonic-Dzz"` |
+| 2 | `"Biharmonic-Dxx"`, `"Biharmonic-Dxy"`, `"Biharmonic-Dyy"` |
 
 Every other `(dim, kernel_type)` raises `NotImplementedError`; the list of the
 first table is
