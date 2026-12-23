@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -93,24 +94,31 @@ class MonomialLevelDeviceOps:
     c2f_col_dev: cla.Array
     f2c_val_dev: cla.Array
     f2c_col_dev: cla.Array
+    lam_pows_dev: cla.Array
     s_rho_dev: cla.Array
-    lam_pow_deg_dev: cla.Array
-    slot_deg_dev: cla.Array
-    even_cos_idx_dev: cla.Array
-    even_sin_idx_dev: cla.Array
-    even_m_val_dev: cla.Array
-    odd_cos_idx_dev: cla.Array
-    odd_sin_idx_dev: cla.Array
-    odd_m_val_dev: cla.Array
-    ch_m_val_dev: cla.Array
-    ch_is_sin_dev: cla.Array
-    ch_is_imag_dev: cla.Array
+    ch_bits_lsb_dev: cla.Array
+    m_bits_lsb_dev: cla.Array
+    r_valid_m_dev: cla.Array
+    even_m_rev_dev: cla.Array
+    odd_m_rev_dev: cla.Array
+    zero_m_dev: cla.Array
     zero_mode_dev: cla.Array
     # Per axis (0, 1, 2)
     ring_of_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
-    ring_mode_idx_rows: tuple[Rows, Rows, Rows]
-    ring_scale_dev: tuple[cla.Array, cla.Array, cla.Array]
-    phi_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
+    ring_mode_rev_idx_dev: tuple[cla.Array, cla.Array, cla.Array]
+    ring_valid_dev: tuple[cla.Array, cla.Array, cla.Array]
+    jm_ring_dev: cla.Array
+    jm_is_odd_dev: cla.Array
+    e2t_reinsch_coeff_dev: tuple[cla.Array, cla.Array, cla.Array]
+    e2t_reinsch_sgn_dev: tuple[cla.Array, cla.Array, cla.Array]
+    e2t_cos_out_scale_dev: tuple[cla.Array, cla.Array, cla.Array]
+    e2t_sin_out_scale_dev: tuple[cla.Array, cla.Array, cla.Array]
+    cos_phi_dev: tuple[cla.Array, cla.Array, cla.Array]
+    sin_phi_dev: tuple[cla.Array, cla.Array, cla.Array]
+    c2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
+    s2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
+    sgn2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
+    coef2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
     f_dd_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
     dec_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
     u_re_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
@@ -234,6 +242,20 @@ class List34LevelPlan:
     pair_case_rows: Rows
     pair_scale_rows: Rows
     dst_idx_dev: cla.Array
+    box_gidx_dev: cla.Array | None = None
+
+
+@dataclass
+class List4DevicePlan:
+    """Cached device-CSR plan for 2:1 adaptive List-4 P2L across all target
+    levels."""
+
+    n_src_boxes: int
+    n_cases: int
+    src_gidx_dev: cla.Array
+    case_mats_t_re_dev: cla.Array
+    case_mats_t_im_dev: cla.Array | None
+    level_plans: tuple[tuple[int, List34LevelPlan], ...]
 
 
 def _encode_sep_offset_luts(
@@ -282,43 +304,54 @@ def upload_monomial_level_ops(
     )
     rule = ops.rule
     p = ops.basis.order
-    n_ch = ops.n_ch
+    n_m = ops.n_m
     n_rad = ops.n_rad_slots
+    if p > 31:
+        raise ValueError(
+            f"monomial_exp radial binary powers support order <= 31, got {p}"
+        )
 
-    # Compact 2D degree power table lam_pow_deg[j, d] = lam_rho[j]^d for d = 0..p (~5
-    # KB!)
-    lam_pow = np.vstack([ops.lam_rho**d for d in range(p + 1)]).T  # (n_lam, p + 1)
-    # Slot degree mapping slot_deg[r, c] = min(ch_m[c] + 2*r, p) (c innermost for
-    # coalescing!)
-    slot_deg = np.zeros((n_rad, n_ch), dtype=np.int32)
-    for r in range(n_rad):
-        for c in range(n_ch):
-            slot_deg[r, c] = min(int(ops.ch_m[c]) + 2 * r, p)
+    # 5-row binary power table [lam^1, lam^2, lam^4, lam^8, lam^16] (clamped to 1
+    # for unused high bits so FP32 never overflows) + LSB-first masks over planar
+    # channels (2*n_m,) and radial validity mask r_valid_mask[r, c]
+    lam_f64 = np.asarray(ops.lam_rho, dtype=np.float64)
+    lam_pows = np.ones((5, rule.n_lam), dtype=np.float64)
+    for kb in range(5):
+        pwr = 1 << kb
+        if pwr <= p or kb <= 1:
+            lam_pows[kb, :] = lam_f64**pwr
+    m_arr = np.arange(n_m, dtype=np.int32)
+    ch_m_arr = np.concatenate([m_arr, m_arr])
+    n_ch_p = 2 * n_m
+    ch_bits_lsb = np.empty((5, n_ch_p), dtype=np.int32)
+    m_bits_lsb = np.empty((5, n_m), dtype=np.int32)
+    for kb in range(5):
+        ch_bits_lsb[kb, :] = (ch_m_arr >> kb) & 1
+        m_bits_lsb[kb, :] = (m_arr >> kb) & 1
+    r_arr = np.arange(n_rad, dtype=np.int32)[:, None]
+    r_valid_m = np.where((m_arr[None, :] + 2 * r_arr) <= p, 1.0, 0.0).astype(dt)
 
-    # Even/odd m channel index tables for branch-free azimuthal synthesis
-    even_m = list(range(0, p + 1, 2))
-    odd_m = list(range(1, p + 1, 2))
-    even_cos_idx = np.asarray(
-        [0 if m == 0 else (2 * m - 1) for m in even_m], dtype=np.int32
+    # Reversed even (m >= 2) and odd (m >= 1) harmonic orders for Goertzel-Clenshaw
+    even_m_rev = np.asarray(list(range((p // 2) * 2, 0, -2)), dtype=np.int32)
+    odd_m_rev = np.asarray(
+        list(range(((p - 1) // 2) * 2 + 1, 0, -2)), dtype=np.int32
     )
-    even_sin_idx = np.asarray(
-        [0 if m == 0 else (2 * m) for m in even_m], dtype=np.int32
-    )
-    even_m_val = np.asarray(even_m, dtype=dt)
-    odd_cos_idx = np.asarray([2 * m - 1 for m in odd_m], dtype=np.int32)
-    odd_sin_idx = np.asarray([2 * m for m in odd_m], dtype=np.int32)
-    odd_m_val = np.asarray(odd_m, dtype=dt)
-
-    ch_m_val = ops.ch_m.astype(dt)
-    ch_is_sin = np.asarray(
-        [1 if (c > 0 and (c % 2 == 0)) else 0 for c in range(n_ch)], dtype=np.int32
-    )
+    zero_m = np.asarray([0], dtype=np.int32)
     zero_mode = np.asarray([0], dtype=np.int32)
 
     ring_of_devs: list[cla.Array] = []
-    ring_rows_list: list[Rows] = []
-    ring_scale_devs: list[cla.Array] = []
-    phi_devs: list[cla.Array] = []
+    ring_rev_idx_devs: list[cla.Array] = []
+    ring_valid_devs: list[cla.Array] = []
+    e2t_rc_devs: list[cla.Array] = []
+    e2t_rs_devs: list[cla.Array] = []
+    e2t_cs_devs: list[cla.Array] = []
+    e2t_ss_devs: list[cla.Array] = []
+    cos_phi_devs: list[cla.Array] = []
+    sin_phi_devs: list[cla.Array] = []
+    c2_mode_devs: list[cla.Array] = []
+    s2_mode_devs: list[cla.Array] = []
+    sgn2_mode_devs: list[cla.Array] = []
+    coef2_mode_devs: list[cla.Array] = []
     f_dd_devs: list[cla.Array] = []
     dec_devs: list[cla.Array] = []
     u_re_devs: list[cla.Array] = []
@@ -326,27 +359,90 @@ def upload_monomial_level_ops(
     v_re_devs: list[cla.Array] = []
     v_im_devs: list[cla.Array] = []
 
+    m_f = m_arr.astype(np.float64)
+    jm_ring_np = np.repeat(np.arange(rule.n_lam, dtype=np.int32), n_m)
+    jm_is_odd_np = np.tile((m_arr & 1).astype(np.int32), rule.n_lam)
+
     for ax in range(3):
-        n_exp = rule.mode_counts_by_axis[ax]
         ring_of_devs.append(
             cla.to_device(queue, np.ascontiguousarray(rule.ring_of_mode_by_axis[ax]))
         )
         starts = rule.ring_starts_by_axis[ax]
-        idx_arr = np.arange(n_exp, dtype=np.int32)
-        ring_rows_list.append(
-            Rows(
-                cla.to_device(queue, idx_arr),
-                offsets=cla.to_device(queue, np.ascontiguousarray(starts)),
-            )
+        h_arr = rule.ring_counts_by_axis[ax]
+        c1_ax = np.asarray(rule.cos_phi_by_axis[ax], dtype=np.float64)
+        s1_ax = np.asarray(rule.sin_phi_by_axis[ax], dtype=np.float64)
+        c2_ax = c1_ax * c1_ax - s1_ax * s1_ax
+        s2_ax = 2.0 * s1_ax * c1_ax
+        pos2_ax = c2_ax >= 0.0
+        sgn2_ax = np.where(pos2_ax, 1.0, -1.0)
+        coef2_ax = np.where(pos2_ax, -4.0 * s1_ax * s1_ax, 4.0 * c1_ax * c1_ax)
+        cos_phi_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(c1_ax, dtype=dt))
         )
-        r_sc = (
-            rule.rad_weights / rule.ring_counts_by_axis[ax].astype(np.float64)
-        ).astype(dt)
-        ring_scale_devs.append(cla.to_device(queue, np.ascontiguousarray(r_sc)))
-        phi_devs.append(
-            cla.to_device(
-                queue, np.ascontiguousarray(rule.phi_mode_by_axis[ax], dtype=dt)
-            )
+        sin_phi_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(s1_ax, dtype=dt))
+        )
+        c2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(c2_ax, dtype=dt))
+        )
+        s2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(s2_ax, dtype=dt))
+        )
+        sgn2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(sgn2_ax, dtype=dt))
+        )
+        coef2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(coef2_ax, dtype=dt))
+        )
+
+        # Reinsch-stabilized Goertzel-Clenshaw parameters for single-launch E2T
+        r_coeff = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        r_sgn = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        c_sc = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        s_sc = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        n_rmax_ax = int(np.max(h_arr))
+        rev_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=np.int32)
+        val_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=dt)
+        for k_ring in range(rule.n_lam):
+            s0 = int(starts[k_ring])
+            s1 = int(starts[k_ring + 1])
+            hk = s1 - s0
+            pad = n_rmax_ax - hk
+            rev_dense[k_ring, :pad] = s0
+            rev_dense[k_ring, pad:] = np.arange(s1 - 1, s0 - 1, -1, dtype=np.int32)
+            val_dense[k_ring, pad:] = dt.type(1.0)
+            h_k = float(h_arr[k_ring])
+            dphi = math.pi / h_k
+            phi0 = 0.5 * dphi
+            alpha = m_f * phi0
+            beta = m_f * dphi
+            cb = np.cos(beta)
+            ca = np.cos(alpha)
+            sa = np.sin(alpha)
+            pos = cb >= 0.0
+            r_sgn[k_ring] = np.where(pos, 1.0, -1.0)
+            r_coeff[k_ring] = np.where(pos, -4.0 * sa * sa, 4.0 * ca * ca)
+            w_sc = float(rule.rad_weights[k_ring]) / h_k
+            c_sc[k_ring] = w_sc * ca
+            s_sc[k_ring] = w_sc * sa
+
+        ring_rev_idx_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(rev_dense))
+        )
+        ring_valid_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(val_dense))
+        )
+        e2t_rc_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(r_coeff.ravel(), dtype=dt))
+        )
+        e2t_rs_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(r_sgn.ravel(), dtype=dt))
+        )
+        e2t_cs_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(c_sc.ravel(), dtype=dt))
+        )
+        e2t_ss_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(s_sc.ravel(), dtype=dt))
         )
         lm = rule.lam_mode_by_axis[ax]
         f_dd = np.vstack([1.0 + 2.0 * lm, 1.0 + 3.0 * lm]).astype(dt)
@@ -403,27 +499,44 @@ def upload_monomial_level_ops(
         f2c_col_dev=cla.to_device(
             queue, np.ascontiguousarray(ops.f2c_col, dtype=np.int32)
         ),
+        lam_pows_dev=cla.to_device(
+            queue, np.ascontiguousarray(lam_pows, dtype=dt)
+        ),
         s_rho_dev=cla.to_device(queue, np.ascontiguousarray(ops.s_rho, dtype=dt)),
-        lam_pow_deg_dev=cla.to_device(
-            queue, np.ascontiguousarray(lam_pow, dtype=dt)
-        ),
-        slot_deg_dev=cla.to_device(queue, np.ascontiguousarray(slot_deg)),
-        even_cos_idx_dev=cla.to_device(queue, np.ascontiguousarray(even_cos_idx)),
-        even_sin_idx_dev=cla.to_device(queue, np.ascontiguousarray(even_sin_idx)),
-        even_m_val_dev=cla.to_device(queue, np.ascontiguousarray(even_m_val)),
-        odd_cos_idx_dev=cla.to_device(queue, np.ascontiguousarray(odd_cos_idx)),
-        odd_sin_idx_dev=cla.to_device(queue, np.ascontiguousarray(odd_sin_idx)),
-        odd_m_val_dev=cla.to_device(queue, np.ascontiguousarray(odd_m_val)),
-        ch_m_val_dev=cla.to_device(queue, np.ascontiguousarray(ch_m_val)),
-        ch_is_sin_dev=cla.to_device(queue, np.ascontiguousarray(ch_is_sin)),
-        ch_is_imag_dev=cla.to_device(
-            queue, np.ascontiguousarray(ops.ch_is_imag, dtype=np.int32)
-        ),
+        ch_bits_lsb_dev=cla.to_device(queue, np.ascontiguousarray(ch_bits_lsb)),
+        m_bits_lsb_dev=cla.to_device(queue, np.ascontiguousarray(m_bits_lsb)),
+        r_valid_m_dev=cla.to_device(queue, np.ascontiguousarray(r_valid_m)),
+        even_m_rev_dev=cla.to_device(queue, np.ascontiguousarray(even_m_rev)),
+        odd_m_rev_dev=cla.to_device(queue, np.ascontiguousarray(odd_m_rev)),
+        zero_m_dev=cla.to_device(queue, zero_m),
         zero_mode_dev=cla.to_device(queue, zero_mode),
         ring_of_mode_dev=(ring_of_devs[0], ring_of_devs[1], ring_of_devs[2]),
-        ring_mode_idx_rows=(ring_rows_list[0], ring_rows_list[1], ring_rows_list[2]),
-        ring_scale_dev=(ring_scale_devs[0], ring_scale_devs[1], ring_scale_devs[2]),
-        phi_mode_dev=(phi_devs[0], phi_devs[1], phi_devs[2]),
+        ring_mode_rev_idx_dev=(
+            ring_rev_idx_devs[0],
+            ring_rev_idx_devs[1],
+            ring_rev_idx_devs[2],
+        ),
+        ring_valid_dev=(
+            ring_valid_devs[0],
+            ring_valid_devs[1],
+            ring_valid_devs[2],
+        ),
+        jm_ring_dev=cla.to_device(queue, np.ascontiguousarray(jm_ring_np)),
+        jm_is_odd_dev=cla.to_device(queue, np.ascontiguousarray(jm_is_odd_np)),
+        e2t_reinsch_coeff_dev=(e2t_rc_devs[0], e2t_rc_devs[1], e2t_rc_devs[2]),
+        e2t_reinsch_sgn_dev=(e2t_rs_devs[0], e2t_rs_devs[1], e2t_rs_devs[2]),
+        e2t_cos_out_scale_dev=(e2t_cs_devs[0], e2t_cs_devs[1], e2t_cs_devs[2]),
+        e2t_sin_out_scale_dev=(e2t_ss_devs[0], e2t_ss_devs[1], e2t_ss_devs[2]),
+        cos_phi_dev=(cos_phi_devs[0], cos_phi_devs[1], cos_phi_devs[2]),
+        sin_phi_dev=(sin_phi_devs[0], sin_phi_devs[1], sin_phi_devs[2]),
+        c2_mode_dev=(c2_mode_devs[0], c2_mode_devs[1], c2_mode_devs[2]),
+        s2_mode_dev=(s2_mode_devs[0], s2_mode_devs[1], s2_mode_devs[2]),
+        sgn2_mode_dev=(sgn2_mode_devs[0], sgn2_mode_devs[1], sgn2_mode_devs[2]),
+        coef2_mode_dev=(
+            coef2_mode_devs[0],
+            coef2_mode_devs[1],
+            coef2_mode_devs[2],
+        ),
         f_dd_pow_dev=(f_dd_devs[0], f_dd_devs[1], f_dd_devs[2]),
         dec_pow_dev=(dec_devs[0], dec_devs[1], dec_devs[2]),
         u_re_pow_dev=(u_re_devs[0], u_re_devs[1], u_re_devs[2]),
@@ -1136,6 +1249,7 @@ __all__ = [
     "DirectConeCSR",
     "LevelHierarchyPlan",
     "LevelM2LPlan",
+    "List4DevicePlan",
     "List34LevelPlan",
     "MergeShiftYPlan",
     "MergeShiftZPlan",

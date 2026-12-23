@@ -10,10 +10,12 @@ Implements the two pluggable 6-cone M2L compressors sharing one Loopty runtime:
    - Uses pure-algebraic degree-block Cartesian-to-Fourier transforms (exact
      trigonometric polynomial expansion of :math:`(\\cos\\phi)^\\alpha
      (\\sin\\phi)^\\beta`, zero Legendre/Bessel calls).
-   - Evaluates radial powers :math:`(\\rho\\lambda_k)^d` from compact 2D tables
-     with ``c`` innermost for coalesced GPU loads.
-   - Evaluates azimuthal harmonics :math:`\\cos(m\\phi), \\sin(m\\phi)` directly
-     from 1D ``phi_mode`` angles in registers (zero dense ``az`` tables).
+   - Evaluates radial polynomials via register-resident Horner in
+     :math:`(\\rho\\lambda_k)^2` and MSB binary exponentiation directly from
+     1D ``lam_rho`` (zero ``lam_pow_deg`` tables).
+   - Evaluates azimuthal synthesis and adjoint projections via zero-trig-loop
+     Goertzel--Clenshaw and Reinsch-stabilized recurrences in scalar shift
+     registers (zero dense ``az`` tables, zero inner-loop trig calls).
    - Computes all 98 List-2 exponential translation shifts from tiny 1D factor
      tables (no dense ``98 x n_exp`` shift tables).
    - Lifts **3D Biharmonic** (:math:`r` via exact :math:`-\\partial_\\lambda`
@@ -1506,9 +1508,10 @@ class MonomialExpOperators:
     rule: TaylorQuadratureRule
     n_gamma: int
     n_ch: int
+    n_m: int
     n_rad_slots: int
-    # Packed sparse Cartesian-to-Fourier transform: (k_c2f, n_f_slots)
-    # where n_f_slots = n_gamma * n_ch * n_rad_slots
+    # Packed sparse Cartesian-to-Fourier transform: (k_c2f, n_f_slots),
+    # n_f_slots = n_gamma * n_rad_slots * 2 * n_m (planar cos/sin, descending r)
     c2f_val: np.ndarray
     c2f_col: np.ndarray
     # Packed sparse Fourier-to-Cartesian adjoint: (k_f2c, n_modes)
@@ -1594,21 +1597,32 @@ def _build_monomial_exp_ops_cached(
     basis = build_taylor_basis(p, pde_order=pde_order, sigma_b=sigma_b)
     rule = build_taylor_quadrature(tol_key, kind=kind, kappa_b=kb)
     n_ch = 2 * p + 1
+    n_m = p + 1
     n_rad_slots = (p // 2) + 1
-    n_f_slots = n_gamma * n_ch * n_rad_slots
+    n_f_slots = n_gamma * n_rad_slots * 2 * n_m
 
     # Dense intermediate C2F matrix: shape (n_f_slots, n_modes)
-    # Slot index: ((g * n_rad_slots + r) * n_ch + ch) so `ch` is the innermost
-    # unit-stride axis for 100% coalesced GPU T2E/E2T radial accesses!
+    # Slot index: (((g * n_rad_slots + r_rev) * 2 + cs) * n_m + m) with descending
+    # r_rev = n_rad_slots - 1 - r for register Horner in lam^2 and planar (cos, sin)
+    # channels with `m` innermost for 100% coalesced GPU T2E/E2T accesses!
     c2f_dense = np.zeros((n_f_slots, basis.n_modes), dtype=np.float64)
     for mu, (a, b, g) in enumerate(basis.comp_ids):
         d = a + b
         trig = _monomial_trig_fourier_coeffs(a, b)
         bn = float(basis.b_norms[mu])
         for ch, val in trig.items():
-            m = (ch + 1) // 2
+            if ch == 0:
+                m = 0
+                cs = 0
+            elif ch & 1:
+                m = (ch + 1) // 2
+                cs = 0
+            else:
+                m = ch // 2
+                cs = 1
             r = (d - m) // 2
-            slot = (g * n_rad_slots + r) * n_ch + ch
+            r_rev = n_rad_slots - 1 - r
+            slot = (((g * n_rad_slots + r_rev) * 2) + cs) * n_m + m
             c2f_dense[slot, mu] += bn * val
 
     c2f_val, c2f_col = pack_sparse_block_matrix(c2f_dense, tol=1e-14)
@@ -1678,6 +1692,7 @@ def _build_monomial_exp_ops_cached(
         rule=rule,
         n_gamma=n_gamma,
         n_ch=n_ch,
+        n_m=n_m,
         n_rad_slots=n_rad_slots,
         c2f_val=c2f_val,
         c2f_col=c2f_col,

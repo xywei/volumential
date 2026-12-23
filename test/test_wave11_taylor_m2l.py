@@ -267,13 +267,13 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
     from lanky.ledger import Status
     from loopty import IslOracle, facts_for
 
-    # 1. IslOracle on all 25 @kernel functions
+    # 1. IslOracle on all 28 @kernel functions
     all_kernels = [
         getattr(taylor_kernels, name)
         for name in taylor_kernels.__all__
         if name.endswith("_kernel")
     ]
-    assert len(all_kernels) == 25
+    assert len(all_kernels) == 28
     oracle = IslOracle()
     for knl in all_kernels:
         term_facts = facts_for(knl.term)
@@ -382,6 +382,21 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
             "svd_m2l_cplx",
             taylor_kernels.taylor_svd_m2l_complex_csr_schedule("gpu", 64, 1),
             spec_f64,
+        ),
+        (
+            "list34_csr",
+            taylor_kernels.taylor_list34_csr_schedule("gpu", 64, 1),
+            spec_f64,
+        ),
+        (
+            "gather_w",
+            taylor_kernels.taylor_gather_box_weights_schedule("gpu", 32, 1),
+            {"T_val": np.float64, "T_out": np.float64},
+        ),
+        (
+            "scatter_p",
+            taylor_kernels.taylor_scatter_box_pot_schedule("gpu", 32, 1),
+            {"T_val": np.float64, "T_out": np.float64},
         ),
     ]
     for name, sched, spec_kw in gpu_schedules:
@@ -644,3 +659,289 @@ def test_wave11_adaptive_2to1_and_pde_conforming_coupling(tmp_path: Path) -> Non
         )[0],
     )
     assert _rel_l2(pot_taylor, pot_sumpy) < 2e-5
+
+
+# ---------------------------------------------------------------------------
+# 4. Wave-11b Tests: Goertzel-Clenshaw, Horner Radial, & Device-CSR List-4
+# ---------------------------------------------------------------------------
+
+
+def test_wave11b_goertzel_clenshaw_and_horner_accuracy() -> None:
+    """Verify Goertzel-Clenshaw azimuthal and Horner radial kernels to < 1e-14."""
+    from volumential.fmm.taylor_m2l.plans import upload_monomial_level_ops
+
+    _, queue = _cl_ctx_queue()
+    rng = np.random.default_rng(1102)
+    p = 18
+    dt = np.dtype(np.float64)
+    spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+
+    cache: dict[tuple[Any, ...], Any] = {}
+    mdev = upload_monomial_level_ops(queue, p, "laplace", 1.0, 0.0, 1e-9, dt, cache)
+    ops = mdev.ops
+    rule = ops.rule
+    n_b = 4
+    n_lam = rule.n_lam
+    n_m = ops.n_m
+    n_ch_p = 2 * n_m
+    n_rad = ops.n_rad_slots
+    n_exp = rule.mode_counts_by_axis[0]
+
+    # 1. T2E azimuthal Goertzel-Clenshaw vs direct trig reference (< 1e-14)
+    c_ring_h = rng.standard_normal((n_b, n_lam, 2, n_m))
+    c_ring_h[:, :, 1, 0] = 0.0
+    c_ring_d = cla.to_device(queue, np.ascontiguousarray(c_ring_h))
+    w_re_d = cla.empty(queue, (n_b, n_exp), dtype=dt)
+    w_im_d = cla.empty(queue, (n_b, n_exp), dtype=dt)
+    ev = taylor_kernels.launch_2d(
+        taylor_kernels.taylor_t2e_azimuthal_rec_schedule,
+        queue,
+        "auto",
+        n_exp,
+        n_b,
+        spec_3,
+        {
+            "c_ring": c_ring_d,
+            "ring_of_mode": mdev.ring_of_mode_dev[0],
+            "cos_phi": mdev.cos_phi_dev[0],
+            "sin_phi": mdev.sin_phi_dev[0],
+            "c2_mode": mdev.c2_mode_dev[0],
+            "s2_mode": mdev.s2_mode_dev[0],
+            "sgn2_mode": mdev.sgn2_mode_dev[0],
+            "coef2_mode": mdev.coef2_mode_dev[0],
+            "even_m_rev": mdev.even_m_rev_dev,
+            "odd_m_rev": mdev.odd_m_rev_dev,
+            "zero_m": mdev.zero_m_dev,
+            "w_re": w_re_d,
+            "w_im": w_im_d,
+        },
+    )
+    ev.wait()
+    phi = rule.phi_mode_by_axis[0]
+    j_of_mu = rule.ring_of_mode_by_axis[0]
+    ref_re = np.zeros((n_b, n_exp), dtype=dt)
+    ref_im = np.zeros((n_b, n_exp), dtype=dt)
+    for m in range(0, p + 1, 2):
+        ref_re += (
+            c_ring_h[:, j_of_mu, 0, m] * np.cos(m * phi)[None, :]
+            + c_ring_h[:, j_of_mu, 1, m] * np.sin(m * phi)[None, :]
+        )
+    for m in range(1, p + 1, 2):
+        ref_im += (
+            c_ring_h[:, j_of_mu, 0, m] * np.cos(m * phi)[None, :]
+            + c_ring_h[:, j_of_mu, 1, m] * np.sin(m * phi)[None, :]
+        )
+    assert _rel_l2(to_host(queue, w_re_d), ref_re) < 1e-14
+    assert _rel_l2(to_host(queue, w_im_d), ref_im) < 1e-14
+
+    # 2. E2T azimuthal Reinsch Goertzel-Clenshaw vs direct trig reference (< 1e-14)
+    v_re_h = rng.standard_normal((n_b, n_exp))
+    v_im_h = rng.standard_normal((n_b, n_exp))
+    v_re_d = cla.to_device(queue, v_re_h)
+    v_im_d = cla.to_device(queue, v_im_h)
+    n_jm = n_lam * n_m
+    d_out_d = cla.empty(queue, (n_b, 2, n_jm), dtype=dt)
+    ev = taylor_kernels.launch_2d(
+        taylor_kernels.taylor_e2t_azimuthal_rec_schedule,
+        queue,
+        "auto",
+        n_jm,
+        n_b,
+        spec_3,
+        {
+            "v_re": v_re_d,
+            "v_im": v_im_d,
+            "ring_mode_rev_idx": mdev.ring_mode_rev_idx_dev[0],
+            "ring_valid": mdev.ring_valid_dev[0],
+            "jm_ring": mdev.jm_ring_dev,
+            "jm_is_odd": mdev.jm_is_odd_dev,
+            "reinsch_coeff": mdev.e2t_reinsch_coeff_dev[0],
+            "reinsch_sgn": mdev.e2t_reinsch_sgn_dev[0],
+            "cos_out_scale": mdev.e2t_cos_out_scale_dev[0],
+            "sin_out_scale": mdev.e2t_sin_out_scale_dev[0],
+            "d_out": d_out_d,
+        },
+    )
+    ev.wait()
+    got_d = to_host(queue, d_out_d).reshape((n_b, 2, n_lam, n_m))
+    ref_d = np.zeros((n_b, 2, n_lam, n_m), dtype=dt)
+    starts = rule.ring_starts_by_axis[0]
+    h_arr = rule.ring_counts_by_axis[0]
+    for j in range(n_lam):
+        s0, s1 = int(starts[j]), int(starts[j + 1])
+        w_sc = float(rule.rad_weights[j]) / float(h_arr[j])
+        phi_j = phi[s0:s1]
+        for m in range(n_m):
+            src_v = v_im_h[:, s0:s1] if (m & 1) else v_re_h[:, s0:s1]
+            ref_d[:, 0, j, m] = w_sc * (src_v @ np.cos(m * phi_j))
+            ref_d[:, 1, j, m] = w_sc * (src_v @ np.sin(m * phi_j))
+    assert _rel_l2(got_d, ref_d) < 1e-14
+
+    # 3. T2E & E2T Horner radial kernels (2nd-order) vs direct lam^d reference
+    f_buf_h = np.zeros((n_b, 2, n_rad, n_ch_p), dtype=dt)
+    for k in range(n_rad):
+        r = n_rad - 1 - k
+        for c in range(n_ch_p):
+            m = c % n_m
+            if m + 2 * r <= p:
+                f_buf_h[:, :, k, c] = rng.standard_normal((n_b, 2)) * (
+                    0.1 ** (m + 2 * r)
+                )
+    c_pos_d = cla.empty(queue, (n_b, n_lam, n_ch_p), dtype=dt)
+    c_neg_d = cla.empty(queue, (n_b, n_lam, n_ch_p), dtype=dt)
+    ev = taylor_kernels.launch_2d(
+        taylor_kernels.taylor_t2e_radial_horner_schedule,
+        queue,
+        "auto",
+        n_ch_p,
+        n_b,
+        spec_3,
+        {
+            "f_buf": cla.to_device(queue, f_buf_h),
+            "lam_pows": mdev.lam_pows_dev,
+            "s_rho": mdev.s_rho_dev,
+            "ch_bits_lsb": mdev.ch_bits_lsb_dev,
+            "c_pos": c_pos_d,
+            "c_neg": c_neg_d,
+        },
+    )
+    ev.wait()
+    ref_cpos = np.zeros((n_b, n_lam, n_ch_p), dtype=dt)
+    ref_cneg = np.zeros((n_b, n_lam, n_ch_p), dtype=dt)
+    for c in range(n_ch_p):
+        m = c % n_m
+        ev_sum = np.zeros((n_b, n_lam), dtype=dt)
+        od_sum = np.zeros((n_b, n_lam), dtype=dt)
+        for k in range(n_rad):
+            r = n_rad - 1 - k
+            if m + 2 * r <= p:
+                lp = ops.lam_rho ** (m + 2 * r)
+                ev_sum += f_buf_h[:, 0, k, c : c + 1] * lp[None, :]
+                od_sum += f_buf_h[:, 1, k, c : c + 1] * lp[None, :]
+        od_sum *= ops.s_rho[None, :]
+        ref_cpos[:, :, c] = ev_sum + od_sum
+        ref_cneg[:, :, c] = ev_sum - od_sum
+    assert _rel_l2(to_host(queue, c_pos_d), ref_cpos) < 1e-14
+    assert _rel_l2(to_host(queue, c_neg_d), ref_cneg) < 1e-14
+
+    d_pos_h = rng.standard_normal((n_b, 2, n_lam, n_m)) * 1e-6
+    d_neg_h = rng.standard_normal((n_b, 2, n_lam, n_m)) * 1e-6
+    f_loc_d = cla.empty(queue, (n_b, 2, n_rad, 2, n_m), dtype=dt)
+    ev = taylor_kernels.launch_2d(
+        taylor_kernels.taylor_e2t_radial_horner_schedule,
+        queue,
+        "auto",
+        n_m,
+        n_b,
+        spec_3,
+        {
+            "d_pos": cla.to_device(queue, np.ascontiguousarray(d_pos_h)),
+            "d_neg": cla.to_device(queue, np.ascontiguousarray(d_neg_h)),
+            "lam_pows": mdev.lam_pows_dev,
+            "s_rho": mdev.s_rho_dev,
+            "m_bits_lsb": mdev.m_bits_lsb_dev,
+            "r_valid_m": mdev.r_valid_m_dev,
+            "f_loc": f_loc_d,
+        },
+    )
+    ev.wait()
+    ref_floc = np.zeros((n_b, 2, n_rad, 2, n_m), dtype=dt)
+    for k in range(n_rad):
+        r = n_rad - 1 - k
+        for cs in range(2):
+            for m in range(n_m):
+                if m + 2 * r <= p:
+                    lp = ops.lam_rho ** (m + 2 * r)
+                    ref_floc[:, 0, k, cs, m] = (
+                        d_pos_h[:, cs, :, m] + d_neg_h[:, cs, :, m]
+                    ) @ lp
+                    ref_floc[:, 1, k, cs, m] = (
+                        d_neg_h[:, cs, :, m] - d_pos_h[:, cs, :, m]
+                    ) @ (lp * ops.s_rho)
+    assert _rel_l2(to_host(queue, f_loc_d), ref_floc) < 1e-14
+
+
+def test_wave11b_cached_device_csr_list4_parity_and_zero_host_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cached device-CSR List-4 adaptive parity (< 1e-12) and zero host
+    loop on warm solves."""
+    import volumential.fmm.taylor_m2l.engine as eng_mod
+
+    _, queue = _cl_ctx_queue()
+    plan, fw_user, f_user, sample_user_idx, exact_far_field = (
+        _build_3d_tree_and_samples(queue, q_order=4, level=2, adaptive=True)
+    )
+    ref_lap = exact_far_field(sk.LaplaceKernel(3), {})
+
+    solver = make_taylor_m2l_solver(
+        queue,
+        plan,
+        quad_order=4,
+        kernel=sk.LaplaceKernel(3),
+        tol=1e-9,
+        m2l_mode="monomial_exp",
+        precision="fp64",
+        pde_conforming=False,
+        list4_upsampling=1.0,
+    )
+    # Cold call builds and caches List-4 device-CSR plan
+    fw_dev = cla.to_device(queue, fw_user)
+    f_dev = cla.to_device(queue, f_user)
+    pot1 = to_host(queue, solver.solve(fw_dev, f_dev, exclude_list1=True))
+    assert _rel_l2(pot1[sample_user_idx[4:]], ref_lap[4:]) < 1e-9
+    assert len(solver._list4_plan_cache) == 1
+
+    # Warm call must NOT rebuild List-4 plan or copy src_weights to host!
+    def _forbid_rebuild(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("List-4 plan must be reused from cache on warm solve")
+
+    monkeypatch.setattr(solver, "_build_list4_device_plan", _forbid_rebuild)
+
+    # Directly verify warm form_locals makes zero to_host calls
+    trav = solver.traversal
+    sw_tree = solver.reorder_sources(fw_dev)
+    to_host_calls = 0
+    orig_to_host = eng_mod.to_host
+
+    def _counting_to_host(*args: Any, **kwargs: Any) -> Any:
+        nonlocal to_host_calls
+        to_host_calls += 1
+        return orig_to_host(*args, **kwargs)
+
+    monkeypatch.setattr(eng_mod, "to_host", _counting_to_host)
+    loc_warm, _ = solver.form_locals(
+        trav.level_start_target_or_target_parent_box_nrs,
+        trav.target_or_target_parent_boxes,
+        trav.from_sep_bigger_starts,
+        trav.from_sep_bigger_lists,
+        sw_tree,
+    )
+    queue.finish()
+    assert to_host_calls == 0, (
+        f"warm form_locals triggered {to_host_calls} host transfers!"
+    )
+    monkeypatch.setattr(eng_mod, "to_host", orig_to_host)
+
+    # Full warm solve must match cold solve to < 1e-12 (exact bit/fp64 parity)
+    pot2 = to_host(queue, solver.solve(fw_dev, f_dev, exclude_list1=True))
+    assert _rel_l2(pot2, pot1) < 1e-12
+    assert loc_warm is not None
+
+    # Also verify upsampled List-4 (list4_upsampling=1.5) cold vs warm parity < 1e-12
+    solver_up = make_taylor_m2l_solver(
+        queue,
+        plan,
+        quad_order=4,
+        kernel=sk.LaplaceKernel(3),
+        tol=1e-9,
+        m2l_mode="monomial_exp",
+        precision="fp64",
+        pde_conforming=False,
+        list4_upsampling=1.5,
+    )
+    pot_up1 = to_host(queue, solver_up.solve(fw_dev, f_dev, exclude_list1=True))
+    monkeypatch.setattr(solver_up, "_build_list4_device_plan", _forbid_rebuild)
+    pot_up2 = to_host(queue, solver_up.solve(fw_dev, f_dev, exclude_list1=True))
+    assert _rel_l2(pot_up2, pot_up1) < 1e-12
+    assert _rel_l2(pot_up1[sample_user_idx[4:]], ref_lap[4:]) < 1e-5
