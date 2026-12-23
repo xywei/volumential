@@ -26,6 +26,7 @@ from volumential.fmm import (
     make_bhfmm2d_scalar_adapter,
     make_finufft_smooth_backend,
     make_flatiron_fmm_solver,
+    stokes_near_field_tables,
 )
 
 
@@ -39,9 +40,10 @@ except ImportError:
     _HAS_FMM2DPY_BHFMM2D = False
 
 try:
-    import fmm3dpy as _fmm3dpy  # noqa: F401
+    import fmm3dpy as _fmm3dpy
     _HAS_FMM3DPY = True
 except ImportError:
+    _fmm3dpy = None  # type: ignore[assignment]
     _HAS_FMM3DPY = False
 
 
@@ -784,6 +786,49 @@ def test_flatiron_stokes_2d_and_3d_matches_sumpy(fp64_queue, tmp_path, dim, q, l
             )
     rel_err = np.linalg.norm(u_flat - u_ref) / np.linalg.norm(u_ref)
     assert rel_err < 1e-13, f"{dim}D Stokes vs exact split ref err={rel_err:.3e}"
+
+
+@pytest.mark.parametrize(("dim", "q", "level", "backend", "bar"), [
+    (2, 5, 4, _mock_stfmm2d, 2e-3),
+    (3, 3, 3, _mock_stfmm3d, 1e-1),
+    pytest.param(3, 3, 3, None, 1e-1, marks=pytest.mark.skipif(
+        not (_HAS_FMM3DPY and hasattr(_fmm3dpy, "stfmm3d")),
+        reason="fmm3dpy with stfmm3d is not installed")),
+])
+def test_flatiron_stokes_solve_with_automatic_tables(
+    fp64_queue, tmp_path, dim, q, level, backend, bar
+):
+    # tables of level 0, assembled without Duffy quadrature; the solver
+    # rescales them to the leaf level, with the logarithm's constant in 2D
+    pts, _, tree, trav = _build_mesh(fp64_queue, dim=dim, q=q, level=level)
+    mu, alpha = 1.7, 12.0
+    r2 = np.sum(pts * pts, axis=0)
+    psi = np.exp(-alpha * r2)
+    # u = curl(psi e_z), without pressure; f = mu Lap u for Sumpy's sign
+    lap = (4 * alpha**2 * r2 - 2 * (dim + 2) * alpha) * psi
+    u, f = np.zeros_like(pts), np.zeros_like(pts)
+    u[0], u[1] = -2 * alpha * pts[1] * psi, 2 * alpha * pts[0] * psi
+    f[0], f[1] = -2 * alpha * mu * pts[1] * lap, 2 * alpha * mu * pts[0] * lap
+
+    with NearFieldInteractionTableManager(
+        str(tmp_path / "nft.sqlite"), root_extent=2.0, progress_bar=False
+    ) as tm:
+        tables = stokes_near_field_tables(tm, dim, q, mu=mu)
+        assert sorted(tables) == [(i, j) for i in range(dim) for j in range(i, dim)]
+        for table in tables.values():
+            assert table.provenance_method == "recipe"
+        _, recomputed = tm.get_table(
+            dim, repr(tables[0, 1].integral_knl), q,
+            sumpy_knl=tables[0, 1].integral_knl)
+        assert not recomputed
+
+    kwargs = {} if backend is None else {"backend": backend}
+    solver = make_flatiron_fmm_solver(
+        fp64_queue, tree, trav, "stokes", tables, mu=mu, **kwargs
+    )
+    assert solver.stokes_sign == -1.0
+    error = np.linalg.norm(solver.evaluate(f) - u) / np.linalg.norm(u)
+    assert error < bar
 
 
 # ---------------------------------------------------------------------------

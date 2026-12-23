@@ -1038,6 +1038,8 @@ class NearFieldInteractionTableManager:
         return bool(np.isclose(np.complex64(lc), np.complex64(rc), rtol=64 * eps32, atol=64 * eps32))
 
     def _resolve_kernel_bundle(self, req, kwargs, require_sumpy_kernel):
+        from volumential.tables.recipes import kernel_arguments_from_options
+
         ch_kw = {k: kwargs[k] for k in ("b", "c", "approx_at_origin") if k in kwargs}
         if kwargs.get("sumpy_knl") is not None:
             if ch_kw:
@@ -1054,7 +1056,10 @@ class NearFieldInteractionTableManager:
                 f"DuffyRadial table builder requires a sumpy kernel; kernel_type={req.kernel_type!r} is unsupported."
             )
         kfunc = (
-            _LazySumpyKernelCallable(sknl, req.dim, self._extract_kernel_parameter_values(sknl, kwargs))
+            _LazySumpyKernelCallable(sknl, req.dim, {
+                **kernel_arguments_from_options(sknl, kwargs),
+                **self._extract_kernel_parameter_values(sknl, kwargs),
+            })
             if sknl is not None
             else None
         )
@@ -1264,6 +1269,21 @@ class NearFieldInteractionTableManager:
             return None
         return own if sknl is None or (type(sknl) is type(own) and sknl == own) else None
 
+    @staticmethod
+    def _find_recipe(kernel, kwargs):
+        """*kernel*'s recipe for the source direction and constants *kwargs* give, or *None*."""
+        from volumential.tables.recipes import (
+            find_recipe,
+            kernel_arguments_from_options,
+            source_direction_from_options,
+        )
+
+        return find_recipe(
+            kernel,
+            source_direction=source_direction_from_options(kernel, kwargs),
+            kernel_arguments=kernel_arguments_from_options(kernel, kwargs),
+        )
+
     def _recipe_for_request(self, req, builder, kwargs):
         """The recipe the automatic builder assembles the request's table by, or *None*.
 
@@ -1273,9 +1293,8 @@ class NearFieldInteractionTableManager:
         if _validate_builder(builder) != "auto":
             return None
         from volumential.tables.recipes import (
-            find_recipe,
+            recipe_argument_names,
             source_direction_argument_names,
-            source_direction_from_options,
         )
 
         kernel = self._recipe_kernel(req, kwargs)
@@ -1284,19 +1303,21 @@ class NearFieldInteractionTableManager:
         kextra = kwargs.get("kernel_extra_kwargs")
         if kextra is not None and not isinstance(kextra, Mapping):
             return None
-        names = source_direction_argument_names(kernel)
-        direction_options = {"symmetry_source_direction", *names} if names else set()
+        names = set(recipe_argument_names(kernel))
+        own_options = (
+            {"symmetry_source_direction", *names} if source_direction_argument_names(kernel) else names
+        )
         # an option given as None is not given
         given = {k for k, v in kwargs.items() if v is not None}
         given_kernel_args = {k for k, v in (kextra or {}).items() if v is not None}
         if (
-            given - _IDENTITY_AUTO_REQUEST_KWARGS - direction_options
-            or given_kernel_args - set(names)
+            given - _IDENTITY_AUTO_REQUEST_KWARGS - own_options
+            or given_kernel_args - names
             or not self._builds_in_float64_for(self._resolve_table_dtype(kwargs))
             or not self._has_only_benign_table_options()
         ):
             return None
-        recipe = find_recipe(kernel, source_direction=source_direction_from_options(kernel, kwargs))
+        recipe = self._find_recipe(kernel, kwargs)
         if recipe is None:
             return None
         base_options = {"dtype": np.float64, "identity_config": kwargs.get("identity_config")}
@@ -1475,14 +1496,14 @@ class NearFieldInteractionTableManager:
         request = {}
         if not self._auto_builds_off_duffy(req, request):
             # a slot whose name alone does not say what its kernel is
-            from volumential.tables.recipes import source_direction_argument_names
+            from volumential.tables.recipes import recipe_argument_names
 
             from volumential.tables.windowed_rke import kernel_parameter_name
 
             sknl = kwargs.get("sumpy_knl")
             kernel_options = (
                 "sumpy_knl", "kernel_extra_kwargs", "symmetry_source_direction",
-                *source_direction_argument_names(sknl),
+                *recipe_argument_names(sknl),
                 kernel_parameter_name(self._windowed_kernel(req, kwargs)),
             )
             request = {k: kwargs[k] for k in kernel_options if k in kwargs}
@@ -1507,7 +1528,8 @@ class NearFieldInteractionTableManager:
         ``(table, is_recomputed)``.  ``"auto"`` builds the pairs of
         :data:`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`
         by the identity builder where it builds the request, assembles the
-        kernels of :mod:`~volumential.tables.recipes` from identity-built
+        kernels of :mod:`~volumential.tables.recipes` (source derivatives, the
+        Stokeslet, the Kelvin displacement and others) from identity-built
         tables, which it caches as well, assembles Helmholtz and Yukawa
         potentials from windowed channels
         (:mod:`~volumential.tables.windowed_rke`), one record for each
@@ -1716,38 +1738,38 @@ class NearFieldInteractionTableManager:
         )
 
     def _kwargs_in_recipe_terms(self, req, loaded_kwargs, builder, kwargs):
-        """*kwargs* with any source direction given as ``symmetry_source_direction``.
+        """*kwargs* without the kernel arguments a recipe's record was checked for here.
 
-        A recipe's record stores its direction under that name however the
-        request that built it spelled it.  Other records take *kwargs* as is.
+        A source direction is given as ``symmetry_source_direction``, the name
+        such a record stores it under however the request that built it spelled
+        it.  Material constants are part of the recipe's terms, which are
+        compared exactly.  Other records take *kwargs* as is.
         A recipe's record is refused to a request for any kernel but the one
         it was assembled for, whether or not that kernel has a recipe.
         """
         if loaded_kwargs.get("provenance_method") != "recipe":
             return kwargs
-        from volumential.tables.recipes import (
-            find_recipe,
-            source_direction_argument_names,
-            source_direction_from_options,
-        )
+        from volumential.tables.recipes import recipe_argument_names
 
         recipe = self._recipe_for_request(req, builder, kwargs)
         if recipe is None:
             sknl = kwargs.get("sumpy_knl")
             if sknl is None:  # the slot's name is all the request gives
                 return kwargs
-            recipe = find_recipe(sknl, source_direction=source_direction_from_options(sknl, kwargs))
+            recipe = self._find_recipe(sknl, kwargs)
         if (
             recipe is None or recipe.dim != req.dim
             or loaded_kwargs.get("provenance_terms") != recipe.expression
         ):
             raise KeyError("cached table was assembled for another kernel")
-        if recipe.source_direction is None:
+        names = recipe_argument_names(kwargs.get("sumpy_knl"))
+        if not names:
             return kwargs
 
-        names = {"kernel_extra_kwargs", *source_direction_argument_names(kwargs["sumpy_knl"])}
-        out = {k: v for k, v in kwargs.items() if k not in names}
-        return {**out, "symmetry_source_direction": recipe.source_direction}
+        out = {k: v for k, v in kwargs.items() if k not in {"kernel_extra_kwargs", *names}}
+        if recipe.source_direction is not None:
+            out["symmetry_source_direction"] = recipe.source_direction
+        return out
 
     def _populate_table_from_payload(
         self, req, record, payload, kernel_bundle, table_dtype, allow_cast=False
@@ -1983,7 +2005,8 @@ class NearFieldInteractionTableManager:
         exists, build_method = self._record_build_method(base_req)
         registered = False
         if exists and not _is_duffy_build_method(build_method):
-            _, loaded_kwargs = self._load_record_with_kwargs(base_req)
+            # the record's table is dropped before the next one is loaded
+            loaded_kwargs = self._load_record_with_kwargs(base_req)[1]
             registered = loaded_kwargs.get("provenance_method") != "identity"
         if not registered:
             table, _ = self.get_table_from_request(
@@ -2001,30 +2024,41 @@ class NearFieldInteractionTableManager:
         )[0]
 
     def _assemble_and_store_recipe_table(self, req, recipe, force_recompute, kwargs):
-        from volumential.tables.recipes import assemble_recipe_table
+        from volumential.tables.recipes import (
+            assemble_recipe_table,
+            kernel_arguments_from_options,
+        )
 
         table_dtype = self._resolve_table_dtype(kwargs)
         kernel = self._recipe_kernel(req, kwargs)
         t0 = time.perf_counter()
-        bases = {
-            base: self._recipe_base_table(
+        base_tables_s = 0.0
+
+        def take_base(base):
+            nonlocal base_tables_s
+            t_a = time.perf_counter()
+            base_table = self._recipe_base_table(
                 TableRequest.from_args(req.dim, base, req.q_order, req.source_box_level),
                 kwargs.get("identity_config"), force_recompute,
             )
-            for base in recipe.base_tables
-        }
-        t_a = time.perf_counter()
+            base_tables_s += time.perf_counter() - t_a
+            return base_table
+
+        # one base at a time: at high order each is several GB
         table, provenance = assemble_recipe_table(
-            recipe, kernel, req.q_order, bases,
+            recipe, kernel, req.q_order, take_base,
             source_box_level=req.source_box_level, root_extent=float(self.root_extent),
             kernel_scale_type=self.get_kernel_function_type(req.dim, req.kernel_type),
         )
         t_b = time.perf_counter()
         table.case_encoding_base, table.case_encoding_shift = self._case_encoding_params(table)
+        table.kernel_func = self._resolve_kernel_bundle(
+            req, {**kwargs, "sumpy_knl": kernel}, require_sumpy_kernel=True).kernel_func
         self.register_external_table(
             req.dim, req.kernel_type, req.q_order, table,
             source_box_level=req.source_box_level, provenance=provenance,
             sumpy_knl=kernel, symmetry_source_direction=recipe.source_direction,
+            kernel_extra_kwargs=kernel_arguments_from_options(kernel, kwargs) or None,
             # the record keeps double precision whatever dtype is asked for
             dtype=np.result_type(np.float64, table_dtype).type,
         )
@@ -2032,7 +2066,7 @@ class NearFieldInteractionTableManager:
         if np.dtype(table.dtype) != np.dtype(table_dtype):
             table = _float64_table_as_dtype(table, table_dtype)
         self.last_compute_timings = {
-            "table_build_s": t_b - t0, "base_tables_s": t_a - t0,
+            "table_build_s": t_b - t0, "base_tables_s": base_tables_s,
             "payload_serialize_s": 0.0, "db_write_commit_s": t_r - t_b,
             "total_s": t_r - t0,
             "payload_bytes": int((self.last_register_timings or {}).get("payload_bytes", 0)),

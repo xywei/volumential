@@ -136,7 +136,9 @@ dxy_table, _ = build_identity_table(3, "Biharmonic-Dxy", 6, source_box_level=4)
 ```
 
 The table manager builds and stores them under these names
-(`mgr.get_table(3, "Biharmonic-Dxy", 6, source_box_level=4)`). A
+(`mgr.get_table(3, "Biharmonic-Dxy", 6, source_box_level=4)`), and assembles
+the tables of the Stokeslet and of the Kelvin displacement from them
+({ref}`requests-auto-builds-by-recipe`). A
 {class}`~volumential.source.VolumePotentialSource` for a second derivative of
 the biharmonic does not use them yet: its table is still built by Duffy
 quadrature.

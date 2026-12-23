@@ -7,11 +7,12 @@ kernel, its cache identity and every derivative consistently.
 """
 
 from dataclasses import dataclass
-from itertools import product
+from itertools import permutations, product
 from math import atan2, cos, expm1, gamma, isfinite, log1p, pi
 
 import numpy as np
 from pymbolic import var
+from pymbolic.mapper import WalkMapper
 from pymbolic.mapper.substitutor import substitute
 from pymbolic.primitives import make_sym_vector
 from scipy.integrate import quad
@@ -90,6 +91,54 @@ def stokes_velocity(dim, i, j, *, mu=1.0):
 
     axes = _axes(dim, (i, j))
     return _fixed(StokesletComponentKernel(dim, i, j), axes, mu=_positive(mu, "mu"))
+
+
+class _FloatCollector(WalkMapper):
+    """Collects the floating-point constants of an expression, in order."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def post_visit(self, expr):
+        if isinstance(expr, float):
+            self.found.append(expr)
+
+
+def displacement_component(dim, i, j, mu, nu=None):
+    """Component (i, j) of the Stokeslet, or of the Kelvin displacement if *nu* is given.
+
+    As :func:`stokes_velocity` and :func:`kelvin_displacement` give it, for
+    shear modulus *mu* and Poisson's ratio *nu*.
+    """
+    from sumpy.kernel import ElasticityComponentKernel, StokesletComponentKernel
+
+    if nu is None:
+        return _fixed(StokesletComponentKernel(dim, i, j), (i, j), mu=mu)
+    return _fixed(ElasticityComponentKernel(dim, i, j), (i, j), mu=mu, nu=nu)
+
+
+def displacement_component_constants(kernel):
+    """The constants of a :func:`stokes_velocity` or :func:`kelvin_displacement` component.
+
+    ``(mu,)`` for the first, ``(mu, nu)`` with Poisson's ratio *nu* for the
+    second, and *None* for any other kernel.  Read off the scaling constant and
+    confirmed by comparing *kernel* with the component built from them.
+    """
+    if (type(kernel) is not _Component or kernel.dim not in (2, 3)
+            or len(kernel.tensor_axes) != 2
+            or not all(type(i) is int and 0 <= i < kernel.dim
+                       for i in kernel.tensor_axes)):
+        return None
+    collect = _FloatCollector()
+    collect(kernel.global_scaling_const)
+    if len(collect.found) not in (1, 2):
+        return None
+    for constants in permutations(collect.found):
+        if kernel == displacement_component(
+                kernel.dim, *kernel.tensor_axes, *constants):
+            return constants
+    return None
 
 
 def stokes_pressure(dim, j):

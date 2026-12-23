@@ -553,8 +553,37 @@ $\partial_k \partial_j$ are one kernel. A mixed table changes sign
 under a reflection of either of its two axes, and in 3D it stores about twice
 the entries of a diagonal one. The names are internal
 ({data}`~volumential.tables.identity.layout.INTERNAL_IDENTITY_KERNELS`): the
-builder and the table manager take them, and no volume potential is routed to
-them.
+builder and the table manager take them, and
+{mod}`volumential.tables.recipes` assembles the Stokeslet and the Kelvin
+displacement from them.
+
+(identity-tables-stokeslet-kelvin)=
+**The Stokeslet and the Kelvin displacement.** With $B$ the biharmonic kernel
+($-r/(8\pi)$ or $r^2 \log r/(8\pi)$), $L$ the Laplace kernel and
+$a = 1/(2(1 - \nu))$, solving the two formulas for the second derivatives of
+$B$ for $d_i d_j / r^3$ or $d_i d_j / r^2$ and inserting the result in sumpy's kernels gives
+
+$$
+K_{ij} = -\frac{1}{\mu} \Bigl( \delta_{ij} L + a\, \partial_i \partial_j B
+  - \frac{a\, \delta_{ij}}{8\pi}\,[\text{2D only}] \Bigr).
+$$
+
+The Stokeslet is $a = 1$. The constant comes from the $+1$ beside $2 \log r$,
+and its table is the mode integrals. In 3D, and for the off-diagonal
+components, the magnitudes of the terms add up to at most three times that of
+$K_{ij}$ at every point, for $0 \le \nu \le 1/2$. Since the trace of
+$\partial_i \partial_j B$ is $-L$, plus $1/(2\pi)$ in 2D, $L$ could also be
+taken from the diagonal second derivatives. That would avoid the cancellation
+in the diagonal of the 3D Stokeslet, but needs every diagonal table, where the
+Laplace table is one, with the full symmetry of the cube and the smallest of all.
+
+The combination is formed at the entries that the component's own table
+stores. It has the symmetry of $\partial_i \partial_j B$, so those are the
+entries of that base, and its storage is reused for the result. The bases are
+taken one at a time. An off-diagonal component has one base and needs no more
+memory than it; a diagonal one also holds the Laplace table
+({ref}`identity-biharmonic-stokeslet-kelvin`). The exchange of the two axes maps an off-diagonal component to itself and is
+not used by the storage, which would halve these tables.
 
 **The next rungs** are not built. They reuse these steps: in 3D the edge
 moments of $r^s$ follow from those of $r^{s-2}$ by the same banded
@@ -659,11 +688,11 @@ order 14), the 2D Laplace potential and target-gradient tables (`Laplace`,
 `Laplace-Dx`, `Laplace-Dy`), and the 3D and 2D biharmonic potential and
 target-gradient tables (`Biharmonic`, `Biharmonic-Dx` and so on), with the
 biharmonic's second derivatives as internal bases, and nothing
-else. The interface is shaped for these
+else. Recipes assemble other kernels' tables from these. The interface is shaped for these
 extensions:
 
-- tables of other kernels assembled from the second derivatives, and the
-  higher polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D;
+- the higher polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D;
+- third derivatives of the biharmonic, for the stresses;
 - other source regions: a box clipped by a plane, for cut cells.
 
 None of them is implemented, and

@@ -705,7 +705,9 @@ def _classify_sumpy_kernel(
 
     ``family`` is ``"Laplace"``, ``"Helmholtz"``, ``"Yukawa"``, or
     ``"Biharmonic"`` for built-in fast paths, and ``None`` for any other
-    :mod:`sumpy` kernel (handled by generic Duffy near-field table assembly).
+    :mod:`sumpy` kernel.  The table of such a kernel comes from the table
+    manager's automatic builder, by a recipe where it has one and by Duffy
+    quadrature otherwise.
     ``deriv_tag`` is ``None`` for undifferentiated kernels, ``"Dx"``/``"Dy"``/
     ``"Dz"`` for first-order target derivatives, or ``"SrcDx"``/``"SrcDy"``/
     ``"SrcDz"`` for first-order source derivatives.
@@ -1845,20 +1847,43 @@ class VolumePotentialSource(LayerPotentialSourceBase):
                 self.table_manager.dtype,
                 self.complex_dtype if needs_complex else self.real_dtype,
             )
-            generic_name = _generic_table_cache_name(knl, scalar_args)
+            from volumential.tables.recipes import ordered_tensor_component
+
+            # one table for components (i, j) and (j, i) of a symmetric tensor
+            ordered_knl = ordered_tensor_component(knl)
+            ordered_key = (repr(ordered_knl), scalar_args_key)
 
             def _fetch_generic(lev: int) -> NearFieldInteractionTable:
-                return self.table_manager.get_table(
-                    dim, generic_name, self._q_order, sumpy_knl=knl,
+                mgr = self.table_manager
+                own_name, name = (
+                    _generic_table_cache_name(k, scalar_args)
+                    for k in (knl, ordered_knl)
+                )
+                table_knl = ordered_knl
+                if name != own_name:
+                    # an earlier version stored each order in its own slot
+                    own_stored, stored = (
+                        mgr._record_exists(
+                            TableRequest.from_args(dim, k, self._q_order, lev))
+                        for k in (own_name, name)
+                    )
+                    if own_stored and not stored:
+                        name, table_knl = own_name, knl
+                return mgr.get_table(
+                    dim, name, self._q_order, sumpy_knl=table_knl,
                     source_box_level=lev, queue=queue, dtype=table_dtype,
                     kernel_extra_kwargs=scalar_args, **table_kwargs,
                 )[0]
 
-            result_tbl = (
-                _fetch_generic(0)
-                if inferred_scaling_spec(knl) is not None
-                else self._get_level_tables(_fetch_generic)
-            )
+            if ordered_key in self._table_cache:
+                result_tbl = self._table_cache[ordered_key]
+            else:
+                result_tbl = (
+                    _fetch_generic(0)
+                    if inferred_scaling_spec(knl) is not None
+                    else self._get_level_tables(_fetch_generic)
+                )
+                self._table_cache[ordered_key] = result_tbl
 
         self._table_cache[cache_key] = result_tbl
         return result_tbl
