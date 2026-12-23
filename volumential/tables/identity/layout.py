@@ -17,7 +17,7 @@ The kernels are the Laplace and biharmonic potentials and their target
 gradients in 2D and 3D (:data:`SUPPORTED_IDENTITY_KERNELS`); a pair in
 :data:`IDENTITY_ORDER_LIMITS` up to the order given there, every other one up
 to the configuration's ``max_q_order``.  The same entry points build the second
-target derivatives of the biharmonic potentials
+and third target derivatives of the biharmonic potentials
 (:data:`INTERNAL_IDENTITY_KERNELS`), which are bases for the tables of other
 kernels.
 """
@@ -60,6 +60,10 @@ from volumential.tables.identity.routes import (
 from volumential.tables.identity.second_derivatives import (
     DistanceHessianChannel,
     PowerLogHessianChannel,
+)
+from volumential.tables.identity.third_derivatives import (
+    DistanceThirdDerivativeChannel,
+    PowerLogThirdDerivativeChannel,
 )
 
 
@@ -110,12 +114,13 @@ SUPPORTED_IDENTITY_KERNELS = (
 #: :func:`max_identity_order` gives.
 AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS
 
-#: Pairs built as bases of other tables.  They are the second target derivatives
-#: of the biharmonic potential, named by the pair of axes in increasing order (the
-#: other order is the same kernel and has no name).  The builder and the table
-#: manager take them by name, as they take the pairs above.  The recipes for the
-#: Stokeslet and the Kelvin displacement (:mod:`volumential.tables.recipes`)
-#: combine them.
+#: Pairs built as bases of other tables.  They are the second and the third
+#: target derivatives of the biharmonic potential, named by their axes in
+#: increasing order (the other orders are the same kernel and have no name).  The
+#: builder and the table manager take them by name, as they take the pairs above.
+#: The recipes for the Stokeslet and the Kelvin displacement, their first
+#: derivatives and their stresses (:mod:`volumential.tables.recipes`) combine
+#: them.
 INTERNAL_IDENTITY_KERNELS = (
     (3, "Biharmonic-Dxx"),
     (3, "Biharmonic-Dxy"),
@@ -126,6 +131,20 @@ INTERNAL_IDENTITY_KERNELS = (
     (2, "Biharmonic-Dxx"),
     (2, "Biharmonic-Dxy"),
     (2, "Biharmonic-Dyy"),
+    (3, "Biharmonic-Dxxx"),
+    (3, "Biharmonic-Dxxy"),
+    (3, "Biharmonic-Dxxz"),
+    (3, "Biharmonic-Dxyy"),
+    (3, "Biharmonic-Dxyz"),
+    (3, "Biharmonic-Dxzz"),
+    (3, "Biharmonic-Dyyy"),
+    (3, "Biharmonic-Dyyz"),
+    (3, "Biharmonic-Dyzz"),
+    (3, "Biharmonic-Dzzz"),
+    (2, "Biharmonic-Dxxx"),
+    (2, "Biharmonic-Dxxy"),
+    (2, "Biharmonic-Dxyy"),
+    (2, "Biharmonic-Dyyy"),
 )
 
 _ALL_KERNELS = SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS
@@ -336,6 +355,10 @@ def _require_extent(name: str, value: Any) -> float:
 def _channel_for(dim: int, kernel_type: str) -> Any:
     """The channel that computes the table of ``(dim, kernel_type)``."""
     family, axes = _family_and_axes(kernel_type)
+    if len(axes) == 3:
+        if dim == 3:
+            return DistanceThirdDerivativeChannel(axes, scale=_BIHARMONIC_SCALE_3D)
+        return PowerLogThirdDerivativeChannel(axes, scale=_BIHARMONIC_SCALE_2D)
     if len(axes) == 2:
         if dim == 3:
             return DistanceHessianChannel(axes, scale=_BIHARMONIC_SCALE_3D)
@@ -449,8 +472,9 @@ def identity_cardinal_rows(
     ``-r / (8 pi)`` in 3D and ``r^2 log r / (8 pi)`` in 2D, as
     :class:`sumpy.kernel.BiharmonicKernel` has it, and for
     ``"Biharmonic-Dx"``, ``"Biharmonic-Dy"`` and ``"Biharmonic-Dz"`` (3D only)
-    the derivative of that in the target's coordinate.  Two axes, in increasing
-    order, name a second derivative of it, as in ``"Biharmonic-Dxy"``
+    the derivative of that in the target's coordinate.  Two or three axes, in
+    increasing order, name a second or third derivative of it, as in
+    ``"Biharmonic-Dxy"`` and ``"Biharmonic-Dxyy"``
     (:data:`INTERNAL_IDENTITY_KERNELS`).
 
     :arg targets: target points of shape ``(T, d)``, ``d`` 2 or 3, in the same
@@ -644,8 +668,8 @@ def build_identity_table(
     :arg dim: spatial dimension, 2 or 3.
     :arg kernel_type: ``"Laplace"`` or ``"Biharmonic"``, or either with
         ``-Dx``, ``-Dy`` or, in 3D, ``-Dz`` appended
-        (:data:`SUPPORTED_IDENTITY_KERNELS`); or a second derivative of
-        ``"Biharmonic"``, such as ``"Biharmonic-Dxy"``, as a base for another
+        (:data:`SUPPORTED_IDENTITY_KERNELS`); or a second or third derivative
+        of ``"Biharmonic"``, such as ``"Biharmonic-Dxy"``, as a base for another
         kernel's table (:data:`INTERNAL_IDENTITY_KERNELS`).
     :arg q_order: nodes per axis, from 1 to :func:`max_identity_order`.
     :arg source_box_level: the table is for boxes of width

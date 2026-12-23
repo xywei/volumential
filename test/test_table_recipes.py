@@ -257,12 +257,12 @@ def test_only_the_exact_kernels_have_a_recipe():
         lap3,
         AxisTargetDerivative(0, lap3),
         AxisTargetDerivative(0, BiharmonicKernel(3)),
-        AxisSourceDerivative(0, _source(2, 1, "Biharmonic")),
+        AxisSourceDerivative(0, AxisSourceDerivative(1, YukawaKernel(2))),
         AxisSourceDerivative(0, YukawaKernel(3)),
         AxisSourceDerivative(0, AxisSourceDerivative(1, lap3)),
         AxisTargetDerivative(0, _source(3, 0)),
         HelmholtzKernel(2),
-        stokes_stress(3, 0, 1, 2),
+        AxisTargetDerivative(0, stokes_stress(3, 0, 1, 2)),
         None,
         # Biot-Savart with another coupling
         _Component(3, biot_savart(0, 1).expression, 1.0, (2,)),
@@ -662,7 +662,7 @@ _CONFIG = IdentityBuildConfig(max_q_order=4)
                 3,
                 "mine",
                 3,
-                {"sumpy_knl": stokes_stress(3, 0, 1, 2)},
+                {"sumpy_knl": AxisTargetDerivative(0, stokes_stress(3, 0, 1, 2))},
                 {},
             ),
             (

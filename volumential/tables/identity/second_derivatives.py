@@ -59,7 +59,7 @@ near the target that their weight, the distance, takes the loss back.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -104,17 +104,28 @@ def _require_component(component: object, dim: int) -> None:
 # {{{ 3D
 
 
-def _line_moments(
-    dist2: np.ndarray, axial: np.ndarray, n: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Moments of ``1/r``, ``d_l / r^3`` and ``delta^2 / r^3`` along ``[-1, 1]``.
+@dataclass(frozen=True)
+class _ProlateLine:
+    """Targets in the prolate coordinates of the segment ``[-1, 1]``.
 
-    The closed forms of the module, for a target off the closed segment.
-
-    :arg dist2: ``delta^2``, the squared distance of each target from the line.
-    :arg axial: each target's coordinate along it.
-    :returns: three arrays of shape ``(n, N)``.
+    ``lam = (r_+ + r_-) / 2`` and ``mu = eta / lam``, with the products the
+    line moments need, each without cancellation, and the values ``p`` of
+    ``P_b(mu)`` and ``q`` of ``Q_b(lam)``, shape ``(n, N)``.
     """
+
+    dist2: np.ndarray
+    r_plus: np.ndarray
+    r_minus: np.ndarray
+    lam: np.ndarray
+    mu: np.ndarray
+    lam2_m1: np.ndarray
+    one_mu2: np.ndarray
+    p: np.ndarray
+    q: np.ndarray
+
+
+def _prolate_line(dist2: np.ndarray, axial: np.ndarray, n: int) -> _ProlateLine:
+    """The coordinates and Legendre values of targets off the segment."""
     d2 = np.asarray(dist2, dtype=np.float64).ravel()
     eta = np.asarray(axial, dtype=np.float64).ravel()
     rp = np.sqrt(d2 + (eta - 1.0) ** 2)
@@ -134,17 +145,68 @@ def _line_moments(
     # 1 - mu^2 from delta^2 = (lambda^2 - 1) (1 - mu^2), without cancellation
     with np.errstate(divide="ignore", invalid="ignore"):
         one_mu2 = np.where(lam2_m1 > 0.0, d2 / lam2_m1, 1.0 - mu * mu)
-    c = 2.0 / (rp * rm)
-    along = np.empty((n, d2.size))
-    across = np.empty((n, d2.size))
+    return _ProlateLine(d2, rp, rm, lam, mu, lam2_m1, one_mu2, p, q)
+
+
+def _line_moments(
+    dist2: np.ndarray, axial: np.ndarray, n: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Moments of ``1/r``, ``d_l / r^3`` and ``delta^2 / r^3`` along ``[-1, 1]``.
+
+    The closed forms of the module, for a target off the closed segment.
+
+    :arg dist2: ``delta^2``, the squared distance of each target from the line.
+    :arg axial: each target's coordinate along it.
+    :returns: three arrays of shape ``(n, N)``.
+    """
+    line = _prolate_line(dist2, axial, n)
+    return (2.0 * line.p * line.q, *_first_line_moments(line))
+
+
+def _first_line_moments(line: _ProlateLine) -> tuple[np.ndarray, np.ndarray]:
+    """The last two of :func:`_line_moments`."""
+    lam, mu, p, q = line.lam, line.mu, line.p, line.q
+    n = p.shape[0]
+    c = 2.0 / (line.r_plus * line.r_minus)
+    along = np.empty_like(p)
+    across = np.empty_like(p)
     along[0] = -c * mu
-    across[0] = c * lam * one_mu2
+    across[0] = c * lam * line.one_mu2
     for b in range(1, n):
         along[b] = c * b * (lam * p[b - 1] * q[b] - mu * p[b] * q[b - 1])
         across[b] = c * b * (
-            lam * one_mu2 * p[b] * (q[b - 1] - lam * q[b])
-            + mu * lam2_m1 * (p[b - 1] - mu * p[b]) * q[b])
-    return 2.0 * p * q, along, across
+            lam * line.one_mu2 * p[b] * (q[b - 1] - lam * q[b])
+            + mu * line.lam2_m1 * (p[b - 1] - mu * p[b]) * q[b])
+    return along, across
+
+
+def _hessian_on_lines(
+    component: tuple[int, int],
+    line: int,
+    offsets: Mapping[int, np.ndarray],
+    dist2: np.ndarray,
+    axial: np.ndarray,
+    n: int,
+) -> np.ndarray:
+    """Moments of one component of ``d_j d_k r`` along lines of axis *line*.
+
+    :arg offsets: the lines' offsets from the targets in the two axes across
+        them.
+    :arg dist2: the sum of their squares.
+    :arg axial: the targets' coordinates along the lines.
+    :returns: an array of shape ``(n, *dist2.shape)``.
+    """
+    plain, along, across = (
+        v.reshape(n, *dist2.shape)
+        for v in _line_moments(dist2, axial, n))
+    j, k = component
+    if j == k == line:
+        return across
+    if line in (j, k):
+        return -offsets[k if j == line else j] * along
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(dist2 > 0.0, offsets[j] * offsets[k] / dist2, 0.0)
+    return (plain if j == k else 0.0) - ratio * across
 
 
 def _legendre_derivative_moments(moments: np.ndarray, axis: int) -> np.ndarray:
@@ -186,20 +248,9 @@ class _FaceHessian:
         d_gauss = nodes[:, None] - e_gauss[None, :]
         normal = np.broadcast_to(h[None, :], shape)
         d2 = normal * normal + d_gauss * d_gauss
-        plain, along, across = (
-            v.reshape(n, *shape)
-            for v in _line_moments(d2, np.broadcast_to(e_line[None, :], shape), n))
-        line = 1 - gauss_axis
-        offsets = {gauss_axis: d_gauss, 2: normal}
-        j, k = self.component
-        if j == k == line:
-            seg = across
-        elif line in (j, k):
-            seg = -offsets[k if j == line else j] * along
-        else:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                ratio = np.where(d2 > 0.0, offsets[j] * offsets[k] / d2, 0.0)
-            seg = (plain if j == k else 0.0) - ratio * across
+        seg = _hessian_on_lines(
+            self.component, 1 - gauss_axis, {gauss_axis: d_gauss, 2: normal}, d2,
+            np.broadcast_to(e_line[None, :], shape), n)
         out = np.einsum("gs,lsn->gln", wp, seg)
         if gauss_axis == 0:
             return out

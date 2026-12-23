@@ -253,9 +253,12 @@ def test_near_misses_have_no_recipe():
         pass
 
     for knl in (
-            Mine(3, 0, 1), sk.AxisTargetDerivative(0, Stokeslet(3, 0, 1)),
-            sk.AxisSourceDerivative(0, Stokeslet(3, 0, 1)),
-            stokes_stress(3, 0, 1, 2),
+            Mine(3, 0, 1),
+            sk.AxisTargetDerivative(1, sk.AxisTargetDerivative(
+                0, Stokeslet(3, 0, 1))),
+            sk.AxisSourceDerivative(1, sk.AxisTargetDerivative(
+                0, Stokeslet(3, 0, 1))),
+            sk.AxisTargetDerivative(0, stokes_stress(3, 0, 1, 2)),
             Elasticity(3, 0, 1, "c", "c")):
         given = {"mu": 1.0, "nu": 0.3, "c": 0.3}
         assert find_recipe(knl, kernel_arguments=given) is None
@@ -479,7 +482,8 @@ def test_the_constants_are_part_of_the_record(tmp_path):
     ("poisson-ratio-one", 3, Elasticity(3, 0, 1), {"mu": 2.0, "nu": 1.0}, False),
     ("build-config", 3, Stokeslet(3, 0, 1),
      {"mu": 2.0, "build_config": DuffyBuildConfig()}, False),
-    ("derivative", 3, sk.AxisTargetDerivative(0, Stokeslet(3, 0, 1)),
+    ("second-derivative", 3, sk.AxisTargetDerivative(
+        1, sk.AxisTargetDerivative(0, Stokeslet(3, 0, 1))),
      {"kernel_extra_kwargs": {"mu": 2.0}}, False),
 ])
 def test_routing(tmp_path, name, q, knl, options, routed):

@@ -78,11 +78,56 @@ def kelvin_stress(dim, i, j, k, *, lame_lambda=1.0, mu=1.0):
     """Cauchy stress (i,j) of displacement from force k. Contract j with a normal."""
     axes = _axes(dim, (i, j, k))
     nu = _poisson_ratio(lame_lambda, mu)
+    return _kelvin_stress_component(
+        axes, dim, 1 - 2 * nu, 1 / ((4 if dim == 2 else 8) * pi * (1 - nu)))
+
+
+def _kelvin_stress_component(axes, dim, linear_factor, scale):
+    """:func:`kelvin_stress` from the two constants it depends on."""
+    i, j, k = axes
     d = make_sym_vector("d", dim)
     r = pymbolic_real_norm_2(d)
     linear = int(j == k) * d[i] + int(i == k) * d[j] - int(i == j) * d[k]
-    expr = (1 - 2 * nu) * linear / r**dim + dim * d[i] * d[j] * d[k] / r ** (dim + 2)
-    return _Component(dim, expr, 1 / ((4 if dim == 2 else 8) * pi * (1 - nu)), axes)
+    expr = linear_factor * linear / r**dim + dim * d[i] * d[j] * d[k] / r ** (dim + 2)
+    return _Component(dim, expr, scale, axes)
+
+
+def _is_component(kernel, n_axes):
+    return (type(kernel) is _Component and kernel.dim in (2, 3)
+            and len(kernel.tensor_axes) == n_axes
+            and all(type(i) is int and 0 <= i < kernel.dim
+                    for i in kernel.tensor_axes))
+
+
+def kelvin_stress_constants(kernel):
+    """``(linear_factor, scale)`` of a :func:`kelvin_stress` component, else *None*.
+
+    ``1 - 2 nu`` and the scaling constant, for Poisson's ratio ``nu``.  Read
+    off *kernel* and confirmed by comparing it with the component built from
+    them, and with each other: a component with no term in ``1 - 2 nu`` gives it
+    through the scaling constant.
+    """
+    scale = getattr(kernel, "global_scaling_const", None)
+    if not _is_component(kernel, 3) or type(scale) is not float or not scale > 0:
+        return None
+    dim = kernel.dim
+    from_scale = 2 / ((4 if dim == 2 else 8) * pi * scale) - 1
+    collect = _FloatCollector()
+    collect(kernel.expression)
+    for factor in (*collect.found, from_scale):
+        if (abs(factor - from_scale) < 1e-13 * (1 + abs(from_scale))
+                and kernel == _kelvin_stress_component(
+                    kernel.tensor_axes, dim, factor, scale)):
+            return factor, scale
+    return None
+
+
+def swap_stress_axes(kernel, axes):
+    """*kernel*, a :func:`kelvin_stress` component, with the axes *axes* instead."""
+    constants = kelvin_stress_constants(kernel)
+    if constants is None:
+        raise ValueError(f"{kernel} is not a component of the Kelvin stress")
+    return _kelvin_stress_component(_axes(kernel.dim, axes), kernel.dim, *constants)
 
 
 def stokes_velocity(dim, i, j, *, mu=1.0):
@@ -125,10 +170,7 @@ def displacement_component_constants(kernel):
     second, and *None* for any other kernel.  Read off the scaling constant and
     confirmed by comparing *kernel* with the component built from them.
     """
-    if (type(kernel) is not _Component or kernel.dim not in (2, 3)
-            or len(kernel.tensor_axes) != 2
-            or not all(type(i) is int and 0 <= i < kernel.dim
-                       for i in kernel.tensor_axes)):
+    if not _is_component(kernel, 2):
         return None
     collect = _FloatCollector()
     collect(kernel.global_scaling_const)

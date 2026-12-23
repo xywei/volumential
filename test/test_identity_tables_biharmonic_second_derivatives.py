@@ -626,12 +626,14 @@ def test_a_table_beyond_the_capped_nodes_is_refused(tmp_path):
 
 
 def test_the_names_are_internal(tmp_path):
-    assert set(INTERNAL_IDENTITY_KERNELS) == {
-        (dim, _name(pair)) for dim in (2, 3) for pair in _pairs(dim)}
+    # the others are the third derivatives
+    names = {(dim, name) for dim, name in INTERNAL_IDENTITY_KERNELS
+             if len(name.partition("-D")[2]) == 2}
+    assert names == {(dim, _name(pair)) for dim in (2, 3) for pair in _pairs(dim)}
     offered = {*SUPPORTED_IDENTITY_KERNELS, *AUTOMATIC_IDENTITY_KERNELS}
     assert not offered & set(INTERNAL_IDENTITY_KERNELS)
     with _manager(tmp_path / "nft.sqlite") as mgr:
-        for dim, name in INTERNAL_IDENTITY_KERNELS:
+        for dim, name in names:
             assert name not in mgr.supported_kernels
             assert max_identity_order(dim, name) == 16
             pair = tuple("xyz".index(a) for a in name[-2:])

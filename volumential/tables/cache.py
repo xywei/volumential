@@ -87,10 +87,13 @@ _RECIPE_KERNELS = (
     "Biharmonic-SrcDx", "Biharmonic-SrcDy", "Biharmonic-SrcDz",
 )
 #: Bases of recipes, stored and served by name but not offered as kernels: the
-#: biharmonic's second target derivatives, the axes in increasing order.
+#: biharmonic's second and third target derivatives, the axes in increasing order.
 _INTERNAL_KERNELS = (
     "Biharmonic-Dxx", "Biharmonic-Dxy", "Biharmonic-Dxz",
     "Biharmonic-Dyy", "Biharmonic-Dyz", "Biharmonic-Dzz",
+    "Biharmonic-Dxxx", "Biharmonic-Dxxy", "Biharmonic-Dxxz", "Biharmonic-Dxyy",
+    "Biharmonic-Dxyz", "Biharmonic-Dxzz", "Biharmonic-Dyyy", "Biharmonic-Dyyz",
+    "Biharmonic-Dyzz", "Biharmonic-Dzzz",
 )
 _REGISTERED_KERNELS = _SUPPORTED_KERNELS + _INTERNAL_KERNELS
 _SLOT_WHERE = "dim=? AND kernel_type=? AND q_order=? AND source_box_level=?"
@@ -1529,7 +1532,7 @@ class NearFieldInteractionTableManager:
         :data:`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS`
         by the identity builder where it builds the request, assembles the
         kernels of :mod:`~volumential.tables.recipes` (source derivatives, the
-        Stokeslet, the Kelvin displacement and others) from identity-built
+        Stokeslet, the Kelvin displacement, their stresses and others) from identity-built
         tables, which it caches as well, assembles Helmholtz and Yukawa
         potentials from windowed channels
         (:mod:`~volumential.tables.windowed_rke`), one record for each
