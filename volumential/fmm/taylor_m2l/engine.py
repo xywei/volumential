@@ -8,8 +8,9 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from functools import lru_cache
 from typing import Any, Literal, cast
 
@@ -27,6 +28,13 @@ from volumential._runtime.device import (
     _resolve_queue,
     collect_events,
     to_host,
+)
+from volumential._runtime.native_c_backend import (
+    CPUBackend,
+    HostScratchPool,
+    NativeCUnavailableError,
+    native_c_available,
+    normalize_cpu_backend,
 )
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
@@ -222,6 +230,13 @@ class TaylorM2LConfig:
         Yukawa screening parameter :math:`\\kappa \\ge 0`.
     helmholtz_k:
         Helmholtz wavenumber :math:`k \\ge 0`.
+    backend : str
+        CPU execution backend: ``"opencl"`` (default) or ``"loopty-c"``
+        (compiled Native-C AVX-512 OpenMP kernels running directly on host
+        NumPy arrays with zero PyOpenCL / PoCL dispatch overhead).
+    use_native_c:
+        Convenience boolean selecting ``backend="loopty-c"`` when ``backend``
+        is left at its default.
     """
 
     tol: float = 1e-9
@@ -237,6 +252,15 @@ class TaylorM2LConfig:
     kernel_type: str = "laplace"
     kappa: float = 0.0
     helmholtz_k: float = 0.0
+    backend: CPUBackend = "opencl"
+    use_native_c: bool = False
+
+    @property
+    def effective_backend(self) -> CPUBackend:
+        """Resolved CPU execution backend (``'opencl'`` or ``'loopty-c'``)."""
+        if self.backend == "loopty-c" or self.use_native_c:
+            return "loopty-c"
+        return "opencl"
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -255,6 +279,35 @@ class TaylorM2LConfig:
                 f"unknown transform={self.transform!r}; expected 'auto', "
                 f"'cpu', or 'gpu'"
             )
+        if not isinstance(self.use_native_c, bool):
+            raise TypeError(
+                "use_native_c must be a bool, "
+                f"got {type(self.use_native_c).__name__}"
+            )
+        resolved = normalize_cpu_backend(
+            None
+            if (self.use_native_c and self.backend == "opencl")
+            else self.backend,
+            use_native_c=self.use_native_c,
+        )
+        object.__setattr__(self, "backend", resolved)
+        if resolved == "loopty-c" and not native_c_available():
+            raise NativeCUnavailableError(
+                "TaylorM2LConfig(backend='loopty-c') requires a working C99 "
+                "compiler; install gcc/clang or use backend='opencl'."
+            )
+
+
+class _HostTimingFuture:
+    """Zero-OpenCL wall-time future compatible with :class:`TimingRecorder`."""
+
+    def __init__(self, elapsed_s: float) -> None:
+        """Record elapsed host wall time in seconds."""
+        self._elapsed_s = float(elapsed_s)
+
+    def __call__(self) -> float:
+        """Return recorded wall time in seconds."""
+        return self._elapsed_s
 
 
 class _SplitComplexLevel:
@@ -437,13 +490,19 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
     ) -> None:
         """Bind *wrangler* and PDE-conforming *config*."""
         super().__init__(wrangler, config)
-        self._cached_src_w0_dev: cla.Array | None = None
+        self._cached_src_w0_dev: Any = None
         self._p2m_by_lev: dict[int, Any] = {}
         self._p2m_box_cache: dict[
             int, tuple[cla.Array, cla.Array, cla.Array | None]
         ] = {}
+        self._p2m_box_host_cache: dict[
+            int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
+        ] = {}
         self._l2p_box_cache: dict[
             int, tuple[cla.Array, cla.Array, cla.Array | None]
+        ] = {}
+        self._l2p_box_host_cache: dict[
+            int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
         ] = {}
 
     def clear_transient_state(self) -> None:
@@ -539,6 +598,16 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                 raise RuntimeError(
                     "analytic NumPy conforming Taylor probe failed for TaylorM2L"
                 )
+            if np.iscomplexobj(mat):
+                mat_re = np.real(mat)
+                mat_im = np.imag(mat)
+                if (
+                    float(np.max(np.abs(mat_re))) == 0.0
+                    and float(np.max(np.abs(mat_im))) > 0.0
+                ):
+                    mat = mat_im
+                else:
+                    mat = mat_re
             return np.ascontiguousarray(mat, dtype=np.float64)
 
         dim = int(tree.dimensions)
@@ -639,10 +708,83 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         level_start_source_box_nrs: Any,
         source_boxes: Any,
         src_weights: Any,
-    ) -> tuple[list[Any], SumpyTimingFuture]:
+    ) -> tuple[list[Any], Any]:
         """Form Cartesian Taylor multipoles from Chebyshev-encoded sources."""
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
+        if w._use_native_c:
+            from volumential.fmm.pde_conforming._native_c import (
+                run_parity_matvec_native_c,
+            )
+
+            t_s = time.perf_counter()
+            mpoles = w.multipole_expansion_zeros()
+            src_w0_h = np.ascontiguousarray(to_host(w.queue, src_weights[0]))
+            src_raw_h, src_act_h = self._encode_src_modes_native_c(
+                src_w0_h, is_weighted=True
+            )
+            self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = (
+                None
+            )
+            if self.config.reuse_encoded_src and getattr(
+                w, "_pde_driver_pass_active", False
+            ):
+                self._cached_src_raw = src_raw_h
+                self._cached_src_act = src_act_h
+                self._cached_src_w0_dev = src_w0_h
+            far_dt = np.dtype(w.work_dtype)
+            src_act_far = (
+                src_act_h
+                if np.dtype(src_act_h.dtype) == far_dt
+                else np.ascontiguousarray(src_act_h, dtype=far_dt)
+            )
+            lstarts = (
+                w.traversal._structural_host["level_start_source_box_nrs"]
+                if level_start_source_box_nrs
+                is w.traversal.level_start_source_box_nrs
+                else np.asarray(
+                    to_host(w.queue, level_start_source_box_nrs), dtype=np.int64
+                )
+            )
+            sboxes = (
+                w.traversal._structural_host["source_boxes"]
+                if source_boxes is w.traversal.source_boxes
+                else np.asarray(to_host(w.queue, source_boxes), dtype=np.int32)
+            )
+            for lev in range(w.nlevels):
+                s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+                if s0 == s1:
+                    continue
+                lev_start_ibox = int(w._level_start_box_nrs[lev])
+                if lev not in self._p2m_box_host_cache:
+                    lev_boxes = sboxes[s0:s1]
+                    act_ids = np.ascontiguousarray(
+                        self._box_to_active[lev_boxes], dtype=np.int32
+                    )
+                    dst_ids = np.ascontiguousarray(
+                        lev_boxes - lev_start_ibox, dtype=np.int32
+                    )
+                    _, vol_scale_init = self._p2m_by_lev[lev]
+                    box_sc_h = (
+                        np.full(int(dst_ids.size), vol_scale_init, dtype=far_dt)
+                        if vol_scale_init != 1.0
+                        else None
+                    )
+                    self._p2m_box_host_cache[lev] = (act_ids, dst_ids, box_sc_h)
+                act_ids_h, dst_ids_h, box_sc_h = self._p2m_box_host_cache[lev]
+                pmat, _ = self._p2m_by_lev[lev]
+                run_parity_matvec_native_c(
+                    src_act_far,
+                    pmat,
+                    mpoles[lev],
+                    src_idx=act_ids_h,
+                    dst_idx=dst_ids_h,
+                    box_scale=box_sc_h,
+                    accumulate=False,
+                    queue=w.queue,
+                )
+            return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
+
         queue = w.queue
         t0 = cl.enqueue_marker(queue)
         mpoles = w.multipole_expansion_zeros()
@@ -722,11 +864,65 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
 
     def eval_direct(
         self, mode_coefs: Any, *, defer_decode: bool = False
-    ) -> tuple[Any, SumpyTimingFuture]:
+    ) -> tuple[Any, Any]:
         """Evaluate near-field List 1 via Wave-9d :math:`B_3` orbit-resident
         engine."""
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
+        if w._use_native_c:
+            from volumential.fmm.pde_conforming._native_c import (
+                run_verify_canonical_weights_native_c,
+            )
+
+            t_s = time.perf_counter()
+            self._ensure_native_c_host_state()
+            can_reuse = (
+                self.config.reuse_encoded_src
+                and getattr(w, "_pde_driver_pass_active", False)
+                and self._cached_src_act is not None
+                and self._cached_src_raw is not None
+                and self._cached_src_w0_dev is not None
+            )
+            f_h = np.ascontiguousarray(to_host(w.queue, mode_coefs), dtype=w.dtype)
+            if (
+                can_reuse
+                and self.config.verify_reuse_encoded_src
+                and not getattr(w, "_pde_canonical_src_weights", False)
+            ):
+                diff_max, ref_max = run_verify_canonical_weights_native_c(
+                    np.asarray(self._cached_src_w0_dev),
+                    f_h,
+                    self._box_gidx_c_host,
+                    self._nc_inv_w_unit_f64_host,
+                    self._act_inv_vol_host,
+                )
+                is_narrow = np.dtype(f_h.dtype) == np.dtype(np.float32)
+                can_reuse = diff_max <= (
+                    (1e-5 if is_narrow else 1e-12) * max(ref_max, 1.0)
+                    + (1e-6 if is_narrow else 1e-13)
+                )
+            cached_raw, cached_act = self._cached_src_raw, self._cached_src_act
+            self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = (
+                None
+            )
+            if can_reuse:
+                assert cached_raw is not None and cached_act is not None
+                src_raw_h, src_act_h = cached_raw, cached_act
+            else:
+                src_raw_h, src_act_h = self._encode_src_modes_native_c(
+                    f_h, is_weighted=False
+                )
+            pot_h = np.zeros((int(w.tree.ntargets),), dtype=self.dtype)
+            u_h = self._eval_direct_target_native_c(
+                0, src_raw_h, src_act_h, pot_h, defer_decode=defer_decode
+            )
+            self._pending_h_accum = (
+                [u_h] if (defer_decode and u_h is not None) else None
+            )
+            return obj_array_1d([pot_h]), _HostTimingFuture(
+                time.perf_counter() - t_s
+            )
+
         queue = w.queue
         t0 = cl.enqueue_marker(queue)
 
@@ -811,12 +1007,114 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         local_exps: list[Any],
         *,
         out_pot: Any = None,
-    ) -> tuple[Any, SumpyTimingFuture]:
+    ) -> tuple[Any, Any]:
         """Fuse Cartesian Taylor local expansions into :math:`\\mathcal{H}_p` and
         decode once.
         """
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
+        if w._use_native_c:
+            from volumential.fmm.pde_conforming._native_c import (
+                run_parity_matvec_native_c,
+            )
+
+            t_s = time.perf_counter()
+            self._ensure_native_c_host_state()
+            plan = self.plan
+            lstarts = (
+                w.traversal._structural_host["level_start_target_box_nrs"]
+                if level_start_target_box_nrs
+                is w.traversal.level_start_target_box_nrs
+                else np.asarray(
+                    to_host(w.queue, level_start_target_box_nrs), dtype=np.int64
+                )
+            )
+            tboxes_host = (
+                w.traversal._structural_host["target_boxes"]
+                if target_boxes is w.traversal.target_boxes
+                else np.asarray(to_host(w.queue, target_boxes), dtype=np.int32)
+            )
+            pending_in = self._pending_h_accum
+            self._pending_h_accum = None
+            accumulate_pot = out_pot is not None
+            if accumulate_pot:
+                pot = out_pot
+                pot_h = (
+                    pot[0]
+                    if (isinstance(pot, np.ndarray) and pot.dtype == object)
+                    else pot
+                )
+            else:
+                pot_h = np.zeros((int(w.tree.ntargets),), dtype=self.dtype)
+                pot = obj_array_1d([pot_h])
+
+            st0 = self._target_states[0]
+            u_h = (
+                pending_in[0]
+                if pending_in is not None
+                else np.zeros((plan.n_tboxes, self.n_tgt_H), dtype=self.dtype)
+            )
+            extra_tail_by_lev_h: dict[int, Any] = {}
+            for lev in range(w.nlevels):
+                s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+                if s0 == s1:
+                    continue
+                loc_view = local_exps[lev]
+                lev_start_ibox = int(w._level_start_box_nrs[lev])
+                if lev not in self._l2p_box_host_cache:
+                    tboxes_lv = tboxes_host[s0:s1].astype(np.int32)
+                    tgt_pos = self._box_to_tgt_pos[tboxes_lv].astype(np.int32)
+                    valid = tgt_pos >= 0
+                    tboxes_lv, tgt_pos = tboxes_lv[valid], tgt_pos[valid]
+                    loc_ids = np.ascontiguousarray(
+                        tboxes_lv - lev_start_ibox, dtype=np.int32
+                    )
+                    tgt_gidx_lv = (
+                        None
+                        if self.is_homogeneous
+                        else np.ascontiguousarray(
+                            self._tgt_gidx_c_host[tgt_pos], dtype=np.int32
+                        )
+                    )
+                    self._l2p_box_host_cache[lev] = (
+                        np.ascontiguousarray(tgt_pos, dtype=np.int32),
+                        loc_ids,
+                        tgt_gidx_lv,
+                    )
+                tgt_pos_h, loc_ids_h, tgt_gidx_lv_h = self._l2p_box_host_cache[lev]
+                if int(tgt_pos_h.size) == 0:
+                    continue
+                loc_in = (
+                    loc_view
+                    if np.dtype(loc_view.dtype) == self.dtype
+                    else np.ascontiguousarray(loc_view, dtype=self.dtype)
+                )
+                info = st0.l2p_by_lev[lev]
+                run_parity_matvec_native_c(
+                    loc_in,
+                    info["D_pmat"],
+                    u_h,
+                    src_idx=loc_ids_h,
+                    dst_idx=tgt_pos_h,
+                    accumulate=True,
+                    queue=w.queue,
+                )
+                if info["tail_oct_pmat"] is not None:
+                    loc_lv_h = np.ascontiguousarray(loc_in[loc_ids_h])
+                    extra_tail_by_lev_h[lev] = (
+                        loc_lv_h,
+                        info["tail_oct_pmat"],
+                        tgt_pos_h,
+                        tgt_gidx_lv_h,
+                    )
+            self._decode_u_H_to_pot_native_c(
+                u_h,
+                pot_h,
+                accumulate=accumulate_pot,
+                extra_tail_by_lev=extra_tail_by_lev_h or None,
+            )
+            return pot, _HostTimingFuture(time.perf_counter() - t_s)
+
         queue = w.queue
         alloc = self._mem_pool
         plan = self.plan
@@ -953,10 +1251,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Initialize the Wave-11 Cartesian Taylor 6-cone FMM engine on *queue*."""
         self.queue = _resolve_queue(queue, tree_or_plan, None)
         self.config = TaylorM2LConfig() if config is None else config
+        self.backend: CPUBackend = self.config.effective_backend
+        self._use_native_c: bool = self.backend == "loopty-c"
         self.quad_order = int(quad_order)
         self.potential_kind = 1
         self.source_extra_kwargs: dict[str, Any] = {}
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(self.queue))
+        self._nc_scratch: HostScratchPool = HostScratchPool()
 
         # Build or reuse Wave-9c NativeFMMPlan first so spatial dim is known
         if isinstance(tree_or_plan, NativeFMMPlan):
@@ -1102,12 +1403,19 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self.n_modes: int = self._ref_basis.n_modes
 
         # Shared static device tables for B_d orthant Walsh-Hadamard M2M/L2L
-        wh_h = walsh_hadamard(self.dim).astype(self.work_dtype)
-        self._wh_signs_dev = cla.to_device(self.queue, np.ascontiguousarray(wh_h))
-        par_xor = np.bitwise_xor(
-            self._ref_basis.parities[:, None], self._ref_basis.parities[None, :]
-        ).astype(np.int32)
-        self._par_xor_dev = cla.to_device(self.queue, np.ascontiguousarray(par_xor))
+        wh_h = np.ascontiguousarray(walsh_hadamard(self.dim), dtype=self.work_dtype)
+        self._wh_signs_host: np.ndarray = wh_h
+        self._wh_signs_dev = cla.to_device(self.queue, wh_h)
+        par_xor = np.ascontiguousarray(
+            np.bitwise_xor(
+                self._ref_basis.parities[:, None], self._ref_basis.parities[None, :]
+            ),
+            dtype=np.int32,
+        )
+        self._par_xor_host: np.ndarray = par_xor
+        self._par_xor_dev = cla.to_device(self.queue, par_xor)
+        self._user_source_ids_host: np.ndarray | None = None
+        self._sorted_target_ids_host: np.ndarray | None = None
 
         # Caches
         self._mono_ops_cache: dict[tuple[Any, ...], MonomialLevelDeviceOps] = {}
@@ -1116,12 +1424,21 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._m2l_plans: dict[int, LevelM2LPlan] = {}
         self._hier_plans: dict[int, LevelHierarchyPlan] = {}
         self._leaf_gidx_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array]] = {}
+        self._leaf_gidx_host_cache: dict[
+            int, tuple[np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         self._p2m_mat_cache: dict[int, cla.Array] = {}
+        self._p2m_mat_host_cache: dict[int, np.ndarray] = {}
         self._l2p_mat_cache: dict[int, cla.Array] = {}
+        self._l2p_mat_host_cache: dict[int, np.ndarray] = {}
         self._list3_plan_cache: dict[int, List34LevelPlan] = {}
         self._list4_plan_cache: dict[
             tuple[int, int, int], List4DevicePlan | None
         ] = {}
+        self._nc_l3_inputs_cache: tuple[list[np.ndarray], list[Any]] | None = None
+        self._nc_l3_inputs_built: bool = False
+        self._nc_l4_inputs_cache: tuple[np.ndarray, np.ndarray] | None = None
+        self._nc_l4_inputs_built: bool = False
         self._pde_accumulate_pot: Any = None
         self._driver_skip_empty_stage_alloc = False
         self._last_stage_zero = False
@@ -1185,6 +1502,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     transform=self.config.transform,
                     traversal_mode=cast(Any, self.config.traversal_mode),
                     orbit_resident_tables="auto",
+                    backend=self.backend,
                 )
             elif isinstance(pde_arg, dict):
                 merged = dict(pde_arg)
@@ -1192,7 +1510,17 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 merged.setdefault("precision_tol", self.config.tol)
                 merged.setdefault("transform", self.config.transform)
                 merged.setdefault("traversal_mode", self.config.traversal_mode)
+                merged.setdefault("backend", self.backend)
                 pde_cfg = PDEConformingConfig(**merged)
+            elif isinstance(pde_arg, PDEConformingConfig):
+                pde_cfg = (
+                    dataclass_replace(pde_arg, backend="loopty-c")
+                    if (
+                        self._use_native_c
+                        and pde_arg.effective_backend != "loopty-c"
+                    )
+                    else pde_arg
+                )
             else:
                 pde_cfg = pde_arg
 
@@ -1238,6 +1566,34 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     def multipole_expansion_zeros(self) -> _LevelExpansionList:
         """Allocate per-level zeroed Cartesian Taylor multipole arrays."""
         out = _LevelExpansionList()
+        if self._use_native_c:
+            for lev in range(self.nlevels):
+                n_lev = int(
+                    self._level_start_box_nrs[lev + 1]
+                    - self._level_start_box_nrs[lev]
+                )
+                if self.is_complex:
+                    out.append(
+                        _SplitComplexLevel(
+                            cast(
+                                Any,
+                                np.zeros(
+                                    (n_lev, self.n_modes), dtype=self.work_dtype
+                                ),
+                            ),
+                            cast(
+                                Any,
+                                np.zeros(
+                                    (n_lev, self.n_modes), dtype=self.work_dtype
+                                ),
+                            ),
+                        )
+                    )
+                else:
+                    out.append(
+                        np.zeros((n_lev, self.n_modes), dtype=self.work_dtype)
+                    )
+            return out
         for lev in range(self.nlevels):
             n_lev = int(
                 self._level_start_box_nrs[lev + 1] - self._level_start_box_nrs[lev]
@@ -1276,6 +1632,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def output_zeros(self) -> Any:
         """Allocate zeroed potential output array in tree target order."""
+        if self._use_native_c:
+            return obj_array_1d(
+                [np.zeros((int(self.tree.ntargets),), dtype=self.dtype)]
+            )
         return obj_array_1d(
             [
                 cla.zeros(
@@ -1289,6 +1649,15 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def reorder_sources(self, source_array: FMMArray) -> FMMArray:
         """Reorder *source_array* from user order to tree source order."""
+        if self._use_native_c:
+            if self._user_source_ids_host is None:
+                self._user_source_ids_host = np.ascontiguousarray(
+                    to_host(self.queue, self.tree.user_source_ids)
+                )
+            arr_h = np.ascontiguousarray(
+                to_host(self.queue, source_array), dtype=self.dtype
+            )
+            return np.ascontiguousarray(arr_h[self._user_source_ids_host])
         dev = (
             source_array.with_queue(self.queue)
             if isinstance(source_array, cla.Array)
@@ -1300,6 +1669,23 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
         """Reorder *potentials* from tree target order to user target order."""
+        if self._use_native_c:
+            if self._sorted_target_ids_host is None:
+                self._sorted_target_ids_host = np.ascontiguousarray(
+                    to_host(self.queue, self.tree.sorted_target_ids)
+                )
+            if isinstance(potentials, np.ndarray) and potentials.dtype == object:
+                return obj_array_1d(
+                    [
+                        np.ascontiguousarray(
+                            to_host(self.queue, p)[self._sorted_target_ids_host]
+                        )
+                        for p in potentials
+                    ]
+                )
+            return np.ascontiguousarray(
+                to_host(self.queue, potentials)[self._sorted_target_ids_host]
+            )
         sids = self.tree.sorted_target_ids.with_queue(self.queue)
         if isinstance(potentials, np.ndarray) and potentials.dtype == object:
             return obj_array_1d([p.with_queue(self.queue)[sids] for p in potentials])
@@ -1308,6 +1694,16 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
         """Cast reordered potentials to ``self.dtype``."""
+        if self._use_native_c:
+            if isinstance(potentials, np.ndarray) and potentials.dtype == object:
+                res_h = [
+                    np.ascontiguousarray(to_host(self.queue, p), dtype=self.dtype)
+                    for p in potentials
+                ]
+                return obj_array_1d(res_h) if len(res_h) > 1 else res_h[0]
+            return np.ascontiguousarray(
+                to_host(self.queue, potentials), dtype=self.dtype
+            )
         if isinstance(potentials, np.ndarray) and potentials.dtype == object:
             res = []
             for p in potentials:
@@ -1329,8 +1725,22 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         src_func: FMMArray,
         queue: Any,
     ) -> tuple[Any, FMMArray, FMMArray, Any]:
-        """Ensure source arrays reside on ``self.queue``."""
+        """Ensure source arrays reside on ``self.queue`` (or host for Native-C)."""
         q = self.queue
+        if self._use_native_c:
+            sw_h = obj_array_1d(
+                [
+                    np.ascontiguousarray(to_host(q, s), dtype=self.dtype)
+                    for s in src_weights
+                ]
+            )
+            sf_h = obj_array_1d(
+                [
+                    np.ascontiguousarray(to_host(q, s), dtype=self.dtype)
+                    for s in src_func
+                ]
+            )
+            return traversal, sw_h, sf_h, q
         sw_dev = obj_array_1d(
             [
                 s.with_queue(q)
@@ -1403,12 +1813,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
             lev_start = int(self._level_start_box_nrs[lev])
             dst_ids = (lev_boxes_host - lev_start).astype(np.int32)
+            gidx_c = np.ascontiguousarray(gidx)
+            dst_c = np.ascontiguousarray(dst_ids)
+            boxes_c = np.ascontiguousarray(lev_boxes_host, dtype=np.int32)
+            self._leaf_gidx_host_cache[lev] = (gidx_c, dst_c, boxes_c)
             self._leaf_gidx_cache[lev] = (
-                cla.to_device(self.queue, np.ascontiguousarray(gidx)),
-                cla.to_device(self.queue, np.ascontiguousarray(dst_ids)),
-                cla.to_device(
-                    self.queue, np.ascontiguousarray(lev_boxes_host, dtype=np.int32)
-                ),
+                cla.to_device(self.queue, gidx_c),
+                cla.to_device(self.queue, dst_c),
+                cla.to_device(self.queue, boxes_c),
             )
 
         if lev not in self._p2m_mat_cache:
@@ -1422,15 +1834,32 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             b_mat = eval_taylor_basis(
                 bas_lv, *(grid[ax] for ax in range(d))
             )  # (n_q, n_modes)
-            self._p2m_mat_cache[lev] = cla.to_device(
-                self.queue, np.ascontiguousarray(b_mat, dtype=self.work_dtype)
-            )
-            self._l2p_mat_cache[lev] = cla.to_device(
-                self.queue, np.ascontiguousarray(b_mat.T, dtype=self.work_dtype)
-            )
+            p2m_h = np.ascontiguousarray(b_mat, dtype=self.work_dtype)
+            l2p_h = np.ascontiguousarray(b_mat.T, dtype=self.work_dtype)
+            self._p2m_mat_host_cache[lev] = p2m_h
+            self._l2p_mat_host_cache[lev] = l2p_h
+            self._p2m_mat_cache[lev] = cla.to_device(self.queue, p2m_h)
+            self._l2p_mat_cache[lev] = cla.to_device(self.queue, l2p_h)
 
         gidx_dev, dst_dev, _ = self._leaf_gidx_cache[lev]
         return gidx_dev, dst_dev, self._p2m_mat_cache[lev], self._l2p_mat_cache[lev]
+
+    def _get_leaf_box_gather_and_mats_host(
+        self, lev: int, lev_boxes_host: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return cached host ``(box_gidx, dst_ids, p2m_mat, l2p_mat)`` for *lev*."""
+        if (
+            lev not in self._leaf_gidx_host_cache
+            or lev not in self._p2m_mat_host_cache
+        ):
+            self._get_leaf_box_gather_and_mats(lev, lev_boxes_host)
+        gidx_h, dst_h, _ = self._leaf_gidx_host_cache[lev]
+        return (
+            gidx_h,
+            dst_h,
+            self._p2m_mat_host_cache[lev],
+            self._l2p_mat_host_cache[lev],
+        )
 
     def _get_hierarchy_plan(self, parent_level: int) -> LevelHierarchyPlan | None:
         """Build or retrieve cached :math:`2^d` orthant-butterfly M2M/L2L plan."""
@@ -1611,6 +2040,18 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         )
         return re_d, im_d
 
+    def _split_real_imag_host(
+        self, arr: Any
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Return host ``(re, im)`` arrays cast to ``self.work_dtype``."""
+        h = np.asarray(to_host(self.queue, arr))
+        if not self.is_complex:
+            return np.ascontiguousarray(h, dtype=self.work_dtype), None
+        return (
+            np.ascontiguousarray(np.real(h), dtype=self.work_dtype),
+            np.ascontiguousarray(np.imag(h), dtype=self.work_dtype),
+        )
+
     def form_multipoles(
         self,
         level_start_source_box_nrs: BoxIndexArray,
@@ -1630,6 +2071,46 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return self._pde_conforming_engine.form_multipoles(
                 level_start_source_box_nrs, source_boxes, src_weights
             )
+
+        if self._use_native_c:
+            from volumential.fmm.taylor_m2l._native_c import run_taylor_p2m_native_c
+
+            t_s = time.perf_counter()
+            mpoles = self.multipole_expansion_zeros()
+            lstarts = (
+                self.traversal._structural_host["level_start_source_box_nrs"]
+                if level_start_source_box_nrs
+                is self.traversal.level_start_source_box_nrs
+                else np.asarray(
+                    to_host(self.queue, level_start_source_box_nrs), dtype=np.int64
+                )
+            )
+            sboxes = (
+                self.traversal._structural_host["source_boxes"]
+                if source_boxes is self.traversal.source_boxes
+                else np.asarray(to_host(self.queue, source_boxes), dtype=np.int32)
+            )
+            sw_re, sw_im = self._split_real_imag_host(src_weights[0])
+            for lev in range(self.nlevels):
+                s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+                if s0 == s1:
+                    continue
+                lev_boxes = sboxes[s0:s1]
+                gidx_h, dst_h, p2m_h, _ = self._get_leaf_box_gather_and_mats_host(
+                    lev, lev_boxes
+                )
+                if self.is_complex:
+                    assert sw_im is not None
+                    mp_ch: _SplitComplexLevel = mpoles[lev]
+                    run_taylor_p2m_native_c(
+                        sw_re, gidx_h, p2m_h, dst_h, cast(np.ndarray, mp_ch.re)
+                    )
+                    run_taylor_p2m_native_c(
+                        sw_im, gidx_h, p2m_h, dst_h, cast(np.ndarray, mp_ch.im)
+                    )
+                else:
+                    run_taylor_p2m_native_c(sw_re, gidx_h, p2m_h, dst_h, mpoles[lev])
+            return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
         t0 = cl.enqueue_marker(self.queue)
         mpoles = self.multipole_expansion_zeros()
@@ -1779,6 +2260,45 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         butterfly.
         """
         _ = (level_start_source_parent_box_nrs, source_parent_boxes)
+        if self._use_native_c:
+            from volumential.fmm.taylor_m2l._native_c import run_taylor_m2m_native_c
+
+            t_s = time.perf_counter()
+            for parent_lev in range(self.nlevels - 2, 1, -1):
+                hplan = self._get_hierarchy_plan(parent_lev)
+                if hplan is None:
+                    continue
+                if self.is_complex:
+                    run_taylor_m2m_native_c(
+                        self.queue,
+                        hplan,
+                        self._wh_signs_host,
+                        self._par_xor_host,
+                        cast(np.ndarray, mpoles[hplan.child_level].re),
+                        cast(np.ndarray, mpoles[parent_lev].re),
+                        self._nc_scratch,
+                    )
+                    run_taylor_m2m_native_c(
+                        self.queue,
+                        hplan,
+                        self._wh_signs_host,
+                        self._par_xor_host,
+                        cast(np.ndarray, mpoles[hplan.child_level].im),
+                        cast(np.ndarray, mpoles[parent_lev].im),
+                        self._nc_scratch,
+                    )
+                else:
+                    run_taylor_m2m_native_c(
+                        self.queue,
+                        hplan,
+                        self._wh_signs_host,
+                        self._par_xor_host,
+                        mpoles[hplan.child_level],
+                        mpoles[parent_lev],
+                        self._nc_scratch,
+                    )
+            return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
+
         t0 = cl.enqueue_marker(self.queue)
         evt = t0
         for parent_lev in range(self.nlevels - 2, 1, -1):
@@ -1832,8 +2352,16 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         table_starting_level = int(
             np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
         )
+        t_host_start = time.perf_counter() if self._use_native_c else 0.0
         pot_arr = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
         t0 = cl.enqueue_marker(self.queue)
+        src_func_dev = (
+            src_func.with_queue(self.queue)
+            if isinstance(src_func, cla.Array)
+            else cla.to_device(
+                self.queue, np.ascontiguousarray(src_func, dtype=self.dtype)
+            )
+        )
         pot_arr, evt = apply_list1_tables(
             self,
             queue=self.queue,
@@ -1847,8 +2375,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             target_boxes=target_boxes,
             neighbor_source_boxes_starts=neighbor_sources_starts,
             neighbor_source_boxes_lists=neighbor_sources_lists,
-            mode_coefs=src_func,
+            mode_coefs=src_func_dev,
         )
+        if self._use_native_c:
+            evt.wait()
+            pot_host = pot_arr.get(queue=self.queue)
+            return obj_array_1d([pot_host]), _HostTimingFuture(
+                time.perf_counter() - t_host_start
+            )
         return obj_array_1d([pot_arr]), SumpyTimingFuture(
             self.queue,
             [],
@@ -2870,6 +3404,55 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """List 2 M2L: 6-cone ``monomial_exp`` or ``svd`` across all active
         levels."""
         _ = (target_or_target_parent_boxes, starts, lists)
+        if self._use_native_c:
+            from volumential.fmm.taylor_m2l._native_c import (
+                run_taylor_level_monomial_exp_m2l_native_c,
+                run_taylor_level_svd_m2l_native_c,
+            )
+
+            t_s = time.perf_counter()
+            local_exps = self.local_expansion_zeros()
+            lstarts = (
+                self.traversal._structural_host[
+                    "level_start_target_or_target_parent_box_nrs"
+                ]
+                if level_start_target_or_target_parent_box_nrs
+                is self.traversal.level_start_target_or_target_parent_box_nrs
+                else np.asarray(
+                    to_host(self.queue, level_start_target_or_target_parent_box_nrs),
+                    dtype=np.int64,
+                )
+            )
+            for lev in range(2, self.nlevels):
+                if int(lstarts[lev + 1]) <= int(lstarts[lev]):
+                    continue
+                plan_lv = self._get_m2l_level_plan(lev)
+                if not plan_lv.has_work:
+                    continue
+                if self.m2l_mode == "monomial_exp":
+                    run_taylor_level_monomial_exp_m2l_native_c(
+                        self.queue,
+                        plan_lv,
+                        mpole_exps[lev],
+                        local_exps[lev],
+                        dim=self.dim,
+                        n_modes=self.n_modes,
+                        use_fp16_e2e=self._use_fp16_e2e,
+                        scratch_pool=self._nc_scratch,
+                    )
+                else:
+                    run_taylor_level_svd_m2l_native_c(
+                        self.queue,
+                        plan_lv,
+                        mpole_exps[lev],
+                        local_exps[lev],
+                        dim=self.dim,
+                        n_modes=self.n_modes,
+                        is_complex=self.is_complex,
+                        scratch_pool=self._nc_scratch,
+                    )
+            return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
+
         t0 = cl.enqueue_marker(self.queue)
         local_exps = self.local_expansion_zeros()
         lstarts = np.asarray(
@@ -2946,9 +3529,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             fact_prod = fact_prod * facts[ci[:, ax]]
         mult = (basis.rho**degs) * fact_prod * basis.b_norms
         idx_axes = tuple(ci[:, ax] for ax in range(d))
-        return np.ascontiguousarray(
-            f_arr[(*idx_axes, slice(None))] * mult[:, None]
-        )
+        return np.ascontiguousarray(f_arr[(*idx_axes, slice(None))] * mult[:, None])
 
     def _build_canonical_box_gidx(
         self, box_ids_host: np.ndarray, *, is_source: bool
@@ -3129,6 +3710,72 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     ) -> StageResult:
         """List 3 M2P: evaluate coarse multipoles at fine target leaves on
         device."""
+        if self._use_native_c:
+            from volumential.fmm.taylor_m2l._native_c import (
+                run_taylor_list3_level_native_c,
+            )
+
+            t_s = time.perf_counter()
+            pot_re = np.zeros((int(self.tree.ntargets),), dtype=self.work_dtype)
+            pot_im = (
+                np.zeros((int(self.tree.ntargets),), dtype=self.work_dtype)
+                if self.is_complex
+                else None
+            )
+            n_q = self.quad_order**self.dim
+            any_work = False
+            sep_list = (
+                from_sep_smaller_by_crit[0]
+                if isinstance(from_sep_smaller_by_crit, (list, tuple))
+                and from_sep_smaller_by_crit
+                and isinstance(from_sep_smaller_by_crit[0], (list, tuple))
+                else from_sep_smaller_by_crit
+            )
+            for src_lev in range(len(sep_list)):
+                info_lv = sep_list[src_lev]
+                if info_lv is None or int(getattr(info_lv, "count", 0)) == 0:
+                    continue
+                plan_l3 = self._list3_plan_cache.get(src_lev)
+                if plan_l3 is None:
+                    tboxes_lv = np.asarray(
+                        to_host(self.queue, target_boxes_by_source_level[src_lev]),
+                        dtype=np.int32,
+                    )
+                    plan_l3 = self._build_list3_level_plan(
+                        src_lev, tboxes_lv, info_lv
+                    )
+                if plan_l3 is None:
+                    continue
+                any_work = True
+                run_taylor_list3_level_native_c(
+                    self.queue,
+                    plan_l3,
+                    mpole_exps[src_lev],
+                    pot_re,
+                    pot_im,
+                    n_q=n_q,
+                    is_complex=self.is_complex,
+                    scratch_pool=self._nc_scratch,
+                )
+            self._last_stage_zero = not any_work
+            if not any_work:
+                return self.output_zeros(), None
+            if self.is_complex:
+                assert pot_im is not None
+                out_h = np.ascontiguousarray(
+                    pot_re.astype(np.float64) + 1j * pot_im.astype(np.float64),
+                    dtype=self.dtype,
+                )
+            else:
+                out_h = (
+                    pot_re
+                    if np.dtype(pot_re.dtype) == self.dtype
+                    else np.ascontiguousarray(pot_re, dtype=self.dtype)
+                )
+            return obj_array_1d([out_h]), _HostTimingFuture(
+                time.perf_counter() - t_s
+            )
+
         t0 = cl.enqueue_marker(self.queue)
         pot_re = cla.zeros(
             self.queue,
@@ -3569,6 +4216,47 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         src_weights: FMMArray,
     ) -> StageResult:
         """List 4 P2L: form coarse local expansions via cached device-CSR plan."""
+        if self._use_native_c:
+            from volumential.fmm.taylor_m2l._native_c import (
+                run_taylor_list4_native_c,
+            )
+
+            t_s = time.perf_counter()
+            local_exps = self.local_expansion_zeros()
+            n_lists = int(lists.size)
+            if n_lists == 0:
+                self._last_stage_zero = True
+                return local_exps, None
+            cache_key = (
+                n_lists,
+                int(starts.size),
+                int(target_or_target_parent_boxes.size),
+            )
+            if cache_key not in self._list4_plan_cache:
+                self._list4_plan_cache[cache_key] = self._build_list4_device_plan(
+                    level_start_target_or_target_parent_box_nrs,
+                    target_or_target_parent_boxes,
+                    starts,
+                    lists,
+                )
+            plan_l4 = self._list4_plan_cache[cache_key]
+            if plan_l4 is None:
+                self._last_stage_zero = True
+                return local_exps, None
+            sw_re, sw_im = self._split_real_imag_host(src_weights[0])
+            run_taylor_list4_native_c(
+                self.queue,
+                plan_l4,
+                sw_re,
+                sw_im,
+                local_exps,
+                n_q=self.quad_order**self.dim,
+                is_complex=self.is_complex,
+                scratch_pool=self._nc_scratch,
+            )
+            self._last_stage_zero = False
+            return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
+
         t0 = cl.enqueue_marker(self.queue)
         local_exps = self.local_expansion_zeros()
         n_lists = int(lists.size)
@@ -3669,8 +4357,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 local_exps[lev].add_event(evt)
             else:
                 assert (
-                    x_src_im is not None
-                    and plan_lv.case_mats_t_im_dev is not None
+                    x_src_im is not None and plan_lv.case_mats_t_im_dev is not None
                 )
                 lo_c: _SplitComplexLevel = local_exps[lev]
                 tmp_re = cla.zeros(
@@ -3840,6 +4527,42 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             level_start_target_or_target_parent_box_nrs,
             target_or_target_parent_boxes,
         )
+        if self._use_native_c:
+            from volumential.fmm.taylor_m2l._native_c import run_taylor_l2l_native_c
+
+            t_s = time.perf_counter()
+            for parent_lev in range(2, self.nlevels - 1):
+                hplan = self._get_hierarchy_plan(parent_lev)
+                if hplan is None:
+                    continue
+                if self.is_complex:
+                    run_taylor_l2l_native_c(
+                        self.queue,
+                        hplan,
+                        self._wh_signs_host,
+                        cast(np.ndarray, local_exps[parent_lev].re),
+                        cast(np.ndarray, local_exps[hplan.child_level].re),
+                        self._nc_scratch,
+                    )
+                    run_taylor_l2l_native_c(
+                        self.queue,
+                        hplan,
+                        self._wh_signs_host,
+                        cast(np.ndarray, local_exps[parent_lev].im),
+                        cast(np.ndarray, local_exps[hplan.child_level].im),
+                        self._nc_scratch,
+                    )
+                else:
+                    run_taylor_l2l_native_c(
+                        self.queue,
+                        hplan,
+                        self._wh_signs_host,
+                        local_exps[parent_lev],
+                        local_exps[hplan.child_level],
+                        self._nc_scratch,
+                    )
+            return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
+
         t0 = cl.enqueue_marker(self.queue)
         evt = t0
         for parent_lev in range(2, self.nlevels - 1):
@@ -3892,6 +4615,79 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 target_boxes,
                 local_exps,
                 out_pot=self._pde_accumulate_pot,
+            )
+
+        if self._use_native_c:
+            from volumential.fmm.taylor_m2l._native_c import run_taylor_l2p_native_c
+
+            t_s = time.perf_counter()
+            dt = self.work_dtype
+            pot_re = np.zeros((int(self.tree.ntargets),), dtype=dt)
+            pot_im = (
+                np.zeros((int(self.tree.ntargets),), dtype=dt)
+                if self.is_complex
+                else None
+            )
+            lstarts = (
+                self.traversal._structural_host["level_start_target_box_nrs"]
+                if level_start_target_box_nrs
+                is self.traversal.level_start_target_box_nrs
+                else np.asarray(
+                    to_host(self.queue, level_start_target_box_nrs), dtype=np.int64
+                )
+            )
+            tboxes = (
+                self.traversal._structural_host["target_boxes"]
+                if target_boxes is self.traversal.target_boxes
+                else np.asarray(to_host(self.queue, target_boxes), dtype=np.int32)
+            )
+            for lev in range(self.nlevels):
+                s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+                if s0 == s1:
+                    continue
+                lev_boxes = tboxes[s0:s1]
+                gidx_h, dst_h, _, l2p_h = self._get_leaf_box_gather_and_mats_host(
+                    lev, lev_boxes
+                )
+                if self.is_complex:
+                    assert pot_im is not None
+                    lo_ch: _SplitComplexLevel = local_exps[lev]
+                    run_taylor_l2p_native_c(
+                        cast(np.ndarray, lo_ch.re),
+                        dst_h,
+                        l2p_h,
+                        gidx_h,
+                        pot_re,
+                        accumulate=False,
+                    )
+                    run_taylor_l2p_native_c(
+                        cast(np.ndarray, lo_ch.im),
+                        dst_h,
+                        l2p_h,
+                        gidx_h,
+                        pot_im,
+                        accumulate=False,
+                    )
+                else:
+                    run_taylor_l2p_native_c(
+                        local_exps[lev],
+                        dst_h,
+                        l2p_h,
+                        gidx_h,
+                        pot_re,
+                        accumulate=False,
+                    )
+            if self.is_complex:
+                assert pot_im is not None
+                out_h = np.ascontiguousarray(
+                    pot_re.astype(np.float64) + 1j * pot_im.astype(np.float64),
+                    dtype=self.dtype,
+                )
+                return obj_array_1d([out_h]), _HostTimingFuture(
+                    time.perf_counter() - t_s
+                )
+            return obj_array_1d([pot_re]), _HostTimingFuture(
+                time.perf_counter() - t_s
             )
 
         t0 = cl.enqueue_marker(self.queue)
@@ -4126,9 +4922,41 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
             recorder.add("multipole_to_local", fut)
 
-            mpole_res, fut, _ = _execute_native_list3(
-                self.native_plan, self, mpole_exps, actx=None, boxtree_style=False
-            )
+            if self._use_native_c:
+                if not self._nc_l3_inputs_built:
+                    from volumential.fmm.native_driver import (
+                        _build_list3_by_level_host,
+                    )
+
+                    l3_t, l3_s = self.native_plan.traversal_plan.query_list3_pairs(
+                        queue=None
+                    )
+                    if l3_t.size > 0:
+                        self._nc_l3_inputs_cache = _build_list3_by_level_host(
+                            l3_t,
+                            l3_s,
+                            adapter._structural_host["target_boxes"],
+                            self.geometry.box_levels,
+                            self.geometry.n_boxes,
+                            adapter.nlevels,
+                        )
+                    else:
+                        self._nc_l3_inputs_cache = None
+                    self._nc_l3_inputs_built = True
+                if self._nc_l3_inputs_cache is not None:
+                    tb_h, inf_h = self._nc_l3_inputs_cache
+                    mpole_res, fut = self.eval_multipoles(tb_h, inf_h, mpole_exps)
+                else:
+                    mpole_res, fut = None, None
+                    self._last_stage_zero = True
+            else:
+                mpole_res, fut, _ = _execute_native_list3(
+                    self.native_plan,
+                    self,
+                    mpole_exps,
+                    actx=None,
+                    boxtree_style=False,
+                )
             del mpole_exps
             if fut is not None:
                 recorder.add("eval_multipoles", fut)
@@ -4136,9 +4964,38 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
             del mpole_res
 
-            local_res, fut, _ = _execute_native_list4(
-                self.native_plan, self, sw, actx=None, boxtree_style=False
-            )
+            if self._use_native_c:
+                if not self._nc_l4_inputs_built:
+                    from volumential._runtime.traversal import _pairs_to_csr
+
+                    l4_t, l4_s = self.native_plan.traversal_plan.query_list4_pairs(
+                        queue=None
+                    )
+                    if l4_t.size > 0:
+                        totp_h = adapter._structural_host[
+                            "target_or_target_parent_boxes"
+                        ]
+                        _, st_h, ls_h = _pairs_to_csr(totp_h, l4_t, l4_s)
+                        self._nc_l4_inputs_cache = (st_h, ls_h)
+                    else:
+                        self._nc_l4_inputs_cache = None
+                    self._nc_l4_inputs_built = True
+                if self._nc_l4_inputs_cache is not None:
+                    st_h, ls_h = self._nc_l4_inputs_cache
+                    local_res, fut = self.form_locals(
+                        adapter.level_start_target_or_target_parent_box_nrs,
+                        adapter.target_or_target_parent_boxes,
+                        st_h,
+                        ls_h,
+                        sw,
+                    )
+                else:
+                    local_res, fut = None, None
+                    self._last_stage_zero = True
+            else:
+                local_res, fut, _ = _execute_native_list4(
+                    self.native_plan, self, sw, actx=None, boxtree_style=False
+                )
             if fut is not None:
                 recorder.add("form_locals", fut)
             if not _consume_stage_zero(self) and local_res is not None:
@@ -4207,6 +5064,8 @@ def make_taylor_m2l_solver(
     dtype: Any = np.float64,
     kernel_extra_kwargs: dict | None = None,
     list1_extra_kwargs: dict | None = None,
+    backend: str = "opencl",
+    use_native_c: bool = False,
 ) -> TaylorM2LFarFieldEngine:
     """Factory creating a ready-to-solve :class:`TaylorM2LFarFieldEngine`."""
     cfg = TaylorM2LConfig(
@@ -4223,6 +5082,8 @@ def make_taylor_m2l_solver(
         kernel_type=kernel_type,
         kappa=kappa,
         helmholtz_k=helmholtz_k,
+        backend=cast(CPUBackend, backend),
+        use_native_c=use_native_c,
     )
     return TaylorM2LFarFieldEngine(
         queue,
