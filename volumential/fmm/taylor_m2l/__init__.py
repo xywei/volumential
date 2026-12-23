@@ -18,6 +18,12 @@ verified ``Real``-polymorphic :mod:`loopty` kernels:
 
 from __future__ import annotations
 
+from volumential.fmm.taylor_m2l._helmholtz_exp import (
+    HELMHOLTZ_MONOMIAL_EXP_MAX_KB,
+    HelmholtzPropQuadratureRule,
+    build_helmholtz_prop_quadrature,
+    helmholtz_supports_monomial_exp,
+)
 from volumential.fmm.taylor_m2l.basis import (
     DEFAULT_RHO,
     ParsedTaylorKernel,
@@ -131,10 +137,12 @@ __all__ = [
     "CONE_NAMES",
     "CONE_SIGN",
     "DEFAULT_RHO",
+    "HELMHOLTZ_MONOMIAL_EXP_MAX_KB",
     "DyadicTraversalAdapter1D",
     "DyadicTraversalPlan1D",
     "DyadicTree1D",
     "DyadicTreeGeometry1D",
+    "HelmholtzPropQuadratureRule",
     "MonomialExpOperators",
     "ParsedTaylorKernel",
     "SVDConePairOps",
@@ -146,6 +154,7 @@ __all__ = [
     "TaylorM2LPDEConformingEngine",
     "TaylorQuadratureRule",
     "build_1d_dyadic_plan",
+    "build_helmholtz_prop_quadrature",
     "build_monomial_exp_operators",
     "build_svd_operators",
     "build_taylor_axis_swaps",
@@ -161,6 +170,7 @@ __all__ = [
     "eval_kernel_direct",
     "eval_kernel_taylor_derivatives",
     "eval_taylor_basis",
+    "helmholtz_supports_monomial_exp",
     "make_taylor_m2l_solver",
     "offset_to_local_frame",
     "pack_sparse_block_matrix",

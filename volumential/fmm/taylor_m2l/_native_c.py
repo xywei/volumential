@@ -1111,7 +1111,12 @@ def all_taylor_native_c_schedules(
     dtype: Any = np.float64,
 ) -> tuple[Schedule, ...]:
     """Return every Native-C ``Schedule`` used by :mod:`taylor_m2l` for ISL gates."""
+    from volumential.fmm.taylor_m2l._helmholtz_exp import (
+        all_helmholtz_prop_native_c_schedules,
+    )
+
     dt = np.dtype(dtype)
+    prop_scheds = tuple(s for _, s in all_helmholtz_prop_native_c_schedules(dt))
     return (
         _build_p2m_sched(dt),
         _build_octant_wh_fwd_sched(dt),
@@ -1155,6 +1160,7 @@ def all_taylor_native_c_schedules(
         _build_list34_sched(dt, True),
         _build_gather_weights_sched(dt),
         _build_scatter_pot_sched(dt),
+        *prop_scheds,
     )
 
 
@@ -1354,10 +1360,15 @@ def _scatter_pot_knl(dt_str: str) -> NativeCKernel:
 
 def clear_taylor_native_c_cache() -> None:
     """Clear all cached compiled Native-C schedules in :mod:`taylor_m2l`."""
+    from volumential.fmm.taylor_m2l._helmholtz_exp import (
+        clear_helmholtz_prop_caches,
+    )
+
     for obj in globals().values():
         cc = getattr(obj, "cache_clear", None)
         if callable(cc):
             cc()
+    clear_helmholtz_prop_caches()
 
 
 # ---------------------------------------------------------------------------

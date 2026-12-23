@@ -198,8 +198,9 @@ class TaylorM2LConfig:
         :func:`~volumential.fmm.taylor_m2l.operators.select_taylor_m2l_order`.
     m2l_mode:
         6-cone M2L compression mode: ``"auto"`` (uses ``"monomial_exp"`` for
-        Laplace, Yukawa, and Biharmonic, and ``"svd"`` for Helmholtz,
-        Stokeslet, Elasticity, and arbitrary symbolic kernels),
+        Laplace, Yukawa, Biharmonic, and low-to-moderate-frequency 2D/3D
+        Helmholtz :math:`k b \\le 6`, and ``"svd"`` for high-frequency
+        Helmholtz, Stokeslet, Elasticity, and arbitrary symbolic kernels),
         ``"monomial_exp"``, or ``"svd"``.
     precision:
         Precision tier: ``"auto"``, ``"fp64"``, ``"fp32"``, or
@@ -1380,27 +1381,48 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._lifting_spec = resolve_lifting_spec(self.parsed_kernel)
 
         # Resolve M2L mode
+        ref_lev = min(2, max(0, self.nlevels - 1))
+        max_param_b = self.parsed_kernel.param_at_extent(
+            self._root_extent * (0.5**ref_lev)
+        )
+        from volumential.fmm.taylor_m2l._helmholtz_exp import (
+            HELMHOLTZ_MONOMIAL_EXP_MAX_KB,
+            helmholtz_supports_monomial_exp,
+        )
+
         mono_supported_kinds = {
             1: ("yukawa",),
             2: ("laplace", "yukawa"),
             3: ("laplace", "yukawa", "biharmonic"),
         }[self.dim]
+        helmholtz_mono_ok = (
+            self.parsed_kernel.kind == "helmholtz"
+            and helmholtz_supports_monomial_exp(self.dim, max_param_b)
+        )
         supports_monomial = (
             self.parsed_kernel.kind in mono_supported_kinds
             or self._lifting_spec is not None
+            or helmholtz_mono_ok
         )
         if self.config.m2l_mode == "auto":
-            if supports_monomial:
-                self.m2l_mode: Literal["monomial_exp", "svd"] = "monomial_exp"
-            else:
-                self.m2l_mode = "svd"
+            self.m2l_mode: Literal["monomial_exp", "svd"] = (
+                "monomial_exp" if supports_monomial else "svd"
+            )
         else:
             if self.config.m2l_mode == "monomial_exp" and not supports_monomial:
+                if self.parsed_kernel.kind == "helmholtz" and self.dim in (2, 3):
+                    raise ValueError(
+                        f"m2l_mode='monomial_exp' for {self.dim}D Helmholtz "
+                        f"supports box wavenumber kb <= "
+                        f"{HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}, got "
+                        f"kb={max_param_b:.3g}; use m2l_mode='svd' or 'auto' "
+                        f"for higher frequencies"
+                    )
                 raise ValueError(
                     f"m2l_mode='monomial_exp' in {self.dim}D supports "
-                    f"{mono_supported_kinds} and symbolically lifted kernels; "
-                    f"use m2l_mode='svd' or 'auto' for "
-                    f"{self.parsed_kernel.kind!r}"
+                    f"{mono_supported_kinds}, symbolically lifted kernels, and "
+                    f"2D/3D Helmholtz for kb <= {HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}; "
+                    f"use m2l_mode='svd' or 'auto' for {self.parsed_kernel.kind!r}"
                 )
             self.m2l_mode = cast(
                 Literal["monomial_exp", "svd"], self.config.m2l_mode
@@ -1459,10 +1481,6 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self.work_dtype = np.dtype(np.float32)
 
         # Expansion order p and compressed mode count
-        ref_lev = min(2, max(0, self.nlevels - 1))
-        max_param_b = self.parsed_kernel.param_at_extent(
-            self._root_extent * (0.5**ref_lev)
-        )
         if self.config.order is None:
             base_ord = select_taylor_m2l_order(
                 self.config.tol,
@@ -3607,16 +3625,55 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 if not plan_lv.has_work:
                     continue
                 if self.m2l_mode == "monomial_exp":
-                    run_taylor_level_monomial_exp_m2l_native_c(
-                        self.queue,
-                        plan_lv,
-                        mpole_exps[lev],
-                        local_exps[lev],
-                        dim=self.dim,
-                        n_modes=self.n_modes,
-                        use_fp16_e2e=self._use_fp16_e2e,
-                        scratch_pool=self._nc_scratch,
-                    )
+                    if self.is_complex:
+                        from volumential.fmm.taylor_m2l._helmholtz_exp import (
+                            run_helmholtz_prop_m2l_native_c,
+                        )
+
+                        mp_c = mpole_exps[lev]
+                        lo_c = local_exps[lev]
+                        run_taylor_level_monomial_exp_m2l_native_c(
+                            self.queue,
+                            plan_lv,
+                            mp_c.re,
+                            lo_c.re,
+                            dim=self.dim,
+                            n_modes=self.n_modes,
+                            use_fp16_e2e=self._use_fp16_e2e,
+                            scratch_pool=self._nc_scratch,
+                        )
+                        run_taylor_level_monomial_exp_m2l_native_c(
+                            self.queue,
+                            plan_lv,
+                            mp_c.im,
+                            lo_c.im,
+                            dim=self.dim,
+                            n_modes=self.n_modes,
+                            use_fp16_e2e=self._use_fp16_e2e,
+                            scratch_pool=self._nc_scratch,
+                        )
+                        run_helmholtz_prop_m2l_native_c(
+                            self.queue,
+                            plan_lv,
+                            mp_c.re,
+                            mp_c.im,
+                            lo_c.re,
+                            lo_c.im,
+                            dim=self.dim,
+                            n_modes=self.n_modes,
+                            scratch_pool=self._nc_scratch,
+                        )
+                    else:
+                        run_taylor_level_monomial_exp_m2l_native_c(
+                            self.queue,
+                            plan_lv,
+                            mpole_exps[lev],
+                            local_exps[lev],
+                            dim=self.dim,
+                            n_modes=self.n_modes,
+                            use_fp16_e2e=self._use_fp16_e2e,
+                            scratch_pool=self._nc_scratch,
+                        )
                 else:
                     run_taylor_level_svd_m2l_native_c(
                         self.queue,
@@ -3645,9 +3702,37 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if not plan_lv.has_work:
                 continue
             if self.m2l_mode == "monomial_exp":
-                evt = self._run_level_monomial_exp_m2l(
-                    plan_lv, mpole_exps[lev], local_exps[lev], [evt]
-                )
+                if self.is_complex:
+                    from volumential.fmm.taylor_m2l._helmholtz_exp import (
+                        run_helmholtz_prop_m2l_opencl,
+                    )
+
+                    mp_c = mpole_exps[lev]
+                    lo_c = local_exps[lev]
+                    evt = self._run_level_monomial_exp_m2l(
+                        plan_lv, mp_c.re, lo_c.re, [evt]
+                    )
+                    evt = self._run_level_monomial_exp_m2l(
+                        plan_lv, mp_c.im, lo_c.im, [evt]
+                    )
+                    evt = run_helmholtz_prop_m2l_opencl(
+                        self.queue,
+                        plan_lv,
+                        mp_c.re,
+                        mp_c.im,
+                        lo_c.re,
+                        lo_c.im,
+                        dim=self.dim,
+                        n_modes=self.n_modes,
+                        work_dtype=self.work_dtype,
+                        transform=self.config.transform,
+                        allocator=self._mem_pool,
+                        wait_for=[evt],
+                    )
+                else:
+                    evt = self._run_level_monomial_exp_m2l(
+                        plan_lv, mpole_exps[lev], local_exps[lev], [evt]
+                    )
             else:
                 evt = self._run_level_svd_m2l(
                     plan_lv, mpole_exps[lev], local_exps[lev], [evt]
