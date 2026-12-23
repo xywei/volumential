@@ -413,6 +413,7 @@ class BoxDMKLocalEvaluator:
     _accepts_bare_density: bool = True
     _accepts_fp16_leaves: bool = True
     _supports_batch: bool = True
+    _supports_native_c: bool = True
 
     def __init__(
         self,
@@ -913,6 +914,8 @@ def make_box_dmk_solver(
     return_work_dtype: bool = False,
     trace_precision: bool = False,
     max_workspace_bytes: int | None = None,
+    backend: str | None = None,
+    use_native_c: bool = False,
 ) -> DMKBoxTreeSolver:
     """Create a table-free Box-DMK volume potential solver for Laplace or Yukawa."""
     if not isinstance(dmk_kernel, (LaplaceDMKKernel, YukawaDMKKernel)):
@@ -946,4 +949,5 @@ def make_box_dmk_solver(
         dtype=dtype, precision=precision, precision_policy=precision_policy,
         return_work_dtype=return_work_dtype,
         trace_precision=trace_precision, max_workspace_bytes=max_workspace_bytes,
+        backend=backend, use_native_c=use_native_c,
     )

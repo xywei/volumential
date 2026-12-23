@@ -1093,26 +1093,25 @@ def per_box_quantize_fp16_kernel(
         )
         for j in out_bits.dom[b]:
             v = let(x[b, j] * inv_s)
-            av = let(l_abs(v))
+            # Avoid nested let() chains below v: loopty<=0.14.1's _hoist_lets
+            # caches AST keys by id(node) without pinning replaced candidates,
+            # so freeing intermediate let candidates can alias e_f and m_f.
+            av = l_abs(v)
             sign_f = where(
                 v < np.float32(0.0), np.float32(32768.0), np.float32(0.0)
             )
             is_norm = av >= np.float32(6.103515625e-5)
             av_safe = where(is_norm, av, np.float32(1.0))
-            e_f = let(floor(log2(av_safe)))
-            e_c = let(
-                where(
-                    e_f < np.float32(-14.0),
-                    np.float32(-14.0),
-                    where(e_f > np.float32(0.0), np.float32(0.0), e_f),
-                )
+            e_f = floor(log2(av_safe))
+            e_c = where(
+                e_f < np.float32(-14.0),
+                np.float32(-14.0),
+                where(e_f > np.float32(0.0), np.float32(0.0), e_f),
             )
-            m_f = let(
-                floor(
-                    (av_safe * exp2(np.float32(0.0) - e_c) - np.float32(1.0))
-                    * np.float32(1024.0)
-                    + np.float32(0.5)
-                )
+            m_f = floor(
+                (av_safe * exp2(np.float32(0.0) - e_c) - np.float32(1.0))
+                * np.float32(1024.0)
+                + np.float32(0.5)
             )
             norm_code = (e_c + np.float32(15.0)) * np.float32(1024.0) + m_f
             sub_code = floor(av * np.float32(16777216.0) + np.float32(0.5))

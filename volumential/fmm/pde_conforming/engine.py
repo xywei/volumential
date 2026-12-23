@@ -2294,6 +2294,7 @@ class BasePDEConformingEngine:
                 u_H_full,
                 transform=tf,
                 allocator=alloc,
+                backend=self.config.effective_backend,
                 **common_disp_kw,
             )
             u_H = u_H_full[: plan.n_tboxes]
