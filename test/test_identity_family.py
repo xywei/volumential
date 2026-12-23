@@ -42,6 +42,10 @@ from volumential.tables.identity.layout import (
     SUPPORTED_IDENTITY_KERNELS,
     _sumpy_kernel_for,
 )
+from volumential.tables.identity.legendre import (
+    _gauss_rule_double_double,
+    accurate_gauss_rule,
+)
 
 
 #: Every kernel the hand-written builder has.
@@ -192,6 +196,17 @@ def test_combination_finds_the_recipes(nu, axes):
 # {{{ numbers
 
 
+@pytest.mark.parametrize("m", [1, 2, 3, 8, 33, 100, 257])
+def test_accurate_gauss_rule(m):
+    """Nodes and weights against the rule in double-double arithmetic."""
+    nodes, weights = accurate_gauss_rule(m)
+    want_nodes, want_weights = (
+        (np.zeros(1), np.full(1, 2.0)) if m == 1 else _gauss_rule_double_double(m))
+    assert np.abs(nodes - want_nodes).max() < 3e-16
+    np.testing.assert_allclose(weights, want_weights, rtol=1e-14)
+    np.testing.assert_array_equal(nodes, -nodes[::-1])
+
+
 @needs_compiler
 @pytest.mark.parametrize("name", MEMBERS_3D)
 def test_face_methods_agree(name):
@@ -273,14 +288,13 @@ def _cardinal(q: int, x: np.ndarray) -> np.ndarray:
 def test_rows_match_references(dim, name, q):
     """Table entries against the references, relative to the largest one."""
     if (dim, name, q) == (3, "Laplace-Dx", 16):
-        q = 14
+        q = 12  # the highest order with references
     points, modes, want = _references(dim, name, q)
     kernel = family_member(name, dim)
     rows = _physical_rows(
         kernel, AxisAlignedBox(1.0, dim).to_reference(points), q)
     got = rows[np.arange(modes.size), modes]
-    bar = 5e-12 if (dim, name) == (3, "Laplace-Dx") else 5e-13
-    assert np.abs(got - want).max() < bar * np.abs(want).max()
+    assert np.abs(got - want).max() < 5e-13 * np.abs(want).max()
 
 
 @needs_compiler
