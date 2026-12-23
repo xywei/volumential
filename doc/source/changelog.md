@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: [#PRNUM](https://github.com/xywei/volumential/pull/PRNUM): assemble the tables
+: [#378](https://github.com/xywei/volumential/pull/378): assemble the tables
   of the Stokeslet and of the Kelvin (elasticity) displacement, in 2D and 3D, from
   the biharmonic's second derivatives, the Laplace table and the mode
   integrals. `builder="auto"` does this at orders 1 to 16 for sumpy's kernels,
