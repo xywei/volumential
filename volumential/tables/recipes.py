@@ -552,7 +552,7 @@ def _storage_for(
 ) -> np.ndarray | None:
     """*base*'s own array if it holds the entries *ids* and can be written over."""
     stored_ids, stored = base.get_reduced_table_data()
-    fits = (stored.dtype == np.float64 and stored.flags.writeable
+    fits = (stored.dtype == np.float64 and stored.flags["W"]
             and np.array_equal(stored_ids, ids))
     return stored if fits else None
 
