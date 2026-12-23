@@ -118,6 +118,9 @@ ROUTE_NAMES = ("V", "S0", "S1", "S2", "T")
 
 _UNIT_ROUNDOFF = 2.0**-53
 
+#: A Gauss-Legendre rule: nodes and weights by their count.
+GaussRule = Callable[[int], tuple[np.ndarray, np.ndarray]]
+
 # The far corner of a coarser neighbour across a corner of the source box, in
 # the reference frame (the box is [-1, 1]^d, the neighbour [1, 5]^d).
 _FAR_CORNER = 5.0
@@ -621,6 +624,9 @@ def make_route_setup(
             closed_face_nodes=(config.face_cap(n) if getattr(
                 channel, "prefers_closed_faces", True) else None))
         targets = _box_targets(pts)
+        if getattr(channel, "has_parity", False):
+            # the other rows are mirror images
+            targets = targets[np.all(targets > -0.5 / n**2, axis=1)]
         if channel.degree >= 0:
             # the largest values are far from the box
             targets = np.concatenate(
@@ -706,7 +712,11 @@ def _with_scale_of_rows(
         largest[0] = max(largest[0], float(np.max(np.abs(rows))))
 
     plan = plan_routes(targets, setup, region)
-    evaluate_rows(targets, setup, plan, channel, region, keep)
+    own = getattr(channel, "evaluate_rows", None)
+    if own is not None:
+        own(targets, setup, plan, keep)
+    else:
+        evaluate_rows(targets, setup, plan, channel, region, keep)
     # entries of the unit box: one reference unit is half a box width
     unit = 0.5 ** (channel.dim + channel.degree)
     return replace(setup, table_scale=unit * largest[0])
@@ -984,9 +994,11 @@ def _rows_identity(
     return channel.scale * _to_cardinal(vol, (0, 1, 2), setup.change_of_basis)
 
 
-def _cardinal_weights(setup: RouteSetup, m: int) -> np.ndarray:
+def _cardinal_weights(
+    setup: RouteSetup, m: int, rule: GaussRule = gauss_rule
+) -> np.ndarray:
     """``w_s l_c(u_s)`` at the ``m`` Gauss nodes: shape ``(q, m)``."""
-    u, w = gauss_rule(m)
+    u, w = rule(m)
     return evaluate_lagrange_basis_1d_all(setup.nodes, u) * w[None, :]
 
 
@@ -1063,6 +1075,7 @@ def _rows_tensor(
     setup: RouteSetup,
     channel: HomogeneousChannel,
     counters: _Counters,
+    rule: GaussRule = gauss_rule,
 ) -> np.ndarray:
     """Route T with per-axis counts *counts*: rows ``(q, q, q, T)``, cardinal.
 
@@ -1070,8 +1083,8 @@ def _rows_tensor(
     one block of axis-0 nodes at a time, so that its kernel values never
     take more than a few million numbers per row.
     """
-    nodes = [gauss_rule(m)[0] for m in counts]
-    weights = [_cardinal_weights(setup, m) for m in counts]
+    nodes = [rule(m)[0] for m in counts]
+    weights = [_cardinal_weights(setup, m, rule) for m in counts]
     axis = setup.target_derivative
     o1 = nodes[1][None, :] - xi[:, 1:2]
     o2 = nodes[2][None, :] - xi[:, 2:3]

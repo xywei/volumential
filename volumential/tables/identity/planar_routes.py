@@ -65,6 +65,7 @@ from volumential.tables.identity.routes import (
     _UNIT_ROUNDOFF,
     _W_ELEM,
     ROUTE_NAMES,
+    GaussRule,
     IdentityBuildConfig,
     IdentityRouteError,
     RoutePlan,
@@ -387,12 +388,13 @@ def _rows_tensor(
     setup: RouteSetup,
     channel: PlanarChannel,
     counters: _Counters,
+    rule: GaussRule = gauss_rule,
 ) -> np.ndarray:
     """Route T with per-axis counts *counts*: rows ``(q, q, T)``, cardinal."""
-    u0, _ = gauss_rule(counts[0])
-    u1, _ = gauss_rule(counts[1])
-    w0 = _cardinal_weights(setup, counts[0])
-    w1 = _cardinal_weights(setup, counts[1])
+    u0, _ = rule(counts[0])
+    u1, _ = rule(counts[1])
+    w0 = _cardinal_weights(setup, counts[0], rule)
+    w1 = _cardinal_weights(setup, counts[1], rule)
     d0 = u0[None, :, None] - xi[:, 0, None, None]
     d1 = u1[None, None, :] - xi[:, 1, None, None]
     kern = channel.kernel(d0, d1)  # (T, m0, m1)

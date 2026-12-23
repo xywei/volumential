@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from volumential.tables.identity import family_kernels
-from volumential.tables.identity.legendre import gauss_rule, legendre_values
+from volumential.tables.identity.legendre import (
+    accurate_gauss_rule,
+    legendre_values,
+)
 
 
 if TYPE_CHECKING:
@@ -104,5 +107,5 @@ def line_arguments(n: int, faces: int) -> dict[str, Any]:
 @lru_cache(maxsize=1024)
 def weighted_legendre(n: int, n_nodes: int) -> tuple[np.ndarray, np.ndarray]:
     """Gauss nodes, and ``w_s P_b(v_s)`` for ``b < n``."""
-    nodes, weights = gauss_rule(n_nodes)
+    nodes, weights = accurate_gauss_rule(n_nodes)
     return nodes, weights * legendre_values(nodes, n)

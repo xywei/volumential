@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -29,9 +30,16 @@ from volumential.tables.identity.family_compiled import (
     weighted_legendre,
 )
 from volumential.tables.identity.family_terms import Kernel, line_terms
+from volumential.tables.identity.legendre import accurate_gauss_rule
 
 
-__all__ = ["euler_rows", "evaluate_rows", "line_moments", "polynomial_rows"]
+__all__ = [
+    "center_potential",
+    "euler_rows",
+    "evaluate_rows",
+    "line_moments",
+    "polynomial_rows",
+]
 
 #: Lines per call of the kernel ``planar_lines``.
 _LINES_PER_CALL = 64
@@ -73,6 +81,17 @@ def line_moments(
 ) -> np.ndarray:
     """Moments ``(n, N)`` along ``[-1, 1]`` of lines normal to the axis *normal*.
 
+    The arguments and the result are those of :func:`_weighted_lines`.
+    """
+    return _weighted_lines(_line_weights(kernel, normal, height), height, eta, n)
+
+
+def _weighted_lines(
+    weights: np.ndarray, height: np.ndarray, eta: np.ndarray, n: int
+) -> np.ndarray:
+    """Moments ``(n, N)`` along ``[-1, 1]`` of lines that need not be parallel.
+
+    :arg weights: those of :func:`_line_weights`.
     :arg height: the line's coordinate minus the target's, across it.
     :arg eta: the target's coordinate along the line.
     :returns: zeros for a target on the segment: the line then has no weight
@@ -82,14 +101,13 @@ def line_moments(
     depth = miller.shape[0] - n - 1
     out = np.zeros((n, height.size))
     live = np.flatnonzero((height != 0.0) | (np.abs(eta) > 1.0))
-    weights = _line_weights(kernel, normal, height[live])
     for start in range(0, live.size, _LINES_PER_CALL):
         part = slice(start, start + _LINES_PER_CALL)
         some = live[part]
         moments = np.empty((n, some.size))
         compiled("planar_lines")(
             height=np.abs(height[some]), eta=eta[some], miller=miller, D=depth,
-            combine=np.ascontiguousarray(weights[:, part]), out=moments,
+            combine=np.ascontiguousarray(weights[:, some]), out=moments,
             rho_forward=rho_forward,
             Qx=np.empty((n + depth + 3, some.size)),
             Qy=np.empty((n + depth + 3, some.size)))
@@ -154,18 +172,31 @@ def euler_rows(
     return rows
 
 
+@lru_cache(maxsize=256)
+def center_potential(kernel: Kernel) -> float:
+    """The integral over the reference square at its centre."""
+    sides, center = np.array([1.0, -1.0]), np.zeros(2)
+    edges = np.stack([line_moments(kernel, normal, sides, center, 1)
+                      for normal in range(2)]).reshape(2, 1, 2, 1)
+    return float(euler_rows(
+        kernel, np.zeros((1, 2)), edges.swapaxes(1, 2), np.eye(1))[0, 0, 0])
+
+
 def _rows_identity(
     kernel: Kernel, xi: np.ndarray, setup: routes.RouteSetup, counters: Any
 ) -> np.ndarray:
     """Rows ``(T, n, n)`` by the Euler identity from the four edges."""
     n, count = setup.q_order, xi.shape[0]
-    edges = np.empty((2, 2, n, count))
-    for normal in range(2):
-        for side in range(2):
-            height = 1.0 - 2.0 * side - xi[:, normal]
-            counters.faces_skipped += int(np.count_nonzero(height == 0.0))
-            edges[normal, side] = line_moments(
-                kernel, normal, height, xi[:, 1 - normal], n)
+    # the edges at 1 and -1 of the first axis, then of the second
+    height = np.concatenate([1.0 - xi[:, 0], -1.0 - xi[:, 0],
+                             1.0 - xi[:, 1], -1.0 - xi[:, 1]])
+    eta = np.concatenate([xi[:, 1], xi[:, 1], xi[:, 0], xi[:, 0]])
+    counters.faces_skipped += int(np.count_nonzero(height == 0.0))
+    weights = np.concatenate(
+        [_line_weights(kernel, normal, height[2 * normal * count:][:2 * count])
+         for normal in range(2)], axis=1)
+    edges = _weighted_lines(weights, height, eta, n).reshape(n, 2, 2, count)
+    edges = np.moveaxis(edges, 0, 2)
     return euler_rows(kernel, xi, edges, setup.change_of_basis)
 
 
@@ -181,7 +212,7 @@ def _rows_strip(
     counters.max_row_nodes = max(counters.max_row_nodes, m)
     rows = np.empty((count, n, n))
     compiled("strip_rows")(
-        weights=routes._cardinal_weights(setup, m),
+        weights=routes._cardinal_weights(setup, m, accurate_gauss_rule),
         lines=lines.reshape(n, m, count), basis=setup.change_of_basis, rows=rows)
     return np.moveaxis(rows, 1, 1 + normal)
 
@@ -217,7 +248,8 @@ def evaluate_rows(
                     values = _rows_identity(kernel, xi[ii], setup, counters)
                 elif route == planar_routes._T:
                     values = np.moveaxis(planar_routes._rows_tensor(
-                        xi[ii], counts, setup, channel, counters), 2, 0)
+                        xi[ii], counts, setup, channel, counters,
+                        accurate_gauss_rule), 2, 0)
                 else:
                     normal = route - 1
                     values = _rows_strip(kernel, xi[ii], normal, counts[normal],

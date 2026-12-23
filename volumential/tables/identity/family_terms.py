@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -79,7 +80,7 @@ class Kernel:
     __rmul__ = __mul__
 
     def __truediv__(self, divisor: float) -> Kernel:
-        return self * (1.0 / divisor)
+        return self._collect([(key, c / divisor) for key, c in self.terms], self.dim)
 
     def __neg__(self) -> Kernel:
         return self * -1.0
@@ -94,6 +95,12 @@ class Kernel:
     def is_radial(self) -> bool:
         """Whether the kernel depends on the distance only."""
         return all(not any(beta) for (beta, _p, _m), _ in self.terms)
+
+    @property
+    def has_parity(self) -> bool:
+        """Whether a change of an offset's sign changes at most the kernel's."""
+        return len({tuple(b % 2 for b in beta)
+                    for (beta, _p, _m), _ in self.terms}) == 1
 
     @property
     def log_part(self) -> Kernel | None:
@@ -148,6 +155,7 @@ def family_member(kernel_type: str, dim: int = 3) -> Kernel:
     return kernel
 
 
+@lru_cache(maxsize=4096)
 def line_terms(
     kernel: Kernel, line: int
 ) -> dict[tuple[int, int, int], list[tuple[tuple[int, ...], int, float]]]:

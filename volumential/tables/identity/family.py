@@ -71,6 +71,7 @@ from volumential.tables.identity.routes import (
 
 
 __all__ = [
+    "FAMILY_CONFIG",
     "FamilyChannel",
     "Kernel",
     "PlanarFamilyChannel",
@@ -85,6 +86,12 @@ __all__ = [
     "log_power",
     "power",
 ]
+
+
+#: The builder's settings for a member.  The recurrences may amplify rounding
+#: by a third of what the hand-written builder allows, since the quadrature
+#: rows that replace theirs are cheap here.
+FAMILY_CONFIG = IdentityBuildConfig(error_target=3e-12, route_threshold_cap=30.0)
 
 
 # {{{ members as channels of the route planner
@@ -131,12 +138,12 @@ class FamilyChannel:
     @property
     def center_potential(self) -> float:
         """The integral over the reference box at its centre, from its faces."""
-        faces = sum(
-            family_spatial.gauss_faces(
-                self.member, normal, 0, np.array([side]), np.zeros(1), np.zeros(1),
-                1, 64)
-            for normal in range(3) for side in (1.0, -1.0))
-        return float(np.sum(faces)) / (3 + self.degree)
+        return family_spatial.center_potential(self.member)
+
+    @property
+    def has_parity(self) -> bool:
+        """Whether mirrored targets have mirrored rows, up to their sign."""
+        return self.member.has_parity
 
     def displacement_kernel(
         self, d0: np.ndarray, d1: np.ndarray, d2: np.ndarray, r2: np.ndarray
@@ -229,12 +236,7 @@ class PlanarFamilyChannel:
     @property
     def center_potential(self) -> float:
         """The integral over the reference square at its centre."""
-        edges = np.stack([
-            [family_planar.line_moments(self.member, normal, np.array([side]),
-                                        np.zeros(1), 1) for side in (1.0, -1.0)]
-            for normal in range(2)])
-        return float(family_planar.euler_rows(
-            self.member, np.zeros((1, 2)), edges, np.eye(1))[0, 0, 0])
+        return family_planar.center_potential(self.member)
 
     def kernel(self, d0: np.ndarray, d1: np.ndarray) -> np.ndarray:
         """Kernel values at offsets ``u - xi``."""
@@ -306,7 +308,7 @@ def family_rows(
     nodes = np.polynomial.legendre.leggauss(q_order)[0]
     setup = _route_setup(
         q_order, channel, region,
-        IdentityBuildConfig() if config is None else config, nodes)
+        FAMILY_CONFIG if config is None else config, nodes)
     out = np.empty((xi.shape[0], q_order**kernel.dim))
 
     def store(idx: np.ndarray, values: np.ndarray) -> None:
@@ -340,7 +342,7 @@ def build_family_table(
         quad_order=q_order, dim=kernel.dim, sumpy_kernel=sumpy_kernel, **options)
     filled = _fill_table(
         table, family_channel(kernel), AxisAlignedBox(source_box_extent, kernel.dim),
-        IdentityBuildConfig() if config is None else config)
+        FAMILY_CONFIG if config is None else config)
     table.build_method = EXTERNAL_TABLE_BUILD_METHOD
     table.is_built = True
     return table, {**filled.stats, "table_scale": filled.setup.table_scale}

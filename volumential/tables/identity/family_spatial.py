@@ -25,7 +25,8 @@ at the height ``h``, and lowers each to moments that have a recurrence:
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -41,9 +42,16 @@ from volumential.tables.identity.family_terms import (
     line_combination,
     line_terms,
 )
+from volumential.tables.identity.legendre import accurate_gauss_rule
 
 
-__all__ = ["evaluate_rows", "gauss_faces", "near_faces"]
+__all__ = [
+    "center_potential",
+    "euler_rows",
+    "evaluate_rows",
+    "gauss_faces",
+    "near_faces",
+]
 
 #: Faces per call of a kernel: its work arrays then fit a 256 KiB cache.
 _FACES_PER_CALL = 64
@@ -66,14 +74,28 @@ _EDGE_FUNCTIONS = ((0, 1), (0, -1), (1, -1), (1, -3), (0, -3))
 # {{{ faces by Gauss quadrature
 
 
+@lru_cache(maxsize=1024)
 def _face_kernel(
-    kernel: Kernel, line: int
-) -> tuple[str, tuple[tuple[int, int], ...]]:
-    """The first face kernel that has the member's functions along *line*."""
+    kernel: Kernel, normal: int, gauss_axis: int
+) -> tuple[str, float, dict[str, Any]]:
+    """The face kernel for a member, a factor of its result, and arguments.
+
+    :raises NotImplementedError: for a member no face kernel has.
+    """
+    (key, coefficient), *more = kernel.terms
+    if not more and key == ((0, 0, 0), -1, 0):
+        return "inverse_distance_faces", coefficient, {}
+    if not more and key == ((0, 0, 0), 1, 0):
+        return "distance_faces", coefficient, {}
+    in_face = [axis for axis in range(3) if axis != normal]
+    line = in_face[1 - gauss_axis]
     needed = {(eps, p) for eps, p, _m in line_terms(kernel, line)}
     for name, functions in _FACE_KERNELS.items():
         if needed <= set(functions):
-            return name, functions
+            combine, lift = line_combination(
+                kernel, line, (in_face[gauss_axis], normal), functions)
+            return name, 1.0, {
+                "combine": combine, "lift": lift, "K": combine.shape[1] - 1}
     raise NotImplementedError(
         "no face kernel for the line functions l^eps r^p, (eps, p) in "
         f"{sorted(needed)}")
@@ -86,20 +108,8 @@ def gauss_faces(
     """Face moments ``(N, n, n)``: Gauss in *gauss_axis*, closed form across."""
     e_gauss, e_line = (eta0, eta1) if gauss_axis == 0 else (eta1, eta0)
     nodes, wp = weighted_legendre(n, n_nodes)
-    args = {"nodes": nodes, "wp": wp, **line_arguments(n, _FACES_PER_CALL)}
-    scale = 1.0
-    (key, coefficient), *more = kernel.terms
-    if not more and key == ((0, 0, 0), -1, 0):
-        name, scale = "inverse_distance_faces", coefficient
-    elif not more and key == ((0, 0, 0), 1, 0):
-        name, scale = "distance_faces", coefficient
-    else:
-        in_face = [axis for axis in range(3) if axis != normal]
-        line = in_face[1 - gauss_axis]
-        name, functions = _face_kernel(kernel, line)
-        args["combine"], args["lift"] = line_combination(
-            kernel, line, (in_face[gauss_axis], normal), functions)
-        args["K"] = args["combine"].shape[1] - 1
+    name, scale, own = _face_kernel(kernel, normal, gauss_axis)
+    args = {"nodes": nodes, "wp": wp, **line_arguments(n, _FACES_PER_CALL), **own}
     out = np.empty((height.size, n, n))
     for start in range(0, height.size, _FACES_PER_CALL):
         part = slice(start, start + _FACES_PER_CALL)
@@ -137,18 +147,21 @@ class _NearFaces:
         self.inside = np.stack([1 - eta[0], 1 + eta[0], 1 - eta[1], 1 + eta[1]])
         self.offset = np.stack([1 - eta[0], -1 - eta[0], 1 - eta[1], -1 - eta[1]])
         self.delta2 = height * height + self.offset**2
-        self.on_edges: np.ndarray | None = None
+        self._on_edges: np.ndarray | None = None
 
-    # {{{ edges
+    @property
+    def on_edges(self) -> np.ndarray:
+        """Moments of :data:`_EDGE_FUNCTIONS`, by function, edge and degree."""
+        if self._on_edges is None:
+            out = np.empty((5, 4, self.n, self.height.size))
+            compiled("edge_functions")(
+                **line_arguments(self.n, self.height.size), dist2=self.delta2,
+                along=self.eta[[1, 1, 0, 0]], out=out)
+            self._on_edges = out
+        return self._on_edges
 
     def edge(self, side: int, powers: tuple[int, int, int], p: int) -> np.ndarray:
         """Moments ``(n, N)`` of ``d_0^i d_1^j h^k r^p`` on the edge *side*."""
-        if self.on_edges is None:
-            args = line_arguments(self.n, self.height.size)
-            self.on_edges = np.empty((5, 4, self.n, self.height.size))
-            compiled("edge_functions")(
-                **args, dist2=self.delta2, along=self.eta[[1, 1, 0, 0]],
-                out=self.on_edges)
         fixed = side // 2
         combine, lift = line_combination(
             Kernel((((powers, p, 0), 1.0),)), 1 - fixed, (fixed, 2),
@@ -160,8 +173,6 @@ class _NearFaces:
             out += (combine[f, a, b] * cosines[0]**a * cosines[1]**b
                     * delta ** (np.argmax(lift[f]) - 1.0)) * self.on_edges[f, side]
         return out
-
-    # }}}
 
     def _radial(self, p: int, n: int) -> np.ndarray:
         """Moments of ``1/r`` or ``r`` for degrees below *n*."""
@@ -200,7 +211,7 @@ class _NearFaces:
             if j:
                 above = above.swapaxes(0, 1)
             compiled("times_offset")(
-                eta=self.eta[j], moments=np.ascontiguousarray(above[:, :n]), out=out)
+                eta=self.eta[j], moments=self._c(above[:, :n]), out=out)
             return out.swapaxes(0, 1) if j else out
         if i + j and p <= -3:
             return self._by_parts(powers, p, 0 if i else 1)
@@ -271,6 +282,15 @@ def near_faces(
 # {{{ rows
 
 
+@lru_cache(maxsize=256)
+def center_potential(kernel: Kernel) -> float:
+    """The integral over the reference box at its centre, from its faces."""
+    sides, center = np.array([1.0, -1.0]), np.zeros(2)
+    faces = [gauss_faces(kernel, normal, 0, sides, center, center, 1, 64)
+             for normal in range(3)]
+    return float(np.sum(faces)) / (3 + kernel.degree)
+
+
 def euler_rows(
     kernel: Kernel, xi: np.ndarray, faces: np.ndarray, basis: np.ndarray
 ) -> np.ndarray:
@@ -285,6 +305,22 @@ def euler_rows(
             faces=np.ascontiguousarray(faces[..., part]), basis=basis,
             rows=rows[part], base=float(3 + kernel.degree))
     return rows
+
+
+def _batches(nodes: np.ndarray) -> Iterator[slice]:
+    """Faces to compute together, with the node count of the last one.
+
+    :arg nodes: the counts the faces need, ascending.
+    :returns: runs of equal counts, those of few faces joined with the next
+        ones as long as no face gets more than a quarter and eight nodes extra.
+    """
+    start = 0
+    while start < nodes.size:
+        stop = np.searchsorted(nodes, nodes[start], side="right")
+        limit = np.searchsorted(nodes, 1.25 * nodes[start] + 8, side="right")
+        stop = max(stop, min(limit, start + _FACES_PER_CALL))
+        yield slice(start, int(stop))
+        start = int(stop)
 
 
 def _solve_faces(
@@ -312,12 +348,14 @@ def _solve_faces(
         counters.faces_semianalytic += int(rest.size)
         counters.max_face_nodes = max(counters.max_face_nodes,
                                       int(nodes[rest].max()))
-        keys, group = np.unique(
-            2 * nodes[rest].astype(np.int64) + axis[rest], return_inverse=True)
-        for g, key in enumerate(keys):
-            sel = rest[group.ravel() == g]
-            out[sel] = gauss_faces(kernel, normal, int(key % 2), h[sel], e0[sel],
-                                   e1[sel], n, int(key // 2))
+        for gauss_axis in (0, 1):
+            faces = rest[axis[rest] == gauss_axis]
+            faces = faces[np.argsort(nodes[faces], kind="stable")]
+            for batch in _batches(nodes[faces]):
+                sel = faces[batch]
+                out[sel] = gauss_faces(
+                    kernel, normal, gauss_axis, h[sel], e0[sel], e1[sel], n,
+                    int(nodes[sel[-1]]))
     return out
 
 
@@ -358,7 +396,7 @@ def _rows_slab(
     counters.max_row_nodes = max(counters.max_row_nodes, m)
     rows = np.zeros((count, n, n, n))
     compiled("slab_rows")(
-        weights=routes._cardinal_weights(setup, m),
+        weights=routes._cardinal_weights(setup, m, accurate_gauss_rule),
         slices=slices.reshape(m, count, n, n), basis=setup.change_of_basis,
         rows=rows)
     return np.moveaxis(rows, 1, 1 + normal)
@@ -396,7 +434,8 @@ def evaluate_rows(
                     values = _rows_identity(kernel, xi[ii], setup, counters)
                 elif route == 4:
                     values = np.moveaxis(routes._rows_tensor(
-                        xi[ii], counts, setup, channel, counters), 3, 0)
+                        xi[ii], counts, setup, channel, counters,
+                        accurate_gauss_rule), 3, 0)
                 else:
                     values = _rows_slab(kernel, xi[ii], route - 1, m, setup,
                                         counters)
