@@ -88,6 +88,7 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_e2t_azimuthal_rec_schedule,
     taylor_e2t_biharmonic_radial_horner_schedule,
     taylor_e2t_radial_horner_schedule,
+    taylor_gather_box_weights_schedule,
     taylor_l2l_apply_wh_schedule,
     taylor_l2p_volume_schedule,
     taylor_list34_csr_schedule,
@@ -95,6 +96,7 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_octant_wh_backward_schedule,
     taylor_octant_wh_forward_schedule,
     taylor_p2m_volume_schedule,
+    taylor_scatter_box_pot_schedule,
     taylor_sparse_apply_schedule,
     taylor_svd_m2l_complex_csr_schedule,
     taylor_svd_m2l_csr_schedule,
@@ -109,6 +111,7 @@ from volumential.fmm.taylor_m2l.operators import (
 from volumential.fmm.taylor_m2l.plans import (
     LevelHierarchyPlan,
     LevelM2LPlan,
+    List4DevicePlan,
     List34LevelPlan,
     MonomialLevelDeviceOps,
     SVDLevelDeviceOps,
@@ -311,7 +314,9 @@ def _quantize_fp16_box_rows(
     host = np.asarray(to_host(queue, arr_dev), dtype=np.float32)
     row_max = np.max(np.abs(host), axis=1)
     scales = np.where(
-        row_max > 0.0, row_max / np.float32(32768.0), np.float32(1.0)
+        row_max > 0.0,
+        np.maximum(row_max / np.float32(32768.0), np.float32(1e-30)),
+        np.float32(1.0),
     ).astype(np.float32)
     scaled = np.where(
         row_max[:, None] > 0.0, host / scales[:, None], np.float32(0.0)
@@ -1107,9 +1112,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._p2m_mat_cache: dict[int, cla.Array] = {}
         self._l2p_mat_cache: dict[int, cla.Array] = {}
         self._list3_plan_cache: dict[int, List34LevelPlan] = {}
-        self._list4_plan_cache: dict[tuple[int, int], Any] = {}
-        self._list4_plan: List34LevelPlan | None = None
-        self._list4_plan_built: bool = False
+        self._list4_plan_cache: dict[
+            tuple[int, int, int], List4DevicePlan | None
+        ] = {}
         self._pde_accumulate_pot: Any = None
         self._driver_skip_empty_stage_alloc = False
         self._last_stage_zero = False
@@ -1853,10 +1858,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         n_b = plan_lv.n_src_lev
         n_modes = self.n_modes
         n_gamma = ops.n_gamma
-        n_ch = ops.n_ch
+        n_m = ops.n_m
+        n_ch_p = 2 * n_m
         n_rad = ops.n_rad_slots
         n_lam = ops.rule.n_lam
-        n_f = n_gamma * n_rad * n_ch
+        n_f = n_gamma * n_rad * n_ch_p
         is_bih = ops.n_gamma == 4
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
         one = dt.type(1.0)
@@ -1868,20 +1874,27 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         loc_rot = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
         f_buf = cla.empty(queue, (n_b, n_f), dtype=dt, allocator=alloc)
         f_loc = cla.empty(queue, (n_b, n_f), dtype=dt, allocator=alloc)
-        f_buf_4d = f_buf.reshape((n_b, n_gamma, n_rad, n_ch))
-        f_loc_4d = f_loc.reshape((n_b, n_gamma, n_rad, n_ch))
+        f_buf_4d = f_buf.reshape((n_b, n_gamma, n_rad, n_ch_p))
+        f_loc_5d = f_loc.reshape((n_b, n_gamma, n_rad, 2, n_m))
 
-        c_pos0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-        c_neg0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-        d_pos0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-        d_neg0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+        c_pos0 = cla.empty(queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc)
+        c_neg0 = cla.empty(queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc)
+        c_pos0_4d = c_pos0.reshape((n_b, n_lam, 2, n_m))
+        c_neg0_4d = c_neg0.reshape((n_b, n_lam, 2, n_m))
         if is_bih:
-            c_pos1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-            c_neg1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-            d_pos1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-            d_neg1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+            c_pos1 = cla.empty(
+                queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc
+            )
+            c_neg1 = cla.empty(
+                queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc
+            )
+            c_pos1_4d = c_pos1.reshape((n_b, n_lam, 2, n_m))
+            c_neg1_4d = c_neg1.reshape((n_b, n_lam, 2, n_m))
         else:
-            c_pos1 = c_neg1 = d_pos1 = d_neg1 = None
+            c_pos1 = c_neg1 = None
+            c_pos1_4d = c_neg1_4d = None
+
+        n_jm = n_lam * n_m
 
         for ax in range(3):
             cone_pos = 2 * ax
@@ -1933,20 +1946,20 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 wait_for=[evt],
             )
 
-            # Step 1c: Compact radial contraction (pairs +d and -d cones!)
+            # Step 1c: Register-resident Horner radial contraction (+d and -d)
             if not is_bih:
                 evt = launch_2d(
                     taylor_t2e_radial_horner_schedule,
                     queue,
                     tf,
-                    n_ch,
+                    n_ch_p,
                     n_b,
                     spec_3,
                     {
                         "f_buf": f_buf_4d,
+                        "lam_pows": mdev.lam_pows_dev,
                         "s_rho": mdev.s_rho_dev,
-                        "lam_pow_deg": mdev.lam_pow_deg_dev,
-                        "slot_deg": mdev.slot_deg_dev,
+                        "ch_bits_lsb": mdev.ch_bits_lsb_dev,
                         "c_pos": c_pos0,
                         "c_neg": c_neg0,
                     },
@@ -1958,14 +1971,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     taylor_t2e_biharmonic_radial_horner_schedule,
                     queue,
                     tf,
-                    n_ch,
+                    n_ch_p,
                     n_b,
                     spec_3,
                     {
                         "f_buf": f_buf_4d,
+                        "lam_pows": mdev.lam_pows_dev,
                         "s_rho": mdev.s_rho_dev,
-                        "lam_pow_deg": mdev.lam_pow_deg_dev,
-                        "slot_deg": mdev.slot_deg_dev,
+                        "ch_bits_lsb": mdev.ch_bits_lsb_dev,
                         "c_pos0": c_pos0,
                         "c_neg0": c_neg0,
                         "c_pos1": c_pos1,
@@ -1987,24 +2000,40 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             else:
                 w1_re = w1_im = v1_re = v1_im = None
 
+            d_pos0 = cla.empty(
+                queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+            )
+            d_neg0 = cla.empty(
+                queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+            )
+            if is_bih:
+                d_pos1: cla.Array | None = cla.empty(
+                    queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+                )
+                d_neg1: cla.Array | None = cla.empty(
+                    queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+                )
+            else:
+                d_pos1 = d_neg1 = None
+
             cone_tuples = (
-                (cone_pos, c_pos0, c_pos1, d_pos0, d_pos1, has_pos),
-                (cone_neg, c_neg0, c_neg1, d_neg0, d_neg1, has_neg),
+                (cone_pos, c_pos0_4d, c_pos1_4d, d_pos0, d_pos1, has_pos),
+                (cone_neg, c_neg0_4d, c_neg1_4d, d_neg0, d_neg1, has_neg),
             )
             for cone_id, cr0, cr1, dr0, dr1, is_active in cone_tuples:
                 if not is_active:
+                    fill_arrs: list[cla.Array] = [dr0]
                     dr0.fill(0, queue=queue)
                     if is_bih and dr1 is not None:
                         dr1.fill(0, queue=queue)
+                        fill_arrs.append(dr1)
                     evt = cl.enqueue_marker(
                         queue,
-                        wait_for=collect_events(
-                            [evt], dr0, *([dr1] if dr1 is not None else ())
-                        ),
+                        wait_for=collect_events([evt], *fill_arrs),
                     )
                     continue
 
-                # Step 1d: Zero-table azimuthal synthesis from 1D phi_mode
+                # Step 1d: Zero-trig-loop Goertzel-Clenshaw azimuthal synthesis
                 evt = launch_2d(
                     taylor_t2e_azimuthal_rec_schedule,
                     queue,
@@ -2015,13 +2044,15 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     {
                         "c_ring": cr0,
                         "ring_of_mode": mdev.ring_of_mode_dev[ax],
-                        "phi_mode": mdev.phi_mode_dev[ax],
-                        "even_cos_idx": mdev.even_cos_idx_dev,
-                        "even_sin_idx": mdev.even_sin_idx_dev,
-                        "even_m_val": mdev.even_m_val_dev,
-                        "odd_cos_idx": mdev.odd_cos_idx_dev,
-                        "odd_sin_idx": mdev.odd_sin_idx_dev,
-                        "odd_m_val": mdev.odd_m_val_dev,
+                        "cos_phi": mdev.cos_phi_dev[ax],
+                        "sin_phi": mdev.sin_phi_dev[ax],
+                        "c2_mode": mdev.c2_mode_dev[ax],
+                        "s2_mode": mdev.s2_mode_dev[ax],
+                        "sgn2_mode": mdev.sgn2_mode_dev[ax],
+                        "coef2_mode": mdev.coef2_mode_dev[ax],
+                        "even_m_rev": mdev.even_m_rev_dev,
+                        "odd_m_rev": mdev.odd_m_rev_dev,
+                        "zero_m": mdev.zero_m_dev,
                         "w_re": w0_re,
                         "w_im": w0_im,
                     },
@@ -2041,13 +2072,15 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         {
                             "c_ring": cr1,
                             "ring_of_mode": mdev.ring_of_mode_dev[ax],
-                            "phi_mode": mdev.phi_mode_dev[ax],
-                            "even_cos_idx": mdev.even_cos_idx_dev,
-                            "even_sin_idx": mdev.even_sin_idx_dev,
-                            "even_m_val": mdev.even_m_val_dev,
-                            "odd_cos_idx": mdev.odd_cos_idx_dev,
-                            "odd_sin_idx": mdev.odd_sin_idx_dev,
-                            "odd_m_val": mdev.odd_m_val_dev,
+                            "cos_phi": mdev.cos_phi_dev[ax],
+                            "sin_phi": mdev.sin_phi_dev[ax],
+                            "c2_mode": mdev.c2_mode_dev[ax],
+                            "s2_mode": mdev.s2_mode_dev[ax],
+                            "sgn2_mode": mdev.sgn2_mode_dev[ax],
+                            "coef2_mode": mdev.coef2_mode_dev[ax],
+                            "even_m_rev": mdev.even_m_rev_dev,
+                            "odd_m_rev": mdev.odd_m_rev_dev,
+                            "zero_m": mdev.zero_m_dev,
                             "w_re": w1_re,
                             "w_im": w1_im,
                         },
@@ -2311,24 +2344,26 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             wait_for=[evt],
                         )
 
-                # Step 3a: Zero-table adjoint azimuthal projection
+                # Step 3a: Single-launch Reinsch Goertzel-Clenshaw adjoint E2T
                 evt = launch_2d(
                     taylor_e2t_azimuthal_rec_schedule,
                     queue,
                     tf,
-                    n_ch,
+                    n_jm,
                     n_b,
                     spec_3,
                     {
                         "v_re": v0_re,
                         "v_im": v0_im,
-                        "ring_mode_idx": mdev.ring_mode_idx_rows[ax],
-                        "phi_mode": mdev.phi_mode_dev[ax],
-                        "ring_scale": mdev.ring_scale_dev[ax],
-                        "ch_m_val": mdev.ch_m_val_dev,
-                        "ch_is_sin": mdev.ch_is_sin_dev,
-                        "ch_is_imag": mdev.ch_is_imag_dev,
-                        "d_ring": dr0,
+                        "ring_mode_rev_idx": mdev.ring_mode_rev_idx_dev[ax],
+                        "ring_valid": mdev.ring_valid_dev[ax],
+                        "jm_ring": mdev.jm_ring_dev,
+                        "jm_is_odd": mdev.jm_is_odd_dev,
+                        "reinsch_coeff": mdev.e2t_reinsch_coeff_dev[ax],
+                        "reinsch_sgn": mdev.e2t_reinsch_sgn_dev[ax],
+                        "cos_out_scale": mdev.e2t_cos_out_scale_dev[ax],
+                        "sin_out_scale": mdev.e2t_sin_out_scale_dev[ax],
+                        "d_out": dr0.reshape((n_b, 2, n_jm)),
                     },
                     wait_for=[evt],
                 )
@@ -2340,19 +2375,21 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         taylor_e2t_azimuthal_rec_schedule,
                         queue,
                         tf,
-                        n_ch,
+                        n_jm,
                         n_b,
                         spec_3,
                         {
                             "v_re": v1_re,
                             "v_im": v1_im,
-                            "ring_mode_idx": mdev.ring_mode_idx_rows[ax],
-                            "phi_mode": mdev.phi_mode_dev[ax],
-                            "ring_scale": mdev.ring_scale_dev[ax],
-                            "ch_m_val": mdev.ch_m_val_dev,
-                            "ch_is_sin": mdev.ch_is_sin_dev,
-                            "ch_is_imag": mdev.ch_is_imag_dev,
-                            "d_ring": dr1,
+                            "ring_mode_rev_idx": mdev.ring_mode_rev_idx_dev[ax],
+                            "ring_valid": mdev.ring_valid_dev[ax],
+                            "jm_ring": mdev.jm_ring_dev,
+                            "jm_is_odd": mdev.jm_is_odd_dev,
+                            "reinsch_coeff": mdev.e2t_reinsch_coeff_dev[ax],
+                            "reinsch_sgn": mdev.e2t_reinsch_sgn_dev[ax],
+                            "cos_out_scale": mdev.e2t_cos_out_scale_dev[ax],
+                            "sin_out_scale": mdev.e2t_sin_out_scale_dev[ax],
+                            "d_out": dr1.reshape((n_b, 2, n_jm)),
                         },
                         wait_for=[evt],
                     )
@@ -2361,22 +2398,23 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if is_bih:
                 del w1_re, w1_im, v1_re, v1_im
 
-            # Step 3b: Paired radial E2T (+d and -d combined!)
+            # Step 3b: Single-launch paired register-power radial E2T (+d and -d)
             if not is_bih:
                 evt = launch_2d(
                     taylor_e2t_radial_horner_schedule,
                     queue,
                     tf,
-                    n_ch,
+                    n_m,
                     n_b,
                     spec_3,
                     {
                         "d_pos": d_pos0,
                         "d_neg": d_neg0,
+                        "lam_pows": mdev.lam_pows_dev,
                         "s_rho": mdev.s_rho_dev,
-                        "lam_pow_deg": mdev.lam_pow_deg_dev,
-                        "slot_deg": mdev.slot_deg_dev,
-                        "f_loc": f_loc_4d,
+                        "m_bits_lsb": mdev.m_bits_lsb_dev,
+                        "r_valid_m": mdev.r_valid_m_dev,
+                        "f_loc": f_loc_5d,
                     },
                     wait_for=[evt],
                 )
@@ -2386,7 +2424,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     taylor_e2t_biharmonic_radial_horner_schedule,
                     queue,
                     tf,
-                    n_ch,
+                    n_m,
                     n_b,
                     spec_3,
                     {
@@ -2394,13 +2432,18 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         "d_neg0": d_neg0,
                         "d_pos1": d_pos1,
                         "d_neg1": d_neg1,
+                        "lam_pows": mdev.lam_pows_dev,
                         "s_rho": mdev.s_rho_dev,
-                        "lam_pow_deg": mdev.lam_pow_deg_dev,
-                        "slot_deg": mdev.slot_deg_dev,
-                        "f_loc": f_loc_4d,
+                        "m_bits_lsb": mdev.m_bits_lsb_dev,
+                        "r_valid_m": mdev.r_valid_m_dev,
+                        "f_loc": f_loc_5d,
                     },
                     wait_for=[evt],
                 )
+
+            del d_pos0, d_neg0
+            if is_bih:
+                del d_pos1, d_neg1
 
             # Step 3c: Adjoint Fourier -> Cartesian + inverse axis swap
             if ax == 0:
@@ -2481,9 +2524,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 wait_for=[evt],
             )
 
-        del rot_tmp, loc_rot, f_buf, f_loc, c_pos0, c_neg0, d_pos0, d_neg0
+        del rot_tmp, loc_rot, f_buf, f_loc, c_pos0, c_neg0
         if is_bih:
-            del c_pos1, c_neg1, d_pos1, d_neg1
+            del c_pos1, c_neg1
         loc_lev.add_event(evt)
         return evt
 
@@ -2892,6 +2935,54 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             f_arr[ci[:, 0], ci[:, 1], ci[:, 2], :] * mult[:, None]
         )
 
+    def _build_canonical_box_gidx(
+        self, box_ids_host: np.ndarray, *, is_source: bool
+    ) -> np.ndarray:
+        """Build canonical ``(n_boxes, q^3)`` GL gather/scatter index table."""
+        q = self.quad_order
+        n_q = q**3
+        box_starts_h = np.asarray(
+            to_host(
+                self.queue,
+                self.tree.box_source_starts
+                if is_source
+                else self.tree.box_target_starts,
+            ),
+            dtype=np.int64,
+        )
+        box_centers_h = np.asarray(
+            to_host(self.queue, self.tree.box_centers), dtype=np.float64
+        )
+        pts_h = np.asarray(
+            [
+                to_host(self.queue, c)
+                for c in (self.tree.sources if is_source else self.tree.targets)
+            ],
+            dtype=np.float64,
+        )
+        levels_h = self.geometry.box_levels
+        xi_1d, _ = leggauss(q)
+        xi_u = 0.5 * xi_1d
+        strides = np.array([q * q, q, 1], dtype=np.int64)
+
+        n_b = int(box_ids_host.size)
+        gidx = np.empty((n_b, n_q), dtype=np.int32)
+        for idx_b, bid in enumerate(box_ids_host.tolist()):
+            s0 = int(box_starts_h[bid])
+            b_ext = self._root_extent * (0.5 ** int(levels_h[bid]))
+            pts_rel = (
+                pts_h[:, s0 : s0 + n_q] - box_centers_h[:, bid : bid + 1]
+            ) / b_ext
+            c_pos = sum(
+                np.argmin(np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1)
+                * strides[ax]
+                for ax in range(3)
+            )
+            inv_p = np.empty(n_q, dtype=np.int32)
+            inv_p[c_pos] = np.arange(s0, s0 + n_q, dtype=np.int32)
+            gidx[idx_b] = inv_p
+        return gidx
+
     def _build_list3_level_plan(
         self, src_lev: int, tboxes_lv: np.ndarray, info_lv: Any
     ) -> List34LevelPlan | None:
@@ -2935,9 +3026,6 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     ls - lt
                 )  # List-3: source sb is finer than leaf target tb (ls > lt)
                 cs = coords[sb]
-                # Target center relative to source center in units of b_s:
-                # (ct + 0.5)*2^delta - (cs + 0.5) = 0.5 * ((2*ct + 1)*2^delta - (2*cs
-                # + 1))
                 if delta >= 0:
                     scale_rel = float(1 << delta)
                     off_num = tuple(
@@ -2979,6 +3067,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return None
 
         mats_np = np.stack(case_mats_list, axis=0)
+        tgt_gidx = self._build_canonical_box_gidx(tboxes_lv, is_source=False)
         dt = self.work_dtype
         starts_dev = cla.to_device(self.queue, p_starts)
         plan = List34LevelPlan(
@@ -3013,6 +3102,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             dst_idx_dev=cla.to_device(
                 self.queue, np.arange(int(tboxes_lv.size), dtype=np.int32)
             ),
+            box_gidx_dev=cla.to_device(self.queue, np.ascontiguousarray(tgt_gidx)),
         )
         self._list3_plan_cache[src_lev] = plan
         return plan
@@ -3023,7 +3113,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         from_sep_smaller_by_crit: Any,
         mpole_exps: Any,
     ) -> StageResult:
-        """List 3 M2P: evaluate coarse multipoles at fine target leaves."""
+        """List 3 M2P: evaluate coarse multipoles at fine target leaves on
+        device."""
         t0 = cl.enqueue_marker(self.queue)
         pot_re = cla.zeros(
             self.queue,
@@ -3043,6 +3134,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         )
         dt = self.work_dtype
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        spec_2 = (("T_val", dt), ("T_out", dt))
         n_q = self.quad_order**3
         any_work = False
         evt = t0
@@ -3055,33 +3147,20 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             else from_sep_smaller_by_crit
         )
 
-        box_starts_h = np.asarray(
-            to_host(self.queue, self.tree.box_target_starts), dtype=np.int64
-        )
-        box_centers_h = np.asarray(
-            to_host(self.queue, self.tree.box_centers), dtype=np.float64
-        )
-        targets_h = np.asarray(
-            [to_host(self.queue, c) for c in self.tree.targets], dtype=np.float64
-        )
-        box_levels_h = np.asarray(
-            to_host(self.queue, self.tree.box_levels), dtype=np.int32
-        )
-        xi_1d, _ = leggauss(self.quad_order)
-        xi_u = 0.5 * xi_1d
-        strides = np.array([self.quad_order**2, self.quad_order, 1], dtype=np.int64)
-
         for src_lev in range(len(sep_list)):
             info_lv = sep_list[src_lev]
             if info_lv is None or int(getattr(info_lv, "count", 0)) == 0:
                 continue
-            tboxes_lv = np.asarray(
-                to_host(self.queue, target_boxes_by_source_level[src_lev]),
-                dtype=np.int32,
-            )
-            plan_l3 = self._build_list3_level_plan(src_lev, tboxes_lv, info_lv)
+            plan_l3 = self._list3_plan_cache.get(src_lev)
+            if plan_l3 is None:
+                tboxes_lv = np.asarray(
+                    to_host(self.queue, target_boxes_by_source_level[src_lev]),
+                    dtype=np.int32,
+                )
+                plan_l3 = self._build_list3_level_plan(src_lev, tboxes_lv, info_lv)
             if plan_l3 is None:
                 continue
+            assert plan_l3.box_gidx_dev is not None
             any_work = True
             y_re = cla.empty(
                 self.queue,
@@ -3108,30 +3187,30 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     },
                     wait_for=[evt],
                 )
-                evt.wait()
-                y_h = np.asarray(to_host(self.queue, y_re), dtype=np.float64)
-                p_h = np.asarray(to_host(self.queue, pot_re), dtype=np.float64)
-                for idx_t, tb in enumerate(tboxes_lv.tolist()):
-                    s0 = int(box_starts_h[tb])
-                    b_t = self._root_extent * (0.5 ** int(box_levels_h[tb]))
-                    pts_rel = (
-                        targets_h[:, s0 : s0 + n_q] - box_centers_h[:, tb : tb + 1]
-                    ) / b_t
-                    c_pos = sum(
-                        np.argmin(
-                            np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1
-                        )
-                        * strides[ax]
-                        for ax in range(3)
-                    )
-                    p_h[s0 : s0 + n_q] += y_h[idx_t, c_pos]
-                pot_re = cla.to_device(
-                    self.queue, np.ascontiguousarray(p_h, dtype=dt)
+                evt = launch_2d(
+                    taylor_scatter_box_pot_schedule,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_2,
+                    {
+                        "y_box": y_re,
+                        "box_gidx": plan_l3.box_gidx_dev,
+                        "pot": pot_re,
+                    },
+                    wait_for=[evt],
                 )
                 del y_re
             else:
                 assert pot_im is not None and plan_l3.case_mats_t_im_dev is not None
                 y_im = cla.empty(
+                    self.queue,
+                    (plan_l3.n_tgt_boxes, n_q),
+                    dtype=dt,
+                    allocator=self._mem_pool,
+                )
+                tmp_re = cla.empty(
                     self.queue,
                     (plan_l3.n_tgt_boxes, n_q),
                     dtype=dt,
@@ -3157,7 +3236,6 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     },
                     wait_for=[evt],
                 )
-                tmp_re = cla.empty_like(y_re)
                 evt = launch_2d(
                     _list34_ow_sched,
                     self.queue,
@@ -3175,6 +3253,12 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         "y_out": tmp_re,
                     },
                     wait_for=[evt],
+                )
+                y_re.add_event(evt)
+                tmp_re.add_event(evt)
+                y_re -= tmp_re
+                evt = cl.enqueue_marker(
+                    self.queue, wait_for=collect_events([evt], y_re)
                 )
                 # Imag part: M_re * x_im + M_im * x_re
                 evt = launch_2d(
@@ -3213,33 +3297,33 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     },
                     wait_for=[evt],
                 )
-                evt.wait()
-                y_re_h = np.asarray(
-                    to_host(self.queue, y_re), dtype=np.float64
-                ) - np.asarray(to_host(self.queue, tmp_re), dtype=np.float64)
-                y_im_h = np.asarray(to_host(self.queue, y_im), dtype=np.float64)
-                p_re_h = np.asarray(to_host(self.queue, pot_re), dtype=np.float64)
-                p_im_h = np.asarray(to_host(self.queue, pot_im), dtype=np.float64)
-                for idx_t, tb in enumerate(tboxes_lv.tolist()):
-                    s0 = int(box_starts_h[tb])
-                    b_t = self._root_extent * (0.5 ** int(box_levels_h[tb]))
-                    pts_rel = (
-                        targets_h[:, s0 : s0 + n_q] - box_centers_h[:, tb : tb + 1]
-                    ) / b_t
-                    c_pos = sum(
-                        np.argmin(
-                            np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1
-                        )
-                        * strides[ax]
-                        for ax in range(3)
-                    )
-                    p_re_h[s0 : s0 + n_q] += y_re_h[idx_t, c_pos]
-                    p_im_h[s0 : s0 + n_q] += y_im_h[idx_t, c_pos]
-                pot_re = cla.to_device(
-                    self.queue, np.ascontiguousarray(p_re_h, dtype=dt)
+                evt = launch_2d(
+                    taylor_scatter_box_pot_schedule,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_2,
+                    {
+                        "y_box": y_re,
+                        "box_gidx": plan_l3.box_gidx_dev,
+                        "pot": pot_re,
+                    },
+                    wait_for=[evt],
                 )
-                pot_im = cla.to_device(
-                    self.queue, np.ascontiguousarray(p_im_h, dtype=dt)
+                evt = launch_2d(
+                    taylor_scatter_box_pot_schedule,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_2,
+                    {
+                        "y_box": y_im,
+                        "box_gidx": plan_l3.box_gidx_dev,
+                        "pot": pot_im,
+                    },
+                    wait_for=[evt],
                 )
                 del y_re, y_im, tmp_re
 
@@ -3248,6 +3332,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return self.output_zeros(), None
         if self.is_complex:
             assert pot_im is not None
+            evt.wait()
             comb = np.asarray(
                 to_host(self.queue, pot_re), dtype=np.float64
             ) + 1j * np.asarray(to_host(self.queue, pot_im), dtype=np.float64)
@@ -3255,36 +3340,34 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 self.queue, np.ascontiguousarray(comb, dtype=self.dtype)
             )
         else:
+            pot_re.add_event(evt)
             out_arr = (
                 pot_re
                 if np.dtype(pot_re.dtype) == self.dtype
                 else pot_re.astype(self.dtype, queue=self.queue)
             )
+        self._mem_pool.free_held()
         return obj_array_1d([out_arr]), SumpyTimingFuture(
             self.queue,
             [],
             markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
         )
 
-    def form_locals(
+    def _build_list4_device_plan(
         self,
         level_start_target_or_target_parent_box_nrs: BoxIndexArray,
         target_or_target_parent_boxes: BoxIndexArray,
         starts: BoxIndexArray,
         lists: BoxIndexArray,
-        src_weights: FMMArray,
-    ) -> StageResult:
-        """List 4 P2L: form coarse local expansions from upsampled fine source
-        leaves.
-        """
-        t0 = cl.enqueue_marker(self.queue)
-        local_exps = self.local_expansion_zeros()
+    ) -> List4DevicePlan | None:
+        """Build cached device-CSR plan for 2:1 adaptive List-4 P2L."""
         starts_h = np.asarray(to_host(self.queue, starts), dtype=np.int64)
         if starts_h.size == 0 or int(starts_h[-1]) == 0:
-            self._last_stage_zero = True
-            return local_exps, None
-
+            return None
         lists_h = np.asarray(to_host(self.queue, lists), dtype=np.int32)
+        if lists_h.size == 0:
+            return None
+
         totp_h = np.asarray(
             to_host(self.queue, target_or_target_parent_boxes), dtype=np.int32
         )
@@ -3294,23 +3377,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         )
         coords = self.geometry.box_coords
         levels = self.geometry.box_levels
-        box_starts_h = np.asarray(
-            to_host(self.queue, self.tree.box_source_starts), dtype=np.int64
-        )
-        box_centers_h = np.asarray(
-            to_host(self.queue, self.tree.box_centers), dtype=np.float64
-        )
-        sources_h = np.asarray(
-            [to_host(self.queue, c) for c in self.tree.sources], dtype=np.float64
-        )
-        sw_h = np.asarray(to_host(self.queue, src_weights[0]))
 
         q = self.quad_order
-        n_q = q**3
-        xi_1d, _ = leggauss(q)
-        xi_u = 0.5 * xi_1d
-        strides = np.array([q * q, q, 1], dtype=np.int64)
-
         up_factor = (
             float(self.list4_upsampling)
             if self.list4_upsampling is not None
@@ -3320,21 +3388,37 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         ref_nodes_up, u_3d = list4_upsampling_matrix(q, q_up, 3)
         grid_up = np.ascontiguousarray(0.5 * ref_nodes_up.T, dtype=np.float64)
 
-        any_work = False
-        dt = self.work_dtype
+        uniq_sboxes, inv_s = np.unique(lists_h, return_inverse=True)
+        src_gidx = self._build_canonical_box_gidx(uniq_sboxes, is_source=True)
+        src_gidx_dev = cla.to_device(self.queue, np.ascontiguousarray(src_gidx))
+
+        is_hom = self.parsed_kernel.is_homogeneous
+        bas_unit = self.basis_for_level(0) if is_hom else None
+
+        case_map: dict[tuple[int, int, int, int, int], int] = {}
+        case_mats_list: list[np.ndarray] = []
+        raw_levels: list[
+            tuple[int, np.ndarray, np.ndarray, list[int], list[int], list[float]]
+        ] = []
+
         for lev in range(self.nlevels):
             t0_i, t1_i = int(lstarts_h[lev]), int(lstarts_h[lev + 1])
             if t0_i == t1_i:
                 continue
             b_t = self._root_extent * (0.5**lev)
-            bas_t = self.basis_for_level(lev)
-            lev_start = int(self._level_start_box_nrs[lev])
-            loc_add = np.zeros(
-                (int(self._level_start_box_nrs[lev + 1] - lev_start), self.n_modes),
-                dtype=np.complex128 if self.is_complex else np.float64,
+            eff_ext = 1.0 if is_hom else b_t
+            bas_eff = bas_unit if bas_unit is not None else self.basis_for_level(lev)
+            lev_scale = (
+                float(self.parsed_kernel.extent_scale(b_t)) if is_hom else 1.0
             )
-            lev_hit = False
-            case_cache: dict[tuple[int, int, int, int], np.ndarray] = {}
+            lev_key_id = 0 if is_hom else lev
+            lev_start = int(self._level_start_box_nrs[lev])
+
+            dst_list: list[int] = []
+            p_starts_list: list[int] = [0]
+            p_sbox: list[int] = []
+            p_case: list[int] = []
+            p_scale: list[float] = []
 
             for idx_totp in range(t0_i, t1_i):
                 p0, p1 = int(starts_h[idx_totp]), int(starts_h[idx_totp + 1])
@@ -3342,13 +3426,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     continue
                 tb = int(totp_h[idx_totp])
                 ct = coords[tb]
-                t_loc = tb - lev_start
+                dst_list.append(tb - lev_start)
                 for j in range(p0, p1):
                     sb = int(lists_h[j])
                     ls = int(levels[sb])
-                    delta = (
-                        lev - ls
-                    )  # List-4: source leaf sb is coarser than target tb (lev > ls)
+                    delta = lev - ls
                     cs = coords[sb]
                     if delta >= 0:
                         scale_rel = float(1 << delta)
@@ -3373,51 +3455,306 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         center_rel = np.array(off_num, dtype=np.float64) * (
                             0.5 * scale_rel
                         )
-                    ckey = (delta, off_num[0], off_num[1], off_num[2])
-                    p2l_mat = case_cache.get(ckey)
-                    if p2l_mat is None:
+                    ckey = (delta, off_num[0], off_num[1], off_num[2], lev_key_id)
+                    cid = case_map.get(ckey)
+                    if cid is None:
+                        cid = len(case_mats_list)
+                        case_map[ckey] = cid
                         w_pts = center_rel[None, :] + scale_rel * grid_up
-                        p2l_mat = self._eval_taylor_p2l_kernel_mat(bas_t, w_pts, b_t)
-                        case_cache[ckey] = p2l_mat
-
-                    # Gather source box weights in canonical GL order, upsample to
-                    # q_up^3
-                    s_start = int(box_starts_h[sb])
-                    b_s = self._root_extent * (0.5**ls)
-                    pts_rel = (
-                        sources_h[:, s_start : s_start + n_q]
-                        - box_centers_h[:, sb : sb + 1]
-                    ) / b_s
-                    c_pos = sum(
-                        np.argmin(
-                            np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1
+                        p2l_up = self._eval_taylor_p2l_kernel_mat(
+                            bas_eff, w_pts, eff_ext
                         )
-                        * strides[ax]
-                        for ax in range(3)
-                    )
-                    f_canon = np.empty(n_q, dtype=sw_h.dtype)
-                    f_canon[c_pos] = sw_h[s_start : s_start + n_q]
-                    w_src_up = u_3d @ f_canon
-                    loc_add[t_loc] += p2l_mat @ w_src_up
-                    lev_hit = True
-                    any_work = True
+                        # Fold upsampling (n_modes, n_q_up) @ (n_q_up, n_q) ->
+                        # transpose to (n_q, n_modes) so n_modes is innermost!
+                        case_mats_list.append((p2l_up @ u_3d).T)
+                    p_sbox.append(int(inv_s[j]))
+                    p_case.append(cid)
+                    p_scale.append(lev_scale)
+                p_starts_list.append(len(p_sbox))
 
-            if lev_hit:
-                if self.is_complex:
-                    local_exps[lev].re += cla.to_device(
-                        self.queue, np.ascontiguousarray(loc_add.real, dtype=dt)
+            if p_sbox:
+                raw_levels.append(
+                    (
+                        lev,
+                        np.asarray(dst_list, dtype=np.int32),
+                        np.asarray(p_starts_list, dtype=np.int32),
+                        p_sbox,
+                        p_case,
+                        p_scale,
                     )
-                    local_exps[lev].im += cla.to_device(
-                        self.queue, np.ascontiguousarray(loc_add.imag, dtype=dt)
-                    )
-                else:
-                    local_exps[lev] += cla.to_device(
-                        self.queue, np.ascontiguousarray(loc_add, dtype=dt)
-                    )
+                )
 
-        self._last_stage_zero = not any_work
+        if not raw_levels:
+            return None
+
+        mats_np = np.stack(case_mats_list, axis=0)
+        dt = self.work_dtype
+        case_re_dev = cla.to_device(
+            self.queue, np.ascontiguousarray(np.real(mats_np), dtype=dt)
+        )
+        case_im_dev = (
+            cla.to_device(
+                self.queue, np.ascontiguousarray(np.imag(mats_np), dtype=dt)
+            )
+            if self.is_complex
+            else None
+        )
+
+        lev_plans: list[tuple[int, List34LevelPlan]] = []
+        for lev, dst_arr, st_arr, sb_list, cid_list, sc_list in raw_levels:
+            st_dev = cla.to_device(self.queue, st_arr)
+            lev_plans.append(
+                (
+                    lev,
+                    List34LevelPlan(
+                        n_tgt_boxes=int(dst_arr.size),
+                        n_pairs=len(sb_list),
+                        case_mats_t_re_dev=case_re_dev,
+                        case_mats_t_im_dev=case_im_dev,
+                        pair_sbox_rows=Rows(
+                            cla.to_device(
+                                self.queue,
+                                np.ascontiguousarray(sb_list, dtype=np.int32),
+                            ),
+                            offsets=st_dev,
+                        ),
+                        pair_case_rows=Rows(
+                            cla.to_device(
+                                self.queue,
+                                np.ascontiguousarray(cid_list, dtype=np.int32),
+                            ),
+                            offsets=st_dev,
+                        ),
+                        pair_scale_rows=Rows(
+                            cla.to_device(
+                                self.queue, np.ascontiguousarray(sc_list, dtype=dt)
+                            ),
+                            offsets=st_dev,
+                        ),
+                        dst_idx_dev=cla.to_device(self.queue, dst_arr),
+                    ),
+                )
+            )
+
+        return List4DevicePlan(
+            n_src_boxes=int(uniq_sboxes.size),
+            n_cases=len(case_mats_list),
+            src_gidx_dev=src_gidx_dev,
+            case_mats_t_re_dev=case_re_dev,
+            case_mats_t_im_dev=case_im_dev,
+            level_plans=tuple(lev_plans),
+        )
+
+    def form_locals(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        starts: BoxIndexArray,
+        lists: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """List 4 P2L: form coarse local expansions via cached device-CSR plan."""
+        t0 = cl.enqueue_marker(self.queue)
+        local_exps = self.local_expansion_zeros()
+        n_lists = int(lists.size)
+        if n_lists == 0:
+            self._last_stage_zero = True
+            return local_exps, None
+
+        cache_key = (
+            n_lists,
+            int(starts.size),
+            int(target_or_target_parent_boxes.size),
+        )
+        if cache_key not in self._list4_plan_cache:
+            self._list4_plan_cache[cache_key] = self._build_list4_device_plan(
+                level_start_target_or_target_parent_box_nrs,
+                target_or_target_parent_boxes,
+                starts,
+                lists,
+            )
+        plan_l4 = self._list4_plan_cache[cache_key]
+        if plan_l4 is None:
+            self._last_stage_zero = True
+            return local_exps, None
+
+        dt = self.work_dtype
+        n_q = self.quad_order**3
+        spec_2 = (("T_val", dt), ("T_out", dt))
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+
+        sw_re, sw_im = self._split_real_imag_dev(
+            src_weights[0].with_queue(self.queue)
+        )
+        x_src_re = cla.empty(
+            self.queue,
+            (plan_l4.n_src_boxes, n_q),
+            dtype=dt,
+            allocator=self._mem_pool,
+        )
+        evt = launch_2d(
+            taylor_gather_box_weights_schedule,
+            self.queue,
+            self.config.transform,
+            n_q,
+            plan_l4.n_src_boxes,
+            spec_2,
+            {
+                "src_weights": sw_re,
+                "box_gidx": plan_l4.src_gidx_dev,
+                "x_src": x_src_re,
+            },
+            wait_for=[t0],
+        )
+        if self.is_complex:
+            assert sw_im is not None and plan_l4.case_mats_t_im_dev is not None
+            x_src_im = cla.empty(
+                self.queue,
+                (plan_l4.n_src_boxes, n_q),
+                dtype=dt,
+                allocator=self._mem_pool,
+            )
+            evt = launch_2d(
+                taylor_gather_box_weights_schedule,
+                self.queue,
+                self.config.transform,
+                n_q,
+                plan_l4.n_src_boxes,
+                spec_2,
+                {
+                    "src_weights": sw_im,
+                    "box_gidx": plan_l4.src_gidx_dev,
+                    "x_src": x_src_im,
+                },
+                wait_for=[evt],
+            )
+        else:
+            x_src_im = None
+
+        for lev, plan_lv in plan_l4.level_plans:
+            if not self.is_complex:
+                evt = launch_2d(
+                    _list34_acc_sched,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    plan_lv.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": x_src_re,
+                        "case_mats_t": plan_lv.case_mats_t_re_dev,
+                        "pair_sbox": plan_lv.pair_sbox_rows,
+                        "pair_case": plan_lv.pair_case_rows,
+                        "pair_scale": plan_lv.pair_scale_rows,
+                        "dst_idx": plan_lv.dst_idx_dev,
+                        "y_out": local_exps[lev],
+                    },
+                    wait_for=[evt],
+                )
+                local_exps[lev].add_event(evt)
+            else:
+                assert (
+                    x_src_im is not None
+                    and plan_lv.case_mats_t_im_dev is not None
+                )
+                lo_c: _SplitComplexLevel = local_exps[lev]
+                tmp_re = cla.zeros(
+                    self.queue,
+                    lo_c.re.shape,
+                    dtype=dt,
+                    allocator=self._mem_pool,
+                )
+                evt = launch_2d(
+                    _list34_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    plan_lv.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": x_src_re,
+                        "case_mats_t": plan_lv.case_mats_t_re_dev,
+                        "pair_sbox": plan_lv.pair_sbox_rows,
+                        "pair_case": plan_lv.pair_case_rows,
+                        "pair_scale": plan_lv.pair_scale_rows,
+                        "dst_idx": plan_lv.dst_idx_dev,
+                        "y_out": lo_c.re,
+                    },
+                    wait_for=[evt],
+                )
+                evt = launch_2d(
+                    _list34_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    plan_lv.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": x_src_im,
+                        "case_mats_t": plan_lv.case_mats_t_im_dev,
+                        "pair_sbox": plan_lv.pair_sbox_rows,
+                        "pair_case": plan_lv.pair_case_rows,
+                        "pair_scale": plan_lv.pair_scale_rows,
+                        "dst_idx": plan_lv.dst_idx_dev,
+                        "y_out": tmp_re,
+                    },
+                    wait_for=[evt],
+                )
+                lo_c.re.add_event(evt)
+                tmp_re.add_event(evt)
+                lo_c.re -= tmp_re
+                evt = cl.enqueue_marker(
+                    self.queue, wait_for=collect_events([evt], lo_c.re)
+                )
+                del tmp_re
+                evt = launch_2d(
+                    _list34_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    plan_lv.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": x_src_im,
+                        "case_mats_t": plan_lv.case_mats_t_re_dev,
+                        "pair_sbox": plan_lv.pair_sbox_rows,
+                        "pair_case": plan_lv.pair_case_rows,
+                        "pair_scale": plan_lv.pair_scale_rows,
+                        "dst_idx": plan_lv.dst_idx_dev,
+                        "y_out": lo_c.im,
+                    },
+                    wait_for=[evt],
+                )
+                evt = launch_2d(
+                    _list34_acc_sched,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    plan_lv.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": x_src_re,
+                        "case_mats_t": plan_lv.case_mats_t_im_dev,
+                        "pair_sbox": plan_lv.pair_sbox_rows,
+                        "pair_case": plan_lv.pair_case_rows,
+                        "pair_scale": plan_lv.pair_scale_rows,
+                        "dst_idx": plan_lv.dst_idx_dev,
+                        "y_out": lo_c.im,
+                    },
+                    wait_for=[evt],
+                )
+                lo_c.re.add_event(evt)
+                lo_c.im.add_event(evt)
+
+        del x_src_re
+        if x_src_im is not None:
+            del x_src_im
+        self._mem_pool.free_held()
+        self._last_stage_zero = False
         return local_exps, SumpyTimingFuture(
-            self.queue, [], markers=(t0, cl.enqueue_marker(self.queue))
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
         )
 
     # --- Downward Pass: L2L + L2P ---

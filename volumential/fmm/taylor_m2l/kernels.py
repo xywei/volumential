@@ -38,7 +38,7 @@ from loopty import (
     reduce_sum,
     scratch,
 )
-from loopty.math import bit_and, cos, exp2, rshift, sin, where
+from loopty.math import bit_and, exp2, rshift, where
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -68,11 +68,13 @@ from volumential._runtime.schedule import (
     k_sparse,
     k_par_l2l,
     n_lam,
-    n_ch,
+    n_m,
+    n_ch_p,
+    n_jm,
     n_p_even,
     n_p_odd,
     n_rad,
-    n_deg,
+    n_rmax,
     n_exp,
     n_cids,
     n_quad,
@@ -82,13 +84,12 @@ from volumential._runtime.schedule import (
     n_out_dim,
 ) = dims(
     "n_pts n_boxes n_src_boxes n_tgt_boxes n_out_boxes n_parents n_children "
-    "n_slabs n_merge_k n_q n_modes n_f_slots k_sparse k_par_l2l n_lam n_ch "
-    "n_p_even n_p_odd n_rad n_deg n_exp n_cids n_quad n_rank "
-    "n_cases n_in_dim n_out_dim"
+    "n_slabs n_merge_k n_q n_modes n_f_slots k_sparse k_par_l2l n_lam "
+    "n_m n_ch_p n_jm n_p_even n_p_odd n_rad n_rmax n_exp n_cids n_quad "
+    "n_rank n_cases n_in_dim n_out_dim"
 )
 
 pairs = Ragged("pairs")
-ring_modes = Ragged("ring_modes")
 
 T_val = DType("T_val", default=Real, kind="floating")
 T_mat = DType("T_mat", default=Real, kind="floating")
@@ -271,112 +272,220 @@ def taylor_sparse_apply_kernel(
 
 @kernel
 def taylor_t2e_radial_horner_kernel(
-    f_buf: Arr[Fin[n_boxes], Fin[2], Fin[n_rad], Fin[n_ch], T_val],
+    f_buf: Arr[Fin[n_boxes], Fin[2], Fin[n_rad], Fin[n_ch_p], T_val],
+    lam_pows: Arr[Fin[5], Fin[n_lam], T_mat],
     s_rho: Arr[Fin[n_lam], T_mat],
-    lam_pow_deg: Arr[Fin[n_lam], Fin[n_deg], T_mat],
-    slot_deg: Arr[Fin[n_rad], Fin[n_ch], Fin[n_deg]],
-    c_pos: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_out],
-    c_neg: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_out],
+    ch_bits_lsb: Arr[Fin[5], Fin[n_ch_p], np.int32],
+    c_pos: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
+    c_neg: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
 ):
-    """Evaluate 2nd-order monomial T2E radial polynomials from compact degree powers.
+    """Evaluate 2nd-order monomial T2E radial polynomials via register Horner.
 
-    Zero 3D radial tables: reads only tiny 2D ``lam_pow_deg[n_lam, p+1]`` (~5 KB)
-    and ``s_rho[n_lam]`` with ``c`` innermost for 100% coalesced GPU loads.
+    Zero ``lam_pow_deg`` tables: reads only 1D ``lam_pows`` and ``s_rho[j]``,
+    evaluates the polynomial in ``lam^2`` by Horner's rule across descending
+    radial slots, and scales by ``lam^m`` via 5-bit binary powers with ``c``
+    innermost for 100% coalesced GPU loads and AVX SIMD vectorization on CPU.
     """
+    nr = f_buf.dom[0, 0].size
+    acc = Arr.zeros(
+        (c_pos.dom.size, c_pos.dom[0].size, nr, c_pos.dom[0, 0].size, 2),
+        dtype=T_out,
+    )
     for b in c_pos.dom:
         for j in c_pos.dom[b]:
-            for c in c_pos.dom[b, j]:
-                acc = scratch(Fin[2], dtype=T_out)
-                acc[0] = 0.0
-                acc[1] = 0.0
-                for r in f_buf.dom[b, 0]:
-                    lp = lam_pow_deg[j, slot_deg[r, c]]
-                    acc[0] += lp * f_buf[b, 0, r, c]
-                    acc[1] += lp * f_buf[b, 1, r, c]
-                ev = acc[0]
-                od = s_rho[j] * acc[1]
-                c_pos[b, j, c] = ev + od
-                c_neg[b, j, c] = ev - od
+            for r in f_buf.dom[b, 0]:
+                for c in c_pos.dom[b, j]:
+                    if r == 0:
+                        acc[b, j, r, c, 0] = f_buf[b, 0, r, c]
+                        acc[b, j, r, c, 1] = f_buf[b, 1, r, c]
+                    else:
+                        acc[b, j, r, c, 0] = (
+                            acc[b, j, r - 1, c, 0] * lam_pows[1, j]
+                            + f_buf[b, 0, r, c]
+                        )
+                        acc[b, j, r, c, 1] = (
+                            acc[b, j, r - 1, c, 1] * lam_pows[1, j]
+                            + f_buf[b, 1, r, c]
+                        )
+                    if r == nr - 1:
+                        lm = (
+                            where(ch_bits_lsb[0, c] != 0, lam_pows[0, j], 1.0)
+                            * where(ch_bits_lsb[1, c] != 0, lam_pows[1, j], 1.0)
+                            * where(ch_bits_lsb[2, c] != 0, lam_pows[2, j], 1.0)
+                            * where(ch_bits_lsb[3, c] != 0, lam_pows[3, j], 1.0)
+                            * where(ch_bits_lsb[4, c] != 0, lam_pows[4, j], 1.0)
+                        )
+                        ev = lm * acc[b, j, r, c, 0]
+                        od = (lm * s_rho[j]) * acc[b, j, r, c, 1]
+                        c_pos[b, j, c] = ev + od
+                        c_neg[b, j, c] = ev - od
 
 
 @kernel
 def taylor_t2e_biharmonic_radial_horner_kernel(
-    f_buf: Arr[Fin[n_boxes], Fin[4], Fin[n_rad], Fin[n_ch], T_val],
+    f_buf: Arr[Fin[n_boxes], Fin[4], Fin[n_rad], Fin[n_ch_p], T_val],
+    lam_pows: Arr[Fin[5], Fin[n_lam], T_mat],
     s_rho: Arr[Fin[n_lam], T_mat],
-    lam_pow_deg: Arr[Fin[n_lam], Fin[n_deg], T_mat],
-    slot_deg: Arr[Fin[n_rad], Fin[n_ch], Fin[n_deg]],
-    c_pos0: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_out],
-    c_neg0: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_out],
-    c_pos1: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_out],
-    c_neg1: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_out],
+    ch_bits_lsb: Arr[Fin[5], Fin[n_ch_p], np.int32],
+    c_pos0: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
+    c_neg0: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
+    c_pos1: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
+    c_neg1: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
 ):
-    """Evaluate 4th-order Biharmonic 2-channel T2E radial polynomials from compact
-    powers.
+    """Evaluate 4th-order Biharmonic 2-channel T2E radial polynomials via
+    register Horner directly from 1D ``lam_pows`` and ``s_rho``.
     """
+    nr = f_buf.dom[0, 0].size
+    acc = Arr.zeros(
+        (c_pos0.dom.size, c_pos0.dom[0].size, nr, c_pos0.dom[0, 0].size, 4),
+        dtype=T_out,
+    )
     for b in c_pos0.dom:
         for j in c_pos0.dom[b]:
-            for c in c_pos0.dom[b, j]:
-                acc = scratch(Fin[4], dtype=T_out)
-                acc[0] = 0.0
-                acc[1] = 0.0
-                acc[2] = 0.0
-                acc[3] = 0.0
-                for r in f_buf.dom[b, 0]:
-                    lp = lam_pow_deg[j, slot_deg[r, c]]
-                    acc[0] += lp * f_buf[b, 0, r, c]
-                    acc[1] += lp * f_buf[b, 1, r, c]
-                    acc[2] += lp * f_buf[b, 2, r, c]
-                    acc[3] += lp * f_buf[b, 3, r, c]
-                sr = s_rho[j]
-                sr2 = sr * sr
-                sr3 = sr2 * sr
-                p0 = acc[0]
-                p1 = sr * acc[1]
-                p2 = sr2 * acc[2]
-                p3 = sr3 * acc[3]
-                ev0 = p0 + p2
-                od0 = p1 + p3
-                c_pos0[b, j, c] = ev0 + od0
-                c_neg0[b, j, c] = ev0 - od0
-                ev1 = -2.0 * p2
-                od1 = -p1 - 3.0 * p3
-                c_pos1[b, j, c] = ev1 + od1
-                c_neg1[b, j, c] = ev1 - od1
+            for r in f_buf.dom[b, 0]:
+                for c in c_pos0.dom[b, j]:
+                    if r == 0:
+                        acc[b, j, r, c, 0] = f_buf[b, 0, r, c]
+                        acc[b, j, r, c, 1] = f_buf[b, 1, r, c]
+                        acc[b, j, r, c, 2] = f_buf[b, 2, r, c]
+                        acc[b, j, r, c, 3] = f_buf[b, 3, r, c]
+                    else:
+                        acc[b, j, r, c, 0] = (
+                            acc[b, j, r - 1, c, 0] * lam_pows[1, j]
+                            + f_buf[b, 0, r, c]
+                        )
+                        acc[b, j, r, c, 1] = (
+                            acc[b, j, r - 1, c, 1] * lam_pows[1, j]
+                            + f_buf[b, 1, r, c]
+                        )
+                        acc[b, j, r, c, 2] = (
+                            acc[b, j, r - 1, c, 2] * lam_pows[1, j]
+                            + f_buf[b, 2, r, c]
+                        )
+                        acc[b, j, r, c, 3] = (
+                            acc[b, j, r - 1, c, 3] * lam_pows[1, j]
+                            + f_buf[b, 3, r, c]
+                        )
+                    if r == nr - 1:
+                        sr = s_rho[j]
+                        sr2 = sr * sr
+                        sr3 = sr2 * sr
+                        lm = (
+                            where(ch_bits_lsb[0, c] != 0, lam_pows[0, j], 1.0)
+                            * where(ch_bits_lsb[1, c] != 0, lam_pows[1, j], 1.0)
+                            * where(ch_bits_lsb[2, c] != 0, lam_pows[2, j], 1.0)
+                            * where(ch_bits_lsb[3, c] != 0, lam_pows[3, j], 1.0)
+                            * where(ch_bits_lsb[4, c] != 0, lam_pows[4, j], 1.0)
+                        )
+                        p0 = lm * acc[b, j, r, c, 0]
+                        p1 = (lm * sr) * acc[b, j, r, c, 1]
+                        p2 = (lm * sr2) * acc[b, j, r, c, 2]
+                        p3 = (lm * sr3) * acc[b, j, r, c, 3]
+                        ev0 = p0 + p2
+                        od0 = p1 + p3
+                        c_pos0[b, j, c] = ev0 + od0
+                        c_neg0[b, j, c] = ev0 - od0
+                        ev1 = -2.0 * p2
+                        od1 = -p1 - 3.0 * p3
+                        c_pos1[b, j, c] = ev1 + od1
+                        c_neg1[b, j, c] = ev1 - od1
 
 
 @kernel
 def taylor_t2e_azimuthal_rec_kernel(
-    c_ring: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_val],
+    c_ring: Arr[Fin[n_boxes], Fin[n_lam], Fin[2], Fin[n_m], T_val],
     ring_of_mode: Arr[Fin[n_exp], Fin[n_lam]],
-    phi_mode: Arr[Fin[n_exp], T_mat],
-    even_cos_idx: Arr[Fin[n_p_even], Fin[n_ch]],
-    even_sin_idx: Arr[Fin[n_p_even], Fin[n_ch]],
-    even_m_val: Arr[Fin[n_p_even], T_mat],
-    odd_cos_idx: Arr[Fin[n_p_odd], Fin[n_ch]],
-    odd_sin_idx: Arr[Fin[n_p_odd], Fin[n_ch]],
-    odd_m_val: Arr[Fin[n_p_odd], T_mat],
+    cos_phi: Arr[Fin[n_exp], T_mat],
+    sin_phi: Arr[Fin[n_exp], T_mat],
+    c2_mode: Arr[Fin[n_exp], T_mat],
+    s2_mode: Arr[Fin[n_exp], T_mat],
+    sgn2_mode: Arr[Fin[n_exp], T_mat],
+    coef2_mode: Arr[Fin[n_exp], T_mat],
+    even_m_rev: Arr[Fin[n_p_even], Fin[n_m]],
+    odd_m_rev: Arr[Fin[n_p_odd], Fin[n_m]],
+    zero_m: Arr[Fin[1], Fin[n_m]],
     w_re: Arr[Fin[n_boxes], Fin[n_exp], T_out],
     w_im: Arr[Fin[n_boxes], Fin[n_exp], T_out],
 ):
-    """Synthesize directional exponential modes directly from 1D azimuthal angles.
+    """Synthesize directional exponential modes via Reinsch Goertzel--Clenshaw.
 
-    Zero dense ``az_re`` / ``az_im`` tables: reads only ``phi_mode[mu]`` (1
-    scalar per mode) and evaluates ``cos(m*phi), sin(m*phi)`` in registers.
+    Zero dense ``az_re`` / ``az_im`` tables and zero inner-loop trig calls:
+    reads only 1D per-mode recurrence scalars and evaluates even and odd
+    azimuthal harmonic sums via contracted 2-slot Reinsch shift registers.
     """
+    n_pe = even_m_rev.dom.size
+    n_po = odd_m_rev.dom.size
+    se = Arr.zeros((w_re.dom.size, w_re.dom[0].size, n_pe, 4), dtype=T_out)
+    so = Arr.zeros((w_re.dom.size, w_re.dom[0].size, n_po, 4), dtype=T_out)
     for b in w_re.dom:
         for mu in w_re.dom[b]:
             j = ring_of_mode[mu]
-            phi = let(phi_mode[mu])
-            w_re[b, mu] = reduce_sum(
-                c_ring[b, j, even_cos_idx[e]] * cos(even_m_val[e] * phi)
-                + c_ring[b, j, even_sin_idx[e]] * sin(even_m_val[e] * phi)
-                for e in even_cos_idx.dom
-            )
-            w_im[b, mu] = reduce_sum(
-                c_ring[b, j, odd_cos_idx[o]] * cos(odd_m_val[o] * phi)
-                + c_ring[b, j, odd_sin_idx[o]] * sin(odd_m_val[o] * phi)
-                for o in odd_cos_idx.dom
-            )
+            m0 = zero_m[0]
+            c1 = let(cos_phi[mu])
+            s1 = let(sin_phi[mu])
+            c2 = let(c2_mode[mu])
+            s2 = let(s2_mode[mu])
+            sgn2 = let(sgn2_mode[mu])
+            coef2 = let(coef2_mode[mu])
+            for e in even_m_rev.dom:
+                me = even_m_rev[e]
+                if e == 0:
+                    se[b, mu, e, 0] = c_ring[b, j, 0, me]
+                    se[b, mu, e, 1] = c_ring[b, j, 0, me]
+                    se[b, mu, e, 2] = c_ring[b, j, 1, me]
+                    se[b, mu, e, 3] = c_ring[b, j, 1, me]
+                else:
+                    se[b, mu, e, 0] = (
+                        c_ring[b, j, 0, me]
+                        + coef2 * se[b, mu, e - 1, 1]
+                        + sgn2 * se[b, mu, e - 1, 0]
+                    )
+                    se[b, mu, e, 1] = se[b, mu, e, 0] + sgn2 * se[b, mu, e - 1, 1]
+                    se[b, mu, e, 2] = (
+                        c_ring[b, j, 1, me]
+                        + coef2 * se[b, mu, e - 1, 3]
+                        + sgn2 * se[b, mu, e - 1, 2]
+                    )
+                    se[b, mu, e, 3] = se[b, mu, e, 2] + sgn2 * se[b, mu, e - 1, 3]
+                if e == n_pe - 1:
+                    w_re[b, mu] = (
+                        c_ring[b, j, 0, m0]
+                        + sgn2 * se[b, mu, e, 0]
+                        + (c2 - sgn2) * se[b, mu, e, 1]
+                        + s2 * se[b, mu, e, 3]
+                    )
+            for o in odd_m_rev.dom:
+                mo = odd_m_rev[o]
+                if o == 0:
+                    so[b, mu, o, 0] = c_ring[b, j, 0, mo]
+                    so[b, mu, o, 1] = c_ring[b, j, 0, mo]
+                    so[b, mu, o, 2] = c_ring[b, j, 1, mo]
+                    so[b, mu, o, 3] = c_ring[b, j, 1, mo]
+                else:
+                    so[b, mu, o, 0] = (
+                        c_ring[b, j, 0, mo]
+                        + coef2 * so[b, mu, o - 1, 1]
+                        + sgn2 * so[b, mu, o - 1, 0]
+                    )
+                    so[b, mu, o, 1] = so[b, mu, o, 0] + sgn2 * so[b, mu, o - 1, 1]
+                    so[b, mu, o, 2] = (
+                        c_ring[b, j, 1, mo]
+                        + coef2 * so[b, mu, o - 1, 3]
+                        + sgn2 * so[b, mu, o - 1, 2]
+                    )
+                    so[b, mu, o, 3] = so[b, mu, o, 2] + sgn2 * so[b, mu, o - 1, 3]
+                if o == n_po - 1:
+                    oc = where(
+                        sgn2 > 0.0,
+                        so[b, mu, o, 0],
+                        2.0 * so[b, mu, o, 1] - so[b, mu, o, 0],
+                    )
+                    os_ = where(
+                        sgn2 > 0.0,
+                        2.0 * so[b, mu, o, 3] - so[b, mu, o, 2],
+                        so[b, mu, o, 2],
+                    )
+                    w_im[b, mu] = oc * c1 + os_ * s1
 
 
 @kernel
@@ -642,109 +751,194 @@ def taylor_e2e_split_y_kernel(
 def taylor_e2t_azimuthal_rec_kernel(
     v_re: Arr[Fin[n_boxes], Fin[n_exp], T_val],
     v_im: Arr[Fin[n_boxes], Fin[n_exp], T_val],
-    ring_mode_idx: Arr[Fin[n_lam], ring_modes, Fin[n_exp]],
-    phi_mode: Arr[Fin[n_exp], T_mat],
-    ring_scale: Arr[Fin[n_lam], T_mat],
-    ch_m_val: Arr[Fin[n_ch], T_mat],
-    ch_is_sin: Arr[Fin[n_ch], np.int32],
-    ch_is_imag: Arr[Fin[n_ch], np.int32],
-    d_ring: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_out],
+    ring_mode_rev_idx: Arr[Fin[n_lam], Fin[n_rmax], Fin[n_exp]],
+    ring_valid: Arr[Fin[n_lam], Fin[n_rmax], T_mat],
+    jm_ring: Arr[Fin[n_jm], Fin[n_lam]],
+    jm_is_odd: Arr[Fin[n_jm], np.int32],
+    reinsch_coeff: Arr[Fin[n_jm], T_mat],
+    reinsch_sgn: Arr[Fin[n_jm], T_mat],
+    cos_out_scale: Arr[Fin[n_jm], T_mat],
+    sin_out_scale: Arr[Fin[n_jm], T_mat],
+    d_out: Arr[Fin[n_boxes], Fin[2], Fin[n_jm], T_out],
 ):
-    """Adjoint azimuthal projection directly from 1D azimuthal angles.
+    """Single-launch adjoint azimuthal Reinsch Goertzel--Clenshaw recurrence.
 
-    Zero dense ``az_adj`` tables: reads only 1D ``phi_mode[mu]`` and evaluates
-    ``cos(m*phi), sin(m*phi)`` in registers.
+    Zero dense ``az_adj`` tables, zero trig calls, and zero bucket splits:
+    runs one stabilized zero-mod-2 contracted recurrence across all flattened
+    ``(ring, m)`` pairs per cone and writes coalesced cosine and sine outputs
+    directly.
     """
-    for b in d_ring.dom:
-        for j in d_ring.dom[b]:
-            for c in d_ring.dom[b, j]:
-                m_f = let(ch_m_val[c])
-                use_sin = ch_is_sin[c] != 0
-                use_im = ch_is_imag[c] != 0
-                d_ring[b, j, c] = ring_scale[j] * reduce_sum(
-                    where(
-                        use_sin,
-                        sin(m_f * phi_mode[ring_mode_idx[j, r]]),
-                        cos(m_f * phi_mode[ring_mode_idx[j, r]]),
-                    )
-                    * where(
-                        use_im,
-                        v_im[b, ring_mode_idx[j, r]],
-                        v_re[b, ring_mode_idx[j, r]],
-                    )
-                    for r in ring_mode_idx.dom[j]
+    n_rm = ring_mode_rev_idx.dom[0].size
+    st = Arr.zeros((d_out.dom.size, n_rm, jm_ring.dom.size, 2), dtype=T_out)
+    for b in d_out.dom:
+        for r in ring_mode_rev_idx.dom[0]:
+            for k in jm_ring.dom:
+                jl = jm_ring[k]
+                mu = ring_mode_rev_idx[jl, r]
+                xv = ring_valid[jl, r] * where(
+                    jm_is_odd[k] != 0, v_im[b, mu], v_re[b, mu]
                 )
+                coeff = reinsch_coeff[k]
+                sgn = reinsch_sgn[k]
+                if r == 0:
+                    st[b, r, k, 0] = xv
+                    st[b, r, k, 1] = xv
+                else:
+                    st[b, r, k, 0] = (
+                        xv
+                        + coeff * st[b, r - 1, k, 1]
+                        + sgn * st[b, r - 1, k, 0]
+                    )
+                    st[b, r, k, 1] = st[b, r, k, 0] + sgn * st[b, r - 1, k, 1]
+                if r == n_rm - 1:
+                    sv = st[b, r, k, 0]
+                    uv = st[b, r, k, 1]
+                    diff_u = where(sgn > 0.0, sv, 2.0 * uv - sv)
+                    sum_u = where(sgn > 0.0, 2.0 * uv - sv, sv)
+                    d_out[b, 0, k] = cos_out_scale[k] * diff_u
+                    d_out[b, 1, k] = sin_out_scale[k] * sum_u
 
 
 @kernel
 def taylor_e2t_radial_horner_kernel(
-    d_pos: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_val],
-    d_neg: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_val],
+    d_pos: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    d_neg: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    lam_pows: Arr[Fin[5], Fin[n_lam], T_mat],
     s_rho: Arr[Fin[n_lam], T_mat],
-    lam_pow_deg: Arr[Fin[n_lam], Fin[n_deg], T_mat],
-    slot_deg: Arr[Fin[n_rad], Fin[n_ch], Fin[n_deg]],
-    f_loc: Arr[Fin[n_boxes], Fin[2], Fin[n_rad], Fin[n_ch], T_out],
+    m_bits_lsb: Arr[Fin[5], Fin[n_m], np.int32],
+    r_valid_m: Arr[Fin[n_rad], Fin[n_m], T_mat],
+    f_loc: Arr[Fin[n_boxes], Fin[2], Fin[n_rad], Fin[2], Fin[n_m], T_out],
 ):
-    """Contract paired ``+d`` and ``-d`` radial rings into 2nd-order Taylor Fourier
-    slots.
+    """Contract paired ``+d`` and ``-d`` radial rings into 2nd-order Taylor
+    Fourier slots directly from 1D ``lam_pows`` via shared cos/sin powers.
     """
-    for b in f_loc.dom:
-        for r in f_loc.dom[b, 0]:
-            for c in f_loc.dom[b, 0, r]:
-                deg = slot_deg[r, c]
-                acc = scratch(Fin[2], dtype=T_out)
-                acc[0] = 0.0
-                acc[1] = 0.0
-                for j in d_pos.dom[b]:
-                    lp = lam_pow_deg[j, deg]
-                    dp = d_pos[b, j, c]
-                    dn = d_neg[b, j, c]
-                    acc[0] += lp * (dp + dn)
-                    acc[1] += (lp * s_rho[j]) * (dn - dp)
-                f_loc[b, 0, r, c] = acc[0]
-                f_loc[b, 1, r, c] = acc[1]
+    nr = f_loc.dom[0, 0].size
+    lp = Arr.zeros(
+        (d_pos.dom.size, d_pos.dom[0, 0].size, nr, d_pos.dom[0, 0, 0].size),
+        dtype=T_out,
+    )
+    for b in d_pos.dom:
+        for j in d_pos.dom[b, 0]:
+            for r in f_loc.dom[b, 0]:
+                for mi in d_pos.dom[b, 0, j]:
+                    if r == 0:
+                        lp[b, j, r, mi] = (
+                            where(m_bits_lsb[0, mi] != 0, lam_pows[0, j], 1.0)
+                            * where(m_bits_lsb[1, mi] != 0, lam_pows[1, j], 1.0)
+                            * where(m_bits_lsb[2, mi] != 0, lam_pows[2, j], 1.0)
+                            * where(m_bits_lsb[3, mi] != 0, lam_pows[3, j], 1.0)
+                            * where(m_bits_lsb[4, mi] != 0, lam_pows[4, j], 1.0)
+                        )
+                    else:
+                        lp[b, j, r, mi] = (
+                            lp[b, j, r - 1, mi]
+                            * lam_pows[1, j]
+                            * r_valid_m[r, mi]
+                        )
+                    lpv = lp[b, j, r, mi]
+                    lps = lpv * s_rho[j]
+                    r_rev = nr - 1 - r
+                    t0c = lpv * (d_pos[b, 0, j, mi] + d_neg[b, 0, j, mi])
+                    t1c = lps * (d_neg[b, 0, j, mi] - d_pos[b, 0, j, mi])
+                    t0s = lpv * (d_pos[b, 1, j, mi] + d_neg[b, 1, j, mi])
+                    t1s = lps * (d_neg[b, 1, j, mi] - d_pos[b, 1, j, mi])
+                    if j == 0:
+                        f_loc[b, 0, r_rev, 0, mi] = t0c
+                        f_loc[b, 1, r_rev, 0, mi] = t1c
+                        f_loc[b, 0, r_rev, 1, mi] = t0s
+                        f_loc[b, 1, r_rev, 1, mi] = t1s
+                    else:
+                        f_loc[b, 0, r_rev, 0, mi] += t0c
+                        f_loc[b, 1, r_rev, 0, mi] += t1c
+                        f_loc[b, 0, r_rev, 1, mi] += t0s
+                        f_loc[b, 1, r_rev, 1, mi] += t1s
 
 
 @kernel
 def taylor_e2t_biharmonic_radial_horner_kernel(
-    d_pos0: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_val],
-    d_neg0: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_val],
-    d_pos1: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_val],
-    d_neg1: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch], T_val],
+    d_pos0: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    d_neg0: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    d_pos1: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    d_neg1: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    lam_pows: Arr[Fin[5], Fin[n_lam], T_mat],
     s_rho: Arr[Fin[n_lam], T_mat],
-    lam_pow_deg: Arr[Fin[n_lam], Fin[n_deg], T_mat],
-    slot_deg: Arr[Fin[n_rad], Fin[n_ch], Fin[n_deg]],
-    f_loc: Arr[Fin[n_boxes], Fin[4], Fin[n_rad], Fin[n_ch], T_out],
+    m_bits_lsb: Arr[Fin[5], Fin[n_m], np.int32],
+    r_valid_m: Arr[Fin[n_rad], Fin[n_m], T_mat],
+    f_loc: Arr[Fin[n_boxes], Fin[4], Fin[n_rad], Fin[2], Fin[n_m], T_out],
 ):
     """Contract paired ``+d`` and ``-d`` 2-channel Biharmonic rings into 4th-order
-    slots.
+    slots directly from 1D ``lam_pows`` via shared cos/sin powers.
     """
-    for b in f_loc.dom:
-        for r in f_loc.dom[b, 0]:
-            for c in f_loc.dom[b, 0, r]:
-                deg = slot_deg[r, c]
-                acc = scratch(Fin[4], dtype=T_out)
-                acc[0] = 0.0
-                acc[1] = 0.0
-                acc[2] = 0.0
-                acc[3] = 0.0
-                for j in d_pos0.dom[b]:
-                    lp = lam_pow_deg[j, deg]
+    nr = f_loc.dom[0, 0].size
+    lp = Arr.zeros(
+        (d_pos0.dom.size, d_pos0.dom[0, 0].size, nr, d_pos0.dom[0, 0, 0].size),
+        dtype=T_out,
+    )
+    for b in d_pos0.dom:
+        for j in d_pos0.dom[b, 0]:
+            for r in f_loc.dom[b, 0]:
+                for mi in d_pos0.dom[b, 0, j]:
+                    if r == 0:
+                        lp[b, j, r, mi] = (
+                            where(m_bits_lsb[0, mi] != 0, lam_pows[0, j], 1.0)
+                            * where(m_bits_lsb[1, mi] != 0, lam_pows[1, j], 1.0)
+                            * where(m_bits_lsb[2, mi] != 0, lam_pows[2, j], 1.0)
+                            * where(m_bits_lsb[3, mi] != 0, lam_pows[3, j], 1.0)
+                            * where(m_bits_lsb[4, mi] != 0, lam_pows[4, j], 1.0)
+                        )
+                    else:
+                        lp[b, j, r, mi] = (
+                            lp[b, j, r - 1, mi]
+                            * lam_pows[1, j]
+                            * r_valid_m[r, mi]
+                        )
+                    lpv = lp[b, j, r, mi]
                     sr = s_rho[j]
                     sr2 = sr * sr
                     sr3 = sr2 * sr
-                    dp0 = d_pos0[b, j, c]
-                    dn0 = d_neg0[b, j, c]
-                    dp1 = d_pos1[b, j, c]
-                    dn1 = d_neg1[b, j, c]
-                    acc[0] += lp * (dp0 + dn0)
-                    acc[1] += (lp * sr) * ((dn0 - dn1) - (dp0 - dp1))
-                    acc[2] += (lp * sr2) * ((dp0 - 2.0 * dp1) + (dn0 - 2.0 * dn1))
-                    acc[3] += (lp * sr3) * ((dn0 - 3.0 * dn1) - (dp0 - 3.0 * dp1))
-                f_loc[b, 0, r, c] = acc[0]
-                f_loc[b, 1, r, c] = acc[1]
-                f_loc[b, 2, r, c] = acc[2]
-                f_loc[b, 3, r, c] = acc[3]
+                    r_rev = nr - 1 - r
+                    dp0c = d_pos0[b, 0, j, mi]
+                    dn0c = d_neg0[b, 0, j, mi]
+                    dp1c = d_pos1[b, 0, j, mi]
+                    dn1c = d_neg1[b, 0, j, mi]
+                    dp0s = d_pos0[b, 1, j, mi]
+                    dn0s = d_neg0[b, 1, j, mi]
+                    dp1s = d_pos1[b, 1, j, mi]
+                    dn1s = d_neg1[b, 1, j, mi]
+                    t0c = lpv * (dp0c + dn0c)
+                    t1c = (lpv * sr) * ((dn0c - dn1c) - (dp0c - dp1c))
+                    t2c = (lpv * sr2) * (
+                        (dp0c - 2.0 * dp1c) + (dn0c - 2.0 * dn1c)
+                    )
+                    t3c = (lpv * sr3) * (
+                        (dn0c - 3.0 * dn1c) - (dp0c - 3.0 * dp1c)
+                    )
+                    t0s = lpv * (dp0s + dn0s)
+                    t1s = (lpv * sr) * ((dn0s - dn1s) - (dp0s - dp1s))
+                    t2s = (lpv * sr2) * (
+                        (dp0s - 2.0 * dp1s) + (dn0s - 2.0 * dn1s)
+                    )
+                    t3s = (lpv * sr3) * (
+                        (dn0s - 3.0 * dn1s) - (dp0s - 3.0 * dp1s)
+                    )
+                    if j == 0:
+                        f_loc[b, 0, r_rev, 0, mi] = t0c
+                        f_loc[b, 1, r_rev, 0, mi] = t1c
+                        f_loc[b, 2, r_rev, 0, mi] = t2c
+                        f_loc[b, 3, r_rev, 0, mi] = t3c
+                        f_loc[b, 0, r_rev, 1, mi] = t0s
+                        f_loc[b, 1, r_rev, 1, mi] = t1s
+                        f_loc[b, 2, r_rev, 1, mi] = t2s
+                        f_loc[b, 3, r_rev, 1, mi] = t3s
+                    else:
+                        f_loc[b, 0, r_rev, 0, mi] += t0c
+                        f_loc[b, 1, r_rev, 0, mi] += t1c
+                        f_loc[b, 2, r_rev, 0, mi] += t2c
+                        f_loc[b, 3, r_rev, 0, mi] += t3c
+                        f_loc[b, 0, r_rev, 1, mi] += t0s
+                        f_loc[b, 1, r_rev, 1, mi] += t1s
+                        f_loc[b, 2, r_rev, 1, mi] += t2s
+                        f_loc[b, 3, r_rev, 1, mi] += t3s
 
 
 # ---------------------------------------------------------------------------
@@ -929,6 +1123,58 @@ def taylor_list34_csr_kernel(
                 y_out[dst_idx[t], r] = val
 
 
+@kernel
+def taylor_list34_csr_cpu_kernel(
+    x_src: Arr[Fin[n_src_boxes], Fin[n_in_dim], T_val],
+    case_mats_t: Arr[Fin[n_cases], Fin[n_in_dim], Fin[n_out_dim], T_mat],
+    pair_sbox: Arr[Fin[n_tgt_boxes], pairs, Fin[n_src_boxes]],
+    pair_case: Arr[Fin[n_tgt_boxes], pairs, Fin[n_cases]],
+    pair_scale: Arr[Fin[n_tgt_boxes], pairs, T_mat],
+    dst_idx: Arr[Fin[n_tgt_boxes], Distinct[Fin[n_out_boxes]]],
+    y_out: Arr[Fin[n_out_boxes], Fin[n_out_dim], T_out],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Unit-stride AXPY CPU variant of List-3 M2P / List-4 P2L CSR."""
+    for t in pair_sbox.dom:
+        dt = dst_idx[t]
+        if not accumulate:
+            for r in y_out.dom[0]:
+                y_out[dt, r] = 0.0
+        for j in pair_sbox.dom[t]:
+            s = pair_sbox[t, j]
+            cid = pair_case[t, j]
+            sc = pair_scale[t, j]
+            for c in x_src.dom[0]:
+                xv = let(sc * x_src[s, c])
+                for r in y_out.dom[0]:
+                    y_out[dt, r] += case_mats_t[cid, c, r] * xv
+
+
+@kernel
+def taylor_gather_box_weights_kernel(
+    src_weights: Arr[Fin[n_pts], T_val],
+    box_gidx: Arr[Fin[n_boxes], Fin[n_q], Fin[n_pts]],
+    x_src: Arr[Fin[n_boxes], Fin[n_q], T_out],
+):
+    """Gather canonical quadrature weights for active List-4 source boxes."""
+    for b in x_src.dom:
+        for q in x_src.dom[b]:
+            x_src[b, q] = src_weights[box_gidx[b, q]]
+
+
+@kernel
+def taylor_scatter_box_pot_kernel(
+    y_box: Arr[Fin[n_boxes], Fin[n_q], T_val],
+    box_gidx: Arr[Fin[n_boxes], Fin[n_q], Distinct[Fin[n_pts]]],
+    pot: Arr[Fin[n_pts], T_out],
+):
+    """Accumulate canonical List-3 per-box potentials into tree-ordered targets."""
+    for b in y_box.dom:
+        for q in y_box.dom[b]:
+            pot[box_gidx[b, q]] += y_box[b, q]
+
+
 # ---------------------------------------------------------------------------
 # 6. Checked Loopty CPU / GPU Schedules (Zero Strided R/W, Zero WARP_TAIL_WASTE)
 # ---------------------------------------------------------------------------
@@ -1062,23 +1308,68 @@ def taylor_sparse_apply_schedule(
     return sched.specialize(accumulate=bool(accumulate))
 
 
+def _parallel_2d_from_base(
+    base: Schedule,
+    outer_loop: Any,
+    inner_loop: Any,
+    transform_kind: str = "auto",
+    wg_size: int = 1,
+    outer_wg_size: int = 1,
+    *,
+    extra_group_loop: Any | None = None,
+) -> Schedule:
+    """Apply portable 2D CPU/GPU parallelization to an already-contracted
+    ``Schedule``."""
+    if transform_kind in ("auto", "cpu"):
+        return base.parallel_for((outer_loop, inner_loop), device=transform_kind)
+    if transform_kind != "gpu":
+        raise ValueError(
+            f"unknown transform_kind={transform_kind!r}; "
+            "expected 'auto', 'cpu', or 'gpu'"
+        )
+    in_wg = int(wg_size)
+    out_wg = int(outer_wg_size)
+    if in_wg < 1 or out_wg < 1:
+        raise ValueError(
+            f"wg_size and outer_wg_size must be >= 1, got "
+            f"{wg_size!r}, {outer_wg_size!r}"
+        )
+    if extra_group_loop is not None:
+        base = base.on_groups(extra_group_loop, axis=1 if in_wg == 1 else 2)
+    return base.parallel_for((outer_loop, inner_loop), local_size=(out_wg, in_wg))
+
+
 @lru_cache(maxsize=64)
 def taylor_t2e_radial_horner_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Return checked OpenCL schedule for ``taylor_t2e_radial_horner_kernel``."""
-    return parallel_2d(
-        taylor_t2e_radial_horner_kernel,
-        taylor_t2e_radial_horner_kernel.loops.b,
-        taylor_t2e_radial_horner_kernel.loops.c,
+    k = taylor_t2e_radial_horner_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .assume(k.n_ch_p <= 64)
+            .contract(
+                k.acc,
+                lambda b, j, r, c, g: (g, c),
+                registers=False,
+                memory="private",
+            )
+            .parallel_for((k.loops.b,), device="cpu")
+        )
+    base = (
+        Schedule(k, target="opencl")
+        .interchange(k.loops.c, k.loops.r)
+        .contract(k.acc, lambda b, j, r, c, g: g, registers=False)
+    )
+    return _parallel_2d_from_base(
+        base,
+        k.loops.b,
+        k.loops.c,
         transform_kind,
         wg_size,
         outer_wg_size,
-        extra_group_loop=(
-            taylor_t2e_radial_horner_kernel.loops.j
-            if transform_kind == "gpu"
-            else None
-        ),
+        extra_group_loop=k.loops.j if transform_kind == "gpu" else None,
     )
 
 
@@ -1089,18 +1380,32 @@ def taylor_t2e_biharmonic_radial_horner_schedule(
     """Return checked OpenCL schedule for
     ``taylor_t2e_biharmonic_radial_horner_kernel``.
     """
-    return parallel_2d(
-        taylor_t2e_biharmonic_radial_horner_kernel,
-        taylor_t2e_biharmonic_radial_horner_kernel.loops.b,
-        taylor_t2e_biharmonic_radial_horner_kernel.loops.c,
+    k = taylor_t2e_biharmonic_radial_horner_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .assume(k.n_ch_p <= 64)
+            .contract(
+                k.acc,
+                lambda b, j, r, c, g: (g, c),
+                registers=False,
+                memory="private",
+            )
+            .parallel_for((k.loops.b,), device="cpu")
+        )
+    base = (
+        Schedule(k, target="opencl")
+        .interchange(k.loops.c, k.loops.r)
+        .contract(k.acc, lambda b, j, r, c, g: g, registers=False)
+    )
+    return _parallel_2d_from_base(
+        base,
+        k.loops.b,
+        k.loops.c,
         transform_kind,
         wg_size,
         outer_wg_size,
-        extra_group_loop=(
-            taylor_t2e_biharmonic_radial_horner_kernel.loops.j
-            if transform_kind == "gpu"
-            else None
-        ),
+        extra_group_loop=k.loops.j if transform_kind == "gpu" else None,
     )
 
 
@@ -1109,8 +1414,21 @@ def taylor_t2e_azimuthal_rec_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Return checked OpenCL schedule for ``taylor_t2e_azimuthal_rec_kernel``."""
-    return parallel_2d(
-        taylor_t2e_azimuthal_rec_kernel,
+    base = (
+        Schedule(taylor_t2e_azimuthal_rec_kernel, target="opencl")
+        .contract(
+            taylor_t2e_azimuthal_rec_kernel.se,
+            lambda b, mu, e, q: q,
+            registers=False,
+        )
+        .contract(
+            taylor_t2e_azimuthal_rec_kernel.so,
+            lambda b, mu, o, q: q,
+            registers=False,
+        )
+    )
+    return _parallel_2d_from_base(
+        base,
         taylor_t2e_azimuthal_rec_kernel.loops.b,
         taylor_t2e_azimuthal_rec_kernel.loops.mu,
         transform_kind,
@@ -1232,60 +1550,103 @@ def taylor_e2t_azimuthal_rec_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Return checked OpenCL schedule for ``taylor_e2t_azimuthal_rec_kernel``."""
-    return parallel_2d(
-        taylor_e2t_azimuthal_rec_kernel,
-        taylor_e2t_azimuthal_rec_kernel.loops.b,
-        taylor_e2t_azimuthal_rec_kernel.loops.c,
+    k = taylor_e2t_azimuthal_rec_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .assume(k.n_jm <= 1536)
+            .contract(
+                k.st,
+                lambda b, r, k_idx, q: (q, k_idx),
+                registers=False,
+                memory="private",
+            )
+            .parallel_for((k.loops.b,), device="cpu")
+        )
+    base = (
+        Schedule(k, target="opencl")
+        .interchange(k.loops.k, k.loops.r)
+        .contract(k.st, lambda b, r, k_idx, q: q, registers=False)
+    )
+    return _parallel_2d_from_base(
+        base,
+        k.loops.b,
+        k.loops.k,
         transform_kind,
         wg_size,
         outer_wg_size,
-        extra_group_loop=(
-            taylor_e2t_azimuthal_rec_kernel.loops.j
-            if transform_kind == "gpu"
-            else None
-        ),
     )
 
 
 @lru_cache(maxsize=64)
 def taylor_e2t_radial_horner_schedule(
-    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+    transform_kind: str = "auto",
+    wg_size: int = 1,
+    outer_wg_size: int = 1,
 ) -> Schedule:
     """Return checked OpenCL schedule for ``taylor_e2t_radial_horner_kernel``."""
-    return parallel_2d(
-        taylor_e2t_radial_horner_kernel,
-        taylor_e2t_radial_horner_kernel.loops.b,
-        taylor_e2t_radial_horner_kernel.loops.c,
+    k = taylor_e2t_radial_horner_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .assume(k.n_m <= 32)
+            .contract(
+                k.lp,
+                lambda b, j, r, mi: mi,
+                registers=False,
+                memory="private",
+            )
+            .parallel_for((k.loops.b,), device="cpu")
+        )
+    base = (
+        Schedule(k, target="opencl")
+        .interchange(k.loops.mi, k.loops.j, k.loops.r)
+        .contract(k.lp, lambda b, j, r, mi: 0, registers=False)
+    )
+    return _parallel_2d_from_base(
+        base,
+        k.loops.b,
+        k.loops.mi,
         transform_kind,
         wg_size,
         outer_wg_size,
-        extra_group_loop=(
-            taylor_e2t_radial_horner_kernel.loops.r
-            if transform_kind == "gpu"
-            else None
-        ),
     )
 
 
 @lru_cache(maxsize=64)
 def taylor_e2t_biharmonic_radial_horner_schedule(
-    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+    transform_kind: str = "auto",
+    wg_size: int = 1,
+    outer_wg_size: int = 1,
 ) -> Schedule:
     """Return checked OpenCL schedule for
     ``taylor_e2t_biharmonic_radial_horner_kernel``.
     """
-    return parallel_2d(
-        taylor_e2t_biharmonic_radial_horner_kernel,
-        taylor_e2t_biharmonic_radial_horner_kernel.loops.b,
-        taylor_e2t_biharmonic_radial_horner_kernel.loops.c,
+    k = taylor_e2t_biharmonic_radial_horner_kernel
+    if transform_kind == "cpu":
+        return (
+            Schedule(k, target="opencl")
+            .assume(k.n_m <= 32)
+            .contract(
+                k.lp,
+                lambda b, j, r, mi: mi,
+                registers=False,
+                memory="private",
+            )
+            .parallel_for((k.loops.b,), device="cpu")
+        )
+    base = (
+        Schedule(k, target="opencl")
+        .interchange(k.loops.mi, k.loops.j, k.loops.r)
+        .contract(k.lp, lambda b, j, r, mi: 0, registers=False)
+    )
+    return _parallel_2d_from_base(
+        base,
+        k.loops.b,
+        k.loops.mi,
         transform_kind,
         wg_size,
         outer_wg_size,
-        extra_group_loop=(
-            taylor_e2t_biharmonic_radial_horner_kernel.loops.r
-            if transform_kind == "gpu"
-            else None
-        ),
     )
 
 
@@ -1367,7 +1728,13 @@ def taylor_list34_csr_schedule(
     *,
     accumulate: bool = False,
 ) -> Schedule:
-    """Return checked OpenCL schedule for ``taylor_list34_csr_kernel``."""
+    """Return checked OpenCL schedule for List-3 M2P / List-4 P2L CSR."""
+    if transform_kind == "cpu":
+        return (
+            Schedule(taylor_list34_csr_cpu_kernel, target="opencl")
+            .parallel_for(taylor_list34_csr_cpu_kernel.loops.t, device="cpu")
+            .specialize(accumulate=bool(accumulate))
+        )
     sched = parallel_2d(
         taylor_list34_csr_kernel,
         taylor_list34_csr_kernel.loops.t,
@@ -1377,6 +1744,36 @@ def taylor_list34_csr_schedule(
         outer_wg_size,
     )
     return sched.specialize(accumulate=bool(accumulate))
+
+
+@lru_cache(maxsize=64)
+def taylor_gather_box_weights_schedule(
+    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Return checked OpenCL schedule for ``taylor_gather_box_weights_kernel``."""
+    return parallel_2d(
+        taylor_gather_box_weights_kernel,
+        taylor_gather_box_weights_kernel.loops.b,
+        taylor_gather_box_weights_kernel.loops.q,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+    )
+
+
+@lru_cache(maxsize=64)
+def taylor_scatter_box_pot_schedule(
+    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Return checked OpenCL schedule for ``taylor_scatter_box_pot_kernel``."""
+    return parallel_2d(
+        taylor_scatter_box_pot_kernel,
+        taylor_scatter_box_pot_kernel.loops.b,
+        taylor_scatter_box_pot_kernel.loops.q,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1393,8 +1790,9 @@ _NON_INDEX_INT_ARGS: frozenset[str] = frozenset(
         "w_re_bits",
         "w_im_bits",
         "tgt_use_decay0",
-        "ch_is_sin",
-        "ch_is_imag",
+        "ch_bits_lsb",
+        "m_bits_lsb",
+        "jm_is_odd",
         "cid_fx",
         "cid_fy",
     }
@@ -1536,10 +1934,13 @@ __all__ = [
     "taylor_e2t_biharmonic_radial_horner_schedule",
     "taylor_e2t_radial_horner_kernel",
     "taylor_e2t_radial_horner_schedule",
+    "taylor_gather_box_weights_kernel",
+    "taylor_gather_box_weights_schedule",
     "taylor_l2l_apply_wh_kernel",
     "taylor_l2l_apply_wh_schedule",
     "taylor_l2p_volume_kernel",
     "taylor_l2p_volume_schedule",
+    "taylor_list34_csr_cpu_kernel",
     "taylor_list34_csr_kernel",
     "taylor_list34_csr_schedule",
     "taylor_m2m_apply_wh_kernel",
@@ -1550,6 +1951,8 @@ __all__ = [
     "taylor_octant_wh_forward_schedule",
     "taylor_p2m_volume_kernel",
     "taylor_p2m_volume_schedule",
+    "taylor_scatter_box_pot_kernel",
+    "taylor_scatter_box_pot_schedule",
     "taylor_sparse_apply_kernel",
     "taylor_sparse_apply_schedule",
     "taylor_svd_m2l_complex_csr_kernel",
