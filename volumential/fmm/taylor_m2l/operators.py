@@ -1461,13 +1461,14 @@ def _build_taylor_quadrature_cached(
         w_rad = np.array([1.0], dtype=np.float64)
         h_axes: tuple[np.ndarray, ...] = (np.ones(1, dtype=np.int32),)
     elif d == 2:
-        if kind == "laplace":
+        if kind in ("laplace", "laplace_2ch"):
             lam, s_dec, w_rad, bih_const_c = _build_laplace_2d_radial_nodes(tol)
         elif kind == "yukawa":
             lam, s_dec, w_rad = _build_yukawa_2d_radial_nodes(tol, kappa_b)
         else:
             raise ValueError(
-                f"2D exponential quadrature supports laplace/yukawa, got {kind!r}"
+                f"2D exponential quadrature supports laplace/laplace_2ch/yukawa, "
+                f"got {kind!r}"
             )
         ones_h = np.ones(int(lam.size), dtype=np.int32)
         h_axes = (ones_h, ones_h.copy())
@@ -1488,6 +1489,12 @@ def _build_taylor_quadrature_cached(
     elif kind == "biharmonic":
         lam, s_dec, w_rad, bih_const_c = _build_biharmonic_radial_nodes(tol)
         h_axes = _pick_azimuthal_ring_counts(lam, tol)
+    elif kind == "biharmonic_smooth":
+        from volumential.fmm.taylor_m2l._lifting import (
+            build_biharmonic_smooth_radial_nodes,
+        )
+
+        lam, s_dec, w_rad, h_axes = build_biharmonic_smooth_radial_nodes(tol)
     else:
         raise ValueError(
             f"exponential quadrature not supported for kind={kind!r}"
@@ -1793,7 +1800,9 @@ def _build_monomial_exp_ops_cached(
     if d not in (1, 2, 3):
         raise ValueError(f"unsupported dim={dim!r}; expected 1, 2, or 3")
     p = int(order)
-    pde_order = 4 if kind == "biharmonic" else 2
+    pde_order = (
+        4 if kind in ("biharmonic", "biharmonic_smooth", "laplace_2ch") else 2
+    )
     n_gamma = pde_order
     kb = param_key * box_extent_key if kind == "yukawa" else 0.0
     sigma_b = kb * kb if kind == "yukawa" else 0.0
@@ -2505,6 +2514,7 @@ def compute_m2l_memory_metrics(
     monomial_ops: MonomialExpOperators | None = None,
     svd_ops: SVDOperators | None = None,
     is_complex: bool = False,
+    lifting_extra_bytes: int = 0,
 ) -> dict[str, Any]:
     """Compute exact M2L table-bytes-per-box and FLOP-to-byte arithmetic intensity
     metrics.
@@ -2533,7 +2543,11 @@ def compute_m2l_memory_metrics(
             * dtype_bytes
         )
         total_table_bytes = (
-            round(monomial_ops.table_bytes_f64 * scale_dt) + sep_shift_bytes
+            round(
+                (monomial_ops.table_bytes_f64 + int(lifting_extra_bytes))
+                * scale_dt
+            )
+            + sep_shift_bytes
         )
         exp_bytes_per_box = int(2 * sum(mc_axes) * 2 * dtype_bytes)
         e2e_stream_bytes_per_box = float(

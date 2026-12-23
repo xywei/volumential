@@ -1314,25 +1314,32 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         )
         self.tree_indep = _TaylorTreeIndepProxy([self.kernel])
 
+        # Resolve symbolic plane-wave differential-operator lifting (Wave-12a)
+        from volumential.fmm.taylor_m2l._lifting import resolve_lifting_spec
+
+        self._lifting_spec = resolve_lifting_spec(self.parsed_kernel)
+
         # Resolve M2L mode
         mono_supported_kinds = {
             1: ("yukawa",),
             2: ("laplace", "yukawa"),
             3: ("laplace", "yukawa", "biharmonic"),
         }[self.dim]
+        supports_monomial = (
+            self.parsed_kernel.kind in mono_supported_kinds
+            or self._lifting_spec is not None
+        )
         if self.config.m2l_mode == "auto":
-            if self.parsed_kernel.kind in mono_supported_kinds:
+            if supports_monomial:
                 self.m2l_mode: Literal["monomial_exp", "svd"] = "monomial_exp"
             else:
                 self.m2l_mode = "svd"
         else:
-            if (
-                self.config.m2l_mode == "monomial_exp"
-                and self.parsed_kernel.kind not in mono_supported_kinds
-            ):
+            if self.config.m2l_mode == "monomial_exp" and not supports_monomial:
                 raise ValueError(
                     f"m2l_mode='monomial_exp' in {self.dim}D supports "
-                    f"{mono_supported_kinds}; use m2l_mode='svd' or 'auto' for "
+                    f"{mono_supported_kinds} and symbolically lifted kernels; "
+                    f"use m2l_mode='svd' or 'auto' for "
                     f"{self.parsed_kernel.kind!r}"
                 )
             self.m2l_mode = cast(
@@ -1352,7 +1359,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if (
                 self.m2l_mode == "monomial_exp"
                 and self.dim == 3
-                and self.parsed_kernel.kind == "biharmonic"
+                and (
+                    self.parsed_kernel.kind == "biharmonic"
+                    or (
+                        self._lifting_spec is not None
+                        and self._lifting_spec.base_kind == "biharmonic"
+                    )
+                )
                 and self.config.precision == "auto"
             )
             else float(self.config.tol)
@@ -1368,6 +1381,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._use_fp16_e2e: bool = (
             not self.is_complex
             and self.m2l_mode == "monomial_exp"
+            and self._lifting_spec is None
             and not (self.dim == 3 and self.parsed_kernel.kind == "biharmonic")
             and (
                 self.precision_report.resolved in ("fp16", "mixed")
@@ -1389,16 +1403,28 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         max_param_b = self.parsed_kernel.param_at_extent(
             self._root_extent * (0.5**ref_lev)
         )
-        self.order: int = (
-            select_taylor_m2l_order(
+        if self.config.order is None:
+            base_ord = select_taylor_m2l_order(
                 self.config.tol,
                 kind=self.parsed_kernel.kind,
                 param_b=max_param_b,
                 dim=self.dim,
             )
-            if self.config.order is None
-            else int(self.config.order)
-        )
+            if self._lifting_spec is not None and self._lifting_spec.deriv_order > 0:
+                if self.dim == 3:
+                    d_ord = self._lifting_spec.deriv_order
+                    if d_ord == 1:
+                        bump = 2
+                    elif self._lifting_spec.base_kind == "laplace":
+                        bump = 6
+                    else:
+                        bump = 4
+                else:
+                    bump = min(3, self._lifting_spec.deriv_order)
+                base_ord = min(24, base_ord + bump)
+            self.order: int = base_ord
+        else:
+            self.order = int(self.config.order)
         self._ref_basis: TaylorBasisSpec = self.basis_for_level(ref_lev)
         self.n_modes: int = self._ref_basis.n_modes
 
@@ -1446,17 +1472,33 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         # Pre-warm reference M2L operators at ref_lev for telemetry & fast first call
         ref_b = self._root_extent * (0.5**ref_lev)
         if self.m2l_mode == "monomial_exp":
+            mono_kind = (
+                self._lifting_spec.base_kind
+                if self._lifting_spec is not None
+                else self.parsed_kernel.kind
+            )
+            mono_kap = (
+                self._lifting_spec.kappa
+                if self._lifting_spec is not None
+                else self.parsed_kernel.param
+            )
+            mono_tol = (
+                float(self.config.tol) * self._lifting_spec.effective_tol_factor
+                if self._lifting_spec is not None
+                else float(self.config.tol)
+            )
             self._ref_mono_ops: MonomialLevelDeviceOps | None = (
                 upload_monomial_level_ops(
                     self.queue,
                     self.order,
-                    self.parsed_kernel.kind,
+                    mono_kind,
                     ref_b,
-                    self.parsed_kernel.param,
-                    self.config.tol,
+                    mono_kap,
+                    mono_tol,
                     self.work_dtype,
                     self._mono_ops_cache,
                     dim=self.dim,
+                    lifting_spec=self._lifting_spec,
                 )
             )
             self._ref_svd_ops: SVDLevelDeviceOps | None = None
@@ -1546,6 +1588,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     def memory_metrics(self) -> dict[str, Any]:
         """Return exact table-bytes-per-box and FLOP-to-byte telemetry."""
         avg_c = {1: 3.0, 2: 27.0, 3: 189.0}[self.dim]
+        lift_bytes = (
+            self._ref_mono_ops.lifting_ops.table_bytes_f64
+            if (
+                self._ref_mono_ops is not None
+                and self._ref_mono_ops.lifting_ops is not None
+            )
+            else 0
+        )
         return compute_m2l_memory_metrics(
             m2l_mode=self.m2l_mode,
             order=self.order,
@@ -1559,6 +1609,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 self._ref_svd_ops.ops if self._ref_svd_ops is not None else None
             ),
             is_complex=self.is_complex,
+            lifting_extra_bytes=lift_bytes,
         )
 
     # --- WranglerProtocol allocation & reordering ---
@@ -1966,16 +2017,32 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         mono_ops: MonomialLevelDeviceOps | None = None
         svd_ops: SVDLevelDeviceOps | None = None
         if self.m2l_mode == "monomial_exp":
+            mono_kind = (
+                self._lifting_spec.base_kind
+                if self._lifting_spec is not None
+                else self.parsed_kernel.kind
+            )
+            mono_kap = (
+                self._lifting_spec.kappa
+                if self._lifting_spec is not None
+                else self.parsed_kernel.param
+            )
+            mono_tol = (
+                float(self.config.tol) * self._lifting_spec.effective_tol_factor
+                if self._lifting_spec is not None
+                else float(self.config.tol)
+            )
             mono_ops = upload_monomial_level_ops(
                 self.queue,
                 self.order,
-                self.parsed_kernel.kind,
+                mono_kind,
                 b_l,
-                self.parsed_kernel.param,
-                self.config.tol,
+                mono_kap,
+                mono_tol,
                 self.work_dtype,
                 self._mono_ops_cache,
                 dim=self.dim,
+                lifting_spec=self._lifting_spec,
             )
         else:
             svd_ops = upload_svd_level_ops(
@@ -2417,7 +2484,12 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         is_bih = ops.n_gamma == 4
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
         one = dt.type(1.0)
-        g_scale = dt.type(ops.global_scale)
+        lifting_ops = mdev.lifting_ops
+        g_scale = dt.type(
+            lifting_ops.global_scale
+            if lifting_ops is not None
+            else ops.global_scale
+        )
 
         evt = cl.enqueue_marker(queue, wait_for=list(wait_for) or None)
 
@@ -2895,6 +2967,34 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             wait_for=[evt],
                         )
 
+                # Step 2b: Optional symbolic plane-wave differential lifting
+                if lifting_ops is not None:
+                    from volumential.fmm.taylor_m2l._lifting import (
+                        apply_cone_lifting_opencl,
+                    )
+
+                    evt = apply_cone_lifting_opencl(
+                        queue,
+                        lifting_ops,
+                        cone_id,
+                        tf,
+                        dt,
+                        v0_re,
+                        v0_im,
+                        w0_re,
+                        w0_im,
+                        v1_re=v1_re,
+                        v1_im=v1_im,
+                        out1_re=w1_re,
+                        out1_im=w1_im,
+                        wait_for=[evt],
+                    )
+                    e2t_v0_re, e2t_v0_im = w0_re, w0_im
+                    e2t_v1_re, e2t_v1_im = w1_re, w1_im
+                else:
+                    e2t_v0_re, e2t_v0_im = v0_re, v0_im
+                    e2t_v1_re, e2t_v1_im = v1_re, v1_im
+
                 # Step 3a: Single-launch Reinsch Goertzel-Clenshaw adjoint E2T
                 evt = launch_2d(
                     taylor_e2t_azimuthal_rec_schedule,
@@ -2904,8 +3004,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     n_b,
                     spec_3,
                     {
-                        "v_re": v0_re,
-                        "v_im": v0_im,
+                        "v_re": e2t_v0_re,
+                        "v_im": e2t_v0_im,
                         "ring_mode_rev_idx": mdev.ring_mode_rev_idx_dev[ax],
                         "ring_valid": mdev.ring_valid_dev[ax],
                         "jm_ring": mdev.jm_ring_dev,
@@ -2920,7 +3020,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 )
                 if is_bih:
                     assert (
-                        v1_re is not None and v1_im is not None and dr1 is not None
+                        e2t_v1_re is not None
+                        and e2t_v1_im is not None
+                        and dr1 is not None
                     )
                     evt = launch_2d(
                         taylor_e2t_azimuthal_rec_schedule,
@@ -2930,8 +3032,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         n_b,
                         spec_3,
                         {
-                            "v_re": v1_re,
-                            "v_im": v1_im,
+                            "v_re": e2t_v1_re,
+                            "v_im": e2t_v1_im,
                             "ring_mode_rev_idx": mdev.ring_mode_rev_idx_dev[ax],
                             "ring_valid": mdev.ring_valid_dev[ax],
                             "jm_ring": mdev.jm_ring_dev,
@@ -3054,9 +3156,24 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     wait_for=[evt],
                 )
 
-        # Analytic monopole C_const * M_0 correction across all List-2 cousins
-        # (used by 3D Biharmonic and 2D Laplace logarithmic constant)
-        if (
+        # Analytic monopole C_const * M_0 correction across List-2 cousins
+        if lifting_ops is not None:
+            from volumential.fmm.taylor_m2l._lifting import (
+                apply_cone_monopole_opencl,
+            )
+
+            evt = apply_cone_monopole_opencl(
+                queue,
+                lifting_ops,
+                plan_lv,
+                mdev,
+                mp_lev,
+                loc_lev,
+                transform=tf,
+                dt=dt,
+                wait_for=[evt],
+            )
+        elif (
             abs(ops.monopole_const) > 0.0
             and plan_lv.all_cousins_sbox_rows is not None
         ):

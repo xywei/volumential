@@ -142,6 +142,8 @@ class MonomialLevelDeviceOps:
     swap_y2z_t_col_dev: cla.Array
     swap_x2z_t_val_dev: cla.Array
     swap_x2z_t_col_dev: cla.Array
+    # Optional symbolic differential-operator lifting bundle
+    lifting_ops: Any = None
 
 
 @dataclass
@@ -190,6 +192,8 @@ class SVDLevelDeviceOps:
     swap_y2z_t_col_dev: cla.Array
     swap_x2z_t_val_dev: cla.Array
     swap_x2z_t_col_dev: cla.Array
+    # Optional symbolic differential-operator lifting bundle
+    lifting_ops: Any = None
 
 
 @dataclass
@@ -306,12 +310,22 @@ def upload_monomial_level_ops(
     cache: dict[tuple[Any, ...], MonomialLevelDeviceOps],
     *,
     dim: int = 3,
+    lifting_spec: Any = None,
 ) -> MonomialLevelDeviceOps:
     """Build (or fetch from *cache*) device-resident ``monomial_exp`` tables."""
     d = int(dim)
     dt = np.dtype(work_dtype)
     b_key = float(f"{float(box_extent):.12g}")
-    key = (d, int(order), kind, b_key, float(kappa), float(tol), dt.str)
+    key = (
+        d,
+        int(order),
+        kind,
+        b_key,
+        float(kappa),
+        float(tol),
+        dt.str,
+        lifting_spec,
+    )
     hit = cache.get(key)
     if hit is not None:
         return hit
@@ -512,6 +526,14 @@ def upload_monomial_level_ops(
         dv_sgn_l.append(vs)
         dd3_l.append(d3)
 
+    lifting_ops_dev: Any = None
+    if lifting_spec is not None:
+        from volumential.fmm.taylor_m2l._lifting import upload_monomial_lifting_ops
+
+        lifting_ops_dev = upload_monomial_lifting_ops(
+            queue, lifting_spec, rule, box_extent, dt
+        )
+
     built = MonomialLevelDeviceOps(
         ops=ops,
         work_dtype=dt,
@@ -586,6 +608,7 @@ def upload_monomial_level_ops(
         swap_x2z_t_col_dev=cla.to_device(
             queue, np.ascontiguousarray(ops.swap_x2z_t_col, dtype=np.int32)
         ),
+        lifting_ops=lifting_ops_dev,
     )
     cache[key] = built
     return built
