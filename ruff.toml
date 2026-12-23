@@ -202,6 +202,9 @@ line-ending = "lf"
 "volumential/tables/__init__.py" = ["E501"]
 "volumential/tables/cache.py" = ["B010", "E501", "F401", "I001", "SIM105"]
 "volumential/tables/duffy.py" = ["E501", "I001"]
+# F821: ruff does not see that a kernel's bare annotation ``x: Arr[...]``
+# declares a work array.
+"volumential/tables/identity/family_kernels.py" = ["F821", "N803", "N806"]
 "volumential/tables/list1.py" = [
     "E501", "I001", "N803", "N806", "N815", "PLR5501", "RUF046",
 ]

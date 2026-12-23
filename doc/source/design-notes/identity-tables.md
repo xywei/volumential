@@ -721,6 +721,71 @@ of the payload preparation (about 90 to 106 s at order 14 on a Haswell-class
 host with 4 threads), which checks every entry of the table
 ({ref}`identity-attained-order-end-to-end`).
 
+(identity-tables-family)=
+## One description for a family of kernels (pilot)
+
+{mod}`volumential.tables.identity.family` builds 3D tables from a description
+of the kernel instead of a class per kernel. No default uses it. A member is a
+combination of terms $c\, d^\beta r^p$ in the offset $d = u - \xi$, all of one
+degree of homogeneity, made by differentiation and sums:
+
+```python
+from volumential.kernels.free_space import stokes_velocity
+from volumential.tables.identity.family import build_family_table, power
+
+mu = 1.0
+stokeslet_xy = power(1).diff(0).diff(1) / (8 * math.pi * mu)
+table, _ = build_family_table(stokeslet_xy, stokes_velocity(3, 0, 1, mu=mu), 5)
+```
+
+The rest follows from the terms. The Euler identity holds for each member with
+the coefficient $3 + \deg G + |\alpha|$. On a line along the axis $l$ at
+distance $\delta$ from the target, $d_l^2 = r^2 - \delta^2$ turns every term
+into one of three primitives, $1/r$, $\delta d_l / r^3$ and $\delta^2 / r^3$,
+times cosines of the offsets across the line, all at most one in size
+({func}`~volumential.tables.identity.family.line_combination`). So a face by
+Gauss quadrature and closed forms is one Loopty kernel that takes the
+coefficients as an argument, and a new member needs neither new numerical code
+nor a compilation. The terms the pilot covers are $1/r$, $r$ and $d_j d_k /
+r^3$; any other is refused.
+
+The function {func}`~volumential.tables.identity.family.combination` solves for
+the coefficients of a kernel in a set of base kernels by matching terms, and
+finds those of the
+{ref}`Stokeslet and Kelvin recipes <identity-tables-stokeslet-kelvin>`.
+
+Routes, symmetry and layout are the builder's own. Two choices differ in the
+numerics. Every target of a line gets the forward and the backward recurrence
+for $Q_b(\lambda)$ and takes one of them, by the same limit on $\rho(\lambda)$ as
+before. That limit bounds $\rho$ from below where the backward one is used, so
+one depth, about $7 q$, serves every target. And the moments of the second
+derivatives on faces next to the target, where the planner takes the
+recurrence, are still computed by
+{mod}`~volumential.tables.identity.second_derivatives`.
+
+Against the stored references, at orders 3, 5, 8, 12 and 16 and for $1/r$, $r$
+and the six second derivatives of $r$, the largest error is that of the
+builder: between 0.7 and 1.2 times as large in every one of the 40 cases, at
+most 1.1e-13 of the table scale. With one thread on a 2013 Xeon whole tables
+take the times below (medians, in seconds; the kernels already compiled).
+
+| Order | Laplace | Biharmonic | Biharmonic-Dxx | Biharmonic-Dxy |
+| --- | --- | --- | --- | --- |
+| 5, builder | 0.55 | 0.67 | 1.50 | 1.69 |
+| 5, pilot | 0.17 | 0.18 | 0.40 | 0.47 |
+| 8, builder | 2.5 | 3.2 | 6.2 | 8.0 |
+| 8, pilot | 0.83 | 0.94 | 1.9 | 2.6 |
+| 12, builder | 13.5 | 15.8 | 33.9 | 49.0 |
+| 12, pilot | 5.4 | 5.9 | 11.9 | 19.0 |
+| 16, builder | 52 | 57 | 142 | 202 |
+| 16, pilot | 26 | 26 | 59 | 102 |
+
+The first table in a process also pays for checking and loading the kernels:
+about 30 seconds the first time on a machine, and 7 to 8 seconds in every later
+process. So a process that builds one table is served faster by the builder up
+to order 8, and about equally at order 12 for the two potentials. Peak
+memory is that of the builder, within 8 percent: the table's own arrays.
+
 ## How the package is organised
 
 The code separates the three things a table depends on:

@@ -34,6 +34,10 @@ kernels and source regions are added without reshaping it:
   derivatives of the biharmonic kernels, which depend on the direction;
 * :mod:`~volumential.tables.identity.third_derivatives`: their third target
   derivatives;
+* :mod:`~volumential.tables.identity.family`: a pilot that derives a 3D
+  builder from a description of the kernel and computes it with the Loopty
+  kernels of :mod:`~volumential.tables.identity.family_kernels`; no default
+  uses it;
 * :mod:`~volumential.tables.identity.layout`: the conversion to
   :class:`~volumential.tables.table.NearFieldInteractionTable`'s layout and
   the public entry points.
@@ -68,8 +72,8 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
 }
 
 _SUBMODULES = frozenset(
-    (*_EXPORTS, "gradients", "legendre", "planar_routes", "second_derivatives",
-     "third_derivatives")
+    (*_EXPORTS, "family", "family_kernels", "gradients", "legendre",
+     "planar_routes", "second_derivatives", "third_derivatives")
 )
 
 _EXPORT_MAP: dict[str, str] = {
