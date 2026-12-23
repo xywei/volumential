@@ -120,6 +120,26 @@ Module map
     standalone ``finufft`` periodic spectral convolution hook.
   * :mod:`volumential.fmm.list4` — 1D separable sum-factorized List 4 source
     upsampling and precomputed geometry-group Loopty P2L evaluation.
+  * :mod:`volumential.fmm.taylor_m2l` — Wave-11 symbolic PDE-compressed
+    Cartesian Taylor 6-cone volume FMM engine (8x octant Walsh--Hadamard
+    M2M/L2L, degree-block Cartesian axis swaps, flagship register-resident
+    ``monomial_exp`` and universal ``svd`` M2L compressors):
+
+    * :mod:`volumential.fmm.taylor_m2l.basis` — universal PDE-compressed
+      Cartesian Taylor basis, :math:`O(N^3)` derivative recurrences, octant
+      M2M/L2L, and axis swaps.
+    * :mod:`volumential.fmm.taylor_m2l.operators` — 6-cone partitioning,
+      separable ``monomial_exp`` and parity-blocked ``svd`` operators, and
+      FLOP-to-byte telemetry.
+    * :mod:`volumential.fmm.taylor_m2l.kernels` — ``Real``-polymorphic Loopty
+      kernels and checked CPU/GPU schedules.
+    * :mod:`volumential.fmm.taylor_m2l.plans` — device operator uploads,
+      CGR99 merge-shift plans, and hierarchy plans.
+    * :mod:`volumential.fmm.taylor_m2l.engine` —
+      :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LConfig`,
+      :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LFarFieldEngine`,
+      :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LPDEConformingEngine`,
+      and :func:`~volumential.fmm.taylor_m2l.engine.make_taylor_m2l_solver`.
   * :mod:`volumential.fmm.pde_conforming` — PDE-conforming target basis,
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
     :math:`\ell_2` source compression for Sumpy and FMMLib wranglers:
