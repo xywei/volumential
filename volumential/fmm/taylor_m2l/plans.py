@@ -619,7 +619,12 @@ def _kernel_axis_refl_signs(
 ) -> tuple[float, float, float]:
     """Return kernel reflection parity ``(sgn_u, sgn_v, sgn_d)`` in local cone
     frame."""
-    if parsed.tensor_comps and len(parsed.tensor_comps) == 2:
+    if parsed.kind == "stresslet" and len(parsed.tensor_comps) == 3:
+        g_sgns = [
+            (-1.0 if sum(1 for c in parsed.tensor_comps if c == a) % 2 else 1.0)
+            for a in range(parsed.dim)
+        ]
+    elif parsed.tensor_comps and len(parsed.tensor_comps) == 2:
         ic, jc = parsed.tensor_comps
         g_sgns = [
             (-1.0 if ((ic == a) != (jc == a)) else 1.0) for a in range(parsed.dim)

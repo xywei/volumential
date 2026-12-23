@@ -1370,23 +1370,23 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
             else float(self.config.tol)
         )
-        self.precision_report: PrecisionReport = resolve_precision(
-            self.config.precision,
-            eps=eff_prec_tol,
-            has_fp16=True,
-            dtype=self.real_dtype,
-            is_complex=self.is_complex,
-            policy=policy,
-        )
-        self._use_fp16_e2e: bool = (
+        supports_fp16_e2e = (
             not self.is_complex
             and self.m2l_mode == "monomial_exp"
             and self._lifting_spec is None
             and not (self.dim == 3 and self.parsed_kernel.kind == "biharmonic")
-            and (
-                self.precision_report.resolved in ("fp16", "mixed")
-                or self.config.precision in ("fp16_mixed", "fp16", "mixed")
-            )
+        )
+        self.precision_report: PrecisionReport = resolve_precision(
+            self.config.precision,
+            eps=eff_prec_tol,
+            has_fp16=supports_fp16_e2e,
+            dtype=self.real_dtype,
+            is_complex=self.is_complex,
+            policy=policy,
+        )
+        self._use_fp16_e2e: bool = supports_fp16_e2e and (
+            self.precision_report.resolved in ("fp16", "mixed")
+            or self.config.precision in ("fp16_mixed", "fp16", "mixed")
         )
         if self.precision_report.resolved == "fp64" and not self._use_fp16_e2e:
             self.precision_mode: str = "fp64"

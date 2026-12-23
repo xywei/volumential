@@ -123,15 +123,16 @@ class ParsedTaylorKernel:
     tensor_comps: tuple[int, ...]
     kernel_extra_kwargs: tuple[tuple[str, Any], ...]
     dim: int = 3
+    pde_shift_sign: int = 0
 
     def sigma_at_extent(self, box_extent: float) -> float:
         """Return dimensionless 2nd-order PDE shift :math:`\\sigma_b` at
         *box_extent*.
         """
-        if self.kind == "yukawa":
+        if self.kind == "yukawa" or self.pde_shift_sign > 0:
             kb = self.param * float(box_extent)
             return kb * kb
-        if self.kind == "helmholtz":
+        if self.kind == "helmholtz" or self.pde_shift_sign < 0:
             kb = self.param * float(box_extent)
             return -(kb * kb)
         return 0.0
@@ -574,6 +575,7 @@ def parse_taylor_kernel(
     base_name = type(base_knl).__name__.lower()
     deriv_pde_order = 0
     deriv_param = 0.0
+    deriv_shift_sign = 0
     if has_deriv and k_dim in (2, 3):
         if "laplace" in base_name:
             deriv_pde_order = 2
@@ -584,10 +586,17 @@ def parse_taylor_kernel(
                 kkw.setdefault(lam_name, kap)
                 deriv_pde_order = 2
                 deriv_param = kap
+                deriv_shift_sign = 1
         elif "biharmonic" in base_name:
             deriv_pde_order = 4
 
-    is_cplx = bool(getattr(kernel, "is_complex_valued", False))
+    # YukawaKernel inherits is_complex_valued=True from HelmholtzKernel in sumpy
+    # even though exp(-lam * r) / (4*pi*r) and all its derivatives are real.
+    is_cplx = (
+        False
+        if deriv_shift_sign > 0
+        else bool(getattr(kernel, "is_complex_valued", False))
+    )
     return ParsedTaylorKernel(
         kernel=kernel,
         kind="symbolic",
@@ -602,6 +611,7 @@ def parse_taylor_kernel(
         tensor_comps=(),
         kernel_extra_kwargs=tuple(sorted(kkw.items())),
         dim=k_dim,
+        pde_shift_sign=deriv_shift_sign,
     )
 
 

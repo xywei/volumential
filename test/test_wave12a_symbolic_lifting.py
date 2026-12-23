@@ -273,6 +273,39 @@ def test_symbolic_diff_op_algebra_and_divergence_free_symbols() -> None:
     assert lifting_spec_kelvin_elasticity(3, 0, 1, nu=0.25).n_channels == 2
     assert lifting_spec_stresslet(3, 0, 1, 2).n_channels == 2
 
+    # Tiny nonzero coefficients must NOT be dropped during canonicalization
+    tiny_op = 1e-16 * diff_op_partial(3, 0, 1)
+    assert not tiny_op.is_zero
+    assert len(tiny_op.terms) == 1
+    assert tiny_op.terms[0][1] == 1e-16
+    tiny_k = LiftedKernel(sk.LaplaceKernel(3), tiny_op, scale=1e16)
+    pts_probe = np.array([[1.5, -0.7, 0.9]], dtype=np.float64)
+    val_tiny = eval_kernel_direct(parse_taylor_kernel(tiny_k), pts_probe)
+    val_unit = eval_kernel_direct(
+        parse_taylor_kernel(sk.AxisTargetDerivative(0, sk.LaplaceKernel(3))),
+        pts_probe,
+    )
+    assert np.allclose(val_tiny, val_unit, rtol=1e-12, atol=1e-15)
+
+    # Yukawa derivative preserves nonzero sigma_at_extent while staying symbolic
+    pk_yk_dx = parse_taylor_kernel(
+        sk.AxisTargetDerivative(0, sk.YukawaKernel(3)),
+        kernel_extra_kwargs={"lam": 2.0},
+    )
+    assert pk_yk_dx.kind == "symbolic"
+    assert pk_yk_dx.pde_order == 2
+    assert abs(pk_yk_dx.sigma_at_extent(0.5) - 1.0) < 1e-14
+
+    # Stresslet SVD reflection signs follow occurrence parity (-1)^n_a
+    from volumential.fmm.taylor_m2l.plans import _kernel_axis_refl_signs
+
+    pk_t002 = parse_taylor_kernel(
+        _STRESS_CLS(3, 0, 0, 2), kernel_extra_kwargs={"mu": 1.0}
+    )
+    assert _kernel_axis_refl_signs(pk_t002, 0) == (1.0, 1.0, -1.0)
+    assert _kernel_axis_refl_signs(pk_t002, 1) == (-1.0, 1.0, 1.0)
+    assert _kernel_axis_refl_signs(pk_t002, 2) == (1.0, -1.0, 1.0)
+
 
 # ---------------------------------------------------------------------------
 # 2. Formal Loopty Verification (IslOracle, lanky, assert_perf_budget, C ISA)
@@ -1200,3 +1233,60 @@ def test_3d_stokeslet_kelvin_gradient_stresslet_lifted_parity(
             backend=backends[-1],
         )
         assert _rel_l2(pot_c[sample_u], ref_c) < 1e-9
+
+        # 3D Yukawa derivative preserves PDE shift sigma_at_extent (> 0)
+        yk_dx = sk.AxisTargetDerivative(0, sk.YukawaKernel(3))
+        ref_yk = exact_ff(yk_dx, {"lam": 2.0}, src_comp=0)
+        pot_yk, _ = _eval_single_far_field(
+            queue,
+            plan,
+            q_order,
+            fw_comps[0],
+            yk_dx,
+            {"lam": 2.0},
+            tol=1e-9,
+            precision="fp64",
+            backend=backends[-1],
+        )
+        assert _rel_l2(pot_yk[sample_u], ref_yk) < 1e-9
+
+        # Explicit fp16_mixed on lifted path reports accurate fp32 fallback
+        eng_fp16_fb = TaylorM2LFarFieldEngine(
+            queue,
+            plan,
+            quad_order=q_order,
+            config=TaylorM2LConfig(
+                tol=1e-3,
+                m2l_mode="monomial_exp",
+                precision="fp16_mixed",
+                list4_upsampling=1.0,
+                backend=backends[-1],  # type: ignore[arg-type]
+            ),
+            dtype=np.float32,
+            kernel=_STOKES_CLS(3, 0, 1),
+            kernel_extra_kwargs={"mu": 1.0},
+        )
+        assert eng_fp16_fb.precision_mode == "fp32"
+        assert eng_fp16_fb.precision_report.resolved == "fp32"
+
+        # VectorLiftedTaylorM2LEngine rejects mismatched grids with ValueError
+        with pytest.raises(ValueError, match="incompatible"):
+            lifting_mod.VectorLiftedTaylorM2LEngine(
+                queue,
+                plan,
+                quad_order=q_order,
+                kernels_grid=(
+                    (
+                        sk.AxisTargetDerivative(0, sk.LaplaceKernel(3)),
+                        _STOKES_CLS(3, 0, 1),
+                    ),
+                ),
+                specs_grid=(
+                    (
+                        lifting_mod.lifting_spec_from_diff_op(
+                            diff_op_partial(3, 0, 1), base_kind="laplace"
+                        ),
+                        lifting_spec_stokeslet(3, 0, 1, mu=1.0),
+                    ),
+                ),
+            )

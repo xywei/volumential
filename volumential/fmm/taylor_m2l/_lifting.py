@@ -103,7 +103,7 @@ def _canonicalize_diff_terms(
         acc[key] = acc.get(key, 0.0) + float(coeff)
     return tuple(
         sorted(
-            ((k, v) for k, v in acc.items() if abs(v) > 1e-15),
+            ((k, v) for k, v in acc.items() if v != 0.0),
             key=lambda kv: (sum(kv[0]), kv[0]),
         )
     )
@@ -1948,6 +1948,7 @@ class VectorLiftedTaylorM2LEngine:
         kernel_extra_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Initialize the shared-``T2E``/``E2E`` vector lifted engine."""
+        from volumential.fmm.taylor_m2l.basis import parse_taylor_kernel
         from volumential.fmm.taylor_m2l.engine import (
             TaylorM2LConfig,
             TaylorM2LFarFieldEngine,
@@ -1963,9 +1964,63 @@ class VectorLiftedTaylorM2LEngine:
         self.kernels_grid: tuple[tuple[Any, ...], ...] = tuple(
             tuple(row) for row in kernels_grid
         )
+        if len(self.kernels_grid) != self.n_out or any(
+            len(r) != self.n_src for r in self.specs_grid
+        ) or any(len(r) != self.n_src for r in self.kernels_grid):
+            raise ValueError(
+                "specs_grid and kernels_grid must be rectangular with identical "
+                "shape (n_out, n_src)"
+            )
         spec0 = self.specs_grid[0][0]
         self.dim: int = spec0.dim
         self.n_channels: int = spec0.n_channels
+        for i in range(self.n_out):
+            for j in range(self.n_src):
+                sp_ij = self.specs_grid[i][j]
+                if (
+                    sp_ij.dim != spec0.dim
+                    or sp_ij.n_channels != spec0.n_channels
+                    or sp_ij.base_kind != spec0.base_kind
+                    or sp_ij.pde_order != spec0.pde_order
+                    or abs(sp_ij.kappa - spec0.kappa) > 1e-14
+                ):
+                    raise ValueError(
+                        f"specs_grid[{i}][{j}] ({sp_ij.label!r}) is incompatible "
+                        f"with anchor spec {spec0.label!r}: expected "
+                        f"(dim={spec0.dim}, n_channels={spec0.n_channels}, "
+                        f"base_kind={spec0.base_kind!r}, "
+                        f"pde_order={spec0.pde_order}, kappa={spec0.kappa}), got "
+                        f"(dim={sp_ij.dim}, n_channels={sp_ij.n_channels}, "
+                        f"base_kind={sp_ij.base_kind!r}, "
+                        f"pde_order={sp_ij.pde_order}, kappa={sp_ij.kappa})"
+                    )
+        anchor_parsed = parse_taylor_kernel(
+            self.kernels_grid[0][0],
+            kernel_extra_kwargs=kernel_extra_kwargs,
+        )
+        for i in range(self.n_out):
+            for j in range(self.n_src):
+                pk_ij = parse_taylor_kernel(
+                    self.kernels_grid[i][j],
+                    kernel_extra_kwargs=kernel_extra_kwargs,
+                )
+                if (
+                    pk_ij.dim != anchor_parsed.dim
+                    or pk_ij.pde_order != anchor_parsed.pde_order
+                    or abs(
+                        pk_ij.sigma_at_extent(1.0)
+                        - anchor_parsed.sigma_at_extent(1.0)
+                    )
+                    > 1e-14
+                ):
+                    raise ValueError(
+                        f"kernels_grid[{i}][{j}] has basis "
+                        f"(dim={pk_ij.dim}, pde_order={pk_ij.pde_order}, "
+                        f"sigma={pk_ij.sigma_at_extent(1.0)}) incompatible with "
+                        f"anchor basis (dim={anchor_parsed.dim}, "
+                        f"pde_order={anchor_parsed.pde_order}, "
+                        f"sigma={anchor_parsed.sigma_at_extent(1.0)})"
+                    )
 
         cfg = TaylorM2LConfig(m2l_mode="monomial_exp") if config is None else config
         # Anchor engine provides tree, traversal, basis, P2M/M2M/L2L/L2P, and
