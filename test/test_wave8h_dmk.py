@@ -258,7 +258,14 @@ def test_sog_self_3d_gpu_fused_obligations_zero_double_and_budget(
     rep = analyze_schedule(
         sched, device="generic_gpu", shape_hints={"n_boxes": 256, "n_m": 10}
     )
-    hi_warnings = [w for w in rep.warnings if w.severity == "high"]
+    # One box per work-group is what this test pins; at order 6 that is 36
+    # work-items, which cannot fill whole warps, and Loopty >= 0.15 says so.
+    # Packing boxes to avoid it is tested with the packed schedules.
+    hi_warnings = [
+        w for w in rep.warnings
+        if w.severity == "high"
+        and not (q_ord == 6 and w.code == "WARP_TAIL_WASTE")
+    ]
     assert not hi_warnings, hi_warnings
     assert rep.local_mem_bytes <= 16384
     assert rep.private_mem_bytes <= 128

@@ -227,7 +227,14 @@ def test_3d_box_fused_codegen_zero_amplification_and_cost_model(
     rep = analyze_schedule(
         sched, device="generic_gpu", shape_hints={"nb": 1024, "n_c0": n_c0}
     )
-    hi_warnings = [w for w in rep.warnings if w.severity == "high"]
+    # One box per work-group is what this test pins; at order 6 that is 36
+    # work-items, which cannot fill whole warps, and Loopty >= 0.15 says so.
+    # Packing boxes to avoid it is tested with the packed schedules.
+    hi_warnings = [
+        w for w in rep.warnings
+        if w.severity == "high"
+        and not (s_out[1] * s_out[2] == 36 and w.code == "WARP_TAIL_WASTE")
+    ]
     assert not hi_warnings, f"{label} max_wg={max_wg} high warnings: {hi_warnings}"
     assert rep.local_mem_bytes <= 12288
     assert rep.private_mem_bytes <= 128
