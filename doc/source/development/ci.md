@@ -186,7 +186,7 @@ move.
 
 | Job | What it does |
 | --- | --- |
-| Testing (macOS) | the suite on macOS, serially and without coverage (with it, the suite took 81 of the job's 90 minutes); installs `pyopencl` with `--no-binary pyopencl`, because PyPI's macOS wheel links Apple's OpenCL framework, which cannot load PoCL, while a build from the sdist links the conda environment's ICD loader, as conda-forge's own does; gives PoCL's worker threads the 8 MiB stack they get on Linux (below) |
+| Testing (macOS, shard) | the suite on macOS in two shards on two runners, `wave` (the `test_wave*.py` files) and `rest` (every other file), each serially and without coverage (in one job, the suite was at 96% when the 90 minutes ran out on 2026-12-23); installs `pyopencl` with `--no-binary pyopencl`, because PyPI's macOS wheel links Apple's OpenCL framework, which cannot load PoCL, while a build from the sdist links the conda environment's ICD loader, as conda-forge's own does; gives PoCL's worker threads the 8 MiB stack they get on Linux (below) |
 | Full Accuracy Tests | scheduled or manual only — collects **and** runs the `full_accuracy` marker on the PoCL CPU, and fails if any of it skips |
 | Testing (Linux, dependency heads) | scheduled or manual only — moves the Git pins, `pyfmmlib`'s included, to the heads of their repositories and runs the `Testing (Linux)` suite there, in the same five shards |
 | Examples | the maintained examples at full settings, with a cached Laplace 3D table |

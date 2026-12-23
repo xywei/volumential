@@ -22,10 +22,19 @@ env:
   PYOPENCL_TEST: 'portable:0'
 
 jobs:
+  # Two shards on two runners.  Serially, the whole suite no longer fits: on
+  # 2026-12-23 it was at 96% after 90 minutes.  "wave" takes the
+  # test_wave*.py files (about 40 minutes of that run), "rest" every other
+  # file (about 45), so that a new test file always lands in one of them.
   pytest_mac:
-    name: Testing (macOS)
+    name: Testing (macOS, ${{ matrix.shard }})
     runs-on: macos-latest
     timeout-minutes: 90
+    strategy:
+      # Each shard reports all of its tests whatever the other does.
+      fail-fast: false
+      matrix:
+        shard: [wave, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
@@ -146,9 +155,14 @@ jobs:
           export LANG=en_US.UTF-8
           export PYOPENCL_CTX="portable:0"
 
-          # No coverage: nothing reads the report, and with it the serial
-          # suite took 81 of the job's 90 minutes on the 3-core runner.
-          export PYTEST_FLAGS=""
+          # No coverage: nothing reads the report, and it slows the tests.
+          # test_py_project passes these flags unquoted, so no
+          # argument may contain a space.  -k matches the test's file name too.
+          case "${{ matrix.shard }}" in
+            wave) export PYTEST_FLAGS="-k test_wave" ;;
+            rest) export PYTEST_FLAGS="--ignore-glob=test_wave*.py" ;;
+            *) echo "::error::unknown shard"; exit 2 ;;
+          esac
           export CISUPPORT_PARALLEL_PYTEST=no
           export CI_TEST_CONDA_PREFIX="$CONDA_PREFIX"
           export CPATH="${CI_TEST_CONDA_PREFIX}/include${CPATH:+:${CPATH}}"
@@ -205,7 +219,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-crash-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          name: macos-crash-reports-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: crash-reports
           if-no-files-found: ignore
 
