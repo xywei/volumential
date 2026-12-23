@@ -1795,8 +1795,16 @@ def solve_volume_ie_mixed_precision(
     *,
     trav: Any | None = None,
     backend: Literal[
-        "vol_box_dmk", "vol_dmk", "dmk", "pde_conforming"
+        "vol_box_dmk",
+        "vol_dmk",
+        "dmk",
+        "pde_conforming",
+        "taylor_m2l",
+        "loopty-c",
     ] = "vol_box_dmk",
+    cpu_backend: Literal["opencl", "loopty-c"] = "opencl",
+    use_native_c: bool = False,
+    m2l_mode: str = "auto",
     method: Literal["fgmres", "iterative_refinement"] = "fgmres",
     inner_precision: Literal["fp32", "fp16_mixed", "cascade"] = "fp32",
     rtol: float = 1e-10,
@@ -1862,13 +1870,20 @@ def solve_volume_ie_mixed_precision(
       :func:`~volumential.fmm.native_driver.drive_native_fmm` or
       :func:`~volumential.fmm.driver.drive_volume_fmm`) with orbit-resident
       tables.
+    - ``"taylor_m2l"`` / ``"loopty-c"``: Wave-11 Cartesian Taylor 6-cone FMM
+      (:func:`~volumential.fmm.taylor_m2l.make_taylor_m2l_solver`) supporting
+      both ``cpu_backend="opencl"`` and native AVX-512 OpenMP CPU execution
+      via ``cpu_backend="loopty-c"`` (or shorthand ``backend="loopty-c"``,
+      zero OpenCL launches on warm FGMRES solves).
 
     Parameters
     ----------
     queue:
         OpenCL :class:`pyopencl.CommandQueue`.
     tree:
-        :class:`boxtree.Tree` geometry shared between outer and inner solvers.
+        :class:`boxtree.Tree` geometry (or pre-built
+        :class:`~volumential.fmm.native_driver.NativeFMMPlan`) shared between
+        outer and inner solvers.
     kernel:
         A DMK kernel (:class:`~volumential.dmk.kernels.DMKKernel`), a
         :mod:`sumpy` kernel, or a kernel name (``"laplace"``, ``"yukawa"``,
@@ -1881,8 +1896,17 @@ def solve_volume_ie_mixed_precision(
     trav:
         Optional precomputed :class:`boxtree.traversal.FMMTraversalInfo`.
     backend:
-        Operator backend (``"vol_box_dmk"``, ``"vol_dmk"``, ``"dmk"``, or
-        ``"pde_conforming"``).
+        Operator backend (``"vol_box_dmk"``, ``"vol_dmk"``, ``"dmk"``,
+        ``"pde_conforming"``, ``"taylor_m2l"``, or ``"loopty-c"``).
+    cpu_backend:
+        Low-level CPU execution backend (``"opencl"`` or ``"loopty-c"``) used
+        by ``backend="taylor_m2l"`` (automatically ``"loopty-c"`` when
+        ``backend="loopty-c"`` or ``use_native_c=True``).
+    use_native_c:
+        Convenience boolean selecting ``cpu_backend="loopty-c"``.
+    m2l_mode:
+        M2L compression mode for ``backend="taylor_m2l"`` / ``"loopty-c"``
+        (``"auto"``, ``"monomial_exp"``, or ``"svd"``).
     method:
         Outer solver algorithm: ``"fgmres"`` (default) or
         ``"iterative_refinement"``.
@@ -1974,10 +1998,29 @@ def solve_volume_ie_mixed_precision(
             f"method must be 'fgmres' or 'iterative_refinement', got {method!r}"
         )
 
-    dim = int(tree.dimensions)
-    use_dev = (
-        _is_cl_array(rhs) if device_resident == "auto" else bool(device_resident)
+    from volumential._runtime.native_c_backend import normalize_cpu_backend
+
+    eff_cpu_backend = normalize_cpu_backend(
+        "loopty-c" if backend == "loopty-c" else cpu_backend,
+        use_native_c=(use_native_c and backend != "loopty-c"),
     )
+    tree_obj = (
+        tree.traversal.tree
+        if hasattr(tree, "traversal") and hasattr(tree.traversal, "tree")
+        else tree
+    )
+    dim = int(tree_obj.dimensions)
+    if device_resident == "auto":
+        use_dev = (
+            False
+            if (
+                eff_cpu_backend == "loopty-c"
+                and backend in ("taylor_m2l", "loopty-c")
+            )
+            else _is_cl_array(rhs)
+        )
+    else:
+        use_dev = bool(device_resident)
     eff_outer_eps = (
         float(outer_eps)
         if outer_eps is not None
@@ -2269,10 +2312,192 @@ def solve_volume_ie_mixed_precision(
                 queue=queue,
                 work_dtype=w_dt,
             )
+    elif backend in ("taylor_m2l", "loopty-c"):
+        from volumential.fmm.native_driver import (
+            NativeFMMPlan,
+            build_native_fmm_plan,
+        )
+        from volumential.fmm.taylor_m2l import make_taylor_m2l_solver
+
+        if q_order is None:
+            raise ValueError(f"backend={backend!r} requires q_order=...")
+        if q_weights is None:
+            raise ValueError(f"backend={backend!r} requires q_weights=...")
+
+        sknl_obj, extra_kw = _resolve_sumpy_kernel(kernel, dim, lam=lam, k=k)
+        is_complex = (
+            bool(getattr(sknl_obj, "is_complex_valued", False))
+            or (np.dtype(rhs.dtype).kind == "c")
+            or ("k" in extra_kw)
+        )
+        outer_dt = np.dtype(np.complex128 if is_complex else np.float64)
+        k_cls_name = type(sknl_obj).__name__.lower()
+        if "helmholtz" in k_cls_name or "k" in extra_kw:
+            k_type = "helmholtz"
+            kappa_val = 0.0
+            hk_val = float(extra_kw.get("k", 0.0 if k is None else k))
+        elif "yukawa" in k_cls_name or "lam" in extra_kw:
+            k_type = "yukawa"
+            kappa_val = float(extra_kw.get("lam", 0.0 if lam is None else lam))
+            hk_val = 0.0
+        else:
+            k_type = "laplace"
+            kappa_val = 0.0
+            hk_val = 0.0
+
+        native_plan = (
+            tree
+            if isinstance(tree, NativeFMMPlan)
+            else build_native_fmm_plan(
+                tree_obj, traversal_mode="implicit_morton", queue=queue
+            )
+        )
+        pde_arg: Any = (
+            pde_conforming_config
+            if pde_conforming_config is not None
+            else ("auto" if near_field_table is not None else False)
+        )
+
+        def _build_taylor(tier: str, tol_val: float) -> Any:
+            w_dt = _tier_work_dtype(tier, is_complex)
+            return make_taylor_m2l_solver(
+                queue,
+                native_plan,
+                quad_order=int(q_order),
+                near_field_table=near_field_table,
+                tol=float(tol_val),
+                m2l_mode=m2l_mode,
+                precision=tier,
+                transform=transform,
+                pde_conforming=pde_arg,
+                kernel=sknl_obj,
+                kernel_type=k_type,
+                kappa=kappa_val,
+                helmholtz_k=hk_val,
+                dtype=w_dt,
+                kernel_extra_kwargs=extra_kw or None,
+                backend=eff_cpu_backend,
+            )
+
+        def _taylor_mem_bytes(sol: Any) -> int:
+            total_b = 0
+            pde_e = getattr(sol, "_pde_conforming_engine", None)
+            if pde_e is not None:
+                pde_e.ensure_ready()
+                total_b += int(getattr(pde_e, "table_bytes", 0))
+            metrics = sol.memory_metrics()
+            total_b += int(metrics.get("m2l_table_bytes", 0))
+            return total_b
+
+        t_fp64 = (
+            outer_solver
+            if outer_solver is not None
+            else _build_taylor("fp64", eff_outer_eps)
+        )
+        vram_bytes["fp64_bytes"] = _taylor_mem_bytes(t_fp64)
+
+        t_low_map: dict[str, Any] = {}
+        inner_vram_total = 0
+        for tier in tier_list:
+            if inner_solvers is not None and tier in inner_solvers:
+                t_lo = inner_solvers[tier]
+            else:
+                e_lo = (
+                    float(inner_eps)
+                    if inner_eps is not None
+                    else _default_inner_eps(tier, eff_outer_eps)
+                )
+                t_lo = _build_taylor(tier, e_lo)
+            t_low_map[tier] = t_lo
+            b_lo = _taylor_mem_bytes(t_lo)
+            vram_bytes[f"{tier}_bytes"] = b_lo
+            inner_vram_total += b_lo
+
+        vram_bytes["inner_bytes"] = inner_vram_total
+        vram_bytes["total_bytes"] = vram_bytes["fp64_bytes"] + inner_vram_total
+
+        qw_host = (
+            q_weights.get(queue=queue)
+            if _is_cl_array(q_weights)
+            else np.asarray(q_weights)
+        )
+
+        def _wrap_taylor_k(
+            solver: Any, work_dt: np.dtype[Any]
+        ) -> Callable[[Any], Any]:
+            s_dt = np.dtype(solver.dtype)
+            qw_s = np.ascontiguousarray(qw_host, dtype=s_dt)
+            use_nc = bool(getattr(solver, "_use_native_c", False)) and not use_dev
+
+            if use_nc:
+
+                def _apply_nc(v: Any) -> Any:
+                    sf = np.ascontiguousarray(v, dtype=s_dt)
+                    sw = sf * qw_s
+                    pot = solver.solve(sw, sf, canonical_src_weights=True)
+                    if isinstance(pot, np.ndarray) and pot.dtype == object:
+                        pot = pot[0]
+                    return np.asarray(pot, dtype=work_dt)
+
+                return _apply_nc
+
+            import pyopencl.array as cla
+
+            qw_dev = cla.to_device(queue, qw_s)
+
+            def _apply_cl(v: Any) -> Any:
+                if _is_cl_array(v):
+                    sf = v.with_queue(queue).astype(s_dt, queue=queue)
+                else:
+                    sf = cla.to_device(
+                        queue, np.ascontiguousarray(np.asarray(v, dtype=s_dt))
+                    )
+                sw = sf * qw_dev
+                pot_raw: Any = solver.solve(sw, sf, canonical_src_weights=True)
+                pot_any: Any = (
+                    pot_raw[0]
+                    if isinstance(pot_raw, np.ndarray) and pot_raw.dtype == object
+                    else pot_raw
+                )
+                if use_dev:
+                    if _is_cl_array(pot_any):
+                        return (
+                            pot_any.with_queue(queue).astype(work_dt, queue=queue)
+                            if np.dtype(pot_any.dtype) != work_dt
+                            else pot_any
+                        )
+                    return cla.to_device(
+                        queue, np.ascontiguousarray(pot_any, dtype=work_dt)
+                    )
+                if _is_cl_array(pot_any):
+                    return np.asarray(pot_any.get(queue=queue), dtype=work_dt)
+                return np.asarray(pot_any, dtype=work_dt)
+
+            return _apply_cl
+
+        a_fp64_op = _make_second_kind_op(
+            _wrap_taylor_k(t_fp64, outer_dt),
+            contrast,
+            contrast_side=contrast_side,
+            is_device=use_dev,
+            queue=queue,
+            work_dtype=outer_dt,
+        )
+        a_low_ops = {}
+        for tier, t_lo in t_low_map.items():
+            w_dt = _tier_work_dtype(tier, is_complex)
+            a_low_ops[tier] = _make_second_kind_op(
+                _wrap_taylor_k(t_lo, w_dt),
+                contrast,
+                contrast_side=contrast_side,
+                is_device=use_dev,
+                queue=queue,
+                work_dtype=w_dt,
+            )
     else:
         raise ValueError(
             f"Unknown backend={backend!r}; expected 'vol_box_dmk', 'vol_dmk', "
-            "'dmk', or 'pde_conforming'"
+            "'dmk', 'pde_conforming', 'taylor_m2l', or 'loopty-c'"
         )
 
     setup_time_s = time.perf_counter() - t_setup0
@@ -2337,6 +2562,7 @@ def solve_volume_ie_mixed_precision(
     res.vram_bytes = vram_bytes
     res.speedup_breakdown["setup_time_s"] = setup_time_s
     res.speedup_breakdown["device_resident"] = use_dev
+    res.speedup_breakdown["cpu_backend"] = eff_cpu_backend
     if vram_bytes.get("fp64_bytes", 0) > 0:
         res.speedup_breakdown["vram_overhead_ratio"] = (
             vram_bytes["inner_bytes"] / vram_bytes["fp64_bytes"]
