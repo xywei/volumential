@@ -39,6 +39,7 @@ from volumential.mesh import (
     interpolation as mesh_interp,
 )
 from volumential.tables import list1 as tables_list1, orbit_kernels
+from volumential.tables.identity import family, family_kernels
 
 
 _VOLUMENTIAL_ROOT = Path(volumential.__file__).resolve().parent
@@ -65,6 +66,7 @@ _ALLOWED_RAW_LOOPY_FILES = frozenset({"volumential/tables/table.py"})
 
 _KERNEL_MODULES = (
     "volumential._runtime.tensor_ops",
+    "volumential.tables.identity.family_kernels",
     "volumential.tables.list1",
     "volumential.tables.orbit_kernels",
     "volumential.mesh.interpolation",
@@ -2042,6 +2044,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
                 checked,
                 base_name=kern.term.name,
             )
+
+    # Identity tables of a kernel family
+    for name in family_kernels.__all__:
+        _assert_all_obligations_decided(
+            oracle, getattr(family_kernels, name),
+            [family.kernel_schedule(name)], checked)
 
     # Exhaustiveness check: every @kernel in the 6 kernel modules must be covered.
     discovered: set[str] = set()
