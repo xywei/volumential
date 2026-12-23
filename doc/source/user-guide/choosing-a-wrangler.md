@@ -338,6 +338,58 @@ expansions automatically fall back to the standard path. See
 muted-bubble compression, and live Loopty 0.8 kernels behind this engine, and
 {doc}`../design-notes/loopty-kernels` for the architecture and schedule guide.
 
+## Directional $2d$-cone M2L (`TaylorM2L` and `ExpM2L`), DMK, and Box-DMK
+
+Beyond `sumpy` and `pyfmmlib`, Volumential provides three native {mod}`loopty`
+engines that avoid `sumpy`'s per-order symbolic far-field code generation while
+running on both OpenCL CPUs and GPUs:
+
+- **`TaylorM2L` (`1D / 2D / 3D`, {mod}`volumential.fmm.taylor_m2l`)**:
+  symbolic PDE-compressed Cartesian Taylor $2d$-cone engine using a
+  $2^d$-orthant $B_d$ Walsh–Hadamard butterfly `M2M`/`L2L`, degree-block
+  Cartesian axis swaps, register-resident `monomial_exp` (1D Yukawa; 2D
+  Laplace/Yukawa; 3D Laplace/Yukawa/Biharmonic, with **162×–185× smaller** 3D
+  M2L tables than `sumpy` FFT), universal `svd` fallback (Helmholtz, Stokeslet,
+  Elasticity, and arbitrary symbolic kernels), cached device-CSR adaptive
+  List-3/List-4, and PDE-conforming List 1 coupling.
+- **`ExpM2L` (`3D`, {mod}`volumential.fmm.exp_m2l`)**: real spherical-harmonic
+  6-cone diagonal exponential M2L reference engine for 3D Laplace and Yukawa
+  with CGR99 merge-and-shift, `fp64` / `fp32` / `fp16_mixed` precision tiers,
+  and PDE-conforming List 1 coupling.
+- **DMK & table-free Box-DMK (`2D / 3D`, {mod}`volumential.dmk`)**:
+  {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` (`vol_box_dmk` /
+  `backend="box_dmk"`) eliminates the $q^d \times q^d$ List 1 Duffy table
+  completely for 2D/3D Laplace and Yukawa, while
+  {class}`~volumential.dmk.solver.DMKBoxTreeSolver` (`backend="dmk"`) extends
+  multilevel plane-wave sweeps to Helmholtz, Stokes, and 3D dyadic Maxwell.
+
+See {doc}`directional-m2l` for a side-by-side comparison table and regime
+selection guide across `TaylorM2L`, `ExpM2L`, `vol_box_dmk`, and `sumpy`, and
+{doc}`dmk-solver` for full DMK and Box-DMK workflows.
+
+## Batched multi-RHS solves and mixed-precision FGMRES
+
+When solving for $K$ right-hand sides simultaneously or iterating inside a Krylov
+solver for a second-kind volume integral equation, amortizing tree traversals,
+table loads, and precision selection matters as much as choosing the wrangler:
+
+- **Batched multi-RHS (`solve_batch` / `drive_native_fmm_batch`)**:
+  {class}`~volumential.dmk.solver.DMKBoxTreeSolver` exposes
+  {meth}`~volumential.dmk.solver.DMKBoxTreeSolver.solve_batch` (an alias for
+  `evaluate_batch`, also dispatched automatically via `__call__`) for
+  simultaneous `(K, N)` or `(N, K)` densities across both DMK and table-free
+  Box-DMK.  On the native FMM path,
+  {func}`~volumential.fmm.native_driver.drive_native_fmm_batch` amortizes
+  {class}`~volumential.fmm.native_driver.NativeFMMPlan` traversal metadata,
+  PDE-conforming orbit tables, and optional out-of-core Morton chunking across
+  all $K$ right-hand sides.
+- **Mixed-precision FGMRES and iterative refinement**: for second-kind volume
+  integral equations (Lippmann–Schwinger, screened Poisson, variable-coefficient
+  Helmholtz), {mod}`volumential.solvers.mixed_precision` pairs an `FP64` outer
+  operator with compact `fp32` or `fp16_mixed` inner `vol_box_dmk`, `vol_dmk`,
+  or `pde_conforming` preconditioners to reach full 12–14 digit `FP64` accuracy
+  in typically 2–5 outer `FP64` applies.  See {doc}`mixed-precision-solvers`.
+
 ## Flatiron `fmm2dpy` / `fmm3dpy` and `pydmk` bridges
 
 Install the optional Flatiron packages directly as needed (`pip install fmm2dpy`,
@@ -381,10 +433,15 @@ directly from Flatiron Institute's CPU point-particle libraries:
 ## Related
 
 - {doc}`volume-fmm-workflow` — what each wrangler is and what it plugs into.
+- {doc}`directional-m2l` — `TaylorM2L` (1D/2D/3D) and `ExpM2L` (3D) $2d$-cone
+  diagonal exponential M2L engines.
+- {doc}`dmk-solver` — DMK and table-free Box-DMK (`vol_box_dmk`).
+- {doc}`mixed-precision-solvers` — mixed-precision FGMRES and iterative
+  refinement.
 - {doc}`../getting-started/installation` — the OpenMP `pyfmmlib` and its
   verification.
 - {doc}`../getting-started/device-selection` — `PYOPENCL_CTX`, device classes,
-  thread caps.
+  Native-C CPU (`backend="loopty-c"`), out-of-core streaming, and thread caps.
 - {doc}`../benchmarks/index` — what a promoted measurement must record.
 - [#136](https://github.com/xywei/volumential/issues/136) — the measurements
   quoted here.

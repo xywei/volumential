@@ -4,23 +4,40 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE.md)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 
-Volumential (**VOLUME** pote**NTIAL**) evaluates 2D and 3D volume potentials
-over uniform and 2:1-balanced adaptive box trees on OpenCL CPUs and GPUs:
+Volumential (**VOLUME** pote**NTIAL**) evaluates 1D, 2D, and 3D volume
+potentials over uniform and 2:1-balanced adaptive box trees on OpenCL GPUs,
+OpenCL CPUs, and Native-C AVX-512 CPUs (`backend="loopty-c"`):
 
 - **First-class Pytential interoperability** via `VolumePotentialSource` and
   `V(kernel, density, ...)`, enabling seamless composition with boundary layer
   potentials and GMRES solvers (`scipy_op`).
 - **Multiple fast volume solvers**:
+  - **Directional $2d$-cone M2L (`TaylorM2L` and `ExpM2L`)**: dimension-generic
+    (`1D / 2D / 3D`) symbolic PDE-compressed Cartesian Taylor M2L
+    (`volumential.fmm.taylor_m2l`, with register-resident `monomial_exp`
+    achieving 162×–185× smaller 3D M2L tables than `sumpy` FFT and universal
+    `svd` mode for arbitrary symbolic kernels) alongside 3D spherical-harmonic
+    `ExpM2L` (`volumential.fmm.exp_m2l`), both with PDE-conforming List 1
+    coupling and `fp64` / `fp32` / `fp16_mixed` precision tiers;
   - **Volume FMM (`fpnd`)** with PDE-conforming leaf acceleration
-    (`pde_conforming="auto"`), portable Loopty 0.8 canonical-orbit List 1
+    (`pde_conforming="auto"`), portable Loopty canonical-orbit List 1
     evaluation, and `sumpy`, `pyfmmlib`, or Flatiron `fmm2dpy`/`fmm3dpy` far
     fields;
   - **Dual-Space Multilevel Kernel-Splitting (DMK)** (`backend="dmk"`,
     table-free `backend="box_dmk"`, and optional Flatiron `"flatiron_pdmk"` /
     `"flatiron_bdmk"` bridges).
+- **Iterative solvers, batching, and out-of-core scale**:
+  - **Mixed-precision FGMRES and iterative refinement** (`volumential.solvers`)
+    pairing `FP64` outer operators with `fp32` / `fp16_mixed` inner
+    preconditioners for full 12–14 digit accuracy in 2–5 outer `FP64` applies;
+  - **Batched multi-RHS** (`solve_batch` / `drive_native_fmm_batch`) and
+    **out-of-core Morton subtree streaming** (`out_of_core=True` /
+    `stream_list1_out_of_core`) for billion-DOF problems under a strict GPU VRAM
+    budget.
 - **Precomputed, symmetry-reduced near-field tables** (target-grouped Duffy
-  quadrature and fast separable windowed RKE assembly for Helmholtz, Yukawa,
-  and complex damped waves) stored in compact SQLite v5.0 caches.
+  quadrature, dimension-reducing identity tables, and fast separable windowed
+  RKE assembly for Helmholtz, Yukawa, and complex damped waves) stored in
+  compact SQLite v5.0 caches.
 - **Broad PDE support**: Laplace, Helmholtz (real or complex damped
   wavenumber), Yukawa, Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart,
   Maxwell, 2D Cahn–Hilliard, RBFs, and the fractional Laplacian, plus arbitrary
@@ -101,7 +118,7 @@ Published at <https://xywei.github.io/volumential/>:
 
 - [Getting started][docs-getting-started] — installation, [first tutorial][docs-first], and OpenCL device selection
 - [Examples & gallery][docs-examples] — full-settings figures, maintained scripts, notebooks, and run commands
-- [User guide][docs-user-guide] — Pytential interop, DMK & Box-DMK solvers, volume-FMM workflow, choosing a wrangler, windowed RKE tables, orbit symmetry, table build routing, derivatives, fractional Laplacian, and supported kernels
+- [User guide][docs-user-guide] — Pytential interop, directional $2d$-cone M2L (`TaylorM2L` / `ExpM2L`), DMK & Box-DMK solvers, mixed-precision FGMRES, volume-FMM workflow, choosing a wrangler, windowed RKE & identity tables, orbit symmetry, table build routing, derivatives, fractional Laplacian, and supported kernels
 - [API reference][docs-api] — pipeline-grouped module map and per-module reference
 - [Design notes][docs-design-notes] — windowed singular channels and ORBIT canonicalization
 - [Benchmarks & reproducibility][docs-benchmarks] — measurement rules and tables
@@ -116,8 +133,9 @@ Build locally with `uv sync --extra test --extra doc` and
   - `kernels/` — free-space kernels, Gaussian fixtures, symmetry & scaling rules
   - `mesh/` — box meshes, adaptive `BoxTree` (`adapt_boxtree`), barycentric Lagrange & Loopty interpolation
   - `tables/` — target-grouped Duffy & separable windowed RKE builders, ORBIT canonicalization, Loopty List 1 evaluator, SQLite v5.0 cache
-  - `fmm/` — volume FMM driver (`drive_volume_fmm`, `make_volume_fmm_wrangler`), `sumpy` / `pyfmmlib` / Flatiron backends, List 4 upsampling, PDE-conforming engine
-  - `dmk/` — boxtree-native OpenCL DMK, table-free Box-DMK, and optional Flatiron `dmk`/`BoxDMK` bridges
+  - `fmm/` — volume FMM drivers (`drive_volume_fmm`, `drive_native_fmm`, `drive_native_fmm_batch`), 1D/2D/3D `TaylorM2L`, 3D `ExpM2L`, `sumpy` / `pyfmmlib` / Flatiron backends, List 4 upsampling, PDE-conforming engine
+  - `dmk/` — boxtree-native OpenCL & Native-C DMK, table-free Box-DMK (`solve_batch`), and optional Flatiron `dmk`/`BoxDMK` bridges
+  - `solvers/` — mixed-precision FGMRES and iterative refinement (`fgmres`, `mixed_precision_fgmres`, `solve_volume_ie_mixed_precision`)
   - `source.py` — `VolumePotentialSource`, `V`, and `create_array_context`
   - `extensions/` — function extension and regularized mixed 2D derivative helpers
 - `test/` — tiered pytest suite (`pytest`, `--longrun`, `--full-accuracy`)

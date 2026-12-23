@@ -9,6 +9,7 @@ right table builder and wrangler.
 volume-fmm-workflow
 near-field-anatomy
 choosing-a-wrangler
+directional-m2l
 windowed-rke-tables
 identity-tables
 nearfield_symmetry
@@ -26,9 +27,15 @@ Start with {doc}`volume-fmm-workflow` for the full pipeline from box mesh to
 potential and the modules behind each stage, or {doc}`near-field-anatomy` for a
 visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
 
-- {doc}`choosing-a-wrangler` compares the `sumpy`, `pyfmmlib`, and Flatiron
-  far-field backends alongside PDE-conforming acceleration and portable Loopty
-  0.8 canonical-orbit List 1 evaluation.
+- {doc}`choosing-a-wrangler` compares the `sumpy`, `pyfmmlib`, Flatiron,
+  DMK/Box-DMK, and directional M2L far-field backends alongside PDE-conforming
+  acceleration, batched multi-RHS solves, and portable Loopty canonical-orbit
+  List 1 evaluation.
+- {doc}`directional-m2l` introduces Volumential's native Loopty $2d$-cone
+  diagonal exponential M2L engines: dimension-generic (`1D / 2D / 3D`)
+  symbolic PDE-compressed Cartesian Taylor M2L (`TaylorM2L`, with
+  `monomial_exp` and universal `svd` modes) and 3D spherical-harmonic
+  `ExpM2L`.
 - {doc}`windowed-rke-tables` shows how to assemble certified Helmholtz, Yukawa,
   and damped near-field tables via separable windowed RKE channels.
 - {doc}`identity-tables` builds 3D Laplace and 2D Laplace (potential and
