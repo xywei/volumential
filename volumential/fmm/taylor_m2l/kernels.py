@@ -60,6 +60,7 @@ from volumential._runtime.schedule import (
     n_out_boxes,
     n_parents,
     n_children,
+    n_orth,
     n_slabs,
     n_merge_k,
     n_q,
@@ -84,7 +85,7 @@ from volumential._runtime.schedule import (
     n_out_dim,
 ) = dims(
     "n_pts n_boxes n_src_boxes n_tgt_boxes n_out_boxes n_parents n_children "
-    "n_slabs n_merge_k n_q n_modes n_f_slots k_sparse k_par_l2l n_lam "
+    "n_orth n_slabs n_merge_k n_q n_modes n_f_slots k_sparse k_par_l2l n_lam "
     "n_m n_ch_p n_jm n_p_even n_p_odd n_rad n_rmax n_exp n_cids n_quad "
     "n_rank n_cases n_in_dim n_out_dim"
 )
@@ -136,12 +137,13 @@ def taylor_p2m_volume_kernel(
 @kernel
 def taylor_octant_wh_forward_kernel(
     mpole_child: Arr[Fin[n_src_boxes], Fin[n_modes], T_val],
-    child_ids: Arr[Fin[n_parents], Fin[8], Fin[n_src_boxes]],
-    child_valid: Arr[Fin[n_parents], Fin[8], T_mat],
-    wh_signs: Arr[Fin[8], Fin[8], T_mat],
-    wh_buf: Arr[Fin[n_parents], Fin[8], Fin[n_modes], T_out],
+    child_ids: Arr[Fin[n_parents], Fin[n_orth], Fin[n_src_boxes]],
+    child_valid: Arr[Fin[n_parents], Fin[n_orth], T_mat],
+    wh_signs: Arr[Fin[n_orth], Fin[n_orth], T_mat],
+    wh_buf: Arr[Fin[n_parents], Fin[n_orth], Fin[n_modes], T_out],
 ):
-    """Apply 8-point 3D Walsh--Hadamard butterfly across child Taylor multipoles."""
+    """Apply :math:`2^d`-point :math:`B_d` Walsh--Hadamard butterfly across
+    child Taylor multipoles."""
     for p in wh_buf.dom:
         for k in wh_buf.dom[p]:
             for mu in wh_buf.dom[p, k]:
@@ -154,15 +156,15 @@ def taylor_octant_wh_forward_kernel(
 
 @kernel
 def taylor_m2m_apply_wh_kernel(
-    wh_buf: Arr[Fin[n_parents], Fin[8], Fin[n_modes], T_val],
+    wh_buf: Arr[Fin[n_parents], Fin[n_orth], Fin[n_modes], T_val],
     t_m2m: Arr[Fin[n_modes], Fin[n_modes], T_mat],
-    par_xor: Arr[Fin[n_modes], Fin[n_modes], Fin[8]],
+    par_xor: Arr[Fin[n_modes], Fin[n_modes], Fin[n_orth]],
     dst_parent: Arr[Fin[n_parents], Distinct[Fin[n_out_boxes]]],
     mpole_parent: Arr[Fin[n_out_boxes], Fin[n_modes], T_out],
     *,
     accumulate: Const[bool] = False,
 ):
-    """Apply canonical ``(+,+,+)`` octant Taylor M2M matrix to Walsh--Hadamard
+    """Apply canonical ``(+,...,+)`` orthant Taylor M2M matrix to Walsh--Hadamard
     modes."""
     for p in wh_buf.dom:
         for nu in t_m2m.dom[0]:
@@ -179,12 +181,12 @@ def taylor_m2m_apply_wh_kernel(
 def taylor_l2l_apply_wh_kernel(
     loc_parent: Arr[Fin[n_src_boxes], Fin[n_modes], T_val],
     src_parent: Arr[Fin[n_parents], Fin[n_src_boxes]],
-    t_l2l_val: Arr[Fin[8], Fin[k_par_l2l], Fin[n_modes], T_mat],
-    t_l2l_row: Arr[Fin[8], Fin[k_par_l2l], Fin[n_modes], Fin[n_modes]],
-    wh_loc: Arr[Fin[n_parents], Fin[8], Fin[n_modes], T_out],
+    t_l2l_val: Arr[Fin[n_orth], Fin[k_par_l2l], Fin[n_modes], T_mat],
+    t_l2l_row: Arr[Fin[n_orth], Fin[k_par_l2l], Fin[n_modes], Fin[n_modes]],
+    wh_loc: Arr[Fin[n_parents], Fin[n_orth], Fin[n_modes], T_out],
 ):
-    """Project parent Taylor local expansions into 8 packed octant Walsh--Hadamard
-    sectors.
+    """Project parent Taylor local expansions into :math:`2^d` packed orthant
+    Walsh--Hadamard sectors.
     """
     for p in wh_loc.dom:
         for k in wh_loc.dom[p]:
@@ -198,14 +200,14 @@ def taylor_l2l_apply_wh_kernel(
 
 @kernel
 def taylor_octant_wh_backward_kernel(
-    wh_loc: Arr[Fin[n_parents], Fin[8], Fin[n_modes], T_val],
-    wh_signs: Arr[Fin[8], Fin[8], T_mat],
+    wh_loc: Arr[Fin[n_parents], Fin[n_orth], Fin[n_modes], T_val],
+    wh_signs: Arr[Fin[n_orth], Fin[n_orth], T_mat],
     child_parent_idx: Arr[Fin[n_children], Fin[n_parents]],
-    child_oct: Arr[Fin[n_children], Fin[8]],
+    child_oct: Arr[Fin[n_children], Fin[n_orth]],
     child_dst: Arr[Fin[n_children], Distinct[Fin[n_out_boxes]]],
     loc_child: Arr[Fin[n_out_boxes], Fin[n_modes], T_out],
 ):
-    """Reconstruct child Taylor local expansions via inverse 8-point
+    """Reconstruct child Taylor local expansions via inverse :math:`2^d`-point
     Walsh--Hadamard."""
     for i in child_dst.dom:
         for mu in loc_child.dom[0]:

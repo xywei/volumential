@@ -120,21 +120,22 @@ Module map
     standalone ``finufft`` periodic spectral convolution hook.
   * :mod:`volumential.fmm.list4` — 1D separable sum-factorized List 4 source
     upsampling and precomputed geometry-group Loopty P2L evaluation.
-  * :mod:`volumential.fmm.taylor_m2l` — Wave-11 symbolic PDE-compressed
-    Cartesian Taylor 6-cone volume FMM engine (8x octant Walsh--Hadamard
-    M2M/L2L, degree-block Cartesian axis swaps, flagship register-resident
+  * :mod:`volumential.fmm.taylor_m2l` — Wave-11 dimension-generic
+    (1D/2D/3D) symbolic PDE-compressed Cartesian Taylor :math:`2d`-cone volume
+    FMM engine (:math:`2^d`-orthant :math:`B_d` Walsh--Hadamard M2M/L2L,
+    degree-block Cartesian axis swaps, flagship register-resident
     ``monomial_exp`` and universal ``svd`` M2L compressors):
 
-    * :mod:`volumential.fmm.taylor_m2l.basis` — universal PDE-compressed
-      Cartesian Taylor basis, :math:`O(N^3)` derivative recurrences, octant
-      M2M/L2L, and axis swaps.
-    * :mod:`volumential.fmm.taylor_m2l.operators` — 6-cone partitioning,
-      separable ``monomial_exp`` and parity-blocked ``svd`` operators, and
-      FLOP-to-byte telemetry.
+    * :mod:`volumential.fmm.taylor_m2l.basis` — universal 1D/2D/3D
+      PDE-compressed Cartesian Taylor basis, :math:`O(N^d)` derivative
+      recurrences, :math:`B_d` orthant M2M/L2L, and axis swaps.
+    * :mod:`volumential.fmm.taylor_m2l.operators` — :math:`2d`-cone
+      partitioning, separable ``monomial_exp`` and parity-blocked ``svd``
+      operators, and FLOP-to-byte telemetry.
     * :mod:`volumential.fmm.taylor_m2l.kernels` — ``Real``-polymorphic Loopty
       kernels and checked CPU/GPU schedules.
     * :mod:`volumential.fmm.taylor_m2l.plans` — device operator uploads,
-      CGR99 merge-shift plans, and hierarchy plans.
+      CGR99 merge-shift plans, hierarchy plans, and 1D dyadic tree plans.
     * :mod:`volumential.fmm.taylor_m2l.engine` —
       :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LConfig`,
       :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LFarFieldEngine`,

@@ -1,35 +1,42 @@
 # SPDX-License-Identifier: MIT
 """Universal symbolic PDE-compressed Cartesian Taylor basis and tree operators.
 
-Provides the kernel-independent mathematical core of Wave-11:
+Provides the dimension-generic (:math:`d \\in \\{1, 2, 3\\}`) mathematical core
+of Wave-11:
 
 - **Canonical PDE-Compressed Cartesian Taylor Basis** (:class:`TaylorBasisSpec`):
-  Compresses 3D Cartesian Taylor expansions of order :math:`p` by eliminating
-  :math:`\\partial_z^{\\gamma}` via the exact constant-coefficient PDE recurrence:
+  Compresses :math:`d`-dimensional Cartesian Taylor expansions of order
+  :math:`p` by eliminating derivatives along the last coordinate axis via the
+  exact constant-coefficient PDE recurrence:
 
-  - 2nd-order PDEs (Laplace, Yukawa, Helmholtz): :math:`\\gamma \\in \\{0, 1\\}`,
-    giving :math:`(p + 1)^2` modes.
-  - 4th-order PDEs (Biharmonic, Stokeslet, Elasticity): :math:`\\gamma \\in
-    \\{0, 1, 2, 3\\}`, giving :math:`(p + 1)^2 + (p - 1)^2` modes for
-    :math:`p \\ge 4`.
-  - Arbitrary symbolic :mod:`sumpy` kernels without a built-in PDE recurrence:
-    full Cartesian Taylor with :math:`\\binom{p + 3}{3}` modes.
+  - ``dim=1``: 2 modes for 2nd-order ODEs (1D Laplace, Yukawa, Helmholtz),
+    4 modes for 4th-order ODEs (1D Biharmonic :math:`|x|^3`), and :math:`p + 1`
+    modes for arbitrary smooth non-PDE kernels.
+  - ``dim=2``: :math:`2p + 1` modes for 2nd-order PDEs (2D Laplace
+    :math:`\\ln r`, 2D Yukawa :math:`K_0(\\kappa r)`, 2D Helmholtz
+    :math:`H_0^{(1)}(kr)`), :math:`4p - 2` modes (exact :math:`\\binom{p+2}{2}
+    - \\binom{p-2}{2}` for :math:`p \\ge 4`) for 4th-order PDEs (2D Biharmonic
+    :math:`r^2 \\ln r`, 2D Stokeslet), and :math:`\\binom{p+2}{2}` modes for
+    arbitrary symbolic kernels.
+  - ``dim=3``: :math:`(p + 1)^2` modes for 2nd-order PDEs, :math:`(p + 1)^2 +
+    (p - 1)^2` modes for 4th-order PDEs (:math:`p \\ge 4`), and
+    :math:`\\binom{p + 3}{3}` modes for arbitrary symbolic :mod:`sumpy`
+    kernels.
 
 - **Equilibrated Exact Basis Scaling**: Normalizes each basis function by its
-  :math:`L^2([-\\tfrac{1}{2}, \\tfrac{1}{2}]^3)` norm while preserving exact
-  3D octant parity :math:`((-1)^\\alpha, (-1)^\\beta, (-1)^\\gamma) \\in \\{\\pm
-  1\\}^3`.
-- **Exact :math:`O(N^3)` Multivariate Taylor Derivative Recurrence**
+  :math:`L^2([-\\tfrac{1}{2}, \\tfrac{1}{2}]^d)` norm while preserving exact
+  :math:`B_d` orthant parity :math:`\\{\\pm 1\\}^d`.
+- **Exact :math:`O(N^d)` Multivariate Taylor Derivative Recurrence**
   (:func:`eval_kernel_taylor_derivatives`): Evaluates exact scaled derivatives
-  :math:`D^{\\boldsymbol{\\alpha}} G_b(\\mathbf{d}) / \\boldsymbol{\\alpha}!` for
-  Laplace, Yukawa, Helmholtz, Biharmonic, Stokeslet, Elasticity, and arbitrary
-  symbolic :mod:`sumpy` kernels.
-- **8x-Reduced Octant Butterfly M2M/L2L** (:func:`build_taylor_octant_m2m`):
-  Exact canonical ``(+, +, +)`` child-to-parent shift matrix with zero matrix
-  inversion.
+  :math:`D^{\\boldsymbol{\\alpha}} G_b(\\mathbf{d}) / \\boldsymbol{\\alpha}!`
+  for 1D, 2D, and 3D Laplace, Yukawa, Helmholtz, Biharmonic, Stokeslet,
+  Elasticity, and arbitrary symbolic kernels.
+- **:math:`2^d`-Reduced Orthant Butterfly M2M/L2L**
+  (:func:`build_taylor_octant_m2m`, :func:`walsh_hadamard`): Exact canonical
+  ``(+, ..., +)`` child-to-parent shift matrix with zero matrix inversion.
 - **Exact Degree-Block Cartesian Axis Swaps** (:func:`build_taylor_axis_swaps`):
-  Maps the canonical :math:`+z`-cone frame to :math:`\\pm y` and :math:`\\pm x`
-  cones with zero Wigner :math:`d`-matrices or special functions.
+  Maps the canonical primary-axis cone frame to transverse axis cones with zero
+  Wigner :math:`d`-matrices or special functions.
 """
 
 from __future__ import annotations
@@ -48,15 +55,59 @@ DEFAULT_RHO: float = 0.5
 
 
 @dataclass(frozen=True)
-class ParsedTaylorKernel:
-    """Normalized metadata describing a 3D kernel for Cartesian Taylor FMM.
+class SymbolicKernel1D:
+    """Lightweight 1D kernel descriptor compatible with :func:`parse_taylor_kernel`.
 
-    Encodes the original :mod:`sumpy` kernel object, canonical kernel family
+    Supports both built-in 1D Green's functions (``"laplace"``, ``"yukawa"``,
+    ``"helmholtz"``, ``"biharmonic"``) and arbitrary symbolic 1D smooth kernels
+    given as a SymPy expression in *var* (for example ``1 / (1 + x**2)``).
+    """
+
+    expr: Any = None
+    var: Any = None
+    kind: str = "symbolic"
+    is_complex_valued: bool = False
+    name: str = "symbolic_1d"
+
+    @property
+    def dim(self) -> int:
+        """Spatial dimension (always ``1``)."""
+        return 1
+
+    def get_expression(self, dist_vec: Any) -> Any:
+        """Return symbolic kernel expression evaluated at 1D vector *dist_vec*."""
+        if self.expr is None:
+            raise ValueError(
+                f"SymbolicKernel1D({self.name!r}) has no symbolic expression"
+            )
+        if self.var is None:
+            free = sorted(self.expr.free_symbols, key=lambda s: s.name)
+            if len(free) == 1:
+                return self.expr.subs({free[0]: dist_vec[0]})
+            return self.expr
+        return self.expr.subs({self.var: dist_vec[0]})
+
+    def get_global_scaling_const(self) -> float:
+        """Return global scaling constant (``1.0`` for symbolic expressions)."""
+        return 1.0
+
+    def postprocess_at_target(self, expr: Any, dist_vec: Any) -> Any:
+        """Identity postprocessing hook matching :mod:`sumpy` kernels."""
+        _ = dist_vec
+        return expr
+
+
+@dataclass(frozen=True)
+class ParsedTaylorKernel:
+    """Normalized metadata describing a 1D, 2D, or 3D kernel for Taylor FMM.
+
+    Encodes the original kernel object, canonical kernel family
     (``"laplace"``, ``"yukawa"``, ``"helmholtz"``, ``"biharmonic"``,
     ``"stokeslet"``, ``"elasticity"``, or ``"symbolic"``), annihilating PDE
     order (``2``, ``4``, or ``0``), complexity/homogeneity/isotropy flags,
     wavenumber or screening parameter, elasticity/Stokeslet material constants,
-    tensor component indices, and immutable ``kernel_extra_kwargs``.
+    tensor component indices, immutable ``kernel_extra_kwargs``, and spatial
+    dimension ``dim in (1, 2, 3)``.
     """
 
     kernel: Any
@@ -71,6 +122,7 @@ class ParsedTaylorKernel:
     nu: float
     tensor_comps: tuple[int, ...]
     kernel_extra_kwargs: tuple[tuple[str, Any], ...]
+    dim: int = 3
 
     def sigma_at_extent(self, box_extent: float) -> float:
         """Return dimensionless 2nd-order PDE shift :math:`\\sigma_b` at
@@ -86,17 +138,171 @@ class ParsedTaylorKernel:
 
     def extent_scale(self, box_extent: float) -> float:
         """Return overall scale factor of :math:`G(b\\mathbf{r})` at *box_extent*."""
-        if self.homogeneity_power == -1:
-            return 1.0 / float(box_extent)
-        if self.homogeneity_power == 1:
-            return float(box_extent)
-        if self.kind in ("yukawa", "helmholtz"):
+        if self.homogeneity_power != 0:
+            return float(box_extent) ** int(self.homogeneity_power)
+        if self.dim == 3 and self.kind in ("yukawa", "helmholtz"):
             return 1.0 / float(box_extent)
         return 1.0
 
     def param_at_extent(self, box_extent: float) -> float:
         """Return dimensionless wavenumber :math:`\\kappa b` or :math:`k b`."""
         return self.param * float(box_extent)
+
+
+def _check_taylor_dim(dim: int) -> int:
+    """Validate that *dim* is 1, 2, or 3 and return it as an ``int``."""
+    d = int(dim)
+    if d not in (1, 2, 3):
+        raise ValueError(f"TaylorM2L supports dim in (1, 2, 3), got dim={dim!r}")
+    return d
+
+
+def _parse_1d_kernel(
+    kernel: Any,
+    *,
+    kernel_type: str | None,
+    kappa: float,
+    helmholtz_k: float,
+    kkw: dict[str, Any],
+) -> ParsedTaylorKernel:
+    """Resolve a 1D built-in or symbolic kernel into :class:`ParsedTaylorKernel`."""
+    import sympy as sp
+
+    if isinstance(kernel, sp.Basic):
+        kernel = SymbolicKernel1D(
+            expr=kernel,
+            kind="symbolic",
+            is_complex_valued=bool(getattr(kernel, "has", lambda *_: False)(sp.I)),
+            name=str(kernel),
+        )
+
+    if kernel is None:
+        kt = (kernel_type or "laplace").strip().lower()
+        if kt == "laplace":
+            kernel = SymbolicKernel1D(kind="laplace", name="laplace_1d")
+        elif kt == "yukawa":
+            kap = float(kkw.get("lam", kappa))
+            if kap <= 0.0:
+                raise ValueError(
+                    f"Yukawa kernel requires positive kappa/lam, got {kap!r}"
+                )
+            kkw.setdefault("lam", kap)
+            kernel = SymbolicKernel1D(kind="yukawa", name="yukawa_1d")
+        elif kt == "helmholtz":
+            kv = float(kkw.get("k", helmholtz_k))
+            if kv <= 0.0:
+                raise ValueError(f"Helmholtz kernel requires positive k, got {kv!r}")
+            kkw.setdefault("k", kv)
+            kernel = SymbolicKernel1D(
+                kind="helmholtz", is_complex_valued=True, name="helmholtz_1d"
+            )
+        elif kt == "biharmonic":
+            kernel = SymbolicKernel1D(kind="biharmonic", name="biharmonic_1d")
+        else:
+            raise ValueError(f"unknown 1D kernel_type={kernel_type!r}")
+
+    kind_attr = str(getattr(kernel, "kind", "")).strip().lower()
+    knl_name = type(kernel).__name__.lower()
+    if kind_attr == "laplace" or ("laplace" in knl_name and kind_attr == ""):
+        return ParsedTaylorKernel(
+            kernel=kernel,
+            kind="laplace",
+            pde_order=2,
+            is_complex=False,
+            is_homogeneous=True,
+            homogeneity_power=1,
+            is_isotropic=True,
+            param=0.0,
+            mu=1.0,
+            nu=0.0,
+            tensor_comps=(),
+            kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=1,
+        )
+    if kind_attr == "yukawa" or ("yukawa" in knl_name and kind_attr == ""):
+        kap = float(kkw.get("lam", kappa))
+        if kap <= 0.0:
+            raise ValueError(
+                f"Yukawa kernel requires positive kappa/lam, got {kap!r}"
+            )
+        kkw.setdefault("lam", kap)
+        return ParsedTaylorKernel(
+            kernel=kernel,
+            kind="yukawa",
+            pde_order=2,
+            is_complex=False,
+            is_homogeneous=False,
+            homogeneity_power=0,
+            is_isotropic=True,
+            param=kap,
+            mu=1.0,
+            nu=0.0,
+            tensor_comps=(),
+            kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=1,
+        )
+    if kind_attr == "helmholtz" or ("helmholtz" in knl_name and kind_attr == ""):
+        kv = float(kkw.get("k", helmholtz_k))
+        if kv <= 0.0:
+            raise ValueError(f"Helmholtz kernel requires positive k, got {kv!r}")
+        kkw.setdefault("k", kv)
+        return ParsedTaylorKernel(
+            kernel=kernel,
+            kind="helmholtz",
+            pde_order=2,
+            is_complex=True,
+            is_homogeneous=False,
+            homogeneity_power=0,
+            is_isotropic=True,
+            param=kv,
+            mu=1.0,
+            nu=0.0,
+            tensor_comps=(),
+            kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=1,
+        )
+    if kind_attr == "biharmonic" or ("biharmonic" in knl_name and kind_attr == ""):
+        return ParsedTaylorKernel(
+            kernel=kernel,
+            kind="biharmonic",
+            pde_order=4,
+            is_complex=False,
+            is_homogeneous=True,
+            homogeneity_power=3,
+            is_isotropic=True,
+            param=0.0,
+            mu=1.0,
+            nu=0.0,
+            tensor_comps=(),
+            kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=1,
+        )
+
+    is_cplx = bool(getattr(kernel, "is_complex_valued", False))
+    is_even_1d = False
+    if getattr(kernel, "expr", None) is not None:
+        try:
+            x_chk = sp.Symbol("_chk_x_1d", real=True)
+            ex_pos = kernel.get_expression((x_chk,))
+            ex_neg = kernel.get_expression((-x_chk,))
+            is_even_1d = bool(sp.simplify(ex_pos - ex_neg) == 0)
+        except Exception:
+            is_even_1d = False
+    return ParsedTaylorKernel(
+        kernel=kernel,
+        kind="symbolic",
+        pde_order=0,
+        is_complex=is_cplx,
+        is_homogeneous=False,
+        homogeneity_power=0,
+        is_isotropic=is_even_1d,
+        param=0.0,
+        mu=1.0,
+        nu=0.0,
+        tensor_comps=(),
+        kernel_extra_kwargs=tuple(sorted(kkw.items())),
+        dim=1,
+    )
 
 
 def parse_taylor_kernel(
@@ -106,54 +312,86 @@ def parse_taylor_kernel(
     kappa: float = 0.0,
     helmholtz_k: float = 0.0,
     kernel_extra_kwargs: dict[str, Any] | None = None,
+    dim: int | None = None,
 ) -> ParsedTaylorKernel:
-    """Resolve a :mod:`sumpy` kernel or string specification into
+    """Resolve a 1D, 2D, or 3D kernel or string specification into
     :class:`ParsedTaylorKernel`.
     """
+    import sympy as sp
+
     import sumpy.kernel as sk
 
     kkw = dict(kernel_extra_kwargs or {})
+
+    if dim is None:
+        if kernel is not None and not isinstance(kernel, sp.Basic):
+            dim_resolved = _check_taylor_dim(int(getattr(kernel, "dim", 3)))
+        elif isinstance(kernel, sp.Basic):
+            dim_resolved = 1
+        else:
+            dim_resolved = 3
+    else:
+        dim_resolved = _check_taylor_dim(dim)
+
+    if kernel is not None and not isinstance(kernel, sp.Basic):
+        k_dim_attr = getattr(kernel, "dim", None)
+        if k_dim_attr is not None:
+            k_dim_check = _check_taylor_dim(int(k_dim_attr))
+            if k_dim_check != dim_resolved:
+                raise ValueError(
+                    f"kernel dim={k_dim_check} does not match requested "
+                    f"dim={dim_resolved}"
+                )
+
+    if dim_resolved == 1:
+        return _parse_1d_kernel(
+            kernel,
+            kernel_type=kernel_type,
+            kappa=kappa,
+            helmholtz_k=helmholtz_k,
+            kkw=kkw,
+        )
+
     if kernel is None:
         kt = (kernel_type or "laplace").strip().lower()
         if kt == "laplace":
-            kernel = sk.LaplaceKernel(3)
+            kernel = sk.LaplaceKernel(dim_resolved)
         elif kt == "yukawa":
             kap = float(kkw.get("lam", kappa))
             if kap <= 0.0:
                 raise ValueError(
                     f"Yukawa kernel requires positive kappa/lam, got {kap!r}"
                 )
-            kernel = sk.YukawaKernel(3)
+            kernel = sk.YukawaKernel(dim_resolved)
             kkw.setdefault("lam", kap)
         elif kt == "helmholtz":
             kv = float(kkw.get("k", helmholtz_k))
             if kv <= 0.0:
                 raise ValueError(f"Helmholtz kernel requires positive k, got {kv!r}")
-            kernel = sk.HelmholtzKernel(3)
+            kernel = sk.HelmholtzKernel(dim_resolved)
             kkw.setdefault("k", kv)
         elif kt == "biharmonic":
-            kernel = sk.BiharmonicKernel(3)
+            kernel = sk.BiharmonicKernel(dim_resolved)
         elif kt.startswith("stokeslet"):
             ic, jc = 0, 0
             if "_" in kt:
                 parts = kt.split("_", 1)[1]
                 if len(parts) == 2 and parts.isdigit():
                     ic, jc = int(parts[0]), int(parts[1])
-            kernel = sk.StokesletComponentKernel(3, ic, jc)
+            kernel = sk.StokesletComponentKernel(dim_resolved, ic, jc)
             kkw.setdefault("mu", 1.0)
         else:
             raise ValueError(f"unknown kernel_type={kernel_type!r}")
 
-    if int(getattr(kernel, "dim", 3)) != 3:
+    k_dim = _check_taylor_dim(int(getattr(kernel, "dim", dim_resolved)))
+    if k_dim != dim_resolved:
         raise ValueError(
-            f"TaylorM2L supports 3D kernels only, got "
-            f"dim={getattr(kernel, 'dim', None)}"
+            f"kernel dim={k_dim} does not match requested dim={dim_resolved}"
         )
 
     knl_name = type(kernel).__name__.lower()
-    base_knl = (
-        kernel.get_base_kernel() if hasattr(kernel, "get_base_kernel") else kernel
-    )
+    get_base = getattr(kernel, "get_base_kernel", None)
+    base_knl = get_base() if callable(get_base) else kernel
     has_deriv = base_knl != kernel
 
     if not has_deriv and "laplace" in knl_name:
@@ -162,14 +400,15 @@ def parse_taylor_kernel(
             kind="laplace",
             pde_order=2,
             is_complex=False,
-            is_homogeneous=True,
-            homogeneity_power=-1,
+            is_homogeneous=(k_dim == 3),
+            homogeneity_power=(-1 if k_dim == 3 else 0),
             is_isotropic=True,
             param=0.0,
             mu=1.0,
             nu=0.0,
             tensor_comps=(),
             kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=k_dim,
         )
     if not has_deriv and "yukawa" in knl_name:
         lam_name = str(getattr(kernel, "yukawa_lambda_name", "lam"))
@@ -192,6 +431,7 @@ def parse_taylor_kernel(
             nu=0.0,
             tensor_comps=(),
             kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=k_dim,
         )
     if not has_deriv and "helmholtz" in knl_name:
         k_name = str(getattr(kernel, "helmholtz_k_name", "k"))
@@ -214,6 +454,7 @@ def parse_taylor_kernel(
             nu=0.0,
             tensor_comps=(),
             kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=k_dim,
         )
     if not has_deriv and "biharmonic" in knl_name:
         return ParsedTaylorKernel(
@@ -221,14 +462,15 @@ def parse_taylor_kernel(
             kind="biharmonic",
             pde_order=4,
             is_complex=False,
-            is_homogeneous=True,
-            homogeneity_power=1,
+            is_homogeneous=(k_dim == 3),
+            homogeneity_power=(1 if k_dim == 3 else 0),
             is_isotropic=True,
             param=0.0,
             mu=1.0,
             nu=0.0,
             tensor_comps=(),
             kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=k_dim,
         )
     if not has_deriv and "stokeslet" in knl_name:
         ic = int(getattr(kernel, "icomp", 0))
@@ -241,14 +483,15 @@ def parse_taylor_kernel(
             kind="stokeslet",
             pde_order=4,
             is_complex=False,
-            is_homogeneous=True,
-            homogeneity_power=-1,
+            is_homogeneous=(k_dim == 3),
+            homogeneity_power=(-1 if k_dim == 3 else 0),
             is_isotropic=False,
             param=0.0,
             mu=mu_val,
             nu=0.0,
             tensor_comps=(ic, jc),
             kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=k_dim,
         )
     if not has_deriv and ("elasticity" in knl_name or "kelvin" in knl_name):
         ic = int(getattr(kernel, "icomp", 0))
@@ -262,14 +505,15 @@ def parse_taylor_kernel(
             kind="elasticity",
             pde_order=4,
             is_complex=False,
-            is_homogeneous=True,
-            homogeneity_power=-1,
+            is_homogeneous=(k_dim == 3),
+            homogeneity_power=(-1 if k_dim == 3 else 0),
             is_isotropic=False,
             param=0.0,
             mu=mu_val,
             nu=nu_val,
             tensor_comps=(ic, jc),
             kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=k_dim,
         )
 
     is_cplx = bool(getattr(kernel, "is_complex_valued", False))
@@ -286,18 +530,18 @@ def parse_taylor_kernel(
         nu=0.0,
         tensor_comps=(),
         kernel_extra_kwargs=tuple(sorted(kkw.items())),
+        dim=k_dim,
     )
 
 
 @dataclass(frozen=True)
 class TaylorBasisSpec:
-    """Canonical PDE-compressed 3D Cartesian Taylor basis specification.
+    """Canonical PDE-compressed :math:`d`-D Cartesian Taylor basis specification.
 
-    For a box of side length :math:`b`, basis function
-    :math:`\\tilde{B}_{\\mu}(\\mathbf{u})`
-    on dimensionless coordinates :math:`\\mathbf{u} \\in [-\\tfrac{1}{2},
-    \\tfrac{1}{2}]^3`
-    is defined via the exact PDE projection :math:`P \\in
+    For a box of side length :math:`b` in dimension :math:`d \\in \\{1, 2, 3\\}`,
+    basis function :math:`\\tilde{B}_{\\mu}(\\mathbf{u})` on dimensionless
+    coordinates :math:`\\mathbf{u} \\in [-\\tfrac{1}{2}, \\tfrac{1}{2}]^d` is
+    defined via the exact PDE projection :math:`P \\in
     \\mathbb{R}^{N_{\\text{full}} \\times N_{\\text{comp}}}`:
 
     .. math::
@@ -307,26 +551,29 @@ class TaylorBasisSpec:
         P_{\\boldsymbol{\\alpha}, \\mu}\\,
         \\frac{(\\mathbf{u}/\\rho)^{\\boldsymbol{\\alpha}}}{\\boldsymbol{\\alpha}!},
 
-    where :math:`s_{\\mu} = \\|B_{\\mu}\\|_{L^2([-1/2, 1/2]^3)}` equilibrates every
-    basis mode to unit :math:`L^2` norm while preserving exact 3D octant parity.
+    where :math:`s_{\\mu} = \\|B_{\\mu}\\|_{L^2([-1/2, 1/2]^d)}` equilibrates
+    every basis mode to unit :math:`L^2` norm while preserving exact
+    :math:`B_d` orthant parity.
     """
 
     order: int
     pde_order: int
     sigma_b: float
     rho: float
-    full_ids: tuple[tuple[int, int, int], ...]
-    comp_ids: tuple[tuple[int, int, int], ...]
-    full_idx: dict[tuple[int, int, int], int]
-    comp_idx: dict[tuple[int, int, int], int]
+    full_ids: tuple[tuple[int, ...], ...]
+    comp_ids: tuple[tuple[int, ...], ...]
+    full_idx: dict[tuple[int, ...], int]
+    comp_idx: dict[tuple[int, ...], int]
     proj_mat: np.ndarray
     b_norms: np.ndarray
     parities: np.ndarray
     degrees: np.ndarray
+    dim: int = 3
 
     @property
     def n_full(self) -> int:
-        """Number of uncompressed 3D Taylor monomials :math:`\\binom{p+3}{3}`."""
+        """Number of uncompressed :math:`d`-D Taylor monomials
+        :math:`\\binom{p+d}{d}`."""
         return len(self.full_ids)
 
     @property
@@ -335,10 +582,17 @@ class TaylorBasisSpec:
         return len(self.comp_ids)
 
 
-def _canonical_full_multi_indices(order: int) -> tuple[tuple[int, int, int], ...]:
-    """Return 3D multi-indices ``(a, b, g)`` ordered by total degree ``n =
-    0..order``.
-    """
+def _canonical_full_multi_indices(
+    order: int, dim: int = 3
+) -> tuple[tuple[int, ...], ...]:
+    """Return *dim*-D multi-indices ordered by total degree ``n = 0..order``."""
+    d = _check_taylor_dim(dim)
+    if d == 1:
+        return tuple((a,) for a in range(order + 1))
+    if d == 2:
+        return tuple(
+            (a, n - a) for n in range(order + 1) for a in range(n + 1)
+        )
     return tuple(
         (a, b, n - a - b)
         for n in range(order + 1)
@@ -357,13 +611,14 @@ def _quantize_sigma(sigma_b: float) -> float:
 
 @lru_cache(maxsize=256)
 def _build_taylor_basis_cached(
-    order: int, pde_order: int, sigma_key: float, rho: float
+    order: int, pde_order: int, sigma_key: float, rho: float, dim: int = 3
 ) -> TaylorBasisSpec:
-    """Build and cache a :class:`TaylorBasisSpec`."""
+    """Build and cache a dimension-generic :class:`TaylorBasisSpec`."""
+    d = _check_taylor_dim(dim)
     p = int(order)
-    full_ids = _canonical_full_multi_indices(p)
+    full_ids = _canonical_full_multi_indices(p, dim=d)
     if pde_order in (2, 4):
-        comp_ids = tuple(mi for mi in full_ids if mi[2] < pde_order)
+        comp_ids = tuple(mi for mi in full_ids if mi[d - 1] < pde_order)
     else:
         comp_ids = full_ids
     full_idx = {mi: i for i, mi in enumerate(full_ids)}
@@ -377,37 +632,62 @@ def _build_taylor_basis_cached(
         np.fill_diagonal(proj, 1.0)
     else:
         sig_rho2 = sigma_key * rho * rho
-        for g in range(p + 1):
-            for n in range(g, p + 1):
-                for a in range(n - g + 1):
-                    b = n - g - a
-                    row = full_idx[(a, b, g)]
-                    if g < pde_order:
-                        proj[row, comp_idx[(a, b, g)]] = 1.0
+        if d == 1:
+            for a in range(p + 1):
+                row = full_idx[(a,)]
+                if a < pde_order:
+                    proj[row, comp_idx[(a,)]] = 1.0
+                elif pde_order == 2 and sig_rho2 != 0.0:
+                    proj[row] = sig_rho2 * proj[full_idx[(a - 2,)]]
+                # For 1D Laplace (pde_order=2, sigma=0) and 1D Biharmonic
+                # (pde_order=4), higher derivatives vanish identically.
+        elif d == 2:
+            for b in range(p + 1):
+                for n in range(b, p + 1):
+                    a = n - b
+                    row = full_idx[(a, b)]
+                    if b < pde_order:
+                        proj[row, comp_idx[(a, b)]] = 1.0
                     elif pde_order == 2:
-                        proj[row] = (
-                            -proj[full_idx[(a + 2, b, g - 2)]]
-                            - proj[full_idx[(a, b + 2, g - 2)]]
-                        )
+                        proj[row] = -proj[full_idx[(a + 2, b - 2)]]
                         if sig_rho2 != 0.0:
-                            proj[row] += sig_rho2 * proj[full_idx[(a, b, g - 2)]]
+                            proj[row] += sig_rho2 * proj[full_idx[(a, b - 2)]]
                     elif pde_order == 4:
                         proj[row] = (
-                            -2.0 * proj[full_idx[(a + 2, b, g - 2)]]
-                            - 2.0 * proj[full_idx[(a, b + 2, g - 2)]]
-                            - proj[full_idx[(a + 4, b, g - 4)]]
-                            - 2.0 * proj[full_idx[(a + 2, b + 2, g - 4)]]
-                            - proj[full_idx[(a, b + 4, g - 4)]]
+                            -2.0 * proj[full_idx[(a + 2, b - 2)]]
+                            - proj[full_idx[(a + 4, b - 4)]]
                         )
+        else:
+            for g in range(p + 1):
+                for n in range(g, p + 1):
+                    for a in range(n - g + 1):
+                        b = n - g - a
+                        row = full_idx[(a, b, g)]
+                        if g < pde_order:
+                            proj[row, comp_idx[(a, b, g)]] = 1.0
+                        elif pde_order == 2:
+                            proj[row] = (
+                                -proj[full_idx[(a + 2, b, g - 2)]]
+                                - proj[full_idx[(a, b + 2, g - 2)]]
+                            )
+                            if sig_rho2 != 0.0:
+                                proj[row] += (
+                                    sig_rho2 * proj[full_idx[(a, b, g - 2)]]
+                                )
+                        elif pde_order == 4:
+                            proj[row] = (
+                                -2.0 * proj[full_idx[(a + 2, b, g - 2)]]
+                                - 2.0 * proj[full_idx[(a, b + 2, g - 2)]]
+                                - proj[full_idx[(a + 4, b, g - 4)]]
+                                - 2.0 * proj[full_idx[(a + 2, b + 2, g - 4)]]
+                                - proj[full_idx[(a, b + 4, g - 4)]]
+                            )
 
-    # Exact L2([-1/2, 1/2]^3) norm of each compressed basis function via GL
-    # quadrature
+    # Exact L2([-1/2, 1/2]^d) norm of each compressed basis function via GL
     q_norm = max(p + 1, 4)
     xi_1d, wi_1d = leggauss(q_norm)
     xi_u = 0.5 * xi_1d
     wi_u = 0.5 * wi_1d
-    # Compute 1D Gram matrix G_1d[k, m] = int_{-1/2}^{1/2} ((u/rho)^k / k!)
-    # ((u/rho)^m / m!) du
     u_sc = xi_u / rho
     inv_f = np.array(
         [1.0 / math.factorial(k) for k in range(p + 1)], dtype=np.float64
@@ -415,27 +695,23 @@ def _build_taylor_basis_cached(
     phi_1d = np.vstack([(u_sc**k) * inv_f[k] for k in range(p + 1)])  # (p+1, q_norm)
     g1d = (phi_1d * wi_u[None, :]) @ phi_1d.T  # (p+1, p+1)
 
-    # Exact separable 3D Gram evaluation: ||B_mu||^2 = sum_{i,j} P_{i,mu} P_{j,mu}
-    # G(a_i,a_j) G(b_i,b_j) G(g_i,g_j)
     fi = np.asarray(full_ids, dtype=np.int32)
     b_norms = np.empty(n_comp, dtype=np.float64)
     for mu in range(n_comp):
         col = proj[:, mu]
         nz = np.flatnonzero(col)
         c_nz = col[nz]
-        a_nz, b_nz, g_nz = fi[nz, 0], fi[nz, 1], fi[nz, 2]
-        gram_sub = (
-            g1d[np.ix_(a_nz, a_nz)]
-            * g1d[np.ix_(b_nz, b_nz)]
-            * g1d[np.ix_(g_nz, g_nz)]
-        )
+        gram_sub = g1d[np.ix_(fi[nz, 0], fi[nz, 0])]
+        for ax in range(1, d):
+            idx_ax = fi[nz, ax]
+            gram_sub = gram_sub * g1d[np.ix_(idx_ax, idx_ax)]
         nrm2 = float(c_nz @ gram_sub @ c_nz)
         b_norms[mu] = math.sqrt(max(nrm2, 1e-300))
 
     ci = np.asarray(comp_ids, dtype=np.int32)
-    parities = (
-        (ci[:, 0] & 1) | ((ci[:, 1] & 1) << 1) | ((ci[:, 2] & 1) << 2)
-    ).astype(np.int32)
+    parities = np.zeros(n_comp, dtype=np.int32)
+    for ax in range(d):
+        parities |= (ci[:, ax] & 1) << ax
     degrees = np.sum(ci, axis=1).astype(np.int32)
 
     for arr in (proj, b_norms, parities, degrees):
@@ -454,6 +730,7 @@ def _build_taylor_basis_cached(
         b_norms=b_norms,
         parities=parities,
         degrees=degrees,
+        dim=d,
     )
 
 
@@ -463,22 +740,24 @@ def build_taylor_basis(
     pde_order: int = 2,
     sigma_b: float = 0.0,
     rho: float = DEFAULT_RHO,
+    dim: int = 3,
 ) -> TaylorBasisSpec:
     """Return the cached canonical PDE-compressed :class:`TaylorBasisSpec`."""
+    d = _check_taylor_dim(dim)
     if int(order) < 1:
         raise ValueError(f"order must be >= 1, got {order!r}")
     if int(pde_order) not in (0, 2, 4):
         raise ValueError(f"pde_order must be 0, 2, or 4, got {pde_order!r}")
     return _build_taylor_basis_cached(
-        int(order), int(pde_order), _quantize_sigma(sigma_b), float(rho)
+        int(order), int(pde_order), _quantize_sigma(sigma_b), float(rho), d
     )
 
 
 def eval_taylor_basis(
     basis: TaylorBasisSpec,
     x: np.ndarray,
-    y: np.ndarray,
-    z: np.ndarray,
+    y: np.ndarray | None = None,
+    z: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate equilibrated PDE-compressed Taylor basis
     :math:`\\tilde{B}(\\mathbf{u})`.
@@ -486,51 +765,94 @@ def eval_taylor_basis(
     Parameters
     ----------
     basis:
-        Canonical :class:`TaylorBasisSpec`.
-    x, y, z:
-        1D arrays of dimensionless coordinates in :math:`[-1/2, 1/2]` of length
-        ``N``.
+        Canonical :class:`TaylorBasisSpec` (``dim in (1, 2, 3)``).
+    x:
+        1D array of dimensionless :math:`x`-coordinates in :math:`[-1/2, 1/2]`
+        of length ``N`` (or array of shape ``(N, dim)`` if *y* and *z* are
+        ``None`` and ``basis.dim > 1``).
+    y, z:
+        Optional 1D coordinate arrays for ``dim >= 2`` and ``dim == 3``.
 
     Returns
     -------
     np.ndarray
-        Array of shape ``(N, basis.n_modes)`` with entry ``(i, mu) = B_tilde_mu(x_i,
-        y_i, z_i)``.
+        Array of shape ``(N, basis.n_modes)`` with entry ``(i, mu) =
+        B_tilde_mu(u_i)``.
     """
-    xa = np.asarray(x, dtype=np.float64).ravel() / basis.rho
-    ya = np.asarray(y, dtype=np.float64).ravel() / basis.rho
-    za = np.asarray(z, dtype=np.float64).ravel() / basis.rho
+    d = basis.dim
+    if d == 1:
+        coords_1d = [np.asarray(x, dtype=np.float64).ravel() / basis.rho]
+    elif d == 2:
+        if y is None:
+            arr = np.asarray(x, dtype=np.float64)
+            if arr.ndim != 2 or arr.shape[1] != 2:
+                raise ValueError("2D eval_taylor_basis requires (x, y) or (N, 2)")
+            coords_1d = [arr[:, 0] / basis.rho, arr[:, 1] / basis.rho]
+        else:
+            coords_1d = [
+                np.asarray(x, dtype=np.float64).ravel() / basis.rho,
+                np.asarray(y, dtype=np.float64).ravel() / basis.rho,
+            ]
+    elif y is None or z is None:
+        arr = np.asarray(x, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 3:
+            raise ValueError("3D eval_taylor_basis requires (x, y, z) or (N, 3)")
+        coords_1d = [
+            arr[:, 0] / basis.rho,
+            arr[:, 1] / basis.rho,
+            arr[:, 2] / basis.rho,
+        ]
+    else:
+        coords_1d = [
+            np.asarray(x, dtype=np.float64).ravel() / basis.rho,
+            np.asarray(y, dtype=np.float64).ravel() / basis.rho,
+            np.asarray(z, dtype=np.float64).ravel() / basis.rho,
+        ]
+
     p = basis.order
     inv_f = np.array(
         [1.0 / math.factorial(k) for k in range(p + 1)], dtype=np.float64
     )
-    px = np.vstack([(xa**k) * inv_f[k] for k in range(p + 1)])
-    py = np.vstack([(ya**k) * inv_f[k] for k in range(p + 1)])
-    pz = np.vstack([(za**k) * inv_f[k] for k in range(p + 1)])
+    pows = [
+        np.vstack([(c**k) * inv_f[k] for k in range(p + 1)]) for c in coords_1d
+    ]
     fi = np.asarray(basis.full_ids, dtype=np.int32)
-    psi = px[fi[:, 0]] * py[fi[:, 1]] * pz[fi[:, 2]]  # (n_full, N)
+    psi = pows[0][fi[:, 0]]
+    for ax in range(1, d):
+        psi = psi * pows[ax][fi[:, ax]]
     raw = (basis.proj_mat.T @ psi).T  # (N, n_modes)
     return np.ascontiguousarray(raw / basis.b_norms[None, :])
 
 
-def walsh_hadamard_8() -> np.ndarray:
-    """Return the symmetric 8x8 3D Walsh--Hadamard octant sign matrix."""
-    idx = np.arange(8, dtype=np.int32)
+def walsh_hadamard(dim: int) -> np.ndarray:
+    """Return the symmetric :math:`2^d \\times 2^d` :math:`B_d` Walsh--Hadamard
+    orthant sign matrix for ``dim in (1, 2, 3)``.
+    """
+    d = _check_taylor_dim(dim)
+    n_orth = 1 << d
+    idx = np.arange(n_orth, dtype=np.int32)
     bits = idx[:, None] & idx[None, :]
-    pop = (bits & 1) + ((bits >> 1) & 1) + ((bits >> 2) & 1)
+    pop = np.zeros_like(bits)
+    for ax in range(d):
+        pop += (bits >> ax) & 1
     return np.where((pop & 1) == 0, 1.0, -1.0).astype(np.float64)
 
 
+def walsh_hadamard_8() -> np.ndarray:
+    """Return the symmetric 8x8 3D Walsh--Hadamard octant sign matrix."""
+    return walsh_hadamard(3)
+
+
 @lru_cache(maxsize=256)
-def _build_full_binomial_shift_cached(order: int, rho: float) -> np.ndarray:
-    """Build exact full-Taylor child-to-parent shift ``S_full`` for octant
-    ``(+,+,+)``.
+def _build_full_binomial_shift_cached(
+    order: int, rho: float, dim: int = 3
+) -> np.ndarray:
+    """Build exact full-Taylor child-to-parent shift ``S_full`` for orthant
+    ``(+, ..., +)``.
     """
+    d = _check_taylor_dim(dim)
     p = int(order)
-    full_ids = _canonical_full_multi_indices(p)
-    # psi_alpha(0.5*u_c + 0.25) = prod_ax ((0.5*u_c_ax + 0.25)/rho)^a / a!
-    #   = sum_{k <= a} (0.5^k / k!) (u_c/rho)^k * ((0.25/rho)^(a-k) / (a-k)!)
-    #   = sum_{k <= a} [0.5^k * (0.25/rho)^(a-k) / (a-k)!] * psi_k(u_c)
+    full_ids = _canonical_full_multi_indices(p, dim=d)
     s_1d = np.zeros((p + 1, p + 1), dtype=np.float64)
     shift_sc = 0.25 / float(rho)
     for a in range(p + 1):
@@ -538,12 +860,9 @@ def _build_full_binomial_shift_cached(order: int, rho: float) -> np.ndarray:
             s_1d[a, k] = (0.5**k) * (shift_sc ** (a - k)) / math.factorial(a - k)
 
     fi = np.asarray(full_ids, dtype=np.int32)
-    # S_full[row_p, col_c] = s_1d[a_p, a_c] * s_1d[b_p, b_c] * s_1d[g_p, g_c]
-    s_full = (
-        s_1d[fi[:, 0][:, None], fi[:, 0][None, :]]
-        * s_1d[fi[:, 1][:, None], fi[:, 1][None, :]]
-        * s_1d[fi[:, 2][:, None], fi[:, 2][None, :]]
-    )
+    s_full = s_1d[fi[:, 0][:, None], fi[:, 0][None, :]]
+    for ax in range(1, d):
+        s_full = s_full * s_1d[fi[:, ax][:, None], fi[:, ax][None, :]]
     s_full = np.ascontiguousarray(s_full)
     s_full.setflags(write=False)
     return s_full
@@ -555,22 +874,23 @@ def _build_taylor_octant_m2m_cached(
     pde_order: int,
     sigma_child_key: float,
     rho: float,
+    dim: int = 3,
 ) -> np.ndarray:
-    """Cached canonical ``(+, +, +)`` octant M2M matrix ``T_m2m`` (``L2L =
+    """Cached canonical ``(+, ..., +)`` orthant M2M matrix ``T_m2m`` (``L2L =
     T_m2m.T``).
     """
-    basis_c = _build_taylor_basis_cached(order, pde_order, sigma_child_key, rho)
-    basis_p = _build_taylor_basis_cached(
-        order, pde_order, 4.0 * sigma_child_key, rho
+    d = _check_taylor_dim(dim)
+    basis_c = _build_taylor_basis_cached(
+        order, pde_order, sigma_child_key, rho, d
     )
-    s_full = _build_full_binomial_shift_cached(order, rho)
-    # Exact PDE-compressed shift: A_unscaled = P_p.T @ S_full @ R.T (zero inversion!)
+    basis_p = _build_taylor_basis_cached(
+        order, pde_order, 4.0 * sigma_child_key, rho, d
+    )
+    s_full = _build_full_binomial_shift_cached(order, rho, d)
     comp_rows = np.asarray(
         [basis_c.full_idx[mi] for mi in basis_c.comp_ids], dtype=np.int32
     )
     a_unscaled = basis_p.proj_mat.T @ s_full[:, comp_rows]  # (n_modes, n_modes)
-    # Apply equilibration: B_tilde_p = diag(1/b_p) B_p = diag(1/b_p) A_unscaled
-    # diag(b_c) B_tilde_c
     t_m2m = (a_unscaled / basis_p.b_norms[:, None]) * basis_c.b_norms[None, :]
     t_m2m = np.ascontiguousarray(t_m2m, dtype=np.float64)
     t_m2m.setflags(write=False)
@@ -583,78 +903,67 @@ def build_taylor_octant_m2m(
     pde_order: int = 2,
     sigma_child: float = 0.0,
     rho: float = DEFAULT_RHO,
+    dim: int = 3,
 ) -> np.ndarray:
-    """Return canonical ``(+, +, +)`` octant M2M matrix :math:`T_{\\text{M2M}}`.
+    """Return canonical ``(+, ..., +)`` orthant M2M matrix :math:`T_{\\text{M2M}}`.
 
     Satisfies :math:`\\tilde{\\mathbf{B}}^{(p)}(\\tfrac{1}{2}\\mathbf{u}_c +
-    (\\tfrac{1}{4}, \\tfrac{1}{4}, \\tfrac{1}{4})) = T_{\\text{M2M}}
+    (\\tfrac{1}{4}, \\dots, \\tfrac{1}{4})) = T_{\\text{M2M}}
     \\tilde{\\mathbf{B}}^{(c)}(\\mathbf{u}_c)` to machine precision; the adjoint
-    ``T_m2m.T`` is the exact canonical ``(+, +, +)`` octant L2L matrix.
+    ``T_m2m.T`` is the exact canonical ``(+, ..., +)`` orthant L2L matrix.
     """
+    d = _check_taylor_dim(dim)
     return _build_taylor_octant_m2m_cached(
-        int(order), int(pde_order), _quantize_sigma(sigma_child), float(rho)
+        int(order), int(pde_order), _quantize_sigma(sigma_child), float(rho), d
     ).copy()
 
 
 @lru_cache(maxsize=256)
 def _build_taylor_axis_swaps_cached(
-    order: int, pde_order: int, sigma_key: float, rho: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Cached exact Cartesian axis-swap matrices ``(W_z2y, W_z2x, W_y2z, W_x2z)``."""
-    basis = _build_taylor_basis_cached(order, pde_order, sigma_key, rho)
+    order: int, pde_order: int, sigma_key: float, rho: float, dim: int = 3
+) -> tuple[np.ndarray, ...]:
+    """Cached exact Cartesian axis-swap matrices for ``dim in (1, 2, 3)``."""
+    d = _check_taylor_dim(dim)
+    if d == 1:
+        return ()
+    basis = _build_taylor_basis_cached(order, pde_order, sigma_key, rho, d)
     full_idx = basis.full_idx
     comp_ids = basis.comp_ids
-    # Cyclic permutations matching canonical_list2_cone_tables:
-    #   z2y: (x', y', z') = (z, x, y) -> monomial (a, b, g) in (x',y',z') is (b, g,
-    # a) in (x,y,z)
-    #   z2x: (x', y', z') = (y, z, x) -> monomial (a, b, g) in (x',y',z') is (g, a,
-    # b) in (x,y,z)
-    # Wait: verify carefully!
-    #   psi_(a,b,g)(z, x, y) = z^a x^b y^g / (a!b!g!) = psi_(b, g, a)(x, y, z)
-    #   (Pi_z2y @ psi)(x,y,z) = psi(z, x, y), so row (a,b,g) of Pi_z2y picks column
-    # (b, g, a) of psi!
-    #   Therefore (Pi_z2y @ R.T)[(a,b,g), col_mu] = 1 iff (b, g, a) ==
-    # comp_ids[col_mu]!
-    #   Wait: in W_z2y = P.T @ Pi_z2y @ R.T:
-    #   For each comp_idx col_mu = (ax, ay, az):
-    #     row_src in Pi_z2y that hits (ax, ay, az) satisfies (b, g, a) = (ax, ay, az)
-    #     ==> a = az, b = ax, g = ay!
-    #   And for z2x: psi_(a,b,g)(y, z, x) = y^a z^b x^g / (a!b!g!) = psi_(g, a, b)(x,
-    # y, z)
-    #     ==> (g, a, b) = (ax, ay, az) ==> a = ay, b = az, g = ax!
-    n_modes = basis.n_modes
+    inv_b = 1.0 / basis.b_norms
+
+    if d == 2:
+        # Swap (x, y) <-> (y, x): psi_(a, b)(y, x) = psi_(b, a)(x, y)
+        rows_y2x = np.asarray(
+            [full_idx[(ay, ax)] for (ax, ay) in comp_ids], dtype=np.int32
+        )
+        w_y2x_raw = basis.proj_mat[rows_y2x, :].T
+        w_y2x = np.ascontiguousarray(
+            (w_y2x_raw * inv_b[:, None]) * basis.b_norms[None, :]
+        )
+        w_y2x.setflags(write=False)
+        return (w_y2x, w_y2x)
+
+    # 3D cyclic permutations:
+    #   z2y: (x', y', z') = (z, x, y), z2x: (x', y', z') = (y, z, x)
     rows_z2y = np.asarray(
         [full_idx[(az, ax, ay)] for (ax, ay, az) in comp_ids], dtype=np.int32
     )
     rows_z2x = np.asarray(
         [full_idx[(ay, az, ax)] for (ax, ay, az) in comp_ids], dtype=np.int32
     )
-    # P.T @ Pi_z2y @ R.T has column mu equal to P[rows_z2y[mu], :]^T!
-    w_z2y_raw = basis.proj_mat[rows_z2y, :].T  # (n_modes, n_modes)
-    w_z2x_raw = basis.proj_mat[rows_z2x, :].T  # (n_modes, n_modes)
-    # Equilibrate: B_tilde(z, x, y) = diag(1/b) B(z, x, y) = diag(1/b) W_raw diag(b)
-    # B_tilde(x, y, z)
-    inv_b = 1.0 / basis.b_norms
+    w_z2y_raw = basis.proj_mat[rows_z2y, :].T
+    w_z2x_raw = basis.proj_mat[rows_z2x, :].T
     w_z2y = np.ascontiguousarray(
         (w_z2y_raw * inv_b[:, None]) * basis.b_norms[None, :]
     )
     w_z2x = np.ascontiguousarray(
         (w_z2x_raw * inv_b[:, None]) * basis.b_norms[None, :]
     )
-    # Inverse swaps: y2z is z2x, x2z is z2y (since cyclic permutations of order 3
-    # satisfy C^2 = C^-1!)
     w_y2z = w_z2x
     w_x2z = w_z2y
-
-    # Note: for local-expansion pullback, L_xyz += W_z2y.T @ L_zxy!
-    # Return (W_z2y, W_z2x, W_y2z, W_x2z) where:
-    #   M_zxy = W_z2y @ M_xyz,   M_yzx = W_z2x @ M_xyz,
-    #   L_xyz += W_z2y.T @ L_zxy, L_xyz += W_z2x.T @ L_yzx.
-    # Also W_y2z @ W_z2y == I and W_x2z @ W_z2x == I!
-    _ = n_modes
     for arr in (w_z2y, w_z2x):
         arr.setflags(write=False)
-    return w_z2y, w_z2x, w_y2z, w_x2z
+    return (w_z2y, w_z2x, w_y2z, w_x2z)
 
 
 def build_taylor_axis_swaps(
@@ -663,24 +972,25 @@ def build_taylor_axis_swaps(
     pde_order: int = 2,
     sigma_b: float = 0.0,
     rho: float = DEFAULT_RHO,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return exact Cartesian axis-swap matrices ``(W_z2y, W_z2x, W_y2z, W_x2z)``.
+    dim: int = 3,
+) -> tuple[np.ndarray, ...]:
+    """Return exact Cartesian axis-swap matrices for ``dim in (1, 2, 3)``.
 
-    Satisfies:
-
-    - :math:`\\tilde{\\mathbf{B}}(z, x, y) = W_{z\\to y} \\tilde{\\mathbf{B}}(x, y,
-      z)`
-    - :math:`\\tilde{\\mathbf{B}}(y, z, x) = W_{z\\to x} \\tilde{\\mathbf{B}}(x, y,
-      z)`
-    - :math:`W_{y\\to z} W_{z\\to y} = I` and :math:`W_{x\\to z} W_{z\\to x} = I`.
-
-    For homogeneous PDEs (Laplace, Biharmonic, Stokes, Elasticity), these maps
-    are strictly degree-block-diagonal with zero special functions.
+    - ``dim == 3``: returns ``(W_z2y, W_z2x, W_y2z, W_x2z)`` where
+      :math:`\\tilde{\\mathbf{B}}(z, x, y) = W_{z\\to y}
+      \\tilde{\\mathbf{B}}(x, y, z)` and :math:`\\tilde{\\mathbf{B}}(y, z, x)
+      = W_{z\\to x} \\tilde{\\mathbf{B}}(x, y, z)`.
+    - ``dim == 2``: returns ``(W_y2x, W_x2y)`` where
+      :math:`\\tilde{\\mathbf{B}}(y, x) = W_{y\\to x}
+      \\tilde{\\mathbf{B}}(x, y)` and :math:`W_{x\\to y} = W_{y\\to x}`
+      (:math:`W_{y\\to x}^2 = I`).
+    - ``dim == 1``: returns ``()`` (no transverse axes).
     """
-    w1, w2, w3, w4 = _build_taylor_axis_swaps_cached(
-        int(order), int(pde_order), _quantize_sigma(sigma_b), float(rho)
+    d = _check_taylor_dim(dim)
+    swaps = _build_taylor_axis_swaps_cached(
+        int(order), int(pde_order), _quantize_sigma(sigma_b), float(rho), d
     )
-    return w1.copy(), w2.copy(), w3.copy(), w4.copy()
+    return tuple(arr.copy() for arr in swaps)
 
 
 def pack_sparse_block_matrix(
@@ -709,11 +1019,16 @@ def pack_sparse_block_matrix(
     return np.ascontiguousarray(vals), np.ascontiguousarray(cols)
 
 
+# ---------------------------------------------------------------------------
+# Exact Multivariate Taylor Derivative Recurrences (1D, 2D, and 3D)
+# ---------------------------------------------------------------------------
+
+
 def _taylor_power_r_batch(
     d_arr: np.ndarray, max_deg: int, power_s: float, scale: float
 ) -> np.ndarray:
-    """Compute exact 3D Taylor coefficients ``D^(a,b,g) (scale * r^s) / (a!b!g!)`` in
-    :math:`O(N^3)`.
+    """Compute exact 3D Taylor coefficients ``D^(a,b,g) (scale * r^s) / (a!b!g!)``
+    in :math:`O(N^3)`.
     """
     m_pts = int(d_arr.shape[0])
     dx = np.ascontiguousarray(d_arr[:, 0], dtype=np.float64)
@@ -855,11 +1170,13 @@ def _taylor_exp_over_r_batch(
 def _deriv_shift_taylor(
     f_arr: np.ndarray, max_deg: int, ax1: int, ax2: int
 ) -> np.ndarray:
-    """Compute Taylor coefficients of :math:`\\partial_{ax1}\\partial_{ax2} F` from
-    *f_arr*.
+    """Compute 3D Taylor coefficients of :math:`\\partial_{ax1}\\partial_{ax2} F`
+    from *f_arr*.
     """
     m_pts = int(f_arr.shape[3])
-    out = np.zeros((max_deg + 1, max_deg + 1, max_deg + 1, m_pts), dtype=f_arr.dtype)
+    out = np.zeros(
+        (max_deg + 1, max_deg + 1, max_deg + 1, m_pts), dtype=f_arr.dtype
+    )
     for n in range(max_deg + 1):
         for a in range(n + 1):
             for b in range(n - a + 1):
@@ -874,6 +1191,432 @@ def _deriv_shift_taylor(
     return out
 
 
+def _taylor_log_r_2d_batch(
+    d_arr: np.ndarray, max_deg: int, box_extent: float
+) -> np.ndarray:
+    """Compute exact 2D Taylor coefficients ``D^(a,b) ln(b*r) / (a!b!)``."""
+    m_pts = int(d_arr.shape[0])
+    dx = np.ascontiguousarray(d_arr[:, 0], dtype=np.float64)
+    dy = np.ascontiguousarray(d_arr[:, 1], dtype=np.float64)
+    z = dx + 1j * dy
+    inv_z = 1.0 / z
+    out = np.zeros((max_deg + 1, max_deg + 1, m_pts), dtype=np.float64)
+    out[0, 0] = np.log(float(box_extent) * np.hypot(dx, dy))
+
+    inv_z_pow = np.ones(m_pts, dtype=np.complex128)
+    for n in range(1, max_deg + 1):
+        inv_z_pow = inv_z_pow * inv_z
+        sgn = 1.0 if (n & 1) else -1.0
+        base = (sgn / float(n)) * inv_z_pow
+        for a in range(n + 1):
+            b = n - a
+            binom = float(math.comb(n, a))
+            out[a, b] = binom * np.real((1j**b) * base)
+    return out
+
+
+def _taylor_r2_log_r_2d_batch(
+    d_arr: np.ndarray, max_deg: int, box_extent: float
+) -> np.ndarray:
+    """Compute exact 2D Taylor coefficients ``D^(a,b) (r^2 * ln(b*r)) / (a!b!)``."""
+    m_pts = int(d_arr.shape[0])
+    dx = np.ascontiguousarray(d_arr[:, 0], dtype=np.float64)
+    dy = np.ascontiguousarray(d_arr[:, 1], dtype=np.float64)
+    r2 = dx * dx + dy * dy
+    log_arr = _taylor_log_r_2d_batch(d_arr, max_deg, box_extent)
+    out = np.zeros((max_deg + 1, max_deg + 1, m_pts), dtype=np.float64)
+    for n in range(max_deg + 1):
+        for a in range(n + 1):
+            b = n - a
+            acc = r2 * log_arr[a, b]
+            if a >= 1:
+                acc = acc + 2.0 * dx * log_arr[a - 1, b]
+            if b >= 1:
+                acc = acc + 2.0 * dy * log_arr[a, b - 1]
+            if a >= 2:
+                acc = acc + log_arr[a - 2, b]
+            if b >= 2:
+                acc = acc + log_arr[a, b - 2]
+            out[a, b] = acc
+    return out
+
+
+def _deriv_shift_taylor_2d(
+    f_arr: np.ndarray, max_deg: int, ax1: int, ax2: int
+) -> np.ndarray:
+    """Compute 2D Taylor coefficients of :math:`\\partial_{ax1}\\partial_{ax2} F`."""
+    m_pts = int(f_arr.shape[2])
+    out = np.zeros((max_deg + 1, max_deg + 1, m_pts), dtype=f_arr.dtype)
+    for n in range(max_deg + 1):
+        for a in range(n + 1):
+            b = n - a
+            idx = [a, b]
+            fac = 1.0
+            idx[ax1] += 1
+            fac *= float(idx[ax1])
+            idx[ax2] += 1
+            fac *= float(idx[ax2])
+            out[a, b] = fac * f_arr[idx[0], idx[1]]
+    return out
+
+
+def _taylor_bessel_2d_batch(
+    d_arr: np.ndarray, max_deg: int, param_b: float, *, is_helmholtz: bool
+) -> np.ndarray:
+    """Compute exact 2D Taylor coefficients of Yukawa ``K_0(kb*r)/(2*pi)`` or
+    Helmholtz ``(i/4)*H_0^(1)(kb*r)`` in :math:`O(N^2)`.
+    """
+    from scipy.special import hankel1, k0, k1
+
+    m_pts = int(d_arr.shape[0])
+    dx = np.ascontiguousarray(d_arr[:, 0], dtype=np.float64)
+    dy = np.ascontiguousarray(d_arr[:, 1], dtype=np.float64)
+    r2 = dx * dx + dy * dy
+    r = np.sqrt(r2)
+    inv_r2 = 1.0 / r2
+
+    kb = float(param_b)
+    sigma = -(kb * kb) if is_helmholtz else (kb * kb)
+    dt = np.complex128 if is_helmholtz else np.float64
+    f_arr = np.zeros((max_deg + 1, max_deg + 1, m_pts), dtype=dt)
+    g_arr = np.zeros((max_deg + 1, max_deg + 1, m_pts), dtype=dt)
+
+    if is_helmholtz:
+        f_arr[0, 0] = (0.25j) * hankel1(0, kb * r)
+        g_arr[0, 0] = (-0.25j * kb) * hankel1(1, kb * r) / r
+    else:
+        inv_2pi = 1.0 / (2.0 * math.pi)
+        f_arr[0, 0] = inv_2pi * k0(kb * r)
+        g_arr[0, 0] = (-kb * inv_2pi) * k1(kb * r) / r
+
+    for n in range(1, max_deg + 1):
+        for a in range(n + 1):
+            b = n - a
+            if a >= 1:
+                f_acc = dx * g_arr[a - 1, b]
+                if a >= 2:
+                    f_acc = f_acc + g_arr[a - 2, b]
+                f_arr[a, b] = f_acc / float(a)
+
+                s_term = dx * f_arr[a - 1, b]
+                if a >= 2:
+                    s_term = s_term + f_arr[a - 2, b]
+                g_acc = (sigma / float(a)) * s_term - 2.0 * dx * g_arr[a - 1, b]
+                if a >= 2:
+                    g_acc = g_acc - g_arr[a - 2, b]
+                if b >= 1:
+                    g_acc = g_acc - 2.0 * dy * g_arr[a, b - 1]
+                if b >= 2:
+                    g_acc = g_acc - g_arr[a, b - 2]
+                g_arr[a, b] = g_acc * inv_r2
+            else:
+                f_acc = dy * g_arr[0, b - 1]
+                if b >= 2:
+                    f_acc = f_acc + g_arr[0, b - 2]
+                f_arr[0, b] = f_acc / float(b)
+
+                s_term = dy * f_arr[0, b - 1]
+                if b >= 2:
+                    s_term = s_term + f_arr[0, b - 2]
+                g_acc = (sigma / float(b)) * s_term - 2.0 * dy * g_arr[0, b - 1]
+                if b >= 2:
+                    g_acc = g_acc - g_arr[0, b - 2]
+                g_arr[0, b] = g_acc * inv_r2
+    return f_arr
+
+
+def _eval_sympy_taylor_jet_1d(
+    expr: Any, x_sym: Any, dx: np.ndarray, max_deg: int, dt: Any
+) -> np.ndarray | None:
+    """Evaluate exact 1D truncated Taylor jet ``[f^(n)(dx)/n!]`` via forward AD.
+
+    Avoids SymPy symbolic expression swell at high degrees (e.g. ``max_deg=40``
+    for ``1 / (1 + x**2)`` or ``exp(-x**2)``). Returns ``None`` if *expr*
+    contains an unsupported operator so the caller can fall back to ``sp.diff``.
+    """
+    import sympy as sp
+
+    m_pts = int(dx.size)
+    n_tot = max_deg + 1
+
+    def _const_jet(val: complex | float) -> np.ndarray:
+        out = np.zeros((n_tot, m_pts), dtype=dt)
+        out[0] = val
+        return out
+
+    def _mul_jets(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        out = np.zeros((n_tot, m_pts), dtype=dt)
+        for n in range(n_tot):
+            acc = np.zeros(m_pts, dtype=dt)
+            for k in range(n + 1):
+                acc += a[k] * b[n - k]
+            out[n] = acc
+        return out
+
+    def _pow_jet(a: np.ndarray, exp_val: float) -> np.ndarray | None:
+        n_int = round(exp_val)
+        if exp_val >= 0.0 and float(n_int) == exp_val:
+            res = _const_jet(1.0)
+            base_j = a
+            while n_int > 0:
+                if n_int & 1:
+                    res = _mul_jets(res, base_j)
+                n_int >>= 1
+                if n_int > 0:
+                    base_j = _mul_jets(base_j, base_j)
+            return res
+        if bool(np.any(np.abs(a[0]) < 1e-300)):
+            return None
+        out = np.zeros((n_tot, m_pts), dtype=dt)
+        out[0] = a[0] ** exp_val
+        inv_a0 = 1.0 / a[0]
+        for n in range(1, n_tot):
+            acc = np.zeros(m_pts, dtype=dt)
+            for k in range(1, n + 1):
+                acc += (exp_val * float(k) - float(n - k)) * a[k] * out[n - k]
+            out[n] = (inv_a0 / float(n)) * acc
+        return out
+
+    def _eval(node: Any) -> np.ndarray | None:
+        if node == x_sym:
+            out = np.zeros((n_tot, m_pts), dtype=dt)
+            out[0] = dx
+            if max_deg >= 1:
+                out[1] = 1.0
+            return out
+        if not node.has(x_sym):
+            return _const_jet(complex(node) if dt == np.complex128 else float(node))
+        if isinstance(node, sp.Add):
+            acc = np.zeros((n_tot, m_pts), dtype=dt)
+            for arg in node.args:
+                sub = _eval(arg)
+                if sub is None:
+                    return None
+                acc += sub
+            return acc
+        if isinstance(node, sp.Mul):
+            acc = _const_jet(1.0)
+            for arg in node.args:
+                sub = _eval(arg)
+                if sub is None:
+                    return None
+                acc = _mul_jets(acc, sub)
+            return acc
+        if isinstance(node, sp.Pow):
+            base, expo = node.args
+            if not expo.has(x_sym):
+                sub = _eval(base)
+                if sub is None:
+                    return None
+                return _pow_jet(sub, float(expo))
+            return None
+        if isinstance(node, sp.exp):
+            a = _eval(node.args[0])
+            if a is None:
+                return None
+            out = np.zeros((n_tot, m_pts), dtype=dt)
+            out[0] = np.exp(a[0])
+            for n in range(1, n_tot):
+                acc = np.zeros(m_pts, dtype=dt)
+                for k in range(1, n + 1):
+                    acc += float(k) * a[k] * out[n - k]
+                out[n] = acc / float(n)
+            return out
+        if isinstance(node, sp.log):
+            a = _eval(node.args[0])
+            if a is None or bool(np.any(np.abs(a[0]) < 1e-300)):
+                return None
+            out = np.zeros((n_tot, m_pts), dtype=dt)
+            out[0] = np.log(a[0])
+            inv_a0 = 1.0 / a[0]
+            for n in range(1, n_tot):
+                acc = float(n) * a[n]
+                for k in range(1, n):
+                    acc -= float(k) * out[k] * a[n - k]
+                out[n] = (inv_a0 / float(n)) * acc
+            return out
+        if isinstance(node, (sp.sin, sp.cos)):
+            a = _eval(node.args[0])
+            if a is None:
+                return None
+            s_arr = np.zeros((n_tot, m_pts), dtype=dt)
+            c_arr = np.zeros((n_tot, m_pts), dtype=dt)
+            s_arr[0] = np.sin(a[0])
+            c_arr[0] = np.cos(a[0])
+            for n in range(1, n_tot):
+                s_acc = np.zeros(m_pts, dtype=dt)
+                c_acc = np.zeros(m_pts, dtype=dt)
+                for k in range(1, n + 1):
+                    s_acc += float(k) * a[k] * c_arr[n - k]
+                    c_acc -= float(k) * a[k] * s_arr[n - k]
+                s_arr[n] = s_acc / float(n)
+                c_arr[n] = c_acc / float(n)
+            return s_arr if isinstance(node, sp.sin) else c_arr
+        return None
+
+    return _eval(expr)
+
+
+def _eval_kernel_taylor_derivatives_1d(
+    parsed: ParsedTaylorKernel,
+    d_f64: np.ndarray,
+    max_deg: int,
+    b_ext: float,
+) -> np.ndarray:
+    """Evaluate 1D scaled Taylor derivatives ``D^a G_b(d) / a!`` of shape
+    ``(max_deg+1, M)``.
+    """
+    dx = np.ascontiguousarray(
+        d_f64[:, 0] if d_f64.ndim == 2 else d_f64.ravel(), dtype=np.float64
+    )
+    m_pts = int(dx.size)
+    abs_x = np.abs(dx)
+    sgn_x = np.where(dx >= 0.0, 1.0, -1.0)
+    kind = parsed.kind
+
+    if kind == "laplace":
+        out = np.zeros((max_deg + 1, m_pts), dtype=np.float64)
+        out[0] = -0.5 * b_ext * abs_x
+        if max_deg >= 1:
+            out[1] = -0.5 * b_ext * sgn_x
+        return out
+    if kind == "biharmonic":
+        out = np.zeros((max_deg + 1, m_pts), dtype=np.float64)
+        b3 = b_ext**3
+        out[0] = (b3 / 12.0) * (abs_x**3)
+        if max_deg >= 1:
+            out[1] = (b3 / 4.0) * sgn_x * (abs_x * abs_x)
+        if max_deg >= 2:
+            out[2] = (b3 / 4.0) * abs_x
+        if max_deg >= 3:
+            out[3] = (b3 / 12.0) * sgn_x
+        return out
+    if kind == "yukawa":
+        kb = parsed.param_at_extent(b_ext)
+        out = np.zeros((max_deg + 1, m_pts), dtype=np.float64)
+        base = (0.5 / parsed.param) * np.exp(-kb * abs_x)
+        rate = -sgn_x * kb
+        out[0] = base
+        for a in range(1, max_deg + 1):
+            out[a] = out[a - 1] * (rate / float(a))
+        return out
+    if kind == "helmholtz":
+        kb = parsed.param_at_extent(b_ext)
+        out_c = np.zeros((max_deg + 1, m_pts), dtype=np.complex128)
+        base_c = (0.5j / parsed.param) * np.exp(1j * kb * abs_x)
+        rate_c = 1j * sgn_x * kb
+        out_c[0] = base_c
+        for a in range(1, max_deg + 1):
+            out_c[a] = out_c[a - 1] * (rate_c / float(a))
+        return out_c
+
+    import sympy as sp
+
+    x_sym = sp.Symbol("d0", real=True)
+    expr: Any = (
+        parsed.kernel.get_expression((x_sym,))
+        * parsed.kernel.get_global_scaling_const()
+    )
+    expr = parsed.kernel.postprocess_at_target(expr, (x_sym,))
+    subs: dict[Any, Any] = {}
+    for k_name, k_val in parsed.kernel_extra_kwargs:
+        subs[sp.Symbol(k_name)] = k_val
+        subs[sp.Symbol(f"_spatial_constant_{k_name}")] = k_val
+    if subs:
+        expr = expr.subs(subs)
+    expr_b: Any = expr.subs({x_sym: float(b_ext) * x_sym})
+    dt = np.complex128 if parsed.is_complex else np.float64
+    jet = _eval_sympy_taylor_jet_1d(expr_b, x_sym, dx, max_deg, dt)
+    if jet is not None:
+        return jet
+    f_out = np.zeros((max_deg + 1, m_pts), dtype=dt)
+    cur = expr_b
+    for a in range(max_deg + 1):
+        if a > 0:
+            cur = sp.diff(cur, x_sym) / a
+        fn = sp.lambdify((x_sym,), cur, "numpy")
+        val = fn(dx)
+        f_out[a] = np.broadcast_to(np.asarray(val, dtype=dt), (m_pts,))
+    return f_out
+
+
+def _eval_kernel_taylor_derivatives_2d(
+    parsed: ParsedTaylorKernel,
+    d_f64: np.ndarray,
+    max_deg: int,
+    b_ext: float,
+) -> np.ndarray:
+    """Evaluate 2D scaled Taylor derivatives ``D^(a,b) G_b(d) / (a!b!)`` of
+    shape ``(max_deg+1, max_deg+1, M)``.
+    """
+    kind = parsed.kind
+    if kind == "laplace":
+        return (-1.0 / (2.0 * math.pi)) * _taylor_log_r_2d_batch(
+            d_f64, max_deg, b_ext
+        )
+    if kind == "biharmonic":
+        return ((b_ext * b_ext) / (8.0 * math.pi)) * _taylor_r2_log_r_2d_batch(
+            d_f64, max_deg, b_ext
+        )
+    if kind == "yukawa":
+        return _taylor_bessel_2d_batch(
+            d_f64, max_deg, parsed.param_at_extent(b_ext), is_helmholtz=False
+        )
+    if kind == "helmholtz":
+        return _taylor_bessel_2d_batch(
+            d_f64, max_deg, parsed.param_at_extent(b_ext), is_helmholtz=True
+        )
+    if kind == "stokeslet":
+        ic, jc = parsed.tensor_comps
+        # S_ij = (-1/(4*pi*mu)) * (-delta_ij ln(b*r) + r_i r_j / r^2)
+        #      = (-1/(4*pi*mu)) * (0.5 d_i d_j (r^2 ln(b*r)) - 2 delta_ij ln(b*r)
+        #                          - 0.5 delta_ij)
+        f_bih = _taylor_r2_log_r_2d_batch(d_f64, max_deg + 2, b_ext)
+        out = 0.5 * _deriv_shift_taylor_2d(f_bih, max_deg, ic, jc)
+        if ic == jc:
+            out = out - 2.0 * _taylor_log_r_2d_batch(d_f64, max_deg, b_ext)
+            out[0, 0] = out[0, 0] - 0.5
+        return out * (-1.0 / (4.0 * math.pi * parsed.mu))
+
+    import sympy as sp
+
+    import sumpy.symbolic as sym
+
+    d_sym: Any = sym.make_sym_vector("d", 2)
+    expr: Any = (
+        parsed.kernel.get_expression(d_sym)
+        * parsed.kernel.get_global_scaling_const()
+    )
+    expr = parsed.kernel.postprocess_at_target(expr, d_sym)
+    subs: dict[Any, Any] = {}
+    for k_name, k_val in parsed.kernel_extra_kwargs:
+        subs[sym.Symbol(k_name)] = k_val
+        subs[sym.Symbol(f"_spatial_constant_{k_name}")] = k_val
+    if subs:
+        expr = expr.subs(subs)
+    expr_b: Any = expr.subs({d_sym[a]: float(b_ext) * d_sym[a] for a in range(2)})
+    m_pts = int(d_f64.shape[0])
+    dt = np.complex128 if parsed.is_complex else np.float64
+    f_out = np.zeros((max_deg + 1, max_deg + 1, m_pts), dtype=dt)
+    cache_expr: dict[tuple[int, int], Any] = {(0, 0): expr_b}
+    for n in range(max_deg + 1):
+        for a in range(n + 1):
+            b = n - a
+            if n > 0:
+                if a >= 1:
+                    cache_expr[(a, b)] = (
+                        sp.diff(cache_expr[(a - 1, b)], d_sym[0]) / a
+                    )
+                else:
+                    cache_expr[(a, b)] = (
+                        sp.diff(cache_expr[(a, b - 1)], d_sym[1]) / b
+                    )
+            fn = sp.lambdify((d_sym[0], d_sym[1]), cache_expr[(a, b)], "numpy")
+            val = fn(d_f64[:, 0], d_f64[:, 1])
+            f_out[a, b] = np.broadcast_to(np.asarray(val, dtype=dt), (m_pts,))
+    return f_out
+
+
 def eval_kernel_taylor_derivatives(
     parsed: ParsedTaylorKernel,
     d_arr: np.ndarray,
@@ -881,17 +1624,21 @@ def eval_kernel_taylor_derivatives(
     *,
     box_extent: float = 1.0,
 ) -> np.ndarray:
-    """Evaluate scaled Taylor derivatives ``D^(a,b,g) G_b(d) / (a!b!g!)`` for ``a+b+g
-    <= max_deg``.
+    """Evaluate scaled Taylor derivatives ``D^alpha G_b(d) / alpha!`` for
+    ``|alpha| <= max_deg`` in 1D, 2D, or 3D.
 
-    Returns an array of shape ``(max_deg+1, max_deg+1, max_deg+1, M)`` evaluated
-    at dimensionless displacements ``d_arr`` of shape ``(M, 3)`` for a box of
+    Returns an array of shape ``(max_deg+1,) * dim + (M,)`` evaluated at
+    dimensionless displacements ``d_arr`` of shape ``(M, dim)`` for a box of
     extent ``box_extent``.
     """
     d_f64 = np.ascontiguousarray(d_arr, dtype=np.float64)
     b_ext = float(box_extent)
-    kind = parsed.kind
+    if parsed.dim == 1:
+        return _eval_kernel_taylor_derivatives_1d(parsed, d_f64, max_deg, b_ext)
+    if parsed.dim == 2:
+        return _eval_kernel_taylor_derivatives_2d(parsed, d_f64, max_deg, b_ext)
 
+    kind = parsed.kind
     if kind == "laplace":
         return _taylor_power_r_batch(
             d_f64, max_deg, -1.0, 1.0 / (4.0 * math.pi * b_ext)
@@ -906,8 +1653,6 @@ def eval_kernel_taylor_derivatives(
         return _taylor_exp_over_r_batch(d_f64, max_deg, 1j * kb) * (1.0 / b_ext)
     if kind in ("stokeslet", "elasticity"):
         ic, jc = parsed.tensor_comps
-        # S_ij = (-1/(8*pi*mu*b)) * (2*delta_ij / r - d_i d_j r)
-        # E_ij = (-1/(8*pi*mu*b)) * (2*delta_ij / r - (1/(2*(1-nu))) d_i d_j r)
         f_r = _taylor_power_r_batch(d_f64, max_deg + 2, 1.0, 1.0)
         d2_r = _deriv_shift_taylor(f_r, max_deg, ic, jc)
         coeff_d2 = 1.0 if kind == "stokeslet" else 1.0 / (2.0 * (1.0 - parsed.nu))
@@ -917,7 +1662,6 @@ def eval_kernel_taylor_derivatives(
             out = out + 2.0 * f_invr
         return out * (-1.0 / (8.0 * math.pi * parsed.mu * b_ext))
 
-    # Generic symbolic sumpy kernel fallback via exact symbolic differentiation
     import sympy as sp
 
     import sumpy.symbolic as sym
@@ -934,7 +1678,6 @@ def eval_kernel_taylor_derivatives(
         subs[sym.Symbol(f"_spatial_constant_{k_name}")] = k_val
     if subs:
         expr = expr.subs(subs)
-    # Substitute d -> b_ext * d
     expr_b: Any = expr.subs({d_sym[a]: float(b_ext) * d_sym[a] for a in range(3)})
     m_pts = int(d_f64.shape[0])
     dt = np.complex128 if parsed.is_complex else np.float64
@@ -968,14 +1711,85 @@ def eval_kernel_direct(
     parsed: ParsedTaylorKernel,
     diff: np.ndarray,
 ) -> np.ndarray:
-    """Evaluate the physical 3D free-space kernel :math:`G(\\mathbf{r})` at
-    displacements *diff* ``(..., 3)``.
+    """Evaluate the physical free-space kernel :math:`G(\\mathbf{r})` at
+    displacements *diff* ``(..., dim)`` in 1D, 2D, or 3D.
     """
-    x = diff[..., 0]
-    y = diff[..., 1]
-    z = diff[..., 2]
-    r = np.sqrt(x * x + y * y + z * z)
     kind = parsed.kind
+    d_arr = np.asarray(diff, dtype=np.float64)
+
+    if parsed.dim == 1:
+        x = d_arr[..., 0] if (d_arr.ndim >= 1 and d_arr.shape[-1] == 1) else d_arr
+        r = np.abs(x)
+        if kind == "laplace":
+            return -0.5 * r
+        if kind == "biharmonic":
+            return (1.0 / 12.0) * (r**3)
+        if kind == "yukawa":
+            return (0.5 / parsed.param) * np.exp(-parsed.param * r)
+        if kind == "helmholtz":
+            return (0.5j / parsed.param) * np.exp(1j * parsed.param * r)
+        import sympy as sp
+
+        x_sym = sp.Symbol("d0", real=True)
+        expr: Any = (
+            parsed.kernel.get_expression((x_sym,))
+            * parsed.kernel.get_global_scaling_const()
+        )
+        expr = parsed.kernel.postprocess_at_target(expr, (x_sym,))
+        subs: dict[Any, Any] = {}
+        for k_name, k_val in parsed.kernel_extra_kwargs:
+            subs[sp.Symbol(k_name)] = k_val
+            subs[sp.Symbol(f"_spatial_constant_{k_name}")] = k_val
+        if subs:
+            expr = expr.subs(subs)
+        fn = sp.lambdify((x_sym,), expr, "numpy")
+        return np.asarray(fn(x))
+
+    if parsed.dim == 2:
+        from scipy.special import hankel1, k0
+
+        x = d_arr[..., 0]
+        y = d_arr[..., 1]
+        r2 = x * x + y * y
+        r = np.sqrt(r2)
+        if kind == "laplace":
+            return (-1.0 / (2.0 * math.pi)) * np.log(r)
+        if kind == "biharmonic":
+            return (1.0 / (8.0 * math.pi)) * r2 * np.log(r)
+        if kind == "yukawa":
+            return (1.0 / (2.0 * math.pi)) * k0(parsed.param * r)
+        if kind == "helmholtz":
+            return (0.25j) * hankel1(0, parsed.param * r)
+        if kind == "stokeslet":
+            ic, jc = parsed.tensor_comps
+            coords = (x, y)
+            delta = 1.0 if ic == jc else 0.0
+            return (-1.0 / (4.0 * math.pi * parsed.mu)) * (
+                -delta * np.log(r) + (coords[ic] * coords[jc]) / r2
+            )
+        import sympy as sp
+
+        import sumpy.symbolic as sym
+
+        d_sym: Any = sym.make_sym_vector("d", 2)
+        expr = (
+            parsed.kernel.get_expression(d_sym)
+            * parsed.kernel.get_global_scaling_const()
+        )
+        expr = parsed.kernel.postprocess_at_target(expr, d_sym)
+        subs = {}
+        for k_name, k_val in parsed.kernel_extra_kwargs:
+            subs[sym.Symbol(k_name)] = k_val
+            subs[sym.Symbol(f"_spatial_constant_{k_name}")] = k_val
+        if subs:
+            expr = expr.subs(subs)
+        fn = sp.lambdify((d_sym[0], d_sym[1]), expr, "numpy")
+        return np.asarray(fn(x, y))
+
+    x = d_arr[..., 0]
+    y = d_arr[..., 1]
+    z = d_arr[..., 2]
+    r = np.sqrt(x * x + y * y + z * z)
     if kind == "laplace":
         return 1.0 / (4.0 * math.pi * r)
     if kind == "biharmonic":
@@ -992,9 +1806,6 @@ def eval_kernel_direct(
             return (-1.0 / (8.0 * math.pi * parsed.mu)) * (
                 delta / r + (coords[ic] * coords[jc]) / (r**3)
             )
-        # Navier-Cauchy Kelvinlet matching sumpy/volumential convention
-        c1 = (3.0 - 4.0 * parsed.nu) if False else 1.0
-        _ = c1
         coeff = 1.0 / (2.0 * (1.0 - parsed.nu))
         return (-1.0 / (8.0 * math.pi * parsed.mu)) * (
             (2.0 - coeff) * delta / r + coeff * (coords[ic] * coords[jc]) / (r**3)
@@ -1003,13 +1814,13 @@ def eval_kernel_direct(
 
     import sumpy.symbolic as sym
 
-    d_sym: Any = sym.make_sym_vector("d", 3)
-    expr: Any = (
+    d_sym = sym.make_sym_vector("d", 3)
+    expr = (
         parsed.kernel.get_expression(d_sym)
         * parsed.kernel.get_global_scaling_const()
     )
     expr = parsed.kernel.postprocess_at_target(expr, d_sym)
-    subs: dict[Any, Any] = {}
+    subs = {}
     for k_name, k_val in parsed.kernel_extra_kwargs:
         subs[sym.Symbol(k_name)] = k_val
         subs[sym.Symbol(f"_spatial_constant_{k_name}")] = k_val
@@ -1027,7 +1838,7 @@ def build_taylor_m2l_matrices(
     box_extent: float = 1.0,
 ) -> np.ndarray:
     """Build exact equilibrated PDE-compressed M2L matrices ``T_all (M, n_modes,
-    n_modes)``.
+    n_modes)`` in 1D, 2D, or 3D.
 
     For each displacement ``d_arr[m]``, the matrix ``T_all[m]`` satisfies
 
@@ -1039,6 +1850,11 @@ def build_taylor_m2l_matrices(
 
     to Taylor order :math:`p = \\text{basis.order}`.
     """
+    if parsed.dim != basis.dim:
+        raise ValueError(
+            f"parsed.dim={parsed.dim} does not match basis.dim={basis.dim}"
+        )
+    d = basis.dim
     p = basis.order
     f_arr = eval_kernel_taylor_derivatives(
         parsed, d_arr, 2 * p, box_extent=box_extent
@@ -1047,25 +1863,27 @@ def build_taylor_m2l_matrices(
     degs = basis.degrees
     facts = np.array([math.factorial(k) for k in range(2 * p + 1)], dtype=np.float64)
 
-    ia = ci[:, 0][:, None] + ci[:, 0][None, :]
-    ib = ci[:, 1][:, None] + ci[:, 1][None, :]
-    ig = ci[:, 2][:, None] + ci[:, 2][None, :]
+    idx_axes = tuple(ci[:, ax][:, None] + ci[:, ax][None, :] for ax in range(d))
+    fact_prod = facts[idx_axes[0]]
+    for ax in range(1, d):
+        fact_prod = fact_prod * facts[idx_axes[ax]]
+
     mult = (
         ((-1.0) ** degs[None, :])
         * (basis.rho ** (degs[:, None] + degs[None, :]))
-        * facts[ia]
-        * facts[ib]
-        * facts[ig]
+        * fact_prod
         * basis.b_norms[:, None]
         * basis.b_norms[None, :]
     )
-    t_all = np.transpose(f_arr[ia, ib, ig, :], (2, 0, 1)) * mult[None, :, :]
+    f_sel = f_arr[(*idx_axes, slice(None))]
+    t_all = np.transpose(f_sel, (2, 0, 1)) * mult[None, :, :]
     return np.ascontiguousarray(t_all)
 
 
 __all__ = [
     "DEFAULT_RHO",
     "ParsedTaylorKernel",
+    "SymbolicKernel1D",
     "TaylorBasisSpec",
     "build_taylor_axis_swaps",
     "build_taylor_basis",
@@ -1076,5 +1894,6 @@ __all__ = [
     "eval_taylor_basis",
     "pack_sparse_block_matrix",
     "parse_taylor_kernel",
+    "walsh_hadamard",
     "walsh_hadamard_8",
 ]

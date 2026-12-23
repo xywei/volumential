@@ -21,6 +21,7 @@ from __future__ import annotations
 from volumential.fmm.taylor_m2l.basis import (
     DEFAULT_RHO,
     ParsedTaylorKernel,
+    SymbolicKernel1D,
     TaylorBasisSpec,
     build_taylor_axis_swaps,
     build_taylor_basis,
@@ -31,6 +32,7 @@ from volumential.fmm.taylor_m2l.basis import (
     eval_taylor_basis,
     pack_sparse_block_matrix,
     parse_taylor_kernel,
+    walsh_hadamard,
     walsh_hadamard_8,
 )
 from volumential.fmm.taylor_m2l.engine import (
@@ -111,8 +113,16 @@ from volumential.fmm.taylor_m2l.operators import (
     canonical_list2_cone_tables,
     classify_list2_offset,
     compute_m2l_memory_metrics,
+    cone_names_for_dim,
     offset_to_local_frame,
     select_taylor_m2l_order,
+)
+from volumential.fmm.taylor_m2l.plans import (
+    DyadicTraversalAdapter1D,
+    DyadicTraversalPlan1D,
+    DyadicTree1D,
+    DyadicTreeGeometry1D,
+    build_1d_dyadic_plan,
 )
 
 
@@ -121,15 +131,21 @@ __all__ = [
     "CONE_NAMES",
     "CONE_SIGN",
     "DEFAULT_RHO",
+    "DyadicTraversalAdapter1D",
+    "DyadicTraversalPlan1D",
+    "DyadicTree1D",
+    "DyadicTreeGeometry1D",
     "MonomialExpOperators",
     "ParsedTaylorKernel",
     "SVDConePairOps",
     "SVDOperators",
+    "SymbolicKernel1D",
     "TaylorBasisSpec",
     "TaylorM2LConfig",
     "TaylorM2LFarFieldEngine",
     "TaylorM2LPDEConformingEngine",
     "TaylorQuadratureRule",
+    "build_1d_dyadic_plan",
     "build_monomial_exp_operators",
     "build_svd_operators",
     "build_taylor_axis_swaps",
@@ -141,6 +157,7 @@ __all__ = [
     "classify_list2_offset",
     "clear_compiled_cache",
     "compute_m2l_memory_metrics",
+    "cone_names_for_dim",
     "eval_kernel_direct",
     "eval_kernel_taylor_derivatives",
     "eval_taylor_basis",
@@ -204,5 +221,6 @@ __all__ = [
     "taylor_t2e_biharmonic_radial_horner_schedule",
     "taylor_t2e_radial_horner_kernel",
     "taylor_t2e_radial_horner_schedule",
+    "walsh_hadamard",
     "walsh_hadamard_8",
 ]
