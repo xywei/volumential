@@ -30,6 +30,8 @@ kernels and source regions are added without reshaping it:
   Euler identity;
 * :mod:`~volumential.tables.identity.polyharmonic`: the biharmonic channels,
   ``r`` in 3D and ``r^2 log r`` in 2D, and their target gradients;
+* :mod:`~volumential.tables.identity.second_derivatives`: the second target
+  derivatives of the biharmonic kernels, which depend on the direction;
 * :mod:`~volumential.tables.identity.layout`: the conversion to
   :class:`~volumential.tables.table.NearFieldInteractionTable`'s layout and
   the public entry points.
@@ -51,7 +53,8 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
     "channels": ("HomogeneousChannel", "InverseDistanceChannel"),
     "layout": (
         "AUTOMATIC_IDENTITY_KERNELS", "IDENTITY_GENERATOR_REVISION",
-        "IDENTITY_ORDER_LIMITS", "SUPPORTED_IDENTITY_KERNELS",
+        "IDENTITY_ORDER_LIMITS", "INTERNAL_IDENTITY_KERNELS",
+        "SUPPORTED_IDENTITY_KERNELS",
         "IdentityBuildCertificate", "build_identity_table",
         "identity_cardinal_rows", "max_identity_order",
         "register_identity_table",
@@ -63,7 +66,7 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
 }
 
 _SUBMODULES = frozenset(
-    (*_EXPORTS, "gradients", "legendre", "planar_routes")
+    (*_EXPORTS, "gradients", "legendre", "planar_routes", "second_derivatives")
 )
 
 _EXPORT_MAP: dict[str, str] = {
@@ -74,6 +77,7 @@ __all__ = [
     "AUTOMATIC_IDENTITY_KERNELS",
     "IDENTITY_GENERATOR_REVISION",
     "IDENTITY_ORDER_LIMITS",
+    "INTERNAL_IDENTITY_KERNELS",
     "SUPPORTED_IDENTITY_KERNELS",
     "AxisAlignedBox",
     "DistancePowerChannel",

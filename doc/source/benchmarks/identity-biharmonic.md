@@ -279,9 +279,97 @@ have every order measured and the rows of each route, and the
 {download}`gradient accuracy <identity-biharmonic-gradient-accuracy.csv>` every
 component of the search.
 
+## Second derivatives
+
+The second target derivatives of the two potentials, `Biharmonic-Dxx`,
+`Biharmonic-Dxy` and so on, are bases for the tables of other kernels
+({ref}`design note <identity-tables-second-derivatives>`). Each component has a table of its
+own.
+
+### Second-derivative references
+
+`test/reference_data/identity_biharmonic3d_second_derivative_references.csv`
+holds 867 targets and modes and
+`identity_biharmonic2d_second_derivative_references.csv` 634, at orders 3, 5, 8,
+12 and 16, each with every component. The targets, the modes and the methods
+are those of the gradient references, applied to the second-derivative kernel.
+Two resolutions agree within $2.0\times10^{-18}$ (3D) and
+$2.6\times10^{-18}$ (2D) of the scale. The generator is
+`test/reference_data/generate_identity_biharmonic_second_derivative_references.py`.
+
+Two further checks in the test suite share nothing with the references. The sum
+of the diagonal components is the Laplace row, up to the sign and, in 2D, a
+multiple of the mode integrals. At orders up to 5 the rows are an integration by
+parts of the first derivatives' rows, with the face integrals by Gauss
+quadrature in the test.
+
+### Second-derivative accuracy
+
+The columns are those of the gradients' table above, and each number is the
+largest over the components: all of them for the hardest rows, and
+`Biharmonic-Dxx` and `Biharmonic-Dxy` for the tables. The search takes 138 to 584
+targets per order in 3D and 33 to 293 in 2D, every mode. It also takes the
+rows whose faces use the face recurrence farthest from the target.
+
+| Dim | Order | Identity, hardest rows | Identity, table | Duffy 20/61, table |
+|---:|---:|---:|---:|---:|
+| 3 | 3 | 4.8e-15 | 4.0e-15 | 8.4e-09 |
+| 3 | 5 | 2.6e-14 | 6.0e-15 | 4.4e-06 |
+| 3 | 8 | 4.8e-14 | 1.1e-14 | not measured |
+| 3 | 12 | 9.1e-14 | 1.3e-14 | not measured |
+| 3 | 14 | 2.1e-13 | not measured | not measured |
+| 3 | 16 | 1.7e-13 | not measured | not measured |
+| 2 | 3 | 1.2e-14 | 8.3e-15 | 3.6e-10 |
+| 2 | 5 | 8.1e-15 | 2.8e-15 | 9.6e-07 |
+| 2 | 8 | 8.8e-15 | 6.0e-15 | 2.1e-06 |
+| 2 | 12 | 2.1e-14 | 4.3e-15 | 1.4e-04 |
+| 2 | 16 | 3.9e-14 | 6.3e-15 | not measured |
+
+The largest error of the 3D search is on an identity (V) row at every order.
+Slab and tensor rows stay within $3.3\times10^{-14}$. These are measurements on
+selected rows, not a bound over whole tables. No order in the range needs a
+limit: every order from 1 to 16 is within $2.1\times10^{-13}$ in 3D and $3.9\times10^{-14}$
+in 2D, and every row of every case has a route. No stored row exceeds the node budget at any order.
+
+Against Duffy at its default orders, the stored entries differ by at most
+$2.8\times10^{-13}$ and $7.3\times10^{-11}$ of the largest entry at orders 1 and 2 in 3D, and by $1.7\times10^{-14}$
+and $2.4\times10^{-11}$ in 2D. At order 2 that is Duffy's error. With angular order 40 and
+radial order 121 the differences for `Biharmonic-Dxx` and `Biharmonic-Dxy` at
+orders 1 and 2 are $2.0\times10^{-12}$ in 3D and $1.2\times10^{-14}$ in 2D.
+
+### Second-derivative build time and memory
+
+One table by `build_identity_table`, each entry a fresh process that builds the
+table repeatedly: the first build, which includes about a second of imports,
+and the median of the others. These runs used
+an older machine than the sections above, a 2013-class Xeon without FMA or
+AVX2, with 4 threads and shared with other work, so the times do not compare
+with those of the gradients.
+
+| Dim | Order | Stored entries, `Dxx` | `Dxy` | Identity `Dxx`, first / others (s) | `Dxy` (s) | Peak RSS, `Dxx` / `Dxy` (MiB) | Duffy 20/61 `Dxx`, first / second (s) | Duffy peak RSS (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3 | 3 | 6,816 | 12,950 | 1.57 / 0.457 | 1.68 / 0.549 | 179 / 179 | 8.39 / 5.75 | 745 |
+| 3 | 5 | 139,408 | 273,622 | 2.33 / 1.18 | 2.57 / 1.41 | 186 / 190 | 49.3 / 46.8 | 762 |
+| 3 | 8 | 2,294,272 | 4,554,752 | 7.06 / 5.45 | 8.71 / 6.96 | 250 / 295 | not measured | not measured |
+| 3 | 12 | 26,026,272 | 51,881,472 | 33.3 / 31.7 | 47.8 / 44.1 | 740 / 1,272 | not measured | not measured |
+| 3 | 16 | 146,022,400 | 291,504,128 | 131 / 120 | 193 / 180 | 3,136 / 6,056 | not measured | not measured |
+| 2 | 3 | 682 | 682 | 1.08 / 0.024 | 1.09 / 0.016 | 171 / 170 | 2.38 / 0.044 | 679 |
+| 2 | 5 | 5,194 | 5,194 | 1.13 / 0.052 | 1.1 / 0.033 | 171 / 171 | 2.44 / 0.07 | 679 |
+| 2 | 8 | 33,792 | 33,792 | 1.19 / 0.113 | 1.14 / 0.068 | 173 / 172 | 2.72 / 0.21 | 682 |
+| 2 | 12 | 171,072 | 171,072 | 1.37 / 0.257 | 1.23 / 0.146 | 178 / 176 | 3.24 / 0.639 | 695 |
+| 2 | 16 | 540,672 | 540,672 | 1.59 / 0.48 | 1.41 / 0.302 | 199 / 193 | not measured | not measured |
+
+The faces are most of the work: the semi-analytic rule handles nearly all of
+them, and the recurrence fewer than one in fifty. In 3D a mixed
+component stores about twice the entries of a diagonal one and needs up to 5.9 GiB
+of memory at order 16. The {download}`second-derivative timings
+<identity-biharmonic-second-derivative-timings.csv>` and
+{download}`accuracy <identity-biharmonic-second-derivative-accuracy.csv>` have
+every order and component measured.
+
 ## Environment
 
-All runs used one host of the Zen 5 EPYC CPU class (AVX-512, hardware FMA),
+The runs of every section but the second derivatives' used one host of the Zen 5 EPYC CPU class (AVX-512, hardware FMA),
 with OpenMP, OpenBLAS and PoCL each capped at 4 threads. The Duffy builds ran
 on the PoCL 7.0 CPU device (LLVM 19.1.7), selected explicitly with no GPU
 visible to the process, and every one recorded `batched` routing. The

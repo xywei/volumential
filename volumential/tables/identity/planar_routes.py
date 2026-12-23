@@ -141,7 +141,10 @@ def _cost_tensor(n: int, m0: np.ndarray, m1: np.ndarray) -> np.ndarray:
 
 
 def _value_channel(channel: PlanarChannel) -> PlanarChannel:
-    """The potential channel whose moments *channel*'s are computed from."""
+    """The potential channel whose moments, or threshold, *channel* takes."""
+    potential = getattr(channel, "threshold_channel", None)
+    if potential is not None:
+        return potential
     if channel.target_derivative is None:
         return channel
     return cast("PlanarChannel",
@@ -200,7 +203,7 @@ def make_planar_route_setup(
     uncapped = max(1.0, config.error_target / (_UNIT_ROUNDOFF * amp**2 * kappa))
     tau = min(config.route_threshold_cap, uncapped)
 
-    if channel.target_derivative is None:
+    if value is channel:
         row, row_targets = value_row, value_targets
     else:
         grid = np.stack(np.meshgrid(pts, pts, indexing="ij"), axis=-1)
@@ -213,11 +216,17 @@ def make_planar_route_setup(
         targets = np.concatenate([grid.reshape(-1, 2), rim])
         row = _rows_identity(targets, provisional, channel, region, _Counters())
         row_targets = targets
-        if value.degree > 0:
-            far_row = _rows_tensor(
-                far, (int(counts[0]), int(counts[1])), provisional, channel,
-                _Counters())
-            row = np.concatenate([row, far_row], axis=-1)
+        second = hasattr(channel, "threshold_channel")
+        if value.degree > 0 or second:
+            if second:
+                # the kernel's largest values: along the axes or the diagonal
+                far = _FAR_CORNER * np.array([[1.0, 1.0], [1.0, 0.0], [0.0, 1.0]])
+            for point in far:
+                m0, m1 = _strip_node_counts(
+                    point[None, :], n, config.quadrature_tolerance)[0]
+                row = np.concatenate([row, _rows_tensor(
+                    point[None, :], (int(m0), int(m1)), provisional, channel,
+                    _Counters())], axis=-1)
             row_targets = np.concatenate([targets, far])
     half = 0.5
     if channel.has_log_term:
@@ -294,6 +303,17 @@ def _planar_costs(x: np.ndarray, setup: RouteSetup, cap: int) -> np.ndarray:
 # {{{ routes
 
 
+def _line_moments(
+    channel: PlanarChannel, height: np.ndarray, axial: np.ndarray, n: int,
+    normal_axis: int,
+) -> np.ndarray:
+    """The kernel's moments on lines normal to *normal_axis*."""
+    oriented = getattr(channel, "edge_moments", None)
+    if oriented is not None:
+        return oriented(height, axial, n, normal_axis)
+    return channel.segment_moments(height, axial, n)
+
+
 def _edge_moments(
     xi: np.ndarray,
     region: SourceRegion,
@@ -308,7 +328,7 @@ def _edge_moments(
         (other,) = face.in_face_axes
         h = face.side - xi[:, k]
         counters.faces_skipped += int(np.count_nonzero(h == 0.0))
-        out.append(channel.segment_moments(h, xi[:, other], n))
+        out.append(_line_moments(channel, h, xi[:, other], n, k))
     return out
 
 
@@ -349,7 +369,7 @@ def _rows_strip(
     eta = np.broadcast_to(xi[None, :, other], (m, n_rows)).ravel()
     axis = channel.target_derivative
     if axis is None:
-        g = channel.segment_moments(h, eta, n)
+        g = _line_moments(channel, h, eta, n, k)
     else:
         g = channel.segment_gradient_moments(h, eta, n, along=axis != k)
     g = g.reshape(n, m, n_rows)

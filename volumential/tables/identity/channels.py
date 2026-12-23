@@ -68,7 +68,15 @@ _TINY_LAMBDA_OFFSET = 1e-300
 
 @runtime_checkable
 class HomogeneousChannel(Protocol):
-    """A homogeneous kernel and its Legendre moments on the reference box."""
+    """A homogeneous kernel and its Legendre moments on the reference box.
+
+    A kernel that depends on the direction, as those of
+    :class:`~volumential.tables.identity.second_derivatives.DistanceHessianChannel`
+    do, has ``displacement_kernel(d0, d1, d2, r2)`` in place of :meth:`kernel`,
+    takes its face moments from the channel that ``face_channel(normal_axis)``
+    gives, and names the potential whose route threshold it takes as its
+    ``threshold_channel``.
+    """
 
     @property
     def dim(self) -> int:

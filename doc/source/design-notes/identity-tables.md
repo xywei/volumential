@@ -5,7 +5,8 @@ the kernel over the source box, evaluated at one target point of one List 1
 case. {mod}`volumential.tables.table` computes every stored entry by its own
 Duffy quadrature. This page describes the second builder,
 {mod}`volumential.tables.identity`. It builds the 3D and 2D Laplace tables
-and biharmonic tables with their target-gradient tables, from
+and biharmonic tables with their target-gradient tables, and the second
+derivatives of the biharmonic, from
 exact recurrences: a dimension-reducing identity turns the volume integrals into
 face integrals, and those into edge integrals, which have a closed form.
 Targets far from the box go to Gauss quadrature instead. Both builders fill
@@ -488,6 +489,73 @@ $s^3 \bigl[T + \tfrac{1}{8\pi} \log s \int l_i(y)\, 2 (x - y)_k\,
 dy\bigr]$. In 3D the factor is $s^3$ alone. Volumential still takes one table
 per level for them.
 
+(identity-tables-second-derivatives)=
+**The second derivatives** `Biharmonic-Dxx`, `Biharmonic-Dxy` and so on are
+bases for the tables of other kernels, such as the Stokeslet's, whose
+components combine $\delta_{jk}/r$ and $d_j d_k/r^3$. With $d = u - \xi$,
+
+$$
+\partial_j \partial_k r = \frac{\delta_{jk}}{r} - \frac{d_j d_k}{r^3}
+\;\text{ (3D)}, \qquad
+\partial_j \partial_k (r^2 \log r)
+= \delta_{jk} (2 \log r + 1) + \frac{2 d_j d_k}{r^2} \;\text{ (2D)}.
+$$
+
+Both are integrable, so the entries are ordinary integrals with no contact
+term. They could be built by differentiating the rows above twice, or by
+multiplying lower moments by offsets. Neither is needed. The divergence
+theorem behind the identity asks only that the kernel be homogeneous, not that
+it depend on $r$ alone, so it applies to $K_{jk} = \partial_j \partial_k r$
+as it stands:
+
+$$
+(2 + |\alpha|)\, J_\alpha
+= \mathrm{Bd}_\alpha
+  - \sum_{i} \bigl(S^{(i)}_{\alpha - e_i} - \xi_i S^{(i)}_\alpha\bigr),
+$$
+
+the recurrence of the $1/r$ table with the face moments of $K_{jk}$ in
+$\mathrm{Bd}_\alpha$. In 2D it is that of $\log r$, with
+$8\,\delta_{jk}\,\delta_{\alpha 0}$ in place of
+$4\,\delta_{\alpha 0}$. Nothing is differentiated in the volume, every face
+is weighted by the target's distance from its plane, and the end faces that a
+gradient needs at weight one do not appear. The kernel enters only through its
+face or edge moments, which depend on the face's orientation:
+
+- *Lines (3D).* On a line at distance $\delta$ from the target, with $d_l$ the
+  offset along it, every component is a combination of the moments of $1/r$,
+  $d_l/r^3$ and $\delta^2/r^3$ with coefficients of size at most one. The
+  component along the line is $1/r - d_l^2/r^3 = \delta^2/r^3$, with no
+  cancellation. All three have closed forms in the $P_b(\mu)$ and
+  $Q_b(\lambda)$ of the $1/r$ moments
+  ({mod}`volumential.tables.identity.second_derivatives` lists them).
+- *Faces (3D)* are semi-analytic, Gauss in one in-face axis and those closed
+  forms in the other, wherever that is within the face's budget of nodes. A
+  face closer to the target takes the $1/r$ face recurrence, one degree
+  higher, and one integration by parts in the face. That step does
+  differentiate, but only on faces whose weight, their distance, is small.
+- *Edges (2D).* With $z = \eta + i|h|$, the moments of $d_l/r^2$ and
+  $h^2/r^2$ are $-2 \operatorname{Re} Q_b(z)$ and $-2|h|
+  \operatorname{Im} Q_b(z)$, and those of $\log r$ are above.
+- *Slab, strip and tensor rows* use the same line and face moments at each Gauss
+  node, or Gauss quadrature of $K_{jk}$ itself.
+
+The threshold is the full one of the potential whose recurrence they share,
+$1/r$ or $\log r$, not a gradient's quarter. A change of length by $s$ gives
+$s^2 T$ in 3D. In 2D the logarithm adds
+$\tfrac{\delta_{jk}}{4\pi}\, s^2 \log s$ times the mode integrals. The hardest
+rows measured at orders 1 to 16 are within $2.1\times10^{-13}$ of the table scale in 3D and
+$3.9\times10^{-14}$ in 2D, so there is no order limit below the
+configuration's 16 ({doc}`../benchmarks/identity-biharmonic`).
+
+A name lists the axes in increasing order, since $\partial_j \partial_k$ and
+$\partial_k \partial_j$ are one kernel. A mixed table changes sign
+under a reflection of either of its two axes, and in 3D it stores about twice
+the entries of a diagonal one. The names are internal
+({data}`~volumential.tables.identity.layout.INTERNAL_IDENTITY_KERNELS`): the
+builder and the table manager take them, and no volume potential is routed to
+them.
+
 **The next rungs** are not built. They reuse these steps: in 3D the edge
 moments of $r^s$ follow from those of $r^{s-2}$ by the same banded
 combination, the face recurrence gains the source $s\, h^2 R^{(s-2)}$, and the
@@ -572,6 +640,9 @@ The code separates the three things a table depends on:
   ({meth}`~volumential.tables.identity.log_channel.PlanarChannel.log_term`):
   the mode integrals for $\log r$, the moments of $|u - \xi|^2$ for
   $r^2 \log r$.
+- {mod}`volumential.tables.identity.second_derivatives`: the second
+  derivatives of the two biharmonic kernels, which depend on the direction.
+  Each channel supplies its face or edge moments per orientation.
 - {mod}`volumential.tables.identity.layout`: the conversion to the table's
   layout and the public entry points.
 
@@ -586,12 +657,13 @@ This release builds, on uncut boxes, the 3D Laplace potential table and
 its target-gradient tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`, up to
 order 14), the 2D Laplace potential and target-gradient tables (`Laplace`,
 `Laplace-Dx`, `Laplace-Dy`), and the 3D and 2D biharmonic potential and
-target-gradient tables (`Biharmonic`, `Biharmonic-Dx` and so on), and nothing
+target-gradient tables (`Biharmonic`, `Biharmonic-Dx` and so on), with the
+biharmonic's second derivatives as internal bases, and nothing
 else. The interface is shaped for these
 extensions:
 
-- second derivatives and the higher polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D, from which
-  other kernels' tables are assembled;
+- tables of other kernels assembled from the second derivatives, and the
+  higher polyharmonic rungs, $r^{2m-1}$ in 3D and $r^{2m} \log r$ in 2D;
 - other source regions: a box clipped by a plane, for cut cells.
 
 None of them is implemented, and
@@ -649,6 +721,18 @@ against each other, and the rows against stored references at orders 3 to 16
 A second check at orders up to 5 integrates by parts with face integrals of
 its own. Whole tables are compared with Duffy-built ones at orders 1 and 2 and
 read back entry by entry.
+
+`test/test_identity_tables_biharmonic_second_derivatives.py` covers the
+biharmonic's second derivatives: the line and edge moments against adaptive
+quadrature, the two face methods and the routes against each other, and the
+rows against stored references at orders 3 to 16
+(`test/reference_data/generate_identity_biharmonic_second_derivative_references.py`).
+At orders up to 5 the rows are also an integration by parts of the first
+derivatives' rows, with the face integrals computed in the test, and at every
+order tested their trace is the Laplace row: $\Delta r = 2/r$, and
+$\Delta (r^2 \log r) = 4 \log r + 4$. Whole tables are compared with
+Duffy-built ones at orders 1 and 2 and read back entry by entry with their
+signs, and one test assembles the Laplace table from the diagonal ones.
 
 `test/test_identity_tables_gradient3d.py` covers the 3D gradient tables. It
 checks the cardinal differentiation matrix, the three routes against each

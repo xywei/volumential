@@ -303,6 +303,16 @@ Helmholtz and Yukawa potentials have slots of their own, described after the lis
   replaced as before. To reuse Duffy tables beside the automatic ones, keep
   them in a cache file of their own, as the test suite does.
 
+The second target derivatives of the biharmonic are stored under names of
+their own, `"Biharmonic-Dxx"`, `"Biharmonic-Dxy"` and so on, the axes in
+increasing order. They are bases for other kernels' tables
+({data}`~volumential.tables.identity.layout.INTERNAL_IDENTITY_KERNELS`): the
+manager builds one by the identity when asked for it by name, at orders 1 to
+16, under the conditions of
+{ref}`requests-auto-builds-by-identity`, but does not list the names among its
+supported kernels, and {class}`~volumential.source.VolumePotentialSource` does
+not ask for them.
+
 {class}`~volumential.source.VolumePotentialSource` asks for the biharmonic's
 target derivatives by name, `"Biharmonic-Dx"` and so on, one table per level.
 Earlier versions stored them, built by Duffy quadrature, in a slot named by the

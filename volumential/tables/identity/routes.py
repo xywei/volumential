@@ -56,6 +56,14 @@ those faces are too.  The biharmonic's slab rows differentiate nothing: its
 derivative kernel is ``-(u_k - xi_k) / r``, the ``1/r`` kernel times a linear
 factor, so they take the ``1/r`` face moments, one degree more of them where
 the factor varies in the slices, and need no end faces.
+
+A second derivative of the biharmonic
+(:mod:`volumential.tables.identity.second_derivatives`) is a homogeneous kernel
+of its own and is planned on the full threshold of the potential whose volume
+recurrence it shares, ``1/r`` in 3D and ``log r`` in 2D.  Its face moments
+depend on the face's orientation.  They take the semi-analytic rule wherever
+that is within the budget of nodes, and the recurrence only for a face too
+close to the target for it.
 """
 
 from __future__ import annotations
@@ -271,6 +279,10 @@ class RouteSetup:
     :attr slab_order: moments per in-face axis of a slab's slices; ``None``
         means *q_order*.  One more for a gradient whose slab rows multiply
         the slices' moments by the offset along the derivative axis.
+    :attr closed_face_nodes: a face takes the semi-analytic rule wherever that
+        needs at most this many nodes, and only otherwise the recurrence,
+        where it is stable; ``None`` (every table but the second derivatives)
+        means the recurrence wherever it is stable.
     :attr row_node_limit: most Gauss nodes per axis of a row that has no
         admissible route within the budget; ``None`` means *row_node_cap*,
         that is, no second plan.
@@ -291,6 +303,7 @@ class RouteSetup:
     quadrature_tolerance: float
     target_derivative: int | None = None
     slab_order: int | None = None
+    closed_face_nodes: int | None = None
     row_node_limit: int | None = None
     face_node_limit: int | None = None
 
@@ -409,6 +422,21 @@ def _slab_face_growth(
 ) -> np.ndarray:
     ah = np.abs(h)
     return legendre_growth(e0 + 1j * ah, n) * legendre_growth(e1 + 1j * ah, n)
+
+
+def _face_channel(channel: Any, normal_axis: int) -> Any:
+    """The channel of the face moments on faces normal to *normal_axis*."""
+    oriented = getattr(channel, "face_channel", None)
+    return channel if oriented is None else oriented(normal_axis)
+
+
+def _recurrence_faces(
+    stable: np.ndarray, m_face: np.ndarray, setup: RouteSetup
+) -> np.ndarray:
+    """Which faces take the recurrence, of those it is *stable* for."""
+    if setup.closed_face_nodes is None:
+        return stable
+    return stable & (m_face > setup.closed_face_nodes)
 
 
 def _face_geometry(
@@ -584,6 +612,13 @@ def make_route_setup(
     """
     n, pts, c, amp = _resolve_nodes_and_basis(q_order, nodes)
     axis = target_derivative_of(channel)
+    potential = getattr(channel, "threshold_channel", None)
+    if potential is not None:
+        value = make_route_setup(n, potential, region, config, nodes=pts)
+        setup = replace(
+            value, center_potential=channel.center_potential,
+            closed_face_nodes=config.face_cap(n))
+        return _with_scale_of_rows(setup, channel, region, _box_targets(pts))
     if axis is not None:
         value = make_route_setup(
             n, value_channel(channel), region, config, nodes=pts
@@ -635,14 +670,29 @@ def _gradient_route_setup(
         threshold_uncapped=gradient_threshold(value.threshold_uncapped),
         threshold=gradient_threshold(value.threshold),
         slab_order=None if offset_channel_of(channel) is None else n + 1)
-    grid = np.stack(np.meshgrid(nodes, nodes, nodes, indexing="ij"), axis=-1)
-    rim = np.array([p for p in itertools.product((-1.0, 0.0, 1.0), repeat=3)
-                    if p != (0.0, 0.0, 0.0)])
-    targets = np.concatenate([grid.reshape(-1, 3), rim])
+    targets = _box_targets(nodes)
     if value_channel(channel).degree > 0:
         far = np.full((2, 3), _FAR_CORNER)
         far[1] = np.where(np.arange(3) == axis, _FAR_CORNER, 0.0)
         targets = np.concatenate([targets, far])
+    return _with_scale_of_rows(setup, channel, region, targets)
+
+
+def _box_targets(nodes: np.ndarray) -> np.ndarray:
+    """Every node of the box, and its face centres, edge midpoints and corners."""
+    grid = np.stack(np.meshgrid(nodes, nodes, nodes, indexing="ij"), axis=-1)
+    rim = np.array([p for p in itertools.product((-1.0, 0.0, 1.0), repeat=3)
+                    if p != (0.0, 0.0, 0.0)])
+    return np.concatenate([grid.reshape(-1, 3), rim])
+
+
+def _with_scale_of_rows(
+    setup: RouteSetup,
+    channel: HomogeneousChannel,
+    region: SourceRegion,
+    targets: np.ndarray,
+) -> RouteSetup:
+    """*setup* with the largest entry of the rows at *targets* as table scale."""
     largest = [0.0]
 
     def keep(_idx: np.ndarray, rows: np.ndarray) -> None:
@@ -761,7 +811,8 @@ def _plan_within(
         semi_ok = m_face <= setup.face_node_cap
         faces_ok &= ~live | rec | semi_ok
         m_cost = np.where(np.isfinite(m_face), m_face, setup.face_node_cap)
-        face_cost = np.where(rec, rec_cost, _face_semianalytic_cost(n, m_cost))
+        face_cost = np.where(_recurrence_faces(rec, m_face, setup), rec_cost,
+                             _face_semianalytic_cost(n, m_cost))
         cost_v += np.where(live, face_cost, 0.0)
     cost[:, 0] = np.where((growth <= tau) & faces_ok, cost_v, np.inf)
 
@@ -888,6 +939,10 @@ def _rows_identity(
             rec = _identity_face_growth(xi, n, k, h, e0, e1) <= setup.threshold
         if k == axis:
             rec = gradient_face_rule(rec, h, e0, e1, n, setup.threshold)
+        if setup.closed_face_nodes is not None:
+            _, m_face = _semianalytic_choice(h, e0, e1, n,
+                                             setup.quadrature_tolerance)
+            rec = _recurrence_faces(rec, m_face, setup)
         hs.append(h)
         a0s.append(e0)
         a1s.append(e1)
@@ -902,10 +957,17 @@ def _rows_identity(
     live = np.flatnonzero(needed)
     counters.faces_skipped += int(h_all.size - live.size)
     moments = np.zeros((n, n, h_all.size))
-    if live.size:
-        moments[:, :, live] = _solve_faces(
-            h_all[live], np.concatenate(a0s)[live], np.concatenate(a1s)[live],
-            np.concatenate(recs)[live], setup, channel, counters)
+    a0_all, a1_all, rec_all = (np.concatenate(v) for v in (a0s, a1s, recs))
+    # one block, or one per face where the moments depend on its orientation
+    blocks = [(live, channel)]
+    if hasattr(channel, "face_channel"):
+        blocks = [(live[live // n_rows == i], _face_channel(channel, k))
+                  for i, (k, *_rest) in enumerate(geometry)]
+    for sel, face_channel in blocks:
+        if sel.size:
+            moments[:, :, sel] = _solve_faces(
+                h_all[sel], a0_all[sel], a1_all[sel], rec_all[sel], setup,
+                face_channel, counters)
     face_values: list[np.ndarray | None] = []
     for i in range(len(geometry)):
         block = moments[:, :, i * n_rows:(i + 1) * n_rows]
@@ -937,7 +999,12 @@ def _rows_slab(
     h, e0, e1 = _slab_slices(xi, k, m)
     if offset is None:
         rec = _slab_face_growth(h, e0, e1, n) <= setup.threshold
-        moments = _solve_faces(h, e0, e1, rec, setup, channel, counters)
+        if setup.closed_face_nodes is not None:
+            _, m_face = _semianalytic_choice(h, e0, e1, n,
+                                             setup.quadrature_tolerance)
+            rec = _recurrence_faces(rec, m_face, setup)
+        moments = _solve_faces(h, e0, e1, rec, setup, _face_channel(channel, k),
+                               counters)
     else:
         assert axis is not None
         # the slice's place of the derivative axis; none if normal to it
@@ -999,8 +1066,9 @@ def _rows_tensor(
     nodes = [gauss_rule(m)[0] for m in counts]
     weights = [_cardinal_weights(setup, m) for m in counts]
     axis = setup.target_derivative
-    d1 = (nodes[1][None, :] - xi[:, 1:2]) ** 2
-    d2 = (nodes[2][None, :] - xi[:, 2:3]) ** 2
+    o1 = nodes[1][None, :] - xi[:, 1:2]
+    o2 = nodes[2][None, :] - xi[:, 2:3]
+    d1, d2 = o1**2, o2**2
     block = (
         max(1, 4_000_000 // (counts[1] * counts[2]))
         if max(counts) > setup.row_node_cap
@@ -1010,9 +1078,14 @@ def _rows_tensor(
     for start in range(0, counts[0], block):
         sl = slice(start, min(counts[0], start + block))
         u0 = nodes[0][sl]
-        d0 = (u0[None, :] - xi[:, 0:1]) ** 2
+        o0 = u0[None, :] - xi[:, 0:1]
+        d0 = o0**2
         r2 = d0[:, :, None, None] + d1[:, None, :, None] + d2[:, None, None, :]
-        if axis is None:
+        directional = getattr(channel, "displacement_kernel", None)
+        if directional is not None:
+            kern = directional(
+                o0[:, :, None, None], o1[:, None, :, None], o2[:, None, None, :], r2)
+        elif axis is None:
             kern = channel.kernel(r2)
         else:
             shape = [xi.shape[0], 1, 1, 1]
