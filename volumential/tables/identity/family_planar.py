@@ -81,7 +81,9 @@ def line_moments(
 ) -> np.ndarray:
     """Moments ``(n, N)`` along ``[-1, 1]`` of lines normal to the axis *normal*.
 
-    The arguments and the result are those of :func:`_weighted_lines`.
+    :arg height: the line's coordinate minus the target's, across it.
+    :arg eta: the target's coordinate along the line.
+    :returns: zeros for a target on the segment.
     """
     return _weighted_lines(_line_weights(kernel, normal, height), height, eta, n)
 

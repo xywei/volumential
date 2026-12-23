@@ -203,7 +203,7 @@ def line_combination(
     """A 3D kernel on a line along the axis *line*, from the *functions* of it.
 
     A function is ``(eps, p)`` for ``l^eps r^p`` times the power of ``delta``
-    in :data:`_DELTA_POWER`.
+    that keeps its moments of one size as ``delta`` goes to zero.
 
     :returns: ``(C, lift)``: the kernel is the sum over the functions ``f`` of
         ``f_i sum_jk C[i, j, k] a^j b^k sum_s lift[i, s] delta^(s - 1)``, with

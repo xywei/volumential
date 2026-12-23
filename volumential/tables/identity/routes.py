@@ -118,7 +118,7 @@ ROUTE_NAMES = ("V", "S0", "S1", "S2", "T")
 
 _UNIT_ROUNDOFF = 2.0**-53
 
-#: A Gauss-Legendre rule: nodes and weights by their count.
+#: A Gauss-Legendre rule, which maps a count to its nodes and weights.
 GaussRule = Callable[[int], tuple[np.ndarray, np.ndarray]]
 
 # The far corner of a coarser neighbour across a corner of the source box, in

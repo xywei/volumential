@@ -7,8 +7,9 @@ in 2D of its logarithm,
 
 .. math:: k(d) = \sum_t c_t\, d^{\beta_t}\, r^{p_t} (\log r)^{m_t},
 
-made from :func:`power` and :func:`log_power` by differentiation, sums and
-multiples::
+made from :func:`~volumential.tables.identity.family_terms.power` and
+:func:`~volumential.tables.identity.family_terms.log_power` by differentiation,
+sums and multiples::
 
     laplace = power(-1) / (4 * pi)
     biharmonic_dxy = -power(1).diff(0).diff(1) / (8 * pi)
@@ -225,7 +226,7 @@ class PlanarFamilyChannel:
 
     @property
     def has_log_term(self) -> bool:
-        """Whether a change of length adds a term: a member with a logarithm."""
+        """Whether a change of length adds a term, as for a member with a logarithm."""
         return self.member.log_part is not None
 
     @property
