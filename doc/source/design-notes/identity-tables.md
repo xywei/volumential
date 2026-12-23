@@ -786,9 +786,46 @@ numerics:
   before. That limit bounds $\rho$ from below where the backward one is used, so
   one depth, about $7 q$, serves every target.
 
-Against the stored references the derived tables are at least as accurate as the
-builder's, with errors near $10^{-15}$ of the table scale where the builder has
-$10^{-14}$ to $10^{-12}$.
+Against the stored references, 182 pairs of a kernel and an order between 3 and
+16, the derived rows are at least as close as the builder's in all but one. The
+largest errors, relative to the table scale, are $5\times10^{-14}$ (3D
+Laplace at order 16) for the derived tables and $1.5\times10^{-12}$ (`Laplace-Dx`) for the
+builder's; most derived ones are near $10^{-15}$. The exception is the 2D
+Laplace potential at order 8, $1.22\times10^{-15}$ against $1.21\times10^{-15}$.
+Every entry of the whole tables compared agrees with the builder's to
+$4\times10^{-12}$, which is the builder's error.
+
+Whole tables in 3D, builder / derived, in seconds, with one thread on a 2013
+Xeon and the kernels already loaded:
+
+| Order | Laplace | Laplace-Dx | Biharmonic-Dx | Biharmonic-Dxy | Biharmonic-Dxyz |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 0.26 / 0.10 | 0.58 / 0.16 | 0.41 / 0.15 | 0.78 / 0.19 | 1.07 / 0.20 |
+| 8 | 2.41 / 0.78 | 4.57 / 1.57 | 3.99 / 1.51 | 7.24 / 2.28 | 10.2 / 2.58 |
+| 12 | 11.6 / 5.11 | 26.6 / 11.0 | 24.5 / 11.1 | 43.9 / 17.4 | 59.4 / 18.8 |
+| 14 | 24.6 / 11.6 | 55.1 / 26.3 | 52.3 / 25.2 | 92.2 / 43.2 | 126 / 45.6 |
+| 16 | 47.7 / 24.6 |  | 114 / 57.9 | 209 / 108 | 247 / 112 |
+
+In 2D, where a table takes less than 0.6 seconds either way, the derived builder
+is 1.1 to 2.5 times as fast from order 2 on. It is slower at order 1 for 13 of
+the 37 kernels, and at order 2 for the 3D gradients of Laplace, by at most
+12 milliseconds. Peak memory is at most 3 percent above the builder's, and lower
+for most tables.
+
+The first table in a process also pays for its kernels. A Loopty with
+`Kernel.compile_c` keeps the checked and compiled kernels on disk. The first
+process on a machine checks and compiles those its table needs, 6 to 7 seconds in
+2D and 12 to 77 seconds in 3D (124 seconds for all seventeen), and
+a later one loads them in 0.2 to 0.35 seconds. Counting that, a process that
+builds one 3D table is served faster by the derived builder except at order 4
+and below for the potentials; one small 2D table is not. A Loopty without `compile_c`
+checks the kernels in every process.
+
+No default uses the derived builder. In a process that finds no kept kernels it
+would make the first table wait for the check and the compilation, and it needs a C
+compiler. Loopty has no way yet to ask whether a kernel is kept without doing
+that work ([loopty #737](https://github.com/xywei/loopty/issues/737)), so the
+table manager cannot choose the present builder in just those processes.
 
 ## How the package is organised
 
