@@ -55,14 +55,29 @@ from volumential.fmm.taylor_m2l.basis import (
 )
 
 
-#: Canonical names of the 6 half-space directional cones.
+#: Canonical names of the 6 half-space directional cones in 3D.
 CONE_NAMES: tuple[str, ...] = ("+z", "-z", "+y", "-y", "+x", "-x")
 
-# Axis-pair index for each cone: 0 -> ±z, 1 -> ±y, 2 -> ±x.
+# Axis-pair index for each 3D cone: 0 -> ±z, 1 -> ±y, 2 -> ±x.
 CONE_AXIS: tuple[int, ...] = (0, 0, 1, 1, 2, 2)
 
-# Sign (+1 or -1) of the primary axis displacement for each cone.
+# Sign (+1 or -1) of the primary axis displacement for each 3D cone.
 CONE_SIGN: tuple[int, ...] = (1, -1, 1, -1, 1, -1)
+
+#: Euler--Mascheroni constant used in the exact 2D Laplace exponential integral.
+_EULER_GAMMA: float = 0.5772156649015328606
+
+
+def cone_names_for_dim(dim: int) -> tuple[str, ...]:
+    """Return canonical :math:`2d` half-space cone names for ``dim in (1, 2, 3)``."""
+    d = int(dim)
+    if d == 1:
+        return ("+x", "-x")
+    if d == 2:
+        return ("+y", "-y", "+x", "-x")
+    if d == 3:
+        return CONE_NAMES
+    raise ValueError(f"unsupported dim={dim!r}; expected 1, 2, or 3")
 
 
 # Precomputed optimal generalized Gaussian radial quadrature (lam, w) and
@@ -1050,66 +1065,135 @@ _PRECOMPUTED_LAPLACE_GGQ: dict[
 }
 
 
-def classify_list2_offset(dx: int, dy: int, dz: int) -> int:
-    """Classify canonical 3D List-2 offset ``(dx, dy, dz)`` into cone index ``0..5``.
+def classify_list2_offset(*offset: int) -> int:
+    """Classify canonical List-2 offset into a :math:`2d`-cone index ``0..2d-1``.
 
-    Cones are ordered ``("+z", "-z", "+y", "-y", "+x", "-x")`` and form a
-    disjoint partition of all 316 List-2 offsets with sizes
-    ``(98, 98, 42, 42, 18, 18)``.
+    - ``dim=1`` (``(dx,)``): 2 cones ``("+x", "-x")`` partitioning all 4
+      offsets with sizes ``(2, 2)``.
+    - ``dim=2`` (``(dx, dy)``): 4 cones ``("+y", "-y", "+x", "-x")``
+      partitioning all 40 offsets with sizes ``(14, 14, 6, 6)``.
+    - ``dim=3`` (``(dx, dy, dz)``): 6 cones ``("+z", "-z", "+y", "-y", "+x",
+      "-x")`` partitioning all 316 offsets with sizes
+      ``(98, 98, 42, 42, 18, 18)``.
     """
-    adx, ady, adz = abs(dx), abs(dy), abs(dz)
-    if max(adx, ady, adz) < 2 or max(adx, ady, adz) > 3:
-        raise ValueError(f"({dx}, {dy}, {dz}) is not a valid 3D List-2 offset")
-    if adz >= 2:
-        return 0 if dz > 0 else 1
-    if ady >= 2:
-        return 2 if dy > 0 else 3
-    return 4 if dx > 0 else 5
+    d = len(offset)
+    if d == 1:
+        dx = int(offset[0])
+        if abs(dx) < 2 or abs(dx) > 3:
+            raise ValueError(f"({dx},) is not a valid 1D List-2 offset")
+        return 0 if dx > 0 else 1
+    if d == 2:
+        dx, dy = int(offset[0]), int(offset[1])
+        adx, ady = abs(dx), abs(dy)
+        if max(adx, ady) < 2 or max(adx, ady) > 3:
+            raise ValueError(f"({dx}, {dy}) is not a valid 2D List-2 offset")
+        if ady >= 2:
+            return 0 if dy > 0 else 1
+        return 2 if dx > 0 else 3
+    if d == 3:
+        dx, dy, dz = int(offset[0]), int(offset[1]), int(offset[2])
+        adx, ady, adz = abs(dx), abs(dy), abs(dz)
+        if max(adx, ady, adz) < 2 or max(adx, ady, adz) > 3:
+            raise ValueError(f"({dx}, {dy}, {dz}) is not a valid 3D List-2 offset")
+        if adz >= 2:
+            return 0 if dz > 0 else 1
+        if ady >= 2:
+            return 2 if dy > 0 else 3
+        return 4 if dx > 0 else 5
+    raise ValueError(f"expected 1D, 2D, or 3D offset, got length {d}")
 
 
-def offset_to_local_frame(
-    cone_id: int, dx: int, dy: int, dz: int
-) -> tuple[int, int, int]:
-    """Map global offset ``(dx, dy, dz)`` into local cone coordinates ``(du, dv,
-    dd)``.
+def offset_to_local_frame(cone_id: int, *offset: int) -> tuple[int, ...]:
+    """Map global offset into local cone coordinates with primary axis last."""
+    d = len(offset)
+    if d == 1:
+        dx = int(offset[0])
+        if cone_id == 0:
+            return (dx,)
+        if cone_id == 1:
+            return (-dx,)
+        raise ValueError(f"invalid 1D cone_id={cone_id}")
+    if d == 2:
+        dx, dy = int(offset[0]), int(offset[1])
+        if cone_id == 0:
+            return (dx, dy)
+        if cone_id == 1:
+            return (dx, -dy)
+        if cone_id == 2:
+            return (dy, dx)
+        if cone_id == 3:
+            return (dy, -dx)
+        raise ValueError(f"invalid 2D cone_id={cone_id}")
+    if d == 3:
+        dx, dy, dz = int(offset[0]), int(offset[1]), int(offset[2])
+        if cone_id == 0:
+            return (dx, dy, dz)
+        if cone_id == 1:
+            return (dx, dy, -dz)
+        if cone_id == 2:
+            return (dz, dx, dy)
+        if cone_id == 3:
+            return (dz, dx, -dy)
+        if cone_id == 4:
+            return (dy, dz, dx)
+        if cone_id == 5:
+            return (dy, dz, -dx)
+        raise ValueError(f"invalid 3D cone_id={cone_id}")
+    raise ValueError(f"expected 1D, 2D, or 3D offset, got length {d}")
+
+
+@lru_cache(maxsize=4)
+def canonical_list2_cone_tables(
+    dim: int = 3,
+) -> tuple[tuple[np.ndarray, ...], np.ndarray, np.ndarray]:
+    """Return ``(cone_local_offsets, cone_lut, cid_lut)`` for all List-2 offsets
+    in dimension ``dim in (1, 2, 3)``.
     """
-    if cone_id == 0:
-        return (dx, dy, dz)
-    if cone_id == 1:
-        return (dx, dy, -dz)
-    if cone_id == 2:
-        return (dz, dx, dy)
-    if cone_id == 3:
-        return (dz, dx, -dy)
-    if cone_id == 4:
-        return (dy, dz, dx)
-    if cone_id == 5:
-        return (dy, dz, -dx)
-    raise ValueError(f"invalid cone_id={cone_id}")
+    d = int(dim)
+    if d not in (1, 2, 3):
+        raise ValueError(f"unsupported dim={dim!r}; expected 1, 2, or 3")
+    n_cones = 2 * d
+    cone_lists: list[list[tuple[int, ...]]] = [[] for _ in range(n_cones)]
+    lut_size = 7**d
+    cone_lut = np.full(lut_size, -1, dtype=np.int32)
+    cid_lut = np.full(lut_size, -1, dtype=np.int32)
 
-
-@lru_cache(maxsize=1)
-def canonical_list2_cone_tables() -> tuple[
-    tuple[np.ndarray, ...], np.ndarray, np.ndarray
-]:
-    """Return ``(cone_local_offsets, cone_lut, cid_lut)`` for all 316 List-2
-    offsets."""
-    cone_lists: list[list[tuple[int, int, int]]] = [[] for _ in range(6)]
-    cone_lut = np.full(343, -1, dtype=np.int32)
-    cid_lut = np.full(343, -1, dtype=np.int32)
-
-    for dz in range(-3, 4):
+    if d == 1:
+        for dx in range(-3, 4):
+            if abs(dx) < 2:
+                continue
+            c = classify_list2_offset(dx)
+            loc = offset_to_local_frame(c, dx)
+            cid = len(cone_lists[c])
+            cone_lists[c].append(loc)
+            key = dx + 3
+            cone_lut[key] = c
+            cid_lut[key] = cid
+    elif d == 2:
         for dy in range(-3, 4):
             for dx in range(-3, 4):
-                if max(abs(dx), abs(dy), abs(dz)) < 2:
+                if max(abs(dx), abs(dy)) < 2:
                     continue
-                c = classify_list2_offset(dx, dy, dz)
-                loc = offset_to_local_frame(c, dx, dy, dz)
+                c = classify_list2_offset(dx, dy)
+                loc = offset_to_local_frame(c, dx, dy)
                 cid = len(cone_lists[c])
                 cone_lists[c].append(loc)
-                key = ((dx + 3) * 7 + (dy + 3)) * 7 + (dz + 3)
+                key = (dx + 3) * 7 + (dy + 3)
                 cone_lut[key] = c
                 cid_lut[key] = cid
+    else:
+        for dz in range(-3, 4):
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
+                    if max(abs(dx), abs(dy), abs(dz)) < 2:
+                        continue
+                    c = classify_list2_offset(dx, dy, dz)
+                    loc = offset_to_local_frame(c, dx, dy, dz)
+                    cid = len(cone_lists[c])
+                    cone_lists[c].append(loc)
+                    key = ((dx + 3) * 7 + (dy + 3)) * 7 + (dz + 3)
+                    cone_lut[key] = c
+                    cid_lut[key] = cid
 
     cone_offs = tuple(
         np.ascontiguousarray(lst, dtype=np.int32) for lst in cone_lists
@@ -1124,13 +1208,19 @@ def select_taylor_m2l_order(
     *,
     kind: str = "laplace",
     param_b: float = 0.0,
+    dim: int = 3,
 ) -> int:
     """Select PDE-compressed Cartesian Taylor expansion order :math:`p` for target
-    *tol*.
+    *tol* in dimension ``dim in (1, 2, 3)``.
     """
+    d = int(dim)
+    if d not in (1, 2, 3):
+        raise ValueError(f"unsupported dim={dim!r}; expected 1, 2, or 3")
     tol_f = max(float(tol), 1e-13)
     k = max(2, min(12, math.ceil(-math.log10(tol_f))))
-    # Standard 3D FMM convergence rate ~ (sqrt(3)/4)^p for volume integrals:
+    if d == 1 and kind in ("laplace", "biharmonic"):
+        return 4
+    # Standard FMM convergence rate ~ (sqrt(d)/4)^p for volume integrals:
     # k=2 -> p=6, k=3 -> p=8, k=5 -> p=11, k=6 -> p=13, k=9 -> p=18, k=10 -> p=20
     p_base = {
         2: 6,
@@ -1155,12 +1245,12 @@ def select_taylor_m2l_order(
 
 @dataclass(frozen=True)
 class TaylorQuadratureRule:
-    """Directional exponential quadrature rule for 3D Laplace, Yukawa, or Biharmonic.
+    """Directional exponential quadrature rule for 1D, 2D, or 3D kernels.
 
     Stores radial nodes ``lam``, axial decay rates ``s_decay``, radial weights
-    ``rad_weights``, analytic Biharmonic constant ``bih_const_c``, per-axis
+    ``rad_weights``, analytic monopole constant ``bih_const_c``, per-axis
     half-circle azimuthal ring counts and CSR offsets, 1D azimuthal angles, and
-    separable 1D exponential step factors for all three coordinate axis pairs.
+    separable 1D exponential step factors for all ``dim`` coordinate axis pairs.
     """
 
     kind: str
@@ -1170,33 +1260,98 @@ class TaylorQuadratureRule:
     s_decay: np.ndarray
     rad_weights: np.ndarray
     bih_const_c: float
-    ring_counts_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    ring_of_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    ring_starts_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    phi_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    cos_phi_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    sin_phi_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    d1_step_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    cu_step_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    su_step_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    cv_step_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    sv_step_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    s_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    lam_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    k_u_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    k_v_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    weight_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    mode_counts_by_axis: tuple[int, int, int]
+    ring_counts_by_axis: tuple[np.ndarray, ...]
+    ring_of_mode_by_axis: tuple[np.ndarray, ...]
+    ring_starts_by_axis: tuple[np.ndarray, ...]
+    phi_mode_by_axis: tuple[np.ndarray, ...]
+    cos_phi_by_axis: tuple[np.ndarray, ...]
+    sin_phi_by_axis: tuple[np.ndarray, ...]
+    d1_step_by_axis: tuple[np.ndarray, ...]
+    cu_step_by_axis: tuple[np.ndarray, ...]
+    su_step_by_axis: tuple[np.ndarray, ...]
+    cv_step_by_axis: tuple[np.ndarray, ...]
+    sv_step_by_axis: tuple[np.ndarray, ...]
+    s_mode_by_axis: tuple[np.ndarray, ...]
+    lam_mode_by_axis: tuple[np.ndarray, ...]
+    k_u_by_axis: tuple[np.ndarray, ...]
+    k_v_by_axis: tuple[np.ndarray, ...]
+    weight_mode_by_axis: tuple[np.ndarray, ...]
+    mode_counts_by_axis: tuple[int, ...]
+    dim: int = 3
 
     @property
     def n_lam(self) -> int:
-        """Number of radial quadrature rings."""
+        """Number of radial quadrature nodes."""
         return int(self.lam.size)
 
     @property
     def avg_mode_count(self) -> float:
-        """Average directional mode count across the 6 cones."""
-        return float(sum(self.mode_counts_by_axis)) / 3.0
+        """Average directional mode count across the :math:`2d` cones."""
+        return float(sum(self.mode_counts_by_axis)) / float(
+            max(len(self.mode_counts_by_axis), 1)
+        )
+
+
+def _build_laplace_2d_radial_nodes(
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Construct verified 1D radial nodes ``(lam, s, w, C_const)`` for 2D Laplace.
+
+    Uses the exact identity
+    :math:`-\\ln r = \\gamma_E + \\ln \\Lambda + \\int_0^\\Lambda
+    \\frac{e^{-\\lambda y}\\cos(\\lambda x) - 1}{\\lambda}\\,d\\lambda
+    + O(e^{-\\Lambda y} / (\\Lambda y))`
+    with composite Gauss--Legendre quadrature on ``[0, Lambda]``.
+    """
+    n_digits = max(2, math.ceil(-math.log10(max(tol, 1e-13))))
+    l_max = max(8.0, -math.log(max(tol, 1e-13)) + 3.5)
+    edges = [0.0, 0.5, 2.0, 5.5]
+    while edges[-1] < l_max:
+        edges.append(min(l_max, edges[-1] + 5.5))
+    edges = [e for e in edges if e < l_max] + [l_max]
+    n_per = max(5, min(16, n_digits + 3))
+    t_gl, w_gl = leggauss(n_per)
+    lams, ws = [], []
+    for a, b in pairwise(edges):
+        lams.append(0.5 * (b - a) * t_gl + 0.5 * (a + b))
+        ws.append(0.5 * (b - a) * w_gl)
+    lam = np.concatenate(lams)
+    w_raw = np.concatenate(ws)
+    w_eff = w_raw / lam
+    c_const = _EULER_GAMMA + math.log(l_max) - float(np.sum(w_eff))
+    return lam, lam.copy(), w_eff, c_const
+
+
+def _build_yukawa_2d_radial_nodes(
+    tol: float, kappa_b: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Construct verified 1D radial nodes ``(lam, s, w)`` for 2D Yukawa
+    :math:`K_0(\\kappa_b r) = \\operatorname{Re}\\int_0^\\infty
+    \\frac{e^{-s(\\lambda)y + i\\lambda x}}{s(\\lambda)}\\,d\\lambda`.
+    """
+    kb = float(kappa_b)
+    s_max = kb + max(2.5, -math.log(max(tol, 1e-13)) + 3.5)
+    lam_max = math.sqrt(max(s_max * s_max - kb * kb, 1.0))
+    n_digits = max(2, math.ceil(-math.log10(max(tol, 1e-13))))
+    edges = [0.0]
+    cur = 0.0
+    step = min(max(0.5 * kb, 0.15), lam_max / 3.0)
+    while cur < lam_max - 1e-12:
+        nxt = min(lam_max, cur + step)
+        edges.append(nxt)
+        cur = nxt
+        step = min(step * 1.8, 5.0)
+    n_per = max(5, min(16, n_digits + 3))
+    t_gl, w_gl = leggauss(n_per)
+    lams, ws = [], []
+    for a, b in pairwise(edges):
+        lams.append(0.5 * (b - a) * t_gl + 0.5 * (a + b))
+        ws.append(0.5 * (b - a) * w_gl)
+    lam = np.concatenate(lams)
+    w_raw = np.concatenate(ws)
+    s_dec = np.sqrt(lam * lam + kb * kb)
+    w_eff = w_raw / s_dec
+    return lam, s_dec, w_eff
 
 
 def _build_yukawa_radial_nodes(
@@ -1281,14 +1436,37 @@ def _pick_azimuthal_ring_counts(
 
 @lru_cache(maxsize=64)
 def _build_taylor_quadrature_cached(
-    kind: str, tol_key: float, kappa_b_key: float
+    kind: str, tol_key: float, kappa_b_key: float, dim: int = 3
 ) -> TaylorQuadratureRule:
-    """Build and cache a :class:`TaylorQuadratureRule`."""
+    """Build and cache a dimension-generic :class:`TaylorQuadratureRule`."""
+    d = int(dim)
+    if d not in (1, 2, 3):
+        raise ValueError(f"unsupported dim={dim!r}; expected 1, 2, or 3")
     tol = float(tol_key)
     kappa_b = float(kappa_b_key)
     bih_const_c = 0.0
 
-    if kind == "laplace":
+    if d == 1:
+        if kind != "yukawa":
+            raise ValueError(
+                f"1D exponential quadrature supports yukawa only, got kind={kind!r}"
+            )
+        lam = np.array([0.0], dtype=np.float64)
+        s_dec = np.array([kappa_b], dtype=np.float64)
+        w_rad = np.array([1.0], dtype=np.float64)
+        h_axes: tuple[np.ndarray, ...] = (np.ones(1, dtype=np.int32),)
+    elif d == 2:
+        if kind == "laplace":
+            lam, s_dec, w_rad, bih_const_c = _build_laplace_2d_radial_nodes(tol)
+        elif kind == "yukawa":
+            lam, s_dec, w_rad = _build_yukawa_2d_radial_nodes(tol, kappa_b)
+        else:
+            raise ValueError(
+                f"2D exponential quadrature supports laplace/yukawa, got {kind!r}"
+            )
+        ones_h = np.ones(int(lam.size), dtype=np.int32)
+        h_axes = (ones_h, ones_h.copy())
+    elif kind == "laplace":
         k_int = max(2, min(10, math.ceil(-math.log10(max(tol, 1e-12)))))
         lam_t, w_t, hz_t, hy_t, hx_t = _PRECOMPUTED_LAPLACE_GGQ[k_int]
         lam = np.asarray(lam_t, dtype=np.float64)
@@ -1306,7 +1484,9 @@ def _build_taylor_quadrature_cached(
         lam, s_dec, w_rad, bih_const_c = _build_biharmonic_radial_nodes(tol)
         h_axes = _pick_azimuthal_ring_counts(lam, tol)
     else:
-        raise ValueError(f"exponential quadrature not supported for kind={kind!r}")
+        raise ValueError(
+            f"exponential quadrature not supported for kind={kind!r}"
+        )
 
     n_lam = int(lam.size)
     ring_of_list: list[np.ndarray] = []
@@ -1332,31 +1512,45 @@ def _build_taylor_quadrature_cached(
         n_exp = int(starts[-1])
         mode_counts.append(n_exp)
 
-        ring_of = np.empty(n_exp, dtype=np.int32)
-        phi_m = np.empty(n_exp, dtype=np.float64)
-        cos_p = np.empty(n_exp, dtype=np.float64)
-        sin_p = np.empty(n_exp, dtype=np.float64)
-        s_m = np.empty(n_exp, dtype=np.float64)
-        lam_m = np.empty(n_exp, dtype=np.float64)
-        ku_m = np.empty(n_exp, dtype=np.float64)
-        kv_m = np.empty(n_exp, dtype=np.float64)
-        w_m = np.empty(n_exp, dtype=np.float64)
+        if d < 3:
+            # In 1D and 2D there is no azimuthal angle (phi = 0, cos=1, sin=0).
+            ring_of = np.arange(n_lam, dtype=np.int32)
+            phi_m = np.zeros(n_lam, dtype=np.float64)
+            cos_p = np.ones(n_lam, dtype=np.float64)
+            sin_p = np.zeros(n_lam, dtype=np.float64)
+            s_m = s_dec.copy()
+            lam_m = lam.copy()
+            ku_m = lam.copy() if d == 2 else np.zeros(n_lam, dtype=np.float64)
+            kv_m = np.zeros(n_lam, dtype=np.float64)
+            w_m = w_rad.copy()
+        else:
+            ring_of = np.empty(n_exp, dtype=np.int32)
+            phi_m = np.empty(n_exp, dtype=np.float64)
+            cos_p = np.empty(n_exp, dtype=np.float64)
+            sin_p = np.empty(n_exp, dtype=np.float64)
+            s_m = np.empty(n_exp, dtype=np.float64)
+            lam_m = np.empty(n_exp, dtype=np.float64)
+            ku_m = np.empty(n_exp, dtype=np.float64)
+            kv_m = np.empty(n_exp, dtype=np.float64)
+            w_m = np.empty(n_exp, dtype=np.float64)
 
-        for k in range(n_lam):
-            hk = int(h_arr[k])
-            i0, i1 = int(starts[k]), int(starts[k + 1])
-            alphas = (np.arange(hk, dtype=np.float64) + 0.5) * (math.pi / float(hk))
-            c_a = np.cos(alphas)
-            s_a = np.sin(alphas)
-            ring_of[i0:i1] = k
-            phi_m[i0:i1] = alphas
-            cos_p[i0:i1] = c_a
-            sin_p[i0:i1] = s_a
-            s_m[i0:i1] = s_dec[k]
-            lam_m[i0:i1] = lam[k]
-            ku_m[i0:i1] = lam[k] * c_a
-            kv_m[i0:i1] = lam[k] * s_a
-            w_m[i0:i1] = w_rad[k] / float(hk)
+            for k in range(n_lam):
+                hk = int(h_arr[k])
+                i0, i1 = int(starts[k]), int(starts[k + 1])
+                alphas = (np.arange(hk, dtype=np.float64) + 0.5) * (
+                    math.pi / float(hk)
+                )
+                c_a = np.cos(alphas)
+                s_a = np.sin(alphas)
+                ring_of[i0:i1] = k
+                phi_m[i0:i1] = alphas
+                cos_p[i0:i1] = c_a
+                sin_p[i0:i1] = s_a
+                s_m[i0:i1] = s_dec[k]
+                lam_m[i0:i1] = lam[k]
+                ku_m[i0:i1] = lam[k] * c_a
+                kv_m[i0:i1] = lam[k] * s_a
+                w_m[i0:i1] = w_rad[k] / float(hk)
 
         ring_of_list.append(ring_of)
         ring_starts_list.append(starts)
@@ -1405,27 +1599,24 @@ def _build_taylor_quadrature_cached(
         s_decay=s_dec,
         rad_weights=w_rad,
         bih_const_c=bih_const_c,
-        ring_counts_by_axis=(h_axes[0], h_axes[1], h_axes[2]),
-        ring_of_mode_by_axis=(ring_of_list[0], ring_of_list[1], ring_of_list[2]),
-        ring_starts_by_axis=(
-            ring_starts_list[0],
-            ring_starts_list[1],
-            ring_starts_list[2],
-        ),
-        phi_mode_by_axis=(phi_list[0], phi_list[1], phi_list[2]),
-        cos_phi_by_axis=(cos_phi_list[0], cos_phi_list[1], cos_phi_list[2]),
-        sin_phi_by_axis=(sin_phi_list[0], sin_phi_list[1], sin_phi_list[2]),
-        d1_step_by_axis=(d1_list[0], d1_list[1], d1_list[2]),
-        cu_step_by_axis=(cu_list[0], cu_list[1], cu_list[2]),
-        su_step_by_axis=(su_list[0], su_list[1], su_list[2]),
-        cv_step_by_axis=(cv_list[0], cv_list[1], cv_list[2]),
-        sv_step_by_axis=(sv_list[0], sv_list[1], sv_list[2]),
-        s_mode_by_axis=(s_mode_list[0], s_mode_list[1], s_mode_list[2]),
-        lam_mode_by_axis=(lam_mode_list[0], lam_mode_list[1], lam_mode_list[2]),
-        k_u_by_axis=(ku_list[0], ku_list[1], ku_list[2]),
-        k_v_by_axis=(kv_list[0], kv_list[1], kv_list[2]),
-        weight_mode_by_axis=(wm_list[0], wm_list[1], wm_list[2]),
-        mode_counts_by_axis=(mode_counts[0], mode_counts[1], mode_counts[2]),
+        ring_counts_by_axis=tuple(h_axes),
+        ring_of_mode_by_axis=tuple(ring_of_list),
+        ring_starts_by_axis=tuple(ring_starts_list),
+        phi_mode_by_axis=tuple(phi_list),
+        cos_phi_by_axis=tuple(cos_phi_list),
+        sin_phi_by_axis=tuple(sin_phi_list),
+        d1_step_by_axis=tuple(d1_list),
+        cu_step_by_axis=tuple(cu_list),
+        su_step_by_axis=tuple(su_list),
+        cv_step_by_axis=tuple(cv_list),
+        sv_step_by_axis=tuple(sv_list),
+        s_mode_by_axis=tuple(s_mode_list),
+        lam_mode_by_axis=tuple(lam_mode_list),
+        k_u_by_axis=tuple(ku_list),
+        k_v_by_axis=tuple(kv_list),
+        weight_mode_by_axis=tuple(wm_list),
+        mode_counts_by_axis=tuple(mode_counts),
+        dim=d,
     )
 
 
@@ -1434,12 +1625,15 @@ def build_taylor_quadrature(
     *,
     kind: str = "laplace",
     kappa_b: float = 0.0,
+    dim: int = 3,
 ) -> TaylorQuadratureRule:
     """Return the cached :class:`TaylorQuadratureRule` for ``(kind, tol,
-    kappa_b)``."""
+    kappa_b, dim)``."""
     tol_key = float(f"{float(tol):.6g}")
-    kb_key = 0.0 if abs(float(kappa_b)) < 1e-14 else float(f"{float(kappa_b):.10g}")
-    return _build_taylor_quadrature_cached(kind, tol_key, kb_key)
+    kb_key = (
+        0.0 if abs(float(kappa_b)) < 1e-14 else float(f"{float(kappa_b):.10g}")
+    )
+    return _build_taylor_quadrature_cached(kind, tol_key, kb_key, int(dim))
 
 
 @lru_cache(maxsize=64)
@@ -1526,11 +1720,10 @@ class MonomialExpOperators:
     ch_is_imag: np.ndarray
     # E2T azimuthal uniform-ring step scalars per axis: (N_lam, n_ch) each
     az_step_by_axis: tuple[
-        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], ...
     ]
-    # Packed sparse Cartesian axis swaps (W_z2y, W_z2x, W_z2y.T, W_z2x.T)
+    # Packed sparse Cartesian axis swaps (W_z2y/W_y2x, W_z2x, W_z2y.T/W_y2x.T,
+    # W_z2x.T)
     swap_z2y_val: np.ndarray
     swap_z2y_col: np.ndarray
     swap_z2x_val: np.ndarray
@@ -1539,11 +1732,13 @@ class MonomialExpOperators:
     swap_y2z_t_col: np.ndarray
     swap_x2z_t_val: np.ndarray
     swap_x2z_t_col: np.ndarray
-    # Global physical prefactor (e.g. 1/(4*pi*b) for Laplace/Yukawa, -b/(8*pi) for
-    # Biharmonic)
+    # Global physical prefactor (e.g. 1/(4*pi*b) in 3D, 1/(2*pi) in 2D)
     global_scale: float
-    # Index of constant mode (0,0,0) and its b_norm (for Biharmonic C_const)
+    # Index-0 monopole b_norm (for 3D Biharmonic or 2D Laplace C_const)
     monopole_b_norm: float
+    # Dimensionless constant C_const added to monopole (0,...,0) mode
+    monopole_const: float = 0.0
+    dim: int = 3
 
     @property
     def table_bytes_f64(self) -> int:
@@ -1567,7 +1762,7 @@ class MonomialExpOperators:
             + self.swap_x2z_t_val.nbytes
             + self.swap_x2z_t_col.nbytes
         )
-        for ax in range(3):
+        for ax in range(self.dim):
             total += (
                 self.rule.phi_mode_by_axis[ax].nbytes
                 + self.rule.d1_step_by_axis[ax].nbytes
@@ -1586,86 +1781,152 @@ def _build_monomial_exp_ops_cached(
     tol_key: float,
     box_extent_key: float,
     param_key: float,
+    dim: int = 3,
 ) -> MonomialExpOperators:
-    """Build and cache :class:`MonomialExpOperators`."""
+    """Build and cache dimension-generic :class:`MonomialExpOperators`."""
+    d = int(dim)
+    if d not in (1, 2, 3):
+        raise ValueError(f"unsupported dim={dim!r}; expected 1, 2, or 3")
     p = int(order)
     pde_order = 4 if kind == "biharmonic" else 2
     n_gamma = pde_order
     kb = param_key * box_extent_key if kind == "yukawa" else 0.0
     sigma_b = kb * kb if kind == "yukawa" else 0.0
 
-    basis = build_taylor_basis(p, pde_order=pde_order, sigma_b=sigma_b)
-    rule = build_taylor_quadrature(tol_key, kind=kind, kappa_b=kb)
-    n_ch = 2 * p + 1
-    n_m = p + 1
-    n_rad_slots = (p // 2) + 1
-    n_f_slots = n_gamma * n_rad_slots * 2 * n_m
+    basis = build_taylor_basis(p, pde_order=pde_order, sigma_b=sigma_b, dim=d)
+    rule = build_taylor_quadrature(tol_key, kind=kind, kappa_b=kb, dim=d)
 
-    # Dense intermediate C2F matrix: shape (n_f_slots, n_modes)
-    # Slot index: (((g * n_rad_slots + r_rev) * 2 + cs) * n_m + m) with descending
-    # r_rev = n_rad_slots - 1 - r for register Horner in lam^2 and planar (cos, sin)
-    # channels with `m` innermost for 100% coalesced GPU T2E/E2T accesses!
-    c2f_dense = np.zeros((n_f_slots, basis.n_modes), dtype=np.float64)
-    for mu, (a, b, g) in enumerate(basis.comp_ids):
-        d = a + b
-        trig = _monomial_trig_fourier_coeffs(a, b)
-        bn = float(basis.b_norms[mu])
-        for ch, val in trig.items():
-            if ch == 0:
-                m = 0
-                cs = 0
-            elif ch & 1:
-                m = (ch + 1) // 2
-                cs = 0
-            else:
-                m = ch // 2
-                cs = 1
-            r = (d - m) // 2
+    if d == 3:
+        n_ch = 2 * p + 1
+        n_m = p + 1
+        n_rad_slots = (p // 2) + 1
+        n_f_slots = n_gamma * n_rad_slots * 2 * n_m
+
+        c2f_dense = np.zeros((n_f_slots, basis.n_modes), dtype=np.float64)
+        for mu, (a, b, g) in enumerate(basis.comp_ids):
+            deg_xy = a + b
+            trig = _monomial_trig_fourier_coeffs(a, b)
+            bn = float(basis.b_norms[mu])
+            for ch, val in trig.items():
+                if ch == 0:
+                    m = 0
+                    cs = 0
+                elif ch & 1:
+                    m = (ch + 1) // 2
+                    cs = 0
+                else:
+                    m = ch // 2
+                    cs = 1
+                r = (deg_xy - m) // 2
+                r_rev = n_rad_slots - 1 - r
+                slot = (((g * n_rad_slots + r_rev) * 2) + cs) * n_m + m
+                c2f_dense[slot, mu] += bn * val
+        ch_m = np.asarray([(c + 1) // 2 for c in range(n_ch)], dtype=np.int32)
+        ch_is_imag = (ch_m & 1).astype(np.int32)
+    elif d == 2:
+        # Pure 1D radial Horner in 2D: m=0 (even a=2r, real), m=1 (odd a=2r+1,
+        # imag), m=2 (zero padding slot for Goertzel-Clenshaw compatibility).
+        n_m = 3
+        n_ch = 2 * n_m
+        n_rad_slots = (p // 2) + 1
+        n_f_slots = n_gamma * n_rad_slots * 2 * n_m
+
+        c2f_dense = np.zeros((n_f_slots, basis.n_modes), dtype=np.float64)
+        for mu, (a, g) in enumerate(basis.comp_ids):
+            r = a // 2
+            m = a & 1
+            val = (1.0 if (r & 1) == 0 else -1.0) * (-1.0 if m == 1 else 1.0)
             r_rev = n_rad_slots - 1 - r
-            slot = (((g * n_rad_slots + r_rev) * 2) + cs) * n_m + m
-            c2f_dense[slot, mu] += bn * val
+            slot = (((g * n_rad_slots + r_rev) * 2) + 0) * n_m + m
+            c2f_dense[slot, mu] = float(basis.b_norms[mu]) * val
+        ch_m = np.asarray([0, 1, 2, 0, 1, 2], dtype=np.int32)
+        ch_is_imag = (ch_m & 1).astype(np.int32)
+    else:
+        # 1D exact 1-node exponential M2L for Yukawa (lam=0, s=kb).
+        n_m = 3
+        n_ch = 2 * n_m
+        n_rad_slots = 1
+        n_f_slots = n_gamma * n_rad_slots * 2 * n_m
+
+        c2f_dense = np.zeros((n_f_slots, basis.n_modes), dtype=np.float64)
+        for mu, (g,) in enumerate(basis.comp_ids):
+            slot = (((g * n_rad_slots + 0) * 2) + 0) * n_m + 0
+            c2f_dense[slot, mu] = float(basis.b_norms[mu])
+        ch_m = np.asarray([0, 1, 2, 0, 1, 2], dtype=np.int32)
+        ch_is_imag = (ch_m & 1).astype(np.int32)
 
     c2f_val, c2f_col = pack_sparse_block_matrix(c2f_dense, tol=1e-14)
     f2c_val, f2c_col = pack_sparse_block_matrix(c2f_dense.T, tol=1e-14)
 
-    ch_m = np.asarray([(c + 1) // 2 for c in range(n_ch)], dtype=np.int32)
-    ch_is_imag = (ch_m & 1).astype(np.int32)
     lam_rho = np.ascontiguousarray(basis.rho * rule.lam, dtype=np.float64)
     s_rho = np.ascontiguousarray(basis.rho * rule.s_decay, dtype=np.float64)
 
-    # E2T uniform-ring angle-addition step scalars: (N_lam, n_ch)
     az_steps: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-    for ax in range(3):
+    for ax in range(d):
         h_arr = rule.ring_counts_by_axis[ax]
         n_lam = rule.n_lam
         c0 = np.empty((n_lam, n_ch), dtype=np.float64)
         s0 = np.empty((n_lam, n_ch), dtype=np.float64)
         cd = np.empty((n_lam, n_ch), dtype=np.float64)
         sd = np.empty((n_lam, n_ch), dtype=np.float64)
-        for k in range(n_lam):
-            dphi = math.pi / float(h_arr[k])
-            phi0 = 0.5 * dphi
+        if d < 3:
+            c0.fill(1.0)
+            s0.fill(0.0)
+            cd.fill(1.0)
+            sd.fill(0.0)
+        else:
             m_f = ch_m.astype(np.float64)
-            c0[k] = np.cos(m_f * phi0)
-            s0[k] = np.sin(m_f * phi0)
-            cd[k] = np.cos(m_f * dphi)
-            sd[k] = np.sin(m_f * dphi)
+            for k in range(n_lam):
+                dphi = math.pi / float(h_arr[k])
+                phi0 = 0.5 * dphi
+                c0[k] = np.cos(m_f * phi0)
+                s0[k] = np.sin(m_f * phi0)
+                cd[k] = np.cos(m_f * dphi)
+                sd[k] = np.sin(m_f * dphi)
         for arr in (c0, s0, cd, sd):
             arr.setflags(write=False)
         az_steps.append((c0, s0, cd, sd))
 
-    w_z2y, w_z2x, _, _ = build_taylor_axis_swaps(
-        p, pde_order=pde_order, sigma_b=sigma_b
-    )
-    sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_z2y, tol=1e-14)
-    sw_z2x_v, sw_z2x_c = pack_sparse_block_matrix(w_z2x, tol=1e-14)
-    sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_z2y.T, tol=1e-14)
-    sw_x2z_tv, sw_x2z_tc = pack_sparse_block_matrix(w_z2x.T, tol=1e-14)
+    dummy_v = np.zeros((1, 1), dtype=np.float64)
+    dummy_c = np.zeros((1, 1), dtype=np.int32)
+    if d == 3:
+        w_z2y, w_z2x, _, _ = build_taylor_axis_swaps(
+            p, pde_order=pde_order, sigma_b=sigma_b, dim=3
+        )
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_z2y, tol=1e-14)
+        sw_z2x_v, sw_z2x_c = pack_sparse_block_matrix(w_z2x, tol=1e-14)
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_z2y.T, tol=1e-14)
+        sw_x2z_tv, sw_x2z_tc = pack_sparse_block_matrix(w_z2x.T, tol=1e-14)
+    elif d == 2:
+        w_y2x, _ = build_taylor_axis_swaps(
+            p, pde_order=pde_order, sigma_b=sigma_b, dim=2
+        )
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_y2x, tol=1e-14)
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_y2x.T, tol=1e-14)
+        sw_z2x_v, sw_z2x_c = dummy_v.copy(), dummy_c.copy()
+        sw_x2z_tv, sw_x2z_tc = dummy_v.copy(), dummy_c.copy()
+    else:
+        sw_z2y_v, sw_z2y_c = dummy_v.copy(), dummy_c.copy()
+        sw_z2x_v, sw_z2x_c = dummy_v.copy(), dummy_c.copy()
+        sw_y2z_tv, sw_y2z_tc = dummy_v.copy(), dummy_c.copy()
+        sw_x2z_tv, sw_x2z_tc = dummy_v.copy(), dummy_c.copy()
 
-    if kind in ("laplace", "yukawa"):
+    if d == 1:
+        global_scale = 0.5 / float(param_key)
+        monopole_const = 0.0
+    elif d == 2:
+        global_scale = 1.0 / (2.0 * math.pi)
+        monopole_const = (
+            rule.bih_const_c - math.log(float(box_extent_key))
+            if kind == "laplace"
+            else 0.0
+        )
+    elif kind in ("laplace", "yukawa"):
         global_scale = 1.0 / (4.0 * math.pi * box_extent_key)
+        monopole_const = 0.0
     else:
         global_scale = -box_extent_key / (8.0 * math.pi)
+        monopole_const = rule.bih_const_c
 
     for arr in (
         c2f_val,
@@ -1703,7 +1964,7 @@ def _build_monomial_exp_ops_cached(
         rad_weights=rule.rad_weights,
         ch_m=ch_m,
         ch_is_imag=ch_is_imag,
-        az_step_by_axis=(az_steps[0], az_steps[1], az_steps[2]),
+        az_step_by_axis=tuple(az_steps),
         swap_z2y_val=sw_z2y_v,
         swap_z2y_col=sw_z2y_c,
         swap_z2x_val=sw_z2x_v,
@@ -1714,6 +1975,8 @@ def _build_monomial_exp_ops_cached(
         swap_x2z_t_col=sw_x2z_tc,
         global_scale=global_scale,
         monopole_b_norm=float(basis.b_norms[0]),
+        monopole_const=float(monopole_const),
+        dim=d,
     )
 
 
@@ -1724,9 +1987,10 @@ def build_monomial_exp_operators(
     tol: float = 1e-9,
     box_extent: float = 1.0,
     kappa: float = 0.0,
+    dim: int = 3,
 ) -> MonomialExpOperators:
     """Return cached :class:`MonomialExpOperators` for ``(order, kind, tol,
-    box_extent, kappa)``.
+    box_extent, kappa, dim)``.
     """
     return _build_monomial_exp_ops_cached(
         int(order),
@@ -1734,6 +1998,7 @@ def build_monomial_exp_operators(
         float(f"{float(tol):.6g}"),
         float(f"{float(box_extent):.12g}"),
         0.0 if abs(float(kappa)) < 1e-14 else float(f"{float(kappa):.10g}"),
+        int(dim),
     )
 
 
@@ -1771,15 +2036,16 @@ class SVDConePairOps:
 
 @dataclass(frozen=True)
 class SVDOperators:
-    """Complete 6-cone SVD-compressed M2L operator bundle for any symbolic kernel."""
+    """Complete :math:`2d`-cone SVD-compressed M2L operator bundle for any
+    symbolic kernel in 1D, 2D, or 3D."""
 
     basis: TaylorBasisSpec
     parsed: ParsedTaylorKernel
     tol: float
     is_complex: bool
-    # One SVDConePairOps per axis pair (0: ±z, 1: ±y, 2: ±x); identical object
-    # for isotropic kernels!
-    cone_pair_ops: tuple[SVDConePairOps, SVDConePairOps, SVDConePairOps]
+    # One SVDConePairOps per axis pair (dim entries); identical object for
+    # isotropic kernels.
+    cone_pair_ops: tuple[SVDConePairOps, ...]
     # Packed sparse Cartesian axis swaps
     swap_z2y_val: np.ndarray
     swap_z2y_col: np.ndarray
@@ -1789,13 +2055,13 @@ class SVDOperators:
     swap_y2z_t_col: np.ndarray
     swap_x2z_t_val: np.ndarray
     swap_x2z_t_col: np.ndarray
-    # Mapping from local (du, dv, dd) offset -> (quad_id in 0..31, flip_u in {0,1},
-    # flip_v in {0,1})
+    # Canonical primary-orthant offsets: (2,1) in 1D, (8,2) in 2D, (32,3) in 3D
     quad_offsets: np.ndarray
+    dim: int = 3
 
     @property
     def rank(self) -> int:
-        """Primary :math:`\\pm z`-cone compressed rank :math:`r(\\varepsilon)`."""
+        """Primary-cone compressed rank :math:`r(\\varepsilon)`."""
         return self.cone_pair_ops[0].rank
 
     @property
@@ -1819,10 +2085,21 @@ class SVDOperators:
         return int(total)
 
 
-def _canonical_quadrant_offsets() -> np.ndarray:
-    """Return the 32 canonical ``+z`` quadrant offsets ``(du, dv, dd)`` with ``0 <=
-    du, dv <= 3, dd in {2,3}``.
+def _canonical_quadrant_offsets(dim: int = 3) -> np.ndarray:
+    """Return canonical primary-cone nonnegative-transverse offsets.
+
+    - ``dim=1``: 2 offsets ``[[2], [3]]``.
+    - ``dim=2``: 8 offsets ``(du, dd)`` with ``0 <= du <= 3, dd in {2, 3}``.
+    - ``dim=3``: 32 offsets ``(du, dv, dd)`` with ``0 <= du, dv <= 3, dd in
+      {2, 3}``.
     """
+    d = int(dim)
+    if d == 1:
+        return np.ascontiguousarray([[2], [3]], dtype=np.int32)
+    if d == 2:
+        return np.ascontiguousarray(
+            [[du, dd] for dd in (2, 3) for du in range(4)], dtype=np.int32
+        )
     return np.ascontiguousarray(
         [[du, dv, dd] for dd in (2, 3) for du in range(4) for dv in range(4)],
         dtype=np.int32,
@@ -1834,57 +2111,46 @@ def _compress_cone_pair_svd(
     basis: TaylorBasisSpec,
     tol: float,
 ) -> SVDConePairOps:
-    """Compress ``t_quad (32, n_modes, n_modes)`` via exact 3D-parity-blocked SVD.
+    """Compress ``t_quad (n_quad, n_modes, n_modes)`` via exact
+    :math:`B_d`-parity-blocked SVD.
 
-    Every singular vector belongs to a single 3D octant parity sector
-    ``p in 0..7``, so reflections along ``x``, ``y``, AND ``z`` act as exact
-    diagonal ``±1`` sign flips!
+    Every singular vector belongs to a single orthant parity sector
+    ``p in 0..(2^dim - 1)``, so axis reflections act as exact diagonal ``±1``
+    sign flips.
     """
     _, n_modes, _ = t_quad.shape
+    d = basis.dim
+    n_par = 1 << d
     is_cplx = np.iscomplexobj(t_quad)
     dt = np.complex128 if is_cplx else np.float64
 
-    # Parity of each mode in {0..7}: bit 0 = x, bit 1 = y, bit 2 = z
     pars = basis.parities
-    par_groups = [np.flatnonzero(pars == p) for p in range(8)]
+    par_groups = [np.flatnonzero(pars == p) for p in range(n_par)]
 
-    # Compute overall operator scale across all 32 offsets
     s_global = float(np.sqrt(np.sum(np.abs(t_quad) ** 2)))
     if s_global < 1e-300:
         s_global = 1.0
 
-    # SVD per parity sector for left basis U (rows) and right basis V (cols)
-    # Using exact per-sector thin SVD via eigendecomposition/SVD on stacked slices
     u_cols: list[np.ndarray] = []
     u_pars: list[int] = []
     v_cols: list[np.ndarray] = []
     v_pars: list[int] = []
 
-    # Stack across all 32 offsets:
-    # For left basis U_p on rows par == p: stack T_quad[:, rows_p, :] ->
-    # (len(rows_p), 32 * n_modes)
-    # Even faster: take SVD of each offset or compute thin QR / direct SVD on (n_p,
-    # 32*n_modes).
-    # Note n_p <= n_modes / 8 (~20..50), so np.linalg.svd on (n_p, 32*n_modes) takes
-    # < 5 ms!
     s_u_all: list[tuple[int, np.ndarray, np.ndarray]] = []
     s_v_all: list[tuple[int, np.ndarray, np.ndarray]] = []
     u_smax = 0.0
     v_smax = 0.0
 
-    for p in range(8):
+    for p in range(n_par):
         idx_p = par_groups[p]
         if idx_p.size == 0:
             continue
-        # Left space via QR-R reduction: M^H = Q R => M = R^H Q^H (100x faster, exact
-        # to 1e-16)
         m_left = t_quad[:, idx_p, :].transpose(1, 0, 2).reshape(idx_p.size, -1)
         r_left = np.asarray(np.linalg.qr(m_left.conj().T, mode="r"))
         u_p, su_p, _ = np.linalg.svd(r_left.conj().T, full_matrices=False)
         s_u_all.append((p, u_p, su_p))
         if su_p.size:
             u_smax = max(u_smax, float(su_p[0]))
-        # Right space: conjugate transpose of columns
         m_right = (
             t_quad[:, :, idx_p].transpose(2, 0, 1).reshape(idx_p.size, -1).conj()
         )
@@ -1894,7 +2160,6 @@ def _compress_cone_pair_svd(
         if sv_p.size:
             v_smax = max(v_smax, float(sv_p[0]))
 
-    # Conservative truncation threshold guaranteeing ||T - U C V^H|| / ||T|| < tol
     thresh_u = 0.025 * float(tol) * max(u_smax, 1e-300)
     thresh_v = 0.025 * float(tol) * max(v_smax, 1e-300)
 
@@ -1920,7 +2185,6 @@ def _compress_cone_pair_svd(
 
     u_mat = np.ascontiguousarray(np.hstack(u_cols), dtype=dt)
     v_mat = np.ascontiguousarray(np.hstack(v_cols), dtype=dt)
-    # Pad the smaller rank to square (r_u == r_v) for uniform square core C_d (r, r)
     r_u, r_v = int(u_mat.shape[1]), int(v_mat.shape[1])
     rank = max(r_u, r_v)
     if r_u < rank:
@@ -1934,14 +2198,11 @@ def _compress_cone_pair_svd(
         )
         v_pars.extend([0] * (rank - r_v))
 
-    # Project all 32 core matrices: C[q] = U^H @ T[q] @ V  -> shape (32, rank, rank)
-    # Vectorized via einsum / matmul
-    u_h = u_mat.conj().T  # (rank, n_modes)
+    u_h = u_mat.conj().T
     c_quad = np.ascontiguousarray(
         u_h[None, :, :] @ t_quad @ v_mat[None, :, :], dtype=dt
     )
 
-    # Verify reconstruction error across all 32 quadrant offsets
     t_rec = u_mat[None, :, :] @ c_quad @ v_mat.conj().T[None, :, :]
     max_rel_err = float(
         np.max(
@@ -1952,12 +2213,28 @@ def _compress_cone_pair_svd(
 
     up = np.asarray(u_pars, dtype=np.int32)
     vp = np.asarray(v_pars, dtype=np.int32)
-    u_sx = np.where((up & 1) != 0, -1.0, 1.0).astype(np.float64)
-    u_sy = np.where((up & 2) != 0, -1.0, 1.0).astype(np.float64)
-    u_sz = np.where((up & 4) != 0, -1.0, 1.0).astype(np.float64)
-    v_sx = np.where((vp & 1) != 0, -1.0, 1.0).astype(np.float64)
-    v_sy = np.where((vp & 2) != 0, -1.0, 1.0).astype(np.float64)
-    v_sz = np.where((vp & 4) != 0, -1.0, 1.0).astype(np.float64)
+    ones_r = np.ones(rank, dtype=np.float64)
+    if d == 3:
+        u_sx = np.where((up & 1) != 0, -1.0, 1.0).astype(np.float64)
+        u_sy = np.where((up & 2) != 0, -1.0, 1.0).astype(np.float64)
+        u_sz = np.where((up & 4) != 0, -1.0, 1.0).astype(np.float64)
+        v_sx = np.where((vp & 1) != 0, -1.0, 1.0).astype(np.float64)
+        v_sy = np.where((vp & 2) != 0, -1.0, 1.0).astype(np.float64)
+        v_sz = np.where((vp & 4) != 0, -1.0, 1.0).astype(np.float64)
+    elif d == 2:
+        u_sx = np.where((up & 1) != 0, -1.0, 1.0).astype(np.float64)
+        u_sy = ones_r.copy()
+        u_sz = np.where((up & 2) != 0, -1.0, 1.0).astype(np.float64)
+        v_sx = np.where((vp & 1) != 0, -1.0, 1.0).astype(np.float64)
+        v_sy = ones_r.copy()
+        v_sz = np.where((vp & 2) != 0, -1.0, 1.0).astype(np.float64)
+    else:
+        u_sx = ones_r.copy()
+        u_sy = ones_r.copy()
+        u_sz = np.where((up & 1) != 0, -1.0, 1.0).astype(np.float64)
+        v_sx = ones_r.copy()
+        v_sy = ones_r.copy()
+        v_sz = np.where((vp & 1) != 0, -1.0, 1.0).astype(np.float64)
 
     for arr in (u_mat, v_mat, c_quad, u_sx, u_sy, u_sz, v_sx, v_sy, v_sz):
         arr.setflags(write=False)
@@ -1980,12 +2257,14 @@ def _compress_cone_pair_svd(
 def _rotate_parsed_kernel_for_axis(
     parsed: ParsedTaylorKernel, axis_pair: int
 ) -> ParsedTaylorKernel:
-    """Return the effective kernel in local ``(u, v, d)`` frame of *axis_pair*."""
+    """Return the effective kernel in local cone frame of *axis_pair*."""
     if axis_pair == 0 or parsed.is_isotropic or not parsed.tensor_comps:
         return parsed
-    # Axis 1 (±y): local (u, v, d) = (z, x, y) -> global axis 0=v(1), 1=d(2), 2=u(0)
-    # Axis 2 (±x): local (u, v, d) = (y, z, x) -> global axis 0=d(2), 1=u(0), 2=v(1)
-    g2l = (1, 2, 0) if axis_pair == 1 else (2, 0, 1)
+    if parsed.dim == 2:
+        g2l: tuple[int, ...] = (1, 0)
+    else:
+        # 3D Axis 1 (±y): (u,v,d)=(z,x,y); Axis 2 (±x): (u,v,d)=(y,z,x)
+        g2l = (1, 2, 0) if axis_pair == 1 else (2, 0, 1)
     new_comps = tuple(g2l[c] for c in parsed.tensor_comps)
     return ParsedTaylorKernel(
         kernel=parsed.kernel,
@@ -2000,6 +2279,7 @@ def _rotate_parsed_kernel_for_axis(
         nu=parsed.nu,
         tensor_comps=new_comps,
         kernel_extra_kwargs=parsed.kernel_extra_kwargs,
+        dim=parsed.dim,
     )
 
 
@@ -2010,35 +2290,54 @@ def _build_svd_ops_cached(
     tol_key: float,
     box_extent_key: float,
 ) -> SVDOperators:
-    """Build and cache :class:`SVDOperators` for any symbolic kernel."""
+    """Build and cache :class:`SVDOperators` for any symbolic 1D/2D/3D kernel."""
+    d = parsed.dim
     p = int(order)
     sigma_b = parsed.sigma_at_extent(box_extent_key)
-    basis = build_taylor_basis(p, pde_order=parsed.pde_order, sigma_b=sigma_b)
-    q_offs = _canonical_quadrant_offsets()
+    basis = build_taylor_basis(
+        p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=d
+    )
+    q_offs = _canonical_quadrant_offsets(d)
 
-    if parsed.is_isotropic:
+    if parsed.is_isotropic or d == 1:
         t_quad = build_taylor_m2l_matrices(
             parsed, basis, q_offs.astype(np.float64), box_extent=box_extent_key
         )
         cp0 = _compress_cone_pair_svd(t_quad, basis, tol_key)
-        cone_pairs = (cp0, cp0, cp0)
+        cone_pairs: tuple[SVDConePairOps, ...] = tuple(cp0 for _ in range(d))
     else:
         cps: list[SVDConePairOps] = []
-        for ax in range(3):
+        for ax in range(d):
             pk_ax = _rotate_parsed_kernel_for_axis(parsed, ax)
             t_quad_ax = build_taylor_m2l_matrices(
                 pk_ax, basis, q_offs.astype(np.float64), box_extent=box_extent_key
             )
             cps.append(_compress_cone_pair_svd(t_quad_ax, basis, tol_key))
-        cone_pairs = (cps[0], cps[1], cps[2])
+        cone_pairs = tuple(cps)
 
-    w_z2y, w_z2x, _, _ = build_taylor_axis_swaps(
-        p, pde_order=parsed.pde_order, sigma_b=sigma_b
-    )
-    sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_z2y, tol=1e-14)
-    sw_z2x_v, sw_z2x_c = pack_sparse_block_matrix(w_z2x, tol=1e-14)
-    sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_z2y.T, tol=1e-14)
-    sw_x2z_tv, sw_x2z_tc = pack_sparse_block_matrix(w_z2x.T, tol=1e-14)
+    dummy_v = np.zeros((1, 1), dtype=np.float64)
+    dummy_c = np.zeros((1, 1), dtype=np.int32)
+    if d == 3:
+        w_z2y, w_z2x, _, _ = build_taylor_axis_swaps(
+            p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=3
+        )
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_z2y, tol=1e-14)
+        sw_z2x_v, sw_z2x_c = pack_sparse_block_matrix(w_z2x, tol=1e-14)
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_z2y.T, tol=1e-14)
+        sw_x2z_tv, sw_x2z_tc = pack_sparse_block_matrix(w_z2x.T, tol=1e-14)
+    elif d == 2:
+        w_y2x, _ = build_taylor_axis_swaps(
+            p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=2
+        )
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_y2x, tol=1e-14)
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_y2x.T, tol=1e-14)
+        sw_z2x_v, sw_z2x_c = dummy_v.copy(), dummy_c.copy()
+        sw_x2z_tv, sw_x2z_tc = dummy_v.copy(), dummy_c.copy()
+    else:
+        sw_z2y_v, sw_z2y_c = dummy_v.copy(), dummy_c.copy()
+        sw_z2x_v, sw_z2x_c = dummy_v.copy(), dummy_c.copy()
+        sw_y2z_tv, sw_y2z_tc = dummy_v.copy(), dummy_c.copy()
+        sw_x2z_tv, sw_x2z_tc = dummy_v.copy(), dummy_c.copy()
 
     for arr in (
         q_offs,
@@ -2068,6 +2367,7 @@ def _build_svd_ops_cached(
         swap_x2z_t_val=sw_x2z_tv,
         swap_x2z_t_col=sw_x2z_tc,
         quad_offsets=q_offs,
+        dim=d,
     )
 
 
@@ -2109,31 +2409,37 @@ def compute_m2l_memory_metrics(
     scale_dt = float(dtype_bytes) / 8.0
 
     if m2l_mode == "monomial_exp" and monomial_ops is not None:
-        s_z, s_y, s_x = monomial_ops.rule.mode_counts_by_axis
+        d_op = monomial_ops.dim
+        mc_axes = monomial_ops.rule.mode_counts_by_axis
         avg_se = monomial_ops.rule.avg_mode_count
-        # Separable 1D factor shift tables: dec_pow[2,S], u_re/im_pow[4,S],
-        # v_re/im_pow[4,S] (18 scalars/mode)
-        sep_shift_bytes = int((s_z + s_y + s_x) * 18 * dtype_bytes)
-        dense_shift_bytes = int((98 * s_z + 42 * s_y + 18 * s_x) * 2 * dtype_bytes)
+        fft_modes_d = (2 * order + 1) ** d_op
+        n_cousins_d = {1: 3, 2: 27, 3: 189}.get(d_op, 189)
+        sumpy_fft_table_bytes = int(n_cousins_d * fft_modes_d * 2 * dtype_bytes)
+        # Separable 1D factor shift tables
+        sep_shift_bytes = int(sum(mc_axes) * 18 * dtype_bytes)
+        cone_offs_d, _, _ = canonical_list2_cone_tables(d_op)
+        dense_shift_bytes = int(
+            sum(
+                int(cone_offs_d[2 * ax].shape[0]) * mc_axes[ax]
+                for ax in range(d_op)
+            )
+            * 2
+            * dtype_bytes
+        )
         total_table_bytes = (
             round(monomial_ops.table_bytes_f64 * scale_dt) + sep_shift_bytes
         )
-        # Per-box streamed bytes during E2E (cousin expansions + amortized separable
-        # step scalars)
-        # Note: with CGR99 merge-shift, effective cousin reads drop ~3.5x
-        exp_bytes_per_box = int(2 * (s_z + s_y + s_x) * 2 * dtype_bytes)
-        # Direct separable E2E reads: avg_cousins * 2 * avg_se * dtype_bytes (only W,
-        # zero phi table!)
+        exp_bytes_per_box = int(2 * sum(mc_axes) * 2 * dtype_bytes)
         e2e_stream_bytes_per_box = float(
             avg_cousins * avg_se * 2 * dtype_bytes + sep_shift_bytes
         )
-        # E2E FLOPs: ~12 FLOPs per cousin per mode (register power + complex FMA)
         e2e_flops_per_box = float(avg_cousins * avg_se * 12.0)
         return {
             "m2l_mode": "monomial_exp",
+            "dim": int(d_op),
             "order": int(order),
             "n_modes": int(n_modes),
-            "mode_counts_by_axis": (s_z, s_y, s_x),
+            "mode_counts_by_axis": mc_axes,
             "avg_mode_count": round(avg_se, 2),
             "table_bytes_total": total_table_bytes,
             "separable_shift_table_bytes": sep_shift_bytes,
@@ -2154,19 +2460,22 @@ def compute_m2l_memory_metrics(
         }
 
     if m2l_mode == "svd" and svd_ops is not None:
+        d_op = svd_ops.dim
         r = svd_ops.rank
         cplx_fac = 2 if is_complex else 1
+        fft_modes_d = (2 * order + 1) ** d_op
+        n_cousins_d = {1: 3, 2: 27, 3: 189}.get(d_op, 189)
+        sumpy_fft_table_bytes = int(n_cousins_d * fft_modes_d * 2 * dtype_bytes)
         total_table_bytes = round(svd_ops.table_bytes_f64 * scale_dt)
-        # Per-box SVD M2L FLOPs: avg_cousins * 2 * r^2 * (4 if complex else 1)
         m2l_flops = float(avg_cousins * 2 * r * r * (4 if is_complex else 1))
-        # Streamed bytes per box: cousin W vectors (avg_cousins * r) + amortized core
-        # tables
+        n_quad_d = int(svd_ops.quad_offsets.shape[0])
         stream_bytes = float(
             avg_cousins * r * cplx_fac * dtype_bytes
-            + 32 * r * r * cplx_fac * dtype_bytes / 64.0
+            + n_quad_d * r * r * cplx_fac * dtype_bytes / 64.0
         )
         return {
             "m2l_mode": "svd",
+            "dim": int(d_op),
             "order": int(order),
             "n_modes": int(n_modes),
             "svd_rank": int(r),
@@ -2198,6 +2507,7 @@ __all__ = [
     "canonical_list2_cone_tables",
     "classify_list2_offset",
     "compute_m2l_memory_metrics",
+    "cone_names_for_dim",
     "offset_to_local_frame",
     "select_taylor_m2l_order",
 ]

@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from loopty import Rows
+from numpy.polynomial.legendre import leggauss
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -103,29 +105,29 @@ class MonomialLevelDeviceOps:
     odd_m_rev_dev: cla.Array
     zero_m_dev: cla.Array
     zero_mode_dev: cla.Array
-    # Per axis (0, 1, 2)
-    ring_of_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
-    ring_mode_rev_idx_dev: tuple[cla.Array, cla.Array, cla.Array]
-    ring_valid_dev: tuple[cla.Array, cla.Array, cla.Array]
+    # Per axis (length dim)
+    ring_of_mode_dev: tuple[cla.Array, ...]
+    ring_mode_rev_idx_dev: tuple[cla.Array, ...]
+    ring_valid_dev: tuple[cla.Array, ...]
     jm_ring_dev: cla.Array
     jm_is_odd_dev: cla.Array
-    e2t_reinsch_coeff_dev: tuple[cla.Array, cla.Array, cla.Array]
-    e2t_reinsch_sgn_dev: tuple[cla.Array, cla.Array, cla.Array]
-    e2t_cos_out_scale_dev: tuple[cla.Array, cla.Array, cla.Array]
-    e2t_sin_out_scale_dev: tuple[cla.Array, cla.Array, cla.Array]
-    cos_phi_dev: tuple[cla.Array, cla.Array, cla.Array]
-    sin_phi_dev: tuple[cla.Array, cla.Array, cla.Array]
-    c2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
-    s2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
-    sgn2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
-    coef2_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
-    f_dd_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
-    dec_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
-    u_re_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
-    u_im_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
-    v_re_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
-    v_im_pow_dev: tuple[cla.Array, cla.Array, cla.Array]
-    # Per cone (0..5) tiny offset-sign LUTs (98/42/18 entries)
+    e2t_reinsch_coeff_dev: tuple[cla.Array, ...]
+    e2t_reinsch_sgn_dev: tuple[cla.Array, ...]
+    e2t_cos_out_scale_dev: tuple[cla.Array, ...]
+    e2t_sin_out_scale_dev: tuple[cla.Array, ...]
+    cos_phi_dev: tuple[cla.Array, ...]
+    sin_phi_dev: tuple[cla.Array, ...]
+    c2_mode_dev: tuple[cla.Array, ...]
+    s2_mode_dev: tuple[cla.Array, ...]
+    sgn2_mode_dev: tuple[cla.Array, ...]
+    coef2_mode_dev: tuple[cla.Array, ...]
+    f_dd_pow_dev: tuple[cla.Array, ...]
+    dec_pow_dev: tuple[cla.Array, ...]
+    u_re_pow_dev: tuple[cla.Array, ...]
+    u_im_pow_dev: tuple[cla.Array, ...]
+    v_re_pow_dev: tuple[cla.Array, ...]
+    v_im_pow_dev: tuple[cla.Array, ...]
+    # Per cone (2*dim cones) tiny offset-sign LUTs
     cid_du_abs_dev: tuple[cla.Array, ...]
     cid_du_sgn_dev: tuple[cla.Array, ...]
     cid_dv_abs_dev: tuple[cla.Array, ...]
@@ -169,15 +171,13 @@ class SVDConePairDeviceOps:
 
 @dataclass
 class SVDLevelDeviceOps:
-    """Device-resident 6-cone SVD operators for one tree level."""
+    """Device-resident :math:`2d`-cone SVD operators for one tree level."""
 
     ops: SVDOperators
     work_dtype: np.dtype[Any]
     extent_scale: float
-    cone_pair_dev: tuple[
-        SVDConePairDeviceOps, SVDConePairDeviceOps, SVDConePairDeviceOps
-    ]
-    # Per cone (0..5) quadrant mapping LUTs
+    cone_pair_dev: tuple[SVDConePairDeviceOps, ...]
+    # Per cone (2*dim cones) quadrant mapping LUTs
     cid_qid_dev: tuple[cla.Array, ...]
     cid_fx_dev: tuple[cla.Array, ...]
     cid_fy_dev: tuple[cla.Array, ...]
@@ -261,14 +261,30 @@ class List4DevicePlan:
 def _encode_sep_offset_luts(
     queue: cl.CommandQueue, offs: np.ndarray, dt: np.dtype[Any]
 ) -> tuple[cla.Array, cla.Array, cla.Array, cla.Array, cla.Array]:
-    """Encode ``(du, dv, dd)`` integer offsets into separable step-power LUTs."""
-    du = offs[:, 0]
-    dv = offs[:, 1]
-    dd = offs[:, 2]
-    du_abs = np.abs(du).astype(np.int32)
-    du_sgn = np.where(du < 0, -1.0, 1.0).astype(dt)
-    dv_abs = np.abs(dv).astype(np.int32)
-    dv_sgn = np.where(dv < 0, -1.0, 1.0).astype(dt)
+    """Encode 1D/2D/3D local cone integer offsets into separable step-power LUTs."""
+    d = int(offs.shape[1])
+    n_c = int(offs.shape[0])
+    if d == 3:
+        du = offs[:, 0]
+        dv = offs[:, 1]
+        dd = offs[:, 2]
+        du_abs = np.abs(du).astype(np.int32)
+        du_sgn = np.where(du < 0, -1.0, 1.0).astype(dt)
+        dv_abs = np.abs(dv).astype(np.int32)
+        dv_sgn = np.where(dv < 0, -1.0, 1.0).astype(dt)
+    elif d == 2:
+        du = offs[:, 0]
+        dd = offs[:, 1]
+        du_abs = np.abs(du).astype(np.int32)
+        du_sgn = np.where(du < 0, -1.0, 1.0).astype(dt)
+        dv_abs = np.zeros(n_c, dtype=np.int32)
+        dv_sgn = np.ones(n_c, dtype=dt)
+    else:
+        dd = offs[:, 0]
+        du_abs = np.zeros(n_c, dtype=np.int32)
+        du_sgn = np.ones(n_c, dtype=dt)
+        dv_abs = np.zeros(n_c, dtype=np.int32)
+        dv_sgn = np.ones(n_c, dtype=dt)
     dd3 = (dd == 3).astype(np.int32)
     return (
         cla.to_device(queue, np.ascontiguousarray(du_abs)),
@@ -288,19 +304,20 @@ def upload_monomial_level_ops(
     tol: float,
     work_dtype: np.dtype[Any],
     cache: dict[tuple[Any, ...], MonomialLevelDeviceOps],
+    *,
+    dim: int = 3,
 ) -> MonomialLevelDeviceOps:
     """Build (or fetch from *cache*) device-resident ``monomial_exp`` tables."""
+    d = int(dim)
     dt = np.dtype(work_dtype)
-    # Homogeneous Laplace/Biharmonic reuse identical operators across levels up to
-    # global_scale!
     b_key = float(f"{float(box_extent):.12g}")
-    key = (int(order), kind, b_key, float(kappa), float(tol), dt.str)
+    key = (d, int(order), kind, b_key, float(kappa), float(tol), dt.str)
     hit = cache.get(key)
     if hit is not None:
         return hit
 
     ops = build_monomial_exp_operators(
-        order, kind=kind, tol=tol, box_extent=box_extent, kappa=kappa
+        order, kind=kind, tol=tol, box_extent=box_extent, kappa=kappa, dim=d
     )
     rule = ops.rule
     p = ops.basis.order
@@ -311,14 +328,11 @@ def upload_monomial_level_ops(
             f"monomial_exp radial binary powers support order <= 31, got {p}"
         )
 
-    # 5-row binary power table [lam^1, lam^2, lam^4, lam^8, lam^16] (clamped to 1
-    # for unused high bits so FP32 never overflows) + LSB-first masks over planar
-    # channels (2*n_m,) and radial validity mask r_valid_mask[r, c]
     lam_f64 = np.asarray(ops.lam_rho, dtype=np.float64)
     lam_pows = np.ones((5, rule.n_lam), dtype=np.float64)
     for kb in range(5):
         pwr = 1 << kb
-        if pwr <= p or kb <= 1:
+        if (d == 3 and (pwr <= p or kb <= 1)) or (d < 3 and kb <= 1):
             lam_pows[kb, :] = lam_f64**pwr
     m_arr = np.arange(n_m, dtype=np.int32)
     ch_m_arr = np.concatenate([m_arr, m_arr])
@@ -329,13 +343,18 @@ def upload_monomial_level_ops(
         ch_bits_lsb[kb, :] = (ch_m_arr >> kb) & 1
         m_bits_lsb[kb, :] = (m_arr >> kb) & 1
     r_arr = np.arange(n_rad, dtype=np.int32)[:, None]
-    r_valid_m = np.where((m_arr[None, :] + 2 * r_arr) <= p, 1.0, 0.0).astype(dt)
-
-    # Reversed even (m >= 2) and odd (m >= 1) harmonic orders for Goertzel-Clenshaw
-    even_m_rev = np.asarray(list(range((p // 2) * 2, 0, -2)), dtype=np.int32)
-    odd_m_rev = np.asarray(
-        list(range(((p - 1) // 2) * 2 + 1, 0, -2)), dtype=np.int32
-    )
+    if d == 3:
+        r_valid_m = np.where((m_arr[None, :] + 2 * r_arr) <= p, 1.0, 0.0).astype(dt)
+        even_m_rev = np.asarray(list(range((p // 2) * 2, 0, -2)), dtype=np.int32)
+        odd_m_rev = np.asarray(
+            list(range(((p - 1) // 2) * 2 + 1, 0, -2)), dtype=np.int32
+        )
+    else:
+        r_valid_m = np.where(
+            (m_arr[None, :] < 2) & ((m_arr[None, :] + 2 * r_arr) <= p), 1.0, 0.0
+        ).astype(dt)
+        even_m_rev = np.asarray([2], dtype=np.int32)
+        odd_m_rev = np.asarray([1], dtype=np.int32)
     zero_m = np.asarray([0], dtype=np.int32)
     zero_mode = np.asarray([0], dtype=np.int32)
 
@@ -363,7 +382,7 @@ def upload_monomial_level_ops(
     jm_ring_np = np.repeat(np.arange(rule.n_lam, dtype=np.int32), n_m)
     jm_is_odd_np = np.tile((m_arr & 1).astype(np.int32), rule.n_lam)
 
-    for ax in range(3):
+    for ax in range(d):
         ring_of_devs.append(
             cla.to_device(queue, np.ascontiguousarray(rule.ring_of_mode_by_axis[ax]))
         )
@@ -395,36 +414,47 @@ def upload_monomial_level_ops(
             cla.to_device(queue, np.ascontiguousarray(coef2_ax, dtype=dt))
         )
 
-        # Reinsch-stabilized Goertzel-Clenshaw parameters for single-launch E2T
         r_coeff = np.empty((rule.n_lam, n_m), dtype=np.float64)
         r_sgn = np.empty((rule.n_lam, n_m), dtype=np.float64)
         c_sc = np.empty((rule.n_lam, n_m), dtype=np.float64)
         s_sc = np.empty((rule.n_lam, n_m), dtype=np.float64)
-        n_rmax_ax = int(np.max(h_arr))
-        rev_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=np.int32)
-        val_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=dt)
-        for k_ring in range(rule.n_lam):
-            s0 = int(starts[k_ring])
-            s1 = int(starts[k_ring + 1])
-            hk = s1 - s0
-            pad = n_rmax_ax - hk
-            rev_dense[k_ring, :pad] = s0
-            rev_dense[k_ring, pad:] = np.arange(s1 - 1, s0 - 1, -1, dtype=np.int32)
-            val_dense[k_ring, pad:] = dt.type(1.0)
-            h_k = float(h_arr[k_ring])
-            dphi = math.pi / h_k
-            phi0 = 0.5 * dphi
-            alpha = m_f * phi0
-            beta = m_f * dphi
-            cb = np.cos(beta)
-            ca = np.cos(alpha)
-            sa = np.sin(alpha)
-            pos = cb >= 0.0
-            r_sgn[k_ring] = np.where(pos, 1.0, -1.0)
-            r_coeff[k_ring] = np.where(pos, -4.0 * sa * sa, 4.0 * ca * ca)
-            w_sc = float(rule.rad_weights[k_ring]) / h_k
-            c_sc[k_ring] = w_sc * ca
-            s_sc[k_ring] = w_sc * sa
+        if d < 3:
+            rev_dense = np.arange(rule.n_lam, dtype=np.int32)[:, None]
+            val_dense = np.ones((rule.n_lam, 1), dtype=dt)
+            r_coeff.fill(0.0)
+            r_sgn.fill(1.0)
+            c_sc[:, 0] = rule.rad_weights
+            c_sc[:, 1] = rule.rad_weights
+            c_sc[:, 2] = 0.0
+            s_sc.fill(0.0)
+        else:
+            n_rmax_ax = int(np.max(h_arr))
+            rev_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=np.int32)
+            val_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=dt)
+            for k_ring in range(rule.n_lam):
+                s0 = int(starts[k_ring])
+                s1 = int(starts[k_ring + 1])
+                hk = s1 - s0
+                pad = n_rmax_ax - hk
+                rev_dense[k_ring, :pad] = s0
+                rev_dense[k_ring, pad:] = np.arange(
+                    s1 - 1, s0 - 1, -1, dtype=np.int32
+                )
+                val_dense[k_ring, pad:] = dt.type(1.0)
+                h_k = float(h_arr[k_ring])
+                dphi = math.pi / h_k
+                phi0 = 0.5 * dphi
+                alpha = m_f * phi0
+                beta = m_f * dphi
+                cb = np.cos(beta)
+                ca = np.cos(alpha)
+                sa = np.sin(alpha)
+                pos = cb >= 0.0
+                r_sgn[k_ring] = np.where(pos, 1.0, -1.0)
+                r_coeff[k_ring] = np.where(pos, -4.0 * sa * sa, 4.0 * ca * ca)
+                w_sc = float(rule.rad_weights[k_ring]) / h_k
+                c_sc[k_ring] = w_sc * ca
+                s_sc[k_ring] = w_sc * sa
 
         ring_rev_idx_devs.append(
             cla.to_device(queue, np.ascontiguousarray(rev_dense))
@@ -474,9 +504,9 @@ def upload_monomial_level_ops(
             )
         )
 
-    cone_offs, _, _ = canonical_list2_cone_tables()
+    cone_offs, _, _ = canonical_list2_cone_tables(d)
     du_abs_l, du_sgn_l, dv_abs_l, dv_sgn_l, dd3_l = [], [], [], [], []
-    for c_id in range(6):
+    for c_id in range(2 * d):
         ua, us, va, vs, d3 = _encode_sep_offset_luts(queue, cone_offs[c_id], dt)
         du_abs_l.append(ua)
         du_sgn_l.append(us)
@@ -510,39 +540,27 @@ def upload_monomial_level_ops(
         odd_m_rev_dev=cla.to_device(queue, np.ascontiguousarray(odd_m_rev)),
         zero_m_dev=cla.to_device(queue, zero_m),
         zero_mode_dev=cla.to_device(queue, zero_mode),
-        ring_of_mode_dev=(ring_of_devs[0], ring_of_devs[1], ring_of_devs[2]),
-        ring_mode_rev_idx_dev=(
-            ring_rev_idx_devs[0],
-            ring_rev_idx_devs[1],
-            ring_rev_idx_devs[2],
-        ),
-        ring_valid_dev=(
-            ring_valid_devs[0],
-            ring_valid_devs[1],
-            ring_valid_devs[2],
-        ),
+        ring_of_mode_dev=tuple(ring_of_devs),
+        ring_mode_rev_idx_dev=tuple(ring_rev_idx_devs),
+        ring_valid_dev=tuple(ring_valid_devs),
         jm_ring_dev=cla.to_device(queue, np.ascontiguousarray(jm_ring_np)),
         jm_is_odd_dev=cla.to_device(queue, np.ascontiguousarray(jm_is_odd_np)),
-        e2t_reinsch_coeff_dev=(e2t_rc_devs[0], e2t_rc_devs[1], e2t_rc_devs[2]),
-        e2t_reinsch_sgn_dev=(e2t_rs_devs[0], e2t_rs_devs[1], e2t_rs_devs[2]),
-        e2t_cos_out_scale_dev=(e2t_cs_devs[0], e2t_cs_devs[1], e2t_cs_devs[2]),
-        e2t_sin_out_scale_dev=(e2t_ss_devs[0], e2t_ss_devs[1], e2t_ss_devs[2]),
-        cos_phi_dev=(cos_phi_devs[0], cos_phi_devs[1], cos_phi_devs[2]),
-        sin_phi_dev=(sin_phi_devs[0], sin_phi_devs[1], sin_phi_devs[2]),
-        c2_mode_dev=(c2_mode_devs[0], c2_mode_devs[1], c2_mode_devs[2]),
-        s2_mode_dev=(s2_mode_devs[0], s2_mode_devs[1], s2_mode_devs[2]),
-        sgn2_mode_dev=(sgn2_mode_devs[0], sgn2_mode_devs[1], sgn2_mode_devs[2]),
-        coef2_mode_dev=(
-            coef2_mode_devs[0],
-            coef2_mode_devs[1],
-            coef2_mode_devs[2],
-        ),
-        f_dd_pow_dev=(f_dd_devs[0], f_dd_devs[1], f_dd_devs[2]),
-        dec_pow_dev=(dec_devs[0], dec_devs[1], dec_devs[2]),
-        u_re_pow_dev=(u_re_devs[0], u_re_devs[1], u_re_devs[2]),
-        u_im_pow_dev=(u_im_devs[0], u_im_devs[1], u_im_devs[2]),
-        v_re_pow_dev=(v_re_devs[0], v_re_devs[1], v_re_devs[2]),
-        v_im_pow_dev=(v_im_devs[0], v_im_devs[1], v_im_devs[2]),
+        e2t_reinsch_coeff_dev=tuple(e2t_rc_devs),
+        e2t_reinsch_sgn_dev=tuple(e2t_rs_devs),
+        e2t_cos_out_scale_dev=tuple(e2t_cs_devs),
+        e2t_sin_out_scale_dev=tuple(e2t_ss_devs),
+        cos_phi_dev=tuple(cos_phi_devs),
+        sin_phi_dev=tuple(sin_phi_devs),
+        c2_mode_dev=tuple(c2_mode_devs),
+        s2_mode_dev=tuple(s2_mode_devs),
+        sgn2_mode_dev=tuple(sgn2_mode_devs),
+        coef2_mode_dev=tuple(coef2_mode_devs),
+        f_dd_pow_dev=tuple(f_dd_devs),
+        dec_pow_dev=tuple(dec_devs),
+        u_re_pow_dev=tuple(u_re_devs),
+        u_im_pow_dev=tuple(u_im_devs),
+        v_re_pow_dev=tuple(v_re_devs),
+        v_im_pow_dev=tuple(v_im_devs),
         cid_du_abs_dev=tuple(du_abs_l),
         cid_du_sgn_dev=tuple(du_sgn_l),
         cid_dv_abs_dev=tuple(dv_abs_l),
@@ -585,13 +603,16 @@ def _kernel_axis_refl_signs(
     if not parsed.tensor_comps or len(parsed.tensor_comps) != 2:
         return (1.0, 1.0, 1.0)
     ic, jc = parsed.tensor_comps
+    if parsed.dim == 2:
+        g_sgns = [(-1.0 if ((ic == a) != (jc == a)) else 1.0) for a in range(2)]
+        if axis_pair == 0:
+            return (g_sgns[0], 1.0, g_sgns[1])
+        return (g_sgns[1], 1.0, g_sgns[0])
     g_sgns = [(-1.0 if ((ic == a) != (jc == a)) else 1.0) for a in range(3)]
     if axis_pair == 0:
         return (g_sgns[0], g_sgns[1], g_sgns[2])
     if axis_pair == 1:
-        # local (u, v, d) = (z, x, y)
         return (g_sgns[2], g_sgns[0], g_sgns[1])
-    # local (u, v, d) = (y, z, x)
     return (g_sgns[1], g_sgns[2], g_sgns[0])
 
 
@@ -604,11 +625,13 @@ def upload_svd_level_ops(
     work_dtype: np.dtype[Any],
     cache: dict[tuple[Any, ...], SVDLevelDeviceOps],
 ) -> SVDLevelDeviceOps:
-    """Build (or fetch from *cache*) device-resident 6-cone SVD operators."""
+    """Build (or fetch from *cache*) device-resident :math:`2d`-cone SVD ops."""
+    d = parsed.dim
     dt = np.dtype(work_dtype)
     eff_ext = 1.0 if parsed.is_homogeneous else float(f"{float(box_extent):.12g}")
     ext_scale = parsed.extent_scale(box_extent) if parsed.is_homogeneous else 1.0
     key = (
+        d,
         int(order),
         parsed,
         eff_ext,
@@ -625,9 +648,9 @@ def upload_svd_level_ops(
 
     pair_devs: list[SVDConePairDeviceOps] = []
     cached_by_id: dict[int, SVDConePairDeviceOps] = {}
-    for ax in range(3):
+    for ax in range(d):
         cp = ops.cone_pair_ops[ax]
-        if id(cp) in cached_by_id and parsed.is_isotropic:
+        if id(cp) in cached_by_id and (parsed.is_isotropic or d == 1):
             pair_devs.append(cached_by_id[id(cp)])
             continue
         ks_u, ks_v, ks_d = _kernel_axis_refl_signs(parsed, ax)
@@ -638,13 +661,10 @@ def upload_svd_level_ops(
         v_sy = cp.v_sgn_y.astype(dt)
         v_sz = cp.v_sgn_z.astype(dt)
 
-        # V^H transposed for coalesced (n_modes, rank) matvec: v_h_t = V.conj()
         v_pos = cp.v_mat.conj()
         v_neg = v_pos * v_sz[None, :]
-        # U^T (rank, n_modes) for coalesced lift
         u_pos = cp.u_mat.T
         u_neg = u_pos * u_sz[:, None]
-        # C_quad transposed to (32, r_in, r_out)
         c_t = np.transpose(cp.c_quad, (0, 2, 1))
 
         if is_cplx:
@@ -716,14 +736,25 @@ def upload_svd_level_ops(
         cached_by_id[id(cp)] = dev_cp
         pair_devs.append(dev_cp)
 
-    cone_offs, _, _ = canonical_list2_cone_tables()
+    cone_offs, _, _ = canonical_list2_cone_tables(d)
     qid_l, fx_l, fy_l = [], [], []
-    for c_id in range(6):
+    for c_id in range(2 * d):
         offs = cone_offs[c_id]
-        du, dv, dd = offs[:, 0], offs[:, 1], offs[:, 2]
-        qid = ((dd - 2) * 16 + np.abs(du) * 4 + np.abs(dv)).astype(np.int32)
-        fx = (du < 0).astype(np.int32)
-        fy = (dv < 0).astype(np.int32)
+        if d == 3:
+            du, dv, dd = offs[:, 0], offs[:, 1], offs[:, 2]
+            qid = ((dd - 2) * 16 + np.abs(du) * 4 + np.abs(dv)).astype(np.int32)
+            fx = (du < 0).astype(np.int32)
+            fy = (dv < 0).astype(np.int32)
+        elif d == 2:
+            du, dd = offs[:, 0], offs[:, 1]
+            qid = ((dd - 2) * 4 + np.abs(du)).astype(np.int32)
+            fx = (du < 0).astype(np.int32)
+            fy = np.zeros(int(offs.shape[0]), dtype=np.int32)
+        else:
+            dd = offs[:, 0]
+            qid = (dd - 2).astype(np.int32)
+            fx = np.zeros(int(offs.shape[0]), dtype=np.int32)
+            fy = np.zeros(int(offs.shape[0]), dtype=np.int32)
         qid_l.append(cla.to_device(queue, np.ascontiguousarray(qid)))
         fx_l.append(cla.to_device(queue, np.ascontiguousarray(fx)))
         fy_l.append(cla.to_device(queue, np.ascontiguousarray(fy)))
@@ -732,7 +763,7 @@ def upload_svd_level_ops(
         ops=ops,
         work_dtype=dt,
         extent_scale=float(ext_scale),
-        cone_pair_dev=(pair_devs[0], pair_devs[1], pair_devs[2]),
+        cone_pair_dev=tuple(pair_devs),
         cid_qid_dev=tuple(qid_l),
         cid_fx_dev=tuple(fx_l),
         cid_fy_dev=tuple(fy_l),
@@ -1097,12 +1128,14 @@ def build_level_m2l_plan(
     need_all_cousins_csr: bool = False,
     all_list2_pairs: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> LevelM2LPlan:
-    """Build per-level 6-cone CSR and optional CGR99 merge-shift plans."""
+    """Build per-level :math:`2d`-cone CSR and optional 3D merge-shift plans."""
+    d = int(geometry.dim)
+    n_cones = 2 * d
     lev_start = int(level_start_box_nrs[level])
     lev_stop = int(level_start_box_nrs[level + 1])
     n_lev = lev_stop - lev_start
     if n_lev <= 0 or totp_level_boxes.size == 0:
-        empty_cones = tuple(DirectConeCSR(0, None, None) for _ in range(6))
+        empty_cones = tuple(DirectConeCSR(0, None, None) for _ in range(n_cones))
         return LevelM2LPlan(
             level=level,
             n_src_lev=n_lev,
@@ -1124,7 +1157,7 @@ def build_level_m2l_plan(
     tgt_ids = all_tgt_ids[lev_mask]
     src_ids = all_src_ids[lev_mask]
     if tgt_ids.size == 0:
-        empty_cones = tuple(DirectConeCSR(0, None, None) for _ in range(6))
+        empty_cones = tuple(DirectConeCSR(0, None, None) for _ in range(n_cones))
         return LevelM2LPlan(
             level=level,
             n_src_lev=n_lev,
@@ -1140,15 +1173,20 @@ def build_level_m2l_plan(
 
     coords = geometry.box_coords
     d_xyz = coords[tgt_ids] - coords[src_ids]
-    keys = ((d_xyz[:, 0] + 3) * 7 + (d_xyz[:, 1] + 3)) * 7 + (d_xyz[:, 2] + 3)
-    _, cone_lut, cid_lut = canonical_list2_cone_tables()
+    if d == 1:
+        keys = d_xyz[:, 0] + 3
+    elif d == 2:
+        keys = (d_xyz[:, 0] + 3) * 7 + (d_xyz[:, 1] + 3)
+    else:
+        keys = ((d_xyz[:, 0] + 3) * 7 + (d_xyz[:, 1] + 3)) * 7 + (d_xyz[:, 2] + 3)
+    _, cone_lut, cid_lut = canonical_list2_cone_tables(d)
     pair_cones = cone_lut[keys]
     pair_cids = cid_lut[keys]
     t_loc = (tgt_ids - lev_start).astype(np.int32)
     s_loc = (src_ids - lev_start).astype(np.int32)
 
     direct_cones_list: list[DirectConeCSR] = []
-    for c_id in range(6):
+    for c_id in range(n_cones):
         mask = pair_cones == c_id
         n_p = int(np.count_nonzero(mask))
         if n_p == 0:
@@ -1193,7 +1231,8 @@ def build_level_m2l_plan(
     merge_z: tuple[MergeShiftZPlan | None, MergeShiftZPlan | None] = (None, None)
     merge_y: tuple[MergeShiftYPlan | None, MergeShiftYPlan | None] = (None, None)
     if (
-        use_merge_shift
+        d == 3
+        and use_merge_shift
         and monomial_ops is not None
         and monomial_ops.ops.n_gamma == 2
         and n_lev >= 64
@@ -1245,8 +1284,427 @@ def build_level_m2l_plan(
     )
 
 
+# ---------------------------------------------------------------------------
+# Lightweight 1D Dyadic Tree & 2-Cone Native Plan (Uniform & 2:1 Adaptive)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DyadicTreeGeometry1D:
+    """Lightweight 1D dyadic tree geometry matching ``NativeTreeGeometry``."""
+
+    dim: int
+    box_centers: np.ndarray
+    box_levels: np.ndarray
+    level_start_box_nrs: np.ndarray
+    root_origin: np.ndarray
+    root_extent: float
+    box_coords: np.ndarray
+    leaf_box_ids: np.ndarray
+    parent_box_ids: np.ndarray
+
+    @property
+    def n_boxes(self) -> int:
+        """Total number of boxes in the 1D dyadic tree."""
+        return int(self.box_levels.size)
+
+    def ensure_hierarchy(self) -> None:
+        """No-op hook matching ``NativeTreeGeometry``."""
+
+
+class DyadicTraversalPlan1D:
+    """Lightweight 1D List-1/2/3/4 interaction-pair container."""
+
+    def __init__(
+        self,
+        list1_pairs: tuple[np.ndarray, np.ndarray],
+        list2_pairs: tuple[np.ndarray, np.ndarray],
+        list3_pairs: tuple[np.ndarray, np.ndarray],
+        list4_pairs: tuple[np.ndarray, np.ndarray],
+    ) -> None:
+        """Store precomputed 1D List-1/2/3/4 ``(tgt_ids, src_ids)`` arrays."""
+        self.requested_mode = "dual_tree"
+        self.resolved_mode = "dual_tree"
+        self._l1 = list1_pairs
+        self._l2 = list2_pairs
+        self._l3 = list3_pairs
+        self._l4 = list4_pairs
+
+    def query_list1_pairs(
+        self, queue: Any = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-1 pairs."""
+        _ = queue
+        return self._l1
+
+    def query_list2_pairs(
+        self, queue: Any = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-2 pairs."""
+        _ = queue
+        return self._l2
+
+    def query_list3_pairs(
+        self, queue: Any = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-3 pairs."""
+        _ = queue
+        return self._l3
+
+    def query_list4_pairs(
+        self, queue: Any = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-4 pairs."""
+        _ = queue
+        return self._l4
+
+
+@dataclass
+class DyadicTree1D:
+    """Device-backed 1D dyadic box tree matching ``boxtree`` particle-tree fields."""
+
+    dimensions: int
+    sources_are_targets: bool
+    root_extent: float
+    nboxes: int
+    nlevels: int
+    nsources: int
+    ntargets: int
+    level_start_box_nrs: cla.Array
+    box_centers: cla.Array
+    box_levels: cla.Array
+    box_source_starts: cla.Array
+    box_source_counts_nonchild: cla.Array
+    box_target_starts: cla.Array
+    box_target_counts_nonchild: cla.Array
+    sources: tuple[cla.Array, ...]
+    targets: tuple[cla.Array, ...]
+    user_source_ids: cla.Array
+    sorted_target_ids: cla.Array
+
+
+@dataclass
+class DyadicTraversalAdapter1D:
+    """Lightweight 1D traversal adapter for Taylor M2L far-field evaluation."""
+
+    tree: DyadicTree1D
+    queue: cl.CommandQueue
+    nlevels: int
+    level_start_source_box_nrs: cla.Array
+    source_boxes: cla.Array
+    level_start_source_parent_box_nrs: cla.Array
+    source_parent_boxes: cla.Array
+    level_start_target_or_target_parent_box_nrs: cla.Array
+    target_or_target_parent_boxes: cla.Array
+    level_start_target_box_nrs: cla.Array
+    target_boxes: cla.Array
+    _structural_host: dict[str, np.ndarray]
+
+
+def build_1d_dyadic_plan(
+    queue: cl.CommandQueue,
+    *,
+    quad_order: int = 8,
+    level: int = 4,
+    a: float = -1.0,
+    b: float = 1.0,
+    refine_predicate: Callable[[float, float, int], bool] | None = None,
+    max_refine_steps: int = 4,
+) -> tuple[Any, np.ndarray, np.ndarray]:
+    """Build a uniform or 2:1-balanced adaptive 1D dyadic FMM plan.
+
+    Parameters
+    ----------
+    queue:
+        OpenCL command queue.
+    quad_order:
+        Number of Gauss--Legendre quadrature nodes per 1D leaf cell.
+    level:
+        Initial uniform dyadic refinement level (``>= 2``).
+    a, b:
+        Interval endpoints with ``b > a``.
+    refine_predicate:
+        Optional callback ``(center, extent, box_level) -> bool`` marking leaf
+        intervals for adaptive refinement (2:1 balance is enforced
+        automatically).
+    max_refine_steps:
+        Maximum adaptive refinement passes when *refine_predicate* is given.
+
+    Returns
+    -------
+    tuple[NativeFMMPlan, np.ndarray, np.ndarray]
+        ``(plan_1d, q_points, q_weights)`` where ``q_points`` and ``q_weights``
+        are 1D FP64 arrays of length ``n_leaves * quad_order``.
+    """
+    from volumential.fmm.native_driver import NativeFMMPlan
+
+    q = int(quad_order)
+    base_lev = int(level)
+    if base_lev < 2:
+        raise ValueError(f"1D dyadic plan requires level >= 2, got {level!r}")
+    root_ext = float(b) - float(a)
+    if root_ext <= 0.0:
+        raise ValueError(f"interval must satisfy b > a, got [{a}, {b}]")
+
+    # Represent active leaves as a set of (lev, coord) tuples.
+    leaves: set[tuple[int, int]] = {(base_lev, c) for c in range(1 << base_lev)}
+    if refine_predicate is not None:
+        for _ in range(int(max_refine_steps)):
+            to_split = []
+            for lv, c in sorted(leaves):
+                ext = root_ext * (0.5**lv)
+                ctr = float(a) + (c + 0.5) * ext
+                if refine_predicate(ctr, ext, lv):
+                    to_split.append((lv, c))
+            if not to_split:
+                break
+            for lv, c in to_split:
+                leaves.remove((lv, c))
+                leaves.add((lv + 1, 2 * c))
+                leaves.add((lv + 1, 2 * c + 1))
+            # Enforce strict 2:1 balance across adjacent 1D intervals
+            changed = True
+            while changed:
+                changed = False
+                leaf_list = sorted(leaves, key=lambda x: x[0])
+                for lv, c in leaf_list:
+                    if (lv, c) not in leaves:
+                        continue
+                    x0 = float(a) + c * root_ext * (0.5**lv)
+                    x1 = float(a) + (c + 1) * root_ext * (0.5**lv)
+                    need_split = False
+                    for lv2, c2 in leaves:
+                        if lv2 <= lv + 1:
+                            continue
+                        ext2 = root_ext * (0.5**lv2)
+                        y0 = float(a) + c2 * ext2
+                        y1 = float(a) + (c2 + 1) * ext2
+                        if (
+                            abs(y0 - x1) < 1e-12 * ext2
+                            or abs(y1 - x0) < 1e-12 * ext2
+                        ):
+                            need_split = True
+                            break
+                    if need_split:
+                        leaves.remove((lv, c))
+                        leaves.add((lv + 1, 2 * c))
+                        leaves.add((lv + 1, 2 * c + 1))
+                        changed = True
+
+    # Collect all ancestor boxes up to root (0, 0)
+    all_boxes_set: set[tuple[int, int]] = set(leaves)
+    for lv, c in list(leaves):
+        cl, cc = lv, c
+        while cl > 0:
+            cl -= 1
+            cc >>= 1
+            all_boxes_set.add((cl, cc))
+
+    max_lev = max(lv for lv, _ in all_boxes_set)
+    nlevels = max_lev + 1
+    boxes_by_lev: list[list[int]] = [[] for _ in range(nlevels)]
+    for lv, c in all_boxes_set:
+        boxes_by_lev[lv].append(c)
+    for lv in range(nlevels):
+        boxes_by_lev[lv].sort()
+
+    box_id_of: dict[tuple[int, int], int] = {}
+    level_starts = np.zeros(nlevels + 1, dtype=np.int32)
+    coords_list: list[int] = []
+    levels_list: list[int] = []
+    centers_list: list[float] = []
+    is_leaf_list: list[bool] = []
+
+    for lv in range(nlevels):
+        ext = root_ext * (0.5**lv)
+        for c in boxes_by_lev[lv]:
+            bid = len(coords_list)
+            box_id_of[(lv, c)] = bid
+            coords_list.append(c)
+            levels_list.append(lv)
+            centers_list.append(float(a) + (c + 0.5) * ext)
+            is_leaf_list.append((lv, c) in leaves)
+        level_starts[lv + 1] = len(coords_list)
+
+    nboxes = len(coords_list)
+    box_coords = np.asarray(coords_list, dtype=np.int32)[:, None]
+    box_levels = np.asarray(levels_list, dtype=np.int32)
+    box_centers = np.asarray(centers_list, dtype=np.float64)[None, :]
+    parent_box_ids = np.full(nboxes, -1, dtype=np.int32)
+    for lv in range(1, nlevels):
+        for c in boxes_by_lev[lv]:
+            parent_box_ids[box_id_of[(lv, c)]] = box_id_of[(lv - 1, c >> 1)]
+
+    leaf_ids = np.asarray(
+        [i for i, flag in enumerate(is_leaf_list) if flag], dtype=np.int32
+    )
+    nonleaf_ids = np.asarray(
+        [i for i, flag in enumerate(is_leaf_list) if not flag], dtype=np.int32
+    )
+    all_ids = np.arange(nboxes, dtype=np.int32)
+
+    # Place q Gauss-Legendre points in each leaf box
+    xi_1d, wi_1d = leggauss(q)
+    xi_u = 0.5 * xi_1d
+    wi_u = 0.5 * wi_1d
+    n_pts = int(leaf_ids.size) * q
+    q_pts = np.empty(n_pts, dtype=np.float64)
+    q_wts = np.empty(n_pts, dtype=np.float64)
+    box_starts = np.zeros(nboxes, dtype=np.int32)
+    box_counts = np.zeros(nboxes, dtype=np.int32)
+
+    cursor = 0
+    for bid in leaf_ids.tolist():
+        ext = root_ext * (0.5 ** int(box_levels[bid]))
+        ctr = float(box_centers[0, bid])
+        q_pts[cursor : cursor + q] = ctr + ext * xi_u
+        q_wts[cursor : cursor + q] = ext * wi_u
+        box_starts[bid] = cursor
+        box_counts[bid] = q
+        cursor += q
+
+    def _level_starts_for(ids_arr: np.ndarray) -> np.ndarray:
+        ls = np.zeros(nlevels + 1, dtype=np.int32)
+        if ids_arr.size > 0:
+            cnts = np.bincount(box_levels[ids_arr], minlength=nlevels)
+            np.cumsum(cnts, out=ls[1:])
+        return ls
+
+    # Build exact 1D List-1, List-2, List-3, List-4 interaction pairs
+    def _touches(b1: int, b2: int) -> bool:
+        h1 = root_ext * (0.5 ** int(box_levels[b1]))
+        h2 = root_ext * (0.5 ** int(box_levels[b2]))
+        c1 = float(box_centers[0, b1])
+        c2 = float(box_centers[0, b2])
+        return abs(c1 - c2) <= 0.5 * (h1 + h2) + 1e-12 * min(h1, h2)
+
+    l1_t, l1_s = [], []
+    for tb in leaf_ids.tolist():
+        for sb in leaf_ids.tolist():
+            if _touches(tb, sb):
+                l1_t.append(tb)
+                l1_s.append(sb)
+
+    l2_t, l2_s = [], []
+    for lv in range(2, nlevels):
+        for ct in boxes_by_lev[lv]:
+            tb = box_id_of[(lv, ct)]
+            pt = ct >> 1
+            for off in (-3, -2, 2, 3):
+                cs = ct + off
+                if abs((cs >> 1) - pt) <= 1 and (lv, cs) in box_id_of:
+                    l2_t.append(tb)
+                    l2_s.append(box_id_of[(lv, cs)])
+
+    l3_t, l3_s = [], []
+    for tb in leaf_ids.tolist():
+        lt = int(box_levels[tb])
+        for sb in range(nboxes):
+            ls_b = int(box_levels[sb])
+            if ls_b <= lt:
+                continue
+            ps = int(parent_box_ids[sb])
+            if not _touches(tb, sb) and _touches(tb, ps):
+                l3_t.append(tb)
+                l3_s.append(sb)
+
+    l4_t, l4_s = [], []
+    for tb in range(1, nboxes):
+        lt = int(box_levels[tb])
+        pt = int(parent_box_ids[tb])
+        for sb in leaf_ids.tolist():
+            ls_b = int(box_levels[sb])
+            if ls_b >= lt:
+                continue
+            if not _touches(tb, sb) and _touches(pt, sb):
+                l4_t.append(tb)
+                l4_s.append(sb)
+
+    def _pair_arrs(
+        ts: list[int], ss: list[int]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return (
+            np.asarray(ts, dtype=np.int32),
+            np.asarray(ss, dtype=np.int32),
+        )
+
+    geom = DyadicTreeGeometry1D(
+        dim=1,
+        box_centers=box_centers,
+        box_levels=box_levels,
+        level_start_box_nrs=level_starts,
+        root_origin=np.array([float(a)], dtype=np.float64),
+        root_extent=root_ext,
+        box_coords=box_coords,
+        leaf_box_ids=leaf_ids,
+        parent_box_ids=parent_box_ids,
+    )
+    tplan = DyadicTraversalPlan1D(
+        _pair_arrs(l1_t, l1_s),
+        _pair_arrs(l2_t, l2_s),
+        _pair_arrs(l3_t, l3_s),
+        _pair_arrs(l4_t, l4_s),
+    )
+
+    pts_dev = cla.to_device(queue, np.ascontiguousarray(q_pts))
+    ident_ids = cla.to_device(queue, np.arange(n_pts, dtype=np.int32))
+    tree = DyadicTree1D(
+        dimensions=1,
+        sources_are_targets=True,
+        root_extent=root_ext,
+        nboxes=nboxes,
+        nlevels=nlevels,
+        nsources=n_pts,
+        ntargets=n_pts,
+        level_start_box_nrs=cla.to_device(queue, level_starts),
+        box_centers=cla.to_device(queue, np.ascontiguousarray(box_centers)),
+        box_levels=cla.to_device(queue, box_levels),
+        box_source_starts=cla.to_device(queue, box_starts),
+        box_source_counts_nonchild=cla.to_device(queue, box_counts),
+        box_target_starts=cla.to_device(queue, box_starts),
+        box_target_counts_nonchild=cla.to_device(queue, box_counts),
+        sources=(pts_dev,),
+        targets=(pts_dev,),
+        user_source_ids=ident_ids,
+        sorted_target_ids=ident_ids,
+    )
+
+    ls_leaf = _level_starts_for(leaf_ids)
+    ls_nonleaf = _level_starts_for(nonleaf_ids)
+    ls_all = _level_starts_for(all_ids)
+    adapter = DyadicTraversalAdapter1D(
+        tree=tree,
+        queue=queue,
+        nlevels=nlevels,
+        level_start_source_box_nrs=cla.to_device(queue, ls_leaf),
+        source_boxes=cla.to_device(queue, leaf_ids),
+        level_start_source_parent_box_nrs=cla.to_device(queue, ls_nonleaf),
+        source_parent_boxes=cla.to_device(queue, nonleaf_ids),
+        level_start_target_or_target_parent_box_nrs=cla.to_device(queue, ls_all),
+        target_or_target_parent_boxes=cla.to_device(queue, all_ids),
+        level_start_target_box_nrs=cla.to_device(queue, ls_leaf),
+        target_boxes=cla.to_device(queue, leaf_ids),
+        _structural_host={
+            "level_start_target_or_target_parent_box_nrs": ls_all,
+            "target_or_target_parent_boxes": all_ids,
+            "target_boxes": leaf_ids,
+        },
+    )
+    plan = NativeFMMPlan(
+        traversal=adapter,  # type: ignore[arg-type]
+        traversal_plan=tplan,  # type: ignore[arg-type]
+        geometry=geom,  # type: ignore[arg-type]
+        out_of_core=False,
+    )
+    return plan, q_pts, q_wts
+
+
 __all__ = [
     "DirectConeCSR",
+    "DyadicTraversalAdapter1D",
+    "DyadicTraversalPlan1D",
+    "DyadicTree1D",
+    "DyadicTreeGeometry1D",
     "LevelHierarchyPlan",
     "LevelM2LPlan",
     "List4DevicePlan",
@@ -1256,6 +1714,7 @@ __all__ = [
     "MonomialLevelDeviceOps",
     "SVDConePairDeviceOps",
     "SVDLevelDeviceOps",
+    "build_1d_dyadic_plan",
     "build_level_m2l_plan",
     "upload_monomial_level_ops",
     "upload_svd_level_ops",

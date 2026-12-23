@@ -71,7 +71,7 @@ from volumential.fmm.taylor_m2l.basis import (
     eval_kernel_taylor_derivatives,
     eval_taylor_basis,
     parse_taylor_kernel,
-    walsh_hadamard_8,
+    walsh_hadamard,
 )
 from volumential.fmm.taylor_m2l.kernels import (
     launch_1d,
@@ -456,11 +456,12 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         """Return ``(is_compatible, reason)`` for a
         :class:`TaylorM2LFarFieldEngine`."""
         tree = wrangler.tree
-        if int(tree.dimensions) != 3:
+        dim = int(tree.dimensions)
+        if dim not in (2, 3):
             return (
                 False,
                 (
-                    f"TaylorM2LPDEConformingEngine requires dim=3, got "
+                    f"TaylorM2LPDEConformingEngine requires dim in (2, 3), got "
                     f"{tree.dimensions}"
                 ),
             )
@@ -490,7 +491,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             wrangler,
             device_tree=tree,
             root_extent=float(tree.root_extent),
-            dim=3,
+            dim=dim,
             counts=np.asarray(counts),
             box_levels=np.asarray(box_levels),
             target_filter=_taylor_filter,
@@ -540,11 +541,12 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                 )
             return np.ascontiguousarray(mat, dtype=np.float64)
 
+        dim = int(tree.dimensions)
         common = self._setup_common(
             device_tree=tree,
             root_extent=float(tree.root_extent),
             nsources=int(tree.nsources),
-            dim=3,
+            dim=dim,
             dtype=dtype,
             inv_scale_factor=1.0,
             raw_counts=to_host(queue, tree.box_target_counts_nonchild),
@@ -569,25 +571,25 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         p_h_by_lev = common["P_H_base_by_lev"]
         v_h_by_lev = common["V_H_base_by_lev"]
 
-        x_u, y_u, z_u = pts_c_unit[0], pts_c_unit[1], pts_c_unit[2]
+        pts_tuple = tuple(pts_c_unit[ax] for ax in range(dim))
 
         if self.is_homogeneous:
             bas_u = w.basis_for_level(0)
-            b_mat_u = eval_taylor_basis(bas_u, x_u, y_u, z_u)
+            b_mat_u = eval_taylor_basis(bas_u, *pts_tuple)
             p2m_unit = np.ascontiguousarray(
                 (b_mat_u.T * w_c_unit[None, :]) @ v_src, dtype=far_dt
             )
             pmat_u = _pack_parity_matrix(queue, p2m_unit)
             for lv in self._active_src_levels:
                 b_l = float(tree.root_extent) * (0.5**lv)
-                self._p2m_by_lev[lv] = (pmat_u, float(b_l**3))
+                self._p2m_by_lev[lv] = (pmat_u, float(b_l**dim))
         else:
             for lv in self._active_src_levels:
                 b_l = float(tree.root_extent) * (0.5**lv)
                 bas_lv = w.basis_for_level(lv)
-                b_mat_lv = eval_taylor_basis(bas_lv, x_u, y_u, z_u)
+                b_mat_lv = eval_taylor_basis(bas_lv, *pts_tuple)
                 p2m_lv = np.ascontiguousarray(
-                    ((b_l**3) * (b_mat_lv.T * w_c_unit[None, :])) @ v_src,
+                    ((b_l**dim) * (b_mat_lv.T * w_c_unit[None, :])) @ v_src,
                     dtype=far_dt,
                 )
                 self._p2m_by_lev[lv] = (_pack_parity_matrix(queue, p2m_lv), 1.0)
@@ -602,7 +604,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
 
             bas_lv = w.basis_for_level(lv)
             t_pars = bas_lv.parities.tolist()
-            v_loc = eval_taylor_basis(bas_lv, x_u, y_u, z_u)
+            v_loc = eval_taylor_basis(bas_lv, *pts_tuple)
             p_h = p_h_unit if self.is_homogeneous else p_h_by_lev[lv]
             v_h = v_h_unit if self.is_homogeneous else v_h_by_lev[lv]
             assert p_h is not None and v_h is not None
@@ -956,12 +958,44 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self.source_extra_kwargs: dict[str, Any] = {}
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(self.queue))
 
+        # Build or reuse Wave-9c NativeFMMPlan first so spatial dim is known
+        if isinstance(tree_or_plan, NativeFMMPlan):
+            self.native_plan: NativeFMMPlan = tree_or_plan
+        else:
+            self.native_plan = build_native_fmm_plan(
+                tree_or_plan,
+                traversal_mode=cast(Any, self.config.traversal_mode),
+                queue=self.queue,
+                transform=self.config.transform,
+            )
+        self.traversal: NativeTraversalAdapter = self.native_plan.traversal
+        self.tree: Any = self.traversal.tree
+        self.geometry: NativeTreeGeometry = self.native_plan.geometry
+        self.dim: int = int(self.geometry.dim)
+        if self.dim not in (1, 2, 3):
+            raise ValueError(
+                f"TaylorM2LFarFieldEngine supports dim in (1, 2, 3), got "
+                f"dim={self.dim}"
+            )
+        self.n_orth: int = 1 << self.dim
+        if not getattr(self.tree, "sources_are_targets", False):
+            raise ValueError(
+                "TaylorM2LFarFieldEngine requires tree.sources_are_targets=True"
+            )
+        self.nlevels: int = int(self.traversal.nlevels)
+        self.nboxes: int = int(self.geometry.n_boxes)
+        self._level_start_box_nrs: np.ndarray = np.asarray(
+            to_host(self.queue, self.tree.level_start_box_nrs), dtype=np.int64
+        )
+        self._root_extent: float = float(self.tree.root_extent)
+
         self.parsed_kernel: ParsedTaylorKernel = parse_taylor_kernel(
             kernel=kernel,
             kernel_type=self.config.kernel_type,
             kappa=self.config.kappa,
             helmholtz_k=self.config.helmholtz_k,
             kernel_extra_kwargs=kernel_extra_kwargs,
+            dim=self.dim,
         )
         self.kernel = self.parsed_kernel.kernel
         self.kernel_extra_kwargs = dict(self.parsed_kernel.kernel_extra_kwargs)
@@ -980,58 +1014,29 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self.tree_indep = _TaylorTreeIndepProxy([self.kernel])
 
         # Resolve M2L mode
+        mono_supported_kinds = {
+            1: ("yukawa",),
+            2: ("laplace", "yukawa"),
+            3: ("laplace", "yukawa", "biharmonic"),
+        }[self.dim]
         if self.config.m2l_mode == "auto":
-            if self.parsed_kernel.kind in ("laplace", "yukawa", "biharmonic"):
+            if self.parsed_kernel.kind in mono_supported_kinds:
                 self.m2l_mode: Literal["monomial_exp", "svd"] = "monomial_exp"
             else:
                 self.m2l_mode = "svd"
         else:
             if (
                 self.config.m2l_mode == "monomial_exp"
-                and self.parsed_kernel.kind
-                not in (
-                    "laplace",
-                    "yukawa",
-                    "biharmonic",
-                )
+                and self.parsed_kernel.kind not in mono_supported_kinds
             ):
                 raise ValueError(
-                    "m2l_mode='monomial_exp' supports laplace, yukawa, and "
-                    "biharmonic; use m2l_mode='svd' or 'auto' for "
+                    f"m2l_mode='monomial_exp' in {self.dim}D supports "
+                    f"{mono_supported_kinds}; use m2l_mode='svd' or 'auto' for "
                     f"{self.parsed_kernel.kind!r}"
                 )
             self.m2l_mode = cast(
                 Literal["monomial_exp", "svd"], self.config.m2l_mode
             )
-
-        # Build or reuse Wave-9c NativeFMMPlan
-        if isinstance(tree_or_plan, NativeFMMPlan):
-            self.native_plan: NativeFMMPlan = tree_or_plan
-        else:
-            self.native_plan = build_native_fmm_plan(
-                tree_or_plan,
-                traversal_mode=cast(Any, self.config.traversal_mode),
-                queue=self.queue,
-                transform=self.config.transform,
-            )
-        self.traversal: NativeTraversalAdapter = self.native_plan.traversal
-        self.tree: Any = self.traversal.tree
-        self.geometry: NativeTreeGeometry = self.native_plan.geometry
-        if int(self.geometry.dim) != 3:
-            raise ValueError(
-                f"TaylorM2LFarFieldEngine supports 3D trees only, got "
-                f"dim={self.geometry.dim}"
-            )
-        if not getattr(self.tree, "sources_are_targets", False):
-            raise ValueError(
-                "TaylorM2LFarFieldEngine requires tree.sources_are_targets=True"
-            )
-        self.nlevels: int = int(self.traversal.nlevels)
-        self.nboxes: int = int(self.geometry.n_boxes)
-        self._level_start_box_nrs: np.ndarray = np.asarray(
-            to_host(self.queue, self.tree.level_start_box_nrs), dtype=np.int64
-        )
-        self._root_extent: float = float(self.tree.root_extent)
 
         # Resolve precision tier (fp64 / fp32 / fp16_mixed)
         policy = (
@@ -1039,12 +1044,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if self.config.precision_policy is None
             else self.config.precision_policy
         )
-        # Biharmonic monomial_exp subtracts C_const ~ 150 from r ~ 2 (~2.5 digits
-        # of cancellation), so auto-precision tightens its tol budget by 1e-2.
+        # 3D Biharmonic monomial_exp subtracts C_const ~ 150 from r ~ 2 (~2.5
+        # digits of cancellation), so auto-precision tightens its tol by 1e-2.
         eff_prec_tol = (
             float(self.config.tol) * 1e-2
             if (
                 self.m2l_mode == "monomial_exp"
+                and self.dim == 3
                 and self.parsed_kernel.kind == "biharmonic"
                 and self.config.precision == "auto"
             )
@@ -1061,7 +1067,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._use_fp16_e2e: bool = (
             not self.is_complex
             and self.m2l_mode == "monomial_exp"
-            and self.parsed_kernel.kind != "biharmonic"
+            and not (self.dim == 3 and self.parsed_kernel.kind == "biharmonic")
             and (
                 self.precision_report.resolved in ("fp16", "mixed")
                 or self.config.precision in ("fp16_mixed", "fp16", "mixed")
@@ -1087,6 +1093,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 self.config.tol,
                 kind=self.parsed_kernel.kind,
                 param_b=max_param_b,
+                dim=self.dim,
             )
             if self.config.order is None
             else int(self.config.order)
@@ -1094,8 +1101,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._ref_basis: TaylorBasisSpec = self.basis_for_level(ref_lev)
         self.n_modes: int = self._ref_basis.n_modes
 
-        # Shared static device tables for octant Walsh-Hadamard M2M/L2L
-        wh_h = walsh_hadamard_8().astype(self.work_dtype)
+        # Shared static device tables for B_d orthant Walsh-Hadamard M2M/L2L
+        wh_h = walsh_hadamard(self.dim).astype(self.work_dtype)
         self._wh_signs_dev = cla.to_device(self.queue, np.ascontiguousarray(wh_h))
         par_xor = np.bitwise_xor(
             self._ref_basis.parities[:, None], self._ref_basis.parities[None, :]
@@ -1132,6 +1139,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     self.config.tol,
                     self.work_dtype,
                     self._mono_ops_cache,
+                    dim=self.dim,
                 )
             )
             self._ref_svd_ops: SVDLevelDeviceOps | None = None
@@ -1192,7 +1200,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 pde_cfg, TaylorM2LPDEConformingEngine, backend_label="TaylorM2L"
             )
         else:
-            self._init_list4_upsampling(self.config.list4_upsampling, 3)
+            self._init_list4_upsampling(self.config.list4_upsampling, self.dim)
             self._init_nearfield_caches(list1_extra_kwargs)
 
     def basis_for_level(self, level: int) -> TaylorBasisSpec:
@@ -1204,14 +1212,17 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self.order,
             pde_order=self.parsed_kernel.pde_order,
             sigma_b=self.parsed_kernel.sigma_at_extent(b_l),
+            dim=self.dim,
         )
 
     def memory_metrics(self) -> dict[str, Any]:
         """Return exact table-bytes-per-box and FLOP-to-byte telemetry."""
+        avg_c = {1: 3.0, 2: 27.0, 3: 189.0}[self.dim]
         return compute_m2l_memory_metrics(
             m2l_mode=self.m2l_mode,
             order=self.order,
             n_modes=self.n_modes,
+            avg_cousins=avg_c,
             dtype_bytes=int(self.work_dtype.itemsize),
             monomial_ops=(
                 self._ref_mono_ops.ops if self._ref_mono_ops is not None else None
@@ -1354,9 +1365,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self, lev: int, lev_boxes_host: np.ndarray
     ) -> tuple[cla.Array, cla.Array, cla.Array, cla.Array]:
         """Build cached ``(box_gidx, dst_local_ids, p2m_mat, l2p_mat)`` for *lev*."""
+        d = self.dim
+        q = self.quad_order
+        n_q = q**d
         if lev not in self._leaf_gidx_cache:
-            q = self.quad_order
-            n_q = q**3
             box_starts = np.asarray(
                 to_host(self.queue, self.tree.box_source_starts), dtype=np.int64
             )
@@ -1369,7 +1381,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             b_l = self._root_extent * (0.5**lev)
             xi_1d, _ = leggauss(q)
             xi_u = 0.5 * xi_1d
-            strides = np.array([q * q, q, 1], dtype=np.int64)
+            strides = np.array(
+                [q ** (d - 1 - ax) for ax in range(d)], dtype=np.int64
+            )
 
             n_lv = int(lev_boxes_host.size)
             gidx = np.empty((n_lv, n_q), dtype=np.int32)
@@ -1381,7 +1395,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 c_pos = sum(
                     np.argmin(np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1)
                     * strides[ax]
-                    for ax in range(3)
+                    for ax in range(d)
                 )
                 inv_p = np.empty(n_q, dtype=np.int32)
                 inv_p[c_pos] = np.arange(s0, s0 + n_q, dtype=np.int32)
@@ -1398,22 +1412,19 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
 
         if lev not in self._p2m_mat_cache:
-            q = self.quad_order
             xi_1d, _ = leggauss(q)
             xi_u = 0.5 * xi_1d
             grid = np.stack(
-                [g.ravel() for g in np.meshgrid(xi_u, xi_u, xi_u, indexing="ij")],
+                [g.ravel() for g in np.meshgrid(*([xi_u] * d), indexing="ij")],
                 axis=0,
             )
             bas_lv = self.basis_for_level(lev)
             b_mat = eval_taylor_basis(
-                bas_lv, grid[0], grid[1], grid[2]
+                bas_lv, *(grid[ax] for ax in range(d))
             )  # (n_q, n_modes)
-            # p2m_mat is (n_q, n_modes) so m is innermost!
             self._p2m_mat_cache[lev] = cla.to_device(
                 self.queue, np.ascontiguousarray(b_mat, dtype=self.work_dtype)
             )
-            # l2p_mat is (n_modes, n_q) so q is innermost!
             self._l2p_mat_cache[lev] = cla.to_device(
                 self.queue, np.ascontiguousarray(b_mat.T, dtype=self.work_dtype)
             )
@@ -1422,7 +1433,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         return gidx_dev, dst_dev, self._p2m_mat_cache[lev], self._l2p_mat_cache[lev]
 
     def _get_hierarchy_plan(self, parent_level: int) -> LevelHierarchyPlan | None:
-        """Build or retrieve cached 8x octant-butterfly M2M/L2L plan."""
+        """Build or retrieve cached :math:`2^d` orthant-butterfly M2M/L2L plan."""
         if parent_level in self._hier_plans:
             return self._hier_plans[parent_level]
 
@@ -1438,22 +1449,22 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
         self.geometry.ensure_hierarchy()
         assert self.geometry.parent_box_ids is not None
+        d = self.dim
+        n_orth = self.n_orth
         child_boxes = np.arange(c_start, c_stop, dtype=np.int32)
         child_parents = self.geometry.parent_box_ids[child_boxes]
         child_coords = self.geometry.box_coords[child_boxes]
-        child_octs = (
-            (1 - (child_coords[:, 0] & 1))
-            | ((1 - (child_coords[:, 1] & 1)) << 1)
-            | ((1 - (child_coords[:, 2] & 1)) << 2)
-        ).astype(np.int32)
+        child_octs = np.zeros(int(child_boxes.size), dtype=np.int32)
+        for ax in range(d):
+            child_octs |= (1 - (child_coords[:, ax] & 1)) << ax
 
         uniq_parents, inv_p = np.unique(child_parents, return_inverse=True)
         n_par = int(uniq_parents.size)
         if n_par == 0:
             return None
 
-        c_ids = np.zeros((n_par, 8), dtype=np.int32)
-        c_val = np.zeros((n_par, 8), dtype=self.work_dtype)
+        c_ids = np.zeros((n_par, n_orth), dtype=np.int32)
+        c_val = np.zeros((n_par, n_orth), dtype=self.work_dtype)
         c_local = (child_boxes - c_start).astype(np.int32)
         c_ids[inv_p, child_octs] = c_local
         c_val[inv_p, child_octs] = self.work_dtype.type(1.0)
@@ -1464,18 +1475,23 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self.order,
             pde_order=self.parsed_kernel.pde_order,
             sigma_child=self.parsed_kernel.sigma_at_extent(b_child),
+            dim=d,
         )
         t_m2m_dev = cla.to_device(
             self.queue, np.ascontiguousarray(t_m2m_h.T, dtype=self.work_dtype)
         )
         pars = self._ref_basis.parities
-        par_groups = [np.flatnonzero(pars == kp).astype(np.int32) for kp in range(8)]
+        par_groups = [
+            np.flatnonzero(pars == kp).astype(np.int32) for kp in range(n_orth)
+        ]
         k_par_max = max(int(g.size) for g in par_groups)
-        t_l2l_val_h = np.zeros((8, k_par_max, self.n_modes), dtype=self.work_dtype)
-        t_l2l_row_h = np.zeros((8, k_par_max, self.n_modes), dtype=np.int32)
+        t_l2l_val_h = np.zeros(
+            (n_orth, k_par_max, self.n_modes), dtype=self.work_dtype
+        )
+        t_l2l_row_h = np.zeros((n_orth, k_par_max, self.n_modes), dtype=np.int32)
         for mu in range(self.n_modes):
             p_mu = int(pars[mu])
-            for k in range(8):
+            for k in range(n_orth):
                 rows = par_groups[k ^ p_mu]
                 nr = int(rows.size)
                 if nr > 0:
@@ -1513,7 +1529,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         return hplan
 
     def _get_m2l_level_plan(self, level: int) -> LevelM2LPlan:
-        """Build or retrieve cached 6-cone M2L plan for *level*."""
+        """Build or retrieve cached :math:`2d`-cone M2L plan for *level*."""
         plan_lv = self._m2l_plans.get(level)
         if plan_lv is not None:
             return plan_lv
@@ -1530,6 +1546,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 self.config.tol,
                 self.work_dtype,
                 self._mono_ops_cache,
+                dim=self.dim,
             )
         else:
             svd_ops = upload_svd_level_ops(
@@ -1551,6 +1568,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self._all_list2_pairs = (
                 self.native_plan.traversal_plan.query_list2_pairs(queue=None)
             )
+        need_mono_const = (
+            mono_ops is not None and abs(mono_ops.ops.monopole_const) > 0.0
+        )
         plan_lv = build_level_m2l_plan(
             self.queue,
             level,
@@ -1562,10 +1582,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             svd_ops=svd_ops,
             work_dtype=self.work_dtype,
             use_merge_shift=bool(self.config.use_merge_shift),
-            need_all_cousins_csr=(
-                self.m2l_mode == "monomial_exp"
-                and self.parsed_kernel.kind == "biharmonic"
-            ),
+            need_all_cousins_csr=need_mono_const,
             all_list2_pairs=self._all_list2_pairs,
         )
         self._m2l_plans[level] = plan_lv
@@ -1712,7 +1729,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
         wh_buf = cla.empty(
             self.queue,
-            (hplan.n_parents, 8, self.n_modes),
+            (hplan.n_parents, self.n_orth, self.n_modes),
             dtype=dt,
             allocator=self._mem_pool,
         )
@@ -1896,7 +1913,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
         n_jm = n_lam * n_m
 
-        for ax in range(3):
+        for ax in range(self.dim):
             cone_pos = 2 * ax
             cone_neg = 2 * ax + 1
             has_pos = plan_lv.direct_cones[cone_pos].n_pairs > 0
@@ -2503,11 +2520,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     wait_for=[evt],
                 )
 
-        # Biharmonic analytic C_const * M_0 monopole correction across all List-2
-        # cousins
-        if is_bih and plan_lv.all_cousins_sbox_rows is not None:
+        # Analytic monopole C_const * M_0 correction across all List-2 cousins
+        # (used by 3D Biharmonic and 2D Laplace logarithmic constant)
+        if (
+            abs(ops.monopole_const) > 0.0
+            and plan_lv.all_cousins_sbox_rows is not None
+        ):
             const_sc = dt.type(
-                ops.global_scale * ops.rule.bih_const_c * (ops.monopole_b_norm**2)
+                ops.global_scale * ops.monopole_const * (ops.monopole_b_norm**2)
             )
             evt = launch_1d(
                 taylor_biharmonic_monopole_csr_schedule,
@@ -2565,7 +2585,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         lo_re = loc_lev.re if is_cplx else loc_lev
         lo_im = loc_lev.im if is_cplx else None
 
-        for ax in range(3):
+        for ax in range(self.dim):
             cone_pos = 2 * ax
             cone_neg = 2 * ax + 1
             has_pos = plan_lv.direct_cones[cone_pos].n_pairs > 0
@@ -2888,6 +2908,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Build exact M2P matrix ``(N_pts, n_modes)`` from *basis* multipoles to
         *w_pts*.
         """
+        d = basis.dim
         f_arr = eval_kernel_taylor_derivatives(
             self.parsed_kernel, w_pts, basis.order, box_extent=box_extent
         )
@@ -2896,18 +2917,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         facts = np.array(
             [math.factorial(k) for k in range(basis.order + 1)], dtype=np.float64
         )
-        mult = (
-            ((-1.0) ** degs)
-            * (basis.rho**degs)
-            * facts[ci[:, 0]]
-            * facts[ci[:, 1]]
-            * facts[ci[:, 2]]
-            * basis.b_norms
-        )
-        # f_arr[a, b, g, :] has shape (n_modes, N_pts) -> transpose to (N_pts,
-        # n_modes)
+        fact_prod = facts[ci[:, 0]]
+        for ax in range(1, d):
+            fact_prod = fact_prod * facts[ci[:, ax]]
+        mult = ((-1.0) ** degs) * (basis.rho**degs) * fact_prod * basis.b_norms
+        idx_axes = tuple(ci[:, ax] for ax in range(d))
         return np.ascontiguousarray(
-            f_arr[ci[:, 0], ci[:, 1], ci[:, 2], :].T * mult[None, :]
+            f_arr[(*idx_axes, slice(None))].T * mult[None, :]
         )
 
     def _eval_taylor_p2l_kernel_mat(
@@ -2916,6 +2932,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Build exact P2L matrix ``(n_modes, N_pts)`` from *w_pts* sources to
         *basis* local.
         """
+        d = basis.dim
         f_arr = eval_kernel_taylor_derivatives(
             self.parsed_kernel, -w_pts, basis.order, box_extent=box_extent
         )
@@ -2924,23 +2941,22 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         facts = np.array(
             [math.factorial(k) for k in range(basis.order + 1)], dtype=np.float64
         )
-        mult = (
-            (basis.rho**degs)
-            * facts[ci[:, 0]]
-            * facts[ci[:, 1]]
-            * facts[ci[:, 2]]
-            * basis.b_norms
-        )
+        fact_prod = facts[ci[:, 0]]
+        for ax in range(1, d):
+            fact_prod = fact_prod * facts[ci[:, ax]]
+        mult = (basis.rho**degs) * fact_prod * basis.b_norms
+        idx_axes = tuple(ci[:, ax] for ax in range(d))
         return np.ascontiguousarray(
-            f_arr[ci[:, 0], ci[:, 1], ci[:, 2], :] * mult[:, None]
+            f_arr[(*idx_axes, slice(None))] * mult[:, None]
         )
 
     def _build_canonical_box_gidx(
         self, box_ids_host: np.ndarray, *, is_source: bool
     ) -> np.ndarray:
-        """Build canonical ``(n_boxes, q^3)`` GL gather/scatter index table."""
+        """Build canonical ``(n_boxes, q^d)`` GL gather/scatter index table."""
+        d = self.dim
         q = self.quad_order
-        n_q = q**3
+        n_q = q**d
         box_starts_h = np.asarray(
             to_host(
                 self.queue,
@@ -2963,7 +2979,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         levels_h = self.geometry.box_levels
         xi_1d, _ = leggauss(q)
         xi_u = 0.5 * xi_1d
-        strides = np.array([q * q, q, 1], dtype=np.int64)
+        strides = np.array([q ** (d - 1 - ax) for ax in range(d)], dtype=np.int64)
 
         n_b = int(box_ids_host.size)
         gidx = np.empty((n_b, n_q), dtype=np.int32)
@@ -2976,7 +2992,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             c_pos = sum(
                 np.argmin(np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1)
                 * strides[ax]
-                for ax in range(3)
+                for ax in range(d)
             )
             inv_p = np.empty(n_q, dtype=np.int32)
             inv_p[c_pos] = np.arange(s0, s0 + n_q, dtype=np.int32)
@@ -2992,6 +3008,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         if int(info_lv.count) == 0 or tboxes_lv.size == 0:
             return None
 
+        d = self.dim
         starts_h = np.asarray(to_host(self.queue, info_lv.starts), dtype=np.int64)
         lists_h = np.asarray(to_host(self.queue, info_lv.lists), dtype=np.int32)
         coords = self.geometry.box_coords
@@ -3004,11 +3021,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         xi_1d, _ = leggauss(q)
         xi_u = 0.5 * xi_1d
         grid_t = np.stack(
-            [g.ravel() for g in np.meshgrid(xi_u, xi_u, xi_u, indexing="ij")],
+            [g.ravel() for g in np.meshgrid(*([xi_u] * d), indexing="ij")],
             axis=-1,
-        )  # (n_q, 3)
+        )  # (n_q, d)
 
-        case_map: dict[tuple[int, int, int, int], int] = {}
+        case_map: dict[tuple[int, ...], int] = {}
         case_mats_list: list[np.ndarray] = []
         p_starts = np.zeros(int(tboxes_lv.size) + 1, dtype=np.int32)
         p_sbox: list[int] = []
@@ -3022,9 +3039,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             for j in range(s0, s1):
                 sb = int(lists_h[j])
                 ls = int(levels[sb])
-                delta = (
-                    ls - lt
-                )  # List-3: source sb is finer than leaf target tb (ls > lt)
+                delta = ls - lt
                 cs = coords[sb]
                 if delta >= 0:
                     scale_rel = float(1 << delta)
@@ -3033,7 +3048,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             (2 * int(ct[a]) + 1) * (1 << delta)
                             - (2 * int(cs[a]) + 1)
                         )
-                        for a in range(3)
+                        for a in range(d)
                     )
                     center_rel = np.array(off_num, dtype=np.float64) * 0.5
                 else:
@@ -3044,19 +3059,18 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             + 1
                             - (1 << (-delta)) * (2 * int(cs[a]) + 1)
                         )
-                        for a in range(3)
+                        for a in range(d)
                     )
                     center_rel = np.array(off_num, dtype=np.float64) * (
                         0.5 * scale_rel
                     )
-                ckey = (delta, off_num[0], off_num[1], off_num[2])
+                ckey = (delta, *off_num)
                 cid = case_map.get(ckey)
                 if cid is None:
                     cid = len(case_mats_list)
                     case_map[ckey] = cid
                     w_pts = center_rel[None, :] + scale_rel * grid_t
                     m_mat = self._eval_taylor_m2p_kernel_mat(bas_s, w_pts, b_s)
-                    # Transpose to (n_modes, n_q) so q is innermost!
                     case_mats_list.append(m_mat.T)
                 p_sbox.append(sb - src_lev_start)
                 p_case.append(cid)
@@ -3135,7 +3149,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         dt = self.work_dtype
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
         spec_2 = (("T_val", dt), ("T_out", dt))
-        n_q = self.quad_order**3
+        n_q = self.quad_order**self.dim
         any_work = False
         evt = t0
 
@@ -3378,6 +3392,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         coords = self.geometry.box_coords
         levels = self.geometry.box_levels
 
+        d = self.dim
         q = self.quad_order
         up_factor = (
             float(self.list4_upsampling)
@@ -3385,7 +3400,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             else 1.0
         )
         q_up = list4_upsampled_q_order(q, up_factor)
-        ref_nodes_up, u_3d = list4_upsampling_matrix(q, q_up, 3)
+        ref_nodes_up, u_nd = list4_upsampling_matrix(q, q_up, d)
         grid_up = np.ascontiguousarray(0.5 * ref_nodes_up.T, dtype=np.float64)
 
         uniq_sboxes, inv_s = np.unique(lists_h, return_inverse=True)
@@ -3395,7 +3410,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         is_homogeneous = self.parsed_kernel.is_homogeneous
         bas_unit = self.basis_for_level(0) if is_homogeneous else None
 
-        case_map: dict[tuple[int, int, int, int, int], int] = {}
+        case_map: dict[tuple[int, ...], int] = {}
         case_mats_list: list[np.ndarray] = []
         raw_levels: list[
             tuple[int, np.ndarray, np.ndarray, list[int], list[int], list[float]]
@@ -3441,7 +3456,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                                 (2 * int(cs[a]) + 1) * (1 << delta)
                                 - (2 * int(ct[a]) + 1)
                             )
-                            for a in range(3)
+                            for a in range(d)
                         )
                         center_rel = np.array(off_num, dtype=np.float64) * 0.5
                     else:
@@ -3452,12 +3467,12 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                                 + 1
                                 - (1 << (-delta)) * (2 * int(ct[a]) + 1)
                             )
-                            for a in range(3)
+                            for a in range(d)
                         )
                         center_rel = np.array(off_num, dtype=np.float64) * (
                             0.5 * scale_rel
                         )
-                    ckey = (delta, off_num[0], off_num[1], off_num[2], lev_key_id)
+                    ckey = (delta, *off_num, lev_key_id)
                     cid = case_map.get(ckey)
                     if cid is None:
                         cid = len(case_mats_list)
@@ -3466,9 +3481,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         p2l_up = self._eval_taylor_p2l_kernel_mat(
                             bas_eff, w_pts, eff_ext
                         )
-                        # Fold upsampling (n_modes, n_q_up) @ (n_q_up, n_q) ->
-                        # transpose to (n_q, n_modes) so n_modes is innermost!
-                        case_mats_list.append((p2l_up @ u_3d).T)
+                        case_mats_list.append((p2l_up @ u_nd).T)
                     p_sbox.append(int(inv_s[j]))
                     p_case.append(cid)
                     p_scale.append(lev_scale)
@@ -3581,7 +3594,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return local_exps, None
 
         dt = self.work_dtype
-        n_q = self.quad_order**3
+        n_q = self.quad_order**self.dim
         spec_2 = (("T_val", dt), ("T_out", dt))
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
 
@@ -3773,7 +3786,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
         wh_loc = cla.empty(
             self.queue,
-            (hplan.n_parents, 8, self.n_modes),
+            (hplan.n_parents, self.n_orth, self.n_modes),
             dtype=dt,
             allocator=self._mem_pool,
         )
@@ -3882,7 +3895,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
 
         t0 = cl.enqueue_marker(self.queue)
-        n_q = self.quad_order**3
+        n_q = self.quad_order**self.dim
         dt = self.work_dtype
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
         pot_re = cla.zeros(
