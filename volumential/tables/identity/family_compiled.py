@@ -84,8 +84,8 @@ def backward_recurrence(n: int) -> tuple[np.ndarray, float]:
     """Coefficients of the recurrence for ``Q_b``, ``b < n + 2``, and its switch.
 
     The forward recurrence is used for ``rho(lambda)^(2 (n + 1)) <= 1000``.
-    Beyond that ``rho`` the backward recurrence gains
-    a factor ``rho^2`` per degree, so one depth serves every ``lambda``.
+    Beyond that ``rho`` the backward recurrence gains a factor ``rho^2`` per
+    degree, so one depth serves every ``lambda``.
     """
     log_rho = math.log(_FORWARD_GROWTH) / (2.0 * (n + 1))
     depth = n + 1 + math.ceil(-0.5 * math.log(_BACKWARD_ERROR) / log_rho)

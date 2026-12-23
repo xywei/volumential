@@ -226,7 +226,7 @@ class PlanarFamilyChannel:
 
     @property
     def has_log_term(self) -> bool:
-        """Whether a change of length adds a term, as for a member with a logarithm."""
+        """Whether a change of length adds a term, as it does to a logarithm."""
         return self.member.log_part is not None
 
     @property
