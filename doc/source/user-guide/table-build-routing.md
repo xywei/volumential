@@ -4,7 +4,7 @@ Near-field tables come from these builders:
 
 - **Target-grouped active-orthant batched Duffy**
   ({mod}`volumential.tables.table`) — OpenCL kernel for
-  scale-invariant kernels (Laplace, Biharmonic, Stokes/Kelvin, derivatives,
+  scale-invariant kernels (Laplace, Biharmonic, Stokes/Kelvin stresses, derivatives,
   RBFs). Groups canonical entries by `(case, target)` so radial Duffy
   quadrature nodes and kernel evaluations are reused across all $q^d$ source
   modes and skipped over inactive orthants.
@@ -28,7 +28,8 @@ Near-field tables come from these builders:
   `provenance_method = "identity"`.
 - **Recipes** ({mod}`volumential.tables.recipes`) — tables that are linear
   combinations of the identity-built ones, assembled without quadrature:
-  Laplace and biharmonic source derivatives, Biot–Savart components and the constant kernel
+  Laplace and biharmonic source derivatives, Biot–Savart components, the
+  components of the Stokeslet and of the Kelvin displacement, and the constant kernel
   ({ref}`requests-auto-builds-by-recipe`). The automatic builder uses them.
   Registered with `build_method = ExternalAssembly` and
   `provenance_method = "recipe"`.
@@ -73,7 +74,9 @@ a recipe, below, are recognized under any name.)
 
 A recipe writes a table as a sum of coefficients times other tables. With
 $T_a$ the table of the target derivative along axis $a$, of the Laplace kernel
-(also for Biot–Savart) or of the biharmonic:
+(also for Biot–Savart) or of the biharmonic, $T_{ij}$ the table of the
+biharmonic's second derivative along axes $i$ and $j$, $T$ the Laplace table
+and $M$ the integrals of the source modes:
 
 | kernel | dimensions | table | orders under auto |
 |---|---|---|---|
@@ -82,6 +85,8 @@ $T_a$ the table of the target derivative along axis $a$, of the Laplace kernel
 | Biharmonic source derivative (`"Biharmonic-SrcDx"`, `"Biharmonic-SrcDy"`, `"Biharmonic-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 16 |
 | Biharmonic directional source derivative along a constant vector $n$ | 2, 3 | $-\sum_a n_a T_a$ | 1 to 16 |
 | {func}`~volumential.kernels.free_space.biot_savart` | 3 | plus or minus one $T_a$; zero on the diagonal | 1 to 14 |
+| Stokeslet component $(i, j)$ of viscosity $\mu$ | 2, 3 | $-(\delta_{ij} T + T_{ij})/\mu$, plus $\delta_{ij} M / (8\pi\mu)$ in 2D | 1 to 16 |
+| Kelvin displacement component $(i, j)$ of shear modulus $\mu$ and Poisson's ratio $\nu$ (plane strain in 2D) | 2, 3 | $-(\delta_{ij} T + a T_{ij})/\mu$, plus $a\, \delta_{ij} M / (8\pi\mu)$ in 2D, with $a = 1/(2(1 - \nu))$ | 1 to 16 |
 | `"Constant"` | 1, 2, 3 | integrals of the source modes, products of Gauss weights | any |
 
 A single term with coefficient 1 or -1 copies the other table bit for bit.
@@ -107,6 +112,44 @@ are given they must be equal. The record stores the direction, and a request
 for another one rebuilds the table. So does a request whose `sumpy_knl` is not
 the kernel the record was assembled for.
 
+(stokes-and-kelvin-by-recipe)=
+**Stokes flow and elasticity.** The kernels are sumpy's `StokesletComponentKernel` and
+`ElasticityComponentKernel` (`StokesletKernel` and `ElasticityKernel` in older
+versions), with their constants as kernel arguments, and
+{func}`~volumential.kernels.free_space.stokes_velocity` and
+{func}`~volumential.kernels.free_space.kelvin_displacement`, with the constants
+built in:
+
+```python
+from sumpy.kernel import ElasticityComponentKernel
+
+table, _ = manager.get_table(
+    3, "my-displacement-xy", q_order=6, source_box_level=2,
+    sumpy_knl=ElasticityComponentKernel(3, 0, 1),
+    kernel_extra_kwargs={"mu": 1.5, "nu": 0.3},
+)
+```
+
+The factor $1/\mu$ is part of the table, as it is for a Duffy table. The record
+stores the coefficients and the constants, and a request with other values
+rebuilds the table. The values are compared exactly. At $\nu = 1/2$ the
+displacement is the Stokeslet, bit for bit. Each source box level has a table
+of its own, also in 3D. In 2D sumpy's $\log r$ has no length scale, so the
+diagonal components change by a constant from level to level, and the tables
+include it.
+
+Components $(i, j)$ and $(j, i)$ are the same function.
+{class}`~volumential.source.VolumePotentialSource` builds and stores one table
+for both, under the name of the component with $i \le j$. When you call the
+manager yourself, pass that component
+({func}`~volumential.tables.recipes.ordered_tensor_component` gives it) to do
+the same. {func}`~volumential.fmm.flatiron.stokes_near_field_tables` builds the
+tables that the Flatiron Stokes solver takes.
+
+A constant that is missing, complex, symbolic or an array, a zero $\mu$ and
+$\nu = 1$ go to Duffy quadrature. So do the derivatives of these kernels, the
+stresses and the stresslet.
+
 The automatic builder uses a recipe when the identity builder makes every
 base table at the requested order. The dtype, `identity_config` and manager
 options are treated as for the identity builder. These go to Duffy
@@ -117,6 +160,8 @@ quadrature:
 - a registered name with a `sumpy_knl` that is not its own kernel;
 - a kernel that only resembles one above: a subclass, another scaling, or a
   further derivative;
+- a viscosity or Poisson's ratio that the kernel needs and the request does not
+  give as a real number, or for which the kernel is singular;
 - a directional derivative without a direction, with the zero vector, or
   with one that is symmetric only approximately (two components, or a
   component and zero, that differ by more than rounding but less than a
@@ -310,8 +355,14 @@ increasing order. They are bases for other kernels' tables
 manager builds one by the identity when asked for it by name, at orders 1 to
 16, under the conditions of
 {ref}`requests-auto-builds-by-identity`, but does not list the names among its
-supported kernels, and {class}`~volumential.source.VolumePotentialSource` does
-not ask for them.
+supported kernels. The tables of the Stokeslet and of the Kelvin displacement
+are assembled from them, so a request for one of those leaves records under
+these names too.
+
+{class}`~volumential.source.VolumePotentialSource` used to store the tables of
+the Stokeslet's components $(i, j)$ and $(j, i)$, and of the Kelvin
+displacement's, as two records. If a cache holds only the record under the name of the component with $i > j$,
+that slot is used for both.
 
 {class}`~volumential.source.VolumePotentialSource` asks for the biharmonic's
 target derivatives by name, `"Biharmonic-Dx"` and so on, one table per level.

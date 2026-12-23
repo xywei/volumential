@@ -27,7 +27,7 @@ from volumential.kernels.free_space import (
     ConstantKernel,
     _Component,
     biot_savart,
-    stokes_velocity,
+    stokes_stress,
 )
 from volumential.tables.cache import (
     EXTERNAL_TABLE_BUILD_METHOD,
@@ -262,7 +262,7 @@ def test_only_the_exact_kernels_have_a_recipe():
         AxisSourceDerivative(0, AxisSourceDerivative(1, lap3)),
         AxisTargetDerivative(0, _source(3, 0)),
         HelmholtzKernel(2),
-        stokes_velocity(3, 0, 1),
+        stokes_stress(3, 0, 1, 2),
         None,
         # Biot-Savart with another coupling
         _Component(3, biot_savart(0, 1).expression, 1.0, (2,)),
@@ -662,7 +662,7 @@ _CONFIG = IdentityBuildConfig(max_q_order=4)
                 3,
                 "mine",
                 3,
-                {"sumpy_knl": stokes_velocity(3, 0, 1)},
+                {"sumpy_knl": stokes_stress(3, 0, 1, 2)},
                 {},
             ),
             (

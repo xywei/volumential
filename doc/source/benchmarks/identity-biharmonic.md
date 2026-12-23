@@ -367,9 +367,55 @@ of memory at order 16. The {download}`second-derivative timings
 {download}`accuracy <identity-biharmonic-second-derivative-accuracy.csv>` have
 every order and component measured.
 
+(identity-biharmonic-stokeslet-kelvin)=
+## Stokeslet and Kelvin displacement tables
+
+These are assembled from the second derivatives, the Laplace table and the
+mode integrals ({ref}`requests-auto-builds-by-recipe`). The references are
+80-bit integrals of $\delta_{ij} \log r$ or $\delta_{ij}/r$ and of
+$d_i d_j / r^d$, computed without the base tables. The error is the largest
+over all components with $i \le j$, over viscosities from 0.01 to 40 and Poisson's
+ratios from -0.9 to 0.499999, relative to the largest reference value of the
+component at that order.
+
+| Dim | Order | Entries | Largest error |
+|---:|---:|---:|---:|
+| 2 | 3 | 118 | 1.6e-14 |
+| 2 | 5 | 120 | 3.3e-15 |
+| 2 | 8 | 118 | 3.1e-15 |
+| 2 | 12 | 120 | 1.4e-14 |
+| 2 | 16 | 119 | 1.4e-14 |
+| 3 | 3 | 152 | 1.6e-14 |
+| 3 | 5 | 155 | 3.0e-14 |
+| 3 | 8 | 156 | 8.0e-14 |
+
+These entries are samples, not a bound over whole tables. In 3D the orders
+above 8 were built but not compared with references.
+
+Build time and peak memory of one 3D Stokeslet component, each row a fresh
+process with 4 threads, on the CPU class of the previous section and shared
+with other work. "Manager" adds the storing of the component and its bases in an
+empty cache. Times are the first build, then the second where there was one.
+
+| Order | Component | Stored entries | Recipe (s) | Peak RSS (MiB) | Manager (s) | Peak RSS (MiB) | Duffy 20/61 (s) | Largest difference from Duffy |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 5 | xx | 139,408 | 1.96 / 1.69 | 220 | 2.08 / 1.80 | 220 | 47.6 / 45.0 | 1.9e-7 |
+| 5 | xy | 273,622 | 1.68 / 1.38 | 189 | 1.78 / 1.49 | 202 | 69.2 / 65.6 | 4.4e-6 |
+| 8 | xx | 2,294,272 | 9.13 / 8.50 | 512 | 9.84 / 9.22 | 569 | not measured | not measured |
+| 8 | xy | 4,554,752 | 8.54 / 6.82 | 293 | 8.90 / 8.23 | 605 | not measured | not measured |
+| 12 | xx | 26,026,272 | 56.3 | 1,072 | 66.4 | 1,818 | not measured | not measured |
+| 12 | xy | 51,881,472 | 45.8 | 1,275 | 72.3 | 2,514 | not measured | not measured |
+| 16 | xx | 146,022,400 | 252 | 3,956 | not measured | not measured | not measured | not measured |
+| 16 | xy | 291,504,128 | 199 | 6,049 | not measured | not measured | not measured | not measured |
+
+The difference from Duffy is relative to the component's largest entry and is
+Duffy's error at its default orders. A mixed component needs the memory of its
+base. Storing it in the cache takes about twice that, so at order 16 expect
+about 12 GiB through the table manager, which was not run.
+
 ## Environment
 
-The runs of every section but the second derivatives' used one host of the Zen 5 EPYC CPU class (AVX-512, hardware FMA),
+The runs of every section but the last two used one host of the Zen 5 EPYC CPU class (AVX-512, hardware FMA),
 with OpenMP, OpenBLAS and PoCL each capped at 4 threads. The Duffy builds ran
 on the PoCL 7.0 CPU device (LLVM 19.1.7), selected explicitly with no GPU
 visible to the process, and every one recorded `batched` routing. The

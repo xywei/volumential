@@ -11,6 +11,31 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#PRNUM](https://github.com/xywei/volumential/pull/PRNUM): assemble the tables
+  of the Stokeslet and of the Kelvin (elasticity) displacement, in 2D and 3D, from
+  the biharmonic's second derivatives, the Laplace table and the mode
+  integrals. `builder="auto"` does this at orders 1 to 16 for sumpy's kernels,
+  given their viscosity and Poisson's ratio as real kernel arguments, and for
+  {func}`~volumential.kernels.free_space.stokes_velocity` and
+  {func}`~volumential.kernels.free_space.kelvin_displacement`.
+  {class}`~volumential.source.VolumePotentialSource` uses these tables, and one
+  table for the components $(i, j)$ and $(j, i)$. The new
+  {func}`~volumential.fmm.flatiron.stokes_near_field_tables` builds the set the
+  Flatiron Stokes solver takes. The entries checked are within 9e-14 of
+  reference integrals at orders 3 to 8 in 3D and 2e-14 at orders 3 to 16 in 2D,
+  relative to the component's largest one. At order 5 a 3D table takes about
+  2 seconds to build instead of 45 to 70 ({ref}`identity-biharmonic-stokeslet-kelvin`).
+  **What changes for existing callers:** these tables, requested without a
+  `build_config`, change by the error of Duffy quadrature at its default
+  orders (up to 4e-6 of the largest entry at order 5 in 3D). A Duffy record of
+  such a kernel is replaced once, on its first automatic request, with a
+  `WARNING`; a read-only cache serves it with a `RuntimeWarning`. The base
+  tables are stored too, so a cache grows by them. An older version sharing the
+  cache cannot load the new records of sumpy's own kernels when it gets the constants as
+  arguments: it rebuilds them, or fails on a read-only cache. Pass
+  `builder="duffy"` or a `build_config` to keep Duffy quadrature. The cache
+  schema stays 5.0 ({ref}`requests-auto-builds-by-recipe`).
+
 : [#375](https://github.com/xywei/volumential/pull/375): build the second
   target derivatives of the biharmonic potential by the identity builder, in 2D
   (`Biharmonic-Dxx`, `Biharmonic-Dxy`, `Biharmonic-Dyy`) and 3D (those and

@@ -113,8 +113,9 @@ AUTOMATIC_IDENTITY_KERNELS = SUPPORTED_IDENTITY_KERNELS
 #: Pairs built as bases of other tables.  They are the second target derivatives
 #: of the biharmonic potential, named by the pair of axes in increasing order (the
 #: other order is the same kernel and has no name).  The builder and the table
-#: manager take them by name, as they take the pairs above; no kernel a volume
-#: potential is evaluated for is routed to them.
+#: manager take them by name, as they take the pairs above.  The recipes for the
+#: Stokeslet and the Kelvin displacement (:mod:`volumential.tables.recipes`)
+#: combine them.
 INTERNAL_IDENTITY_KERNELS = (
     (3, "Biharmonic-Dxx"),
     (3, "Biharmonic-Dxy"),

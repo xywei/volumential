@@ -831,9 +831,16 @@ class NearFieldInteractionTable:
         structure = self._get_orbit_structure()
         if structure is None:
             return None
+        # keyed by the symmetry group: kernels that share it share the array
+        group = (
+            int(self.dim), int(self.quad_order),
+            _orbit_cache_key_vecs(self.interaction_case_vecs), structure.engine,
+            structure.transform_signs.tobytes(), structure.transform_perms.tobytes(),
+            structure.transform_characters.tobytes(),
+        )
         return self._cached_orbit(
             _ARITHMETIC_INVARIANT_CACHE,
-            ("signed-arithmetic-ids", self._orbit_cache_key()),
+            ("signed-arithmetic-ids", group),
             lambda: np.ascontiguousarray(enumerate_orbit_representatives(structure), dtype=np.int64),
         )
 

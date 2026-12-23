@@ -75,7 +75,7 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.special import hankel1
@@ -90,6 +90,9 @@ from volumential.tables.table import (
     _extract_table_kernel_provenance,
     _normalize_table_list,
 )
+
+if TYPE_CHECKING:
+    from volumential.tables.cache import NearFieldInteractionTableManager
 
 _SUPPORTED_FLATIRON_KERNELS: dict[tuple[str, int], tuple[str, tuple[str, ...]]] = {
     ("laplace", 2): ("fmm2dpy", ("lfmm2d",)),
@@ -473,7 +476,7 @@ def _normalize_stokes_tables(
     mu: float = 1.0,
 ) -> dict[tuple[int, int], list[NearFieldInteractionTable]]:
     """Normalize Stokes component tables into a full ``(i, j) -> list[table]`` mapping."""
-    from sumpy.kernel import StokesletKernel
+    from sumpy.kernel import StokesletComponentKernel
 
     out: dict[tuple[int, int], list[NearFieldInteractionTable]] = {}
     if isinstance(near_field_table, Mapping):
@@ -485,8 +488,8 @@ def _normalize_stokes_tables(
                     raw = near_field_table[(j, i)]
                 else:
                     candidates = [
-                        repr(StokesletKernel(dim, i, j)),
-                        repr(StokesletKernel(dim, j, i)),
+                        repr(StokesletComponentKernel(dim, i, j)),
+                        repr(StokesletComponentKernel(dim, j, i)),
                     ]
                     try:
                         from volumential.kernels import free_space as op
@@ -590,7 +593,8 @@ class FlatironFMMVolumeSolver:
     near_field_table:
         Built :class:`~volumential.tables.table.NearFieldInteractionTable`
         (or per-level sequence) for scalar kernels, or a ``(i, j)`` mapping /
-        ``(dim, dim)`` matrix of tables for Stokes.
+        ``(dim, dim)`` matrix of tables for Stokes
+        (:func:`stokes_near_field_tables` builds one).
     dim:
         Spatial dimension (2 or 3); inferred from *tree* when omitted.
     eps:
@@ -1049,6 +1053,41 @@ class FlatironFMMVolumeSolver:
         return cla.to_device(queue, np.ascontiguousarray(out_final)) if return_device else out_final
 
 
+def stokes_near_field_tables(
+    table_manager: NearFieldInteractionTableManager,
+    dim: int,
+    q_order: int,
+    *,
+    mu: float = 1.0,
+    source_box_level: int = 0,
+    **kwargs: Any,
+) -> dict[tuple[int, int], NearFieldInteractionTable]:
+    """The Stokes tables :class:`FlatironFMMVolumeSolver` takes, from *table_manager*.
+
+    One table per component ``(i, j)`` with ``i <= j``, of
+    :func:`~volumential.kernels.free_space.stokes_velocity`: Sumpy's sign, which
+    the solver detects.  The other components are the same tables.  By default
+    they are assembled from identity-built tables, without Duffy quadrature
+    (:mod:`volumential.tables.recipes`).
+
+    :arg mu: the dynamic viscosity, to be given to the solver as well.
+    :arg source_box_level: the solver rescales a table to the tree's levels, so
+        any one level will do.
+    :arg kwargs: passed to
+        :meth:`~volumential.tables.cache.NearFieldInteractionTableManager.get_table`.
+    """
+    from volumential.kernels.free_space import stokes_velocity
+
+    tables = {}
+    for i in range(dim):
+        for j in range(i, dim):
+            knl = stokes_velocity(dim, i, j, mu=mu)
+            tables[i, j], _ = table_manager.get_table(
+                dim, repr(knl), q_order, source_box_level=source_box_level,
+                sumpy_knl=knl, **kwargs)
+    return tables
+
+
 def make_flatiron_fmm_solver(
     queue: cl.CommandQueue,
     tree: Any,
@@ -1157,4 +1196,5 @@ __all__ = [
     "make_bhfmm2d_scalar_adapter",
     "make_finufft_smooth_backend",
     "make_flatiron_fmm_solver",
+    "stokes_near_field_tables",
 ]

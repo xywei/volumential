@@ -135,6 +135,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "volumential.fmm.flatiron",
         "make_flatiron_fmm_solver",
     ),
+    "stokes_near_field_tables": (
+        "volumential.fmm.flatiron",
+        "stokes_near_field_tables",
+    ),
     # fmm.fmmlib
     "FMMLibBatchedStagesMixin": (
         "volumential.fmm.fmmlib",
@@ -292,6 +296,7 @@ __all__ = [
     "resolve_precision",
     "select_chebyshev_mode_indices",
     "select_precision",
+    "stokes_near_field_tables",
     "validate_traversal_mode",
 ]
 
