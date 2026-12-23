@@ -104,6 +104,13 @@ Module map
     :func:`~volumential.fmm.driver.make_volume_fmm_wrangler` factory, and
     :class:`~volumential.fmm.driver.ExpansionWranglerInterface` /
     :class:`~volumential.fmm.driver.WranglerProtocol` contracts.
+  * :mod:`volumential.fmm.exp_m2l` — native Loopty 6-directional diagonal
+    exponential M2L engine (:class:`~volumential.fmm.exp_m2l.ExpM2LFarFieldEngine`,
+    :class:`~volumential.fmm.exp_m2l.ExpM2LPDEConformingEngine`,
+    :class:`~volumential.fmm.exp_m2l.ExpM2LConfig`,
+    :func:`~volumential.fmm.exp_m2l.make_exp_m2l_solver`) for 3D Laplace and
+    Yukawa potentials with Cheng--Greengard--Rokhlin merge-and-shift and
+    ``FP64`` / ``FP32`` / ``FP16-mixed`` precision tiers.
   * :mod:`volumential.fmm.sumpy` — :mod:`sumpy` far-field backend.
   * :mod:`volumential.fmm.fmmlib` — :mod:`pyfmmlib` CPU far-field backend
     with batched P2M and GEMM L2P stages.
