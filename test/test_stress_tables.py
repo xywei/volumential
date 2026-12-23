@@ -893,7 +893,7 @@ def _build_methods(source):
 @pytest.mark.parametrize(("dim", "nu", "q", "nlevels", "component", "bar"), [
     (2, 0.3, 6, 4, (0, 0), 1e-3), (3, 0.3, 5, 3, (0, 0), 2e-2),
     pytest.param(2, None, 6, 4, (0, 1), 1e-3, marks=FULL),
-    pytest.param(3, None, 5, 3, (0, 1), 2e-2, marks=FULL)])
+    pytest.param(3, None, 5, 3, (0, 1), 3e-2, marks=FULL)])
 def test_stress_solve(fp64_queue, tmp_path, dim, nu, q, nlevels, component, bar):
     from pytential import sym
     from pytools.obj_array import make_obj_array

@@ -11,6 +11,39 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#380](https://github.com/xywei/volumential/pull/380): assemble the tables
+  of the stresslet, of the Kelvin (elasticity) stress and of the first derivatives of the
+  Stokeslet and the Kelvin displacement, in 2D and 3D, from the biharmonic's
+  third derivatives and the Laplace gradients. `builder="auto"` does this for
+  sumpy's kernels, given the constants they depend on as real kernel arguments,
+  and for {func}`~volumential.kernels.free_space.stokes_stress`,
+  {func}`~volumential.kernels.free_space.kelvin_stress` and the derivatives of
+  {func}`~volumential.kernels.free_space.stokes_velocity` and
+  {func}`~volumential.kernels.free_space.kelvin_displacement`. It covers orders
+  1 to 16 in 2D. In 3D it covers 1 to 14, and up to 16 for the components
+  that need no Laplace gradient. The second and third derivatives of the
+  biharmonic kernel, in the target or the source, get tables too.
+  {class}`~volumential.source.VolumePotentialSource` uses these tables, and one
+  table for components that are equal. The third derivatives
+  (`Biharmonic-Dxxx`, `Biharmonic-Dxxy` and so on) are internal bases like the
+  second. The hardest rows found are within 6.5e-13 (3D) and 2.8e-14 (2D) of the
+  reference integrals, relative to the builder's table scale. The stress and
+  derivative entries checked are within 1.4e-11 of the component's
+  largest one at orders 3 to 12 in 3D and 1e-13 at orders 3 to 16 in 2D. At order 5 a 3D stress table takes about
+  2 to 4 seconds to build instead of 50 to 80 ({ref}`identity-biharmonic-stresses`).
+  **What changes for existing callers:** these tables, requested without a
+  `build_config`, change by the error of Duffy quadrature at its default
+  orders (up to 4e-4 of the largest entry at order 5 in 3D). A Duffy record of
+  such a kernel is replaced once, on its first automatic request, with a
+  `WARNING`; a read-only cache serves it with a `RuntimeWarning`. The base
+  tables are stored too, so a cache grows by them. An older version sharing the
+  cache cannot load the new records of sumpy's own kernels when it gets the constants as
+  arguments: it rebuilds them, or fails on a read-only cache. The names of the
+  third derivatives now belong to these kernels, as those of the second do.
+  Pass `builder="duffy"` or a `build_config` to keep Duffy quadrature. Existing
+  identity tables are bitwise the same as before, and the cache schema stays
+  5.0 ({ref}`requests-auto-builds-by-recipe`).
+
 : [#378](https://github.com/xywei/volumential/pull/378): assemble the tables
   of the Stokeslet and of the Kelvin (elasticity) displacement, in 2D and 3D, from
   the biharmonic's second derivatives, the Laplace table and the mode

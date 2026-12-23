@@ -159,7 +159,8 @@ and memory, and records how the small-order route cap was chosen.
 gradient tables (`Laplace`, `Laplace-Dx`, `Laplace-Dy`).
 
 {doc}`identity-biharmonic` does the same for the 3D and 2D biharmonic
-tables, their gradients and second derivatives.
+tables, their gradients and second and third derivatives, and for the
+tables assembled from them.
 
 {doc}`identity-laplace3d-gradient` does the same for the 3D Laplace gradient
 tables (`Laplace-Dx`, `Laplace-Dy`, `Laplace-Dz`), and records how their
