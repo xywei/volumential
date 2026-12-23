@@ -1,0 +1,3893 @@
+# SPDX-License-Identifier: MIT
+"""Wave-11 Symbolic Cartesian Taylor 6-Cone Volume FMM Engine and PDE-Conforming
+Bridge.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any, Literal, cast
+
+import numpy as np
+from loopty import Rows
+from numpy.polynomial.legendre import leggauss
+
+import pyopencl as cl
+import pyopencl.array as cla
+import pyopencl.tools as cl_tools
+from pytools.obj_array import new_1d as obj_array_1d
+
+from volumential._runtime.device import (
+    SumpyTimingFuture,
+    _resolve_queue,
+    collect_events,
+    to_host,
+)
+from volumential._runtime.precision import (
+    DEFAULT_PRECISION_POLICY,
+    PrecisionPolicy,
+    PrecisionReport,
+    resolve_precision,
+)
+from volumential._runtime.traversal import NativeTreeGeometry
+from volumential.fmm._base import _FPNDWranglerBase
+from volumential.fmm.driver import BoxIndexArray, FMMArray, StageResult
+from volumential.fmm.list4 import (
+    list4_upsampled_q_order,
+    list4_upsampling_matrix,
+)
+from volumential.fmm.native_driver import (
+    NativeFMMPlan,
+    NativeTraversalAdapter,
+    build_native_fmm_plan,
+    drive_native_fmm,
+)
+from volumential.fmm.pde_conforming.basis import (
+    _eval_conforming_taylor_basis_numpy,
+    _mask_cross_parity,
+    _pack_parity_matrix,
+    _residual_fold_tol,
+    _sparsify_projected_matrix,
+)
+from volumential.fmm.pde_conforming.config import (
+    PDEConformingConfig,
+    _ParsedPDEKernel,
+)
+from volumential.fmm.pde_conforming.engine import (
+    BasePDEConformingEngine,
+    _resolve_list1_traversal_arrays,
+)
+from volumential.fmm.pde_conforming.kernels import run_verify_canonical_weights
+from volumential.fmm.taylor_m2l.basis import (
+    ParsedTaylorKernel,
+    TaylorBasisSpec,
+    build_taylor_basis,
+    build_taylor_octant_m2m,
+    eval_kernel_taylor_derivatives,
+    eval_taylor_basis,
+    parse_taylor_kernel,
+    walsh_hadamard_8,
+)
+from volumential.fmm.taylor_m2l.kernels import (
+    launch_1d,
+    launch_2d,
+    taylor_biharmonic_monopole_csr_schedule,
+    taylor_dense_matvec_complex_schedule,
+    taylor_dense_matvec_schedule,
+    taylor_e2e_biharmonic_sep_csr_schedule,
+    taylor_e2e_merge_schedule,
+    taylor_e2e_sep_csr_schedule,
+    taylor_e2e_sep_fp16_csr_schedule,
+    taylor_e2e_split_y_schedule,
+    taylor_e2e_split_z_schedule,
+    taylor_e2t_azimuthal_rec_schedule,
+    taylor_e2t_biharmonic_radial_horner_schedule,
+    taylor_e2t_radial_horner_schedule,
+    taylor_l2l_apply_wh_schedule,
+    taylor_l2p_volume_schedule,
+    taylor_list34_csr_schedule,
+    taylor_m2m_apply_wh_schedule,
+    taylor_octant_wh_backward_schedule,
+    taylor_octant_wh_forward_schedule,
+    taylor_p2m_volume_schedule,
+    taylor_sparse_apply_schedule,
+    taylor_svd_m2l_complex_csr_schedule,
+    taylor_svd_m2l_csr_schedule,
+    taylor_t2e_azimuthal_rec_schedule,
+    taylor_t2e_biharmonic_radial_horner_schedule,
+    taylor_t2e_radial_horner_schedule,
+)
+from volumential.fmm.taylor_m2l.operators import (
+    compute_m2l_memory_metrics,
+    select_taylor_m2l_order,
+)
+from volumential.fmm.taylor_m2l.plans import (
+    LevelHierarchyPlan,
+    LevelM2LPlan,
+    List34LevelPlan,
+    MonomialLevelDeviceOps,
+    SVDLevelDeviceOps,
+    build_level_m2l_plan,
+    upload_monomial_level_ops,
+    upload_svd_level_ops,
+)
+from volumential.tables.list1 import apply_list1_tables
+
+
+logger = logging.getLogger(__name__)
+
+
+# Cached accumulate=False / accumulate=True schedule wrappers
+@lru_cache(maxsize=64)
+def _m2m_acc_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_m2m_apply_wh_schedule(tk, wg, owg, accumulate=True)
+
+
+@lru_cache(maxsize=64)
+def _sparse_ow_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_sparse_apply_schedule(tk, wg, owg, accumulate=False)
+
+
+@lru_cache(maxsize=64)
+def _sparse_acc_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_sparse_apply_schedule(tk, wg, owg, accumulate=True)
+
+
+@lru_cache(maxsize=64)
+def _dense_ow_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_dense_matvec_schedule(tk, wg, owg, accumulate=False)
+
+
+@lru_cache(maxsize=64)
+def _dense_acc_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_dense_matvec_schedule(tk, wg, owg, accumulate=True)
+
+
+@lru_cache(maxsize=64)
+def _dense_cplx_ow_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_dense_matvec_complex_schedule(tk, wg, owg, accumulate=False)
+
+
+@lru_cache(maxsize=64)
+def _dense_cplx_acc_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_dense_matvec_complex_schedule(tk, wg, owg, accumulate=True)
+
+
+@lru_cache(maxsize=64)
+def _l2p_ow_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_l2p_volume_schedule(tk, wg, owg, accumulate=False)
+
+
+@lru_cache(maxsize=64)
+def _list34_ow_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_list34_csr_schedule(tk, wg, owg, accumulate=False)
+
+
+@lru_cache(maxsize=64)
+def _list34_acc_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_list34_csr_schedule(tk, wg, owg, accumulate=True)
+
+
+@dataclass(frozen=True)
+class TaylorM2LConfig:
+    """Configuration for :class:`TaylorM2LFarFieldEngine`.
+
+    Parameters
+    ----------
+    tol:
+        Target relative far-field accuracy in ``(0, 0.1]`` (default ``1e-9``).
+    order:
+        Optional explicit Cartesian Taylor expansion order :math:`p`. When
+        ``None``, selected automatically via
+        :func:`~volumential.fmm.taylor_m2l.operators.select_taylor_m2l_order`.
+    m2l_mode:
+        6-cone M2L compression mode: ``"auto"`` (uses ``"monomial_exp"`` for
+        Laplace, Yukawa, and Biharmonic, and ``"svd"`` for Helmholtz,
+        Stokeslet, Elasticity, and arbitrary symbolic kernels),
+        ``"monomial_exp"``, or ``"svd"``.
+    precision:
+        Precision tier: ``"auto"``, ``"fp64"``, ``"fp32"``, or
+        ``"fp16_mixed"`` (per-box rescaled IEEE-754 binary16 E2E storage with
+        FP32 accumulation).
+    precision_policy:
+        Optional :class:`~volumential._runtime.precision.PrecisionPolicy`.
+    transform:
+        Loopty schedule target: ``"auto"``, ``"cpu"``, or ``"gpu"``.
+    use_merge_shift:
+        Enable Cheng--Greengard--Rokhlin (1999) parent-level merge-and-shift
+        on ``±z`` (2D merge) and ``±y`` (1D merge) cones in ``monomial_exp``
+        mode (default ``True``).
+    pde_conforming:
+        Wave-9d PDE-conforming List 1 acceleration config: ``"auto"``,
+        ``bool``,
+        :class:`~volumential.fmm.pde_conforming.config.PDEConformingConfig`,
+        or ``dict``.
+    traversal_mode:
+        Wave-9c native traversal strategy: ``"auto"``, ``"implicit_morton"``,
+        ``"dual_tree"``, or ``"explicit_csr"``.
+    list4_upsampling:
+        List-4 source upsampling factor (``None`` uses default ``1.5``).
+    kernel_type:
+        Kernel family when ``kernel`` is not supplied: ``"laplace"``,
+        ``"yukawa"``, ``"helmholtz"``, ``"biharmonic"``, or ``"stokeslet_ij"``.
+    kappa:
+        Yukawa screening parameter :math:`\\kappa \\ge 0`.
+    helmholtz_k:
+        Helmholtz wavenumber :math:`k \\ge 0`.
+    """
+
+    tol: float = 1e-9
+    order: int | None = None
+    m2l_mode: str = "auto"
+    precision: str = "auto"
+    precision_policy: PrecisionPolicy | None = None
+    transform: str = "auto"
+    use_merge_shift: bool = True
+    pde_conforming: bool | str | PDEConformingConfig | dict | None = "auto"
+    traversal_mode: str = "auto"
+    list4_upsampling: float | None = None
+    kernel_type: str = "laplace"
+    kappa: float = 0.0
+    helmholtz_k: float = 0.0
+
+    def __post_init__(self) -> None:
+        """Validate configuration fields."""
+        tol_f = float(self.tol)
+        if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
+            raise ValueError(f"tol must lie in (0, 0.1], got {self.tol!r}")
+        if self.order is not None and int(self.order) < 2:
+            raise ValueError(f"order must be >= 2, got {self.order!r}")
+        if self.m2l_mode not in ("auto", "monomial_exp", "svd"):
+            raise ValueError(
+                f"unknown m2l_mode={self.m2l_mode!r}; expected 'auto', "
+                f"'monomial_exp', or 'svd'"
+            )
+        if self.transform not in ("auto", "cpu", "gpu"):
+            raise ValueError(
+                f"unknown transform={self.transform!r}; expected 'auto', "
+                f"'cpu', or 'gpu'"
+            )
+
+
+class _SplitComplexLevel:
+    """Split-complex SoA ``(re, im)`` expansion buffer for one tree level."""
+
+    def __init__(self, re: cla.Array, im: cla.Array) -> None:
+        """Store real and imaginary device arrays."""
+        self.re = re
+        self.im = im
+
+    def __iadd__(self, other: _SplitComplexLevel) -> _SplitComplexLevel:
+        """In-place complex addition."""
+        self.re += other.re
+        self.im += other.im
+        return self
+
+    def __add__(self, other: _SplitComplexLevel) -> _SplitComplexLevel:
+        """Out-of-place complex addition."""
+        return _SplitComplexLevel(self.re + other.re, self.im + other.im)
+
+
+class _LevelExpansionList(list):
+    """Per-level expansion list supporting ``+`` and ``+=`` for native drivers."""
+
+    def __iadd__(self, other: Any) -> _LevelExpansionList:
+        """In-place level-wise addition."""
+        for i in range(len(self)):
+            self[i] += other[i]
+        return self
+
+    def __add__(self, other: Any) -> _LevelExpansionList:
+        """Out-of-place level-wise addition."""
+        out = _LevelExpansionList()
+        for i in range(len(self)):
+            out.append(self[i] + other[i])
+        return out
+
+
+class _TaylorTreeIndepProxy:
+    """Minimal tree-independent metadata container expected by
+    ``BasePDEConformingEngine``.
+    """
+
+    def __init__(self, target_kernels: Sequence[Any]) -> None:
+        """Store *target_kernels* tuple."""
+        self.target_kernels = tuple(target_kernels)
+
+
+def _quantize_fp16_box_rows(
+    queue: cl.CommandQueue,
+    arr_dev: cla.Array,
+    allocator: Any,
+) -> tuple[cla.Array, cla.Array]:
+    """Per-box rescale *arr_dev* ``(n_b, n_exp)`` into IEEE-754 binary16 ``uint16`` +
+    FP32 scale.
+    """
+    host = np.asarray(to_host(queue, arr_dev), dtype=np.float32)
+    row_max = np.max(np.abs(host), axis=1)
+    scales = np.where(
+        row_max > 0.0, row_max / np.float32(32768.0), np.float32(1.0)
+    ).astype(np.float32)
+    scaled = np.where(
+        row_max[:, None] > 0.0, host / scales[:, None], np.float32(0.0)
+    )
+    bits = np.ascontiguousarray(scaled.astype(np.float16)).view(np.uint16)
+    return (
+        cla.to_device(queue, bits, allocator=allocator),
+        cla.to_device(queue, np.ascontiguousarray(scales), allocator=allocator),
+    )
+
+
+def _run_sep_e2e_csr(
+    queue: cl.CommandQueue,
+    w_re: cla.Array,
+    w_im: cla.Array,
+    dec_pow: cla.Array,
+    u_re_pow: cla.Array,
+    u_im_pow: cla.Array,
+    v_re_pow: cla.Array,
+    v_im_pow: cla.Array,
+    cid_du_abs: cla.Array,
+    cid_du_sgn: cla.Array,
+    cid_dv_abs: cla.Array,
+    cid_dv_sgn: cla.Array,
+    cid_dd_idx: cla.Array,
+    pair_sbox_rows: Rows,
+    pair_cid_rows: Rows,
+    v_re: cla.Array,
+    v_im: cla.Array,
+    *,
+    use_fp16_storage: bool,
+    transform: str,
+    allocator: Any,
+    wait_for: Sequence[cl.Event],
+) -> cl.Event:
+    """Launch separable 1D-factored E2E (FP64, FP32, or FP16-mixed)."""
+    n_tgt, n_exp = int(v_re.shape[0]), int(v_re.shape[1])
+    if use_fp16_storage:
+        for ev in wait_for:
+            ev.wait()
+        wr_b, wr_s = _quantize_fp16_box_rows(queue, w_re, allocator)
+        wi_b, wi_s = _quantize_fp16_box_rows(queue, w_im, allocator)
+        evt = launch_2d(
+            taylor_e2e_sep_fp16_csr_schedule,
+            queue,
+            transform,
+            n_exp,
+            n_tgt,
+            (),
+            {
+                "w_re_bits": wr_b,
+                "w_im_bits": wi_b,
+                "w_re_scales": wr_s,
+                "w_im_scales": wi_s,
+                "dec_pow": dec_pow,
+                "u_re_pow": u_re_pow,
+                "u_im_pow": u_im_pow,
+                "v_re_pow": v_re_pow,
+                "v_im_pow": v_im_pow,
+                "cid_du_abs": cid_du_abs,
+                "cid_du_sgn": cid_du_sgn,
+                "cid_dv_abs": cid_dv_abs,
+                "cid_dv_sgn": cid_dv_sgn,
+                "cid_dd_idx": cid_dd_idx,
+                "pair_sbox": pair_sbox_rows,
+                "pair_cid": pair_cid_rows,
+                "v_re": v_re,
+                "v_im": v_im,
+            },
+            wait_for=None,
+        )
+        evt.wait()
+        del wr_b, wr_s, wi_b, wi_s
+        return evt
+
+    dt = np.dtype(v_re.dtype)
+    return launch_2d(
+        taylor_e2e_sep_csr_schedule,
+        queue,
+        transform,
+        n_exp,
+        n_tgt,
+        (("T_val", dt), ("T_mat", dt), ("T_out", dt)),
+        {
+            "w_re": w_re,
+            "w_im": w_im,
+            "dec_pow": dec_pow,
+            "u_re_pow": u_re_pow,
+            "u_im_pow": u_im_pow,
+            "v_re_pow": v_re_pow,
+            "v_im_pow": v_im_pow,
+            "cid_du_abs": cid_du_abs,
+            "cid_du_sgn": cid_du_sgn,
+            "cid_dv_abs": cid_dv_abs,
+            "cid_dv_sgn": cid_dv_sgn,
+            "cid_dd_idx": cid_dd_idx,
+            "pair_sbox": pair_sbox_rows,
+            "pair_cid": pair_cid_rows,
+            "v_re": v_re,
+            "v_im": v_im,
+        },
+        wait_for=wait_for,
+    )
+
+
+class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
+    """Wave-9d :math:`B_3` orbit-resident PDE-conforming leaf engine for
+    :class:`TaylorM2LFarFieldEngine`.
+
+    Couples Volumential's Chebyshev source encoding, oblique muted-bubble
+    stripping, :math:`B_3` orbit-resident compressed List 1, and fused
+    :math:`\\mathcal{H}_p` L2P directly with Cartesian Taylor multipoles and
+    locals (zero :mod:`sumpy` far-field codegen).
+    """
+
+    def __init__(
+        self, wrangler: TaylorM2LFarFieldEngine, config: PDEConformingConfig
+    ) -> None:
+        """Bind *wrangler* and PDE-conforming *config*."""
+        super().__init__(wrangler, config)
+        self._cached_src_w0_dev: cla.Array | None = None
+        self._p2m_by_lev: dict[int, Any] = {}
+        self._p2m_box_cache: dict[
+            int, tuple[cla.Array, cla.Array, cla.Array | None]
+        ] = {}
+        self._l2p_box_cache: dict[
+            int, tuple[cla.Array, cla.Array, cla.Array | None]
+        ] = {}
+
+    def clear_transient_state(self) -> None:
+        """Drop per-pass cached arrays and release pool VRAM."""
+        super().clear_transient_state()
+        self._cached_src_w0_dev = None
+
+    @staticmethod
+    def check_compatibility(wrangler: Any) -> tuple[bool, str]:
+        """Return ``(is_compatible, reason)`` for a
+        :class:`TaylorM2LFarFieldEngine`."""
+        tree = wrangler.tree
+        if int(tree.dimensions) != 3:
+            return (
+                False,
+                (
+                    f"TaylorM2LPDEConformingEngine requires dim=3, got "
+                    f"{tree.dimensions}"
+                ),
+            )
+        if not getattr(wrangler, "near_field_table", None):
+            return False, "no near_field_table supplied"
+        if getattr(wrangler, "is_complex", False):
+            # Complex Helmholtz uses standard List-1 path cleanly when real-split
+            # far-field is active unless dtype is complex; fall back cleanly.
+            return (
+                False,
+                "complex Helmholtz far-field uses direct List-1 table coupling",
+            )
+        counts = to_host(wrangler.queue, tree.box_target_counts_nonchild)
+        box_levels = to_host(wrangler.queue, tree.box_levels)
+
+        def _taylor_filter(pk: _ParsedPDEKernel) -> str | None:
+            if pk.pde_kind not in ("laplace", "yukawa", "biharmonic", "stokeslet"):
+                return f"unsupported pde_kind={pk.pde_kind!r}"
+            if pk.tgt_deriv_order != 0 or pk.src_deriv_order != 0:
+                return (
+                    "derivatives are not supported in TaylorM2L "
+                    "PDE-conforming coupling"
+                )
+            return None
+
+        ok, reason, _ = BasePDEConformingEngine._check_common_compatibility(
+            wrangler,
+            device_tree=tree,
+            root_extent=float(tree.root_extent),
+            dim=3,
+            counts=np.asarray(counts),
+            box_levels=np.asarray(box_levels),
+            target_filter=_taylor_filter,
+        )
+        return ok, reason
+
+    def _ensure_setup(self) -> None:
+        """Build shared List-1 orbit tables, Chebyshev P2M, and fused L2P."""
+        if self._setup_done:
+            return
+
+        w: TaylorM2LFarFieldEngine = self.wrangler
+        cfg = self.config
+        queue = w.queue
+        tree = w.tree
+        trav = w.traversal
+        dtype = np.dtype(w.dtype)
+        far_dt = np.dtype(w.work_dtype)
+        kkw = w.kernel_extra_kwargs or {}
+
+        trav_tboxes_host, trav_nstarts_host, trav_nlists_host, nlists_dev = (
+            _resolve_list1_traversal_arrays(trav, tree, queue, cfg.traversal_mode)
+        )
+
+        def _probe_basis(
+            loc_h: Any,
+            base_knl: Any,
+            pts_c_unit: np.ndarray,
+            _deg_h: int,
+            _n_tgt_h: int,
+            b_l: float | None,
+            lv: int | None,
+        ) -> np.ndarray:
+            ext = 1.0 if (lv is None or b_l is None) else float(b_l)
+            pts_scaled = ext * pts_c_unit
+            mat = _eval_conforming_taylor_basis_numpy(
+                loc_h,
+                base_knl,
+                pts_scaled,
+                ext,
+                kernel_extra_kwargs=kkw,
+                out_dtype=np.dtype(np.float64),
+            )
+            if mat is None:
+                raise RuntimeError(
+                    "analytic NumPy conforming Taylor probe failed for TaylorM2L"
+                )
+            return np.ascontiguousarray(mat, dtype=np.float64)
+
+        common = self._setup_common(
+            device_tree=tree,
+            root_extent=float(tree.root_extent),
+            nsources=int(tree.nsources),
+            dim=3,
+            dtype=dtype,
+            inv_scale_factor=1.0,
+            raw_counts=to_host(queue, tree.box_target_counts_nonchild),
+            box_centers_host=np.asarray(to_host(queue, tree.box_centers)),
+            box_levels_host=np.asarray(to_host(queue, tree.box_levels)),
+            box_starts_tgt_host=np.asarray(to_host(queue, tree.box_target_starts)),
+            box_starts_src_host=np.asarray(to_host(queue, tree.box_source_starts)),
+            trav_tboxes_host=trav_tboxes_host,
+            trav_nstarts_host=trav_nstarts_host,
+            trav_nlists_host=trav_nlists_host,
+            nlists_dev=nlists_dev,
+            probe_conforming_basis=_probe_basis,
+            engine_name="TaylorM2LPDEConformingEngine",
+        )
+
+        pts_c_unit = common["pts_c_unit"]
+        w_c_unit = common["w_c_unit"]
+        v_src = common["V_src"]
+        h_par = common["tgt_par"]
+        p_h_unit = common["P_H_base_unit"]
+        v_h_unit = common["V_H_base_unit"]
+        p_h_by_lev = common["P_H_base_by_lev"]
+        v_h_by_lev = common["V_H_base_by_lev"]
+
+        x_u, y_u, z_u = pts_c_unit[0], pts_c_unit[1], pts_c_unit[2]
+
+        if self.is_homogeneous:
+            bas_u = w.basis_for_level(0)
+            b_mat_u = eval_taylor_basis(bas_u, x_u, y_u, z_u)
+            p2m_unit = np.ascontiguousarray(
+                (b_mat_u.T * w_c_unit[None, :]) @ v_src, dtype=far_dt
+            )
+            pmat_u = _pack_parity_matrix(queue, p2m_unit)
+            for lv in self._active_src_levels:
+                b_l = float(tree.root_extent) * (0.5**lv)
+                self._p2m_by_lev[lv] = (pmat_u, float(b_l**3))
+        else:
+            for lv in self._active_src_levels:
+                b_l = float(tree.root_extent) * (0.5**lv)
+                bas_lv = w.basis_for_level(lv)
+                b_mat_lv = eval_taylor_basis(bas_lv, x_u, y_u, z_u)
+                p2m_lv = np.ascontiguousarray(
+                    ((b_l**3) * (b_mat_lv.T * w_c_unit[None, :])) @ v_src,
+                    dtype=far_dt,
+                )
+                self._p2m_by_lev[lv] = (_pack_parity_matrix(queue, p2m_lv), 1.0)
+
+        st0 = self._target_states[0]
+        l2p_by_lev: dict[int, dict[str, Any]] = {}
+        unit_l2p_entry: dict[str, Any] | None = None
+        for lv in self._active_tgt_levels:
+            if self.is_homogeneous and unit_l2p_entry is not None:
+                l2p_by_lev[lv] = unit_l2p_entry
+                continue
+
+            bas_lv = w.basis_for_level(lv)
+            t_pars = bas_lv.parities.tolist()
+            v_loc = eval_taylor_basis(bas_lv, x_u, y_u, z_u)
+            p_h = p_h_unit if self.is_homogeneous else p_h_by_lev[lv]
+            v_h = v_h_unit if self.is_homogeneous else v_h_by_lev[lv]
+            assert p_h is not None and v_h is not None
+
+            d_mat = _sparsify_projected_matrix(
+                _mask_cross_parity(p_h @ v_loc, h_par, t_pars), v_h, w_c_unit
+            )
+            d_pmat = _pack_parity_matrix(
+                queue, d_mat.astype(self.dtype, copy=False), tol=0.0
+            )
+            tail_oct_dev = None
+            if not cfg.truncate_l2p:
+                m_rem = v_loc - v_h @ d_mat
+                max_v = max(float(np.max(np.abs(v_loc))), 1.0)
+                if float(np.max(np.abs(m_rem))) > 1e-13 * max_v:
+                    tail_oct_dev = self._fold_and_pack_octant(
+                        m_rem,
+                        t_pars,
+                        self.dtype,
+                        verify_tol=_residual_fold_tol(m_rem, v_loc, v_h, d_mat),
+                    )
+            entry = {"D_pmat": d_pmat, "tail_oct_pmat": tail_oct_dev}
+            if self.is_homogeneous:
+                unit_l2p_entry = entry
+            l2p_by_lev[lv] = entry
+
+        st0.l2p_by_lev = l2p_by_lev
+        self._setup_done = True
+
+    def form_multipoles(
+        self,
+        level_start_source_box_nrs: Any,
+        source_boxes: Any,
+        src_weights: Any,
+    ) -> tuple[list[Any], SumpyTimingFuture]:
+        """Form Cartesian Taylor multipoles from Chebyshev-encoded sources."""
+        self._ensure_setup()
+        w: TaylorM2LFarFieldEngine = self.wrangler
+        queue = w.queue
+        t0 = cl.enqueue_marker(queue)
+        mpoles = w.multipole_expansion_zeros()
+
+        src_w0 = src_weights[0].with_queue(queue)
+        src_raw_dev, src_act_dev, evt = self._encode_src_modes(
+            src_w0, is_weighted=True
+        )
+        self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = None
+        if self.config.reuse_encoded_src and getattr(
+            w, "_pde_driver_pass_active", False
+        ):
+            src_raw_dev.add_event(evt)
+            src_act_dev.add_event(evt)
+            self._cached_src_raw = src_raw_dev
+            self._cached_src_act = src_act_dev
+            self._cached_src_w0_dev = src_w0
+
+        far_dt = np.dtype(w.work_dtype)
+        if np.dtype(src_act_dev.dtype) != far_dt:
+            evt.wait()
+            src_act_far = src_act_dev.with_queue(queue).astype(far_dt, queue=queue)
+            evt = cl.enqueue_marker(
+                queue, wait_for=list(getattr(src_act_far, "events", ())) or None
+            )
+        else:
+            src_act_far = src_act_dev
+
+        lstarts = np.asarray(
+            to_host(queue, level_start_source_box_nrs), dtype=np.int64
+        )
+        sboxes = np.asarray(to_host(queue, source_boxes), dtype=np.int32)
+
+        for lev in range(w.nlevels):
+            s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+            if s0 == s1:
+                continue
+            lev_start_ibox = int(w._level_start_box_nrs[lev])
+            mp_view = mpoles[lev]
+            if lev not in self._p2m_box_cache:
+                lev_boxes = sboxes[s0:s1]
+                act_ids = self._box_to_active[lev_boxes].astype(np.int32)
+                dst_ids = (lev_boxes - lev_start_ibox).astype(np.int32)
+                _, vol_scale_init = self._p2m_by_lev[lev]
+                box_sc_cached = (
+                    cla.to_device(
+                        queue,
+                        np.full(int(dst_ids.size), vol_scale_init, dtype=far_dt),
+                    )
+                    if vol_scale_init != 1.0
+                    else None
+                )
+                self._p2m_box_cache[lev] = (
+                    cla.to_device(queue, np.ascontiguousarray(act_ids)),
+                    cla.to_device(queue, np.ascontiguousarray(dst_ids)),
+                    box_sc_cached,
+                )
+            act_ids_dev, dst_ids_dev, box_sc_dev = self._p2m_box_cache[lev]
+            pmat, _ = self._p2m_by_lev[lev]
+            n_lv = int(dst_ids_dev.size)
+            evt = self._run_parity_matvec(
+                src_act_far,
+                pmat,
+                mp_view,
+                n_boxes=n_lv,
+                src_idx_dev=act_ids_dev,
+                dst_idx_dev=dst_ids_dev,
+                box_scale_dev=box_sc_dev,
+                accumulate=False,
+                wait_for=[evt],
+            )
+            mp_view.add_event(evt)
+
+        return mpoles, SumpyTimingFuture(
+            queue, [], markers=(t0, cl.enqueue_marker(queue, wait_for=[evt]))
+        )
+
+    def eval_direct(
+        self, mode_coefs: Any, *, defer_decode: bool = False
+    ) -> tuple[Any, SumpyTimingFuture]:
+        """Evaluate near-field List 1 via Wave-9d :math:`B_3` orbit-resident
+        engine."""
+        self._ensure_setup()
+        w: TaylorM2LFarFieldEngine = self.wrangler
+        queue = w.queue
+        t0 = cl.enqueue_marker(queue)
+
+        can_reuse = (
+            self.config.reuse_encoded_src
+            and getattr(w, "_pde_driver_pass_active", False)
+            and self._cached_src_act is not None
+            and self._cached_src_raw is not None
+            and self._cached_src_w0_dev is not None
+        )
+        f_dev = (
+            mode_coefs.with_queue(queue)
+            if isinstance(mode_coefs, cla.Array)
+            else cla.to_device(
+                queue, np.ascontiguousarray(mode_coefs, dtype=w.dtype)
+            )
+        )
+        if (
+            can_reuse
+            and self.config.verify_reuse_encoded_src
+            and not getattr(w, "_pde_canonical_src_weights", False)
+        ):
+            assert self._cached_src_w0_dev is not None
+            diff_max, ref_max = run_verify_canonical_weights(
+                queue,
+                self._cached_src_w0_dev,
+                f_dev,
+                self._box_gidx_c_dev,
+                self._inv_w_unit_f64_dev,
+                self._act_inv_vol_f64_dev,
+                transform=self.config.transform,
+                allocator=self._mem_pool,
+            )
+            is_narrow = np.dtype(f_dev.dtype) == np.dtype(np.float32)
+            can_reuse = diff_max <= (
+                (1e-5 if is_narrow else 1e-12) * max(ref_max, 1.0)
+                + (1e-6 if is_narrow else 1e-13)
+            )
+
+        cached_raw, cached_act = self._cached_src_raw, self._cached_src_act
+        self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = None
+        if can_reuse:
+            assert cached_raw is not None and cached_act is not None
+            src_raw_dev, src_act_dev = cached_raw, cached_act
+            reuse_evts = collect_events(None, src_raw_dev, src_act_dev)
+            evt = cl.enqueue_marker(queue, wait_for=reuse_evts or None)
+        else:
+            src_raw_dev, src_act_dev, evt = self._encode_src_modes(
+                f_dev, is_weighted=False
+            )
+
+        pot_arr = cla.zeros(
+            queue,
+            (int(w.tree.ntargets),),
+            dtype=self.dtype,
+            allocator=self._mem_pool,
+        )
+        st0 = self._target_states[0]
+        u_h, evt = self._eval_direct_target(
+            st0,
+            src_raw_dev,
+            src_act_dev,
+            pot_arr,
+            defer_decode=defer_decode,
+            evt=evt,
+        )
+        pot_arr.add_event(evt)
+        self._pending_h_accum = [u_h] if (defer_decode and u_h is not None) else None
+        if src_raw_dev is not src_act_dev:
+            del src_raw_dev
+        del src_act_dev
+        self._mem_pool.free_held()
+        out = obj_array_1d([pot_arr])
+        return out, SumpyTimingFuture(
+            queue, [], markers=(t0, cl.enqueue_marker(queue, wait_for=[evt]))
+        )
+
+    def eval_locals(
+        self,
+        level_start_target_box_nrs: Any,
+        target_boxes: Any,
+        local_exps: list[Any],
+        *,
+        out_pot: Any = None,
+    ) -> tuple[Any, SumpyTimingFuture]:
+        """Fuse Cartesian Taylor local expansions into :math:`\\mathcal{H}_p` and
+        decode once.
+        """
+        self._ensure_setup()
+        w: TaylorM2LFarFieldEngine = self.wrangler
+        queue = w.queue
+        alloc = self._mem_pool
+        plan = self.plan
+        t0 = cl.enqueue_marker(queue)
+
+        lstarts = np.asarray(
+            to_host(queue, level_start_target_box_nrs), dtype=np.int64
+        )
+        tboxes_host = np.asarray(to_host(queue, target_boxes), dtype=np.int32)
+
+        pending_in = self._pending_h_accum
+        self._pending_h_accum = None
+        accumulate_pot = out_pot is not None
+        if accumulate_pot:
+            pot = out_pot
+            pot_arr = (
+                pot[0]
+                if (isinstance(pot, np.ndarray) and pot.dtype == object)
+                else pot
+            )
+        else:
+            pot_arr = cla.zeros(
+                queue, (int(w.tree.ntargets),), dtype=self.dtype, allocator=alloc
+            )
+            pot = obj_array_1d([pot_arr])
+
+        st0 = self._target_states[0]
+        u_h = (
+            pending_in[0]
+            if pending_in is not None
+            else cla.zeros(
+                queue,
+                (plan.n_tboxes, self.n_tgt_H),
+                dtype=self.dtype,
+                allocator=alloc,
+            )
+        )
+        evt = cl.enqueue_marker(queue, wait_for=collect_events(None, u_h) or None)
+        extra_tail_by_lev: dict[int, Any] = {}
+        keep_alive: list[cla.Array] = []
+
+        for lev in range(w.nlevels):
+            s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+            if s0 == s1:
+                continue
+            loc_view = local_exps[lev]
+            lev_start_ibox = int(w._level_start_box_nrs[lev])
+            if lev not in self._l2p_box_cache:
+                self._l2p_box_cache[lev] = self._build_l2p_level_box_cache(
+                    tboxes_host[s0:s1], lev_start_ibox, loc_ids_on_device=True
+                )
+            tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev = self._l2p_box_cache[lev]
+            n_lv = int(tgt_pos_dev.size)
+            if n_lv == 0:
+                continue
+            loc_in = (
+                loc_view
+                if np.dtype(loc_view.dtype) == self.dtype
+                else loc_view.astype(self.dtype, queue=queue)
+            )
+            if loc_in is not loc_view:
+                keep_alive.append(loc_in)
+            info = st0.l2p_by_lev[lev]
+            evt = self._run_parity_matvec(
+                loc_in,
+                info["D_pmat"],
+                u_h,
+                n_boxes=n_lv,
+                src_idx_dev=loc_ids_dev,
+                dst_idx_dev=tgt_pos_dev,
+                accumulate=True,
+                wait_for=collect_events([evt], loc_in),
+            )
+            if info["tail_oct_pmat"] is not None:
+                loc_lv_h = loc_in.get(queue=queue)[loc_ids_dev.get(queue=queue)]
+                loc_lv_dev = cla.to_device(queue, np.ascontiguousarray(loc_lv_h))
+                keep_alive.append(loc_lv_dev)
+                extra_tail_by_lev[lev] = (
+                    loc_lv_dev,
+                    info["tail_oct_pmat"],
+                    tgt_pos_dev,
+                    tgt_gidx_lv_dev,
+                )
+
+        decode_wait = collect_events([evt], *([pot_arr] if accumulate_pot else ()))
+        assert isinstance(pot_arr, cla.Array)
+        evt = self._decode_u_H_to_pot(
+            u_h,
+            pot_arr,
+            accumulate=accumulate_pot,
+            extra_tail_by_lev=extra_tail_by_lev or None,
+            wait_for=decode_wait,
+        )
+        del u_h
+        extra_tail_by_lev.clear()
+        keep_alive.clear()
+        pot_arr.add_event(evt)
+        self._mem_pool.free_held()
+        return pot, SumpyTimingFuture(
+            queue, [], markers=(t0, cl.enqueue_marker(queue, wait_for=[evt]))
+        )
+
+
+class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
+    """Wave-11 Symbolic Cartesian Taylor 6-Cone Volume FMM Engine.
+
+    Combines universal PDE-compressed Cartesian Taylor expansions (Laplace,
+    Yukawa, Helmholtz, Biharmonic, Stokeslet, Elasticity, and arbitrary
+    symbolic :mod:`sumpy` kernels) with:
+
+    1. 8x-reduced :math:`B_3` Walsh--Hadamard octant butterfly ``M2M``/``L2L``,
+    2. Exact degree-block Cartesian axis swaps (:math:`\\pm z \\leftrightarrow \\pm
+       y, \\pm x`),
+    3. Two pluggable :math:`O(p^2)` 6-cone M2L engines sharing one checked Loopty
+       runtime: flagship register-resident ``m2l_mode="monomial_exp"`` (zero
+       special functions, separable 5-scalar shifts, symbolic Biharmonic
+       :math:`-\\partial_\\lambda` lifting) and universal ``m2l_mode="svd"``
+       (cached 32-quadrant parity-blocked SVD for every symbolic kernel).
+    """
+
+    def __init__(
+        self,
+        queue: cl.CommandQueue,
+        tree_or_plan: NativeFMMPlan | NativeTraversalAdapter | Any,
+        *,
+        quad_order: int,
+        near_field_table: Any = None,
+        config: TaylorM2LConfig | None = None,
+        dtype: Any = np.float64,
+        kernel: Any = None,
+        kernel_extra_kwargs: dict | None = None,
+        list1_extra_kwargs: dict | None = None,
+    ) -> None:
+        """Initialize the Wave-11 Cartesian Taylor 6-cone FMM engine on *queue*."""
+        self.queue = _resolve_queue(queue, tree_or_plan, None)
+        self.config = TaylorM2LConfig() if config is None else config
+        self.quad_order = int(quad_order)
+        self.potential_kind = 1
+        self.source_extra_kwargs: dict[str, Any] = {}
+        self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(self.queue))
+
+        self.parsed_kernel: ParsedTaylorKernel = parse_taylor_kernel(
+            kernel=kernel,
+            kernel_type=self.config.kernel_type,
+            kappa=self.config.kappa,
+            helmholtz_k=self.config.helmholtz_k,
+            kernel_extra_kwargs=kernel_extra_kwargs,
+        )
+        self.kernel = self.parsed_kernel.kernel
+        self.kernel_extra_kwargs = dict(self.parsed_kernel.kernel_extra_kwargs)
+        self.is_complex: bool = self.parsed_kernel.is_complex
+        self.dtype = np.dtype(
+            np.complex128
+            if (self.is_complex and np.dtype(dtype).kind != "c")
+            else dtype
+        )
+        self.real_dtype = np.dtype(
+            np.float32
+            if (self.dtype.itemsize <= 8 and self.is_complex)
+            or (not self.is_complex and self.dtype.itemsize <= 4)
+            else np.float64
+        )
+        self.tree_indep = _TaylorTreeIndepProxy([self.kernel])
+
+        # Resolve M2L mode
+        if self.config.m2l_mode == "auto":
+            if self.parsed_kernel.kind in ("laplace", "yukawa", "biharmonic"):
+                self.m2l_mode: Literal["monomial_exp", "svd"] = "monomial_exp"
+            else:
+                self.m2l_mode = "svd"
+        else:
+            if (
+                self.config.m2l_mode == "monomial_exp"
+                and self.parsed_kernel.kind
+                not in (
+                    "laplace",
+                    "yukawa",
+                    "biharmonic",
+                )
+            ):
+                raise ValueError(
+                    "m2l_mode='monomial_exp' supports laplace, yukawa, and "
+                    "biharmonic; use m2l_mode='svd' or 'auto' for "
+                    f"{self.parsed_kernel.kind!r}"
+                )
+            self.m2l_mode = cast(
+                Literal["monomial_exp", "svd"], self.config.m2l_mode
+            )
+
+        # Build or reuse Wave-9c NativeFMMPlan
+        if isinstance(tree_or_plan, NativeFMMPlan):
+            self.native_plan: NativeFMMPlan = tree_or_plan
+        else:
+            self.native_plan = build_native_fmm_plan(
+                tree_or_plan,
+                traversal_mode=cast(Any, self.config.traversal_mode),
+                queue=self.queue,
+                transform=self.config.transform,
+            )
+        self.traversal: NativeTraversalAdapter = self.native_plan.traversal
+        self.tree: Any = self.traversal.tree
+        self.geometry: NativeTreeGeometry = self.native_plan.geometry
+        if int(self.geometry.dim) != 3:
+            raise ValueError(
+                f"TaylorM2LFarFieldEngine supports 3D trees only, got "
+                f"dim={self.geometry.dim}"
+            )
+        if not getattr(self.tree, "sources_are_targets", False):
+            raise ValueError(
+                "TaylorM2LFarFieldEngine requires tree.sources_are_targets=True"
+            )
+        self.nlevels: int = int(self.traversal.nlevels)
+        self.nboxes: int = int(self.geometry.n_boxes)
+        self._level_start_box_nrs: np.ndarray = np.asarray(
+            to_host(self.queue, self.tree.level_start_box_nrs), dtype=np.int64
+        )
+        self._root_extent: float = float(self.tree.root_extent)
+
+        # Resolve precision tier (fp64 / fp32 / fp16_mixed)
+        policy = (
+            DEFAULT_PRECISION_POLICY
+            if self.config.precision_policy is None
+            else self.config.precision_policy
+        )
+        # Biharmonic monomial_exp subtracts C_const ~ 150 from r ~ 2 (~2.5 digits
+        # of cancellation), so auto-precision tightens its tol budget by 1e-2.
+        eff_prec_tol = (
+            float(self.config.tol) * 1e-2
+            if (
+                self.m2l_mode == "monomial_exp"
+                and self.parsed_kernel.kind == "biharmonic"
+                and self.config.precision == "auto"
+            )
+            else float(self.config.tol)
+        )
+        self.precision_report: PrecisionReport = resolve_precision(
+            self.config.precision,
+            eps=eff_prec_tol,
+            has_fp16=True,
+            dtype=self.real_dtype,
+            is_complex=self.is_complex,
+            policy=policy,
+        )
+        self._use_fp16_e2e: bool = (
+            not self.is_complex
+            and self.m2l_mode == "monomial_exp"
+            and self.parsed_kernel.kind != "biharmonic"
+            and (
+                self.precision_report.resolved in ("fp16", "mixed")
+                or self.config.precision in ("fp16_mixed", "fp16", "mixed")
+            )
+        )
+        if self.precision_report.resolved == "fp64" and not self._use_fp16_e2e:
+            self.precision_mode: str = "fp64"
+            self.work_dtype: np.dtype[Any] = np.dtype(np.float64)
+        elif self._use_fp16_e2e:
+            self.precision_mode = "fp16_mixed"
+            self.work_dtype = np.dtype(np.float32)
+        else:
+            self.precision_mode = "fp32"
+            self.work_dtype = np.dtype(np.float32)
+
+        # Expansion order p and compressed mode count
+        ref_lev = min(2, max(0, self.nlevels - 1))
+        max_param_b = self.parsed_kernel.param_at_extent(
+            self._root_extent * (0.5**ref_lev)
+        )
+        self.order: int = (
+            select_taylor_m2l_order(
+                self.config.tol,
+                kind=self.parsed_kernel.kind,
+                param_b=max_param_b,
+            )
+            if self.config.order is None
+            else int(self.config.order)
+        )
+        self._ref_basis: TaylorBasisSpec = self.basis_for_level(ref_lev)
+        self.n_modes: int = self._ref_basis.n_modes
+
+        # Shared static device tables for octant Walsh-Hadamard M2M/L2L
+        wh_h = walsh_hadamard_8().astype(self.work_dtype)
+        self._wh_signs_dev = cla.to_device(self.queue, np.ascontiguousarray(wh_h))
+        par_xor = np.bitwise_xor(
+            self._ref_basis.parities[:, None], self._ref_basis.parities[None, :]
+        ).astype(np.int32)
+        self._par_xor_dev = cla.to_device(self.queue, np.ascontiguousarray(par_xor))
+
+        # Caches
+        self._mono_ops_cache: dict[tuple[Any, ...], MonomialLevelDeviceOps] = {}
+        self._svd_ops_cache: dict[tuple[Any, ...], SVDLevelDeviceOps] = {}
+        self._all_list2_pairs: tuple[np.ndarray, np.ndarray] | None = None
+        self._m2l_plans: dict[int, LevelM2LPlan] = {}
+        self._hier_plans: dict[int, LevelHierarchyPlan] = {}
+        self._leaf_gidx_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array]] = {}
+        self._p2m_mat_cache: dict[int, cla.Array] = {}
+        self._l2p_mat_cache: dict[int, cla.Array] = {}
+        self._list3_plan_cache: dict[int, List34LevelPlan] = {}
+        self._list4_plan_cache: dict[tuple[int, int], Any] = {}
+        self._list4_plan: List34LevelPlan | None = None
+        self._list4_plan_built: bool = False
+        self._pde_accumulate_pot: Any = None
+        self._driver_skip_empty_stage_alloc = False
+        self._last_stage_zero = False
+
+        # Pre-warm reference M2L operators at ref_lev for telemetry & fast first call
+        ref_b = self._root_extent * (0.5**ref_lev)
+        if self.m2l_mode == "monomial_exp":
+            self._ref_mono_ops: MonomialLevelDeviceOps | None = (
+                upload_monomial_level_ops(
+                    self.queue,
+                    self.order,
+                    self.parsed_kernel.kind,
+                    ref_b,
+                    self.parsed_kernel.param,
+                    self.config.tol,
+                    self.work_dtype,
+                    self._mono_ops_cache,
+                )
+            )
+            self._ref_svd_ops: SVDLevelDeviceOps | None = None
+        else:
+            self._ref_mono_ops = None
+            self._ref_svd_ops = upload_svd_level_ops(
+                self.queue,
+                self.order,
+                self.parsed_kernel,
+                ref_b,
+                self.config.tol,
+                self.work_dtype,
+                self._svd_ops_cache,
+            )
+
+        # Optional List 1 near-field table & Wave-9d PDE-conforming leaf engine
+        self._has_near_field = near_field_table is not None
+        self._pde_conforming_engine: TaylorM2LPDEConformingEngine | None = None
+        self._pde_conforming_arg: Any = self.config.pde_conforming
+        self._pde_conforming_auto: bool = self.config.pde_conforming == "auto"
+        self._pde_defer_list1_decode = False
+        self._pde_driver_pass_active = False
+        self._pde_canonical_src_weights = False
+
+        if self._has_near_field:
+            self._init_nearfield_and_list4(
+                near_field_table=near_field_table,
+                tree=self.tree,
+                traversal=self.traversal,
+                queue=self.queue,
+                source_extra_kwargs=None,
+                kernel_extra_kwargs=self.kernel_extra_kwargs,
+                list1_extra_kwargs=list1_extra_kwargs,
+                list4_upsampling=self.config.list4_upsampling,
+                assemble_mixed_screened=False,
+            )
+            pde_arg = self.config.pde_conforming
+            if pde_arg == "auto" or pde_arg is True:
+                pde_cfg: Any = PDEConformingConfig(
+                    precision=self.precision_mode,
+                    precision_tol=self.config.tol,
+                    precision_policy=self.config.precision_policy,
+                    transform=self.config.transform,
+                    traversal_mode=cast(Any, self.config.traversal_mode),
+                    orbit_resident_tables="auto",
+                )
+            elif isinstance(pde_arg, dict):
+                merged = dict(pde_arg)
+                merged.setdefault("precision", self.precision_mode)
+                merged.setdefault("precision_tol", self.config.tol)
+                merged.setdefault("transform", self.config.transform)
+                merged.setdefault("traversal_mode", self.config.traversal_mode)
+                pde_cfg = PDEConformingConfig(**merged)
+            else:
+                pde_cfg = pde_arg
+
+            self._init_pde_conforming(
+                pde_cfg, TaylorM2LPDEConformingEngine, backend_label="TaylorM2L"
+            )
+        else:
+            self._init_list4_upsampling(self.config.list4_upsampling, 3)
+            self._init_nearfield_caches(list1_extra_kwargs)
+
+    def basis_for_level(self, level: int) -> TaylorBasisSpec:
+        """Return the canonical
+        :class:`~volumential.fmm.taylor_m2l.basis.TaylorBasisSpec` for *level*.
+        """
+        b_l = self._root_extent * (0.5 ** int(level))
+        return build_taylor_basis(
+            self.order,
+            pde_order=self.parsed_kernel.pde_order,
+            sigma_b=self.parsed_kernel.sigma_at_extent(b_l),
+        )
+
+    def memory_metrics(self) -> dict[str, Any]:
+        """Return exact table-bytes-per-box and FLOP-to-byte telemetry."""
+        return compute_m2l_memory_metrics(
+            m2l_mode=self.m2l_mode,
+            order=self.order,
+            n_modes=self.n_modes,
+            dtype_bytes=int(self.work_dtype.itemsize),
+            monomial_ops=(
+                self._ref_mono_ops.ops if self._ref_mono_ops is not None else None
+            ),
+            svd_ops=(
+                self._ref_svd_ops.ops if self._ref_svd_ops is not None else None
+            ),
+            is_complex=self.is_complex,
+        )
+
+    # --- WranglerProtocol allocation & reordering ---
+
+    def multipole_expansion_zeros(self) -> _LevelExpansionList:
+        """Allocate per-level zeroed Cartesian Taylor multipole arrays."""
+        out = _LevelExpansionList()
+        for lev in range(self.nlevels):
+            n_lev = int(
+                self._level_start_box_nrs[lev + 1] - self._level_start_box_nrs[lev]
+            )
+            if self.is_complex:
+                out.append(
+                    _SplitComplexLevel(
+                        cla.zeros(
+                            self.queue,
+                            (n_lev, self.n_modes),
+                            dtype=self.work_dtype,
+                            allocator=self._mem_pool,
+                        ),
+                        cla.zeros(
+                            self.queue,
+                            (n_lev, self.n_modes),
+                            dtype=self.work_dtype,
+                            allocator=self._mem_pool,
+                        ),
+                    )
+                )
+            else:
+                out.append(
+                    cla.zeros(
+                        self.queue,
+                        (n_lev, self.n_modes),
+                        dtype=self.work_dtype,
+                        allocator=self._mem_pool,
+                    )
+                )
+        return out
+
+    def local_expansion_zeros(self) -> _LevelExpansionList:
+        """Allocate per-level zeroed Cartesian Taylor local arrays."""
+        return self.multipole_expansion_zeros()
+
+    def output_zeros(self) -> Any:
+        """Allocate zeroed potential output array in tree target order."""
+        return obj_array_1d(
+            [
+                cla.zeros(
+                    self.queue,
+                    (int(self.tree.ntargets),),
+                    dtype=self.dtype,
+                    allocator=self._mem_pool,
+                )
+            ]
+        )
+
+    def reorder_sources(self, source_array: FMMArray) -> FMMArray:
+        """Reorder *source_array* from user order to tree source order."""
+        dev = (
+            source_array.with_queue(self.queue)
+            if isinstance(source_array, cla.Array)
+            else cla.to_device(
+                self.queue, np.ascontiguousarray(source_array, dtype=self.dtype)
+            )
+        )
+        return dev[self.tree.user_source_ids]
+
+    def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
+        """Reorder *potentials* from tree target order to user target order."""
+        sids = self.tree.sorted_target_ids.with_queue(self.queue)
+        if isinstance(potentials, np.ndarray) and potentials.dtype == object:
+            return obj_array_1d([p.with_queue(self.queue)[sids] for p in potentials])
+        assert isinstance(potentials, cla.Array)
+        return potentials.with_queue(self.queue)[sids]
+
+    def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
+        """Cast reordered potentials to ``self.dtype``."""
+        if isinstance(potentials, np.ndarray) and potentials.dtype == object:
+            res = []
+            for p in potentials:
+                p_dev = p.with_queue(self.queue)
+                if np.dtype(p_dev.dtype) != self.dtype:
+                    p_dev = p_dev.astype(self.dtype, queue=self.queue)
+                res.append(p_dev)
+            return obj_array_1d(res) if len(res) > 1 else res[0]
+        assert isinstance(potentials, cla.Array)
+        p_dev = potentials.with_queue(self.queue)
+        if np.dtype(p_dev.dtype) != self.dtype:
+            p_dev = p_dev.astype(self.dtype, queue=self.queue)
+        return p_dev
+
+    def prepare_driver_inputs(
+        self,
+        traversal: Any,
+        src_weights: FMMArray,
+        src_func: FMMArray,
+        queue: Any,
+    ) -> tuple[Any, FMMArray, FMMArray, Any]:
+        """Ensure source arrays reside on ``self.queue``."""
+        q = self.queue
+        sw_dev = obj_array_1d(
+            [
+                s.with_queue(q)
+                if isinstance(s, cla.Array)
+                else cla.to_device(q, np.ascontiguousarray(s, dtype=self.dtype))
+                for s in src_weights
+            ]
+        )
+        sf_dev = obj_array_1d(
+            [
+                s.with_queue(q)
+                if isinstance(s, cla.Array)
+                else cla.to_device(q, np.ascontiguousarray(s, dtype=self.dtype))
+                for s in src_func
+            ]
+        )
+        return traversal, sw_dev, sf_dev, q
+
+    def validate_source_fields(
+        self, n_fields: int, *, list1_only: bool = False
+    ) -> None:
+        """Validate scalar source-field count."""
+        if not list1_only and int(n_fields) != 1:
+            raise ValueError(
+                f"TaylorM2LFarFieldEngine supports a single scalar source "
+                f"field, got {n_fields}"
+            )
+
+    # --- Leaf geometry, hierarchy, and M2L plan builders ---
+
+    def _get_leaf_box_gather_and_mats(
+        self, lev: int, lev_boxes_host: np.ndarray
+    ) -> tuple[cla.Array, cla.Array, cla.Array, cla.Array]:
+        """Build cached ``(box_gidx, dst_local_ids, p2m_mat, l2p_mat)`` for *lev*."""
+        if lev not in self._leaf_gidx_cache:
+            q = self.quad_order
+            n_q = q**3
+            box_starts = np.asarray(
+                to_host(self.queue, self.tree.box_source_starts), dtype=np.int64
+            )
+            box_centers = np.asarray(
+                to_host(self.queue, self.tree.box_centers), dtype=np.float64
+            )
+            sources = np.asarray(
+                [to_host(self.queue, c) for c in self.tree.sources], dtype=np.float64
+            )
+            b_l = self._root_extent * (0.5**lev)
+            xi_1d, _ = leggauss(q)
+            xi_u = 0.5 * xi_1d
+            strides = np.array([q * q, q, 1], dtype=np.int64)
+
+            n_lv = int(lev_boxes_host.size)
+            gidx = np.empty((n_lv, n_q), dtype=np.int32)
+            for idx_b, bid in enumerate(lev_boxes_host.tolist()):
+                s0 = int(box_starts[bid])
+                pts_rel = (
+                    sources[:, s0 : s0 + n_q] - box_centers[:, bid : bid + 1]
+                ) / b_l
+                c_pos = sum(
+                    np.argmin(np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1)
+                    * strides[ax]
+                    for ax in range(3)
+                )
+                inv_p = np.empty(n_q, dtype=np.int32)
+                inv_p[c_pos] = np.arange(s0, s0 + n_q, dtype=np.int32)
+                gidx[idx_b] = inv_p
+
+            lev_start = int(self._level_start_box_nrs[lev])
+            dst_ids = (lev_boxes_host - lev_start).astype(np.int32)
+            self._leaf_gidx_cache[lev] = (
+                cla.to_device(self.queue, np.ascontiguousarray(gidx)),
+                cla.to_device(self.queue, np.ascontiguousarray(dst_ids)),
+                cla.to_device(
+                    self.queue, np.ascontiguousarray(lev_boxes_host, dtype=np.int32)
+                ),
+            )
+
+        if lev not in self._p2m_mat_cache:
+            q = self.quad_order
+            xi_1d, _ = leggauss(q)
+            xi_u = 0.5 * xi_1d
+            grid = np.stack(
+                [g.ravel() for g in np.meshgrid(xi_u, xi_u, xi_u, indexing="ij")],
+                axis=0,
+            )
+            bas_lv = self.basis_for_level(lev)
+            b_mat = eval_taylor_basis(
+                bas_lv, grid[0], grid[1], grid[2]
+            )  # (n_q, n_modes)
+            # p2m_mat is (n_q, n_modes) so m is innermost!
+            self._p2m_mat_cache[lev] = cla.to_device(
+                self.queue, np.ascontiguousarray(b_mat, dtype=self.work_dtype)
+            )
+            # l2p_mat is (n_modes, n_q) so q is innermost!
+            self._l2p_mat_cache[lev] = cla.to_device(
+                self.queue, np.ascontiguousarray(b_mat.T, dtype=self.work_dtype)
+            )
+
+        gidx_dev, dst_dev, _ = self._leaf_gidx_cache[lev]
+        return gidx_dev, dst_dev, self._p2m_mat_cache[lev], self._l2p_mat_cache[lev]
+
+    def _get_hierarchy_plan(self, parent_level: int) -> LevelHierarchyPlan | None:
+        """Build or retrieve cached 8x octant-butterfly M2M/L2L plan."""
+        if parent_level in self._hier_plans:
+            return self._hier_plans[parent_level]
+
+        child_level = parent_level + 1
+        if child_level >= self.nlevels:
+            return None
+        p_start = int(self._level_start_box_nrs[parent_level])
+        p_stop = int(self._level_start_box_nrs[parent_level + 1])
+        c_start = int(self._level_start_box_nrs[child_level])
+        c_stop = int(self._level_start_box_nrs[child_level + 1])
+        if p_stop <= p_start or c_stop <= c_start:
+            return None
+
+        self.geometry.ensure_hierarchy()
+        assert self.geometry.parent_box_ids is not None
+        child_boxes = np.arange(c_start, c_stop, dtype=np.int32)
+        child_parents = self.geometry.parent_box_ids[child_boxes]
+        child_coords = self.geometry.box_coords[child_boxes]
+        child_octs = (
+            (1 - (child_coords[:, 0] & 1))
+            | ((1 - (child_coords[:, 1] & 1)) << 1)
+            | ((1 - (child_coords[:, 2] & 1)) << 2)
+        ).astype(np.int32)
+
+        uniq_parents, inv_p = np.unique(child_parents, return_inverse=True)
+        n_par = int(uniq_parents.size)
+        if n_par == 0:
+            return None
+
+        c_ids = np.zeros((n_par, 8), dtype=np.int32)
+        c_val = np.zeros((n_par, 8), dtype=self.work_dtype)
+        c_local = (child_boxes - c_start).astype(np.int32)
+        c_ids[inv_p, child_octs] = c_local
+        c_val[inv_p, child_octs] = self.work_dtype.type(1.0)
+        p_local = (uniq_parents - p_start).astype(np.int32)
+
+        b_child = self._root_extent * (0.5**child_level)
+        t_m2m_h = build_taylor_octant_m2m(
+            self.order,
+            pde_order=self.parsed_kernel.pde_order,
+            sigma_child=self.parsed_kernel.sigma_at_extent(b_child),
+        )
+        t_m2m_dev = cla.to_device(
+            self.queue, np.ascontiguousarray(t_m2m_h.T, dtype=self.work_dtype)
+        )
+        pars = self._ref_basis.parities
+        par_groups = [np.flatnonzero(pars == kp).astype(np.int32) for kp in range(8)]
+        k_par_max = max(int(g.size) for g in par_groups)
+        t_l2l_val_h = np.zeros((8, k_par_max, self.n_modes), dtype=self.work_dtype)
+        t_l2l_row_h = np.zeros((8, k_par_max, self.n_modes), dtype=np.int32)
+        for mu in range(self.n_modes):
+            p_mu = int(pars[mu])
+            for k in range(8):
+                rows = par_groups[k ^ p_mu]
+                nr = int(rows.size)
+                if nr > 0:
+                    t_l2l_val_h[k, :nr, mu] = t_m2m_h[rows, mu].astype(
+                        self.work_dtype, copy=False
+                    )
+                    t_l2l_row_h[k, :nr, mu] = rows
+
+        hplan = LevelHierarchyPlan(
+            parent_level=parent_level,
+            child_level=child_level,
+            n_parents=n_par,
+            n_active_children=int(child_boxes.size),
+            child_ids_dev=cla.to_device(self.queue, c_ids),
+            child_valid_dev=cla.to_device(self.queue, c_val),
+            parent_local_ids_dev=cla.to_device(self.queue, p_local),
+            active_child_parent_dev=cla.to_device(
+                self.queue, np.ascontiguousarray(inv_p, dtype=np.int32)
+            ),
+            active_child_oct_dev=cla.to_device(
+                self.queue, np.ascontiguousarray(child_octs, dtype=np.int32)
+            ),
+            active_child_dst_dev=cla.to_device(
+                self.queue, np.ascontiguousarray(c_local, dtype=np.int32)
+            ),
+            t_m2m_dev=t_m2m_dev,
+            t_l2l_val_dev=cla.to_device(
+                self.queue, np.ascontiguousarray(t_l2l_val_h)
+            ),
+            t_l2l_row_dev=cla.to_device(
+                self.queue, np.ascontiguousarray(t_l2l_row_h)
+            ),
+        )
+        self._hier_plans[parent_level] = hplan
+        return hplan
+
+    def _get_m2l_level_plan(self, level: int) -> LevelM2LPlan:
+        """Build or retrieve cached 6-cone M2L plan for *level*."""
+        plan_lv = self._m2l_plans.get(level)
+        if plan_lv is not None:
+            return plan_lv
+        b_l = self._root_extent * (0.5**level)
+        mono_ops: MonomialLevelDeviceOps | None = None
+        svd_ops: SVDLevelDeviceOps | None = None
+        if self.m2l_mode == "monomial_exp":
+            mono_ops = upload_monomial_level_ops(
+                self.queue,
+                self.order,
+                self.parsed_kernel.kind,
+                b_l,
+                self.parsed_kernel.param,
+                self.config.tol,
+                self.work_dtype,
+                self._mono_ops_cache,
+            )
+        else:
+            svd_ops = upload_svd_level_ops(
+                self.queue,
+                self.order,
+                self.parsed_kernel,
+                b_l,
+                self.config.tol,
+                self.work_dtype,
+                self._svd_ops_cache,
+            )
+
+        lstarts_totp = self.traversal._structural_host[
+            "level_start_target_or_target_parent_box_nrs"
+        ]
+        totp_all = self.traversal._structural_host["target_or_target_parent_boxes"]
+        totp_lev = totp_all[int(lstarts_totp[level]) : int(lstarts_totp[level + 1])]
+        if self._all_list2_pairs is None:
+            self._all_list2_pairs = (
+                self.native_plan.traversal_plan.query_list2_pairs(queue=None)
+            )
+        plan_lv = build_level_m2l_plan(
+            self.queue,
+            level,
+            self.geometry,
+            self.native_plan.traversal_plan,
+            self._level_start_box_nrs,
+            totp_lev,
+            monomial_ops=mono_ops,
+            svd_ops=svd_ops,
+            work_dtype=self.work_dtype,
+            use_merge_shift=bool(self.config.use_merge_shift),
+            need_all_cousins_csr=(
+                self.m2l_mode == "monomial_exp"
+                and self.parsed_kernel.kind == "biharmonic"
+            ),
+            all_list2_pairs=self._all_list2_pairs,
+        )
+        self._m2l_plans[level] = plan_lv
+        return plan_lv
+
+    # --- Upward Pass: P2M + M2M ---
+
+    def _split_real_imag_dev(
+        self, arr: cla.Array
+    ) -> tuple[cla.Array, cla.Array | None]:
+        """Return ``(re_dev, im_dev)`` cast to ``self.work_dtype``."""
+        if not self.is_complex:
+            if np.dtype(arr.dtype) != self.work_dtype:
+                arr = arr.astype(self.work_dtype, queue=self.queue)
+            return arr, None
+        h = np.asarray(to_host(self.queue, arr))
+        re_d = cla.to_device(
+            self.queue,
+            np.ascontiguousarray(np.real(h), dtype=self.work_dtype),
+            allocator=self._mem_pool,
+        )
+        im_d = cla.to_device(
+            self.queue,
+            np.ascontiguousarray(np.imag(h), dtype=self.work_dtype),
+            allocator=self._mem_pool,
+        )
+        return re_d, im_d
+
+    def form_multipoles(
+        self,
+        level_start_source_box_nrs: BoxIndexArray,
+        source_boxes: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """P2M: form PDE-compressed Cartesian Taylor multipoles at all source
+        leaves."""
+        self.validate_source_fields(len(src_weights), list1_only=False)
+        if (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and level_start_source_box_nrs
+            is self.traversal.level_start_source_box_nrs
+            and source_boxes is self.traversal.source_boxes
+        ):
+            return self._pde_conforming_engine.form_multipoles(
+                level_start_source_box_nrs, source_boxes, src_weights
+            )
+
+        t0 = cl.enqueue_marker(self.queue)
+        mpoles = self.multipole_expansion_zeros()
+        lstarts = np.asarray(
+            to_host(self.queue, level_start_source_box_nrs), dtype=np.int64
+        )
+        sboxes = np.asarray(to_host(self.queue, source_boxes), dtype=np.int32)
+        sw_re, sw_im = self._split_real_imag_dev(
+            src_weights[0].with_queue(self.queue)
+        )
+        spec_3 = (
+            ("T_val", self.work_dtype),
+            ("T_mat", self.work_dtype),
+            ("T_out", self.work_dtype),
+        )
+
+        evt = t0
+        for lev in range(self.nlevels):
+            s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+            if s0 == s1:
+                continue
+            lev_boxes = sboxes[s0:s1]
+            gidx_dev, dst_dev, p2m_mat_dev, _ = self._get_leaf_box_gather_and_mats(
+                lev, lev_boxes
+            )
+            if self.is_complex:
+                assert sw_im is not None
+                mp_c: _SplitComplexLevel = mpoles[lev]
+                evt = launch_2d(
+                    taylor_p2m_volume_schedule,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    int(lev_boxes.size),
+                    spec_3,
+                    {
+                        "src_weights": sw_re,
+                        "box_gidx": gidx_dev,
+                        "p2m_mat": p2m_mat_dev,
+                        "dst_idx": dst_dev,
+                        "mpole": mp_c.re,
+                    },
+                    wait_for=[evt],
+                )
+                evt = launch_2d(
+                    taylor_p2m_volume_schedule,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    int(lev_boxes.size),
+                    spec_3,
+                    {
+                        "src_weights": sw_im,
+                        "box_gidx": gidx_dev,
+                        "p2m_mat": p2m_mat_dev,
+                        "dst_idx": dst_dev,
+                        "mpole": mp_c.im,
+                    },
+                    wait_for=[evt],
+                )
+                mp_c.re.add_event(evt)
+                mp_c.im.add_event(evt)
+            else:
+                evt = launch_2d(
+                    taylor_p2m_volume_schedule,
+                    self.queue,
+                    self.config.transform,
+                    self.n_modes,
+                    int(lev_boxes.size),
+                    spec_3,
+                    {
+                        "src_weights": sw_re,
+                        "box_gidx": gidx_dev,
+                        "p2m_mat": p2m_mat_dev,
+                        "dst_idx": dst_dev,
+                        "mpole": mpoles[lev],
+                    },
+                    wait_for=[evt],
+                )
+                mpoles[lev].add_event(evt)
+
+        return mpoles, SumpyTimingFuture(
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        )
+
+    def _run_m2m_real_array(
+        self,
+        hplan: LevelHierarchyPlan,
+        mp_child: cla.Array,
+        mp_parent: cla.Array,
+        wait_for: Sequence[cl.Event],
+    ) -> cl.Event:
+        """Apply 8x octant Walsh--Hadamard M2M to one real array pair."""
+        dt = self.work_dtype
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        wh_buf = cla.empty(
+            self.queue,
+            (hplan.n_parents, 8, self.n_modes),
+            dtype=dt,
+            allocator=self._mem_pool,
+        )
+        evt = launch_2d(
+            taylor_octant_wh_forward_schedule,
+            self.queue,
+            self.config.transform,
+            self.n_modes,
+            hplan.n_parents,
+            spec_3,
+            {
+                "mpole_child": mp_child,
+                "child_ids": hplan.child_ids_dev,
+                "child_valid": hplan.child_valid_dev,
+                "wh_signs": self._wh_signs_dev,
+                "wh_buf": wh_buf,
+            },
+            wait_for=wait_for,
+        )
+        evt = launch_2d(
+            _m2m_acc_sched,
+            self.queue,
+            self.config.transform,
+            self.n_modes,
+            hplan.n_parents,
+            spec_3,
+            {
+                "wh_buf": wh_buf,
+                "t_m2m": hplan.t_m2m_dev,
+                "par_xor": self._par_xor_dev,
+                "dst_parent": hplan.parent_local_ids_dev,
+                "mpole_parent": mp_parent,
+            },
+            wait_for=[evt],
+        )
+        mp_parent.add_event(evt)
+        del wh_buf
+        return evt
+
+    def coarsen_multipoles(
+        self,
+        level_start_source_parent_box_nrs: BoxIndexArray,
+        source_parent_boxes: BoxIndexArray,
+        mpoles: Any,
+    ) -> StageResult:
+        """M2M: translate child multipoles upward via 8x octant Walsh--Hadamard
+        butterfly.
+        """
+        _ = (level_start_source_parent_box_nrs, source_parent_boxes)
+        t0 = cl.enqueue_marker(self.queue)
+        evt = t0
+        for parent_lev in range(self.nlevels - 2, 1, -1):
+            hplan = self._get_hierarchy_plan(parent_lev)
+            if hplan is None:
+                continue
+            if self.is_complex:
+                evt = self._run_m2m_real_array(
+                    hplan, mpoles[hplan.child_level].re, mpoles[parent_lev].re, [evt]
+                )
+                evt = self._run_m2m_real_array(
+                    hplan, mpoles[hplan.child_level].im, mpoles[parent_lev].im, [evt]
+                )
+            else:
+                evt = self._run_m2m_real_array(
+                    hplan, mpoles[hplan.child_level], mpoles[parent_lev], [evt]
+                )
+        self._mem_pool.free_held()
+        return mpoles, SumpyTimingFuture(
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        )
+
+    # --- Near Field: List 1 ---
+
+    def eval_direct(
+        self,
+        target_boxes: BoxIndexArray,
+        neighbor_sources_starts: BoxIndexArray,
+        neighbor_sources_lists: BoxIndexArray,
+        *args: Any,
+    ) -> StageResult:
+        """List 1: evaluate near-field via Wave-9d PDE-conforming or table
+        backend."""
+        src_func = args[0]
+        if (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and target_boxes is self.traversal.target_boxes
+        ):
+            return self._pde_conforming_engine.eval_direct(
+                src_func, defer_decode=bool(self._pde_defer_list1_decode)
+            )
+        if not self._has_near_field:
+            return self.output_zeros(), None
+
+        knl_repr = repr(self.kernel)
+        tables = self.near_field_table[knl_repr]
+        table_root_extent = tables[0].source_box_extent
+        table_starting_level = int(
+            np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
+        )
+        pot_arr = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
+        t0 = cl.enqueue_marker(self.queue)
+        pot_arr, evt = apply_list1_tables(
+            self,
+            queue=self.queue,
+            tree=self.tree,
+            out_pot=pot_arr,
+            out_kernel=self.kernel,
+            near_field_tables=tables,
+            list1_extra_kwargs=self.list1_extra_kwargs,
+            table_root_extent=table_root_extent,
+            table_starting_level=table_starting_level,
+            target_boxes=target_boxes,
+            neighbor_source_boxes_starts=neighbor_sources_starts,
+            neighbor_source_boxes_lists=neighbor_sources_lists,
+            mode_coefs=src_func,
+        )
+        return obj_array_1d([pot_arr]), SumpyTimingFuture(
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        )
+
+    # --- Far Field: Pluggable 6-Cone M2L (monomial_exp & svd) ---
+
+    def _run_level_monomial_exp_m2l(
+        self,
+        plan_lv: LevelM2LPlan,
+        mp_lev: cla.Array,
+        loc_lev: cla.Array,
+        wait_for: Sequence[cl.Event],
+    ) -> cl.Event:
+        """Execute flagship register-resident ``monomial_exp`` 6-cone M2L."""
+        assert plan_lv.monomial_ops is not None
+        mdev = plan_lv.monomial_ops
+        ops = mdev.ops
+        queue = self.queue
+        alloc = self._mem_pool
+        tf = self.config.transform
+        dt = self.work_dtype
+        n_b = plan_lv.n_src_lev
+        n_modes = self.n_modes
+        n_gamma = ops.n_gamma
+        n_ch = ops.n_ch
+        n_rad = ops.n_rad_slots
+        n_lam = ops.rule.n_lam
+        n_f = n_gamma * n_rad * n_ch
+        is_bih = ops.n_gamma == 4
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        one = dt.type(1.0)
+        g_scale = dt.type(ops.global_scale)
+
+        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) or None)
+
+        rot_tmp = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+        loc_rot = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+        f_buf = cla.empty(queue, (n_b, n_f), dtype=dt, allocator=alloc)
+        f_loc = cla.empty(queue, (n_b, n_f), dtype=dt, allocator=alloc)
+        f_buf_4d = f_buf.reshape((n_b, n_gamma, n_rad, n_ch))
+        f_loc_4d = f_loc.reshape((n_b, n_gamma, n_rad, n_ch))
+
+        c_pos0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+        c_neg0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+        d_pos0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+        d_neg0 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+        if is_bih:
+            c_pos1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+            c_neg1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+            d_pos1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+            d_neg1 = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
+        else:
+            c_pos1 = c_neg1 = d_pos1 = d_neg1 = None
+
+        for ax in range(3):
+            cone_pos = 2 * ax
+            cone_neg = 2 * ax + 1
+            has_pos = plan_lv.direct_cones[cone_pos].n_pairs > 0
+            has_neg = plan_lv.direct_cones[cone_neg].n_pairs > 0
+            if not has_pos and not has_neg:
+                continue
+
+            # Step 1a: Exact Cartesian axis swap (±z -> ±y / ±x; no-op for ±z)
+            if ax == 0:
+                mp_frame = mp_lev
+            else:
+                sw_v = mdev.swap_z2y_val_dev if ax == 1 else mdev.swap_z2x_val_dev
+                sw_c = mdev.swap_z2y_col_dev if ax == 1 else mdev.swap_z2x_col_dev
+                evt = launch_2d(
+                    _sparse_ow_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": mp_lev,
+                        "w_val": sw_v,
+                        "w_col": sw_c,
+                        "scale": one,
+                        "out": rot_tmp,
+                    },
+                    wait_for=[evt],
+                )
+                mp_frame = rot_tmp
+
+            # Step 1b: Pure-algebraic monomial -> Fourier degree-block transform
+            evt = launch_2d(
+                _sparse_ow_sched,
+                queue,
+                tf,
+                n_f,
+                n_b,
+                spec_3,
+                {
+                    "inp": mp_frame,
+                    "w_val": mdev.c2f_val_dev,
+                    "w_col": mdev.c2f_col_dev,
+                    "scale": one,
+                    "out": f_buf,
+                },
+                wait_for=[evt],
+            )
+
+            # Step 1c: Compact radial contraction (pairs +d and -d cones!)
+            if not is_bih:
+                evt = launch_2d(
+                    taylor_t2e_radial_horner_schedule,
+                    queue,
+                    tf,
+                    n_ch,
+                    n_b,
+                    spec_3,
+                    {
+                        "f_buf": f_buf_4d,
+                        "s_rho": mdev.s_rho_dev,
+                        "lam_pow_deg": mdev.lam_pow_deg_dev,
+                        "slot_deg": mdev.slot_deg_dev,
+                        "c_pos": c_pos0,
+                        "c_neg": c_neg0,
+                    },
+                    wait_for=[evt],
+                )
+            else:
+                assert c_pos1 is not None and c_neg1 is not None
+                evt = launch_2d(
+                    taylor_t2e_biharmonic_radial_horner_schedule,
+                    queue,
+                    tf,
+                    n_ch,
+                    n_b,
+                    spec_3,
+                    {
+                        "f_buf": f_buf_4d,
+                        "s_rho": mdev.s_rho_dev,
+                        "lam_pow_deg": mdev.lam_pow_deg_dev,
+                        "slot_deg": mdev.slot_deg_dev,
+                        "c_pos0": c_pos0,
+                        "c_neg0": c_neg0,
+                        "c_pos1": c_pos1,
+                        "c_neg1": c_neg1,
+                    },
+                    wait_for=[evt],
+                )
+
+            n_exp_ax = ops.rule.mode_counts_by_axis[ax]
+            w0_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            w0_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            v0_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            v0_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            if is_bih:
+                w1_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+                w1_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+                v1_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+                v1_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            else:
+                w1_re = w1_im = v1_re = v1_im = None
+
+            cone_tuples = (
+                (cone_pos, c_pos0, c_pos1, d_pos0, d_pos1, has_pos),
+                (cone_neg, c_neg0, c_neg1, d_neg0, d_neg1, has_neg),
+            )
+            for cone_id, cr0, cr1, dr0, dr1, is_active in cone_tuples:
+                if not is_active:
+                    dr0.fill(0, queue=queue)
+                    if is_bih and dr1 is not None:
+                        dr1.fill(0, queue=queue)
+                    evt = cl.enqueue_marker(
+                        queue,
+                        wait_for=collect_events(
+                            [evt], dr0, *([dr1] if dr1 is not None else ())
+                        ),
+                    )
+                    continue
+
+                # Step 1d: Zero-table azimuthal synthesis from 1D phi_mode
+                evt = launch_2d(
+                    taylor_t2e_azimuthal_rec_schedule,
+                    queue,
+                    tf,
+                    n_exp_ax,
+                    n_b,
+                    spec_3,
+                    {
+                        "c_ring": cr0,
+                        "ring_of_mode": mdev.ring_of_mode_dev[ax],
+                        "phi_mode": mdev.phi_mode_dev[ax],
+                        "even_cos_idx": mdev.even_cos_idx_dev,
+                        "even_sin_idx": mdev.even_sin_idx_dev,
+                        "even_m_val": mdev.even_m_val_dev,
+                        "odd_cos_idx": mdev.odd_cos_idx_dev,
+                        "odd_sin_idx": mdev.odd_sin_idx_dev,
+                        "odd_m_val": mdev.odd_m_val_dev,
+                        "w_re": w0_re,
+                        "w_im": w0_im,
+                    },
+                    wait_for=[evt],
+                )
+                if is_bih:
+                    assert (
+                        cr1 is not None and w1_re is not None and w1_im is not None
+                    )
+                    evt = launch_2d(
+                        taylor_t2e_azimuthal_rec_schedule,
+                        queue,
+                        tf,
+                        n_exp_ax,
+                        n_b,
+                        spec_3,
+                        {
+                            "c_ring": cr1,
+                            "ring_of_mode": mdev.ring_of_mode_dev[ax],
+                            "phi_mode": mdev.phi_mode_dev[ax],
+                            "even_cos_idx": mdev.even_cos_idx_dev,
+                            "even_sin_idx": mdev.even_sin_idx_dev,
+                            "even_m_val": mdev.even_m_val_dev,
+                            "odd_cos_idx": mdev.odd_cos_idx_dev,
+                            "odd_sin_idx": mdev.odd_sin_idx_dev,
+                            "odd_m_val": mdev.odd_m_val_dev,
+                            "w_re": w1_re,
+                            "w_im": w1_im,
+                        },
+                        wait_for=[evt],
+                    )
+
+                # Step 2: Separable register-resident E2E (with CGR99 merge-shift for
+                # 2nd-order)
+                if is_bih:
+                    assert (
+                        w1_re is not None
+                        and w1_im is not None
+                        and v1_re is not None
+                        and v1_im is not None
+                    )
+                    csr_c = plan_lv.direct_cones[cone_id]
+                    assert (
+                        csr_c.pair_sbox_rows is not None
+                        and csr_c.pair_cid_rows is not None
+                    )
+                    evt = launch_2d(
+                        taylor_e2e_biharmonic_sep_csr_schedule,
+                        queue,
+                        tf,
+                        n_exp_ax,
+                        n_b,
+                        spec_3,
+                        {
+                            "w0_re": w0_re,
+                            "w0_im": w0_im,
+                            "w1_re": w1_re,
+                            "w1_im": w1_im,
+                            "f_dd_pow": mdev.f_dd_pow_dev[ax],
+                            "dec_pow": mdev.dec_pow_dev[ax],
+                            "u_re_pow": mdev.u_re_pow_dev[ax],
+                            "u_im_pow": mdev.u_im_pow_dev[ax],
+                            "v_re_pow": mdev.v_re_pow_dev[ax],
+                            "v_im_pow": mdev.v_im_pow_dev[ax],
+                            "cid_du_abs": mdev.cid_du_abs_dev[cone_id],
+                            "cid_du_sgn": mdev.cid_du_sgn_dev[cone_id],
+                            "cid_dv_abs": mdev.cid_dv_abs_dev[cone_id],
+                            "cid_dv_sgn": mdev.cid_dv_sgn_dev[cone_id],
+                            "cid_dd_idx": mdev.cid_dd3_dev[cone_id],
+                            "pair_sbox": csr_c.pair_sbox_rows,
+                            "pair_cid": csr_c.pair_cid_rows,
+                            "v0_re": v0_re,
+                            "v0_im": v0_im,
+                            "v1_re": v1_re,
+                            "v1_im": v1_im,
+                        },
+                        wait_for=[evt],
+                    )
+                else:
+                    ms_z = plan_lv.merge_z[cone_id] if cone_id < 2 else None
+                    ms_y = plan_lv.merge_y[cone_id - 2] if 2 <= cone_id < 4 else None
+                    if ms_z is not None:
+                        u_re = cla.empty(
+                            queue,
+                            (ms_z.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        u_im = cla.empty(
+                            queue,
+                            (ms_z.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_re = cla.empty(
+                            queue,
+                            (ms_z.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_im = cla.empty(
+                            queue,
+                            (ms_z.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_merge_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            ms_z.n_src_slabs,
+                            spec_3,
+                            {
+                                "w_re": w0_re,
+                                "w_im": w0_im,
+                                "slab_children": ms_z.src_children_dev,
+                                "slab_valid": ms_z.src_valid_dev,
+                                "sh_re": ms_z.merge_re_dev,
+                                "sh_im": ms_z.merge_im_dev,
+                                "u_re": u_re,
+                                "u_im": u_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        evt = _run_sep_e2e_csr(
+                            queue,
+                            u_re,
+                            u_im,
+                            mdev.dec_pow_dev[ax],
+                            mdev.u_re_pow_dev[ax],
+                            mdev.u_im_pow_dev[ax],
+                            mdev.v_re_pow_dev[ax],
+                            mdev.v_im_pow_dev[ax],
+                            ms_z.slab_du_abs_dev,
+                            ms_z.slab_du_sgn_dev,
+                            ms_z.slab_dv_abs_dev,
+                            ms_z.slab_dv_sgn_dev,
+                            ms_z.slab_dd3_dev,
+                            ms_z.slab_sbox_rows,
+                            ms_z.slab_cid_rows,
+                            q_re,
+                            q_im,
+                            use_fp16_storage=self._use_fp16_e2e,
+                            transform=tf,
+                            allocator=alloc,
+                            wait_for=[evt],
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_split_z_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            n_b,
+                            spec_3,
+                            {
+                                "q_re": q_re,
+                                "q_im": q_im,
+                                "tgt_slab0": ms_z.tgt_slab0_dev,
+                                "tgt_slab1": ms_z.tgt_slab1_dev,
+                                "tgt_has1": ms_z.tgt_has1_dev,
+                                "tgt_use_decay0": ms_z.tgt_use_decay0_dev,
+                                "tgt_xy_id": ms_z.tgt_xy_id_dev,
+                                "decay_one": ms_z.decay_one_dev,
+                                "xy_re": ms_z.split_xy_re_dev,
+                                "xy_im": ms_z.split_xy_im_dev,
+                                "v_re": v0_re,
+                                "v_im": v0_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        del u_re, u_im, q_re, q_im
+                    elif ms_y is not None:
+                        u_re = cla.empty(
+                            queue,
+                            (ms_y.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        u_im = cla.empty(
+                            queue,
+                            (ms_y.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_re = cla.empty(
+                            queue,
+                            (ms_y.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_im = cla.empty(
+                            queue,
+                            (ms_y.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_merge_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            ms_y.n_src_slabs,
+                            spec_3,
+                            {
+                                "w_re": w0_re,
+                                "w_im": w0_im,
+                                "slab_children": ms_y.src_children_dev,
+                                "slab_valid": ms_y.src_valid_dev,
+                                "sh_re": ms_y.merge_re_dev,
+                                "sh_im": ms_y.merge_im_dev,
+                                "u_re": u_re,
+                                "u_im": u_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        evt = _run_sep_e2e_csr(
+                            queue,
+                            u_re,
+                            u_im,
+                            mdev.dec_pow_dev[ax],
+                            mdev.u_re_pow_dev[ax],
+                            mdev.u_im_pow_dev[ax],
+                            mdev.v_re_pow_dev[ax],
+                            mdev.v_im_pow_dev[ax],
+                            ms_y.slab_du_abs_dev,
+                            ms_y.slab_du_sgn_dev,
+                            ms_y.slab_dv_abs_dev,
+                            ms_y.slab_dv_sgn_dev,
+                            ms_y.slab_dd3_dev,
+                            ms_y.slab_sbox_rows,
+                            ms_y.slab_cid_rows,
+                            q_re,
+                            q_im,
+                            use_fp16_storage=self._use_fp16_e2e,
+                            transform=tf,
+                            allocator=alloc,
+                            wait_for=[evt],
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_split_y_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            n_b,
+                            spec_3,
+                            {
+                                "q_re": q_re,
+                                "q_im": q_im,
+                                "tgt_slab": ms_y.tgt_slab_dev,
+                                "tgt_x_id": ms_y.tgt_x_id_dev,
+                                "x_re": ms_y.split_x_re_dev,
+                                "x_im": ms_y.split_x_im_dev,
+                                "v_re": v0_re,
+                                "v_im": v0_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        del u_re, u_im, q_re, q_im
+                    else:
+                        csr_c = plan_lv.direct_cones[cone_id]
+                        assert (
+                            csr_c.pair_sbox_rows is not None
+                            and csr_c.pair_cid_rows is not None
+                        )
+                        evt = _run_sep_e2e_csr(
+                            queue,
+                            w0_re,
+                            w0_im,
+                            mdev.dec_pow_dev[ax],
+                            mdev.u_re_pow_dev[ax],
+                            mdev.u_im_pow_dev[ax],
+                            mdev.v_re_pow_dev[ax],
+                            mdev.v_im_pow_dev[ax],
+                            mdev.cid_du_abs_dev[cone_id],
+                            mdev.cid_du_sgn_dev[cone_id],
+                            mdev.cid_dv_abs_dev[cone_id],
+                            mdev.cid_dv_sgn_dev[cone_id],
+                            mdev.cid_dd3_dev[cone_id],
+                            csr_c.pair_sbox_rows,
+                            csr_c.pair_cid_rows,
+                            v0_re,
+                            v0_im,
+                            use_fp16_storage=self._use_fp16_e2e,
+                            transform=tf,
+                            allocator=alloc,
+                            wait_for=[evt],
+                        )
+
+                # Step 3a: Zero-table adjoint azimuthal projection
+                evt = launch_2d(
+                    taylor_e2t_azimuthal_rec_schedule,
+                    queue,
+                    tf,
+                    n_ch,
+                    n_b,
+                    spec_3,
+                    {
+                        "v_re": v0_re,
+                        "v_im": v0_im,
+                        "ring_mode_idx": mdev.ring_mode_idx_rows[ax],
+                        "phi_mode": mdev.phi_mode_dev[ax],
+                        "ring_scale": mdev.ring_scale_dev[ax],
+                        "ch_m_val": mdev.ch_m_val_dev,
+                        "ch_is_sin": mdev.ch_is_sin_dev,
+                        "ch_is_imag": mdev.ch_is_imag_dev,
+                        "d_ring": dr0,
+                    },
+                    wait_for=[evt],
+                )
+                if is_bih:
+                    assert (
+                        v1_re is not None and v1_im is not None and dr1 is not None
+                    )
+                    evt = launch_2d(
+                        taylor_e2t_azimuthal_rec_schedule,
+                        queue,
+                        tf,
+                        n_ch,
+                        n_b,
+                        spec_3,
+                        {
+                            "v_re": v1_re,
+                            "v_im": v1_im,
+                            "ring_mode_idx": mdev.ring_mode_idx_rows[ax],
+                            "phi_mode": mdev.phi_mode_dev[ax],
+                            "ring_scale": mdev.ring_scale_dev[ax],
+                            "ch_m_val": mdev.ch_m_val_dev,
+                            "ch_is_sin": mdev.ch_is_sin_dev,
+                            "ch_is_imag": mdev.ch_is_imag_dev,
+                            "d_ring": dr1,
+                        },
+                        wait_for=[evt],
+                    )
+
+            del w0_re, w0_im, v0_re, v0_im
+            if is_bih:
+                del w1_re, w1_im, v1_re, v1_im
+
+            # Step 3b: Paired radial E2T (+d and -d combined!)
+            if not is_bih:
+                evt = launch_2d(
+                    taylor_e2t_radial_horner_schedule,
+                    queue,
+                    tf,
+                    n_ch,
+                    n_b,
+                    spec_3,
+                    {
+                        "d_pos": d_pos0,
+                        "d_neg": d_neg0,
+                        "s_rho": mdev.s_rho_dev,
+                        "lam_pow_deg": mdev.lam_pow_deg_dev,
+                        "slot_deg": mdev.slot_deg_dev,
+                        "f_loc": f_loc_4d,
+                    },
+                    wait_for=[evt],
+                )
+            else:
+                assert d_pos1 is not None and d_neg1 is not None
+                evt = launch_2d(
+                    taylor_e2t_biharmonic_radial_horner_schedule,
+                    queue,
+                    tf,
+                    n_ch,
+                    n_b,
+                    spec_3,
+                    {
+                        "d_pos0": d_pos0,
+                        "d_neg0": d_neg0,
+                        "d_pos1": d_pos1,
+                        "d_neg1": d_neg1,
+                        "s_rho": mdev.s_rho_dev,
+                        "lam_pow_deg": mdev.lam_pow_deg_dev,
+                        "slot_deg": mdev.slot_deg_dev,
+                        "f_loc": f_loc_4d,
+                    },
+                    wait_for=[evt],
+                )
+
+            # Step 3c: Adjoint Fourier -> Cartesian + inverse axis swap
+            if ax == 0:
+                evt = launch_2d(
+                    _sparse_acc_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": f_loc,
+                        "w_val": mdev.f2c_val_dev,
+                        "w_col": mdev.f2c_col_dev,
+                        "scale": g_scale,
+                        "out": loc_lev,
+                    },
+                    wait_for=[evt],
+                )
+            else:
+                evt = launch_2d(
+                    _sparse_ow_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": f_loc,
+                        "w_val": mdev.f2c_val_dev,
+                        "w_col": mdev.f2c_col_dev,
+                        "scale": g_scale,
+                        "out": loc_rot,
+                    },
+                    wait_for=[evt],
+                )
+                sw_tv = (
+                    mdev.swap_y2z_t_val_dev if ax == 1 else mdev.swap_x2z_t_val_dev
+                )
+                sw_tc = (
+                    mdev.swap_y2z_t_col_dev if ax == 1 else mdev.swap_x2z_t_col_dev
+                )
+                evt = launch_2d(
+                    _sparse_acc_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": loc_rot,
+                        "w_val": sw_tv,
+                        "w_col": sw_tc,
+                        "scale": one,
+                        "out": loc_lev,
+                    },
+                    wait_for=[evt],
+                )
+
+        # Biharmonic analytic C_const * M_0 monopole correction across all List-2
+        # cousins
+        if is_bih and plan_lv.all_cousins_sbox_rows is not None:
+            const_sc = dt.type(
+                ops.global_scale * ops.rule.bih_const_c * (ops.monopole_b_norm**2)
+            )
+            evt = launch_1d(
+                taylor_biharmonic_monopole_csr_schedule,
+                queue,
+                tf,
+                spec_3,
+                {
+                    "mpole": mp_lev,
+                    "pair_sbox": plan_lv.all_cousins_sbox_rows,
+                    "zero_mode": mdev.zero_mode_dev,
+                    "const_scale": const_sc,
+                    "loc": loc_lev,
+                },
+                wait_for=[evt],
+            )
+
+        del rot_tmp, loc_rot, f_buf, f_loc, c_pos0, c_neg0, d_pos0, d_neg0
+        if is_bih:
+            del c_pos1, c_neg1, d_pos1, d_neg1
+        loc_lev.add_event(evt)
+        return evt
+
+    def _run_level_svd_m2l(
+        self,
+        plan_lv: LevelM2LPlan,
+        mp_lev: Any,
+        loc_lev: Any,
+        wait_for: Sequence[cl.Event],
+    ) -> cl.Event:
+        """Execute universal 6-cone SVD M2L (real or split-complex Helmholtz)."""
+        assert plan_lv.svd_ops is not None
+        sdev = plan_lv.svd_ops
+        queue = self.queue
+        alloc = self._mem_pool
+        tf = self.config.transform
+        dt = self.work_dtype
+        n_b = plan_lv.n_src_lev
+        n_modes = self.n_modes
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        one = dt.type(1.0)
+        ext_sc = dt.type(sdev.extent_scale)
+        is_cplx = self.is_complex
+
+        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) or None)
+        rot_re = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+        loc_rot_re = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+        if is_cplx:
+            rot_im = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+            loc_rot_im = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+        else:
+            rot_im = loc_rot_im = None
+
+        mp_re = mp_lev.re if is_cplx else mp_lev
+        mp_im = mp_lev.im if is_cplx else None
+        lo_re = loc_lev.re if is_cplx else loc_lev
+        lo_im = loc_lev.im if is_cplx else None
+
+        for ax in range(3):
+            cone_pos = 2 * ax
+            cone_neg = 2 * ax + 1
+            has_pos = plan_lv.direct_cones[cone_pos].n_pairs > 0
+            has_neg = plan_lv.direct_cones[cone_neg].n_pairs > 0
+            if not has_pos and not has_neg:
+                continue
+
+            # Step 1a: Exact Cartesian axis swap into axis-pair frame
+            if ax == 0:
+                mf_re, mf_im = mp_re, mp_im
+            else:
+                sw_v = sdev.swap_z2y_val_dev if ax == 1 else sdev.swap_z2x_val_dev
+                sw_c = sdev.swap_z2y_col_dev if ax == 1 else sdev.swap_z2x_col_dev
+                evt = launch_2d(
+                    _sparse_ow_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": mp_re,
+                        "w_val": sw_v,
+                        "w_col": sw_c,
+                        "scale": one,
+                        "out": rot_re,
+                    },
+                    wait_for=[evt],
+                )
+                if is_cplx:
+                    assert mp_im is not None and rot_im is not None
+                    evt = launch_2d(
+                        _sparse_ow_sched,
+                        queue,
+                        tf,
+                        n_modes,
+                        n_b,
+                        spec_3,
+                        {
+                            "inp": mp_im,
+                            "w_val": sw_v,
+                            "w_col": sw_c,
+                            "scale": one,
+                            "out": rot_im,
+                        },
+                        wait_for=[evt],
+                    )
+                mf_re, mf_im = rot_re, rot_im
+
+            cp_dev = sdev.cone_pair_dev[ax]
+            rank = cp_dev.rank
+            w_re = cla.empty(queue, (n_b, rank), dtype=dt, allocator=alloc)
+            v_re = cla.empty(queue, (n_b, rank), dtype=dt, allocator=alloc)
+            if is_cplx:
+                w_im = cla.empty(queue, (n_b, rank), dtype=dt, allocator=alloc)
+                v_im = cla.empty(queue, (n_b, rank), dtype=dt, allocator=alloc)
+            else:
+                w_im = v_im = None
+
+            if ax > 0:
+                loc_rot_re.fill(0, queue=queue)
+                if is_cplx and loc_rot_im is not None:
+                    loc_rot_im.fill(0, queue=queue)
+                evt = cl.enqueue_marker(
+                    queue,
+                    wait_for=collect_events(
+                        [evt],
+                        loc_rot_re,
+                        *([loc_rot_im] if loc_rot_im is not None else ()),
+                    ),
+                )
+
+            dst_re = lo_re if ax == 0 else loc_rot_re
+            dst_im = lo_im if ax == 0 else loc_rot_im
+
+            for cone_id, is_pos, is_active in (
+                (cone_pos, True, has_pos),
+                (cone_neg, False, has_neg),
+            ):
+                if not is_active:
+                    continue
+                csr_c = plan_lv.direct_cones[cone_id]
+                assert (
+                    csr_c.pair_sbox_rows is not None
+                    and csr_c.pair_cid_rows is not None
+                )
+                vh_re = cp_dev.v_h_pos_re if is_pos else cp_dev.v_h_neg_re
+                ut_re = cp_dev.u_t_pos_re if is_pos else cp_dev.u_t_neg_re
+
+                if not is_cplx:
+                    # Project: W = V^H @ M
+                    evt = launch_2d(
+                        _dense_ow_sched,
+                        queue,
+                        tf,
+                        rank,
+                        n_b,
+                        spec_3,
+                        {"inp": mf_re, "mat_t": vh_re, "scale": one, "out": w_re},
+                        wait_for=[evt],
+                    )
+                    # M2L in compressed rank-r space (32 quadrant cores + parity
+                    # signs)
+                    evt = launch_2d(
+                        taylor_svd_m2l_csr_schedule,
+                        queue,
+                        tf,
+                        rank,
+                        n_b,
+                        spec_3,
+                        {
+                            "w_src": w_re,
+                            "c_quad_t": cp_dev.c_quad_t_re,
+                            "u_sx": cp_dev.u_sx_dev,
+                            "u_sy": cp_dev.u_sy_dev,
+                            "v_sx": cp_dev.v_sx_dev,
+                            "v_sy": cp_dev.v_sy_dev,
+                            "cid_qid": sdev.cid_qid_dev[cone_id],
+                            "cid_fx": sdev.cid_fx_dev[cone_id],
+                            "cid_fy": sdev.cid_fy_dev[cone_id],
+                            "pair_sbox": csr_c.pair_sbox_rows,
+                            "pair_cid": csr_c.pair_cid_rows,
+                            "v_out": v_re,
+                        },
+                        wait_for=[evt],
+                    )
+                    # Lift: L += ext_scale * U @ V
+                    evt = launch_2d(
+                        _dense_acc_sched,
+                        queue,
+                        tf,
+                        n_modes,
+                        n_b,
+                        spec_3,
+                        {
+                            "inp": v_re,
+                            "mat_t": ut_re,
+                            "scale": ext_sc,
+                            "out": dst_re,
+                        },
+                        wait_for=[evt],
+                    )
+                else:
+                    vh_im = cp_dev.v_h_pos_im if is_pos else cp_dev.v_h_neg_im
+                    ut_im = cp_dev.u_t_pos_im if is_pos else cp_dev.u_t_neg_im
+                    assert (
+                        mf_im is not None
+                        and w_im is not None
+                        and v_im is not None
+                        and dst_im is not None
+                        and vh_im is not None
+                        and ut_im is not None
+                        and cp_dev.c_quad_t_im is not None
+                    )
+                    evt = launch_2d(
+                        _dense_cplx_ow_sched,
+                        queue,
+                        tf,
+                        rank,
+                        n_b,
+                        spec_3,
+                        {
+                            "inp_re": mf_re,
+                            "inp_im": mf_im,
+                            "mat_re_t": vh_re,
+                            "mat_im_t": vh_im,
+                            "scale": one,
+                            "out_re": w_re,
+                            "out_im": w_im,
+                        },
+                        wait_for=[evt],
+                    )
+                    evt = launch_2d(
+                        taylor_svd_m2l_complex_csr_schedule,
+                        queue,
+                        tf,
+                        rank,
+                        n_b,
+                        spec_3,
+                        {
+                            "w_re": w_re,
+                            "w_im": w_im,
+                            "c_re_t": cp_dev.c_quad_t_re,
+                            "c_im_t": cp_dev.c_quad_t_im,
+                            "u_sx": cp_dev.u_sx_dev,
+                            "u_sy": cp_dev.u_sy_dev,
+                            "v_sx": cp_dev.v_sx_dev,
+                            "v_sy": cp_dev.v_sy_dev,
+                            "cid_qid": sdev.cid_qid_dev[cone_id],
+                            "cid_fx": sdev.cid_fx_dev[cone_id],
+                            "cid_fy": sdev.cid_fy_dev[cone_id],
+                            "pair_sbox": csr_c.pair_sbox_rows,
+                            "pair_cid": csr_c.pair_cid_rows,
+                            "v_re": v_re,
+                            "v_im": v_im,
+                        },
+                        wait_for=[evt],
+                    )
+                    evt = launch_2d(
+                        _dense_cplx_acc_sched,
+                        queue,
+                        tf,
+                        n_modes,
+                        n_b,
+                        spec_3,
+                        {
+                            "inp_re": v_re,
+                            "inp_im": v_im,
+                            "mat_re_t": ut_re,
+                            "mat_im_t": ut_im,
+                            "scale": ext_sc,
+                            "out_re": dst_re,
+                            "out_im": dst_im,
+                        },
+                        wait_for=[evt],
+                    )
+
+            del w_re, v_re
+            if is_cplx:
+                del w_im, v_im
+
+            if ax > 0:
+                sw_tv = (
+                    sdev.swap_y2z_t_val_dev if ax == 1 else sdev.swap_x2z_t_val_dev
+                )
+                sw_tc = (
+                    sdev.swap_y2z_t_col_dev if ax == 1 else sdev.swap_x2z_t_col_dev
+                )
+                evt = launch_2d(
+                    _sparse_acc_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": loc_rot_re,
+                        "w_val": sw_tv,
+                        "w_col": sw_tc,
+                        "scale": one,
+                        "out": lo_re,
+                    },
+                    wait_for=[evt],
+                )
+                if is_cplx:
+                    assert loc_rot_im is not None and lo_im is not None
+                    evt = launch_2d(
+                        _sparse_acc_sched,
+                        queue,
+                        tf,
+                        n_modes,
+                        n_b,
+                        spec_3,
+                        {
+                            "inp": loc_rot_im,
+                            "w_val": sw_tv,
+                            "w_col": sw_tc,
+                            "scale": one,
+                            "out": lo_im,
+                        },
+                        wait_for=[evt],
+                    )
+
+        del rot_re, loc_rot_re
+        if is_cplx:
+            del rot_im, loc_rot_im
+            assert lo_im is not None
+            lo_re.add_event(evt)
+            lo_im.add_event(evt)
+        else:
+            lo_re.add_event(evt)
+        return evt
+
+    def multipole_to_local(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        starts: BoxIndexArray,
+        lists: BoxIndexArray,
+        mpole_exps: Any,
+    ) -> StageResult:
+        """List 2 M2L: 6-cone ``monomial_exp`` or ``svd`` across all active
+        levels."""
+        _ = (target_or_target_parent_boxes, starts, lists)
+        t0 = cl.enqueue_marker(self.queue)
+        local_exps = self.local_expansion_zeros()
+        lstarts = np.asarray(
+            to_host(self.queue, level_start_target_or_target_parent_box_nrs),
+            dtype=np.int64,
+        )
+
+        evt = t0
+        for lev in range(2, self.nlevels):
+            if int(lstarts[lev + 1]) <= int(lstarts[lev]):
+                continue
+            plan_lv = self._get_m2l_level_plan(lev)
+            if not plan_lv.has_work:
+                continue
+            if self.m2l_mode == "monomial_exp":
+                evt = self._run_level_monomial_exp_m2l(
+                    plan_lv, mpole_exps[lev], local_exps[lev], [evt]
+                )
+            else:
+                evt = self._run_level_svd_m2l(
+                    plan_lv, mpole_exps[lev], local_exps[lev], [evt]
+                )
+
+        self._mem_pool.free_held()
+        return local_exps, SumpyTimingFuture(
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        )
+
+    # --- Adaptive 2:1 List 3 (M2P) & List 4 (P2L) ---
+
+    def _eval_taylor_m2p_kernel_mat(
+        self, basis: TaylorBasisSpec, w_pts: np.ndarray, box_extent: float
+    ) -> np.ndarray:
+        """Build exact M2P matrix ``(N_pts, n_modes)`` from *basis* multipoles to
+        *w_pts*.
+        """
+        f_arr = eval_kernel_taylor_derivatives(
+            self.parsed_kernel, w_pts, basis.order, box_extent=box_extent
+        )
+        ci = np.asarray(basis.comp_ids, dtype=np.int32)
+        degs = basis.degrees
+        facts = np.array(
+            [math.factorial(k) for k in range(basis.order + 1)], dtype=np.float64
+        )
+        mult = (
+            ((-1.0) ** degs)
+            * (basis.rho**degs)
+            * facts[ci[:, 0]]
+            * facts[ci[:, 1]]
+            * facts[ci[:, 2]]
+            * basis.b_norms
+        )
+        # f_arr[a, b, g, :] has shape (n_modes, N_pts) -> transpose to (N_pts,
+        # n_modes)
+        return np.ascontiguousarray(
+            f_arr[ci[:, 0], ci[:, 1], ci[:, 2], :].T * mult[None, :]
+        )
+
+    def _eval_taylor_p2l_kernel_mat(
+        self, basis: TaylorBasisSpec, w_pts: np.ndarray, box_extent: float
+    ) -> np.ndarray:
+        """Build exact P2L matrix ``(n_modes, N_pts)`` from *w_pts* sources to
+        *basis* local.
+        """
+        f_arr = eval_kernel_taylor_derivatives(
+            self.parsed_kernel, -w_pts, basis.order, box_extent=box_extent
+        )
+        ci = np.asarray(basis.comp_ids, dtype=np.int32)
+        degs = basis.degrees
+        facts = np.array(
+            [math.factorial(k) for k in range(basis.order + 1)], dtype=np.float64
+        )
+        mult = (
+            (basis.rho**degs)
+            * facts[ci[:, 0]]
+            * facts[ci[:, 1]]
+            * facts[ci[:, 2]]
+            * basis.b_norms
+        )
+        return np.ascontiguousarray(
+            f_arr[ci[:, 0], ci[:, 1], ci[:, 2], :] * mult[:, None]
+        )
+
+    def _build_list3_level_plan(
+        self, src_lev: int, tboxes_lv: np.ndarray, info_lv: Any
+    ) -> List34LevelPlan | None:
+        """Build cached 2:1 adaptive List-3 M2P canonical-offset CSR plan."""
+        if src_lev in self._list3_plan_cache:
+            return self._list3_plan_cache[src_lev]
+        if int(info_lv.count) == 0 or tboxes_lv.size == 0:
+            return None
+
+        starts_h = np.asarray(to_host(self.queue, info_lv.starts), dtype=np.int64)
+        lists_h = np.asarray(to_host(self.queue, info_lv.lists), dtype=np.int32)
+        coords = self.geometry.box_coords
+        levels = self.geometry.box_levels
+        src_lev_start = int(self._level_start_box_nrs[src_lev])
+        b_s = self._root_extent * (0.5**src_lev)
+        bas_s = self.basis_for_level(src_lev)
+
+        q = self.quad_order
+        xi_1d, _ = leggauss(q)
+        xi_u = 0.5 * xi_1d
+        grid_t = np.stack(
+            [g.ravel() for g in np.meshgrid(xi_u, xi_u, xi_u, indexing="ij")],
+            axis=-1,
+        )  # (n_q, 3)
+
+        case_map: dict[tuple[int, int, int, int], int] = {}
+        case_mats_list: list[np.ndarray] = []
+        p_starts = np.zeros(int(tboxes_lv.size) + 1, dtype=np.int32)
+        p_sbox: list[int] = []
+        p_case: list[int] = []
+        p_scale: list[float] = []
+
+        for idx_t, tb in enumerate(tboxes_lv.tolist()):
+            s0, s1 = int(starts_h[idx_t]), int(starts_h[idx_t + 1])
+            lt = int(levels[tb])
+            ct = coords[tb]
+            for j in range(s0, s1):
+                sb = int(lists_h[j])
+                ls = int(levels[sb])
+                delta = (
+                    ls - lt
+                )  # List-3: source sb is finer than leaf target tb (ls > lt)
+                cs = coords[sb]
+                # Target center relative to source center in units of b_s:
+                # (ct + 0.5)*2^delta - (cs + 0.5) = 0.5 * ((2*ct + 1)*2^delta - (2*cs
+                # + 1))
+                if delta >= 0:
+                    scale_rel = float(1 << delta)
+                    off_num = tuple(
+                        int(
+                            (2 * int(ct[a]) + 1) * (1 << delta)
+                            - (2 * int(cs[a]) + 1)
+                        )
+                        for a in range(3)
+                    )
+                    center_rel = np.array(off_num, dtype=np.float64) * 0.5
+                else:
+                    scale_rel = 0.5 ** (-delta)
+                    off_num = tuple(
+                        int(
+                            2 * int(ct[a])
+                            + 1
+                            - (1 << (-delta)) * (2 * int(cs[a]) + 1)
+                        )
+                        for a in range(3)
+                    )
+                    center_rel = np.array(off_num, dtype=np.float64) * (
+                        0.5 * scale_rel
+                    )
+                ckey = (delta, off_num[0], off_num[1], off_num[2])
+                cid = case_map.get(ckey)
+                if cid is None:
+                    cid = len(case_mats_list)
+                    case_map[ckey] = cid
+                    w_pts = center_rel[None, :] + scale_rel * grid_t
+                    m_mat = self._eval_taylor_m2p_kernel_mat(bas_s, w_pts, b_s)
+                    # Transpose to (n_modes, n_q) so q is innermost!
+                    case_mats_list.append(m_mat.T)
+                p_sbox.append(sb - src_lev_start)
+                p_case.append(cid)
+                p_scale.append(1.0)
+            p_starts[idx_t + 1] = len(p_sbox)
+
+        if not p_sbox:
+            return None
+
+        mats_np = np.stack(case_mats_list, axis=0)
+        dt = self.work_dtype
+        starts_dev = cla.to_device(self.queue, p_starts)
+        plan = List34LevelPlan(
+            n_tgt_boxes=int(tboxes_lv.size),
+            n_pairs=len(p_sbox),
+            case_mats_t_re_dev=cla.to_device(
+                self.queue, np.ascontiguousarray(np.real(mats_np), dtype=dt)
+            ),
+            case_mats_t_im_dev=(
+                cla.to_device(
+                    self.queue, np.ascontiguousarray(np.imag(mats_np), dtype=dt)
+                )
+                if self.is_complex
+                else None
+            ),
+            pair_sbox_rows=Rows(
+                cla.to_device(
+                    self.queue, np.ascontiguousarray(p_sbox, dtype=np.int32)
+                ),
+                offsets=starts_dev,
+            ),
+            pair_case_rows=Rows(
+                cla.to_device(
+                    self.queue, np.ascontiguousarray(p_case, dtype=np.int32)
+                ),
+                offsets=starts_dev,
+            ),
+            pair_scale_rows=Rows(
+                cla.to_device(self.queue, np.ascontiguousarray(p_scale, dtype=dt)),
+                offsets=starts_dev,
+            ),
+            dst_idx_dev=cla.to_device(
+                self.queue, np.arange(int(tboxes_lv.size), dtype=np.int32)
+            ),
+        )
+        self._list3_plan_cache[src_lev] = plan
+        return plan
+
+    def eval_multipoles(
+        self,
+        target_boxes_by_source_level: Any,
+        from_sep_smaller_by_crit: Any,
+        mpole_exps: Any,
+    ) -> StageResult:
+        """List 3 M2P: evaluate coarse multipoles at fine target leaves."""
+        t0 = cl.enqueue_marker(self.queue)
+        pot_re = cla.zeros(
+            self.queue,
+            (int(self.tree.ntargets),),
+            dtype=self.work_dtype,
+            allocator=self._mem_pool,
+        )
+        pot_im = (
+            cla.zeros(
+                self.queue,
+                (int(self.tree.ntargets),),
+                dtype=self.work_dtype,
+                allocator=self._mem_pool,
+            )
+            if self.is_complex
+            else None
+        )
+        dt = self.work_dtype
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        n_q = self.quad_order**3
+        any_work = False
+        evt = t0
+
+        sep_list = (
+            from_sep_smaller_by_crit[0]
+            if isinstance(from_sep_smaller_by_crit, (list, tuple))
+            and from_sep_smaller_by_crit
+            and isinstance(from_sep_smaller_by_crit[0], (list, tuple))
+            else from_sep_smaller_by_crit
+        )
+
+        box_starts_h = np.asarray(
+            to_host(self.queue, self.tree.box_target_starts), dtype=np.int64
+        )
+        box_centers_h = np.asarray(
+            to_host(self.queue, self.tree.box_centers), dtype=np.float64
+        )
+        targets_h = np.asarray(
+            [to_host(self.queue, c) for c in self.tree.targets], dtype=np.float64
+        )
+        box_levels_h = np.asarray(
+            to_host(self.queue, self.tree.box_levels), dtype=np.int32
+        )
+        xi_1d, _ = leggauss(self.quad_order)
+        xi_u = 0.5 * xi_1d
+        strides = np.array([self.quad_order**2, self.quad_order, 1], dtype=np.int64)
+
+        for src_lev in range(len(sep_list)):
+            info_lv = sep_list[src_lev]
+            if info_lv is None or int(getattr(info_lv, "count", 0)) == 0:
+                continue
+            tboxes_lv = np.asarray(
+                to_host(self.queue, target_boxes_by_source_level[src_lev]),
+                dtype=np.int32,
+            )
+            plan_l3 = self._build_list3_level_plan(src_lev, tboxes_lv, info_lv)
+            if plan_l3 is None:
+                continue
+            any_work = True
+            y_re = cla.empty(
+                self.queue,
+                (plan_l3.n_tgt_boxes, n_q),
+                dtype=dt,
+                allocator=self._mem_pool,
+            )
+            if not self.is_complex:
+                evt = launch_2d(
+                    _list34_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": mpole_exps[src_lev],
+                        "case_mats_t": plan_l3.case_mats_t_re_dev,
+                        "pair_sbox": plan_l3.pair_sbox_rows,
+                        "pair_case": plan_l3.pair_case_rows,
+                        "pair_scale": plan_l3.pair_scale_rows,
+                        "dst_idx": plan_l3.dst_idx_dev,
+                        "y_out": y_re,
+                    },
+                    wait_for=[evt],
+                )
+                evt.wait()
+                y_h = np.asarray(to_host(self.queue, y_re), dtype=np.float64)
+                p_h = np.asarray(to_host(self.queue, pot_re), dtype=np.float64)
+                for idx_t, tb in enumerate(tboxes_lv.tolist()):
+                    s0 = int(box_starts_h[tb])
+                    b_t = self._root_extent * (0.5 ** int(box_levels_h[tb]))
+                    pts_rel = (
+                        targets_h[:, s0 : s0 + n_q] - box_centers_h[:, tb : tb + 1]
+                    ) / b_t
+                    c_pos = sum(
+                        np.argmin(
+                            np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1
+                        )
+                        * strides[ax]
+                        for ax in range(3)
+                    )
+                    p_h[s0 : s0 + n_q] += y_h[idx_t, c_pos]
+                pot_re = cla.to_device(
+                    self.queue, np.ascontiguousarray(p_h, dtype=dt)
+                )
+                del y_re
+            else:
+                assert pot_im is not None and plan_l3.case_mats_t_im_dev is not None
+                y_im = cla.empty(
+                    self.queue,
+                    (plan_l3.n_tgt_boxes, n_q),
+                    dtype=dt,
+                    allocator=self._mem_pool,
+                )
+                mp_c: _SplitComplexLevel = mpole_exps[src_lev]
+                # Real part: M_re * x_re - M_im * x_im
+                evt = launch_2d(
+                    _list34_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": mp_c.re,
+                        "case_mats_t": plan_l3.case_mats_t_re_dev,
+                        "pair_sbox": plan_l3.pair_sbox_rows,
+                        "pair_case": plan_l3.pair_case_rows,
+                        "pair_scale": plan_l3.pair_scale_rows,
+                        "dst_idx": plan_l3.dst_idx_dev,
+                        "y_out": y_re,
+                    },
+                    wait_for=[evt],
+                )
+                tmp_re = cla.empty_like(y_re)
+                evt = launch_2d(
+                    _list34_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": mp_c.im,
+                        "case_mats_t": plan_l3.case_mats_t_im_dev,
+                        "pair_sbox": plan_l3.pair_sbox_rows,
+                        "pair_case": plan_l3.pair_case_rows,
+                        "pair_scale": plan_l3.pair_scale_rows,
+                        "dst_idx": plan_l3.dst_idx_dev,
+                        "y_out": tmp_re,
+                    },
+                    wait_for=[evt],
+                )
+                # Imag part: M_re * x_im + M_im * x_re
+                evt = launch_2d(
+                    _list34_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": mp_c.im,
+                        "case_mats_t": plan_l3.case_mats_t_re_dev,
+                        "pair_sbox": plan_l3.pair_sbox_rows,
+                        "pair_case": plan_l3.pair_case_rows,
+                        "pair_scale": plan_l3.pair_scale_rows,
+                        "dst_idx": plan_l3.dst_idx_dev,
+                        "y_out": y_im,
+                    },
+                    wait_for=[evt],
+                )
+                evt = launch_2d(
+                    _list34_acc_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    plan_l3.n_tgt_boxes,
+                    spec_3,
+                    {
+                        "x_src": mp_c.re,
+                        "case_mats_t": plan_l3.case_mats_t_im_dev,
+                        "pair_sbox": plan_l3.pair_sbox_rows,
+                        "pair_case": plan_l3.pair_case_rows,
+                        "pair_scale": plan_l3.pair_scale_rows,
+                        "dst_idx": plan_l3.dst_idx_dev,
+                        "y_out": y_im,
+                    },
+                    wait_for=[evt],
+                )
+                evt.wait()
+                y_re_h = np.asarray(
+                    to_host(self.queue, y_re), dtype=np.float64
+                ) - np.asarray(to_host(self.queue, tmp_re), dtype=np.float64)
+                y_im_h = np.asarray(to_host(self.queue, y_im), dtype=np.float64)
+                p_re_h = np.asarray(to_host(self.queue, pot_re), dtype=np.float64)
+                p_im_h = np.asarray(to_host(self.queue, pot_im), dtype=np.float64)
+                for idx_t, tb in enumerate(tboxes_lv.tolist()):
+                    s0 = int(box_starts_h[tb])
+                    b_t = self._root_extent * (0.5 ** int(box_levels_h[tb]))
+                    pts_rel = (
+                        targets_h[:, s0 : s0 + n_q] - box_centers_h[:, tb : tb + 1]
+                    ) / b_t
+                    c_pos = sum(
+                        np.argmin(
+                            np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1
+                        )
+                        * strides[ax]
+                        for ax in range(3)
+                    )
+                    p_re_h[s0 : s0 + n_q] += y_re_h[idx_t, c_pos]
+                    p_im_h[s0 : s0 + n_q] += y_im_h[idx_t, c_pos]
+                pot_re = cla.to_device(
+                    self.queue, np.ascontiguousarray(p_re_h, dtype=dt)
+                )
+                pot_im = cla.to_device(
+                    self.queue, np.ascontiguousarray(p_im_h, dtype=dt)
+                )
+                del y_re, y_im, tmp_re
+
+        self._last_stage_zero = not any_work
+        if not any_work:
+            return self.output_zeros(), None
+        if self.is_complex:
+            assert pot_im is not None
+            comb = np.asarray(
+                to_host(self.queue, pot_re), dtype=np.float64
+            ) + 1j * np.asarray(to_host(self.queue, pot_im), dtype=np.float64)
+            out_arr = cla.to_device(
+                self.queue, np.ascontiguousarray(comb, dtype=self.dtype)
+            )
+        else:
+            out_arr = (
+                pot_re
+                if np.dtype(pot_re.dtype) == self.dtype
+                else pot_re.astype(self.dtype, queue=self.queue)
+            )
+        return obj_array_1d([out_arr]), SumpyTimingFuture(
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        )
+
+    def form_locals(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        starts: BoxIndexArray,
+        lists: BoxIndexArray,
+        src_weights: FMMArray,
+    ) -> StageResult:
+        """List 4 P2L: form coarse local expansions from upsampled fine source
+        leaves.
+        """
+        t0 = cl.enqueue_marker(self.queue)
+        local_exps = self.local_expansion_zeros()
+        starts_h = np.asarray(to_host(self.queue, starts), dtype=np.int64)
+        if starts_h.size == 0 or int(starts_h[-1]) == 0:
+            self._last_stage_zero = True
+            return local_exps, None
+
+        lists_h = np.asarray(to_host(self.queue, lists), dtype=np.int32)
+        totp_h = np.asarray(
+            to_host(self.queue, target_or_target_parent_boxes), dtype=np.int32
+        )
+        lstarts_h = np.asarray(
+            to_host(self.queue, level_start_target_or_target_parent_box_nrs),
+            dtype=np.int64,
+        )
+        coords = self.geometry.box_coords
+        levels = self.geometry.box_levels
+        box_starts_h = np.asarray(
+            to_host(self.queue, self.tree.box_source_starts), dtype=np.int64
+        )
+        box_centers_h = np.asarray(
+            to_host(self.queue, self.tree.box_centers), dtype=np.float64
+        )
+        sources_h = np.asarray(
+            [to_host(self.queue, c) for c in self.tree.sources], dtype=np.float64
+        )
+        sw_h = np.asarray(to_host(self.queue, src_weights[0]))
+
+        q = self.quad_order
+        n_q = q**3
+        xi_1d, _ = leggauss(q)
+        xi_u = 0.5 * xi_1d
+        strides = np.array([q * q, q, 1], dtype=np.int64)
+
+        up_factor = (
+            float(self.list4_upsampling)
+            if self.list4_upsampling is not None
+            else 1.0
+        )
+        q_up = list4_upsampled_q_order(q, up_factor)
+        ref_nodes_up, u_3d = list4_upsampling_matrix(q, q_up, 3)
+        grid_up = np.ascontiguousarray(0.5 * ref_nodes_up.T, dtype=np.float64)
+
+        any_work = False
+        dt = self.work_dtype
+        for lev in range(self.nlevels):
+            t0_i, t1_i = int(lstarts_h[lev]), int(lstarts_h[lev + 1])
+            if t0_i == t1_i:
+                continue
+            b_t = self._root_extent * (0.5**lev)
+            bas_t = self.basis_for_level(lev)
+            lev_start = int(self._level_start_box_nrs[lev])
+            loc_add = np.zeros(
+                (int(self._level_start_box_nrs[lev + 1] - lev_start), self.n_modes),
+                dtype=np.complex128 if self.is_complex else np.float64,
+            )
+            lev_hit = False
+            case_cache: dict[tuple[int, int, int, int], np.ndarray] = {}
+
+            for idx_totp in range(t0_i, t1_i):
+                p0, p1 = int(starts_h[idx_totp]), int(starts_h[idx_totp + 1])
+                if p0 == p1:
+                    continue
+                tb = int(totp_h[idx_totp])
+                ct = coords[tb]
+                t_loc = tb - lev_start
+                for j in range(p0, p1):
+                    sb = int(lists_h[j])
+                    ls = int(levels[sb])
+                    delta = (
+                        lev - ls
+                    )  # List-4: source leaf sb is coarser than target tb (lev > ls)
+                    cs = coords[sb]
+                    if delta >= 0:
+                        scale_rel = float(1 << delta)
+                        off_num = tuple(
+                            int(
+                                (2 * int(cs[a]) + 1) * (1 << delta)
+                                - (2 * int(ct[a]) + 1)
+                            )
+                            for a in range(3)
+                        )
+                        center_rel = np.array(off_num, dtype=np.float64) * 0.5
+                    else:
+                        scale_rel = 0.5 ** (-delta)
+                        off_num = tuple(
+                            int(
+                                2 * int(cs[a])
+                                + 1
+                                - (1 << (-delta)) * (2 * int(ct[a]) + 1)
+                            )
+                            for a in range(3)
+                        )
+                        center_rel = np.array(off_num, dtype=np.float64) * (
+                            0.5 * scale_rel
+                        )
+                    ckey = (delta, off_num[0], off_num[1], off_num[2])
+                    p2l_mat = case_cache.get(ckey)
+                    if p2l_mat is None:
+                        w_pts = center_rel[None, :] + scale_rel * grid_up
+                        p2l_mat = self._eval_taylor_p2l_kernel_mat(bas_t, w_pts, b_t)
+                        case_cache[ckey] = p2l_mat
+
+                    # Gather source box weights in canonical GL order, upsample to
+                    # q_up^3
+                    s_start = int(box_starts_h[sb])
+                    b_s = self._root_extent * (0.5**ls)
+                    pts_rel = (
+                        sources_h[:, s_start : s_start + n_q]
+                        - box_centers_h[:, sb : sb + 1]
+                    ) / b_s
+                    c_pos = sum(
+                        np.argmin(
+                            np.abs(pts_rel[ax, :, None] - xi_u[None, :]), axis=1
+                        )
+                        * strides[ax]
+                        for ax in range(3)
+                    )
+                    f_canon = np.empty(n_q, dtype=sw_h.dtype)
+                    f_canon[c_pos] = sw_h[s_start : s_start + n_q]
+                    w_src_up = u_3d @ f_canon
+                    loc_add[t_loc] += p2l_mat @ w_src_up
+                    lev_hit = True
+                    any_work = True
+
+            if lev_hit:
+                if self.is_complex:
+                    local_exps[lev].re += cla.to_device(
+                        self.queue, np.ascontiguousarray(loc_add.real, dtype=dt)
+                    )
+                    local_exps[lev].im += cla.to_device(
+                        self.queue, np.ascontiguousarray(loc_add.imag, dtype=dt)
+                    )
+                else:
+                    local_exps[lev] += cla.to_device(
+                        self.queue, np.ascontiguousarray(loc_add, dtype=dt)
+                    )
+
+        self._last_stage_zero = not any_work
+        return local_exps, SumpyTimingFuture(
+            self.queue, [], markers=(t0, cl.enqueue_marker(self.queue))
+        )
+
+    # --- Downward Pass: L2L + L2P ---
+
+    def _run_l2l_real_array(
+        self,
+        hplan: LevelHierarchyPlan,
+        loc_parent: cla.Array,
+        loc_child: cla.Array,
+        wait_for: Sequence[cl.Event],
+    ) -> cl.Event:
+        """Apply 8x octant Walsh--Hadamard L2L to one real array pair."""
+        dt = self.work_dtype
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        wh_loc = cla.empty(
+            self.queue,
+            (hplan.n_parents, 8, self.n_modes),
+            dtype=dt,
+            allocator=self._mem_pool,
+        )
+        evt = launch_2d(
+            taylor_l2l_apply_wh_schedule,
+            self.queue,
+            self.config.transform,
+            self.n_modes,
+            hplan.n_parents,
+            spec_3,
+            {
+                "loc_parent": loc_parent,
+                "src_parent": hplan.parent_local_ids_dev,
+                "t_l2l_val": hplan.t_l2l_val_dev,
+                "t_l2l_row": hplan.t_l2l_row_dev,
+                "wh_loc": wh_loc,
+            },
+            wait_for=wait_for,
+        )
+        evt = launch_2d(
+            taylor_octant_wh_backward_schedule,
+            self.queue,
+            self.config.transform,
+            self.n_modes,
+            hplan.n_active_children,
+            spec_3,
+            {
+                "wh_loc": wh_loc,
+                "wh_signs": self._wh_signs_dev,
+                "child_parent_idx": hplan.active_child_parent_dev,
+                "child_oct": hplan.active_child_oct_dev,
+                "child_dst": hplan.active_child_dst_dev,
+                "loc_child": loc_child,
+            },
+            wait_for=[evt],
+        )
+        loc_child.add_event(evt)
+        del wh_loc
+        return evt
+
+    def refine_locals(
+        self,
+        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+        target_or_target_parent_boxes: BoxIndexArray,
+        local_exps: Any,
+    ) -> StageResult:
+        """L2L: propagate parent local expansions downward via 8x Walsh--Hadamard
+        butterfly.
+        """
+        _ = (
+            level_start_target_or_target_parent_box_nrs,
+            target_or_target_parent_boxes,
+        )
+        t0 = cl.enqueue_marker(self.queue)
+        evt = t0
+        for parent_lev in range(2, self.nlevels - 1):
+            hplan = self._get_hierarchy_plan(parent_lev)
+            if hplan is None:
+                continue
+            if self.is_complex:
+                evt = self._run_l2l_real_array(
+                    hplan,
+                    local_exps[parent_lev].re,
+                    local_exps[hplan.child_level].re,
+                    [evt],
+                )
+                evt = self._run_l2l_real_array(
+                    hplan,
+                    local_exps[parent_lev].im,
+                    local_exps[hplan.child_level].im,
+                    [evt],
+                )
+            else:
+                evt = self._run_l2l_real_array(
+                    hplan,
+                    local_exps[parent_lev],
+                    local_exps[hplan.child_level],
+                    [evt],
+                )
+        self._mem_pool.free_held()
+        return local_exps, SumpyTimingFuture(
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        )
+
+    def eval_locals(
+        self,
+        level_start_target_box_nrs: BoxIndexArray,
+        target_boxes: BoxIndexArray,
+        local_exps: Any,
+    ) -> StageResult:
+        """L2P: evaluate Cartesian Taylor local expansions at all target leaves."""
+        if (
+            self._pde_conforming_active()
+            and self._pde_conforming_engine is not None
+            and level_start_target_box_nrs
+            is self.traversal.level_start_target_box_nrs
+            and target_boxes is self.traversal.target_boxes
+        ):
+            return self._pde_conforming_engine.eval_locals(
+                level_start_target_box_nrs,
+                target_boxes,
+                local_exps,
+                out_pot=self._pde_accumulate_pot,
+            )
+
+        t0 = cl.enqueue_marker(self.queue)
+        n_q = self.quad_order**3
+        dt = self.work_dtype
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        pot_re = cla.zeros(
+            self.queue,
+            (int(self.tree.ntargets),),
+            dtype=dt,
+            allocator=self._mem_pool,
+        )
+        pot_im = (
+            cla.zeros(
+                self.queue,
+                (int(self.tree.ntargets),),
+                dtype=dt,
+                allocator=self._mem_pool,
+            )
+            if self.is_complex
+            else None
+        )
+
+        lstarts = np.asarray(
+            to_host(self.queue, level_start_target_box_nrs), dtype=np.int64
+        )
+        tboxes = np.asarray(to_host(self.queue, target_boxes), dtype=np.int32)
+        evt = t0
+
+        for lev in range(self.nlevels):
+            s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
+            if s0 == s1:
+                continue
+            lev_boxes = tboxes[s0:s1]
+            gidx_dev, dst_dev, _, l2p_mat_dev = self._get_leaf_box_gather_and_mats(
+                lev, lev_boxes
+            )
+            if self.is_complex:
+                assert pot_im is not None
+                lo_c: _SplitComplexLevel = local_exps[lev]
+                evt = launch_2d(
+                    _l2p_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    int(lev_boxes.size),
+                    spec_3,
+                    {
+                        "loc": lo_c.re,
+                        "src_idx": dst_dev,
+                        "l2p_mat": l2p_mat_dev,
+                        "box_gidx": gidx_dev,
+                        "pot": pot_re,
+                    },
+                    wait_for=[evt],
+                )
+                evt = launch_2d(
+                    _l2p_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    int(lev_boxes.size),
+                    spec_3,
+                    {
+                        "loc": lo_c.im,
+                        "src_idx": dst_dev,
+                        "l2p_mat": l2p_mat_dev,
+                        "box_gidx": gidx_dev,
+                        "pot": pot_im,
+                    },
+                    wait_for=[evt],
+                )
+            else:
+                evt = launch_2d(
+                    _l2p_ow_sched,
+                    self.queue,
+                    self.config.transform,
+                    n_q,
+                    int(lev_boxes.size),
+                    spec_3,
+                    {
+                        "loc": local_exps[lev],
+                        "src_idx": dst_dev,
+                        "l2p_mat": l2p_mat_dev,
+                        "box_gidx": gidx_dev,
+                        "pot": pot_re,
+                    },
+                    wait_for=[evt],
+                )
+
+        if self.is_complex:
+            assert pot_im is not None
+            evt.wait()
+            comb = np.asarray(
+                to_host(self.queue, pot_re), dtype=np.float64
+            ) + 1j * np.asarray(to_host(self.queue, pot_im), dtype=np.float64)
+            pot_out = cla.to_device(
+                self.queue, np.ascontiguousarray(comb, dtype=self.dtype)
+            )
+            del pot_re, pot_im
+            return obj_array_1d([pot_out]), SumpyTimingFuture(
+                self.queue, [], markers=(t0, cl.enqueue_marker(self.queue))
+            )
+
+        pot_re.add_event(evt)
+        return obj_array_1d([pot_re]), SumpyTimingFuture(
+            self.queue,
+            [],
+            markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        )
+
+    # --- High-level end-to-end solve ---
+
+    def solve(
+        self,
+        src_weights: FMMArray,
+        src_func: FMMArray,
+        *,
+        timing_data: dict[str, Any] | None = None,
+        memory_stats: dict[str, Any] | None = None,
+        reorder_sources: bool = True,
+        reorder_potentials: bool = True,
+        list1_only: bool = False,
+        exclude_list1: bool = False,
+        check_finite: bool = False,
+        canonical_src_weights: bool = False,
+    ) -> FMMArray:
+        """Evaluate the 3D volume potential via Wave-9c native traversal + Wave-11
+        Taylor M2L.
+        """
+        if list1_only or self.native_plan.out_of_core:
+            return drive_native_fmm(
+                self.native_plan,
+                self,
+                src_weights,
+                src_func,
+                traversal_mode=self.native_plan.requested_mode,
+                out_of_core=self.native_plan.out_of_core,
+                timing_data=timing_data,
+                memory_stats=memory_stats,
+                reorder_sources=reorder_sources,
+                reorder_potentials=reorder_potentials,
+                list1_only=list1_only,
+                exclude_list1=exclude_list1,
+                check_finite=check_finite,
+                canonical_src_weights=canonical_src_weights,
+                transform=self.config.transform,
+            )
+
+        from volumential.fmm import driver as _fmm_driver
+        from volumential.fmm.driver import (
+            _add_obj_arrays,
+            _consume_stage_zero,
+            _normalize_source_fields,
+        )
+        from volumential.fmm.native_driver import (
+            _execute_native_list1,
+            _execute_native_list3,
+            _execute_native_list4,
+            _populate_memory_stats,
+        )
+
+        adapter = self.traversal
+        recorder = _fmm_driver.TimingRecorder()
+        sw = _normalize_source_fields(
+            src_weights,
+            self.dtype,
+            expected_length=int(self.tree.nsources),
+            field_name="src_weights",
+        )
+        sf = _normalize_source_fields(
+            src_func,
+            self.dtype,
+            expected_length=int(self.tree.nsources),
+            field_name="src_func",
+        )
+        self.validate_source_fields(len(sw), list1_only=False)
+        _, sw, sf, _ = self.prepare_driver_inputs(adapter, sw, sf, self.queue)
+        if reorder_sources:
+            for i in range(len(sw)):
+                sw[i] = self.reorder_sources(sw[i])
+                sf[i] = self.reorder_sources(sf[i])
+
+        env_cf = os.environ.get("VOLUMENTIAL_CHECK_FINITE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        eff_check_finite = bool(check_finite) or env_cf
+
+        with self.fmm_pass_context(
+            direct_evaluation=False,
+            list1_only=False,
+            n_fields=len(sw),
+            check_finite=eff_check_finite,
+            canonical_src_weights=canonical_src_weights,
+        ):
+            mpole_exps, fut = self.form_multipoles(
+                adapter.level_start_source_box_nrs, adapter.source_boxes, sw
+            )
+            recorder.add("form_multipoles", fut)
+
+            mpole_exps, fut = self.coarsen_multipoles(
+                adapter.level_start_source_parent_box_nrs,
+                adapter.source_parent_boxes,
+                mpole_exps,
+            )
+            recorder.add("coarsen_multipoles", fut)
+
+            potentials, fut, _, ooc_stats = _execute_native_list1(
+                self.native_plan,
+                self,
+                sf,
+                actx=None,
+                queue=self.queue,
+                boxtree_style=False,
+                check_finite=eff_check_finite,
+                exclude_list1=exclude_list1,
+                list1_only=False,
+            )
+            self.native_plan.last_ooc_stats = ooc_stats
+            if fut is not None:
+                recorder.add("eval_direct", fut)
+
+            local_exps, fut = self.multipole_to_local(
+                adapter.level_start_target_or_target_parent_box_nrs,
+                adapter.target_or_target_parent_boxes,
+                None,
+                None,
+                mpole_exps,
+            )
+            recorder.add("multipole_to_local", fut)
+
+            mpole_res, fut, _ = _execute_native_list3(
+                self.native_plan, self, mpole_exps, actx=None, boxtree_style=False
+            )
+            del mpole_exps
+            if fut is not None:
+                recorder.add("eval_multipoles", fut)
+            if not _consume_stage_zero(self) and mpole_res is not None:
+                potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
+            del mpole_res
+
+            local_res, fut, _ = _execute_native_list4(
+                self.native_plan, self, sw, actx=None, boxtree_style=False
+            )
+            if fut is not None:
+                recorder.add("form_locals", fut)
+            if not _consume_stage_zero(self) and local_res is not None:
+                for lev in range(self.nlevels):
+                    local_exps[lev] += local_res[lev]
+            del local_res
+
+            local_exps, fut = self.refine_locals(
+                adapter.level_start_target_or_target_parent_box_nrs,
+                adapter.target_or_target_parent_boxes,
+                local_exps,
+            )
+            recorder.add("refine_locals", fut)
+
+            acc_inplace = bool(self._pde_driver_pass_active)
+            if acc_inplace:
+                self._pde_accumulate_pot = potentials
+            try:
+                local_pot, fut = self.eval_locals(
+                    adapter.level_start_target_box_nrs,
+                    adapter.target_boxes,
+                    local_exps,
+                )
+            finally:
+                if acc_inplace:
+                    self._pde_accumulate_pot = None
+            del local_exps
+            recorder.add("eval_locals", fut)
+            if local_pot is not potentials:
+                potentials = _add_obj_arrays(potentials, local_pot, inplace=True)
+            del local_pot
+
+        result = (
+            self.reorder_potentials(potentials) if reorder_potentials else potentials
+        )
+        result = self.finalize_potentials(result)
+        if timing_data is not None:
+            timing_data.update(recorder.summarize())
+        if memory_stats is not None:
+            _populate_memory_stats(memory_stats, self.native_plan)
+            memory_stats["taylor_m2l"] = self.memory_metrics()
+            memory_stats["precision"] = self.precision_report.to_dict()
+        return result
+
+
+def make_taylor_m2l_solver(
+    queue: cl.CommandQueue,
+    tree_or_plan: NativeFMMPlan | NativeTraversalAdapter | Any,
+    *,
+    quad_order: int,
+    near_field_table: Any = None,
+    tol: float = 1e-9,
+    order: int | None = None,
+    m2l_mode: str = "auto",
+    precision: str = "auto",
+    precision_policy: PrecisionPolicy | None = None,
+    transform: str = "auto",
+    use_merge_shift: bool = True,
+    pde_conforming: bool | str | PDEConformingConfig | dict | None = "auto",
+    traversal_mode: str = "auto",
+    list4_upsampling: float | None = None,
+    kernel: Any = None,
+    kernel_type: str = "laplace",
+    kappa: float = 0.0,
+    helmholtz_k: float = 0.0,
+    dtype: Any = np.float64,
+    kernel_extra_kwargs: dict | None = None,
+    list1_extra_kwargs: dict | None = None,
+) -> TaylorM2LFarFieldEngine:
+    """Factory creating a ready-to-solve :class:`TaylorM2LFarFieldEngine`."""
+    cfg = TaylorM2LConfig(
+        tol=tol,
+        order=order,
+        m2l_mode=m2l_mode,
+        precision=precision,
+        precision_policy=precision_policy,
+        transform=transform,
+        use_merge_shift=use_merge_shift,
+        pde_conforming=pde_conforming,
+        traversal_mode=traversal_mode,
+        list4_upsampling=list4_upsampling,
+        kernel_type=kernel_type,
+        kappa=kappa,
+        helmholtz_k=helmholtz_k,
+    )
+    return TaylorM2LFarFieldEngine(
+        queue,
+        tree_or_plan,
+        quad_order=quad_order,
+        near_field_table=near_field_table,
+        config=cfg,
+        dtype=dtype,
+        kernel=kernel,
+        kernel_extra_kwargs=kernel_extra_kwargs,
+        list1_extra_kwargs=list1_extra_kwargs,
+    )
+
+
+__all__ = [
+    "TaylorM2LConfig",
+    "TaylorM2LFarFieldEngine",
+    "TaylorM2LPDEConformingEngine",
+    "make_taylor_m2l_solver",
+]

@@ -239,6 +239,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "volumential.fmm.sumpy",
         "FPNDTreeIndependentDataForWrangler",
     ),
+    # fmm.taylor_m2l
+    "TaylorM2LConfig": ("volumential.fmm.taylor_m2l", "TaylorM2LConfig"),
+    "TaylorM2LFarFieldEngine": (
+        "volumential.fmm.taylor_m2l",
+        "TaylorM2LFarFieldEngine",
+    ),
+    "TaylorM2LPDEConformingEngine": (
+        "volumential.fmm.taylor_m2l",
+        "TaylorM2LPDEConformingEngine",
+    ),
+    "make_taylor_m2l_solver": (
+        "volumential.fmm.taylor_m2l",
+        "make_taylor_m2l_solver",
+    ),
     # tables.list1
     "FusedPointQuadList1Correction": (
         "volumential.tables.list1",
@@ -289,6 +303,9 @@ __all__ = [
     "PrecisionTrace",
     "StageResult",
     "SumpyTimingFuture",
+    "TaylorM2LConfig",
+    "TaylorM2LFarFieldEngine",
+    "TaylorM2LPDEConformingEngine",
     "TreeIndependentDataForWranglerInterface",
     "WranglerProtocol",
     "apply_geometry_groups",
@@ -312,6 +329,7 @@ __all__ = [
     "make_exp_m2l_solver",
     "make_finufft_smooth_backend",
     "make_flatiron_fmm_solver",
+    "make_taylor_m2l_solver",
     "make_volume_fmm_wrangler",
     "normalize_list4_upsampling",
     "normalize_pde_conforming_config",
