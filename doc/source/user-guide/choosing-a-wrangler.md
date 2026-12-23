@@ -357,11 +357,17 @@ running on both OpenCL CPUs and GPUs:
   with CGR99 merge-and-shift, `fp64` / `fp32` / `fp16_mixed` precision tiers,
   and PDE-conforming List 1 coupling.
 - **DMK & table-free Box-DMK (`2D / 3D`, {mod}`volumential.dmk`)**:
-  {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` (`vol_box_dmk` /
-  `backend="box_dmk"`) eliminates the $q^d \times q^d$ List 1 Duffy table
-  completely for 2D/3D Laplace and Yukawa, while
-  {class}`~volumential.dmk.solver.DMKBoxTreeSolver` (`backend="dmk"`) extends
+  table-free Box-DMK is selected via `backend="box_dmk"` on
+  {class}`~volumential.source.VolumePotentialSource`, or via
+  `backend="vol_box_dmk"` in {mod}`volumential.solvers.mixed_precision`; it
+  eliminates the $q^d \times q^d$ List 1 Duffy table completely for 2D/3D
+  Laplace and Yukawa.  `VolumePotentialSource(..., backend="dmk")` (and
+  {class}`~volumential.dmk.solver.DMKBoxTreeSolver` directly) extends
   multilevel plane-wave sweeps to Helmholtz, Stokes, and 3D dyadic Maxwell.
+  Note that the direct {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` and
+  {class}`~volumential.dmk.solver.DMKBoxTreeSolver` APIs use `backend=` for CPU
+  execution (`"opencl"` or `"loopty-c"`) rather than these volume-source
+  selectors.
 
 See {doc}`directional-m2l` for a side-by-side comparison table and regime
 selection guide across `TaylorM2L`, `ExpM2L`, `vol_box_dmk`, and `sumpy`, and

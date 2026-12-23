@@ -287,7 +287,7 @@ pot_exp = exp_solver.solve(f_src * q_weights, f_src)
 
 | Engine | Dimensions | Kernels | M2L / far-field method | 3D M2L table (`tol=1e-9`, FP64) | List 1 near field | Precision tiers | Cold-start cost |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `TaylorM2L` (`monomial_exp`) | 1D, 2D, 3D | Laplace (2D/3D), Yukawa (1D–3D), Biharmonic (3D) | $2d$-cone diagonal exp., Horner radial + Reinsch Goertzel–Clenshaw azimuthal, CGR99 merge-shift | **~811 KiB** (`185×` vs. `sumpy` FFT) | Precomputed table + {class}`~volumential.fmm.taylor_m2l.engine.TaylorM2LPDEConformingEngine` | `fp64`, `fp32`, `fp16_mixed` | Fast (fixed Loopty kernels; zero `sumpy` codegen) |
+| `TaylorM2L` (`monomial_exp`) | 1D, 2D, 3D | Laplace (2D/3D), Yukawa (1D–3D), Biharmonic (3D) | $2d$-cone diagonal exp., Horner radial + Reinsch Goertzel–Clenshaw azimuthal, CGR99 merge-shift | **~811 KiB** (`185×` vs. `sumpy` FFT) | Precomputed table + {class}`~volumential.fmm.taylor_m2l.engine.TaylorM2LPDEConformingEngine` (2D/3D) | `fp64`, `fp32`, `fp16_mixed` (`fp64`/`fp32` for 3D Biharmonic) | Fast (fixed Loopty kernels; zero `sumpy` codegen) |
 | `TaylorM2L` (`svd`) | 1D, 2D, 3D | Helmholtz, Stokeslet, Elasticity, 2D Biharmonic, arbitrary symbolic `sumpy` / 1D SymPy | $2d$-cone cached parity-blocked quadrant SVD | Compact cached SVD blocks | Precomputed table (+ PDE-conforming for real PDEs) | `fp64`, `fp32` | Low (cached per-level SVD + fixed Loopty kernels) |
 | `ExpM2L` | 3D | Laplace, Yukawa | 6-cone real spherical-harmonic diagonal exp., Wigner axis rotations, CGR99 merge-shift | Compact GGQ / harmonic tables | Precomputed table + {class}`~volumential.fmm.exp_m2l.ExpM2LPDEConformingEngine` | `fp64`, `fp32`, `fp16_mixed` | Fast (fixed Loopty kernels; zero `sumpy` codegen) |
 | `vol_box_dmk` (`box_dmk`) | 2D, 3D | Laplace, Yukawa (scalar); DMK + List 1 adds Helmholtz, Stokes, 3D Maxwell | Multilevel plane-wave colleague sweeps (1D directional + Hermitian half-space) | None (1D proxy/PW tables) | **Table-free** separable SOG + Laplacian tail | `fp64`, `fp32`, `fp16_mixed` | Lowest (milliseconds of 1D setup; no Duffy table) |
@@ -296,13 +296,15 @@ pot_exp = exp_solver.solve(f_src * q_weights, f_src)
 ## Regime-selection guide
 
 - **Pick `TaylorM2L` (`m2l_mode="monomial_exp"`)** when you want a compact,
-  device-resident, table-backed volume FMM for 1D/2D/3D Laplace, Yukawa, or 3D
-  Biharmonic with zero `sumpy` far-field codegen, tiny L2-resident M2L tables,
-  native adaptive List 3/List 4, or `fp32` / `fp16_mixed` inner solves inside
-  mixed-precision FGMRES ({doc}`mixed-precision-solvers`).
+  device-resident, table-backed volume FMM for 2D/3D Laplace, 1D–3D Yukawa, or
+  3D Biharmonic with zero `sumpy` far-field codegen, tiny L2-resident M2L
+  tables, native adaptive List 3/List 4, or `fp32` / `fp16_mixed` inner solves
+  inside mixed-precision FGMRES ({doc}`mixed-precision-solvers`).  (For 1D
+  Laplace, use `m2l_mode="auto"` or `"svd"` instead.)
 - **Pick `TaylorM2L` (`m2l_mode="svd"` or `"auto"`)** when you need the same
   zero-`sumpy`-codegen $2d$-cone framework for Helmholtz, Stokeslet,
-  Elasticity, 2D Biharmonic, or custom symbolic kernels across 1D, 2D, and 3D.
+  Elasticity, 1D Laplace, 2D Biharmonic, or custom symbolic kernels across 1D,
+  2D, and 3D.
 - **Pick `ExpM2L`** when you want a classic 3D real spherical-harmonic 6-cone
   exponential M2L engine for 3D Laplace or Yukawa — either as a production
   solver or as an independent cross-check against `TaylorM2L`.

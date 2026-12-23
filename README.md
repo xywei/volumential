@@ -5,8 +5,10 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 
 Volumential (**VOLUME** pote**NTIAL**) evaluates 1D, 2D, and 3D volume
-potentials over uniform and 2:1-balanced adaptive box trees on OpenCL GPUs,
-OpenCL CPUs, and Native-C AVX-512 CPUs (`backend="loopty-c"`):
+potentials over uniform and 2:1-balanced adaptive box trees on OpenCL GPUs and
+CPUs, with an optional Native-C AVX-512 CPU path (`backend="loopty-c"` on
+supported lower-level DMK/Box-DMK and `PDEConformingConfig` APIs — not a
+`VolumePotentialSource` backend; see [device selection][docs-device]):
 
 - **First-class Pytential interoperability** via `VolumePotentialSource` and
   `V(kernel, density, ...)`, enabling seamless composition with boundary layer
@@ -17,8 +19,9 @@ OpenCL CPUs, and Native-C AVX-512 CPUs (`backend="loopty-c"`):
     (`volumential.fmm.taylor_m2l`, with register-resident `monomial_exp`
     achieving 162×–185× smaller 3D M2L tables than `sumpy` FFT and universal
     `svd` mode for arbitrary symbolic kernels) alongside 3D spherical-harmonic
-    `ExpM2L` (`volumential.fmm.exp_m2l`), both with PDE-conforming List 1
-    coupling and `fp64` / `fp32` / `fp16_mixed` precision tiers;
+    `ExpM2L` (`volumential.fmm.exp_m2l`), with PDE-conforming List 1 coupling
+    in 2D and 3D (unavailable in 1D) and `fp64` / `fp32` / `fp16_mixed`
+    precision tiers;
   - **Volume FMM (`fpnd`)** with PDE-conforming leaf acceleration
     (`pde_conforming="auto"`), portable Loopty canonical-orbit List 1
     evaluation, and `sumpy`, `pyfmmlib`, or Flatiron `fmm2dpy`/`fmm3dpy` far
@@ -29,11 +32,13 @@ OpenCL CPUs, and Native-C AVX-512 CPUs (`backend="loopty-c"`):
 - **Iterative solvers, batching, and out-of-core scale**:
   - **Mixed-precision FGMRES and iterative refinement** (`volumential.solvers`)
     pairing `FP64` outer operators with `fp32` / `fp16_mixed` inner
-    preconditioners for full 12–14 digit accuracy in 2–5 outer `FP64` applies;
+    preconditioners to reach a relative residual target (default `rtol=1e-12`,
+    up to 30 outer iterations), typically requiring 2–5 outer `FP64` applies;
   - **Batched multi-RHS** (`solve_batch` / `drive_native_fmm_batch`) and
     **out-of-core Morton subtree streaming** (`out_of_core=True` /
-    `stream_list1_out_of_core`) for billion-DOF problems under a strict GPU VRAM
-    budget.
+    `stream_list1_out_of_core`) for large / billion-DOF problems under a
+    configured streaming ring VRAM budget (reserve GPU memory headroom for
+    allocations outside the streaming allocator).
 - **Precomputed, symmetry-reduced near-field tables** (target-grouped Duffy
   quadrature, dimension-reducing identity tables, and fast separable windowed
   RKE assembly for Helmholtz, Yukawa, and complex damped waves) stored in
@@ -164,6 +169,7 @@ Started with support from the [National Science Foundation][nsf]
 
 [docs-install]: https://xywei.github.io/volumential/getting-started/installation.html
 [docs-first]: https://xywei.github.io/volumential/getting-started/first-volume-potential.html
+[docs-device]: https://xywei.github.io/volumential/getting-started/device-selection.html
 [docs-getting-started]: https://xywei.github.io/volumential/getting-started/
 [docs-examples]: https://xywei.github.io/volumential/examples/gallery.html
 [docs-user-guide]: https://xywei.github.io/volumential/user-guide/

@@ -161,8 +161,12 @@ or a `12 GiB Volta GPU`.  Volumential's Layer-0 out-of-core Morton subtree
 streaming engine partitions leaf boxes in DFS Morton order into VRAM-bounded
 chunks, extracts exact List-1 surface halos, and overlaps PCIe transfers with
 device compute across a 3-queue triple-buffered ring (`H2D || Compute || D2H`)
-under a strict `max_vram_bytes` budget (with optional `numpy.memmap` host
-backing to cap host RAM alongside GPU VRAM).
+under a configured `max_vram_bytes` streaming budget (with optional
+`numpy.memmap` host backing to cap host RAM alongside GPU VRAM).  Note that
+`max_vram_bytes` bounds allocations tracked by the streaming ring allocator —
+not total GPU memory — so reserve device VRAM headroom for buffers allocated
+outside the streaming ring (such as device-resident source/output fields or
+persistent expansion tables), especially for billion-DOF workloads.
 
 ### High-level native FMM streaming (`out_of_core=True`)
 
@@ -170,7 +174,12 @@ Enable out-of-core List 1 streaming directly through
 {func}`~volumential.fmm.native_driver.build_native_fmm_plan`,
 {func}`~volumential.fmm.native_driver.drive_native_fmm`,
 {func}`~volumential.fmm.native_driver.drive_native_fmm_batch`, or
-{func}`~volumential.fmm.driver.drive_volume_fmm`:
+{func}`~volumential.fmm.driver.drive_volume_fmm`.  Pass `out_of_core=True` to
+the driver call as well so it reuses the planned streaming path instead of
+rebuilding a non-streaming plan; for uniform complex-valued fields, also pass
+`dofs_per_box=2 * n_q` (where `n_q` is the number of quadrature nodes per leaf)
+to `build_native_fmm_plan` so the plan matches execution and retains the
+configured `max_vram_bytes` budget:
 
 ```python
 from volumential.fmm import build_native_fmm_plan, drive_native_fmm
@@ -179,9 +188,12 @@ plan = build_native_fmm_plan(
     tree,
     queue=queue,
     out_of_core=True,
-    max_vram_bytes=4 * 1024**3,  # strict 4 GiB device VRAM cap
+    max_vram_bytes=4 * 1024**3,  # 4 GiB budget for tracked streaming ring buffers
+    # dofs_per_box=2 * n_q,      # pass for complex fields to retain max_vram_bytes
 )
-pot = drive_native_fmm(plan, wrangler, src_weights, src_func)
+pot = drive_native_fmm(
+    plan, wrangler, src_weights, src_func, out_of_core=True
+)
 ```
 
 ### Low-level List 1 chunk streaming (`stream_list1_out_of_core`)
@@ -197,7 +209,7 @@ from volumential._runtime.out_of_core import (
 )
 
 stream_cfg = SubtreeStreamConfig(
-    max_vram_bytes=4 * 1024**3,  # strict device VRAM budget across all ring slots
+    max_vram_bytes=4 * 1024**3,  # streaming budget across tracked ring & halo slots
     n_ring_slots=3,              # triple-buffered H2D || Compute || D2H ring
     precision_bytes=8,           # 8 (FP64), 4 (FP32), or 2 (FP16)
     use_memmap=True,             # optional disk-backed output to bound host RAM
