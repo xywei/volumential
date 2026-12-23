@@ -663,8 +663,8 @@ r^3$; any other is refused.
 
 The function {func}`~volumential.tables.identity.family.combination` solves for
 the coefficients of a kernel in a set of base kernels by matching terms, and
-finds those of the Stokeslet and Kelvin recipes
-({ref}`identity-tables-stokeslet-kelvin`).
+finds those of the
+{ref}`Stokeslet and Kelvin recipes <identity-tables-stokeslet-kelvin>`.
 
 Routes, symmetry and layout are the builder's own. Two choices differ in the
 numerics. Every target of a line gets the forward and the backward recurrence

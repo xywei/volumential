@@ -227,7 +227,7 @@ def combination(
 
 
 def kernel_schedule(name: str) -> Schedule:
-    """The checked schedule of a kernel of :mod:`.family_kernels`."""
+    """The checked schedule of a kernel of the module ``family_kernels``."""
     kernel = getattr(family_kernels, name)
     schedule = Schedule(kernel, target="c")
     if hasattr(kernel, "Qb"):
@@ -297,7 +297,7 @@ class FamilyChannel:
 
     @property
     def center_potential(self) -> float:
-        """The integral over the reference box at its centre: 6 faces."""
+        """The integral over the reference box at its centre, from its faces."""
         faces = _gauss_faces(self.kernel, 0, 0, np.ones(1), np.zeros(1),
                              np.zeros(1), 1, 64)
         for normal in (1, 2):

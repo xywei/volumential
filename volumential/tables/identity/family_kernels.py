@@ -6,11 +6,11 @@ kernel per step of the derivation.  A member of the family enters only through
 arguments, so every member and every order runs the same compiled code.
 
 Three kernels take a face by Gauss quadrature in one in-face axis and closed
-forms along the other: :func:`inverse_distance_faces` (``1/r``),
-:func:`distance_faces` (``r``) and :func:`directional_faces` (any combination
-of ``1/r`` and ``d_j d_k / r^3``).  :func:`recurrence_faces` gives the faces of
-``1/r`` and ``r`` next to the target from their edges, :func:`euler_volume_rows`
-the box from its faces, and :func:`slab_rows` the box from a stack of slices.
+forms along the other: ``inverse_distance_faces`` (``1/r``),
+``distance_faces`` (``r``) and ``directional_faces`` (any combination
+of ``1/r`` and ``d_j d_k / r^3``).  ``recurrence_faces`` gives the faces of
+``1/r`` and ``r`` next to the target from their edges, ``euler_volume_rows``
+the box from its faces, and ``slab_rows`` the box from a stack of slices.
 
 A recurrence that starts from zeros below degree 0 is written on arrays
 shifted by the number of terms it looks back, ``S[a + 2] = S[a] + ...``, so
