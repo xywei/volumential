@@ -40,15 +40,10 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from loopty import Schedule
 
-from volumential._runtime.native_c_backend import (
-    NativeCKernel,
-    compile_native_c_schedule,
-)
 from volumential.tables.identity import family_kernels, routes
 from volumential.tables.identity.layout import (
     _PhysicalTerms,
@@ -57,6 +52,10 @@ from volumential.tables.identity.layout import (
 from volumential.tables.identity.legendre import gauss_rule, legendre_values
 from volumential.tables.identity.region import AxisAlignedBox
 from volumential.tables.identity.second_derivatives import _FaceHessian
+
+
+if TYPE_CHECKING:
+    from loopty import Schedule
 
 
 __all__ = [
@@ -226,18 +225,40 @@ def combination(
 # {{{ compiled kernels
 
 
+def _one_backward_recurrence(kernel: Any) -> Callable[[Schedule], Schedule]:
+    # each line reads only its own backward recurrence
+    return lambda schedule: schedule.contract(kernel.Qb, lambda s, b, i: (b, i))
+
+
+#: What is done to a kernel's loops and storage, where not left as written.
+_SCHEDULES = {
+    name: _one_backward_recurrence(getattr(family_kernels, name))
+    for name in ("directional_faces", "distance_faces", "inverse_distance_faces",
+                 "line_moments")
+}
+
+
 def kernel_schedule(name: str) -> Schedule:
     """The checked schedule of a kernel of the module ``family_kernels``."""
-    kernel = getattr(family_kernels, name)
-    schedule = Schedule(kernel, target="c")
-    if hasattr(kernel, "Qb"):
-        # each line reads only its own backward recurrence
-        schedule = schedule.contract(kernel.Qb, lambda s, b, i: (b, i))
-    return schedule
+    from loopty import Schedule
+
+    schedule = Schedule(getattr(family_kernels, name), target="c")
+    return _SCHEDULES.get(name, lambda s: s)(schedule)
 
 
 @cache
-def _compiled(name: str) -> NativeCKernel:
+def _compiled(name: str) -> Any:
+    """The kernel *name*, ready to call.
+
+    A Loopty with ``Kernel.compile_c`` keeps the check and the build on disk,
+    and a later process loads them in a few hundredths of a second.  Older
+    ones trace and check in every process, which takes about a second.
+    """
+    kernel = getattr(family_kernels, name)
+    if hasattr(kernel, "compile_c"):
+        return kernel.compile_c(_SCHEDULES.get(name))
+    from volumential._runtime.native_c_backend import compile_native_c_schedule
+
     return compile_native_c_schedule(kernel_schedule(name))
 
 
