@@ -30,7 +30,9 @@ import contextlib
 import ctypes
 import gc
 import sys
+import tempfile
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -71,6 +73,8 @@ from volumential.fmm.taylor_m2l._native_c import (
 )
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D
 from volumential.mesh.tree import build_particle_tree_from_box_tree
+from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.tables.table import DuffyBuildConfig
 
 
 try:
@@ -132,10 +136,82 @@ def _trim_all_caches() -> None:
     _malloc_trim()
 
 
+_NFT_CACHE: dict[tuple[Any, ...], Any] = {}
+_NFT_TMPDIR_HOLDER: list[tempfile.TemporaryDirectory[str]] = []
+
+
+def _get_near_field_table(
+    queue: cl.CommandQueue,
+    plan: Any,
+    *,
+    dim: int,
+    q_order: int,
+    kern: Any,
+    ekw: dict[str, Any],
+) -> Any:
+    """Build or fetch a cached near-field table suitable for PDE-conforming tests."""
+    tree = plan.traversal.tree
+    is_yukawa = isinstance(kern, sk.YukawaKernel)
+    if is_yukawa:
+        tboxes = np.asarray(
+            to_host(queue, plan.traversal.target_boxes), dtype=np.int64
+        )
+        blevs = np.asarray(to_host(queue, tree.box_levels), dtype=np.int64)
+        levels = tuple(sorted({int(lv) for lv in blevs[tboxes]}))
+        lam = float(ekw["lam"])
+        key: tuple[Any, ...] = (dim, q_order, "Yukawa", lam, levels)
+    else:
+        levels = (0,)
+        lam = 0.0
+        key = (dim, q_order, "Laplace", levels)
+
+    if key in _NFT_CACHE:
+        return _NFT_CACHE[key]
+
+    if not _NFT_TMPDIR_HOLDER:
+        _NFT_TMPDIR_HOLDER.append(
+            tempfile.TemporaryDirectory(prefix="vol_wave11d_nft_")
+        )
+    db_path = str(Path(_NFT_TMPDIR_HOLDER[0].name) / f"nft_{dim}d_{q_order}.sqlite")
+    tm = NearFieldInteractionTableManager(
+        db_path,
+        root_extent=float(tree.root_extent),
+        dtype=np.float64,
+        queue=queue,
+    )
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast",
+        regular_quad_order=6,
+        radial_quad_order=12,
+    )
+    if is_yukawa:
+        tbl: Any = [
+            tm.get_table(
+                dim,
+                "Yukawa",
+                q_order=q_order,
+                source_box_level=lv,
+                queue=queue,
+                build_config=cfg,
+                lam=lam,
+            )[0]
+            for lv in levels
+        ]
+    else:
+        tbl, _ = tm.get_table(
+            dim, "Laplace", q_order=q_order, queue=queue, build_config=cfg
+        )
+    _NFT_CACHE[key] = tbl
+    return tbl
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _wave11d_module_teardown():
     """Keep pytest-xdist worker RSS bounded after Wave-11d tests finish."""
     yield
+    _NFT_CACHE.clear()
+    while _NFT_TMPDIR_HOLDER:
+        _NFT_TMPDIR_HOLDER.pop().cleanup()
     _trim_all_caches()
 
 
@@ -170,10 +246,12 @@ def _assert_zero_opencl_launches(
     launches = 0
     markers = 0
     nd_launches = 0
+    cl_nd_launches = 0
 
     orig_launch = Schedule.launch
     orig_marker = cl.enqueue_marker
     orig_nd = cl.enqueue_nd_range_kernel
+    orig_cl_nd = getattr(cl._cl, "enqueue_nd_range_kernel", None)
 
     def _count_launch(self_sched, *args, **kwargs):
         nonlocal launches
@@ -190,20 +268,33 @@ def _assert_zero_opencl_launches(
         nd_launches += 1
         return orig_nd(*args, **kwargs)
 
+    def _count_cl_nd(*args, **kwargs):
+        nonlocal cl_nd_launches
+        cl_nd_launches += 1
+        assert orig_cl_nd is not None
+        return orig_cl_nd(*args, **kwargs)
+
     monkeypatch.setattr(Schedule, "launch", _count_launch)
     monkeypatch.setattr(cl, "enqueue_marker", _count_marker)
     monkeypatch.setattr(cl, "enqueue_nd_range_kernel", _count_nd)
+    if orig_cl_nd is not None:
+        monkeypatch.setattr(cl._cl, "enqueue_nd_range_kernel", _count_cl_nd)
     try:
         out = fn()
     finally:
         monkeypatch.setattr(Schedule, "launch", orig_launch)
         monkeypatch.setattr(cl, "enqueue_marker", orig_marker)
         monkeypatch.setattr(cl, "enqueue_nd_range_kernel", orig_nd)
+        if orig_cl_nd is not None:
+            monkeypatch.setattr(cl._cl, "enqueue_nd_range_kernel", orig_cl_nd)
 
     assert launches == 0, f"expected 0 Schedule.launch calls, saw {launches}"
     assert markers == 0, f"expected 0 cl.enqueue_marker calls, saw {markers}"
     assert nd_launches == 0, (
         f"expected 0 cl.enqueue_nd_range_kernel calls, saw {nd_launches}"
+    )
+    assert cl_nd_launches == 0, (
+        f"expected 0 _cl.enqueue_nd_range_kernel calls, saw {cl_nd_launches}"
     )
     return out
 
@@ -281,6 +372,44 @@ def test_wave11d_schedules_isl_discharged() -> None:
             _assert_zero_refuted(
                 Schedule(k, target="c").parallel(k.out.b).with_host_isa()
             )
+
+        k_stream = pde_kernels.pde_stream_case_list1.specialize(T_val=dt)
+        _assert_zero_refuted(
+            Schedule(k_stream, target="c")
+            .expand_reduction(k_stream.u_H)
+            .parallel(k_stream.b)
+            .simd(k_stream.h)
+            .with_host_isa()
+        )
+        for knl_svd in (
+            pde_kernels.pde_list1_svd_project,
+            pde_kernels.pde_list1_svd_reconstruct,
+        ):
+            k_svd = knl_svd.specialize(T_val=dt, tile_b=4)
+            _assert_zero_refuted(
+                Schedule(k_svd, target="c").parallel(k_svd.g).with_host_isa()
+            )
+
+
+def test_wave11d_zero_opencl_helper_positive_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _assert_zero_opencl_launches catches generated OpenCL launches."""
+    ctx, queue = _cl_ctx_queue()
+    prg = cl.Program(
+        ctx,
+        "__kernel void noop_wave11d(__global double *a)"
+        " { a[get_global_id(0)] = 1.0; }",
+    ).build()
+    knl = cl.Kernel(prg, "noop_wave11d")
+    buf = cla.zeros(queue, (4,), dtype=np.float64)
+    # Warm up program compilation/invoker, then verify helper rejects the launch
+    knl(queue, (4,), None, buf.data).wait()
+    with pytest.raises(AssertionError, match="enqueue_nd_range_kernel"):
+        _assert_zero_opencl_launches(
+            monkeypatch,
+            lambda: knl(queue, (4,), None, buf.data).wait(),
+        )
 
 
 def test_wave11d_backend_config_and_unavailable_fallback(
@@ -419,11 +548,15 @@ def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
     ]
     for kern, ekw, mode, prec, tol, parity_tol in pde_cases:
         in_dt = np.float64 if prec == "fp64" else np.float32
+        tbl = _get_near_field_table(
+            queue, plan, dim=2, q_order=q_order, kern=kern, ekw=ekw
+        )
         s_cl = make_taylor_m2l_solver(
             queue,
             plan,
             quad_order=q_order,
             kernel=kern,
+            near_field_table=tbl,
             tol=tol,
             m2l_mode=mode,
             precision=prec,
@@ -436,6 +569,7 @@ def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
             plan,
             quad_order=q_order,
             kernel=kern,
+            near_field_table=tbl,
             tol=tol,
             m2l_mode=mode,
             precision=prec,
@@ -443,6 +577,10 @@ def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
             pde_conforming=True,
             backend="loopty-c",
         )
+        assert s_cl._pde_conforming_active()
+        assert s_cl._pde_conforming_engine is not None
+        assert s_nc._pde_conforming_active()
+        assert s_nc._pde_conforming_engine is not None
         fw_in = fw_user.astype(in_dt)
         f_in = f_user.astype(in_dt)
         pot_cl = _to_numpy(queue, s_cl.solve(fw_in, f_in))
@@ -452,12 +590,83 @@ def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
             f"2D pde_conforming adapt={adaptive} {kern} {prec}: err={err:.3e}"
         )
 
-        if prec == "fp64" and isinstance(kern, sk.LaplaceKernel):
+        # Verify 0 OpenCL launches on warm solves for both FP64 and FP16-mixed
+        if isinstance(kern, sk.LaplaceKernel) and prec in ("fp64", "fp16_mixed"):
             pot_warm = _assert_zero_opencl_launches(
                 monkeypatch,
                 lambda _s=s_nc, _fw=fw_in, _f=f_in: _s.solve(_fw, _f),
             )
             assert _rel_l2(pot_warm, pot_nc) < 1e-14
+
+    if not adaptive:
+        # Regression: streamed non-orbit 2D Laplace (stream threshold 0)
+        tbl_2d = _get_near_field_table(
+            queue, plan, dim=2, q_order=q_order, kern=sk.LaplaceKernel(2), ekw={}
+        )
+        stream_pde_cfg = {
+            "orbit_resident_tables": False,
+            "list1_svd_tol": None,
+            "list1_stream_threshold_bytes": 0,
+        }
+        s_st_cl = make_taylor_m2l_solver(
+            queue,
+            plan,
+            quad_order=q_order,
+            kernel=sk.LaplaceKernel(2),
+            near_field_table=tbl_2d,
+            tol=1e-9,
+            pde_conforming=stream_pde_cfg,
+            backend="opencl",
+        )
+        s_st_nc = make_taylor_m2l_solver(
+            queue,
+            plan,
+            quad_order=q_order,
+            kernel=sk.LaplaceKernel(2),
+            near_field_table=tbl_2d,
+            tol=1e-9,
+            pde_conforming=stream_pde_cfg,
+            backend="loopty-c",
+        )
+        assert s_st_nc._pde_conforming_active()
+        pot_st_cl = _to_numpy(queue, s_st_cl.solve(fw_user, f_user))
+        pot_st_nc = _to_numpy(queue, s_st_nc.solve(fw_user, f_user))
+        assert _rel_l2(pot_st_nc, pot_st_cl) < 1e-13
+        pot_st_warm = _assert_zero_opencl_launches(
+            monkeypatch, lambda: s_st_nc.solve(fw_user, f_user)
+        )
+        assert _rel_l2(pot_st_warm, pot_st_nc) < 1e-14
+
+        # Regression: outer backend='opencl' + pde_conforming={'backend': 'loopty-c'}
+        s_mix = make_taylor_m2l_solver(
+            queue,
+            plan,
+            quad_order=q_order,
+            kernel=sk.LaplaceKernel(2),
+            near_field_table=tbl_2d,
+            tol=1e-9,
+            pde_conforming={"backend": "loopty-c"},
+            backend="opencl",
+        )
+        pot_mix_l1 = s_mix.solve(fw_user, f_user, list1_only=True)
+        assert isinstance(pot_mix_l1, cla.Array)
+        pot_mix_full = _to_numpy(queue, s_mix.solve(fw_user, f_user))
+        assert _rel_l2(pot_mix_full, pot_st_cl) < 1e-13
+
+        # Regression: table-fallback List 1 records positive host timing
+        s_tbl_nc = make_taylor_m2l_solver(
+            queue,
+            plan,
+            quad_order=q_order,
+            kernel=sk.LaplaceKernel(2),
+            near_field_table=tbl_2d,
+            tol=1e-9,
+            pde_conforming=False,
+            backend="loopty-c",
+        )
+        t_data: dict[str, Any] = {}
+        _ = s_tbl_nc.solve(fw_user, f_user, timing_data=t_data)
+        assert float(t_data["eval_direct"]) > 0.0
 
     # Far-field SVD (Helmholtz complex + Biharmonic)
     for kern, ekw in (
@@ -522,11 +731,15 @@ def test_wave11d_taylor_3d_parity_uniform_adaptive_and_zero_opencl_launches(
     ]
     for kern, ekw, mode, prec, tol, parity_tol in pde_cases:
         in_dt = np.float64 if prec == "fp64" else np.float32
+        tbl = _get_near_field_table(
+            queue, plan, dim=3, q_order=q_order, kern=kern, ekw=ekw
+        )
         s_cl = make_taylor_m2l_solver(
             queue,
             plan,
             quad_order=q_order,
             kernel=kern,
+            near_field_table=tbl,
             tol=tol,
             m2l_mode=mode,
             precision=prec,
@@ -539,6 +752,7 @@ def test_wave11d_taylor_3d_parity_uniform_adaptive_and_zero_opencl_launches(
             plan,
             quad_order=q_order,
             kernel=kern,
+            near_field_table=tbl,
             tol=tol,
             m2l_mode=mode,
             precision=prec,
@@ -546,6 +760,10 @@ def test_wave11d_taylor_3d_parity_uniform_adaptive_and_zero_opencl_launches(
             pde_conforming=True,
             backend="loopty-c",
         )
+        assert s_cl._pde_conforming_active()
+        assert s_cl._pde_conforming_engine is not None
+        assert s_nc._pde_conforming_active()
+        assert s_nc._pde_conforming_engine is not None
         fw_in = fw_user.astype(in_dt)
         f_in = f_user.astype(in_dt)
         pot_cl = _to_numpy(queue, s_cl.solve(fw_in, f_in))
@@ -635,11 +853,15 @@ def test_wave11d_exp_m2l_3d_parity_uniform_adaptive_and_zero_opencl_launches(
     ]
     for kern, ekw, prec, tol, merge_shift, parity_tol in cases:
         in_dt = np.float64 if prec == "fp64" else np.float32
+        tbl = _get_near_field_table(
+            queue, plan, dim=3, q_order=q_order, kern=kern, ekw=ekw
+        )
         s_cl = make_exp_m2l_solver(
             queue,
             plan,
             quad_order=q_order,
             kernel=kern,
+            near_field_table=tbl,
             tol=tol,
             precision=prec,
             use_merge_shift=merge_shift,
@@ -652,6 +874,7 @@ def test_wave11d_exp_m2l_3d_parity_uniform_adaptive_and_zero_opencl_launches(
             plan,
             quad_order=q_order,
             kernel=kern,
+            near_field_table=tbl,
             tol=tol,
             precision=prec,
             use_merge_shift=merge_shift,
@@ -659,6 +882,10 @@ def test_wave11d_exp_m2l_3d_parity_uniform_adaptive_and_zero_opencl_launches(
             pde_conforming=True,
             backend="loopty-c",
         )
+        assert s_cl._pde_conforming_active()
+        assert s_cl._pde_conforming_engine is not None
+        assert s_nc._pde_conforming_active()
+        assert s_nc._pde_conforming_engine is not None
         fw_in = fw_user.astype(in_dt)
         f_in = f_user.astype(in_dt)
         pot_cl = _to_numpy(queue, s_cl.solve(fw_in, f_in))
@@ -678,3 +905,39 @@ def test_wave11d_exp_m2l_3d_parity_uniform_adaptive_and_zero_opencl_launches(
 
             pot_drv = _to_numpy(queue, drive_native_fmm(plan, s_nc, fw_in, f_in))
             assert _rel_l2(pot_drv, pot_nc) < 1e-13
+
+            if not adaptive:
+                # Regression: outer OpenCL + PDE-conforming Native-C List 1
+                s_mix = make_exp_m2l_solver(
+                    queue,
+                    plan,
+                    quad_order=q_order,
+                    kernel=kern,
+                    near_field_table=tbl,
+                    tol=tol,
+                    precision=prec,
+                    use_merge_shift=merge_shift,
+                    pde_conforming={"backend": "loopty-c"},
+                    backend="opencl",
+                )
+                pot_mix_l1 = s_mix.solve(fw_in, f_in, list1_only=True)
+                assert isinstance(pot_mix_l1, cla.Array)
+                pot_mix_full = _to_numpy(queue, s_mix.solve(fw_in, f_in))
+                assert _rel_l2(pot_mix_full, pot_cl) < 1e-13
+
+                # Regression: table-fallback List 1 records positive host timing
+                s_tbl_nc = make_exp_m2l_solver(
+                    queue,
+                    plan,
+                    quad_order=q_order,
+                    kernel=kern,
+                    near_field_table=tbl,
+                    tol=tol,
+                    precision=prec,
+                    use_merge_shift=merge_shift,
+                    pde_conforming=False,
+                    backend="loopty-c",
+                )
+                t_data: dict[str, Any] = {}
+                _ = s_tbl_nc.solve(fw_in, f_in, timing_data=t_data)
+                assert float(t_data["eval_direct"]) > 0.0

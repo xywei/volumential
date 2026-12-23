@@ -598,6 +598,16 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                 raise RuntimeError(
                     "analytic NumPy conforming Taylor probe failed for TaylorM2L"
                 )
+            if np.iscomplexobj(mat):
+                mat_re = np.real(mat)
+                mat_im = np.imag(mat)
+                if (
+                    float(np.max(np.abs(mat_re))) == 0.0
+                    and float(np.max(np.abs(mat_im))) > 0.0
+                ):
+                    mat = mat_im
+                else:
+                    mat = mat_re
             return np.ascontiguousarray(mat, dtype=np.float64)
 
         dim = int(tree.dimensions)
@@ -702,7 +712,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         """Form Cartesian Taylor multipoles from Chebyshev-encoded sources."""
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
-        if self.config.effective_backend == "loopty-c" or w._use_native_c:
+        if w._use_native_c:
             from volumential.fmm.pde_conforming._native_c import (
                 run_parity_matvec_native_c,
             )
@@ -859,7 +869,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         engine."""
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
-        if self.config.effective_backend == "loopty-c" or w._use_native_c:
+        if w._use_native_c:
             from volumential.fmm.pde_conforming._native_c import (
                 run_verify_canonical_weights_native_c,
             )
@@ -1003,7 +1013,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         """
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
-        if self.config.effective_backend == "loopty-c" or w._use_native_c:
+        if w._use_native_c:
             from volumential.fmm.pde_conforming._native_c import (
                 run_parity_matvec_native_c,
             )
@@ -2342,6 +2352,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         table_starting_level = int(
             np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
         )
+        t_host_start = time.perf_counter() if self._use_native_c else 0.0
         pot_arr = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
         t0 = cl.enqueue_marker(self.queue)
         src_func_dev = (
@@ -2368,8 +2379,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         )
         if self._use_native_c:
             evt.wait()
-            return obj_array_1d([pot_arr.get(queue=self.queue)]), _HostTimingFuture(
-                0.0
+            pot_host = pot_arr.get(queue=self.queue)
+            return obj_array_1d([pot_host]), _HostTimingFuture(
+                time.perf_counter() - t_host_start
             )
         return obj_array_1d([pot_arr]), SumpyTimingFuture(
             self.queue,

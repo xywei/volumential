@@ -2078,10 +2078,65 @@ class BasePDEConformingEngine:
                     np.ascontiguousarray(st.T_cases_T_host, dtype=self.dtype)
                     if isinstance(st.T_cases_T_host, np.ndarray)
                     else (
-                        np.ascontiguousarray(
-                            to_host(q, st.T_cases_T_dev), dtype=self.dtype
+                        {
+                            int(c): np.ascontiguousarray(a, dtype=self.dtype)
+                            for c, a in st.T_cases_T_host.items()
+                        }
+                        if isinstance(st.T_cases_T_host, dict)
+                        else (
+                            np.ascontiguousarray(
+                                to_host(q, st.T_cases_T_dev), dtype=self.dtype
+                            )
+                            if isinstance(st.T_cases_T_dev, cla.Array)
+                            else (
+                                {
+                                    int(c): np.ascontiguousarray(
+                                        to_host(q, a), dtype=self.dtype
+                                    )
+                                    for c, a in st.T_cases_T_dev.items()
+                                }
+                                if isinstance(st.T_cases_T_dev, dict)
+                                else None
+                            )
                         )
-                        if isinstance(st.T_cases_T_dev, cla.Array)
+                    )
+                ),
+                "fp16_bits": (
+                    {
+                        int(c): np.ascontiguousarray(to_host(q, b), dtype=np.uint16)
+                        for c, b in st.T_cases_fp16_bits.items()
+                    }
+                    if st.T_cases_fp16_bits is not None
+                    else None
+                ),
+                "fp16_scales": (
+                    {
+                        int(c): np.ascontiguousarray(to_host(q, s), dtype=np.float32)
+                        for c, s in st.T_cases_fp16_scales.items()
+                    }
+                    if st.T_cases_fp16_scales is not None
+                    else None
+                ),
+                "svd_factors_host": (
+                    {
+                        int(c): (
+                            np.ascontiguousarray(u, dtype=self.dtype),
+                            np.ascontiguousarray(v, dtype=self.dtype),
+                        )
+                        for c, (u, v) in st.svd_factors.factors_host.items()
+                    }
+                    if st.svd_factors is not None
+                    and st.svd_factors.factors_host is not None
+                    else (
+                        {
+                            int(c): (
+                                np.ascontiguousarray(to_host(q, u), dtype=self.dtype),
+                                np.ascontiguousarray(to_host(q, v), dtype=self.dtype),
+                            )
+                            for c, (u, v) in st.svd_factors.factors_dev.items()
+                        }
+                        if st.svd_factors is not None
+                        and st.svd_factors.factors_dev is not None
                         else None
                     )
                 ),
@@ -2144,10 +2199,10 @@ class BasePDEConformingEngine:
         elif self._use_fp16_complex_leaf and n_act > 0:
             fh = f_flat.reshape(n_act, self.n_q)
             b_r, s_r = per_box_rescale_native_c(
-                np.ascontiguousarray(fh.real, dtype=np.float32)
+                np.ascontiguousarray(np.real(fh), dtype=np.float32)
             )
             b_i, s_i = per_box_rescale_native_c(
-                np.ascontiguousarray(fh.imag, dtype=np.float32)
+                np.ascontiguousarray(np.imag(fh), dtype=np.float32)
             )
             rec_r = per_box_unscale_native_c(b_r, s_r)
             rec_i = per_box_unscale_native_c(b_i, s_i)
@@ -2299,6 +2354,7 @@ class BasePDEConformingEngine:
             run_octant_butterfly_scatter_native_c,
             run_orbit_resident_list1_native_c,
             run_parity_matvec_native_c,
+            run_stream_plan_list1_native_c,
         )
 
         self._ensure_native_c_host_state()
@@ -2360,15 +2416,16 @@ class BasePDEConformingEngine:
         box_disp_mass: np.ndarray | None = None
         if st_h["disp_w_src"] is not None:
             assert st_h["disp_source_factor"] is not None
-            box_disp_mass = self._nc_scratch.get(
+            box_disp_buf = self._nc_scratch.get(
                 "box_disp_mass", (plan.n_active_boxes,), self.dtype
             )
             run_box_disp_mass_native_c(
                 src_act_host,
                 st_h["disp_w_src"],
                 st_h["disp_source_factor"],
-                box_disp_mass,
+                box_disp_buf,
             )
+            box_disp_mass = box_disp_buf
 
         if st.orbit_tables is not None and st.orbit_plan is not None:
             u_H_full = self._nc_scratch.get(
@@ -2388,7 +2445,35 @@ class BasePDEConformingEngine:
                 n_pairs=plan.n_pairs,
             )
             u_H = u_H_full[: plan.n_tboxes]
-        elif st_h["T_cases_T"] is not None and st_h["csr_starts"] is not None:
+        elif st.stream_plan is not None:
+            u_H_full = self._nc_scratch.get(
+                f"u_H_stream_{st_idx}",
+                (plan.n_tboxes + st.stream_plan.pad_rows, self.n_tgt_H),
+                self.dtype,
+            )
+            run_stream_plan_list1_native_c(
+                src_act_host,
+                st.stream_plan,
+                u_H_full,
+                t_cases_host=st_h["T_cases_T"],
+                fp16_bits_host=st_h["fp16_bits"],
+                fp16_scales_host=st_h["fp16_scales"],
+                svd_ranks=(st.svd_factors.ranks if st.svd_factors is not None else None),
+                svd_factors_host=st_h["svd_factors_host"],
+                queue=q,
+                box_disp_mass=box_disp_mass,
+                csr_starts=st_h["csr_starts"],
+                pair_sbox=st_h["pair_sbox"],
+                n_pairs=plan.n_pairs,
+            )
+            u_H = u_H_full[: plan.n_tboxes]
+        elif (
+            isinstance(st_h["T_cases_T"], np.ndarray)
+            and st_h["csr_starts"] is not None
+            and st_h["pair_sbox"] is not None
+            and st_h["pair_cid"] is not None
+            and st_h["pair_scale"] is not None
+        ):
             u_H = self._nc_scratch.get(
                 f"u_H_csr_{st_idx}", (plan.n_tboxes, self.n_tgt_H), self.dtype
             )
@@ -2404,7 +2489,7 @@ class BasePDEConformingEngine:
                 box_disp_mass=box_disp_mass,
             )
         else:
-            # Fallback for non-orbit streamed plans: delegate via device
+            # Defensive fallback for custom plan types
             src_raw_d = cla.to_device(q, np.ascontiguousarray(src_raw_host))
             src_act_d = cla.to_device(q, np.ascontiguousarray(src_act_host))
             pot_d = cla.to_device(q, np.ascontiguousarray(pot_host))

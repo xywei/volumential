@@ -43,6 +43,8 @@ from volumential.fmm.pde_conforming.kernels import (
     pde_compressed_list1_csr,
     pde_extract_modes,
     pde_extract_modes_box_scale,
+    pde_list1_svd_project,
+    pde_list1_svd_reconstruct,
     pde_octant_butterfly_scatter,
     pde_orbit_list1_csr,
     pde_orbit_list1_flat,
@@ -51,6 +53,7 @@ from volumential.fmm.pde_conforming.kernels import (
     pde_parity_matvec,
     pde_parity_matvec_box_scale,
     pde_parity_matvec_out_scale,
+    pde_stream_case_list1,
     pde_unpack_fp16_col_scaled,
 )
 
@@ -235,6 +238,34 @@ def _compressed_list1_csr_knl(val_dt_str: str) -> NativeCKernel:
     if not _is_complex(dt):
         sched = sched.simd(k.h)
     return compile_native_c_schedule(sched.with_host_isa())
+
+
+@lru_cache(maxsize=16)
+def _stream_case_list1_knl(val_dt_str: str) -> NativeCKernel:
+    dt = np.dtype(val_dt_str)
+    k = pde_stream_case_list1.specialize(T_val=dt)
+    sched = Schedule(k, target="c").expand_reduction(k.u_H).parallel(k.b)
+    if not _is_complex(dt):
+        sched = sched.simd(k.h)
+    return compile_native_c_schedule(sched.with_host_isa())
+
+
+@lru_cache(maxsize=16)
+def _list1_svd_project_knl(val_dt_str: str, tile_b: int) -> NativeCKernel:
+    dt = np.dtype(val_dt_str)
+    k = pde_list1_svd_project.specialize(T_val=dt, tile_b=int(tile_b))
+    return compile_native_c_schedule(
+        Schedule(k, target="c").parallel(k.g).with_host_isa()
+    )
+
+
+@lru_cache(maxsize=16)
+def _list1_svd_reconstruct_knl(val_dt_str: str, tile_b: int) -> NativeCKernel:
+    dt = np.dtype(val_dt_str)
+    k = pde_list1_svd_reconstruct.specialize(T_val=dt, tile_b=int(tile_b))
+    return compile_native_c_schedule(
+        Schedule(k, target="c").parallel(k.g).with_host_isa()
+    )
 
 
 @lru_cache(maxsize=32)
@@ -1053,6 +1084,206 @@ def run_orbit_resident_list1_native_c(
     return u_h
 
 
+@dataclass(frozen=True)
+class _StreamStepHost:
+    """Host NumPy mirror of :class:`PDEList1StreamStep`."""
+
+    case_id: int
+    n_pairs: int
+    tbox_idx: np.ndarray
+    sbox_idx: np.ndarray
+    scale: np.ndarray
+    tiled_tbox_idx: np.ndarray | None
+    tiled_sbox_idx: np.ndarray | None
+    tiled_scale: np.ndarray | None
+
+
+class _StreamPlanHostMirror:
+    """Cached host NumPy mirror of :class:`PDEList1StreamPlan`."""
+
+    def __init__(self, queue: Any, stream_plan: Any) -> None:
+        self.n_tboxes = int(stream_plan.n_tboxes)
+        self.tile_b = int(stream_plan.tile_b)
+        self.pad_rows = int(stream_plan.pad_rows)
+        self.steps = tuple(
+            _StreamStepHost(
+                case_id=int(s.case_id),
+                n_pairs=int(s.n_pairs),
+                tbox_idx=np.ascontiguousarray(
+                    to_host(queue, s.tbox_idx_dev), dtype=np.int32
+                ),
+                sbox_idx=np.ascontiguousarray(
+                    to_host(queue, s.sbox_idx_dev), dtype=np.int32
+                ),
+                scale=np.ascontiguousarray(to_host(queue, s.scale_dev)),
+                tiled_tbox_idx=(
+                    np.ascontiguousarray(
+                        to_host(queue, s.tiled_tbox_idx_dev), dtype=np.int32
+                    )
+                    if s.tiled_tbox_idx_dev is not None
+                    else None
+                ),
+                tiled_sbox_idx=(
+                    np.ascontiguousarray(
+                        to_host(queue, s.tiled_sbox_idx_dev), dtype=np.int32
+                    )
+                    if s.tiled_sbox_idx_dev is not None
+                    else None
+                ),
+                tiled_scale=(
+                    np.ascontiguousarray(to_host(queue, s.tiled_scale_dev))
+                    if s.tiled_scale_dev is not None
+                    else None
+                ),
+            )
+            for s in stream_plan.steps
+        )
+        self.scratch = HostScratchPool()
+
+
+def _mirror_stream_plan(queue: Any, stream_plan: Any) -> _StreamPlanHostMirror:
+    cached = getattr(stream_plan, "_native_c_host", None)
+    if cached is not None:
+        return cached
+    host = _StreamPlanHostMirror(queue, stream_plan)
+    with contextlib.suppress(Exception):
+        object.__setattr__(stream_plan, "_native_c_host", host)
+    return host
+
+
+def run_stream_plan_list1_native_c(
+    src_l2: np.ndarray,
+    stream_plan: Any,
+    u_h: np.ndarray,
+    *,
+    t_cases_host: np.ndarray | dict[int, np.ndarray] | None = None,
+    fp16_bits_host: dict[int, np.ndarray] | None = None,
+    fp16_scales_host: dict[int, np.ndarray] | None = None,
+    svd_ranks: dict[int, int] | None = None,
+    svd_factors_host: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    queue: Any = None,
+    box_disp_mass: np.ndarray | None = None,
+    csr_starts: np.ndarray | None = None,
+    pair_sbox: np.ndarray | None = None,
+    n_pairs: int = 0,
+) -> np.ndarray:
+    """Execute case-grouped / FP16 / SVD streamed List 1 on host NumPy arrays.
+
+    Handles dense, per-column rescaled FP16, and low-rank SVD cases in Native-C
+    with zero OpenCL kernel launches on warm calls.
+    """
+    if u_h.size == 0:
+        return u_h
+    zero_array_native_c(u_h)
+    sp = _mirror_stream_plan(queue, stream_plan)
+    if not sp.steps:
+        return u_h
+
+    val_dt = np.dtype(u_h.dtype)
+    src_arr = np.ascontiguousarray(src_l2, dtype=val_dt)
+    n_src_val = int(src_arr.shape[1])
+    n_tgt_val = int(u_h.shape[1])
+    ranks = svd_ranks or {}
+
+    dense_steps = tuple(s for s in sp.steps if s.case_id not in ranks)
+    svd_steps = tuple(
+        s for s in sp.steps if s.case_id in ranks and int(ranks[s.case_id]) > 0
+    )
+
+    if dense_steps:
+        case_knl = _stream_case_list1_knl(val_dt.str)
+        u_flat = u_h[: sp.n_tboxes]
+        fp16_buf: np.ndarray | None = None
+        last_fp16_cid: int | None = None
+        for step in dense_steps:
+            cid = step.case_id
+            if fp16_bits_host is not None and fp16_scales_host is not None:
+                if fp16_buf is None:
+                    fp16_buf = sp.scratch.get(
+                        "fp16_case", (n_src_val, n_tgt_val), np.float32
+                    )
+                if last_fp16_cid != cid:
+                    _unpack_fp16_col_scaled_knl()(
+                        in_bits=fp16_bits_host[cid],
+                        col_scales=fp16_scales_host[cid],
+                        out=fp16_buf,
+                    )
+                    last_fp16_cid = cid
+                t_case = fp16_buf
+            else:
+                assert t_cases_host is not None
+                t_case = np.ascontiguousarray(t_cases_host[cid], dtype=val_dt)
+            case_knl(
+                src_l2=src_arr,
+                T_case=t_case,
+                tbox_idx=step.tbox_idx,
+                sbox_idx=step.sbox_idx,
+                scale=(
+                    step.scale
+                    if np.dtype(step.scale.dtype) == val_dt
+                    else np.ascontiguousarray(step.scale, dtype=val_dt)
+                ),
+                u_H=u_flat,
+            )
+
+    if svd_steps:
+        assert svd_factors_host is not None
+        use_tiled = (
+            sp.tile_b > 1
+            and all(s.tiled_tbox_idx is not None for s in svd_steps)
+            and int(u_h.shape[0]) >= sp.n_tboxes + sp.pad_rows
+        )
+        svd_tb = sp.tile_b if use_tiled else 1
+        proj_knl = _list1_svd_project_knl(val_dt.str, svd_tb)
+        recon_knl = _list1_svd_reconstruct_knl(val_dt.str, svd_tb)
+        max_rank = max(int(ranks[s.case_id]) for s in svd_steps)
+        max_rows = max(
+            int(s.tiled_tbox_idx.size)
+            if (use_tiled and s.tiled_tbox_idx is not None)
+            else int(s.n_pairs)
+            for s in svd_steps
+        )
+        svd_tmp = sp.scratch.get("svd_tmp", (max_rows * max_rank,), val_dt)
+        u_use = u_h if use_tiled else u_h[: sp.n_tboxes]
+        for step in svd_steps:
+            cid = step.case_id
+            rank_c = int(ranks[cid])
+            u_case, v_case = svd_factors_host[cid]
+            if use_tiled:
+                assert step.tiled_tbox_idx is not None
+                assert step.tiled_sbox_idx is not None
+                assert step.tiled_scale is not None
+                tbox_s = step.tiled_tbox_idx.reshape(-1, svd_tb)
+                sbox_s = step.tiled_sbox_idx.reshape(-1, svd_tb)
+                scale_s = step.tiled_scale.reshape(-1, svd_tb)
+            else:
+                tbox_s = step.tbox_idx.reshape(step.n_pairs, 1)
+                sbox_s = step.sbox_idx.reshape(step.n_pairs, 1)
+                scale_s = step.scale.reshape(step.n_pairs, 1)
+            if np.dtype(scale_s.dtype) != val_dt:
+                scale_s = np.ascontiguousarray(scale_s, dtype=val_dt)
+            n_g = int(sbox_s.shape[0])
+            tmp_view = svd_tmp[: n_g * svd_tb * rank_c].reshape(n_g, svd_tb, rank_c)
+            proj_knl(
+                src_l2=src_arr,
+                U_case=u_case,
+                sbox_idx=sbox_s,
+                scale=scale_s,
+                tmp=tmp_view,
+            )
+            recon_knl(
+                tmp=tmp_view,
+                V_case=v_case,
+                tbox_idx=tbox_s,
+                u_H=u_use,
+            )
+
+    _maybe_add_disp_mass_native_c(
+        u_h, sp.n_tboxes, box_disp_mass, csr_starts, pair_sbox, n_pairs
+    )
+    return u_h
+
+
 def run_compressed_list1_csr_native_c(
     src_l2: np.ndarray,
     t_cases_t: np.ndarray,
@@ -1105,5 +1336,6 @@ __all__ = [
     "run_octant_butterfly_scatter_native_c",
     "run_orbit_resident_list1_native_c",
     "run_parity_matvec_native_c",
+    "run_stream_plan_list1_native_c",
     "run_verify_canonical_weights_native_c",
 ]
