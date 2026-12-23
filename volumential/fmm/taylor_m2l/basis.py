@@ -279,6 +279,15 @@ def _parse_1d_kernel(
         )
 
     is_cplx = bool(getattr(kernel, "is_complex_valued", False))
+    is_even_1d = False
+    if getattr(kernel, "expr", None) is not None:
+        try:
+            x_chk = sp.Symbol("_chk_x_1d", real=True)
+            ex_pos = kernel.get_expression((x_chk,))
+            ex_neg = kernel.get_expression((-x_chk,))
+            is_even_1d = bool(sp.simplify(ex_pos - ex_neg) == 0)
+        except Exception:
+            is_even_1d = False
     return ParsedTaylorKernel(
         kernel=kernel,
         kind="symbolic",
@@ -286,7 +295,7 @@ def _parse_1d_kernel(
         is_complex=is_cplx,
         is_homogeneous=False,
         homogeneity_power=0,
-        is_isotropic=True,
+        is_isotropic=is_even_1d,
         param=0.0,
         mu=1.0,
         nu=0.0,
@@ -323,6 +332,16 @@ def parse_taylor_kernel(
             dim_resolved = 3
     else:
         dim_resolved = _check_taylor_dim(dim)
+
+    if kernel is not None and not isinstance(kernel, sp.Basic):
+        k_dim_attr = getattr(kernel, "dim", None)
+        if k_dim_attr is not None:
+            k_dim_check = _check_taylor_dim(int(k_dim_attr))
+            if k_dim_check != dim_resolved:
+                raise ValueError(
+                    f"kernel dim={k_dim_check} does not match requested "
+                    f"dim={dim_resolved}"
+                )
 
     if dim_resolved == 1:
         return _parse_1d_kernel(
@@ -1334,7 +1353,20 @@ def _eval_sympy_taylor_jet_1d(
             out[n] = acc
         return out
 
-    def _pow_jet(a: np.ndarray, exp_val: float) -> np.ndarray:
+    def _pow_jet(a: np.ndarray, exp_val: float) -> np.ndarray | None:
+        n_int = round(exp_val)
+        if exp_val >= 0.0 and float(n_int) == exp_val:
+            res = _const_jet(1.0)
+            base_j = a
+            while n_int > 0:
+                if n_int & 1:
+                    res = _mul_jets(res, base_j)
+                n_int >>= 1
+                if n_int > 0:
+                    base_j = _mul_jets(base_j, base_j)
+            return res
+        if bool(np.any(np.abs(a[0]) < 1e-300)):
+            return None
         out = np.zeros((n_tot, m_pts), dtype=dt)
         out[0] = a[0] ** exp_val
         inv_a0 = 1.0 / a[0]
@@ -1392,7 +1424,7 @@ def _eval_sympy_taylor_jet_1d(
             return out
         if isinstance(node, sp.log):
             a = _eval(node.args[0])
-            if a is None:
+            if a is None or bool(np.any(np.abs(a[0]) < 1e-300)):
                 return None
             out = np.zeros((n_tot, m_pts), dtype=dt)
             out[0] = np.log(a[0])

@@ -590,3 +590,147 @@ def test_wave11c_2d_adaptive_2to1_and_pde_conforming_vs_sumpy(
     )
     err_vs_sumpy = _rel_l2(pot_taylor, pot_sumpy)
     assert err_vs_sumpy < 1e-6, f"2D pde_conforming vs sumpy err={err_vs_sumpy:.3e}"
+
+
+def test_wave11c_edge_cases_and_symmetry_contracts() -> None:
+    """Verify dimension validation, zero-base 1D jets, small-kappa 2D Yukawa,
+    asymmetric 1D/2D symbolic kernels, and 1D memory_stats contract.
+    """
+    # 1. Dimension mismatch rejected before 1D dispatch
+    with pytest.raises(ValueError, match="does not match requested dim=1"):
+        parse_taylor_kernel(sk.LaplaceKernel(2), dim=1)
+
+    # 2. Zero-base nonnegative integer power in 1D forward-AD Taylor jet
+    x_sym = sp.Symbol("x", real=True)
+    poly_kern = SymbolicKernel1D(expr=(x_sym**2 - 1) ** 2, var=x_sym, name="poly")
+    parsed_poly = parse_taylor_kernel(poly_kern, dim=1)
+    basis_poly = build_taylor_basis(6, pde_order=0, dim=1)
+    t_poly = build_taylor_m2l_matrices(
+        parsed_poly,
+        basis_poly,
+        np.array([[2.0], [-2.0]], dtype=np.float64),
+        box_extent=0.5,
+    )
+    assert np.all(np.isfinite(t_poly)), "zero-base integer power produced non-finite"
+
+    # 3. Ultra-small kappa_b 2D Yukawa monomial_exp radial quadrature
+    from scipy.special import k0
+
+    q_tiny_y = build_taylor_quadrature(
+        1e-9, kind="yukawa", kappa_b=1e-10, dim=2
+    )
+    for dx_v, dy_v in ((0.0, 2.0), (3.0, 2.0), (-2.0, 3.0)):
+        r_v = float(np.hypot(dx_v, dy_v))
+        approx_v = float(
+            np.sum(
+                q_tiny_y.rad_weights
+                * np.exp(-q_tiny_y.s_decay * dy_v)
+                * np.cos(q_tiny_y.lam * dx_v)
+            )
+            / (2.0 * np.pi)
+        )
+        exact_v = float(k0(1e-10 * r_v) / (2.0 * np.pi))
+        assert abs(approx_v - exact_v) < 1e-11, (
+            f"2D Yukawa kappa_b=1e-10 ({dx_v},{dy_v}): "
+            f"approx={approx_v:.12g} exact={exact_v:.12g}"
+        )
+
+    # 4. Non-even 1D symbolic kernel (x + 4) + memory_stats contract
+    _, queue = _cl_ctx_queue()
+    plan_1d, q_pts, q_wts = build_1d_dyadic_plan(queue, quad_order=6, level=4)
+    f_vals = np.sin(2.5 * q_pts) + 0.4 * np.cos(4.0 * q_pts) + 0.7
+    fw_vals = f_vals * q_wts
+    asym_1d = SymbolicKernel1D(expr=x_sym + 4, var=x_sym, name="lin_asym")
+    parsed_asym = parse_taylor_kernel(asym_1d, dim=1)
+    assert not parsed_asym.is_isotropic
+    solver_asym = make_taylor_m2l_solver(
+        queue,
+        plan_1d,
+        quad_order=6,
+        kernel=asym_1d,
+        tol=1e-12,
+        m2l_mode="svd",
+        pde_conforming=False,
+    )
+    mem_stats: dict[str, object] = {}
+    pot_asym = to_host(
+        queue,
+        solver_asym.solve(
+            fw_vals, f_vals, exclude_list1=True, memory_stats=mem_stats
+        ),
+    )
+    l1_t, l1_s = plan_1d.traversal_plan.query_list1_pairs()
+    l1_by_t: dict[int, set[int]] = {}
+    for tb, sb in zip(l1_t, l1_s, strict=True):
+        l1_by_t.setdefault(int(tb), set()).add(int(sb))
+    starts_1d = to_host(queue, plan_1d.traversal.tree.box_source_starts)
+    counts_1d = to_host(queue, plan_1d.traversal.tree.box_source_counts_nonchild)
+    ref_asym = np.zeros(q_pts.size, dtype=np.float64)
+    for lf in plan_1d.geometry.leaf_box_ids:
+        t0, tc = int(starts_1d[lf]), int(counts_1d[lf])
+        mask = np.ones(q_pts.size, dtype=bool)
+        for eb in l1_by_t.get(int(lf), set()):
+            s0, sc = int(starts_1d[eb]), int(counts_1d[eb])
+            mask[s0 : s0 + sc] = False
+        diff = q_pts[t0 : t0 + tc, None] - q_pts[None, mask]
+        ref_asym[t0 : t0 + tc] = (
+            eval_kernel_direct(parsed_asym, diff[..., None]) @ fw_vals[mask]
+        )
+    err_asym = _rel_l2(pot_asym, ref_asym)
+    assert err_asym < 1e-12, f"1D non-even kernel err={err_asym:.3e}"
+    assert mem_stats["n_leaves"] == 16
+    assert mem_stats["dim"] == 1
+    assert "taylor_m2l" in mem_stats
+
+    # 5. Anisotropic 2D symbolic kernel (x^2 + 4 y^2) rotates x-cone cleanly
+    class _Aniso2DKernel:
+        dim = 2
+        is_complex_valued = False
+
+        def get_expression(self, dist_vec: Any) -> Any:
+            return dist_vec[0] ** 2 + 4 * dist_vec[1] ** 2
+
+        def get_global_scaling_const(self) -> float:
+            return 1.0
+
+        def postprocess_at_target(self, expr: Any, dist_vec: Any) -> Any:
+            _ = dist_vec
+            return expr
+
+    aniso_2d = _Aniso2DKernel()
+    plan_2d, fw_u, f_u, sample_idx, exact_far = _build_2d_tree_and_samples(
+        queue, q_order=4, level=3, adaptive=False
+    )
+    solver_aniso = make_taylor_m2l_solver(
+        queue,
+        plan_2d,
+        quad_order=4,
+        kernel=aniso_2d,
+        tol=1e-10,
+        order=4,
+        m2l_mode="svd",
+        pde_conforming=False,
+    )
+    pot_aniso = to_host(queue, solver_aniso.solve(fw_u, f_u, exclude_list1=True))
+    ref_aniso = exact_far(aniso_2d, {})
+    err_aniso = _rel_l2(pot_aniso[sample_idx], ref_aniso)
+    assert err_aniso < 1e-12, f"2D anisotropic symbolic kernel err={err_aniso:.3e}"
+
+    # 6. Mixed-reflection-parity 2D symbolic kernel rejected cleanly
+    class _NonRefl2DKernel:
+        dim = 2
+        is_complex_valued = False
+
+        def get_expression(self, dist_vec: Any) -> Any:
+            return dist_vec[0] + 4
+
+        def get_global_scaling_const(self) -> float:
+            return 1.0
+
+        def postprocess_at_target(self, expr: Any, dist_vec: Any) -> Any:
+            _ = dist_vec
+            return expr
+
+    with pytest.raises(ValueError, match="reflection symmetry"):
+        build_svd_operators(6, parse_taylor_kernel(_NonRefl2DKernel()), tol=1e-6)
+

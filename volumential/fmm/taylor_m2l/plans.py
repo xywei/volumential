@@ -600,15 +600,27 @@ def _kernel_axis_refl_signs(
 ) -> tuple[float, float, float]:
     """Return kernel reflection parity ``(sgn_u, sgn_v, sgn_d)`` in local cone
     frame."""
-    if not parsed.tensor_comps or len(parsed.tensor_comps) != 2:
+    if parsed.tensor_comps and len(parsed.tensor_comps) == 2:
+        ic, jc = parsed.tensor_comps
+        g_sgns = [
+            (-1.0 if ((ic == a) != (jc == a)) else 1.0) for a in range(parsed.dim)
+        ]
+    elif (
+        parsed.kind == "symbolic"
+        and not parsed.is_isotropic
+        and parsed.dim in (2, 3)
+    ):
+        from volumential.fmm.taylor_m2l.operators import (
+            symbolic_kernel_axis_refl_signs,
+        )
+
+        g_sgns = list(symbolic_kernel_axis_refl_signs(parsed))
+    else:
         return (1.0, 1.0, 1.0)
-    ic, jc = parsed.tensor_comps
     if parsed.dim == 2:
-        g_sgns = [(-1.0 if ((ic == a) != (jc == a)) else 1.0) for a in range(2)]
         if axis_pair == 0:
             return (g_sgns[0], 1.0, g_sgns[1])
         return (g_sgns[1], 1.0, g_sgns[0])
-    g_sgns = [(-1.0 if ((ic == a) != (jc == a)) else 1.0) for a in range(3)]
     if axis_pair == 0:
         return (g_sgns[0], g_sgns[1], g_sgns[2])
     if axis_pair == 1:
@@ -648,9 +660,10 @@ def upload_svd_level_ops(
 
     pair_devs: list[SVDConePairDeviceOps] = []
     cached_by_id: dict[int, SVDConePairDeviceOps] = {}
+    signed_1d = d == 1 and not parsed.is_isotropic
     for ax in range(d):
         cp = ops.cone_pair_ops[ax]
-        if id(cp) in cached_by_id and (parsed.is_isotropic or d == 1):
+        if id(cp) in cached_by_id and parsed.is_isotropic:
             pair_devs.append(cached_by_id[id(cp)])
             continue
         ks_u, ks_v, ks_d = _kernel_axis_refl_signs(parsed, ax)
@@ -662,9 +675,9 @@ def upload_svd_level_ops(
         v_sz = cp.v_sgn_z.astype(dt)
 
         v_pos = cp.v_mat.conj()
-        v_neg = v_pos * v_sz[None, :]
+        v_neg = v_pos if signed_1d else (v_pos * v_sz[None, :])
         u_pos = cp.u_mat.T
-        u_neg = u_pos * u_sz[:, None]
+        u_neg = u_pos if signed_1d else (u_pos * u_sz[:, None])
         c_t = np.transpose(cp.c_quad, (0, 2, 1))
 
         if is_cplx:
@@ -752,7 +765,8 @@ def upload_svd_level_ops(
             fy = np.zeros(int(offs.shape[0]), dtype=np.int32)
         else:
             dd = offs[:, 0]
-            qid = (dd - 2).astype(np.int32)
+            q_off = 2 if (signed_1d and c_id == 1) else 0
+            qid = (dd - 2 + q_off).astype(np.int32)
             fx = np.zeros(int(offs.shape[0]), dtype=np.int32)
             fy = np.zeros(int(offs.shape[0]), dtype=np.int32)
         qid_l.append(cla.to_device(queue, np.ascontiguousarray(qid)))
@@ -1308,6 +1322,11 @@ class DyadicTreeGeometry1D:
         """Total number of boxes in the 1D dyadic tree."""
         return int(self.box_levels.size)
 
+    @property
+    def n_leaves(self) -> int:
+        """Number of leaf boxes in the 1D dyadic tree."""
+        return int(self.leaf_box_ids.size)
+
     def ensure_hierarchy(self) -> None:
         """No-op hook matching ``NativeTreeGeometry``."""
 
@@ -1321,6 +1340,10 @@ class DyadicTraversalPlan1D:
         list2_pairs: tuple[np.ndarray, np.ndarray],
         list3_pairs: tuple[np.ndarray, np.ndarray],
         list4_pairs: tuple[np.ndarray, np.ndarray],
+        *,
+        n_boxes: int = 0,
+        n_leaves: int = 0,
+        leaf_level_span: int = 0,
     ) -> None:
         """Store precomputed 1D List-1/2/3/4 ``(tgt_ids, src_ids)`` arrays."""
         self.requested_mode = "dual_tree"
@@ -1329,6 +1352,37 @@ class DyadicTraversalPlan1D:
         self._l2 = list2_pairs
         self._l3 = list3_pairs
         self._l4 = list4_pairs
+        self._n_boxes = int(n_boxes)
+        self._n_leaves = int(n_leaves)
+        self._leaf_level_span = int(leaf_level_span)
+
+    @property
+    def memory_report(self) -> Any:
+        """Return a ``TraversalMemoryReport`` for this 1D dyadic plan."""
+        from volumential._runtime.traversal import TraversalMemoryReport
+
+        l1_b = int(self._l1[0].nbytes + self._l1[1].nbytes)
+        l2_b = int(self._l2[0].nbytes + self._l2[1].nbytes)
+        l3_b = int(self._l3[0].nbytes + self._l3[1].nbytes)
+        l4_b = int(self._l4[0].nbytes + self._l4[1].nbytes)
+        tot_b = l1_b + l2_b + l3_b + l4_b
+        return TraversalMemoryReport(
+            n_boxes=self._n_boxes,
+            n_leaves=self._n_leaves,
+            dim=1,
+            is_2to1_balanced=True,
+            max_level_jump=min(1, self._leaf_level_span),
+            selected_mode="dual_tree",
+            selection_reason="1D dyadic tree interaction-pair plan",
+            morton_hash_bytes=0,
+            per_case_compactor_peak_bytes=0,
+            explicit_list1_csr_bytes=l1_b,
+            explicit_list2_csr_bytes=l2_b,
+            explicit_total_csr_bytes=tot_b,
+            vram_reduction_ratio=1.0,
+            leaf_level_span=self._leaf_level_span,
+            spatial_occupancy=1.0,
+        )
 
     def query_list1_pairs(
         self, queue: Any = None
@@ -1399,6 +1453,16 @@ class DyadicTraversalAdapter1D:
     level_start_target_box_nrs: cla.Array
     target_boxes: cla.Array
     _structural_host: dict[str, np.ndarray]
+
+    @property
+    def resident_interaction_list_bytes(self) -> int:
+        """Resident device bytes for interaction-list metadata (zero for 1D)."""
+        return 0
+
+    @property
+    def materialized_csr_bytes(self) -> int:
+        """Total materialized CSR bytes on device (zero for 1D dyadic plan)."""
+        return 0
 
 
 def build_1d_dyadic_plan(
@@ -1639,11 +1703,18 @@ def build_1d_dyadic_plan(
         leaf_box_ids=leaf_ids,
         parent_box_ids=parent_box_ids,
     )
+    leaf_lvs = box_levels[leaf_ids]
+    leaf_span = (
+        int(np.max(leaf_lvs) - np.min(leaf_lvs)) if leaf_lvs.size > 0 else 0
+    )
     tplan = DyadicTraversalPlan1D(
         _pair_arrs(l1_t, l1_s),
         _pair_arrs(l2_t, l2_s),
         _pair_arrs(l3_t, l3_s),
         _pair_arrs(l4_t, l4_s),
+        n_boxes=nboxes,
+        n_leaves=int(leaf_ids.size),
+        leaf_level_span=leaf_span,
     )
 
     pts_dev = cla.to_device(queue, np.ascontiguousarray(q_pts))

@@ -1328,29 +1328,34 @@ def _build_yukawa_2d_radial_nodes(
     """Construct verified 1D radial nodes ``(lam, s, w)`` for 2D Yukawa
     :math:`K_0(\\kappa_b r) = \\operatorname{Re}\\int_0^\\infty
     \\frac{e^{-s(\\lambda)y + i\\lambda x}}{s(\\lambda)}\\,d\\lambda`.
+
+    Uses the analytic hyperbolic-sine substitution :math:`\\lambda =
+    \\kappa_b \\sinh u`, :math:`s(\\lambda) = \\kappa_b \\cosh u`, so
+    :math:`d\\lambda / s(\\lambda) = du` removes the :math:`\\kappa_b \\to 0`
+    near-origin singularity uniformly across all :math:`\\kappa_b > 0`.
     """
     kb = float(kappa_b)
-    s_max = kb + max(2.5, -math.log(max(tol, 1e-13)) + 3.5)
-    lam_max = math.sqrt(max(s_max * s_max - kb * kb, 1.0))
+    s_max = kb + max(3.0, -math.log(max(tol, 1e-13)) + 4.5)
+    u_max = math.acosh(max(s_max / kb, 1.0 + 1e-15))
     n_digits = max(2, math.ceil(-math.log10(max(tol, 1e-13))))
     edges = [0.0]
-    cur = 0.0
-    step = min(max(0.5 * kb, 0.15), lam_max / 3.0)
-    while cur < lam_max - 1e-12:
-        nxt = min(lam_max, cur + step)
+    u = 0.0
+    while u < u_max - 1e-12:
+        u_step_u = u + 1.5
+        u_step_lam = math.asinh(math.sinh(u) + 2.5 / kb)
+        nxt = min(u_max, u_step_u, u_step_lam)
         edges.append(nxt)
-        cur = nxt
-        step = min(step * 1.8, 5.0)
-    n_per = max(5, min(16, n_digits + 3))
+        u = nxt
+    n_per = max(6, min(18, n_digits + 4))
     t_gl, w_gl = leggauss(n_per)
-    lams, ws = [], []
+    us, ws = [], []
     for a, b in pairwise(edges):
-        lams.append(0.5 * (b - a) * t_gl + 0.5 * (a + b))
+        us.append(0.5 * (b - a) * t_gl + 0.5 * (a + b))
         ws.append(0.5 * (b - a) * w_gl)
-    lam = np.concatenate(lams)
-    w_raw = np.concatenate(ws)
-    s_dec = np.sqrt(lam * lam + kb * kb)
-    w_eff = w_raw / s_dec
+    u_arr = np.concatenate(us)
+    w_eff = np.concatenate(ws)
+    lam = kb * np.sinh(u_arr)
+    s_dec = kb * np.cosh(u_arr)
     return lam, s_dec, w_eff
 
 
@@ -2254,33 +2259,125 @@ def _compress_cone_pair_svd(
     )
 
 
+@dataclass(frozen=True)
+class _PermutedSymbolicKernel:
+    """Hashable wrapper permuting displacement coordinates of a symbolic kernel."""
+
+    base: Any
+    perm: tuple[int, ...]
+
+    @property
+    def dim(self) -> int:
+        """Spatial dimension matching *base*."""
+        return int(self.base.dim)
+
+    @property
+    def is_complex_valued(self) -> bool:
+        """Whether the wrapped kernel is complex-valued."""
+        return bool(getattr(self.base, "is_complex_valued", False))
+
+    def get_expression(self, dist_vec: Any) -> Any:
+        """Evaluate *base* at permuted displacement vector *dist_vec*."""
+        p_vec = np.asarray([dist_vec[i] for i in self.perm], dtype=object)
+        return self.base.get_expression(p_vec)
+
+    def get_global_scaling_const(self) -> Any:
+        """Forward global scaling constant of *base*."""
+        return self.base.get_global_scaling_const()
+
+    def postprocess_at_target(self, expr: Any, dist_vec: Any) -> Any:
+        """Forward target postprocessing at permuted displacement vector."""
+        p_vec = np.asarray([dist_vec[i] for i in self.perm], dtype=object)
+        return self.base.postprocess_at_target(expr, p_vec)
+
+
+def symbolic_kernel_axis_refl_signs(
+    parsed: ParsedTaylorKernel,
+) -> tuple[float, ...]:
+    """Return global axis-reflection parities ``(+1.0 / -1.0)`` for a 2D/3D
+    symbolic kernel, raising :class:`ValueError` if any axis lacks definite
+    even or odd reflection symmetry.
+    """
+    from volumential.fmm.taylor_m2l.basis import eval_kernel_direct
+
+    d = parsed.dim
+    if d == 2:
+        pts = np.asarray(
+            [[1.37, 2.51], [2.19, 1.13], [0.83, 3.07]], dtype=np.float64
+        )
+    else:
+        pts = np.asarray(
+            [[1.37, 2.51, 1.89], [2.19, 1.13, 2.73], [0.83, 3.07, 1.41]],
+            dtype=np.float64,
+        )
+    v_pos = np.asarray(eval_kernel_direct(parsed, pts))
+    scale = max(float(np.max(np.abs(v_pos))), 1e-300)
+    signs: list[float] = []
+    for axis in range(d):
+        pts_flip = pts.copy()
+        pts_flip[:, axis] *= -1.0
+        v_neg = np.asarray(eval_kernel_direct(parsed, pts_flip))
+        err_even = float(np.max(np.abs(v_neg - v_pos))) / scale
+        err_odd = float(np.max(np.abs(v_neg + v_pos))) / scale
+        if err_even <= 1e-10:
+            signs.append(1.0)
+        elif err_odd <= 1e-10:
+            signs.append(-1.0)
+        else:
+            raise ValueError(
+                f"Symbolic {d}D kernel lacks definite even/odd reflection "
+                f"symmetry along axis {axis} (even_err={err_even:.2e}, "
+                f"odd_err={err_odd:.2e}); parity-blocked SVD M2L requires "
+                "axis-reflection symmetry in 2D/3D."
+            )
+    return tuple(signs)
+
+
 def _rotate_parsed_kernel_for_axis(
     parsed: ParsedTaylorKernel, axis_pair: int
 ) -> ParsedTaylorKernel:
     """Return the effective kernel in local cone frame of *axis_pair*."""
-    if axis_pair == 0 or parsed.is_isotropic or not parsed.tensor_comps:
+    if axis_pair == 0 or parsed.is_isotropic:
         return parsed
     if parsed.dim == 2:
         g2l: tuple[int, ...] = (1, 0)
     else:
         # 3D Axis 1 (±y): (u,v,d)=(z,x,y); Axis 2 (±x): (u,v,d)=(y,z,x)
         g2l = (1, 2, 0) if axis_pair == 1 else (2, 0, 1)
-    new_comps = tuple(g2l[c] for c in parsed.tensor_comps)
-    return ParsedTaylorKernel(
-        kernel=parsed.kernel,
-        kind=parsed.kind,
-        pde_order=parsed.pde_order,
-        is_complex=parsed.is_complex,
-        is_homogeneous=parsed.is_homogeneous,
-        homogeneity_power=parsed.homogeneity_power,
-        is_isotropic=parsed.is_isotropic,
-        param=parsed.param,
-        mu=parsed.mu,
-        nu=parsed.nu,
-        tensor_comps=new_comps,
-        kernel_extra_kwargs=parsed.kernel_extra_kwargs,
-        dim=parsed.dim,
-    )
+    if parsed.tensor_comps:
+        new_comps = tuple(g2l[c] for c in parsed.tensor_comps)
+        return ParsedTaylorKernel(
+            kernel=parsed.kernel,
+            kind=parsed.kind,
+            pde_order=parsed.pde_order,
+            is_complex=parsed.is_complex,
+            is_homogeneous=parsed.is_homogeneous,
+            homogeneity_power=parsed.homogeneity_power,
+            is_isotropic=parsed.is_isotropic,
+            param=parsed.param,
+            mu=parsed.mu,
+            nu=parsed.nu,
+            tensor_comps=new_comps,
+            kernel_extra_kwargs=parsed.kernel_extra_kwargs,
+            dim=parsed.dim,
+        )
+    if parsed.kind == "symbolic" and parsed.dim in (2, 3):
+        return ParsedTaylorKernel(
+            kernel=_PermutedSymbolicKernel(parsed.kernel, g2l),
+            kind=parsed.kind,
+            pde_order=parsed.pde_order,
+            is_complex=parsed.is_complex,
+            is_homogeneous=parsed.is_homogeneous,
+            homogeneity_power=parsed.homogeneity_power,
+            is_isotropic=parsed.is_isotropic,
+            param=parsed.param,
+            mu=parsed.mu,
+            nu=parsed.nu,
+            tensor_comps=(),
+            kernel_extra_kwargs=parsed.kernel_extra_kwargs,
+            dim=parsed.dim,
+        )
+    return parsed
 
 
 @lru_cache(maxsize=64)
@@ -2299,13 +2396,22 @@ def _build_svd_ops_cached(
     )
     q_offs = _canonical_quadrant_offsets(d)
 
-    if parsed.is_isotropic or d == 1:
+    if d == 1 and not parsed.is_isotropic:
+        q_offs = np.ascontiguousarray([[2], [3], [-2], [-3]], dtype=np.int32)
         t_quad = build_taylor_m2l_matrices(
             parsed, basis, q_offs.astype(np.float64), box_extent=box_extent_key
         )
         cp0 = _compress_cone_pair_svd(t_quad, basis, tol_key)
-        cone_pairs: tuple[SVDConePairOps, ...] = tuple(cp0 for _ in range(d))
+        cone_pairs: tuple[SVDConePairOps, ...] = (cp0,)
+    elif parsed.is_isotropic:
+        t_quad = build_taylor_m2l_matrices(
+            parsed, basis, q_offs.astype(np.float64), box_extent=box_extent_key
+        )
+        cp0 = _compress_cone_pair_svd(t_quad, basis, tol_key)
+        cone_pairs = tuple(cp0 for _ in range(d))
     else:
+        if parsed.kind == "symbolic" and d in (2, 3):
+            symbolic_kernel_axis_refl_signs(parsed)
         cps: list[SVDConePairOps] = []
         for ax in range(d):
             pk_ax = _rotate_parsed_kernel_for_axis(parsed, ax)
