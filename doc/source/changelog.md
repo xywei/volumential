@@ -587,6 +587,10 @@ Infrastructure
   do not change.
 
 Maintenance
+: [#387](https://github.com/xywei/volumential/pull/387): require Loopty below 0.16.
+  Loopty has moved modules that Volumential imports, so its next release would
+  break a fresh install.
+
 : [#374](https://github.com/xywei/volumential/pull/374): work with a sumpy
   that runs its FFT M2L with real-to-complex transforms, which it does for
   real data when its FFT backend is VkFFT. The M2L of
