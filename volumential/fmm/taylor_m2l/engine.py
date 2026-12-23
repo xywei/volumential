@@ -3392,8 +3392,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         src_gidx = self._build_canonical_box_gidx(uniq_sboxes, is_source=True)
         src_gidx_dev = cla.to_device(self.queue, np.ascontiguousarray(src_gidx))
 
-        is_hom = self.parsed_kernel.is_homogeneous
-        bas_unit = self.basis_for_level(0) if is_hom else None
+        is_homogeneous = self.parsed_kernel.is_homogeneous
+        bas_unit = self.basis_for_level(0) if is_homogeneous else None
 
         case_map: dict[tuple[int, int, int, int, int], int] = {}
         case_mats_list: list[np.ndarray] = []
@@ -3406,12 +3406,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if t0_i == t1_i:
                 continue
             b_t = self._root_extent * (0.5**lev)
-            eff_ext = 1.0 if is_hom else b_t
+            eff_ext = 1.0 if is_homogeneous else b_t
             bas_eff = bas_unit if bas_unit is not None else self.basis_for_level(lev)
             lev_scale = (
-                float(self.parsed_kernel.extent_scale(b_t)) if is_hom else 1.0
+                float(self.parsed_kernel.extent_scale(b_t))
+                if is_homogeneous
+                else 1.0
             )
-            lev_key_id = 0 if is_hom else lev
+            lev_key_id = 0 if is_homogeneous else lev
             lev_start = int(self._level_start_box_nrs[lev])
 
             dst_list: list[int] = []
