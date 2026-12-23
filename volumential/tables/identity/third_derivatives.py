@@ -349,7 +349,7 @@ class DistanceThirdDerivativeChannel:
 
     @property
     def center_potential(self) -> float:
-        """The integral over the reference cube at its centre: 0, by symmetry."""
+        """The integral over the reference cube at its centre, 0 by symmetry."""
         return 0.0
 
     def displacement_kernel(
@@ -434,12 +434,12 @@ class PowerLogThirdDerivativeChannel:
 
     @property
     def has_log_term(self) -> bool:
-        """Whether a change of length adds a term: it only scales this one."""
+        """Whether a change of length adds a term.  It only scales this kernel."""
         return False
 
     @property
     def center_potential(self) -> float:
-        """The integral over the reference square at its centre: 0, by symmetry."""
+        """The integral over the reference square at its centre, 0 by symmetry."""
         return 0.0
 
     def kernel(self, d0: np.ndarray, d1: np.ndarray) -> np.ndarray:
@@ -494,13 +494,13 @@ class PowerLogThirdDerivativeChannel:
             slope[b] = b * (z * q[b] - q[b - 1]) * over
         normals = sum(axis == normal_axis for axis in self.component)
         if normals == 0:
-            value = 4.0 * (q.real + slope.imag)
+            value = 4.0 * (np.real(q) + np.imag(slope))
         elif normals == 1:
-            value = -4.0 * np.sign(h) * slope.real
+            value = -4.0 * np.sign(h) * np.real(slope)
         elif normals == 2:
-            value = 4.0 * (q.real - slope.imag)
+            value = 4.0 * (np.real(q) - np.imag(slope))
         else:
-            value = 4.0 * np.sign(h) * (2.0 * q.imag + slope.real)
+            value = 4.0 * np.sign(h) * (2.0 * np.imag(q) + np.real(slope))
         out[:, live] = value
         return out
 
