@@ -3,15 +3,15 @@ r"""Faces and rows of the 3D members of a kernel family.
 
 A face is integrated in one of two ways.  :func:`gauss_faces` uses Gauss
 quadrature in one in-face axis and closed forms along the other; the kernel's
-description says which closed forms (:func:`~volumential.tables.identity.
-family_terms.line_combination`).
+description says which closed forms
+(:func:`~volumential.tables.identity.family_terms.line_combination`).
 
 :func:`near_faces` is for the faces next to the target.  It writes a kernel
 as a sum of ``T(i, j, k, p)``, the moments of ``d_0^i d_1^j h^k r^p`` on a face
 at the height ``h``, and lowers each to moments that have a recurrence:
 
-* ``i > 0`` and ``p < -1``: by parts, as ``d_0 r^(p + 2) = (p + 2) d_0 r^p`` under
-  the derivative along the first axis, so that ::
+* ``i > 0`` and ``p < -1``: by parts.  The derivative of ``d_0^(i-1) r^(p+2)``
+  along the first axis is ``(i - 1) d_0^(i-2) r^(p+2) + (p + 2) d_0^i r^p``, so ::
 
       (p + 2) T(i, j, k, p) = B - (i - 1) T(i - 2, j, k, p + 2)
 

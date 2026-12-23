@@ -199,8 +199,9 @@ class _FamilyFaces:
 class PlanarFamilyChannel:
     """A 2D member as a channel of the 2D route planner and the evaluation.
 
-    It has the members of :class:`~volumential.tables.identity.log_channel.
-    PlanarChannel`, with ``edge_moments`` in place of the segment methods.
+    It has the members of the protocol
+    :class:`~volumential.tables.identity.log_channel.PlanarChannel`, with
+    ``edge_moments`` in place of the segment methods.
     """
 
     member: Kernel

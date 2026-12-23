@@ -722,12 +722,13 @@ host with 4 threads), which checks every entry of the table
 ({ref}`identity-attained-order-end-to-end`).
 
 (identity-tables-family)=
-## One description for a family of kernels (pilot)
+## One description for a family of kernels
 
-{mod}`volumential.tables.identity.family` builds 3D tables from a description
-of the kernel instead of a class per kernel. No default uses it. A member is a
-combination of terms $c\, d^\beta r^p$ in the offset $d = u - \xi$, all of one
-degree of homogeneity, made by differentiation and sums:
+{mod}`volumential.tables.identity.family` builds every table on this page from
+a description of the kernel instead of a class per kernel. No default uses it
+yet; the reason is at the end of this section. A member is a combination of
+terms $c\, d^\beta r^p (\log r)^m$ in the offset $d = u - \xi$, in 2D or 3D,
+made by differentiation and sums:
 
 ```python
 from volumential.kernels.free_space import stokes_velocity
@@ -738,53 +739,56 @@ stokeslet_xy = power(1).diff(0).diff(1) / (8 * math.pi * mu)
 table, _ = build_family_table(stokeslet_xy, stokes_velocity(3, 0, 1, mu=mu), 5)
 ```
 
-The rest follows from the terms. The Euler identity holds for each member with
-the coefficient $3 + \deg G + |\alpha|$. On a line along the axis $l$ at
-distance $\delta$ from the target, $d_l^2 = r^2 - \delta^2$ turns every term
-into one of three primitives, $1/r$, $\delta d_l / r^3$ and $\delta^2 / r^3$,
-times cosines of the offsets across the line, all at most one in size
-({func}`~volumential.tables.identity.family.line_combination`). So a face by
-Gauss quadrature and closed forms is one Loopty kernel that takes the
-coefficients as an argument, and a new member needs neither new numerical code
-nor a compilation. The terms the pilot covers are $1/r$, $r$ and $d_j d_k /
-r^3$; any other is refused.
+The function {func}`~volumential.tables.identity.family_terms.family_member`
+gives the description of each kernel the hand-written builder has, by its table
+name. The rest follows from the terms:
 
-The function {func}`~volumential.tables.identity.family.combination` solves for
-the coefficients of a kernel in a set of base kernels by matching terms, and
-finds those of the
-{ref}`Stokeslet and Kelvin recipes <identity-tables-stokeslet-kelvin>`.
+- The Euler identity holds with the coefficient $\dim + \deg G + |\alpha|$. It
+  is applied to the kernel itself, so every derivative uses one volume
+  recurrence, with no integration by parts. A face whose plane holds the target
+  has weight zero and is skipped.
+- In 2D, $d \cdot \nabla G$ is $\deg G$ times $G$ plus the terms that multiply
+  $\log r$. That second kernel is the source of the recurrence, and also what a
+  change of length adds to the table.
+- On a line along the axis $l$ at distance $\delta$ from the target,
+  $d_l^2 = r^2 - \delta^2$ turns every term into one of a few functions of
+  $d_l$, times cosines of the offsets across the line
+  ({func}`~volumential.tables.identity.family_terms.line_combination`). A face
+  by Gauss quadrature and closed forms is one of five Loopty kernels, chosen by
+  the functions it needs, with the coefficients as an argument.
+- On a face next to the target the moments of
+  $d_0^i d_1^j h^k r^p$, with $h$ the height of the target above the face,
+  follow from those of $1/r$ and $r$ by integration by parts in the face and by
+  multiplication with an offset. The negative powers start from the solid angle
+  of the face. One set of recurrences serves all derivatives.
 
-Routes, symmetry and layout are the builder's own. Two choices differ in the
-numerics. Every target of a line gets the forward and the backward recurrence
-for $Q_b(\lambda)$ and takes one of them, by the same limit on $\rho(\lambda)$ as
-before. That limit bounds $\rho$ from below where the backward one is used, so
-one depth, about $7 q$, serves every target. And the moments of the second
-derivatives on faces next to the target, where the planner takes the
-recurrence, are still computed by
-{mod}`~volumential.tables.identity.second_derivatives`.
+A new member needs neither new numerical code nor a compilation. A term outside
+the list in the module's documentation is refused. The function
+{func}`~volumential.tables.identity.family_terms.combination` solves for the
+coefficients of a kernel in a set of base kernels by matching terms, and finds
+those of the {ref}`Stokeslet and Kelvin recipes <identity-tables-stokeslet-kelvin>`.
 
-Against the stored references, at orders 3, 5, 8, 12 and 16 and for $1/r$, $r$
-and the six second derivatives of $r$, the largest error is that of the
-builder: between 0.7 and 1.2 times as large in every one of the 40 cases, at
-most 1.1e-13 of the table scale. With one thread on a 2013 Xeon whole tables
-take the times below (medians, in seconds; the kernels already compiled).
+Routes, symmetry and layout are the builder's own. Three choices differ in the
+numerics:
 
-| Order | Laplace | Biharmonic | Biharmonic-Dxx | Biharmonic-Dxy |
-| --- | --- | --- | --- | --- |
-| 5, builder | 0.55 | 0.67 | 1.50 | 1.69 |
-| 5, pilot | 0.17 | 0.18 | 0.40 | 0.47 |
-| 8, builder | 2.5 | 3.2 | 6.2 | 8.0 |
-| 8, pilot | 0.83 | 0.94 | 1.9 | 2.6 |
-| 12, builder | 13.5 | 15.8 | 33.9 | 49.0 |
-| 12, pilot | 5.4 | 5.9 | 11.9 | 19.0 |
-| 16, builder | 52 | 57 | 142 | 202 |
-| 16, pilot | 26 | 26 | 59 | 102 |
+- The Gauss rules have weights accurate to rounding
+  ({func}`~volumential.tables.identity.legendre.accurate_gauss_rule`). The
+  weights of `leggauss` lose digits next to the ends of the interval, by
+  $10^{-14}$ at 8 nodes and $1.4\times10^{-11}$ at 128. The third
+  derivatives of $r$ and the gradients of $1/r$ are largest there, and those
+  weights were the largest error of their tables. The hand-written builder
+  keeps `leggauss`, and so its bits.
+- The error target is $3\times10^{-12}$ and the cap $\tau_{\max}$ is 30
+  ({data}`~volumential.tables.identity.family.FAMILY_CONFIG`), which moves rows
+  that the identity amplifies to the quadrature routes.
+- Every target of a line gets the forward and the backward recurrence for
+  $Q_b(\lambda)$ and takes one of them, by the same limit on $\rho(\lambda)$ as
+  before. That limit bounds $\rho$ from below where the backward one is used, so
+  one depth, about $7 q$, serves every target.
 
-The first table in a process also pays for checking and loading the kernels:
-about 30 seconds the first time on a machine, and 7 to 8 seconds in every later
-process. So a process that builds one table is served faster by the builder up
-to order 8, and about equally at order 12 for the two potentials. Peak
-memory is that of the builder, within 8 percent: the table's own arrays.
+Against the stored references the derived tables are at least as accurate as the
+builder's, with errors near $10^{-15}$ of the table scale where the builder has
+$10^{-14}$ to $10^{-12}$.
 
 ## How the package is organised
 
@@ -827,6 +831,14 @@ The code separates the three things a table depends on:
   Each channel supplies its face or edge moments per orientation.
 - {mod}`volumential.tables.identity.third_derivatives`: their third
   derivatives, built on the second.
+- {mod}`volumential.tables.identity.family`: the builder that derives a table
+  from a description of the kernel, with
+  {mod}`~volumential.tables.identity.family_terms` (the descriptions),
+  {mod}`~volumential.tables.identity.family_spatial` and
+  {mod}`~volumential.tables.identity.family_planar` (the 3D and 2D rows), and
+  {mod}`~volumential.tables.identity.family_kernels` and
+  {mod}`~volumential.tables.identity.family_compiled` (the Loopty kernels, their
+  schedules and their compiled form).
 - {mod}`volumential.tables.identity.layout`: the conversion to the table's
   layout and the public entry points.
 
@@ -947,6 +959,11 @@ at the 156 table entries the reference file lists, read back through the
 symmetry reconstruction, are compared with the references; the other
 entries are not compared. The references are generated in extended
 precision by `test/reference_data/generate_identity_laplace3d_gradient_references.py`.
+
+`test/test_identity_family.py` covers the derived builder: the terms and their
+derivatives, the lines and faces of every member against quadrature, its rows
+against those of the hand-written builder, whole tables, and the stored
+references.
 
 `test/test_identity_tables_node_budget.py` covers the node budget and the
 ceiling. It checks the settings, that every row with a route within the
