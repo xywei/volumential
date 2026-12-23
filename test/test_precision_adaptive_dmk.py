@@ -182,9 +182,12 @@ def test_fp32_3d_box_fused_zero_double_and_zero_refuted(
     hi = [w for w in rep.warnings if w.severity == "high"]
     assert not hi, f"Unexpected high-severity GPU warnings: {hi}"
 
-    led = facts_for(sched._traced, IslOracle())
-    refuted = [f for f in led if f.status == Status.REFUTED]
-    assert not refuted, f"REFUTED obligations: {refuted}"
+    oracle = IslOracle()
+    for fact in facts_for(sched._traced):
+        assert fact.status is not Status.REFUTED, fact
+        if fact.status is Status.ASSUMED:
+            verdict = oracle.decide(fact.term)
+            assert verdict.ok, f"{fact} -> {verdict}"
 
 
 def test_dmk_and_fp16_kernels_zero_double_in_fp32() -> None:
