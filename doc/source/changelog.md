@@ -11,6 +11,15 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#381](https://github.com/xywei/volumential/pull/381): a pilot that builds 3D
+  identity tables from a description of the kernel, as a combination of terms
+  $c\, d^\beta r^p$, with Loopty kernels shared by all of them
+  ({mod}`volumential.tables.identity.family`). It covers $1/r$, $r$ and any
+  combination of $1/r$ and $d_j d_k / r^3$, builds a table two to four times as
+  fast as the existing builder at the same accuracy once the kernels are
+  compiled, and is not used by default ({ref}`identity-tables-family`). Loopty
+  0.15 is now the oldest version supported.
+
 : [#378](https://github.com/xywei/volumential/pull/378): assemble the tables
   of the Stokeslet and of the Kelvin (elasticity) displacement, in 2D and 3D, from
   the biharmonic's second derivatives, the Laplace table and the mode
