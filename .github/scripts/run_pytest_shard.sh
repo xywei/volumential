@@ -5,17 +5,21 @@
 # micromamba environment, after installing ".[test,fmmlib]", pytest-xdist and
 # pytest-github-actions-annotate-failures.
 #
-# usage: run_pytest_shard.sh dmk|wave|rest
+# usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|rest
 #
-# The suite runs in three shards, each on a runner of its own with four
+# The suite runs in five shards, each on a runner of its own with four
 # xdist workers, one per vCPU, because one 4-vCPU / 16 GiB runner cannot hold
 # it: every worker keeps what the tests it ran compiled and allocated.  With
 # four workers taking the whole suite the runner peaked at 13.1 to 14.2 GiB;
-# the DMK and test_wave*.py files together, as one shard, at 13.7 GiB.
+# the DMK and test_wave*.py files together, as one shard, at 13.7 GiB.  By
+# 2026-12-22 the test_wave*.py files alone reached the memory guard's limit in
+# run after run, so they are three shards.
 #
 #   dmk   the files that match DMK_GLOBS below: the DMK solvers and their
 #         kernels.
-#   wave  the files that match WAVE_GLOBS: the kernel performance suites.
+#   wave8, wave9, wave10
+#         the kernel performance suites, by the number in the file name:
+#         test_wave2 to 8, test_wave9, and test_wave10 to 19.
 #   rest  every other file in test/, so that a new test file runs here unless
 #         it matches a glob above, minus test_architecture_and_loopty.py, which
 #         the "Loopty & Architecture Check" job of CI runs on every push
@@ -30,7 +34,7 @@
 
 set -euo pipefail
 
-shard=${1:?usage: run_pytest_shard.sh dmk|wave|rest}
+shard=${1:?usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|rest}
 out_dir=$PWD
 # Wrapper timeout, in seconds.  SIGINT rather than SIGTERM: pytest stops,
 # still writes the JUnit file and prints the summary of what ran.
@@ -44,9 +48,10 @@ DMK_GLOBS=(
   'test_pydmk_backend.py'
   'test_round2_dmk_fused.py'
 )
-WAVE_GLOBS=(
-  'test_wave*.py'
-)
+# [2-8], not [1-8]: a 1 would match test_wave10*.py as well.
+WAVE8_GLOBS=('test_wave[2-8]*.py')
+WAVE9_GLOBS=('test_wave9*.py')
+WAVE10_GLOBS=('test_wave1[0-9]*.py')
 
 # PyPI's pyopencl wheel brings its own ICD loader, which reads
 # /etc/OpenCL/vendors unless told otherwise; the PoCL the tests run on is the
@@ -89,7 +94,9 @@ add_matches() {
 }
 case "$shard" in
   dmk) add_matches "${DMK_GLOBS[@]}" ;;
-  wave) add_matches "${WAVE_GLOBS[@]}" ;;
+  wave8) add_matches "${WAVE8_GLOBS[@]}" ;;
+  wave9) add_matches "${WAVE9_GLOBS[@]}" ;;
+  wave10) add_matches "${WAVE10_GLOBS[@]}" ;;
   rest)
     targets=(.)
     # CI runs the architecture file in its own job, against the pinned
@@ -98,12 +105,13 @@ case "$shard" in
     if [ "${PYTEST_SHARD_ARCH_TESTS:-0}" != 1 ]; then
       targets+=(--ignore=test_architecture_and_loopty.py)
     fi
-    for glob in "${DMK_GLOBS[@]}" "${WAVE_GLOBS[@]}"; do
+    for glob in "${DMK_GLOBS[@]}" "${WAVE8_GLOBS[@]}" "${WAVE9_GLOBS[@]}" \
+      "${WAVE10_GLOBS[@]}"; do
       targets+=("--ignore-glob=$glob")
     done
     ;;
   *)
-    echo "::error::unknown shard '$shard'; expected dmk, wave or rest"
+    echo "::error::unknown shard '$shard'; expected dmk, wave8, wave9, wave10 or rest"
     exit 2
     ;;
 esac
@@ -119,10 +127,14 @@ guard_pid=$!
 # bound, which took the runner down on every run from 2026-12-18 to
 # 2026-12-21.  -v still prints the start and the outcome of every test, which
 # is what locates a crash in the log.
+#
+# faulthandler prints the stacks of a test that runs for 900 s.  It walks them
+# while the test keeps running, which can crash the worker, so the limit is
+# well above the slowest test (240 s, and over 300 s on a slow runner).
 set +e
 timeout --signal=SIGINT --kill-after=120 "$timeout_s" \
   python -m pytest -n 4 -v --durations=25 -r wxsfE -o xfail_strict=True \
-    -o faulthandler_timeout=300 --junitxml="$out_dir/pytest.xml" \
+    -o faulthandler_timeout=900 --junitxml="$out_dir/pytest.xml" \
     "${targets[@]}" 2>&1 | tee "$out_dir/linux-pytest.log"
 status=${PIPESTATUS[0]}
 set -e

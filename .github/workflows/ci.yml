@@ -273,7 +273,7 @@ jobs:
           path: doc/build/coverage/
           if-no-files-found: warn
 
-  # The default suite, in three shards on three runners: with four xdist
+  # The default suite, in five shards on five runners: with four xdist
   # workers on one 4-vCPU / 16 GiB runner the whole suite peaks at 13 to
   # 14.5 GiB.  .github/scripts/run_pytest_shard.sh says which files each shard
   # runs; a new test file lands in "rest" unless it matches a glob there.
@@ -287,7 +287,7 @@ jobs:
       # Each shard reports all of its tests whatever the others do.
       fail-fast: false
       matrix:
-        shard: [dmk, wave, rest]
+        shard: [dmk, wave8, wave9, wave10, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
