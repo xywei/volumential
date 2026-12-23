@@ -52,6 +52,7 @@ from volumential.tables.identity.routes import (
     ROUTE_NAMES,
     IdentityBuildConfig,
     IdentityRouteError,
+    RoutePlan,
     RouteSetup,
     evaluate_rows,
     make_route_setup,
@@ -403,11 +404,31 @@ def _evaluate(
     on_rows: Any,
 ) -> dict[str, Any]:
     """Plan and evaluate the rows of *xi*; refuse before any row is computed."""
+    return _evaluate_plan(xi, setup, _plan(xi, setup, region), channel, region,
+                          on_rows)
+
+
+def _plan(xi: np.ndarray, setup: RouteSetup, region: AxisAlignedBox) -> RoutePlan:
+    """The route of every row of *xi*."""
     if region.dim == 2:
-        plan = plan_planar_routes(xi, setup)
-        return evaluate_planar_rows(xi, setup, plan, channel, region, on_rows)
-    plan = plan_routes(xi, setup, region)
-    return evaluate_rows(xi, setup, plan, channel, region, on_rows)
+        return plan_planar_routes(xi, setup)
+    return plan_routes(xi, setup, region)
+
+
+def _evaluate_plan(
+    xi: np.ndarray, setup: RouteSetup, plan: RoutePlan, channel: Any,
+    region: AxisAlignedBox, on_rows: Any,
+) -> dict[str, Any]:
+    """Evaluate the rows of *xi* by their planned routes.
+
+    A channel with its own ``evaluate_rows``, as the members of
+    :mod:`~volumential.tables.identity.family` have, does it itself.
+    """
+    own = getattr(channel, "evaluate_rows", None)
+    if own is not None:
+        return own(xi, setup, plan, on_rows)
+    evaluate = evaluate_planar_rows if region.dim == 2 else evaluate_rows
+    return evaluate(xi, setup, plan, channel, region, on_rows)
 
 
 def _to_physical(
@@ -617,6 +638,9 @@ class _PhysicalTerms:
             self.factor = channel.scale * math.log(self.w)
             if isinstance(channel, LogDistanceChannel):
                 self.mode_shift = mode_integrals(setup.change_of_basis).ravel()
+            elif getattr(channel, "log_term_is_constant", False):
+                self.mode_shift = channel.log_term(
+                    xi[:1], setup.change_of_basis).ravel()
             else:
                 term = channel.log_term(xi, setup.change_of_basis)
                 self.row_term = term.reshape(term.shape[0] * term.shape[1],
@@ -630,6 +654,78 @@ class _PhysicalTerms:
         elif self.row_term is not None:
             values += self.factor * self.row_term[modes, rows]
         _scale_by_length(values, self.w, self.power)
+
+
+@dataclass(frozen=True)
+class _Filled:
+    """What :func:`_fill_table` did."""
+
+    setup: RouteSetup
+    plan: RoutePlan
+    stats: Mapping[str, Any]
+    n_entries: int
+    seconds: Mapping[str, float]
+
+
+def _fill_table(
+    table: Any, channel: Any, region: AxisAlignedBox, config: IdentityBuildConfig,
+) -> _Filled:
+    """Compute the stored entries of an empty *table* of *channel*'s kernel."""
+    dim, q = region.dim, int(table.quad_order)
+    t_start = time.perf_counter()
+    if dim == 2:
+        # the mode integrals a Duffy build computes as well
+        table.build_normalizer_table()
+        setattr(table, "has_normalizers", True)  # noqa: B010
+    first_points = np.asarray(table.q_points[:q], dtype=np.float64)
+    nodes = region.to_reference(first_points)[:, dim - 1]
+    setup = _route_setup(q, channel, region, config, nodes)
+    t_setup = time.perf_counter()
+
+    ids = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
+    if ids.size > 1 and not np.all(ids[:-1] < ids[1:]):
+        # the scalar groups list their representatives in compact order; the
+        # table stores them ascending, as set_reduced_table_data sorts them
+        ids = np.sort(ids)
+    t_ids = time.perf_counter()
+    rows_index = _RowIndex(ids, q**dim, int(table.n_cases))
+    all_targets = table._get_case_target_points()  # (dim, n_cases, q^dim)
+    xi = region.to_reference(
+        all_targets[:, rows_index.row_case, rows_index.row_target].T)
+    plan = _plan(xi, setup, region)
+    t_plan = time.perf_counter()
+
+    values = np.empty(ids.size)
+    physical = _PhysicalTerms(channel, region, setup, xi)
+    scatter_seconds = 0.0
+
+    def scatter(idx: np.ndarray, rows: np.ndarray) -> None:
+        nonlocal scatter_seconds
+        t0 = time.perf_counter()
+        pos, local = rows_index.positions(idx)
+        mode = (ids[pos] // rows_index.n_q) % rows_index.n_q
+        chunk = rows[local, mode]
+        physical.apply(chunk, mode, idx[local])
+        values[pos] = chunk
+        scatter_seconds += time.perf_counter() - t0
+
+    stats = _evaluate_plan(xi, setup, plan, channel, region, scatter)
+    t_rows = time.perf_counter()
+
+    if not np.all(np.isfinite(values)):
+        bad = int(np.flatnonzero(~np.isfinite(values))[0])
+        raise IdentityRouteError(
+            f"non-finite entry {int(ids[bad])} in the identity build at q = {q}")
+    table.set_reduced_table_data(ids, values)
+    return _Filled(
+        setup=setup, plan=plan, stats=stats, n_entries=int(ids.size),
+        seconds={
+            "setup": t_setup - t_start,
+            "representatives": t_ids - t_setup,
+            "plan": t_plan - t_ids,
+            "rows": t_rows - t_plan - scatter_seconds,
+            "scatter": scatter_seconds,
+        })
 
 
 def build_identity_table(
@@ -708,57 +804,9 @@ def build_identity_table(
         "progress_bar": False,
     }
     table = NearFieldInteractionTable(**table_kwargs)
-    if dim == 2:
-        # the mode integrals a Duffy build computes as well
-        table.build_normalizer_table()
-        setattr(table, "has_normalizers", True)  # noqa: B010
-    first_points = np.asarray(table.q_points[:q], dtype=np.float64)
-    nodes = region.to_reference(first_points)[:, dim - 1]
-    setup = _route_setup(q, channel, region, config, nodes)
-    t_setup = time.perf_counter()
-
-    ids = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
-    if ids.size > 1 and not np.all(ids[:-1] < ids[1:]):
-        # the scalar groups list their representatives in compact order; the
-        # table stores them ascending, as set_reduced_table_data sorts them
-        ids = np.sort(ids)
-    t_ids = time.perf_counter()
-    rows_index = _RowIndex(ids, q**dim, int(table.n_cases))
-    all_targets = table._get_case_target_points()  # (dim, n_cases, q^dim)
-    xi = region.to_reference(
-        all_targets[:, rows_index.row_case, rows_index.row_target].T)
-    if dim == 2:
-        plan = plan_planar_routes(xi, setup)
-    else:
-        plan = plan_routes(xi, setup, region)
-    t_plan = time.perf_counter()
-
-    values = np.empty(ids.size)
-    physical = _PhysicalTerms(channel, region, setup, xi)
-    scatter_seconds = 0.0
-
-    def scatter(idx: np.ndarray, rows: np.ndarray) -> None:
-        nonlocal scatter_seconds
-        t0 = time.perf_counter()
-        pos, local = rows_index.positions(idx)
-        mode = (ids[pos] // rows_index.n_q) % rows_index.n_q
-        chunk = rows[local, mode]
-        physical.apply(chunk, mode, idx[local])
-        values[pos] = chunk
-        scatter_seconds += time.perf_counter() - t0
-
-    if dim == 2:
-        stats = evaluate_planar_rows(xi, setup, plan, channel, region, scatter)
-    else:
-        stats = evaluate_rows(xi, setup, plan, channel, region, scatter)
-    t_rows = time.perf_counter()
-
-    if not np.all(np.isfinite(values)):
-        bad = int(np.flatnonzero(~np.isfinite(values))[0])
-        raise IdentityRouteError(
-            f"non-finite entry {int(ids[bad])} in the identity build at q = {q}")
-
-    table.set_reduced_table_data(ids, values)
+    t_table = time.perf_counter()
+    filled = _fill_table(table, channel, region, config)
+    setup, stats = filled.setup, filled.stats
     table.build_method = EXTERNAL_TABLE_BUILD_METHOD
     table.build_routing = None
     table.build_fallback_reason = None
@@ -768,14 +816,17 @@ def build_identity_table(
     setattr(table, "kernel_type_cached", scale_type)  # noqa: B010
     table.is_built = True
     t_end = time.perf_counter()
+    seconds = {
+        **filled.seconds, "setup": t_table - t_start + filled.seconds["setup"],
+        "total": t_end - t_start}
 
     certificate = IdentityBuildCertificate(
         q_order=q,
         source_box_extent=extent,
         source_box_level=level,
-        n_representatives=int(ids.size),
-        n_rows=rows_index.n_rows,
-        n_entries_computed=rows_index.n_rows * q**dim,
+        n_representatives=filled.n_entries,
+        n_rows=filled.plan.route.size,
+        n_entries_computed=filled.plan.route.size * q**dim,
         rows_by_route={name: int(stats[f"rows_{name}"]) for name in ROUTE_NAMES},
         route_threshold=setup.threshold,
         route_threshold_uncapped=setup.threshold_uncapped,
@@ -786,18 +837,11 @@ def build_identity_table(
         faces_recurrence=int(stats["faces_recurrence"]),
         faces_semianalytic=int(stats["faces_semianalytic"]),
         faces_skipped=int(stats["faces_skipped"]),
-        seconds={
-            "setup": t_setup - t_start,
-            "representatives": t_ids - t_setup,
-            "plan": t_plan - t_ids,
-            "rows": t_rows - t_plan - scatter_seconds,
-            "scatter": scatter_seconds,
-            "total": t_end - t_start,
-        },
+        seconds=seconds,
         dim=dim,
         kernel_type=kernel_type,
-        rows_beyond_budget=(0 if plan.beyond_budget is None
-                            else int(np.sum(plan.beyond_budget))),
+        rows_beyond_budget=(0 if filled.plan.beyond_budget is None
+                            else int(np.sum(filled.plan.beyond_budget))),
     )
     for key, val in certificate.as_provenance().items():
         setattr(table, f"provenance_{key}", val)

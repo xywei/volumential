@@ -11,6 +11,17 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#386](https://github.com/xywei/volumential/pull/386): the builder that derives
+  identity tables from a description of the kernel now covers every kernel of
+  the identity builder: the potential and gradient of Laplace and the potential
+  and first to third derivatives of the biharmonic, in 2D and 3D
+  ({mod}`volumential.tables.identity.family`). It is still not used by default,
+  and existing tables keep their bits. Its Gauss weights are accurate to
+  rounding, which was the largest error of the 3D gradients and third
+  derivatives. With a Loopty that has `compile_c` its compiled kernels are kept
+  and a later process loads them in about 0.2 seconds
+  ({ref}`identity-tables-family`).
+
 : [#381](https://github.com/xywei/volumential/pull/381): a pilot that builds 3D
   identity tables from a description of the kernel, as a combination of terms
   $c\, d^\beta r^p$, with Loopty kernels shared by all of them

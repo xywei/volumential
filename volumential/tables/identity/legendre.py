@@ -17,12 +17,14 @@ Everything here is about the reference interval ``[-1, 1]``:
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 
 import numpy as np
 
 
 __all__ = [
+    "accurate_gauss_rule",
     "bernstein_rho",
     "cardinal_change_of_basis",
     "change_of_basis_amplification",
@@ -270,6 +272,52 @@ def gauss_rule(m: int) -> tuple[np.ndarray, np.ndarray]:
     if m < 1:
         raise ValueError(f"a Gauss rule needs at least one node, got {m}")
     return _gauss_rule_cached(int(m))
+
+
+@lru_cache(maxsize=1024)
+def accurate_gauss_rule(m: int) -> tuple[np.ndarray, np.ndarray]:
+    """The rule of :func:`gauss_rule` with weights accurate to rounding.
+
+    For integrands that are large next to an end of the interval, where the
+    weights of NumPy's ``leggauss`` lose up to ten digits (see
+    :data:`LEGGAUSS_MAX_NODES`).  Newton's method for the distance ``t = 1 - x``
+    from the end, which keeps its relative accuracy there, with ``P_m`` summed
+    from its differences (Reinsch's form of the recurrence)::
+
+        (j + 1) (P_{j+1} - P_j) = j (P_j - P_{j-1}) - (2 j + 1) t P_j
+
+    It starts from Tricomi's asymptotic formula.  Measured against the
+    double-double rule, the weights' relative error is below 1e-14 at every
+    count up to 512, at the cost of ``leggauss``.
+    """
+    if m < 1:
+        raise ValueError(f"a Gauss rule needs at least one node, got {m}")
+    half = m // 2
+    k = np.arange(1, m - half + 1, dtype=np.float64)
+    shift = (1.0 - 1.0 / m) / (8.0 * m * m)
+    t = shift + (1.0 - shift) * 2.0 * np.sin(
+        0.5 * np.pi * (4.0 * k - 1.0) / (4.0 * m + 2.0)) ** 2
+    slope = np.ones_like(t)
+    for step in range(4):
+        difference = -t
+        value = 1.0 - t
+        for j in range(1, m):
+            difference = (j * difference - (2 * j + 1) * t * value) / (j + 1)
+            value = value + difference
+        slope = m * (t * value - difference) / (t * (2.0 - t))
+        if step < 3:
+            t = t + value / slope
+    weights = 2.0 / (t * (2.0 - t) * slope * slope)
+    nodes = 1.0 - t
+    if m % 2:
+        nodes[-1] = 0.0
+    nodes = np.concatenate([-nodes, nodes[:half][::-1]])
+    weights = np.concatenate([weights, weights[:half][::-1]])
+    # exact for a constant
+    weights *= 2.0 / math.fsum(weights)
+    nodes.setflags(write=False)
+    weights.setflags(write=False)
+    return nodes, weights
 
 
 def cardinal_change_of_basis(nodes: np.ndarray) -> np.ndarray:
