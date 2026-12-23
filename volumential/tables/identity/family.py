@@ -77,8 +77,10 @@ _FORWARD_GROWTH = 1e3
 _BACKWARD_ERROR = 1e-18
 #: Faces per call of a kernel: its work arrays then fit a 256 KiB cache.
 _FACES_PER_CALL = 64
-#: Faces and rows held at once.
-_FACES_PER_CHUNK = 6000
+#: Faces held at once.
+_FACES_PER_CHUNK = 3000
+#: Kernel values of the tensor route held at once.
+_POINTS_PER_CHUNK = 500_000
 
 
 # {{{ the family
@@ -541,7 +543,8 @@ def _evaluate(
             counts = (int(key[0]), int(key[1]), int(key[2]))
             m = counts[route - 1] if 1 <= route <= 3 else 0
             per_chunk = max(1, {
-                0: 512, 4: 4_000_000 // max(1, math.prod(counts)),
+                0: _FACES_PER_CHUNK // 12,
+                4: _POINTS_PER_CHUNK // max(1, math.prod(counts)),
             }.get(route, _FACES_PER_CHUNK // max(1, m)))
             for start in range(0, sel.size, per_chunk):
                 ii = sel[start:start + per_chunk]
@@ -587,6 +590,39 @@ def family_rows(
     return out
 
 
+def _table_values(
+    kernel: Kernel, table: Any, ids: np.ndarray, extent: float,
+    config: routes.IdentityBuildConfig,
+) -> tuple[np.ndarray, dict[str, float | int]]:
+    """The entries *ids* of *table*, ascending, and the counts of their rows."""
+    q = int(table.quad_order)
+    region = AxisAlignedBox(extent)
+    channel: Any = FamilyChannel(kernel)
+    setup = routes.make_route_setup(
+        q, channel, region, config,
+        nodes=region.to_reference(
+            np.asarray(table.q_points[:q], dtype=np.float64))[:, 2])
+    index = _RowIndex(ids, q**3, int(table.n_cases))
+    xi = region.to_reference(
+        table._get_case_target_points()[:, index.row_case, index.row_target].T)
+    values = np.empty(ids.size)
+    physical = _PhysicalTerms(channel, region, setup, xi)
+
+    def store(idx: np.ndarray, rows: np.ndarray) -> None:
+        pos, local = index.positions(idx)
+        mode = (ids[pos] // index.n_q) % index.n_q
+        chunk = rows[local, mode]
+        physical.apply(chunk, mode, idx[local])
+        values[pos] = chunk
+
+    stats = _evaluate(kernel, xi, setup, routes.plan_routes(xi, setup, region),
+                      store)
+    if not np.all(np.isfinite(values)):
+        raise routes.IdentityRouteError(
+            f"non-finite entries in the build at q = {q}")
+    return values, {**stats, "table_scale": setup.table_scale}
+
+
 def build_family_table(
     kernel: Kernel, sumpy_kernel: Any, q_order: int, *,
     source_box_extent: float = 1.0,
@@ -604,43 +640,21 @@ def build_family_table(
         NearFieldInteractionTable,
     )
 
-    region = AxisAlignedBox(source_box_extent)
     options: dict[str, Any] = {
         "source_box_extent": source_box_extent, "dtype": np.float64,
         "progress_bar": False}
     table = NearFieldInteractionTable(
         quad_order=q_order, dim=3, sumpy_kernel=sumpy_kernel, **options)
-    channel: Any = FamilyChannel(kernel)
-    setup = routes.make_route_setup(
-        q_order, channel, region,
-        routes.IdentityBuildConfig() if config is None else config,
-        nodes=region.to_reference(
-            np.asarray(table.q_points[:q_order], dtype=np.float64))[:, 2])
     ids = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
     if not np.all(ids[:-1] < ids[1:]):
         ids = np.sort(ids)
-    index = _RowIndex(ids, q_order**3, int(table.n_cases))
-    xi = region.to_reference(
-        table._get_case_target_points()[:, index.row_case, index.row_target].T)
-    values = np.empty(ids.size)
-    physical = _PhysicalTerms(channel, region, setup, xi)
-
-    def store(idx: np.ndarray, rows: np.ndarray) -> None:
-        pos, local = index.positions(idx)
-        mode = (ids[pos] // index.n_q) % index.n_q
-        chunk = rows[local, mode]
-        physical.apply(chunk, mode, idx[local])
-        values[pos] = chunk
-
-    stats = _evaluate(kernel, xi, setup, routes.plan_routes(xi, setup, region),
-                      store)
-    if not np.all(np.isfinite(values)):
-        raise routes.IdentityRouteError(
-            f"non-finite entries in the build at q = {q_order}")
+    values, stats = _table_values(
+        kernel, table, ids, source_box_extent,
+        routes.IdentityBuildConfig() if config is None else config)
     table.set_reduced_table_data(ids, values)
     table.build_method = EXTERNAL_TABLE_BUILD_METHOD
     table.is_built = True
-    return table, {**stats, "table_scale": setup.table_scale}
+    return table, stats
 
 
 # }}}

@@ -2047,9 +2047,12 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
 
     # Identity tables of a kernel family
     for name in family_kernels.__all__:
+        schedule = family.kernel_schedule(name)
+        assert schedule.buildable == (True, "")
+        # a kernel run as written has no schedule facts
         _assert_all_obligations_decided(
             oracle, getattr(family_kernels, name),
-            [family.kernel_schedule(name)], checked)
+            [schedule] if schedule.facts() else [], checked)
 
     # Exhaustiveness check: every @kernel in the 6 kernel modules must be covered.
     discovered: set[str] = set()
