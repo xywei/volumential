@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from loopty import emit_code, facts_for
+from lanky.ledger import Status
+from loopty import IslOracle, emit_code, facts_for
 from loopty.cost_model import analyze_schedule
 
 import pyopencl as cl
@@ -150,11 +151,13 @@ def test_wave8h_obligations_codegen_and_fp32_purity(
     sched = sched_fn(*args, val_dtype=dt)
     assert sched.buildable == (True, ""), f"{name} ({dt}): {sched.buildable}"
 
-    src_refuted = [
-        f for f in facts_for(sched._source.term) if f.status.name == "REFUTED"
-    ]
+    oracle = IslOracle()
+    for fact in facts_for(sched._source.term):
+        assert fact.status is not Status.REFUTED, fact
+        if fact.status is Status.ASSUMED:
+            verdict = oracle.decide(fact.term)
+            assert verdict.ok, f"{name}: {fact} -> {verdict}"
     sch_refuted = [f for f in sched.facts() if f.status.name == "REFUTED"]
-    assert not src_refuted, f"{name} source refuted: {src_refuted}"
     assert not sch_refuted, f"{name} schedule refuted: {sch_refuted}"
 
     code = emit_code(sched)
