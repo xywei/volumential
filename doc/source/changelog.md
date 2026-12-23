@@ -36,10 +36,12 @@ Tables and numerics
   orders (up to 4e-4 of the largest entry at order 5 in 3D). A Duffy record of
   such a kernel is replaced once, on its first automatic request, with a
   `WARNING`; a read-only cache serves it with a `RuntimeWarning`. The base
-  tables are stored too, so a cache grows by them. An older version sharing the
-  cache cannot load the new records of sumpy's own kernels when it gets the constants as
-  arguments: it rebuilds them, or fails on a read-only cache. The names of the
-  third derivatives now belong to these kernels, as those of the second do.
+  tables are stored too, so a cache grows by them. An older version cannot load
+  the new records of any of these kernels: it rebuilds them, or fails on a
+  read-only cache, so give it a cache file of its own. The names of the
+  third derivatives now belong to these kernels, as those of the second do. A
+  record built by the identity is no longer served to a request that gives
+  another kernel as `sumpy_knl` under the same name; it is rebuilt.
   Pass `builder="duffy"` or a `build_config` to keep Duffy quadrature. Existing
   identity tables are bitwise the same as before, and the cache schema stays
   5.0 ({ref}`requests-auto-builds-by-recipe`).

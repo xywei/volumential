@@ -682,6 +682,30 @@ def test_records_of_two_levels(tmp_path, dim):
                 np.testing.assert_array_equal(got, ref)
 
 
+def test_a_record_is_not_served_to_another_kernel_of_the_same_name(tmp_path):
+    from sumpy.kernel import LaplaceKernel
+
+    path, name, q = tmp_path / "nft.sqlite", "Biharmonic-Dxxx", 1
+    queue = create_table_build_queue_or_skip()
+    other = LaplaceKernel(2)
+    with _manager(path) as mgr:
+        own, _ = mgr.get_table(2, name, q)
+        assert not mgr.get_table(2, name, q, sumpy_knl=_kernel(2, (0, 0, 0)))[1]
+        want, _ = mgr.get_table(2, "mine", q, sumpy_knl=other, queue=queue)
+    with _manager(path, read_only=True) as mgr, pytest.raises(
+            (KeyError, RuntimeError)):
+        mgr.get_table(2, name, q, sumpy_knl=other)
+    with _manager(path) as mgr:
+        table, recomputed = mgr.get_table(2, name, q, sumpy_knl=other, queue=queue)
+        assert recomputed
+        np.testing.assert_array_equal(
+            table.get_reduced_table_data()[1], want.get_reduced_table_data()[1])
+        # a record of the caller's own under this name is not taken for the base
+        table, _ = mgr.get_table(2, name, q, builder="identity")
+        np.testing.assert_array_equal(
+            table.get_reduced_table_data()[1], own.get_reduced_table_data()[1])
+
+
 # }}}
 
 

@@ -1720,6 +1720,24 @@ class NearFieldInteractionTableManager:
             raise KeyError("table cache payload is missing")
         return bundle, blob
 
+    def _refuse_identity_record_of_another_kernel(self, req, kwargs):
+        """Refuse an identity-built record to a ``sumpy_knl`` other than its kernel.
+
+        The slot's name says which kernel the record is of, and a caller may use
+        that name for a kernel of their own.
+        """
+        from volumential.tables.identity import (
+            INTERNAL_IDENTITY_KERNELS,
+            SUPPORTED_IDENTITY_KERNELS,
+        )
+
+        sknl = kwargs.get("sumpy_knl")
+        if sknl is None or (req.dim, req.kernel_type) not in (
+                SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS):
+            return
+        if sknl != self.get_sumpy_kernel(req.dim, req.kernel_type):
+            raise KeyError("cached table was built by the identity for another kernel")
+
     def _casts_float64_record(self, req, loaded_kwargs, builder, kwargs):
         """Whether a double precision record is cast to the narrower dtype requested.
 
@@ -1856,6 +1874,8 @@ class NearFieldInteractionTableManager:
     def _validate_loaded_table_metadata(self, req, record, loaded_kwargs, payload, kernel_bundle, table, kwargs):
         bm = record["build_method"]
         sknl = kernel_bundle.sumpy_kernel
+        if loaded_kwargs.get("provenance_method") == "identity":
+            self._refuse_identity_record_of_another_kernel(req, kwargs)
         if bm != EXTERNAL_TABLE_BUILD_METHOD:
             _require_integrable_duffy_kernel(sknl)
             if _uses_screened_derivative_table(sknl) and loaded_kwargs.get("screened_derivative_version") != 1:
