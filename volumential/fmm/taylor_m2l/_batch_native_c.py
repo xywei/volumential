@@ -575,8 +575,8 @@ def taylor_batch_e2e_precomp_fp16_csr_tiled_cpu_kernel(
     n_gmu: Nat,
     w_re_bits: Arr[Fin[_nb_src], Fin[_nb_exp], Fin[tile_k], np.uint16],  # noqa: F821
     w_im_bits: Arr[Fin[_nb_src], Fin[_nb_exp], Fin[tile_k], np.uint16],  # noqa: F821
-    w_re_scales: Arr[Fin[_nb_src], np.float32],
-    w_im_scales: Arr[Fin[_nb_src], np.float32],
+    w_re_scales: Arr[Fin[_nb_src], Fin[tile_k], np.float32],  # noqa: F821
+    w_im_scales: Arr[Fin[_nb_src], Fin[tile_k], np.float32],  # noqa: F821
     phi_re: Arr[Fin[_nb_cids], Fin[_nb_exp], np.float32],
     phi_im: Arr[Fin[_nb_cids], Fin[_nb_exp], np.float32],
     pair_sbox: Arr[Fin[_nb_tgt], _bpairs, Fin[_nb_src]],
@@ -600,17 +600,17 @@ def taylor_batch_e2e_precomp_fp16_csr_tiled_cpu_kernel(
                 for j in pair_sbox.dom[t]:
                     s = pair_sbox[t, j]
                     c = pair_cid[t, j]
-                    sr = let(w_re_scales[s])
-                    si = let(w_im_scales[s])
                     for lm in ar.dom:
                         pr = let(phi_re[c, gmu * tile_mu + lm])
                         pi = let(phi_im[c, gmu * tile_mu + lm])
                         for ki in ar.dom[lm]:
                             wr = _unpack_fp16_expr(
-                                w_re_bits[s, gmu * tile_mu + lm, ki], sr
+                                w_re_bits[s, gmu * tile_mu + lm, ki],
+                                w_re_scales[s, ki],
                             )
                             wi = _unpack_fp16_expr(
-                                w_im_bits[s, gmu * tile_mu + lm, ki], si
+                                w_im_bits[s, gmu * tile_mu + lm, ki],
+                                w_im_scales[s, ki],
                             )
                             ar[lm, ki] += pr * wr - pi * wi
                             ai[lm, ki] += pr * wi + pi * wr
@@ -626,8 +626,8 @@ def taylor_batch_e2e_precomp_fp16_csr_tail_tiled_cpu_kernel(
     mu_offset: Nat,
     w_re_bits: Arr[Fin[_nb_src], Fin[_nb_exp], Fin[tile_k], np.uint16],  # noqa: F821
     w_im_bits: Arr[Fin[_nb_src], Fin[_nb_exp], Fin[tile_k], np.uint16],  # noqa: F821
-    w_re_scales: Arr[Fin[_nb_src], np.float32],
-    w_im_scales: Arr[Fin[_nb_src], np.float32],
+    w_re_scales: Arr[Fin[_nb_src], Fin[tile_k], np.float32],  # noqa: F821
+    w_im_scales: Arr[Fin[_nb_src], Fin[tile_k], np.float32],  # noqa: F821
     phi_re: Arr[Fin[_nb_cids], Fin[_nb_exp], np.float32],
     phi_im: Arr[Fin[_nb_cids], Fin[_nb_exp], np.float32],
     pair_sbox: Arr[Fin[_nb_tgt], _bpairs, Fin[_nb_src]],
@@ -649,13 +649,17 @@ def taylor_batch_e2e_precomp_fp16_csr_tail_tiled_cpu_kernel(
                 for j in pair_sbox.dom[t]:
                     s = pair_sbox[t, j]
                     c = pair_cid[t, j]
-                    sr = let(w_re_scales[s])
-                    si = let(w_im_scales[s])
                     pr = let(phi_re[c, mu_offset + rm])
                     pi = let(phi_im[c, mu_offset + rm])
                     for ki in ar.dom:
-                        wr = _unpack_fp16_expr(w_re_bits[s, mu_offset + rm, ki], sr)
-                        wi = _unpack_fp16_expr(w_im_bits[s, mu_offset + rm, ki], si)
+                        wr = _unpack_fp16_expr(
+                            w_re_bits[s, mu_offset + rm, ki],
+                            w_re_scales[s, ki],
+                        )
+                        wi = _unpack_fp16_expr(
+                            w_im_bits[s, mu_offset + rm, ki],
+                            w_im_scales[s, ki],
+                        )
                         ar[ki] += pr * wr - pi * wi
                         ai[ki] += pr * wi + pi * wr
                 for ki_o in ar.dom:
@@ -1591,8 +1595,8 @@ def taylor_batch_e2e_precomp_csr_cpu_kernel(
 def taylor_batch_e2e_precomp_fp16_csr_cpu_kernel(
     w_re_bits: Arr[Fin[_nb_src], Fin[_nb_exp], Fin[_nb_rhs], np.uint16],
     w_im_bits: Arr[Fin[_nb_src], Fin[_nb_exp], Fin[_nb_rhs], np.uint16],
-    w_re_scales: Arr[Fin[_nb_src], np.float32],
-    w_im_scales: Arr[Fin[_nb_src], np.float32],
+    w_re_scales: Arr[Fin[_nb_src], Fin[_nb_rhs], np.float32],
+    w_im_scales: Arr[Fin[_nb_src], Fin[_nb_rhs], np.float32],
     phi_re: Arr[Fin[_nb_cids], Fin[_nb_exp], np.float32],
     phi_im: Arr[Fin[_nb_cids], Fin[_nb_exp], np.float32],
     pair_sbox: Arr[Fin[_nb_tgt], _bpairs, Fin[_nb_src]],
@@ -1609,14 +1613,12 @@ def taylor_batch_e2e_precomp_fp16_csr_cpu_kernel(
         for j in pair_sbox.dom[t]:
             s = pair_sbox[t, j]
             c = pair_cid[t, j]
-            sr = let(w_re_scales[s])
-            si = let(w_im_scales[s])
             for mu in v_re.dom[t]:
                 pr = let(phi_re[c, mu])
                 pi = let(phi_im[c, mu])
                 for k in v_re.dom[t, mu]:
-                    wr = _unpack_fp16_expr(w_re_bits[s, mu, k], sr)
-                    wi = _unpack_fp16_expr(w_im_bits[s, mu, k], si)
+                    wr = _unpack_fp16_expr(w_re_bits[s, mu, k], w_re_scales[s, k])
+                    wi = _unpack_fp16_expr(w_im_bits[s, mu, k], w_im_scales[s, k])
                     v_re[t, mu, k] += pr * wr - pi * wi
                     v_im[t, mu, k] += pr * wi + pi * wr
 
@@ -4317,18 +4319,32 @@ def _run_batch_e2e_precomp_native_c(
     mu_main = n_gmu * tile_mu
     mu_rem = n_e - mu_main
     if use_fp16_storage:
-        wr_b, wr_s = per_box_rescale_native_c(w_re.reshape(n_s, n_e * n_k))
-        wi_b, wi_s = per_box_rescale_native_c(w_im.reshape(n_s, n_e * n_k))
-        wr_b3 = wr_b.reshape(n_s, n_e, n_k)
-        wi_b3 = wi_b.reshape(n_s, n_e, n_k)
+        # Compute independent FP16 scale for every (source box, RHS) pair so
+        # columns with wildly different amplitudes preserve full precision.
+        w_re_bk = np.ascontiguousarray(
+            np.transpose(w_re, (0, 2, 1)).reshape(n_s * n_k, n_e), dtype=np.float32
+        )
+        w_im_bk = np.ascontiguousarray(
+            np.transpose(w_im, (0, 2, 1)).reshape(n_s * n_k, n_e), dtype=np.float32
+        )
+        wr_b, wr_s = per_box_rescale_native_c(w_re_bk)
+        wi_b, wi_s = per_box_rescale_native_c(w_im_bk)
+        wr_b3 = np.ascontiguousarray(
+            np.transpose(wr_b.reshape(n_s, n_k, n_e), (0, 2, 1))
+        )
+        wi_b3 = np.ascontiguousarray(
+            np.transpose(wi_b.reshape(n_s, n_k, n_e), (0, 2, 1))
+        )
+        wr_s2 = np.ascontiguousarray(wr_s.reshape(n_s, n_k), dtype=np.float32)
+        wi_s2 = np.ascontiguousarray(wi_s.reshape(n_s, n_k), dtype=np.float32)
         if _is_tiled_k(n_k):
             if n_gmu > 0:
                 _b_e2e_fp16_tiled_knl(tile_mu, n_k)(
                     n_gmu=n_gmu,
                     w_re_bits=wr_b3,
                     w_im_bits=wi_b3,
-                    w_re_scales=wr_s,
-                    w_im_scales=wi_s,
+                    w_re_scales=wr_s2,
+                    w_im_scales=wi_s2,
                     phi_re=phi_re,
                     phi_im=phi_im,
                     pair_sbox=pair_sbox_rows,
@@ -4342,8 +4358,8 @@ def _run_batch_e2e_precomp_native_c(
                     mu_offset=mu_main,
                     w_re_bits=wr_b3,
                     w_im_bits=wi_b3,
-                    w_re_scales=wr_s,
-                    w_im_scales=wi_s,
+                    w_re_scales=wr_s2,
+                    w_im_scales=wi_s2,
                     phi_re=phi_re,
                     phi_im=phi_im,
                     pair_sbox=pair_sbox_rows,
@@ -4355,8 +4371,8 @@ def _run_batch_e2e_precomp_native_c(
         _b_e2e_fp16_knl()(
             w_re_bits=wr_b3,
             w_im_bits=wi_b3,
-            w_re_scales=wr_s,
-            w_im_scales=wi_s,
+            w_re_scales=wr_s2,
+            w_im_scales=wi_s2,
             phi_re=phi_re,
             phi_im=phi_im,
             pair_sbox=pair_sbox_rows,
@@ -5165,18 +5181,21 @@ def _run_chunk_solve_batch_native_c(
                     run_verify_canonical_weights_native_c,
                 )
 
-                diff_max, ref_max = run_verify_canonical_weights_native_c(
-                    np.ascontiguousarray(sw_tree[:, 0]),
-                    np.ascontiguousarray(sf_tree[:, 0]),
-                    pde_eng._box_gidx_c_host,
-                    pde_eng._nc_inv_w_unit_f64_host,
-                    pde_eng._act_inv_vol_host,
-                )
                 is_narrow = np.dtype(pde_eng.dtype) == np.dtype(np.float32)
-                can_reuse = diff_max <= (
-                    (1e-5 if is_narrow else 1e-12) * max(ref_max, 1.0)
-                    + (1e-6 if is_narrow else 1e-13)
-                )
+                for k_chk in range(n_rhs):
+                    diff_max, ref_max = run_verify_canonical_weights_native_c(
+                        np.ascontiguousarray(sw_tree[:, k_chk]),
+                        np.ascontiguousarray(sf_tree[:, k_chk]),
+                        pde_eng._box_gidx_c_host,
+                        pde_eng._nc_inv_w_unit_f64_host,
+                        pde_eng._act_inv_vol_host,
+                    )
+                    if diff_max > (
+                        (1e-5 if is_narrow else 1e-12) * max(ref_max, 1.0)
+                        + (1e-6 if is_narrow else 1e-13)
+                    ):
+                        can_reuse = False
+                        break
             if can_reuse:
                 assert cached_src_raw is not None and cached_src_act is not None
                 sr_b, sa_b = cached_src_raw, cached_src_act

@@ -5297,22 +5297,43 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         out = np.empty(
             (n_pts, n_rhs) if trailing else (n_rhs, n_pts), dtype=self.dtype
         )
+        stage_totals: dict[str, float] | None = (
+            {} if timing_data is not None else None
+        )
         for k_i in range(n_rhs):
             sw_k = np.ascontiguousarray(sw_h[:, k_i] if trailing else sw_h[k_i])
             sf_k = np.ascontiguousarray(sf_h[:, k_i] if trailing else sf_h[k_i])
+            td_k: dict[str, Any] | None = {} if stage_totals is not None else None
             res_k = self.solve(
                 sw_k,
                 sf_k,
+                timing_data=td_k,
                 reorder_sources=reorder_sources,
                 reorder_potentials=reorder_potentials,
                 list1_only=list1_only,
                 exclude_list1=exclude_list1,
             )
-            arr_k = np.asarray(to_host(self.queue, res_k[0]), dtype=self.dtype)
+            val_k = (
+                res_k[0]
+                if isinstance(res_k, np.ndarray) and res_k.dtype == object
+                else res_k
+            )
+            arr_k = np.asarray(to_host(self.queue, val_k), dtype=self.dtype)
             if trailing:
                 out[:, k_i] = arr_k
             else:
                 out[k_i, :] = arr_k
+            if stage_totals is not None and td_k is not None:
+                for st_name, st_val in td_k.items():
+                    if isinstance(st_val, dict) and "wall_elapsed" in st_val:
+                        v = float(st_val["wall_elapsed"])
+                    elif isinstance(st_val, (int, float)):
+                        v = float(st_val)
+                    else:
+                        continue
+                    stage_totals[st_name] = stage_totals.get(st_name, 0.0) + v
+        if timing_data is not None and stage_totals is not None:
+            timing_data.update(stage_totals)
         return out
 
     def eval_batch(

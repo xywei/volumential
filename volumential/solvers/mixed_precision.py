@@ -1940,7 +1940,8 @@ def solve_volume_ie_mixed_precision(
         Helmholtz wavenumber when ``kernel="helmholtz"``.
     near_field_table:
         Precomputed :class:`~volumential.tables.table.NearFieldInteractionTable`
-        (required for ``backend="vol_dmk"`` and ``backend="pde_conforming"``).
+        (required for ``backend="vol_dmk"``, ``backend="pde_conforming"``,
+        ``backend="taylor_m2l"``, and ``backend="loopty-c"``).
     fmm_order:
         Multipole/local expansion order for ``backend="pde_conforming"``.
     pde_conforming_config:
@@ -2000,10 +2001,14 @@ def solve_volume_ie_mixed_precision(
 
     from volumential._runtime.native_c_backend import normalize_cpu_backend
 
-    eff_cpu_backend = normalize_cpu_backend(
-        "loopty-c" if backend == "loopty-c" else cpu_backend,
-        use_native_c=(use_native_c and backend != "loopty-c"),
-    )
+    if backend == "loopty-c":
+        eff_cpu_backend = normalize_cpu_backend("loopty-c", use_native_c=False)
+    elif use_native_c and cpu_backend == "opencl":
+        eff_cpu_backend = normalize_cpu_backend(None, use_native_c=True)
+    else:
+        eff_cpu_backend = normalize_cpu_backend(
+            cpu_backend, use_native_c=use_native_c
+        )
     tree_obj = (
         tree.traversal.tree
         if hasattr(tree, "traversal") and hasattr(tree.traversal, "tree")
@@ -2323,15 +2328,24 @@ def solve_volume_ie_mixed_precision(
             raise ValueError(f"backend={backend!r} requires q_order=...")
         if q_weights is None:
             raise ValueError(f"backend={backend!r} requires q_weights=...")
+        if near_field_table is None and outer_solver is None:
+            raise ValueError(
+                f"backend={backend!r} requires near_field_table=..."
+            )
 
         sknl_obj, extra_kw = _resolve_sumpy_kernel(kernel, dim, lam=lam, k=k)
-        is_complex = (
-            bool(getattr(sknl_obj, "is_complex_valued", False))
-            or (np.dtype(rhs.dtype).kind == "c")
-            or ("k" in extra_kw)
-        )
-        outer_dt = np.dtype(np.complex128 if is_complex else np.float64)
         k_cls_name = type(sknl_obj).__name__.lower()
+        kernel_is_complex = (
+            ("helmholtz" in k_cls_name)
+            or ("k" in extra_kw)
+            or (
+                bool(getattr(sknl_obj, "is_complex_valued", False))
+                and "yukawa" not in k_cls_name
+            )
+            or (lam is not None and bool(np.iscomplexobj(lam)))
+        )
+        is_complex = kernel_is_complex or (np.dtype(rhs.dtype).kind == "c")
+        outer_dt = np.dtype(np.complex128 if is_complex else np.float64)
         if "helmholtz" in k_cls_name or "k" in extra_kw:
             k_type = "helmholtz"
             kappa_val = 0.0
@@ -2359,7 +2373,7 @@ def solve_volume_ie_mixed_precision(
         )
 
         def _build_taylor(tier: str, tol_val: float) -> Any:
-            w_dt = _tier_work_dtype(tier, is_complex)
+            w_dt = _tier_work_dtype(tier, kernel_is_complex)
             return make_taylor_m2l_solver(
                 queue,
                 native_plan,
@@ -2386,7 +2400,11 @@ def solve_volume_ie_mixed_precision(
                 pde_e.ensure_ready()
                 total_b += int(getattr(pde_e, "table_bytes", 0))
             metrics = sol.memory_metrics()
-            total_b += int(metrics.get("m2l_table_bytes", 0))
+            total_b += int(
+                metrics.get(
+                    "table_bytes_total", metrics.get("m2l_table_bytes", 0)
+                )
+            )
             return total_b
 
         t_fp64 = (
@@ -2426,17 +2444,54 @@ def solve_volume_ie_mixed_precision(
             solver: Any, work_dt: np.dtype[Any]
         ) -> Callable[[Any], Any]:
             s_dt = np.dtype(solver.dtype)
-            qw_s = np.ascontiguousarray(qw_host, dtype=s_dt)
+            split_complex = bool(
+                np.issubdtype(work_dt, np.complexfloating)
+                and not getattr(solver, "is_complex", False)
+            )
+            real_dt = np.dtype(np.float32 if s_dt == np.dtype(np.complex64) else (
+                s_dt if not np.issubdtype(s_dt, np.complexfloating) else np.float64
+            ))
+            qw_s = np.ascontiguousarray(
+                qw_host, dtype=(real_dt if split_complex else s_dt)
+            )
             use_nc = bool(getattr(solver, "_use_native_c", False)) and not use_dev
+
+            def _unwrap_p(pot_raw: Any) -> Any:
+                return (
+                    pot_raw[0]
+                    if isinstance(pot_raw, np.ndarray) and pot_raw.dtype == object
+                    else pot_raw
+                )
 
             if use_nc:
 
                 def _apply_nc(v: Any) -> Any:
+                    if split_complex:
+                        v_arr = np.asarray(v, dtype=work_dt)
+                        sf_r = np.ascontiguousarray(np.real(v_arr), dtype=real_dt)
+                        sf_i = np.ascontiguousarray(np.imag(v_arr), dtype=real_dt)
+                        pr = np.asarray(
+                            _unwrap_p(
+                                solver.solve(
+                                    sf_r * qw_s, sf_r, canonical_src_weights=True
+                                )
+                            ),
+                            dtype=real_dt,
+                        )
+                        pi = np.asarray(
+                            _unwrap_p(
+                                solver.solve(
+                                    sf_i * qw_s, sf_i, canonical_src_weights=True
+                                )
+                            ),
+                            dtype=real_dt,
+                        )
+                        return (pr + 1j * pi).astype(work_dt, copy=False)
                     sf = np.ascontiguousarray(v, dtype=s_dt)
                     sw = sf * qw_s
-                    pot = solver.solve(sw, sf, canonical_src_weights=True)
-                    if isinstance(pot, np.ndarray) and pot.dtype == object:
-                        pot = pot[0]
+                    pot = _unwrap_p(
+                        solver.solve(sw, sf, canonical_src_weights=True)
+                    )
                     return np.asarray(pot, dtype=work_dt)
 
                 return _apply_nc
@@ -2446,6 +2501,40 @@ def solve_volume_ie_mixed_precision(
             qw_dev = cla.to_device(queue, qw_s)
 
             def _apply_cl(v: Any) -> Any:
+                if split_complex:
+                    v_h = (
+                        np.asarray(v.get(queue=queue), dtype=work_dt)
+                        if _is_cl_array(v)
+                        else np.asarray(v, dtype=work_dt)
+                    )
+                    sf_r = cla.to_device(
+                        queue, np.ascontiguousarray(np.real(v_h), dtype=real_dt)
+                    )
+                    sf_i = cla.to_device(
+                        queue, np.ascontiguousarray(np.imag(v_h), dtype=real_dt)
+                    )
+                    pr_raw = _unwrap_p(
+                        solver.solve(
+                            sf_r * qw_dev, sf_r, canonical_src_weights=True
+                        )
+                    )
+                    pi_raw = _unwrap_p(
+                        solver.solve(
+                            sf_i * qw_dev, sf_i, canonical_src_weights=True
+                        )
+                    )
+                    pr_h = (
+                        pr_raw.get(queue=queue)
+                        if _is_cl_array(pr_raw)
+                        else np.asarray(pr_raw)
+                    )
+                    pi_h = (
+                        pi_raw.get(queue=queue)
+                        if _is_cl_array(pi_raw)
+                        else np.asarray(pi_raw)
+                    )
+                    out_c = (pr_h + 1j * pi_h).astype(work_dt, copy=False)
+                    return cla.to_device(queue, out_c) if use_dev else out_c
                 if _is_cl_array(v):
                     sf = v.with_queue(queue).astype(s_dt, queue=queue)
                 else:
@@ -2453,11 +2542,8 @@ def solve_volume_ie_mixed_precision(
                         queue, np.ascontiguousarray(np.asarray(v, dtype=s_dt))
                     )
                 sw = sf * qw_dev
-                pot_raw: Any = solver.solve(sw, sf, canonical_src_weights=True)
-                pot_any: Any = (
-                    pot_raw[0]
-                    if isinstance(pot_raw, np.ndarray) and pot_raw.dtype == object
-                    else pot_raw
+                pot_any: Any = _unwrap_p(
+                    solver.solve(sw, sf, canonical_src_weights=True)
                 )
                 if use_dev:
                     if _is_cl_array(pot_any):
@@ -2475,9 +2561,14 @@ def solve_volume_ie_mixed_precision(
 
             return _apply_cl
 
+        contrast_eff = (
+            contrast.get(queue=queue)
+            if (_is_cl_array(contrast) and not use_dev)
+            else contrast
+        )
         a_fp64_op = _make_second_kind_op(
             _wrap_taylor_k(t_fp64, outer_dt),
-            contrast,
+            contrast_eff,
             contrast_side=contrast_side,
             is_device=use_dev,
             queue=queue,
@@ -2488,7 +2579,7 @@ def solve_volume_ie_mixed_precision(
             w_dt = _tier_work_dtype(tier, is_complex)
             a_low_ops[tier] = _make_second_kind_op(
                 _wrap_taylor_k(t_lo, w_dt),
-                contrast,
+                contrast_eff,
                 contrast_side=contrast_side,
                 is_device=use_dev,
                 queue=queue,

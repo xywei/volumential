@@ -570,3 +570,119 @@ def test_mixed_precision_fgmres_3d_yukawa_taylor_loopty_c() -> None:
     assert res.true_rel_residual < 1e-12
     assert res.outer_fp64_matvecs <= 6
     assert res.speedup_breakdown.get("cpu_backend") == "loopty-c"
+
+
+def test_wave12c_coderabbit_edge_cases() -> None:
+    """Verify FP16 per-RHS scale, per-RHS canonical check, and solver guards."""
+    _ctx, queue = _cl_ctx_queue()
+    q_order = 4
+    level = 2
+    plan, pts, w_np = _build_mesh_plan(
+        queue, dim=3, q_order=q_order, level=level, adaptive=False
+    )
+    tbl = _get_nft(queue, plan, dim=3, q_order=q_order, kernel_name="Laplace")
+    n_pts = int(plan.traversal.tree.nsources)
+    r2 = np.sum(pts * pts, axis=1)
+    f0 = np.exp(-4.0 * r2).astype(np.float64)
+
+    # 1. FP16 per-(box, RHS) scale: 1.0 and 1e-10 amplitudes stay independent
+    s_fp16 = make_taylor_m2l_solver(
+        queue,
+        plan,
+        quad_order=q_order,
+        near_field_table=tbl,
+        tol=1e-2,
+        m2l_mode="monomial_exp",
+        precision="fp16_mixed",
+        dtype=np.float32,
+        pde_conforming=True,
+        backend="loopty-c",
+    )
+    sf_pair = np.stack([f0, 1e-10 * f0]).astype(np.float32)
+    sw_pair = (sf_pair * w_np.astype(np.float32)[None, :]).astype(np.float32)
+    out_pair = s_fp16.solve_batch(sw_pair, sf_pair, rhs_axis=0)
+    ref_small = _unwrap_pot(queue, s_fp16.solve(sw_pair[1], sf_pair[1]))
+    assert _rel_l2(out_pair[1], ref_small) < 1e-4
+
+    # 2. Per-RHS canonical-weight check catches non-canonical RHS 1
+    s64 = make_taylor_m2l_solver(
+        queue,
+        plan,
+        quad_order=q_order,
+        near_field_table=tbl,
+        tol=1e-9,
+        m2l_mode="monomial_exp",
+        precision="fp64",
+        pde_conforming=True,
+        backend="loopty-c",
+    )
+    sf_mix = np.stack([f0, f0])
+    sw_mix = np.stack([f0 * w_np, np.zeros_like(f0)])
+    out_mix = s64.solve_batch(sw_mix, sf_mix, rhs_axis=0)
+    ref_1 = _unwrap_pot(queue, s64.solve(sw_mix[1], sf_mix[1]))
+    assert _rel_l2(out_mix[1], ref_1) < 1e-13
+
+    # 3. Missing near_field_table guard, use_native_c=True, device contrast,
+    #    and complex density with real Laplace kernel
+    contrast = np.ascontiguousarray(15.0 * np.exp(-3.0 * r2), dtype=np.float64)
+    rhs_r = np.ascontiguousarray(np.exp(-6.0 * r2), dtype=np.float64)
+    with pytest.raises(ValueError, match="near_field_table"):
+        solve_volume_ie_mixed_precision(
+            queue,
+            plan,
+            "laplace",
+            rhs_r,
+            contrast,
+            backend="taylor_m2l",
+            use_native_c=True,
+            q_order=q_order,
+            q_weights=w_np,
+            near_field_table=None,
+        )
+
+    contrast_dev = cla.to_device(queue, contrast)
+    rhs_dev = cla.to_device(queue, rhs_r)
+    res_dev = solve_volume_ie_mixed_precision(
+        queue,
+        plan,
+        "laplace",
+        rhs_dev,
+        contrast_dev,
+        backend="taylor_m2l",
+        use_native_c=True,
+        inner_precision="fp32",
+        rtol=1e-10,
+        outer_eps=1e-10,
+        q_order=q_order,
+        q_weights=w_np,
+        near_field_table=tbl,
+        verify_true_residual=True,
+    )
+    assert res_dev.converged is True
+    assert res_dev.true_rel_residual is not None
+    assert res_dev.true_rel_residual < 1e-10
+    assert res_dev.vram_bytes.get("fp64_bytes", 0) > 0
+
+    rhs_c = (rhs_r + 0.5j * np.exp(-5.0 * r2)).astype(np.complex128)
+    res_c = solve_volume_ie_mixed_precision(
+        queue,
+        plan,
+        "laplace",
+        rhs_c,
+        contrast,
+        backend="loopty-c",
+        inner_precision="fp32",
+        rtol=1e-10,
+        outer_eps=1e-10,
+        q_order=q_order,
+        q_weights=w_np,
+        near_field_table=tbl,
+        verify_true_residual=True,
+    )
+    assert res_c.converged is True
+    assert np.iscomplexobj(res_c.x)
+    assert res_c.true_rel_residual is not None
+    assert res_c.true_rel_residual < 1e-10
+    assert float(np.linalg.norm(np.imag(res_c.x))) > 1e-3
+    assert n_pts == rhs_c.size
+
