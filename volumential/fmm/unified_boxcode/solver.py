@@ -1,0 +1,1046 @@
+# SPDX-License-Identifier: MIT
+"""Unified 1D/2D/3D Box-Code Engine for Point, Layer, and Volume Potentials.
+
+Combines:
+
+1. **Far Field (List 2 / 3 / 4)**:
+   :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LFarFieldEngine`
+   (``monomial_exp`` / ``svd``, ``backend="loopty-c"`` or ``"opencl"``) acting
+   on the leaf Gauss--Legendre proxy grid (zero per-particle P2M/L2P work!).
+2. **Near Field (List 1)**: selectable via ``list1_mode``:
+
+   - ``"proxy_windowed"``: leaf-scale compact-support (``pswf0`` / Kaiser--Bessel)
+     or Gaussian windowed-RKE split sending :math:`K_{\\mathrm{smooth}}` through
+     :math:`B_d`-canonical parity-blocked / Orbit-SVD GEMMs and restricting
+     direct P2P strictly to :math:`r < r_{\\mathrm{cut}}` via sub-bucketed
+     branchless Horner micro-cores (purely real even for Helmholtz!).
+   - ``"direct_p2p"``: direct :math:`3^d`-box Loopty P2P List 1.
+   - ``"auto"``: selects ``"proxy_windowed"`` vs ``"direct_p2p"`` automatically
+     from calibrated ``(dim, avg_leaf_density, tol, kernel_type)`` crossovers.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from typing import Any, Literal, cast
+
+import numpy as np
+from loopty import Rows
+
+import pyopencl as cl
+import pyopencl.array as cla
+from sumpy.array_context import PyOpenCLArrayContext
+
+from volumential._runtime.device import to_host
+from volumential._runtime.native_c_backend import (
+    CPUBackend,
+    native_c_available,
+)
+from volumential.fmm.taylor_m2l import (
+    TaylorM2LConfig,
+    TaylorM2LFarFieldEngine,
+    build_1d_dyadic_plan,
+)
+from volumential.fmm.unified_boxcode.kernels import (
+    compile_anterpolate_c,
+    compile_dense_gemm_c,
+    compile_interpolate_c,
+    launch_opencl_1d,
+    launch_opencl_2d,
+    to_cl,
+    unified_anterpolate_schedule,
+    unified_dense_gemm_schedule,
+    unified_interpolate_schedule,
+)
+from volumential.fmm.unified_boxcode.proxy_list1 import (
+    VALID_LIST1_MODES,
+    BoxPartition,
+    List1Mode,
+    ProxyWindowedList1Plan,
+    apply_direct_list1,
+    apply_proxy_list1,
+    build_box_partition,
+    build_proxy_list1_plan,
+    select_list1_mode,
+)
+from volumential.fmm.unified_boxcode.windows import (
+    VALID_KERNEL_KINDS,
+    VALID_WINDOW_KINDS,
+    KernelKind,
+    WindowKind,
+    select_window_parameters,
+)
+from volumential.mesh.meshgen import MeshGen2D, MeshGen3D
+from volumential.mesh.tree import build_particle_tree_from_box_tree
+
+
+BackendChoice = Literal["auto", "opencl", "loopty-c"]
+M2LModeChoice = Literal["auto", "monomial_exp", "svd"]
+
+
+@dataclass(frozen=True)
+class UnifiedBoxCodeConfig:
+    """Configuration for :class:`UnifiedBoxCodeSolver`.
+
+    Parameters
+    ----------
+    dim:
+        Spatial dimension (``1``, ``2``, or ``3``).
+    tol:
+        Target relative :math:`L^2` accuracy tolerance in ``(0, 1)``.
+    kernel_type:
+        Free-space PDE kernel (``"laplace"``, ``"yukawa"``, or ``"helmholtz"``).
+    kappa:
+        Yukawa screening parameter :math:`\\mu > 0` (when ``kernel_type="yukawa"``).
+    helmholtz_k:
+        Helmholtz wavenumber :math:`k > 0` (when ``kernel_type="helmholtz"``).
+    window_kind:
+        Kernel-splitting window family (``"pswf0"``, ``"kb_i0"``,
+        ``"kb_smooth"``, ``"kb_es"``, or ``"gaussian"``).
+    list1_mode:
+        List-1 strategy (``"auto"``, ``"proxy_windowed"``, or ``"direct_p2p"``).
+    backend:
+        Execution backend (``"auto"``, ``"opencl"``, or ``"loopty-c"``).
+        ``"auto"`` prefers ``"loopty-c"`` when a C compiler is available on CPU.
+    m2l_mode:
+        ``TaylorM2L`` far-field compressor (``"auto"``, ``"monomial_exp"``, or
+        ``"svd"``).
+    precision:
+        ``TaylorM2L`` far-field precision tier (``"auto"``, ``"fp64"``,
+        ``"fp32"``, or ``"fp16_mixed"``).
+    transform:
+        OpenCL schedule transform hint (``"auto"``, ``"cpu"``, or ``"gpu"``).
+    r_cut_ratio:
+        Optional override for :math:`r_{\\mathrm{cut}} / h`.
+    q_ord:
+        Optional override for smooth List-1 proxy Chebyshev order.
+    q_far:
+        Optional override for far-field Gauss--Legendre proxy order.
+    level:
+        Optional fixed uniform tree refinement level (:math:`2^{\\mathrm{level}}`
+        boxes per axis).  If ``None``, chosen automatically from point count and
+        ``target_leaf_density``.
+    target_leaf_density:
+        Target average points per leaf box when ``level is None``.
+    sub_div:
+        Sub-cell subdivision factor per cutoff radius :math:`r_{\\mathrm{cut}}`.
+    exclude_self:
+        Whether to exclude the diagonal :math:`j = i` term when sources equal
+        targets (standard for point potentials and punctured layer quadrature).
+    """
+
+    dim: int = 3
+    tol: float = 1e-6
+    kernel_type: KernelKind = "laplace"
+    kappa: float = 0.0
+    helmholtz_k: float = 0.0
+    window_kind: WindowKind = "pswf0"
+    list1_mode: List1Mode = "auto"
+    backend: BackendChoice = "auto"
+    m2l_mode: M2LModeChoice = "auto"
+    precision: Literal["auto", "fp64", "fp32", "fp16_mixed"] = "auto"
+    transform: str = "auto"
+    r_cut_ratio: float | None = None
+    q_ord: int | None = None
+    q_far: int | None = None
+    level: int | None = None
+    target_leaf_density: int = 64
+    sub_div: int = 2
+    exclude_self: bool = True
+
+    def __post_init__(self) -> None:
+        if self.dim not in (1, 2, 3):
+            raise ValueError(f"dim must be in (1, 2, 3), got {self.dim!r}")
+        if self.tol <= 0.0 or self.tol >= 1.0:
+            raise ValueError(f"tol must lie in (0, 1), got {self.tol!r}")
+        if self.kernel_type not in VALID_KERNEL_KINDS:
+            raise ValueError(f"Unsupported kernel_type={self.kernel_type!r}")
+        if self.window_kind not in VALID_WINDOW_KINDS:
+            raise ValueError(f"Unsupported window_kind={self.window_kind!r}")
+        if self.list1_mode not in VALID_LIST1_MODES:
+            raise ValueError(f"Unsupported list1_mode={self.list1_mode!r}")
+        if self.backend not in ("auto", "opencl", "loopty-c"):
+            raise ValueError(f"Unsupported backend={self.backend!r}")
+        if self.kernel_type == "yukawa" and self.kappa <= 0.0:
+            raise ValueError("kappa must be positive for kernel_type='yukawa'")
+        if self.kernel_type == "helmholtz" and self.helmholtz_k <= 0.0:
+            raise ValueError(
+                "helmholtz_k must be positive for kernel_type='helmholtz'"
+            )
+
+    @property
+    def kernel_param(self) -> float:
+        """Return active PDE parameter (``kappa``, ``helmholtz_k``, or ``0.0``)."""
+        if self.kernel_type == "yukawa":
+            return float(self.kappa)
+        if self.kernel_type == "helmholtz":
+            return float(self.helmholtz_k)
+        return 0.0
+
+    @property
+    def effective_backend(self) -> CPUBackend:
+        """Resolve ``"auto"`` to ``"loopty-c"`` when available, else ``"opencl"``."""
+        if self.backend == "auto":
+            return "loopty-c" if native_c_available() else "opencl"
+        return cast(CPUBackend, self.backend)
+
+
+@dataclass(frozen=True)
+class UnifiedBoxCodeResult:
+    """Result container returned by :class:`UnifiedBoxCodeSolver`.
+
+    Parameters
+    ----------
+    potential:
+        Evaluated potential array matching the input point or node ordering.
+    list1_mode_used:
+        Resolved List-1 strategy (``"proxy_windowed"`` or ``"direct_p2p"``).
+    backend_used:
+        Resolved execution backend (``"loopty-c"`` or ``"opencl"``).
+    timing_ms:
+        Per-stage wall-clock timings in milliseconds.
+    metrics:
+        Diagnostic metadata (tree level, leaf count, average leaf density,
+        proxy orders, cutoff ratio, and Horner polynomial accuracy).
+    """
+
+    potential: np.ndarray
+    list1_mode_used: Literal["proxy_windowed", "direct_p2p"]
+    backend_used: CPUBackend
+    timing_ms: dict[str, float]
+    metrics: dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# 1. Far-Field Bridge to TaylorM2LFarFieldEngine (1D / 2D / 3D)
+# ---------------------------------------------------------------------------
+
+
+def _cheb_to_gl_transfer_matrix(
+    xi_gl_leaf: np.ndarray, dim: int, q_far: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build exact ``(n_q_far, n_q_far)`` transfer matrix matching leaf GL order.
+
+    Returns ``(M_c2g, full_modes)`` where ``M_c2g @ Q_cheb = Q_gl`` maps
+    tensor-product Chebyshev moments to Gauss--Legendre proxy charges.
+    """
+    n_q = len(xi_gl_leaf)
+    grids = np.meshgrid(*([np.arange(q_far)] * dim), indexing="ij")
+    full_modes = np.stack([g.ravel() for g in grids], axis=-1).astype(np.int32)
+
+    v_axes = []
+    for a in range(dim):
+        x = xi_gl_leaf[:, a]
+        va = np.empty((n_q, q_far), dtype=np.float64)
+        va[:, 0] = 1.0
+        if q_far > 1:
+            va[:, 1] = x
+        for k in range(2, q_far):
+            va[:, k] = 2.0 * x * va[:, k - 1] - va[:, k - 2]
+        v_axes.append(va)
+
+    v_nd = v_axes[0][:, full_modes[:, 0]].copy()
+    for a in range(1, dim):
+        v_nd *= v_axes[a][:, full_modes[:, a]]
+    return np.ascontiguousarray(np.linalg.inv(v_nd).T, dtype=np.float64), full_modes
+
+
+class _TaylorFarFieldBridge:
+    """Far-field bridge connecting :class:`BoxPartition` to ``TaylorM2L``."""
+
+    def __init__(
+        self,
+        queue: cl.CommandQueue,
+        partition: BoxPartition,
+        *,
+        q_far: int,
+        config: UnifiedBoxCodeConfig,
+    ) -> None:
+        self.queue = queue
+        self.dim = partition.dim
+        self.level = partition.level
+        self.q_far = int(q_far)
+        self.n_q_far = int(q_far**self.dim)
+        self.backend: CPUBackend = config.effective_backend
+        self.transform = config.transform
+
+        width = partition.domain_width
+        h = partition.h
+        n_side = partition.n_side
+
+        if self.dim == 1:
+            plan_1d, _, _ = build_1d_dyadic_plan(
+                queue,
+                quad_order=self.q_far,
+                level=self.level,
+                a=0.0,
+                b=width,
+            )
+            tree_or_plan: Any = plan_1d
+        elif self.dim == 2:
+            actx = PyOpenCLArrayContext(queue)
+            mesh2 = MeshGen2D(
+                self.q_far,
+                self.level + 1,
+                a=cast(Any, 0.0),
+                b=cast(Any, width),
+                queue=queue,
+            )
+            tree_or_plan = build_particle_tree_from_box_tree(
+                actx, mesh2.boxtree, mesh2.get_q_points()
+            )
+        else:
+            actx = PyOpenCLArrayContext(queue)
+            mesh3 = MeshGen3D(
+                self.q_far,
+                self.level + 1,
+                a=cast(Any, 0.0),
+                b=cast(Any, width),
+                queue=queue,
+            )
+            tree_or_plan = build_particle_tree_from_box_tree(
+                actx, mesh3.boxtree, mesh3.get_q_points()
+            )
+
+        t_cfg = TaylorM2LConfig(
+            tol=config.tol,
+            m2l_mode=config.m2l_mode,
+            precision=config.precision,
+            kernel_type=config.kernel_type,
+            kappa=config.kappa,
+            helmholtz_k=config.helmholtz_k,
+            backend=self.backend,
+            use_native_c=(self.backend == "loopty-c"),
+            pde_conforming=False,
+        )
+        self.engine = TaylorM2LFarFieldEngine(
+            queue,
+            tree_or_plan,
+            quad_order=self.q_far,
+            near_field_table=None,
+            config=t_cfg,
+            dtype=np.complex128 if config.kernel_type == "helmholtz" else np.float64,
+        )
+        self.tree = self.engine.tree
+
+        # Match TaylorM2L leaf boxes (in shifted [0, width]^d) to partition.box_ijk
+        t_centers = np.asarray(
+            to_host(queue, self.tree.box_centers), dtype=np.float64
+        )
+        if t_centers.ndim == 2 and t_centers.shape[0] == self.dim:
+            t_centers = t_centers.T
+        elif t_centers.ndim == 1:
+            t_centers = t_centers[:, None]
+        self.leaf_boxes = np.asarray(
+            to_host(queue, self.engine.traversal.target_boxes), dtype=np.int32
+        )
+        leaf_centers = t_centers[self.leaf_boxes]
+        leaf_ijk = np.clip(
+            np.floor(leaf_centers / h).astype(np.int64), 0, n_side - 1
+        )
+        strides = np.array(
+            [n_side ** (self.dim - 1 - a) for a in range(self.dim)], dtype=np.int64
+        )
+        self.leaf_flat = leaf_ijk @ strides
+
+        box_src_starts = np.asarray(
+            to_host(queue, self.tree.box_source_starts), dtype=np.int64
+        )
+        self.leaf_src_starts = box_src_starts[self.leaf_boxes]
+        self.n_vol_dofs = int(self.tree.nsources)
+
+        # Extract exact local GL coordinates of leaf 0 directly from tree.sources
+        s0 = int(self.leaf_src_starts[0])
+        c0 = leaf_centers[0]
+        src_coords = np.column_stack(
+            [
+                np.asarray(to_host(queue, self.tree.sources[a]), dtype=np.float64)[
+                    s0 : s0 + self.n_q_far
+                ]
+                for a in range(self.dim)
+            ]
+        )
+        xi_gl_leaf = 2.0 * (src_coords - c0[None, :]) / h
+        m_c2g, full_modes = _cheb_to_gl_transfer_matrix(
+            xi_gl_leaf, self.dim, self.q_far
+        )
+        self.m_c2g_t = np.ascontiguousarray(m_c2g.T, dtype=np.float64)
+        self.m_g2c_t = np.ascontiguousarray(m_c2g, dtype=np.float64)
+        self.full_modes = full_modes
+        self.mode_axes = tuple(
+            np.ascontiguousarray(full_modes[:, a], dtype=np.int32)
+            for a in range(self.dim)
+        )
+
+    def _run_anterp_far(
+        self, partition: BoxPartition, w_real: np.ndarray
+    ) -> np.ndarray:
+        """Anterpolate real point weights to full ``q_far^d`` Chebyshev modes."""
+        dim = self.dim
+        nb = partition.n_boxes
+        nq = self.n_q_far
+        inv_hh = 2.0 / partition.h
+        q_c = np.empty((nb, nq), dtype=np.float64)
+        if self.backend == "loopty-c":
+            fn = compile_anterpolate_c(dim, self.q_far, "float64")
+            ax_rows = [
+                Rows(a, offsets=partition.box_offsets) for a in partition.pts_axes
+            ]
+            w_rows = Rows(w_real, offsets=partition.box_offsets)
+            if dim == 1:
+                fn(
+                    ax_rows[0],
+                    w_rows,
+                    partition.box_centers,
+                    self.mode_axes[0],
+                    inv_hh,
+                    q_c,
+                )
+            elif dim == 2:
+                fn(
+                    ax_rows[0],
+                    ax_rows[1],
+                    w_rows,
+                    partition.box_centers,
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    inv_hh,
+                    q_c,
+                )
+            else:
+                fn(
+                    ax_rows[0],
+                    ax_rows[1],
+                    ax_rows[2],
+                    w_rows,
+                    partition.box_centers,
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    self.mode_axes[2],
+                    inv_hh,
+                    q_c,
+                )
+            return q_c
+
+        dt = np.dtype(np.float64)
+        offs_dev = to_cl(self.queue, partition.box_offsets)
+        q_dev = cla.empty(self.queue, (nb, nq), dtype=dt)
+        args: dict[str, Any] = {
+            "pts_x": Rows(
+                to_cl(self.queue, partition.pts_axes[0]), offsets=offs_dev
+            ),
+            "weights": Rows(to_cl(self.queue, w_real), offsets=offs_dev),
+            "box_centers": to_cl(self.queue, partition.box_centers),
+            "mode_ix": to_cl(self.queue, self.mode_axes[0]),
+            "inv_half_h": np.float64(inv_hh),
+            "q_out": q_dev,
+        }
+        if dim >= 2:
+            args["pts_y"] = Rows(
+                to_cl(self.queue, partition.pts_axes[1]), offsets=offs_dev
+            )
+            args["mode_iy"] = to_cl(self.queue, self.mode_axes[1])
+        if dim == 3:
+            args["pts_z"] = Rows(
+                to_cl(self.queue, partition.pts_axes[2]), offsets=offs_dev
+            )
+            args["mode_iz"] = to_cl(self.queue, self.mode_axes[2])
+        evt = launch_opencl_2d(
+            lambda tk, wg=32, owg=1: unified_anterpolate_schedule(
+                dim, self.q_far, tk, wg, owg
+            ),
+            self.queue,
+            self.transform,
+            nq,
+            nb,
+            dt,
+            args,
+        )
+        evt.wait()
+        return np.asarray(to_host(self.queue, q_dev), dtype=np.float64)
+
+    def _run_interp_far(
+        self, partition: BoxPartition, w_real: np.ndarray, u_c: np.ndarray
+    ) -> np.ndarray:
+        """Interpolate full ``q_far^d`` Chebyshev far-field potentials to points."""
+        dim = self.dim
+        n_pts = len(w_real)
+        inv_hh = 2.0 / partition.h
+        pot = np.empty(n_pts, dtype=np.float64)
+        u_c_t = np.ascontiguousarray(u_c.T, dtype=np.float64)
+        c_axes = [
+            np.ascontiguousarray(partition.box_centers[:, a], dtype=np.float64)
+            for a in range(dim)
+        ]
+        if self.backend == "loopty-c":
+            fn = compile_interpolate_c(dim, self.q_far, "float64")
+            ax_rows = [
+                Rows(a, offsets=partition.box_offsets) for a in partition.pts_axes
+            ]
+            w_rows = Rows(w_real, offsets=partition.box_offsets)
+            p_rows = Rows(pot, offsets=partition.box_offsets)
+            if dim == 1:
+                fn(
+                    ax_rows[0],
+                    w_rows,
+                    c_axes[0],
+                    self.mode_axes[0],
+                    inv_hh,
+                    0.0,
+                    u_c_t,
+                    p_rows,
+                )
+            elif dim == 2:
+                fn(
+                    ax_rows[0],
+                    ax_rows[1],
+                    w_rows,
+                    c_axes[0],
+                    c_axes[1],
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    inv_hh,
+                    0.0,
+                    u_c_t,
+                    p_rows,
+                )
+            else:
+                fn(
+                    ax_rows[0],
+                    ax_rows[1],
+                    ax_rows[2],
+                    w_rows,
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    self.mode_axes[2],
+                    inv_hh,
+                    0.0,
+                    u_c_t,
+                    p_rows,
+                )
+            return pot
+
+        dt = np.dtype(np.float64)
+        offs_dev = to_cl(self.queue, partition.box_offsets)
+        pot_dev = cla.empty(self.queue, (n_pts,), dtype=dt)
+        args: dict[str, Any] = {
+            "pts_x": Rows(
+                to_cl(self.queue, partition.pts_axes[0]), offsets=offs_dev
+            ),
+            "weights": Rows(to_cl(self.queue, w_real), offsets=offs_dev),
+            "box_cx": to_cl(self.queue, c_axes[0]),
+            "mode_ix": to_cl(self.queue, self.mode_axes[0]),
+            "inv_half_h": np.float64(inv_hh),
+            "k_smooth_zero": np.float64(0.0),
+            "u_modes_t": to_cl(self.queue, u_c_t),
+            "pot_out": Rows(pot_dev, offsets=offs_dev),
+        }
+        if dim >= 2:
+            args["pts_y"] = Rows(
+                to_cl(self.queue, partition.pts_axes[1]), offsets=offs_dev
+            )
+            args["box_cy"] = to_cl(self.queue, c_axes[1])
+            args["mode_iy"] = to_cl(self.queue, self.mode_axes[1])
+        if dim == 3:
+            args["pts_z"] = Rows(
+                to_cl(self.queue, partition.pts_axes[2]), offsets=offs_dev
+            )
+            args["box_cz"] = to_cl(self.queue, c_axes[2])
+            args["mode_iz"] = to_cl(self.queue, self.mode_axes[2])
+        tk = "cpu" if self.transform == "auto" else self.transform
+        evt = launch_opencl_1d(
+            unified_interpolate_schedule(dim, self.q_far, transform=tk),
+            self.queue,
+            dt,
+            args,
+        )
+        evt.wait()
+        return np.asarray(to_host(self.queue, pot_dev), dtype=np.float64)
+
+    def _run_gemm(self, mat_a: np.ndarray, mat_b: np.ndarray) -> np.ndarray:
+        """Apply transfer GEMM via ``loopty-c`` or ``opencl``."""
+        m_rows, _ = mat_a.shape
+        _, n_cols = mat_b.shape
+        if self.backend == "loopty-c":
+            out = np.empty((m_rows, n_cols), dtype=np.float64)
+            compile_dense_gemm_c("float64")(mat_a, mat_b, out)
+            return out
+        c_dev = cla.empty(self.queue, (m_rows, n_cols), dtype=np.float64)
+        evt = launch_opencl_2d(
+            unified_dense_gemm_schedule,
+            self.queue,
+            self.transform,
+            n_cols,
+            m_rows,
+            np.dtype(np.float64),
+            {
+                "mat_a": to_cl(self.queue, mat_a),
+                "mat_b": to_cl(self.queue, mat_b),
+                "mat_c": c_dev,
+            },
+        )
+        evt.wait()
+        return np.asarray(to_host(self.queue, c_dev), dtype=np.float64)
+
+    def evaluate(
+        self, partition: BoxPartition, weights_sorted: np.ndarray
+    ) -> tuple[np.ndarray, float]:
+        """Evaluate exact List-2/3/4 far field on *partition* via ``TaylorM2L``."""
+        t0 = time.perf_counter()
+        is_cplx_k = self.engine.is_complex
+        is_cplx_w = bool(np.iscomplexobj(weights_sorted))
+        is_cplx = is_cplx_k or is_cplx_w
+        dtype = np.complex128 if is_cplx else np.float64
+
+        w_re = np.ascontiguousarray(np.real(weights_sorted), dtype=np.float64)
+        q_c_re = self._run_anterp_far(partition, w_re)
+        q_gl_re = self._run_gemm(q_c_re, self.m_c2g_t)
+        if is_cplx_w:
+            w_im = np.ascontiguousarray(np.imag(weights_sorted), dtype=np.float64)
+            q_c_im = self._run_anterp_far(partition, w_im)
+            q_gl_im = self._run_gemm(q_c_im, self.m_c2g_t)
+            q_gl: np.ndarray = q_gl_re + 1j * q_gl_im
+        else:
+            q_gl = q_gl_re.astype(dtype, copy=False)
+
+        # Map partition boxes -> TaylorM2L leaf array
+        n_side = partition.n_side
+        strides = np.array(
+            [n_side ** (self.dim - 1 - a) for a in range(self.dim)], dtype=np.int64
+        )
+        oct_flat = partition.box_ijk.astype(np.int64) @ strides
+        oct_lookup = {int(f): i for i, f in enumerate(oct_flat)}
+        t_to_oct = np.array(
+            [oct_lookup.get(int(f), -1) for f in self.leaf_flat], dtype=np.int32
+        )
+
+        src_flat = np.zeros(self.n_vol_dofs, dtype=dtype)
+        n_q = self.n_q_far
+        valid = t_to_oct >= 0
+        valid_t = np.where(valid)[0]
+        valid_oct = t_to_oct[valid]
+        if len(valid_t) == len(t_to_oct) and np.all(
+            self.leaf_src_starts == np.arange(len(t_to_oct)) * n_q
+        ):
+            src_flat.reshape(len(t_to_oct), n_q)[:] = q_gl[valid_oct]
+        else:
+            for ti, oi in zip(valid_t, valid_oct, strict=False):
+                s0 = int(self.leaf_src_starts[ti])
+                src_flat[s0 : s0 + n_q] = q_gl[oi]
+
+        src_arg: Any = (
+            src_flat
+            if self.backend == "loopty-c"
+            else cla.to_device(self.queue, src_flat)
+        )
+        ad = self.engine.traversal
+        mp, _ = self.engine.form_multipoles(
+            ad.level_start_source_box_nrs, ad.source_boxes, (src_arg,)
+        )
+        mp, _ = self.engine.coarsen_multipoles(
+            ad.level_start_source_parent_box_nrs, ad.source_parent_boxes, mp
+        )
+        loc, _ = self.engine.multipole_to_local(
+            ad.level_start_target_or_target_parent_box_nrs,
+            ad.target_or_target_parent_boxes,
+            None,
+            None,
+            mp,
+        )
+        loc, _ = self.engine.refine_locals(
+            ad.level_start_target_or_target_parent_box_nrs,
+            ad.target_or_target_parent_boxes,
+            loc,
+        )
+        pot_tuple, _ = self.engine.eval_locals(
+            ad.level_start_target_box_nrs, ad.target_boxes, loc
+        )
+        pot_flat = np.asarray(to_host(self.queue, pot_tuple[0]), dtype=dtype)
+
+        u_gl = np.zeros((partition.n_boxes, n_q), dtype=dtype)
+        if len(valid_t) == len(t_to_oct) and np.all(
+            self.leaf_src_starts == np.arange(len(t_to_oct)) * n_q
+        ):
+            u_gl[valid_oct] = pot_flat.reshape(len(t_to_oct), n_q)
+        else:
+            for ti, oi in zip(valid_t, valid_oct, strict=False):
+                s0 = int(self.leaf_src_starts[ti])
+                u_gl[oi] = pot_flat[s0 : s0 + n_q]
+
+        u_c_re = self._run_gemm(np.ascontiguousarray(np.real(u_gl)), self.m_g2c_t)
+        pot_re = self._run_interp_far(partition, w_re, u_c_re)
+        if is_cplx:
+            u_c_im = self._run_gemm(
+                np.ascontiguousarray(np.imag(u_gl)), self.m_g2c_t
+            )
+            pot_im = self._run_interp_far(partition, w_re, u_c_im)
+            pot_far: np.ndarray = pot_re + 1j * pot_im
+        else:
+            pot_far = pot_re
+
+        return pot_far, (time.perf_counter() - t0) * 1e3
+
+
+# ---------------------------------------------------------------------------
+# 2. Unified Box-Code Engine (Point, Layer, and Volume Potentials)
+# ---------------------------------------------------------------------------
+
+
+class UnifiedBoxCodeSolver:
+    """Unified 1D/2D/3D Box-Code Engine for point, layer, and volume potentials.
+
+    Parameters
+    ----------
+    queue:
+        PyOpenCL command queue (used for tree setup and ``backend="opencl"``).
+    config:
+        :class:`UnifiedBoxCodeConfig` controlling dimension, kernel, tolerance,
+        window family, List-1 mode, and execution backend.
+    """
+
+    def __init__(
+        self,
+        queue: cl.CommandQueue,
+        config: UnifiedBoxCodeConfig | None = None,
+    ) -> None:
+        self.queue = queue
+        self.config = UnifiedBoxCodeConfig() if config is None else config
+        self._far_bridge_cache: dict[
+            tuple[int, int, float], _TaylorFarFieldBridge
+        ] = {}
+
+    def _choose_level(self, n_pts: int) -> int:
+        """Select a uniform tree refinement level from point count."""
+        if self.config.level is not None:
+            return int(self.config.level)
+        dim = self.config.dim
+        target_leaves = max(1.0, n_pts / max(1, self.config.target_leaf_density))
+        lev = round(math.log(target_leaves, 1 << dim))
+        return max(2, min(6, lev))
+
+    def _get_far_bridge(
+        self, partition: BoxPartition, q_far: int
+    ) -> _TaylorFarFieldBridge:
+        """Return cached :class:`_TaylorFarFieldBridge` for ``(level, q_far, w)``."""
+        key = (partition.level, int(q_far), round(partition.domain_width, 12))
+        if key not in self._far_bridge_cache:
+            self._far_bridge_cache[key] = _TaylorFarFieldBridge(
+                self.queue, partition, q_far=q_far, config=self.config
+            )
+        return self._far_bridge_cache[key]
+
+    def solve_points(
+        self,
+        points: np.ndarray,
+        weights: np.ndarray,
+    ) -> UnifiedBoxCodeResult:
+        """Evaluate the discrete point-cloud potential :math:`u(\\mathbf{x}_i)`.
+
+        Computes the sum over :math:`j \\neq i` of
+        :math:`K_\\zeta(\\|\\mathbf{x}_i - \\mathbf{x}_j\\|) w_j`.
+
+        Parameters
+        ----------
+        points:
+            Point coordinates of shape ``(n_pts, dim)`` (or ``(n_pts,)`` in 1D).
+        weights:
+            Source charge weights of shape ``(n_pts,)`` (real or complex).
+        """
+        t_all = time.perf_counter()
+        pts = np.asarray(points, dtype=np.float64)
+        if pts.ndim == 1 and self.config.dim == 1:
+            pts = pts[:, None]
+        if pts.ndim != 2 or pts.shape[1] != self.config.dim:
+            raise ValueError(
+                f"Expected points shape (n_pts, {self.config.dim}), got {pts.shape}"
+            )
+        w = np.asarray(weights)
+        if w.ndim != 1 or len(w) != len(pts):
+            raise ValueError(f"Expected weights shape ({len(pts)},), got {w.shape}")
+
+        # Shift domain to [0, domain_width]^d so MeshGen/TaylorM2L match any bbox
+        lo_raw = pts.min(axis=0)
+        hi_raw = pts.max(axis=0)
+        span = float(np.max(hi_raw - lo_raw))
+        width = max(span * 1.04, 1e-6)
+        center = 0.5 * (lo_raw + hi_raw)
+        origin = center - 0.5 * width
+        pts_shifted = np.ascontiguousarray(pts - origin[None, :], dtype=np.float64)
+
+        level = self._choose_level(len(pts))
+        t_part0 = time.perf_counter()
+        partition = build_box_partition(
+            pts_shifted,
+            level=level,
+            domain_lo=np.zeros(self.config.dim, dtype=np.float64),
+            domain_width=width,
+        )
+        part_ms = (time.perf_counter() - t_part0) * 1e3
+        w_sorted = np.ascontiguousarray(w[partition.order])
+
+        backend = self.config.effective_backend
+        param = self.config.kernel_param
+        sel = select_window_parameters(
+            self.config.dim,
+            self.config.tol,
+            kernel_type=self.config.kernel_type,
+            param_h=abs(param) * partition.h,
+            window_kind=self.config.window_kind,
+        )
+        q_far = sel.q_far if self.config.q_far is None else int(self.config.q_far)
+
+        if self.config.list1_mode == "auto":
+            mode_used = select_list1_mode(
+                self.config.dim,
+                partition.avg_leaf_density,
+                self.config.tol,
+                kernel_type=self.config.kernel_type,
+            )
+        else:
+            mode_used = cast(
+                Literal["proxy_windowed", "direct_p2p"], self.config.list1_mode
+            )
+
+        # Stage A: Far Field via TaylorM2L (non-empty only when level >= 2)
+        if level >= 2:
+            bridge = self._get_far_bridge(partition, q_far)
+            pot_far, far_ms = bridge.evaluate(partition, w_sorted)
+        else:
+            is_cplx = self.config.kernel_type == "helmholtz" or bool(
+                np.iscomplexobj(w)
+            )
+            pot_far = np.zeros(
+                len(pts), dtype=np.complex128 if is_cplx else np.float64
+            )
+            far_ms = 0.0
+
+        # Stage B: Near Field (List 1)
+        timing: dict[str, float] = {"partition_ms": part_ms, "far_field_ms": far_ms}
+        metrics: dict[str, Any] = {
+            "dim": self.config.dim,
+            "n_pts": len(pts),
+            "level": level,
+            "n_boxes": partition.n_boxes,
+            "avg_leaf_density": partition.avg_leaf_density,
+            "q_far": q_far,
+        }
+
+        if mode_used == "proxy_windowed":
+            plan: ProxyWindowedList1Plan = build_proxy_list1_plan(
+                partition,
+                tol=self.config.tol,
+                kernel_type=self.config.kernel_type,
+                param=param,
+                window_kind=self.config.window_kind,
+                r_cut_ratio=self.config.r_cut_ratio,
+                q_ord=self.config.q_ord,
+                sub_div=self.config.sub_div,
+            )
+            pot_l1, l1_stages = apply_proxy_list1(
+                partition,
+                plan,
+                w_sorted,
+                backend=backend,
+                queue=self.queue,
+                transform=self.config.transform,
+                exclude_self=self.config.exclude_self,
+            )
+            timing.update(l1_stages)
+            timing["list1_setup_ms"] = plan.setup_ms
+            metrics.update(
+                {
+                    "window_kind": plan.window.window_kind,
+                    "q_ord": plan.q_ord,
+                    "n_ball_modes": len(plan.modes),
+                    "r_cut": plan.r_cut,
+                    "r_cut_ratio": plan.r_cut / partition.h,
+                    "horner_err": plan.window.horner_err,
+                }
+            )
+        else:
+            pot_l1, direct_ms = apply_direct_list1(
+                partition,
+                w_sorted,
+                kernel_type=self.config.kernel_type,
+                param=param,
+                backend=backend,
+                queue=self.queue,
+                transform=self.config.transform,
+            )
+            timing["total_list1_ms"] = direct_ms
+
+        pot_sorted = pot_far + pot_l1
+        pot_out = np.ascontiguousarray(pot_sorted[partition.inv_order])
+        timing["total_ms"] = (time.perf_counter() - t_all) * 1e3
+
+        return UnifiedBoxCodeResult(
+            potential=pot_out,
+            list1_mode_used=mode_used,
+            backend_used=backend,
+            timing_ms=timing,
+            metrics=metrics,
+        )
+
+    def solve_layer(
+        self,
+        nodes: np.ndarray,
+        density: np.ndarray,
+        quad_weights: np.ndarray,
+    ) -> UnifiedBoxCodeResult:
+        """Evaluate a curve (2D) or surface (3D) single-layer potential.
+
+        Routes the globally smooth split :math:`K_{\\mathrm{smooth}}` through
+        :math:`B_d`-canonical proxy-volume orbits and restricts local pairwise
+        interactions strictly to :math:`r < r_{\\mathrm{cut}}`.
+
+        Parameters
+        ----------
+        nodes:
+            Boundary quadrature nodes of shape ``(n_nodes, dim)``.
+        density:
+            Layer density :math:`\\sigma(\\mathbf{y}_j)` of shape ``(n_nodes,)``.
+        quad_weights:
+            Quadrature weights :math:`\\Delta s_j` of shape ``(n_nodes,)``.
+        """
+        eff_weights = np.asarray(density) * np.asarray(quad_weights)
+        res = self.solve_points(nodes, eff_weights)
+        res.metrics["potential_type"] = "layer"
+        return res
+
+    def solve_volume(
+        self,
+        box_weights: np.ndarray,
+        *,
+        src_func: np.ndarray | None = None,
+        points: np.ndarray | None = None,
+        tree: Any = None,
+        quad_order: int | None = None,
+        near_field_table: Any = None,
+    ) -> UnifiedBoxCodeResult:
+        """Evaluate a volume potential through the unified box-code engine.
+
+        When *tree* and *quad_order* (and optional *near_field_table*) are
+        supplied, dispatches directly to
+        :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LFarFieldEngine`.
+        Otherwise evaluates volume quadrature nodes *points* and *box_weights*
+        through :meth:`solve_points`.
+        """
+        if tree is not None and quad_order is not None:
+            t0 = time.perf_counter()
+            backend = self.config.effective_backend
+            t_cfg = TaylorM2LConfig(
+                tol=self.config.tol,
+                m2l_mode=self.config.m2l_mode,
+                kernel_type=self.config.kernel_type,
+                kappa=self.config.kappa,
+                helmholtz_k=self.config.helmholtz_k,
+                backend=backend,
+                use_native_c=(backend == "loopty-c"),
+            )
+            engine = TaylorM2LFarFieldEngine(
+                self.queue,
+                tree,
+                quad_order=int(quad_order),
+                near_field_table=near_field_table,
+                config=t_cfg,
+                dtype=(
+                    np.complex128
+                    if self.config.kernel_type == "helmholtz"
+                    else np.float64
+                ),
+            )
+            w_arr = np.ascontiguousarray(box_weights)
+            f_arr = (
+                np.ones_like(w_arr)
+                if src_func is None
+                else np.ascontiguousarray(src_func)
+            )
+            w_arg: Any = (
+                w_arr if backend == "loopty-c" else cla.to_device(self.queue, w_arr)
+            )
+            f_arg: Any = (
+                f_arr if backend == "loopty-c" else cla.to_device(self.queue, f_arr)
+            )
+            pot = engine.solve(w_arg, f_arg)
+            pot_host = np.asarray(to_host(self.queue, pot))
+            ms = (time.perf_counter() - t0) * 1e3
+            return UnifiedBoxCodeResult(
+                potential=pot_host,
+                list1_mode_used="proxy_windowed",
+                backend_used=backend,
+                timing_ms={"total_ms": ms},
+                metrics={
+                    "potential_type": "volume_native",
+                    "quad_order": int(quad_order),
+                },
+            )
+
+        if points is None:
+            raise ValueError(
+                "solve_volume requires either (tree, quad_order) or "
+                "quadrature points"
+            )
+        res = self.solve_points(points, box_weights)
+        res.metrics["potential_type"] = "volume_quadrature"
+        return res
+
+
+def make_unified_boxcode_solver(
+    queue: cl.CommandQueue,
+    *,
+    dim: int = 3,
+    tol: float = 1e-6,
+    kernel_type: KernelKind = "laplace",
+    kappa: float = 0.0,
+    helmholtz_k: float = 0.0,
+    window_kind: WindowKind = "pswf0",
+    list1_mode: List1Mode = "auto",
+    backend: BackendChoice = "auto",
+    m2l_mode: M2LModeChoice = "auto",
+    precision: Literal["auto", "fp64", "fp32", "fp16_mixed"] = "auto",
+    transform: str = "auto",
+    r_cut_ratio: float | None = None,
+    q_ord: int | None = None,
+    q_far: int | None = None,
+    level: int | None = None,
+    target_leaf_density: int = 64,
+    sub_div: int = 2,
+    exclude_self: bool = True,
+) -> UnifiedBoxCodeSolver:
+    """Factory creating a configured :class:`UnifiedBoxCodeSolver`."""
+    cfg = UnifiedBoxCodeConfig(
+        dim=dim,
+        tol=tol,
+        kernel_type=kernel_type,
+        kappa=kappa,
+        helmholtz_k=helmholtz_k,
+        window_kind=window_kind,
+        list1_mode=list1_mode,
+        backend=backend,
+        m2l_mode=m2l_mode,
+        precision=precision,
+        transform=transform,
+        r_cut_ratio=r_cut_ratio,
+        q_ord=q_ord,
+        q_far=q_far,
+        level=level,
+        target_leaf_density=target_leaf_density,
+        sub_div=sub_div,
+        exclude_self=exclude_self,
+    )
+    return UnifiedBoxCodeSolver(queue, cfg)
+
+
+__all__ = [
+    "BackendChoice",
+    "M2LModeChoice",
+    "UnifiedBoxCodeConfig",
+    "UnifiedBoxCodeResult",
+    "UnifiedBoxCodeSolver",
+    "make_unified_boxcode_solver",
+]
