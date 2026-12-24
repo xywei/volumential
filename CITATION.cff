@@ -4,8 +4,7 @@ type: software
 title: "Volumential"
 abstract: "Volume potential computation powered by FMM."
 authors:
-  - family-names: "Wei"
-    given-names: "Xiaoyu"
+  - name: "The Volumential maintainers"
 license: MIT
 repository-code: "https://github.com/xywei/volumential"
 url: "https://xywei.github.io/volumential/"
