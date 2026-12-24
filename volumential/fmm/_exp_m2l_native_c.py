@@ -17,6 +17,7 @@ import math
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import numpy as np
 from loopty import (
@@ -3222,7 +3223,9 @@ def run_exp_rsr_l2l_native_c(
     )
 
 
-_GPU_CYCLIC_CL_CACHE: dict[tuple[Any, ...], Any] = {}
+_GPU_CYCLIC_CL_CACHE: WeakKeyDictionary[Any, dict[tuple[Any, ...], Any]] = (
+    WeakKeyDictionary()
+)
 
 
 def _get_gpu_cyclic_device_state(
@@ -3359,23 +3362,24 @@ def run_exp_rsr_cyclic_m2m_opencl(
     wg_ch, wg_deg, wg_unp = wg_dims
     state = _get_gpu_cyclic_device_state(queue, hplan_dev, dt)
 
-    key_m = ("m2m", id(queue.context), deg_cap, ch_cap, wg_ch, wg_deg, dt.str)
-    comp_m = _GPU_CYCLIC_CL_CACHE.get(key_m)
+    ctx_cache = _GPU_CYCLIC_CL_CACHE.setdefault(queue.context, {})
+    key_m = ("m2m", deg_cap, ch_cap, wg_ch, wg_deg, dt.str)
+    comp_m = ctx_cache.get(key_m)
     if comp_m is None:
         sched_m = exp_rsr_cyclic_m2m_gpu_schedule(deg_cap, ch_cap, wg_ch, wg_deg, dt)
         comp_m = sched_m.compiled(queue.context).checking_once(
             "child_ids", "sh_of_nch"
         )
-        _GPU_CYCLIC_CL_CACHE[key_m] = comp_m
+        ctx_cache[key_m] = comp_m
 
-    key_u = ("m2m_unpack", id(queue.context), wg_unp, dt.str)
-    comp_u = _GPU_CYCLIC_CL_CACHE.get(key_u)
+    key_u = ("m2m_unpack", wg_unp, dt.str)
+    comp_u = ctx_cache.get(key_u)
     if comp_u is None:
         sched_u = exp_rsr_cyclic_m2m_unpack_gpu_schedule(wg_unp, dt)
         comp_u = sched_u.compiled(queue.context).checking_once(
             "deg_of_sh", "ch_of_sh", "dst_parent"
         )
-        _GPU_CYCLIC_CL_CACHE[key_u] = comp_u
+        ctx_cache[key_u] = comp_u
 
     mp_2d = cla.empty(queue, (n_par, n_deg, n_ch), dtype=dt)
     evts = collect_events(
@@ -3463,17 +3467,18 @@ def run_exp_rsr_cyclic_l2l_opencl(
     wg_ch, wg_deg, wg_sc = wg_dims
     state = _get_gpu_cyclic_device_state(queue, hplan_dev, dt)
 
-    key_l = ("l2l", id(queue.context), deg_cap, ch_cap, wg_ch, wg_deg, dt.str)
-    comp_l = _GPU_CYCLIC_CL_CACHE.get(key_l)
+    ctx_cache = _GPU_CYCLIC_CL_CACHE.setdefault(queue.context, {})
+    key_l = ("l2l", deg_cap, ch_cap, wg_ch, wg_deg, dt.str)
+    comp_l = ctx_cache.get(key_l)
     if comp_l is None:
         sched_l = exp_rsr_cyclic_l2l_gpu_schedule(deg_cap, ch_cap, wg_ch, wg_deg, dt)
         comp_l = sched_l.compiled(queue.context).checking_once(
             "src_parent", "sh_of_nch"
         )
-        _GPU_CYCLIC_CL_CACHE[key_l] = comp_l
+        ctx_cache[key_l] = comp_l
 
-    key_s = ("l2l_scatter", id(queue.context), wg_sc, dt.str)
-    comp_s = _GPU_CYCLIC_CL_CACHE.get(key_s)
+    key_s = ("l2l_scatter", wg_sc, dt.str)
+    comp_s = ctx_cache.get(key_s)
     if comp_s is None:
         sched_s = exp_rsr_cyclic_l2l_scatter_gpu_schedule(wg_sc, dt)
         comp_s = sched_s.compiled(queue.context).checking_once(
@@ -3483,7 +3488,7 @@ def run_exp_rsr_cyclic_l2l_opencl(
             "child_oct",
             "child_dst",
         )
-        _GPU_CYCLIC_CL_CACHE[key_s] = comp_s
+        ctx_cache[key_s] = comp_s
 
     lc_oct_2d = cla.empty(queue, (n_par, 8, n_deg, n_ch), dtype=dt)
     evts = collect_events(

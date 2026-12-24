@@ -20,6 +20,7 @@ Verifies:
 
 from __future__ import annotations
 
+import gc
 import math
 from typing import Any
 
@@ -36,6 +37,40 @@ pytestmark = pytest.mark.skipif(
     not native_c_available(),
     reason="No working C99 compiler available for backend='loopty-c'",
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_heavy_exp_m2l_caches_after_module() -> Any:
+    """Release heavy compiled Native-C / GPU caches at module teardown so xdist
+    CI workers stay well below memory-guard thresholds on subsequent test files.
+    """
+    yield
+    for attr in (
+        "_exp_rsr_cyclic_m2m_knl",
+        "_exp_rsr_cyclic_l2l_knl",
+        "_exp_rsr_m2m_fused_knl",
+        "_exp_rsr_l2l_fused_knl",
+        "exp_rsr_cyclic_m2m_gpu_schedule",
+        "exp_rsr_cyclic_l2l_gpu_schedule",
+        "exp_rsr_cyclic_m2m_unpack_gpu_schedule",
+        "exp_rsr_cyclic_l2l_scatter_gpu_schedule",
+    ):
+        fn = getattr(enc, attr, None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+    enc._GPU_CYCLIC_CL_CACHE.clear()
+    gc.collect()
+
+
+@pytest.fixture(scope="module")
+def _shared_fp64_cl_ctx() -> Any:
+    """Share a single FP64 OpenCL context across OpenCL tests in this module."""
+    try:
+        from _opencl_test_utils import create_fp64_context_or_skip
+    except ImportError:
+        from test._opencl_test_utils import create_fp64_context_or_skip
+
+    return create_fp64_context_or_skip()
 
 
 def _rel_l2(actual: np.ndarray, ref: np.ndarray) -> float:
@@ -161,6 +196,8 @@ def test_exp_m2l_avx512_schedules_zero_refuted(dtype: Any) -> None:
             enc._build_exp_e2l_radial_tiled_sched(dt, False, 8, cap)
         )
         _assert_zero_refuted(enc._build_exp_e2l_radial_tiled_sched(dt, True, 8, cap))
+    del scheds
+    gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +561,7 @@ def test_azimuthal_m2e_and_e2l_tiled_and_ring_parity(
     ],
 )
 def test_exp_m2l_avx512_end_to_end_opencl_parity(
+    _shared_fp64_cl_ctx: Any,
     adaptive: bool,
     kernel_kind: str,
     precision: str,
@@ -542,13 +580,7 @@ def test_exp_m2l_avx512_end_to_end_opencl_parity(
     from volumential.mesh.meshgen import MeshGen3D
     from volumential.mesh.tree import build_particle_tree_from_box_tree
 
-    try:
-        from _opencl_test_utils import create_fp64_context_or_skip
-    except ImportError:
-        from test._opencl_test_utils import create_fp64_context_or_skip
-
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = cl.CommandQueue(_shared_fp64_cl_ctx)
     actx = PyOpenCLArrayContext(queue)
 
     q_order = 4
@@ -625,6 +657,8 @@ def test_exp_m2l_avx512_end_to_end_opencl_parity(
         f"adaptive={adaptive}, kernel={kernel_kind}, precision={precision}: "
         f"rel_l2={rel:.3e} >= {parity_bound:.1e}"
     )
+    del s_ocl, s_nc, plan, tree, mesh, out_ocl, out_nc
+    gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -830,7 +864,9 @@ def test_exp_rsr_gpu_shared_mem_schedules_zero_refuted_and_perf_budget(
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("order", [10, 14, 18])
-def test_exp_rsr_cyclic_opencl_shared_mem_parity(dtype: Any, order: int) -> None:
+def test_exp_rsr_cyclic_opencl_shared_mem_parity(
+    _shared_fp64_cl_ctx: Any, dtype: Any, order: int
+) -> None:
     """Workgroup shared-memory OpenCL cyclic M2M & L2L match dense_wh & adjoint."""
     import pyopencl as cl
     import pyopencl.array as cla
@@ -838,13 +874,7 @@ def test_exp_rsr_cyclic_opencl_shared_mem_parity(dtype: Any, order: int) -> None
     from volumential._runtime.device import to_host
     from volumential._runtime.native_c_backend import HostScratchPool
 
-    try:
-        from _opencl_test_utils import create_fp64_context_or_skip
-    except ImportError:
-        from test._opencl_test_utils import create_fp64_context_or_skip
-
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = cl.CommandQueue(_shared_fp64_cl_ctx)
     dt = np.dtype(dtype)
     parity_tol = 1e-14 if dt == np.float64 else 1e-6
     rng = np.random.default_rng(900 + order)
@@ -955,6 +985,7 @@ def test_exp_rsr_cyclic_opencl_shared_mem_parity(dtype: Any, order: int) -> None
     ],
 )
 def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
+    _shared_fp64_cl_ctx: Any,
     adaptive: bool,
     kernel_kind: str,
     precision: str,
@@ -974,16 +1005,10 @@ def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
     from volumential.mesh.meshgen import MeshGen3D
     from volumential.mesh.tree import build_particle_tree_from_box_tree
 
-    try:
-        from _opencl_test_utils import create_fp64_context_or_skip
-    except ImportError:
-        from test._opencl_test_utils import create_fp64_context_or_skip
-
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = cl.CommandQueue(_shared_fp64_cl_ctx)
     actx = PyOpenCLArrayContext(queue)
 
-    q_order = 4
+    q_order = 3
     # MeshGen3D(..., nlevels=4) creates levels 0..3 so uniform M2M
     # (range(nlevels-2, 1, -1)) and L2L (range(2, nlevels-1)) execute;
     # adaptive=True starts at nlevels=3 and refines 25% of cells to level 3.
@@ -1079,6 +1104,8 @@ def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
         f"RSR vs dense_wh adaptive={adaptive}, kernel={kernel_kind}, "
         f"p={order}, prec={precision}: rel_l2={rel:.3e} >= {parity_bound:.1e}"
     )
+    del s_wh, s_rsr, plan, tree, mesh, out_wh, out_rsr
+    gc.collect()
 
 
 def test_exp_e2l_radial_zero_input_extreme_extent_no_nan() -> None:
