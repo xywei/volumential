@@ -509,7 +509,7 @@ class ParabolicConeTree:
             s0 = int(self.list1_tgt_ptr[t])
             s1 = int(self.list1_tgt_ptr[t + 1])
             srcs = self.list1_src_box[s0:s1]
-            counts[t, srcs] += 1
+            np.add.at(counts[t], srcs, 1)
             list1_total += len(srcs)
 
         # 2. Far-field pairs at each level (isotropic & directional)
@@ -692,11 +692,15 @@ def build_parabolic_cone_tree(
         raise ValueError(
             f"cone_refinement_shift must be >= 0, got {cone_refinement_shift}"
         )
+    if chunk_parent_pairs <= 0:
+        raise ValueError(
+            f"chunk_parent_pairs must be > 0, got {chunk_parent_pairs}"
+        )
 
     if domain_min is None:
         dom_min = np.full(dim, -0.5 * domain_size, dtype=np.float64)
     else:
-        dom_min = np.asarray(domain_min, dtype=np.float64)
+        dom_min = np.array(domain_min, dtype=np.float64, copy=True)
         if dom_min.shape != (dim,):
             raise ValueError(
                 f"domain_min must have shape ({dim},), got {dom_min.shape}"

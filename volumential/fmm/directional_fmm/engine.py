@@ -576,10 +576,24 @@ class ParabolicDirectionalFMMEngine:
             s_cat = np.concatenate(s_slices, axis=0)
             q_cat = np.concatenate(q_slices, axis=0)
             t_pts = t_sorted[tp0:tp1]
-            diff = t_pts[:, None, :] - s_cat[None, :, :]
-            dist = np.linalg.norm(diff, axis=-1)
-            g_mat = eval_direct_kernel(dim, ktype, k_val, dist, zero_self=True)
-            u_sorted[tp0:tp1] = g_mat @ q_cat
+            n_t = t_pts.shape[0]
+            n_s = s_cat.shape[0]
+            # Block target and source slices so clustered leaves never OOM.
+            blk_t = 256
+            blk_s = 2048
+            for t0 in range(0, n_t, blk_t):
+                t1 = min(t0 + blk_t, n_t)
+                t_blk = t_pts[t0:t1]
+                acc = np.zeros(t1 - t0, dtype=dtype)
+                for s0 in range(0, n_s, blk_s):
+                    s1 = min(s0 + blk_s, n_s)
+                    diff = t_blk[:, None, :] - s_cat[None, s0:s1, :]
+                    dist = np.linalg.norm(diff, axis=-1)
+                    g_mat = eval_direct_kernel(
+                        dim, ktype, k_val, dist, zero_self=True
+                    )
+                    acc += g_mat @ q_cat[s0:s1]
+                u_sorted[tp0 + t0 : tp0 + t1] = acc
 
         out = np.empty_like(u_sorted)
         out[t_ord] = u_sorted
@@ -607,7 +621,7 @@ class ParabolicDirectionalFMMEngine:
         src = np.asarray(sources, dtype=np.float64)
         tgt = src if targets is None else np.asarray(targets, dtype=np.float64)
         dtype = self.operators.dtype
-        q = np.asarray(charges, dtype=dtype)
+        is_c = np.issubdtype(dtype, np.complexfloating)
         if src.ndim != 2 or src.shape[1] != self.tree.dim:
             raise ValueError(
                 f"sources must have shape (n_src, {self.tree.dim}), got {src.shape}"
@@ -617,8 +631,43 @@ class ParabolicDirectionalFMMEngine:
                 f"targets must have shape (n_tgt, {self.tree.dim}), got {tgt.shape}"
             )
 
+        # Preserve complex charges when operators are real (e.g., Yukawa):
+        # evaluate real and imaginary charge components linearly.
+        if not is_c and np.iscomplexobj(charges):
+            q_arr = np.asarray(charges, dtype=np.complex128)
+            q_re = np.ascontiguousarray(np.real(q_arr), dtype=np.float64)
+            q_im = np.ascontiguousarray(np.imag(q_arr), dtype=np.float64)
+            if return_timings:
+                res_re = self.evaluate(
+                    src,
+                    q_re,
+                    targets=targets,
+                    include_list1=include_list1,
+                    return_timings=True,
+                )
+                res_im = self.evaluate(
+                    src,
+                    q_im,
+                    targets=targets,
+                    include_list1=include_list1,
+                    return_timings=True,
+                )
+                assert isinstance(res_re, tuple) and isinstance(res_im, tuple)
+                pot_re, tim_re = res_re
+                pot_im, tim_im = res_im
+                merged = {k: tim_re[k] + tim_im[k] for k in tim_re}
+                return pot_re + 1j * pot_im, merged
+            pot_re = self.evaluate(
+                src, q_re, targets=targets, include_list1=include_list1
+            )
+            pot_im = self.evaluate(
+                src, q_im, targets=targets, include_list1=include_list1
+            )
+            assert isinstance(pot_re, np.ndarray) and isinstance(pot_im, np.ndarray)
+            return pot_re + 1j * pot_im
+
+        q = np.asarray(charges, dtype=dtype)
         use_c = self.backend == "loopty-c"
-        is_c = np.issubdtype(dtype, np.complexfloating)
         n_levels = self.tree.n_levels
         min_active = self.operators.min_active_level
 
@@ -627,6 +676,32 @@ class ParabolicDirectionalFMMEngine:
         tgt_leaf = (
             src_leaf if targets is None else self.tree.assign_points_to_leaves(tgt)
         )
+
+        # Bypass directional/isotropic expansions when every M2L list is empty
+        # (direct-only trees), avoiding unnecessary phase scaling on zero locals.
+        has_m2l = any(lst.n_pairs > 0 for lst in self.tree.level_lists)
+        if not has_m2l:
+            t0 = time.perf_counter()
+            pot = (
+                self._eval_list1(src, q, src_leaf, tgt, tgt_leaf)
+                if include_list1
+                else np.zeros(tgt.shape[0], dtype=dtype)
+            )
+            t_list1 = time.perf_counter() - t0
+            t_total = time.perf_counter() - t_start
+            if return_timings:
+                timings = {
+                    "p2m_s": 0.0,
+                    "m2m_s": 0.0,
+                    "m2l_s": 0.0,
+                    "l2l_s": 0.0,
+                    "l2p_s": 0.0,
+                    "list1_s": t_list1,
+                    "far_field_s": 0.0,
+                    "total_s": t_total,
+                }
+                return pot, timings
+            return pot
 
         # 1. P2M at leaf level
         t0 = time.perf_counter()

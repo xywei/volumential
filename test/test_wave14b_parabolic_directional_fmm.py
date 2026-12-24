@@ -477,3 +477,89 @@ def test_yukawa_large_kappa_boundary_layer(
     assert np.all(np.isfinite(u_fmm))
     rel_l2 = float(np.linalg.norm(u_fmm - u_ref) / np.linalg.norm(u_ref))
     assert rel_l2 < 1e-5, f"{dim}D Yukawa kappa*H={kappa_h_leaf} rel_L2={rel_l2:.2e}"
+
+
+def test_review_edge_cases() -> None:
+    """Regression tests for CodeRabbit review edge cases."""
+    from dataclasses import replace
+
+    # 1. verify_partition_of_unity detects duplicate List-1 entries
+    t0 = build_parabolic_cone_tree(2, 0, domain_size=1.0, wavenumber=1.0)
+    t_dup = replace(
+        t0,
+        list1_tgt_ptr=np.array([0, 2], dtype=np.int32),
+        list1_src_box=np.array([0, 0], dtype=np.int32),
+    )
+    ok_dup, stats_dup = t_dup.verify_partition_of_unity()
+    assert not ok_dup
+    assert stats_dup["max_coverage"] == 2
+
+    # 2. domain_min caller array stays writable and independent of tree storage
+    caller_min = np.array([-0.5, -0.5], dtype=np.float64)
+    t_min = build_parabolic_cone_tree(
+        2, 1, domain_size=1.0, domain_min=caller_min, wavenumber=1.0
+    )
+    caller_min[0] = 99.0
+    assert float(t_min.domain_min[0]) == -0.5
+
+    # 3. Nonpositive chunk_parent_pairs raises ValueError
+    for bad_chunk in (0, -1):
+        with pytest.raises(ValueError, match="chunk_parent_pairs"):
+            build_parabolic_cone_tree(
+                2, 1, domain_size=1.0, wavenumber=1.0, chunk_parent_pairs=bad_chunk
+            )
+
+    # 4. Direct-only tree (n_levels=0) with huge Yukawa kappa avoids overflow NaN
+    cfg_huge = ParabolicDirectionalFMMConfig(
+        dim=2,
+        kernel_type="yukawa",
+        wavenumber=2000.0,
+        n_levels=0,
+        domain_size=1.0,
+        order=4,
+        backend="numpy",
+    )
+    eng_huge = ParabolicDirectionalFMMEngine(cfg_huge)
+    u_self = eng_huge.evaluate(
+        np.array([[0.49, 0.49]]), np.array([1.0]), include_list1=True
+    )
+    assert np.all(np.isfinite(u_self))
+    assert float(u_self[0]) == 0.0
+
+    # 5. Complex charges preserved for real Yukawa operators
+    cfg_yuk_c = ParabolicDirectionalFMMConfig(
+        dim=2,
+        kernel_type="yukawa",
+        wavenumber=1.0,
+        n_levels=0,
+        domain_size=1.0,
+        order=4,
+        backend="numpy",
+    )
+    eng_yuk_c = ParabolicDirectionalFMMEngine(cfg_yuk_c)
+    s_pt = np.array([[0.0, 0.0]])
+    t_pt = np.array([[0.1, 0.0]])
+    q_c = np.array([0.5 + 1.25j])
+    u_c = eng_yuk_c.evaluate(s_pt, q_c, targets=t_pt)
+    u_c_ref = direct_reference_potential(
+        s_pt, q_c, targets=t_pt, kernel_type="yukawa", wavenumber=1.0
+    )
+    assert np.iscomplexobj(u_c)
+    assert np.linalg.norm(u_c - u_c_ref) / np.linalg.norm(u_c_ref) < 1e-14
+
+    # 6. Large-kappa compare_envelope_vs_chebyshev stays finite (combined exponent)
+    res_big_k = compare_envelope_vs_chebyshev(
+        dim=3, order=5, kernel_type="yukawa", wavenumber=32.0, c_par=1.5
+    )
+    assert math.isfinite(float(res_big_k["err_shifted_pde"]))
+    assert float(res_big_k["err_shifted_pde"]) < 1e-4
+
+    # 7. Blocked List-1 handles >256 targets cleanly and matches direct reference
+    rng = np.random.default_rng(999)
+    pts_blk = rng.uniform(-0.4, 0.4, size=(400, 2))
+    q_blk = rng.normal(size=400)
+    u_blk = eng_yuk_c.evaluate(pts_blk, q_blk)
+    u_blk_ref = direct_reference_potential(
+        pts_blk, q_blk, kernel_type="yukawa", wavenumber=1.0
+    )
+    assert np.linalg.norm(u_blk - u_blk_ref) / np.linalg.norm(u_blk_ref) < 1e-14

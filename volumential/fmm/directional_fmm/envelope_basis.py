@@ -42,7 +42,7 @@ from typing import Literal
 
 import numpy as np
 from numpy.polynomial import chebyshev as cheb, legendre as leg
-from scipy.special import hankel1, k0
+from scipy.special import hankel1e, k0e
 
 
 @lru_cache(maxsize=64)
@@ -616,23 +616,29 @@ def compare_envelope_vs_chebyshev(
     src[-1] = -r_dist + 0.17 * box_size
 
     diff = pts - src[None, :]
-    dist = np.linalg.norm(diff, axis=1)
+    r_sq = np.sum(diff * diff, axis=1)
+    dist = np.sqrt(r_sq)
+    proj = diff[:, -1]
+    r_perp_sq = np.maximum(r_sq - proj * proj, 0.0)
+    excess = np.where(
+        proj > 0.0,
+        r_perp_sq / np.maximum(dist + proj, 1e-300),
+        dist - proj,
+    )
     if kernel_type == "helmholtz":
         a_param: complex | float = 1j * wavenumber
-        g_vals = (
-            0.25j * hankel1(0, wavenumber * dist)
+        v_true = (
+            0.25j * hankel1e(0, wavenumber * dist) * np.exp(1j * wavenumber * excess)
             if dim == 2
-            else np.exp(1j * wavenumber * dist) / (4.0 * np.pi * dist)
+            else np.exp(1j * wavenumber * excess) / (4.0 * np.pi * dist)
         )
     else:
         a_param = -float(wavenumber)
-        g_vals = (
-            k0(wavenumber * dist) / (2.0 * np.pi)
+        v_true = (
+            (k0e(wavenumber * dist) / (2.0 * np.pi)) * np.exp(-wavenumber * excess)
             if dim == 2
-            else np.exp(-wavenumber * dist) / (4.0 * np.pi * dist)
+            else np.exp(-wavenumber * excess) / (4.0 * np.pi * dist)
         )
-
-    v_true = g_vals * np.exp(-a_param * (pts[:, -1] - src[-1]))
     v_norm = float(np.linalg.norm(v_true))
 
     # 1. Shifted-PDE orthonormal Legendre basis
