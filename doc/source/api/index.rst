@@ -176,6 +176,30 @@ Module map
       :class:`~volumential.fmm.pde_conforming.engine.BasePDEConformingEngine`,
       :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
       and :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`.
+  * :mod:`volumential.fmm.wideband_fmm` — Wave-14c symbolic PDE-conforming
+    wideband FMM with L1-resident 15-radius Clenshaw :math:`T_L` synthesis,
+    characteristic-variety polarization compression on :math:`S^2`, compact
+    ``pswf0`` octant-fused spherical M2M/L2L, and closed-form
+    :math:`j_n(k H / 2)` sub-wavelength crossover bridge:
+
+    * :mod:`volumential.fmm.wideband_fmm.signature_grid` — octant-symmetric
+      :math:`S^2` / :math:`S^1` quadrature grids, 15/7-radius List-2 cousin
+      classification, and L1-resident Hankel coefficient tables.
+    * :mod:`volumential.fmm.wideband_fmm.clenshaw_m2l` — zero-table
+      L1-resident box-tiled Clenshaw :math:`T_L` M2L and classical dense
+      :math:`T_L` roofline baseline.
+    * :mod:`volumential.fmm.wideband_fmm.pswf_interp` — compact ``pswf0``
+      local polar interpolation, exact midpoint :math:`\phi`-FFT resampling,
+      ``8x`` octant phase butterfly, and :math:`O(L^3)` dense SHT baseline.
+    * :mod:`volumential.fmm.wideband_fmm.symbolic_lift` — ``sympy``
+      characteristic-variety polarization compiler for Helmholtz+grad,
+      3D Maxwell :math:`(\mathbf{E}, \mathbf{H})`, 3D Navier elastodynamics
+      :math:`(\mathbf{u}, \boldsymbol{\sigma})`, and mixed derivatives.
+    * :mod:`volumential.fmm.wideband_fmm.engine` —
+      :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMConfig`,
+      :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMEngine`,
+      :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMResult`, and
+      :func:`~volumential.fmm.wideband_fmm.engine.build_t2s_s2t_bridge`.
 
 * :mod:`volumential.mesh.interpolation` — parallel Loopty interpolation
   between box-mesh quadrature nodes, arbitrary target points, and
