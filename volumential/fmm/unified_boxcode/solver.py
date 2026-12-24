@@ -950,6 +950,7 @@ class UnifiedBoxCodeSolver:
                 queue=self.queue,
                 transform=self.config.transform,
                 exclude_self=self.config.exclude_self,
+                tol=self.config.tol,
             )
             timing["total_list1_ms"] = direct_ms
 

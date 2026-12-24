@@ -7,7 +7,7 @@ Covers:
    and Helmholtz (exact compact support, purely real Helmholtz ``K_short``,
    and Horner polynomial envelope accuracy).
 2. Adversarial ``1e-5 * h`` face-touching and near-coincident self-box accuracy.
-3. Formal Loopty verification: ``IslOracle()`` (0 REFUTED across all 35
+3. Formal Loopty verification: ``IslOracle()`` (0 REFUTED across all 41
    ``@kernel`` definitions), ``lanky.check.check_path`` (0 REFUTED), and GPU
    ``assert_perf_budget`` (0 strided R/W, 0 barriers, 0 ``WARP_TAIL_WASTE``).
 4. End-to-end 1D/2D/3D point clouds, 2D star-curve and 3D sphere-surface single-layer
@@ -169,19 +169,33 @@ def test_bd_orbits_ball_modes_and_auto_crossover() -> None:
                 canons.add(c)
     assert canons == {(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)}
 
-    # Honest SOTA-SIMD auto crossover:
-    # - 3D Laplace routes to direct_p2p across normal densities (s <= 256)
-    #   and switches to proxy_windowed only on very dense leaves (s >= 512).
-    # - 3D Yukawa/Helmholtz route to proxy_windowed from s >= 32..64.
+    # Honest SOTA-SIMD auto crossover (recalibrated with 3D Chebyshev direct P2P):
+    # - 3D Laplace/Yukawa/Helmholtz route to zero-gather SIMD direct_p2p across
+    #   normal densities (s <= 256) and switch to proxy_windowed on very dense
+    #   leaves (s >= 384..512 at tol=1e-3, s >= 1024 at tol=1e-6).
     # - 2D Helmholtz routes to proxy_windowed from s >= 48..96.
     assert select_list1_mode(3, 64.0, 1e-6, kernel_type="laplace") == "direct_p2p"
     assert select_list1_mode(3, 256.0, 1e-6, kernel_type="laplace") == "direct_p2p"
     assert (
         select_list1_mode(3, 512.0, 1e-3, kernel_type="laplace") == "proxy_windowed"
     )
-    assert select_list1_mode(3, 64.0, 1e-6, kernel_type="yukawa") == "proxy_windowed"
+    assert select_list1_mode(3, 256.0, 1e-6, kernel_type="yukawa") == "direct_p2p"
     assert (
-        select_list1_mode(3, 64.0, 1e-6, kernel_type="helmholtz") == "proxy_windowed"
+        select_list1_mode(3, 512.0, 1e-3, kernel_type="yukawa") == "proxy_windowed"
+    )
+    assert (
+        select_list1_mode(3, 1024.0, 1e-6, kernel_type="yukawa") == "proxy_windowed"
+    )
+    assert (
+        select_list1_mode(3, 256.0, 1e-6, kernel_type="helmholtz") == "direct_p2p"
+    )
+    assert (
+        select_list1_mode(3, 512.0, 1e-3, kernel_type="helmholtz")
+        == "proxy_windowed"
+    )
+    assert (
+        select_list1_mode(3, 1024.0, 1e-6, kernel_type="helmholtz")
+        == "proxy_windowed"
     )
     assert (
         select_list1_mode(2, 64.0, 1e-3, kernel_type="helmholtz") == "proxy_windowed"
@@ -212,7 +226,7 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
         for name in unified_kernels.__all__
         if name.endswith("_kernel")
     ]
-    assert len(all_kernels) == 35
+    assert len(all_kernels) == 41
 
     oracle = IslOracle()
     for knl in all_kernels:
@@ -255,6 +269,24 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
         ("dir2d", unified_kernels.unified_direct_p2p_schedule(2, 0, "gpu", 32)),
         ("dir2d_poly", unified_kernels.unified_direct_p2p_schedule(2, 2, "gpu", 32)),
         ("dir3d", unified_kernels.unified_direct_p2p_schedule(3, 0, "gpu", 32)),
+        (
+            "dir3d_yuk_poly",
+            unified_kernels.unified_direct_p2p_schedule(
+                3, 1, "gpu", 32, deg_p1=9, n_sq=1, use_poly=True
+            ),
+        ),
+        (
+            "dir3d_helm_poly",
+            unified_kernels.unified_direct_p2p_schedule(
+                3, 2, "gpu", 32, deg_p1=7, use_range_reduce=0, use_poly=True
+            ),
+        ),
+        (
+            "dir3d_helm_rr",
+            unified_kernels.unified_direct_p2p_schedule(
+                3, 2, "gpu", 32, deg_p1=9, use_range_reduce=1, use_poly=True
+            ),
+        ),
     ]
     for name, sched in gpu_schedules:
         sp = specialize_schedule(sched, ("T_val", np.float64))
@@ -735,3 +767,174 @@ def test_review_edge_cases_and_invariants() -> None:
         poly_deg=sel_hf.poly_deg,
     )
     assert np.isfinite(spec_hf.k_smooth_zero)
+
+
+@pytest.mark.parametrize(
+    ("kernel_type", "param"),
+    [
+        ("yukawa", 2.0),
+        ("yukawa", 18.0),
+        ("helmholtz", 4.0),
+        ("helmholtz", 24.0),
+    ],
+)
+def test_3d_cheb_direct_p2p_accuracy_regimes_and_zero_transcendental(
+    kernel_type: KernelKind,
+    param: float,
+) -> None:
+    """Verify 3D Chebyshev/Estrin direct P2P accuracy, regimes, and C99 audit."""
+    if not native_c_available():
+        pytest.skip("Native C compiler not available")
+    rng = np.random.default_rng(1303 + int(param))
+    pts = rng.uniform(0.05, 0.95, size=(128, 3))
+    part = build_box_partition(pts, level=1, domain_lo=np.zeros(3), domain_width=1.0)
+    w1 = rng.standard_normal(len(pts))
+    w4 = rng.standard_normal((len(pts), 4))
+    u_ref1 = _direct_exact(
+        part.pts_sorted, w1, dim=3, kernel_type=kernel_type, param=param
+    )
+    u_ref4 = _direct_exact(
+        part.pts_sorted, w4, dim=3, kernel_type=kernel_type, param=param
+    )
+
+    for tol in (1e-3, 1e-6, 1e-9, None):
+        u_c, _ = apply_direct_list1(
+            part,
+            w1,
+            kernel_type=kernel_type,
+            param=param,
+            backend="loopty-c",
+            tol=tol,
+        )
+        assert np.all(np.isfinite(u_c))
+        bound = 1e-12 if tol is None else 0.5 * tol
+        assert _rel_l2(u_c, u_ref1) < bound
+
+    # Multi-RHS FP64 and single-RHS FP32
+    u_mrhs, _ = apply_direct_list1(
+        part, w4, kernel_type=kernel_type, param=param, backend="loopty-c"
+    )
+    assert _rel_l2(u_mrhs, u_ref4) < 1e-12
+
+    u_f32, _ = apply_direct_list1(
+        part,
+        w1,
+        kernel_type=kernel_type,
+        param=param,
+        backend="loopty-c",
+        precision="fp32",
+        tol=1e-3,
+    )
+    assert np.all(np.isfinite(u_f32))
+    assert _rel_l2(u_f32, u_ref1) < 5e-4
+
+    # Emitted C99 source must contain ZERO exp()/cos()/sin() calls
+    if kernel_type == "yukawa":
+        knl_c = unified_kernels.compile_direct_p2p_3d_yukawa_poly_c(
+            9, 0 if param < 10.0 else 2, 32, "float64"
+        )
+    else:
+        knl_c = unified_kernels.compile_direct_p2p_3d_helmholtz_poly_c(
+            9, 0 if param < 10.0 else 1, 32, "float64"
+        )
+    for bad_call in ("exp(", "expf(", "cos(", "cosf(", "sin(", "sinf("):
+        assert bad_call not in knl_c.c_source
+
+    # Tiny domain (1e-9) padded-slot safety (no NaN/Inf)
+    tiny_pts = np.array(
+        [[1e-10, 1e-10, 1e-10], [5e-10, 4e-10, 3e-10]], dtype=np.float64
+    )
+    tiny_w = np.array([1.0, -0.5], dtype=np.float64)
+    tiny_part = build_box_partition(
+        tiny_pts, level=0, domain_lo=np.zeros(3), domain_width=1e-9
+    )
+    u_tiny_ref = _direct_exact(
+        tiny_part.pts_sorted, tiny_w, dim=3, kernel_type=kernel_type, param=param
+    )
+    u_tiny, _ = apply_direct_list1(
+        tiny_part,
+        tiny_w,
+        kernel_type=kernel_type,
+        param=param,
+        backend="loopty-c",
+    )
+    assert np.all(np.isfinite(u_tiny))
+    assert _rel_l2(u_tiny, u_tiny_ref) < 1e-12
+
+    # OpenCL vs loopty-c parity with identical Chebyshev/Estrin polynomial
+    try:
+        _, queue = _cl_ctx_queue()
+    except pytest.skip.Exception:
+        return
+    u_c6, _ = apply_direct_list1(
+        part,
+        w1,
+        kernel_type=kernel_type,
+        param=param,
+        backend="loopty-c",
+        tol=1e-6,
+    )
+    u_ocl6, _ = apply_direct_list1(
+        part,
+        w1,
+        kernel_type=kernel_type,
+        param=param,
+        backend="opencl",
+        queue=queue,
+        tol=1e-6,
+    )
+    assert _rel_l2(u_c6, u_ocl6) < 1e-12
+
+
+def test_3d_cheb_direct_p2p_edge_guards() -> None:
+    """Verify negative-param, 77-bit Cody--Waite high-k, and fit-error fallbacks."""
+    if not native_c_available():
+        pytest.skip("Native C compiler not available")
+
+    # 1. Negative param must stay on generic path and preserve sign
+    pair_pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    pair_w = np.array([1.0, 1.0], dtype=np.float64)
+    pair_part = build_box_partition(
+        pair_pts, level=0, domain_lo=np.full(3, -0.1), domain_width=1.2
+    )
+    for ktype in ("yukawa", "helmholtz"):
+        u_neg, _ = apply_direct_list1(
+            pair_part,
+            pair_w,
+            kernel_type=ktype,
+            param=-1.0,
+            backend="loopty-c",
+        )
+        u_ref_neg = _direct_exact(
+            pair_part.pts_sorted, pair_w, dim=3, kernel_type=ktype, param=-1.0
+        )
+        assert _rel_l2(u_neg, u_ref_neg) < 1e-13
+
+    # 2. High-phase Helmholtz (k = 40000) preserves < 1e-13 accuracy via 77-bit split
+    hi_part = build_box_partition(
+        pair_pts, level=1, domain_lo=np.zeros(3), domain_width=1.2
+    )
+    u_hi, _ = apply_direct_list1(
+        hi_part,
+        pair_w,
+        kernel_type="helmholtz",
+        param=40000.0,
+        backend="loopty-c",
+    )
+    u_hi_ref = _direct_exact(
+        hi_part.pts_sorted, pair_w, dim=3, kernel_type="helmholtz", param=40000.0
+    )
+    assert _rel_l2(u_hi, u_hi_ref) < 1e-12
+
+    # 3. Extreme Yukawa screening (u_max ~ 499, tol=None) falls back cleanly
+    u_ext, _ = apply_direct_list1(
+        hi_part,
+        pair_w,
+        kernel_type="yukawa",
+        param=240.0,
+        backend="loopty-c",
+    )
+    u_ext_ref = _direct_exact(
+        hi_part.pts_sorted, pair_w, dim=3, kernel_type="yukawa", param=240.0
+    )
+    assert _rel_l2(u_ext, u_ext_ref) < 1e-13
