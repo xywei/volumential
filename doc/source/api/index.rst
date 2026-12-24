@@ -141,6 +141,26 @@ Module map
       :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LFarFieldEngine`,
       :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LPDEConformingEngine`,
       and :func:`~volumential.fmm.taylor_m2l.engine.make_taylor_m2l_solver`.
+  * :mod:`volumential.fmm.unified_boxcode` — Wave-13 unified 1D/2D/3D
+    box-code engine for point clouds, layer potentials, and volume potentials
+    via compact-support / Gaussian windowed-RKE proxy-volume List 1 and
+    ``TaylorM2L``:
+
+    * :mod:`volumential.fmm.unified_boxcode.windows` — compact radial
+      mollifier (``pswf0``, Kaiser--Bessel) and Gaussian windowed-RKE kernel
+      splitting, Horner short-range envelopes, and calibrated parameter
+      selection.
+    * :mod:`volumential.fmm.unified_boxcode.kernels` — ``Real``-polymorphic
+      Loopty kernels and checked OpenCL and Native-C schedules.
+    * :mod:`volumential.fmm.unified_boxcode.proxy_list1` — :math:`B_d`
+      canonical parity-blocked and Orbit-SVD smooth List 1, sub-bucketed
+      short-range micro-core P2P, direct :math:`3^d`-box P2P, and calibrated
+      ``auto`` crossover selection.
+    * :mod:`volumential.fmm.unified_boxcode.solver` —
+      :class:`~volumential.fmm.unified_boxcode.solver.UnifiedBoxCodeConfig`,
+      :class:`~volumential.fmm.unified_boxcode.solver.UnifiedBoxCodeResult`,
+      :class:`~volumential.fmm.unified_boxcode.solver.UnifiedBoxCodeSolver`,
+      and :func:`~volumential.fmm.unified_boxcode.solver.make_unified_boxcode_solver`.
   * :mod:`volumential.fmm.pde_conforming` — PDE-conforming target basis,
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
     :math:`\ell_2` source compression for Sumpy and FMMLib wranglers:
