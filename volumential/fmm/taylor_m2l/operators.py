@@ -1465,9 +1465,18 @@ def _build_taylor_quadrature_cached(
             lam, s_dec, w_rad, bih_const_c = _build_laplace_2d_radial_nodes(tol)
         elif kind == "yukawa":
             lam, s_dec, w_rad = _build_yukawa_2d_radial_nodes(tol, kappa_b)
+        elif kind == "helmholtz":
+            from volumential.fmm.taylor_m2l._helmholtz_exp import (
+                build_helmholtz_evanescent_radial_nodes,
+            )
+
+            lam, s_dec, w_rad = build_helmholtz_evanescent_radial_nodes(
+                tol, kappa_b, dim=2
+            )
         else:
             raise ValueError(
-                f"2D exponential quadrature supports laplace/laplace_2ch/yukawa, "
+                f"2D exponential quadrature supports "
+                f"laplace/laplace_2ch/yukawa/helmholtz, "
                 f"got {kind!r}"
             )
         ones_h = np.ones(int(lam.size), dtype=np.int32)
@@ -1485,6 +1494,15 @@ def _build_taylor_quadrature_cached(
         )
     elif kind == "yukawa":
         lam, s_dec, w_rad = _build_yukawa_radial_nodes(tol, kappa_b)
+        h_axes = _pick_azimuthal_ring_counts(lam, tol)
+    elif kind == "helmholtz":
+        from volumential.fmm.taylor_m2l._helmholtz_exp import (
+            build_helmholtz_evanescent_radial_nodes,
+        )
+
+        lam, s_dec, w_rad = build_helmholtz_evanescent_radial_nodes(
+            tol, kappa_b, dim=3
+        )
         h_axes = _pick_azimuthal_ring_counts(lam, tol)
     elif kind == "biharmonic":
         lam, s_dec, w_rad, bih_const_c = _build_biharmonic_radial_nodes(tol)
@@ -1642,9 +1660,12 @@ def build_taylor_quadrature(
     """Return the cached :class:`TaylorQuadratureRule` for ``(kind, tol,
     kappa_b, dim)``."""
     tol_key = float(f"{float(tol):.6g}")
-    kb_key = (
-        0.0 if abs(float(kappa_b)) < 1e-14 else float(f"{float(kappa_b):.10g}")
-    )
+    kb_f = float(kappa_b)
+    if kind == "helmholtz":
+        # Preserve full FP64 wavenumber precision and tiny positive kb > 0.
+        kb_key = kb_f
+    else:
+        kb_key = 0.0 if abs(kb_f) < 1e-14 else float(f"{kb_f:.10g}")
     return _build_taylor_quadrature_cached(kind, tol_key, kb_key, int(dim))
 
 
@@ -1751,6 +1772,8 @@ class MonomialExpOperators:
     # Dimensionless constant C_const added to monopole (0,...,0) mode
     monopole_const: float = 0.0
     dim: int = 3
+    # Optional Helmholtz propagating-band Weyl quadrature rule (2D/3D)
+    helmholtz_prop_rule: Any | None = None
 
     @property
     def table_bytes_f64(self) -> int:
@@ -1783,6 +1806,8 @@ class MonomialExpOperators:
                 + self.rule.cv_step_by_axis[ax].nbytes
                 + self.rule.sv_step_by_axis[ax].nbytes
             )
+        if self.helmholtz_prop_rule is not None:
+            total += int(self.helmholtz_prop_rule.table_bytes_f64)
         return int(total)
 
 
@@ -1804,11 +1829,23 @@ def _build_monomial_exp_ops_cached(
         4 if kind in ("biharmonic", "biharmonic_smooth", "laplace_2ch") else 2
     )
     n_gamma = pde_order
-    kb = param_key * box_extent_key if kind == "yukawa" else 0.0
-    sigma_b = kb * kb if kind == "yukawa" else 0.0
+    kb = param_key * box_extent_key if kind in ("yukawa", "helmholtz") else 0.0
+    if kind == "yukawa":
+        sigma_b = kb * kb
+    elif kind == "helmholtz":
+        sigma_b = -(kb * kb)
+    else:
+        sigma_b = 0.0
 
     basis = build_taylor_basis(p, pde_order=pde_order, sigma_b=sigma_b, dim=d)
     rule = build_taylor_quadrature(tol_key, kind=kind, kappa_b=kb, dim=d)
+    prop_rule: Any | None = None
+    if kind == "helmholtz":
+        from volumential.fmm.taylor_m2l._helmholtz_exp import (
+            build_helmholtz_prop_quadrature,
+        )
+
+        prop_rule = build_helmholtz_prop_quadrature(tol_key, kb, dim=d)
 
     if d == 3:
         n_ch = 2 * p + 1
@@ -1935,7 +1972,7 @@ def _build_monomial_exp_ops_cached(
             if kind == "laplace"
             else 0.0
         )
-    elif kind in ("laplace", "yukawa"):
+    elif kind in ("laplace", "yukawa", "helmholtz"):
         global_scale = 1.0 / (4.0 * math.pi * box_extent_key)
         monopole_const = 0.0
     else:
@@ -1991,6 +2028,7 @@ def _build_monomial_exp_ops_cached(
         monopole_b_norm=float(basis.b_norms[0]),
         monopole_const=float(monopole_const),
         dim=d,
+        helmholtz_prop_rule=prop_rule,
     )
 
 
@@ -2006,12 +2044,18 @@ def build_monomial_exp_operators(
     """Return cached :class:`MonomialExpOperators` for ``(order, kind, tol,
     box_extent, kappa, dim)``.
     """
+    kappa_f = float(kappa)
+    kappa_key = (
+        kappa_f
+        if kind == "helmholtz"
+        else (0.0 if abs(kappa_f) < 1e-14 else float(f"{kappa_f:.10g}"))
+    )
     return _build_monomial_exp_ops_cached(
         int(order),
         kind,
         float(f"{float(tol):.6g}"),
         float(f"{float(box_extent):.12g}"),
-        0.0 if abs(float(kappa)) < 1e-14 else float(f"{float(kappa):.10g}"),
+        kappa_key,
         int(dim),
     )
 
@@ -2531,12 +2575,18 @@ def compute_m2l_memory_metrics(
         fft_modes_d = (2 * order + 1) ** d_op
         n_cousins_d = {1: 3, 2: 27, 3: 189}.get(d_op, 189)
         sumpy_fft_table_bytes = int(n_cousins_d * fft_modes_d * 2 * dtype_bytes)
-        # Separable 1D factor shift tables
+        # Separable 1D factor shift tables (evanescent + optional Helmholtz prop)
         sep_shift_bytes = int(sum(mc_axes) * 18 * dtype_bytes)
+        prop_rule = monomial_ops.helmholtz_prop_rule
+        prop_mc_axes: tuple[int, ...] = ()
+        if prop_rule is not None:
+            prop_mc_axes = prop_rule.mode_counts_by_axis
+            sep_shift_bytes += int(sum(prop_mc_axes) * 20 * dtype_bytes)
         cone_offs_d, _, _ = canonical_list2_cone_tables(d_op)
         dense_shift_bytes = int(
             sum(
-                int(cone_offs_d[2 * ax].shape[0]) * mc_axes[ax]
+                int(cone_offs_d[2 * ax].shape[0])
+                * (mc_axes[ax] + (prop_mc_axes[ax] if prop_mc_axes else 0))
                 for ax in range(d_op)
             )
             * 2
@@ -2549,18 +2599,24 @@ def compute_m2l_memory_metrics(
             )
             + sep_shift_bytes
         )
-        exp_bytes_per_box = int(2 * sum(mc_axes) * 2 * dtype_bytes)
-        e2e_stream_bytes_per_box = float(
-            avg_cousins * avg_se * 2 * dtype_bytes + sep_shift_bytes
+        total_modes_sum = sum(mc_axes) + sum(prop_mc_axes)
+        exp_bytes_per_box = int(2 * total_modes_sum * 2 * dtype_bytes)
+        avg_se_total = avg_se + (
+            float(sum(prop_mc_axes)) / float(max(len(prop_mc_axes), 1))
+            if prop_mc_axes
+            else 0.0
         )
-        e2e_flops_per_box = float(avg_cousins * avg_se * 12.0)
-        return {
+        e2e_stream_bytes_per_box = float(
+            avg_cousins * avg_se_total * 2 * dtype_bytes + sep_shift_bytes
+        )
+        e2e_flops_per_box = float(avg_cousins * avg_se_total * 12.0)
+        res_dict: dict[str, Any] = {
             "m2l_mode": "monomial_exp",
             "dim": int(d_op),
             "order": int(order),
             "n_modes": int(n_modes),
             "mode_counts_by_axis": mc_axes,
-            "avg_mode_count": round(avg_se, 2),
+            "avg_mode_count": round(avg_se_total, 2),
             "table_bytes_total": total_table_bytes,
             "separable_shift_table_bytes": sep_shift_bytes,
             "dense_shift_table_bytes_baseline": dense_shift_bytes,
@@ -2578,6 +2634,9 @@ def compute_m2l_memory_metrics(
                 e2e_flops_per_box / max(e2e_stream_bytes_per_box, 1.0), 3
             ),
         }
+        if prop_mc_axes:
+            res_dict["prop_mode_counts_by_axis"] = prop_mc_axes
+        return res_dict
 
     if m2l_mode == "svd" and svd_ops is not None:
         d_op = svd_ops.dim

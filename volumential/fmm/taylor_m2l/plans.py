@@ -144,6 +144,7 @@ class MonomialLevelDeviceOps:
     swap_x2z_t_col_dev: cla.Array
     # Optional symbolic differential-operator lifting bundle
     lifting_ops: Any = None
+    helmholtz_prop: Any | None = None
 
 
 @dataclass
@@ -534,6 +535,16 @@ def upload_monomial_level_ops(
             queue, lifting_spec, rule, box_extent, dt
         )
 
+    hprop: Any | None = None
+    if ops.helmholtz_prop_rule is not None:
+        from volumential.fmm.taylor_m2l._helmholtz_exp import (
+            upload_helmholtz_prop_ops,
+        )
+
+        hprop = upload_helmholtz_prop_ops(
+            queue, ops.helmholtz_prop_rule, p, n_m, ops.basis.rho, dt
+        )
+
     built = MonomialLevelDeviceOps(
         ops=ops,
         work_dtype=dt,
@@ -609,6 +620,7 @@ def upload_monomial_level_ops(
             queue, np.ascontiguousarray(ops.swap_x2z_t_col, dtype=np.int32)
         ),
         lifting_ops=lifting_ops_dev,
+        helmholtz_prop=hprop,
     )
     cache[key] = built
     return built
