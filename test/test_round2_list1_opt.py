@@ -794,6 +794,8 @@ def test_pocl_cpu_expand_reduction_faster_than_unexpanded() -> None:
     )
 
     kw_base = {
+        "n_src": n_src,
+        "n_tgt": n_tgt,
         "src_l2": src_dev,
         "T_cases_T": t_dev,
         "pair_sbox": Rows(sbox_dev, offsets=starts_dev),

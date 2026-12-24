@@ -269,12 +269,14 @@ def test_svd_loopty_obligations_tracing_and_cost_model() -> None:
             assert not [ln for ln in code.splitlines() if dyn_y.search(ln)], code
 
     gpu_configs = [
-        (8, 64, np.float64, 128, 40.0),
-        (16, 128, np.float64, 192, 30.0),
-        (24, 128, np.float64, 256, 25.0),
-        (4, 64, np.complex128, 128, 40.0),
-        (8, 128, np.complex128, 192, 30.0),
-        (12, 128, np.complex128, 256, 25.0),
+        (8, 64, np.float64, 64, 40.0),
+        (8, 128, np.float64, 64, 40.0),
+        (16, 128, np.float64, 128, 25.0),
+        (4, 64, np.complex128, 64, 40.0),
+        (4, 128, np.complex128, 64, 40.0),
+        (8, 128, np.complex128, 128, 30.0),
+        (16, 128, np.float32, 64, 30.0),
+        (8, 128, np.complex64, 64, 40.0),
     ]
     hints = {
         "n_g": 128,

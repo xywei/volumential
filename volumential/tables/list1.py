@@ -50,6 +50,7 @@ from volumential._runtime.device import (
 )
 from volumential._runtime.schedule import (
     iter_csr_degree_buckets,
+    nat_size_handle,
     next_pow2_at_least,
     parallel_2d,
     specialize_schedule,
@@ -133,6 +134,7 @@ T_work = DType("T_work", default=Real, kind="inexact")
 
 @kernel
 def list1_box_disp_mass(
+    n_q: Nat,
     mode_coefs: Arr[Fin[n_pts], T_coef],
     box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
     mode_nmlz0: Arr[Fin[n_q], T_mat],
@@ -149,6 +151,7 @@ def list1_box_disp_mass(
 
 @kernel
 def list1_zero_targets(
+    n_q: Nat,
     result: Arr[Fin[n_pts], T_res],
     target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
 ):
@@ -160,6 +163,7 @@ def list1_zero_targets(
 
 @kernel
 def list1_add_disp(
+    n_q: Nat,
     result: Arr[Fin[n_pts], T_res],
     target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
@@ -184,6 +188,7 @@ def list1_add_disp(
 
 @kernel
 def list1_add_ext(
+    n_q: Nat,
     mode_coefs: Arr[Fin[n_pts], T_coef],
     result: Arr[Fin[n_pts], T_res],
     target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
@@ -212,6 +217,7 @@ def list1_add_ext(
 
 @kernel
 def list1_canon_csr_cpu_staged(
+    n_q: Nat,
     max_pairs: Nat,
     canon_mats_T: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
     mode_coefs: Arr[Fin[n_pts], T_coef],
@@ -262,6 +268,7 @@ def list1_canon_csr_cpu_staged(
 
 @kernel
 def list1_canon_csr_gpu(
+    n_q: Nat,
     canon_mats: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
     mode_coefs: Arr[Fin[n_pts], T_coef],
     result: Arr[Fin[n_pts], T_res],
@@ -317,6 +324,7 @@ def list1_canon_csr_gpu(
 
 @kernel
 def list1_canon_local_gpu(
+    n_q: Nat,
     canon_mats: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
     mode_coefs: Arr[Fin[n_pts], T_coef],
     result: Arr[Fin[n_pts], T_res],
@@ -433,7 +441,7 @@ def list1_canon_csr_cpu_staged_schedule(
     )
     return (
         Schedule(kern, target="opencl")
-        .assume(kern.n_q == nq)
+        .assume(nat_size_handle(kern, "n_q") == nq)
         .contract(kern.x_s, lambda ti, p, s: s, memory="private")
         .on_groups(kern.ti)
     )
@@ -471,7 +479,7 @@ def list1_canon_local_gpu_schedule(
     )
     return (
         Schedule(k, target="opencl")
-        .assume(k.n_q <= nq_cap)
+        .assume(nat_size_handle(k, "n_q") <= nq_cap)
         .set_memory(k.y_loc, "local")
         .contract(k.x_loc, lambda bi, p, s: s, memory="local")
         .on_groups(k.bi)
@@ -987,6 +995,8 @@ def _zero_pair_plan(
     *,
     n_active: int = 0,
     n_tboxes: int = 0,
+    box_gather_idx_dev: cla.Array | None = None,
+    target_gather_idx_dev: cla.Array | None = None,
     box_gather_idx_i32_dev: cla.Array | None = None,
     target_gather_idx_i32_dev: cla.Array | None = None,
     target_ext_table_lev_dev: cla.Array | None = None,
@@ -995,14 +1005,22 @@ def _zero_pair_plan(
     """Build a :class:`List1CanonicalCSRPlan` with zero neighbor pairs."""
     zero_i32 = cla.to_device(queue, np.zeros(1, dtype=np.int32))
     box_g = (
-        box_gather_idx_i32_dev
-        if box_gather_idx_i32_dev is not None
-        else cla.to_device(queue, np.zeros((1, n_q), dtype=np.int64))
+        box_gather_idx_dev
+        if box_gather_idx_dev is not None
+        else (
+            box_gather_idx_i32_dev
+            if box_gather_idx_i32_dev is not None
+            else cla.to_device(queue, np.zeros((1, n_q), dtype=np.int64))
+        )
     )
     tgt_g = (
-        target_gather_idx_i32_dev
-        if target_gather_idx_i32_dev is not None
-        else cla.to_device(queue, np.zeros((1, n_q), dtype=np.int64))
+        target_gather_idx_dev
+        if target_gather_idx_dev is not None
+        else (
+            target_gather_idx_i32_dev
+            if target_gather_idx_i32_dev is not None
+            else cla.to_device(queue, np.zeros((1, n_q), dtype=np.int64))
+        )
     )
     has_boxes = n_tboxes > 0
     return List1CanonicalCSRPlan(
@@ -1122,11 +1140,17 @@ def build_list1_loopy_plan(
         gather_idx = np.empty((n_active, n_q), dtype=np.int64)
         gather_idx[np.arange(n_active, dtype=np.int64)[:, None], box_lids] = raw_idx
 
-    if gather_idx.size and int(gather_idx.max()) >= 2**31:
-        return None
-    target_gather_idx = np.ascontiguousarray(gather_idx[box_to_active[nonempty_tboxes]], dtype=np.int32)
-    box_gather_idx_i32_dev = cla.to_device(queue, np.ascontiguousarray(gather_idx, dtype=np.int32))
-    target_gather_idx_i32_dev = cla.to_device(queue, target_gather_idx)
+    needs_i64_gidx = bool(gather_idx.size and int(gather_idx.max()) >= 2**31)
+    gidx_dt = np.int64 if needs_i64_gidx else np.int32
+    target_gather_idx = np.ascontiguousarray(
+        gather_idx[box_to_active[nonempty_tboxes]], dtype=gidx_dt
+    )
+    box_gather_idx_dev = cla.to_device(
+        queue, np.ascontiguousarray(gather_idx, dtype=gidx_dt)
+    )
+    target_gather_idx_dev = cla.to_device(queue, target_gather_idx)
+    box_gather_idx_i32_dev = None if needs_i64_gidx else box_gather_idx_dev
+    target_gather_idx_i32_dev = None if needs_i64_gidx else target_gather_idx_dev
 
     target_ext_table_lev_dev = target_ext_scale_dev = None
     if potential_kind == 2:
@@ -1149,6 +1173,8 @@ def build_list1_loopy_plan(
     if n_pairs == 0:
         return _zero_pair_plan(
             queue, n_q, n_active=n_active, n_tboxes=n_tboxes,
+            box_gather_idx_dev=box_gather_idx_dev,
+            target_gather_idx_dev=target_gather_idx_dev,
             box_gather_idx_i32_dev=box_gather_idx_i32_dev,
             target_gather_idx_i32_dev=target_gather_idx_i32_dev,
             target_ext_table_lev_dev=target_ext_table_lev_dev,
@@ -1200,10 +1226,16 @@ def build_list1_loopy_plan(
     s_case = np.ascontiguousarray(pair_case[order], dtype=np.int32)
     s_scale = np.ascontiguousarray(pair_scales[order], dtype=np.float64)
 
-    counts_per_t = np.bincount(s_tgt_pos, minlength=n_tboxes).astype(np.int32)
-    csr_starts = np.empty(n_tboxes + 1, dtype=np.int32)
-    csr_starts[0] = 0
-    np.cumsum(counts_per_t, out=csr_starts[1:])
+    counts_per_t_i64 = np.bincount(s_tgt_pos, minlength=n_tboxes).astype(np.int64)
+    csr_starts_i64 = np.empty(n_tboxes + 1, dtype=np.int64)
+    csr_starts_i64[0] = 0
+    np.cumsum(counts_per_t_i64, out=csr_starts_i64[1:])
+    csr_starts = (
+        csr_starts_i64
+        if int(csr_starts_i64[-1]) >= 2**31
+        else csr_starts_i64.astype(np.int32)
+    )
+    counts_per_t = counts_per_t_i64.astype(np.int32)
 
     disp_source_factor_dev = None
     if has_log_disp:
@@ -1223,8 +1255,8 @@ def build_list1_loopy_plan(
         n_active_boxes=n_active,
         n_tboxes=n_tboxes,
         n_pairs=n_pairs,
-        box_gather_idx_dev=box_gather_idx_i32_dev,
-        target_gather_idx_dev=target_gather_idx_i32_dev,
+        box_gather_idx_dev=box_gather_idx_dev,
+        target_gather_idx_dev=target_gather_idx_dev,
         csr_starts_dev=cla.to_device(queue, csr_starts),
         pair_sbox_dev=pair_sbox_dev,
         pair_mat_id_dev=pair_mat_id_dev,
@@ -1492,6 +1524,7 @@ def execute_list1_loopy(
         "pair_scale": Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
     }
     common_main_kwargs = {
+        "n_q": n_q_val,
         "mode_coefs": mode_coefs_dev,
         "result": out_pot_dev,
         "case_inv_perm": orbit_dev.case_inv_perm_dev,
@@ -1519,7 +1552,7 @@ def execute_list1_loopy(
                 _record_wrangler_executor(wrangler, ctx, ("list1_zero_targets", "cpu"), sched)
                 last_evt = _launch_checked(
                     sched, queue, last_evt, ("target_gather_idx",),
-                    result=out_pot_dev, target_gather_idx=target_gather_idx,
+                    n_q=n_q_val, result=out_pot_dev, target_gather_idx=target_gather_idx,
                 )
             return
 
@@ -1581,6 +1614,7 @@ def execute_list1_loopy(
                     )
                     last_evt = _launch_checked(
                         z_sched, queue, last_evt, ("target_gather_idx",),
+                        n_q=n_q_val,
                         result=out_pot_dev, target_gather_idx=gpu_plan.empty_target_gather_idx_dev,
                     )
                 for bucket in gpu_plan.buckets:
@@ -1635,6 +1669,7 @@ def execute_list1_loopy(
                 disp_sched, ("T_coef", coef_dtype), ("T_mat", mat_dtype), ("T_work", work_dtype)
             ),
             queue, last_evt, ("box_gather_idx",),
+            n_q=n_q_val,
             mode_coefs=mode_coefs_dev, box_gather_idx=box_gather_idx,
             mode_nmlz0=orbit_dev.mode_nmlz0_dev, disp_source_factor=plan.disp_source_factor_dev,
             box_disp_mass=box_disp_mass_dev,
@@ -1648,6 +1683,7 @@ def execute_list1_loopy(
                 add_disp_sched, ("T_res", res_dtype), ("T_work", work_dtype), ("accumulate", True)
             ),
             queue, last_evt, ("target_gather_idx", "pair_sbox"),
+            n_q=n_q_val,
             result=out_pot_dev, target_gather_idx=target_gather_idx,
             pair_sbox=csr_pair_kwargs["pair_sbox"], box_disp_mass=box_disp_mass_dev,
         )
@@ -1660,6 +1696,7 @@ def execute_list1_loopy(
         )
         last_evt = _launch_checked(
             add_ext_sched, queue, last_evt, ("target_gather_idx", "target_ext_table_lev"),
+            n_q=n_q_val,
             mode_coefs=mode_coefs_dev, result=out_pot_dev, target_gather_idx=target_gather_idx,
             ext_nmlz=orbit_dev.exterior_mode_nmlz_dev,
             target_ext_table_lev=plan.target_ext_table_lev_dev,
@@ -3021,11 +3058,14 @@ def build_list1_implicit_bd_plan(
     else:
         gather_idx = np.empty((n_active, n_q_val), dtype=np.int64)
         gather_idx[np.arange(n_active, dtype=np.int64)[:, None], box_lids] = raw_idx
-    if gather_idx.size and int(gather_idx.max()) >= 2**31:
-        return None
-    box_gather_idx_dev = cla.to_device(queue, np.ascontiguousarray(gather_idx, dtype=np.int32))
+    needs_i64_gidx = bool(gather_idx.size and int(gather_idx.max()) >= 2**31)
+    gidx_dt = np.int64 if needs_i64_gidx else np.int32
+    box_gather_idx_dev = cla.to_device(
+        queue, np.ascontiguousarray(gather_idx, dtype=gidx_dt)
+    )
     target_gather_idx_dev = cla.to_device(
-        queue, np.ascontiguousarray(gather_idx[box_to_active[nonempty_tboxes]], dtype=np.int32)
+        queue,
+        np.ascontiguousarray(gather_idx[box_to_active[nonempty_tboxes]], dtype=gidx_dt),
     )
 
     target_ext_table_lev_dev = target_ext_scale_dev = None
@@ -3132,10 +3172,15 @@ def build_list1_implicit_bd_plan(
     s_b_code = np.ascontiguousarray(pair_b_code[order], dtype=np.uint8)
     s_scale = np.ascontiguousarray(pair_scales[order], dtype=np.float64)
 
-    counts_per_t = np.bincount(s_tgt_pos, minlength=n_tboxes_val).astype(np.int32)
-    csr_starts = np.empty(n_tboxes_val + 1, dtype=np.int32)
-    csr_starts[0] = 0
-    np.cumsum(counts_per_t, out=csr_starts[1:])
+    counts_per_t = np.bincount(s_tgt_pos, minlength=n_tboxes_val).astype(np.int64)
+    csr_starts_i64 = np.empty(n_tboxes_val + 1, dtype=np.int64)
+    csr_starts_i64[0] = 0
+    np.cumsum(counts_per_t, out=csr_starts_i64[1:])
+    csr_starts = (
+        csr_starts_i64
+        if int(csr_starts_i64[-1]) >= 2**31
+        else csr_starts_i64.astype(np.int32)
+    )
 
     disp_source_factor_dev = None
     if has_log_disp:
@@ -3236,6 +3281,7 @@ def execute_list1_implicit_bd(
                 queue,
                 last_evt,
                 ("target_gather_idx",),
+                n_q=int(plan.n_q_points),
                 result=out_pot_dev,
                 target_gather_idx=plan.target_gather_idx_dev,
             )
@@ -3290,6 +3336,7 @@ def execute_list1_implicit_bd(
             queue,
             last_evt,
             ("box_gather_idx",),
+            n_q=int(plan.n_q_points),
             mode_coefs=mode_coefs_dev,
             box_gather_idx=plan.box_gather_idx_dev,
             mode_nmlz0=orbit_dev.mode_nmlz0_dev,
@@ -3304,6 +3351,7 @@ def execute_list1_implicit_bd(
             queue,
             last_evt,
             ("target_gather_idx", "pair_sbox"),
+            n_q=int(plan.n_q_points),
             result=out_pot_dev,
             target_gather_idx=plan.target_gather_idx_dev,
             pair_sbox=Rows(plan.pair_sbox_dev, offsets=plan.csr_starts_dev),
@@ -3317,6 +3365,7 @@ def execute_list1_implicit_bd(
             queue,
             last_evt,
             ("target_gather_idx", "target_ext_table_lev"),
+            n_q=int(plan.n_q_points),
             mode_coefs=mode_coefs_dev,
             result=out_pot_dev,
             target_gather_idx=plan.target_gather_idx_dev,
@@ -3349,6 +3398,8 @@ def execute_list1_implicit_bd(
 @kernel
 def list1_zero_targets_batch(
     n_rhs: Nat,
+    n_pts: Nat,
+    n_q: Nat,
     result: Arr[Fin[n_rhs], Fin[n_pts], T_res],
     target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
 ):
@@ -3361,6 +3412,9 @@ def list1_zero_targets_batch(
 
 @kernel
 def list1_box_disp_mass_batch(
+    n_pts: Nat,
+    n_q: Nat,
+    n_active_boxes: Nat,
     mode_coefs: Arr[Fin[n_rhs], Fin[n_pts], T_coef],
     box_gather_idx: Arr[Fin[n_active_boxes], Fin[n_q], Fin[n_pts]],
     mode_nmlz0: Arr[Fin[n_q], T_mat],
@@ -3379,6 +3433,9 @@ def list1_box_disp_mass_batch(
 @kernel
 def list1_add_disp_batch(
     n_rhs: Nat,
+    n_pts: Nat,
+    n_q: Nat,
+    n_active_boxes: Nat,
     result: Arr[Fin[n_rhs], Fin[n_pts], T_res],
     target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
@@ -3403,6 +3460,8 @@ def list1_add_disp_batch(
 @kernel
 def list1_add_ext_batch(
     n_rhs: Nat,
+    n_pts: Nat,
+    n_q: Nat,
     mode_coefs: Arr[Fin[n_rhs], Fin[n_pts], T_coef],
     result: Arr[Fin[n_rhs], Fin[n_pts], T_res],
     target_gather_idx: Arr[Fin[n_tboxes], Fin[n_q], Distinct[Fin[n_pts]]],
@@ -3430,6 +3489,8 @@ def list1_add_ext_batch(
 
 @kernel
 def list1_canon_csr_batch(
+    n_q: Nat,
+    n_pts: Nat,
     n_kg: Nat,
     canon_mats: Arr[Fin[n_mats], Fin[n_q], Fin[n_q], T_mat],
     mode_coefs: Arr[Fin[n_kg], Fin[tile_k], Fin[n_pts], T_coef],
@@ -3485,6 +3546,7 @@ def list1_canon_csr_batch(
 
 @kernel
 def list1_implicit_b2_csr_batch(
+    n_pts: Nat,
     n_kg: Nat,
     canon_mats: Arr[
         Fin[n_mats], Fin[q_ord], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_mat
@@ -3567,6 +3629,7 @@ def list1_implicit_b2_csr_batch(
 
 @kernel
 def list1_implicit_b3_csr_batch(
+    n_pts: Nat,
     n_kg: Nat,
     canon_mats: Arr[
         Fin[n_mats],
@@ -3978,6 +4041,7 @@ def _launch_batch_tiled_k(
             queue,
             last_evt,
             check_once,
+            n_pts=n_pts_val,
             n_kg=n_main,
             mode_coefs=mode_coefs[:n_used].reshape(n_main, tile_k_main, n_pts_val),
             result=result[:n_used].reshape(n_main, tile_k_main, n_pts_val),
@@ -3990,6 +4054,7 @@ def _launch_batch_tiled_k(
             queue,
             last_evt,
             check_once,
+            n_pts=n_pts_val,
             n_kg=rem,
             mode_coefs=mode_coefs[k0:].reshape(rem, 1, n_pts_val),
             result=result[k0:].reshape(rem, 1, n_pts_val),
@@ -4109,6 +4174,8 @@ def execute_list1_loopy_batch(
         "pair_scale": Rows(pair_scale_rows, offsets=plan.csr_starts_dev),
     }
 
+    n_q_val = int(orbit_data.n_q_points)
+    n_pts_val = int(out_kn_dev.shape[1])
     last_evt: cl.Event | None = None
     if plan.n_pairs == 0:
         if not acc_flag:
@@ -4122,6 +4189,8 @@ def execute_list1_loopy_batch(
                 last_evt,
                 ("target_gather_idx",),
                 n_rhs=n_rhs_val,
+                n_pts=n_pts_val,
+                n_q=n_q_val,
                 result=out_kn_dev,
                 target_gather_idx=target_gather_idx,
             )
@@ -4147,6 +4216,7 @@ def execute_list1_loopy_batch(
             last_evt,
             _CSR_PAIR_CHECK_ONCE,
             {
+                "n_q": n_q_val,
                 "canon_mats": mats_dev,
                 "mode_coefs": mode_kn_dev,
                 "result": out_kn_dev,
@@ -4190,6 +4260,9 @@ def execute_list1_loopy_batch(
             queue,
             last_evt,
             ("box_gather_idx",),
+            n_pts=n_pts_val,
+            n_q=n_q_val,
+            n_active_boxes=int(plan.n_active_boxes),
             mode_coefs=mode_kn_dev,
             box_gather_idx=box_gather_idx,
             mode_nmlz0=orbit_dev.mode_nmlz0_dev,
@@ -4208,6 +4281,9 @@ def execute_list1_loopy_batch(
             last_evt,
             ("target_gather_idx", "pair_sbox"),
             n_rhs=n_rhs_val,
+            n_pts=n_pts_val,
+            n_q=n_q_val,
+            n_active_boxes=int(plan.n_active_boxes),
             result=out_kn_dev,
             target_gather_idx=target_gather_idx,
             pair_sbox=csr_pair_kwargs["pair_sbox"],
@@ -4231,6 +4307,8 @@ def execute_list1_loopy_batch(
             last_evt,
             ("target_gather_idx", "target_ext_table_lev"),
             n_rhs=n_rhs_val,
+            n_pts=n_pts_val,
+            n_q=n_q_val,
             mode_coefs=mode_kn_dev,
             result=out_kn_dev,
             target_gather_idx=target_gather_idx,
@@ -4321,6 +4399,8 @@ def execute_list1_implicit_bd_batch(
     use_transposed = transform_kind == "cpu"
     wg_sz = min(64, max(1, int(gpu_wg_cap))) if transform_kind == "gpu" else 1
     tile_k_main = _choose_list1_batch_tile_k(n_rhs_val, transform_kind)
+    n_q_val = int(plan.n_q_points)
+    n_pts_val = int(out_kn_dev.shape[1])
     last_evt: cl.Event | None = None
 
     if plan.n_pairs == 0:
@@ -4335,6 +4415,8 @@ def execute_list1_implicit_bd_batch(
                 last_evt,
                 ("target_gather_idx",),
                 n_rhs=n_rhs_val,
+                n_pts=n_pts_val,
+                n_q=n_q_val,
                 result=out_kn_dev,
                 target_gather_idx=plan.target_gather_idx_dev,
             )
@@ -4399,6 +4481,9 @@ def execute_list1_implicit_bd_batch(
             queue,
             last_evt,
             ("box_gather_idx",),
+            n_pts=n_pts_val,
+            n_q=n_q_val,
+            n_active_boxes=int(plan.n_active_boxes),
             mode_coefs=mode_kn_dev,
             box_gather_idx=plan.box_gather_idx_dev,
             mode_nmlz0=orbit_dev.mode_nmlz0_dev,
@@ -4417,6 +4502,9 @@ def execute_list1_implicit_bd_batch(
             last_evt,
             ("target_gather_idx", "pair_sbox"),
             n_rhs=n_rhs_val,
+            n_pts=n_pts_val,
+            n_q=n_q_val,
+            n_active_boxes=int(plan.n_active_boxes),
             result=out_kn_dev,
             target_gather_idx=plan.target_gather_idx_dev,
             pair_sbox=Rows(plan.pair_sbox_dev, offsets=plan.csr_starts_dev),
@@ -4440,6 +4528,8 @@ def execute_list1_implicit_bd_batch(
             last_evt,
             ("target_gather_idx", "target_ext_table_lev"),
             n_rhs=n_rhs_val,
+            n_pts=n_pts_val,
+            n_q=n_q_val,
             mode_coefs=mode_kn_dev,
             result=out_kn_dev,
             target_gather_idx=plan.target_gather_idx_dev,

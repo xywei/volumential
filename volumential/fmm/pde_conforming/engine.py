@@ -92,6 +92,7 @@ from volumential.fmm.pde_conforming.kernels import (
     PDEList1SVDFactors,
     _choose_gpu_gemm_list1_params,
     _choose_gpu_stream_tile_b,
+    _compact_index_array,
     build_pde_list1_cpu_plan,
     build_pde_list1_gpu_plan,
     build_pde_list1_orbit_plan,
@@ -1048,7 +1049,9 @@ class BasePDEConformingEngine:
                     [actx.from_numpy(np.ascontiguousarray(tgt_tile[a])) for a in range(dim)]
                 ),
                 target_boxes=actx.from_numpy(np.arange(n_cols, dtype=np.int32)),
-                box_target_starts=actx.from_numpy(np.arange(n_cols + 1, dtype=np.int32) * n_q),
+                box_target_starts=actx.from_numpy(
+                    _compact_index_array(np.arange(n_cols + 1, dtype=np.int64) * int(n_q))
+                ),
                 box_target_counts_nonchild=actx.from_numpy(np.full(n_cols, n_q, dtype=np.int32)),
                 src_expansions=actx.from_numpy(eye_mat),
                 rscale=float(rscale),
@@ -1549,8 +1552,8 @@ class BasePDEConformingEngine:
 
         box_gidx_src = plan0.box_gather_idx_i32_dev if plan0.box_gather_idx_i32_dev is not None else plan0.box_gather_idx_dev
         tgt_gidx_src = plan0.target_gather_idx_i32_dev if plan0.target_gather_idx_i32_dev is not None else plan0.target_gather_idx_dev
-        box_gidx_c = np.ascontiguousarray(box_gidx_src.get(queue=queue)[:, c_to_tbl], dtype=np.int32)
-        tgt_gidx_c = np.ascontiguousarray(tgt_gidx_src.get(queue=queue)[:, c_to_tbl], dtype=np.int32)
+        box_gidx_c = _compact_index_array(box_gidx_src.get(queue=queue)[:, c_to_tbl])
+        tgt_gidx_c = _compact_index_array(tgt_gidx_src.get(queue=queue)[:, c_to_tbl])
 
         pts_c_unit = np.stack([g.ravel() for g in np.meshgrid(*([xi_1d] * dim), indexing="ij")], axis=0)
         w_c_unit = w_1d
@@ -1584,7 +1587,7 @@ class BasePDEConformingEngine:
                 pos_lv = np.flatnonzero(tbox_levels == lv).astype(np.int32)
                 tgt_pos_by_lev_dev[lv] = cla.to_device(queue, np.ascontiguousarray(pos_lv))
                 tgt_act_by_lev_dev[lv] = cla.to_device(queue, np.ascontiguousarray(tbox_active_idx[pos_lv], dtype=np.int32))
-                tgt_gidx_by_lev_dev[lv] = cla.to_device(queue, np.ascontiguousarray(tgt_gidx_c[pos_lv], dtype=np.int32))
+                tgt_gidx_by_lev_dev[lv] = cla.to_device(queue, _compact_index_array(tgt_gidx_c[pos_lv]))
 
         oct_meta = _build_octant_butterfly_meta(queue, dim, q, self.dtype)
         self._oct_meta = oct_meta
@@ -1962,7 +1965,7 @@ class BasePDEConformingEngine:
         tgt_gidx_lv_dev = (
             None
             if self.is_homogeneous
-            else cla.to_device(queue, np.ascontiguousarray(self._tgt_gidx_c_host[tgt_pos], dtype=np.int32))
+            else cla.to_device(queue, _compact_index_array(self._tgt_gidx_c_host[tgt_pos]))
         )
         return (
             cla.to_device(queue, np.ascontiguousarray(tgt_pos)),
@@ -2021,7 +2024,7 @@ class BasePDEConformingEngine:
             for lv, arr in self._tgt_act_by_lev_dev.items()
         }
         self._nc_tgt_gidx_by_lev_host = {
-            lv: np.ascontiguousarray(to_host(q, arr), dtype=np.int32)
+            lv: _compact_index_array(to_host(q, arr))
             for lv, arr in self._tgt_gidx_by_lev_dev.items()
         }
         self._nc_target_host: dict[int, dict[str, Any]] = {}
@@ -2049,9 +2052,7 @@ class BasePDEConformingEngine:
                     else None
                 ),
                 "csr_starts": (
-                    np.ascontiguousarray(
-                        to_host(q, st.plan.csr_starts_dev), dtype=np.int32
-                    )
+                    _compact_index_array(to_host(q, st.plan.csr_starts_dev))
                     if st.plan.csr_starts_dev is not None
                     else None
                 ),
@@ -2918,12 +2919,12 @@ class BasePDEConformingEngine:
         if cached is not None:
             return cached
         queue = self.wrangler.queue
-        base_h = base_idx_dev.get(queue=queue).astype(np.int32, copy=False)
+        base_h = base_idx_dev.get(queue=queue).astype(np.int64, copy=False)
         expanded = (
-            base_h[:, None] * np.int32(n_rhs)
-            + np.arange(n_rhs, dtype=np.int32)[None, :]
+            base_h[:, None] * np.int64(n_rhs)
+            + np.arange(n_rhs, dtype=np.int64)[None, :]
         ).ravel()
-        arr_dev = cla.to_device(queue, np.ascontiguousarray(expanded, dtype=np.int32))
+        arr_dev = cla.to_device(queue, _compact_index_array(expanded))
         self._batch_idx_cache[key] = arr_dev
         return arr_dev
 
@@ -3655,7 +3656,9 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 centers=actx.from_numpy(np.zeros((dim, n_src), dtype=np.float64)),
                 sources=actx.from_numpy(np.tile(b_ext * pts_c_unit, (1, n_src))),
                 source_boxes=actx.from_numpy(np.arange(n_src, dtype=np.int32)),
-                box_source_starts=actx.from_numpy(np.arange(n_src + 1, dtype=np.int32) * n_q),
+                box_source_starts=actx.from_numpy(
+                    _compact_index_array(np.arange(n_src + 1, dtype=np.int64) * int(n_q))
+                ),
                 box_source_counts_nonchild=actx.from_numpy(np.full(n_src, n_q, dtype=np.int32)),
                 strengths=[actx.from_numpy(str_p)],
                 rscale=float(rscale),

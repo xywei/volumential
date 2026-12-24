@@ -1269,6 +1269,7 @@ def box_dmk_apply_laplacian_tail_native_c(
         return u_leaf
     if len(tail_gammas) == 1:
         _scaled_add_knl(dt.str)(
+            n_q=n_q,
             x_in=f_leaf.reshape(n_leaves, n_q),
             gamma0=tail_gammas[0],
             u_out=u_leaf.reshape(n_leaves, n_q),

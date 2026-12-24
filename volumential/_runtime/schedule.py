@@ -262,9 +262,17 @@ def iter_csr_degree_buckets(
         yield rows, packed
 
 
+def nat_size_handle(kern: Any, name: str) -> Any:
+    """Return a Loopty ``Size`` handle for ``Nat``-promoted dimension *name*."""
+    from loopty.handles import Size, _index
+
+    return Size(_index(kern), name)
+
+
 __all__ = [
     "compute_degree_bucket_edges",
     "iter_csr_degree_buckets",
+    "nat_size_handle",
     "next_pow2_at_least",
     "parallel_1d",
     "parallel_2d",
