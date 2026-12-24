@@ -1015,7 +1015,14 @@ def contract_axis_native_c(
         bool(accumulate),
         inner_n > 1,
     )
-    knl(x=x_arr, mat=m_arr, out=out_arr)
+    knl(
+        n_in=n_in_val,
+        n_out=n_out_val,
+        inner=inner_n,
+        x=x_arr,
+        mat=m_arr,
+        out=out_arr,
+    )
     return out_arr
 
 
@@ -1152,6 +1159,7 @@ def gather_boxes_native_c(
         return out_arr
     knl = _gather_boxes_native_c_kernel(src_arr.dtype.str)
     knl(
+        stride=stride,
         src=src_arr.reshape(n_src, stride),
         indices=idx_arr,
         out=out_arr.reshape(n_sel, stride),
@@ -1192,6 +1200,7 @@ def scatter_boxes_native_c(
         return dst
     knl = _scatter_boxes_native_c_kernel(dst.dtype.str, bool(accumulate))
     knl(
+        stride=stride,
         src=src_arr.reshape(n_sel, stride),
         indices=idx_arr,
         out=dst.reshape(n_dst, stride),
@@ -1249,16 +1258,32 @@ def gather_leaf_particles_native_c(
             raise ValueError("out must be C-contiguous")
     if out_arr.size == 0:
         return out_arr
+    n_pts_val = int(src_arr.shape[1])
     if w_arr is not None:
         knl = _gather_leaf_particles_native_c_kernel(
             src_arr.dtype.str, True, w_arr.dtype.str, out_arr.dtype.str
         )
-        knl(values=src_arr, weights=w_arr, gather_idx=gidx, out=out_arr)
+        knl(
+            n_ch=n_ch,
+            n_pts=n_pts_val,
+            n_q=n_q,
+            values=src_arr,
+            weights=w_arr,
+            gather_idx=gidx,
+            out=out_arr,
+        )
     else:
         knl = _gather_leaf_particles_native_c_kernel(
             src_arr.dtype.str, False, "", out_arr.dtype.str
         )
-        knl(values=src_arr, gather_idx=gidx, out=out_arr)
+        knl(
+            n_ch=n_ch,
+            n_pts=n_pts_val,
+            n_q=n_q,
+            values=src_arr,
+            gather_idx=gidx,
+            out=out_arr,
+        )
     return out_arr
 
 
@@ -1292,7 +1317,14 @@ def scatter_add_leaf_particles_native_c(
     knl = _scatter_add_leaf_particles_native_c_kernel(
         out.dtype.str, bool(accumulate)
     )
-    knl(box_values=lv_arr, gather_idx=gidx, out=out)
+    knl(
+        n_ch=int(lv_arr.shape[1]),
+        n_pts=int(out.shape[1]),
+        n_q=int(lv_arr.shape[2]),
+        box_values=lv_arr,
+        gather_idx=gidx,
+        out=out,
+    )
     return out
 
 
@@ -1332,7 +1364,7 @@ def per_box_rescale_native_c(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     bits = np.empty((nb_val, nq_val), dtype=np.uint16)
     if bits.size > 0:
         _per_box_quantize_fp16_native_c_kernel()(
-            x=x_f32, scales=scales, out_bits=bits
+            n_q=nq_val, x=x_f32, scales=scales, out_bits=bits
         )
     return bits, scales
 
@@ -1361,7 +1393,7 @@ def per_box_unscale_native_c(
             raise ValueError("out must be a C-contiguous float32 ndarray")
     if out_arr.size > 0:
         _per_box_unpack_fp16_native_c_kernel(bool(accumulate))(
-            in_bits=b_arr, scales=s_arr, y=out_arr
+            n_q=int(b_arr.shape[1]), in_bits=b_arr, scales=s_arr, y=out_arr
         )
     return out_arr
 
@@ -1396,7 +1428,12 @@ def gather_unpack_fp16_boxes_native_c(
             raise ValueError("out must be a C-contiguous float32 ndarray")
     if out_arr.size > 0:
         _gather_unpack_fp16_boxes_native_c_kernel(bool(accumulate))(
-            in_bits=b_arr, scales=s_arr, indices=idx_arr, y=out_arr
+            n_ch=n_ch,
+            n_q=n_q,
+            in_bits=b_arr,
+            scales=s_arr,
+            indices=idx_arr,
+            y=out_arr,
         )
     return out_arr
 
@@ -1428,7 +1465,7 @@ def copy_2d_contiguous_native_c(
             )
     if out_arr.size > 0:
         _copy_2d_contiguous_native_c_kernel(src_arr.dtype.str)(
-            src=src_arr, out=out_arr
+            ncols=int(src_arr.shape[1]), src=src_arr, out=out_arr
         )
     return out_arr
 
