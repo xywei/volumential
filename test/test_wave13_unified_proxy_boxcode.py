@@ -7,7 +7,7 @@ Covers:
    and Helmholtz (exact compact support, purely real Helmholtz ``K_short``,
    and Horner polynomial envelope accuracy).
 2. Adversarial ``1e-5 * h`` face-touching and near-coincident self-box accuracy.
-3. Formal Loopty verification: ``IslOracle()`` (0 REFUTED across all 16
+3. Formal Loopty verification: ``IslOracle()`` (0 REFUTED across all 35
    ``@kernel`` definitions), ``lanky.check.check_path`` (0 REFUTED), and GPU
    ``assert_perf_budget`` (0 strided R/W, 0 barriers, 0 ``WARP_TAIL_WASTE``).
 4. End-to-end 1D/2D/3D point clouds, 2D star-curve and 3D sphere-surface single-layer
@@ -167,15 +167,24 @@ def test_bd_orbits_ball_modes_and_auto_crossover() -> None:
                 canons.add(c)
     assert canons == {(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)}
 
-    # Auto crossover: low density -> direct_p2p, high density -> proxy_windowed
-    assert select_list1_mode(3, 16.0, 1e-6, kernel_type="laplace") == "direct_p2p"
+    # Honest SOTA-SIMD auto crossover:
+    # - 3D Laplace routes to direct_p2p across normal densities (s <= 256)
+    #   and switches to proxy_windowed only on very dense leaves (s >= 512).
+    # - 3D Yukawa/Helmholtz route to proxy_windowed from s >= 32..64.
+    # - 2D Helmholtz routes to proxy_windowed from s >= 48..96.
+    assert select_list1_mode(3, 64.0, 1e-6, kernel_type="laplace") == "direct_p2p"
+    assert select_list1_mode(3, 256.0, 1e-6, kernel_type="laplace") == "direct_p2p"
     assert (
-        select_list1_mode(3, 256.0, 1e-6, kernel_type="laplace") == "proxy_windowed"
-    )
-    assert (
-        select_list1_mode(3, 64.0, 1e-3, kernel_type="laplace") == "proxy_windowed"
+        select_list1_mode(3, 512.0, 1e-3, kernel_type="laplace") == "proxy_windowed"
     )
     assert select_list1_mode(3, 64.0, 1e-6, kernel_type="yukawa") == "proxy_windowed"
+    assert (
+        select_list1_mode(3, 64.0, 1e-6, kernel_type="helmholtz") == "proxy_windowed"
+    )
+    assert (
+        select_list1_mode(2, 64.0, 1e-3, kernel_type="helmholtz") == "proxy_windowed"
+    )
+    assert select_list1_mode(2, 32.0, 1e-6, kernel_type="helmholtz") == "direct_p2p"
 
     # Parameter selection monotonicity
     p3 = select_window_parameters(3, 1e-3)
@@ -201,7 +210,7 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
         for name in unified_kernels.__all__
         if name.endswith("_kernel")
     ]
-    assert len(all_kernels) == 16
+    assert len(all_kernels) == 35
 
     oracle = IslOracle()
     for knl in all_kernels:
@@ -242,6 +251,7 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
         ),
         ("dir1d", unified_kernels.unified_direct_p2p_schedule(1, 0, "gpu", 32)),
         ("dir2d", unified_kernels.unified_direct_p2p_schedule(2, 0, "gpu", 32)),
+        ("dir2d_poly", unified_kernels.unified_direct_p2p_schedule(2, 2, "gpu", 32)),
         ("dir3d", unified_kernels.unified_direct_p2p_schedule(3, 0, "gpu", 32)),
     ]
     for name, sched in gpu_schedules:
@@ -485,7 +495,8 @@ def test_unified_volume_and_auto_mode_dispatch() -> None:
     density = np.exp(-6.0 * np.sum(q_pts * q_pts, axis=1))
     box_w = density * q_w
 
-    # 1. Quadrature-node unified path: list1_mode='auto' (64 pts/leaf -> proxy)
+    # 1. Quadrature-node unified path: list1_mode='auto' on 3D Laplace
+    #    (64 pts/leaf -> honestly routes to zero-gather SIMD direct_p2p)
     cfg = UnifiedBoxCodeConfig(
         dim=3,
         tol=1e-3,
@@ -496,7 +507,7 @@ def test_unified_volume_and_auto_mode_dispatch() -> None:
     )
     solver = UnifiedBoxCodeSolver(queue, cfg)
     res_quad = solver.solve_volume(box_w, points=q_pts)
-    assert res_quad.list1_mode_used == "proxy_windowed"
+    assert res_quad.list1_mode_used == "direct_p2p"
     assert res_quad.metrics["potential_type"] == "volume_quadrature"
 
     # Compare against exact direct sum on 64 sample points
@@ -517,3 +528,64 @@ def test_unified_volume_and_auto_mode_dispatch() -> None:
     assert res_native.metrics["potential_type"] == "volume_native"
     assert res_native.potential.shape == box_w.shape
     assert np.all(np.isfinite(res_native.potential))
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize(
+    ("kernel_type", "param"),
+    [("laplace", 0.0), ("yukawa", 1.5), ("helmholtz", 2.0)],
+)
+def test_zero_gather_simd_fp32_and_multi_rhs_list1(
+    dim: int,
+    kernel_type: KernelKind,
+    param: float,
+) -> None:
+    """Verify zero-gather SIMD FP32 and multi-RHS (K=4) List-1 accuracy."""
+    if not native_c_available():
+        pytest.skip("Native C compiler not available")
+    rng = np.random.default_rng(700 + dim)
+    n_pts = 160
+    pts = rng.uniform(0.05, 0.95, size=(n_pts, dim))
+    part = build_box_partition(
+        pts, level=1, domain_lo=np.zeros(dim), domain_width=1.0
+    )
+    w4 = rng.standard_normal((n_pts, 4))
+    u_ref4 = _direct_exact(
+        part.pts_sorted, w4, dim=dim, kernel_type=kernel_type, param=param
+    )
+
+    # Multi-RHS Direct P2P (FP64)
+    u_dir4, _ = apply_direct_list1(
+        part, w4, kernel_type=kernel_type, param=param, backend="loopty-c"
+    )
+    assert _rel_l2(u_dir4, u_ref4) < 1e-11
+
+    # Multi-RHS Proxy List-1 (FP64, tol=1e-6)
+    plan6 = build_proxy_list1_plan(
+        part, tol=1e-6, kernel_type=kernel_type, param=param
+    )
+    u_prx4, _ = apply_proxy_list1(part, plan6, w4, backend="loopty-c")
+    assert _rel_l2(u_prx4, u_ref4) < 2e-6
+
+    # Single-RHS FP32 Direct & Proxy List-1 (tol=1e-3, finite and accurate)
+    w1 = np.ascontiguousarray(w4[:, 0])
+    u_ref1 = u_ref4[:, 0]
+    u_dir32, _ = apply_direct_list1(
+        part,
+        w1,
+        kernel_type=kernel_type,
+        param=param,
+        backend="loopty-c",
+        precision="fp32",
+    )
+    assert np.all(np.isfinite(u_dir32))
+    assert _rel_l2(u_dir32, u_ref1) < 1e-4
+
+    plan3 = build_proxy_list1_plan(
+        part, tol=1e-3, kernel_type=kernel_type, param=param
+    )
+    u_prx32, _ = apply_proxy_list1(
+        part, plan3, w1, backend="loopty-c", precision="fp32"
+    )
+    assert np.all(np.isfinite(u_prx32))
+    assert _rel_l2(u_prx32, u_ref1) < 3e-3

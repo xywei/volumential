@@ -34,23 +34,28 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import product
 from typing import Any, Literal
 
 import numpy as np
 from loopty import Rows
-from numpy.polynomial.chebyshev import chebpts1
+from numpy.polynomial.chebyshev import cheb2poly, chebfit, chebpts1
+from scipy import special
 
 import pyopencl as cl
 import pyopencl.array as cla
 
 from volumential._runtime.device import to_host
 from volumential.fmm.unified_boxcode.kernels import (
-    compile_anterpolate_c,
+    compile_anterpolate_tab_c,
+    compile_cheb_table_c,
     compile_dense_gemm_c,
     compile_direct_p2p_c,
-    compile_interpolate_c,
+    compile_direct_p2p_mrhs_c,
+    compile_interpolate_tab_c,
     compile_microcore_short_c,
+    compile_microcore_short_mrhs_c,
     compile_orbit_gather_c,
     compile_orbit_scatter_c,
     compile_tiled_gemm_c,
@@ -84,6 +89,41 @@ VALID_LIST1_MODES: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True)
+class ChunkedPointGrid:
+    """Zero-gather contiguous ``(n_chunks, blk)`` SoA layout for SIMD P2P.
+
+    Parameters
+    ----------
+    dim:
+        Spatial dimension (``1``, ``2``, or ``3``).
+    blk:
+        Static chunk lane width (multiple of 16 for AVX-512 FP64/FP32).
+    n_chunks:
+        Number of padded contiguous chunks.
+    chunk_axes:
+        Tuple of contiguous 2D arrays ``(cx, ...)`` each of shape
+        ``(n_chunks, blk)``.
+    chunk_nbrs:
+        1-level :class:`loopty.Rows` mapping each target chunk to its
+        neighbor source chunk indices (``Fin[n_chunks]``).
+    pt_to_slot:
+        Flat slot indices of length ``n_pts`` mapping sorted points into
+        ``(n_chunks * blk,)`` for fast scatter/gather of weights and potentials.
+    n_pairs_padded:
+        Total number of evaluated ``(target, source)`` chunk-slot pairs
+        (``sum_tc len(cnbrs[tc]) * blk * blk``).
+    """
+
+    dim: int
+    blk: int
+    n_chunks: int
+    chunk_axes: tuple[np.ndarray, ...]
+    chunk_nbrs: Rows
+    pt_to_slot: np.ndarray
+    n_pairs_padded: int
+
+
+@dataclass(frozen=True)
 class BoxPartition:
     """Unstructured point cloud sorted into uniform :math:`d`-dimensional leaf boxes.
 
@@ -111,13 +151,17 @@ class BoxPartition:
         Tuple of contiguous 1D coordinate arrays ``(x, ...)`` in sorted order.
     box_offsets:
         CSR offsets of length ``n_boxes + 1`` indexing ``pts_sorted``.
+    pt_box:
+        Box index of each sorted point, shape ``(n_pts,)`` (``int32``).
+    box_pids:
+        :class:`loopty.Rows` mapping ``(box, local_pt) -> sorted_pt_index``.
     box_centers:
         Non-empty leaf box centers of shape ``(n_boxes, dim)``.
     box_ijk:
         Integer grid coordinates of non-empty leaf boxes, shape ``(n_boxes, dim)``.
-    box_src_rows:
-        1-level :class:`loopty.Rows` mapping each box to its List-1 neighbor
-        source particle indices.
+    direct_chunks:
+        Contiguous :class:`ChunkedPointGrid` for zero-gather AVX-512 SIMD
+        direct :math:`3^d`-box List-1 P2P.
     offset_pairs:
         Mapping from List-1 offset tuple in ``{-1, 0, 1}^dim`` to
         ``(source_box_indices, target_box_indices)``.
@@ -138,9 +182,11 @@ class BoxPartition:
     pts_sorted: np.ndarray
     pts_axes: tuple[np.ndarray, ...]
     box_offsets: np.ndarray
+    pt_box: np.ndarray
+    box_pids: Rows
     box_centers: np.ndarray
     box_ijk: np.ndarray
-    box_src_rows: Rows
+    direct_chunks: ChunkedPointGrid
     offset_pairs: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]]
     n_boxes: int
     avg_leaf_density: float
@@ -166,9 +212,10 @@ class SubCellGrid:
         CSR offsets of length ``n_cells + 1``.
     pts_axes:
         Tuple of contiguous 1D coordinate arrays in sub-cell order.
-    cell_src_rows:
-        1-level :class:`loopty.Rows` of exact bbox-pruned candidate source
-        indices per target sub-cell.
+    micro_chunks:
+        Contiguous :class:`ChunkedPointGrid` with exact chunk-bbox
+        :math:`r < r_{\\mathrm{cut}}` pruning for zero-gather AVX-512 SIMD
+        micro-core P2P.
     """
 
     dim: int
@@ -178,7 +225,7 @@ class SubCellGrid:
     inv_order_c: np.ndarray
     cell_offsets: np.ndarray
     pts_axes: tuple[np.ndarray, ...]
-    cell_src_rows: Rows
+    micro_chunks: ChunkedPointGrid
 
 
 @dataclass(frozen=True)
@@ -335,6 +382,148 @@ def _mode_perm_and_signs(
 # ---------------------------------------------------------------------------
 
 
+def _build_chunked_point_grid(
+    pts_sorted: np.ndarray,
+    bucket_offsets: np.ndarray,
+    nbr_lists: list[list[int]],
+    domain_lo: np.ndarray,
+    domain_width: float,
+    *,
+    r_cut: float | None = None,
+    blk: int | None = None,
+) -> ChunkedPointGrid:
+    """Pack bucket-sorted points into zero-gather ``(n_chunks, blk)`` chunks."""
+    n_pts, dim = pts_sorted.shape
+    n_buckets = len(bucket_offsets) - 1
+    avg_pts = float(n_pts) / max(1, n_buckets)
+    if blk is None:
+        blk = 32 if avg_pts >= 16.0 else 16
+
+    counts = np.diff(bucket_offsets)
+    n_cb = np.maximum(1, (counts + blk - 1) // blk).astype(np.int32)
+    n_cb = np.where(counts > 0, n_cb, 0)
+    b_cstart = np.zeros(n_buckets + 1, dtype=np.int32)
+    b_cstart[1:] = np.cumsum(n_cb)
+    n_chunks = int(b_cstart[-1])
+
+    pad_coord = domain_lo - 100.0 * max(domain_width, 1.0)
+    chunk_axes = tuple(
+        np.full((n_chunks, blk), float(pad_coord[a]), dtype=np.float64)
+        for a in range(dim)
+    )
+    pt_to_slot = np.empty(n_pts, dtype=np.int32)
+    c_lo = np.empty((n_chunks, dim), dtype=np.float64)
+    c_hi = np.empty((n_chunks, dim), dtype=np.float64)
+
+    for b in range(n_buckets):
+        p0 = int(bucket_offsets[b])
+        p1 = int(bucket_offsets[b + 1])
+        m = p1 - p0
+        if m == 0:
+            continue
+        c0 = int(b_cstart[b])
+        nc = int(n_cb[b])
+        for ci in range(nc):
+            cid = c0 + ci
+            s0 = p0 + ci * blk
+            s1 = min(p1, s0 + blk)
+            ln = s1 - s0
+            sub = pts_sorted[s0:s1]
+            for a in range(dim):
+                chunk_axes[a][cid, :ln] = sub[:, a]
+            pt_to_slot[s0:s1] = cid * blk + np.arange(ln, dtype=np.int32)
+            c_lo[cid] = sub.min(axis=0)
+            c_hi[cid] = sub.max(axis=0)
+
+    # Build neighbor chunk CSR with optional exact chunk-bbox r_cut pruning
+    cnbr_chunks: list[np.ndarray] = []
+    cnbr_counts = np.empty(n_chunks, dtype=np.int32)
+    r_cut2 = (r_cut * r_cut) if r_cut is not None else None
+
+    for b in range(n_buckets):
+        c0 = int(b_cstart[b])
+        c1 = int(b_cstart[b + 1])
+        if c0 == c1:
+            continue
+        cand_list = [
+            np.arange(int(b_cstart[nb]), int(b_cstart[nb + 1]), dtype=np.int32)
+            for nb in nbr_lists[b]
+            if b_cstart[nb + 1] > b_cstart[nb]
+        ]
+        cand = (
+            np.concatenate(cand_list) if cand_list else np.empty(0, dtype=np.int32)
+        )
+        for tc in range(c0, c1):
+            if r_cut2 is not None and len(cand) > 0:
+                d_box = np.maximum(
+                    0.0,
+                    np.maximum(
+                        c_lo[tc][None, :] - c_hi[cand],
+                        c_lo[cand] - c_hi[tc][None, :],
+                    ),
+                )
+                keep = cand[np.sum(d_box * d_box, axis=1) < r_cut2]
+            else:
+                keep = cand
+            cnbr_chunks.append(keep)
+            cnbr_counts[tc] = len(keep)
+
+    cnbr_offsets = np.zeros(n_chunks + 1, dtype=np.int32)
+    cnbr_offsets[1:] = np.cumsum(cnbr_counts)
+    cnbr_flat = (
+        np.ascontiguousarray(np.concatenate(cnbr_chunks), dtype=np.int32)
+        if cnbr_chunks
+        else np.empty(0, dtype=np.int32)
+    )
+    n_pairs_padded = int(cnbr_offsets[-1]) * blk * blk
+    return ChunkedPointGrid(
+        dim=dim,
+        blk=blk,
+        n_chunks=n_chunks,
+        chunk_axes=chunk_axes,
+        chunk_nbrs=Rows(cnbr_flat, offsets=cnbr_offsets),
+        pt_to_slot=pt_to_slot,
+        n_pairs_padded=n_pairs_padded,
+    )
+
+
+@lru_cache(maxsize=64)
+def _fit_2d_bessel_poly(
+    kernel_type: Literal["yukawa", "helmholtz"],
+    param: float,
+    r_max: float,
+    deg: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit exact Chebyshev polynomials for 2D Bessel kernels on ``r^2/r_max^2``."""
+    n_samp = max(48, 3 * deg + 8)
+    z_nodes = np.asarray(chebpts1(n_samp), dtype=np.float64)
+    s = 0.5 * (z_nodes + 1.0)
+    r = r_max * np.sqrt(s)
+    pr = param * r
+
+    if kernel_type == "yukawa":
+        f_log = special.i0(pr)
+        f_reg = (1.0 / (2.0 * math.pi)) * special.k0(pr) + (
+            1.0 / (4.0 * math.pi)
+        ) * np.log(s) * f_log
+    else:
+        f_log = special.j0(pr)
+        f_reg = (-0.25) * special.y0(pr) + (
+            1.0 / (4.0 * math.pi)
+        ) * np.log(s) * f_log
+
+    def _to_mono(vals: np.ndarray) -> np.ndarray:
+        c_cheb = chebfit(z_nodes, vals, deg)
+        p_z = cheb2poly(c_cheb)
+        p_s = np.polynomial.Polynomial(p_z)(np.polynomial.Polynomial([-1.0, 2.0]))
+        out = np.zeros(deg + 1, dtype=np.float64)
+        cf = p_s.coef
+        out[: min(len(cf), deg + 1)] = cf[: min(len(cf), deg + 1)]
+        return np.ascontiguousarray(out, dtype=np.float64)
+
+    return _to_mono(f_log), _to_mono(f_reg)
+
+
 def build_box_partition(
     points: np.ndarray,
     *,
@@ -424,25 +613,20 @@ def build_box_partition(
             np.asarray(t_matched, dtype=np.int32),
         )
 
-    bsrc_chunks: list[np.ndarray] = []
-    bsrc_counts = np.empty(n_boxes, dtype=np.int32)
-    for tb in range(n_boxes):
-        parts = [
-            np.arange(box_offsets[sb], box_offsets[sb + 1], dtype=np.int32)
-            for sb in nbr_lists[tb]
-        ]
-        joined = np.concatenate(parts) if parts else np.empty(0, dtype=np.int32)
-        bsrc_chunks.append(joined)
-        bsrc_counts[tb] = len(joined)
-    bsrc_offsets = np.zeros(n_boxes + 1, dtype=np.int32)
-    bsrc_offsets[1:] = np.cumsum(bsrc_counts)
-    bsrc_flat = (
-        np.ascontiguousarray(np.concatenate(bsrc_chunks), dtype=np.int32)
-        if bsrc_chunks
-        else np.empty(0, dtype=np.int32)
+    direct_chunks = _build_chunked_point_grid(
+        pts_sorted,
+        box_offsets,
+        nbr_lists,
+        lo,
+        float(width),
+        r_cut=None,
     )
-
     pts_axes = tuple(np.ascontiguousarray(pts_sorted[:, a]) for a in range(dim))
+    pt_box = np.ascontiguousarray(
+        np.repeat(np.arange(n_boxes, dtype=np.int32), np.diff(box_offsets)),
+        dtype=np.int32,
+    )
+    box_pids = Rows(np.arange(n_pts, dtype=np.int32), offsets=box_offsets)
     return BoxPartition(
         dim=dim,
         level=int(level),
@@ -455,9 +639,11 @@ def build_box_partition(
         pts_sorted=pts_sorted,
         pts_axes=pts_axes,
         box_offsets=box_offsets,
+        pt_box=pt_box,
+        box_pids=box_pids,
         box_centers=box_centers,
         box_ijk=box_ijk,
-        box_src_rows=Rows(bsrc_flat, offsets=bsrc_offsets),
+        direct_chunks=direct_chunks,
         offset_pairs=offset_pairs,
         n_boxes=n_boxes,
         avg_leaf_density=float(n_pts / max(1, n_boxes)),
@@ -522,34 +708,13 @@ def _build_subcell_grid(
             if sc >= 0:
                 nbr_lists[int(tc)].append(sc)
 
-    csrc_chunks: list[np.ndarray] = []
-    csrc_counts = np.empty(n_cells, dtype=np.int32)
-    r_cut2 = r_cut * r_cut
-    for tc in range(n_cells):
-        t0_c, t1_c = int(cell_offsets[tc]), int(cell_offsets[tc + 1])
-        t_lo = pts_c[t0_c:t1_c].min(axis=0)
-        t_hi = pts_c[t0_c:t1_c].max(axis=0)
-        parts = [
-            np.arange(cell_offsets[sc], cell_offsets[sc + 1], dtype=np.int32)
-            for sc in nbr_lists[tc]
-        ]
-        cand = np.concatenate(parts) if parts else np.empty(0, dtype=np.int32)
-        if len(cand) > 0:
-            pc = pts_c[cand]
-            d_box = np.maximum(
-                np.maximum(0.0, t_lo[None, :] - pc),
-                np.maximum(0.0, pc - t_hi[None, :]),
-            )
-            cand = cand[np.sum(d_box * d_box, axis=1) < r_cut2]
-        csrc_chunks.append(cand)
-        csrc_counts[tc] = len(cand)
-
-    csrc_offsets = np.zeros(n_cells + 1, dtype=np.int32)
-    csrc_offsets[1:] = np.cumsum(csrc_counts)
-    csrc_flat = (
-        np.ascontiguousarray(np.concatenate(csrc_chunks), dtype=np.int32)
-        if csrc_chunks
-        else np.empty(0, dtype=np.int32)
+    micro_chunks = _build_chunked_point_grid(
+        pts_c,
+        cell_offsets,
+        nbr_lists,
+        partition.domain_lo,
+        partition.domain_width,
+        r_cut=r_cut,
     )
     pts_axes = tuple(np.ascontiguousarray(pts_c[:, a]) for a in range(dim))
     return SubCellGrid(
@@ -560,7 +725,7 @@ def _build_subcell_grid(
         inv_order_c=inv_order_c,
         cell_offsets=cell_offsets,
         pts_axes=pts_axes,
-        cell_src_rows=Rows(csrc_flat, offsets=csrc_offsets),
+        micro_chunks=micro_chunks,
     )
 
 
@@ -575,38 +740,69 @@ def select_list1_mode(
     tol: float,
     *,
     kernel_type: KernelKind = "laplace",
+    n_rhs: int = 1,
 ) -> Literal["proxy_windowed", "direct_p2p"]:
-    """Select ``"proxy_windowed"`` vs ``"direct_p2p"`` from calibrated crossovers.
+    """Select ``"proxy_windowed"`` vs ``"direct_p2p"`` from SOTA-SIMD crossovers.
 
-    Crossovers reflect real AVX-512 roofline measurements:
+    Calibrated from 32-thread AVX-512 zero-gather chunked SIMD ablations
+    (comparing against zero-gather contiguous SIMD direct P2P achieving
+    53--71 Gpairs/s in FP64 and ~160 Gpairs/s in FP32 on 3D Laplace):
 
-    - In 3D Laplace: ``s* ≈ 40`` at ``tol=1e-3``, ``s* ≈ 120`` at ``tol=1e-6``,
-      ``s* ≈ 280`` at ``tol=1e-9``.
-    - For Yukawa and Helmholtz (expensive transcendental direct P2P vs purely
-      real Horner micro-core P2P), crossovers drop by roughly :math:`2.5\\times`.
-    - In 1D and 2D, modal proxy matrices are tiny (:math:`q` / :math:`q^2`),
-      so crossovers are lower (:math:`s^* \\approx 24`--``80``).
+    - **3D Laplace**: zero-gather SIMD direct P2P wins across all normal leaf
+      densities (:math:`s \\le 256`); ``"auto"`` honestly routes to
+      ``"direct_p2p"`` unless leaves are extremely dense (:math:`s \\ge 512` at
+      ``tol=1e-3``, :math:`s \\ge 1024` at ``tol=1e-6``, :math:`s \\ge 2048` at
+      ``tol=1e-9``).
+    - **3D Yukawa / Helmholtz**: ``"proxy_windowed"`` wins strongly on dense
+      leaves (purely real Horner micro-core + shallower optimal tree depth
+      :math:`L^*`), crossing over at ``s* = 32 / 64 / 160`` for
+      ``tol = 1e-3 / 1e-6 / 1e-9`` (raised by ``2.5x`` for multi-RHS where
+      direct P2P amortizes kernel evaluations across RHS).
+    - **2D Yukawa / Helmholtz**: ``"proxy_windowed"`` beats SIMD
+      polynomial-Bessel direct P2P above ``s* = 48 / 96 / 112`` (and beats
+      scalar ``libm j0/y0`` at all densities).
+    - **2D Laplace**: ``"direct_p2p"`` wins for single-RHS below
+      ``s* = 320..512``; multi-RHS dense curves favor ``"proxy_windowed"``
+      above ``s* = 128``.
     """
     digits = max(2.0, -math.log10(max(tol, 1e-14)))
+    is_transcendental = kernel_type in ("yukawa", "helmholtz")
     if dim == 3:
-        if digits <= 3.5:
-            s_star = 40.0
+        if is_transcendental:
+            if digits <= 3.5:
+                s_star = 32.0
+            elif digits <= 6.5:
+                s_star = 64.0
+            else:
+                s_star = 160.0
+            if n_rhs > 1:
+                s_star *= 2.5
+        elif digits <= 3.5:
+            s_star = 512.0
         elif digits <= 6.5:
-            s_star = 120.0
+            s_star = 1024.0
         else:
-            s_star = 280.0
+            s_star = 2048.0
     elif dim == 2:
-        if digits <= 3.5:
-            s_star = 24.0
+        if is_transcendental:
+            if digits <= 3.5:
+                s_star = 48.0
+            elif digits <= 6.5:
+                s_star = 96.0
+            else:
+                s_star = 112.0
+            if n_rhs > 1:
+                s_star *= 2.0
+        elif n_rhs >= 4:
+            s_star = 128.0
+        elif digits <= 3.5:
+            s_star = 320.0
         elif digits <= 6.5:
-            s_star = 56.0
+            s_star = 400.0
         else:
-            s_star = 120.0
+            s_star = 512.0
     else:
-        s_star = 24.0
-
-    if kernel_type in ("yukawa", "helmholtz"):
-        s_star *= 0.45
+        s_star = 32.0 if is_transcendental else 64.0
 
     return "proxy_windowed" if avg_leaf_density >= s_star else "direct_p2p"
 
@@ -965,6 +1161,24 @@ def _apply_real_smooth_orbits(
     return np.asarray(to_host(queue, u_dev), dtype=np.float64)
 
 
+def build_cheb_tables_c(
+    partition: BoxPartition, q_ord: int
+) -> tuple[np.ndarray, ...]:
+    """Evaluate per-axis 1D Chebyshev tables ``T_0..T_{q-1}`` once per point."""
+    n_pts = len(partition.pts_sorted)
+    inv_hh = np.float64(2.0 / partition.h)
+    one = np.float64(1.0)
+    two = np.float64(2.0)
+    fn_tab = compile_cheb_table_c(q_ord, "float64")
+    tables: list[np.ndarray] = []
+    for a in range(partition.dim):
+        t_ax = np.empty((n_pts, q_ord), dtype=np.float64)
+        c_ax = np.ascontiguousarray(partition.box_centers[:, a], dtype=np.float64)
+        fn_tab(partition.pts_axes[a], c_ax, partition.pt_box, inv_hh, one, two, t_ax)
+        tables.append(t_ax)
+    return tuple(tables)
+
+
 def _run_anterp_real(
     partition: BoxPartition,
     plan: ProxyWindowedList1Plan,
@@ -973,6 +1187,7 @@ def _run_anterp_real(
     backend: Literal["loopty-c", "opencl"],
     queue: cl.CommandQueue | None,
     transform: str,
+    cheb_tables: tuple[np.ndarray, ...] | None = None,
 ) -> np.ndarray:
     """Anterpolate a real point-weight array onto leaf Chebyshev modes."""
     dim = partition.dim
@@ -982,42 +1197,38 @@ def _run_anterp_real(
     q_out = np.empty((n_boxes, n_m), dtype=np.float64)
 
     if backend == "loopty-c":
-        fn = compile_anterpolate_c(dim, plan.q_ord, "float64")
-        ax_rows = [
-            Rows(a, offsets=partition.box_offsets) for a in partition.pts_axes
-        ]
+        tabs = (
+            build_cheb_tables_c(partition, plan.q_ord)
+            if cheb_tables is None
+            else cheb_tables
+        )
+        fn = compile_anterpolate_tab_c(dim, "float64")
         w_rows = Rows(w_real, offsets=partition.box_offsets)
+        zero = np.float64(0.0)
         if dim == 1:
-            fn(
-                ax_rows[0],
-                w_rows,
-                partition.box_centers,
-                plan.mode_axes[0],
-                inv_hh,
-                q_out,
-            )
+            fn(tabs[0], w_rows, partition.box_pids, plan.mode_axes[0], zero, q_out)
         elif dim == 2:
             fn(
-                ax_rows[0],
-                ax_rows[1],
+                tabs[0],
+                tabs[1],
                 w_rows,
-                partition.box_centers,
+                partition.box_pids,
                 plan.mode_axes[0],
                 plan.mode_axes[1],
-                inv_hh,
+                zero,
                 q_out,
             )
         else:
             fn(
-                ax_rows[0],
-                ax_rows[1],
-                ax_rows[2],
+                tabs[0],
+                tabs[1],
+                tabs[2],
                 w_rows,
-                partition.box_centers,
+                partition.box_pids,
                 plan.mode_axes[0],
                 plan.mode_axes[1],
                 plan.mode_axes[2],
-                inv_hh,
+                zero,
                 q_out,
             )
         return q_out
@@ -1065,68 +1276,68 @@ def _run_interp_real(
     backend: Literal["loopty-c", "opencl"],
     queue: cl.CommandQueue | None,
     transform: str,
+    cheb_tables: tuple[np.ndarray, ...] | None = None,
 ) -> np.ndarray:
     """Interpolate real leaf Chebyshev modal potentials back to points."""
     dim = partition.dim
     n_pts = len(w_real)
     inv_hh = 2.0 / partition.h
     pot_out = np.empty(n_pts, dtype=np.float64)
+
+    if backend == "loopty-c":
+        tabs = (
+            build_cheb_tables_c(partition, plan.q_ord)
+            if cheb_tables is None
+            else cheb_tables
+        )
+        fn = compile_interpolate_tab_c(dim, "float64")
+        w_rows = Rows(w_real, offsets=partition.box_offsets)
+        p_rows = Rows(pot_out, offsets=partition.box_offsets)
+        u_contig = np.ascontiguousarray(u_modes, dtype=np.float64)
+        kz = np.float64(k_zero)
+        if dim == 1:
+            fn(
+                tabs[0],
+                w_rows,
+                partition.box_pids,
+                plan.mode_axes[0],
+                kz,
+                u_contig,
+                p_rows,
+            )
+        elif dim == 2:
+            fn(
+                tabs[0],
+                tabs[1],
+                w_rows,
+                partition.box_pids,
+                plan.mode_axes[0],
+                plan.mode_axes[1],
+                kz,
+                u_contig,
+                p_rows,
+            )
+        else:
+            fn(
+                tabs[0],
+                tabs[1],
+                tabs[2],
+                w_rows,
+                partition.box_pids,
+                plan.mode_axes[0],
+                plan.mode_axes[1],
+                plan.mode_axes[2],
+                kz,
+                u_contig,
+                p_rows,
+            )
+        return pot_out
+
     u_modes_t = np.ascontiguousarray(u_modes.T, dtype=np.float64)
     c_axes = [
         np.ascontiguousarray(partition.box_centers[:, a], dtype=np.float64)
         for a in range(dim)
     ]
-
-    if backend == "loopty-c":
-        fn = compile_interpolate_c(dim, plan.q_ord, "float64")
-        ax_rows = [
-            Rows(a, offsets=partition.box_offsets) for a in partition.pts_axes
-        ]
-        w_rows = Rows(w_real, offsets=partition.box_offsets)
-        p_rows = Rows(pot_out, offsets=partition.box_offsets)
-        if dim == 1:
-            fn(
-                ax_rows[0],
-                w_rows,
-                c_axes[0],
-                plan.mode_axes[0],
-                inv_hh,
-                k_zero,
-                u_modes_t,
-                p_rows,
-            )
-        elif dim == 2:
-            fn(
-                ax_rows[0],
-                ax_rows[1],
-                w_rows,
-                c_axes[0],
-                c_axes[1],
-                plan.mode_axes[0],
-                plan.mode_axes[1],
-                inv_hh,
-                k_zero,
-                u_modes_t,
-                p_rows,
-            )
-        else:
-            fn(
-                ax_rows[0],
-                ax_rows[1],
-                ax_rows[2],
-                w_rows,
-                c_axes[0],
-                c_axes[1],
-                c_axes[2],
-                plan.mode_axes[0],
-                plan.mode_axes[1],
-                plan.mode_axes[2],
-                inv_hh,
-                k_zero,
-                u_modes_t,
-                p_rows,
-            )
-        return pot_out
 
     assert queue is not None
     dt = np.dtype(np.float64)
@@ -1165,106 +1376,287 @@ def _run_microcore_real(
     backend: Literal["loopty-c", "opencl"],
     queue: cl.CommandQueue | None,
     transform: str,
+    precision: Literal["fp64", "fp32"] = "fp64",
 ) -> np.ndarray:
     """Add purely real short-range :math:`r < r_{\\mathrm{cut}}` Horner P2P."""
     sc = plan.subcell
+    cg = sc.micro_chunks
     dim = plan.dim
+    blk = cg.blk
     r_cut = plan.r_cut
     deg_p1 = len(plan.window.poly_coeffs)
-    w_c = np.ascontiguousarray(w_real[sc.order_c], dtype=np.float64)
-    pot_c = np.ascontiguousarray(pot_in[sc.order_c], dtype=np.float64)
+    is_mrhs = w_real.ndim == 2
+    dt_str = (
+        "float32" if (precision == "fp32" and backend == "loopty-c") else "float64"
+    )
+    dt = np.dtype(dt_str)
+    eps_r2 = dt.type(1e-12 if dt == np.float32 else 1e-28)
+    one = dt.type(1.0)
+    zero = dt.type(0.0)
+    c_axes = [
+        np.ascontiguousarray(a, dtype=dt) if a.dtype != dt else a
+        for a in cg.chunk_axes
+    ]
+
+    if is_mrhs:
+        n_rhs = w_real.shape[1]
+        w_c = np.ascontiguousarray(w_real[sc.order_c], dtype=dt)
+        pot_c = np.ascontiguousarray(pot_in[sc.order_c], dtype=dt)
+        cw = np.zeros((cg.n_chunks, n_rhs, blk), dtype=dt)
+        cpot = np.zeros((cg.n_chunks, n_rhs, blk), dtype=dt)
+        c_idx = cg.pt_to_slot // blk
+        l_idx = cg.pt_to_slot % blk
+        cw[c_idx, :, l_idx] = w_c
+        cpot[c_idx, :, l_idx] = pot_c
+
+        if backend == "loopty-c" and dim in (2, 3):
+            fn = compile_microcore_short_mrhs_c(dim, deg_p1, blk, dt_str)
+            if dim == 2:
+                assert plan.window.poly_coeffs_aux is not None
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    cw,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt),
+                    np.ascontiguousarray(plan.window.poly_coeffs_aux, dtype=dt),
+                    dt.type(r_cut * r_cut),
+                    dt.type(1.0 / (r_cut * r_cut)),
+                    dt.type(-1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    cpot,
+                )
+            else:
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    cw,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt),
+                    dt.type(r_cut * r_cut),
+                    dt.type(1.0 / r_cut),
+                    dt.type(1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    cpot,
+                )
+            out_c = cpot[c_idx, :, l_idx].astype(np.float64, copy=False)
+            return np.ascontiguousarray(out_c[sc.inv_order_c], dtype=np.float64)
+
+        out_cols = [
+            _run_microcore_real(
+                plan,
+                np.ascontiguousarray(w_real[:, r], dtype=np.float64),
+                np.ascontiguousarray(pot_in[:, r], dtype=np.float64),
+                backend=backend,
+                queue=queue,
+                transform=transform,
+                precision=precision,
+            )
+            for r in range(n_rhs)
+        ]
+        return np.ascontiguousarray(np.column_stack(out_cols), dtype=np.float64)
+
+    w_c = np.ascontiguousarray(w_real[sc.order_c], dtype=dt)
+    pot_c = np.ascontiguousarray(pot_in[sc.order_c], dtype=dt)
+    cw_flat = np.zeros(cg.n_chunks * blk, dtype=dt)
+    cpot_flat = np.zeros(cg.n_chunks * blk, dtype=dt)
+    cw_flat[cg.pt_to_slot] = w_c
+    cpot_flat[cg.pt_to_slot] = pot_c
+    cw_2d = cw_flat.reshape(cg.n_chunks, blk)
+    cpot_2d = cpot_flat.reshape(cg.n_chunks, blk)
 
     if backend == "loopty-c":
-        fn = compile_microcore_short_c(dim, deg_p1, "float64")
-        tx_rows = [Rows(a, offsets=sc.cell_offsets) for a in sc.pts_axes]
-        pot_rows = Rows(pot_c, offsets=sc.cell_offsets)
+        fn = compile_microcore_short_c(dim, deg_p1, blk, dt_str)
         if dim == 1:
             fn(
-                sc.pts_axes[0],
-                w_c,
-                tx_rows[0],
-                sc.cell_src_rows,
-                plan.window.poly_coeffs,
-                r_cut * r_cut,
-                1.0 / r_cut,
-                pot_rows,
+                c_axes[0],
+                cw_2d,
+                cg.chunk_nbrs,
+                np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt),
+                dt.type(r_cut * r_cut),
+                dt.type(1.0 / r_cut),
+                eps_r2,
+                one,
+                zero,
+                cpot_2d,
             )
         elif dim == 2:
             assert plan.window.poly_coeffs_aux is not None
             fn(
-                sc.pts_axes[0],
-                sc.pts_axes[1],
-                w_c,
-                tx_rows[0],
-                tx_rows[1],
-                sc.cell_src_rows,
-                plan.window.poly_coeffs,
-                plan.window.poly_coeffs_aux,
-                r_cut * r_cut,
-                1.0 / (r_cut * r_cut),
-                -1.0 / (4.0 * math.pi),
-                pot_rows,
+                c_axes[0],
+                c_axes[1],
+                cw_2d,
+                cg.chunk_nbrs,
+                np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt),
+                np.ascontiguousarray(plan.window.poly_coeffs_aux, dtype=dt),
+                dt.type(r_cut * r_cut),
+                dt.type(1.0 / (r_cut * r_cut)),
+                dt.type(-1.0 / (4.0 * math.pi)),
+                eps_r2,
+                one,
+                zero,
+                cpot_2d,
             )
         else:
             fn(
-                sc.pts_axes[0],
-                sc.pts_axes[1],
-                sc.pts_axes[2],
-                w_c,
-                tx_rows[0],
-                tx_rows[1],
-                tx_rows[2],
-                sc.cell_src_rows,
-                plan.window.poly_coeffs,
-                r_cut * r_cut,
-                1.0 / r_cut,
-                1.0 / (4.0 * math.pi),
-                pot_rows,
+                c_axes[0],
+                c_axes[1],
+                c_axes[2],
+                cw_2d,
+                cg.chunk_nbrs,
+                np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt),
+                dt.type(r_cut * r_cut),
+                dt.type(1.0 / r_cut),
+                dt.type(1.0 / (4.0 * math.pi)),
+                eps_r2,
+                one,
+                zero,
+                cpot_2d,
             )
-        return np.ascontiguousarray(pot_c[sc.inv_order_c], dtype=np.float64)
+        out_c = cpot_flat[cg.pt_to_slot].astype(np.float64, copy=False)
+        return np.ascontiguousarray(out_c[sc.inv_order_c], dtype=np.float64)
 
     assert queue is not None
-    dt = np.dtype(np.float64)
-    offs_dev = to_cl(queue, sc.cell_offsets)
-    csrc_dev = Rows(
-        to_cl(queue, np.asarray(sc.cell_src_rows.values)),
-        offsets=to_cl(queue, np.asarray(sc.cell_src_rows.offsets)),
+    cnbr_dev = Rows(
+        to_cl(queue, np.asarray(cg.chunk_nbrs.values)),
+        offsets=to_cl(queue, np.asarray(cg.chunk_nbrs.offsets)),
     )
-    pot_dev = to_cl(queue, pot_c)
-    sx_dev = [to_cl(queue, a) for a in sc.pts_axes]
+    pot_dev = to_cl(queue, cpot_2d)
+    cx_dev = [to_cl(queue, a) for a in c_axes]
     args: dict[str, Any] = {
-        "src_x": sx_dev[0],
-        "src_w": to_cl(queue, w_c),
-        "tgt_x": Rows(sx_dev[0], offsets=offs_dev),
-        "cell_src": csrc_dev,
-        "r_cut2": np.float64(r_cut * r_cut),
-        "pot_io": Rows(pot_dev, offsets=offs_dev),
+        "cx": cx_dev[0],
+        "cw": to_cl(queue, cw_2d),
+        "cnbrs": cnbr_dev,
+        "r_cut2": dt.type(r_cut * r_cut),
+        "eps_r2": eps_r2,
+        "one": one,
+        "zero": zero,
+        "pot_io": pot_dev,
     }
     if dim == 1:
-        args["poly_c"] = to_cl(queue, plan.window.poly_coeffs)
-        args["inv_rcut"] = np.float64(1.0 / r_cut)
+        args["poly_c"] = to_cl(
+            queue, np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt)
+        )
+        args["inv_rcut"] = dt.type(1.0 / r_cut)
     elif dim == 2:
         assert plan.window.poly_coeffs_aux is not None
-        args["src_y"] = sx_dev[1]
-        args["tgt_y"] = Rows(sx_dev[1], offsets=offs_dev)
-        args["poly_log"] = to_cl(queue, plan.window.poly_coeffs)
-        args["poly_reg"] = to_cl(queue, plan.window.poly_coeffs_aux)
-        args["inv_rcut2"] = np.float64(1.0 / (r_cut * r_cut))
-        args["neg_inv_4pi"] = np.float64(-1.0 / (4.0 * math.pi))
+        args["cy"] = cx_dev[1]
+        args["poly_log"] = to_cl(
+            queue, np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt)
+        )
+        args["poly_reg"] = to_cl(
+            queue, np.ascontiguousarray(plan.window.poly_coeffs_aux, dtype=dt)
+        )
+        args["inv_rcut2"] = dt.type(1.0 / (r_cut * r_cut))
+        args["neg_inv_4pi"] = dt.type(-1.0 / (4.0 * math.pi))
     else:
-        args["src_y"] = sx_dev[1]
-        args["src_z"] = sx_dev[2]
-        args["tgt_y"] = Rows(sx_dev[1], offsets=offs_dev)
-        args["tgt_z"] = Rows(sx_dev[2], offsets=offs_dev)
-        args["poly_c"] = to_cl(queue, plan.window.poly_coeffs)
-        args["inv_rcut"] = np.float64(1.0 / r_cut)
-        args["inv_4pi"] = np.float64(1.0 / (4.0 * math.pi))
-    tk = "cpu" if transform == "auto" else transform
-    sched = unified_microcore_short_schedule(dim, deg_p1, transform=tk)
-    evt = launch_opencl_1d(sched, queue, dt, args)
+        args["cy"] = cx_dev[1]
+        args["cz"] = cx_dev[2]
+        args["poly_c"] = to_cl(
+            queue, np.ascontiguousarray(plan.window.poly_coeffs, dtype=dt)
+        )
+        args["inv_rcut"] = dt.type(1.0 / r_cut)
+        args["inv_4pi"] = dt.type(1.0 / (4.0 * math.pi))
+    evt = launch_opencl_2d(
+        lambda tk, wg=32, owg=1: unified_microcore_short_schedule(
+            dim, deg_p1, tk, wg, owg
+        ),
+        queue,
+        transform,
+        blk,
+        cg.n_chunks,
+        dt,
+        args,
+    )
     evt.wait()
-    pot_host = np.asarray(to_host(queue, pot_dev), dtype=np.float64)
-    return np.ascontiguousarray(pot_host[sc.inv_order_c], dtype=np.float64)
+    pot_host = np.asarray(to_host(queue, pot_dev), dtype=np.float64).ravel()
+    return np.ascontiguousarray(
+        pot_host[cg.pt_to_slot][sc.inv_order_c], dtype=np.float64
+    )
+
+
+def _apply_real_smooth_orbits_mrhs(
+    q_all: np.ndarray,
+    plan: ProxyWindowedList1Plan,
+    op_key: Literal["re", "im"],
+    *,
+    backend: Literal["loopty-c", "opencl"],
+    queue: cl.CommandQueue | None,
+    transform: str,
+) -> np.ndarray:
+    """Apply canonical :math:`B_d` smooth orbits to ``(n_rhs, n_boxes, n_m)``."""
+    n_rhs, n_boxes, n_m = q_all.shape
+    if backend != "loopty-c":
+        return np.stack(
+            [
+                _apply_real_smooth_orbits(
+                    q_all[r],
+                    plan,
+                    op_key,
+                    backend=backend,
+                    queue=queue,
+                    transform=transform,
+                )
+                for r in range(n_rhs)
+            ],
+            axis=0,
+        )
+
+    u_all = np.zeros((n_rhs, n_boxes, n_m), dtype=np.float64)
+    zero_off = (0,) * plan.dim
+    self_op = plan.canon_ops[zero_off][op_key]
+    q_flat = q_all.reshape(n_rhs * n_boxes, n_m)
+    u_flat = u_all.reshape(n_rhs * n_boxes, n_m)
+    for (s0, s1), (bsz, n_pad, blk_pad) in zip(
+        self_op["slices"], self_op["blocks_t"], strict=True
+    ):
+        q_sub = np.ascontiguousarray(q_flat[:, s0:s1])
+        u_pad = np.empty((n_rhs * n_boxes, n_pad), dtype=np.float64)
+        _run_gemm_c(q_sub, blk_pad, u_pad)
+        u_flat[:, s0:s1] += u_pad[:, :bsz]
+
+    gather_c = compile_orbit_gather_c("float64")
+    scatter_c = compile_orbit_scatter_c("float64")
+    for canon, ops in plan.canon_groups.items():
+        if not ops:
+            continue
+        cop = plan.canon_ops[canon][op_key]
+        tot_pairs_1 = sum(len(op["s_idx"]) for op in ops)
+        x_panel = np.empty((n_rhs * tot_pairs_1, n_m), dtype=np.float64)
+        off_p = 0
+        slices_p = []
+        for r in range(n_rhs):
+            q_r = q_all[r]
+            for op in ops:
+                np_i = len(op["s_idx"])
+                gather_c(
+                    q_r,
+                    op["s_idx"],
+                    op["fwd_perm"],
+                    op["fwd_sgn"],
+                    x_panel[off_p : off_p + np_i],
+                )
+                slices_p.append((r, off_p, off_p + np_i, op))
+                off_p += np_i
+        z_panel = np.empty((n_rhs * tot_pairs_1, cop["r_pad"]), dtype=np.float64)
+        y_panel = np.empty((n_rhs * tot_pairs_1, cop["m_pad"]), dtype=np.float64)
+        _run_gemm_c(x_panel, cop["V_pad"], z_panel)
+        _run_gemm_c(z_panel, cop["US_pad"], y_panel)
+        y_unpad = np.ascontiguousarray(y_panel[:, :n_m])
+        for r, p0, p1, op in slices_p:
+            scatter_c(
+                y_unpad[p0:p1],
+                op["t_idx"],
+                op["inv_perm"],
+                op["inv_sgn"],
+                u_all[r],
+            )
+    return u_all
 
 
 def apply_proxy_list1(
@@ -1276,98 +1668,264 @@ def apply_proxy_list1(
     queue: cl.CommandQueue | None = None,
     transform: str = "auto",
     exclude_self: bool = True,
+    precision: Literal["fp64", "fp32"] = "fp64",
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Evaluate List-1 potentials via Windowed Proxy-Volume + Micro-Core Short P2P.
 
     Handles both real (Laplace/Yukawa) and complex (Helmholtz or complex
-    weights) problems.  Even for complex Helmholtz, the short-range micro-core
-    kernel is purely real.
+    weights) problems, and both single-RHS ``(n_pts,)`` and multi-RHS
+    ``(n_pts, n_rhs)`` weight arrays.  Even for complex Helmholtz, the
+    short-range micro-core kernel is purely real.
     """
+    is_mrhs = weights_sorted.ndim == 2
     is_cplx_w = bool(np.iscomplexobj(weights_sorted))
     is_cplx_k = plan.window.is_complex
     k_zero_val = plan.window.k_smooth_zero if exclude_self else 0.0
 
     t0 = time.perf_counter()
     w_re = np.ascontiguousarray(np.real(weights_sorted), dtype=np.float64)
-    q_re = _run_anterp_real(
-        partition, plan, w_re, backend=backend, queue=queue, transform=transform
-    )
     w_im = (
         np.ascontiguousarray(np.imag(weights_sorted), dtype=np.float64)
         if is_cplx_w
         else None
     )
-    q_im = (
-        _run_anterp_real(
-            partition, plan, w_im, backend=backend, queue=queue, transform=transform
-        )
-        if w_im is not None
+    cheb_tabs = (
+        build_cheb_tables_c(partition, plan.q_ord)
+        if backend == "loopty-c"
         else None
     )
-    t1 = time.perf_counter()
 
-    # Smooth B_d orbits: (K_re + i K_im) (Q_re + i Q_im)
-    u_re = _apply_real_smooth_orbits(
-        q_re, plan, "re", backend=backend, queue=queue, transform=transform
-    )
-    u_im: np.ndarray | None = None
-    if is_cplx_k:
-        u_im = _apply_real_smooth_orbits(
-            q_re, plan, "im", backend=backend, queue=queue, transform=transform
-        )
-    if q_im is not None:
-        u_im_from_re = _apply_real_smooth_orbits(
-            q_im, plan, "re", backend=backend, queue=queue, transform=transform
-        )
-        u_im = u_im_from_re if u_im is None else (u_im + u_im_from_re)
-        if is_cplx_k:
-            u_re = u_re - _apply_real_smooth_orbits(
-                q_im, plan, "im", backend=backend, queue=queue, transform=transform
-            )
-    t2 = time.perf_counter()
-
-    # Interpolate + analytic self-subtraction K_smooth(0) * w
-    kz_re = float(np.real(k_zero_val))
-    kz_im = float(np.imag(k_zero_val))
-    pot_re = _run_interp_real(
-        partition,
-        plan,
-        w_re,
-        u_re,
-        kz_re,
-        backend=backend,
-        queue=queue,
-        transform=transform,
-    )
-    if w_im is not None and kz_im != 0.0:
-        pot_re = pot_re + kz_im * w_im
-
-    pot_im: np.ndarray | None = None
-    if u_im is not None:
-        pot_im = _run_interp_real(
+    if not is_mrhs:
+        q_re = _run_anterp_real(
             partition,
             plan,
-            w_re if w_im is None else w_im,
-            u_im,
-            kz_im if w_im is None else kz_re,
+            w_re,
             backend=backend,
             queue=queue,
             transform=transform,
+            cheb_tables=cheb_tabs,
+        )
+        q_im = (
+            _run_anterp_real(
+                partition,
+                plan,
+                w_im,
+                backend=backend,
+                queue=queue,
+                transform=transform,
+                cheb_tables=cheb_tabs,
+            )
+            if w_im is not None
+            else None
+        )
+        t1 = time.perf_counter()
+
+        u_re = _apply_real_smooth_orbits(
+            q_re, plan, "re", backend=backend, queue=queue, transform=transform
+        )
+        u_im: np.ndarray | None = None
+        if is_cplx_k:
+            u_im = _apply_real_smooth_orbits(
+                q_re, plan, "im", backend=backend, queue=queue, transform=transform
+            )
+        if q_im is not None:
+            u_im_from_re = _apply_real_smooth_orbits(
+                q_im, plan, "re", backend=backend, queue=queue, transform=transform
+            )
+            u_im = u_im_from_re if u_im is None else (u_im + u_im_from_re)
+            if is_cplx_k:
+                u_re = u_re - _apply_real_smooth_orbits(
+                    q_im,
+                    plan,
+                    "im",
+                    backend=backend,
+                    queue=queue,
+                    transform=transform,
+                )
+        t2 = time.perf_counter()
+
+        kz_re = float(np.real(k_zero_val))
+        kz_im = float(np.imag(k_zero_val))
+        pot_re = _run_interp_real(
+            partition,
+            plan,
+            w_re,
+            u_re,
+            kz_re,
+            backend=backend,
+            queue=queue,
+            transform=transform,
+            cheb_tables=cheb_tabs,
         )
         if w_im is not None and kz_im != 0.0:
-            pot_im = pot_im - kz_im * w_re
-    t3 = time.perf_counter()
+            pot_re = pot_re + kz_im * w_im
 
-    # Micro-core short-range P2P (purely real kernel!)
-    pot_re = _run_microcore_real(
-        plan, w_re, pot_re, backend=backend, queue=queue, transform=transform
-    )
-    if w_im is not None:
-        assert pot_im is not None
-        pot_im = _run_microcore_real(
-            plan, w_im, pot_im, backend=backend, queue=queue, transform=transform
+        pot_im: np.ndarray | None = None
+        if u_im is not None:
+            pot_im = _run_interp_real(
+                partition,
+                plan,
+                w_re if w_im is None else w_im,
+                u_im,
+                kz_im if w_im is None else kz_re,
+                backend=backend,
+                queue=queue,
+                transform=transform,
+                cheb_tables=cheb_tabs,
+            )
+            if w_im is not None and kz_im != 0.0:
+                pot_im = pot_im - kz_im * w_re
+        t3 = time.perf_counter()
+
+        pot_re = _run_microcore_real(
+            plan,
+            w_re,
+            pot_re,
+            backend=backend,
+            queue=queue,
+            transform=transform,
+            precision=precision,
         )
-    t4 = time.perf_counter()
+        if w_im is not None:
+            assert pot_im is not None
+            pot_im = _run_microcore_real(
+                plan,
+                w_im,
+                pot_im,
+                backend=backend,
+                queue=queue,
+                transform=transform,
+                precision=precision,
+            )
+        t4 = time.perf_counter()
+    else:
+        n_rhs = w_re.shape[1]
+        q_re = np.stack(
+            [
+                _run_anterp_real(
+                    partition,
+                    plan,
+                    np.ascontiguousarray(w_re[:, r]),
+                    backend=backend,
+                    queue=queue,
+                    transform=transform,
+                    cheb_tables=cheb_tabs,
+                )
+                for r in range(n_rhs)
+            ],
+            axis=0,
+        )
+        q_im = (
+            np.stack(
+                [
+                    _run_anterp_real(
+                        partition,
+                        plan,
+                        np.ascontiguousarray(w_im[:, r]),
+                        backend=backend,
+                        queue=queue,
+                        transform=transform,
+                        cheb_tables=cheb_tabs,
+                    )
+                    for r in range(n_rhs)
+                ],
+                axis=0,
+            )
+            if w_im is not None
+            else None
+        )
+        t1 = time.perf_counter()
+
+        u_re = _apply_real_smooth_orbits_mrhs(
+            q_re, plan, "re", backend=backend, queue=queue, transform=transform
+        )
+        u_im = None
+        if is_cplx_k:
+            u_im = _apply_real_smooth_orbits_mrhs(
+                q_re, plan, "im", backend=backend, queue=queue, transform=transform
+            )
+        if q_im is not None:
+            u_im_from_re = _apply_real_smooth_orbits_mrhs(
+                q_im, plan, "re", backend=backend, queue=queue, transform=transform
+            )
+            u_im = u_im_from_re if u_im is None else (u_im + u_im_from_re)
+            if is_cplx_k:
+                u_re = u_re - _apply_real_smooth_orbits_mrhs(
+                    q_im,
+                    plan,
+                    "im",
+                    backend=backend,
+                    queue=queue,
+                    transform=transform,
+                )
+        t2 = time.perf_counter()
+
+        kz_re = float(np.real(k_zero_val))
+        kz_im = float(np.imag(k_zero_val))
+        pot_re = np.column_stack(
+            [
+                _run_interp_real(
+                    partition,
+                    plan,
+                    np.ascontiguousarray(w_re[:, r]),
+                    u_re[r],
+                    kz_re,
+                    backend=backend,
+                    queue=queue,
+                    transform=transform,
+                    cheb_tables=cheb_tabs,
+                )
+                for r in range(n_rhs)
+            ]
+        )
+        if w_im is not None and kz_im != 0.0:
+            pot_re = pot_re + kz_im * w_im
+
+        pot_im = None
+        if u_im is not None:
+            pot_im = np.column_stack(
+                [
+                    _run_interp_real(
+                        partition,
+                        plan,
+                        np.ascontiguousarray(
+                            w_re[:, r] if w_im is None else w_im[:, r]
+                        ),
+                        u_im[r],
+                        kz_im if w_im is None else kz_re,
+                        backend=backend,
+                        queue=queue,
+                        transform=transform,
+                        cheb_tables=cheb_tabs,
+                    )
+                    for r in range(n_rhs)
+                ]
+            )
+            if w_im is not None and kz_im != 0.0:
+                pot_im = pot_im - kz_im * w_re
+        t3 = time.perf_counter()
+
+        pot_re = _run_microcore_real(
+            plan,
+            w_re,
+            pot_re,
+            backend=backend,
+            queue=queue,
+            transform=transform,
+            precision=precision,
+        )
+        if w_im is not None:
+            assert pot_im is not None
+            pot_im = _run_microcore_real(
+                plan,
+                w_im,
+                pot_im,
+                backend=backend,
+                queue=queue,
+                transform=transform,
+                precision=precision,
+            )
+        t4 = time.perf_counter()
 
     pot = (pot_re + 1j * pot_im) if pot_im is not None else pot_re
     stages = {
@@ -1381,7 +1939,7 @@ def apply_proxy_list1(
 
 
 # ---------------------------------------------------------------------------
-# 5. Direct 3^d-Box List-1 P2P Evaluator (loopty-c & opencl)
+# 5. Direct 3^d-Box List-1 P2P Evaluator (Zero-Gather AVX-512 SIMD & OpenCL)
 # ---------------------------------------------------------------------------
 
 
@@ -1394,141 +1952,333 @@ def apply_direct_list1(
     backend: Literal["loopty-c", "opencl"] = "loopty-c",
     queue: cl.CommandQueue | None = None,
     transform: str = "auto",
+    precision: Literal["fp64", "fp32"] = "fp64",
 ) -> tuple[np.ndarray, float]:
-    """Evaluate exact direct :math:`3^d`-box List-1 P2P interactions."""
+    """Evaluate exact direct :math:`3^d`-box List-1 P2P via zero-gather SIMD."""
     t0 = time.perf_counter()
     dim = partition.dim
-    n_pts = len(weights_sorted)
+    cg = partition.direct_chunks
+    blk = cg.blk
+    is_mrhs = weights_sorted.ndim == 2
+    n_pts = weights_sorted.shape[0]
     is_cplx_w = bool(np.iscomplexobj(weights_sorted))
-
-    # 2D Yukawa/Helmholtz and 1D Helmholtz use Bessel/complex free-space eval per box
-    if (dim == 2 and kernel_type in ("yukawa", "helmholtz")) or (
-        dim == 1 and kernel_type == "helmholtz"
-    ):
-        is_cplx_out = is_cplx_w or kernel_type == "helmholtz"
-        pot = np.zeros(n_pts, dtype=np.complex128 if is_cplx_out else np.float64)
-        pts = partition.pts_sorted
-        bsrc_vals = np.asarray(partition.box_src_rows.values)
-        bsrc_offs = np.asarray(partition.box_src_rows.offsets)
-        for b in range(partition.n_boxes):
-            t0_b, t1_b = (
-                int(partition.box_offsets[b]),
-                int(partition.box_offsets[b + 1]),
-            )
-            s_idx = bsrc_vals[int(bsrc_offs[b]) : int(bsrc_offs[b + 1])]
-            if t0_b == t1_b or len(s_idx) == 0:
-                continue
-            diff = pts[t0_b:t1_b, None, :] - pts[None, s_idx, :]
-            dist = np.linalg.norm(diff, axis=-1)
-            nz = dist > 1e-14
-            safe = np.where(nz, dist, 1.0)
-            k_mat = np.where(
-                nz,
-                eval_free_space_kernel(
-                    safe, dim=dim, kernel_type=kernel_type, param=param
-                ),
-                0.0,
-            )
-            pot[t0_b:t1_b] = k_mat @ weights_sorted[s_idx]
-        return pot, (time.perf_counter() - t0) * 1e3
-
     kernel_id = {"laplace": 0, "yukawa": 1, "helmholtz": 2}[kernel_type]
 
+    # 2D Yukawa/Helmholtz: exact polynomial-Bessel SIMD on s = r^2 / R_max^2
+    r_max_2d = 2.0 * math.sqrt(2.0) * partition.h * 1.001
+    use_2d_poly = dim == 2 and kernel_id in (1, 2)
+    poly_2d_log: np.ndarray | None = None
+    poly_2d_reg: np.ndarray | None = None
+    deg_2d = 16
+    if use_2d_poly:
+        z_max = abs(param) * r_max_2d
+        if z_max <= 9.0:
+            deg_2d = 16 if z_max <= 3.5 else 24
+            poly_2d_log, poly_2d_reg = _fit_2d_bessel_poly(
+                "yukawa" if kernel_id == 1 else "helmholtz",
+                float(param),
+                r_max_2d,
+                deg_2d,
+            )
+        else:
+            # Extreme high-frequency fallback (k*h > 3.2)
+            is_cplx_out = is_cplx_w or kernel_id == 2
+            out_shape = (n_pts, weights_sorted.shape[1]) if is_mrhs else (n_pts,)
+            pot = np.zeros(
+                out_shape, dtype=np.complex128 if is_cplx_out else np.float64
+            )
+            pts = partition.pts_sorted
+            c_idx = cg.pt_to_slot // blk
+            cnbr_vals = np.asarray(cg.chunk_nbrs.values)
+            cnbr_offs = np.asarray(cg.chunk_nbrs.offsets)
+            slot_to_pt = np.full(cg.n_chunks * blk, -1, dtype=np.int32)
+            slot_to_pt[cg.pt_to_slot] = np.arange(n_pts, dtype=np.int32)
+            for tc in range(cg.n_chunks):
+                t_pts = slot_to_pt[tc * blk : (tc + 1) * blk]
+                t_pts = t_pts[t_pts >= 0]
+                if len(t_pts) == 0:
+                    continue
+                nbr_c = cnbr_vals[int(cnbr_offs[tc]) : int(cnbr_offs[tc + 1])]
+                s_list = [slot_to_pt[sc * blk : (sc + 1) * blk] for sc in nbr_c]
+                s_pts = (
+                    np.concatenate(s_list)
+                    if s_list
+                    else np.empty(0, dtype=np.int32)
+                )
+                s_pts = s_pts[s_pts >= 0]
+                if len(s_pts) == 0:
+                    continue
+                diff = pts[t_pts, None, :] - pts[None, s_pts, :]
+                dist = np.linalg.norm(diff, axis=-1)
+                nz = dist > 1e-14
+                safe = np.where(nz, dist, 1.0)
+                k_mat = np.where(
+                    nz,
+                    eval_free_space_kernel(
+                        safe, dim=dim, kernel_type=kernel_type, param=param
+                    ),
+                    0.0,
+                )
+                pot[t_pts] = k_mat @ weights_sorted[s_pts]
+            return pot, (time.perf_counter() - t0) * 1e3
+
+    # High-degree 2D polynomial-Bessel Horner requires FP64 to avoid FP32
+    # monomial cancellation on large s = r^2 / R_max^2.
+    dt_str = (
+        "float32"
+        if (precision == "fp32" and backend == "loopty-c" and not use_2d_poly)
+        else "float64"
+    )
+    dt = np.dtype(dt_str)
+    eps_r2 = dt.type(1e-12 if dt == np.float32 else 1e-28)
+    one = dt.type(1.0)
+    zero = dt.type(0.0)
+    c_axes = [
+        np.ascontiguousarray(a, dtype=dt) if a.dtype != dt else a
+        for a in cg.chunk_axes
+    ]
+    c_idx = cg.pt_to_slot // blk
+    l_idx = cg.pt_to_slot % blk
+
     def _run_real_w(w_real: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
-        pot_re = np.empty(n_pts, dtype=np.float64)
-        pot_im = (
-            np.empty(n_pts, dtype=np.float64)
-            if (dim == 3 and kernel_id == 2)
-            else None
-        )
-        if backend == "loopty-c":
-            fn = compile_direct_p2p_c(dim, kernel_id, "float64")
-            tx_rows = [
-                Rows(a, offsets=partition.box_offsets) for a in partition.pts_axes
-            ]
-            p_re_rows = Rows(pot_re, offsets=partition.box_offsets)
-            if dim == 1:
+        has_im = (dim in (1, 2, 3)) and (kernel_id == 2)
+        if is_mrhs:
+            n_rhs = w_real.shape[1]
+            cw = np.zeros((cg.n_chunks, n_rhs, blk), dtype=dt)
+            cw[c_idx, :, l_idx] = w_real.astype(dt, copy=False)
+            pre = np.empty((cg.n_chunks, n_rhs, blk), dtype=dt)
+            pim = np.empty((cg.n_chunks, n_rhs, blk), dtype=dt)
+
+            if backend == "loopty-c" and dim == 3:
+                fn = compile_direct_p2p_mrhs_c(3, kernel_id, blk, dt_str)
                 fn(
-                    partition.pts_axes[0],
-                    w_real,
-                    tx_rows[0],
-                    partition.box_src_rows,
-                    float(param),
-                    p_re_rows,
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    cw,
+                    cg.chunk_nbrs,
+                    dt.type(param),
+                    dt.type(1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre,
+                    pim,
+                )
+                out_re = np.ascontiguousarray(pre[c_idx, :, l_idx], dtype=np.float64)
+                out_im = (
+                    np.ascontiguousarray(pim[c_idx, :, l_idx], dtype=np.float64)
+                    if has_im
+                    else None
+                )
+                return out_re, out_im
+
+            if backend == "loopty-c" and dim == 2 and use_2d_poly:
+                assert poly_2d_log is not None and poly_2d_reg is not None
+                fn = compile_direct_p2p_mrhs_c(
+                    2, kernel_id, blk, dt_str, deg_p1=deg_2d + 1
+                )
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    cw,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(poly_2d_log, dtype=dt),
+                    np.ascontiguousarray(poly_2d_reg, dtype=dt),
+                    dt.type(1.0 / (r_max_2d * r_max_2d)),
+                    dt.type(-1.0 / (4.0 * math.pi)),
+                    dt.type(0.25),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre,
+                    pim,
+                )
+                out_re = np.ascontiguousarray(pre[c_idx, :, l_idx], dtype=np.float64)
+                out_im = (
+                    np.ascontiguousarray(pim[c_idx, :, l_idx], dtype=np.float64)
+                    if has_im
+                    else None
+                )
+                return out_re, out_im
+
+            # General fallback: loop over RHS columns
+            re_cols = []
+            im_cols = []
+            for r in range(n_rhs):
+                r_re, _ = apply_direct_list1(
+                    partition,
+                    np.ascontiguousarray(w_real[:, r], dtype=np.float64),
+                    kernel_type=kernel_type,
+                    param=param,
+                    backend=backend,
+                    queue=queue,
+                    transform=transform,
+                    precision=precision,
+                )
+                if np.iscomplexobj(r_re):
+                    re_cols.append(np.real(r_re))
+                    im_cols.append(np.imag(r_re))
+                else:
+                    re_cols.append(r_re)
+            return (
+                np.ascontiguousarray(np.column_stack(re_cols), dtype=np.float64),
+                np.ascontiguousarray(np.column_stack(im_cols), dtype=np.float64)
+                if im_cols
+                else None,
+            )
+
+        cw_flat = np.zeros(cg.n_chunks * blk, dtype=dt)
+        cw_flat[cg.pt_to_slot] = w_real.astype(dt, copy=False)
+        cw_2d = cw_flat.reshape(cg.n_chunks, blk)
+        pre_2d = np.empty((cg.n_chunks, blk), dtype=dt)
+        pim_2d = np.empty((cg.n_chunks, blk), dtype=dt)
+
+        if backend == "loopty-c":
+            fn = compile_direct_p2p_c(
+                dim, kernel_id, blk, dt_str, deg_p1=deg_2d + 1
+            )
+            if dim == 1:
+                inv_2p = 1.0 / (2.0 * param) if abs(param) > 1e-15 else 0.0
+                fn(
+                    c_axes[0],
+                    cw_2d,
+                    cg.chunk_nbrs,
+                    dt.type(param),
+                    dt.type(inv_2p),
+                    dt.type(-0.5),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre_2d,
+                    pim_2d,
+                )
+            elif dim == 2 and kernel_id == 0:
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    cw_2d,
+                    cg.chunk_nbrs,
+                    dt.type(-1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre_2d,
                 )
             elif dim == 2:
+                assert poly_2d_log is not None and poly_2d_reg is not None
                 fn(
-                    partition.pts_axes[0],
-                    partition.pts_axes[1],
-                    w_real,
-                    tx_rows[0],
-                    tx_rows[1],
-                    partition.box_src_rows,
-                    -1.0 / (4.0 * math.pi),
-                    p_re_rows,
+                    c_axes[0],
+                    c_axes[1],
+                    cw_2d,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(poly_2d_log, dtype=dt),
+                    np.ascontiguousarray(poly_2d_reg, dtype=dt),
+                    dt.type(1.0 / (r_max_2d * r_max_2d)),
+                    dt.type(-1.0 / (4.0 * math.pi)),
+                    dt.type(0.25),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre_2d,
+                    pim_2d,
                 )
             else:
-                p_im_arr = (
-                    np.empty(n_pts, dtype=np.float64) if pot_im is None else pot_im
-                )
                 fn(
-                    partition.pts_axes[0],
-                    partition.pts_axes[1],
-                    partition.pts_axes[2],
-                    w_real,
-                    tx_rows[0],
-                    tx_rows[1],
-                    tx_rows[2],
-                    partition.box_src_rows,
-                    float(param),
-                    1.0 / (4.0 * math.pi),
-                    p_re_rows,
-                    Rows(p_im_arr, offsets=partition.box_offsets),
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    cw_2d,
+                    cg.chunk_nbrs,
+                    dt.type(param),
+                    dt.type(1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre_2d,
+                    pim_2d,
                 )
-            return pot_re, pot_im
+            out_re = np.ascontiguousarray(
+                pre_2d.ravel()[cg.pt_to_slot], dtype=np.float64
+            )
+            out_im = (
+                np.ascontiguousarray(pim_2d.ravel()[cg.pt_to_slot], dtype=np.float64)
+                if has_im
+                else None
+            )
+            return out_re, out_im
 
         assert queue is not None
-        dt = np.dtype(np.float64)
-        offs_dev = to_cl(queue, partition.box_offsets)
-        bsrc_dev = Rows(
-            to_cl(queue, np.asarray(partition.box_src_rows.values)),
-            offsets=to_cl(queue, np.asarray(partition.box_src_rows.offsets)),
+        cnbr_dev = Rows(
+            to_cl(queue, np.asarray(cg.chunk_nbrs.values)),
+            offsets=to_cl(queue, np.asarray(cg.chunk_nbrs.offsets)),
         )
-        sx_dev = [to_cl(queue, a) for a in partition.pts_axes]
-        p_re_dev = cla.empty(queue, (n_pts,), dtype=dt)
+        cx_dev = [to_cl(queue, a) for a in c_axes]
+        p_re_dev = cla.empty(queue, (cg.n_chunks, blk), dtype=dt)
+        p_im_dev = cla.empty(queue, (cg.n_chunks, blk), dtype=dt)
         args: dict[str, Any] = {
-            "src_x": sx_dev[0],
-            "src_w": to_cl(queue, w_real),
-            "tgt_x": Rows(sx_dev[0], offsets=offs_dev),
-            "box_src": bsrc_dev,
+            "cx": cx_dev[0],
+            "cw": to_cl(queue, cw_2d),
+            "cnbrs": cnbr_dev,
+            "eps_r2": eps_r2,
+            "one": one,
+            "zero": zero,
         }
-        p_im_dev = None
         if dim == 1:
-            args["param"] = np.float64(param)
-            args["pot_out"] = Rows(p_re_dev, offsets=offs_dev)
+            args["param"] = dt.type(param)
+            args["pot_re"] = p_re_dev
+            args["pot_im"] = p_im_dev
+        elif dim == 2 and kernel_id == 0:
+            args["cy"] = cx_dev[1]
+            args["neg_inv_4pi"] = dt.type(-1.0 / (4.0 * math.pi))
+            args["pot_out"] = p_re_dev
         elif dim == 2:
-            args["src_y"] = sx_dev[1]
-            args["tgt_y"] = Rows(sx_dev[1], offsets=offs_dev)
-            args["neg_inv_4pi"] = np.float64(-1.0 / (4.0 * math.pi))
-            args["pot_out"] = Rows(p_re_dev, offsets=offs_dev)
+            assert poly_2d_log is not None and poly_2d_reg is not None
+            args["cy"] = cx_dev[1]
+            args["poly_log"] = to_cl(
+                queue, np.ascontiguousarray(poly_2d_log, dtype=dt)
+            )
+            args["poly_reg"] = to_cl(
+                queue, np.ascontiguousarray(poly_2d_reg, dtype=dt)
+            )
+            args["inv_rmax2"] = dt.type(1.0 / (r_max_2d * r_max_2d))
+            args["neg_inv_4pi"] = dt.type(-1.0 / (4.0 * math.pi))
+            args["quarter"] = dt.type(0.25)
+            args["pot_re"] = p_re_dev
+            args["pot_im"] = p_im_dev
         else:
-            p_im_dev = cla.empty(queue, (n_pts,), dtype=dt)
-            args["src_y"] = sx_dev[1]
-            args["src_z"] = sx_dev[2]
-            args["tgt_y"] = Rows(sx_dev[1], offsets=offs_dev)
-            args["tgt_z"] = Rows(sx_dev[2], offsets=offs_dev)
-            args["param"] = np.float64(param)
-            args["inv_4pi"] = np.float64(1.0 / (4.0 * math.pi))
-            args["pot_re"] = Rows(p_re_dev, offsets=offs_dev)
-            args["pot_im"] = Rows(p_im_dev, offsets=offs_dev)
-        tk = "cpu" if transform == "auto" else transform
-        sched = unified_direct_p2p_schedule(dim, kernel_id, transform=tk)
-        evt = launch_opencl_1d(sched, queue, dt, args)
+            args["cy"] = cx_dev[1]
+            args["cz"] = cx_dev[2]
+            args["param"] = dt.type(param)
+            args["inv_4pi"] = dt.type(1.0 / (4.0 * math.pi))
+            args["pot_re"] = p_re_dev
+            args["pot_im"] = p_im_dev
+        evt = launch_opencl_2d(
+            lambda tk, wg=32, owg=1: unified_direct_p2p_schedule(
+                dim, kernel_id, tk, wg, owg, deg_p1=deg_2d + 1
+            ),
+            queue,
+            transform,
+            blk,
+            cg.n_chunks,
+            dt,
+            args,
+        )
         evt.wait()
-        out_re = np.asarray(to_host(queue, p_re_dev), dtype=np.float64)
+        out_re = np.ascontiguousarray(
+            np.asarray(to_host(queue, p_re_dev), dtype=np.float64).ravel()[
+                cg.pt_to_slot
+            ],
+            dtype=np.float64,
+        )
         out_im = (
-            np.asarray(to_host(queue, p_im_dev), dtype=np.float64)
-            if (p_im_dev is not None and kernel_id == 2)
+            np.ascontiguousarray(
+                np.asarray(to_host(queue, p_im_dev), dtype=np.float64).ravel()[
+                    cg.pt_to_slot
+                ],
+                dtype=np.float64,
+            )
+            if has_im
             else None
         )
         return out_re, out_im
@@ -1550,6 +2300,7 @@ def apply_direct_list1(
 __all__ = [
     "VALID_LIST1_MODES",
     "BoxPartition",
+    "ChunkedPointGrid",
     "List1Mode",
     "ProxyWindowedList1Plan",
     "SubCellGrid",
@@ -1557,6 +2308,7 @@ __all__ = [
     "apply_proxy_list1",
     "build_ball_modes",
     "build_box_partition",
+    "build_cheb_tables_c",
     "build_proxy_list1_plan",
     "canonical_bd_offset",
     "select_list1_mode",

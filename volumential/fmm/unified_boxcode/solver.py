@@ -44,9 +44,9 @@ from volumential.fmm.taylor_m2l import (
     build_1d_dyadic_plan,
 )
 from volumential.fmm.unified_boxcode.kernels import (
-    compile_anterpolate_c,
+    compile_anterpolate_tab_c,
     compile_dense_gemm_c,
-    compile_interpolate_c,
+    compile_interpolate_tab_c,
     launch_opencl_1d,
     launch_opencl_2d,
     to_cl,
@@ -62,6 +62,7 @@ from volumential.fmm.unified_boxcode.proxy_list1 import (
     apply_direct_list1,
     apply_proxy_list1,
     build_box_partition,
+    build_cheb_tables_c,
     build_proxy_list1_plan,
     select_list1_mode,
 )
@@ -375,7 +376,10 @@ class _TaylorFarFieldBridge:
         )
 
     def _run_anterp_far(
-        self, partition: BoxPartition, w_real: np.ndarray
+        self,
+        partition: BoxPartition,
+        w_real: np.ndarray,
+        cheb_tables: tuple[np.ndarray, ...] | None = None,
     ) -> np.ndarray:
         """Anterpolate real point weights to full ``q_far^d`` Chebyshev modes."""
         dim = self.dim
@@ -384,42 +388,38 @@ class _TaylorFarFieldBridge:
         inv_hh = 2.0 / partition.h
         q_c = np.empty((nb, nq), dtype=np.float64)
         if self.backend == "loopty-c":
-            fn = compile_anterpolate_c(dim, self.q_far, "float64")
-            ax_rows = [
-                Rows(a, offsets=partition.box_offsets) for a in partition.pts_axes
-            ]
+            tabs = (
+                build_cheb_tables_c(partition, self.q_far)
+                if cheb_tables is None
+                else cheb_tables
+            )
+            fn = compile_anterpolate_tab_c(dim, "float64")
             w_rows = Rows(w_real, offsets=partition.box_offsets)
+            zero = np.float64(0.0)
             if dim == 1:
-                fn(
-                    ax_rows[0],
-                    w_rows,
-                    partition.box_centers,
-                    self.mode_axes[0],
-                    inv_hh,
-                    q_c,
-                )
+                fn(tabs[0], w_rows, partition.box_pids, self.mode_axes[0], zero, q_c)
             elif dim == 2:
                 fn(
-                    ax_rows[0],
-                    ax_rows[1],
+                    tabs[0],
+                    tabs[1],
                     w_rows,
-                    partition.box_centers,
+                    partition.box_pids,
                     self.mode_axes[0],
                     self.mode_axes[1],
-                    inv_hh,
+                    zero,
                     q_c,
                 )
             else:
                 fn(
-                    ax_rows[0],
-                    ax_rows[1],
-                    ax_rows[2],
+                    tabs[0],
+                    tabs[1],
+                    tabs[2],
                     w_rows,
-                    partition.box_centers,
+                    partition.box_pids,
                     self.mode_axes[0],
                     self.mode_axes[1],
                     self.mode_axes[2],
-                    inv_hh,
+                    zero,
                     q_c,
                 )
             return q_c
@@ -462,68 +462,71 @@ class _TaylorFarFieldBridge:
         return np.asarray(to_host(self.queue, q_dev), dtype=np.float64)
 
     def _run_interp_far(
-        self, partition: BoxPartition, w_real: np.ndarray, u_c: np.ndarray
+        self,
+        partition: BoxPartition,
+        w_real: np.ndarray,
+        u_c: np.ndarray,
+        cheb_tables: tuple[np.ndarray, ...] | None = None,
     ) -> np.ndarray:
         """Interpolate full ``q_far^d`` Chebyshev far-field potentials to points."""
         dim = self.dim
         n_pts = len(w_real)
         inv_hh = 2.0 / partition.h
         pot = np.empty(n_pts, dtype=np.float64)
+        if self.backend == "loopty-c":
+            tabs = (
+                build_cheb_tables_c(partition, self.q_far)
+                if cheb_tables is None
+                else cheb_tables
+            )
+            fn = compile_interpolate_tab_c(dim, "float64")
+            w_rows = Rows(w_real, offsets=partition.box_offsets)
+            p_rows = Rows(pot, offsets=partition.box_offsets)
+            u_contig = np.ascontiguousarray(u_c, dtype=np.float64)
+            kz = np.float64(0.0)
+            if dim == 1:
+                fn(
+                    tabs[0],
+                    w_rows,
+                    partition.box_pids,
+                    self.mode_axes[0],
+                    kz,
+                    u_contig,
+                    p_rows,
+                )
+            elif dim == 2:
+                fn(
+                    tabs[0],
+                    tabs[1],
+                    w_rows,
+                    partition.box_pids,
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    kz,
+                    u_contig,
+                    p_rows,
+                )
+            else:
+                fn(
+                    tabs[0],
+                    tabs[1],
+                    tabs[2],
+                    w_rows,
+                    partition.box_pids,
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    self.mode_axes[2],
+                    kz,
+                    u_contig,
+                    p_rows,
+                )
+            return pot
+
         u_c_t = np.ascontiguousarray(u_c.T, dtype=np.float64)
         c_axes = [
             np.ascontiguousarray(partition.box_centers[:, a], dtype=np.float64)
             for a in range(dim)
         ]
-        if self.backend == "loopty-c":
-            fn = compile_interpolate_c(dim, self.q_far, "float64")
-            ax_rows = [
-                Rows(a, offsets=partition.box_offsets) for a in partition.pts_axes
-            ]
-            w_rows = Rows(w_real, offsets=partition.box_offsets)
-            p_rows = Rows(pot, offsets=partition.box_offsets)
-            if dim == 1:
-                fn(
-                    ax_rows[0],
-                    w_rows,
-                    c_axes[0],
-                    self.mode_axes[0],
-                    inv_hh,
-                    0.0,
-                    u_c_t,
-                    p_rows,
-                )
-            elif dim == 2:
-                fn(
-                    ax_rows[0],
-                    ax_rows[1],
-                    w_rows,
-                    c_axes[0],
-                    c_axes[1],
-                    self.mode_axes[0],
-                    self.mode_axes[1],
-                    inv_hh,
-                    0.0,
-                    u_c_t,
-                    p_rows,
-                )
-            else:
-                fn(
-                    ax_rows[0],
-                    ax_rows[1],
-                    ax_rows[2],
-                    w_rows,
-                    c_axes[0],
-                    c_axes[1],
-                    c_axes[2],
-                    self.mode_axes[0],
-                    self.mode_axes[1],
-                    self.mode_axes[2],
-                    inv_hh,
-                    0.0,
-                    u_c_t,
-                    p_rows,
-                )
-            return pot
 
         dt = np.dtype(np.float64)
         offs_dev = to_cl(self.queue, partition.box_offsets)
@@ -598,11 +601,16 @@ class _TaylorFarFieldBridge:
         dtype = np.complex128 if is_cplx else np.float64
 
         w_re = np.ascontiguousarray(np.real(weights_sorted), dtype=np.float64)
-        q_c_re = self._run_anterp_far(partition, w_re)
+        far_tabs = (
+            build_cheb_tables_c(partition, self.q_far)
+            if self.backend == "loopty-c"
+            else None
+        )
+        q_c_re = self._run_anterp_far(partition, w_re, cheb_tables=far_tabs)
         q_gl_re = self._run_gemm(q_c_re, self.m_c2g_t)
         if is_cplx_w:
             w_im = np.ascontiguousarray(np.imag(weights_sorted), dtype=np.float64)
-            q_c_im = self._run_anterp_far(partition, w_im)
+            q_c_im = self._run_anterp_far(partition, w_im, cheb_tables=far_tabs)
             q_gl_im = self._run_gemm(q_c_im, self.m_c2g_t)
             q_gl: np.ndarray = q_gl_re + 1j * q_gl_im
         else:
@@ -673,12 +681,16 @@ class _TaylorFarFieldBridge:
                 u_gl[oi] = pot_flat[s0 : s0 + n_q]
 
         u_c_re = self._run_gemm(np.ascontiguousarray(np.real(u_gl)), self.m_g2c_t)
-        pot_re = self._run_interp_far(partition, w_re, u_c_re)
+        pot_re = self._run_interp_far(
+            partition, w_re, u_c_re, cheb_tables=far_tabs
+        )
         if is_cplx:
             u_c_im = self._run_gemm(
                 np.ascontiguousarray(np.imag(u_gl)), self.m_g2c_t
             )
-            pot_im = self._run_interp_far(partition, w_re, u_c_im)
+            pot_im = self._run_interp_far(
+                partition, w_re, u_c_im, cheb_tables=far_tabs
+            )
             pot_far: np.ndarray = pot_re + 1j * pot_im
         else:
             pot_far = pot_re
