@@ -83,11 +83,14 @@ from volumential._runtime.schedule import (
     n_cases,
     n_in_dim,
     n_out_dim,
+    n_sec_ev,
+    n_sec_od,
+    n_ch_pm,
 ) = dims(
     "n_pts n_boxes n_src_boxes n_tgt_boxes n_out_boxes n_parents n_children "
     "n_orth n_slabs n_merge_k n_q n_modes n_f_slots k_sparse k_par_l2l n_lam "
     "n_m n_ch_p n_jm n_p_even n_p_odd n_rad n_rmax n_exp n_cids n_quad "
-    "n_rank n_cases n_in_dim n_out_dim"
+    "n_rank n_cases n_in_dim n_out_dim n_sec_ev n_sec_od n_ch_pm"
 )
 
 pairs = Ragged("pairs")
@@ -156,16 +159,16 @@ def taylor_octant_wh_forward_kernel(
 
 @kernel
 def taylor_m2m_apply_wh_kernel(
-    wh_buf: Arr[Fin[n_parents], Fin[n_orth], Fin[n_modes], T_val],
-    t_m2m: Arr[Fin[n_modes], Fin[n_modes], T_mat],
-    par_xor: Arr[Fin[n_modes], Fin[n_modes], Fin[n_orth]],
+    wh_buf: Arr[Fin[n_parents], Fin[n_orth], Fin[n_in_dim], T_val],
+    t_m2m: Arr[Fin[n_in_dim], Fin[n_out_dim], T_mat],
+    par_xor: Arr[Fin[n_in_dim], Fin[n_out_dim], Fin[n_orth]],
     dst_parent: Arr[Fin[n_parents], Distinct[Fin[n_out_boxes]]],
-    mpole_parent: Arr[Fin[n_out_boxes], Fin[n_modes], T_out],
+    mpole_parent: Arr[Fin[n_out_boxes], Fin[n_out_dim], T_out],
     *,
     accumulate: Const[bool] = False,
 ):
-    """Apply canonical ``(+,...,+)`` orthant Taylor M2M matrix to Walsh--Hadamard
-    modes."""
+    """Apply canonical ``(+,...,+)`` orthant M2M matrix to Walsh--Hadamard
+    modes (supports both square and rectangular per-level adaptive orders)."""
     for p in wh_buf.dom:
         for nu in t_m2m.dom[0]:
             val = reduce_sum(
@@ -179,14 +182,14 @@ def taylor_m2m_apply_wh_kernel(
 
 @kernel
 def taylor_l2l_apply_wh_kernel(
-    loc_parent: Arr[Fin[n_src_boxes], Fin[n_modes], T_val],
+    loc_parent: Arr[Fin[n_src_boxes], Fin[n_in_dim], T_val],
     src_parent: Arr[Fin[n_parents], Fin[n_src_boxes]],
-    t_l2l_val: Arr[Fin[n_orth], Fin[k_par_l2l], Fin[n_modes], T_mat],
-    t_l2l_row: Arr[Fin[n_orth], Fin[k_par_l2l], Fin[n_modes], Fin[n_modes]],
-    wh_loc: Arr[Fin[n_parents], Fin[n_orth], Fin[n_modes], T_out],
+    t_l2l_val: Arr[Fin[n_orth], Fin[k_par_l2l], Fin[n_out_dim], T_mat],
+    t_l2l_row: Arr[Fin[n_orth], Fin[k_par_l2l], Fin[n_out_dim], Fin[n_in_dim]],
+    wh_loc: Arr[Fin[n_parents], Fin[n_orth], Fin[n_out_dim], T_out],
 ):
-    """Project parent Taylor local expansions into :math:`2^d` packed orthant
-    Walsh--Hadamard sectors.
+    """Project parent local expansions into :math:`2^d` packed orthant
+    Walsh--Hadamard sectors (supports rectangular per-level adaptive orders).
     """
     for p in wh_loc.dom:
         for k in wh_loc.dom[p]:
@@ -270,6 +273,72 @@ def taylor_sparse_apply_kernel(
 # ---------------------------------------------------------------------------
 # 3. Flagship Register-Resident ``monomial_exp`` Kernels (T2E / E2E / E2T)
 # ---------------------------------------------------------------------------
+
+
+@kernel
+def taylor_t2e_bessel_radial_kernel(
+    mp_frame: Arr[Fin[n_boxes], Fin[n_modes], T_val],
+    w_ev: Arr[Fin[n_sec_ev], Fin[n_lam], Fin[n_ch_p], T_mat],
+    idx_ev: Arr[Fin[n_sec_ev], Fin[n_ch_p], Fin[n_modes]],
+    w_od: Arr[Fin[n_sec_od], Fin[n_lam], Fin[n_ch_p], T_mat],
+    idx_od: Arr[Fin[n_sec_od], Fin[n_ch_p], Fin[n_modes]],
+    c_pos: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
+    c_neg: Arr[Fin[n_boxes], Fin[n_lam], Fin[n_ch_p], T_out],
+):
+    """Evaluate paired ``+d`` and ``-d`` Spherical Bessel radial T2E rings.
+
+    Maps parity-blocked (or :math:`L_z`-decoupled) orthonormal Legendre
+    multipoles directly into directional Fourier ring buffers ``c_pos`` and
+    ``c_neg`` with unit-stride ``c`` accesses and zero monomials.
+    """
+    for b in c_pos.dom:
+        for j in c_pos.dom[b]:
+            for c in c_pos.dom[b, j]:
+                ev = reduce_sum(
+                    w_ev[k, j, c] * mp_frame[b, idx_ev[k, c]] for k in w_ev.dom
+                )
+                od = reduce_sum(
+                    w_od[k, j, c] * mp_frame[b, idx_od[k, c]] for k in w_od.dom
+                )
+                c_pos[b, j, c] = ev + od
+                c_neg[b, j, c] = ev - od
+
+
+@kernel
+def taylor_e2t_bessel_radial_kernel(
+    d_pos: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    d_neg: Arr[Fin[n_boxes], Fin[2], Fin[n_lam], Fin[n_m], T_val],
+    w_e2t: Arr[Fin[n_ch_pm], Fin[n_lam], Fin[n_modes], T_mat],
+    ch_cs: Arr[Fin[n_ch_pm], Fin[n_modes], Fin[2]],
+    ch_m: Arr[Fin[n_ch_pm], Fin[n_modes], Fin[n_m]],
+    pz_sgn: Arr[Fin[n_modes], T_mat],
+    scale: T_mat,
+    loc_out: Arr[Fin[n_boxes], Fin[n_modes], T_out],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Contract paired ``+d`` and ``-d`` azimuthal rings into Legendre local
+    modes via Spherical Bessel radial adjoint.
+
+    When :math:`L_z` decoupling is active (or in 1D/2D), ``n_ch_pm == 1`` and
+    the contraction executes in :math:`O(n_\\lambda p^2)` FLOPs per box.
+    """
+    for b in loc_out.dom:
+        for mu in loc_out.dom[b]:
+            sgn = pz_sgn[mu]
+            val = scale * reduce_sum(
+                w_e2t[k, j, mu]
+                * (
+                    sgn * d_pos[b, ch_cs[k, mu], j, ch_m[k, mu]]
+                    + d_neg[b, ch_cs[k, mu], j, ch_m[k, mu]]
+                )
+                for k in w_e2t.dom
+                for j in d_pos.dom[b, 0]
+            )
+            if accumulate:
+                loc_out[b, mu] += val
+            else:
+                loc_out[b, mu] = val
 
 
 @kernel
@@ -787,9 +856,7 @@ def taylor_e2t_azimuthal_rec_kernel(
                     st[b, r, k, 1] = xv
                 else:
                     st[b, r, k, 0] = (
-                        xv
-                        + coeff * st[b, r - 1, k, 1]
-                        + sgn * st[b, r - 1, k, 0]
+                        xv + coeff * st[b, r - 1, k, 1] + sgn * st[b, r - 1, k, 0]
                     )
                     st[b, r, k, 1] = st[b, r, k, 0] + sgn * st[b, r - 1, k, 1]
                 if r == n_rm - 1:
@@ -833,9 +900,7 @@ def taylor_e2t_radial_horner_kernel(
                         )
                     else:
                         lp[b, j, r, mi] = (
-                            lp[b, j, r - 1, mi]
-                            * lam_pows[1, j]
-                            * r_valid_m[r, mi]
+                            lp[b, j, r - 1, mi] * lam_pows[1, j] * r_valid_m[r, mi]
                         )
                     lpv = lp[b, j, r, mi]
                     lps = lpv * s_rho[j]
@@ -890,9 +955,7 @@ def taylor_e2t_biharmonic_radial_horner_kernel(
                         )
                     else:
                         lp[b, j, r, mi] = (
-                            lp[b, j, r - 1, mi]
-                            * lam_pows[1, j]
-                            * r_valid_m[r, mi]
+                            lp[b, j, r - 1, mi] * lam_pows[1, j] * r_valid_m[r, mi]
                         )
                     lpv = lp[b, j, r, mi]
                     sr = s_rho[j]
@@ -909,20 +972,12 @@ def taylor_e2t_biharmonic_radial_horner_kernel(
                     dn1s = d_neg1[b, 1, j, mi]
                     t0c = lpv * (dp0c + dn0c)
                     t1c = (lpv * sr) * ((dn0c - dn1c) - (dp0c - dp1c))
-                    t2c = (lpv * sr2) * (
-                        (dp0c - 2.0 * dp1c) + (dn0c - 2.0 * dn1c)
-                    )
-                    t3c = (lpv * sr3) * (
-                        (dn0c - 3.0 * dn1c) - (dp0c - 3.0 * dp1c)
-                    )
+                    t2c = (lpv * sr2) * ((dp0c - 2.0 * dp1c) + (dn0c - 2.0 * dn1c))
+                    t3c = (lpv * sr3) * ((dn0c - 3.0 * dn1c) - (dp0c - 3.0 * dp1c))
                     t0s = lpv * (dp0s + dn0s)
                     t1s = (lpv * sr) * ((dn0s - dn1s) - (dp0s - dp1s))
-                    t2s = (lpv * sr2) * (
-                        (dp0s - 2.0 * dp1s) + (dn0s - 2.0 * dn1s)
-                    )
-                    t3s = (lpv * sr3) * (
-                        (dn0s - 3.0 * dn1s) - (dp0s - 3.0 * dp1s)
-                    )
+                    t2s = (lpv * sr2) * ((dp0s - 2.0 * dp1s) + (dn0s - 2.0 * dn1s))
+                    t3s = (lpv * sr3) * ((dn0s - 3.0 * dn1s) - (dp0s - 3.0 * dp1s))
                     if j == 0:
                         f_loc[b, 0, r_rev, 0, mi] = t0c
                         f_loc[b, 1, r_rev, 0, mi] = t1c
@@ -1342,6 +1397,44 @@ def _parallel_2d_from_base(
 
 
 @lru_cache(maxsize=64)
+def taylor_t2e_bessel_radial_schedule(
+    transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
+    """Return checked OpenCL schedule for ``taylor_t2e_bessel_radial_kernel``."""
+    k = taylor_t2e_bessel_radial_kernel
+    return parallel_2d(
+        k,
+        k.loops.b,
+        k.loops.c,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+        extra_group_loop=k.loops.j if transform_kind == "gpu" else None,
+    )
+
+
+@lru_cache(maxsize=64)
+def taylor_e2t_bessel_radial_schedule(
+    transform_kind: str = "auto",
+    wg_size: int = 1,
+    outer_wg_size: int = 1,
+    *,
+    accumulate: bool = False,
+) -> Schedule:
+    """Return checked OpenCL schedule for ``taylor_e2t_bessel_radial_kernel``."""
+    k = taylor_e2t_bessel_radial_kernel
+    sched = parallel_2d(
+        k,
+        k.loops.b,
+        k.loops.mu,
+        transform_kind,
+        wg_size,
+        outer_wg_size,
+    )
+    return sched.specialize(accumulate=bool(accumulate))
+
+
+@lru_cache(maxsize=64)
 def taylor_t2e_radial_horner_schedule(
     transform_kind: str = "auto", wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
@@ -1553,23 +1646,13 @@ def taylor_e2t_azimuthal_rec_schedule(
 ) -> Schedule:
     """Return checked OpenCL schedule for ``taylor_e2t_azimuthal_rec_kernel``."""
     k = taylor_e2t_azimuthal_rec_kernel
-    if transform_kind == "cpu":
-        return (
-            Schedule(k, target="opencl")
-            .assume(k.n_jm <= 1536)
-            .contract(
-                k.st,
-                lambda b, r, k_idx, q: (q, k_idx),
-                registers=False,
-                memory="private",
-            )
-            .parallel_for((k.loops.b,), device="cpu")
-        )
     base = (
         Schedule(k, target="opencl")
         .interchange(k.loops.k, k.loops.r)
         .contract(k.st, lambda b, r, k_idx, q: q, registers=False)
     )
+    if transform_kind == "cpu":
+        return base.parallel_for((k.loops.b,), device="cpu")
     return _parallel_2d_from_base(
         base,
         k.loops.b,
@@ -1591,7 +1674,7 @@ def taylor_e2t_radial_horner_schedule(
     if transform_kind == "cpu":
         return (
             Schedule(k, target="opencl")
-            .assume(k.n_m <= 32)
+            .assume(k.n_m <= 64)
             .contract(
                 k.lp,
                 lambda b, j, r, mi: mi,
@@ -1628,7 +1711,7 @@ def taylor_e2t_biharmonic_radial_horner_schedule(
     if transform_kind == "cpu":
         return (
             Schedule(k, target="opencl")
-            .assume(k.n_m <= 32)
+            .assume(k.n_m <= 64)
             .contract(
                 k.lp,
                 lambda b, j, r, mi: mi,
@@ -1932,6 +2015,8 @@ __all__ = [
     "taylor_e2e_split_z_schedule",
     "taylor_e2t_azimuthal_rec_kernel",
     "taylor_e2t_azimuthal_rec_schedule",
+    "taylor_e2t_bessel_radial_kernel",
+    "taylor_e2t_bessel_radial_schedule",
     "taylor_e2t_biharmonic_radial_horner_kernel",
     "taylor_e2t_biharmonic_radial_horner_schedule",
     "taylor_e2t_radial_horner_kernel",
@@ -1963,6 +2048,8 @@ __all__ = [
     "taylor_svd_m2l_csr_schedule",
     "taylor_t2e_azimuthal_rec_kernel",
     "taylor_t2e_azimuthal_rec_schedule",
+    "taylor_t2e_bessel_radial_kernel",
+    "taylor_t2e_bessel_radial_schedule",
     "taylor_t2e_biharmonic_radial_horner_kernel",
     "taylor_t2e_biharmonic_radial_horner_schedule",
     "taylor_t2e_radial_horner_kernel",

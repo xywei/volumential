@@ -94,6 +94,7 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_e2e_split_y_schedule,
     taylor_e2e_split_z_schedule,
     taylor_e2t_azimuthal_rec_schedule,
+    taylor_e2t_bessel_radial_schedule,
     taylor_e2t_biharmonic_radial_horner_schedule,
     taylor_e2t_radial_horner_schedule,
     taylor_gather_box_weights_schedule,
@@ -109,14 +110,32 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_svd_m2l_complex_csr_schedule,
     taylor_svd_m2l_csr_schedule,
     taylor_t2e_azimuthal_rec_schedule,
+    taylor_t2e_bessel_radial_schedule,
     taylor_t2e_biharmonic_radial_horner_schedule,
     taylor_t2e_radial_horner_schedule,
+)
+from volumential.fmm.taylor_m2l.legendre_basis import (
+    LegendreBasisSpec,
+    _quantize_pde_terms,
+    adjoint_pde_terms,
+    build_legendre_all_orthant_m2m,
+    build_legendre_basis,
+    build_legendre_octant_m2m,
+    eval_legendre_m2p_kernel_mat,
+    eval_legendre_p2l_kernel_mat,
+    is_self_adjoint_pde,
+    normalize_pde_terms,
+    parse_symbolic_pde,
+    pde_order_from_terms,
+    resolve_basis_kind,
+    select_adaptive_orders_by_level,
 )
 from volumential.fmm.taylor_m2l.operators import (
     compute_m2l_memory_metrics,
     select_taylor_m2l_order,
 )
 from volumential.fmm.taylor_m2l.plans import (
+    BesselLevelDeviceOps,
     LevelHierarchyPlan,
     LevelM2LPlan,
     List4DevicePlan,
@@ -124,8 +143,19 @@ from volumential.fmm.taylor_m2l.plans import (
     MonomialLevelDeviceOps,
     SVDLevelDeviceOps,
     build_level_m2l_plan,
+    upload_bessel_level_ops,
     upload_monomial_level_ops,
     upload_svd_level_ops,
+)
+from volumential.fmm.taylor_m2l.rsr_m2m import (
+    SO3BasisSpec,
+    apply_rsr_l2l_numpy,
+    apply_rsr_m2m_numpy,
+    build_rsr_m2m_operators,
+    build_so3_basis,
+    eval_so3_m2p_kernel_mat,
+    eval_so3_p2l_kernel_mat,
+    resolve_m2m_mode,
 )
 from volumential.tables.list1 import apply_list1_tables
 
@@ -184,6 +214,16 @@ def _list34_acc_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
     return taylor_list34_csr_schedule(tk, wg, owg, accumulate=True)
 
 
+@lru_cache(maxsize=64)
+def _e2t_bessel_ow_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_e2t_bessel_radial_schedule(tk, wg, owg, accumulate=False)
+
+
+@lru_cache(maxsize=64)
+def _e2t_bessel_acc_sched(tk: str = "auto", wg: int = 1, owg: int = 1):
+    return taylor_e2t_bessel_radial_schedule(tk, wg, owg, accumulate=True)
+
+
 @dataclass(frozen=True)
 class TaylorM2LConfig:
     """Configuration for :class:`TaylorM2LFarFieldEngine`.
@@ -238,6 +278,35 @@ class TaylorM2LConfig:
     use_native_c:
         Convenience boolean selecting ``backend="loopty-c"`` when ``backend``
         is left at its default.
+    basis:
+        Local/multipole polynomial basis: ``"auto"`` (selects ``"monomial"``
+        at low/moderate order and wavenumber and switches to orthonormal
+        PDE-conforming ``"legendre"`` at high order or large Helmholtz/Yukawa
+        box size), ``"monomial"``, or ``"legendre"``.
+    order_by_level:
+        Optional per-level adaptive expansion order specification: ``None``
+        (uniform ``order`` across all levels), ``"auto"`` (excess-bandwidth
+        level-adaptive order :math:`p(L)`), a ``dict[int, int]`` mapping level
+        index to order, or a ``Sequence[int]`` of length ``nlevels``.
+    pde_terms:
+        Optional physical constant-coefficient linear PDE specification
+        mapping derivative multi-index ``beta`` to coefficient ``c_beta``
+        (requires ``basis="legendre"`` or ``basis="auto"`` and pairs
+        automatically with 2-shell collocation / SVD M2L).
+    pde_expr:
+        Optional symbolic constant-coefficient PDE expression (SymPy, Pymbolic,
+        or :mod:`sumpy` kernel) parsed via
+        :func:`~volumential.fmm.taylor_m2l.legendre_basis.parse_symbolic_pde`.
+    pde_diff_vars:
+        Optional sequence of differentiation variables ``(dx, dy, ...)`` for
+        *pde_expr*.
+    pde_params:
+        Optional mapping of symbolic parameter substitutions for *pde_expr*.
+    m2m_mode:
+        M2M / L2L translation algorithm: ``"auto"`` (selects :math:`O(p^3)`
+        ``"rotate_shift_rotate"`` in 3D ``basis="legendre"`` at high order
+        :math:`p \\ge p^*` and :math:`O(p^4)` 8x Walsh--Hadamard ``"dense_wh"``
+        at lower orders), ``"dense_wh"``, or ``"rotate_shift_rotate"``.
     """
 
     tol: float = 1e-9
@@ -255,6 +324,13 @@ class TaylorM2LConfig:
     helmholtz_k: float = 0.0
     backend: CPUBackend = "opencl"
     use_native_c: bool = False
+    basis: str = "auto"
+    order_by_level: dict | Sequence[int] | Literal["auto"] | None = None
+    pde_terms: dict | None = None
+    pde_expr: Any = None
+    pde_diff_vars: Sequence[Any] | None = None
+    pde_params: dict | None = None
+    m2m_mode: str = "auto"
 
     @property
     def effective_backend(self) -> CPUBackend:
@@ -280,6 +356,38 @@ class TaylorM2LConfig:
                 f"unknown transform={self.transform!r}; expected 'auto', "
                 f"'cpu', or 'gpu'"
             )
+        if self.basis not in ("auto", "monomial", "legendre"):
+            raise ValueError(
+                f"unknown basis={self.basis!r}; expected 'auto', 'monomial', "
+                f"or 'legendre'"
+            )
+        if self.m2m_mode not in ("auto", "dense_wh", "rotate_shift_rotate"):
+            raise ValueError(
+                f"unknown m2m_mode={self.m2m_mode!r}; expected 'auto', "
+                f"'dense_wh', or 'rotate_shift_rotate'"
+            )
+        if self.pde_terms is not None and self.pde_expr is not None:
+            raise ValueError("Specify at most one of pde_terms or pde_expr")
+        if self.order_by_level is not None and self.order_by_level != "auto":
+            if isinstance(self.order_by_level, dict):
+                for lv_k, p_v in self.order_by_level.items():
+                    if int(p_v) < 2:
+                        raise ValueError(
+                            f"order_by_level[{lv_k}] must be >= 2, got {p_v!r}"
+                        )
+            elif isinstance(self.order_by_level, Sequence) and not isinstance(
+                self.order_by_level, (str, bytes)
+            ):
+                for idx_k, p_v in enumerate(self.order_by_level):
+                    if int(p_v) < 2:
+                        raise ValueError(
+                            f"order_by_level[{idx_k}] must be >= 2, got {p_v!r}"
+                        )
+            else:
+                raise TypeError(
+                    "order_by_level must be None, 'auto', dict[int, int], or "
+                    f"Sequence[int], got {type(self.order_by_level).__name__}"
+                )
         if not isinstance(self.use_native_c, bool):
             raise TypeError(
                 "use_native_c must be a bool, "
@@ -642,8 +750,9 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         v_h_by_lev = common["V_H_base_by_lev"]
 
         pts_tuple = tuple(pts_c_unit[ax] for ax in range(dim))
+        reuse_unit = self.is_homogeneous and not w._has_varying_orders
 
-        if self.is_homogeneous:
+        if reuse_unit:
             bas_u = w.basis_for_level(0)
             b_mat_u = eval_taylor_basis(bas_u, *pts_tuple)
             p2m_unit = np.ascontiguousarray(
@@ -668,7 +777,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         l2p_by_lev: dict[int, dict[str, Any]] = {}
         unit_l2p_entry: dict[str, Any] | None = None
         for lv in self._active_tgt_levels:
-            if self.is_homogeneous and unit_l2p_entry is not None:
+            if reuse_unit and unit_l2p_entry is not None:
                 l2p_by_lev[lv] = unit_l2p_entry
                 continue
 
@@ -697,7 +806,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                         verify_tol=_residual_fold_tol(m_rem, v_loc, v_h, d_mat),
                     )
             entry = {"D_pmat": d_pmat, "tail_oct_pmat": tail_oct_dev}
-            if self.is_homogeneous:
+            if reuse_unit:
                 unit_l2p_entry = entry
             l2p_by_lev[lv] = entry
 
@@ -1380,6 +1489,57 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
         self._lifting_spec = resolve_lifting_spec(self.parsed_kernel)
 
+        # Optional custom constant-coefficient linear PDE specification
+        self._custom_pde_terms_phys: (
+            dict[tuple[int, ...], float | complex] | None
+        ) = None
+        self._custom_pde_terms_adj_phys: (
+            dict[tuple[int, ...], float | complex] | None
+        ) = None
+        self._custom_pde_terms_key: (
+            tuple[tuple[tuple[int, ...], complex], ...] | None
+        ) = None
+        if self.config.pde_terms is not None:
+            self._custom_pde_terms_phys = normalize_pde_terms(
+                self.config.pde_terms, dim=self.dim, box_extent=1.0
+            )
+        elif self.config.pde_expr is not None:
+            self._custom_pde_terms_phys = parse_symbolic_pde(
+                self.config.pde_expr,
+                self.config.pde_diff_vars,
+                box_extent=1.0,
+                params=self.config.pde_params,
+            )
+            if self._custom_pde_terms_phys:
+                pde_dim = len(next(iter(self._custom_pde_terms_phys)))
+                if pde_dim != self.dim:
+                    raise ValueError(
+                        f"pde_expr dimension {pde_dim} does not match "
+                        f"tree dim={self.dim}"
+                    )
+        if self._custom_pde_terms_phys is not None:
+            if any(
+                abs(complex(c).imag) > 0.0
+                for c in self._custom_pde_terms_phys.values()
+            ):
+                raise NotImplementedError(
+                    "Complex-coefficient custom pde_terms/pde_expr are supported "
+                    "by build_legendre_pde_basis and build_legendre_m2l_matrices, "
+                    "not yet by TaylorM2LFarFieldEngine real P2M/L2P kernels."
+                )
+            self._custom_pde_terms_key = _quantize_pde_terms(
+                self._custom_pde_terms_phys, self.dim
+            )
+            if not is_self_adjoint_pde(self._custom_pde_terms_phys):
+                self._custom_pde_terms_adj_phys = adjoint_pde_terms(
+                    self._custom_pde_terms_phys
+                )
+        self._effective_pde_order: int = (
+            pde_order_from_terms(self._custom_pde_terms_phys)
+            if self._custom_pde_terms_phys is not None
+            else self.parsed_kernel.pde_order
+        )
+
         # Resolve M2L mode
         ref_lev = min(2, max(0, self.nlevels - 1))
         max_param_b = self.parsed_kernel.param_at_extent(
@@ -1399,7 +1559,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self.parsed_kernel.kind == "helmholtz"
             and helmholtz_supports_monomial_exp(self.dim, max_param_b)
         )
-        supports_monomial = (
+        supports_monomial = self._custom_pde_terms_phys is None and (
             self.parsed_kernel.kind in mono_supported_kinds
             or self._lifting_spec is not None
             or helmholtz_mono_ok
@@ -1410,7 +1570,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
         else:
             if self.config.m2l_mode == "monomial_exp" and not supports_monomial:
-                if self.parsed_kernel.kind == "helmholtz" and self.dim in (2, 3):
+                if (
+                    self._custom_pde_terms_phys is None
+                    and self.parsed_kernel.kind == "helmholtz"
+                    and self.dim in (2, 3)
+                ):
                     raise ValueError(
                         f"m2l_mode='monomial_exp' for {self.dim}D Helmholtz "
                         f"supports box wavenumber kb <= "
@@ -1421,7 +1585,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 raise ValueError(
                     f"m2l_mode='monomial_exp' in {self.dim}D supports "
                     f"{mono_supported_kinds}, symbolically lifted kernels, and "
-                    f"2D/3D Helmholtz for kb <= {HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}; "
+                    f"2D/3D Helmholtz for kb <= {HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g} "
+                    f"(without custom pde_terms); "
                     f"use m2l_mode='svd' or 'auto' for {self.parsed_kernel.kind!r}"
                 )
             self.m2l_mode = cast(
@@ -1480,9 +1645,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self.precision_mode = "fp32"
             self.work_dtype = np.dtype(np.float32)
 
-        # Expansion order p and compressed mode count
+        # Expansion order p (uniform or per-level adaptive) and basis kind
         if self.config.order is None:
-            base_ord = select_taylor_m2l_order(
+            base_order = select_taylor_m2l_order(
                 self.config.tol,
                 kind=self.parsed_kernel.kind,
                 param_b=max_param_b,
@@ -1499,11 +1664,111 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         bump = 4
                 else:
                     bump = min(3, self._lifting_spec.deriv_order)
-                base_ord = min(24, base_ord + bump)
-            self.order: int = base_ord
+                base_order = min(24, base_order + bump)
         else:
-            self.order = int(self.config.order)
-        self._ref_basis: TaylorBasisSpec = self.basis_for_level(ref_lev)
+            base_order = int(self.config.order)
+        obl = self.config.order_by_level
+        if obl == "auto":
+            self._order_by_level: tuple[int, ...] = select_adaptive_orders_by_level(
+                self.nlevels,
+                self._root_extent,
+                tol=self.config.tol,
+                kind=self.parsed_kernel.kind,
+                param=self.parsed_kernel.param,
+                dim=self.dim,
+            )
+        elif isinstance(obl, dict):
+            self._order_by_level = tuple(
+                int(obl.get(lv, base_order)) for lv in range(self.nlevels)
+            )
+        elif obl is not None:
+            seq = tuple(int(x) for x in obl)
+            if len(seq) != self.nlevels:
+                raise ValueError(
+                    f"order_by_level sequence length {len(seq)} does not match "
+                    f"nlevels={self.nlevels}"
+                )
+            self._order_by_level = seq
+        else:
+            self._order_by_level = tuple(base_order for _ in range(self.nlevels))
+
+        self._has_varying_orders: bool = len(set(self._order_by_level)) > 1
+        self.order: int = self._order_by_level[ref_lev]
+        max_active_order = max(
+            self._order_by_level[lv]
+            for lv in range(min(2, self.nlevels - 1), self.nlevels)
+        )
+        if self._has_varying_orders and self.config.basis == "monomial":
+            raise ValueError(
+                "order_by_level with varying orders across levels requires "
+                "basis='legendre' or basis='auto'"
+            )
+        if (
+            self._custom_pde_terms_phys is not None
+            and self.config.basis == "monomial"
+        ):
+            raise ValueError(
+                "custom pde_terms/pde_expr requires basis='legendre' or basis='auto'"
+            )
+        self.basis_kind: Literal["monomial", "legendre"] = cast(
+            Literal["monomial", "legendre"],
+            resolve_basis_kind(
+                self.config.basis,
+                max_order=max_active_order,
+                max_param_b=max_param_b,
+                tol=self.config.tol,
+                has_adaptive_orders=self._has_varying_orders,
+                has_custom_pde=self._custom_pde_terms_phys is not None,
+            ),
+        )
+        # Legendre Spherical-Bessel exponential M2L supports Laplace/Yukawa/
+        # Biharmonic.  For Helmholtz Weyl or symbolically lifted monomial_exp,
+        # honor explicit m2l_mode='monomial_exp' when basis='auto' (keeping
+        # basis='monomial'), and route explicit basis='legendre' to SVD.
+        if (
+            self.basis_kind == "legendre"
+            and self.m2l_mode == "monomial_exp"
+            and (
+                self.parsed_kernel.kind not in mono_supported_kinds
+                or self._lifting_spec is not None
+            )
+        ):
+            if (
+                self.config.basis == "auto"
+                and self.config.m2l_mode == "monomial_exp"
+                and not self._has_varying_orders
+                and self._custom_pde_terms_phys is None
+            ):
+                self.basis_kind = "monomial"
+            else:
+                self.m2l_mode = "svd"
+        self.m2m_mode: Literal["dense_wh", "rotate_shift_rotate"] = cast(
+            Literal["dense_wh", "rotate_shift_rotate"],
+            resolve_m2m_mode(
+                self.config.m2m_mode,
+                basis_kind=self.basis_kind,
+                dim=self.dim,
+                kernel_kind=self.parsed_kernel.kind,
+                max_order=max_active_order,
+                has_custom_pde=self._custom_pde_terms_phys is not None,
+            ),
+        )
+        self._use_so3_basis: bool = self.m2m_mode == "rotate_shift_rotate"
+        self._ref_basis: TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec = (
+            self.basis_for_level(ref_lev)
+        )
+
+        def _exact_mode_count(ord_p: int) -> int:
+            po = self._effective_pde_order
+            if po <= 0 or ord_p < po:
+                return math.comb(ord_p + self.dim, self.dim)
+            return math.comb(ord_p + self.dim, self.dim) - math.comb(
+                ord_p - po + self.dim, self.dim
+            )
+
+        self._n_modes_by_level: tuple[int, ...] = tuple(
+            _exact_mode_count(self._order_by_level[lv]) for lv in range(self.nlevels)
+        )
         self.n_modes: int = self._ref_basis.n_modes
 
         # Shared static device tables for B_d orthant Walsh-Hadamard M2M/L2L
@@ -1523,6 +1788,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
         # Caches
         self._mono_ops_cache: dict[tuple[Any, ...], MonomialLevelDeviceOps] = {}
+        self._bessel_ops_cache: dict[tuple[Any, ...], BesselLevelDeviceOps] = {}
         self._svd_ops_cache: dict[tuple[Any, ...], SVDLevelDeviceOps] = {}
         self._all_list2_pairs: tuple[np.ndarray, np.ndarray] | None = None
         self._m2l_plans: dict[int, LevelM2LPlan] = {}
@@ -1549,24 +1815,40 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
         # Pre-warm reference M2L operators at ref_lev for telemetry & fast first call
         ref_b = self._root_extent * (0.5**ref_lev)
+        self._ref_mono_ops: MonomialLevelDeviceOps | None = None
+        self._ref_bessel_ops: BesselLevelDeviceOps | None = None
+        self._ref_svd_ops: SVDLevelDeviceOps | None = None
         if self.m2l_mode == "monomial_exp":
-            mono_kind = (
-                self._lifting_spec.base_kind
-                if self._lifting_spec is not None
-                else self.parsed_kernel.kind
-            )
-            mono_kap = (
-                self._lifting_spec.kappa
-                if self._lifting_spec is not None
-                else self.parsed_kernel.param
-            )
-            mono_tol = (
-                float(self.config.tol) * self._lifting_spec.effective_tol_factor
-                if self._lifting_spec is not None
-                else float(self.config.tol)
-            )
-            self._ref_mono_ops: MonomialLevelDeviceOps | None = (
-                upload_monomial_level_ops(
+            if self.basis_kind == "legendre":
+                self._ref_bessel_ops = upload_bessel_level_ops(
+                    self.queue,
+                    self.order,
+                    self.parsed_kernel.kind,
+                    ref_b,
+                    self.parsed_kernel.param,
+                    self.config.tol,
+                    self.work_dtype,
+                    self._bessel_ops_cache,
+                    dim=self.dim,
+                    use_so3=self._use_so3_basis,
+                )
+            else:
+                mono_kind = (
+                    self._lifting_spec.base_kind
+                    if self._lifting_spec is not None
+                    else self.parsed_kernel.kind
+                )
+                mono_kap = (
+                    self._lifting_spec.kappa
+                    if self._lifting_spec is not None
+                    else self.parsed_kernel.param
+                )
+                mono_tol = (
+                    float(self.config.tol) * self._lifting_spec.effective_tol_factor
+                    if self._lifting_spec is not None
+                    else float(self.config.tol)
+                )
+                self._ref_mono_ops = upload_monomial_level_ops(
                     self.queue,
                     self.order,
                     mono_kind,
@@ -1578,10 +1860,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     dim=self.dim,
                     lifting_spec=self._lifting_spec,
                 )
-            )
-            self._ref_svd_ops: SVDLevelDeviceOps | None = None
         else:
-            self._ref_mono_ops = None
             self._ref_svd_ops = upload_svd_level_ops(
                 self.queue,
                 self.order,
@@ -1590,6 +1869,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 self.config.tol,
                 self.work_dtype,
                 self._svd_ops_cache,
+                basis_kind=self.basis_kind,
+                pde_terms_phys=self._custom_pde_terms_key,
+                use_so3=self._use_so3_basis,
             )
 
         # Optional List 1 near-field table & Wave-9d PDE-conforming leaf engine
@@ -1651,21 +1933,100 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self._init_list4_upsampling(self.config.list4_upsampling, self.dim)
             self._init_nearfield_caches(list1_extra_kwargs)
 
-    def basis_for_level(self, level: int) -> TaylorBasisSpec:
-        """Return the canonical
-        :class:`~volumential.fmm.taylor_m2l.basis.TaylorBasisSpec` for *level*.
-        """
-        b_l = self._root_extent * (0.5 ** int(level))
+    def order_for_level(self, level: int) -> int:
+        """Return the expansion order :math:`p(L)` assigned to tree *level*."""
+        return int(self._order_by_level[int(level)])
+
+    def n_modes_for_level(self, level: int) -> int:
+        """Return the compressed PDE-conforming mode count at tree *level*."""
+        return int(self._n_modes_by_level[int(level)])
+
+    def basis_for_level(
+        self, level: int
+    ) -> TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec:
+        """Return canonical monomial, orthonormal Legendre, or :math:`SO(3)`
+        target basis for *level*."""
+        lv = int(level)
+        b_l = self._root_extent * (0.5**lv)
+        ord_lv = self._order_by_level[lv]
+        if self._use_so3_basis:
+            return build_so3_basis(
+                ord_lv,
+                kind=self.parsed_kernel.kind,
+                param_b=self.parsed_kernel.param_at_extent(b_l),
+            )
+        if self.basis_kind == "legendre":
+            if self._custom_pde_terms_phys is not None:
+                return build_legendre_basis(
+                    ord_lv,
+                    pde_terms=self._custom_pde_terms_phys,
+                    box_extent=b_l,
+                    dim=self.dim,
+                )
+            return build_legendre_basis(
+                ord_lv,
+                pde_order=self.parsed_kernel.pde_order,
+                sigma_b=self.parsed_kernel.sigma_at_extent(b_l),
+                dim=self.dim,
+            )
         return build_taylor_basis(
-            self.order,
+            ord_lv,
             pde_order=self.parsed_kernel.pde_order,
             sigma_b=self.parsed_kernel.sigma_at_extent(b_l),
             dim=self.dim,
         )
 
+    def source_basis_for_level(
+        self, level: int
+    ) -> TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec:
+        """Return multipole/source basis for *level* (formal adjoint
+        :math:`\\ker(\\mathcal{L}^*)` for non-self-adjoint PDEs, otherwise
+        identical to :meth:`basis_for_level`)."""
+        if self._custom_pde_terms_adj_phys is not None:
+            lv = int(level)
+            b_l = self._root_extent * (0.5**lv)
+            ord_lv = self._order_by_level[lv]
+            return build_legendre_basis(
+                ord_lv,
+                pde_terms=self._custom_pde_terms_adj_phys,
+                box_extent=b_l,
+                dim=self.dim,
+            )
+        return self.basis_for_level(level)
+
     def memory_metrics(self) -> dict[str, Any]:
         """Return exact table-bytes-per-box and FLOP-to-byte telemetry."""
         avg_c = {1: 3.0, 2: 27.0, 3: 189.0}[self.dim]
+        if self.m2l_mode == "monomial_exp" and self._ref_bessel_ops is not None:
+            bops = self._ref_bessel_ops.ops
+            dt_b = int(self.work_dtype.itemsize)
+            mc_axes = bops.rule.mode_counts_by_axis
+            avg_se = bops.rule.avg_mode_count
+            sep_shift_bytes = int(sum(mc_axes) * 18 * dt_b)
+            total_table_bytes = (
+                round(bops.table_bytes_f64 * (float(dt_b) / 8.0)) + sep_shift_bytes
+            )
+            e2e_stream_bytes = float(avg_c * avg_se * 2 * dt_b + sep_shift_bytes)
+            e2e_flops = float(avg_c * avg_se * 12.0)
+            return {
+                "m2l_mode": "bessel_exp",
+                "m2m_mode": self.m2m_mode,
+                "basis": self.basis_kind,
+                "use_lz_decoupling": bool(bops.use_lz_decoupling),
+                "dim": int(bops.dim),
+                "order": int(self.order),
+                "order_by_level": list(self._order_by_level),
+                "n_modes": int(self.n_modes),
+                "mode_counts_by_axis": mc_axes,
+                "avg_mode_count": round(avg_se, 2),
+                "table_bytes_total": total_table_bytes,
+                "separable_shift_table_bytes": sep_shift_bytes,
+                "e2e_flops_per_box": round(e2e_flops, 1),
+                "e2e_stream_bytes_per_box": round(e2e_stream_bytes, 1),
+                "e2e_flop_per_byte": round(
+                    e2e_flops / max(e2e_stream_bytes, 1.0), 3
+                ),
+            }
         lift_bytes = (
             self._ref_mono_ops.lifting_ops.table_bytes_f64
             if (
@@ -1674,7 +2035,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
             else 0
         )
-        return compute_m2l_memory_metrics(
+        res = compute_m2l_memory_metrics(
             m2l_mode=self.m2l_mode,
             order=self.order,
             n_modes=self.n_modes,
@@ -1689,11 +2050,15 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             is_complex=self.is_complex,
             lifting_extra_bytes=lift_bytes,
         )
+        res["basis"] = self.basis_kind
+        res["m2m_mode"] = self.m2m_mode
+        res["order_by_level"] = list(self._order_by_level)
+        return res
 
     # --- WranglerProtocol allocation & reordering ---
 
     def multipole_expansion_zeros(self) -> _LevelExpansionList:
-        """Allocate per-level zeroed Cartesian Taylor multipole arrays."""
+        """Allocate per-level zeroed PDE-compressed multipole arrays."""
         out = _LevelExpansionList()
         if self._use_native_c:
             for lev in range(self.nlevels):
@@ -1701,44 +2066,40 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     self._level_start_box_nrs[lev + 1]
                     - self._level_start_box_nrs[lev]
                 )
+                nm_lv = self.n_modes_for_level(lev)
                 if self.is_complex:
                     out.append(
                         _SplitComplexLevel(
                             cast(
                                 Any,
-                                np.zeros(
-                                    (n_lev, self.n_modes), dtype=self.work_dtype
-                                ),
+                                np.zeros((n_lev, nm_lv), dtype=self.work_dtype),
                             ),
                             cast(
                                 Any,
-                                np.zeros(
-                                    (n_lev, self.n_modes), dtype=self.work_dtype
-                                ),
+                                np.zeros((n_lev, nm_lv), dtype=self.work_dtype),
                             ),
                         )
                     )
                 else:
-                    out.append(
-                        np.zeros((n_lev, self.n_modes), dtype=self.work_dtype)
-                    )
+                    out.append(np.zeros((n_lev, nm_lv), dtype=self.work_dtype))
             return out
         for lev in range(self.nlevels):
             n_lev = int(
                 self._level_start_box_nrs[lev + 1] - self._level_start_box_nrs[lev]
             )
+            nm_lv = self.n_modes_for_level(lev)
             if self.is_complex:
                 out.append(
                     _SplitComplexLevel(
                         cla.zeros(
                             self.queue,
-                            (n_lev, self.n_modes),
+                            (n_lev, nm_lv),
                             dtype=self.work_dtype,
                             allocator=self._mem_pool,
                         ),
                         cla.zeros(
                             self.queue,
-                            (n_lev, self.n_modes),
+                            (n_lev, nm_lv),
                             dtype=self.work_dtype,
                             allocator=self._mem_pool,
                         ),
@@ -1748,7 +2109,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 out.append(
                     cla.zeros(
                         self.queue,
-                        (n_lev, self.n_modes),
+                        (n_lev, nm_lv),
                         dtype=self.work_dtype,
                         allocator=self._mem_pool,
                     )
@@ -1959,12 +2320,18 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 [g.ravel() for g in np.meshgrid(*([xi_u] * d), indexing="ij")],
                 axis=0,
             )
-            bas_lv = self.basis_for_level(lev)
-            b_mat = eval_taylor_basis(
-                bas_lv, *(grid[ax] for ax in range(d))
+            bas_tgt = self.basis_for_level(lev)
+            bas_src = self.source_basis_for_level(lev)
+            b_tgt = eval_taylor_basis(
+                bas_tgt, *(grid[ax] for ax in range(d))
             )  # (n_q, n_modes)
-            p2m_h = np.ascontiguousarray(b_mat, dtype=self.work_dtype)
-            l2p_h = np.ascontiguousarray(b_mat.T, dtype=self.work_dtype)
+            b_src = (
+                b_tgt
+                if bas_src is bas_tgt
+                else eval_taylor_basis(bas_src, *(grid[ax] for ax in range(d)))
+            )
+            p2m_h = np.ascontiguousarray(b_src, dtype=self.work_dtype)
+            l2p_h = np.ascontiguousarray(b_tgt.T, dtype=self.work_dtype)
             self._p2m_mat_host_cache[lev] = p2m_h
             self._l2p_mat_host_cache[lev] = l2p_h
             self._p2m_mat_cache[lev] = cla.to_device(self.queue, p2m_h)
@@ -2029,26 +2396,128 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         p_local = (uniq_parents - p_start).astype(np.int32)
 
         b_child = self._root_extent * (0.5**child_level)
-        t_m2m_h = build_taylor_octant_m2m(
-            self.order,
-            pde_order=self.parsed_kernel.pde_order,
-            sigma_child=self.parsed_kernel.sigma_at_extent(b_child),
-            dim=d,
+        p_par = self.order_for_level(parent_level)
+        p_ch = self.order_for_level(child_level)
+        bas_par = self.basis_for_level(parent_level)
+        bas_ch = self.basis_for_level(child_level)
+        src_bas_par = self.source_basis_for_level(parent_level)
+        src_bas_ch = self.source_basis_for_level(child_level)
+        n_ch_m = bas_ch.n_modes
+        use_general_m2m = (
+            isinstance(bas_par, LegendreBasisSpec)
+            and isinstance(bas_ch, LegendreBasisSpec)
+            and (
+                not bas_par.has_full_orthant_parity
+                or not bas_ch.has_full_orthant_parity
+                or self._custom_pde_terms_adj_phys is not None
+            )
         )
+        t_m2m_by_oct_h: np.ndarray | None = None
+        t_l2l_by_oct_h: np.ndarray | None = None
+        oct_p_locs: tuple[np.ndarray, ...] | None = None
+        oct_c_locs: tuple[np.ndarray, ...] | None = None
+        if self._use_so3_basis:
+            rsr_ops = build_rsr_m2m_operators(
+                p_par,
+                order_child=p_ch,
+                kind=self.parsed_kernel.kind,
+                param_child=self.parsed_kernel.param_at_extent(b_child),
+            )
+            dummy_f = cla.to_device(
+                self.queue, np.zeros((1, 1), dtype=self.work_dtype)
+            )
+            dummy_l = cla.to_device(
+                self.queue, np.zeros((n_orth, 1, 1), dtype=self.work_dtype)
+            )
+            dummy_r = cla.to_device(
+                self.queue, np.zeros((n_orth, 1, 1), dtype=np.int32)
+            )
+            hplan = LevelHierarchyPlan(
+                parent_level=parent_level,
+                child_level=child_level,
+                n_parents=n_par,
+                n_active_children=int(child_boxes.size),
+                child_ids_dev=cla.to_device(self.queue, c_ids),
+                child_valid_dev=cla.to_device(self.queue, c_val),
+                parent_local_ids_dev=cla.to_device(self.queue, p_local),
+                active_child_parent_dev=cla.to_device(
+                    self.queue, np.ascontiguousarray(inv_p, dtype=np.int32)
+                ),
+                active_child_oct_dev=cla.to_device(
+                    self.queue, np.ascontiguousarray(child_octs, dtype=np.int32)
+                ),
+                active_child_dst_dev=cla.to_device(
+                    self.queue, np.ascontiguousarray(c_local, dtype=np.int32)
+                ),
+                t_m2m_dev=dummy_f,
+                t_l2l_val_dev=dummy_l,
+                t_l2l_row_dev=dummy_r,
+                par_xor_dev=None,
+                use_rsr_m2m=True,
+                rsr_ops=rsr_ops,
+            )
+            self._hier_plans[parent_level] = hplan
+            return hplan
+        if use_general_m2m:
+            assert isinstance(bas_par, LegendreBasisSpec) and isinstance(
+                bas_ch, LegendreBasisSpec
+            )
+            assert isinstance(src_bas_par, LegendreBasisSpec) and isinstance(
+                src_bas_ch, LegendreBasisSpec
+            )
+            t_m2m_by_oct_h = np.ascontiguousarray(
+                build_legendre_all_orthant_m2m(src_bas_par, src_bas_ch),
+                dtype=self.work_dtype,
+            )
+            if self._custom_pde_terms_adj_phys is not None:
+                t_l2l_by_oct_h = np.ascontiguousarray(
+                    build_legendre_all_orthant_m2m(bas_par, bas_ch),
+                    dtype=self.work_dtype,
+                )
+            t_m2m_h = t_m2m_by_oct_h[0]
+            p_locs_list: list[np.ndarray] = []
+            c_locs_list: list[np.ndarray] = []
+            for oct_id in range(n_orth):
+                mask = child_octs == oct_id
+                p_locs_list.append(
+                    np.ascontiguousarray(p_local[inv_p[mask]], dtype=np.int32)
+                )
+                c_locs_list.append(
+                    np.ascontiguousarray(c_local[mask], dtype=np.int32)
+                )
+            oct_p_locs = tuple(p_locs_list)
+            oct_c_locs = tuple(c_locs_list)
+        elif self.basis_kind == "legendre":
+            t_m2m_h = build_legendre_octant_m2m(
+                p_par,
+                order_child=p_ch,
+                pde_order=self.parsed_kernel.pde_order,
+                sigma_child=self.parsed_kernel.sigma_at_extent(b_child),
+                pde_terms_phys=self._custom_pde_terms_phys,
+                box_extent_child=b_child,
+                dim=d,
+            )
+        else:
+            t_m2m_h = build_taylor_octant_m2m(
+                p_par,
+                pde_order=self.parsed_kernel.pde_order,
+                sigma_child=self.parsed_kernel.sigma_at_extent(b_child),
+                dim=d,
+            )
         t_m2m_dev = cla.to_device(
             self.queue, np.ascontiguousarray(t_m2m_h.T, dtype=self.work_dtype)
         )
-        pars = self._ref_basis.parities
+        pars_par = bas_par.parities
+        pars_ch = bas_ch.parities
         par_groups = [
-            np.flatnonzero(pars == kp).astype(np.int32) for kp in range(n_orth)
+            np.flatnonzero(pars_par == kp).astype(np.int32) for kp in range(n_orth)
         ]
-        k_par_max = max(int(g.size) for g in par_groups)
-        t_l2l_val_h = np.zeros(
-            (n_orth, k_par_max, self.n_modes), dtype=self.work_dtype
-        )
-        t_l2l_row_h = np.zeros((n_orth, k_par_max, self.n_modes), dtype=np.int32)
-        for mu in range(self.n_modes):
-            p_mu = int(pars[mu])
+        k_par_max = max((int(g.size) for g in par_groups), default=1)
+        k_par_max = max(1, k_par_max)
+        t_l2l_val_h = np.zeros((n_orth, k_par_max, n_ch_m), dtype=self.work_dtype)
+        t_l2l_row_h = np.zeros((n_orth, k_par_max, n_ch_m), dtype=np.int32)
+        for mu in range(n_ch_m):
+            p_mu = int(pars_ch[mu])
             for k in range(n_orth):
                 rows = par_groups[k ^ p_mu]
                 nr = int(rows.size)
@@ -2057,6 +2526,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         self.work_dtype, copy=False
                     )
                     t_l2l_row_h[k, :nr, mu] = rows
+
+        par_xor_lv_dev: cla.Array | None = None
+        if self._has_varying_orders or p_par != p_ch:
+            par_xor_lv = np.ascontiguousarray(
+                np.bitwise_xor(pars_ch[:, None], pars_par[None, :]), dtype=np.int32
+            )
+            par_xor_lv_dev = cla.to_device(self.queue, par_xor_lv)
 
         hplan = LevelHierarchyPlan(
             parent_level=parent_level,
@@ -2082,6 +2558,12 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             t_l2l_row_dev=cla.to_device(
                 self.queue, np.ascontiguousarray(t_l2l_row_h)
             ),
+            par_xor_dev=par_xor_lv_dev,
+            use_general_m2m=use_general_m2m,
+            t_m2m_by_oct_host=t_m2m_by_oct_h,
+            t_l2l_by_oct_host=t_l2l_by_oct_h,
+            oct_parent_locs_host=oct_p_locs,
+            oct_child_locs_host=oct_c_locs,
         )
         self._hier_plans[parent_level] = hplan
         return hplan
@@ -2092,45 +2574,64 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         if plan_lv is not None:
             return plan_lv
         b_l = self._root_extent * (0.5**level)
+        ord_lv = self.order_for_level(level)
         mono_ops: MonomialLevelDeviceOps | None = None
+        bessel_ops: BesselLevelDeviceOps | None = None
         svd_ops: SVDLevelDeviceOps | None = None
         if self.m2l_mode == "monomial_exp":
-            mono_kind = (
-                self._lifting_spec.base_kind
-                if self._lifting_spec is not None
-                else self.parsed_kernel.kind
-            )
-            mono_kap = (
-                self._lifting_spec.kappa
-                if self._lifting_spec is not None
-                else self.parsed_kernel.param
-            )
-            mono_tol = (
-                float(self.config.tol) * self._lifting_spec.effective_tol_factor
-                if self._lifting_spec is not None
-                else float(self.config.tol)
-            )
-            mono_ops = upload_monomial_level_ops(
-                self.queue,
-                self.order,
-                mono_kind,
-                b_l,
-                mono_kap,
-                mono_tol,
-                self.work_dtype,
-                self._mono_ops_cache,
-                dim=self.dim,
-                lifting_spec=self._lifting_spec,
-            )
+            if self.basis_kind == "legendre":
+                bessel_ops = upload_bessel_level_ops(
+                    self.queue,
+                    ord_lv,
+                    self.parsed_kernel.kind,
+                    b_l,
+                    self.parsed_kernel.param,
+                    self.config.tol,
+                    self.work_dtype,
+                    self._bessel_ops_cache,
+                    dim=self.dim,
+                    use_so3=self._use_so3_basis,
+                )
+            else:
+                mono_kind = (
+                    self._lifting_spec.base_kind
+                    if self._lifting_spec is not None
+                    else self.parsed_kernel.kind
+                )
+                mono_kap = (
+                    self._lifting_spec.kappa
+                    if self._lifting_spec is not None
+                    else self.parsed_kernel.param
+                )
+                mono_tol = (
+                    float(self.config.tol) * self._lifting_spec.effective_tol_factor
+                    if self._lifting_spec is not None
+                    else float(self.config.tol)
+                )
+                mono_ops = upload_monomial_level_ops(
+                    self.queue,
+                    ord_lv,
+                    mono_kind,
+                    b_l,
+                    mono_kap,
+                    mono_tol,
+                    self.work_dtype,
+                    self._mono_ops_cache,
+                    dim=self.dim,
+                    lifting_spec=self._lifting_spec,
+                )
         else:
             svd_ops = upload_svd_level_ops(
                 self.queue,
-                self.order,
+                ord_lv,
                 self.parsed_kernel,
                 b_l,
                 self.config.tol,
                 self.work_dtype,
                 self._svd_ops_cache,
+                basis_kind=self.basis_kind,
+                pde_terms_phys=self._custom_pde_terms_key,
+                use_so3=self._use_so3_basis,
             )
 
         lstarts_totp = self.traversal._structural_host[
@@ -2144,7 +2645,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
         need_mono_const = (
             mono_ops is not None and abs(mono_ops.ops.monopole_const) > 0.0
-        )
+        ) or (bessel_ops is not None and abs(bessel_ops.ops.monopole_const) > 0.0)
         plan_lv = build_level_m2l_plan(
             self.queue,
             level,
@@ -2153,6 +2654,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self._level_start_box_nrs,
             totp_lev,
             monomial_ops=mono_ops,
+            bessel_ops=bessel_ops,
             svd_ops=svd_ops,
             work_dtype=self.work_dtype,
             use_merge_shift=bool(self.config.use_merge_shift),
@@ -2281,6 +2783,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             gidx_dev, dst_dev, p2m_mat_dev, _ = self._get_leaf_box_gather_and_mats(
                 lev, lev_boxes
             )
+            nm_lv = self.n_modes_for_level(lev)
             if self.is_complex:
                 assert sw_im is not None
                 mp_c: _SplitComplexLevel = mpoles[lev]
@@ -2288,7 +2791,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     taylor_p2m_volume_schedule,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     int(lev_boxes.size),
                     spec_3,
                     {
@@ -2304,7 +2807,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     taylor_p2m_volume_schedule,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     int(lev_boxes.size),
                     spec_3,
                     {
@@ -2323,7 +2826,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     taylor_p2m_volume_schedule,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     int(lev_boxes.size),
                     spec_3,
                     {
@@ -2343,6 +2846,28 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
         )
 
+    def _run_m2m_general_host(
+        self,
+        hplan: LevelHierarchyPlan,
+        mp_child: np.ndarray,
+        mp_parent: np.ndarray,
+    ) -> None:
+        """Apply exact per-orthant general M2M on host arrays when mixed
+        derivatives or convection break :math:`B_d` orthant parity."""
+        assert (
+            hplan.t_m2m_by_oct_host is not None
+            and hplan.oct_parent_locs_host is not None
+            and hplan.oct_child_locs_host is not None
+        )
+        for oct_id in range(self.n_orth):
+            p_locs = hplan.oct_parent_locs_host[oct_id]
+            if p_locs.size == 0:
+                continue
+            c_locs = hplan.oct_child_locs_host[oct_id]
+            t_oct = hplan.t_m2m_by_oct_host[oct_id]
+            # p_locs has unique parent indices within a single orthant
+            mp_parent[p_locs] += mp_child[c_locs] @ t_oct.T
+
     def _run_m2m_real_array(
         self,
         hplan: LevelHierarchyPlan,
@@ -2350,12 +2875,61 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         mp_parent: cla.Array,
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
-        """Apply 8x octant Walsh--Hadamard M2M to one real array pair."""
+        """Apply 8x octant Walsh--Hadamard (or general per-orthant / RSR) M2M to
+        one real array pair."""
+        if hplan.use_rsr_m2m:
+            from volumential.fmm.taylor_m2l._rsr_gpu import (
+                can_run_rsr_cyclic_opencl,
+                run_rsr_cyclic_m2m_opencl,
+            )
+
+            if can_run_rsr_cyclic_opencl(hplan.rsr_ops):
+                return run_rsr_cyclic_m2m_opencl(
+                    self.queue, hplan, mp_child, mp_parent, wait_for=list(wait_for)
+                )
+            cl.wait_for_events(list(wait_for))
+            mc_h = np.asarray(to_host(self.queue, mp_child), dtype=self.work_dtype)
+            mp_h = np.asarray(
+                to_host(self.queue, mp_parent), dtype=self.work_dtype
+            ).copy()
+            if native_c_available():
+                from volumential.fmm.taylor_m2l._native_c import (
+                    run_taylor_rsr_m2m_native_c,
+                )
+
+                run_taylor_rsr_m2m_native_c(
+                    self.queue, hplan, mc_h, mp_h, self._nc_scratch
+                )
+            else:
+                apply_rsr_m2m_numpy(
+                    hplan.rsr_ops,
+                    mc_h,
+                    np.asarray(to_host(self.queue, hplan.child_ids_dev)),
+                    np.asarray(to_host(self.queue, hplan.child_valid_dev)),
+                    np.asarray(to_host(self.queue, hplan.parent_local_ids_dev)),
+                    mp_h,
+                )
+            mp_parent.set(np.ascontiguousarray(mp_h), queue=self.queue)
+            return cl.enqueue_marker(self.queue)
+        if hplan.use_general_m2m:
+            cl.wait_for_events(list(wait_for))
+            mc_h = np.asarray(to_host(self.queue, mp_child), dtype=self.work_dtype)
+            mp_h = np.asarray(
+                to_host(self.queue, mp_parent), dtype=self.work_dtype
+            ).copy()
+            self._run_m2m_general_host(hplan, mc_h, mp_h)
+            mp_parent.set(np.ascontiguousarray(mp_h), queue=self.queue)
+            return cl.enqueue_marker(self.queue)
         dt = self.work_dtype
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        n_ch_m = int(mp_child.shape[1])
+        n_par_m = int(mp_parent.shape[1])
+        par_xor_dev = (
+            hplan.par_xor_dev if hplan.par_xor_dev is not None else self._par_xor_dev
+        )
         wh_buf = cla.empty(
             self.queue,
-            (hplan.n_parents, self.n_orth, self.n_modes),
+            (hplan.n_parents, self.n_orth, n_ch_m),
             dtype=dt,
             allocator=self._mem_pool,
         )
@@ -2363,7 +2937,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             taylor_octant_wh_forward_schedule,
             self.queue,
             self.config.transform,
-            self.n_modes,
+            n_ch_m,
             hplan.n_parents,
             spec_3,
             {
@@ -2379,13 +2953,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             _m2m_acc_sched,
             self.queue,
             self.config.transform,
-            self.n_modes,
+            n_par_m,
             hplan.n_parents,
             spec_3,
             {
                 "wh_buf": wh_buf,
                 "t_m2m": hplan.t_m2m_dev,
-                "par_xor": self._par_xor_dev,
+                "par_xor": par_xor_dev,
                 "dst_parent": hplan.parent_local_ids_dev,
                 "mpole_parent": mp_parent,
             },
@@ -2406,14 +2980,57 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """
         _ = (level_start_source_parent_box_nrs, source_parent_boxes)
         if self._use_native_c:
-            from volumential.fmm.taylor_m2l._native_c import run_taylor_m2m_native_c
+            from volumential.fmm.taylor_m2l._native_c import (
+                run_taylor_m2m_native_c,
+                run_taylor_rsr_m2m_native_c,
+            )
 
             t_s = time.perf_counter()
             for parent_lev in range(self.nlevels - 2, 1, -1):
                 hplan = self._get_hierarchy_plan(parent_lev)
                 if hplan is None:
                     continue
-                if self.is_complex:
+                if hplan.use_rsr_m2m:
+                    if self.is_complex:
+                        run_taylor_rsr_m2m_native_c(
+                            self.queue,
+                            hplan,
+                            cast(np.ndarray, mpoles[hplan.child_level].re),
+                            cast(np.ndarray, mpoles[parent_lev].re),
+                            self._nc_scratch,
+                        )
+                        run_taylor_rsr_m2m_native_c(
+                            self.queue,
+                            hplan,
+                            cast(np.ndarray, mpoles[hplan.child_level].im),
+                            cast(np.ndarray, mpoles[parent_lev].im),
+                            self._nc_scratch,
+                        )
+                    else:
+                        run_taylor_rsr_m2m_native_c(
+                            self.queue,
+                            hplan,
+                            mpoles[hplan.child_level],
+                            mpoles[parent_lev],
+                            self._nc_scratch,
+                        )
+                elif hplan.use_general_m2m:
+                    if self.is_complex:
+                        self._run_m2m_general_host(
+                            hplan,
+                            cast(np.ndarray, mpoles[hplan.child_level].re),
+                            cast(np.ndarray, mpoles[parent_lev].re),
+                        )
+                        self._run_m2m_general_host(
+                            hplan,
+                            cast(np.ndarray, mpoles[hplan.child_level].im),
+                            cast(np.ndarray, mpoles[parent_lev].im),
+                        )
+                    else:
+                        self._run_m2m_general_host(
+                            hplan, mpoles[hplan.child_level], mpoles[parent_lev]
+                        )
+                elif self.is_complex:
                     run_taylor_m2m_native_c(
                         self.queue,
                         hplan,
@@ -2552,7 +3169,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         tf = self.config.transform
         dt = self.work_dtype
         n_b = plan_lv.n_src_lev
-        n_modes = self.n_modes
+        n_modes = int(mp_lev.shape[1])
         n_gamma = ops.n_gamma
         n_m = ops.n_m
         n_ch_p = 2 * n_m
@@ -3279,6 +3896,683 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         loc_lev.add_event(evt)
         return evt
 
+    def _run_level_bessel_exp_m2l(
+        self,
+        plan_lv: LevelM2LPlan,
+        mp_lev: cla.Array,
+        loc_lev: cla.Array,
+        wait_for: Sequence[cl.Event],
+    ) -> cl.Event:
+        """Execute orthonormal Legendre Spherical Bessel :math:`2d`-cone M2L."""
+        assert plan_lv.bessel_ops is not None
+        bdev = plan_lv.bessel_ops
+        ops = bdev.ops
+        queue = self.queue
+        alloc = self._mem_pool
+        tf = self.config.transform
+        dt = self.work_dtype
+        n_b = plan_lv.n_src_lev
+        n_modes = int(mp_lev.shape[1])
+        n_gamma = ops.n_gamma
+        n_m = ops.n_m
+        n_ch_p = 2 * n_m
+        n_lam = ops.rule.n_lam
+        is_bih = n_gamma == 4
+        spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        one = dt.type(1.0)
+        g_scale = dt.type(ops.global_scale)
+
+        evt = cl.enqueue_marker(queue, wait_for=list(wait_for) or None)
+
+        rot_tmp = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+        loc_rot = cla.empty(queue, (n_b, n_modes), dtype=dt, allocator=alloc)
+        c_pos0 = cla.empty(queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc)
+        c_neg0 = cla.empty(queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc)
+        c_pos0_4d = c_pos0.reshape((n_b, n_lam, 2, n_m))
+        c_neg0_4d = c_neg0.reshape((n_b, n_lam, 2, n_m))
+        if is_bih:
+            c_pos1 = cla.empty(
+                queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc
+            )
+            c_neg1 = cla.empty(
+                queue, (n_b, n_lam, n_ch_p), dtype=dt, allocator=alloc
+            )
+            c_pos1_4d = c_pos1.reshape((n_b, n_lam, 2, n_m))
+            c_neg1_4d = c_neg1.reshape((n_b, n_lam, 2, n_m))
+        else:
+            c_pos1 = c_neg1 = None
+            c_pos1_4d = c_neg1_4d = None
+
+        n_jm = n_lam * n_m
+
+        for ax in range(self.dim):
+            cone_pos = 2 * ax
+            cone_neg = 2 * ax + 1
+            has_pos = plan_lv.direct_cones[cone_pos].n_pairs > 0
+            has_neg = plan_lv.direct_cones[cone_neg].n_pairs > 0
+            if not has_pos and not has_neg:
+                continue
+
+            # Step 1a: Orthogonal axis swap (fused with L_z decoupling when active)
+            pre_v = bdev.pre_val_dev_by_axis[ax]
+            pre_c = bdev.pre_col_dev_by_axis[ax]
+            if pre_v is None or pre_c is None:
+                mp_frame = mp_lev
+            else:
+                evt = launch_2d(
+                    _sparse_ow_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": mp_lev,
+                        "w_val": pre_v,
+                        "w_col": pre_c,
+                        "scale": one,
+                        "out": rot_tmp,
+                    },
+                    wait_for=[evt],
+                )
+                mp_frame = rot_tmp
+
+            # Step 1b: Spherical Bessel / 1D-FFT-Bessel radial T2E (+d and -d)
+            evt = launch_2d(
+                taylor_t2e_bessel_radial_schedule,
+                queue,
+                tf,
+                n_ch_p,
+                n_b,
+                spec_3,
+                {
+                    "mp_frame": mp_frame,
+                    "w_ev": bdev.w_ev0_dev,
+                    "idx_ev": bdev.idx_ev_dev,
+                    "w_od": bdev.w_od0_dev,
+                    "idx_od": bdev.idx_od_dev,
+                    "c_pos": c_pos0,
+                    "c_neg": c_neg0,
+                },
+                wait_for=[evt],
+            )
+            if is_bih:
+                assert (
+                    bdev.w_ev1_dev is not None
+                    and bdev.w_od1_dev is not None
+                    and c_pos1 is not None
+                    and c_neg1 is not None
+                )
+                evt = launch_2d(
+                    taylor_t2e_bessel_radial_schedule,
+                    queue,
+                    tf,
+                    n_ch_p,
+                    n_b,
+                    spec_3,
+                    {
+                        "mp_frame": mp_frame,
+                        "w_ev": bdev.w_ev1_dev,
+                        "idx_ev": bdev.idx_ev_dev,
+                        "w_od": bdev.w_od1_dev,
+                        "idx_od": bdev.idx_od_dev,
+                        "c_pos": c_pos1,
+                        "c_neg": c_neg1,
+                    },
+                    wait_for=[evt],
+                )
+
+            n_exp_ax = ops.rule.mode_counts_by_axis[ax]
+            w0_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            w0_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            v0_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            v0_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            if is_bih:
+                w1_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+                w1_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+                v1_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+                v1_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
+            else:
+                w1_re = w1_im = v1_re = v1_im = None
+
+            d_pos0 = cla.empty(
+                queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+            )
+            d_neg0 = cla.empty(
+                queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+            )
+            if is_bih:
+                d_pos1: cla.Array | None = cla.empty(
+                    queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+                )
+                d_neg1: cla.Array | None = cla.empty(
+                    queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
+                )
+            else:
+                d_pos1 = d_neg1 = None
+
+            cone_tuples = (
+                (cone_pos, c_pos0_4d, c_pos1_4d, d_pos0, d_pos1, has_pos),
+                (cone_neg, c_neg0_4d, c_neg1_4d, d_neg0, d_neg1, has_neg),
+            )
+            for cone_id, cr0, cr1, dr0, dr1, is_active in cone_tuples:
+                if not is_active:
+                    fill_arrs: list[cla.Array] = [dr0]
+                    dr0.fill(0, queue=queue)
+                    if is_bih and dr1 is not None:
+                        dr1.fill(0, queue=queue)
+                        fill_arrs.append(dr1)
+                    evt = cl.enqueue_marker(
+                        queue, wait_for=collect_events([evt], *fill_arrs)
+                    )
+                    continue
+
+                # Step 1c: Zero-trig-loop Goertzel-Clenshaw azimuthal synthesis
+                evt = launch_2d(
+                    taylor_t2e_azimuthal_rec_schedule,
+                    queue,
+                    tf,
+                    n_exp_ax,
+                    n_b,
+                    spec_3,
+                    {
+                        "c_ring": cr0,
+                        "ring_of_mode": bdev.ring_of_mode_dev[ax],
+                        "cos_phi": bdev.cos_phi_dev[ax],
+                        "sin_phi": bdev.sin_phi_dev[ax],
+                        "c2_mode": bdev.c2_mode_dev[ax],
+                        "s2_mode": bdev.s2_mode_dev[ax],
+                        "sgn2_mode": bdev.sgn2_mode_dev[ax],
+                        "coef2_mode": bdev.coef2_mode_dev[ax],
+                        "even_m_rev": bdev.even_m_rev_dev,
+                        "odd_m_rev": bdev.odd_m_rev_dev,
+                        "zero_m": bdev.zero_m_dev,
+                        "w_re": w0_re,
+                        "w_im": w0_im,
+                    },
+                    wait_for=[evt],
+                )
+                if is_bih:
+                    assert (
+                        cr1 is not None and w1_re is not None and w1_im is not None
+                    )
+                    evt = launch_2d(
+                        taylor_t2e_azimuthal_rec_schedule,
+                        queue,
+                        tf,
+                        n_exp_ax,
+                        n_b,
+                        spec_3,
+                        {
+                            "c_ring": cr1,
+                            "ring_of_mode": bdev.ring_of_mode_dev[ax],
+                            "cos_phi": bdev.cos_phi_dev[ax],
+                            "sin_phi": bdev.sin_phi_dev[ax],
+                            "c2_mode": bdev.c2_mode_dev[ax],
+                            "s2_mode": bdev.s2_mode_dev[ax],
+                            "sgn2_mode": bdev.sgn2_mode_dev[ax],
+                            "coef2_mode": bdev.coef2_mode_dev[ax],
+                            "even_m_rev": bdev.even_m_rev_dev,
+                            "odd_m_rev": bdev.odd_m_rev_dev,
+                            "zero_m": bdev.zero_m_dev,
+                            "w_re": w1_re,
+                            "w_im": w1_im,
+                        },
+                        wait_for=[evt],
+                    )
+
+                # Step 2: Separable E2E (with CGR99 merge-shift for 2nd-order)
+                if is_bih:
+                    assert (
+                        w1_re is not None
+                        and w1_im is not None
+                        and v1_re is not None
+                        and v1_im is not None
+                    )
+                    csr_c = plan_lv.direct_cones[cone_id]
+                    assert (
+                        csr_c.pair_sbox_rows is not None
+                        and csr_c.pair_cid_rows is not None
+                    )
+                    evt = launch_2d(
+                        taylor_e2e_biharmonic_sep_csr_schedule,
+                        queue,
+                        tf,
+                        n_exp_ax,
+                        n_b,
+                        spec_3,
+                        {
+                            "w0_re": w0_re,
+                            "w0_im": w0_im,
+                            "w1_re": w1_re,
+                            "w1_im": w1_im,
+                            "f_dd_pow": bdev.f_dd_pow_dev[ax],
+                            "dec_pow": bdev.dec_pow_dev[ax],
+                            "u_re_pow": bdev.u_re_pow_dev[ax],
+                            "u_im_pow": bdev.u_im_pow_dev[ax],
+                            "v_re_pow": bdev.v_re_pow_dev[ax],
+                            "v_im_pow": bdev.v_im_pow_dev[ax],
+                            "cid_du_abs": bdev.cid_du_abs_dev[cone_id],
+                            "cid_du_sgn": bdev.cid_du_sgn_dev[cone_id],
+                            "cid_dv_abs": bdev.cid_dv_abs_dev[cone_id],
+                            "cid_dv_sgn": bdev.cid_dv_sgn_dev[cone_id],
+                            "cid_dd_idx": bdev.cid_dd3_dev[cone_id],
+                            "pair_sbox": csr_c.pair_sbox_rows,
+                            "pair_cid": csr_c.pair_cid_rows,
+                            "v0_re": v0_re,
+                            "v0_im": v0_im,
+                            "v1_re": v1_re,
+                            "v1_im": v1_im,
+                        },
+                        wait_for=[evt],
+                    )
+                else:
+                    ms_z = plan_lv.merge_z[cone_id] if cone_id < 2 else None
+                    ms_y = plan_lv.merge_y[cone_id - 2] if 2 <= cone_id < 4 else None
+                    if ms_z is not None:
+                        u_re = cla.empty(
+                            queue,
+                            (ms_z.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        u_im = cla.empty(
+                            queue,
+                            (ms_z.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_re = cla.empty(
+                            queue,
+                            (ms_z.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_im = cla.empty(
+                            queue,
+                            (ms_z.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_merge_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            ms_z.n_src_slabs,
+                            spec_3,
+                            {
+                                "w_re": w0_re,
+                                "w_im": w0_im,
+                                "slab_children": ms_z.src_children_dev,
+                                "slab_valid": ms_z.src_valid_dev,
+                                "sh_re": ms_z.merge_re_dev,
+                                "sh_im": ms_z.merge_im_dev,
+                                "u_re": u_re,
+                                "u_im": u_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        evt = _run_sep_e2e_csr(
+                            queue,
+                            u_re,
+                            u_im,
+                            bdev.dec_pow_dev[ax],
+                            bdev.u_re_pow_dev[ax],
+                            bdev.u_im_pow_dev[ax],
+                            bdev.v_re_pow_dev[ax],
+                            bdev.v_im_pow_dev[ax],
+                            ms_z.slab_du_abs_dev,
+                            ms_z.slab_du_sgn_dev,
+                            ms_z.slab_dv_abs_dev,
+                            ms_z.slab_dv_sgn_dev,
+                            ms_z.slab_dd3_dev,
+                            ms_z.slab_sbox_rows,
+                            ms_z.slab_cid_rows,
+                            q_re,
+                            q_im,
+                            use_fp16_storage=self._use_fp16_e2e,
+                            transform=tf,
+                            allocator=alloc,
+                            wait_for=[evt],
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_split_z_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            n_b,
+                            spec_3,
+                            {
+                                "q_re": q_re,
+                                "q_im": q_im,
+                                "tgt_slab0": ms_z.tgt_slab0_dev,
+                                "tgt_slab1": ms_z.tgt_slab1_dev,
+                                "tgt_has1": ms_z.tgt_has1_dev,
+                                "tgt_use_decay0": ms_z.tgt_use_decay0_dev,
+                                "tgt_xy_id": ms_z.tgt_xy_id_dev,
+                                "decay_one": ms_z.decay_one_dev,
+                                "xy_re": ms_z.split_xy_re_dev,
+                                "xy_im": ms_z.split_xy_im_dev,
+                                "v_re": v0_re,
+                                "v_im": v0_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        del u_re, u_im, q_re, q_im
+                    elif ms_y is not None:
+                        u_re = cla.empty(
+                            queue,
+                            (ms_y.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        u_im = cla.empty(
+                            queue,
+                            (ms_y.n_src_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_re = cla.empty(
+                            queue,
+                            (ms_y.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        q_im = cla.empty(
+                            queue,
+                            (ms_y.n_tgt_slabs, n_exp_ax),
+                            dtype=dt,
+                            allocator=alloc,
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_merge_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            ms_y.n_src_slabs,
+                            spec_3,
+                            {
+                                "w_re": w0_re,
+                                "w_im": w0_im,
+                                "slab_children": ms_y.src_children_dev,
+                                "slab_valid": ms_y.src_valid_dev,
+                                "sh_re": ms_y.merge_re_dev,
+                                "sh_im": ms_y.merge_im_dev,
+                                "u_re": u_re,
+                                "u_im": u_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        evt = _run_sep_e2e_csr(
+                            queue,
+                            u_re,
+                            u_im,
+                            bdev.dec_pow_dev[ax],
+                            bdev.u_re_pow_dev[ax],
+                            bdev.u_im_pow_dev[ax],
+                            bdev.v_re_pow_dev[ax],
+                            bdev.v_im_pow_dev[ax],
+                            ms_y.slab_du_abs_dev,
+                            ms_y.slab_du_sgn_dev,
+                            ms_y.slab_dv_abs_dev,
+                            ms_y.slab_dv_sgn_dev,
+                            ms_y.slab_dd3_dev,
+                            ms_y.slab_sbox_rows,
+                            ms_y.slab_cid_rows,
+                            q_re,
+                            q_im,
+                            use_fp16_storage=self._use_fp16_e2e,
+                            transform=tf,
+                            allocator=alloc,
+                            wait_for=[evt],
+                        )
+                        evt = launch_2d(
+                            taylor_e2e_split_y_schedule,
+                            queue,
+                            tf,
+                            n_exp_ax,
+                            n_b,
+                            spec_3,
+                            {
+                                "q_re": q_re,
+                                "q_im": q_im,
+                                "tgt_slab": ms_y.tgt_slab_dev,
+                                "tgt_x_id": ms_y.tgt_x_id_dev,
+                                "x_re": ms_y.split_x_re_dev,
+                                "x_im": ms_y.split_x_im_dev,
+                                "v_re": v0_re,
+                                "v_im": v0_im,
+                            },
+                            wait_for=[evt],
+                        )
+                        del u_re, u_im, q_re, q_im
+                    else:
+                        csr_c = plan_lv.direct_cones[cone_id]
+                        assert (
+                            csr_c.pair_sbox_rows is not None
+                            and csr_c.pair_cid_rows is not None
+                        )
+                        evt = _run_sep_e2e_csr(
+                            queue,
+                            w0_re,
+                            w0_im,
+                            bdev.dec_pow_dev[ax],
+                            bdev.u_re_pow_dev[ax],
+                            bdev.u_im_pow_dev[ax],
+                            bdev.v_re_pow_dev[ax],
+                            bdev.v_im_pow_dev[ax],
+                            bdev.cid_du_abs_dev[cone_id],
+                            bdev.cid_du_sgn_dev[cone_id],
+                            bdev.cid_dv_abs_dev[cone_id],
+                            bdev.cid_dv_sgn_dev[cone_id],
+                            bdev.cid_dd3_dev[cone_id],
+                            csr_c.pair_sbox_rows,
+                            csr_c.pair_cid_rows,
+                            v0_re,
+                            v0_im,
+                            use_fp16_storage=self._use_fp16_e2e,
+                            transform=tf,
+                            allocator=alloc,
+                            wait_for=[evt],
+                        )
+
+                # Step 3a: Single-launch Reinsch Goertzel-Clenshaw adjoint E2T
+                evt = launch_2d(
+                    taylor_e2t_azimuthal_rec_schedule,
+                    queue,
+                    tf,
+                    n_jm,
+                    n_b,
+                    spec_3,
+                    {
+                        "v_re": v0_re,
+                        "v_im": v0_im,
+                        "ring_mode_rev_idx": bdev.ring_mode_rev_idx_dev[ax],
+                        "ring_valid": bdev.ring_valid_dev[ax],
+                        "jm_ring": bdev.jm_ring_dev,
+                        "jm_is_odd": bdev.jm_is_odd_dev,
+                        "reinsch_coeff": bdev.e2t_reinsch_coeff_dev[ax],
+                        "reinsch_sgn": bdev.e2t_reinsch_sgn_dev[ax],
+                        "cos_out_scale": bdev.e2t_cos_out_scale_dev[ax],
+                        "sin_out_scale": bdev.e2t_sin_out_scale_dev[ax],
+                        "d_out": dr0.reshape((n_b, 2, n_jm)),
+                    },
+                    wait_for=[evt],
+                )
+                if is_bih:
+                    assert (
+                        v1_re is not None and v1_im is not None and dr1 is not None
+                    )
+                    evt = launch_2d(
+                        taylor_e2t_azimuthal_rec_schedule,
+                        queue,
+                        tf,
+                        n_jm,
+                        n_b,
+                        spec_3,
+                        {
+                            "v_re": v1_re,
+                            "v_im": v1_im,
+                            "ring_mode_rev_idx": bdev.ring_mode_rev_idx_dev[ax],
+                            "ring_valid": bdev.ring_valid_dev[ax],
+                            "jm_ring": bdev.jm_ring_dev,
+                            "jm_is_odd": bdev.jm_is_odd_dev,
+                            "reinsch_coeff": bdev.e2t_reinsch_coeff_dev[ax],
+                            "reinsch_sgn": bdev.e2t_reinsch_sgn_dev[ax],
+                            "cos_out_scale": bdev.e2t_cos_out_scale_dev[ax],
+                            "sin_out_scale": bdev.e2t_sin_out_scale_dev[ax],
+                            "d_out": dr1.reshape((n_b, 2, n_jm)),
+                        },
+                        wait_for=[evt],
+                    )
+
+            del w0_re, w0_im, v0_re, v0_im
+            if is_bih:
+                del w1_re, w1_im, v1_re, v1_im
+
+            # Step 3b: Spherical Bessel radial E2T + orthogonal inverse swap
+            post_v = bdev.post_val_dev_by_axis[ax]
+            post_c = bdev.post_col_dev_by_axis[ax]
+            if post_v is None or post_c is None:
+                evt = launch_2d(
+                    _e2t_bessel_acc_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "d_pos": d_pos0,
+                        "d_neg": d_neg0,
+                        "w_e2t": bdev.e2t_w0_dev,
+                        "ch_cs": bdev.e2t_cs_dev,
+                        "ch_m": bdev.e2t_m_dev,
+                        "pz_sgn": bdev.e2t_pz_sgn_dev,
+                        "scale": g_scale,
+                        "loc_out": loc_lev,
+                    },
+                    wait_for=[evt],
+                )
+                if is_bih:
+                    assert (
+                        bdev.e2t_w1_dev is not None
+                        and d_pos1 is not None
+                        and d_neg1 is not None
+                    )
+                    evt = launch_2d(
+                        _e2t_bessel_acc_sched,
+                        queue,
+                        tf,
+                        n_modes,
+                        n_b,
+                        spec_3,
+                        {
+                            "d_pos": d_pos1,
+                            "d_neg": d_neg1,
+                            "w_e2t": bdev.e2t_w1_dev,
+                            "ch_cs": bdev.e2t_cs_dev,
+                            "ch_m": bdev.e2t_m_dev,
+                            "pz_sgn": bdev.e2t_pz_sgn_dev,
+                            "scale": g_scale,
+                            "loc_out": loc_lev,
+                        },
+                        wait_for=[evt],
+                    )
+            else:
+                evt = launch_2d(
+                    _e2t_bessel_ow_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "d_pos": d_pos0,
+                        "d_neg": d_neg0,
+                        "w_e2t": bdev.e2t_w0_dev,
+                        "ch_cs": bdev.e2t_cs_dev,
+                        "ch_m": bdev.e2t_m_dev,
+                        "pz_sgn": bdev.e2t_pz_sgn_dev,
+                        "scale": g_scale,
+                        "loc_out": loc_rot,
+                    },
+                    wait_for=[evt],
+                )
+                if is_bih:
+                    assert (
+                        bdev.e2t_w1_dev is not None
+                        and d_pos1 is not None
+                        and d_neg1 is not None
+                    )
+                    evt = launch_2d(
+                        _e2t_bessel_acc_sched,
+                        queue,
+                        tf,
+                        n_modes,
+                        n_b,
+                        spec_3,
+                        {
+                            "d_pos": d_pos1,
+                            "d_neg": d_neg1,
+                            "w_e2t": bdev.e2t_w1_dev,
+                            "ch_cs": bdev.e2t_cs_dev,
+                            "ch_m": bdev.e2t_m_dev,
+                            "pz_sgn": bdev.e2t_pz_sgn_dev,
+                            "scale": g_scale,
+                            "loc_out": loc_rot,
+                        },
+                        wait_for=[evt],
+                    )
+                evt = launch_2d(
+                    _sparse_acc_sched,
+                    queue,
+                    tf,
+                    n_modes,
+                    n_b,
+                    spec_3,
+                    {
+                        "inp": loc_rot,
+                        "w_val": post_v,
+                        "w_col": post_c,
+                        "scale": one,
+                        "out": loc_lev,
+                    },
+                    wait_for=[evt],
+                )
+
+            del d_pos0, d_neg0
+            if is_bih:
+                del d_pos1, d_neg1
+
+        if (
+            abs(ops.monopole_const) > 0.0
+            and plan_lv.all_cousins_sbox_rows is not None
+        ):
+            const_sc = dt.type(
+                ops.global_scale * ops.monopole_const * (ops.monopole_b_norm**2)
+            )
+            evt = launch_1d(
+                taylor_biharmonic_monopole_csr_schedule,
+                queue,
+                tf,
+                spec_3,
+                {
+                    "mpole": mp_lev,
+                    "pair_sbox": plan_lv.all_cousins_sbox_rows,
+                    "zero_mode": bdev.zero_mode_dev,
+                    "const_scale": const_sc,
+                    "loc": loc_lev,
+                },
+                wait_for=[evt],
+            )
+
+        del rot_tmp, loc_rot, c_pos0, c_neg0
+        if is_bih:
+            del c_pos1, c_neg1
+        loc_lev.add_event(evt)
+        return evt
+
     def _run_level_svd_m2l(
         self,
         plan_lv: LevelM2LPlan,
@@ -3294,7 +4588,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         tf = self.config.transform
         dt = self.work_dtype
         n_b = plan_lv.n_src_lev
-        n_modes = self.n_modes
+        n_modes = (
+            int(mp_lev.re.shape[1]) if self.is_complex else int(mp_lev.shape[1])
+        )
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
         one = dt.type(1.0)
         ext_sc = dt.type(sdev.extent_scale)
@@ -3601,6 +4897,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         _ = (target_or_target_parent_boxes, starts, lists)
         if self._use_native_c:
             from volumential.fmm.taylor_m2l._native_c import (
+                run_taylor_level_bessel_exp_m2l_native_c,
                 run_taylor_level_monomial_exp_m2l_native_c,
                 run_taylor_level_svd_m2l_native_c,
             )
@@ -3624,7 +4921,19 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 plan_lv = self._get_m2l_level_plan(lev)
                 if not plan_lv.has_work:
                     continue
-                if self.m2l_mode == "monomial_exp":
+                nm_lv = self.n_modes_for_level(lev)
+                if plan_lv.bessel_ops is not None:
+                    run_taylor_level_bessel_exp_m2l_native_c(
+                        self.queue,
+                        plan_lv,
+                        mpole_exps[lev],
+                        local_exps[lev],
+                        dim=self.dim,
+                        n_modes=nm_lv,
+                        use_fp16_e2e=self._use_fp16_e2e,
+                        scratch_pool=self._nc_scratch,
+                    )
+                elif self.m2l_mode == "monomial_exp":
                     if self.is_complex:
                         from volumential.fmm.taylor_m2l._helmholtz_exp import (
                             run_helmholtz_prop_m2l_native_c,
@@ -3638,7 +4947,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             mp_c.re,
                             lo_c.re,
                             dim=self.dim,
-                            n_modes=self.n_modes,
+                            n_modes=nm_lv,
                             use_fp16_e2e=self._use_fp16_e2e,
                             scratch_pool=self._nc_scratch,
                         )
@@ -3648,7 +4957,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             mp_c.im,
                             lo_c.im,
                             dim=self.dim,
-                            n_modes=self.n_modes,
+                            n_modes=nm_lv,
                             use_fp16_e2e=self._use_fp16_e2e,
                             scratch_pool=self._nc_scratch,
                         )
@@ -3660,7 +4969,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             lo_c.re,
                             lo_c.im,
                             dim=self.dim,
-                            n_modes=self.n_modes,
+                            n_modes=nm_lv,
                             scratch_pool=self._nc_scratch,
                         )
                     else:
@@ -3670,7 +4979,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             mpole_exps[lev],
                             local_exps[lev],
                             dim=self.dim,
-                            n_modes=self.n_modes,
+                            n_modes=nm_lv,
                             use_fp16_e2e=self._use_fp16_e2e,
                             scratch_pool=self._nc_scratch,
                         )
@@ -3681,7 +4990,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         mpole_exps[lev],
                         local_exps[lev],
                         dim=self.dim,
-                        n_modes=self.n_modes,
+                        n_modes=nm_lv,
                         is_complex=self.is_complex,
                         scratch_pool=self._nc_scratch,
                     )
@@ -3701,7 +5010,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             plan_lv = self._get_m2l_level_plan(lev)
             if not plan_lv.has_work:
                 continue
-            if self.m2l_mode == "monomial_exp":
+            if plan_lv.bessel_ops is not None:
+                evt = self._run_level_bessel_exp_m2l(
+                    plan_lv, mpole_exps[lev], local_exps[lev], [evt]
+                )
+            elif self.m2l_mode == "monomial_exp":
                 if self.is_complex:
                     from volumential.fmm.taylor_m2l._helmholtz_exp import (
                         run_helmholtz_prop_m2l_opencl,
@@ -3723,7 +5036,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         lo_c.re,
                         lo_c.im,
                         dim=self.dim,
-                        n_modes=self.n_modes,
+                        n_modes=self.n_modes_for_level(lev),
                         work_dtype=self.work_dtype,
                         transform=self.config.transform,
                         allocator=self._mem_pool,
@@ -3748,11 +5061,22 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     # --- Adaptive 2:1 List 3 (M2P) & List 4 (P2L) ---
 
     def _eval_taylor_m2p_kernel_mat(
-        self, basis: TaylorBasisSpec, w_pts: np.ndarray, box_extent: float
+        self,
+        basis: TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec,
+        w_pts: np.ndarray,
+        box_extent: float,
     ) -> np.ndarray:
         """Build exact M2P matrix ``(N_pts, n_modes)`` from *basis* multipoles to
         *w_pts*.
         """
+        if isinstance(basis, SO3BasisSpec):
+            return eval_so3_m2p_kernel_mat(
+                self.parsed_kernel, basis, w_pts, box_extent
+            )
+        if isinstance(basis, LegendreBasisSpec):
+            return eval_legendre_m2p_kernel_mat(
+                self.parsed_kernel, basis, w_pts, box_extent
+            )
         d = basis.dim
         f_arr = eval_kernel_taylor_derivatives(
             self.parsed_kernel, w_pts, basis.order, box_extent=box_extent
@@ -3772,11 +5096,22 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         )
 
     def _eval_taylor_p2l_kernel_mat(
-        self, basis: TaylorBasisSpec, w_pts: np.ndarray, box_extent: float
+        self,
+        basis: TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec,
+        w_pts: np.ndarray,
+        box_extent: float,
     ) -> np.ndarray:
         """Build exact P2L matrix ``(n_modes, N_pts)`` from *w_pts* sources to
         *basis* local.
         """
+        if isinstance(basis, SO3BasisSpec):
+            return eval_so3_p2l_kernel_mat(
+                self.parsed_kernel, basis, w_pts, box_extent
+            )
+        if isinstance(basis, LegendreBasisSpec):
+            return eval_legendre_p2l_kernel_mat(
+                self.parsed_kernel, basis, w_pts, box_extent
+            )
         d = basis.dim
         f_arr = eval_kernel_taylor_derivatives(
             self.parsed_kernel, -w_pts, basis.order, box_extent=box_extent
@@ -3858,7 +5193,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         levels = self.geometry.box_levels
         src_lev_start = int(self._level_start_box_nrs[src_lev])
         b_s = self._root_extent * (0.5**src_lev)
-        bas_s = self.basis_for_level(src_lev)
+        bas_s = self.source_basis_for_level(src_lev)
 
         q = self.quad_order
         xi_1d, _ = leggauss(q)
@@ -4316,13 +5651,23 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         src_gidx = self._build_canonical_box_gidx(uniq_sboxes, is_source=True)
         src_gidx_dev = cla.to_device(self.queue, np.ascontiguousarray(src_gidx))
 
-        is_homogeneous = self.parsed_kernel.is_homogeneous
+        is_homogeneous = (
+            self.parsed_kernel.is_homogeneous and not self._has_varying_orders
+        )
         bas_unit = self.basis_for_level(0) if is_homogeneous else None
 
-        case_map: dict[tuple[int, ...], int] = {}
-        case_mats_list: list[np.ndarray] = []
+        case_map_shared: dict[tuple[int, ...], int] = {}
+        case_mats_shared: list[np.ndarray] = []
         raw_levels: list[
-            tuple[int, np.ndarray, np.ndarray, list[int], list[int], list[float]]
+            tuple[
+                int,
+                np.ndarray,
+                np.ndarray,
+                list[int],
+                list[int],
+                list[float],
+                list[np.ndarray] | None,
+            ]
         ] = []
 
         for lev in range(self.nlevels):
@@ -4330,15 +5675,20 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if t0_i == t1_i:
                 continue
             b_t = self._root_extent * (0.5**lev)
-            eff_ext = 1.0 if is_homogeneous else b_t
+            eff_ext = 1.0 if self.parsed_kernel.is_homogeneous else b_t
             bas_eff = bas_unit if bas_unit is not None else self.basis_for_level(lev)
             lev_scale = (
                 float(self.parsed_kernel.extent_scale(b_t))
-                if is_homogeneous
+                if self.parsed_kernel.is_homogeneous
                 else 1.0
             )
             lev_key_id = 0 if is_homogeneous else lev
             lev_start = int(self._level_start_box_nrs[lev])
+
+            case_map = {} if self._has_varying_orders else case_map_shared
+            case_mats_list: list[np.ndarray] = (
+                [] if self._has_varying_orders else case_mats_shared
+            )
 
             dst_list: list[int] = []
             p_starts_list: list[int] = [0]
@@ -4405,27 +5755,63 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         p_sbox,
                         p_case,
                         p_scale,
+                        case_mats_list if self._has_varying_orders else None,
                     )
                 )
 
         if not raw_levels:
             return None
 
-        mats_np = np.stack(case_mats_list, axis=0)
         dt = self.work_dtype
-        case_re_dev = cla.to_device(
-            self.queue, np.ascontiguousarray(np.real(mats_np), dtype=dt)
-        )
-        case_im_dev = (
-            cla.to_device(
-                self.queue, np.ascontiguousarray(np.imag(mats_np), dtype=dt)
+        shared_re_dev: cla.Array | None = None
+        shared_im_dev: cla.Array | None = None
+        total_cases = 0
+        if not self._has_varying_orders:
+            mats_np = np.stack(case_mats_shared, axis=0)
+            total_cases = len(case_mats_shared)
+            shared_re_dev = cla.to_device(
+                self.queue, np.ascontiguousarray(np.real(mats_np), dtype=dt)
             )
-            if self.is_complex
-            else None
-        )
+            shared_im_dev = (
+                cla.to_device(
+                    self.queue, np.ascontiguousarray(np.imag(mats_np), dtype=dt)
+                )
+                if self.is_complex
+                else None
+            )
 
         lev_plans: list[tuple[int, List34LevelPlan]] = []
-        for lev, dst_arr, st_arr, sb_list, cid_list, sc_list in raw_levels:
+        first_re_dev: cla.Array | None = shared_re_dev
+        first_im_dev: cla.Array | None = shared_im_dev
+        for (
+            lev,
+            dst_arr,
+            st_arr,
+            sb_list,
+            cid_list,
+            sc_list,
+            lv_mats,
+        ) in raw_levels:
+            if lv_mats is not None:
+                mats_lv = np.stack(lv_mats, axis=0)
+                total_cases += len(lv_mats)
+                c_re_dev = cla.to_device(
+                    self.queue, np.ascontiguousarray(np.real(mats_lv), dtype=dt)
+                )
+                c_im_dev = (
+                    cla.to_device(
+                        self.queue, np.ascontiguousarray(np.imag(mats_lv), dtype=dt)
+                    )
+                    if self.is_complex
+                    else None
+                )
+                if first_re_dev is None:
+                    first_re_dev = c_re_dev
+                    first_im_dev = c_im_dev
+            else:
+                assert shared_re_dev is not None
+                c_re_dev = shared_re_dev
+                c_im_dev = shared_im_dev
             st_dev = cla.to_device(self.queue, st_arr)
             lev_plans.append(
                 (
@@ -4433,8 +5819,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     List34LevelPlan(
                         n_tgt_boxes=int(dst_arr.size),
                         n_pairs=len(sb_list),
-                        case_mats_t_re_dev=case_re_dev,
-                        case_mats_t_im_dev=case_im_dev,
+                        case_mats_t_re_dev=c_re_dev,
+                        case_mats_t_im_dev=c_im_dev,
                         pair_sbox_rows=Rows(
                             cla.to_device(
                                 self.queue,
@@ -4460,12 +5846,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 )
             )
 
+        assert first_re_dev is not None
         return List4DevicePlan(
             n_src_boxes=int(uniq_sboxes.size),
-            n_cases=len(case_mats_list),
+            n_cases=total_cases,
             src_gidx_dev=src_gidx_dev,
-            case_mats_t_re_dev=case_re_dev,
-            case_mats_t_im_dev=case_im_dev,
+            case_mats_t_re_dev=first_re_dev,
+            case_mats_t_im_dev=first_im_dev,
             level_plans=tuple(lev_plans),
         )
 
@@ -4597,12 +5984,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             x_src_im = None
 
         for lev, plan_lv in plan_l4.level_plans:
+            nm_lv = self.n_modes_for_level(lev)
             if not self.is_complex:
                 evt = launch_2d(
                     _list34_acc_sched,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     plan_lv.n_tgt_boxes,
                     spec_3,
                     {
@@ -4632,7 +6020,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     _list34_ow_sched,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     plan_lv.n_tgt_boxes,
                     spec_3,
                     {
@@ -4650,7 +6038,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     _list34_ow_sched,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     plan_lv.n_tgt_boxes,
                     spec_3,
                     {
@@ -4675,7 +6063,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     _list34_ow_sched,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     plan_lv.n_tgt_boxes,
                     spec_3,
                     {
@@ -4693,7 +6081,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     _list34_acc_sched,
                     self.queue,
                     self.config.transform,
-                    self.n_modes,
+                    nm_lv,
                     plan_lv.n_tgt_boxes,
                     spec_3,
                     {
@@ -4723,6 +6111,32 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     # --- Downward Pass: L2L + L2P ---
 
+    def _run_l2l_general_host(
+        self,
+        hplan: LevelHierarchyPlan,
+        loc_parent: np.ndarray,
+        loc_child: np.ndarray,
+    ) -> None:
+        """Apply exact per-orthant general L2L on host arrays when mixed
+        derivatives or convection break :math:`B_d` orthant parity."""
+        t_by_oct = (
+            hplan.t_l2l_by_oct_host
+            if hplan.t_l2l_by_oct_host is not None
+            else hplan.t_m2m_by_oct_host
+        )
+        assert (
+            t_by_oct is not None
+            and hplan.oct_parent_locs_host is not None
+            and hplan.oct_child_locs_host is not None
+        )
+        for oct_id in range(self.n_orth):
+            c_locs = hplan.oct_child_locs_host[oct_id]
+            if c_locs.size == 0:
+                continue
+            p_locs = hplan.oct_parent_locs_host[oct_id]
+            t_oct = t_by_oct[oct_id]
+            loc_child[c_locs] += loc_parent[p_locs] @ t_oct
+
     def _run_l2l_real_array(
         self,
         hplan: LevelHierarchyPlan,
@@ -4730,12 +6144,58 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         loc_child: cla.Array,
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
-        """Apply 8x octant Walsh--Hadamard L2L to one real array pair."""
+        """Apply 8x octant Walsh--Hadamard (or general per-orthant / RSR) L2L to
+        one real array pair."""
+        if hplan.use_rsr_m2m:
+            from volumential.fmm.taylor_m2l._rsr_gpu import (
+                can_run_rsr_cyclic_opencl,
+                run_rsr_cyclic_l2l_opencl,
+            )
+
+            if can_run_rsr_cyclic_opencl(hplan.rsr_ops):
+                return run_rsr_cyclic_l2l_opencl(
+                    self.queue, hplan, loc_parent, loc_child, wait_for=list(wait_for)
+                )
+            cl.wait_for_events(list(wait_for))
+            lp_h = np.asarray(to_host(self.queue, loc_parent), dtype=self.work_dtype)
+            lc_h = np.asarray(
+                to_host(self.queue, loc_child), dtype=self.work_dtype
+            ).copy()
+            if native_c_available():
+                from volumential.fmm.taylor_m2l._native_c import (
+                    run_taylor_rsr_l2l_native_c,
+                )
+
+                run_taylor_rsr_l2l_native_c(
+                    self.queue, hplan, lp_h, lc_h, self._nc_scratch
+                )
+            else:
+                apply_rsr_l2l_numpy(
+                    hplan.rsr_ops,
+                    lp_h,
+                    np.asarray(to_host(self.queue, hplan.parent_local_ids_dev)),
+                    np.asarray(to_host(self.queue, hplan.active_child_parent_dev)),
+                    np.asarray(to_host(self.queue, hplan.active_child_oct_dev)),
+                    np.asarray(to_host(self.queue, hplan.active_child_dst_dev)),
+                    lc_h,
+                )
+            loc_child.set(np.ascontiguousarray(lc_h), queue=self.queue)
+            return cl.enqueue_marker(self.queue)
+        if hplan.use_general_m2m:
+            cl.wait_for_events(list(wait_for))
+            lp_h = np.asarray(to_host(self.queue, loc_parent), dtype=self.work_dtype)
+            lc_h = np.asarray(
+                to_host(self.queue, loc_child), dtype=self.work_dtype
+            ).copy()
+            self._run_l2l_general_host(hplan, lp_h, lc_h)
+            loc_child.set(np.ascontiguousarray(lc_h), queue=self.queue)
+            return cl.enqueue_marker(self.queue)
         dt = self.work_dtype
         spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+        n_ch_m = int(loc_child.shape[1])
         wh_loc = cla.empty(
             self.queue,
-            (hplan.n_parents, self.n_orth, self.n_modes),
+            (hplan.n_parents, self.n_orth, n_ch_m),
             dtype=dt,
             allocator=self._mem_pool,
         )
@@ -4743,7 +6203,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             taylor_l2l_apply_wh_schedule,
             self.queue,
             self.config.transform,
-            self.n_modes,
+            n_ch_m,
             hplan.n_parents,
             spec_3,
             {
@@ -4759,7 +6219,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             taylor_octant_wh_backward_schedule,
             self.queue,
             self.config.transform,
-            self.n_modes,
+            n_ch_m,
             hplan.n_active_children,
             spec_3,
             {
@@ -4790,14 +6250,59 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             target_or_target_parent_boxes,
         )
         if self._use_native_c:
-            from volumential.fmm.taylor_m2l._native_c import run_taylor_l2l_native_c
+            from volumential.fmm.taylor_m2l._native_c import (
+                run_taylor_l2l_native_c,
+                run_taylor_rsr_l2l_native_c,
+            )
 
             t_s = time.perf_counter()
             for parent_lev in range(2, self.nlevels - 1):
                 hplan = self._get_hierarchy_plan(parent_lev)
                 if hplan is None:
                     continue
-                if self.is_complex:
+                if hplan.use_rsr_m2m:
+                    if self.is_complex:
+                        run_taylor_rsr_l2l_native_c(
+                            self.queue,
+                            hplan,
+                            cast(np.ndarray, local_exps[parent_lev].re),
+                            cast(np.ndarray, local_exps[hplan.child_level].re),
+                            self._nc_scratch,
+                        )
+                        run_taylor_rsr_l2l_native_c(
+                            self.queue,
+                            hplan,
+                            cast(np.ndarray, local_exps[parent_lev].im),
+                            cast(np.ndarray, local_exps[hplan.child_level].im),
+                            self._nc_scratch,
+                        )
+                    else:
+                        run_taylor_rsr_l2l_native_c(
+                            self.queue,
+                            hplan,
+                            local_exps[parent_lev],
+                            local_exps[hplan.child_level],
+                            self._nc_scratch,
+                        )
+                elif hplan.use_general_m2m:
+                    if self.is_complex:
+                        self._run_l2l_general_host(
+                            hplan,
+                            cast(np.ndarray, local_exps[parent_lev].re),
+                            cast(np.ndarray, local_exps[hplan.child_level].re),
+                        )
+                        self._run_l2l_general_host(
+                            hplan,
+                            cast(np.ndarray, local_exps[parent_lev].im),
+                            cast(np.ndarray, local_exps[hplan.child_level].im),
+                        )
+                    else:
+                        self._run_l2l_general_host(
+                            hplan,
+                            local_exps[parent_lev],
+                            local_exps[hplan.child_level],
+                        )
+                elif self.is_complex:
                     run_taylor_l2l_native_c(
                         self.queue,
                         hplan,
@@ -5473,6 +6978,13 @@ def make_taylor_m2l_solver(
     list1_extra_kwargs: dict | None = None,
     backend: str = "opencl",
     use_native_c: bool = False,
+    basis: str = "auto",
+    order_by_level: dict | Sequence[int] | Literal["auto"] | None = None,
+    pde_terms: dict | None = None,
+    pde_expr: Any = None,
+    pde_diff_vars: Sequence[Any] | None = None,
+    pde_params: dict | None = None,
+    m2m_mode: str = "auto",
 ) -> TaylorM2LFarFieldEngine:
     """Factory creating a ready-to-solve :class:`TaylorM2LFarFieldEngine`."""
     cfg = TaylorM2LConfig(
@@ -5491,6 +7003,13 @@ def make_taylor_m2l_solver(
         helmholtz_k=helmholtz_k,
         backend=cast(CPUBackend, backend),
         use_native_c=use_native_c,
+        basis=basis,
+        order_by_level=order_by_level,
+        pde_terms=pde_terms,
+        pde_expr=pde_expr,
+        pde_diff_vars=pde_diff_vars,
+        pde_params=pde_params,
+        m2m_mode=m2m_mode,
     )
     return TaylorM2LFarFieldEngine(
         queue,

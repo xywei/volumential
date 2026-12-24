@@ -267,13 +267,13 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
     from lanky.ledger import Status
     from loopty import IslOracle, facts_for
 
-    # 1. IslOracle on all 28 @kernel functions
+    # 1. IslOracle on all 30 @kernel functions
     all_kernels = [
         getattr(taylor_kernels, name)
         for name in taylor_kernels.__all__
         if name.endswith("_kernel")
     ]
-    assert len(all_kernels) == 28
+    assert len(all_kernels) == 30
     oracle = IslOracle()
     for knl in all_kernels:
         term_facts = facts_for(knl.term)
@@ -337,6 +337,11 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
             spec_f64,
         ),
         (
+            "t2e_bessel_rad",
+            taylor_kernels.taylor_t2e_bessel_radial_schedule("gpu", 32, 1),
+            spec_f64,
+        ),
+        (
             "t2e_az",
             taylor_kernels.taylor_t2e_azimuthal_rec_schedule("gpu", 64, 1),
             spec_f64,
@@ -371,6 +376,11 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
             taylor_kernels.taylor_e2t_biharmonic_radial_horner_schedule(
                 "gpu", 32, 1
             ),
+            spec_f64,
+        ),
+        (
+            "e2t_bessel_rad",
+            taylor_kernels.taylor_e2t_bessel_radial_schedule("gpu", 32, 1),
             spec_f64,
         ),
         (
