@@ -152,7 +152,7 @@ def test_exp_m2l_avx512_schedules_zero_refuted(dtype: Any) -> None:
     """Every ExpM2L Native-C schedule and scratch bucket has 0 REFUTED ISL facts."""
     dt = np.dtype(dtype)
     scheds = enc.all_exp_native_c_schedules(dt)
-    assert len(scheds) >= 29
+    assert len(scheds) >= 35
     for sched in scheds:
         _assert_zero_refuted(sched)
     for cap in enc._TILED_SH_HALF_BUCKETS:
@@ -624,4 +624,442 @@ def test_exp_m2l_avx512_end_to_end_opencl_parity(
     assert rel < parity_bound, (
         f"adaptive={adaptive}, kernel={kernel_kind}, precision={precision}: "
         f"rel_l2={rel:.3e} >= {parity_bound:.1e}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. O(p^3) 4-Diagonal Rotate-z-Shift-Rotate (RSR) M2M & L2L Verification
+# ---------------------------------------------------------------------------
+
+
+def test_exp_m2l_m2m_mode_resolution_and_validation() -> None:
+    """Verify ``m2m_mode`` auto breakeven threshold and config validation."""
+    assert em.AUTO_EXP_RSR_ORDER_THRESHOLD == 10
+    assert em.resolve_exp_m2m_mode("auto", 6) == "dense_wh"
+    assert em.resolve_exp_m2m_mode("auto", 9) == "dense_wh"
+    assert em.resolve_exp_m2m_mode("auto", 10) == "rotate_shift_rotate"
+    assert em.resolve_exp_m2m_mode("auto", 16) == "rotate_shift_rotate"
+    assert em.resolve_exp_m2m_mode("dense_wh", 24) == "dense_wh"
+    assert em.resolve_exp_m2m_mode("rotate_shift_rotate", 6) == (
+        "rotate_shift_rotate"
+    )
+    with pytest.raises(ValueError, match="unknown m2m_mode"):
+        em.resolve_exp_m2m_mode("bogus", 12)
+    with pytest.raises(ValueError, match="unknown m2m_mode"):
+        em.ExpM2LConfig(m2m_mode="bogus")
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("kappa_b_child", [0.0, 1.0])
+@pytest.mark.parametrize("order", [6, 10, 14, 18, 24])
+def test_exp_rsr_m2m_l2l_native_c_parity_and_adjoint(
+    dtype: Any, kappa_b_child: float, order: int
+) -> None:
+    """4-diagonal O(p^3) RSR M2M & L2L match dense_wh, NumPy, and exact adjoint."""
+    from volumential._runtime.native_c_backend import HostScratchPool
+
+    dt = np.dtype(dtype)
+    parity_tol = 1e-14 if dt == np.float64 else 1e-6
+    rng = np.random.default_rng(700 + order + int(10 * kappa_b_child))
+    n_sh = (order + 1) ** 2
+    # 11 parents = 8 (lockstep AVX-512 tile_p=8) + 3 (tile_p=1 remainder)
+    n_par = 11
+
+    # Adaptive-like partial octant occupancy (some children missing)
+    c_ids = np.zeros((n_par, 8), dtype=np.int32)
+    c_val = np.zeros((n_par, 8), dtype=dt)
+    ac_p_list: list[int] = []
+    ac_o_list: list[int] = []
+    ac_d_list: list[int] = []
+    cid_next = 0
+    for pi in range(n_par):
+        for oc in range(8):
+            if (pi + oc) % 5 == 0:
+                continue
+            c_ids[pi, oc] = cid_next
+            c_val[pi, oc] = dt.type(1.0)
+            ac_p_list.append(pi)
+            ac_o_list.append(oc)
+            ac_d_list.append(cid_next)
+            cid_next += 1
+    n_ch = cid_next
+    p_loc = np.arange(n_par, dtype=np.int32)
+    ac_p = np.asarray(ac_p_list, dtype=np.int32)
+    ac_o = np.asarray(ac_o_list, dtype=np.int32)
+    ac_d = np.asarray(ac_d_list, dtype=np.int32)
+
+    rsr_ops = em.build_exp_rsr_m2m_operators(order, kappa_b_child=kappa_b_child)
+    assert rsr_ops.is_cyclic == (kappa_b_child == 0.0)
+    t_m2m = em.build_octant_m2m_matrix(order, kappa_b_child=kappa_b_child)
+    if order >= 14:
+        assert rsr_ops.table_bytes_f64 < t_m2m.nbytes
+
+    wh_h = np.ascontiguousarray(em._walsh_hadamard_8(), dtype=dt)
+    pars = em._sh_mode_parities(order)
+    par_xor = np.ascontiguousarray(
+        np.bitwise_xor(pars[:, None], pars[None, :]), dtype=np.int32
+    )
+    par_groups = [np.flatnonzero(pars == kp).astype(np.int32) for kp in range(8)]
+    k_max = max(int(g.size) for g in par_groups)
+    t_l2l_v = np.zeros((8, k_max, n_sh), dtype=dt)
+    t_l2l_r = np.zeros((8, k_max, n_sh), dtype=np.int32)
+    for mu in range(n_sh):
+        pmu = int(pars[mu])
+        for k in range(8):
+            rows = par_groups[k ^ pmu]
+            if rows.size:
+                t_l2l_v[k, : rows.size, mu] = t_m2m[rows, mu].astype(dt)
+                t_l2l_r[k, : rows.size, mu] = rows
+
+    # Physical regular solid-harmonic multipoles and decaying parent locals
+    mc_64 = np.empty((n_ch, n_sh), dtype=np.float64)
+    for bi in range(n_ch):
+        pts = rng.uniform(-0.45, 0.45, size=(6, 3))
+        wts = rng.normal(size=6)
+        mc_64[bi] = (
+            em.eval_regular_solid_harmonics(
+                order, pts[:, 0], pts[:, 1], pts[:, 2], kappa_b=kappa_b_child
+            ).T
+            @ wts
+        )
+    mc = np.ascontiguousarray(mc_64, dtype=dt)
+
+    # Decaying far-field local expansion from exterior points at |x| ~ 2.0
+    lp_64 = np.empty((n_par, n_sh), dtype=np.float64)
+    for pi in range(n_par):
+        dirs = rng.normal(size=(6, 3))
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        ext = 2.0 * dirs
+        wts = rng.normal(size=6)
+        lp_64[pi] = (
+            em.eval_singular_solid_harmonics(
+                order,
+                ext[:, 0],
+                ext[:, 1],
+                ext[:, 2],
+                kappa_b=2.0 * kappa_b_child,
+            ).T
+            @ wts
+        )
+    lp = np.ascontiguousarray(lp_64, dtype=dt)
+
+    class _HostHPlan:
+        def __init__(self) -> None:
+            self.n_parents = n_par
+            self.n_active_children = n_ch
+            self.child_ids_dev = c_ids
+            self.child_valid_dev = c_val
+            self.parent_local_ids_dev = p_loc
+            self.active_child_parent_dev = ac_p
+            self.active_child_oct_dev = ac_o
+            self.active_child_dst_dev = ac_d
+            self.t_m2m_dev = np.ascontiguousarray(t_m2m.T, dtype=dt)
+            self.t_l2l_val_dev = t_l2l_v
+            self.t_l2l_row_dev = t_l2l_r
+            self.use_rsr_m2m = True
+            self.rsr_ops = rsr_ops
+
+    hplan = _HostHPlan()
+    pool = HostScratchPool()
+
+    mp_wh = np.zeros((n_par, n_sh), dtype=dt)
+    enc.run_exp_m2m_native_c(None, hplan, wh_h, par_xor, mc, mp_wh, pool)
+    mp_rsr = np.zeros((n_par, n_sh), dtype=dt)
+    enc.run_exp_rsr_m2m_native_c(None, hplan, mc, mp_rsr, pool)
+    mp_np = np.zeros((n_par, n_sh), dtype=dt)
+    em.apply_exp_rsr_m2m_numpy(rsr_ops, mc, c_ids, c_val, p_loc, mp_np)
+
+    lc_wh = np.zeros((n_ch, n_sh), dtype=dt)
+    enc.run_exp_l2l_native_c(None, hplan, wh_h, lp, lc_wh, pool)
+    lc_rsr = np.zeros((n_ch, n_sh), dtype=dt)
+    enc.run_exp_rsr_l2l_native_c(None, hplan, lp, lc_rsr, pool)
+    lc_np = np.zeros((n_ch, n_sh), dtype=dt)
+    em.apply_exp_rsr_l2l_numpy(rsr_ops, lp, p_loc, ac_p, ac_o, ac_d, lc_np)
+
+    assert _rel_l2(mp_rsr, mp_wh) < parity_tol
+    assert _rel_l2(mp_rsr, mp_np) < parity_tol
+    assert _rel_l2(lc_rsr, lc_wh) < parity_tol
+    assert _rel_l2(lc_rsr, lc_np) < parity_tol
+
+    lhs = float(np.sum(mp_rsr.astype(np.float64) * lp.astype(np.float64)))
+    rhs = float(np.sum(mc.astype(np.float64) * lc_rsr.astype(np.float64)))
+    adj_denom = max(
+        float(np.linalg.norm(mp_rsr.astype(np.float64)))
+        * float(np.linalg.norm(lp.astype(np.float64))),
+        1e-30,
+    )
+    assert abs(lhs - rhs) / adj_denom < parity_tol
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_exp_rsr_gpu_shared_mem_schedules_zero_refuted_and_perf_budget(
+    dtype: Any,
+) -> None:
+    """GPU OpenCL/CUDA workgroup shared-memory cyclic RSR schedules pass ISL
+    (0 REFUTED) and ``assert_perf_budget`` (0 strided R/W, <= 48 KiB local, 0 warns).
+    """
+    from lanky import Status
+    from loopty.tools import assert_perf_budget
+
+    dt = np.dtype(dtype)
+    scheds = enc.all_exp_rsr_gpu_schedules(dt)
+    assert len(scheds) == 4
+    hints = {
+        "n_par_e": 512,
+        "n_par_box_e": 512,
+        "n_ch_box_e": 4096,
+        "n_act_ch_e": 4096,
+        "n_sh_e": 361,
+        "n_deg_e": 19,
+        "n_ch_e": 37,
+    }
+    for idx, sched in enumerate(scheds):
+        refuted = [f for f in sched.facts() if f.status is Status.REFUTED]
+        assert not refuted, f"GPU RSR schedule #{idx} ({dt}) REFUTED: {refuted}"
+        rep = assert_perf_budget(
+            sched,
+            device="generic_gpu",
+            shape_hints=hints,
+            max_local_bytes=48 * 1024,
+            max_strided_reads=0,
+            max_strided_writes=0,
+            allow_warnings=False,
+        )
+        assert not rep.warnings, f"GPU RSR schedule #{idx} warnings: {rep.warnings}"
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("order", [10, 14, 18])
+def test_exp_rsr_cyclic_opencl_shared_mem_parity(dtype: Any, order: int) -> None:
+    """Workgroup shared-memory OpenCL cyclic M2M & L2L match dense_wh & adjoint."""
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+    from volumential._runtime.device import to_host
+    from volumential._runtime.native_c_backend import HostScratchPool
+
+    try:
+        from _opencl_test_utils import create_fp64_context_or_skip
+    except ImportError:
+        from test._opencl_test_utils import create_fp64_context_or_skip
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    dt = np.dtype(dtype)
+    parity_tol = 1e-14 if dt == np.float64 else 1e-6
+    rng = np.random.default_rng(900 + order)
+    n_sh = (order + 1) ** 2
+    n_par = 5
+
+    c_ids = np.zeros((n_par, 8), dtype=np.int32)
+    c_val = np.zeros((n_par, 8), dtype=dt)
+    ac_p_list: list[int] = []
+    ac_o_list: list[int] = []
+    ac_d_list: list[int] = []
+    cid_next = 0
+    for pi in range(n_par):
+        for oc in range(8):
+            if (pi + oc) % 7 == 0:
+                continue
+            c_ids[pi, oc] = cid_next
+            c_val[pi, oc] = dt.type(1.0)
+            ac_p_list.append(pi)
+            ac_o_list.append(oc)
+            ac_d_list.append(cid_next)
+            cid_next += 1
+    n_ch = cid_next
+    p_loc = np.arange(n_par, dtype=np.int32)
+    ac_p = np.asarray(ac_p_list, dtype=np.int32)
+    ac_o = np.asarray(ac_o_list, dtype=np.int32)
+    ac_d = np.asarray(ac_d_list, dtype=np.int32)
+
+    rsr_ops = em.build_exp_rsr_m2m_operators(order, kappa_b_child=0.0)
+    t_m2m = em.build_octant_m2m_matrix(order, kappa_b_child=0.0)
+    wh_h = np.ascontiguousarray(em._walsh_hadamard_8(), dtype=dt)
+    pars = em._sh_mode_parities(order)
+    par_xor = np.ascontiguousarray(
+        np.bitwise_xor(pars[:, None], pars[None, :]), dtype=np.int32
+    )
+    par_groups = [np.flatnonzero(pars == kp).astype(np.int32) for kp in range(8)]
+    k_max = max(int(g.size) for g in par_groups)
+    t_l2l_v = np.zeros((8, k_max, n_sh), dtype=dt)
+    t_l2l_r = np.zeros((8, k_max, n_sh), dtype=np.int32)
+    for mu in range(n_sh):
+        pmu = int(pars[mu])
+        for k in range(8):
+            rows = par_groups[k ^ pmu]
+            if rows.size:
+                t_l2l_v[k, : rows.size, mu] = t_m2m[rows, mu].astype(dt)
+                t_l2l_r[k, : rows.size, mu] = rows
+
+    mc = np.ascontiguousarray(rng.normal(size=(n_ch, n_sh)) * 0.2, dtype=dt)
+    lp = np.ascontiguousarray(rng.normal(size=(n_par, n_sh)) * 0.2, dtype=dt)
+
+    class _DevHPlan:
+        def __init__(self) -> None:
+            self.n_parents = n_par
+            self.n_active_children = n_ch
+            self.child_ids_dev = cla.to_device(queue, c_ids)
+            self.child_valid_dev = cla.to_device(queue, c_val)
+            self.parent_local_ids_dev = cla.to_device(queue, p_loc)
+            self.active_child_parent_dev = cla.to_device(queue, ac_p)
+            self.active_child_oct_dev = cla.to_device(queue, ac_o)
+            self.active_child_dst_dev = cla.to_device(queue, ac_d)
+            self.t_m2m_dev = np.ascontiguousarray(t_m2m.T, dtype=dt)
+            self.t_l2l_val_dev = t_l2l_v
+            self.t_l2l_row_dev = t_l2l_r
+            self.use_rsr_m2m = True
+            self.rsr_ops = rsr_ops
+
+    hplan = _DevHPlan()
+    mc_dev = cla.to_device(queue, mc)
+    mp_dev = cla.zeros(queue, (n_par, n_sh), dtype=dt)
+    e_m = enc.run_exp_rsr_cyclic_m2m_opencl(queue, hplan, mc_dev, mp_dev)
+    assert e_m is not None
+    e_m.wait()
+    mp_cl = np.asarray(to_host(queue, mp_dev), dtype=dt)
+
+    lp_dev = cla.to_device(queue, lp)
+    lc_dev = cla.zeros(queue, (n_ch, n_sh), dtype=dt)
+    e_l = enc.run_exp_rsr_cyclic_l2l_opencl(queue, hplan, lp_dev, lc_dev)
+    assert e_l is not None
+    e_l.wait()
+    lc_cl = np.asarray(to_host(queue, lc_dev), dtype=dt)
+
+    pool = HostScratchPool()
+    mp_wh = np.zeros((n_par, n_sh), dtype=dt)
+    enc.run_exp_m2m_native_c(queue, hplan, wh_h, par_xor, mc, mp_wh, pool)
+    lc_wh = np.zeros((n_ch, n_sh), dtype=dt)
+    enc.run_exp_l2l_native_c(queue, hplan, wh_h, lp, lc_wh, pool)
+
+    assert _rel_l2(mp_cl, mp_wh) < parity_tol
+    assert _rel_l2(lc_cl, lc_wh) < parity_tol
+    lhs = float(np.sum(mp_cl.astype(np.float64) * lp.astype(np.float64)))
+    rhs = float(np.sum(mc.astype(np.float64) * lc_cl.astype(np.float64)))
+    denom = max(
+        float(np.linalg.norm(mp_cl.astype(np.float64)))
+        * float(np.linalg.norm(lp.astype(np.float64))),
+        1e-30,
+    )
+    assert abs(lhs - rhs) / denom < parity_tol
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize("kernel_kind", ["laplace", "yukawa"])
+@pytest.mark.parametrize(
+    "precision,order,tol,parity_bound",
+    [
+        ("fp64", 10, 1e-6, 1e-14),
+        ("fp64", 18, 1e-9, 1e-14),
+        ("fp32", 10, 1e-5, 1e-6),
+    ],
+)
+def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
+    adaptive: bool,
+    kernel_kind: str,
+    precision: str,
+    order: int,
+    tol: float,
+    parity_bound: float,
+) -> None:
+    """End-to-end 3D ExpM2L RSR matches dense_wh on uniform & adaptive trees."""
+    import pyopencl as cl
+    import pyopencl.array as cla
+    import sumpy.kernel as sk
+    from sumpy.array_context import PyOpenCLArrayContext
+
+    from volumential._runtime.device import to_host
+    from volumential.fmm.exp_m2l import make_exp_m2l_solver
+    from volumential.fmm.native_driver import build_native_fmm_plan
+    from volumential.mesh.meshgen import MeshGen3D
+    from volumential.mesh.tree import build_particle_tree_from_box_tree
+
+    try:
+        from _opencl_test_utils import create_fp64_context_or_skip
+    except ImportError:
+        from test._opencl_test_utils import create_fp64_context_or_skip
+
+    ctx = create_fp64_context_or_skip()
+    queue = cl.CommandQueue(ctx)
+    actx = PyOpenCLArrayContext(queue)
+
+    q_order = 4
+    nlevels = 3
+    mesh = MeshGen3D(q_order, nlevels, a=-1.0, b=1.0, queue=queue)
+    if adaptive:
+        ctrs = mesh.get_cell_centers()
+        r = np.linalg.norm(ctrs, axis=1)
+        mesh.update_mesh(
+            -r, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
+        )
+
+    q_pts_h = mesh.get_q_points()
+    w_np = np.asarray(mesh.get_q_weights(), dtype=np.float64)
+    tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
+    plan = build_native_fmm_plan(tree, traversal_mode="implicit_morton", queue=queue)
+
+    pts = np.asarray(q_pts_h, dtype=np.float64)
+    if pts.shape[0] == 3 and pts.shape[1] != 3:
+        pts = pts.T
+    r2 = (pts[:, 0] - 0.12) ** 2 + (pts[:, 1] + 0.08) ** 2 + (pts[:, 2] - 0.05) ** 2
+    in_dt = np.float64 if precision == "fp64" else np.float32
+    f_user = np.ascontiguousarray(
+        np.exp(-8.0 * r2)
+        * (1.0 + 0.3 * pts[:, 0] - 0.2 * pts[:, 1] + 0.15 * pts[:, 2]),
+        dtype=in_dt,
+    )
+    fw_user = np.ascontiguousarray(f_user.astype(np.float64) * w_np, dtype=in_dt)
+
+    if kernel_kind == "laplace":
+        knl: Any = sk.LaplaceKernel(3)
+        ekw: dict[str, Any] = {}
+    else:
+        knl = sk.YukawaKernel(3)
+        ekw = {"lam": 1.25}
+
+    s_wh = make_exp_m2l_solver(
+        queue,
+        plan,
+        quad_order=q_order,
+        kernel=knl,
+        tol=tol,
+        order=order,
+        precision=precision,  # type: ignore[arg-type]
+        use_merge_shift=True,
+        kernel_extra_kwargs=ekw,
+        pde_conforming=False,
+        backend="loopty-c",
+        m2m_mode="dense_wh",
+    )
+    s_rsr = make_exp_m2l_solver(
+        queue,
+        plan,
+        quad_order=q_order,
+        kernel=knl,
+        tol=tol,
+        order=order,
+        precision=precision,  # type: ignore[arg-type]
+        use_merge_shift=True,
+        kernel_extra_kwargs=ekw,
+        pde_conforming=False,
+        backend="loopty-c",
+        m2m_mode="rotate_shift_rotate",
+    )
+    assert s_wh.m2m_mode == "dense_wh"
+    assert s_rsr.m2m_mode == "rotate_shift_rotate"
+
+    out_wh = s_wh.solve(fw_user, f_user, exclude_list1=True)
+    out_rsr = s_rsr.solve(fw_user, f_user, exclude_list1=True)
+    pot_wh = np.asarray(
+        to_host(queue, out_wh) if isinstance(out_wh, cla.Array) else out_wh,
+        dtype=np.float64,
+    )
+    pot_rsr = np.asarray(
+        to_host(queue, out_rsr) if isinstance(out_rsr, cla.Array) else out_rsr,
+        dtype=np.float64,
+    )
+    rel = _rel_l2(pot_rsr, pot_wh)
+    assert rel < parity_bound, (
+        f"RSR vs dense_wh adaptive={adaptive}, kernel={kernel_kind}, "
+        f"p={order}, prec={precision}: rel_l2={rel:.3e} >= {parity_bound:.1e}"
     )

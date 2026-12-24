@@ -69,6 +69,13 @@ def _unpack_fp16_expr(bits: Any, scale: Any) -> Any:
 (
     _n_boxes_e,
     _n_g_e,
+    _n_gp_e,
+    _n_gp8_e,
+    _n_par_e,
+    _n_par8_e,
+    _n_par_box_e,
+    _n_ch_box_e,
+    _n_act_ch_e,
     _n_src_e,
     _n_tgt_e,
     _n_slabs_e,
@@ -77,6 +84,7 @@ def _unpack_fp16_expr(bits: Any, scale: Any) -> Any:
     _n_sh_e,
     _n_sh_ev_e,
     _n_sh_od_e,
+    _n_deg_e,
     _n_bw_e,
     _k_rad_e,
     _k_rad_o,
@@ -86,19 +94,53 @@ def _unpack_fp16_expr(bits: Any, scale: Any) -> Any:
     _n_exp_e,
     _n_cids_e,
 ) = dims(
-    "n_boxes_e n_g_e n_src_e n_tgt_e n_slabs_e n_merge_k_e n_lam_e "
-    "n_sh_e n_sh_ev_e n_sh_od_e n_bw_e k_rad_e k_rad_o n_ch_e "
-    "n_ch_re_e n_ch_im_e n_exp_e n_cids_e"
+    "n_boxes_e n_g_e n_gp_e n_gp8_e n_par_e n_par8_e n_par_box_e n_ch_box_e "
+    "n_act_ch_e n_src_e n_tgt_e n_slabs_e n_merge_k_e n_lam_e n_sh_e "
+    "n_sh_ev_e n_sh_od_e n_deg_e n_bw_e k_rad_e "
+    "k_rad_o n_ch_e n_ch_re_e n_ch_im_e n_exp_e n_cids_e"
 )
 
 _pairs_e = Ragged("pairs_e")
 _ring_modes_e = Ragged("ring_modes_e")
 _rad_ev_e = Ragged("rad_ev_e")
 _rad_od_e = Ragged("rad_od_e")
+_rsr_nnz_dyt_e = Ragged("rsr_nnz_dyt_e")
+_rsr_nnz_dy_e = Ragged("rsr_nnz_dy_e")
+_rsr_nnz_z_e = Ragged("rsr_nnz_z_e")
+_rsr_nnz_ev_e = Ragged("rsr_nnz_ev_e")
+_rsr_nnz_od_e = Ragged("rsr_nnz_od_e")
+_rsr_par_ch_e = Ragged("rsr_par_ch_e")
+_rsr_nnz_c_e = Ragged("rsr_nnz_c_e")
+_rsr_nnz_ct_e = Ragged("rsr_nnz_ct_e")
+_rsr_nnz_tz_e = Ragged("rsr_nnz_tz_e")
+_rsr_nnz_tzev_e = Ragged("rsr_nnz_tzev_e")
+_rsr_nnz_tzod_e = Ragged("rsr_nnz_tzod_e")
+_rsr_slot_e = Ragged("rsr_slot_e")
 
 #: L1-friendly scratch capacities for even/odd packed radial harmonics.
 _TILED_SH_HALF_BUCKETS: tuple[int, ...] = (64, 160, 320, 600)
 _MAX_TILED_SH_HALF: int = _TILED_SH_HALF_BUCKETS[-1]
+
+#: L1/L2-resident per-parent scratch capacities for fused 4-diagonal RSR M2M/L2L.
+_RSR_SH_BUCKETS: tuple[int, ...] = (128, 400, 700, 1400, 2704)
+_MAX_RSR_SH: int = _RSR_SH_BUCKETS[-1]
+
+#: L1/L2-resident scratch buckets for fused lockstep cyclic 8->4->2->1 RSR.
+_CYCLIC_SH_BUCKETS: tuple[int, ...] = (128, 400, 700, 1400, 2500)
+_MAX_CYCLIC_SH: int = _CYCLIC_SH_BUCKETS[-1]
+
+#: GPU workgroup ``__local`` shared-memory ``(n_deg, n_ch)`` buckets (< 48 KiB).
+_GPU_CYCLIC_DEG_BUCKETS_F64: tuple[tuple[int, int], ...] = (
+    (11, 21),
+    (15, 29),
+    (19, 37),
+)
+_GPU_CYCLIC_DEG_BUCKETS_F32: tuple[tuple[int, int], ...] = (
+    (11, 21),
+    (15, 29),
+    (19, 37),
+    (25, 49),
+)
 
 
 def _select_tiled_sh_half_cap(n_sh_ev: int, n_sh_od: int) -> int | None:
@@ -110,9 +152,841 @@ def _select_tiled_sh_half_cap(n_sh_ev: int, n_sh_od: int) -> int | None:
     return None
 
 
+def _select_rsr_sh_cap(n_sh: int) -> int | None:
+    """Return the smallest L1/L2 scratch bucket covering *n_sh*."""
+    need = int(n_sh)
+    for cap in _RSR_SH_BUCKETS:
+        if need <= cap:
+            return cap
+    return None
+
+
+def _select_cyclic_sh_cap(n_sh: int) -> tuple[int, int] | None:
+    """Return ``(max_sh, tile_p)`` for fused cyclic CPU RSR covering *n_sh*."""
+    need = int(n_sh)
+    for cap in _CYCLIC_SH_BUCKETS:
+        if need <= cap:
+            tile_p = 8 if cap <= 1400 else 4
+            return cap, tile_p
+    return None
+
+
+def _select_gpu_cyclic_deg_cap(
+    order: int, dt: np.dtype[Any]
+) -> tuple[int, int] | None:
+    """Return the smallest GPU ``__local`` ``(n_deg_cap, n_ch_cap)`` bucket."""
+    buckets = (
+        _GPU_CYCLIC_DEG_BUCKETS_F32
+        if dt == np.dtype(np.float32)
+        else _GPU_CYCLIC_DEG_BUCKETS_F64
+    )
+    need_deg = int(order) + 1
+    need_ch = 2 * int(order) + 1
+    for deg_cap, ch_cap in buckets:
+        if need_deg <= deg_cap and need_ch <= ch_cap:
+            return deg_cap, ch_cap
+    return None
+
+
 _T_val_e = DType("T_val_e", default=Real, kind="floating")
 _T_mat_e = DType("T_mat_e", default=Real, kind="floating")
 _T_out_e = DType("T_out_e", default=Real, kind="floating")
+
+
+@kernel
+def exp_rsr_m2m_fused_cpu_kernel(
+    mpole_child: Arr[Fin[_n_ch_box_e], Fin[_n_sh_e], _T_val_e],
+    child_ids: Arr[Fin[_n_par_e], Fin[8], Fin[_n_ch_box_e]],
+    child_valid: Arr[Fin[_n_par_e], Fin[8], _T_mat_e],
+    oct_pos_lut: Arr[Fin[4], Fin[8]],
+    oct_neg_lut: Arr[Fin[4], Fin[8]],
+    dk_signs: Arr[Fin[4], Fin[_n_sh_e], _T_mat_e],
+    s_inv: Arr[Fin[_n_sh_e], _T_mat_e],
+    rz_cos: Arr[Fin[_n_sh_e], _T_mat_e],
+    rz_sin: Arr[Fin[_n_sh_e], _T_mat_e],
+    rz_partner: Arr[Fin[_n_sh_e], Fin[_n_sh_e]],
+    dy_t_col: Arr[Fin[_n_sh_e], _rsr_nnz_dyt_e, Fin[_n_sh_e]],
+    dy_t_val: Arr[Fin[_n_sh_e], _rsr_nnz_dyt_e, _T_mat_e],
+    z_m2m_col: Arr[Fin[_n_sh_e], _rsr_nnz_z_e, Fin[_n_sh_e]],
+    z_m2m_val: Arr[Fin[_n_sh_e], _rsr_nnz_z_e, _T_mat_e],
+    row_eo: Arr[Fin[_n_sh_e], Fin[2]],
+    dy_col: Arr[Fin[_n_sh_e], _rsr_nnz_dy_e, Fin[_n_sh_e]],
+    dy_val: Arr[Fin[_n_sh_e], _rsr_nnz_dy_e, _T_mat_e],
+    dst_parent: Arr[Fin[_n_par_e], Distinct[Fin[_n_par_box_e]]],
+    mpole_parent: Arr[Fin[_n_par_box_e], Fin[_n_sh_e], _T_out_e],
+    *,
+    max_sh: Const[int] = _MAX_RSR_SH,
+):
+    """Fused per-parent L1/L2-resident :math:`O(p^3)` 4-diagonal RSR M2M."""
+    for p in child_ids.dom:
+        if _n_sh_e <= max_sh:
+            eo_in = scratch((max_sh, 8), dtype=_T_out_e)
+            eo_rot = scratch((max_sh, 2, 4), dtype=_T_out_e)
+            z_out = scratch((max_sh, 4), dtype=_T_out_e)
+            par_rot = scratch((max_sh, 4), dtype=_T_out_e)
+
+            # Stage 1: gather 8 children into 4 opposite-diagonal even/odd pairs
+            # + R_z(-pi/4)^T.
+            for k in oct_pos_lut.dom:
+                op = oct_pos_lut[k]
+                on = oct_neg_lut[k]
+                c_pos = child_ids[p, op]
+                v_pos = let(child_valid[p, op])
+                c_neg = child_ids[p, on]
+                v_neg = let(child_valid[p, on])
+                for mu in rz_cos.dom:
+                    pt = rz_partner[mu]
+                    sp_mu = dk_signs[k, mu]
+                    sn_mu = sp_mu * s_inv[mu]
+                    mp_mu = v_pos * mpole_child[c_pos, mu] * sp_mu
+                    mn_mu = v_neg * mpole_child[c_neg, mu] * sn_mu
+                    e_mu = mp_mu + mn_mu
+                    o_mu = mp_mu - mn_mu
+                    sp_pt = dk_signs[k, pt]
+                    sn_pt = sp_pt * s_inv[pt]
+                    mp_pt = v_pos * mpole_child[c_pos, pt] * sp_pt
+                    mn_pt = v_neg * mpole_child[c_neg, pt] * sn_pt
+                    e_pt = mp_pt + mn_pt
+                    o_pt = mp_pt - mn_pt
+                    ca = rz_cos[mu]
+                    sa = rz_sin[mu]
+                    eo_in[mu, k] = ca * e_mu - sa * e_pt
+                    eo_in[mu, k + 4] = ca * o_mu - sa * o_pt
+
+            # Stage 2: D_y^T CSR (8-wide 512-bit AVX-512 FMA over even+odd lanes)
+            for r1 in dy_t_col.dom:
+                acc8 = scratch(Fin[8], dtype=_T_out_e)
+                for d0 in acc8.dom:
+                    acc8[d0] = 0.0
+                for j1 in dy_t_col.dom[r1]:
+                    c1 = dy_t_col[r1, j1]
+                    v1 = let(dy_t_val[r1, j1])
+                    for d1 in acc8.dom:
+                        acc8[d1] += v1 * eo_in[c1, d1]
+                for d1s in oct_pos_lut.dom:
+                    eo_rot[r1, 0, d1s] = acc8[d1s]
+                    eo_rot[r1, 1, d1s] = acc8[d1s + 4]
+
+            # Stage 3: axial Z(+r_0) CSR (4-wide AVX-512 FMA, even/odd parity)
+            for r2 in z_m2m_col.dom:
+                eo = row_eo[r2]
+                acc4_z = scratch(Fin[4], dtype=_T_out_e)
+                for d20 in acc4_z.dom:
+                    acc4_z[d20] = 0.0
+                for j2 in z_m2m_col.dom[r2]:
+                    c2 = z_m2m_col[r2, j2]
+                    v2 = let(z_m2m_val[r2, j2])
+                    for d2 in acc4_z.dom:
+                        acc4_z[d2] += v2 * eo_rot[c2, eo, d2]
+                for d2s in acc4_z.dom:
+                    z_out[r2, d2s] = acc4_z[d2s]
+
+            # Stage 4: D_y CSR (4-wide AVX-512 FMA over 4 diagonals)
+            for r3 in dy_col.dom:
+                acc4_p = scratch(Fin[4], dtype=_T_out_e)
+                for d30 in acc4_p.dom:
+                    acc4_p[d30] = 0.0
+                for j3 in dy_col.dom[r3]:
+                    c3 = dy_col[r3, j3]
+                    v3 = let(dy_val[r3, j3])
+                    for d3 in acc4_p.dom:
+                        acc4_p[d3] += v3 * z_out[c3, d3]
+                for d3s in acc4_p.dom:
+                    par_rot[r3, d3s] = acc4_p[d3s]
+
+            # Stage 5: R_z(+pi/4) + D_k + sum over 4 diagonals -> mpole_parent
+            dp = dst_parent[p]
+            for r4 in rz_cos.dom:
+                pt4 = rz_partner[r4]
+                ca4 = let(rz_cos[r4])
+                sa4 = let(rz_sin[r4])
+                mpole_parent[dp, r4] += reduce_sum(
+                    dk_signs[k4, r4]
+                    * (ca4 * par_rot[r4, k4] + sa4 * par_rot[pt4, k4])
+                    for k4 in oct_pos_lut.dom
+                )
+
+
+@kernel
+def exp_rsr_l2l_fused_cpu_kernel(
+    loc_parent: Arr[Fin[_n_par_box_e], Fin[_n_sh_e], _T_val_e],
+    src_parent: Arr[Fin[_n_par_e], Fin[_n_par_box_e]],
+    dk_signs: Arr[Fin[4], Fin[_n_sh_e], _T_mat_e],
+    rz_cos: Arr[Fin[_n_sh_e], _T_mat_e],
+    rz_sin: Arr[Fin[_n_sh_e], _T_mat_e],
+    rz_partner: Arr[Fin[_n_sh_e], Fin[_n_sh_e]],
+    dy_t_col: Arr[Fin[_n_sh_e], _rsr_nnz_dyt_e, Fin[_n_sh_e]],
+    dy_t_val: Arr[Fin[_n_sh_e], _rsr_nnz_dyt_e, _T_mat_e],
+    z_ev_col: Arr[Fin[_n_sh_e], _rsr_nnz_ev_e, Fin[_n_sh_e]],
+    z_ev_val: Arr[Fin[_n_sh_e], _rsr_nnz_ev_e, _T_mat_e],
+    z_od_col: Arr[Fin[_n_sh_e], _rsr_nnz_od_e, Fin[_n_sh_e]],
+    z_od_val: Arr[Fin[_n_sh_e], _rsr_nnz_od_e, _T_mat_e],
+    dy_col: Arr[Fin[_n_sh_e], _rsr_nnz_dy_e, Fin[_n_sh_e]],
+    dy_val: Arr[Fin[_n_sh_e], _rsr_nnz_dy_e, _T_mat_e],
+    oct_signs: Arr[Fin[8], Fin[_n_sh_e], _T_mat_e],
+    oct_to_k: Arr[Fin[8], Fin[4]],
+    oct_odd_sgn: Arr[Fin[8], _T_mat_e],
+    par_child_dst: Arr[Fin[_n_par_e], _rsr_par_ch_e, Distinct[Fin[_n_ch_box_e]]],
+    par_child_oct: Arr[Fin[_n_par_e], _rsr_par_ch_e, Fin[8]],
+    loc_child: Arr[Fin[_n_ch_box_e], Fin[_n_sh_e], _T_out_e],
+    *,
+    max_sh: Const[int] = _MAX_RSR_SH,
+):
+    """Fused per-parent L1/L2-resident exact-transpose 4-diagonal RSR L2L."""
+    for p in src_parent.dom:
+        if _n_sh_e <= max_sh:
+            par_in = scratch((max_sh, 4), dtype=_T_out_e)
+            par_rot = scratch((max_sh, 4), dtype=_T_out_e)
+            eo_out = scratch((max_sh, 8), dtype=_T_out_e)
+            ch_rot = scratch((max_sh, 2, 4), dtype=_T_out_e)
+
+            # Stage 1: gather parent local across 4 diagonals + R_z(-pi/4)^T D_k
+            sp = src_parent[p]
+            for r0 in rz_cos.dom:
+                pt0 = rz_partner[r0]
+                ca0 = let(rz_cos[r0])
+                sa0 = let(rz_sin[r0])
+                lr0 = let(loc_parent[sp, r0])
+                lp0 = let(loc_parent[sp, pt0])
+                for k0 in dk_signs.dom:
+                    par_in[r0, k0] = ca0 * (dk_signs[k0, r0] * lr0) - sa0 * (
+                        dk_signs[k0, pt0] * lp0
+                    )
+
+            # Stage 2: D_y^T CSR (4-wide AVX-512 FMA)
+            for r1 in dy_t_col.dom:
+                acc4_r = scratch(Fin[4], dtype=_T_out_e)
+                for d10 in acc4_r.dom:
+                    acc4_r[d10] = 0.0
+                for j1 in dy_t_col.dom[r1]:
+                    c1 = dy_t_col[r1, j1]
+                    v1 = let(dy_t_val[r1, j1])
+                    for d1 in acc4_r.dom:
+                        acc4_r[d1] += v1 * par_in[c1, d1]
+                for d1s in acc4_r.dom:
+                    par_rot[r1, d1s] = acc4_r[d1s]
+
+            # Stage 3: adjoint Z_ev^T & Z_od^T CSR (4-wide + 4-wide -> 8 lanes)
+            for r2 in z_ev_col.dom:
+                acc_ev = scratch(Fin[4], dtype=_T_out_e)
+                acc_od = scratch(Fin[4], dtype=_T_out_e)
+                for d20 in acc_ev.dom:
+                    acc_ev[d20] = 0.0
+                    acc_od[d20] = 0.0
+                for je in z_ev_col.dom[r2]:
+                    ce = z_ev_col[r2, je]
+                    ve = let(z_ev_val[r2, je])
+                    for d_ev in acc_ev.dom:
+                        acc_ev[d_ev] += ve * par_rot[ce, d_ev]
+                for jo in z_od_col.dom[r2]:
+                    co = z_od_col[r2, jo]
+                    vo = let(z_od_val[r2, jo])
+                    for d_od in acc_od.dom:
+                        acc_od[d_od] += vo * par_rot[co, d_od]
+                for d2s in acc_ev.dom:
+                    eo_out[r2, d2s] = acc_ev[d2s]
+                    eo_out[r2, d2s + 4] = acc_od[d2s]
+
+            # Stage 4: D_y CSR (8-wide 512-bit AVX-512 FMA over even+odd lanes)
+            for r3 in dy_col.dom:
+                acc8 = scratch(Fin[8], dtype=_T_out_e)
+                for d30 in acc8.dom:
+                    acc8[d30] = 0.0
+                for j3 in dy_col.dom[r3]:
+                    c3 = dy_col[r3, j3]
+                    v3 = let(dy_val[r3, j3])
+                    for d3 in acc8.dom:
+                        acc8[d3] += v3 * eo_out[c3, d3]
+                for d3s in dk_signs.dom:
+                    ch_rot[r3, 0, d3s] = acc8[d3s]
+                    ch_rot[r3, 1, d3s] = acc8[d3s + 4]
+
+            # Stage 5: R_z(+pi/4) + opposite-pair recombine -> active children
+            for ic in par_child_dst.dom[p]:
+                dst = par_child_dst[p, ic]
+                oc = par_child_oct[p, ic]
+                k_ch = oct_to_k[oc]
+                s_odd = let(oct_odd_sgn[oc])
+                for mu in loc_child.dom[dst]:
+                    pt_m = rz_partner[mu]
+                    ca_m = rz_cos[mu]
+                    sa_m = rz_sin[mu]
+                    ue = ca_m * ch_rot[mu, 0, k_ch] + sa_m * ch_rot[pt_m, 0, k_ch]
+                    uo = ca_m * ch_rot[mu, 1, k_ch] + sa_m * ch_rot[pt_m, 1, k_ch]
+                    loc_child[dst, mu] += oct_signs[oc, mu] * (ue + s_odd * uo)
+
+
+@kernel
+def exp_rsr_cyclic_m2m_cpu_kernel(
+    mpole_child: Arr[Fin[_n_ch_box_e], Fin[_n_sh_e], _T_val_e],
+    child_ids: Arr[Fin[_n_gp_e], Fin[tile_p], Fin[8], Fin[_n_ch_box_e]],  # noqa: F821
+    child_valid: Arr[Fin[_n_gp_e], Fin[tile_p], Fin[8], _T_mat_e],  # noqa: F821
+    tz_col: Arr[Fin[_n_sh_e], _rsr_nnz_tz_e, Fin[_n_sh_e]],
+    tz_val: Arr[Fin[_n_sh_e], _rsr_nnz_tz_e, _T_mat_e],
+    c_col: Arr[Fin[_n_sh_e], _rsr_nnz_c_e, Fin[_n_sh_e]],
+    c_val: Arr[Fin[_n_sh_e], _rsr_nnz_c_e, _T_mat_e],
+    sz_par: Arr[Fin[_n_sh_e], Fin[2]],
+    sz_sign: Arr[Fin[_n_sh_e], _T_mat_e],
+    half_pow: Arr[Fin[_n_sh_e], _T_mat_e],
+    dst_parent: Arr[
+        Fin[_n_gp_e], Fin[tile_p], Distinct[Fin[_n_par_box_e]]  # noqa: F821
+    ],
+    mpole_parent: Arr[Fin[_n_par_box_e], Fin[_n_sh_e], _T_out_e],
+    *,
+    tile_p: Const[int] = 8,
+    max_sh: Const[int] = _MAX_CYCLIC_SH,
+):
+    """Fused ``tile_p``-lockstep AVX-512 cyclic ``8 -> 4 -> 2 -> 1`` M2M
+    (``4.67 p^3`` FMAs/parent, ``tile_p``x L1 reuse of ``C'`` and ``T_z``).
+    """
+    for g in child_ids.dom:
+        if _n_sh_e <= max_sh:
+            buf4 = scratch((4, max_sh, tile_p), dtype=_T_out_e)
+            buf2 = scratch((2, max_sh, tile_p), dtype=_T_out_e)
+
+            # Stage 1: z-collapse (8 children -> 4 xy slots) with 2^{-ell} scaling
+            for s1 in buf4.dom:
+                w_eo1 = scratch((max_sh, 2, tile_p), dtype=_T_out_e)
+                tmp1 = scratch((max_sh, tile_p), dtype=_T_out_e)
+                for tp1 in child_ids.dom[g]:
+                    cp = child_ids[g, tp1, s1]
+                    vp = let(child_valid[g, tp1, s1])
+                    cn = child_ids[g, tp1, s1 + 4]
+                    vn = let(child_valid[g, tp1, s1 + 4])
+                    for mu1 in sz_sign.dom:
+                        hp = half_pow[mu1]
+                        a_p = vp * hp * mpole_child[cp, mu1]
+                        a_n = vn * hp * sz_sign[mu1] * mpole_child[cn, mu1]
+                        w_eo1[mu1, 0, tp1] = a_p + a_n
+                        w_eo1[mu1, 1, tp1] = a_p - a_n
+                for r1a in tz_col.dom:
+                    eo1 = sz_par[r1a]
+                    for d10 in child_ids.dom[g]:
+                        tmp1[r1a, d10] = 0.0
+                    for j1a in tz_col.dom[r1a]:
+                        col1a = tz_col[r1a, j1a]
+                        val1a = let(tz_val[r1a, j1a])
+                        for d1a in child_ids.dom[g]:
+                            tmp1[r1a, d1a] += val1a * w_eo1[col1a, eo1, d1a]
+                for r1b in c_col.dom:
+                    for d11 in child_ids.dom[g]:
+                        buf4[s1, r1b, d11] = 0.0
+                    for j1b in c_col.dom[r1b]:
+                        col1b = c_col[r1b, j1b]
+                        val1b = let(c_val[r1b, j1b])
+                        for d1b in child_ids.dom[g]:
+                            buf4[s1, r1b, d1b] += val1b * tmp1[col1b, d1b]
+
+            # Stage 2: y-collapse (4 -> 2 x slots)
+            for s2 in buf2.dom:
+                w_eo2 = scratch((max_sh, 2, tile_p), dtype=_T_out_e)
+                tmp2 = scratch((max_sh, tile_p), dtype=_T_out_e)
+                for mu2 in sz_sign.dom:
+                    sgn2 = let(sz_sign[mu2])
+                    for d2g in child_ids.dom[g]:
+                        bp = buf4[s2, mu2, d2g]
+                        bn = sgn2 * buf4[s2 + 2, mu2, d2g]
+                        w_eo2[mu2, 0, d2g] = bp + bn
+                        w_eo2[mu2, 1, d2g] = bp - bn
+                for r2a in tz_col.dom:
+                    eo2 = sz_par[r2a]
+                    for d20 in child_ids.dom[g]:
+                        tmp2[r2a, d20] = 0.0
+                    for j2a in tz_col.dom[r2a]:
+                        col2a = tz_col[r2a, j2a]
+                        val2a = let(tz_val[r2a, j2a])
+                        for d2a in child_ids.dom[g]:
+                            tmp2[r2a, d2a] += val2a * w_eo2[col2a, eo2, d2a]
+                for r2b in c_col.dom:
+                    for d21 in child_ids.dom[g]:
+                        buf2[s2, r2b, d21] = 0.0
+                    for j2b in c_col.dom[r2b]:
+                        col2b = c_col[r2b, j2b]
+                        val2b = let(c_val[r2b, j2b])
+                        for d2b in child_ids.dom[g]:
+                            buf2[s2, r2b, d2b] += val2b * tmp2[col2b, d2b]
+
+            # Stage 3: x-collapse (2 -> 1 parent) + accumulate into mpole_parent
+            w_eo3 = scratch((max_sh, 2, tile_p), dtype=_T_out_e)
+            tmp3 = scratch((max_sh, tile_p), dtype=_T_out_e)
+            for mu3 in sz_sign.dom:
+                sgn3 = let(sz_sign[mu3])
+                for d3g in child_ids.dom[g]:
+                    xp = buf2[0, mu3, d3g]
+                    xn = sgn3 * buf2[1, mu3, d3g]
+                    w_eo3[mu3, 0, d3g] = xp + xn
+                    w_eo3[mu3, 1, d3g] = xp - xn
+            for r3a in tz_col.dom:
+                eo3 = sz_par[r3a]
+                for d30 in child_ids.dom[g]:
+                    tmp3[r3a, d30] = 0.0
+                for j3a in tz_col.dom[r3a]:
+                    col3a = tz_col[r3a, j3a]
+                    val3a = let(tz_val[r3a, j3a])
+                    for d3a in child_ids.dom[g]:
+                        tmp3[r3a, d3a] += val3a * w_eo3[col3a, eo3, d3a]
+            for r3b in c_col.dom:
+                for d31 in child_ids.dom[g]:
+                    buf2[0, r3b, d31] = 0.0
+                for j3b in c_col.dom[r3b]:
+                    col3b = c_col[r3b, j3b]
+                    val3b = let(c_val[r3b, j3b])
+                    for d3b in child_ids.dom[g]:
+                        buf2[0, r3b, d3b] += val3b * tmp3[col3b, d3b]
+            for tp3 in dst_parent.dom[g]:
+                dp = dst_parent[g, tp3]
+                for r3o in mpole_parent.dom[dp]:
+                    mpole_parent[dp, r3o] += buf2[0, r3o, tp3]
+
+
+@kernel
+def exp_rsr_cyclic_l2l_cpu_kernel(
+    loc_parent: Arr[Fin[_n_par_box_e], Fin[_n_sh_e], _T_val_e],
+    src_parent: Arr[Fin[_n_gp_e], Fin[tile_p], Fin[_n_par_box_e]],  # noqa: F821
+    ct_col: Arr[Fin[_n_sh_e], _rsr_nnz_ct_e, Fin[_n_sh_e]],
+    ct_val: Arr[Fin[_n_sh_e], _rsr_nnz_ct_e, _T_mat_e],
+    tz_ev_col: Arr[Fin[_n_sh_e], _rsr_nnz_tzev_e, Fin[_n_sh_e]],
+    tz_ev_val: Arr[Fin[_n_sh_e], _rsr_nnz_tzev_e, _T_mat_e],
+    tz_od_col: Arr[Fin[_n_sh_e], _rsr_nnz_tzod_e, Fin[_n_sh_e]],
+    tz_od_val: Arr[Fin[_n_sh_e], _rsr_nnz_tzod_e, _T_mat_e],
+    sz_sign: Arr[Fin[_n_sh_e], _T_mat_e],
+    half_pow: Arr[Fin[_n_sh_e], _T_mat_e],
+    grp_child_dst: Arr[Fin[_n_gp_e], _rsr_slot_e, Distinct[Fin[_n_ch_box_e]]],
+    grp_child_oct: Arr[Fin[_n_gp_e], _rsr_slot_e, Fin[8]],
+    grp_child_tp: Arr[Fin[_n_gp_e], _rsr_slot_e, Fin[tile_p]],  # noqa: F821
+    loc_child: Arr[Fin[_n_ch_box_e], Fin[_n_sh_e], _T_out_e],
+    *,
+    tile_p: Const[int] = 8,
+    max_sh: Const[int] = _MAX_CYCLIC_SH,
+):
+    """Fused ``tile_p``-lockstep AVX-512 exact-transpose cyclic ``1 -> 2 -> 4 -> 8``
+    L2L (``4.67 p^3`` FMAs/parent, zero intermediate DRAM traffic).
+    """
+    for g in src_parent.dom:
+        if _n_sh_e <= max_sh:
+            buf2 = scratch((2, max_sh, tile_p), dtype=_T_out_e)
+            buf4 = scratch((4, max_sh, tile_p), dtype=_T_out_e)
+            out8 = scratch((8, max_sh, tile_p), dtype=_T_out_e)
+            tmp1 = scratch((max_sh, tile_p), dtype=_T_out_e)
+            q_eo1 = scratch((2, max_sh, tile_p), dtype=_T_out_e)
+
+            # Stage 1: x-expand (1 parent -> 2 x slots)
+            for tp1 in src_parent.dom[g]:
+                sp = src_parent[g, tp1]
+                for mu1 in sz_sign.dom:
+                    q_eo1[0, mu1, tp1] = loc_parent[sp, mu1]
+            for r1a in ct_col.dom:
+                for d10 in src_parent.dom[g]:
+                    tmp1[r1a, d10] = 0.0
+                for j1a in ct_col.dom[r1a]:
+                    col1a = ct_col[r1a, j1a]
+                    val1a = let(ct_val[r1a, j1a])
+                    for d1a in src_parent.dom[g]:
+                        tmp1[r1a, d1a] += val1a * q_eo1[0, col1a, d1a]
+            for r1b in tz_ev_col.dom:
+                for d11 in src_parent.dom[g]:
+                    q_eo1[0, r1b, d11] = 0.0
+                    q_eo1[1, r1b, d11] = 0.0
+                for j1e in tz_ev_col.dom[r1b]:
+                    ce1 = tz_ev_col[r1b, j1e]
+                    ve1 = let(tz_ev_val[r1b, j1e])
+                    for d1e in src_parent.dom[g]:
+                        q_eo1[0, r1b, d1e] += ve1 * tmp1[ce1, d1e]
+                for j1o in tz_od_col.dom[r1b]:
+                    co1 = tz_od_col[r1b, j1o]
+                    vo1 = let(tz_od_val[r1b, j1o])
+                    for d1o in src_parent.dom[g]:
+                        q_eo1[1, r1b, d1o] += vo1 * tmp1[co1, d1o]
+                sgn1 = let(sz_sign[r1b])
+                for d1bs in src_parent.dom[g]:
+                    e1 = q_eo1[0, r1b, d1bs]
+                    o1 = q_eo1[1, r1b, d1bs]
+                    buf2[0, r1b, d1bs] = e1 + o1
+                    buf2[1, r1b, d1bs] = sgn1 * (e1 - o1)
+
+            # Stage 2: y-expand (2 -> 4 xy slots)
+            for s2 in buf2.dom:
+                tmp2 = scratch((max_sh, tile_p), dtype=_T_out_e)
+                q_eo2 = scratch((2, max_sh, tile_p), dtype=_T_out_e)
+                for r2a in ct_col.dom:
+                    for d20 in src_parent.dom[g]:
+                        tmp2[r2a, d20] = 0.0
+                    for j2a in ct_col.dom[r2a]:
+                        col2a = ct_col[r2a, j2a]
+                        val2a = let(ct_val[r2a, j2a])
+                        for d2a in src_parent.dom[g]:
+                            tmp2[r2a, d2a] += val2a * buf2[s2, col2a, d2a]
+                for r2b in tz_ev_col.dom:
+                    for d21 in src_parent.dom[g]:
+                        q_eo2[0, r2b, d21] = 0.0
+                        q_eo2[1, r2b, d21] = 0.0
+                    for j2e in tz_ev_col.dom[r2b]:
+                        ce2 = tz_ev_col[r2b, j2e]
+                        ve2 = let(tz_ev_val[r2b, j2e])
+                        for d2e in src_parent.dom[g]:
+                            q_eo2[0, r2b, d2e] += ve2 * tmp2[ce2, d2e]
+                    for j2o in tz_od_col.dom[r2b]:
+                        co2 = tz_od_col[r2b, j2o]
+                        vo2 = let(tz_od_val[r2b, j2o])
+                        for d2o in src_parent.dom[g]:
+                            q_eo2[1, r2b, d2o] += vo2 * tmp2[co2, d2o]
+                    sgn2 = let(sz_sign[r2b])
+                    for d2bs in src_parent.dom[g]:
+                        e2 = q_eo2[0, r2b, d2bs]
+                        o2 = q_eo2[1, r2b, d2bs]
+                        buf4[s2, r2b, d2bs] = e2 + o2
+                        buf4[s2 + 2, r2b, d2bs] = sgn2 * (e2 - o2)
+
+            # Stage 3: z-expand (4 -> 8 children) + 2^{-ell} + active scatter
+            for s3 in buf4.dom:
+                tmp3 = scratch((max_sh, tile_p), dtype=_T_out_e)
+                q_eo3 = scratch((2, max_sh, tile_p), dtype=_T_out_e)
+                for r3a in ct_col.dom:
+                    for d30 in src_parent.dom[g]:
+                        tmp3[r3a, d30] = 0.0
+                    for j3a in ct_col.dom[r3a]:
+                        col3a = ct_col[r3a, j3a]
+                        val3a = let(ct_val[r3a, j3a])
+                        for d3a in src_parent.dom[g]:
+                            tmp3[r3a, d3a] += val3a * buf4[s3, col3a, d3a]
+                for r3b in tz_ev_col.dom:
+                    for d31 in src_parent.dom[g]:
+                        q_eo3[0, r3b, d31] = 0.0
+                        q_eo3[1, r3b, d31] = 0.0
+                    for j3e in tz_ev_col.dom[r3b]:
+                        ce3 = tz_ev_col[r3b, j3e]
+                        ve3 = let(tz_ev_val[r3b, j3e])
+                        for d3e in src_parent.dom[g]:
+                            q_eo3[0, r3b, d3e] += ve3 * tmp3[ce3, d3e]
+                    for j3o in tz_od_col.dom[r3b]:
+                        co3 = tz_od_col[r3b, j3o]
+                        vo3 = let(tz_od_val[r3b, j3o])
+                        for d3o in src_parent.dom[g]:
+                            q_eo3[1, r3b, d3o] += vo3 * tmp3[co3, d3o]
+                    hp3 = let(half_pow[r3b])
+                    hp_s3 = let(hp3 * sz_sign[r3b])
+                    for d3bs in src_parent.dom[g]:
+                        e3 = q_eo3[0, r3b, d3bs]
+                        o3 = q_eo3[1, r3b, d3bs]
+                        out8[s3, r3b, d3bs] = hp3 * (e3 + o3)
+                        out8[s3 + 4, r3b, d3bs] = hp_s3 * (e3 - o3)
+            for ic in grp_child_dst.dom[g]:
+                dst = grp_child_dst[g, ic]
+                oc = grp_child_oct[g, ic]
+                tp = grp_child_tp[g, ic]
+                for mu_c in loc_child.dom[dst]:
+                    loc_child[dst, mu_c] += out8[oc, mu_c, tp]
+
+
+@kernel
+def exp_rsr_cyclic_m2m_gpu_kernel(
+    mpole_child: Arr[Fin[_n_ch_box_e], Fin[_n_sh_e], _T_val_e],
+    child_ids: Arr[Fin[_n_par_e], Fin[8], Fin[_n_ch_box_e]],
+    child_valid: Arr[Fin[_n_par_e], Fin[8], _T_mat_e],
+    sh_of_nch: Arr[Fin[_n_deg_e], Fin[_n_ch_e], Fin[_n_sh_e]],
+    mask_nch: Arr[Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    sz_sign_nch: Arr[Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    half_pow_n: Arr[Fin[_n_deg_e], _T_mat_e],
+    tz_ev: Arr[Fin[_n_deg_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    tz_od: Arr[Fin[_n_deg_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    c_mat: Arr[Fin[_n_ch_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    mpole_parent_2d: Arr[Fin[_n_par_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_out_e],
+):
+    """Workgroup shared-memory (``__local``) fused GPU cyclic ``8 -> 4 -> 2 -> 1``
+    M2M with ping-pong ``__local`` scratchpads and zero global round-trips.
+    """
+    ping = scratch(
+        (child_ids.dom, Fin[3], Fin[4], Fin[_n_deg_e], Fin[_n_ch_e]),
+        dtype=_T_out_e,
+    )
+    pong = scratch(
+        (child_ids.dom, Fin[2], Fin[4], Fin[_n_deg_e], Fin[_n_ch_e]),
+        dtype=_T_out_e,
+    )
+    for p in child_ids.dom:
+        # Stage 1a: gather + 2^{-ell} + T_z(+1/4) (8 -> 4)
+        for s1a in ping.dom[p, 0]:
+            cp = child_ids[p, s1a]
+            vp = let(child_valid[p, s1a])
+            cn = child_ids[p, s1a + 4]
+            vn = let(child_valid[p, s1a + 4])
+            for n1a in sz_sign_nch.dom:
+                for c1a in sz_sign_nch.dom[n1a]:
+                    ping[p, 0, s1a, n1a, c1a] = reduce_sum(
+                        (
+                            tz_ev[nc1, n1a, c1a]
+                            * (
+                                vp
+                                * half_pow_n[nc1]
+                                * mask_nch[nc1, c1a]
+                                * mpole_child[cp, sh_of_nch[nc1, c1a]]
+                                + vn
+                                * half_pow_n[nc1]
+                                * mask_nch[nc1, c1a]
+                                * sz_sign_nch[nc1, c1a]
+                                * mpole_child[cn, sh_of_nch[nc1, c1a]]
+                            )
+                            + tz_od[nc1, n1a, c1a]
+                            * (
+                                vp
+                                * half_pow_n[nc1]
+                                * mask_nch[nc1, c1a]
+                                * mpole_child[cp, sh_of_nch[nc1, c1a]]
+                                - vn
+                                * half_pow_n[nc1]
+                                * mask_nch[nc1, c1a]
+                                * sz_sign_nch[nc1, c1a]
+                                * mpole_child[cn, sh_of_nch[nc1, c1a]]
+                            )
+                        )
+                        for nc1 in tz_ev.dom
+                    )
+        # Stage 1b: C' on 4 slots
+        for s1b in pong.dom[p, 0]:
+            for n1b in sz_sign_nch.dom:
+                for c1b in sz_sign_nch.dom[n1b]:
+                    pong[p, 0, s1b, n1b, c1b] = reduce_sum(
+                        c_mat[ci1, n1b, c1b] * ping[p, 0, s1b, n1b, ci1]
+                        for ci1 in c_mat.dom
+                    )
+        # Stage 2a: T_z(+1/4) (4 -> 2)
+        for s2a in pong.dom[p]:
+            for n2a in sz_sign_nch.dom:
+                for c2a in sz_sign_nch.dom[n2a]:
+                    ping[p, 1, s2a, n2a, c2a] = reduce_sum(
+                        (
+                            tz_ev[nc2, n2a, c2a]
+                            * (
+                                pong[p, 0, s2a, nc2, c2a]
+                                + sz_sign_nch[nc2, c2a]
+                                * pong[p, 0, s2a + 2, nc2, c2a]
+                            )
+                            + tz_od[nc2, n2a, c2a]
+                            * (
+                                pong[p, 0, s2a, nc2, c2a]
+                                - sz_sign_nch[nc2, c2a]
+                                * pong[p, 0, s2a + 2, nc2, c2a]
+                            )
+                        )
+                        for nc2 in tz_ev.dom
+                    )
+        # Stage 2b: C' on 2 slots
+        for s2b in pong.dom[p]:
+            for n2b in sz_sign_nch.dom:
+                for c2b in sz_sign_nch.dom[n2b]:
+                    pong[p, 1, s2b, n2b, c2b] = reduce_sum(
+                        c_mat[ci2, n2b, c2b] * ping[p, 1, s2b, n2b, ci2]
+                        for ci2 in c_mat.dom
+                    )
+        # Stage 3a: T_z(+1/4) (2 -> 1)
+        for n3a in sz_sign_nch.dom:
+            for c3a in sz_sign_nch.dom[n3a]:
+                ping[p, 2, 0, n3a, c3a] = reduce_sum(
+                    (
+                        tz_ev[nc3, n3a, c3a]
+                        * (
+                            pong[p, 1, 0, nc3, c3a]
+                            + sz_sign_nch[nc3, c3a] * pong[p, 1, 1, nc3, c3a]
+                        )
+                        + tz_od[nc3, n3a, c3a]
+                        * (
+                            pong[p, 1, 0, nc3, c3a]
+                            - sz_sign_nch[nc3, c3a] * pong[p, 1, 1, nc3, c3a]
+                        )
+                    )
+                    for nc3 in tz_ev.dom
+                )
+        # Stage 3b: C' -> coalesced parent 2D output
+        for n3b in sz_sign_nch.dom:
+            for c3b in sz_sign_nch.dom[n3b]:
+                mpole_parent_2d[p, n3b, c3b] = reduce_sum(
+                    c_mat[ci3, n3b, c3b] * ping[p, 2, 0, n3b, ci3]
+                    for ci3 in c_mat.dom
+                )
+
+
+@kernel
+def exp_rsr_cyclic_m2m_unpack_gpu_kernel(
+    mpole_parent_2d: Arr[Fin[_n_par_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_val_e],
+    deg_of_sh: Arr[Fin[_n_sh_e], Fin[_n_deg_e]],
+    ch_of_sh: Arr[Fin[_n_sh_e], Fin[_n_ch_e]],
+    dst_parent: Arr[Fin[_n_par_e], Distinct[Fin[_n_par_box_e]]],
+    mpole_parent: Arr[Fin[_n_par_box_e], Fin[_n_sh_e], _T_out_e],
+):
+    """Coalesced unpack from ``(n_deg, n_ch)`` into ``mpole_parent``."""
+    for p in dst_parent.dom:
+        dp = dst_parent[p]
+        for mu in mpole_parent.dom[dp]:
+            mpole_parent[dp, mu] += mpole_parent_2d[p, deg_of_sh[mu], ch_of_sh[mu]]
+
+
+@kernel
+def exp_rsr_cyclic_l2l_gpu_kernel(
+    loc_parent: Arr[Fin[_n_par_box_e], Fin[_n_sh_e], _T_val_e],
+    src_parent: Arr[Fin[_n_par_e], Fin[_n_par_box_e]],
+    sh_of_nch: Arr[Fin[_n_deg_e], Fin[_n_ch_e], Fin[_n_sh_e]],
+    mask_nch: Arr[Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    sz_sign_nch: Arr[Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    half_pow_n: Arr[Fin[_n_deg_e], _T_mat_e],
+    ct_mat: Arr[Fin[_n_ch_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    tz_l2l_ev: Arr[Fin[_n_deg_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    tz_l2l_od: Arr[Fin[_n_deg_e], Fin[_n_deg_e], Fin[_n_ch_e], _T_mat_e],
+    loc_child_oct_2d: Arr[
+        Fin[_n_par_e], Fin[8], Fin[_n_deg_e], Fin[_n_ch_e], _T_out_e
+    ],
+):
+    """Workgroup shared-memory (``__local``) fused GPU exact-transpose cyclic
+    ``1 -> 2 -> 4 -> 8`` L2L with ping-pong ``__local`` scratchpads and zero
+    global round-trips.
+    """
+    ping_p = scratch(
+        (src_parent.dom, Fin[3], Fin[2], Fin[_n_deg_e], Fin[_n_ch_e]),
+        dtype=_T_out_e,
+    )
+    ping_n = scratch(
+        (src_parent.dom, Fin[2], Fin[_n_deg_e], Fin[_n_ch_e]),
+        dtype=_T_out_e,
+    )
+    pong_p = scratch(
+        (src_parent.dom, Fin[2], Fin[2], Fin[_n_deg_e], Fin[_n_ch_e]),
+        dtype=_T_out_e,
+    )
+    pong_n = scratch(
+        (src_parent.dom, Fin[2], Fin[2], Fin[_n_deg_e], Fin[_n_ch_e]),
+        dtype=_T_out_e,
+    )
+    for p in src_parent.dom:
+        sp = src_parent[p]
+        # Stage 1a: gather parent local -> C'^T -> ping_p[0, 0]
+        for n1a in sz_sign_nch.dom:
+            for c1a in sz_sign_nch.dom[n1a]:
+                ping_p[p, 0, 0, n1a, c1a] = reduce_sum(
+                    ct_mat[ci1, n1a, c1a]
+                    * mask_nch[n1a, ci1]
+                    * loc_parent[sp, sh_of_nch[n1a, ci1]]
+                    for ci1 in ct_mat.dom
+                )
+        # Stage 1b: T_z^T (1 -> 2) -> pong_p[0, 0] (+x), pong_n[0, 0] (-x)
+        for n1b in sz_sign_nch.dom:
+            for c1b in sz_sign_nch.dom[n1b]:
+                qe1 = let(
+                    reduce_sum(
+                        tz_l2l_ev[np1, n1b, c1b] * ping_p[p, 0, 0, np1, c1b]
+                        for np1 in tz_l2l_ev.dom
+                    )
+                )
+                qo1 = let(
+                    reduce_sum(
+                        tz_l2l_od[np1o, n1b, c1b] * ping_p[p, 0, 0, np1o, c1b]
+                        for np1o in tz_l2l_od.dom
+                    )
+                )
+                pong_p[p, 0, 0, n1b, c1b] = qe1 + qo1
+                pong_n[p, 0, 0, n1b, c1b] = sz_sign_nch[n1b, c1b] * (qe1 - qo1)
+        # Stage 2a: C'^T on 2 slots -> ping_p[1, 0..1]
+        for s2a in ping_p.dom[p, 1]:
+            for n2a in sz_sign_nch.dom:
+                for c2a in sz_sign_nch.dom[n2a]:
+                    ping_p[p, 1, s2a, n2a, c2a] = reduce_sum(
+                        ct_mat[ci2, n2a, c2a]
+                        * where(
+                            s2a == 0,
+                            pong_p[p, 0, 0, n2a, ci2],
+                            pong_n[p, 0, 0, n2a, ci2],
+                        )
+                        for ci2 in ct_mat.dom
+                    )
+        # Stage 2b: T_z^T (2 -> 4) -> pong_p[1, 0..1] (+y), pong_n[1, 0..1] (-y)
+        for s2b in ping_p.dom[p, 1]:
+            for n2b in sz_sign_nch.dom:
+                for c2b in sz_sign_nch.dom[n2b]:
+                    qe2 = let(
+                        reduce_sum(
+                            tz_l2l_ev[np2, n2b, c2b] * ping_p[p, 1, s2b, np2, c2b]
+                            for np2 in tz_l2l_ev.dom
+                        )
+                    )
+                    qo2 = let(
+                        reduce_sum(
+                            tz_l2l_od[np2o, n2b, c2b] * ping_p[p, 1, s2b, np2o, c2b]
+                            for np2o in tz_l2l_od.dom
+                        )
+                    )
+                    pong_p[p, 1, s2b, n2b, c2b] = qe2 + qo2
+                    pong_n[p, 1, s2b, n2b, c2b] = sz_sign_nch[n2b, c2b] * (qe2 - qo2)
+        # Stage 3a: C'^T on 4 slots -> ping_p[2, 0..1] (+y), ping_n[0..1] (-y)
+        for s3a in ping_p.dom[p, 2]:
+            for n3a in sz_sign_nch.dom:
+                for c3a in sz_sign_nch.dom[n3a]:
+                    ping_p[p, 2, s3a, n3a, c3a] = reduce_sum(
+                        ct_mat[ci3, n3a, c3a] * pong_p[p, 1, s3a, n3a, ci3]
+                        for ci3 in ct_mat.dom
+                    )
+                    ping_n[p, s3a, n3a, c3a] = reduce_sum(
+                        ct_mat[ci3n, n3a, c3a] * pong_n[p, 1, s3a, n3a, ci3n]
+                        for ci3n in ct_mat.dom
+                    )
+        # Stage 3b: T_z^T (4 -> 8) + 2^{-ell} -> coalesced 8-octant output
+        for s3b in ping_p.dom[p, 2]:
+            for n3b in sz_sign_nch.dom:
+                hp3 = let(half_pow_n[n3b])
+                for c3b in sz_sign_nch.dom[n3b]:
+                    qe3p = let(
+                        reduce_sum(
+                            tz_l2l_ev[np3, n3b, c3b] * ping_p[p, 2, s3b, np3, c3b]
+                            for np3 in tz_l2l_ev.dom
+                        )
+                    )
+                    qo3p = let(
+                        reduce_sum(
+                            tz_l2l_od[np3o, n3b, c3b] * ping_p[p, 2, s3b, np3o, c3b]
+                            for np3o in tz_l2l_od.dom
+                        )
+                    )
+                    qe3n = let(
+                        reduce_sum(
+                            tz_l2l_ev[np3n, n3b, c3b] * ping_n[p, s3b, np3n, c3b]
+                            for np3n in tz_l2l_ev.dom
+                        )
+                    )
+                    qo3n = let(
+                        reduce_sum(
+                            tz_l2l_od[np3no, n3b, c3b] * ping_n[p, s3b, np3no, c3b]
+                            for np3no in tz_l2l_od.dom
+                        )
+                    )
+                    sgn3 = let(sz_sign_nch[n3b, c3b])
+                    loc_child_oct_2d[p, s3b, n3b, c3b] = hp3 * (qe3p + qo3p)
+                    loc_child_oct_2d[p, s3b + 4, n3b, c3b] = (
+                        hp3 * sgn3 * (qe3p - qo3p)
+                    )
+                    loc_child_oct_2d[p, s3b + 2, n3b, c3b] = hp3 * (qe3n + qo3n)
+                    loc_child_oct_2d[p, s3b + 6, n3b, c3b] = (
+                        hp3 * sgn3 * (qe3n - qo3n)
+                    )
+
+
+@kernel
+def exp_rsr_cyclic_l2l_scatter_gpu_kernel(
+    loc_child_oct_2d: Arr[
+        Fin[_n_par_e], Fin[8], Fin[_n_deg_e], Fin[_n_ch_e], _T_val_e
+    ],
+    deg_of_sh: Arr[Fin[_n_sh_e], Fin[_n_deg_e]],
+    ch_of_sh: Arr[Fin[_n_sh_e], Fin[_n_ch_e]],
+    child_parent_idx: Arr[Fin[_n_act_ch_e], Fin[_n_par_e]],
+    child_oct: Arr[Fin[_n_act_ch_e], Fin[8]],
+    child_dst: Arr[Fin[_n_act_ch_e], Distinct[Fin[_n_ch_box_e]]],
+    loc_child: Arr[Fin[_n_ch_box_e], Fin[_n_sh_e], _T_out_e],
+):
+    """Coalesced active-child unpack from ``(8, n_deg, n_ch)`` into ``loc_child``."""
+    for i in child_dst.dom:
+        p = child_parent_idx[i]
+        oc = child_oct[i]
+        dst = child_dst[i]
+        for mu in loc_child.dom[dst]:
+            loc_child[dst, mu] += loc_child_oct_2d[
+                p, oc, deg_of_sh[mu], ch_of_sh[mu]
+            ]
 
 
 @kernel
@@ -648,6 +1522,221 @@ def _build_exp_octant_wh_bwd_sched(dt: np.dtype[Any]) -> Schedule:
     )
 
 
+def _build_exp_rsr_m2m_fused_sched(
+    dt: np.dtype[Any], max_sh: int = _MAX_RSR_SH
+) -> Schedule:
+    k = exp_rsr_m2m_fused_cpu_kernel.specialize(
+        T_val_e=dt, T_mat_e=dt, T_out_e=dt, max_sh=int(max_sh)
+    )
+    return (
+        Schedule(k, target="c")
+        .parallel(k.p)
+        .simd(k.d1)
+        .simd(k.d2)
+        .simd(k.d3)
+        .with_host_isa()
+    )
+
+
+def _build_exp_rsr_l2l_fused_sched(
+    dt: np.dtype[Any], max_sh: int = _MAX_RSR_SH
+) -> Schedule:
+    k = exp_rsr_l2l_fused_cpu_kernel.specialize(
+        T_val_e=dt, T_mat_e=dt, T_out_e=dt, max_sh=int(max_sh)
+    )
+    return (
+        Schedule(k, target="c")
+        .parallel(k.p)
+        .simd(k.k0)
+        .simd(k.d1)
+        .simd(k.d_ev)
+        .simd(k.d_od)
+        .simd(k.d3)
+        .with_host_isa()
+    )
+
+
+def _build_exp_rsr_cyclic_m2m_sched(
+    dt: np.dtype[Any], tile_p: int = 8, max_sh: int = _MAX_CYCLIC_SH
+) -> Schedule:
+    k = exp_rsr_cyclic_m2m_cpu_kernel.specialize(
+        T_val_e=dt,
+        T_mat_e=dt,
+        T_out_e=dt,
+        tile_p=int(tile_p),
+        max_sh=int(max_sh),
+    )
+    return Schedule(k, target="c").parallel(k.g).with_host_isa()
+
+
+def _build_exp_rsr_cyclic_l2l_sched(
+    dt: np.dtype[Any], tile_p: int = 8, max_sh: int = _MAX_CYCLIC_SH
+) -> Schedule:
+    k = exp_rsr_cyclic_l2l_cpu_kernel.specialize(
+        T_val_e=dt,
+        T_mat_e=dt,
+        T_out_e=dt,
+        tile_p=int(tile_p),
+        max_sh=int(max_sh),
+    )
+    return Schedule(k, target="c").parallel(k.g).with_host_isa()
+
+
+@lru_cache(maxsize=32)
+def exp_rsr_cyclic_m2m_gpu_schedule(
+    n_deg_cap: int = 19,
+    n_ch_cap: int = 37,
+    wg_ch: int = 32,
+    wg_deg: int = 16,
+    dtype: Any = np.float64,
+) -> Schedule:
+    """Build a checked OpenCL/CUDA workgroup-shared-memory (``__local``)
+    schedule for fused cyclic ``8 -> 4 -> 2 -> 1`` M2M.
+    """
+    dt = np.dtype(dtype)
+    k = exp_rsr_cyclic_m2m_gpu_kernel.specialize(T_val_e=dt, T_mat_e=dt, T_out_e=dt)
+    wc, wd = int(wg_ch), int(wg_deg)
+    return (
+        Schedule(k, target="opencl")
+        .assume(k.n_deg_e <= int(n_deg_cap))
+        .assume(k.n_ch_e <= int(n_ch_cap))
+        .contract(k.ping, lambda p, st, s, n, c: (s, n, c), memory="local")
+        .contract(k.pong, lambda p, st, s, n, c: (s, n, c), memory="local")
+        .on_groups(k.p)
+        .split(k.c1a, wc)
+        .split(k.c1b, wc)
+        .split(k.c2a, wc)
+        .split(k.c2b, wc)
+        .split(k.c3a, wc)
+        .split(k.c3b, wc)
+        .split(k.n1a, wd)
+        .split(k.n1b, wd)
+        .split(k.n2a, wd)
+        .split(k.n2b, wd)
+        .split(k.n3a, wd)
+        .split(k.n3b, wd)
+        .on_items(
+            k.c1a.inner,
+            k.c1b.inner,
+            k.c2a.inner,
+            k.c2b.inner,
+            k.c3a.inner,
+            k.c3b.inner,
+            axis=0,
+        )
+        .on_items(
+            k.n1a.inner,
+            k.n1b.inner,
+            k.n2a.inner,
+            k.n2b.inner,
+            k.n3a.inner,
+            k.n3b.inner,
+            axis=1,
+        )
+    )
+
+
+@lru_cache(maxsize=16)
+def exp_rsr_cyclic_m2m_unpack_gpu_schedule(
+    wg_size: int = 64, dtype: Any = np.float64
+) -> Schedule:
+    """Coalesced OpenCL/CUDA schedule unpacking 2D M2M output into
+    ``mpole_parent``.
+    """
+    dt = np.dtype(dtype)
+    k = exp_rsr_cyclic_m2m_unpack_gpu_kernel.specialize(T_val_e=dt, T_out_e=dt)
+    return (
+        Schedule(k, target="opencl")
+        .on_groups(k.p)
+        .split(k.mu, int(wg_size))
+        .on_items(k.mu.inner, axis=0)
+    )
+
+
+@lru_cache(maxsize=32)
+def exp_rsr_cyclic_l2l_gpu_schedule(
+    n_deg_cap: int = 19,
+    n_ch_cap: int = 37,
+    wg_ch: int = 32,
+    wg_deg: int = 16,
+    dtype: Any = np.float64,
+) -> Schedule:
+    """Build a checked OpenCL/CUDA workgroup-shared-memory (``__local``)
+    schedule for fused exact-transpose cyclic ``1 -> 2 -> 4 -> 8`` L2L.
+    """
+    dt = np.dtype(dtype)
+    k = exp_rsr_cyclic_l2l_gpu_kernel.specialize(T_val_e=dt, T_mat_e=dt, T_out_e=dt)
+    wc, wd = int(wg_ch), int(wg_deg)
+    return (
+        Schedule(k, target="opencl")
+        .assume(k.n_deg_e <= int(n_deg_cap))
+        .assume(k.n_ch_e <= int(n_ch_cap))
+        .contract(k.ping_p, lambda p, st, s, n, c: (s, n, c), memory="local")
+        .contract(k.ping_n, lambda p, s, n, c: (s, n, c), memory="local")
+        .contract(k.pong_p, lambda p, st, s, n, c: (s, n, c), memory="local")
+        .contract(k.pong_n, lambda p, st, s, n, c: (s, n, c), memory="local")
+        .on_groups(k.p)
+        .split(k.c1a, wc)
+        .split(k.c1b, wc)
+        .split(k.c2a, wc)
+        .split(k.c2b, wc)
+        .split(k.c3a, wc)
+        .split(k.c3b, wc)
+        .split(k.n1a, wd)
+        .split(k.n1b, wd)
+        .split(k.n2a, wd)
+        .split(k.n2b, wd)
+        .split(k.n3a, wd)
+        .split(k.n3b, wd)
+        .on_items(
+            k.c1a.inner,
+            k.c1b.inner,
+            k.c2a.inner,
+            k.c2b.inner,
+            k.c3a.inner,
+            k.c3b.inner,
+            axis=0,
+        )
+        .on_items(
+            k.n1a.inner,
+            k.n1b.inner,
+            k.n2a.inner,
+            k.n2b.inner,
+            k.n3a.inner,
+            k.n3b.inner,
+            axis=1,
+        )
+    )
+
+
+@lru_cache(maxsize=16)
+def exp_rsr_cyclic_l2l_scatter_gpu_schedule(
+    wg_size: int = 64, dtype: Any = np.float64
+) -> Schedule:
+    """Coalesced OpenCL/CUDA schedule scattering 2D L2L output to active children."""
+    dt = np.dtype(dtype)
+    k = exp_rsr_cyclic_l2l_scatter_gpu_kernel.specialize(T_val_e=dt, T_out_e=dt)
+    return (
+        Schedule(k, target="opencl")
+        .on_groups(k.i)
+        .split(k.mu, int(wg_size))
+        .on_items(k.mu.inner, axis=0)
+    )
+
+
+def all_exp_rsr_gpu_schedules(dtype: Any = np.float64) -> tuple[Schedule, ...]:
+    """Return every GPU OpenCL/CUDA shared-memory RSR ``Schedule`` for ISL &
+    ``assert_perf_budget`` verification gates.
+    """
+    dt = np.dtype(dtype)
+    return (
+        exp_rsr_cyclic_m2m_gpu_schedule(19, 37, 32, 16, dt),
+        exp_rsr_cyclic_m2m_unpack_gpu_schedule(64, dt),
+        exp_rsr_cyclic_l2l_gpu_schedule(19, 37, 32, 16, dt),
+        exp_rsr_cyclic_l2l_scatter_gpu_schedule(64, dt),
+    )
+
+
 def _build_exp_wigner_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
     k = exp_wigner_rotate_cpu_kernel.specialize(
         T_val_e=dt, T_mat_e=dt, T_out_e=dt, accumulate=bool(accumulate)
@@ -810,6 +1899,12 @@ def all_exp_native_c_schedules(dtype: Any = np.float64) -> tuple[Schedule, ...]:
         _build_exp_m2m_wh_sched(dt, True),
         _build_exp_l2l_wh_sched(dt),
         _build_exp_octant_wh_bwd_sched(dt),
+        _build_exp_rsr_m2m_fused_sched(dt),
+        _build_exp_rsr_l2l_fused_sched(dt),
+        _build_exp_rsr_cyclic_m2m_sched(dt, 8, 400),
+        _build_exp_rsr_cyclic_m2m_sched(dt, 1, 400),
+        _build_exp_rsr_cyclic_l2l_sched(dt, 8, 400),
+        _build_exp_rsr_cyclic_l2l_sched(dt, 1, 400),
         _build_exp_wigner_sched(dt, False),
         _build_exp_wigner_sched(dt, True),
         _build_exp_m2e_radial_sched(dt),
@@ -864,6 +1959,38 @@ def _exp_l2l_knl(dt_str: str) -> NativeCKernel:
 def _exp_wh_bwd_knl(dt_str: str) -> NativeCKernel:
     return compile_native_c_schedule(
         _build_exp_octant_wh_bwd_sched(np.dtype(dt_str))
+    )
+
+
+@lru_cache(maxsize=32)
+def _exp_rsr_m2m_fused_knl(dt_str: str, max_sh: int = _MAX_RSR_SH) -> NativeCKernel:
+    return compile_native_c_schedule(
+        _build_exp_rsr_m2m_fused_sched(np.dtype(dt_str), int(max_sh))
+    )
+
+
+@lru_cache(maxsize=32)
+def _exp_rsr_l2l_fused_knl(dt_str: str, max_sh: int = _MAX_RSR_SH) -> NativeCKernel:
+    return compile_native_c_schedule(
+        _build_exp_rsr_l2l_fused_sched(np.dtype(dt_str), int(max_sh))
+    )
+
+
+@lru_cache(maxsize=64)
+def _exp_rsr_cyclic_m2m_knl(
+    dt_str: str, tile_p: int = 8, max_sh: int = _MAX_CYCLIC_SH
+) -> NativeCKernel:
+    return compile_native_c_schedule(
+        _build_exp_rsr_cyclic_m2m_sched(np.dtype(dt_str), int(tile_p), int(max_sh))
+    )
+
+
+@lru_cache(maxsize=64)
+def _exp_rsr_cyclic_l2l_knl(
+    dt_str: str, tile_p: int = 8, max_sh: int = _MAX_CYCLIC_SH
+) -> NativeCKernel:
+    return compile_native_c_schedule(
+        _build_exp_rsr_cyclic_l2l_sched(np.dtype(dt_str), int(tile_p), int(max_sh))
     )
 
 
@@ -1141,6 +2268,47 @@ class _ExpLevelM2LHost:
 
 
 @dataclass(frozen=True)
+class _ExpRSRHost:
+    """Host mirror of :class:`~volumential.fmm.exp_m2l.ExpRSROperators`."""
+
+    is_cyclic: bool
+    dy_t_col: Rows
+    dy_t_val: Rows
+    dy_col: Rows
+    dy_val: Rows
+    z_m2m_col: Rows
+    z_m2m_val: Rows
+    z_m2m_row_eo: np.ndarray
+    z_l2l_ev_col: Rows
+    z_l2l_ev_val: Rows
+    z_l2l_od_col: Rows
+    z_l2l_od_val: Rows
+    rz_cos: np.ndarray
+    rz_sin: np.ndarray
+    rz_partner: np.ndarray
+    s_inv: np.ndarray
+    dk_signs: np.ndarray
+    oct_signs: np.ndarray
+    oct_pos_lut: np.ndarray
+    oct_neg_lut: np.ndarray
+    oct_to_k: np.ndarray
+    oct_odd_sgn: np.ndarray
+    c_col: Rows
+    c_val: Rows
+    ct_col: Rows
+    ct_val: Rows
+    tz_col: Rows
+    tz_val: Rows
+    tz_ev_col: Rows
+    tz_ev_val: Rows
+    tz_od_col: Rows
+    tz_od_val: Rows
+    sz_par: np.ndarray
+    sz_sign: np.ndarray
+    half_pow: np.ndarray
+
+
+@dataclass(frozen=True)
 class _ExpHierarchyHost:
     """Host mirror of ``_LevelHierarchyPlan``."""
 
@@ -1155,6 +2323,13 @@ class _ExpHierarchyHost:
     t_m2m: np.ndarray
     t_l2l_val: np.ndarray
     t_l2l_row: np.ndarray
+    use_rsr_m2m: bool = False
+    rsr_ops: _ExpRSRHost | None = None
+    par_child_dst: Rows | None = None
+    par_child_oct: Rows | None = None
+    cyclic_slot_cache: (
+        dict[int, tuple[Rows, Rows, Rows, Rows, Rows, Rows]] | None
+    ) = None
 
 
 def _mirror_exp_ops(queue: Any, ops: Any) -> _ExpOpsHost:
@@ -1459,22 +2634,214 @@ def _mirror_exp_level_m2l_plan(queue: Any, plan_lv: Any) -> _ExpLevelM2LHost:
     return host
 
 
+def _mirror_exp_rsr_ops(rsr_ops: Any, dt: np.dtype[Any]) -> _ExpRSRHost:
+    """Cast :class:`ExpRSROperators` tables into contiguous host ``Rows``/arrays."""
+    n_sh = int(rsr_ops.n_sh)
+    is_cyclic = bool(getattr(rsr_ops, "is_cyclic", False))
+    dk = np.ascontiguousarray(rsr_ops.dk_signs, dtype=dt)
+    s_inv = np.ascontiguousarray(rsr_ops.s_inv, dtype=dt)
+    oct_signs = np.zeros((8, n_sh), dtype=dt)
+    if not is_cyclic:
+        for k in range(4):
+            oct_signs[k] = dk[k]
+            oct_signs[k ^ 7] = dk[k] * s_inv
+    return _ExpRSRHost(
+        is_cyclic=is_cyclic,
+        dy_t_col=Rows(
+            np.ascontiguousarray(rsr_ops.dy_t_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.dy_t_offs, dtype=np.int32),
+        ),
+        dy_t_val=Rows(
+            np.ascontiguousarray(rsr_ops.dy_t_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.dy_t_offs, dtype=np.int32),
+        ),
+        dy_col=Rows(
+            np.ascontiguousarray(rsr_ops.dy_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.dy_offs, dtype=np.int32),
+        ),
+        dy_val=Rows(
+            np.ascontiguousarray(rsr_ops.dy_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.dy_offs, dtype=np.int32),
+        ),
+        z_m2m_col=Rows(
+            np.ascontiguousarray(rsr_ops.z_m2m_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.z_m2m_offs, dtype=np.int32),
+        ),
+        z_m2m_val=Rows(
+            np.ascontiguousarray(rsr_ops.z_m2m_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.z_m2m_offs, dtype=np.int32),
+        ),
+        z_m2m_row_eo=np.ascontiguousarray(rsr_ops.z_m2m_row_eo, dtype=np.int32),
+        z_l2l_ev_col=Rows(
+            np.ascontiguousarray(rsr_ops.z_l2l_ev_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.z_l2l_ev_offs, dtype=np.int32),
+        ),
+        z_l2l_ev_val=Rows(
+            np.ascontiguousarray(rsr_ops.z_l2l_ev_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.z_l2l_ev_offs, dtype=np.int32),
+        ),
+        z_l2l_od_col=Rows(
+            np.ascontiguousarray(rsr_ops.z_l2l_od_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.z_l2l_od_offs, dtype=np.int32),
+        ),
+        z_l2l_od_val=Rows(
+            np.ascontiguousarray(rsr_ops.z_l2l_od_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.z_l2l_od_offs, dtype=np.int32),
+        ),
+        rz_cos=np.ascontiguousarray(rsr_ops.rz_cos, dtype=dt),
+        rz_sin=np.ascontiguousarray(rsr_ops.rz_sin, dtype=dt),
+        rz_partner=np.ascontiguousarray(rsr_ops.rz_partner, dtype=np.int32),
+        s_inv=s_inv,
+        dk_signs=dk,
+        oct_signs=np.ascontiguousarray(oct_signs, dtype=dt),
+        oct_pos_lut=np.array([0, 1, 2, 3], dtype=np.int32),
+        oct_neg_lut=np.array([7, 6, 5, 4], dtype=np.int32),
+        oct_to_k=np.array([0, 1, 2, 3, 3, 2, 1, 0], dtype=np.int32),
+        oct_odd_sgn=np.array([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=dt),
+        c_col=Rows(
+            np.ascontiguousarray(rsr_ops.c_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.c_offs, dtype=np.int32),
+        ),
+        c_val=Rows(
+            np.ascontiguousarray(rsr_ops.c_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.c_offs, dtype=np.int32),
+        ),
+        ct_col=Rows(
+            np.ascontiguousarray(rsr_ops.ct_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.ct_offs, dtype=np.int32),
+        ),
+        ct_val=Rows(
+            np.ascontiguousarray(rsr_ops.ct_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.ct_offs, dtype=np.int32),
+        ),
+        tz_col=Rows(
+            np.ascontiguousarray(rsr_ops.tz_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.tz_offs, dtype=np.int32),
+        ),
+        tz_val=Rows(
+            np.ascontiguousarray(rsr_ops.tz_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.tz_offs, dtype=np.int32),
+        ),
+        tz_ev_col=Rows(
+            np.ascontiguousarray(rsr_ops.tz_l2l_ev_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.tz_l2l_ev_offs, dtype=np.int32),
+        ),
+        tz_ev_val=Rows(
+            np.ascontiguousarray(rsr_ops.tz_l2l_ev_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.tz_l2l_ev_offs, dtype=np.int32),
+        ),
+        tz_od_col=Rows(
+            np.ascontiguousarray(rsr_ops.tz_l2l_od_cols, dtype=np.int32),
+            offsets=np.ascontiguousarray(rsr_ops.tz_l2l_od_offs, dtype=np.int32),
+        ),
+        tz_od_val=Rows(
+            np.ascontiguousarray(rsr_ops.tz_l2l_od_vals, dtype=dt),
+            offsets=np.ascontiguousarray(rsr_ops.tz_l2l_od_offs, dtype=np.int32),
+        ),
+        sz_par=np.ascontiguousarray(rsr_ops.sz_par, dtype=np.int32),
+        sz_sign=np.ascontiguousarray(rsr_ops.sz_sign, dtype=dt),
+        half_pow=np.ascontiguousarray(rsr_ops.half_pow, dtype=dt),
+    )
+
+
+def _build_cyclic_group_slots(
+    active_child_parent: np.ndarray,
+    active_child_oct: np.ndarray,
+    active_child_dst: np.ndarray,
+    n_parents: int,
+    tile_p: int,
+) -> tuple[Rows, Rows, Rows, Rows, Rows, Rows]:
+    """Build per-group CSR ``(dst, oct, tp)`` for main ``tile_p`` groups and
+    ``tile_p=1`` remainder parents (row index = group ``g``).
+    """
+    n_g = n_parents // tile_p
+    n_main = n_g * tile_p
+    n_rem = n_parents - n_main
+
+    def _pack_slots(
+        mask: np.ndarray, p_base: int, n_groups: int, tp_width: int
+    ) -> tuple[Rows, Rows, Rows]:
+        if n_groups == 0 or not np.any(mask):
+            empty_v = np.zeros(0, dtype=np.int32)
+            empty_o = np.zeros(n_groups + 1, dtype=np.int32)
+            return (
+                Rows(empty_v, offsets=empty_o),
+                Rows(empty_v, offsets=empty_o),
+                Rows(empty_v, offsets=empty_o),
+            )
+        p_loc = active_child_parent[mask] - p_base
+        oc = active_child_oct[mask]
+        dst = active_child_dst[mask]
+        grp = p_loc // tp_width
+        tp = p_loc - grp * tp_width
+        ord_idx = np.argsort(grp, kind="stable")
+        grp_s = grp[ord_idx]
+        cnts = np.bincount(grp_s, minlength=n_groups)
+        offs = np.zeros(n_groups + 1, dtype=np.int32)
+        np.cumsum(cnts, out=offs[1:])
+        return (
+            Rows(np.ascontiguousarray(dst[ord_idx], dtype=np.int32), offsets=offs),
+            Rows(np.ascontiguousarray(oc[ord_idx], dtype=np.int32), offsets=offs),
+            Rows(np.ascontiguousarray(tp[ord_idx], dtype=np.int32), offsets=offs),
+        )
+
+    m_dst, m_oct, m_tp = _pack_slots(active_child_parent < n_main, 0, n_g, tile_p)
+    r_dst, r_oct, r_tp = _pack_slots(active_child_parent >= n_main, n_main, n_rem, 1)
+    return m_dst, m_oct, m_tp, r_dst, r_oct, r_tp
+
+
 def _mirror_exp_hierarchy_plan(queue: Any, hplan: Any) -> _ExpHierarchyHost:
     cached = getattr(hplan, "_native_c_host", None)
     if cached is not None:
         return cached
+    child_valid = _h_arr(queue, hplan.child_valid_dev)
+    child_ids = _h_arr(queue, hplan.child_ids_dev)
+    n_parents = int(hplan.n_parents)
+    use_rsr = bool(getattr(hplan, "use_rsr_m2m", False))
+    rsr_raw = getattr(hplan, "rsr_ops", None)
+    rsr_host = (
+        _mirror_exp_rsr_ops(rsr_raw, np.dtype(child_valid.dtype))
+        if (use_rsr and rsr_raw is not None)
+        else None
+    )
+    active_child_parent = _h_arr(queue, hplan.active_child_parent_dev)
+    active_child_oct = _h_arr(queue, hplan.active_child_oct_dev)
+    active_child_dst = _h_arr(queue, hplan.active_child_dst_dev)
+    par_child_dst: Rows | None = None
+    par_child_oct: Rows | None = None
+    if use_rsr and n_parents > 0:
+        order_p = np.argsort(active_child_parent, kind="stable")
+        p_sorted = active_child_parent[order_p]
+        cnts = np.bincount(p_sorted, minlength=n_parents)
+        offs = np.zeros(n_parents + 1, dtype=np.int32)
+        np.cumsum(cnts, out=offs[1:])
+        par_child_dst = Rows(
+            np.ascontiguousarray(active_child_dst[order_p], dtype=np.int32),
+            offsets=offs,
+        )
+        par_child_oct = Rows(
+            np.ascontiguousarray(active_child_oct[order_p], dtype=np.int32),
+            offsets=offs,
+        )
     host = _ExpHierarchyHost(
-        n_parents=int(hplan.n_parents),
+        n_parents=n_parents,
         n_active_children=int(hplan.n_active_children),
-        child_ids=_h_arr(queue, hplan.child_ids_dev),
-        child_valid=_h_arr(queue, hplan.child_valid_dev),
+        child_ids=child_ids,
+        child_valid=child_valid,
         parent_local_ids=_h_arr(queue, hplan.parent_local_ids_dev),
-        active_child_parent=_h_arr(queue, hplan.active_child_parent_dev),
-        active_child_oct=_h_arr(queue, hplan.active_child_oct_dev),
-        active_child_dst=_h_arr(queue, hplan.active_child_dst_dev),
+        active_child_parent=active_child_parent,
+        active_child_oct=active_child_oct,
+        active_child_dst=active_child_dst,
         t_m2m=_h_arr(queue, hplan.t_m2m_dev),
         t_l2l_val=_h_arr(queue, hplan.t_l2l_val_dev),
         t_l2l_row=_h_arr(queue, hplan.t_l2l_row_dev),
+        use_rsr_m2m=use_rsr,
+        rsr_ops=rsr_host,
+        par_child_dst=par_child_dst,
+        par_child_oct=par_child_oct,
+        cyclic_slot_cache=(
+            {} if (use_rsr and rsr_host is not None and rsr_host.is_cyclic) else None
+        ),
     )
     with contextlib.suppress(Exception):
         object.__setattr__(hplan, "_native_c_host", host)
@@ -1615,6 +2982,506 @@ def run_exp_l2l_native_c(
         child_parent_idx=hplan.active_child_parent,
         child_oct=hplan.active_child_oct,
         child_dst=hplan.active_child_dst,
+        loc_child=loc_child,
+    )
+
+
+def run_exp_rsr_m2m_native_c(
+    queue: Any,
+    hplan_dev: Any,
+    mp_child: np.ndarray,
+    mp_parent: np.ndarray,
+    scratch_pool: HostScratchPool,
+) -> None:
+    """Run fused :math:`O(p^3)` RSR M2M on host NumPy buffers (lockstep
+    ``tile_p=8`` cyclic ``8 -> 4 -> 2 -> 1`` axial collapse for 3D Laplace;
+    fused per-parent 4-diagonal RSR for 3D Yukawa; zero DRAM scratch round-trips).
+    """
+    _ = scratch_pool
+    hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
+    if hplan.n_parents == 0:
+        return
+    assert hplan.rsr_ops is not None
+    rsr = hplan.rsr_ops
+    dt = np.dtype(mp_parent.dtype)
+    n_sh = int(mp_parent.shape[1])
+
+    if rsr.is_cyclic:
+        cap_tp = _select_cyclic_sh_cap(n_sh)
+        if cap_tp is None:
+            from volumential.fmm.exp_m2l import apply_exp_rsr_m2m_numpy
+
+            apply_exp_rsr_m2m_numpy(
+                hplan_dev.rsr_ops,
+                mp_child,
+                hplan.child_ids,
+                hplan.child_valid,
+                hplan.parent_local_ids,
+                mp_parent,
+            )
+            return
+        max_sh, tile_p = cap_tp
+        n_par = hplan.n_parents
+        n_g = n_par // tile_p
+        n_main = n_g * tile_p
+        n_rem = n_par - n_main
+        if n_g > 0:
+            _exp_rsr_cyclic_m2m_knl(dt.str, tile_p, max_sh)(
+                mpole_child=mp_child,
+                child_ids=hplan.child_ids[:n_main].reshape(n_g, tile_p, 8),
+                child_valid=hplan.child_valid[:n_main].reshape(n_g, tile_p, 8),
+                tz_col=rsr.tz_col,
+                tz_val=rsr.tz_val,
+                c_col=rsr.c_col,
+                c_val=rsr.c_val,
+                sz_par=rsr.sz_par,
+                sz_sign=rsr.sz_sign,
+                half_pow=rsr.half_pow,
+                dst_parent=hplan.parent_local_ids[:n_main].reshape(n_g, tile_p),
+                mpole_parent=mp_parent,
+            )
+        if n_rem > 0:
+            _exp_rsr_cyclic_m2m_knl(dt.str, 1, max_sh)(
+                mpole_child=mp_child,
+                child_ids=hplan.child_ids[n_main:].reshape(n_rem, 1, 8),
+                child_valid=hplan.child_valid[n_main:].reshape(n_rem, 1, 8),
+                tz_col=rsr.tz_col,
+                tz_val=rsr.tz_val,
+                c_col=rsr.c_col,
+                c_val=rsr.c_val,
+                sz_par=rsr.sz_par,
+                sz_sign=rsr.sz_sign,
+                half_pow=rsr.half_pow,
+                dst_parent=hplan.parent_local_ids[n_main:].reshape(n_rem, 1),
+                mpole_parent=mp_parent,
+            )
+        return
+
+    sh_cap = _select_rsr_sh_cap(n_sh)
+    if sh_cap is None:
+        from volumential.fmm.exp_m2l import apply_exp_rsr_m2m_numpy
+
+        apply_exp_rsr_m2m_numpy(
+            hplan_dev.rsr_ops,
+            mp_child,
+            hplan.child_ids,
+            hplan.child_valid,
+            hplan.parent_local_ids,
+            mp_parent,
+        )
+        return
+
+    _exp_rsr_m2m_fused_knl(dt.str, sh_cap)(
+        mpole_child=mp_child,
+        child_ids=hplan.child_ids,
+        child_valid=hplan.child_valid,
+        oct_pos_lut=rsr.oct_pos_lut,
+        oct_neg_lut=rsr.oct_neg_lut,
+        dk_signs=rsr.dk_signs,
+        s_inv=rsr.s_inv,
+        rz_cos=rsr.rz_cos,
+        rz_sin=rsr.rz_sin,
+        rz_partner=rsr.rz_partner,
+        dy_t_col=rsr.dy_t_col,
+        dy_t_val=rsr.dy_t_val,
+        z_m2m_col=rsr.z_m2m_col,
+        z_m2m_val=rsr.z_m2m_val,
+        row_eo=rsr.z_m2m_row_eo,
+        dy_col=rsr.dy_col,
+        dy_val=rsr.dy_val,
+        dst_parent=hplan.parent_local_ids,
+        mpole_parent=mp_parent,
+    )
+
+
+def run_exp_rsr_l2l_native_c(
+    queue: Any,
+    hplan_dev: Any,
+    loc_parent: np.ndarray,
+    loc_child: np.ndarray,
+    scratch_pool: HostScratchPool,
+) -> None:
+    """Run fused :math:`O(p^3)` exact-transpose RSR L2L on host NumPy buffers
+    (lockstep ``tile_p=8`` cyclic ``1 -> 2 -> 4 -> 8`` for 3D Laplace; fused
+    per-parent 4-diagonal RSR for 3D Yukawa; zero DRAM scratch round-trips).
+    """
+    _ = scratch_pool
+    hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
+    if hplan.n_parents == 0 or hplan.n_active_children == 0:
+        return
+    assert hplan.rsr_ops is not None
+    rsr = hplan.rsr_ops
+    dt = np.dtype(loc_child.dtype)
+    n_sh = int(loc_child.shape[1])
+
+    if rsr.is_cyclic:
+        cap_tp = _select_cyclic_sh_cap(n_sh)
+        if cap_tp is None:
+            from volumential.fmm.exp_m2l import apply_exp_rsr_l2l_numpy
+
+            apply_exp_rsr_l2l_numpy(
+                hplan_dev.rsr_ops,
+                loc_parent,
+                hplan.parent_local_ids,
+                hplan.active_child_parent,
+                hplan.active_child_oct,
+                hplan.active_child_dst,
+                loc_child,
+            )
+            return
+        max_sh, tile_p = cap_tp
+        n_par = hplan.n_parents
+        n_g = n_par // tile_p
+        n_main = n_g * tile_p
+        n_rem = n_par - n_main
+        assert hplan.cyclic_slot_cache is not None
+        slots = hplan.cyclic_slot_cache.get(tile_p)
+        if slots is None:
+            slots = _build_cyclic_group_slots(
+                hplan.active_child_parent,
+                hplan.active_child_oct,
+                hplan.active_child_dst,
+                n_par,
+                tile_p,
+            )
+            hplan.cyclic_slot_cache[tile_p] = slots
+        main_dst, main_oct, main_tp, rem_dst, rem_oct, rem_tp = slots
+        if n_g > 0:
+            _exp_rsr_cyclic_l2l_knl(dt.str, tile_p, max_sh)(
+                loc_parent=loc_parent,
+                src_parent=hplan.parent_local_ids[:n_main].reshape(n_g, tile_p),
+                ct_col=rsr.ct_col,
+                ct_val=rsr.ct_val,
+                tz_ev_col=rsr.tz_ev_col,
+                tz_ev_val=rsr.tz_ev_val,
+                tz_od_col=rsr.tz_od_col,
+                tz_od_val=rsr.tz_od_val,
+                sz_sign=rsr.sz_sign,
+                half_pow=rsr.half_pow,
+                grp_child_dst=main_dst,
+                grp_child_oct=main_oct,
+                grp_child_tp=main_tp,
+                loc_child=loc_child,
+            )
+        if n_rem > 0:
+            _exp_rsr_cyclic_l2l_knl(dt.str, 1, max_sh)(
+                loc_parent=loc_parent,
+                src_parent=hplan.parent_local_ids[n_main:].reshape(n_rem, 1),
+                ct_col=rsr.ct_col,
+                ct_val=rsr.ct_val,
+                tz_ev_col=rsr.tz_ev_col,
+                tz_ev_val=rsr.tz_ev_val,
+                tz_od_col=rsr.tz_od_col,
+                tz_od_val=rsr.tz_od_val,
+                sz_sign=rsr.sz_sign,
+                half_pow=rsr.half_pow,
+                grp_child_dst=rem_dst,
+                grp_child_oct=rem_oct,
+                grp_child_tp=rem_tp,
+                loc_child=loc_child,
+            )
+        return
+
+    assert hplan.par_child_dst is not None and hplan.par_child_oct is not None
+    sh_cap = _select_rsr_sh_cap(n_sh)
+    if sh_cap is None:
+        from volumential.fmm.exp_m2l import apply_exp_rsr_l2l_numpy
+
+        apply_exp_rsr_l2l_numpy(
+            hplan_dev.rsr_ops,
+            loc_parent,
+            hplan.parent_local_ids,
+            hplan.active_child_parent,
+            hplan.active_child_oct,
+            hplan.active_child_dst,
+            loc_child,
+        )
+        return
+
+    _exp_rsr_l2l_fused_knl(dt.str, sh_cap)(
+        loc_parent=loc_parent,
+        src_parent=hplan.parent_local_ids,
+        dk_signs=rsr.dk_signs,
+        rz_cos=rsr.rz_cos,
+        rz_sin=rsr.rz_sin,
+        rz_partner=rsr.rz_partner,
+        dy_t_col=rsr.dy_t_col,
+        dy_t_val=rsr.dy_t_val,
+        z_ev_col=rsr.z_l2l_ev_col,
+        z_ev_val=rsr.z_l2l_ev_val,
+        z_od_col=rsr.z_l2l_od_col,
+        z_od_val=rsr.z_l2l_od_val,
+        dy_col=rsr.dy_col,
+        dy_val=rsr.dy_val,
+        oct_signs=rsr.oct_signs,
+        oct_to_k=rsr.oct_to_k,
+        oct_odd_sgn=rsr.oct_odd_sgn,
+        par_child_dst=hplan.par_child_dst,
+        par_child_oct=hplan.par_child_oct,
+        loc_child=loc_child,
+    )
+
+
+_GPU_CYCLIC_CL_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def _get_gpu_cyclic_device_state(
+    queue: Any, hplan_dev: Any, dt: np.dtype[Any]
+) -> dict[str, Any]:
+    """Upload and cache 2D affine GPU cyclic RSR tables on *queue*."""
+    cached = getattr(hplan_dev, "_rsr_gpu_cl_state", None)
+    if cached is not None and cached["ctx"] is queue.context and cached["dt"] == dt:
+        return cached
+    import pyopencl.array as cla
+
+    ops = hplan_dev.rsr_ops
+    state = {
+        "ctx": queue.context,
+        "dt": dt,
+        "sh_of_nch": cla.to_device(
+            queue, np.ascontiguousarray(ops.sh_of_nch, dtype=np.int32)
+        ),
+        "mask_nch": cla.to_device(
+            queue, np.ascontiguousarray(ops.mask_nch, dtype=dt)
+        ),
+        "deg_of_sh": cla.to_device(
+            queue, np.ascontiguousarray(ops.deg_of_sh, dtype=np.int32)
+        ),
+        "ch_of_sh": cla.to_device(
+            queue, np.ascontiguousarray(ops.ch_of_sh, dtype=np.int32)
+        ),
+        "sz_sign_nch": cla.to_device(
+            queue, np.ascontiguousarray(ops.sz_sign_nch, dtype=dt)
+        ),
+        "half_pow_n": cla.to_device(
+            queue, np.ascontiguousarray(ops.half_pow_n, dtype=dt)
+        ),
+        "tz_ev": cla.to_device(
+            queue, np.ascontiguousarray(ops.tz_ev_gpu_2d, dtype=dt)
+        ),
+        "tz_od": cla.to_device(
+            queue, np.ascontiguousarray(ops.tz_od_gpu_2d, dtype=dt)
+        ),
+        "tz_l2l_ev": cla.to_device(
+            queue, np.ascontiguousarray(ops.tz_l2l_ev_gpu_2d, dtype=dt)
+        ),
+        "tz_l2l_od": cla.to_device(
+            queue, np.ascontiguousarray(ops.tz_l2l_od_gpu_2d, dtype=dt)
+        ),
+        "c_mat": cla.to_device(queue, np.ascontiguousarray(ops.c_gpu_2d, dtype=dt)),
+        "ct_mat": cla.to_device(
+            queue, np.ascontiguousarray(ops.ct_gpu_2d, dtype=dt)
+        ),
+    }
+    with contextlib.suppress(Exception):
+        object.__setattr__(hplan_dev, "_rsr_gpu_cl_state", state)
+    return state
+
+
+def run_exp_rsr_cyclic_m2m_opencl(
+    queue: Any,
+    hplan_dev: Any,
+    mp_child: Any,
+    mp_parent: Any,
+    *,
+    wait_for: Any = None,
+) -> Any | None:
+    """Launch workgroup shared-memory (``__local``) fused cyclic M2M on OpenCL.
+
+    Returns the completion ``cl.Event``, or ``None`` if *order* exceeds the
+    ``< 48 KiB`` shared-memory bucket capacity.
+    """
+    import pyopencl.array as cla
+
+    from volumential._runtime.device import collect_events
+
+    n_par = int(hplan_dev.n_parents)
+    if n_par == 0:
+        return None
+    ops = hplan_dev.rsr_ops
+    dt = np.dtype(mp_parent.dtype)
+    caps = _select_gpu_cyclic_deg_cap(int(ops.order), dt)
+    if caps is None:
+        return None
+    deg_cap, ch_cap = caps
+    n_deg = int(ops.order) + 1
+    n_ch = 2 * int(ops.order) + 1
+    n_sh = int(mp_parent.shape[1])
+    wg_ch = 32 if n_ch >= 32 else 16
+    wg_deg = 16 if n_deg >= 16 else 8
+    wg_unp = 64 if n_sh >= 64 else 32
+    state = _get_gpu_cyclic_device_state(queue, hplan_dev, dt)
+
+    key_m = ("m2m", id(queue.context), deg_cap, ch_cap, wg_ch, wg_deg, dt.str)
+    comp_m = _GPU_CYCLIC_CL_CACHE.get(key_m)
+    if comp_m is None:
+        sched_m = exp_rsr_cyclic_m2m_gpu_schedule(deg_cap, ch_cap, wg_ch, wg_deg, dt)
+        comp_m = sched_m.compiled(queue.context).checking_once(
+            "child_ids", "sh_of_nch"
+        )
+        _GPU_CYCLIC_CL_CACHE[key_m] = comp_m
+
+    key_u = ("m2m_unpack", id(queue.context), wg_unp, dt.str)
+    comp_u = _GPU_CYCLIC_CL_CACHE.get(key_u)
+    if comp_u is None:
+        sched_u = exp_rsr_cyclic_m2m_unpack_gpu_schedule(wg_unp, dt)
+        comp_u = sched_u.compiled(queue.context).checking_once(
+            "deg_of_sh", "ch_of_sh", "dst_parent"
+        )
+        _GPU_CYCLIC_CL_CACHE[key_u] = comp_u
+
+    mp_2d = cla.empty(queue, (n_par, n_deg, n_ch), dtype=dt)
+    evts = collect_events(
+        wait_for,
+        mp_child,
+        hplan_dev.child_ids_dev,
+        hplan_dev.child_valid_dev,
+        state["sh_of_nch"],
+        state["mask_nch"],
+        state["sz_sign_nch"],
+        state["half_pow_n"],
+        state["tz_ev"],
+        state["tz_od"],
+        state["c_mat"],
+    )
+    e1 = comp_m.launch(
+        queue,
+        wait_for=evts or None,
+        auto_events=True,
+        mpole_child=mp_child,
+        child_ids=hplan_dev.child_ids_dev,
+        child_valid=hplan_dev.child_valid_dev,
+        sh_of_nch=state["sh_of_nch"],
+        mask_nch=state["mask_nch"],
+        sz_sign_nch=state["sz_sign_nch"],
+        half_pow_n=state["half_pow_n"],
+        tz_ev=state["tz_ev"],
+        tz_od=state["tz_od"],
+        c_mat=state["c_mat"],
+        mpole_parent_2d=mp_2d,
+    )
+    evts2 = collect_events(
+        [e1],
+        mp_parent,
+        hplan_dev.parent_local_ids_dev,
+        state["deg_of_sh"],
+        state["ch_of_sh"],
+    )
+    return comp_u.launch(
+        queue,
+        wait_for=evts2 or None,
+        auto_events=True,
+        mpole_parent_2d=mp_2d,
+        deg_of_sh=state["deg_of_sh"],
+        ch_of_sh=state["ch_of_sh"],
+        dst_parent=hplan_dev.parent_local_ids_dev,
+        mpole_parent=mp_parent,
+    )
+
+
+def run_exp_rsr_cyclic_l2l_opencl(
+    queue: Any,
+    hplan_dev: Any,
+    loc_parent: Any,
+    loc_child: Any,
+    *,
+    wait_for: Any = None,
+) -> Any | None:
+    """Launch workgroup shared-memory (``__local``) fused cyclic L2L on OpenCL.
+
+    Returns the completion ``cl.Event``, or ``None`` if *order* exceeds the
+    ``< 48 KiB`` shared-memory bucket capacity.
+    """
+    import pyopencl.array as cla
+
+    from volumential._runtime.device import collect_events
+
+    n_par = int(hplan_dev.n_parents)
+    if n_par == 0 or int(hplan_dev.n_active_children) == 0:
+        return None
+    ops = hplan_dev.rsr_ops
+    dt = np.dtype(loc_child.dtype)
+    caps = _select_gpu_cyclic_deg_cap(int(ops.order), dt)
+    if caps is None:
+        return None
+    deg_cap, ch_cap = caps
+    n_deg = int(ops.order) + 1
+    n_ch = 2 * int(ops.order) + 1
+    n_sh = int(loc_child.shape[1])
+    wg_ch = 32 if n_ch >= 32 else 16
+    wg_deg = 16 if n_deg >= 16 else 8
+    wg_sc = 64 if n_sh >= 64 else 32
+    state = _get_gpu_cyclic_device_state(queue, hplan_dev, dt)
+
+    key_l = ("l2l", id(queue.context), deg_cap, ch_cap, wg_ch, wg_deg, dt.str)
+    comp_l = _GPU_CYCLIC_CL_CACHE.get(key_l)
+    if comp_l is None:
+        sched_l = exp_rsr_cyclic_l2l_gpu_schedule(deg_cap, ch_cap, wg_ch, wg_deg, dt)
+        comp_l = sched_l.compiled(queue.context).checking_once(
+            "src_parent", "sh_of_nch"
+        )
+        _GPU_CYCLIC_CL_CACHE[key_l] = comp_l
+
+    key_s = ("l2l_scatter", id(queue.context), wg_sc, dt.str)
+    comp_s = _GPU_CYCLIC_CL_CACHE.get(key_s)
+    if comp_s is None:
+        sched_s = exp_rsr_cyclic_l2l_scatter_gpu_schedule(wg_sc, dt)
+        comp_s = sched_s.compiled(queue.context).checking_once(
+            "deg_of_sh",
+            "ch_of_sh",
+            "child_parent_idx",
+            "child_oct",
+            "child_dst",
+        )
+        _GPU_CYCLIC_CL_CACHE[key_s] = comp_s
+
+    lc_oct_2d = cla.empty(queue, (n_par, 8, n_deg, n_ch), dtype=dt)
+    evts = collect_events(
+        wait_for,
+        loc_parent,
+        hplan_dev.parent_local_ids_dev,
+        state["sh_of_nch"],
+        state["mask_nch"],
+        state["sz_sign_nch"],
+        state["half_pow_n"],
+        state["ct_mat"],
+        state["tz_l2l_ev"],
+        state["tz_l2l_od"],
+    )
+    e1 = comp_l.launch(
+        queue,
+        wait_for=evts or None,
+        auto_events=True,
+        loc_parent=loc_parent,
+        src_parent=hplan_dev.parent_local_ids_dev,
+        sh_of_nch=state["sh_of_nch"],
+        mask_nch=state["mask_nch"],
+        sz_sign_nch=state["sz_sign_nch"],
+        half_pow_n=state["half_pow_n"],
+        ct_mat=state["ct_mat"],
+        tz_l2l_ev=state["tz_l2l_ev"],
+        tz_l2l_od=state["tz_l2l_od"],
+        loc_child_oct_2d=lc_oct_2d,
+    )
+    evts2 = collect_events(
+        [e1],
+        loc_child,
+        hplan_dev.active_child_parent_dev,
+        hplan_dev.active_child_oct_dev,
+        hplan_dev.active_child_dst_dev,
+        state["deg_of_sh"],
+        state["ch_of_sh"],
+    )
+    return comp_s.launch(
+        queue,
+        wait_for=evts2 or None,
+        auto_events=True,
+        loc_child_oct_2d=lc_oct_2d,
+        deg_of_sh=state["deg_of_sh"],
+        ch_of_sh=state["ch_of_sh"],
+        child_parent_idx=hplan_dev.active_child_parent_dev,
+        child_oct=hplan_dev.active_child_oct_dev,
+        child_dst=hplan_dev.active_child_dst_dev,
         loc_child=loc_child,
     )
 
@@ -2028,6 +3895,7 @@ def run_exp_level_m2l_native_c(
 
 __all__ = [
     "all_exp_native_c_schedules",
+    "all_exp_rsr_gpu_schedules",
     "clear_exp_native_c_cache",
     "exp_e2e_csr_cpu_kernel",
     "exp_e2e_fp16_csr_cpu_kernel",
@@ -2042,6 +3910,18 @@ __all__ = [
     "exp_m2e_azimuthal_tiled_cpu_kernel",
     "exp_m2e_radial_cpu_kernel",
     "exp_m2e_radial_tiled_cpu_kernel",
+    "exp_rsr_cyclic_l2l_cpu_kernel",
+    "exp_rsr_cyclic_l2l_gpu_kernel",
+    "exp_rsr_cyclic_l2l_gpu_schedule",
+    "exp_rsr_cyclic_l2l_scatter_gpu_kernel",
+    "exp_rsr_cyclic_l2l_scatter_gpu_schedule",
+    "exp_rsr_cyclic_m2m_cpu_kernel",
+    "exp_rsr_cyclic_m2m_gpu_kernel",
+    "exp_rsr_cyclic_m2m_gpu_schedule",
+    "exp_rsr_cyclic_m2m_unpack_gpu_kernel",
+    "exp_rsr_cyclic_m2m_unpack_gpu_schedule",
+    "exp_rsr_l2l_fused_cpu_kernel",
+    "exp_rsr_m2m_fused_cpu_kernel",
     "exp_wigner_rotate_cpu_kernel",
     "run_exp_l2l_native_c",
     "run_exp_l2p_native_c",
@@ -2049,4 +3929,8 @@ __all__ = [
     "run_exp_list34_csr_native_c",
     "run_exp_m2m_native_c",
     "run_exp_p2m_native_c",
+    "run_exp_rsr_cyclic_l2l_opencl",
+    "run_exp_rsr_cyclic_m2m_opencl",
+    "run_exp_rsr_l2l_native_c",
+    "run_exp_rsr_m2m_native_c",
 ]
