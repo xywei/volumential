@@ -646,11 +646,17 @@ def test_helmholtz_3d_monomial_exp_uniform_and_adaptive(
 
 
 @pytest.mark.parametrize("dim,k_val", [(2, 4.0), (3, 2.0)])
-def test_helmholtz_monomial_exp_pde_conforming_opencl_and_native_c(
+def test_helmholtz_monomial_exp_pde_conforming_fallback_opencl_and_native_c(
     dim: int, k_val: float
 ) -> None:
-    """Verify full-volume ``pde_conforming=True`` Helmholtz ``monomial_exp``
-    against ``m2l_mode='svd'`` in both OpenCL and ``backend='loopty-c'``.
+    """Verify full-volume ``pde_conforming=True`` fallback with Helmholtz
+    ``monomial_exp`` against ``m2l_mode='svd'`` in OpenCL and ``loopty-c``.
+
+    Complex Helmholtz is intentionally declined by
+    :meth:`TaylorM2LPDEConformingEngine.check_compatibility` (falling back to
+    direct near-field table coupling); this test asserts that fallback
+    explicitly while verifying end-to-end ``monomial_exp`` accuracy and
+    OpenCL/Native-C parity.
     """
     _, queue = _cl_ctx_queue()
     q_order = 4 if dim == 2 else 3
@@ -713,6 +719,7 @@ def test_helmholtz_monomial_exp_pde_conforming_opencl_and_native_c(
             backend="opencl",
         )
         assert s_ocl.m2l_mode == "monomial_exp"
+        assert not s_ocl._pde_conforming_active()
         pot_ref = _to_numpy(queue, s_ref.solve(fw_user, f_user))
         pot_ocl = _to_numpy(queue, s_ocl.solve(fw_user, f_user))
         err_ocl = _rel_l2(pot_ocl, pot_ref)
@@ -733,6 +740,7 @@ def test_helmholtz_monomial_exp_pde_conforming_opencl_and_native_c(
                 backend="loopty-c",
             )
             assert s_nc.m2l_mode == "monomial_exp"
+            assert not s_nc._pde_conforming_active()
             pot_nc = _to_numpy(queue, s_nc.solve(fw_user, f_user))
             err_nc = _rel_l2(pot_nc, pot_ref)
             err_par = _rel_l2(pot_nc, pot_ocl)
@@ -802,3 +810,105 @@ def test_helmholtz_3d_table_compression_vs_svd() -> None:
     )
     assert ops.helmholtz_prop_rule is not None
     assert ops.table_bytes_f64 > 0
+
+
+def test_wave12b_coderabbit_precision_and_tiny_kb_regressions() -> None:
+    """Regression tests for CodeRabbit review findings:
+
+    1. ``HelmholtzPropQuadratureRule.table_bytes_f64`` includes stored FP64
+       ``cos_phi_by_axis`` and ``sin_phi_by_axis`` arrays.
+    2. High-precision wavenumbers (e.g. ``kb=4.123456789``) are not truncated
+       by cache-key rounding at ``tol=1e-9``.
+    3. Tiny positive wavenumbers (e.g. ``k=1e-14``, ``kb=5e-15``) remain
+       positive through ``build_taylor_quadrature`` and
+       ``build_monomial_exp_operators`` without raising ``kb <= 0``.
+    """
+    # 1. Exact FP64 table_bytes_f64 accounting includes cos_phi and sin_phi
+    for dim in (2, 3):
+        prule = build_helmholtz_prop_quadrature(1e-6, 2.0, dim=dim)
+        expected_bytes = (
+            prule.xi.nbytes + prule.kz.nbytes + prule.rad_weights.nbytes
+        )
+        for ax in range(dim):
+            expected_bytes += (
+                prule.phi_mode_by_axis[ax].nbytes
+                + prule.cos_phi_by_axis[ax].nbytes
+                + prule.sin_phi_by_axis[ax].nbytes
+                + prule.kz_mode_by_axis[ax].nbytes
+                + prule.k_u_by_axis[ax].nbytes
+                + prule.k_v_by_axis[ax].nbytes
+            )
+        assert prule.table_bytes_f64 == expected_bytes
+
+    # 2. Full FP64 wavenumber precision preserved at tol=1e-9
+    kb_prec = 4.123456789
+    for dim in (2, 3):
+        erule = build_taylor_quadrature(
+            1e-9, kind="helmholtz", kappa_b=kb_prec, dim=dim
+        )
+        prule = build_helmholtz_prop_quadrature(1e-9, kb_prec, dim=dim)
+        assert prule.kb == kb_prec
+        parsed = parse_taylor_kernel(
+            sk.HelmholtzKernel(dim),
+            kernel_extra_kwargs={"k": kb_prec},
+            dim=dim,
+        )
+        cone_offs, _, _ = canonical_list2_cone_tables(dim)
+        pts_loc = cone_offs[0].astype(np.float64)
+        exact = eval_kernel_direct(parsed, pts_loc)
+        g_scale = 1.0 / (2.0 * math.pi) if dim == 2 else 1.0 / (4.0 * math.pi)
+        s_m = erule.s_mode_by_axis[0]
+        ku_e = erule.k_u_by_axis[0]
+        kv_e = erule.k_v_by_axis[0]
+        w_e = erule.weight_mode_by_axis[0]
+        kz_m = prule.kz_mode_by_axis[0]
+        ku_p = prule.k_u_by_axis[0]
+        kv_p = prule.k_v_by_axis[0]
+        rom_p = prule.ring_of_mode_by_axis[0]
+        mc_p = prule.ring_counts_by_axis[0]
+        w_p = prule.rad_weights[rom_p] / mc_p[rom_p].astype(np.float64)
+        if dim == 2:
+            u_c, d_c = pts_loc[:, 0], pts_loc[:, 1]
+            ph_e = ku_e[:, None] * u_c[None, :]
+            ph_p = kz_m[:, None] * d_c[None, :] + ku_p[:, None] * u_c[None, :]
+        else:
+            u_c, v_c, d_c = pts_loc[:, 0], pts_loc[:, 1], pts_loc[:, 2]
+            ph_e = ku_e[:, None] * u_c[None, :] + kv_e[:, None] * v_c[None, :]
+            ph_p = (
+                kz_m[:, None] * d_c[None, :]
+                + ku_p[:, None] * u_c[None, :]
+                + kv_p[:, None] * v_c[None, :]
+            )
+        val_ev = g_scale * np.sum(
+            w_e[:, None] * np.exp(-s_m[:, None] * d_c[None, :]) * np.cos(ph_e),
+            axis=0,
+        )
+        val_pr = (1j * g_scale) * np.sum(w_p[:, None] * np.exp(1j * ph_p), axis=0)
+        err = float(
+            np.max(np.abs((val_ev + val_pr) - exact))
+            / max(float(np.max(np.abs(exact))), 1e-30)
+        )
+        assert err < 1e-9, (
+            f"{dim}D high-precision kb={kb_prec} tol=1e-9 err={err:.3e}"
+        )
+
+    # 3. Tiny positive wavenumber k=1e-14 (kb=5e-15) stays valid in auto mode
+    _, queue = _cl_ctx_queue()
+    for dim in (2, 3):
+        plan, fw_user, f_user, _ = _build_helmholtz_problem(
+            queue, dim=dim, q_order=2, level=2, adaptive=False
+        )
+        solver = make_taylor_m2l_solver(
+            queue,
+            plan,
+            quad_order=2,
+            kernel=sk.HelmholtzKernel(dim),
+            kernel_extra_kwargs={"k": 1e-14},
+            tol=1e-5,
+            precision="fp64",
+            m2l_mode="auto",
+            backend="opencl",
+        )
+        assert solver.m2l_mode == "monomial_exp"
+        pot = _to_numpy(queue, solver.solve(fw_user, f_user, exclude_list1=True))
+        assert np.all(np.isfinite(pot))

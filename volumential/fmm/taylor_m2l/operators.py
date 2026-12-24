@@ -1660,9 +1660,12 @@ def build_taylor_quadrature(
     """Return the cached :class:`TaylorQuadratureRule` for ``(kind, tol,
     kappa_b, dim)``."""
     tol_key = float(f"{float(tol):.6g}")
-    kb_key = (
-        0.0 if abs(float(kappa_b)) < 1e-14 else float(f"{float(kappa_b):.10g}")
-    )
+    kb_f = float(kappa_b)
+    if kind == "helmholtz":
+        # Preserve full FP64 wavenumber precision and tiny positive kb > 0.
+        kb_key = kb_f
+    else:
+        kb_key = 0.0 if abs(kb_f) < 1e-14 else float(f"{kb_f:.10g}")
     return _build_taylor_quadrature_cached(kind, tol_key, kb_key, int(dim))
 
 
@@ -2041,12 +2044,18 @@ def build_monomial_exp_operators(
     """Return cached :class:`MonomialExpOperators` for ``(order, kind, tol,
     box_extent, kappa, dim)``.
     """
+    kappa_f = float(kappa)
+    kappa_key = (
+        kappa_f
+        if kind == "helmholtz"
+        else (0.0 if abs(kappa_f) < 1e-14 else float(f"{kappa_f:.10g}"))
+    )
     return _build_monomial_exp_ops_cached(
         int(order),
         kind,
         float(f"{float(tol):.6g}"),
         float(f"{float(box_extent):.12g}"),
-        0.0 if abs(float(kappa)) < 1e-14 else float(f"{float(kappa):.10g}"),
+        kappa_key,
         int(dim),
     )
 

@@ -197,6 +197,8 @@ class HelmholtzPropQuadratureRule:
         for ax in range(self.dim):
             total += (
                 self.phi_mode_by_axis[ax].nbytes
+                + self.cos_phi_by_axis[ax].nbytes
+                + self.sin_phi_by_axis[ax].nbytes
                 + self.kz_mode_by_axis[ax].nbytes
                 + self.k_u_by_axis[ax].nbytes
                 + self.k_v_by_axis[ax].nbytes
@@ -339,7 +341,7 @@ def build_helmholtz_prop_quadrature(
 ) -> HelmholtzPropQuadratureRule:
     """Return cached :class:`HelmholtzPropQuadratureRule` for ``(tol, kb, dim)``."""
     tol_key = float(f"{float(tol):.6g}")
-    kb_key = float(f"{float(kb):.10g}")
+    kb_key = float(kb)
     return _build_helmholtz_prop_quadrature_cached(tol_key, kb_key, int(dim))
 
 
