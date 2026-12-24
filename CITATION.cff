@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use Volumential in your work, please cite it with the data below."
+type: software
+title: "Volumential"
+abstract: "Volume potential computation powered by FMM."
+authors:
+  - name: "The Volumential maintainers"
+license: MIT
+repository-code: "https://github.com/xywei/volumential"
+url: "https://xywei.github.io/volumential/"
