@@ -1259,8 +1259,8 @@ def exp_e2l_radial_cpu_kernel(
         for j in d_pos.dom[b]:
             for sh in loc_out.dom[b]:
                 c = sh_to_ch[sh]
-                loc_out[b, sh] += (inv_box_ext * rad_adj[j, sh]) * (
-                    d_pos[b, j, c] + sh_z_par[sh] * d_neg[b, j, c]
+                loc_out[b, sh] += inv_box_ext * (
+                    rad_adj[j, sh] * (d_pos[b, j, c] + sh_z_par[sh] * d_neg[b, j, c])
                 )
 
 
@@ -3278,6 +3278,50 @@ def _get_gpu_cyclic_device_state(
     return state
 
 
+def _select_gpu_cyclic_wg_dims(
+    queue: Any,
+    n_deg: int,
+    n_ch: int,
+    n_sh: int,
+    deg_cap: int,
+    ch_cap: int,
+    dt: np.dtype[Any],
+) -> tuple[int, int, int] | None:
+    """Choose device-compatible ``(wg_ch, wg_deg, wg_epilogue)`` or ``None`` if
+    the device lacks local memory or work-group capacity for the cyclic kernel.
+    """
+    local_bytes = 8 * deg_cap * ch_cap * dt.itemsize
+    dev = getattr(queue, "device", None)
+    max_wg = int(getattr(dev, "max_work_group_size", 512))
+    max_local = int(getattr(dev, "local_mem_size", 48 * 1024))
+    max_wi = getattr(dev, "max_work_item_sizes", None)
+    max_wi0 = int(max_wi[0]) if max_wi and len(max_wi) >= 1 else max_wg
+    max_wi1 = int(max_wi[1]) if max_wi and len(max_wi) >= 2 else max_wg
+    if local_bytes > max_local:
+        return None
+    wg_ch = 32 if n_ch >= 32 else 16
+    wg_deg = 16 if n_deg >= 16 else 8
+    while wg_ch > max_wi0 and wg_ch > 1:
+        wg_ch //= 2
+    while wg_deg > max_wi1 and wg_deg > 1:
+        wg_deg //= 2
+    while wg_ch * wg_deg > max_wg:
+        if wg_deg >= wg_ch and wg_deg > 1:
+            wg_deg //= 2
+        elif wg_ch > 1:
+            wg_ch //= 2
+        else:
+            return None
+    if wg_ch * wg_deg > max_wg or wg_ch < 1 or wg_deg < 1:
+        return None
+    wg_ep = 64 if n_sh >= 64 else 32
+    while (wg_ep > max_wg or wg_ep > max_wi0) and wg_ep > 1:
+        wg_ep //= 2
+    if wg_ep < 1:
+        return None
+    return (wg_ch, wg_deg, wg_ep)
+
+
 def run_exp_rsr_cyclic_m2m_opencl(
     queue: Any,
     hplan_dev: Any,
@@ -3289,7 +3333,7 @@ def run_exp_rsr_cyclic_m2m_opencl(
     """Launch workgroup shared-memory (``__local``) fused cyclic M2M on OpenCL.
 
     Returns the completion ``cl.Event``, or ``None`` if *order* exceeds the
-    ``< 48 KiB`` shared-memory bucket capacity.
+    ``< 48 KiB`` shared-memory bucket or device work-group/local-memory limits.
     """
     import pyopencl.array as cla
 
@@ -3307,9 +3351,12 @@ def run_exp_rsr_cyclic_m2m_opencl(
     n_deg = int(ops.order) + 1
     n_ch = 2 * int(ops.order) + 1
     n_sh = int(mp_parent.shape[1])
-    wg_ch = 32 if n_ch >= 32 else 16
-    wg_deg = 16 if n_deg >= 16 else 8
-    wg_unp = 64 if n_sh >= 64 else 32
+    wg_dims = _select_gpu_cyclic_wg_dims(
+        queue, n_deg, n_ch, n_sh, deg_cap, ch_cap, dt
+    )
+    if wg_dims is None:
+        return None
+    wg_ch, wg_deg, wg_unp = wg_dims
     state = _get_gpu_cyclic_device_state(queue, hplan_dev, dt)
 
     key_m = ("m2m", id(queue.context), deg_cap, ch_cap, wg_ch, wg_deg, dt.str)
@@ -3408,9 +3455,12 @@ def run_exp_rsr_cyclic_l2l_opencl(
     n_deg = int(ops.order) + 1
     n_ch = 2 * int(ops.order) + 1
     n_sh = int(loc_child.shape[1])
-    wg_ch = 32 if n_ch >= 32 else 16
-    wg_deg = 16 if n_deg >= 16 else 8
-    wg_sc = 64 if n_sh >= 64 else 32
+    wg_dims = _select_gpu_cyclic_wg_dims(
+        queue, n_deg, n_ch, n_sh, deg_cap, ch_cap, dt
+    )
+    if wg_dims is None:
+        return None
+    wg_ch, wg_deg, wg_sc = wg_dims
     state = _get_gpu_cyclic_device_state(queue, hplan_dev, dt)
 
     key_l = ("l2l", id(queue.context), deg_cap, ch_cap, wg_ch, wg_deg, dt.str)

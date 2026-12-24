@@ -2779,8 +2779,9 @@ def _compute_exp_z_shift_block(
 
     # Vectorized contraction over nu for each (i_p, i_c):
     # G(n_p, n_c, nu; m) vanishes whenever nu < |n_p - n_c|, nu > n_p + n_c,
-    # or (n_p + n_c + nu) is odd; summing over the exact parity/triangle mask
-    # keeps every term strictly positive with zero cancellation.
+    # or (n_p + n_c + nu) is odd. Track per-entry alternating cancellation so
+    # large-a high-m entries can be refined via exact exp(a * (u - 1)) GL
+    # quadrature whenever that representation is better conditioned.
     n_vec = np.arange(m, p + 1, dtype=np.int32)
     np_col = n_vec[:, None]
     nc_row = n_vec[None, :]
@@ -2794,6 +2795,8 @@ def _compute_exp_z_shift_block(
 
     nu_int = np.arange(2 * p + 1, dtype=np.int32)
     z_m = np.empty((n_m, n_m), dtype=np.float64)
+    gaunt_cond = np.ones((n_m, n_m), dtype=np.float64)
+    abs_nu_base = np.abs(nu_base)
     for i_p in range(n_m):
         np_ = m + i_p
         gaunt_row = (pt * (pt[i_p] * w_gl)[None, :]) @ p_nu.T
@@ -2804,7 +2807,52 @@ def _compute_exp_z_shift_block(
             (nu_int[None, :] >= lo) & (nu_int[None, :] <= hi) & ((pow_g & 1) == 0)
         )
         g_mat = np.where(valid, g_pows[np.clip(pow_g, 0, 4 * p)], 0.0)
-        z_m[i_p, :] = scale_mat[i_p, :] * ((gaunt_row * g_mat) @ nu_base)
+        terms = gaunt_row * g_mat
+        signed = terms @ nu_base
+        abssum = np.abs(terms) @ abs_nu_base
+        z_m[i_p, :] = scale_mat[i_p, :] * signed
+        gaunt_cond[i_p, :] = abssum / np.maximum(np.abs(signed), 1e-300)
+
+    a_shift = 2.0 * gamma_c * _EXP_RSR_R_DIAG
+    if a_shift > 4.0 and bool(np.any(gaunt_cond > 1e2)):
+        # Refine ill-conditioned large-a entries via the equivalent identity
+        # sum_nu (2*nu+1) i_nu(a) G(np, nc, nu; m) = int P_p^m P_c^m e^{au} du.
+        q2 = max(2 * p + 4, math.ceil(2.0 * p + 2.0 * a_shift + 20.0))
+        u2, w2 = np.polynomial.legendre.leggauss(q2)
+        s2 = np.sqrt(np.maximum(1.0 - u2 * u2, 0.0))
+        pt2 = np.empty((n_m, q2), dtype=np.float64)
+        pt2[0] = math.exp(log_cmm) * np.power(s2, m)
+        if n_m > 1:
+            pt2[1] = math.sqrt(float(2 * m + 3)) * u2 * pt2[0]
+        for i in range(2, n_m):
+            n = m + i
+            a_n = math.sqrt(
+                float((2 * n - 1) * (2 * n + 1)) / float((n - m) * (n + m))
+            )
+            b_n = math.sqrt(
+                float((2 * n + 1) * (n - 1 - m) * (n - 1 + m))
+                / float((2 * n - 3) * (n - m) * (n + m))
+            )
+            pt2[i] = a_n * u2 * pt2[i - 1] - b_n * pt2[i - 2]
+        w_exp = np.exp(a_shift * (u2 - 1.0)) * w2
+        integ = (pt2 * w_exp[None, :]) @ pt2.T
+        integ_abs = (np.abs(pt2) * w_exp[None, :]) @ np.abs(pt2).T
+        quad_cond = integ_abs / np.maximum(np.abs(integ), 1e-300)
+        log_g = math.log(gamma_c)
+        z_quad = (
+            np.exp(
+                np.clip(
+                    log_scale + a_shift + (nc_row - np_col) * log_g,
+                    -700.0,
+                    700.0,
+                )
+            )
+            * integ
+        )
+        use_quad = (
+            (gaunt_cond > 1e2) & (quad_cond < gaunt_cond) & np.isfinite(z_quad)
+        )
+        z_m = np.where(use_quad, z_quad, z_m)
 
     z_m = np.ascontiguousarray(z_m, dtype=np.float64)
     z_m.setflags(write=False)

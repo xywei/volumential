@@ -984,7 +984,10 @@ def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
     actx = PyOpenCLArrayContext(queue)
 
     q_order = 4
-    nlevels = 3
+    # MeshGen3D(..., nlevels=4) creates levels 0..3 so uniform M2M
+    # (range(nlevels-2, 1, -1)) and L2L (range(2, nlevels-1)) execute;
+    # adaptive=True starts at nlevels=3 and refines 25% of cells to level 3.
+    nlevels = 3 if adaptive else 4
     mesh = MeshGen3D(q_order, nlevels, a=-1.0, b=1.0, queue=queue)
     if adaptive:
         ctrs = mesh.get_cell_centers()
@@ -1047,9 +1050,22 @@ def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
     )
     assert s_wh.m2m_mode == "dense_wh"
     assert s_rsr.m2m_mode == "rotate_shift_rotate"
+    assert s_rsr.nlevels >= 4, (
+        f"Expected >= 4 levels so M2M/L2L hierarchy runs, got {s_rsr.nlevels}"
+    )
 
+    tdata_rsr: dict[str, Any] = {}
     out_wh = s_wh.solve(fw_user, f_user, exclude_list1=True)
-    out_rsr = s_rsr.solve(fw_user, f_user, exclude_list1=True)
+    out_rsr = s_rsr.solve(fw_user, f_user, exclude_list1=True, timing_data=tdata_rsr)
+    assert "coarsen_multipoles" in tdata_rsr and "refine_locals" in tdata_rsr
+    active_rsr_levels = [
+        lvl
+        for lvl, hp in s_rsr._hier_plans.items()
+        if hp.use_rsr_m2m and hp.n_parents > 0 and hp.n_active_children > 0
+    ]
+    assert len(active_rsr_levels) >= 1, (
+        "Expected at least one active RSR hierarchy level to execute during solve"
+    )
     pot_wh = np.asarray(
         to_host(queue, out_wh) if isinstance(out_wh, cla.Array) else out_wh,
         dtype=np.float64,
@@ -1062,4 +1078,70 @@ def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
     assert rel < parity_bound, (
         f"RSR vs dense_wh adaptive={adaptive}, kernel={kernel_kind}, "
         f"p={order}, prec={precision}: rel_l2={rel:.3e} >= {parity_bound:.1e}"
+    )
+
+
+def test_exp_e2l_radial_zero_input_extreme_extent_no_nan() -> None:
+    """Applying ``inv_box_ext`` after radial contraction avoids FP32 Inf*0=NaN."""
+    n_boxes, n_lam, n_ch, n_sh = 2, 3, 2, 4
+    d_pos = np.zeros((n_boxes, n_lam, n_ch), dtype=np.float32)
+    d_neg = np.zeros((n_boxes, n_lam, n_ch), dtype=np.float32)
+    rad_adj = np.full((n_lam, n_sh), np.float32(2.0e4), dtype=np.float32)
+    sh_to_ch = np.array([0, 0, 1, 1], dtype=np.int32)
+    sh_z_par = np.array([1.0, -1.0, 1.0, -1.0], dtype=np.float32)
+    inv_box_ext = np.float32(8.0e34)  # inv_box_ext * 2e4 overflows FP32 (> 3.4e38)
+    loc_out = np.ones((n_boxes, n_sh), dtype=np.float32)
+    knl = enc._exp_e2l_rad_knl(np.dtype(np.float32).str, False)
+    knl(
+        d_pos=d_pos,
+        d_neg=d_neg,
+        rad_adj=rad_adj,
+        sh_to_ch=sh_to_ch,
+        sh_z_par=sh_z_par,
+        inv_box_ext=inv_box_ext,
+        loc_out=loc_out,
+    )
+    assert np.all(np.isfinite(loc_out))
+    np.testing.assert_array_equal(loc_out, np.zeros_like(loc_out))
+
+
+def test_exp_yukawa_z_shift_large_gamma_no_cancellation() -> None:
+    """High-order large-gamma Yukawa Z_m[0, 0] matches exact analytic i_m ratio."""
+    import math
+
+    gamma_c = 40.0
+    p = 26
+    z_m = em._compute_exp_z_shift_block(p, p, gamma_c)
+    a = np.array([2.0 * gamma_c * (math.sqrt(3.0) / 4.0)], dtype=np.float64)
+    ref = (2.0**-p) * float(em._scaled_spherical_in_ratio(p, a)[0])
+    rel = abs(float(z_m[0, 0]) - ref) / abs(ref)
+    assert rel < 1e-12, f"p=m=26, gamma_c=40 Z_m[0,0] rel_err={rel:.3e}"
+
+
+def test_gpu_cyclic_wg_dims_guard_respects_device_limits() -> None:
+    """GPU cyclic work-group selector adapts to 256-item or low-local-mem devices."""
+
+    class _FakeDev:
+        def __init__(
+            self, max_wg: int, max_local: int, max_wi: tuple[int, int, int]
+        ) -> None:
+            self.max_work_group_size = max_wg
+            self.local_mem_size = max_local
+            self.max_work_item_sizes = max_wi
+
+    class _FakeQueue:
+        def __init__(self, dev: _FakeDev) -> None:
+            self.device = dev
+
+    dt = np.dtype(np.float64)
+    q256 = _FakeQueue(_FakeDev(256, 48 * 1024, (256, 256, 64)))
+    dims = enc._select_gpu_cyclic_wg_dims(q256, 19, 37, 361, 19, 37, dt)
+    assert dims is not None
+    wg_ch, wg_deg, wg_ep = dims
+    assert wg_ch * wg_deg <= 256
+    assert wg_ep <= 256
+
+    q_small_mem = _FakeQueue(_FakeDev(1024, 16 * 1024, (1024, 1024, 64)))
+    assert (
+        enc._select_gpu_cyclic_wg_dims(q_small_mem, 19, 37, 361, 19, 37, dt) is None
     )
