@@ -15,10 +15,11 @@ Every ``@kernel`` in this module is:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
-from weakref import WeakKeyDictionary
+from weakref import ref as weak_ref
 
 import numpy as np
 from loopty import (
@@ -1281,11 +1282,12 @@ def _direct_2d_poly_re_term(
     dx = let(tx - sx)
     dy = let(ty - sy)
     r2 = let(dx * dx + dy * dy)
-    nz = let(r2 > eps_r2)
-    safe_s = let(where(nz, r2 * inv_rmax2, one))
+    s_raw = let(r2 * inv_rmax2)
+    valid = let((r2 > eps_r2) & (s_raw <= one))
+    safe_s = let(where(valid, s_raw, one))
     v_log = _horner_expr(safe_s, poly_log, deg_p1)
     v_reg = _horner_expr(safe_s, poly_reg, deg_p1)
-    return where(nz, sw * (neg_inv_4pi * log(safe_s) * v_log + v_reg), zero)
+    return where(valid, sw * (neg_inv_4pi * log(safe_s) * v_log + v_reg), zero)
 
 
 def _direct_2d_poly_im_term(
@@ -1306,9 +1308,10 @@ def _direct_2d_poly_im_term(
     dx = let(tx - sx)
     dy = let(ty - sy)
     r2 = let(dx * dx + dy * dy)
-    nz = let(r2 > eps_r2)
-    safe_s = let(where(nz, r2 * inv_rmax2, one))
-    return where(nz, sw * quarter * _horner_expr(safe_s, poly_log, deg_p1), zero)
+    s_raw = let(r2 * inv_rmax2)
+    valid = let((r2 > eps_r2) & (s_raw <= one))
+    safe_s = let(where(valid, s_raw, one))
+    return where(valid, sw * quarter * _horner_expr(safe_s, poly_log, deg_p1), zero)
 
 
 @kernel
@@ -1417,11 +1420,13 @@ def unified_direct_p2p_2d_poly_simd_c_kernel(
                     dx = cx[tc, lt] - sval[0]
                     dy = cy[tc, lt] - sval[1]
                     r2 = dx * dx + dy * dy
-                    nz = r2 > eps_r2
-                    safe_s = where(nz, r2 * inv_rmax2, one)
+                    s_raw = r2 * inv_rmax2
+                    safe_s = where(r2 > eps_r2, where(s_raw <= one, s_raw, one), one)
                     v_log = _horner_expr(safe_s, poly_log, deg_p1)
                     v_reg = _horner_expr(safe_s, poly_reg, deg_p1)
-                    w_eff = where(nz, sval[2], zero)
+                    w_eff = where(
+                        r2 > eps_r2, where(s_raw <= one, sval[2], zero), zero
+                    )
                     acc_re[lt] += w_eff * (neg_inv_4pi * log(safe_s) * v_log + v_reg)
                     if is_helmholtz == 1:
                         acc_im[lt] += w_eff * quarter * v_log
@@ -1469,15 +1474,25 @@ def unified_direct_p2p_2d_poly_mrhs_c_kernel(
                     dx = cx[tc, lt] - spos[0]
                     dy = cy[tc, lt] - spos[1]
                     r2 = dx * dx + dy * dy
-                    nz = r2 > eps_r2
-                    safe_s = where(nz, r2 * inv_rmax2, one)
+                    s_raw = r2 * inv_rmax2
+                    safe_s = where(r2 > eps_r2, where(s_raw <= one, s_raw, one), one)
                     v_log = _horner_expr(safe_s, poly_log, deg_p1)
                     v_reg = _horner_expr(safe_s, poly_reg, deg_p1)
                     k_re[lt] = where(
-                        nz, neg_inv_4pi * log(safe_s) * v_log + v_reg, zero
+                        r2 > eps_r2,
+                        where(
+                            s_raw <= one,
+                            neg_inv_4pi * log(safe_s) * v_log + v_reg,
+                            zero,
+                        ),
+                        zero,
                     )
                     if is_helmholtz == 1:
-                        k_im[lt] = where(nz, quarter * v_log, zero)
+                        k_im[lt] = where(
+                            r2 > eps_r2,
+                            where(s_raw <= one, quarter * v_log, zero),
+                            zero,
+                        )
                 for r_idx in pot_re.dom[tc]:
                     wval = scratch((1,), dtype=T_val)
                     wval[0] = cw[sc, r_idx, ls]
@@ -2059,8 +2074,9 @@ def compile_direct_p2p_mrhs_c(
 # ---------------------------------------------------------------------------
 
 
-_OPENCL_COMPILED_CACHE: WeakKeyDictionary[cl.Context, dict[Any, Any]] = (
-    WeakKeyDictionary()
+_OPENCL_COMPILED_CACHE_MAX = 64
+_OPENCL_COMPILED_CACHE: OrderedDict[tuple[int, str], tuple[Any, Any]] = (
+    OrderedDict()
 )
 
 
@@ -2069,7 +2085,7 @@ def _launch_compiled_opencl(
     queue: cl.CommandQueue,
     args: dict[str, Any],
 ) -> cl.Event:
-    """Compile (cached per OpenCL context) and launch *sched* on *queue*."""
+    """Compile (in a bounded LRU cache keyed by context + schedule) and launch."""
     dev_arrays: list[Any] = []
     for val in args.values():
         if isinstance(val, cla.Array):
@@ -2080,14 +2096,21 @@ def _launch_compiled_opencl(
             if isinstance(val.offsets, cla.Array):
                 dev_arrays.append(val.offsets)
     ctx = queue.context
-    ctx_cache = _OPENCL_COMPILED_CACHE.get(ctx)
-    if ctx_cache is None:
-        ctx_cache = {}
-        _OPENCL_COMPILED_CACHE[ctx] = ctx_cache
-    compiled = ctx_cache.get(sched)
+    cache_key = (id(ctx), repr(sched))
+    entry = _OPENCL_COMPILED_CACHE.get(cache_key)
+    compiled = None
+    if entry is not None:
+        ctx_ref, cached_compiled = entry
+        if ctx_ref() is ctx:
+            _OPENCL_COMPILED_CACHE.move_to_end(cache_key)
+            compiled = cached_compiled
+        else:
+            del _OPENCL_COMPILED_CACHE[cache_key]
     if compiled is None:
         compiled = sched.compiled(ctx)
-        ctx_cache[sched] = compiled
+        _OPENCL_COMPILED_CACHE[cache_key] = (weak_ref(ctx), compiled)
+        while len(_OPENCL_COMPILED_CACHE) > _OPENCL_COMPILED_CACHE_MAX:
+            _OPENCL_COMPILED_CACHE.popitem(last=False)
     evts = collect_events(None, *dev_arrays)
     return compiled.launch(queue, wait_for=evts or None, auto_events=True, **args)
 

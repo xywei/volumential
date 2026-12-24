@@ -55,6 +55,7 @@ from volumential.fmm.unified_boxcode.kernels import (
     unified_interpolate_schedule,
 )
 from volumential.fmm.unified_boxcode.proxy_list1 import (
+    MAX_PROXY_NODAL_POINTS,
     VALID_LIST1_MODES,
     BoxPartition,
     List1Mode,
@@ -90,7 +91,8 @@ class UnifiedBoxCodeConfig:
     dim:
         Spatial dimension (``1``, ``2``, or ``3``).
     tol:
-        Target relative :math:`L^2` accuracy tolerance in ``(0, 1)``.
+        Target relative :math:`L^2` accuracy tolerance in ``(0, 0.1]``
+        (matching :class:`~volumential.fmm.taylor_m2l.engine.TaylorM2LConfig`).
     kernel_type:
         Free-space PDE kernel (``"laplace"``, ``"yukawa"``, or ``"helmholtz"``).
     kappa:
@@ -154,8 +156,17 @@ class UnifiedBoxCodeConfig:
     def __post_init__(self) -> None:
         if self.dim not in (1, 2, 3):
             raise ValueError(f"dim must be in (1, 2, 3), got {self.dim!r}")
-        if self.tol <= 0.0 or self.tol >= 1.0:
-            raise ValueError(f"tol must lie in (0, 1), got {self.tol!r}")
+        if self.tol <= 0.0 or self.tol > 0.1:
+            raise ValueError(f"tol must lie in (0, 0.1], got {self.tol!r}")
+        if self.r_cut_ratio is not None and not (0.0 < self.r_cut_ratio <= 1.0):
+            raise ValueError(
+                f"r_cut_ratio must lie in (0, 1], got {self.r_cut_ratio!r}"
+            )
+        if not self.exclude_self and self.dim != 1:
+            raise ValueError(
+                "exclude_self=False is only defined for finite self-kernels "
+                "(dim=1); 2D/3D point kernels are singular at r=0"
+            )
         if self.kernel_type not in VALID_KERNEL_KINDS:
             raise ValueError(f"Unsupported kernel_type={self.kernel_type!r}")
         if self.window_kind not in VALID_WINDOW_KINDS:
@@ -590,56 +601,25 @@ class _TaylorFarFieldBridge:
         evt.wait()
         return np.asarray(to_host(self.queue, c_dev), dtype=np.float64)
 
-    def evaluate(
-        self, partition: BoxPartition, weights_sorted: np.ndarray
-    ) -> tuple[np.ndarray, float]:
-        """Evaluate exact List-2/3/4 far field on *partition* via ``TaylorM2L``."""
-        t0 = time.perf_counter()
-        is_cplx_k = self.engine.is_complex
-        is_cplx_w = bool(np.iscomplexobj(weights_sorted))
-        is_cplx = is_cplx_k or is_cplx_w
-        dtype = np.complex128 if is_cplx else np.float64
-
-        w_re = np.ascontiguousarray(np.real(weights_sorted), dtype=np.float64)
-        far_tabs = (
-            build_cheb_tables_c(partition, self.q_far)
-            if self.backend == "loopty-c"
-            else None
-        )
-        q_c_re = self._run_anterp_far(partition, w_re, cheb_tables=far_tabs)
-        q_gl_re = self._run_gemm(q_c_re, self.m_c2g_t)
-        if is_cplx_w:
-            w_im = np.ascontiguousarray(np.imag(weights_sorted), dtype=np.float64)
-            q_c_im = self._run_anterp_far(partition, w_im, cheb_tables=far_tabs)
-            q_gl_im = self._run_gemm(q_c_im, self.m_c2g_t)
-            q_gl: np.ndarray = q_gl_re + 1j * q_gl_im
-        else:
-            q_gl = q_gl_re.astype(dtype, copy=False)
-
-        # Map partition boxes -> TaylorM2L leaf array
-        n_side = partition.n_side
-        strides = np.array(
-            [n_side ** (self.dim - 1 - a) for a in range(self.dim)], dtype=np.int64
-        )
-        oct_flat = partition.box_ijk.astype(np.int64) @ strides
-        oct_lookup = {int(f): i for i, f in enumerate(oct_flat)}
-        t_to_oct = np.array(
-            [oct_lookup.get(int(f), -1) for f in self.leaf_flat], dtype=np.int32
-        )
-
-        src_flat = np.zeros(self.n_vol_dofs, dtype=dtype)
+    def _eval_far_gl_channel(
+        self,
+        q_gl_chan: np.ndarray,
+        n_boxes: int,
+        valid_t: np.ndarray,
+        valid_oct: np.ndarray,
+        all_dense_contig: bool,
+        dtype: Any,
+    ) -> np.ndarray:
+        """Run one ``TaylorM2L`` far-field pass for a single compatible channel."""
         n_q = self.n_q_far
-        valid = t_to_oct >= 0
-        valid_t = np.where(valid)[0]
-        valid_oct = t_to_oct[valid]
-        if len(valid_t) == len(t_to_oct) and np.all(
-            self.leaf_src_starts == np.arange(len(t_to_oct)) * n_q
-        ):
-            src_flat.reshape(len(t_to_oct), n_q)[:] = q_gl[valid_oct]
+        n_t = len(self.leaf_flat)
+        src_flat = np.zeros(self.n_vol_dofs, dtype=dtype)
+        if all_dense_contig:
+            src_flat.reshape(n_t, n_q)[:] = q_gl_chan[valid_oct]
         else:
             for ti, oi in zip(valid_t, valid_oct, strict=False):
                 s0 = int(self.leaf_src_starts[ti])
-                src_flat[s0 : s0 + n_q] = q_gl[oi]
+                src_flat[s0 : s0 + n_q] = q_gl_chan[oi]
 
         src_arg: Any = (
             src_flat
@@ -670,15 +650,93 @@ class _TaylorFarFieldBridge:
         )
         pot_flat = np.asarray(to_host(self.queue, pot_tuple[0]), dtype=dtype)
 
-        u_gl = np.zeros((partition.n_boxes, n_q), dtype=dtype)
-        if len(valid_t) == len(t_to_oct) and np.all(
-            self.leaf_src_starts == np.arange(len(t_to_oct)) * n_q
-        ):
-            u_gl[valid_oct] = pot_flat.reshape(len(t_to_oct), n_q)
+        u_gl = np.zeros((n_boxes, n_q), dtype=dtype)
+        if all_dense_contig:
+            u_gl[valid_oct] = pot_flat.reshape(n_t, n_q)
         else:
             for ti, oi in zip(valid_t, valid_oct, strict=False):
                 s0 = int(self.leaf_src_starts[ti])
                 u_gl[oi] = pot_flat[s0 : s0 + n_q]
+        return u_gl
+
+    def evaluate(
+        self, partition: BoxPartition, weights_sorted: np.ndarray
+    ) -> tuple[np.ndarray, float]:
+        """Evaluate exact List-2/3/4 far field on *partition* via ``TaylorM2L``."""
+        t0 = time.perf_counter()
+        is_cplx_k = self.engine.is_complex
+        is_cplx_w = bool(np.iscomplexobj(weights_sorted))
+        is_cplx = is_cplx_k or is_cplx_w
+
+        w_re = np.ascontiguousarray(np.real(weights_sorted), dtype=np.float64)
+        far_tabs = (
+            build_cheb_tables_c(partition, self.q_far)
+            if self.backend == "loopty-c"
+            else None
+        )
+        q_c_re = self._run_anterp_far(partition, w_re, cheb_tables=far_tabs)
+        q_gl_re = self._run_gemm(q_c_re, self.m_c2g_t)
+        q_gl_im: np.ndarray | None = None
+        if is_cplx_w:
+            w_im = np.ascontiguousarray(np.imag(weights_sorted), dtype=np.float64)
+            q_c_im = self._run_anterp_far(partition, w_im, cheb_tables=far_tabs)
+            q_gl_im = self._run_gemm(q_c_im, self.m_c2g_t)
+
+        # Map partition boxes -> TaylorM2L leaf array
+        n_side = partition.n_side
+        strides = np.array(
+            [n_side ** (self.dim - 1 - a) for a in range(self.dim)], dtype=np.int64
+        )
+        oct_flat = partition.box_ijk.astype(np.int64) @ strides
+        oct_lookup = {int(f): i for i, f in enumerate(oct_flat)}
+        t_to_oct = np.array(
+            [oct_lookup.get(int(f), -1) for f in self.leaf_flat], dtype=np.int32
+        )
+
+        n_q = self.n_q_far
+        valid = t_to_oct >= 0
+        valid_t = np.where(valid)[0]
+        valid_oct = t_to_oct[valid]
+        all_dense_contig = bool(
+            len(valid_t) == len(t_to_oct)
+            and np.all(self.leaf_src_starts == np.arange(len(t_to_oct)) * n_q)
+        )
+
+        if is_cplx_k:
+            q_gl_c = (
+                (q_gl_re + 1j * q_gl_im)
+                if q_gl_im is not None
+                else q_gl_re.astype(np.complex128, copy=False)
+            )
+            u_gl = self._eval_far_gl_channel(
+                q_gl_c,
+                partition.n_boxes,
+                valid_t,
+                valid_oct,
+                all_dense_contig,
+                np.complex128,
+            )
+        else:
+            u_gl_re = self._eval_far_gl_channel(
+                q_gl_re,
+                partition.n_boxes,
+                valid_t,
+                valid_oct,
+                all_dense_contig,
+                np.float64,
+            )
+            if q_gl_im is not None:
+                u_gl_im = self._eval_far_gl_channel(
+                    q_gl_im,
+                    partition.n_boxes,
+                    valid_t,
+                    valid_oct,
+                    all_dense_contig,
+                    np.float64,
+                )
+                u_gl = u_gl_re + 1j * u_gl_im
+            else:
+                u_gl = u_gl_re
 
         u_c_re = self._run_gemm(np.ascontiguousarray(np.real(u_gl)), self.m_g2c_t)
         pot_re = self._run_interp_far(
@@ -813,6 +871,14 @@ class UnifiedBoxCodeSolver:
                 self.config.tol,
                 kernel_type=self.config.kernel_type,
             )
+            eff_q_plan = (
+                sel.q_ord if self.config.q_ord is None else self.config.q_ord
+            )
+            if (
+                mode_used == "proxy_windowed"
+                and eff_q_plan**self.config.dim > MAX_PROXY_NODAL_POINTS
+            ):
+                mode_used = "direct_p2p"
         else:
             mode_used = cast(
                 Literal["proxy_windowed", "direct_p2p"], self.config.list1_mode
@@ -883,6 +949,7 @@ class UnifiedBoxCodeSolver:
                 backend=backend,
                 queue=self.queue,
                 transform=self.config.transform,
+                exclude_self=self.config.exclude_self,
             )
             timing["total_list1_ms"] = direct_ms
 
@@ -943,8 +1010,16 @@ class UnifiedBoxCodeSolver:
         through :meth:`solve_points`.
         """
         if tree is not None and quad_order is not None:
+            if near_field_table is None:
+                raise ValueError(
+                    "solve_volume(..., tree=..., quad_order=...) requires a "
+                    "non-None near_field_table so List-1 near-field "
+                    "interactions are included; pass points=... without tree "
+                    "to use the unified quadrature-node path."
+                )
             t0 = time.perf_counter()
             backend = self.config.effective_backend
+            is_cplx_k = self.config.kernel_type == "helmholtz"
             t_cfg = TaylorM2LConfig(
                 tol=self.config.tol,
                 m2l_mode=self.config.m2l_mode,
@@ -960,11 +1035,7 @@ class UnifiedBoxCodeSolver:
                 quad_order=int(quad_order),
                 near_field_table=near_field_table,
                 config=t_cfg,
-                dtype=(
-                    np.complex128
-                    if self.config.kernel_type == "helmholtz"
-                    else np.float64
-                ),
+                dtype=np.complex128 if is_cplx_k else np.float64,
             )
             w_arr = np.ascontiguousarray(box_weights)
             f_arr = (
@@ -972,14 +1043,32 @@ class UnifiedBoxCodeSolver:
                 if src_func is None
                 else np.ascontiguousarray(src_func)
             )
-            w_arg: Any = (
-                w_arr if backend == "loopty-c" else cla.to_device(self.queue, w_arr)
-            )
-            f_arg: Any = (
-                f_arr if backend == "loopty-c" else cla.to_device(self.queue, f_arr)
-            )
-            pot = engine.solve(w_arg, f_arg)
-            pot_host = np.asarray(to_host(self.queue, pot))
+
+            def _run_native_channel(
+                wc: np.ndarray, fc: np.ndarray
+            ) -> np.ndarray:
+                w_arg: Any = (
+                    wc if backend == "loopty-c" else cla.to_device(self.queue, wc)
+                )
+                f_arg: Any = (
+                    fc if backend == "loopty-c" else cla.to_device(self.queue, fc)
+                )
+                return np.asarray(to_host(self.queue, engine.solve(w_arg, f_arg)))
+
+            if not is_cplx_k and (
+                np.iscomplexobj(w_arr) or np.iscomplexobj(f_arr)
+            ):
+                pot_re = _run_native_channel(
+                    np.ascontiguousarray(np.real(w_arr), dtype=np.float64),
+                    np.ascontiguousarray(np.real(f_arr), dtype=np.float64),
+                )
+                pot_im = _run_native_channel(
+                    np.ascontiguousarray(np.imag(w_arr), dtype=np.float64),
+                    np.ascontiguousarray(np.imag(f_arr), dtype=np.float64),
+                )
+                pot_host: np.ndarray = pot_re + 1j * pot_im
+            else:
+                pot_host = _run_native_channel(w_arr, f_arr)
             ms = (time.perf_counter() - t0) * 1e3
             return UnifiedBoxCodeResult(
                 potential=pot_host,

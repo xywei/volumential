@@ -42,6 +42,7 @@ import numpy as np
 from loopty import Rows
 from numpy.polynomial.chebyshev import cheb2poly, chebfit, chebpts1
 from scipy import special
+from scipy.spatial.distance import cdist
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -86,6 +87,9 @@ List1Mode = Literal["auto", "proxy_windowed", "direct_p2p"]
 VALID_LIST1_MODES: frozenset[str] = frozenset(
     {"auto", "proxy_windowed", "direct_p2p"}
 )
+
+#: Maximum dense proxy nodal grid size ``q_ord ** dim`` permitted during plan build.
+MAX_PROXY_NODAL_POINTS: int = 4096
 
 
 @dataclass(frozen=True)
@@ -687,11 +691,12 @@ def _build_subcell_grid(
         cell_ijk[:, a] = rem // strides[a]
         rem = rem % strides[a]
 
-    # Sphere-pruned sub-cell neighbor stencil
+    # Sphere-pruned sub-cell neighbor stencil (scale-relative tolerance)
     stencil = []
+    r_cut2_lim = r_cut * r_cut * (1.0 + 1e-12)
     for off in product(range(-sub_div, sub_div + 1), repeat=dim):
         g2 = sum((max(0, abs(o) - 1) * c_width) ** 2 for o in off)
-        if g2 < r_cut * r_cut - 1e-12:
+        if g2 < r_cut2_lim:
             stencil.append(off)
 
     cell_lookup = {int(f): i for i, f in enumerate(uniq_c)}
@@ -875,7 +880,20 @@ def build_proxy_list1_plan(
         window_kind=window_kind,
     )
     eff_rcut_ratio = sel.r_cut_ratio if r_cut_ratio is None else float(r_cut_ratio)
+    if not (0.0 < eff_rcut_ratio <= 1.0):
+        raise ValueError(
+            f"r_cut_ratio must lie in (0, 1] to fit inside List 1, "
+            f"got {eff_rcut_ratio!r}"
+        )
     eff_q = sel.q_ord if q_ord is None else int(q_ord)
+    if eff_q < 1:
+        raise ValueError(f"q_ord must be >= 1, got {eff_q!r}")
+    if eff_q**dim > MAX_PROXY_NODAL_POINTS:
+        raise ValueError(
+            f"Proxy nodal grid q_ord**dim={eff_q**dim} exceeds "
+            f"MAX_PROXY_NODAL_POINTS={MAX_PROXY_NODAL_POINTS}; "
+            f"use list1_mode='direct_p2p' or refine the tree level"
+        )
     eff_beta = sel.beta if beta is None else float(beta)
     eff_deg = sel.poly_deg if poly_deg is None else int(poly_deg)
     r_cut = eff_rcut_ratio * h
@@ -906,6 +924,27 @@ def build_proxy_list1_plan(
 
     # Canonical B_d orbits: (0,..0), (1,0,..), ..., (1,..1) -> only d + 1 orbits!
     canon_reps = [tuple([1] * k + [0] * (dim - k)) for k in range(dim + 1)]
+    zero_off = (0,) * dim
+    canon_groups: dict[tuple[int, ...], list[dict[str, Any]]] = {
+        c: [] for c in canon_reps if c != zero_off
+    }
+    for off, (s_idx, t_idx) in partition.offset_pairs.items():
+        if off == zero_off or len(s_idx) == 0:
+            continue
+        canon, perm, signs = canonical_bd_offset(off)
+        fp, fs, ip, isg = _mode_perm_and_signs(modes, perm, signs)
+        canon_groups[canon].append(
+            {
+                "off": off,
+                "s_idx": s_idx,
+                "t_idx": t_idx,
+                "fwd_perm": fp,
+                "fwd_sgn": fs,
+                "inv_perm": ip,
+                "inv_sgn": isg,
+            }
+        )
+
     nodes_1d = np.asarray(chebpts1(eff_q), dtype=np.float64)
     meshes = np.meshgrid(*([nodes_1d] * dim), indexing="ij")
     grid0 = 0.5 * h * np.stack([m.ravel() for m in meshes], axis=-1)
@@ -913,10 +952,12 @@ def build_proxy_list1_plan(
     svd_tol = 0.25 * tol
     canon_ops: dict[tuple[int, ...], dict[str, Any]] = {}
     for canon in canon_reps:
+        is_self = canon == zero_off
+        if not is_self and not canon_groups[canon]:
+            continue
         grid1 = grid0 + h * np.array(canon, dtype=np.float64)[None, :]
-        dist = np.linalg.norm(grid0[:, None, :] - grid1[None, :, :], axis=-1)
+        dist = cdist(grid0, grid1)
         t_nodal = win.eval_smooth(dist)
-        is_self = all(c == 0 for c in canon)
         if win.is_complex:
             t_re = _project_nodal_to_modes(np.real(t_nodal), dim, eff_q, modes)
             t_im = _project_nodal_to_modes(np.imag(t_nodal), dim, eff_q, modes)
@@ -939,27 +980,6 @@ def build_proxy_list1_plan(
                     t_re, par_slices, is_self=is_self, svd_tol=svd_tol
                 ),
             }
-
-    zero_off = (0,) * dim
-    canon_groups: dict[tuple[int, ...], list[dict[str, Any]]] = {
-        c: [] for c in canon_reps if c != zero_off
-    }
-    for off, (s_idx, t_idx) in partition.offset_pairs.items():
-        if off == zero_off or len(s_idx) == 0:
-            continue
-        canon, perm, signs = canonical_bd_offset(off)
-        fp, fs, ip, isg = _mode_perm_and_signs(modes, perm, signs)
-        canon_groups[canon].append(
-            {
-                "off": off,
-                "s_idx": s_idx,
-                "t_idx": t_idx,
-                "fwd_perm": fp,
-                "fwd_sgn": fs,
-                "inv_perm": ip,
-                "inv_sgn": isg,
-            }
-        )
 
     subcell = _build_subcell_grid(partition, r_cut=r_cut, sub_div=sub_div)
     setup_ms = (time.perf_counter() - t0) * 1e3
@@ -1390,7 +1410,7 @@ def _run_microcore_real(
         "float32" if (precision == "fp32" and backend == "loopty-c") else "float64"
     )
     dt = np.dtype(dt_str)
-    eps_r2 = dt.type(1e-12 if dt == np.float32 else 1e-28)
+    eps_r2 = dt.type(1e-28)
     one = dt.type(1.0)
     zero = dt.type(0.0)
     c_axes = [
@@ -1928,6 +1948,17 @@ def apply_proxy_list1(
         t4 = time.perf_counter()
 
     pot = (pot_re + 1j * pot_im) if pot_im is not None else pot_re
+    if not exclude_self:
+        if plan.dim == 1:
+            k_short_zero = float(
+                np.real(plan.window.eval_short(np.array([0.0]))[0])
+            )
+            pot = pot + k_short_zero * weights_sorted
+        else:
+            raise ValueError(
+                "exclude_self=False is only defined for finite self-kernels "
+                "(dim=1); 2D/3D point kernels are singular at r=0"
+            )
     stages = {
         "anterp_ms": (t1 - t0) * 1e3,
         "smooth_orbit_ms": (t2 - t1) * 1e3,
@@ -1953,10 +1984,16 @@ def apply_direct_list1(
     queue: cl.CommandQueue | None = None,
     transform: str = "auto",
     precision: Literal["fp64", "fp32"] = "fp64",
+    exclude_self: bool = True,
 ) -> tuple[np.ndarray, float]:
     """Evaluate exact direct :math:`3^d`-box List-1 P2P via zero-gather SIMD."""
     t0 = time.perf_counter()
     dim = partition.dim
+    if not exclude_self and dim != 1:
+        raise ValueError(
+            "exclude_self=False is only defined for finite self-kernels "
+            "(dim=1); 2D/3D point kernels are singular at r=0"
+        )
     cg = partition.direct_chunks
     blk = cg.blk
     is_mrhs = weights_sorted.ndim == 2
@@ -2030,7 +2067,7 @@ def apply_direct_list1(
         else "float64"
     )
     dt = np.dtype(dt_str)
-    eps_r2 = dt.type(1e-12 if dt == np.float32 else 1e-28)
+    eps_r2 = dt.type(1e-28)
     one = dt.type(1.0)
     zero = dt.type(0.0)
     c_axes = [
@@ -2294,10 +2331,19 @@ def apply_direct_list1(
             out = p_re + 1j * q_re
     else:
         out = (p_re + 1j * p_im) if p_im is not None else p_re
+    if not exclude_self and dim == 1:
+        if kernel_id == 1:
+            k_zero_1d: float | complex = 1.0 / (2.0 * param)
+        elif kernel_id == 2:
+            k_zero_1d = 1j / (2.0 * param)
+        else:
+            k_zero_1d = 0.0
+        out = out + k_zero_1d * weights_sorted
     return out, (time.perf_counter() - t0) * 1e3
 
 
 __all__ = [
+    "MAX_PROXY_NODAL_POINTS",
     "VALID_LIST1_MODES",
     "BoxPartition",
     "ChunkedPointGrid",

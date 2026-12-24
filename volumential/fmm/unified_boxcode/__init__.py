@@ -64,6 +64,7 @@ from volumential.fmm.unified_boxcode.kernels import (
     unified_tiled_gemm_c_kernel,
 )
 from volumential.fmm.unified_boxcode.proxy_list1 import (
+    MAX_PROXY_NODAL_POINTS,
     VALID_LIST1_MODES,
     BoxPartition,
     ChunkedPointGrid,
@@ -101,6 +102,7 @@ from volumential.fmm.unified_boxcode.windows import (
 
 
 __all__ = [
+    "MAX_PROXY_NODAL_POINTS",
     "VALID_KERNEL_KINDS",
     "VALID_LIST1_MODES",
     "VALID_WINDOW_KINDS",

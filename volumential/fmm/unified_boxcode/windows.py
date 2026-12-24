@@ -918,8 +918,8 @@ def select_window_parameters(
     if kernel_type == "helmholtz" and param_h > 0.0:
         max_rcut = 2.4 / param_h
         if max_rcut < r_cut_ratio:
-            r_cut_ratio = max(0.35, max_rcut)
-            q_ord = max(q_ord, math.ceil(q_ord / r_cut_ratio))
+            r_cut_ratio = max_rcut
+            q_ord = max(q_ord, math.ceil(q_ord / max(r_cut_ratio, 0.1)))
 
     return WindowParameterSelection(
         dim=dim,

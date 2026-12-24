@@ -51,6 +51,8 @@ from volumential.fmm.unified_boxcode import (
 )
 from volumential.mesh.meshgen import MeshGen3D
 from volumential.mesh.tree import build_particle_tree_from_box_tree
+from volumential.tables.cache import NearFieldInteractionTableManager
+from volumential.tables.table import DuffyBuildConfig
 
 
 try:
@@ -480,7 +482,7 @@ def test_unified_2d_star_and_3d_sphere_layer_potentials(
     assert _rel_l2(res_3d.potential, u_ref_3d) < 1e-3
 
 
-def test_unified_volume_and_auto_mode_dispatch() -> None:
+def test_unified_volume_and_auto_mode_dispatch(tmp_path: Path) -> None:
     """Verify solve_volume (quadrature & native tree paths) and list1_mode='auto'."""
     _, queue = _cl_ctx_queue()
     actx = PyOpenCLArrayContext(queue)
@@ -520,14 +522,32 @@ def test_unified_volume_and_auto_mode_dispatch() -> None:
     )
     assert _rel_l2(res_quad.potential[sample], u_ref_sample) < 1e-3
 
-    # 2. Native TaylorM2L volume tree path (verifies clean delegation)
+    # 2. Native TaylorM2L volume tree path: rejects missing near_field_table,
+    #    and numerically matches volume potential when a real table is supplied.
     tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
+    with pytest.raises(ValueError, match="near_field_table"):
+        solver.solve_volume(box_w, tree=tree, quad_order=4, near_field_table=None)
+
+    tm = NearFieldInteractionTableManager(
+        str(tmp_path / "nft_w13_laplace.sqlite"),
+        root_extent=1.0,
+        dtype=np.float64,
+        queue=queue,
+    )
+    dcfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast",
+        regular_quad_order=4,
+        radial_quad_order=8,
+    )
+    tbl, _ = tm.get_table(3, "Laplace", q_order=4, queue=queue, build_config=dcfg)
     res_native = solver.solve_volume(
-        box_w, tree=tree, quad_order=4, near_field_table=None
+        box_w, src_func=density, tree=tree, quad_order=4, near_field_table=tbl
     )
     assert res_native.metrics["potential_type"] == "volume_native"
     assert res_native.potential.shape == box_w.shape
     assert np.all(np.isfinite(res_native.potential))
+    # Volume integral with Duffy near-field matches quadrature reference closely
+    assert _rel_l2(res_native.potential[sample], u_ref_sample) < 5e-2
 
 
 @pytest.mark.parametrize("dim", [2, 3])
@@ -589,3 +609,129 @@ def test_zero_gather_simd_fp32_and_multi_rhs_list1(
     )
     assert np.all(np.isfinite(u_prx32))
     assert _rel_l2(u_prx32, u_ref1) < 3e-3
+
+
+def test_review_edge_cases_and_invariants() -> None:
+    """Regression tests for domain scale, FP32 pairs, complex charges, and guards."""
+    _, queue = _cl_ctx_queue()
+    backend: Any = "loopty-c" if native_c_available() else "opencl"
+
+    # 1. Tiny domain (1e-9): 2D Helmholtz padded sources must not overflow Horner
+    #    and sub-cell stencil must stay non-empty.
+    tiny_pts = np.array([[1e-10, 1e-10], [5e-10, 4e-10]], dtype=np.float64)
+    tiny_w = np.array([1.0, -0.5], dtype=np.float64)
+    tiny_part = build_box_partition(
+        tiny_pts, level=0, domain_lo=np.zeros(2), domain_width=1e-9
+    )
+    u_tiny_ref = _direct_exact(
+        tiny_part.pts_sorted, tiny_w, dim=2, kernel_type="helmholtz", param=1.0
+    )
+    u_tiny_dir, _ = apply_direct_list1(
+        tiny_part,
+        tiny_w,
+        kernel_type="helmholtz",
+        param=1.0,
+        backend=backend,
+        queue=queue,
+    )
+    assert np.all(np.isfinite(u_tiny_dir))
+    assert _rel_l2(u_tiny_dir, u_tiny_ref) < 1e-10
+    tiny_plan = build_proxy_list1_plan(
+        tiny_part, tol=1e-3, kernel_type="laplace", param=0.0
+    )
+    assert tiny_plan.subcell.stencil_len >= 1
+
+    # 2. Close FP32 pair (0,0,0) & (5e-7,0,0) must not be dropped by eps_r2
+    if native_c_available():
+        close_pts = np.array(
+            [[0.0, 0.0, 0.0], [5e-7, 0.0, 0.0]], dtype=np.float64
+        )
+        close_w = np.array([1.0, 1.0], dtype=np.float64)
+        close_part = build_box_partition(
+            close_pts, level=0, domain_lo=np.full(3, -1e-5), domain_width=2e-5
+        )
+        u_c32, _ = apply_direct_list1(
+            close_part,
+            close_w,
+            kernel_type="laplace",
+            backend="loopty-c",
+            precision="fp32",
+        )
+        u_c64, _ = apply_direct_list1(
+            close_part,
+            close_w,
+            kernel_type="laplace",
+            backend="loopty-c",
+            precision="fp64",
+        )
+        assert _rel_l2(u_c32, u_c64) < 1e-5
+
+    # 3. Complex charges with real Laplace kernel must preserve imaginary part
+    pts_1d = np.array([[0.0], [1.0]], dtype=np.float64)
+    w_cplx = np.array([1j, 1j], dtype=np.complex128)
+    s_cplx = make_unified_boxcode_solver(
+        queue,
+        dim=1,
+        tol=1e-6,
+        kernel_type="laplace",
+        list1_mode="direct_p2p",
+        backend=backend,
+        level=2,
+    )
+    res_cplx = s_cplx.solve_points(pts_1d, w_cplx)
+    assert _rel_l2(res_cplx.potential, np.array([-0.5j, -0.5j])) < 1e-6
+
+    # 4. 1D Yukawa exclude_self=False must include finite self value 1/(2*kappa)
+    for l1m in ("direct_p2p", "proxy_windowed"):
+        s_self = make_unified_boxcode_solver(
+            queue,
+            dim=1,
+            tol=1e-6,
+            kernel_type="yukawa",
+            kappa=1.0,
+            list1_mode=l1m,  # type: ignore[arg-type]
+            backend=backend,
+            level=2,
+            exclude_self=False,
+        )
+        res_self = s_self.solve_points(np.array([[0.5]]), np.array([1.0]))
+        assert abs(float(res_self.potential[0]) - 0.5) < 1e-6
+
+    # 5. Validation guards: tol > 0.1, r_cut_ratio > 1, oversized q_ord**dim
+    with pytest.raises(ValueError, match="tol"):
+        UnifiedBoxCodeConfig(tol=0.2)
+    with pytest.raises(ValueError, match="r_cut_ratio"):
+        UnifiedBoxCodeConfig(r_cut_ratio=1.5)
+    with pytest.raises(ValueError, match="r_cut_ratio"):
+        build_proxy_list1_plan(tiny_part, tol=1e-3, r_cut_ratio=1.5)
+    with pytest.raises(ValueError, match="MAX_PROXY_NODAL_POINTS"):
+        build_proxy_list1_plan(
+            build_box_partition(
+                np.array([[0.1, 0.1, 0.1], [0.2, 0.2, 0.2]]),
+                level=0,
+                domain_lo=np.zeros(3),
+                domain_width=1.0,
+            ),
+            tol=1e-6,
+            q_ord=30,
+        )
+
+    # 6. High-frequency 1D Helmholtz kb_i0 parameter selection must honor cap < 0.35
+    sel_hf = select_window_parameters(
+        1,
+        1e-6,
+        kernel_type="helmholtz",
+        param_h=39.6020618305838,
+        window_kind="kb_i0",
+    )
+    assert sel_hf.r_cut_ratio < 0.35
+    spec_hf = build_window_split(
+        dim=1,
+        kernel_type="helmholtz",
+        r_cut=sel_hf.r_cut_ratio,
+        window_kind="kb_i0",
+        beta=sel_hf.beta,
+        param=39.6020618305838,
+        poly_deg=sel_hf.poly_deg,
+    )
+    assert np.isfinite(spec_hf.k_smooth_zero)
