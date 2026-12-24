@@ -1665,7 +1665,16 @@ def run_taylor_level_monomial_exp_m2l_native_c(
     n_f = n_gamma * n_rad * n_ch_p
     is_bih = n_gamma == 4
     one = 1.0
-    g_scale = float(ops.global_scale)
+    lifting_ops = (
+        plan_lv_dev.monomial_ops.lifting_ops
+        if plan_lv_dev.monomial_ops is not None
+        else None
+    )
+    g_scale = float(
+        lifting_ops.global_scale
+        if lifting_ops is not None
+        else ops.global_scale
+    )
 
     sparse_ow = _sparse_apply_knl(dt_str, False)
     sparse_acc = _sparse_apply_knl(dt_str, True)
@@ -1957,9 +1966,33 @@ def run_taylor_level_monomial_exp_m2l_native_c(
                         use_fp16_storage=use_fp16_e2e,
                     )
 
+            if lifting_ops is not None:
+                from volumential.fmm.taylor_m2l._lifting import (
+                    apply_cone_lifting_native_c,
+                )
+
+                apply_cone_lifting_native_c(
+                    lifting_ops,
+                    cone_id,
+                    dt_str,
+                    v0_re,
+                    v0_im,
+                    w0_re,
+                    w0_im,
+                    v1_re=v1_re,
+                    v1_im=v1_im,
+                    out1_re=w1_re,
+                    out1_im=w1_im,
+                )
+                e2t_v0_re, e2t_v0_im = w0_re, w0_im
+                e2t_v1_re, e2t_v1_im = w1_re, w1_im
+            else:
+                e2t_v0_re, e2t_v0_im = v0_re, v0_im
+                e2t_v1_re, e2t_v1_im = v1_re, v1_im
+
             e2t_az(
-                v_re=v0_re,
-                v_im=v0_im,
+                v_re=e2t_v0_re,
+                v_im=e2t_v0_im,
                 ring_mode_idx=mh.ring_mode_rows[ax],
                 az_cos_re=mh.az_e2t_cos_re[ax],
                 az_cos_im=mh.az_e2t_cos_im[ax],
@@ -1968,10 +2001,14 @@ def run_taylor_level_monomial_exp_m2l_native_c(
                 d_out=dr0,
             )
             if is_bih:
-                assert v1_re is not None and v1_im is not None and dr1 is not None
+                assert (
+                    e2t_v1_re is not None
+                    and e2t_v1_im is not None
+                    and dr1 is not None
+                )
                 e2t_az(
-                    v_re=v1_re,
-                    v_im=v1_im,
+                    v_re=e2t_v1_re,
+                    v_im=e2t_v1_im,
                     ring_mode_idx=mh.ring_mode_rows[ax],
                     az_cos_re=mh.az_e2t_cos_re[ax],
                     az_cos_im=mh.az_e2t_cos_im[ax],
@@ -2024,7 +2061,21 @@ def run_taylor_level_monomial_exp_m2l_native_c(
             sw_tc = mh.swap_y2z_t_col if ax == 1 else mh.swap_x2z_t_col
             sparse_acc(inp=loc_rot, w_val=sw_tv, w_col=sw_tc, scale=one, out=loc_lev)
 
-    if abs(ops.monopole_const) > 0.0 and plan_lv.all_cousins_sbox_rows is not None:
+    if lifting_ops is not None:
+        from volumential.fmm.taylor_m2l._lifting import (
+            apply_cone_monopole_native_c,
+        )
+
+        apply_cone_monopole_native_c(
+            lifting_ops,
+            plan_lv,
+            mh,
+            mp_lev,
+            loc_lev,
+            dt_str=dt_str,
+            monopole_knl=_bih_monopole_knl(dt_str),
+        )
+    elif abs(ops.monopole_const) > 0.0 and plan_lv.all_cousins_sbox_rows is not None:
         const_sc = float(
             ops.global_scale * ops.monopole_const * (ops.monopole_b_norm**2)
         )

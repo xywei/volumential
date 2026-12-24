@@ -123,15 +123,16 @@ class ParsedTaylorKernel:
     tensor_comps: tuple[int, ...]
     kernel_extra_kwargs: tuple[tuple[str, Any], ...]
     dim: int = 3
+    pde_shift_sign: int = 0
 
     def sigma_at_extent(self, box_extent: float) -> float:
         """Return dimensionless 2nd-order PDE shift :math:`\\sigma_b` at
         *box_extent*.
         """
-        if self.kind == "yukawa":
+        if self.kind == "yukawa" or self.pde_shift_sign > 0:
             kb = self.param * float(box_extent)
             return kb * kb
-        if self.kind == "helmholtz":
+        if self.kind == "helmholtz" or self.pde_shift_sign < 0:
             kb = self.param * float(box_extent)
             return -(kb * kb)
         return 0.0
@@ -378,7 +379,39 @@ def parse_taylor_kernel(
                 parts = kt.split("_", 1)[1]
                 if len(parts) == 2 and parts.isdigit():
                     ic, jc = int(parts[0]), int(parts[1])
-            kernel = sk.StokesletComponentKernel(dim_resolved, ic, jc)
+            stokes_cls = (
+                sk.StokesletComponentKernel
+                if hasattr(sk, "StokesletComponentKernel")
+                else sk.StokesletKernel
+            )
+            kernel = stokes_cls(dim_resolved, ic, jc)
+            kkw.setdefault("mu", 1.0)
+        elif kt.startswith(("elasticity", "kelvin")):
+            ic, jc = 0, 0
+            if "_" in kt:
+                parts = kt.split("_", 1)[1]
+                if len(parts) == 2 and parts.isdigit():
+                    ic, jc = int(parts[0]), int(parts[1])
+            elas_cls = (
+                sk.ElasticityComponentKernel
+                if hasattr(sk, "ElasticityComponentKernel")
+                else sk.ElasticityKernel
+            )
+            kernel = elas_cls(dim_resolved, ic, jc)
+            kkw.setdefault("mu", 1.0)
+            kkw.setdefault("nu", 0.25)
+        elif kt.startswith("stresslet"):
+            ic, jc, kc = 0, 0, 0
+            if "_" in kt:
+                parts = kt.split("_", 1)[1]
+                if len(parts) == 3 and parts.isdigit():
+                    ic, jc, kc = int(parts[0]), int(parts[1]), int(parts[2])
+            stress_cls = (
+                sk.StressletComponentKernel
+                if hasattr(sk, "StressletComponentKernel")
+                else sk.StressletKernel
+            )
+            kernel = stress_cls(dim_resolved, ic, jc, kc)
             kkw.setdefault("mu", 1.0)
         else:
             raise ValueError(f"unknown kernel_type={kernel_type!r}")
@@ -515,22 +548,70 @@ def parse_taylor_kernel(
             kernel_extra_kwargs=tuple(sorted(kkw.items())),
             dim=k_dim,
         )
+    if not has_deriv and "stresslet" in knl_name:
+        ic = int(getattr(kernel, "icomp", 0))
+        jc = int(getattr(kernel, "jcomp", 0))
+        kc = int(getattr(kernel, "kcomp", 0))
+        mu_val = float(kkw.get("mu", 1.0))
+        kkw.setdefault("mu", mu_val)
+        return ParsedTaylorKernel(
+            kernel=kernel,
+            kind="stresslet",
+            pde_order=4,
+            is_complex=False,
+            is_homogeneous=True,
+            homogeneity_power=-(k_dim - 1),
+            is_isotropic=False,
+            param=0.0,
+            mu=mu_val,
+            nu=0.0,
+            tensor_comps=(ic, jc, kc),
+            kernel_extra_kwargs=tuple(sorted(kkw.items())),
+            dim=k_dim,
+        )
 
-    is_cplx = bool(getattr(kernel, "is_complex_valued", False))
+    # Preserve annihilating PDE order for constant-coefficient derivatives of
+    # Laplace / Yukawa / Biharmonic kernels (including LiftedKernel wrappers).
+    base_name = type(base_knl).__name__.lower()
+    deriv_pde_order = 0
+    deriv_param = 0.0
+    deriv_shift_sign = 0
+    if has_deriv and k_dim in (2, 3):
+        if "laplace" in base_name:
+            deriv_pde_order = 2
+        elif "yukawa" in base_name:
+            lam_name = str(getattr(base_knl, "yukawa_lambda_name", "lam"))
+            kap = float(kkw.get(lam_name, kkw.get("lam", kappa)))
+            if kap > 0.0:
+                kkw.setdefault(lam_name, kap)
+                deriv_pde_order = 2
+                deriv_param = kap
+                deriv_shift_sign = 1
+        elif "biharmonic" in base_name:
+            deriv_pde_order = 4
+
+    # YukawaKernel inherits is_complex_valued=True from HelmholtzKernel in sumpy
+    # even though exp(-lam * r) / (4*pi*r) and all its derivatives are real.
+    is_cplx = (
+        False
+        if deriv_shift_sign > 0
+        else bool(getattr(kernel, "is_complex_valued", False))
+    )
     return ParsedTaylorKernel(
         kernel=kernel,
         kind="symbolic",
-        pde_order=0,
+        pde_order=deriv_pde_order,
         is_complex=is_cplx,
         is_homogeneous=False,
         homogeneity_power=0,
         is_isotropic=False,
-        param=0.0,
+        param=deriv_param,
         mu=1.0,
         nu=0.0,
         tensor_comps=(),
         kernel_extra_kwargs=tuple(sorted(kkw.items())),
         dim=k_dim,
+        pde_shift_sign=deriv_shift_sign,
     )
 
 
@@ -1540,6 +1621,82 @@ def _eval_kernel_taylor_derivatives_1d(
     return f_out
 
 
+def _apply_sumpy_source_derivs(kernel_obj: Any, expr: Any, d_sym: Any) -> Any:
+    """Apply any wrapped ``AxisSourceDerivative`` layers as ``-d/dr_axis``."""
+    import sympy as sp
+
+    import sumpy.kernel as sk
+
+    cur = kernel_obj
+    out = expr
+    while isinstance(cur, sk.KernelWrapper):
+        if isinstance(cur, sk.AxisSourceDerivative):
+            out = -sp.diff(out, d_sym[int(cur.axis)])
+        cur = cur.inner_kernel
+    return out
+
+
+def _try_eval_deriv_chain_taylor(
+    parsed: ParsedTaylorKernel,
+    d_f64: np.ndarray,
+    max_deg: int,
+    b_ext: float,
+) -> np.ndarray | None:
+    """Fast analytical Taylor derivatives for derivative-wrapped or
+    ``LiftedKernel`` scalar kernels (2D and 3D), avoiding slow ``sympy.diff``
+    loops on adaptive List 3 / List 4 plans.
+    """
+    from volumential.fmm.taylor_m2l._lifting import (
+        LiftedKernel,
+        _extract_sumpy_axis_deriv_chain,
+    )
+
+    knl = parsed.kernel
+    dim = parsed.dim
+    if isinstance(knl, LiftedKernel):
+        base_knl = knl.base_kernel
+        terms = knl.diff_op.terms
+        scale = float(knl.scale)
+    else:
+        unwrapped = _extract_sumpy_axis_deriv_chain(knl)
+        if unwrapped is None:
+            return None
+        base_knl, diff_op = unwrapped
+        terms = diff_op.terms
+        scale = 1.0
+
+    base_parsed = parse_taylor_kernel(
+        base_knl, kernel_extra_kwargs=dict(parsed.kernel_extra_kwargs)
+    )
+    if base_parsed.kind not in ("laplace", "biharmonic", "yukawa", "helmholtz"):
+        return None
+    max_ord = max((sum(alpha) for alpha, _ in terms), default=0)
+    f_base = eval_kernel_taylor_derivatives(
+        base_parsed, d_f64, max_deg + max_ord, box_extent=b_ext
+    )
+    m_pts = int(d_f64.shape[0])
+    out = np.zeros(((max_deg + 1,) * dim) + (m_pts,), dtype=f_base.dtype)
+    idx_1d = np.arange(max_deg + 1, dtype=np.float64)
+    for alpha, coeff in terms:
+        ord_a = sum(alpha)
+        factor = float(coeff) * scale / (b_ext**ord_a)
+        slc: list[Any] = []
+        w_prod: Any = np.float64(factor)
+        for ax in range(dim):
+            ka = int(alpha[ax])
+            slc.append(slice(ka, max_deg + 1 + ka))
+            if ka > 0:
+                p_1d = np.ones(max_deg + 1, dtype=np.float64)
+                for j in range(1, ka + 1):
+                    p_1d = p_1d * (idx_1d + float(j))
+                shape = [1] * (dim + 1)
+                shape[ax] = max_deg + 1
+                w_prod = w_prod * p_1d.reshape(shape)
+        slc.append(slice(None))
+        out = out + w_prod * f_base[tuple(slc)]
+    return out
+
+
 def _eval_kernel_taylor_derivatives_2d(
     parsed: ParsedTaylorKernel,
     d_f64: np.ndarray,
@@ -1566,17 +1723,56 @@ def _eval_kernel_taylor_derivatives_2d(
         return _taylor_bessel_2d_batch(
             d_f64, max_deg, parsed.param_at_extent(b_ext), is_helmholtz=True
         )
-    if kind == "stokeslet":
+    if kind in ("stokeslet", "elasticity"):
         ic, jc = parsed.tensor_comps
-        # S_ij = (-1/(4*pi*mu)) * (-delta_ij ln(b*r) + r_i r_j / r^2)
-        #      = (-1/(4*pi*mu)) * (0.5 d_i d_j (r^2 ln(b*r)) - 2 delta_ij ln(b*r)
-        #                          - 0.5 delta_ij)
+        nu_eff = 0.5 if kind == "stokeslet" else float(parsed.nu)
+        # K_ij = (-1/(8*pi*(1-nu)*mu)) * (-(3-4*nu)*delta_ij ln(b*r) + r_i r_j/r^2)
+        #      = (-1/(8*pi*(1-nu)*mu)) * (0.5 d_i d_j (r^2 ln(b*r))
+        #                                 - (4-4*nu) delta_ij ln(b*r) - 0.5 d_ij)
         f_bih = _taylor_r2_log_r_2d_batch(d_f64, max_deg + 2, b_ext)
         out = 0.5 * _deriv_shift_taylor_2d(f_bih, max_deg, ic, jc)
         if ic == jc:
-            out = out - 2.0 * _taylor_log_r_2d_batch(d_f64, max_deg, b_ext)
+            out = out - (4.0 - 4.0 * nu_eff) * _taylor_log_r_2d_batch(
+                d_f64, max_deg, b_ext
+            )
             out[0, 0] = out[0, 0] - 0.5
-        return out * (-1.0 / (4.0 * math.pi * parsed.mu))
+        return out * (-1.0 / (8.0 * math.pi * (1.0 - nu_eff) * parsed.mu))
+    if kind == "stresslet":
+        ic, jc, kc = parsed.tensor_comps
+        # T_ijk = (1/(pi*b)) * r_i r_j r_k / r^4
+        # Using r_i r_j / r^2 = 0.5 d_i d_j (r^2 ln r) - delta_ij (ln r + 0.5)
+        # and d_k(r_i r_j / r^2) = (d_ik r_j + d_jk r_i)/r^2 - 2 r_i r_j r_k/r^4:
+        # 2 r_i r_j r_k / r^4 = delta_ik d_j(ln r) + delta_jk d_i(ln r)
+        #                       - d_k(0.5 d_i d_j (r^2 ln r) - delta_ij ln r)
+        f_bih = _taylor_r2_log_r_2d_batch(d_f64, max_deg + 3, b_ext)
+        f_ij = 0.5 * _deriv_shift_taylor_2d(f_bih, max_deg + 1, ic, jc)
+        m_pts = int(d_f64.shape[0])
+        out = np.zeros((max_deg + 1, max_deg + 1, m_pts), dtype=np.float64)
+        idx = np.arange(max_deg + 1, dtype=np.float64)
+        if kc == 0:
+            out = -(idx[:, None, None] + 1.0) * f_ij[1 : max_deg + 2, : max_deg + 1]
+        else:
+            out = -(idx[None, :, None] + 1.0) * f_ij[: max_deg + 1, 1 : max_deg + 2]
+        if len({ic, jc, kc}) < 3:
+            f_log = _taylor_log_r_2d_batch(d_f64, max_deg + 1, b_ext)
+            for ax_d in (
+                ([kc] if ic == jc else [])
+                + ([jc] if ic == kc else [])
+                + ([ic] if jc == kc else [])
+            ):
+                if ax_d == 0:
+                    out = out + (idx[:, None, None] + 1.0) * f_log[
+                        1 : max_deg + 2, : max_deg + 1
+                    ]
+                else:
+                    out = out + (idx[None, :, None] + 1.0) * f_log[
+                        : max_deg + 1, 1 : max_deg + 2
+                    ]
+        return out * (0.5 / (math.pi * b_ext))
+
+    fast_lifted = _try_eval_deriv_chain_taylor(parsed, d_f64, max_deg, b_ext)
+    if fast_lifted is not None:
+        return fast_lifted
 
     import sympy as sp
 
@@ -1588,6 +1784,7 @@ def _eval_kernel_taylor_derivatives_2d(
         * parsed.kernel.get_global_scaling_const()
     )
     expr = parsed.kernel.postprocess_at_target(expr, d_sym)
+    expr = _apply_sumpy_source_derivs(parsed.kernel, expr, d_sym)
     subs: dict[Any, Any] = {}
     for k_name, k_val in parsed.kernel_extra_kwargs:
         subs[sym.Symbol(k_name)] = k_val
@@ -1661,6 +1858,45 @@ def eval_kernel_taylor_derivatives(
             f_invr = _taylor_power_r_batch(d_f64, max_deg, -1.0, 1.0)
             out = out + 2.0 * f_invr
         return out * (-1.0 / (8.0 * math.pi * parsed.mu * b_ext))
+    if kind == "stresslet":
+        ic, jc, kc = parsed.tensor_comps
+        # T_ijk = (1/(4*pi*b^2)) * (d_i d_j d_k r - (delta_ij d_k + delta_ik d_j
+        #                            + delta_jk d_i)(1/r))
+        f_r = _taylor_power_r_batch(d_f64, max_deg + 3, 1.0, 1.0)
+        d2_r = _deriv_shift_taylor(f_r, max_deg + 1, ic, jc)
+        idx = np.arange(max_deg + 1, dtype=np.float64)
+        s0 = slice(0, max_deg + 1)
+        s1 = slice(1, max_deg + 2)
+        if kc == 0:
+            out = (idx[:, None, None, None] + 1.0) * d2_r[s1, s0, s0]
+        elif kc == 1:
+            out = (idx[None, :, None, None] + 1.0) * d2_r[s0, s1, s0]
+        else:
+            out = (idx[None, None, :, None] + 1.0) * d2_r[s0, s0, s1]
+        if len({ic, jc, kc}) < 3:
+            f_invr = _taylor_power_r_batch(d_f64, max_deg + 1, -1.0, 1.0)
+            for ax_d in (
+                ([kc] if ic == jc else [])
+                + ([jc] if ic == kc else [])
+                + ([ic] if jc == kc else [])
+            ):
+                if ax_d == 0:
+                    out = out - (idx[:, None, None, None] + 1.0) * f_invr[
+                        s1, s0, s0
+                    ]
+                elif ax_d == 1:
+                    out = out - (idx[None, :, None, None] + 1.0) * f_invr[
+                        s0, s1, s0
+                    ]
+                else:
+                    out = out - (idx[None, None, :, None] + 1.0) * f_invr[
+                        s0, s0, s1
+                    ]
+        return out * (1.0 / (4.0 * math.pi * b_ext * b_ext))
+
+    fast_lifted = _try_eval_deriv_chain_taylor(parsed, d_f64, max_deg, b_ext)
+    if fast_lifted is not None:
+        return fast_lifted
 
     import sympy as sp
 
@@ -1672,6 +1908,7 @@ def eval_kernel_taylor_derivatives(
         * parsed.kernel.get_global_scaling_const()
     )
     expr = parsed.kernel.postprocess_at_target(expr, d_sym)
+    expr = _apply_sumpy_source_derivs(parsed.kernel, expr, d_sym)
     subs: dict[Any, Any] = {}
     for k_name, k_val in parsed.kernel_extra_kwargs:
         subs[sym.Symbol(k_name)] = k_val
@@ -1760,13 +1997,21 @@ def eval_kernel_direct(
             return (1.0 / (2.0 * math.pi)) * k0(parsed.param * r)
         if kind == "helmholtz":
             return (0.25j) * hankel1(0, parsed.param * r)
-        if kind == "stokeslet":
+        if kind in ("stokeslet", "elasticity"):
             ic, jc = parsed.tensor_comps
             coords = (x, y)
             delta = 1.0 if ic == jc else 0.0
-            return (-1.0 / (4.0 * math.pi * parsed.mu)) * (
-                -delta * np.log(r) + (coords[ic] * coords[jc]) / r2
+            nu_eff = 0.5 if kind == "stokeslet" else float(parsed.nu)
+            return (-1.0 / (8.0 * math.pi * (1.0 - nu_eff) * parsed.mu)) * (
+                -(3.0 - 4.0 * nu_eff) * delta * np.log(r)
+                + (coords[ic] * coords[jc]) / r2
             )
+        if kind == "stresslet":
+            ic, jc, kc = parsed.tensor_comps
+            coords = (x, y)
+            return (1.0 / math.pi) * (
+                coords[ic] * coords[jc] * coords[kc]
+            ) / (r2 * r2)
         import sympy as sp
 
         import sumpy.symbolic as sym
@@ -1777,6 +2022,7 @@ def eval_kernel_direct(
             * parsed.kernel.get_global_scaling_const()
         )
         expr = parsed.kernel.postprocess_at_target(expr, d_sym)
+        expr = _apply_sumpy_source_derivs(parsed.kernel, expr, d_sym)
         subs = {}
         for k_name, k_val in parsed.kernel_extra_kwargs:
             subs[sym.Symbol(k_name)] = k_val
@@ -1810,6 +2056,12 @@ def eval_kernel_direct(
         return (-1.0 / (8.0 * math.pi * parsed.mu)) * (
             (2.0 - coeff) * delta / r + coeff * (coords[ic] * coords[jc]) / (r**3)
         )
+    if kind == "stresslet":
+        ic, jc, kc = parsed.tensor_comps
+        coords = (x, y, z)
+        return (3.0 / (4.0 * math.pi)) * (
+            coords[ic] * coords[jc] * coords[kc]
+        ) / (r**5)
     import sympy as sp
 
     import sumpy.symbolic as sym
@@ -1820,6 +2072,7 @@ def eval_kernel_direct(
         * parsed.kernel.get_global_scaling_const()
     )
     expr = parsed.kernel.postprocess_at_target(expr, d_sym)
+    expr = _apply_sumpy_source_derivs(parsed.kernel, expr, d_sym)
     subs = {}
     for k_name, k_val in parsed.kernel_extra_kwargs:
         subs[sym.Symbol(k_name)] = k_val
