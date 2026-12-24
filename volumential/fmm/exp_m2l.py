@@ -2887,6 +2887,11 @@ def _compute_exp_z_shift_block(
         )
         z_m = np.where(use_quad, z_quad, z_m)
 
+    if not np.all(np.isfinite(z_m)):
+        raise ValueError(
+            "Yukawa RSR axial z-shift is non-finite; kappa*b_child is too large"
+        )
+
     z_m = np.ascontiguousarray(z_m, dtype=np.float64)
     z_m.setflags(write=False)
     return z_m

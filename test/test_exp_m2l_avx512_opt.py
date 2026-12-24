@@ -876,9 +876,19 @@ def test_exp_rsr_cyclic_opencl_shared_mem_parity(
 
     queue = cl.CommandQueue(_shared_fp64_cl_ctx)
     dt = np.dtype(dtype)
+    n_sh = (order + 1) ** 2
+    caps = enc._select_gpu_cyclic_deg_cap(order, dt)
+    if caps is None or (
+        enc._select_gpu_cyclic_wg_dims(
+            queue, order + 1, 2 * order + 1, n_sh, caps[0], caps[1], dt
+        )
+        is None
+    ):
+        pytest.skip(
+            f"OpenCL device lacks local-mem/WG capacity for order={order}, {dt}"
+        )
     parity_tol = 1e-14 if dt == np.float64 else 1e-6
     rng = np.random.default_rng(900 + order)
-    n_sh = (order + 1) ** 2
     n_par = 5
 
     c_ids = np.zeros((n_par, 8), dtype=np.int32)
