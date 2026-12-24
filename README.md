@@ -154,6 +154,11 @@ Build locally with `uv sync --extra test --extra doc` and
 Parts of this codebase, its tests, and its documentation were written or
 revised with AI assistance; see [AI-assisted development][docs-ai].
 
+## Citing
+
+To cite Volumential, use the data in [CITATION.cff](./CITATION.cff).
+GitHub's "Cite this repository" button gives it as BibTeX or APA.
+
 ## License
 
 MIT license (third-party dependencies carry their own terms). See
