@@ -2465,20 +2465,53 @@ _EXP_RSR_R_DIAG: float = math.sqrt(3.0) / 4.0
 
 
 def resolve_exp_m2m_mode(
-    m2m_mode: str, order: int
+    m2m_mode: str,
+    order: int,
+    *,
+    backend: str = "loopty-c",
+    device: Any = None,
+    dtype: Any = np.float64,
+    kappa: float = 0.0,
 ) -> Literal["dense_wh", "rotate_shift_rotate"]:
-    """Resolve *m2m_mode* to ``'dense_wh'`` or ``'rotate_shift_rotate'``."""
+    """Resolve *m2m_mode* to ``'dense_wh'`` or ``'rotate_shift_rotate'``.
+
+    On CPU (``backend='loopty-c'``), ``'auto'`` switches to
+    ``'rotate_shift_rotate'`` at ``order >= AUTO_EXP_RSR_ORDER_THRESHOLD``
+    (``10``).  On OpenCL GPUs (``backend='opencl'``), ``'auto'`` gates cyclic
+    shared-memory dispatch on half of ``device.local_mem_size`` so that
+    ``<= 48 KiB`` GPUs do not collapse to 1 work-group per SM when
+    ``smem_bytes > local_mem_size // 2``; explicit
+    ``m2m_mode='rotate_shift_rotate'`` always honors the caller's request.
+    """
     norm = str(m2m_mode).strip().lower()
     if norm == "dense_wh":
         return "dense_wh"
     if norm == "rotate_shift_rotate":
         return "rotate_shift_rotate"
     if norm == "auto":
-        return (
-            "rotate_shift_rotate"
-            if int(order) >= AUTO_EXP_RSR_ORDER_THRESHOLD
-            else "dense_wh"
-        )
+        p_int = int(order)
+        if p_int < AUTO_EXP_RSR_ORDER_THRESHOLD:
+            return "dense_wh"
+        if str(backend).strip().lower() == "opencl" and device is not None:
+            dev_type = int(getattr(device, "type", 0))
+            is_gpu = bool(dev_type & int(cl.device_type.GPU))
+            if is_gpu:
+                if float(kappa) > 0.0:
+                    return "dense_wh"
+                from volumential.fmm._exp_m2l_native_c import (
+                    _select_gpu_cyclic_deg_cap,
+                )
+
+                dt = np.dtype(dtype)
+                caps = _select_gpu_cyclic_deg_cap(p_int, dt)
+                if caps is None:
+                    return "dense_wh"
+                deg_cap, ch_cap = caps
+                smem_bytes = 8 * deg_cap * ch_cap * dt.itemsize
+                local_mem = int(getattr(device, "local_mem_size", 48 * 1024))
+                if smem_bytes > local_mem // 2:
+                    return "dense_wh"
+        return "rotate_shift_rotate"
     raise ValueError(
         f"unknown m2m_mode={m2m_mode!r}; "
         "expected 'auto', 'dense_wh', or 'rotate_shift_rotate'"
@@ -6630,7 +6663,14 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         )
         self.n_sh: int = (self.order + 1) ** 2
         self.m2m_mode: Literal["dense_wh", "rotate_shift_rotate"] = (
-            resolve_exp_m2m_mode(self.config.m2m_mode, self.order)
+            resolve_exp_m2m_mode(
+                self.config.m2m_mode,
+                self.order,
+                backend=self.backend,
+                device=self.queue.device,
+                dtype=self.work_dtype,
+                kappa=self.kappa,
+            )
         )
 
         # Shared static device tables for octant Walsh-Hadamard M2M/L2L
@@ -7373,6 +7413,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                         mp_child,
                         mp_parent,
                         wait_for=[evt],
+                        allocator=self._mem_pool,
                     )
                     if cl_evt is not None:
                         evt = cl_evt
@@ -8733,6 +8774,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                         loc_parent,
                         loc_child,
                         wait_for=[evt],
+                        allocator=self._mem_pool,
                     )
                     if cl_evt is not None:
                         evt = cl_evt

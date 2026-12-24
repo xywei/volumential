@@ -3332,6 +3332,7 @@ def run_exp_rsr_cyclic_m2m_opencl(
     mp_parent: Any,
     *,
     wait_for: Any = None,
+    allocator: Any = None,
 ) -> Any | None:
     """Launch workgroup shared-memory (``__local``) fused cyclic M2M on OpenCL.
 
@@ -3381,7 +3382,7 @@ def run_exp_rsr_cyclic_m2m_opencl(
         )
         ctx_cache[key_u] = comp_u
 
-    mp_2d = cla.empty(queue, (n_par, n_deg, n_ch), dtype=dt)
+    mp_2d = cla.empty(queue, (n_par, n_deg, n_ch), dtype=dt, allocator=allocator)
     evts = collect_events(
         wait_for,
         mp_child,
@@ -3437,6 +3438,7 @@ def run_exp_rsr_cyclic_l2l_opencl(
     loc_child: Any,
     *,
     wait_for: Any = None,
+    allocator: Any = None,
 ) -> Any | None:
     """Launch workgroup shared-memory (``__local``) fused cyclic L2L on OpenCL.
 
@@ -3490,7 +3492,9 @@ def run_exp_rsr_cyclic_l2l_opencl(
         )
         ctx_cache[key_s] = comp_s
 
-    lc_oct_2d = cla.empty(queue, (n_par, 8, n_deg, n_ch), dtype=dt)
+    lc_oct_2d = cla.empty(
+        queue, (n_par, 8, n_deg, n_ch), dtype=dt, allocator=allocator
+    )
     evts = collect_events(
         wait_for,
         loc_parent,

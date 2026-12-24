@@ -941,18 +941,27 @@ def test_exp_rsr_cyclic_opencl_shared_mem_parity(
             self.use_rsr_m2m = True
             self.rsr_ops = rsr_ops
 
+    import pyopencl.tools as cl_tools
+
+    mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(queue))
     hplan = _DevHPlan()
     mc_dev = cla.to_device(queue, mc)
     mp_dev = cla.zeros(queue, (n_par, n_sh), dtype=dt)
-    e_m = enc.run_exp_rsr_cyclic_m2m_opencl(queue, hplan, mc_dev, mp_dev)
+    e_m = enc.run_exp_rsr_cyclic_m2m_opencl(
+        queue, hplan, mc_dev, mp_dev, allocator=mem_pool
+    )
     assert e_m is not None
     e_m.wait()
     mp_cl = np.asarray(to_host(queue, mp_dev), dtype=dt)
 
     lp_dev = cla.to_device(queue, lp)
     lc_dev = cla.zeros(queue, (n_ch, n_sh), dtype=dt)
-    e_l = enc.run_exp_rsr_cyclic_l2l_opencl(queue, hplan, lp_dev, lc_dev)
+    e_l = enc.run_exp_rsr_cyclic_l2l_opencl(
+        queue, hplan, lp_dev, lc_dev, allocator=mem_pool
+    )
     assert e_l is not None
+    e_l.wait()
+    mem_pool.free_held()
     e_l.wait()
     lc_cl = np.asarray(to_host(queue, lc_dev), dtype=dt)
 
@@ -1171,4 +1180,75 @@ def test_gpu_cyclic_wg_dims_guard_respects_device_limits() -> None:
     q_small_mem = _FakeQueue(_FakeDev(1024, 16 * 1024, (1024, 1024, 64)))
     assert (
         enc._select_gpu_cyclic_wg_dims(q_small_mem, 19, 37, 361, 19, 37, dt) is None
+    )
+
+
+def test_resolve_exp_m2m_mode_gpu_smem_occupancy_crossover() -> None:
+    """OpenCL GPU ``m2m_mode='auto'`` gates cyclic RSR on half of local_mem_size."""
+    import pyopencl as cl
+
+    class _FakeGPU:
+        def __init__(self, local_mem_size: int) -> None:
+            self.type = int(cl.device_type.GPU)
+            self.local_mem_size = local_mem_size
+
+    gpu_48k = _FakeGPU(48 * 1024)
+    gpu_96k = _FakeGPU(96 * 1024)
+
+    # 48 KiB GPU: p=18 fp64 needs 44,992 B (> 24 KiB) -> dense_wh under auto,
+    # while p=18 fp32 (22,496 B <= 24 KiB) and p=10 fp64 (14,784 B <= 24 KiB)
+    # select rotate_shift_rotate.
+    assert (
+        em.resolve_exp_m2m_mode(
+            "auto", 18, backend="opencl", device=gpu_48k, dtype=np.float64
+        )
+        == "dense_wh"
+    )
+    assert (
+        em.resolve_exp_m2m_mode(
+            "auto", 18, backend="opencl", device=gpu_48k, dtype=np.float32
+        )
+        == "rotate_shift_rotate"
+    )
+    assert (
+        em.resolve_exp_m2m_mode(
+            "auto", 10, backend="opencl", device=gpu_48k, dtype=np.float64
+        )
+        == "rotate_shift_rotate"
+    )
+    # 96 KiB GPU: p=18 fp64 (44,992 B <= 48 KiB) selects rotate_shift_rotate.
+    assert (
+        em.resolve_exp_m2m_mode(
+            "auto", 18, backend="opencl", device=gpu_96k, dtype=np.float64
+        )
+        == "rotate_shift_rotate"
+    )
+    # Yukawa on OpenCL GPU falls back to dense_wh under auto; explicit override wins.
+    assert (
+        em.resolve_exp_m2m_mode(
+            "auto",
+            18,
+            backend="opencl",
+            device=gpu_96k,
+            dtype=np.float64,
+            kappa=1.0,
+        )
+        == "dense_wh"
+    )
+    assert (
+        em.resolve_exp_m2m_mode(
+            "rotate_shift_rotate",
+            18,
+            backend="opencl",
+            device=gpu_48k,
+            dtype=np.float64,
+        )
+        == "rotate_shift_rotate"
+    )
+    # CPU loopty-c keeps p* = 10 regardless of device.
+    assert (
+        em.resolve_exp_m2m_mode(
+            "auto", 18, backend="loopty-c", device=gpu_48k, dtype=np.float64
+        )
+        == "rotate_shift_rotate"
     )
