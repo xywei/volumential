@@ -51,7 +51,8 @@ from volumential.fmm.taylor_m2l.basis import (
     build_taylor_axis_swaps,
     build_taylor_basis,
     build_taylor_m2l_matrices,
-    pack_sparse_block_matrix,
+    equilibrate_operator_pair_verified,
+    pack_sparse_block_verified,
 )
 
 
@@ -1062,6 +1063,485 @@ _PRECOMPUTED_LAPLACE_GGQ: dict[
             35,
         ),
     ),
+    11: (
+        (
+            0.012713637136448885,
+            0.066988236221211112,
+            0.16448067794432422,
+            0.30488307584347846,
+            0.4878521542038699,
+            0.71284254586208373,
+            0.97916550346045894,
+            1.2861129147336079,
+            1.632790934605888,
+            2.0181458870178295,
+            2.4411022103539479,
+            2.900481633923969,
+            3.3949203057060435,
+            3.9229530197909259,
+            4.4830860241124215,
+            5.0737499673834581,
+            5.6932372016602582,
+            6.3397174862806063,
+            7.0113001230451601,
+            7.7060683289213774,
+            8.4220618249371615,
+            9.1572385953625748,
+            9.9094580689763028,
+            10.676504307960419,
+            11.456136085370915,
+            12.246128566404536,
+            13.044268657948018,
+            13.848295334696541,
+            14.655839419569158,
+            15.464465586193674,
+            16.271839529351357,
+            17.075801911699909,
+            17.874093237667878,
+            18.664141335572708,
+            19.443670962924053,
+            20.210903643292781,
+            20.962887779167712,
+            21.697981742314159,
+            22.413732581852191,
+            23.106010771275976,
+            23.777680225945275,
+            24.428182375895709,
+        ),
+        (
+            0.032630381019036613,
+            0.075924624629302176,
+            0.11900132246091424,
+            0.16175277586715822,
+            0.20409224006165261,
+            0.24577007274520646,
+            0.28676303129784092,
+            0.32698173461925389,
+            0.36619509553407537,
+            0.40433791310399941,
+            0.44138025853926305,
+            0.47714916400796753,
+            0.51148246305006451,
+            0.54433517848018054,
+            0.57567058741524191,
+            0.60537229917905822,
+            0.63329587415248811,
+            0.65934895179509834,
+            0.68349724391221789,
+            0.70571320749768174,
+            0.72593377512437041,
+            0.74406258163967121,
+            0.76000611675479635,
+            0.77371202540374928,
+            0.78518076282131055,
+            0.79443647285490848,
+            0.80146817022831174,
+            0.80618976360541272,
+            0.80848914939033711,
+            0.80837182063985047,
+            0.80602139140813489,
+            0.80153279953491963,
+            0.79460586392581989,
+            0.78509228425104138,
+            0.7736993290797477,
+            0.76027696565400926,
+            0.74381737778043888,
+            0.72621226822392881,
+            0.70546600629354439,
+            0.68202436536944011,
+            0.65428115585492974,
+            1.3580542493762888,
+        ),
+        (
+            3,
+            5,
+            6,
+            7,
+            9,
+            10,
+            12,
+            13,
+            15,
+            16,
+            18,
+            20,
+            21,
+            23,
+            25,
+            27,
+            29,
+            31,
+            33,
+            35,
+            37,
+            39,
+            41,
+            43,
+            45,
+            47,
+            49,
+            51,
+            53,
+            55,
+            57,
+            59,
+            61,
+            62,
+            64,
+            65,
+            67,
+            68,
+            69,
+            71,
+            72,
+            74,
+        ),
+        (
+            3,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            12,
+            13,
+            14,
+            16,
+            17,
+            19,
+            20,
+            22,
+            23,
+            25,
+            26,
+            28,
+            29,
+            31,
+            33,
+            34,
+            36,
+            37,
+            39,
+            41,
+            42,
+            44,
+            45,
+            46,
+            48,
+            49,
+            50,
+            52,
+            53,
+            54,
+            55,
+            56,
+            56,
+            57,
+            59,
+        ),
+        (
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            32,
+            33,
+            34,
+            34,
+            35,
+            35,
+            36,
+            36,
+            37,
+            37,
+            38,
+        ),
+    ),
+    12: (
+        (
+            0.011267655788001277,
+            0.059332635422652963,
+            0.14568446006587091,
+            0.27014394828106525,
+            0.43240874505103627,
+            0.63210061678565621,
+            0.86874785623472406,
+            1.1417807717606105,
+            1.450559411878233,
+            1.7943524853326118,
+            2.1723360228394095,
+            2.5836183932094903,
+            3.0272297376446762,
+            3.5021108676299115,
+            4.0071317875115327,
+            4.5411017210026339,
+            5.1027577086340914,
+            5.690761351648848,
+            6.3037130159263093,
+            6.9401630330499513,
+            7.5986085069930258,
+            8.2774871347738195,
+            8.9751816145966679,
+            9.6900328974706156,
+            10.420349975227634,
+            11.164408733534227,
+            11.920445452493221,
+            12.686657941804592,
+            13.461220500779232,
+            14.242301741363333,
+            15.028064523180056,
+            15.816645574866421,
+            16.606150965774763,
+            17.39470085406267,
+            18.180465683711599,
+            18.961589942976712,
+            19.736111062752279,
+            20.50226919751848,
+            21.258139961655541,
+            22.002285113936054,
+            22.732463980807282,
+            23.447105804620794,
+            24.145096000084621,
+            24.824836080265626,
+            25.483054969729597,
+            26.119237906290959,
+            26.732096693880216,
+            27.320055173853685,
+            27.881706755044409,
+        ),
+        (
+            0.028911813636457503,
+            0.067225624366846592,
+            0.10544756170565402,
+            0.14341970289599187,
+            0.18104759637515472,
+            0.21825765801288222,
+            0.25494098584649971,
+            0.29101892191490669,
+            0.32641648481814139,
+            0.36103164491776246,
+            0.39478717933738589,
+            0.42761620601549727,
+            0.45942948375082859,
+            0.49014424381519645,
+            0.51969943371784877,
+            0.54803001719290045,
+            0.57505858300053714,
+            0.60071521158327312,
+            0.62494659806627195,
+            0.647703097168979,
+            0.6689273860441719,
+            0.68856006141216264,
+            0.70655220543389341,
+            0.72286856072979955,
+            0.73747838820883305,
+            0.75034517610832008,
+            0.76142761884250432,
+            0.7706927163817836,
+            0.77812715095892049,
+            0.78372957666208354,
+            0.78748563399941784,
+            0.78935988790550915,
+            0.78933644374701017,
+            0.78745947289016516,
+            0.78376232559277059,
+            0.77815819945757103,
+            0.77063035639139732,
+            0.76151144348899513,
+            0.75005556521211592,
+            0.73720328635359533,
+            0.72225837183977226,
+            0.70563997090580566,
+            0.68713780160169524,
+            0.66782391647786898,
+            0.64721184773120233,
+            0.62474111226915285,
+            0.60061958381580793,
+            0.57500790245719136,
+            1.6563791205645515,
+        ),
+        (
+            4,
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            14,
+            16,
+            18,
+            19,
+            21,
+            23,
+            24,
+            26,
+            28,
+            30,
+            32,
+            34,
+            36,
+            38,
+            40,
+            42,
+            44,
+            46,
+            48,
+            50,
+            52,
+            54,
+            56,
+            58,
+            59,
+            61,
+            63,
+            65,
+            66,
+            68,
+            70,
+            71,
+            73,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            82,
+        ),
+        (
+            3,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            12,
+            13,
+            14,
+            15,
+            17,
+            18,
+            20,
+            21,
+            23,
+            24,
+            26,
+            27,
+            29,
+            30,
+            32,
+            33,
+            35,
+            37,
+            38,
+            40,
+            41,
+            43,
+            44,
+            46,
+            47,
+            49,
+            50,
+            51,
+            53,
+            54,
+            55,
+            56,
+            57,
+            58,
+            59,
+            60,
+            61,
+            62,
+            62,
+            63,
+            63,
+            65,
+        ),
+        (
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34,
+            34,
+            35,
+            36,
+            37,
+            38,
+            38,
+            39,
+            39,
+            40,
+            40,
+            41,
+            41,
+            42,
+            42,
+            42,
+            42,
+            43,
+            43,
+        ),
+    ),
 }
 
 
@@ -1482,7 +1962,7 @@ def _build_taylor_quadrature_cached(
         ones_h = np.ones(int(lam.size), dtype=np.int32)
         h_axes = (ones_h, ones_h.copy())
     elif kind == "laplace":
-        k_int = max(2, min(10, math.ceil(-math.log10(max(tol, 1e-12)))))
+        k_int = max(2, min(12, math.ceil(-math.log10(max(tol, 1e-14)))))
         lam_t, w_t, hz_t, hy_t, hx_t = _PRECOMPUTED_LAPLACE_GGQ[k_int]
         lam = np.asarray(lam_t, dtype=np.float64)
         s_dec = lam.copy()
@@ -1514,9 +1994,7 @@ def _build_taylor_quadrature_cached(
 
         lam, s_dec, w_rad, h_axes = build_biharmonic_smooth_radial_nodes(tol)
     else:
-        raise ValueError(
-            f"exponential quadrature not supported for kind={kind!r}"
-        )
+        raise ValueError(f"exponential quadrature not supported for kind={kind!r}")
 
     n_lam = int(lam.size)
     ring_of_list: list[np.ndarray] = []
@@ -1906,11 +2384,86 @@ def _build_monomial_exp_ops_cached(
         ch_m = np.asarray([0, 1, 2, 0, 1, 2], dtype=np.int32)
         ch_is_imag = (ch_m & 1).astype(np.int32)
 
-    c2f_val, c2f_col = pack_sparse_block_matrix(c2f_dense, tol=1e-14)
-    f2c_val, f2c_col = pack_sparse_block_matrix(c2f_dense.T, tol=1e-14)
+    # Exact radix-2 diagonal equilibration between radial monomial powers
+    # (lam_rho^deg) and c2f_dense (b_norms ~ 1/p!). Choosing a uniform power-of-2
+    # scale alpha = 2^(-k) scales lam_rho -> alpha * lam_rho, s_rho -> alpha * s_rho,
+    # and c2f_dense[slot] -> alpha^(-deg_slot) * c2f_dense[slot] bitwise exactly
+    # with zero extra runtime FLOPs while slashing c2f dynamic range by >10^15
+    # at high p (e.g. p=24: 1.5e22 -> ~1e6).
+    lam_rho_raw = np.ascontiguousarray(basis.rho * rule.lam, dtype=np.float64)
+    s_rho_raw = np.ascontiguousarray(basis.rho * rule.s_decay, dtype=np.float64)
+    slot_degs = np.zeros(n_f_slots, dtype=np.int32)
+    for g_i in range(n_gamma):
+        for r_rev_i in range(n_rad_slots):
+            r_i = n_rad_slots - 1 - r_rev_i
+            for cs_i in range(2):
+                for m_i in range(n_m):
+                    sl = (((g_i * n_rad_slots + r_rev_i) * 2) + cs_i) * n_m + m_i
+                    slot_degs[sl] = g_i + m_i + 2 * r_i
 
-    lam_rho = np.ascontiguousarray(basis.rho * rule.lam, dtype=np.float64)
-    s_rho = np.ascontiguousarray(basis.rho * rule.s_decay, dtype=np.float64)
+    # Build compact radial norm proxy (1 per slot) for equilibrate_operator_pair
+    active_slots = np.flatnonzero(
+        (np.linalg.norm(c2f_dense, axis=1) > 0.0) & (slot_degs > 0)
+    )
+    rad_scale_exp = 0
+    # Propagating Helmholtz Weyl quadrature shares c2f_val directly with unscaled
+    # (rho * k_x, rho * k_y, rho * k_z), so keep rad_scale_exp == 0 for Helmholtz.
+    if active_slots.size > 0 and p >= 6 and kind != "helmholtz":
+        b_rad_proxy = np.zeros((rule.n_lam, active_slots.size), dtype=np.float64)
+        for idx_a, sl in enumerate(active_slots):
+            rem = int(sl)
+            m_i = rem % n_m
+            rem //= n_m
+            rem //= 2
+            r_rev_i = rem % n_rad_slots
+            g_i = rem // n_rad_slots
+            r_i = n_rad_slots - 1 - r_rev_i
+            xy_deg = m_i + 2 * r_i
+            b_rad_proxy[:, idx_a] = (lam_rho_raw**xy_deg) * (s_rho_raw**g_i)
+        _, _, d_eq = equilibrate_operator_pair_verified(
+            b_rad_proxy,
+            c2f_dense[active_slots, :],
+            radix2=True,
+            name="monomial_exp_rad_c2f",
+        )
+        valid_eq = d_eq > 0.0
+        if np.any(valid_eq):
+            per_deg_exp = np.log2(d_eq[valid_eq]) / slot_degs[active_slots[valid_eq]]
+            rad_scale_exp = int(np.rint(np.median(per_deg_exp)))
+            # Keep scaling within a conservative radix-2 band
+            rad_scale_exp = max(-8, min(8, rad_scale_exp))
+
+    if rad_scale_exp != 0:
+        alpha_rad = math.ldexp(1.0, rad_scale_exp)
+        max_slot_deg = int(np.max(slot_degs)) if slot_degs.size > 0 else 0
+        inv_alpha_pows = np.array(
+            [
+                math.ldexp(1.0, -rad_scale_exp * deg)
+                for deg in range(max_slot_deg + 1)
+            ],
+            dtype=np.float64,
+        )
+        c2f_dense = c2f_dense * inv_alpha_pows[slot_degs][:, None]
+        lam_rho = np.ascontiguousarray(lam_rho_raw * alpha_rad, dtype=np.float64)
+        s_rho = np.ascontiguousarray(s_rho_raw * alpha_rad, dtype=np.float64)
+    else:
+        lam_rho = lam_rho_raw
+        s_rho = s_rho_raw
+
+    c2f_val, c2f_col = pack_sparse_block_verified(
+        c2f_dense,
+        tol=1e-14,
+        mode="relative",
+        allow_dropped_columns=False,
+        name="c2f",
+    )
+    f2c_val, f2c_col = pack_sparse_block_verified(
+        c2f_dense.T,
+        tol=1e-14,
+        mode="relative",
+        allow_dropped_columns=False,
+        name="f2c",
+    )
 
     az_steps: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     for ax in range(d):
@@ -1944,16 +2497,52 @@ def _build_monomial_exp_ops_cached(
         w_z2y, w_z2x, _, _ = build_taylor_axis_swaps(
             p, pde_order=pde_order, sigma_b=sigma_b, dim=3
         )
-        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_z2y, tol=1e-14)
-        sw_z2x_v, sw_z2x_c = pack_sparse_block_matrix(w_z2x, tol=1e-14)
-        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_z2y.T, tol=1e-14)
-        sw_x2z_tv, sw_x2z_tc = pack_sparse_block_matrix(w_z2x.T, tol=1e-14)
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_verified(
+            w_z2y,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="swap_z2y",
+        )
+        sw_z2x_v, sw_z2x_c = pack_sparse_block_verified(
+            w_z2x,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="swap_z2x",
+        )
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_verified(
+            w_z2y.T,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="swap_y2z_t",
+        )
+        sw_x2z_tv, sw_x2z_tc = pack_sparse_block_verified(
+            w_z2x.T,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="swap_x2z_t",
+        )
     elif d == 2:
         w_y2x, _ = build_taylor_axis_swaps(
             p, pde_order=pde_order, sigma_b=sigma_b, dim=2
         )
-        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_y2x, tol=1e-14)
-        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_y2x.T, tol=1e-14)
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_verified(
+            w_y2x,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="swap_y2x",
+        )
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_verified(
+            w_y2x.T,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="swap_x2y_t",
+        )
         sw_z2x_v, sw_z2x_c = dummy_v.copy(), dummy_c.copy()
         sw_x2z_tv, sw_x2z_tc = dummy_v.copy(), dummy_c.copy()
     else:
@@ -2116,6 +2705,7 @@ class SVDOperators:
     # Canonical primary-orthant offsets: (2,1) in 1D, (8,2) in 2D, (32,3) in 3D
     quad_offsets: np.ndarray
     dim: int = 3
+    full_signed_cones: bool = False
 
     @property
     def rank(self) -> int:
@@ -2444,9 +3034,7 @@ def _build_svd_ops_cached(
     d = parsed.dim
     p = int(order)
     sigma_b = parsed.sigma_at_extent(box_extent_key)
-    basis = build_taylor_basis(
-        p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=d
-    )
+    basis = build_taylor_basis(p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=d)
     q_offs = _canonical_quadrant_offsets(d)
 
     if d == 1 and not parsed.is_isotropic:
@@ -2480,16 +3068,52 @@ def _build_svd_ops_cached(
         w_z2y, w_z2x, _, _ = build_taylor_axis_swaps(
             p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=3
         )
-        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_z2y, tol=1e-14)
-        sw_z2x_v, sw_z2x_c = pack_sparse_block_matrix(w_z2x, tol=1e-14)
-        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_z2y.T, tol=1e-14)
-        sw_x2z_tv, sw_x2z_tc = pack_sparse_block_matrix(w_z2x.T, tol=1e-14)
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_verified(
+            w_z2y,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="svd_swap_z2y",
+        )
+        sw_z2x_v, sw_z2x_c = pack_sparse_block_verified(
+            w_z2x,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="svd_swap_z2x",
+        )
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_verified(
+            w_z2y.T,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="svd_swap_y2z_t",
+        )
+        sw_x2z_tv, sw_x2z_tc = pack_sparse_block_verified(
+            w_z2x.T,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="svd_swap_x2z_t",
+        )
     elif d == 2:
         w_y2x, _ = build_taylor_axis_swaps(
             p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=2
         )
-        sw_z2y_v, sw_z2y_c = pack_sparse_block_matrix(w_y2x, tol=1e-14)
-        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_matrix(w_y2x.T, tol=1e-14)
+        sw_z2y_v, sw_z2y_c = pack_sparse_block_verified(
+            w_y2x,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="svd_swap_y2x",
+        )
+        sw_y2z_tv, sw_y2z_tc = pack_sparse_block_verified(
+            w_y2x.T,
+            tol=1e-14,
+            mode="relative",
+            allow_dropped_columns=False,
+            name="svd_swap_x2y_t",
+        )
         sw_z2x_v, sw_z2x_c = dummy_v.copy(), dummy_c.copy()
         sw_x2z_tv, sw_x2z_tc = dummy_v.copy(), dummy_c.copy()
     else:

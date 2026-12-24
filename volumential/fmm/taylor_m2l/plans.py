@@ -17,6 +17,11 @@ import pyopencl.array as cla
 
 from volumential._runtime.traversal import NativeTreeGeometry, TraversalPlan
 from volumential.fmm.taylor_m2l.basis import ParsedTaylorKernel
+from volumential.fmm.taylor_m2l.legendre_basis import (
+    LegendreBesselExpOperators,
+    build_legendre_bessel_exp_operators,
+    build_legendre_svd_operators,
+)
 from volumential.fmm.taylor_m2l.operators import (
     MonomialExpOperators,
     SVDOperators,
@@ -24,6 +29,10 @@ from volumential.fmm.taylor_m2l.operators import (
     build_monomial_exp_operators,
     build_svd_operators,
     canonical_list2_cone_tables,
+)
+from volumential.fmm.taylor_m2l.rsr_m2m import (
+    build_so3_bessel_exp_operators,
+    build_so3_svd_operators,
 )
 
 
@@ -148,6 +157,62 @@ class MonomialLevelDeviceOps:
 
 
 @dataclass
+class BesselLevelDeviceOps:
+    """Device-resident Spherical Bessel ``legendre`` M2L tables for one level."""
+
+    ops: LegendreBesselExpOperators
+    work_dtype: np.dtype[Any]
+    w_ev0_dev: cla.Array
+    w_od0_dev: cla.Array
+    w_ev1_dev: cla.Array | None
+    w_od1_dev: cla.Array | None
+    idx_ev_dev: cla.Array
+    idx_od_dev: cla.Array
+    e2t_w0_dev: cla.Array
+    e2t_w1_dev: cla.Array | None
+    e2t_cs_dev: cla.Array
+    e2t_m_dev: cla.Array
+    e2t_pz_sgn_dev: cla.Array
+    even_m_rev_dev: cla.Array
+    odd_m_rev_dev: cla.Array
+    zero_m_dev: cla.Array
+    zero_mode_dev: cla.Array
+    # Per axis (length dim)
+    ring_of_mode_dev: tuple[cla.Array, ...]
+    ring_mode_rev_idx_dev: tuple[cla.Array, ...]
+    ring_valid_dev: tuple[cla.Array, ...]
+    jm_ring_dev: cla.Array
+    jm_is_odd_dev: cla.Array
+    e2t_reinsch_coeff_dev: tuple[cla.Array, ...]
+    e2t_reinsch_sgn_dev: tuple[cla.Array, ...]
+    e2t_cos_out_scale_dev: tuple[cla.Array, ...]
+    e2t_sin_out_scale_dev: tuple[cla.Array, ...]
+    cos_phi_dev: tuple[cla.Array, ...]
+    sin_phi_dev: tuple[cla.Array, ...]
+    c2_mode_dev: tuple[cla.Array, ...]
+    s2_mode_dev: tuple[cla.Array, ...]
+    sgn2_mode_dev: tuple[cla.Array, ...]
+    coef2_mode_dev: tuple[cla.Array, ...]
+    f_dd_pow_dev: tuple[cla.Array, ...]
+    dec_pow_dev: tuple[cla.Array, ...]
+    u_re_pow_dev: tuple[cla.Array, ...]
+    u_im_pow_dev: tuple[cla.Array, ...]
+    v_re_pow_dev: tuple[cla.Array, ...]
+    v_im_pow_dev: tuple[cla.Array, ...]
+    # Per cone (2*dim cones) tiny offset-sign LUTs
+    cid_du_abs_dev: tuple[cla.Array, ...]
+    cid_du_sgn_dev: tuple[cla.Array, ...]
+    cid_dv_abs_dev: tuple[cla.Array, ...]
+    cid_dv_sgn_dev: tuple[cla.Array, ...]
+    cid_dd3_dev: tuple[cla.Array, ...]
+    # Packed sparse per-axis pre/post transforms (fused with L_z when enabled)
+    pre_val_dev_by_axis: tuple[cla.Array | None, ...]
+    pre_col_dev_by_axis: tuple[cla.Array | None, ...]
+    post_val_dev_by_axis: tuple[cla.Array | None, ...]
+    post_col_dev_by_axis: tuple[cla.Array | None, ...]
+
+
+@dataclass
 class SVDConePairDeviceOps:
     """Device-resident SVD operators for one axis pair (real or split-complex)."""
 
@@ -199,8 +264,8 @@ class SVDLevelDeviceOps:
 
 @dataclass
 class LevelM2LPlan:
-    """Complete per-level 6-cone M2L plan (supports both ``monomial_exp`` and
-    ``svd``).
+    """Complete per-level :math:`2d`-cone M2L plan (supports ``monomial_exp``,
+    Legendre ``bessel``, and ``svd``).
     """
 
     level: int
@@ -213,12 +278,13 @@ class LevelM2LPlan:
     all_cousins_sbox_rows: Rows | None
     merge_z: tuple[MergeShiftZPlan | None, MergeShiftZPlan | None]
     merge_y: tuple[MergeShiftYPlan | None, MergeShiftYPlan | None]
+    bessel_ops: BesselLevelDeviceOps | None = None
 
 
 @dataclass
 class LevelHierarchyPlan:
-    """Cached 8x Walsh--Hadamard octant butterfly M2M/L2L plan for one parent
-    level."""
+    """Cached :math:`2^d` Walsh--Hadamard octant butterfly M2M/L2L plan for one
+    parent level (supports both uniform and per-level adaptive orders)."""
 
     parent_level: int
     child_level: int
@@ -233,6 +299,14 @@ class LevelHierarchyPlan:
     t_m2m_dev: cla.Array
     t_l2l_val_dev: cla.Array
     t_l2l_row_dev: cla.Array
+    par_xor_dev: cla.Array | None = None
+    use_general_m2m: bool = False
+    t_m2m_by_oct_host: np.ndarray | None = None
+    t_l2l_by_oct_host: np.ndarray | None = None
+    oct_parent_locs_host: tuple[np.ndarray, ...] | None = None
+    oct_child_locs_host: tuple[np.ndarray, ...] | None = None
+    use_rsr_m2m: bool = False
+    rsr_ops: Any = None
 
 
 @dataclass
@@ -626,6 +700,318 @@ def upload_monomial_level_ops(
     return built
 
 
+def upload_bessel_level_ops(
+    queue: cl.CommandQueue,
+    order: int,
+    kind: str,
+    box_extent: float,
+    kappa: float,
+    tol: float,
+    work_dtype: np.dtype[Any],
+    cache: dict[tuple[Any, ...], BesselLevelDeviceOps],
+    *,
+    dim: int = 3,
+    use_so3: bool = False,
+) -> BesselLevelDeviceOps:
+    """Build (or fetch from *cache*) device-resident Legendre Bessel M2L tables."""
+    d = int(dim)
+    dt = np.dtype(work_dtype)
+    b_key = float(f"{float(box_extent):.12g}")
+    key = (
+        "bessel",
+        bool(use_so3),
+        d,
+        int(order),
+        kind,
+        b_key,
+        float(kappa),
+        float(tol),
+        dt.str,
+    )
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+
+    if use_so3:
+        ops = build_so3_bessel_exp_operators(
+            order, kind=kind, tol=tol, box_extent=box_extent, kappa=kappa
+        )
+    else:
+        ops = build_legendre_bessel_exp_operators(
+            order, kind=kind, tol=tol, box_extent=box_extent, kappa=kappa, dim=d
+        )
+    rule = ops.rule
+    n_m = ops.n_m
+    m_max = n_m - 1
+    m_arr = np.arange(n_m, dtype=np.int32)
+    if d == 3:
+        even_m_rev = np.asarray(list(range((m_max // 2) * 2, 0, -2)), dtype=np.int32)
+        odd_m_rev = np.asarray(
+            list(range(((m_max - 1) // 2) * 2 + 1, 0, -2)), dtype=np.int32
+        )
+        if even_m_rev.size == 0:
+            even_m_rev = np.asarray([0], dtype=np.int32)
+        if odd_m_rev.size == 0:
+            odd_m_rev = np.asarray([1], dtype=np.int32)
+    else:
+        even_m_rev = np.asarray([2], dtype=np.int32)
+        odd_m_rev = np.asarray([1], dtype=np.int32)
+    zero_m = np.asarray([0], dtype=np.int32)
+    zero_mode = np.asarray([0], dtype=np.int32)
+
+    ring_of_devs: list[cla.Array] = []
+    ring_rev_idx_devs: list[cla.Array] = []
+    ring_valid_devs: list[cla.Array] = []
+    e2t_rc_devs: list[cla.Array] = []
+    e2t_rs_devs: list[cla.Array] = []
+    e2t_cs_devs: list[cla.Array] = []
+    e2t_ss_devs: list[cla.Array] = []
+    cos_phi_devs: list[cla.Array] = []
+    sin_phi_devs: list[cla.Array] = []
+    c2_mode_devs: list[cla.Array] = []
+    s2_mode_devs: list[cla.Array] = []
+    sgn2_mode_devs: list[cla.Array] = []
+    coef2_mode_devs: list[cla.Array] = []
+    f_dd_devs: list[cla.Array] = []
+    dec_devs: list[cla.Array] = []
+    u_re_devs: list[cla.Array] = []
+    u_im_devs: list[cla.Array] = []
+    v_re_devs: list[cla.Array] = []
+    v_im_devs: list[cla.Array] = []
+
+    m_f = m_arr.astype(np.float64)
+    jm_ring_np = np.repeat(np.arange(rule.n_lam, dtype=np.int32), n_m)
+    jm_is_odd_np = np.tile((m_arr & 1).astype(np.int32), rule.n_lam)
+
+    for ax in range(d):
+        ring_of_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(rule.ring_of_mode_by_axis[ax]))
+        )
+        starts = rule.ring_starts_by_axis[ax]
+        h_arr = rule.ring_counts_by_axis[ax]
+        c1_ax = np.asarray(rule.cos_phi_by_axis[ax], dtype=np.float64)
+        s1_ax = np.asarray(rule.sin_phi_by_axis[ax], dtype=np.float64)
+        c2_ax = c1_ax * c1_ax - s1_ax * s1_ax
+        s2_ax = 2.0 * s1_ax * c1_ax
+        pos2_ax = c2_ax >= 0.0
+        sgn2_ax = np.where(pos2_ax, 1.0, -1.0)
+        coef2_ax = np.where(pos2_ax, -4.0 * s1_ax * s1_ax, 4.0 * c1_ax * c1_ax)
+        cos_phi_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(c1_ax, dtype=dt))
+        )
+        sin_phi_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(s1_ax, dtype=dt))
+        )
+        c2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(c2_ax, dtype=dt))
+        )
+        s2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(s2_ax, dtype=dt))
+        )
+        sgn2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(sgn2_ax, dtype=dt))
+        )
+        coef2_mode_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(coef2_ax, dtype=dt))
+        )
+
+        r_coeff = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        r_sgn = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        c_sc = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        s_sc = np.empty((rule.n_lam, n_m), dtype=np.float64)
+        if d < 3:
+            rev_dense = np.arange(rule.n_lam, dtype=np.int32)[:, None]
+            val_dense = np.ones((rule.n_lam, 1), dtype=dt)
+            r_coeff.fill(0.0)
+            r_sgn.fill(1.0)
+            c_sc[:, 0] = rule.rad_weights
+            c_sc[:, 1] = rule.rad_weights
+            c_sc[:, 2] = 0.0
+            s_sc.fill(0.0)
+        else:
+            n_rmax_ax = int(np.max(h_arr))
+            rev_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=np.int32)
+            val_dense = np.zeros((rule.n_lam, n_rmax_ax), dtype=dt)
+            for k_ring in range(rule.n_lam):
+                s0 = int(starts[k_ring])
+                s1 = int(starts[k_ring + 1])
+                hk = s1 - s0
+                pad = n_rmax_ax - hk
+                rev_dense[k_ring, :pad] = s0
+                rev_dense[k_ring, pad:] = np.arange(
+                    s1 - 1, s0 - 1, -1, dtype=np.int32
+                )
+                val_dense[k_ring, pad:] = dt.type(1.0)
+                h_k = float(h_arr[k_ring])
+                dphi = math.pi / h_k
+                phi0 = 0.5 * dphi
+                alpha = m_f * phi0
+                beta = m_f * dphi
+                cb = np.cos(beta)
+                ca = np.cos(alpha)
+                sa = np.sin(alpha)
+                pos = cb >= 0.0
+                r_sgn[k_ring] = np.where(pos, 1.0, -1.0)
+                r_coeff[k_ring] = np.where(pos, -4.0 * sa * sa, 4.0 * ca * ca)
+                w_sc = float(rule.rad_weights[k_ring]) / h_k
+                c_sc[k_ring] = w_sc * ca
+                s_sc[k_ring] = w_sc * sa
+
+        ring_rev_idx_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(rev_dense))
+        )
+        ring_valid_devs.append(cla.to_device(queue, np.ascontiguousarray(val_dense)))
+        e2t_rc_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(r_coeff.ravel(), dtype=dt))
+        )
+        e2t_rs_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(r_sgn.ravel(), dtype=dt))
+        )
+        e2t_cs_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(c_sc.ravel(), dtype=dt))
+        )
+        e2t_ss_devs.append(
+            cla.to_device(queue, np.ascontiguousarray(s_sc.ravel(), dtype=dt))
+        )
+        lm = rule.lam_mode_by_axis[ax]
+        f_dd = np.vstack([1.0 + 2.0 * lm, 1.0 + 3.0 * lm]).astype(dt)
+        f_dd_devs.append(cla.to_device(queue, np.ascontiguousarray(f_dd)))
+        d1 = rule.d1_step_by_axis[ax]
+        dec_p = np.vstack([d1 * d1, d1 * d1 * d1]).astype(dt)
+        dec_devs.append(cla.to_device(queue, np.ascontiguousarray(dec_p)))
+        ku = rule.k_u_by_axis[ax]
+        kv = rule.k_v_by_axis[ax]
+        p_idx = np.arange(4, dtype=np.float64)[:, None]
+        u_re_devs.append(
+            cla.to_device(
+                queue, np.ascontiguousarray(np.cos(p_idx * ku[None, :]), dtype=dt)
+            )
+        )
+        u_im_devs.append(
+            cla.to_device(
+                queue, np.ascontiguousarray(np.sin(p_idx * ku[None, :]), dtype=dt)
+            )
+        )
+        v_re_devs.append(
+            cla.to_device(
+                queue, np.ascontiguousarray(np.cos(p_idx * kv[None, :]), dtype=dt)
+            )
+        )
+        v_im_devs.append(
+            cla.to_device(
+                queue, np.ascontiguousarray(np.sin(p_idx * kv[None, :]), dtype=dt)
+            )
+        )
+
+    cone_offs, _, _ = canonical_list2_cone_tables(d)
+    du_abs_l, du_sgn_l, dv_abs_l, dv_sgn_l, dd3_l = [], [], [], [], []
+    for c_id in range(2 * d):
+        ua, us, va, vs, d3 = _encode_sep_offset_luts(queue, cone_offs[c_id], dt)
+        du_abs_l.append(ua)
+        du_sgn_l.append(us)
+        dv_abs_l.append(va)
+        dv_sgn_l.append(vs)
+        dd3_l.append(d3)
+
+    e2t_cs_np = np.ascontiguousarray(ops.e2t_ch // n_m, dtype=np.int32)
+    e2t_m_np = np.ascontiguousarray(ops.e2t_ch % n_m, dtype=np.int32)
+
+    pre_v_devs = tuple(
+        cla.to_device(queue, np.ascontiguousarray(a, dtype=dt))
+        if a is not None
+        else None
+        for a in ops.pre_val_by_axis
+    )
+    pre_c_devs = tuple(
+        cla.to_device(queue, np.ascontiguousarray(a, dtype=np.int32))
+        if a is not None
+        else None
+        for a in ops.pre_col_by_axis
+    )
+    post_v_devs = tuple(
+        cla.to_device(queue, np.ascontiguousarray(a, dtype=dt))
+        if a is not None
+        else None
+        for a in ops.post_val_by_axis
+    )
+    post_c_devs = tuple(
+        cla.to_device(queue, np.ascontiguousarray(a, dtype=np.int32))
+        if a is not None
+        else None
+        for a in ops.post_col_by_axis
+    )
+
+    built = BesselLevelDeviceOps(
+        ops=ops,
+        work_dtype=dt,
+        w_ev0_dev=cla.to_device(queue, np.ascontiguousarray(ops.w_ev0, dtype=dt)),
+        w_od0_dev=cla.to_device(queue, np.ascontiguousarray(ops.w_od0, dtype=dt)),
+        w_ev1_dev=(
+            cla.to_device(queue, np.ascontiguousarray(ops.w_ev1, dtype=dt))
+            if ops.w_ev1 is not None
+            else None
+        ),
+        w_od1_dev=(
+            cla.to_device(queue, np.ascontiguousarray(ops.w_od1, dtype=dt))
+            if ops.w_od1 is not None
+            else None
+        ),
+        idx_ev_dev=cla.to_device(
+            queue, np.ascontiguousarray(ops.idx_ev, dtype=np.int32)
+        ),
+        idx_od_dev=cla.to_device(
+            queue, np.ascontiguousarray(ops.idx_od, dtype=np.int32)
+        ),
+        e2t_w0_dev=cla.to_device(queue, np.ascontiguousarray(ops.e2t_w0, dtype=dt)),
+        e2t_w1_dev=(
+            cla.to_device(queue, np.ascontiguousarray(ops.e2t_w1, dtype=dt))
+            if ops.e2t_w1 is not None
+            else None
+        ),
+        e2t_cs_dev=cla.to_device(queue, e2t_cs_np),
+        e2t_m_dev=cla.to_device(queue, e2t_m_np),
+        e2t_pz_sgn_dev=cla.to_device(
+            queue, np.ascontiguousarray(ops.e2t_pz_sgn, dtype=dt)
+        ),
+        even_m_rev_dev=cla.to_device(queue, np.ascontiguousarray(even_m_rev)),
+        odd_m_rev_dev=cla.to_device(queue, np.ascontiguousarray(odd_m_rev)),
+        zero_m_dev=cla.to_device(queue, zero_m),
+        zero_mode_dev=cla.to_device(queue, zero_mode),
+        ring_of_mode_dev=tuple(ring_of_devs),
+        ring_mode_rev_idx_dev=tuple(ring_rev_idx_devs),
+        ring_valid_dev=tuple(ring_valid_devs),
+        jm_ring_dev=cla.to_device(queue, np.ascontiguousarray(jm_ring_np)),
+        jm_is_odd_dev=cla.to_device(queue, np.ascontiguousarray(jm_is_odd_np)),
+        e2t_reinsch_coeff_dev=tuple(e2t_rc_devs),
+        e2t_reinsch_sgn_dev=tuple(e2t_rs_devs),
+        e2t_cos_out_scale_dev=tuple(e2t_cs_devs),
+        e2t_sin_out_scale_dev=tuple(e2t_ss_devs),
+        cos_phi_dev=tuple(cos_phi_devs),
+        sin_phi_dev=tuple(sin_phi_devs),
+        c2_mode_dev=tuple(c2_mode_devs),
+        s2_mode_dev=tuple(s2_mode_devs),
+        sgn2_mode_dev=tuple(sgn2_mode_devs),
+        coef2_mode_dev=tuple(coef2_mode_devs),
+        f_dd_pow_dev=tuple(f_dd_devs),
+        dec_pow_dev=tuple(dec_devs),
+        u_re_pow_dev=tuple(u_re_devs),
+        u_im_pow_dev=tuple(u_im_devs),
+        v_re_pow_dev=tuple(v_re_devs),
+        v_im_pow_dev=tuple(v_im_devs),
+        cid_du_abs_dev=tuple(du_abs_l),
+        cid_du_sgn_dev=tuple(du_sgn_l),
+        cid_dv_abs_dev=tuple(dv_abs_l),
+        cid_dv_sgn_dev=tuple(dv_sgn_l),
+        cid_dd3_dev=tuple(dd3_l),
+        pre_val_dev_by_axis=pre_v_devs,
+        pre_col_dev_by_axis=pre_c_devs,
+        post_val_dev_by_axis=post_v_devs,
+        post_col_dev_by_axis=post_c_devs,
+    )
+    cache[key] = built
+    return built
+
+
 def _kernel_axis_refl_signs(
     parsed: ParsedTaylorKernel, axis_pair: int
 ) -> tuple[float, float, float]:
@@ -672,13 +1058,20 @@ def upload_svd_level_ops(
     tol: float,
     work_dtype: np.dtype[Any],
     cache: dict[tuple[Any, ...], SVDLevelDeviceOps],
+    *,
+    basis_kind: str = "monomial",
+    pde_terms_phys: tuple[tuple[tuple[int, ...], complex], ...] | None = None,
+    use_so3: bool = False,
 ) -> SVDLevelDeviceOps:
     """Build (or fetch from *cache*) device-resident :math:`2d`-cone SVD ops."""
     d = parsed.dim
     dt = np.dtype(work_dtype)
-    eff_ext = 1.0 if parsed.is_homogeneous else float(f"{float(box_extent):.12g}")
-    ext_scale = parsed.extent_scale(box_extent) if parsed.is_homogeneous else 1.0
+    use_homog = parsed.is_homogeneous and pde_terms_phys is None
+    eff_ext = 1.0 if use_homog else float(f"{float(box_extent):.12g}")
+    ext_scale = parsed.extent_scale(box_extent) if use_homog else 1.0
     key = (
+        basis_kind,
+        bool(use_so3),
         d,
         int(order),
         parsed,
@@ -686,23 +1079,41 @@ def upload_svd_level_ops(
         float(tol),
         dt.str,
         float(f"{ext_scale:.12g}"),
+        pde_terms_phys,
     )
     hit = cache.get(key)
     if hit is not None:
         return hit
 
-    ops = build_svd_operators(order, parsed, tol=tol, box_extent=eff_ext)
+    if use_so3:
+        ops = build_so3_svd_operators(order, parsed, tol=tol, box_extent=eff_ext)
+    elif basis_kind == "legendre":
+        ops = build_legendre_svd_operators(
+            order,
+            parsed,
+            tol=tol,
+            box_extent=eff_ext,
+            pde_terms_phys=(
+                dict(pde_terms_phys) if pde_terms_phys is not None else None
+            ),
+        )
+    else:
+        ops = build_svd_operators(order, parsed, tol=tol, box_extent=eff_ext)
     is_cplx = ops.is_complex
+    full_signed = bool(ops.full_signed_cones)
 
     pair_devs: list[SVDConePairDeviceOps] = []
     cached_by_id: dict[int, SVDConePairDeviceOps] = {}
-    signed_1d = d == 1 and not parsed.is_isotropic
+    signed_1d = (d == 1 and not parsed.is_isotropic) or full_signed
     for ax in range(d):
         cp = ops.cone_pair_ops[ax]
-        if id(cp) in cached_by_id and parsed.is_isotropic:
+        if id(cp) in cached_by_id and parsed.is_isotropic and pde_terms_phys is None:
             pair_devs.append(cached_by_id[id(cp)])
             continue
-        ks_u, ks_v, ks_d = _kernel_axis_refl_signs(parsed, ax)
+        if full_signed:
+            ks_u, ks_v, ks_d = 1.0, 1.0, 1.0
+        else:
+            ks_u, ks_v, ks_d = _kernel_axis_refl_signs(parsed, ax)
         u_sx = (cp.u_sgn_x * ks_u).astype(dt)
         u_sy = (cp.u_sgn_y * ks_v).astype(dt)
         u_sz = (cp.u_sgn_z * ks_d).astype(dt)
@@ -789,7 +1200,15 @@ def upload_svd_level_ops(
     qid_l, fx_l, fy_l = [], [], []
     for c_id in range(2 * d):
         offs = cone_offs[c_id]
-        if d == 3:
+        n_offs_c = int(offs.shape[0])
+        if full_signed:
+            ax = c_id // 2
+            n_pos = int(cone_offs[2 * ax].shape[0])
+            q_off = n_pos if (c_id & 1) == 1 else 0
+            qid = np.arange(q_off, q_off + n_offs_c, dtype=np.int32)
+            fx = np.zeros(n_offs_c, dtype=np.int32)
+            fy = np.zeros(n_offs_c, dtype=np.int32)
+        elif d == 3:
             du, dv, dd = offs[:, 0], offs[:, 1], offs[:, 2]
             qid = ((dd - 2) * 16 + np.abs(du) * 4 + np.abs(dv)).astype(np.int32)
             fx = (du < 0).astype(np.int32)
@@ -798,13 +1217,13 @@ def upload_svd_level_ops(
             du, dd = offs[:, 0], offs[:, 1]
             qid = ((dd - 2) * 4 + np.abs(du)).astype(np.int32)
             fx = (du < 0).astype(np.int32)
-            fy = np.zeros(int(offs.shape[0]), dtype=np.int32)
+            fy = np.zeros(n_offs_c, dtype=np.int32)
         else:
             dd = offs[:, 0]
             q_off = 2 if (signed_1d and c_id == 1) else 0
             qid = (dd - 2 + q_off).astype(np.int32)
-            fx = np.zeros(int(offs.shape[0]), dtype=np.int32)
-            fy = np.zeros(int(offs.shape[0]), dtype=np.int32)
+            fx = np.zeros(n_offs_c, dtype=np.int32)
+            fy = np.zeros(n_offs_c, dtype=np.int32)
         qid_l.append(cla.to_device(queue, np.ascontiguousarray(qid)))
         fx_l.append(cla.to_device(queue, np.ascontiguousarray(fx)))
         fy_l.append(cla.to_device(queue, np.ascontiguousarray(fy)))
@@ -1177,6 +1596,7 @@ def build_level_m2l_plan(
     use_merge_shift: bool = True,
     need_all_cousins_csr: bool = False,
     all_list2_pairs: tuple[np.ndarray, np.ndarray] | None = None,
+    bessel_ops: BesselLevelDeviceOps | None = None,
 ) -> LevelM2LPlan:
     """Build per-level :math:`2d`-cone CSR and optional 3D merge-shift plans."""
     d = int(geometry.dim)
@@ -1197,6 +1617,7 @@ def build_level_m2l_plan(
             all_cousins_sbox_rows=None,
             merge_z=(None, None),
             merge_y=(None, None),
+            bessel_ops=bessel_ops,
         )
 
     if all_list2_pairs is None:
@@ -1219,6 +1640,7 @@ def build_level_m2l_plan(
             all_cousins_sbox_rows=None,
             merge_z=(None, None),
             merge_y=(None, None),
+            bessel_ops=bessel_ops,
         )
 
     coords = geometry.box_coords
@@ -1280,15 +1702,16 @@ def build_level_m2l_plan(
 
     merge_z: tuple[MergeShiftZPlan | None, MergeShiftZPlan | None] = (None, None)
     merge_y: tuple[MergeShiftYPlan | None, MergeShiftYPlan | None] = (None, None)
+    exp_ops_any: Any = monomial_ops if monomial_ops is not None else bessel_ops
     if (
         d == 3
         and use_merge_shift
-        and monomial_ops is not None
-        and monomial_ops.ops.n_gamma == 2
+        and exp_ops_any is not None
+        and exp_ops_any.ops.n_gamma == 2
         and n_lev >= 64
     ):
         lev_coords = coords[lev_start:lev_stop]
-        rule = monomial_ops.ops.rule
+        rule = exp_ops_any.ops.rule
         mz_pos = (
             _build_merge_shift_z_plan(
                 queue, 1, lev_coords, lev_coords, rule, work_dtype
@@ -1331,6 +1754,7 @@ def build_level_m2l_plan(
         all_cousins_sbox_rows=all_cousins_rows,
         merge_z=merge_z,
         merge_y=merge_y,
+        bessel_ops=bessel_ops,
     )
 
 
@@ -1800,6 +2224,7 @@ def build_1d_dyadic_plan(
 
 
 __all__ = [
+    "BesselLevelDeviceOps",
     "DirectConeCSR",
     "DyadicTraversalAdapter1D",
     "DyadicTraversalPlan1D",
@@ -1816,6 +2241,7 @@ __all__ = [
     "SVDLevelDeviceOps",
     "build_1d_dyadic_plan",
     "build_level_m2l_plan",
+    "upload_bessel_level_ops",
     "upload_monomial_level_ops",
     "upload_svd_level_ops",
 ]

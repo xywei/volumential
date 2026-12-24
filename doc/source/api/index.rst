@@ -129,6 +129,14 @@ Module map
     * :mod:`volumential.fmm.taylor_m2l.basis` — universal 1D/2D/3D
       PDE-compressed Cartesian Taylor basis, :math:`O(N^d)` derivative
       recurrences, :math:`B_d` orthant M2M/L2L, and axis swaps.
+    * :mod:`volumential.fmm.taylor_m2l.legendre_basis` — orthonormal
+      PDE-conforming tensor Legendre basis (including shifted-PDE envelopes),
+      Spherical Bessel / 1D-FFT-Bessel plane-wave projection, :math:`L_z`
+      azimuthal decoupling, and per-level adaptive order selection.
+    * :mod:`volumential.fmm.taylor_m2l.rsr_m2m` — :math:`O(p^3)`
+      Rotate--:math:`z`-Shift--Rotate ("point-and-shoot") M2M and L2L in the
+      strictly :math:`SO(3)`-covariant :math:`(L^2, L_z)` basis for 3D
+      isotropic PDEs.
     * :mod:`volumential.fmm.taylor_m2l.operators` — :math:`2d`-cone
       partitioning, separable ``monomial_exp`` and parity-blocked ``svd``
       operators, and FLOP-to-byte telemetry.
