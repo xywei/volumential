@@ -16,9 +16,10 @@ Verifies:
 
 from __future__ import annotations
 
-import importlib
-import pkgutil
-import warnings
+import gc
+import subprocess
+import sys
+import weakref
 
 import numpy as np
 import pytest
@@ -27,11 +28,7 @@ from loopty.backends import native_c as loopty_nc
 from loopty.derive import growth
 from loopty.perf.tools import check_rounding
 
-import volumential
 from volumential._runtime import native_c_backend as ncb
-from volumential._runtime.out_of_core import _try_import_loopty_ooc
-from volumential._runtime.precision import _try_external_auto_precision
-from volumential._runtime.schedule import nat_size_handle
 from volumential._runtime.tensor_ops import contract_axis_kernel
 from volumential.dmk import _native_c as dmk_nc
 from volumential.dmk.ops import box_dmk_scaled_add_kernel
@@ -47,33 +44,51 @@ from volumential.fmm.unified_boxcode.kernels import (
 
 
 def test_zero_loopty_deprecation_warnings_across_package() -> None:
-    """Importing every ``volumential`` module emits zero Loopty deprecations."""
+    """Importing every ``volumential`` module in a fresh process emits zero
+    Loopty ``DeprecationWarning``s."""
     import loopty
 
     parts = tuple(int(p) for p in loopty.__version__.split(".")[:2])
     assert parts >= (0, 16), f"expected loopty>=0.16, got {loopty.__version__}"
 
-    loopty_warnings: list[str] = []
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", DeprecationWarning)
-        for modinfo in pkgutil.walk_packages(
-            volumential.__path__, prefix="volumential."
-        ):
-            importlib.import_module(modinfo.name)
-        # Exercise dynamic submodule bridges explicitly as well.
-        _try_import_loopty_ooc()
-        _try_external_auto_precision(1e-6, has_fp16=False)
-        _ = nat_size_handle(contract_axis_kernel, "n_in")
+    probe = """
+import importlib
+import pkgutil
+import warnings
 
-        for rec in caught:
-            if "loopty" in str(rec.message):
-                loopty_warnings.append(
-                    f"{rec.filename}:{rec.lineno}: {rec.message}"
-                )
+loopty_warnings = []
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always", DeprecationWarning)
+    import volumential
+    for modinfo in pkgutil.walk_packages(
+        volumential.__path__, prefix="volumential."
+    ):
+        importlib.import_module(modinfo.name)
 
-    assert not loopty_warnings, (
-        "Unexpected loopty DeprecationWarnings:\n" + "\n".join(loopty_warnings)
+    from volumential._runtime.out_of_core import _try_import_loopty_ooc
+    from volumential._runtime.precision import _try_external_auto_precision
+    from volumential._runtime.schedule import nat_size_handle
+    from volumential._runtime.tensor_ops import contract_axis_kernel
+
+    _try_import_loopty_ooc()
+    _try_external_auto_precision(1e-6, has_fp16=False)
+    _ = nat_size_handle(contract_axis_kernel, "n_in")
+
+    for rec in caught:
+        if "loopty" in str(rec.message):
+            loopty_warnings.append(f"{rec.filename}:{rec.lineno}: {rec.message}")
+
+if loopty_warnings:
+    msg = "Unexpected loopty DeprecationWarnings:\\n" + "\\n".join(loopty_warnings)
+    raise SystemExit(msg)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=False,
+        capture_output=True,
+        text=True,
     )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 def test_native_c_backend_delegates_to_loopty_and_guards_overflow(
@@ -139,9 +154,7 @@ def test_native_c_backend_delegates_to_loopty_and_guards_overflow(
         )
 
 
-@pytest.mark.skipif(
-    not ncb.native_c_available(), reason="No C99 compiler available"
-)
+@pytest.mark.skipif(not ncb.native_c_available(), reason="No C99 compiler available")
 def test_compile_c_startup_cache_hits_across_solvers(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -195,9 +208,7 @@ def test_compile_c_startup_cache_hits_across_solvers(
         assert k_warm.so_path == k_cold.so_path
 
 
-@pytest.mark.skipif(
-    not ncb.native_c_available(), reason="No C99 compiler available"
-)
+@pytest.mark.skipif(not ncb.native_c_available(), reason="No C99 compiler available")
 def test_check_rounding_and_growth_audits_on_production_kernels() -> None:
     """High-precision ``check_rounding()`` & ``growth()`` numerical audits."""
     pytest.importorskip("mpmath")
@@ -465,6 +476,45 @@ def test_rsr_gpu_checking_once_cache_and_smem_occupancy_guard(
         )
         == "rotate_shift_rotate"
     )
+
+    # Verify WeakKeyDictionary lifetime: releasing the caller's context lets
+    # both the context and its cache entry be garbage-collected (no strong ref
+    # loop through Compiled._ctx).
+    class _RetainingCompiled:
+        def __init__(self, inner_ctx: object) -> None:
+            self._ctx = inner_ctx
+
+        def checking_once(self) -> _RetainingCompiled:
+            return self
+
+    class _RetainingCtx:
+        def __init__(self, int_ptr: int = 12345) -> None:
+            self.int_ptr = int_ptr
+
+        @classmethod
+        def from_int_ptr(cls, ptr: int, *, retain: bool = True) -> _RetainingCtx:
+            return cls(int_ptr=ptr)
+
+    class _RetainingSched:
+        def compiled(self, inner_ctx: object) -> _RetainingCompiled:
+            return _RetainingCompiled(inner_ctx)
+
+    monkeypatch.setattr(
+        _rsr_gpu,
+        "taylor_rsr_cyclic_m2m_gpu_schedule",
+        lambda *_a, **_kw: _RetainingSched(),
+    )
+    gc_ctx = _RetainingCtx()
+    gc_ref = weakref.ref(gc_ctx)
+    gc_q = SimpleNamespace(context=gc_ctx)
+    _ = _rsr_gpu._get_compiled_rsr_gpu_kernel(
+        gc_q, "m2m", 4, 4, 4, np.dtype(np.float64), "cpu"
+    )
+    assert gc_ctx in _rsr_gpu._RSR_GPU_COMPILED_CACHE
+    del gc_q, gc_ctx
+    gc.collect()
+    assert gc_ref() is None
+
     # >= 96 KiB GPU (e.g. 99 KiB / 101376 B) auto-selects Cyclic RSR at p=18 FP64.
     assert (
         resolve_m2m_mode(
@@ -476,6 +526,37 @@ def test_rsr_gpu_checking_once_cache_and_smem_occupancy_guard(
             device_kind="gpu",
             local_mem_size=101376,
             work_dtype=np.float64,
+        )
+        == "rotate_shift_rotate"
+    )
+    # Nonzero Yukawa/Helmholtz param_child pads order_mid: at p=14 FP64 on a
+    # 48 KiB GPU, unpadded Laplace fits (23,400 B <= 24,576 B) whereas padded
+    # Yukawa (pad=8 -> 52,584 B) falls back to dense_wh cleanly.
+    assert (
+        resolve_m2m_mode(
+            "auto",
+            basis_kind="legendre",
+            dim=3,
+            kernel_kind="yukawa",
+            max_order=14,
+            device_kind="gpu",
+            local_mem_size=49152,
+            work_dtype=np.float64,
+            param_child=8.0,
+        )
+        == "dense_wh"
+    )
+    assert (
+        resolve_m2m_mode(
+            "auto",
+            basis_kind="legendre",
+            dim=3,
+            kernel_kind="yukawa",
+            max_order=14,
+            device_kind="gpu",
+            local_mem_size=49152,
+            work_dtype=np.float64,
+            param_child=0.0,
         )
         == "rotate_shift_rotate"
     )

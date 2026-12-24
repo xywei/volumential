@@ -768,9 +768,7 @@ def _build_cyclic_w_csr_pair(
                 if c_loc.size == 0:
                     continue
                 p_out = (
-                    ((p_in >> 1) & 1)
-                    | (((p_in >> 2) & 1) << 1)
-                    | ((p_in & 1) << 2)
+                    ((p_in >> 1) & 1) | (((p_in >> 2) & 1) << 1) | ((p_in & 1) << 2)
                 )
                 r_loc = np.where(p_blk == p_out)[0]
                 sub = np.ascontiguousarray(
@@ -983,7 +981,7 @@ def _pack_axial_shift_csr_triple(
                 od_mask = ~ev_mask
                 for ii, c_id in enumerate(in_ids):
                     ell_i = m + ii
-                    ge_mask = (basis_out.mode_ell[out_ids] >= ell_i)
+                    ge_mask = basis_out.mode_ell[out_ids] >= ell_i
                     ev_sel = ev_mask & ge_mask
                     od_sel = od_mask & ge_mask
                     if np.any(ev_sel):
@@ -1305,12 +1303,8 @@ def apply_rsr_m2m_numpy(
         for sy in (0, 1):
             oc_p = sx | (sy << 1)
             oc_n = oc_p | 4
-            m_pos = (
-                mp_child[child_ids[:, oc_p]] * child_valid[:, oc_p : oc_p + 1]
-            )
-            m_neg = (
-                mp_child[child_ids[:, oc_n]] * child_valid[:, oc_n : oc_n + 1]
-            )
+            m_pos = mp_child[child_ids[:, oc_p]] * child_valid[:, oc_p : oc_p + 1]
+            m_neg = mp_child[child_ids[:, oc_n]] * child_valid[:, oc_n : oc_n + 1]
             tz1 = _apply_axial_eo_batch(
                 ops.t1_m2m_offs,
                 ops.t1_m2m_cols,
@@ -1932,6 +1926,7 @@ def resolve_m2m_mode(
     device_kind: str | None = None,
     local_mem_size: int | None = None,
     work_dtype: Any = np.float64,
+    param_child: float = 0.0,
 ) -> str:
     """Resolve ``m2m_mode in ('auto', 'dense_wh', 'rotate_shift_rotate')``.
 
@@ -1939,8 +1934,9 @@ def resolve_m2m_mode(
     ``'rotate_shift_rotate'`` at ``max_order >= AUTO_RSR_ORDER_THRESHOLD``
     (or ``AUTO_RSR_HELMHOLTZ_ORDER_THRESHOLD`` for Helmholtz). On OpenCL GPUs
     when *local_mem_size* is known, ``'auto'`` additionally requires the
-    ``__local`` shared-memory footprint of the fused cyclic kernel to fit
-    within ``local_mem_size // 2`` so 48 KiB GPUs retain at least 2 work-groups
+    ``__local`` shared-memory footprint of the fused cyclic kernel (including
+    intermediate-order padding for nonzero *param_child*) to fit within
+    ``local_mem_size // 2`` so 48 KiB GPUs retain at least 2 work-groups
     per multiprocessor. Explicit ``m2m_mode='rotate_shift_rotate'`` is always
     honored for eligible 3D isotropic PDEs.
     """
@@ -1983,8 +1979,12 @@ def resolve_m2m_mode(
         and local_mem_size is not None
         and int(local_mem_size) > 0
     ):
+        pad = _cyclic_mid_padding(
+            str(kernel_kind).strip().lower(),
+            _quantize_param(2.0 * float(param_child)),
+        )
         smem_bytes = rsr_cyclic_gpu_local_mem_bytes(
-            int(max_order), dtype=work_dtype
+            int(max_order) + pad, int(max_order), dtype=work_dtype
         )
         if smem_bytes > int(local_mem_size) // 2:
             return "dense_wh"

@@ -147,14 +147,22 @@ def native_c_available(explicit_cc: str | None = None) -> bool:
 
 
 def native_c_cache_dir() -> Path:
-    """Return the persistent shared-library cache directory for C kernels."""
+    """Return the persistent Native-C disk cache root directory.
+
+    When ``VOLUMENTIAL_NATIVE_C_CACHE_DIR`` is set, returns that override
+    root directly (matching ``LOOPTY_CACHE_DIR`` during delegated builds,
+    under which Loopty stores compiled libraries in ``native_libs/`` and
+    startup caches in ``checked_kernels/``). Otherwise returns Loopty's
+    active disk-cache root (or a per-user temporary directory if Loopty's
+    disk cache is disabled).
+    """
     override = os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")
     if override:
         base = Path(override)
     else:
         root = _loopty_disk_cache.cache_root()
         if root is not None:
-            base = root / "native_libs"
+            base = root
         else:
             uid = getattr(os, "getuid", lambda: 0)()
             base = Path(tempfile.gettempdir()) / f"volumential_native_c_{uid}"
@@ -202,9 +210,15 @@ class NativeCKernel:
     def __init__(self, inner: _loopty_nc.NativeCKernel) -> None:
         self._inner = inner
         checks: list[tuple[int, str, str, np.dtype[Any], int, int]] = []
-        for kind, cname, expected_dt, _is_const, src_name, _ax, _ct in (
-            inner._dispatch
-        ):
+        for (
+            kind,
+            cname,
+            expected_dt,
+            _is_const,
+            src_name,
+            _ax,
+            _ct,
+        ) in inner._dispatch:
             if kind in (0, 1) and expected_dt.kind == "i":
                 info = np.iinfo(expected_dt)
                 checks.append(
@@ -274,9 +288,7 @@ class NativeCKernel:
         """Raise :class:`OverflowError` on lossy integer-array narrowing."""
         if args:
             merged = dict(kwargs)
-            for pname, val in zip(
-                self._inner._term_param_names, args, strict=False
-            ):
+            for pname, val in zip(self._inner._term_param_names, args, strict=False):
                 merged.setdefault(pname, val)
             kw: dict[str, Any] = merged
         else:
@@ -1022,9 +1034,7 @@ def per_box_unscale_native_c(
     else:
         out_arr = out
         if out_arr.shape != b_arr.shape:
-            raise ValueError(
-                f"out shape {out_arr.shape} != expected {b_arr.shape}"
-            )
+            raise ValueError(f"out shape {out_arr.shape} != expected {b_arr.shape}")
         if not out_arr.flags.c_contiguous or out_arr.dtype != np.float32:
             raise ValueError("out must be a C-contiguous float32 ndarray")
     if out_arr.size > 0:

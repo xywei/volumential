@@ -1750,6 +1750,17 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if is_opencl_gpu
             else None
         )
+        max_rsr_param_child = max(
+            (
+                abs(
+                    self.parsed_kernel.param_at_extent(
+                        self._root_extent * (0.5**child_lv)
+                    )
+                )
+                for child_lv in range(3, self.nlevels)
+            ),
+            default=0.0,
+        )
         self.m2m_mode: Literal["dense_wh", "rotate_shift_rotate"] = cast(
             Literal["dense_wh", "rotate_shift_rotate"],
             resolve_m2m_mode(
@@ -1762,6 +1773,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 device_kind="gpu" if is_opencl_gpu else "cpu",
                 local_mem_size=gpu_local_mem,
                 work_dtype=self.work_dtype,
+                param_child=max_rsr_param_child,
             ),
         )
         self._use_so3_basis: bool = self.m2m_mode == "rotate_shift_rotate"
@@ -3192,9 +3204,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         one = dt.type(1.0)
         lifting_ops = mdev.lifting_ops
         g_scale = dt.type(
-            lifting_ops.global_scale
-            if lifting_ops is not None
-            else ops.global_scale
+            lifting_ops.global_scale if lifting_ops is not None else ops.global_scale
         )
 
         evt = cl.enqueue_marker(queue, wait_for=list(wait_for) or None)

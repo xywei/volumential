@@ -308,17 +308,9 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
                 for b2 in vy_in.dom[p, sx2, a2]:
                     vy_in[p, sx2, a2, b2] = reduce_sum(
                         wm_c0[k2, a2, b2]
-                        * (
-                            vx[p, sx2, a2, k2]
-                            if a2 >= b2
-                            else vx[p, sx2, b2, k2]
-                        )
+                        * (vx[p, sx2, a2, k2] if a2 >= b2 else vx[p, sx2, b2, k2])
                         + wm_c1[k2, a2, b2]
-                        * (
-                            vx[p, sx2, k2, a2]
-                            if a2 >= b2
-                            else vx[p, sx2, k2, b2]
-                        )
+                        * (vx[p, sx2, k2, a2] if a2 >= b2 else vx[p, sx2, k2, b2])
                         for k2 in wm_c0.dom
                     )
 
@@ -635,6 +627,21 @@ _RSR_GPU_COMPILED_CACHE: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
+def _inner_context(ctx: Any) -> Any:
+    """Return a distinct Python wrapper to the same C ``cl_context``.
+
+    Loopty's ``Compiled`` object retains the context object passed to
+    ``sched.compiled(...)``; passing a distinct wrapper ensures the
+    value stored in :data:`_RSR_GPU_COMPILED_CACHE` never strongly
+    retains its own weak key.
+    """
+    ptr = getattr(ctx, "int_ptr", None)
+    from_ptr = getattr(type(ctx), "from_int_ptr", None)
+    if ptr is not None and callable(from_ptr):
+        return from_ptr(ptr, retain=True)
+    return ctx
+
+
 def _get_compiled_rsr_gpu_kernel(
     queue: cl.CommandQueue,
     kind: str,
@@ -662,7 +669,7 @@ def _get_compiled_rsr_gpu_kernel(
                 order_ch, order_mid, order_par, dtype=dt, device_kind=dev_kind
             )
         )
-        compiled = sched.compiled(ctx).checking_once()
+        compiled = sched.compiled(_inner_context(ctx)).checking_once()
         per_ctx[key] = compiled
     return compiled
 
