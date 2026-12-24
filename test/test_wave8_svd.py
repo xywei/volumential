@@ -29,9 +29,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
-from loopty.executor import emit_code
-from loopty.tools import assert_perf_budget
+from loopty import IslOracle, decided_facts, emit_code
+from loopty.perf.tools import assert_perf_budget
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -230,7 +229,7 @@ def test_svd_loopty_obligations_tracing_and_cost_model() -> None:
     dyn_y = re.compile(r"\by\[[^\]]*\bbi(?:0|_out)?\b")
 
     for kern in (pde_list1_svd_project, pde_list1_svd_reconstruct):
-        tfacts = facts_for(kern.term)
+        tfacts = decided_facts(kern.term)
         assert tfacts
         for fact in tfacts:
             assert fact.status is not Status.REFUTED, fact

@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import numpy as np
 from loopty import (
@@ -625,6 +626,45 @@ class _RSRGPUDeviceTables:
     par_child_dst_rows: Rows
     par_child_q_rows: Rows
     par_child_sz_rows: Rows
+    child_ids_3d: cla.Array | None = None
+    child_valid_3d: cla.Array | None = None
+
+
+_RSR_GPU_COMPILED_CACHE: WeakKeyDictionary[
+    cl.Context, dict[tuple[str, int, int, int, str, str], Any]
+] = WeakKeyDictionary()
+
+
+def _get_compiled_rsr_gpu_kernel(
+    queue: cl.CommandQueue,
+    kind: str,
+    order_ch: int,
+    order_mid: int,
+    order_par: int,
+    dt: np.dtype[Any],
+    dev_kind: str,
+) -> Any:
+    """Return a context-cached compiled RSR GPU kernel with ``checking_once``."""
+    ctx = queue.context
+    key = (kind, int(order_ch), int(order_mid), int(order_par), dt.str, dev_kind)
+    per_ctx = _RSR_GPU_COMPILED_CACHE.get(ctx)
+    if per_ctx is None:
+        per_ctx = {}
+        _RSR_GPU_COMPILED_CACHE[ctx] = per_ctx
+    compiled = per_ctx.get(key)
+    if compiled is None:
+        sched = (
+            taylor_rsr_cyclic_m2m_gpu_schedule(
+                order_ch, order_mid, order_par, dtype=dt, device_kind=dev_kind
+            )
+            if kind == "m2m"
+            else taylor_rsr_cyclic_l2l_gpu_schedule(
+                order_ch, order_mid, order_par, dtype=dt, device_kind=dev_kind
+            )
+        )
+        compiled = sched.compiled(ctx).checking_once()
+        per_ctx[key] = compiled
+    return compiled
 
 
 def build_rsr_cyclic_gpu_device_tables(
@@ -748,6 +788,16 @@ def _get_or_build_gpu_tables(
         int(hplan.n_parents),
         work_dtype,
     )
+    n_par = int(hplan.n_parents)
+    if n_par > 0:
+        object.__setattr__(
+            tables, "child_ids_3d", hplan.child_ids_dev.reshape((n_par, 2, 4))
+        )
+        object.__setattr__(
+            tables,
+            "child_valid_3d",
+            hplan.child_valid_dev.reshape((n_par, 2, 4)),
+        )
     hplan._rsr_gpu_tables = tables
     return tables
 
@@ -778,12 +828,20 @@ def run_rsr_cyclic_m2m_opencl(
     dt = np.dtype(mp_parent.dtype)
     tb = _get_or_build_gpu_tables(queue, hplan, dt)
     dev_kind = "gpu" if bool(queue.device.type & cl.device_type.GPU) else "cpu"
-    sched = taylor_rsr_cyclic_m2m_gpu_schedule(
-        tb.order_ch, tb.order_mid, tb.order_par, dtype=dt, device_kind=dev_kind
+    compiled = _get_compiled_rsr_gpu_kernel(
+        queue, "m2m", tb.order_ch, tb.order_mid, tb.order_par, dt, dev_kind
     )
-    c_ids_3d = hplan.child_ids_dev.reshape((n_par, 2, 4))
-    c_val_3d = hplan.child_valid_dev.reshape((n_par, 2, 4))
-    evt = sched.launch(
+    c_ids_3d = (
+        tb.child_ids_3d
+        if tb.child_ids_3d is not None
+        else hplan.child_ids_dev.reshape((n_par, 2, 4))
+    )
+    c_val_3d = (
+        tb.child_valid_3d
+        if tb.child_valid_3d is not None
+        else hplan.child_valid_dev.reshape((n_par, 2, 4))
+    )
+    evt = compiled.launch(
         queue,
         mpole_child=mp_child,
         child_ids=c_ids_3d,
@@ -821,10 +879,10 @@ def run_rsr_cyclic_l2l_opencl(
     dt = np.dtype(loc_child.dtype)
     tb = _get_or_build_gpu_tables(queue, hplan, dt)
     dev_kind = "gpu" if bool(queue.device.type & cl.device_type.GPU) else "cpu"
-    sched = taylor_rsr_cyclic_l2l_gpu_schedule(
-        tb.order_ch, tb.order_mid, tb.order_par, dtype=dt, device_kind=dev_kind
+    compiled = _get_compiled_rsr_gpu_kernel(
+        queue, "l2l", tb.order_ch, tb.order_mid, tb.order_par, dt, dev_kind
     )
-    evt = sched.launch(
+    evt = compiled.launch(
         queue,
         loc_parent=loc_parent,
         src_parent=hplan.parent_local_ids_dev,

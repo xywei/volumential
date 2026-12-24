@@ -1742,6 +1742,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 self.basis_kind = "monomial"
             else:
                 self.m2l_mode = "svd"
+        is_opencl_gpu = not self._use_native_c and bool(
+            self.queue.device.type & cl.device_type.GPU
+        )
+        gpu_local_mem = (
+            int(getattr(self.queue.device, "local_mem_size", 0))
+            if is_opencl_gpu
+            else None
+        )
         self.m2m_mode: Literal["dense_wh", "rotate_shift_rotate"] = cast(
             Literal["dense_wh", "rotate_shift_rotate"],
             resolve_m2m_mode(
@@ -1751,6 +1759,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 kernel_kind=self.parsed_kernel.kind,
                 max_order=max_active_order,
                 has_custom_pde=self._custom_pde_terms_phys is not None,
+                device_kind="gpu" if is_opencl_gpu else "cpu",
+                local_mem_size=gpu_local_mem,
+                work_dtype=self.work_dtype,
             ),
         )
         self._use_so3_basis: bool = self.m2m_mode == "rotate_shift_rotate"

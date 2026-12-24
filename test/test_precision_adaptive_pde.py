@@ -24,9 +24,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
-from loopty.cost_model import analyze_schedule
-from loopty.executor import emit_code
+from loopty import IslOracle, decided_facts, emit_code
+from loopty.perf.cost_model import analyze_schedule
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -273,7 +272,7 @@ def test_precision_and_stream_gemm_config_validation() -> None:
 def test_fp32_complex64_opencl_c_zero_double_and_zero_high_warnings() -> None:
     """Confirm FP32/Complex64 PDE kernels emit zero ``double`` & high warnings."""
     oracle = IslOracle()
-    for fact in facts_for(pde_unpack_fp16_col_scaled.term):
+    for fact in decided_facts(pde_unpack_fp16_col_scaled.term):
         assert fact.status is not Status.REFUTED, fact
         if fact.status is Status.ASSUMED:
             verdict = oracle.decide(fact.term)

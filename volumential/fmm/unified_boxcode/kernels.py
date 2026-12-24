@@ -47,7 +47,7 @@ import pyopencl.array as cla
 from volumential._runtime.device import collect_events
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
-    compile_native_c_schedule,
+    compile_native_c_kernel,
 )
 from volumential._runtime.schedule import (
     parallel_1d,
@@ -2324,8 +2324,8 @@ def compile_cheb_table_c(
     k = unified_cheb_table_1d_kernel.specialize(
         T_val=np.dtype(dtype_str), q_ord=int(q_ord)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.i).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.i).with_host_isa()
     )
 
 
@@ -2340,8 +2340,8 @@ def compile_anterpolate_tab_c(
         3: unified_anterpolate_3d_tab_c_kernel,
     }[dim]
     k = base.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -2356,8 +2356,8 @@ def compile_interpolate_tab_c(
         3: unified_interpolate_3d_tab_c_kernel,
     }[dim]
     k = base.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -2373,8 +2373,8 @@ def compile_anterpolate_c(
         3: unified_anterpolate_3d_kernel,
     }[dim]
     k = base.specialize(T_val=dt, q_ord=int(q_ord))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -2390,8 +2390,8 @@ def compile_interpolate_c(
         3: unified_interpolate_3d_kernel,
     }[dim]
     k = base.specialize(T_val=dt, q_ord=int(q_ord))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -2399,8 +2399,8 @@ def compile_interpolate_c(
 def compile_orbit_gather_c(dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached Native-C :math:`B_d` orbit gather kernel."""
     k = unified_orbit_gather_kernel.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.p).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.p).with_host_isa()
     )
 
 
@@ -2408,8 +2408,8 @@ def compile_orbit_gather_c(dtype_str: str = "float64") -> NativeCKernel:
 def compile_orbit_scatter_c(dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached Native-C :math:`B_d` orbit scatter kernel."""
     k = unified_orbit_scatter_kernel.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.p).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.p).with_host_isa()
     )
 
 
@@ -2417,8 +2417,8 @@ def compile_orbit_scatter_c(dtype_str: str = "float64") -> NativeCKernel:
 def compile_dense_gemm_c(dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached Native-C fallback dense GEMM kernel."""
     k = unified_dense_gemm_kernel.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.m).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.m).with_host_isa()
     )
 
 
@@ -2430,10 +2430,9 @@ def compile_tiled_gemm_c(
     k = unified_tiled_gemm_c_kernel.specialize(
         T_val=np.dtype(dtype_str), tile_m=int(tile_m), tile_n=int(tile_n)
     )
-    sched = (
-        Schedule(k, target="c").parallel(k.g).unroll(k.mi).simd(k.ni).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.g).unroll(k.mi).simd(k.ni).with_host_isa()
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=64)
@@ -2448,8 +2447,8 @@ def compile_microcore_short_c(
         3: unified_microcore_short_3d_simd_c_kernel,
     }[dim]
     k = base.specialize(T_val=dt, blk=int(blk), deg_p1=int(deg_p1))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 
@@ -2464,8 +2463,8 @@ def compile_microcore_short_mrhs_c(
         3: unified_microcore_short_3d_mrhs_c_kernel,
     }[dim]
     k = base.specialize(T_val=dt, blk=int(blk), deg_p1=int(deg_p1))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 
@@ -2501,8 +2500,8 @@ def compile_direct_p2p_c(
         )
     else:
         raise ValueError(f"Unsupported dim={dim!r}")
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 
@@ -2529,8 +2528,8 @@ def compile_direct_p2p_mrhs_c(
         )
     else:
         raise ValueError(f"Unsupported dim={dim!r}")
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 
@@ -2548,8 +2547,8 @@ def compile_direct_p2p_3d_yukawa_poly_c(
         deg_p1=int(deg_p1),
         n_sq=int(n_sq),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 
@@ -2567,8 +2566,8 @@ def compile_direct_p2p_3d_yukawa_poly_mrhs_c(
         deg_p1=int(deg_p1),
         n_sq=int(n_sq),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 
@@ -2586,8 +2585,8 @@ def compile_direct_p2p_3d_helmholtz_poly_c(
         deg_p1=int(deg_p1),
         use_range_reduce=int(use_range_reduce),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 
@@ -2605,8 +2604,8 @@ def compile_direct_p2p_3d_helmholtz_poly_mrhs_c(
         deg_p1=int(deg_p1),
         use_range_reduce=int(use_range_reduce),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.tc).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.tc).with_host_isa()
     )
 
 

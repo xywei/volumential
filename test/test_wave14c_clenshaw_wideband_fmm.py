@@ -44,7 +44,7 @@ import math
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
+from loopty import decided_facts
 
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm.wideband_fmm import (
@@ -174,7 +174,6 @@ def test_l1_table_compression_and_bandwidth_selector() -> None:
 def test_all_wave14c_loopty_kernels_and_schedules_discharged() -> None:
     """Verify 0 REFUTED ISL facts and buildable schedules across all Wave-14c
     kernels."""
-    oracle = IslOracle()
     kernels = (
         rokhlin_clenshaw_m2l_tiled_kernel,
         rokhlin_dense_m2l_tiled_kernel,
@@ -184,7 +183,7 @@ def test_all_wave14c_loopty_kernels_and_schedules_discharged() -> None:
         rokhlin_octant_phase_l2l_kernel,
     )
     for knl in kernels:
-        facts = facts_for(knl.term, oracle)
+        facts = decided_facts(knl.term)
         refuted = [f for f in facts if f.status == Status.REFUTED]
         assert not refuted, f"{knl.term.name} refuted facts: {refuted}"
 

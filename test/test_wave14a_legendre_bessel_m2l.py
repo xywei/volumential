@@ -16,8 +16,8 @@ from typing import Any
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
-from loopty.cost_model import assert_perf_budget
+from loopty import IslOracle, decided_facts
+from loopty.perf.cost_model import assert_perf_budget
 
 import pyopencl as cl
 import sumpy.kernel as sk
@@ -523,15 +523,12 @@ def test_bessel_operators_lz_decoupling_and_isl_proofs() -> None:
     assert bops_yk.use_lz_decoupling is False
 
     # 2. Formal ISL obligation discharge on both new Bessel kernels (0 REFUTED)
-    import loopty as _loopty
-
-    decided_fn = getattr(_loopty, "decided_facts", None)
     oracle = IslOracle()
     for knl in (
         taylor_kernels.taylor_t2e_bessel_radial_kernel,
         taylor_kernels.taylor_e2t_bessel_radial_kernel,
     ):
-        tf = decided_fn(knl.term) if callable(decided_fn) else facts_for(knl.term)
+        tf = decided_facts(knl.term)
         assert tf
         for fact in tf:
             assert fact.status is not Status.REFUTED, f"{knl.term.name}: {fact}"
@@ -1596,7 +1593,7 @@ def test_rsr_p3_m2m_l2l_parity_and_compression() -> None:
         taylor_bessel_e2l_radial_tiled_cpu_kernel,
     )
     for knl in checked_kernels:
-        tf = facts_for(knl.term)
+        tf = decided_facts(knl.term)
         assert tf
         for fact in tf:
             assert fact.status is not Status.REFUTED, f"{knl.term.name}: {fact}"

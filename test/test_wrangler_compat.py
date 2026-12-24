@@ -93,7 +93,7 @@ def test_sumpy_timing_future_events_markers_and_unprofiled():
 
 
 def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
-    import loopty.compiled as loopty_compiled
+    import loopty.backends.compiled as loopty_compiled
     from loopty import Schedule
 
     from volumential.tables.list1 import (

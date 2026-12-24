@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from loopty.tools import PerformanceWarning
+from loopty import PerformanceWarning
 
 import pyopencl as cl
 import pyopencl.array as cla

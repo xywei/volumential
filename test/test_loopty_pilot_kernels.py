@@ -23,7 +23,7 @@ import pyopencl as cl
 import pyopencl.array as cla
 import pytest
 from lanky.ledger import Status
-from loopty import Arr, IslOracle, Rows, facts_for
+from loopty import Arr, IslOracle, Rows, decided_facts
 
 from volumential._runtime import tensor_ops
 from volumential.fmm import driver as fmm_driver, list4 as fmm_list4
@@ -81,7 +81,7 @@ except ImportError:
 def _assert_all_obligations_decided(kern, schedules) -> None:
     """Assert 0 REFUTED facts and every term/schedule obligation is decided."""
     oracle = IslOracle()
-    term_facts = facts_for(kern.term)
+    term_facts = decided_facts(kern.term)
     assert term_facts, f"expected non-empty facts for {kern.term.name}"
     for fact in term_facts:
         assert fact.status is not Status.REFUTED, fact
@@ -159,7 +159,7 @@ def test_list4_geometry_obligations_and_schedules() -> None:
 
 def test_list1_generic_obligations_and_schedules() -> None:
     """All generic top-level List 1 @kernels and schedules discharge with 0 REFUTED."""
-    from loopty.executor import emit_code
+    from loopty import emit_code
 
     _assert_all_obligations_decided(
         list1_box_disp_mass, [list1_box_disp_mass_schedule()]

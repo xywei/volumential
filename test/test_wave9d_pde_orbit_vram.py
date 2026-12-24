@@ -24,8 +24,8 @@ from typing import Any
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
-from loopty.tools import assert_perf_budget
+from loopty import IslOracle, decided_facts
+from loopty.perf.tools import assert_perf_budget
 from numpy.polynomial.chebyshev import chebvander
 
 import pyopencl as cl
@@ -585,7 +585,7 @@ def test_orbit_kernels_loopty_obligations_and_gpu_perf_budget() -> None:
             ),
         ),
     ):
-        for fact in facts_for(kern.term):
+        for fact in decided_facts(kern.term):
             assert fact.status is not Status.REFUTED, fact
             if fact.status is Status.ASSUMED:
                 assert oracle.decide(fact.term).ok, fact

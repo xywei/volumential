@@ -37,6 +37,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
@@ -1907,6 +1908,19 @@ def build_so3_svd_operators(
 # ---------------------------------------------------------------------------
 
 
+def rsr_cyclic_gpu_local_mem_bytes(
+    order_mid: int,
+    order_par: int | None = None,
+    *,
+    dtype: Any = np.float64,
+) -> int:
+    """Return ``__local`` shared-memory bytes per work-group for GPU Cyclic RSR."""
+    p_mid = int(order_mid) + 1
+    p_par = p_mid if order_par is None else int(order_par) + 1
+    itemsize = int(np.dtype(dtype).itemsize)
+    return (12 * p_mid * p_mid + p_par * p_par) * itemsize
+
+
 def resolve_m2m_mode(
     m2m_mode: str,
     *,
@@ -1915,8 +1929,21 @@ def resolve_m2m_mode(
     kernel_kind: str,
     max_order: int,
     has_custom_pde: bool = False,
+    device_kind: str | None = None,
+    local_mem_size: int | None = None,
+    work_dtype: Any = np.float64,
 ) -> str:
-    """Resolve ``m2m_mode in ('auto', 'dense_wh', 'rotate_shift_rotate')``."""
+    """Resolve ``m2m_mode in ('auto', 'dense_wh', 'rotate_shift_rotate')``.
+
+    On CPU (including ``backend='loopty-c'``), ``'auto'`` selects
+    ``'rotate_shift_rotate'`` at ``max_order >= AUTO_RSR_ORDER_THRESHOLD``
+    (or ``AUTO_RSR_HELMHOLTZ_ORDER_THRESHOLD`` for Helmholtz). On OpenCL GPUs
+    when *local_mem_size* is known, ``'auto'`` additionally requires the
+    ``__local`` shared-memory footprint of the fused cyclic kernel to fit
+    within ``local_mem_size // 2`` so 48 KiB GPUs retain at least 2 work-groups
+    per multiprocessor. Explicit ``m2m_mode='rotate_shift_rotate'`` is always
+    honored for eligible 3D isotropic PDEs.
+    """
     mode = str(m2m_mode).strip().lower()
     if mode not in ("auto", "dense_wh", "rotate_shift_rotate"):
         raise ValueError(
@@ -1948,7 +1975,20 @@ def resolve_m2m_mode(
         if str(kernel_kind).strip().lower() == "helmholtz"
         else AUTO_RSR_ORDER_THRESHOLD
     )
-    return "rotate_shift_rotate" if int(max_order) >= thresh else "dense_wh"
+    if int(max_order) < thresh:
+        return "dense_wh"
+    if (
+        device_kind is not None
+        and str(device_kind).strip().lower() == "gpu"
+        and local_mem_size is not None
+        and int(local_mem_size) > 0
+    ):
+        smem_bytes = rsr_cyclic_gpu_local_mem_bytes(
+            int(max_order), dtype=work_dtype
+        )
+        if smem_bytes > int(local_mem_size) // 2:
+            return "dense_wh"
+    return "rotate_shift_rotate"
 
 
 __all__ = [
@@ -1974,4 +2014,5 @@ __all__ = [
     "eval_so3_m2p_kernel_mat",
     "eval_so3_p2l_kernel_mat",
     "resolve_m2m_mode",
+    "rsr_cyclic_gpu_local_mem_bytes",
 ]
