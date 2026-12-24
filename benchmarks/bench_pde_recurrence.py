@@ -43,6 +43,7 @@ hostnames, usernames, or private paths) to
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import hashlib
 import json
@@ -69,6 +70,7 @@ from volumential.fmm.pde_recurrence import (
     l2p_laplace_grad_3d,
     l2p_stokes_3d,
     l2p_yukawa_3d,
+    laplace_3d_recurrence_tables,
     measure_basis_conditioning,
     p2m_anisotropic_3d,
     p2m_helmholtz_3d,
@@ -80,6 +82,10 @@ from volumential.fmm.pde_recurrence import (
     stokes_3d_mode_slices,
 )
 from volumential.fmm.pde_recurrence.compiled_kernels import _tables_3d_2d
+
+
+#: Private per-process build directory handles kept alive until interpreter exit.
+_TEMP_BUILD_DIRS: list[tempfile.TemporaryDirectory[str]] = []
 
 
 # ---------------------------------------------------------------------------
@@ -776,28 +782,29 @@ void c_sphcoord_schmidt_l2p_3d(
 
 
 def _compile_c_baselines() -> ctypes.CDLL:
-    """Compile the 32T AVX-512 C baseline library with Loopty's exact flags."""
+    """Compile the 32T AVX-512 C baseline library into a private temp dir."""
     caps = probe_c_compiler()
     if caps is None:
         raise RuntimeError("No C99 compiler available for C vs C benchmark.")
     src_hash = hashlib.sha256(
         f"{caps.compiler}|{caps.version_tag}|{_C_BASELINES_SOURCE}".encode()
     ).hexdigest()[:16]
-    cache_dir = Path(tempfile.gettempdir()) / "volumential_wave14d_c_bench"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = tempfile.TemporaryDirectory(prefix="volumential_wave14d_c_bench_")
+    _TEMP_BUILD_DIRS.append(tmp_dir)
+    atexit.register(tmp_dir.cleanup)
+    cache_dir = Path(tmp_dir.name)
     so_path = cache_dir / f"c_baselines_{src_hash}.so"
-    if not so_path.exists():
-        c_path = cache_dir / f"c_baselines_{src_hash}.c"
-        c_path.write_text(_C_BASELINES_SOURCE, encoding="utf-8")
-        cmd = [caps.compiler, "-std=c99", "-O3", "-shared", "-fPIC"]
-        if caps.supports_march_native:
-            cmd.append("-march=native")
-        if caps.supports_fp_contract:
-            cmd.append("-ffp-contract=fast")
-        if caps.supports_openmp:
-            cmd.append("-fopenmp")
-        cmd.extend([str(c_path), "-o", str(so_path), "-lm"])
-        subprocess.run(cmd, check=True)
+    c_path = cache_dir / f"c_baselines_{src_hash}.c"
+    c_path.write_text(_C_BASELINES_SOURCE, encoding="utf-8")
+    cmd = [caps.compiler, "-std=c99", "-O3", "-shared", "-fPIC"]
+    if caps.supports_march_native:
+        cmd.append("-march=native")
+    if caps.supports_fp_contract:
+        cmd.append("-ffp-contract=fast")
+    if caps.supports_openmp:
+        cmd.append("-fopenmp")
+    cmd.extend([str(c_path), "-o", str(so_path), "-lm"])
+    subprocess.run(cmd, check=True)
     lib = ctypes.CDLL(str(so_path))
 
     c_dp = ctypes.POINTER(ctypes.c_double)
@@ -1307,11 +1314,13 @@ def _audit_taylor_legendre_recurrence_accuracy(
 
         # Exact conditioning: full Taylor (p <= 20), harmonic Taylor, Legendre,
         # and Wave-14d L2(B^3) recurrence
+        tay_full_raw: float | None
+        tay_full_eq: float | None
         if p <= 20:
             tay_full_raw, tay_full_eq = _svd_conds(c_tay_full)
         else:
-            tay_full_raw = float("nan")
-            tay_full_eq = float("nan")
+            tay_full_raw = None
+            tay_full_eq = None
         tay_harm_raw, tay_harm_eq = _svd_conds(c_tay_harm)
         leg_raw, leg_eq = _svd_conds(q_leg)
         rec_rep = measure_basis_conditioning("laplace", p, dim=3)
@@ -1348,7 +1357,9 @@ def _audit_taylor_legendre_recurrence_accuracy(
             tpts, p, radius=r_cube, normalization="orthonormal_ball"
         )
 
-        tay_full_err = _fit_err(vtay_q, vtay_t) if p <= 20 else float("nan")
+        tay_full_err: float | None = (
+            _fit_err(vtay_q, vtay_t) if p <= 20 else None
+        )
         rows.append(
             {
                 "order": p,
@@ -1983,6 +1994,7 @@ def run_benchmark(
     # Setup time & table memory: recurrence vs Legendre nullspace QR for p = 8..24
     setup_results: list[dict[str, Any]] = []
     for p in (8, 12, 16, 20, 24):
+        laplace_3d_recurrence_tables.cache_clear()
         _tables_3d_2d.cache_clear()
         t0 = time.perf_counter()
         tabs = _tables_3d_2d(p)
@@ -2008,14 +2020,17 @@ def run_benchmark(
             }
         )
 
-    # Direct comparison vs exp_m2l.eval_regular_solid_harmonics (lpmv/factorial)
+    # Direct like-for-like comparison vs exp_m2l.eval_regular_solid_harmonics:
+    # (a) full (4096, (p+1)^2) basis table evaluation vs NumPy Cartesian rec
+    # (b) full (4096,) L2P potential contraction vs compiled Schmidt L2P
     eval_pts_n = 4096
     eval_pts = rng.uniform(-0.8, 0.8, size=(eval_pts_n, 3))
     ex, ey, ez = eval_pts[:, 0], eval_pts[:, 1], eval_pts[:, 2]
+    eval_n_boxes = eval_pts_n // 64
     eval_starts = np.arange(0, eval_pts_n, 64, dtype=np.int64)
     eval_ends = eval_starts + 64
-    eval_ctrs = np.zeros((eval_pts_n // 64, 3), dtype=np.float64)
-    eval_rads = np.ones(eval_pts_n // 64, dtype=np.float64)
+    eval_ctrs = np.zeros((eval_n_boxes, 3), dtype=np.float64)
+    eval_rads = np.ones(eval_n_boxes, dtype=np.float64)
     eval_chunks = pack_csr_box_chunks(
         eval_starts, eval_ends, eval_ctrs, eval_rads, eval_pts, vec_w=8
     )
@@ -2029,7 +2044,17 @@ def run_benchmark(
             lambda p=p: eval_laplace_3d(eval_pts, p, normalization="schmidt"),
             repeats=3,
         )
-        loc_ev = rng.standard_normal((eval_pts_n // 64, (p + 1) * (p + 1)))
+        loc_ev = rng.standard_normal((eval_n_boxes, (p + 1) * (p + 1)))
+        t_exp_l2p, _ = _time_min_median(
+            lambda p=p, loc_ev=loc_ev: np.einsum(
+                "bpk,bk->bp",
+                eval_regular_solid_harmonics(p, ex, ey, ez).reshape(
+                    eval_n_boxes, 64, -1
+                ),
+                loc_ev,
+            ).ravel(),
+            repeats=3,
+        )
         t_c_l2p, _ = _time_min_median(
             lambda p=p, loc_ev=loc_ev: l2p_laplace_3d(
                 eval_starts,
@@ -2052,9 +2077,10 @@ def run_benchmark(
                 "n_modes": (p + 1) * (p + 1),
                 "exp_m2l_lpmv_ms": t_exp * 1e3,
                 "cartesian_recurrence_numpy_ms": t_py_rec * 1e3,
+                "exp_m2l_l2p_ms": t_exp_l2p * 1e3,
                 "compiled_schmidt_l2p_ms": t_c_l2p * 1e3,
                 "speedup_numpy_vs_exp_m2l": t_exp / t_py_rec,
-                "speedup_compiled_vs_exp_m2l": t_exp / t_c_l2p,
+                "speedup_compiled_l2p_vs_exp_m2l_l2p": t_exp_l2p / t_c_l2p,
             }
         )
 
@@ -2094,7 +2120,9 @@ def run_benchmark(
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(payload, indent=2) + "\n")
+        output_path.write_text(
+            json.dumps(payload, indent=2, allow_nan=False) + "\n"
+        )
     return payload
 
 

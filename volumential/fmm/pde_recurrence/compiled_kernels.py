@@ -70,7 +70,6 @@ from volumential._runtime.native_c_backend import (
 from volumential.fmm.pde_recurrence.recurrences import (
     SolidHarmonicNormalization,
     _laplace_2d_weights,
-    _laplace_3d_diff_ops_raw,
     _quantize_param,
     _radial_l2_norms_bessel,
     eval_anisotropic_elliptic,
@@ -176,23 +175,141 @@ def _bessel_2d_mode_weights(order: int, kind: str, alpha_key: float) -> np.ndarr
     return w_1d
 
 
+#: Compact 2-term sparse stencil ``(col0, val0, col1, val1)`` of length ``M``.
+_SparseStencil = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def _pack_2term_stencil(
+    n_modes: int, rows: list[int], cols: list[int], vals: list[float]
+) -> _SparseStencil:
+    """Pack an exact ``<= 2`` nonzeros/row operator into four 1D arrays."""
+    c0 = np.zeros(n_modes, dtype=np.int32)
+    v0 = np.zeros(n_modes, dtype=np.float64)
+    c1 = np.zeros(n_modes, dtype=np.int32)
+    v1 = np.zeros(n_modes, dtype=np.float64)
+    used = np.zeros(n_modes, dtype=np.int8)
+    for r_i, c_i, val in zip(rows, cols, vals, strict=True):
+        if used[r_i] == 0:
+            c0[r_i] = c_i
+            v0[r_i] = val
+            used[r_i] = 1
+        elif used[r_i] == 1:
+            if c0[r_i] == c_i:
+                v0[r_i] += val
+            else:
+                c1[r_i] = c_i
+                v1[r_i] = val
+                used[r_i] = 2
+        else:
+            raise AssertionError(
+                f"Solid-harmonic diff row {r_i} exceeded 2 nonzeros"
+            )
+    for arr in (c0, v0, c1, v1):
+        arr.setflags(write=False)
+    return c0, v0, c1, v1
+
+
 @lru_cache(maxsize=64)
 def _laplace_3d_orthonormal_diff_ops(
     order: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return exact differentiation matrices ``(Dx, Dy, Dz)`` in the
-    unit-radius :math:`L^2(\\hat{B}^3)`-orthonormal basis.
+) -> tuple[
+    _SparseStencil,
+    _SparseStencil,
+    _SparseStencil,
+    _SparseStencil,
+    _SparseStencil,
+    _SparseStencil,
+]:
+    """Return exact :math:`O(p^2)` 2-term sparse differentiation stencils
+    ``(Dx, Dy, Dz, Dx_T, Dy_T, Dz_T)`` in the unit-radius
+    :math:`L^2(\\hat{B}^3)`-orthonormal basis (zero dense :math:`O(p^4)`
+    matrices).
     """
     p = int(order)
+    n_modes = (p + 1) * (p + 1)
     _, _, w_nm, _, _ = laplace_3d_recurrence_tables(p)
-    dx_r, dy_r, dz_r = _laplace_3d_diff_ops_raw(p)
-    ratio = w_nm[:, None] / w_nm[None, :]
-    dx = np.ascontiguousarray(dx_r * ratio, dtype=np.float64)
-    dy = np.ascontiguousarray(dy_r * ratio, dtype=np.float64)
-    dz = np.ascontiguousarray(dz_r * ratio, dtype=np.float64)
-    for mat in (dx, dy, dz):
-        mat.setflags(write=False)
-    return dx, dy, dz
+
+    rx: list[int] = []
+    cx: list[int] = []
+    vx: list[float] = []
+    ry: list[int] = []
+    cy: list[int] = []
+    vy: list[float] = []
+    rz: list[int] = []
+    cz: list[int] = []
+    vz: list[float] = []
+
+    def _add(
+        rows: list[int],
+        cols: list[int],
+        vals: list[float],
+        r_i: int,
+        c_i: int,
+        raw_val: float,
+    ) -> None:
+        rows.append(r_i)
+        cols.append(c_i)
+        vals.append(raw_val * float(w_nm[r_i] / w_nm[c_i]))
+
+    for n in range(1, p + 1):
+        idx0 = n * (n + 1)
+        _add(rz, cz, vz, idx0, (n - 1) * n, float(n))
+        if n >= 2:
+            c_xy = -math.sqrt(float(n * (n - 1)))
+            _add(rx, cx, vx, idx0, (n - 1) * n + 1, c_xy)
+            _add(ry, cy, vy, idx0, (n - 1) * n - 1, c_xy)
+        for m in range(1, n + 1):
+            idx_c = n * (n + 1) + m
+            idx_s = n * (n + 1) - m
+            if m <= n - 1:
+                c_z = math.sqrt(float(n * n - m * m))
+                _add(rz, cz, vz, idx_c, (n - 1) * n + m, c_z)
+                _add(rz, cz, vz, idx_s, (n - 1) * n - m, c_z)
+            alpha = 0.5 * math.sqrt(float((n + m) * (n + m - 1)))
+            _add(rx, cx, vx, idx_c, (n - 1) * n + (m - 1), alpha)
+            _add(ry, cy, vy, idx_s, (n - 1) * n + (m - 1), alpha)
+            if m > 1:
+                _add(rx, cx, vx, idx_s, (n - 1) * n - (m - 1), alpha)
+                _add(ry, cy, vy, idx_c, (n - 1) * n - (m - 1), -alpha)
+            if m + 1 <= n - 1:
+                beta = 0.5 * math.sqrt(float((n - m) * (n - m - 1)))
+                _add(rx, cx, vx, idx_c, (n - 1) * n + (m + 1), -beta)
+                _add(rx, cx, vx, idx_s, (n - 1) * n - (m + 1), -beta)
+                _add(ry, cy, vy, idx_c, (n - 1) * n - (m + 1), -beta)
+                _add(ry, cy, vy, idx_s, (n - 1) * n + (m + 1), beta)
+
+    return (
+        _pack_2term_stencil(n_modes, rx, cx, vx),
+        _pack_2term_stencil(n_modes, ry, cy, vy),
+        _pack_2term_stencil(n_modes, rz, cz, vz),
+        _pack_2term_stencil(n_modes, cx, rx, vx),
+        _pack_2term_stencil(n_modes, cy, ry, vy),
+        _pack_2term_stencil(n_modes, cz, rz, vz),
+    )
+
+
+def _apply_sparse_right(
+    mat: np.ndarray, stencil_t: _SparseStencil
+) -> np.ndarray:
+    """Compute ``mat @ op`` in :math:`O(N_{\\text{box}} p^2)` using ``op.T``."""
+    c0, v0, c1, v1 = stencil_t
+    if mat.shape[0] == 0:
+        return np.zeros_like(mat, dtype=np.float64)
+    if _resolve_backend("auto") == "loopty-c":
+        mat_c = np.ascontiguousarray(mat, dtype=np.float64)
+        out = np.empty_like(mat_c)
+        knl = _compile_apply_2term_stencil_c()
+        knl(mat=mat_c, c0=c0, v0=v0, c1=c1, v1=v1, out=out)
+        return out
+    return mat[:, c0] * v0[None, :] + mat[:, c1] * v1[None, :]
+
+
+def _is_uniform_radius(rad_arr: np.ndarray) -> bool:
+    """Return ``True`` when all box radii agree within a relative ``1e-12`` tol."""
+    if rad_arr.size <= 1:
+        return True
+    r0 = float(rad_arr[0])
+    return bool(np.max(np.abs(rad_arr - r0)) <= 1e-12 * r0)
 
 
 @lru_cache(maxsize=128)
@@ -238,6 +355,64 @@ class ScatteredBoxChunks:
     radii: np.ndarray
     point_to_chunk_slot: np.ndarray
     is_aligned: bool
+    box_tile_offsets: np.ndarray
+    box_tile_ids: np.ndarray
+    tile_chunks: np.ndarray
+    tile_valid: np.ndarray
+
+
+def _build_chunk_tiles(
+    n_chunks_per_box: np.ndarray,
+    box_chunk_offsets: np.ndarray,
+    box_chunk_ids: np.ndarray,
+    dtype: np.dtype[Any],
+    *,
+    max_tile: int = 8,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Group each box's SIMD chunks into L1-resident tiles of up to ``max_tile``."""
+    n_boxes = int(n_chunks_per_box.shape[0])
+    n_chunks = int(box_chunk_ids.shape[0])
+    if n_chunks == 0:
+        return (
+            np.zeros(n_boxes + 1, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            np.empty((0, 1), dtype=np.int32),
+            np.empty((0, 1), dtype=dtype),
+        )
+    t_ch = int(min(max_tile, int(np.max(n_chunks_per_box))))
+    if bool(np.all((n_chunks_per_box % t_ch) == 0)):
+        n_tiles_per_box = n_chunks_per_box // t_ch
+        box_tile_offsets = np.zeros(n_boxes + 1, dtype=np.int32)
+        np.cumsum(n_tiles_per_box, out=box_tile_offsets[1:])
+        n_tiles = int(box_tile_offsets[-1])
+        box_tile_ids = np.arange(n_tiles, dtype=np.int32)
+        tile_chunks = np.ascontiguousarray(
+            box_chunk_ids.reshape(n_tiles, t_ch), dtype=np.int32
+        )
+        tile_valid = np.ones((n_tiles, t_ch), dtype=dtype)
+        return box_tile_offsets, box_tile_ids, tile_chunks, tile_valid
+
+    n_tiles_per_box = (n_chunks_per_box + t_ch - 1) // t_ch
+    box_tile_offsets = np.zeros(n_boxes + 1, dtype=np.int32)
+    np.cumsum(n_tiles_per_box, out=box_tile_offsets[1:])
+    n_tiles = int(box_tile_offsets[-1])
+    box_tile_ids = np.arange(n_tiles, dtype=np.int32)
+    tile_chunks = np.empty((n_tiles, t_ch), dtype=np.int32)
+    tile_valid = np.zeros((n_tiles, t_ch), dtype=dtype)
+    for b in range(n_boxes):
+        cnt = int(n_chunks_per_box[b])
+        if cnt == 0:
+            continue
+        c0 = int(box_chunk_offsets[b])
+        t0 = int(box_tile_offsets[b])
+        nt = int(n_tiles_per_box[b])
+        tile_chunks[t0 : t0 + nt, :] = box_chunk_ids[c0]
+        for ti in range(nt):
+            s = ti * t_ch
+            k = min(t_ch, cnt - s)
+            tile_chunks[t0 + ti, :k] = box_chunk_ids[c0 + s : c0 + s + k]
+            tile_valid[t0 + ti, :k] = 1.0
+    return box_tile_offsets, box_tile_ids, tile_chunks, tile_valid
 
 
 def pack_csr_box_chunks(
@@ -323,6 +498,9 @@ def pack_csr_box_chunks(
     centers_t = tuple(
         np.ascontiguousarray(ctrs[:, ax], dtype=dt) for ax in range(dim)
     )
+    box_tile_offsets, box_tile_ids, tile_chunks, tile_valid = _build_chunk_tiles(
+        n_chunks_per_box, box_chunk_offsets, box_chunk_ids, dt
+    )
     return ScatteredBoxChunks(
         dim=dim,
         vec_w=vw,
@@ -338,6 +516,10 @@ def pack_csr_box_chunks(
         radii=rad_arr,
         point_to_chunk_slot=point_to_slot,
         is_aligned=is_aligned,
+        box_tile_offsets=box_tile_offsets,
+        box_tile_ids=box_tile_ids,
+        tile_chunks=tile_chunks,
+        tile_valid=tile_valid,
     )
 
 
@@ -376,16 +558,47 @@ def _unpack_point_values(
 # ---------------------------------------------------------------------------
 
 
-_n_boxes, _n_modes, _p_p1, _n_chunks, _n_rhs, vec_w = dims(
-    "n_boxes n_modes p_p1 n_chunks n_rhs vec_w"
+_n_boxes, _n_modes, _p_p1, _n_chunks, _n_rhs, _n_tiles, _t_ch, vec_w = dims(
+    "n_boxes n_modes p_p1 n_chunks n_rhs n_tiles t_ch vec_w"
 )
 _bchunks = Ragged("bchunks")
+_btiles = Ragged("btiles")
 _T_val = DType("T_val", default=Real, kind="floating")
 
 
 @kernel
+def apply_2term_stencil_loopty_kernel(
+    mat: Arr[Fin[_n_boxes], Fin[_n_modes], _T_val],
+    c0: Arr[Fin[_n_modes], Fin[_n_modes]],
+    v0: Arr[Fin[_n_modes], _T_val],
+    c1: Arr[Fin[_n_modes], Fin[_n_modes]],
+    v1: Arr[Fin[_n_modes], _T_val],
+    out: Arr[Fin[_n_boxes], Fin[_n_modes], _T_val],
+):
+    """Apply an exact 2-term :math:`O(p^2)` sparse differentiation stencil
+    across all boxes in parallel (zero dense :math:`O(p^4)` storage or matmul).
+    """
+    for b in out.dom:
+        for k in out.dom[b]:
+            out[b, k] = mat[b, c0[k]] * v0[k] + mat[b, c1[k]] * v1[k]
+
+
+def _tree_sum(terms: list[Any]) -> Any:
+    """Fold *terms* into a balanced binary sum without dynamic loops."""
+    n = len(terms)
+    if n == 1:
+        return terms[0]
+    if n == 2:
+        return terms[0] + terms[1]
+    mid = n // 2
+    return _tree_sum(terms[:mid]) + _tree_sum(terms[mid:])
+
+
+@kernel
 def p2m_laplace_3d_loopty_kernel(
-    box_chunks: Arr[Fin[_n_boxes], _bchunks, Fin[_n_chunks]],
+    box_tiles: Arr[Fin[_n_boxes], _btiles, Fin[_n_tiles]],
+    tile_chunks: Arr[Fin[_n_tiles], Fin[_t_ch], Fin[_n_chunks]],
+    tile_valid: Arr[Fin[_n_tiles], Fin[_t_ch], _T_val],
     px: Arr[Fin[_n_chunks], Fin[vec_w], _T_val],
     py: Arr[Fin[_n_chunks], Fin[vec_w], _T_val],
     pz: Arr[Fin[_n_chunks], Fin[vec_w], _T_val],
@@ -404,91 +617,119 @@ def p2m_laplace_3d_loopty_kernel(
     mp: Arr[Fin[_n_boxes], Fin[_n_modes], _T_val],
     *,
     vec_w: Const[int] = 8,
+    t_cap: Const[int] = 8,
+    p_cap: Const[int] = 36,
 ):
-    """3D Laplace :math:`O(p^2)` scattered ``P2M`` via pure Cartesian trig-free
-    3-term solid-harmonic recurrence in ``(x, y, z, r^2)``.
+    """3D Laplace :math:`O(p^2)` scattered ``P2M`` via L1-tiled ``m``-outer
+    trig-free Cartesian 3-term recurrence accumulating vertically across
+    ``vec_w`` SIMD lanes into ``(p_cap + 1, vec_w)`` L1 buffers (zero
+    horizontal reductions and zero indirect indexing inside the hot loop).
     """
-    for b in mp.dom:
-        for k0 in mp.dom[b]:
-            mp[b, k0] = 0.0
-        cxb = cx[b]
-        cyb = cy[b]
-        czb = cz[b]
-        ir = inv_r[b]
-        for ci in box_chunks.dom[b]:
-            ch = box_chunks[b, ci]
-            x = scratch((vec_w,), dtype=_T_val)
-            y = scratch((vec_w,), dtype=_T_val)
-            z = scratch((vec_w,), dtype=_T_val)
-            r2 = scratch((vec_w,), dtype=_T_val)
-            qv = scratch((vec_w,), dtype=_T_val)
-            cm = scratch((vec_w,), dtype=_T_val)
-            sm = scratch((vec_w,), dtype=_T_val)
-            qc = scratch((vec_w,), dtype=_T_val)
-            qs = scratch((vec_w,), dtype=_T_val)
-            p2 = scratch((vec_w,), dtype=_T_val)
-            p1 = scratch((vec_w,), dtype=_T_val)
-            t0 = scratch((vec_w,), dtype=_T_val)
-            t1 = scratch((vec_w,), dtype=_T_val)
-            for v in Fin[vec_w]:
-                xv = (px[ch, v] - cxb) * ir
-                yv = (py[ch, v] - cyb) * ir
-                zv = (pz[ch, v] - czb) * ir
-                x[v] = xv
-                y[v] = yv
-                z[v] = zv
-                r2[v] = xv * xv + yv * yv + zv * zv
-                qv[v] = q[ch, v]
-                cm[v] = 1.0
-                sm[v] = 0.0
-            for m in Fin[_p_p1]:
-                if m > 0:
-                    sc = sec_c[m]
+    if (_p_p1 <= p_cap + 1) & (_t_ch <= t_cap):
+        for b in mp.dom:
+            for k0 in mp.dom[b]:
+                mp[b, k0] = 0.0
+            cxb = cx[b]
+            cyb = cy[b]
+            czb = cz[b]
+            ir = inv_r[b]
+            for ti in box_tiles.dom[b]:
+                tl = box_tiles[b, ti]
+                x = scratch((t_cap, vec_w), dtype=_T_val)
+                y = scratch((t_cap, vec_w), dtype=_T_val)
+                z = scratch((t_cap, vec_w), dtype=_T_val)
+                r2 = scratch((t_cap, vec_w), dtype=_T_val)
+                qv = scratch((t_cap, vec_w), dtype=_T_val)
+                cm = scratch((t_cap, vec_w), dtype=_T_val)
+                sm = scratch((t_cap, vec_w), dtype=_T_val)
+                mc_n = scratch((p_cap + 1, vec_w), dtype=_T_val)
+                ms_n = scratch((p_cap + 1, vec_w), dtype=_T_val)
+                for c0 in Fin[_t_ch]:
+                    ch = tile_chunks[tl, c0]
+                    w_val = tile_valid[tl, c0]
                     for v in Fin[vec_w]:
-                        t0[v] = sc * (x[v] * cm[v] - y[v] * sm[v])
-                        t1[v] = sc * (y[v] * cm[v] + x[v] * sm[v])
-                    for v in Fin[vec_w]:
-                        cm[v] = t0[v]
-                        sm[v] = t1[v]
-                for v in Fin[vec_w]:
-                    qc[v] = qv[v] * cm[v]
-                    qs[v] = qv[v] * sm[v]
-                    p2[v] = 1.0
-                wm0 = w_tab[m, m]
-                mp[b, idx_c[m, m]] += wm0 * reduce_sum(qc[v] for v in Fin[vec_w])
-                if m > 0:
-                    mp[b, idx_s[m, m]] += wm0 * reduce_sum(
-                        qs[v] for v in Fin[vec_w]
-                    )
-                if m + 1 < _p_p1:
-                    sbc = sub_c[m]
-                    for v in Fin[vec_w]:
-                        p1[v] = sbc * z[v]
-                    wm1 = w_tab[m, m + 1]
-                    mp[b, idx_c[m, m + 1]] += wm1 * reduce_sum(
-                        qc[v] * p1[v] for v in Fin[vec_w]
-                    )
-                    if m > 0:
-                        mp[b, idx_s[m, m + 1]] += wm1 * reduce_sum(
-                            qs[v] * p1[v] for v in Fin[vec_w]
-                        )
-                for n in Fin[_p_p1]:
-                    if n >= m + 2:
-                        an_c = a_tab[m, n]
-                        bn_c = b_tab[m, n]
-                        wmn = w_tab[m, n]
-                        for v in Fin[vec_w]:
-                            t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
-                        for v in Fin[vec_w]:
-                            p2[v] = p1[v]
-                            p1[v] = t0[v]
-                        mp[b, idx_c[m, n]] += wmn * reduce_sum(
-                            qc[v] * p1[v] for v in Fin[vec_w]
-                        )
+                        xv = (px[ch, v] - cxb) * ir
+                        yv = (py[ch, v] - cyb) * ir
+                        zv = (pz[ch, v] - czb) * ir
+                        x[c0, v] = xv
+                        y[c0, v] = yv
+                        z[c0, v] = zv
+                        r2[c0, v] = xv * xv + yv * yv + zv * zv
+                        qv[c0, v] = q[ch, v] * w_val
+                        cm[c0, v] = 1.0
+                        sm[c0, v] = 0.0
+                for m in Fin[_p_p1]:
+                    for n0 in Fin[_p_p1]:
+                        if n0 >= m:
+                            for v in Fin[vec_w]:
+                                mc_n[n0, v] = 0.0
+                                ms_n[n0, v] = 0.0
+                    for c1 in Fin[_t_ch]:
+                        qc = scratch((vec_w,), dtype=_T_val)
+                        qs = scratch((vec_w,), dtype=_T_val)
+                        p2 = scratch((vec_w,), dtype=_T_val)
+                        p1 = scratch((vec_w,), dtype=_T_val)
+                        t0 = scratch((vec_w,), dtype=_T_val)
+                        t1 = scratch((vec_w,), dtype=_T_val)
                         if m > 0:
-                            mp[b, idx_s[m, n]] += wmn * reduce_sum(
-                                qs[v] * p1[v] for v in Fin[vec_w]
+                            sc = sec_c[m]
+                            for v in Fin[vec_w]:
+                                t0[v] = sc * (
+                                    x[c1, v] * cm[c1, v] - y[c1, v] * sm[c1, v]
+                                )
+                            for v in Fin[vec_w]:
+                                t1[v] = sc * (
+                                    y[c1, v] * cm[c1, v] + x[c1, v] * sm[c1, v]
+                                )
+                            for v in Fin[vec_w]:
+                                cm[c1, v] = t0[v]
+                            for v in Fin[vec_w]:
+                                sm[c1, v] = t1[v]
+                        for v in Fin[vec_w]:
+                            qc[v] = qv[c1, v] * cm[c1, v]
+                        for v in Fin[vec_w]:
+                            qs[v] = qv[c1, v] * sm[c1, v]
+                        for v in Fin[vec_w]:
+                            p2[v] = 1.0
+                        for v in Fin[vec_w]:
+                            mc_n[m, v] += qc[v]
+                        for v in Fin[vec_w]:
+                            ms_n[m, v] += qs[v]
+                        if m + 1 < _p_p1:
+                            sbc = sub_c[m]
+                            for v in Fin[vec_w]:
+                                p1[v] = sbc * z[c1, v]
+                            for v in Fin[vec_w]:
+                                mc_n[m + 1, v] += qc[v] * p1[v]
+                            for v in Fin[vec_w]:
+                                ms_n[m + 1, v] += qs[v] * p1[v]
+                        for n in Fin[_p_p1]:
+                            if n >= m + 2:
+                                an_c = a_tab[m, n]
+                                bn_c = b_tab[m, n]
+                                for v in Fin[vec_w]:
+                                    t0[v] = (
+                                        (an_c * z[c1, v]) * p1[v]
+                                        - (bn_c * r2[c1, v]) * p2[v]
+                                    )
+                                for v in Fin[vec_w]:
+                                    p2[v] = p1[v]
+                                for v in Fin[vec_w]:
+                                    p1[v] = t0[v]
+                                for v in Fin[vec_w]:
+                                    mc_n[n, v] += qc[v] * t0[v]
+                                for v in Fin[vec_w]:
+                                    ms_n[n, v] += qs[v] * t0[v]
+                    for n1 in Fin[_p_p1]:
+                        if n1 >= m:
+                            wmn = w_tab[m, n1]
+                            mp[b, idx_c[m, n1]] += wmn * _tree_sum(
+                                [mc_n[n1, v] for v in range(vec_w)]
                             )
+                            if m > 0:
+                                mp[b, idx_s[m, n1]] += wmn * _tree_sum(
+                                    [ms_n[n1, v] for v in range(vec_w)]
+                                )
 
 
 @kernel
@@ -729,88 +970,96 @@ def l2p_laplace_3d_mrhs_loopty_kernel(
     pot: Arr[Fin[_n_chunks], Fin[_n_rhs], Fin[vec_w], _T_val],
     *,
     vec_w: Const[int] = 8,
+    rhs_cap: Const[int] = 12,
 ):
     """Multi-channel 3D Laplace ``L2P`` sharing one solid-harmonic recurrence
-    (powers value+gradient ``L2P`` with ``n_rhs=4`` and 3D Stokes Lamb ``L2P``).
+    (powers value+gradient ``L2P`` with ``n_rhs=4`` and 3D Stokes Lamb ``L2P``
+    with ``n_rhs=11``), keeping per-channel accumulators in L1 scratch and
+    multiplying by ``(cm, sm)`` once per order ``m``.
     """
-    for ch in pot.dom:
-        b = box_of_chunk[ch]
-        cxb = cx[b]
-        cyb = cy[b]
-        czb = cz[b]
-        ir = inv_r[b]
-        x = scratch((vec_w,), dtype=_T_val)
-        y = scratch((vec_w,), dtype=_T_val)
-        z = scratch((vec_w,), dtype=_T_val)
-        r2 = scratch((vec_w,), dtype=_T_val)
-        cm = scratch((vec_w,), dtype=_T_val)
-        sm = scratch((vec_w,), dtype=_T_val)
-        p2 = scratch((vec_w,), dtype=_T_val)
-        p1 = scratch((vec_w,), dtype=_T_val)
-        cv = scratch((vec_w,), dtype=_T_val)
-        sv = scratch((vec_w,), dtype=_T_val)
-        t0 = scratch((vec_w,), dtype=_T_val)
-        t1 = scratch((vec_w,), dtype=_T_val)
-        for v in Fin[vec_w]:
-            xv = (px[ch, v] - cxb) * ir
-            yv = (py[ch, v] - cyb) * ir
-            zv = (pz[ch, v] - czb) * ir
-            x[v] = xv
-            y[v] = yv
-            z[v] = zv
-            r2[v] = xv * xv + yv * yv + zv * zv
-            cm[v] = 1.0
-            sm[v] = 0.0
-        for r0 in Fin[_n_rhs]:
+    if _n_rhs <= rhs_cap:
+        for ch in pot.dom:
+            b = box_of_chunk[ch]
+            cxb = cx[b]
+            cyb = cy[b]
+            czb = cz[b]
+            ir = inv_r[b]
+            x = scratch((vec_w,), dtype=_T_val)
+            y = scratch((vec_w,), dtype=_T_val)
+            z = scratch((vec_w,), dtype=_T_val)
+            r2 = scratch((vec_w,), dtype=_T_val)
+            cm = scratch((vec_w,), dtype=_T_val)
+            sm = scratch((vec_w,), dtype=_T_val)
+            p2 = scratch((vec_w,), dtype=_T_val)
+            p1 = scratch((vec_w,), dtype=_T_val)
+            t0 = scratch((vec_w,), dtype=_T_val)
+            t1 = scratch((vec_w,), dtype=_T_val)
+            acc = scratch((rhs_cap, vec_w), dtype=_T_val)
+            sc_acc = scratch((rhs_cap, vec_w), dtype=_T_val)
+            ss_acc = scratch((rhs_cap, vec_w), dtype=_T_val)
             for v in Fin[vec_w]:
-                pot[ch, r0, v] = 0.0
-        for m in Fin[_p_p1]:
-            if m > 0:
-                sc = sec_c[m]
+                xv = (px[ch, v] - cxb) * ir
+                yv = (py[ch, v] - cyb) * ir
+                zv = (pz[ch, v] - czb) * ir
+                x[v] = xv
+                y[v] = yv
+                z[v] = zv
+                r2[v] = xv * xv + yv * yv + zv * zv
+                cm[v] = 1.0
+                sm[v] = 0.0
+            for m in Fin[_p_p1]:
+                if m > 0:
+                    sc = sec_c[m]
+                    for v in Fin[vec_w]:
+                        t0[v] = sc * (x[v] * cm[v] - y[v] * sm[v])
+                        t1[v] = sc * (y[v] * cm[v] + x[v] * sm[v])
+                    for v in Fin[vec_w]:
+                        cm[v] = t0[v]
+                        sm[v] = t1[v]
                 for v in Fin[vec_w]:
-                    t0[v] = sc * (x[v] * cm[v] - y[v] * sm[v])
-                    t1[v] = sc * (y[v] * cm[v] + x[v] * sm[v])
-                for v in Fin[vec_w]:
-                    cm[v] = t0[v]
-                    sm[v] = t1[v]
-            for v in Fin[vec_w]:
-                p2[v] = 1.0
-            wm0 = w_tab[m, m]
-            for r in Fin[_n_rhs]:
-                lc0 = loc[b, r, idx_c[m, m]] * wm0
-                ls0 = loc[b, r, idx_s[m, m]] * wm0
-                for v in Fin[vec_w]:
-                    pot[ch, r, v] += lc0 * cm[v] + ls0 * sm[v]
-            if m + 1 < _p_p1:
-                sbc = sub_c[m]
-                for v in Fin[vec_w]:
-                    pv1 = sbc * z[v]
-                    p1[v] = pv1
-                    cv[v] = pv1 * cm[v]
-                    sv[v] = pv1 * sm[v]
-                wm1 = w_tab[m, m + 1]
+                    p2[v] = 1.0
+                wm0 = w_tab[m, m]
                 for r in Fin[_n_rhs]:
-                    lc1 = loc[b, r, idx_c[m, m + 1]] * wm1
-                    ls1 = loc[b, r, idx_s[m, m + 1]] * wm1
+                    lc0 = loc[b, r, idx_c[m, m]] * wm0
+                    ls0 = loc[b, r, idx_s[m, m]] * wm0
                     for v in Fin[vec_w]:
-                        pot[ch, r, v] += lc1 * cv[v] + ls1 * sv[v]
-            for n in Fin[_p_p1]:
-                if n >= m + 2:
-                    an_c = a_tab[m, n]
-                    bn_c = b_tab[m, n]
-                    wmn = w_tab[m, n]
+                        sc_acc[r, v] = lc0
+                        ss_acc[r, v] = ls0
+                if m + 1 < _p_p1:
+                    sbc = sub_c[m]
                     for v in Fin[vec_w]:
-                        t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
-                        cv[v] = t0[v] * cm[v]
-                        sv[v] = t0[v] * sm[v]
-                    for v in Fin[vec_w]:
-                        p2[v] = p1[v]
-                        p1[v] = t0[v]
+                        p1[v] = sbc * z[v]
+                    wm1 = w_tab[m, m + 1]
                     for r in Fin[_n_rhs]:
-                        lcn = loc[b, r, idx_c[m, n]] * wmn
-                        lsn = loc[b, r, idx_s[m, n]] * wmn
+                        lc1 = loc[b, r, idx_c[m, m + 1]] * wm1
+                        ls1 = loc[b, r, idx_s[m, m + 1]] * wm1
                         for v in Fin[vec_w]:
-                            pot[ch, r, v] += lcn * cv[v] + lsn * sv[v]
+                            sc_acc[r, v] += lc1 * p1[v]
+                            ss_acc[r, v] += ls1 * p1[v]
+                for n in Fin[_p_p1]:
+                    if n >= m + 2:
+                        an_c = a_tab[m, n]
+                        bn_c = b_tab[m, n]
+                        wmn = w_tab[m, n]
+                        for v in Fin[vec_w]:
+                            t0[v] = (
+                                (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
+                            )
+                        for v in Fin[vec_w]:
+                            p2[v] = p1[v]
+                            p1[v] = t0[v]
+                        for r in Fin[_n_rhs]:
+                            lcn = loc[b, r, idx_c[m, n]] * wmn
+                            lsn = loc[b, r, idx_s[m, n]] * wmn
+                            for v in Fin[vec_w]:
+                                sc_acc[r, v] += lcn * t0[v]
+                                ss_acc[r, v] += lsn * t0[v]
+                for r in Fin[_n_rhs]:
+                    for v in Fin[vec_w]:
+                        acc[r, v] += sc_acc[r, v] * cm[v] + ss_acc[r, v] * sm[v]
+            for r0 in Fin[_n_rhs]:
+                for v in Fin[vec_w]:
+                    pot[ch, r0, v] = acc[r0, v]
 
 
 @kernel
@@ -844,6 +1093,7 @@ def miller_bessel_3d_loopty_kernel(
         q_next = scratch((vec_w,), dtype=_T_val)
         q_curr = scratch((vec_w,), dtype=_T_val)
         q_prev = scratch((vec_w,), dtype=_T_val)
+        ov_s = scratch((vec_w,), dtype=_T_val)
         sc_b = scratch((vec_w,), dtype=_T_val)
         t0 = scratch((vec_w,), dtype=_T_val)
         t1 = scratch((vec_w,), dtype=_T_val)
@@ -871,8 +1121,15 @@ def miller_bessel_3d_loopty_kernel(
                 else:
                     q_prev[v] = q_curr[v] - (coef * z2_b[v]) * q_next[v]
             for v in Fin[vec_w]:
-                q_next[v] = q_curr[v]
-                q_curr[v] = q_prev[v]
+                ov_s[v] = l_where(l_abs(q_prev[v]) > 1.0e16, 1.0e-16, 1.0)
+            for v in Fin[vec_w]:
+                q_next[v] = q_curr[v] * ov_s[v]
+                q_curr[v] = q_prev[v] * ov_s[v]
+            if n_idx < _p_p1:
+                for j_s in Fin[_p_p1]:
+                    if j_s >= n_idx:
+                        for v in Fin[vec_w]:
+                            fn_out[ch, j_s, v] = fn_out[ch, j_s, v] * ov_s[v]
         for v in Fin[vec_w]:
             zv0 = z_b[v]
             t0[v] = l_where(zv0 < 0.05, 1.0, zv0)
@@ -933,7 +1190,9 @@ def miller_bessel_3d_loopty_kernel(
 
 @kernel
 def p2m_weighted_3d_loopty_kernel(
-    box_chunks: Arr[Fin[_n_boxes], _bchunks, Fin[_n_chunks]],
+    box_tiles: Arr[Fin[_n_boxes], _btiles, Fin[_n_tiles]],
+    tile_chunks: Arr[Fin[_n_tiles], Fin[_t_ch], Fin[_n_chunks]],
+    tile_valid: Arr[Fin[_n_tiles], Fin[_t_ch], _T_val],
     px: Arr[Fin[_n_chunks], Fin[vec_w], _T_val],
     py: Arr[Fin[_n_chunks], Fin[vec_w], _T_val],
     pz: Arr[Fin[_n_chunks], Fin[vec_w], _T_val],
@@ -953,93 +1212,125 @@ def p2m_weighted_3d_loopty_kernel(
     mp: Arr[Fin[_n_boxes], Fin[_n_modes], _T_val],
     *,
     vec_w: Const[int] = 8,
+    t_cap: Const[int] = 8,
+    p_cap: Const[int] = 36,
 ):
     """3D Helmholtz/Yukawa :math:`O(p^2)` ``P2M`` applying radial Bessel
-    factors ``fn_in[ch, n, v]`` to the pure Cartesian solid-harmonic recurrence.
+    factors ``fn_in[ch, n, v]`` via L1-tiled ``m``-outer vertical-SIMD
+    accumulation into ``(p_cap + 1, vec_w)`` L1 buffers.
     """
-    for b in mp.dom:
-        for k0 in mp.dom[b]:
-            mp[b, k0] = 0.0
-        cxb = cx[b]
-        cyb = cy[b]
-        czb = cz[b]
-        ir = inv_r[b]
-        for ci in box_chunks.dom[b]:
-            ch = box_chunks[b, ci]
-            x = scratch((vec_w,), dtype=_T_val)
-            y = scratch((vec_w,), dtype=_T_val)
-            z = scratch((vec_w,), dtype=_T_val)
-            r2 = scratch((vec_w,), dtype=_T_val)
-            qv = scratch((vec_w,), dtype=_T_val)
-            cm = scratch((vec_w,), dtype=_T_val)
-            sm = scratch((vec_w,), dtype=_T_val)
-            qc = scratch((vec_w,), dtype=_T_val)
-            qs = scratch((vec_w,), dtype=_T_val)
-            p2 = scratch((vec_w,), dtype=_T_val)
-            p1 = scratch((vec_w,), dtype=_T_val)
-            t0 = scratch((vec_w,), dtype=_T_val)
-            t1 = scratch((vec_w,), dtype=_T_val)
-            for v in Fin[vec_w]:
-                xv = (px[ch, v] - cxb) * ir
-                yv = (py[ch, v] - cyb) * ir
-                zv = (pz[ch, v] - czb) * ir
-                x[v] = xv
-                y[v] = yv
-                z[v] = zv
-                r2[v] = xv * xv + yv * yv + zv * zv
-                qv[v] = q[ch, v]
-                cm[v] = 1.0
-                sm[v] = 0.0
-            for m in Fin[_p_p1]:
-                if m > 0:
-                    sc = sec_c[m]
+    if (_p_p1 <= p_cap + 1) & (_t_ch <= t_cap):
+        for b in mp.dom:
+            for k0 in mp.dom[b]:
+                mp[b, k0] = 0.0
+            cxb = cx[b]
+            cyb = cy[b]
+            czb = cz[b]
+            ir = inv_r[b]
+            for ti in box_tiles.dom[b]:
+                tl = box_tiles[b, ti]
+                x = scratch((t_cap, vec_w), dtype=_T_val)
+                y = scratch((t_cap, vec_w), dtype=_T_val)
+                z = scratch((t_cap, vec_w), dtype=_T_val)
+                r2 = scratch((t_cap, vec_w), dtype=_T_val)
+                qv = scratch((t_cap, vec_w), dtype=_T_val)
+                cm = scratch((t_cap, vec_w), dtype=_T_val)
+                sm = scratch((t_cap, vec_w), dtype=_T_val)
+                mc_n = scratch((p_cap + 1, vec_w), dtype=_T_val)
+                ms_n = scratch((p_cap + 1, vec_w), dtype=_T_val)
+                for c0 in Fin[_t_ch]:
+                    ch = tile_chunks[tl, c0]
+                    w_val = tile_valid[tl, c0]
                     for v in Fin[vec_w]:
-                        t0[v] = sc * (x[v] * cm[v] - y[v] * sm[v])
-                        t1[v] = sc * (y[v] * cm[v] + x[v] * sm[v])
-                    for v in Fin[vec_w]:
-                        cm[v] = t0[v]
-                        sm[v] = t1[v]
-                for v in Fin[vec_w]:
-                    qc[v] = qv[v] * cm[v]
-                    qs[v] = qv[v] * sm[v]
-                    p2[v] = 1.0
-                wm0 = w_tab[m, m]
-                mp[b, idx_c[m, m]] += wm0 * reduce_sum(
-                    qc[v] * fn_in[ch, m, v] for v in Fin[vec_w]
-                )
-                if m > 0:
-                    mp[b, idx_s[m, m]] += wm0 * reduce_sum(
-                        qs[v] * fn_in[ch, m, v] for v in Fin[vec_w]
-                    )
-                if m + 1 < _p_p1:
-                    sbc = sub_c[m]
-                    for v in Fin[vec_w]:
-                        p1[v] = sbc * z[v]
-                    wm1 = w_tab[m, m + 1]
-                    mp[b, idx_c[m, m + 1]] += wm1 * reduce_sum(
-                        qc[v] * fn_in[ch, m + 1, v] * p1[v] for v in Fin[vec_w]
-                    )
-                    if m > 0:
-                        mp[b, idx_s[m, m + 1]] += wm1 * reduce_sum(
-                            qs[v] * fn_in[ch, m + 1, v] * p1[v] for v in Fin[vec_w]
-                        )
-                for n in Fin[_p_p1]:
-                    if n >= m + 2:
-                        an_c = a_tab[m, n]
-                        bn_c = b_tab[m, n]
-                        wmn = w_tab[m, n]
-                        for v in Fin[vec_w]:
-                            t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
-                        for v in Fin[vec_w]:
-                            p2[v] = p1[v]
-                            p1[v] = t0[v]
-                        mp[b, idx_c[m, n]] += wmn * reduce_sum(
-                            qc[v] * fn_in[ch, n, v] * p1[v] for v in Fin[vec_w]
-                        )
+                        xv = (px[ch, v] - cxb) * ir
+                        yv = (py[ch, v] - cyb) * ir
+                        zv = (pz[ch, v] - czb) * ir
+                        x[c0, v] = xv
+                        y[c0, v] = yv
+                        z[c0, v] = zv
+                        r2[c0, v] = xv * xv + yv * yv + zv * zv
+                        qv[c0, v] = q[ch, v] * w_val
+                        cm[c0, v] = 1.0
+                        sm[c0, v] = 0.0
+                for m in Fin[_p_p1]:
+                    for n0 in Fin[_p_p1]:
+                        if n0 >= m:
+                            for v in Fin[vec_w]:
+                                mc_n[n0, v] = 0.0
+                                ms_n[n0, v] = 0.0
+                    for c1 in Fin[_t_ch]:
+                        ch1 = tile_chunks[tl, c1]
+                        qc = scratch((vec_w,), dtype=_T_val)
+                        qs = scratch((vec_w,), dtype=_T_val)
+                        p2 = scratch((vec_w,), dtype=_T_val)
+                        p1 = scratch((vec_w,), dtype=_T_val)
+                        t0 = scratch((vec_w,), dtype=_T_val)
+                        t1 = scratch((vec_w,), dtype=_T_val)
                         if m > 0:
-                            mp[b, idx_s[m, n]] += wmn * reduce_sum(
-                                qs[v] * fn_in[ch, n, v] * p1[v] for v in Fin[vec_w]
+                            sc = sec_c[m]
+                            for v in Fin[vec_w]:
+                                t0[v] = sc * (
+                                    x[c1, v] * cm[c1, v] - y[c1, v] * sm[c1, v]
+                                )
+                            for v in Fin[vec_w]:
+                                t1[v] = sc * (
+                                    y[c1, v] * cm[c1, v] + x[c1, v] * sm[c1, v]
+                                )
+                            for v in Fin[vec_w]:
+                                cm[c1, v] = t0[v]
+                            for v in Fin[vec_w]:
+                                sm[c1, v] = t1[v]
+                        for v in Fin[vec_w]:
+                            qc[v] = qv[c1, v] * cm[c1, v]
+                        for v in Fin[vec_w]:
+                            qs[v] = qv[c1, v] * sm[c1, v]
+                        for v in Fin[vec_w]:
+                            p2[v] = 1.0
+                        for v in Fin[vec_w]:
+                            t1[v] = fn_in[ch1, m, v]
+                        for v in Fin[vec_w]:
+                            mc_n[m, v] += qc[v] * t1[v]
+                        for v in Fin[vec_w]:
+                            ms_n[m, v] += qs[v] * t1[v]
+                        if m + 1 < _p_p1:
+                            sbc = sub_c[m]
+                            for v in Fin[vec_w]:
+                                p1[v] = sbc * z[c1, v]
+                            for v in Fin[vec_w]:
+                                t1[v] = fn_in[ch1, m + 1, v] * p1[v]
+                            for v in Fin[vec_w]:
+                                mc_n[m + 1, v] += qc[v] * t1[v]
+                            for v in Fin[vec_w]:
+                                ms_n[m + 1, v] += qs[v] * t1[v]
+                        for n in Fin[_p_p1]:
+                            if n >= m + 2:
+                                an_c = a_tab[m, n]
+                                bn_c = b_tab[m, n]
+                                for v in Fin[vec_w]:
+                                    t0[v] = (
+                                        (an_c * z[c1, v]) * p1[v]
+                                        - (bn_c * r2[c1, v]) * p2[v]
+                                    )
+                                for v in Fin[vec_w]:
+                                    p2[v] = p1[v]
+                                for v in Fin[vec_w]:
+                                    p1[v] = t0[v]
+                                for v in Fin[vec_w]:
+                                    t1[v] = fn_in[ch1, n, v] * t0[v]
+                                for v in Fin[vec_w]:
+                                    mc_n[n, v] += qc[v] * t1[v]
+                                for v in Fin[vec_w]:
+                                    ms_n[n, v] += qs[v] * t1[v]
+                    for n1 in Fin[_p_p1]:
+                        if n1 >= m:
+                            wmn = w_tab[m, n1]
+                            mp[b, idx_c[m, n1]] += wmn * _tree_sum(
+                                [mc_n[n1, v] for v in range(vec_w)]
                             )
+                            if m > 0:
+                                mp[b, idx_s[m, n1]] += wmn * _tree_sum(
+                                    [ms_n[n1, v] for v in range(vec_w)]
+                                )
 
 
 @kernel
@@ -1513,10 +1804,26 @@ def _default_vec_w(dtype: np.dtype[Any]) -> int:
 
 
 @lru_cache(maxsize=16)
-def _compile_p2m_laplace_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
+@lru_cache(maxsize=4)
+def _compile_apply_2term_stencil_c() -> NativeCKernel:
+    """Compile and cache the 2-term sparse stencil kernel."""
+    spec = apply_2term_stencil_loopty_kernel.specialize(T_val=np.float64)
+    sched = Schedule(spec, target="c").parallel(spec.b).with_host_isa()
+    return compile_native_c_schedule(sched)
+
+
+def _select_p2m_cap(order: int) -> int:
+    """Select L1 scratch order capacity for tiled 3D ``P2M``."""
+    return 36 if int(order) <= 36 else MAX_FUSED_BESSEL_ORDER
+
+
+@lru_cache(maxsize=16)
+def _compile_p2m_laplace_3d_c(
+    dtype_str: str, vec_w: int, p_cap: int = 36
+) -> NativeCKernel:
     """Compile cached 3D Laplace P2M Loopty schedule to native C."""
     k = p2m_laplace_3d_loopty_kernel.specialize(
-        T_val=np.dtype(dtype_str), vec_w=int(vec_w)
+        T_val=np.dtype(dtype_str), vec_w=int(vec_w), p_cap=int(p_cap)
     )
     return compile_native_c_schedule(
         Schedule(k, target="c").parallel(k.mp.b).with_host_isa()
@@ -1570,10 +1877,12 @@ def _compile_miller_bessel_3d_c(
 
 
 @lru_cache(maxsize=16)
-def _compile_p2m_weighted_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
+def _compile_p2m_weighted_3d_c(
+    dtype_str: str, vec_w: int, p_cap: int = 36
+) -> NativeCKernel:
     """Compile cached 3D Bessel-weighted solid-harmonic P2M Loopty schedule."""
     k = p2m_weighted_3d_loopty_kernel.specialize(
-        T_val=np.dtype(dtype_str), vec_w=int(vec_w)
+        T_val=np.dtype(dtype_str), vec_w=int(vec_w), p_cap=int(p_cap)
     )
     return compile_native_c_schedule(
         Schedule(k, target="c").parallel(k.mp.b).with_host_isa()
@@ -1690,7 +1999,7 @@ def p2m_laplace_3d(
     ends = np.asarray(box_ends, dtype=np.int64)
     n_boxes = int(starts.shape[0])
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         srcs = np.asarray(sources, dtype=np.float64)
@@ -1722,9 +2031,11 @@ def p2m_laplace_3d(
     mp_out = np.zeros((ch.n_boxes, n_modes), dtype=dt)
     if ch.n_chunks == 0:
         return mp_out
-    knl = _compile_p2m_laplace_3d_c(dt.str, ch.vec_w)
+    knl = _compile_p2m_laplace_3d_c(dt.str, ch.vec_w, _select_p2m_cap(p))
     knl(
-        box_chunks=Rows(ch.box_chunk_ids, offsets=ch.box_chunk_offsets),
+        box_tiles=Rows(ch.box_tile_ids, offsets=ch.box_tile_offsets),
+        tile_chunks=ch.tile_chunks,
+        tile_valid=ch.tile_valid,
         px=ch.chunk_pts[0],
         py=ch.chunk_pts[1],
         pz=ch.chunk_pts[2],
@@ -1773,7 +2084,7 @@ def l2p_laplace_3d(
     tgts = np.asarray(targets, dtype=dt)
     n_pts = int(tgts.shape[0])
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         loc = np.asarray(locals_arr, dtype=np.float64)
@@ -1853,7 +2164,7 @@ def l2p_laplace_grad_3d(
     tgts = np.asarray(targets, dtype=dt)
     n_pts = int(tgts.shape[0])
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         loc = np.asarray(locals_arr, dtype=np.float64)
@@ -1884,14 +2195,14 @@ def l2p_laplace_grad_3d(
     if ch.n_chunks == 0:
         return np.zeros(n_pts, dtype=dt), np.zeros((n_pts, 3), dtype=dt)
 
-    dx_m, dy_m, dz_m = _laplace_3d_orthonormal_diff_ops(p)
+    _, _, _, dx_t, dy_t, dz_t = _laplace_3d_orthonormal_diff_ops(p)
     loc_f = np.asarray(locals_arr, dtype=np.float64)
     inv_r_f = ch.inv_radii.astype(np.float64)[:, None]
     loc_4 = np.empty((ch.n_boxes, 4, loc_f.shape[1]), dtype=dt)
     loc_4[:, 0, :] = loc_f
-    loc_4[:, 1, :] = (loc_f @ dx_m) * inv_r_f
-    loc_4[:, 2, :] = (loc_f @ dy_m) * inv_r_f
-    loc_4[:, 3, :] = (loc_f @ dz_m) * inv_r_f
+    loc_4[:, 1, :] = _apply_sparse_right(loc_f, dx_t) * inv_r_f
+    loc_4[:, 2, :] = _apply_sparse_right(loc_f, dy_t) * inv_r_f
+    loc_4[:, 3, :] = _apply_sparse_right(loc_f, dz_t) * inv_r_f
 
     a_t, b_t, w_t, ic, is_, sc, sb = _tables_3d_2d(p)
     out_chk = np.empty((ch.n_chunks, 4, ch.vec_w), dtype=dt)
@@ -1955,7 +2266,7 @@ def p2m_laplace_dipole_3d(
     if dip.ndim != 2 or dip.shape[1] != 3:
         raise ValueError(f"dipoles must have shape (N, 3), got {dip.shape}")
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         srcs = np.asarray(sources, dtype=np.float64)
@@ -1982,42 +2293,44 @@ def p2m_laplace_dipole_3d(
     if ch.n_chunks == 0:
         return np.zeros((n_boxes, n_modes), dtype=dt)
 
-    q_3 = np.stack(
-        [
-            _pack_point_values(ch, dip[:, 0], dt),
-            _pack_point_values(ch, dip[:, 1], dt),
-            _pack_point_values(ch, dip[:, 2], dt),
-        ],
-        axis=0,
-    )
     a_t, b_t, w_t, ic, is_, sc, sb = _tables_3d_2d(p)
-    mp_3 = np.zeros((ch.n_boxes, 3, n_modes), dtype=dt)
-    knl = _compile_p2m_laplace_3d_mrhs_c(dt.str, ch.vec_w)
-    knl(
-        box_chunks=Rows(ch.box_chunk_ids, offsets=ch.box_chunk_offsets),
-        px=ch.chunk_pts[0],
-        py=ch.chunk_pts[1],
-        pz=ch.chunk_pts[2],
-        q_rhs=np.ascontiguousarray(q_3, dtype=dt),
-        cx=ch.centers[0],
-        cy=ch.centers[1],
-        cz=ch.centers[2],
-        inv_r=ch.inv_radii,
-        a_tab=np.ascontiguousarray(a_t, dtype=dt),
-        b_tab=np.ascontiguousarray(b_t, dtype=dt),
-        w_tab=np.ascontiguousarray(w_t, dtype=dt),
-        idx_c=ic,
-        idx_s=is_,
-        sec_c=np.ascontiguousarray(sc, dtype=dt),
-        sub_c=np.ascontiguousarray(sb, dtype=dt),
-        mp=mp_3,
-    )
-    dx_m, dy_m, dz_m = _laplace_3d_orthonormal_diff_ops(p)
+    a_dt = np.ascontiguousarray(a_t, dtype=dt)
+    b_dt = np.ascontiguousarray(b_t, dtype=dt)
+    w_dt = np.ascontiguousarray(w_t, dtype=dt)
+    sc_dt = np.ascontiguousarray(sc, dtype=dt)
+    sb_dt = np.ascontiguousarray(sb, dtype=dt)
+    bt_rows = Rows(ch.box_tile_ids, offsets=ch.box_tile_offsets)
+    knl = _compile_p2m_laplace_3d_c(dt.str, ch.vec_w, _select_p2m_cap(p))
+    mp_3 = np.empty((3, ch.n_boxes, n_modes), dtype=dt)
+    for j in range(3):
+        q_j = _pack_point_values(ch, dip[:, j], dt)
+        knl(
+            box_tiles=bt_rows,
+            tile_chunks=ch.tile_chunks,
+            tile_valid=ch.tile_valid,
+            px=ch.chunk_pts[0],
+            py=ch.chunk_pts[1],
+            pz=ch.chunk_pts[2],
+            q=q_j,
+            cx=ch.centers[0],
+            cy=ch.centers[1],
+            cz=ch.centers[2],
+            inv_r=ch.inv_radii,
+            a_tab=a_dt,
+            b_tab=b_dt,
+            w_tab=w_dt,
+            idx_c=ic,
+            idx_s=is_,
+            sec_c=sc_dt,
+            sub_c=sb_dt,
+            mp=mp_3[j],
+        )
+    dx_m, dy_m, dz_m, _, _, _ = _laplace_3d_orthonormal_diff_ops(p)
     inv_r_f = ch.inv_radii.astype(np.float64)[:, None]
     mp_out = (
-        mp_3[:, 0, :].astype(np.float64) @ dx_m.T
-        + mp_3[:, 1, :].astype(np.float64) @ dy_m.T
-        + mp_3[:, 2, :].astype(np.float64) @ dz_m.T
+        _apply_sparse_right(mp_3[0].astype(np.float64), dx_m)
+        + _apply_sparse_right(mp_3[1].astype(np.float64), dy_m)
+        + _apply_sparse_right(mp_3[2].astype(np.float64), dz_m)
     ) * inv_r_f
     return np.ascontiguousarray(mp_out, dtype=dt)
 
@@ -2069,9 +2382,11 @@ def _run_bessel_3d_p2m_on_chunks(
         cz=ch.centers[2],
         fn_out=fn_buf,
     )
-    knl_p = _compile_p2m_weighted_3d_c(dt.str, ch.vec_w)
+    knl_p = _compile_p2m_weighted_3d_c(dt.str, ch.vec_w, _select_p2m_cap(p))
     knl_p(
-        box_chunks=Rows(ch.box_chunk_ids, offsets=ch.box_chunk_offsets),
+        box_tiles=Rows(ch.box_tile_ids, offsets=ch.box_tile_offsets),
+        tile_chunks=ch.tile_chunks,
+        tile_valid=ch.tile_valid,
         px=ch.chunk_pts[0],
         py=ch.chunk_pts[1],
         pz=ch.chunk_pts[2],
@@ -2182,11 +2497,7 @@ def _p2m_bessel_3d_impl(
     n_boxes = int(starts.shape[0])
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
-    uniform_r = bool(
-        n_boxes == 0
-        or np.max(np.abs(rad_arr - rad_arr[0]))
-        <= 1e-12 * max(1.0, float(rad_arr[0]))
-    )
+    uniform_r = _is_uniform_radius(rad_arr)
     if bk == "numpy" or not uniform_r or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         srcs = np.asarray(sources, dtype=np.float64)
@@ -2242,11 +2553,7 @@ def _l2p_bessel_3d_impl(
     n_pts = int(tgts.shape[0])
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
-    uniform_r = bool(
-        n_boxes == 0
-        or np.max(np.abs(rad_arr - rad_arr[0]))
-        <= 1e-12 * max(1.0, float(rad_arr[0]))
-    )
+    uniform_r = _is_uniform_radius(rad_arr)
     if bk == "numpy" or not uniform_r or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         loc = np.asarray(locals_arr, dtype=np.float64)
@@ -2454,6 +2761,10 @@ def _transform_chunks_anisotropic_3d(
         radii=np.ascontiguousarray(ch.radii * dt.type(op_norm), dtype=dt),
         point_to_chunk_slot=ch.point_to_chunk_slot,
         is_aligned=ch.is_aligned,
+        box_tile_offsets=ch.box_tile_offsets,
+        box_tile_ids=ch.box_tile_ids,
+        tile_chunks=ch.tile_chunks,
+        tile_valid=ch.tile_valid,
     )
     return ch_tilde, gauge, op_norm
 
@@ -2490,11 +2801,7 @@ def p2m_anisotropic_3d(
     n_boxes = int(starts.shape[0])
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
-    uniform_r = bool(
-        n_boxes == 0
-        or np.max(np.abs(rad_arr - rad_arr[0]))
-        <= 1e-12 * max(1.0, float(rad_arr[0]))
-    )
+    uniform_r = _is_uniform_radius(rad_arr)
     if bk == "numpy" or not uniform_r or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         srcs = np.asarray(sources, dtype=np.float64)
@@ -2528,9 +2835,11 @@ def p2m_anisotropic_3d(
     if sym.family == "laplace":
         a_t, b_t, w_t, ic, is_, sc, sb = _tables_3d_2d(p)
         mp_out = np.zeros((ch_t.n_boxes, n_modes), dtype=dt)
-        knl = _compile_p2m_laplace_3d_c(dt.str, ch_t.vec_w)
+        knl = _compile_p2m_laplace_3d_c(dt.str, ch_t.vec_w, _select_p2m_cap(p))
         knl(
-            box_chunks=Rows(ch_t.box_chunk_ids, offsets=ch_t.box_chunk_offsets),
+            box_tiles=Rows(ch_t.box_tile_ids, offsets=ch_t.box_tile_offsets),
+            tile_chunks=ch_t.tile_chunks,
+            tile_valid=ch_t.tile_valid,
             px=ch_t.chunk_pts[0],
             py=ch_t.chunk_pts[1],
             pz=ch_t.chunk_pts[2],
@@ -2593,11 +2902,7 @@ def l2p_anisotropic_3d(
     n_pts = int(tgts.shape[0])
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
-    uniform_r = bool(
-        n_boxes == 0
-        or np.max(np.abs(rad_arr - rad_arr[0]))
-        <= 1e-12 * max(1.0, float(rad_arr[0]))
-    )
+    uniform_r = _is_uniform_radius(rad_arr)
     if bk == "numpy" or not uniform_r or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         loc = np.asarray(locals_arr, dtype=np.float64)
@@ -2686,7 +2991,7 @@ def p2m_laplace_2d(
     ends = np.asarray(box_ends, dtype=np.int64)
     n_boxes = int(starts.shape[0])
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         srcs = np.asarray(sources, dtype=np.float64)
@@ -2755,7 +3060,7 @@ def l2p_laplace_2d(
     tgts = np.asarray(targets, dtype=dt)
     n_pts = int(tgts.shape[0])
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         loc = np.asarray(locals_arr, dtype=np.float64)
@@ -2828,11 +3133,7 @@ def p2m_helmholtz_2d(
     n_boxes = int(starts.shape[0])
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
-    uniform_r = bool(
-        n_boxes == 0
-        or np.max(np.abs(rad_arr - rad_arr[0]))
-        <= 1e-12 * max(1.0, float(rad_arr[0]))
-    )
+    uniform_r = _is_uniform_radius(rad_arr)
     r0 = float(rad_arr[0]) if n_boxes > 0 else 1.0
     alpha = abs(float(k)) * r0
     n_start = max(
@@ -2925,11 +3226,7 @@ def l2p_helmholtz_2d(
     n_pts = int(tgts.shape[0])
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
-    uniform_r = bool(
-        n_boxes == 0
-        or np.max(np.abs(rad_arr - rad_arr[0]))
-        <= 1e-12 * max(1.0, float(rad_arr[0]))
-    )
+    uniform_r = _is_uniform_radius(rad_arr)
     r0 = float(rad_arr[0]) if n_boxes > 0 else 1.0
     alpha = abs(float(k)) * r0
     n_start = max(
@@ -3052,7 +3349,7 @@ def p2m_stokes_3d(
         else np.asarray(pressure_weights, dtype=dt)
     )
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         srcs = np.asarray(sources, dtype=np.float64)
@@ -3094,69 +3391,83 @@ def p2m_stokes_3d(
     fx_dx_z = fx * dy - fy * dx
     f_dot_dx = fx * dx + fy * dy + fz * dz
 
-    q_11 = np.stack(
-        [
-            fx,
-            fy,
-            fz,
-            fx_dx_x,
-            fx_dx_y,
-            fx_dx_z,
-            r2 * fx,
-            r2 * fy,
-            r2 * fz,
-            f_dot_dx,
-            pq,
-        ],
-        axis=0,
+    q_channels = (
+        fx,
+        fy,
+        fz,
+        fx_dx_x,
+        fx_dx_y,
+        fx_dx_z,
+        r2 * fx,
+        r2 * fy,
+        r2 * fz,
+        f_dot_dx,
+        pq,
     )
     p_hi = p + 1
     n_hi = (p_hi + 1) * (p_hi + 1)
     a_t, b_t, w_t, ic, is_, sc, sb = _tables_3d_2d(p_hi)
-    mp_11 = np.zeros((ch.n_boxes, 11, n_hi), dtype=dt)
-    knl = _compile_p2m_laplace_3d_mrhs_c(dt.str, ch.vec_w)
-    knl(
-        box_chunks=Rows(ch.box_chunk_ids, offsets=ch.box_chunk_offsets),
-        px=ch.chunk_pts[0],
-        py=ch.chunk_pts[1],
-        pz=ch.chunk_pts[2],
-        q_rhs=np.ascontiguousarray(q_11, dtype=dt),
-        cx=ch.centers[0],
-        cy=ch.centers[1],
-        cz=ch.centers[2],
-        inv_r=ch.inv_radii,
-        a_tab=np.ascontiguousarray(a_t, dtype=dt),
-        b_tab=np.ascontiguousarray(b_t, dtype=dt),
-        w_tab=np.ascontiguousarray(w_t, dtype=dt),
-        idx_c=ic,
-        idx_s=is_,
-        sec_c=np.ascontiguousarray(sc, dtype=dt),
-        sub_c=np.ascontiguousarray(sb, dtype=dt),
-        mp=mp_11,
-    )
+    a_dt = np.ascontiguousarray(a_t, dtype=dt)
+    b_dt = np.ascontiguousarray(b_t, dtype=dt)
+    w_dt = np.ascontiguousarray(w_t, dtype=dt)
+    sc_dt = np.ascontiguousarray(sc, dtype=dt)
+    sb_dt = np.ascontiguousarray(sb, dtype=dt)
+    bt_rows = Rows(ch.box_tile_ids, offsets=ch.box_tile_offsets)
+    knl = _compile_p2m_laplace_3d_c(dt.str, ch.vec_w, _select_p2m_cap(p_hi))
+    mp_11 = np.empty((11, ch.n_boxes, n_hi), dtype=dt)
+    for j, q_j in enumerate(q_channels):
+        knl(
+            box_tiles=bt_rows,
+            tile_chunks=ch.tile_chunks,
+            tile_valid=ch.tile_valid,
+            px=ch.chunk_pts[0],
+            py=ch.chunk_pts[1],
+            pz=ch.chunk_pts[2],
+            q=np.ascontiguousarray(q_j, dtype=dt),
+            cx=ch.centers[0],
+            cy=ch.centers[1],
+            cz=ch.centers[2],
+            inv_r=ch.inv_radii,
+            a_tab=a_dt,
+            b_tab=b_dt,
+            w_tab=w_dt,
+            idx_c=ic,
+            idx_s=is_,
+            sec_c=sc_dt,
+            sub_c=sb_dt,
+            mp=mp_11[j],
+        )
 
-    dx_m, dy_m, dz_m = _laplace_3d_orthonormal_diff_ops(p_hi)
+    dx_m, dy_m, dz_m, _, _, _ = _laplace_3d_orthonormal_diff_ops(p_hi)
     mp_f = mp_11.astype(np.float64)
     inv_r = ch.inv_radii.astype(np.float64)[:, None]
     out = np.zeros((ch.n_boxes, n_stokes), dtype=np.float64)
 
-    g_ir = mp_f[:, 0, :] @ dx_m.T + mp_f[:, 1, :] @ dy_m.T + mp_f[:, 2, :] @ dz_m.T
+    g_ir = (
+        _apply_sparse_right(mp_f[0], dx_m)
+        + _apply_sparse_right(mp_f[1], dy_m)
+        + _apply_sparse_right(mp_f[2], dz_m)
+    )
     out[:, :n_irrot] = g_ir[:, 1 : 1 + n_irrot]
 
     off = n_irrot
     if n_tor > 0:
         g_tor = (
-            mp_f[:, 3, :] @ dx_m.T + mp_f[:, 4, :] @ dy_m.T + mp_f[:, 5, :] @ dz_m.T
+            _apply_sparse_right(mp_f[3], dx_m)
+            + _apply_sparse_right(mp_f[4], dy_m)
+            + _apply_sparse_right(mp_f[5], dz_m)
         ) * inv_r
         out[:, off : off + n_tor] = g_tor[:, 1 : 1 + n_tor]
         off += n_tor
 
-    out[:, off] = mu * mp_f[:, 10, 0]
+    out[:, off] = mu * mp_f[10, :, 0]
     off += 1
 
     if n_pol > 0:
         g_r2f = (
-            mp_f[:, 6, :] @ dx_m.T + mp_f[:, 7, :] @ dy_m.T + mp_f[:, 8, :] @ dz_m.T
+            _apply_sparse_right(mp_f[6], dx_m)
+            + _apply_sparse_right(mp_f[7], dy_m)
+            + _apply_sparse_right(mp_f[8], dz_m)
         ) * inv_r
         for n in range(1, p):
             sl_h = slice(n * n, (n + 1) * (n + 1))
@@ -3165,8 +3476,8 @@ def p2m_stokes_3d(
             beta = -float(n) / float((n + 1) * (2 * n + 3))
             out[:, sl_o] = (
                 alpha * g_r2f[:, sl_h]
-                + beta * mp_f[:, 9, sl_h]
-                + mu * mp_f[:, 10, sl_h]
+                + beta * mp_f[9][:, sl_h]
+                + mu * mp_f[10][:, sl_h]
             ) * inv_r
 
     return np.ascontiguousarray(out, dtype=dt)
@@ -3202,7 +3513,7 @@ def l2p_stokes_3d(
     tgts = np.asarray(targets, dtype=dt)
     n_pts = int(tgts.shape[0])
 
-    if bk == "numpy":
+    if bk == "numpy" or p > MAX_FUSED_BESSEL_ORDER:
         ctrs = np.asarray(centers, dtype=np.float64)
         rad = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
         loc = np.asarray(locals_arr, dtype=np.float64)
@@ -3234,24 +3545,24 @@ def l2p_stokes_3d(
 
     p_hi = p + 1
     n_hi = (p_hi + 1) * (p_hi + 1)
-    dx_m, dy_m, dz_m = _laplace_3d_orthonormal_diff_ops(p_hi)
+    _, _, _, dx_t, dy_t, dz_t = _laplace_3d_orthonormal_diff_ops(p_hi)
     loc_f = np.asarray(locals_arr, dtype=np.float64)
     inv_r = ch.inv_radii.astype(np.float64)[:, None]
 
     loc_11 = np.zeros((ch.n_boxes, 11, n_hi), dtype=np.float64)
     c_phi = np.zeros((ch.n_boxes, n_hi), dtype=np.float64)
     c_phi[:, 1 : 1 + n_irrot] = loc_f[:, :n_irrot]
-    loc_11[:, 0, :] = c_phi @ dx_m
-    loc_11[:, 1, :] = c_phi @ dy_m
-    loc_11[:, 2, :] = c_phi @ dz_m
+    loc_11[:, 0, :] = _apply_sparse_right(c_phi, dx_t)
+    loc_11[:, 1, :] = _apply_sparse_right(c_phi, dy_t)
+    loc_11[:, 2, :] = _apply_sparse_right(c_phi, dz_t)
 
     off = n_irrot
     if n_tor > 0:
         c_chi = np.zeros((ch.n_boxes, n_hi), dtype=np.float64)
         c_chi[:, 1 : 1 + n_tor] = loc_f[:, off : off + n_tor]
-        loc_11[:, 3, :] = (c_chi @ dx_m) * inv_r
-        loc_11[:, 4, :] = (c_chi @ dy_m) * inv_r
-        loc_11[:, 5, :] = (c_chi @ dz_m) * inv_r
+        loc_11[:, 3, :] = _apply_sparse_right(c_chi, dx_t) * inv_r
+        loc_11[:, 4, :] = _apply_sparse_right(c_chi, dy_t) * inv_r
+        loc_11[:, 5, :] = _apply_sparse_right(c_chi, dz_t) * inv_r
         off += n_tor
 
     loc_11[:, 10, 0] = mu * loc_f[:, off]
@@ -3268,9 +3579,9 @@ def l2p_stokes_3d(
             c_pa[:, sl_h] = alpha * cp_n
             loc_11[:, 9, sl_h] = beta * cp_n
             loc_11[:, 10, sl_h] = mu * cp_n
-        loc_11[:, 6, :] = (c_pa @ dx_m) * inv_r
-        loc_11[:, 7, :] = (c_pa @ dy_m) * inv_r
-        loc_11[:, 8, :] = (c_pa @ dz_m) * inv_r
+        loc_11[:, 6, :] = _apply_sparse_right(c_pa, dx_t) * inv_r
+        loc_11[:, 7, :] = _apply_sparse_right(c_pa, dy_t) * inv_r
+        loc_11[:, 8, :] = _apply_sparse_right(c_pa, dz_t) * inv_r
 
     a_t, b_t, w_t, ic, is_, sc, sb = _tables_3d_2d(p_hi)
     out_chk = np.empty((ch.n_chunks, 11, ch.vec_w), dtype=dt)

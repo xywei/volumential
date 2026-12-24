@@ -1561,8 +1561,20 @@ def eval_multi_helmholtz(
         )
 
     r_sc = _default_radius(dim, radius)
-    val_blocks: list[np.ndarray] = []
-    grad_blocks: list[np.ndarray] = []
+    p = int(order)
+
+    # Validate roots and build per-branch descriptors + raw evaluated blocks.
+    # Each branch entry stores (kind, param, deg_max, layer_j, block_slices_by_n)
+    branch_specs: list[tuple[str, float, int, int]] = []
+    branch_vals: list[np.ndarray] = []
+    branch_grads: list[np.ndarray | None] = []
+    # For each branch, map degree n -> column slice within that branch's array
+    branch_deg_slices: list[dict[int, slice]] = []
+
+    def _harmonic_slice(n: int) -> slice:
+        if dim == 2:
+            return slice(0, 1) if n == 0 else slice(2 * n - 1, 2 * n + 1)
+        return slice(n * n, (n + 1) * (n + 1))
 
     for idx_r, (root, mult) in enumerate(roots):
         if abs(root.imag) > 1e-8:
@@ -1570,7 +1582,7 @@ def eval_multi_helmholtz(
                 f"Complex roots ({root!r}) are not supported by real recurrence."
             )
         r_real = float(root.real)
-        deg_i = max(int(order) - 2 * idx_r, 0)
+        deg_i = max(p - 2 * idx_r, 0)
         if abs(r_real) <= 1e-10:
             res = eval_polyharmonic(
                 pts,
@@ -1580,6 +1592,35 @@ def eval_multi_helmholtz(
                 radius=r_sc,
                 return_grad=return_grad,
             )
+            if return_grad:
+                assert isinstance(res, tuple)
+                v_blk, g_blk = res[0], res[1]
+            else:
+                assert isinstance(res, np.ndarray)
+                v_blk, g_blk = res, None
+            # Split Almansi-Jacobi layers j = 0 .. mult-1 into individual radial
+            # branches so each degree n can be QR-orthogonalized across all roots.
+            col_off = 0
+            for j in range(mult):
+                n_max_j = deg_i - 2 * j
+                if n_max_j < 0:
+                    break
+                sl_map: dict[int, slice] = {}
+                start_j = col_off
+                for n in range(n_max_j + 1):
+                    w_n = (
+                        1
+                        if (dim == 2 and n == 0)
+                        else (2 if dim == 2 else 2 * n + 1)
+                    )
+                    sl_map[n] = slice(col_off - start_j, col_off - start_j + w_n)
+                    col_off += w_n
+                branch_specs.append(("poly", 0.0, n_max_j, j))
+                branch_vals.append(v_blk[:, start_j:col_off])
+                branch_grads.append(
+                    None if g_blk is None else g_blk[:, start_j:col_off, :]
+                )
+                branch_deg_slices.append(sl_map)
         elif r_real < 0.0:
             if mult != 1:
                 raise ValueError(
@@ -1594,6 +1635,18 @@ def eval_multi_helmholtz(
                 else eval_helmholtz_3d(
                     pts, deg_i, k_val, radius=r_sc, return_grad=return_grad
                 )
+            )
+            if return_grad:
+                assert isinstance(res, tuple)
+                v_blk, g_blk = res[0], res[1]
+            else:
+                assert isinstance(res, np.ndarray)
+                v_blk, g_blk = res, None
+            branch_specs.append(("helmholtz", k_val * r_sc, deg_i, 0))
+            branch_vals.append(v_blk)
+            branch_grads.append(g_blk)
+            branch_deg_slices.append(
+                {n: _harmonic_slice(n) for n in range(deg_i + 1)}
             )
         else:
             if mult != 1:
@@ -1610,21 +1663,110 @@ def eval_multi_helmholtz(
                     pts, deg_i, kap_val, radius=r_sc, return_grad=return_grad
                 )
             )
+            if return_grad:
+                assert isinstance(res, tuple)
+                v_blk, g_blk = res[0], res[1]
+            else:
+                assert isinstance(res, np.ndarray)
+                v_blk, g_blk = res, None
+            branch_specs.append(("yukawa", kap_val * r_sc, deg_i, 0))
+            branch_vals.append(v_blk)
+            branch_grads.append(g_blk)
+            branch_deg_slices.append(
+                {n: _harmonic_slice(n) for n in range(deg_i + 1)}
+            )
+
+    # Exact per-degree L2(B^d) radial QR orthogonalization across all branches
+    max_alpha = max((spec[1] for spec in branch_specs), default=0.0)
+    q_rad = max(2 * p + 24, math.ceil(2.5 * max_alpha) + 24)
+    t_gl, w_gl = leggauss(q_rad)
+    r_hat = 0.5 * (t_gl + 1.0)
+    w_r = 0.5 * w_gl
+    t_var_q = 2.0 * (r_hat * r_hat) - 1.0
+
+    # Precompute normalized radial factors f_{b, n}(r_hat) (excluding r_hat^n)
+    rad_profiles: list[np.ndarray] = []
+    for kind, alpha, deg_max, layer_j in branch_specs:
+        prof = np.empty((q_rad, deg_max + 1), dtype=np.float64)
+        if kind == "poly":
+            for n in range(deg_max + 1):
+                beta = float(n) + 0.5 * float(dim) - 1.0
+                pj_all, _ = _jacobi_p0_beta(layer_j, beta, t_var_q)
+                fac = math.sqrt(float(4 * layer_j + 2 * n + dim))
+                prof[:, n] = fac * pj_all[:, layer_j]
+        else:
+            z_q = alpha * r_hat
+            if kind == "helmholtz":
+                fn_q = (
+                    reduced_cylindrical_bessel_j(deg_max, z_q)
+                    if dim == 2
+                    else reduced_spherical_bessel_j(deg_max, z_q)
+                )
+            else:
+                fn_q = (
+                    reduced_cylindrical_bessel_i(deg_max, z_q, exp_shift=alpha)
+                    if dim == 2
+                    else reduced_spherical_bessel_i(
+                        deg_max, z_q, exp_shift=alpha
+                    )
+                )
+            r_norms = _radial_l2_norms_bessel(
+                dim, deg_max, kind, _quantize_param(alpha)
+            )
+            prof[:, :] = fn_q / r_norms[None, :]
+        rad_profiles.append(prof)
+
+    # Copy branch outputs so we can orthogonalize in place per degree n
+    orth_vals = [blk.copy() for blk in branch_vals]
+    orth_grads = [
+        None if g_blk is None else g_blk.copy() for g_blk in branch_grads
+    ]
+    n_pts_eval = orth_vals[0].shape[0]
+    for n in range(p + 1):
+        active = [
+            bi for bi, sl_map in enumerate(branch_deg_slices) if n in sl_map
+        ]
+        if len(active) <= 1:
+            continue
+        sqw = np.sqrt(w_r * (r_hat ** (2 * n + dim - 1)))
+        u_rad = np.column_stack(
+            [rad_profiles[bi][:, n] * sqw for bi in active]
+        )
+        _, r_mat = np.linalg.qr(u_rad, mode="reduced")
+        # Keep positive diagonal sign convention for deterministic orientation
+        diag_sgn = np.where(np.diag(r_mat) < 0.0, -1.0, 1.0)
+        r_mat = diag_sgn[:, None] * r_mat
+        t_mat = np.linalg.pinv(r_mat, rcond=1e-14)
+
+        w_n = 1 if (dim == 2 and n == 0) else (2 if dim == 2 else 2 * n + 1)
+        v_stack = np.empty((n_pts_eval, w_n, len(active)), dtype=np.float64)
+        for k_i, bi in enumerate(active):
+            v_stack[:, :, k_i] = branch_vals[bi][:, branch_deg_slices[bi][n]]
+        v_orth = np.einsum("nwk,kj->nwj", v_stack, t_mat)
+        for k_i, bi in enumerate(active):
+            orth_vals[bi][:, branch_deg_slices[bi][n]] = v_orth[:, :, k_i]
 
         if return_grad:
-            assert isinstance(res, tuple)
-            val_blocks.append(res[0])
-            grad_blocks.append(res[1])
-        else:
-            assert isinstance(res, np.ndarray)
-            val_blocks.append(res)
+            g_stack = np.empty(
+                (n_pts_eval, w_n, dim, len(active)), dtype=np.float64
+            )
+            for k_i, bi in enumerate(active):
+                g_bi = branch_grads[bi]
+                assert g_bi is not None
+                g_stack[:, :, :, k_i] = g_bi[:, branch_deg_slices[bi][n], :]
+            g_orth = np.einsum("nwdk,kj->nwdj", g_stack, t_mat)
+            for k_i, bi in enumerate(active):
+                g_out = orth_grads[bi]
+                assert g_out is not None
+                g_out[:, branch_deg_slices[bi][n], :] = g_orth[:, :, :, k_i]
 
-    vals = np.concatenate(val_blocks, axis=1)
+    vals = np.concatenate(orth_vals, axis=1)
     if not return_grad:
         if equilibrate:
             vals, _, _ = _column_equilibrate(vals)
         return vals
-    grad = np.concatenate(grad_blocks, axis=1)
+    grad_list = [g for g in orth_grads if g is not None]
+    grad = np.concatenate(grad_list, axis=1)
     if equilibrate:
         vals, grad_eq, _ = _column_equilibrate(vals, grad)
         assert grad_eq is not None
@@ -2187,18 +2329,43 @@ def eval_pde_recurrence_basis(
             )
         )
 
-    if sym.family == "polyharmonic":
-        m_ord = sym.polyharmonic_order or 2
+    if sym.family in ("polyharmonic", "multi_helmholtz"):
+        if sym.family == "polyharmonic":
+            m_ord = sym.polyharmonic_order or 2
+
+            def _eval_ho(
+                x_in: np.ndarray, r_in: float | None, *, eq: bool
+            ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+                return eval_polyharmonic(
+                    x_in,
+                    order,
+                    dim=sym.dim,
+                    polyharmonic_order=m_ord,
+                    radius=r_in,
+                    return_grad=return_grad,
+                    equilibrate=eq,
+                )
+
+        else:
+            assert isinstance(sym.effective_wavenumber, tuple)
+            roots_ho = sym.effective_wavenumber
+
+            def _eval_ho(
+                x_in: np.ndarray, r_in: float | None, *, eq: bool
+            ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+                return eval_multi_helmholtz(
+                    x_in,
+                    order,
+                    roots_ho,
+                    dim=sym.dim,
+                    radius=r_in,
+                    return_grad=return_grad,
+                    equilibrate=eq,
+                )
+
         if sym.affine_matrix is None and sym.drift_vector is None:
-            return eval_polyharmonic(
-                pts,
-                order,
-                dim=sym.dim,
-                polyharmonic_order=m_ord,
-                radius=radius,
-                return_grad=return_grad,
-                equilibrate=equilibrate,
-            )
+            return _eval_ho(pts, radius, eq=equilibrate)
+
         x_arr = _as_points(pts, sym.dim)
         r_sc = _default_radius(sym.dim, radius)
         l_inv = (
@@ -2208,15 +2375,8 @@ def eval_pde_recurrence_basis(
         )
         x_t = x_arr @ l_inv.T
         r_t = r_sc * float(np.linalg.norm(l_inv, ord=2))
-        res = eval_polyharmonic(
-            x_t,
-            order,
-            dim=sym.dim,
-            polyharmonic_order=m_ord,
-            radius=r_t,
-            return_grad=return_grad,
-            equilibrate=equilibrate,
-        )
+        # Equilibrate only AFTER applying the drift gauge & chain rule
+        res = _eval_ho(x_t, r_t, eq=False)
         if sym.drift_vector is not None:
             b_t = np.asarray(sym.drift_vector, dtype=np.float64)
             g_fac = np.exp(-(x_t @ b_t))
@@ -2227,25 +2387,30 @@ def eval_pde_recurrence_basis(
                 g_t = (v_g - v_v[:, :, None] * b_t[None, None, :]) * g_fac[
                     :, None, None
                 ]
-                return vals, np.einsum("nmk,kj->nmj", g_t, l_inv)
+                grad_out = np.einsum("nmk,kj->nmj", g_t, l_inv)
+                if equilibrate:
+                    vals, grad_eq, _ = _column_equilibrate(vals, grad_out)
+                    assert grad_eq is not None
+                    return vals, grad_eq
+                return vals, grad_out
             assert isinstance(res, np.ndarray)
-            return res * g_fac[:, None]
+            vals = res * g_fac[:, None]
+            if equilibrate:
+                vals, _, _ = _column_equilibrate(vals)
+            return vals
         if return_grad:
             assert isinstance(res, tuple)
-            return res[0], np.einsum("nmk,kj->nmj", res[1], l_inv)
+            vals = res[0]
+            grad_out = np.einsum("nmk,kj->nmj", res[1], l_inv)
+            if equilibrate:
+                vals, grad_eq, _ = _column_equilibrate(vals, grad_out)
+                assert grad_eq is not None
+                return vals, grad_eq
+            return vals, grad_out
+        assert isinstance(res, np.ndarray)
+        if equilibrate:
+            res, _, _ = _column_equilibrate(res)
         return res
-
-    if sym.family == "multi_helmholtz":
-        assert isinstance(sym.effective_wavenumber, tuple)
-        return eval_multi_helmholtz(
-            pts,
-            order,
-            sym.effective_wavenumber,
-            dim=sym.dim,
-            radius=radius,
-            return_grad=return_grad,
-            equilibrate=equilibrate,
-        )
 
     if sym.family == "stokes":
         mu = sym.viscosity if sym.viscosity is not None else 1.0

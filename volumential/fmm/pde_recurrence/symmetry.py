@@ -469,29 +469,53 @@ def _norm_sq_power_poly(dim: int, j: int) -> dict[tuple[int, ...], float]:
 
 
 def _cluster_roots(
-    roots: np.ndarray, *, tol: float = 1e-6
+    roots: np.ndarray,
+    *,
+    poly_desc: np.ndarray | None = None,
+    tol: float = 1e-12,
 ) -> tuple[tuple[complex, int], ...]:
-    """Cluster polynomial roots into ``(root, multiplicity)`` pairs."""
+    """Cluster polynomial roots into ``(root, multiplicity)`` pairs.
+
+    When *poly_desc* (monic polynomial coefficients, highest degree first) is
+    provided, candidate merges and snap-to-zero simplifications are accepted
+    only when the reconstructed monic polynomial matches *poly_desc* within
+    ``max(10 * tol, 1e-11) * max(1, ||poly_desc||_inf)``.
+    """
     if roots.size == 0:
         return ()
-    used = np.zeros(roots.size, dtype=bool)
-    clusters: list[tuple[complex, int]] = []
-    for i in range(roots.size):
-        if used[i]:
-            continue
-        used[i] = True
-        members = [complex(roots[i])]
-        scale = max(1.0, abs(roots[i]))
-        for j in range(i + 1, roots.size):
-            if not used[j] and abs(roots[j] - roots[i]) <= tol * scale:
-                used[j] = True
-                members.append(complex(roots[j]))
-        mean_r = sum(members) / len(members)
-        re = 0.0 if abs(mean_r.real) <= tol else float(mean_r.real)
-        im = 0.0 if abs(mean_r.imag) <= tol else float(mean_r.imag)
-        clusters.append((complex(re, im), len(members)))
-    clusters.sort(key=lambda item: (abs(item[0]), item[0].real, item[0].imag))
-    return tuple(clusters)
+
+    def _cluster_at(ctol: float) -> tuple[tuple[complex, int], ...]:
+        used = np.zeros(roots.size, dtype=bool)
+        clusters: list[tuple[complex, int]] = []
+        for i in range(roots.size):
+            if used[i]:
+                continue
+            used[i] = True
+            members = [complex(roots[i])]
+            scale = max(1.0, abs(roots[i]))
+            for j in range(i + 1, roots.size):
+                if not used[j] and abs(roots[j] - roots[i]) <= ctol * scale:
+                    used[j] = True
+                    members.append(complex(roots[j]))
+            mean_r = sum(members) / len(members)
+            re = 0.0 if abs(mean_r.real) <= ctol else float(mean_r.real)
+            im = 0.0 if abs(mean_r.imag) <= ctol else float(mean_r.imag)
+            clusters.append((complex(re, im), len(members)))
+        clusters.sort(key=lambda item: (abs(item[0]), item[0].real, item[0].imag))
+        return tuple(clusters)
+
+    if poly_desc is None:
+        return _cluster_at(max(tol, 1e-6))
+
+    poly_scale = max(1.0, float(np.max(np.abs(poly_desc))))
+    recon_tol = max(10.0 * tol, 1e-11) * poly_scale
+    for ctol in (1e-6, 1e-8, 1e-10, max(tol, 1e-12), 0.0):
+        cand = _cluster_at(ctol)
+        expanded = [r for r, mult in cand for _ in range(mult)]
+        recon = np.poly(expanded)
+        if float(np.max(np.abs(recon - poly_desc))) <= recon_tol:
+            return cand
+    return _cluster_at(0.0)
 
 
 def _detect_second_order_scalar(
@@ -566,19 +590,21 @@ def _detect_second_order_scalar(
         b_tilde = b_vec / iso_scale
         c_norm = c_val / iso_scale
         c_tilde = float(c_norm - float(np.dot(b_tilde, b_tilde)))
+        c_ref = abs(c_norm)
     else:
         l_inv = np.linalg.inv(l_mat)
         b_tilde = l_inv @ b_vec
         c_tilde = float(c_val - float(np.dot(b_tilde, b_tilde)))
+        c_ref = abs(c_val)
 
     b_norm_val = float(np.linalg.norm(b_tilde))
     drift_out: np.ndarray | None = (
         None
-        if b_norm_val <= tol
+        if b_norm_val <= tol * max(1.0, math.sqrt(c_ref))
         else np.ascontiguousarray(b_tilde, dtype=np.float64)
     )
 
-    c_scale = max(1.0, abs(c_val), b_norm_val * b_norm_val)
+    c_scale = max(1.0, c_ref, b_norm_val * b_norm_val)
     if abs(c_tilde) <= tol * c_scale:
         family: SymmetryFamily = "laplace"
         c_eff = 0.0
@@ -646,7 +672,22 @@ def _detect_higher_order_scalar(
         )
 
     m = degree // 2
-    real_terms = {a: complex(float(v.real), 0.0) for a, v in terms.items()}
+    max_coeff = max((abs(float(v.real)) for v in terms.values()), default=0.0)
+    if max_coeff == 0.0:
+        return PDESymmetryResult(
+            family="none",
+            dim=dim,
+            has_recurrence=False,
+            affine_matrix=None,
+            drift_vector=None,
+            effective_wavenumber=None,
+            vector_components=1,
+            recommended_basis="legendre",
+            reason="Higher-order operator is identically zero.",
+        )
+    real_terms = {
+        a: complex(float(v.real) / max_coeff, 0.0) for a, v in terms.items()
+    }
 
     # Normalize overall sign using pure x_0^(2m) term
     e0_key = tuple(degree if i == 0 else 0 for i in range(dim))
@@ -807,12 +848,41 @@ def _detect_higher_order_scalar(
         )
     poly_desc /= poly_desc[0]
     raw_roots = np.roots(poly_desc)
-    clustered = _cluster_roots(raw_roots, tol=1e-6)
+    clustered = _cluster_roots(raw_roots, poly_desc=poly_desc, tol=tol)
 
-    if len(clustered) == 1 and abs(clustered[0][0]) <= 1e-6:
+    root_tol = max(tol, 1e-10)
+    if len(clustered) == 1 and abs(clustered[0][0]) <= root_tol:
         family: SymmetryFamily = "polyharmonic"
         desc = f"polyharmonic Delta^{m}"
     else:
+        # Verify evaluator supports every root (real roots, simple if nonzero)
+        unsupported_reason: str | None = None
+        for r_val, r_mult in clustered:
+            if abs(r_val.imag) > root_tol * max(1.0, abs(r_val.real)):
+                unsupported_reason = (
+                    f"Higher-order isotropic symbol has complex root {r_val!r} "
+                    "not supported by real Bessel recurrence."
+                )
+                break
+            if abs(r_val.real) > root_tol and r_mult > 1:
+                unsupported_reason = (
+                    f"Higher-order isotropic symbol has repeated nonzero root "
+                    f"({r_val.real:g}, mult={r_mult}) not supported by "
+                    "real Bessel recurrence."
+                )
+                break
+        if unsupported_reason is not None:
+            return PDESymmetryResult(
+                family="none",
+                dim=dim,
+                has_recurrence=False,
+                affine_matrix=None,
+                drift_vector=None,
+                effective_wavenumber=None,
+                vector_components=1,
+                recommended_basis="legendre",
+                reason=unsupported_reason,
+            )
         family = "multi_helmholtz"
         desc = f"multi-Helmholtz/screened operator of order {degree}"
 
@@ -865,13 +935,14 @@ def _detect_from_canonical_string(
         )
 
     l_mat: np.ndarray | None = None
+    iso_scale = 1.0
     if anisotropy is not None:
         a_arr = np.asarray(anisotropy, dtype=np.float64)
         if a_arr.shape != (dim, dim):
             raise ValueError(
                 f"anisotropy must have shape {(dim, dim)}, got {a_arr.shape}"
             )
-        is_spd, l_mat, _, _ = _spd_sqrt_and_iso_check(a_arr, tol=tol)
+        is_spd, l_mat, iso_scale, _ = _spd_sqrt_and_iso_check(a_arr, tol=tol)
         if not is_spd:
             return PDESymmetryResult(
                 family="none",
@@ -914,17 +985,18 @@ def _detect_from_canonical_string(
                 recommended_basis="recurrence",
                 reason="Helmholtz with k = 0 reduces to Laplace.",
             )
+        c_eff_h = (k_val * k_val) / iso_scale if l_mat is None else (k_val * k_val)
         return PDESymmetryResult(
             family="helmholtz",
             dim=dim,
             has_recurrence=True,
             affine_matrix=l_mat,
             drift_vector=None,
-            effective_wavenumber=k_val * k_val,
+            effective_wavenumber=c_eff_h,
             vector_components=1,
             recommended_basis="recurrence",
             reason=(
-                f"Canonical Helmholtz PDE (k={k_val:g}) admits "
+                f"Canonical Helmholtz PDE (k={math.sqrt(c_eff_h):g}) admits "
                 "Bessel-harmonic recurrence."
             ),
         )
@@ -945,17 +1017,18 @@ def _detect_from_canonical_string(
                 recommended_basis="recurrence",
                 reason="Yukawa with kappa = 0 reduces to Laplace.",
             )
+        c_eff_y = -((kap * kap) / iso_scale if l_mat is None else (kap * kap))
         return PDESymmetryResult(
             family="yukawa",
             dim=dim,
             has_recurrence=True,
             affine_matrix=l_mat,
             drift_vector=None,
-            effective_wavenumber=-(kap * kap),
+            effective_wavenumber=c_eff_y,
             vector_components=1,
             recommended_basis="recurrence",
             reason=(
-                f"Canonical Yukawa PDE (kappa={kap:g}) admits "
+                f"Canonical Yukawa PDE (kappa={math.sqrt(-c_eff_y):g}) admits "
                 "modified-Bessel recurrence."
             ),
         )
@@ -968,13 +1041,17 @@ def _detect_from_canonical_string(
             b_raw = np.asarray(drift, dtype=np.float64)
             if b_raw.shape != (dim,):
                 raise ValueError(f"drift must have length {dim}, got {b_raw.shape}")
-        b_tilde = b_raw if l_mat is None else np.linalg.solve(l_mat, b_raw)
         c_zero = 0.0
         if k is not None:
             c_zero = float(k) ** 2
         elif kappa is not None:
             c_zero = -(float(kappa) ** 2)
-        c_tilde = float(c_zero - float(np.dot(b_tilde, b_tilde)))
+        if l_mat is None:
+            b_tilde = b_raw / iso_scale
+            c_tilde = float((c_zero / iso_scale) - float(np.dot(b_tilde, b_tilde)))
+        else:
+            b_tilde = np.linalg.solve(l_mat, b_raw)
+            c_tilde = float(c_zero - float(np.dot(b_tilde, b_tilde)))
         drift_out = (
             None
             if float(np.linalg.norm(b_tilde)) <= tol
@@ -1061,13 +1138,14 @@ def _detect_from_canonical_string(
                 recommended_basis="recurrence",
                 reason="Screened biharmonic with kappa=0 reduces to biharmonic.",
             )
+        root_sb = (kap * kap) / iso_scale if l_mat is None else (kap * kap)
         return PDESymmetryResult(
             family="multi_helmholtz",
             dim=dim,
             has_recurrence=True,
             affine_matrix=l_mat,
             drift_vector=None,
-            effective_wavenumber=((0.0 + 0.0j, 1), (complex(kap * kap, 0.0), 1)),
+            effective_wavenumber=((0.0 + 0.0j, 1), (complex(root_sb, 0.0), 1)),
             vector_components=1,
             recommended_basis="recurrence",
             reason=(

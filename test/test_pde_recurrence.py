@@ -80,6 +80,9 @@ from volumential.fmm.pde_recurrence import (
     select_pde_basis,
     stokes_3d_mode_slices,
 )
+from volumential.fmm.pde_recurrence.compiled_kernels import (
+    apply_2term_stencil_loopty_kernel,
+)
 from volumential.fmm.unified_boxcode.proxy_list1 import build_box_partition
 from volumential.fmm.unified_boxcode.windows import eval_free_space_kernel
 
@@ -536,15 +539,19 @@ def test_polyharmonic_screened_biharmonic_and_vector_systems():
     assert isinstance(mh_val, np.ndarray)
 
     def lap_mh(x):
-        return _fd_laplacian(
-            lambda y: eval_multi_helmholtz(
-                y, 4, ((-1.0 + 0j, 1), (-4.0 + 0j, 1)), dim=2
-            ),
-            x,
-            h=4e-2,
+        return sum(
+            _fd_d1(
+                lambda y, ax=ax: eval_multi_helmholtz(
+                    y, 4, ((-1.0 + 0j, 1), (-4.0 + 0j, 1)), dim=2, return_grad=True
+                )[1][..., ax],
+                x,
+                ax,
+                h=1e-2,
+            )
+            for ax in range(2)
         )
 
-    mh_res = _fd_laplacian(lap_mh, pts2, h=4e-2) + 5.0 * lap_mh(pts2) + 4.0 * mh_val
+    mh_res = _fd_laplacian(lap_mh, pts2, h=2e-2) + 5.0 * lap_mh(pts2) + 4.0 * mh_val
     assert np.max(np.abs(mh_res)) / np.max(np.abs(mh_val)) < 1e-8
 
     # 2D Stokes (Goursat): mu Delta u - grad q = 0, div u = 0, stress/traction check
@@ -652,6 +659,16 @@ def test_grid_p2m_l2p_and_conditioning_audit():
     assert u_disp.shape == (5, 25)
 
 
+def _require_native_c() -> None:
+    """Skip if no C compiler is available; assert loopty-c resolves natively."""
+    from volumential._runtime.native_c_backend import native_c_available
+    from volumential.fmm.pde_recurrence.compiled_kernels import _resolve_backend
+
+    if not native_c_available():
+        pytest.skip("Native C99 compiler unavailable on this host")
+    assert _resolve_backend("loopty-c") == "loopty-c"
+
+
 def test_schmidt_normalization_matches_exp_m2l_exact():
     """Verify pure Cartesian trig-free recurrence with normalization='schmidt'
     matches exp_m2l.eval_regular_solid_harmonics to ~1e-14 (Laplace & Yukawa)
@@ -679,6 +696,7 @@ def test_schmidt_normalization_matches_exp_m2l_exact():
     assert rel_yuk < 1e-13
 
     # 3. Compiled Loopty-C P2M / L2P in Schmidt normalization vs exp_m2l
+    _require_native_c()
     starts = np.array([0, 16], dtype=np.int64)
     ends = np.array([16, 32], dtype=np.int64)
     centers = np.zeros((2, 3), dtype=np.float64)
@@ -785,6 +803,10 @@ def test_schmidt_normalization_matches_exp_m2l_exact():
             "l2p_weighted_2d",
             l2p_weighted_2d_loopty_kernel.specialize(T_val=np.float64, vec_w=4),
         ),
+        (
+            "apply_2term_stencil",
+            apply_2term_stencil_loopty_kernel.specialize(T_val=np.float64),
+        ),
     ],
 )
 def test_loopty_kernels_zero_refuted_isl_facts(name, knl):
@@ -824,6 +846,7 @@ def test_compiled_kernels_native_c_parity_and_adjoint():
         assert float(np.max(np.abs(a - b))) / scale < tol
 
     # 3D Laplace + grad + dipole + adjoint
+    _require_native_c()
     mp_c = p2m_laplace_3d(
         starts, ends, centers3, radii, pts3, q, p, backend="loopty-c"
     )
@@ -1036,6 +1059,7 @@ def test_end_to_end_fmm_tree_m2l_accuracy(kernel_type, param):
     charges = rng.standard_normal(n_pts)
 
     # Build level-2 uniform 3D box partition (4x4x4 = 64 boxes) via unified_boxcode
+    _require_native_c()
     part = build_box_partition(pts, level=2)
     h_box = float(part.h)
     half_h = 0.5 * h_box
@@ -1202,3 +1226,207 @@ def test_end_to_end_fmm_tree_m2l_accuracy(kernel_type, param):
     assert errs[1] < errs[0] * 0.05
     assert errs[2] < errs[1] * 0.05
     assert errs[2] < 1e-6
+
+
+def test_review_edge_cases_scale_roots_orthogonality_and_overflow():
+    """Regression suite covering scale invariance, root clustering, multi-Helmholtz
+    orthogonality & affine/drift gauges, sparse differentiation, float32 Miller
+    overflow rescaling, and relative radius uniformity checks.
+    """
+    from volumential.fmm.pde_recurrence.compiled_kernels import (
+        _laplace_3d_orthonormal_diff_ops,
+    )
+    from volumential.fmm.pde_recurrence.recurrences import eval_multi_helmholtz
+
+    # 1. Scale-invariant scalar classification (1e14*(Delta+1) and 1e-13*Delta^2)
+    res_big = detect_pde_symmetry({(2, 0): 1e14, (0, 2): 1e14, (0, 0): 1e14})
+    assert res_big.family == "helmholtz"
+    assert res_big.k == pytest.approx(1.0, rel=1e-12)
+
+    res_tiny = detect_pde_symmetry(
+        {(4, 0): 1e-13, (2, 2): 2e-13, (0, 4): 1e-13}
+    )
+    assert res_tiny.family == "polyharmonic"
+    assert res_tiny.polyharmonic_order == 2
+
+    # 2. Resolvable nonzero screening root Delta^2 - 2.5e-7*Delta not erased
+    res_scr = detect_pde_symmetry(
+        {(4, 0): 1.0, (2, 2): 2.0, (0, 4): 1.0, (2, 0): -2.5e-7, (0, 2): -2.5e-7}
+    )
+    assert res_scr.family == "multi_helmholtz"
+    assert isinstance(res_scr.effective_wavenumber, tuple)
+    assert len(res_scr.effective_wavenumber) == 2
+    assert res_scr.effective_wavenumber[0] == (0.0 + 0.0j, 1)
+    assert res_scr.effective_wavenumber[1][0].real == pytest.approx(2.5e-7)
+
+    # 3. Reject unsupported complex roots (Delta^2 + 1) & repeated nonzero roots
+    res_cplx = detect_pde_symmetry(
+        {(4, 0): 1.0, (2, 2): 2.0, (0, 4): 1.0, (0, 0): 1.0}
+    )
+    assert not res_cplx.has_recurrence
+    assert res_cplx.family == "none"
+    assert res_cplx.recommended_basis == "legendre"
+
+    res_rep = detect_pde_symmetry(
+        {
+            (4, 0): 1.0,
+            (2, 2): 2.0,
+            (0, 4): 1.0,
+            (2, 0): 2.0,
+            (0, 2): 2.0,
+            (0, 0): 1.0,
+        }
+    )
+    assert not res_rep.has_recurrence
+    assert res_rep.family == "none"
+
+    # 4. Canonical isotropic scaling (anisotropy = 4*I)
+    res_iso_h = detect_pde_symmetry(
+        "helmholtz", dim=2, anisotropy=4.0 * np.eye(2), k=2.0
+    )
+    assert res_iso_h.family == "helmholtz"
+    assert res_iso_h.affine_matrix is None
+    assert res_iso_h.k == pytest.approx(1.0, rel=1e-12)
+
+    res_iso_y = detect_pde_symmetry(
+        "yukawa", dim=2, anisotropy=4.0 * np.eye(2), kappa=2.0
+    )
+    assert res_iso_y.family == "yukawa"
+    assert res_iso_y.kappa == pytest.approx(1.0, rel=1e-12)
+
+    res_iso_sb = detect_pde_symmetry(
+        "screened_biharmonic", dim=2, anisotropy=4.0 * np.eye(2), kappa=2.0
+    )
+    assert res_iso_sb.family == "multi_helmholtz"
+    assert isinstance(res_iso_sb.effective_wavenumber, tuple)
+    assert res_iso_sb.effective_wavenumber[1][0].real == pytest.approx(1.0)
+
+    # 5. General multi-Helmholtz L2(B^2) orthonormality across nonzero roots
+    roots_2y = ((1.0 + 0.0j, 1), (4.0 + 0.0j, 1))
+    from numpy.polynomial.legendre import leggauss
+
+    tr, wr = leggauss(24)
+    r_q = 0.5 * (tr + 1.0)
+    w_r = 0.5 * wr
+    nt = 32
+    th = np.linspace(0.0, 2.0 * math.pi, nt, endpoint=False)
+    w_th = 2.0 * math.pi / nt
+    rr, tt = np.meshgrid(r_q, th, indexing="ij")
+    pts_b2 = np.column_stack([(rr * np.cos(tt)).ravel(), (rr * np.sin(tt)).ravel()])
+    w_b2 = (w_r[:, None] * r_q[:, None] * np.full((1, nt), w_th)).ravel()
+    u_2y, _g_2y = eval_multi_helmholtz(
+        pts_b2, 4, roots_2y, dim=2, radius=1.0, return_grad=True
+    )
+    gram_2y = (u_2y * w_b2[:, None]).T @ u_2y
+    assert np.max(np.abs(gram_2y - np.eye(u_2y.shape[1]))) < 1e-11
+    # Check gradients match FD
+    pts_g = np.array([[0.25, -0.35], [-0.4, 0.2]])
+    _, g_an = eval_multi_helmholtz(
+        pts_g, 4, roots_2y, dim=2, radius=1.0, return_grad=True
+    )
+    g_fd = _fd_grad(
+        lambda x: eval_multi_helmholtz(x, 4, roots_2y, dim=2, radius=1.0),
+        pts_g,
+        h=3e-3,
+    )
+    assert np.max(np.abs(g_an - g_fd)) / np.max(np.abs(g_fd)) < 1e-10
+
+    # 6. Affine map applied to multi-Helmholtz (Delta_A (Delta_A - 4) u = 0)
+    a_aniso = np.diag([4.0, 1.0])
+    pts_a = np.array([[0.2, 0.3], [-0.25, 0.15]])
+
+    def _eval_sb_a_grad(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        out = eval_pde_recurrence_basis(
+            x,
+            2,
+            "screened_biharmonic",
+            dim=2,
+            anisotropy=a_aniso,
+            kappa=2.0,
+            return_grad=True,
+        )
+        assert isinstance(out, tuple)
+        return out
+
+    def _lap_a_from_grad(x: np.ndarray) -> np.ndarray:
+        dxx = _fd_d1(lambda y: _eval_sb_a_grad(y)[1][..., 0], x, 0, h=1e-2)
+        dyy = _fd_d1(lambda y: _eval_sb_a_grad(y)[1][..., 1], x, 1, h=1e-2)
+        return 4.0 * dxx + dyy
+
+    def _lap_a_scalar(fn, x: np.ndarray, h: float = 2e-2) -> np.ndarray:
+        ex = np.array([h, 0.0])
+        ey = np.array([0.0, h])
+        u0 = fn(x)
+        # 4th-order central 2nd derivative
+        dxx = (
+            -fn(x + 2.0 * ex)
+            + 16.0 * fn(x + ex)
+            - 30.0 * u0
+            + 16.0 * fn(x - ex)
+            - fn(x - 2.0 * ex)
+        ) / (12.0 * h * h)
+        dyy = (
+            -fn(x + 2.0 * ey)
+            + 16.0 * fn(x + ey)
+            - 30.0 * u0
+            + 16.0 * fn(x - ey)
+            - fn(x - 2.0 * ey)
+        ) / (12.0 * h * h)
+        return 4.0 * dxx + dyy
+
+    u_sba, _ = _eval_sb_a_grad(pts_a)
+    la_u = _lap_a_from_grad(pts_a)
+    la2_u = _lap_a_scalar(_lap_a_from_grad, pts_a, h=5e-3)
+    res_sba = la2_u - 4.0 * la_u
+    assert np.max(np.abs(res_sba)) / np.max(np.abs(u_sba)) < 1e-8
+
+    # 7. Equilibration happens AFTER drift gauge
+    pts_eq = np.array([[0.0, 0.0], [1.0, 0.0]])
+    u_eq, g_eq = eval_pde_recurrence_basis(
+        pts_eq,
+        0,
+        {(4, 0): 1.0, (3, 0): 4.0, (2, 2): 2.0, (2, 0): 6.0, (1, 2): 4.0,
+         (1, 0): 4.0, (0, 4): 1.0, (0, 2): 2.0, (0, 0): 1.0},
+        return_grad=True,
+        equilibrate=True,
+    )
+    assert np.allclose(np.linalg.norm(u_eq, axis=0), 1.0, rtol=1e-14)
+    assert np.all(np.isfinite(g_eq))
+
+    # 8. Sparse O(p^2) 2-term differentiation stencils (no dense O(p^4) storage)
+    dx_st, dy_st, dz_st, _, _, _ = _laplace_3d_orthonormal_diff_ops(16)
+    for st in (dx_st, dy_st, dz_st):
+        assert len(st) == 4
+        assert all(arr.shape == (17 * 17,) for arr in st)
+
+    # 9. Float32 Yukawa compiled Miller overflow protection at kappa=150, R=1
+    _require_native_c()
+    src_ov = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
+    chg_ov = np.array([1.0], dtype=np.float32)
+    ctr_ov = np.zeros((1, 3), dtype=np.float32)
+    rad_ov = np.ones(1, dtype=np.float32)
+    st_ov = np.array([0], dtype=np.int64)
+    en_ov = np.array([1], dtype=np.int64)
+    mp_ov_c = p2m_yukawa_3d(
+        st_ov, en_ov, ctr_ov, rad_ov, src_ov, chg_ov, 8, 150.0, backend="loopty-c"
+    )
+    mp_ov_n = p2m_yukawa_3d(
+        st_ov, en_ov, ctr_ov, rad_ov, src_ov, chg_ov, 8, 150.0, backend="numpy"
+    )
+    assert np.all(np.isfinite(mp_ov_c))
+    assert np.max(np.abs(mp_ov_c - mp_ov_n)) / np.max(np.abs(mp_ov_n)) < 1e-4
+
+    # 10. Scale-relative radius uniformity check on tiny radii [1e-14, 9e-13]
+    src_tr = np.zeros((2, 3), dtype=np.float64)
+    chg_tr = np.ones(2, dtype=np.float64)
+    ctr_tr = np.zeros((2, 3), dtype=np.float64)
+    rad_tr = np.array([1e-14, 9e-13], dtype=np.float64)
+    st_tr = np.array([0, 1], dtype=np.int64)
+    en_tr = np.array([1, 2], dtype=np.int64)
+    mp_tr_c = p2m_yukawa_3d(
+        st_tr, en_tr, ctr_tr, rad_tr, src_tr, chg_tr, 4, 1e12, backend="loopty-c"
+    )
+    mp_tr_n = p2m_yukawa_3d(
+        st_tr, en_tr, ctr_tr, rad_tr, src_tr, chg_tr, 4, 1e12, backend="numpy"
+    )
+    assert np.allclose(mp_tr_c, mp_tr_n, rtol=1e-12, atol=1e-14)
