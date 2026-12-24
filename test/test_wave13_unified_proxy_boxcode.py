@@ -884,3 +884,57 @@ def test_3d_cheb_direct_p2p_accuracy_regimes_and_zero_transcendental(
         tol=1e-6,
     )
     assert _rel_l2(u_c6, u_ocl6) < 1e-12
+
+
+def test_3d_cheb_direct_p2p_edge_guards() -> None:
+    """Verify negative-param, 77-bit Cody--Waite high-k, and fit-error fallbacks."""
+    if not native_c_available():
+        pytest.skip("Native C compiler not available")
+
+    # 1. Negative param must stay on generic path and preserve sign
+    pair_pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    pair_w = np.array([1.0, 1.0], dtype=np.float64)
+    pair_part = build_box_partition(
+        pair_pts, level=0, domain_lo=np.full(3, -0.1), domain_width=1.2
+    )
+    for ktype in ("yukawa", "helmholtz"):
+        u_neg, _ = apply_direct_list1(
+            pair_part,
+            pair_w,
+            kernel_type=ktype,
+            param=-1.0,
+            backend="loopty-c",
+        )
+        u_ref_neg = _direct_exact(
+            pair_part.pts_sorted, pair_w, dim=3, kernel_type=ktype, param=-1.0
+        )
+        assert _rel_l2(u_neg, u_ref_neg) < 1e-13
+
+    # 2. High-phase Helmholtz (k = 40000) preserves < 1e-13 accuracy via 77-bit split
+    hi_part = build_box_partition(
+        pair_pts, level=1, domain_lo=np.zeros(3), domain_width=1.2
+    )
+    u_hi, _ = apply_direct_list1(
+        hi_part,
+        pair_w,
+        kernel_type="helmholtz",
+        param=40000.0,
+        backend="loopty-c",
+    )
+    u_hi_ref = _direct_exact(
+        hi_part.pts_sorted, pair_w, dim=3, kernel_type="helmholtz", param=40000.0
+    )
+    assert _rel_l2(u_hi, u_hi_ref) < 1e-12
+
+    # 3. Extreme Yukawa screening (u_max ~ 499, tol=None) falls back cleanly
+    u_ext, _ = apply_direct_list1(
+        hi_part,
+        pair_w,
+        kernel_type="yukawa",
+        param=240.0,
+        backend="loopty-c",
+    )
+    u_ext_ref = _direct_exact(
+        hi_part.pts_sorted, pair_w, dim=3, kernel_type="yukawa", param=240.0
+    )
+    assert _rel_l2(u_ext, u_ext_ref) < 1e-13

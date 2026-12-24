@@ -2239,7 +2239,7 @@ def apply_direct_list1(
     # 3D Yukawa / Helmholtz: zero-gather register-resident Chebyshev/Estrin P2P
     r_max_3d = 2.0 * math.sqrt(3.0) * partition.h * 1.001
     r_max2_3d = r_max_3d * r_max_3d
-    u_max_3d = abs(float(param)) * r_max_3d
+    u_max_3d = float(param) * r_max_3d
     poly_3d_yuk: np.ndarray | None = None
     yuk_n_sq = 0
     poly_3d_cos: np.ndarray | None = None
@@ -2249,12 +2249,14 @@ def apply_direct_list1(
         dim == 3
         and kernel_id == 1
         and use_cheb_poly
+        and float(param) > 0.0
         and 0.0 < u_max_3d <= 500.0
     )
     use_3d_helm_poly = (
         dim == 3
         and kernel_id == 2
         and use_cheb_poly
+        and float(param) > 0.0
         and 0.0 < u_max_3d <= (200.0 if dt_str == "float32" else 1e5)
     )
     if use_3d_yuk_poly or use_3d_helm_poly:
@@ -2269,20 +2271,30 @@ def apply_direct_list1(
                 1e-13,
             )
         if use_3d_yuk_poly:
-            poly_3d_yuk, yuk_n_sq, _ = _fit_3d_yukawa_poly(
+            poly_3d_yuk, yuk_n_sq, yuk_fit_err = _fit_3d_yukawa_poly(
                 float(param), r_max_3d, poly_target
             )
+            if yuk_fit_err > poly_target:
+                use_3d_yuk_poly = False
+                poly_3d_yuk = None
         else:
-            poly_3d_cos, poly_3d_sin, helm_use_rr, _ = _fit_3d_helmholtz_poly(
-                float(param), r_max_3d, poly_target
+            poly_3d_cos, poly_3d_sin, helm_use_rr, helm_fit_err = (
+                _fit_3d_helmholtz_poly(float(param), r_max_3d, poly_target)
             )
+            if helm_fit_err > poly_target:
+                use_3d_helm_poly = False
+                poly_3d_cos = None
+                poly_3d_sin = None
 
     if dt_str == "float32":
         cw_c1_val = math.ldexp(round(math.ldexp(2.0 * math.pi, 9)), -9)
         cw_c2_val = 2.0 * math.pi - cw_c1_val
     else:
-        cw_c1_val = float(np.float32(2.0 * math.pi))
-        cw_c2_val = 2.0 * math.pi - cw_c1_val
+        # Exact 77-bit Cody--Waite split of 2*pi: cw_c1_val is the exact FP32
+        # rounding of 2*pi (29 trailing zero bits in FP64) and cw_c2_val holds
+        # the full 53-bit residual 2*pi - cw_c1_val computed in extended precision.
+        cw_c1_val = 6.2831854820251465
+        cw_c2_val = -1.748455600074497e-07
     helm_scale_z = (
         (2.0 / (math.pi * math.pi)) if helm_use_rr else (2.0 / r_max2_3d)
     )
