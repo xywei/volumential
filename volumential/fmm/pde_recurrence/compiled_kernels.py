@@ -122,24 +122,24 @@ def _tables_3d_2d(
     idx_s = np.zeros((p + 1, p + 1), dtype=np.int32)
     sqrt2 = math.sqrt(2.0)
 
-    for n in range(p + 1):
-        for m in range(n + 1):
+    for m in range(p + 1):
+        for n in range(m, p + 1):
             ic_raw = n * (n + 1) + m
-            a_tab[n, m] = a_nm[ic_raw]
-            b_tab[n, m] = b_nm[ic_raw]
+            a_tab[m, n] = a_nm[ic_raw]
+            b_tab[m, n] = b_nm[ic_raw]
             if normalization == "schmidt":
                 if m == 0:
-                    w_tab[n, m] = 1.0
-                    idx_c[n, m] = n * n
-                    idx_s[n, m] = n * n
+                    w_tab[m, n] = 1.0
+                    idx_c[m, n] = n * n
+                    idx_s[m, n] = n * n
                 else:
-                    w_tab[n, m] = sqrt2
-                    idx_c[n, m] = n * n + 2 * m - 1
-                    idx_s[n, m] = n * n + 2 * m
+                    w_tab[m, n] = sqrt2
+                    idx_c[m, n] = n * n + 2 * m - 1
+                    idx_s[m, n] = n * n + 2 * m
             else:
-                w_tab[n, m] = w_nm[ic_raw]
-                idx_c[n, m] = ic_raw
-                idx_s[n, m] = n * (n + 1) - m
+                w_tab[m, n] = w_nm[ic_raw]
+                idx_c[m, n] = ic_raw
+                idx_s[m, n] = n * (n + 1) - m
 
     for arr in (a_tab, b_tab, w_tab, idx_c, idx_s):
         arr.setflags(write=False)
@@ -148,16 +148,16 @@ def _tables_3d_2d(
 
 @lru_cache(maxsize=128)
 def _bessel_3d_mode_weights(order: int, kind: str, alpha_key: float) -> np.ndarray:
-    """Return 2D ``(p+1, p+1)`` orthonormal weights for 3D Helmholtz/Yukawa."""
+    """Return 2D ``(p+1, p+1)`` ``[m, n]`` orthonormal weights for 3D Bessel."""
     p = int(order)
     rad_norms = _radial_l2_norms_bessel(3, p, kind, alpha_key)
     w_tab = np.zeros((p + 1, p + 1), dtype=np.float64)
     for n in range(p + 1):
         w0 = math.sqrt((2.0 * n + 1.0) / (4.0 * math.pi)) / rad_norms[n]
         wm = math.sqrt((2.0 * n + 1.0) / (2.0 * math.pi)) / rad_norms[n]
-        w_tab[n, 0] = w0
+        w_tab[0, n] = w0
         for m in range(1, n + 1):
-            w_tab[n, m] = wm
+            w_tab[m, n] = wm
     w_tab.setflags(write=False)
     return w_tab
 
@@ -423,10 +423,10 @@ def p2m_laplace_3d_loopty_kernel(
             qv = scratch((vec_w,), dtype=_T_val)
             cm = scratch((vec_w,), dtype=_T_val)
             sm = scratch((vec_w,), dtype=_T_val)
-            c2 = scratch((vec_w,), dtype=_T_val)
-            s2 = scratch((vec_w,), dtype=_T_val)
-            c1 = scratch((vec_w,), dtype=_T_val)
-            s1 = scratch((vec_w,), dtype=_T_val)
+            qc = scratch((vec_w,), dtype=_T_val)
+            qs = scratch((vec_w,), dtype=_T_val)
+            p2 = scratch((vec_w,), dtype=_T_val)
+            p1 = scratch((vec_w,), dtype=_T_val)
             t0 = scratch((vec_w,), dtype=_T_val)
             t1 = scratch((vec_w,), dtype=_T_val)
             for v in Fin[vec_w]:
@@ -450,49 +450,43 @@ def p2m_laplace_3d_loopty_kernel(
                         cm[v] = t0[v]
                         sm[v] = t1[v]
                 for v in Fin[vec_w]:
-                    c2[v] = cm[v]
-                    s2[v] = sm[v]
+                    qc[v] = qv[v] * cm[v]
+                    qs[v] = qv[v] * sm[v]
+                    p2[v] = 1.0
                 wm0 = w_tab[m, m]
-                mp[b, idx_c[m, m]] += wm0 * reduce_sum(
-                    qv[v] * c2[v] for v in Fin[vec_w]
-                )
+                mp[b, idx_c[m, m]] += wm0 * reduce_sum(qc[v] for v in Fin[vec_w])
                 if m > 0:
                     mp[b, idx_s[m, m]] += wm0 * reduce_sum(
-                        qv[v] * s2[v] for v in Fin[vec_w]
+                        qs[v] for v in Fin[vec_w]
                     )
                 if m + 1 < _p_p1:
                     sbc = sub_c[m]
                     for v in Fin[vec_w]:
-                        sb = sbc * z[v]
-                        c1[v] = sb * c2[v]
-                        s1[v] = sb * s2[v]
-                    wm1 = w_tab[m + 1, m]
-                    mp[b, idx_c[m + 1, m]] += wm1 * reduce_sum(
-                        qv[v] * c1[v] for v in Fin[vec_w]
+                        p1[v] = sbc * z[v]
+                    wm1 = w_tab[m, m + 1]
+                    mp[b, idx_c[m, m + 1]] += wm1 * reduce_sum(
+                        qc[v] * p1[v] for v in Fin[vec_w]
                     )
                     if m > 0:
-                        mp[b, idx_s[m + 1, m]] += wm1 * reduce_sum(
-                            qv[v] * s1[v] for v in Fin[vec_w]
+                        mp[b, idx_s[m, m + 1]] += wm1 * reduce_sum(
+                            qs[v] * p1[v] for v in Fin[vec_w]
                         )
                 for n in Fin[_p_p1]:
                     if n >= m + 2:
-                        an_c = a_tab[n, m]
-                        bn_c = b_tab[n, m]
-                        wmn = w_tab[n, m]
+                        an_c = a_tab[m, n]
+                        bn_c = b_tab[m, n]
+                        wmn = w_tab[m, n]
                         for v in Fin[vec_w]:
-                            t0[v] = (an_c * z[v]) * c1[v] - (bn_c * r2[v]) * c2[v]
-                            t1[v] = (an_c * z[v]) * s1[v] - (bn_c * r2[v]) * s2[v]
+                            t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
                         for v in Fin[vec_w]:
-                            c2[v] = c1[v]
-                            s2[v] = s1[v]
-                            c1[v] = t0[v]
-                            s1[v] = t1[v]
-                        mp[b, idx_c[n, m]] += wmn * reduce_sum(
-                            qv[v] * c1[v] for v in Fin[vec_w]
+                            p2[v] = p1[v]
+                            p1[v] = t0[v]
+                        mp[b, idx_c[m, n]] += wmn * reduce_sum(
+                            qc[v] * p1[v] for v in Fin[vec_w]
                         )
                         if m > 0:
-                            mp[b, idx_s[n, m]] += wmn * reduce_sum(
-                                qv[v] * s1[v] for v in Fin[vec_w]
+                            mp[b, idx_s[m, n]] += wmn * reduce_sum(
+                                qs[v] * p1[v] for v in Fin[vec_w]
                             )
 
 
@@ -518,8 +512,9 @@ def l2p_laplace_3d_loopty_kernel(
     *,
     vec_w: Const[int] = 8,
 ):
-    """3D Laplace :math:`O(p^2)` scattered ``L2P`` via pure Cartesian trig-free
-    3-term solid-harmonic recurrence in ``(x, y, z, r^2)``.
+    """3D Laplace :math:`O(p^2)` scattered ``L2P`` via factored trig-free
+    Cartesian 3-term solid-harmonic recurrence
+    :math:`R_n^{\\pm m} = A_n^m(z, r^2)\\,\\{C_m(x,y), S_m(x,y)\\}`.
     """
     for ch in pot.dom:
         b = box_of_chunk[ch]
@@ -534,10 +529,10 @@ def l2p_laplace_3d_loopty_kernel(
         acc = scratch((vec_w,), dtype=_T_val)
         cm = scratch((vec_w,), dtype=_T_val)
         sm = scratch((vec_w,), dtype=_T_val)
-        c2 = scratch((vec_w,), dtype=_T_val)
-        s2 = scratch((vec_w,), dtype=_T_val)
-        c1 = scratch((vec_w,), dtype=_T_val)
-        s1 = scratch((vec_w,), dtype=_T_val)
+        p2 = scratch((vec_w,), dtype=_T_val)
+        p1 = scratch((vec_w,), dtype=_T_val)
+        sc_acc = scratch((vec_w,), dtype=_T_val)
+        ss_acc = scratch((vec_w,), dtype=_T_val)
         t0 = scratch((vec_w,), dtype=_T_val)
         t1 = scratch((vec_w,), dtype=_T_val)
         for v in Fin[vec_w]:
@@ -560,45 +555,39 @@ def l2p_laplace_3d_loopty_kernel(
                 for v in Fin[vec_w]:
                     cm[v] = t0[v]
                     sm[v] = t1[v]
-            lc0 = loc[b, idx_c[m, m]] * w_tab[m, m]
+            wm0 = w_tab[m, m]
+            lc0 = loc[b, idx_c[m, m]] * wm0
+            ls0 = loc[b, idx_s[m, m]] * wm0
             for v in Fin[vec_w]:
-                c2[v] = cm[v]
-                s2[v] = sm[v]
-                acc[v] += lc0 * cm[v]
-            if m > 0:
-                ls0 = loc[b, idx_s[m, m]] * w_tab[m, m]
-                for v in Fin[vec_w]:
-                    acc[v] += ls0 * s2[v]
+                p2[v] = 1.0
+                sc_acc[v] = lc0
+                ss_acc[v] = ls0
             if m + 1 < _p_p1:
                 sbc = sub_c[m]
-                lc1 = loc[b, idx_c[m + 1, m]] * w_tab[m + 1, m]
+                wm1 = w_tab[m, m + 1]
+                lc1 = loc[b, idx_c[m, m + 1]] * wm1
+                ls1 = loc[b, idx_s[m, m + 1]] * wm1
                 for v in Fin[vec_w]:
-                    sb = sbc * z[v]
-                    c1[v] = sb * c2[v]
-                    s1[v] = sb * s2[v]
-                    acc[v] += lc1 * c1[v]
-                if m > 0:
-                    ls1 = loc[b, idx_s[m + 1, m]] * w_tab[m + 1, m]
-                    for v in Fin[vec_w]:
-                        acc[v] += ls1 * s1[v]
+                    pv1 = sbc * z[v]
+                    p1[v] = pv1
+                    sc_acc[v] += lc1 * pv1
+                    ss_acc[v] += ls1 * pv1
             for n in Fin[_p_p1]:
                 if n >= m + 2:
-                    an_c = a_tab[n, m]
-                    bn_c = b_tab[n, m]
-                    lcn = loc[b, idx_c[n, m]] * w_tab[n, m]
+                    an_c = a_tab[m, n]
+                    bn_c = b_tab[m, n]
+                    wmn = w_tab[m, n]
+                    lcn = loc[b, idx_c[m, n]] * wmn
+                    lsn = loc[b, idx_s[m, n]] * wmn
                     for v in Fin[vec_w]:
-                        t0[v] = (an_c * z[v]) * c1[v] - (bn_c * r2[v]) * c2[v]
-                        t1[v] = (an_c * z[v]) * s1[v] - (bn_c * r2[v]) * s2[v]
-                        acc[v] += lcn * t0[v]
+                        t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
+                        sc_acc[v] += lcn * t0[v]
+                        ss_acc[v] += lsn * t0[v]
                     for v in Fin[vec_w]:
-                        c2[v] = c1[v]
-                        s2[v] = s1[v]
-                        c1[v] = t0[v]
-                        s1[v] = t1[v]
-                    if m > 0:
-                        lsn = loc[b, idx_s[n, m]] * w_tab[n, m]
-                        for v in Fin[vec_w]:
-                            acc[v] += lsn * s1[v]
+                        p2[v] = p1[v]
+                        p1[v] = t0[v]
+            for v in Fin[vec_w]:
+                acc[v] += sc_acc[v] * cm[v] + ss_acc[v] * sm[v]
         for v in Fin[vec_w]:
             pot[ch, v] = acc[v]
 
@@ -644,10 +633,10 @@ def p2m_laplace_3d_mrhs_loopty_kernel(
             r2 = scratch((vec_w,), dtype=_T_val)
             cm = scratch((vec_w,), dtype=_T_val)
             sm = scratch((vec_w,), dtype=_T_val)
-            c2 = scratch((vec_w,), dtype=_T_val)
-            s2 = scratch((vec_w,), dtype=_T_val)
-            c1 = scratch((vec_w,), dtype=_T_val)
-            s1 = scratch((vec_w,), dtype=_T_val)
+            p2 = scratch((vec_w,), dtype=_T_val)
+            p1 = scratch((vec_w,), dtype=_T_val)
+            cv = scratch((vec_w,), dtype=_T_val)
+            sv = scratch((vec_w,), dtype=_T_val)
             t0 = scratch((vec_w,), dtype=_T_val)
             t1 = scratch((vec_w,), dtype=_T_val)
             for v in Fin[vec_w]:
@@ -670,52 +659,51 @@ def p2m_laplace_3d_mrhs_loopty_kernel(
                         cm[v] = t0[v]
                         sm[v] = t1[v]
                 for v in Fin[vec_w]:
-                    c2[v] = cm[v]
-                    s2[v] = sm[v]
+                    p2[v] = 1.0
                 wm0 = w_tab[m, m]
                 for r in Fin[_n_rhs]:
                     mp[b, r, idx_c[m, m]] += wm0 * reduce_sum(
-                        q_rhs[r, ch, v] * c2[v] for v in Fin[vec_w]
+                        q_rhs[r, ch, v] * cm[v] for v in Fin[vec_w]
                     )
                     if m > 0:
                         mp[b, r, idx_s[m, m]] += wm0 * reduce_sum(
-                            q_rhs[r, ch, v] * s2[v] for v in Fin[vec_w]
+                            q_rhs[r, ch, v] * sm[v] for v in Fin[vec_w]
                         )
                 if m + 1 < _p_p1:
                     sbc = sub_c[m]
                     for v in Fin[vec_w]:
-                        sb = sbc * z[v]
-                        c1[v] = sb * c2[v]
-                        s1[v] = sb * s2[v]
-                    wm1 = w_tab[m + 1, m]
+                        pv1 = sbc * z[v]
+                        p1[v] = pv1
+                        cv[v] = pv1 * cm[v]
+                        sv[v] = pv1 * sm[v]
+                    wm1 = w_tab[m, m + 1]
                     for r in Fin[_n_rhs]:
-                        mp[b, r, idx_c[m + 1, m]] += wm1 * reduce_sum(
-                            q_rhs[r, ch, v] * c1[v] for v in Fin[vec_w]
+                        mp[b, r, idx_c[m, m + 1]] += wm1 * reduce_sum(
+                            q_rhs[r, ch, v] * cv[v] for v in Fin[vec_w]
                         )
                         if m > 0:
-                            mp[b, r, idx_s[m + 1, m]] += wm1 * reduce_sum(
-                                q_rhs[r, ch, v] * s1[v] for v in Fin[vec_w]
+                            mp[b, r, idx_s[m, m + 1]] += wm1 * reduce_sum(
+                                q_rhs[r, ch, v] * sv[v] for v in Fin[vec_w]
                             )
                 for n in Fin[_p_p1]:
                     if n >= m + 2:
-                        an_c = a_tab[n, m]
-                        bn_c = b_tab[n, m]
-                        wmn = w_tab[n, m]
+                        an_c = a_tab[m, n]
+                        bn_c = b_tab[m, n]
+                        wmn = w_tab[m, n]
                         for v in Fin[vec_w]:
-                            t0[v] = (an_c * z[v]) * c1[v] - (bn_c * r2[v]) * c2[v]
-                            t1[v] = (an_c * z[v]) * s1[v] - (bn_c * r2[v]) * s2[v]
+                            t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
+                            cv[v] = t0[v] * cm[v]
+                            sv[v] = t0[v] * sm[v]
                         for v in Fin[vec_w]:
-                            c2[v] = c1[v]
-                            s2[v] = s1[v]
-                            c1[v] = t0[v]
-                            s1[v] = t1[v]
+                            p2[v] = p1[v]
+                            p1[v] = t0[v]
                         for r in Fin[_n_rhs]:
-                            mp[b, r, idx_c[n, m]] += wmn * reduce_sum(
-                                q_rhs[r, ch, v] * c1[v] for v in Fin[vec_w]
+                            mp[b, r, idx_c[m, n]] += wmn * reduce_sum(
+                                q_rhs[r, ch, v] * cv[v] for v in Fin[vec_w]
                             )
                             if m > 0:
-                                mp[b, r, idx_s[n, m]] += wmn * reduce_sum(
-                                    q_rhs[r, ch, v] * s1[v] for v in Fin[vec_w]
+                                mp[b, r, idx_s[m, n]] += wmn * reduce_sum(
+                                    q_rhs[r, ch, v] * sv[v] for v in Fin[vec_w]
                                 )
 
 
@@ -756,10 +744,10 @@ def l2p_laplace_3d_mrhs_loopty_kernel(
         r2 = scratch((vec_w,), dtype=_T_val)
         cm = scratch((vec_w,), dtype=_T_val)
         sm = scratch((vec_w,), dtype=_T_val)
-        c2 = scratch((vec_w,), dtype=_T_val)
-        s2 = scratch((vec_w,), dtype=_T_val)
-        c1 = scratch((vec_w,), dtype=_T_val)
-        s1 = scratch((vec_w,), dtype=_T_val)
+        p2 = scratch((vec_w,), dtype=_T_val)
+        p1 = scratch((vec_w,), dtype=_T_val)
+        cv = scratch((vec_w,), dtype=_T_val)
+        sv = scratch((vec_w,), dtype=_T_val)
         t0 = scratch((vec_w,), dtype=_T_val)
         t1 = scratch((vec_w,), dtype=_T_val)
         for v in Fin[vec_w]:
@@ -785,53 +773,43 @@ def l2p_laplace_3d_mrhs_loopty_kernel(
                     cm[v] = t0[v]
                     sm[v] = t1[v]
             for v in Fin[vec_w]:
-                c2[v] = cm[v]
-                s2[v] = sm[v]
+                p2[v] = 1.0
             wm0 = w_tab[m, m]
             for r in Fin[_n_rhs]:
                 lc0 = loc[b, r, idx_c[m, m]] * wm0
+                ls0 = loc[b, r, idx_s[m, m]] * wm0
                 for v in Fin[vec_w]:
-                    pot[ch, r, v] += lc0 * c2[v]
-                if m > 0:
-                    ls0 = loc[b, r, idx_s[m, m]] * wm0
-                    for v in Fin[vec_w]:
-                        pot[ch, r, v] += ls0 * s2[v]
+                    pot[ch, r, v] += lc0 * cm[v] + ls0 * sm[v]
             if m + 1 < _p_p1:
                 sbc = sub_c[m]
                 for v in Fin[vec_w]:
-                    sb = sbc * z[v]
-                    c1[v] = sb * c2[v]
-                    s1[v] = sb * s2[v]
-                wm1 = w_tab[m + 1, m]
+                    pv1 = sbc * z[v]
+                    p1[v] = pv1
+                    cv[v] = pv1 * cm[v]
+                    sv[v] = pv1 * sm[v]
+                wm1 = w_tab[m, m + 1]
                 for r in Fin[_n_rhs]:
-                    lc1 = loc[b, r, idx_c[m + 1, m]] * wm1
+                    lc1 = loc[b, r, idx_c[m, m + 1]] * wm1
+                    ls1 = loc[b, r, idx_s[m, m + 1]] * wm1
                     for v in Fin[vec_w]:
-                        pot[ch, r, v] += lc1 * c1[v]
-                    if m > 0:
-                        ls1 = loc[b, r, idx_s[m + 1, m]] * wm1
-                        for v in Fin[vec_w]:
-                            pot[ch, r, v] += ls1 * s1[v]
+                        pot[ch, r, v] += lc1 * cv[v] + ls1 * sv[v]
             for n in Fin[_p_p1]:
                 if n >= m + 2:
-                    an_c = a_tab[n, m]
-                    bn_c = b_tab[n, m]
-                    wmn = w_tab[n, m]
+                    an_c = a_tab[m, n]
+                    bn_c = b_tab[m, n]
+                    wmn = w_tab[m, n]
                     for v in Fin[vec_w]:
-                        t0[v] = (an_c * z[v]) * c1[v] - (bn_c * r2[v]) * c2[v]
-                        t1[v] = (an_c * z[v]) * s1[v] - (bn_c * r2[v]) * s2[v]
+                        t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
+                        cv[v] = t0[v] * cm[v]
+                        sv[v] = t0[v] * sm[v]
                     for v in Fin[vec_w]:
-                        c2[v] = c1[v]
-                        s2[v] = s1[v]
-                        c1[v] = t0[v]
-                        s1[v] = t1[v]
+                        p2[v] = p1[v]
+                        p1[v] = t0[v]
                     for r in Fin[_n_rhs]:
-                        lcn = loc[b, r, idx_c[n, m]] * wmn
+                        lcn = loc[b, r, idx_c[m, n]] * wmn
+                        lsn = loc[b, r, idx_s[m, n]] * wmn
                         for v in Fin[vec_w]:
-                            pot[ch, r, v] += lcn * c1[v]
-                        if m > 0:
-                            lsn = loc[b, r, idx_s[n, m]] * wmn
-                            for v in Fin[vec_w]:
-                                pot[ch, r, v] += lsn * s1[v]
+                            pot[ch, r, v] += lcn * cv[v] + lsn * sv[v]
 
 
 @kernel
@@ -994,10 +972,10 @@ def p2m_weighted_3d_loopty_kernel(
             qv = scratch((vec_w,), dtype=_T_val)
             cm = scratch((vec_w,), dtype=_T_val)
             sm = scratch((vec_w,), dtype=_T_val)
-            c2 = scratch((vec_w,), dtype=_T_val)
-            s2 = scratch((vec_w,), dtype=_T_val)
-            c1 = scratch((vec_w,), dtype=_T_val)
-            s1 = scratch((vec_w,), dtype=_T_val)
+            qc = scratch((vec_w,), dtype=_T_val)
+            qs = scratch((vec_w,), dtype=_T_val)
+            p2 = scratch((vec_w,), dtype=_T_val)
+            p1 = scratch((vec_w,), dtype=_T_val)
             t0 = scratch((vec_w,), dtype=_T_val)
             t1 = scratch((vec_w,), dtype=_T_val)
             for v in Fin[vec_w]:
@@ -1021,49 +999,45 @@ def p2m_weighted_3d_loopty_kernel(
                         cm[v] = t0[v]
                         sm[v] = t1[v]
                 for v in Fin[vec_w]:
-                    c2[v] = cm[v]
-                    s2[v] = sm[v]
+                    qc[v] = qv[v] * cm[v]
+                    qs[v] = qv[v] * sm[v]
+                    p2[v] = 1.0
                 wm0 = w_tab[m, m]
                 mp[b, idx_c[m, m]] += wm0 * reduce_sum(
-                    qv[v] * fn_in[ch, m, v] * c2[v] for v in Fin[vec_w]
+                    qc[v] * fn_in[ch, m, v] for v in Fin[vec_w]
                 )
                 if m > 0:
                     mp[b, idx_s[m, m]] += wm0 * reduce_sum(
-                        qv[v] * fn_in[ch, m, v] * s2[v] for v in Fin[vec_w]
+                        qs[v] * fn_in[ch, m, v] for v in Fin[vec_w]
                     )
                 if m + 1 < _p_p1:
                     sbc = sub_c[m]
                     for v in Fin[vec_w]:
-                        sb = sbc * z[v]
-                        c1[v] = sb * c2[v]
-                        s1[v] = sb * s2[v]
-                    wm1 = w_tab[m + 1, m]
-                    mp[b, idx_c[m + 1, m]] += wm1 * reduce_sum(
-                        qv[v] * fn_in[ch, m + 1, v] * c1[v] for v in Fin[vec_w]
+                        p1[v] = sbc * z[v]
+                    wm1 = w_tab[m, m + 1]
+                    mp[b, idx_c[m, m + 1]] += wm1 * reduce_sum(
+                        qc[v] * fn_in[ch, m + 1, v] * p1[v] for v in Fin[vec_w]
                     )
                     if m > 0:
-                        mp[b, idx_s[m + 1, m]] += wm1 * reduce_sum(
-                            qv[v] * fn_in[ch, m + 1, v] * s1[v] for v in Fin[vec_w]
+                        mp[b, idx_s[m, m + 1]] += wm1 * reduce_sum(
+                            qs[v] * fn_in[ch, m + 1, v] * p1[v] for v in Fin[vec_w]
                         )
                 for n in Fin[_p_p1]:
                     if n >= m + 2:
-                        an_c = a_tab[n, m]
-                        bn_c = b_tab[n, m]
-                        wmn = w_tab[n, m]
+                        an_c = a_tab[m, n]
+                        bn_c = b_tab[m, n]
+                        wmn = w_tab[m, n]
                         for v in Fin[vec_w]:
-                            t0[v] = (an_c * z[v]) * c1[v] - (bn_c * r2[v]) * c2[v]
-                            t1[v] = (an_c * z[v]) * s1[v] - (bn_c * r2[v]) * s2[v]
+                            t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
                         for v in Fin[vec_w]:
-                            c2[v] = c1[v]
-                            s2[v] = s1[v]
-                            c1[v] = t0[v]
-                            s1[v] = t1[v]
-                        mp[b, idx_c[n, m]] += wmn * reduce_sum(
-                            qv[v] * fn_in[ch, n, v] * c1[v] for v in Fin[vec_w]
+                            p2[v] = p1[v]
+                            p1[v] = t0[v]
+                        mp[b, idx_c[m, n]] += wmn * reduce_sum(
+                            qc[v] * fn_in[ch, n, v] * p1[v] for v in Fin[vec_w]
                         )
                         if m > 0:
-                            mp[b, idx_s[n, m]] += wmn * reduce_sum(
-                                qv[v] * fn_in[ch, n, v] * s1[v] for v in Fin[vec_w]
+                            mp[b, idx_s[m, n]] += wmn * reduce_sum(
+                                qs[v] * fn_in[ch, n, v] * p1[v] for v in Fin[vec_w]
                             )
 
 
@@ -1091,7 +1065,7 @@ def l2p_weighted_3d_loopty_kernel(
     vec_w: Const[int] = 8,
 ):
     """3D Helmholtz/Yukawa :math:`O(p^2)` ``L2P`` applying radial Bessel
-    factors ``fn_in[ch, n, v]`` to the pure Cartesian solid-harmonic recurrence.
+    factors ``fn_in[ch, n, v]`` to the factored trig-free Cartesian recurrence.
     """
     for ch in pot.dom:
         b = box_of_chunk[ch]
@@ -1106,10 +1080,10 @@ def l2p_weighted_3d_loopty_kernel(
         acc = scratch((vec_w,), dtype=_T_val)
         cm = scratch((vec_w,), dtype=_T_val)
         sm = scratch((vec_w,), dtype=_T_val)
-        c2 = scratch((vec_w,), dtype=_T_val)
-        s2 = scratch((vec_w,), dtype=_T_val)
-        c1 = scratch((vec_w,), dtype=_T_val)
-        s1 = scratch((vec_w,), dtype=_T_val)
+        p2 = scratch((vec_w,), dtype=_T_val)
+        p1 = scratch((vec_w,), dtype=_T_val)
+        sc_acc = scratch((vec_w,), dtype=_T_val)
+        ss_acc = scratch((vec_w,), dtype=_T_val)
         t0 = scratch((vec_w,), dtype=_T_val)
         t1 = scratch((vec_w,), dtype=_T_val)
         for v in Fin[vec_w]:
@@ -1132,45 +1106,42 @@ def l2p_weighted_3d_loopty_kernel(
                 for v in Fin[vec_w]:
                     cm[v] = t0[v]
                     sm[v] = t1[v]
-            lc0 = loc[b, idx_c[m, m]] * w_tab[m, m]
+            wm0 = w_tab[m, m]
+            lc0 = loc[b, idx_c[m, m]] * wm0
+            ls0 = loc[b, idx_s[m, m]] * wm0
             for v in Fin[vec_w]:
-                c2[v] = cm[v]
-                s2[v] = sm[v]
-                acc[v] += lc0 * fn_in[ch, m, v] * cm[v]
-            if m > 0:
-                ls0 = loc[b, idx_s[m, m]] * w_tab[m, m]
-                for v in Fin[vec_w]:
-                    acc[v] += ls0 * fn_in[ch, m, v] * s2[v]
+                fn0 = fn_in[ch, m, v]
+                p2[v] = 1.0
+                sc_acc[v] = lc0 * fn0
+                ss_acc[v] = ls0 * fn0
             if m + 1 < _p_p1:
                 sbc = sub_c[m]
-                lc1 = loc[b, idx_c[m + 1, m]] * w_tab[m + 1, m]
+                wm1 = w_tab[m, m + 1]
+                lc1 = loc[b, idx_c[m, m + 1]] * wm1
+                ls1 = loc[b, idx_s[m, m + 1]] * wm1
                 for v in Fin[vec_w]:
-                    sb = sbc * z[v]
-                    c1[v] = sb * c2[v]
-                    s1[v] = sb * s2[v]
-                    acc[v] += lc1 * fn_in[ch, m + 1, v] * c1[v]
-                if m > 0:
-                    ls1 = loc[b, idx_s[m + 1, m]] * w_tab[m + 1, m]
-                    for v in Fin[vec_w]:
-                        acc[v] += ls1 * fn_in[ch, m + 1, v] * s1[v]
+                    pv1 = sbc * z[v]
+                    p1[v] = pv1
+                    wf1 = fn_in[ch, m + 1, v] * pv1
+                    sc_acc[v] += lc1 * wf1
+                    ss_acc[v] += ls1 * wf1
             for n in Fin[_p_p1]:
                 if n >= m + 2:
-                    an_c = a_tab[n, m]
-                    bn_c = b_tab[n, m]
-                    lcn = loc[b, idx_c[n, m]] * w_tab[n, m]
+                    an_c = a_tab[m, n]
+                    bn_c = b_tab[m, n]
+                    wmn = w_tab[m, n]
+                    lcn = loc[b, idx_c[m, n]] * wmn
+                    lsn = loc[b, idx_s[m, n]] * wmn
                     for v in Fin[vec_w]:
-                        t0[v] = (an_c * z[v]) * c1[v] - (bn_c * r2[v]) * c2[v]
-                        t1[v] = (an_c * z[v]) * s1[v] - (bn_c * r2[v]) * s2[v]
-                        acc[v] += lcn * fn_in[ch, n, v] * t0[v]
+                        t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
+                        wf = fn_in[ch, n, v] * t0[v]
+                        sc_acc[v] += lcn * wf
+                        ss_acc[v] += lsn * wf
                     for v in Fin[vec_w]:
-                        c2[v] = c1[v]
-                        s2[v] = s1[v]
-                        c1[v] = t0[v]
-                        s1[v] = t1[v]
-                    if m > 0:
-                        lsn = loc[b, idx_s[n, m]] * w_tab[n, m]
-                        for v in Fin[vec_w]:
-                            acc[v] += lsn * fn_in[ch, n, v] * s1[v]
+                        p2[v] = p1[v]
+                        p1[v] = t0[v]
+            for v in Fin[vec_w]:
+                acc[v] += sc_acc[v] * cm[v] + ss_acc[v] * sm[v]
         for v in Fin[vec_w]:
             pot[ch, v] = acc[v]
 
