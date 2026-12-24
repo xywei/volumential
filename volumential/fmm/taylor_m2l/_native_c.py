@@ -50,6 +50,7 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_e2e_split_y_kernel,
     taylor_e2e_split_z_kernel,
     taylor_e2t_biharmonic_radial_horner_kernel,
+    taylor_e2t_radial_horner_kernel,
     taylor_gather_box_weights_kernel,
     taylor_l2l_apply_wh_kernel,
     taylor_l2p_volume_kernel,
@@ -60,6 +61,7 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_p2m_volume_kernel,
     taylor_scatter_box_pot_kernel,
     taylor_t2e_biharmonic_radial_horner_kernel,
+    taylor_t2e_radial_horner_kernel,
 )
 
 
@@ -868,19 +870,12 @@ def _build_sparse_apply_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
 
 
 def _build_t2e_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
-    if not biharmonic:
-        k = taylor_t2e_radial_cpu_kernel.specialize(
-            T_val_c=dt, T_mat_c=dt, T_out_c=dt
-        )
-        return (
-            Schedule(k, target="c")
-            .parallel(k.b)
-            .simd(k.c1)
-            .with_host_isa()
-        )
-    k = taylor_t2e_biharmonic_radial_horner_kernel.specialize(
-        T_val=dt, T_mat=dt, T_out=dt
+    base_k = (
+        taylor_t2e_biharmonic_radial_horner_kernel
+        if biharmonic
+        else taylor_t2e_radial_horner_kernel
     )
+    k = base_k.specialize(T_val=dt, T_mat=dt, T_out=dt)
     return (
         Schedule(k, target="c")
         .assume(k.n_ch_p <= 64)
@@ -891,6 +886,18 @@ def _build_t2e_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
             memory="private",
         )
         .parallel(k.b)
+        .with_host_isa()
+    )
+
+
+def _build_t2e_radial_fast_sched(dt: np.dtype[Any]) -> Schedule:
+    k = taylor_t2e_radial_cpu_kernel.specialize(
+        T_val_c=dt, T_mat_c=dt, T_out_c=dt
+    )
+    return (
+        Schedule(k, target="c")
+        .parallel(k.b)
+        .simd(k.c1)
         .with_host_isa()
     )
 
@@ -940,6 +947,13 @@ def _build_e2t_azimuthal_tiled_sched(
 
 
 def _build_t2e_azimuthal_sched(dt: np.dtype[Any]) -> Schedule:
+    k = taylor_t2e_azimuthal_cpu_kernel.specialize(
+        T_val_c=dt, T_mat_c=dt, T_out_c=dt
+    )
+    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+
+
+def _build_t2e_azimuthal_ring_sched(dt: np.dtype[Any]) -> Schedule:
     k = taylor_t2e_azimuthal_ring_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
@@ -1005,6 +1019,13 @@ def _build_e2e_split_y_sched(dt: np.dtype[Any]) -> Schedule:
 
 
 def _build_e2t_azimuthal_sched(dt: np.dtype[Any]) -> Schedule:
+    k = taylor_e2t_azimuthal_cpu_kernel.specialize(
+        T_val_c=dt, T_mat_c=dt, T_out_c=dt
+    )
+    return Schedule(k, target="c").parallel(k.b).simd(k.m).with_host_isa()
+
+
+def _build_e2t_azimuthal_ring_sched(dt: np.dtype[Any]) -> Schedule:
     k = taylor_e2t_azimuthal_ring_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
@@ -1012,14 +1033,12 @@ def _build_e2t_azimuthal_sched(dt: np.dtype[Any]) -> Schedule:
 
 
 def _build_e2t_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
-    if not biharmonic:
-        k = taylor_e2t_radial_cpu_kernel.specialize(
-            T_val_c=dt, T_mat_c=dt, T_out_c=dt
-        )
-        return Schedule(k, target="c").parallel(k.b).simd(k.mi).with_host_isa()
-    k = taylor_e2t_biharmonic_radial_horner_kernel.specialize(
-        T_val=dt, T_mat=dt, T_out=dt
+    base_k = (
+        taylor_e2t_biharmonic_radial_horner_kernel
+        if biharmonic
+        else taylor_e2t_radial_horner_kernel
     )
+    k = base_k.specialize(T_val=dt, T_mat=dt, T_out=dt)
     return (
         Schedule(k, target="c")
         .assume(k.n_m <= 32)
@@ -1032,6 +1051,13 @@ def _build_e2t_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
         .parallel(k.b)
         .with_host_isa()
     )
+
+
+def _build_e2t_radial_fast_sched(dt: np.dtype[Any]) -> Schedule:
+    k = taylor_e2t_radial_cpu_kernel.specialize(
+        T_val_c=dt, T_mat_c=dt, T_out_c=dt
+    )
+    return Schedule(k, target="c").parallel(k.b).simd(k.mi).with_host_isa()
 
 
 def _build_dense_matvec_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
@@ -1099,7 +1125,9 @@ def all_taylor_native_c_schedules(
         _build_sparse_apply_sched(dt, True),
         _build_t2e_radial_sched(dt, False),
         _build_t2e_radial_sched(dt, True),
+        _build_t2e_radial_fast_sched(dt),
         _build_t2e_azimuthal_sched(dt),
+        _build_t2e_azimuthal_ring_sched(dt),
         _build_t2e_azimuthal_tiled_sched(dt, 8),
         _build_e2e_sep_sched(dt),
         _build_e2e_sep_fp16_sched(),
@@ -1112,9 +1140,11 @@ def all_taylor_native_c_schedules(
         _build_e2e_split_z_sched(dt),
         _build_e2e_split_y_sched(dt),
         _build_e2t_azimuthal_sched(dt),
+        _build_e2t_azimuthal_ring_sched(dt),
         _build_e2t_azimuthal_tiled_sched(dt, 8),
         _build_e2t_radial_sched(dt, False),
         _build_e2t_radial_sched(dt, True),
+        _build_e2t_radial_fast_sched(dt),
         _build_dense_matvec_sched(dt, False),
         _build_dense_matvec_sched(dt, True),
         _build_dense_matvec_complex_sched(dt, False),
@@ -1177,8 +1207,20 @@ def _t2e_radial_knl(dt_str: str, biharmonic: bool) -> NativeCKernel:
 
 
 @lru_cache(maxsize=8)
+def _t2e_radial_fast_knl(dt_str: str) -> NativeCKernel:
+    return compile_native_c_schedule(_build_t2e_radial_fast_sched(np.dtype(dt_str)))
+
+
+@lru_cache(maxsize=8)
 def _t2e_azimuthal_knl(dt_str: str) -> NativeCKernel:
     return compile_native_c_schedule(_build_t2e_azimuthal_sched(np.dtype(dt_str)))
+
+
+@lru_cache(maxsize=8)
+def _t2e_azimuthal_ring_knl(dt_str: str) -> NativeCKernel:
+    return compile_native_c_schedule(
+        _build_t2e_azimuthal_ring_sched(np.dtype(dt_str))
+    )
 
 
 @lru_cache(maxsize=8)
@@ -1250,11 +1292,23 @@ def _e2t_azimuthal_knl(dt_str: str) -> NativeCKernel:
     return compile_native_c_schedule(_build_e2t_azimuthal_sched(np.dtype(dt_str)))
 
 
+@lru_cache(maxsize=8)
+def _e2t_azimuthal_ring_knl(dt_str: str) -> NativeCKernel:
+    return compile_native_c_schedule(
+        _build_e2t_azimuthal_ring_sched(np.dtype(dt_str))
+    )
+
+
 @lru_cache(maxsize=16)
 def _e2t_radial_knl(dt_str: str, biharmonic: bool) -> NativeCKernel:
     return compile_native_c_schedule(
         _build_e2t_radial_sched(np.dtype(dt_str), bool(biharmonic))
     )
+
+
+@lru_cache(maxsize=8)
+def _e2t_radial_fast_knl(dt_str: str) -> NativeCKernel:
+    return compile_native_c_schedule(_build_e2t_radial_fast_sched(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
@@ -2225,7 +2279,7 @@ def _run_t2e_azimuthal_native_c(
             w_im=w_im[:n_main].reshape(n_g, tile_b, n_exp_ax),
         )
         if n_main < n_b:
-            _t2e_azimuthal_knl(dt_str)(
+            _t2e_azimuthal_ring_knl(dt_str)(
                 c_flat=c_flat[n_main:],
                 ring_mode_idx=mh.ring_mode_rows[ax],
                 even_ch_idx=mh.even_ch_idx,
@@ -2236,7 +2290,7 @@ def _run_t2e_azimuthal_native_c(
                 w_im=w_im[n_main:],
             )
         return
-    _t2e_azimuthal_knl(dt_str)(
+    _t2e_azimuthal_ring_knl(dt_str)(
         c_flat=c_flat,
         ring_mode_idx=mh.ring_mode_rows[ax],
         even_ch_idx=mh.even_ch_idx,
@@ -2283,7 +2337,7 @@ def _run_e2t_azimuthal_native_c(
             d_out=d_out[:n_main].reshape(n_g, tile_b, 2, n_lam, n_m),
         )
         if n_main < n_b:
-            _e2t_azimuthal_knl(dt_str)(
+            _e2t_azimuthal_ring_knl(dt_str)(
                 v_re=v_re[n_main:],
                 v_im=v_im[n_main:],
                 ring_mode_idx=mh.ring_mode_rows[ax],
@@ -2296,7 +2350,7 @@ def _run_e2t_azimuthal_native_c(
                 d_out=d_out[n_main:],
             )
         return
-    _e2t_azimuthal_knl(dt_str)(
+    _e2t_azimuthal_ring_knl(dt_str)(
         v_re=v_re,
         v_im=v_im,
         ring_mode_idx=mh.ring_mode_rows[ax],
@@ -2568,8 +2622,16 @@ def run_taylor_level_monomial_exp_m2l_native_c(
 
     sparse_ow = _sparse_apply_knl(dt_str, False)
     sparse_acc = _sparse_apply_knl(dt_str, True)
-    t2e_rad = _t2e_radial_knl(dt_str, is_bih)
-    e2t_rad = _e2t_radial_knl(dt_str, is_bih)
+    t2e_rad = (
+        _t2e_radial_knl(dt_str, True)
+        if is_bih
+        else _t2e_radial_fast_knl(dt_str)
+    )
+    e2t_rad = (
+        _e2t_radial_knl(dt_str, True)
+        if is_bih
+        else _e2t_radial_fast_knl(dt_str)
+    )
 
     rot_tmp = scratch_pool.get("rot_tmp", (n_b, n_modes), dt)
     loc_rot = scratch_pool.get("loc_rot", (n_b, n_modes), dt)

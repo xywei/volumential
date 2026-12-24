@@ -1871,7 +1871,7 @@ def solve_volume_ie_mixed_precision(
       :func:`~volumential.fmm.driver.drive_volume_fmm`) with orbit-resident
       tables.
     - ``"taylor_m2l"`` / ``"loopty-c"``: Wave-11 Cartesian Taylor 6-cone FMM
-      (:func:`~volumential.fmm.taylor_m2l.make_taylor_m2l_solver`) supporting
+      (:func:`~volumential.fmm.taylor_m2l.engine.make_taylor_m2l_solver`) supporting
       both ``cpu_backend="opencl"`` and native AVX-512 OpenMP CPU execution
       via ``cpu_backend="loopty-c"`` (or shorthand ``backend="loopty-c"``,
       zero OpenCL launches on warm FGMRES solves).
