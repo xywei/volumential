@@ -608,7 +608,23 @@ class NativeCKernel:
                 val = kwargs[src_name]
                 arr = val.values if isinstance(val, Rows) else val
                 if not isinstance(arr, np.ndarray):
-                    arr = np.ascontiguousarray(arr, dtype=expected_dt)
+                    raw_arr = np.asarray(arr)
+                    if (
+                        expected_dt.kind == "i"
+                        and raw_arr.dtype.kind in ("i", "u")
+                        and raw_arr.dtype.itemsize > expected_dt.itemsize
+                        and raw_arr.size > 0
+                    ):
+                        iinfo = np.iinfo(expected_dt)
+                        if (
+                            int(raw_arr.min()) < iinfo.min
+                            or int(raw_arr.max()) > iinfo.max
+                        ):
+                            raise OverflowError(
+                                f"argument {src_name!r} of {self.name} exceeds "
+                                f"{expected_dt} range [{iinfo.min}, {iinfo.max}]"
+                            )
+                    arr = np.ascontiguousarray(raw_arr, dtype=expected_dt)
                     if keepalive is None:
                         keepalive = [arr]
                     else:
@@ -621,6 +637,18 @@ class NativeCKernel:
                             f"got dtype={arr.dtype} "
                             f"c_contiguous={arr.flags.c_contiguous}"
                         )
+                    if (
+                        expected_dt.kind == "i"
+                        and arr.dtype.kind in ("i", "u")
+                        and arr.dtype.itemsize > expected_dt.itemsize
+                        and arr.size > 0
+                    ):
+                        iinfo = np.iinfo(expected_dt)
+                        if int(arr.min()) < iinfo.min or int(arr.max()) > iinfo.max:
+                            raise OverflowError(
+                                f"argument {src_name!r} of {self.name} exceeds "
+                                f"{expected_dt} range [{iinfo.min}, {iinfo.max}]"
+                            )
                     arr = np.ascontiguousarray(arr, dtype=expected_dt)
                     if keepalive is None:
                         keepalive = [arr]
@@ -648,7 +676,27 @@ class NativeCKernel:
                     or off_arr.dtype != expected_dt
                     or not off_arr.flags.c_contiguous
                 ):
-                    off_arr = np.ascontiguousarray(off_arr, dtype=expected_dt)
+                    raw_off = (
+                        off_arr
+                        if isinstance(off_arr, np.ndarray)
+                        else np.asarray(off_arr)
+                    )
+                    if (
+                        expected_dt.kind == "i"
+                        and raw_off.dtype.kind in ("i", "u")
+                        and raw_off.dtype.itemsize > expected_dt.itemsize
+                        and raw_off.size > 0
+                    ):
+                        iinfo = np.iinfo(expected_dt)
+                        if (
+                            int(raw_off.min()) < iinfo.min
+                            or int(raw_off.max()) > iinfo.max
+                        ):
+                            raise OverflowError(
+                                f"ragged offsets {cname!r} of {self.name} exceed "
+                                f"{expected_dt} range [{iinfo.min}, {iinfo.max}]"
+                            )
+                    off_arr = np.ascontiguousarray(raw_off, dtype=expected_dt)
                     if keepalive is None:
                         keepalive = [off_arr]
                     else:
@@ -1236,7 +1284,7 @@ def gather_leaf_particles_native_c(
 ) -> np.ndarray:
     """Gather (and optionally weight) tree-ordered leaf particles."""
     src_arr = np.ascontiguousarray(src)
-    gidx = np.ascontiguousarray(gather_idx, dtype=np.int32)
+    gidx = np.ascontiguousarray(gather_idx)
     w_arr = np.ascontiguousarray(weights) if weights is not None else None
     n_ch = int(src_arr.shape[0])
     n_leaves, n_q = int(gidx.shape[0]), int(gidx.shape[1])
@@ -1309,7 +1357,7 @@ def scatter_add_leaf_particles_native_c(
 ) -> np.ndarray:
     """Scatter (or add) leaf values ``(n_leaves, n_ch, n_q)`` to tree-order *out*."""
     lv_arr = np.ascontiguousarray(leaf_vals, dtype=out.dtype)
-    gidx = np.ascontiguousarray(gather_idx, dtype=np.int32)
+    gidx = np.ascontiguousarray(gather_idx)
     if not out.flags.c_contiguous:
         raise ValueError("out must be C-contiguous")
     if lv_arr.size == 0:

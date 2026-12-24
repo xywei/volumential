@@ -635,7 +635,16 @@ def test_bug_b_tensor_contract_nd_sub_buffer_chunking_parity(
     if accumulate:
         ref = ref + init_h.astype(np.float64)
 
+    sub_calls = 0
+    orig_sub = tensor_ops._sub_buffer_chunk_view
+
+    def _counting_sub(*args, **kwargs):
+        nonlocal sub_calls
+        sub_calls += 1
+        return orig_sub(*args, **kwargs)
+
     monkeypatch.setattr(tensor_ops, "_MAX_I32_ELEMS", chunk_cap_elems)
+    monkeypatch.setattr(tensor_ops, "_sub_buffer_chunk_view", _counting_sub)
     x_d = cla.to_device(queue, x_h)
     mats_d = [cla.to_device(queue, m) for m in mats_h]
     out_d = cla.to_device(queue, init_h.copy())
@@ -644,6 +653,7 @@ def test_bug_b_tensor_contract_nd_sub_buffer_chunking_parity(
         queue, x_d, mats_d, out_dev=out_d, accumulate=accumulate
     )
     evt.wait()
+    assert sub_calls > 2, f"expected sub-buffer launches, got {sub_calls}"
     got = res_d.get(queue=queue)
     rel_err = float(
         np.max(np.abs(got - ref)) / max(float(np.max(np.abs(ref))), 1e-30)
@@ -655,7 +665,7 @@ def test_bug_b_tensor_contract_nd_sub_buffer_chunking_parity(
 def test_bug_b_per_box_pack_fp16_sub_buffer_chunking_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Forced multi-chunk 64-bit sub-buffer and fallback paths match ref."""
+    """Forced multi-chunk 64-bit sub-buffer and offset fallback match ref."""
     queue = _make_queue()
     rng = np.random.default_rng(123)
     align_bytes = max(
@@ -672,19 +682,48 @@ def test_bug_b_per_box_pack_fp16_sub_buffer_chunking_parity(
     ref_bits = ref_bits_d.get(queue=queue)
     ref_sc = ref_sc_d.get(queue=queue)
 
-    # 1. Aligned zero-copy sub-buffer path (max_chunk == min_step < n_boxes).
+    # 1. Aligned zero-copy sub-buffer path (proves sub-buffer loop executes).
+    sub_calls = 0
+    orig_sub = tensor_ops._sub_buffer_chunk_view
+
+    def _counting_sub(*args, **kwargs):
+        nonlocal sub_calls
+        sub_calls += 1
+        return orig_sub(*args, **kwargs)
+
     monkeypatch.setattr(tensor_ops, "_MAX_I32_ELEMS", min_step * n_q)
+    monkeypatch.setattr(tensor_ops, "_sub_buffer_chunk_view", _counting_sub)
     got_bits_d, got_sc_d, got_evt = tensor_ops.per_box_pack_fp16(queue, x_d)
     got_evt.wait()
+    assert sub_calls > 2, f"expected sub-buffer launches, got {sub_calls}"
     assert np.array_equal(got_sc_d.get(queue=queue), ref_sc)
     assert np.array_equal(got_bits_d.get(queue=queue), ref_bits)
 
-    # 2. Unaligned copy-chunk fallback path.
+    # 2. Unaligned copy-chunk fallback with nonzero input/scales array offsets.
+    x_pad = cla.to_device(
+        queue, np.vstack([np.zeros((1, n_q), dtype=np.float32), x_h])
+    )
+    x_off = x_pad[1:]
+    sc_pad = cla.zeros(queue, (n_boxes + 1,), dtype=np.float32)
+    sc_off = sc_pad[1:]
+    assert x_off.offset > 0 and sc_off.offset > 0
     monkeypatch.setattr(tensor_ops, "_MAX_I32_ELEMS", 512)
-    got2_bits_d, got2_sc_d, got2_evt = tensor_ops.per_box_pack_fp16(queue, x_d)
+    got2_bits_d, got2_sc_d, got2_evt = tensor_ops.per_box_pack_fp16(
+        queue, x_off, scales_dev=sc_off
+    )
     got2_evt.wait()
     assert np.array_equal(got2_sc_d.get(queue=queue), ref_sc)
     assert np.array_equal(got2_bits_d.get(queue=queue), ref_bits)
+
+
+def test_bug_b_native_c_rejects_lossy_int64_index_narrowing() -> None:
+    """NativeCKernel raises OverflowError instead of silently wrapping int64."""
+    from volumential._runtime.native_c_backend import gather_leaf_particles_native_c
+
+    src = np.ones((1, 4), dtype=np.float64)
+    bad_gidx = np.array([[0, 1 << 31]], dtype=np.int64)
+    with pytest.raises(OverflowError, match="int32"):
+        gather_leaf_particles_native_c(src, bad_gidx)
 
 
 # }}}

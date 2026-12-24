@@ -120,7 +120,7 @@ def _compute_aligned_chunk_boxes(
     out_itemsize: int,
     align_bytes: int,
     *,
-    max_elems: int = _MAX_I32_ELEMS,
+    max_elems: int | None = None,
     min_multiple: int = 1,
 ) -> int | None:
     """Choose largest batch chunk size aligned for 64-bit OpenCL sub-buffers.
@@ -130,8 +130,9 @@ def _compute_aligned_chunk_boxes(
     aligned to *align_bytes* (OpenCL ``CL_DEVICE_MEM_BASE_ADDR_ALIGN / 8``).
     Returns ``None`` if no aligned positive chunk fits within *max_elems*.
     """
+    limit = _MAX_I32_ELEMS if max_elems is None else int(max_elems)
     row_max = max(int(in_row_elems), int(out_row_elems), 1)
-    max_boxes = int(max_elems) // row_max
+    max_boxes = limit // row_max
     if max_boxes < 1 or int(batch_size) < 1:
         return None
     align = max(1, int(align_bytes))
@@ -2538,6 +2539,7 @@ def tensor_contract_nd(
     order = _choose_contract_order(in_axes, out_axes) if dim in (2, 3) else "fwd"
 
     # Fused single-kernel fast path for 2D & 3D contractions within portable budget.
+    fallback_out_dev: cla.Array | None = out_dev
     if dim in (2, 3) and batch_size > 0 and all(v > 0 for v in (*in_axes, *out_axes)):
         tf_dtype = np.result_type(*(np.dtype(m.dtype) for m in mats))
         x_dtype = np.dtype(cur.dtype)
@@ -2552,6 +2554,7 @@ def tensor_contract_nd(
             queue, out_dev, final_shape, resolved_out_dtype,
             allocator=allocator, accumulate=accumulate,
         )
+        fallback_out_dev = out_arr
 
         transform_kind, _ = resolve_transform_kind(queue, transform)
         is_r2c = not _is_complex_dtype(x_dtype) and _is_complex_dtype(resolved_out_dtype)
@@ -2723,7 +2726,7 @@ def tensor_contract_nd(
         ax_in, ax_out = cur_axes[ax], out_axes[ax]
         inner_size = int(math.prod(cur_axes[ax + 1 :]))
         next_axes = [*cur_axes[:ax], ax_out, *cur_axes[ax + 1 :]]
-        target_out = out_dev if is_last else None
+        target_out = fallback_out_dev if is_last else None
         res_flat, last_evt = contract_axis(
             queue, cur, mats[ax], outer_size, ax_in, ax_out, inner_size,
             out_dev=target_out,
@@ -3340,8 +3343,8 @@ def per_box_pack_fp16(
                 )
                 ev_cp = cl.enqueue_copy(
                     queue,
-                    x_tmp.data,
-                    x_arr.data,
+                    x_tmp.base_data,
+                    x_arr.base_data,
                     src_offset=int(x_arr.offset) + b0 * n_elem * 4,
                     byte_count=cb * n_elem * 4,
                     wait_for=events or None,
@@ -3352,8 +3355,8 @@ def per_box_pack_fp16(
                 ev_m = _launch_absmax(x_tmp, sc_tmp, [ev_cp])
                 ev_sc = cl.enqueue_copy(
                     queue,
-                    sc_arr.data,
-                    sc_tmp.data,
+                    sc_arr.base_data,
+                    sc_tmp.base_data,
                     dst_offset=int(sc_arr.offset) + b0 * 4,
                     byte_count=cb * 4,
                     wait_for=[ev_m],

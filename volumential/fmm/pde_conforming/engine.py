@@ -2024,7 +2024,7 @@ class BasePDEConformingEngine:
             for lv, arr in self._tgt_act_by_lev_dev.items()
         }
         self._nc_tgt_gidx_by_lev_host = {
-            lv: np.ascontiguousarray(to_host(q, arr), dtype=np.int32)
+            lv: _compact_index_array(to_host(q, arr))
             for lv, arr in self._tgt_gidx_by_lev_dev.items()
         }
         self._nc_target_host: dict[int, dict[str, Any]] = {}
@@ -2052,9 +2052,7 @@ class BasePDEConformingEngine:
                     else None
                 ),
                 "csr_starts": (
-                    np.ascontiguousarray(
-                        to_host(q, st.plan.csr_starts_dev), dtype=np.int32
-                    )
+                    _compact_index_array(to_host(q, st.plan.csr_starts_dev))
                     if st.plan.csr_starts_dev is not None
                     else None
                 ),
