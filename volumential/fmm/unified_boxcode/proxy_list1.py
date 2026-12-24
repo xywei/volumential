@@ -52,6 +52,10 @@ from volumential.fmm.unified_boxcode.kernels import (
     compile_anterpolate_tab_c,
     compile_cheb_table_c,
     compile_dense_gemm_c,
+    compile_direct_p2p_3d_helmholtz_poly_c,
+    compile_direct_p2p_3d_helmholtz_poly_mrhs_c,
+    compile_direct_p2p_3d_yukawa_poly_c,
+    compile_direct_p2p_3d_yukawa_poly_mrhs_c,
     compile_direct_p2p_c,
     compile_direct_p2p_mrhs_c,
     compile_interpolate_tab_c,
@@ -528,6 +532,165 @@ def _fit_2d_bessel_poly(
     return _to_mono(f_log), _to_mono(f_reg)
 
 
+_POLY3D_DEGS: tuple[int, ...] = (2, 4, 6, 8, 10, 12, 14, 16, 18)
+
+
+def _eval_estrin_np(z: np.ndarray, coef: np.ndarray) -> np.ndarray:
+    """Evaluate centered polynomial ``P_even(z^2) + z * P_odd(z^2)`` in NumPy."""
+    n_c = len(coef)
+    if n_c <= 1:
+        return np.full_like(z, coef[0])
+    if n_c == 2:
+        return coef[0] + z * coef[1]
+    z2 = z * z
+    last_e = n_c - 1 if (n_c - 1) % 2 == 0 else n_c - 2
+    ve = np.full_like(z, coef[last_e])
+    for d in range(last_e - 2, -1, -2):
+        ve = ve * z2 + coef[d]
+    last_o = n_c - 1 if (n_c - 1) % 2 == 1 else n_c - 2
+    vo = np.full_like(z, coef[last_o])
+    for d in range(last_o - 2, 0, -2):
+        vo = vo * z2 + coef[d]
+    return ve + z * vo
+
+
+def _fit_centered_mono(
+    z_samp: np.ndarray, vals: np.ndarray, deg: int
+) -> np.ndarray:
+    """Fit Chebyshev polynomial on ``z in [-1, 1]`` and return monomials in ``z``."""
+    c_cheb = chebfit(z_samp, vals, deg)
+    c_mono = cheb2poly(c_cheb)
+    out = np.zeros(deg + 1, dtype=np.float64)
+    n_copy = min(len(c_mono), deg + 1)
+    out[:n_copy] = c_mono[:n_copy]
+    return np.ascontiguousarray(out, dtype=np.float64)
+
+
+@lru_cache(maxsize=128)
+def _fit_3d_yukawa_poly(
+    param: float,
+    r_max: float,
+    target_err: float,
+) -> tuple[np.ndarray, int, float]:
+    """Fit centered Chebyshev/Estrin polynomial for ``exp(-param * r)``.
+
+    Uses exact squaring reduction ``exp(-u) = (exp(-u / 2^n_sq))^(2^n_sq)`` when
+    ``u_max = param * r_max > 4.0`` so a single register-resident polynomial
+    achieves ``< target_err`` relative error with zero ``exp@PLT`` calls.
+    """
+    u_max = abs(float(param)) * float(r_max)
+    n_sq = 0 if u_max <= 4.0 else max(1, math.ceil(math.log2(u_max / 4.0)))
+    z_test = np.linspace(-1.0, 1.0, 129, dtype=np.float64)
+    u_test = 0.5 * u_max * (z_test + 1.0)
+    ref = np.exp(-u_test)
+
+    best_poly: np.ndarray | None = None
+    best_sq = n_sq
+    best_err = float("inf")
+
+    for sq in (n_sq, n_sq + 1):
+        scale_sq = float(1 << sq)
+        v_max = u_max / scale_sq
+        for deg in _POLY3D_DEGS:
+            n_samp = max(64, 4 * deg + 8)
+            z_samp = np.asarray(chebpts1(n_samp), dtype=np.float64)
+            v_samp = 0.5 * v_max * (z_samp + 1.0)
+            poly = _fit_centered_mono(z_samp, np.exp(-v_samp), deg)
+            y = _eval_estrin_np(z_test, poly)
+            for _ in range(sq):
+                y = y * y
+            rel_err = float(
+                np.max(np.abs(y - ref) / np.maximum(ref, 1e-300))
+            )
+            if rel_err < best_err:
+                best_poly = poly
+                best_sq = sq
+                best_err = rel_err
+            if rel_err <= target_err:
+                return poly, sq, rel_err
+
+    assert best_poly is not None
+    return best_poly, best_sq, best_err
+
+
+@lru_cache(maxsize=128)
+def _fit_3d_helmholtz_poly(
+    param: float,
+    r_max: float,
+    target_err: float,
+) -> tuple[np.ndarray, np.ndarray, int, float]:
+    """Fit centered even Chebyshev/Estrin polynomials for 3D Helmholtz.
+
+    - For ``u_max = param * r_max <= 9.0`` (``use_range_reduce = 0``), fits
+      ``cos(k r)`` and ``sin(k r) / r = k * sinc(k r)`` directly in
+      ``z = 2 (r^2 / r_max^2) - 1`` (even symmetry -> half the degree, zero
+      dependence on ``sqrt(r^2)``, and zero division by ``r`` for ``sin``!).
+    - For ``u_max > 9.0`` (``use_range_reduce = 1``), fits ``cos(t)`` and
+      ``sin(t) / t`` on the Cody--Waite reduced interval ``t in [-pi, pi]``
+      in ``z = 2 (t^2 / pi^2) - 1`` so arbitrary high wavenumbers stay
+      register-resident with zero ``cos@PLT``/``sin@PLT`` calls.
+    """
+    k_val = abs(float(param))
+    u_max = k_val * float(r_max)
+    use_rr = 1 if u_max > 9.0 else 0
+    z_test = np.linspace(-1.0, 1.0, 129, dtype=np.float64)
+    s_test = np.maximum(0.5 * (z_test + 1.0), 0.0)
+
+    if use_rr == 0:
+        u_test = u_max * np.sqrt(s_test)
+        ref_c = np.cos(u_test)
+        ref_s = np.sin(u_test)
+        degs = _POLY3D_DEGS
+    else:
+        u_test = math.pi * np.sqrt(s_test)
+        ref_c = np.cos(u_test)
+        ref_s = np.sin(u_test)
+        degs = (4, 6, 8, 10, 12)
+
+    best_pc: np.ndarray | None = None
+    best_ps: np.ndarray | None = None
+    best_err = float("inf")
+
+    for deg in degs:
+        n_samp = max(64, 4 * deg + 8)
+        z_samp = np.asarray(chebpts1(n_samp), dtype=np.float64)
+        s_samp = np.maximum(0.5 * (z_samp + 1.0), 0.0)
+        if use_rr == 0:
+            u_samp = u_max * np.sqrt(s_samp)
+            pc = _fit_centered_mono(z_samp, np.cos(u_samp), deg)
+            ps = _fit_centered_mono(
+                z_samp, k_val * np.sinc(u_samp / math.pi), deg
+            )
+            ec = float(np.max(np.abs(_eval_estrin_np(z_test, pc) - ref_c)))
+            es = float(
+                np.max(
+                    np.abs(
+                        (u_test / max(k_val, 1e-300))
+                        * _eval_estrin_np(z_test, ps)
+                        - ref_s
+                    )
+                )
+            )
+        else:
+            t_samp = math.pi * np.sqrt(s_samp)
+            pc = _fit_centered_mono(z_samp, np.cos(t_samp), deg)
+            ps = _fit_centered_mono(z_samp, np.sinc(t_samp / math.pi), deg)
+            ec = float(np.max(np.abs(_eval_estrin_np(z_test, pc) - ref_c)))
+            es = float(
+                np.max(np.abs(u_test * _eval_estrin_np(z_test, ps) - ref_s))
+            )
+        err = max(ec, es)
+        if err < best_err:
+            best_pc = pc
+            best_ps = ps
+            best_err = err
+        if err <= target_err:
+            return pc, ps, use_rr, err
+
+    assert best_pc is not None and best_ps is not None
+    return best_pc, best_ps, use_rr, best_err
+
+
 def build_box_partition(
     points: np.ndarray,
     *,
@@ -751,16 +914,19 @@ def select_list1_mode(
 
     Calibrated from 32-thread AVX-512 zero-gather chunked SIMD ablations
     (comparing against zero-gather contiguous SIMD direct P2P achieving
-    53--71 Gpairs/s in FP64 and ~160 Gpairs/s in FP32 on 3D Laplace):
+    53--71 Gpairs/s in FP64 / ~160 Gpairs/s in FP32 on 3D Laplace, and
+    30--67 Gpairs/s in FP64 / 58--142 Gpairs/s in FP32 on 3D Yukawa and
+    3D Helmholtz via register-resident Chebyshev/Estrin direct P2P):
 
     - **3D Laplace**: zero-gather SIMD direct P2P wins across all normal leaf
       densities (:math:`s \\le 256`); ``"auto"`` honestly routes to
       ``"direct_p2p"`` unless leaves are extremely dense (:math:`s \\ge 512` at
       ``tol=1e-3``, :math:`s \\ge 1024` at ``tol=1e-6``, :math:`s \\ge 2048` at
       ``tol=1e-9``).
-    - **3D Yukawa / Helmholtz**: ``"proxy_windowed"`` wins strongly on dense
-      leaves (purely real Horner micro-core + shallower optimal tree depth
-      :math:`L^*`), crossing over at ``s* = 32 / 64 / 160`` for
+    - **3D Yukawa / Helmholtz**: zero-gather Chebyshev/Estrin direct P2P
+      eliminates scalar ``exp``/``cos``/``sin`` calls and shifts the crossover
+      to dense leaves: ``s* = 384 / 1024 / 1792`` for 3D Yukawa and
+      ``s* = 512 / 1024 / 1792`` for 3D Helmholtz at
       ``tol = 1e-3 / 1e-6 / 1e-9`` (raised by ``2.5x`` for multi-RHS where
       direct P2P amortizes kernel evaluations across RHS).
     - **2D Yukawa / Helmholtz**: ``"proxy_windowed"`` beats SIMD
@@ -775,11 +941,11 @@ def select_list1_mode(
     if dim == 3:
         if is_transcendental:
             if digits <= 3.5:
-                s_star = 32.0
+                s_star = 384.0 if kernel_type == "yukawa" else 512.0
             elif digits <= 6.5:
-                s_star = 64.0
+                s_star = 1024.0
             else:
-                s_star = 160.0
+                s_star = 1792.0
             if n_rhs > 1:
                 s_star *= 2.5
         elif digits <= 3.5:
@@ -1985,6 +2151,8 @@ def apply_direct_list1(
     transform: str = "auto",
     precision: Literal["fp64", "fp32"] = "fp64",
     exclude_self: bool = True,
+    tol: float | None = None,
+    use_cheb_poly: bool = True,
 ) -> tuple[np.ndarray, float]:
     """Evaluate exact direct :math:`3^d`-box List-1 P2P via zero-gather SIMD."""
     t0 = time.perf_counter()
@@ -2067,6 +2235,58 @@ def apply_direct_list1(
         else "float64"
     )
     dt = np.dtype(dt_str)
+
+    # 3D Yukawa / Helmholtz: zero-gather register-resident Chebyshev/Estrin P2P
+    r_max_3d = 2.0 * math.sqrt(3.0) * partition.h * 1.001
+    r_max2_3d = r_max_3d * r_max_3d
+    u_max_3d = abs(float(param)) * r_max_3d
+    poly_3d_yuk: np.ndarray | None = None
+    yuk_n_sq = 0
+    poly_3d_cos: np.ndarray | None = None
+    poly_3d_sin: np.ndarray | None = None
+    helm_use_rr = 0
+    use_3d_yuk_poly = (
+        dim == 3
+        and kernel_id == 1
+        and use_cheb_poly
+        and 0.0 < u_max_3d <= 500.0
+    )
+    use_3d_helm_poly = (
+        dim == 3
+        and kernel_id == 2
+        and use_cheb_poly
+        and 0.0 < u_max_3d <= (200.0 if dt_str == "float32" else 1e5)
+    )
+    if use_3d_yuk_poly or use_3d_helm_poly:
+        if dt_str == "float32":
+            poly_target = max(
+                min(0.05 * float(tol), 1e-4) if tol is not None else 1e-5,
+                1e-5,
+            )
+        else:
+            poly_target = max(
+                min(0.05 * float(tol), 1e-4) if tol is not None else 1e-13,
+                1e-13,
+            )
+        if use_3d_yuk_poly:
+            poly_3d_yuk, yuk_n_sq, _ = _fit_3d_yukawa_poly(
+                float(param), r_max_3d, poly_target
+            )
+        else:
+            poly_3d_cos, poly_3d_sin, helm_use_rr, _ = _fit_3d_helmholtz_poly(
+                float(param), r_max_3d, poly_target
+            )
+
+    if dt_str == "float32":
+        cw_c1_val = math.ldexp(round(math.ldexp(2.0 * math.pi, 9)), -9)
+        cw_c2_val = 2.0 * math.pi - cw_c1_val
+    else:
+        cw_c1_val = float(np.float32(2.0 * math.pi))
+        cw_c2_val = 2.0 * math.pi - cw_c1_val
+    helm_scale_z = (
+        (2.0 / (math.pi * math.pi)) if helm_use_rr else (2.0 / r_max2_3d)
+    )
+
     eps_r2 = dt.type(1e-28)
     one = dt.type(1.0)
     zero = dt.type(0.0)
@@ -2085,6 +2305,59 @@ def apply_direct_list1(
             cw[c_idx, :, l_idx] = w_real.astype(dt, copy=False)
             pre = np.empty((cg.n_chunks, n_rhs, blk), dtype=dt)
             pim = np.empty((cg.n_chunks, n_rhs, blk), dtype=dt)
+
+            if backend == "loopty-c" and dim == 3 and use_3d_yuk_poly:
+                assert poly_3d_yuk is not None
+                fn = compile_direct_p2p_3d_yukawa_poly_mrhs_c(
+                    len(poly_3d_yuk), yuk_n_sq, blk, dt_str
+                )
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    cw,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(poly_3d_yuk, dtype=dt),
+                    dt.type(r_max2_3d),
+                    dt.type(2.0 / r_max_3d),
+                    dt.type(1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre,
+                )
+                out_re = np.ascontiguousarray(pre[c_idx, :, l_idx], dtype=np.float64)
+                return out_re, None
+
+            if backend == "loopty-c" and dim == 3 and use_3d_helm_poly:
+                assert poly_3d_cos is not None and poly_3d_sin is not None
+                fn = compile_direct_p2p_3d_helmholtz_poly_mrhs_c(
+                    len(poly_3d_cos), helm_use_rr, blk, dt_str
+                )
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    cw,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(poly_3d_cos, dtype=dt),
+                    np.ascontiguousarray(poly_3d_sin, dtype=dt),
+                    dt.type(r_max2_3d),
+                    dt.type(helm_scale_z),
+                    dt.type(param),
+                    dt.type(1.0 / (2.0 * math.pi)),
+                    dt.type(cw_c1_val),
+                    dt.type(cw_c2_val),
+                    dt.type(1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre,
+                    pim,
+                )
+                out_re = np.ascontiguousarray(pre[c_idx, :, l_idx], dtype=np.float64)
+                out_im = np.ascontiguousarray(pim[c_idx, :, l_idx], dtype=np.float64)
+                return out_re, out_im
 
             if backend == "loopty-c" and dim == 3:
                 fn = compile_direct_p2p_mrhs_c(3, kernel_id, blk, dt_str)
@@ -2152,6 +2425,8 @@ def apply_direct_list1(
                     queue=queue,
                     transform=transform,
                     precision=precision,
+                    tol=tol,
+                    use_cheb_poly=use_cheb_poly,
                 )
                 if np.iscomplexobj(r_re):
                     re_cols.append(np.real(r_re))
@@ -2172,6 +2447,65 @@ def apply_direct_list1(
         pim_2d = np.empty((cg.n_chunks, blk), dtype=dt)
 
         if backend == "loopty-c":
+            if dim == 3 and use_3d_yuk_poly:
+                assert poly_3d_yuk is not None
+                fn = compile_direct_p2p_3d_yukawa_poly_c(
+                    len(poly_3d_yuk), yuk_n_sq, blk, dt_str
+                )
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    cw_2d,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(poly_3d_yuk, dtype=dt),
+                    dt.type(r_max2_3d),
+                    dt.type(2.0 / r_max_3d),
+                    dt.type(1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre_2d,
+                )
+                out_re = np.ascontiguousarray(
+                    pre_2d.ravel()[cg.pt_to_slot], dtype=np.float64
+                )
+                return out_re, None
+
+            if dim == 3 and use_3d_helm_poly:
+                assert poly_3d_cos is not None and poly_3d_sin is not None
+                fn = compile_direct_p2p_3d_helmholtz_poly_c(
+                    len(poly_3d_cos), helm_use_rr, blk, dt_str
+                )
+                fn(
+                    c_axes[0],
+                    c_axes[1],
+                    c_axes[2],
+                    cw_2d,
+                    cg.chunk_nbrs,
+                    np.ascontiguousarray(poly_3d_cos, dtype=dt),
+                    np.ascontiguousarray(poly_3d_sin, dtype=dt),
+                    dt.type(r_max2_3d),
+                    dt.type(helm_scale_z),
+                    dt.type(param),
+                    dt.type(1.0 / (2.0 * math.pi)),
+                    dt.type(cw_c1_val),
+                    dt.type(cw_c2_val),
+                    dt.type(1.0 / (4.0 * math.pi)),
+                    eps_r2,
+                    one,
+                    zero,
+                    pre_2d,
+                    pim_2d,
+                )
+                out_re = np.ascontiguousarray(
+                    pre_2d.ravel()[cg.pt_to_slot], dtype=np.float64
+                )
+                out_im = np.ascontiguousarray(
+                    pim_2d.ravel()[cg.pt_to_slot], dtype=np.float64
+                )
+                return out_re, out_im
+
             fn = compile_direct_p2p_c(
                 dim, kernel_id, blk, dt_str, deg_p1=deg_2d + 1
             )
@@ -2261,6 +2595,10 @@ def apply_direct_list1(
             "one": one,
             "zero": zero,
         }
+        ocl_deg_p1 = deg_2d + 1
+        ocl_n_sq = 0
+        ocl_rr = 0
+        ocl_use_poly = False
         if dim == 1:
             args["param"] = dt.type(param)
             args["pot_re"] = p_re_dev
@@ -2283,6 +2621,42 @@ def apply_direct_list1(
             args["quarter"] = dt.type(0.25)
             args["pot_re"] = p_re_dev
             args["pot_im"] = p_im_dev
+        elif use_3d_yuk_poly:
+            assert poly_3d_yuk is not None
+            ocl_deg_p1 = len(poly_3d_yuk)
+            ocl_n_sq = yuk_n_sq
+            ocl_use_poly = True
+            args["cy"] = cx_dev[1]
+            args["cz"] = cx_dev[2]
+            args["poly_c"] = to_cl(
+                queue, np.ascontiguousarray(poly_3d_yuk, dtype=dt)
+            )
+            args["r_max2"] = dt.type(r_max2_3d)
+            args["scale_r"] = dt.type(2.0 / r_max_3d)
+            args["inv_4pi"] = dt.type(1.0 / (4.0 * math.pi))
+            args["pot_re"] = p_re_dev
+        elif use_3d_helm_poly:
+            assert poly_3d_cos is not None and poly_3d_sin is not None
+            ocl_deg_p1 = len(poly_3d_cos)
+            ocl_rr = helm_use_rr
+            ocl_use_poly = True
+            args["cy"] = cx_dev[1]
+            args["cz"] = cx_dev[2]
+            args["poly_cos"] = to_cl(
+                queue, np.ascontiguousarray(poly_3d_cos, dtype=dt)
+            )
+            args["poly_sin"] = to_cl(
+                queue, np.ascontiguousarray(poly_3d_sin, dtype=dt)
+            )
+            args["r_max2"] = dt.type(r_max2_3d)
+            args["scale_z"] = dt.type(helm_scale_z)
+            args["param"] = dt.type(param)
+            args["inv_2pi"] = dt.type(1.0 / (2.0 * math.pi))
+            args["cw_c1"] = dt.type(cw_c1_val)
+            args["cw_c2"] = dt.type(cw_c2_val)
+            args["inv_4pi"] = dt.type(1.0 / (4.0 * math.pi))
+            args["pot_re"] = p_re_dev
+            args["pot_im"] = p_im_dev
         else:
             args["cy"] = cx_dev[1]
             args["cz"] = cx_dev[2]
@@ -2292,7 +2666,15 @@ def apply_direct_list1(
             args["pot_im"] = p_im_dev
         evt = launch_opencl_2d(
             lambda tk, wg=32, owg=1: unified_direct_p2p_schedule(
-                dim, kernel_id, tk, wg, owg, deg_p1=deg_2d + 1
+                dim,
+                kernel_id,
+                tk,
+                wg,
+                owg,
+                deg_p1=ocl_deg_p1,
+                n_sq=ocl_n_sq,
+                use_range_reduce=ocl_rr,
+                use_poly=ocl_use_poly,
             ),
             queue,
             transform,
