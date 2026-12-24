@@ -559,14 +559,14 @@ def test_orbit_kernels_loopty_obligations_and_gpu_perf_budget() -> None:
         ),
         (
             pde_kernels.pde_orbit_list1_outer_gpu.specialize(
-                tile_b=8, tile_h=2, wg_h=32
+                tile_b=4, tile_h=2, wg_h=64
             ),
             (
                 pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-                    8, 2, 32, val_dtype=np.float64
+                    4, 2, 64, val_dtype=np.float64
                 ),
                 pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-                    4, 2, 32, val_dtype=np.complex128
+                    2, 2, 64, val_dtype=np.complex128
                 ),
             ),
         ),
@@ -603,10 +603,10 @@ def test_orbit_kernels_loopty_obligations_and_gpu_perf_budget() -> None:
             "gpu", 8, 64, val_dtype=np.float64
         ),
         pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-            8, 2, 32, val_dtype=np.float64
+            4, 2, 64, val_dtype=np.float64
         ),
         pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-            4, 2, 32, val_dtype=np.complex128
+            2, 2, 64, val_dtype=np.complex128
         ),
         pde_kernels.pde_orbit_list1_svd_project_schedule(
             "gpu", 8, 64, val_dtype=np.float64
@@ -619,7 +619,7 @@ def test_orbit_kernels_loopty_obligations_and_gpu_perf_budget() -> None:
             sched_gpu,
             device="generic_gpu",
             max_local_bytes=0,
-            max_private_bytes=128,
+            max_private_bytes=64,
             min_occupancy_pct=25.0,
             max_strided_reads=0,
             max_strided_writes=0,

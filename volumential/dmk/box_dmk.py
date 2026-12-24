@@ -366,13 +366,13 @@ def _build_adaptive_list1_csr(
 
     pairs_sorted = sorted(list1_pairs, key=lambda pair: (pair[0], pair[1]))
     n_pairs = len(pairs_sorted)
-    csr_starts = np.zeros(n_leaves + 1, dtype=np.int32)
+    csr_starts_i64 = np.zeros(n_leaves + 1, dtype=np.int64)
     pair_sbox = np.empty(n_pairs, dtype=np.int32)
     pair_lev = np.empty(n_pairs, dtype=np.int32)
     pair_mat_ids = np.empty((dim, n_pairs), dtype=np.int32)
 
     for p_idx, (lt, ls) in enumerate(pairs_sorted):
-        csr_starts[lt + 1] += 1
+        csr_starts_i64[lt + 1] += 1
         pair_sbox[p_idx] = ls
         lev_t, lev_s = int(leaf_levs[lt]), int(leaf_levs[ls])
         dlev = lev_t - lev_s
@@ -392,9 +392,14 @@ def _build_adaptive_list1_csr(
                 raise ValueError(f"unexpected {label} shift {dv!r} on axis {ax}")
             pair_mat_ids[ax, p_idx] = base_id + idx
 
-    np.cumsum(csr_starts, out=csr_starts)
+    np.cumsum(csr_starts_i64, out=csr_starts_i64)
+    csr_starts = (
+        csr_starts_i64
+        if int(csr_starts_i64[-1]) >= 2**31
+        else csr_starts_i64.astype(np.int32)
+    )
     return (
-        np.ascontiguousarray(csr_starts, dtype=np.int32),
+        np.ascontiguousarray(csr_starts),
         np.ascontiguousarray(pair_sbox, dtype=np.int32),
         np.ascontiguousarray(pair_lev, dtype=np.int32),
         np.ascontiguousarray(pair_mat_ids, dtype=np.int32),

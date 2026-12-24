@@ -1206,20 +1206,20 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     _assert_all_obligations_decided(
         oracle,
         pde_kernels.pde_compressed_list1_gpu_outer.specialize(
-            tile_b=8, tile_h=2, wg_h=32, T_val=np.float64
+            tile_b=4, tile_h=2, wg_h=64, T_val=np.float64
         ),
         [
             pde_kernels.pde_compressed_list1_gpu_outer_schedule(
-                8, 2, 32, val_dtype=np.float64
+                4, 2, 64, val_dtype=np.float64
             ),
             pde_kernels.pde_compressed_list1_gpu_outer_schedule(
-                4, 4, 32, val_dtype=np.float64
+                4, 2, 32, val_dtype=np.float64
             ),
             pde_kernels.pde_compressed_list1_gpu_outer_schedule(
-                4, 2, 32, val_dtype=np.complex128
+                2, 2, 64, val_dtype=np.complex128
             ),
             pde_kernels.pde_compressed_list1_gpu_outer_schedule(
-                8, 4, 32, val_dtype=np.float32
+                4, 4, 32, val_dtype=np.float32
             ),
         ],
         checked,
@@ -1254,14 +1254,14 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     _assert_all_obligations_decided(
         oracle,
         pde_kernels.pde_stream_case_list1_outer_gpu.specialize(
-            tile_b=8, tile_h=2, wg_h=32, T_val=np.float64
+            tile_b=4, tile_h=2, wg_h=64, T_val=np.float64
         ),
         [
             pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
-                8, 2, 32, val_dtype=np.float64
+                4, 2, 64, val_dtype=np.float64
             ),
             pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
-                4, 2, 32, val_dtype=np.complex128
+                2, 2, 64, val_dtype=np.complex128
             ),
         ],
         checked,
@@ -1506,14 +1506,14 @@ def test_all_volumential_loopty_kernels_discharged() -> None:
     _assert_all_obligations_decided(
         oracle,
         pde_kernels.pde_orbit_list1_outer_gpu.specialize(
-            tile_b=8, tile_h=2, wg_h=32, T_val=np.float64
+            tile_b=4, tile_h=2, wg_h=64, T_val=np.float64
         ),
         [
             pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-                8, 2, 32, val_dtype=np.float64
+                4, 2, 64, val_dtype=np.float64
             ),
             pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-                4, 2, 32, val_dtype=np.complex128
+                2, 2, 64, val_dtype=np.complex128
             ),
         ],
         checked,
@@ -2142,9 +2142,9 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             {"n_src": 208, "n_tgt": 196, "n_groups": 128, "n_pairs": 27},
         ),
         (
-            24,
+            16,
             128,
-            256,
+            128,
             25.0,
             np.float64,
             {"n_src": 448, "n_tgt": 400, "n_groups": 128, "n_pairs": 27},
@@ -2158,9 +2158,9 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             {"n_src": 160, "n_tgt": 140, "n_groups": 128, "n_pairs": 27},
         ),
         (
-            12,
+            8,
             128,
-            256,
+            128,
             25.0,
             np.complex128,
             {"n_src": 208, "n_tgt": 196, "n_groups": 128, "n_pairs": 27},
@@ -2197,8 +2197,8 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
         allow_warnings=False,
     )
 
-    # 5b. PDE-conforming streamed List-1 GPU register-tiled (8/24-box f64 &
-    #     4/12-box c128), 2D __local K-tiled case-GEMM & dense orbit GEMM,
+    # 5b. PDE-conforming streamed List-1 GPU register-tiled (8/16-box f64 &
+    #     4/8-box c128), 2D __local K-tiled case-GEMM & dense orbit GEMM,
     #     flat fallback, and canonical weight check.
     for tile_b, wg_sz, max_priv, min_occ, dtype, hints in (
         (
@@ -2220,9 +2220,9 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             },
         ),
         (
-            24,
+            16,
             128,
-            256,
+            128,
             25.0,
             np.float64,
             {
@@ -2256,9 +2256,9 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             },
         ),
         (
-            12,
+            8,
             128,
-            256,
+            128,
             25.0,
             np.complex128,
             {
@@ -2682,32 +2682,32 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
     # 11. Wave-8h 2D outer-product register-blocked 3D PDE List 1 GPU schedules
     for sched_op in (
         pde_kernels.pde_compressed_list1_gpu_outer_schedule(
-            8, 2, 32, val_dtype=np.float64
+            4, 2, 64, val_dtype=np.float64
         ),
         pde_kernels.pde_compressed_list1_gpu_outer_schedule(
-            4, 4, 32, val_dtype=np.float64
+            4, 2, 32, val_dtype=np.float64
         ),
         pde_kernels.pde_compressed_list1_gpu_outer_schedule(
-            4, 2, 32, val_dtype=np.complex128
+            2, 2, 64, val_dtype=np.complex128
         ),
         pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
-            8, 2, 32, val_dtype=np.float64
+            4, 2, 64, val_dtype=np.float64
         ),
         pde_kernels.pde_stream_case_list1_outer_gpu_schedule(
-            4, 2, 32, val_dtype=np.complex128
+            2, 2, 64, val_dtype=np.complex128
         ),
         pde_kernels.pde_list1_svd_project_outer_gpu_schedule(
-            8, 2, 32, val_dtype=np.float64
+            4, 2, 32, val_dtype=np.float64
         ),
         pde_kernels.pde_list1_svd_reconstruct_outer_gpu_schedule(
-            8, 2, 32, val_dtype=np.float64
+            4, 2, 32, val_dtype=np.float64
         ),
     ):
         rep_op = assert_perf_budget(
             sched_op,
             device="generic_gpu",
             max_local_bytes=0,
-            max_private_bytes=128,
+            max_private_bytes=64,
             min_occupancy_pct=25.0,
             max_strided_reads=0,
             max_strided_writes=0,
@@ -2724,10 +2724,10 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             "gpu", 8, 64, val_dtype=np.float64
         ),
         pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-            8, 2, 32, val_dtype=np.float64
+            4, 2, 64, val_dtype=np.float64
         ),
         pde_kernels.pde_orbit_list1_outer_gpu_schedule(
-            4, 2, 32, val_dtype=np.complex128
+            2, 2, 64, val_dtype=np.complex128
         ),
         pde_kernels.pde_orbit_list1_svd_project_schedule(
             "gpu", 8, 64, val_dtype=np.float64
@@ -2740,7 +2740,7 @@ def test_flagship_gpu_schedules_perf_budgets() -> None:
             sched_orb,
             device="generic_gpu",
             max_local_bytes=0,
-            max_private_bytes=128,
+            max_private_bytes=64,
             min_occupancy_pct=25.0,
             max_strided_reads=0,
             max_strided_writes=0,

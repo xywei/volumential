@@ -396,8 +396,8 @@ def test_streamed_3d_q12_q14_routes_to_zero_barrier_tiled(
                 n_src=n_src,
                 gemm_threshold_bytes=_STREAM_GEMM_L2_THRESHOLD_BYTES,
             )
-            # Zero-barrier tiled picks 16 (f32, 50% occ) or 24 (f64) vs GEMM's 32.
-            assert tb == (16 if dt == np.dtype(np.float32) else 24)
+            # Zero-barrier tiled picks 16 (<=128 B acc, no spill) vs GEMM 32.
+            assert tb == 16
 
             # Opt-in force_gemm or tiny threshold still activates GEMM.
             assert _should_use_streamed_gemm(

@@ -377,6 +377,7 @@ def test_list1_box_disp_mass_polymorphic_native_matches_opencl(
     )
     out_native = np.zeros(n_active, dtype=work_dtype)
     spec(
+        n_q=n_q,
         mode_coefs=mode_coefs,
         box_gather_idx=box_gather,
         mode_nmlz0=mode_nmlz0,
@@ -395,6 +396,7 @@ def test_list1_box_disp_mass_polymorphic_native_matches_opencl(
     out_dev = cla.empty(queue, (n_active,), dtype=work_dtype)
     compiled(
         queue=queue,
+        n_q=n_q,
         mode_coefs=mc_view,
         box_gather_idx=cla.to_device(queue, box_gather),
         mode_nmlz0=cla.to_device(queue, mode_nmlz0),
@@ -452,6 +454,7 @@ def test_list1_canon_csr_gpu_count_free_ragged_matches_native(
     )
     res_native = init_res.copy()
     spec(
+        n_q=n_q,
         canon_mats=canon_mats,
         mode_coefs=mode_coefs,
         result=res_native,
@@ -480,6 +483,7 @@ def test_list1_canon_csr_gpu_count_free_ragged_matches_native(
     starts_d = cla.to_device(queue, starts)
     compiled(
         queue=queue,
+        n_q=n_q,
         canon_mats=cla.to_device(queue, canon_mats),
         mode_coefs=mc_view,
         result=res_view,
@@ -517,6 +521,7 @@ def test_list1_canon_csr_zero_pairs(transform_kind: str, accumulate: bool) -> No
 
     compiled(
         queue=queue,
+        n_q=n_q,
         canon_mats=cla.to_device(queue, np.ones((n_mats, n_q, n_q))),
         mode_coefs=cla.to_device(queue, np.ones(n_pts)),
         result=res_d,

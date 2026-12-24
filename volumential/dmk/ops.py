@@ -774,6 +774,7 @@ def box_dmk_laplacian_3d_step_kernel(
 
 @kernel
 def box_dmk_scaled_add_kernel(
+    n_q: Nat,
     x_in: Arr[Fin[n_boxes], Fin[n_q], T_val],
     gamma0: Arr[Fin[n_boxes], T_val],
     u_out: Arr[Fin[n_boxes], Fin[n_q], T_val],
@@ -786,6 +787,7 @@ def box_dmk_scaled_add_kernel(
 
 @kernel
 def dmk_verify_uniform_leaf_axis_kernel(
+    n_q: Nat,
     src_ax_2d: Arr[Fin[n_boxes], Fin[n_q], T_src],
     leaf_block: Arr[Fin[n_boxes], Fin[n_boxes]],
     perm0: Arr[Fin[n_q], Fin[n_q]],
@@ -814,6 +816,7 @@ def dmk_verify_uniform_leaf_axis_kernel(
 
 @kernel
 def dmk_fill_uniform_leaf_gather_kernel(
+    n_q: Nat,
     leaf_starts: Arr[Fin[n_boxes], T_idx],
     perm0: Arr[Fin[n_q], T_idx],
     gather_idx: Arr[Fin[n_boxes], Fin[n_q], T_idx],
@@ -827,6 +830,7 @@ def dmk_fill_uniform_leaf_gather_kernel(
 
 @kernel
 def dmk_fill_contiguous_leaf_weights_kernel(
+    n_q: Nat,
     dfs_leaf_scales: Arr[Fin[n_boxes], T_val],
     w_raw_order: Arr[Fin[n_q], T_val],
     out_weights_2d: Arr[Fin[n_boxes], Fin[n_q], T_val],
@@ -2426,6 +2430,7 @@ def box_dmk_sog_self(
                 tr_evt = _launch_2d(
                     permute_leaf_local_schedule, queue, "gpu", wg_size, q * q, n_m_val,
                     wait_for=events, checking_once=("local_perm",),
+                    n_q=q * q,
                     src=a0_arr.reshape(n_m_val, q * q),
                     local_perm=_get_sog_transpose_perm_dev(queue, q),
                     out=a0_t_flat,
@@ -2652,7 +2657,7 @@ def box_dmk_apply_laplacian_tail(
     if len(gammas) == 1:
         evt = _launch_2d(
             box_dmk_scaled_add_schedule, queue, transform_kind, wg_size, n_q_val, n_leaves_val,
-            wait_for=events, x_in=f_arr.reshape(n_leaves_val, n_q_val),
+            wait_for=events, n_q=n_q_val, x_in=f_arr.reshape(n_leaves_val, n_q_val),
             gamma0=gammas[0], u_out=u_leaf_dev.reshape(n_leaves_val, n_q_val),
         )
         attach_event(u_leaf_dev, evt)
@@ -2710,6 +2715,7 @@ def dmk_verify_uniform_leaf_axis(
         dmk_verify_uniform_leaf_axis_schedule,
         queue, transform_kind, (wg_size,), (1,),
         wait_for=events, checking_once=("leaf_block", "perm0"),
+        n_q=int(perm0_dev.size),
         src_ax_2d=src_ax_2d_dev, leaf_block=leaf_block_dev, perm0=perm0_dev,
         leaf_center_ax=leaf_center_ax_dev, leaf_inv_half_ext=leaf_inv_half_ext_dev,
         ref_nodes_ax=ref_nodes_ax_dev, bad_counts=bad_counts_dev, tol2=np.float64(tol * tol),
@@ -2736,6 +2742,7 @@ def dmk_fill_uniform_leaf_gather(
     evt = _launch_2d(
         dmk_fill_uniform_leaf_gather_schedule, queue, transform_kind, wg_size,
         n_q_val, n_leaves_val, wait_for=events,
+        n_q=n_q_val,
         leaf_starts=leaf_starts_dev, perm0=perm0_dev, gather_idx=out_dev,
     )
     attach_event(out_dev, evt)
@@ -2761,6 +2768,7 @@ def dmk_fill_contiguous_leaf_weights(
     evt = _launch_2d(
         dmk_fill_contiguous_leaf_weights_schedule, queue, transform_kind, wg_size,
         n_q_val, n_leaves_val, wait_for=events,
+        n_q=n_q_val,
         dfs_leaf_scales=dfs_leaf_scales_dev, w_raw_order=w_raw_order_dev,
         out_weights_2d=out_flat.reshape(n_leaves_val, n_q_val),
     )

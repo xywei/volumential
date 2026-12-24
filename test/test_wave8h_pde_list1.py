@@ -118,19 +118,24 @@ def _reference_list1(
 @pytest.mark.parametrize(
     ("name", "sched_fn", "args"),
     [
-        ("resident_outer_f64", pde_compressed_list1_gpu_outer_schedule, (8, 2, 32)),
-        ("resident_outer_f32", pde_compressed_list1_gpu_outer_schedule, (8, 4, 32)),
-        ("resident_outer_c128", pde_compressed_list1_gpu_outer_schedule, (4, 2, 32)),
-        ("resident_outer_c64", pde_compressed_list1_gpu_outer_schedule, (4, 4, 32)),
+        ("resident_outer_f64", pde_compressed_list1_gpu_outer_schedule, (4, 2, 64)),
+        (
+            "resident_outer_f64_wg32",
+            pde_compressed_list1_gpu_outer_schedule,
+            (4, 2, 32),
+        ),
+        ("resident_outer_f32", pde_compressed_list1_gpu_outer_schedule, (4, 4, 32)),
+        ("resident_outer_c128", pde_compressed_list1_gpu_outer_schedule, (2, 2, 64)),
+        ("resident_outer_c64", pde_compressed_list1_gpu_outer_schedule, (4, 2, 32)),
         ("resident_tail", pde_compressed_list1_gpu_tiled_tail_schedule, (8, 64)),
-        ("stream_outer_f64", pde_stream_case_list1_outer_gpu_schedule, (8, 2, 32)),
-        ("stream_outer_c128", pde_stream_case_list1_outer_gpu_schedule, (4, 2, 32)),
-        ("svd_proj_outer", pde_list1_svd_project_outer_gpu_schedule, (8, 2, 32)),
+        ("stream_outer_f64", pde_stream_case_list1_outer_gpu_schedule, (4, 2, 64)),
+        ("stream_outer_c128", pde_stream_case_list1_outer_gpu_schedule, (2, 2, 64)),
+        ("svd_proj_outer", pde_list1_svd_project_outer_gpu_schedule, (4, 2, 32)),
         ("svd_proj_tail", pde_list1_svd_project_tail_gpu_schedule, (8, 64)),
         (
             "svd_recon_outer",
             pde_list1_svd_reconstruct_outer_gpu_schedule,
-            (8, 2, 32),
+            (4, 2, 32),
         ),
         ("svd_recon_tail", pde_list1_svd_reconstruct_tail_gpu_schedule, (8, 64)),
     ],
@@ -142,12 +147,12 @@ def _reference_list1(
 def test_wave8h_obligations_codegen_and_fp32_purity(
     name: str, sched_fn, args: tuple[int, ...], val_dtype: type
 ) -> None:
-    """Verify 0 REFUTED facts, <=128 B private regs, and zero double in FP32/C64."""
+    """Verify 0 REFUTED facts, <=64 B private regs, and zero double in FP32/C64."""
     dt = np.dtype(val_dtype)
     if "outer" in name:
         tb, th, _wg = args
-        if tb * th * dt.itemsize > 128:
-            pytest.skip("config exceeds 128 B private budget for this dtype")
+        if tb * th * dt.itemsize > 64:
+            pytest.skip("config exceeds 64 B private budget for this dtype")
     sched = sched_fn(*args, val_dtype=dt)
     assert sched.buildable == (True, ""), f"{name} ({dt}): {sched.buildable}"
 
@@ -169,21 +174,24 @@ def test_wave8h_obligations_codegen_and_fp32_purity(
 
     if "outer" in name:
         tb, th, _wg = args
-        assert tb * th * dt.itemsize <= 128
+        assert tb * th * dt.itemsize <= 64
         m_acc = re.search(r"\bacc\[(\d+)\]", code)
         assert m_acc is not None
-        assert int(m_acc.group(1)) * dt.itemsize <= 128
-        mat_tokens = ("T_case[", "T_cases_T[", "U_case[", "V_case[")
+        assert int(m_acc.group(1)) * dt.itemsize <= 64
         for line in code.splitlines():
-            if any(tok in line for tok in mat_tokens):
+            if "T_case[" in line:
                 assert "as_long" not in line, (
-                    f"64-bit index in inner loop of {name}: {line}"
+                    f"64-bit index in T_case inner loop of {name}: {line}"
                 )
-        # Verify Loopty static cost model reports <=128 B private & 0 high warnings.
+            if "src_l2[" in line or "u_H[" in line:
+                assert "as_long" in line, (
+                    f"Missing 64-bit index on large box buffer in {name}: {line}"
+                )
+        # Verify Loopty static cost model reports <=64 B private & 0 high warnings.
         rep_gen = analyze_schedule(sched, device="generic_gpu")
-        assert rep_gen.private_mem_bytes <= 128, (
+        assert rep_gen.private_mem_bytes <= 64, (
             f"{name} ({dt}): generic_gpu private_mem_bytes="
-            f"{rep_gen.private_mem_bytes} > 128"
+            f"{rep_gen.private_mem_bytes} > 64"
         )
         assert not rep_gen.high_warnings, (
             f"{name} ({dt}): generic_gpu high warnings={rep_gen.high_warnings}"
@@ -191,8 +199,8 @@ def test_wave8h_obligations_codegen_and_fp32_purity(
         queue = _make_queue()
         if int(queue.device.type) & int(cl.device_type.GPU):
             report = analyze_schedule(sched, device=queue.device)
-            assert report.private_mem_bytes <= 128, (
-                f"{name} ({dt}): private_mem_bytes={report.private_mem_bytes} > 128"
+            assert report.private_mem_bytes <= 64, (
+                f"{name} ({dt}): private_mem_bytes={report.private_mem_bytes} > 64"
             )
             assert not report.high_warnings, (
                 f"{name} ({dt}): high-severity warnings={report.high_warnings}"
@@ -200,13 +208,13 @@ def test_wave8h_obligations_codegen_and_fp32_purity(
 
 
 def test_choose_gpu_outer_product_params_policy() -> None:
-    """Verify <=128 B budget, divisibility, and zero-regression mode routing."""
+    """Verify <=64 B dtype-aware budget, divisibility, and mode routing."""
     fake_igpu = SimpleNamespace(
         device=SimpleNamespace(
             max_work_group_size=256, max_work_item_sizes=(256, 256, 256)
         )
     )
-    fake_hopper = SimpleNamespace(
+    fake_discrete = SimpleNamespace(
         device=SimpleNamespace(
             max_work_group_size=1024, max_work_item_sizes=(1024, 1024, 64)
         )
@@ -229,20 +237,26 @@ def test_choose_gpu_outer_product_params_policy() -> None:
 
     assert _choose_gpu_outer_product_params(
         fake_igpu, 8, 400, np.dtype(np.float64), mode="resident"
-    ) == (4, 4, 32)
+    ) == (4, 2, 32)
     assert _choose_gpu_outer_product_params(
         fake_igpu, 8, 196, np.dtype(np.float64), mode="resident"
-    ) == (8, 2, 32)
-    assert _choose_gpu_outer_product_params(
-        fake_hopper, 24, 625, np.dtype(np.float64), mode="resident"
-    ) == (8, 2, 32)
-    assert _choose_gpu_outer_product_params(
-        fake_hopper, 12, 400, np.dtype(np.complex128), mode="resident"
     ) == (4, 2, 32)
+    assert _choose_gpu_outer_product_params(
+        fake_discrete, 24, 400, np.dtype(np.float64), mode="resident"
+    ) == (4, 2, 64)
+    assert _choose_gpu_outer_product_params(
+        fake_discrete, 24, 625, np.dtype(np.float64), mode="resident"
+    ) == (4, 2, 32)
+    assert _choose_gpu_outer_product_params(
+        fake_discrete, 12, 400, np.dtype(np.complex128), mode="resident"
+    ) == (2, 2, 64)
 
     assert _choose_gpu_outer_product_params(
         fake_igpu, 8, 400, np.dtype(np.float64), mode="stream"
-    ) == (8, 2, 32)
+    ) == (4, 2, 32)
+    assert _choose_gpu_outer_product_params(
+        fake_discrete, 24, 400, np.dtype(np.float64), mode="stream"
+    ) == (4, 2, 64)
     assert (
         _choose_gpu_outer_product_params(
             fake_igpu, 8, 196, np.dtype(np.float64), mode="stream"
@@ -250,8 +264,8 @@ def test_choose_gpu_outer_product_params_policy() -> None:
         is None
     )
     assert _choose_gpu_outer_product_params(
-        fake_hopper, 12, 400, np.dtype(np.complex128), mode="stream"
-    ) == (4, 2, 32)
+        fake_discrete, 12, 400, np.dtype(np.complex128), mode="stream"
+    ) == (2, 2, 64)
 
     assert (
         _choose_gpu_outer_product_params(
@@ -261,7 +275,7 @@ def test_choose_gpu_outer_product_params_policy() -> None:
     )
     assert _choose_gpu_outer_product_params(
         fake_igpu, 8, 128, np.dtype(np.float64), mode="svd_proj"
-    ) == (8, 2, 32)
+    ) == (4, 2, 32)
     assert (
         _choose_gpu_outer_product_params(
             fake_igpu, 8, 96, np.dtype(np.float64), mode="svd_proj"
@@ -276,10 +290,10 @@ def test_choose_gpu_outer_product_params_policy() -> None:
     )
     assert _choose_gpu_outer_product_params(
         fake_igpu, 8, 625, np.dtype(np.float64), mode="svd_recon"
-    ) == (8, 2, 32)
-    assert _choose_gpu_outer_product_params(
-        fake_hopper, 12, 400, np.dtype(np.complex128), mode="svd_recon"
     ) == (4, 2, 32)
+    assert _choose_gpu_outer_product_params(
+        fake_discrete, 12, 400, np.dtype(np.complex128), mode="svd_recon"
+    ) == (2, 2, 64)
 
 
 @pytest.mark.parametrize(
@@ -595,6 +609,8 @@ def test_wave8h_end_to_end_3d_sumpy_pde_parity(tmp_path, monkeypatch) -> None:
     u_outer = cla.zeros(queue, (n_b, n_t), dtype=dtype)
     pde_stream_case_list1_tiled_schedule(8, 64, val_dtype=dtype).launch(
         queue,
+        n_src=n_s,
+        n_tgt=n_t,
         n_h=n_t,
         t_h_offset=0,
         u_h_offset=0,
@@ -607,6 +623,8 @@ def test_wave8h_end_to_end_3d_sumpy_pde_parity(tmp_path, monkeypatch) -> None:
     ).wait()
     pde_stream_case_list1_outer_gpu_schedule(8, 2, 32, val_dtype=dtype).launch(
         queue,
+        n_src=n_s,
+        n_tgt=n_t,
         n_gh=n_t // 64,
         src_l2=src_d,
         T_case=t_case_d,
@@ -617,6 +635,8 @@ def test_wave8h_end_to_end_3d_sumpy_pde_parity(tmp_path, monkeypatch) -> None:
     ).wait()
     pde_stream_case_list1_tiled_schedule(8, 64, val_dtype=dtype).launch(
         queue,
+        n_src=n_s,
+        n_tgt=n_t,
         n_h=n_t % 64,
         t_h_offset=(n_t // 64) * 64,
         u_h_offset=(n_t // 64) * 64,
@@ -677,6 +697,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     u_res = cla.zeros(queue, (n_b, n_t), dtype=dt)
     pde_compressed_list1_gpu_outer_schedule(tb, th, wg_h, val_dtype=dt).launch(
         queue,
+        n_src=n_s,
+        n_tgt=n_t,
         n_gh=n_t // bn,
         src_l2=src_d,
         T_cases_T=t_cases_d,
@@ -688,6 +710,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     ).wait()
     pde_compressed_list1_gpu_tiled_tail_schedule(tb, 64, val_dtype=dt).launch(
         queue,
+        n_src=n_s,
+        n_tgt=n_t,
         n_h=n_t % bn,
         h_offset=(n_t // bn) * bn,
         src_l2=src_d,
@@ -718,6 +742,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     u_str = cla.zeros(queue, (n_b, n_t), dtype=dt)
     pde_stream_case_list1_outer_gpu_schedule(tb, th, wg_h, val_dtype=dt).launch(
         queue,
+        n_src=n_s,
+        n_tgt=n_t,
         n_gh=n_t // bn,
         src_l2=src_d,
         T_case=t_cases_d[0],
@@ -728,6 +754,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     ).wait()
     pde_stream_case_list1_tiled_schedule(tb, 64, val_dtype=dt).launch(
         queue,
+        n_src=n_s,
+        n_tgt=n_t,
         n_h=n_t % bn,
         t_h_offset=(n_t // bn) * bn,
         u_h_offset=(n_t // bn) * bn,
@@ -757,6 +785,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     u_svd = cla.zeros(queue, (n_b, n_t), dtype=dt)
     pde_list1_svd_project_outer_gpu_schedule(tb, th, wg_h, val_dtype=dt).launch(
         queue,
+        n_src=n_s,
+        n_rank=n_r,
         n_gk=n_r // bn,
         src_l2=src_d,
         U_case=u_case_d,
@@ -766,6 +796,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     ).wait()
     pde_list1_svd_project_tail_gpu_schedule(tb, 64, val_dtype=dt).launch(
         queue,
+        n_src=n_s,
+        n_rank=n_r,
         n_k=n_r % bn,
         k_offset=(n_r // bn) * bn,
         src_l2=src_d,
@@ -776,6 +808,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     ).wait()
     pde_list1_svd_reconstruct_outer_gpu_schedule(tb, th, wg_h, val_dtype=dt).launch(
         queue,
+        n_rank=n_r,
+        n_tgt=n_t,
         n_gh=n_t // bn,
         tmp=tmp_d,
         V_case=v_case_d,
@@ -784,6 +818,8 @@ def test_wave8h_direct_single_precision_outer_kernels_parity(
     ).wait()
     pde_list1_svd_reconstruct_tail_gpu_schedule(tb, 64, val_dtype=dt).launch(
         queue,
+        n_rank=n_r,
+        n_tgt=n_t,
         n_h=n_t % bn,
         h_offset=(n_t // bn) * bn,
         tmp=tmp_d,

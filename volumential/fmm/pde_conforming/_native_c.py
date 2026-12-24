@@ -38,6 +38,7 @@ from volumential._runtime.native_c_backend import (
     zero_array_native_c,
 )
 from volumential.fmm.pde_conforming.kernels import (
+    _compact_index_array,
     pde_box_disp_mass,
     pde_compressed_list1_add_disp,
     pde_compressed_list1_csr,
@@ -690,6 +691,8 @@ def run_extract_modes_native_c(
     if box_scale is not None:
         knl = _extract_modes_knl(dt.str, True)
         knl(
+            n_q=int(x_arr.shape[1]),
+            n_modes=int(out.shape[1]),
             x=x_arr,
             mode_idx=midx,
             box_scale=np.ascontiguousarray(box_scale, dtype=dt),
@@ -697,7 +700,13 @@ def run_extract_modes_native_c(
         )
     else:
         knl = _extract_modes_knl(dt.str, False)
-        knl(x=x_arr, mode_idx=midx, out=out)
+        knl(
+            n_q=int(x_arr.shape[1]),
+            n_modes=int(out.shape[1]),
+            x=x_arr,
+            mode_idx=midx,
+            out=out,
+        )
     return out
 
 
@@ -750,6 +759,8 @@ def run_parity_matvec_native_c(
             val_dt.str, out_dt.str, mode="box_scale", accumulate=False
         )
         knl(
+            n_in=int(x_arr.shape[1]),
+            n_out=int(out.shape[1]),
             x=x_arr,
             mat_vals=mv_rows,
             col_idx=ci_rows,
@@ -763,6 +774,8 @@ def run_parity_matvec_native_c(
             val_dt.str, out_dt.str, mode="out_scale", accumulate=bool(accumulate)
         )
         knl(
+            n_in=int(x_arr.shape[1]),
+            n_out=int(out.shape[1]),
             x=x_arr,
             mat_vals=mv_rows,
             col_idx=ci_rows,
@@ -776,6 +789,8 @@ def run_parity_matvec_native_c(
             val_dt.str, out_dt.str, mode="plain", accumulate=bool(accumulate)
         )
         knl(
+            n_in=int(x_arr.shape[1]),
+            n_out=int(out.shape[1]),
             x=x_arr,
             mat_vals=mv_rows,
             col_idx=ci_rows,
@@ -806,10 +821,13 @@ def run_octant_butterfly_scatter_native_c(
         np.dtype(y_3d.dtype).str, np.dtype(pot.dtype).str, bool(accumulate)
     )
     knl(
+        n_q=int(node_oct_idx.size),
+        n_par=n_par,
+        n_oct=n_oct,
         y_oct=y_3d,
         node_oct_idx=np.ascontiguousarray(node_oct_idx, dtype=np.int32),
         node_par_signs=np.ascontiguousarray(node_par_signs, dtype=y_3d.dtype),
-        tgt_gidx=np.ascontiguousarray(tgt_gidx, dtype=np.int32),
+        tgt_gidx=_compact_index_array(tgt_gidx),
         pot=pot,
     )
     return pot
@@ -826,6 +844,7 @@ def run_box_disp_mass_native_c(
         return out
     knl = _box_disp_mass_knl(np.dtype(out.dtype).str)
     knl(
+        n_src=int(src_act.shape[1]),
         src_act=np.ascontiguousarray(src_act, dtype=out.dtype),
         disp_w_src=np.ascontiguousarray(disp_w_src, dtype=out.dtype),
         box_scale=np.ascontiguousarray(box_scale, dtype=out.dtype),
@@ -850,7 +869,7 @@ def _maybe_add_disp_mass_native_c(
     knl(
         pair_sbox=Rows(
             np.ascontiguousarray(pair_sbox[:n_pairs], dtype=np.int32),
-            offsets=np.ascontiguousarray(csr_starts, dtype=np.int32),
+            offsets=_compact_index_array(csr_starts),
         ),
         box_disp_mass=np.ascontiguousarray(box_disp_mass, dtype=u_h.dtype),
         u_H_col0=col0,
@@ -988,6 +1007,8 @@ def run_orbit_resident_list1_native_c(
                     n_g_s, svd_tb, rank_o
                 )
                 svd_proj_knl(
+                    n_src=n_src_val,
+                    n_rank=rank_o,
                     b_code=step.b_code,
                     src_l2=src_arr,
                     U_orb=u_orb,
@@ -998,6 +1019,8 @@ def run_orbit_resident_list1_native_c(
                     tmp=tmp_view,
                 )
                 svd_recon_knl(
+                    n_rank=rank_o,
+                    n_tgt=n_tgt_val,
                     b_code=step.b_code,
                     tmp=tmp_view,
                     V_orb=v_orb,
@@ -1214,6 +1237,8 @@ def run_stream_plan_list1_native_c(
                 assert t_cases_host is not None
                 t_case = np.ascontiguousarray(t_cases_host[cid], dtype=val_dt)
             case_knl(
+                n_src=n_src_val,
+                n_tgt=n_tgt_val,
                 src_l2=src_arr,
                 T_case=t_case,
                 tbox_idx=step.tbox_idx,
@@ -1265,6 +1290,8 @@ def run_stream_plan_list1_native_c(
             n_g = int(sbox_s.shape[0])
             tmp_view = svd_tmp[: n_g * svd_tb * rank_c].reshape(n_g, svd_tb, rank_c)
             proj_knl(
+                n_src=n_src_val,
+                n_rank=rank_c,
                 src_l2=src_arr,
                 U_case=u_case,
                 sbox_idx=sbox_s,
@@ -1272,6 +1299,8 @@ def run_stream_plan_list1_native_c(
                 tmp=tmp_view,
             )
             recon_knl(
+                n_rank=rank_c,
+                n_tgt=n_tgt_val,
                 tmp=tmp_view,
                 V_case=v_case,
                 tbox_idx=tbox_s,
@@ -1304,24 +1333,26 @@ def run_compressed_list1_csr_native_c(
         u_h.fill(0)
         return u_h
     knl = _compressed_list1_csr_knl(np.dtype(u_h.dtype).str)
-    starts_i32 = np.ascontiguousarray(csr_starts, dtype=np.int32)
+    starts_arr = _compact_index_array(csr_starts)
     sbox_i32 = np.ascontiguousarray(pair_sbox[:n_pairs], dtype=np.int32)
     knl(
+        n_src=int(src_l2.shape[1]),
+        n_tgt=int(u_h.shape[1]),
         src_l2=np.ascontiguousarray(src_l2, dtype=u_h.dtype),
         T_cases_T=np.ascontiguousarray(t_cases_t, dtype=u_h.dtype),
-        pair_sbox=Rows(sbox_i32, offsets=starts_i32),
+        pair_sbox=Rows(sbox_i32, offsets=starts_arr),
         pair_case_idx=Rows(
             np.ascontiguousarray(pair_cid[:n_pairs], dtype=np.int32),
-            offsets=starts_i32,
+            offsets=starts_arr,
         ),
         pair_scale=Rows(
             np.ascontiguousarray(pair_scale[:n_pairs], dtype=u_h.dtype),
-            offsets=starts_i32,
+            offsets=starts_arr,
         ),
         u_H=u_h,
     )
     _maybe_add_disp_mass_native_c(
-        u_h, n_tb, box_disp_mass, starts_i32, sbox_i32, n_pairs
+        u_h, n_tb, box_disp_mass, starts_arr, sbox_i32, n_pairs
     )
     return u_h
 

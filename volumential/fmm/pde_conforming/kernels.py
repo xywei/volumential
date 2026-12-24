@@ -45,6 +45,7 @@ from volumential._runtime.device import (
 )
 from volumential._runtime.schedule import (
     iter_csr_degree_buckets,
+    nat_size_handle,
     next_pow2_at_least,
     parallel_1d,
     parallel_2d,
@@ -68,6 +69,24 @@ T_scale = DType("T_scale", default=Real, kind="inexact")
 #: the 2D ``__local`` K-tiled GEMM kernel instead of zero-barrier register
 #: tiling (16 MiB keeps 3D ``q <= 14`` dense cases L2-resident and barrier-free).
 _STREAM_GEMM_L2_THRESHOLD_BYTES: int = 16 * 1024 * 1024
+
+#: Private-memory accumulator budget (bytes/thread) for GPU register-tiled and
+#: 2D outer-product List 1 kernels (<= 16 32-bit registers/thread for ``acc``
+#: across all dtypes, preventing local-memory spills on ``fp64``/``complex128``).
+_OUTER_ACC_BUDGET_BYTES: int = 64
+
+#: Maximum signed 32-bit integer (threshold above which indices stay ``int64``).
+_MAX_I32: int = (1 << 31) - 1
+
+
+def _compact_index_array(arr: np.ndarray) -> np.ndarray:
+    """Return contiguous ``int32`` when all entries fit in signed 32-bit, else ``int64``."""
+    arr_i64 = np.asarray(arr, dtype=np.int64)
+    if arr_i64.size == 0 or (
+        int(arr_i64.max()) <= _MAX_I32 and int(arr_i64.min()) >= -(_MAX_I32 + 1)
+    ):
+        return np.ascontiguousarray(arr_i64, dtype=np.int32)
+    return np.ascontiguousarray(arr_i64, dtype=np.int64)
 
 (
     n_boxes,
@@ -135,6 +154,8 @@ _STREAM_GEMM_L2_THRESHOLD_BYTES: int = 16 * 1024 * 1024
 
 @kernel
 def pde_extract_modes(
+    n_q: Nat,
+    n_modes: Nat,
     x: Arr[Fin[n_boxes], Fin[n_q], T_val],
     mode_idx: Arr[Fin[n_modes], Fin[n_q]],
     out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
@@ -147,6 +168,8 @@ def pde_extract_modes(
 
 @kernel
 def pde_extract_modes_box_scale(
+    n_q: Nat,
+    n_modes: Nat,
     x: Arr[Fin[n_boxes], Fin[n_q], T_val],
     mode_idx: Arr[Fin[n_modes], Fin[n_q]],
     box_scale: Arr[Fin[n_boxes], T_val],
@@ -159,7 +182,10 @@ def pde_extract_modes_box_scale(
 
 
 @kernel
-def pde_zero_2d(out: Arr[Fin[n_tboxes], Fin[n_tgt], T_val]):
+def pde_zero_2d(
+    n_tgt: Nat,
+    out: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
+):
     """Zero a 2D (possibly strided) device array."""
     for b in out.dom:
         for h in out.dom[b]:
@@ -168,6 +194,7 @@ def pde_zero_2d(out: Arr[Fin[n_tboxes], Fin[n_tgt], T_val]):
 
 @kernel
 def pde_verify_canonical_weights(
+    n_q: Nat,
     n_b_iters: Nat,
     n_t_iters: Nat,
     b_off: Nat,
@@ -235,6 +262,7 @@ def pde_verify_canonical_weights(
 
 @kernel
 def pde_box_disp_mass(
+    n_src: Nat,
     src_act: Arr[Fin[n_boxes], Fin[n_src], T_val],
     disp_w_src: Arr[Fin[n_src], T_val],
     box_scale: Arr[Fin[n_boxes], T_val],
@@ -249,6 +277,8 @@ def pde_box_disp_mass(
 
 @kernel
 def pde_parity_matvec(
+    n_in: Nat,
+    n_out: Nat,
     x: Arr[Fin[n_x_boxes], Fin[n_in], T_val],
     mat_vals: Arr[Fin[n_out], Ragged("nnz"), T_val],
     col_idx: Arr[Fin[n_out], Ragged("nnz"), Fin[n_in]],
@@ -275,6 +305,8 @@ def pde_parity_matvec(
 
 @kernel
 def pde_parity_matvec_box_scale(
+    n_in: Nat,
+    n_out: Nat,
     x: Arr[Fin[n_x_boxes], Fin[n_in], T_val],
     mat_vals: Arr[Fin[n_out], Ragged("nnz"), T_val],
     col_idx: Arr[Fin[n_out], Ragged("nnz"), Fin[n_in]],
@@ -294,6 +326,8 @@ def pde_parity_matvec_box_scale(
 
 @kernel
 def pde_parity_matvec_out_scale(
+    n_in: Nat,
+    n_out: Nat,
     x: Arr[Fin[n_x_boxes], Fin[n_in], T_val],
     mat_vals: Arr[Fin[n_out], Ragged("nnz"), T_val],
     col_idx: Arr[Fin[n_out], Ragged("nnz"), Fin[n_in]],
@@ -321,6 +355,9 @@ def pde_parity_matvec_out_scale(
 
 @kernel
 def pde_parity_block_gemm_gpu(
+    n_in: Nat,
+    n_par: Nat,
+    n_oct: Nat,
     x: Arr[Fin[n_x_boxes], Fin[n_in], T_val],
     mat_T: Arr[Fin[n_par], Fin[k_max], Fin[n_oct], T_val],
     col_idx: Arr[Fin[n_par], Fin[k_max], Fin[n_in]],
@@ -352,6 +389,9 @@ def pde_parity_block_gemm_gpu(
 
 @kernel
 def pde_parity_block_gemm_box_scale_gpu(
+    n_in: Nat,
+    n_par: Nat,
+    n_oct: Nat,
     x: Arr[Fin[n_x_boxes], Fin[n_in], T_val],
     mat_T: Arr[Fin[n_par], Fin[k_max], Fin[n_oct], T_val],
     col_idx: Arr[Fin[n_par], Fin[k_max], Fin[n_in]],
@@ -380,6 +420,9 @@ def pde_parity_block_gemm_box_scale_gpu(
 
 @kernel
 def pde_octant_butterfly_scatter(
+    n_q: Nat,
+    n_par: Nat,
+    n_oct: Nat,
     y_oct: Arr[Fin[n_boxes], Fin[n_par], Fin[n_oct], T_val],
     node_oct_idx: Arr[Fin[n_q], Fin[n_oct]],
     node_par_signs: Arr[Fin[n_q], Fin[n_par], T_val],
@@ -405,6 +448,8 @@ def pde_octant_butterfly_scatter(
 
 @kernel
 def pde_compressed_list1_csr(
+    n_src: Nat,
+    n_tgt: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
@@ -426,6 +471,8 @@ def pde_compressed_list1_csr(
 
 @kernel
 def pde_compressed_list1_cpu_tiled(
+    n_src: Nat,
+    n_tgt: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
     tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
@@ -454,6 +501,8 @@ def pde_compressed_list1_cpu_tiled(
 
 @kernel
 def pde_compressed_list1_local_gpu(
+    n_src: Nat,
+    n_tgt: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
     tbox_idx: Arr[Fin[n_b], Distinct[Fin[n_tboxes]]],
@@ -482,6 +531,8 @@ def pde_compressed_list1_local_gpu(
 
 @kernel
 def pde_compressed_list1_gpu_tiled(
+    n_src: Nat,
+    n_tgt: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
     tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
@@ -511,6 +562,8 @@ def pde_compressed_list1_gpu_tiled(
 
 @kernel
 def pde_stream_case_list1(
+    n_src: Nat,
+    n_tgt: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_case: Arr[Fin[n_src], Fin[n_tgt], T_val],
     tbox_idx: Arr[Fin[n_b], Distinct[Fin[n_tboxes]]],
@@ -529,6 +582,8 @@ def pde_stream_case_list1(
 
 @kernel
 def pde_stream_case_list1_tiled(
+    n_src: Nat,
+    n_tgt: Nat,
     n_h: Nat,
     t_h_offset: Nat,
     u_h_offset: Nat,
@@ -563,6 +618,8 @@ def pde_stream_case_list1_tiled(
 
 @kernel
 def pde_stream_case_list1_gemm(
+    n_src: Nat,
+    n_tgt: Nat,
     n_gh: Nat,
     n_gk: Nat,
     n_krem: Nat,
@@ -645,6 +702,8 @@ def pde_stream_case_list1_gemm(
 
 @kernel
 def pde_dense_gemm_gpu(
+    n_k_pad: Nat,
+    n_n_pad: Nat,
     n_gm: Nat,
     n_gn: Nat,
     n_gk: Nat,
@@ -711,6 +770,8 @@ def pde_dense_gemm_gpu(
 
 @kernel
 def pde_list1_svd_project(
+    n_src: Nat,
+    n_rank: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     U_case: Arr[Fin[n_src], Fin[n_rank], T_val],
     sbox_idx: Arr[Fin[n_g], Fin[tile_b], Fin[n_active_boxes]],
@@ -735,6 +796,8 @@ def pde_list1_svd_project(
 
 @kernel
 def pde_list1_svd_reconstruct(
+    n_rank: Nat,
+    n_tgt: Nat,
     tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
     V_case: Arr[Fin[n_rank], Fin[n_tgt], T_val],
     tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
@@ -758,6 +821,8 @@ def pde_list1_svd_reconstruct(
 
 @kernel
 def pde_compressed_list1_gpu_outer(
+    n_src: Nat,
+    n_tgt: Nat,
     n_gh: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_cases_T: Arr[Fin[n_cases], Fin[n_src], Fin[n_tgt], T_val],
@@ -767,7 +832,7 @@ def pde_compressed_list1_gpu_outer(
     pair_scale: Arr[Fin[n_g], Fin[n_p], Fin[n_sb], Fin[tile_b], T_val],
     u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
     *,
-    tile_b: Const[int] = 8,
+    tile_b: Const[int] = 4,
     tile_h: Const[int] = 2,
     wg_h: Const[int] = 32,
 ):
@@ -785,7 +850,7 @@ def pde_compressed_list1_gpu_outer(
                         for p in pair_case_idx.dom:
                             for m in src_l2.dom[0]:
                                 for bi in acc.dom[lh]:
-                                    a_v = (
+                                    a_v = let(
                                         pair_scale[g, p, sb, bi]
                                         * src_l2[pair_sbox[g, p, sb, bi], m]
                                     )
@@ -808,6 +873,8 @@ def pde_compressed_list1_gpu_outer(
 
 @kernel
 def pde_compressed_list1_gpu_tiled_tail(
+    n_src: Nat,
+    n_tgt: Nat,
     n_h: Nat,
     h_offset: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
@@ -840,6 +907,8 @@ def pde_compressed_list1_gpu_tiled_tail(
 
 @kernel
 def pde_stream_case_list1_outer_gpu(
+    n_src: Nat,
+    n_tgt: Nat,
     n_gh: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_case: Arr[Fin[n_src], Fin[n_t_tgt], T_val],
@@ -848,7 +917,7 @@ def pde_stream_case_list1_outer_gpu(
     scale: Arr[Fin[n_g], Fin[tile_b], T_val],
     u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
     *,
-    tile_b: Const[int] = 8,
+    tile_b: Const[int] = 4,
     tile_h: Const[int] = 2,
     wg_h: Const[int] = 32,
 ):
@@ -864,7 +933,7 @@ def pde_stream_case_list1_outer_gpu(
                             acc[lh, bi0, hi0] = 0.0
                     for m in src_l2.dom[0]:
                         for bi in acc.dom[lh]:
-                            a_v = src_l2[sbox_idx[g, bi], m]
+                            a_v = let(src_l2[sbox_idx[g, bi], m])
                             for hi in acc.dom[lh, bi]:
                                 acc[lh, bi, hi] += (
                                     a_v * T_case[m, gh * bn + hi * wg_h + lh]
@@ -879,6 +948,8 @@ def pde_stream_case_list1_outer_gpu(
 
 @kernel
 def pde_list1_svd_project_outer_gpu(
+    n_src: Nat,
+    n_rank: Nat,
     n_gk: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     U_case: Arr[Fin[n_src], Fin[n_rank], T_val],
@@ -886,7 +957,7 @@ def pde_list1_svd_project_outer_gpu(
     scale: Arr[Fin[n_g], Fin[tile_b], T_val],
     tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
     *,
-    tile_b: Const[int] = 8,
+    tile_b: Const[int] = 4,
     tile_h: Const[int] = 2,
     wg_h: Const[int] = 32,
 ):
@@ -902,7 +973,7 @@ def pde_list1_svd_project_outer_gpu(
                             acc[lh, bi0, hi0] = 0.0
                     for m in src_l2.dom[0]:
                         for bi in acc.dom[lh]:
-                            a_v = src_l2[sbox_idx[g, bi], m]
+                            a_v = let(src_l2[sbox_idx[g, bi], m])
                             for hi in acc.dom[lh, bi]:
                                 acc[lh, bi, hi] += (
                                     a_v * U_case[m, gk * bn + hi * wg_h + lh]
@@ -917,6 +988,8 @@ def pde_list1_svd_project_outer_gpu(
 
 @kernel
 def pde_list1_svd_project_tail_gpu(
+    n_src: Nat,
+    n_rank: Nat,
     n_k: Nat,
     k_offset: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
@@ -944,13 +1017,15 @@ def pde_list1_svd_project_tail_gpu(
 
 @kernel
 def pde_list1_svd_reconstruct_outer_gpu(
+    n_rank: Nat,
+    n_tgt: Nat,
     n_gh: Nat,
     tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
     V_case: Arr[Fin[n_rank], Fin[n_tgt], T_val],
     tbox_idx: Arr[Fin[n_g], Fin[tile_b], Distinct[Fin[n_tboxes]]],
     u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
     *,
-    tile_b: Const[int] = 8,
+    tile_b: Const[int] = 4,
     tile_h: Const[int] = 2,
     wg_h: Const[int] = 32,
 ):
@@ -966,7 +1041,7 @@ def pde_list1_svd_reconstruct_outer_gpu(
                             acc[lh, bi0, hi0] = 0.0
                     for k in V_case.dom:
                         for bi in acc.dom[lh]:
-                            a_v = tmp[g, bi, k]
+                            a_v = let(tmp[g, bi, k])
                             for hi in acc.dom[lh, bi]:
                                 acc[lh, bi, hi] += (
                                     a_v * V_case[k, gh * bn + hi * wg_h + lh]
@@ -980,6 +1055,8 @@ def pde_list1_svd_reconstruct_outer_gpu(
 
 @kernel
 def pde_list1_svd_reconstruct_tail_gpu(
+    n_rank: Nat,
+    n_tgt: Nat,
     n_h: Nat,
     h_offset: Nat,
     tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
@@ -1019,6 +1096,7 @@ def pde_compressed_list1_add_disp(
 
 @kernel
 def pde_direct_add_l2p(
+    n_copy: Nat,
     local_exps: Arr[Fin[n_loc_boxes], Fin[n_copy], T_in],
     tgt_pos: Arr[Fin[n_lev_boxes], Distinct[Fin[n_tboxes]]],
     loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
@@ -1033,6 +1111,7 @@ def pde_direct_add_l2p(
 
 @kernel
 def pde_gather_scale_slice(
+    n_slice: Nat,
     local_exps: Arr[Fin[n_loc_boxes], Fin[n_slice], T_in],
     loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
     slice_scale: Arr[Fin[n_slice], T_scale],
@@ -1080,6 +1159,8 @@ def _bd_parity_sign_expr(b_code: Any, par: Any) -> Any:
 
 @kernel
 def pde_orbit_list1_csr(
+    n_src: Nat,
+    n_tgt: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_orbits: Arr[Fin[n_orbits], Fin[n_src], Fin[n_tgt], T_val],
     src_perm: Arr[Fin[n_src], Fin[n_src]],
@@ -1109,6 +1190,8 @@ def pde_orbit_list1_csr(
 
 @kernel
 def pde_orbit_list1_flat(
+    n_src: Nat,
+    n_tgt: Nat,
     b_code: np.uint8,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     T_orb: Arr[Fin[n_src], Fin[n_tgt], T_val],
@@ -1137,6 +1220,8 @@ def pde_orbit_list1_flat(
 
 @kernel
 def pde_orbit_list1_tiled(
+    n_src: Nat,
+    n_tgt: Nat,
     n_h: Nat,
     h_offset: Nat,
     b_code: np.uint8,
@@ -1173,6 +1258,8 @@ def pde_orbit_list1_tiled(
 
 @kernel
 def pde_orbit_list1_outer_gpu(
+    n_src: Nat,
+    n_tgt: Nat,
     n_gh: Nat,
     b_code: np.uint8,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
@@ -1185,7 +1272,7 @@ def pde_orbit_list1_outer_gpu(
     scale: Arr[Fin[n_g], Fin[tile_b], T_val],
     u_H: Arr[Fin[n_tboxes], Fin[n_tgt], T_val],
     *,
-    tile_b: Const[int] = 8,
+    tile_b: Const[int] = 4,
     tile_h: Const[int] = 2,
     wg_h: Const[int] = 32,
 ):
@@ -1203,7 +1290,7 @@ def pde_orbit_list1_outer_gpu(
                         m_src = src_perm[m]
                         s_sgn = _bd_parity_sign_expr(b_code, src_par[m])
                         for bi in acc.dom[lh]:
-                            a_v = s_sgn * src_l2[sbox_idx[g, bi], m_src]
+                            a_v = let(s_sgn * src_l2[sbox_idx[g, bi], m_src])
                             for hi in acc.dom[lh, bi]:
                                 acc[lh, bi, hi] += (
                                     a_v * T_orb[m, gh * bn + hi * wg_h + lh]
@@ -1219,6 +1306,8 @@ def pde_orbit_list1_outer_gpu(
 
 @kernel
 def pde_orbit_list1_svd_project(
+    n_src: Nat,
+    n_rank: Nat,
     b_code: np.uint8,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_src], T_val],
     U_orb: Arr[Fin[n_src], Fin[n_rank], T_val],
@@ -1247,6 +1336,8 @@ def pde_orbit_list1_svd_project(
 
 @kernel
 def pde_orbit_list1_svd_reconstruct(
+    n_rank: Nat,
+    n_tgt: Nat,
     b_code: np.uint8,
     tmp: Arr[Fin[n_g], Fin[tile_b], Fin[n_rank], T_val],
     V_orb: Arr[Fin[n_rank], Fin[n_tgt], T_val],
@@ -1537,8 +1628,8 @@ def pde_compressed_list1_local_gpu_schedule(
     k = pde_compressed_list1_local_gpu
     return (
         Schedule(k, target="opencl")
-        .assume(k.n_src <= src_cap)
-        .assume(k.n_tgt <= tgt_cap)
+        .assume(nat_size_handle(k, "n_src") <= src_cap)
+        .assume(nat_size_handle(k, "n_tgt") <= tgt_cap)
         .set_memory(k.y_loc, "local")
         .contract(k.x_loc, lambda bi, p, s: s, memory="local")
         .on_groups(k.bi)
@@ -1985,7 +2076,12 @@ def _choose_svd_tile_b(
     *,
     use_tiled: bool,
 ) -> int:
-    """Choose a zero-spill register tile width dividing *plan_tile_b* for SVD kernels."""
+    """Choose a zero-spill register tile width dividing *plan_tile_b* for SVD/tiled kernels.
+
+    Enforces a ``<= 64 B`` per-thread private accumulator budget across all dtypes:
+    ``float32`` stays at up to 16 (64 B), ``complex64`` / ``float64`` cap at 8 (64 B),
+    and ``complex128`` caps at 4 (64 B).
+    """
     tb_plan = int(plan_tile_b)
     if not use_tiled or tb_plan <= 1:
         return 1
@@ -1994,12 +2090,15 @@ def _choose_svd_tile_b(
     else:
         max_wg = int(getattr(queue.device, "max_work_group_size", 64))
         dt = np.dtype(dtype)
-        if dt.kind == "c":
-            candidates = (8, 4, 2, 1) if max_wg >= 512 else (4, 2, 1)
-        elif dt == np.dtype(np.float32) or max_wg >= 512:
+        if dt == np.dtype(np.float32):
             candidates = (16, 12, 8, 4, 2, 1)
-        else:
+        elif dt == np.dtype(np.complex64):
+            candidates = (8, 4, 2, 1) if max_wg >= 512 else (4, 2, 1)
+        elif dt == np.dtype(np.float64):
             candidates = (8, 4, 2, 1)
+        else:
+            # complex128 (16 B/elem): <= 4 elements = 64 B = 16 x 32-bit regs
+            candidates = (4, 2, 1)
     return next((c for c in candidates if tb_plan % c == 0), 1)
 
 
@@ -2081,7 +2180,14 @@ def _choose_gpu_stream_tile_b(
     if dt == np.dtype(np.float32) and int(n_tgt) >= 128:
         return 16
     if max_wg >= 512 and int(n_tgt) >= 128:
-        return 12 if dt.kind == "c" else 24
+        # Cap per-item private accumulators at <= 128 B on discrete GPUs so
+        # 64-bit addressing stays well within the 128-reg/thread no-spill
+        # budget (fp64: 16*8=128 B; c128: 8*16=128 B; c64: 12*8=96 B).
+        if dt == np.dtype(np.complex128):
+            return 8
+        if dt == np.dtype(np.complex64):
+            return 12
+        return 16
     if dt == np.dtype(np.complex64) and int(n_tgt) >= 128:
         return 8
     return 4 if dt.kind == "c" else 8
@@ -2126,7 +2232,7 @@ def build_pde_list1_stream_plan(
         else:
             run_starts = np.concatenate(([0], np.flatnonzero(tb_c[1:] != tb_c[:-1]) + 1))
             run_lens = np.diff(np.concatenate((run_starts, [tb_c.size])))
-            occ = np.arange(tb_c.size, dtype=np.int32) - run_starts[np.repeat(np.arange(run_starts.size), run_lens)]
+            occ = np.arange(tb_c.size, dtype=np.int64) - run_starts[np.repeat(np.arange(run_starts.size, dtype=np.int64), run_lens)]
             rounds = [(tb_c[occ == r], sb_c[occ == r], sc_c[occ == r]) for r in range(int(occ.max()) + 1)]
 
         for tb_r, sb_r, sc_r in rounds:
@@ -2201,47 +2307,78 @@ def _choose_gpu_outer_product_params(
     *,
     mode: str,
 ) -> tuple[int, int, int] | None:
-    """Choose ``(sub_b, tile_h, wg_h)`` for 2D outer-product GPU List 1, or ``None``."""
-    tb_plan, nc, wg_h_val = int(plan_tile_b), int(n_col), 32
-    if tb_plan < 2 or nc < 64 or _dev_max_wg_l0(queue) < wg_h_val:
+    """Choose ``(sub_b, tile_h, wg_h)`` for 2D outer-product GPU List 1, or ``None``.
+
+    Enforces a dtype-aware ``<= 64 B`` private accumulator budget
+    (``sub_b * tile_h * itemsize <= _OUTER_ACC_BUDGET_BYTES``) so ``float64``
+    uses ``(4, 2)`` (8 doubles = 64 B) and ``complex128`` uses ``(2, 2)``
+    (4 complex128s = 64 B), preventing local-memory register spills on GPUs
+    while keeping ``float32`` / ``complex64`` on single-launch high-occupancy
+    tiling. On discrete GPUs (``max_wg >= 512``), promotes ``wg_h`` to 64
+    (2 warps/CTA) whenever ``n_col`` leaves ``<= 12.5%`` remainder tail.
+    """
+    tb_plan, nc = int(plan_tile_b), int(n_col)
+    max_wg_l0 = _dev_max_wg_l0(queue)
+    if tb_plan < 2 or nc < 64 or max_wg_l0 < 32:
         return None
     dt = np.dtype(dtype)
     if dt not in (np.dtype(np.float64), np.dtype(np.complex128)):
         return None
 
     is_c128 = dt == np.dtype(np.complex128)
+    wg_h_val = (
+        64
+        if (max_wg_l0 >= 512 and nc >= 128 and (nc % 128) * 8 <= nc)
+        else 32
+    )
     if mode == "resident":
         if is_c128:
             if nc < 400:
                 return None
-            cands: tuple[tuple[int, int], ...] = ((4, 2),)
-        elif nc >= 256 and (nc % 128) <= 32:
-            cands = ((4, 4), (8, 2), (4, 2))
+            cands: tuple[tuple[int, int], ...] = ((2, 2),)
         elif nc >= 128:
-            cands = ((8, 2), (4, 2))
+            cands = ((4, 2),)
         else:
             return None
     elif mode == "stream":
         if nc < 256 and not (nc >= 128 and nc % 64 == 0):
             return None
-        cands = ((4, 2),) if is_c128 else ((8, 2), (4, 2))
+        cands = ((2, 2),) if is_c128 else ((4, 2),)
     elif mode in ("svd_proj", "svd_recon"):
         bn_svd = 2 * wg_h_val
         rem_svd = nc % bn_svd
         if mode == "svd_proj":
-            if nc < 2 * bn_svd or (rem_svd != 0 and rem_svd * 5 > nc):
-                return None
+            if nc < 2 * 64 or (rem_svd != 0 and rem_svd * 5 > nc):
+                if wg_h_val == 64:
+                    wg_h_val = 32
+                    bn_svd = 64
+                    rem_svd = nc % bn_svd
+                if nc < 2 * bn_svd or (rem_svd != 0 and rem_svd * 5 > nc):
+                    return None
         else:
             min_recon = 256 if is_c128 else 512
-            if (nc < min_recon and not (nc >= 256 and rem_svd == 0)) or (rem_svd != 0 and rem_svd * 5 > nc):
-                return None
-        cands = ((4, 2),) if is_c128 else ((8, 2), (4, 2))
+            if (nc < min_recon and not (nc >= 256 and rem_svd == 0)) or (
+                rem_svd != 0 and rem_svd * 5 > nc
+            ):
+                if wg_h_val == 64:
+                    wg_h_val = 32
+                    bn_svd = 64
+                    rem_svd = nc % bn_svd
+                if (nc < min_recon and not (nc >= 256 and rem_svd == 0)) or (
+                    rem_svd != 0 and rem_svd * 5 > nc
+                ):
+                    return None
+        cands = ((2, 2),) if is_c128 else ((4, 2),)
     else:
         raise ValueError(f"unknown outer-product mode: {mode!r}")
 
     itemsize = int(dt.itemsize)
     for sub_b, th in cands:
-        if tb_plan % sub_b == 0 and sub_b * th * itemsize <= 128 and nc >= th * wg_h_val:
+        if (
+            tb_plan % sub_b == 0
+            and sub_b * th * itemsize <= _OUTER_ACC_BUDGET_BYTES
+            and nc >= th * wg_h_val
+        ):
             return (sub_b, th, wg_h_val)
     return None
 
@@ -2361,8 +2498,9 @@ def build_pde_list1_cpu_plan(
     rem_tbox_dev = rem_starts_dev = rem_sbox_dev = rem_cid_dev = rem_scale_dev = None
     if rem_rows_list:
         rem_rows = np.concatenate(rem_rows_list)
-        rem_starts = np.zeros(rem_rows.size + 1, dtype=np.int32)
-        np.cumsum(counts[rem_rows], out=rem_starts[1:])
+        rem_starts_i64 = np.zeros(rem_rows.size + 1, dtype=np.int64)
+        np.cumsum(counts[rem_rows].astype(np.int64, copy=False), out=rem_starts_i64[1:])
+        rem_starts = _compact_index_array(rem_starts_i64)
         rem_flat = np.concatenate([np.arange(starts[r], starts[r + 1], dtype=np.int64) for r in rem_rows])
         rem_tbox_dev = cla.to_device(queue, np.ascontiguousarray(rem_rows, dtype=np.int32))
         rem_starts_dev = cla.to_device(queue, rem_starts)
@@ -2428,6 +2566,7 @@ def run_extract_modes(
     extra = {"box_scale": box_scale_dev} if box_scale_dev is not None else {}
     return sched.launch(
         queue, wait_for=wait_for, checking_once=("mode_idx",), auto_events=True,
+        n_q=int(x_dev.shape[1]), n_modes=int(out_dev.shape[1]),
         x=x_dev, mode_idx=mode_idx_dev, out=out_dev, **extra,
     )
 
@@ -2478,6 +2617,7 @@ def run_verify_canonical_weights(
         for t_off_val, n_t_it in t_windows:
             evt = sched.launch(
                 queue, wait_for=cur_wait, checking_once=("box_gidx",), auto_events=True,
+                n_q=n_q_val,
                 n_b_iters=n_b_it, n_t_iters=n_t_it, b_off=b_off_val, t_off=t_off_val,
                 src_w=src_w_dev, src_f=src_f_dev, box_gidx=box_gidx_dev,
                 inv_w_unit=inv_w_unit_dev, inv_box_vol=inv_box_vol_dev,
@@ -2508,6 +2648,7 @@ def run_box_disp_mass(
     )
     return sched.launch(
         queue, wait_for=wait_for, auto_events=True,
+        n_src=int(src_act_dev.shape[1]),
         src_act=src_act_dev, disp_w_src=disp_w_src_dev, box_scale=box_scale_dev, out=out_dev,
     )
 
@@ -2553,8 +2694,17 @@ def run_parity_matvec(
     ):
         max_wg = int(getattr(queue.device, "max_work_group_size", 64))
         max_l0 = _dev_max_wg_l0(queue)
-        pref_tb = 16 if (val_dt.itemsize <= 8 and max_wg >= 512) else 8
-        tb = pref_tb if n_boxes_val >= pref_tb else (8 if n_boxes_val >= 8 else 0)
+        if val_dt == np.dtype(np.float32) and max_wg >= 512:
+            pref_tb = 16
+        elif val_dt.itemsize <= 8:
+            pref_tb = 8
+        else:
+            pref_tb = 4
+        tb = (
+            pref_tb
+            if n_boxes_val >= pref_tb
+            else (8 if (pref_tb >= 8 and n_boxes_val >= 8) else (4 if n_boxes_val >= 4 else 0))
+        )
         wg_r = min(max_wg, max_l0, 64, max(16, next_pow2_at_least(int(pmat.n_block_rows))))
         if tb > 0 and wg_r >= 16 and (wg_r & (wg_r - 1)) == 0:
             n_g_val = n_boxes_val // tb
@@ -2577,7 +2727,11 @@ def run_parity_matvec(
                 extra_blk = {}
             evt = sched.launch(
                 queue, wait_for=wait_for, checking_once=("col_idx", "src_idx", "dst_idx"),
-                auto_events=True, x=x_dev, mat_T=pmat.block_mat_t_dev,
+                auto_events=True,
+                n_in=int(x_dev.shape[1]),
+                n_par=int(pmat.n_par_blocks),
+                n_oct=int(pmat.n_block_rows),
+                x=x_dev, mat_T=pmat.block_mat_t_dev,
                 col_idx=pmat.block_col_idx_dev, src_idx=src_g, dst_idx=dst_g, out=out_3d, **extra_blk,
             )
             if n_full == n_boxes_val:
@@ -2616,7 +2770,9 @@ def run_parity_matvec(
     )
     return sched.launch(
         queue, wait_for=wait_for, checking_once=("mat_vals", "col_idx", "src_idx", "dst_idx"),
-        auto_events=True, x=x_dev, mat_vals=mat_vals, col_idx=col_idx,
+        auto_events=True,
+        n_in=int(x_dev.shape[1]), n_out=n_out_val,
+        x=x_dev, mat_vals=mat_vals, col_idx=col_idx,
         src_idx=src_idx_dev, dst_idx=dst_idx_dev, out=out_dev, **extra_kw,
     )
 
@@ -2644,6 +2800,7 @@ def run_octant_butterfly_scatter(
     )
     return sched.launch(
         queue, wait_for=wait_for, checking_once=("node_oct_idx", "tgt_gidx"), auto_events=True,
+        n_q=int(oct_meta.n_q), n_par=int(oct_meta.n_par), n_oct=int(oct_meta.n_oct),
         y_oct=y_oct_dev.reshape(n_boxes_val, oct_meta.n_par, oct_meta.n_oct),
         node_oct_idx=oct_meta.node_oct_idx_dev, node_par_signs=par_signs_dev,
         tgt_gidx=tgt_gidx_dev, pot=pot_dev,
@@ -2668,7 +2825,9 @@ def _zero_device_buffer(
         select_2d_schedule(pde_zero_2d_schedule, queue, transform, int(arr.shape[1]), int(arr.shape[0])),
         ("T_val", np.dtype(arr.dtype)),
     )
-    return sched.launch(queue, wait_for=deps, auto_events=True, out=arr)
+    return sched.launch(
+        queue, wait_for=deps, auto_events=True, n_tgt=int(arr.shape[1]), out=arr
+    )
 
 
 def _maybe_add_disp_mass(
@@ -2723,15 +2882,17 @@ class _StreamOuterRunner:
         u_H: cla.Array,
     ) -> cl.Event:
         has_tail = self.tail_sched is not None and self.h_rem > 0
+        n_src_v, n_tgt_v = int(src_l2.shape[1]), int(u_H.shape[1])
         evt = self.outer_sched.launch(
             queue, wait_for=wait_for, checking_once=checking_once,
-            auto_events=(auto_events and not has_tail), n_gh=self.n_gh,
+            auto_events=(auto_events and not has_tail), n_src=n_src_v, n_tgt=n_tgt_v, n_gh=self.n_gh,
             src_l2=src_l2, T_case=T_case, tbox_idx=tbox_idx, sbox_idx=sbox_idx, scale=scale, u_H=u_H,
         )
         if has_tail:
             assert self.tail_sched is not None
             evt = self.tail_sched.launch(
                 queue, wait_for=[evt], checking_once=checking_once, auto_events=auto_events,
+                n_src=n_src_v, n_tgt=n_tgt_v,
                 n_h=self.h_rem, t_h_offset=self.h_main, u_h_offset=self.h_main,
                 src_l2=src_l2, T_case=T_case, tbox_idx=tbox_idx, sbox_idx=sbox_idx, scale=scale, u_H=u_H,
             )
@@ -2775,11 +2936,20 @@ class _SVDTwoStageRunner:
         tmp_buf: cla.Array,
     ) -> cl.Event:
         n_g_step, rank_step, n_tgt_step = int(sbox_idx.shape[0]), int(U_case.shape[1]), int(u_H.shape[1])
+        n_src_step = int(src_l2.shape[1])
         tmp_view = tmp_buf[: n_g_step * self.tile_b * rank_step].reshape(n_g_step, self.tile_b, rank_step)
         proj_check = tuple(a for a in checking_once if a == "sbox_idx")
         recon_check = tuple(a for a in checking_once if a == "tbox_idx")
 
-        proj_base = {"src_l2": src_l2, "U_case": U_case, "sbox_idx": sbox_idx, "scale": scale, "tmp": tmp_view}
+        proj_base = {
+            "n_src": n_src_step,
+            "n_rank": rank_step,
+            "src_l2": src_l2,
+            "U_case": U_case,
+            "sbox_idx": sbox_idx,
+            "scale": scale,
+            "tmp": tmp_view,
+        }
         if (
             self.proj_outer_sched is not None
             and self.proj_bn > 0
@@ -2802,7 +2972,14 @@ class _SVDTwoStageRunner:
                 queue, wait_for=wait_for, checking_once=proj_check, auto_events=False, **proj_base
             )
 
-        recon_base = {"tmp": tmp_view, "V_case": V_case, "tbox_idx": tbox_idx, "u_H": u_H}
+        recon_base = {
+            "n_rank": rank_step,
+            "n_tgt": n_tgt_step,
+            "tmp": tmp_view,
+            "V_case": V_case,
+            "tbox_idx": tbox_idx,
+            "u_H": u_H,
+        }
         if self.recon_outer_sched is not None and self.recon_bn > 0 and n_tgt_step >= self.recon_bn:
             n_gh = n_tgt_step // self.recon_bn
             h_main, h_rem = n_gh * self.recon_bn, n_tgt_step - n_gh * self.recon_bn
@@ -2903,10 +3080,13 @@ def run_svd_list1_steps(
         if (
             svd_tb > 1
             and val_dt in (np.dtype(np.float64), np.dtype(np.complex128))
-            and svd_tb * 2 * val_dt.itemsize <= 128
+            and svd_tb * 2 * val_dt.itemsize <= _OUTER_ACC_BUDGET_BYTES
             and (proj_outer_params is not None or recon_outer_params is not None)
         ):
-            op_th, op_wg = 2, 32
+            if proj_outer_params is not None:
+                _, op_th, op_wg = proj_outer_params
+            else:
+                op_th, op_wg = 2, 32
             if proj_outer_params is not None or any(
                 (r := int(svd_factors.ranks[s.case_id])) >= 2 * op_th * op_wg
                 and (r % (op_th * op_wg) == 0 or (r % (op_th * op_wg)) * 5 <= r)
@@ -3013,6 +3193,12 @@ def _run_case_grouped_list1(
 
     if dense_steps:
         fixed_kw = {"src_l2": src_l2_dev, "u_H": u_H_dev}
+        fixed_kw_strided = {
+            "n_src": n_src_val,
+            "n_tgt": n_tgt_val,
+            "src_l2": src_l2_dev,
+            "u_H": u_H_dev,
+        }
         use_tiled_gpu = (
             kind == "gpu"
             and stream_plan.tile_b > 1
@@ -3059,7 +3245,7 @@ def _run_case_grouped_list1(
                 ]
                 try:
                     if n_gh_val > 0:
-                        evt = dispatch_dense(sched_gemm, dense_steps, step_kw_gemm, fixed_kw, evt, None)
+                        evt = dispatch_dense(sched_gemm, dense_steps, step_kw_gemm, fixed_kw_strided, evt, None)
                     h_main = n_gh_val * bn
                     n_hrem = n_tgt_val - h_main
                     if n_hrem > 0:
@@ -3072,7 +3258,7 @@ def _run_case_grouped_list1(
                             {"n_h": n_hrem, "t_h_offset": h_main if resident_tail_offset else 0, "u_h_offset": h_main},
                         )
                         evt = dispatch_dense(
-                            sched_tail, dense_steps, step_kw_tail, fixed_kw, evt,
+                            sched_tail, dense_steps, step_kw_tail, fixed_kw_strided, evt,
                             None if resident_tail_offset else h_main,
                         )
                     launched = True
@@ -3110,7 +3296,7 @@ def _run_case_grouped_list1(
                 dense_steps, (-1, tiled_tb), {"n_h": n_tgt_val, "t_h_offset": 0, "u_h_offset": 0}
             )
             try:
-                evt = dispatch_dense(sched_tiled, dense_steps, step_kw_tiled, fixed_kw, evt, None)
+                evt = dispatch_dense(sched_tiled, dense_steps, step_kw_tiled, fixed_kw_strided, evt, None)
                 launched = True
             except cl.LogicError as exc:
                 if not _is_wg_error(exc):
@@ -3125,7 +3311,14 @@ def _run_case_grouped_list1(
                 in_wg, out_wg = choose_gpu_2d_wg(queue, wg, n_tgt_val, max(s.n_pairs for s in dense_steps))
                 sched_flat = specialize_schedule(pde_stream_case_list1_schedule("gpu", in_wg, out_wg), ("T_val", val_dt))
             step_kw_flat = [{"tbox_idx": s.tbox_idx_dev, "sbox_idx": s.sbox_idx_dev, "scale": s.scale_dev} for s in dense_steps]
-            evt = dispatch_dense(sched_flat, dense_steps, step_kw_flat, {"src_l2": src_l2_dev, "u_H": u_h_flat}, evt, None)
+            evt = dispatch_dense(
+                sched_flat,
+                dense_steps,
+                step_kw_flat,
+                {"n_src": n_src_val, "n_tgt": n_tgt_val, "src_l2": src_l2_dev, "u_H": u_h_flat},
+                evt,
+                None,
+            )
 
     if svd_steps:
         assert svd_factors is not None
@@ -3324,6 +3517,7 @@ def run_dense_gemm_gpu(
     sched = pde_dense_gemm_gpu_schedule(rm, wm, rn, wn, bk, val_dtype=np.dtype(c_pad_dev.dtype))
     evt = sched.launch(
         queue, wait_for=wait_for, auto_events=True,
+        n_k_pad=k_pad, n_n_pad=n_pad,
         n_gm=m_pad // bm, n_gn=n_pad // bn, n_gk=k_pad // bk, a=a_pad_dev, b=b_pad_dev, c=c_pad_dev,
     )
     c_pad_dev.add_event(evt)
@@ -3354,6 +3548,7 @@ def _run_cpu_plan_remainder(
         rem_sched = pde_compressed_list1_csr_schedule("gpu", in_wg, out_wg)
     evt = rem_sched.launch(
         queue, wait_for=wait_for, checking_once=("pair_sbox", "pair_case_idx", "pair_scale"), auto_events=True,
+        n_src=int(src_l2_dev.shape[1]), n_tgt=int(u_H_dev.shape[1]),
         src_l2=src_l2_dev, T_cases_T=T_cases_T_dev,
         pair_sbox=Rows(cpu_plan.rem_pair_sbox_dev, offsets=cpu_plan.rem_csr_starts_dev),
         pair_case_idx=Rows(cpu_plan.rem_pair_case_idx_dev, offsets=cpu_plan.rem_csr_starts_dev),
@@ -3393,15 +3588,17 @@ def run_compressed_list1_csr(
     sbox_vals, cid_vals, scale_vals = pair_sbox_dev[:n_pairs], pair_case_idx_dev[:n_pairs], pair_scale_dev[:n_pairs]
     kind, wg = resolve_transform_kind(queue, transform)
     pair_sbox = Rows(sbox_vals, offsets=csr_starts_dev)
+    n_src_v, n_tgt_v = int(src_l2_dev.shape[1]), int(u_H_dev.shape[1])
 
     def _launch_flat_csr() -> cl.Event:
         sched = (
             pde_compressed_list1_csr_schedule("cpu")
             if kind == "cpu"
-            else pde_compressed_list1_csr_schedule("gpu", *choose_gpu_2d_wg(queue, wg, int(u_H_dev.shape[1]), int(u_H_dev.shape[0])))
+            else pde_compressed_list1_csr_schedule("gpu", *choose_gpu_2d_wg(queue, wg, n_tgt_v, int(u_H_dev.shape[0])))
         )
         return sched.launch(
             queue, wait_for=wait_for, checking_once=("pair_sbox", "pair_case_idx", "pair_scale"), auto_events=True,
+            n_src=n_src_v, n_tgt=n_tgt_v,
             src_l2=src_l2_dev, T_cases_T=T_cases_T_dev, pair_sbox=pair_sbox,
             pair_case_idx=Rows(cid_vals, offsets=csr_starts_dev),
             pair_scale=Rows(scale_vals, offsets=csr_starts_dev), u_H=u_H_dev,
@@ -3422,6 +3619,7 @@ def run_compressed_list1_csr(
             for bkt in cpu_plan.buckets:
                 evt = sched.launch(
                     queue, wait_for=cur_wait, checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"), auto_events=True,
+                    n_src=n_src_v, n_tgt=n_tgt_v,
                     src_l2=src_l2_dev, T_cases_T=T_cases_T_dev, tbox_idx=bkt.tbox_idx_dev,
                     pair_sbox=bkt.pair_sbox_dev, pair_case_idx=bkt.pair_case_idx_dev, pair_scale=bkt.pair_scale_dev, u_H=u_H_dev,
                 )
@@ -3433,7 +3631,7 @@ def run_compressed_list1_csr(
             evt = _launch_flat_csr()
     else:
         used_fast = False
-        local_params = _choose_local_list1_params(queue, int(src_l2_dev.shape[1]), int(u_H_dev.shape[1]), int(u_H_dev.dtype.itemsize))
+        local_params = _choose_local_list1_params(queue, n_src_v, n_tgt_v, int(u_H_dev.dtype.itemsize))
         if local_params is not None:
             src_cap, tgt_cap, local_wg = local_params
             plan = gpu_plan if gpu_plan is not None else _build_gpu_plan_from_dev(
@@ -3453,6 +3651,7 @@ def run_compressed_list1_csr(
                     for bkt in plan.buckets:
                         evt = sched.launch(
                             queue, wait_for=cur_wait, checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"), auto_events=True,
+                            n_src=n_src_v, n_tgt=n_tgt_v,
                             src_l2=src_l2_dev, T_cases_T=T_cases_T_dev, tbox_idx=bkt.tbox_idx_dev,
                             pair_sbox=bkt.pair_sbox_dev, pair_case_idx=bkt.pair_case_idx_dev, pair_scale=bkt.pair_scale_dev, u_H=u_H_dev,
                         )
@@ -3466,7 +3665,7 @@ def run_compressed_list1_csr(
 
         if not used_fast and can_use_cpu_plan:
             assert cpu_plan is not None
-            n_tgt_res, val_dt_res = int(u_H_dev.shape[1]), np.dtype(u_H_dev.dtype)
+            n_tgt_res, val_dt_res = n_tgt_v, np.dtype(u_H_dev.dtype)
             outer_res = _choose_gpu_outer_product_params(queue, cpu_plan.tile_b, n_tgt_res, val_dt_res, mode="resident")
             try:
                 cur_wait = wait_for
@@ -3487,7 +3686,8 @@ def run_compressed_list1_csr(
                         n_g_b, n_p_b = int(bkt.tbox_idx_dev.shape[0]), int(bkt.pair_sbox_dev.shape[1])
                         evt = sched_outer.launch(
                             queue, wait_for=cur_wait, checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
-                            auto_events=(sched_tail is None), n_gh=n_gh_op, src_l2=src_l2_dev, T_cases_T=T_cases_T_dev,
+                            auto_events=(sched_tail is None), n_src=n_src_v, n_tgt=n_tgt_v, n_gh=n_gh_op,
+                            src_l2=src_l2_dev, T_cases_T=T_cases_T_dev,
                             tbox_idx=bkt.tbox_idx_dev.reshape(n_g_b, n_sb_val, sub_b),
                             pair_sbox=bkt.pair_sbox_dev.reshape(n_g_b, n_p_b, n_sb_val, sub_b),
                             pair_case_idx=bkt.pair_case_idx_dev,
@@ -3498,7 +3698,8 @@ def run_compressed_list1_csr(
                         if sched_tail is not None:
                             evt = sched_tail.launch(
                                 queue, wait_for=cur_wait, checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"),
-                                auto_events=True, n_h=h_rem_op, h_offset=h_main_op, src_l2=src_l2_dev,
+                                auto_events=True, n_src=n_src_v, n_tgt=n_tgt_v,
+                                n_h=h_rem_op, h_offset=h_main_op, src_l2=src_l2_dev,
                                 T_cases_T=T_cases_T_dev, tbox_idx=bkt.tbox_idx_dev, pair_sbox=bkt.pair_sbox_dev,
                                 pair_case_idx=bkt.pair_case_idx_dev, pair_scale=bkt.pair_scale_dev, u_H=u_H_dev,
                             )
@@ -3510,6 +3711,7 @@ def run_compressed_list1_csr(
                     for bkt in cpu_plan.buckets:
                         evt = sched.launch(
                             queue, wait_for=cur_wait, checking_once=("tbox_idx", "pair_sbox", "pair_case_idx"), auto_events=True,
+                            n_src=n_src_v, n_tgt=n_tgt_v,
                             src_l2=src_l2_dev, T_cases_T=T_cases_T_dev, tbox_idx=bkt.tbox_idx_dev,
                             pair_sbox=bkt.pair_sbox_dev, pair_case_idx=bkt.pair_case_idx_dev, pair_scale=bkt.pair_scale_dev, u_H=u_H_dev,
                         )
@@ -3563,7 +3765,7 @@ def build_pde_list1_orbit_plan(
         and not orbit_tables.uses_fp16
     )
     if use_csr:
-        starts_h = np.asarray(csr_starts_host, dtype=np.int32)
+        starts_h = np.asarray(csr_starts_host, dtype=np.int64)
         n_tboxes = max(int(starts_h.size) - 1, 0)
         n_pairs_total = int(starts_h[-1]) if starts_h.size > 0 else 0
         csr_groups_list: list[PDEList1OrbitCSRGroup] = []
@@ -3592,11 +3794,12 @@ def build_pde_list1_orbit_plan(
                 order = np.lexsort((bcodes_h[idx], oids_h[idx], pair_tbox[idx]))
                 idx_s = idx[order]
                 counts_g = np.bincount(pair_tbox[idx_s], minlength=n_tboxes).astype(
-                    np.int32
+                    np.int64
                 )
-                starts_g = np.empty(n_tboxes + 1, dtype=np.int32)
-                starts_g[0] = 0
-                np.cumsum(counts_g, out=starts_g[1:])
+                starts_g_i64 = np.empty(n_tboxes + 1, dtype=np.int64)
+                starts_g_i64[0] = 0
+                np.cumsum(counts_g, out=starts_g_i64[1:])
+                starts_g = _compact_index_array(starts_g_i64)
                 starts_dev = cla.to_device(queue, starts_g)
                 sbox_dev = cla.to_device(
                     queue, np.ascontiguousarray(sbox_h[idx_s], dtype=np.int32)
@@ -3825,6 +4028,8 @@ def run_orbit_resident_list1(
                 wait_for=cur_wait,
                 checking_once=("src_perm", "pair_sbox", "pair_oid", "pair_bcode", "pair_scale"),
                 auto_events=True,
+                n_src=n_src_val,
+                n_tgt=n_tgt_val,
                 src_l2=src_l2_dev,
                 T_orbits=t_orbs_packed,
                 src_perm=src_perm_rows[grp.perm_idx],
@@ -4049,6 +4254,8 @@ def run_orbit_resident_list1(
                     wait_for=[evt],
                     checking_once=("src_perm", "sbox_idx"),
                     auto_events=False,
+                    n_src=n_src_val,
+                    n_rank=rank_o,
                     b_code=bc_u8,
                     src_l2=src_l2_dev,
                     U_orb=u_orb_dev,
@@ -4063,6 +4270,8 @@ def run_orbit_resident_list1(
                     wait_for=[evt],
                     checking_once=("tbox_idx",),
                     auto_events=True,
+                    n_rank=rank_o,
+                    n_tgt=n_tgt_val,
                     b_code=bc_u8,
                     tmp=tmp_view,
                     V_orb=v_orb_dev,
@@ -4080,6 +4289,8 @@ def run_orbit_resident_list1(
                     wait_for=[evt],
                     checking_once=("src_perm", "tbox_idx", "sbox_idx"),
                     auto_events=(tail_sched is None),
+                    n_src=n_src_val,
+                    n_tgt=n_tgt_val,
                     n_gh=n_gh_op,
                     b_code=bc_u8,
                     src_l2=src_l2_dev,
@@ -4098,6 +4309,8 @@ def run_orbit_resident_list1(
                         wait_for=[evt],
                         checking_once=("src_perm", "tbox_idx", "sbox_idx"),
                         auto_events=True,
+                        n_src=n_src_val,
+                        n_tgt=n_tgt_val,
                         n_h=h_rem_op,
                         h_offset=h_main_op,
                         b_code=bc_u8,
@@ -4120,6 +4333,8 @@ def run_orbit_resident_list1(
                     wait_for=[evt],
                     checking_once=("src_perm", "tbox_idx", "sbox_idx"),
                     auto_events=True,
+                    n_src=n_src_val,
+                    n_tgt=n_tgt_val,
                     n_h=n_tgt_val,
                     h_offset=0,
                     b_code=bc_u8,
@@ -4140,6 +4355,8 @@ def run_orbit_resident_list1(
                     wait_for=[evt],
                     checking_once=("src_perm", "tbox_idx", "sbox_idx"),
                     auto_events=True,
+                    n_src=n_src_val,
+                    n_tgt=n_tgt_val,
                     b_code=bc_u8,
                     src_l2=src_l2_dev,
                     T_orb=t_orb_dev,
@@ -4202,6 +4419,7 @@ def run_direct_add_l2p(
     )
     evt = sched.launch(
         queue, wait_for=wait_for, checking_once=("tgt_pos", "loc_idx"), auto_events=True,
+        n_copy=int(n_copy),
         local_exps=local_exps_dev[:, :n_copy], tgt_pos=tgt_pos_dev, loc_idx=loc_idx_dev,
         h_scale=h_scale_dev, u_H=u_H_dev[:, :n_copy],
     )
@@ -4228,6 +4446,7 @@ def run_gather_scale_slice(
     )
     return sched.launch(
         queue, wait_for=wait_for, checking_once=("loc_idx",), auto_events=True,
+        n_slice=int(n_slice),
         local_exps=local_exps_dev[:, slice_offset : slice_offset + n_slice],
         loc_idx=loc_idx_dev, slice_scale=slice_scale_dev, slice_out=slice_out_dev,
     )
@@ -4241,6 +4460,9 @@ def run_gather_scale_slice(
 
 @kernel
 def pde_extract_modes_batch_box_scale(
+    n_rhs: Nat,
+    n_q: Nat,
+    n_modes: Nat,
     x: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_q], T_val],
     mode_idx: Arr[Fin[n_modes], Fin[n_q]],
     box_scale: Arr[Fin[n_boxes], T_val],
@@ -4256,6 +4478,10 @@ def pde_extract_modes_batch_box_scale(
 
 @kernel
 def pde_octant_butterfly_scatter_batch(
+    n_q: Nat,
+    n_par: Nat,
+    n_oct: Nat,
+    n_pts: Nat,
     y_oct: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_par], Fin[n_oct], T_val],
     node_oct_idx: Arr[Fin[n_q], Fin[n_oct]],
     node_par_signs: Arr[Fin[n_q], Fin[n_par], T_val],
@@ -4281,6 +4507,8 @@ def pde_octant_butterfly_scatter_batch(
 
 @kernel
 def pde_box_disp_mass_batch(
+    n_rhs: Nat,
+    n_src: Nat,
     src_act: Arr[Fin[n_boxes], Fin[n_rhs], Fin[n_src], T_val],
     disp_w_src: Arr[Fin[n_src], T_val],
     box_scale: Arr[Fin[n_boxes], T_val],
@@ -4297,6 +4525,7 @@ def pde_box_disp_mass_batch(
 
 @kernel
 def pde_compressed_list1_add_disp_batch(
+    n_rhs: Nat,
     pair_sbox: Arr[Fin[n_tboxes], Ragged("pairs"), Fin[n_active_boxes]],
     box_disp_mass: Arr[Fin[n_active_boxes], Fin[n_rhs], T_val],
     u_H_col0: Arr[Fin[n_tboxes], Fin[n_rhs], T_val],
@@ -4311,6 +4540,9 @@ def pde_compressed_list1_add_disp_batch(
 
 @kernel
 def pde_direct_add_l2p_batch(
+    n_rhs: Nat,
+    n_loc_boxes: Nat,
+    n_copy: Nat,
     local_exps: Arr[Fin[n_rhs], Fin[n_loc_boxes], Fin[n_copy], T_in],
     tgt_pos: Arr[Fin[n_lev_boxes], Distinct[Fin[n_tboxes]]],
     loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
@@ -4326,6 +4558,9 @@ def pde_direct_add_l2p_batch(
 
 @kernel
 def pde_gather_scale_slice_batch(
+    n_rhs: Nat,
+    n_loc_boxes: Nat,
+    n_slice: Nat,
     local_exps: Arr[Fin[n_rhs], Fin[n_loc_boxes], Fin[n_slice], T_in],
     loc_idx: Arr[Fin[n_lev_boxes], Fin[n_loc_boxes]],
     slice_scale: Arr[Fin[n_slice], T_scale],
@@ -4340,6 +4575,9 @@ def pde_gather_scale_slice_batch(
 
 @kernel
 def pde_orbit_list1_batch_csr_cpu(
+    n_rhs: Nat,
+    n_src: Nat,
+    n_tgt: Nat,
     n_kg: Nat,
     k_offset: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
@@ -4388,6 +4626,9 @@ def pde_orbit_list1_batch_csr_cpu(
 
 @kernel
 def pde_orbit_list1_batch_csr_gpu(
+    n_rhs: Nat,
+    n_src: Nat,
+    n_tgt: Nat,
     n_kg: Nat,
     k_offset: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
@@ -4437,6 +4678,9 @@ def pde_orbit_list1_batch_csr_gpu(
 
 @kernel
 def pde_orbit_list1_batch_tiled(
+    n_rhs: Nat,
+    n_src: Nat,
+    n_tgt: Nat,
     n_h: Nat,
     h_offset: Nat,
     n_kg: Nat,
@@ -4487,6 +4731,9 @@ def pde_orbit_list1_batch_tiled(
 
 @kernel
 def pde_orbit_list1_batch_outer_gpu(
+    n_rhs: Nat,
+    n_src: Nat,
+    n_tgt: Nat,
     n_gh: Nat,
     n_kg: Nat,
     k_offset: Nat,
@@ -4527,9 +4774,12 @@ def pde_orbit_list1_batch_outer_gpu(
                             m_src = src_perm[m]
                             s_sgn = _bd_parity_sign_expr(b_code, src_par[m])
                             for ki in acc.dom[lh]:
-                                a_v = s_sgn * src_l2[
-                                    sbox, k_offset + kg * tile_k + ki, m_src
-                                ]
+                                a_v = let(
+                                    s_sgn
+                                    * src_l2[
+                                        sbox, k_offset + kg * tile_k + ki, m_src
+                                    ]
+                                )
                                 for hi in acc.dom[lh, ki]:
                                     acc[lh, ki, hi] += (
                                         a_v * T_orb[m, gh * bn + hi * wg_h + lh]
@@ -4546,6 +4796,9 @@ def pde_orbit_list1_batch_outer_gpu(
 
 @kernel
 def pde_orbit_list1_batch_svd_project(
+    n_rhs: Nat,
+    n_src: Nat,
+    n_rank: Nat,
     n_kg: Nat,
     k_offset: Nat,
     b_code: np.uint8,
@@ -4582,6 +4835,9 @@ def pde_orbit_list1_batch_svd_project(
 
 @kernel
 def pde_orbit_list1_batch_svd_reconstruct(
+    n_rhs: Nat,
+    n_rank: Nat,
+    n_tgt: Nat,
     n_kg: Nat,
     k_offset: Nat,
     b_code: np.uint8,
@@ -4613,6 +4869,9 @@ def pde_orbit_list1_batch_svd_reconstruct(
 
 @kernel
 def pde_stream_case_list1_batch_tiled(
+    n_rhs: Nat,
+    n_src: Nat,
+    n_tgt: Nat,
     n_kg: Nat,
     k_offset: Nat,
     src_l2: Arr[Fin[n_active_boxes], Fin[n_rhs], Fin[n_src], T_val],
@@ -5038,6 +5297,9 @@ def run_extract_modes_batch(
         wait_for=wait_for,
         checking_once=("mode_idx",),
         auto_events=True,
+        n_rhs=n_k_val,
+        n_q=n_q_val,
+        n_modes=n_m_val,
         x=x_dev,
         mode_idx=mode_idx_dev,
         box_scale=box_scale_dev,
@@ -5075,6 +5337,10 @@ def run_octant_butterfly_scatter_batch(
         wait_for=wait_for,
         checking_once=("node_oct_idx", "tgt_gidx"),
         auto_events=True,
+        n_q=int(oct_meta.n_q),
+        n_par=int(oct_meta.n_par),
+        n_oct=int(oct_meta.n_oct),
+        n_pts=int(pot_dev.shape[1]),
         y_oct=y_oct_dev.reshape(n_b_val, n_k_val, oct_meta.n_par, oct_meta.n_oct),
         node_oct_idx=oct_meta.node_oct_idx_dev,
         node_par_signs=par_signs_dev,
@@ -5105,6 +5371,8 @@ def run_box_disp_mass_batch(
         queue,
         wait_for=wait_for,
         auto_events=True,
+        n_rhs=int(src_act_dev.shape[1]),
+        n_src=int(src_act_dev.shape[2]),
         src_act=src_act_dev,
         disp_w_src=disp_w_src_dev,
         box_scale=box_scale_dev,
@@ -5142,6 +5410,7 @@ def _maybe_add_disp_mass_batch(
         wait_for=[evt],
         checking_once=("pair_sbox",),
         auto_events=True,
+        n_rhs=int(u_H_dev.shape[1]),
         pair_sbox=Rows(pair_sbox_dev[:n_pairs], offsets=csr_starts_dev),
         box_disp_mass=box_disp_mass_dev,
         u_H_col0=u_H_dev[:n_tboxes_val, :, 0],
@@ -5174,6 +5443,9 @@ def run_direct_add_l2p_batch(
         wait_for=wait_for,
         checking_once=("tgt_pos", "loc_idx"),
         auto_events=True,
+        n_rhs=int(local_exps_dev.shape[0]),
+        n_loc_boxes=int(local_exps_dev.shape[1]),
+        n_copy=int(n_copy),
         local_exps=local_exps_dev[:, :, :n_copy],
         tgt_pos=tgt_pos_dev,
         loc_idx=loc_idx_dev,
@@ -5210,6 +5482,9 @@ def run_gather_scale_slice_batch(
         wait_for=wait_for,
         checking_once=("loc_idx",),
         auto_events=True,
+        n_rhs=int(local_exps_dev.shape[0]),
+        n_loc_boxes=int(local_exps_dev.shape[1]),
+        n_slice=int(n_slice),
         local_exps=local_exps_dev[:, :, slice_offset : slice_offset + n_slice],
         loc_idx=loc_idx_dev,
         slice_scale=slice_scale_dev,
@@ -5324,7 +5599,11 @@ def run_orbit_resident_list1_batch(
                 queue, (n_tb, n_rhs_val, n_tgt_val), dtype=val_dt, allocator=allocator
             )
             box_range_batch = cla.to_device(
-                queue, np.arange(n_tb * n_rhs_val, dtype=np.int32)
+                queue,
+                np.arange(
+                    n_tb * n_rhs_val,
+                    dtype=np.int64 if n_tb * n_rhs_val > _MAX_I32 else np.int32,
+                ),
             )
 
         def _csr_sched(tk: int) -> Schedule:
@@ -5348,6 +5627,9 @@ def run_orbit_resident_list1_batch(
                 cur_wait,
                 ("src_perm", "pair_sbox", "pair_oid", "pair_bcode", "pair_scale"),
                 {
+                    "n_rhs": n_rhs_val,
+                    "n_src": n_src_val,
+                    "n_tgt": n_tgt_val,
                     "src_l2": src_l2_dev,
                     "T_orbits": t_orbs_packed,
                     "src_perm": src_perm_rows[grp.perm_idx],
@@ -5431,11 +5713,28 @@ def run_orbit_resident_list1_batch(
             queue, (n_tb, n_rhs_val, n_tgt_val), dtype=val_dt, allocator=allocator
         )
         box_range_batch_s = cla.to_device(
-            queue, np.arange(n_tb * n_rhs_val, dtype=np.int32)
+            queue,
+            np.arange(
+                n_tb * n_rhs_val,
+                dtype=np.int64 if n_tb * n_rhs_val > _MAX_I32 else np.int32,
+            ),
         )
 
     use_outer_gpu = kind == "gpu" and n_tgt_val >= 64 and wg >= 32
-    op_th, op_wg = 2, 32
+    op_th = 2
+    max_wg_l0 = _dev_max_wg_l0(queue)
+    op_wg = (
+        64
+        if (
+            max_wg_l0 >= 512
+            and n_tgt_val >= 128
+            and (n_tgt_val % 128) * 8 <= n_tgt_val
+        )
+        else 32
+    )
+    tile_k_outer = min(
+        tile_k_main, max(1, _OUTER_ACC_BUDGET_BYTES // (op_th * int(val_dt.itemsize)))
+    )
     op_bn = op_th * op_wg
     n_gh_op = n_tgt_val // op_bn if use_outer_gpu else 0
     h_main_op = n_gh_op * op_bn
@@ -5501,6 +5800,9 @@ def run_orbit_resident_list1_batch(
                     [evt],
                     ("src_perm", "sbox_idx"),
                     {
+                        "n_rhs": n_rhs_val,
+                        "n_src": n_src_val,
+                        "n_rank": rank_o,
                         "b_code": bc_u8,
                         "src_l2": src_l2_dev,
                         "U_orb": u_orb_dev,
@@ -5521,6 +5823,9 @@ def run_orbit_resident_list1_batch(
                     [evt],
                     ("tbox_idx",),
                     {
+                        "n_rhs": n_rhs_val,
+                        "n_rank": rank_o,
+                        "n_tgt": n_tgt_val,
                         "b_code": bc_u8,
                         "tmp": tmp_view,
                         "V_orb": v_orb_dev,
@@ -5536,13 +5841,16 @@ def run_orbit_resident_list1_batch(
                 evt = _launch_pde_tiled_k(
                     queue,
                     n_rhs_val,
-                    tile_k_main,
+                    tile_k_outer,
                     lambda tk: pde_orbit_list1_batch_outer_gpu_schedule(
                         tk, op_th, op_wg, val_dtype=val_dt
                     ),
                     [evt],
                     ("src_perm", "tbox_idx", "sbox_idx"),
                     {
+                        "n_rhs": n_rhs_val,
+                        "n_src": n_src_val,
+                        "n_tgt": n_tgt_val,
                         "n_gh": n_gh_op,
                         "b_code": bc_u8,
                         "src_l2": src_l2_dev,
@@ -5567,6 +5875,9 @@ def run_orbit_resident_list1_batch(
                         [evt],
                         ("src_perm", "tbox_idx", "sbox_idx"),
                         {
+                            "n_rhs": n_rhs_val,
+                            "n_src": n_src_val,
+                            "n_tgt": n_tgt_val,
                             "n_h": h_rem_op,
                             "h_offset": h_main_op,
                             "b_code": bc_u8,
@@ -5592,6 +5903,9 @@ def run_orbit_resident_list1_batch(
                     [evt],
                     ("src_perm", "tbox_idx", "sbox_idx"),
                     {
+                        "n_rhs": n_rhs_val,
+                        "n_src": n_src_val,
+                        "n_tgt": n_tgt_val,
                         "n_h": n_tgt_val,
                         "h_offset": 0,
                         "b_code": bc_u8,
@@ -5698,6 +6012,9 @@ def run_case_list1_batch(
             [evt],
             ("tbox_idx", "sbox_idx"),
             {
+                "n_rhs": n_rhs_val,
+                "n_src": int(src_l2_dev.shape[2]),
+                "n_tgt": int(u_out.shape[2]),
                 "src_l2": src_l2_dev,
                 "T_case": t_case_dev,
                 "tbox_idx": step.tbox_idx_dev,
