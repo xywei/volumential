@@ -1000,6 +1000,66 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             queue, [], markers=(t0, cl.enqueue_marker(queue, wait_for=[evt]))
         )
 
+    def eval_direct_batch(
+        self,
+        mode_coefs_batch: Any,
+        *,
+        defer_decode: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Evaluate near-field List 1 across ``K`` simultaneous RHS densities.
+
+        Parameters
+        ----------
+        mode_coefs_batch:
+            Tree-ordered unweighted densities of shape ``(n_pts, K)``.
+        defer_decode:
+            If ``True``, return the accumulated harmonic expansion tensor
+            ``u_H`` of shape ``(n_tboxes, n_tgt_H, K)`` for deferred fused L2P
+            decoding.
+
+        Returns
+        -------
+        tuple[numpy.ndarray, numpy.ndarray | None]
+            ``(pot_batch, u_h_batch)`` where ``pot_batch`` has shape
+            ``(n_targets, K)`` and ``u_h_batch`` is returned when
+            ``defer_decode=True``.
+        """
+        self._ensure_setup()
+        w: TaylorM2LFarFieldEngine = self.wrangler
+        if not w._use_native_c:
+            arr_in = np.asarray(to_host(w.queue, mode_coefs_batch), dtype=self.dtype)
+            n_pts, n_rhs = int(arr_in.shape[0]), int(arr_in.shape[1])
+            pot_out = np.empty((n_pts, n_rhs), dtype=self.dtype)
+            for k_i in range(n_rhs):
+                p_k, _ = self.eval_direct(
+                    np.ascontiguousarray(arr_in[:, k_i]), defer_decode=False
+                )
+                p_val = (
+                    p_k[0]
+                    if isinstance(p_k, np.ndarray) and p_k.dtype == object
+                    else p_k
+                )
+                pot_out[:, k_i] = np.asarray(
+                    to_host(w.queue, p_val), dtype=self.dtype
+                )
+            return pot_out, None
+        from volumential.fmm.taylor_m2l._batch_native_c import (
+            encode_pde_src_modes_batch_native_c,
+            eval_pde_direct_batch_native_c,
+        )
+
+        f_h = np.ascontiguousarray(
+            to_host(w.queue, mode_coefs_batch), dtype=self.dtype
+        )
+        src_raw_b, src_act_b = encode_pde_src_modes_batch_native_c(
+            self, f_h, is_weighted=False
+        )
+        pot_b = np.zeros((int(w.tree.ntargets), int(f_h.shape[1])), dtype=self.dtype)
+        u_h_b = eval_pde_direct_batch_native_c(
+            self, src_raw_b, src_act_b, pot_b, defer_decode=defer_decode
+        )
+        return pot_b, u_h_b
+
     def eval_locals(
         self,
         level_start_target_box_nrs: Any,
@@ -5156,6 +5216,151 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             memory_stats["taylor_m2l"] = self.memory_metrics()
             memory_stats["precision"] = self.precision_report.to_dict()
         return result
+
+    def solve_batch(
+        self,
+        src_weights_batch: Any,
+        src_func_batch: Any,
+        *,
+        rhs_axis: int = 0,
+        timing_data: dict[str, Any] | None = None,
+        reorder_sources: bool = True,
+        reorder_potentials: bool = True,
+        list1_only: bool = False,
+        exclude_list1: bool = False,
+        max_k_chunk: int | None = None,
+    ) -> np.ndarray:
+        """Evaluate ``K`` simultaneous RHS densities reusing M2L & List-1 tables.
+
+        On ``backend="loopty-c"``, executes the dedicated batched AVX-512
+        Native-C pipeline with trailing unit-stride batch axis ``(..., K)``
+        and zero OpenCL launches. On ``backend="opencl"``, falls back cleanly
+        to per-RHS :meth:`solve` calls.
+
+        Parameters
+        ----------
+        src_weights_batch:
+            Weighted source densities of shape ``(K, n_pts)`` (``rhs_axis=0``)
+            or ``(n_pts, K)`` (``rhs_axis=-1``).
+        src_func_batch:
+            Unweighted source densities matching *src_weights_batch*.
+        rhs_axis:
+            Batch axis (``0`` for ``(K, n_pts)`` or ``-1`` for ``(n_pts, K)``).
+        timing_data:
+            Optional dictionary populated with stage timings in seconds.
+        reorder_sources:
+            Whether inputs are in user source order.
+        reorder_potentials:
+            Whether to reorder output potentials back to user target order.
+        list1_only:
+            If ``True``, evaluate only the List-1 near-field interaction.
+        exclude_list1:
+            If ``True``, evaluate only the far-field interaction.
+        max_k_chunk:
+            Optional cap on simultaneous RHS columns per Native-C pass.
+
+        Returns
+        -------
+        numpy.ndarray
+            Potentials matching the input batch shape and ``self.dtype``.
+        """
+        if self._use_native_c and not self.native_plan.out_of_core:
+            from volumential.fmm.taylor_m2l._batch_native_c import (
+                run_taylor_solve_batch_native_c,
+            )
+
+            return run_taylor_solve_batch_native_c(
+                self,
+                src_weights_batch,
+                src_func_batch,
+                rhs_axis=rhs_axis,
+                timing_data=timing_data,
+                reorder_sources=reorder_sources,
+                reorder_potentials=reorder_potentials,
+                list1_only=list1_only,
+                exclude_list1=exclude_list1,
+                max_k_chunk=max_k_chunk,
+            )
+
+        sw_h = np.asarray(to_host(self.queue, src_weights_batch))
+        sf_h = np.asarray(to_host(self.queue, src_func_batch))
+        if sw_h.ndim != 2 or sf_h.ndim != 2 or sw_h.shape != sf_h.shape:
+            raise ValueError(
+                "solve_batch expects 2D src_weights_batch and src_func_batch "
+                f"of matching shape, got {sw_h.shape} and {sf_h.shape}"
+            )
+        if rhs_axis not in (0, -1, 1):
+            raise ValueError(f"rhs_axis must be 0 or -1, got {rhs_axis!r}")
+        trailing = rhs_axis != 0
+        n_rhs = int(sw_h.shape[1] if trailing else sw_h.shape[0])
+        n_pts = int(sw_h.shape[0] if trailing else sw_h.shape[1])
+        out = np.empty(
+            (n_pts, n_rhs) if trailing else (n_rhs, n_pts), dtype=self.dtype
+        )
+        stage_totals: dict[str, float] | None = (
+            {} if timing_data is not None else None
+        )
+        for k_i in range(n_rhs):
+            sw_k = np.ascontiguousarray(sw_h[:, k_i] if trailing else sw_h[k_i])
+            sf_k = np.ascontiguousarray(sf_h[:, k_i] if trailing else sf_h[k_i])
+            td_k: dict[str, Any] | None = {} if stage_totals is not None else None
+            res_k = self.solve(
+                sw_k,
+                sf_k,
+                timing_data=td_k,
+                reorder_sources=reorder_sources,
+                reorder_potentials=reorder_potentials,
+                list1_only=list1_only,
+                exclude_list1=exclude_list1,
+            )
+            val_k = (
+                res_k[0]
+                if isinstance(res_k, np.ndarray) and res_k.dtype == object
+                else res_k
+            )
+            arr_k = np.asarray(to_host(self.queue, val_k), dtype=self.dtype)
+            if trailing:
+                out[:, k_i] = arr_k
+            else:
+                out[k_i, :] = arr_k
+            if stage_totals is not None and td_k is not None:
+                for st_name, st_val in td_k.items():
+                    if isinstance(st_val, dict) and "wall_elapsed" in st_val:
+                        v = float(st_val["wall_elapsed"])
+                    elif isinstance(st_val, (int, float)):
+                        v = float(st_val)
+                    else:
+                        continue
+                    stage_totals[st_name] = stage_totals.get(st_name, 0.0) + v
+        if timing_data is not None and stage_totals is not None:
+            timing_data.update(stage_totals)
+        return out
+
+    def eval_batch(
+        self,
+        src_weights_batch: Any,
+        src_func_batch: Any,
+        *,
+        rhs_axis: int = 0,
+        timing_data: dict[str, Any] | None = None,
+        reorder_sources: bool = True,
+        reorder_potentials: bool = True,
+        list1_only: bool = False,
+        exclude_list1: bool = False,
+        max_k_chunk: int | None = None,
+    ) -> np.ndarray:
+        """Alias for :meth:`solve_batch`."""
+        return self.solve_batch(
+            src_weights_batch,
+            src_func_batch,
+            rhs_axis=rhs_axis,
+            timing_data=timing_data,
+            reorder_sources=reorder_sources,
+            reorder_potentials=reorder_potentials,
+            list1_only=list1_only,
+            exclude_list1=exclude_list1,
+            max_k_chunk=max_k_chunk,
+        )
 
 
 def make_taylor_m2l_solver(
