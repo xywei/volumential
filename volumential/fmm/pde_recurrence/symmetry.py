@@ -83,44 +83,13 @@ _CANONICAL_STRING_ALIASES: dict[str, str] = {
 class PDESymmetryResult:
     """Result of symbolic PDE symmetry analysis.
 
-    Attributes
-    ----------
-    family:
-        Detected canonical recurrence family, or ``"none"`` when no exact
-        rotational recurrence reduction exists.
-    dim:
-        Spatial dimension (``2`` or ``3``).
-    has_recurrence:
-        ``True`` if the PDE admits an exact :math:`L^2(B^d)` recurrence basis.
-    affine_matrix:
-        Symmetric positive-definite map :math:`L = Q\\Lambda^{1/2}Q^T`
-        with :math:`L L^T = A`, so :math:`\\tilde{\\mathbf{x}} = L^{-1}\\mathbf{x}`
-        maps :math:`\\nabla\\cdot(A\\nabla) \\to \\Delta`. ``None`` when the
-        principal part is already isotropic (:math:`A \\propto I`).
-    drift_vector:
-        Transformed drift vector :math:`\\tilde{\\mathbf{b}} = L^{-1}\\mathbf{b}`
-        for the exponential gauge
-        :math:`u(\\mathbf{x}) = e^{-\\tilde{\\mathbf{b}}\\cdot\\tilde{\\mathbf{x}}}
-        v(\\tilde{\\mathbf{x}})`, or ``None`` when drift vanishes.
-    effective_wavenumber:
-        For 2nd-order scalar PDEs: scalar :math:`\\tilde{c} = c - \\mathbf{b}^T
-        A^{-1}\\mathbf{b}` (positive for Helmholtz :math:`\\Delta + k^2`,
-        negative for Yukawa :math:`\\Delta - \\kappa^2`, zero for Laplace).
-        For higher-order isotropic PDEs: tuple of ``(root, multiplicity)`` pairs
-        such that :math:`Q(s) \\propto \\prod_j (s - r_j)^{m_j}`.
-        For Maxwell: scalar wavenumber :math:`k`.
-        ``None`` for Stokes, Navier, or ``"none"``.
-    vector_components:
-        Number of field components (``1`` for scalar PDEs, ``3`` for 2D Stokes,
-        3D Navier, and 3D Maxwell, ``4`` for 3D Stokes velocity + pressure).
-    recommended_basis:
-        ``"recurrence"`` when ``has_recurrence`` is ``True``, else ``"legendre"``.
-    reason:
-        Concise human-readable explanation of the classification.
-    poisson_ratio:
-        Poisson ratio :math:`\\nu \\in (-1, 1/2)` for 3D Navier elasticity.
-    viscosity:
-        Dynamic viscosity :math:`\\mu > 0` for Stokes flow.
+    Encapsulates the detected canonical recurrence family, spatial dimension,
+    whether an exact :math:`L^2(B^d)` recurrence reduction exists, optional SPD
+    affine coordinate map :math:`L = Q\\Lambda^{1/2}Q^T` (:math:`L L^T = A`),
+    transformed drift vector :math:`\\tilde{\\mathbf{b}} = L^{-1}\\mathbf{b}`,
+    effective wavenumber or higher-order root multiplicities, field component
+    count, recommended basis (``"recurrence"`` or ``"legendre"``), explanation,
+    and physical parameters (Poisson ratio / viscosity).
     """
 
     family: SymmetryFamily
@@ -1212,6 +1181,7 @@ def detect_pde_symmetry(
     ----------
     pde:
         One of:
+
         - A canonical string (``"laplace"``, ``"helmholtz"``, ``"yukawa"``,
           ``"biharmonic"``, ``"screened_biharmonic"``, ``"polyharmonic"``,
           ``"stokes"``, ``"navier"``, ``"maxwell"``,

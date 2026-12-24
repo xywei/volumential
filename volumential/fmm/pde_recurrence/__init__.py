@@ -4,11 +4,13 @@
 Provides three clean, self-contained components for PDE-conforming FMMs:
 
 1. :mod:`volumential.fmm.pde_recurrence.symmetry` — exact symbolic PDE
-   symmetry detection (:func:`detect_pde_symmetry`) and automatic basis
-   selection (:func:`select_pde_basis`) across scalar 2nd-order elliptic /
-   convection--diffusion, higher-order affine-isotropic / polyharmonic /
-   multi-Helmholtz, and 2D/3D isotropic vector systems (Stokes, Navier,
-   Maxwell).
+   symmetry detection
+   (:func:`~volumential.fmm.pde_recurrence.symmetry.detect_pde_symmetry`) and
+   automatic basis selection
+   (:func:`~volumential.fmm.pde_recurrence.symmetry.select_pde_basis`) across
+   scalar 2nd-order elliptic / convection--diffusion, higher-order
+   affine-isotropic / polyharmonic / multi-Helmholtz, and 2D/3D isotropic
+   vector systems (Stokes, Navier, Maxwell).
 2. :mod:`volumential.fmm.pde_recurrence.recurrences` — numerically stable,
    :math:`L^2(\\hat{B}^d)`-orthonormal recurrence evaluators (2D/3D Laplace
    with both ``"orthonormal_ball"`` and ``"schmidt"`` normalizations, Miller

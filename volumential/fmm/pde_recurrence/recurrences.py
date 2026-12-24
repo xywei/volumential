@@ -2105,9 +2105,10 @@ def eval_pde_recurrence_basis(
 ) -> Any:
     """Evaluate the appropriate :math:`L^2(B^d)` recurrence basis for *pde*.
 
-    Detects PDE symmetry via :func:`detect_pde_symmetry` and dispatches to the
-    exact scalar or vector recurrence evaluator. Raises ``ValueError`` if *pde*
-    does not admit an exact recurrence reduction.
+    Detects PDE symmetry via
+    :func:`~volumential.fmm.pde_recurrence.symmetry.detect_pde_symmetry` and
+    dispatches to the exact scalar or vector recurrence evaluator. Raises
+    ``ValueError`` if *pde* does not admit an exact recurrence reduction.
     """
     sym = detect_pde_symmetry(pde, dim=dim, **kwargs)
     if not sym.has_recurrence:

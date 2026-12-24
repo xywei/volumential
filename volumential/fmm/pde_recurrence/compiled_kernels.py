@@ -4,7 +4,7 @@
 
 Every ``@kernel`` in this module is formally verified with
 :class:`loopty.IslOracle` (``0 REFUTED`` facts) and compiled via
-:func:`volumential._runtime.native_c_backend.compile_native_c_schedule` into
+``volumential._runtime.native_c_backend.compile_native_c_schedule`` into
 cached OpenMP + host-ISA (AVX-512 / AVX2) native shared libraries, with an
 exact NumPy reference fallback when a C compiler is unavailable or when
 ``backend="numpy"`` is requested.
@@ -19,6 +19,7 @@ Design highlights:
   and ``"schmidt"`` (exact :mod:`volumential.fmm.exp_m2l` convention) via a
   zero-overhead table swap.
 - **Composable, low-branch Loopty kernels**:
+
   - 3D Laplace (value, value + gradient, dipole/double-layer),
   - 3D Helmholtz & Yukawa (unconditionally stable Miller downward spherical
     Bessel kernel + L2-batched weighted solid-harmonic ``P2M``/``L2P``),
