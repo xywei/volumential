@@ -18,6 +18,7 @@ This module owns everything that the whole suite relies on:
 import contextlib
 import ctypes
 import gc
+import os
 import sys
 from collections import OrderedDict
 
@@ -250,6 +251,22 @@ def shared_table_cache(tmp_path_factory):
     return _get
 
 
+_RSS_TRIM_THRESHOLD_MIB = 2200
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _current_rss_mib() -> float:
+    """Return current process RSS in MiB on Linux, or 0.0 elsewhere."""
+    if sys.platform != "linux":
+        return 0.0
+    try:
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            pages = int(fh.read().split()[1])
+        return (pages * _PAGE_SIZE) / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
+
+
 def _malloc_trim() -> None:
     """Return freed glibc heap arenas to the OS on Linux, if available."""
     if sys.platform != "linux":
@@ -306,6 +323,16 @@ def _clear_in_memory_kernel_and_operator_caches() -> None:
                     obj.clear()
 
 
+def _reclaim_now() -> None:
+    """Evict heavy in-memory caches, collect garbage, and trim heap arenas."""
+    for cache in _REGISTERED_MEM_CACHES:
+        while len(cache) > 2:
+            cache.popitem(last=False)
+    _clear_in_memory_kernel_and_operator_caches()
+    gc.collect()
+    _malloc_trim()
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _reclaim_module_memory():
     """Evict heavy in-memory caches and trim heap pages between test modules.
@@ -315,12 +342,15 @@ def _reclaim_module_memory():
     compiled kernel caches intact for fast reuse.
     """
     yield
-    for cache in _REGISTERED_MEM_CACHES:
-        while len(cache) > 2:
-            cache.popitem(last=False)
-    _clear_in_memory_kernel_and_operator_caches()
-    gc.collect()
-    _malloc_trim()
+    _reclaim_now()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reclaim_high_rss_after_test():
+    """Reclaim caches mid-module if a single worker crosses the RSS threshold."""
+    yield
+    if _current_rss_mib() > _RSS_TRIM_THRESHOLD_MIB:
+        _reclaim_now()
 
 
 @pytest.fixture(scope="session")
