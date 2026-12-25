@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, Kernel as LooptyKernel, Schedule, emit_code, facts_for
+from loopty import Kernel as LooptyKernel, Schedule, decided_facts, emit_code
 
 from volumential._runtime import device_traversal as dt
 from volumential._runtime.device_traversal import (
@@ -149,10 +149,6 @@ def test_device_traversal_module_strictly_layer0() -> None:
 
 def test_all_device_traversal_loopty_kernels_discharged() -> None:
     """Every ``@kernel`` in ``device_traversal.py`` discharges ISL & builds C/OCL."""
-    import loopty
-
-    decided_fn = getattr(loopty, "decided_facts", None)
-    oracle = IslOracle()
     # Exhaustively discover every top-level LooptyKernel in device_traversal.
     discovered = {
         name
@@ -499,11 +495,7 @@ def test_all_device_traversal_loopty_kernels_discharged() -> None:
     )
 
     for base_name, kern, scheds in specs:
-        term_facts = (
-            decided_fn(kern.term)
-            if decided_fn is not None
-            else facts_for(kern.term, oracle)
-        )
+        term_facts = decided_facts(kern.term)
         assert term_facts, f"no facts for {base_name}"
         for fact in term_facts:
             assert fact.status is not Status.REFUTED, f"{base_name}: {fact}"

@@ -881,32 +881,23 @@ def octree_link_parents_kernel(
             out_hi_tmp[b] = 0
         elif lv >= 1 and lv < n_lev_d:
             p_lev_s = lm.where(lv >= 1, lv - 1, 0)
-            out_lo_tmp[b] = level_starts[p_lev_s]
-            out_hi_tmp[b] = level_starts[lv] - 1
+            p_base = level_starts[p_lev_s]
+            hi_lim = level_starts[lv]
+            span = hi_lim - p_base
+            out_lo_tmp[b] = p_base
+            out_hi_tmp[b] = lm.where(span > 1, (span + 1) // 2, 0)
             st_b = box_starts[b]
             for _step in Fin[n_log]:
-                out_parents[b] = lm.rshift(
-                    out_lo_tmp[b] + out_hi_tmp[b] + 1, 1
+                step = out_hi_tmp[b]
+                cand = out_lo_tmp[b] + step
+                cand_s = lm.where((cand >= 0) & (cand < n_boxes_d), cand, 0)
+                go_right = (
+                    (step >= 1)
+                    & (cand < hi_lim)
+                    & (box_starts[cand_s] <= st_b)
                 )
-                mid_s = lm.where(
-                    (out_parents[b] >= 0) & (out_parents[b] < n_boxes_d),
-                    out_parents[b],
-                    0,
-                )
-                out_hi_tmp[b] = lm.where(
-                    box_starts[mid_s] <= st_b,
-                    out_hi_tmp[b],
-                    lm.where(
-                        out_parents[b] > out_lo_tmp[b],
-                        out_parents[b] - 1,
-                        out_lo_tmp[b],
-                    ),
-                )
-                out_lo_tmp[b] = lm.where(
-                    box_starts[mid_s] <= st_b,
-                    out_parents[b],
-                    out_lo_tmp[b],
-                )
+                out_lo_tmp[b] = lm.where(go_right, cand, out_lo_tmp[b])
+                out_hi_tmp[b] = lm.where(step > 1, (step + 1) // 2, 0)
             p = out_lo_tmp[b]
             out_parents[b] = p
             out_child_flat_slot[b] = child_octant[b] * n_boxes_d + p
@@ -947,14 +938,14 @@ def reorder_points_kernel(
 
 @kernel
 def colleague_build_level_kernel(
-    level_boxes: Arr[Fin[n_lev_boxes_d], Distinct[Fin[n_boxes_d]]],
+    level_boxes: Arr[Fin[n_lev_boxes_d], Fin[n_boxes_d]],
     parents: Arr[Fin[n_boxes_d], Fin[n_boxes_d]],
     child_octant: Arr[Fin[n_boxes_d], Fin[n_ch_d]],
     children: Arr[Fin[n_ch_d], Fin[n_boxes_d], np.int32],
     parent_col_lut: Arr[Fin[n_ch_d], Fin[n_col_d], Fin[n_col_d]],
     child_oct_lut: Arr[Fin[n_ch_d], Fin[n_col_d], Fin[n_ch_d]],
     colleagues_in: Arr[Fin[n_boxes_d], Fin[n_col_d], np.int32],
-    colleagues_out: Arr[Fin[n_boxes_d], Fin[n_col_d], np.int32],
+    colleagues_out: Arr[Fin[n_lev_boxes_d], Fin[n_col_d], np.int32],
 ):
     """Fill one tree level of ``colleagues[box, 0..3^d-1]`` directly top-down.
 
@@ -973,7 +964,7 @@ def colleague_build_level_kernel(
             p_ok = (p_nbr >= 0) & (p_nbr < n_boxes_d)
             p_nbr_s = lm.where(p_ok, p_nbr, 0)
             ch = children[c_oct, p_nbr_s]
-            colleagues_out[b, s] = lm.where(p_ok & (ch > 0), ch, -1)
+            colleagues_out[i, s] = lm.where(p_ok & (ch > 0), ch, -1)
 
 
 @kernel
@@ -1503,18 +1494,18 @@ def fused_m2p_laplace_3d_kernel(
                     dy0 = (ty - box_centers[1, sb]) * inv_hw
                     dz0 = (tz - box_centers[2, sb]) * inv_hw
                     r2 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0
-                    work_st[qi, 0] = 1.0 / lm.sqrt(r2)
-                    work_st[qi, 1] = 0.0
-                    work_st[qi, 6] = 0.0
-                    work_st[qi, 9] = dx0
-                    work_st[qi, 10] = dy0
-                    work_st[qi, 11] = dz0
-                    work_st[qi, 12] = 1.0 / r2
-                    work_st[qi, 13] = inv_hw
+                    work_st[qi, 0] = work_st[qi, 0] * 0.0 + 1.0 / lm.sqrt(r2)
+                    work_st[qi, 1] = work_st[qi, 1] * 0.0
+                    work_st[qi, 6] = work_st[qi, 6] * 0.0
+                    work_st[qi, 9] = work_st[qi, 9] * 0.0 + dx0
+                    work_st[qi, 10] = work_st[qi, 10] * 0.0 + dy0
+                    work_st[qi, 11] = work_st[qi, 11] * 0.0 + dz0
+                    work_st[qi, 12] = work_st[qi, 12] * 0.0 + 1.0 / r2
+                    work_st[qi, 13] = work_st[qi, 13] * 0.0 + inv_hw
                     for m in Fin[order_p + 1]:
                         fm = lm.cast(m, np.float64)
                         fac_m = (2.0 * fm - 1.0) * work_st[qi, 12]
-                        work_st[qi, 7] = lm.where(
+                        work_st[qi, 7] = work_st[qi, 7] * 0.0 + lm.where(
                             m > 0,
                             fac_m
                             * (
@@ -1523,7 +1514,7 @@ def fused_m2p_laplace_3d_kernel(
                             ),
                             work_st[qi, 0],
                         )
-                        work_st[qi, 8] = lm.where(
+                        work_st[qi, 8] = work_st[qi, 8] * 0.0 + lm.where(
                             m > 0,
                             fac_m
                             * (
@@ -1532,10 +1523,10 @@ def fused_m2p_laplace_3d_kernel(
                             ),
                             work_st[qi, 1],
                         )
-                        work_st[qi, 0] = work_st[qi, 7]
-                        work_st[qi, 1] = work_st[qi, 8]
-                        work_st[qi, 2] = work_st[qi, 0]
-                        work_st[qi, 3] = work_st[qi, 1]
+                        work_st[qi, 0] = work_st[qi, 0] * 0.0 + work_st[qi, 7]
+                        work_st[qi, 1] = work_st[qi, 1] * 0.0 + work_st[qi, 8]
+                        work_st[qi, 2] = work_st[qi, 2] * 0.0 + work_st[qi, 0]
+                        work_st[qi, 3] = work_st[qi, 3] * 0.0 + work_st[qi, 1]
                         idx_mm = (m * (m + 1)) // 2 + m
                         idx_mm_s = lm.where(
                             (idx_mm < n_coeff_d) & (n_coeff_d > 0), idx_mm, 0
@@ -1549,8 +1540,12 @@ def fused_m2p_laplace_3d_kernel(
                         fac_sub = (
                             (2.0 * fm + 1.0) * work_st[qi, 12] * work_st[qi, 11]
                         )
-                        work_st[qi, 4] = fac_sub * work_st[qi, 2]
-                        work_st[qi, 5] = fac_sub * work_st[qi, 3]
+                        work_st[qi, 4] = (
+                            work_st[qi, 4] * 0.0 + fac_sub * work_st[qi, 2]
+                        )
+                        work_st[qi, 5] = (
+                            work_st[qi, 5] * 0.0 + fac_sub * work_st[qi, 3]
+                        )
                         idx_m1 = ((m + 1) * (m + 2)) // 2 + m
                         idx_m1_s = lm.where(
                             (idx_m1 < n_coeff_d) & (n_coeff_d > 0), idx_m1, 0
@@ -1567,16 +1562,24 @@ def fused_m2p_laplace_3d_kernel(
                                 fn = lm.cast(n_ord, np.float64)
                                 a_n = (2.0 * fn - 1.0) * work_st[qi, 11]
                                 b_n = (fn - 1.0 + fm) * (fn - 1.0 - fm)
-                                work_st[qi, 7] = work_st[qi, 12] * (
-                                    a_n * work_st[qi, 4] - b_n * work_st[qi, 2]
+                                work_st[qi, 7] = work_st[qi, 7] * 0.0 + work_st[
+                                    qi, 12
+                                ] * (a_n * work_st[qi, 4] - b_n * work_st[qi, 2])
+                                work_st[qi, 8] = work_st[qi, 8] * 0.0 + work_st[
+                                    qi, 12
+                                ] * (a_n * work_st[qi, 5] - b_n * work_st[qi, 3])
+                                work_st[qi, 2] = (
+                                    work_st[qi, 2] * 0.0 + work_st[qi, 4]
                                 )
-                                work_st[qi, 8] = work_st[qi, 12] * (
-                                    a_n * work_st[qi, 5] - b_n * work_st[qi, 3]
+                                work_st[qi, 3] = (
+                                    work_st[qi, 3] * 0.0 + work_st[qi, 5]
                                 )
-                                work_st[qi, 2] = work_st[qi, 4]
-                                work_st[qi, 3] = work_st[qi, 5]
-                                work_st[qi, 4] = work_st[qi, 7]
-                                work_st[qi, 5] = work_st[qi, 8]
+                                work_st[qi, 4] = (
+                                    work_st[qi, 4] * 0.0 + work_st[qi, 7]
+                                )
+                                work_st[qi, 5] = (
+                                    work_st[qi, 5] * 0.0 + work_st[qi, 8]
+                                )
                                 idx_nm = (n_ord * (n_ord + 1)) // 2 + m
                                 idx_nm_s = lm.where(
                                     (idx_nm < n_coeff_d) & (n_coeff_d > 0),
@@ -1629,10 +1632,10 @@ def fused_m2p_laplace_2d_kernel(
                     dx = dx_raw / hw
                     dy = dy_raw / hw
                     inv_r2 = 1.0 / (dx * dx + dy * dy)
-                    work_st[qi, 0] = 0.0
-                    work_st[qi, 1] = 0.0
-                    work_st[qi, 4] = dx * inv_r2
-                    work_st[qi, 5] = -dy * inv_r2
+                    work_st[qi, 0] = work_st[qi, 0] * 0.0
+                    work_st[qi, 1] = work_st[qi, 1] * 0.0
+                    work_st[qi, 4] = work_st[qi, 4] * 0.0 + dx * inv_r2
+                    work_st[qi, 5] = work_st[qi, 5] * 0.0 - dy * inv_r2
                     for step_k in Fin[order_p]:
                         k_ord = order_p - step_k
                         k_safe = lm.where(
@@ -1648,10 +1651,18 @@ def fused_m2p_laplace_2d_kernel(
                             mp_im[sb, k_safe],
                             0.0,
                         )
-                        work_st[qi, 2] = ar * work_st[qi, 4] - ai * work_st[qi, 5]
-                        work_st[qi, 3] = ar * work_st[qi, 5] + ai * work_st[qi, 4]
-                        work_st[qi, 0] = work_st[qi, 2]
-                        work_st[qi, 1] = work_st[qi, 3]
+                        work_st[qi, 2] = (
+                            work_st[qi, 2] * 0.0
+                            + ar * work_st[qi, 4]
+                            - ai * work_st[qi, 5]
+                        )
+                        work_st[qi, 3] = (
+                            work_st[qi, 3] * 0.0
+                            + ar * work_st[qi, 5]
+                            + ai * work_st[qi, 4]
+                        )
+                        work_st[qi, 0] = work_st[qi, 0] * 0.0 + work_st[qi, 2]
+                        work_st[qi, 1] = work_st[qi, 1] * 0.0 + work_st[qi, 3]
                     m0 = lm.where(n_coeff_d > 0, mp_re[sb, 0], 0.0)
                     pot[pi] = pot[pi] + inv_2pi * (
                         0.5 * m0 * lm.log(r2_raw) + work_st[qi, 0]
@@ -3960,6 +3971,8 @@ def build_colleague_table(
 
     t0 = time.perf_counter()
     if resolved == "opencl":
+        import pyopencl.array as cla
+
         assert queue is not None
         col_host = np.full((n_boxes, n_col), -1, dtype=np.int32)
         col_host[0, center_slot] = 0
@@ -3971,12 +3984,12 @@ def build_colleague_table(
         coct_lut_dev = to_device(queue, coct_lut)
         sched = select_1d_schedule(_colleague_level_ocl, queue, transform)
         # Level-by-level top-down pass; boxes at level L read strictly level L-1.
-        col_out_dev = col_dev.copy()
         for lev in range(1, n_levels):
             b0, b1 = int(level_starts[lev]), int(level_starts[lev + 1])
             if b1 <= b0:
                 continue
             lev_ids = np.arange(b0, b1, dtype=np.int32)
+            col_out_dev = cla.empty(queue, (b1 - b0, n_col), dtype=np.int32)
             _launch_ocl_schedule(
                 sched,
                 queue,
@@ -3990,9 +4003,7 @@ def build_colleague_table(
                 colleagues_in=col_dev,
                 colleagues_out=col_out_dev,
             )
-            # Copy updated slice into col_dev for level L+1 (or swap buffers).
-            # Sync slice via device copy so col_dev has all levels 0..lev.
-            col_dev[b0:b1] = col_out_dev[b0:b1]
+            col_dev[b0:b1] = col_out_dev
         queue.finish()
         colleagues = to_host(queue, col_dev).astype(np.int32, copy=False)
     elif resolved == "loopty-c":
@@ -4004,7 +4015,7 @@ def build_colleague_table(
             if b1 <= b0:
                 continue
             lev_ids = np.arange(b0, b1, dtype=np.int32)
-            # Disjoint levels: level L writes rows [b0:b1) reading strictly [0:b0).
+            col_out = np.empty((b1 - b0, n_col), dtype=np.int32)
             fn(
                 level_boxes=lev_ids,
                 parents=parents,
@@ -4013,8 +4024,9 @@ def build_colleague_table(
                 parent_col_lut=pcol_lut,
                 child_oct_lut=coct_lut,
                 colleagues_in=colleagues,
-                colleagues_out=colleagues,
+                colleagues_out=col_out,
             )
+            colleagues[b0:b1] = col_out
     else:
         colleagues = np.full((n_boxes, n_col), -1, dtype=np.int32)
         colleagues[0, center_slot] = 0
@@ -4602,7 +4614,7 @@ class DeviceCooperativeDualTree:
                 out_n_p2p = np.zeros(nb, dtype=np.int32)
                 out_overflow = np.zeros(nb, dtype=np.int32)
                 batch_pts, batch_pt_slots = _build_pt_map(batch_leaves)
-                work_st = np.empty(
+                work_st = np.zeros(
                     (max(1, batch_pts.shape[0]), st_cols), dtype=np.float64
                 )
 
@@ -4628,7 +4640,7 @@ class DeviceCooperativeDualTree:
                         out_n_p2p = np.empty(nb, dtype=np.int32)
                         out_overflow = np.empty(nb, dtype=np.int32)
                         batch_pts, batch_pt_slots = _build_pt_map(batch_leaves)
-                        work_st = np.empty(
+                        work_st = np.zeros(
                             (max(1, batch_pts.shape[0]), st_cols), dtype=np.float64
                         )
 
@@ -4830,7 +4842,7 @@ class DeviceCooperativeDualTree:
         t_pts_dev = to_device(q, t_pts_h)
         t_slots_dev = to_device(q, t_slots_h)
         st_cols = 14 if self.dim == 3 else 6
-        work_st_dev = cla.empty(q, (tot_tpts, st_cols), dtype=np.float64)
+        work_st_dev = cla.zeros(q, (tot_tpts, st_cols), dtype=np.float64)
 
         out_far = cla.empty(q, (nb, 32), dtype=np.int32)
         out_n_far = cla.empty(q, (nb,), dtype=np.int32)
